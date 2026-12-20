@@ -299,7 +299,9 @@ impl JobMode {
 pub struct Install {
     pub wanted_by: Vec<String>,
     pub required_by: Vec<String>,
+    pub upheld_by: Vec<String>,
     pub alias: Vec<String>,
+    pub also: Vec<String>,
     pub default_instance: Option<String>,
 }
 
@@ -404,6 +406,11 @@ pub(crate) struct Scope<'a> {
 impl Scope<'_> {
     pub(crate) fn expand(&self, text: &str) -> Result<String, String> {
         self.context.expand(text).map_err(|error| error.to_string())
+    }
+
+    fn unit_name(&self, word: &str) -> Result<Name, String> {
+        let expanded = self.expand(word)?;
+        Name::parse(&expanded).ok_or_else(|| format!("not a unit name: {expanded}"))
     }
 
     pub(crate) fn host(&self) -> &Host {
@@ -653,12 +660,20 @@ impl Unit {
 
     fn set(&mut self, key: &str, value: &str, scope: &Scope<'_>) -> Result<Outcome, String> {
         if let Some(dep) = Dep::setting(key) {
-            for word in words::split(value).map_err(|error| error.to_string())? {
-                let word = scope.expand(&word)?;
-                let name = Name::parse(&word).ok_or(format!("not a unit name: {word}"))?;
-                self.add_dep(dep, name);
+            // Unit names already contain their own escapes. Quotes are
+            // literal here and a bad name does not hide later dependencies.
+            let mut problems = Vec::new();
+            for word in value.split_ascii_whitespace() {
+                match scope.unit_name(word) {
+                    Ok(name) => self.add_dep(dep, name),
+                    Err(error) => problems.push(error),
+                }
             }
-            return Ok(Outcome::Applied);
+            return Ok(if problems.is_empty() {
+                Outcome::Applied
+            } else {
+                Outcome::Partly(problems.join(", "))
+            });
         }
         for (prefix, list) in [
             ("Condition", &mut self.conditions),
@@ -734,17 +749,38 @@ impl Unit {
 
     fn install(&mut self, key: &str, value: &str, scope: &Scope<'_>) -> Result<Outcome, String> {
         let names = match key {
-            "WantedBy" | "UpheldBy" => &mut self.install.wanted_by,
+            "WantedBy" => &mut self.install.wanted_by,
             "RequiredBy" => &mut self.install.required_by,
-            "Alias" => &mut self.install.alias,
-            "Also" => return Ok(Outcome::Applied),
+            "UpheldBy" => &mut self.install.upheld_by,
+            "Alias" => {
+                if matches!(
+                    self.name.kind(),
+                    Kind::Mount | Kind::Automount | Kind::Swap | Kind::Slice | Kind::Scope
+                ) {
+                    return Err("this unit type cannot have aliases".into());
+                }
+                &mut self.install.alias
+            }
+            "Also" => {
+                for word in
+                    words::split_with(value, words::Syntax::Backslash).map_err(|e| e.to_string())?
+                {
+                    self.install.also.push(scope.unit_name(&word)?.to_string());
+                }
+                return Ok(Outcome::Applied);
+            }
             "DefaultInstance" => {
                 self.install.default_instance = Some(scope.expand(value)?);
                 return Ok(Outcome::Applied);
             }
             _ => return Ok(Outcome::Unknown),
         };
-        list(names, value, scope)?;
+        if value.is_empty() {
+            names.clear();
+        }
+        for word in words::split_with(value, words::Syntax::Unquote).map_err(|e| e.to_string())? {
+            names.push(scope.expand(&word)?);
+        }
         Ok(Outcome::Applied)
     }
 
