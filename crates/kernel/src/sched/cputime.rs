@@ -278,6 +278,11 @@ pub fn queue_times(cpu: &PerCpu) -> QueueTimes {
     }
 }
 
+/// How many times `cpu` switched from one task to another.
+pub fn context_switches(cpu: &PerCpu) -> u64 {
+    cpu.sched.lock().switches
+}
+
 impl CpuSched {
     fn since_switch(&self) -> u64 {
         time::now()

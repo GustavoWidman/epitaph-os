@@ -354,6 +354,16 @@ impl Reading {
     pub fn time(&self, state: State) -> u64 {
         self.times[state as usize]
     }
+
+    /// The tasks that were runnable: running or waiting to.
+    pub fn runnable(&self) -> u32 {
+        self.tasks[RUNNING]
+    }
+
+    /// The tasks that slept waiting for I/O.
+    pub fn waiting_for_io(&self) -> u32 {
+        self.tasks[IOWAIT]
+    }
 }
 
 /// The sequence count of one CPU's pressure, which tells a reader on another

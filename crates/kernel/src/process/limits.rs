@@ -136,6 +136,11 @@ impl Census {
     pub fn of(&self, uid: u32) -> u64 {
         self.0.lock().get(&uid).copied().unwrap_or(0)
     }
+
+    /// What all users have.
+    pub fn total(&self) -> u64 {
+        self.0.lock().values().sum()
+    }
 }
 
 impl Counted {
