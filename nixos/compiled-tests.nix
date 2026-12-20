@@ -86,6 +86,17 @@ in
 {
   boot.epitaph.compiled.enable = true;
   system.checks = lib.mkIf config.boot.epitaph.compiled.enable (builtins.seq activationTests [
+    (pkgs.runCommandLocal "test-prefetch" {
+      nativeBuildInputs = [ (pkgs.buildPackages.python3.withPackages (p: [ p.pyelftools ])) ];
+      PREFETCH_NFT = "${pkgs.nftables}/bin/nft";
+      PREFETCH_SYSCTL = "${pkgs.systemd}/lib/systemd/systemd-sysctl";
+    } ''
+      mkdir nixos
+      cp ${./prefetch.py} nixos/prefetch.py
+      cp ${../tests/nixos/test_prefetch.py} test_prefetch.py
+      python3 -m unittest test_prefetch
+      touch "$out"
+    '')
     (pkgs.runCommandLocal "test-unit-scripts" { } ''
       cp ${./unit_scripts.py} unit_scripts.py
       cp ${./test_unit_scripts.py} test_unit_scripts.py
