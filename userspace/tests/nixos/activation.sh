@@ -13,6 +13,21 @@ if [ "$(cat /etc/test-suite)" = nixos ]; then
     grep -q '/perl' /activation-interpreters
     test "$(cat /run/activation-checked)" = clean
 
+    # Check the installed order directly. The order in which nginx and
+    # udevd finish can vary with CPU and disk load.
+    narrow() {
+        after=$(systemctl show -P After nginx.service)
+        for unit in local-fs.target systemd-tmpfiles-setup.service systemd-sysctl.service systemd-modules-load.service; do
+            case " $after " in
+                *" $unit "*) ;;
+                *) echo "nginx missing $unit in After=$after"; exit 1 ;;
+            esac
+        done
+        case " $after " in
+            *" sysinit.target "*|*" basic.target "*) echo "nginx still waits for After=$after"; exit 1 ;;
+        esac
+    }
+    narrow
     snapshots() {
         journalctl -b --no-pager -o cat | grep -Fc "using the generation's unit snapshot"
     }
@@ -20,5 +35,9 @@ if [ "$(cat /etc/test-suite)" = nixos ]; then
     test "$before" -gt 0
     systemctl daemon-reload
     test "$(snapshots)" -gt "$before"
+    narrow
     systemctl is-active nginx.service
+    for target in sysinit.target basic.target multi-user.target; do
+        systemctl is-active "$target"
+    done
 fi
