@@ -1,7 +1,9 @@
 //! The secrets of agenix's NixOS module, installed as its activation
 //! snippets install them: a new numbered generation on a memory filesystem,
-//! one `age --decrypt` per secret, and the secrets directory pointed at the
-//! generation. The build resolved every name, mode and path.
+//! each secret decrypted as `age --decrypt` would, and the secrets directory
+//! pointed at the generation. The build resolved every name, mode and path.
+
+pub mod decrypt;
 
 use crate::{remove, replace, Mount};
 use serde::Deserialize;
@@ -37,12 +39,24 @@ struct Secret {
     gid: u32,
 }
 
-/// A decryption under way.
-struct Job<'a> {
+/// Where a secret goes, and the temporary file it is decrypted to first.
+struct Place<'a> {
     secret: &'a Secret,
     target: PathBuf,
     temporary: PathBuf,
+}
+
+/// A decryption under way.
+struct Job<'a> {
+    place: Place<'a>,
     child: io::Result<Child>,
+}
+
+/// What `agenix-decrypt` printed: whether it read every identity, and how
+/// each secret went.
+struct Report {
+    complete: bool,
+    results: Vec<Result<(), String>>,
 }
 
 /// `path` of the installed system, under `root`.
@@ -57,20 +71,55 @@ fn parent(path: &Path) -> io::Result<()> {
     }
 }
 
+impl Place<'_> {
+    /// Give the decrypted secret its mode and owner and move it into place.
+    fn install(&self) -> io::Result<()> {
+        let secret = self.secret;
+        fs::set_permissions(&self.temporary, Permissions::from_mode(secret.mode))?;
+        chown(&self.temporary, Some(secret.uid), Some(secret.gid))?;
+        fs::rename(&self.temporary, &self.target)
+    }
+}
+
+impl Report {
+    fn parse(output: &[u8], secrets: usize) -> Option<Report> {
+        let mut lines = std::str::from_utf8(output).ok()?.lines();
+        let complete = match lines.next()? {
+            "complete" => true,
+            "partial" => false,
+            _ => return None,
+        };
+        let results = lines
+            .map(|line| match line {
+                "ok" => Some(Ok(())),
+                _ => Some(Err(line.strip_prefix("error ")?.to_owned())),
+            })
+            .collect::<Option<Vec<_>>>()?;
+        (results.len() == secrets).then_some(Report { complete, results })
+    }
+}
+
 impl Agenix {
     /// The number of secrets to install.
     pub fn secrets(&self) -> usize {
         self.secrets.len()
     }
 
-    /// Decrypt each secret with at most `workers` at once and wait for all
-    /// of them. As with agenix, a secret that fails stays absent while the
-    /// others go on, and `problems` says why. `mount` puts the filesystem of
-    /// `self.mount` in place unless it already is.
+    /// Decrypt each secret and wait for all of them. As with agenix, a
+    /// secret that fails stays absent while the others go on, and
+    /// `problems` says why. `mount` puts the filesystem of `self.mount` in
+    /// place unless it already is.
+    ///
+    /// `helper`, `agenix-decrypt`, decrypts every secret on `workers`
+    /// threads with the identities that the age library reads. A secret it
+    /// cannot open while other identities might, or every secret when the
+    /// helper is missing, gets an `age` process with all the identities,
+    /// with at most `workers` at once.
     pub fn install(
         &self,
         root: &Path,
         workers: usize,
+        helper: &Path,
         mount: impl FnOnce(&Mount) -> io::Result<()>,
         problems: &mut Vec<String>,
     ) {
@@ -82,22 +131,15 @@ impl Agenix {
             }
         };
         let identities = self.identities(root, problems);
-        let mut running = VecDeque::new();
+        let mut places = Vec::new();
         for secret in &self.secrets {
-            if running.len() >= workers.max(1) {
-                self.finish(root, running.pop_front().unwrap(), problems);
-            }
-            match self.start(root, generation, secret, &identities) {
-                Ok(job) => running.push_back(job),
-                Err(error) => {
-                    problems.push(format!("agenix: cannot decrypt {}: {error}", secret.name));
-                    self.link(root, secret, problems);
-                }
+            match self.place(root, generation, secret) {
+                Ok(place) => places.push(place),
+                Err(error) => self.failed(root, secret, error, problems),
             }
         }
-        while let Some(job) = running.pop_front() {
-            self.finish(root, job, problems);
-        }
+        let left = self.decrypt(root, helper, workers, &identities, places, problems);
+        self.run_age(root, generation, workers, &identities, left, problems);
         let point = Path::new(&self.mount.mount_point);
         let current = point.join(generation.to_string());
         if let Err(error) = replace(&at(root, &self.secrets_dir), |tmp| symlink(&current, tmp)) {
@@ -167,13 +209,9 @@ impl Agenix {
         secret.path == format!("{}/{}", self.secrets_dir, secret.name)
     }
 
-    fn start<'a>(
-        &self,
-        root: &Path,
-        generation: u64,
-        secret: &'a Secret,
-        identities: &[PathBuf],
-    ) -> io::Result<Job<'a>> {
+    /// Where `secret` goes, with the directories it needs and no stale
+    /// temporary file.
+    fn place<'a>(&self, root: &Path, generation: u64, secret: &'a Secret) -> io::Result<Place<'a>> {
         let target = if secret.symlink {
             let point = at(root, &self.mount.mount_point);
             point.join(generation.to_string()).join(&secret.name)
@@ -191,14 +229,127 @@ impl Agenix {
             let file = &secret.file;
             return Err(io::Error::other(format!("{file} does not exist")));
         }
+        remove(&temporary)?;
+        Ok(Place {
+            secret,
+            target,
+            temporary,
+        })
+    }
+
+    /// Run `helper` once for all of `places`. Returns the secrets left to
+    /// `age`: those that the helper could not open while it did not read
+    /// every identity, or all of them when it did not run.
+    fn decrypt<'a>(
+        &self,
+        root: &Path,
+        helper: &Path,
+        workers: usize,
+        identities: &[PathBuf],
+        places: Vec<Place<'a>>,
+        problems: &mut Vec<String>,
+    ) -> Vec<&'a Secret> {
+        if places.is_empty() {
+            return Vec::new();
+        }
+        let mut command = Command::new(helper);
+        command.arg(workers.max(1).to_string());
+        command.args(identities).arg("--");
+        for place in &places {
+            command.arg(&place.secret.file).arg(&place.temporary);
+        }
+        let output = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output();
+        let helper = helper.display();
+        let report = match output {
+            Ok(output) if output.status.success() => {
+                let report = Report::parse(&output.stdout, places.len());
+                if report.is_none() {
+                    problems.push(format!("agenix: unexpected output from {helper}"));
+                }
+                report
+            }
+            Ok(output) => {
+                let message = String::from_utf8_lossy(&output.stderr);
+                let message = message.trim().replace('\n', "; ");
+                let status = output.status;
+                problems.push(format!("agenix: {helper} {status}: {message}"));
+                None
+            }
+            // An installation without the helper keeps to age.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => {
+                problems.push(format!("agenix: cannot start {helper}: {error}"));
+                None
+            }
+        };
+        let Some(Report { complete, results }) = report else {
+            for place in &places {
+                let _ = remove(&place.temporary);
+            }
+            return places.into_iter().map(|place| place.secret).collect();
+        };
+        let mut left = Vec::new();
+        for (place, result) in places.into_iter().zip(results) {
+            match result {
+                Ok(()) => self.finish(root, &place, place.install(), problems),
+                Err(message) if complete => {
+                    self.finish(root, &place, Err(io::Error::other(message)), problems);
+                }
+                // age reads the identities that the helper did not, and
+                // says why when none of them opens the secret either.
+                Err(_) => {
+                    let _ = remove(&place.temporary);
+                    left.push(place.secret);
+                }
+            }
+        }
+        left
+    }
+
+    /// Start one `age` process per secret, with at most `workers` at once.
+    fn run_age(
+        &self,
+        root: &Path,
+        generation: u64,
+        workers: usize,
+        identities: &[PathBuf],
+        secrets: Vec<&Secret>,
+        problems: &mut Vec<String>,
+    ) {
+        let mut running = VecDeque::new();
+        for secret in secrets {
+            if running.len() >= workers.max(1) {
+                self.wait(root, running.pop_front().unwrap(), problems);
+            }
+            match self.start(root, generation, secret, identities) {
+                Ok(job) => running.push_back(job),
+                Err(error) => self.failed(root, secret, error, problems),
+            }
+        }
+        while let Some(job) = running.pop_front() {
+            self.wait(root, job, problems);
+        }
+    }
+
+    fn start<'a>(
+        &self,
+        root: &Path,
+        generation: u64,
+        secret: &'a Secret,
+        identities: &[PathBuf],
+    ) -> io::Result<Job<'a>> {
+        let place = self.place(root, generation, secret)?;
         // agenix decrypts under umask u=r,g=,o=. Making the file first
         // keeps it private just the same while age writes to it.
-        remove(&temporary)?;
         OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o400)
-            .open(&temporary)?;
+            .open(&place.temporary)?;
         let mut age = Command::new(&self.age);
         age.arg("--decrypt");
         for identity in identities {
@@ -206,28 +357,18 @@ impl Agenix {
         }
         let child = age
             .arg("-o")
-            .arg(&temporary)
+            .arg(&place.temporary)
             .arg(&secret.file)
             .env("LANG", &self.locale)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn();
-        Ok(Job {
-            secret,
-            target,
-            temporary,
-            child,
-        })
+        Ok(Job { place, child })
     }
 
-    fn finish(&self, root: &Path, job: Job<'_>, problems: &mut Vec<String>) {
-        let Job {
-            secret,
-            target,
-            temporary,
-            child,
-        } = job;
+    fn wait(&self, root: &Path, job: Job<'_>, problems: &mut Vec<String>) {
+        let Job { place, child } = job;
         let installed = child.and_then(Child::wait_with_output).and_then(|output| {
             if !output.status.success() {
                 let message = String::from_utf8_lossy(&output.stderr);
@@ -237,14 +378,29 @@ impl Agenix {
                     output.status
                 )));
             }
-            fs::set_permissions(&temporary, Permissions::from_mode(secret.mode))?;
-            chown(&temporary, Some(secret.uid), Some(secret.gid))?;
-            fs::rename(&temporary, &target)
+            place.install()
         });
-        if let Err(error) = installed {
-            let _ = remove(&temporary);
-            problems.push(format!("agenix: cannot decrypt {}: {error}", secret.name));
+        self.finish(root, &place, installed, problems);
+    }
+
+    fn finish(
+        &self,
+        root: &Path,
+        place: &Place<'_>,
+        installed: io::Result<()>,
+        problems: &mut Vec<String>,
+    ) {
+        match installed {
+            Ok(()) => self.link(root, place.secret, problems),
+            Err(error) => {
+                let _ = remove(&place.temporary);
+                self.failed(root, place.secret, error, problems);
+            }
         }
+    }
+
+    fn failed(&self, root: &Path, secret: &Secret, error: io::Error, problems: &mut Vec<String>) {
+        problems.push(format!("agenix: cannot decrypt {}: {error}", secret.name));
         self.link(root, secret, problems);
     }
 
@@ -321,7 +477,8 @@ chmod u+w "$out" && cat "$1" > "$out"
                 mounted = Some(m.mount_point.clone());
                 Ok(())
             };
-            agenix.install(&root, 2, mount, &mut problems);
+            // Without the helper every secret goes to age.
+            agenix.install(&root, 2, &root.join("agenix-decrypt"), mount, &mut problems);
             assert_eq!(mounted.as_deref(), Some("/run/agenix.d"));
             problems
         };

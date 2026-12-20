@@ -19,6 +19,9 @@ const STORE: &str = "/nix/store";
 
 const DELETIONS: &str = "/run/nftables/deletions.nft";
 
+/// Decrypts agenix's secrets in one process, beside the manager.
+const DECRYPT: &str = "/usr/lib/epitaph/agenix-decrypt";
+
 pub(super) const SYSCTL: &str = "systemd-sysctl.service";
 
 pub(super) struct Pending {
@@ -262,7 +265,8 @@ fn apply(
     if let Some(agenix) = &plan.agenix {
         let started = Instant::now();
         let workers = std::thread::available_parallelism().map_or(1, usize::from);
-        agenix.install(Path::new("/"), workers, mount_secrets, problems);
+        let helper = Path::new(DECRYPT);
+        agenix.install(Path::new("/"), workers, helper, mount_secrets, problems);
         *secrets = Some((agenix.secrets(), started.elapsed()));
     }
     let capabilities = |path: &Path, caps: &[u8]| {

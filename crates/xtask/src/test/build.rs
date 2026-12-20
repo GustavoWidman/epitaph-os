@@ -9,7 +9,7 @@ use std::thread;
 
 use super::catalog::{userspace_dir, Boot, BootKind, Image, Kernel, Suites, UserTest};
 use crate::commands::build::{
-    build_kernel, build_loader, build_translator, service_manager, Flavor,
+    build_kernel, build_loader, build_translator, helpers, service_manager, Flavor,
 };
 use crate::commands::image::assemble;
 use crate::disk::{
@@ -281,6 +281,7 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                 if fences {
                     programs.push(("journal-fences".into(), binaries.join("journal-fences")));
                 }
+                programs.extend(helpers(&init));
                 programs.push(("init".to_string(), init));
                 for system in systems {
                     let image = match system {
@@ -668,7 +669,7 @@ pub(super) fn build_programs(
     }
 
     let (mut service, init) = service_manager(target);
-    service.args(["--features", "activation-test"]);
+    service.args(["--features", "init/activation-test"]);
     if journal_crash {
         service.args(["--features", "journal/crash-test"]);
     }

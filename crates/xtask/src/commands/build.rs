@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::platform::Target;
@@ -71,21 +71,30 @@ pub(crate) fn build_kernel(
     )
 }
 
-/// The command that builds the service manager, and the file it makes. Its
+/// The command that builds the service manager and `agenix-decrypt`, its
+/// helper, and the file of the manager; [`helpers`] names the others. Its
 /// lockfile names the version of workspace crates, which releases raise, so it
-/// builds without `--locked`.
+/// builds without `--locked`. A feature of the manager is `init/<feature>`.
 pub(crate) fn service_manager(target: Target) -> (Command, PathBuf) {
     let dir = workspace_root().join("userspace").join("init");
     let mut command = Command::new("cargo");
     command
         .current_dir(&dir)
-        .args(["build", "--release", "--target", target.linux_target()]);
+        .args(["build", "--release", "--target", target.linux_target()])
+        .args(["-p", "init", "-p", "activation"])
+        .args(["--bin", "init", "--bin", "agenix-decrypt"]);
     let file = dir
         .join("target")
         .join(target.linux_target())
         .join("release")
         .join("init");
     (command, file)
+}
+
+/// The programs that go beside the manager `init` in `/usr/lib/epitaph`.
+pub(crate) fn helpers(init: &Path) -> Vec<(String, PathBuf)> {
+    let name = "agenix-decrypt";
+    vec![(name.into(), init.with_file_name(name))]
 }
 
 pub(crate) fn build_service_manager(target: Target) -> Result<PathBuf, String> {
