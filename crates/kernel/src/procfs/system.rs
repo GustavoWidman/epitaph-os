@@ -253,9 +253,60 @@ static SYS_NET_BRIDGE: Table = Table {
     ],
 };
 
+/// Epitaph interprets BPF programs. These JIT controls retain the values
+/// system administrators set but do not change how programs run.
+static JIT_ENABLE: AtomicU32 = AtomicU32::new(1);
+static JIT_HARDEN: AtomicU32 = AtomicU32::new(0);
+
+/// proc_dointvec accepts decimal, hexadecimal and octal, with EINVAL
+/// for overflow as well as for a value outside the setting's range.
+fn policy_value(text: &[u8]) -> vfs::Result<i32> {
+    let digits = ::cgroup::number::trimmed(text)?;
+    if digits.starts_with('+') {
+        return Err(abi::Errno::EINVAL);
+    }
+    ::cgroup::number::int(digits).map_err(|_| abi::Errno::EINVAL)
+}
+
+fn set_policy(setting: &AtomicU32, range: RangeInclusive<u32>, text: &[u8]) -> vfs::Result<()> {
+    let value = u32::try_from(policy_value(text)?).map_err(|_| abi::Errno::EINVAL)?;
+    if !range.contains(&value) {
+        return Err(abi::Errno::EINVAL);
+    }
+    setting.store(value, Ordering::Relaxed);
+    Ok(())
+}
+
+fn set_jit(setting: &AtomicU32, text: &[u8]) -> vfs::Result<()> {
+    process::require(Capability::SysAdmin)?;
+    set_policy(setting, 0..=2, text)
+}
+
+/// No perf events are available for this policy to restrict.
+static PERF_PARANOID: AtomicI32 = AtomicI32::new(2);
+
+/// This setting has no effect on native 64-bit mappings. Epitaph does
+/// not run processes with the 32-bit compatibility ABI.
+const COMPAT_MIN: u32 = if cfg!(target_arch = "aarch64") { 11 } else { 8 };
+static COMPAT_BITS: AtomicU32 = AtomicU32::new(COMPAT_MIN);
+
 static SYS_NET_CORE: Table = Table {
     id: 21,
     entries: &[
+        (
+            "bpf_jit_enable",
+            Entry::Control(|| limit(&JIT_ENABLE), |text| set_jit(&JIT_ENABLE, text)),
+        ),
+        (
+            "bpf_jit_harden",
+            Entry::Private(
+                || {
+                    process::require(Capability::SysAdmin)?;
+                    Ok(limit(&JIT_HARDEN))
+                },
+                |text| set_jit(&JIT_HARDEN, text),
+            ),
+        ),
         (
             "default_qdisc",
             Entry::Control(
@@ -719,6 +770,19 @@ static SYS_KERNEL: Table = Table {
         // There is nothing that the kernel goes on after.
         ("panic_on_oops", Entry::Control(|| line(1), ignore)),
         ("ns_last_pid", Entry::NextId(NextId::Pid)),
+        (
+            "perf_event_paranoid",
+            Entry::Control(
+                || format!("{}\n", PERF_PARANOID.load(Ordering::Relaxed)),
+                |text| {
+                    if process::cred().euid != 0 {
+                        return Err(abi::Errno::EPERM);
+                    }
+                    PERF_PARANOID.store(policy_value(text)?, Ordering::Relaxed);
+                    Ok(())
+                },
+            ),
+        ),
         ("pid_max", Entry::File(|| line(PID_MAX as u64))),
         ("poweroff_cmd", Entry::Command(Command::Poweroff)),
         ("printk", Entry::Control(printk, set_printk)),
@@ -867,6 +931,27 @@ static SYS_VM: Table = Table {
             Entry::Control(
                 || limit(&layout::RANDOM_BITS),
                 |text| set_within(&layout::RANDOM_BITS, layout::RANDOM_BITS_RANGE, text),
+            ),
+        ),
+        (
+            "mmap_rnd_compat_bits",
+            Entry::Private(
+                || Ok(limit(&COMPAT_BITS)),
+                |text| set_policy(&COMPAT_BITS, COMPAT_MIN..=16, text),
+            ),
+        ),
+        (
+            "nr_hugepages",
+            Entry::Control(
+                || line(0),
+                |text| {
+                    // No pool to grow. A valid request leaves the count at zero.
+                    core::str::from_utf8(text.trim_ascii())
+                        .ok()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .map(drop)
+                        .ok_or(abi::Errno::EINVAL)
+                },
             ),
         ),
         (
