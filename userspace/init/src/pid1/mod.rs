@@ -139,6 +139,7 @@ type Claim = (u32, bool);
 type Units = Manager<Snapshot<Disk>>;
 
 struct Init {
+    sysctl: Option<::activation::sysctl::Sysctl>,
     devices: udev::Database,
     manager: Units,
     warned_settings: bool,
@@ -244,7 +245,9 @@ impl Init {
         // Says that a manager with systemd's interfaces runs this system.
         let (host, first_boot, identity) = setup::host(&mut problems);
         let mut tmpfiles_done = false;
+        let mut sysctl = None;
         if let Ok(Some(activation)) = &mut pending {
+            sysctl = activation.sysctl.take();
             if let Some(rules) = activation.tmpfiles.take() {
                 crate::tools::tmpfiles::boot(rules.items, &host, &mut problems);
                 tmpfiles_done = !rules.residual;
@@ -268,6 +271,7 @@ impl Init {
         let seed = u64::from_str_radix(host.boot_id.get(..16).unwrap_or("0"), 16).unwrap_or(0);
         let (complaints, complain) = sys::socket_pair(libc::SOCK_DGRAM)?;
         let mut init = Init {
+            sysctl,
             devices: udev::Database::default(),
             manager: Manager::new(loader, sys::clock(), seed),
             warned_settings: false,
@@ -537,7 +541,20 @@ impl Init {
             Event::Request { client, .. } => *client,
             _ => None,
         };
+        let boot = self.sysctl.is_some() && matches!(event, Event::Request { client: None, .. });
         let mut actions = VecDeque::from(self.manager.handle(sys::clock(), event));
+        // A custom boot target may leave sysctl out of its transaction.
+        if boot {
+            let scheduled = actions.iter().any(|action| match action {
+                Action::JobNew { unit, .. } => {
+                    self.manager.name_of(*unit).as_str() == activation::SYSCTL
+                }
+                _ => false,
+            });
+            if !scheduled {
+                self.sysctl = None;
+            }
+        }
         if let Some(status) = self.manager.loader().files().take_status() {
             match status {
                 Ok(()) => self.say(None, 6, "using the generation's unit snapshot"),

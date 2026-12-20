@@ -1,13 +1,16 @@
 //! On a compiled disk /init names this executable directly. The profile
 //! selects both the manifest and the generation the /run links point at.
 
-use super::Init;
+use super::{Event, Init, Spawn, Task};
 use crate::sys;
+use activation::sysctl::Sysctl;
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use unit::config::{service::Type, Body};
+use unit::manager::Role;
 use unit::mount;
 use unit::name::Name;
 
@@ -15,7 +18,10 @@ const STORE: &str = "/nix/store";
 
 const DELETIONS: &str = "/run/nftables/deletions.nft";
 
+pub(super) const SYSCTL: &str = "systemd-sysctl.service";
+
 pub(super) struct Pending {
+    pub sysctl: Option<Sysctl>,
     pub tmpfiles: Option<activation::Tmpfiles>,
     directory: PathBuf,
     child: io::Result<Child>,
@@ -36,11 +42,11 @@ pub(super) fn activate(problems: &mut Vec<String>) -> io::Result<Option<Pending>
         .parent()
         .ok_or_else(|| io::Error::other("missing system profile"))?;
     let system = fs::canonicalize(profile)?;
-    let tmpfiles = match apply(&system, Path::new(&path), problems) {
-        Ok(tmpfiles) => tmpfiles,
+    let (tmpfiles, sysctl) = match apply(&system, Path::new(&path), problems) {
+        Ok(rules) => rules,
         Err(error) => {
             problems.push(format!("cannot activate the system: {error}"));
-            None
+            (None, None)
         }
     };
     let directory = system.join("epitaph-firewall");
@@ -53,6 +59,7 @@ pub(super) fn activate(problems: &mut Vec<String>) -> io::Result<Option<Pending>
         directory,
         child,
         tmpfiles,
+        sysctl,
     }))
 }
 
@@ -67,6 +74,53 @@ fn load(directory: &Path, file: &str) -> io::Result<Child> {
 }
 
 impl Init {
+    /// Intercept only the packaged no-argument command of the initial job.
+    /// Conditions, ordering and the rest of the service lifecycle stay with
+    /// the manager. A restart always gets the real executable.
+    pub(super) fn boot_sysctl(&mut self, spawn: &Spawn) -> Option<Event> {
+        if spawn.role != Role::Main || spawn.group.name.as_str() != SYSCTL {
+            return None;
+        }
+        let plan = self.sysctl.take()?;
+        let unit = spawn.unit;
+        let Body::Service(service) = &self.manager.config(unit).body else {
+            return None;
+        };
+        let Task::Run(command) = &spawn.task else {
+            return None;
+        };
+        // A drop-in can supply sysctl.extra or give the command its own
+        // view of /proc. Let the normal executor set up that environment.
+        let exec = &spawn.exec;
+        if service.kind != Type::Oneshot
+            || !service.remain_after_exit
+            || service.start.len() != 1
+            || !exec.credentials.is_empty()
+            || exec.user.is_some()
+            || exec.dynamic_user
+            || exec.bounding.is_some()
+            || exec.call_filter.is_some()
+            || exec.sandbox != Default::default()
+            || command.program != plan.program
+            || command.arguments.len() != 1
+        {
+            return None;
+        }
+        let name = &spawn.group.name;
+        if !plan.unchanged(Path::new("/")).unwrap_or(false) {
+            self.say(
+                Some(name),
+                6,
+                "sysctl configuration changed, running systemd-sysctl",
+            );
+            return None;
+        }
+        let success = plan.apply(Path::new("/proc/sys"), |priority, line| {
+            self.say(Some(name), priority, line);
+        });
+        Some(Event::OneshotFinished { unit, success })
+    }
+
     /// Called before the event loop can reap any children. wait_with_output
     /// drains both pipes even when one fills before the other.
     fn wait_firewall(&mut self, name: &Name, child: io::Result<Child>) -> io::Result<()> {
@@ -126,7 +180,7 @@ fn apply(
     system: &Path,
     path: &Path,
     problems: &mut Vec<String>,
-) -> io::Result<Option<activation::Tmpfiles>> {
+) -> io::Result<(Option<activation::Tmpfiles>, Option<Sysctl>)> {
     let manifest = fs::read_to_string(path)?;
     let (digest, mut plan) = activation::parse(&manifest)?;
     // A direct boot starts with devtmpfs alone. Mount proc first so we
@@ -183,7 +237,7 @@ fn apply(
         libc::MS_REMOUNT | libc::MS_BIND | store.flags,
         &store.data,
     )?;
-    Ok(plan.tmpfiles)
+    Ok((plan.tmpfiles, plan.sysctl))
 }
 
 fn options(list: &[String]) -> io::Result<mount::Options> {
