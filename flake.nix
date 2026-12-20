@@ -3,6 +3,8 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    home-manager.url = "github:nix-community/home-manager";
+    home-manager.inputs.nixpkgs.follows = "nixpkgs";
     flake-utils.url = "github:numtide/flake-utils";
     rust-overlay.url = "github:oxalica/rust-overlay";
     rust-overlay.inputs.nixpkgs.follows = "nixpkgs";
@@ -11,7 +13,7 @@
     systemd-boot-assets.inputs.flake-utils.follows = "flake-utils";
   };
 
-  outputs = { nixpkgs, flake-utils, rust-overlay, systemd-boot-assets, ... }:
+  outputs = { nixpkgs, home-manager, flake-utils, rust-overlay, systemd-boot-assets, ... }:
     let
       # The NixOS system that `modules` describe, for the Linux system
       # `target`, evaluated and held together on `system` with no builder of
@@ -34,6 +36,7 @@
         };
       # The machine of the `nixos` boot, under Epitaph's service manager and,
       # to compare it with, under systemd.
+      homeTests = [ home-manager.nixosModules.home-manager ./nixos/home-tests.nix ];
       tested = system: arch: modules:
         (nixos {
           inherit system;
@@ -196,10 +199,10 @@
         '';
       in {
         packages = {
-          nixos-x86_64 = tested system "x86_64" [ ./nixos/test-esp.nix ./nixos/agenix-tests.nix ./nixos/epitaph.nix ./nixos/compiled-tests.nix ];
-          nixos-aarch64 = tested system "aarch64" [ ./nixos/test-esp.nix ./nixos/agenix-tests.nix ./nixos/epitaph.nix ./nixos/compiled-tests.nix ];
-          nixos-x86_64-systemd = tested system "x86_64" [ ./nixos/test-esp.nix ./nixos/agenix-tests.nix ];
-          nixos-aarch64-systemd = tested system "aarch64" [ ./nixos/test-esp.nix ./nixos/agenix-tests.nix ];
+          nixos-x86_64 = tested system "x86_64" (homeTests ++ [ ./nixos/test-esp.nix ./nixos/agenix-tests.nix ./nixos/epitaph.nix ./nixos/compiled-tests.nix ]);
+          nixos-aarch64 = tested system "aarch64" (homeTests ++ [ ./nixos/test-esp.nix ./nixos/agenix-tests.nix ./nixos/epitaph.nix ./nixos/compiled-tests.nix ]);
+          nixos-x86_64-systemd = tested system "x86_64" (homeTests ++ [ ./nixos/test-esp.nix ./nixos/agenix-tests.nix ]);
+          nixos-aarch64-systemd = tested system "aarch64" (homeTests ++ [ ./nixos/test-esp.nix ./nixos/agenix-tests.nix ]);
           nixos-x86_64-server = tested system "x86_64" [ ./nixos/server.nix ];
           nixos-x86_64-server-epitaph = tested system "x86_64" [ ./nixos/server.nix ./nixos/epitaph.nix ./nixos/compiled-tests.nix ];
           nixos-aarch64-server = tested system "aarch64" [ ./nixos/server.nix ];

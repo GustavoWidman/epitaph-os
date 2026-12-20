@@ -70,7 +70,7 @@ let
     '';
 in
 {
-  imports = [ ./activation.nix ./prefetch.nix ./firewall.nix ./compiled-units.nix ./unit-scripts.nix ];
+  imports = [ ./register.nix ./activation.nix ./prefetch.nix ./firewall.nix ./compiled-units.nix ./unit-scripts.nix ];
 
   options.boot.epitaph.barriers = lib.mkOption {
     type = lib.types.enum [ "systemd" "narrow" ];
@@ -102,27 +102,6 @@ in
       # Even small wrappers such as Helix's need a foreign builder when
       # nixpkgs prefers to build them locally. Use the cache for them too.
       always-allow-substitutes = lib.mkDefault true;
-    };
-
-    # xtask supplies the registration separately because it includes the
-    # generation itself. Populate the store before the daemon can start.
-    systemd.services.register-nix-paths = lib.mkIf config.nix.enable {
-      description = "Register Nix store paths";
-      unitConfig = {
-        DefaultDependencies = false;
-        ConditionPathExists = "/nix-path-registration";
-      };
-      requiredBy = [ "sysinit.target" ];
-      before = [ "sysinit.target" "nix-daemon.socket" "nix-daemon.service" ];
-      after = [ "local-fs.target" "systemd-tmpfiles-setup.service" ];
-      serviceConfig = {
-        Type = "oneshot";
-        RemainAfterExit = true;
-      };
-      script = ''
-        ${lib.getExe' config.nix.package.out "nix-store"} --load-db < /nix-path-registration
-        rm /nix-path-registration
-      '';
     };
 
     # Journal directories supplied by the caller use systemd's disk format.

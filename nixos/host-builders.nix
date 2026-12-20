@@ -58,6 +58,7 @@ let
       inherit pkgs stdenv stdenvNoCC;
       inherit (host)
         buildEnv
+        lndir
         closureInfo
         nginx-config-formatter
         replaceVars
