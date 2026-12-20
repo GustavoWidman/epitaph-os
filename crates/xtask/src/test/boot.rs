@@ -283,7 +283,11 @@ impl Session {
             let esp = work_dir.join("esp.img");
             if matches!(
                 image,
-                Image::Disk | Image::Nixos | Image::NixosSystemd | Image::NixosFallback
+                Image::Disk
+                    | Image::Nixos
+                    | Image::NixosSystemd
+                    | Image::NixosMixed
+                    | Image::NixosFallback
             ) {
                 disk::test_esp(&esp)?;
                 drives.push(Drive {
@@ -359,6 +363,7 @@ impl Session {
             // leave the host otherwise.
             Image::Nixos
             | Image::NixosFallback
+            | Image::NixosMixed
             | Image::NixosLogin
             | Image::NixosSystemd
             | Image::Server
@@ -432,7 +437,11 @@ impl Session {
         let journal = matches!(
             boot.kind,
             BootKind::Image(
-                Image::Services | Image::Nixos | Image::NixosFallback | Image::ServerEpitaph
+                Image::Services
+                    | Image::Nixos
+                    | Image::NixosFallback
+                    | Image::NixosMixed
+                    | Image::ServerEpitaph
             )
         )
         .then(|| "epitaph.journal-writer=1".to_string());
