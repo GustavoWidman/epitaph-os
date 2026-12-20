@@ -10,23 +10,24 @@ use std::io::{self, Write};
 use std::os::unix::fs::{fchown, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct Spec {
     mutable_users: bool,
     groups: Vec<Group>,
     users: Vec<User>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct Group {
     name: String,
     gid: Option<u32>,
     members: Set<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct User {
     name: String,
     uid: Option<u32>,
@@ -43,16 +44,23 @@ struct User {
     initial_password: Option<String>,
     initial_hashed_password: Option<String>,
     expires: Option<String>,
-    sub_uid_ranges: Vec<Range>,
-    sub_gid_ranges: Vec<Range>,
+    sub_uid_ranges: Vec<UidRange>,
+    sub_gid_ranges: Vec<GidRange>,
     auto_sub_uid_gid_range: bool,
 }
 
-#[derive(Deserialize)]
-struct Range {
-    #[serde(alias = "startUid", alias = "startGid")]
-    start: u32,
-    count: u32,
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct UidRange {
+    start_uid: Option<u32>,
+    count: Option<u32>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct GidRange {
+    start_gid: Option<u32>,
+    count: Option<u32>,
 }
 
 fn read(root: &Path, path: &str) -> io::Result<String> {
@@ -446,13 +454,12 @@ fn subordinate(out: &Output<'_>, users: &[User], problems: &mut Vec<String>) -> 
     let mut gids = Vec::new();
     for user in users {
         let name = &user.name;
-        for (ranges, lines) in [
-            (&user.sub_uid_ranges, &mut uids),
-            (&user.sub_gid_ranges, &mut gids),
-        ] {
-            for r in ranges {
-                lines.push(format!("{name}:{}:{}", r.start, r.count));
-            }
+        let number = |value: Option<u32>| value.map(|n| n.to_string()).unwrap_or_default();
+        for r in &user.sub_uid_ranges {
+            uids.push(format!("{name}:{}:{}", number(r.start_uid), number(r.count)));
+        }
+        for r in &user.sub_gid_ranges {
+            gids.push(format!("{name}:{}:{}", number(r.start_gid), number(r.count)));
         }
         if user.auto_sub_uid_gid_range {
             let previous = pool.previous.get(name).copied();
