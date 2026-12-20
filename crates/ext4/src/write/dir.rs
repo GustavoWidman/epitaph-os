@@ -40,36 +40,6 @@ fn put_entry(block: &mut [u8], at: usize, ino: u32, rec_len: usize, name: &[u8],
     block[at + ENTRY_HEAD..at + ENTRY_HEAD + name.len()].copy_from_slice(name);
 }
 
-/// Adds an entry to the leaf entries `region` where some entry has room,
-/// and says whether it did.
-fn leaf_add(region: &mut [u8], name: &[u8], ino: u32, file_type: u8) -> Result<bool, Error> {
-    let need = entry_len(name.len());
-    let mut at = 0;
-    while at < region.len() {
-        let current = le32(region, at);
-        let rec_len = le16(region, at + 4) as usize;
-        let used = if current == 0 {
-            0
-        } else {
-            entry_len(region[at + 6] as usize)
-        };
-        if rec_len < entry_len(1) || at + rec_len > region.len() {
-            return Err(Error::Corrupt("directory entry"));
-        }
-        if current == 0 && rec_len >= need {
-            put_entry(region, at, ino, rec_len, name, file_type);
-            return Ok(true);
-        }
-        if current != 0 && rec_len - used >= need {
-            set16(region, at + 4, used as u16);
-            put_entry(region, at + used, ino, rec_len - used, name, file_type);
-            return Ok(true);
-        }
-        at += rec_len;
-    }
-    Ok(false)
-}
-
 impl<S: BlockSource> Filesystem<S> {
     fn csum(&self) -> bool {
         self.sb.csum_seed.is_some()
@@ -87,6 +57,59 @@ impl<S: BlockSource> Filesystem<S> {
         } else {
             0
         }
+    }
+
+    /// A leaf read from the transaction is already trusted. A hundred
+    /// edits to the same leaf need just one checksum, before commit.
+    fn changed_leaf(&mut self, dir: &Inode, physical: u64) -> Result<(), Error> {
+        if self.csum() {
+            self.state()?.txn.leaves.insert(physical, dir.csum_seed);
+        }
+        Ok(())
+    }
+
+    /// Finds room and inserts in one pass. Take a writable copy only if
+    /// the name fits, so a full leaf stays out of the transaction.
+    fn add_to_leaf(
+        &mut self,
+        dir: &Inode,
+        logical: u64,
+        name: &[u8],
+        ino: u32,
+        file_type: u8,
+    ) -> Result<bool, Error> {
+        let physical = self.dir_physical(dir, logical)?;
+        let need = entry_len(name.len());
+        let mut space = None;
+        {
+            let block = self.read_block(physical)?;
+            if self.is_index_block(dir, logical, &block) {
+                return Err(Error::Corrupt("htree leaf"));
+            }
+            let region = self.leaf_entries(dir, &block)?;
+            walk(region, self.sb.inodes_count, |at, entry| {
+                let used = if entry.ino == 0 {
+                    0
+                } else {
+                    entry_len(entry.name.len())
+                };
+                if entry.len - used >= need {
+                    space = Some((at, used, entry.len - used));
+                    return Ok(false);
+                }
+                Ok(true)
+            })?;
+        }
+        let Some((at, used, len)) = space else {
+            return Ok(false);
+        };
+        let block = self.block_mut(physical)?;
+        if used != 0 {
+            set16(block, at + 4, used as u16);
+        }
+        put_entry(block, at + used, ino, len, name, file_type);
+        self.changed_leaf(dir, physical)?;
+        Ok(true)
     }
 
     /// Writes the checksum tail of leaf block `block` of `dir`.
@@ -245,17 +268,7 @@ impl<S: BlockSource> Filesystem<S> {
         let region = self.leaf_region();
         let blocks = dir.size / bs;
         for logical in 0..blocks {
-            let physical = self.dir_physical(dir, logical)?;
-            let fits = {
-                let block = self.read_block(physical)?;
-                self.leaf_entries(dir, &block)?;
-                has_room(&block[..region], name.len())?
-            };
-            if fits {
-                let mut block = self.block_mut(physical)?.to_vec();
-                leaf_add(&mut block[..region], name, ino, file_type)?;
-                self.seal_leaf(dir, &mut block);
-                self.block_mut(physical)?.copy_from_slice(&block);
+            if self.add_to_leaf(dir, logical, name, ino, file_type)? {
                 return Ok(());
             }
         }
@@ -362,7 +375,7 @@ impl<S: BlockSource> Filesystem<S> {
             set32(&mut root, at + 4, logical as u32);
         }
         self.seal_index(dir, &mut root, ROOT_ENTRIES_AT);
-        self.block_mut(root_physical)?.copy_from_slice(&root);
+        self.block_new(root_physical)?.copy_from_slice(&root);
         Ok(())
     }
 
@@ -407,20 +420,11 @@ impl<S: BlockSource> Filesystem<S> {
         let hash = self.hash(kind, name);
         let (path, leaf) = self.htree_path(dir, hash)?;
         let region = self.leaf_region();
-        let physical = self.dir_physical(dir, leaf)?;
-        let mut block = {
-            let block = self.read_block(physical)?;
-            if self.is_index_block(dir, leaf, &block) {
-                return Err(Error::Corrupt("htree leaf"));
-            }
-            self.leaf_entries(dir, &block)?;
-            block.to_vec()
-        };
-        if leaf_add(&mut block[..region], name, ino, file_type)? {
-            self.seal_leaf(dir, &mut block);
-            self.block_mut(physical)?.copy_from_slice(&block);
+        if self.add_to_leaf(dir, leaf, name, ino, file_type)? {
             return Ok(());
         }
+        let physical = self.dir_physical(dir, leaf)?;
+        let block = self.read_block(physical)?;
         // Split the leaf by hash, about half the bytes each way.
         let mut entries = Vec::new();
         walk(&block[..region], self.sb.inodes_count, |_, raw| {
@@ -434,6 +438,7 @@ impl<S: BlockSource> Filesystem<S> {
             }
             Ok(true)
         })?;
+        drop(block);
         entries.push(Moved {
             ino,
             name: name.to_vec(),
@@ -638,19 +643,18 @@ impl<S: BlockSource> Filesystem<S> {
             self.dir_uninline(dir)?;
         }
         let (physical, at, previous) = self.find_entry(dir, name)?.ok_or(Error::NotFound)?;
-        let mut block = self.read_block(physical)?.to_vec();
-        let ino = le32(&block, at);
+        let block = self.block_mut(physical)?;
+        let ino = le32(block, at);
         let file_type = block[at + 7];
-        let rec_len = le16(&block, at + 4);
+        let rec_len = le16(block, at + 4);
         match previous {
             Some(before) => {
-                let merged = le16(&block, before + 4) + rec_len;
-                set16(&mut block, before + 4, merged);
+                let merged = le16(block, before + 4) + rec_len;
+                set16(block, before + 4, merged);
             }
-            None => set32(&mut block, at, 0),
+            None => set32(block, at, 0),
         }
-        self.seal_leaf(dir, &mut block);
-        self.block_mut(physical)?.copy_from_slice(&block);
+        self.changed_leaf(dir, physical)?;
         Ok((ino, file_type))
     }
 
@@ -667,12 +671,11 @@ impl<S: BlockSource> Filesystem<S> {
             self.dir_uninline(dir)?;
         }
         let (physical, at, _) = self.find_entry(dir, name)?.ok_or(Error::NotFound)?;
-        let mut block = self.read_block(physical)?.to_vec();
-        let old = le32(&block, at);
-        set32(&mut block, at, ino);
+        let block = self.block_mut(physical)?;
+        let old = le32(block, at);
+        set32(block, at, ino);
         block[at + 7] = file_type;
-        self.seal_leaf(dir, &mut block);
-        self.block_mut(physical)?.copy_from_slice(&block);
+        self.changed_leaf(dir, physical)?;
         Ok(old)
     }
 
@@ -720,28 +723,4 @@ impl<S: BlockSource> Filesystem<S> {
         inode.block = [0; BLOCK_LEN];
         Ok(())
     }
-}
-
-/// Whether some entry of leaf entries `region` has room for a name of
-/// `name_len` bytes.
-fn has_room(region: &[u8], name_len: usize) -> Result<bool, Error> {
-    let need = entry_len(name_len);
-    let mut at = 0;
-    while at + ENTRY_HEAD <= region.len() {
-        let ino = le32(region, at);
-        let rec_len = le16(region, at + 4) as usize;
-        if rec_len < entry_len(1) || at + rec_len > region.len() {
-            return Err(Error::Corrupt("directory entry"));
-        }
-        let used = if ino == 0 {
-            0
-        } else {
-            entry_len(region[at + 6] as usize)
-        };
-        if rec_len - used >= need {
-            return Ok(true);
-        }
-        at += rec_len;
-    }
-    Ok(false)
 }

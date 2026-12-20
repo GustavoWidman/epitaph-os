@@ -378,6 +378,7 @@ impl<S: BlockSource> Filesystem<S> {
             .collect();
         for block in stale {
             state.txn.blocks.remove(&block);
+            state.txn.leaves.remove(&block);
         }
         state.freed.insert(start, len);
         Ok(())
