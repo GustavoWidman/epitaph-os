@@ -221,7 +221,7 @@ impl Init {
         #[cfg(feature = "activation-test")]
         activation_watch::arm()?;
         let mut problems = Vec::new();
-        let firewall = activation::activate(&mut problems);
+        let mut pending = activation::activate(&mut problems);
         problems.extend(setup::mount_kernel_filesystems());
         setup::datagram_queues();
         std::env::set_current_dir("/")?;
@@ -245,6 +245,13 @@ impl Init {
         }
         // Says that a manager with systemd's interfaces runs this system.
         let (host, first_boot, identity) = setup::host(&mut problems);
+        let mut tmpfiles_done = false;
+        if let Ok(Some(activation)) = &mut pending {
+            if let Some(rules) = activation.tmpfiles.take() {
+                crate::tools::tmpfiles::boot(rules.items, &host, &mut problems);
+                tmpfiles_done = !rules.residual;
+            }
+        }
         if let Err(error) = setup::install_translator(&host) {
             problems.push(format!("cannot install the translator: {error}"));
         }
@@ -314,11 +321,26 @@ impl Init {
             .filter_map(Name::parse)
             .next_back()
             .unwrap_or_else(|| Name::new("default.target"));
-        if let Err(error) = firewall.and_then(|pending| {
+        if let Err(error) = pending.and_then(|pending| {
             if let Some(pending) = pending {
                 // Load and link the boot graph while nft runs. No transaction
                 // can dispatch a unit until at least one ruleset is in force.
                 init.manager.look_up(&wanted);
+                if tmpfiles_done {
+                    // The upstream units accept partial tmpfiles failures.
+                    // Keep them active for ordering, reload and manual restart.
+                    for unit in [
+                        "systemd-tmpfiles-setup-dev-early.service",
+                        "systemd-tmpfiles-setup-dev.service",
+                        "systemd-tmpfiles-setup.service",
+                    ] {
+                        let name = Name::new(unit);
+                        if !init.manager.completed_oneshot(&name, true) {
+                            init.log
+                                .say(Some(&name), 3, "expected a persistent oneshot service");
+                        }
+                    }
+                }
                 init.record_firewall(pending)?;
             }
             Ok(())

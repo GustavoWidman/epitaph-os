@@ -1,7 +1,7 @@
 //! The command-line tools, by the names systemd gives them.
 
 mod notify;
-mod tmpfiles;
+pub(crate) mod tmpfiles;
 
 use std::os::unix::process::CommandExt;
 use std::process::Command;

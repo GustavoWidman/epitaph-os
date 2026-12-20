@@ -18,6 +18,16 @@ if [ "$(cat /etc/test-suite)" = nixos ]; then
     test -f /run/current-system/epitaph-unit-scripts
     systemctl cat nginx.service | grep -Eq '^ExecStartPre=/nix/store/[^/]+/bin/nginx -c .* -t$'
 
+    # A completed oneshot has no current PID either way. ExecMainPID
+    # remembers even a short-lived command after it exits.
+    for unit in systemd-tmpfiles-setup.service systemd-tmpfiles-setup-dev.service systemd-tmpfiles-setup-dev-early.service; do
+        systemctl is-active "$unit"
+        test "$(systemctl show -P ExecMainPID "$unit")" = 0
+    done
+    systemctl is-active local-fs-pre.target
+    test "$(stat -c '%a:%G' /run/utmp)" = 664:utmp
+    test "$(readlink /var/run)" = ../run
+
     # Check the installed order directly. The order in which nginx and
     # udevd finish can vary with CPU and disk load.
     narrow() {
