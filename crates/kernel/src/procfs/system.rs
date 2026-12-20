@@ -74,6 +74,7 @@ pub(super) static ROOT: Table = Table {
         ("locks", Entry::File(locks::table)),
         ("meminfo", Entry::File(meminfo)),
         ("partitions", Entry::File(partitions)),
+        ("pressure", Entry::Dir(&PRESSURE)),
         #[cfg(feature = "profile")]
         ("profile", Entry::Control(String::new, profile::control)),
         ("softirqs", Entry::File(crate::irq::count::softirqs)),
@@ -85,6 +86,15 @@ pub(super) static ROOT: Table = Table {
         ("uptime", Entry::File(uptime)),
         ("version", Entry::File(version)),
         ("vmstat", Entry::File(vmstat)),
+    ],
+};
+
+pub(super) static PRESSURE: Table = Table {
+    id: 23,
+    entries: &[
+        ("cpu", Entry::Pressure(pressure::Resource::Cpu)),
+        ("io", Entry::Pressure(pressure::Resource::Io)),
+        ("memory", Entry::Pressure(pressure::Resource::Memory)),
     ],
 };
 
