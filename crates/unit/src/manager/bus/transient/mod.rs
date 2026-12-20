@@ -3,13 +3,14 @@
 
 mod credentials;
 mod exec;
+mod kinds;
 mod process;
 mod resources;
 mod sandbox;
 mod unit;
 
 use process::process_setting;
-use resources::{format_device_allow, resource, update_device_allow};
+use resources::{format_device_allow, prefixes, resource, update_device_allow, update_prefixes};
 use std::collections::HashSet;
 
 use dbus::Value;
@@ -165,7 +166,8 @@ impl Transient {
             .ok_or_else(invalid)?;
         let kind = name.kind();
         match kind {
-            Kind::Service | Kind::Scope => {}
+            Kind::Service | Kind::Scope | Kind::Socket | Kind::Mount | Kind::Path | Kind::Timer => {
+            }
             Kind::Slice if slice(id) => {}
             Kind::Slice => return Err(invalid()),
             _ => {
@@ -193,11 +195,17 @@ impl Transient {
                 return Err((Error::InvalidArgs, "Scope has no PIDs. Refusing.".into()));
             }
         }
+        let cgroup = matches!(
+            kind,
+            Kind::Service | Kind::Scope | Kind::Socket | Kind::Slice
+        );
         let private = own_section(kind).ok_or_else(invalid)?;
         let mut add_ref = false;
         let mut exec_reset = HashSet::new();
         let mut context = exec::Context::default();
         let mut credential_slots: [Vec<usize>; 2] = Default::default();
+        let mut ip = Default::default();
+        let mut ip_slots = std::collections::BTreeMap::new();
         let mut devices = Vec::new();
         let mut device_slot: Option<usize> = None;
         let mut lines: Vec<(&'static str, Option<String>)> = Vec::new();
@@ -234,7 +242,9 @@ impl Transient {
                     add_ref = boolean(value)?;
                     continue;
                 }
-                "LoadCredential" | "SetCredential" if kind == Kind::Service => {
+                "LoadCredential" | "SetCredential"
+                    if matches!(kind, Kind::Service | Kind::Socket | Kind::Mount) =>
+                {
                     let line = credentials::setting(key, value)?;
                     let index = usize::from(key == "SetCredential");
                     // The file reader clears both lists for an empty assignment.
@@ -251,7 +261,13 @@ impl Transient {
                     lines.push((private, Some(line)));
                     continue;
                 }
-                "DeviceAllow" => {
+                "IPAddressAllow" | "IPAddressDeny" if cgroup => {
+                    update_prefixes(key, value, &mut ip)?;
+                    ip_slots.insert(key, lines.len());
+                    lines.push((private, None));
+                    continue;
+                }
+                "DeviceAllow" if cgroup => {
                     update_device_allow(value, &mut devices)?;
                     if let Some(prev) = device_slot {
                         lines[prev].1 = None;
@@ -267,12 +283,22 @@ impl Transient {
                         }
                         continue;
                     }
-                    if let Some(line) = resource(key, value)? {
+                    if let Some(line) = kinds::setting(kind, key, value)? {
+                        line
+                    } else if matches!(kind, Kind::Timer | Kind::Path) {
+                        if key == "ExecStart" {
+                            return Err(invalid());
+                        }
+                        return Err(read_only(key));
+                    } else if let Some(line) = resource(kind, key, value)? {
                         if line.is_empty() {
                             continue;
                         }
                         line
-                    } else if matches!(kind, Kind::Service | Kind::Scope) {
+                    } else if matches!(
+                        kind,
+                        Kind::Service | Kind::Scope | Kind::Socket | Kind::Mount
+                    ) {
                         process_setting(kind, key, value, &mut exec_reset, &mut context)?
                     } else {
                         return Err(read_only(key));
@@ -282,6 +308,9 @@ impl Transient {
             if !line.is_empty() {
                 lines.push((private, Some(line)));
             }
+        }
+        for (key, slot) in ip_slots {
+            lines[slot].1 = Some(prefixes(key, &ip));
         }
         if let Some(slot) = device_slot {
             lines[slot].1 = Some(format_device_allow(&devices)?);
@@ -337,7 +366,8 @@ impl Settings {
         // Leave room for ".d" in the directory component.
         if name.is_template()
             || name.as_str().len() + 2 > 255
-            || !(matches!(name.kind(), Kind::Service | Kind::Scope) || slice(name.as_str()))
+            || !(matches!(name.kind(), Kind::Service | Kind::Scope | Kind::Socket)
+                || slice(name.as_str()))
         {
             return Err(invalid());
         }
@@ -352,14 +382,21 @@ impl Settings {
         let mut files: Vec<Source> = Vec::new();
         let mut devices = unit.resources.devices.allow.clone();
         let mut device_changed = false;
+        let mut ip = unit.resources.ip.clone();
+        let mut ip_changed = std::collections::BTreeSet::new();
         for item in properties {
             let (key, value) = property(item)?;
+            if matches!(key, "IPAddressAllow" | "IPAddressDeny") {
+                update_prefixes(key, value, &mut ip)?;
+                ip_changed.insert(key);
+                continue;
+            }
             if key == "DeviceAllow" {
                 update_device_allow(value, &mut devices)?;
                 device_changed = true;
                 continue;
             }
-            let line = resource(key, value)?.ok_or_else(|| read_only(key))?;
+            let line = resource(name.kind(), key, value)?.ok_or_else(|| read_only(key))?;
             if line.is_empty() {
                 continue;
             }
@@ -373,6 +410,13 @@ impl Settings {
             } else {
                 files.push(Source { path, text });
             }
+        }
+        for key in ip_changed {
+            let line = prefixes(key, &ip);
+            files.push(Source {
+                path: format!("{dir}/{name}.d/50-{key}.conf"),
+                text: format!("{DROP_IN}[{section}]\n{line}\n"),
+            });
         }
         if device_changed {
             let line = format_device_allow(&devices)?;

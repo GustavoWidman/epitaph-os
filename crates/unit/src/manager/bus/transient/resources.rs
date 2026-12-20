@@ -2,8 +2,50 @@ use super::*;
 
 // None means this isn't a resource property. Some deprecated accounting
 // switches are accepted by systemd without writing a setting.
-pub(super) fn resource(key: &str, value: &Value) -> Result<Option<String>, Failure> {
+pub(super) fn resource(kind: Kind, key: &str, value: &Value) -> Result<Option<String>, Failure> {
+    if !matches!(
+        kind,
+        Kind::Service | Kind::Scope | Kind::Socket | Kind::Slice
+    ) {
+        return Ok(None);
+    }
+    if kind == Kind::Socket
+        && matches!(
+            key,
+            "ManagedOOMSwap"
+                | "ManagedOOMMemoryPressure"
+                | "ManagedOOMMemoryPressureLimit"
+                | "ManagedOOMMemoryPressureDurationUSec"
+                | "OOMRules"
+                | "Delegate"
+                | "DelegateControllers"
+                | "DelegateSubgroup"
+        )
+    {
+        return Err(bad(format!("Cannot set {key} for this unit type")));
+    }
     let line = match key {
+        "MemoryZSwapWriteback" => format!("{key}={}", yes_no(value)?),
+        "MemoryHighScale"
+        | "MemoryMaxScale"
+        | "MemorySwapMaxScale"
+        | "MemoryZSwapMaxScale"
+        | "TasksMaxScale" => {
+            let U32(n) = value else { return Err(invalid()) };
+            let scaled = scale_to_permyriad(*n);
+            if (scaled == 0
+                && matches!(key, "MemoryHighScale" | "MemoryMaxScale" | "TasksMaxScale"))
+                || (*n == u32::MAX && key == "TasksMaxScale")
+            {
+                return Err(bad(format!("Value specified in {key} is out of range")));
+            }
+            format!(
+                "{}={}.{:02}%",
+                key.trim_end_matches("Scale"),
+                scaled / 100,
+                scaled % 100
+            )
+        }
         "MemoryPressureWatch" | "CPUPressureWatch" | "IOPressureWatch" => {
             let watch = PressureWatch::parse(string(value)?).ok_or_else(invalid)?;
             format!("{key}={}", watch.as_str())
@@ -230,4 +272,70 @@ pub(super) fn format_device_allow(devices: &[DeviceRule]) -> Result<String, Fail
         text.push('\n');
     }
     Ok(text)
+}
+
+// The reset at the start of each drop-in replaces inherited prefixes.
+// Keep the whole list until the last update so repeated additions stay linear.
+pub(super) fn update_prefixes(
+    key: &str,
+    value: &Value,
+    ip: &mut crate::config::resources::IpFilter,
+) -> Result<(), Failure> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let list = if key == "IPAddressAllow" {
+        &mut ip.allow
+    } else {
+        &mut ip.deny
+    };
+    let entries = array(value, "(iayu)")?;
+    if entries.is_empty() {
+        list.clear()
+    }
+    for entry in entries {
+        let [I32(family), Bytes(bytes), U32(len)] = fields(entry)? else {
+            return Err(invalid());
+        };
+        let (address, width, label) = match *family {
+            2 => (
+                IpAddr::V4(Ipv4Addr::from(
+                    <[u8; 4]>::try_from(bytes.as_slice())
+                        .map_err(|_| bad("Invalid address size"))?,
+                )),
+                32,
+                "AF_INET",
+            ),
+            10 => (
+                IpAddr::V6(Ipv6Addr::from(
+                    <[u8; 16]>::try_from(bytes.as_slice())
+                        .map_err(|_| bad("Invalid address size"))?,
+                )),
+                128,
+                "AF_INET6",
+            ),
+            _ => return Err(bad(format!("Unknown address family {family}"))),
+        };
+        if *len > width {
+            return Err(bad(format!(
+                "Prefix length {len} too large for address family {label}."
+            )));
+        }
+        list.push((address, *len as u8));
+    }
+    Ok(())
+}
+
+pub(super) fn prefixes(key: &str, ip: &crate::config::resources::IpFilter) -> String {
+    let list = if key == "IPAddressAllow" {
+        &ip.allow
+    } else {
+        &ip.deny
+    };
+    let mut seen = HashSet::new();
+    let mut text = format!("{key}=");
+    for &(address, len) in list {
+        if seen.insert((address, len)) {
+            text.push_str(&format!("\n{key}={address}/{len}"));
+        }
+    }
+    text
 }
