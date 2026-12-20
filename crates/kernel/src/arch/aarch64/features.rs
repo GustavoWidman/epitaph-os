@@ -2,7 +2,7 @@
 
 use core::arch::asm;
 
-use abi::aarch64::hwcap::{Register::*, Registers};
+use abi::aarch64::hwcap::{Register::*, Registers, Source};
 use spin::Once;
 
 use crate::percpu::{self, MAX_CPUS};
@@ -81,6 +81,11 @@ fn common() -> &'static Registers {
             .filter(|(id, _)| online.contains(*id));
         Registers::common(cpus.map(|(_, cpu)| &cpu.get().unwrap().ids))
     })
+}
+
+/// Whether every CPU has the CRC32 instructions.
+pub(crate) fn has_crc32() -> bool {
+    common().supports(Source::Id(Isar0, 16, 1))
 }
 
 pub(crate) fn hwcaps() -> [u64; 3] {

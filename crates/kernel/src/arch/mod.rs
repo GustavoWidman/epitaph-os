@@ -26,6 +26,18 @@ pub type UserContext = <CurrentArch as User>::UserContext;
 pub type Registers = contract::debug::Registers<CurrentArch>;
 pub type Breakpoints = <CurrentArch as Debug>::Breakpoints;
 
+/// Whether every CPU that is up has instructions for CRC-32C: the CRC32
+/// extension on AArch64, SSE 4.2 on x86-64.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn has_crc32c() -> bool {
+    aarch64::features::has_crc32()
+}
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn has_crc32c() -> bool {
+    const SSE4_2: u32 = 1 << 20;
+    core::arch::x86_64::__cpuid(1).ecx & SSE4_2 != 0
+}
+
 #[cfg(all(target_arch = "aarch64", feature = "ktest"))]
 pub(crate) fn run_probe() -> ! {
     aarch64::run_probe()

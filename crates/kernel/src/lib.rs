@@ -155,6 +155,7 @@ fn finish_boot() {
     if test::probes() {
         arch::run_probe()
     }
+    checksum_with_instructions();
     device::probe();
     psi::start();
     sched::load::start();
@@ -163,10 +164,20 @@ fn finish_boot() {
 
 #[cfg(not(feature = "ktest"))]
 fn finish_boot() {
+    checksum_with_instructions();
     device::probe();
     psi::start();
     sched::load::start();
     process::start_init()
+}
+
+/// Has ext4 compute its checksums with the CPU's CRC-32C instructions, once
+/// every CPU is up and before any file system is read.
+fn checksum_with_instructions() {
+    if arch::has_crc32c() {
+        // SAFETY: every CPU has them, and no CPU comes up after this.
+        unsafe { ext4::use_crc_instructions() }
+    }
 }
 
 pub fn panic(info: &PanicInfo<'_>) -> ! {
