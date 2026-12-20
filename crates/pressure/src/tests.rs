@@ -110,7 +110,9 @@ fn a_watch_tells_once_until_rearmed() {
     assert!(!watch.tells(States::of(State::CpuSome)));
     assert!(watch.tells(some));
     assert!(!watch.tells(some));
+    assert!(watch.told());
     watch.rearm();
+    assert!(!watch.told());
     assert!(watch.tells(some | States::of(State::NonIdle)));
 }
 
@@ -245,4 +247,31 @@ fn pressure_trigger_limits_and_rate() {
     assert_eq!(t.pending(), Some(600 * MS));
     assert!(t.update(600 * MS, 200 * MS));
     assert!(!t.update(1200 * MS, 200 * MS));
+}
+
+#[test]
+fn rolling_window_counts_the_remaining_fraction_of_previous_stalls() {
+    let limit = Threshold::parse(Resource::Cpu, b"some 100000 500000", true).unwrap();
+    let mut t = Trigger::new(limit, 0, 0);
+    assert!(!t.update(510 * MS, 80 * MS));
+    // The new 40 ms plus 80% of the previous 80 ms crosses 100 ms.
+    assert!(t.update(610 * MS, 120 * MS));
+}
+
+#[test]
+fn resuming_skips_stalls_in_the_disabled_interval() {
+    let mut avg = Averages::new(1, 0);
+    avg.update(PERIOD, |_| stalled(PERIOD, PERIOD));
+    avg.resume(|_| stalled(2 * PERIOD, 2 * PERIOD));
+    avg.update(3 * PERIOD, |_| stalled(3 * PERIOD, 3 * PERIOD));
+    assert_eq!(avg.time(State::CpuSome), 2 * PERIOD);
+}
+
+#[test]
+fn quiet_windows_expire_stalls_without_polling() {
+    let limit = Threshold::parse(Resource::Io, b"some 100000 500000", true).unwrap();
+    let mut t = Trigger::new(limit, 0, 0);
+    assert!(!t.update(80 * MS, 80 * MS));
+    assert!(!t.update(2000 * MS, 120 * MS));
+    assert!(t.update(2060 * MS, 180 * MS));
 }

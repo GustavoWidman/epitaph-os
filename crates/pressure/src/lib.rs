@@ -437,6 +437,11 @@ impl Watch {
             && !self.told.swap(true, Ordering::AcqRel)
     }
 
+    /// Whether this watch has fired since its last rearm.
+    pub fn told(&self) -> bool {
+        self.told.load(Ordering::Acquire)
+    }
+
     /// Has the next change that `tells` tell again. A watcher looks at the
     /// states after this, for those that came before.
     pub fn rearm(&self) {
