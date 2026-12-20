@@ -85,7 +85,7 @@ enum Outcome {
 /// How a test process ended, before it is judged.
 enum End {
     Exited(ExitStatus),
-    TimedOut,
+    TimedOut(Duration),
     SpawnFailed(io::Error),
 }
 
@@ -128,7 +128,13 @@ fn main() {
         record(&mut console, &format!("test {name} start"));
         profile("start");
         let start = Instant::now();
-        let end = run(command, &path);
+        // The pressure sample itself spans ten seconds, in addition
+        // to setup, checking triggers and removing the group.
+        let mut limit = deadline();
+        if name == "psi_cpu" {
+            limit += Duration::from_secs(10);
+        }
+        let end = run(command, &path, limit);
         let ms = start.elapsed().as_millis();
         profile("stop");
         let output = fs::read(OUTPUT_PATH).unwrap_or_default();
@@ -374,7 +380,7 @@ fn discover() -> Vec<(String, Command)> {
         .collect()
 }
 
-fn run(mut command: Command, path: &OsStr) -> End {
+fn run(mut command: Command, path: &OsStr, limit: Duration) -> End {
     let output = match File::create(OUTPUT_PATH) {
         Ok(file) => file,
         Err(err) => return End::SpawnFailed(err),
@@ -395,7 +401,7 @@ fn run(mut command: Command, path: &OsStr) -> End {
         .stderr(stderr)
         .spawn();
     match child {
-        Ok(child) => wait(child),
+        Ok(child) => wait(child, limit),
         Err(err) => End::SpawnFailed(err),
     }
 }
@@ -409,8 +415,8 @@ fn deadline() -> Duration {
         .map_or(DEFAULT_DEADLINE, Duration::from_millis)
 }
 
-fn wait(mut child: Child) -> End {
-    let deadline = Instant::now() + deadline();
+fn wait(mut child: Child, limit: Duration) -> End {
+    let deadline = Instant::now() + limit;
     loop {
         reap_orphans(child.id());
         match child.try_wait() {
@@ -418,7 +424,7 @@ fn wait(mut child: Child) -> End {
             Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return End::TimedOut;
+                return End::TimedOut(limit);
             }
             Ok(None) => thread::sleep(POLL_INTERVAL),
             Err(err) => {
@@ -467,7 +473,7 @@ fn judge(end: End, output: &str) -> Outcome {
             (None, Some(signal)) => format!("killed by signal {signal}"),
             (None, None) => format!("{status}"),
         },
-        End::TimedOut => format!("timed out after {} ms", deadline().as_millis()),
+        End::TimedOut(limit) => format!("timed out after {} ms", limit.as_millis()),
         End::SpawnFailed(err) => format!("could not run: {err}"),
     };
     Outcome::Fail(match last_line {
