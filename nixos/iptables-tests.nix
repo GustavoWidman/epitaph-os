@@ -50,7 +50,7 @@ in
         -m multiport --dports 9122:9124,9126 -j REJECT --reject-with tcp-reset
     '';
     extraStopCommands = ''
-      nft list table inet epitaph-fallback
+      if test -e /run/check-reload; then nft list table inet epitaph-fallback; fi
       ip46tables -D OUTPUT -p tcp -m owner --uid-owner visitor -m conntrack --ctdir ORIGINAL \
         -m multiport --dports 9122:9124,9126 -j REJECT --reject-with tcp-reset 2>/dev/null || true
     '';

@@ -24,6 +24,11 @@ closed() {
     connect 127.0.0.1 9123 || fail "listener not ready"
     ! limit=0.3 connect 10.92.0.1 9123 "$over" || fail "fallback exposed listener"
 }
+stopped() {
+    test "$(systemctl show -P ActiveState firewall)" = inactive
+    ! nft list table inet epitaph-fallback 2>/dev/null || fail "fallback survived stop"
+    connect 10.92.0.1 9125 "$over" || fail "stop left a port blocked"
+}
 open() {
     systemctl is-active firewall
     ! nft list table inet epitaph-fallback 2>/dev/null || fail "fallback still installed"
@@ -57,21 +62,35 @@ if connect 127.0.0.1 9123 "$visitor"; then
 else
     test "$?" = 1 || fail "owner rule did not reject immediately"
 fi
+grep -qx 'X-ReloadIfChanged=true' "$system/etc/systemd/system/firewall.service"
 systemctl daemon-reload
+touch /run/check-reload
 systemctl reload firewall
 open
 touch /run/fail-firewall
 ! systemctl reload firewall || fail "bad reload succeeded"
 closed
+rm /run/check-reload
 systemctl stop firewall
-closed
+stopped
 ! systemctl start firewall || fail "bad start succeeded"
 systemctl is-failed firewall
 closed
+# A skipped retry must preserve the protection left by a failed start.
+systemctl reset-failed firewall
+dropin=/run/systemd/system/firewall.service.d
+mkdir -p "$dropin"
+printf '[Unit]\nConditionPathExists=!/run/fail-firewall\n' > "$dropin/test.conf"
+systemctl daemon-reload
+systemctl start firewall
+test "$(systemctl show -P ActiveState firewall)" = inactive
+closed
+rm "$dropin/test.conf"
+systemctl daemon-reload
 rm /run/fail-firewall
 systemctl start firewall
 open
 systemctl stop firewall
-closed
+stopped
 systemctl start firewall
 open
