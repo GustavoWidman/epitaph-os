@@ -548,6 +548,7 @@ fn property_changes_include_status_without_a_state_transition_and_file_reloads()
 }
 
 mod calls {
+    mod transient;
     use super::*;
     use dbus::{field, Kind, Limits, Message};
     use unit::bus::{self, Caller, Dispatch};
