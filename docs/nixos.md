@@ -295,6 +295,8 @@ Two settings keep systemd from waiting for two more seconds. `SYSTEMD_DEFAULT_MO
 
 A unit of another configuration may also name `RestrictFileSystems` and `PrivateBPF`, which need BPF too, `SystemCallLog` and `NUMAPolicy`. One that asks for a disk image as its root or part of it, for encrypted credentials, `PrivateUsers=managed`, `LogNamespace`, or a label of SELinux, AppArmor or Smack does not load.
 
+`Type=idle` programs start at once, just like `Type=simple` programs. To keep login prompts clear, the manager keeps status lines in the journal and off the console while a running unit uses it.
+
 Services can use [systemd's pressure protocol](https://systemd.io/PRESSURE/) with `MemoryPressureWatch=`, `CPUPressureWatch=` and `IOPressureWatch=`. The corresponding `MemoryPressureThresholdSec=`, `CPUPressureThresholdSec=` and `IOPressureThresholdSec=` settings each default to 200 ms per two seconds. A service that needs to arm a trigger with the cgroup tree protected can use `ProtectControlGroups=yes`. With `private` or `strict`, the unit is the root of a cgroup namespace and the kernel's `nsdelegate` restriction prevents trigger writes there.
 
 A socket unit can label three separate objects. `XAttrEntryPoint=` sets attributes on the Unix socket's filesystem node, `XAttrListen=` on the listening descriptor and `XAttrAccept=` on each accepted connection. The connection starts with no user attributes of its own.
