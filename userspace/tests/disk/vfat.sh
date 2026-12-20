@@ -22,6 +22,7 @@ echo old > /boot/obsolete/old-generation.conf
 rm /boot/obsolete/old-generation.conf
 rmdir /boot/obsolete
 /nix/profile/bin/python3 - <<'PYTHON'
+import ctypes
 import errno
 import os
 
@@ -50,6 +51,53 @@ with open(path, "w+b", buffering=0) as old:
 with open(path, "rb") as new:
     assert new.read() == b"second"
 os.unlink(path)
+
+# A reader holds the chain even though there are no open writers.
+with open(path, "wb") as f:
+    f.write(b"held")
+with open(path, "rb") as reader:
+    os.unlink(path)
+    libc = ctypes.CDLL(None, use_errno=True)
+    MS_RDONLY, MS_REMOUNT = 1, 32
+    assert libc.mount(None, b"/boot", None, MS_REMOUNT | MS_RDONLY, None) == -1
+    assert ctypes.get_errno() == errno.EBUSY
+    assert reader.read() == b"held"
+PYTHON
+
+mount -o remount,ro /boot
+/nix/profile/bin/python3 - <<'PYTHON'
+import errno
+import os
+
+try:
+    os.open("/boot/temporary.bin", os.O_CREAT | os.O_WRONLY)
+except OSError as exc:
+    assert exc.errno == errno.EROFS, exc
+else:
+    raise AssertionError("created a file on a read-only volume")
+PYTHON
+mount -o remount,rw /boot
+/nix/profile/bin/python3 - <<'PYTHON'
+import errno
+import os
+
+# Leave one page for a single write that spans two pages.
+page = os.sysconf("SC_PAGE_SIZE")
+with open("/boot/fill", "wb") as fill, open("/boot/temporary.bin", "w+b", buffering=0) as f:
+    stats = os.statvfs("/boot")
+    os.posix_fallocate(fill.fileno(), 0, stats.f_bavail * stats.f_frsize - page)
+    assert os.write(f.fileno(), b"x" * (2 * page)) == page
+    assert f.tell() == os.fstat(f.fileno()).st_size == page
+    try:
+        os.write(f.fileno(), b"y")
+    except OSError as exc:
+        assert exc.errno == errno.ENOSPC, exc
+    else:
+        raise AssertionError("wrote past the last free cluster")
+    f.seek(0)
+    assert f.read() == b"x" * page
+os.unlink("/boot/temporary.bin")
+os.unlink("/boot/fill")
 PYTHON
 umount /boot
 
