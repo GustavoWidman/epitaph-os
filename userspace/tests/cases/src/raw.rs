@@ -235,6 +235,7 @@ numbers! {
     semop 65 193
     semtimedop 220 192
     sendfile 40 71
+    sendmmsg 307 269
     set_mempolicy 238 237
     set_mempolicy_home_node 450 450
     set_robust_list 273 99
