@@ -468,7 +468,14 @@ impl AnySocket {
         }
     }
 
-    fn send_message(&self, file: &OpenFile, header: &Msghdr, raw_flags: u32) -> Result {
+    /// Sends the message `header` describes. Returns how many bytes went
+    /// and whether a stream took only part of them.
+    fn send_message(
+        &self,
+        file: &OpenFile,
+        header: &Msghdr,
+        raw_flags: u32,
+    ) -> Result<(u64, bool)> {
         let vectors = message_vectors(header)?;
         let to = Name::read_some(header.msg_name, header.msg_namelen)?;
         let control = Control {
@@ -476,7 +483,9 @@ impl AnySocket {
             length: header.msg_controllen,
         };
         let source = Source::Vectors(&vectors);
-        self.send(file, source, to.as_ref(), control, raw_flags)
+        let length = source.len() as u64;
+        let sent = self.send(file, source, to.as_ref(), control, raw_flags)?;
+        Ok((sent, sent < length))
     }
 
     /// Receives `length` bytes into the buffer at `buf`, and the sender's
@@ -1084,7 +1093,8 @@ fn claimed_cred(claimed: Ucred) -> Result<Sender> {
 pub fn sendmsg(fd: i32, message: u64, raw_flags: u32) -> Result {
     let (file, socket) = socket_of(fd)?;
     let header: Msghdr = uaccess::read(message)?;
-    socket.send_message(&file, &header, raw_flags)
+    let (sent, _) = socket.send_message(&file, &header, raw_flags)?;
+    Ok(sent)
 }
 
 pub fn sendmmsg(fd: i32, messages: u64, count: u32, raw_flags: u32) -> Result {
@@ -1095,9 +1105,15 @@ pub fn sendmmsg(fd: i32, messages: u64, count: u32, raw_flags: u32) -> Result {
         let result = uaccess::read::<Mmsghdr>(at)
             .and_then(|entry| socket.send_message(&file, &entry.msg_hdr, raw_flags));
         match result {
-            Ok(length) => {
+            Ok((length, cut)) => {
                 uaccess::write(at + size_of::<Msghdr>() as u64, &(length as u32))?;
                 sent += 1;
+                // As on Linux, nothing follows a message a stream took only
+                // part of. The caller sends the rest of it first, so that
+                // the next message does not land in its middle.
+                if cut {
+                    break;
+                }
             }
             Err(err) if sent == 0 => return Err(err),
             Err(_) => break,
