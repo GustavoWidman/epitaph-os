@@ -86,6 +86,12 @@ The flake's `lib.nixos` evaluates any module list the same way, on any host:
 
 The manager lives at `/usr/lib/epitaph/init`, outside the store, so a change to it does not change the system. `epitaph.nix` links `systemctl`, `journalctl`, `poweroff`, `reboot`, `halt`, `systemd-notify` and `systemd-tmpfiles` to it in a copy of the systemd package whose other programs are systemd's own. It also builds a small dynamically linked PAM helper against `linux-pam` and installs it at `/etc/epitaph/pam` for units that set `PAMName=`.
 
+## Unit files
+
+Every generation built with `nixos/epitaph.nix` packs the unit directory into `epitaph-units`. At boot and on `systemctl daemon-reload`, the manager reads this file from `/run/current-system`. It uses the snapshot only if its recorded store path matches the resolved `/etc/systemd/system`. A missing, invalid or out-of-date snapshot leaves the manager reading the files from disk.
+
+The snapshot preserves the link names and targets as well as the contents of unit files and drop-ins in the store. A missing name in that tree stays missing until the generation changes. The manager still reads generators, transient units, control directories and links to mutable files from disk.
+
 ## Compiled activation
 
 Add these settings to a machine that imports `nixos/epitaph.nix` and give every enabled user a `uid` and every group a `gid`. That includes accounts which services add. The build names any that still need a number. Keep the numbers of existing accounts on a disk you intend to reuse.
