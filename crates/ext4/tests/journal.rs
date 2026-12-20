@@ -4,7 +4,11 @@
 
 mod rw;
 
-use ext4::{Error, Filesystem, Options};
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::rc::Rc;
+
+use ext4::{BlockDevice, BlockSource, Error, Filesystem, Options};
 use rw::{assert_clean, debugfs_script, e2fsck_replay, ext4_image, pattern, Mem, Model};
 
 const MIB: u64 = 1 << 20;
@@ -218,4 +222,64 @@ fn releases_the_orphan_file() {
         fs.inode(gone).is_err(),
         "the orphan without links is still in use"
     );
+}
+
+/// A device in memory that records which blocks were read.
+#[derive(Clone)]
+struct Reads {
+    mem: Mem,
+    blocks: Rc<RefCell<BTreeSet<u64>>>,
+}
+
+impl BlockSource for Reads {
+    type Bytes = Vec<u8>;
+
+    fn read(&self, offset: u64, len: usize) -> Result<Vec<u8>, Error> {
+        self.blocks.borrow_mut().insert(offset / BS as u64);
+        self.mem.read(offset, len)
+    }
+}
+
+impl BlockDevice for Reads {
+    fn write(&self, blocks: &[(u64, &[u8])]) -> Result<(), Error> {
+        self.mem.write(blocks)
+    }
+
+    fn flush(&self) -> Result<(), Error> {
+        self.mem.flush()
+    }
+}
+
+/// Without `orphan_present` the orphan file holds no entries, and the
+/// mount reads none of its blocks.
+#[test]
+fn skips_an_orphan_file_without_entries() {
+    let image = ext4_image(32 * MIB, &[]);
+    let ro_compat = u32::from_le_bytes(image[1024 + 0x64..1024 + 0x68].try_into().unwrap());
+    assert_eq!(ro_compat & 0x10000, 0, "mke2fs set orphan_present");
+    let orphan_file = u32::from_le_bytes(image[1024 + 0x280..1024 + 0x284].try_into().unwrap());
+    assert_ne!(orphan_file, 0, "mke2fs made no orphan file");
+    let blocks: Vec<u64> = rw::debugfs(&image, &format!("blocks <{orphan_file}>"))
+        .split_whitespace()
+        .map(|block| block.parse().expect("debugfs lists block numbers"))
+        .collect();
+    assert!(!blocks.is_empty(), "the orphan file has no blocks");
+
+    let dev = Reads {
+        mem: Mem::new(image),
+        blocks: Rc::default(),
+    };
+    let mut fs = Filesystem::mount(dev.clone(), rw::at(1_800_000_000)).expect("mount");
+    fs.unmount().unwrap();
+    drop(fs);
+    let read: Vec<u64> = blocks
+        .iter()
+        .copied()
+        .filter(|block| dev.blocks.borrow().contains(block))
+        .collect();
+    assert!(
+        read.is_empty(),
+        "the mount read orphan file blocks {read:?}"
+    );
+    assert_clean(&dev.mem.bytes());
 }
