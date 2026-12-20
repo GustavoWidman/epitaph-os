@@ -368,9 +368,10 @@ impl Init {
             let delta = writer.queue.loss.records - writer.reported;
             writer.reported = writer.queue.loss.records;
             writer.notice_at = now.saturating_add(SEC);
-            self.log.writer_notice(format!(
-                "journal writer lost or could not confirm {delta} records"
-            ));
+            self.log.writer_notice(
+                &self.manager,
+                format!("journal writer lost or could not confirm {delta} records"),
+            );
         }
     }
 
@@ -398,10 +399,10 @@ impl Init {
             self.log.configure(policy, first);
         }
         for warning in updates.warnings {
-            self.log.writer_notice(warning);
+            self.log.writer_notice(&self.manager, warning);
         }
         if let Some(passed) = updates.passed {
-            if let Err(e) = self.log.projected(passed) {
+            if let Err(e) = self.log.projected(&self.manager, passed) {
                 self.log.writer.as_mut().unwrap().lost_link(e);
                 return false;
             }
@@ -462,7 +463,7 @@ impl Init {
                 };
             }
             if let Some(passed) = updates.passed {
-                self.log.projected(passed)?;
+                self.log.projected(&self.manager, passed)?;
             }
             let writer = self.log.writer.as_mut().unwrap();
             let mut events = libc::POLLIN;

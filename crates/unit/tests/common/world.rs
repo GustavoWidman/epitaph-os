@@ -328,9 +328,9 @@ impl World {
                 let mut entry =
                     Entry::manager(unit.map(|n| n.as_str().into()), priority, line.clone());
                 entry.clock = self.clock;
-                let busy = self.manager.uses_console(Some("ttyAMA0"));
+                let busy = || self.manager.uses_console(Some("ttyAMA0"));
                 self.journal.submit(entry.into(), |_, record| {
-                    if record.entry.show_on_console(6, busy, false) {
+                    if record.entry.show_on_console(6, false, busy) {
                         self.console.push(line.clone());
                     }
                 });

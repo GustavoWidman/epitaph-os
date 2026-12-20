@@ -264,7 +264,7 @@ impl Init {
             }
         } else if self.bus.system.is_none() {
             if let Err(error) = self.join_bus() {
-                self.log.say(
+                self.say(
                     None,
                     4,
                     format!("cannot connect to the system bus: {error}"),
@@ -317,7 +317,7 @@ impl Init {
         {
             if let Some(system) = &self.bus.system {
                 self.disconnect(system.token);
-                self.log.say(None, 4, "system bus timed out");
+                self.say(None, 4, "system bus timed out");
             }
         }
     }

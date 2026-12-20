@@ -135,9 +135,11 @@ struct Listening {
 /// go with the last such unit.
 type Claim = (u32, bool);
 
+type Units = Manager<Snapshot<Disk>>;
+
 struct Init {
     devices: udev::Database,
-    manager: Manager<Snapshot<Disk>>,
+    manager: Units,
     warned_settings: bool,
     host: Host,
     first_boot: bool,
@@ -147,7 +149,6 @@ struct Init {
     last_token: u64,
     bus: bus::Bus,
     varlink: varlink::Varlink,
-    console: Option<String>,
     /// What happened and the manager has not heard of yet.
     events: VecDeque<Event>,
     children: HashMap<Pid, UnitId>,
@@ -202,7 +203,7 @@ pub fn run() -> ! {
         init.turn();
         if let Some(action) = init.end {
             init.drain_writer();
-            shutdown::end(action, &mut init.log);
+            shutdown::end(action, &mut init.log, &init.manager);
         }
     }
 }
@@ -278,9 +279,6 @@ impl Init {
             last_token: 0,
             bus: bus::Bus::default(),
             varlink: varlink::Varlink::default(),
-            console: fs::read_to_string("/sys/class/tty/console/active")
-                .ok()
-                .and_then(|names| names.split_whitespace().next_back().map(str::to_owned)),
             events: VecDeque::new(),
             children: HashMap::new(),
             utmp: HashMap::new(),
@@ -303,9 +301,9 @@ impl Init {
         init.drive_writer();
         let kernel = &init.host.kernel_release;
         let started = format!("the service manager runs on Linux {kernel}");
-        init.log.say(None, 6, started);
+        init.say(None, 6, started);
         for problem in problems {
-            init.log.say(None, 4, problem);
+            init.say(None, 4, problem);
         }
 
         init.read_settings();
@@ -331,8 +329,7 @@ impl Init {
                     ] {
                         let name = Name::new(unit);
                         if !init.manager.completed_oneshot(&name, true) {
-                            init.log
-                                .say(Some(&name), 3, "expected a persistent oneshot service");
+                            init.say(Some(&name), 3, "expected a persistent oneshot service");
                         }
                     }
                 }
@@ -340,7 +337,7 @@ impl Init {
             }
             Ok(())
         }) {
-            init.log.say(
+            init.say(
                 None,
                 3,
                 format!("cannot install a firewall: {error}. Unit starts are inhibited"),
@@ -405,7 +402,7 @@ impl Init {
             }
             Err(error) => {
                 let text = format!("cannot listen on the private D-Bus socket: {error}");
-                self.log.say(None, 3, text);
+                self.say(None, 3, text);
             }
         }
         match varlink::listen() {
@@ -414,7 +411,7 @@ impl Init {
             }
             Err(error) => {
                 let text = format!("cannot listen on the ManagedOOM varlink socket: {error}");
-                self.log.say(None, 3, text);
+                self.say(None, 3, text);
             }
         }
         match Paths::new(vec![(
@@ -425,8 +422,7 @@ impl Init {
                 self.add_or_say(Source::Udev(Box::new(paths)));
             }
             Err(error) => {
-                self.log
-                    .say(None, 4, format!("cannot watch the udev database: {error}"));
+                self.say(None, 4, format!("cannot watch the udev database: {error}"));
             }
         }
         if let Ok(mounts) = File::open("/proc/self/mountinfo") {
@@ -522,12 +518,8 @@ impl Init {
         }
     }
 
-    /// Update console ownership before any action can print a status line,
-    /// including actions returned in response to a spawn or signal.
-    fn dispatch(&mut self, event: Event) -> Vec<Action> {
-        let actions = self.manager.handle(sys::clock(), event);
-        self.log.hide_status = self.manager.uses_console(self.console.as_deref());
-        actions
+    fn say(&mut self, unit: Option<&Name>, priority: u8, text: impl Into<String>) {
+        self.log.say(&self.manager, unit, priority, text);
     }
 
     /// Hands an event to the manager and performs what it asks for, with the
@@ -540,15 +532,11 @@ impl Init {
             Event::Request { client, .. } => *client,
             _ => None,
         };
-        let mut actions = VecDeque::from(self.dispatch(event));
+        let mut actions = VecDeque::from(self.manager.handle(sys::clock(), event));
         if let Some(status) = self.manager.loader().files().take_status() {
             match status {
-                Ok(()) => self
-                    .log
-                    .say(None, 6, "using the generation's unit snapshot"),
-                Err(error) => self
-                    .log
-                    .say(None, 5, format!("reading units from disk: {error}")),
+                Ok(()) => self.say(None, 6, "using the generation's unit snapshot"),
+                Err(error) => self.say(None, 5, format!("reading units from disk: {error}")),
             }
         }
         // JobNew precedes JobReply, even for a job already finished by
@@ -562,7 +550,7 @@ impl Init {
         });
         while let Some(action) = actions.pop_front() {
             if let Some(answer) = self.perform(action, anchor) {
-                actions.extend(self.dispatch(answer));
+                actions.extend(self.manager.handle(sys::clock(), answer));
             }
         }
         if let Some(token) = asked {
@@ -612,8 +600,8 @@ impl Init {
                 let mut bytes = 0;
                 for _ in 0..64 {
                     let read = match token == log.native_token {
-                        true => log.read_native(fd, &unit_of),
-                        false => log.read_syslog(fd, &unit_of),
+                        true => log.read_native(manager, fd, &unit_of),
+                        false => log.read_syslog(manager, fd, &unit_of),
                     };
                     let Some(length) = read else { break };
                     bytes += length;
@@ -624,7 +612,7 @@ impl Init {
             }
             Source::Kernel(file) => {
                 let mut left = 64;
-                while left > 0 && self.log.read_kernel(file) {
+                while left > 0 && self.log.read_kernel(&self.manager, file) {
                     left -= 1;
                 }
             }
@@ -638,7 +626,7 @@ impl Init {
             }
             Source::Stream(stream) => {
                 let unit_of = |pid| unit_behind(&self.children, &self.manager, pid);
-                keep = stream.read(&mut self.log, &unit_of);
+                keep = stream.read(&mut self.log, &self.manager, &unit_of);
                 // A child may still hold the same open file. Closing our
                 // descriptor alone can leave the hangup ready forever.
                 if !keep {
@@ -725,7 +713,7 @@ impl Init {
             Ok(token) => Some(token),
             Err(error) => {
                 let text = format!("cannot watch a descriptor: {error}");
-                self.log.say(None, 3, text);
+                self.say(None, 3, text);
                 None
             }
         }
@@ -762,8 +750,7 @@ impl Init {
     fn read_settings(&mut self) {
         let barriers = setup::barriers().unwrap_or_else(|error| {
             if !self.warned_settings {
-                self.log
-                    .say(None, 4, format!("{error}. Using systemd barriers"));
+                self.say(None, 4, format!("{error}. Using systemd barriers"));
                 self.warned_settings = true;
             }
             unit::defaults::Barriers::Systemd
@@ -773,7 +760,7 @@ impl Init {
 
     fn reload(&mut self) {
         for problem in setup::generate(self.log.writer.as_ref().is_some_and(|w| w.enabled)) {
-            self.log.say(None, 4, problem);
+            self.say(None, 4, problem);
         }
         self.events.push_back(Event::DaemonReload);
     }
@@ -796,6 +783,7 @@ impl Init {
             if let Some(id) = self.utmp.remove(&pid) {
                 if let Err(error) = utmp::dead(id, pid, exit) {
                     self.log.say(
+                        &self.manager,
                         Some(self.manager.name_of(unit)),
                         4,
                         format!("cannot update utmp: {error}"),
@@ -846,7 +834,7 @@ impl Init {
             let text = String::from_utf8_lossy(&buffer[..message.length]).into_owned();
             if let Some((unit, problem)) = text.split_once('\n') {
                 let unit = Name::parse(unit);
-                self.log.say(unit.as_ref(), 3, format!("cannot {problem}"));
+                self.say(unit.as_ref(), 3, format!("cannot {problem}"));
             }
         }
     }
@@ -1109,11 +1097,7 @@ impl Init {
 
 /// The unit a process belongs to: that of its group, or the one that started
 /// it if the group is gone.
-fn unit_behind(
-    children: &HashMap<Pid, UnitId>,
-    manager: &Manager<Snapshot<Disk>>,
-    pid: Pid,
-) -> Option<Name> {
+fn unit_behind(children: &HashMap<Pid, UnitId>, manager: &Units, pid: Pid) -> Option<Name> {
     let known = || Some(manager.name_of(*children.get(&pid)?).clone());
     let owned = || Some(manager.name_of(manager.owner(pid)?).clone());
     cgroups::unit_of(pid).or_else(known).or_else(owned)

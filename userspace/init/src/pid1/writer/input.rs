@@ -15,6 +15,7 @@ use unit::value::SEC;
 
 use super::{send, Supervisor};
 use crate::pid1::log::Log;
+use crate::pid1::Units;
 use crate::sys;
 
 const CHARGE: usize = 1024;
@@ -123,7 +124,7 @@ impl Supervisor {
 }
 
 impl Log {
-    pub(super) fn projected(&mut self, message: Passed) -> io::Result<()> {
+    pub(super) fn projected(&mut self, manager: &Units, message: Passed) -> io::Result<()> {
         let writer = self.writer.as_mut().unwrap();
         let invalid = || io::Error::from(io::ErrorKind::InvalidData);
         let input = writer.inputs.pending.front().ok_or_else(invalid)?;
@@ -153,7 +154,7 @@ impl Log {
                 };
                 writer.inputs.admitting = Some(token);
                 writer.inputs.reject = true;
-                self.add(entry.into());
+                self.add(manager, entry.into());
                 self.writer.as_mut().unwrap().inputs.admitting = None;
             }
             _ => return Err(invalid()),

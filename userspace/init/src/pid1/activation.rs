@@ -73,7 +73,7 @@ impl Init {
         let output = child?.wait_with_output()?;
         for (priority, bytes) in [(6, output.stdout), (3, output.stderr)] {
             for line in String::from_utf8_lossy(&bytes).lines() {
-                self.log.say(Some(name), priority, line);
+                self.say(Some(name), priority, line);
             }
         }
         if !output.status.success() {
@@ -86,11 +86,10 @@ impl Init {
         let name = Name::new("nftables.service");
         let result = self.wait_firewall(&name, pending.child);
         if !self.manager.completed_oneshot(&name, result.is_ok()) {
-            self.log
-                .say(Some(&name), 3, "expected a persistent oneshot service");
+            self.say(Some(&name), 3, "expected a persistent oneshot service");
         }
         if let Err(error) = result {
-            self.log.say(
+            self.say(
                 Some(&name),
                 3,
                 format!("cannot load the configured rules: {error}. Loading the fallback firewall"),
@@ -99,7 +98,7 @@ impl Init {
             // NixOS includes these deletions in the same transaction as
             // replacement rules. A failed retry keeps the fallback intact.
             if let Err(error) = save_fallback() {
-                self.log.say(
+                self.say(
                     Some(&name),
                     3,
                     format!("cannot save fallback deletions: {error}"),

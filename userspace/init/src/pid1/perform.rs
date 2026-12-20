@@ -31,13 +31,12 @@ impl Init {
             Action::ManagedOomUpdate(unit) => self.notify_managed_oom(unit),
             Action::WriteUnit(file) => {
                 if let Err(error) = unit_files::write(&file) {
-                    self.log
-                        .say(None, 3, format!("cannot write {}: {error}", file.path));
+                    self.say(None, 3, format!("cannot write {}: {error}", file.path));
                 }
             }
             Action::RemoveTransient(name) => {
                 if let Err(error) = unit_files::remove(&name) {
-                    self.log.say(
+                    self.say(
                         Some(&name),
                         4,
                         format!("cannot remove transient files: {error}"),
@@ -106,7 +105,7 @@ impl Init {
                 if group.name.kind() == Kind::Slice || self.cgroups.contains(&group.name) {
                     if let Err(error) = self.limit(&group) {
                         let text = format!("cannot make its cgroup: {error}");
-                        self.log.say(Some(&group.name), 4, text);
+                        self.say(Some(&group.name), 4, text);
                     }
                 }
             }
@@ -179,8 +178,7 @@ impl Init {
                     match sockets::peer(&connection) {
                         Ok(peer) => Some(peer),
                         Err(error) => {
-                            self.log
-                                .say(Some(&name), 4, format!("cannot identify peer: {error}"));
+                            self.say(Some(&name), 4, format!("cannot identify peer: {error}"));
                             return None;
                         }
                     }
@@ -235,7 +233,7 @@ impl Init {
                     .create(&path);
                 if let Err(error) = made {
                     let text = format!("cannot make {path}: {error}");
-                    self.log.say(None, 4, text);
+                    self.say(None, 4, text);
                 }
             }
             Action::FindDevice { unit, path } => {
@@ -258,7 +256,7 @@ impl Init {
                     .and_then(|file| file.set_modified(SystemTime::now()));
                 if let Err(error) = written {
                     let text = format!("cannot keep when it elapsed: {error}");
-                    self.log.say(Some(&name), 4, text);
+                    self.say(Some(&name), 4, text);
                 }
             }
             Action::WatchBusName { unit, name } => self.watch_bus_name(unit, name),
@@ -272,7 +270,7 @@ impl Init {
                 unit,
                 priority,
                 text,
-            } => self.log.say(unit.as_ref(), priority, text),
+            } => self.say(unit.as_ref(), priority, text),
             Action::Refused {
                 client,
                 name,
@@ -320,7 +318,7 @@ impl Init {
                     if condition.negated { "!" } else { "" },
                     condition.argument
                 );
-                self.log.say(Some(name), priority, text);
+                self.log.say(&self.manager, Some(name), priority, text);
             }
         }
         let [conditions, asserts] = holds;
@@ -432,7 +430,7 @@ impl Init {
             };
             if result < 0 && self.manager.refused(unit, key) {
                 let error = io::Error::last_os_error();
-                self.log.say(
+                self.say(
                     Some(name),
                     5,
                     format!("settings not applied: {key} ({error})"),
@@ -488,7 +486,7 @@ impl Init {
             .borrow_mut()
             .fill(name.as_str(), &self.host.boot_id, exec)?;
         for text in missing {
-            self.log.say(Some(name), 4, text);
+            self.say(Some(name), 4, text);
         }
         Ok(Some(shared))
     }
@@ -508,7 +506,7 @@ impl Init {
             let fd = &listening.open[index].fd;
             if let Err(error) = self.epoll.add(fd, libc::EPOLLIN, token) {
                 let text = format!("cannot wait for connections: {error}");
-                self.log.say(Some(name), 3, text);
+                self.say(Some(name), 3, text);
             }
         }
     }
@@ -746,7 +744,7 @@ impl Init {
                     self.manager.refused(id, "IPAddressAllow");
                 }
             }
-            self.log.say(
+            self.say(
                 Some(&group.name),
                 4,
                 format!("settings not applied: IPAddressDeny ({error})"),
@@ -765,7 +763,7 @@ impl Init {
                 }
             }
             if !refused.is_empty() {
-                self.log.say(
+                self.say(
                     Some(&group.name),
                     4,
                     format!("settings not applied: {} ({error})", refused.join(", ")),
@@ -773,7 +771,7 @@ impl Init {
             }
         }
         for problem in made.problems {
-            self.log.say(Some(&group.name), 4, problem);
+            self.say(Some(&group.name), 4, problem);
         }
         // Nothing follows from what happens to a slice.
         if let Some(token) = self.groups.get(&group.name) {
@@ -796,7 +794,7 @@ impl Init {
             "used {cpu} of CPU time and up to {} of memory",
             format_size(peak)
         );
-        self.log.say(Some(name), 6, text);
+        self.say(Some(name), 6, text);
     }
 }
 
