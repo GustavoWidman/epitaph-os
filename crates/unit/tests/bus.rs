@@ -575,6 +575,14 @@ mod calls {
     }
 
     fn exchange(world: &mut World, call: Message) -> Vec<Message> {
+        exchange_measured(world, call, &|_| (Usage::default(), 0))
+    }
+
+    fn exchange_measured(
+        world: &mut World,
+        call: Message,
+        measure: &dyn Fn(&Name) -> (Usage, usize),
+    ) -> Vec<Message> {
         let call = wire(call);
         let serial = call.header.serial;
         let caller = Caller {
@@ -599,7 +607,7 @@ mod calls {
             owns: &|_, _| unreachable!(),
             unit_of: &|m, pid| m.owner(pid).map(|id| m.name_of(id).clone()),
             environment: &Environment::new(),
-            measure: &|_| (Usage::default(), 0),
+            measure,
         };
         let mut messages = Vec::new();
         match world.manager.dispatch(&call, &caller) {
@@ -768,6 +776,75 @@ mod calls {
         let last = dict(&changes.last().unwrap().body[1]);
         assert_eq!(last["ActiveState"], &string("active"));
         assert_eq!(last["ConditionResult"], &Bool(true));
+    }
+
+    #[test]
+    fn get_matches_get_all_and_measures_only_live_counters() {
+        let mut world = World::new(&[
+            (
+                "a.service",
+                "[Unit]\nDefaultDependencies=no\n[Service]\nExecStart=/daemon",
+            ),
+            (
+                "a.socket",
+                "[Unit]\nDefaultDependencies=no\n[Socket]\nListenStream=/run/a\nAccept=yes",
+            ),
+            (
+                "a.timer",
+                "[Unit]\nDefaultDependencies=no\n[Timer]\nOnActiveSec=3s",
+            ),
+        ]);
+        let measurements = std::cell::Cell::new(0);
+        let measure = |_: &Name| {
+            measurements.set(measurements.get() + 1);
+            (
+                Usage {
+                    cpu: Some(42),
+                    memory: Some(10),
+                    memory_peak: Some(11),
+                    tasks: Some(1),
+                },
+                2,
+            )
+        };
+        for (path, interface) in [
+            (ROOT, MANAGER),
+            ("/org/freedesktop/systemd1/unit/a_2eservice", SERVICE),
+            (
+                "/org/freedesktop/systemd1/unit/a_2esocket",
+                "org.freedesktop.systemd1.Socket",
+            ),
+            (
+                "/org/freedesktop/systemd1/unit/a_2etimer",
+                "org.freedesktop.systemd1.Timer",
+            ),
+            ("/org/freedesktop/systemd1/unit/a_2eservice", ""),
+        ] {
+            let all = Message::method_call(4, path, "GetAll")
+                .interface(PROPERTIES)
+                .body(vec![string(interface)]);
+            let replies = exchange_measured(&mut world, all, &measure);
+            let values = dict(&replies[0].body[0]);
+            for (key, value) in values {
+                let get = Message::method_call(5, path, "Get")
+                    .interface(PROPERTIES)
+                    .body(vec![string(interface), string(key)]);
+                measurements.set(0);
+                let reply = exchange_measured(&mut world, get, &measure);
+                let expected = Message::method_return(5, 5)
+                    .body(vec![Value::Variant(Box::new(value.clone()))]);
+                assert_eq!(reply, [wire(expected)], "{interface}.{key}");
+                let live = matches!(
+                    key,
+                    "CPUUsageNSec"
+                        | "MemoryCurrent"
+                        | "MemoryPeak"
+                        | "TasksCurrent"
+                        | "NFileDescriptorStore"
+                );
+                assert_eq!(measurements.get(), u32::from(live), "{interface}.{key}");
+            }
+        }
     }
 
     #[test]
