@@ -3,16 +3,20 @@
 //! post-quantum ones. PID 1 starts it once and does the rest itself.
 //!
 //! ```text
-//! agenix-decrypt WORKERS IDENTITY... -- FILE OUTPUT [FILE OUTPUT]...
+//! agenix-decrypt WORKERS [--create KEY PUBLIC]... IDENTITY... -- [FILE OUTPUT]...
 //! ```
 //!
-//! It creates each OUTPUT with mode 0400, as no file yet, and writes the
-//! plaintext of FILE to it on up to WORKERS threads. It prints `complete`
-//! when every IDENTITY file held only such identities, or `partial`, and
-//! then a line for each FILE, in order: `ok` or `error` and the reason. An
-//! OUTPUT that failed is removed. Nothing it prints holds key material or
-//! plaintext.
+//! First it reads each KEY, making a post-quantum identity there when it is
+//! missing or empty, and writes its recipient to PUBLIC unless that holds
+//! it already. See `create`. Those identities decrypt along with the
+//! others. Then it creates each OUTPUT with mode 0400, as no file yet, and
+//! writes the plaintext of FILE to it on up to WORKERS threads. It prints
+//! `complete` when every IDENTITY file held only such identities, or
+//! `partial`, then a line for each KEY and one for each FILE, in order: `ok`
+//! or `error` and the reason. An OUTPUT that failed is removed. Nothing it
+//! prints holds key material or plaintext.
 
+use super::create;
 use age::armor::ArmoredReader;
 use age::{Decryptor, Identity, IdentityFile};
 use std::ffi::OsString;
@@ -31,7 +35,7 @@ pub fn main(args: impl IntoIterator<Item = OsString>) -> io::Result<()> {
     let usage = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: agenix-decrypt WORKERS IDENTITY... -- FILE OUTPUT...",
+            "usage: agenix-decrypt WORKERS [--create KEY PUBLIC]... IDENTITY... -- FILE OUTPUT...",
         )
     };
     let mut args = args.into_iter();
@@ -39,10 +43,15 @@ pub fn main(args: impl IntoIterator<Item = OsString>) -> io::Result<()> {
         .next()
         .and_then(|workers| workers.to_str()?.parse().ok())
         .ok_or_else(usage)?;
+    let mut keys = Vec::new();
     let mut identities = Vec::new();
     loop {
         match args.next() {
             Some(arg) if arg == "--" => break,
+            Some(arg) if arg == "--create" => match (args.next(), args.next()) {
+                (Some(key), Some(public)) => keys.push((PathBuf::from(key), PathBuf::from(public))),
+                _ => return Err(usage()),
+            },
             Some(arg) => identities.push(PathBuf::from(arg)),
             None => return Err(usage()),
         }
@@ -51,7 +60,15 @@ pub fn main(args: impl IntoIterator<Item = OsString>) -> io::Result<()> {
     if !paths.len().is_multiple_of(2) {
         return Err(usage());
     }
-    let (identities, complete) = Identities::read(&identities);
+    let mut created = Vec::new();
+    let mut own = Vec::new();
+    for (key, public) in &keys {
+        let (identities, result) = create::identity(key, public);
+        own.extend(identities.into_iter().flatten());
+        created.push(result);
+    }
+    let (mut identities, complete) = Identities::read(&identities);
+    identities.0.extend(own);
     let results = parallel(workers, paths.chunks(2), |pair| {
         let output = &pair[1];
         let decrypted = identities.decrypt_to(&pair[0], output);
@@ -61,7 +78,7 @@ pub fn main(args: impl IntoIterator<Item = OsString>) -> io::Result<()> {
         decrypted
     });
     let mut report = String::from(if complete { "complete\n" } else { "partial\n" });
-    for result in results {
+    for result in created.into_iter().chain(results) {
         match result {
             Ok(()) => report.push_str("ok\n"),
             Err(error) => {

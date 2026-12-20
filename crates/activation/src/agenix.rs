@@ -3,6 +3,7 @@
 //! each secret decrypted as `age --decrypt` would, and the secrets directory
 //! pointed at the generation. The build resolved every name, mode and path.
 
+mod create;
 pub mod decrypt;
 
 use crate::{remove, replace, Mount};
@@ -25,6 +26,17 @@ pub struct Agenix {
     /// The group of the mount point and of each generation.
     keys: u32,
     secrets: Vec<Secret>,
+    /// Identities among `identities` that `agenix-decrypt` makes when they
+    /// are missing. Absent from manifests that have none.
+    #[serde(default)]
+    create_identities: Vec<Created>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Created {
+    path: String,
+    public_key: String,
 }
 
 #[derive(Deserialize)]
@@ -52,10 +64,11 @@ struct Job<'a> {
     child: io::Result<Child>,
 }
 
-/// What `agenix-decrypt` printed: whether it read every identity, and how
-/// each secret went.
+/// What `agenix-decrypt` printed: whether it read every identity, how
+/// each identity to create went, and how each secret went.
 struct Report {
     complete: bool,
+    created: Vec<Result<(), String>>,
     results: Vec<Result<(), String>>,
 }
 
@@ -82,20 +95,28 @@ impl Place<'_> {
 }
 
 impl Report {
-    fn parse(output: &[u8], secrets: usize) -> Option<Report> {
+    fn parse(output: &[u8], created: usize, secrets: usize) -> Option<Report> {
         let mut lines = std::str::from_utf8(output).ok()?.lines();
         let complete = match lines.next()? {
             "complete" => true,
             "partial" => false,
             _ => return None,
         };
-        let results = lines
+        let mut created_results = lines
             .map(|line| match line {
                 "ok" => Some(Ok(())),
                 _ => Some(Err(line.strip_prefix("error ")?.to_owned())),
             })
             .collect::<Option<Vec<_>>>()?;
-        (results.len() == secrets).then_some(Report { complete, results })
+        if created_results.len() != created + secrets {
+            return None;
+        }
+        let results = created_results.split_off(created);
+        Some(Report {
+            complete,
+            created: created_results,
+            results,
+        })
     }
 }
 
@@ -110,11 +131,12 @@ impl Agenix {
     /// `problems` says why. `mount` puts the filesystem of `self.mount` in
     /// place unless it already is.
     ///
-    /// `helper`, `agenix-decrypt`, decrypts every secret on `workers`
-    /// threads with the identities that the age library reads. A secret it
-    /// cannot open while other identities might, or every secret when the
-    /// helper is missing, gets an `age` process with all the identities,
-    /// with at most `workers` at once.
+    /// `helper`, `agenix-decrypt`, first makes the identities to create
+    /// that are missing, then decrypts every secret on `workers` threads
+    /// with the identities that the age library reads. A secret it cannot
+    /// open while other identities might, or every secret when the helper
+    /// is missing, gets an `age` process with all the identities, with at
+    /// most `workers` at once.
     pub fn install(
         &self,
         root: &Path,
@@ -130,7 +152,7 @@ impl Agenix {
                 return;
             }
         };
-        let identities = self.identities(root, problems);
+        let found = self.identities(root, problems);
         let mut places = Vec::new();
         for secret in &self.secrets {
             match self.place(root, generation, secret) {
@@ -138,7 +160,8 @@ impl Agenix {
                 Err(error) => self.failed(root, secret, error, problems),
             }
         }
-        let left = self.decrypt(root, helper, workers, &identities, places, problems);
+        let (left, created) = self.decrypt(root, helper, workers, &found, places, problems);
+        let identities = self.readable(root, &found, created, problems);
         self.run_age(root, generation, workers, &identities, left, problems);
         let point = Path::new(&self.mount.mount_point);
         let current = point.join(generation.to_string());
@@ -186,10 +209,14 @@ impl Agenix {
         Ok(generation)
     }
 
-    /// The identity files that can be read and are not empty.
+    /// The identity files that can be read and are not empty, but for
+    /// those to create, which only the helper opens.
     fn identities(&self, root: &Path, problems: &mut Vec<String>) -> Vec<PathBuf> {
         let mut found = Vec::new();
         for identity in &self.identities {
+            if self.created(identity).is_some() {
+                continue;
+            }
             let path = at(root, identity);
             let size = fs::metadata(&path).map(|m| (m.is_file(), m.len()));
             if !size.as_ref().is_ok_and(|(file, _)| *file) {
@@ -199,10 +226,48 @@ impl Agenix {
                 found.push(path);
             }
         }
-        if found.is_empty() {
+        found
+    }
+
+    /// The position of `identity` among the identities to create.
+    fn created(&self, identity: &str) -> Option<usize> {
+        self.create_identities
+            .iter()
+            .position(|c| c.path == identity)
+    }
+
+    /// The identities for age, in their order: those `found`, and those to
+    /// create that are in place. `created` says which those are, as the
+    /// helper reported, or is `None` when it reported nothing.
+    fn readable(
+        &self,
+        root: &Path,
+        found: &[PathBuf],
+        created: Option<Vec<bool>>,
+        problems: &mut Vec<String>,
+    ) -> Vec<PathBuf> {
+        let created = created.unwrap_or_else(|| {
+            let readable = |path| {
+                fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > 0)
+                    && File::open(&path).is_ok()
+            };
+            let paths = self.create_identities.iter();
+            paths.map(|c| readable(at(root, &c.path))).collect()
+        });
+        let identities: Vec<PathBuf> = self
+            .identities
+            .iter()
+            .map(|identity| (identity, at(root, identity)))
+            .filter(|(identity, path)| match self.created(identity) {
+                Some(index) => created[index],
+                None => found.contains(path),
+            })
+            .map(|(_, path)| path)
+            .collect();
+        if identities.is_empty() {
             problems.push("agenix: no readable identities found".into());
         }
-        found
+        identities
     }
 
     fn default_path(&self, secret: &Secret) -> bool {
@@ -237,9 +302,11 @@ impl Agenix {
         })
     }
 
-    /// Run `helper` once for all of `places`. Returns the secrets left to
-    /// `age`: those that the helper could not open while it did not read
-    /// every identity, or all of them when it did not run.
+    /// Run `helper` once for all of `places` and the identities to create.
+    /// Returns the secrets left to `age`: those that the helper could not
+    /// open while it did not read every identity, or all of them when it
+    /// did not run. Also returns which identities to create are in place,
+    /// unless the helper did not say.
     fn decrypt<'a>(
         &self,
         root: &Path,
@@ -248,12 +315,17 @@ impl Agenix {
         identities: &[PathBuf],
         places: Vec<Place<'a>>,
         problems: &mut Vec<String>,
-    ) -> Vec<&'a Secret> {
-        if places.is_empty() {
-            return Vec::new();
+    ) -> (Vec<&'a Secret>, Option<Vec<bool>>) {
+        let create = &self.create_identities;
+        if places.is_empty() && create.is_empty() {
+            return (Vec::new(), Some(Vec::new()));
         }
         let mut command = Command::new(helper);
         command.arg(workers.max(1).to_string());
+        for identity in create {
+            command.arg("--create").arg(at(root, &identity.path));
+            command.arg(at(root, &identity.public_key));
+        }
         command.args(identities).arg("--");
         for place in &places {
             command.arg(&place.secret.file).arg(&place.temporary);
@@ -266,7 +338,7 @@ impl Agenix {
         let helper = helper.display();
         let report = match output {
             Ok(output) if output.status.success() => {
-                let report = Report::parse(&output.stdout, places.len());
+                let report = Report::parse(&output.stdout, create.len(), places.len());
                 if report.is_none() {
                     problems.push(format!("agenix: unexpected output from {helper}"));
                 }
@@ -279,19 +351,34 @@ impl Agenix {
                 problems.push(format!("agenix: {helper} {status}: {message}"));
                 None
             }
-            // An installation without the helper keeps to age.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            // An installation without the helper keeps to age, which
+            // makes no identities.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if !create.is_empty() {
+                    problems.push(format!("agenix: cannot create identities without {helper}"));
+                }
+                None
+            }
             Err(error) => {
                 problems.push(format!("agenix: cannot start {helper}: {error}"));
                 None
             }
         };
-        let Some(Report { complete, results }) = report else {
+        let Some(Report {
+            complete,
+            created,
+            results,
+        }) = report
+        else {
             for place in &places {
                 let _ = remove(&place.temporary);
             }
-            return places.into_iter().map(|place| place.secret).collect();
+            return (places.into_iter().map(|place| place.secret).collect(), None);
         };
+        for message in created.iter().filter_map(|result| result.as_ref().err()) {
+            problems.push(format!("agenix: {message}"));
+        }
+        let created = created.iter().map(Result::is_ok).collect();
         let mut left = Vec::new();
         for (place, result) in places.into_iter().zip(results) {
             match result {
@@ -307,7 +394,7 @@ impl Agenix {
                 }
             }
         }
-        left
+        (left, Some(created))
     }
 
     /// Start one `age` process per secret, with at most `workers` at once.
