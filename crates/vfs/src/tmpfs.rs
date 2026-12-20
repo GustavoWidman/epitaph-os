@@ -23,6 +23,7 @@ use abi::{FallocFlags, Seals, Timespec};
 use cred::{Cred, FILE_CAPS_XATTR};
 use spin::Mutex;
 
+pub use self::options::ramfs_mode;
 use self::{options::Asked, pages::Pages, room::Room};
 use crate::flags::{STATX_ATTR_FLAGS, STATX_BTIME};
 use crate::{
@@ -137,8 +138,13 @@ impl Tmpfs {
     /// A ramfs that `cred` mounts, which is a tmpfs by another name and
     /// without limits.
     pub fn ramfs(dev: Dev, host: Arc<dyn Host>, cred: &Cred) -> Arc<Tmpfs> {
+        Tmpfs::ramfs_with_mode(dev, host, options::RAMFS_MODE, cred)
+    }
+
+    /// A ramfs with the root permissions from `mode=`.
+    pub fn ramfs_with_mode(dev: Dev, host: Arc<dyn Host>, mode: u32, cred: &Cred) -> Arc<Tmpfs> {
         let options = Options {
-            perm: 0o755,
+            perm: mode & 0o7777,
             uid: cred.fsuid,
             gid: cred.fsgid,
         };
@@ -316,19 +322,23 @@ impl FileSystem for Tmpfs {
     fn options(&self) -> String {
         let Options { perm, uid, gid } = self.options;
         let mut text = String::new();
-        if self.shared.name != "ramfs" {
-            let usual = default_limit(&*self.shared.host);
-            let pages = self.shared.pages.limit();
-            if pages != usual {
-                text += &format!(",size={}k", pages.saturating_mul(PAGE_SIZE as u64 / 1024));
+        if self.shared.name == "ramfs" {
+            if perm != options::RAMFS_MODE {
+                text += &format!(",mode={perm:o}");
             }
-            let inodes = self.shared.inodes.limit();
-            if inodes != usual {
-                text += &format!(",nr_inodes={inodes}");
-            }
-            if perm != ROOT_PERM {
-                text += &format!(",mode={perm:03o}");
-            }
+            return text;
+        }
+        let usual = default_limit(&*self.shared.host);
+        let pages = self.shared.pages.limit();
+        if pages != usual {
+            text += &format!(",size={}k", pages.saturating_mul(PAGE_SIZE as u64 / 1024));
+        }
+        let inodes = self.shared.inodes.limit();
+        if inodes != usual {
+            text += &format!(",nr_inodes={inodes}");
+        }
+        if perm != ROOT_PERM {
+            text += &format!(",mode={perm:03o}");
         }
         for (name, id) in [("uid", uid), ("gid", gid)] {
             if id != 0 {
@@ -347,10 +357,10 @@ impl FileSystem for Tmpfs {
             inodes,
             ..
         } = &*self.shared;
-        let asked = Asked::parse(options, cred, &**host)?;
         if *name == "ramfs" {
-            return Ok(());
+            return ramfs_mode(options).map(drop);
         }
+        let asked = Asked::parse(options, cred, &**host)?;
         let limits = [(pages, asked.pages), (inodes, asked.inodes)];
         let refuses =
             |(room, limit): &(&Room, Option<u64>)| limit.is_some_and(|limit| !room.allows(limit));
