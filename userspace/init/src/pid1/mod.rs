@@ -141,6 +141,7 @@ type Claim = (u32, bool);
 struct Init {
     devices: udev::Database,
     manager: Manager<Snapshot<Disk>>,
+    warned_settings: bool,
     host: Host,
     first_boot: bool,
     command_line: String,
@@ -264,6 +265,7 @@ impl Init {
         let mut init = Init {
             devices: udev::Database::default(),
             manager: Manager::new(loader, sys::clock(), seed),
+            warned_settings: false,
             log,
             host,
             first_boot,
@@ -304,6 +306,7 @@ impl Init {
             init.log.say(None, 4, problem);
         }
 
+        init.read_settings();
         let wanted = init
             .command_line
             .split_whitespace()
@@ -506,6 +509,9 @@ impl Init {
     /// Hands an event to the manager and performs what it asks for, with the
     /// answers going back before anything else.
     fn handle(&mut self, event: Event) {
+        if matches!(event, Event::DaemonReload) {
+            self.read_settings();
+        }
         let asked = match &event {
             Event::Request { client, .. } => *client,
             _ => None,
@@ -733,6 +739,18 @@ impl Init {
             units: vec![Name::new(unit)],
             mode,
         });
+    }
+
+    fn read_settings(&mut self) {
+        let barriers = setup::barriers().unwrap_or_else(|error| {
+            if !self.warned_settings {
+                self.log
+                    .say(None, 4, format!("{error}. Using systemd barriers"));
+                self.warned_settings = true;
+            }
+            unit::defaults::Barriers::Systemd
+        });
+        self.manager.set_barriers(barriers);
     }
 
     fn reload(&mut self) {

@@ -72,6 +72,13 @@ in
 {
   imports = [ ./activation.nix ./firewall.nix ];
 
+  options.boot.epitaph.barriers = lib.mkOption {
+    type = lib.types.enum [ "systemd" "narrow" ];
+    default = if config.boot.epitaph.compiled.enable then "narrow" else "systemd";
+    defaultText = lib.literalExpression ''if config.boot.epitaph.compiled.enable then "narrow" else "systemd"'';
+    description = "Which early boot units services, sockets, timers and paths wait for by default.";
+  };
+
   options.boot.epitaph.translator.enable = lib.mkOption {
     type = lib.types.bool;
     default = true;
@@ -82,6 +89,7 @@ in
     # The image builder supplies the translator beside the manager. Only
     # the choice to include it belongs to the NixOS generation.
     system.systemBuilderCommands = ''
+      echo 'barriers=${config.boot.epitaph.barriers}' > "$out/epitaph-manager"
       ln -s ${units} "$out/epitaph-units"
     '' + lib.optionalString config.boot.epitaph.translator.enable ''
       touch "$out/epitaph-translator"
