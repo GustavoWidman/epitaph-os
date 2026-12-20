@@ -382,7 +382,7 @@ pub(super) fn reclaim_for(order: usize) -> bool {
     let hook: Reclaim = unsafe { core::mem::transmute::<usize, Reclaim>(hook) };
     // Enough for the request and some slack, so the next allocations do
     // not land here at once.
-    let freed = hook((1usize << order).max(256));
+    let freed = crate::sched::memory_stall(|| hook((1usize << order).max(256)));
     RECLAIMING.store(0, Ordering::Release);
     freed > 0
 }
