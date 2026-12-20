@@ -911,6 +911,23 @@ mod calls {
     }
 
     #[test]
+    fn list_units_escapes_each_label_after_the_path_prefix() {
+        let mut world = World::new(&[(
+            "7-ab@x_y.service",
+            "[Unit]\nDefaultDependencies=no\nDescription=Example\n[Service]\nExecStart=/daemon",
+        )]);
+        world.start("7-ab@x_y.service");
+        let reply = answer(&mut world, manager("ListUnits", vec![]));
+        let [Array(_, rows)] = reply.body.as_slice() else {
+            panic!("{reply:?}")
+        };
+        assert!(rows.iter().any(|row| matches!(row, Struct(fields)
+            if fields[0] == string("7-ab@x_y.service")
+                && fields[6] == ObjectPath("/org/freedesktop/systemd1/unit/_37_2dab_40x_5fy_2eservice".into())
+        )));
+    }
+
+    #[test]
     fn refusals_and_unsupported_modes() {
         let mut world = World::new(&[("masked.service", "")]);
         error(
