@@ -46,6 +46,15 @@ let
         ("Compiled activation snippet 'agenixInstall' depends on 'makeKey' (declared in keys.nix), "
           + "which compiled activation can't run before it. Drop the dependency or provide its result before activation.")
       ];
+      testMissingFixedIds = expectFailures [
+        {
+          users.users.agenix-owner.uid = lib.mkForce null;
+          users.groups.agenix-test.gid = lib.mkForce null;
+        }
+      ] [
+        "Compiled activation requires a fixed UID for agenix-owner."
+        "Compiled activation requires a fixed GID for agenix-test."
+      ];
       testUnknownOwner = expectFailures [
         { age.secrets.default = { owner = "nobody-here"; group = "nogroup-here"; }; }
       ] [
