@@ -594,6 +594,10 @@ The tests run in order on the init thread of one boot. A failing test does not s
 
 ### A userspace test
 
+`user::configfs`, `user::debugfs`, `user::tracefs` and `user::hugetlbfs` check mounting, options, owners, permissions and the filesystem magic. The last also checks the huge page counters and a failed reservation. `user::sysctl_policy` checks the compatibility address randomization, perf and BPF settings and `user::proc_writes` checks the poweroff command. `nixos::units` checks that the four mount units are active and that systemd-sysctl can find its settings.
+
+`user::core_pipe` compares the core pattern, the first register note and the thread marked `PF_DUMPCORE` with the IDs of the task that took the signal, once for the leader and once for another thread. `server::coredump` checks the thread ID recorded by systemd and looks for failures to identify it in the journal.
+
 `user::file_queries` checks descriptor queries and tmpfs attributes. `user::mount_options` checks option errors and mount expiry, and `user::root_mounts` unmounts the root of a private namespace.
 
 Userspace tests run under any Linux-compatible kernel. They live in the `userspace/tests` workspace, and xtask builds them for `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`, linked statically by `rust-lld`.
