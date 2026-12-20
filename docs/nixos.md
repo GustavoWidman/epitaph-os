@@ -179,6 +179,34 @@ This replaces the usual snippet that runs `age-keygen -pq` when the key is missi
 
 At boot `agenix-decrypt` opens each key before it decrypts. A key that is there is read once, kept as it is and decrypts along with the other identities; the manager itself does not look at it. When the key is missing or empty, the helper makes its directory with mode 0755 if needed and writes a new identity in the format of `age-keygen -pq`, a `# created:` line in UTC, a `# public key:` line and the secret key, to a temporary file in the same directory, created with mode 0400. It syncs that file, renames it into place and decrypts with the new key in the same run. Then it compares the public key file with the key's recipient and a newline. If the file is missing or differs, the helper writes it through a temporary file with mode 0444 and renames it into place. A key that cannot be made or read, or a public key that cannot be written, goes to the manager's log as a warning, without key material, and the other identities still decrypt. Without the helper no key is made, and the log says so once. These identities need agenix to have secrets on the machine, and they apply only to compiled boots: `switch-to-configuration` runs the regular activation script, where agenix uses the key the boot made. An identity added to the configuration by a switch is made at the next boot.
 
+### Home Manager
+
+Compiled activation also installs homes managed by the [Home Manager NixOS module](https://github.com/nix-community/home-manager). Use `home-manager.useUserPackages = true` and `home-manager.useGlobalPkgs = true`. All inputs must be available before units start. The build rejects a home directory, current-generation link, Home Manager profile or bat cache under a mount from `fileSystems` that comes up only after activation. The error names the user, path and mount. Move the path or keep the regular service for that user with `boot.epitaph.compiled.homeManagerServices`.
+
+The build checks the names and merged text of the activation entries against the supported Home Manager sources. It expands the generation's `home-files` tree, including recursive directories and files with a changed executable bit. It records the link targets, forced paths, backup names, hooks and account IDs. For `programs.bat` the build runs bat against the generation's configuration and packages the syntax and theme caches with the version in `metadata.yaml`.
+
+Before starting units, PID 1 launches one `home-activate` process per user in parallel, with that user's UID, primary GID and supplementary groups. Each process checks for collisions before changing links. Set `home-manager.backupFileExtension = "bak"` to move conflicting files aside. Without a backup or `force`, a differing file prevents activation for that user. Other homes and the boot continue. The helper removes obsolete Home Manager links and their empty parent directories, installs new links, updates the current generation under `$XDG_STATE_HOME/home-manager/gcroots` and maintains the numbered profile when `enableLegacyProfileManagement` is set.
+
+On a repeat boot the helper checks the links and cache metadata, repairs missing or stale entries and skips the old generation walk. The cache files remain writable for later switches. A changed generation needs a content comparison for each `onChange` hook before linking. The helper also reads Nix profile manifests to find a legacy `home-manager-path`. No user manager can be running during activation, so `reloadSystemd` has nothing to reload.
+
+When there is work to finish, `epitaph-home-manager-<user>.service` runs as the user after `multi-user.target`. It removes legacy profile entries through Nix, runs changed hooks and then runs any extra activation entries listed in `homeAfterBoot`. For example, to run a custom `home.activation.refreshIndex` entry after every boot, set
+
+```nix
+boot.epitaph.compiled.homeAfterBoot = [ "refreshIndex" ];
+```
+
+The list defaults to empty. For each compiled user, the build ignores names absent from that user's activation and orders the remaining entries by Home Manager's dependency graph. These entries run even on an unchanged boot. Each entry and hook runs in a separate Bash script with Home Manager's shell library, the variables of a live activation without `VERBOSE` such as `VERBOSE_ARG` and `DRY_RUN_CMD`, `HOME`, `USER`, `newGenPath` and, if there was a previous generation, `oldGenPath`. The build rejects a listed entry that compiled activation already handles, or a dependency that would require a compiled entry to run after a listed one.
+
+The ordinary `home-manager-<user>.service` stays in the system. Its boot job takes the result for that generation once, without executing the activation script or ordering login after the job. A restart or a switch to a changed generation runs the original Home Manager command.
+
+An unlisted extra entry or a modified compiled entry fails the build and reports its user, name and source. A new Home Manager version that changes the supported modules can also require review. To keep the ordinary service and its ordering for selected users, set
+
+```nix
+boot.epitaph.compiled.homeManagerServices = [ "alice" "bob" ];
+```
+
+Set the option to `"all"` to use Home Manager's services for everyone. Use this for custom backup commands, the putter file activator or activation at login.
+
 ### Executable prefetch
 
 Set `boot.epitaph.compiled.prefetch = true;` to prefetch executables during compiled boot. It defaults to `false` because background reads can delay the first unit start even when they make a service ready sooner.
