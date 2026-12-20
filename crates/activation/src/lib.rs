@@ -1,6 +1,7 @@
 //! The file operations of a compiled NixOS generation. Mounts and extended
 //! attributes are supplied by PID 1 so the same installer runs in host tests.
 
+pub mod prefetch;
 pub mod sysctl;
 
 use serde::Deserialize;
