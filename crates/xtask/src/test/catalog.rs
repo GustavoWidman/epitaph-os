@@ -945,11 +945,15 @@ pub(crate) struct Suites {
 impl Suites {
     /// Keep the microbenchmarks out of ordinary test boots. The profiler
     /// and the benchmark runner use the same guest executable.
-    pub(crate) fn for_filters(filters: &[String]) -> Result<Self, String> {
+    pub(crate) fn for_filters(filters: &mut Vec<String>) -> Result<Self, String> {
         let mut suites = Self::load()?;
-        for name in ["unix_ipc", "path_walk", "fd_table"] {
-            if filters == [format!("nixos::{name}")] {
+        for name in ["unix_ipc", "path_walk", "fd_table", "fs_ops", "fs_race"] {
+            if filters.as_slice() == [format!("nixos::{name}")] {
                 suites.nixos.push(UserTest::Program(name.into()));
+                // Judge the image left by every boot of the ext4 workloads.
+                if matches!(name, "fs_ops" | "fs_race") {
+                    filters.push("nixos::fsck".into());
+                }
             }
         }
         Ok(suites)

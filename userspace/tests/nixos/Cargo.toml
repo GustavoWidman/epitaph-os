@@ -37,3 +37,11 @@ path = "src/path_walk.rs"
 [[bin]]
 name = "fd_table"
 path = "src/fd_table.rs"
+
+[[bin]]
+name = "fs_ops"
+path = "src/fs_ops.rs"
+
+[[bin]]
+name = "fs_race"
+path = "src/fs_race.rs"

@@ -213,6 +213,12 @@ fn build_disk(
             path_as_str(&path)?.trim_start_matches('/'),
         )?;
     }
-    let size = Size::of(&tree, ROOM, disk_size)?;
+    // Leave room for the 256 MiB file, the journal and deferred frees.
+    let room = if tree.contains_key("tests/fs_ops") {
+        512 * MIB
+    } else {
+        ROOM
+    };
+    let size = Size::of(&tree, room, disk_size)?;
     write_disk(image, &tree, &size).map(drop)
 }

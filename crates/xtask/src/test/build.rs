@@ -278,7 +278,8 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                     nixos::build_test_disk(
                         target,
                         system,
-                        if journal_bench {
+                        if journal_bench || suites.nixos.iter().any(|test| test.name() == "fs_ops")
+                        {
                             std::time::Duration::from_secs(90)
                         } else {
                             image.test_deadline()

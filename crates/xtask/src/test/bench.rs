@@ -124,7 +124,7 @@ fn parse_other(text: &str) -> Result<(String, PathBuf), String> {
     }
 }
 
-pub(crate) fn run(options: Options) -> Result<(), String> {
+pub(crate) fn run(mut options: Options) -> Result<(), String> {
     let target = match options.arch {
         Some(target) => target,
         None => [Target::X86_64, Target::Aarch64]
@@ -146,7 +146,7 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
     }
     let rounds = options.rounds.unwrap_or(5);
     let scripts = catalog::scripts()?;
-    let mut suites = catalog::Suites::for_filters(&options.filters)?;
+    let mut suites = catalog::Suites::for_filters(&mut options.filters)?;
     let journal = options.filters.iter().any(|f| f.ends_with("journal_bench"));
     let fences = options.filters == ["nixos::journal_fences"];
     if fences {

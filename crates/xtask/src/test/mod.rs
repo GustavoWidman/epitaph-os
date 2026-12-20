@@ -159,7 +159,7 @@ impl KernelChoice {
     }
 }
 
-pub(crate) fn run(options: Options) -> Result<(), String> {
+pub(crate) fn run(mut options: Options) -> Result<(), String> {
     let started = Instant::now();
     let targets = match options.arch {
         Arch::X86_64 => vec![Target::X86_64],
@@ -183,7 +183,7 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
         choice => choice.kernels(),
     };
     let scripts = catalog::scripts()?;
-    let mut suites = catalog::Suites::for_filters(&options.filters)?;
+    let mut suites = catalog::Suites::for_filters(&mut options.filters)?;
     let journal_profile = options.profile && options.filters == ["nixos::journal_bench"];
     if journal_profile {
         suites.nixos.push(catalog::UserTest::Script(

@@ -114,6 +114,37 @@ It boots Linux, Epitaph and each kernel named with `--against` in turn for `--ro
 
 A range that overlaps that of the other side is no difference. Linux guards system calls and switches against the side channels of CPUs, which costs it time and which Epitaph does not do: `--linux-options mitigations=off` compares like with like.
 
+### File operations on ext4
+
+```sh
+nix develop -c cargo xtask bench nixos::fs_ops --arch aarch64 --kernel both --rounds 7 --json build/fs-ops.json
+nix develop -c cargo xtask test nixos::fs_ops --arch aarch64 --profile
+nix develop -c cargo xtask test nixos::fs_race --arch aarch64 --kernel both
+```
+
+Both workloads run only when named. The host checks every image with
+`e2fsck -fn` after shutdown, including the benchmark boots. The race pits
+rename, unlink and exclusive creation against one another in one directory.
+It also checks for exactly one winner among four exclusive creates of a
+fresh name each round.
+
+The benchmark reports nanoseconds. One worker or four in shared or
+separate directories time batches of 128 operations per worker. Each
+result averages time per call across the workers. Exclusive creation
+includes writing the whole file in 4 KiB chunks and closing it. The
+replacement case includes a temporary file, a 4 KiB write, fsync, close,
+rename and directory fsync. Individual sync calls time only the fence
+after changing 4 KiB. Both report the median of 31 operations.
+
+Each directory timing is for a whole warm scan with getdents64 or a
+stat of every entry, the median of seven runs. The tree has 3,072 files
+in 256 directories. Its read timings include checking the contents.
+The 256 MiB write includes the final fsync. Cold reads follow sync and
+a write of 3 to `/proc/sys/vm/drop_caches` in the guest. The host may
+still cache the disk image. Each copy transfers a warm 64 MiB file.
+Checking and syncing the copies runs outside the timers. Use an idle
+host and profile separately.
+
 ### File descriptors
 
 ```sh
