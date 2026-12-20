@@ -106,6 +106,35 @@ def effects(text, native=None):
             if not fmt or fmt.startswith("-v"):
                 state.unknown_write = "possible printf assignment"
 
+    def declaration(node, first):
+        variant = node["Variant"]["Value"]
+        args = node.get("Args", [])
+        if variant == "export" or any("x" in literal(arg.get("Value", {}))
+                                      for arg in args if arg.get("Naked")):
+            state.ambient = variant
+        # shfmt gives both NAME and NAME=value a Name. Options and
+        # computed names are words instead. The normal walk below still
+        # visits expansions and command substitutions on the right.
+        named = False
+        if variant in ("export", "local", "declare"):
+            for arg in args:
+                if not named and arg.get("Naked") and literal(arg.get("Value", {})) in (
+                        "--", "-x", "-g"):
+                    continue
+                if "Name" not in arg or "Index" in arg or "Array" in arg:
+                    break
+                name = arg["Name"]["Value"]
+                if arg.get("Naked") or arg.get("Append"):
+                    variable(name, first=first)
+                variable(name, write=True)
+                named = True
+            else:
+                if named:
+                    return
+        # Listing bindings, namerefs and other unmodelled attributes
+        # can inspect or affect variables other than the written name.
+        state.unknown_read = state.unknown_write = variant
+
     def visit(node, first=True):
         nonlocal state
         if isinstance(node, list):
@@ -159,11 +188,7 @@ def effects(text, native=None):
                 call(args)
         elif kind == "DeclClause":
             if not mounts:
-                variant = node["Variant"]["Value"]
-                state.unknown_read = state.unknown_write = variant
-                if variant == "export" or any("x" in literal(arg.get("Value", {}))
-                                              for arg in node["Args"] if arg.get("Naked")):
-                    state.ambient = variant
+                declaration(node, first)
         elif kind == "UnaryTest" and node["Op"] in ("-v", "-R"):
             state.unknown_read = "variable test"
         elif kind and kind not in SIMPLE and not (
