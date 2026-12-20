@@ -145,6 +145,7 @@ pub(super) fn state(process: &Process, task: Option<&Arc<Task>>) -> (char, &'sta
     }
     match task.state() {
         sched::State::Running | sched::State::Runnable => ('R', "R (running)"),
+        sched::State::Blocked if task.waits_for_io() => ('D', "D (disk sleep)"),
         sched::State::Blocked => ('S', "S (sleeping)"),
         sched::State::Dead => ('X', "X (dead)"),
     }
