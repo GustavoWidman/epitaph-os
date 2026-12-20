@@ -478,3 +478,76 @@ fn a_removed_directory_takes_no_names() {
     assert_eq!(moved, Err(Errno::ENOENT));
     assert_eq!(world.read_file("/f").unwrap(), b"");
 }
+
+/// Directories that move across each other's parents, a directory that goes
+/// while files move into it, and names that move within one directory or go,
+/// all at once: no two moves leave a loop cut off from the root, no file
+/// moved into a directory goes with it, and nothing deadlocks.
+#[test]
+fn names_change_at_once_across_directories() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    const ROUNDS: usize = 3000;
+    static DONE: AtomicBool = AtomicBool::new(false);
+    // A deadlock spins on a lock forever. Say so instead of hanging.
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(60));
+        if !DONE.load(Ordering::Relaxed) {
+            eprintln!("renames and removals deadlocked");
+            std::process::abort();
+        }
+    });
+    let world = World::new();
+    for dir in ["/a", "/b", "/a/c", "/b/d"] {
+        world.mkdir(dir).unwrap();
+    }
+    world.write_file("/b/f", b"f");
+    world.write_file("/a/x", b"x");
+    let world = &world;
+    std::thread::scope(|scope| {
+        // Each would put the other's directory below its own.
+        scope.spawn(|| {
+            for _ in 0..ROUNDS {
+                let _ = world.rename("/a/c", "/b/d/c", 0);
+                let _ = world.rename("/b/d/c", "/a/c", 0);
+            }
+        });
+        scope.spawn(|| {
+            for _ in 0..ROUNDS {
+                let _ = world.rename("/b/d", "/a/c/d", 0);
+                let _ = world.rename("/a/c/d", "/b/d", 0);
+            }
+        });
+        scope.spawn(|| {
+            for _ in 0..ROUNDS {
+                let _ = world.mkdir("/a/e");
+                let _ = world.rmdir("/a/e");
+            }
+        });
+        scope.spawn(|| {
+            for _ in 0..ROUNDS {
+                let _ = world.rename("/b/f", "/a/e/f", 0);
+                let _ = world.rename("/a/e/f", "/b/f", 0);
+            }
+        });
+        scope.spawn(|| {
+            for _ in 0..ROUNDS {
+                let _ = world.rename("/a/x", "/a/y", 0);
+                let _ = world.rename("/a/y", "/a/x", 0);
+            }
+        });
+        scope.spawn(|| {
+            for _ in 0..ROUNDS {
+                world.write_file("/b/g", b"g");
+                let _ = world.unlink("/b/g");
+            }
+        });
+    });
+    DONE.store(true, Ordering::Relaxed);
+    let found = |paths: &[&str]| paths.iter().filter(|p| world.stat(p).is_ok()).count();
+    assert_eq!(found(&["/a/c", "/b/d/c"]), 1, "c is cut off");
+    assert_eq!(found(&["/b/d", "/a/c/d"]), 1, "d is cut off");
+    assert_eq!(found(&["/b/f", "/a/e/f"]), 1, "f is lost");
+    assert_eq!(found(&["/a/x", "/a/y"]), 1, "x is lost");
+}
