@@ -300,6 +300,16 @@ impl Entry {
         }
     }
 
+    /// Keep manager messages off a busy console, even when forwarding
+    /// journal entries. The console already has the kernel's messages.
+    pub fn show_on_console(&self, status: u8, busy: bool, forward: bool) -> bool {
+        if self.origin == Origin::Manager {
+            !busy && (self.priority <= status || forward)
+        } else {
+            forward && self.transport != Transport::Kernel
+        }
+    }
+
     /// Takes the sender's name off the front of the message, and its process
     /// if it is there: `name[123]: text`.
     fn tag(message: &[u8]) -> Option<(&str, Option<Pid>, usize)> {
