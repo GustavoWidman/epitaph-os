@@ -361,6 +361,7 @@ impl Loop {
 
     fn changed(&self, users: &Users, scan: bool) {
         if let Ok(entry) = self.entry() {
+            super::refresh_links(block(&entry));
             let _ = entry.announce(Action::Change, &[]);
             if scan {
                 let _ = block(&entry).rescan(users);

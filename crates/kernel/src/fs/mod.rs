@@ -3,6 +3,7 @@
 
 pub mod attributes;
 pub mod devpts;
+pub(crate) mod disk;
 pub mod ext4;
 pub mod nameless;
 pub mod nsfs;
@@ -11,14 +12,14 @@ pub(crate) mod root;
 pub mod text;
 pub mod vfat;
 
-use alloc::{format, sync::Arc};
+use alloc::sync::Arc;
 use core::{
     ops::Range,
     sync::atomic::{AtomicU32, Ordering},
 };
 
 use ::cgroup::memory::Kind;
-use abi::{AtFlags, Errno, Seals, Timespec, AT_FDCWD};
+use abi::{AtFlags, Errno, Seals, Timespec, WatchMask, AT_FDCWD};
 use overlay::{options::Asked, Overlay};
 use spin::Once;
 use vfs::{
@@ -187,8 +188,7 @@ fn mount_devfs(vfs: &Vfs, host: Arc<dyn Host>) -> vfs::Result<()> {
             },
         )?;
     }
-    let disk = make(&root, "disk", NodeKind::Directory, 0o755)?;
-    make(&disk, "by-partuuid", NodeKind::Directory, 0o755)?;
+    disk::directories(&root)?;
     for d in crate::device::all() {
         add_char(&d);
     }
@@ -263,21 +263,7 @@ pub fn add_block(device: &block::BlockDevice) -> vfs::Result<()> {
             NodeKind::BlockDevice(device.dev),
             0o600,
         )?;
-        if let Some(partition) = device.partition.as_ref().filter(|p| !p.uuid.is_empty()) {
-            let dir = partition_links(&fs.root())?;
-            let target = format!("../../{}", device.name);
-            match make(
-                &dir,
-                &partition.uuid,
-                NodeKind::Symlink {
-                    target: target.as_bytes(),
-                },
-                0o777,
-            ) {
-                Ok(_) | Err(Errno::EEXIST) => {}
-                Err(err) => return Err(err),
-            }
-        }
+        block::refresh_links(device);
     }
     Ok(())
 }
@@ -292,19 +278,6 @@ pub fn remove_block(device: &block::BlockDevice) {
         .is_ok_and(|inode| inode.metadata().rdev == device.dev)
     {
         let _ = root.unlink(name);
-        if let Some(partition) = device.partition.as_ref().filter(|p| !p.uuid.is_empty()) {
-            if let Ok(dir) = partition_links(&root) {
-                let id = partition.uuid.as_bytes();
-                let target = format!("../../{}", device.name);
-                if dir
-                    .lookup(id)
-                    .and_then(|link| link.readlink())
-                    .is_ok_and(|path| path == target.as_bytes())
-                {
-                    let _ = dir.unlink(id);
-                }
-            }
-        }
     }
 }
 
@@ -321,12 +294,13 @@ fn make(
         gid: 0,
         acls: Acls::default(),
     };
-    dir.create(name.as_bytes(), node)
-}
-
-/// The directory of links to live partitions, including hotplugged disks.
-fn partition_links(root: &Arc<dyn Inode>) -> vfs::Result<Arc<dyn Inode>> {
-    root.lookup(b"disk")?.lookup(b"by-partuuid")
+    let inode = dir.create(name.as_bytes(), node)?;
+    let mut event = WatchMask::IN_CREATE;
+    if matches!(kind, NodeKind::Directory) {
+        event |= WatchMask::IN_ISDIR;
+    }
+    vfs::inotify::entry(&**dir, event, name.as_bytes());
+    Ok(inode)
 }
 
 /// The device number of a filesystem without a disk.

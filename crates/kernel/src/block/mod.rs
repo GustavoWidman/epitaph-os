@@ -784,7 +784,12 @@ fn merges(
             || last.segments.len() < limits.max_segments && (on_pages || !limits.whole_pages))
 }
 
-static DEVICES: IrqSpinLock<BTreeMap<Dev, Arc<BlockDevice>>> = IrqSpinLock::new(BTreeMap::new());
+struct Published {
+    device: Arc<BlockDevice>,
+    links: crate::fs::disk::Links,
+}
+
+static DEVICES: IrqSpinLock<BTreeMap<Dev, Published>> = IrqSpinLock::new(BTreeMap::new());
 /// How many disks of each family were named, and the extended minors given.
 static VIRTIO_DISKS: AtomicU32 = AtomicU32::new(0);
 static OPTICAL: AtomicU32 = AtomicU32::new(0);
@@ -922,7 +927,13 @@ fn whole_disk(disk: Disk, dev: Dev) -> Arc<BlockDevice> {
 
 /// Publishes the node before announcing it, so udev can open it at once.
 fn publish(on: Option<&Arc<Device>>, block: Arc<BlockDevice>) -> Arc<Device> {
-    DEVICES.lock().insert(block.dev, block.clone());
+    DEVICES.lock().insert(
+        block.dev,
+        Published {
+            device: block.clone(),
+            links: Default::default(),
+        },
+    );
     if let Err(err) = crate::fs::add_block(&block) {
         log!(
             Warning,
@@ -931,6 +942,29 @@ fn publish(on: Option<&Arc<Device>>, block: Arc<BlockDevice>) -> Arc<Device> {
         );
     }
     device::add(on, block.name.clone(), What::Block(block))
+}
+
+/// Publication and loop media changes are serialized by the caller.
+/// Do the probe and all devtmpfs work outside the device registry lock.
+pub(crate) fn refresh_links(device: &BlockDevice) {
+    let old = {
+        let mut devices = DEVICES.lock();
+        let Some(entry) = devices.get_mut(&device.dev) else {
+            return;
+        };
+        core::mem::take(&mut entry.links)
+    };
+    old.remove(device);
+    let links = crate::fs::disk::Links::create(device);
+    let mut devices = DEVICES.lock();
+    match devices.get_mut(&device.dev) {
+        Some(entry) => entry.links = links,
+        // Withdrawn meanwhile: its links must not outlive it.
+        None => {
+            drop(devices);
+            links.remove(device);
+        }
+    }
 }
 
 /// Serialize unplug with partition edits. An edit can have published new
@@ -948,7 +982,10 @@ pub(crate) fn remove_disk(disk: &Arc<Disk>) {
 fn withdraw(entry: &Arc<Device>) {
     if let What::Block(block) = &entry.what {
         block.removed.store(true, Ordering::Release);
-        DEVICES.lock().remove(&block.dev);
+        let removed = DEVICES.lock().remove(&block.dev);
+        if let Some(old) = removed {
+            old.links.remove(block);
+        }
         crate::fs::remove_block(block);
         device::remove(entry);
     }
@@ -978,10 +1015,14 @@ pub fn shut_down(how: Shutdown) {
 
 /// The block device numbered `dev`.
 pub fn device(dev: Dev) -> Option<Arc<BlockDevice>> {
-    DEVICES.lock().get(&dev).cloned()
+    DEVICES.lock().get(&dev).map(|entry| entry.device.clone())
 }
 
 /// Every block device, disks before their partitions.
 pub fn devices() -> Vec<Arc<BlockDevice>> {
-    DEVICES.lock().values().cloned().collect()
+    DEVICES
+        .lock()
+        .values()
+        .map(|entry| entry.device.clone())
+        .collect()
 }

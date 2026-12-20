@@ -26,6 +26,7 @@ use crate::{
 
 pub(super) const TESTS: &[Test] = &[
     ("virtqueue_round_trip", virtqueue_round_trip),
+    ("disk_links", disk_links),
     ("batch_merges", batch_merges),
     ("batch_by_the_page", batch_by_the_page),
     ("pages_outlive_reads", pages_outlive_reads),
@@ -1021,5 +1022,127 @@ fn ext4_corrupt_metadata() -> TestResult {
     check(
         buf == [0xee; 64],
         "file data read back otherwise than written",
+    )
+}
+
+fn disk_links() -> TestResult {
+    use crate::block::Partition;
+    use crate::fs::disk::{encode, Links};
+    use vfs::{tmpfs::Tmpfs, Host};
+
+    struct Clock;
+    impl Host for Clock {
+        fn now(&self) -> abi::Timespec {
+            abi::Timespec::default()
+        }
+    }
+    let fs = Tmpfs::new(Dev::new(0, 42), Arc::new(Clock), 0o755);
+    let target = |kind: &str, name: &str| {
+        fs.root()
+            .lookup(b"disk")
+            .ok()?
+            .lookup(kind.as_bytes())
+            .ok()?
+            .lookup(name.as_bytes())
+            .ok()?
+            .readlink()
+            .ok()
+    };
+    check(
+        encode(b"#a+-.0:=@_ /\\\t\xff\xc3\xa9") == r"#a+-.0:=@_\x20\x2f\x5c\x09\xffé",
+        "wrong blkid escaping",
+    )?;
+    let mut ext = vec![0; PAGE_SIZE];
+    ext[1080..1082].copy_from_slice(&[0x53, 0xef]);
+    ext[1128..1144].fill(0xab);
+    ext[1144..1150].copy_from_slice(b"a / b ");
+    let (mut first, _) = ram_device(ext.clone(), 8);
+    let entry = Partition {
+        number: 1,
+        label: "Test ESP ".into(),
+        uuid: Partition::gpt_uuid(*b"abcdefghijklmnop"),
+    };
+    Arc::get_mut(&mut first).unwrap().partition = Some(entry);
+    let links = Links::create_in(&fs, &first);
+    let label = r"a\x20\x2f\x20b";
+    let uuid = "abababab-abab-abab-abab-abababababab";
+    let part = "64636261-6665-6867-696a-6b6c6d6e6f70";
+    let names = [
+        ("by-uuid", uuid),
+        ("by-label", label),
+        ("by-partuuid", part),
+        ("by-partlabel", r"Test\x20ESP"),
+    ];
+    for (kind, name) in names {
+        check(
+            target(kind, name).as_deref() == Some(b"../../ram"),
+            "missing GPT or ext link",
+        )?;
+    }
+    let (mut other, _) = ram_device(ext, 8);
+    let disk = Arc::get_mut(&mut other).unwrap();
+    disk.name = "other".into();
+    disk.partition = Some(Partition {
+        number: 2,
+        label: String::new(),
+        uuid: Partition::dos_uuid(0xabcdef01, 2),
+    });
+    let duplicate = Links::create_in(&fs, &other);
+    check(
+        target("by-label", label).as_deref() == Some(b"../../ram")
+            && target("by-partuuid", "abcdef01-02").as_deref() == Some(b"../../other"),
+        "duplicate label or DOS partition ID",
+    )?;
+    duplicate.remove_in(&fs, &other);
+    check(
+        target("by-label", label).is_some() && target("by-partuuid", "abcdef01-02").is_none(),
+        "removed another disk's name",
+    )?;
+    let labels = fs
+        .root()
+        .lookup(b"disk")
+        .unwrap()
+        .lookup(b"by-label")
+        .unwrap();
+    labels.unlink(label.as_bytes()).unwrap();
+    let replacement = Links::create_in(&fs, &other);
+    links.remove_in(&fs, &first);
+    check(
+        target("by-label", label).as_deref() == Some(b"../../other"),
+        "removed a reassigned label",
+    )?;
+    replacement.remove_in(&fs, &other);
+    for (kind, name) in names {
+        check(target(kind, name).is_none(), "link survived unplug")?;
+    }
+
+    let mut swap = swap::Header::write(2, &[], [0xab; 16], b"swap");
+    swap.resize(2 * PAGE_SIZE, 0);
+    let (area, _) = ram_device(swap, 8);
+    let links = Links::create_in(&fs, &area);
+    check(
+        target("by-label", "swap").is_some() && target("by-uuid", uuid).is_some(),
+        "missing swap links",
+    )?;
+    links.remove_in(&fs, &area);
+
+    let mut fat = vec![0; PAGE_SIZE];
+    fat[11..13].copy_from_slice(&512u16.to_le_bytes());
+    fat[13] = 1;
+    fat[14] = 1;
+    fat[16] = 1;
+    fat[17] = 16;
+    fat[19] = 8;
+    fat[21] = 0xf8;
+    fat[22] = 1;
+    fat[38] = 0x29;
+    fat[39..43].copy_from_slice(&0xabcd1234u32.to_le_bytes());
+    fat[510..512].copy_from_slice(&[0x55, 0xaa]);
+    fat[1024..1036].copy_from_slice(b"MY ESP     \x08");
+    let (esp, _) = ram_device(fat, 8);
+    let _links = Links::create_in(&fs, &esp);
+    check(
+        target("by-label", r"MY\x20ESP").is_some() && target("by-uuid", "ABCD-1234").is_some(),
+        "missing VFAT links",
     )
 }
