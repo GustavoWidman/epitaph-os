@@ -61,6 +61,12 @@ pub(super) fn activate(problems: &mut Vec<String>) -> io::Result<Option<Pending>
     let started = Instant::now();
     let data = fs::read_to_string(manifest)?;
     let (digest, mut plan) = activation::parse(&data)?;
+    // Only the disposable fallback disk damages the native input. The
+    // generation's stock users script keeps its original specification.
+    #[cfg(feature = "activation-test")]
+    if Path::new("/etc/test-users-invalid.json").exists() {
+        plan.accounts = Some("/etc/test-users-invalid.json".into());
+    }
     if plan.stage2 {
         // Stage 2 execs the manager without --epitaph-activation.
         return Err(Command::new(system.join("epitaph-stage-2"))
