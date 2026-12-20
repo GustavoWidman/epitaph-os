@@ -914,6 +914,26 @@ static SYS_KERNEL_RANDOM: Table = Table {
     ],
 };
 
+/// Linux parses an unsigned long before trying to grow the pool. There
+/// are no huge pages to allocate, so a valid request leaves it empty.
+fn set_huge_pages(text: &[u8]) -> vfs::Result<()> {
+    if process::cred().euid != 0 {
+        return Err(abi::Errno::EPERM);
+    }
+    let value = ::cgroup::number::trimmed(text)?;
+    let (digits, radix) = match value.as_bytes() {
+        [b'0', b'x' | b'X', ..] => (&value[2..], 16),
+        [b'0', ..] => (value, 8),
+        _ => (value, 10),
+    };
+    if digits.starts_with('+') {
+        return Err(abi::Errno::EINVAL);
+    }
+    u64::from_str_radix(digits, radix)
+        .map(drop)
+        .map_err(|_| abi::Errno::EINVAL)
+}
+
 static SYS_VM: Table = Table {
     id: 6,
     entries: &[
@@ -940,20 +960,7 @@ static SYS_VM: Table = Table {
                 |text| set_policy(&COMPAT_BITS, COMPAT_MIN..=16, text),
             ),
         ),
-        (
-            "nr_hugepages",
-            Entry::Control(
-                || line(0),
-                |text| {
-                    // No pool to grow. A valid request leaves the count at zero.
-                    core::str::from_utf8(text.trim_ascii())
-                        .ok()
-                        .and_then(|v| v.parse::<u64>().ok())
-                        .map(drop)
-                        .ok_or(abi::Errno::EINVAL)
-                },
-            ),
-        ),
+        ("nr_hugepages", Entry::Control(|| line(0), set_huge_pages)),
         (
             "page-cluster",
             Entry::Control(
