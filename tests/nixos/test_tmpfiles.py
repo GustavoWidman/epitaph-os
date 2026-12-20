@@ -1,0 +1,57 @@
+"""Run with python3 -m unittest discover tests/nixos from the repository root."""
+
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from nixos.tmpfiles import compile_rules, DIRECTORIES
+
+
+class Tmpfiles(unittest.TestCase):
+    def setUp(self):
+        work = TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        self.vendor = self.root / "vendor"
+        self.dirs = [self.root / name for name in DIRECTORIES] + [self.vendor]
+        for directory in self.dirs:
+            directory.mkdir(parents=True)
+        (self.root / "etc/os-release").write_text('ID=nixos\nVERSION_ID="27.05"\n')
+
+    def compile(self, runtime=()):
+        return compile_rules(self.root, self.vendor, runtime, "arm64", {"alice": 70}, {"staff": 80})
+
+    def test_precedence(self):
+        for i, directory in enumerate(self.dirs):
+            for j in range(i + 1):
+                (directory / f"{j}.conf").write_text(f"d /{j}/from-{i}\n")
+        (self.vendor / "masked.conf").write_text("d /masked")
+        (self.dirs[0] / "masked.conf").symlink_to("/dev/null")
+        rules = self.compile()["items"]
+        self.assertEqual([r["path"] for r in rules], [f"/{i}/from-{i}" for i in range(5)])
+
+    def test_order_and_fields(self):
+        (self.vendor / "a.conf").write_text(r"""
+z /run/state 0700
+'f+!' '%t/state/a b' :0600 alice :staff - %a %o %w %m %%H\n\xC3\xA9
+d-= /run/state 0711 - - 10d
+X /tmp/private-%b
+""")
+        (self.dirs[0] / "b.conf").write_text("d /run/state 0777")
+        parent, child, adjust = self.compile()["items"]
+        self.assertTrue(parent["may_fail"] and parent["replace"])
+        self.assertEqual(parent["mode"]["bits"], 0o711)
+        self.assertEqual(child["path"], "/run/state/a b")
+        self.assertEqual(child["argument"], "arm64 nixos 27.05 %m %%H\né")
+        self.assertEqual(child["user"], {"if_new": False, "name": "70"})
+        self.assertEqual(child["group"], {"if_new": True, "name": "80"})
+        self.assertTrue(child["mode"]["if_new"] and child["force"])
+        self.assertEqual(adjust["kind"], "Adjust")
+
+    def test_reject_or_defer_whole_file(self):
+        for line in ("k /x", "f~ /x", "d /x 0755 missing", "d /%P", "d /../etc", "b /x"):
+            with self.subTest(line=line):
+                (self.vendor / "bad.conf").write_text("d /ok\n" + line)
+                with self.assertRaisesRegex(ValueError, "bad.conf:2:"):
+                    self.compile()
+                self.assertEqual(self.compile(["bad.conf"]), {"items": [], "residual": True})

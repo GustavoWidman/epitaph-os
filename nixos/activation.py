@@ -10,6 +10,8 @@ import struct
 import subprocess
 import sys
 
+from tmpfiles import compile_rules
+
 spec = json.loads(Path(sys.argv[1]).read_text())
 uids = {u["name"]: u["uid"] for u in spec["users"]}
 gids = {g["name"]: g["gid"] for g in spec["groups"]}
@@ -194,7 +196,9 @@ for entry in persistent + volatile:
         if entry["path"] in seen:
             raise ValueError(f'duplicate activation target {entry["path"]}')
         seen.add(entry["path"])
-plan = dict(version=1, persistent=persistent, volatile=volatile, mounts=mounts,
+tmpfiles = compile_rules(Path(spec["etc"]).parent, Path(spec["vendorTmpfiles"]),
+                         spec["runtimeTmpfiles"], spec["architecture"], uids, gids)
+plan = dict(version=1, tmpfiles=tmpfiles, persistent=persistent, volatile=volatile, mounts=mounts,
             store=spec["store"], parameters=parameters, shadow=shadow, secrets=secrets,
             systemLinks=["/run/current-system", "/run/booted-system"])
 data = json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()
