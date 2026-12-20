@@ -39,6 +39,9 @@ let
       shell = utils.toShellPath u.shell;
     }) users;
     inherit groups;
+    inherit (cfg) runtimeTmpfiles;
+    vendorTmpfiles = "${pkgs.systemd}/lib/tmpfiles.d";
+    architecture = if pkgs.stdenv.hostPlatform.isAarch64 then "arm64" else "x86-64";
     capabilities = "${pkgs.linuxHeaders}/include/linux/capability.h";
     etc = "${config.system.build.etc}/etc";
     sh = if config.environment.createBinSh then config.environment.binsh else null;
@@ -57,16 +60,31 @@ let
       script = config.systemd.services.suid-sgid-wrappers.script;
     };
   };
+  # Retain the upstream unit ordering and its two create-only device
+  # passes. The real systemd tool can interpret rules outside our subset.
+  residual = flags: lib.mkIf (cfg.runtimeTmpfiles != [ ]) {
+    serviceConfig.ExecStart = [
+      ""
+      "${pkgs.systemd}/bin/systemd-tmpfiles ${flags} ${lib.concatStringsSep " " cfg.runtimeTmpfiles}"
+    ];
+  };
   manifest = pkgs.runCommandLocal "epitaph-activation" {
     nativeBuildInputs = with pkgs.buildPackages; [ python3 coreutils openssl ];
     spec = pkgs.writeText "activation.json" (builtins.toJSON inputs);
   } ''
-    python3 ${./activation.py} "$spec" "$out"
+    cp ${./tmpfiles.py} tmpfiles.py
+    cp ${./activation.py} activation.py
+    python3 activation.py "$spec" "$out"
   '';
 in
 {
   options.boot.epitaph.compiled = {
     enable = lib.mkEnableOption "booting directly into the manager with compiled activation";
+    runtimeTmpfiles = lib.mkOption {
+      type = lib.types.listOf (lib.types.strMatching "[a-zA-Z0-9_.][a-zA-Z0-9_.+-]*[.]conf");
+      default = [ ];
+      description = "Names of tmpfiles.d files for systemd-tmpfiles to process at boot.";
+    };
     afterBoot = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
@@ -119,6 +137,12 @@ in
     system.systemBuilderCommands = ''
       ln -s ${manifest} "$out/epitaph-activation"
     '';
+    systemd.services.systemd-tmpfiles-setup-dev-early =
+      residual "--prefix=/dev --create --boot --graceful";
+    systemd.services.systemd-tmpfiles-setup-dev =
+      residual "--prefix=/dev --create --boot";
+    systemd.services.systemd-tmpfiles-setup =
+      residual "--create --remove --boot --exclude-prefix=/dev";
     systemd.services.suid-sgid-wrappers.enable = false;
     systemd.services.epitaph-after-boot = lib.mkIf (cfg.afterBoot != [ ]) {
       description = "Run additional activation snippets";
