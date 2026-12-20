@@ -599,3 +599,19 @@ fn a_pool_counts_what_had_to_stop() {
     assert!(pool.set(Limit::NONE, 90 * MS));
     assert!(!pool.is_starving());
 }
+
+#[test]
+fn a_task_is_found_in_any_group_without_leaving() {
+    let a = group(2, None, 100);
+    let b = group(3, Some(&a), 100);
+    let mut queue = Queue::new(0);
+    add(&mut queue, Arc::new(busy(None, 0)));
+    add(&mut queue, Arc::new(idler(Some(&a), 1)));
+    add(&mut queue, Arc::new(busy(Some(&b), 2)));
+    for number in 0..3 {
+        let found = queue.find(|task| task.number == number);
+        assert_eq!(found.map(|task| task.number), Some(number));
+    }
+    assert!(queue.find(|task| task.number == 3).is_none());
+    assert_eq!(queue.len(), 3);
+}
