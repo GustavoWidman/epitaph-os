@@ -349,7 +349,19 @@ plan["homes"] = [u for u in spec["homes"] if u["name"] not in spec["servicesRepo
 for user in plan["homes"]:
     record("Home Manager " + user["name"], "native", "supported entries and fixed IDs")
 
+
+def boot_step(name, path, reason):
+    if strict:
+        raise ValueError(f"{name} requires Bash: {reason}")
+    record(name, "Bash " + name, reason)
+    plan["residual"].append(name)
+    return dict(name=name, script=path)
+
+
 plan["steps"].append(dict(name="store"))
+if spec["hostResolv"]:
+    plan["steps"].append(boot_step("networking.useHostResolvConf", spec["hostResolv"],
+                                   "import host DNS before activation"))
 for group in ordered:
     name = group[0]
     if name in reasons:
@@ -365,6 +377,10 @@ for group in ordered:
     else:
         plan["steps"].append(dict(name=name))
         record(name, "native", "supported snippet")
+
+if spec["postBoot"]:
+    plan["postBoot"] = boot_step("boot.postBootCommands", spec["postBoot"],
+                                 "run boot commands after recording the booted system")
 
 if spec["wrappers"]:
     before = len(mounts)

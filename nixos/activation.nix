@@ -112,16 +112,25 @@ let
     (tmp != null && tmp.fsType == "tmpfs" && !(builtins.elem "noauto" tmp.options)
       && !(config.boot.specialFileSystems ? "/tmp")) tmp;
   mounts = lib.toposort utils.fsBefore early;
+  # Match stage-2.nix. These commands run outside the activation shell,
+  # with its own PATH and error handling left untouched.
+  hostResolv = config.networking.resolvconf.enable && config.networking.useHostResolvConf;
+  postBoot = config.boot.postBootCommands != "";
+  shell = "${pkgs.bash}/bin/bash";
+  bootScript = name: text: pkgs.writeScript name ''
+    #! ${shell}
+    export HOME=/root PATH="${lib.makeBinPath ([ pkgs.coreutils pkgs.util-linux ]
+      ++ lib.optional hostResolv pkgs.openresolv)}"
+    ${text}
+  '';
+  localCommands = pkgs.writeText "local-cmds" ''
+    ${config.boot.postBootCommands}
+  '';
   stageChecks = [
       {
         assertion = !config.system.etc.overlay.enable && !config.systemd.sysusers.enable
           && !config.services.userborn.enable;
         message = "Compiled activation manages /etc and users directly. Disable the /etc overlay, sysusers and userborn.";
-      }
-      {
-        assertion = config.boot.postBootCommands == "" && !(config.networking.resolvconf.enable
-          && config.networking.useHostResolvConf);
-        message = "Compiled activation does not support boot.postBootCommands or networking.useHostResolvConf.";
       }
       {
         assertion = lib.all (opt: !(builtins.elem (builtins.head (lib.splitString "=" opt))
@@ -141,6 +150,10 @@ let
     };
   stageReasons = map (a: a.message) (lib.filter (a: !a.assertion) stageChecks);
   checks = home.assertions ++ [
+      {
+        assertion = !postBoot && !hostResolv;
+        message = "Strict compiled activation cannot run boot.postBootCommands or host resolvconf in Bash.";
+      }
       {
         assertion = !config.users.mutableUsers;
         message = "Compiled activation requires users.mutableUsers = false.";
@@ -229,6 +242,14 @@ let
     inherit (home) servicesReport;
   };
   inputs = common // lib.optionalAttrs (!cfg.stage2) {
+    hostResolv = if !hostResolv then null else bootScript "host-resolvconf" ''
+      if [ "''${IN_NIXOS_SYSTEMD_STAGE1:-}" != true ] && [ -e /etc/resolv.conf ]; then
+        resolvconf -m 1000 -a host </etc/resolv.conf
+      fi
+    '';
+    postBoot = if !postBoot then null else bootScript "post-boot-commands" ''
+      exec ${shell} ${localCommands}
+    '';
     inherit (home) homes;
     users = map (u: {
       inherit (u) name uid group home homeMode createHome description expires

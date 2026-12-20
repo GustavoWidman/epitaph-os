@@ -130,7 +130,9 @@ To compile the accounts, set `users.mutableUsers = false;` and give every enable
 
 On a direct boot the manager mounts the special filesystems and binds the store with `boot.nixStoreMountOpts`. It makes the links in `/run` after activation. On a fully native boot it installs persistent files when the manifest hash differs from `/.epitaph-activation`. Removing that stamp requests a fresh installation. Mixed boots repeat the file operations since scripts can change their results. `/.epitaph-etc` lists managed files so a change can remove obsolete entries and leave other files alone.
 
-Generations with the NixOS `/etc` overlay, sysusers, userborn, `boot.postBootCommands`, host resolvconf, or early mounts that need helpers or propagation changes use NixOS stage 2. The manifest selects that path before the manager changes any files. Stage 2 runs activation and starts the manager with the regular boot services.
+When resolvconf is enabled with `networking.useHostResolvConf`, the manager imports the host's `/etc/resolv.conf` after binding the store and before activation. It runs `boot.postBootCommands` after recording `/run/booted-system` and before starting services. These are separate Bash steps with the generation's stage 2 interpreter and search path. Strict mode rejects both.
+
+Generations with the NixOS `/etc` overlay, sysusers, userborn, or early mounts that need helpers or propagation changes use NixOS stage 2. The manifest selects that path before the manager changes any files. Stage 2 runs activation and starts the manager with the regular boot services.
 
 Set `boot.epitaph.compiled.strict = true;` to reject automatic fallbacks at build time. Explicit service exceptions and valid deferrals remain available in strict mode.
 
