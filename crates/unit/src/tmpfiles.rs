@@ -18,6 +18,11 @@ pub const DIRECTORIES: [&str; 4] = [
 
 /// What a line does to its path, named after its letter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub enum Kind {
     /// `f`: make a file, and write to it if it is new.
     File,
@@ -71,6 +76,11 @@ impl Kind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct Mode {
     pub bits: u32,
     /// `:`: only for what is new.
@@ -81,6 +91,11 @@ pub struct Mode {
 
 /// A user or group to own a path.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct Owner {
     pub name: String,
     /// `:`: only for what is new.
@@ -88,20 +103,31 @@ pub struct Owner {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct Item {
     pub kind: Kind,
     pub path: String,
     /// `+`: replace what is there, or append for `w`.
+    #[cfg_attr(feature = "serde", serde(default))]
     pub force: bool,
     /// `!`: only while booting.
+    #[cfg_attr(feature = "serde", serde(default))]
     pub boot: bool,
     /// `-`: go on when it cannot be made.
+    #[cfg_attr(feature = "serde", serde(default))]
     pub may_fail: bool,
     /// `=`: remove what is there if it is of another type.
+    #[cfg_attr(feature = "serde", serde(default))]
     pub replace: bool,
     /// `?`: for `L`, only if the target exists.
+    #[cfg_attr(feature = "serde", serde(default))]
     pub if_target: bool,
     /// `^`: the argument names a credential with the contents.
+    #[cfg_attr(feature = "serde", serde(default))]
     pub credential: bool,
     pub mode: Option<Mode>,
     pub user: Option<Owner>,
@@ -109,6 +135,7 @@ pub struct Item {
     /// Remove what is older from the directory.
     pub age: Option<Usec>,
     /// `~`: but keep the files right in it.
+    #[cfg_attr(feature = "serde", serde(default))]
     pub keep_first_level: bool,
     pub argument: Option<String>,
 }
