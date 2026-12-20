@@ -1,4 +1,5 @@
 [Service]
 Type=idle
-ExecStart=/usr/lib/epitaph/probe now
+ExecStart=/bin/sh -c 'echo $$$$ > /run/idle-main; /usr/lib/epitaph/probe now; until test -e /run/idle-release; do sleep 0.01; done'
 StandardOutput=truncate:/run/idle
+RuntimeMaxSec=8s

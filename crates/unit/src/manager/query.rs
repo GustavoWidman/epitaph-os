@@ -77,11 +77,6 @@ impl<F: Files> Manager<F> {
         &self.units[unit].invocation
     }
 
-    /// Whether any job still holds up the programs of idle services.
-    pub fn has_jobs(&self) -> bool {
-        !self.jobs.is_empty()
-    }
-
     /// Whether a running unit may take the console. An unknown console
     /// can be any terminal, and tty0 can be any virtual console.
     pub fn uses_console(&self, console: Option<&str>) -> bool {

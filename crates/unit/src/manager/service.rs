@@ -110,9 +110,6 @@ pub(super) struct ServiceState {
     pub status: Option<String>,
     /// The connection an `Accept=yes` instance serves.
     pub connection: Option<u64>,
-    /// An idle service is active from its first successful fork, even if
-    /// that was a condition or a command before the main one.
-    idle_started: bool,
 }
 
 impl ServiceState {
@@ -120,14 +117,11 @@ impl ServiceState {
         match self.phase {
             Phase::Dead => Active::Inactive,
             Phase::Failed => Active::Failed,
-            Phase::Condition | Phase::StartPre | Phase::Start | Phase::StartPost => {
-                if self.idle_started {
-                    Active::Active
-                } else {
-                    Active::Activating
-                }
-            }
-            Phase::AutoRestart => Active::Activating,
+            Phase::Condition
+            | Phase::StartPre
+            | Phase::Start
+            | Phase::StartPost
+            | Phase::AutoRestart => Active::Activating,
             Phase::Running | Phase::Exited => Active::Active,
             Phase::Reload | Phase::ReloadSignal | Phase::ReloadNotify => Active::Reloading,
             _ => Active::Deactivating,
@@ -467,7 +461,6 @@ impl<F: Files> Manager<F> {
     fn run_service(&mut self, unit: UnitId, role: Role, command: Command) {
         let service = self.service(unit);
         let exec = Rc::new(service.exec.clone());
-        let idle = service.kind == Type::Idle;
         let report_exec = role == Role::Main && service.kind == Type::Exec;
         let notify = service.notify_access() != NotifyAccess::None;
         let state = self.service_state(unit);
@@ -520,7 +513,6 @@ impl<F: Files> Manager<F> {
                 notify,
                 report_exec,
                 fresh_credentials,
-                idle,
                 rooted,
             },
         );
@@ -561,10 +553,6 @@ impl<F: Files> Manager<F> {
                 state.main_started = now;
                 state.main_exited = 0;
             }
-        }
-        if kind == Type::Idle && !state.idle_started && state.active() == Active::Activating {
-            state.idle_started = true;
-            self.changed(unit, Active::Activating, true);
         }
         if role == Role::Control {
             return;

@@ -9,7 +9,6 @@ use std::io::{self, Write};
 use std::net::TcpStream;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{chown, DirBuilderExt, MetadataExt, OpenOptionsExt};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -69,19 +68,12 @@ pub fn run(
     spawn: &Spawn,
     mut handed: Handed,
     programs: &Programs,
-    idle: Option<OwnedFd>,
     complain_fd: RawFd,
     report_fd: Option<RawFd>,
 ) -> Failure {
     let result = match &spawn.task {
         Task::Run(command) => join(&mut handed)
-            .and_then(|()| {
-                if let Some(socket) = idle {
-                    sys::reset_signals(spawn.exec.ignore_sigpipe);
-                    wait_idle(socket, &command.program);
-                }
-                command_line(spawn, command, handed, programs, complain_fd, report_fd)
-            })
+            .and_then(|()| command_line(spawn, command, handed, programs, complain_fd, report_fd))
             .map(|never| match never {}),
         Task::Mount {
             what,
@@ -128,26 +120,6 @@ pub fn resume(arguments: &[String]) -> ! {
         let _ = sys::write_all(report.as_raw_fd(), b"!");
     }
     sys::exit(failure.status);
-}
-
-/// Wait before taking the terminal. After five seconds, ask PID 1 to
-/// release every waiter and allow one more second for it to answer.
-fn wait_idle(socket: OwnedFd, program: &str) {
-    let name = program.rsplit('/').next().unwrap_or(program);
-    let name = c_string(&format!("({name})"));
-    // SAFETY: the name is a live, NUL-terminated string.
-    unsafe { libc::prctl(libc::PR_SET_NAME, name.as_ptr(), 0, 0, 0) };
-    let mut socket = UnixStream::from(socket);
-    let mut wait = libc::pollfd {
-        fd: socket.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: the single pollfd outlives both calls.
-    let mut timed_out = |ms| unsafe { libc::poll(&mut wait, 1, ms) == 0 };
-    if timed_out(5000) && socket.write_all(b"x").is_ok() {
-        timed_out(1000);
-    }
 }
 
 fn join(handed: &mut Handed) -> Result<(), Failure> {
