@@ -203,3 +203,79 @@ fn differential() {
     run(&spec, &[]);
     fs::remove_dir_all(base).unwrap();
 }
+
+// On a machine with several normal users, both the subordinate lines
+// and the auto map follow Perl hash iteration. Replay the native tree
+// with the original allocations and check the unordered parts separately.
+#[test]
+fn multiple_ranges_survive_a_switch() {
+    let base = std::env::temp_dir().join(format!("activation-ranges-{}", std::process::id()));
+    fs::create_dir(&base).unwrap();
+    reference(&base);
+    let mut root = user("root");
+    root["uid"] = json!(0);
+    let mut alice = user("alice");
+    alice["autoSubUidGidRange"] = json!(true);
+    let mut bob = user("bob");
+    bob["autoSubUidGidRange"] = json!(true);
+    let spec = json!({"mutableUsers":true, "users":[root,alice,bob], "groups":[
+        {"name":"staff","members":["alice","bob"]},{"name":"shadow","gid":42,"members":[]},
+        {"name":"audio","members":["alice"]}]});
+    fs::write(base.join("spec"), spec.to_string()).unwrap();
+    let out = Output {
+        root: &base,
+        chown: |_, _, _| Ok(()),
+    };
+    let mut problems = Vec::new();
+    serde_json::from_value::<Spec>(spec)
+        .unwrap()
+        .update(&out, &mut problems)
+        .unwrap();
+    assert!(problems.is_empty());
+    let ids = crate::identity::Lookup::new(&base);
+    assert_eq!(
+        ids.credentials("alice").unwrap(),
+        (1000, 999, "998,999".to_owned())
+    );
+    assert_eq!(
+        ids.credentials("bob").unwrap(),
+        (1001, 999, "999".to_owned())
+    );
+    let snapshot = || FILES.map(|path| fs::read_to_string(base.join(path)).unwrap());
+    let before = snapshot();
+    assert_eq!(before[3], "alice:100000:65536\nbob:165536:65536\n");
+    let result = Command::new("perl")
+        .args(["-w", "stock.pl", "spec"])
+        .current_dir(&base)
+        .env_remove("NIXOS_ACTION")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    for ((path, a), b) in FILES.into_iter().zip(before).zip(snapshot()) {
+        match path {
+            "etc/subuid" | "etc/subgid" => {
+                let sorted = |s: String| {
+                    let mut lines = s
+                        .split_inclusive('\n')
+                        .map(String::from)
+                        .collect::<Vec<_>>();
+                    lines.sort();
+                    lines
+                };
+                assert_eq!(sorted(a), sorted(b), "{path}");
+            }
+            "var/lib/nixos/auto-subuid-map" => {
+                assert_eq!(
+                    serde_json::from_str::<Value>(&a).unwrap(),
+                    serde_json::from_str::<Value>(&b).unwrap()
+                );
+            }
+            _ => assert_eq!(a, b, "{path}"),
+        }
+    }
+    fs::remove_dir_all(base).unwrap();
+}
