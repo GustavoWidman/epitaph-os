@@ -7,6 +7,7 @@ use activation::sysctl::Sysctl;
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::symlink;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -30,6 +31,7 @@ pub(super) struct Pending {
     pub tmpfiles: Option<activation::Tmpfiles>,
     /// How long the manifest took to apply, for the log.
     pub timing: Option<String>,
+    pub residual: Option<String>,
     prefetch: Option<fs::File>,
     directory: PathBuf,
     child: io::Result<Child>,
@@ -50,7 +52,6 @@ pub(super) fn activate(problems: &mut Vec<String>) -> io::Result<Option<Pending>
         .parent()
         .ok_or_else(|| io::Error::other("missing system profile"))?;
     let system = fs::canonicalize(profile)?;
-    let prefetch = super::prefetch::start(&system).ok();
     // Use the same resolved profile for both reads, even across a switch.
     let manifest = system.join(
         Path::new(&path)
@@ -58,10 +59,25 @@ pub(super) fn activate(problems: &mut Vec<String>) -> io::Result<Option<Pending>
             .ok_or_else(|| io::Error::other("missing manifest name"))?,
     );
     let started = Instant::now();
+    let data = fs::read_to_string(manifest)?;
+    let (digest, mut plan) = activation::parse(&data)?;
+    if plan.stage2 {
+        // Stage 2 execs the manager without --epitaph-activation.
+        return Err(Command::new(system.join("epitaph-stage-2")).exec());
+    }
+    let residual = (!plan.residual.is_empty()).then(|| {
+        format!(
+            "activation in Bash: {}. See {}/epitaph-activation-report",
+            plan.residual.join(", "),
+            system.display()
+        )
+    });
+    let prefetch = super::prefetch::start(&system).ok();
     let mut secrets = None;
     let mut homes = activation::home::Results::new();
-    let (tmpfiles, sysctl, timing) = match apply(&system, &manifest, &mut secrets, problems) {
-        Ok(plan) => {
+    let (tmpfiles, sysctl, timing) = match apply(&system, digest, &mut plan, &mut secrets, problems)
+    {
+        Ok(()) => {
             let start = Instant::now();
             homes = activation::home::install(plan.homes, problems);
             let elapsed = start.elapsed();
@@ -89,6 +105,7 @@ pub(super) fn activate(problems: &mut Vec<String>) -> io::Result<Option<Pending>
     }
     Ok(Some(Pending {
         timing,
+        residual,
         homes,
         prefetch,
         directory,
@@ -249,12 +266,11 @@ fn save_fallback() -> io::Result<()> {
 
 fn apply(
     system: &Path,
-    path: &Path,
+    digest: &str,
+    plan: &mut activation::Plan,
     secrets: &mut Option<(usize, Duration)>,
     problems: &mut Vec<String>,
-) -> io::Result<activation::Plan> {
-    let manifest = fs::read_to_string(path)?;
-    let (digest, mut plan) = activation::parse(&manifest)?;
+) -> io::Result<()> {
     // A direct boot starts with devtmpfs alone. Mount proc first so we
     // can remount /dev in place and keep the console and device nodes.
     let mut info = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
@@ -291,33 +307,96 @@ fn apply(
             }
         }
     }
-    for (path, value) in &plan.parameters {
-        if Path::new(path).try_exists()? {
-            fs::write(path, value)?;
-        }
-    }
-    // The account step below reads password files among these secrets.
-    if let Some(agenix) = &plan.agenix {
-        let started = Instant::now();
-        let workers = std::thread::available_parallelism().map_or(1, usize::from);
-        let helper = Path::new(DECRYPT);
-        agenix.install(Path::new("/"), workers, helper, mount_secrets, problems);
-        *secrets = Some((agenix.secrets(), started.elapsed()));
-    }
+    let root = Path::new("/");
     let capabilities = |path: &Path, caps: &[u8]| {
         sys::set_xattr(path.to_str().unwrap(), "security.capability", caps)
     };
-    plan.apply(Path::new("/"), system, digest, &capabilities, problems)?;
-    let store = options(&plan.store)?;
-    sys::mount(STORE, STORE, "", libc::MS_BIND, "")?;
-    sys::mount(
-        STORE,
-        STORE,
-        "",
-        libc::MS_REMOUNT | libc::MS_BIND | store.flags,
-        &store.data,
-    )?;
-    Ok(plan)
+    let mut generation = None;
+    let mut mount_store = true;
+    let bind = || -> io::Result<()> {
+        let store = options(&plan.store)?;
+        sys::mount(STORE, STORE, "", libc::MS_BIND, "")?;
+        sys::mount(
+            STORE,
+            STORE,
+            "",
+            libc::MS_REMOUNT | libc::MS_BIND | store.flags,
+            &store.data,
+        )?;
+        Ok(())
+    };
+    let mut run = |step: &activation::Step, problems: &mut Vec<String>| -> io::Result<()> {
+        let name = step.name.as_str();
+        if let Some(script) = &step.script {
+            // Keep the console descriptors. A snippet may read from them
+            // or leave a child running with them open.
+            match Command::new(system.join(script))
+                .env("HOME", "/root")
+                .current_dir("/")
+                .status()
+            {
+                Ok(status) if status.success() => {}
+                Ok(status) => problems.push(format!("activation group {name}: {status}")),
+                Err(e) => problems.push(format!("cannot run activation group {name}: {e}")),
+            }
+            return Ok(());
+        }
+        match name {
+            "store" => {
+                bind()?;
+                mount_store = false;
+            }
+            "modprobe" | "udevd" | "" => {
+                for (path, value) in &plan.parameters {
+                    if (name.is_empty() || path.ends_with("/modprobe") == (name == "modprobe"))
+                        && Path::new(path).try_exists()?
+                    {
+                        fs::write(path, value)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Some(agenix) = &plan.agenix {
+            let started = Instant::now();
+            let workers = || std::thread::available_parallelism().map_or(1, usize::from);
+            let helper = Path::new(DECRYPT);
+            match name {
+                "" => agenix.install(root, workers(), helper, mount_secrets, problems),
+                "agenixNewGeneration" => match agenix.generation(root, mount_secrets, problems) {
+                    Ok(number) => generation = Some(number),
+                    Err(e) => problems.push(format!("agenix: cannot make a new generation: {e}")),
+                },
+                "agenixInstall" => {
+                    if let Some(number) = generation {
+                        agenix.install_generation(root, number, workers(), helper, problems);
+                    }
+                }
+                "agenixChown" => {
+                    if let Some(number) = generation {
+                        agenix.chown(root, number, problems);
+                    }
+                }
+                _ => return Ok(()),
+            }
+            secrets.get_or_insert((agenix.secrets(), Duration::ZERO)).1 += started.elapsed();
+        }
+        Ok(())
+    };
+    if plan.steps.is_empty() {
+        run(
+            &activation::Step {
+                name: String::new(),
+                script: None,
+            },
+            problems,
+        )?;
+    }
+    plan.apply_steps(root, system, digest, &capabilities, problems, run)?;
+    if mount_store {
+        bind()?;
+    }
+    Ok(())
 }
 
 /// Like agenix, keep a filesystem of the same type already in place.

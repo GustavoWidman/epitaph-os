@@ -314,9 +314,23 @@ impl Init {
         let started = format!("the service manager runs on Linux {kernel}");
         init.say(None, 6, started);
         if let Ok(Some(activation)) = &mut pending {
+            if let Some(message) = activation.residual.take() {
+                init.say(None, 6, message);
+            }
             if let Some(timing) = activation.timing.take() {
                 init.say(None, 6, timing);
             }
+        }
+        if let Some(report) = std::env::var_os("EPITAPH_STAGE_2_REPORT") {
+            std::env::remove_var("EPITAPH_STAGE_2_REPORT");
+            init.say(
+                None,
+                6,
+                format!(
+                    "activation in Bash: stage 2. See {}",
+                    report.to_string_lossy()
+                ),
+            );
         }
         for problem in problems {
             init.say(None, 4, problem);
