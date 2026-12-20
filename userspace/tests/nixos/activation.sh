@@ -15,6 +15,8 @@ if [ "$(cat /etc/test-suite)" = nixos ]; then
     grep -q '/bash$' /activation-interpreters
     grep -q '/perl' /activation-interpreters
     test "$(cat /run/activation-checked)" = clean
+    test -f /run/current-system/epitaph-unit-scripts
+    systemctl cat nginx.service | grep -Eq '^ExecStartPre=/nix/store/[^/]+/bin/nginx -c .* -t$'
 
     # Check the installed order directly. The order in which nginx and
     # udevd finish can vary with CPU and disk load.

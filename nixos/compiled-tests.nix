@@ -25,6 +25,12 @@ in
 {
   boot.epitaph.compiled.enable = true;
   system.checks = lib.mkIf config.boot.epitaph.compiled.enable [
+    (pkgs.runCommandLocal "test-unit-scripts" { } ''
+      cp ${./unit_scripts.py} unit_scripts.py
+      cp ${./test_unit_scripts.py} test_unit_scripts.py
+      ${pkgs.buildPackages.python3}/bin/python3 test_unit_scripts.py
+      touch "$out"
+    '')
     (pkgs.runCommandLocal "test-compiled-units" { } ''
       cd ${units [ ] { }}
       for unit in systemd-repart.socket systemd-repart@.service systemd-pcrlock.socket \
