@@ -95,6 +95,10 @@ def ready_disk():
 
 ask("disk")
 disk = until(ready_disk)
+link = r"/dev/disk/by-label/USB\x20stick"
+if not os.path.exists("/proc/modules"):
+    until(lambda: os.path.islink(link))
+    assert os.readlink(link) == "../../" + os.path.basename(disk)
 at = "/tmp/hotplug"
 os.mkdir(at)
 subprocess.run(["mount", "-t", "ext4", "-o", "ro", disk, at], check=True)
@@ -115,4 +119,5 @@ with mmap.mmap(-1, 65536) as buf:
         raise AssertionError("disk still readable")
 os.close(fd)
 until(lambda: not os.path.exists(disk))
+assert not os.path.lexists(link)
 subprocess.run(["umount", at], check=True)

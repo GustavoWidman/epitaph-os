@@ -1073,7 +1073,7 @@ pub(crate) fn test_esp(image: &Path) -> Result<(), String> {
     file.set_len(bytes + GPT_BYTES).map_err(|e| e.to_string())?;
     run_command(
         Command::new("mkfs.fat")
-            .args(["-F", "32", "-n", "TESTESP", "--offset"])
+            .args(["-F", "32", "-n", "TESTESP", "-i", "ABCD1234", "--offset"])
             .arg((GPT_BYTES / 512).to_string())
             .arg(image),
         "format the test ESP",
@@ -1088,7 +1088,7 @@ pub(crate) fn test_esp(image: &Path) -> Result<(), String> {
             kind: gpt::partition_types::EFI,
             start: GPT_BYTES,
             end: GPT_BYTES + bytes,
-            guid: None,
+            guid: Some("ebecbf01-74dd-42c7-a22e-5d33bbe233af"),
         },
     )
 }
