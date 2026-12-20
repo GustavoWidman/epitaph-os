@@ -11,6 +11,66 @@ let
       };
     in machine.config.environment.etc."systemd/system".source;
 
+  # Inspect the same failed assertions as the toplevel, without building
+  # another system (which would in turn run these checks).
+  expectFailures = modules: expected: {
+    inherit expected;
+    expr = map (a: a.message)
+      (lib.filter (a: !a.assertion) (extendModules { inherit modules; }).config.assertions);
+  };
+  needsPrerequisite = {
+    _file = "ordering.nix";
+    system.activationScripts.users.deps = [ "myPrerequisite" ];
+  };
+  late = { system.activationScripts.myPrerequisite = "echo prepare"; };
+  dependencyError = "Compiled activation snippet 'users' depends on 'myPrerequisite' "
+    + "(declared in ordering.nix), which compiled activation can't run before it. "
+    + "Drop the dependency or provide its result before activation.";
+  activationTests = lib.debug.throwTestFailures {
+    description = "compiled activation tests";
+    failures = lib.runTests {
+      testOrderingOnly = expectFailures [
+        needsPrerequisite
+        { system.activationScripts.myPrerequisite = ""; }
+      ] [ ];
+      testEmpty = expectFailures [
+        { system.activationScripts.myAnchor = ""; }
+      ] [ ];
+      testWhitespace = expectFailures [
+        {
+          system.activationScripts.users.text = lib.mkAfter "  ";
+          system.activationScripts.myAnchor.text = " \t\n";
+        }
+      ] [ ];
+      testLateDependency = expectFailures [ needsPrerequisite late ] [ dependencyError ];
+      testLateThroughAnchor = expectFailures [
+        { system.activationScripts.users.deps = [ "myAnchor" ]; }
+        {
+          _file = "ordering.nix";
+          system.activationScripts.myAnchor = { text = ""; deps = [ "myPrerequisite" ]; };
+        }
+        late
+        { boot.epitaph.compiled.afterBoot = [ "myPrerequisite" ]; }
+      ] [ dependencyError ];
+      testAddedCode = expectFailures [
+        { _file = "extra.nix"; system.activationScripts.users.text = lib.mkAfter "echo extra"; }
+      ] [ "extra.nix added code to compiled activation snippet 'users'. Remove the added code or disable compiled activation." ];
+      testAfterBootOrder = {
+        expr = lib.hasInfix "echo prepare\necho finish" (extendModules {
+          modules = [
+            late
+            {
+              system.activationScripts.myAnchor = { text = ""; deps = [ "myPrerequisite" ]; };
+              system.activationScripts.finish = { text = "echo finish"; deps = [ "myAnchor" ]; };
+              boot.epitaph.compiled.afterBoot = [ "finish" "myPrerequisite" ];
+            }
+          ];
+        }).config.systemd.services.epitaph-after-boot.script;
+        expected = true;
+      };
+    };
+  };
+
   server = config.virtualisation.podman.enable;
   accounts = {
     nscd = 901;
@@ -25,7 +85,7 @@ let
 in
 {
   boot.epitaph.compiled.enable = true;
-  system.checks = lib.mkIf config.boot.epitaph.compiled.enable [
+  system.checks = lib.mkIf config.boot.epitaph.compiled.enable (builtins.seq activationTests [
     (pkgs.runCommandLocal "test-unit-scripts" { } ''
       cp ${./unit_scripts.py} unit_scripts.py
       cp ${./test_unit_scripts.py} test_unit_scripts.py
@@ -49,7 +109,7 @@ in
       test -f systemd-pcrlock.socket
       touch "$out"
     '')
-  ];
+  ]);
 
   # Exercise both ways to declare the scratch tmpfs on direct boots.
   boot.tmp.useTmpfs = lib.mkDefault (!server);
