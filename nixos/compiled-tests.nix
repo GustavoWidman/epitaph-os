@@ -55,18 +55,31 @@ let
       testAddedCode = expectFailures [
         { _file = "extra.nix"; system.activationScripts.users.text = lib.mkAfter "echo extra"; }
       ] [ "extra.nix added code to compiled activation snippet 'users'. Remove the added code or disable compiled activation." ];
-      testAfterBootOrder = {
-        expr = lib.hasInfix "echo prepare\necho finish" (extendModules {
+      testAfterBootOrder = let
+        script = (extendModules {
           modules = [
             late
             {
               system.activationScripts.myAnchor = { text = ""; deps = [ "myPrerequisite" ]; };
               system.activationScripts.finish = { text = "echo finish"; deps = [ "myAnchor" ]; };
-              boot.epitaph.compiled.afterBoot = [ "finish" "myPrerequisite" ];
+              system.activationScripts.cleanup = "echo last";
+              boot.epitaph.compiled.afterBoot = lib.mkForce [ "finish" "myPrerequisite" "cleanup" ];
             }
           ];
         }).config.systemd.services.epitaph-after-boot.script;
-        expected = true;
+      in {
+        expr = lib.filter (line: lib.any (prefix: lib.hasPrefix prefix line)
+          [ "set " "_status=" "trap " "_localstatus=" "echo " "exit " ])
+          (lib.splitString "\n" script);
+        expected = [
+          "set +e"
+          "_status=0"
+          ''trap "_status=1 _localstatus=\$?" ERR''
+          "_localstatus=0" "echo prepare"
+          "_localstatus=0" "echo finish"
+          "_localstatus=0" "echo last"
+          "exit $_status"
+        ];
       };
     };
   };
