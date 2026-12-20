@@ -98,6 +98,25 @@ let
 in
 {
   boot.epitaph.compiled.enable = true;
+  # Only the after_boot test creates the directory. Boot and normal
+  # switches must leave every unit healthy.
+  boot.epitaph.compiled.afterBoot = lib.mkIf (!server) [ "testFailure" "testMarker" ];
+  system.activationScripts = lib.mkIf (!server && config.boot.epitaph.compiled.enable) {
+    testFailure = ''
+      if [ -d /run/test-after-boot ]; then
+        false
+        echo continued > /run/test-after-boot/marker
+      fi
+    '';
+    testMarker = ''
+      if [ -d /run/test-after-boot ]; then
+        echo finished >> /run/test-after-boot/marker
+      fi
+    '';
+  };
+  systemd.services.tests.after = lib.mkIf (!server && config.boot.epitaph.compiled.enable)
+    [ "epitaph-after-boot.service" ];
+
   # Prefetch is opt-in. The x86_64 machines boot with it so the suites
   # cover both settings, and aarch64 keeps the default.
   boot.epitaph.compiled.prefetch = lib.mkDefault pkgs.stdenv.hostPlatform.isx86_64;
