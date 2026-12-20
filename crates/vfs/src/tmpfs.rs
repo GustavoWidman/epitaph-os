@@ -54,6 +54,9 @@ const FILL_PAGES: u64 = 64;
 /// The permissions of a tmpfs's root that no mount option says otherwise of.
 const ROOT_PERM: u32 = 0o1777;
 
+/// The single huge page size with 4 KiB base pages.
+pub const HUGE_PAGE_SIZE: u64 = 2 << 20;
+
 pub struct Tmpfs {
     shared: Arc<Shared>,
     root: Arc<Node>,
@@ -140,6 +143,32 @@ impl Tmpfs {
             gid: cred.fsgid,
         };
         Tmpfs::with("ramfs", dev, host, options, [0; 2])
+    }
+
+    /// The directory tree and sparse lengths of hugetlbfs. With no pool,
+    /// no operation may allocate ordinary pages to back its files.
+    pub fn hugetlbfs(
+        dev: Dev,
+        host: Arc<dyn Host>,
+        root: &SetAttr,
+        cred: &Cred,
+        inodes: Option<u64>,
+    ) -> Result<Arc<Tmpfs>> {
+        if inodes == Some(0) {
+            return Err(Errno::ENOMEM);
+        }
+        let options = Options {
+            perm: root.perm.unwrap_or(0o755),
+            uid: root.uid.unwrap_or(cred.fsuid),
+            gid: root.gid.unwrap_or(cred.fsgid),
+        };
+        Ok(Tmpfs::with(
+            "hugetlbfs",
+            dev,
+            host,
+            options,
+            [0, inodes.unwrap_or(0)],
+        ))
     }
 
     fn with(
@@ -747,6 +776,14 @@ impl Drop for Node {
 }
 
 impl Inode for Node {
+    fn block_size(&self) -> u32 {
+        if self.fs.name == "hugetlbfs" {
+            HUGE_PAGE_SIZE as u32
+        } else {
+            PAGE_SIZE as u32
+        }
+    }
+
     fn usage(&self) -> Option<&FileUsage> {
         Some(&self.usage)
     }
@@ -837,6 +874,9 @@ impl Inode for Node {
         let now = self.now();
         let mut state = self.state.lock();
         if let Some(size) = attr.size {
+            if self.fs.name == "hugetlbfs" && !size.is_multiple_of(HUGE_PAGE_SIZE) {
+                return Err(Errno::EINVAL);
+            }
             if size > MAX_FILE_SIZE {
                 return Err(Errno::EFBIG);
             }
@@ -942,6 +982,9 @@ impl Inode for Node {
         len: usize,
         fill: &mut dyn FnMut(usize, &mut [u8]) -> Result<usize>,
     ) -> Result<(usize, u64)> {
+        if self.fs.name == "hugetlbfs" {
+            return Err(Errno::EINVAL);
+        }
         let _writer = self.writer.lock();
         let offset = match &self.state.lock().body {
             Body::Regular(data) => data.may_write(at, len)?,
@@ -968,6 +1011,9 @@ impl Inode for Node {
             return Err(Errno::ENXIO);
         }
         if create {
+            if self.fs.name == "hugetlbfs" {
+                return Err(Errno::ENOMEM);
+            }
             visit(Some(data.pages.get_or_add(index)?));
         } else {
             visit(data.pages.get(index).map(|page| &**page));
@@ -993,6 +1039,9 @@ impl Inode for Node {
     /// one.
     fn fallocate(&self, mode: FallocFlags, offset: u64, len: u64) -> Result<()> {
         let punch = mode.contains(FallocFlags::FALLOC_FL_PUNCH_HOLE);
+        if self.fs.name == "hugetlbfs" && !punch {
+            return Err(Errno::ENOSPC);
+        }
         let keep_size = mode.contains(FallocFlags::FALLOC_FL_KEEP_SIZE);
         let known = FallocFlags::FALLOC_FL_PUNCH_HOLE | FallocFlags::FALLOC_FL_KEEP_SIZE;
         if mode.intersects(!known) || punch && !keep_size {

@@ -7,6 +7,7 @@ pub mod devpts;
 pub mod ext4;
 pub mod nameless;
 pub mod nsfs;
+mod pseudo;
 pub mod text;
 
 use alloc::{format, sync::Arc};
@@ -312,6 +313,9 @@ pub fn next_dev() -> Dev {
 /// swaps. `ENODEV` for a type the kernel does not have.
 pub fn filesystem(name: &[u8], options: &[u8]) -> vfs::Result<Arc<dyn FileSystem>> {
     Ok(match name {
+        b"debugfs" | b"configfs" | b"tracefs" | b"hugetlbfs" => {
+            pseudo::mount(name, options, &process::cred())?
+        }
         b"tmpfs" => Tmpfs::mounted(next_dev(), Arc::new(Kernel), options, &process::cred())?,
         b"ramfs" => Tmpfs::ramfs(next_dev(), Arc::new(Kernel), &process::cred()),
         b"sysfs" => sysfs::SysFs::new(&Net::current()),
@@ -330,6 +334,9 @@ pub fn filesystem(name: &[u8], options: &[u8]) -> vfs::Result<Arc<dyn FileSystem
 /// Checks a single option as fsconfig receives it.
 pub fn check_option(kind: &[u8], text: &[u8]) -> vfs::Result<()> {
     match kind {
+        b"debugfs" | b"configfs" | b"tracefs" | b"hugetlbfs" => {
+            pseudo::check(kind, text, &process::cred())
+        }
         b"ext4" => ext4::check_options(text),
         b"tmpfs" | b"devtmpfs" => Tmpfs::check_options(text, &process::cred(), &Kernel),
         b"proc" => procfs::check_options(text),
@@ -358,8 +365,20 @@ pub fn watch_closes(files: &FdTable) {
 }
 
 /// The types of filesystems without a disk.
-pub const TYPES: [&str; 9] = [
-    "tmpfs", "ramfs", "sysfs", "devpts", "proc", "cgroup2", "mqueue", "devtmpfs", "overlay",
+pub const TYPES: [&str; 13] = [
+    "configfs",
+    "debugfs",
+    "tracefs",
+    "hugetlbfs",
+    "tmpfs",
+    "ramfs",
+    "sysfs",
+    "devpts",
+    "proc",
+    "cgroup2",
+    "mqueue",
+    "devtmpfs",
+    "overlay",
 ];
 
 /// Whether there are filesystems of the type `name`, on a disk or without.

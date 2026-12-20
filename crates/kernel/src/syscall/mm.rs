@@ -224,6 +224,13 @@ pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64)
     {
         return Err(Errno::EPERM);
     }
+    // hugetlbfs cannot reserve even one page from an empty pool.
+    if location.filesystem_name() == "hugetlbfs" {
+        if !offset.is_multiple_of(vfs::tmpfs::HUGE_PAGE_SIZE) {
+            return Err(Errno::EINVAL);
+        }
+        return Err(Errno::ENOMEM);
+    }
     let name = location.name_from(&thread.thread().fs().root());
     let name = VmaName::Path(name.into());
     if is_zero {

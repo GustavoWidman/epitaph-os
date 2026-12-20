@@ -1,0 +1,271 @@
+//! The kernel's configuration, debugging and tracing directories, and
+//! hugetlbfs on a machine with one huge page size but no reserved pages.
+
+use alloc::{string::String, sync::Arc};
+use core::fmt::Write;
+
+use abi::Errno;
+use spin::Once;
+use vfs::{
+    tmpfs::{Tmpfs, HUGE_PAGE_SIZE},
+    Cred, Dev, DirEntry, FileSystem, FileType, FsStats, Inode, Metadata, NewNode, Result, SetAttr,
+};
+
+use super::{attributes::Attributes, next_dev, Kernel};
+
+#[derive(Default)]
+struct Options {
+    root: SetAttr,
+    inodes: Option<u64>,
+    // In huge pages. Percentages of the pool are always zero.
+    size: Option<u64>,
+    minimum: Option<u64>,
+}
+
+/// Linux memparse takes a numeric prefix and an optional binary suffix.
+fn size(value: &str) -> Result<(u64, &str)> {
+    if !value.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        return Err(Errno::EINVAL);
+    }
+    let (radix, digits) = if value.starts_with("0x") || value.starts_with("0X") {
+        (16, &value[2..])
+    } else if value.starts_with('0') {
+        (8, value)
+    } else {
+        (10, value)
+    };
+    let n = digits.chars().take_while(|c| c.is_digit(radix)).count();
+    let (number, rest) = digits.split_at(n);
+    let value = u64::from_str_radix(number, radix).map_err(|_| Errno::EINVAL)?;
+    let suffix = rest.as_bytes().first().map(u8::to_ascii_uppercase);
+    match b"KMGTPE".iter().position(|&c| Some(c) == suffix) {
+        Some(i) => Ok((value << (10 * (i + 1)), &rest[1..])),
+        None => Ok((value, rest)),
+    }
+}
+
+fn pages(value: &str) -> Result<u64> {
+    let (bytes, rest) = size(value)?;
+    Ok(if rest.starts_with('%') {
+        0
+    } else {
+        bytes / HUGE_PAGE_SIZE
+    })
+}
+
+impl Options {
+    fn parse(kind: &[u8], options: &[u8], cred: &Cred) -> Result<Self> {
+        let mut out = Self::default();
+        let huge = kind == b"hugetlbfs";
+        let text = core::str::from_utf8(options).map_err(|_| Errno::EINVAL)?;
+        for item in text.split(',').filter(|item| !item.is_empty()) {
+            let (key, value) = item.split_once('=').unwrap_or((item, ""));
+            let id = || {
+                let id = ::cgroup::number::integer(value).map_err(|_| Errno::EINVAL)?;
+                u32::try_from(id).map_err(|_| Errno::EINVAL)
+            };
+            match key {
+                _ if kind == b"configfs" => return Err(Errno::EINVAL),
+                "mode" => {
+                    let mode = u32::from_str_radix(value, 8).map_err(|_| Errno::EINVAL)?;
+                    out.root.perm = Some(mode & if huge { 0o1777 } else { 0o7777 });
+                }
+                "uid" => out.root.uid = Some(cred.user_ns.global_uid(id()?).ok_or(Errno::EINVAL)?),
+                "gid" => out.root.gid = Some(cred.user_ns.global_gid(id()?).ok_or(Errno::EINVAL)?),
+                "pagesize" if huge && size(value)?.0 == HUGE_PAGE_SIZE => {}
+                "size" if huge => out.size = Some(pages(value)?),
+                "min_size" if huge => out.minimum = Some(pages(value)?),
+                "nr_inodes" if huge => out.inodes = Some(size(value)?.0),
+                // debugfs has traditionally ignored unknown options.
+                _ if kind == b"debugfs" && key != "source" => {}
+                _ => return Err(Errno::EINVAL),
+            }
+        }
+        Ok(out)
+    }
+}
+
+pub fn check(kind: &[u8], options: &[u8], cred: &Cred) -> Result<()> {
+    Options::parse(kind, options, cred).map(drop)
+}
+
+pub fn mount(kind: &[u8], text: &[u8], cred: &Cred) -> Result<Arc<dyn FileSystem>> {
+    // These three filesystems have a single superblock. Mounting one
+    // again changes only the attributes explicitly supplied.
+    static CONFIG: Once<Arc<Empty>> = Once::new();
+    static DEBUG: Once<Arc<Empty>> = Once::new();
+    static TRACE: Once<Arc<Empty>> = Once::new();
+    let options = Options::parse(kind, text, cred)?;
+    let (slot, name, magic, perm) = match kind {
+        b"configfs" => (&CONFIG, "configfs", 0x62656570, 0o755),
+        b"debugfs" => (&DEBUG, "debugfs", 0x64626720, 0o700),
+        b"tracefs" => (&TRACE, "tracefs", 0x74726163, 0o700),
+        b"hugetlbfs" => return Huge::mount(options, cred),
+        _ => return Err(Errno::ENODEV),
+    };
+    let fs = slot.call_once(|| {
+        Arc::new(Empty {
+            dev: next_dev(),
+            name,
+            magic,
+            root: Arc::new(Root(Attributes::new(perm, 0, 0))),
+        })
+    });
+    if options.root.changes_rights() {
+        fs.root.setattr(&options.root)?;
+    }
+    Ok(fs.clone())
+}
+
+struct Root(Attributes);
+
+impl Inode for Root {
+    fn metadata(&self) -> Metadata {
+        self.0.metadata(1, FileType::Directory, Dev::new(0, 0))
+    }
+
+    fn setattr(&self, attr: &SetAttr) -> Result<()> {
+        self.0.set(attr)
+    }
+
+    fn lookup(&self, _: &[u8]) -> Result<Arc<dyn Inode>> {
+        Err(Errno::ENOENT)
+    }
+
+    fn create(&self, _: &[u8], _: NewNode<'_>) -> Result<Arc<dyn Inode>> {
+        Err(Errno::EPERM)
+    }
+
+    fn readdir(&self, _: u64, _: &mut dyn FnMut(DirEntry<'_>) -> bool) -> Result<()> {
+        Ok(())
+    }
+}
+
+struct Empty {
+    dev: Dev,
+    name: &'static str,
+    magic: i64,
+    root: Arc<Root>,
+}
+
+fn ownership(root: Metadata, default: u32) -> String {
+    let mut text = String::new();
+    if root.uid != 0 {
+        let _ = write!(text, ",uid={}", root.uid);
+    }
+    if root.gid != 0 {
+        let _ = write!(text, ",gid={}", root.gid);
+    }
+    if root.perm != default {
+        let _ = write!(text, ",mode={:o}", root.perm);
+    }
+    text
+}
+
+impl FileSystem for Empty {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+    fn dev(&self) -> Dev {
+        self.dev
+    }
+    fn root(&self) -> Arc<dyn Inode> {
+        self.root.clone()
+    }
+
+    fn stats(&self) -> Option<FsStats> {
+        Some(FsStats {
+            magic: self.magic,
+            block_size: vfs::PAGE_SIZE as u64,
+            name_max: vfs::NAME_MAX as u64,
+            ..FsStats::default()
+        })
+    }
+
+    fn options(&self) -> String {
+        if self.name == "configfs" {
+            String::new()
+        } else {
+            ownership(self.root.metadata(), 0o700)
+        }
+    }
+
+    fn reconfigure(&self, options: &[u8], cred: &Cred) -> Result<()> {
+        let options = Options::parse(self.name.as_bytes(), options, cred)?;
+        self.root.setattr(&options.root)
+    }
+}
+
+struct Huge {
+    tree: Arc<Tmpfs>,
+    options: Options,
+}
+
+impl Huge {
+    fn mount(options: Options, cred: &Cred) -> Result<Arc<dyn FileSystem>> {
+        let min = options.minimum.unwrap_or(0);
+        if options.size.is_some_and(|max| min > max) {
+            return Err(Errno::EINVAL);
+        }
+        if min != 0 {
+            return Err(Errno::ENOMEM);
+        }
+        let tree = Tmpfs::hugetlbfs(
+            next_dev(),
+            Arc::new(Kernel),
+            &options.root,
+            cred,
+            options.inodes,
+        )?;
+        Ok(Arc::new(Self { tree, options }))
+    }
+}
+
+impl FileSystem for Huge {
+    fn name(&self) -> &'static str {
+        "hugetlbfs"
+    }
+    fn dev(&self) -> Dev {
+        self.tree.dev()
+    }
+    fn root(&self) -> Arc<dyn Inode> {
+        self.tree.root()
+    }
+
+    fn stats(&self) -> Option<FsStats> {
+        let mut stats = self.tree.stats()?;
+        stats.magic = 0x958458f6;
+        stats.block_size = HUGE_PAGE_SIZE;
+        if self.options.size.is_some() || self.options.minimum.is_some() {
+            let blocks = self.options.size.unwrap_or(u64::MAX);
+            stats.blocks = blocks;
+            stats.free_blocks = blocks;
+            stats.available_blocks = blocks;
+            if self.options.inodes.is_none() {
+                stats.files = u64::MAX;
+                stats.free_files = u64::MAX;
+            }
+        } else {
+            stats.files = 0;
+            stats.free_files = 0;
+        }
+        Some(stats)
+    }
+
+    fn options(&self) -> String {
+        let mut text = ownership(self.tree.root().metadata(), 0o755);
+        if let Some(limit) = self.options.inodes {
+            let _ = write!(text, ",nr_inodes={limit}");
+        }
+        text += ",pagesize=2M";
+        for (name, count) in [
+            ("size", self.options.size),
+            ("min_size", self.options.minimum),
+        ] {
+            if let Some(n) = count {
+                let _ = write!(text, ",{name}={}", n * HUGE_PAGE_SIZE);
+            }
+        }
+        text
+    }
+}
