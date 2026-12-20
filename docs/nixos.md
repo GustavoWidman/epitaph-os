@@ -92,6 +92,20 @@ Every generation built with `nixos/epitaph.nix` packs the unit directory into `e
 
 The snapshot preserves the link names and targets as well as the contents of unit files and drop-ins in the store. A missing name in that tree stays missing until the generation changes. The manager still reads generators, transient units, control directories and links to mutable files from disk.
 
+### Default boot ordering
+
+`boot.epitaph.barriers` defaults to `"narrow"` when `boot.epitaph.compiled.enable` is set and to `"systemd"` otherwise. Set it explicitly to override that choice for a generation. PID 1 reads `/run/current-system/epitaph-manager` at boot and on `systemctl daemon-reload`. If the file is missing or unreadable, it warns once and uses `"systemd"`.
+
+With `"systemd"`, services, sockets, timers and paths with default dependencies require and wait for `sysinit.target`. Services also wait for `basic.target`. With `"narrow"`, those defaults become ordering alone after `local-fs.target`, `systemd-tmpfiles-setup.service`, `systemd-sysctl.service` and `systemd-modules-load.service`. A unit waits for whichever of these have jobs and does not pull them in. It can start while udev is still starting or before unrelated sockets are listening.
+
+Explicit dependencies, mount and slice requirements, shutdown order and units with `DefaultDependencies=no` are unchanged. The normal boot still reaches `sysinit.target` and `basic.target`, and `multi-user.target` still waits for the units it orders after.
+
+A service that needs udev to process a device should require and order itself after the corresponding `.device` unit. A service that needs an online network should pull in and order itself after `network-online.target` under either policy. To restore the full defaults for one unit, put `X-Epitaph-DefaultBarriers=systemd` in its `[Unit]` section. For example, in NixOS use
+
+```nix
+systemd.services.example.unitConfig.X-Epitaph-DefaultBarriers = "systemd";
+```
+
 ## Compiled activation
 
 Add these settings to a machine that imports `nixos/epitaph.nix` and give every enabled user a `uid` and every group a `gid`. That includes accounts which services add. The build names any that still need a number. Keep the numbers of existing accounts on a disk you intend to reuse.
