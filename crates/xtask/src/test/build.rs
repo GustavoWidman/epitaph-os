@@ -49,6 +49,7 @@ impl KernelBuild {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Initramfs {
+    Direct,
     Default,
     User,
     Rust,
@@ -57,7 +58,10 @@ enum Initramfs {
     Services,
 }
 
-fn parts(kind: BootKind) -> (KernelBuild, Initramfs) {
+fn parts(kernel: Kernel, kind: BootKind) -> (KernelBuild, Initramfs) {
+    if kind.direct_root(kernel) {
+        return (KernelBuild::Default, Initramfs::Direct);
+    }
     match kind {
         BootKind::Image(Image::Ktest) => (KernelBuild::Ktest, Initramfs::Default),
         BootKind::Image(Image::User) => (KernelBuild::Default, Initramfs::User),
@@ -99,14 +103,18 @@ fn test_dir(target: Target) -> PathBuf {
 }
 
 pub(crate) fn kernel_path(target: Target, kind: BootKind) -> PathBuf {
-    test_dir(target).join(format!("kernel-{}.elf", parts(kind).0.as_str()))
+    test_dir(target).join(format!(
+        "kernel-{}.elf",
+        parts(Kernel::Epitaph, kind).0.as_str()
+    ))
 }
 
 /// The initramfs `kernel` boots for `kind`. The user and disk boots' differ
 /// by kernel: Linux's hold the modules their tests need, such as those that
 /// read the disk.
-pub(crate) fn initramfs_path(target: Target, kernel: Kernel, kind: BootKind) -> PathBuf {
-    match (parts(kind).1, kernel) {
+pub(crate) fn initramfs_path(target: Target, kernel: Kernel, kind: BootKind) -> Option<PathBuf> {
+    Some(match (parts(kernel, kind).1, kernel) {
+        (Initramfs::Direct, _) => return None,
         (Initramfs::Default, _) => target.initramfs_path(),
         (Initramfs::User, Kernel::Linux) => test_initramfs_path(target, "user-linux"),
         (Initramfs::User, Kernel::Epitaph) => test_initramfs_path(target, "user"),
@@ -115,12 +123,13 @@ pub(crate) fn initramfs_path(target: Target, kernel: Kernel, kind: BootKind) -> 
         (Initramfs::Services, _) => test_initramfs_path(target, "services"),
         (Initramfs::Disk, Kernel::Linux) => test_initramfs_path(target, "disk-linux"),
         (Initramfs::Disk, Kernel::Epitaph) => test_initramfs_path(target, "disk"),
-    }
+    })
 }
 
 pub(crate) fn image_path(target: Target, kind: BootKind) -> PathBuf {
-    let (kernel, initramfs) = parts(kind);
+    let (kernel, initramfs) = parts(Kernel::Epitaph, kind);
     let initramfs = match initramfs {
+        Initramfs::Direct => "direct",
         Initramfs::Default => "default",
         Initramfs::User => "user",
         Initramfs::Rust => "rust",
@@ -138,7 +147,7 @@ pub(crate) fn image_with_kernel(boot: &Boot, kernel: &Path, name: &str) -> Resul
     let file = like.file_name().expect("an image has a name");
     let image = like.with_file_name(format!("{name}-{}", file.to_string_lossy()));
     let initramfs = initramfs_path(boot.target, Kernel::Epitaph, boot.kind);
-    assemble(boot.target, kernel, &initramfs, &image)?;
+    assemble(boot.target, kernel, initramfs.as_deref(), &image)?;
     Ok(image)
 }
 
@@ -149,13 +158,16 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
     targets.dedup();
     for target in targets {
         let boots: Vec<&Boot> = boots.iter().filter(|boot| boot.target == target).collect();
-        build_initramfs(target)?;
         let needs = |initramfs, kernel: Option<Kernel>| {
             boots.iter().any(|boot| {
-                parts(boot.kind).1 == initramfs
-                    && kernel.is_none_or(|kernel| boot.kernels().contains(&kernel))
+                boot.kernels().into_iter().any(|k| {
+                    kernel.is_none_or(|wanted| k == wanted) && parts(k, boot.kind).1 == initramfs
+                })
             })
         };
+        if needs(Initramfs::Default, None) {
+            build_initramfs(target)?;
+        }
         let uses = |disk: PathBuf| {
             boots.iter().any(|boot| match boot.kind {
                 BootKind::Image(image) => image.disk_path(target).as_ref() == Some(&disk),
@@ -526,7 +538,7 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
             .map_err(|err| format!("failed to create {}: {err}", test_dir(target).display()))?;
         let mut built = Vec::new();
         for &kind in &epitaph {
-            let (kernel, _) = parts(kind);
+            let (kernel, _) = parts(Kernel::Epitaph, kind);
             if !built.contains(&kernel) {
                 // Every feature set builds to the same output path, so each
                 // build is copied away before the next.
@@ -545,7 +557,7 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                 assemble(
                     target,
                     &kernel_path(target, kind),
-                    &initramfs_path(target, Kernel::Epitaph, kind),
+                    initramfs_path(target, Kernel::Epitaph, kind).as_deref(),
                     &image,
                 )?;
                 images.push(image);

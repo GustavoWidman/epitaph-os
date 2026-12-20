@@ -44,6 +44,12 @@ in
     '')
   ];
 
+  # Give direct boots the same scratch space as the disk initramfs.
+  fileSystems."/tmp" = {
+    device = "tmpfs";
+    fsType = "tmpfs";
+    options = [ "mode=1777" ];
+  };
   users.mutableUsers = false;
   # The test machines have no password login.
   users.allowNoPasswordLogin = true;

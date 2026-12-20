@@ -400,7 +400,13 @@ impl Session {
             .chain(journal)
             .chain(more);
         let options: Vec<String> = options.collect();
-        let options = options.join(" ");
+        let mut options = options.join(" ");
+        if boot.kind.direct_root(kernel) {
+            options.push_str(
+                " rw init=/usr/lib/epitaph/init -- --epitaph-activation \
+                 /nix/var/nix/profiles/system/epitaph-activation",
+            );
+        }
         let mut command = match kernel {
             Kernel::Epitaph => {
                 let vars = prepare_firmware_vars(boot.target, work_dir)?;
@@ -421,7 +427,7 @@ impl Session {
             }
             Kernel::Linux => linux_command(
                 boot.machine(memory),
-                &initramfs_path(boot.target, kernel, boot.kind),
+                &initramfs_path(boot.target, kernel, boot.kind).expect("Linux boots an initramfs"),
                 &options,
                 &disks,
             )?,
