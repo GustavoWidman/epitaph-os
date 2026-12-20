@@ -638,6 +638,8 @@ Programs share what they check with through the `cases` library. `cases::supervi
 
 `user::overlay_model` changes an overlay of one lower layer, then two, against a model of its names, files and open descriptors. It checks the merged tree before and after a fresh mount, the whiteouts and opaque directories in the upper layer, and that the counts of descriptors, mounts and free inodes return to where they began. `user::overlay_threads` does the same on two lower layers from three threads, each in a directory of its own, all changing and listing a fourth. Both print their seed on the console and take it again from `OVERLAY_SEED` at build time.
 
+`user::schedstat` checks the format of `/proc/schedstat` and `/proc/self/schedstat`, then pins two processes to one CPU, each wanting 400 ms of it, and checks that each waits in the run queue at least half as long as the other runs, over more than one turn, and that the CPU's counts grow to match.
+
 `user::psi_cpu` pins two busy tasks in one cgroup to the same CPU for ten seconds. It checks the pressure averages and totals, watches thresholds with poll and epoll, and disables and resumes accounting. `disk::psi_stalls` checks the I/O and memory stall totals after direct reads and throttling at `memory.high`.
 
 `user::wake_bench` prints how late a timer fires and how long a request through a pipe takes to be answered, as the median, the 99th percentile and the worst, on a machine that has nothing else to do, one busy thread for each CPU, and two, and how much the busy threads get done meanwhile. Its last line, `wake_messages`, is the time many senders and receivers take to pass their messages.
