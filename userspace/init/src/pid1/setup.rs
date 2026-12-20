@@ -11,6 +11,7 @@ use std::time::UNIX_EPOCH;
 use unit::file;
 use unit::generate::{self, Generated};
 use unit::journal::{Id, Identity};
+use unit::load::snapshot::{Snapshot, Tree};
 use unit::load::Files;
 use unit::specifier::Host;
 use unit::words::{self, Environment};
@@ -345,6 +346,18 @@ pub fn generate(writer: bool) -> Vec<String> {
         }
     }
     problems
+}
+
+pub fn units() -> Snapshot<Disk> {
+    Snapshot::new(Disk, "/etc/systemd/system".into(), |directory| {
+        let path = "/run/current-system/epitaph-units";
+        let text = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+        let root = fs::canonicalize(directory).map_err(|e| format!("{directory}: {e}"))?;
+        if !root.starts_with("/nix/store") {
+            return Err(format!("{directory} is outside the Nix store"));
+        }
+        Tree::parse(&text, &root.to_string_lossy())
+    })
 }
 
 /// The unit files where they are.
