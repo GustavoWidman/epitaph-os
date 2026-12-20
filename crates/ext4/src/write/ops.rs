@@ -1026,8 +1026,15 @@ impl<S: BlockSource> Filesystem<S> {
     /// cuts those that still have links to their size, empties the file
     /// and clears `orphan_present`, as Linux does at mount. This writer
     /// keeps its own orphans on the superblock's list.
+    ///
+    /// Linux sets `orphan_present` at every writable mount and clears it
+    /// at a clean unmount, so without it the file holds no entries and,
+    /// as in e2fsck, none of its blocks are read: a large filesystem's
+    /// orphan file runs to hundreds of blocks.
     pub(crate) fn release_orphan_file(&mut self) -> Result<(), Error> {
-        if self.sb.compat & COMPAT_ORPHAN_FILE == 0 {
+        if self.sb.compat & COMPAT_ORPHAN_FILE == 0
+            || self.sb.ro_compat & RO_COMPAT_ORPHAN_PRESENT == 0
+        {
             return Ok(());
         }
         let ino = le32(self.sb_mut()?, ORPHAN_FILE_INUM_AT);
