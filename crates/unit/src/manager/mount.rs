@@ -221,7 +221,7 @@ impl<F: Files> Manager<F> {
                     });
                 entry.unit.default_dependencies = !stays;
                 entry.unit.ignore_on_isolate = true;
-                entry.unit.add_defaults(&|_| false);
+                entry.unit.add_defaults(self.barriers, &|_| false);
                 self.unit_changed(unit);
                 self.link(unit);
             }

@@ -7,6 +7,7 @@ use unit::config::exec::{Credential, DirectoryKind, Privileges, Stream, ALL_CAPA
 use unit::config::service::{KillMode, NotifyAccess, Type};
 use unit::config::socket::{Address, Listen};
 use unit::config::{Body, Dep, Load, NoticeKind, Unit};
+use unit::defaults::Barriers;
 use unit::generate::{self, Generated};
 use unit::name::Name;
 use unit::value::{MINUTE, SEC};
@@ -240,7 +241,7 @@ fn directories_of_links_add_dependencies() {
 fn default_dependencies_of_each_type() {
     let load = |name: &str, text: &str| {
         let mut unit = Tree::units(&[(name, text)]).load(name);
-        unit.add_defaults(&|_| false);
+        unit.add_defaults(Barriers::Systemd, &|_| false);
         unit
     };
     let unit = load("a.service", "[Service]\nExecStart=/x");
@@ -282,6 +283,63 @@ fn default_dependencies_of_each_type() {
 }
 
 #[test]
+fn narrow_barriers_change_only_the_default_boot_order() {
+    for (name, body) in [
+        ("a.service", "[Service]\nExecStart=/x"),
+        ("a.socket", "[Socket]\nListenStream=/run/x"),
+        ("a.timer", "[Timer]\nOnBootSec=1"),
+        ("a.path", "[Path]\nPathExists=/x"),
+    ] {
+        let load = |settings: &str, barriers| {
+            let text = format!("[Unit]\n{settings}\n{body}");
+            let mut unit = Tree::units(&[(name, &text)]).load(name);
+            assert_eq!(unit.load, Load::Loaded);
+            assert!(unit.notices.is_empty(), "{:?}", unit.notices);
+            unit.add_defaults(barriers, &|_| false);
+            unit
+        };
+        let full = load("", Barriers::Systemd);
+        for policy in [Barriers::Systemd, Barriers::Narrow] {
+            let opted = load("X-Epitaph-DefaultBarriers=systemd", policy);
+            assert_eq!(opted.deps, full.deps, "{name}");
+        }
+        let narrow = load("", Barriers::Narrow);
+        let mut expected = full;
+        for dep in [Dep::Requires, Dep::After] {
+            expected
+                .deps
+                .get_mut(&dep)
+                .unwrap()
+                .retain(|other| !matches!(other.as_str(), "sysinit.target" | "basic.target"));
+        }
+        expected.deps.retain(|_, names| !names.is_empty());
+        for setup in [
+            "local-fs.target",
+            "systemd-tmpfiles-setup.service",
+            "systemd-sysctl.service",
+            "systemd-modules-load.service",
+        ] {
+            expected.add_dep(Dep::After, Name::new(setup));
+        }
+        assert_eq!(narrow.deps, expected.deps, "{name}");
+
+        let explicit = load(
+            "After=sysinit.target basic.target\nRequires=sysinit.target",
+            Barriers::Narrow,
+        );
+        for target in ["sysinit.target", "basic.target"] {
+            assert!(names(&explicit, Dep::After).contains(&target));
+        }
+        assert!(names(&explicit, Dep::Requires).contains(&"sysinit.target"));
+        let disabled = "DefaultDependencies=no";
+        assert_eq!(
+            load(disabled, Barriers::Narrow).deps,
+            load(disabled, Barriers::Systemd).deps
+        );
+    }
+}
+
+#[test]
 fn paths_need_the_mounts_they_are_on() {
     let tree = Tree::units(&[(
         "a.service",
@@ -290,7 +348,7 @@ fn paths_need_the_mounts_they_are_on() {
     )]);
     let mut unit = tree.load("a.service");
     let mounted = ["-.mount", "srv-data.mount", "var-lib.mount", "mnt.mount"];
-    unit.add_defaults(&|name| mounted.contains(&name.as_str()));
+    unit.add_defaults(Barriers::Systemd, &|name| mounted.contains(&name.as_str()));
     let requires = names(&unit, Dep::Requires);
     for mount in ["-.mount", "srv-data.mount", "var-lib.mount"] {
         assert!(requires.contains(&mount), "{requires:?}");
@@ -357,7 +415,7 @@ fn a_bus_name_selects_dbus_unless_the_type_is_explicit() {
         let mut unit = parse(settings);
         assert_eq!(unit.load, Load::Loaded);
         assert_eq!(service(&unit).kind, kind);
-        unit.add_defaults(&|_| false);
+        unit.add_defaults(Barriers::Systemd, &|_| false);
         for dep in [Dep::Requires, Dep::After] {
             assert_eq!(names(&unit, dep).contains(&"dbus.socket"), socket);
         }

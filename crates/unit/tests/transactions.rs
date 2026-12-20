@@ -3,7 +3,8 @@
 mod common;
 
 use common::world::World;
-use unit::config::JobMode;
+use unit::config::{Dep, JobMode};
+use unit::defaults::Barriers;
 use unit::manager::{Action, Device, Event, JobId, JobResult, Refusal, Request};
 use unit::name::Name;
 use unit::value::Exit;
@@ -22,6 +23,21 @@ fn slow(unit: &str, name: &str) -> String {
         "[Unit]\nDefaultDependencies=no\n{unit}\n[Service]\nType=oneshot\n\
          ExecStart=/sleep 1 {name}\nRemainAfterExit=yes\n"
     )
+}
+
+#[test]
+fn daemon_reload_rebuilds_the_order_with_the_new_barriers() {
+    let mut world = World::new(&[("a.service", "[Service]\nExecStart=/daemon")]);
+    let unit = world.manager.look_up(&Name::new("a.service"));
+    let original = world.manager.config(unit).deps.clone();
+    world.manager.set_barriers(Barriers::Narrow);
+    world.event(Event::DaemonReload);
+    let after = world.manager.config(unit).deps(Dep::After);
+    assert!(after.contains(&Name::new("local-fs.target")));
+    assert!(!after.contains(&Name::new("sysinit.target")));
+    world.manager.set_barriers(Barriers::Systemd);
+    world.event(Event::DaemonReload);
+    assert_eq!(world.manager.config(unit).deps, original);
 }
 
 #[test]

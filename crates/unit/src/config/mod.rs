@@ -366,6 +366,7 @@ pub struct Unit {
     pub drop_ins: Vec<String>,
     pub deps: Deps,
     pub default_dependencies: bool,
+    pub systemd_barriers: bool,
     pub requires_mounts_for: Vec<String>,
     pub wants_mounts_for: Vec<String>,
     pub conditions: Vec<Condition>,
@@ -459,6 +460,7 @@ impl Unit {
             collect_failed: false,
             drop_ins: Vec::new(),
             deps: Deps::new(),
+            systemd_barriers: false,
             // These two hold services to the very end.
             default_dependencies: !matches!(name.as_str(), "-.slice" | "system.slice"),
             requires_mounts_for: Vec::new(),
@@ -550,12 +552,16 @@ impl Unit {
         for assignment in assignments {
             let key = assignment.key.as_str();
             let section = assignment.section.as_str();
-            // What starts with `X-` is for other programs, which systemd
-            // promises to leave alone.
-            if section.starts_with("X-") || key.starts_with("X-") {
-                continue;
-            }
             let outcome = match section {
+                "Unit" if key == "X-Epitaph-DefaultBarriers" => match assignment.value.as_str() {
+                    "systemd" | "" => {
+                        self.systemd_barriers = !assignment.value.is_empty();
+                        Ok(Outcome::Applied)
+                    }
+                    _ => Err("expected systemd".into()),
+                },
+                // Leave other programs' extensions alone.
+                _ if section.starts_with("X-") || key.starts_with("X-") => continue,
                 "Unit" => self.set(key, &assignment.value, scope),
                 "Install" => self.install(key, &assignment.value, scope),
                 "Slice"
