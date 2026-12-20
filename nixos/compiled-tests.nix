@@ -11,11 +11,12 @@ let
       };
     in machine.config.environment.etc."systemd/system".source;
 
+  server = config.virtualisation.podman.enable;
   accounts = {
     nscd = 901;
     sshd = 902;
     systemd-oom = 903;
-  } // lib.optionalAttrs config.virtualisation.podman.enable {
+  } // lib.optionalAttrs server {
     dhcpcd = 904;
     loki = 905;
     node-exporter = 906;
@@ -50,8 +51,9 @@ in
     '')
   ];
 
-  # Give direct boots the same scratch space as the disk initramfs.
-  fileSystems."/tmp" = {
+  # Exercise both ways to declare the scratch tmpfs on direct boots.
+  boot.tmp.useTmpfs = lib.mkDefault (!server);
+  fileSystems."/tmp" = lib.mkIf (!config.boot.tmp.useTmpfs) {
     device = "tmpfs";
     fsType = "tmpfs";
     options = [ "mode=1777" ];
@@ -62,7 +64,7 @@ in
   users.users = lib.mapAttrs (_: uid: { inherit uid; }) accounts;
   users.groups = lib.mapAttrs (_: gid: { inherit gid; }) (accounts // {
     systemd-coredump = 908;
-  } // lib.optionalAttrs config.virtualisation.podman.enable {
+  } // lib.optionalAttrs server {
     podman = 909;
     resolvconf = 910;
   });
