@@ -85,6 +85,11 @@ let
 in
 {
   boot.epitaph.compiled.enable = true;
+  # Prefetch is opt-in. The x86_64 machines boot with it so the suites
+  # cover both settings, and aarch64 keeps the default.
+  boot.epitaph.compiled.prefetch = lib.mkDefault pkgs.stdenv.hostPlatform.isx86_64;
+  environment.etc."test-prefetch".text =
+    if config.boot.epitaph.compiled.prefetch then "on" else "off";
   system.checks = lib.mkIf config.boot.epitaph.compiled.enable (builtins.seq activationTests [
     (pkgs.runCommandLocal "test-prefetch" {
       nativeBuildInputs = [ (pkgs.buildPackages.python3.withPackages (p: [ p.pyelftools ])) ];
