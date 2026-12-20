@@ -1,0 +1,182 @@
+//! Swap units, from their fstab and fragments to the kernel's table.
+
+mod common;
+
+use common::world::World;
+use common::Tree;
+use unit::config::{Body, Dep, Load};
+use unit::generate::{fstab, Generated};
+use unit::manager::{Event, JobResult};
+use unit::name::Name;
+use unit::value::{Exit, SEC};
+
+fn finish(world: &mut World, unit: &str, exit: Exit) {
+    let pid = world.running(unit)[0].pid;
+    assert_eq!(world.property(unit, "ControlPID"), pid.to_string());
+    world.exit_pid(pid, exit);
+    assert_eq!(world.property(unit, "ControlPID"), "0");
+}
+
+#[test]
+fn the_name_and_the_path_must_agree() {
+    for (name, settings) in [
+        ("dev-vda.swap", "What=/dev/vdb"),
+        ("dev-vda.swap", "What=dev/vda"),
+        ("dev-vda.swap", "Priority=1"),
+        ("dev-vda.swap", "What=/dev/vda\nOptions=pri=32768"),
+        ("dev-vda.swap", "What=/dev/vda\nOptions=discard=bogus"),
+        ("file@x.swap", "What=/file@x"),
+    ] {
+        let unit = Tree::units(&[(name, &format!("[Swap]\n{settings}"))]).load(name);
+        assert!(matches!(unit.load, Load::Bad(_)), "{name} {settings}");
+    }
+    let name = r"var-a\x2db.swap";
+    let tree = Tree::units(&[(name, "[Swap]\nWhat=/var/a-b\nTimeoutSec=2min\nPriority=7")]);
+    let unit = tree.load(name);
+    assert_eq!(unit.load, Load::Loaded);
+    let Body::Swap(swap) = unit.body else {
+        panic!()
+    };
+    assert_eq!(swap.timeout, Some(120 * SEC));
+    assert_eq!(swap.flags(), 0x8007);
+}
+
+#[test]
+fn swap_target_pulls_in_the_automatic_entries() {
+    let (files, problems) = fstab(
+        "LABEL=fast none swap pri=13,discard=pages,x-systemd.device-timeout=7\n\
+         /var/file none swap nofail,discard,x-systemd.requires=make.service\n\
+         /spare none swap noauto,discard=once\n",
+    );
+    assert!(problems.is_empty(), "{problems:?}");
+    let tree = Tree::units(&[("swap.target", "[Unit]\nDefaultDependencies=no")]);
+    for file in files {
+        match file {
+            Generated::File { path, text } => {
+                tree.file(&format!("/run/systemd/generator/{path}"), &text)
+            }
+            Generated::Link { path, target } => {
+                tree.link(&format!("/run/systemd/generator/{path}"), &target)
+            }
+        }
+    }
+    let target = tree.load("swap.target");
+    let label = r"dev-disk-by\x2dlabel-fast.swap";
+    assert_eq!(target.deps(Dep::Requires), &[Name::new(label)]);
+    assert_eq!(target.deps(Dep::Wants), &[Name::new("var-file.swap")]);
+    let device = r"dev-disk-by\x2dlabel-fast.device";
+    assert_eq!(tree.load(device).job_timeout, 7 * SEC);
+    let mut unit = tree.load(label);
+    unit.add_defaults(unit::defaults::Barriers::Systemd, &|_| false);
+    assert!(unit.deps(Dep::BindsTo).contains(&Name::new(device)));
+    assert!(unit.deps(Dep::After).contains(&Name::new(device)));
+    assert!(unit.deps(Dep::Before).contains(&Name::new("swap.target")));
+    assert!(unit.deps(Dep::Before).contains(&Name::new("umount.target")));
+    assert!(unit
+        .deps(Dep::Conflicts)
+        .contains(&Name::new("umount.target")));
+    let Body::Swap(swap) = unit.body else {
+        panic!()
+    };
+    assert_eq!(swap.what, "/dev/disk/by-label/fast");
+    assert_eq!(swap.options, "pri=13,discard=pages");
+    assert_eq!(swap.flags(), 0x5800d);
+    let file = tree.load("var-file.swap");
+    assert!(file
+        .deps(Dep::Requires)
+        .contains(&Name::new("make.service")));
+    assert!(file.deps(Dep::After).contains(&Name::new("make.service")));
+    assert!(matches!(file.body, Body::Swap(swap) if swap.flags() == 0x10000));
+    assert!(matches!(tree.load("spare.swap").body, Body::Swap(swap) if swap.flags() == 0x30000));
+}
+
+#[test]
+fn the_backing_mount_lasts_until_swapoff() {
+    let unit = "srv-file.swap";
+    let mut world = World::new(&[
+        ("srv.mount", "[Mount]\nWhat=/source\nWhere=/srv\nType=ext4"),
+        (
+            unit,
+            "[Swap]\nWhat=/srv/file\nOptions=discard=once,pri=0\nPriority=9",
+        ),
+        ("umount.target", "[Unit]\nDefaultDependencies=no"),
+    ]);
+    world.start(unit);
+    assert_eq!(world.state(unit), "activating (activating)");
+    world.assert_order(&[
+        "srv.mount: /true",
+        "srv-file.swap: swapon /srv/file 0x38000",
+    ]);
+    finish(&mut world, unit, Exit::SUCCESS);
+    assert_eq!(world.state(unit), "active (active)");
+    assert_eq!(world.property(unit, "Priority"), "0");
+    assert_eq!(world.property(unit, "What"), "/srv/file");
+    assert_eq!(world.property(unit, "Options"), "discard=once,pri=0");
+    world.start("umount.target");
+    assert_eq!(world.state(unit), "deactivating (deactivating)");
+    assert_eq!(world.state("srv.mount"), "active (mounted)");
+    assert_eq!(world.running(unit)[0].command, "swapoff /srv/file");
+    finish(&mut world, unit, Exit::SUCCESS);
+    assert_eq!(world.state(unit), "inactive (dead)");
+    assert_eq!(world.state("srv.mount"), "inactive (dead)");
+    assert_eq!(world.state("umount.target"), "active (active)");
+}
+
+#[test]
+fn failed_and_timed_out_swapon() {
+    let unit = "file.swap";
+    let mut world = World::new(&[(unit, "[Swap]\nWhat=/file\nTimeoutSec=2")]);
+    world.start(unit);
+    finish(&mut world, unit, Exit::Status(1));
+    assert_eq!(world.last_result(), Some(JobResult::Failed));
+    assert_eq!(world.state(unit), "failed (failed)");
+    assert_eq!(world.result(unit), "exit-code");
+    world.start(unit);
+    world.pass(2.0);
+    assert_eq!(world.state(unit), "failed (failed)");
+    assert_eq!(world.result(unit), "timeout");
+    assert!(world.running(unit).is_empty());
+}
+
+#[test]
+fn external_changes_and_reload_preserve_the_kernel_state() {
+    let mut world = World::new(&[("file.swap", "[Swap]\nWhat=/file")]);
+    world.event(Event::Swaps(vec![
+        ("/file".into(), 9),
+        ("/dev/vdb".into(), -2),
+    ]));
+    world.event(Event::DaemonReload);
+    world.set_mounts(&["/"]);
+    for name in ["file.swap", "dev-vdb.swap"] {
+        world.start(name);
+        assert_eq!(world.state(name), "active (active)");
+    }
+    assert!(world.started.is_empty());
+    assert_eq!(world.property("dev-vdb.swap", "Priority"), "-2");
+    world.event(Event::Swaps(Vec::new()));
+    assert_eq!(world.state("file.swap"), "inactive (dead)");
+    assert_eq!(world.state("dev-vdb.swap"), "inactive (dead)");
+    assert_eq!(world.state("-.mount"), "active (mounted)");
+}
+
+#[test]
+fn a_device_must_arrive_and_unplugging_stops_the_swap() {
+    let unit = "dev-vdb.swap";
+    let mut world = World::new(&[(unit, "[Swap]\nWhat=/dev/vdb")]);
+    world.start(unit);
+    assert!(world.started.is_empty());
+    let device = world.id("dev-vdb.device");
+    world.event(Event::Device {
+        unit: device,
+        present: true,
+    });
+    assert_eq!(world.running(unit)[0].command, "swapon /dev/vdb 0x0");
+    finish(&mut world, unit, Exit::SUCCESS);
+    world.event(Event::Device {
+        unit: device,
+        present: false,
+    });
+    assert_eq!(world.running(unit)[0].command, "swapoff /dev/vdb");
+    finish(&mut world, unit, Exit::SUCCESS);
+    assert_eq!(world.state(unit), "inactive (dead)");
+}
