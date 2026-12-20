@@ -9,6 +9,7 @@ if [ "$(cat /etc/test-suite)" = nixos ]; then
     systemctl is-active tmp.mount
     grep -q ' /tmp tmpfs ' /proc/1/mounts
     test "$(stat -c %a /tmp)" = 1777
+    test "$(stat -c %a /tmp/.X11-unix)" = 1777
     test "$(readlink /init)" = /usr/lib/epitaph/init
     test "$(readlink /run/booted-system)" = "$(readlink /run/current-system)"
     test "$(cat /.epitaph-activation)" = "$(head -1 /run/current-system/epitaph-activation)"

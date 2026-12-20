@@ -31,7 +31,13 @@ let
     });
 
   security = config.security;
-  mounts = lib.toposort utils.fsBefore (lib.attrValues config.boot.specialFileSystems);
+  # Create the scratch tree on its final filesystem. The fstab generator
+  # still supplies tmp.mount and the manager discovers it already mounted.
+  tmp = config.fileSystems."/tmp" or null;
+  early = lib.attrValues config.boot.specialFileSystems ++ lib.optional
+    (tmp != null && tmp.fsType == "tmpfs" && !(builtins.elem "noauto" tmp.options)
+      && !(config.boot.specialFileSystems ? "/tmp")) tmp;
+  mounts = lib.toposort utils.fsBefore early;
   inputs = {
     users = map (u: {
       inherit (u) name uid group home homeMode createHome description expires
@@ -112,7 +118,7 @@ in
         assertion = lib.all (opt: !(builtins.elem (builtins.head (lib.splitString "=" opt))
           [ "loop" "offset" "sizelimit" "private" "shared" "slave" "unbindable"
             "rprivate" "rshared" "rslave" "runbindable" ]))
-          (config.boot.nixStoreMountOpts ++ lib.concatMap (fs: fs.options) (lib.attrValues config.boot.specialFileSystems));
+          (config.boot.nixStoreMountOpts ++ lib.concatMap (fs: fs.options) early);
         message = "Compiled activation cannot use mount helpers or change mount propagation.";
       }
       {
