@@ -785,7 +785,10 @@ A shell script `userspace/tests/nixos/<name>.sh` is the test `nixos::<name>`, ru
 
 `nixos::mixed_activation` boots a separate compiled disk on each kernel. Two snippets share an unexported variable across agenix's generation setup. The guest checks the order of the markers and decryption, the ID assigned at boot on a secret and a tmpfiles directory, and the ordinary Home Manager service for a user with an extra entry. One snippet deliberately fails a command. The guest checks its continuation, the later marker, the manager warning and the groups in `/run/current-system/epitaph-activation-report`. The original `nixos::activation` disk checks that the report lists no Bash group or stage 2 fallback and watches for any Bash or Perl interpreter during native activation.
 
+`nixos::iptables` shares the mixed disk. A socket listens before `firewall.service` starts. A network namespace probes it during startup and after failed reloads, stop and failed starts. The test checks the policy captured before dispatch, the prefetch plan, successful retry and reload, and IPv4 and IPv6 connections through source, interface and timed `hash:net,iface` exceptions. A separate output rule rejects a user's connections with a TCP reset using owner, connection direction and a multiport range.
+
 ```sh
+nix develop -c cargo xtask test nixos::iptables --arch aarch64 --kernel both
 nix develop -c cargo xtask test nixos::mixed_activation --arch aarch64
 nix develop -c cargo xtask test nixos nixos-systemd --arch aarch64 --jobs 3
 ```

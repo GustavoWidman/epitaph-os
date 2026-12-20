@@ -100,7 +100,7 @@ At boot and on `daemon-reload` the manager reads the swap entries in `/etc/fstab
 
 ### Default boot ordering
 
-`boot.epitaph.barriers` defaults to `"narrow"` on direct compiled boots and to `"systemd"` on stage 2 boots. Set it explicitly to override that choice for a generation. PID 1 reads `/run/current-system/epitaph-manager` at boot and on `systemctl daemon-reload`. If the file is missing or unreadable, it warns once and uses `"systemd"`.
+`boot.epitaph.barriers` defaults to `"narrow"` on direct nftables boots and to `"systemd"` on direct iptables and stage 2 boots. Set it explicitly to override that choice for a generation. PID 1 reads `/run/current-system/epitaph-manager` at boot and on `systemctl daemon-reload`. If the file is missing or unreadable, it warns once and uses `"systemd"`.
 
 With `"systemd"`, services, sockets, timers and paths with default dependencies require and wait for `sysinit.target`. Services also wait for `basic.target`. With `"narrow"`, those defaults become ordering alone after `local-fs.target`, `systemd-tmpfiles-setup.service`, `systemd-sysctl.service` and `systemd-modules-load.service`. A unit waits for whichever of these have jobs and does not pull them in. It can start while udev is still starting or before unrelated sockets are listening.
 
@@ -286,9 +286,23 @@ To leave selected files to the original three services, list them by basename, f
 
 ### Firewall
 
-Compiled activation defaults to nftables. A machine with iptables commands or another firewall backend uses stage 2 and the usual firewall service. The generation's `epitaph-firewall/ruleset.nft` comes from the NixOS nftables module. It includes the firewall's `inet nixos-fw` table when the firewall is enabled, the enabled `networking.nftables.tables` and `networking.nftables.ruleset`. On Linux build hosts the usual NixOS ruleset check runs by default. Other hosts can check the structure of the generated file but cannot run the Linux Kernel Library check.
+Compiled activation defaults to nftables. The `firewall` line in `/run/current-system/epitaph-activation-report` identifies the selected path and its reason.
 
-For a direct boot, replace iptables shell commands in `networking.firewall.extraCommands` and `extraStopCommands`. Use `networking.firewall.extraInputRules`, `extraForwardRules` or `extraReversePathFilterRules` for rules in the firewall's chains. For separate tables use `networking.nftables.tables` so NixOS removes them on reload and stop.
+#### iptables
+
+Mixed activation can boot directly with the enabled NixOS firewall, the default nft-backed `pkgs.iptables` and the stock `firewall.service`. Keep `networking.firewall.extraCommands`, `extraStopCommands` and `extraPackages` as usual. Epitaph selects this path when these commands require iptables or when you set `networking.nftables.enable = false;`. Other packages, including iptables-legacy, modified firewall services and unrecognized backends use stage 2. Strict activation still requires nftables.
+
+PID 1 installs the restrictive `inet epitaph-fallback` table described below before dispatching any units. If that fails, it inhibits unit starts. The manager starts `firewall.service` through `sysinit.target` with its regular prerequisites. The service removes the temporary table only after the upstream start script succeeds. A skipped or failed start leaves the temporary policy in place. There is no completed `nftables.service` or saved nftables deletion file on this path.
+
+The service reinstalls the temporary policy before each start, reload and stop, including changes made by a generation switch. This can interrupt new connections during a reload. An unsuccessful reload can remove the iptables rules, so only a successful reload removes the temporary policy. Stopping the service deliberately leaves the machine protected. After repairing a failure from the console, run `systemctl restart firewall` to restore the configured rules.
+
+The default systemd barriers preserve the usual boot ordering at the cost of less parallelism. Neither barrier mode waits for a successful firewall start. Even a listener ordered before the firewall is covered by the temporary policy. Setting `boot.epitaph.barriers = "narrow";` allows more units to run early while retaining the service's explicit ordering before `network-pre.target`.
+
+#### nftables
+
+The generation's `epitaph-firewall/ruleset.nft` comes from the NixOS nftables module. It includes the firewall's `inet nixos-fw` table when the firewall is enabled, the enabled `networking.nftables.tables` and `networking.nftables.ruleset`. On Linux build hosts the usual NixOS ruleset check runs by default. Other hosts can check the structure of the generated file but cannot run the Linux Kernel Library check.
+
+To use this backend, replace iptables shell commands in `networking.firewall.extraCommands` and `extraStopCommands`. Use `networking.firewall.extraInputRules`, `extraForwardRules` or `extraReversePathFilterRules` for rules in the firewall's chains. For separate tables use `networking.nftables.tables` so NixOS removes them on reload and stop.
 
 On every boot, even when the activation stamp matches, PID 1 starts `nft -f` directly after activation. While it runs, the manager prepares its filesystems, sockets and unit dependency graph. Before dispatching any unit the manager collects the exit status and logs both output streams. On success it records `nftables.service` as active (exited). Neither firewall service needs a start job. PID 1 saves the generation's deletion commands in `/run/nftables/deletions.nft` so `systemctl reload nftables` and `nixos-rebuild switch` use the normal NixOS service commands. The usual `networking.nftables.flushRuleset` setting still applies. Leave it off to preserve unrelated tables on reload.
 
