@@ -101,6 +101,11 @@ pub(crate) fn build_test_disk(
     // here, so no builder is asked for.
     let profile = nix_store::build(&system.package(target))?;
     let mut tree = Tree::new();
+    if matches!(system, System::Epitaph | System::Systemd) {
+        tree.insert("home".into(), Node::directory(0o755));
+        tree.insert("home/reader".into(), Node::directory(0o700));
+        tree.insert("home/reader/note".into(), Node::file(0o644, "original"));
+    }
     add_tests(&mut tree, system.suite(), deadline, tests)?;
     build_disk(
         target,
