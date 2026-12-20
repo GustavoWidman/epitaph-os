@@ -108,7 +108,9 @@ in
     system.systemBuilderCommands = lib.mkIf (!compiled.stage2) ''
       ln -s ${firewall} "$out/epitaph-firewall"
     '';
-    systemd.services.nftables.wantedBy = lib.mkIf (!compiled.stage2 && !iptables) (lib.mkForce [ ]);
+    systemd.services.nftables = lib.mkIf (!compiled.stage2 && nft.enable) {
+      wantedBy = lib.mkForce [ ];
+    };
 
     # Start and reload can remove the previous rules, even on failure.
     # The manager stops a command list at the first error. Keep the
