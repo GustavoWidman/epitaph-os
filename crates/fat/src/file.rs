@@ -114,11 +114,27 @@ impl<D: BlockDevice> Filesystem<D> {
     pub fn truncate(&mut self, file: &mut File, size: u64, now: i64) -> Result<()> {
         self.change(file, size, size, &[], now)
     }
-    pub fn write(&mut self, file: &mut File, offset: u64, data: &[u8], now: i64) -> Result<()> {
+    pub fn write(&mut self, file: &mut File, offset: u64, data: &[u8], now: i64) -> Result<usize> {
         if data.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
-        let end = offset.checked_add(data.len() as u64).ok_or(Error::TooBig)?;
-        self.change(file, end.max(file.size()), offset, data, now)
+        self.check_write()?;
+        if file.directory().is_ok() {
+            return Err(Error::IsDir);
+        }
+        if offset >= u64::from(u32::MAX) {
+            return Err(Error::TooBig);
+        }
+        // Include unused space in the last cluster. A gap before the
+        // write consumes space too, but only allocate it if data fits.
+        let clusters = file.chain.len() as u64 + u64::from(self.stats.free);
+        let capacity = (clusters * u64::from(self.stats.cluster_bytes)).min(u64::from(u32::MAX));
+        let n = data.len().min(capacity.saturating_sub(offset) as usize);
+        if n == 0 {
+            return Err(Error::NoSpace);
+        }
+        let end = offset + n as u64;
+        self.change(file, end.max(file.size()), offset, &data[..n], now)?;
+        Ok(n)
     }
 }
