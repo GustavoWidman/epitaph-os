@@ -293,6 +293,8 @@ let
   manifest = pkgs.runCommandLocal "epitaph-activation" {
     outputs = [ "out" "report" "scripts" ];
     nativeBuildInputs = with pkgs.buildPackages; [ python3 coreutils openssl shfmt ];
+    # Allow evaluation-only inspection without realising the target closure.
+    passthru.activationInputs = inputs;
     spec = pkgs.writeText "activation.json" (builtins.toJSON inputs);
   } ''
     mkdir nixos
