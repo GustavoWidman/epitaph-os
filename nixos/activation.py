@@ -136,7 +136,7 @@ def record(name, tier, reason):
 
 
 def script(index, names, last):
-    if len(names) == len(snippets) and spec["stock"]:
+    if last and len(names) == len(snippets) and spec["stock"]:
         return "activate"
     # Each one-snippet system script differs from the empty one only
     # between the prologue and the final current-system update.
@@ -176,7 +176,7 @@ def finish(plan):
 
 
 plan = dict(version=1, persistent=persistent, volatile=volatile, mounts=mounts,
-            store=spec.get("store", []), parameters=parameters, secrets={},
+            store=spec.get("store", []), parameters=parameters,
             systemLinks=["/run/current-system", "/run/booted-system"], residual=[], steps=[])
 if spec["stageReasons"]:
     names = [s["name"] for s in snippets]
@@ -300,6 +300,7 @@ if missing_users or "users" in reasons:
         spec["servicesReport"][user["name"]] = reason
 else:
     plan["accounts"] = accounts
+    plan["usersFallback"] = script("users", ["users"], False)
 if "agenixInstall" not in reasons:
     plan["agenix"] = agenix
 
