@@ -44,8 +44,8 @@ pub(super) struct Stalls {
     memory: AtomicBool,
     /// Set while it stops for the `cpu.max` of a group.
     held: AtomicBool,
-    /// Set while it waits in the queue of an idle CPU, which counts it once
-    /// it runs it. Changes under the lock of that CPU.
+    /// Set while it waits alone in the queue of an idle CPU, which counts it
+    /// once it runs it. Changes under the lock of that CPU.
     idle_wake: AtomicBool,
 }
 
@@ -250,14 +250,20 @@ pub(super) fn queued(cpu: usize, task: &Task, now: Instant) {
 /// `task` becomes runnable on `cpu`, which is idle and has nothing else
 /// queued. It counts as runnable from when `cpu` switches to it, as on
 /// Linux when a wakeup goes through the list of the idle CPU, so that the
-/// waker does not write to what that CPU keeps. Should a task of a higher
-/// priority come to the queue first, which counts at once, this one counts
-/// from when it runs. The caller has the lock of `cpu`.
+/// waker does not write to what that CPU keeps. Another task that joins
+/// the queue before `cpu` switches may run first, so this one counts from
+/// when that one comes, which finds it [`uncounted`]. The caller has the
+/// lock of `cpu`.
 pub(super) fn queued_on_idle(task: &Task) {
     if kept() {
         debug_assert!(task.stalls.counted().is_empty());
         task.stalls.idle_wake.store(true, Ordering::Relaxed);
     }
+}
+
+/// Whether `task` waits in the queue of an idle CPU and does not count yet.
+pub(super) fn uncounted(task: &Task) -> bool {
+    task.stalls.idle_wake.load(Ordering::Relaxed)
 }
 
 /// `task` stops counting on `cpu`, whose lock the caller has: it leaves the
