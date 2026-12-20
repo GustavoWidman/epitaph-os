@@ -2,7 +2,7 @@
 //! program adds and removes.
 
 use alloc::{format, string::String, sync::Arc, vec::Vec};
-use core::sync::atomic::AtomicBool;
+use core::{fmt::Write, sync::atomic::AtomicBool};
 
 use abi::Errno;
 
@@ -20,18 +20,25 @@ pub struct Partition {
     pub uuid: String,
 }
 
-impl Partition {
-    /// The GUID as text: an entry has its first three fields low byte first.
-    fn gpt_uuid(guid: [u8; 16]) -> String {
-        const ORDER: [usize; 16] = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15];
-        let mut text = String::new();
-        for (at, &from) in ORDER.iter().enumerate() {
-            if matches!(at, 4 | 6 | 8 | 10) {
-                text.push('-');
-            }
-            text += &format!("{:02x}", guid[from]);
+/// A filesystem UUID in the order its bytes appear on disk.
+pub fn uuid(bytes: [u8; 16]) -> String {
+    let mut text = String::with_capacity(36);
+    for (at, byte) in bytes.iter().enumerate() {
+        if matches!(at, 4 | 6 | 8 | 10) {
+            text.push('-');
         }
-        text
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
+impl Partition {
+    /// A GPT entry has its first three fields low byte first.
+    pub(crate) fn gpt_uuid(mut guid: [u8; 16]) -> String {
+        guid[..4].reverse();
+        guid[4..6].reverse();
+        guid[6..8].reverse();
+        uuid(guid)
     }
 }
 

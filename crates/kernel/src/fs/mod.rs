@@ -1,6 +1,5 @@
-//! The kernel's one VFS: a tmpfs root filled from the initramfs, with a
-//! devfs on `/dev`, and a tmpfs mounted nowhere for `memfd_create`. Disks
-//! mount as [`ext4`].
+//! The kernel's VFS starts on an initramfs or an ext4 disk, with devtmpfs
+//! on `/dev` and a tmpfs mounted nowhere for `memfd_create`.
 
 pub mod attributes;
 pub mod devpts;
@@ -8,6 +7,7 @@ pub mod ext4;
 pub mod nameless;
 pub mod nsfs;
 mod pseudo;
+pub(crate) mod root;
 pub mod text;
 
 use alloc::{format, sync::Arc};
@@ -26,7 +26,7 @@ use vfs::{
 };
 
 use crate::{
-    block, cgroup, dev, initrd,
+    block, cgroup, cmdline, dev, fail, initrd,
     ipc::mqueue,
     locks, log,
     mm::{self, PhysAddr, PAGE_SIZE},
@@ -34,7 +34,7 @@ use crate::{
     percpu, process, procfs, sysfs, time,
 };
 
-static VFS: Once<Vfs> = Once::new();
+static VFS: Once<(Vfs, Option<&'static str>)> = Once::new();
 /// The one devtmpfs, which every `mount` of `devtmpfs` attaches again.
 static DEVFS: Once<Arc<Tmpfs>> = Once::new();
 /// The tmpfs that holds every memfd and shared memory segment, and its root.
@@ -48,7 +48,7 @@ const MEMFD_DEV: Dev = Dev::new(0, 4);
 
 /// The VFS; `init` must have run.
 pub fn vfs() -> &'static Vfs {
-    VFS.get().expect("the VFS is not mounted yet")
+    &VFS.get().expect("the VFS is not mounted yet").0
 }
 
 /// What a task does while it waits for a VFS lock a filesystem call may
@@ -109,15 +109,18 @@ impl Host for Kernel {
     }
 }
 
-/// Builds the root filesystem from the initramfs, hands the initramfs
-/// frames back to the allocator, and mounts devfs on `/dev`.
-pub fn init() -> &'static Vfs {
-    VFS.call_once(|| {
+/// Returns the initial VFS and the executable from the archive, if any.
+pub fn init() -> (&'static Vfs, Option<&'static str>) {
+    let (vfs, rdinit) = VFS.call_once(|| {
         let host: Arc<dyn Host> = Arc::new(Kernel);
-        let root = Tmpfs::new(ROOT_DEV, host.clone(), 0o755);
-        if let Err(err) = unpack_initramfs(&root.root(), initrd::archive()) {
-            log!(Error, "Epitaph initramfs unpack failed: {err}");
-        }
+        let archive = initrd::archive();
+        let root = (!archive.is_empty()).then(|| {
+            let root = Tmpfs::new(ROOT_DEV, host.clone(), 0o755);
+            if let Err(err) = unpack_initramfs(&root.root(), archive) {
+                log!(Error, "Epitaph initramfs unpack failed: {err}");
+            }
+            root
+        });
         // SAFETY: the archive was only read by the unpacking above.
         unsafe { initrd::release() };
         vfs::set_relax(relax);
@@ -128,12 +131,34 @@ pub fn init() -> &'static Vfs {
         let names = mm::stats().total_bytes as usize / NAMES_SHARE;
         vfs::init_names(names.min(MOST_NAMES));
         crate::mm::frame::set_reclaim(ext4::reclaim);
-        let vfs = Vfs::new(root, Arc::new(dev::Devices));
+        let (vfs, rdinit) = root
+            .and_then(archive_root)
+            .unwrap_or_else(|| (root::mount(), None));
         if let Err(err) = mount_devfs(&vfs, host) {
-            log!(Error, "Epitaph devfs mount failed: {err:?}");
+            fail(format_args!("cannot mount devtmpfs on /dev: {err:?}"));
         }
-        vfs
-    })
+        (vfs, rdinit)
+    });
+    (vfs, *rdinit)
+}
+
+/// Use the same lookup and execute permission checks as execve, including
+/// when the archive supplies a symlink to the init program.
+fn archive_root(root: Arc<Tmpfs>) -> Option<(Vfs, Option<&'static str>)> {
+    let vfs = Vfs::new(root, Arc::new(dev::Devices));
+    let caller = Caller {
+        fs: &FsContext::new(vfs.root()),
+        files: &FdTable::new(0),
+        cred: &Arc::new(Cred::root()),
+    };
+    let init = cmdline::value("rdinit")
+        .into_iter()
+        .chain(["/init"])
+        .find(|path| {
+            vfs.open_program(&caller, AT_FDCWD, path.as_bytes(), AtFlags::empty())
+                .is_ok()
+        })?;
+    Some((vfs, Some(init)))
 }
 
 fn mount_devfs(vfs: &Vfs, host: Arc<dyn Host>) -> vfs::Result<()> {
