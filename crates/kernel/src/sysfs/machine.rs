@@ -64,7 +64,22 @@ const CLOCKSOURCE: &[File<()>] = &[
     File::fixed("current_clocksource", COUNTER),
 ];
 
+/// There is no pool to grow or shrink. Mirror the zero counts in meminfo.
+const HUGE: &[File<()>] = &[
+    File::fixed("free_hugepages", "0\n"),
+    File::fixed("resv_hugepages", "0\n"),
+    File::fixed("surplus_hugepages", "0\n"),
+    File::setting("nr_hugepages", |_| Ok("0\n".into()), set_huge),
+    File::setting("nr_hugepages_mempolicy", |_| Ok("0\n".into()), set_huge),
+    File::setting("nr_overcommit_hugepages", |_| Ok("0\n".into()), set_huge),
+];
+
+fn set_huge(_: &(), text: &[u8]) -> Result<()> {
+    ::cgroup::number::integer(::cgroup::number::trimmed(text)?).map(drop)
+}
+
 const TABLES: &[Table<()>] = &[
+    table("kernel/mm/hugepages/hugepages-2048kB", HUGE),
     table("devices/system/clocksource/clocksource0", CLOCKSOURCE),
     table("devices/system/cpu", PROCESSORS),
     table("devices/system/cpu/smt", THREADS),
@@ -141,6 +156,7 @@ pub fn directories(at: &str) -> Vec<String> {
             "block", "bus", "class", "dev", "devices", "firmware", "fs", "kernel", "module",
             "power",
         ],
+        "kernel" => &["config", "debug", "tracing"],
         "module" => &["br_netfilter", "nf_conntrack_bridge"],
         "bus" => &Subsystem::BUSES,
         "class" => &Subsystem::CLASSES,
