@@ -48,6 +48,7 @@ pub mod power;
 pub mod process;
 pub mod procfs;
 mod profile;
+mod psi;
 pub mod random;
 pub mod sched;
 pub mod sigio;
@@ -155,12 +156,14 @@ fn finish_boot() {
         arch::run_probe()
     }
     device::probe();
+    psi::start();
     test::run()
 }
 
 #[cfg(not(feature = "ktest"))]
 fn finish_boot() {
     device::probe();
+    psi::start();
     process::start_init()
 }
 

@@ -1,0 +1,428 @@
+//! Pressure files share one set of averages per group. The sampling thread
+//! sleeps between ticks and while idle. Scheduler watches and changes to
+//! the set of open triggers can both bring its deadline forward.
+
+use alloc::{
+    collections::BTreeMap,
+    format,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use abi::Errno;
+use cgroup::{Id, ROOT};
+use cred::{Capability, Cred};
+use pressure::{
+    Averages, Line, Resource, State, States, Threshold, Totals, Trigger, Watch, PERIOD,
+};
+use spin::Once;
+use vfs::{FileOps, OpenFile, PollEvents, PollHead, Result};
+
+use crate::{
+    fs::text::Text,
+    percpu,
+    poll::Head,
+    sched::{self, pressure as source, Group, WaitQueue},
+    sync::{IrqSpinLock, Mutex},
+    time::{self, Instant},
+};
+
+static GROUPS: IrqSpinLock<BTreeMap<Id, Weak<Monitor>>> = IrqSpinLock::new(BTreeMap::new());
+static CHANGED: AtomicBool = AtomicBool::new(false);
+static SAMPLER: WaitQueue = WaitQueue::new();
+
+fn changed() {
+    CHANGED.store(true, Ordering::Release);
+    SAMPLER.wake_one();
+}
+
+fn now() -> u64 {
+    time::now().as_nanos()
+}
+
+pub fn start() {
+    if !source::kept() {
+        return;
+    }
+    machine();
+    // Only this waiter consumes the scheduler latch. Registration can
+    // also wake the sampler, e.g. for a stall already in progress.
+    sched::spawn("psi-watch", || loop {
+        source::wait(None);
+        changed();
+    })
+    .expect("start pressure watcher");
+    sched::spawn("psi", sample).expect("start pressure sampler");
+}
+
+fn sample() {
+    let clock = source::clock_watch();
+    let mut tick = 0;
+    let mut nonidle = alloc::vec![0; percpu::all().count()];
+    loop {
+        let at = now();
+        let due = at >= tick;
+        // Arm before looking. A task arriving after the snapshot will
+        // wake us, even if it has finished by the time we go to sleep.
+        if due {
+            clock.set(States::of(State::NonIdle));
+            clock.rearm();
+            let here = percpu::this().id;
+            let mut busy = false;
+            for cpu in percpu::all() {
+                let current = source::read(None, cpu.id, at);
+                let time = current.time(State::NonIdle);
+                // Other CPUs may have finished their work between ticks.
+                // On this CPU the sampler itself makes time advance.
+                busy |= current.busy(cpu.id == here) || (cpu.id != here && time != nonidle[cpu.id]);
+                nonidle[cpu.id] = time;
+            }
+            tick = if busy {
+                clock.set(States::NONE);
+                at + PERIOD - at % PERIOD
+            } else {
+                u64::MAX
+            };
+        } else if tick == u64::MAX {
+            clock.set(States::NONE);
+            tick = at + PERIOD - at % PERIOD;
+        }
+        let groups: Vec<_> = GROUPS.lock().values().filter_map(Weak::upgrade).collect();
+        let mut deadline = tick;
+        for group in groups {
+            group.sample(due, &mut deadline);
+        }
+        let until = (deadline != u64::MAX).then(|| Instant::from_nanos(deadline));
+        SAMPLER.wait_until_deadline(until, || {
+            CHANGED.swap(false, Ordering::Acquire).then_some(())
+        });
+    }
+}
+
+pub fn machine() -> &'static Arc<Monitor> {
+    static MACHINE: Once<Arc<Monitor>> = Once::new();
+    MACHINE.call_once(|| Monitor::new(ROOT, None))
+}
+
+pub struct Monitor {
+    group: Option<Arc<Group>>,
+    enabled: AtomicBool,
+    gone: AtomicBool,
+    data: Mutex<Data>,
+}
+
+struct Data {
+    avg: Averages,
+    // A separate cursor for privileged, high-frequency samples.
+    fast: Option<Totals>,
+    // Zero on registration, a deadline while stalled, or MAX while
+    // waiting for this group's scheduler watch.
+    next: u64,
+    triggers: Vec<Registration>,
+}
+
+struct Registration {
+    signal: Weak<Signal>,
+    trigger: Trigger,
+    fast: bool,
+}
+
+struct Signal {
+    head: Arc<Head>,
+    ready: AtomicBool,
+}
+
+impl Monitor {
+    pub fn new(id: Id, group: Option<Arc<Group>>) -> Arc<Self> {
+        let monitor = Arc::new(Self {
+            group,
+            enabled: AtomicBool::new(true),
+            gone: AtomicBool::new(false),
+            data: Mutex::new(Data {
+                avg: Averages::new(percpu::all().count(), now()),
+                fast: None,
+                next: 0,
+                triggers: Vec::new(),
+            }),
+        });
+        GROUPS.lock().insert(id, Arc::downgrade(&monitor));
+        monitor
+    }
+
+    fn watch(&self) -> &Watch {
+        match &self.group {
+            Some(group) => group.pressure_watch(),
+            None => source::machine_watch(),
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    fn live(&self) -> Result<()> {
+        if self.gone.load(Ordering::Acquire) || (self.group.is_some() && !self.enabled()) {
+            return Err(Errno::ENODEV);
+        }
+        Ok(())
+    }
+
+    fn update(&self, data: &mut Data, at: u64) {
+        // The machine's /proc files remain readable when the root
+        // cgroup disables accounting. Leave their totals frozen too.
+        if self.enabled() {
+            data.avg
+                .update(at, |cpu| source::read(self.group.as_deref(), cpu, at));
+        }
+    }
+
+    pub fn keep(&self, enabled: bool) -> Result<()> {
+        let mut data = self.data.lock();
+        if self.gone.load(Ordering::Acquire) {
+            return Err(Errno::ENOENT);
+        }
+        if self.enabled() == enabled {
+            return Ok(());
+        }
+        if let Some(group) = &self.group {
+            source::keep(group, enabled);
+        }
+        if enabled {
+            // The machine has no scheduler group to turn off. Skip
+            // everything the machine counters accrued while disabled.
+            let at = now();
+            let read = |cpu| source::read(self.group.as_deref(), cpu, at);
+            data.avg.resume(read);
+            if let Some(fast) = &mut data.fast {
+                fast.resume(read);
+            }
+            data.next = 0;
+        } else {
+            self.update(&mut data, now());
+            self.watch().set(States::NONE);
+        }
+        self.enabled.store(enabled, Ordering::Release);
+        let signals = data.signals();
+        drop(data);
+        if enabled {
+            changed();
+        } else {
+            notify(signals, PollEvents::ERR | PollEvents::PRI);
+        }
+        Ok(())
+    }
+
+    pub fn remove(&self, id: Id) {
+        GROUPS.lock().remove(&id);
+        let data = self.data.lock();
+        self.gone.store(true, Ordering::Release);
+        self.watch().set(States::NONE);
+        let signals = data.signals();
+        drop(data);
+        notify(signals, PollEvents::ERR | PollEvents::PRI);
+    }
+
+    fn sample(&self, due: bool, deadline: &mut u64) {
+        let mut data = self.data.lock();
+        if !self.enabled() || self.gone.load(Ordering::Acquire) {
+            return;
+        }
+        let at = now();
+        if due {
+            self.update(&mut data, at);
+        }
+        if data.triggers.is_empty() {
+            return;
+        }
+        data.triggers.retain(|t| t.signal.strong_count() != 0);
+        let mut states = States::NONE;
+        let mut interval = u64::MAX;
+        for t in data.triggers.iter().filter(|t| t.fast) {
+            states |= States::of(t.trigger.limit.state);
+            interval = interval.min(t.trigger.limit.interval());
+        }
+        let watch = self.watch();
+        let poll =
+            !states.is_empty() && (at >= data.next || (data.next == u64::MAX && watch.told()));
+        if states.is_empty() {
+            watch.set(States::NONE);
+            data.fast = None;
+            data.next = 0;
+        } else if poll {
+            watch.set(states);
+            watch.rearm();
+            let fast = data.fast.as_mut().expect("fast trigger");
+            let held = fast.collect(|cpu| source::read(self.group.as_deref(), cpu, at));
+            data.next = if held.intersects(states) {
+                // While pressure persists only the timer is needed.
+                watch.set(States::NONE);
+                at + interval
+            } else {
+                u64::MAX
+            };
+        }
+        if data.next != 0 {
+            *deadline = (*deadline).min(data.next);
+        }
+        let mut signals = Vec::new();
+        let Data {
+            avg,
+            fast,
+            triggers,
+            ..
+        } = &mut *data;
+        for t in triggers {
+            let state = t.trigger.limit.state;
+            let value = if t.fast {
+                fast.as_ref().expect("fast trigger").time(state)
+            } else {
+                avg.time(state)
+            };
+            let update = if t.fast { poll } else { due };
+            let pending = t.trigger.pending().is_some_and(|when| at >= when);
+            if (update || pending) && t.trigger.update(at, value) {
+                let Some(signal) = t.signal.upgrade() else {
+                    continue;
+                };
+                if !signal.ready.swap(true, Ordering::Release) {
+                    signals.push(signal);
+                }
+            }
+            if let Some(when) = t.trigger.pending() {
+                *deadline = (*deadline).min(when);
+            }
+        }
+        drop(data);
+        notify(signals, PollEvents::PRI);
+    }
+
+    pub fn open(
+        self: &Arc<Self>,
+        resource: Resource,
+        cred: &Cred,
+        delegated: bool,
+    ) -> Result<Arc<dyn FileOps>> {
+        self.live()?;
+        Ok(Arc::new(Opened {
+            monitor: self.clone(),
+            resource,
+            text: Text::default(),
+            delegated,
+            fast: cred.capable(Capability::SysResource),
+            installed: AtomicBool::new(false),
+            signal: Arc::new(Signal {
+                head: Arc::new(Head::new()),
+                ready: AtomicBool::new(false),
+            }),
+        }))
+    }
+}
+
+impl Data {
+    fn signals(&self) -> Vec<Arc<Signal>> {
+        self.triggers
+            .iter()
+            .filter_map(|t| t.signal.upgrade())
+            .collect()
+    }
+}
+
+fn notify(signals: Vec<Arc<Signal>>, events: PollEvents) {
+    for signal in signals {
+        signal.head.notify(events);
+    }
+}
+
+struct Opened {
+    monitor: Arc<Monitor>,
+    resource: Resource,
+    text: Text,
+    fast: bool,
+    delegated: bool,
+    installed: AtomicBool,
+    signal: Arc<Signal>,
+}
+
+impl FileOps for Opened {
+    fn read(&self, _file: &OpenFile, buf: &mut [u8]) -> Result<usize> {
+        self.read_at(0, buf)
+    }
+
+    fn write(&self, _file: &OpenFile, buf: &[u8]) -> Result<usize> {
+        self.write_at(0, buf)
+    }
+
+    fn size(&self) -> Option<u64> {
+        Some(0)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        self.text.read_at(offset, buf, || {
+            let mut data = self.monitor.data.lock();
+            self.monitor.live()?;
+            self.monitor.update(&mut data, now());
+            let [some, full] = self.resource.states();
+            let some = data.avg.line(some);
+            let full = if full == State::CpuFull && self.monitor.group.is_none() {
+                Line::default()
+            } else {
+                data.avg.line(full)
+            };
+            Ok(format!("some {some}\nfull {full}\n").into_bytes())
+        })
+    }
+
+    fn write_at(&self, _offset: u64, buf: &[u8]) -> Result<usize> {
+        let mut data = self.monitor.data.lock();
+        self.monitor.live()?;
+        if self.delegated {
+            return Err(Errno::EPERM);
+        }
+        if self.installed.load(Ordering::Relaxed) {
+            return Err(Errno::EBUSY);
+        }
+        let limit = Threshold::parse(self.resource, buf, self.fast).ok_or(Errno::EINVAL)?;
+        let at = now();
+        let value = if self.fast {
+            if self.monitor.enabled() {
+                let watch = self.monitor.watch();
+                watch.set(watch.states() | States::of(limit.state));
+                watch.rearm();
+            }
+            let fast = data
+                .fast
+                .get_or_insert_with(|| Totals::new(percpu::all().count()));
+            fast.collect(|cpu| source::read(self.monitor.group.as_deref(), cpu, at));
+            fast.time(limit.state)
+        } else {
+            self.monitor.update(&mut data, at);
+            data.avg.time(limit.state)
+        };
+        data.triggers.push(Registration {
+            signal: Arc::downgrade(&self.signal),
+            trigger: Trigger::new(limit, at, value),
+            fast: self.fast,
+        });
+        self.installed.store(true, Ordering::Release);
+        data.next = 0;
+        drop(data);
+        changed();
+        Ok(buf.len())
+    }
+
+    fn poll(&self, _file: &OpenFile) -> PollEvents {
+        let ready = PollEvents::IN | PollEvents::OUT | PollEvents::RDNORM | PollEvents::WRNORM;
+        if !self.installed.load(Ordering::Acquire) || self.monitor.live().is_err() {
+            ready | PollEvents::PRI | PollEvents::ERR
+        } else if self.signal.ready.swap(false, Ordering::AcqRel) {
+            ready | PollEvents::PRI
+        } else {
+            ready
+        }
+    }
+
+    fn poll_head(&self) -> Option<Arc<dyn PollHead>> {
+        Some(self.signal.head.clone())
+    }
+}
