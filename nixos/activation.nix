@@ -1,0 +1,140 @@
+# The inputs to stage 2, with names and paths resolved while building the
+# generation. The manager never runs the activation script at boot.
+{ config, lib, modulesPath, options, pkgs, utils, ... }:
+let
+  cfg = config.boot.epitaph.compiled;
+  users = lib.filter (u: u.enable) (lib.attrValues config.users.users);
+  groups = lib.attrValues config.users.groups;
+  scripts = removeAttrs config.system.activationScripts [ "script" ];
+
+  # Check the defining module too. An addition to a familiar snippet is
+  # just as much new code as a snippet with a new name.
+  known = {
+    binsh = "config/shells-environment.nix";
+    users = "config/users-groups.nix";
+    groups = "config/users-groups.nix";
+    hashes = "config/users-groups.nix";
+    etc = "system/etc/etc-activation.nix";
+    modprobe = "system/boot/modprobe.nix";
+    udevd = "services/hardware/udev.nix";
+  } // lib.genAttrs [ "specialfs" "stdio" "var" "usrbinenv" ]
+    (_: "system/activation/activation-script.nix");
+  definitions = options.system.activationScripts.definitionsWithLocations;
+  implemented = name: builtins.hasAttr name known && lib.all
+    (d: !(builtins.hasAttr name d.value) || d.file == "${modulesPath}/${known.${name}}")
+    definitions;
+  deferred = lib.genAttrs cfg.afterBoot (name:
+    let s = scripts.${name};
+    in {
+      text = if builtins.isString s then s else s.text;
+      deps = lib.intersectLists cfg.afterBoot (s.deps or [ ]);
+    });
+
+  security = config.security;
+  mounts = lib.toposort utils.fsBefore (lib.attrValues config.boot.specialFileSystems);
+  inputs = {
+    users = map (u: {
+      inherit (u) name uid group home homeMode createHome description expires
+        hashedPassword hashedPasswordFile password autoSubUidGidRange subUidRanges subGidRanges;
+      shell = utils.toShellPath u.shell;
+    }) users;
+    inherit groups;
+    capabilities = "${pkgs.linuxHeaders}/include/linux/capability.h";
+    etc = "${config.system.build.etc}/etc";
+    sh = if config.environment.createBinSh then config.environment.binsh else null;
+    env = if config.environment.createUsrBinEnv then config.environment.usrbinenv else null;
+    modprobe = if scripts ? modprobe then "${pkgs.kmod}/bin/modprobe" else null;
+    firmware = if scripts ? udevd then "${config.hardware.firmware}/lib/firmware" else null;
+    store = config.boot.nixStoreMountOpts;
+    mounts = map (fs: {
+      inherit (fs) device mountPoint fsType options;
+    }) mounts.result;
+    wrappers = lib.optionalAttrs security.enableWrappers {
+      inherit (security) wrapperDir wrapperDirSize;
+      programs = lib.filter (w: w.enable) (lib.attrValues security.wrappers);
+      # The wrapper ELF is private to the NixOS module. Recover its store
+      # path from the generated copy command, checking every program.
+      script = config.systemd.services.suid-sgid-wrappers.script;
+    };
+  };
+  manifest = pkgs.runCommandLocal "epitaph-activation" {
+    nativeBuildInputs = with pkgs.buildPackages; [ python3 coreutils openssl ];
+    spec = pkgs.writeText "activation.json" (builtins.toJSON inputs);
+  } ''
+    python3 ${./activation.py} "$spec" "$out"
+  '';
+in
+{
+  options.boot.epitaph.compiled = {
+    enable = lib.mkEnableOption "booting directly into the manager with compiled activation";
+    afterBoot = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = "Additional activation snippets to run once after multi-user.target.";
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = !config.users.mutableUsers;
+        message = "Compiled activation requires users.mutableUsers = false.";
+      }
+      {
+        assertion = !config.system.etc.overlay.enable && !config.systemd.sysusers.enable
+          && !config.services.userborn.enable;
+        message = "Compiled activation manages /etc and users directly. Disable the /etc overlay, sysusers and userborn.";
+      }
+      {
+        assertion = config.boot.postBootCommands == "" && !(config.networking.resolvconf.enable
+          && config.networking.useHostResolvConf);
+        message = "Compiled activation does not support boot.postBootCommands or networking.useHostResolvConf.";
+      }
+      {
+        assertion = lib.all (opt: !(builtins.elem (builtins.head (lib.splitString "=" opt))
+          [ "loop" "offset" "sizelimit" "private" "shared" "slave" "unbindable"
+            "rprivate" "rshared" "rslave" "runbindable" ]))
+          (config.boot.nixStoreMountOpts ++ lib.concatMap (fs: fs.options) (lib.attrValues config.boot.specialFileSystems));
+        message = "Compiled activation cannot use mount helpers or change mount propagation.";
+      }
+      {
+        assertion = mounts ? result;
+        message = "Cycle in boot.specialFileSystems.";
+      }
+    ] ++ map (u: {
+      assertion = u.uid != null;
+      message = "Compiled activation requires a fixed UID for ${u.name}.";
+    }) users ++ map (g: {
+      assertion = g.gid != null;
+      message = "Compiled activation requires a fixed GID for ${g.name}.";
+    }) groups ++ map (name: {
+      assertion = implemented name || builtins.elem name cfg.afterBoot;
+      message = "Unsupported activation snippet '${name}'. To run it after boot, add it to boot.epitaph.compiled.afterBoot.";
+    }) (lib.attrNames scripts) ++ map (name: {
+      assertion = builtins.hasAttr name scripts && !(builtins.hasAttr name known);
+      message = "afterBoot expects an additional activation snippet, got '${name}'.";
+    }) cfg.afterBoot;
+
+    system.build.epitaphActivation = manifest;
+    system.systemBuilderCommands = ''
+      ln -s ${manifest} "$out/epitaph-activation"
+    '';
+    systemd.services.suid-sgid-wrappers.enable = false;
+    systemd.services.epitaph-after-boot = lib.mkIf (cfg.afterBoot != [ ]) {
+      description = "Run additional activation snippets";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "multi-user.target" ];
+      unitConfig.DefaultDependencies = false;
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+      };
+      path = with pkgs; [ coreutils gnugrep findutils getent shadow util-linux ];
+      script = ''
+        source ${pkgs.writeText "lib.sh" (builtins.readFile "${modulesPath}/system/activation/lib/lib.sh")}
+        systemConfig=$(readlink -f /run/current-system)
+        ${lib.concatLines (lib.textClosureList deferred cfg.afterBoot)}
+      '';
+    };
+  };
+}

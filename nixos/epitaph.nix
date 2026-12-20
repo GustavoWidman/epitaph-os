@@ -1,6 +1,6 @@
 # Boots a configuration under Epitaph's service manager, which the image
-# carries at a fixed path beside the store. Everything else, the activation
-# and the unit files included, is what NixOS makes of the configuration.
+# carries at a fixed path beside the store. NixOS supplies the unit files and,
+# unless compiled activation is enabled, the usual boot scripts.
 { config, lib, pkgs, ... }:
 let
   manager = "/usr/lib/epitaph/init";
@@ -64,6 +64,8 @@ let
     '';
 in
 {
+  imports = [ ./activation.nix ];
+
   options.boot.epitaph.translator.enable = lib.mkOption {
     type = lib.types.bool;
     default = true;
