@@ -82,8 +82,7 @@ fn entry(name: &Name, what: &str, place: &str, kind: &str, options: &str) -> Vec
                 continue;
             }
             "x-systemd.makefs" if swap && what.starts_with("/dev/") => {
-                let instance = name.stem().replace('\\', "\\\\");
-                let helper = format!("systemd-mkswap@{instance}.service");
+                let helper = format!("systemd-mkswap@{}.service", name.stem());
                 unit.push_str(&format!("Requires={helper}\nAfter={helper}\n"));
                 continue;
             }

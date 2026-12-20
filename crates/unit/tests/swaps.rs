@@ -180,3 +180,19 @@ fn a_device_must_arrive_and_unplugging_stops_the_swap() {
     finish(&mut world, unit, Exit::SUCCESS);
     assert_eq!(world.state(unit), "inactive (dead)");
 }
+
+#[test]
+fn makefs_uses_the_escaped_device_as_the_helper_instance() {
+    let (files, problems) = fstab("LABEL=fast none swap x-systemd.makefs");
+    assert!(problems.is_empty());
+    let tree = Tree::default();
+    for file in files {
+        if let Generated::File { path, text } = file {
+            tree.file(&format!("/run/systemd/generator/{path}"), &text);
+        }
+    }
+    let swap = tree.load(r"dev-disk-by\x2dlabel-fast.swap");
+    let helper = Name::new(r"systemd-mkswap@dev-disk-by\x2dlabel-fast.service");
+    assert_eq!(swap.deps(Dep::Requires), std::slice::from_ref(&helper));
+    assert_eq!(swap.deps(Dep::After), &[helper]);
+}
