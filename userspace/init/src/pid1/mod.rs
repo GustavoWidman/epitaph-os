@@ -16,6 +16,7 @@ mod log;
 mod pam;
 mod paths;
 mod perform;
+mod pressure;
 mod privileges;
 mod processes;
 mod programs;

@@ -390,6 +390,12 @@ impl Plan {
         Some(plan)
     }
 
+    /// Keep the unit's PSI trigger writable under ProtectControlGroups.
+    pub fn allow_pressure(&mut self, path: &str) {
+        self.add(path, What::ReadWrite);
+        self.settle();
+    }
+
     fn add(&mut self, path: &str, what: What) -> &mut Entry {
         self.entries.push(Entry::new(path, what));
         self.entries.last_mut().expect("it was just added")

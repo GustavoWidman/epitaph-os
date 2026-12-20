@@ -9,7 +9,7 @@ use dbus::Value::{Array, Bool, Bytes, String as Str, Struct, Variant, I32, U32, 
 use super::dispatch::{invalid, Failure};
 use super::{Caller, Error, ProcessId};
 use crate::config::resources::{
-    valid_oom_rule, Controller, DeviceAccess, DeviceRule, DeviceTarget, Resources,
+    valid_oom_rule, Controller, DeviceAccess, DeviceRule, DeviceTarget, PressureWatch, Resources,
 };
 use crate::config::{own_section, Source, Unit};
 use crate::load::{Files, PERSISTENT_CONTROL, RUNTIME_CONTROL, TRANSIENT};
@@ -598,6 +598,17 @@ fn command(directive: &str, entry: &Value, extended: bool) -> Result<String, Fai
 // switches are accepted by systemd without writing a setting.
 fn resource(key: &str, value: &Value) -> Result<Option<String>, Failure> {
     let line = match key {
+        "MemoryPressureWatch" | "CPUPressureWatch" | "IOPressureWatch" => {
+            let watch = PressureWatch::parse(string(value)?).ok_or_else(invalid)?;
+            format!("{key}={}", watch.as_str())
+        }
+        "MemoryPressureThresholdUSec" | "CPUPressureThresholdUSec" | "IOPressureThresholdUSec" => {
+            let U64(threshold) = value else {
+                return Err(invalid());
+            };
+            let resource = key.trim_end_matches("USec");
+            format!("{resource}Sec={}", precise_span(*threshold))
+        }
         "Delegate" | "MemoryAccounting" | "TasksAccounting" | "IOAccounting" | "IPAccounting" => {
             format!("{key}={}", yes_no(value)?)
         }

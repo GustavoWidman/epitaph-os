@@ -175,11 +175,12 @@ Two settings keep systemd from waiting for two more seconds. `SYSTEMD_DEFAULT_MO
 
 [architecture.md](architecture.md#the-service-manager) describes how it works. A setting it knows and does not apply is named once for each unit in the log, when the unit first starts, and by `systemctl status` in the line `Not applied`. The sandbox that nixpkgs gives nginx and the rest applies whole. In the unit files of this configuration these are left:
 
-- resources: `MemoryPressureWatch`, `CPUPressureWatch`, `IOPressureWatch`
 - logins and terminals: `UtmpIdentifier`, `TTYVTDisallocate`
 - sockets and messages: `MaxConnectionsPerSource`, `PassSecurity`, `Timestamping`, `DeferTrigger`, `CoredumpReceive`, `LogExtraFields`
 
 A unit of another configuration may also name `RestrictFileSystems` and `PrivateBPF`, which need BPF too, `SystemCallLog` and `NUMAPolicy`. One that asks for a disk image as its root or part of it, for encrypted credentials, `PrivateUsers=managed`, `LogNamespace`, or a label of SELinux, AppArmor or Smack does not load.
+
+Services can use [systemd's pressure protocol](https://systemd.io/PRESSURE/) with `MemoryPressureWatch=`, `CPUPressureWatch=` and `IOPressureWatch=`. The corresponding `MemoryPressureThresholdSec=`, `CPUPressureThresholdSec=` and `IOPressureThresholdSec=` settings each default to 200 ms per two seconds. A service that needs to arm a trigger with the cgroup tree protected can use `ProtectControlGroups=yes`. With `private` or `strict`, the unit is the root of a cgroup namespace and the kernel's `nsdelegate` restriction prevents trigger writes there.
 
 A socket unit can label three separate objects. `XAttrEntryPoint=` sets attributes on the Unix socket's filesystem node, `XAttrListen=` on the listening descriptor and `XAttrAccept=` on each accepted connection. The connection starts with no user attributes of its own.
 

@@ -142,6 +142,64 @@ pub fn valid_oom_rule(name: &str) -> bool {
         })
 }
 
+/// Which pressure notifications a service should request from its cgroup.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PressureWatch {
+    #[default]
+    Auto,
+    On,
+    Off,
+    Skip,
+}
+
+impl PressureWatch {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "" | "auto" => Some(Self::Auto),
+            "skip" => Some(Self::Skip),
+            _ => value::boolean(value).map(|on| if on { Self::On } else { Self::Off }),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "yes",
+            Self::Off => "no",
+            Self::Skip => "skip",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pressure {
+    pub watch: PressureWatch,
+    pub threshold: Usec,
+}
+
+impl Default for Pressure {
+    fn default() -> Self {
+        Self {
+            watch: PressureWatch::Auto,
+            threshold: 200 * MSEC,
+        }
+    }
+}
+
+impl Pressure {
+    fn set(&mut self, key: &str, value: &str) -> Result<(), String> {
+        if key.ends_with("Watch") {
+            self.watch = PressureWatch::parse(value).ok_or("not a boolean, auto or skip")?;
+        } else {
+            self.threshold = match value {
+                "" | "infinity" => Self::default().threshold,
+                _ => span(value)?,
+            };
+        }
+        Ok(())
+    }
+}
+
 /// The limits of a unit's cgroup. [`INFINITY`] is none.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Resources {
@@ -158,6 +216,12 @@ pub struct Resources {
     /// Where its processes end.
     pub memory_max: u64,
     pub memory_accounting: bool,
+    pub memory_pressure: Pressure,
+    pub cpu_pressure: Pressure,
+    pub io_pressure: Pressure,
+    // Some controllers are unavailable, but their settings still decide
+    // whether systemd enables an automatic pressure watch.
+    pressure_inputs: std::collections::BTreeSet<String>,
     /// How many processes and threads it may have, if the unit says.
     pub tasks_max: Option<u64>,
     pub tasks_accounting: bool,
@@ -181,6 +245,10 @@ impl Default for Resources {
             memory_high: INFINITY,
             memory_max: INFINITY,
             memory_accounting: true,
+            memory_pressure: Pressure::default(),
+            cpu_pressure: Pressure::default(),
+            io_pressure: Pressure::default(),
+            pressure_inputs: Default::default(),
             tasks_max: None,
             tasks_accounting: true,
             delegate: None,
@@ -198,8 +266,6 @@ pub const NOT_APPLIED: &[&str] = &[
     "AllowedMemoryNodes",
     "BPFProgram",
     "BindNetworkInterface",
-    "CPUPressureThresholdSec",
-    "CPUPressureWatch",
     "CPUSetPartition",
     "CoredumpReceive",
     "DefaultMemoryLow",
@@ -209,8 +275,6 @@ pub const NOT_APPLIED: &[&str] = &[
     "IOAccounting",
     "IODeviceLatencyTargetSec",
     "IODeviceWeight",
-    "IOPressureThresholdSec",
-    "IOPressureWatch",
     "IOReadBandwidthMax",
     "IOReadIOPSMax",
     "IOWeight",
@@ -221,8 +285,6 @@ pub const NOT_APPLIED: &[&str] = &[
     "IPIngressFilterPath",
     "MemoryLow",
     "MemoryMin",
-    "MemoryPressureThresholdSec",
-    "MemoryPressureWatch",
     "NFTSet",
     "RestrictNetworkInterfaces",
     "SocketBindAllow",
@@ -247,10 +309,15 @@ impl Resources {
     ) -> Result<Outcome, String> {
         let host = scope.host();
         if NOT_APPLIED.binary_search(&key).is_ok() {
-            // user@.service sets each pressure watch to skip, which
-            // asks us to leave the pressure environment variables unset.
-            let skip = key.ends_with("PressureWatch") && value == "skip";
-            return Ok(match skip || super::asks_nothing(value) {
+            if matches!(key, "StartupCPUWeight" | "StartupIOWeight") || key.starts_with("IO") {
+                if value.is_empty() || key == "IOAccounting" && value::boolean(value) == Some(false)
+                {
+                    self.pressure_inputs.remove(key);
+                } else {
+                    self.pressure_inputs.insert(key.into());
+                }
+            }
+            return Ok(match super::asks_nothing(value) {
                 true => Outcome::Applied,
                 false => Outcome::NotApplied,
             });
@@ -262,6 +329,11 @@ impl Resources {
             None => Err("not an amount of memory".to_string()),
         };
         match key {
+            "MemoryPressureWatch" | "MemoryPressureThresholdSec" => {
+                self.memory_pressure.set(key, value)?
+            }
+            "CPUPressureWatch" | "CPUPressureThresholdSec" => self.cpu_pressure.set(key, value)?,
+            "IOPressureWatch" | "IOPressureThresholdSec" => self.io_pressure.set(key, value)?,
             "DevicePolicy" => {
                 self.devices.policy = match value {
                     "auto" => DevicePolicy::Auto,
@@ -310,9 +382,13 @@ impl Resources {
                 }
             }
             "CPUWeight" => {
+                if value == "idle" {
+                    self.pressure_inputs.insert(key.into());
+                    return Ok(Outcome::NotApplied);
+                }
+                self.pressure_inputs.remove(key);
                 self.cpu_weight = match value {
                     "" => None,
-                    "idle" => return Ok(Outcome::NotApplied),
                     _ => {
                         let weight = value.parse().ok();
                         let valid = weight.filter(|weight| (1..=10_000).contains(weight));
@@ -543,10 +619,30 @@ impl Resources {
     /// Fills in what the unit leaves to the manager: 15% of the tasks the
     /// machine can have, so one unit cannot take them all.
     pub(super) fn settle(&mut self, kind: Kind, host: &Host) {
+        if self.memory_pressure.watch == PressureWatch::On {
+            self.memory_accounting = true;
+        }
         if kind != Kind::Slice && host.tasks > 0 {
             let most = host.tasks * 15 / 100;
             self.tasks_max.get_or_insert(most.max(1));
         }
+    }
+
+    /// The PSI files and whether auto mode requests each of them.
+    pub fn pressure_watches(&self) -> [(&'static str, Pressure, bool); 3] {
+        let cpu = self.cpu_weight.is_some()
+            || self.cpu_quota != INFINITY
+            || self.pressure_inputs.contains("CPUWeight")
+            || self.pressure_inputs.contains("StartupCPUWeight");
+        let io = self
+            .pressure_inputs
+            .iter()
+            .any(|key| key.starts_with("IO") || key == "StartupIOWeight");
+        [
+            ("memory", self.memory_pressure, self.memory_accounting),
+            ("cpu", self.cpu_pressure, cpu),
+            ("io", self.io_pressure, io),
+        ]
     }
 
     pub fn oom_policy(&self) -> OomPolicy {

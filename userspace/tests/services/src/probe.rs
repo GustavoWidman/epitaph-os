@@ -11,6 +11,8 @@
 //!   execution domain, `clock` sets the clock to what it is, `module` loads
 //!   none, `log` reads the kernel's log, `hostname` sets the host's name to
 //!   `probe`, and `setuid:<path>` gives a file that bit.
+//! - `pressure` programs the CPU trigger and waits for contention.
+//!   `io-pressure` and `memory-pressure` try programming the other two.
 //! - `leave` makes an object of every kind of IPC and leaves it there.
 //!
 //! These print a value: `scheduler` the policy and priority, `reset` whether
@@ -145,7 +147,49 @@ fn values(what: &str) -> Option<String> {
     Some(value)
 }
 
+/// The service is pinned to one CPU. Two busy threads on it cause stalls.
+fn pressure(resource: &str) -> io::Result<i64> {
+    use cases::supervise::{poll, POLLPRI};
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(std::env::var(format!("{resource}_PRESSURE_WATCH")).unwrap())?;
+    let trigger = std::env::var(format!("{resource}_PRESSURE_WRITE")).unwrap();
+    if resource != "CPU" {
+        assert_eq!(trigger, "c29tZSAyMDAwMDAgMjAwMDAwMAA=");
+        file.write_all(b"some 200000 2000000\0")?;
+        return Ok(0);
+    }
+    assert_eq!(trigger, "c29tZSAxMDAwIDIwMDAwMDAA");
+    file.write_all(b"some 1000 2000000\0")?;
+    let done = AtomicBool::new(false);
+    let events = std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    std::hint::spin_loop();
+                }
+            });
+        }
+        let events = poll(file.as_raw_fd(), POLLPRI, Duration::from_secs(5));
+        done.store(true, Ordering::Relaxed);
+        events
+    });
+    assert_eq!(events, POLLPRI);
+    Ok(0)
+}
+
 fn attempt(what: &str) -> io::Result<i64> {
+    match what {
+        "pressure" => return pressure("CPU"),
+        "io-pressure" => return pressure("IO"),
+        "memory-pressure" => return pressure("MEMORY"),
+        _ => {}
+    }
     const READ_WRITE: c_int = 3;
     const READ_EXEC: c_int = 5;
     const READ_WRITE_EXEC: c_int = 7;
