@@ -25,6 +25,7 @@ impl Init {
             }
             Action::JobRemoved { unit, .. } => {
                 // A skipped or cancelled boot job must also retire the plan.
+                self.homes.remove(self.manager.name_of(unit).as_str());
                 if self.sysctl.is_some()
                     && self.manager.name_of(unit).as_str() == activation::SYSCTL
                 {
@@ -85,7 +86,7 @@ impl Init {
             Action::Spawn(spawn) => {
                 #[cfg(feature = "activation-test")]
                 super::activation_watch::before_spawn();
-                if let Some(done) = self.boot_sysctl(&spawn) {
+                if let Some(done) = self.boot_home(&spawn).or_else(|| self.boot_sysctl(&spawn)) {
                     return Some(done);
                 }
                 let (unit, role) = (spawn.unit, spawn.role);

@@ -71,8 +71,8 @@ pub(crate) fn build_kernel(
     )
 }
 
-/// The command that builds the service manager and `agenix-decrypt`, its
-/// helper, and the file of the manager; [`helpers`] names the others. Its
+/// The command that builds the service manager and its activation
+/// helpers, and the file of the manager; [`helpers`] names the others. Its
 /// lockfile names the version of workspace crates, which releases raise, so it
 /// builds without `--locked`. A feature of the manager is `init/<feature>`.
 pub(crate) fn service_manager(target: Target) -> (Command, PathBuf) {
@@ -82,7 +82,14 @@ pub(crate) fn service_manager(target: Target) -> (Command, PathBuf) {
         .current_dir(&dir)
         .args(["build", "--release", "--target", target.linux_target()])
         .args(["-p", "init", "-p", "activation"])
-        .args(["--bin", "init", "--bin", "agenix-decrypt"]);
+        .args([
+            "--bin",
+            "init",
+            "--bin",
+            "agenix-decrypt",
+            "--bin",
+            "home-activate",
+        ]);
     let file = dir
         .join("target")
         .join(target.linux_target())
@@ -93,8 +100,10 @@ pub(crate) fn service_manager(target: Target) -> (Command, PathBuf) {
 
 /// The programs that go beside the manager `init` in `/usr/lib/epitaph`.
 pub(crate) fn helpers(init: &Path) -> Vec<(String, PathBuf)> {
-    let name = "agenix-decrypt";
-    vec![(name.into(), init.with_file_name(name))]
+    ["agenix-decrypt", "home-activate"]
+        .into_iter()
+        .map(|name| (name.into(), init.with_file_name(name)))
+        .collect()
 }
 
 pub(crate) fn build_service_manager(target: Target) -> Result<PathBuf, String> {
