@@ -146,7 +146,15 @@ def item(line, fixed, uids, gids):
     return {key: value for key, value in rule.items() if value is not None and value is not False}
 
 
-def compile_rules(root, vendor, runtime, architecture, uids, gids):
+def check_mount(path, late_mounts, *, glob=False):
+    # A glob can only be checked up to the first pattern character.
+    prefix = re.split(r"[*?\[]", path, maxsplit=1)[0] if glob else path
+    for mount in late_mounts:
+        if Path(prefix).is_relative_to(mount):
+            raise ValueError(f"target {path} would be hidden by later mount {mount}")
+
+
+def compile_rules(root, vendor, runtime, architecture, uids, gids, late_mounts):
     files = {}
     # Nixpkgs adds PREFIX/lib after /usr/lib. It normally moves the
     # defaults into example/ and selects them through /etc/tmpfiles.d.
@@ -175,13 +183,15 @@ def compile_rules(root, vendor, runtime, architecture, uids, gids):
                 continue
             try:
                 rule = item(line, fixed, uids, gids)
+                if rule is None:
+                    continue
+                kind = rule["kind"]
+                maker = kind in ("File", "Directory", "EmptiedDirectory", "Pipe", "Link", "Copy") or "Device" in kind
+                check_mount(rule["path"], late_mounts, glob=not maker)
             except ValueError as error:
                 raise ValueError(f"{name}:{number}: {error}. To defer this file, add "
                                  f"{name} to boot.epitaph.compiled.runtimeTmpfiles") from error
-            if rule is None:
-                continue
-            kind = rule["kind"]
-            if kind in ("File", "Directory", "EmptiedDirectory", "Pipe", "Link", "Copy") or "Device" in kind:
+            if maker:
                 makers.setdefault(rule["path"], rule)
             else:
                 rest.append(rule)

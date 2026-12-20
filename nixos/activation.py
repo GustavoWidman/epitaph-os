@@ -10,7 +10,7 @@ import struct
 import subprocess
 import sys
 
-from tmpfiles import compile_rules
+from tmpfiles import check_mount, compile_rules
 
 spec = json.loads(Path(sys.argv[1]).read_text())
 uids = {u["name"]: u["uid"] for u in spec["users"]}
@@ -190,14 +190,19 @@ shadow = accounts()
 etc()
 if spec["wrappers"]:
     wrappers(spec["wrappers"])
-seen = {"/etc/shadow"}
+# Include the wrapper tmpfs in the early set before checking targets.
+early_mounts = {m["mountPoint"] for m in mounts} | {"/", "/nix/store"}
+late_mounts = sorted(set(spec["mountPoints"]) - early_mounts)
+check_mount(shadow["path"], late_mounts)
+seen = {shadow["path"]}
 for entry in persistent + volatile:
+    check_mount(entry["path"], late_mounts)
     if entry["op"] != "dir":
         if entry["path"] in seen:
             raise ValueError(f'duplicate activation target {entry["path"]}')
         seen.add(entry["path"])
 tmpfiles = compile_rules(Path(spec["etc"]).parent, Path(spec["vendorTmpfiles"]),
-                         spec["runtimeTmpfiles"], spec["architecture"], uids, gids)
+                         spec["runtimeTmpfiles"], spec["architecture"], uids, gids, late_mounts)
 plan = dict(version=1, tmpfiles=tmpfiles, persistent=persistent, volatile=volatile, mounts=mounts,
             store=spec["store"], parameters=parameters, shadow=shadow, secrets=secrets,
             systemLinks=["/run/current-system", "/run/booted-system"])

@@ -31,9 +31,16 @@ let
     });
 
   security = config.security;
-  # Create the scratch tree on its final filesystem. The fstab generator
-  # still supplies tmp.mount and the manager discovers it already mounted.
-  tmp = config.fileSystems."/tmp" or null;
+  # boot.tmp.useTmpfs supplies tmp.mount directly. As with an fstab
+  # mount, create the scratch tree on its final filesystem.
+  tmpUnit = lib.findFirst (m: m.enable && m.where == "/tmp") null config.systemd.mounts;
+  tmp = if tmpUnit == null then config.fileSystems."/tmp" or null else {
+    device = tmpUnit.what;
+    mountPoint = tmpUnit.where;
+    fsType = tmpUnit.mountConfig.Type or "";
+    options = lib.splitString "," (tmpUnit.mountConfig.Options or "");
+    depends = [ ];
+  };
   early = lib.attrValues config.boot.specialFileSystems ++ lib.optional
     (tmp != null && tmp.fsType == "tmpfs" && !(builtins.elem "noauto" tmp.options)
       && !(config.boot.specialFileSystems ? "/tmp")) tmp;
@@ -55,6 +62,8 @@ let
     modprobe = if scripts ? modprobe then "${pkgs.kmod}/bin/modprobe" else null;
     firmware = if scripts ? udevd then "${config.hardware.firmware}/lib/firmware" else null;
     store = config.boot.nixStoreMountOpts;
+    mountPoints = map (fs: fs.mountPoint) (lib.attrValues config.fileSystems)
+      ++ map (m: m.where) config.systemd.mounts;
     mounts = map (fs: {
       inherit (fs) device mountPoint fsType options;
     }) mounts.result;
