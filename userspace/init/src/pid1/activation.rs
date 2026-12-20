@@ -237,6 +237,11 @@ fn apply(
             fs::write(path, value)?;
         }
     }
+    // The account step below reads password files among these secrets.
+    if let Some(agenix) = &plan.agenix {
+        let workers = std::thread::available_parallelism().map_or(1, usize::from);
+        agenix.install(Path::new("/"), workers, mount_secrets, problems);
+    }
     let capabilities = |path: &Path, caps: &[u8]| {
         sys::set_xattr(path.to_str().unwrap(), "security.capability", caps)
     };
@@ -251,6 +256,22 @@ fn apply(
         &store.data,
     )?;
     Ok((plan.tmpfiles, plan.sysctl))
+}
+
+/// Like agenix, keep a filesystem of the same type already in place.
+fn mount_secrets(fs: &activation::Mount) -> io::Result<()> {
+    let path = &fs.mount_point;
+    let mounted = fs::read_to_string("/proc/self/mounts")?
+        .lines()
+        .any(|line| {
+            let mut fields = line.split_whitespace().skip(1);
+            fields.next() == Some(path) && fields.next() == Some(&fs.fs_type)
+        });
+    if mounted {
+        return Ok(());
+    }
+    let options = options(&fs.options)?;
+    sys::mount(&fs.device, path, &fs.fs_type, options.flags, &options.data)
 }
 
 fn options(list: &[String]) -> io::Result<mount::Options> {
