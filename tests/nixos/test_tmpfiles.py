@@ -18,8 +18,22 @@ class Tmpfiles(unittest.TestCase):
             directory.mkdir(parents=True)
         (self.root / "etc/os-release").write_text('ID=nixos\nVERSION_ID="27.05"\n')
 
-    def compile(self, runtime=()):
-        return compile_rules(self.root, self.vendor, runtime, "arm64", {"alice": 70}, {"staff": 80})
+    def compile(self, runtime=(), mounts=()):
+        return compile_rules(self.root, self.vendor, runtime, "arm64", {"alice": 70}, {"staff": 80}, mounts)
+
+    def test_later_mount(self):
+        for line in ("d /srv", "f /srv/data", "z /srv/*", "r /srv/id-?", "Z /srv/[ab]/*", "d %S/private"):
+            with self.subTest(line=line):
+                (self.vendor / "data.conf").write_text("# state\n" + line)
+                mount = "/var/lib" if "%S" in line else "/srv"
+                with self.assertRaisesRegex(ValueError, rf"data.conf:2: .*mount {mount}\..*runtimeTmpfiles"):
+                    self.compile(mounts=[mount])
+                self.assertEqual(self.compile(["data.conf"], [mount]), {"items": [], "residual": True})
+
+    def test_mount_boundaries(self):
+        (self.vendor / "data.conf").write_text("d /srv-backup\nz /srv/*/files\nd /srv\n")
+        rules = self.compile(mounts=["/srv/data", "/sr"])["items"]
+        self.assertEqual([r["path"] for r in rules], ["/srv", "/srv-backup", "/srv/*/files"])
 
     def test_precedence(self):
         for i, directory in enumerate(self.dirs):
