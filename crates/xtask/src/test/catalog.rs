@@ -462,7 +462,9 @@ impl Image {
             // fails with EEXIST and must roll back the whole batch.
             Self::NixosFallback => vec![
                 ("test-firewall-conflict.nft", "create table inet conflict\ncreate table inet conflict\n".into()),
-                ("test-run", "firewall_fallback /bin/sh /tests/firewall.sh fallback\n".into()),
+                ("test-users-invalid.json", r#"{"users":false}"#.into()),
+                ("test-users-fallback.sh", include_str!("../../../../tests/nixos/users-fallback.sh").into()),
+                ("test-run", "firewall_fallback /bin/sh /tests/firewall.sh fallback\nusers_fallback /bin/sh /etc/test-users-fallback.sh\n".into()),
             ],
             Self::Bench | Self::Net | Self::E1000e | Self::Igb | Self::UsbNet => {
                 let mut scripts: Vec<&str> = expected
@@ -598,7 +600,10 @@ impl Image {
         match self {
             Self::NixosMixed => vec!["nixos::native_accounts".into()],
             Self::NixosMixedBash => vec!["nixos::mixed_activation".into()],
-            Self::NixosFallback => vec!["nixos::firewall_fallback".into()],
+            Self::NixosFallback => vec![
+                "nixos::firewall_fallback".into(),
+                "nixos::users_fallback".into(),
+            ],
             Self::UsbNet => vec!["usbnet::traffic".into(), "usbnet::unplug".into()],
             Self::Pressure => [PRESSURE_TEST, LOOP_TEST, OUT_OF_MEMORY_TEST]
                 .iter()
