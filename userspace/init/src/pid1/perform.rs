@@ -23,8 +23,16 @@ impl Init {
             Action::JobNew { id, .. } => {
                 self.broadcast(&action, anchor.filter(|a| a.0 == id).map(|a| a.1))
             }
-            Action::JobRemoved { .. }
-            | Action::UnitNew(_)
+            Action::JobRemoved { unit, .. } => {
+                // A skipped or cancelled boot job must also retire the plan.
+                if self.sysctl.is_some()
+                    && self.manager.name_of(unit).as_str() == activation::SYSCTL
+                {
+                    self.sysctl = None;
+                }
+                self.broadcast(&action, None);
+            }
+            Action::UnitNew(_)
             | Action::UnitRemoved(_)
             | Action::UnitChanged(_)
             | Action::Reloading(_) => self.broadcast(&action, None),
@@ -77,6 +85,9 @@ impl Init {
             Action::Spawn(spawn) => {
                 #[cfg(feature = "activation-test")]
                 super::activation_watch::before_spawn();
+                if let Some(done) = self.boot_sysctl(&spawn) {
+                    return Some(done);
+                }
                 let (unit, role) = (spawn.unit, spawn.role);
                 let pid = self.spawn(&spawn).map_err(|error| error.to_string());
                 return Some(Event::Spawned { unit, role, pid });
