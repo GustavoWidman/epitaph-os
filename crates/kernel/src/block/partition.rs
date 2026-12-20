@@ -33,6 +33,13 @@ pub fn uuid(bytes: [u8; 16]) -> String {
 }
 
 impl Partition {
+    pub(crate) fn dos_uuid(signature: u32, number: u32) -> String {
+        if signature == 0 {
+            return String::new();
+        }
+        format!("{signature:08x}-{number:02x}")
+    }
+
     /// A GPT entry has its first three fields low byte first.
     pub(crate) fn gpt_uuid(mut guid: [u8; 16]) -> String {
         guid[..4].reverse();
@@ -223,7 +230,7 @@ fn primary(whole: &BlockDevice, numbers: &Numbers, sectors: u64) -> Vec<Arc<Bloc
                 return None;
             }
             let number = index as u32 + 1;
-            let uuid = format!("{signature:08x}-{number:02x}");
+            let uuid = Partition::dos_uuid(signature, number);
             Some(partition(
                 whole,
                 numbers,

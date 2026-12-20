@@ -1,6 +1,6 @@
 //! The disk root when the archive has no init program.
 
-use alloc::{format, string::String, sync::Arc};
+use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
 use vfs::{MountFlags, Vfs};
 
 use super::ext4;
@@ -9,12 +9,11 @@ use crate::{
     cmdline, dev, fail, log,
 };
 
-/// An ext4 volume name and UUID live in the first 136 bytes of the
-/// superblock. Leave validation and journal recovery to the actual mount.
+/// Keep the original label bytes, including non-UTF-8 names.
 #[derive(Default)]
 pub(crate) struct Volume {
-    label: String,
-    uuid: String,
+    pub(super) label: Vec<u8>,
+    pub(super) uuid: String,
 }
 
 impl Volume {
@@ -23,13 +22,22 @@ impl Volume {
             return Self::default();
         }
         let name = bytes[0x78..].split(|&b| b == 0).next().unwrap_or_default();
+        Self::new(name.to_vec(), bytes[0x68..0x78].try_into().unwrap())
+    }
+
+    fn new(label: Vec<u8>, uuid: [u8; 16]) -> Self {
         Self {
-            label: String::from_utf8_lossy(name).into_owned(),
-            uuid: block::uuid(bytes[0x68..0x78].try_into().unwrap()),
+            label,
+            uuid: if uuid == [0; 16] {
+                String::new()
+            } else {
+                block::uuid(uuid)
+            },
         }
     }
 
-    fn read(device: &BlockDevice) -> Self {
+    /// Only ext filesystems are candidates for the disk root.
+    fn ext(device: &BlockDevice) -> Self {
         let mut bytes = [0; 136];
         if device.bytes() < 1024 + bytes.len() as u64
             || device.cache.read(device, 1024, &mut bytes).is_err()
@@ -38,12 +46,43 @@ impl Volume {
         }
         Self::parse(&bytes)
     }
+
+    pub(super) fn read(device: &BlockDevice) -> Self {
+        let bytes = device.bytes();
+        if bytes < swap::PAGE as u64 {
+            return Self::default();
+        }
+        let mut page = vec![0; swap::PAGE];
+        if device.cache.read(device, 0, &mut page).is_err() {
+            return Self::default();
+        }
+        if let Ok(area) = swap::Header::parse(&page, bytes / swap::PAGE as u64, false) {
+            return Self::new(area.label, area.uuid);
+        }
+        let boot = page[..512].try_into().unwrap();
+        if let Ok((serial, label)) = fat::identity(boot, bytes, device.disk.logical(), |at, buf| {
+            device
+                .cache
+                .read(device, at, buf)
+                .map_err(|_| fat::Error::Io)
+        }) {
+            return Self {
+                label: label.to_vec(),
+                uuid: if serial == 0 {
+                    String::new()
+                } else {
+                    format!("{:04X}-{:04X}", serial >> 16, serial & 0xffff)
+                },
+            };
+        }
+        Self::parse(page[1024..1024 + 136].try_into().unwrap())
+    }
 }
 
 pub(crate) fn matches(root: &str, name: &str, partition: &str, volume: &Volume) -> bool {
     match root.split_once('=') {
         Some((_, "")) => false,
-        Some(("LABEL", label)) => volume.label == label,
+        Some(("LABEL", label)) => volume.label == label.as_bytes(),
         Some(("UUID", uuid)) => volume.uuid.eq_ignore_ascii_case(uuid),
         Some(("PARTUUID", uuid)) => partition.eq_ignore_ascii_case(uuid),
         _ => root.strip_prefix("/dev/") == Some(name),
@@ -60,7 +99,7 @@ fn find(root: &str) -> Arc<BlockDevice> {
     let devices = block::devices();
     for device in &devices {
         let volume = if root.starts_with("LABEL=") || root.starts_with("UUID=") {
-            Volume::read(device)
+            Volume::ext(device)
         } else {
             Volume::default()
         };
@@ -69,12 +108,12 @@ fn find(root: &str) -> Arc<BlockDevice> {
         }
     }
     for device in devices {
-        let volume = Volume::read(&device);
+        let volume = Volume::ext(&device);
         log!(
             Emergency,
             "/dev/{} LABEL={:?} UUID={} PARTUUID={}",
             device.name,
-            volume.label,
+            String::from_utf8_lossy(&volume.label),
             volume.uuid,
             partuuid(&device)
         );
