@@ -1,6 +1,8 @@
 //! Finding a unit's files: the search path and its precedence, drop-ins,
 //! templates, aliases, masks and the `.wants` and `.requires` directories.
 
+pub mod snapshot;
+
 use std::cell::OnceCell;
 use std::collections::HashMap;
 
@@ -30,6 +32,9 @@ pub const SEARCH_PATH: [&str; 11] = [
 
 /// The filesystem as the loader needs it.
 pub trait Files {
+    /// Drop any data that belongs to the previous search index.
+    fn rescan(&mut self) {}
+
     /// The text of a file, following links. `None` if there is none.
     fn read(&self, path: &str) -> Option<String>;
     /// The names in a directory, or none if it does not exist.
@@ -100,6 +105,7 @@ impl<F: Files> Loader<F> {
 
     /// Forgets what the directories held, as `daemon-reload` asks.
     pub fn rescan(&mut self) {
+        self.files.rescan();
         self.index = OnceCell::new();
     }
 
