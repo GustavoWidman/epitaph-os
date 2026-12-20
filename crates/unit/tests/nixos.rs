@@ -3,12 +3,15 @@
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-use unit::config::{Load, NoticeKind};
+use unit::config::{JobMode, Load, NoticeKind};
+use unit::defaults::Barriers;
 use unit::load::snapshot::{Snapshot, Tree};
 use unit::load::{Files, Loader};
+use unit::manager::{Action, Clock, Event, Manager, Request};
 use unit::name::Name;
 
 struct Disk;
@@ -68,6 +71,85 @@ fn every_unit_loads_and_nothing_in_it_is_unknown() {
     not_applied.dedup();
     println!("not applied: {}", not_applied.join(" "));
     assert!(problems.is_empty(), "{problems:#?}");
+}
+
+#[test]
+fn narrow_order_is_implied_by_systemd_and_keeps_the_boot_jobs() {
+    let Ok(directory) = std::env::var("NIXOS_UNITS") else {
+        eprintln!("skipped: NIXOS_UNITS names no directory");
+        return;
+    };
+    let manager = |barriers| {
+        let loader = Loader::new(Disk, common::host(), vec![directory.clone()]);
+        let mut manager = Manager::new(loader, Clock::default(), 0);
+        manager.set_barriers(barriers);
+        manager
+    };
+    let jobs = |mut manager: Manager<Disk>| {
+        let request = Event::Request {
+            client: None,
+            request: Request::Start,
+            units: vec![Name::new("multi-user.target")],
+            mode: JobMode::Replace,
+        };
+        manager
+            .handle(Clock::default(), request)
+            .into_iter()
+            .filter_map(|action| match action {
+                Action::JobNew { unit, .. } => Some(manager.name_of(unit).clone()),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>()
+    };
+    let full = jobs(manager(Barriers::Systemd));
+    for name in [
+        "sysinit.target",
+        "basic.target",
+        "multi-user.target",
+        "nginx.service",
+    ] {
+        assert!(full.contains(&Name::new(name)), "{name}");
+    }
+    assert_eq!(jobs(manager(Barriers::Narrow)), full);
+
+    // Include inverse Before= edges and the ordering the manager adds for
+    // targets, even for units outside the boot transaction.
+    let order = |mut manager: Manager<Disk>| {
+        for name in manager.loader().known() {
+            let instance = if name.is_template() {
+                name.with_instance("x").unwrap()
+            } else {
+                name
+            };
+            manager.look_up(&instance);
+        }
+        let mut edges = BTreeSet::new();
+        for unit in manager.list() {
+            let id = manager.find(&unit.name).unwrap();
+            for (key, value) in manager.properties(id) {
+                if key == "After" {
+                    for other in value.split_whitespace() {
+                        edges.insert((unit.name.clone(), Name::new(other)));
+                    }
+                }
+            }
+        }
+        edges
+    };
+    let full = order(manager(Barriers::Systemd));
+    let narrow = order(manager(Barriers::Narrow));
+    let sysinit = Name::new("sysinit.target");
+    assert!(narrow.contains(&(
+        Name::new("nginx.service"),
+        Name::new("systemd-sysctl.service")
+    )));
+    assert!(!narrow.contains(&(Name::new("nginx.service"), sysinit.clone())));
+    // Every added edge replaces a two-edge path. Any cycle containing
+    // one would therefore already exist under systemd ordering.
+    for (unit, other) in narrow.difference(&full) {
+        assert!(full.contains(&(unit.clone(), sysinit.clone())), "{unit}");
+        assert!(full.contains(&(sysinit.clone(), other.clone())), "{other}");
+    }
 }
 
 fn build(directory: &str) -> Result<Tree, String> {
