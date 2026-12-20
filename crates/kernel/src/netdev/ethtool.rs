@@ -63,6 +63,10 @@ pub fn features(link: &Link) -> u32 {
         .enumerate()
         .fold(0, |bits, (i, &set)| bits | (u32::from(set) << i))
 }
+pub fn autoneg(link: &Link) -> u8 {
+    u8::from(!matches!(link.interface.what(), super::What::Tun(_)))
+}
+
 pub fn pace(link: &Link) -> (u32, u8) {
     link.interface
         .device()
@@ -107,13 +111,13 @@ pub fn ioctl(link: &Link, at: u64) -> Result<u64, Errno> {
             let len = if cmd == GSET {
                 settings[12..14].copy_from_slice(&(speed as u16).to_ne_bytes());
                 settings[14] = duplex;
-                settings[18] = 1;
+                settings[18] = autoneg(link);
                 settings[28..30].copy_from_slice(&((speed >> 16) as u16).to_ne_bytes());
                 44
             } else {
                 settings[4..8].copy_from_slice(&speed.to_ne_bytes());
                 settings[8] = duplex;
-                settings[11] = 1;
+                settings[11] = autoneg(link);
                 // The first query asks for the number of words in each
                 // bitmap. A second supplies room for all three.
                 if uaccess::read::<u8>(at + 15)? == 1 {

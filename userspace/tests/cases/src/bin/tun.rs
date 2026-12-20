@@ -83,6 +83,43 @@ fn value(data: &[(u16, Vec<u8>)], kind: u16) -> Option<u32> {
     Some(u32::from_ne_bytes(whole))
 }
 
+/// A TUN reports a nominal speed until a network manager sets one.
+/// Tailscale clears it with SPEED_UNKNOWN.
+fn link_speed() {
+    const GET: u8 = 4;
+    const SET: u8 = 5;
+    const AUTONEG: u16 = 2;
+    const SPEED: u16 = 5;
+    const HEADER: u16 = 1 | 0x8000;
+    const DEV_NAME: u16 = 2;
+
+    let socket = open_of(16, 0);
+    Request::new(0x10, 0, 1, &[3, 1, 0, 0])
+        .attr(2, b"ethtool\0")
+        .send(&socket);
+    let family = receive(&socket)[0].attr(4, 1).unwrap();
+    let id = u16::from_ne_bytes(family.try_into().unwrap());
+    let header = nest(&[(DEV_NAME, b"tun0\0")]);
+    let speed = || {
+        Request::new(id, 0, 2, &[GET, 1, 0, 0])
+            .attr(HEADER, &header)
+            .send(&socket);
+        let reply = receive(&socket);
+        expect(reply[0].kind, id, "link modes");
+        let modes = reply[0].attrs(4);
+        expect(value(&modes, AUTONEG), Some(0), "no negotiation on TUN");
+        value(&modes, SPEED)
+    };
+    expect(speed(), Some(10_000), "initial TUN speed");
+    for rate in [2500, u32::MAX - 1, u32::MAX] {
+        let set = Request::new(id, NLM_F_ACK, 3, &[SET, 1, 0, 0])
+            .attr(HEADER, &header)
+            .attr(SPEED, &rate.to_ne_bytes());
+        expect(ask(&socket, set, id, 3), 0, "setting TUN speed");
+        expect(speed(), Some(rate), "configured TUN speed");
+    }
+}
+
 /// Devices come with the names asked for, tell what they are, and go.
 fn devices() {
     let machine = Machine::new();
@@ -125,6 +162,7 @@ fn devices() {
     let mut one = open();
     expect(one.join("", IFF_TUN), Ok(()), "a device");
     expect(&one.name[..], "tun0", "its name");
+    machine.on(link_speed);
     expect(one.join("other", IFF_TUN), Err(EEXIST), "a second one");
     let mut two = open();
     expect(two.join("wire%d", IFF_TAP | IFF_NO_PI), Ok(()), "a device");

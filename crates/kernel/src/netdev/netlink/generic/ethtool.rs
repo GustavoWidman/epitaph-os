@@ -1,4 +1,4 @@
-//! The read-only requests of the ethtool generic netlink family.
+//! Link settings, features and strings of the ethtool generic netlink family.
 use super::{
     Answer, Asker, AttributeWriter, Attributes, Errno, GenericBody, Header, Message, Result, Writer,
 };
@@ -6,7 +6,8 @@ use crate::{
     namespace::Net,
     netdev::{
         config::Link,
-        ethtool::{features, pace, COUNTERS, FEATURES, NAMES, STATS},
+        ethtool::{autoneg, features, pace, COUNTERS, FEATURES, NAMES, STATS},
+        What,
     },
 };
 
@@ -16,9 +17,17 @@ pub const VERSION: u8 = 1;
 const STRSET: u8 = 1;
 const LINKINFO: u8 = 2;
 const LINKMODES: u8 = 4;
+pub(super) const LINKMODES_SET: u8 = 5;
 const LINKSTATE: u8 = 6;
 const FEATURES_GET: u8 = 11;
-pub const COMMANDS: [u8; 5] = [STRSET, LINKINFO, LINKMODES, LINKSTATE, FEATURES_GET];
+pub const COMMANDS: [u8; 6] = [
+    STRSET,
+    LINKINFO,
+    LINKMODES,
+    LINKMODES_SET,
+    LINKSTATE,
+    FEATURES_GET,
+];
 const HEADER: u16 = 1;
 const INDEX: u16 = 1;
 const DEVICE: u16 = 2;
@@ -103,7 +112,7 @@ fn settings(out: &mut AttributeWriter, link: &Link, cmd: u8, compact: bool) {
         LINKINFO => out.u8(PORT, 0),
         LINKMODES => {
             let (speed, duplex) = pace(link);
-            out.u8(AUTONEG, 1);
+            out.u8(AUTONEG, autoneg(link));
             out.u32(SPEED, speed);
             out.u8(DUPLEX, duplex);
         }
@@ -122,6 +131,9 @@ pub(super) fn request(net: &Net, asker: &Asker, msg: &Message) -> Result<Answer>
     if !COMMANDS.contains(&body.command) {
         return Err(Errno::EOPNOTSUPP.into());
     }
+    if body.command == LINKMODES_SET && !asker.rights.over(net) {
+        return Err(Errno::EPERM.into());
+    }
     let attrs = Attributes::new(rest);
     let config = net.config();
     let header = attrs.nested(HEADER).ok_or(Errno::EINVAL)?;
@@ -135,6 +147,22 @@ pub(super) fn request(net: &Net, asker: &Asker, msg: &Message) -> Result<Answer>
     };
     if link.is_some_and(|l| name.is_some_and(|n| l.interface.name.as_bytes() != n)) {
         return Err(Errno::ENODEV.into());
+    }
+    if body.command == LINKMODES_SET {
+        let link = link.ok_or(Errno::EINVAL)?;
+        let What::Tun(tun) = link.interface.what() else {
+            return Err(Errno::EOPNOTSUPP.into());
+        };
+        if attrs
+            .iter()
+            .any(|(kind, _)| !matches!(kind, HEADER | SPEED))
+        {
+            return Err(Errno::EOPNOTSUPP.into());
+        }
+        if let Some(speed) = attrs.u32(SPEED)? {
+            tun.set_speed(speed);
+        }
+        return Ok(Answer::Done);
     }
     let reply = Header {
         kind: ID,

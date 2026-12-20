@@ -43,6 +43,7 @@ const OPERATION_FLAGS: u16 = 2;
 const ADMIN_ONLY: u32 = 0x1;
 const CAN_DO: u32 = 0x2;
 const CAN_DUMP: u32 = 0x4;
+const UNS_ADMIN_PERM: u32 = 0x10;
 
 const GROUP_NAME: u16 = 1;
 const GROUP_ID: u16 = 2;
@@ -104,7 +105,11 @@ fn family(writer: &mut Writer, header: Header, id: &u16) -> bool {
             for (index, &cmd) in commands.iter().enumerate() {
                 out.nested(index as u16 + 1, |out| {
                     out.u32(OPERATION_ID, cmd.into());
-                    out.u32(OPERATION_FLAGS, flags);
+                    let admin = *id == ethtool::ID && cmd == ethtool::LINKMODES_SET;
+                    out.u32(
+                        OPERATION_FLAGS,
+                        if admin { flags | UNS_ADMIN_PERM } else { flags },
+                    );
                 });
             }
         });

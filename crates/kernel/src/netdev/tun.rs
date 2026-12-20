@@ -100,6 +100,9 @@ pub struct Tun {
     header: AtomicUsize,
     /// What its program does with packets, [`offload`].
     offloads: AtomicU32,
+    /// The nominal link rate in Mbit/s, or SPEED_UNKNOWN. A tunnel need
+    /// not know the rate of the network that carries its packets.
+    speed: AtomicU32,
     /// Who may join it without `CAP_NET_ADMIN`.
     owner: AtomicU32,
     group: AtomicU32,
@@ -165,6 +168,10 @@ impl Queue {
 }
 
 impl Device for Tun {
+    fn speed_duplex(&self) -> Option<(u32, bool)> {
+        Some((self.speed.load(Ordering::Relaxed), true))
+    }
+
     fn queue_pairs(&self) -> usize {
         self.count_queues().0.max(1)
     }
@@ -220,6 +227,7 @@ fn port(tap: bool, features: u32) -> Arc<Port> {
         flags: AtomicU32::new(features),
         header: AtomicUsize::new(vnet::LEN),
         offloads: AtomicU32::new(0),
+        speed: AtomicU32::new(10_000),
         owner: AtomicU32::new(NOBODY),
         group: AtomicU32::new(NOBODY),
         room: AtomicUsize::new(queue_len(tap) as usize),
@@ -242,6 +250,10 @@ fn queue_len(tap: bool) -> u32 {
 }
 
 impl Tun {
+    pub fn set_speed(&self, speed: u32) {
+        self.speed.store(speed, Ordering::Relaxed);
+    }
+
     fn has(&self, flag: u32) -> bool {
         self.flags.load(Ordering::Relaxed) & flag != 0
     }
