@@ -508,6 +508,7 @@ dependencies = [
  "cred",
  "epitaph-boot",
  "ext4",
+ "fat",
  "filter",
  "gpt 0.203.0",
  "intel-net",

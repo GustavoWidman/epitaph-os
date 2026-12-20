@@ -1,0 +1,638 @@
+//! Each volume serializes directory edits and FAT updates under a sleeping
+//! mutex. File data goes through the block device's write-through page cache.
+//! An inode number follows its short directory slot across a rename.
+
+use crate::{
+    block::{BlockDevice, BlockFile},
+    process,
+    sync::{Mutex, SpinLock},
+    time,
+};
+use abi::{Errno, FallocFlags, Timespec};
+use alloc::{
+    collections::BTreeMap,
+    string::String,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
+use core::sync::atomic::{AtomicU64, Ordering};
+use fat::{CodePage, Entry, Error, File, Filesystem, ShortName};
+use vfs::{
+    Cred, Dev, DirEntry, FileSystem, FileType, FileUsage, FsStats, Inode, Metadata, NewNode,
+    NodeKind, RenameMode, Result, SetAttr, TimeSet, WriteAt,
+};
+
+pub struct Options {
+    uid: u32,
+    gid: u32,
+    fmask: u32,
+    dmask: u32,
+    allow_utime: u32,
+    short: ShortName,
+    page: CodePage,
+    quiet: bool,
+    noatime: bool,
+    flush: bool,
+    pub read_only: bool,
+}
+
+impl Options {
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let cred = process::cred();
+        let mask = process::current().thread().fs().umask();
+        let mut opts = Self {
+            uid: cred.fsuid,
+            gid: cred.fsgid,
+            fmask: mask,
+            dmask: mask,
+            allow_utime: 0,
+            short: ShortName::Mixed,
+            page: CodePage::default(),
+            quiet: false,
+            noatime: false,
+            flush: false,
+            read_only: false,
+        };
+        let mut utime = None;
+        let text = core::str::from_utf8(bytes).map_err(|_| Errno::EINVAL)?;
+        for item in text.split(',').filter(|s| !s.is_empty()) {
+            let (key, val) = item.split_once('=').unwrap_or((item, ""));
+            let decimal = || val.parse::<u32>().map_err(|_| Errno::EINVAL);
+            let octal = || {
+                u32::from_str_radix(val, 8)
+                    .map(|v| v & 0o777)
+                    .map_err(|_| Errno::EINVAL)
+            };
+            match (key, val) {
+                ("uid", _) => {
+                    opts.uid = cred.user_ns.global_uid(decimal()?).ok_or(Errno::EINVAL)?
+                }
+                ("gid", _) => {
+                    opts.gid = cred.user_ns.global_gid(decimal()?).ok_or(Errno::EINVAL)?
+                }
+                ("umask", _) => {
+                    opts.fmask = octal()?;
+                    opts.dmask = opts.fmask;
+                }
+                ("fmask", _) => opts.fmask = octal()?,
+                ("dmask", _) => opts.dmask = octal()?,
+                ("allow_utime", _) => utime = Some(octal()?),
+                ("shortname", "lower") => opts.short = ShortName::Lower,
+                ("shortname", "win95") => opts.short = ShortName::Win95,
+                ("shortname", "winnt") => opts.short = ShortName::WinNt,
+                ("shortname", "mixed") => opts.short = ShortName::Mixed,
+                ("codepage", "437") => opts.page = CodePage::Cp437,
+                ("codepage", "850") => opts.page = CodePage::Cp850,
+                ("iocharset", "utf8")
+                | ("utf8", "" | "1" | "yes" | "true")
+                | ("errors", "continue" | "remount-ro" | "panic")
+                | ("tz", "UTC") => (),
+                ("flush", "") => opts.flush = true,
+                ("quiet", "") => opts.quiet = true,
+                ("noatime", "") => opts.noatime = true,
+                ("ro", "") => opts.read_only = true,
+                ("rw", "") => opts.read_only = false,
+                _ => return Err(Errno::EINVAL),
+            }
+        }
+        opts.allow_utime = utime.unwrap_or(!opts.dmask) & 0o22;
+        Ok(opts)
+    }
+
+    fn mode(&self, dir: bool, ro: bool) -> u32 {
+        if dir {
+            0o777 & !self.dmask
+        } else {
+            (if ro { 0o555 } else { 0o777 }) & !self.fmask
+        }
+    }
+}
+
+struct Source(BlockFile);
+impl fat::BlockDevice for Source {
+    fn bytes(&self) -> u64 {
+        self.0.device.bytes()
+    }
+    fn logical(&self) -> u32 {
+        self.0.device.disk.logical()
+    }
+    fn read(&self, at: u64, data: &mut [u8]) -> fat::Result<()> {
+        let d = &self.0.device;
+        d.cache.read(d, at, data).map_err(|_| Error::Io)
+    }
+    fn write(&self, at: u64, data: &[u8]) -> fat::Result<()> {
+        let d = &self.0.device;
+        d.cache.write(d, at, data).map_err(|_| Error::Io)
+    }
+    fn flush(&self) -> fat::Result<()> {
+        self.0.device.flush().map_err(|_| Error::Io)
+    }
+}
+
+fn errno(error: Error) -> Errno {
+    match error {
+        Error::Io | Error::Corrupt => Errno::EIO,
+        Error::NoMemory => Errno::ENOMEM,
+        Error::NoSpace => Errno::ENOSPC,
+        Error::TooBig => Errno::EFBIG,
+        Error::NameTooLong => Errno::ENAMETOOLONG,
+        Error::ReadOnly => Errno::EROFS,
+        Error::NotDir => Errno::ENOTDIR,
+        Error::IsDir => Errno::EISDIR,
+        Error::NotEmpty => Errno::ENOTEMPTY,
+        Error::Exists => Errno::EEXIST,
+        Error::Missing => Errno::ENOENT,
+        Error::Invalid => Errno::EINVAL,
+    }
+}
+fn text(name: &[u8]) -> Result<&str> {
+    core::str::from_utf8(name).map_err(|_| Errno::EINVAL)
+}
+fn now() -> i64 {
+    time::timestamp().as_secs() as i64
+}
+fn kind(dir: bool) -> FileType {
+    if dir {
+        FileType::Directory
+    } else {
+        FileType::Regular
+    }
+}
+
+struct Slot {
+    ino: u64,
+    node: Weak<Node>,
+}
+struct State {
+    fs: Filesystem<Source>,
+    next: u64,
+    slots: BTreeMap<u64, Slot>,
+    unlinked: Vec<Arc<Mutex<File>>>,
+}
+
+impl State {
+    fn slot(&mut self, entry: &Entry) -> &mut Slot {
+        self.slots.entry(entry.position).or_insert_with(|| {
+            self.next += 1;
+            Slot {
+                ino: self.next,
+                node: Weak::new(),
+            }
+        })
+    }
+
+    fn detach(&mut self, entry: &Entry) -> Result<()> {
+        if let Some(node) = self
+            .slots
+            .remove(&entry.position)
+            .and_then(|s| s.node.upgrade())
+        {
+            node.meta.lock().nlink = 0;
+            let file = node.file()?;
+            // A directory can have grown or shed clusters since lookup.
+            if entry.is_dir() {
+                *file.lock() = self.fs.open(entry).map_err(errno)?;
+            }
+            file.lock().detach();
+            self.unlinked.push(file.clone());
+            Ok(())
+        } else {
+            let file = self.fs.open(entry).map_err(errno)?;
+            self.fs.release(file).map_err(errno)
+        }
+    }
+
+    // Dropping an inode can happen under a spin lock. Collect its chain
+    // on the next allocating operation or sync, where disk I/O may sleep.
+    fn reap(&mut self, all: bool) -> Result<()> {
+        for i in (0..self.unlinked.len()).rev() {
+            if all || Arc::strong_count(&self.unlinked[i]) == 1 {
+                let file = self.unlinked.swap_remove(i);
+                self.fs.free_detached(&mut file.lock()).map_err(errno)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Shared {
+    state: Mutex<State>,
+    opts: Options,
+    cluster: u32,
+}
+struct Volume {
+    root: Arc<Node>,
+    source: String,
+    dev: Dev,
+}
+struct Node {
+    shared: Arc<Shared>,
+    meta: SpinLock<Metadata>,
+    parent: AtomicU64,
+    dir: Option<u32>,
+    file: Option<Arc<Mutex<File>>>,
+    usage: FileUsage,
+}
+
+pub fn mount(
+    device: Arc<BlockDevice>,
+    source: String,
+    ro: bool,
+    mut opts: Options,
+) -> Result<Arc<dyn FileSystem>> {
+    if !ro && device.read_only() {
+        return Err(Errno::EACCES);
+    }
+    opts.read_only = ro;
+    let dev = device.dev;
+    let mut fs = Filesystem::mount(Source(BlockFile::open(device, true)?), !ro, opts.short)
+        .map_err(errno)?;
+    fs.set_code_page(opts.page);
+    let root = fs.root();
+    let mut meta = Metadata::kept_by_kernel(1, FileType::Directory, opts.mode(true, false));
+    meta.uid = opts.uid;
+    meta.gid = opts.gid;
+    (meta.size, meta.nlink) = fs.directory_stats(root).map_err(errno)?;
+    meta.blocks = meta.size / 512;
+    let shared = Arc::new(Shared {
+        cluster: fs.stats().cluster_bytes,
+        opts,
+        state: Mutex::new(State {
+            fs,
+            next: 1,
+            slots: BTreeMap::new(),
+            unlinked: Vec::new(),
+        }),
+    });
+    let root = Arc::new(Node {
+        shared,
+        meta: SpinLock::new(meta),
+        parent: AtomicU64::new(1),
+        dir: Some(root),
+        file: None,
+        usage: FileUsage::default(),
+    });
+    Ok(Arc::new(Volume { root, source, dev }))
+}
+
+impl FileSystem for Volume {
+    fn root(&self) -> Arc<dyn Inode> {
+        self.root.clone()
+    }
+    fn dev(&self) -> Dev {
+        self.dev
+    }
+    fn name(&self) -> &'static str {
+        "vfat"
+    }
+    fn source(&self) -> Option<String> {
+        Some(self.source.clone())
+    }
+    fn read_only(&self) -> bool {
+        self.root.shared.opts.read_only
+    }
+    fn stats(&self) -> Option<FsStats> {
+        let mut state = self.root.shared.state.lock();
+        let _ = state.reap(false);
+        let s = state.fs.stats();
+        Some(FsStats {
+            magic: 0x4d44,
+            block_size: s.cluster_bytes.into(),
+            blocks: s.clusters.into(),
+            free_blocks: s.free.into(),
+            available_blocks: s.free.into(),
+            files: 0,
+            free_files: 0,
+            name_max: 255,
+            fsid: [s.serial as i32, 0],
+        })
+    }
+    fn sync(&self) -> Result<()> {
+        self.root.fsync(false)
+    }
+    fn remount(&self, ro: bool) -> Result<()> {
+        if ro != self.read_only() {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        Ok(())
+    }
+    fn reconfigure(&self, bytes: &[u8], _: &Cred) -> Result<()> {
+        Options::parse(bytes).map(drop)
+    }
+    fn unmounted(&self) {
+        let mut state = self.root.shared.state.lock();
+        if state.reap(true).is_ok() {
+            let _ = state.fs.unmount();
+        }
+    }
+}
+
+impl Node {
+    fn file(&self) -> Result<&Arc<Mutex<File>>> {
+        self.file.as_ref().ok_or(Errno::EISDIR)
+    }
+    fn directory(&self) -> Result<u32> {
+        if self.meta.lock().nlink == 0 {
+            return Err(Errno::ENOENT);
+        }
+        self.dir.ok_or(Errno::ENOTDIR)
+    }
+    fn child(&self, state: &mut State, entry: &Entry) -> Result<Arc<Node>> {
+        if let Some(node) = state.slot(entry).node.upgrade() {
+            return Ok(node);
+        }
+        let file = state.fs.open(entry).map_err(errno)?;
+        let slot = state.slot(entry);
+        let meta = Metadata::kept_by_kernel(slot.ino, kind(entry.is_dir()), 0);
+        let node = Arc::new(Node {
+            shared: self.shared.clone(),
+            parent: AtomicU64::new(self.metadata().ino),
+            dir: file.directory().ok(),
+            file: Some(Arc::new(Mutex::new(file))),
+            usage: FileUsage::default(),
+            meta: SpinLock::new(meta),
+        });
+        node.refresh(&node.file()?.lock());
+        slot.node = Arc::downgrade(&node);
+        if node.dir.is_some() {
+            node.refresh_dir(state, false)?;
+        }
+        Ok(node)
+    }
+    fn refresh(&self, file: &File) {
+        let opts = &self.shared.opts;
+        let mut meta = self.meta.lock();
+        meta.uid = opts.uid;
+        meta.gid = opts.gid;
+        meta.perm = opts.mode(self.dir.is_some(), file.readonly());
+        if self.dir.is_none() {
+            meta.size = file.size();
+            meta.blocks = file.allocated() as u64 * u64::from(self.shared.cluster) / 512;
+        }
+        meta.atime.tv_sec = file.atime();
+        meta.mtime.tv_sec = file.mtime();
+        meta.ctime = meta.mtime;
+    }
+    fn refresh_dir(&self, state: &mut State, changed: bool) -> Result<()> {
+        let (size, links) = state.fs.directory_stats(self.directory()?).map_err(errno)?;
+        if changed {
+            if let Some(file) = &self.file {
+                let mut file = file.lock();
+                state
+                    .fs
+                    .setattr(&mut file, None, Some(now()), None)
+                    .map_err(errno)?;
+                self.refresh(&file);
+            }
+            if self.shared.opts.flush {
+                state.fs.sync().map_err(errno)?;
+            }
+        }
+        let mut meta = self.meta.lock();
+        meta.size = size;
+        meta.blocks = size / 512;
+        meta.nlink = links;
+        Ok(())
+    }
+
+    fn update<T>(
+        &self,
+        change: impl FnOnce(&mut Filesystem<Source>, &mut File) -> fat::Result<T>,
+    ) -> Result<T> {
+        let mut state = self.shared.state.lock();
+        state.reap(false)?;
+        let mut file = self.file()?.lock();
+        let result = change(&mut state.fs, &mut file).map_err(errno)?;
+        self.refresh(&file);
+        if self.shared.opts.flush {
+            state.fs.sync().map_err(errno)?;
+        }
+        Ok(result)
+    }
+    fn remove(&self, name: &[u8], dir: bool) -> Result<()> {
+        let mut state = self.shared.state.lock();
+        let entry = state
+            .fs
+            .remove(self.directory()?, text(name)?, dir)
+            .map_err(errno)?;
+        state.detach(&entry)?;
+        self.refresh_dir(&mut state, true)
+    }
+}
+
+impl Inode for Node {
+    fn metadata(&self) -> Metadata {
+        *self.meta.lock()
+    }
+    fn block_size(&self) -> u32 {
+        self.shared.cluster
+    }
+    fn usage(&self) -> Option<&FileUsage> {
+        Some(&self.usage)
+    }
+    fn allows_utime(&self, cred: &Cred) -> bool {
+        let opts = &self.shared.opts;
+        opts.allow_utime & if cred.in_group(opts.gid) { 0o20 } else { 2 } != 0
+    }
+    fn awaits_access(&self) -> bool {
+        !self.shared.opts.noatime && !self.shared.opts.read_only && self.file.is_some()
+    }
+    fn accessed(&self) {
+        let today = now() / 86400 * 86400;
+        if self.awaits_access() && self.metadata().atime.tv_sec != today {
+            let _ = self.update(|fs, file| fs.setattr(file, Some(today), None, None));
+        }
+    }
+    fn setattr(&self, attr: &SetAttr) -> Result<()> {
+        let opts = &self.shared.opts;
+        if opts.read_only {
+            return Err(Errno::EROFS);
+        }
+        if attr.uid.is_some_and(|uid| uid != opts.uid)
+            || attr.gid.is_some_and(|gid| gid != opts.gid)
+            || attr.perm.is_some_and(|mode| mode & !0o777 != 0)
+        {
+            return if opts.quiet {
+                Ok(())
+            } else {
+                Err(Errno::EPERM)
+            };
+        }
+        // FAT can only store the read-only bit. Linux silently discards
+        // changes to permissions it cannot represent.
+        let readonly = attr.perm.and_then(|mode| {
+            let mode = mode & !opts.fmask;
+            if self.dir.is_some() {
+                None
+            } else if mode == opts.mode(false, false) {
+                Some(false)
+            } else if mode == opts.mode(false, true) {
+                Some(true)
+            } else {
+                None
+            }
+        });
+        let stamp = |t: TimeSet| match t {
+            TimeSet::Now => now(),
+            TimeSet::At(Timespec { tv_sec, .. }) => tv_sec,
+        };
+        if self.file.is_none() {
+            return Ok(());
+        }
+        self.update(|fs, file| {
+            if let Some(size) = attr.size {
+                fs.truncate(file, size, now())?;
+            }
+            if attr.atime.is_some() || attr.mtime.is_some() || readonly.is_some() {
+                fs.setattr(file, attr.atime.map(stamp), attr.mtime.map(stamp), readonly)?;
+            }
+            Ok(())
+        })
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        let state = self.shared.state.lock();
+        let file = self.file()?.lock();
+        state.fs.read(&file, offset, buf).map_err(errno)
+    }
+    fn write_at(&self, at: WriteAt, buf: &[u8]) -> Result<(usize, u64)> {
+        self.update(|fs, file| {
+            let offset = match at {
+                WriteAt::Offset(n) => n,
+                WriteAt::End => file.size(),
+            };
+            fs.write(file, offset, buf, now())?;
+            Ok((buf.len(), offset + buf.len() as u64))
+        })
+    }
+    fn fallocate(&self, mode: FallocFlags, offset: u64, len: u64) -> Result<()> {
+        if mode != FallocFlags(0) {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        let end = offset.checked_add(len).ok_or(Errno::EFBIG)?;
+        self.update(|fs, file| {
+            if end > file.size() {
+                fs.truncate(file, end, now())?;
+            }
+            Ok(())
+        })
+    }
+    fn fsync(&self, _: bool) -> Result<()> {
+        let mut state = self.shared.state.lock();
+        state.reap(false)?;
+        state.fs.sync().map_err(errno)
+    }
+    fn lookup(&self, name: &[u8]) -> Result<Arc<dyn Inode>> {
+        let mut state = self.shared.state.lock();
+        let entry = state
+            .fs
+            .lookup(self.directory()?, text(name)?)
+            .map_err(errno)?;
+        Ok(self.child(&mut state, &entry)?)
+    }
+    fn create(&self, name: &[u8], node: NewNode<'_>) -> Result<Arc<dyn Inode>> {
+        let dir = match node.kind {
+            NodeKind::Regular => false,
+            NodeKind::Directory => true,
+            _ => return Err(Errno::EPERM),
+        };
+        let mut state = self.shared.state.lock();
+        state.reap(false)?;
+        let entry = state
+            .fs
+            .create(
+                self.directory()?,
+                text(name)?,
+                dir,
+                node.perm & 0o222 == 0,
+                now(),
+            )
+            .map_err(errno)?;
+        self.refresh_dir(&mut state, true)?;
+        Ok(self.child(&mut state, &entry)?)
+    }
+    fn link(&self, _: &[u8], _: &Arc<dyn Inode>) -> Result<()> {
+        Err(Errno::EPERM)
+    }
+    fn unlink(&self, name: &[u8]) -> Result<()> {
+        self.remove(name, false)
+    }
+    fn rmdir(&self, name: &[u8]) -> Result<()> {
+        self.remove(name, true)
+    }
+    fn rename(
+        &self,
+        old: &[u8],
+        new_dir: &Arc<dyn Inode>,
+        new: &[u8],
+        mode: RenameMode,
+    ) -> Result<()> {
+        let any: &dyn core::any::Any = &**new_dir;
+        let dest = any
+            .downcast_ref::<Self>()
+            .filter(|n| Arc::ptr_eq(&self.shared, &n.shared))
+            .ok_or(Errno::EXDEV)?;
+        let replace = match mode {
+            RenameMode::Replace => true,
+            RenameMode::NoReplace => false,
+            _ => return Err(Errno::EINVAL),
+        };
+        let mut state = self.shared.state.lock();
+        state.reap(false)?;
+        let (from, to, victim) = state
+            .fs
+            .rename(
+                self.directory()?,
+                text(old)?,
+                dest.directory()?,
+                text(new)?,
+                replace,
+            )
+            .map_err(errno)?;
+        if let Some(e) = victim {
+            state.detach(&e)?;
+        }
+        if let Some(slot) = state.slots.remove(&from.position) {
+            if let Some(node) = slot.node.upgrade() {
+                node.file()?.lock().moved(&to);
+                node.parent.store(dest.metadata().ino, Ordering::Relaxed);
+            }
+            state.slots.insert(to.position, slot);
+        }
+        if self.dir != dest.dir {
+            dest.refresh_dir(&mut state, true)?;
+        }
+        self.refresh_dir(&mut state, true)
+    }
+    fn readdir(&self, cookie: u64, emit: &mut dyn FnMut(DirEntry<'_>) -> bool) -> Result<()> {
+        let mut state = self.shared.state.lock();
+        let entries = state.fs.list(self.directory()?).map_err(errno)?;
+        for (name, ino, next) in [
+            (b".".as_slice(), self.metadata().ino, 1),
+            (b"..".as_slice(), self.parent.load(Ordering::Relaxed), 2),
+        ] {
+            if cookie < next
+                && !emit(DirEntry {
+                    name,
+                    ino,
+                    next,
+                    file_type: FileType::Directory,
+                })
+            {
+                return Ok(());
+            }
+        }
+        for e in entries {
+            if e.next > cookie
+                && !emit(DirEntry {
+                    ino: state.slot(&e).ino,
+                    file_type: kind(e.is_dir()),
+                    name: e.name.as_bytes(),
+                    next: e.next,
+                })
+            {
+                break;
+            }
+        }
+        Ok(())
+    }
+}

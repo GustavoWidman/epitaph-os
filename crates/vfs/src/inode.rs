@@ -638,6 +638,11 @@ pub trait Inode: Any + Send + Sync {
 
     fn setattr(&self, attr: &SetAttr) -> Result<()>;
 
+    /// A mount may grant a non-owner permission to set explicit timestamps.
+    fn allows_utime(&self, _cred: &Cred) -> bool {
+        false
+    }
+
     /// Whether the file may be used in the ways `access` says though its
     /// permission bits say no, because of what it is to the calling thread,
     /// as a process's own entries in `/proc` are.

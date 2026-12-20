@@ -547,7 +547,7 @@ impl Path {
         if meta.lacks_owner() {
             return Err(Errno::EOVERFLOW);
         }
-        if !meta.owned_by(cred) {
+        if !meta.owned_by(cred) && !self.inode().allows_utime(cred) {
             if (atime, mtime) != (Some(TimeSet::Now), Some(TimeSet::Now)) {
                 return Err(Errno::EPERM);
             }
