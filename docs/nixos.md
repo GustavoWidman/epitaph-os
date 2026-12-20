@@ -94,7 +94,7 @@ The snapshot preserves the link names and targets as well as the contents of uni
 
 ### Swap
 
-Set `swapDevices` as usual, for example `swapDevices = [ { device = "/var/lib/swapfile"; size = 256; priority = 10; } ];` for a 256 MiB file on the ext4 root. NixOS supplies a service to create the file. A device given by `label` must already have a swap header and needs its udev link under `/dev/disk/by-label`.
+Set `swapDevices` as usual, for example `swapDevices = [ { device = "/var/lib/swapfile"; size = 256; priority = 10; } ];` for a 256 MiB file on the ext4 root. NixOS supplies a service to create the file. A device given by `label` must already have a swap header. Epitaph puts its link under `/dev/disk/by-label` when it finds the device. On Linux, udev supplies the link.
 
 At boot and on `daemon-reload` the manager reads the swap entries in `/etc/fstab` in both activation modes. `swap.target` requires each local area unless it has `nofail`, which makes it wanted, or `noauto`, which leaves it out. Check the example with `systemctl status var-lib-swapfile.swap` and `swapon --show`. Both kernels accept priority and discard flags. Epitaph does not yet issue discards for swap.
 
@@ -106,7 +106,7 @@ With `"systemd"`, services, sockets, timers and paths with default dependencies 
 
 Explicit dependencies, mount and slice requirements, shutdown order and units with `DefaultDependencies=no` are unchanged. The normal boot still reaches `sysinit.target` and `basic.target`, and `multi-user.target` still waits for the units it orders after.
 
-A service that needs udev to process a device should require and order itself after the corresponding `.device` unit. A service that needs an online network should pull in and order itself after `network-online.target` under either policy. To restore the full defaults for one unit, put `X-Epitaph-DefaultBarriers=systemd` in its `[Unit]` section. For example, in NixOS use
+A service that needs a device node can require and order itself after the corresponding `.device` unit. A node or disk link can be ready before udev runs. To wait for a particular udev rule, use a device alias supplied by that rule. A service that needs an online network should pull in and order itself after `network-online.target` under either policy. To restore the full defaults for one unit, put `X-Epitaph-DefaultBarriers=systemd` in its `[Unit]` section. For example, in NixOS use
 
 ```nix
 systemd.services.example.unitConfig.X-Epitaph-DefaultBarriers = "systemd";
