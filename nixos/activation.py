@@ -241,8 +241,10 @@ def files(name, compile_step):
 
 def user_files():
     directory("/root", 0o700)
-    for path in ("/home", "/var", "/var/lib", "/var/lib/nixos"):
-        directory(path)
+    directory("/home")
+    # Opening the allocation maps creates missing parents. Leave
+    # permissions on an existing state directory alone.
+    check_mount("/var/lib/nixos", late)
     for user in spec["users"]:
         if user["createHome"]:
             check_mount(user["home"], late)
@@ -272,8 +274,14 @@ if spec["modprobe"]:
 if spec["firmware"]:
     parameters["/proc/sys/kernel/hotplug"] = "\n"
     parameters["/sys/module/firmware_class/parameters/path"] = spec["firmware"]
-accounts = files("users", user_files)
-if "users" not in reasons:
+# An empty replacement has no commands and hence no grouping node.
+# No native step can rely on the account files in this case either.
+missing_users = not any(s["name"] == "users" for s in snippets)
+if missing_users:
+    for name in ("etc", "agenixChown"):
+        reasons.setdefault(name, "no users snippet")
+accounts = None if missing_users else files("users", user_files)
+if not missing_users and "users" not in reasons:
     files("etc", etc)
 agenix = spec["agenix"] and attempt("agenixChown", age_files)
 
@@ -282,11 +290,12 @@ if strict and reasons:
     raise ValueError(f"unsupported activation: {reasons}")
 for entries in (persistent, volatile):
     entries[:] = [e for e in entries if e.get("step") not in reasons]
-if "users" in reasons:
+if missing_users or "users" in reasons:
+    reason = "no users snippet" if missing_users else "users runs in Bash"
     for name in ("wrappers", "tmpfiles"):
-        reasons[name] = "users runs in Bash"
+        reasons[name] = reason
     for user in spec["homes"]:
-        spec["servicesReport"][user["name"]] = "users runs in Bash"
+        spec["servicesReport"][user["name"]] = reason
 else:
     plan["accounts"] = accounts
 if "agenixInstall" not in reasons:
