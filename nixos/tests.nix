@@ -18,6 +18,11 @@ let
     ];
   };
 
+  # Distinguish a folded wrapper from an unnoticed fallback to Bash.
+  parentProgram = pkgs.writeShellScript "parent-program" ''
+    exec ${pkgs.coreutils}/bin/readlink /proc/$PPID/exe
+  '';
+
   pamEnvConf = pkgs.writeText "pam-test-env.conf" ''
     EPITAPH_PAM_ENV DEFAULT=from-pam-env
   '';
@@ -127,6 +132,34 @@ in
     script = ''
       journalctl --no-pager -u sshd -o cat | grep -q 'Server listening'
       echo journal-reader-ready
+    '';
+  };
+
+  systemd.services.program-once = {
+    serviceConfig = {
+      Type = "oneshot";
+      StandardOutput = "append:/run/program-parents";
+      NoNewPrivileges = true;
+    };
+    script = ''
+      if [ ! -e /run/program-once/marker ]; then
+        ${pkgs.coreutils}/bin/mkdir /run/program-once
+        ${parentProgram}
+        ${pkgs.coreutils}/bin/touch /run/program-once/marker
+      fi
+    '';
+  };
+
+  systemd.services.program-env = {
+    environment.INHERITED = "original";
+    serviceConfig = {
+      Type = "oneshot";
+      StandardOutput = "truncate:/run/program-env";
+    };
+    script = ''
+      local_name="two words"
+      INHERITED="changed $local_name"
+      exec ${pkgs.coreutils}/bin/env
     '';
   };
 
