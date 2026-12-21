@@ -322,6 +322,15 @@ impl AddressSpace {
             return Err(Errno::EINVAL);
         }
         let len = page_ceil(len as u64).ok_or(Errno::ENOMEM)?;
+        if let Backing::Object { first_page, .. } = &backing {
+            // As in a file, so that no page's index can wrap, however much
+            // the mapping grows.
+            const MOST_PAGES: u64 = i64::MAX as u64 / PAGE_SIZE as u64;
+            let end_page = first_page.checked_add(len / PAGE_SIZE as u64);
+            if end_page.is_none_or(|end| end > MOST_PAGES) {
+                return Err(Errno::EOVERFLOW);
+            }
+        }
         let start = match placement {
             Placement::Fixed(addr) => {
                 let start = checked_range(addr, len)?;
