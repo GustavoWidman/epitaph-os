@@ -298,18 +298,13 @@ impl Address {
             return None;
         };
         if self.flags & address_flags::TENTATIVE != 0
-            || self.prefix_len >= 127
+            || !(1..127).contains(&self.prefix_len)
             || !link.is_up()
             || link.conf6.get(V6::Forwarding) == 0
         {
             return None;
         }
-        let prefix = Ipv6Addr::from(
-            u128::from(addr)
-                & u128::MAX
-                    .checked_shl(128 - u32::from(self.prefix_len))
-                    .unwrap_or(0),
-        );
+        let prefix = Ipv6Addr::from(u128::from(addr) & (u128::MAX << (128 - self.prefix_len)));
         (!prefix.is_unspecified()).then_some(prefix)
     }
 
@@ -705,8 +700,7 @@ impl Config {
             .map(|(_, addr)| addr)
     }
 
-    /// The earliest moment an advertised address or route ends or an
-    /// address is deprecated.
+    /// The next DAD probe, temporary successor, deprecation or expiry.
     fn next_deadline(&self) -> Option<net::Instant> {
         let addresses = self.addresses.iter().flat_map(|address| {
             let preferred = address
@@ -1273,22 +1267,19 @@ impl Draft {
                 _ => {}
             }
             if (old.conf6.get(V6::Forwarding) != 0) != (link.conf6.get(V6::Forwarding) != 0) {
-                if link.conf6.get(V6::Forwarding) != 0 {
-                    let routes: Vec<_> = self
-                        .config
-                        .addresses_of(index)
-                        .filter_map(|a| anycast_route(&link, a))
-                        .collect();
+                let join = link.conf6.get(V6::Forwarding) != 0;
+                let router = if join { &link } else { &old };
+                let routes: Vec<_> = self
+                    .config
+                    .addresses_of(index)
+                    .filter_map(|a| anycast_route(router, a))
+                    .collect();
+                if join {
                     for route in routes {
                         self.add_kernel_route(route);
                     }
                 } else {
-                    self.drop_routes(|r| {
-                        r.oif == index
-                            && r.kind == RouteKind::Anycast
-                            && r.protocol == protocol::KERNEL
-                            && r.dst.addr().is_ipv6()
-                    });
+                    self.drop_routes(|r| routes.contains(r));
                 }
                 self.effects
                     .push(Effect::ReceiveMode(link.interface.clone()));
@@ -1549,6 +1540,15 @@ impl Draft {
         }
     }
 
+    /// Refreshing a tentative address must not announce it before DAD.
+    fn changed_lifetime(&mut self, address: Address) {
+        if address.flags & address_flags::TENTATIVE == 0 {
+            self.changes.push(Change::NewAddress(address));
+        } else {
+            self.dirty = true;
+        }
+    }
+
     /// Gives `address` new lifetimes and flags.
     pub fn update_address(&mut self, address: Address) -> Result<(), Errno> {
         let held = self
@@ -1563,12 +1563,17 @@ impl Draft {
             | address_flags::DADFAILED
             | address_flags::OPTIMISTIC
             | address_flags::STABLE_PRIVACY;
+        if address.flags & address_flags::MANAGETEMPADDR != 0
+            && (held.temporary.is_some() || held.prefix_len != 64)
+        {
+            return Err(Errno::EINVAL);
+        }
         let managed = held.flags & address_flags::MANAGETEMPADDR != 0;
         held.flags = address.flags & !KEPT | held.flags & KEPT;
         held.valid_until = address.valid_until;
         held.preferred_until = address.preferred_until;
         let changed = *held;
-        self.changes.push(Change::NewAddress(changed));
+        self.changed_lifetime(changed);
         if changed.flags & address_flags::MANAGETEMPADDR != 0 {
             self.manage_temporary(changed, inet::now());
         } else if managed {
@@ -1673,9 +1678,6 @@ impl Draft {
                     ..Route::new(table::MAIN, dst, RouteKind::Unicast)
                 };
                 self.set_timed_route(route, prefix.valid, now);
-                if prefix.valid == 0 {
-                    continue;
-                }
             }
             let formed = slaac::from_prefix(prefix, link.interface.mac);
             let Some(formed) = formed.filter(|_| on(V6::Autoconf)) else {
@@ -1696,7 +1698,7 @@ impl Draft {
                 if address.flags & address_flags::PERMANENT != 0 {
                     continue;
                 }
-                address.valid_until = two_hour_rule(address.valid_until, prefix.valid, now);
+                address.valid_until = slaac::renew_valid(address.valid_until, valid, now);
                 address.preferred_until = preferred;
                 if prefix.preferred == 0 {
                     address.flags |= address_flags::DEPRECATED;
@@ -1705,7 +1707,7 @@ impl Draft {
                 }
                 if self.config.addresses[at] != address {
                     self.config.addresses[at] = address;
-                    self.changes.push(Change::NewAddress(address));
+                    self.changed_lifetime(address);
                 }
                 self.manage_temporary(address, now);
             } else if prefix.valid > 0 {
@@ -1827,27 +1829,6 @@ fn until(now: net::Instant, seconds: u32) -> Option<net::Instant> {
     (seconds != u32::MAX).then(|| now + Duration::from_secs(u64::from(seconds)))
 }
 
-/// The valid lifetime RFC 4862 section 5.5.3 e) lets an advertisement give
-/// an address that has `current`: a longer one or one past two hours
-/// always, a shorter one at most down to two hours.
-fn two_hour_rule(
-    current: Option<net::Instant>,
-    advertised: u32,
-    now: net::Instant,
-) -> Option<net::Instant> {
-    const TWO_HOURS: Duration = Duration::from_secs(2 * 60 * 60);
-    let wanted = until(now, advertised);
-    let remaining = current.map(|current| current.since(now));
-    let advertised = Duration::from_secs(u64::from(advertised));
-    match remaining {
-        None => current,
-        _ if wanted.is_none() || advertised > TWO_HOURS => wanted,
-        Some(remaining) if advertised > remaining => wanted,
-        Some(remaining) if remaining <= TWO_HOURS => current,
-        Some(_) => Some(now + TWO_HOURS),
-    }
-}
-
 fn anycast_route(link: &Link, address: &Address) -> Option<Route> {
     let dst = Prefix::new(address.anycast(link)?.into(), 128)?;
     Some(Route {
@@ -1965,7 +1946,7 @@ pub struct Current {
     published: Published<Config>,
     /// The generation of that.
     generation: AtomicU64,
-    /// The timer of the next advertised address or route to end.
+    /// The next address probe, regeneration or expiry, or route expiry.
     armed: IrqSpinLock<Option<TimerKey>>,
 }
 
@@ -2166,7 +2147,7 @@ pub(crate) fn set_receive_mode(interface: &Interface) {
     }
 }
 
-/// The timer that ends advertised addresses and routes.
+/// The network namespace shares one timer across all interfaces.
 struct Expiration(Net);
 
 impl Expiry for Expiration {
@@ -2181,5 +2162,10 @@ impl Expiry for Expiration {
             draft.expire(inet::now());
             Ok::<_, Errno>(())
         });
+        // If the earliest address went away or was refreshed, the old
+        // deadline can pass without publishing anything to rearm the timer.
+        if let Some(next) = self.0.config().next_deadline() {
+            self.0.arm_expiry(next);
+        }
     }
 }

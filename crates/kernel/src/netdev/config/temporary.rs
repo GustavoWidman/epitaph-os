@@ -57,7 +57,11 @@ impl Draft {
             if life.preferred > now {
                 child.flags &= !DEPRECATED;
             }
-            self.changes.push(Change::NewAddress(*child));
+            if child.flags & address_flags::TENTATIVE == 0 {
+                self.changes.push(Change::NewAddress(*child));
+            } else {
+                self.dirty = true;
+            }
             found = true;
         }
         if !found {
