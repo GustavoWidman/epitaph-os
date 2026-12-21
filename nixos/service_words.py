@@ -228,6 +228,9 @@ class Words(Options):
 
 
     def parameter_op(self, part, name, quoted):
+        if name in self.arrays and name not in self.dynamic:
+            # No variable holds the first element of a fixed array.
+            raise Keep("array expansion")
         exp = part.get("Exp", {})
         if part.get("Length"):
             op = "length"
