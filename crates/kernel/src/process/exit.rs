@@ -54,7 +54,7 @@ pub fn exit_thread(status: ExitStatus) -> ! {
         let process = thread.process().clone();
         coredump::park(current.task());
         trace::exit_event(current.task(), status);
-        let mm = thread.resources.peek().mm.clone();
+        let mm = thread.live_mm();
         thread.leave_translator();
         let robust_list = thread.robust_list.swap(0, Ordering::Relaxed);
         if let (Some(mm), true) = (&mm, robust_list != 0) {
@@ -87,7 +87,9 @@ pub fn exit_thread(status: ExitStatus) -> ! {
         if let Some(mm) = &mm {
             process.leave_memory(mm);
         }
-        drop((released, mm));
+        // Its own first: the thread's is then the last, and goes at once.
+        drop(mm);
+        drop(released);
         thread.leave_semaphores();
 
         if thread.tid() == process.pid {
