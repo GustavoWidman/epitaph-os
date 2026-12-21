@@ -39,7 +39,7 @@
       mixedTests = bashAccounts: [
         home-manager.nixosModules.home-manager ./nixos/epitaph.nix ./nixos/mixed-tests.nix
         { _module.args.bashAccounts = bashAccounts; }
-      ];
+      ] ++ nixpkgs.lib.optional (!bashAccounts) ./nixos/legacy-binsh-tests.nix;
       homeTests = [ home-manager.nixosModules.home-manager ./nixos/home-tests.nix ];
       tested = system: arch: modules:
         (nixos {
