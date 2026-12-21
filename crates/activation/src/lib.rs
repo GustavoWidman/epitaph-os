@@ -3,6 +3,7 @@
 
 mod accounts;
 pub mod agenix;
+mod binsh;
 pub mod home;
 mod identity;
 pub mod prefetch;
@@ -46,6 +47,7 @@ pub struct Plan {
     secrets: BTreeMap<String, String>,
     pub accounts: Option<String>,
     users_fallback: Option<String>,
+    legacy_binsh: Option<binsh::LegacyBinSh>,
     #[serde(default)]
     pub steps: Vec<Step>,
     post_boot: Option<Step>,
@@ -438,20 +440,27 @@ impl Plan {
             run(step, problems)?;
             if step.script.is_none() {
                 phase(&step.name, problems)?;
-                if let Some(spec) = self.accounts.as_ref().filter(|_| step.name == "users") {
-                    if let Err(error) = accounts::update(root, spec, problems) {
-                        let Some(script) = &self.users_fallback else {
-                            return Err(error);
-                        };
-                        problems.push(format!(
-                            "native users failed: {error}, running stock users snippet in Bash"
-                        ));
-                        let fallback = Step {
-                            name: step.name.clone(),
-                            script: Some(script.clone()),
-                        };
-                        run(&fallback, problems)?;
-                    }
+                let name = step.name.as_str();
+                let (result, fallback) = match (name, &self.accounts, &self.legacy_binsh) {
+                    ("users", Some(spec), _) => (
+                        accounts::update(root, spec, problems),
+                        self.users_fallback.as_ref(),
+                    ),
+                    ("binsh", _, Some(sh)) => (sh.install(root), Some(&sh.fallback)),
+                    _ => continue,
+                };
+                if let Err(error) = result {
+                    let Some(script) = fallback else {
+                        return Err(error);
+                    };
+                    problems.push(format!(
+                        "native {name} failed: {error}, running stock {name} snippet in Bash"
+                    ));
+                    let fallback = Step {
+                        name: step.name.clone(),
+                        script: Some(script.clone()),
+                    };
+                    run(&fallback, problems)?;
                 }
             }
         }
