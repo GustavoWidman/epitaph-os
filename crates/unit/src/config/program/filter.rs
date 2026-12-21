@@ -147,7 +147,7 @@ fn steps(list: &[Step], arch: Personality, all: &impl Fn(&[Sysno]) -> bool) -> b
         | Step::LiteralPattern(..)
         | Step::LiteralReplacement(..) => true,
         Step::While(_, cond, body) => nested(cond) && nested(body),
-        Step::Redirect(_, redirects, body) => {
+        Step::Redirect(_, _, redirects, body) => {
             redirects_allowed(&redirects.iter().collect::<Vec<_>>()) && nested(body)
         }
         Step::Open(redirects) => {
@@ -178,7 +178,12 @@ fn steps(list: &[Step], arch: Personality, all: &impl Fn(&[Sysno]) -> bool) -> b
         }
         Step::When(cond, yes, no) => nested(cond) && nested(yes) && nested(no),
         Step::List(_, left, right) => nested(left) && nested(right),
-        Step::Check(body) | Step::Group(body) | Step::Not(body) => nested(body),
+        Step::Check(body)
+        | Step::Group(body)
+        | Step::Not(body)
+        | Step::Caught(body)
+        | Step::ErrorTrap(Some(body)) => nested(body),
+        Step::ErrorTrap(None) => true,
         // File::read_to_end probes the pipe size and current position
         // before reading, even though lseek returns ESPIPE.
         Step::Capture(_, body) => capture() && nested(body),
@@ -306,6 +311,7 @@ mod tests {
             for call in ["rt_sigaction", "kill", "chdir"] {
                 assert!(!permits(trap, call));
             }
+            assert!(!permits(r#"[["error-trap",[["cd","here"]]]]"#, "chdir"));
             assert!(permits(
                 r#"[["trap",null,true],["leave","exit",[[["v"]]]]]"#,
                 "kill"

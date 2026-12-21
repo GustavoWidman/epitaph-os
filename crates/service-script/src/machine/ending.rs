@@ -1,4 +1,5 @@
-//! How a shell ends: exit, errors, fatal signals and the EXIT trap.
+//! How a shell ends: exit, errors, fatal signals and the EXIT trap. The
+//! ERR trap runs after a command which fails.
 use super::Shell;
 use crate::redirect::Redirect;
 use crate::{signal, sys, Expanded, Failure, Variables};
@@ -114,6 +115,21 @@ where
             }
             result => result,
         }
+    }
+
+    /// Run the ERR trap for a command which ended with this status. The
+    /// trap does not change the status and does not run for itself.
+    pub(super) fn catch(&mut self, code: i32) -> Result<i32, Failure> {
+        if code == 0 {
+            return Ok(code);
+        }
+        let Some(body) = self.error_trap.take() else {
+            return Ok(code);
+        };
+        self.status = code;
+        let last = self.sequence(&body)?;
+        self.error_trap = Some(body);
+        Ok(if self.stopped { last } else { code })
     }
 
     /// The status of a shell which has run all its steps.

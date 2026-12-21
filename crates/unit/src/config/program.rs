@@ -52,7 +52,9 @@ pub enum Step {
     /// A line of the script, the rest of which an arithmetic error skips.
     Line(Vec<Step>),
     Pipeline(bool, Vec<Vec<Step>>),
-    Redirect(bool, Vec<Redirect<Word>>, Vec<Step>),
+    /// Redirect a body. The first flag tells whether a target which does
+    /// not open ends the shell, the second one whether it runs the ERR trap.
+    Redirect(bool, bool, Vec<Redirect<Word>>, Vec<Step>),
     /// Redirects that last. A name takes the number the shell chooses, or
     /// has the number to close.
     Open(Vec<(Option<String>, Redirect<Word>)>),
@@ -88,6 +90,10 @@ pub enum Step {
     /// Steps to run at the end of the shell, or none. The flag tells
     /// whether errexit is on from here.
     Trap(Option<Vec<Step>>, bool),
+    /// The ERR trap from here on, or none.
+    ErrorTrap(Option<Vec<Step>>),
+    /// A command which runs the ERR trap if it fails.
+    Caught(Vec<Step>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -575,11 +581,14 @@ fn decode_steps(value: &Value, depth: usize, root: &str) -> Option<Vec<Step>> {
                     })
                     .collect::<Option<_>>()?,
             ),
-            ("redirect", [Value::Bool(checked), Value::Array(list), body]) => Step::Redirect(
-                *checked,
-                list.iter().map(redirect).collect::<Option<_>>()?,
-                nested(body)?,
-            ),
+            ("redirect" | "redirect-caught", [Value::Bool(checked), Value::Array(list), body]) => {
+                Step::Redirect(
+                    *checked,
+                    op == "redirect-caught",
+                    list.iter().map(redirect).collect::<Option<_>>()?,
+                    nested(body)?,
+                )
+            }
             ("read", [Value::Bool(raw), Value::Bool(nul), ifs, Value::Array(names)]) => Step::Read(
                 *raw,
                 *nul,
@@ -745,6 +754,9 @@ fn decode_steps(value: &Value, depth: usize, root: &str) -> Option<Vec<Step>> {
             ),
             ("trap", [Value::Null, Value::Bool(errexit)]) => Step::Trap(None, *errexit),
             ("trap", [body, Value::Bool(errexit)]) => Step::Trap(Some(nested(body)?), *errexit),
+            ("error-trap", [Value::Null]) => Step::ErrorTrap(None),
+            ("error-trap", [body]) => Step::ErrorTrap(Some(nested(body)?)),
+            ("caught", [body]) => Step::Caught(nested(body)?),
             ("exit", []) => Step::Exit(None),
             ("exit", [v]) => Step::Exit(Some(code(v)?)),
             _ => command(fields, result.len() + 1 == steps.len(), root)?,
@@ -847,6 +859,7 @@ impl Program {
                     | Step::Print(..)
                     | Step::Trace(..)
                     | Step::Trap(..)
+                    | Step::ErrorTrap(_)
                     | Step::Open(_) => Some(true),
                     Step::Run(Mode::Exec, ..) => None,
                     // A redirect may fail before replacement.
@@ -864,7 +877,7 @@ impl Program {
                     | Step::Processes(_)
                     | Step::While(..)
                     | Step::Function(_) => Some(true),
-                    Step::Redirect(_, _, body) | Step::Environment(_, body) => {
+                    Step::Redirect(_, _, _, body) | Step::Environment(_, body) => {
                         Some(ran).max(endings(body, ran)?)
                     }
                     Step::When(cond, yes, no) => {
@@ -877,6 +890,7 @@ impl Program {
                     | Step::Assign(body)
                     | Step::Line(body)
                     | Step::Not(body)
+                    | Step::Caught(body)
                     | Step::Check(body) => endings(body, ran)?,
                     Step::List(_, left, right) => {
                         let Some(before) = endings(left, ran)? else {
@@ -967,6 +981,9 @@ mod tests {
             r#"[["open",[[null,["<&"]]]]]"#,
             r#"[["open",[[">",1,"x"]]]]"#,
             r#"[["environment",[["bad?","x"]],[]]]"#,
+            r#"[["error-trap",true]]"#,
+            r#"[["error-trap",[["caught",null]]]]"#,
+            r#"[["redirect-caught",null,[],[]]]"#,
         ] {
             assert!(decode(invalid).is_none(), "{invalid}");
         }
