@@ -3,6 +3,8 @@
 //! It ends with the status systemd gives the step that failed, so a service
 //! never runs with less confinement than its unit names.
 
+mod script;
+
 use std::borrow::Cow;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -14,6 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use unit::config::exec::{Command, Exec, Limit, Privileges, Stream, WorkingDirectory};
+use unit::config::program::Program;
 use unit::config::sandbox::{PrivateUsers, ProtectControlGroups, ProtectHostname};
 use unit::manager::{Role, Spawn, Task};
 use unit::mounts::{Plan, Start};
@@ -69,11 +72,11 @@ pub fn run(
     mut handed: Handed,
     programs: &Programs,
     complain_fd: RawFd,
-    report_fd: Option<RawFd>,
+    report: &mut Option<OwnedFd>,
 ) -> Failure {
     let result = match &spawn.task {
         Task::Run(command) => join(&mut handed)
-            .and_then(|()| command_line(spawn, command, handed, programs, complain_fd, report_fd))
+            .and_then(|()| command_line(spawn, command, handed, programs, complain_fd, report))
             .map(|never| match never {}),
         Task::Mount {
             what,
@@ -108,7 +111,7 @@ pub fn resume(arguments: &[String]) -> ! {
         Ok(groups) => {
             continuation.identity.merge_groups(&groups);
             continuation.confinement.ambient |= sys::ambient_capabilities();
-            match finish(continuation, environment) {
+            match finish(continuation, environment, None) {
                 Ok(never) => match never {},
                 Err(failure) => failure,
             }
@@ -259,7 +262,7 @@ fn command_line(
     mut handed: Handed,
     programs: &Programs,
     complain_fd: RawFd,
-    report_fd: Option<RawFd>,
+    report: &mut Option<OwnedFd>,
 ) -> Result<Never, Failure> {
     let exec = &*possible(&spawn.exec);
     let unit = spawn.group.name.as_str();
@@ -445,11 +448,18 @@ fn command_line(
             &continuation,
             &environment,
             complain_fd,
-            report_fd,
+            report.as_ref().map(AsRawFd::as_raw_fd),
         ));
     }
 
-    finish(continuation, environment)
+    let script = command.script.as_deref().filter(|_| {
+        exec.call_filter.is_none()
+            && exec.pam_name.is_none()
+            && exec.bounding.is_none()
+            && exec.sandbox.secure_bits == 0
+            && script::ordinary_environment(&environment)
+    });
+    finish(continuation, environment, script.map(|s| (s, report)))
 }
 
 fn pam_tty(exec: &Exec) -> Option<String> {
@@ -469,7 +479,11 @@ fn pam_tty(exec: &Exec) -> Option<String> {
     })
 }
 
-fn finish(mut c: Continuation, environment: Environment) -> Result<Never, Failure> {
+fn finish(
+    mut c: Continuation,
+    environment: Environment,
+    script: Option<(&Program, &mut Option<OwnedFd>)>,
+) -> Result<Never, Failure> {
     c.namespaces.enter()?;
     if c.cgroup_ns {
         ns::unshare(libc::CLONE_NEWCGROUP)
@@ -519,6 +533,13 @@ fn finish(mut c: Continuation, environment: Environment) -> Result<Never, Failur
     sys::reset_signals(c.ignore_sigpipe);
     if let Some(rights) = rights {
         privileges::lock(&c.confinement, &rights)?;
+    }
+    if let Some((script, report)) = script {
+        // The interpreter starts here, just where execing Bash would have
+        // closed the Type=exec acknowledgement pipe.
+        drop(report.take());
+        let status = script::run(script, environment)?;
+        sys::exit(status);
     }
     Err(execute(&program, &arguments, &environment))
 }

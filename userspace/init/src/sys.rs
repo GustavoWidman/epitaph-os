@@ -193,6 +193,14 @@ pub fn reap() -> Option<(Pid, Exit)> {
     (pid > 0).then(|| (pid, exit_of(status)))
 }
 
+/// Wait only for the command the service child just started.
+pub fn wait_child(pid: Pid) -> io::Result<Exit> {
+    let mut status = 0;
+    // SAFETY: the status word is writable for the duration of waitpid.
+    retry(|| check(unsafe { libc::waitpid(pid, &mut status, 0) }))?;
+    Ok(exit_of(status))
+}
+
 fn exit_of(status: i32) -> Exit {
     match libc::WIFSIGNALED(status) {
         true => Exit::Signal {
