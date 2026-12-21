@@ -435,7 +435,7 @@ impl Image {
             Self::Hello => &["hello::fsck"],
             Self::Apps => &["apps::fsck"],
             Self::Debug => &["debug::fsck"],
-            Self::Services => &[SHUTDOWN_TEST],
+            Self::Services => &[SHUTDOWN_TEST, CONSOLE_TEST],
             Self::Nixos => &["nixos::fsck"],
             Self::NixosBeside => &["nixos::beside_disk"],
             Self::Server => &["server::fsck"],
@@ -648,6 +648,7 @@ impl Image {
 
 /// The host's check that the units of the services boot stop in order.
 pub(crate) const SHUTDOWN_TEST: &str = "services::shutdown";
+pub(crate) const CONSOLE_TEST: &str = "services::console_level";
 
 /// The files of the disk suite that depend on the disk's device, which the
 /// boots on other devices run too.

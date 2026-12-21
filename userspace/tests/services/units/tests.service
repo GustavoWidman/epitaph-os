@@ -1,6 +1,6 @@
 [Unit]
 Description=Runs the tests
-After=bye-first.service bye-second.service
+After=bye-first.service bye-second.service console-level.service
 
 [Service]
 # The job queue must be able to empty while the tests run.
