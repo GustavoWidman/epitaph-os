@@ -195,6 +195,7 @@ true; :; exec tool end;'''
             ("if [[ -d /run ]]; then tool; fi", "runtime or unsupported test"),
             ("tool || true >out", "redirection"),
             ("exec tool || :", "unsupported exec"),
+            ("INVOCATION_ID=x; tool", "assignment to environment or shell variable INVOCATION_ID"),
             ("IFS=,; tool", "assignment to environment or shell variable IFS"),
             ("a=(1); tool", "array assignment"),
             ("x+=foo; tool", "complex assignment"),
@@ -236,6 +237,7 @@ true; :; exec tool end;'''
             'a="  first\tsecond  "; b=$a; tool 0 pre${b}post "$b" $a$b',
             'x=one y="$x two"; exec tool 0 --value="$y" $y',
             r"""tool 0 'a "quote"' 'x\y' '$HOME' '%n' ';' "" """,
+            r'''tool 0 "\$HOME" "quoted \"word\"" "a\\b"''',
             'tool 0 $OPTIONS "$OPTIONS" "$STATE_DIRECTORY/file"',
             'a=""; if [ -n "$a" ]; then unknown; elif test "$a" = ""; '
             'then a=ok; else false; fi; tool 0 "$a"',
