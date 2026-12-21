@@ -13,4 +13,5 @@ echo "$said"
 1000
 $home" ]
 # What sshd does for it is in the log of its unit.
+journalctl --sync
 journalctl -u sshd -o cat | grep 'Accepted publickey for visitor'
