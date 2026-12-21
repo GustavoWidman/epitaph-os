@@ -276,7 +276,10 @@ mod tests {
 
     #[test]
     fn undo_restores_each_descriptor_in_reverse() {
-        let mut target = File::open("/dev/null").unwrap();
+        let null = File::open("/dev/null").unwrap();
+        // While this one is closed, the files of other tests must not take
+        // its number.
+        let mut target = File::from(sys::dup_above(null.as_raw_fd(), 200).unwrap());
         let fd = target.as_raw_fd();
         let tmp = OsStr::new("/tmp");
         let mut saved = Saved::default();
