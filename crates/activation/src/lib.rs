@@ -67,6 +67,8 @@ pub struct Plan {
 pub struct Step {
     pub name: String,
     pub script: Option<String>,
+    /// The same commands as the script, for the manager's interpreter.
+    pub program: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -381,7 +383,8 @@ impl Plan {
             Err(e) if e.kind() == io::ErrorKind::NotFound => true,
             Err(e) => return Err(e),
         };
-        // Bash can change even the persistent files of this generation.
+        // A script can change even the persistent files of this generation.
+        // So can its program.
         let changed =
             changed || self.post_boot.is_some() || self.steps.iter().any(|s| s.script.is_some());
         if changed {
@@ -459,6 +462,7 @@ impl Plan {
                     let fallback = Step {
                         name: step.name.clone(),
                         script: Some(script.clone()),
+                        program: None,
                     };
                     run(&fallback, problems)?;
                 }

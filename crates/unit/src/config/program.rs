@@ -777,7 +777,7 @@ fn decode_steps(value: &Value, depth: usize, root: &str) -> Option<Vec<Step>> {
 }
 
 impl Program {
-    pub(super) fn decode(data: &str, fragment: &str, line: usize) -> Option<Self> {
+    pub fn decode(data: &str, fragment: &str, line: usize) -> Option<Self> {
         Self::decode_in(data, fragment, line, "/nix/store/")
     }
 
