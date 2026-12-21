@@ -1,9 +1,11 @@
 """Exercise the installed Exec syntax and the decision to keep a wrapper."""
 
+import itertools
 import json
 import locale
 import os
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import re
 from functools import cache
 from pathlib import Path
@@ -11,6 +13,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -471,7 +474,8 @@ esac
                 else:
                     errors = bytearray()
                     out, status = run_program(program, env, errors, cwd, STDIN)
-                markers = (b"ignored null byte", b"integer expected", b"missing/file:", b"division by 0")
+                markers = (b"ignored null byte", b"integer expected", b"missing/file:", b"division by 0",
+                           b"numeric argument required")
                 if expanded or generated:
                     markers += (b"unbound variable", b"ambiguous redirect", b"binary operator expected",
                                 b"too many arguments", b"unary operator expected", b"invalid number",
@@ -485,13 +489,13 @@ esac
                             line = re.sub(rb"(?:redirection|" + re.escape(os.fsencode(shell)) + rb": line \d+): .*",
                                           b"<shell error>", line)
                         return re.sub(rb"(\+ test )\d+( -gt 0)", rb"\1<pid>\2", line)
-                    if expanded and (b"arithmetic syntax error" in line or line.startswith(b"arithmetic expression:")):
+                    if expanded and b"division by 0" not in line and (b"arithmetic syntax error" in line or line.startswith(b"arithmetic expression:")):
                         return b"arithmetic syntax error\n"
                     if generated:
                         # Retain both the parameter's name and any custom
                         # error message. Bash prefixes them with a location.
                         if not any(text in line for text in (b"unbound variable", b"ambiguous", b"error token")):
-                            param = re.fullmatch(rb"[^:\n]+: line \d+: (x: .*)\n", line)
+                            param = re.fullmatch(rb"[^:\n]+: line \d+: ((?:x|nope): .*)\n", line)
                             if param:
                                 return param[1] + b"\n"
                         if b": printf: " in line and b": line " in line:
@@ -499,7 +503,7 @@ esac
                         # Shell-generated diagnostics include a location and
                         # platform-specific phrasing. Tool stderr stays exact.
                         if line.startswith(os.fsencode(shell) + b":") or line.startswith(b"bash:") or line.startswith(
-                                (b"test:", b"echo:", b"read:", b"redirection:", b"ambiguous redirect", b"arithmetic expression:")) or b"unbound variable" in line:
+                                (b"test:", b"echo:", b"read:", b"exit:", b"return:", b"cd:", b"redirection:", b"ambiguous redirect", b"arithmetic expression:")) or b"unbound variable" in line:
                             return b"<shell error>\n"
                     for marker in markers:
                         if marker in line:
@@ -706,11 +710,89 @@ esac
                         if process.poll() is None:
                             os.killpg(process.pid, signal.SIGKILL)
 
+    def test_traps(self):
+        self.differential([
+            "x=1; trap 'echo T $x $?' EXIT; x=2; exit 3", "trap 'echo T $?; exit 9' EXIT; exit 4", "trap 'false; exit' EXIT; exit 4",
+            "trap '(false; exit); echo $?' EXIT; exit 4", "set -e; trap '(exit 6); echo no' EXIT; exit 4",
+            "x=5; trap \"echo $x\" 0; x=6; trap -- 'echo last' exit", "trap 'echo no' EXIT; trap - EXIT; echo end",
+            "trap 'echo no' EXIT; trap '' EXIT; trap EXIT; trap 0; echo end",
+            "trap 'echo out' EXIT; x=$(trap 'echo in' EXIT; echo a); echo $x; (echo b); (trap 'echo s $?' EXIT; exit 5) || echo $?",
+            "c() { local r=$?; echo \"c$r$1$x\"; return 7; }; trap 'c a; echo $?' EXIT; x=3; exit $x",
+            "trap 'exec tool $?' EXIT; exit 4", "trap 'echo a\necho b $?' EXIT; false", "trap 'x=1; echo $x $y' EXIT; y=2",
+            "(trap 'echo $x $?' EXIT; f() { local x=3; exit 4; }; f) | tool copy", "set -e; (trap 'echo $?' EXIT; unset nope; echo \"$nope\")",
+            *("set %s\nx=out; unset nope\nf() { local x=in; %s; }\ntrap 'echo \"T$x$?\" >&2; echo shown' EXIT\n%s\necho next $?"
+              % (options, end, place)
+              for options in ("-e", "-u") for place in ("f", "{ f; } >out", "(trap 'echo $x' EXIT; f)", "for x in b; do f; done >out")
+              for end in ("exit 3", "false", ': "$nope"', "exit 1 2", 'y=$((1/0))', "(exit 4)", "test a = b >out")
+              # Bash is not followed in how an expansion error ends a subshell.
+              if place[0] != "(" or end in ("exit 3", "false", "(exit 4)", "test a = b >out")),
+        ], expanded=True)
+
+    def test_ending_arguments(self):
+        self.differential([
+            f"{command}; echo after $?" for args in ('" 7 "', "-1", "300", "abc", '""', "$x", '"$x"', "$n", "-- 3", "$n $n", "abc 1", "--")
+            for command in (f"n=4; x=; exit {args}", f"n=4; x=; f() {{ false; return {args}; }}; f", f"n=4; x='1 b'; (exit {args})")
+        ], expanded=True)
+
     def test_definitions(self):
         self.differential([
             *script_cases.DEFINITIONS, *(name.replace("@", '"p q r"') for name in script_cases.NAMES),
             "set -x; for _ in 1 2; do echo a; done", "((PATH=5)); echo \"$PATH\"", "((HOME=5)); echo \"$HOME\"", "exec {PATH}>out; [ -n \"$PATH\" ] && echo set",
         ])
+
+    def test_trap_signals(self):
+        """Send a signal to the shell alone or to all its processes once
+        the script is ready, and compare how both interpreters end."""
+        shell = shutil.which("bash")
+        self.tool.write_text(f"#!{shell}\necho ready >&2\n{shutil.which('sleep')} 0.4\necho slept >&2\necho out\n")
+        closure = Closure([self.bin])
+        settings = {"Environment": [f"PATH={self.bin}"]}
+        trap = "trap 'echo trap $? $x >&2' EXIT; x=1; "
+        bodies = [
+            trap + "tool; echo after", trap + "false || tool; echo after", trap + "x=2 tool; echo after",
+            trap + "x=$(tool); echo after $x", trap + "(tool; echo sub); echo after", trap + "tool | true; echo after",
+            trap + "tool | { read -r y; echo got >&2; }; echo after",
+            trap + "echo ready >&2; read -r x; echo after", trap + "echo ready >&2; readarray y; echo after",
+            trap + "echo ready >&2; while :; do :; done", trap + "trap - EXIT; tool; echo after",
+            trap + "f() { local x=3; tool; }; f; echo after", trap + "{ tool; echo in; } >&2; echo after",
+            trap + "(trap 'echo in $? >&2' EXIT; tool; echo sub); echo after $?", "x=$(" + trap + "tool >&2); echo after $x", "x=$( (" + trap + "tool >&2) ); echo after $x",
+            "x=$(true; (" + trap + "tool >&2; :); true); echo after $x",
+            "trap 'echo trap $? >&2; tool; echo done' EXIT; exit 3", "(trap 'echo in' EXIT; trap - EXIT; tool); echo after $?",
+            "x=$(tool); echo after $?", "tool; echo after $?",
+        ]
+
+        def run(argv, sig, group):
+            with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  env={"PATH": str(self.bin)}, start_new_session=True) as process:
+                try:
+                    ready = process.stderr.readline()
+                    # Let the shell wait for the command which wrote it.
+                    time.sleep(0.1)
+                    (os.killpg if group else os.kill)(process.pid, sig)
+                    out, errors = process.communicate(timeout=10)
+                    if group:
+                        # Several shells may run a trap at the same time.
+                        errors = sorted(errors.splitlines())
+                    return process.returncode, out, ready, errors
+                finally:
+                    if process.poll() is None:
+                        os.killpg(process.pid, signal.SIGKILL)
+
+        def compare(case):
+            (index, body), sig, group = case
+            script, program = self.store / f"{index}.sh", self.store / f"{index}.json"
+            return case, run([runner(), program], sig, group), run([shell, script], sig, group)
+
+        for index, body in enumerate(bodies):
+            text = PLAIN + body + "\n"
+            (self.store / f"{index}.sh").write_text(text)
+            (self.store / f"{index}.json").write_text(encode("", 1, convert(
+                text, SHELL, closure, settings, "ExecStartPre", "", runtime=True)))
+        signals = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+        with ThreadPoolExecutor(8) as executor:
+            for case, ours, bash in executor.map(compare, itertools.product(enumerate(bodies), signals, (False, True))):
+                with self.subTest(body=case[0][1], sig=case[1], group=case[2]):
+                    self.assertEqual(ours, bash)
 
     def test_pipelines_and_loops(self):
         self.differential([
@@ -1043,6 +1125,14 @@ esac
             'tool >(tool copy)', 'x=<(true)', 'for i in <(true); do :; done', '[[ -e <(true) ]]', 'a=(<(true)); a+=(b)',
             'set -x; tool <(true)', 'tool $x<(true)', 'x=a:~/b', 'echo x=~', 'echo ~$x', 'echo ~"/a"', 'echo ${x:-~}', '[[ $x == ~ ]]', 'echo ${x^^a}',
             'echo "${x:n++}"', 'tool copy <<END\n${x:1}\nEND', 'echo "${x:(n=2)}"',
+            "trap 'echo $1' EXIT", "trap 'echo \"$*\"' EXIT", "trap 'echo $((1/0))' EXIT", "trap 'exit a b' EXIT", "trap 'return' EXIT",
+            "trap 'echo \"${a[@]}\"' EXIT; a=(x)", "trap 'set -e' EXIT", "trap 'echo a' EXIT; set -e", "trap 'echo a' TERM",
+            "trap 'echo a' EXIT TERM", "trap", "trap -p", "trap \"$x\" EXIT", "trap 'trap - EXIT' EXIT", "trap f EXIT; f() { true; }",
+            "f() { true; }; trap f EXIT; f() { false; }", "set -e; trap 'echo a' EXIT; f() { false; }; f >out",
+            "x=$(trap 'echo a' EXIT; { exit 3; } >out)", "x=$( (trap 'echo a' EXIT; { exit 3; } >out) )", "tool <(trap 'echo a' EXIT)", "trap 'f() { true; }' EXIT",
+            "(trap 'echo a' EXIT; : $((1/0)))", "y=$(trap 'echo a' EXIT; n='1 b'; exit $n)", "set +e; (trap 'echo a' EXIT; : ${x?})",
+            "set +e -u; (trap 'echo a' EXIT; true)", "true | { trap 'echo a' EXIT; }", "true | while true; do trap 'echo a' EXIT; break; done",
+            "set -x; trap 'echo a' EXIT",
             'if tool; then f() { true; }; fi; f', '(f() { true; }); f', 'for i in a; do f; f() { true; }; done', 'PATH=$(tool); tool',
             'PATH=/bin; tool', 'HOME=a; echo ~', 'unset HOME', 'if tool; then T=tool; else T=true; fi; $T', 'for _ in a; do echo "$_"; done',
         ]:
