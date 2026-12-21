@@ -59,9 +59,23 @@ in {
         cat /run/agenix/message >> /run/order
       '';
     };
+    # Only Bash sets this variable.
+    needsBash = {
+      deps = [ "checkSecret" ];
+      text = ''echo "bash ''${BASH_VERSION%%.*}" > /run/needs-bash'';
+    };
+    # The guest replaces the program of this one.
+    damagedProgram = {
+      deps = [ "needsBash" ];
+      text = ''readlink "/proc/$$/exe" > /run/damaged'';
+    };
     lastMarker = {
-      deps = [ "checkSecret" "etc" ];
-      text = ''echo "$systemConfig" > /run/activated'';
+      deps = [ "damagedProgram" "etc" ];
+      # Two snippets that expand $$ share one shell.
+      text = ''
+        ${pkgs.bash}/bin/bash -c 'readlink "/proc/$PPID/exe"' > /run/last
+        echo "$systemConfig" > /run/activated
+      '';
     };
   };
   boot.postBootCommands = ''

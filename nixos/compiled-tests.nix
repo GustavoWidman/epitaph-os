@@ -193,7 +193,17 @@ in
   # Only the after_boot test creates the directory. Boot and normal
   # switches must leave every unit healthy.
   boot.epitaph.compiled.afterBoot = lib.mkIf (!server) [ "testFailure" "testMarker" ];
-  system.activationScripts = lib.mkIf (!server && config.boot.epitaph.compiled.enable) {
+  system.activationScripts = lib.mkIf config.boot.epitaph.compiled.enable (if server then {
+    # The last line says what runs it at boot: the manager or Bash.
+    testProgram = ''
+      if ! [ -e /run/test-program ]; then
+        for name in one two; do
+          printf '%s\n' "$name" >> /run/test-program
+        done
+        readlink "/proc/$$/exe" >> /run/test-program
+      fi
+    '';
+  } else {
     testFailure = ''
       if [ -d /run/test-after-boot ]; then
         false
@@ -205,7 +215,7 @@ in
         echo finished >> /run/test-after-boot/marker
       fi
     '';
-  };
+  });
   systemd.services.tests.after = lib.mkIf (!server && config.boot.epitaph.compiled.enable)
     [ "epitaph-after-boot.service" ];
 

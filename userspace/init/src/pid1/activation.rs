@@ -71,6 +71,14 @@ pub(super) fn activate(problems: &mut Vec<String>) -> io::Result<Option<Pending>
     if Path::new("/etc/test-users-invalid.json").exists() {
         plan.accounts = Some("/etc/test-users-invalid.json".into());
     }
+    #[cfg(feature = "activation-test")]
+    if Path::new("/etc/test-program-invalid.json").exists() {
+        for step in &mut plan.steps {
+            if step.name == "damagedProgram" {
+                step.program = Some("/etc/test-program-invalid.json".into());
+            }
+        }
+    }
     if plan.stage2 {
         // Stage 2 execs the manager without --epitaph-activation.
         return Err(Command::new(system.join("epitaph-stage-2"))
