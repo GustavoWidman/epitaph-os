@@ -41,7 +41,7 @@ use super::{
         address_flags::{OPTIMISTIC, TENTATIVE},
         scope_of, Link, Path,
     },
-    neighbor,
+    flags, neighbor,
     packet::{self, PacketSocket},
     Count, Direction, Frame, Interface, Kind, Offloads, Port,
 };
@@ -207,6 +207,12 @@ pub fn output(link: &Link, path: &Path, dst: IpAddr, packet: Packet) {
         IpAddr::V6(v6) if v6.is_multicast() => Mac::ipv6_multicast(v6),
         _ => {
             let next_hop = path.gateway.unwrap_or(dst);
+            if link.flags & flags::NOARP != 0 {
+                // Nobody is asked. As with Linux's `NUD_NOARP`, a frame has
+                // the link's own MAC unless somebody set the neighbor's.
+                let set = neighbor::known(&interface.net, interface.index, next_hop);
+                return send(interface, set.unwrap_or(interface.mac), packet);
+            }
             match neighbor::resolve(interface, next_hop, packet) {
                 Some((mac, packet)) => return send(interface, mac, packet),
                 None => return,
@@ -316,6 +322,9 @@ pub(crate) fn send_arp(interface: &Interface, dst: Mac, message: &arp::Message) 
 
 fn arp_input(link: &Link, config: &config::Config, body: &[u8]) {
     let interface = &link.interface;
+    if link.flags & flags::NOARP != 0 {
+        return;
+    }
     let Ok(message) = arp::Message::parse(body) else {
         interface.count(Count::ReceiveError);
         return;
