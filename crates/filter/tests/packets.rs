@@ -496,15 +496,8 @@ fn rules_of_iptables_work() {
     }
     multiport.resize(48, 0);
     multiport[33] = 1;
-    let compat = |out: &mut net::netlink::AttributeWriter| {
-        out.string(1, b"t");
-        out.string(2, b"f");
-        out.nested(5, |out| {
-            out.be32(1, 6);
-            out.be32(2, 0);
-        });
-    };
-    let mut batch = Batch::new(family::IPV4);
+    // `REJECT` works only in a table of this name.
+    let mut batch = Batch::named(family::IPV4, "filter");
     batch
         .table()
         .base("f", "filter", (hook::FORWARD, FILTER), DROP);
@@ -527,14 +520,7 @@ fn rules_of_iptables_work() {
             extension("target", "REJECT", 0, &[7, 0, 0, 0, 0, 0, 0, 0]),
         ],
     ] {
-        batch.message(6, 0xc00, |out| {
-            compat(out);
-            out.nested(4, |out| {
-                for expression in &expressions {
-                    out.bytes(1, expression);
-                }
-            });
-        });
+        batch.rule_for("f", 6, &expressions);
     }
     world.load(&batch.end());
     let fate = |port| {

@@ -5,15 +5,20 @@ use core::sync::atomic::Ordering::Relaxed;
 use abi::Errno;
 use net::{
     netlink::AttributeWriter,
-    wire::icmp::{v4, v6},
+    wire::{
+        icmp::{v4, v6},
+        protocol,
+    },
 };
 
-use super::{known, Fields, Info, Known};
+use super::{
+    families, known, Fields, Info, Known, FORWARD, INPUT, OUTPUT, POSTROUTING, PREROUTING,
+};
 use crate::{
     conntrack::nat::{flag, End, Range},
-    context::{family, Context, Hook, Reject},
+    context::{family, Context, Reject},
     data::{Registers, Value, Verdict},
-    expr::{need, route, target, Build, Expression, Exthdr, Kind, Notrack, Place},
+    expr::{need, route, target, Build, Expression, Exthdr, Notrack, Place},
     log,
     ruleset::Table,
     wire::{Attrs, Result},
@@ -24,25 +29,72 @@ use crate::{
 const V4_RANGE: usize = 20;
 const RANGE: usize = 40;
 
+const DESTINATION_HOOKS: u32 = PREROUTING | OUTPUT;
+const SOURCE_HOOKS: u32 = POSTROUTING | INPUT;
+const NETMAP_HOOKS: u32 = DESTINATION_HOOKS | SOURCE_HOOKS;
+const REJECT_HOOKS: u32 = INPUT | FORWARD | OUTPUT;
+
 pub static KNOWN: &[Known] = &[
-    known("CHECKSUM", &[(0, 1)]),
-    known("CONNMARK", &[(1, 16), (2, 16)]),
-    Known {
-        shown: Some(28),
-        ..known("CT", &[(0, 40), (1, 72), (2, 72)])
-    },
-    known("DNAT", &[(0, V4_RANGE), (1, RANGE), (2, 44)]),
-    known("LOG", &[(0, 32)]),
-    known("NFLOG", &[(0, 76)]),
-    known("MARK", &[(2, 8)]),
-    known("MASQUERADE", &[(0, V4_RANGE)]),
-    known("NETMAP", &[(0, V4_RANGE)]),
-    known("NOTRACK", &[(0, 0)]),
-    known("REDIRECT", &[(0, V4_RANGE)]),
-    known("REJECT", &[(0, 4)]),
-    known("SET", &[(0, 64), (1, 8), (2, 16), (3, 20)]),
-    known("SNAT", &[(0, V4_RANGE), (1, RANGE), (2, 44)]),
-    known("TCPMSS", &[(0, 2)]),
+    known("CHECKSUM", &[(0, 1)])
+        .of(families::IP)
+        .table("mangle"),
+    known("CONNMARK", &[(1, 16), (2, 16)]).of(families::IP),
+    known("CT", &[(0, 40), (1, 72), (2, 72)])
+        .of(families::IP)
+        .table("raw")
+        .shown(28),
+    known("DNAT", &[(0, V4_RANGE)])
+        .of(families::IPV4)
+        .table("nat")
+        .hooks(DESTINATION_HOOKS),
+    known("DNAT", &[(1, RANGE), (2, 44)])
+        .table("nat")
+        .hooks(DESTINATION_HOOKS),
+    known("LOG", &[(0, 32)]).of(families::IP),
+    known("NFLOG", &[(0, 76)]).of(families::IP),
+    known("MARK", &[(2, 8)]).of(families::IP),
+    // Those of IPv6 have the longer struct under the same revision.
+    known("MASQUERADE", &[(0, V4_RANGE)])
+        .of(families::IPV4)
+        .table("nat")
+        .hooks(POSTROUTING),
+    known("MASQUERADE", &[(0, RANGE)])
+        .of(families::IPV6)
+        .table("nat")
+        .hooks(POSTROUTING),
+    known("NETMAP", &[(0, V4_RANGE)])
+        .of(families::IPV4)
+        .table("nat")
+        .hooks(NETMAP_HOOKS),
+    known("NETMAP", &[(0, RANGE)])
+        .of(families::IPV6)
+        .table("nat")
+        .hooks(NETMAP_HOOKS),
+    known("NOTRACK", &[(0, 0)]).of(families::IP).table("raw"),
+    known("REDIRECT", &[(0, V4_RANGE)])
+        .of(families::IPV4)
+        .table("nat")
+        .hooks(DESTINATION_HOOKS),
+    known("REDIRECT", &[(0, RANGE)])
+        .of(families::IPV6)
+        .table("nat")
+        .hooks(DESTINATION_HOOKS),
+    known("REJECT", &[(0, 4)])
+        .of(families::IP)
+        .table("filter")
+        .hooks(REJECT_HOOKS),
+    known("SET", &[(0, 64)]).of(families::IPV4),
+    known("SET", &[(1, 8), (2, 16), (3, 20)]).of(families::IP),
+    known("SNAT", &[(0, V4_RANGE)])
+        .of(families::IPV4)
+        .table("nat")
+        .hooks(SOURCE_HOOKS),
+    known("SNAT", &[(1, RANGE), (2, 44)])
+        .table("nat")
+        .hooks(SOURCE_HOOKS),
+    known("TCPMSS", &[(0, 2)])
+        .of(families::IP)
+        .protocol(protocol::TCP),
 ];
 
 pub struct Target {
@@ -52,33 +104,28 @@ pub struct Target {
 
 impl Target {
     pub fn parse(attrs: &Attrs, build: &mut Build) -> Result<Target> {
-        let mut info = None;
+        let info = Info::parse(KNOWN, attrs, build)?;
         let v6 = build.family == family::IPV6;
-        // Those of IPv6 have the longer struct under the same revision.
-        let name = attrs.string(super::NAME, super::LONGEST + 1)?;
-        let longer = matches!(name, Some(b"MASQUERADE" | b"REDIRECT" | b"NETMAP"));
-        if v6 && longer {
-            static V6: &[Known] = &[
-                known("MASQUERADE", &[(0, RANGE)]),
-                known("NETMAP", &[(0, RANGE)]),
-                known("REDIRECT", &[(0, RANGE)]),
-            ];
-            info = Some(Info::parse(V6, attrs)?);
-        }
-        let info = match info {
-            Some(info) => info,
-            None => Info::parse(KNOWN, attrs)?,
-        };
         let fields = info.fields();
-        let fits = match info.name {
-            "DNAT" | "SNAT" if info.revision == 0 => !v6 && fields.u32(0) == 1,
-            "MASQUERADE" | "NETMAP" | "REDIRECT" if !v6 => fields.u32(0) == 1,
-            "NFLOG" => fields.u16(8) & !1 == 0 && info.bytes[12..76].contains(&0),
-            "LOG" => fields.u8(0) < 8 && info.bytes[2..32].contains(&0),
+        // The flags of a range of addresses, which `struct
+        // nf_nat_ipv4_multi_range_compat` has after their number.
+        let flags = fields.u32(if v6 { 0 } else { 4 });
+        let ranges = v6 || fields.u32(0) == 1;
+        let fits = match info.known.name {
+            "CHECKSUM" => fields.u8(0) == 1,
+            "DNAT" | "SNAT" => info.revision != 0 || fields.u32(0) == 1,
+            "MASQUERADE" | "REDIRECT" => ranges && flags & flag::ADDRESSES == 0,
+            "NETMAP" => ranges && flags & flag::ADDRESSES != 0,
+            "NFLOG" => fields.u16(8) & !1 == 0 && info.bytes[75] == 0,
+            "LOG" => fields.u8(0) < 8 && info.bytes[31] == 0,
             "CT" => {
                 // Only to leave packets alone: there are no helpers, and no
                 // zones.
                 const NOTRACK: u16 = 1;
+                let known_flags = if info.revision == 2 { 0x1f } else { NOTRACK };
+                if fields.u16(0) & !known_flags != 0 {
+                    return Err(Errno::EINVAL.into());
+                }
                 if fields.u16(0) & NOTRACK == 0 {
                     return Err(Errno::EOPNOTSUPP.into());
                 }
@@ -86,7 +133,13 @@ impl Target {
             }
             // The direction of the shift and its width.
             "CONNMARK" if info.revision == 2 => fields.u8(12) <= 1 && fields.u8(13) < 32,
-            "REJECT" => fields.u32(0) <= 8,
+            "REJECT" => {
+                // `IPT_ICMP_ECHOREPLY` and `IPT_TCP_RESET`, or those of IPv6.
+                let (echo_reply, reset) = if v6 { (5, 6) } else { (4, 7) };
+                let tcp = build.compat == Some((protocol::TCP.into(), false));
+                let with = fields.u32(0);
+                with != echo_reply && (with != reset || tcp)
+            }
             _ => true,
         };
         match fits {
@@ -204,11 +257,11 @@ impl Expression for Target {
 
     fn run(&self, _: &mut Registers, context: &mut Context, _: &Table) -> Verdict {
         let fields = &self.info.fields();
-        match self.info.name {
+        match self.info.known.name {
             "CONNMARK" => self.connection_mark(fields, context),
             "CT" | "NOTRACK" => Notrack::apply(context),
             "DNAT" | "SNAT" => {
-                let end = match self.info.name {
+                let end = match self.info.known.name {
                     "DNAT" => End::Destination,
                     _ => End::Source,
                 };
@@ -258,28 +311,11 @@ impl Expression for Target {
     }
 
     fn check(&self, place: &Place) -> Result<()> {
-        let hooks = |list: &[Hook]| list.iter().fold(0, |mask, hook| mask | hook.bit());
-        match self.info.name {
-            "DNAT" | "REDIRECT" => {
-                place.only_kind(Kind::Nat)?;
-                place.only(hooks(&[Hook::Prerouting, Hook::Output]))
-            }
-            "SNAT" => {
-                place.only_kind(Kind::Nat)?;
-                place.only(hooks(&[Hook::Postrouting, Hook::Input]))
-            }
-            "MASQUERADE" => {
-                place.only_kind(Kind::Nat)?;
-                place.only(Hook::Postrouting.bit())
-            }
-            "NETMAP" => place.only_kind(Kind::Nat),
-            "REJECT" => place.only(hooks(&[Hook::Input, Hook::Forward, Hook::Output])),
-            _ => Ok(()),
-        }
+        self.info.validate(place)
     }
 
     fn needs(&self) -> u32 {
-        match self.info.name {
+        match self.info.known.name {
             "CONNMARK" => need::TRACK,
             "DNAT" | "SNAT" | "NETMAP" | "MASQUERADE" | "REDIRECT" => need::TRACK | need::NAT,
             _ => 0,

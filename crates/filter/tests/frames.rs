@@ -344,7 +344,7 @@ fn ethernet_dnat_reclassifies_the_destination_before_the_next_rule() {
         dnat[..6].copy_from_slice(&destination);
         dnat[8..].copy_from_slice(&(-3i32).to_ne_bytes());
         world.load(
-            &Batch::new(family::BRIDGE)
+            &Batch::named(family::BRIDGE, "nat")
                 .table()
                 .base("pre", "filter", (0, -300), ACCEPT)
                 .rule("pre", &[common::extension("target", "dnat", 0, &dnat)])
@@ -399,8 +399,10 @@ fn ethernet_address_and_ip_port_must_both_match() {
         &Batch::new(family::BRIDGE)
             .table()
             .base("f", "filter", (2, 0), ACCEPT)
-            .rule(
+            .rule_for(
                 "f",
+                // The EtherType of IPv4, in network order.
+                0x0800_u16.to_be(),
                 &[
                     payload(0, 0, 6),
                     equals(&[0; 6]),

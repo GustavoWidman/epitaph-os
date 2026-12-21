@@ -1007,7 +1007,7 @@ impl<'a> Batch<'a> {
             (None, None) if flags & nlm::APPEND != 0 => count,
             (None, None) => 0,
         };
-        let rule = Arc::new(self.build_rule(table, family, attrs)?);
+        let rule = Arc::new(self.build_rule(table, family, chain, attrs)?);
         if let Some(id) = attrs.be32(ID)? {
             self.rule_ids.insert((table, id), (chain, rule.handle));
         }
@@ -1030,7 +1030,7 @@ impl<'a> Batch<'a> {
     }
 
     /// Makes the rule that a message describes, and counts what it uses.
-    fn build_rule(&mut self, table: u32, family: u8, attrs: &Attrs) -> Result<Rule> {
+    fn build_rule(&mut self, table: u32, family: u8, chain: u32, attrs: &Attrs) -> Result<Rule> {
         use a::rule::*;
         let compat = match attrs.nested(COMPAT) {
             Some(compat) => {
@@ -1050,12 +1050,16 @@ impl<'a> Batch<'a> {
             return Err(Errno::EOVERFLOW.into());
         }
         let cost = 256 + list.len() * 4 + userdata.len();
+        let of_chain = self.table(table).chain(chain);
+        let base = of_chain.and_then(|chain| chain.base.as_ref());
+        let hooks = base.map_or(0, |base| base.hook.bit());
         let mut build = Build {
             batch: self,
             table,
             family,
             stored: Default::default(),
             compat,
+            hooks,
             sets: Vec::new(),
         };
         let mut expressions = Vec::new();
@@ -1692,6 +1696,7 @@ impl<'a> Batch<'a> {
                         family: table.family,
                         kind: base.kind,
                         hook: base.hook,
+                        priority: base.priority,
                     },
                     of: place,
                     chains: BTreeMap::new(),

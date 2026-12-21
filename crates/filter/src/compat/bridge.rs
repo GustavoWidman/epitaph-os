@@ -12,11 +12,11 @@ use net::{
     },
 };
 
-use super::{known, Fields, Info, Known};
+use super::{families, known, Fields, Info, Known, OUTPUT, POSTROUTING, PREROUTING};
 use crate::{
     context::{packet_type as kind, Context, Hook},
     data::{Registers, Verdict},
-    expr::{packet_type, state::Bucket, Expression, Place},
+    expr::{packet_type, state::Bucket, Build, Expression, Place},
     ruleset::Table,
     wire::{Attrs, Result},
 };
@@ -71,6 +71,8 @@ const ARPT_MANGLE_SIP: u8 = 1 << 2;
 const ARPT_MANGLE_TIP: u8 = 1 << 3;
 
 const EBT_IP_PORTS: u8 = EBT_IP_SPORT | EBT_IP_DPORT;
+/// `ETH_P_RARP`
+const RARP: u16 = 0x8035;
 const EBT_IP_UPPER: u8 = EBT_IP_PORTS | EBT_IP_ICMP | EBT_IP_IGMP;
 const EBT_ARP_ADDRESSES: u8 =
     EBT_ARP_SRC_IP | EBT_ARP_DST_IP | EBT_ARP_SRC_MAC | EBT_ARP_DST_MAC | EBT_ARP_GRAT;
@@ -90,10 +92,7 @@ pub(super) static MATCHES: &[Known] = &[
     known("arp", &[(0, 52)]),
     known("ip", &[(0, 28)]),
     known("ip6", &[(0, 76)]),
-    Known {
-        shown: Some(8),
-        ..known("limit", &[(0, 32)])
-    },
+    known("limit", &[(0, 32)]).shown(8),
     known("mark_m", &[(0, 24)]),
     known("pkttype", &[(0, 2)]),
     known("stp", &[(0, 72)]),
@@ -101,15 +100,15 @@ pub(super) static MATCHES: &[Known] = &[
 ];
 /// Bridge target revisions and structure lengths in bytes.
 pub(super) static TARGETS: &[Known] = &[
-    known("arpreply", &[(0, 12)]),
-    known("dnat", &[(0, 12)]),
+    known("arpreply", &[(0, 12)]).table("nat").hooks(PREROUTING),
+    known("dnat", &[(0, 12)]).hooks(PREROUTING | OUTPUT),
     known("mark", &[(0, 16)]),
     known("nflog", &[(0, 76)]),
-    known("redirect", &[(0, 4)]),
-    known("snat", &[(0, 12)]),
+    known("redirect", &[(0, 4)]).hooks(PREROUTING),
+    known("snat", &[(0, 12)]).table("nat").hooks(POSTROUTING),
 ];
 /// ARP target revisions and structure lengths in bytes.
-pub(super) static ARP: &[Known] = &[known("mangle", &[(0, 48)])];
+pub(super) static ARP: &[Known] = &[known("mangle", &[(0, 48)]).of(families::ARP)];
 
 struct Rule {
     info: Info,
@@ -120,38 +119,57 @@ struct Rule {
 /// Decodes the xtables extension and checks its masks and verdict.
 pub(super) fn parse(
     attrs: &Attrs,
+    build: &Build,
     known: &'static [Known],
     target: bool,
 ) -> Result<Arc<dyn Expression>> {
-    let info = Info::parse(known, attrs)?;
+    let mut info = Info::parse(known, attrs, build)?;
     let fields = info.fields();
-    let valid = match (target, info.name) {
+    // The EtherType that its rule asks for.
+    let of = |ethertype: u16| build.compat == Some((ethertype.to_be(), false));
+    // `ebtables` has `redirect` and `dnat` in its tables `nat` and `broute`.
+    // There is no hook of the latter, so no base chain may come to them.
+    let table = build.table().name.as_ref();
+    let translates = table == b"nat" || table == b"broute" && build.hooks == 0;
+    let valid = match (target, info.known.name) {
         (true, "mangle") => {
-            fields.u8(40) & !ARPT_MANGLE_MASK == 0 && matches!(fields.u32(44), 0 | 1 | u32::MAX)
+            fields.u8(40) & !ARPT_MANGLE_MASK == 0
+                && fields.u8(40) != 0
+                && matches!(fields.u32(44), 0 | 1 | u32::MAX)
         }
-        (true, "nflog") => fields.u16(8) == 0 && info.bytes[12..76].contains(&0),
-        (true, "redirect") => fields.u32(0) >= u32::MAX - 3,
+        (true, "nflog") => fields.u16(8) == 0,
+        (true, "redirect") => translates && fields.u32(0) >= u32::MAX - 3,
+        (true, "dnat") => translates && fields.u32(8) >= u32::MAX - 3,
         (true, "mark") => fields.u32(8) & EBT_VERDICT_BITS >= 12 && fields.u32(8) >= 0xffffffcc,
         (true, "snat") => fields.u32(8) | NAT_ARP_BIT >= u32::MAX - 3,
-        (true, _) => fields.u32(8) >= u32::MAX - 3,
+        (true, "arpreply") => of(ethertype::ARP) && fields.u32(8) >= u32::MAX - 3,
         (false, "802_3") => (fields.u8(4) | fields.u8(5)) & !(EBT_802_3_SAP | EBT_802_3_TYPE) == 0,
+        (false, "arp") => of(ethertype::ARP) || of(RARP),
         (false, "limit") => {
             fields.u32(4) != 0 && fields.u32(0).checked_mul(fields.u32(4)).is_some()
         }
         (false, "mark_m") => matches!(fields.u8(17), EBT_MARK_AND | EBT_MARK_OR),
+        (false, "pkttype") => fields.u8(1) <= 1,
         (false, "stp") => {
             fields.u16(68) != 0 && (fields.u16(68) | fields.u16(70)) & !EBT_STP_MASK == 0
         }
-        (false, "vlan") => {
-            (fields.u8(6) | fields.u8(7)) & !(EBT_VLAN_ID | EBT_VLAN_PRIO | EBT_VLAN_ENCAP) == 0
-                && fields.u16(0) <= 4095
-                && fields.u8(2) <= 7
-        }
-        (false, "ip" | "ip6") => valid_ip(fields, info.name == "ip6"),
+        (false, "vlan") => of(ethertype::VLAN) && valid_vlan(fields),
+        (false, "ip") => of(ethertype::IPV4) && valid_ip(fields, false),
+        (false, "ip6") => of(ethertype::IPV6) && valid_ip(fields, true),
         _ => true,
     };
     if !valid {
         return Err(Errno::EINVAL.into());
+    }
+    // What Linux changes in the struct, which programs see.
+    match info.known.name {
+        // A priority means nothing beside an identifier.
+        "vlan" if fields.u8(6) & EBT_VLAN_ID != 0 && fields.u16(0) != 0 => {
+            info.bytes[6] &= !EBT_VLAN_PRIO;
+        }
+        // The prefix ends.
+        "nflog" if target => info.bytes[75] = 0,
+        _ => {}
     }
     Ok(Arc::new(Rule {
         info,
@@ -174,17 +192,12 @@ impl Expression for Rule {
     }
 
     fn check(&self, place: &Place) -> Result<()> {
-        match self.info.name {
-            "snat" => place.only(Hook::Postrouting.bit()),
-            "dnat" => place.only(Hook::Prerouting.bit() | Hook::Output.bit()),
-            "arpreply" | "redirect" => place.only(Hook::Prerouting.bit()),
-            _ => Ok(()),
-        }
+        self.info.validate(place)
     }
 
     fn run(&self, _: &mut Registers, context: &mut Context, _: &Table) -> Verdict {
         if self.target {
-            return target(self.info.name, self.info.fields(), context);
+            return target(self.info.known.name, self.info.fields(), context);
         }
         if self.holds(context) {
             Verdict::Continue
@@ -198,11 +211,11 @@ impl Rule {
     fn holds(&self, context: &Context) -> bool {
         let fields = self.info.fields();
         let packet = Fields(context.datagram.packet.front());
-        match self.info.name {
+        match self.info.known.name {
             "802_3" => llc(fields, packet),
             "among" => among(fields, context),
             "arp" => arp_fields(fields, packet),
-            "ip" | "ip6" => ip(fields, context, self.info.name == "ip6"),
+            "ip" | "ip6" => ip(fields, context, self.info.known.name == "ip6"),
             "limit" => {
                 let cost = u64::from(fields.u32(0)) * 100_000;
                 self.bucket.take(
@@ -295,20 +308,37 @@ fn arp_fields(fields: Fields, packet: Fields) -> bool {
 
 fn valid_ip(fields: Fields, v6: bool) -> bool {
     let at = if v6 { 64 } else { 16 };
-    let mask = fields.u8(at + 2);
+    let (mask, invert) = (fields.u8(at + 2), fields.u8(at + 3));
     let protocol = fields.u8(at + 1);
-    if mask & EBT_IP_UPPER != 0
-        && (mask & EBT_IP_PROTO == 0 || fields.u8(at + 3) & EBT_IP_PROTO != 0)
-    {
+    // IPv6 has no test of IGMP.
+    let known = if v6 { !EBT_IP_IGMP } else { u8::MAX };
+    if (mask | invert) & !known != 0 {
         return false;
     }
-    if mask & EBT_IP_PORTS != 0 && !matches!(protocol, 6 | 17 | 33 | 132 | 136) {
-        return false;
-    }
-    (mask & EBT_IP_SPORT == 0 || fields.u16(at + 4) <= fields.u16(at + 6))
+    // A test of the upper header takes its protocol, not inverted.
+    let of = |wanted: bool| invert & EBT_IP_PROTO == 0 && wanted;
+    let ordered = |low: usize| fields.u8(at + low) <= fields.u8(at + low + 1);
+    let ports = matches!(protocol, 6 | 17 | 33 | 132 | 136);
+    (mask & EBT_IP_PORTS == 0 || of(ports))
+        && (mask & EBT_IP_SPORT == 0 || fields.u16(at + 4) <= fields.u16(at + 6))
         && (mask & EBT_IP_DPORT == 0 || fields.u16(at + 8) <= fields.u16(at + 10))
-        && (mask & EBT_IP_ICMP == 0 || protocol == if v6 { 58 } else { 1 })
-        && (mask & EBT_IP_IGMP == 0 || (!v6 && protocol == 2))
+        && (mask & EBT_IP_ICMP == 0
+            || of(protocol == if v6 { 58 } else { 1 }) && ordered(4) && ordered(8))
+        && (mask & EBT_IP_IGMP == 0 || of(protocol == 2) && ordered(4))
+}
+
+/// The checks of `ebt_vlan_mt_check`.
+fn valid_vlan(fields: Fields) -> bool {
+    const KNOWN: u8 = EBT_VLAN_ID | EBT_VLAN_PRIO | EBT_VLAN_ENCAP;
+    /// The smallest Ethernet frame, `ETH_ZLEN`.
+    const SHORTEST: u16 = 60;
+    let mask = fields.u8(6);
+    let id = fields.u16(0);
+    let by_id = mask & EBT_VLAN_ID != 0 && id != 0;
+    (mask | fields.u8(7)) & !KNOWN == 0
+        && (!by_id || id <= 4096)
+        && (by_id || mask & EBT_VLAN_PRIO == 0 || fields.u8(2) <= 7)
+        && (mask & EBT_VLAN_ENCAP == 0 || fields.be16(4) >= SHORTEST)
 }
 
 fn ip(fields: Fields, context: &Context, v6: bool) -> bool {
