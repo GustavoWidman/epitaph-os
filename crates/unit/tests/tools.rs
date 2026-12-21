@@ -82,14 +82,14 @@ fn startup_filter_preserves_cursors_and_charges_skipped_slots() {
 }
 
 #[test]
-fn forwarding_cannot_put_status_lines_back_on_a_busy_console() {
+fn a_busy_console_gets_forwarded_entries_but_no_status_lines() {
     let status = Entry::manager(None, 6, "started".into());
     let unexpected = || panic!("no console ownership check needed");
     assert!(!status.show_on_console(3, false, unexpected));
     assert!(status.show_on_console(6, false, || false));
-    assert!(!status.show_on_console(6, true, || true));
-    assert!(status.show_on_console(3, true, || false));
-    assert!(!status.show_on_console(3, true, || true));
+    assert!(!status.show_on_console(6, false, || true));
+    assert!(status.show_on_console(6, true, unexpected));
+    assert!(status.show_on_console(3, true, unexpected));
 
     let output = entry("a.service", 3, "message");
     assert!(!output.show_on_console(6, false, unexpected));
