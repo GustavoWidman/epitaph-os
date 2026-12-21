@@ -378,6 +378,10 @@ class Evaluator:
             result = base.rpartition("/")[0].rstrip("/") or ("/" if path.startswith("/") else ".")
         return result.rstrip("\n")
 
+    def is_plain(self, value):
+        """Whether a run-time value surely makes one field."""
+        return False
+
     def word(self, word, assignment=False):
         # Only unquoted expansion bytes split fields. A quoted empty
         # string creates a field, while an unquoted empty value does not.
@@ -413,6 +417,9 @@ class Evaluator:
             elif kind != "SglQuoted":
                 value = self.expand(part, False)
             if not assignment and kind not in ("SglQuoted", "DblQuoted"):
+                if self.is_plain(value):
+                    current = join([current or "", value])
+                    continue
                 if not isinstance(value, str):
                     raise Keep("unquoted runtime expansion")
                 if re.search(r"[*?\[]", value) and "noglob" not in self.options:
