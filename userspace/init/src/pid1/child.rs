@@ -456,6 +456,7 @@ fn command_line(
         exec.call_filter.is_none()
             && exec.pam_name.is_none()
             && exec.bounding.is_none()
+            && exec.ambient == 0
             && exec.sandbox.secure_bits == 0
             && script::ordinary_environment(&environment)
     });

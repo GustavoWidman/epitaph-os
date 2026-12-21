@@ -433,6 +433,11 @@ impl Service {
             return Some("no ExecStart=, which only RemainAfterExit=yes allows".to_string());
         }
         if self.kind != Type::Oneshot {
+            for command in &mut self.start {
+                if command.script.as_ref().is_some_and(|s| s.may_wait()) {
+                    command.script = None;
+                }
+            }
             if self.start.is_empty() {
                 return Some("no ExecStart=".to_string());
             }

@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from snippets import parse_bash
-from unit_scripts import Closure, PHASES, convert, encode, rewrite
+from unit_scripts import Closure, Keep, PHASES, convert, encode, rewrite
 
 
 SHELL = "/nix/store/bash/bin/bash"
@@ -326,11 +326,36 @@ true; :; exec tool end;'''
         self.assertEqual(rewrite(unit, SHELL, closure, "/true", programs=programs),
                          (unit, [("start", "executable needs the shell")]))
         self.tool.write_bytes(b"#!/bin/sh\n")
-        for setting in ("SystemCallFilter=~fork", "PAMName=login", "EnvironmentFile=/run/env"):
+        for setting in ("SystemCallFilter=~fork", "AmbientCapabilities=CAP_DAC_OVERRIDE",
+                        "PAMName=login", "EnvironmentFile=/run/env"):
             original = unit + setting + "\n"
             actual, kept = rewrite(original, SHELL, closure, "/true", programs=programs)
             self.assertEqual(actual, original)
             self.assertTrue(kept)
+
+    def test_long_running_start(self):
+        closure = Closure([self.bin])
+        for body, safe in [
+            ("x=one; tool", False),
+            ("if test -f flag; then exec tool; fi", True),
+            ("if test -f flag; then exec tool; else tool; fi", False),
+            ("tool; if test -f flag; then exec tool; fi", False),
+            ("if test -f flag; then tool; fi; exec tool", True),
+            ("if test -f flag; then tool || true; fi", False),
+            ("if test -f flag; then tool; exec tool; else exec tool; fi", True),
+        ]:
+            for kind in (None, "simple", "exec", "notify", "oneshot"):
+                with self.subTest(body=body, kind=kind):
+                    settings = {"Environment": [f"PATH={self.bin}"]}
+                    if kind:
+                        settings["Type"] = [kind]
+                    args = (PLAIN + body + "\n", SHELL, closure, settings)
+                    convert(*args, "ExecStartPre", "", runtime=True)
+                    if safe or kind == "oneshot":
+                        convert(*args, "ExecStart", "", runtime=True)
+                    else:
+                        with self.assertRaisesRegex(Keep, "non-oneshot"):
+                            convert(*args, "ExecStart", "", runtime=True)
 
     def test_bash_equivalence(self):
         # A shebang would replace argv[0] with the path to the script.
