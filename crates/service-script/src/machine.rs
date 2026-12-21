@@ -592,11 +592,25 @@ where
                 self.set(slot, expand::literal_pattern(&self.expand(value)?));
                 self.status
             }
-            Step::Match(value, pattern, shell) => i32::from(!expand::matches(
+            Step::Match(value, pattern, shell, test) => i32::from(!expand::matches(
                 &self.env,
                 shell,
                 &self.expand(value)?,
                 &self.expand(pattern)?,
+                *test,
+            )?),
+            Step::Order(before, left, right, shell) => i32::from(!super::compare::ordered(
+                &self.env,
+                shell,
+                *before,
+                &self.expand(left)?,
+                &self.expand(right)?,
+            )?),
+            Step::Regex(value, regex, shell) => i32::from(!super::compare::regex(
+                &self.env,
+                shell,
+                &self.expand(value)?,
+                regex,
             )?),
             Step::Arithmetic(dest, expr) => {
                 let text = self.expand(expr)?;
@@ -813,7 +827,7 @@ where
                     a = left.to_string().into();
                     b = right.to_string().into();
                 }
-                compare(*op, &a, &b, *double)
+                super::compare::compare(*op, &a, &b, *double)
             }
             Step::For(name, items, body) => {
                 // Bash expands the complete list before the first iteration.
@@ -914,41 +928,6 @@ where
         }
         self.sequence(body)
     }
-}
-
-fn compare(op: Comparison, a: &OsStr, b: &OsStr, double: bool) -> i32 {
-    use Comparison::*;
-    let number = |text: &OsStr| {
-        text.to_str()?
-            .trim_matches([' ', '\t', '\n'])
-            .parse::<i64>()
-            .ok()
-    };
-    let result = match op {
-        Same => a == b,
-        Different => a != b,
-        _ => {
-            let (Some(a), Some(b)) = (number(a), number(b)) else {
-                let bad = if number(a).is_none() { a } else { b };
-                let _ = writeln!(
-                    io::stderr(),
-                    "test: {}: integer expected",
-                    bad.to_string_lossy()
-                );
-                return if double { 1 } else { 2 };
-            };
-            match op {
-                Eq => a == b,
-                Ne => a != b,
-                Lt => a < b,
-                Le => a <= b,
-                Gt => a > b,
-                Ge => a >= b,
-                _ => unreachable!(),
-            }
-        }
-    };
-    i32::from(!result)
 }
 
 #[cfg(test)]

@@ -16,8 +16,10 @@ CASES = ("^", "^^", ",", ",,")
 SLICES = (":", "::")
 UNARY = "-a -b -c -d -e -f -g -h -k -L -n -p -r -s -S -u -w -x -z".split()
 BINARY = "= == != < > -nt -ot -ef -eq -ne -lt -le -gt -ge".split()
-DOUBLE = "-e -f -d -h -L -s -r -w -x -z -n".split()
+DOUBLE = "-e -f -d -h -L -s -r -w -x -z -n -b -c -p -S -g -u -k -O -G".split()
 COMPARE = "= == != -eq -ne -lt -le -gt -ge".split()
+ORDER = "< > -nt -ot -ef".split()
+REGEXES = ["^a", "a$", "^[a-z]+$", "[^a-c]*x?$", "a.c", "^a*b?", ".", "^[A-Za-z0-9_-]+$", "^[^b]+$", "b[c/]?a", "^.?$"]
 PREFIX = "++ -- + - ! ~".split()
 INFIX = "+ - * / % ** << >> < > <= >= == != & ^ | && || ,".split()
 ASSIGN = "= += -= *= /= %= <<= >>= &= ^= |=".split()
@@ -27,7 +29,7 @@ PATTERNS = ["", "a", "b", "#", "%", "#a", "%c", "*", "?", "[a-z]", "[!b]", "&",
             r"\&", r"\\&", r"\/", '"#"', "'%'", '"*"', "'?'", "'&'", '"&"', "'/'",
             "$p", '"$p"', "$(echo a)", "'a b'"]
 OFFSETS = ["0", "1", " -1", " -2", "n", "$n", "n + 1", "(n)", " -n", "99", "08", "m", "n/0", "$(echo 1)", "$p", "${#x}"]
-VALUES = ["", "a", "abcabc", "a&b", "#a", "%c", "&", "*", "?", "[a]", "a/b", "a b", "éa",
+VALUES = ["", "a", "abcabc", "+(a|b)", "a&b", "#a", "%c", "&", "*", "?", "[a]", "a/b", "a b", "éa",
           "a:b", "ABC", "Éa", "1", "010", "0x10", "08", "\\", r"\&", r"\\&", r"\*", "a\\b"]
 ESCAPES = [r"\a", r"\b", r"\e", r"\E", r"\f", r"\n", r"\r", r"\t", r"\v", r"\\",
            r"\c", r"\0", r"\101", r"\077", r"\x41", r"\u0042", r"\U00000043", r"\u00e9", r"\q"]
@@ -163,8 +165,7 @@ class Grammar:
         count = self.rng.randrange(9)
         left, right = self.word(1), self.word(1)
         if self.rng.randrange(4) == 0:
-            expr = pick([f"{pick(DOUBLE)} {left}", f"{left} {pick(COMPARE)} {right}"])
-            return "[[ " + pick(["", "! "]) + expr + " ]]"
+            return f"[[ {self.condition(self.rng.randrange(3))} ]]" + pick(["", " || echo $?"]) + "; echo \"$? $x\""
         # These unary tests need state the interpreter does not model.
         # Exercise the build-time rejection after split words, too.
         if count == 8 and self.rng.randrange(4) == 0:
@@ -190,6 +191,18 @@ class Grammar:
             words = pick([[pick(UNARY), left], [left, shlex.quote(pick(BINARY)), right]])
         command = pick(["test @", "[ @ ]"]).replace("@", " ".join(words))
         return setup + command + ' && echo yes || echo "$?"'
+
+    def condition(self, depth):
+        pick = self.rng.choice
+        if depth and self.rng.randrange(4):
+            left, right = self.condition(depth - 1), self.condition(depth - 1)
+            return pick([f"{left} && {right}", f"{left} || {right}", f"( {left} )", f"! {left}",
+                         f"! ( {left} || {right} )", f"( {left} || {right} ) && ! {left}"])
+        left, right = self.word(1), self.word(1)
+        return pick(["", "! "]) + pick([
+            left, f"{pick(DOUBLE)} {left}", f"{pick(DOUBLE)} {pick(['a', 'dir', '/dev/null', 'alias'])}",
+            f"{left} {pick(COMPARE)} {right}", f"{left} {pick(ORDER)} {right}", f"a -nt {pick(['Z', 'none'])}",
+            f"{left} =~ {pick(REGEXES)}"])
 
     def arithmetic(self):
         pick = self.rng.choice

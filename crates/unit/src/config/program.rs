@@ -52,7 +52,11 @@ pub enum Step {
     Unset(String),
     Environment(Vec<(String, Word)>, Vec<Step>),
     Arithmetic(Option<String>, Word),
-    Match(Word, Word, String),
+    /// The flag marks the pattern of a [[ test, not of a case.
+    Match(Word, Word, String, bool),
+    /// Whether the first word sorts before the second one, or after it.
+    Order(bool, Word, Word, String),
+    Regex(Word, Regex, String),
     LiteralPattern(String, Word),
     LiteralReplacement(String, Word),
     Parameter(Box<Parameter>),
@@ -80,6 +84,61 @@ pub struct Parameter {
     pub replacement: Word,
     pub prepare: Vec<Step>,
     pub shell: String,
+}
+
+/// A regular expression made only of single characters and bracket
+/// expressions which may repeat.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Regex {
+    pub text: String,
+    pub start: bool,
+    pub end: bool,
+    /// Each is a shell pattern for one character with the least number of
+    /// times it occurs and whether it can occur more often than once.
+    pub atoms: Vec<(String, bool, bool)>,
+}
+
+impl Regex {
+    fn parse(text: &str) -> Option<Self> {
+        let start = text.strip_prefix('^');
+        let mut rest = start.unwrap_or(text);
+        let end = rest.strip_suffix('$');
+        rest = end.unwrap_or(rest);
+        let mut atoms = Vec::new();
+        while let Some(first) = rest.chars().next() {
+            let size = match first {
+                '[' => {
+                    let members = rest[1..].strip_prefix('^').unwrap_or(&rest[1..]);
+                    let size = members.find(']').filter(|n| *n > 0)?;
+                    if members[..size].contains(['[', '\\', '!', '^']) {
+                        return None;
+                    }
+                    rest.len() - members.len() + size + 1
+                }
+                '*' | '+' | '?' | '(' | ')' | '{' | '}' | '|' | '\\' | '^' | '$' | ']' => {
+                    return None
+                }
+                first if first.is_ascii() => 1,
+                _ => return None,
+            };
+            let (atom, tail) = rest.split_at(size);
+            let atom = if atom == "." { "?" } else { atom };
+            let (least, more) = match tail.chars().next() {
+                Some('*') => (false, true),
+                Some('+') => (true, true),
+                Some('?') => (false, false),
+                _ => (true, false),
+            };
+            atoms.push((atom.into(), least, more));
+            rest = &tail[usize::from((least, more) != (true, false))..];
+        }
+        Some(Self {
+            text: text.into(),
+            start: start.is_some(),
+            end: end.is_some(),
+            atoms,
+        })
+    }
 }
 
 /// How a line of set -x shows its words.
@@ -519,7 +578,23 @@ fn decode_steps(value: &Value, depth: usize, root: &str) -> Option<Vec<Step>> {
                 word(expr)?,
             ),
             ("match", [value, pattern, path]) => {
-                Step::Match(word(value)?, word(pattern)?, shell(path)?)
+                Step::Match(word(value)?, word(pattern)?, shell(path)?, false)
+            }
+            ("match", [value, pattern, path, Value::Bool(true)]) => {
+                Step::Match(word(value)?, word(pattern)?, shell(path)?, true)
+            }
+            ("order", [op, left, right, path]) => Step::Order(
+                match string(op)? {
+                    "<" => true,
+                    ">" => false,
+                    _ => return None,
+                },
+                word(left)?,
+                word(right)?,
+                shell(path)?,
+            ),
+            ("regex", [value, text, path]) => {
+                Step::Regex(word(value)?, Regex::parse(string(text)?)?, shell(path)?)
             }
             ("literal-replacement", [dest, value]) => {
                 Step::LiteralReplacement(slot(dest)?, word(value)?)
@@ -718,6 +793,8 @@ impl Program {
                     Step::Fields(..)
                     | Step::Parameter(_)
                     | Step::Match(..)
+                    | Step::Order(..)
+                    | Step::Regex(..)
                     | Step::Print(..)
                     | Step::Trace(..)
                     | Step::Open(_) => Some(true),
@@ -861,6 +938,39 @@ mod tests {
     }
 
     #[test]
+    fn parses_regular_expressions() {
+        let regex = Regex::parse("^a[^b-d]+.*x?$").unwrap();
+        assert!(regex.start && regex.end);
+        let atom = |text: &str, least, more| (text.to_string(), least, more);
+        assert_eq!(
+            regex.atoms,
+            [
+                atom("a", true, false),
+                atom("[^b-d]", true, true),
+                atom("?", false, true),
+                atom("x", false, false),
+            ]
+        );
+        for bad in [
+            "*a",
+            "a**",
+            "a+?",
+            "(a)",
+            "a|b",
+            "a{2}",
+            "[a",
+            "[]",
+            "[]a]",
+            "[[:alpha:]]",
+            "\\.",
+            "a^",
+            "é",
+        ] {
+            assert!(Regex::parse(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
     fn validates_expansion_steps() {
         assert!(decode(r#"[["test-argv",[[["%1"]],"=","x"]]]"#).is_some());
         for bad in [
@@ -872,6 +982,9 @@ mod tests {
             r#"[["fields","@1",[["split","a"]],"/other/bash",0]]"#,
             r#"[["fields","@1",[["other","a"]],"/nix/store/bash",0]]"#,
             r#"[["match","x","?","/other/bash"]]"#,
+            r#"[["order","=","a","b","/nix/store/bash"]]"#,
+            r#"[["order","<","a","b","/other/bash"]]"#,
+            r#"[["regex","a","(b)","/nix/store/bash"]]"#,
             r#"[["arith","ordinary","2+2"]]"#,
             r#"[["nounset",1]]"#,
             r#"[["trace","other","+ ",["a"],"/nix/store/bash"]]"#,

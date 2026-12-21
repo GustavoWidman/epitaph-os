@@ -64,6 +64,12 @@ pub fn kill(pid: Pid, signal: i32) -> io::Result<()> {
     check(unsafe { libc::kill(pid, signal) }).map(drop)
 }
 
+/// The user and group that decide access to files.
+pub fn effective_ids() -> (u32, u32) {
+    // SAFETY: neither call takes arguments, and neither can fail.
+    unsafe { (libc::geteuid(), libc::getegid()) }
+}
+
 pub fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     let mut pair = [-1; 2];
     // SAFETY: the kernel writes two fresh descriptors into pair.

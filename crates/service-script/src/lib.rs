@@ -1,6 +1,7 @@
 //! Run a folded wrapper with the service's credentials and locks in force.
 
 mod arithmetic;
+mod compare;
 mod echo;
 mod expand;
 mod input;
