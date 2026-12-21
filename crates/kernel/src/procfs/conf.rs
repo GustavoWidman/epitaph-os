@@ -29,6 +29,7 @@ impl Family {
         v4.iter()
             .map(|s| s.name())
             .chain(v6.iter().map(|s| s.name()))
+            .chain((self == Family::V6).then_some("stable_secret"))
     }
 
     /// The place of the setting `name`.
@@ -108,11 +109,27 @@ pub(super) fn value(config: &Config, family: Family, whose: Whose, at: usize) ->
 }
 
 pub(super) fn read(family: Family, whose: Whose, at: usize) -> Result<Vec<u8>> {
+    if family == Family::V6 && at == V6::ALL.len() {
+        let config = Net::current().config();
+        let addr = config.stable_secret(whose).ok_or(Errno::EIO)?;
+        let [a, b, c, d, e, f, g, h] = addr.segments();
+        return Ok(
+            format!("{a:04x}:{b:04x}:{c:04x}:{d:04x}:{e:04x}:{f:04x}:{g:04x}:{h:04x}\n")
+                .into_bytes(),
+        );
+    }
     let value = value(&Net::current().config(), family, whose, at);
     Ok(text(value.ok_or(Errno::ENOENT)?).into_bytes())
 }
 
 pub(super) fn write(family: Family, whose: Whose, at: usize, text: &[u8]) -> Result<()> {
+    if family == Family::V6 && at == V6::ALL.len() {
+        let secret = core::str::from_utf8(text)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .ok_or(Errno::EIO)?;
+        return Net::current().change(|draft| draft.set_secret(whose, secret));
+    }
     let value = parse(text)?;
     Net::current().change(|draft| match family {
         Family::V4 => draft.configure_v4(whose, V4::ALL[at], value),

@@ -508,6 +508,9 @@ impl Inode for ProcInode {
             Node::File(File::Pid(_, file)) => (pid::permissions(file), 1),
             Node::File(File::NextId { whose, .. }) => (whose.permissions(), 1),
             Node::File(File::Pressure { .. }) => (0o666, 1),
+            Node::File(File::Conf(conf::Family::V6, _, at)) if at == net::conf::V6::ALL.len() => {
+                (0o600, 1)
+            }
             Node::File(File::Private { .. }) => (0o600, 1),
             Node::File(File::Own { .. }) => (0o400, 1),
             Node::File(File::Trigger { .. }) => (0o200, 1),

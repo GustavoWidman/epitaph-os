@@ -116,7 +116,7 @@ settings! {
         Autoconf = "autoconf",
         DisableIpv6 = "disable_ipv6",
         RouterSolicitations = "router_solicitations",
-        /// How link-local addresses are made: from the MAC, 0, or not, 1.
+        /// EUI-64, none, stable privacy, or a random stable secret.
         AddrGenMode = "addr_gen_mode",
         ProxyNdp = "proxy_ndp",
         AcceptDad = "accept_dad",
@@ -329,7 +329,7 @@ impl Shared<Values6> {
         links: impl Iterator<Item = (u32, &'a mut Values6)>,
     ) {
         let at = setting as usize;
-        let everywhere = matches!(setting, V6::Forwarding | V6::DisableIpv6);
+        let everywhere = matches!(setting, V6::Forwarding | V6::DisableIpv6 | V6::AddrGenMode);
         match whose {
             Whose::All => {
                 self.all.choose(at, value);

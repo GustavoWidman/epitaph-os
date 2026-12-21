@@ -46,6 +46,7 @@ pub mod address_flags {
     pub const SECONDARY: u32 = 0x01;
     pub const TEMPORARY: u32 = SECONDARY;
     pub const HOMEADDRESS: u32 = 0x10;
+    pub const STABLE_PRIVACY: u32 = 0x800;
     pub const MANAGETEMPADDR: u32 = 0x100;
     pub const NODAD: u32 = 0x02;
     pub const DEPRECATED: u32 = 0x20;
@@ -73,6 +74,15 @@ pub const MAX_ADVERTISED_ROUTES: usize = 32;
 /// Linux's default `txqueuelen`, and its `IFALIASZ`.
 pub const QUEUE_LEN: u32 = 1000;
 pub const MOST_ALIAS: usize = 256;
+
+#[derive(Clone, Copy)]
+struct Secret(Ipv6Addr);
+
+impl core::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Secret")
+    }
+}
 
 /// A link as configured.
 #[derive(Clone, Debug)]
@@ -105,6 +115,8 @@ pub struct Link {
     pub conf4: Values4,
     pub conf6: Values6,
     desync: Option<u32>,
+    secret: Option<Secret>,
+    permanent_mac: Mac,
 }
 
 /// What a packet socket asks a link to receive.
@@ -135,6 +147,12 @@ impl Link {
     /// A link that is down and that nobody asked anything of.
     pub fn new(interface: Arc<Interface>, mtu: usize) -> Link {
         Link {
+            permanent_mac: if matches!(interface.what(), What::Card) {
+                interface.mac
+            } else {
+                Mac::ZERO
+            },
+            secret: None,
             interface,
             flags: 0,
             mtu,
@@ -384,6 +402,7 @@ pub struct Config {
     /// The settings of all interfaces and of new ones.
     pub conf4: Shared<Values4>,
     pub conf6: Shared<Values6>,
+    default_secret: Option<Secret>,
 }
 
 /// Where packets to a destination go, as the route says.
@@ -410,6 +429,15 @@ impl Path {
 }
 
 impl Config {
+    pub fn stable_secret(&self, whose: Whose) -> Option<Ipv6Addr> {
+        match whose {
+            Whose::All => None,
+            Whose::Default => self.default_secret,
+            Whose::Interface(index) => self.link(index)?.secret,
+        }
+        .map(|s| s.0)
+    }
+
     pub fn link(&self, index: u32) -> Option<&Link> {
         let at = self.links.binary_search_by_key(&index, Link::index);
         at.ok().map(|at| &self.links[at])
@@ -708,6 +736,14 @@ impl Draft {
     pub fn add_link(&mut self, mut link: Link) {
         link.conf4 = self.config.conf4.of_new();
         link.conf6 = self.config.conf6.of_new();
+        link.secret = self.config.default_secret;
+        if link.secret.is_some() {
+            link.conf6.set(V6::AddrGenMode, 2);
+        }
+        if link.interface.kind == Kind::Bare {
+            link.conf6.set(V6::AcceptDad, -1);
+            link.conf6.set(V6::UseTempaddr, -1);
+        }
         let index = link.index();
         self.config.links.push(link);
         self.config.links.sort_unstable_by_key(Link::index);
@@ -1022,24 +1058,65 @@ impl Draft {
         self.effects.push(Effect::SolicitRouters(interface.clone()));
     }
 
-    /// Gives `link` its link-local address: the one its MAC makes, or one
-    /// that nobody else has for a link without MACs.
+    pub fn set_secret(&mut self, whose: Whose, secret: Ipv6Addr) -> Result<(), Errno> {
+        match whose {
+            Whose::All => return Err(Errno::EIO),
+            Whose::Default => {
+                self.config.default_secret = Some(Secret(secret));
+                for link in &mut self.config.links {
+                    link.conf6.set(V6::AddrGenMode, 2);
+                }
+            }
+            Whose::Interface(index) => {
+                let link = self.link_mut(index)?;
+                link.secret = Some(Secret(secret));
+                link.conf6.set(V6::AddrGenMode, 2);
+            }
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
+    fn stable_address(&self, link: &Link, prefix: Ipv6Addr, count: u8) -> Option<Ipv6Addr> {
+        let secret = link.secret.or(self.config.default_secret)?;
+        slaac::stable(prefix, secret.0, link.permanent_mac, count)
+    }
+
+    /// A TUN has no EUI. Pick a secret once and keep it across down/up.
     fn add_link_local(&mut self, link: &Link) {
         let interface = &link.interface;
-        let formed = match interface.kind {
-            Kind::Bare => {
-                let mut bytes = [0; 8];
-                crate::random::fill(&mut bytes);
-                Ipv6Addr::from((0xfe80 << 112) | u128::from(u64::from_be_bytes(bytes)))
-            }
-            _ if interface.mac.is_zero() => return,
-            _ => slaac::link_local(interface.mac),
-        };
-        if link.conf6.get(V6::AddrGenMode) != 0 {
+        let index = link.index();
+        let Ok(current) = self.link_mut(index) else {
             return;
+        };
+        if interface.kind == Kind::Bare && current.conf6.get(V6::AddrGenMode) == 0 {
+            current.conf6.set(V6::AddrGenMode, 3);
         }
-        let mut address = Address::permanent(link.index(), interface.name, formed.into(), 64);
+        let mode = current.conf6.get(V6::AddrGenMode);
+        if mode == 3 && current.secret.is_none() {
+            let mut bytes = [0; 16];
+            crate::random::fill(&mut bytes);
+            current.secret = Some(Secret(bytes.into()));
+        }
+        let Some(link) = self.config.link(index) else {
+            return;
+        };
+        let formed = match mode {
+            0 if !interface.mac.is_zero() => slaac::link_local(interface.mac),
+            2 | 3 => {
+                let prefix = Ipv6Addr::from(0xfe80u128 << 112);
+                let Some(addr) = self.stable_address(link, prefix, 0) else {
+                    return;
+                };
+                addr
+            }
+            _ => return,
+        };
+        let mut address = Address::permanent(index, interface.name, formed.into(), 64);
         address.protocol = address_protocol::LINK_LOCAL;
+        if mode >= 2 {
+            address.flags |= address_flags::STABLE_PRIVACY;
+        }
         self.insert_address(address);
     }
 
@@ -1073,11 +1150,19 @@ impl Draft {
     /// addresses and routes with `disable_ipv6`, and gets those every
     /// interface has back without; a router forgets the routers it heard.
     pub fn configure_v6(&mut self, whose: Whose, setting: V6, value: i32) -> Result<(), Errno> {
-        if setting == V6::AddrGenMode && !(0..=1).contains(&value) {
+        if setting == V6::AddrGenMode && !(0..=3).contains(&value) {
             return Err(Errno::EINVAL);
         }
         if let Whose::Interface(index) = whose {
             self.link_mut(index)?;
+        }
+        if setting == V6::AddrGenMode
+            && value == 2
+            && matches!(whose, Whose::Interface(_))
+            && self.config.stable_secret(whose).is_none()
+            && self.config.default_secret.is_none()
+        {
+            return Err(Errno::EINVAL);
         }
         let before = self.config.links.clone();
         let links = self.config.links.iter_mut();
@@ -1087,6 +1172,14 @@ impl Draft {
         for old in before {
             let index = old.index();
             let link = self.link_mut(index)?.clone();
+            if old.conf6.get(V6::AddrGenMode) != link.conf6.get(V6::AddrGenMode)
+                && link.is_up()
+                && !link.conf6.disabled()
+                && link.interface.kind != Kind::Loopback
+            {
+                self.add_link_local(&link);
+                self.add_routes_of(&link);
+            }
             match (old.conf6.disabled(), link.conf6.disabled()) {
                 (false, true) => {
                     self.drop_v6_addresses(index);
@@ -1467,7 +1560,10 @@ impl Draft {
             let Some(formed) = formed.filter(|_| on(V6::Autoconf)) else {
                 continue;
             };
-            let formed = IpAddr::V6(formed);
+            let stable = (link.conf6.get(V6::AddrGenMode) >= 2)
+                .then(|| self.stable_address(&link, formed, 0))
+                .flatten();
+            let formed = IpAddr::V6(stable.unwrap_or(formed));
             let preferred = until(now, prefix.preferred);
             if let Some(at) = self
                 .config
@@ -1503,6 +1599,11 @@ impl Draft {
                 }
                 let address = Address {
                     flags: address_flags::MANAGETEMPADDR
+                        | if stable.is_some() {
+                            address_flags::STABLE_PRIVACY
+                        } else {
+                            0
+                        }
                         | if prefix.preferred == 0 {
                             address_flags::DEPRECATED
                         } else {
@@ -1752,6 +1853,8 @@ impl Net {
             ..Config::default()
         };
         lo.conf4 = config.conf4.of_new();
+        lo.conf6.set(V6::AcceptDad, -1);
+        lo.conf6.set(V6::UseTempaddr, -1);
         config.links.push(lo);
         self.config.generation.store(1, Ordering::Release);
         self.config.published.lock().publish(config);

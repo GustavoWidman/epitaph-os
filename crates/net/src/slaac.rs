@@ -2,8 +2,14 @@
 //! interface identifier a MAC makes by modified EUI-64 (RFC 4291 appendix
 //! A), and the addresses it forms in a /64.
 
-use core::{net::Ipv6Addr,time::Duration};
-use crate::{conf::{Values6,V6},Instant};
+mod stable;
+pub use stable::stable;
+
+use crate::{
+    conf::{Values6, V6},
+    Instant,
+};
+use core::{net::Ipv6Addr, time::Duration};
 
 use crate::wire::{ethernet::Mac, ndp};
 
