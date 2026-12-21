@@ -183,6 +183,10 @@ class Words(Options):
             words = self.word(self.tilde(word))
         if len(words) == 1 and not is_list(words[0]):
             return words[0]
+        parts = [part for part in word.get("Parts", []) if part["Type"] != "CmdSubst"]
+        if contains(parts, "ArithmExp") or contains(parts, "CmdSubst"):
+            # Bash expands an ambiguous target once more for its message.
+            raise Keep("nested expansion in a redirect target")
         slot = self.slot()
         self.program.append(["target", slot, words])
         return [[slot]]
