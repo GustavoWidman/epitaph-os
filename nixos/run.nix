@@ -18,12 +18,9 @@ let
     # Without a network card there is no lease to wait for at boot.
     networking.useDHCP = lib.mkIf (!network) (lib.mkDefault false);
 
-    # QEMU's private link has one client and a fixed lease. Start DHCP
-    # immediately and skip the ARP probes for a conflicting address.
-    networking.dhcpcd.extraConfig = lib.mkIf network (lib.mkDefault ''
-      nodelay
-      noarp
-    '');
+    # QEMU's private link has one client and a fixed lease. Skip the ARP
+    # probes for a conflicting address.
+    networking.dhcpcd.extraConfig = lib.mkIf network "noarp";
 
     # The manual needs a target builder.
     documentation.enable = lib.mkDefault false;
