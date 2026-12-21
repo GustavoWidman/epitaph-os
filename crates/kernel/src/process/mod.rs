@@ -244,25 +244,40 @@ pub fn for_each(mut f: impl FnMut(&Arc<Process>)) {
 /// that jobs of the I/O workers hold for the threads they act for. Those
 /// that went leave the list when the next comes. Nothing allocates under
 /// its lock.
-static SPACES: IrqSpinLock<Vec<Weak<Mm>>> = IrqSpinLock::new(Vec::new());
+static SPACES: IrqSpinLock<Spaces> = IrqSpinLock::new(Spaces {
+    came: 0,
+    known: Vec::new(),
+});
+
+struct Spaces {
+    /// How many there ever were.
+    came: u64,
+    /// Each with how many came before it, in that order.
+    known: Vec<(u64, Weak<Mm>)>,
+}
 
 /// Puts `mm` in [`SPACES`].
 fn register(mm: &Arc<Mm>) {
-    let mut room: Vec<Weak<Mm>> = Vec::new();
+    let mut room = Vec::new();
     loop {
-        let mut spaces = SPACES.lock();
-        spaces.retain(|known| known.strong_count() > 0);
+        let mut held = SPACES.lock();
+        let Spaces {
+            came,
+            known: spaces,
+        } = &mut *held;
+        spaces.retain(|(_, known)| known.strong_count() > 0);
         if spaces.len() == spaces.capacity() && room.capacity() > spaces.len() {
             // The old list, empty, goes once the lock is let go.
-            room.append(&mut spaces);
-            core::mem::swap(&mut *spaces, &mut room);
+            room.append(spaces);
+            core::mem::swap(spaces, &mut room);
         }
         if spaces.len() < spaces.capacity() {
-            spaces.push(Arc::downgrade(mm));
+            spaces.push((*came, Arc::downgrade(mm)));
+            *came += 1;
             return;
         }
         let wanted = (spaces.len() + 1).max(16) * 2;
-        drop(spaces);
+        drop(held);
         room = Vec::with_capacity(wanted);
     }
 }
@@ -273,24 +288,45 @@ fn register(mm: &Arc<Mm>) {
 /// `exit` goes, with its pages and its slots in swap, when that thread
 /// lets go of it, and not when a walk that happened to run ends.
 pub fn spaces() -> Vec<Weak<Mm>> {
+    spaces_after(0).0
+}
+
+/// [`spaces`] but for the first `before` that came, and how many had come.
+fn spaces_after(before: u64) -> (Vec<Weak<Mm>>, u64) {
     let mut spaces: Vec<Weak<Mm>> = Vec::new();
     loop {
-        let known = SPACES.lock().len();
-        spaces.reserve(known);
-        let list = SPACES.lock();
-        if list.len() <= spaces.capacity() {
+        let count = |held: &Spaces| {
+            let old = held.known.partition_point(|&(place, _)| place < before);
+            held.known.len() - old
+        };
+        let wanted = count(&SPACES.lock());
+        spaces.reserve(wanted);
+        let held = SPACES.lock();
+        let wanted = count(&held);
+        if wanted <= spaces.capacity() {
             // Within the room reserved above: nothing allocates.
-            spaces.extend(list.iter().cloned());
-            return spaces;
+            let new = &held.known[held.known.len() - wanted..];
+            spaces.extend(new.iter().map(|(_, mm)| mm.clone()));
+            return (spaces, held.came);
         }
     }
 }
 
 /// Calls `f` once on every address space that is still there when its
 /// turn comes, with no lock held, keeping only that one alive meanwhile.
+/// A child that `fork` made of one before its turn came has a turn too.
 pub fn for_each_mm(mut f: impl FnMut(&Arc<Mm>)) {
-    for mm in spaces().iter().filter_map(Weak::upgrade) {
-        f(&mm);
+    let mut seen = 0;
+    loop {
+        let (spaces, came) = spaces_after(seen);
+        if came == seen {
+            return;
+        }
+        spaces
+            .iter()
+            .filter_map(Weak::upgrade)
+            .for_each(|mm| f(&mm));
+        seen = came;
     }
 }
 
@@ -1032,7 +1068,9 @@ impl Mm {
 
     /// What a child of `fork` starts with.
     pub fn fork(&self) -> Result<Arc<Mm>, abi::Errno> {
-        let child = Mm::new(self.with(|space| space.fork())?);
+        // Who changes the entries of every address space, as writeback does,
+        // knows of the child by the time that it gets to this one.
+        let child = self.with(|space| space.fork().map(Mm::new))?;
         let barriers = self.barriers.load(Ordering::Relaxed);
         child.barriers.store(barriers, Ordering::Relaxed);
         Ok(child)
