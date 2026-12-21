@@ -1,0 +1,254 @@
+//! A folded service wrapper. The file contains [version, fragment, line,
+//! bindings, steps]. Matching the entire fragment also checks the values
+//! used to expand variables and resolve bare command names at build time.
+
+use crate::json::{self, Value};
+use crate::value::Exit;
+use crate::words::{self, Environment};
+
+pub const MAX_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Program {
+    bindings: Vec<(String, String)>,
+    steps: Vec<Step>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Step {
+    Run(Mode, String, Vec<String>),
+    If(Test, String, Vec<Step>, Vec<Step>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Run,
+    Ignore,
+    Exec,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Test {
+    Exists,
+    File,
+    Directory,
+    Link,
+    Nonempty,
+    Read,
+    Write,
+    Execute,
+}
+
+pub(super) fn store_path(path: &str) -> bool {
+    path.strip_prefix("/nix/store/").is_some_and(|rest| {
+        rest.contains('/') && rest.split('/').all(|s| !matches!(s, "" | "." | ".."))
+    })
+}
+
+fn string(value: &Value) -> Option<&str> {
+    match value {
+        Value::String(s) if !s.contains('\0') => Some(s),
+        _ => None,
+    }
+}
+
+fn decode_steps(value: &Value, depth: usize) -> Option<Vec<Step>> {
+    let Value::Array(steps) = value else {
+        return None;
+    };
+    if depth > 16 {
+        return None;
+    }
+    let mut result = Vec::new();
+    for step in steps {
+        let Value::Array(fields) = step else {
+            return None;
+        };
+        result.push(match fields.as_slice() {
+            [op, path, Value::Array(argv)] if !argv.is_empty() && store_path(string(path)?) => {
+                let mode = match string(op)? {
+                    "run" => Mode::Run,
+                    "ignore" => Mode::Ignore,
+                    "exec" if result.len() + 1 == steps.len() => Mode::Exec,
+                    _ => return None,
+                };
+                let args = argv
+                    .iter()
+                    .map(|v| Some(string(v)?.to_string()))
+                    .collect::<Option<_>>()?;
+                Step::Run(mode, string(path)?.to_string(), args)
+            }
+            [op, test, path, yes, no] if string(op)? == "if" => {
+                let test = match string(test)? {
+                    "-e" => Test::Exists,
+                    "-f" => Test::File,
+                    "-d" => Test::Directory,
+                    "-h" | "-L" => Test::Link,
+                    "-s" => Test::Nonempty,
+                    "-r" => Test::Read,
+                    "-w" => Test::Write,
+                    "-x" => Test::Execute,
+                    _ => return None,
+                };
+                Step::If(
+                    test,
+                    string(path)?.to_string(),
+                    decode_steps(yes, depth + 1)?,
+                    decode_steps(no, depth + 1)?,
+                )
+            }
+            _ => return None,
+        });
+    }
+    Some(result)
+}
+
+impl Program {
+    pub(super) fn decode(data: &str, fragment: &str, line: usize) -> Option<Self> {
+        if data.len() > MAX_BYTES {
+            return None;
+        }
+        let Value::Array(fields) = json::parse(data).ok()? else {
+            return None;
+        };
+        let [Value::Unsigned(1), source, Value::Unsigned(position), Value::Object(values), steps] =
+            fields.as_slice()
+        else {
+            return None;
+        };
+        if string(source)? != fragment || *position != line as u64 {
+            return None;
+        }
+        let mut bindings = Vec::new();
+        for (name, value) in values {
+            if !words::is_variable(name) {
+                return None;
+            }
+            bindings.push((name.clone(), string(value)?.to_string()));
+        }
+        Some(Self {
+            bindings,
+            steps: decode_steps(steps, 0)?,
+        })
+    }
+
+    /// Bash retains the export attribute on assignment to an imported name.
+    pub fn assign(&self, environment: &mut Environment) {
+        for (name, value) in &self.bindings {
+            if let Some(old) = environment.get_mut(name) {
+                old.clone_from(value);
+            }
+        }
+    }
+
+    /// A successful exec never returns. An error setting up a run is fatal
+    /// even where the shell would ignore the program's exit status.
+    pub fn run<E>(
+        &self,
+        test: impl Fn(Test, &str) -> bool,
+        mut launch: impl FnMut(Mode, &str, &[String]) -> Result<Exit, E>,
+    ) -> Result<i32, E> {
+        let mut pending = vec![self.steps.iter()];
+        while let Some(steps) = pending.last_mut() {
+            match steps.next() {
+                None => {
+                    pending.pop();
+                }
+                Some(Step::If(op, path, yes, no)) => {
+                    pending.push(if test(*op, path) { yes } else { no }.iter());
+                }
+                Some(Step::Run(mode, path, argv)) => {
+                    let exit = launch(*mode, path, argv)?;
+                    if *mode != Mode::Ignore && exit != Exit::SUCCESS {
+                        return Ok(match exit {
+                            Exit::Status(code) => code,
+                            Exit::Signal { signal, .. } => 128 + signal,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode(steps: &str) -> Option<Program> {
+        let data = format!(r#"[1,"unit",3,{{"args":"new","local":"one"}},{steps}]"#);
+        Program::decode(&data, "unit", 3)
+    }
+
+    #[test]
+    fn validates_before_running_any_steps() {
+        let data = r#"[1,"unit",3,{},[]]"#;
+        assert!(Program::decode(data, "unit", 3).is_some());
+        assert!(Program::decode(data, "edited", 3).is_none());
+        assert!(Program::decode(data, "unit", 4).is_none());
+        assert!(Program::decode(&data.replace("[1", "[2"), "unit", 3).is_none());
+        assert!(Program::decode(&format!("{data}{}", " ".repeat(MAX_BYTES)), "unit", 3).is_none());
+        for bad in [
+            r#"[["run","/bin/tool",["tool"]]]"#,
+            r#"[["run","/nix/store/pkg/tool",[]]]"#,
+            r#"[["exec","/nix/store/pkg/tool",["a\u0000"]]]"#,
+            r#"[["if","-a","file",[],[]]]"#,
+            r#"[["if","-e","file",[],[["unknown"]]]]"#,
+        ] {
+            assert!(decode(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn inherited_assignments_and_errexit() {
+        let program = decode(
+            r#"[
+            ["ignore","/nix/store/pkg/tool",["one"]],
+            ["if","-e","marker",[["run","/nix/store/pkg/tool",["two"]]],[]],
+            ["exec","/nix/store/pkg/tool",["three"]]
+        ]"#,
+        )
+        .unwrap();
+        let mut env = Environment::from([("args".into(), "old".into())]);
+        program.assign(&mut env);
+        assert_eq!(env, Environment::from([("args".into(), "new".into())]));
+        for (exit, expected) in [
+            (Exit::Status(7), 7),
+            (
+                Exit::Signal {
+                    signal: 15,
+                    core: false,
+                },
+                143,
+            ),
+        ] {
+            let mut log = Vec::new();
+            let status = program.run(
+                |_, _| true,
+                |_, _, argv| {
+                    log.push(argv[0].clone());
+                    Ok::<_, ()>(exit)
+                },
+            );
+            assert_eq!(status, Ok(expected));
+            assert_eq!(log, ["one", "two"]);
+        }
+        let mut log = Vec::new();
+        assert_eq!(
+            program.run(
+                |_, _| false,
+                |mode, _, _| {
+                    log.push(mode);
+                    Ok::<_, ()>(Exit::SUCCESS)
+                }
+            ),
+            Ok(0)
+        );
+        assert_eq!(log, [Mode::Ignore, Mode::Exec]);
+        assert_eq!(
+            program.run(|_, _| false, |_, _, _| Err("fork")),
+            Err("fork")
+        );
+    }
+}

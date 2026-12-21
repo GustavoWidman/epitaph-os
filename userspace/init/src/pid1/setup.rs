@@ -382,6 +382,16 @@ impl Files for Disk {
         Some(String::from_utf8_lossy(&bytes).into_owned())
     }
 
+    fn read_program(&self, path: &str) -> Option<String> {
+        let mut text = String::new();
+        fs::File::open(path)
+            .ok()?
+            .take(unit::config::program::MAX_BYTES as u64 + 1)
+            .read_to_string(&mut text)
+            .ok()?;
+        Some(text)
+    }
+
     fn list(&self, path: &str) -> Vec<String> {
         let entries = fs::read_dir(path).into_iter().flatten().flatten();
         entries

@@ -14,6 +14,7 @@ use crate::json::{self, Value};
 
 /// The directory at the root of a generation's snapshot.
 pub struct Tree {
+    resolved: String,
     root: Entry,
     stamp: u128,
 }
@@ -51,6 +52,7 @@ impl Tree {
         let mut hash = DefaultHasher::new();
         root.hash(&mut hash);
         Ok(Self {
+            resolved: root,
             root: Entry::parse(Value::Object(entries)).ok_or("invalid unit snapshot entry")?,
             stamp: u128::from(hash.finish()) + 1,
         })
@@ -181,6 +183,24 @@ impl<F: Files> Files for Snapshot<F> {
             Lookup::Absent => None,
             Lookup::Disk => self.disk.read(path),
         }
+    }
+
+    fn read_program(&self, path: &str) -> Option<String> {
+        // Programs live beside their fragments in the immutable directory.
+        // Their directives use the store spelling rather than the /etc link.
+        if let Some(Some(tree)) = self.tree.get() {
+            if let Some(rest) = path
+                .strip_prefix(&tree.resolved)
+                .filter(|p| p.starts_with('/'))
+            {
+                if let Lookup::Found(entry, _) = self.lookup(&format!("{}{rest}", self.directory)) {
+                    if let Contents::Text(data) = &entry.contents {
+                        return Some(data.clone());
+                    }
+                }
+            }
+        }
+        self.disk.read_program(path)
     }
 
     fn list(&self, path: &str) -> Vec<String> {
