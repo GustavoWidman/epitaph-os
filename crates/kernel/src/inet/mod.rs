@@ -125,6 +125,7 @@ pub struct Common {
     pub send_timeout: Option<Duration>,
     pub tos: u8,
     pub ttl: u8,
+    pub unicast_hops: Option<u8>,
     /// How multicast datagrams of each family leave.
     pub multicast: multicast::Options,
     pub multicast6: multicast::Options,
@@ -303,6 +304,7 @@ impl Asked {
         options.device = self.device.unwrap_or(options.device);
         options.ttl = self.ttl.unwrap_or(options.ttl);
         if let Some(ttl) = self.ttl {
+            options.unicast_hops = Some(ttl);
             options.multicast.hops = ttl;
             options.multicast6.hops = ttl;
         }
@@ -328,6 +330,7 @@ impl Default for Common {
             send_timeout: None,
             tos: 0,
             ttl: DEFAULT_TTL,
+            unicast_hops: None,
             multicast: multicast::Options::default(),
             multicast6: multicast::Options::default(),
             multicast_address: Ipv4Addr::UNSPECIFIED,
@@ -417,10 +420,15 @@ impl Common {
     }
 
     /// How many hops a packet to `dst` may take.
-    pub fn ttl_to(&self, dst: IpAddr) -> u8 {
+    fn unicast_ttl(&self, path: &Path) -> u8 {
+        path.hop_limit
+            .map_or(self.ttl, |limit| self.unicast_hops.unwrap_or(limit))
+    }
+
+    pub fn ttl_to(&self, dst: IpAddr, path: &Path) -> u8 {
         match dst.is_multicast() {
             true => self.group_options(dst).hops,
-            false => self.ttl,
+            false => self.unicast_ttl(path),
         }
     }
 
@@ -594,6 +602,8 @@ pub fn kernel_instant(at: net::Instant) -> crate::time::Instant {
 pub struct Path {
     /// A router is on it.
     gateway: bool,
+    /// The outgoing IPv6 interface default.
+    hop_limit: Option<u8>,
     /// The largest packet that gets there, as far as is known.
     pub mtu: usize,
     /// The largest that the route and its link take, whatever routers said.
@@ -648,13 +658,17 @@ fn path_with(net: &Net, mut flow: Flow, prefs: net::source::Preferences) -> Resu
         }
     }
     // What a path takes less than its link says nothing of the way back.
-    let link = config.link(path.oif).map_or(mtu, |link| link.mtu);
+    let outgoing = config.link(path.oif);
+    let link = outgoing.map_or(mtu, |link| link.ip_mtu(flow.dst));
     let advmss = match path.advmss {
         0 if mtu < link => net::ip::max_payload(flow.dst, link) - 20,
         advmss => advmss,
     };
     Ok(Path {
         gateway: path.gateway.is_some(),
+        hop_limit: outgoing
+            .filter(|_| flow.dst.is_ipv6())
+            .map(|l| l.conf6.get(net::conf::V6::HopLimit) as u8),
         mtu,
         own_mtu: path.mtu,
         advmss,

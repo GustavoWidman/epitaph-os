@@ -210,7 +210,7 @@ impl Options {
             syn_retries: self.syn_count,
             user_timeout: Duration::from_millis(self.user_timeout.into()),
             quick_ack: self.quickack,
-            ttl: self.common.ttl,
+            ttl: self.common.unicast_ttl(&path),
             tos: self.common.tos,
             offload: true,
             segment_limit: if path.local.is_some() {
@@ -1610,6 +1610,11 @@ impl TcpSocket {
             if let Phase::Connected(connection) = &mut state.phase {
                 let config = options.config(Path {
                     gateway: false,
+                    hop_limit: connection
+                        .remote()
+                        .ip()
+                        .is_ipv6()
+                        .then_some(connection.config.ttl),
                     own_mtu: connection.config.mtu,
                     mtu: connection.config.mtu,
                     advmss: connection.config.advmss,
