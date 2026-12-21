@@ -123,7 +123,23 @@ class Flow(Tests):
         return body
 
     def emit(self, step):
+        """Add a command whose failure counts."""
+        if step == ["status", 0] or step[0] == "set" and step[-1] == "ok":
+            caught = False
+        else:
+            caught = self.caught
+        if caught:
+            step = ["caught", [step]]
         self.program.append(["check", [step]] if self.checked else step)
+        if caught:
+            self.after_error_trap()
+
+    def attempt(self, *step):
+        """Add a run, which has its own mark for errexit."""
+        if self.caught:
+            self.emit(["try", *step])
+        else:
+            self.program.append(["run" if self.checked else "try", *step])
 
     def merge(self, before):
         for key in before.keys() | self.variables.keys():
@@ -380,4 +396,11 @@ class Flow(Tests):
             saved = self.variables.copy()
             parts.append(self.member(member))
             self.variables = saved
-        self.emit(["pipe", "pipefail" in self.options, parts])
+        step = ["pipe", "pipefail" in self.options, parts]
+        if self.caught and not self.checked and members[0][0].get("Cmd", {}).get("Type") == "Subshell":
+            # Bash runs the trap for the last subshell and once more for
+            # the pipeline.
+            if step[1]:
+                raise Keep("subshell at the end of a pipeline with a trap")
+            step = ["caught", [step]]
+        self.emit(step)

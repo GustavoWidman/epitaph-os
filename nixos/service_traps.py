@@ -1,10 +1,12 @@
-"""Lower exit, return and the trap which runs at the end of a shell."""
+"""Lower exit, return, the trap which runs at the end of a shell and the
+one which runs after a failed command."""
 
 import re
 
 from job_script import Keep, syntax
 from service_arrays import Arrays
 from service_flow import contains_step, discards
+from service_options import ERROR_TRAP, Settings
 from service_words import reads
 
 
@@ -22,6 +24,10 @@ class Traps(Arrays):
         self.written = set()
         # Whether the current shell may have a trap at this point.
         self.trapped = False
+        # Whether the current shell has set an ERR trap, and the names which
+        # any ERR trap of the script writes.
+        self.armed = False
+        self.error_names = set()
         # Whether errexit is ignored somewhere in a shell with a trap.
         self.lenient = False
         # Whether the last child shell had one.
@@ -36,8 +42,13 @@ class Traps(Arrays):
         super().record(name)
 
     def isolated(self, *args, substitution=False):
-        saved = self.trapped, self.lenient, self.ending, self.captured
-        self.trapped, self.lenient, self.ending, self.captured = False, False, None, self.captured or substitution
+        saved = self.trapped, self.lenient, self.ending, self.captured, self.armed
+        self.trapped, self.lenient, self.ending, self.captured, self.armed = (
+            False, False, None, self.captured or substitution, False)
+        start = self.path()
+        if ERROR_TRAP in self.options:
+            # Only the command around this shell runs the trap.
+            self.options = Settings(self.options - {ERROR_TRAP}, self.options.unknown)
         body = super().isolated(*args, substitution=substitution)
         if self.trapped and (discards(body) or (self.lenient and substitution or "errexit" not in self.options) and (
                 "nounset" in self.options or contains_step(body, demands))):
@@ -45,8 +56,30 @@ class Traps(Arrays):
             # everything around this shell.
             raise Keep("error in a subshell with a trap")
         self.left = self.trapped
-        self.trapped, self.lenient, self.ending, self.captured = saved
+        self.trapped, self.lenient, self.ending, self.captured, self.armed = saved
+        self.resume(start)
         return body
+
+    def after_error_trap(self):
+        """The trap may have run, and nothing it writes is known."""
+        for name in self.error_names:
+            self.forget(name)
+
+    def call(self, name, args):
+        if ERROR_TRAP not in self.options:
+            super().call(name, args)
+            return
+        # A function does not have the trap, which runs for its call.
+        self.options.switch(ERROR_TRAP, False)
+        with self.nested() as steps:
+            super().call(name, args)
+        self.options.switch(ERROR_TRAP, True)
+        *before, step = steps
+        if step[0] == "check":
+            # The trap runs before errexit ends the shell.
+            [step] = step[1]
+        self.program.extend(before)
+        self.emit(step)
 
     def block(self, statements, ignored):
         self.lenient |= ignored and self.trapped
@@ -74,12 +107,12 @@ class Traps(Arrays):
         return words
 
     def set_options(self, args):
-        if self.trapped:
+        if self.trapped or self.armed:
             raise Keep("shell option after a trap")
         super().set_options(args)
 
     def shopt(self, args):
-        if self.trapped:
+        if self.trapped or self.armed:
             raise Keep("shell option after a trap")
         super().shopt(args)
 
@@ -110,8 +143,13 @@ class Traps(Arrays):
         if len(args) == 1:
             args = ["-", *args]
         if (self.ending or len(args) != 2 or any(not isinstance(arg, str) for arg in args)
-                or args[1].upper() not in ("EXIT", "0") or re.fullmatch("[0-9]+|-.+", args[0])):
+                or args[1].upper() not in ("EXIT", "0", "ERR") or re.fullmatch("[0-9]+|-.+", args[0])):
             raise Keep("builtin or keyword trap")
+        if args[1].upper() == "ERR":
+            self.catch(args[0])
+            return
+        if self.armed:
+            raise Keep("both an EXIT and an ERR trap")
         errexit = "errexit" in self.options
         body = None
         if args[0] not in ("", "-"):
@@ -124,24 +162,71 @@ class Traps(Arrays):
             self.traps.append((args[0], body, self.path(), self.level, dict(self.functions)))
         self.program.append(["trap", body, errexit])
 
+    def catch(self, text):
+        """Set or remove the ERR trap."""
+        if self.trapped or self.captured:
+            raise Keep("both an EXIT and an ERR trap" if self.trapped else "ERR trap in a substitution")
+        if self.calls:
+            # It would stay after the function only if there was none.
+            raise Keep("ERR trap in a function")
+        if "errtrace" in self.options:
+            raise Keep("inherited ERR trap")
+        if text in ("", "-"):
+            self.options.switch(ERROR_TRAP, False)
+            self.program.append(["error-trap", None])
+            return
+        if self.tracing():
+            raise Keep("trace of a trap")
+        self.armed = True
+        self.options.switch(ERROR_TRAP, False)
+        body = []
+        context = self.path(), self.level, dict(self.functions)
+        self.error_names |= self.writes_of(text, *context)
+        self.traps.append((text, body, *context))
+        self.options.switch(ERROR_TRAP, True)
+        self.program.append(["error-trap", body])
+
+    def writes_of(self, text, *rest):
+        """The names a trap writes. Lowering it tells, but the steps have to
+        wait until the rest of the script is known."""
+        state = ("text", "functions", "params", "level", "trapped", "numeric", "ending", "loops", "ignored",
+                 "depth", "serial", "remaining", "space")
+        saved = {name: getattr(self, name) for name in state}
+        variables, written, path = self.variables, self.written.copy(), self.path()
+        names = set()
+        self.recording.append(names)
+        self.loops, self.ignored, self.depth = [], False, 0
+        self.lower_trap(text, *rest)
+        self.recording.pop()
+        for name, value in saved.items():
+            setattr(self, name, value)
+        self.variables, self.written = variables, written
+        self.resume(path)
+        return names
+
     def finish_traps(self):
+        for text, body, *rest in self.traps:
+            body.extend(self.lower_trap(text, *rest))
+
+    def lower_trap(self, text, path, level, known):
+        stmts = syntax(text)
         arrays = {*self.arrays, *self.dynamic}
-        for text, body, path, level, known in self.traps:
-            stmts = syntax(text)
-            if arrays and reads([stmts, *filter(None, known.values())], arrays):
-                raise Keep("array in a trap")
-            self.text = text.encode()
-            # Bash calls the function which is defined when the trap runs.
-            self.functions = {name: None if name in self.repeated else known.get(name) for name in self.functions}
-            self.variables = {name: [[name]] for name in self.written}
-            self.params = None
-            self.level = level
-            self.trapped = True
-            self.resume(path)
-            self.ending = self.slot()
-            with self.nested() as steps:
-                self.program.append(["special", self.ending, "?", []])
-                self.program.extend(self.block(stmts, False))
-            if discards(steps):
-                raise Keep("line skipped in a trap")
-            body.extend(steps)
+        if arrays and reads([stmts, *filter(None, known.values())], arrays):
+            raise Keep("array in a trap")
+        self.text = text.encode()
+        # Bash calls the function which is defined when the trap runs.
+        self.functions = {name: None if name in self.repeated else known.get(name) for name in self.functions}
+        self.variables = {name: [[name]] for name in self.written}
+        self.params = None
+        self.level = level
+        self.trapped = True
+        # A name may not have its value yet when the trap runs.
+        self.numeric = False
+        self.resume(path)
+        self.ending = self.slot()
+        with self.nested() as steps:
+            self.program.append(["special", self.ending, "?", []])
+            self.program.extend(self.block(stmts, False))
+        if discards(steps):
+            raise Keep("line skipped in a trap")
+        return steps

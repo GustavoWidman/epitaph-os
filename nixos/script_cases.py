@@ -82,6 +82,26 @@ PLACES = ["@", "f() { local x=in i=in; @; }; f", "{ @; } >out", "f() { local x=i
           "for x in p q; do @; done >out", "if @; then echo yes; fi", "@ || echo no", "f() { @; }; f || echo no", "f() { @; }; f >out",
           "(@)", "y=$(@); echo \"$y\"", "echo a | (@)", "case a in a) @ ;; esac", "f() { g() { local i=g; @; }; g; }; f",
           "while true; do @; break; done", "true && @", "if [ -f a ]; then @; fi; x=end"]
+ERRORS = ['failed="$failed $?$x"', "s=1 l=$?", 'echo "E$?$x" >&2', "caught", 'false; echo "$?"', "exit", "exit 9", 'exit "$?"',
+          "tool $x", 'x=e; echo "$?$x"', "(exit 6)", 'y=$(false); echo "$?$y"', 'if [ $? = 3 ]; then n=9; fi', '((n += 1))',
+          'for i in "$i" b; do x="$x$i"; done', "echo E | tool copy", ":", 'echo "$nope"', "x=z tool env", "tool fail >out", "exec tool ok",
+          'case $? in 1) s=one ;; *) s=other ;; esac', "tool fds", 'x="$x$?"; [ "$x" = 1 ]']
+FAILING = ["false", "(exit 3)", "tool fail", "tool fail >out", "x=z tool fail", "x=z tool fail >${unset:=out}", "tool ok >missing/a",
+           "[ a = b ]", "[[ a = b ]]", "((0))", "y=$(false)", "y=$(exit 4) z=1", "true | (exit 5)", "(exit 5) | true", "! true", "! false",
+           "{ false; }", "{ :; } >missing/a", "{ false; echo in; } >out", "false && true", "true && false", "false || false", "false || true",
+           "f() { false; return 4; }; f", "f() { false; x=in; }; f", "f() { return 6; }; f >out", "f() { :; }; f >missing/a",
+           "f() { return 6; }; f", "f() { [ a = b ] && echo in; }; f",
+           ">missing/a", "<missing/a", "exec 5<missing/a", "exec tool ok >missing/a", "read -r i </dev/null", "cd missing", "test a = b >out",
+           "(false; echo in)", "(exit 2) >out", "(:) >missing/a", "if false; then :; fi", "if true; then false; fi", "while false; do :; done",
+           "for j in 1 2; do false; done", "for j in 1 2; do [ $j = 2 ]; done", "case a in a) false ;; esac", "until true; do :; done",
+           'local z=1', 'export z=$(false)', 'echo "$((1 / 0))"', ": ${nope?gone}", "set -e; false; echo on", "( set -e; false; echo on )",
+           "y=$(set -e; false; echo on); echo $y", "printf %d x", "echo a >&9", "shopt -q nullglob", "tool copy < <(false)",
+           "a=($(false))", "a+=(b $(exit 3))", "read -ra a </dev/null", "true; false; true", "false; false", "exit 3", "exit"]
+STATES = ["PATH=$PATH:/other", "PATH=$i/bin", "umask 027", "x=changed", "caught() { echo redefined; }", 's=0', "l=0", 'x="$s$l"',
+          "for j in a b; do x=$x$j; done", 'for j in 1 2; do PATH=$PATH:$j; done; echo "$PATH$j"', "warn() { echo own; }", "warn a 'b c'",
+          'if (( l > 0 )); then echo "l$l"; fi', "(( s += l ))", "[[ $l -gt 0 ]]", 'l="n=7"; (( l > 0 ))', "read -r l <<<n=5; ((l)); echo $n",
+          'echo "$systemConfig/a"', 'if [ -e "$systemConfig" ]; then echo is; fi', 'x=${systemConfig##*/}', "cd dir", "unset l", "trap - ERR",
+          "trap '' ERR", "trap 'x=other' ERR", "if [ -f a ]; then trap 'x=some' ERR; fi", "( trap 'echo sub$?' ERR; false; echo in )"]
 DEFINITIONS = ["f() { echo 1; }; f; f() { echo 2; }; f", "if [ -f a ]; then f() { echo 3; }; f; fi", "{ f() { echo 4; }; f b; }",
                "for i in 1 2; do f() { echo \"$i$1\"; }; f \"$x\"; done", "(f() { echo sub; }; f); f() { echo out; }; f",
                "f() { g() { echo \"g$1\"; }; g \"$1\"; }; f a; f b", "x=$(f() { return 3; }; f; echo \"$?\"); echo \"$x\""]
@@ -325,7 +345,7 @@ class Grammar:
         if self.rng.randrange(4):
             group = pick([self.expansion, self.expansion, self.tests, self.arithmetic,
                           self.printing, self.reading, self.shell, self.options,
-                          self.descriptors, self.arrays, self.processes, self.traps, self.names])
+                          self.descriptors, self.arrays, self.processes, self.traps, self.names, self.errors])
             header = pick(["", "", "#strict\n", "#strict\n", "set -x\n"])
             value = shlex.quote(pick(VALUES))
             setup = pick([f"x={value}", f"export x={value}", f"x=$(printf %s {value})", "unset x"])
@@ -360,6 +380,33 @@ class Grammar:
         # A traced trap stays on Bash.
         define = pick(["set +x\n"] * 5 + [""]) + define
         return define + shape.replace("@", change).replace("#", end)
+
+    def failures(self):
+        """Commands which fail in every position, some of them in a place
+        that hides it, and what the script does in between."""
+        pick = self.rng.choice
+
+        def command():
+            kind = self.rng.randrange(8)
+            text = pick(STATES) if kind < 2 else self.statement(1) if kind == 2 else pick(FAILING)
+            if kind > 4:
+                # The generated body may define a function in a function.
+                text = pick(PLACES).replace("@", text)
+            return text + pick(["", "", '\necho "$?$x$s$l"'])
+
+        return "\n".join(command() for _ in range(self.rng.randint(1, 4)))
+
+    def errors(self):
+        """Run commands with an ERR trap."""
+        pick = self.rng.choice
+        start = pick(["", "set +e\n", "set +e\n", "set +e\n", "set -u\n", "set +e -o pipefail\n", "set -E\n"])
+        setup = 's=0 l=0 failed=\ncaught() { local r=$?; echo "c$r$x" >&2; false; return 7; }\n'
+        trap = f"trap {shlex.quote(pick(ERRORS))} ERR\n"
+        shape = pick(["@#", "@#", "@#", "(@#)", "y=$(@#); echo \"$y\"", "h() { @# }; h", "if [ -f a ]; then @fi; #", "#@#", "echo a | { @# }"])
+        body = shape.replace("@", trap)
+        while "#" in body:
+            body = body.replace("#", self.failures() + "\n", 1)
+        return start + setup + body + '\necho "$?$x$s$l$failed"'
 
     def names(self):
         pick = self.rng.choice

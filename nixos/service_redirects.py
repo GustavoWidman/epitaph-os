@@ -85,14 +85,16 @@ class Redirects(Flow):
     def compound(self, stmt):
         """Redirect more than a single command."""
         redirects = self.redirects(stmt)
-        checked, start = self.checked, self.path()
+        checked, caught, start = self.checked, self.caught, self.path()
         self.saved += 1
         body = self.block([dict(stmt, Redirs=[])], self.ignored)
         self.saved -= 1
         if not checked:
             # The body does not run if a target fails to open.
             self.resume(start, self.path())
-        self.program.append(["redirect", checked, redirects, body])
+        self.program.append(["redirect-caught" if caught else "redirect", checked, redirects, body])
+        if caught:
+            self.after_error_trap()
 
     def open(self, stmt):
         """Lower exec without a command. Its redirects last."""
