@@ -82,11 +82,22 @@ impl Name {
 }
 
 pub(super) fn literal_pattern(value: &OsStr) -> OsString {
-    let mut name = Name::default();
+    escape(value, b"*?[]!^-#%\\")
+}
+
+pub(super) fn literal_replacement(value: &OsStr) -> OsString {
+    escape(value, b"&\\")
+}
+
+fn escape(value: &OsStr, special: &[u8]) -> OsString {
+    let mut text = Vec::new();
     for &b in value.as_bytes() {
-        name.push(b, true);
+        if special.contains(&b) {
+            text.push(b'\\');
+        }
+        text.push(b);
     }
-    OsString::from_vec(name.pattern)
+    OsString::from_vec(text)
 }
 
 pub(super) fn fields(
@@ -282,7 +293,9 @@ pub(super) fn modify(
 ) -> Result<OsString, Failure> {
     let bytes = value.as_bytes();
     let pat = pattern.as_bytes();
-    if sensitive(env, bytes, pat) {
+    // Bash handles a trailing escape differently during replacement
+    // than in pattern tests. Ask it for just this expansion.
+    if sensitive(env, bytes, pat) || op.starts_with('/') && pat.ends_with(b"\\") {
         let script = match op {
             "length" => r#"printf %s "${#1}""#,
             "#" => r#"printf %s "${1#$2}""#,
@@ -299,6 +312,12 @@ pub(super) fn modify(
     if op == "length" {
         return Ok(bytes.len().to_string().into());
     }
+    // An unquoted anchor is significant after expansion, and only for
+    // the single replacement operator. Quoted anchors are escaped.
+    let (anchor, pat) = match (op, pat) {
+        ("/", [c @ (b'#' | b'%'), rest @ ..]) => (Some(*c), rest),
+        _ => (None, pat),
+    };
     let matches = |s: &[u8]| unit::pattern::matches_bytes(pat, s);
     if op.starts_with(['#', '%']) {
         for i in 0..=bytes.len() {
@@ -315,20 +334,25 @@ pub(super) fn modify(
         }
         return Ok(value.into());
     }
-    if pat.is_empty() {
+    if pat.is_empty() && anchor.is_none() {
         return Ok(value.into());
     }
     let mut out = Vec::new();
     let mut at = 0;
-    while at < bytes.len() || (at == 0 && bytes.is_empty()) {
-        let end = if pat.iter().any(|c| b"*?[\\".contains(c)) {
+    while at < bytes.len() || at == 0 || (at == bytes.len() && anchor == Some(b'%')) {
+        let end = if anchor == Some(b'%') {
+            matches(&bytes[at..]).then_some(bytes.len())
+        } else if pat.iter().any(|c| b"*?[\\".contains(c)) {
             (at..=bytes.len()).rev().find(|i| matches(&bytes[at..*i]))
         } else {
             bytes[at..].starts_with(pat).then_some(at + pat.len())
         };
         if let Some(end) = end {
-            for &c in replacement.as_bytes() {
-                if c == b'&' {
+            let mut chars = replacement.as_bytes().iter().copied().peekable();
+            while let Some(c) = chars.next() {
+                if c == b'\\' && matches!(chars.peek(), Some(b'&' | b'\\')) {
+                    out.push(chars.next().unwrap());
+                } else if c == b'&' {
                     out.extend_from_slice(&bytes[at..end]);
                 } else {
                     out.push(c);
@@ -343,7 +367,7 @@ pub(super) fn modify(
                 continue;
             }
         }
-        if at == bytes.len() {
+        if at == bytes.len() || anchor == Some(b'#') {
             break;
         }
         out.push(bytes[at]);

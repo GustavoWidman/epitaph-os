@@ -369,7 +369,20 @@ where
                 let op = p.op.as_str();
                 let alternative = matches!(op, ":+" | "+");
                 let modify = matches!(op, "length" | "#" | "##" | "%" | "%%" | "/" | "//");
-                if modify || missing != alternative {
+                // No pattern or replacement is evaluated for an unset
+                // parameter. An empty but set value can still match '*'.
+                let needed = match op {
+                    "length" => true,
+                    "#" | "##" | "%" | "%%" => !value.is_empty(),
+                    "/" | "//" => !missing,
+                    _ => missing != alternative,
+                };
+                if needed {
+                    if matches!(op, ":?" | "?") {
+                        // The error is already pending while Bash expands
+                        // the message, so $? in that word is one.
+                        self.status = 1;
+                    }
                     if !p.prepare.is_empty() {
                         status = self.sequence(&p.prepare)?;
                     }
@@ -386,15 +399,7 @@ where
                     } else if matches!(op, ":?" | "?") {
                         return Err(Failure {
                             status: 1,
-                            problem: format!(
-                                "{}: {}",
-                                p.name,
-                                if word.is_empty() {
-                                    "parameter null or not set".into()
-                                } else {
-                                    word.to_string_lossy()
-                                }
-                            ),
+                            problem: format!("{}: {}", p.name, word.to_string_lossy()),
                         });
                     } else {
                         if matches!(op, ":=" | "=") {
@@ -407,6 +412,10 @@ where
                 }
                 self.set(&p.slot, value);
                 status
+            }
+            Step::LiteralReplacement(slot, value) => {
+                self.set(slot, expand::literal_replacement(&self.expand(value)?));
+                self.status
             }
             Step::LiteralPattern(slot, value) => {
                 self.set(slot, expand::literal_pattern(&self.expand(value)?));
