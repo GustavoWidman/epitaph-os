@@ -1163,6 +1163,7 @@ fn off(disk: &str) {
 /// `swapoff` with less memory than the pages on the area need fails, and
 /// leaves the area and the pages as they were. Linux may kill the process
 /// that calls it instead, which is the first it picks when out of memory.
+/// Others that need a little memory meanwhile get it, and nobody else ends.
 fn short(disk: &str) {
     let _area = Area::on(disk, 0);
     let (ready, done) = sys::pipe_pair();
@@ -1188,6 +1189,16 @@ fn short(disk: &str) {
     close(hold);
     let _ = sys::read_to_end(ready);
     close(ready);
+    let [over] = shared();
+    let others = [71, 72, 73].map(|seed| {
+        sys::spawn(move || {
+            end_with_parent();
+            while over.load(Ordering::Relaxed) == 0 {
+                fill(&private(64), 0..64, seed);
+            }
+            0
+        })
+    });
     let path = disk.to_string();
     let trier = sys::spawn(move || match swapoff(&path) {
         Err(ENOMEM) | Err(EINTR) => 0,
@@ -1201,6 +1212,11 @@ fn short(disk: &str) {
         ));
     }
     check("swap areas after a failed swapoff", swaps().len(), 1);
+    over.store(1, Ordering::Relaxed);
+    for other in others {
+        let end = sys::exit_code(sys::wait(other));
+        check("who needed a little memory", end, Some(0));
+    }
     close(stop);
     check("the holder", sys::exit_code(sys::wait(holder)), Some(0));
 }

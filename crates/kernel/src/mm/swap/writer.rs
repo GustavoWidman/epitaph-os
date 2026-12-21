@@ -67,6 +67,13 @@ pub fn wake_writer() {
     WAKE.wake_all();
 }
 
+/// Forgets that nothing could go, as an area takes pages that did not. Waits
+/// for a reclaim that runs, which may not have seen it.
+pub(super) fn start_over() {
+    let _scanning = SCANNING.lock();
+    HOPELESS.store(false, Ordering::Relaxed);
+}
+
 /// Whether pages of programs may still go to swap, for `account` if given:
 /// an area has room and the group, and every one above it, may have more
 /// there.
