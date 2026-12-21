@@ -140,6 +140,12 @@ type Claim = (u32, bool);
 
 type Units = Manager<Snapshot<Disk>>;
 
+#[derive(Clone, Copy)]
+struct TrialCheck {
+    next: Usec,
+    grace: u64,
+}
+
 struct Init {
     homes: ::activation::home::Results,
     sysctl: Option<::activation::sysctl::Sysctl>,
@@ -149,6 +155,7 @@ struct Init {
     host: Host,
     first_boot: bool,
     command_line: String,
+    trial_check: Option<TrialCheck>,
     epoll: Epoll,
     sources: HashMap<u64, Source>,
     last_token: u64,
@@ -284,6 +291,16 @@ impl Init {
             log,
             host,
             first_boot,
+            trial_check: command_line
+                .split_whitespace()
+                .filter_map(|word| word.strip_prefix("epitaph.trial="))
+                .next_back()
+                .and_then(|seconds| seconds.parse::<u32>().ok())
+                .filter(|&seconds| seconds > 0)
+                .map(|seconds| TrialCheck {
+                    next: 0,
+                    grace: u64::from((seconds / 3).clamp(1, 90)),
+                }),
             command_line,
             epoll: Epoll::new()?,
             sources: HashMap::new(),
@@ -503,12 +520,41 @@ impl Init {
         Ok(token)
     }
 
+    // Reserve grace seconds for stopping services and syncing before the
+    // kernel resets the machine. A login can cancel or extend the deadline.
+    fn check_trial(&mut self) {
+        let Some(TrialCheck { next, grace }) = self.trial_check else {
+            return;
+        };
+        let now = sys::clock().monotonic;
+        if now < next {
+            return;
+        }
+        let seconds = fs::read_to_string("/proc/sys/kernel/epitaph_trial")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        self.trial_check = match seconds {
+            None | Some(0) => None,
+            Some(left) if left > grace => Some(TrialCheck {
+                next: now + SEC,
+                grace,
+            }),
+            Some(_) => {
+                self.say(None, 4, "trial ending, rebooting");
+                self.start_unit("reboot.target", JobMode::ReplaceIrreversibly);
+                None
+            }
+        };
+    }
+
     /// Waits for something to happen and deals with it.
     fn turn(&mut self) {
+        self.check_trial();
         let due = self.manager.deadline();
         let deadline = due
             .into_iter()
             .chain(self.bus.deadline())
+            .chain(self.trial_check.map(|check| check.next))
             .chain(
                 self.log
                     .writer
