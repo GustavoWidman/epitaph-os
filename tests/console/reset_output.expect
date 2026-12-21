@@ -1,0 +1,8 @@
+# All that was written before a clean reset is out before the machine goes.
+boot default
+kernel epitaph
+options loglevel=7
+expect # $
+send seq 5000 | sed 's|^|line |' > /tmp/lines; cat /tmp/lines; echo "the kernel's" > /dev/kmsg; busybox reboot -f
+expect ^line 5000$\n^the kernel's$
+reset

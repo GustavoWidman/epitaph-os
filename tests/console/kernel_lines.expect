@@ -1,0 +1,12 @@
+# Lines of programs and of the kernel come out in the order in which they
+# were written, and whole even if every CPU writes some at the same time.
+# Other messages of the kernel may come between them.
+boot default
+kernel epitaph
+expect # $
+send write() { for i in $(seq $2); do echo "program $1 $i"; echo "kernel $1 $i" > /dev/kmsg; done; }
+expect # $
+send echo first; write a 100; echo last
+expect ^first\n(program a \d+\n(Epitaph .*\n)*kernel a \d+\n(Epitaph .*\n)*){100}last$
+send echo first; (for w in a b c d; do write $w 100 & done; wait); echo last
+expect ^first\n(Epitaph .*\n)*((program|kernel) [abcd] \d+\n(Epitaph .*\n)*){800}last$

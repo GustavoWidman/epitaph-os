@@ -1,0 +1,9 @@
+# All that was written before a panic is out before its report.
+boot default
+kernel epitaph
+options panic=1
+expect # $
+send seq 5000 | sed 's|^|line |' > /tmp/lines; cat /tmp/lines; echo "the kernel's" > /dev/kmsg; echo c > /proc/sysrq-trigger
+expect ^line 5000$\n^the kernel's$\n^Epitaph panic: a crash, as asked at .*$
+expect ^Epitaph resets in 1 s$
+reset
