@@ -1,5 +1,6 @@
 //! The end of the system, once its units have stopped.
 
+use std::collections::HashMap;
 use std::fs;
 use std::time::{Duration, Instant};
 
@@ -68,15 +69,30 @@ fn any_left() -> bool {
     result >= 0
 }
 
-/// Unmounts what can be, the newest mount first, and makes the root
-/// filesystem read-only, which writes out all it holds.
+/// Closes disk filesystems and unmounts what can be, newest mount first.
 fn unmount_all(log: &mut Log, manager: &Units) {
+    let mut failed = HashMap::new();
     // What one mount hides may show once it is gone.
     for _ in 0..4 {
         let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
         let mut any = false;
         for line in mounts.lines().rev() {
-            let place = unescape(line.split(' ').nth(4).unwrap_or("/"));
+            let mut fields = line.split_whitespace();
+            let Some(device) = fields.nth(2) else {
+                continue;
+            };
+            let Some(place) = fields.nth(1) else {
+                continue;
+            };
+            let place = unescape(place);
+            // A busy bind may be all we see of the disk under an overlay.
+            // Omit MS_BIND so the filesystem itself closes its journal.
+            if !device.starts_with("0:") {
+                let flags = libc::MS_REMOUNT | libc::MS_RDONLY;
+                if let Err(error) = sys::mount("", &place, "", flags, "") {
+                    failed.insert(device.to_owned(), error);
+                }
+            }
             if !KEPT.contains(&place.as_str()) {
                 any |= sys::unmount(&place, 0).is_ok();
             }
@@ -85,14 +101,34 @@ fn unmount_all(log: &mut Log, manager: &Units) {
             break;
         }
     }
-    let result = sys::mount("", "/", "", libc::MS_REMOUNT | libc::MS_RDONLY, "");
-    if let Err(error) = result {
-        log.say(
-            manager,
-            None,
-            3,
-            format!("the root filesystem stays writable: {error}"),
-        );
+    // Another bind of the same filesystem may have succeeded, or a
+    // later pass may have unmounted it. Report each remaining disk once.
+    if !failed.is_empty() {
+        let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        for line in mounts.lines() {
+            let Some((mount, fs)) = line.split_once(" - ") else {
+                continue;
+            };
+            let mut fields = mount.split_whitespace();
+            let (Some(device), Some(place)) = (fields.nth(2), fields.nth(1)) else {
+                continue;
+            };
+            if fs
+                .split_whitespace()
+                .nth(2)
+                .is_some_and(|options| options.starts_with("rw"))
+            {
+                if let Some(error) = failed.remove(device) {
+                    let place = unescape(place);
+                    log.say(
+                        manager,
+                        None,
+                        3,
+                        format!("remount {place} read-only: {error}"),
+                    );
+                }
+            }
+        }
     }
     // SAFETY: no pointers.
     unsafe { libc::sync() };

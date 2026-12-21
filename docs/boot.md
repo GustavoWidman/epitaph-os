@@ -145,7 +145,9 @@ system profile or the default boot entry.
 
 The trial mounts a temporary overlay over the installed disk and binds
 the requested state directories into it. A read-only bind mount supplies
-`/usr/lib/epitaph` from the store.
+`/usr/lib/epitaph` from the store. It keeps the disk visible to PID 1 at
+shutdown even when there are no shared directories. Before unmounting,
+PID 1 remounts each disk filesystem read-only to close its journal.
 
 The bootstrap moves the overlay to the root of the mount namespace
 before starting the manager in it. Changes to account files, the
@@ -179,3 +181,26 @@ sudo bash ./trial remove
 Removal leaves the copied bundle, shared application data and unrooted
 store objects. Delete the bundle when finished. Normal Nix garbage
 collection can reclaim objects that no other root uses.
+
+### Disposable VM check
+
+Import [beside.nix](../tests/nixos/beside.nix) in both generations of a
+test VM with the layout above. In the Linux initrd include `dumpe2fs`,
+`e2fsck` and [beside-fsck.sh](../tests/nixos/beside-fsck.sh). Run
+`sh beside-fsck.sh "$device"` on the ext4 root partition before any
+mount or repair and fail the test if the script fails. Even a read-only
+mount can replay the journal. Require `beside-test clean` on each Linux
+boot, including both returns from the overlay with a busy runtime bind.
+Build the bundle with
+`/var/lib/beside-test` as its shared directory. On Linux run
+
+```sh
+sudo install -Dm600 ./trial /var/lib/beside-test/bundle
+echo begin | sudo tee /var/lib/beside-test/phase
+sudo systemctl start beside-test
+```
+
+The test reboots through a confirmed trial and a second trial that nobody
+confirms. It verifies a persistent write and a discarded write, checks
+the profile, machine ID and boot files, removes the installation and
+leaves `/var/lib/beside-test/passed` on Linux.
