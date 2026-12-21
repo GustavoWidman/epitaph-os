@@ -44,6 +44,17 @@ pub fn default_sigpipe() -> Result<(), Failure> {
     disposition(libc::SIGPIPE, libc::SIG_DFL).map(drop)
 }
 
+/// Leave interrupts alone in a shell that starts with them ignored.
+pub(super) fn inherit() -> Result<(), Failure> {
+    // SAFETY: all zeros are a valid action, which the kernel overwrites.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    // SAFETY: without a new action the call only writes the current one.
+    sys::check(unsafe { libc::sigaction(libc::SIGINT, std::ptr::null(), &mut action) })
+        .map_err(failure)?;
+    IGNORED.store(action.sa_sigaction == libc::SIG_IGN, Ordering::Relaxed);
+    Ok(())
+}
+
 /// Defer interrupts while waiting for a child.
 pub(super) fn defer() -> Result<(), Failure> {
     INTERRUPTED.store(false, Ordering::Relaxed);
