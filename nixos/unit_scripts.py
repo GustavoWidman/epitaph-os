@@ -8,7 +8,9 @@ import shlex
 import sys
 
 from job_script import INHERITED, Branch, Keep, SHELL_CONTROLS, evaluate
-from service_program import compile_program
+from iptables_rules import VERSION
+from service_batches import CONTROLS, batches, changes_iptables
+from service_program import bounded, compile_program
 
 
 PHASES = {
@@ -110,6 +112,16 @@ class Closure:
             return True
         except (OSError, RuntimeError, ValueError):
             raise Keep("unreadable executable")
+
+    def iptables(self, path):
+        """Whether this is the nf_tables variant in the version that the
+        compiler knows, along with its iptables-restore."""
+        try:
+            program, restore = Path(path).resolve(), Path(path + "-restore").resolve()
+            return (program == restore and program.name == "xtables-nft-multi" and self.executable(program)
+                    and program.parents[1].name.endswith(f"-iptables-{VERSION}"))
+        except (OSError, RuntimeError, Keep):
+            return False
 
     def resolve(self, name, settings):
         if "/" in name:
@@ -235,6 +247,29 @@ def convert(text, shell, closure, settings, key, flags, *, runtime=False):
     return (bindings, result, required) if required else (bindings, result)
 
 
+def batched(program, closure, settings):
+    """Apply constant iptables commands together, if there are enough."""
+    bindings, steps, *checks = program
+
+    def given(name):
+        try:
+            return unit_value(settings, name) is not None
+        except Keep:
+            # The manager looks for the variable before the first step.
+            return False
+
+    if any(map(given, CONTROLS)) or CONTROLS & bindings.keys() or changes_iptables(steps):
+        return program
+    try:
+        result = batches(steps, closure.iptables, set())
+        bounded(result)
+    except Keep:
+        return program
+    if result == steps:
+        return program
+    return bindings, result, {**(checks[0] if checks else {}), **dict.fromkeys(sorted(CONTROLS), False)}
+
+
 def lower(program, closure, settings, key, flags):
     result = []
     for run in program:
@@ -351,9 +386,17 @@ def rewrite(text, shell, closure, noop, blocked=None, programs=None):
                 program = convert(script, shell, closure, settings, key, flags, runtime=True)
                 if not any(program):
                     raise direct
-                path = programs / f"{index}.json"
-                pending[index] = path, program
+                pending[index] = programs / f"{index}.json", program
                 continue
+            # A process for each command takes longer than a batch.
+            if programs and key.startswith("ExecStart") and sum("/iptables" in c or "/ip6tables" in c for c in result) > 2:
+                try:
+                    program = convert(script, shell, closure, settings, key, flags, runtime=True)
+                    if batched(program, closure, settings) is not program:
+                        pending[index] = programs / f"{index}.json", program
+                        continue
+                except Keep:
+                    pass
             if not result:
                 settings[key].remove(value)
                 if key == "ExecStart":
@@ -387,7 +430,13 @@ def rewrite(text, shell, closure, noop, blocked=None, programs=None):
         fragment = "".join(updated)
         try:
             for index, (path, program) in pending.items():
-                data = encode(fragment, positions[index], program)
+                try:
+                    # The rules are there on a reload or a stop.
+                    start = wrappers[index][0].startswith("ExecStart")
+                    data = encode(fragment, positions[index],
+                                  batched(program, closure, settings) if start else program)
+                except Keep:
+                    data = encode(fragment, positions[index], program)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(data)
             return fragment, kept

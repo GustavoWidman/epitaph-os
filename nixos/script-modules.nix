@@ -10,5 +10,7 @@
   "service_arrays"
   "service_traps"
   "service_program"
+  "iptables_rules"
+  "service_batches"
   "unit_scripts"
 ]
