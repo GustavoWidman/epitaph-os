@@ -17,6 +17,10 @@
 //!   goes to [`Tty::receive`], as much as [`Tty::input_room`] says, what it
 //!   reads comes from [`Tty::transmit`], and in packet mode it reads what
 //!   [`Tty::take_packet_status`] says first.
+//! - A serial line has a queue of its own, a [`line::Queue`], which takes all
+//!   that [`Tty::transmit`] gives. The tty counts what is left there as its
+//!   own output ([`Tty::set_unsent`]), and leaves orders for that queue:
+//!   [`Tty::take_discard`], [`Tty::take_urgent`], and [`Tty::is_stopped`].
 //! - `ioctl` copies structures in and out and calls the helpers below. Session
 //!   ioctls stay in the kernel, which keeps the foreground process group here.
 
@@ -45,6 +49,9 @@ pub use crate::termios::default_termios;
 
 /// Bytes [`Tty::write`] queues for transmission at most. Echoes may exceed it.
 pub const OUTPUT_CAPACITY: usize = 4096;
+/// A serial line is ready for a writer once fewer bytes than this are left,
+/// as on Linux. One woken for each byte sent would do little else.
+pub const WAKE_BELOW: usize = 256;
 
 /// What one received byte did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -78,6 +85,15 @@ enum Erase {
     Line,
 }
 
+/// What the queue of a serial line is to do, beyond taking output.
+#[derive(Debug, Default)]
+struct Orders {
+    /// Throw away the output it has.
+    discard: bool,
+    /// Send this before all others, even while the output is stopped.
+    urgent: Option<u8>,
+}
+
 #[derive(Debug)]
 pub struct Tty {
     /// What a hangup goes back to.
@@ -95,6 +111,8 @@ pub struct Tty {
     stopped_by_call: bool,
     /// `TIOCPKT_*` bits a master in packet mode has not read.
     packet: u8,
+    /// For the queue of a serial line, which other terminals do not have.
+    line: Option<Orders>,
 }
 
 impl Default for Tty {
@@ -107,6 +125,14 @@ impl Tty {
     /// A tty with the termios of a new Linux tty and a zero window size.
     pub fn new() -> Tty {
         Tty::with(default_termios())
+    }
+
+    /// The terminal on a serial line with a queue of its own.
+    pub fn serial() -> Tty {
+        Tty {
+            line: Some(Orders::default()),
+            ..Tty::new()
+        }
     }
 
     /// The terminal side of a new pseudo-terminal, which has no line to
@@ -134,14 +160,20 @@ impl Tty {
             stopped: false,
             stopped_by_call: false,
             packet: 0,
+            line: None,
         }
     }
 
-    /// What a hangup leaves: a new terminal of the same size.
+    /// What a hangup leaves: a new terminal of the same size. A serial line
+    /// goes on to send what others wrote to it.
     pub fn hang_up(&mut self) {
-        let window = self.window;
-        *self = Tty::with(self.initial);
-        self.window = window;
+        let mut new = Tty::with(self.initial);
+        new.window = self.window;
+        if self.line.is_some() {
+            new.line = self.line.take();
+            new.output = core::mem::take(&mut self.output);
+        }
+        *self = new;
     }
 
     /// Processes one byte from the UART.
@@ -454,13 +486,14 @@ impl Tty {
     }
 
     /// Queues `bytes` for transmission with output processing. Returns how many
-    /// were taken, which is fewer when the queue fills and none while the
-    /// output is stopped: the writer waits for [`Tty::writable`].
+    /// were taken, which is fewer when the queue fills: the writer waits for
+    /// [`Tty::writable`]. While the output is stopped only a serial line takes
+    /// any.
     pub fn write(&mut self, bytes: &[u8]) -> usize {
         let mut written = 0;
         while let Some(&byte) = bytes.get(written) {
-            let room = OUTPUT_CAPACITY.saturating_sub(self.output.len());
-            if room == 0 || self.stopped {
+            let room = OUTPUT_CAPACITY.saturating_sub(self.output.unsent());
+            if room == 0 || self.stopped && self.line.is_none() {
                 break;
             }
             match self.output.put_plain(&bytes[written..], room) {
@@ -489,6 +522,41 @@ impl Tty {
             true => 0,
             false => self.output.len(),
         }
+    }
+
+    /// Whether the output is stopped, which goes for what the line has too.
+    pub fn is_stopped(&self) -> bool {
+        self.stopped
+    }
+
+    /// Output that waits, here and on the line: `TIOCOUTQ`.
+    pub fn unsent(&self) -> usize {
+        self.output.unsent()
+    }
+
+    /// Says how much of the output the line's own queue has yet to send.
+    pub fn set_unsent(&mut self, on_line: usize) {
+        self.output.on_line = on_line;
+    }
+
+    /// Whether [`Tty::take_discard`] or [`Tty::take_urgent`] has anything.
+    pub fn has_orders(&self) -> bool {
+        self.line
+            .as_ref()
+            .is_some_and(|orders| orders.discard || orders.urgent.is_some())
+    }
+
+    /// Whether the line is to throw away the output it has, which comes
+    /// before taking more.
+    pub fn take_discard(&mut self) -> bool {
+        self.line
+            .as_mut()
+            .is_some_and(|orders| core::mem::take(&mut orders.discard))
+    }
+
+    /// A character for the line to send before all others.
+    pub fn take_urgent(&mut self) -> Option<u8> {
+        self.line.as_mut()?.urgent.take()
     }
 
     /// How many more bytes [`Tty::receive`] takes before a reader must make
@@ -520,8 +588,11 @@ impl Tty {
     /// asks the other side to stop or start sending.
     pub fn flow(&mut self, action: Flow) -> Result<(), Errno> {
         let send = |tty: &mut Tty, index: ControlChar| {
-            if let Some(byte) = tty.termios.cc(index) {
-                tty.output.put(&tty.termios, byte);
+            let byte = tty.termios.cc(index);
+            match (&mut tty.line, byte) {
+                (_, None) => {}
+                (Some(line), _) => line.urgent = byte,
+                (None, Some(byte)) => tty.output.put(&tty.termios, byte),
             }
         };
         match action {
@@ -539,6 +610,21 @@ impl Tty {
             _ => return Err(Errno::EINVAL),
         }
         Ok(())
+    }
+
+    /// The last program is about to close a serial line, which waits for its
+    /// output, but not for what a call stopped: that is lost, as on Linux.
+    pub fn closing(&mut self) {
+        if self.stopped && self.stopped_by_call {
+            self.flush_output();
+        }
+    }
+
+    /// The last program closed the line. Whoever opens it next finds it
+    /// sending.
+    pub fn closed(&mut self) {
+        self.stopped_by_call = false;
+        self.start();
     }
 
     /// Notes for a master in packet mode that `event` happened, which makes
@@ -564,6 +650,10 @@ impl Tty {
 
     fn flush_output(&mut self) {
         self.output.clear();
+        self.output.on_line = 0;
+        if let Some(line) = &mut self.line {
+            line.discard = true;
+        }
         self.packet |= PacketStatus::TIOCPKT_FLUSHWRITE.0;
     }
 
@@ -588,7 +678,10 @@ impl Tty {
 
     /// Whether a write would take bytes, for `poll`.
     pub fn writable(&self) -> bool {
-        !self.stopped && self.output.len() < OUTPUT_CAPACITY
+        match self.line {
+            Some(_) => self.output.unsent() < WAKE_BELOW,
+            None => !self.stopped && self.output.len() < OUTPUT_CAPACITY,
+        }
     }
 
     /// `TCGETS`.
