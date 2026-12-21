@@ -47,6 +47,7 @@ def run_program(data, env):
     version, _, _, bindings, steps = json.loads(data)
     assert version == 1
     env = {key: bindings.get(key, value) for key, value in env.items()}
+    env["PWD"] = os.getcwd()
     log = bytearray()
 
     def predicate(op, path):
@@ -70,6 +71,12 @@ def run_program(data, env):
                     return status
             else:
                 path, argv = args
+                if op == "exec":
+                    env.pop("_", None)
+                    env["SHLVL"] = "0"
+                else:
+                    env["_"] = path
+                    env["SHLVL"] = "1"
                 result = subprocess.run(argv, executable=path, env=env, capture_output=True)
                 log.extend(result.stdout)
                 code = result.returncode
@@ -329,6 +336,14 @@ true; :; exec tool end;'''
                     if (value)
                         printf(" %s=%s", keys[i], value);
                 }
+                if (getenv("SHELL_DETAILS")) {
+                    const char *shell[] = {"PWD", "SHLVL", "_", NULL};
+                    for (int i = 0; shell[i]; ++i) {
+                        const char *value = getenv(shell[i]);
+                        if (value)
+                            printf(" %s=%s", shell[i], value);
+                    }
+                }
                 printf("\n");
                 if (!strcmp(argv[1], "signal")) raise(SIGTERM);
                 return atoi(argv[1]);
@@ -374,6 +389,8 @@ true; :; exec tool end;'''
                     self.assertEqual(run_commands(lines, env), (bash.stdout, bash.returncode),
                                      bash.stderr.decode())
 
+        env["SHELL_DETAILS"] = "yes"
+        del settings["UnsetEnvironment"]
         files = [self.store / name for name in ("regular", "empty", "link", "dangling", "missing")]
         files[0].write_text("value")
         files[1].touch()
@@ -383,6 +400,8 @@ true; :; exec tool end;'''
             'OPTIONS=changed; x=local; tool 0 "$x"; exec tool 0 "$OPTIONS"',
             'OPTIONS=changed; x=local; exec tool 6 "$x"',
             'x=local; tool signal; tool 0 skipped',
+            'x=local; exec tool signal',
+            'if [ -f / ]; then tool 2; else exec tool 0; fi',
             'x=local; tool signal || true; tool 0 ran',
             'x=local; tool 19 || true',
             'if test -e /; then tool 17; fi; tool 0 skipped',
