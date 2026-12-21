@@ -104,9 +104,9 @@ pub(super) fn value(config: &Config, family: Family, whose: Whose, at: usize) ->
     })
 }
 
-pub(super) fn read(family: Family, whose: Whose, at: usize) -> Result<Vec<u8>> {
+pub(super) fn read(net: &Net, family: Family, whose: Whose, at: usize) -> Result<Vec<u8>> {
     if family == Family::V6 && at == V6::ALL.len() {
-        let config = Net::current().config();
+        let config = net.config();
         let addr = config.stable_secret(whose).ok_or(Errno::EIO)?;
         let [a, b, c, d, e, f, g, h] = addr.segments();
         return Ok(
@@ -114,20 +114,20 @@ pub(super) fn read(family: Family, whose: Whose, at: usize) -> Result<Vec<u8>> {
                 .into_bytes(),
         );
     }
-    let value = value(&Net::current().config(), family, whose, at);
+    let value = value(&net.config(), family, whose, at);
     Ok(text(value.ok_or(Errno::ENOENT)?).into_bytes())
 }
 
-pub(super) fn write(family: Family, whose: Whose, at: usize, text: &[u8]) -> Result<()> {
+pub(super) fn write(net: &Net, family: Family, whose: Whose, at: usize, text: &[u8]) -> Result<()> {
     if family == Family::V6 && at == V6::ALL.len() {
         let secret = core::str::from_utf8(text)
             .ok()
             .and_then(|s| s.trim().parse().ok())
             .ok_or(Errno::EIO)?;
-        return Net::current().change(|draft| draft.set_secret(whose, secret));
+        return net.change(|draft| draft.set_secret(whose, secret));
     }
     let value = parse(text)?;
-    Net::current().change(|draft| match family {
+    net.change(|draft| match family {
         Family::V4 => draft.configure_v4(whose, V4::ALL[at], value),
         Family::V6 => draft.configure_v6(whose, V6::ALL[at], value),
     })

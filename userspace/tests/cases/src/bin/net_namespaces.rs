@@ -340,6 +340,41 @@ fn ended() {
     }
 }
 
+/// An open setting is that of the namespace it was opened in, whoever writes
+/// to it.
+fn open_settings() {
+    let settings = [
+        "/proc/sys/net/ipv4/ip_forward",
+        "/proc/sys/net/ipv4/conf/default/forwarding",
+    ];
+    let read = |path| must(fs::read_to_string(path), path);
+    let here = settings.map(read);
+    let there = here.clone().map(|value| match value.trim() {
+        "0" => "1\n",
+        _ => "0\n",
+    });
+    let (namespace, files) = std::thread::scope(|scope| {
+        let opening = scope.spawn(|| {
+            must(unshare(CLONE_NEWNET), "unshare");
+            let namespace = must(fs::File::open("/proc/thread-self/ns/net"), "a namespace");
+            let open = |path| must(fs::OpenOptions::new().write(true).open(path), path);
+            (namespace, settings.map(open))
+        });
+        opening.join().expect("a thread that opens")
+    });
+    for (mut file, value) in files.into_iter().zip(there) {
+        must(file.write_all(value.as_bytes()), "a setting of another");
+    }
+    expect(settings.map(read), here, "the settings here");
+    isolated(|| {
+        must(
+            call(Sys::setns, [namespace.as_raw_fd() as u64, CLONE_NEWNET]),
+            "setns",
+        );
+        expect(settings.map(read), there.map(String::from), "those there");
+    });
+}
+
 fn main() {
     let _ = fs::remove_dir_all(HERE);
     must(fs::create_dir_all(HERE), "a directory");
@@ -350,6 +385,7 @@ fn main() {
     alone();
     apart();
     settings();
+    open_settings();
     unix_names();
     capabilities();
     links();
