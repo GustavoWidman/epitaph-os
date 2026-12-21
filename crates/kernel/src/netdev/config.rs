@@ -1055,21 +1055,15 @@ impl Draft {
     fn bring_up(&mut self, link: &Link) {
         let index = link.index();
         let interface = &link.interface;
-        match interface.kind {
-            Kind::Loopback => {
-                if !self.config.addresses_of(index).any(|a| a.addr.is_ipv4()) {
-                    let mut address = Address::permanent(
-                        index,
-                        interface.name,
-                        IpAddr::V4(Ipv4Addr::LOCALHOST),
-                        8,
-                    );
-                    address.broadcast = Some(Ipv4Addr::new(127, 255, 255, 255));
-                    address.protocol = address_protocol::LOOPBACK;
-                    self.insert_address(address);
-                }
-            }
-            Kind::Ethernet | Kind::Bare => {}
+        if interface.kind == Kind::Loopback {
+            // Linux devinet's NETDEV_UP path supplies neither IFA_BROADCAST
+            // nor IFA_PROTO. The subnet still brings a broadcast route.
+            self.insert_address(Address::permanent(
+                index,
+                interface.name,
+                Ipv4Addr::LOCALHOST.into(),
+                8,
+            ));
         }
         let kept: Vec<_> = self
             .config
