@@ -445,6 +445,9 @@ pub fn functions() -> Vec<Function> {
                         if (window.first_bus..=window.last_bus).contains(&secondary)
                             && secondary > bus
                         {
+                            // Firmware may leave out the bus mastering, without
+                            // which nothing behind the bridge reaches memory.
+                            found_function.enable();
                             buses.push((secondary, Some(address)));
                         }
                     }

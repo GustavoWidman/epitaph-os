@@ -597,7 +597,7 @@ The order of locks is written down in the crate: the lock of one node's copy-up,
 
 ## PCI and virtio
 
-The kernel finds PCI functions through the ECAM windows the ACPI MCFG lists, walking each window's first bus and the buses behind its bridges. A driver claims a function by class or by vendor and device ID, maps its memory BARs, enables memory decoding and bus mastering, disables INTx and sets up MSI or MSI-X with the messages `irq::allocate_msi` gave it.
+The kernel finds PCI functions through the ECAM windows the ACPI MCFG lists, walking each window's first bus and the buses behind its bridges. It enables memory decoding and bus mastering in each bridge. A driver claims a function by class or by vendor and device ID, maps its memory BARs, enables memory decoding and bus mastering, disables INTx and sets up MSI or MSI-X with the messages `irq::allocate_msi` gave it.
 
 virtio devices use the modern PCI transport only: the common, notification, ISR and device configuration structures come from vendor capabilities, and the driver refuses a device without `VIRTIO_F_VERSION_1`. Each queue is a split virtqueue in frames the driver allocates, with its own MSI-X vector and doorbell. The virtqueue code is the `virtio` crate, which keeps descriptor chains and indirect tables, and with event index suppresses notifications both ways; it only sees bus addresses, which on both machines are physical addresses, since there is no IOMMU.
 
