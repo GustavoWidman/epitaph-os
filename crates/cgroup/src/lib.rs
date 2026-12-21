@@ -201,7 +201,7 @@ impl<T: Clone> Tree<T> {
 
     /// `id` and every group above it, the root last.
     fn upward(&self, id: Id) -> impl Iterator<Item = Id> + '_ {
-        core::iter::successors(Some(id), |&id| self.group(id).parent)
+        core::iter::successors(Some(id), |id| self.groups.get(id)?.parent)
     }
 
     /// `id` and every live group below it, parents first.
@@ -278,9 +278,11 @@ impl<T: Clone> Tree<T> {
 
     /// The path of group `id` from group `from`, as `/proc/<pid>/cgroup` has
     /// it: one that is not below that starts with a `..` for each step up.
-    pub fn path(&self, id: Id, from: Id) -> Vec<u8> {
+    /// `None` once the group is forgotten.
+    pub fn path(&self, id: Id, from: Id) -> Option<Vec<u8>> {
+        let group = self.groups.get(&id)?;
         if id == from {
-            return b"/".to_vec();
+            return Some(b"/".to_vec());
         }
         let above = self.common(id, from);
         let until = |start| self.upward(start).take_while(move |&id| id != above);
@@ -291,10 +293,10 @@ impl<T: Clone> Tree<T> {
             path.push(b'/');
             path.extend_from_slice(name);
         }
-        if self.group(id).removed {
+        if group.removed {
             path.extend_from_slice(b" (deleted)");
         }
-        path
+        Some(path)
     }
 
     /// Whether `id` is `above` or a group below it.

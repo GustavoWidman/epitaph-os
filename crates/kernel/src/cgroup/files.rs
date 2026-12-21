@@ -123,9 +123,10 @@ pub(super) fn delegates() -> bool {
 }
 
 /// The name of the file or directory at `path`, from the group `from`, if it
-/// is one of cgroup2.
+/// is one of cgroup2. A mount keeps showing a group that is forgotten.
 pub fn name_of(path: &Path, from: Id) -> Option<Vec<u8>> {
-    let name = |group| with_tree(|tree| tree.path(group, from));
+    let path_of = |group| with_tree(|tree| tree.path(group, from));
+    let name = |group| path_of(group).unwrap_or_else(|| b"/ (deleted)".to_vec());
     if let Some(dir) = Dir::of(path) {
         return Some(name(dir.id));
     }
@@ -587,7 +588,7 @@ const NOT_WRITTEN: u64 = u64::MAX;
 
 impl Opened {
     fn account(&self) -> Option<Arc<Account>> {
-        with_tree(|tree| tree.handle(self.node.group)).memory()
+        with_tree(|tree| tree.find(self.node.group))?.memory()
     }
 
     /// The most pages in use since `memory.peak` was written to, once it was

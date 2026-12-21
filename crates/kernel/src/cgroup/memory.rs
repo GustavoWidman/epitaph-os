@@ -1091,7 +1091,7 @@ fn end_one(short: Short) -> Room {
             false => None,
         };
         let whole = whole.map(|whole| (whole, super::processes_within(tree, whole)));
-        (tree.path(group, cgroup::ROOT), whole)
+        (tree.path(group, cgroup::ROOT).unwrap_or_default(), whole)
     });
     let mm = memory_of(victim);
     let kib = mm
