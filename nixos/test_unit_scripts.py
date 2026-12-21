@@ -16,6 +16,8 @@ import unittest
 from unittest.mock import patch
 
 from snippets import parse_bash
+import script_cases
+import service_program
 from script_cases import Grammar, shrink
 from unit_scripts import Closure, Keep, PHASES, convert, encode, rewrite
 
@@ -412,7 +414,12 @@ esac
 """)
         env = {"PATH": str(self.bin), "LC_ALL": language, "x": "inherited"}
         settings = {"Environment": [f"PATH={self.bin} LC_ALL={language} x=inherited"]}
-        closure = Closure([self.bin])
+        if generated:
+            for name in ("dirname", "basename"):
+                helper = self.bin / name
+                helper.write_text(f'#!{shell}\nexec {shutil.which(name)} "$@"\n')
+                helper.chmod(0o755)
+        closure = Closure([self.bin], self.bin if generated else None)
 
         def execute(script, program=None):
             with TemporaryDirectory() as temp:
@@ -459,6 +466,14 @@ esac
                     if expanded and (b"arithmetic syntax error" in line or line.startswith(b"arithmetic expression:")):
                         return b"arithmetic syntax error\n"
                     if generated:
+                        # Retain both the parameter's name and any custom
+                        # error message. Bash prefixes them with a location.
+                        if b"unbound variable" not in line:
+                            param = re.fullmatch(rb"[^:\n]+: line \d+: (x: .*)\n", line)
+                            if param:
+                                return param[1] + b"\n"
+                        if b": printf: " in line and b": line " in line:
+                            return b"printf: " + line.split(b": printf: ", 1)[1]
                         # Shell-generated diagnostics include a location and
                         # platform-specific phrasing. Tool stderr stays exact.
                         if line.startswith(os.fsencode(shell) + b":") or line.startswith(b"bash:") or line.startswith(
@@ -828,6 +843,7 @@ esac
             'read -r i <<END\n$(read -r i <<END\na\nEND\n)$(echo $(echo 2) "$@"\n)\nEND',
             'read -r i <<END\n$(read -r i <<END\n$#\nEND\n)\nEND',
             'read -r i <<END\n$(read -r i <<END\n[aZ]\nEND\n)\nEND',
+            '[[ ${x%a}[aZ] -lt $([ -n ${#x} ]) ]]',
             'test -v x', '[ -t 1 ]', 'test -o pipefail',
             'test 1 -a -o errexit', 'test 1 -a -t 1', 'test ! -v x',
             'test 1 -o -O a', 'test 1 -a -N a', 'test ! -R x', 'test ! -G a',
@@ -889,12 +905,62 @@ esac
         ]
         self.differential(cases, generated=len(cases))
 
+    def test_array_assignment_status(self):
+        self.differential([
+            'z=($(false) b); echo unreachable',
+            'z=($(false) $(echo ok)); tool "${z[@]}"',
+            'declare -a z=($(false) b); tool "${z[@]}"',
+            'unset x; z=("${x:-$(false)}"); echo unreachable',
+        ])
+
+    def test_replacements(self):
+        self.differential([
+            'x=abcabc; echo "${x/#a/z}" "${x/%c/z}" "${x/#/z}" "${x/%/z}"',
+            'x=abcabc; p=$(echo "#a"); echo "${x/$p/z}" "${x/"$p"/z}" "${x/"#"a/z}"',
+            'x=abcabc; p=$(echo "%c"); echo "${x/$p/z}" "${x/"$p"/z}" "${x/"%"c/z}"',
+            'x="#a#a"; echo "${x//#a/z}" "${x/"#"a/z}" "${x/#a/z}"',
+            'x="a&b"; y=$(echo "&"); echo "${x//a/"$y"}" "${x//a/$y}"',
+            r'''x=abc; echo "${x/a/&}" "${x/a/\&}" "${x/a/\\&}" "${x/a/"&"}" "${x/a/'&'}"''',
+            r'''x=abc; y=$(echo '\&'); echo "${x/a/$y}" "${x/a/"$y"}"''',
+            r'''x='a\b'; p=$(printf %s '\'); echo "${x//$p/*}"''',
+            'unset x; echo "${x//*/z}" "${x/#/z}" "${x/%/z}"',
+            'x=; echo "${x//*/z}" "${x/#/z}" "${x/%/z}"',
+            'unset x; read -r y <<<"${x//*/\'a b\'}"; echo "$y"',
+            'unset x; f() { tool "$1"; }; f "${x/%/"*"}"; echo ok >out${x/%/?}',
+        ])
+
+    def test_generated_regressions(self):
+        cases = [
+            'unset x; echo "${x?}"',
+            'unset x; echo "${x:?}"',
+            'unset x; echo "${x:?$*}"',
+            'unset x; echo "${x?$?}"',
+            'unset x; p=a; echo "${p/a/${x?$?}}"',
+            'unset x; printf -- :: $(tool fail) ${x?$?} dir/*',
+            'x=08; printf -- ":%d:" "$x"',
+            '#strict\nx="\\\\*"; [[ ! pre"$x"post -le "p q" ]]',
+            '#strict\nx="\\\\"; [[ ! pre${x%a}post -lt "p q" ]]',
+            'z=$(printf %s ") -a -s"); [ "(" -c -e -a -S $z ] && echo yes || echo "$?"',
+            'z=$(printf %s ") -a dir"); test "(" -f -u -a -r $z && echo yes || echo "$?"',
+        ]
+        self.differential(cases, generated=len(cases))
+
+    def test_generated_operators(self):
+        self.assertEqual(set(service_program.PARAMETER_OPS),
+                         set(script_cases.DEFAULTS + script_cases.TRIMS + script_cases.REPLACE + ("length",)))
+        self.assertEqual(set(service_program.ARITHMETIC_WRITES), set(script_cases.ASSIGN + ["++", "--"]))
+        self.assertEqual(set(service_program.COMPARISONS), set(script_cases.COMPARE))
+        self.assertEqual(set(service_program.FILE_TESTS) | {"-n", "-z"}, set(script_cases.DOUBLE))
+        self.assertTrue(set(script_cases.DOUBLE) <= set(script_cases.UNARY))
+        self.assertTrue(set(script_cases.COMPARE) <= set(script_cases.BINARY))
+
     def test_generated(self):
         seed = int(os.environ.get("SCRIPT_SEED", "33891"))
         count = int(os.environ.get("SCRIPT_CASES", "300"))
         print(f"script seed {seed}", flush=True)
         grammar = Grammar(seed)
-        self.differential((grammar.script() for _ in range(count * 5)), generated=count)
+        language = os.environ.get("SCRIPT_LOCALE", "C")
+        self.differential((grammar.script() for _ in range(count * 5)), language, generated=count)
 
     def test_long_running_start(self):
         closure = Closure([self.bin])

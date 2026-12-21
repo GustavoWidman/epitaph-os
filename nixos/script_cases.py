@@ -2,8 +2,33 @@
 
 import json
 import random
+import shlex
 
 from snippets import parse_bash
+
+
+# The tables are also used to construct complete expressions, so tokens
+# occur in valid operator positions as well as arbitrary argument lists.
+DEFAULTS = ("-", ":-", "+", ":+", "=", ":=", "?", ":?")
+TRIMS = ("#", "##", "%", "%%")
+REPLACE = ("/", "//")
+UNARY = "-a -b -c -d -e -f -g -h -k -L -n -p -r -s -S -u -w -x -z".split()
+BINARY = "= == != < > -nt -ot -ef -eq -ne -lt -le -gt -ge".split()
+DOUBLE = "-e -f -d -h -L -s -r -w -x -z -n".split()
+COMPARE = "= == != -eq -ne -lt -le -gt -ge".split()
+PREFIX = "++ -- + - ! ~".split()
+INFIX = "+ - * / % ** << >> < > <= >= == != & ^ | && || ,".split()
+ASSIGN = "= += -= *= /= %= <<= >>= &= ^= |=".split()
+NUMBERS = ["0", "1", "-2", "010", "08", "0x", "0x10", "2#101", "64#_",
+           "9223372036854775807", "9223372036854775808", "18446744073709551617"]
+PATTERNS = ["", "a", "b", "#", "%", "#a", "%c", "*", "?", "[a-z]", "[!b]", "&",
+            r"\&", r"\\&", r"\/", '"#"', "'%'", '"*"', "'?'", "'&'", '"&"', "'/'",
+            "$p", '"$p"', "$(echo a)", "'a b'"]
+VALUES = ["", "a", "abcabc", "a&b", "#a", "%c", "&", "*", "?", "[a]", "a/b", "a b", "éa",
+          "a:b", "1", "010", "0x10", "08", "\\", r"\&", r"\\&", r"\*", "a\\b"]
+ESCAPES = [r"\a", r"\b", r"\e", r"\E", r"\f", r"\n", r"\r", r"\t", r"\v", r"\\",
+           r"\c", r"\0", r"\101", r"\077", r"\x41", r"\u0042", r"\U00000043", r"\u00e9", r"\q"]
+IFS = ["", " ", " \t\n", ":", " :", ",:", "a", "\t", "\n", "\\", "a:b"]
 
 
 class Grammar:
@@ -12,11 +37,13 @@ class Grammar:
 
     def word(self, depth=2):
         pick = self.rng.choice
+        if depth and self.rng.randrange(5) == 0:
+            return self.parameter(depth - 1)
         if depth and self.rng.randrange(3) == 0:
             child = self.word(depth - 1)
             kind = self.rng.randrange(4)
             if kind == 0:
-                return "$" + "{x" + pick(["-", ":-", "+", ":+", "=", ":="]) + child + "}"
+                return "${x" + pick(DEFAULTS) + child + "}"
             if kind == 1:
                 return "$(" + self.statement(depth - 1) + "\n)"
             if kind == 2:
@@ -24,7 +51,7 @@ class Grammar:
             return child + self.word(depth - 1)
         return pick(["a", "2", "''", "'p q'", '"$x"', "$x", '"$?"', "$?", "$#", "$1", '"$@"',
                      "$(<a)", "$(echo 2)", "$((n + 1))", "{a,b}", "a*", "[aZ]", "dir/*",
-                     "$" + "{x:-word}", "$" + "{x%a}", "$" + "{#x}", '"$i"', "0x10"])
+                     "$*", '"$*"', "$9", '"$2"', "${x:-word}", "${x%a}", "${#x}", '"$i"', "0x10"])
 
     def statement(self, depth):
         pick = self.rng.choice
@@ -45,20 +72,179 @@ class Grammar:
                          f"y=$( {left}\n{right}\n); echo \"$y\""])
         a, b = self.word(depth), self.word(depth)
         op = pick(["=", "!=", "-eq", "-lt"])
+        # A generated substitution containing a slash may yield an
+        # absolute pathname. Keep redirects inside the fixture.
+        target = "out" + a if "/" in a and a != "dir/*" else a
         return pick([
             f"printf '<%s>\\n' {a} {b}", f"echo {a} {b}", f"tool {a}",
             f"[ {a} {op} {b} ]", f"test {a} {op} {b}", f"[[ {a} {op} {b} ]]",
             f"[ -n {a} ]", f"test -f {a}", f"case {a} in {b}) echo hit;; *) echo miss;; esac",
             f"for i in {a}; do echo \"$i\"; done", f"x={a}; echo \"$x\"",
             f"local x={a}; echo \"$x\"", f"export x={a}; echo \"$x\"",
-            f"x={a} tool env", f"echo data >{a}", f"read -r i <<<{a}; echo \"$i\"",
+            f"x={a} tool env", f"echo data >{target}", f"read -r i <<<{a}; echo \"$i\"",
             f"read -r i <<END\n{a}\nEND\necho \"$i\"", "f one 'two words'",
             f"echo {a} | while read -r i; do :; done", f"printf '%q' {a}", f"exec tool {a}",
-            "return 3", "break", "continue", "exit 4", "false", "true",
+            "return 3", "return", "break", "continue", "exit 4", "exit", "false", "true", ":",
+            f"f {a} {b}", f"f() {{ local x={a}; echo \"$x\"; }}; f",
+            f"case {a} in {b}|abc) echo hit;; *) echo miss;; esac",
             "((n += 1))", "echo $?", "tool fail", "echo err >&2",
         ])
 
+    def parameter(self, depth=1, operator=None):
+        pick = self.rng.choice
+        op = operator or pick(DEFAULTS + TRIMS + REPLACE + ("length",))
+        if op == "length":
+            return "${#x}"
+        word = pick(PATTERNS)
+        if depth and self.rng.randrange(4) == 0:
+            word = self.word(depth - 1)
+        if op in REPLACE:
+            word += "/" + pick(PATTERNS)
+        return "${x" + op + word + "}"
+
+    def expansion(self):
+        pick = self.rng.choice
+        value = self.parameter()
+        if self.rng.randrange(2):
+            value = '"' + value + '"'
+        context = pick([
+            "tool @", "x=@; echo \"$x\"", "echo ok >out@", "read -r i <<END\n@\nEND\necho \"$i\"",
+            "case a in @) echo hit;; *) echo miss;; esac", "for i in @; do echo \"$i\"; done",
+            'f() { tool "$1"; }; f @', 'echo "${p/a/@}"', 'echo "${p#@}"',
+            'echo $(( @ + 1 ))', "test -n @", "[ @ = a ]", "[[ @ == a ]]",
+            '[[ a == @ ]]', 'export y=@; echo "$y"', 'f() { local y=@; echo "$y"; }; f',
+            'read -r y <<<@; echo "$y"', 'x=@ tool env', 'echo "@post"', 'tool pre@post',
+            'z=(@); tool "${z[@]}"', '[[ @ != "$x" ]]', 'case @ in a) :;; *) echo no;; esac', 'printf "<%s>\\n" @',
+        ])
+        return context.replace("@", value, 1)
+
+    def tests(self):
+        pick = self.rng.choice
+        count = self.rng.randrange(9)
+        left, right = self.word(1), self.word(1)
+        if self.rng.randrange(4) == 0:
+            expr = pick([f"{pick(DOUBLE)} {left}", f"{left} {pick(COMPARE)} {right}"])
+            return "[[ " + pick(["", "! "]) + expr + " ]]"
+        # These unary tests need state the interpreter does not model.
+        # Exercise the build-time rejection after split words, too.
+        if count == 8 and self.rng.randrange(4) == 0:
+            op = pick(["-o", "-t", "-v", "-R", "-O", "-G", "-N"])
+            operand = "pipefail" if op == "-o" else pick(["a", "1", "x"])
+            expr = f"$z -a {op} {operand}"
+            return "z=$(echo 1); " + pick([f"[ {expr} ]", f"test {expr}"])
+        tokens = UNARY + BINARY + ["(", ")", "!", "-a", "-o", "-q", "", "a", "1", "dir", "missing"]
+        args = [pick(tokens) for _ in range(count)]
+        if count in (2, 3) and self.rng.randrange(2):
+            args = [pick(UNARY), pick(tokens)] if count == 2 else [pick(tokens), pick(BINARY), pick(tokens)]
+        if self.rng.randrange(4) == 0:
+            args = ["(", *args[:4], ")", pick(["-a", "-o"]), pick(tokens)]
+        setup = ""
+        if args and self.rng.randrange(2):
+            start = self.rng.randrange(len(args))
+            end = self.rng.randint(start + 1, len(args))
+            setup = "z=$(printf %s " + shlex.quote(" ".join(args[start:end])) + ")\n"
+            words = [*map(shlex.quote, args[:start]), "$z", *map(shlex.quote, args[end:])]
+        else:
+            words = list(map(shlex.quote, args))
+        if self.rng.randrange(4) == 0:
+            words = pick([[pick(UNARY), left], [left, shlex.quote(pick(BINARY)), right]])
+        command = pick(["test @", "[ @ ]"]).replace("@", " ".join(words))
+        return setup + command + ' && echo yes || echo "$?"'
+
+    def arithmetic(self):
+        pick = self.rng.choice
+        left = pick(["n", "m", "$n", *NUMBERS])
+        right = pick(["n", "m", "0", "1", "2", "3", "-1", "010"])
+        op = pick(PREFIX + INFIX + ASSIGN + ["?:", "post++", "post--"])
+        if op in ASSIGN:
+            expr = f"n {op} {right}"
+        elif op in ("++", "--"):
+            expr = op + "n"
+        elif op.startswith("post"):
+            expr = "n" + op[4:]
+        elif op == "?:":
+            expr = f"{left} ? {right} : 0"
+        elif op in PREFIX and (op not in INFIX or self.rng.randrange(2)):
+            expr = f"{op} ({left})"
+        else:
+            expr = f"({left}) {op} {right}"
+        initial = pick([*NUMBERS, "m", ""])
+        return f"m=2; n={initial}\n" + pick([
+            f'echo "$(({expr}))" "$n"', f"(( {expr} )) || echo $?; echo \"$n\"",
+            f'z=$(({expr})); echo "$z" "$n"', f'[[ "{expr}" -eq 1 ]] || echo $?; echo "$n"',
+        ])
+
+    def printing(self):
+        pick = self.rng.choice
+        args = " ".join(self.word(1) for _ in range(self.rng.randrange(5)))
+        escape = pick(ESCAPES)
+        fmt = "".join(pick(["%d", "%s", "%q", "%%", escape, ":"]) for _ in range(self.rng.randint(1, 4)))
+        return pick([f"printf {pick(['-- ', ''])}{shlex.quote(fmt)} {args}",
+                     f"echo {pick(['-e', '-E', '-n', '-ne', '-enE'])} {shlex.quote(escape)} {args}"])
+
+    def reading(self):
+        pick = self.rng.choice
+        names = ["u", "v", "w", "z"][:self.rng.randrange(5)]
+        opts = pick(["", "-r ", "-d '' ", "-r -d '' ", "-d '' -r "]) + pick(["", "-- "])
+        sep = pick(["", "IFS=" + shlex.quote(pick(IFS)) + " "])
+        data = pick([r"a b\n", r" a:b::c: \n", r"a\ b:c\n", r"a\:b:c\n", r"a\\b\n",
+                     r"a\0b\0", r"a\nb\0", r"a\\\nb\n", r"a\t b", r"\0", "", "tail"])
+        show = " ".join('"$' + name + '"' for name in names or ["REPLY"])
+        return (f"printf '{data}' | {{ {sep}read {opts}{' '.join(names)} && echo ok || echo $?; "
+                f"tool {show}; }}")
+
+    def shell(self):
+        pick = self.rng.choice
+        option = pick(["set -e", "set -o errexit", "set -o pipefail", "set +o pipefail",
+                       "set -f", "set -o noglob", "shopt -s dotglob", "shopt -s nullglob",
+                       "shopt -s dotglob nullglob"])
+        word = self.word(1)
+        return pick([
+            f"tool a*; {option}; tool * missing*; false | true || echo caught",
+            f"tool $x; IFS={shlex.quote(pick(IFS))}; tool $x; unset IFS; tool $x",
+            "cd alias; tool pwd; umask 027; echo data >file; tool copy <file",
+            "f() { local z; declare -x x=local; tool env; return -1; }; f || echo $?; tool env",
+            f"declare -a z=(a {word}); " + 'tool "${z[@]}" "${#z[@]}" "${#z[*]}"',
+            f"z=({word} b); " + 'for i in "${z[@]}"; do echo "$i"; done',
+            "f() { echo \"$#\" \"$*\"; tool \"$@\"; }; f one 'two words'",
+            'test "$$" -gt 0; test -n "$0"; echo ok',
+            'echo "$(dirname /a/b///)" "$(basename /a/b///)"',
+            'f() { tool "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9"; }; f a b c d e f g h i',
+            'for i in */*; do tool "$i"; done; tool */*',
+            'f() { local x=42; export x; test "$x" = 42 && return 2; }; f || echo "$?"',
+            'n=1; while (( n < 3 )); do echo "$n"; (( n++ )); done',
+            'for i in a b; do while read -r j; do echo "$i$j"; break; done <<<line; done',
+            'if [ -f a ]; then echo yes; else echo no; fi >out; tool copy <out',
+            'declare -x x=a; x=b y=c tool env; tool env',
+            'echo first >out; echo second >>out; tool copy 0<out 2>&1',
+            'echo hi |& { while read -r i; do echo "$i"; done; } | tool copy',
+            'for i in a b; do echo "$i"; done >out; while read -r i; do echo "$i"; done <out',
+            'unset x; export x; x=exported; tool env; unset x; tool env',
+            'for i in a b; do for j in 1 2; do echo "$i$j"; ' + pick(["break", "continue"]) + ' 2; done; done',
+            "n=0; until (( n >= 2 )); do ((++n)); echo \"$n\"; done",
+            'if false; then :; elif [ "$?" = 1 ]; then echo yes; else echo no; fi',
+            'echo err >&2; { echo one; echo two; } &>out; echo end 1>>out; tool copy <out',
+            'echo err 2>&1 |& tool copy; >out; echo ok >>out',
+            'while read -r i; do echo "$i"; done <<-END\n\t$x\n\tEND',
+            'read i <<\'END\'\n$x\nEND\necho "$i"',
+            'f() { echo "$1"; }; f ok >out; tool copy <out',
+            'for i in {a,{b,c}} {a,} {01..4..2} {d..a}; do echo "$i"; done',
+            'function f { local x=local; echo "$x"; return; }; f',
+            'printf "ok\\n" >a; z=$(<a); echo "$z"; exec tool ok',
+        ])
+
     def script(self):
+        pick = self.rng.choice
+        if self.rng.randrange(4):
+            group = pick([self.expansion, self.expansion, self.tests, self.arithmetic,
+                          self.printing, self.reading, self.shell])
+            header = pick(["", "#strict\n"])
+            value = shlex.quote(pick(VALUES))
+            setup = pick([f"x={value}", f"export x={value}", f"x=$(printf %s {value})", "unset x"])
+            return header + setup + "\np=$(printf %s " + shlex.quote(pick(VALUES)) + ")\nn=2\ni=one\n" + group()
+        return self.compound()
+
+    def compound(self):
         pick = self.rng.choice
         header = pick(["", "#strict\n"])
         value = pick(["''", "1", "010", "08", "0x10", "'a b'", "'a*'", "a", "'a:b'", "$(echo 1)"])
@@ -78,6 +264,10 @@ def shrink(body, fails):
             for child in node:
                 yield from spans(child)
         elif isinstance(node, dict):
+            # Removing an increment or a break can turn a finite loop
+            # into an infinite one. Only remove such loops as a whole.
+            if node.get("Type") == "WhileClause":
+                return
             for stmt in node.get("Stmts", []):
                 yield stmt["Pos"]["Offset"], stmt["End"]["Offset"]
             for child in node.values():
@@ -87,8 +277,10 @@ def shrink(body, fails):
         parsed = parse_bash(body + "\n")
         if parsed.returncode:
             return body
+        # shfmt reports byte offsets, including in UTF-8 locales.
+        source = body.encode()
         for start, end in spans(json.loads(parsed.stdout)):
-            candidate = body[:start] + body[end:]
+            candidate = (source[:start] + source[end:]).decode()
             if candidate != body and fails(candidate):
                 body = candidate
                 break
