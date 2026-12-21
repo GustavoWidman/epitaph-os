@@ -1,9 +1,247 @@
-use alloc::vec::Vec;
+use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
+use core::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
-use super::{Test, TestResult};
-use crate::{console, kprintln};
+use abi::Flow;
+use tty::OUTPUT_CAPACITY;
 
-pub(super) const TESTS: &[Test] = &[("echo", echo)];
+use super::{check, sched::Join, Test, TestResult};
+use crate::{
+    arch::{Arch, Cpu, CurrentArch},
+    console::{self, port::tap},
+    kprintln,
+    percpu::{self, CpuSet},
+    sched, sync, terminal, time,
+};
+
+/// `echo` waits for input and comes last.
+pub(super) const TESTS: &[Test] = &[
+    ("output_order", output_order),
+    ("full_queue", full_queue),
+    ("stopped_output", stopped_output),
+    ("lost_interrupts", lost_interrupts),
+    ("report_line", report_line),
+    ("masked_report", masked_report),
+    ("interrupted_holder", interrupted_holder),
+    ("hung_holder", hung_holder),
+    ("echo", echo),
+];
+
+/// What starts each line of these tests, so that they know theirs.
+const MARK: &str = "serial test: ";
+/// Longer than anything here takes to be sent.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// Writes a line of its own to the serial terminal, for which it waits as a
+/// program does.
+fn write(line: &str) {
+    let line = format!("{MARK}{line}\n");
+    let mut rest = line.as_bytes();
+    while !rest.is_empty() {
+        rest = &rest[terminal::console::write(rest)..];
+        if !rest.is_empty() {
+            sched::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+fn say(line: &str) {
+    kprintln!("{MARK}{line}");
+}
+
+/// Waits until all is sent, and returns the lines of these tests that went
+/// out after the first `start` bytes.
+fn sent_since(start: usize) -> Result<Vec<String>, &'static str> {
+    let deadline = time::now() + PATIENCE;
+    while !tap::is_empty() {
+        check(time::now() < deadline, "the output was never sent")?;
+        sched::sleep(Duration::from_millis(1));
+    }
+    Ok(lines_since(start))
+}
+
+fn lines_since(start: usize) -> Vec<String> {
+    let bytes = tap::since(start);
+    String::from_utf8_lossy(&bytes)
+        .split("\r\n")
+        .filter_map(|line| line.strip_prefix(MARK))
+        .map(String::from)
+        .collect()
+}
+
+/// Has every transmit interrupt lost while `body` runs.
+fn without_interrupts(body: impl FnOnce() -> TestResult) -> TestResult {
+    tap::LOSE.store(u32::MAX, Ordering::SeqCst);
+    let result = body();
+    tap::LOSE.store(0, Ordering::SeqCst);
+    result
+}
+
+/// What the terminal and the kernel write comes out in the order in which
+/// they did.
+fn output_order() -> TestResult {
+    let start = tap::count();
+    let mut wanted = Vec::new();
+    for round in 0..100 {
+        let [first, second] = ["program", "kernel"].map(|who| format!("{who} {round}"));
+        write(&first);
+        say(&second);
+        wanted.extend([first, second]);
+        if round % 3 == 0 {
+            let another = format!("kernel {round} again");
+            say(&another);
+            wanted.push(another);
+        }
+    }
+    check(sent_since(start)? == wanted, "the lines came out of order")
+}
+
+/// Messages that find the queue full are sent all the same, whole and in
+/// order, though no interrupt comes.
+fn full_queue() -> TestResult {
+    let start = tap::count();
+    let dots = ".".repeat(100);
+    let wanted: Vec<_> = (0..400).map(|round| format!("{round}{dots}")).collect();
+    without_interrupts(|| {
+        wanted.iter().for_each(|line| say(line));
+        Ok(())
+    })?;
+    check(sent_since(start)? == wanted, "a full queue lost a message")
+}
+
+/// Stopped output waits, up to what the terminal holds, while messages pass.
+fn stopped_output() -> TestResult {
+    sent_since(tap::count())?;
+    let start = tap::count();
+    terminal::console::flow(Flow::TCOOFF);
+    let line = format!("{MARK}{}\n", ".".repeat(80));
+    let much = line.repeat(OUTPUT_CAPACITY / line.len() + 1);
+    let taken = terminal::console::write(much.as_bytes());
+    let more = terminal::console::write(b"x");
+    say("passes");
+    let passed = sent_since(start);
+    terminal::console::flow(Flow::TCOON);
+    // The terminal turned each newline into two bytes.
+    check(
+        taken < much.len() && taken >= OUTPUT_CAPACITY - OUTPUT_CAPACITY / line.len() - 1,
+        "a stopped terminal took too little or too much",
+    )?;
+    check(more == 0, "a full terminal took more")?;
+    check(passed? == ["passes"], "a message waited for stopped output")?;
+    terminal::console::write(b"\n");
+    let count = sent_since(start)?.len();
+    check(count > taken / line.len(), "stopped output was lost")
+}
+
+/// The timer goes on for interrupts that do not come.
+fn lost_interrupts() -> TestResult {
+    for lost in [1, 2, u32::MAX] {
+        let start = tap::count();
+        let wanted: Vec<_> = (0..20)
+            .map(|round| format!("lost {lost} {round}"))
+            .collect();
+        tap::LOSE.store(lost, Ordering::SeqCst);
+        wanted.iter().for_each(|line| write(line));
+        let sent = sent_since(start);
+        tap::LOSE.store(0, Ordering::SeqCst);
+        check(sent? == wanted, "a lost interrupt lost output")?;
+    }
+    Ok(())
+}
+
+/// Sends a report with something queued before it, and checks that all of it
+/// is out by then.
+fn report_after(lines: &[&str]) -> TestResult {
+    let start = tap::count();
+    let mut wanted = vec![];
+    for line in lines {
+        write(line);
+        say(line);
+        wanted.extend([*line, *line]);
+    }
+    console::with_output(|out| writeln!(out, "{MARK}report"));
+    wanted.push("report");
+    check(
+        lines_since(start) == wanted,
+        "a report did not come right after what was written before it",
+    )
+}
+
+/// A report starts a line of its own after half a one from a program.
+fn report_line() -> TestResult {
+    let start = tap::count();
+    terminal::console::write(format!("{MARK}half").as_bytes());
+    console::with_output(|out| writeln!(out, "{MARK}report"));
+    check(
+        lines_since(start) == ["half", "report"],
+        "a report went on with the line of a program",
+    )
+}
+
+/// A report sends what waits with interrupts off.
+fn masked_report() -> TestResult {
+    without_interrupts(|| {
+        let enabled = CurrentArch::cpu().disable_interrupts();
+        let result = report_after(&["one", "two"]);
+        CurrentArch::cpu().restore_interrupts(enabled);
+        result
+    })
+}
+
+/// A report does without the port if the CPU was interrupted while it held
+/// it.
+fn interrupted_holder() -> TestResult {
+    without_interrupts(|| {
+        let start = tap::count();
+        say("before");
+        let port = tap::lock();
+        console::with_output(|out| writeln!(out, "{MARK}report"));
+        let lines = lines_since(start);
+        drop(port);
+        check(lines == ["before", "report"], "the holder kept a report")
+    })
+}
+
+/// A report does without the port if another CPU holds it for good.
+fn hung_holder() -> TestResult {
+    static HOLDS: AtomicBool = AtomicBool::new(false);
+    static DONE: AtomicBool = AtomicBool::new(false);
+    let me = percpu::this().id;
+    let Some(other) = percpu::online().iter().find(|&cpu| cpu != me) else {
+        return Ok(());
+    };
+    let join: Arc<Join> = Join::new();
+    without_interrupts(|| {
+        let start = tap::count();
+        write("program");
+        say("kernel");
+        join.spawn_on(CpuSet(1 << other), || {
+            let _port = tap::lock();
+            HOLDS.store(true, Ordering::Release);
+            while !DONE.load(Ordering::Acquire) {
+                sync::relax();
+            }
+            Ok(())
+        })?;
+        while !HOLDS.load(Ordering::Acquire) {
+            sched::yield_now();
+        }
+        console::with_output(|out| writeln!(out, "{MARK}report"));
+        let lines = lines_since(start);
+        DONE.store(true, Ordering::Release);
+        join.wait(1)?;
+        check(
+            lines == ["program", "kernel", "report"],
+            "a hung CPU kept a report or what came before it",
+        )
+    })?;
+    // And the port works on.
+    let start = tap::count();
+    say("after");
+    check(sent_since(start)? == ["after"], "the port was left stuck")
+}
 
 /// Reads one line from the console and echoes it back for xtask to match.
 fn echo() -> TestResult {

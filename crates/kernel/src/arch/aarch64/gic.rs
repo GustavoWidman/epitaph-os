@@ -274,7 +274,7 @@ pub(super) fn handle_irq(user: bool) {
             crate::irq::count::timer();
             crate::sched::on_timer_interrupt(user);
         }
-        UART_INTID => crate::console::on_input_interrupt(),
+        UART_INTID => crate::console::on_interrupt(),
         KICK_INTID => {
             // Ended first: the handler may kick back.
             end(intid);

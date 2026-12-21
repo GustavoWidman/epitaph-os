@@ -6,6 +6,10 @@
 //! Every change to it goes through [`Terminal::change`], which compares
 //! what readers and writers could do before and after, and wakes those who
 //! can go on.
+//!
+//! The serial port sends its terminal's output from an interrupt, out of a
+//! queue of its own ([`port`]). Its lock is taken after that of the
+//! terminal, never before.
 
 pub mod console;
 pub mod job;
@@ -13,7 +17,10 @@ pub mod pty;
 pub mod vt;
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::{
+    sync::atomic::{AtomicU32, AtomicU64, Ordering},
+    time::Duration,
+};
 
 use abi::{
     Errno, Flow, FlushQueue, Ioctl, LocalFlags, OpenFlags, Signal, Termio, Termios, Termios2,
@@ -25,20 +32,27 @@ use vfs::{Dev, FileOps, OpenFile, PollEvents, PollHead};
 
 use self::pty::{Ends, Master};
 use crate::{
-    poll::Head,
+    console::port,
+    poll::{self, Head},
     process::{
         self,
         signal::{self, Restart, SI_KERNEL},
         Pid,
     },
-    sync::IrqSpinLock,
-    time, uaccess,
+    sched,
+    sync::{IrqSpinLock, IrqSpinLockGuard},
+    time::{self, Instant},
+    uaccess,
 };
 
 const INPUT: PollEvents = PollEvents(PollEvents::IN.0 | PollEvents::RDNORM.0);
 const OUTPUT: PollEvents = PollEvents(PollEvents::OUT.0 | PollEvents::WRNORM.0);
 /// What a file whose terminal hung up is ready for: every call returns.
 const HUNG_UP: PollEvents = PollEvents(INPUT.0 | OUTPUT.0 | PollEvents::ERR.0 | PollEvents::HUP.0);
+
+/// How long the last `close` of a serial port waits for its output to go out
+/// at most.
+const CLOSING: Duration = Duration::from_secs(30);
 
 /// One end of a terminal: who waits there, and how often something
 /// happened that they wait for.
@@ -157,26 +171,36 @@ impl Terminal {
         (self.dev, self.state.lock().foreground().unwrap_or(0))
     }
 
+    /// The state, which knows how much of the output the line has sent.
+    fn current(&self) -> IrqSpinLockGuard<'_, State> {
+        let mut state = self.state.lock();
+        if matches!(self.line, Line::Serial) {
+            state.tty.set_unsent(port::unsent());
+        }
+        state
+    }
+
     /// Runs `f` on the state, sends what it left to send, and wakes who
     /// may go on.
     fn change<R>(&self, f: impl FnOnce(&mut State, &mut News) -> R) -> R {
         let mut news = News::default();
         let (result, writers, master_readers, master_writers);
         {
-            let mut state = self.state.lock();
+            let mut state = self.current();
             let writable = state.tty.writable();
             let room = state.tty.input_room() > 0;
             let available = state.tty.bytes_available();
             let output = state.tty.pending_output();
             let status = state.tty.has_packet_status();
             result = f(&mut state, &mut news);
+            let mut sent = false;
             match self.line {
-                Line::Serial => console::transmit(&mut state.tty),
+                Line::Serial => sent = port::transmit(&mut state.tty),
                 Line::Virtual => vt::transmit(&mut state, &mut news),
                 Line::Pty(_) => {}
             }
             news.readers |= state.tty.bytes_available() > available;
-            writers = !writable && state.tty.writable();
+            writers = sent || !writable && state.tty.writable();
             master_readers = state.tty.pending_output() > output
                 || state.ends.packet && !status && state.tty.has_packet_status();
             master_writers = !room && state.tty.input_room() > 0;
@@ -343,8 +367,8 @@ impl FileOps for TerminalFile {
             if written == buf.len() {
                 return Ok(written);
             }
-            // A serial line has sent what filled the queue by now.
-            if full && terminal.state.lock().tty.writable() {
+            // The line may have sent what filled the queue by now.
+            if full && terminal.current().tty.writable() {
                 continue;
             }
             if file.nonblocking() {
@@ -409,7 +433,7 @@ impl FileOps for TerminalFile {
     }
 
     fn poll(&self, _file: &OpenFile) -> PollEvents {
-        let state = self.terminal.state.lock();
+        let state = self.terminal.current();
         if self.hung_up() || state.ends.master_closed {
             return HUNG_UP;
         }
@@ -424,7 +448,7 @@ impl FileOps for TerminalFile {
     }
 
     fn release(&self, _file: &OpenFile) {
-        self.terminal.closed();
+        self.terminal.closed(self.hung_up());
     }
 }
 
@@ -445,7 +469,7 @@ impl Terminal {
             }
             Ioctl::TCSETA | Ioctl::TCSETAW | Ioctl::TCSETAF => {
                 let old: Termio = uaccess::read(arg)?;
-                self.set_termios(Ioctl(cmd) == Ioctl::TCSETAF, |tty| {
+                self.set_termios(Ioctl(cmd), |tty| {
                     let mut t = tty.termios();
                     let flags = [
                         &mut t.c_iflag,
@@ -469,17 +493,13 @@ impl Terminal {
                 let termios = self.state.lock().tty.termios2();
                 uaccess::write(arg, &termios)?;
             }
-            // A master sees output as it is written and the UART has it by
-            // then, so there is never any left to drain for TCSETSW.
             Ioctl::TCSETS | Ioctl::TCSETSW | Ioctl::TCSETSF => {
                 let termios: Termios = uaccess::read(arg)?;
-                let flush = Ioctl(cmd) == Ioctl::TCSETSF;
-                self.set_termios(flush, |tty| tty.set_termios(termios))?;
+                self.set_termios(Ioctl(cmd), |tty| tty.set_termios(termios))?;
             }
             Ioctl::TCSETS2 | Ioctl::TCSETSW2 | Ioctl::TCSETSF2 => {
                 let termios: Termios2 = uaccess::read(arg)?;
-                let flush = Ioctl(cmd) == Ioctl::TCSETSF2;
-                self.set_termios(flush, |tty| tty.set_termios2(termios))?;
+                self.set_termios(Ioctl(cmd), |tty| tty.set_termios2(termios))?;
             }
             Ioctl::TIOCGWINSZ => {
                 let window = self.state.lock().tty.window_size();
@@ -514,13 +534,21 @@ impl Terminal {
             }
             Ioctl::TIOCGETD => uaccess::write(arg, &0i32)?,
             Ioctl::TIOCSETD => {
+                self.drain(Restart::Never, None)?;
                 // N_TTY is the only line discipline.
                 if uaccess::read::<i32>(arg)? != 0 {
                     return Err(Errno::EINVAL);
                 }
             }
             Ioctl::TIOCGDEV => uaccess::write(arg, &(self.dev.encode() as u32))?,
-            Ioctl::TIOCOUTQ => uaccess::write(arg, &0i32)?,
+            Ioctl::TIOCOUTQ => {
+                // The others give 0 on Linux too.
+                let unsent = match self.line {
+                    Line::Serial => self.current().tty.unsent(),
+                    Line::Virtual | Line::Pty(_) => 0,
+                };
+                uaccess::write(arg, &(unsent as i32))?;
+            }
             Ioctl::TIOCSTI => {
                 // A program that could type for someone else would get at
                 // the shell root started it from.
@@ -532,39 +560,96 @@ impl Terminal {
                 process::require(Capability::SysAdmin)?;
                 job::hang_up(self, false);
             }
-            Ioctl::TCSBRK | Ioctl::TCSBRKP | Ioctl::TIOCSBRK | Ioctl::TIOCCBRK => {}
+            Ioctl::TCSBRK | Ioctl::TCSBRKP | Ioctl::TIOCSBRK => {
+                self.drain(Restart::Never, None)?;
+            }
+            Ioctl::TIOCCBRK => {}
             _ if matches!(self.line, Line::Virtual) => return vt::ioctl(self, cmd, arg),
             _ => return Err(Errno::ENOTTY),
         }
         Ok(0)
     }
 
-    fn set_termios(&self, flush: bool, set: impl FnOnce(&mut Tty)) -> Result<(), Errno> {
-        self.change(|state, news| {
-            if flush {
-                state.tty.flush(FlushQueue::TCIFLUSH)?;
-            }
-            set(&mut state.tty);
-            // Input may be readable by the new rules.
-            news.readers = true;
-            Ok(())
-        })
+    /// Waits until a serial port has sent all output, or `deadline` passes. A
+    /// signal ends the wait, which restarts as `restart` says. A master sees
+    /// output as it is written, and so does a screen.
+    fn drain(&self, restart: Restart, deadline: Option<Instant>) -> Result<(), Errno> {
+        if !matches!(self.line, Line::Serial) {
+            return Ok(());
+        }
+        self.side.head.wait(OUTPUT, deadline, restart, || {
+            // Said first, or the end could come unheard after the look.
+            port::await_end();
+            (self.current().tty.unsent() == 0).then_some(())
+        })?;
+        // No interrupt tells when the last bytes have left the transmitter.
+        let last = time::now() + port::LAST_BYTES;
+        while !port::is_idle() && time::now() < last {
+            let soon = time::now() + Duration::from_millis(1);
+            let is_idle = || port::is_idle().then_some(());
+            poll::block_until(Some(soon).into(), Some(restart), is_idle)?;
+        }
+        Ok(())
     }
 
-    /// A program closed the terminal. When it was the last to have a
-    /// pseudo-terminal open, the master reads the end, and the terminal
-    /// stops controlling a session.
-    fn closed(&self) {
-        if matches!(self.line, Line::Virtual) {
-            self.state.lock().ends.closed();
+    /// Changes the termios with `set`, for the call `how`, which may be to
+    /// wait for the output first, and to throw away input.
+    fn set_termios(&self, how: Ioctl, set: impl Fn(&mut Tty)) -> Result<(), Errno> {
+        let flushes = matches!(how, Ioctl::TCSETSF | Ioctl::TCSETAF | Ioctl::TCSETSF2);
+        let waits = flushes || matches!(how, Ioctl::TCSETSW | Ioctl::TCSETAW | Ioctl::TCSETSW2);
+        loop {
+            if waits {
+                self.drain(Restart::Sys, None)?;
+            }
+            let is_done = self.change(|state, news| {
+                // Someone may have written since.
+                if waits && matches!(self.line, Line::Serial) && state.tty.unsent() != 0 {
+                    return Ok(false);
+                }
+                if flushes {
+                    state.tty.flush(FlushQueue::TCIFLUSH)?;
+                }
+                set(&mut state.tty);
+                // Input may be readable by the new rules.
+                news.readers = true;
+                Ok(true)
+            })?;
+            if is_done {
+                return Ok(());
+            }
+        }
+    }
+
+    /// A program closed the terminal, on which its file had `hung_up` or not.
+    /// When it was the last to have a pseudo-terminal open, the master reads
+    /// the end, and the terminal stops controlling a session.
+    fn closed(&self, hung_up: bool) {
+        if !self.state.lock().ends.closed() {
             return;
         }
-        let Some(master) = self.master() else {
-            return;
-        };
-        if self.state.lock().ends.closed() {
-            job::release(self);
-            master.side.announce(INPUT | PollEvents::HUP);
+        match &self.line {
+            Line::Virtual => {}
+            Line::Serial if hung_up => {}
+            Line::Serial => self.finish_output(),
+            Line::Pty(master) => {
+                job::release(self);
+                master.side.announce(INPUT | PollEvents::HUP);
+            }
         }
+    }
+
+    /// What the last `close` of a serial port does: waits for the output, and
+    /// leaves the port sending, for whoever opens it next.
+    fn finish_output(&self) {
+        self.change(|state, _| state.tty.closing());
+        let may_wait = sched::with_current(|task| task.user().is_some()) && sched::may_wait();
+        if may_wait {
+            let _ = self.drain(Restart::Never, Some(time::now() + CLOSING));
+        }
+        self.change(|state, _| {
+            if !state.ends.in_use() {
+                state.tty.closed();
+            }
+        });
     }
 }

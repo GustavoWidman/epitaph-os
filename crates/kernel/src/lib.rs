@@ -157,6 +157,7 @@ fn finish_boot() {
     if test::probes() {
         arch::run_probe()
     }
+    console::port::start_queue();
     checksum_with_instructions();
     device::probe();
     psi::start();
@@ -166,6 +167,7 @@ fn finish_boot() {
 
 #[cfg(not(feature = "ktest"))]
 fn finish_boot() {
+    console::port::start_queue();
     checksum_with_instructions();
     device::probe();
     psi::start();

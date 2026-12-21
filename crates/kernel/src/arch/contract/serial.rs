@@ -23,7 +23,32 @@ pub trait Serial {
     /// Makes the device reachable once the page allocator works.
     fn init(&self) {}
 
-    fn write_byte(&self, byte: u8);
+    /// How many bytes the transmitter takes now, by one look at the device.
+    /// A port that is missing takes any number of them.
+    fn room(&self) -> usize;
+
+    /// Sends a byte that there is room for.
+    fn put(&self, byte: u8);
+
+    /// How many bytes an empty transmitter takes.
+    fn fifo(&self) -> usize;
+
+    /// Whether everything is sent, to the last bit.
+    fn is_idle(&self) -> bool;
+
+    /// Whether the transmitter's interrupt gets through.
+    fn can_interrupt(&self) -> bool;
+
+    /// Turns the transmitter's interrupt on, which comes when there is room
+    /// for more. `false` if it may only do so once some bytes were sent.
+    fn start_sending(&self) -> bool;
+
+    /// Turns the transmitter's interrupt off.
+    fn stop_sending(&self);
+
+    /// Ends serving the interrupt, after which the next one comes. That of
+    /// the transmitter stays on if there is `more` to send.
+    fn served(&self, more: bool);
 
     /// What was received next, if anything is waiting.
     fn read(&self) -> Option<Input>;
