@@ -69,6 +69,7 @@ class UnitScripts(unittest.TestCase):
             self.assertEqual(actual, prefix + "".join(f"{key}={line}\n" for line in expected))
 
     def test_literals(self):
+        self.check('tool "a"b', [f"@{self.tool} tool ab"])
         body = rf'''# preflight
 {self.tool} -c 'a "file"\x' "" 'x$HOME %i' ";" "it's #1" # comment
 true; :; exec tool end;'''
@@ -95,7 +96,7 @@ true; :; exec tool end;'''
 
     def test_shell_constructs(self):
         for body, reason in [
-            ("tool 'broken", "unterminated quote"), ('tool "a"b', "joined words"),
+            ("tool 'broken", "unterminated quote"),
             ("tool $x", "parameter expansion"), ("tool `id`", "command substitution"),
             ("tool *", "glob"), ("tool {a,b}", "brace expansion"), ("tool ~", "tilde expansion"),
             ("tool >out", "redirection"), ("tool <<EOF", "redirection"),
@@ -243,6 +244,7 @@ true; :; exec tool end;'''
         settings = {"Environment": [f'PATH={self.bin} "OPTIONS=left  right"'], "StateDirectory": ["s"],
                     "UnsetEnvironment": ["a b x y names"]}
         for body in [
+            """x='b c'; tool 0 "a"b 'a'b a"b"c "a"$x""",
             "tool 0 first; tool 7 middle; tool 0 last",
             "tool 7 fail || true; tool 2 fail || :; exec tool 0 end",
             "tool 7 fail || :",
@@ -257,6 +259,7 @@ true; :; exec tool end;'''
             'if ! [ "$OPTIONS" != "left  right" ]; then tool 0 ok; else false; fi',
             'if test -z ""; then tool 4 fail; fi; tool 0 skipped',
             'declare -a names=(); if [[ ${#names[@]} -gt 0 ]]; then unknown; fi; tool 0 empty',
+            'names=(); tool 0 "${#names[*]}" "${#names[@]}"',
             'set -f; x="* ?"; tool 0 $x "$x"',
             'tool 0 "$(dirname \'/a///b///\')" "$(basename \'a b/\')" '
             '"$(dirname foo)" "$(basename /)" "$(basename \'\')"',
