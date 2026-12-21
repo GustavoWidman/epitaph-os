@@ -69,7 +69,8 @@ class Compiler(Traps):
                 else:
                     self.emit(step)
             else:
-                self.program.append(step)
+                # The value of the next one can still read the status.
+                self.program.append([*step[:3], "last"])
 
     def declare(self, stmt, cmd):
         args = cmd.get("Args", [])
