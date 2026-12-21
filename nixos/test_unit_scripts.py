@@ -907,6 +907,9 @@ esac
             'x=hi; case "$x" in "h*") false;; h?) echo yes;; esac',
             'p=$(echo "h*"); case hi in "$p"*) false;; *) echo ok;; esac',
             'p=$(echo "h*"); [[ h*yes == "$p"* ]] && echo yes',
+            'x="a.B-c 1"; echo "${x//[[:alpha:]]/_}" "${x#[[:lower:]]}" "${x%%[![:digit:]]*}" "${x//[[:space:].-]/}" "${x//[.]/}"',
+            'x="b c"; case $x in [[:upper:]]*) echo no;; [[=b=]][[.space.]]?) echo yes;; esac; [[ $x == *[[:punct:]]* ]] || echo no',
+            'p=$(echo "[[:lower:]]"); echo $p; [[ b == $p ]] && echo yes; [[ b == "$p" ]] || echo no; echo ${p#[[]}',
             *[f'x={value}; p=$(echo "+(a|é)"); [[ $x == $p ]]; echo $?; [[ $x == "$p" ]]; echo $?; case $x in $p) echo yes;; esac'
               for value in ("aaa", "éa", "'+(a|é)'")],
             'tool foo{a,b}{1..3} {c..a} {01..05..2}',
