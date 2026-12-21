@@ -6,6 +6,7 @@ import stat
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -97,7 +98,8 @@ class UnitScripts(unittest.TestCase):
         self.bin = self.store / "pkg/bin"
         self.bin.mkdir(parents=True)
         self.tool = self.bin / "tool"
-        self.tool.touch(mode=0o755)
+        self.tool.write_bytes(b"#!/bin/sh\n")
+        self.tool.chmod(0o755)
 
     def check(self, body, expected=None, *, reason=None, key="ExecStartPre",
               flags="", settings="", header=PLAIN, tail=""):
@@ -179,6 +181,13 @@ true; :; exec tool end;'''
         self.check("outside", reason="link outside closure")
         for path in ("/bin/sh", "./tool", self.bin / "absent", self.bin / "../bin/tool"):
             self.check(str(path), reason="executable outside closure or missing")
+
+    def test_executable_format(self):
+        self.tool.write_text("exit 7\n")
+        self.check("tool", reason="executable needs the shell")
+        self.check(str(self.tool), reason="executable needs the shell")
+        self.tool.write_bytes(b"\x7fELF")
+        self.check("tool", [f"@{self.tool} tool"])
 
     def test_shell_environment(self):
         for name in ("OPTERR", "OPTIND", "COMP_WORDBREAKS", "PS1", "PS2", "LINES", "COLUMNS"):
@@ -313,6 +322,10 @@ true; :; exec tool end;'''
         self.assertEqual(text, unit + f"X-Epitaph-Program={path}\n")
         self.assertEqual(json.loads(path.read_text()), [
             1, text, 4, {}, [["if", "-e", "/run/file", [], [["run", str(self.tool), ["tool"]]]]]])
+        self.tool.write_text("exit 7\n")
+        self.assertEqual(rewrite(unit, SHELL, closure, "/true", programs=programs),
+                         (unit, [("start", "executable needs the shell")]))
+        self.tool.write_bytes(b"#!/bin/sh\n")
         for setting in ("SystemCallFilter=~fork", "PAMName=login", "EnvironmentFile=/run/env"):
             original = unit + setting + "\n"
             actual, kept = rewrite(original, SHELL, closure, "/true", programs=programs)
@@ -352,6 +365,10 @@ true; :; exec tool end;'''
         for name in ("basename", "dirname"):
             (self.bin / name).symlink_to(shutil.which(name))
         closure = Closure([self.bin, *(p.resolve() for p in self.bin.iterdir())], self.bin)
+        if sys.platform == "darwin":
+            # The differential test runs the host compiler's output and
+            # host coreutils. Only these fixtures can be Mach-O binaries.
+            closure.formats += (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe")
         env = {"PATH": str(self.bin), "OPTIONS": "left  right", "STATE_DIRECTORY": "/var/lib/s"}
         settings = {"Environment": [f'PATH={self.bin} "OPTIONS=left  right"'], "StateDirectory": ["s"],
                     "UnsetEnvironment": ["a b x y names"]}
