@@ -38,7 +38,7 @@ impl Config {
         address.dad = None;
         if address.flags & NODAD != 0
             || link.interface.kind != Kind::Ethernet
-            || matches!(link.interface.what(), What::Dummy)
+            || link.flags & flags::NOARP != 0
             || self.accept_dad(link) < 1
             || link.conf6.get(V6::DadTransmits) <= 0
         {
@@ -139,6 +139,22 @@ impl Draft {
                 ready.push(*address);
             }
         }
+        self.dad_completed(ready);
+    }
+
+    /// Turning ARP off also completes outstanding checks on this link.
+    pub(super) fn skip_dad(&mut self, index: u32) {
+        let mut ready = Vec::new();
+        for address in &mut self.config.addresses {
+            if address.ifindex == index && address.dad.take().is_some() {
+                address.flags &= !(TENTATIVE | OPTIMISTIC);
+                ready.push(*address);
+            }
+        }
+        self.dad_completed(ready);
+    }
+
+    fn dad_completed(&mut self, ready: Vec<Address>) {
         for address in ready {
             let Some(link) = self.config.link(address.ifindex).cloned() else {
                 continue;
