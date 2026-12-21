@@ -49,10 +49,10 @@ pub fn wait_child(pid: Pid) -> io::Result<Exit> {
     Ok(exit_of(status))
 }
 
-/// Reap a child if it has already ended.
-pub fn reap(pid: Pid) -> io::Result<()> {
+/// Reap a child if it has already ended. Returns whether it had.
+pub fn reap(pid: Pid) -> bool {
     // SAFETY: a null status pointer asks for no status.
-    check(unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) }).map(drop)
+    unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) != 0 }
 }
 
 pub fn exit_of(status: i32) -> Exit {
