@@ -44,7 +44,7 @@ fn quote(data: &[u8], out: &mut Vec<u8>) {
 
 fn decimal(data: &[u8]) -> Option<i64> {
     if data.is_empty() {
-        return Some(0);
+        return None;
     }
     if matches!(data[0], b'\'' | b'"') {
         return Some(i64::from(*data.get(1).unwrap_or(&0)));
@@ -154,6 +154,7 @@ fn render(fmt: &str, args: &[OsString], locale: &OsStr) -> Option<Vec<u8>> {
                     return None
                 }
                 b'q' => quote(word, &mut out),
+                b'd' if index > args.len() => out.push(b'0'),
                 b'd' => out.extend_from_slice(decimal(word)?.to_string().as_bytes()),
                 _ => return None,
             }
