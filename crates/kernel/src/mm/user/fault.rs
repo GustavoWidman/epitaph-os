@@ -64,13 +64,29 @@ impl AddressSpace {
         self.resolve_alone(addr, access, true).map(|_| ())
     }
 
-    /// The frame that backs `addr` if its mapping is shared, and `None` if it
-    /// is private, faulting it in. `EFAULT` if nobody may read there.
-    pub fn shared_frame(&mut self, addr: VirtAddr) -> Result<Option<PhysAddr>, abi::Errno> {
+    /// What everyone who maps the byte at `addr` knows it by if its mapping
+    /// is shared, faulting it in: an object and a place in it. `None` if it is
+    /// private, and `EFAULT` if nobody may read there.
+    pub fn shared_place(&mut self, addr: VirtAddr) -> Result<Option<(usize, u64)>, abi::Errno> {
         let frame = self.resolve_alone(addr, Access::Read, true);
         let frame = frame.map_err(|_| abi::Errno::EFAULT)?;
-        let is_shared = |vma: &Vma| vma.sharing == Sharing::Shared;
-        Ok(self.vma_at(addr).is_some_and(is_shared).then_some(frame))
+        let offset = addr.as_u64() % PAGE_SIZE as u64;
+        let is_shared = |vma: &&Vma| vma.sharing == Sharing::Shared;
+        Ok(self.vma_at(addr).filter(is_shared).map(|vma| {
+            // The frames of what is not on a disk stay the same.
+            let in_memory = (0, frame.as_u64() + offset);
+            let Backing::Object { object, first_page } = &vma.backing else {
+                return in_memory;
+            };
+            match object.inode().filter(|_| object.tracks_writes()) {
+                Some(inode) => {
+                    let start = addr.as_u64() - vma.start.as_u64();
+                    let inode = Arc::as_ptr(inode).cast::<()>() as usize;
+                    (inode, first_page * PAGE_SIZE as u64 + start)
+                }
+                None => in_memory,
+            }
+        }))
     }
 
     /// Makes the stack above `addr` reach down to it, unless that is more
