@@ -1,6 +1,7 @@
 //! Run a folded wrapper with the service's credentials and locks in force.
 
 use std::fs;
+use std::io::Read;
 use std::os::fd::AsRawFd;
 
 use unit::config::program::{Mode, Program, Test};
@@ -80,8 +81,13 @@ fn launch(path: &str, argv: &[String], env: &Environment) -> Result<Exit, Failur
         sys::exit(EXEC);
     }
     drop(writer);
+    // Close the last private descriptor as soon as exec succeeds. The
+    // service may be waiting on this command for a long time.
+    let mut reader = fs::File::from(reader);
+    let failed = sys::retry(|| reader.read(&mut [0u8]));
+    drop(reader);
     let exit = sys::wait_child(pid).step(EXEC, || format!("wait for {path}"))?;
-    if sys::receive_byte(&reader) {
+    if failed.step(EXEC, || format!("read exec status for {path}"))? != 0 {
         return Err(Failure {
             status: EXEC,
             problem: format!("could not run {path}"),

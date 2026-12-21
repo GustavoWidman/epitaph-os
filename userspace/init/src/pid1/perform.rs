@@ -604,7 +604,7 @@ impl Init {
             }
             false => (None, None),
         };
-        let (executed, mut report) = match spawn.report_exec {
+        let (executed, report) = match spawn.report_exec {
             true => {
                 let (read, write) = sys::pipe()?;
                 (Some(read), Some(write))
@@ -669,12 +669,13 @@ impl Init {
         }
         let pid = forked?;
         if pid == 0 {
+            let report_fd = report.as_ref().map(AsRawFd::as_raw_fd);
             let failure = child::run(
                 spawn,
                 handed,
                 &self.programs,
                 self.complain.as_raw_fd(),
-                &mut report,
+                report_fd,
             );
             if failure.status != 0 {
                 let text = format!("{}\n{}", spawn.group.name, failure.problem);
