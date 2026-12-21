@@ -416,6 +416,25 @@ def attach_sources(node, read):
             node["Sourced"] = {"Text": text, "Stmts": statements(text)}
 
 
+def bounded(steps, depth=0):
+    """Keep a program which the interpreter would not take."""
+    if depth > 16:
+        raise Keep("deeply nested program")
+    for index, (op, *args) in enumerate(steps):
+        if op == "exec" and index + 1 != len(steps):
+            raise Keep("non-final exec")
+        if op in ("trap", "error-trap"):
+            bounded(args[0] or [], depth + 1)
+        elif op == "param":
+            bounded(args[-2], depth + 1)
+        elif op in ("check", "group", "not", "sub", "capture", "for", "function",
+                    "environment", "redirect", "redirect-caught", "caught", "assign", "line", "process", "processes"):
+            bounded(args[-1], depth + 1)
+        elif op in ("when", "&&", "||", "while", "until", "pipe"):
+            for body in (args[1] if op == "pipe" else args):
+                bounded(body, depth + 1)
+
+
 def compile_program(text, shell, environment, coreutils, resolve, read, *, script=None):
     """Lower a service script. `script` has the differences of another kind
     of script, see activation_script."""
@@ -434,24 +453,10 @@ def compile_program(text, shell, environment, coreutils, resolve, read, *, scrip
             if not compiler.assumed & compiler.loose:
                 break
 
-        def bounded(steps, depth=0):
-            if depth > 16:
-                raise Keep("deeply nested program at line " + str(stmts[0]["Pos"]["Line"]))
-            for index, (op, *args) in enumerate(steps):
-                if op == "exec" and index + 1 != len(steps):
-                    raise Keep("non-final exec at line " + str(stmts[0]["Pos"]["Line"]))
-                if op in ("trap", "error-trap"):
-                    bounded(args[0] or [], depth + 1)
-                elif op == "param":
-                    bounded(args[-2], depth + 1)
-                elif op in ("check", "group", "not", "sub", "capture", "for", "function",
-                            "environment", "redirect", "redirect-caught", "caught", "assign", "line", "process", "processes"):
-                    bounded(args[-1], depth + 1)
-                elif op in ("when", "&&", "||", "while", "until", "pipe"):
-                    for body in (args[1] if op == "pipe" else args):
-                        bounded(body, depth + 1)
-
-        bounded(compiler.program)
+        try:
+            bounded(compiler.program)
+        except Keep as error:
+            raise Keep(f"{error} at line {stmts[0]['Pos']['Line']}")
         return {}, compiler.program
     except (KeyError, IndexError, TypeError, AttributeError, RecursionError, ValueError):
         raise Keep("unrecognized parser output")

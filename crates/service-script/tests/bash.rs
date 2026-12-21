@@ -30,14 +30,16 @@ fn compare_with_bash() {
         .map(|dir| dir.join("examples/run-service"))
         .find(|p| p.is_file())
         .expect("Cargo did not build the run-service example");
-    let status = Command::new("python3")
-        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
-        .args(["-B", "nixos/test_unit_scripts.py", "-v"])
-        // CI puts TMPDIR on /dev/shm, which can be mounted noexec.
-        // The fixtures include executables, just like the example.
-        .env("TMPDIR", runner.parent().unwrap())
-        .env("SERVICE_SCRIPT_RUNNER", runner)
-        .status()
-        .unwrap();
-    assert!(status.success(), "service script differential tests failed");
+    for tests in ["nixos/test_unit_scripts.py", "nixos/test_iptables.py"] {
+        let status = Command::new("python3")
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+            .args(["-B", tests, "-v"])
+            // CI puts TMPDIR on /dev/shm, which can be mounted noexec.
+            // The fixtures include executables, just like the example.
+            .env("TMPDIR", runner.parent().unwrap())
+            .env("SERVICE_SCRIPT_RUNNER", &runner)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{tests} failed");
+    }
 }
