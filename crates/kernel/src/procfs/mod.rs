@@ -467,8 +467,13 @@ impl Node {
         }
     }
 
+    /// Whether it is a setting of a network namespace.
+    fn is_of_net(self) -> bool {
+        matches!(self, Node::File(File::NetSetting { .. } | File::Conf(..)))
+    }
+
     /// The text of a file, with processes as `view` numbers them.
-    fn text(self, view: &PidNs, opener: &Cred) -> Result<Vec<u8>> {
+    fn text(self, view: &PidNs, opener: &Opener) -> Result<Vec<u8>> {
         match self {
             Node::File(File::NextId { whose, .. }) => Ok(whose.text().into_bytes()),
             Node::File(File::Command { which, .. }) => Ok(which.line()),
@@ -481,8 +486,10 @@ impl Node {
             Node::File(File::Name { which, .. }) => {
                 Ok(which(&UtsNs::current()).line().into_bytes())
             }
-            Node::File(File::NetSetting { text, .. }) => Ok(text(&Net::current()).into_bytes()),
-            Node::File(File::Conf(family, whose, at)) => conf::read(family, whose, at),
+            Node::File(File::NetSetting { text, .. }) => Ok(text(opener.net()?).into_bytes()),
+            Node::File(File::Conf(family, whose, at)) => {
+                conf::read(opener.net()?, family, whose, at)
+            }
             Node::File(File::ConntrackStat(pid)) => {
                 Ok(pid::net(pid)?.netfilter.space.counters().into_bytes())
             }
@@ -490,7 +497,7 @@ impl Node {
                 let (net, text) = (pid::net(pid)?, system::NET[index].1);
                 Ok(text(&net).into_bytes())
             }
-            Node::File(File::Pid(pid, file)) => pid::read(pid, file, view, opener),
+            Node::File(File::Pid(pid, file)) => pid::read(pid, file, view, &opener.cred),
             Node::File(File::FdInfo(pid, fd)) => pid::fdinfo(pid, fd),
             Node::File(File::Trigger { .. } | File::Own { .. }) => Err(Errno::EIO),
             _ => Err(Errno::EISDIR),
@@ -633,7 +640,10 @@ impl Inode for ProcInode {
             inode: self.clone(),
             text: Text::default(),
             seen: AtomicU64::new(self.node.changes()),
-            opener: process::cred(),
+            opener: Opener {
+                cred: process::cred(),
+                net: self.node.is_of_net().then(|| Net::clone(&Net::current())),
+            },
         })))
     }
 
@@ -882,7 +892,21 @@ struct Opened {
     text: Text,
     /// How often what it shows had changed when `poll` last told of it.
     seen: AtomicU64,
-    opener: Arc<Cred>,
+    opener: Opener,
+}
+
+/// Who opened a file, and so was allowed to.
+struct Opener {
+    cred: Arc<Cred>,
+    /// The namespace that a network setting is of, whoever goes on to read
+    /// or write it.
+    net: Option<Net>,
+}
+
+impl Opener {
+    fn net(&self) -> Result<&Net> {
+        self.net.as_ref().ok_or(Errno::EINVAL)
+    }
 }
 
 impl FileOps for Opened {
@@ -957,16 +981,18 @@ impl FileOps for Opened {
             }
             Node::File(File::NextId { whose, .. }) => whose.set(buf)?,
             Node::File(File::Name { which, .. }) => which(&UtsNs::current()).set_line(buf)?,
-            Node::File(File::NetSetting { write, .. }) => write(&Net::current(), buf)?,
-            Node::File(File::Conf(family, whose, at)) => conf::write(family, whose, at, buf)?,
+            Node::File(File::NetSetting { write, .. }) => write(self.opener.net()?, buf)?,
+            Node::File(File::Conf(family, whose, at)) => {
+                conf::write(self.opener.net()?, family, whose, at, buf)?
+            }
             Node::File(File::Limit { kind, .. }) => {
                 let limit = number::int(number::trimmed(buf)?)?;
                 let limit = u32::try_from(limit).map_err(|_| Errno::EINVAL)?;
-                self.opener.user_ns.set_limit(kind, limit);
+                self.opener.cred.user_ns.set_limit(kind, limit);
             }
             Node::File(File::Pid(pid, file)) => {
                 let writing = pid::Writing {
-                    opener: &self.opener,
+                    opener: &self.opener.cred,
                     offset,
                 };
                 pid::write(pid, file, buf, writing)?;
