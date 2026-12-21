@@ -59,6 +59,19 @@ pub fn temporary(prefix: Ipv6Addr, iid: [u8; 8]) -> Option<Ipv6Addr> {
     }
 }
 
+/// RFC 4862 section 5.5.3(e). An unauthenticated advertisement may
+/// shorten the remaining valid lifetime only as far as two hours.
+/// An absent deadline denotes infinity.
+pub fn renew_valid(
+    current: Option<Instant>,
+    advertised: Option<Instant>,
+    now: Instant,
+) -> Option<Instant> {
+    let two_hours = now + Duration::from_secs(7200);
+    let floor = current.map_or(two_hours, |at| at.min(two_hours));
+    advertised.map(|at| at.max(floor))
+}
+
 /// Absolute deadlines for an RFC 8981 address. A new advertisement can
 /// extend its life only within the limits measured from creation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,6 +140,16 @@ mod privacy_tests {
             temporary(prefix, 2u64.to_be_bytes()),
             Some("2001:db8::2".parse().unwrap())
         );
+    }
+
+    #[test]
+    fn advertised_lifetime_floor() {
+        let now = Instant(0);
+        let end = |s| Some(now + Duration::from_secs(s));
+        assert_eq!(renew_valid(None, end(60), now), end(7200));
+        assert_eq!(renew_valid(end(3600), end(0), now), end(3600));
+        assert_eq!(renew_valid(end(60), end(120), now), end(120));
+        assert_eq!(renew_valid(end(60), None, now), None);
     }
 
     #[test]

@@ -537,6 +537,20 @@ pub fn ndp_input(net: &Net, index: u32, datagram: &Datagram) {
                     Update::SOLICITATION,
                 ));
             }
+            // An anycast or proxy target cannot be the source of its reply.
+            let destination = if src.is_unspecified() {
+                ndp::ALL_NODES
+            } else {
+                src
+            };
+            let sender = if own {
+                target
+            } else {
+                let Some(IpAddr::V6(addr)) = config.select_source(index, destination.into()) else {
+                    return;
+                };
+                addr
+            };
             let advert = Message::NeighborAdvertisement {
                 flags: AdvertFlags {
                     router: link.conf6.get(V6::Forwarding) != 0,
@@ -546,14 +560,12 @@ pub fn ndp_input(net: &Net, index: u32, datagram: &Datagram) {
                 target,
                 target_mac: dst.is_multicast().then_some(interface.mac),
             };
+            let packet = advert.packet(sender, destination);
+            inet::count_output(net, &packet);
             if src.is_unspecified() {
-                let packet = advert.packet(target, ndp::ALL_NODES);
-                inet::count_output(net, &packet);
                 send(interface, Mac::ipv6_multicast(ndp::ALL_NODES), packet);
                 return;
             }
-            let packet = advert.packet(target, src);
-            inet::count_output(net, &packet);
             match source {
                 Some(mac) => send(interface, mac, packet),
                 None => {
