@@ -24,6 +24,46 @@ let
     exec ${pkgs.coreutils}/bin/readlink /proc/$PPID/exe
   '';
 
+  # Run the same checks in an explicit Bash pre-command and in the unit
+  # script. The latter can be interpreted by the service child.
+  accessScript = lib.concatMapStrings (op: ''
+    if test -${op} /run/program-mode; then
+      ${pkgs.coreutils}/bin/printf ${op}
+    else
+      ${pkgs.coreutils}/bin/printf '%s' -
+    fi
+  '') [ "r" "w" "x" ] + ''
+    ${pkgs.coreutils}/bin/echo
+  '';
+  accessService = user: {
+    serviceConfig = {
+      Type = "oneshot";
+      User = user;
+      StandardOutput = "append:/run/program-access-${user}";
+      ExecStartPre = "${pkgs.writeShellScript "bash-access" accessScript}";
+    };
+    script = accessScript;
+  };
+
+  interruptService = mode:
+    let
+      command = pkgs.writeShellScript "interrupt-${mode}" ''
+        ${lib.optionalString (mode == "handled") "trap 'exit 0' INT"}
+        kill -INT "$PPID"
+        kill -INT "$$"
+        exit 1
+      '';
+    in
+    {
+      serviceConfig.Type = "oneshot";
+      script = ''
+        if test -d /run; then
+          ${command}
+        fi
+        ${pkgs.coreutils}/bin/touch /run/program-${mode}
+      '';
+    };
+
   pamEnvConf = pkgs.writeText "pam-test-env.conf" ''
     EPITAPH_PAM_ENV DEFAULT=from-pam-env
   '';
@@ -135,6 +175,11 @@ in
       echo journal-reader-ready
     '';
   };
+
+  systemd.services.program-access-root = accessService "root";
+  systemd.services.program-access-visitor = accessService "visitor";
+  systemd.services.program-handled = interruptService "handled";
+  systemd.services.program-interrupted = interruptService "interrupted";
 
   systemd.services.program-once = {
     serviceConfig = {
