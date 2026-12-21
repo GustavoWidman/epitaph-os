@@ -471,6 +471,11 @@ fn a_whole_filesystem_is_shown_unless_something_covers_it_for_good() {
     first.bind("/a", "/b").unwrap();
     assert!(shown(&first));
     assert!(!shown(&first.unshare(lesser())));
+    first.mounts.unmount(first.at("/b"), true).unwrap();
+    assert!(shown(&first.unshare(lesser())));
+    // Nor is a file like an empty directory.
+    first.bind("/b/file", "/b/file").unwrap();
+    assert!(!shown(&first.unshare(lesser())));
 }
 
 #[test]

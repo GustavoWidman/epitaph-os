@@ -993,13 +993,14 @@ fn has_locked_under(path: &Path) -> bool {
     })
 }
 
-fn is_empty(directory: &Dentry) -> bool {
+/// Whether it is a directory without anything in it.
+fn is_empty(dentry: &Dentry) -> bool {
     let mut empty = true;
-    let _ = directory.inode().readdir(0, &mut |entry| {
+    let listed = dentry.inode().readdir(0, &mut |entry| {
         empty = matches!(entry.name, b"." | b"..");
         empty
     });
-    empty
+    empty && listed.is_ok()
 }
 
 impl Gone {
