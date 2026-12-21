@@ -11,6 +11,8 @@ use crate::{seccomp, words};
 pub struct Command {
     /// The path of the program, or a bare name to look up.
     pub program: String,
+    /// A validated replacement for this exact wrapper invocation.
+    pub script: Option<std::rc::Rc<super::program::Program>>,
     /// Every argument, `argv[0]` first, with variables not yet expanded.
     pub arguments: Vec<String>,
     /// `-`: a failure counts as success.
@@ -104,6 +106,7 @@ fn command(mut line: Vec<String>) -> Result<Command, String> {
     let first = line.remove(0);
     let mut command = Command {
         program: String::new(),
+        script: None,
         arguments: Vec::new(),
         ignore_failure: false,
         literal: false,

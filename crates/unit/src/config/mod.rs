@@ -5,6 +5,7 @@
 //! not apply each leave a [`Notice`], and none of them is dropped in silence.
 
 pub mod exec;
+pub mod program;
 pub mod resources;
 pub mod sandbox;
 pub mod service;
@@ -519,6 +520,16 @@ impl Unit {
     /// Reads the unit `name` from its fragment, if it has one, and its
     /// drop-ins, in the order they apply.
     pub fn parse(name: Name, fragment: Option<&Source>, drop_ins: &[Source], host: &Host) -> Unit {
+        Self::parse_with_programs(name, fragment, drop_ins, host, &|_| None)
+    }
+
+    pub(crate) fn parse_with_programs(
+        name: Name,
+        fragment: Option<&Source>,
+        drop_ins: &[Source],
+        host: &Host,
+        read: &dyn Fn(&str) -> Option<String>,
+    ) -> Unit {
         let mut unit = Unit::empty(name.clone());
         unit.transient =
             fragment.is_some_and(|file| file.path == format!("{}/{name}", crate::load::TRANSIENT));
@@ -532,14 +543,48 @@ impl Unit {
             },
         };
         for source in fragment.into_iter().chain(drop_ins) {
-            unit.read(source, &scope);
+            unit.read(source, &scope, read);
         }
         unit.resources.settle(name.kind(), host);
         unit.check();
         unit
     }
 
-    fn read(&mut self, source: &Source, scope: &Scope<'_>) {
+    fn attach_program(
+        &mut self,
+        source: &Source,
+        assignment: &file::Assignment,
+        path: &str,
+        read: &dyn Fn(&str) -> Option<String>,
+    ) {
+        let Body::Service(service) = &mut self.body else {
+            return;
+        };
+        let Some(command) = service
+            .commands(&assignment.key)
+            .and_then(|list| list.last_mut())
+        else {
+            return;
+        };
+        if !program::store_path(path)
+            || !program::store_path(&command.program)
+            || !command.program.contains("-unit-script-")
+            || command.arguments.len() != 1
+            || assignment
+                .value
+                .trim_start_matches(['-', '+', '!', '@', ':'])
+                .split_whitespace()
+                .next()
+                != Some(&command.program)
+        {
+            return;
+        }
+        command.script = read(path)
+            .and_then(|data| program::Program::decode(&data, &source.text, assignment.line))
+            .map(std::rc::Rc::new);
+    }
+
+    fn read(&mut self, source: &Source, scope: &Scope<'_>, read: &dyn Fn(&str) -> Option<String>) {
         let (assignments, malformed) = file::parse(&source.text);
         let mut notices = Vec::new();
         for line in malformed {
@@ -560,7 +605,8 @@ impl Unit {
             ]
             .iter()
             .any(|dir| std::path::Path::new(&source.path).starts_with(dir));
-        for assignment in assignments {
+        let mut assignments = assignments.into_iter().peekable();
+        while let Some(assignment) = assignments.next() {
             let key = assignment.key.as_str();
             let section = assignment.section.as_str();
             let outcome = match section {
@@ -593,7 +639,18 @@ impl Unit {
                 }
             };
             let (kind, text) = match outcome {
-                Ok(Outcome::Applied) => continue,
+                Ok(Outcome::Applied) => {
+                    if section == "Service" && self.drop_ins.is_empty() && key.starts_with("Exec") {
+                        if let Some(next) = assignments.peek().filter(|next| {
+                            next.key == "X-Epitaph-Program"
+                                && next.section == section
+                                && next.line == assignment.line + 1
+                        }) {
+                            self.attach_program(source, &assignment, &next.value, read);
+                        }
+                    }
+                    continue;
+                }
                 Ok(Outcome::Partly(text)) => (NoticeKind::Invalid, format!("{key}=: {text}")),
                 Ok(Outcome::Unknown) => (
                     NoticeKind::Unknown,

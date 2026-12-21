@@ -37,6 +37,10 @@ pub trait Files {
 
     /// The text of a file, following links. `None` if there is none.
     fn read(&self, path: &str) -> Option<String>;
+    /// Read at most the service program size limit plus one byte.
+    fn read_program(&self, path: &str) -> Option<String> {
+        self.read(path)
+    }
     /// The names in a directory, or none if it does not exist.
     fn list(&self, path: &str) -> Vec<String>;
     /// Where a symbolic link points, if `path` is one.
@@ -299,7 +303,13 @@ impl<F: Files> Loader<F> {
         if fragment.is_none() && drop_ins.is_empty() && !built_in {
             return Unit::failed(name.clone(), Load::NotFound);
         }
-        let mut unit = Unit::parse(name.clone(), fragment.as_ref(), &drop_ins, &self.host);
+        let mut unit = Unit::parse_with_programs(
+            name.clone(),
+            fragment.as_ref(),
+            &drop_ins,
+            &self.host,
+            &|path| self.files.read_program(path),
+        );
         unit.aliases = names
             .iter()
             .filter(|other| *other != name && !other.is_template())

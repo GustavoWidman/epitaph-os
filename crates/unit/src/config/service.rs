@@ -237,12 +237,28 @@ impl Default for Service {
 }
 
 impl Service {
+    pub(super) fn commands(&mut self, key: &str) -> Option<&mut Vec<Command>> {
+        Some(match key {
+            "ExecCondition" => &mut self.condition,
+            "ExecStartPre" => &mut self.start_pre,
+            "ExecStart" => &mut self.start,
+            "ExecStartPost" => &mut self.start_post,
+            "ExecReload" => &mut self.reload,
+            "ExecStop" => &mut self.stop,
+            "ExecStopPost" => &mut self.stop_post,
+            _ => return None,
+        })
+    }
+
     pub(super) fn set(
         &mut self,
         key: &str,
         value: &str,
         scope: &Scope<'_>,
     ) -> Result<Outcome, String> {
+        if let Some(list) = self.commands(key) {
+            return commands(list, value, scope);
+        }
         let exits = |set: &mut ExitSet| match set.assign(value).as_slice() {
             [] => Ok(Outcome::Applied),
             unknown => Err(format!("not an exit status: {}", unknown.join(" "))),
@@ -285,13 +301,6 @@ impl Service {
                 }
                 self.bus_name = Some(name);
             }
-            "ExecCondition" => return commands(&mut self.condition, value, scope),
-            "ExecStartPre" => return commands(&mut self.start_pre, value, scope),
-            "ExecStart" => return commands(&mut self.start, value, scope),
-            "ExecStartPost" => return commands(&mut self.start_post, value, scope),
-            "ExecReload" => return commands(&mut self.reload, value, scope),
-            "ExecStop" => return commands(&mut self.stop, value, scope),
-            "ExecStopPost" => return commands(&mut self.stop_post, value, scope),
             "Restart" => {
                 self.restart = match value {
                     "no" => Restart::No,

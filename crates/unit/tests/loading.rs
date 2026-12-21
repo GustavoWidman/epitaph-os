@@ -936,3 +936,33 @@ fn fstab_dependencies_distinguish_devices_from_mounts() {
         [device, sysfs, r"var-my\x2ddata.mount"]
     );
 }
+
+#[test]
+fn a_service_program_belongs_to_one_unchanged_wrapper() {
+    let path = "/nix/store/units/.epitaph-programs/app.service/1.json";
+    let wrapper = "/nix/store/pkg-unit-script-app-start/bin/app-start";
+    let text = format!(
+        "[Service]\nType=oneshot\nExecStart=/before\nExecStart=-{wrapper}\nX-Epitaph-Program={path}\n"
+    );
+    let tree = Tree::units(&[("app.service", &text)]);
+    let attached = || {
+        let unit = tree.loader().load(&Name::new("app.service"));
+        let start = &service(&unit).start;
+        assert!(start[0].script.is_none());
+        start[1].script.is_some()
+    };
+    assert!(!attached());
+    let fragment = unit::json::Value::String(text.clone()).encode();
+    tree.file(path, &format!("[1,{fragment},4,{{}},[]]"));
+    assert!(attached());
+    tree.unit("app.service", &text.replace("=-", "="));
+    assert!(!attached());
+    tree.unit(
+        "app.service",
+        &text.replace("Type=", "Environment=x=y\nType="),
+    );
+    assert!(!attached());
+    tree.unit("app.service", &text);
+    tree.unit("app.service.d/local.conf", "[Service]\nEnvironment=x=other");
+    assert!(!attached());
+}
