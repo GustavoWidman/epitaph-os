@@ -285,7 +285,7 @@ class Flow(Tests):
                 self.params.append(arg)
             else:
                 slot = self.slot()
-                self.program.append(["set", slot, arg, "ok"])
+                self.program.append(["set", slot, arg, "last"])
                 self.params.append([[slot]])
         self.calls.append(name)
         text, self.text = self.text, self.script

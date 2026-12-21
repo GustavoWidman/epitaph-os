@@ -498,6 +498,9 @@ esac
                             param = re.fullmatch(rb"[^:\n]+: line \d+: ((?:x|nope): .*)\n", line)
                             if param:
                                 return param[1] + b"\n"
+                        # Two descriptors can write over parts of a line.
+                        if re.search(rb": Bad file descriptor( \(os error \d+\))?\n$", line):
+                            return b"<shell error>\n"
                         if b": printf: " in line and b": line " in line:
                             return b"printf: " + line.split(b": printf: ", 1)[1]
                         # Shell-generated diagnostics include a location and
@@ -523,10 +526,10 @@ esac
                                       rb"(?:(?!^[^:\n]+: line \d+: ).)*?\)[^\n]*: ambiguous redirect$",
                                       rb"\1ambiguous redirect", bytes(text))
                     # Bash also embeds the operand twice in arithmetic errors.
-                    if (expanded or generated) and b"arithmetic syntax error" in text:
+                    if (expanded or generated) and b"error token is" in text:
                         text = re.sub(rb'(?ms)^([^:\n]+: line \d+: )(?:(?!^[^:\n]+: line \d+: ).)*?'
-                                      rb': arithmetic syntax error: [^\n]*\(error token is ".*?"\)$',
-                                      rb"\1arithmetic syntax error", bytes(text))
+                                      rb': (arithmetic syntax error|division by 0)[: ][^\n]*\(error token is ".*?"\)$',
+                                      rb"\1\2", bytes(text))
                     # A truncated file which a descriptor still points into
                     # starts with a hole as long as what was written before.
                     lines = ((line, line.lstrip(b"\0")) for line in bytes(text).splitlines(True))
@@ -1206,6 +1209,7 @@ esac
             'printf %s "$(echo a >&2)" >"$(echo out; echo b >&2)" 2>dir/z; tool copy <out',
             'unset x; f() { echo "$1" "$x"; }; f "$x" <<<"${x:=a}"',
             'f() { local x=$x z=${x:=q}; echo "$x$z"; }; x=; f',
+            'f() { echo "$?$1"; }; x="p q"; false || f "$x"; false || f "$*"; false || f "$(false)"; false || f a',
             'export x=1 >"$(echo out)"; tool env; export y=$(tool fail) 2>out; echo $?',
             'y=$(echo a; x=q tool "$x" $(echo c)); echo "$y"',
         ])
