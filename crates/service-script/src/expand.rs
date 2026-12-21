@@ -179,7 +179,7 @@ fn paths(
         let directory = part.len() != name.len();
         let wildcard = name.iter().any(|b| b"*?[".contains(b));
         let classes = name.iter().any(|b| b"?[".contains(b));
-        if classes && (!sorted || !c_like(env, "LC_CTYPE") || !name.is_ascii()) {
+        if classes && (!sorted || !c_like(env, "LC_CTYPE") || !name.is_ascii() || named(name)) {
             delegate = true;
             break;
         }
@@ -263,8 +263,21 @@ fn paths(
     Ok(())
 }
 
+/// Whether a pattern may have a class like `[:alpha:]`, `[=a=]` or `[.a.]`
+/// in brackets, which only Bash knows.
+fn named(pattern: &[u8]) -> bool {
+    pattern.windows(2).enumerate().any(|(at, pair)| {
+        pair[0] == b'['
+            && b":=.".contains(&pair[1])
+            && pattern[at + 2..]
+                .windows(2)
+                .any(|end| end == [pair[1], b']'])
+    })
+}
+
 fn sensitive(env: &Variables, value: &[u8], pattern: &[u8]) -> bool {
-    (!value.is_ascii() || !pattern.is_ascii()) && locale(env, "LC_CTYPE") != "C"
+    named(pattern)
+        || (!value.is_ascii() || !pattern.is_ascii()) && locale(env, "LC_CTYPE") != "C"
         || (pattern.iter().any(|b| b"?[".contains(b))
             && (!c_like(env, "LC_CTYPE") || !c_like(env, "LC_COLLATE")))
 }
