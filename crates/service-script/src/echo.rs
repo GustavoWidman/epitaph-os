@@ -42,7 +42,7 @@ pub(super) fn render(args: &[OsString], locale: &OsStr) -> Vec<u8> {
     output
 }
 
-fn expand(mut bytes: &[u8], locale: &OsStr, out: &mut Vec<u8>) -> bool {
+pub(super) fn expand(mut bytes: &[u8], locale: &OsStr, out: &mut Vec<u8>) -> bool {
     while let Some((&b, rest)) = bytes.split_first() {
         bytes = rest;
         if b != b'\\' || bytes.is_empty() {

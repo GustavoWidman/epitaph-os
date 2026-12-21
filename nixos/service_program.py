@@ -22,9 +22,11 @@ class Compiler(Evaluator):
         self.functions = {}
         self.calls = []
         self.scopes = []
+        self.snapshot = False
         self.loops = 0
         self.params = None
         self.arrays = {}
+        self.lengths = {}
         self.serial = 0
         self.remaining = 8192
         self.space = 256 * 1024
@@ -44,6 +46,141 @@ class Compiler(Evaluator):
                 raise Keep("oversized expansion")
         return fields
 
+    def braces(self, text, depth=0):
+        if depth > 16 or self.remaining <= 0:
+            raise Keep("oversized brace expansion")
+        match = re.search(r"\{([^{}]+)\}", text)
+        if not match:
+            self.remaining -= 1
+            yield text
+            return
+        group = match[1]
+        if "," in group:
+            choices = group.split(",")
+        elif span := re.fullmatch(r"(-?\d+|[a-zA-Z])\.\.(-?\d+|[a-zA-Z])(?:\.\.(-?\d+))?", group):
+            letters = span[1].isalpha()
+            if letters != span[2].isalpha():
+                raise Keep("mixed brace range")
+            start, end = map(ord if letters else int, span.group(1, 2))
+            stride = max(1, abs(int(span[3] or 1))) * (1 if start <= end else -1)
+            pad = max(len(span[1]), len(span[2])) if any(re.match("-?0[0-9]", x) for x in span.group(1, 2)) else 0
+            choices = (chr(i) if letters else str(i).zfill(pad)
+                       for i in range(start, end + (1 if stride > 0 else -1), stride))
+        else:
+            raise Keep("unsupported brace expansion")
+        for choice in choices:
+            yield from self.braces(text[:match.start()] + choice + text[match.end():], depth + 1)
+
+    def fields(self, parts):
+        pieces = []
+        for part in parts:
+            kind = part["Type"]
+            tag = "q" if kind in ("SglQuoted", "DblQuoted") else "lit" if kind == "Lit" else "split"
+            value = join(super().word({"Parts": [part]}, True))
+            if tag == "lit" and any(x in value for x in ("[[:", "[[.", "[[=")):
+                raise Keep("locale-specific glob class")
+            pieces.append([tag, value])
+        flags = sum(1 << i for i, key in enumerate(("dotglob", "nullglob", "noglob")) if key in self.options)
+        slot = self.slot()
+        self.program.append(["fields", slot, pieces, self.shell, flags])
+        return self.charge([[[slot]]])
+
+    def pattern(self, word):
+        parts = []
+        for part in word.get("Parts", []):
+            value = join(super().word({"Parts": [part]}, True))
+            if part["Type"] in ("SglQuoted", "DblQuoted"):
+                if isinstance(value, str):
+                    value = re.sub(r"[*?\[]", lambda m: "[" + m[0] + "]", value)
+                else:
+                    slot = self.slot()
+                    self.program.append(["literal-pattern", slot, value])
+                    value = [[slot]]
+            parts.append(value)
+        return join(parts)
+
+    def arithmetic(self, expr):
+        kind = expr.get("Type")
+        if kind == "Word":
+            for part in expr.get("Parts", []):
+                if "Index" in part or "[" in part.get("Value", ""):
+                    raise Keep("array subscript in arithmetic")
+            return join(self.word(expr, True))
+        if kind == "ParenArithm":
+            return join(["(", self.arithmetic(expr["X"]), ")"])
+        if kind in ("UnaryArithm", "BinaryArithm"):
+            op = expr["Op"]
+            left = self.arithmetic(expr["X"])
+            if kind == "UnaryArithm":
+                return join([left, op] if expr.get("Post") else [op, left])
+            return join([left, " ", op, " ", self.arithmetic(expr["Y"])])
+        raise Keep("unsupported arithmetic expression")
+
+    def arithmetic_step(self, expr, slot):
+        text = self.arithmetic(expr)
+        # An arithmetic assignment may also change an imported variable.
+        for name in self.variables:
+            self.variables[name] = [[name]]
+        if isinstance(text, str):
+            for name in re.findall(r"\b[a-zA-Z_]\w*\b", text, re.ASCII):
+                if name not in SPECIAL:
+                    self.variables[name] = [[name]]
+        return ["arith", slot, text]
+
+    def parameter_op(self, part, name):
+        exp = part.get("Exp", {})
+        if part.get("Length"):
+            op = "length"
+        elif "Repl" in part:
+            op = "//" if part["Repl"].get("All") else "/"
+        else:
+            op = exp.get("Op")
+        if op not in ("length", ":-", "-", ":=", ":+", "+", ":?", "#", "##", "%", "%%", "/", "//"):
+            raise Keep("unsupported parameter operator")
+        if op == ":=":
+            self.assignable(name)
+            self.variables[name] = [[name]]
+        start = len(self.program)
+        replacement = ""
+        if "Repl" in part:
+            value = self.pattern(part["Repl"].get("Orig", {}))
+            replacement = join(self.word(part["Repl"].get("With", {}), True))
+        elif op.startswith(("#", "%")):
+            value = self.pattern(exp.get("Word", {}))
+        else:
+            value = join(self.word(exp.get("Word", {}), True))
+        prepare = self.program[start:]
+        del self.program[start:]
+        slot = self.slot()
+        self.program.append(["param", slot, name, op, value, replacement, prepare, self.shell])
+        return [[slot]]
+
+    def case(self, cmd):
+        slot = self.slot()
+        self.program.append(["set", slot, join(self.word(cmd["Word"], True)), "ok"])
+        before = self.variables.copy()
+        arms = []
+        after = set(before)
+        for item in cmd.get("Items", []):
+            if item.get("Op") not in (";;", None, ""):
+                raise Keep("case fallthrough")
+            self.variables = before.copy()
+            cond = []
+            for pattern in item["Patterns"]:
+                start = len(self.program)
+                value = self.pattern(pattern)
+                test = self.program[start:] + [["match", [[slot]], value, self.shell]]
+                del self.program[start:]
+                cond = [["||", cond, test]] if cond else test
+            body = self.block(item.get("Stmts", []), self.checked)
+            arms.append((cond, body))
+            after.update(self.variables)
+        self.variables = {key: [[key]] for key in after}
+        chain = []
+        for cond, body in reversed(arms):
+            chain = [["when", cond, body, chain]]
+        self.program.extend(chain or [["status", 0]])
+
     def word(self, word, assignment=False):
         parts = word.get("Parts", [])
         if not assignment and len(parts) == 1 and parts[0]["Type"] == "DblQuoted":
@@ -55,10 +192,36 @@ class Compiler(Evaluator):
                 name = parameter(part, "Index")
                 if name in self.arrays and literal(part.get("Index", {})) == "@":
                     return self.charge(self.arrays[name])
-        return self.charge(super().word(word, assignment))
+        if not assignment and len(parts) == 1 and parts[0]["Type"] == "Lit" and "{" in parts[0]["Value"]:
+            fields = []
+            for text in self.braces(parts[0]["Value"]):
+                fields.extend(self.word({"Parts": [{"Type": "Lit", "Value": text}]}))
+            return self.charge(fields)
+        start = len(self.program)
+        try:
+            if not assignment and "IFS" in self.variables and any(
+                    p["Type"] not in ("Lit", "SglQuoted", "DblQuoted") for p in parts):
+                return self.fields(parts)
+            result = super().word(word, assignment)
+        except Keep as error:
+            if assignment or str(error) not in ("glob", "unquoted runtime expansion"):
+                raise
+            del self.program[start:]
+            return self.fields(parts)
+        return self.charge(result)
 
     def expand(self, part, quoted):
         name = parameter(part)
+        if part["Type"] == "ArithmExp":
+            slot = self.slot()
+            self.program.append(self.arithmetic_step(part["X"], slot))
+            return [[slot]]
+        if name in ("?", "$", "0", "*"):
+            slot = self.slot()
+            self.program.append(["special", slot, name, (self.params or []) if name == "*" else []])
+            return [[slot]]
+        if name == "IFS":
+            return [["IFS"]]
         if self.params is not None:
             if name == "#":
                 return str(len(self.params))
@@ -69,8 +232,33 @@ class Compiler(Evaluator):
                     return ""
         array = parameter(part, "Index", "Length")
         if array in self.arrays and part.get("Length") and literal(part.get("Index", {})) in ("@", "*"):
-            return str(len(self.arrays[array]))
-        return super().expand(part, quoted)
+            return self.lengths.get(array, str(len(self.arrays[array])))
+        key = parameter(part, "Length", "Exp", "Repl")
+        if key and re.fullmatch(r"[a-zA-Z_]\w*", key, re.ASCII) and key not in SPECIAL and any(
+                k in part for k in ("Length", "Exp", "Repl")):
+            return self.parameter_op(part, key)
+        value = super().expand(part, quoted)
+        if self.snapshot and not isinstance(value, str):
+            # A later arithmetic expansion or default assignment in this
+            # command can mutate a name referenced by an earlier word.
+            slot = self.slot()
+            self.program.append(["set", slot, value, "last"])
+            return [[slot]]
+        return value
+
+    def arguments(self, cmd):
+        def mutates(node):
+            if isinstance(node, list):
+                return any(map(mutates, node))
+            if not isinstance(node, dict):
+                return False
+            return (node.get("Type") == "ArithmExp" or node.get("Op") == ":="
+                    or any(map(mutates, node.values())))
+
+        previous, self.snapshot = self.snapshot, mutates(cmd.get("Args", []))
+        words = super().arguments(cmd)
+        self.snapshot = previous
+        return words
 
     def substitution(self, part):
         try:
@@ -113,25 +301,39 @@ class Compiler(Evaluator):
                 self.variables[key] = [[key]]
 
     def assignable(self, name):
+        if name == "IFS":
+            return
         if (name in SPECIAL | INHERITED or name.startswith(("BASH_", "LC_", "MONITOR_",
                 "TRIGGER_", "CPU_PRESSURE_", "IO_PRESSURE_", "MEMORY_PRESSURE_"))
                 or name in self.arrays or not re.fullmatch(r"[a-zA-Z_]\w*", name, re.ASCII)):
             raise Keep(f"assignment to environment or shell variable {name}")
 
     def assignments(self, args):
+        begin = len(self.program)
         capture = False
         for i, arg in enumerate(args):
             name = arg["Name"]["Value"]
             self.assignable(name)
+            if "Array" in arg and not self.depth and len(args) == 1:
+                self.declare({"Variant": {"Value": "declare"}, "Args": [
+                    {"Value": {"Parts": [{"Type": "Lit", "Value": "-a"}]}}, arg]})
+                return
             if arg.get("Append") or "Index" in arg or "Array" in arg:
                 raise Keep("complex assignment")
             start = len(self.program)
             value = join(self.word(arg.get("Value", {}), assignment=True))
-            capture |= len(self.program) != start
+            capture |= any(s[0] == "capture" for s in self.program[start:])
             self.variables[name] = value if isinstance(value, str) else [[name]]
             step = ["set", name, value, "last" if capture else "ok"]
             if i == len(args) - 1:
-                self.emit(step)
+                # A lazy parameter operand can skip a substitution. Only
+                # the last substitution actually run sets assignment status.
+                if any(s[0] == "param" and s[-2] for s in self.program[begin:]):
+                    body = self.program[begin:] + [step]
+                    del self.program[begin:]
+                    self.emit(["assign", body])
+                else:
+                    self.emit(step)
             else:
                 self.program.append(step)
 
@@ -168,7 +370,12 @@ class Compiler(Evaluator):
                 raise Keep("indexed array assignment")
             values.extend(self.word(elem["Value"]))
         if any(not isinstance(v, str) for v in values):
-            raise Keep("dynamic array")
+            slot = self.slot()
+            self.program.append(["values", slot, values])
+            length = self.slot()
+            self.program.append(["set", length, [[slot]], "ok"])
+            self.lengths[name] = [[length]]
+            values = [[[slot]]]
         self.arrays[name] = values
         self.empty_arrays.add(name)
         self.program.append(["array", name])
@@ -204,18 +411,16 @@ class Compiler(Evaluator):
             if expr["Type"] == "UnaryTest":
                 words = [op, join(self.word(expr["X"], True))]
             elif expr["Type"] == "BinaryTest":
-                left, right = (join(self.word(expr[k], True)) for k in ("X", "Y"))
-                if op in ("=", "==", "!="):
-                    for part in expr["Y"]["Parts"]:
-                        if part["Type"] not in ("DblQuoted", "SglQuoted") and (
-                                part["Type"] != "Lit" or re.search(r"[*?\\()\[]", part["Value"])):
-                            raise Keep("pattern comparison")
-                elif op in ("-eq", "-ne", "-gt", "-ge", "-lt", "-le"):
-                    # [[ ]] would evaluate expressions, variable names and
-                    # octal/hex literals using Bash arithmetic.
-                    if not all(isinstance(v, str) and re.fullmatch(r"[+-]?(0|[1-9][0-9]{0,17})", v)
-                               for v in (left, right)):
-                        raise Keep("arithmetic double bracket operand")
+                left = join(self.word(expr["X"], True))
+                if op in ("=", "==", "!=") and any(part["Type"] not in ("DblQuoted", "SglQuoted")
+                        and (part["Type"] != "Lit" or re.search(r"[*?\\()\[]", part["Value"]))
+                        for part in expr["Y"]["Parts"]):
+                    step = ["match", left, self.pattern(expr["Y"]), self.shell]
+                    return ["not", [step]] if negate != (op == "!=") else step
+                right = join(self.word(expr["Y"], True))
+                if op in ("-eq", "-ne", "-gt", "-ge", "-lt", "-le"):
+                    for key in self.variables:
+                        self.variables[key] = [[key]]
                 words = [left, op, right]
             else:
                 raise Keep("unsupported double bracket test")
@@ -279,7 +484,8 @@ class Compiler(Evaluator):
             pattern = literal(word)
             if "noglob" not in self.options and re.search(r"[*?\[]", pattern):
                 if re.search(r"[*?\[]", pattern.rpartition("/")[0]) or re.search(r"[~{}\\]", pattern):
-                    raise Keep("complex glob")
+                    items.extend(self.word(word))
+                    continue
                 if any(prefix in pattern for prefix in ("[[:", "[[.", "[[=")):
                     raise Keep("locale-specific glob class")
                 items.append({"glob": pattern, "dot": "dotglob" in self.options,
@@ -297,6 +503,8 @@ class Compiler(Evaluator):
                 for child in node:
                     yield from writes(child)
             elif isinstance(node, dict):
+                if node.get("Type") in ("ArithmCmd", "ArithmExp"):
+                    yield from before
                 if node.get("Type") == "CallExpr" and node.get("Args"):
                     if literal(node["Args"][0]) in ("read", "unset"):
                         yield "REPLY"
@@ -384,11 +592,16 @@ class Compiler(Evaluator):
         first = literal(cmd.get("Args", [{}])[0]) if kind == "CallExpr" and cmd.get("Args") else ""
         if stmt.get("Negated"):
             self.program.append(["not", self.block([dict(stmt, Negated=False)], False)])
+        elif not cmd and stmt.get("Redirs"):
+            # A redirection alone opens the target and returns its status.
+            self.program.append(["run" if self.checked else "try", ":", "", self.redirects(stmt)])
         elif stmt.get("Redirs") and (kind != "CallExpr" or first in self.functions
                                      or first in BUILTINS - {"echo", ":", "true", "exec"}):
             redirects = self.redirects(stmt)
             body = self.block([dict(stmt, Redirs=[])], self.checked)
             self.program.append(["redirect", self.checked, redirects, body])
+        elif kind == "CaseClause":
+            self.case(cmd)
         elif kind == "WhileClause":
             self.loop_body(cmd)
         elif kind == "IfClause":
@@ -420,7 +633,15 @@ class Compiler(Evaluator):
             self.variables = before
         elif kind == "DeclClause":
             self.declare(cmd)
-        elif kind in ("TestClause", "ArithmCmd"):
+        elif kind == "ArithmCmd":
+            start = len(self.program)
+            try:
+                test = self.test(cmd)
+            except Keep:
+                del self.program[start:]
+                test = self.arithmetic_step(cmd["X"], None)
+            self.emit(test)
+        elif kind == "TestClause":
             self.emit(self.test(cmd))
         elif kind == "CallExpr":
             self.command(stmt, cmd)
@@ -460,7 +681,14 @@ class Compiler(Evaluator):
         name, *args = words
         redirects = self.redirects(stmt)
         mode = "run" if self.checked else "try"
-        if name == "echo":
+        if name == "printf":
+            if args and args[0] == "--":
+                args = args[1:]
+            if not args or not isinstance(args[0], str) or args[0].startswith("-") or not re.fullmatch(
+                    r"(?:[^%]|%[sdq%])*", args[0]):
+                raise Keep("unsupported printf format")
+            self.emit(["printf", args[0], args[1:], self.shell])
+        elif name == "echo":
             self.program.append([mode, "echo", echo(args), redirects])
         elif name in (":", "true"):
             if redirects:
@@ -475,6 +703,9 @@ class Compiler(Evaluator):
             raise Keep("builtin or function redirection")
         elif name in self.functions:
             self.call(name, args)
+        elif name == "set" and args in (["-e"], ["-o", "errexit"]) and not self.depth:
+            # The generated prologue has already enabled errexit.
+            self.program.append(["status", 0])
         elif name == "set" and args in (["-o", "pipefail"], ["+o", "pipefail"]) and not self.depth:
             if args[0] == "-o":
                 self.options.add("pipefail")
@@ -561,7 +792,10 @@ def compile_program(text, shell, environment, coreutils, resolve):
             for index, (op, *args) in enumerate(steps):
                 if op == "exec" and index + 1 != len(steps):
                     raise Keep("non-final exec at line " + str(stmts[0]["Pos"]["Line"]))
-                if op in ("check", "group", "not", "sub", "capture", "for", "function", "environment", "redirect"):
+                if op == "param":
+                    bounded(args[-2], depth + 1)
+                elif op in ("check", "group", "not", "sub", "capture", "for", "function",
+                            "environment", "redirect", "assign"):
                     bounded(args[-1], depth + 1)
                 elif op in ("when", "&&", "||", "while", "until", "pipe"):
                     for body in (args[1] if op == "pipe" else args):

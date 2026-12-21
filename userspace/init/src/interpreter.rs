@@ -96,7 +96,7 @@ pub fn run() -> ! {
         // SAFETY: SIG_DFL is a disposition, not a function pointer.
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     }
-    match service_script::run(&program, std::env::vars_os()) {
+    match service_script::run_named(&program, std::env::vars_os(), &wrapper) {
         Ok(status) => sys::exit(status),
         Err(failure) => {
             eprintln!("{wrapper}: {}", failure.problem);

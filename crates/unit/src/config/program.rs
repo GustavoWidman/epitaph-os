@@ -28,6 +28,7 @@ pub enum Step {
     Array(String),
     Capture(String, Vec<Step>),
     Group(Vec<Step>),
+    Assign(Vec<Step>),
     Check(Vec<Step>),
     Not(Vec<Step>),
     Sub(Vec<Step>),
@@ -44,9 +45,35 @@ pub enum Step {
     Export(String, Option<Word>),
     Unset(String),
     Environment(Vec<(String, Word)>, Vec<Step>),
+    Arithmetic(Option<String>, Word),
+    Match(Word, Word, String),
+    LiteralPattern(String, Word),
+    Parameter(Box<Parameter>),
+    Fields(String, Vec<(Field, Word)>, String, u32),
+    Values(String, Vec<Word>),
+    Special(String, String, Vec<Word>),
+    Print(String, Vec<Word>, String),
     Cd(String),
     Umask(u32),
     Exit(Option<i32>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Parameter {
+    pub slot: String,
+    pub name: String,
+    pub op: String,
+    pub value: Word,
+    pub replacement: Word,
+    pub prepare: Vec<Step>,
+    pub shell: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Field {
+    Quoted,
+    Literal,
+    Split,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -298,6 +325,12 @@ fn decode_steps(value: &Value, depth: usize, root: &str) -> Option<Vec<Step>> {
                 word(path)?,
             ))
         };
+        let shell = |v| {
+            let path = string(v)?;
+            executable(path, root).then(|| path.to_string())
+        };
+        let slot = |v| variable(v).filter(|name| name.starts_with('@'));
+        let argv = |args: &[Value]| args.iter().map(word).collect::<Option<Vec<_>>>();
         let code = |v| descriptor(v).filter(|n| *n <= 255);
         let op = string(fields.first()?)?;
         result.push(match (op, &fields[1..]) {
@@ -341,6 +374,7 @@ fn decode_steps(value: &Value, depth: usize, root: &str) -> Option<Vec<Step>> {
                 Step::Capture(variable(name)?, nested(body)?)
             }
             ("group", [body]) => Step::Group(nested(body)?),
+            ("assign", [body]) => Step::Assign(nested(body)?),
             ("check", [body]) => Step::Check(nested(body)?),
             ("not", [body]) => Step::Not(nested(body)?),
             ("sub", [body]) => Step::Sub(nested(body)?),
@@ -402,6 +436,84 @@ fn decode_steps(value: &Value, depth: usize, root: &str) -> Option<Vec<Step>> {
                     pairs.push((variable(name)?, word(value)?));
                 }
                 Step::Environment(pairs, nested(body)?)
+            }
+            ("arith", [dest, expr]) => Step::Arithmetic(
+                if *dest == Value::Null {
+                    None
+                } else {
+                    Some(slot(dest)?)
+                },
+                word(expr)?,
+            ),
+            ("match", [value, pattern, path]) => {
+                Step::Match(word(value)?, word(pattern)?, shell(path)?)
+            }
+            ("literal-pattern", [dest, value]) => Step::LiteralPattern(slot(dest)?, word(value)?),
+            ("param", [dest, name, operator, value, replacement, prepare, path]) => {
+                let op = string(operator)?;
+                if !matches!(
+                    op,
+                    ":-" | "-"
+                        | ":="
+                        | ":+"
+                        | "+"
+                        | ":?"
+                        | "length"
+                        | "#"
+                        | "##"
+                        | "%"
+                        | "%%"
+                        | "/"
+                        | "//"
+                ) {
+                    return None;
+                }
+                Step::Parameter(Box::new(Parameter {
+                    slot: slot(dest)?,
+                    name: variable(name)?,
+                    op: op.into(),
+                    value: word(value)?,
+                    replacement: word(replacement)?,
+                    prepare: nested(prepare)?,
+                    shell: shell(path)?,
+                }))
+            }
+            ("fields", [dest, Value::Array(parts), path, Value::Unsigned(flags)])
+                if *flags <= 7 =>
+            {
+                let mut pieces = Vec::new();
+                for part in parts {
+                    let Value::Array(pair) = part else {
+                        return None;
+                    };
+                    let [kind, value] = pair.as_slice() else {
+                        return None;
+                    };
+                    let kind = match string(kind)? {
+                        "q" => Field::Quoted,
+                        "lit" => Field::Literal,
+                        "split" => Field::Split,
+                        _ => return None,
+                    };
+                    pieces.push((kind, word(value)?));
+                }
+                Step::Fields(slot(dest)?, pieces, shell(path)?, *flags as u32)
+            }
+            ("values", [dest, Value::Array(args)]) => Step::Values(slot(dest)?, argv(args)?),
+            ("special", [dest, kind, Value::Array(args)])
+                if matches!(string(kind)?, "?" | "$" | "0" | "*") =>
+            {
+                Step::Special(slot(dest)?, string(kind)?.into(), argv(args)?)
+            }
+            ("printf", [fmt, Value::Array(args), path]) => {
+                let text = string(fmt)?;
+                let mut bytes = text.bytes();
+                while let Some(b) = bytes.next() {
+                    if b == b'%' && !matches!(bytes.next(), Some(b'%' | b's' | b'q' | b'd')) {
+                        return None;
+                    }
+                }
+                Step::Print(text.into(), argv(args)?, shell(path)?)
             }
             ("cd", [path]) => Step::Cd(string(path)?.into()),
             ("umask", [Value::Unsigned(mask)]) if *mask <= 0o777 => Step::Umask(*mask as u32),
@@ -499,6 +611,9 @@ impl Program {
         fn endings(steps: &[Step], mut ran: bool) -> Result<Option<bool>, ()> {
             for step in steps {
                 let next = match step {
+                    Step::Fields(..) | Step::Parameter(_) | Step::Match(..) | Step::Print(..) => {
+                        Some(true)
+                    }
                     Step::Run(Mode::Exec, ..) => None,
                     // A redirect may fail before replacement.
                     Step::Run(Mode::TryExec, ..) => Some(ran),
@@ -520,7 +635,10 @@ impl Program {
                         };
                         endings(yes, before)?.max(endings(no, before)?)
                     }
-                    Step::Group(body) | Step::Not(body) | Step::Check(body) => endings(body, ran)?,
+                    Step::Group(body)
+                    | Step::Assign(body)
+                    | Step::Not(body)
+                    | Step::Check(body) => endings(body, ran)?,
                     Step::List(_, left, right) => {
                         let Some(before) = endings(left, ran)? else {
                             return Ok(None);
@@ -607,6 +725,21 @@ mod tests {
             r#"[["environment",[["bad?","x"]],[]]]"#,
         ] {
             assert!(decode(invalid).is_none(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn validates_expansion_steps() {
+        for bad in [
+            r#"[["fields","@1",[["split","a"]],"/other/bash",0]]"#,
+            r#"[["fields","@1",[["other","a"]],"/nix/store/bash",0]]"#,
+            r#"[["match","x","?","/other/bash"]]"#,
+            r#"[["arith","ordinary","2+2"]]"#,
+            r#"[["special","@2","PS1",[]]]"#,
+            r#"[["printf","%f",["abc"],"/nix/store/bash"]]"#,
+            r#"[["param","@1","x","^^","a","",[],"/nix/store/bash"]]"#,
+        ] {
+            assert!(decode(bad).is_none(), "{bad}");
         }
     }
 

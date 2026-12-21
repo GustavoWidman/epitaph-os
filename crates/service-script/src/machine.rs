@@ -1,8 +1,8 @@
 //! Status is separate from leaving the current shell. The compiler marks
 //! each errexit site after inlining functions in their calling context.
+use super::expand::{self, glob, locale};
 use super::{Expanded, Failure, Step as _, Variables, EXEC};
 use std::ffi::{OsStr, OsString};
-use std::fs;
 use std::io::{self, Write};
 
 use super::process::{child, pipeline};
@@ -21,6 +21,9 @@ pub(super) fn status(exit: Exit) -> i32 {
 type Frame = BTreeMap<String, (Option<OsString>, bool)>;
 
 struct Shell<F, L> {
+    fields: BTreeMap<String, Vec<OsString>>,
+    name: OsString,
+    pid: u32,
     frames: Vec<Frame>,
     exported: BTreeSet<OsString>,
     jump: Option<(bool, u32)>,
@@ -28,6 +31,7 @@ struct Shell<F, L> {
     env: Variables,
     variables: Variables,
     status: i32,
+    last_capture: Option<i32>,
     stopped: bool,
     test: F,
     launch: L,
@@ -36,6 +40,7 @@ struct Shell<F, L> {
 pub(super) fn run(
     program: &Program,
     env: Variables,
+    name: &str,
     test: impl Fn(unit::config::program::Test, &OsStr) -> bool,
     launch: impl FnMut(
         Mode,
@@ -47,12 +52,16 @@ pub(super) fn run(
 ) -> Result<i32, Failure> {
     let mut shell = Shell {
         env,
+        fields: BTreeMap::new(),
+        name: name.into(),
+        pid: std::process::id(),
         jump: None,
         returning: false,
         frames: Vec::new(),
         exported: BTreeSet::new(),
         variables: Variables::new(),
         status: 0,
+        last_capture: None,
         stopped: false,
         test,
         launch,
@@ -82,10 +91,10 @@ where
     }
 
     fn set(&mut self, name: &str, value: OsString) {
-        if !name.starts_with('@') {
-            if self.env.contains_key(OsStr::new(name)) || self.exported.contains(OsStr::new(name)) {
-                self.env.insert(name.into(), value.clone());
-            }
+        if !name.starts_with('@')
+            && (self.env.contains_key(OsStr::new(name)) || self.exported.contains(OsStr::new(name)))
+        {
+            self.env.insert(name.into(), value.clone());
         }
         self.variables.insert(name.into(), value);
     }
@@ -103,6 +112,34 @@ where
         }
     }
 
+    fn arguments(&self, words: &[Word]) -> Vec<OsString> {
+        let mut result = Vec::new();
+        for word in words {
+            if let Word::Parts(parts) = word {
+                if let [Part::Variable(name)] = parts.as_slice() {
+                    if let Some(fields) = self.fields.get(name) {
+                        result.extend(fields.iter().cloned());
+                        continue;
+                    }
+                }
+            }
+            result.push(self.expand(word));
+        }
+        result
+    }
+
+    fn number(&mut self, expr: &OsStr) -> Result<i64, Failure> {
+        let mut values = self.env.clone();
+        values.extend(self.variables.clone());
+        let mut changes = Vec::new();
+        let result =
+            super::arithmetic::evaluate(&expr.to_string_lossy(), &mut values, &mut changes);
+        for (key, value) in changes {
+            self.set(&key, value.to_string().into());
+        }
+        result.step(1, || "arithmetic expression".into())
+    }
+
     fn command(
         &mut self,
         mode: Mode,
@@ -114,12 +151,12 @@ where
             Command::Noop => Expanded::Noop,
             Command::Echo(text) => Expanded::Echo(text.as_bytes().to_vec()),
             Command::EchoArgs(args) => {
-                let words: Vec<_> = args.iter().map(|w| self.expand(w)).collect();
+                let words: Vec<_> = self.arguments(args);
                 Expanded::Echo(super::echo::render(&words, locale(&self.env, "LC_CTYPE")))
             }
             Command::External(path, args) => Expanded::External {
                 path: path.clone(),
-                argv: args.iter().map(|w| self.expand(w)).collect(),
+                argv: self.arguments(args),
                 tail,
             },
         };
@@ -187,6 +224,106 @@ where
     fn step(&mut self, step: &Step) -> Result<i32, Failure> {
         Ok(match step {
             Step::Status(n) => *n,
+            Step::Fields(slot, parts, shell, flags) => {
+                let parts = parts
+                    .iter()
+                    .map(|(kind, w)| (*kind, self.expand(w)))
+                    .collect();
+                let ifs = self.value("IFS").unwrap_or(OsStr::new(" \t\n"));
+                let fields = expand::fields(&self.env, shell, parts, ifs.as_bytes(), *flags)?;
+                self.fields.insert(slot.clone(), fields);
+                self.status
+            }
+            Step::Values(slot, args) => {
+                let fields = self.arguments(args);
+                self.set(slot, fields.len().to_string().into());
+                self.fields.insert(slot.clone(), fields);
+                0
+            }
+            Step::Special(slot, kind, args) => {
+                let value = match kind.as_str() {
+                    "?" => self.status.to_string().into(),
+                    "$" => self.pid.to_string().into(),
+                    "0" => self.name.clone(),
+                    _ => {
+                        let ifs = self.value("IFS").unwrap_or(OsStr::new(" ")).as_bytes();
+                        let sep = OsStr::from_bytes(&ifs[..ifs.len().min(1)]);
+                        self.arguments(args).join(sep)
+                    }
+                };
+                self.set(slot, value);
+                self.status
+            }
+            Step::Parameter(p) => {
+                let previous = self.value(&p.name).map(OsStr::to_owned);
+                let missing = previous.is_none()
+                    || p.op.starts_with(':') && previous.as_ref().is_some_and(|s| s.is_empty());
+                let mut value = previous.unwrap_or_default();
+                let mut status = self.status;
+                let op = p.op.as_str();
+                let alternative = matches!(op, ":+" | "+");
+                let modify = matches!(op, "length" | "#" | "##" | "%" | "%%" | "/" | "//");
+                if modify || missing != alternative {
+                    if !p.prepare.is_empty() {
+                        status = self.sequence(&p.prepare)?;
+                    }
+                    let word = self.expand(&p.value);
+                    if modify {
+                        value = expand::modify(
+                            &self.env,
+                            &p.shell,
+                            op,
+                            &value,
+                            &word,
+                            &self.expand(&p.replacement),
+                        )?;
+                    } else if op == ":?" {
+                        return Err(Failure {
+                            status: 1,
+                            problem: format!(
+                                "{}: {}",
+                                p.name,
+                                if word.is_empty() {
+                                    "parameter null or not set".into()
+                                } else {
+                                    word.to_string_lossy()
+                                }
+                            ),
+                        });
+                    } else {
+                        if op == ":=" {
+                            self.set(&p.name, word.clone());
+                        }
+                        value = word;
+                    }
+                } else if alternative {
+                    value = OsString::new();
+                }
+                self.set(&p.slot, value);
+                status
+            }
+            Step::LiteralPattern(slot, value) => {
+                self.set(slot, expand::literal_pattern(&self.expand(value)));
+                self.status
+            }
+            Step::Match(value, pattern, shell) => i32::from(!expand::matches(
+                &self.env,
+                shell,
+                &self.expand(value),
+                &self.expand(pattern),
+            )?),
+            Step::Arithmetic(dest, expr) => {
+                let n = self.number(&self.expand(expr))?;
+                if let Some(slot) = dest {
+                    self.set(slot, n.to_string().into());
+                    self.status
+                } else {
+                    i32::from(n == 0)
+                }
+            }
+            Step::Print(fmt, words, shell) => {
+                super::printf::print(fmt, &self.arguments(words), &self.env, shell)?
+            }
             Step::Jump(again, n) => {
                 self.jump = Some((*again, *n));
                 self.stopped = true;
@@ -335,6 +472,11 @@ where
                 result
             }
             Step::Group(body) => self.sequence(body)?,
+            Step::Assign(body) => {
+                self.last_capture = None;
+                self.sequence(body)?;
+                self.last_capture.take().unwrap_or(0)
+            }
             Step::Not(body) => {
                 let result = self.sequence(body)?;
                 if self.stopped {
@@ -365,14 +507,19 @@ where
             }
             Step::File(op, path) => i32::from(!(self.test)(*op, &self.expand(path))),
             Step::Compare(op, a, b, double) => {
-                compare(*op, &self.expand(a), &self.expand(b), *double)
+                let (mut a, mut b) = (self.expand(a), self.expand(b));
+                if *double && !matches!(op, Comparison::Same | Comparison::Different) {
+                    a = self.number(&a)?.to_string().into();
+                    b = self.number(&b)?.to_string().into();
+                }
+                compare(*op, &a, &b, *double)
             }
             Step::For(name, items, body) => {
                 // Bash expands the complete list before the first iteration.
                 let mut words = Vec::new();
                 for item in items {
                     match item {
-                        Item::Word(w) => words.push(self.expand(w)),
+                        Item::Word(w) => words.extend(self.arguments(std::slice::from_ref(w))),
                         Item::Glob {
                             pattern,
                             dot,
@@ -414,6 +561,7 @@ where
             Step::Sub(body) => child(false, || self.child_body(body))?.0,
             Step::Capture(name, body) => {
                 let (status, mut bytes) = child(true, || self.child_body(body))?;
+                self.last_capture = Some(status);
                 bytes.retain(|b| *b != 0);
                 while bytes.last() == Some(&b'\n') {
                     bytes.pop();
@@ -425,6 +573,11 @@ where
     }
 
     fn child_body(&mut self, body: &[Step]) -> Result<i32, Failure> {
+        // A pipeline member is already isolated. A final group or
+        // subshell has no continuation that needs another process.
+        if let [Step::Check(inner) | Step::Group(inner) | Step::Sub(inner)] = body {
+            return self.child_body(inner);
+        }
         if let [Step::Environment(bindings, body)] = body {
             for (name, value) in bindings {
                 self.env.insert(name.into(), self.expand(value));
@@ -482,96 +635,6 @@ fn compare(op: Comparison, a: &OsStr, b: &OsStr, double: bool) -> i32 {
     i32::from(!result)
 }
 
-fn locale<'a>(env: &'a Variables, key: &str) -> &'a OsStr {
-    ["LC_ALL", key, "LANG"]
-        .into_iter()
-        .find_map(|name| env.get(OsStr::new(name)).filter(|s| !s.is_empty()))
-        .map(OsString::as_os_str)
-        .unwrap_or(OsStr::new("C"))
-}
-
-fn glob(
-    env: &Variables,
-    shell: &str,
-    pattern: &str,
-    dot: bool,
-    null: bool,
-    words: &mut Vec<OsString>,
-) -> Result<(), Failure> {
-    let c_like = |key| {
-        matches!(
-            locale(env, key).as_bytes(),
-            b"C" | b"POSIX" | b"C.UTF-8" | b"C.utf8"
-        )
-    };
-    let (prefix, name) = pattern
-        .rfind('/')
-        .map_or(("", pattern), |i| pattern.split_at(i + 1));
-    let classes = name.contains(['?', '[']);
-    let sorted = c_like("LC_COLLATE");
-    let start = words.len();
-    let mut delegate = classes && (!sorted || !c_like("LC_CTYPE") || !name.is_ascii());
-    if !delegate {
-        if let Ok(entries) = fs::read_dir(if prefix.is_empty() { "." } else { prefix }) {
-            for entry in entries.flatten() {
-                let file = entry.file_name();
-                if !dot && !name.starts_with('.') && file.as_bytes().starts_with(b".") {
-                    continue;
-                }
-                if classes && !file.as_bytes().is_ascii() {
-                    delegate = true;
-                    break;
-                }
-                if unit::pattern::matches_bytes(name.as_bytes(), file.as_bytes()) {
-                    let mut path = OsString::from(prefix);
-                    path.push(file);
-                    words.push(path);
-                    if !sorted && words.len() > start + 1 {
-                        delegate = true;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    if delegate {
-        // Pass the pattern as data. Empty IFS prevents splitting, and
-        // iterating avoids printf's one empty field for a nullglob miss.
-        words.truncate(start);
-        let script = format!(
-            r#"shopt {} dotglob; shopt {} nullglob; IFS=; for file in $1; do printf '%s\0' "$file"; done"#,
-            if dot { "-s" } else { "-u" },
-            if null { "-s" } else { "-u" }
-        );
-        let args = [
-            OsString::from(shell),
-            "-c".into(),
-            script.into(),
-            "glob".into(),
-            pattern.into(),
-        ];
-        let (code, bytes) = child(true, || Err(super::execute(shell, &args, env)))?;
-        if code != 0 {
-            return Err(Failure {
-                status: code,
-                problem: format!("expand {pattern}"),
-            });
-        }
-        words.extend(
-            bytes
-                .split(|b| *b == 0)
-                .filter(|s| !s.is_empty())
-                .map(|s| OsStr::from_bytes(s).to_owned()),
-        );
-    } else {
-        words[start..].sort_unstable();
-        if start == words.len() && !null {
-            words.push(pattern.into());
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -616,6 +679,7 @@ mod tests {
             let status = run(
                 &program,
                 env.clone(),
+                "bash",
                 |_, _| true,
                 |_, command, _, exported, _| {
                     assert_eq!(exported, &Variables::from([("args".into(), "new".into())]));
@@ -634,6 +698,7 @@ mod tests {
             run(
                 &program,
                 Variables::new(),
+                "bash",
                 |_, _| false,
                 |mode, _, _, _, _| {
                     log.push(mode);
@@ -647,6 +712,7 @@ mod tests {
             run(
                 &program,
                 Variables::new(),
+                "bash",
                 |_, _| false,
                 |_, _, _, _, _| Err(fork())
             ),

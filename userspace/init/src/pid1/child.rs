@@ -207,7 +207,7 @@ fn execute(program: &str, arguments: &[String], environment: &Environment) -> Fa
 impl From<script::Failure> for Failure {
     fn from(error: script::Failure) -> Self {
         Self {
-            status: EXEC,
+            status: error.status,
             problem: error.problem,
         }
     }
@@ -582,7 +582,7 @@ fn finish(
         // too. Later failures go to the service's stderr.
         let result = unsafe { fds.close() }
             .step(EXEC, || "close manager descriptors".into())
-            .and_then(|()| script::run(script, environment).map_err(Into::into));
+            .and_then(|()| script::run_named(script, environment, &program).map_err(Into::into));
         match result {
             Ok(status) => sys::exit(status),
             Err(failure) => {

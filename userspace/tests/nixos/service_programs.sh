@@ -2,7 +2,7 @@
 set -eu
 suite=$(cat /etc/test-suite)
 for unit in program-bounding program-ambient program-secure program-pam program-root program-notify program-file \
-            program-pipeline linger-users program-control program-once program-env program-access-root program-access-visitor \
+            program-expansion program-arithmetic program-pipeline linger-users program-control program-once program-env program-access-root program-access-visitor \
             program-handled program-interrupted program-input program-document \
             program-echo program-filtered program-fallback \
             program-open-failure program-write-failure; do
@@ -59,6 +59,10 @@ if [ "$suite" = nixos ]; then
 fi
 systemctl stop program-notify.service
 
+systemctl start program-expansion.service
+test "$(cat /run/program-expanded)" = "$(printf 'left\nright')"
+systemctl start program-arithmetic.service
+grep -Fx 48 /run/program-number
 systemctl start program-pipeline.service
 grep -Fx one /run/program-lines
 # ls itself opens descriptor 3 for the directory it is listing.

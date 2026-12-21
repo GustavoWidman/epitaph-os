@@ -1,8 +1,11 @@
 //! Run a folded wrapper with the service's credentials and locks in force.
 
+mod arithmetic;
 mod echo;
+mod expand;
 mod input;
 mod machine;
+mod printf;
 mod process;
 mod redirect;
 
@@ -105,55 +108,69 @@ pub fn run<S: Into<OsString>>(
     program: &Program,
     env: impl IntoIterator<Item = (S, S)>,
 ) -> Result<i32, Failure> {
+    run_named(program, env, "bash")
+}
+
+pub fn run_named<S: Into<OsString>>(
+    program: &Program,
+    env: impl IntoIterator<Item = (S, S)>,
+    name: &str,
+) -> Result<i32, Failure> {
     let mut env: Variables = env.into_iter().map(|(k, v)| (k.into(), v.into())).collect();
     let cwd = std::env::current_dir().step(EXEC, || "get working directory".into())?;
     env.insert("PWD".into(), cwd.into_os_string());
-    machine::run(program, env, test, |mode, command, redirects, env, tmp| {
-        let Expanded::External { path, argv, tail } = command else {
-            let saved = match redirect::save(redirects, tmp) {
-                Ok(saved) => saved,
-                Err(error) => {
-                    let _ = writeln!(io::stderr(), "redirection: {error}");
+    machine::run(
+        program,
+        env,
+        name,
+        test,
+        |mode, command, redirects, env, tmp| {
+            let Expanded::External { path, argv, tail } = command else {
+                let saved = match redirect::save(redirects, tmp) {
+                    Ok(saved) => saved,
+                    Err(error) => {
+                        let _ = writeln!(io::stderr(), "redirection: {error}");
+                        return Ok(Exit::Status(1));
+                    }
+                };
+                let code = if let Expanded::Echo(text) = command {
+                    echo(text)
+                } else {
+                    0
+                };
+                saved
+                    .restore()
+                    .step(EXEC, || "restore descriptors".into())?;
+                return Ok(Exit::Status(code));
+            };
+            let explicit = matches!(mode, Mode::Exec | Mode::TryExec);
+            if explicit || *tail {
+                // A failed redirect on a conditional exec can resume this
+                // shell, including its original environment and descriptors.
+                if mode == Mode::TryExec {
+                    if let Err(error) = redirect::try_exec(redirects, tmp) {
+                        let _ = writeln!(io::stderr(), "redirection: {error}");
+                        return Ok(Exit::Status(1));
+                    }
+                } else if !redirect(redirects, tmp) {
                     return Ok(Exit::Status(1));
                 }
-            };
-            let code = if let Expanded::Echo(text) = command {
-                echo(text)
-            } else {
-                0
-            };
-            saved
-                .restore()
-                .step(EXEC, || "restore descriptors".into())?;
-            return Ok(Exit::Status(code));
-        };
-        let explicit = matches!(mode, Mode::Exec | Mode::TryExec);
-        if explicit || *tail {
-            // A failed redirect on a conditional exec can resume this
-            // shell, including its original environment and descriptors.
-            if mode == Mode::TryExec {
-                if let Err(error) = redirect::try_exec(redirects, tmp) {
-                    let _ = writeln!(io::stderr(), "redirection: {error}");
-                    return Ok(Exit::Status(1));
-                }
-            } else if !redirect(redirects, tmp) {
-                return Ok(Exit::Status(1));
             }
-        }
-        // Bash decrements SHLVL when a command replaces its shell.
-        // Only an explicit exec omits the command path in _.
-        if explicit {
-            env.remove(OsStr::new("_"));
-        } else {
-            env.insert("_".into(), path.into());
-        }
-        let level = if explicit || *tail { "0" } else { "1" };
-        env.insert("SHLVL".into(), level.into());
-        if explicit || *tail {
-            return Err(execute(path, argv, env));
-        }
-        launch(path, argv, redirects, env, tmp)
-    })
+            // Bash decrements SHLVL when a command replaces its shell.
+            // Only an explicit exec omits the command path in _.
+            if explicit {
+                env.remove(OsStr::new("_"));
+            } else {
+                env.insert("_".into(), path.into());
+            }
+            let level = if explicit || *tail { "0" } else { "1" };
+            env.insert("SHLVL".into(), level.into());
+            if explicit || *tail {
+                return Err(execute(path, argv, env));
+            }
+            launch(path, argv, redirects, env, tmp)
+        },
+    )
 }
 
 fn echo(text: &[u8]) -> i32 {
