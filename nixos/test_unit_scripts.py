@@ -3,7 +3,8 @@
 import json
 import locale
 import os
-import random
+from collections import Counter
+import re
 from functools import cache
 from pathlib import Path
 import shutil
@@ -15,6 +16,7 @@ import unittest
 from unittest.mock import patch
 
 from snippets import parse_bash
+from script_cases import Grammar, shrink
 from unit_scripts import Closure, Keep, PHASES, convert, encode, rewrite
 
 
@@ -394,7 +396,7 @@ esac
             with self.subTest(body=body), self.assertRaises(Keep):
                 convert(PLAIN + body + "\n", SHELL, closure, settings, "ExecStartPre", "", runtime=True)
 
-    def differential(self, bodies, language="C"):
+    def differential(self, bodies, language="C", *, generated=0, expanded=False):
         shell = shutil.which("bash")
         self.tool.write_text(f"""#!{shutil.which("bash")}
 case "$1" in
@@ -434,19 +436,75 @@ esac
                         for p in cwd.rglob("*")}
                 # Compare Bash's own diagnostics by cause, ignoring shell
                 # name, line number and the platform's errno formatting.
+                # Bash pretty-prints a multi-line substitution in the
+                # diagnostic for an ambiguous redirect.
+                if (expanded or generated) and b"ambiguous redirect" in errors:
+                    errors = re.sub(rb"(?ms)^([^:\n]+: line \d+: )[^\n]*\$\("
+                                    rb"(?:(?!^[^:\n]+: line \d+: ).)*?\)[^\n]*: ambiguous redirect$",
+                                    rb"\1ambiguous redirect", bytes(errors))
+
+                # Bash also embeds the operand twice in arithmetic errors.
+                if (expanded or generated) and b"arithmetic syntax error" in errors:
+                    errors = re.sub(rb'(?ms)^([^:\n]+: line \d+: )(?:(?!^[^:\n]+: line \d+: ).)*?'
+                                    rb': arithmetic syntax error: [^\n]*\(error token is ".*?"\)$',
+                                    rb"\1arithmetic syntax error", bytes(errors))
+
+                markers = (b"integer expected", b"missing/file:", b"division by 0")
+                if expanded or generated:
+                    markers += (b"unbound variable", b"ambiguous redirect", b"binary operator expected",
+                                b"too many arguments", b"unary operator expected", b"invalid number",
+                                b"x: required")
+
                 def diagnostic(line):
-                    for marker in (b"integer expected", b"missing/file:", b"division by 0"):
+                    if expanded and (b"arithmetic syntax error" in line or line.startswith(b"arithmetic expression:")):
+                        return b"arithmetic syntax error\n"
+                    if generated:
+                        # Shell-generated diagnostics include a location and
+                        # platform-specific phrasing. Tool stderr stays exact.
+                        if line.startswith(os.fsencode(shell) + b":") or line.startswith(b"bash:") or line.startswith(
+                                (b"test:", b"redirection:", b"ambiguous redirect", b"arithmetic expression:")) or b"unbound variable" in line:
+                            return b"<shell error>\n"
+                    for marker in markers:
                         if marker in line:
                             return marker + b"\n"
                     return line
                 errors = b"".join(map(diagnostic, bytes(errors).splitlines(True)))
                 return status, out.replace(os.fsencode(cwd), b"<cwd>"), errors, tree
 
+        def compare(body):
+            header = STRICT if body.startswith("#strict\n") else PLAIN
+            script = header.replace(SHELL, shell) + body + "\n"
+            program = convert(script, shell, closure, settings, "ExecStartPre", "", runtime=True)
+            return execute(script, encode("", 1, program)), execute(script)
+
+        if not generated:
+            for index, body in enumerate(bodies):
+                with self.subTest(index=index, body=body):
+                    self.assertEqual(*compare(body))
+            return
+
+        def mismatch(body):
+            try:
+                ours, bash = compare(body)
+                return ours != bash
+            except Keep:
+                return False
+
+        compiled, kept = 0, Counter()
         for index, body in enumerate(bodies):
-            with self.subTest(index=index, body=body):
-                script = PLAIN.replace(SHELL, shell) + body + "\n"
-                program = convert(script, shell, closure, settings, "ExecStartPre", "", runtime=True)
-                self.assertEqual(execute(script, encode("", 1, program)), execute(script))
+            try:
+                ours, bash = compare(body)
+            except Keep as error:
+                kept[re.sub(r" at line \d+$", "", str(error))] += 1
+                continue
+            if ours != bash:
+                minimal = shrink(body, mismatch)
+                self.assertEqual(*compare(minimal), msg=f"case {index}, reduced to {minimal!r} from {body!r}")
+            compiled += 1
+            if compiled == generated:
+                break
+        print(f"compiled {compiled}, kept {sum(kept.values())} {dict(kept)}", flush=True)
+        self.assertEqual(compiled, generated)
 
     def test_control_flow(self):
         self.differential([
@@ -696,56 +754,85 @@ esac
                 convert(PLAIN + body + "\n", SHELL, Closure([self.bin]),
                         {"Environment": [f"PATH={self.bin}"]}, "ExecStartPre", "", runtime=True)
 
+    def test_expanded_arguments(self):
+        self.differential([
+            '#strict\n{ [[ $? -lt $(tool {a,b}\n) ]]\n} || { exit 4\n}',
+            'y=$( [[ $(exec tool {a,b}\n) -lt $1 ]]\n);',
+            'x=1; y=old; for i in 1 2 3; do echo "$y"; if [ "$x" = 1 ]; then x=2; else y=new; fi; done',
+            'echo data >$(while read -r i; do tool ${#x}\necho $?\ndone <<<line\n)',
+            'echo data >$(read -r i <<END\na*\nEND\n\n)',
+            'echo data >$(echo "$@" | while read -r i; do :; done)',
+            'echo data >$(until true; do case $? in dir/*) :;; *) :;; esac; done)',
+            'for i in "$?"; do ! { continue; }; (exit 4); done',
+            '[ ! = ! ]; test ! != a',
+            'unset x; [[ "$x" = ${x=2} ]]',
+            'x=$(echo 1); [ $x = 1 ]; [ $x -gt 0 ]; [ $? -eq 0 ]',
+            'x=$(echo dir); test -d $x; [ ! -f $x ]',
+            'for i in 1 2; do [ $i = 1 ] || continue; echo "$i"; done',
+            'x=$(echo "a = a"); [ $x ]; x=$(echo "!"); test $x',
+            'x=$(echo "a b"); [ $x = 1 ] || echo "$?"; [ -n $x ] || echo "$?"',
+            'x=$(echo); test $x || echo empty; [ -z $x ]; test ! -z $x || echo "$?"',
+            'x=$(echo out); echo data >$x; tool copy <$x',
+            'x=$(echo "a b"); echo data >$x || echo "$?"; echo after',
+            'x=$(echo); { echo no; } >$x || echo "$?"',
+            'x=$(echo 1); test "(" $x -eq 1 ")" -a -f a -o -d missing',
+            'x=$(echo a); test ! "(" $x = b ")"',
+            'printf "data\\n\\n" >a; x=$(<a); echo "<$x>"; echo "$(<a)"',
+            'if false; then echo no; else echo $?; fi',
+            'if false; then :; elif [ $? -eq 1 ]; then echo yes; fi',
+            'false || case a in b) :;; a) echo $?;; esac',
+            'tool {a,{b,c}} a{b,c{d,e}}f {a,} {,a}b',
+            'x=abc; case b in [a"-"z]) false;; *) echo ok;; esac',
+            'case "*" in ["*"]) echo hit;; esac',
+            r"""x='\*'; case '*' in $x) echo yes;; esac; [[ a != $x ]]""",
+            'echo $((- -3)) $((0x))',
+            'x="a:b"; for i in 1 2; do tool $x; IFS=:; done',
+            'x=; for i in 1 2; do echo "$x"; echo "${x:=a}"; done',
+            'f() { declare -x y=1; echo "$y"; }; f; echo "${y-u}"',
+            'f() { local x; tool env; x=local; tool env; }; f; tool env',
+            'unset x; echo "${x=w}" "$x"; echo "${x?required}"',
+            'printf "%d" "" || echo "$?"',
+        ], expanded=True)
+
+    def test_nounset(self):
+        self.differential([
+            '#strict\nunset x; ' + command + '; echo unreachable'
+            for command in ['echo "$x"', 'echo $x', 'echo "${#x}"', 'echo "${x%a}"',
+                            '[ -n "$x" ] || echo no', '[[ $x == a ]] || echo no',
+                            'case $x in *) echo no;; esac', 'for i in $x; do echo no; done',
+                            'echo $((x+1))', '((x)) || echo no', 'echo no >"$x"',
+                            'read -r y <<EOF\n$x\nEOF\n:', 'export x; echo "$x"',
+                            'f() { local x; echo "$x"; }; f']
+        ] + [
+            '#strict\nunset x; [[ dir/*$x = $(echo err >&2) ]]',
+            '#strict\nunset x; echo "$x" "$(echo err >&2)"',
+            '#strict\nunset x; (echo "$x") || echo recovered',
+            '#strict\nunset x; echo "${x:-d}" "${x-d}" "${x:+d}" "${x+d}"',
+            '#strict\nunset x; echo "${x?required}"',
+        ], expanded=True)
+
+    def test_unsafe_control_flow(self):
+        for body in [
+            "read -r i <<END\n${x:+''}\nEND\necho \"$i\"",
+            'read -r i <<END\n$(read -r i <<END\n$(echo 2)\nEND\n\n)\nEND',
+            'until continue; do echo no; done', 'while break; do :; done',
+            'f() { break; }; for i in a b; do f; done',
+            'for i in a; do (continue); done',
+            'for i in a; do echo hi | { break; }; done',
+            'for i in a; do x=$(break); done',
+            'f() { true; }; unset f; f', 'echo $((UID))', '((PATH=5))',
+            'unset y; tool ${y:-"p q" r}',
+        ]:
+            with self.subTest(body=body), self.assertRaises(Keep):
+                convert(PLAIN + body + "\n", SHELL, Closure([self.bin]),
+                        {"Environment": [f"PATH={self.bin}"]}, "ExecStartPre", "", runtime=True)
+
     def test_generated(self):
         seed = int(os.environ.get("SCRIPT_SEED", "33891"))
-        rng = random.Random(seed)
-
-        def command(depth):
-            if depth == 0:
-                return rng.choice(['true', 'false', 'tool ok', 'tool fail', 'echo "$x"',
-                                   'x=$(echo value)', 'x=$(tool fail)', 'x=assigned',
-                                   'echo "$x" >>log', 'echo err >&2', '[[ -n $x ]]',
-                                   'x=$(tool copy <<<"-ne")', 'x=$(echo word; tool ok)',
-                                   r'echo "$x" "a\tb"', '(cd alias; tool pwd)',
-                                   'if exec tool >missing/file; then true; else echo recovered; fi',
-                                   'f "$x"', 'tool copy <<<"$x"', 'tool fail |& tool copy',
-                                   'x=temp tool env', 'echo line | read -r x',
-                                   'while true; do echo body; break; done',
-                                   'until true; do false; done', 'for k in a; do continue; done',
-                                   'export y=value; unset y', 'declare -x y=test',
-                                   'while IFS=: read -r k v; do echo "$v"; done <<<"key:value"',
-                                   'g >out2', 'echo input | { read -r v; echo "$v"; }',
-                                   'echo "${x:-word}" "${x:+set}" "${#x}"',
-                                   'echo "${x#v*}" "${x%%d}" "${x//a/c}"',
-                                   'tool a* {a,b} "$x"', 'printf "%s:%d" "$x" 010',
-                                   'tool $x', 'case "$x" in a*) echo match;; *) true;; esac',
-                                   '[[ $x == v* ]]', '((n=2#11))', 'echo "$((7 * 3 + 2))"',
-                                   'echo "$?"', 'echo value | read -r -d "" y',
-                                   'if [[ $$ -gt 0 ]]; then echo pid; fi',
-                                   'echo "${x-none}" "${x+set}" "${x:=default}" "${x:?error}"',
-                                   'echo "${x##f*}" "${x%t}" "${x/i/I}"',
-                                   'for k in a b; do for j in 1; do continue 2; done; done',
-                                   'until false; do for k in 1; do break 2; done; done',
-                                   'h a "b c"', 'export x; tool env', '! false | true',
-                                   '((n=0)) || ((n += 0x10)); [[ n -gt 010 ]]',
-                                   '((1 || (n=5))); printf "%q %% " "$x"',
-                                   'd=dir; echo ok >dir/x; tool */x "$d"/*',
-                                   'v=$(echo "a::b"); (IFS=:; for j in $v; do echo "$j"; done)'])
-            a, b = command(depth - 1), command(depth - 1)
-            return rng.choice([f'if {a}; then {b}; else echo other; fi',
-                               f'for i{depth} in [aZ]*; do {a}; {b}; done',
-                               f'for i{depth} in a b; do {a}; {b}; done',
-                               f'{{ {a}; {b}; }}', f'( {a}; {b} )', f'! {{ {a}; {b}; }}',
-                               f'{{ {a}; }} && {{ {b}; }}', f'{{ {a}; }} || {{ {b}; }}'])
-
-        def scripts():
-            for _ in range(int(os.environ.get("SCRIPT_CASES", "300"))):
-                yield (f'# seed {seed}\nf() {{ echo "$1" >>out; {rng.choice(["true", "false"])}; }}; '
-                       'g() { local z=inner; echo "$z"; return 0; }; '
-                       'h() { local IFS=:; echo "$*" $*; return; }; '
-                       f'set {rng.choice(["-", "+"])}o pipefail; '
-                       f'x=first; {command(rng.randint(1, 3))}; echo "$x"')
-        self.differential(scripts())
+        count = int(os.environ.get("SCRIPT_CASES", "300"))
+        print(f"script seed {seed}", flush=True)
+        grammar = Grammar(seed)
+        self.differential((grammar.script() for _ in range(count * 5)), generated=count)
 
     def test_long_running_start(self):
         closure = Closure([self.bin])
