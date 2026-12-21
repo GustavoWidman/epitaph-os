@@ -2,7 +2,9 @@
 set -eu
 suite=$(cat /etc/test-suite)
 for unit in program-once program-env program-access-root program-access-visitor \
-            program-handled program-interrupted; do
+            program-handled program-interrupted program-input program-document \
+            program-echo program-filtered program-fallback \
+            program-open-failure program-write-failure; do
     systemctl cat "$unit.service" > /tmp/program-unit
     grep -E '^ExecStart=/nix/store/[^/]+-unit-script-' /tmp/program-unit
     if [ "$suite" = nixos ]; then
@@ -52,3 +54,32 @@ test ! -e /run/program-interrupted
 test "$(systemctl show -P ExecMainCode program-interrupted.service)" = 2
 test "$(systemctl show -P ExecMainStatus program-interrupted.service)" = 2
 systemctl reset-failed program-interrupted.service
+
+echo payload > /run/program-source
+for kind in input document echo filtered fallback open-failure write-failure; do
+    unit="program-$kind.service"
+    case "$kind" in
+        *-failure)
+            if systemctl start "$unit"; then exit 1; fi
+            test "$(systemctl show -P ExecMainStatus "$unit")" = 1
+            test ! -e /run/program-unexpected
+            systemctl reset-failed "$unit"
+            ;;
+        *) systemctl start "$unit" ;;
+    esac
+    if [ "$kind" = filtered ]; then continue; fi
+    parent=/run/program-$kind-parent
+    if [ "$suite" = nixos ] && [ "$kind" != fallback ]; then
+        test "$(cat "$parent")" = "$(readlink /proc/1/exe)"
+    else
+        grep -E '/(ba)?sh$' "$parent"
+    fi
+done
+test ! -e /run/program-source
+grep -Fx payload /run/program-loaded
+test "$(cat /run/program-document)" = "$(printf 'pipe\n"expanded" remains quoted')"
+test "$(cat /run/program-echo/result)" = "$(printf 'first\nsecond')"
+test "$(stat -c %a /run/program-echo/result)" = 640
+test -f /run/program-echo/empty
+test ! -s /run/program-echo/empty
+grep -Fx 'filtered replacement' /run/program-filtered
