@@ -55,6 +55,7 @@ use crate::{
         signal::{self, Restart, SI_USER},
         Process,
     },
+    sched,
     stamp::Stamps,
     sync::IrqSpinLock,
     time::{self, Instant},
@@ -209,6 +210,35 @@ struct Charge {
 impl Drop for Charge {
     fn drop(&mut self) {
         self.total.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+/// Closes `files`, which were in flight to a socket that is closed, outside
+/// every lock. One may be a socket with files in flight to it, and so on: the
+/// calling task closes those after it, as its stack would not hold a long
+/// chain of them.
+fn close_all(files: VecDeque<Arc<OpenFile>>) {
+    if files.is_empty() {
+        return;
+    }
+    let task = sched::current();
+    match &mut *task.closing.lock() {
+        Some(waiting) => return waiting.extend(files),
+        none => *none = Some(files),
+    }
+    loop {
+        let next = {
+            let mut waiting = task.closing.lock();
+            let next = waiting.as_mut().and_then(VecDeque::pop_front);
+            if next.is_none() {
+                *waiting = None;
+            }
+            next
+        };
+        match next {
+            Some(file) => drop(file),
+            None => return,
+        }
     }
 }
 
@@ -1563,7 +1593,7 @@ impl Socket {
     /// connection end, and pending connections are reset. `reset` resets
     /// the peer's connection too, as for a connection never accepted.
     fn close(&self, reset: bool) {
-        let (role, queue, bound_key) = {
+        let (role, mut queue, bound_key) = {
             let mut state = self.state.lock();
             state.closed = true;
             state.read_shut = true;
@@ -1591,7 +1621,10 @@ impl Socket {
         }
         // Unread data resets the connection, as on Linux.
         let reset = reset || !queue.is_empty();
-        // Descriptors in flight close here, outside every lock.
+        let rights = queue
+            .iter_mut()
+            .flat_map(|message| message.rights.drain(..));
+        close_all(rights.collect());
         drop(queue);
         match role {
             Role::Connected(peer) if self.kind.connected() => {
