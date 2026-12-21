@@ -825,6 +825,7 @@ fn make_room(short: Short, pages: u64, busy: bool) -> Room {
 }
 
 fn room_for(short: Short, pages: u64, busy: bool) -> Room {
+    let areas = swap::opened();
     short.empty_stocks();
     if short.excess(pages) == 0 {
         return Room::Made;
@@ -856,6 +857,10 @@ fn room_for(short: Short, pages: u64, busy: bool) -> Room {
     short.empty_stocks();
     if short.excess(pages) == 0 {
         return Room::Made;
+    }
+    // What `swapoff` brings back is not worth a process.
+    if matches!(short, Short::Machine) && swap::reopens(areas) {
+        return Room::Soon;
     }
     end_one(short)
 }

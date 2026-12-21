@@ -3,7 +3,7 @@
 
 use alloc::{sync::Arc, vec::Vec};
 use core::{
-    sync::atomic::{AtomicBool, AtomicI32, Ordering},
+    sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering},
     time::Duration,
 };
 
@@ -73,6 +73,30 @@ static CHANGING: Mutex<()> = Mutex::new(());
 /// The priority an area gets that is given none: -2 for the first, and one
 /// less for each after it.
 static NEXT_PRIORITY: AtomicI32 = AtomicI32::new(-2);
+/// What `swapoff` is at: [`IDLE`], [`EMPTYING`] or [`STOPPING`].
+static LEAVING: AtomicU8 = AtomicU8::new(IDLE);
+/// No area empties.
+const IDLE: u8 = 0;
+/// The pages of an area come back into memory.
+const EMPTYING: u8 = 1;
+/// They do, but someone needs the memory that they take.
+const STOPPING: u8 = 2;
+/// How many times an area began to take pages, or did again.
+static OPENED: AtomicU32 = AtomicU32::new(0);
+
+/// How many times an area began to take pages, for [`reopens`].
+pub fn opened() -> u32 {
+    OPENED.load(Ordering::Acquire)
+}
+
+/// Whether a machine out of memory gets room in swap again without the end
+/// of a process: an area opened since [`opened`] returned `before`, or
+/// `swapoff` empties one, which this has it give up.
+pub fn reopens(before: u32) -> bool {
+    let stops = LEAVING.compare_exchange(EMPTYING, STOPPING, Ordering::AcqRel, Ordering::Acquire);
+    // In this order, as an area opens before its `swapoff` is over.
+    stops != Err(IDLE) || opened() != before
+}
 
 impl Area {
     /// Whether pages may go there. Who gives out a slot or names one again
@@ -220,6 +244,8 @@ pub fn swapon(path: Path, flags: u32) -> Result<(), Errno> {
     table.len += 1;
     drop(table);
     super::CHANGES.fetch_add(1, Ordering::Relaxed);
+    super::writer::start_over();
+    OPENED.fetch_add(1, Ordering::Release);
     log!(
         Info,
         "Epitaph swap: {} pages on {}, priority {priority}",
@@ -257,8 +283,8 @@ fn same(area: &Area, path: &Path) -> bool {
 }
 
 /// `swapoff`: brings every page of the area at `path` back into memory and
-/// takes the area away. `ENOMEM` if memory cannot hold them, and the area
-/// stays.
+/// takes the area away. `ENOMEM` if memory cannot hold them, or someone
+/// else needs what they take of it, and the area stays.
 pub fn swapoff(path: Path) -> Result<(), Errno> {
     let _changing = CHANGING.lock();
     let mut found = None;
@@ -269,10 +295,15 @@ pub fn swapoff(path: Path) -> Result<(), Errno> {
     });
     let area = found.ok_or(Errno::EINVAL)?;
     area.set_taking(false);
-    if let Err(error) = empty(&area) {
+    LEAVING.store(EMPTYING, Ordering::Release);
+    let emptied = empty(&area);
+    if emptied.is_err() {
         area.set_taking(true);
-        return Err(error);
+        super::writer::start_over();
+        OPENED.fetch_add(1, Ordering::Release);
     }
+    LEAVING.store(IDLE, Ordering::Release);
+    emptied?;
     let mut table = TABLE.lock();
     table.areas[area.index] = None;
     let len = table.len;
@@ -417,11 +448,15 @@ fn frame_to_read_into() -> Option<PhysAddr> {
 }
 
 /// Reads every page of `area` that is named and not in memory into the
-/// swap cache. `ENOMEM` once the machine has no memory left for them.
+/// swap cache. `ENOMEM` once the machine has no memory left for them, or for
+/// someone else.
 fn read_all(area: &Area) -> Result<(), Errno> {
     let len = area.slots.lock().len();
     let mut from = 0;
     while from < len {
+        if LEAVING.load(Ordering::Acquire) == STOPPING {
+            return Err(Errno::ENOMEM);
+        }
         let mut wanted = [0u32; READ_AT_ONCE];
         let mut count = 0;
         {
