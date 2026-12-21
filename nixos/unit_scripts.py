@@ -75,6 +75,8 @@ def search_path(settings):
 
 
 class Closure:
+    formats = (b"\x7fELF", b"#!")
+
     def __init__(self, roots, coreutils=None):
         self.coreutils = coreutils
         self.roots = set(map(Path, roots))
@@ -87,7 +89,14 @@ class Closure:
             target = path.resolve()
             if not self.contains(target):
                 raise Keep("link outside closure")
-            return target.is_file() and bool(target.stat().st_mode & 0o111)
+            if not target.is_file() or not target.stat().st_mode & 0o111:
+                return False
+            # Bash interprets a plain executable text file on ENOEXEC.
+            # It would never look for a second match later in PATH.
+            with target.open("rb") as file:
+                if not file.read(4).startswith(self.formats):
+                    raise Keep("executable needs the shell")
+            return True
         except (OSError, RuntimeError, ValueError):
             raise Keep("unreadable executable")
 
