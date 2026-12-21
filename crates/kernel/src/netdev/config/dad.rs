@@ -6,7 +6,8 @@ use net::wire::ndp::Nonce;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Dad {
-    pub at: net::Instant,
+    /// A pending probe has no deadline while the carrier is absent.
+    pub at: Option<net::Instant>,
     left: i32,
     nonce: Option<Nonce>,
 }
@@ -33,14 +34,13 @@ impl Config {
         let Some(link) = self.link(address.ifindex) else {
             return;
         };
-        let left = link.conf6.get(V6::DadTransmits);
         address.flags &= !(TENTATIVE | DADFAILED);
         address.dad = None;
         if address.flags & NODAD != 0
             || link.interface.kind != Kind::Ethernet
             || matches!(link.interface.what(), What::Dummy)
             || self.accept_dad(link) < 1
-            || left <= 0
+            || link.conf6.get(V6::DadTransmits) <= 0
         {
             address.flags &= !OPTIMISTIC;
             return;
@@ -49,13 +49,26 @@ impl Config {
         if !link.is_up() {
             return;
         }
+        address.dad = Some(Dad::schedule(&self.conf6.all, link, address.flags));
+    }
+}
+
+impl Dad {
+    fn schedule(all: &Values6, link: &Link, flags: u32) -> Dad {
+        let left = link.conf6.get(V6::DadTransmits);
+        if !link.interface.carrier() {
+            return Dad {
+                at: None,
+                left,
+                nonce: None,
+            };
+        }
         let mut delay = [0; 4];
-        if address.flags & OPTIMISTIC == 0 {
+        if flags & OPTIMISTIC == 0 {
             crate::random::fill(&mut delay);
         }
         let at = inet::now() + Duration::from_millis(u64::from(u32::from_ne_bytes(delay) % 1000));
-        let enhanced =
-            self.conf6.all.get(V6::EnhancedDad) != 0 || link.conf6.get(V6::EnhancedDad) != 0;
+        let enhanced = all.get(V6::EnhancedDad) != 0 || link.conf6.get(V6::EnhancedDad) != 0;
         let nonce = enhanced.then(|| {
             let mut bytes = [0; 6];
             while bytes == [0; 6] {
@@ -63,27 +76,61 @@ impl Config {
             }
             bytes
         });
-        address.dad = Some(Dad { at, left, nonce });
+        Dad {
+            at: Some(at),
+            left,
+            nonce,
+        }
     }
 }
 
 impl Draft {
+    pub(super) fn carrier_changed(&mut self, index: u32) -> Result<(), Errno> {
+        let link = self
+            .config
+            .links
+            .iter()
+            .find(|l| l.index() == index)
+            .ok_or(Errno::ENODEV)?;
+        for address in &mut self.config.addresses {
+            if address.ifindex == index
+                && address
+                    .dad
+                    .is_some_and(|dad| dad.at.is_some() != link.interface.carrier())
+            {
+                address.dad = Some(Dad::schedule(&self.config.conf6.all, link, address.flags));
+                self.dirty = true;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn run_dad(&mut self, now: net::Instant) {
         let mut ready = Vec::new();
         for address in &mut self.config.addresses {
             let Some(dad) = &mut address.dad else {
                 continue;
             };
-            if dad.at > now {
+            if dad.at.is_none_or(|at| at > now) {
                 continue;
             }
             self.dirty = true;
             let IpAddr::V6(target) = address.addr else {
                 continue;
             };
+            // A carrier change may race the expiry of the last probe.
+            if !self
+                .config
+                .links
+                .iter()
+                .any(|l| l.index() == address.ifindex && l.interface.carrier())
+            {
+                dad.at = None;
+                continue;
+            }
             if dad.left > 0 {
                 dad.left -= 1;
-                dad.at = now + Duration::from_secs(1);
+                dad.at = Some(now + Duration::from_secs(1));
                 self.effects
                     .push(Effect::Probe(address.ifindex, target, dad.nonce));
             } else {
