@@ -129,7 +129,7 @@ sudo systemctl reboot
 
 Installation requires root, the matching architecture, systemd-boot with
 Secure Boot off, writable EFI variables and a FAT ESP at `/boot` with
-room for the loader and kernel. The loader configuration must name an
+room for the loader and kernel. The loader configuration must select an
 existing NixOS generation as its default, without an EFI default override
 or another pending one-shot choice. The root must be a GPT partition on
 a supported PCI controller with a journaled ext4 filesystem, 4 KiB blocks
