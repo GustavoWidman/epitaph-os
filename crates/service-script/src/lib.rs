@@ -214,13 +214,21 @@ extern "C" fn interrupt(_: libc::c_int) {
     INTERRUPTED.store(true, Ordering::Relaxed);
 }
 
+pub fn default_sigpipe() -> Result<(), Failure> {
+    disposition(libc::SIGPIPE, libc::SIG_DFL)
+}
+
 fn on_interrupt(handler: libc::sighandler_t) -> Result<(), Failure> {
+    disposition(libc::SIGINT, handler)
+}
+
+fn disposition(signal: libc::c_int, handler: libc::sighandler_t) -> Result<(), Failure> {
     // SAFETY: the only handler installed is a signal-safe C function
     // with static lifetime. SIG_DFL restores the inherited default.
-    if unsafe { libc::signal(libc::SIGINT, handler) } == libc::SIG_ERR {
+    if unsafe { libc::signal(signal, handler) } == libc::SIG_ERR {
         return Err(Failure {
             status: EXEC,
-            problem: format!("set SIGINT disposition: {}", io::Error::last_os_error()),
+            problem: format!("set signal disposition: {}", io::Error::last_os_error()),
         });
     }
     Ok(())
