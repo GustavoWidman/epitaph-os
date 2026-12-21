@@ -207,6 +207,18 @@ def parse(text, shell):
         raise Keep("control character")
     if text.endswith("\\\n"):
         raise Keep(f"backslash at line {text.count(chr(10))}")
+    stmts = syntax(text)
+    start, options = header(stmts)
+    # The generated prologue ends with a blank line. Also accept a
+    # semicolon or intervening comments as an explicit boundary.
+    last = stmts[start - 1]
+    if (len(stmts) > start and "Semicolon" not in last
+            and stmts[start]["Pos"]["Line"] <= last["End"]["Line"] + 1):
+        raise Keep("unrecognized makeJobScript header")
+    return stmts[start:], options
+
+
+def syntax(text):
     try:
         result = parse_bash(text)
     except OSError:
@@ -221,15 +233,7 @@ def parse(text, shell):
         raise Keep(f"{reason} at line {line}" if line.isdigit() else reason)
     tree = json.loads(result.stdout)
     validate(tree, "File")
-    stmts = tree.get("Stmts", [])
-    start, options = header(stmts)
-    # The generated prologue ends with a blank line. Also accept a
-    # semicolon or intervening comments as an explicit boundary.
-    last = stmts[start - 1]
-    if (len(stmts) > start and "Semicolon" not in last
-            and stmts[start]["Pos"]["Line"] <= last["End"]["Line"] + 1):
-        raise Keep("unrecognized makeJobScript header")
-    return stmts[start:], options
+    return tree.get("Stmts", [])
 
 
 def join(parts):

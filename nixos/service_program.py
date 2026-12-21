@@ -1,14 +1,16 @@
 """Lower commands, assignments and builtins to service steps."""
 
+from collections import Counter
 import re
 
 from job_script import BUILTINS, KEYWORDS, Keep, echo, join, parse, simple
-from service_arrays import READERS, Arrays, dynamic_arrays
+from service_arrays import READERS, dynamic_arrays
+from service_traps import Traps, discards
 from service_words import contains, mutates, reads
 from snippets import literal
 
 
-class Compiler(Arrays):
+class Compiler(Traps):
     def lines(self, stmts):
         """Bash reads a script line by line and skips the rest of a line
         after an arithmetic error in an expansion, even with errexit."""
@@ -148,15 +150,7 @@ class Compiler(Arrays):
                 self.program.append(["run" if self.checked else "try", ":", "", self.redirects(stmt)])
                 self.alone = False
         elif stmt.get("Redirs") and kind not in ("CallExpr", "DeclClause", "Subshell"):
-            redirects = self.redirects(stmt)
-            checked, start = self.checked, self.path()
-            self.saved += 1
-            body = self.block([dict(stmt, Redirs=[])], self.ignored)
-            self.saved -= 1
-            if not checked:
-                # The body does not run if a target fails to open.
-                self.resume(start, self.path())
-            self.program.append(["redirect", checked, redirects, body])
+            self.compound(stmt)
         elif kind == "CaseClause":
             self.case(cmd)
         elif kind == "WhileClause":
@@ -174,7 +168,7 @@ class Compiler(Arrays):
             self.loop(cmd)
         elif kind == "FuncDecl":
             name = cmd["Name"]["Value"]
-            if name in BUILTINS | KEYWORDS:
+            if self.ending or name in BUILTINS | KEYWORDS:
                 raise Keep("function definition")
             self.functions[name] = cmd["Body"]
             self.program.append(["status", 0])
@@ -229,15 +223,23 @@ class Compiler(Arrays):
         redirects = self.redirects(stmt)
         self.alone = False
         checked, start = self.checked, self.path()
+        own = name in ("echo", ":", "true", "exec")
+        # The redirects of a builtin end before its status counts.
+        inside = not redirects or own or name in self.functions
+        ignored, self.ignored = self.ignored, self.ignored or not inside
         self.saved += bool(redirects)
         with self.nested() as body:
-            own = name in ("echo", ":", "true", "exec")
             self.builtin(name, args, redirects if own else [], pairs)
         self.saved -= bool(redirects)
+        self.ignored = ignored
         if redirects and not own:
-            body = [["redirect", checked, redirects, body]]
+            if name in self.functions and self.trapped and checked:
+                raise Keep("redirected function with a trap")
+            body = [["redirect", checked and inside, redirects, body]]
             if not checked:
                 self.resume(start, self.path())
+            elif not inside:
+                body = [["check", body]]
         self.program.extend(body)
 
     def temporary(self, assigns, name):
@@ -292,9 +294,12 @@ class Compiler(Arrays):
             self.shopt(args)
         elif name in ("break", "continue"):
             self.jump(name, args)
-        elif name == "return" and self.calls and (not args or len(args) == 1 and isinstance(args[0], str)
-                                                 and re.fullmatch("-?[0-9]{1,9}", args[0])):
+        elif name == "return" and self.calls:
             self.leave(args)
+        elif name == "exit":
+            self.exit(args)
+        elif name == "trap":
+            self.trap(args)
         elif name == "unset" and args:
             for key in args:
                 if not isinstance(key, str):
@@ -306,10 +311,6 @@ class Compiler(Arrays):
                 self.program.append(["unset", key])
         elif name == "false":
             self.emit(["status", 1])
-        elif name == "exit" and (not args or len(args) == 1 and isinstance(args[0], str)
-                                and re.fullmatch("[0-9]{1,3}", args[0])):
-            self.dead = True
-            self.program.append(["exit", *[int(arg) % 256 for arg in args]])
         elif name == "umask" and len(args) == 1 and isinstance(args[0], str) and re.fullmatch("0?[0-7]{3}", args[0]):
             self.program.append(["umask", int(args[0], 8)])
         elif name == "cd" and len(args) == 1 and isinstance(args[0], str) and not args[0].startswith("-"):
@@ -336,12 +337,21 @@ class Compiler(Arrays):
         self.program.append(["environment", pairs, [step]] if pairs else step)
 
 
-def discards(steps):
-    """Whether an arithmetic error can end the line of these steps."""
-    return any(step[0] == "arith" and len(step) == 3 and step[1] is not None or step[0] == "param" and step[3] in (":", "::")
-               or any(discards(part) for part in step if isinstance(part, list) and part and all(
-                   isinstance(child, list) and child for child in part))
-               for step in steps)
+def repeated_functions(node):
+    """The names with more than one definition."""
+    names = Counter()
+
+    def visit(node):
+        if isinstance(node, list):
+            for child in node:
+                visit(child)
+        elif isinstance(node, dict):
+            if node.get("Type") == "FuncDecl":
+                names[node["Name"]["Value"]] += 1
+            visit(list(node.values()))
+
+    visit(node)
+    return {name for name, count in names.items() if count > 1}
 
 
 def compile_program(text, shell, environment, coreutils, resolve):
@@ -349,7 +359,9 @@ def compile_program(text, shell, environment, coreutils, resolve):
         stmts, options = parse(text, shell)
         compiler = Compiler(text, environment, coreutils, options, resolve, shell)
         compiler.declare_dynamic(dynamic_arrays(stmts))
+        compiler.repeated = repeated_functions(stmts)
         compiler.lines(stmts)
+        compiler.finish_traps()
 
         def bounded(steps, depth=0):
             if depth > 16:
@@ -357,7 +369,9 @@ def compile_program(text, shell, environment, coreutils, resolve):
             for index, (op, *args) in enumerate(steps):
                 if op == "exec" and index + 1 != len(steps):
                     raise Keep("non-final exec at line " + str(stmts[0]["Pos"]["Line"]))
-                if op == "param":
+                if op == "trap":
+                    bounded(args[0] or [], depth + 1)
+                elif op == "param":
                     bounded(args[-2], depth + 1)
                 elif op in ("check", "group", "not", "sub", "capture", "for", "function",
                             "environment", "redirect", "assign", "line", "process", "processes"):

@@ -20,10 +20,11 @@ class Flow(Tests):
     def __init__(self, text, environment, coreutils, options, resolve, shell):
         super().__init__(lambda name: environment(name, required_value="nounset" in self.options),
                          lambda name: coreutils(name, self.search_path()), Settings(options), True)
-        self.text = text.encode()
+        self.text = self.script = text.encode()
         self.resolve = lambda name: resolve(name, self.search_path())
         self.shell = shell
         self.functions = {}
+        self.traps = []
         self.calls = []
         self.returns = []
         self.scopes = []
@@ -242,11 +243,13 @@ class Flow(Tests):
         identity = id(cmd)
         if identity not in self.loop_writes:
             names = set()
+            traps = len(self.traps)
             saved = self.serial, self.remaining, self.space
             self.recording.append(names)
             compile_body()
             self.recording.pop()
             self.serial, self.remaining, self.space = saved
+            del self.traps[traps:]
             self.variables = before.copy()
             self.loop_writes[identity] = names
         for key in self.loop_writes[identity]:
@@ -285,6 +288,7 @@ class Flow(Tests):
                 self.program.append(["set", slot, arg, "ok"])
                 self.params.append([[slot]])
         self.calls.append(name)
+        text, self.text = self.text, self.script
         self.scopes.append(set())
         before = self.variables.copy()
         loops, self.loops = self.loops, []
@@ -294,18 +298,14 @@ class Flow(Tests):
         self.loops, self.returns = loops, returns
         scope = self.scopes.pop()
         self.calls.pop()
+        self.text = text
         self.params = previous
         if scope:
             self.merge(before)
         self.emit(["function" if scope else "group", body])
 
-    def leave(self, args):
-        """Return from the innermost function, possibly out of a child."""
-        self.scopes[-1].add("@return")
-        if self.returns is not None:
-            self.returns.append(self.path())
-        self.dead = True
-        self.program.append(["return", *[int(arg) % 256 for arg in args]])
+    def member(self, stmt):
+        return self.isolated([stmt], self.ignored)
 
     def pipeline(self, stmt):
         members = []
@@ -324,6 +324,6 @@ class Flow(Tests):
                        "Word": {"Parts": [{"Type": "Lit", "Value": "1"}]}}
                 member = dict(member, Redirs=[*member.get("Redirs", []), dup])
             saved = self.variables.copy()
-            parts.append(self.isolated([member], self.ignored))
+            parts.append(self.member(member))
             self.variables = saved
         self.emit(["pipe", "pipefail" in self.options, parts])

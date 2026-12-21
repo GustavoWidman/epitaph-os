@@ -70,6 +70,18 @@ PIPES = ["tool copy < <(@)", "cat_ <(@)", "tool --x=<(@) <(@)", "while read -r i
          "( tool copy < <(@); )", "tool copy < <(@) | tool copy", "! tool copy < <(@)", "tool z < <(@) >out"]
 BODIES = ["echo @", "false; echo after", "exit 3", "tool ignored", "tool fds", "echo \"$x$?\"", "x=in; echo \"$x\"", "f; echo x",
           "tool raw", "echo one; echo two", "( false; echo sub )", "set +e; false; echo on", 'echo "$unset"; echo unset']
+TRAPS = ['echo "T$?$x"', "cleanup", 'cleanup; echo "$?"', "tool $x", 'x=t; false; echo "$x$?"', "exit", "exit 9", "false",
+         '(false; exit); echo "$?"', "if [ $? = 3 ]; then echo three; fi", "echo err >&2", 'y=$(echo "$x"); echo "$y"',
+         'echo "$nope"; echo no', 'echo "$x"; tool fail; echo "$i"', 'exit "$x"', "tool fds; false", "x=z tool env",
+         'for i in "$i" b; do echo "$i"; done', "tool copy <a >out", "echo T | tool copy", 'readarray -t b <<<"$x"', "exec tool ok"]
+ENDS = ["exit 3", "exit", 'exit "$n"', "exit $x", 'exit "$x"', "exit $n $n", "exit -- 4", "false", 'echo "$nope"', ": ${nope?gone}",
+        ": ${nope?gone} >out", "(exit 4)", "exec 7<missing/file", "[[ a = b ]]", "[[ a = b ]] >out", "tool fail", "tool fail >out",
+        "y=$(false)", 'echo "$((1 / (n - 2)))"', "exec tool ok", "! true", "true | false", "test a = b >out", "leave 5", 'leave "$x"',
+        "leave a b", "cd missing 2>/dev/null", "x=later", "nested", "x=a tool fail"]
+PLACES = ["@", "f() { local x=in i=in; @; }; f", "{ @; } >out", "f() { local x=in; { @; } >out; }; f; tool copy <out",
+          "for x in p q; do @; done >out", "if @; then echo yes; fi", "@ || echo no", "f() { @; }; f || echo no", "f() { @; }; f >out",
+          "(@)", "y=$(@); echo \"$y\"", "echo a | (@)", "case a in a) @ ;; esac", "f() { g() { local i=g; @; }; g; }; f",
+          "while true; do @; break; done", "true && @", "if [ -f a ]; then @; fi; x=end"]
 DEFINITIONS = ["f() { echo 1; }; f; f() { echo 2; }; f", "if [ -f a ]; then f() { echo 3; }; f; fi", "{ f() { echo 4; }; f b; }",
                "for i in 1 2; do f() { echo \"$i$1\"; }; f \"$x\"; done", "(f() { echo sub; }; f); f() { echo out; }; f",
                "f() { g() { echo \"g$1\"; }; g \"$1\"; }; f a; f b", "x=$(f() { return 3; }; f; echo \"$?\"); echo \"$x\""]
@@ -313,7 +325,7 @@ class Grammar:
         if self.rng.randrange(4):
             group = pick([self.expansion, self.expansion, self.tests, self.arithmetic,
                           self.printing, self.reading, self.shell, self.options,
-                          self.descriptors, self.arrays, self.processes, self.names])
+                          self.descriptors, self.arrays, self.processes, self.traps, self.names])
             header = pick(["", "", "#strict\n", "#strict\n", "set -x\n"])
             value = shlex.quote(pick(VALUES))
             setup = pick([f"x={value}", f"export x={value}", f"x=$(printf %s {value})", "unset x"])
@@ -333,6 +345,21 @@ class Grammar:
             command = command.replace("@", pick(BODIES).replace("@", self.word(1)), 1)
         return "h() { tool copy <\"$1\"; tool fds; }\n" + self.placed(
             pick(["", pick(SETTINGS) + ";"]), command.replace("cat_ ", "tool cat ") + pick(["", "; echo \"$?\"; tool fds"]))
+
+    def traps(self):
+        """End a shell in every way, with a trap to run or without."""
+        pick = self.rng.choice
+        body = pick(TRAPS)
+        change = pick([f"trap {shlex.quote(body)} EXIT;"] * 4 + [f"trap {shlex.quote(body)} EXIT; trap - EXIT;", ""])
+        end = pick(PLACES).replace("@", pick(ENDS))
+        define = 'cleanup() { local r=$?; echo "c$r$x"; return "$r"; }\nleave() { return "$@"; }\nnested() { local x=n; exit "$n"; }\n'
+        change = pick(["", "set +e; ", "set -u; ", "set -eu; ", "unset nope; "]) + change
+        shape = pick(["@ #", "@ #", "@ #", "(@ #)", "y=$(@ #); echo \"$?$y\"", "echo a | (@ #)", "@ (#); echo \"$?\"",
+                      "h() { @ }; h; #", "if [ -f a ]; then @ fi; #", "for j in 1 2; do @ done; #", "y=$( (@ #) ); echo \"$?$y\""])
+        end += pick(["", "\necho \"next$?\""])
+        # A traced trap stays on Bash.
+        define = pick(["set +x\n"] * 5 + [""]) + define
+        return define + shape.replace("@", change).replace("#", end)
 
     def names(self):
         pick = self.rng.choice

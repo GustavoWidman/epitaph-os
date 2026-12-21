@@ -14,6 +14,7 @@ let
         "service_flow"
         "service_redirects"
         "service_arrays"
+        "service_traps"
         "service_program"
         "unit_scripts"
       ];

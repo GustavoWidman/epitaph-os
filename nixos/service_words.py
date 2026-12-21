@@ -364,6 +364,8 @@ class Words(Options):
             slot = self.slot()
             self.program.append(self.arithmetic_step(part, slot))
             return [[slot]]
+        if name == "*" and self.params is None:
+            raise Keep("positional parameters in a trap")
         if name in ("?", "$", "0", "*"):
             slot = self.slot()
             self.program.append(["special", slot, name, (self.params or []) if name == "*" else []])
