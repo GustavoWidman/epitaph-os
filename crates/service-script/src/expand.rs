@@ -49,8 +49,8 @@ impl Name {
     fn push(&mut self, b: u8, quoted: bool) {
         self.present = true;
         self.text.push(b);
-        if quoted && b"*?[".contains(&b) {
-            self.pattern.extend([b'[', b, b']']);
+        if quoted && b"*?[]!^-\\".contains(&b) {
+            self.pattern.extend([b'\\', b]);
         } else {
             self.glob |= b"*?[".contains(&b);
             self.pattern.push(b);
@@ -174,7 +174,14 @@ fn paths(
         let mut next = Vec::new();
         for mut prefix in prefixes.drain(..) {
             if !wildcard {
-                prefix.extend_from_slice(part);
+                let mut bytes = part.iter().copied();
+                while let Some(b) = bytes.next() {
+                    prefix.push(if b == b'\\' {
+                        bytes.next().unwrap_or(b)
+                    } else {
+                        b
+                    });
+                }
                 if !expanded || std::fs::metadata(OsStr::from_bytes(&prefix)).is_ok() {
                     next.push(prefix);
                 }
@@ -314,7 +321,7 @@ pub(super) fn modify(
     let mut out = Vec::new();
     let mut at = 0;
     while at < bytes.len() || (at == 0 && bytes.is_empty()) {
-        let end = if pat.iter().any(|c| b"*?[".contains(c)) {
+        let end = if pat.iter().any(|c| b"*?[\\".contains(c)) {
             (at..=bytes.len()).rev().find(|i| matches(&bytes[at..*i]))
         } else {
             bytes[at..].starts_with(pat).then_some(at + pat.len())
