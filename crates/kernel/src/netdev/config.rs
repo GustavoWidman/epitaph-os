@@ -1305,8 +1305,11 @@ impl Draft {
         Ok(())
     }
 
+    /// Adds a route the kernel brings itself. Another interface may have one
+    /// like it, to the same subnet: both stay, the older one first. Nothing
+    /// changes if the very same route is there.
     fn add_kernel_route(&mut self, route: Route) {
-        let _ = self.add_route(route, Insert::ADD);
+        let _ = self.add_route(route, Insert::APPEND);
     }
 
     /// Deletes the first route `selector` matches: `ESRCH` if none does.
@@ -1595,7 +1598,9 @@ fn address_routes(config: &Config, link: &Link, address: &Address) -> Vec<Route>
                 ..base
             };
             let mut routes = vec![base.clone()];
-            let own = Prefix::masked(address.addr, address.prefix_len).filter(|_| prefix_route);
+            // Linux gives `::1` its local route alone.
+            let subnet = prefix_route && address.protocol != address_protocol::LOOPBACK;
+            let own = Prefix::masked(address.addr, address.prefix_len).filter(|_| subnet);
             let metric = match address.metric {
                 0 => V6_PREFIX_METRIC,
                 metric => metric,
