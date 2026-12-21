@@ -98,6 +98,11 @@ const GAP: Duration = Duration::from_micros(1);
 /// The longest a full FIFO takes at the speeds that consoles have.
 pub(crate) const LAST_BYTES: Duration = Duration::from_millis(100);
 
+/// How long a machine that is about to stop waits for whoever has the port.
+/// Nothing hangs, but a host may pause a virtual CPU for longer than
+/// [`take_over`] would wait, and what it sends then would run into the rest.
+const LAST_WAIT: Duration = Duration::from_secs(2);
+
 fn serial() -> &'static impl Serial {
     CurrentArch::serial()
 }
@@ -139,6 +144,19 @@ pub(crate) mod tap {
     /// Keeps the port from everyone.
     pub(crate) fn lock() -> super::Guard {
         super::lock()
+    }
+
+    /// Sends all that waits, and then `bytes`. The caller has the port.
+    pub(crate) fn send(bytes: &[u8]) {
+        super::drain();
+        super::send(bytes.iter().copied());
+    }
+
+    /// Does what comes before the machine stops, and then has the queue back.
+    pub(crate) fn finish() {
+        let queues = super::QUEUES.load(Ordering::Acquire);
+        super::finish();
+        super::QUEUES.store(queues, Ordering::Release);
     }
 
     pub(crate) fn count() -> usize {
@@ -541,8 +559,9 @@ pub(crate) fn finish() {
     let interrupts_enabled = CurrentArch::cpu().disable_interrupts();
     // Without a queue all that was written is sent, and the caller may hold
     // the port.
-    if QUEUES.load(Ordering::Acquire) {
-        drop(hold());
+    if QUEUES.swap(false, Ordering::AcqRel) {
+        let _port = PORT.lock_within(LAST_WAIT);
+        drain();
     }
     if time::runs() {
         let deadline = time::now() + LAST_BYTES;

@@ -26,6 +26,7 @@ pub(super) const TESTS: &[Test] = &[
     ("masked_report", masked_report),
     ("interrupted_holder", interrupted_holder),
     ("hung_holder", hung_holder),
+    ("paused_holder", paused_holder),
     ("echo", echo),
 ];
 
@@ -243,6 +244,39 @@ fn hung_holder() -> TestResult {
     let start = tap::count();
     say("after");
     check(sent_since(start)? == ["after"], "the port was left stuck")
+}
+
+/// A machine that stops waits for a CPU that was paused while it sent
+/// something.
+fn paused_holder() -> TestResult {
+    static HOLDS: AtomicBool = AtomicBool::new(false);
+    let me = percpu::this().id;
+    let Some(other) = percpu::online().iter().find(|&cpu| cpu != me) else {
+        return Ok(());
+    };
+    let start = tap::count();
+    let join: Arc<Join> = Join::new();
+    join.spawn_on(CpuSet(1 << other), || {
+        let _port = tap::lock();
+        tap::send(format!("{MARK}one ").as_bytes());
+        HOLDS.store(true, Ordering::Release);
+        let end = time::now() + Duration::from_millis(300);
+        while time::now() < end {
+            sync::relax();
+        }
+        tap::send(b"line\r\n");
+        Ok(())
+    })?;
+    while !HOLDS.load(Ordering::Acquire) {
+        sched::yield_now();
+    }
+    tap::finish();
+    let lines = lines_since(start);
+    join.wait(1)?;
+    check(
+        lines == ["one line"],
+        "the machine did not wait for a paused CPU",
+    )
 }
 
 /// Reads one line from the console and echoes it back for xtask to match.

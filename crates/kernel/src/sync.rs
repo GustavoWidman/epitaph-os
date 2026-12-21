@@ -97,13 +97,18 @@ impl<T> IrqSpinLock<T> {
     }
 
     /// Takes the lock unless its holder keeps it for [`PATIENCE`], for a
-    /// report on a kernel that may hang. One CPU runs before the clock
-    /// does, and a lock held then is its own.
+    /// report on a kernel that may hang.
     pub fn lock_patiently(&self) -> Option<IrqSpinLockGuard<'_, T>> {
+        self.lock_within(PATIENCE)
+    }
+
+    /// Takes the lock unless its holder keeps it for `patience`. One CPU
+    /// runs before the clock does, and a lock held then is its own.
+    pub fn lock_within(&self, patience: Duration) -> Option<IrqSpinLockGuard<'_, T>> {
         if !time::runs() {
             return self.try_lock();
         }
-        let deadline = time::now() + PATIENCE;
+        let deadline = time::now() + patience;
         loop {
             if let Some(guard) = self.try_lock() {
                 return Some(guard);
