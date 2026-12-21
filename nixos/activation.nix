@@ -150,10 +150,6 @@ let
   stageReasons = map (a: a.message) (lib.filter (a: !a.assertion) stageChecks);
   checks = home.assertions ++ [
       {
-        assertion = !postBoot && !hostResolv;
-        message = "Strict compiled activation cannot run boot.postBootCommands or host resolvconf in Bash.";
-      }
-      {
         assertion = !config.users.mutableUsers;
         message = "Compiled activation requires users.mutableUsers = false.";
       }
@@ -355,7 +351,7 @@ in
 {
   options.boot.epitaph.compiled = {
     enable = lib.mkEnableOption "booting directly into the manager with compiled activation";
-    strict = lib.mkEnableOption "rejecting activation work without a native implementation";
+    strict = lib.mkEnableOption "rejecting activation work which needs Bash";
     stage2 = lib.mkOption {
       type = lib.types.bool;
       internal = true;
