@@ -150,7 +150,8 @@ true; :; exec tool end;'''
                    header=f'#!{SHELL}\nset -o errexit; set -o nounset; set -o pipefail; '
                           'export PATH="${PATH}"; ')
         for header in (PLAIN, STRICT):
-            self.check("x='*'; set -f; tool $x", [f'@{self.tool} tool "*"'], header=header)
+            self.check("x='*'; set -f; tool $x", [f'@{self.tool} tool "*"'], header=header,
+                       settings="UnsetEnvironment=x\n")
             self.check("x='*'; tool $x", reason="glob at line " + str(header.count("\n") + 1),
                        header=header)
         self.check("tool", header=STRICT.replace('$PATH', '${PATH:-/tmp}'),
@@ -177,6 +178,11 @@ true; :; exec tool end;'''
                    reason="dynamic StateDirectory= at line 4")
         self.check('tool "$STATE_DIRECTORY"', settings="StateDirectory=a:b\n",
                    reason="unsupported StateDirectory= at line 4")
+        self.check("args='one two'; exec tool $args", reason="assignment may export args at line 4")
+        self.check("args='one two'; exec tool $args", [f"@{self.tool} tool one two"],
+                   settings="UnsetEnvironment=args\n")
+        self.check("args='one two'; exec tool $args", settings="UnsetEnvironment=args=old\n",
+                   reason="UnsetEnvironment= may change args at line 4")
         self.check("OPTIONS=other; tool", settings="Environment=OPTIONS=abc\n",
                    reason="assignment to environment or shell variable OPTIONS at line 4")
 
@@ -220,6 +226,12 @@ true; :; exec tool end;'''
             int main(int argc, char **argv) {
                 for (int i = 0; i < argc; ++i)
                     printf("%zu:%s", strlen(argv[i]), argv[i]);
+                const char *keys[] = {"OPTIONS", "STATE_DIRECTORY", "a", "b", "x", "y", "names", NULL};
+                for (int i = 0; keys[i]; ++i) {
+                    const char *value = getenv(keys[i]);
+                    if (value)
+                        printf(" %s=%s", keys[i], value);
+                }
                 printf("\n");
                 return atoi(argv[1]);
             }
@@ -228,7 +240,8 @@ true; :; exec tool end;'''
             (self.bin / name).symlink_to(shutil.which(name))
         closure = Closure([self.bin, *(p.resolve() for p in self.bin.iterdir())], self.bin)
         env = {"PATH": str(self.bin), "OPTIONS": "left  right", "STATE_DIRECTORY": "/var/lib/s"}
-        settings = {"Environment": [f'PATH={self.bin} "OPTIONS=left  right"'], "StateDirectory": ["s"]}
+        settings = {"Environment": [f'PATH={self.bin} "OPTIONS=left  right"'], "StateDirectory": ["s"],
+                    "UnsetEnvironment": ["a b x y names"]}
         for body in [
             "tool 0 first; tool 7 middle; tool 0 last",
             "tool 7 fail || true; tool 2 fail || :; exec tool 0 end",

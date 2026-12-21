@@ -35,10 +35,15 @@ def setting_words(settings, key):
             raise Keep(f"invalid {key}=")
 
 
-def unit_value(settings, name):
-    for key in ("EnvironmentFile", "UnsetEnvironment", "PAMName"):
+def unit_value(settings, name, assigning=False):
+    for key in ("EnvironmentFile", "PAMName"):
         if settings.get(key):
             raise Keep(f"{key}= may change {name}")
+    unset = set(setting_words(settings, "UnsetEnvironment"))
+    if assigning and name in unset:
+        return None
+    if any(word.partition("=")[0] == name for word in unset):
+        raise Keep(f"UnsetEnvironment= may change {name}")
     if name in setting_words(settings, "PassEnvironment"):
         raise Keep(f"PassEnvironment= may change {name}")
     value = None
@@ -123,13 +128,24 @@ def convert(text, shell, closure, settings, key, flags):
         path = Path(closure.resolve(name, settings))
         return closure.coreutils is not None and path == closure.coreutils / path.name
 
-    program = evaluate(text, shell, lambda name: unit_value(settings, name), coreutils)
+    def environment(name, assigning=False):
+        return unit_value(settings, name, assigning)
+
+    program = evaluate(text, shell, environment, coreutils)
     return lower(program, closure, settings, key, flags)
 
 
 def lower(program, closure, settings, key, flags):
     result = []
     for run in program:
+        # Even an ordinary assignment keeps the export attribute if the
+        # manager supplied a variable of the same name. Exec directives
+        # cannot express that conditional environment change. Only a bare
+        # name in UnsetEnvironment= guarantees its absence for the wrapper.
+        if run.assigned:
+            possible = run.assigned.difference(setting_words(settings, "UnsetEnvironment"))
+            if possible:
+                raise Keep(f"assignment may export {min(possible)} at line {run.line}")
         name, *args = run.argv
         path = closure.resolve(name, settings)
         if "$" in path:
