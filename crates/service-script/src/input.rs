@@ -1,6 +1,6 @@
 //! Bash read consumes exactly through its delimiter, even on a pipe.
 use std::ffi::OsString;
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::ffi::OsStringExt;
 
 /// Input up to a delimiter, with a mark for each escaped byte.
@@ -12,10 +12,17 @@ pub(super) struct Line {
 fn byte() -> io::Result<Option<u8>> {
     let mut byte = 0u8;
     // SAFETY: a single byte is writable until read returns.
-    let count = crate::sys::retry(|| {
+    let count = crate::signal::retry(|| {
         crate::sys::check(unsafe { libc::read(0, (&mut byte as *mut u8).cast(), 1) } as i32)
     })?;
     Ok((count != 0).then_some(byte))
+}
+
+/// Tell why a read failed. A fatal signal needs no message.
+pub(super) fn report(error: &io::Error) {
+    if error.kind() != io::ErrorKind::Interrupted {
+        let _ = writeln!(io::stderr(), "read: {error}");
+    }
 }
 
 pub(super) fn line(raw: bool, nul: bool) -> io::Result<(i32, Line)> {

@@ -4,7 +4,6 @@ use super::Shell;
 use crate::redirect::Redirect;
 use crate::{Expanded, Failure, Variables};
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Write};
 use unit::config::program::{Mode, Test, Word};
 use unit::value::Exit;
 
@@ -62,7 +61,7 @@ where
                 Ok(status)
             }
             Err(error) => {
-                let _ = writeln!(io::stderr(), "read: {error}");
+                crate::input::report(&error);
                 Ok(1)
             }
         }

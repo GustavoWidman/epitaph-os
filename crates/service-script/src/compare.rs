@@ -6,20 +6,18 @@ use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use unit::config::program::{Comparison, Regex};
 
+pub(super) fn integer(text: &OsStr) -> Option<i64> {
+    text.to_str()?.trim_matches([' ', '\t', '\n']).parse().ok()
+}
+
 pub(super) fn compare(op: Comparison, a: &OsStr, b: &OsStr, double: bool) -> i32 {
     use Comparison::*;
-    let number = |text: &OsStr| {
-        text.to_str()?
-            .trim_matches([' ', '\t', '\n'])
-            .parse::<i64>()
-            .ok()
-    };
     let result = match op {
         Same => a == b,
         Different => a != b,
         _ => {
-            let (Some(a), Some(b)) = (number(a), number(b)) else {
-                let bad = if number(a).is_none() { a } else { b };
+            let (Some(a), Some(b)) = (integer(a), integer(b)) else {
+                let bad = if integer(a).is_none() { a } else { b };
                 let _ = writeln!(
                     io::stderr(),
                     "test: {}: integer expected",
