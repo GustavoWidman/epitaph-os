@@ -499,7 +499,7 @@ esac
                             if param:
                                 return param[1] + b"\n"
                         # Two descriptors can write over parts of a line.
-                        if re.search(rb": Bad file descriptor( \(os error \d+\))?\n$", line):
+                        if re.search(rb": Bad file descriptor\n$", line):
                             return b"<shell error>\n"
                         if b": printf: " in line and b": line " in line:
                             return b"printf: " + line.split(b": printf: ", 1)[1]
@@ -519,6 +519,7 @@ esac
                     if program is None:
                         text = text.replace(os.fsencode(path) + b":", os.fsencode(shell) + b":")
                         text = text.replace(os.fsencode(path), b"bash")
+                    text = re.sub(rb"(?m) \(os error \d+\)$", b"", bytes(text))
                     # Bash pretty-prints a multi-line substitution in the
                     # diagnostic for an ambiguous redirect.
                     if (expanded or generated) and b"ambiguous redirect" in text:
@@ -1209,6 +1210,8 @@ esac
             'printf %s "$(echo a >&2)" >"$(echo out; echo b >&2)" 2>dir/z; tool copy <out',
             'unset x; f() { echo "$1" "$x"; }; f "$x" <<<"${x:=a}"',
             'f() { local x=$x z=${x:=q}; echo "$x$z"; }; x=; f',
+            "x='*'; tool $x $(echo data >new); tool <new", "x='*'; for i in $x $(echo data >new); do echo $i; done",
+            "x='*'; a=($x $(echo data >new)); tool \"${a[@]}\"", "x='a*'; y=; tool $x ${y:=b*} $y $x",
             'f() { echo "$?$1"; }; x="p q"; false || f "$x"; false || f "$*"; false || f "$(false)"; false || f a',
             'export x=1 >"$(echo out)"; tool env; export y=$(tool fail) 2>out; echo $?',
             'y=$(echo a; x=q tool "$x" $(echo c)); echo "$y"',

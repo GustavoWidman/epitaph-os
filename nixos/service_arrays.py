@@ -86,8 +86,9 @@ class Arrays(Redirects):
         slot = self.dynamic[name]
         values = [[[slot]]] if arg.get("Append") else []
         with self.nested() as body, self.simple_expansion(mutates(elems)):
-            for elem in elems:
-                values.extend(self.word(self.tilde(elem["Value"])))
+            with self.expanded():
+                for elem in elems:
+                    values.extend(self.word(self.tilde(elem["Value"])))
             self.program.append(["array", name, slot, values])
         # The status is that of the last substitution in the elements.
         if any(step[0] in ("capture", "read-file", "param") for step in body):
@@ -170,10 +171,12 @@ class Arrays(Redirects):
         if name in self.variables:
             raise Keep("array reassignment")
         values = []
-        for elem in args[1]["Array"].get("Elems", []):
-            if "Index" in elem:
-                raise Keep("indexed array assignment")
-            values.extend(self.word(elem["Value"]))
+        start = len(self.program)
+        with self.expanded():
+            for elem in args[1]["Array"].get("Elems", []):
+                if "Index" in elem:
+                    raise Keep("indexed array assignment")
+                values.extend(self.word(elem["Value"]))
         if any(not isinstance(v, str) for v in values):
             slot, length = self.slot("%"), self.slot()
             self.program.append(["values", slot, length, values])
