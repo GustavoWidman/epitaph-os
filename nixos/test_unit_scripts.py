@@ -1032,6 +1032,33 @@ esac
             'if read -r x </dev/null; then false; else echo eof; fi',
         ])
 
+    def test_loops_over_plain_words(self):
+        # A function takes an unquoted variable which surely is one word.
+        cases = [
+            'f() { tool $1 "$#"; }; for i in 22 80:90 a/b; do f $i; f x$i $i; done; echo "$i"',
+            'f() { g $1$1; }; g() { tool "$@"; }; for i in a b; do for j in 1 $i; do f $j; done; done',
+            'f() { i="c d"; }; for i in a b; do tool $i; f; tool $i; done; tool $i',
+            'f() { local i="c d"; tool $i; }; for i in a b; do f $i; tool $i; done',
+            'for i in a b; do IFS=a; tool $i x${i}y; done',
+            'for i in a b; do i=$(echo "$i *"); tool $i; done',
+            'for i in 1 2; do ((i += 1)); tool $i $((i * 2)); done; tool $i',
+            'f() { false; tool $1; }; for i in a b; do f $i || tool $?$i; done',
+            'false || for i in a b; do tool $? $i; done',
+            'for i in a b; do if tool $i; then i=; fi; tool $i; done',
+            'for i in a b; do x=$(tool $i); (i="c d"; tool $i); tool $i | tool copy; tool $x; done',
+            'f() { tool $1; }; for i in "a b" "*" c; do tool $i; done',
+            'for i in a b; do while tool $i; do i="x y"; break; done; tool $i; done',
+            'set -u; for i in a b; do tool $i; unset i; tool ${i-c d}; done',
+            'set -x; for i in a b; do tool $i; done',
+        ]
+        self.differential(cases, generated=len(cases))
+        _, steps = convert(PLAIN + "f() { tool $1; }; for i in a b; do f $i; done\n", SHELL, Closure([self.bin.parent]),
+                           {"Environment": [f"PATH={self.bin}"]}, "ExecStartPre", "", runtime=True)
+        self.assertEqual(steps[-1], [
+            "for", "i", ["a", "b"], [["set", "@1", [["i"]], "last"],
+                                     ["check", [["group", [["group", [
+                                         ["run", str(self.tool), ["tool", [["@1"]]]]]]]]]]]])
+
     def test_special_parameters(self):
         for body in ('echo "$0" "$$"; ( echo "$$" )', 'unset x; echo "${x:?required}"'):
             script = PLAIN + body + "\n"

@@ -39,6 +39,15 @@ def reads(node, names):
             or any(reads(child, names) for child in node.values()))
 
 
+def unquoted(node, name):
+    """Whether the tree expands a name outside of double quotes."""
+    if isinstance(node, list):
+        return any(unquoted(child, name) for child in node)
+    if not isinstance(node, dict) or node.get("Type") == "DblQuoted":
+        return False
+    return node.get("Param", {}).get("Value") == name or any(unquoted(child, name) for child in node.values())
+
+
 def is_list(word):
     return isinstance(word, list) and any(isinstance(p, list) and p[0].startswith("%") for p in word)
 
@@ -116,6 +125,9 @@ class Words(Options):
             names |= self.variables.keys()
         for name in names:
             self.forget(name)
+
+    def is_plain(self, value):
+        return isinstance(value, list) and all(isinstance(part, list) and part[0] in self.plain for part in value)
 
     def slot(self, prefix="@"):
         if self.serial >= 8192:
@@ -449,7 +461,7 @@ class Words(Options):
                 k in part for k in ("Length", "Exp", "Repl", "Slice")):
             return self.parameter_op(part, key, quoted)
         value = [["IFS"]] if name == "IFS" else super().expand(part, quoted)
-        if not isinstance(value, str) and (
+        if not isinstance(value, str) and not self.is_plain(value) and (
                 self.snapshot or "nounset" in self.options and name and not self.deferred):
             # A later expansion can mutate this name. Under nounset even
             # a read can abort before the next substitution runs.

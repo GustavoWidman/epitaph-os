@@ -6,7 +6,7 @@ import re
 from job_script import Keep, join
 from service_options import Settings
 from service_tests import Tests
-from service_words import is_list
+from service_words import is_list, unquoted
 from snippets import literal
 
 
@@ -43,6 +43,8 @@ class Flow(Tests):
         self.texts = {}
         self.numeric = numeric
         self.numbers, self.loose, self.assumed = set(), set(), set()
+        # Slots whose value has neither blanks nor pattern characters.
+        self.plain = set()
         self.traps = []
         self.calls = []
         self.returns = []
@@ -283,6 +285,9 @@ class Flow(Tests):
     def loop_body(self, cmd, name=None, items=None):
         before = self.variables.copy()
         start = self.path()
+        plain = name and unquoted(cmd.get("Do", []), name) and all(
+            re.fullmatch(r"[\w./:,+=@%-]+", item, re.ASCII) if isinstance(item, str) else self.is_plain(item)
+            for item in items)
 
         def compile_body():
             outer = self.loops
@@ -303,7 +308,14 @@ class Flow(Tests):
                 if name and self.tracing():
                     text = " ".join(map(self.unparsed, cmd["Loop"].get("Items", [])))
                     self.trace("text", [f"for {cmd['Loop']['Name']['Value']} in {text}"])
+                if plain:
+                    slot = self.slot()
+                    self.program.append(["set", slot, [[name]], "last"])
+                    self.plain.add(slot)
+                    self.variables[name] = [[slot]]
             body = head + self.block(cmd.get("Do", []), self.ignored)
+            if plain:
+                self.plain.remove(slot)
             self.loops = outer
             # Each iteration starts with the options of the first.
             self.resume(start, self.path(), *jumps["continue"], exact=True)
@@ -353,7 +365,7 @@ class Flow(Tests):
         for arg in args:
             if is_list(arg):
                 raise Keep("variable number of function arguments")
-            if isinstance(arg, str):
+            if isinstance(arg, str) or self.is_plain(arg):
                 self.params.append(arg)
             else:
                 slot = self.slot()
