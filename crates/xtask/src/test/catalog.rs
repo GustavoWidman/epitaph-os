@@ -921,13 +921,17 @@ impl Boot<'_> {
         }
     }
 
+    /// What its files are named after. A script with options of its own
+    /// runs beside the ordinary boot of its image.
     pub(crate) fn id(&self) -> String {
+        let alone = self.scripts.iter().find(|script| script.options.is_some());
+        let name = alone.map_or_else(|| self.name(), |script| script.name.clone());
         format!(
             "{}-{}-smp{}-{}",
             self.kernel.as_str(),
             self.target.as_str(),
             self.cpus,
-            self.name().replace("::", "-")
+            name.replace("::", "-")
         )
     }
 
@@ -1135,11 +1139,11 @@ pub(crate) fn boots<'a>(
     for &kernel in kernels {
         for &(target, accel) in targets {
             for image in Image::ALL.into_iter().filter(|image| image.runs_on(kernel)) {
-                let mut scripts: Vec<&Script> = scripts
+                let (alone, mut scripts): (Vec<&Script>, Vec<&Script>) = scripts
                     .iter()
                     .filter(|script| script.image == image)
                     .filter(|script| script.kernel.is_none_or(|only| only == kernel))
-                    .collect();
+                    .partition(|script| script.options.is_some());
                 // No script runs after the one that resets the machine.
                 scripts.sort_by_key(|script| script.resets());
                 let mut expected: Vec<String> = suites
@@ -1158,20 +1162,29 @@ pub(crate) fn boots<'a>(
                 if image.suite().is_none() && scripts.is_empty() {
                     continue;
                 }
-                boots.extend(image.cpu_counts(kernel).iter().map(|&cpus| Boot {
+                let boot = |cpus, scripts, expected, options| Boot {
                     kernel,
                     target,
                     accel,
                     cpus,
                     disk: image.disk(),
                     kind: BootKind::Image(image),
-                    scripts: scripts.clone(),
-                    expected: expected.clone(),
+                    scripts,
+                    expected,
                     only: Vec::new(),
                     without: Vec::new(),
                     shared: Vec::new(),
-                    variant: Variant::default(),
-                }));
+                    variant: Variant {
+                        options,
+                        ..Variant::default()
+                    },
+                };
+                for &cpus in image.cpu_counts(kernel) {
+                    boots.push(boot(cpus, scripts.clone(), expected.clone(), None));
+                    boots.extend(alone.iter().map(|&script| {
+                        boot(cpus, vec![script], Vec::new(), script.options.clone())
+                    }));
+                }
             }
             for (writer, checker, workload, disk, seeds) in CRASHES {
                 // A pair runs once, under Epitaph's name if it boots Epitaph.
