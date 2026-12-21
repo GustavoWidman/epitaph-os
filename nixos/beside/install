@@ -113,7 +113,9 @@ config() {
     echo "title Epitaph trial"
     echo "sort-key z-epitaph"
     echo "efi /EFI/epitaph/$loader"
-    echo "options console=$console root=PARTUUID=$uuid $mode panic=5 epitaph.trial=270 init=$runtime/sh -- $runtime/boot $system"
+    # The journal is lost with the overlay, but whoever records the serial
+    # port of the machine can read there why a trial failed.
+    echo "options console=$console root=PARTUUID=$uuid $mode panic=5 epitaph.trial=270 systemd.journald.forward_to_console=1 init=$runtime/sh -- $runtime/boot $system"
 }
 cleanup() {
     rm -f "$entry" "$entry.tmp"

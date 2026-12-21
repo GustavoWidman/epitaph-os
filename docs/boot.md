@@ -154,6 +154,8 @@ before starting the manager in it. Changes to account files, the
 machine configuration, homes, journals and the Nix database normally
 disappear at reset. This protects against ordinary activation writes.
 Privileged software can still mount or write the underlying disks.
+The journal also goes to the serial port, where a recording of it shows
+why a trial failed.
 
 Log in and confirm as root within the first three minutes.
 
