@@ -32,13 +32,15 @@ class Flow(Tests):
     Private slots snapshot arguments before a call can mutate their sources.
     """
 
-    def __init__(self, text, environment, coreutils, options, resolve, shell):
+    def __init__(self, text, environment, coreutils, options, resolve, shell, numeric=True):
         super().__init__(lambda name: environment(name, required_value="nounset" in self.options),
                          lambda name: coreutils(name, self.search_path()), Settings(options), True)
         self.text = self.script = text.encode()
         self.resolve = lambda name: resolve(name, self.search_path())
         self.shell = shell
         self.functions = {}
+        self.numeric = numeric
+        self.numbers, self.loose, self.assumed = set(), set(), set()
         self.traps = []
         self.calls = []
         self.returns = []
@@ -126,7 +128,9 @@ class Flow(Tests):
     def merge(self, before):
         for key in before.keys() | self.variables.keys():
             if before.get(key) != self.variables.get(key):
-                self.change(key)
+                if key not in before:
+                    self.loose.add(key)
+                self.forget(key)
 
     def case(self, cmd):
         if self.tracing():
@@ -157,7 +161,9 @@ class Flow(Tests):
             paths.append(self.path())
         self.resume(start, *paths)
         for key in after:
-            self.change(key)
+            if key not in before:
+                self.loose.add(key)
+            self.forget(key)
         chain = []
         for cond, body in reversed(arms):
             chain = [["when", cond, body, chain]]
@@ -210,7 +216,35 @@ class Flow(Tests):
         self.spawns = False
         with self.expanded():
             items = self.loop_items(map(self.tilde, loop.get("Items", [])))
-        self.loop_body(cmd, name, items)
+        if not self.constant_loop(cmd, name, items):
+            self.loop_body(cmd, name, items)
+
+    def constant_loop(self, cmd, name, items):
+        """Follow a loop which only assigns constants, such as one that
+        builds the search path. Only the last value of each name counts."""
+        body = cmd.get("Do", [])
+        if self.tracing() or not items or not all(isinstance(item, str) for item in items) or any(
+                stmt.get("Cmd", {}).get("Type") != "CallExpr" or stmt["Cmd"].get("Args")
+                or any(stmt.get(key) for key in ("Redirs", "Negated", "Background", "Coprocess"))
+                or any(key in arg for arg in stmt["Cmd"]["Assigns"] for key in ("Append", "Array", "Index"))
+                for stmt in body):
+            return False
+        variables, loose = self.variables.copy(), self.loose.copy()
+        counts = self.serial, self.remaining, self.space
+        ignored, self.ignored = self.ignored, True
+        with self.nested() as steps:
+            for item in items:
+                self.program.append(["set", name, item, "ok"])
+                self.change(name, item)
+                for stmt in body:
+                    self.assignments(stmt["Cmd"]["Assigns"])
+        self.ignored = ignored
+        if all(step[0] == "set" and isinstance(step[2], str) for step in steps):
+            self.program.extend({step[1]: [*step[:3], "ok"] for step in steps}.values())
+            return True
+        self.variables, self.loose = variables, loose
+        self.serial, self.remaining, self.space = counts
+        return False
 
     def loop_items(self, words):
         items = []
@@ -273,7 +307,7 @@ class Flow(Tests):
             self.variables = before.copy()
             self.loop_writes[identity] = names
         for key in self.loop_writes[identity]:
-            self.change(key)
+            self.forget(key)
         cond, body = compile_body()
         self.merge(before)
         if name:

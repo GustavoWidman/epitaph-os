@@ -63,11 +63,57 @@ class Words(Options):
         finally:
             self.simple_words, self.snapshot = saved
 
+    # Whether to rely on names which only ever hold numbers.
+    numeric = True
+
     def change(self, name, value=None):
+        """Assign to a name."""
+        known = isinstance(value, str)
+        self.record(name)
+        self.variables[name] = [[name]]
+        if not (re.fullmatch("-?[0-9]+", value, re.ASCII) if known
+                else value and len(value) == 1 and value[0][0] in self.numbers):
+            self.loose.add(name)
+        if known:
+            self.variables[name] = value
+
+    def record(self, name):
         for names in self.recording:
             names.add(name)
-        self.variables[name] = value if isinstance(value, str) else [[name]]
 
+    def forget(self, name):
+        """The name may have another value from here on."""
+        self.record(name)
+        if name not in self.variables:
+            # It can still have a value from the environment.
+            self.loose.add(name)
+        self.variables[name] = [[name]]
+
+    def evaluated(self, *texts):
+        """Arithmetic also evaluates the values of the variables it reads,
+        and a value can be an assignment to any other name. A number is
+        not. The caller has to try again without `numeric` if one of the
+        names in `assumed` turns out to hold something else."""
+        names, simple = set(), self.numeric
+        for text in texts:
+            parts = [text] if isinstance(text, str) else text
+            for index, part in enumerate(parts):
+                if isinstance(part, str):
+                    names.update(re.findall(r"\b[a-zA-Z_]\w*\b", part, re.ASCII))
+                    # A digit next to a name makes another name.
+                    simple &= not (index and re.match(r"\w", part)
+                                   or index + 1 < len(parts) and re.search(r"\w$", part))
+                elif part[0].startswith("@"):
+                    simple &= part[0] in self.numbers
+                else:
+                    names.add(part[0])
+        names -= SPECIAL
+        if simple and names <= self.variables.keys() - self.dynamic.keys() - self.loose:
+            self.assumed |= names
+        else:
+            names |= self.variables.keys()
+        for name in names:
+            self.forget(name)
 
     def slot(self, prefix="@"):
         if self.serial >= 8192:
@@ -375,12 +421,15 @@ class Words(Options):
         if part["Type"] == "ArithmExp":
             slot = self.slot()
             self.program.append(self.arithmetic_step(part, slot))
+            self.numbers.add(slot)
             return [[slot]]
         if name == "*" and self.params is None:
             raise Keep("positional parameters in a trap")
         if name in ("?", "$", "0", "*"):
             slot = self.slot()
             self.program.append(["special", slot, name, (self.params or []) if name == "*" else []])
+            if name in ("?", "$"):
+                self.numbers.add(slot)
             return [[slot]]
         if self.params is not None:
             if name == "#":

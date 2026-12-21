@@ -31,9 +31,9 @@ class Traps(Arrays):
         # In the body of a trap, the slot of the status the shell ends with.
         self.ending = None
 
-    def change(self, name, value=None):
+    def record(self, name):
         self.written.add(name)
-        super().change(name, value)
+        super().record(name)
 
     def isolated(self, *args, substitution=False):
         saved = self.trapped, self.lenient, self.ending, self.captured
