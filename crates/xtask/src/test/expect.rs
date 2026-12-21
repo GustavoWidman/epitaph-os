@@ -15,6 +15,8 @@ pub(crate) struct Script {
     pub(crate) image: Image,
     /// The one kernel it runs on, or None for every kernel of its image.
     pub(crate) kernel: Option<Kernel>,
+    /// More for the kernel's command line, in a boot of its own.
+    pub(crate) options: Option<String>,
     pub(crate) steps: Vec<Step>,
 }
 
@@ -45,6 +47,7 @@ impl Script {
 pub(crate) fn parse(stem: &str, text: &str) -> Result<Script, String> {
     let mut image = None;
     let mut kernel = None;
+    let mut options = None;
     let mut timeout = DEFAULT_TIMEOUT;
     let mut steps = Vec::new();
     for (index, line) in text.lines().enumerate() {
@@ -71,6 +74,7 @@ pub(crate) fn parse(stem: &str, text: &str) -> Result<Script, String> {
                     error(format!("unknown kernel `{argument}`; use epitaph or linux"))
                 })?)
             }
+            "options" => options = Some(argument.to_string()),
             "timeout" => {
                 let seconds = argument
                     .parse::<f64>()
@@ -110,6 +114,7 @@ pub(crate) fn parse(stem: &str, text: &str) -> Result<Script, String> {
         name: format!("console::{stem}"),
         image: image.ok_or("the script is empty")?,
         kernel,
+        options,
         steps,
     })
 }
