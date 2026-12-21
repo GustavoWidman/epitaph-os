@@ -39,6 +39,8 @@ class Flow(Tests):
         self.resolve = lambda name: resolve(name, self.search_path())
         self.shell = shell
         self.functions = {}
+        # The text around functions which are not from the script itself.
+        self.texts = {}
         self.numeric = numeric
         self.numbers, self.loose, self.assumed = set(), set(), set()
         self.traps = []
@@ -358,7 +360,7 @@ class Flow(Tests):
                 self.program.append(["set", slot, arg, "last"])
                 self.params.append([[slot]])
         self.calls.append(name)
-        text, self.text = self.text, self.script
+        text, self.text = self.text, self.texts.get(id(self.functions[name]), self.script)
         self.scopes.append(set())
         before = self.variables.copy()
         loops, self.loops = self.loops, []

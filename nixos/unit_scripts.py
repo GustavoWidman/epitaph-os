@@ -85,6 +85,16 @@ class Closure:
     def contains(self, path):
         return ".." not in path.parts and any(p in self.roots for p in (path, *path.parents))
 
+    def read(self, path):
+        """The text of a file which the script sources."""
+        try:
+            path = Path(path)
+            if not self.contains(path) or not self.contains(path.resolve()) or not path.is_file():
+                raise Keep("source of a file outside the closure")
+            return path.read_text(newline="")
+        except (OSError, ValueError):
+            raise Keep("unreadable sourced file")
+
     def executable(self, path):
         try:
             target = path.resolve()
@@ -210,7 +220,7 @@ def convert(text, shell, closure, settings, key, flags, *, runtime=False):
                 required.setdefault(name, None)
             return [[name]]
 
-        bindings, result = compile_program(text, shell, runtime_value, coreutils, resolve)
+        bindings, result = compile_program(text, shell, runtime_value, coreutils, resolve, closure.read)
     else:
         bindings, result = evaluator.variables, steps(evaluator.program)
     return (bindings, result, required) if required else (bindings, result)
