@@ -126,6 +126,11 @@ pub(crate) mod tap {
             .is_ok()
     }
 
+    /// Does what the transmit interrupt does.
+    pub(crate) fn interrupt() {
+        super::serve();
+    }
+
     /// Whether nothing waits that may be sent.
     pub(crate) fn is_empty() -> bool {
         super::QUEUE.is_empty()
@@ -278,7 +283,11 @@ pub(super) fn serve() {
         return;
     }
     let (next, is_awaited) = {
-        let _port = PORT.lock();
+        // A CPU that hangs with the port is not to take this one along. The
+        // timer sends the rest should it let go.
+        let Some(_port) = PORT.lock_patiently() else {
+            return serial().stop_sending();
+        };
         #[cfg(feature = "ktest")]
         if tap::loses_interrupt() {
             return serial().stop_sending();
@@ -301,7 +310,10 @@ fn send_in_thread() {
     loop {
         WORK.wait_until(|| (SENDER.load(Ordering::Acquire) == THREAD).then_some(()));
         let is_awaited = {
-            let _port = PORT.lock();
+            let Some(_port) = PORT.lock_patiently() else {
+                sched::sleep(LOOK);
+                continue;
+            };
             // Someone may have sent it all since.
             if SENDER.load(Ordering::Relaxed) == THREAD {
                 SERVED.fetch_add(1, Ordering::Relaxed);

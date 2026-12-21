@@ -204,7 +204,8 @@ fn interrupted_holder() -> TestResult {
     })
 }
 
-/// A report does without the port if another CPU holds it for good.
+/// An interrupt and a report do without the port if another CPU holds it for
+/// good.
 fn hung_holder() -> TestResult {
     static HOLDS: AtomicBool = AtomicBool::new(false);
     static DONE: AtomicBool = AtomicBool::new(false);
@@ -228,6 +229,7 @@ fn hung_holder() -> TestResult {
         while !HOLDS.load(Ordering::Acquire) {
             sched::yield_now();
         }
+        tap::interrupt();
         console::with_output(|out| writeln!(out, "{MARK}report"));
         let lines = lines_since(start);
         DONE.store(true, Ordering::Release);
