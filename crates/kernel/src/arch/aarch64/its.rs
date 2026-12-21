@@ -55,6 +55,14 @@ const GITS_CTLR_ENABLED: u32 = 1;
 const GITS_TYPER_PTA: u64 = 1 << 19;
 const BASER_TYPE_DEVICES: u64 = 1;
 const BASER_TYPE_COLLECTIONS: u64 = 4;
+/// The page size of a table, which reads back as the one the ITS uses.
+const BASER_PAGE_SIZE: u64 = 0b11 << 8;
+const BASER_PAGE_16K: u64 = 0b01 << 8;
+const BASER_PAGE_64K: u64 = 0b10 << 8;
+const BASER_LARGEST_PAGE: u64 = 64 << 10;
+/// The bytes of the command queue. An ITS may read address bits 12 to 15 as
+/// zero, so the queue is a block of 64 KiB.
+const QUEUE_SIZE: usize = 64 << 10;
 
 const VALID: u64 = 1 << 63;
 /// Normal memory, inner write-back read- and write-allocate, inner
@@ -65,8 +73,6 @@ const REDIST_CACHEABLE: u64 = (0b111 << 7) | (0b01 << 10);
 const ITS_CACHEABLE: u64 = (0b111 << 59) | (0b01 << 10);
 
 const PAGE: usize = 4096;
-/// The command queue: one page of 32-byte commands.
-const COMMANDS: usize = PAGE / 32;
 /// Events each device may have: its translation table's size.
 const EVENTS_PER_DEVICE: u32 = 64;
 /// The device table covers device IDs below this, bus 0 to 31.
@@ -86,7 +92,7 @@ struct Its {
     phys: u64,
     physical_targets: bool,
     itt_entry_size: usize,
-    /// The command queue page, through the direct map.
+    /// The command queue, through the direct map.
     queue: IrqSpinLock<usize>,
     state: IrqSpinLock<State>,
 }
@@ -167,21 +173,36 @@ pub(super) fn init_its(its_bases: &[u64]) {
             BASER_TYPE_COLLECTIONS => MAX_CPUS as u64,
             _ => continue,
         };
-        let pages = (entries * entry_size).div_ceil(PAGE as u64).max(1);
-        let order = pages.next_power_of_two().trailing_zeros() as usize;
+        // An ITS may support only one page size, and reads the address as it
+        // aligns to that. The largest size suits all of them.
+        let bytes = (entries * entry_size).next_multiple_of(BASER_LARGEST_PAGE);
+        let order = (bytes / PAGE as u64).next_power_of_two().trailing_zeros() as usize;
         let Some(table) = frame::alloc_zeroed_frames(order) else {
             return;
         };
-        let pages = 1u64 << order;
+        let value = VALID | ITS_CACHEABLE | table.as_u64() | BASER_PAGE_64K;
+        write64(register, value);
+        let page_size = read64(register) & BASER_PAGE_SIZE;
+        let page = match page_size {
+            0 => 4 << 10,
+            BASER_PAGE_16K => 16 << 10,
+            _ => BASER_LARGEST_PAGE,
+        };
+        let pages = ((PAGE as u64) << order) / page;
         write64(
             register,
-            VALID | ITS_CACHEABLE | table.as_u64() | (pages - 1),
+            (value & !BASER_PAGE_SIZE) | page_size | (pages - 1),
         );
     }
-    let Some(queue) = frame::alloc_zeroed_frames(0) else {
+    // The buddy allocator aligns a block to its size.
+    let pages = QUEUE_SIZE / PAGE;
+    let Some(queue) = frame::alloc_zeroed_frames(pages.trailing_zeros() as usize) else {
         return;
     };
-    write64(mmio + GITS_CBASER, VALID | ITS_CACHEABLE | queue.as_u64());
+    write64(
+        mmio + GITS_CBASER,
+        VALID | ITS_CACHEABLE | queue.as_u64() | (pages - 1) as u64,
+    );
     write64(mmio + GITS_CWRITER, 0);
     write32(
         mmio + GITS_CTLR,
@@ -296,16 +317,16 @@ impl Its {
     /// Queues one command and waits until the ITS has read it.
     fn command(&self, words: [u64; 4]) {
         let queue = self.queue.lock();
-        let offset = read64(self.mmio + GITS_CWRITER) as usize & (PAGE - 1);
+        let offset = read64(self.mmio + GITS_CWRITER) as usize % QUEUE_SIZE;
         let slot = *queue + offset;
         for (index, word) in words.into_iter().enumerate() {
-            // SAFETY: the slot is one 32-byte command inside the queue page.
+            // SAFETY: the slot is one 32-byte command inside the queue.
             unsafe { ((slot + index * 8) as *mut u64).write_volatile(word) };
         }
         fence(Ordering::SeqCst);
-        let next = (offset + 32) % (COMMANDS * 32);
+        let next = (offset + 32) % QUEUE_SIZE;
         write64(self.mmio + GITS_CWRITER, next as u64);
-        while read64(self.mmio + GITS_CREADR) as usize & (PAGE - 1) != next {
+        while read64(self.mmio + GITS_CREADR) as usize % QUEUE_SIZE != next {
             core::hint::spin_loop();
         }
     }
