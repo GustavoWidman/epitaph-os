@@ -82,7 +82,7 @@ These existing tests exercise concurrency and races across kernel subsystems:
 | Futexes | `user::futex_stress`, `user::wakeups` |
 | Swap | `swap::stress`, `swap::claim`, `swap::racing_off`, `swap::model` |
 | Signals and tracing | `user::clone_signals`, `user::signal_handover`, `user::signal_awaited`, `user::signal_unblock`, `user::ptrace_storm`, `user::ptrace_races` |
-| Fork, exec, memory and scheduler | `user::fork_threads`, `user::exec_threads`, `user::fault_threads`, `user::munmap_race`, `user::epoll_threads`, `cgroup::races`, `cgroup::memory_races`, `sched::moves_between_groups` |
+| Fork, exec, memory and scheduler | `user::fork_threads`, `user::exec_threads`, `user::fault_threads`, `user::munmap_race`, `user::epoll_threads`, `user::cgroup_removed`, `cgroup::races`, `cgroup::memory_races`, `sched::moves_between_groups` |
 | Network | `user::local_streams_watched`, `user::native_streams`, `user::native_threads`, `user::tcp_bulk`, `user::connections`, `net::hostfwd_host`, `store::filter` |
 | Filesystem | `disk::name_races`, `disk::remount`, `disk::direct_holes`, `disk::write_tree`, `disk::block_sizes`, `user::overlay_threads`, `user::mounts`, `user::name_changes` |
 

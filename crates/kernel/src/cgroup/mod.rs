@@ -70,12 +70,13 @@ pub fn with_tree<R>(f: impl FnOnce(&mut Tree) -> R) -> R {
     result
 }
 
-/// What `/proc/<pid>/cgroup` shows of `process` to the caller.
-pub fn path_of(process: &Process) -> Vec<u8> {
+/// What `/proc/<pid>/cgroup` shows of `process` to the caller. `ESRCH` once
+/// it is reaped and its group is gone.
+pub fn path_of(process: &Process) -> Result<Vec<u8>, Errno> {
     let from = CgroupNs::current().root();
     match process.membership().group() {
-        group if group == from => b"/".to_vec(),
-        _ => with_tree(|tree| tree.path(process.membership().group(), from)),
+        group if group == from => Ok(b"/".to_vec()),
+        _ => with_tree(|tree| tree.path(process.membership().group(), from)).ok_or(Errno::ESRCH),
     }
 }
 
@@ -139,8 +140,10 @@ fn read(id: Id, file: File) -> Result<String, Errno> {
         }
         .into());
     }
-    let text = with_tree(|tree| tree.read(id, file))?;
-    Ok(text.unwrap_or_else(|| match file {
+    if let Some(text) = with_tree(|tree| tree.read(id, file))? {
+        return Ok(text);
+    }
+    match file {
         File::CpuStat => cpu_stat(id),
         File::MemoryCurrent
         | File::MemoryPeak
@@ -148,15 +151,15 @@ fn read(id: Id, file: File) -> Result<String, Errno> {
         | File::MemorySwapCurrent
         | File::MemorySwapEvents
         | File::MemorySwapPeak => memory_use(id, file),
-        _ => members(id, file == File::Threads),
-    }))
+        _ => Ok(members(id, file == File::Threads)),
+    }
 }
 
 /// `cpu.stat`: what the group and those below it used, or for the root
 /// every task there is, and what its limit did.
-fn cpu_stat(id: Id) -> String {
+fn cpu_stat(id: Id) -> Result<String, Errno> {
     let (used, throttling) = with_tree(|tree| {
-        let group = tree.handle(id);
+        let group = tree.find(id).ok_or(Errno::ENODEV)?;
         let used = if id == ROOT {
             let mut sum = Split::default();
             for times in percpu::all().map(sched::cpu_times) {
@@ -171,8 +174,8 @@ fn cpu_stat(id: Id) -> String {
             group.cpu().show(sum)
         };
         let limits = tree.controllers(id).contains(Controllers::CPU);
-        (used, limits.then(|| group.cpu().throttling()))
-    });
+        Ok((used, limits.then(|| group.cpu().throttling())))
+    })?;
     let mut text = format!(
         "usage_usec {}\nuser_usec {}\nsystem_usec {}\nnice_usec 0\n",
         used.total() / 1000,
@@ -188,13 +191,13 @@ fn cpu_stat(id: Id) -> String {
             throttling.throttled_time / 1000
         );
     }
-    text
+    Ok(text)
 }
 
 /// What `file` says of the memory of group `id`.
-fn memory_use(id: Id, file: File) -> String {
-    let account = with_tree(|tree| tree.handle(id).memory());
-    match (account, file) {
+fn memory_use(id: Id, file: File) -> Result<String, Errno> {
+    let dir = with_tree(|tree| tree.find(id)).ok_or(Errno::ENODEV)?;
+    Ok(match (dir.memory(), file) {
         (Some(account), File::MemoryCurrent) => bytes_line(memory::used(&account)),
         (Some(account), File::MemoryPeak) => bytes_line(account.peak()),
         (Some(account), File::MemorySwapCurrent) => bytes_line(account.swap()),
@@ -204,7 +207,7 @@ fn memory_use(id: Id, file: File) -> String {
         (None, File::MemoryStat) => Tally::default().text(),
         (None, File::MemorySwapEvents) => "high 0\nmax 0\nfail 0\n".into(),
         (None, _) => bytes_line(0),
-    }
+    })
 }
 
 /// `memory.swap.events`: how often a page of the group could not go to

@@ -534,7 +534,7 @@ pub(super) fn read(pid: Pid, file: File, view: &PidNs, opener: &Cred) -> Result<
         }
         File::Cgroup => {
             let mut text = b"0::".to_vec();
-            text.extend(cgroup::path_of(&*process(pid)?));
+            text.extend(cgroup::path_of(&*process(pid)?)?);
             text.push(b'\n');
             Ok(text)
         }
