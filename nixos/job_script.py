@@ -398,7 +398,7 @@ class Evaluator:
             if not assignment and kind not in ("SglQuoted", "DblQuoted"):
                 if not isinstance(value, str):
                     raise Keep("unquoted runtime expansion")
-                if "noglob" not in self.options and re.search(r"[*?\[]", value):
+                if re.search(r"[*?\[]", value) and "noglob" not in self.options:
                     raise Keep("glob")
                 if kind != "Lit":
                     for piece in re.findall(r"[ \t\n]+|[^ \t\n]+", value):

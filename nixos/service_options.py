@@ -12,6 +12,23 @@ SET_NAMES = ("errexit", "nounset", "xtrace", "noglob", "errtrace", "pipefail")
 SHOPT_NAMES = ("dotglob", "nullglob", "inherit_errexit")
 
 
+class Settings(set):
+    """The enabled options. Some may depend on the path to a command."""
+
+    def __init__(self, names=(), unknown=()):
+        super().__init__(names)
+        self.unknown = frozenset(unknown)
+
+    def __contains__(self, name):
+        if name in self.unknown:
+            raise Keep("shell option depends on the path")
+        return super().__contains__(name)
+
+    def switch(self, name, on):
+        self.unknown -= {name}
+        (self.add if on else self.discard)(name)
+
+
 class Options(Evaluator):
     """The options at each point are known at build time.
 
@@ -29,16 +46,19 @@ class Options(Evaluator):
         return "errexit" in self.options and not self.ignored
 
     def path(self):
-        return None if self.dead else frozenset(self.options)
+        return None if self.dead else (frozenset(self.options), self.options.unknown)
 
-    def resume(self, *paths):
-        """Continue where these paths meet."""
+    def resume(self, *paths, exact=False):
+        """Continue where these paths meet. A command which reads an option
+        that differs between them keeps the wrapper."""
         live = {path for path in paths if path is not None}
-        if len(live) > 1:
+        if exact and len(live) > 1:
             raise Keep("shell option depends on the path")
         self.dead = not live
         if live:
-            self.options = set(live.pop())
+            shared = frozenset.intersection(*(names for names, _ in live))
+            unknown = frozenset.union(*(names | unknown for names, unknown in live)) - shared
+            self.options = Settings(shared, unknown.union(*(unknown for _, unknown in live)))
 
     def set_options(self, args):
         """Apply the arguments of set, or keep a script that lists options
@@ -59,7 +79,7 @@ class Options(Evaluator):
         for name, on in changes:
             if name == "errexit" and on and self.ambiguous:
                 raise Keep("errexit in a substitution inside a condition")
-            (self.options.add if on else self.options.discard)(name)
+            self.options.switch(name, on)
             if name == "nounset":
                 self.program.append(["nounset"] if on else ["nounset", False])
         self.program.append(["status", 0])
@@ -74,10 +94,10 @@ class Options(Evaluator):
             raise Keep("builtin or keyword shopt")
         if flags in ("s", "u"):
             for name in args:
-                (self.options.add if flags == "s" else self.options.discard)(name)
+                self.options.switch(name, flags == "s")
             self.program.append(["status", 0])
         elif sorted(flags) in (["q"], ["p", "q"]):
-            self.emit(["status", int(not self.options.issuperset(args))])
+            self.emit(["status", int(not all([name in self.options for name in args]))])
         else:
             raise Keep("builtin or keyword shopt")
 
