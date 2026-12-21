@@ -1,0 +1,6 @@
+[Unit]
+Description=Needs more memory than it may have once its siblings run as well
+
+[Service]
+ExecStart=/bin/sh -c ': < /run/siblings; exec dd if=/dev/zero of=/dev/null bs=64M count=1'
+MemoryMax=16M

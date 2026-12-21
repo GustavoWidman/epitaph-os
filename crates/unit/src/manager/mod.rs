@@ -493,7 +493,8 @@ pub enum Event {
     Empty {
         unit: UnitId,
     },
-    /// Whether there was any process to signal.
+    /// Whether there was any process to signal, or one whose
+    /// [`Event::Exited`] is still to come.
     Signalled {
         unit: UnitId,
         any: bool,

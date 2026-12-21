@@ -7,6 +7,19 @@ property hungry.service Result oom-kill
 property hungry.service ExecMainStatus 9
 journalctl -u hungry -o cat | grep -q "ran out of memory" || fail "the log does not say why"
 
+# With many ending at once, the manager learns that the memory ran out, that
+# the group is empty and how the process ended in any order.
+siblings=$(for n in $(seq 40); do echo hungry@$n.service; done)
+mkfifo /run/siblings
+systemctl start $siblings
+exec 3> /run/siblings
+for service in $siblings; do
+    until_ is $service failed
+    property $service Result oom-kill
+    property $service ExecMainStatus 9
+done
+exec 3>&-
+
 # hungry_worker <policy> <what becomes of the service>: the worker of a
 # service runs out of memory, and the main process does not.
 hungry_worker() {

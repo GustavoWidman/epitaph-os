@@ -105,7 +105,10 @@ impl Init {
                 let any = self.signal(unit, &name, &whom, &signals);
                 return Some(match request {
                     Some(request) => Event::KillResult { request, any },
-                    None => Event::Signalled { unit, any },
+                    None => Event::Signalled {
+                        unit,
+                        any: any || self.exit_is_due(unit, &whom),
+                    },
                 });
             }
             Action::Check {
@@ -365,6 +368,19 @@ impl Init {
                 any
             }
         }
+    }
+
+    /// Whether the manager is still to hear that one of the processes ended.
+    /// It has to wait for that, or it would be done without the exit status.
+    fn exit_is_due(&self, unit: UnitId, whom: &Whom) -> bool {
+        self.events.iter().any(|event| match event {
+            Event::Exited { unit: of, pid, .. } if *of == unit => match whom {
+                Whom::Process(wanted) => pid == wanted,
+                Whom::Others(spared) => !spared.contains(pid),
+                Whom::All => true,
+            },
+            _ => false,
+        })
     }
 
     fn release(&mut self, name: &Name, directories: &[(DirectoryKind, String)]) {
