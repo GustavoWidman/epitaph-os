@@ -1,6 +1,6 @@
 """Partially evaluate a makeJobScript wrapper to runs and file tests."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import re
 
@@ -18,6 +18,7 @@ class Run:
     replace: bool = False
     ignore_failure: bool = False
     assigned: frozenset[str] = frozenset()
+    redirects: list = field(default_factory=list)
 
 
 @dataclass
@@ -79,6 +80,7 @@ INHERITED = set("""
 FIELDS = {
     "File": "Name Stmts Last",
     "Stmt": "Comments Cmd Position Semicolon Negated Background Coprocess Redirs",
+    "Redirect": "OpPos ClosePos Op N Word Hdoc",
     "CallExpr": "Assigns Args",
     "Assign": "Append Naked Name Index Value Array",
     "ArrayExpr": "Lparen Rparen Elems Last",
@@ -100,6 +102,8 @@ FIELDS = {
 # the parent tells us which node to expect, including in nested clauses.
 CHILD_TYPES = {
     "File": {"Stmts": "Stmt"},
+    "Stmt": {"Redirs": "Redirect"},
+    "Redirect": {"N": "Lit", "Word": "Word", "Hdoc": "Word"},
     "CallExpr": {"Assigns": "Assign", "Args": "Word"},
     "Assign": {"Name": "Lit", "Value": "Word", "Array": "ArrayExpr"},
     "DeclClause": {"Variant": "Lit", "Args": "Assign"},
@@ -131,8 +135,8 @@ def validate(node, expected=None):
                 validate(item, child)
 
 
-def simple(stmt):
-    if stmt.get("Redirs"):
+def simple(stmt, allow_redirects=False):
+    if stmt.get("Redirs") and not (allow_redirects and stmt.get("Cmd", {}).get("Type") == "CallExpr"):
         raise Keep("redirection")
     if stmt.get("Background") or stmt.get("Coprocess"):
         raise Keep("pipeline or control operator")
@@ -419,18 +423,88 @@ class Evaluator:
             cmd = cmd.get("Else", {})
         self.sequence(cmd.get("Then", []))
 
+    def document(self, redirect):
+        # shfmt already removes unquoted backslash-newline pairs. Strip
+        # tabs on logical lines before substituting any variable values.
+        quoted = any(p["Type"] != "Lit" or "\\" in p.get("Value", "")
+                     for p in redirect["Word"]["Parts"])
+        if "ClosePos" not in redirect:
+            raise Keep("unterminated here-document")
+        for part in redirect["Word"]["Parts"]:
+            if part.get("Dollar") and (part["Type"] != "SglQuoted" or "\\" in part.get("Value", "")):
+                raise Keep("special here-document delimiter")
+        pieces = []
+        start = True
+        for part in redirect.get("Hdoc", {}).get("Parts", []):
+            if part["Type"] == "Lit":
+                value = part.get("Value", "")
+                if not quoted:
+                    # shfmt leaves continuations after a pair of literal
+                    # backslashes intact. Consume escaped pairs together.
+                    value = re.sub(r'\\([$`\\\n])',
+                                   lambda m: "" if m[1] == "\n" else m[1], value)
+                if redirect["Op"] == "<<-":
+                    if start:
+                        value = value.lstrip("\t")
+                    value = re.sub(r"\n\t+", "\n", value)
+                if value:
+                    start = value.endswith("\n")
+            elif not quoted and part["Type"] == "ParamExp":
+                value = self.expand(part, True)
+                start = False
+            else:
+                raise Keep("here-document expansion")
+            pieces.append(value)
+        return "".join(pieces)
+
+    def redirects(self, stmt):
+        def descriptor(value):
+            if not re.fullmatch("[0-9]{1,9}", value):
+                raise Keep("unsupported descriptor")
+            return int(value)
+
+        result = []
+        for redirect in stmt.get("Redirs", []):
+            op = redirect["Op"]
+            fd = descriptor(redirect.get("N", {}).get("Value", "0" if op.startswith("<") else "1"))
+            if op in ("<<", "<<-", "<<<"):
+                if op == "<<<":
+                    data = "".join(self.word(redirect["Word"], assignment=True)) + "\n"
+                else:
+                    data = self.document(redirect)
+                result.append(["here", fd, data])
+                continue
+            words = self.word(redirect["Word"])
+            if len(words) != 1:
+                raise Keep("ambiguous redirect")
+            target = words[0]
+            if op == ">&":
+                result.append([op, fd, descriptor(target)])
+            elif op in ("<", ">", ">>", "&>"):
+                if target.startswith(("/dev/tcp/", "/dev/udp/", "/dev/fd/", "/proc/")):
+                    raise Keep("special redirection path")
+                if op == "&>":
+                    result.extend([[">", 1, target], [">&", 2, 1]])
+                else:
+                    result.append([op, fd, target])
+            else:
+                raise Keep("unsupported redirection")
+        return result
+
     def statement(self, stmt):
         line = stmt["Pos"]["Line"]
-        cmd = simple(stmt)
+        cmd = simple(stmt, self.runtime)
         if cmd.get("Type") == "IfClause":
             self.conditional(cmd)
             return
         ignore = cmd.get("Type") == "BinaryCmd"
         if ignore:
             if (cmd["Op"] != "||" or literals(cmd["Y"]) not in (["true"], [":"])
-                    or simple(cmd["X"]).get("Type") != "CallExpr"):
+                    or simple(cmd["X"], self.runtime).get("Type") != "CallExpr"):
                 raise Keep("pipeline or control operator")
-            cmd = simple(cmd["X"])
+            stmt = cmd["X"]
+            cmd = simple(stmt, self.runtime)
+        redirects = self.redirects(stmt)
         if cmd.get("Type") == "DeclClause" and cmd["Variant"]["Value"] == "declare":
             args = cmd.get("Args", [])
             if len(args) == 2 and literal(args[0].get("Value", {})) == "-a" and "Array" in args[1]:
@@ -441,15 +515,32 @@ class Evaluator:
                 raise Keep("subshell or function")
             raise Keep("shell construct " + cmd.get("Type", "redirection"))
         if cmd.get("Assigns"):
-            if cmd.get("Args") or ignore:
+            if cmd.get("Args") or ignore or redirects:
                 raise Keep("assignment")
             for arg in cmd["Assigns"]:
                 self.assign(arg)
             return
         words = self.arguments(cmd)
-        if not words or words[0] in ("true", ":"):
+        if not words:
+            if redirects:
+                raise Keep("redirection without a command")
             return
-        if words in (["set", "-f"], ["set", "-o", "noglob"]) and not ignore:
+        if words[0] in ("true", ":"):
+            if redirects:
+                self.program.append(Run([":", ""], line, ignore_failure=ignore, redirects=redirects))
+            return
+        if self.runtime and words[0] == "echo":
+            newline = True
+            index = 1
+            while index < len(words) and re.fullmatch("-[neE]+", words[index]):
+                if "e" in words[index]:
+                    raise Keep("echo with escape processing")
+                newline &= "n" not in words[index]
+                index += 1
+            output = " ".join(words[index:]) + ("\n" if newline else "")
+            self.program.append(Run(["echo", output], line, ignore_failure=ignore, redirects=redirects))
+            return
+        if words in (["set", "-f"], ["set", "-o", "noglob"]) and not ignore and not redirects:
             if self.depth:
                 raise Keep("conditional shell option")
             self.options.add("noglob")
@@ -464,7 +555,7 @@ class Evaluator:
         if any(ord(c) < 32 and c != "\t" for word in words for c in word):
             raise Keep("control character")
         assigned = frozenset(self.variables.keys() | self.empty_arrays)
-        self.program.append(Run(words, line, replace, ignore, assigned))
+        self.program.append(Run(words, line, replace, ignore, assigned, redirects))
 
     def sequence(self, stmts):
         for stmt in stmts:

@@ -44,7 +44,42 @@ def run_commands(lines, env):
     return log, 0
 
 
-def run_program(data, env):
+def redirected(args, env):
+    """Apply the encoded operations in an isolated descriptor table."""
+    program = r"""
+import json, os, sys
+command, *args = json.loads(sys.argv[1])
+try:
+    for how, fd, target in args.pop():
+        if how == ">&":
+            if target != fd:
+                os.dup2(target, fd)
+            continue
+        if how == "here":
+            source, writer = os.pipe()
+            os.write(writer, target.encode())
+            os.close(writer)
+        else:
+            output = os.O_WRONLY | os.O_CREAT
+            flags = {"<": os.O_RDONLY, ">": output | os.O_TRUNC, ">>": output | os.O_APPEND}
+            source = os.open(target, flags[how], 0o666)
+        if source == fd:
+            os.set_inheritable(fd, True)
+        else:
+            os.dup2(source, fd)
+            os.close(source)
+    if command == "echo":
+        os.write(1, args[0].encode())
+    elif command != ":":
+        os.execv(command, args[0])
+except OSError:
+    sys.exit(1)
+"""
+    return subprocess.run([sys.executable, "-c", program, json.dumps(args)],
+                          env=env, capture_output=True)
+
+
+def run_program(data, env, errors=None):
     version, _, _, bindings, steps = json.loads(data)
     assert version == 1
     env = {key: bindings.get(key, value) for key, value in env.items()}
@@ -71,14 +106,19 @@ def run_program(data, env):
                 if status is not None:
                     return status
             else:
-                path, argv = args
+                path, *rest = args
                 if op == "exec":
                     env.pop("_", None)
                     env["SHLVL"] = "0"
                 else:
                     env["_"] = path
                     env["SHLVL"] = "1"
-                result = subprocess.run(argv, executable=path, env=env, capture_output=True)
+                if path in (":", "echo") or len(rest) == 2:
+                    result = redirected(args, env)
+                else:
+                    result = subprocess.run(rest[0], executable=path, env=env, capture_output=True)
+                if errors is not None:
+                    errors.extend(result.stderr)
                 log.extend(result.stdout)
                 code = result.returncode
                 if op == "exec":
@@ -326,12 +366,76 @@ true; :; exec tool end;'''
         self.assertEqual(rewrite(unit, SHELL, closure, "/true", programs=programs),
                          (unit, [("start", "executable needs the shell")]))
         self.tool.write_bytes(b"#!/bin/sh\n")
-        for setting in ("SystemCallFilter=~fork", "AmbientCapabilities=CAP_DAC_OVERRIDE",
+        filtered = unit + "SystemCallFilter=~fork\n"
+        actual, kept = rewrite(filtered, SHELL, closure, "/true", programs=programs)
+        self.assertEqual(kept, [])
+        self.assertEqual(actual, text + "SystemCallFilter=~fork\n")
+        self.assertEqual(json.loads(path.read_text()), [
+            1, actual, 4, {}, [["if", "-e", "/run/file", [], [["run", str(self.tool), ["tool"]]]]]])
+        for setting in ("AmbientCapabilities=CAP_DAC_OVERRIDE",
                         "PAMName=login", "EnvironmentFile=/run/env"):
             original = unit + setting + "\n"
             actual, kept = rewrite(original, SHELL, closure, "/true", programs=programs)
             self.assertEqual(actual, original)
             self.assertTrue(kept)
+
+    def test_redirects(self):
+        closure = Closure([self.bin])
+        self.tool.write_text(f"""#!{shutil.which('bash')}
+case "$1" in
+    both) echo out; echo err >&2 ;;
+    fd) {shutil.which('cat')} <&3 >&4 ;;
+    *) {shutil.which('cat')} ;;
+esac
+""")
+        env = {"PATH": str(self.bin), "file": str(self.store / "a file")}
+        settings = {"Environment": [f'PATH={self.bin} "file={env["file"]}"']}
+        for body in [
+            'echo text > "$file"; tool < "$file"',
+            'echo one > "$file"; echo two >> "$file"; tool < "$file"',
+            'tool both 2>"$file"; tool both 2>>"$file"; tool < "$file"',
+            'tool both &>"$file"; tool < "$file"',
+            'tool both 2>&1 >"$file"; tool < "$file"',
+            'tool both >"$file" 2>&1; tool < "$file"',
+            'echo abc >"$file"; tool fd 3<"$file" 4>&1',
+            'echo abc >"$file"; tool fd 4>>"$file" 3<<<word; tool <"$file"',
+            'echo abc >"$file"; : >"$file"; tool <"$file"',
+            'echo abc >"$file"; true >"$file"; tool <"$file"',
+            'tool both <"$file"; echo bad', 'echo bad >"$file/missing"',
+            'exec tool both <"$file"', 'echo bad >"$file/missing" || :; echo ok',
+            'echo bad 1</dev/null', 'echo bad 1</dev/null || true; echo ok',
+            'echo self 7>&7', 'echo bad 7>&8', 'echo hello >&2', 'tool both 2>&1', 'tool both 4>&2 2>&1 1>&4',
+            'echo; echo -n a b; echo -E -nn c; echo -nx; echo -- -n',
+            r"echo 'a\nb' '' x", 'echo hello; echo "two words" >"$file"; tool <"$file"',
+            'x="a  b"; tool <<<$x', 'tool <<<""', 'tool <<EOF\nEOF',
+            'x=word; tool <<EOF\n"$x" ${x} \\$x \\` \\\\ \\" \\q\njoined\\\nline\nEOF',
+            'x=word; tool <<-EOF\n\t\t$x\n \t$x\n\tfoo\\\n\tbar\n\tEOF',
+            'tool <<-\'EOF\'\n\t$x\\\n\tline\n\tEOF',
+            "tool <<-EOF\nabc" + "\\" * 3 + "\n\tbar\nEOF",
+            *[f"tool <<{delimiter}\n$x \\\\ \" ' \\` \\$x\\\nline\nEOF"
+              for delimiter in ("'EOF'", '"EOF"', r"\EOF", "E'O'F", "$'EOF'", 'E"O"F', r"E\OF")],
+        ]:
+            with self.subTest(body=body):
+                script = PLAIN + body + "\n"
+                path = Path(env["file"])
+                path.unlink(missing_ok=True)
+                bash = subprocess.run([shutil.which("bash")], input=script.encode(), env=env,
+                                      capture_output=True)
+                content = path.read_bytes() if path.exists() else None
+                path.unlink(missing_ok=True)
+                program = convert(script, SHELL, closure, settings, "ExecStartPre", "", runtime=True)
+                errors = bytearray()
+                self.assertEqual(run_program(encode("", 1, program), env, errors),
+                                 (bash.stdout, bash.returncode), bash.stderr.decode())
+                if ">&2" in body or "both" in body and bash.returncode == 0:
+                    self.assertEqual(errors, bash.stderr)
+                self.assertEqual(path.read_bytes() if path.exists() else None, content)
+
+        for body in ["tool <<EOF", "exec >out", "if test -e /; then tool; fi >out", "tool >$unknown",
+                     "tool <<EOF\n$unknown\nEOF", "tool <<<$(bad)", "echo -e hi",
+                     "tool >&-", "tool <&3", "tool >/dev/tcp/example/1", "printf hi >out"]:
+            with self.subTest(body=body), self.assertRaises(Keep):
+                convert(PLAIN + body + "\n", SHELL, closure, settings, "ExecStartPre", "", runtime=True)
 
     def test_long_running_start(self):
         closure = Closure([self.bin])

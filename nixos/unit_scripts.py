@@ -146,9 +146,8 @@ def convert(text, shell, closure, settings, key, flags, *, runtime=False):
     if not runtime:
         return lower(evaluator.program, closure, settings, key, flags)
     # PAM and environment files can add shell controls. Some capabilities
-    # are dropped only by exec, and a syscall filter may distinguish Bash's
-    # libc from the one linked into the manager.
-    for directive in ("PAMName", "EnvironmentFile", "SystemCallFilter", "CapabilityBoundingSet",
+    # are dropped only by exec. PID 1 checks syscall filters at spawn.
+    for directive in ("PAMName", "EnvironmentFile", "CapabilityBoundingSet",
                       "AmbientCapabilities", "SecureBits", "RootDirectory", "RootImage"):
         if settings.get(directive):
             raise Keep(f"{directive}= requires the wrapper")
@@ -164,9 +163,15 @@ def convert(text, shell, closure, settings, key, flags, *, runtime=False):
                     yes, no = no, yes
                 result.append(["if", step.test.op, step.test.path, yes, no])
             else:
-                path = closure.resolve(step.argv[0], settings)
                 op = "exec" if step.replace else "ignore" if step.ignore_failure else "run"
-                result.append([op, path, step.argv])
+                if step.argv[0] in (":", "echo"):
+                    result.append([op, *step.argv, step.redirects])
+                else:
+                    path = closure.resolve(step.argv[0], settings)
+                    command = [op, path, step.argv]
+                    if step.redirects:
+                        command.append(step.redirects)
+                    result.append(command)
         return result
 
     result = steps(evaluator.program)
@@ -293,7 +298,8 @@ def rewrite(text, shell, closure, noop, blocked=None, programs=None):
                     raise
                 program = convert(script, shell, closure, settings, key, flags, runtime=True)
                 bindings, steps = program
-                if not bindings and not any(step[0] == "if" for step in steps):
+                if not bindings and not any(
+                        step[0] == "if" or len(step) == 4 for step in steps):
                     raise direct
                 path = programs / f"{index}.json"
                 pending[index] = path, program
