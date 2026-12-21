@@ -124,9 +124,6 @@ let
       ++ lib.optional hostResolv pkgs.openresolv)}"
     ${text}
   '';
-  localCommands = pkgs.writeText "local-cmds" ''
-    ${config.boot.postBootCommands}
-  '';
   stageChecks = [
       {
         assertion = !config.system.etc.overlay.enable && !config.systemd.sysusers.enable
@@ -180,11 +177,7 @@ let
       message = "Compiled activation snippet '${edge.name}' depends on '${edge.key}' "
         + "(declared in ${edge.file}), which compiled activation can't run before it. "
         + "Drop the dependency or provide its result before activation.";
-    }) conflicts ++ map (name: {
-      assertion = anchors ? ${name} || builtins.elem name cfg.afterBoot
-        || lib.any (edge: edge.key == name) conflicts;
-      message = "Unsupported activation snippet '${name}'. To run it after boot, add it to boot.epitaph.compiled.afterBoot.";
-    }) (lib.attrNames additional) ++ map (identity: {
+    }) conflicts ++ map (identity: {
       assertion = builtins.elem identity.path (map toString (config.age.identityPaths or [ ]));
       message = "boot.epitaph.compiled.agenix.createIdentities: ${identity.path} is not in age.identityPaths. "
         + "Add it there so that agenix decrypts with it.";
@@ -269,9 +262,8 @@ let
         resolvconf -m 1000 -a host </etc/resolv.conf
       fi
     '';
-    postBoot = if !postBoot then null else bootScript "post-boot-commands" ''
-      exec ${shell} ${localCommands}
-    '';
+    postBoot = if !postBoot then null else bootScript "post-boot-commands"
+      config.boot.postBootCommands;
     firewall = if cfg.iptables then "iptables" else "nftables";
     inherit (home) homes;
     inherit usersSpec legacyBinsh;
@@ -330,27 +322,34 @@ let
       "${pkgs.systemd}/bin/systemd-tmpfiles ${flags}${lib.optionalString filtered (" " + files)}"
     ];
   };
+  spec = pkgs.writeText "activation.json" (builtins.toJSON inputs);
+  # The programs may only name files which the scripts can use, too.
+  closure = pkgs.closureInfo { rootPaths = [ spec ]; };
   manifest = pkgs.runCommandLocal "epitaph-activation" {
     outputs = [ "out" "report" "scripts" ];
     nativeBuildInputs = with pkgs.buildPackages; [ python3 coreutils shfmt ];
     # Allow evaluation-only inspection without realising the target closure.
     passthru.activationInputs = inputs;
-    spec = pkgs.writeText "activation.json" (builtins.toJSON inputs);
+    inherit spec;
   } ''
     mkdir nixos
     cp ${./sysctl.py} nixos/sysctl.py
     cp ${./tmpfiles.py} nixos/tmpfiles.py
-    cp ${./snippets.py} nixos/snippets.py
     cp ${../tests/nixos/test_snippets.py} test_snippets.py
     cp ${./accounts.py} nixos/accounts.py
     cp ${../tests/nixos/test_accounts.py} test_accounts.py
-    cp ${./activation.py} nixos/activation.py
     cp ${../tests/nixos/test_tmpfiles.py} test_tmpfiles.py
     cp ${./agenix.py} nixos/agenix.py
     cp ${../tests/nixos/test_sysctl.py} test_sysctl.py
     cp ${../tests/nixos/test_agenix.py} test_agenix.py
-    PYTHONPATH=nixos python3 -m unittest test_accounts test_tmpfiles test_sysctl test_agenix test_snippets
-    python3 nixos/activation.py "$spec" "$out" "$report" "$scripts"
+    cp ${../tests/nixos/test_activation.py} test_activation.py
+    cp ${./activation.py} nixos/activation.py
+    ${lib.concatMapStrings (name: ''
+      cp ${./. + "/${name}.py"} nixos/${name}.py
+    '') (import ./script-modules.nix ++ [ "activation_script" ])}
+    PYTHONPATH=nixos python3 -m unittest test_accounts test_tmpfiles test_sysctl test_agenix test_snippets test_activation
+    python3 nixos/activation.py "$spec" "$out" "$report" "$scripts" \
+      ${closure}/store-paths ${pkgs.coreutils}/bin
   '';
 in
 {
@@ -423,7 +422,7 @@ in
         test -f "$script" || continue
         dest="$out/$(basename "$script")"
         substitute "$script" "$dest" --replace-quiet '@out@' "$out"
-        chmod +x "$dest"
+        case "$dest" in *.json) ;; *) chmod +x "$dest" ;; esac
       done
     '' + lib.optionalString cfg.stage2 ''
       substitute ${config.system.build.bootStage2} "$out/epitaph-stage-2" \
