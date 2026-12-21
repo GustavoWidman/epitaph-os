@@ -359,7 +359,8 @@ if spec["wrappers"]:
 
 root = Path(spec["etc"]).parent
 plan["tmpfiles"] = attempt("tmpfiles", lambda: compile_rules(
-    root, Path(spec["vendorTmpfiles"]), spec["runtimeTmpfiles"], spec["architecture"], uids, gids, late))
+    root, Path(spec["vendorTmpfiles"]), spec["runtimeTmpfiles"], spec["architecture"], uids, gids, late,
+    strict=strict))
 if plan["tmpfiles"] and spec["runtimeTmpfiles"] and not strict:
     names = " ".join(spec["runtimeTmpfiles"])
     volatile.append(dict(op="text", path="/run/epitaph-tmpfiles.env",

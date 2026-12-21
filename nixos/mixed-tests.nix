@@ -30,7 +30,11 @@ in {
     owner = "reader";
     group = "readers";
   };
-  systemd.tmpfiles.rules = [ "d /run/reader 0700 reader readers -" ];
+  systemd.tmpfiles.rules = [
+    "d /run/reader 0700 reader readers -"
+    # No such group: the line is reported and left out.
+    "d /run/strangers 0700 reader strangers -"
+  ];
   system.activationScripts = {
     users.text = lib.mkIf bashAccounts (lib.mkAfter "touch /run/bash-users");
     beforeSecrets = ''

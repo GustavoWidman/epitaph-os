@@ -75,7 +75,17 @@ def identity(name, ids):
 def owner(name, ids):
     if name == "-":
         return None
-    return dict(name=identity(name.removeprefix(":"), ids), if_new=name.startswith(":"))
+    account = name.removeprefix(":")
+    # A name that the build does not know may be that of an account made on
+    # the machine. PID 1 leaves the line out if it finds none.
+    known = account.isdigit() or account in ids
+    return dict(name=identity(account, ids) if known else account, if_new=name.startswith(":"))
+
+
+def undeclared(rule, uids, gids):
+    owners = (("user", uids), ("group", gids))
+    return [f"{kind} {rule[kind]['name']!r}" for kind, ids in owners
+            if kind in rule and not rule[kind]["name"].isdigit() and rule[kind]["name"] not in ids]
 
 
 def acl(rule, uids, gids):
@@ -156,7 +166,7 @@ def check_mount(path, late_mounts, *, glob=False):
             raise ValueError(f"target {path} would be hidden by later mount {mount}")
 
 
-def compile_rules(root, vendor, runtime, architecture, uids, gids, late_mounts):
+def compile_rules(root, vendor, runtime, architecture, uids, gids, late_mounts, *, strict=False):
     files = {}
     # Nixpkgs adds PREFIX/lib after /usr/lib. It normally moves the
     # defaults into example/ and selects them through /etc/tmpfiles.d.
@@ -176,7 +186,7 @@ def compile_rules(root, vendor, runtime, architecture, uids, gids, late_mounts):
     fixed.update({"%": "%", "a": architecture, "C": "/var/cache", "D": "/usr/share",
                   "E": "/etc", "g": "root", "u": "root", "G": "0", "U": "0", "h": "/root",
                   "L": "/var/log", "S": "/var/lib", "t": "/run", "T": "/tmp", "V": "/var/tmp"})
-    makers, rest = {}, []
+    makers, rest, doubtful = {}, [], set()
     for name, file in sorted(files.items()):
         if name in runtime or file.resolve() == Path("/dev/null"):
             continue
@@ -190,11 +200,22 @@ def compile_rules(root, vendor, runtime, architecture, uids, gids, late_mounts):
                 kind = rule["kind"]
                 maker = kind in ("File", "Directory", "EmptiedDirectory", "Pipe", "Link", "Copy") or "Device" in kind
                 check_mount(rule["path"], late_mounts, glob=not maker)
+                unknown = undeclared(rule, uids, gids)
+                if unknown and strict:
+                    raise ValueError(f"unknown {' and '.join(unknown)}")
+                # The early pass over /dev makes the node without the owner.
+                if unknown and Path(rule["path"]).is_relative_to("/dev"):
+                    raise ValueError(f"unknown {' and '.join(unknown)} for a device")
+                # A line that is left out does not take the path from another.
+                if maker and rule["path"] in makers and (unknown or rule["path"] in doubtful):
+                    raise ValueError(f"{rule['path']} depends on which accounts exist")
             except ValueError as error:
                 raise ValueError(f"{name}:{number}: {error}. To defer this file, add "
                                  f"{name} to boot.epitaph.compiled.runtimeTmpfiles") from error
             if maker:
                 makers.setdefault(rule["path"], rule)
+                if unknown:
+                    doubtful.add(rule["path"])
             else:
                 rest.append(rule)
     # Match the command's first maker wins and parent-before-child order.

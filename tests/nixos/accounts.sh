@@ -5,6 +5,13 @@ report=/run/current-system/epitaph-activation-report
 for step in users etc agenixNewGeneration agenixInstall agenixChown wrappers tmpfiles 'Home Manager reader'; do
     grep -E "^${step}[[:space:]]+native" "$report"
 done
+for pass in '' -dev -dev-early; do
+    systemctl is-active "systemd-tmpfiles-setup$pass.service"
+    test "$(systemctl show -P ExecMainPID "systemd-tmpfiles-setup$pass.service")" = 0
+done
+test ! -e /run/strangers
+journalctl --sync
+journalctl -b --no-pager -o cat | grep 'tmpfiles: /run/strangers: there is no group strangers'
 systemctl is-active home-manager-reader.service
 test "$(systemctl show -P ExecMainPID home-manager-reader.service)" = 0
 test "$(cat /home/reader/note)" = native

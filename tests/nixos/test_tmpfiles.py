@@ -18,8 +18,8 @@ class Tmpfiles(unittest.TestCase):
             directory.mkdir(parents=True)
         (self.root / "etc/os-release").write_text('ID=nixos\nVERSION_ID="27.05"\n')
 
-    def compile(self, runtime=(), mounts=()):
-        return compile_rules(self.root, self.vendor, runtime, "arm64", {"alice": 70}, {"staff": 80}, mounts)
+    def compile(self, runtime=(), mounts=(), **options):
+        return compile_rules(self.root, self.vendor, runtime, "arm64", {"alice": 70}, {"staff": 80}, mounts, **options)
 
     def test_later_mount(self):
         for line in ("d /srv", "f /srv/data", "z /srv/*", "r /srv/id-?", "Z /srv/[ab]/*", "d %S/private"):
@@ -63,9 +63,28 @@ X /tmp/private-%b
         self.assertEqual(adjust["kind"], "Adjust")
 
     def test_reject_or_defer_whole_file(self):
-        for line in ("k /x", "f~ /x", "d /x 0755 missing", "d /%P", "d /../etc", "b /x"):
+        for line in ("k /x", "f~ /x", "d /x 0755 65535", "a /x - - - - u:missing:r", "d /%P", "d /../etc", "b /x"):
             with self.subTest(line=line):
                 (self.vendor / "bad.conf").write_text("d /ok\n" + line)
                 with self.assertRaisesRegex(ValueError, "bad.conf:2:"):
                     self.compile()
                 self.assertEqual(self.compile(["bad.conf"]), {"items": [], "residual": True})
+
+    def test_unknown_account(self):
+        config = self.vendor / "data.conf"
+        config.write_text("d /a 0700 alice missing\nd /b 0700 :other staff\nz /c - other\n")
+        a, b, c = self.compile()["items"]
+        self.assertEqual((a["user"]["name"], a["group"]["name"]), ("70", "missing"))
+        self.assertEqual((b["user"], b["group"]["name"]), ({"if_new": True, "name": "other"}, "80"))
+        self.assertEqual(c["user"]["name"], "other")
+        with self.assertRaisesRegex(ValueError, "data.conf:1: unknown group 'missing'"):
+            self.compile(strict=True)
+        # Whether the line counts decides who makes the path.
+        for lines in ("d /a - missing\nd /a", "d /a\nd /a - missing", "c /dev/a - missing - - 1:3"):
+            with self.subTest(lines=lines):
+                config.write_text(lines)
+                with self.assertRaisesRegex(ValueError, "data.conf:"):
+                    self.compile()
+        # Lines that make nothing do not compete for a path.
+        config.write_text("z /a - missing\nd /a\nz /a 0700")
+        self.assertEqual(len(self.compile()["items"]), 3)
