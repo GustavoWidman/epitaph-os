@@ -1,7 +1,7 @@
 # A first-boot check must leave the second start with nothing to do.
 set -eu
 suite=$(cat /etc/test-suite)
-for unit in program-once program-env program-access-root program-access-visitor \
+for unit in linger-users program-control program-once program-env program-access-root program-access-visitor \
             program-handled program-interrupted program-input program-document \
             program-echo program-filtered program-fallback \
             program-open-failure program-write-failure; do
@@ -12,6 +12,35 @@ for unit in program-once program-env program-access-root program-access-visitor 
         report=/run/current-system/epitaph-unit-scripts
         test -f "$report"
         if grep "^$unit " "$report"; then exit 1; fi
+    fi
+done
+
+# A single match needs no sorting, even under the default NixOS locale.
+touch /var/lib/systemd/linger/.stale
+: > /run/linger-order
+systemctl start linger-users.service
+test ! -e /var/lib/systemd/linger/.stale
+test "$(cat /run/linger-order)" = .stale
+grep -Fx en_US.UTF-8 /run/linger-locale
+if [ "$suite" = nixos ]; then
+    test "$(cat /run/linger-parent)" = "$(readlink /proc/1/exe)"
+fi
+
+# Compare the lookup order with Bash running in the same service locale.
+for name in .stale Zed alpha visitor; do touch "/var/lib/systemd/linger/$name"; done
+systemctl start program-order.service
+: > /run/linger-order
+systemctl start linger-users.service
+test "$(cat /run/linger-expected)" = "$(cat /run/linger-order)"
+for name in .stale Zed alpha visitor; do test ! -e "/var/lib/systemd/linger/$name"; done
+systemctl start program-control.service
+grep -Fx captured /run/program-control
+test "$(stat -c %a /run/program-control)" = 600
+for parent in /run/linger-parent /run/program-control-parent; do
+    if [ "$suite" = nixos ]; then
+        test "$(cat "$parent")" = "$(readlink /proc/1/exe)"
+    else
+        grep -E '/(ba)?sh$' "$parent"
     fi
 done
 
