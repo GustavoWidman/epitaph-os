@@ -116,6 +116,8 @@ systemd.services.example.unitConfig.X-Epitaph-DefaultBarriers = "systemd";
 
 dhcpcd waits before its first DHCP request and router solicitation, for a random time of up to two seconds, so that machines that start together do not all ask at once. `network-online.target` and every service behind it wait too. `nixos/network.nix` puts `nodelay` first in `networking.dhcpcd.extraConfig`, which makes dhcpcd ask at once, as systemd-networkd does. NixOS writes an `interface` block for each interface with a static IPv6 address before these lines, so on such a machine `nodelay` holds for the last of those interfaces only.
 
+NixOS keeps dhcpcd off an interface that has a static address, unless that interface sets `useDHCP = true;`. With `networking.useDHCP` still on, as in a generated hardware configuration, and no other interface, dhcpcd gets no lease and holds `network-online.target` back for 30 seconds. `nixos/network.nix` sets `networking.dhcpcd.wait` to `"background"` when an interface has a static IPv4 address, `networking.defaultGateway` and `networking.nameservers` are set and no interface asks for DHCP. The target then waits for the address and the gateway alone. Set `networking.dhcpcd.wait = "any";` if a service needs the lease of another interface.
+
 Before dhcpcd uses a new address, it asks the network with ARP for several seconds whether another machine has it. An address that `networking.interfaces` sets as well is in use from the start. On a network whose DHCP server checks the addresses it gives out, `networking.dhcpcd.extraConfig = "noarp";` leaves the question out. That also turns off dhcpcd's fallback to a link-local address.
 
 To get dhcpcd's defaults back, set `networking.dhcpcd.extraConfig = lib.mkForce "";`.
