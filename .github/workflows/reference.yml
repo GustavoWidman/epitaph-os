@@ -51,12 +51,26 @@ jobs:
               --skip boot::swap --skip boot::store --skip boot::disk
               --skip boot::nixos --skip boot::nixos-mixed
               --skip boot::nixos-mixed-bash --skip boot::nixos-fallback
-              --skip boot::nixos-beside
             artifact: -other
+          # Two NixOS systems on one runner take more time than their tests have.
           - root: disk
             suffix: " (nixos)"
-            filters: nixos nixos-mixed nixos-mixed-bash nixos-fallback nixos-beside
+            filters: >-
+              nixos --skip boot::nixos-mixed --skip boot::nixos-mixed-bash
+              --skip boot::nixos-fallback
             artifact: -nixos
+          - root: disk
+            suffix: " (nixos-mixed)"
+            filters: >-
+              nixos nixos-mixed --skip boot::nixos --skip boot::nixos-mixed-bash
+              --skip boot::nixos-fallback
+            artifact: -nixos-mixed
+          - root: disk
+            suffix: " (other nixos)"
+            filters: >-
+              nixos nixos-mixed-bash nixos-fallback
+              --skip boot::nixos --skip boot::nixos-mixed --jobs 1
+            artifact: -other-nixos
           - root: disk
             suffix: " (store and disk)"
             filters: store disk
