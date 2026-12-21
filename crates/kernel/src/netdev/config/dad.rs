@@ -136,7 +136,9 @@ impl Draft {
                     attempt: failed.attempt + 1,
                     ..failed
                 };
-                let _ = self.add_address(replacement);
+                if self.config.address(index, replacement.addr).is_none() {
+                    self.assign_address(&link, replacement, inet::now());
+                }
             }
         }
         Ok(())
