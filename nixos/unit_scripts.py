@@ -149,7 +149,7 @@ def convert(text, shell, closure, settings, key, flags, *, runtime=False):
     # are dropped only by exec, and a syscall filter may distinguish Bash's
     # libc from the one linked into the manager.
     for directive in ("PAMName", "EnvironmentFile", "SystemCallFilter", "CapabilityBoundingSet",
-                      "SecureBits", "RootDirectory", "RootImage"):
+                      "AmbientCapabilities", "SecureBits", "RootDirectory", "RootImage"):
         if settings.get(directive):
             raise Keep(f"{directive}= requires the wrapper")
     if evaluator.empty_arrays.difference(setting_words(settings, "UnsetEnvironment")):
@@ -169,7 +169,27 @@ def convert(text, shell, closure, settings, key, flags, *, runtime=False):
                 result.append([op, path, step.argv])
         return result
 
-    return evaluator.variables, steps(evaluator.program)
+    result = steps(evaluator.program)
+    if key == "ExecStart" and settings.get("Type") != ["oneshot"] and may_wait(result):
+        raise Keep("non-oneshot start may wait for a command without exec")
+    return evaluator.variables, result
+
+
+def may_wait(steps):
+    # Track the paths that reach each step. Exec leaves no path to the
+    # next step, and an empty arm preserves the preceding command.
+    def endings(sequence, incoming):
+        for op, *args in sequence:
+            if not incoming or op == "exec":
+                return set()
+            if op == "if":
+                yes, no = args[2:]
+                incoming = endings(yes, incoming) | endings(no, incoming)
+            else:
+                incoming = {"run"}
+        return incoming
+
+    return "run" in endings(steps, {"empty"})
 
 
 def lower(program, closure, settings, key, flags):

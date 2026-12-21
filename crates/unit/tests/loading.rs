@@ -966,3 +966,32 @@ fn a_service_program_belongs_to_one_unchanged_wrapper() {
     tree.unit("app.service.d/local.conf", "[Service]\nEnvironment=x=other");
     assert!(!attached());
 }
+
+#[test]
+fn a_long_running_service_must_replace_the_interpreter() {
+    let path = "/nix/store/units/program.json";
+    let wrapper = "/nix/store/pkg-unit-script-app-start/bin/app-start";
+    let run = r#"["run","/nix/store/tool",["tool"]]"#;
+    let exec = r#"["exec","/nix/store/tool",["tool"]]"#;
+    for kind in ["oneshot", "simple", "exec", "notify"] {
+        // The service type need not be known when the program is read.
+        let text =
+            format!("[Service]\nExecStart={wrapper}\nX-Epitaph-Program={path}\nType={kind}\n");
+        let tree = Tree::units(&[("app.service", &text)]);
+        let fragment = unit::json::Value::String(text).encode();
+        for (steps, safe) in [
+            (format!(r#"[["if","-e","x",[{exec}],[]]]"#), true),
+            (format!(r#"[["if","-e","x",[{run}],[]],{exec}]"#), true),
+            (format!(r#"[{run},["if","-e","x",[{exec}],[]]]"#), false),
+            (format!(r#"[["if","-e","x",[{exec}],[{run}]]]"#), false),
+        ] {
+            tree.file(path, &format!("[1,{fragment},2,{{}},{steps}]"));
+            let unit = tree.loader().load(&Name::new("app.service"));
+            assert_eq!(
+                service(&unit).start[0].script.is_some(),
+                kind == "oneshot" || safe,
+                "{kind} {steps}"
+            );
+        }
+    }
+}

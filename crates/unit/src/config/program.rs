@@ -131,6 +131,24 @@ impl Program {
         })
     }
 
+    /// A long-lived main process must not keep a fork of the manager
+    /// waiting for its last command. An empty path needs no process.
+    pub(super) fn may_wait(&self) -> bool {
+        // None for paths replaced by exec, Some(false) for paths that ran
+        // nothing and Some(true) if any surviving path ran a command.
+        fn endings(steps: &[Step], mut ran: bool) -> Option<bool> {
+            for step in steps {
+                ran = match step {
+                    Step::Run(Mode::Exec, ..) => return None,
+                    Step::Run(..) => true,
+                    Step::If(_, _, yes, no) => endings(yes, ran).max(endings(no, ran))?,
+                };
+            }
+            Some(ran)
+        }
+        endings(&self.steps, false) == Some(true)
+    }
+
     /// Bash retains the export attribute on assignment to an imported name.
     pub fn assign(&self, environment: &mut Environment) {
         for (name, value) in &self.bindings {
