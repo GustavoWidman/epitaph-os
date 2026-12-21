@@ -1,7 +1,7 @@
 //! Calls made between the simulated exec of the wrapper and exit or
 //! the real exec. Keep these in sync with init's musl-linked child.
 
-use super::{Command, Mode, Program, Redirect, Step, Test};
+use super::{Command, Item, Mode, Program, Redirect, Step, Test, Word};
 use abi::{Personality, Sysno};
 
 impl Program {
@@ -36,43 +36,63 @@ fn steps(list: &[Step], arch: Personality, all: &impl Fn(&[Sysno]) -> bool) -> b
     use Sysno::*;
     let x86 = arch == Personality::LinuxX86_64;
     let open_file = if x86 { open } else { openat };
+    let duplicate = if x86 { dup2 } else { dup3 };
+    let in_child = || {
+        all(&[
+            rt_sigaction,
+            rt_sigprocmask,
+            rt_sigreturn,
+            if x86 { fork } else { clone },
+            set_tid_address,
+            wait4,
+            getpid,
+            kill,
+        ])
+    };
+    let capture = || in_child() && all(&[pipe2, fstat, lseek, read, duplicate]);
+    let nested = |body: &[Step]| steps(body, arch, all);
     list.iter().all(|step| match step {
-        Step::If(test, _, yes, no) => {
-            let metadata = match test {
-                Test::Read | Test::Write | Test::Execute => all(&[faccessat2]),
-                Test::Link if x86 => all(&[lstat]),
-                _ if x86 => all(&[stat]),
-                _ => all(&[newfstatat]),
-            };
-            metadata && steps(yes, arch, all) && steps(no, arch, all)
+        Step::When(cond, yes, no) => nested(cond) && nested(yes) && nested(no),
+        Step::List(_, left, right) => nested(left) && nested(right),
+        Step::Check(body) | Step::Group(body) | Step::Not(body) => nested(body),
+        // File::read_to_end probes the pipe size and current position
+        // before reading, even though lseek returns ESPIPE.
+        Step::Capture(_, body) => capture() && nested(body),
+        Step::Sub(body) => in_child() && nested(body),
+        Step::For(_, items, body) => {
+            let glob = items.iter().any(|item| matches!(item, Item::Glob { .. }));
+            nested(body) && (!glob || (all(&[open_file, getdents64, execve]) && capture()))
         }
+        Step::Cd(_) => all(&[chdir]),
+        Step::Umask(_) => all(&[umask]),
+        Step::Set(..) | Step::Array(_) | Step::Exit(_) | Step::Compare(..) | Step::Status(_) => {
+            true
+        }
+        Step::File(test, _) => match test {
+            Test::Read | Test::Write | Test::Execute => all(&[faccessat2]),
+            Test::Link if x86 => all(&[lstat]),
+            _ if x86 => all(&[stat]),
+            _ => all(&[newfstatat]),
+        },
         Step::Run(mode, command, redirects) => {
             // The status pipe and signal handler surround fork/wait.
             // musl's _Fork uses clone on arm64 and resets the TID address.
-            let launch = *mode == Mode::Exec
-                || (matches!(command, Command::Echo(_)) && redirects.is_empty())
-                || all(&[
-                    pipe2,
-                    read,
-                    rt_sigaction,
-                    rt_sigprocmask,
-                    rt_sigreturn,
-                    if x86 { fork } else { clone },
-                    set_tid_address,
-                    wait4,
-                    getpid,
-                    kill,
-                ]);
+            let echo = matches!(command, Command::Echo(_) | Command::EchoArgs(_));
+            let launch = matches!(mode, Mode::Exec | Mode::TryExec)
+                || (echo && redirects.is_empty())
+                || (in_child() && all(&[pipe2, read]));
             launch
                 && (!matches!(command, Command::External(..)) || all(&[execve]))
                 && redirects.iter().all(|r| {
-                    let duplicate = if x86 { dup2 } else { dup3 };
                     if !all(&[duplicate]) {
                         return false;
                     }
                     match r {
                         Redirect::Dup(..) => true,
-                        Redirect::Here(_, data) if !data.is_empty() => {
+                        Redirect::Here(_, Word::Literal(text)) if text.is_empty() => {
+                            all(&[open_file])
+                        }
+                        Redirect::Here(..) => {
                             // A pipe with reduced capacity may require a
                             // temporary file even for a short document.
                             all(&[
@@ -151,6 +171,23 @@ mod tests {
             assert!(permits(file, "pipe2"));
             assert!(!permits(here, "pipe2"));
             assert!(!permits(run, stat));
+            let flow = r#"[["when",[["status",0]],[],[["sub",[["cd","here"],["umask",63]]]]],
+                ["for","i",[{"glob":"*","dot":true,"null":true,"shell":"/nix/store/bash"}],[["capture","@1",[["status",0]]]]]]"#;
+            for call in [
+                "getdents64",
+                "execve",
+                "fstat",
+                "lseek",
+                "chdir",
+                "umask",
+                "pipe2",
+                dup,
+                open,
+                "wait4",
+                "read",
+            ] {
+                assert!(!permits(flow, call), "{arch:?} {call}");
+            }
         }
     }
 }

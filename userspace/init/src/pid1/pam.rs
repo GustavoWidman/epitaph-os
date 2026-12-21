@@ -134,7 +134,7 @@ fn start_inner(
         inner_cgroup_fd.unwrap_or(-1).to_string(),
         close_csv,
     ];
-    let error = sys::execve(HELPER, &arguments, &[]);
+    let error = sys::execve(HELPER, &arguments, &[""; 0]);
     Err(Failure {
         status: PAM,
         problem: format!("run PAM helper {HELPER}: {error}"),
