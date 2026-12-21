@@ -93,8 +93,10 @@ pub fn run() -> ! {
     };
     // Rust startup ignores SIGPIPE. Restore the unit's requested default.
     if args.next().as_deref() == Some("default") {
-        // SAFETY: SIG_DFL is a disposition, not a function pointer.
-        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+        if let Err(failure) = service_script::default_sigpipe() {
+            eprintln!("{wrapper}: {}", failure.problem);
+            sys::exit(failure.status);
+        }
     }
     match service_script::run_named(&program, std::env::vars_os(), &wrapper) {
         Ok(status) => sys::exit(status),
