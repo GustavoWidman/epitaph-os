@@ -467,12 +467,15 @@ impl Image {
                 ("test-beside.sh", include_str!("../../../../tests/nixos/beside.sh").into()),
                 ("test-run", "beside /bin/sh /etc/test-beside.sh\n".into()),
             ],
-            Self::NixosMixed => vec![(
-                "test-run",
-                "native_accounts /bin/sh /etc/test-mixed-activation\n\
-                 legacy_binsh /bin/sh /etc/test-legacy-binsh\n\
-                 iptables /bin/sh /etc/test-iptables\n".into(),
-            )],
+            Self::NixosMixed => vec![
+                ("test-program-invalid.json", "[1,".into()),
+                (
+                    "test-run",
+                    "native_accounts /bin/sh /etc/test-mixed-activation\n\
+                     legacy_binsh /bin/sh /etc/test-legacy-binsh\n\
+                     iptables /bin/sh /etc/test-iptables\n".into(),
+                ),
+            ],
             Self::NixosMixedBash => vec![("test-run", "mixed_activation /bin/sh /etc/test-mixed-activation\n".into())],
             // Inject the conflict only into this disposable copy, after
             // the build has checked the ordinary rules. The second create

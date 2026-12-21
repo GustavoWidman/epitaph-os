@@ -11,6 +11,20 @@ for pass in '' -dev -dev-early; do
 done
 test ! -e /run/strangers
 journalctl --sync
+# checkSecret goes on after a failed command, and the manager reports it.
+for step in beforeSecrets prepareKey checkSecret damagedProgram lastMarker; do
+    grep -E "^${step}[[:space:]]+program" "$report"
+done
+grep -E '^needsBash[[:space:]]+Bash .*No program: ' "$report"
+test "$(cat /run/needs-bash)" = 'bash 5'
+journalctl -b --no-pager -o cat | grep 'activation group checkSecret: exit status: 1'
+test "$(cat /run/last)" = /usr/lib/epitaph/init
+# A damaged program leaves its work to the script.
+grep -E '^/nix/store/.*/bash$' /run/damaged
+journalctl -b --no-pager -o cat | grep 'not as a program' > /run/replaced
+test "$(wc -l < /run/replaced)" = 1
+grep 'activation group damagedProgram runs in Bash' /run/replaced
+journalctl -b --no-pager -o cat | grep -F "activation in Bash: needsBash, boot.postBootCommands. See /"
 journalctl -b --no-pager -o cat | grep 'tmpfiles: /run/strangers: there is no group strangers'
 systemctl is-active home-manager-reader.service
 test "$(systemctl show -P ExecMainPID home-manager-reader.service)" = 0
