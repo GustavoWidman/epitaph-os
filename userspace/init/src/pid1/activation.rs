@@ -8,14 +8,16 @@ use activation::Firewall;
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::symlink;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
-use unit::config::{service::Type, Body};
+use unit::config::{program as script, service::Type, Body};
 use unit::manager::Role;
 use unit::mount;
 use unit::name::Name;
+use unit::value::Exit;
+use unit::words::Environment;
 
 const STORE: &str = "/nix/store";
 
@@ -353,13 +355,7 @@ fn apply(
     let mut run = |step: &activation::Step, problems: &mut Vec<String>| -> io::Result<()> {
         let name = step.name.as_str();
         if let Some(script) = &step.script {
-            // Keep the console descriptors. A snippet may read from them
-            // or leave a child running with them open.
-            match Command::new(system.join(script))
-                .env("HOME", "/root")
-                .current_dir("/")
-                .status()
-            {
+            match run_script(&system.join(script), system, step, problems) {
                 Ok(status) if status.success() => {}
                 Ok(status) => problems.push(format!("activation group {name}: {status}")),
                 Err(e) => problems.push(format!("cannot run activation group {name}: {e}")),
@@ -413,6 +409,7 @@ fn apply(
             &activation::Step {
                 name: String::new(),
                 script: None,
+                program: None,
             },
             problems,
         )?;
@@ -422,6 +419,86 @@ fn apply(
         bind()?;
     }
     Ok(())
+}
+
+/// Keep the console descriptors. A snippet may read from them or leave a
+/// child running with them open.
+fn run_script(
+    script: &Path,
+    system: &Path,
+    step: &activation::Step,
+    problems: &mut Vec<String>,
+) -> io::Result<ExitStatus> {
+    let program = step.program.as_ref().map(|file| {
+        Program::load(&system.join(file), script)
+            .ok_or_else(|| io::Error::other("damaged or not for this environment"))?
+            .start(script)
+    });
+    if let Some(Err(error)) = &program {
+        // Only a program that did not start may leave its work to the script.
+        let name = &step.name;
+        problems.push(format!(
+            "activation group {name} runs in Bash, not as a program: {error}"
+        ));
+    }
+    if let Some(Ok(pid)) = program {
+        return Ok(ExitStatus::from_raw(
+            match service_script::sys::wait_child(pid)? {
+                Exit::Status(code) => code << 8,
+                Exit::Signal { signal, core } => signal | i32::from(core) << 7,
+            },
+        ));
+    }
+    Command::new(script)
+        .env("HOME", "/root")
+        .current_dir("/")
+        .status()
+}
+
+/// A program that can run here in place of its script.
+struct Program {
+    program: script::Program,
+    environment: Environment,
+}
+
+impl Program {
+    fn load(file: &Path, script: &Path) -> Option<Self> {
+        let data = fs::read_to_string(file).ok()?;
+        // The program names the script it was made from.
+        let program = script::Program::decode(&data, script.to_str()?, 1)?;
+        let mut environment = std::env::vars_os()
+            .map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+            .collect::<Option<Environment>>()?;
+        environment.insert("HOME".into(), "/root".into());
+        if environment
+            .get("PWD")
+            .is_some_and(|directory| directory == "/")
+        {
+            // The script starts there and sets it to the same.
+            environment.remove("PWD");
+        }
+        (service_script::ordinary_environment(&environment) && program.accepts(&environment))
+            .then_some(Self {
+                program,
+                environment,
+            })
+    }
+
+    /// Run it in a child, like the script.
+    fn start(self, script: &Path) -> io::Result<libc::pid_t> {
+        // SAFETY: this process has one thread, so the child may do anything.
+        let pid = sys::check(unsafe { libc::fork() })?;
+        if pid == 0 {
+            if let Err(error) = std::env::set_current_dir("/") {
+                let _ = writeln!(io::stderr(), "enter /: {error}");
+                sys::exit(1);
+            }
+            sys::reset_signals(false);
+            let name = script.to_string_lossy();
+            super::child::interpret(&self.program, self.environment, &name, &name)
+        }
+        Ok(pid)
+    }
 }
 
 /// Like agenix, keep a filesystem of the same type already in place.

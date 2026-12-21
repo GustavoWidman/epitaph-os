@@ -577,21 +577,43 @@ fn finish(
         image.execute(&program, &environment, c.ignore_sigpipe);
     }
     if let Some((script, fds)) = script {
-        // SAFETY: this single-threaded child now exits without unwinding.
-        // The Type=exec acknowledgement and manager error pipe close here
-        // too. Later failures go to the service's stderr.
-        let result = unsafe { fds.close() }
-            .step(EXEC, || "close manager descriptors".into())
-            .and_then(|()| script::run_named(script, environment, &program).map_err(Into::into));
-        match result {
-            Ok(status) => sys::exit(status),
-            Err(failure) => {
-                let _ = writeln!(io::stderr(), "{}: {}", c.unit, failure.problem);
-                sys::exit(failure.status);
-            }
-        }
+        run_program(script, fds, environment, &program, &c.unit);
     }
     Err(execute(&program, &arguments, &environment))
+}
+
+/// Run a program in a child that keeps only its standard descriptors, and
+/// end the child.
+pub(super) fn interpret(
+    program: &Program,
+    environment: Environment,
+    name: &str,
+    label: impl std::fmt::Display,
+) -> ! {
+    let fds = descriptors::Cleanup::Above(3);
+    run_program(program, fds, environment, name, label)
+}
+
+fn run_program(
+    program: &Program,
+    fds: descriptors::Cleanup,
+    environment: Environment,
+    name: &str,
+    label: impl std::fmt::Display,
+) -> ! {
+    // SAFETY: this single-threaded child now exits without unwinding.
+    // The Type=exec acknowledgement and manager error pipe close here
+    // too. Later failures go to the service's stderr.
+    let result = unsafe { fds.close() }
+        .step(EXEC, || "close manager descriptors".into())
+        .and_then(|()| script::run_named(program, environment, name).map_err(Into::into));
+    match result {
+        Ok(status) => sys::exit(status),
+        Err(failure) => {
+            let _ = writeln!(io::stderr(), "{label}: {}", failure.problem);
+            sys::exit(failure.status);
+        }
+    }
 }
 
 /// The namespaces a process goes into that are there already.
