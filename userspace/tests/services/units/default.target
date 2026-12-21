@@ -2,5 +2,5 @@
 Description=The services that boot, and then the tests
 Requires=basic.target
 After=basic.target
-Wants=bye-first.service bye-second.service tests.service
+Wants=bye-first.service bye-second.service console-level.service tests.service
 Conflicts=shutdown.target

@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use super::build::{image_path, initramfs_path, kernel_path};
 use super::catalog::{
-    Boot, BootKind, Image, Kernel, SCREEN_PANIC, SHUTDOWN_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS,
-    SWAP_FAILED_WRITES, SWAP_FAULTY_MIB,
+    Boot, BootKind, Image, Kernel, CONSOLE_TEST, SCREEN_PANIC, SHUTDOWN_TEST, SWAP_DISK_MIB,
+    SWAP_FAILED_READS, SWAP_FAILED_WRITES, SWAP_FAULTY_MIB,
 };
 use super::expect::{Script, Step};
 use super::hang;
@@ -458,6 +458,11 @@ impl Session {
             .chain(more);
         let options: Vec<String> = options.collect();
         let mut options = options.join(" ");
+        if boot.expected.iter().any(|name| name == CONSOLE_TEST) {
+            options.push_str(
+                " systemd.journald.forward_to_console systemd.journald.max_level_console=err",
+            );
+        }
         if boot.kind == BootKind::Image(Image::NixosBeside) {
             options.push_str(
                 " rw panic=5 epitaph.trial=270 init=/usr/lib/epitaph/sh -- \
@@ -820,12 +825,13 @@ impl Session {
             }
         }
         results.extend(driver.finish(&why));
-        results.extend(
-            boot.expected
-                .iter()
-                .filter(|name| *name == SHUTDOWN_TEST)
-                .map(|_| check_shutdown(&output)),
-        );
+        for name in &boot.expected {
+            match name.as_str() {
+                SHUTDOWN_TEST => results.push(check_shutdown(&output)),
+                CONSOLE_TEST => results.push(check_console_level(&output)),
+                _ => {}
+            }
+        }
         let elapsed = start.elapsed();
         let tail = stopped.is_err().then_some(tail);
         results.push(match stopped {
@@ -948,6 +954,18 @@ fn check_disk(boot: &Boot, work_dir: &Path) -> Vec<Raw> {
             }
         })
         .collect()
+}
+
+/// Two adjacent priorities straddle the forwarding threshold.
+fn check_console_level(output: &str) -> Raw {
+    let name = CONSOLE_TEST.to_string();
+    if !output.contains("console-level-error") {
+        Raw::fail(name, None, "missing error on the console".into())
+    } else if output.contains("console-level-warning") {
+        Raw::fail(name, None, "warning exceeded the console level".into())
+    } else {
+        Raw::pass(name, Duration::ZERO)
+    }
 }
 
 /// Whether the units of `userspace/tests/services` that say so on the

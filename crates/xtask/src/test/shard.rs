@@ -2,7 +2,7 @@
 
 use std::str::FromStr;
 
-use super::catalog::{Boot, BootKind, Image, SHUTDOWN_TEST};
+use super::catalog::{Boot, BootKind, Image, CONSOLE_TEST, SHUTDOWN_TEST};
 use super::{net, PAIRS};
 use crate::disk::fnv64;
 
@@ -49,7 +49,7 @@ impl Shard {
 
         let checks = |name: &str| {
             image.host_checks().contains(&name)
-                && (name.ends_with("::fsck") || name == SHUTDOWN_TEST)
+                && (name.ends_with("::fsck") || matches!(name, SHUTDOWN_TEST | CONSOLE_TEST))
         };
         let first = boot
             .expected
