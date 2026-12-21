@@ -920,48 +920,42 @@ impl AddressSpace {
         let mut moved = self.vmas.remove(&start).expect("split at the start");
         let root = self.root.table();
         let kept = (end - start).min(new_len);
-        let mut leaves = Vec::new();
-        let mut swapped = Vec::new();
-        paging::entries(
-            root,
-            VirtAddr::new(start),
-            VirtAddr::new(end),
-            |place| match place {
-                Place::Page(leaf) => {
-                    let flags = leaf.flags();
-                    leaves.push((leaf.virt, leaf.unmap(), flags));
-                }
-                Place::Swapped(place) => swapped.push((place.virt, place.clear())),
-            },
-        );
         let mut failed = false;
         let mut gone = Resident::default();
         let mut batch = Batch::new(Scope::User(&self.root));
-        for (virt, frame, flags) in leaves {
-            batch.page(virt);
-            let offset = virt.as_u64() - start;
-            let moved_to = VirtAddr::new(target + offset);
-            if offset >= kept || paging::map(root, moved_to, frame, flags).is_err() {
-                failed |= offset < kept;
-                gone.count(frame);
-                batch.release(frame);
-            }
-        }
-        drop(batch);
-        for (virt, entry) in swapped {
-            let offset = virt.as_u64() - start;
-            let moved_to = VirtAddr::new(target + offset);
-            let table = (offset < kept)
-                .then(|| LeafTable::make(root, moved_to).ok())
-                .flatten();
-            match table {
-                Some(mut table) => table.place_swapped(moved_to, entry),
-                None => {
+        let (from, to) = (VirtAddr::new(start), VirtAddr::new(end));
+        // The two places have no page in common, so the walk does not come
+        // across what it has moved.
+        paging::entries(root, from, to, |place| match place {
+            Place::Page(leaf) => {
+                let (virt, flags) = (leaf.virt, leaf.flags());
+                let frame = leaf.unmap();
+                batch.page(virt);
+                let offset = virt.as_u64() - start;
+                let moved_to = VirtAddr::new(target + offset);
+                if offset >= kept || paging::map(root, moved_to, frame, flags).is_err() {
                     failed |= offset < kept;
-                    swap_space::free(entry);
+                    gone.count(frame);
+                    batch.release(frame);
                 }
             }
-        }
+            Place::Swapped(place) => {
+                let offset = place.virt.as_u64() - start;
+                let entry = place.clear();
+                let moved_to = VirtAddr::new(target + offset);
+                let table = (offset < kept)
+                    .then(|| LeafTable::make(root, moved_to).ok())
+                    .flatten();
+                match table {
+                    Some(mut table) => table.place_swapped(moved_to, entry),
+                    None => {
+                        failed |= offset < kept;
+                        swap_space::free(entry);
+                    }
+                }
+            }
+        });
+        drop(batch);
         self.counts.take(gone);
         if leaves_old {
             let mut left = moved.clone();
