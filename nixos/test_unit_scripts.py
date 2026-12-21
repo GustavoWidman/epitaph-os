@@ -186,6 +186,30 @@ true; :; exec tool end;'''
                    settings="Type=oneshot\nRemainAfterExit=yes\nExecStop=/stop\n")
         self.check("tool", [f"@{self.tool} tool"], key="ExecStart")
 
+    def test_module_scripts(self):
+        # A module may write a script to a package of its own, with
+        # errexit in the first line.
+        for name, header, body, commands in (
+                ("firewall-start", f"#! {SHELL} -e\n", "tool a; tool b", ["tool a", "tool b"]),
+                ("start", f"#! {SHELL} -e\n", "tool a", ["tool a"]),
+                ("other", f"#! {SHELL}\n", "tool a", None),
+                ("strict", f"#! {SHELL} -eu\n", "tool a", None)):
+            package = self.store / f"hash-{name}"
+            script = package / "bin" / name
+            script.parent.mkdir(parents=True)
+            script.write_text(header + body + "\n")
+            script.chmod(0o755)
+            closure = Closure([package, self.bin.parent])
+            prefix = f'[Service]\nType=oneshot\nEnvironment="PATH={self.bin}"\n'
+            for key in ("ExecStart", "ExecReload", "ExecStop"):
+                with self.subTest(name=name, key=key):
+                    unit = f"{prefix}{key}=@{script} {name}\n"
+                    actual, kept = rewrite(unit, SHELL, closure, "/store/true")
+                    self.assertEqual(kept, [])
+                    self.assertEqual(actual, unit if commands is None else prefix + "".join(
+                        f"{key}=@{self.tool} {line}\n" for line in commands))
+            self.assertEqual(rewrite(unit, SHELL, Closure([self.bin.parent]), "/store/true"), (unit, []))
+
     def test_shell_constructs(self):
         for body, reason in [
             ("tool 'broken", "unterminated quote"),

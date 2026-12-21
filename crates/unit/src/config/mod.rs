@@ -568,7 +568,7 @@ impl Unit {
         };
         if !program::store_path(path)
             || !program::store_path(&command.program)
-            || !command.program.contains("-unit-script-")
+            || !is_script_package(&command.program)
             || command.arguments.len() != 1
             || assignment
                 .value
@@ -1063,6 +1063,16 @@ const SLICE_NOT_APPLIED: &[&str] = &[
     "ConcurrencyHardMax",
     "ConcurrencySoftMax",
 ];
+
+/// Whether this is the one script in a package with its name, as NixOS
+/// writes them.
+fn is_script_package(path: &str) -> bool {
+    path.rsplit_once("/bin/").is_some_and(|(package, name)| {
+        package
+            .strip_suffix(name)
+            .is_some_and(|rest| rest.ends_with('-'))
+    })
+}
 
 fn condition(
     list: &mut Vec<Condition>,

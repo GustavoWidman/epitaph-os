@@ -968,6 +968,33 @@ fn a_service_program_belongs_to_one_unchanged_wrapper() {
 }
 
 #[test]
+fn a_service_program_needs_the_script_of_a_package() {
+    let path = "/nix/store/units/program.json";
+    for (command, accepted) in [
+        ("@/nix/store/pkg-app-start/bin/app-start app-start", true),
+        ("/nix/store/pkg-app/bin/app", true),
+        ("/nix/store/pkg-app/bin/tool", false),
+        ("/nix/store/app/bin/app", false),
+        ("/nix/store/pkg-app/bin/", false),
+        ("/nix/store/pkg-app", false),
+        ("@/nix/store/pkg-app/bin/app app x", false),
+        ("/bin/app", false),
+    ] {
+        let text =
+            format!("[Service]\nType=oneshot\nExecStart={command}\nX-Epitaph-Program={path}\n");
+        let tree = Tree::units(&[("app.service", &text)]);
+        let fragment = unit::json::Value::String(text).encode();
+        tree.file(path, &format!("[1,{fragment},3,{{}},[]]"));
+        let unit = tree.loader().load(&Name::new("app.service"));
+        assert_eq!(
+            service(&unit).start[0].script.is_some(),
+            accepted,
+            "{command}"
+        );
+    }
+}
+
+#[test]
 fn a_long_running_service_must_replace_the_interpreter() {
     let path = "/nix/store/units/program.json";
     let wrapper = "/nix/store/pkg-unit-script-app-start/bin/app-start";

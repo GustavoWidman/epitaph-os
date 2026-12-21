@@ -1,4 +1,4 @@
-"""Replace statically evaluated makeJobScript wrappers in a compiled system unit tree."""
+"""Replace the shell scripts of services in a compiled system unit tree."""
 
 from collections import defaultdict
 import json
@@ -271,13 +271,27 @@ def lower(program, closure, settings, key, flags):
     return result
 
 
+def module_script(value, shell, closure):
+    """Whether this runs a script which a module has written to its own
+    package, with errexit in the first line."""
+    match = re.match(r"[-+!@:]*(/\S+-([^/\s]+)/bin/\2)(?!\S)", value)
+    path = match and Path(match[1])
+    if not path or path.parent.parent not in closure.roots:
+        return False
+    try:
+        with path.open("rb") as file:
+            return file.readline() == f"#! {shell} -e\n".encode()
+    except OSError:
+        return False
+
+
 def wrapper(value, phase, closure):
-    match = re.fullmatch(r"([-+!@:]*)(/\S+-unit-script-([^/\s]+)/bin/\3)(.*)", value)
+    match = re.fullmatch(r"([-+!@:]*)(/\S+?(-unit-script)?-([^/\s]+)/bin/\4)(.*)", value)
     if not match:
         raise Keep("unrecognized wrapper invocation")
-    flags, program, name, tail = match.groups()
+    flags, program, generated, name, tail = match.groups()
     path = Path(program)
-    if not name.endswith("-" + phase) or path.parent.parent not in closure.roots:
+    if generated and not name.endswith("-" + phase) or path.parent.parent not in closure.roots:
         raise Keep("unrecognized wrapper path")
     if tail and not ("@" in flags and re.fullmatch(r"\s+[\w./-]+", tail)):
         raise Keep("wrapper arguments")
@@ -318,7 +332,7 @@ def rewrite(text, shell, closure, noop, blocked=None, programs=None):
             if key in PHASES and settings[key]:
                 blocked = "command list reset"
             settings[key].clear()
-        if key in PHASES and "-unit-script-" in value:
+        if key in PHASES and ("-unit-script-" in value or module_script(value, shell, closure)):
             wrappers[index] = key, value
 
     pending = {}
@@ -393,8 +407,6 @@ def compile_units(root, shell, closure, noop, report):
         if not closure.contains(path.resolve()) or not path.is_file():
             continue
         data = path.read_bytes()
-        if b"-unit-script-" not in data:
-            continue
         name = path.stem if path.suffix == ".service" else path.parent.name.removesuffix(".service.d")
         # A drop-in can change Type, PATH or which commands are reset.
         blocked = None
