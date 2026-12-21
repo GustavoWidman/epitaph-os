@@ -507,6 +507,40 @@ impl Tty {
         written
     }
 
+    /// Queues `bytes` as [`Tty::write`] does, for a writer that waits for
+    /// room: a serial line takes only the lines that it has room for. The
+    /// kernel's messages go to the same port, and one that comes while the
+    /// writer waits would be in the middle of a line that was cut. Only a line
+    /// too long for a queue that is [`Tty::writable`] is.
+    pub fn write_lines(&mut self, bytes: &[u8]) -> usize {
+        let fits = self.whole_lines(bytes);
+        self.write(&bytes[..fits])
+    }
+
+    /// How much of `bytes` [`Tty::write_lines`] takes at most.
+    fn whole_lines(&self, bytes: &[u8]) -> usize {
+        let mut room = OUTPUT_CAPACITY.saturating_sub(self.output.unsent());
+        if self.line.is_none() || 2 * bytes.len() <= room {
+            return bytes.len();
+        }
+        let most = bytes.len().min(OUTPUT_CAPACITY);
+        let mut end = 0;
+        for line in bytes[..most].split_inclusive(|&byte| byte == b'\n') {
+            // A newline may take two.
+            let size = line.len() + usize::from(line.ends_with(b"\n"));
+            if size > room {
+                let is_too_long = size > OUTPUT_CAPACITY - WAKE_BELOW;
+                return match end == 0 && is_too_long {
+                    true => bytes.len(),
+                    false => end,
+                };
+            }
+            room -= size;
+            end += line.len();
+        }
+        end
+    }
+
     /// Moves queued output into `buf` for the UART. Returns the byte count,
     /// which is 0 while the output is stopped.
     pub fn transmit(&mut self, buf: &mut [u8]) -> usize {

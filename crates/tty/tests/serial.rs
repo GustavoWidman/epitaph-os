@@ -30,6 +30,34 @@ fn a_write_counts_what_the_line_has_yet_to_send() {
 }
 
 #[test]
+fn a_writer_that_waits_has_no_line_cut() {
+    let mut tty = Tty::serial();
+    let text = [&[b'x'; 99][..], b"\n"].concat().repeat(60);
+    let taken = tty.write_lines(&text);
+    // Each newline is sent as two bytes.
+    assert_eq!(taken, OUTPUT_CAPACITY / 101 * 100);
+    assert_eq!(tty.write_lines(&text[taken..]), 0);
+    assert!(take(&mut tty, false).ends_with(b"x\r\n"));
+    assert_eq!(tty.write_lines(&text[taken..]), 0);
+    tty.set_unsent(WAKE_BELOW - 1);
+    assert_eq!(tty.write_lines(&text[taken..]), text.len() - taken);
+    // The start of a line that ends with a later write stays whole, too.
+    let start = [b'y'; 2000];
+    assert_eq!(tty.write_lines(&start), 0);
+    tty.set_unsent(0);
+    take(&mut tty, true);
+    assert_eq!(tty.write_lines(&start), 2000);
+}
+
+#[test]
+fn a_line_longer_than_the_queue_is_cut() {
+    let mut tty = Tty::serial();
+    assert_eq!(tty.write_lines(b"before\n"), 7);
+    let long = [&[b'x'; 2 * OUTPUT_CAPACITY][..], b"\n"].concat();
+    assert_eq!(tty.write_lines(&long), OUTPUT_CAPACITY - 8);
+}
+
+#[test]
 fn writers_go_on_once_little_is_left() {
     let mut tty = Tty::serial();
     assert!(tty.writable());
