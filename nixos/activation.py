@@ -265,7 +265,9 @@ for path in ("/etc", "/etc/nixos", "/run"):
     directory(path)
 directory("/tmp", 0o1777)
 directory("/nix/store", 0o1775, 0, 30000)
-if spec["sh"]:
+if spec.get("legacyBinsh"):
+    attempt("binsh", lambda: check_mount("/bin/sh", late))
+elif spec["sh"]:
     def binsh():
         link("/usr/bin/sh", spec["sh"])
         link("/bin", "usr/bin")
@@ -335,6 +337,9 @@ for group in ordered:
         for member in group:
             record(member, "Bash " + label, reasons[member])
     else:
+        if name == "binsh" and spec.get("legacyBinsh"):
+            plan["legacyBinsh"] = dict(source=spec["legacyBinsh"],
+                                       fallback=script("binsh", [name], False))
         plan["steps"].append(dict(name=name))
         record(name, "native", "NixOS account specification" if name == "users" else "supported snippet")
 

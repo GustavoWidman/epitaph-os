@@ -224,6 +224,7 @@ let
     homeMounts) null ([ "/root" "/home" "/var" "/var/lib" "/var/lib/nixos" ]
       ++ map (u: u.home) (lib.filter (u: u.createHome) users));
 
+  legacyBinsh = import ./legacy-binsh.nix config.environment (textOf (scripts.binsh or ""));
   snippets = map (name: let
     text = textOf scripts.${name};
     native = known ? ${name} && !(changed name);
@@ -232,7 +233,8 @@ let
     reason = if !native then (if known ? ${name} then "modified snippet" else "additional snippet")
       else if name == "users" && usersSpec == null then "unrecognized users snippet"
       else if name == "users" && lateAccounts != null then "account path ${lateAccounts} uses a later mount"
-      else if name == "binsh" && !(config.environment ? createBinSh) then "legacy /bin/sh layout"
+      else if name == "binsh" && !(config.environment ? createBinSh) && legacyBinsh == null
+        then "unrecognized legacy binsh snippet"
       else if !cfg.stage2 && name == "usrbinenv" && inputs.env == null then "remove an existing link"
       else null;
     # Identity creation is a boot-only extension. If agenix goes to
@@ -272,7 +274,7 @@ let
     '';
     firewall = if cfg.iptables then "iptables" else "nftables";
     inherit (home) homes;
-    inherit usersSpec;
+    inherit usersSpec legacyBinsh;
     users = map (u: { inherit (u) name home createHome; }) users;
     groups = map (g: { inherit (g) name; }) groups;
     inherit (cfg) runtimeTmpfiles runtimeSysctl;
