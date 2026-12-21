@@ -194,6 +194,9 @@ impl Host for Machine {
 
 /// A network namespace of the machine.
 pub struct World {
+    /// The user, group and supplementary groups of the socket that packets
+    /// come from.
+    pub owner: Option<(u32, u32, Vec<u32>)>,
     pub machine: Machine,
     pub space: Space,
     pub ruleset: Ruleset,
@@ -206,6 +209,7 @@ impl World {
         let space = Space::default();
         space.open(&machine);
         World {
+            owner: None,
             machine,
             space,
             ruleset: Ruleset::new(),
@@ -283,7 +287,8 @@ impl World {
             iif: iif.map(|link| link as &dyn Device),
             oif: oif.map(|link| link as &dyn Device),
             meta,
-            owner: None,
+            owner: self.owner.as_ref().map(|&(user, group, _)| (user, group)),
+            groups: self.owner.as_ref().map_or(&[], |(_, _, groups)| groups),
             host: &self.machine,
             space: &self.space,
             nfproto: 0,

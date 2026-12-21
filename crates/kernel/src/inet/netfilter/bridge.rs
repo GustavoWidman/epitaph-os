@@ -173,6 +173,7 @@ pub(super) fn pass(
         oif: (hook != Hook::Prerouting).then_some(own),
         ethernet: Some(&frame.header),
         owner: None,
+        groups: &[],
     };
     let dst = datagram.dst;
     let verdict = out.pass(config, crossing, &mut datagram, meta);

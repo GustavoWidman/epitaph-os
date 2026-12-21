@@ -268,6 +268,9 @@ enum Phase {
 
 struct State {
     group: Arc<crate::cgroup::PacketFilters>,
+    /// The supplementary groups of whoever made the socket or the one that
+    /// listened for it.
+    groups: Option<Arc<[u32]>>,
     phase: Phase,
     /// The bound address, in its own family: an IPv6 socket bound to an
     /// IPv4-mapped address holds the IPv4 one.
@@ -383,6 +386,7 @@ impl State {
             mark: self.options.common.mark,
             transmit: self.options.common.transmit,
             owner: Some(self.options.common.owner),
+            groups: super::asked(&self.groups),
             own_mtu: false,
             ..Sender::default()
         }
@@ -475,6 +479,7 @@ impl TcpSocket {
             &net,
             options,
             crate::cgroup::PacketFilters::current(),
+            super::supplementary_groups(),
         );
         socket.state.lock().hold = Some(net);
         socket
@@ -485,6 +490,7 @@ impl TcpSocket {
         net: &Net,
         options: Options,
         group: Arc<crate::cgroup::PacketFilters>,
+        groups: Option<Arc<[u32]>>,
     ) -> Arc<TcpSocket> {
         Arc::new_cyclic(|me| TcpSocket {
             me: me.clone(),
@@ -492,6 +498,7 @@ impl TcpSocket {
             net: net.clone(),
             state: IrqSpinLock::new(State {
                 group,
+                groups,
                 phase: Phase::Idle,
                 local: None,
                 bound: false,
@@ -2212,7 +2219,7 @@ impl TcpSocket {
         remote: SocketAddr,
         out: &mut Queue,
     ) {
-        let (options, filter, path, group, gate, reuseport) = {
+        let (options, filter, path, group, groups, gate, reuseport) = {
             let mut state = self.state.lock();
             if !state.group.receive(arrived.datagram) || arrived.kept(&state.filter) == 0 {
                 return;
@@ -2239,7 +2246,15 @@ impl TcpSocket {
             };
             listen.half_open += 1;
             let gate = listen.gate.clone();
-            (options, filter, path, state.group.clone(), gate, reuseport)
+            (
+                options,
+                filter,
+                path,
+                state.group.clone(),
+                state.groups.clone(),
+                gate,
+                reuseport,
+            )
         };
         let tables = &self.net.inet;
         let child = TcpSocket::with(
@@ -2250,6 +2265,7 @@ impl TcpSocket {
                 ..options
             },
             group,
+            groups,
         );
         let mut state = child.state.lock();
         let config = options.config(path);

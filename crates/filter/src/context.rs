@@ -281,6 +281,9 @@ pub struct Context<'a> {
     pub meta: &'a mut Meta,
     /// The user and group of the socket it comes from.
     pub owner: Option<(u32, u32)>,
+    /// The supplementary groups of that socket, sorted. They may be left out
+    /// unless [`Hooks::asks_groups`](crate::hooks::Hooks::asks_groups).
+    pub groups: &'a [u32],
     pub host: &'a dyn Host,
     /// The connections of the network namespace.
     pub space: &'a Space,

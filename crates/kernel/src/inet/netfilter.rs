@@ -62,6 +62,16 @@ use crate::{
 pub mod bridge;
 pub mod frame;
 
+/// Set by the first rule of any namespace that looks at the supplementary
+/// groups of socket owners, and never cleared.
+static ASKS_GROUPS: AtomicBool = AtomicBool::new(false);
+
+/// Whether packets need the supplementary groups of their socket's owner.
+#[inline]
+pub(super) fn asks_groups() -> bool {
+    ASKS_GROUPS.load(Ordering::Relaxed)
+}
+
 /// What the rules of `net` may take: a namespace that anybody may make has
 /// less.
 pub fn limits(net: &Net) -> Limits {
@@ -139,6 +149,11 @@ impl Netfilter {
     /// Makes `ruleset` the one that packets go through.
     pub fn publish(&self, net: &Net, ruleset: Ruleset) {
         let hooks = &ruleset.hooks;
+        if hooks.asks_groups() {
+            // Before the rules, so that what is sent once they are there
+            // has its groups.
+            ASKS_GROUPS.store(true, Ordering::Relaxed);
+        }
         let active = hooks.active();
         if hooks.tracks() {
             self.space.open(&Machine::of(net, &net.config()));
@@ -493,6 +508,8 @@ pub struct Crossing<'a> {
     pub ethernet: Option<&'a Header>,
     /// The user and group of the socket it comes from.
     pub owner: Option<(u32, u32)>,
+    /// The supplementary groups of that socket.
+    pub groups: &'a [u32],
 }
 
 impl<'a> Crossing<'a> {
@@ -503,6 +520,7 @@ impl<'a> Crossing<'a> {
             oif: None,
             ethernet,
             owner: None,
+            groups: &[],
         }
     }
 }
@@ -581,6 +599,7 @@ impl Queue<'_> {
             oif: crossing.oif.map(|link| link as &dyn Device),
             meta,
             owner: crossing.owner,
+            groups: crossing.groups,
             host: &machine,
             space: &self.net.netfilter.space,
             nfproto: 0,
@@ -631,7 +650,7 @@ impl Queue<'_> {
     pub fn flow_again(&self, datagram: &Datagram, meta: &Meta, sender: &Sender) -> Flow {
         let mut flow = datagram.flow(LOOPBACK);
         flow.mark = meta.mark;
-        flow.uid = sender.owner.map_or(0, |owner| owner.uid);
+        flow.uid = sender.owner.as_ref().map_or(0, |owner| owner.uid);
         flow.oif = sender.device;
         spread(self.net, &mut flow);
         flow
