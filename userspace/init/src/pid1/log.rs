@@ -33,8 +33,8 @@ pub struct Log {
     /// important.
     status: u8,
     console_name: Option<String>,
-    /// The console shows every entry.
-    echo: bool,
+    /// Forwarding before the writer reports its policy, or without a writer.
+    console_level: Option<u8>,
     /// The native socket stays ready while a packet has more records.
     pub native_token: u64,
     /// The number of the kernel's next message.
@@ -110,7 +110,9 @@ pub fn open_kernel() -> Option<File> {
 }
 
 impl Log {
-    pub fn new(identity: Identity, command_line: &str) -> Log {
+    pub fn new(identity: Identity, command_line: &str, problems: &mut Vec<String>) -> Log {
+        let (config, notices) =
+            journal::config::Config::for_boot(std::path::Path::new("/"), command_line);
         let has = |word: &str| command_line.split_whitespace().any(|held| held == word);
         let on = |option: &str| {
             has(option)
@@ -118,6 +120,10 @@ impl Log {
                     .iter()
                     .any(|v| has(&format!("{option}={v}")))
         };
+        let writer = on("epitaph.journal-writer").then(|| Supervisor::new(true));
+        if writer.is_none() {
+            problems.extend(notices);
+        }
         let console = OpenOptions::new()
             .write(true)
             .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
@@ -125,7 +131,7 @@ impl Log {
         Log {
             journal: Journal::new(KEPT),
             attribution: Attribution::default(),
-            writer: on("epitaph.journal-writer").then(|| Supervisor::new(true)),
+            writer,
             identity,
             console: console.ok(),
             console_name: std::fs::read_to_string("/sys/class/tty/console/active")
@@ -135,7 +141,7 @@ impl Log {
                 true => 6,
                 false => 3,
             },
-            echo: on("systemd.journald.forward_to_console"),
+            console_level: config.forward_console.then_some(config.max_level_console),
             native_token: 0,
             kernel_next: 0,
             boot_time: 0,
@@ -175,8 +181,8 @@ impl Log {
                 return;
             };
             let entry = &record.entry;
-            let forward =
-                self.echo || policy.is_some_and(|p| p.console && entry.priority <= p.console_level);
+            let level = policy.map_or(self.console_level, |p| p.console.then_some(p.console_level));
+            let forward = level.is_some_and(|max| entry.priority <= max);
             if entry.show_on_console(self.status, forward, || {
                 manager.uses_console(self.console_name.as_deref())
             }) {
