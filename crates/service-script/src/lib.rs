@@ -86,7 +86,7 @@ pub fn execute<S: AsRef<OsStr>>(
 /// A manager environment change can introduce shell startup code or
 /// special variables that the build never saw.
 pub fn ordinary_environment(environment: &Environment) -> bool {
-    !environment.keys().any(|key| {
+    !environment.iter().any(|(key, value)| {
         key.starts_with("BASH_")
             || matches!(
                 key.as_str(),
@@ -102,10 +102,18 @@ pub fn ordinary_environment(environment: &Environment) -> bool {
                     | "IFS"
                     | "PWD"
                     | "OLDPWD"
-                    | "SHLVL"
                     | "PS4"
             )
+            // Bash resets a level it cannot read or that gets too high.
+            || key == "SHLVL" && level(value).is_none()
     })
+}
+
+/// How many shells the process is in, if the next one just counts on.
+fn level(value: &str) -> Option<u32> {
+    (value.len() <= 3 && value.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| value.parse().ok())?
+        .filter(|&level| level < 999)
 }
 
 /// Run in a single-threaded service child which will exec or exit.
@@ -127,6 +135,10 @@ pub fn run_named<S: Into<OsString>>(
     env.remove(OsStr::new("IFS"));
     let cwd = std::env::current_dir().step(EXEC, || "get working directory".into())?;
     env.insert("PWD".into(), cwd.into_os_string());
+    let outside = env
+        .get(OsStr::new("SHLVL"))
+        .and_then(|value| level(value.to_str()?))
+        .unwrap_or(0);
     machine::run(
         program,
         env,
@@ -147,8 +159,8 @@ pub fn run_named<S: Into<OsString>>(
             } else {
                 env.insert("_".into(), path.into());
             }
-            let level = if explicit || *tail { "0" } else { "1" };
-            env.insert("SHLVL".into(), level.into());
+            let level = outside + u32::from(!(explicit || *tail));
+            env.insert("SHLVL".into(), level.to_string().into());
             if explicit || *tail {
                 return Err(execute(path, argv, env));
             }
@@ -242,4 +254,30 @@ fn launch(
         });
     }
     Ok(exit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn environment_of_an_ordinary_shell() {
+        for (name, value, expected) in [
+            ("HOME", "/", true),
+            ("SHLVL", "1", true),
+            ("SHLVL", "998", true),
+            ("SHLVL", "999", false),
+            ("SHLVL", "-1", false),
+            ("SHLVL", "", false),
+            ("PWD", "/", false),
+            ("BASH_ENV", "", false),
+        ] {
+            let environment = Environment::from([(name.into(), value.into())]);
+            assert_eq!(
+                ordinary_environment(&environment),
+                expected,
+                "{name}={value}"
+            );
+        }
+    }
 }
