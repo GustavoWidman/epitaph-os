@@ -49,6 +49,7 @@ pub struct Place {
     pub family: u8,
     pub kind: Kind,
     pub hook: Hook,
+    pub priority: i32,
 }
 
 impl Place {
@@ -148,6 +149,9 @@ pub struct Build<'a, 'b> {
     pub stored: Stored,
     /// The protocol of `NFTA_RULE_COMPAT`, and whether it is inverted.
     pub compat: Option<(u16, bool)>,
+    /// The hook of the rule's chain as [`Hook::bit`], none when it hooks
+    /// nowhere.
+    pub hooks: u32,
     /// The anonymous sets the rule uses: they are its own.
     pub sets: Vec<u32>,
 }

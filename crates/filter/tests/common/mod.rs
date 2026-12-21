@@ -342,14 +342,22 @@ pub fn attributes(fill: impl FnOnce(&mut AttributeWriter)) -> Vec<u8> {
 /// A batch of messages.
 pub struct Batch {
     family: u8,
+    /// The name of the one table.
+    name: &'static str,
     writer: Writer,
     seq: u32,
 }
 
 impl Batch {
     pub fn new(family: u8) -> Batch {
+        Batch::named(family, "t")
+    }
+
+    /// A batch about a table of this name, which some extensions ask for.
+    pub fn named(family: u8, name: &'static str) -> Batch {
         let mut batch = Batch {
             family,
+            name,
             writer: Writer::new(usize::MAX),
             seq: 0,
         };
@@ -393,12 +401,14 @@ impl Batch {
     }
 
     pub fn table(&mut self) -> &mut Batch {
-        self.message(0, flags::CREATE, |out| out.string(1, b"t"))
+        let name = self.name;
+        self.message(0, flags::CREATE, |out| out.string(1, name.as_bytes()))
     }
 
     pub fn chain(&mut self, name: &str) -> &mut Batch {
+        let table = self.name;
         self.message(3, flags::CREATE, |out| {
-            out.string(1, b"t");
+            out.string(1, table.as_bytes());
             out.string(3, name.as_bytes());
         })
     }
@@ -411,8 +421,9 @@ impl Batch {
         (hook, priority): (u32, i32),
         policy: i32,
     ) -> &mut Batch {
+        let table = self.name;
         self.message(3, flags::CREATE, |out| {
-            out.string(1, b"t");
+            out.string(1, table.as_bytes());
             out.string(3, name.as_bytes());
             out.nested(4, |out| {
                 out.be32(1, hook);
@@ -424,9 +435,30 @@ impl Batch {
     }
 
     pub fn rule(&mut self, chain: &str, expressions: &[Vec<u8>]) -> &mut Batch {
+        self.rule_of(chain, None, expressions)
+    }
+
+    /// A rule that names the protocol of its packets, as `-p` does.
+    pub fn rule_for(&mut self, chain: &str, protocol: u16, expressions: &[Vec<u8>]) -> &mut Batch {
+        self.rule_of(chain, Some(protocol), expressions)
+    }
+
+    fn rule_of(
+        &mut self,
+        chain: &str,
+        protocol: Option<u16>,
+        expressions: &[Vec<u8>],
+    ) -> &mut Batch {
+        let table = self.name;
         self.message(6, flags::CREATE | flags::APPEND, |out| {
-            out.string(1, b"t");
+            out.string(1, table.as_bytes());
             out.string(2, chain.as_bytes());
+            if let Some(protocol) = protocol {
+                out.nested(5, |out| {
+                    out.be32(1, protocol.into());
+                    out.be32(2, 0);
+                });
+            }
             out.nested(4, |out| {
                 for expression in expressions {
                     out.bytes(1, expression);

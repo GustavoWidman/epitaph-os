@@ -5,10 +5,12 @@ use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use abi::Errno;
 use net::{netlink::AttributeWriter, wire::protocol};
 
-use super::{known, Fields, Info, Known};
+use super::{
+    families, known, Fields, Info, Known, FORWARD, INPUT, OUTPUT, POSTROUTING, PREROUTING,
+};
 use crate::{
     conntrack::{status, tuple},
-    context::{Context, Hook, State},
+    context::{family, Context, State},
     data::{Registers, Verdict},
     expr::{need, packet_type, route, state::Bucket, Build, Expression, Place},
     ruleset::Table,
@@ -16,33 +18,43 @@ use crate::{
 };
 
 pub static KNOWN: &[Known] = &[
-    known("addrtype", &[(0, 12), (1, 8)]),
+    known("addrtype", &[(0, 12)]).of(families::IPV4),
+    known("addrtype", &[(1, 8)]).of(families::IP),
     known("comment", &[(0, 256)]),
     known("connmark", &[(1, 12)]),
     known("conntrack", &[(1, 152), (2, 156), (3, 164)]),
-    known("icmp", &[(0, 4)]),
-    known("icmp6", &[(0, 4)]),
-    known("iprange", &[(1, 68)]),
-    known("length", &[(0, 6)]),
-    Known {
-        shown: Some(8),
-        ..known("limit", &[(0, 40)])
-    },
-    known("mac", &[(0, 12)]),
+    known("icmp", &[(0, 4)])
+        .of(families::IPV4)
+        .protocol(protocol::ICMP),
+    known("icmp6", &[(0, 4)])
+        .of(families::IPV6)
+        .protocol(protocol::ICMPV6),
+    known("iprange", &[(1, 68)]).of(families::IP),
+    known("length", &[(0, 6)]).of(families::IP),
+    known("limit", &[(0, 40)]).shown(8),
+    known("mac", &[(0, 12)])
+        .of(families::IP)
+        .hooks(PREROUTING | INPUT | FORWARD),
     known("mark", &[(1, 12)]),
-    known("multiport", &[(1, 48)]),
-    known("owner", &[(1, 20)]),
-    known("physdev", &[(0, 66)]),
+    known("multiport", &[(1, 48)]).of(families::IP),
+    known("owner", &[(1, 20)])
+        .of(families::IP)
+        .hooks(OUTPUT | POSTROUTING),
+    known("physdev", &[(0, 66)]).of(families::IP),
     known("pkttype", &[(0, 8)]),
-    known("rpfilter", &[(0, 1)]),
-    known("set", &[(0, 32), (1, 4), (2, 4), (3, 48), (4, 48)]),
+    known("rpfilter", &[(0, 1)])
+        .of(families::IP)
+        .hooks(PREROUTING),
+    known("set", &[(0, 32)]).of(families::IPV4),
+    known("set", &[(1, 4), (2, 4), (3, 48), (4, 48)]).of(families::IP),
     known("state", &[(0, 4)]),
-    Known {
-        shown: Some(16),
-        ..known("statistic", &[(0, 24)])
-    },
-    known("tcp", &[(0, 12)]),
-    known("udp", &[(0, 10)]),
+    known("statistic", &[(0, 24)]).shown(16),
+    known("tcp", &[(0, 12)])
+        .of(families::IP)
+        .protocol(protocol::TCP),
+    known("udp", &[(0, 10)])
+        .of(families::IP)
+        .protocol(protocol::UDP),
 ];
 
 /// `XT_CONNTRACK_*`
@@ -71,27 +83,33 @@ pub struct Match {
 
 impl Match {
     pub fn parse(attrs: &Attrs, build: &mut Build) -> Result<Match> {
-        let info = Info::parse(KNOWN, attrs)?;
-        let wanted = match info.name {
-            "tcp" => Some(protocol::TCP),
-            "udp" => Some(protocol::UDP),
-            "icmp" => Some(protocol::ICMP),
-            "icmp6" => Some(protocol::ICMPV6),
-            _ => None,
-        };
-        if wanted.is_some_and(|wanted| build.compat != Some((wanted.into(), false))) {
-            return Err(Errno::EINVAL.into());
-        }
+        let info = Info::parse(KNOWN, attrs, build)?;
         let fields = info.fields();
-        let fits = match info.name {
+        let fits = match info.known.name {
+            "tcp" => fields.u8(11) & !0x0f == 0,
+            "udp" => fields.u8(8) & !3 == 0,
+            "icmp" | "icmp6" => fields.u8(3) & !1 == 0,
+            "addrtype" => info.revision == 0 || address_types_fit(&fields, build.family),
             "limit" => {
                 // Neither may be so large that its product is none.
                 let (average, burst) = (fields.u32(0), fields.u32(4));
-                burst != 0 && average.checked_mul(burst).is_some()
+                if burst == 0 || average.checked_mul(burst).is_none() {
+                    return Err(Errno::ERANGE.into());
+                }
+                true
             }
             "multiport" => {
                 let has_ports = matches!(build.compat, Some((6 | 17 | 33 | 132 | 136, false)));
-                has_ports && fields.u8(1) <= 15 && fields.u8(0) <= 2
+                has_ports && fields.u8(1) <= 15 && fields.u8(0) <= 2 && ranges_fit(&fields)
+            }
+            "owner" => {
+                const KNOWN_FLAGS: u8 = 0xf;
+                // The last id of all stands for none.
+                let ids = |flag: u8, at: usize| {
+                    let (least, most) = (fields.u32(at), fields.u32(at + 4));
+                    fields.u8(16) & flag == 0 || least <= most && most != u32::MAX
+                };
+                fields.u8(16) & !KNOWN_FLAGS == 0 && ids(1, 0) && ids(2, 8)
             }
             "physdev" => {
                 let flags = fields.u8(65);
@@ -110,7 +128,10 @@ impl Match {
                 (1..=31).contains(&flags)
             }
             "statistic" => fields.u16(0) <= 1 && fields.u16(2) & !1 == 0,
-            "rpfilter" => fields.u8(0) & !0xf == 0,
+            "rpfilter" => {
+                let table = build.table().name.as_ref();
+                fields.u8(0) & !0xf == 0 && matches!(table, b"mangle" | b"raw")
+            }
             _ => true,
         };
         if !fits {
@@ -126,7 +147,7 @@ impl Match {
 
     fn holds(&self, context: &Context) -> bool {
         let fields = &self.info.fields();
-        match self.info.name {
+        match self.info.known.name {
             "addrtype" => self.address_type(fields, context),
             "comment" => true,
             "conntrack" => self.connection(fields, context),
@@ -333,6 +354,41 @@ impl Match {
     }
 }
 
+/// The checks of `addrtype_mt_checkentry_v1`.
+fn address_types_fit(fields: &Fields, family: u8) -> bool {
+    let flags = fields.u32(4);
+    // Only one interface can limit it.
+    if flags & 4 != 0 && flags & 8 != 0 {
+        return false;
+    }
+    // IPv6 has no broadcast and blackhole addresses, nor those from
+    // `XT_ADDRTYPE_PROHIBIT` on.
+    const BROADCAST: u16 = 1 << 3;
+    const BLACKHOLE: u16 = 1 << 6;
+    const PROHIBIT: u16 = 1 << 8;
+    let types = fields.u16(0) | fields.u16(2);
+    family != family::IPV6 || types & (BROADCAST | BLACKHOLE) == 0 && types < PROHIBIT
+}
+
+/// Whether every range of ports of `multiport` has an end, not before its
+/// start.
+fn ranges_fit(fields: &Fields) -> bool {
+    let count = usize::from(fields.u8(1)).min(15);
+    let port = |index: usize| fields.u16(2 + index * 2);
+    let ends = |index: usize| fields.u8(32 + index) != 0;
+    let mut index = 0;
+    while index < count {
+        if ends(index) {
+            index += 1;
+            if index >= count || ends(index) || port(index - 1) > port(index) {
+                return false;
+            }
+        }
+        index += 1;
+    }
+    true
+}
+
 /// `XT_STATE_BIT`
 fn state_bit(state: State) -> u32 {
     match state {
@@ -504,21 +560,11 @@ impl Expression for Match {
     }
 
     fn check(&self, place: &Place) -> Result<()> {
-        match self.info.name {
-            "physdev" if place.hook == Hook::Output => {
-                let fields = self.info.fields();
-                if fields.u8(65) & 0x12 != 0 && fields.u8(65) & !fields.u8(64) & 4 == 0 {
-                    return Err(Errno::EINVAL.into());
-                }
-                Ok(())
-            }
-            "rpfilter" => place.only(Hook::Prerouting.bit()),
-            _ => Ok(()),
-        }
+        self.info.validate(place)
     }
 
     fn needs(&self) -> u32 {
-        match self.info.name {
+        match self.info.known.name {
             "conntrack" | "connmark" | "state" => need::TRACK,
             _ => 0,
         }

@@ -4,7 +4,7 @@
 
 use super::{Fields, Info};
 use crate::{
-    context::{Context, Hook},
+    context::Context,
     data::{Registers, Verdict},
     expr::{Build, Expression, Place},
     ipset::{flag, Options, Selector, INVERTED},
@@ -27,7 +27,12 @@ impl Rule {
     pub(super) fn parse(info: Info, build: &Build) -> Result<Self> {
         let rev = info.revision;
         let fields = info.fields();
-        let target = info.name == "SET";
+        let target = info.known.name == "SET";
+        // Only chains of `mangle` change what `--map-set` changes.
+        let mapping = target && rev == 3 && fields.u16(8) != u16::MAX;
+        if mapping && build.table().name.as_ref() != b"mangle" {
+            return Err(Errno::EINVAL.into());
+        }
         let select = |at| selector(fields, at, rev, build);
         let first = select(0)?;
         let mut delete = None;
@@ -43,9 +48,6 @@ impl Rule {
                 let offset = if rev == 2 { 8 } else { 12 };
                 options.flags = fields.u32(offset);
                 timeout = fields.u32(offset + 4);
-            }
-            if map.is_some() && build.batch.table(build.table).name.as_ref() != b"mangle" {
-                return Err(Errno::EINVAL.into());
             }
         } else {
             let flags = first.as_ref().ok_or(Errno::ENOENT)?.flags;
@@ -91,7 +93,7 @@ fn selector(fields: Fields, at: usize, revision: u32, build: &Build) -> Result<O
         };
         let mut dim = 0;
         if fields.u32(at + 24) != 0 {
-            return Err(Errno::EINVAL.into());
+            return Err(Errno::ERANGE.into());
         }
         for i in 1..=5 {
             let word = fields.u32(at + i * 4);
@@ -113,7 +115,7 @@ fn selector(fields: Fields, at: usize, revision: u32, build: &Build) -> Result<O
 
 impl Expression for Rule {
     fn name(&self) -> &'static str {
-        if self.info.name == "set" {
+        if self.info.known.name == "set" {
             "match"
         } else {
             "target"
@@ -123,16 +125,12 @@ impl Expression for Rule {
         self.info.write(out);
     }
     fn check(&self, place: &Place) -> Result<()> {
-        if self.map.is_some() && self.options.flags & (flag::MAP_SKBPRIO | flag::MAP_SKBQUEUE) != 0
-        {
-            place.only(Hook::Forward.bit() | Hook::Output.bit() | Hook::Postrouting.bit())?;
-        }
-        Ok(())
+        self.info.validate(place)
     }
     fn run(&self, _: &mut Registers, ctx: &mut Context, _: &Table) -> Verdict {
         let flags = self.options.flags;
         if let Some(first) = &self.first {
-            if self.info.name == "set" {
+            if self.info.known.name == "set" {
                 return if first.test(ctx, self.options).is_some() {
                     Verdict::Continue
                 } else {
