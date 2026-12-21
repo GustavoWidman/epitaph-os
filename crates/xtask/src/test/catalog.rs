@@ -457,7 +457,9 @@ impl Image {
         match self {
             Self::NixosMixed => vec![(
                 "test-run",
-                "native_accounts /bin/sh /etc/test-mixed-activation\niptables /bin/sh /etc/test-iptables\n".into(),
+                "native_accounts /bin/sh /etc/test-mixed-activation\n\
+                 legacy_binsh /bin/sh /etc/test-legacy-binsh\n\
+                 iptables /bin/sh /etc/test-iptables\n".into(),
             )],
             Self::NixosMixedBash => vec![("test-run", "mixed_activation /bin/sh /etc/test-mixed-activation\n".into())],
             // Inject the conflict only into this disposable copy, after
@@ -601,7 +603,11 @@ impl Image {
     /// The protocol tests it runs that no suite of `userspace/tests` lists.
     fn own_tests(self) -> Vec<String> {
         match self {
-            Self::NixosMixed => vec!["nixos::native_accounts".into(), "nixos::iptables".into()],
+            Self::NixosMixed => vec![
+                "nixos::native_accounts".into(),
+                "nixos::legacy_binsh".into(),
+                "nixos::iptables".into(),
+            ],
             Self::NixosMixedBash => vec!["nixos::mixed_activation".into()],
             Self::NixosFallback => vec![
                 "nixos::firewall_fallback".into(),
