@@ -13,17 +13,6 @@ PHASES = {
     "ExecStartPre": "pre-start", "ExecStart": "start", "ExecStartPost": "post-start",
     "ExecReload": "reload", "ExecStop": "pre-stop", "ExecStopPost": "post-stop",
 }
-KEYWORDS = set("""
-    if then elif else fi case esac for select while until do done in function time coproc
-""".split())
-BUILTINS = set("""
-    . : [ alias bg bind break builtin caller cd command compgen complete compopt
-    continue declare dirs disown echo enable eval exec exit export false fc fg
-    getopts hash help history jobs kill let local logout mapfile popd printf pushd
-    pwd read readarray readonly return set shift shopt source suspend test times
-    trap true type typeset ulimit umask unalias unset wait
-""".split())
-
 
 DIRECTORIES = {
     "RUNTIME_DIRECTORY": ("RuntimeDirectory", "/run"),
@@ -142,8 +131,6 @@ def lower(program, closure, settings, key, flags):
     result = []
     for run in program:
         name, *args = run.argv
-        if name in BUILTINS or name in KEYWORDS:
-            raise Keep(f"builtin or keyword {name} at line {run.line}")
         path = closure.resolve(name, settings)
         if "$" in path:
             raise Keep("dollar in executable path")

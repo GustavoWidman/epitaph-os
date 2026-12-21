@@ -19,6 +19,18 @@ class Run:
     ignore_failure: bool = False
 
 
+KEYWORDS = set("""
+    if then elif else fi case esac for select while until do done in function time coproc
+""".split())
+BUILTINS = set("""
+    . : [ alias bg bind break builtin caller cd command compgen complete compopt
+    continue declare dirs disown echo enable eval exec exit export false fc fg
+    getopts hash help history jobs kill let local logout mapfile popd printf pushd
+    pwd read readarray readonly return set shift shopt source suspend test times
+    trap true type typeset ulimit umask unalias unset wait
+""".split())
+
+
 # Bash may synthesize these, give them special assignment semantics, or
 # change them between commands, even if the unit supplied an initial value.
 SPECIAL = set("""
@@ -26,6 +38,16 @@ SPECIAL = set("""
     GROUPS HISTCMD HOSTNAME HOSTTYPE IFS LINENO MACHTYPE OLDPWD OPTARG OPTIND
     OSTYPE PIPESTATUS PPID PWD RANDOM SECONDS SHELLOPTS SHLVL SRANDOM UID
     ENV GLOBIGNORE HISTFILE POSIXLY_CORRECT PS4 MONOSECONDS
+""".split())
+
+
+# Reassigning an imported variable also changes what child programs inherit.
+# These can be exported without appearing in the unit's Environment=.
+INHERITED = set("""
+    PATH HOME USER LOGNAME SHELL LANG TERM TZ INVOCATION_ID SYSTEMD_EXEC_PID
+    JOURNAL_STREAM CREDENTIALS_DIRECTORY SERVICE_RESULT EXIT_CODE EXIT_STATUS
+    MANAGERPID MAINPID PIDFILE NOTIFY_SOCKET REMOTE_ADDR REMOTE_PORT LOG_NAMESPACE
+    LISTEN_PID LISTEN_FDS LISTEN_FDNAMES LISTEN_PIDFDID WATCHDOG_PID WATCHDOG_USEC
 """.split())
 
 
@@ -131,7 +153,7 @@ class Evaluator:
 
     def substitution(self, part):
         stmts = part.get("Stmts", [])
-        if len(stmts) != 1 or part.get("Backquotes") or part.get("TempFile") or part.get("ReplyVar"):
+        if len(stmts) != 1 or any(part.get(k) for k in ("Backquotes", "TempFile", "ReplyVar")):
             raise Keep("command substitution")
         cmd = simple(stmts[0])
         args = cmd.get("Args", [])
@@ -172,7 +194,7 @@ class Evaluator:
         fields = []
         current = None
         parts = word.get("Parts", [])
-        if (len(parts) > 1 and parts[0]["Type"] == "DblQuoted" and literal(parts[0])
+        if (not assignment and len(parts) > 1 and parts[0]["Type"] == "DblQuoted" and literal(parts[0])
                 and parts[1]["Type"] == "Lit"):
             raise Keep("joined words")
         for part in parts:
@@ -192,8 +214,9 @@ class Evaluator:
                 for inner in part.get("Parts", []):
                     if inner["Type"] == "Lit":
                         piece = inner.get("Value", "")
-                        if "\\" in piece or "!" in piece:
+                        if "!" in piece or not re.fullmatch(r'(?:[^\\]|\\["$`\\])*', piece):
                             raise Keep("expansion or escape in double quotes")
+                        piece = re.sub(r'\\(["$`\\])', r'\1', piece)
                     else:
                         piece = self.expand(inner, True)
                     pieces.append(piece)
@@ -221,8 +244,8 @@ class Evaluator:
         name = arg["Name"]["Value"]
         if arg.get("Append") or "Index" in arg or name in self.empty_arrays:
             raise Keep("complex assignment")
-        if (name in SPECIAL or name.startswith(("BASH_", "LC_")) or name in
-                {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM", "TZ"}
+        if (name in SPECIAL or name in INHERITED or name.startswith(("BASH_", "LC_", "MONITOR_",
+                "TRIGGER_", "CPU_PRESSURE_", "IO_PRESSURE_", "MEMORY_PRESSURE_"))
                 or self.environment(name) is not None):
             raise Keep(f"assignment to environment or shell variable {name}")
         if "Array" in arg:
@@ -317,6 +340,8 @@ class Evaluator:
             if ignore or len(words) < 2 or words[1].startswith("-"):
                 raise Keep("unsupported exec")
             words = words[1:]
+        if words[0] in BUILTINS or words[0] in KEYWORDS:
+            raise Keep(f"builtin or keyword {words[0]}")
         if any(ord(c) < 32 and c != "\t" for word in words for c in word):
             raise Keep("control character")
         self.program.append(Run(words, line, replace, ignore))
