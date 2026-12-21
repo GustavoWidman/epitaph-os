@@ -109,7 +109,8 @@ class Redirects(Flow):
                 self.alone = True
                 steps = self.redirect(dict(redirect, N={"Value": fd}))
                 self.alone = False
-                if len(steps) != 1 or self.saved and steps[0][2] != "-":
+                # It could be that of a saved one.
+                if len(steps) != 1 or self.saved:
                     raise Keep("descriptor chosen inside a redirect")
                 if not isinstance(steps[0][2], (str, int)) and steps[0][0] in (">&", "<&"):
                     raise Keep("dynamic descriptor")
