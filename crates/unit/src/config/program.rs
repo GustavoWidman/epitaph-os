@@ -33,6 +33,17 @@ pub enum Step {
     Sub(Vec<Step>),
     List(bool, Vec<Step>, Vec<Step>),
     For(String, Vec<Item>, Vec<Step>),
+    While(bool, Vec<Step>, Vec<Step>),
+    Jump(bool, u32),
+    Return(Option<i32>),
+    Function(Vec<Step>),
+    Pipeline(bool, Vec<Vec<Step>>),
+    Redirect(bool, Vec<Redirect<Word>>, Vec<Step>),
+    Read(bool, bool, Option<Word>, Vec<String>),
+    Local(String, Option<Word>),
+    Export(String, Option<Word>),
+    Unset(String),
+    Environment(Vec<(String, Word)>, Vec<Step>),
     Cd(String),
     Umask(u32),
     Exit(Option<i32>),
@@ -339,6 +350,59 @@ fn decode_steps(value: &Value, depth: usize, root: &str) -> Option<Vec<Step>> {
                 items.iter().map(|i| item(i, root)).collect::<Option<_>>()?,
                 nested(body)?,
             ),
+            ("while" | "until", [cond, body]) => {
+                Step::While(op == "until", nested(cond)?, nested(body)?)
+            }
+            ("break" | "continue", [Value::Unsigned(n)]) if *n > 0 => {
+                Step::Jump(op == "continue", u32::try_from(*n).ok()?)
+            }
+            ("return", []) => Step::Return(None),
+            ("return", [n]) => Step::Return(Some(code(n)?)),
+            ("function", [body]) => Step::Function(nested(body)?),
+            ("pipe", [Value::Bool(fail), Value::Array(parts)]) if parts.len() >= 2 => {
+                Step::Pipeline(*fail, parts.iter().map(nested).collect::<Option<_>>()?)
+            }
+            ("redirect", [Value::Bool(checked), Value::Array(list), body]) => Step::Redirect(
+                *checked,
+                list.iter().map(redirect).collect::<Option<_>>()?,
+                nested(body)?,
+            ),
+            ("read", [Value::Bool(raw), Value::Bool(nul), ifs, Value::Array(names)]) => Step::Read(
+                *raw,
+                *nul,
+                if *ifs == Value::Null {
+                    None
+                } else {
+                    Some(word(ifs)?)
+                },
+                names.iter().map(variable).collect::<Option<_>>()?,
+            ),
+            ("local" | "export", [name, value]) => {
+                let value = if *value == Value::Null {
+                    None
+                } else {
+                    Some(word(value)?)
+                };
+                if op == "local" {
+                    Step::Local(variable(name)?, value)
+                } else {
+                    Step::Export(variable(name)?, value)
+                }
+            }
+            ("unset", [name]) => Step::Unset(variable(name)?),
+            ("environment", [Value::Array(bindings), body]) => {
+                let mut pairs = Vec::new();
+                for pair in bindings {
+                    let Value::Array(entry) = pair else {
+                        return None;
+                    };
+                    let [name, value] = entry.as_slice() else {
+                        return None;
+                    };
+                    pairs.push((variable(name)?, word(value)?));
+                }
+                Step::Environment(pairs, nested(body)?)
+            }
             ("cd", [path]) => Step::Cd(string(path)?.into()),
             ("umask", [Value::Unsigned(mask)]) if *mask <= 0o777 => Step::Umask(*mask as u32),
             ("exit", []) => Step::Exit(None),
@@ -440,7 +504,16 @@ impl Program {
                     Step::Run(Mode::TryExec, ..) => Some(ran),
                     Step::Exit(_) if ran => return Err(()),
                     Step::Exit(_) => None,
-                    Step::Run(..) | Step::Capture(..) | Step::Sub(_) => Some(true),
+                    Step::Run(..)
+                    | Step::Capture(..)
+                    | Step::Sub(_)
+                    | Step::Pipeline(..)
+                    | Step::Read(..)
+                    | Step::While(..)
+                    | Step::Function(_) => Some(true),
+                    Step::Redirect(_, _, body) | Step::Environment(_, body) => {
+                        Some(ran).max(endings(body, ran)?)
+                    }
                     Step::When(cond, yes, no) => {
                         let Some(before) = endings(cond, ran)? else {
                             return Ok(None);
@@ -516,6 +589,24 @@ mod tests {
         assert!(!program.accepts(&env));
         for checks in ["true", r#"{"PATH":false}"#, r#"{"!":null}"#, "{},{}"] {
             assert!(Program::from_handoff(&format!(r#"[1,"unit",3,{{}},[],{checks}]"#)).is_none());
+        }
+    }
+
+    #[test]
+    fn pipeline_and_loop_encoding() {
+        let data = r#"[["pipe",true,[[["status",0]],[["while",[["read",true,false,null,["x"]]],[["break",1]]]]]]]"#;
+        assert!(decode(data).unwrap().may_wait());
+        for invalid in [
+            r#"[["pipe",false,[[]]]]"#,
+            r#"[["pipe",1,[[],[]]]]"#,
+            r#"[["while",null,[]]]"#,
+            r#"[["break",0]]"#,
+            r#"[["return",256]]"#,
+            r#"[["read",false,true,null,["x=y"]]]"#,
+            r#"[["redirect",true,[["<",0]],[]]]"#,
+            r#"[["environment",[["bad?","x"]],[]]]"#,
+        ] {
+            assert!(decode(invalid).is_none(), "{invalid}");
         }
     }
 

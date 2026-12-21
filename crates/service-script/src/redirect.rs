@@ -1,5 +1,4 @@
-//! Redirections belong to one command. Only the process about to exec
-//! or exit may replace descriptors, including descriptors passed by PID 1.
+//! Temporary shell redirects and permanent command redirects.
 
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io;
@@ -85,6 +84,12 @@ pub(super) fn duplicate(source: RawFd, destination: RawFd) -> io::Result<()> {
 /// Preserve destinations until every redirect of a conditional exec has
 /// succeeded. Protected copies must never become sources of later dups.
 pub(super) fn try_exec(redirects: &[Redirect], tmp: &OsStr) -> io::Result<()> {
+    save(redirects, tmp).map(drop)
+}
+
+pub(super) struct Saved(Vec<(RawFd, Option<OwnedFd>)>);
+
+pub(super) fn save(redirects: &[Redirect], tmp: &OsStr) -> io::Result<Saved> {
     let mut saved = Vec::new();
     for r in redirects {
         let fd = match r {
@@ -97,26 +102,33 @@ pub(super) fn try_exec(redirects: &[Redirect], tmp: &OsStr) -> io::Result<()> {
         if saved.iter().any(|(other, _)| *other == fd) {
             continue;
         }
-        let copy = match sys::dup_above(fd, 3) {
+        let copy = match sys::dup_above(fd, 10) {
             Ok(copy) => Some(protect(copy, redirects)?),
             Err(e) if e.raw_os_error() == Some(libc::EBADF) => None,
             Err(e) => return Err(e),
         };
         saved.push((fd, copy));
     }
-    let result = apply(redirects, tmp);
-    if result.is_err() {
-        for (fd, copy) in saved {
+    let saved = Saved(saved);
+    if let Err(error) = apply(redirects, tmp) {
+        saved.restore()?;
+        return Err(error);
+    }
+    Ok(saved)
+}
+
+impl Saved {
+    pub(super) fn restore(self) -> io::Result<()> {
+        for (fd, copy) in self.0 {
             if let Some(copy) = copy {
                 duplicate(copy.as_raw_fd(), fd)?;
             } else {
-                // SAFETY: this descriptor was closed before the redirects,
-                // and no Rust owner retains it after apply returns.
+                // SAFETY: this descriptor was closed before redirection.
                 unsafe { libc::close(fd) };
             }
         }
+        Ok(())
     }
-    result
 }
 
 pub(super) fn apply(redirects: &[Redirect], tmp: &OsStr) -> io::Result<()> {

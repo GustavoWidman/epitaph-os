@@ -2,7 +2,7 @@
 set -eu
 suite=$(cat /etc/test-suite)
 for unit in program-bounding program-ambient program-secure program-pam program-root program-notify program-file \
-            linger-users program-control program-once program-env program-access-root program-access-visitor \
+            program-pipeline linger-users program-control program-once program-env program-access-root program-access-visitor \
             program-handled program-interrupted program-input program-document \
             program-echo program-filtered program-fallback \
             program-open-failure program-write-failure; do
@@ -58,6 +58,12 @@ if [ "$suite" = nixos ]; then
     grep -F program-notify "/proc/$main/comm"
 fi
 systemctl stop program-notify.service
+
+systemctl start program-pipeline.service
+grep -Fx one /run/program-lines
+# ls itself opens descriptor 3 for the directory it is listing.
+test "$(cat /run/program-pipe-fds)" = "$(printf '0\n1\n2\n3')"
+test "$(cat /run/program-loop-fds)" = "$(printf '0\n1\n2\n3\none')"
 
 # A single match needs no sorting, even under the default NixOS locale.
 touch /var/lib/systemd/linger/.stale

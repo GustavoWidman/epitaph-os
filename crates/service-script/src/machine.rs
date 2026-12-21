@@ -1,23 +1,30 @@
 //! Status is separate from leaving the current shell. The compiler marks
 //! each errexit site after inlining functions in their calling context.
-use super::{sys, Expanded, Failure, Step as _, Variables, EXEC};
+use super::{Expanded, Failure, Step as _, Variables, EXEC};
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::io::{self, Write};
+
+use super::process::{child, pipeline};
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::sync::atomic::Ordering;
 use unit::config::program::{Command, Comparison, Item, Mode, Part, Program, Redirect, Step, Word};
 use unit::value::Exit;
 
-fn status(exit: Exit) -> i32 {
+pub(super) fn status(exit: Exit) -> i32 {
     match exit {
         Exit::Status(code) => code,
         Exit::Signal { signal, .. } => 128 + signal,
     }
 }
 
+type Frame = BTreeMap<String, (Option<OsString>, bool)>;
+
 struct Shell<F, L> {
+    frames: Vec<Frame>,
+    exported: BTreeSet<OsString>,
+    jump: Option<(bool, u32)>,
+    returning: bool,
     env: Variables,
     variables: Variables,
     status: i32,
@@ -40,6 +47,10 @@ pub(super) fn run(
 ) -> Result<i32, Failure> {
     let mut shell = Shell {
         env,
+        jump: None,
+        returning: false,
+        frames: Vec::new(),
+        exported: BTreeSet::new(),
         variables: Variables::new(),
         status: 0,
         stopped: false,
@@ -72,8 +83,8 @@ where
 
     fn set(&mut self, name: &str, value: OsString) {
         if !name.starts_with('@') {
-            if let Some(old) = self.env.get_mut(OsStr::new(name)) {
-                old.clone_from(&value);
+            if self.env.contains_key(OsStr::new(name)) || self.exported.contains(OsStr::new(name)) {
+                self.env.insert(name.into(), value.clone());
             }
         }
         self.variables.insert(name.into(), value);
@@ -112,16 +123,7 @@ where
                 tail,
             },
         };
-        let redirects: Vec<_> = redirects
-            .iter()
-            .map(|r| match r {
-                Redirect::Dup(to, from) => Redirect::Dup(*to, *from),
-                Redirect::Read(fd, w) => Redirect::Read(*fd, self.expand(w)),
-                Redirect::Write(fd, w) => Redirect::Write(*fd, self.expand(w)),
-                Redirect::Append(fd, w) => Redirect::Append(*fd, self.expand(w)),
-                Redirect::Here(fd, w) => Redirect::Here(*fd, self.expand(w)),
-            })
-            .collect();
+        let redirects = self.redirects(redirects);
         let tmp = self
             .value("TMPDIR")
             .unwrap_or(OsStr::new("/tmp"))
@@ -135,6 +137,38 @@ where
         } else {
             status(result)
         })
+    }
+
+    fn redirects(&self, redirects: &[Redirect<Word>]) -> Vec<Redirect<OsString>> {
+        redirects
+            .iter()
+            .map(|r| match r {
+                Redirect::Dup(to, from) => Redirect::Dup(*to, *from),
+                Redirect::Read(fd, w) => Redirect::Read(*fd, self.expand(w)),
+                Redirect::Write(fd, w) => Redirect::Write(*fd, self.expand(w)),
+                Redirect::Append(fd, w) => Redirect::Append(*fd, self.expand(w)),
+                Redirect::Here(fd, w) => Redirect::Here(*fd, self.expand(w)),
+            })
+            .collect()
+    }
+
+    fn leave_loop(&mut self) -> bool {
+        if let Some((again, levels)) = self.jump {
+            if levels == 1 {
+                self.jump = None;
+                self.stopped = false;
+                return !again;
+            }
+            self.jump = Some((again, levels - 1));
+        }
+        self.stopped
+    }
+
+    fn unset(&mut self, name: &str) {
+        let key = OsStr::new(name);
+        self.variables.remove(key);
+        self.env.remove(key);
+        self.exported.remove(key);
     }
 
     fn sequence(&mut self, steps: &[Step]) -> Result<i32, Failure> {
@@ -153,6 +187,133 @@ where
     fn step(&mut self, step: &Step) -> Result<i32, Failure> {
         Ok(match step {
             Step::Status(n) => *n,
+            Step::Jump(again, n) => {
+                self.jump = Some((*again, *n));
+                self.stopped = true;
+                0
+            }
+            Step::Return(code) => {
+                self.returning = true;
+                self.stopped = true;
+                code.unwrap_or(self.status)
+            }
+            Step::Function(body) => {
+                self.frames.push(Frame::new());
+                let result = self.sequence(body)?;
+                for (name, (value, export)) in self.frames.pop().unwrap() {
+                    self.unset(&name);
+                    if export {
+                        self.exported.insert(name.clone().into());
+                    }
+                    if let Some(value) = value {
+                        self.set(&name, value);
+                    }
+                }
+                if self.returning {
+                    self.returning = false;
+                    self.stopped = false;
+                }
+                result
+            }
+            Step::Local(name, word) | Step::Export(name, word) => {
+                let local = matches!(step, Step::Local(..));
+                let key = OsStr::new(name);
+                let previous = self.value(name).map(OsStr::to_owned);
+                let export = self.env.contains_key(key) || self.exported.contains(key);
+                let value = word.as_ref().map(|w| self.expand(w));
+                if local {
+                    let Some(frame) = self.frames.last_mut() else {
+                        return Ok(1);
+                    };
+                    if !frame.contains_key(name) {
+                        frame.insert(name.clone(), (previous, export));
+                        self.unset(name);
+                        if export {
+                            self.exported.insert(key.into());
+                        }
+                    }
+                } else {
+                    self.exported.insert(key.into());
+                    if let Some(old) = previous {
+                        self.env.insert(key.into(), old);
+                    }
+                }
+                if let Some(value) = value {
+                    self.set(name, value);
+                }
+                0
+            }
+            Step::Unset(name) => {
+                self.unset(name);
+                0
+            }
+            Step::Environment(bindings, body) => {
+                let old = self.env.clone();
+                for (name, value) in bindings {
+                    self.env.insert(name.into(), self.expand(value));
+                }
+                let result = self.sequence(body);
+                self.env = old;
+                result?
+            }
+            Step::Read(raw, nul, ifs, names) => {
+                let ifs = ifs
+                    .as_ref()
+                    .map(|w| self.expand(w))
+                    .or_else(|| self.value("IFS").map(OsStr::to_owned))
+                    .unwrap_or_else(|| " \t\n".into());
+                let (code, values) = super::input::read(*raw, *nul, ifs.as_bytes(), names.len());
+                if names.is_empty() {
+                    self.set("REPLY", values.into_iter().next().unwrap_or_default());
+                } else {
+                    for (name, value) in names.iter().zip(values) {
+                        self.set(name, value);
+                    }
+                }
+                code
+            }
+            Step::Redirect(checked, redirects, body) => {
+                let redirects = self.redirects(redirects);
+                let tmp = self.value("TMPDIR").unwrap_or(OsStr::new("/tmp"));
+                match super::redirect::save(&redirects, tmp) {
+                    Ok(saved) => {
+                        let result = self.sequence(body);
+                        saved
+                            .restore()
+                            .step(EXEC, || "restore descriptors".into())?;
+                        result?
+                    }
+                    Err(error) => {
+                        let _ = writeln!(io::stderr(), "redirection: {error}");
+                        self.stopped = *checked;
+                        1
+                    }
+                }
+            }
+            Step::Pipeline(fail, members) => {
+                pipeline(*fail, members, |member| self.child_body(member))?
+            }
+            Step::While(until, cond, body) => {
+                let mut last = 0;
+                loop {
+                    let code = self.sequence(cond)?;
+                    if self.stopped {
+                        if self.leave_loop() {
+                            last = code;
+                            break;
+                        }
+                        continue;
+                    }
+                    if (code == 0) == *until {
+                        break;
+                    }
+                    last = self.sequence(body)?;
+                    if self.leave_loop() {
+                        break;
+                    }
+                }
+                last
+            }
             Step::Exit(n) => {
                 self.stopped = true;
                 n.unwrap_or(self.status)
@@ -224,7 +385,7 @@ where
                 for value in words {
                     self.set(name, value);
                     result = self.sequence(body)?;
-                    if self.stopped {
+                    if self.leave_loop() {
                         break;
                     }
                 }
@@ -264,6 +425,12 @@ where
     }
 
     fn child_body(&mut self, body: &[Step]) -> Result<i32, Failure> {
+        if let [Step::Environment(bindings, body)] = body {
+            for (name, value) in bindings {
+                self.env.insert(name.into(), self.expand(value));
+            }
+            return self.child_body(body);
+        }
         // No shell needs to wait for a final ordinary external command.
         if let Some((
             Step::Run(mode @ (Mode::Try | Mode::Run), command @ Command::External(..), redirects),
@@ -278,64 +445,6 @@ where
         }
         self.sequence(body)
     }
-}
-
-fn child(
-    capture: bool,
-    run: impl FnOnce() -> Result<i32, Failure>,
-) -> Result<(i32, Vec<u8>), Failure> {
-    let pipe = capture
-        .then(sys::pipe)
-        .transpose()
-        .step(EXEC, || "capture pipe".into())?;
-    super::INTERRUPTED.store(false, Ordering::Relaxed);
-    super::on_interrupt(super::interrupt as *const () as libc::sighandler_t)?;
-    // SAFETY: just like an ordinary command, the child is single-threaded
-    // and terminates with execve or _exit, without unwinding the caller.
-    let pid = sys::check(unsafe { libc::fork() }).step(EXEC, || "fork shell".into())?;
-    if pid == 0 {
-        let result = (|| {
-            super::on_interrupt(libc::SIG_DFL)?;
-            if let Some((reader, writer)) = pipe {
-                drop(reader);
-                super::redirect::duplicate(writer.as_raw_fd(), 1)
-                    .step(EXEC, || "capture stdout".into())?;
-            }
-            run()
-        })();
-        match result {
-            Ok(code) => sys::exit(code),
-            Err(error) => {
-                let _ = writeln!(io::stderr(), "{}", error.problem);
-                sys::exit(error.status)
-            }
-        }
-    }
-    // Drain before waiting. A substitution may fill many pipe buffers.
-    let output = pipe.map(|(reader, writer)| {
-        drop(writer);
-        let mut bytes = Vec::new();
-        fs::File::from(reader).read_to_end(&mut bytes)?;
-        Ok::<_, io::Error>(bytes)
-    });
-    let result = sys::wait_child(pid).step(EXEC, || "wait for shell".into())?;
-    super::on_interrupt(libc::SIG_DFL)?;
-    if matches!(
-        result,
-        Exit::Signal {
-            signal: libc::SIGINT,
-            ..
-        }
-    ) && super::INTERRUPTED.load(Ordering::Relaxed)
-    {
-        sys::kill(std::process::id() as _, libc::SIGINT)
-            .step(EXEC, || "re-raise interrupt".into())?;
-    }
-    let bytes = output
-        .transpose()
-        .step(EXEC, || "read capture".into())?
-        .unwrap_or_default();
-    Ok((status(result), bytes))
 }
 
 fn compare(op: Comparison, a: &OsStr, b: &OsStr, double: bool) -> i32 {

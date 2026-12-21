@@ -82,7 +82,42 @@ fn steps(list: &[Step], arch: Personality, all: &impl Fn(&[Sysno]) -> bool) -> b
     };
     let capture = || in_child() && all(&[pipe2, fstat, lseek, read, duplicate]);
     let nested = |body: &[Step]| steps(body, arch, all);
+    let redirects_allowed = |redirects: &[Redirect<Word>]| {
+        redirects.iter().all(|r| {
+            if !all(&[duplicate]) {
+                return false;
+            }
+            match r {
+                Redirect::Dup(..) => true,
+                Redirect::Here(_, Word::Literal(text)) if text.is_empty() => all(&[open_file]),
+                Redirect::Here(..) => {
+                    // A pipe with reduced capacity may require a
+                    // temporary file even for a short document.
+                    all(&[
+                        pipe2,
+                        clock_gettime,
+                        if x86 { stat } else { newfstatat },
+                        faccessat2,
+                        open_file,
+                        fchmod,
+                        if x86 { unlink } else { unlinkat },
+                    ])
+                }
+                _ => all(&[open_file]),
+            }
+        })
+    };
     list.iter().all(|step| match step {
+        Step::While(_, cond, body) => nested(cond) && nested(body),
+        Step::Redirect(_, redirects, body) => redirects_allowed(redirects) && nested(body),
+        Step::Function(body) | Step::Environment(_, body) => nested(body),
+        Step::Pipeline(_, members) => {
+            in_child() && all(&[pipe2, duplicate]) && members.iter().all(|m| nested(m))
+        }
+        Step::Read(..) => all(&[read]),
+        Step::Jump(..) | Step::Return(_) | Step::Local(..) | Step::Export(..) | Step::Unset(_) => {
+            true
+        }
         Step::When(cond, yes, no) => nested(cond) && nested(yes) && nested(no),
         Step::List(_, left, right) => nested(left) && nested(right),
         Step::Check(body) | Step::Group(body) | Step::Not(body) => nested(body),
@@ -108,37 +143,13 @@ fn steps(list: &[Step], arch: Personality, all: &impl Fn(&[Sysno]) -> bool) -> b
         Step::Run(mode, command, redirects) => {
             // The status pipe and signal handler surround fork/wait.
             // musl's _Fork uses clone on arm64 and resets the TID address.
-            let echo = matches!(command, Command::Echo(_) | Command::EchoArgs(_));
+            let builtin = !matches!(command, Command::External(..));
             let launch = matches!(mode, Mode::Exec | Mode::TryExec)
-                || (echo && redirects.is_empty())
+                || builtin
                 || (in_child() && all(&[pipe2, read]));
             launch
                 && (!matches!(command, Command::External(..)) || all(&[execve]))
-                && redirects.iter().all(|r| {
-                    if !all(&[duplicate]) {
-                        return false;
-                    }
-                    match r {
-                        Redirect::Dup(..) => true,
-                        Redirect::Here(_, Word::Literal(text)) if text.is_empty() => {
-                            all(&[open_file])
-                        }
-                        Redirect::Here(..) => {
-                            // A pipe with reduced capacity may require a
-                            // temporary file even for a short document.
-                            all(&[
-                                pipe2,
-                                clock_gettime,
-                                if x86 { stat } else { newfstatat },
-                                faccessat2,
-                                open_file,
-                                fchmod,
-                                if x86 { unlink } else { unlinkat },
-                            ])
-                        }
-                        _ => all(&[open_file]),
-                    }
-                })
+                && redirects_allowed(redirects)
         }
     })
 }
@@ -207,6 +218,13 @@ mod tests {
             } else {
                 ("openat", "newfstatat", "dup3")
             };
+            let pipe = r#"[["pipe",true,[[["status",0]],[["read",true,false,null,["x"]]]]]]"#;
+            for call in ["pipe2", "wait4", "read", dup] {
+                assert!(!permits(pipe, call));
+            }
+            let redirected = r#"[["redirect",true,[[">",1,"out"]],[["status",0]]]]"#;
+            assert!(!permits(redirected, open));
+            assert!(permits(redirected, "pipe2"));
             assert!(!permits(file, open));
             assert!(!permits(file, dup));
             assert!(permits(replace, open));

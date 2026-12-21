@@ -98,6 +98,7 @@ FIELDS = {
     "DblQuoted": "Left Right Dollar Parts",
     "ParamExp": "Dollar Rbrace Short Param Excl Length Index Slice Repl Names Exp",
     "CmdSubst": "Left Right Stmts Last Backquotes TempFile ReplyVar",
+    "WhileClause": "WhilePos DoPos DonePos Until Cond CondLast Do DoLast",
     "IfClause": "Position ThenPos FiPos Cond CondLast Then ThenLast Else Last",
     "BinaryCmd": "OpPos Op X Y",
     "DeclClause": "Variant Args",
@@ -124,6 +125,7 @@ CHILD_TYPES = {
     "DeclClause": {"Variant": "Lit", "Args": "Assign"},
     "ParamExp": {"Param": "Lit"},
     "CmdSubst": {"Stmts": "Stmt"},
+    "WhileClause": {"Cond": "Stmt", "Do": "Stmt"},
     "IfClause": {"Cond": "Stmt", "Then": "Stmt", "Else": "IfClause"},
     "BinaryCmd": {"X": "Stmt", "Y": "Stmt"},
 }

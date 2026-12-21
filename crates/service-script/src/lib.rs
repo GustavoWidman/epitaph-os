@@ -1,7 +1,9 @@
 //! Run a folded wrapper with the service's credentials and locks in force.
 
 mod echo;
+mod input;
 mod machine;
+mod process;
 mod redirect;
 
 use std::collections::BTreeMap;
@@ -107,39 +109,50 @@ pub fn run<S: Into<OsString>>(
     let cwd = std::env::current_dir().step(EXEC, || "get working directory".into())?;
     env.insert("PWD".into(), cwd.into_os_string());
     machine::run(program, env, test, |mode, command, redirects, env, tmp| {
-        if let Expanded::Echo(text) = command {
-            if redirects.is_empty() {
-                return Ok(Exit::Status(echo(text)));
-            }
-        }
-        if let Expanded::External { path, argv, tail } = command {
-            let explicit = matches!(mode, Mode::Exec | Mode::TryExec);
-            if explicit || *tail {
-                // A failed redirect on a conditional exec can resume this
-                // shell, including its original environment and descriptors.
-                if mode == Mode::TryExec {
-                    if let Err(error) = redirect::try_exec(redirects, tmp) {
-                        let _ = writeln!(io::stderr(), "redirection: {error}");
-                        return Ok(Exit::Status(1));
-                    }
-                } else if !redirect(redirects, tmp) {
+        let Expanded::External { path, argv, tail } = command else {
+            let saved = match redirect::save(redirects, tmp) {
+                Ok(saved) => saved,
+                Err(error) => {
+                    let _ = writeln!(io::stderr(), "redirection: {error}");
                     return Ok(Exit::Status(1));
                 }
-            }
-            // Bash decrements SHLVL when a command replaces its shell.
-            // Only an explicit exec omits the command path in _.
-            if explicit {
-                env.remove(OsStr::new("_"));
+            };
+            let code = if let Expanded::Echo(text) = command {
+                echo(text)
             } else {
-                env.insert("_".into(), path.into());
-            }
-            let level = if explicit || *tail { "0" } else { "1" };
-            env.insert("SHLVL".into(), level.into());
-            if explicit || *tail {
-                return Err(execute(path, argv, env));
+                0
+            };
+            saved
+                .restore()
+                .step(EXEC, || "restore descriptors".into())?;
+            return Ok(Exit::Status(code));
+        };
+        let explicit = matches!(mode, Mode::Exec | Mode::TryExec);
+        if explicit || *tail {
+            // A failed redirect on a conditional exec can resume this
+            // shell, including its original environment and descriptors.
+            if mode == Mode::TryExec {
+                if let Err(error) = redirect::try_exec(redirects, tmp) {
+                    let _ = writeln!(io::stderr(), "redirection: {error}");
+                    return Ok(Exit::Status(1));
+                }
+            } else if !redirect(redirects, tmp) {
+                return Ok(Exit::Status(1));
             }
         }
-        launch(command, redirects, env, tmp)
+        // Bash decrements SHLVL when a command replaces its shell.
+        // Only an explicit exec omits the command path in _.
+        if explicit {
+            env.remove(OsStr::new("_"));
+        } else {
+            env.insert("_".into(), path.into());
+        }
+        let level = if explicit || *tail { "0" } else { "1" };
+        env.insert("SHLVL".into(), level.into());
+        if explicit || *tail {
+            return Err(execute(path, argv, env));
+        }
+        launch(path, argv, redirects, env, tmp)
     })
 }
 
@@ -197,16 +210,12 @@ fn on_interrupt(handler: libc::sighandler_t) -> Result<(), Failure> {
 }
 
 fn launch(
-    command: &Expanded,
+    path: &str,
+    argv: &[OsString],
     redirects: &[Redirect],
     env: &Variables,
     tmp: &OsStr,
 ) -> Result<Exit, Failure> {
-    let path = match command {
-        Expanded::External { path, .. } => path.as_str(),
-        Expanded::Echo(_) => "echo",
-        Expanded::Noop => ":",
-    };
     // A program can itself exit 203. Distinguish that from an exec error
     // even for commands whose ordinary failures are ignored.
     let (reader, writer) = sys::pipe().step(EXEC, || format!("make exec pipe for {path}"))?;
@@ -227,11 +236,7 @@ fn launch(
         if !redirect(redirects, tmp) {
             sys::exit(1);
         }
-        let failure = match command {
-            Expanded::External { argv, .. } => execute(path, argv, env),
-            Expanded::Noop => sys::exit(0),
-            Expanded::Echo(text) => sys::exit(echo(text)),
-        };
+        let failure = execute(path, argv, env);
         let _ = sys::write_all(writer.as_raw_fd(), b"!");
         let _ = writeln!(io::stderr(), "{}", failure.problem);
         sys::exit(EXEC);
@@ -245,11 +250,7 @@ fn launch(
     let exit = sys::wait_child(pid).step(EXEC, || format!("wait for {path}"))?;
     on_interrupt(libc::SIG_DFL)?;
     if let Exit::Signal { signal, .. } = exit {
-        // Bash runs builtins in the shell itself. A fatal signal during
-        // one also ends the service process, even with an ignored status.
-        if !matches!(command, Expanded::External { .. })
-            || (signal == libc::SIGINT && INTERRUPTED.load(Ordering::Relaxed))
-        {
+        if signal == libc::SIGINT && INTERRUPTED.load(Ordering::Relaxed) {
             sys::kill(std::process::id() as _, signal)
                 .step(EXEC, || format!("re-raise signal {signal}"))?;
         }
