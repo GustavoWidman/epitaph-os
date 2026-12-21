@@ -1128,7 +1128,7 @@ esac
             'f() { local -a a; a+=(x); }; f', 'f() { declare -a a=(1 2); }; f', 'HOME+=(a)', 'a=(x); echo "$((a))"', 'a+=(x); [[ a -eq 1 ]]',
             'tool >(tool copy)', 'x=<(true)', 'for i in <(true); do :; done', '[[ -e <(true) ]]', 'a=(<(true)); a+=(b)',
             'set -x; tool <(true)', 'tool $x<(true)', 'x=a:~/b', 'echo x=~', 'echo ~$x', 'echo ~"/a"', 'echo ${x:-~}', '[[ $x == ~ ]]', 'echo ${x^^a}',
-            'a=(b c); echo "${#a}"', 'declare -a a=($x); echo "${a:-none}"', 'echo "${x:n++}"', 'tool copy <<END\n${x:1}\nEND', 'echo "${x:(n=2)}"', 'echo "${x:1:$(echo 1)}"',
+            "x=abc; p='#a'; a=(${x:$p:99} b)", 'a=(b c); echo "${#a}"', 'declare -a a=($x); echo "${a:-none}"', 'echo "${x:n++}"', 'tool copy <<END\n${x:1}\nEND', 'echo "${x:(n=2)}"', 'echo "${x:1:$(echo 1)}"',
             "trap 'echo $1' EXIT", "trap 'echo \"$*\"' EXIT", "trap 'echo $((1/0))' EXIT", "trap 'exit a b' EXIT", "trap 'return' EXIT",
             "trap 'echo \"${a[@]}\"' EXIT; a=(x)", "trap 'set -e' EXIT", "trap 'echo a' EXIT; set -e", "trap 'echo a' TERM",
             "trap 'echo a' EXIT TERM", "trap", "trap -p", "trap \"$x\" EXIT", "trap 'trap - EXIT' EXIT", "trap f EXIT; f() { true; }",

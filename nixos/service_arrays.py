@@ -3,6 +3,7 @@
 import re
 
 from job_script import Keep
+from service_flow import discards
 from service_redirects import Redirects
 from service_words import mutates
 from snippets import literal
@@ -89,6 +90,8 @@ class Arrays(Redirects):
             with self.expanded():
                 for elem in elems:
                     values.extend(self.word(self.tilde(elem["Value"])))
+            if discards(body):
+                raise Keep("error in an array assignment")
             self.program.append(["array", name, slot, values])
         # The status is that of the last substitution in the elements.
         if any(step[0] in ("capture", "read-file", "param") for step in body):
@@ -177,6 +180,8 @@ class Arrays(Redirects):
                 if "Index" in elem:
                     raise Keep("indexed array assignment")
                 values.extend(self.word(elem["Value"]))
+        if discards(self.program[start:]):
+            raise Keep("error in an array assignment")
         if any(not isinstance(v, str) for v in values):
             slot, length = self.slot("%"), self.slot()
             self.program.append(["values", slot, length, values])
