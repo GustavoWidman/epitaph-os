@@ -6,7 +6,9 @@ import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
+from snippets import parse_bash
 from unit_scripts import Closure, PHASES, convert, rewrite
 
 
@@ -141,6 +143,25 @@ true; :; exec tool end;'''
                 with self.subTest(setting=setting):
                     self.check(str(self.tool), settings=setting + "\n", reason="custom shell environment")
         self.check("tool", [f"@{self.tool} tool"], settings="Environment=LABEL=EXECIGNORE\n")
+
+    def test_unknown_parser_fields(self):
+        body = "tool >out"
+        parsed = parse_bash(PLAIN + body + "\n")
+        tree = json.loads(parsed.stdout)
+        stmt = tree["Stmts"][-1]
+        stmt["Redirects"] = stmt.pop("Redirs")
+        parsed.stdout = json.dumps(tree)
+        with patch("job_script.parse_bash", return_value=parsed):
+            self.check(body, reason="unknown shfmt Stmt field Redirects at line 4")
+
+        body = 'if test -n hello; then tool "abc"; fi'
+        parsed = parse_bash(PLAIN + body + "\n")
+        tree = json.loads(parsed.stdout)
+        call = tree["Stmts"][-1]["Cmd"]["Then"][0]["Cmd"]
+        call["Args"][1]["Parts"][0]["Parts"][0]["Expansion"] = True
+        parsed.stdout = json.dumps(tree)
+        with patch("job_script.parse_bash", return_value=parsed):
+            self.check(body, reason="unknown shfmt Lit field Expansion at line 4")
 
     def test_service_semantics(self):
         self.check("tool", header="#!/bin/bash\nset -e\n\n", reason="unrecognized makeJobScript header")
