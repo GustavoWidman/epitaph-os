@@ -96,10 +96,6 @@ pub(super) fn value(config: &Config, family: Family, whose: Whose, at: usize) ->
         }
         .get(V4::ALL[at]),
         Family::V6 => match (whose, link) {
-            // It is the interface's until somebody sets another.
-            (_, Some(link)) if V6::ALL[at] == V6::Mtu && !link.conf6.is_chosen(at) => {
-                return i32::try_from(link.mtu).ok();
-            }
             (_, Some(link)) => link.conf6,
             (Whose::All, _) => config.conf6.all,
             _ => config.conf6.default,

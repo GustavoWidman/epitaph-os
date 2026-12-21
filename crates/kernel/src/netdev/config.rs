@@ -194,6 +194,15 @@ impl Link {
         }
     }
 
+    /// The IPv6 MTU can be smaller than the device MTU.
+    pub fn ip_mtu(&self, dst: IpAddr) -> usize {
+        if dst.is_ipv6() {
+            self.mtu.min(self.conf6.get(V6::Mtu) as usize)
+        } else {
+            self.mtu
+        }
+    }
+
     pub fn is_up(&self) -> bool {
         self.flags & flags::UP != 0
     }
@@ -574,14 +583,15 @@ impl Config {
         let link = self.link(oif).filter(|link| link.is_up());
         let link = link.ok_or(NoRoute::Network)?;
         let metrics = route.metrics();
+        let limit = link.ip_mtu(flow.dst);
         Ok(Path {
             kind,
             oif,
             gateway,
             prefsrc: route.prefsrc,
             mtu: match metrics[rtax::MTU] {
-                0 => link.mtu,
-                mtu => link.mtu.min(mtu as usize),
+                0 => limit,
+                mtu => limit.min(mtu as usize),
             },
             advmss: metrics[rtax::ADVMSS] as usize,
         })
@@ -620,7 +630,7 @@ impl Config {
             oif,
             gateway: None,
             prefsrc: None,
-            mtu: link.mtu,
+            mtu: link.ip_mtu(dst),
             advmss: 0,
         })
     }
@@ -770,6 +780,7 @@ impl Draft {
     pub fn add_link(&mut self, mut link: Link) {
         link.conf4 = self.config.conf4.of_new();
         link.conf6 = self.config.conf6.of_new();
+        link.conf6.set(V6::Mtu, link.mtu as i32);
         link.secret = self.config.default_secret;
         if link.secret.is_some() {
             link.conf6.set(V6::AddrGenMode, 2);
@@ -1213,6 +1224,19 @@ impl Draft {
     /// addresses and routes with `disable_ipv6`, and gets those every
     /// interface has back without; a router forgets the routers it heard.
     pub fn configure_v6(&mut self, whose: Whose, setting: V6, value: i32) -> Result<(), Errno> {
+        if setting == V6::HopLimit && !(1..=255).contains(&value) {
+            return Err(Errno::EINVAL);
+        }
+        if setting == V6::Mtu {
+            if value < 1280 {
+                return Err(Errno::EINVAL);
+            }
+            if let Whose::Interface(index) = whose {
+                if value as usize > self.link_mut(index)?.mtu {
+                    return Err(Errno::EINVAL);
+                }
+            }
+        }
         if setting == V6::AddrGenMode && !(0..=3).contains(&value) {
             return Err(Errno::EINVAL);
         }
@@ -1399,6 +1423,7 @@ impl Draft {
         let link = self.link_mut(index)?;
         if link.mtu != mtu {
             link.mtu = mtu;
+            link.conf6.set(V6::Mtu, mtu as i32);
             let interface = link.interface.clone();
             self.change_link(index);
             self.effects.push(Effect::Follow(interface, None));
@@ -1612,6 +1637,18 @@ impl Draft {
             return;
         }
         let on = |setting| link.conf6.get(setting) != 0;
+        if let Ok(current) = self.link_mut(index) {
+            if on(V6::AcceptRaDefrtr) && advert.hop_limit != 0 {
+                current.conf6.set(V6::HopLimit, i32::from(advert.hop_limit));
+            }
+            if let Some(mtu) = advert
+                .mtu
+                .filter(|&mtu| on(V6::AcceptRaMtu) && (1280..=link.mtu as u32).contains(&mtu))
+            {
+                current.conf6.set(V6::Mtu, mtu as i32);
+            }
+            self.dirty = current.conf6 != link.conf6 || self.dirty;
+        }
         let any = Prefix::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0).expect("a prefix");
         let default = Route {
             gateway: Some(IpAddr::V6(router)),
@@ -1951,6 +1988,7 @@ impl Net {
             ..Config::default()
         };
         lo.conf4 = config.conf4.of_new();
+        lo.conf6.set(V6::Mtu, lo.mtu as i32);
         lo.conf6.set(V6::AcceptDad, -1);
         lo.conf6.set(V6::UseTempaddr, -1);
         config.links.push(lo);

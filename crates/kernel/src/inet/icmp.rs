@@ -264,7 +264,13 @@ pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
         let route = Route {
             src: from,
             dst: datagram.src,
-            ttl: settings.default_ttl(),
+            ttl: if v6 {
+                net.config().link(index).map_or(super::DEFAULT_TTL, |l| {
+                    l.conf6.get(net::conf::V6::HopLimit) as u8
+                })
+            } else {
+                settings.default_ttl()
+            },
             tos: datagram.tos,
             dont_fragment: false,
             offload: false,
@@ -842,7 +848,7 @@ impl RawSocket {
         let route = Route {
             src,
             dst,
-            ttl: options.ttl_to(dst),
+            ttl: options.ttl_to(dst, &path),
             tos: options.tos,
             dont_fragment: whole,
             offload: false,

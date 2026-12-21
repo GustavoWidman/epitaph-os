@@ -852,7 +852,7 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
             IPV6_UNICAST_IF => options.unicast_if6.to_be_bytes().to_vec(),
             IPV6_V6ONLY => int(options.v6only.into()),
             IPV6_ADDR_PREFERENCES => int(options.preferences.bits().into()),
-            IPV6_UNICAST_HOPS => int(options.ttl.into()),
+            IPV6_UNICAST_HOPS => int(options.unicast_hops.unwrap_or(inet::DEFAULT_TTL).into()),
             IPV6_TCLASS => int(options.tos.into()),
             IPV6_MTU => path_mtu(&socket)?,
             IPV6_MULTICAST_HOPS => int(options.multicast6.hops.into()),
@@ -1389,11 +1389,11 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
             }
             IPV6_UNICAST_HOPS => {
                 let hops = match read_int(value, length)? {
-                    -1 => inet::DEFAULT_TTL,
-                    hops @ 0..=255 => hops as u8,
+                    -1 => None,
+                    hops @ 0..=255 => Some(hops as u8),
                     _ => return Err(Errno::EINVAL),
                 };
-                set_common(&socket, |options| options.ttl = hops);
+                set_common(&socket, |options| options.unicast_hops = hops);
             }
             IPV6_TCLASS => {
                 let class = read_int(value, length)?;
