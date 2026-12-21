@@ -14,6 +14,7 @@ epitaph = { path = "../epitaph" }
 libc = "0.2"
 journal = { path = "../journal" }
 unit = { path = "../../crates/unit" }
+service-script = { path = "../../crates/service-script" }
 
 [workspace]
 

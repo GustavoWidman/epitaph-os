@@ -1,6 +1,10 @@
 //! The system calls the program makes, with errors as `io::Error`.
 
-use std::ffi::{CStr, CString};
+pub use service_script::sys::{
+    c_string, check, dup_above, execve, exit, exit_of, kill, owned, pipe, retry, set_cloexec,
+    write_all,
+};
+use std::ffi::CStr;
 use std::io;
 use std::mem::{self, MaybeUninit};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -8,20 +12,6 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use unit::journal::SourceTime;
 use unit::manager::{Clock, Pid};
 use unit::value::{Exit, Usec, SEC};
-
-/// Turns the `-1` of a failed call into the error it set.
-pub fn check(result: libc::c_int) -> io::Result<libc::c_int> {
-    match result {
-        -1 => Err(io::Error::last_os_error()),
-        result => Ok(result),
-    }
-}
-
-/// Takes the descriptor a call returned.
-pub fn owned(result: libc::c_int) -> io::Result<OwnedFd> {
-    // SAFETY: a descriptor the kernel has just returned has no other owner.
-    check(result).map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
-}
 
 pub fn ids() -> (u32, u32) {
     // SAFETY: neither call takes pointers or can fail.
@@ -44,22 +34,6 @@ pub fn parent_user_namespace(namespace: &impl AsRawFd) -> io::Result<OwnedFd> {
 pub fn pidfd_open(pid: Pid) -> io::Result<OwnedFd> {
     // SAFETY: pidfd_open takes a numeric PID and flags, with no pointers.
     owned(unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) } as libc::c_int)
-}
-
-/// Makes a call again for as long as a signal interrupts it.
-pub fn retry<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    loop {
-        match call() {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            result => return result,
-        }
-    }
-}
-
-/// `text` for the kernel; what follows a NUL in it is lost.
-pub fn c_string(text: &str) -> CString {
-    let end = text.find('\0').unwrap_or(text.len());
-    CString::new(&text[..end]).expect("no NUL before its first")
 }
 
 pub fn clock() -> Clock {
@@ -193,29 +167,6 @@ pub fn reap() -> Option<(Pid, Exit)> {
     (pid > 0).then(|| (pid, exit_of(status)))
 }
 
-/// Wait only for the command the service child just started.
-pub fn wait_child(pid: Pid) -> io::Result<Exit> {
-    let mut status = 0;
-    // SAFETY: the status word is writable for the duration of waitpid.
-    retry(|| check(unsafe { libc::waitpid(pid, &mut status, 0) }))?;
-    Ok(exit_of(status))
-}
-
-fn exit_of(status: i32) -> Exit {
-    match libc::WIFSIGNALED(status) {
-        true => Exit::Signal {
-            signal: libc::WTERMSIG(status),
-            core: libc::WCOREDUMP(status),
-        },
-        false => Exit::Status(libc::WEXITSTATUS(status)),
-    }
-}
-
-pub fn kill(pid: Pid, signal: i32) -> io::Result<()> {
-    // SAFETY: no pointers.
-    check(unsafe { libc::kill(pid, signal) }).map(drop)
-}
-
 pub fn mount(
     what: &str,
     place: &str,
@@ -266,15 +217,6 @@ pub fn socket_pair(kind: i32) -> io::Result<(OwnedFd, OwnedFd)> {
             0,
             pair.as_mut_ptr(),
         ))?;
-        Ok((OwnedFd::from_raw_fd(pair[0]), OwnedFd::from_raw_fd(pair[1])))
-    }
-}
-
-pub fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut pair = [-1; 2];
-    // SAFETY: as above.
-    unsafe {
-        check(libc::pipe2(pair.as_mut_ptr(), libc::O_CLOEXEC))?;
         Ok((OwnedFd::from_raw_fd(pair[0]), OwnedFd::from_raw_fd(pair[1])))
     }
 }
@@ -522,19 +464,6 @@ pub fn glob(pattern: &str) -> Vec<String> {
     }
 }
 
-/// Writes all of `text` to a descriptor, or as much as it takes.
-pub fn write_all(fd: RawFd, mut bytes: &[u8]) -> io::Result<()> {
-    while !bytes.is_empty() {
-        let written = retry(|| {
-            // SAFETY: the pointer and length are those of `bytes`.
-            let count = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
-            usize::try_from(count).map_err(|_| io::Error::last_os_error())
-        })?;
-        bytes = &bytes[written..];
-    }
-    Ok(())
-}
-
 pub fn hostname() -> String {
     let mut name = [0u8; 256];
     // SAFETY: the length is that of `name`, whose last byte stays NUL.
@@ -666,13 +595,6 @@ pub fn system_bus() -> io::Result<std::os::unix::net::UnixStream> {
     Ok(fd.into())
 }
 
-/// Sets or clears `FD_CLOEXEC` on an open descriptor.
-pub fn set_cloexec(fd: RawFd, on: bool) -> io::Result<()> {
-    let flags = if on { libc::FD_CLOEXEC } else { 0 };
-    // SAFETY: `F_SETFD` takes only an integer flag.
-    check(unsafe { libc::fcntl(fd, libc::F_SETFD, flags) }).map(drop)
-}
-
 /// Claims ownership of a descriptor inherited across `execve` and restores
 /// `FD_CLOEXEC` on it. Fails with `EBADF` if `fd` is not open.
 pub fn inherited_fd(fd: RawFd) -> io::Result<OwnedFd> {
@@ -685,41 +607,11 @@ pub fn inherited_fd(fd: RawFd) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// Duplicates `fd` to the lowest free number at or above `min`, with `FD_CLOEXEC`.
-pub fn dup_above(fd: RawFd, min: RawFd) -> io::Result<OwnedFd> {
-    // SAFETY: `F_DUPFD_CLOEXEC` takes only a minimum descriptor number.
-    owned(unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, min) })
-}
-
 /// Creates an anonymous in-memory file with `MFD_CLOEXEC`.
 pub fn memfd(name: &str) -> io::Result<OwnedFd> {
     let name = c_string(name);
     // SAFETY: `name` is a live NUL-terminated string.
     owned(unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) })
-}
-
-/// Replaces this process image with `program`. Returns only on error.
-pub fn execve(program: &str, arguments: &[String], environment: &[String]) -> io::Error {
-    let pointers = |strings: &[CString]| -> Vec<*const libc::c_char> {
-        strings
-            .iter()
-            .map(|string| string.as_ptr())
-            .chain([std::ptr::null()])
-            .collect()
-    };
-    let path = c_string(program);
-    let arguments: Vec<CString> = arguments.iter().map(|text| c_string(text)).collect();
-    let environment: Vec<CString> = environment.iter().map(|text| c_string(text)).collect();
-    // SAFETY: `path`, `arguments`, `environment`, and both null-terminated
-    // pointer arrays outlive the `execve` call.
-    unsafe {
-        libc::execve(
-            path.as_ptr(),
-            pointers(&arguments).as_ptr(),
-            pointers(&environment).as_ptr(),
-        );
-    }
-    io::Error::last_os_error()
 }
 
 /// Returns the calling process's current supplementary group IDs.
@@ -763,10 +655,4 @@ pub fn ambient_capabilities() -> u64 {
         }
     }
     mask
-}
-
-/// Terminates this process immediately without running exit handlers.
-pub fn exit(status: i32) -> ! {
-    // SAFETY: `_exit` terminates the current process with `status`.
-    unsafe { libc::_exit(status) }
 }

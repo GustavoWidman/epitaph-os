@@ -1,0 +1,13 @@
+//! Run a fixture in the environment and directory supplied by the test.
+use std::{env, fs};
+use unit::config::program::Program;
+
+fn main() {
+    let data = fs::read_to_string(env::args_os().nth(1).unwrap()).unwrap();
+    let program = Program::decode_in(&data, "", 1, "/").expect("invalid service program");
+    let status = service_script::run(&program, env::vars().collect()).unwrap_or_else(|error| {
+        eprintln!("{}", error.problem);
+        error.status
+    });
+    service_script::sys::exit(status);
+}

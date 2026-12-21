@@ -160,6 +160,7 @@
           pkgs.e2fsprogs
           pkgs.xz
         ];
+        scriptTestPackages = [ pkgs.shfmt pkgs.bash ];
         lintPackages = [ pkgs.actionlint pkgs.shellcheck ];
         # The C compiler for the `abi` tests and the translator's test inputs.
         clangShellHook = ''
@@ -243,7 +244,7 @@
 
         # What the host tests need.
         devShells.ci-unit = pkgs.mkShell {
-          packages = [ (rustToolchain [ ]) ] ++ imagePackages;
+          packages = [ (rustToolchain [ ]) ] ++ imagePackages ++ scriptTestPackages;
           shellHook = abiShellHook + imageShellHook;
         };
 
@@ -263,7 +264,7 @@
             nasm
             nushell
             just
-          ]) ++ imagePackages ++ lintPackages;
+          ]) ++ imagePackages ++ lintPackages ++ scriptTestPackages;
 
           shellHook = ''
             export RUST_SRC_PATH="${toolchain}/lib/rustlib/src/rust/library"

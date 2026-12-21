@@ -1,0 +1,132 @@
+//! Unix process and descriptor operations shared with the service manager.
+use std::ffi::CString;
+use std::io;
+use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+use unit::manager::Pid;
+use unit::value::Exit;
+
+/// Turns the `-1` of a failed call into the error it set.
+pub fn check(result: libc::c_int) -> io::Result<libc::c_int> {
+    match result {
+        -1 => Err(io::Error::last_os_error()),
+        result => Ok(result),
+    }
+}
+
+/// Takes the descriptor a call returned.
+pub fn owned(result: libc::c_int) -> io::Result<OwnedFd> {
+    // SAFETY: a descriptor the kernel has just returned has no other owner.
+    check(result).map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Makes a call again for as long as a signal interrupts it.
+pub fn retry<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match call() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
+}
+
+/// `text` for the kernel; what follows a NUL in it is lost.
+pub fn c_string(text: &str) -> CString {
+    let end = text.find('\0').unwrap_or(text.len());
+    CString::new(&text[..end]).expect("no NUL before its first")
+}
+
+/// Wait only for the command the service child just started.
+pub fn wait_child(pid: Pid) -> io::Result<Exit> {
+    let mut status = 0;
+    // SAFETY: the status word is writable for the duration of waitpid.
+    retry(|| check(unsafe { libc::waitpid(pid, &mut status, 0) }))?;
+    Ok(exit_of(status))
+}
+
+pub fn exit_of(status: i32) -> Exit {
+    match libc::WIFSIGNALED(status) {
+        true => Exit::Signal {
+            signal: libc::WTERMSIG(status),
+            core: libc::WCOREDUMP(status),
+        },
+        false => Exit::Status(libc::WEXITSTATUS(status)),
+    }
+}
+
+pub fn kill(pid: Pid, signal: i32) -> io::Result<()> {
+    // SAFETY: no pointers.
+    check(unsafe { libc::kill(pid, signal) }).map(drop)
+}
+
+pub fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut pair = [-1; 2];
+    // SAFETY: the kernel writes two fresh descriptors into pair.
+    unsafe {
+        #[cfg(target_os = "linux")]
+        check(libc::pipe2(pair.as_mut_ptr(), libc::O_CLOEXEC))?;
+        #[cfg(not(target_os = "linux"))]
+        check(libc::pipe(pair.as_mut_ptr()))?;
+        let fds = (OwnedFd::from_raw_fd(pair[0]), OwnedFd::from_raw_fd(pair[1]));
+        #[cfg(not(target_os = "linux"))]
+        for fd in pair {
+            set_cloexec(fd, true)?;
+        }
+        Ok(fds)
+    }
+}
+
+/// Writes all of `text` to a descriptor, or as much as it takes.
+pub fn write_all(fd: RawFd, mut bytes: &[u8]) -> io::Result<()> {
+    while !bytes.is_empty() {
+        let written = retry(|| {
+            // SAFETY: the pointer and length are those of `bytes`.
+            let count = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
+            usize::try_from(count).map_err(|_| io::Error::last_os_error())
+        })?;
+        bytes = &bytes[written..];
+    }
+    Ok(())
+}
+
+/// Sets or clears `FD_CLOEXEC` on an open descriptor.
+pub fn set_cloexec(fd: RawFd, on: bool) -> io::Result<()> {
+    let flags = if on { libc::FD_CLOEXEC } else { 0 };
+    // SAFETY: `F_SETFD` takes only an integer flag.
+    check(unsafe { libc::fcntl(fd, libc::F_SETFD, flags) }).map(drop)
+}
+
+/// Duplicates `fd` to the lowest free number at or above `min`, with `FD_CLOEXEC`.
+pub fn dup_above(fd: RawFd, min: RawFd) -> io::Result<OwnedFd> {
+    // SAFETY: `F_DUPFD_CLOEXEC` takes only a minimum descriptor number.
+    owned(unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, min) })
+}
+
+/// Replaces this process image with `program`. Returns only on error.
+pub fn execve(program: &str, arguments: &[String], environment: &[String]) -> io::Error {
+    let pointers = |strings: &[CString]| -> Vec<*const libc::c_char> {
+        strings
+            .iter()
+            .map(|string| string.as_ptr())
+            .chain([std::ptr::null()])
+            .collect()
+    };
+    let path = c_string(program);
+    let arguments: Vec<CString> = arguments.iter().map(|text| c_string(text)).collect();
+    let environment: Vec<CString> = environment.iter().map(|text| c_string(text)).collect();
+    // SAFETY: `path`, `arguments`, `environment`, and both null-terminated
+    // pointer arrays outlive the `execve` call.
+    unsafe {
+        libc::execve(
+            path.as_ptr(),
+            pointers(&arguments).as_ptr(),
+            pointers(&environment).as_ptr(),
+        );
+    }
+    io::Error::last_os_error()
+}
+
+/// Terminates this process immediately without running exit handlers.
+pub fn exit(status: i32) -> ! {
+    // SAFETY: `_exit` terminates the current process with `status`.
+    unsafe { libc::_exit(status) }
+}
