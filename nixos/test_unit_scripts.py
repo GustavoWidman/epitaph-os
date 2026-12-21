@@ -926,6 +926,7 @@ esac
         for body in [
             'f() { f; }; f',
             '((a[1]++))', 'printf "%f" 2', 'echo ~root',
+            'echo "${BASH_VERSION%%.*}"', 'echo "${BASH_VERSION:-none}"', 'x=${#BASH_VERSION}', '((BASH_SUBSHELL == 0))',
             'cd ""', 'cd .', 'cd dir/..', 'cd ./dir',
             *[f'for i in {pattern}; do echo "$i"; done'
               for pattern in ("[[:upper:]]", "[[.a.]]", "[[=a=]]")],
