@@ -1077,7 +1077,7 @@ esac
     def test_strings(self):
         cases = [
             'x=abcdef; n=2; tool "${x:n}" "${x:$n:2}" "${x: -3}" "${x: -3:2}" "${x:1:-2}" "${x:9}" "${x:6}" "${x:0:99}" ${x:n+1}',
-            'x=abc; echo "${x:1:-3}"; echo no', 'x=abc; echo "${x:1/0}"; echo no', 'x=abc; echo "${x:9:1/0}${unset:1/0}"',
+            'x=abc; echo "${x:1:-3}"; echo no', 'x=abc; echo "${x:1/0}"; echo no', 'x=abc; echo "${x:9:1/0}${unset:1/0}"', '#strict\nx=abc; unset y; echo "${x:9:y}"; echo "${x:1:y}"; echo no',
             'x=éàb; tool "${x:1}" "${x:0:1}" "${x: -1}" "${x^}" "${x^^}" "${#x}"',
             "x='a b c'; tool ${x:1} \"${x:1:3}\" pre${x: -1}post; tool copy <<<${x:2}",
             'x="hello World"; tool "${x^}" "${x^^}" "${x,}" "${x,,}" ${x^^}; x=; tool "${x^}" "${x,,}" "${x:0:1}"',
@@ -1124,7 +1124,7 @@ esac
             'f() { local -a a; a+=(x); }; f', 'f() { declare -a a=(1 2); }; f', 'HOME+=(a)', 'a=(x); echo "$((a))"', 'a+=(x); [[ a -eq 1 ]]',
             'tool >(tool copy)', 'x=<(true)', 'for i in <(true); do :; done', '[[ -e <(true) ]]', 'a=(<(true)); a+=(b)',
             'set -x; tool <(true)', 'tool $x<(true)', 'x=a:~/b', 'echo x=~', 'echo ~$x', 'echo ~"/a"', 'echo ${x:-~}', '[[ $x == ~ ]]', 'echo ${x^^a}',
-            'echo "${x:n++}"', 'tool copy <<END\n${x:1}\nEND', 'echo "${x:(n=2)}"',
+            'echo "${x:n++}"', 'tool copy <<END\n${x:1}\nEND', 'echo "${x:(n=2)}"', 'echo "${x:1:$(echo 1)}"',
             "trap 'echo $1' EXIT", "trap 'echo \"$*\"' EXIT", "trap 'echo $((1/0))' EXIT", "trap 'exit a b' EXIT", "trap 'return' EXIT",
             "trap 'echo \"${a[@]}\"' EXIT; a=(x)", "trap 'set -e' EXIT", "trap 'echo a' EXIT; set -e", "trap 'echo a' TERM",
             "trap 'echo a' EXIT TERM", "trap", "trap -p", "trap \"$x\" EXIT", "trap 'trap - EXIT' EXIT", "trap f EXIT; f() { true; }",

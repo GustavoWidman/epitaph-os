@@ -4,7 +4,7 @@ use crate::expand;
 use crate::redirect::Redirect;
 use crate::{Expanded, Failure, Variables};
 use std::ffi::{OsStr, OsString};
-use unit::config::program::{Mode, Parameter, Test};
+use unit::config::program::{Mode, Parameter, Test, Word};
 use unit::value::Exit;
 
 impl<F, L> Shell<F, L>
@@ -63,8 +63,7 @@ where
             }
             let word = self.expand(&p.value)?;
             if slice {
-                let length = (op == "::").then(|| self.expand(&p.replacement));
-                let length = length.transpose()?;
+                let length = (op == "::").then_some(&p.replacement);
                 value = self.substring(&p.shell, &value, &word, length)?;
             } else if modify {
                 value = expand::modify(
@@ -100,7 +99,7 @@ where
         shell: &str,
         value: &OsStr,
         offset: &OsStr,
-        length: Option<OsString>,
+        length: Option<&Word>,
     ) -> Result<OsString, Failure> {
         let none = OsStr::new("");
         let count = expand::modify(&self.env, shell, "length", value, none, none)?;
@@ -114,6 +113,7 @@ where
         }
         let mut end = count;
         if let Some(length) = length {
+            let length = self.expand(length)?;
             let length = self.number(&length)?;
             if length < 0 {
                 end = count.saturating_add(length);
