@@ -91,7 +91,7 @@ class Compiler(Evaluator):
             value = join(super().word({"Parts": [part]}, True))
             if part["Type"] in ("SglQuoted", "DblQuoted"):
                 if isinstance(value, str):
-                    value = re.sub(r"[*?\[]", lambda m: "[" + m[0] + "]", value)
+                    value = re.sub(r"[][?*^!\\-]", lambda m: "\\" + m[0], value)
                 else:
                     slot = self.slot()
                     self.program.append(["literal-pattern", slot, value])
