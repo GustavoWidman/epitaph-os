@@ -336,6 +336,27 @@ true; :; exec tool end;'''
                 self.assertEqual(run_program(encode("", 1, program), env),
                                  (result.stdout, result.returncode))
 
+    def test_manager_variables(self):
+        # The manager supplies these for reasons a build cannot see. Bash
+        # makes up HOME, which only an actual value can replace.
+        settings = {"Environment": [f"PATH={self.bin}"]}
+        program = convert(PLAIN + 'tool "$HOME"\n', SHELL, Closure([self.bin]), {**settings, "PAMName": ["login"]},
+                          "ExecStart", "", runtime=True)
+        self.assertIn("HOME", program[2])
+        directory = str(self.store / "a directory")
+        for body, required in [
+            ('tool "$CREDENTIALS_DIRECTORY"; export x="$INVOCATION_ID"; tool "$x"; tool $USER', None),
+            ('set -u; echo "$CREDENTIALS_DIRECTORY"; echo no', None),
+            ('tool "$HOME"', {"HOME": None}),
+        ]:
+            script = PLAIN + body + "\n"
+            program = convert(script, SHELL, Closure([self.bin]), settings, "ExecStart", "", runtime=True)
+            self.assertEqual(program[2] if len(program) == 3 else None, required)
+            for extra in ({}, {"CREDENTIALS_DIRECTORY": directory, "INVOCATION_ID": "1", "USER": "a b"}):
+                env = {"PATH": str(self.bin), "HOME": directory, **extra}
+                bash = subprocess.run([shutil.which("bash")], input=script.encode(), env=env, capture_output=True)
+                self.assertEqual(run_program(encode("", 1, program), env), (bash.stdout, bash.returncode))
+
     def test_conditional_lookup(self):
         settings = {"EnvironmentFile": ["/run/env"], "Environment": [f"PATH={self.bin}"]}
         program = convert(STRICT + 'tool "$VALUE"\n', SHELL, Closure([self.bin]),
@@ -1020,6 +1041,8 @@ esac
 
     def test_shell_options(self):
         self.differential([
+            'n=0; shopt -pq inherit_errexit && n=1; shopt -s inherit_errexit; x=$(echo a); echo "$x"; (( ! n )) && shopt -u inherit_errexit',
+            'set +e; [ -f a ] && set -f; set +f; tool a*; if [ -f z ]; then shopt -s nullglob; fi; echo ok; shopt -s nullglob; tool z*',
             'set -e; echo $?; set +e; false; echo $?; set -e; false; echo no',
             'set +e; f() { false; echo in; set -e; }; f; echo mid; false; echo no',
             'set +e; (set -e; false; echo no); echo "$?"; false; echo "$?"; x=$(set -e; false; echo no); echo "$x$?"',

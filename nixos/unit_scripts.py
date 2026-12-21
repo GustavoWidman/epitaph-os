@@ -7,7 +7,7 @@ import re
 import shlex
 import sys
 
-from job_script import Branch, Keep, SHELL_CONTROLS, evaluate
+from job_script import INHERITED, Branch, Keep, SHELL_CONTROLS, evaluate
 from service_program import compile_program
 
 
@@ -148,8 +148,7 @@ def convert(text, shell, closure, settings, key, flags, *, runtime=False):
             # unit's own literal PATH and check it before the first step.
             fixed = {"Environment": [line for line in settings.get("Environment", [])
                                      if "%" not in line and "\\" not in line]}
-            path = unit_value(fixed, "PATH")
-            if path is None:
+            if (path := unit_value(fixed, "PATH")) is None:
                 raise Keep("no unit PATH")
             required["PATH"] = path
             return closure.resolve(name, fixed)
@@ -193,13 +192,18 @@ def convert(text, shell, closure, settings, key, flags, *, runtime=False):
     except Keep:
         def runtime_value(name, *, required_value=False):
             try:
-                return environment(name)
+                value = environment(name)
+                if value is not None or name not in INHERITED:
+                    return value
+                required_value = False
             except Keep:
                 # Includes specifiers and values that PAM, the manager or
                 # an environment file may supply after the unit is loaded.
-                if required_value:
-                    required.setdefault(name, None)
-                return [[name]]
+                pass
+            # Bash makes up some of the names which the manager leaves out.
+            if required_value or name in ("HOME", "PATH", "SHELL", "TERM"):
+                required.setdefault(name, None)
+            return [[name]]
 
         bindings, result = compile_program(text, shell, runtime_value, coreutils, resolve)
     else:

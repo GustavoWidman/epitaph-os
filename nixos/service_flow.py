@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import re
 
 from job_script import Keep, join
+from service_options import Settings
 from service_tests import Tests
 from service_words import is_list
 from snippets import literal
@@ -18,7 +19,7 @@ class Flow(Tests):
 
     def __init__(self, text, environment, coreutils, options, resolve, shell):
         super().__init__(lambda name: environment(name, required_value="nounset" in self.options),
-                         coreutils, options, True)
+                         coreutils, Settings(options), True)
         self.text = text.encode()
         self.resolve = resolve
         self.shell = shell
@@ -73,7 +74,8 @@ class Flow(Tests):
             self.level += 1
             self.ambiguous |= ignored and not self.simple_words
             if "inherit_errexit" not in self.options:
-                self.options = self.options - {"errexit"}
+                self.options = Settings(self.options, self.options.unknown)
+                self.options.switch("errexit", False)
             elif self.ambiguous and "errexit" in self.options:
                 raise Keep("errexit in a substitution inside a condition")
         words, self.simple_words = self.simple_words, False
@@ -176,7 +178,7 @@ class Flow(Tests):
         items = []
         for word in loop.get("Items", []):
             pattern = literal(word)
-            if "noglob" not in self.options and re.search(r"[*?\[]", pattern):
+            if re.search(r"[*?\[]", pattern) and "noglob" not in self.options:
                 if re.search(r"[*?\[]", pattern.rpartition("/")[0]) or re.search(r"[~{}\\]", pattern):
                     items.extend(self.word(word))
                     continue
@@ -214,7 +216,7 @@ class Flow(Tests):
             body = head + self.block(cmd.get("Do", []), self.ignored)
             self.loops = outer
             # Each iteration starts with the options of the first.
-            self.resume(start, self.path(), *jumps["continue"])
+            self.resume(start, self.path(), *jumps["continue"], exact=True)
             self.resume(done, *jumps["break"])
             return cond, body
 
