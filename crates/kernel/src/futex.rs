@@ -3,8 +3,8 @@
 //!
 //! A word is known by a key. A private futex, or any word in a private
 //! mapping, is the pair of its address space and its address; a word in a
-//! shared mapping is its physical address, so every process that maps the
-//! page meets on it. Waiters sit in buckets by the hash of their key, each
+//! shared mapping is its physical address, or its place in the file for one
+//! on a disk, so every process that maps the page meets on it. Waiters sit in buckets by the hash of their key, each
 //! under its own lock, so that futexes on different words do not contend.
 //! Lock order: a bucket, then the bucket with the higher index (only
 //! `requeue` holds two), then what `sched::wake` takes.
@@ -33,19 +33,30 @@ pub const MATCH_ANY: u32 = u32::MAX;
 const BUCKETS: usize = 256;
 
 /// What a waiter sleeps on. Shared memory never goes to swap, so the frame
-/// of a shared word stays the same while it is mapped; private memory may,
-/// and is named by where it is mapped.
+/// of a shared word stays the same while it is mapped. A page of a file on a
+/// disk may go and come back in another frame, and private memory may go to
+/// swap: they are named by where they are in the file, and by where they are
+/// mapped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
-    Private { mm: usize, address: u64 },
-    Shared { physical: u64 },
+    Private {
+        mm: usize,
+        address: u64,
+    },
+    /// What [`AddressSpace::shared_place`] says.
+    ///
+    /// [`AddressSpace::shared_place`]: crate::mm::user::AddressSpace::shared_place
+    Shared {
+        object: usize,
+        place: u64,
+    },
 }
 
 impl Key {
     fn bucket(self) -> usize {
         let (a, b) = match self {
             Key::Private { mm, address } => (mm as u64, address),
-            Key::Shared { physical } => (0, physical),
+            Key::Shared { object, place } => (object as u64, place),
         };
         let mixed = (a.rotate_left(29) ^ b).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         (mixed >> 56) as usize % BUCKETS
@@ -111,10 +122,8 @@ pub fn key(mm: &Arc<Mm>, address: u64, private: bool) -> Result<Key, Errno> {
     if private {
         return Ok(private_key);
     }
-    match mm.with_faults(|space| space.shared_frame(VirtAddr::new(address)))? {
-        Some(frame) => Ok(Key::Shared {
-            physical: frame.as_u64() + address % crate::mm::PAGE_SIZE as u64,
-        }),
+    match mm.with_faults(|space| space.shared_place(VirtAddr::new(address)))? {
+        Some((object, place)) => Ok(Key::Shared { object, place }),
         None => Ok(private_key),
     }
 }
