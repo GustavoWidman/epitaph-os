@@ -90,6 +90,14 @@ jobs:
             root: disk
             kernel: both
             scale: 2
+            filters: --skip crash
+          - arch: x86_64
+            root: disk
+            kernel: both
+            scale: 2
+            suffix: " (crash)"
+            filters: crash
+            key: "-crash"
           # Emulated, and so many times slower: reference.yml runs Linux.
           - arch: aarch64
             root: initramfs
@@ -132,7 +140,7 @@ jobs:
           cargo xtask test --arch ${{ matrix.arch }} --root ${{ matrix.root }}
           --kernel ${{ matrix.kernel }} --json build/test-results.json ${{ matrix.filters }}
       - name: Read every unit file of the NixOS machine
-        if: matrix.root == 'disk' && matrix.filters != 'server-epitaph'
+        if: matrix.root == 'disk' && !matrix.suffix
         run: |
           system=$(nix build --no-link --print-out-paths .#nixos-${{ matrix.arch }})
           NIXOS_UNITS=$system/etc/systemd/system cargo test -p unit --test nixos --locked
