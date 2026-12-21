@@ -1,7 +1,8 @@
 # A first-boot check must leave the second start with nothing to do.
 set -eu
 suite=$(cat /etc/test-suite)
-for unit in linger-users program-control program-once program-env program-access-root program-access-visitor \
+for unit in program-bounding program-ambient program-secure program-pam program-root program-notify program-file \
+            linger-users program-control program-once program-env program-access-root program-access-visitor \
             program-handled program-interrupted program-input program-document \
             program-echo program-filtered program-fallback \
             program-open-failure program-write-failure; do
@@ -14,6 +15,49 @@ for unit in linger-users program-control program-once program-env program-access
         if grep "^$unit " "$report"; then exit 1; fi
     fi
 done
+
+for name in bounding ambient secure pam; do
+    systemctl start "program-$name.service"
+    output=/run/program-$name
+    if [ "$suite" = nixos ]; then
+        test "$(head -1 "$output")" = "$(readlink /proc/1/exe)"
+        test "$(sed -n '2,4p' "$output")" = "$(printf '0\n1\n2')"
+        test "$(wc -l < "$output")" -eq 8
+    fi
+done
+grep -E '^CapEff:[[:space:]]+0*400$' /run/program-bounding
+grep -E '^CapAmb:[[:space:]]+0*400$' /run/program-ambient
+grep -E '^CapEff:[[:space:]]+0+$' /run/program-secure
+grep -Fx from-pam-env /run/program-pam
+
+if [ "$suite" = nixos ]; then
+    # Neither the interpreter path nor the store is visible in this root.
+    mkdir -p /run/program-root
+    systemctl start program-root.service
+    grep -Fx isolated /run/program-root-result
+fi
+
+echo 'VALUE=from-file' > /run/program-values
+systemctl start program-file.service
+grep -Fx 'program-file.service from-file' /run/program-file
+if [ "$suite" = nixos ]; then
+    grep -Fx "$(readlink /proc/1/exe)" /run/program-file
+fi
+# The check must include the environment file on every spawn.
+echo 'BASH_ENV=/run/program-startup' >> /run/program-values
+echo 'echo startup' > /run/program-startup
+systemctl start program-file.service
+grep -Fx startup /run/program-file
+
+systemctl start program-notify.service
+main=$(systemctl show -P MainPID program-notify.service)
+test "$main" -gt 1
+if [ "$suite" = nixos ]; then
+    test "$(readlink "/proc/$main/exe")" = "$(readlink /proc/1/exe)"
+    grep -aF 'program-notify-start' "/proc/$main/cmdline"
+    grep -F program-notify "/proc/$main/comm"
+fi
+systemctl stop program-notify.service
 
 # A single match needs no sorting, even under the default NixOS locale.
 touch /var/lib/systemd/linger/.stale

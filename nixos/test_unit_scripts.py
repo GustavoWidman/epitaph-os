@@ -310,12 +310,29 @@ true; :; exec tool end;'''
         self.assertEqual(actual, text + "SystemCallFilter=~fork\n")
         self.assertEqual(json.loads(path.read_text()), [
             1, actual, 4, {}, [["if", "-e", "/run/file", [], [["run", str(self.tool), ["tool"]]]]]])
-        for setting in ("AmbientCapabilities=CAP_DAC_OVERRIDE",
-                        "PAMName=login", "EnvironmentFile=/run/env"):
+        for setting in ("AmbientCapabilities=CAP_DAC_OVERRIDE", "SecureBits=noroot",
+                        "CapabilityBoundingSet=CAP_KILL", "RootDirectory=/other"):
             original = unit + setting + "\n"
             actual, kept = rewrite(original, SHELL, closure, "/true", programs=programs)
-            self.assertEqual(actual, original)
-            self.assertTrue(kept)
+            self.assertEqual(actual, text + setting + "\n")
+            self.assertEqual(kept, [])
+
+    def test_runtime_environment(self):
+        script = PLAIN + 'echo "$VALUE"\n'
+        for settings in ({"PAMName": ["login"]}, {"EnvironmentFile": ["/run/env"]},
+                         {"PassEnvironment": ["VALUE"]}, {"Environment": ["VALUE=%i"]}):
+            program = convert(script, SHELL, Closure([]), settings, "ExecStart", "", runtime=True)
+            for env in ({}, {"VALUE": "two words"}):
+                result = subprocess.run([shutil.which("bash")], input=script.encode(),
+                                        env=env, capture_output=True)
+                self.assertEqual(run_program(encode("", 1, program), env),
+                                 (result.stdout, result.returncode))
+
+    def test_conditional_lookup(self):
+        settings = {"EnvironmentFile": ["/run/env"], "Environment": [f"PATH={self.bin}"]}
+        program = convert(STRICT + 'tool "$VALUE"\n', SHELL, Closure([self.bin]),
+                          settings, "ExecStart", "", runtime=True)
+        self.assertEqual(program[2], {"PATH": str(self.bin), "VALUE": None})
 
     def test_redirects(self):
         closure = Closure([self.bin])
@@ -579,22 +596,22 @@ esac
 
     def test_long_running_start(self):
         closure = Closure([self.bin])
-        for body, safe in [
-            ("x=one; tool", False),
-            ("if tool; then true; fi", False),
-            ("if tool; then exec tool; else exec tool; fi", True),
-            ("for i in *; do tool; done", False),
-            ("for i in *; do tool; done; exec tool", True),
-            ("f() { tool; }; ! f", False),
-            ("x=$(tool); exec tool", True),
-            ("(tool); exit 0; exec tool", False),
-            ("tool || exec tool", False),
-            ("if test -f flag; then exec tool; fi", True),
-            ("if test -f flag; then exec tool; else tool; fi", False),
-            ("tool; if test -f flag; then exec tool; fi", False),
-            ("if test -f flag; then tool; fi; exec tool", True),
-            ("if test -f flag; then tool || true; fi", False),
-            ("if test -f flag; then tool; exec tool; else exec tool; fi", True),
+        for body in [
+            "x=one; tool",
+            "if tool; then true; fi",
+            "if tool; then exec tool; else exec tool; fi",
+            "for i in *; do tool; done",
+            "for i in *; do tool; done; exec tool",
+            "f() { tool; }; ! f",
+            "x=$(tool); exec tool",
+            "(tool); exit 0; exec tool",
+            "tool || exec tool",
+            "if test -f flag; then exec tool; fi",
+            "if test -f flag; then exec tool; else tool; fi",
+            "tool; if test -f flag; then exec tool; fi",
+            "if test -f flag; then tool; fi; exec tool",
+            "if test -f flag; then tool || true; fi",
+            "if test -f flag; then tool; exec tool; else exec tool; fi",
         ]:
             for kind in (None, "simple", "exec", "notify", "oneshot"):
                 with self.subTest(body=body, kind=kind):
@@ -602,12 +619,8 @@ esac
                     if kind:
                         settings["Type"] = [kind]
                     args = (PLAIN + body + "\n", SHELL, closure, settings)
-                    convert(*args, "ExecStartPre", "", runtime=True)
-                    if safe or kind == "oneshot":
-                        convert(*args, "ExecStart", "", runtime=True)
-                    else:
-                        with self.assertRaisesRegex(Keep, "non-oneshot"):
-                            convert(*args, "ExecStart", "", runtime=True)
+                    program = convert(*args, "ExecStartPre", "", runtime=True)
+                    self.assertEqual(convert(*args, "ExecStart", "", runtime=True), program)
 
     def test_bash_equivalence(self):
         # A shebang would replace argv[0] with the path to the script.

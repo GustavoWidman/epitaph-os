@@ -2,6 +2,7 @@
 //! is in the name it is started by, unless it is the first process.
 
 mod held;
+mod interpreter;
 mod namespaces;
 mod pid1;
 mod sys;
@@ -14,6 +15,10 @@ use std::process::ExitCode;
 epitaph::native!();
 
 fn main() -> ExitCode {
+    // A service in its own PID namespace may also be PID 1.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(interpreter::FLAG)) {
+        interpreter::run();
+    }
     if std::process::id() == 1 {
         pid1::run();
     }

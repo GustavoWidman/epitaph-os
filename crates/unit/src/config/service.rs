@@ -432,12 +432,31 @@ impl Service {
         {
             return Some("no ExecStart=, which only RemainAfterExit=yes allows".to_string());
         }
-        if self.kind != Type::Oneshot {
-            for command in &mut self.start {
-                if command.script.as_ref().is_some_and(|s| s.may_wait()) {
-                    command.script = None;
+        // These settings can follow the command in the fragment. Decide
+        // only after parsing the complete service, including its type.
+        let needs_image = self.exec.bounding.is_some()
+            || self.exec.ambient != 0
+            || self.exec.sandbox.secure_bits != 0
+            || self.exec.sandbox.has_root()
+            || self.exec.pam_name.is_some();
+        for (commands, main) in [
+            (&mut self.condition, false),
+            (&mut self.start_pre, false),
+            (&mut self.start, true),
+            (&mut self.start_post, false),
+            (&mut self.reload, false),
+            (&mut self.stop, false),
+            (&mut self.stop_post, false),
+        ] {
+            for command in commands {
+                if command.script.as_ref().is_some_and(|s| {
+                    needs_image || (main && self.kind != Type::Oneshot && s.may_wait())
+                }) {
+                    command.standalone = command.script.take();
                 }
             }
+        }
+        if self.kind != Type::Oneshot {
             if self.start.is_empty() {
                 return Some("no ExecStart=".to_string());
             }

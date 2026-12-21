@@ -130,14 +130,33 @@ def quote(word, literal):
 
 
 def convert(text, shell, closure, settings, key, flags, *, runtime=False):
-    for directive in ("Environment", "PassEnvironment"):
+    for directive in (() if runtime else ("Environment", "PassEnvironment")):
         for word in setting_words(settings, directive):
             name = word.partition("=")[0]
             if name in SHELL_CONTROLS or name.startswith(("BASH_FUNC_", "BASH_ARRAY_", "BASH_ASSOC_")):
                 raise Keep("custom shell environment")
 
+    required = {}
+
+    def resolve(name):
+        if not runtime or "/" in name:
+            return closure.resolve(name, settings)
+        try:
+            unit_value(settings, "PATH")
+        except Keep:
+            # A file or session might replace PATH. Resolve against the
+            # unit's own literal PATH and check it before the first step.
+            fixed = {"Environment": [line for line in settings.get("Environment", [])
+                                     if "%" not in line and "\\" not in line]}
+            path = unit_value(fixed, "PATH")
+            if path is None:
+                raise Keep("no unit PATH")
+            required["PATH"] = path
+            return closure.resolve(name, fixed)
+        return closure.resolve(name, settings)
+
     def coreutils(name):
-        path = Path(closure.resolve(name, settings))
+        path = Path(resolve(name))
         return closure.coreutils is not None and path == closure.coreutils / path.name
 
     def environment(name, assigning=False):
@@ -146,12 +165,6 @@ def convert(text, shell, closure, settings, key, flags, *, runtime=False):
     if not runtime:
         evaluator = evaluate(text, shell, environment, coreutils)
         return lower(evaluator.program, closure, settings, key, flags)
-    # PAM and environment files can add shell controls. Some capabilities
-    # are dropped only by exec. PID 1 checks syscall filters at spawn.
-    for directive in ("PAMName", "EnvironmentFile", "CapabilityBoundingSet",
-                      "AmbientCapabilities", "SecureBits", "RootDirectory", "RootImage"):
-        if settings.get(directive):
-            raise Keep(f"{directive}= requires the wrapper")
 
     def steps(program):
         result = []
@@ -166,7 +179,7 @@ def convert(text, shell, closure, settings, key, flags, *, runtime=False):
                 if step.argv[0] in (":", "echo"):
                     result.append([op, *step.argv, step.redirects])
                 else:
-                    path = closure.resolve(step.argv[0], settings)
+                    path = resolve(step.argv[0])
                     command = [op, path, step.argv]
                     if step.redirects:
                         command.append(step.redirects)
@@ -175,50 +188,23 @@ def convert(text, shell, closure, settings, key, flags, *, runtime=False):
 
     try:
         evaluator = evaluate(text, shell, environment, coreutils, True)
-        if evaluator.empty_arrays.difference(setting_words(settings, "UnsetEnvironment")):
+        if evaluator.empty_arrays and evaluator.empty_arrays.difference(setting_words(settings, "UnsetEnvironment")):
             raise Keep("assignment may export an array")
     except Keep:
-        bindings, result = compile_program(text, shell, environment, coreutils,
-                                           lambda name: closure.resolve(name, settings))
+        def runtime_value(name, *, required_value=False):
+            try:
+                return environment(name)
+            except Keep:
+                # Includes specifiers and values that PAM, the manager or
+                # an environment file may supply after the unit is loaded.
+                if required_value:
+                    required.setdefault(name, None)
+                return [[name]]
+
+        bindings, result = compile_program(text, shell, runtime_value, coreutils, resolve)
     else:
         bindings, result = evaluator.variables, steps(evaluator.program)
-    if key == "ExecStart" and settings.get("Type") != ["oneshot"] and may_wait(result):
-        raise Keep("non-oneshot start may wait for a command without exec")
-    return bindings, result
-
-
-def may_wait(steps):
-    # Track the paths that reach each step. Exec leaves no path to the
-    # next step, and an empty arm preserves the preceding command.
-    def endings(sequence, incoming):
-        for op, *args in sequence:
-            if not incoming or op == "exec":
-                return set()
-            if op in ("if", "when"):
-                if op == "when":
-                    incoming = endings(args[0], incoming)
-                yes, no = args[-2:]
-                incoming = endings(yes, incoming) | endings(no, incoming)
-            elif op in ("group", "check", "not"):
-                incoming = endings(args[0], incoming)
-            elif op in ("&&", "||"):
-                incoming = endings(args[0], incoming)
-                incoming = incoming | endings(args[1], incoming)
-            elif op == "for":
-                if any(isinstance(word, dict) for word in args[1]):
-                    incoming = {"run"}
-                incoming = incoming | endings(args[2], incoming)
-                if "run" in incoming:
-                    endings(args[2], {"run"})
-            elif op == "exit":
-                if "run" in incoming:
-                    raise Keep("non-oneshot start may exit after waiting")
-                return set()
-            elif op in ("run", "ignore", "try", "sub", "capture"):
-                incoming = {"run"}
-        return incoming
-
-    return "run" in endings(steps, {"empty"})
+    return (bindings, result, required) if required else (bindings, result)
 
 
 def lower(program, closure, settings, key, flags):
@@ -321,9 +307,7 @@ def rewrite(text, shell, closure, noop, blocked=None, programs=None):
                 if programs is None:
                     raise
                 program = convert(script, shell, closure, settings, key, flags, runtime=True)
-                bindings, steps = program
-                if not bindings and not any(
-                        step[0] not in ("run", "ignore", "exec") or len(step) == 4 for step in steps):
+                if not any(program):
                     raise direct
                 path = programs / f"{index}.json"
                 pending[index] = path, program

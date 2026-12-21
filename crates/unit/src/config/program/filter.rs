@@ -9,6 +9,23 @@ impl Program {
     /// interpreter operation requests a namespace, executable mapping
     /// or set-ID mode, so the bits tested by the sandbox are all clear.
     pub fn allowed_by(&self, arch: Personality, instructions: &[bpf::Instruction]) -> bool {
+        self.check_calls(arch, instructions, false)
+    }
+
+    pub fn standalone_allowed_by(
+        &self,
+        arch: Personality,
+        instructions: &[bpf::Instruction],
+    ) -> bool {
+        self.check_calls(arch, instructions, true)
+    }
+
+    fn check_calls(
+        &self,
+        arch: Personality,
+        instructions: &[bpf::Instruction],
+        standalone: bool,
+    ) -> bool {
         let Ok(filter) = ::bpf::Program::for_seccomp(instructions) else {
             return false;
         };
@@ -28,7 +45,21 @@ impl Program {
         all(&[
             fcntl, close, getcwd, brk, mmap, mremap, munmap, madvise, mprotect, write, writev,
             exit_group, exit,
-        ]) && steps(&self.steps, arch, &all)
+        ]) && (!standalone
+            || (all(&[
+                execveat,
+                read,
+                set_tid_address,
+                rt_sigaction,
+                rt_sigprocmask,
+                sigaltstack,
+                prctl,
+            ]) && if arch == Personality::LinuxX86_64 {
+                all(&[arch_prctl, poll])
+            } else {
+                all(&[ppoll])
+            }))
+            && steps(&self.steps, arch, &all)
     }
 }
 
@@ -120,7 +151,7 @@ mod tests {
     #[test]
     fn checks_each_operation_and_both_branches() {
         for arch in Personality::ALL {
-            let permits = |steps: &str, name: &str| {
+            let checked = |steps: &str, name: &str, standalone: bool| {
                 let data = format!(r#"[1,"unit",1,{{"v":"constant"}},{steps}]"#);
                 let script = Program::decode(&data, "unit", 1).unwrap();
                 let exec = Exec {
@@ -135,8 +166,19 @@ mod tests {
                     ..Exec::default()
                 };
                 let code = crate::seccomp::compile(&exec, arch, false).unwrap();
-                script.allowed_by(arch, &code)
+                script.check_calls(arch, &code, standalone)
             };
+            let permits = |steps: &str, name: &str| checked(steps, name, false);
+            for name in [
+                "execveat",
+                "set_tid_address",
+                "prctl",
+                "read",
+                "sigaltstack",
+            ] {
+                assert!(permits("[]", name));
+                assert!(!checked("[]", name, true));
+            }
             let replace = r#"[["exec","/nix/store/x",["x"]]]"#;
             let run = r#"[["if","-f","file",[],[["run","/nix/store/x",["x"]]]]]"#;
             let file = r#"[["exec","/nix/store/x",["x"],[["<",0,"file"]]]]"#;
