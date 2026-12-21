@@ -160,8 +160,12 @@ impl Link {
                 Mac::ZERO
             },
             secret: None,
+            flags: if matches!(interface.what(), What::Dummy) {
+                flags::NOARP
+            } else {
+                0
+            },
             interface,
-            flags: 0,
             mtu,
             promiscuity: 0,
             all_multicast: 0,
@@ -1045,6 +1049,8 @@ impl Draft {
             }
             let follow = Effect::Follow(link.interface.clone(), Some(up));
             self.effects.push(follow);
+        } else if up && after & !before & flags::NOARP != 0 {
+            self.skip_dad(index);
         }
         Ok(())
     }
