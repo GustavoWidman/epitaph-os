@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Run in the development shell. The target only imports store objects.
+set -euo pipefail
+if (( $# < 3 )); then
+    echo "usage: $0 ARCH SYSTEM OUTPUT [SHARED-DIRECTORY ...]" >&2
+    exit 2
+fi
+die() { echo "epitaph: $*" >&2; exit 2; }
+arch=$1
+system=$(realpath "$2")
+out=$(realpath -m -s "$3")
+shift 3
+cd "$(dirname "$0")/../.."
+case $arch in
+    aarch64) target=aarch64-unknown-none-softfloat; busybox=$EPITAPH_BUSYBOX_AARCH64; console=ttyAMA0 ;;
+    x86_64) target=x86_64-unknown-none; busybox=$EPITAPH_BUSYBOX_X86_64; console=ttyS0,115200 ;;
+    *) die "unsupported architecture: $arch" ;;
+esac
+[[ $system =~ ^/nix/store/[a-z0-9]{32}-[a-zA-Z0-9+_.-]+$ &&
+   -f $system/epitaph-activation && ! -e $system/epitaph-stage-2 ]] ||
+    die "expected a direct compiled NixOS system"
+grep -Eq "\"system\": *\"$arch-linux\"" "$system/boot.json" || die "wrong system architecture"
+# Do not let fstab mount the ESP or another writable filesystem over a
+# directory in the trial root. Swap partitions are independent of the root.
+awk '
+    NF == 0 || /^#/ || $2 == "/" || $3 == "swap" || $3 == "tmpfs" { next }
+    $4 !~ /(^|,)noauto(,|$)/ { exit 1 }
+' "$system/etc/fstab" || die "disable other disk mounts, including /boot, with noauto"
+tmp=$(mktemp -d "$(dirname "$out")/.beside.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+dir=$tmp/epitaph-runtime
+mkdir "$dir"
+: >"$dir/share"
+for path; do
+    # Keep activation, identities and the store outside the writable set.
+    [[ $path =~ ^/(var/lib|srv)/[a-zA-Z0-9_+-][a-zA-Z0-9_+.-]*$ ]] || die "invalid state directory: $path"
+    case $path in /var/lib/nixos|/var/lib/systemd) die "cannot share system state: $path" ;; esac
+    echo "$path" >>"$dir/share"
+done
+cargo build --release -p kernel --target "$target"
+cargo build --release -p loader --target "$arch-unknown-uefi"
+cp "target/$target/release/kernel" "$dir/kernel-$arch.elf"
+cp "target/$arch-unknown-uefi/release/loader.efi" "$dir/loader-$arch.efi"
+musl=$arch-unknown-linux-musl
+(cd userspace/init && cargo build --release --target "$musl" -p init -p activation \
+    --bin init --bin agenix-decrypt --bin home-activate)
+cp userspace/init/target/"$musl"/release/{init,agenix-decrypt,home-activate} "$dir"
+if [[ -e $system/epitaph-translator ]]; then
+    userspace/translator/build "$arch"
+    cp userspace/translator/target/"$musl"/release/translator "$dir"
+fi
+cp nixos/beside/{boot,confirm} "$dir"
+cp "$busybox/bin/busybox" "$dir"
+for applet in sh mount mkdir chroot readlink; do
+    ln -s busybox "$dir/$applet"
+done
+runtime=$(nix-store --add "$dir")
+nix-store --realise "$runtime" --add-root "$tmp/runtime" >/dev/null
+bytes=$(stat -c %s "$dir/kernel-$arch.elf")
+# The two independent roots avoid putting a machine-specific profile
+# reference inside the common runtime.
+nix-store -qR "$system" "$runtime" >"$tmp/paths"
+mapfile -t paths <"$tmp/paths"
+# Write the archive once, even for a multi-gigabyte closure. Reserve one
+# fixed width field and fill it only after the entire pipeline succeeds.
+bundle=$tmp/bundle
+printf '#!/usr/bin/env bash\ndigest=' >"$bundle"
+offset=$(wc -c <"$bundle")
+{
+    printf '%064d\n' 0
+    printf '%s\n' "arch=$arch" "system=$system" "runtime=$runtime" "console=$console" "bytes=$bytes"
+    printf 'shared=(%s)\n' "$*"
+    cat nixos/beside/install
+} >>"$bundle"
+nix-store --export "${paths[@]}" | gzip -1 | tee -a "$bundle" | sha256sum >"$tmp/hash"
+cut -c1-64 "$tmp/hash" | dd of="$bundle" bs=1 count=64 seek="$offset" conv=notrunc status=none
+chmod 755 "$bundle"
+mv -T "$bundle" "$out"

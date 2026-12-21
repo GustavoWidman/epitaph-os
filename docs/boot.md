@@ -77,3 +77,105 @@ The kernel hands conventional, boot-services and loader memory to its frame allo
 ## Real hardware
 
 Real hardware comes after image generation and QEMU boot tests are repeatable. Keep the path UEFI-only and add hardware-specific work after the boot image flow is stable.
+
+## A one-time boot beside NixOS
+
+Use a disposable UEFI machine first. The two systems can share service
+data. Back up the disk before allowing a new kernel or service version to
+write to it. Have an independent way to reset the machine. The trial
+deadline starts in the kernel, so it cannot recover a firmware or EFI
+loader hang.
+
+Build a second NixOS configuration from the installed configuration,
+with the same architecture, account declarations and service versions.
+Import [epitaph.nix](../nixos/epitaph.nix), set
+`boot.epitaph.compiled.enable = true;` and disable the distribution
+kernel, initrd, boot loader and EFI variable writes in this configuration.
+Keep the ext4 root declaration. Give other persistent filesystems,
+including the ESP, the `noauto` mount option. Check the generation's
+`epitaph-activation-report` as described in [NixOS](nixos.md).
+Stage 2 fallback is unsupported.
+
+From the checkout on the build host, with the second system's toplevel
+at `./result`, run
+
+```sh
+nix develop -c nixos/beside/build aarch64 ./result ./trial
+```
+
+Use `x86_64` for an x86 machine. Start with the command above. With
+no shared directories Epitaph mounts the installed root read-only.
+Reboot Linux normally after selection. A writable ext4 mount normally
+has `needs_recovery` set until shutdown, so the installer cannot use it
+to predict the state at boot. After an abrupt reset even a read-only
+mount can replay a pending journal on a writable device. The one-shot
+EFI variable, boot loader random seed on the ESP and any enabled swap
+partition are separate from the root filesystem and can still change.
+
+For a later trial, append one or more existing directories directly
+under `/var/lib` or `/srv`, for example `/var/lib/example`. This requests
+a writable root and makes changes in the named directories persistent.
+Choose only data that both generations can use. A schema migration, for
+example, could make the old version unusable.
+
+The bundle contains executable code and an unsigned Nix store export.
+Transfer it over a trusted channel. On the installed NixOS machine run
+
+```sh
+sudo bash ./trial install
+sudo bash ./trial once
+sudo systemctl reboot
+```
+
+Installation requires root, the matching architecture, systemd-boot with
+Secure Boot off, writable EFI variables and a FAT ESP at `/boot` with
+room for the loader and kernel. The loader configuration must name an
+existing NixOS generation as its default, without an EFI default override
+or another pending one-shot choice. The root must be a GPT partition on
+a supported PCI controller with a journaled ext4 filesystem, 4 KiB blocks
+and the store on the same filesystem. The installer checks the feature
+list and controller type. These checks cannot establish firmware, CPU
+or network compatibility.
+
+The installer imports the closure and the static runtime, roots both
+under `/nix/var/nix/gcroots/epitaph`, copies the kernel and loader to
+`/boot/EFI/epitaph` and publishes `/boot/loader/entries/epitaph.conf`
+last. Selection uses `bootctl set-oneshot`. Neither operation changes the
+system profile or the default boot entry.
+
+The trial mounts a temporary overlay over the installed disk and binds
+the requested state directories into it. A read-only bind mount supplies
+`/usr/lib/epitaph` from the store.
+
+The bootstrap moves the overlay to the root of the mount namespace
+before starting the manager in it. Changes to account files, the
+machine configuration, homes, journals and the Nix database normally
+disappear at reset. This protects against ordinary activation writes.
+Privileged software can still mount or write the underlying disks.
+
+Log in and confirm as root within the first three minutes.
+
+```sh
+sudo /usr/lib/epitaph/confirm
+```
+
+Confirmation is idempotent and cancels the deadline for this boot only.
+Without confirmation PID 1 starts an orderly reboot with 90 seconds
+left. It reserves a third of the initial deadline, at most 90 seconds,
+for shutdown. The kernel resets the machine at the deadline even if the
+manager hangs. A panic or the death of PID 1 triggers a reset after five
+seconds. The next boot selects NixOS in all cases.
+
+Keep the same bundle to cancel a pending selection and remove the
+installation from Linux, including after an interrupted import. Removal
+requires the mounted FAT ESP at `/boot` and the matching ownership
+record. It also works when the ESP is full or the default changes.
+It leaves another entry's pending selection alone.
+
+```sh
+sudo bash ./trial remove
+```
+
+Removal leaves the copied bundle, shared application data and unrooted
+store objects. Delete the bundle when finished. Normal Nix garbage
+collection can reclaim objects that no other root uses.
