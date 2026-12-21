@@ -909,6 +909,16 @@ An `aarch64` machine other than `ktest`'s may have no source of random bytes but
 
 `cargo test -p ata` checks disk and packet IDENTIFY pages, command encoding, queue depth, TRIM limits, pass-through restrictions and malformed error logs. `cargo test -p scsi -p nvme` feeds the parsers of both crates answers cut at every length and filled with random bytes, and the NVMe queue pair completions for slots that carry nothing; none may panic. The `ktest::disks` tests have the drivers keep commands from their disks: one lost command is sent again after a reset and succeeds, and one that is lost every time fails with `EIO` and leaves the disk working. `ktest::disks::sata_bad_sectors` submits 32 reads at once. QEMU's `blkdebug` fails every fourth sector. The test checks each error and every byte of the 24 good sectors. The `ktest` kernel waits a quarter to half a second for a command instead of 30 seconds.
 
+### The serial port
+
+`cargo test -p tty` checks the order in which a serial line's queue gives output and messages, and what a terminal does whose line has such a queue. The `ktest::console` tests record what goes to the port. They have the driver lose transmit interrupts, fill the queue, and report with interrupts off, on a CPU that holds the port and while another CPU never lets go of it. `user::serial_output` stops the output and checks on both kernels what `write`, `poll`, `epoll`, `TIOCOUTQ`, `tcflush` and `tcdrain` make of it, and which waits a signal ends. `console::kernel_lines`, `console::panic_output` and `console::reset_output` check that lines of programs and the kernel come out whole and in order, and all of them before a panic and a reset.
+
+`user::console_bench` prints how long a `write` of 64 bytes and of 4 KiB to `/dev/console` takes, how long until `tcdrain` returns after 256 KiB, and how late a real-time thread on any CPU wakes with and without that output, which is about how long the kernel keeps interrupts or the CPU from it. It runs only when a filter names it:
+
+```sh
+nix develop -c cargo xtask bench user::console_bench
+```
+
 ### A console test
 
 A console script is `tests/console/<name>.expect` and reports `console::<name>`. It types into the serial console and waits for output:
