@@ -1434,7 +1434,7 @@ fn input(config: &Config, packet: Packet, entrance: Entrance, meta: &mut Meta, o
         },
     };
     match kind {
-        RouteKind::Local | RouteKind::Broadcast => {}
+        RouteKind::Local | RouteKind::Anycast | RouteKind::Broadcast => {}
         _ if host => return forward::forward(config, &entrance, datagram, &flow, meta, out),
         _ => return dropped(),
     }

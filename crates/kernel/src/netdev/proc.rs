@@ -170,6 +170,32 @@ fn hex6(out: &mut String, addr: Ipv6Addr) {
     }
 }
 
+/// `/proc/net/anycast6`: one membership per subnet, counted by address.
+pub fn anycast6(net: &Net) -> String {
+    let config = net.config();
+    let mut out = String::new();
+    for link in &config.links {
+        let mut users = BTreeMap::new();
+        for addr in config
+            .addresses_of(link.index())
+            .filter_map(|a| a.anycast(link))
+        {
+            *users.entry(addr).or_insert(0usize) += 1;
+        }
+        for (addr, count) in users {
+            let _ = write!(
+                out,
+                "{:<4} {:<15} ",
+                link.index(),
+                link.interface.name.as_str()
+            );
+            hex6(&mut out, addr);
+            let _ = writeln!(out, " {count:5}");
+        }
+    }
+    out
+}
+
 /// `/proc/net/if_inet6`: the IPv6 addresses.
 pub fn if_inet6(net: &Net) -> String {
     let config = net.config();
@@ -365,6 +391,7 @@ pub(super) fn groups(net: &Net, config: &Config, link: &Link) -> BTreeMap<IpAddr
         for address in config.addresses_of(link.index()) {
             if let IpAddr::V6(addr) = address.addr {
                 v6.push(ndp::solicited_node(addr));
+                v6.extend(address.anycast(link).map(ndp::solicited_node));
             }
         }
         v6.sort_unstable();

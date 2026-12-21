@@ -136,7 +136,8 @@ static SYS_USER: Table = Table {
 type NetFile = (&'static str, fn(&Net) -> String);
 
 /// The files of `/proc/<pid>/net`.
-pub(super) static NET: [NetFile; 32] = [
+pub(super) static NET: [NetFile; 33] = [
+    ("anycast6", netdev::proc::anycast6),
     ("arp", netdev::proc::arp),
     ("dev", netdev::proc::dev),
     ("dev_mcast", netdev::proc::dev_mcast),
