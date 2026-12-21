@@ -17,6 +17,7 @@ from unittest.mock import patch
 
 from snippets import parse_bash
 import script_cases
+import service_options
 import service_tests
 import service_words
 from script_cases import Grammar, shrink
@@ -25,6 +26,7 @@ from unit_scripts import Closure, Keep, PHASES, convert, encode, rewrite
 
 SHELL = "/nix/store/bash/bin/bash"
 PLAIN = f"#!{SHELL}\nset -e\n\n"
+STDIN = b"input one\ninput two\n"
 STRICT = f'#!{SHELL}\nset -o errexit\nset -o nounset\nset -o pipefail\n\nexport PATH="$PATH"\n\n'
 
 
@@ -64,11 +66,11 @@ def runner():
                 if (msg := json.loads(line)).get("executable"))
 
 
-def run_program(data, env, errors=None, cwd=None):
+def run_program(data, env, errors=None, cwd=None, stdin=None):
     with TemporaryDirectory() as directory:
         path = Path(directory) / "program.json"
         path.write_text(data)
-        result = subprocess.run([runner(), path], env=env, cwd=cwd, capture_output=True)
+        result = subprocess.run([runner(), path], env=env, cwd=cwd, capture_output=True, input=stdin)
     if errors is not None:
         errors.extend(result.stderr)
     return result.stdout, result.returncode
@@ -399,7 +401,8 @@ esac
             with self.subTest(body=body), self.assertRaises(Keep):
                 convert(PLAIN + body + "\n", SHELL, closure, settings, "ExecStartPre", "", runtime=True)
 
-    def differential(self, bodies, language="C", *, generated=0, expanded=False):
+    def comparison(self, language="C", *, generated=False, expanded=False):
+        """Return a function that runs a body in both interpreters."""
         shell = shutil.which("bash")
         self.tool.write_text(f"""#!{shutil.which("bash")}
 case "$1" in
@@ -430,16 +433,22 @@ esac
                 for name in ["a", "b b", ".hidden", "Z"]:
                     (cwd / name).touch()
                 if program is None:
-                    result = subprocess.run([shutil.which("bash")], input=script.encode(),
-                                            cwd=cwd, env=env, capture_output=True)
+                    # A script on standard input would share it with the
+                    # commands that read or duplicate that descriptor.
+                    with TemporaryDirectory() as other:
+                        path = Path(other) / "script"
+                        path.write_text(script)
+                        result = subprocess.run([shell, path], input=STDIN, cwd=cwd, env=env,
+                                                capture_output=True)
                     out, status = result.stdout, result.returncode
-                    errors = result.stderr
+                    errors = result.stderr.replace(os.fsencode(path) + b":", os.fsencode(shell) + b":")
+                    errors = errors.replace(os.fsencode(path), b"bash")
                     if "tool bytes" in script:
                         errors = b"".join(line for line in errors.splitlines(True)
                                           if b"ignored null byte" not in line)
                 else:
                     errors = bytearray()
-                    out, status = run_program(program, env, errors, cwd)
+                    out, status = run_program(program, env, errors, cwd, STDIN)
                 tree = {p.relative_to(cwd): (p.stat().st_mode, p.read_bytes() if p.is_file() else None)
                         for p in cwd.rglob("*")}
                 # Compare Bash's own diagnostics by cause, ignoring shell
@@ -464,6 +473,9 @@ esac
                                 b"x: required")
 
                 def diagnostic(line):
+                    if line.startswith(b"+"):
+                        # A trace is exact, except for the shell's PID.
+                        return re.sub(rb"(\+ test )\d+( -gt 0)", rb"\1<pid>\2", line)
                     if expanded and (b"arithmetic syntax error" in line or line.startswith(b"arithmetic expression:")):
                         return b"arithmetic syntax error\n"
                     if generated:
@@ -484,15 +496,31 @@ esac
                         if marker in line:
                             return marker + b"\n"
                     return line
-                errors = b"".join(map(diagnostic, bytes(errors).splitlines(True)))
+                lines = list(map(diagnostic, bytes(errors).splitlines(True)))
+                if "|" in script and any(line.startswith(b"+ ") for line in lines):
+                    # The members of a pipeline trace concurrently.
+                    lines.sort()
+                errors = b"".join(lines)
                 return status, out.replace(os.fsencode(cwd), b"<cwd>"), errors, tree
 
         def compare(body):
             header = STRICT if body.startswith("#strict\n") else PLAIN
             script = header.replace(SHELL, shell) + body + "\n"
             program = convert(script, shell, closure, settings, "ExecStartPre", "", runtime=True)
-            return execute(script, encode("", 1, program)), execute(script)
+            data = encode("", 1, program)
+            ours, bash = execute(script, data), execute(script)
+            for _ in range(5):
+                if ours == bash or "|" not in body or not re.search("set .*x", body):
+                    break
+                # Bash writes a trace line in several pieces. The members
+                # of a pipeline can write in the middle of each other's.
+                ours, bash = execute(script, data), execute(script)
+            return ours, bash
 
+        return compare
+
+    def differential(self, bodies, language="C", *, generated=0, expanded=False):
+        compare = self.comparison(language, generated=bool(generated), expanded=expanded)
         if not generated:
             for index, body in enumerate(bodies):
                 with self.subTest(index=index, body=body):
@@ -837,6 +865,12 @@ esac
 
     def test_unsafe_control_flow(self):
         for body in [
+            'set', 'set -', 'set -o', 'set -v', 'set -C', 'set -- a', 'set +o', 'shopt', 'shopt -s extglob',
+            'if [ -f a ]; then set +e; fi; false', '[ -f a ] && set -x; true',
+            'for i in a b; do set +e; done; false', 'f() { [ -f a ] && return; set +e; }; f; false',
+            'if tool $(set -e; false; echo a); then for i in $(set -e; echo a); do :; done; fi || true',
+            'set -x; for i in $(if true; then echo a; fi); do :; done',
+            'set -x; declare -a z=(a b)', 'set -x; case a$(<<<a tool copy) in *) :;; esac',
             "read -r i <<END\n${x:+''}\nEND\necho \"$i\"",
             'read -r i <<END\n$(read -r i <<END\n$(echo 2)\nEND\n\n)\nEND',
             'read -r i <<END\n$(read -r i <<END\n0x10\nEND\n)\nEND',
@@ -930,6 +964,59 @@ esac
             'y=$(echo a; x=q tool "$x" $(echo c)); echo "$y"',
         ])
 
+    def test_traces(self):
+        self.differential([
+            r'''x='a b'; set -x; echo one 'two words' "" "$x" '#a' a#b "'" - 'a=b' % "it's" $x; [[ -L a ]] || [[ -h b ]] || :''',
+            r'''set -x; x=1 y='a b' z=; x=a tool env; export v=1 w='a b' q; export v''',
+            r'''set -x; f() { local p=$1 q="a b" r; return 3; }; f 'a b' || :''',
+            r'''set -x; f() { local p=$1 q="a b" r; declare -x k=1 l; echo "$p$q"; return 3; }; f 'a b' || :''',
+            r'''x='p q'; set -x; for i in $x "b c" $(echo 1  2) {a,b}	z; do :; done''',
+            'set -x; x=1; case $x"$(echo  hi)" in "$(echo b)") ;; *) true;; esac',
+            r'''x='a b'; set -x; [[ -n $x ]]; [[ ! -e /nope ]]; [[ $x == "b*"c* ]] || : ; [[ ! a = b ]]; [[ 1 -lt 2+3 ]]''',
+            r'''p='a*b c'; set -x; [[ x != "a*" ]]; [[ x != a"b c-]"*'?'[a"-"z] ]]; [[ x != "$p"z ]]; [[ x != $p ]]; [[ x != "~!^,." ]]; [[ x != "#%/&;:=()|+@" ]]; [[ x != "" ]]''',
+            r'''p=$(echo 'a*b(c).:=|'); set -x; [[ x != "$p"z ]]; [[ x != $p ]]; [[ "$p" == "$p" ]]''',
+            'set -x; [ -e /nope ] || test 1 = 1; (( x = 1 + 2 )); ((x>$x)) || :; (( $(echo 3) > 2 )); n=$(( $x * 2 )); ((  n  )); (( n - 6 )) || echo z',
+            'set -x; y=$(echo "$(echo hi)"); ( cd dir; true ); { echo grp; } >/dev/null; echo a | tool copy; ! false',
+            r'''x=2; set -x; a=(1  'b c' $x); echo "${a[@]}"''',
+            'set -x; IFS=, read -r u v <<<"a,b"; echo "$u"; z=$(</dev/null); unset z; while false; do :; done; >/dev/null',
+            r'''set -x; printf '%s\n' "${x:-def}" "${nope:-$(echo d)}"; set +x; echo quiet; set -x; exit 0''',
+            'set -x; n=0; while (( n < 2 )); do n=$((n+1)); [ $n = 1 ] && continue; break; done; umask 022; cd dir; false || true; exec tool ok',
+        ], expanded=True)
+
+    def test_shell_options(self):
+        self.differential([
+            'set -e; echo $?; set +e; false; echo $?; set -e; false; echo no',
+            'set +e; f() { false; echo in; set -e; }; f; echo mid; false; echo no',
+            'set +e; (set -e; false; echo no); echo "$?"; false; echo "$?"; x=$(set -e; false; echo no); echo "$x$?"',
+            'set -euo pipefail; false | true || echo c; unset q; (echo "$q") || echo "u$?"; set +u; echo "$q."; set +o pipefail; false | true; echo end',
+            'if set +e; then false; echo x; fi; false; echo y; set -e; if (set -e; false; echo ig); then :; fi; if x=$(set -e; false; echo ig); then echo "$x"; fi',
+            'if [ -f a ]; then set +e; else set +e; fi; false; echo y',
+            'if [ -f a ]; then :; else set +e; exit 1; fi; false; echo y',
+            'for i in 1 2; do set +e; false; set -e; done; echo ok; false; echo no',
+            'f() { [ -f a ] || { set +e; return 1; }; set +e; }; f; false; echo ok',
+            'while true; do set +e; break; done; false; echo ok',
+            'shopt -s inherit_errexit; x=$(false; echo a) || echo "f$?"; y=$(false; echo a); echo no',
+            'shopt -pq inherit_errexit && echo on; shopt -s inherit_errexit; shopt -q inherit_errexit nullglob || echo "$?"; shopt -u inherit_errexit; x=$(false; echo a); echo "$x"',
+            'shopt -s nullglob; tool z*; shopt -u nullglob; tool z*; set -f; tool a*; set +f; tool a*; (set -f; tool a*); tool a*',
+        ], expanded=True)
+
+    def test_trace_contexts(self):
+        self.differential([
+            'set -x; (echo a >&2) 2>out; tool copy <out; { echo b; } 2>out; tool copy <out; test -n a 2>out; tool copy <out; tool fail 2>out || tool copy <out',
+            r'''set -x; for i in "$(echo "a b" 'c')" $((1+2)) $(tool 2>/dev/null) $(tool copy < a) $(<a) $(echo a | tool copy) $(echo a && echo b) $(tool x 2>&1 >>out); do break; done''',
+            'set -x; for i in; do :; done; for i in a* [aZ]; do :; done',
+            'set -x; read x y; echo "$x$y"; read x; echo "$x"; read x || echo "$?"',
+            'set -x; f() { echo "$@"; }; f a \'b c\' ""; f >out; f \'a\nb\' | tool copy',
+            'set -ex; x=$(tool fail); echo no',
+            'set -ex; tool fail; echo no',
+            'set -x; if [ "$x" = inherited ]; then echo y; elif [ -f a ]; then :; fi; [ -f a ] && [ ! -d a ] && echo z',
+            'set -x; test "$x" -eq 2; echo $?',
+            'set -x; echo a >$x; echo "b" >"$(echo out)"; tool copy <out',
+            r'''set -x; echo $x$(echo 'a  b')  "${x%h*}" *; x=(a b); echo ${#x[@]}''',
+            'set -x; until read -r l; do :; done; echo "$l"; set +ex; false; echo "$?"',
+            'x=$(tool invalid); set -x; tool "$x"; y=$x; [[ $x != "$x" ]] || :',
+        ], expanded=True)
+
     def test_replacements(self):
         self.differential([
             'x=abcabc; echo "${x/#a/z}" "${x/%c/z}" "${x/#/z}" "${x/%/z}"',
@@ -968,6 +1055,9 @@ esac
         self.assertEqual(set(service_words.PARAMETER_OPS),
                          set(script_cases.DEFAULTS + script_cases.TRIMS + script_cases.REPLACE + ("length",)))
         self.assertEqual(set(service_tests.ARITHMETIC_WRITES), set(script_cases.ASSIGN + ["++", "--"]))
+        for table in (service_options.SET_NAMES, service_options.SHOPT_NAMES, service_options.SET_FLAGS):
+            for name in table:
+                self.assertRegex(" ".join(script_cases.SETTINGS), rf"-\w*{name}|\b{name}\b")
         self.assertEqual(set(service_tests.COMPARISONS), set(script_cases.COMPARE))
         self.assertEqual(set(service_tests.FILE_TESTS) | {"-n", "-z"}, set(script_cases.DOUBLE))
         self.assertTrue(set(script_cases.DOUBLE) <= set(script_cases.UNARY))

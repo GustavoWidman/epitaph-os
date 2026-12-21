@@ -31,6 +31,14 @@ ESCAPES = [r"\a", r"\b", r"\e", r"\E", r"\f", r"\n", r"\r", r"\t", r"\v", r"\\",
 IFS = ["", " ", " \t\n", ":", " :", ",:", "a", "\t", "\n", "\\", "a:b"]
 
 
+SETTINGS = ["set -e", "set +e", "set -u", "set +u", "set -x", "set +x", "set -f", "set +f", "set -E", "set +o errtrace",
+            "set -ex", "set -eu", "set -euo pipefail", "set -e -o pipefail", "set +ex", "set -o xtrace",
+            "set +o nounset", "set -o errexit -o nounset", "set +o pipefail", "set -xe -o noglob",
+            "set +o noglob", "shopt -s nullglob", "shopt -u nullglob dotglob",
+            "shopt -s inherit_errexit", "shopt -u inherit_errexit", "shopt -s dotglob"]
+QUERIES = ["shopt -q nullglob", "shopt -pq inherit_errexit", "shopt -q dotglob nullglob"]
+
+
 class Grammar:
     def __init__(self, seed):
         self.rng = random.Random(seed)
@@ -88,6 +96,8 @@ class Grammar:
             f"f {a} {b}", f"f() {{ local x={a}; echo \"$x\"; }}; f",
             f"case {a} in {b}|abc) echo hit;; *) echo miss;; esac",
             "((n += 1))", "echo $?", "tool fail", "echo err >&2",
+            pick(SETTINGS), pick(SETTINGS) + "; " + pick(["false", "x=$(false; echo a)", "tool a*"]),
+            pick(QUERIES) + " && echo on",
         ])
 
     def parameter(self, depth=1, operator=None):
@@ -237,16 +247,36 @@ class Grammar:
         pick = self.rng.choice
         if self.rng.randrange(4):
             group = pick([self.expansion, self.expansion, self.tests, self.arithmetic,
-                          self.printing, self.reading, self.shell])
-            header = pick(["", "#strict\n"])
+                          self.printing, self.reading, self.shell, self.options])
+            header = pick(["", "", "#strict\n", "#strict\n", "set -x\n"])
             value = shlex.quote(pick(VALUES))
             setup = pick([f"x={value}", f"export x={value}", f"x=$(printf %s {value})", "unset x"])
             return header + setup + "\np=$(printf %s " + shlex.quote(pick(VALUES)) + ")\nn=2\ni=one\n" + group()
         return self.compound()
 
+    def options(self):
+        """Change options in one of the places that shares or isolates
+        them, then run commands whose behavior depends on them."""
+        pick = self.rng.choice
+        change = " ".join(pick(SETTINGS) + ";" for _ in range(self.rng.randint(1, 2)))
+        effect = pick(["false; echo here", 'echo "$unset"; echo here', "false | true; echo here",
+                       "tool z* a*", self.statement(1), "x=$(false; echo a); echo \"$x\"",
+                       "f; echo here", "{ f; } || echo no", "(false; echo a); echo here"])
+        where = pick([
+            "@ #", "(@ #)\n#", "{ @ #; } || echo caught\n#", "x=$(@ #); echo \"$x$?\"\n#",
+            "if @ false; then :; fi; #", "if [ -f a ]; then @ else @ fi; #",
+            "for i in 1 2; do @ # ; @ done; #", "while true; do @ break; done; #",
+            "case a in a) @ ;; *) @ ;; esac; #", "g() { @ return 0; }; g; #",
+            "g() { [ -f z ] && { @ return 1; }; @ }; g; #", "echo a | { @ tool copy; }; #",
+            "{ @ } >out; #", "g() { @ #; }; g || echo caught; #", "@ true && @ #",
+            "[ -f z ] && { @ exit 1; }; #", "until [ -f a ]; do @ exit; done; #",
+        ])
+        effect = "{ " + effect + "\n}"
+        return "f() { false; echo in; }\n" + where.replace("@", change).replace("#", effect)
+
     def compound(self):
         pick = self.rng.choice
-        header = pick(["", "#strict\n"])
+        header = pick(["", "", "#strict\n", "#strict\n", "set -x\n"])
         value = pick(["''", "1", "010", "08", "0x10", "'a b'", "'a*'", "a", "'a:b'", "$(echo 1)"])
         setup = pick([f"x={value}", f"export x={value}", "unset x", f"x={value}"])
         statements = [setup, "n=2", "i=one"]

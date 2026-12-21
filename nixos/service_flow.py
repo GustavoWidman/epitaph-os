@@ -1,0 +1,308 @@
+"""Lower shell control flow to service steps."""
+
+from contextlib import contextmanager
+import re
+
+from job_script import Keep, join
+from service_tests import Tests
+from service_words import is_list
+from snippets import literal
+
+
+class Flow(Tests):
+    """Emit explicit status and variable operations for nonconstant scripts.
+
+    A variable maps to its known string or a reference to its current slot.
+    Private slots snapshot arguments before a call can mutate their sources.
+    """
+
+    def __init__(self, text, environment, coreutils, options, resolve, shell):
+        super().__init__(lambda name: environment(name, required_value="nounset" in self.options),
+                         coreutils, options, True)
+        self.text = text.encode()
+        self.resolve = resolve
+        self.shell = shell
+        self.functions = {}
+        self.calls = []
+        self.returns = []
+        self.scopes = []
+        self.snapshot = False
+        # An errexit setting inside a substitution may or may not be
+        # ignored there, depending on which part of a condition it is.
+        self.ambiguous = False
+        self.simple_words = False
+        self.loops = []
+        self.loop_writes = {}
+        self.recording = []
+        if "nounset" in options:
+            self.program.append(["nounset"])
+        self.params = []
+        self.arrays = {}
+        self.lengths = {}
+        self.serial = 0
+        self.remaining = 8192
+        self.space = 256 * 1024
+
+    @contextmanager
+    def nested(self):
+        """Collect the steps emitted in the body of the with statement."""
+        outer, self.program = self.program, []
+        steps = self.program
+        try:
+            yield steps
+        finally:
+            self.program = outer
+
+    def block(self, statements, ignored):
+        if self.depth >= 16:
+            raise Keep("deeply nested commands")
+        self.depth += 1
+        previous, self.ignored = self.ignored, ignored
+        with self.nested() as steps:
+            self.sequence(statements)
+        self.ignored = previous
+        self.depth -= 1
+        return steps
+
+    def isolated(self, statements, ignored, *, substitution=False):
+        """Compile the body of a child shell. Changes to options and jumps
+        do not leave it."""
+        saved = self.path(), self.loops, self.level, self.ambiguous
+        self.loops = []
+        if substitution:
+            self.level += 1
+            self.ambiguous |= ignored and not self.simple_words
+            if "inherit_errexit" not in self.options:
+                self.options = self.options - {"errexit"}
+            elif self.ambiguous and "errexit" in self.options:
+                raise Keep("errexit in a substitution inside a condition")
+        words, self.simple_words = self.simple_words, False
+        returns, self.returns = self.returns, None
+        body = self.block(statements, ignored)
+        self.simple_words = words
+        self.returns = returns
+        path, self.loops, self.level, self.ambiguous = saved
+        self.resume(path)
+        return body
+
+    def emit(self, step):
+        self.program.append(["check", [step]] if self.checked else step)
+
+    def merge(self, before):
+        for key in before.keys() | self.variables.keys():
+            if before.get(key) != self.variables.get(key):
+                self.change(key)
+
+    def case(self, cmd):
+        if self.tracing():
+            self.trace("text", [f"case {self.unparsed(cmd['Word'])} in"])
+        slot = self.slot()
+        status = self.slot()
+        self.program.append(["special", status, "?", []])
+        self.program.append(["set", slot, join(self.word(cmd["Word"], True)), "last"])
+        before = self.variables.copy()
+        start = self.path()
+        paths = []
+        arms = []
+        after = set(before)
+        for item in cmd.get("Items", []):
+            if item.get("Op") not in (";;", None, ""):
+                raise Keep("case fallthrough")
+            self.variables = before.copy()
+            self.resume(start)
+            cond = []
+            for pattern in item["Patterns"]:
+                with self.nested() as test:
+                    value = self.pattern(pattern)
+                    test.append(["match", [[slot]], value, self.shell])
+                cond = [["||", cond, test]] if cond else test
+            body = self.block(item.get("Stmts", []), self.ignored)
+            arms.append((cond, [["restore-status", status], *body] if body else []))
+            after.update(self.variables)
+            paths.append(self.path())
+        self.resume(start, *paths)
+        for key in after:
+            self.change(key)
+        chain = []
+        for cond, body in reversed(arms):
+            chain = [["when", cond, body, chain]]
+        self.program.extend(chain or [["status", 0]])
+
+    def branch(self, cmd):
+        if not cmd.get("Cond"):
+            if not cmd.get("Then"):
+                self.program.append(["status", 0])
+            self.sequence(cmd.get("Then", []))
+            return
+        cond = self.block(cmd["Cond"], True)
+        # On the first iteration a condition may be constant only because
+        # we haven't seen the assignments on the back edge yet.
+        if not self.recording and len(cond) == 1 and cond[0][0] == "status":
+            if cond[0][1] == 0:
+                self.program.append(["status", 0])
+                self.sequence(cmd.get("Then", []))
+            else:
+                self.program.extend(cond)
+                self.branch(cmd.get("Else", {}))
+            return
+        before = self.variables.copy()
+        start = self.path()
+        yes = self.block(cmd.get("Then", []), self.ignored)
+        end = self.path()
+        self.resume(start)
+        after, self.variables = self.variables, before
+        other = cmd.get("Else")
+        no = self.block([{"Pos": other["Pos"], "Cmd": dict(other, Type="IfClause")}],
+                        self.ignored) if other else []
+        self.merge(after)
+        self.resume(end, self.path())
+        self.program.append(["when", cond, yes, no])
+
+    def connective(self, cmd):
+        left = self.block([cmd["X"]], True)
+        before = self.variables.copy()
+        start = self.path()
+        right = self.block([cmd["Y"]], self.ignored)
+        self.merge(before)
+        self.resume(start, self.path())
+        self.program.append([cmd["Op"], left, right])
+
+    def loop(self, cmd):
+        loop = cmd["Loop"]
+        if loop["Type"] != "WordIter" or "InPos" not in loop or cmd.get("Select") or cmd.get("Braces"):
+            raise Keep("unsupported for loop")
+        name = loop["Name"]["Value"]
+        self.assignable(name)
+        items = []
+        for word in loop.get("Items", []):
+            pattern = literal(word)
+            if "noglob" not in self.options and re.search(r"[*?\[]", pattern):
+                if re.search(r"[*?\[]", pattern.rpartition("/")[0]) or re.search(r"[~{}\\]", pattern):
+                    items.extend(self.word(word))
+                    continue
+                if any(prefix in pattern for prefix in ("[[:", "[[.", "[[=")):
+                    raise Keep("locale-specific glob class")
+                items.append({"glob": pattern, "dot": "dotglob" in self.options,
+                              "null": "nullglob" in self.options, "shell": self.shell})
+            else:
+                items.extend(self.word(word))
+        self.loop_body(cmd, name, items)
+
+    def loop_body(self, cmd, name=None, items=None):
+        before = self.variables.copy()
+        start = self.path()
+
+        def compile_body():
+            outer = self.loops
+            jumps = {"break": [], "continue": []}
+            self.resume(start)
+            if name:
+                self.change(name)
+                cond = None
+            else:
+                self.loops = []
+                cond = self.block(cmd["Cond"], True)
+            # Only a break leaves a loop whose condition is constant.
+            endless = cond and not cmd.get("Until") and all(
+                step[0] == "trace" or step == ["status", 0] for step in cond)
+            done = None if endless else self.path()
+            self.loops = [*outer, jumps]
+            with self.nested() as head:
+                if name and self.tracing():
+                    text = " ".join(map(self.unparsed, cmd["Loop"].get("Items", [])))
+                    self.trace("text", [f"for {name} in {text}"])
+            body = head + self.block(cmd.get("Do", []), self.ignored)
+            self.loops = outer
+            # Each iteration starts with the options of the first.
+            self.resume(start, self.path(), *jumps["continue"])
+            self.resume(done, *jumps["break"])
+            return cond, body
+
+        # A nested loop already analysed on the dry run needs only its
+        # emitting pass. Cache names, never the values from that pass.
+        identity = id(cmd)
+        if identity not in self.loop_writes:
+            names = set()
+            saved = self.serial, self.remaining, self.space
+            self.recording.append(names)
+            compile_body()
+            self.recording.pop()
+            self.serial, self.remaining, self.space = saved
+            self.variables = before.copy()
+            self.loop_writes[identity] = names
+        for key in self.loop_writes[identity]:
+            self.change(key)
+        cond, body = compile_body()
+        self.merge(before)
+        if name:
+            self.program.append(["for", name, items, body])
+        else:
+            self.program.append(["until" if cmd.get("Until") else "while", cond, body])
+
+    def jump(self, name, args):
+        count = args[0] if args else "1"
+        if not self.loops or len(args) > 1:
+            raise Keep(f"builtin or keyword {name}")
+        if not isinstance(count, str) or not re.fullmatch("[1-9][0-9]{0,8}", count):
+            raise Keep("loop control count")
+        count = min(int(count), len(self.loops))
+        self.loops[-count][name].append(self.path())
+        self.dead = True
+        self.program.append([name, count])
+
+    def call(self, name, args):
+        if name in self.calls:
+            raise Keep("recursive function")
+        previous, self.params = self.params, []
+        for arg in args:
+            if is_list(arg):
+                raise Keep("variable number of function arguments")
+            if isinstance(arg, str):
+                self.params.append(arg)
+            else:
+                slot = self.slot()
+                self.program.append(["set", slot, arg, "ok"])
+                self.params.append([[slot]])
+        self.calls.append(name)
+        self.scopes.append(set())
+        before = self.variables.copy()
+        loops, self.loops = self.loops, []
+        returns, self.returns = self.returns, []
+        body = self.block([self.functions[name]], self.ignored)
+        self.resume(self.path(), *self.returns)
+        self.loops, self.returns = loops, returns
+        scope = self.scopes.pop()
+        self.calls.pop()
+        self.params = previous
+        if scope:
+            self.merge(before)
+        self.emit(["function" if scope else "group", body])
+
+    def leave(self, args):
+        """Return from the innermost function, possibly out of a child."""
+        self.scopes[-1].add("@return")
+        if self.returns is not None:
+            self.returns.append(self.path())
+        self.dead = True
+        self.program.append(["return", *[int(arg) % 256 for arg in args]])
+
+    def pipeline(self, stmt):
+        members = []
+        merge_error = False
+        while stmt.get("Cmd", {}).get("Type") == "BinaryCmd" and stmt["Cmd"]["Op"] in ("|", "|&"):
+            cmd = stmt["Cmd"]
+            members.append((cmd["Y"], merge_error))
+            stmt = cmd["X"]
+            merge_error = cmd["Op"] == "|&"
+        members.append((stmt, merge_error))
+        parts = []
+        for member, merge_error in reversed(members):
+            if merge_error:
+                # Bash applies the implicit 2>&1 after explicit redirects.
+                dup = {"Op": ">&", "N": {"Value": "2"},
+                       "Word": {"Parts": [{"Type": "Lit", "Value": "1"}]}}
+                member = dict(member, Redirs=[*member.get("Redirs", []), dup])
+            saved = self.variables.copy()
+            parts.append(self.isolated([member], self.ignored))
+            self.variables = saved
+        self.emit(["pipe", "pipefail" in self.options, parts])

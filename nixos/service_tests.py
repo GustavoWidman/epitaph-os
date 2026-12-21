@@ -12,7 +12,8 @@ COMPARISONS = ("=", "==", "!=", "-eq", "-ne", "-lt", "-le", "-gt", "-ge")
 
 
 class Tests(Words):
-    def arithmetic(self, expr):
+    def arithmetic(self, expr, words):
+        """Check an expression and expand its words, noting their extent."""
         kind = expr.get("Type")
         if kind == "Word":
             for part in expr.get("Parts", []):
@@ -21,24 +22,39 @@ class Tests(Words):
             text = join(self.word(expr, True))
             if isinstance(text, str) and text in SPECIAL:
                 raise Keep("special arithmetic variable")
+            words.append((expr["Pos"]["Offset"], expr["End"]["Offset"], text))
             return text
         if kind == "ParenArithm":
-            return join(["(", self.arithmetic(expr["X"]), ")"])
+            self.arithmetic(expr["X"], words)
+            return None
         if kind in ("UnaryArithm", "BinaryArithm"):
-            op = expr["Op"]
-            left = self.arithmetic(expr["X"])
-            if op in ARITHMETIC_WRITES:
+            left = self.arithmetic(expr["X"], words)
+            if expr["Op"] in ARITHMETIC_WRITES:
                 if not isinstance(left, str):
                     raise Keep("dynamic arithmetic assignment")
                 self.assignable(left)
-            if kind == "UnaryArithm":
-                return join([left, op] if expr.get("Post") else [op, " ", left])
-            return join([left, " ", op, " ", self.arithmetic(expr["Y"])])
+            if kind == "BinaryArithm":
+                self.arithmetic(expr["Y"], words)
+            return None
         raise Keep("unsupported arithmetic expression")
 
+    def arithmetic_text(self, node):
+        """Bash expands an expression in place and keeps its spacing."""
+        if node.get("Unsigned") or node.get("Bracket"):
+            raise Keep("unsupported arithmetic expression")
+        words = []
+        self.arithmetic(node["X"], words)
+        at = node["Left"]["Offset"] + (3 if node["Type"] == "ArithmExp" else 2)
+        pieces = []
+        for start, end, text in [*words, (node["Right"]["Offset"], None, "")]:
+            pieces += [self.text[at:start].decode().replace("\\\n", ""), text]
+            at = end
+        return join(pieces)
 
-    def arithmetic_step(self, expr, slot):
-        text = self.arithmetic(expr)
+    def arithmetic_step(self, node, slot):
+        text = self.arithmetic_text(node)
+        if slot is None:
+            self.trace("text", [join([text, " ))"])], "(( ")
         # An arithmetic assignment may also change an imported variable.
         for name in self.variables:
             self.change(name)
@@ -48,51 +64,63 @@ class Tests(Words):
                     self.change(name)
         return ["arith", slot, text]
 
+    def arithmetic_command(self, cmd):
+        if not self.tracing():
+            start = len(self.program)
+            try:
+                return self.constant_comparison(cmd)
+            except Keep:
+                del self.program[start:]
+        return self.arithmetic_step(cmd, None)
+
+    def constant_comparison(self, cmd):
+        expr = cmd["X"]
+        if expr["Type"] != "BinaryArithm" or cmd.get("Unsigned"):
+            raise Keep("arithmetic expression")
+        op = expr["Op"]
+        values = []
+        for operand in (expr["X"], expr["Y"]):
+            text = join(self.word(operand, True))
+            if isinstance(text, str):
+                text = self.variables.get(text, text)
+            if not isinstance(text, str) or not re.fullmatch("0|[1-9][0-9]{0,17}", text):
+                raise Keep("arithmetic operand")
+            values.append(int(text))
+        a, b = values
+        comparisons = {">": a > b, ">=": a >= b, "<": a < b, "<=": a <= b,
+                       "==": a == b, "!=": a != b}
+        if op not in comparisons:
+            raise Keep("arithmetic comparison")
+        return ["status", int(not comparisons[op])]
 
     def test(self, cmd):
-        previous, self.snapshot = self.snapshot, mutates(cmd)
-        try:
+        with self.simple_expansion(mutates(cmd)):
             return self.test_step(cmd)
-        finally:
-            self.snapshot = previous
-
 
     def test_step(self, cmd):
-        if cmd["Type"] == "ArithmCmd":
-            expr = cmd["X"]
-            if expr["Type"] != "BinaryArithm" or cmd.get("Unsigned"):
-                raise Keep("arithmetic expression")
-            op = expr["Op"]
-            values = []
-            for operand in (expr["X"], expr["Y"]):
-                text = join(self.word(operand, True))
-                if isinstance(text, str):
-                    text = self.variables.get(text, text)
-                if not isinstance(text, str) or not re.fullmatch("0|[1-9][0-9]{0,17}", text):
-                    raise Keep("arithmetic operand")
-                values.append(int(text))
-            a, b = values
-            comparisons = {">": a > b, ">=": a >= b, "<": a < b, "<=": a <= b,
-                           "==": a == b, "!=": a != b}
-            if op not in comparisons:
-                raise Keep("arithmetic comparison")
-            return ["status", int(not comparisons[op])]
         negate = False
         expr = cmd["X"]
         if expr.get("Op") == "!":
             negate = True
             expr = expr["X"]
         op = expr.get("Op")
+        head = "[[ ! " if negate else "[[ "
+        # shfmt reports -h as -L. A trace shows the operator as written.
+        written = re.match(rb"\S+", self.text[expr["OpPos"]["Offset"]:])[0].decode() if op else ""
         if expr["Type"] == "UnaryTest":
             words = [op, join(self.word(expr["X"], True))]
+            self.trace("cond", [written, words[1]], head)
         elif expr["Type"] == "BinaryTest":
             left = join(self.word(expr["X"], True))
-            if op in ("=", "==", "!=") and any(part["Type"] not in ("DblQuoted", "SglQuoted")
+            if op in ("=", "==", "!=") and (self.tracing() or any(part["Type"] not in ("DblQuoted", "SglQuoted")
                     and (part["Type"] != "Lit" or re.search(r"[*?\\()\[]", part["Value"]))
-                    for part in expr["Y"]["Parts"]):
-                step = ["match", left, self.pattern(expr["Y"]), self.shell]
+                    for part in expr["Y"]["Parts"])):
+                pattern = self.pattern(expr["Y"])
+                self.trace("cond", [left, written, pattern], head)
+                step = ["match", left, pattern, self.shell]
                 return ["not", [step]] if negate != (op == "!=") else step
             right = join(self.word(expr["Y"], True))
+            self.trace("cond", [left, written, right], head)
             if op in ("-eq", "-ne", "-gt", "-ge", "-lt", "-le"):
                 for operand in (left, right):
                     pieces = [operand] if isinstance(operand, str) else operand

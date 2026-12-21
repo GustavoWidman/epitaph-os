@@ -9,6 +9,7 @@ mod printf;
 mod process;
 mod redirect;
 mod test_args;
+mod trace;
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -100,6 +101,7 @@ pub fn ordinary_environment(environment: &Environment) -> bool {
                     | "PWD"
                     | "OLDPWD"
                     | "SHLVL"
+                    | "PS4"
             )
     })
 }
