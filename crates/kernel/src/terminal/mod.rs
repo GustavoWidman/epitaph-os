@@ -351,15 +351,21 @@ impl FileOps for TerminalFile {
             0 => Err(err),
             _ => Ok(written),
         };
-        loop {
-            let seen = terminal.side.changes();
-            let (taken, full) = terminal.change(|state, _| {
+        let take = |rest: &[u8], waits: bool| {
+            terminal.change(|state, _| {
                 if state.ends.master_closed || self.hung_up() {
                     return (None, false);
                 }
-                let taken = state.tty.write(&buf[written..]);
+                let taken = match waits {
+                    true => state.tty.write_lines(rest),
+                    false => state.tty.write(rest),
+                };
                 (Some(taken), !state.tty.writable())
-            });
+            })
+        };
+        loop {
+            let seen = terminal.side.changes();
+            let (taken, full) = take(&buf[written..], !file.nonblocking());
             match taken {
                 None => return so_far(written, Errno::EIO),
                 Some(taken) => written += taken,
@@ -375,7 +381,10 @@ impl FileOps for TerminalFile {
                 return so_far(written, Errno::EAGAIN);
             }
             if let Err(err) = terminal.side.wait(OUTPUT, seen, None) {
-                return so_far(written, err);
+                // The rest does not follow, so nothing is gained from a line
+                // that is held back.
+                let (taken, _) = take(&buf[written..], false);
+                return so_far(written + taken.unwrap_or(0), err);
             }
         }
     }
