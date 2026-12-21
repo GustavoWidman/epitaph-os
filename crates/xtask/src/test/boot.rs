@@ -956,13 +956,19 @@ fn check_disk(boot: &Boot, work_dir: &Path) -> Vec<Raw> {
         .collect()
 }
 
-/// Two adjacent priorities straddle the forwarding threshold.
+/// Two adjacent priorities straddle the forwarding threshold, and a burst past
+/// it is longer than what the terminal of the console holds.
 fn check_console_level(output: &str) -> Raw {
     let name = CONSOLE_TEST.to_string();
     if !output.contains("console-level-error") {
         Raw::fail(name, None, "missing error on the console".into())
     } else if output.contains("console-level-warning") {
         Raw::fail(name, None, "warning exceeded the console level".into())
+    } else if let Some(line) = (1001..=2000)
+        .map(|number| format!("console-burst-{number}-end"))
+        .find(|line| !output.contains(line))
+    {
+        Raw::fail(name, None, format!("{line} is not on the console"))
     } else {
         Raw::pass(name, Duration::ZERO)
     }

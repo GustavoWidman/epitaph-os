@@ -9,6 +9,7 @@ mod cgroups;
 mod checks;
 mod child;
 mod client;
+mod console;
 mod devices;
 mod directories;
 mod failure;
@@ -77,6 +78,8 @@ const CONNECTIONS_MAX: usize = 128;
 enum Source {
     Signals(OwnedFd),
     JournalWriter(OwnedFd),
+    /// The console, which [`Log`] owns.
+    Console,
     Notify(OwnedFd),
     /// New processes say here why they cannot become their program.
     Complaints(OwnedFd),
@@ -430,6 +433,10 @@ impl Init {
         self.add(Source::Syslog(endpoints.syslog))?;
         self.log.native_token = self.add(Source::Native(endpoints.native))?;
         self.add(Source::Streams(endpoints.streams))?;
+        let token = self.add(Source::Console)?;
+        if let Some(console) = &mut self.log.console {
+            console.token = token;
+        }
         if let Some(kernel) = log::open_kernel() {
             self.add(Source::Kernel(kernel))?;
         }
@@ -510,7 +517,7 @@ impl Init {
             Source::Kernel(file) | Source::Prefetch(file) => (file, libc::EPOLLIN),
             Source::Mounts(file) | Source::Swaps(file) => (file, libc::EPOLLPRI),
             // Their owners add them.
-            Source::Socket(_) | Source::Group(_) => {
+            Source::Console | Source::Socket(_) | Source::Group(_) => {
                 self.sources.insert(token, source);
                 return Ok(token);
             }
@@ -591,6 +598,7 @@ impl Init {
         self.serve_readers();
         self.drive_controls();
         self.drive_writer();
+        self.watch_console();
     }
 
     /// Deals with everything that has happened.
@@ -676,6 +684,11 @@ impl Init {
         let journal_link = matches!(source, Source::JournalListener(_));
         match &mut source {
             Source::JournalWriter(fd) => keep = self.writer_ready(fd, events),
+            Source::Console => {
+                if let Some(console) = &mut self.log.console {
+                    console.write();
+                }
+            }
             Source::Signals(fd) => {
                 for signal in sys::read_signals(fd) {
                     self.signalled(signal);

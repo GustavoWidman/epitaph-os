@@ -3,4 +3,4 @@ Description=Check the priority cutoff for console forwarding
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c "echo '<4>console-level-warning'; echo '<3>console-level-error'"
+ExecStart=/bin/sh -c "echo '<4>console-level-warning'; echo '<3>console-level-error'; seq 1001 2000 | sed 's/.*/<3>console-burst-&-end/'"

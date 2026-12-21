@@ -13,6 +13,9 @@ use crate::value::{Usec, SEC};
 mod attribution;
 pub use attribution::Attribution;
 
+mod backlog;
+pub use backlog::Backlog;
+
 /// The longest message kept; the rest of a longer one is cut off.
 pub const LINE_MAX: usize = 48 * 1024;
 
