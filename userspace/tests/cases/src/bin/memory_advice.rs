@@ -293,6 +293,16 @@ fn guards() {
     let result = memory.advise(0..4, MADV_GUARD_REMOVE);
     check("taking them away", result, Ok(()));
     check("the pages are new", memory.first_bytes(), vec![0; 4]);
+
+    let long = Region::anonymous(8192, MAP_PRIVATE);
+    let guarded = long.advise(100..8000, MADV_GUARD_INSTALL);
+    check("guarding many pages", guarded, Ok(()));
+    for page in [100, 611, 612, 4096, 7999] {
+        check("one of many", fault(|| _ = long.get(page)), maperr);
+    }
+    for page in [99, 8000] {
+        check("beside many", fault(|| _ = long.get(page)), None);
+    }
 }
 
 /// A mapping changed page by page, and back, is one mapping.

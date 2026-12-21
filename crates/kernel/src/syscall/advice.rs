@@ -14,13 +14,15 @@ use crate::{
         user::{Access, AddressSpace, Advice, Backing, Fault, MemoryObject, Sharing, Traits, Vma},
         VirtAddr, PAGE_SIZE, USER_END,
     },
-    process::{self, capable, cred, current, may_lock_more, with_mm, Mm, RLIMIT_MEMLOCK},
+    process::{self, capable, cred, current, may_lock_more, signal, with_mm, Mm, RLIMIT_MEMLOCK},
     uaccess,
 };
 
 const PAGE: u64 = PAGE_SIZE as u64;
 /// How many bytes one hold of an address space's lock brings into memory.
 const STEP: u64 = 32 * PAGE;
+/// How many bytes one hold of an address space's lock guards.
+const GUARDED_STEP: u64 = 512 * PAGE;
 
 /// What a call to `madvise` asks for.
 enum Request {
@@ -88,6 +90,7 @@ pub(super) fn advise(mm: &Mm, address: u64, len: u64, advice: u32) -> Result<()>
         return Ok(());
     }
     match request {
+        Request::Advise(Advice::Guard) => guard(mm, range)?,
         Request::Advise(advice) => mm.advise(range, advice)?,
         Request::Populate(access) => {
             populate(mm, range, |space, page| space.handle_fault(page, access))?.map_err(
@@ -158,6 +161,37 @@ fn may_remove(space: &AddressSpace, piece: &Range<u64>) -> Result<()> {
         return Err(Errno::EACCES);
     }
     Ok(())
+}
+
+/// Guards the pages of `range`, as far as it is mapped. Every one takes an
+/// entry, also where the program never had a page, so this lets go of the
+/// address space at times, and ends early for a process that does.
+fn guard(mm: &Mm, range: Range<u64>) -> Result<()> {
+    let mut at = range.start;
+    let mut hole = false;
+    while at < range.end {
+        memory::settle()?;
+        if signal::is_ending(current().thread().process()) {
+            return Err(Errno::EINTR);
+        }
+        at = mm.with(|space| {
+            let vma = space.mapping_from(VirtAddr::new(at));
+            let vma = vma.ok_or(Errno::ENOMEM)?;
+            let start = vma.start.as_u64().max(at);
+            let end = vma.end.as_u64().min(range.end);
+            hole |= start > at;
+            if start >= end {
+                return Ok(range.end);
+            }
+            let end = end.min(start.saturating_add(GUARDED_STEP));
+            space.advise(start..end, Advice::Guard)?;
+            Ok(end)
+        })?;
+    }
+    match hole {
+        true => Err(Errno::ENOMEM),
+        false => Ok(()),
+    }
 }
 
 /// Calls `bring_in` for every page of `range`, until one fails. Lets go of
