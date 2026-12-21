@@ -4,7 +4,7 @@
 use std::ffi::c_void;
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
@@ -368,6 +368,22 @@ impl Machine {
         let text = must(self.on(|| fs::read_to_string(&path)), &path);
         text.trim().into()
     }
+}
+
+/// The IPv6 addresses of one link and their full IFA_FLAGS.
+pub fn ipv6_addresses(machine: &Machine, name: &str) -> Vec<(Ipv6Addr, u32)> {
+    let index = machine.index(name).to_ne_bytes();
+    let body = ifaddrmsg(AF_INET6 as u8, 0, 0, 0);
+    let request = Request::new(RTM_GETADDR, NLM_F_DUMP, 33, &body);
+    dump(&machine.netlink, request, RTM_NEWADDR, 33)
+        .iter()
+        .filter(|msg| msg.body[4..8] == index)
+        .map(|msg| {
+            let bytes: [u8; 16] = msg.attr(8, IFA_ADDRESS).unwrap().try_into().unwrap();
+            let flags = u32::from_ne_bytes(msg.attr(8, 8).unwrap().try_into().unwrap());
+            (bytes.into(), flags)
+        })
+        .collect()
 }
 
 /// Waits until `done`, for a few seconds at most.

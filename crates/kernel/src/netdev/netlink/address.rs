@@ -239,7 +239,11 @@ pub(super) fn add(net: &Net, request: &Message, origin: Origin) -> Result<()> {
     let asked = attributes.u32(ifa::FLAGS)?.unwrap_or(body.flags.into());
     let mut flags = asked & address_flags::NOPREFIXROUTE;
     if v6 {
-        flags |= asked & address_flags::NODAD;
+        flags |= asked
+            & (address_flags::NODAD | address_flags::MANAGETEMPADDR | address_flags::HOMEADDRESS);
+        if flags & address_flags::MANAGETEMPADDR != 0 && body.prefix_len != 64 {
+            return refuse(Errno::EINVAL, "mngtmpaddr requires a prefix length of 64");
+        }
     }
     if valid == u32::MAX {
         flags |= address_flags::PERMANENT;

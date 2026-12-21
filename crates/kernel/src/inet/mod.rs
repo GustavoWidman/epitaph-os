@@ -116,6 +116,7 @@ pub struct Common {
     pub reuseport: bool,
     /// `IPV6_V6ONLY`: an IPv6 socket that takes no IPv4 traffic.
     pub v6only: bool,
+    pub preferences: net::source::Preferences,
     /// `SO_SNDBUF` and `SO_RCVBUF` as set, already doubled as Linux does;
     /// `None` until set.
     pub send_buffer: Option<usize>,
@@ -320,6 +321,7 @@ impl Default for Common {
             reuseaddr: false,
             reuseport: false,
             v6only: false,
+            preferences: net::source::Preferences::default(),
             send_buffer: None,
             receive_buffer: None,
             receive_timeout: None,
@@ -449,7 +451,7 @@ impl Common {
     /// The path of `flow`, `ENETUNREACH` when it leads over a router and the
     /// socket takes none.
     pub fn path(&self, net: &Net, flow: Flow) -> Result<Path, Errno> {
-        let route = path(net, flow)?;
+        let route = path_with(net, flow, self.preferences)?;
         if self.dont_route && route.gateway {
             return Err(Errno::ENETUNREACH);
         }
@@ -629,7 +631,11 @@ pub fn unroutable(error: NoRoute) -> Errno {
 }
 
 /// Where the packets of `flow` go; an error without a route.
-pub fn path(net: &Net, mut flow: Flow) -> Result<Path, Errno> {
+pub fn path(net: &Net, flow: Flow) -> Result<Path, Errno> {
+    path_with(net, flow, net::source::Preferences::default())
+}
+
+fn path_with(net: &Net, mut flow: Flow, prefs: net::source::Preferences) -> Result<Path, Errno> {
     let config = net.config();
     if !config.routes.by_destination(flow.dst.is_ipv6()) {
         spread(net, &mut flow);
@@ -659,7 +665,7 @@ pub fn path(net: &Net, mut flow: Flow) -> Result<Path, Errno> {
             _ if flow.oif != 0 => flow.oif,
             _ => 0,
         },
-        source: config.source_along(&path, flow.dst),
+        source: config.source_with(&path, flow.dst, prefs),
     })
 }
 
