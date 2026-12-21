@@ -7,7 +7,7 @@ use std::os::fd::AsRawFd;
 
 use cases::identity::{expect, must};
 use cases::memory::{self, *};
-use cases::raw::{call, Sys, EBADF};
+use cases::raw::{call, Sys, EBADF, EOVERFLOW};
 use cases::sys::{self, SIGSEGV};
 
 const MAYMOVE: u64 = 1;
@@ -117,6 +117,11 @@ fn other_part() {
     expect(mapped.get(2), 7, "the same page");
     let private = Region::anonymous(4, MAP_PRIVATE);
     expect(show(&private, 0, 2, 2), Err(EINVAL), "private memory");
+    // Offsets in bytes that no file has.
+    let shared = Region::anonymous(1, MAP_SHARED);
+    for from in [(i64::MAX as u64) / PAGE as u64, u64::MAX - 1] {
+        expect(show(&shared, 0, 1, from), Err(EOVERFLOW), "no such offset");
+    }
 }
 
 /// `/dev/zero` maps as new memory.
