@@ -300,12 +300,12 @@ impl Entry {
         }
     }
 
-    /// Keep manager messages off a busy console, even when forwarding
-    /// journal entries. Only check ownership for a message we would print.
+    /// Forwarding shows every entry it covers, as journald does. A status
+    /// line stays off a console that a unit uses, such as a login prompt.
     /// The console already has the kernel's messages.
     pub fn show_on_console(&self, status: u8, forward: bool, busy: impl FnOnce() -> bool) -> bool {
         if self.origin == Origin::Manager {
-            (self.priority <= status || forward) && !busy()
+            forward || (self.priority <= status && !busy())
         } else {
             forward && self.transport != Transport::Kernel
         }
