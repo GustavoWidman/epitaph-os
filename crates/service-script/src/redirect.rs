@@ -38,10 +38,13 @@ fn temporary(data: &[u8], tmp: &str) -> io::Result<OwnedFd> {
     // SAFETY: mkstemp modifies only the six Xs in this writable C string.
     let fd = sys::owned(unsafe { libc::mkstemp(name.as_mut_ptr().cast()) })?;
     let writer = File::from(fd);
+    #[cfg(not(target_os = "linux"))]
+    let reader = File::open(std::ffi::OsStr::from_bytes(&name[..name.len() - 1]))?;
     fs::remove_file(std::ffi::OsStr::from_bytes(&name[..name.len() - 1]))?;
     writer.set_permissions(Permissions::from_mode(0o600))?;
     sys::write_all(writer.as_raw_fd(), data)?;
     // Reopen read-only at offset zero without looking up a mutable name.
+    #[cfg(target_os = "linux")]
     let reader = File::open(format!("/proc/self/fd/{}", writer.as_raw_fd()))?;
     reader.set_permissions(Permissions::from_mode(0o400))?;
     Ok(reader.into())
@@ -56,6 +59,9 @@ fn document(data: &[u8], tmp: &str) -> io::Result<OwnedFd> {
     if data.len() <= 65536 {
         let (reader, writer) = sys::pipe()?;
         // SAFETY: F_GETPIPE_SZ takes just a live pipe descriptor.
+        #[cfg(not(target_os = "linux"))]
+        let size = libc::PIPE_BUF as i32;
+        #[cfg(target_os = "linux")]
         let size = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_GETPIPE_SZ) };
         if size >= data.len() as i32 {
             sys::write_all(writer.as_raw_fd(), data)?;

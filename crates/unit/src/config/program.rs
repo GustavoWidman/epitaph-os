@@ -96,7 +96,7 @@ fn redirect(value: &Value) -> Option<Redirect> {
 
 // The fourth field extends version 1. Old readers reject these steps,
 // and three-field runs still mean exactly the original external command.
-fn command(fields: &[Value], last: bool) -> Option<Step> {
+fn command(fields: &[Value], last: bool, root: &str) -> Option<Step> {
     let (op, name, arg, redirects) = match fields {
         [op, name, arg] => (op, string(name)?, arg, Vec::new()),
         [op, name, arg, Value::Array(list)] => (
@@ -121,7 +121,11 @@ fn command(fields: &[Value], last: bool) -> Option<Step> {
             Command::Noop
         }
         (_, Value::Array(argv))
-            if store_path(name)
+            if name.starts_with(root)
+                && !name
+                    .split('/')
+                    .skip(1)
+                    .any(|s| matches!(s, "" | "." | ".."))
                 && !argv.is_empty()
                 && (fields.len() == 3 || !redirects.is_empty()) =>
         {
@@ -136,7 +140,7 @@ fn command(fields: &[Value], last: bool) -> Option<Step> {
     Some(Step::Run(mode, command, redirects))
 }
 
-fn decode_steps(value: &Value, depth: usize) -> Option<Vec<Step>> {
+fn decode_steps(value: &Value, depth: usize, root: &str) -> Option<Vec<Step>> {
     let Value::Array(steps) = value else {
         return None;
     };
@@ -164,11 +168,11 @@ fn decode_steps(value: &Value, depth: usize) -> Option<Vec<Step>> {
                 Step::If(
                     test,
                     string(path)?.to_string(),
-                    decode_steps(yes, depth + 1)?,
-                    decode_steps(no, depth + 1)?,
+                    decode_steps(yes, depth + 1, root)?,
+                    decode_steps(no, depth + 1, root)?,
                 )
             }
-            _ => command(fields, result.len() + 1 == steps.len())?,
+            _ => command(fields, result.len() + 1 == steps.len(), root)?,
         });
     }
     Some(result)
@@ -176,6 +180,11 @@ fn decode_steps(value: &Value, depth: usize) -> Option<Vec<Step>> {
 
 impl Program {
     pub(super) fn decode(data: &str, fragment: &str, line: usize) -> Option<Self> {
+        Self::decode_in(data, fragment, line, "/nix/store/")
+    }
+
+    /// The host differential runner uses executables in a temporary store.
+    pub fn decode_in(data: &str, fragment: &str, line: usize, root: &str) -> Option<Self> {
         if data.len() > MAX_BYTES {
             return None;
         }
@@ -199,7 +208,7 @@ impl Program {
         }
         Some(Self {
             bindings,
-            steps: decode_steps(steps, 0)?,
+            steps: decode_steps(steps, 0, root)?,
         })
     }
 

@@ -4,7 +4,7 @@
 //! never runs with less confinement than its unit names.
 
 mod descriptors;
-mod script;
+use service_script as script;
 
 use std::borrow::Cow;
 use std::fs::{self, File, OpenOptions};
@@ -199,16 +199,16 @@ fn mount(
     Ok(())
 }
 
-/// Replaces this process with a program. Returns only if that fails.
 fn execute(program: &str, arguments: &[String], environment: &Environment) -> Failure {
-    let environment: Vec<String> = environment
-        .iter()
-        .map(|(name, value)| format!("{name}={value}"))
-        .collect();
-    let error = sys::execve(program, arguments, &environment);
-    Failure {
-        status: EXEC,
-        problem: format!("run {program}: {error}"),
+    script::execute(program, arguments, environment).into()
+}
+
+impl From<script::Failure> for Failure {
+    fn from(error: script::Failure) -> Self {
+        Self {
+            status: EXEC,
+            problem: error.problem,
+        }
     }
 }
 
@@ -550,7 +550,7 @@ fn finish(
         // too. Later failures go to the service's stderr.
         let result = unsafe { descriptors::close_on_exec(&fds) }
             .step(EXEC, || "close manager descriptors".into())
-            .and_then(|()| script::run(script, environment));
+            .and_then(|()| script::run(script, environment).map_err(Into::into));
         match result {
             Ok(status) => sys::exit(status),
             Err(failure) => {

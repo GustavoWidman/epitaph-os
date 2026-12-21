@@ -2,7 +2,7 @@
 
 import json
 import os
-import stat
+from functools import cache
 from pathlib import Path
 import shutil
 import subprocess
@@ -44,90 +44,26 @@ def run_commands(lines, env):
     return log, 0
 
 
-def redirected(args, env):
-    """Apply the encoded operations in an isolated descriptor table."""
-    program = r"""
-import json, os, sys
-command, *args = json.loads(sys.argv[1])
-try:
-    for how, fd, target in args.pop():
-        if how == ">&":
-            if target != fd:
-                os.dup2(target, fd)
-            continue
-        if how == "here":
-            source, writer = os.pipe()
-            os.write(writer, target.encode())
-            os.close(writer)
-        else:
-            output = os.O_WRONLY | os.O_CREAT
-            flags = {"<": os.O_RDONLY, ">": output | os.O_TRUNC, ">>": output | os.O_APPEND}
-            source = os.open(target, flags[how], 0o666)
-        if source == fd:
-            os.set_inheritable(fd, True)
-        else:
-            os.dup2(source, fd)
-            os.close(source)
-    if command == "echo":
-        os.write(1, args[0].encode())
-    elif command != ":":
-        os.execv(command, args[0])
-except OSError:
-    sys.exit(1)
-"""
-    return subprocess.run([sys.executable, "-c", program, json.dumps(args)],
-                          env=env, capture_output=True)
+@cache
+def runner():
+    if path := os.environ.get("SERVICE_SCRIPT_RUNNER"):
+        return Path(path)
+    root = Path(__file__).resolve().parents[1]
+    result = subprocess.run(["cargo", "build", "--locked", "-p", "service-script",
+                             "--example", "run-service", "--message-format=json"],
+                            cwd=root, stdout=subprocess.PIPE, check=True)
+    return next(Path(msg["executable"]) for line in result.stdout.splitlines()
+                if (msg := json.loads(line)).get("executable"))
 
 
-def run_program(data, env, errors=None):
-    version, _, _, bindings, steps = json.loads(data)
-    assert version == 1
-    env = {key: bindings.get(key, value) for key, value in env.items()}
-    env["PWD"] = os.getcwd()
-    log = bytearray()
-
-    def predicate(op, path):
-        modes = {"-r": os.R_OK, "-w": os.W_OK, "-x": os.X_OK}
-        if op in modes:
-            return os.access(path, modes[op], effective_ids=os.access in os.supports_effective_ids)
-        try:
-            info = os.stat(path, follow_symlinks=op not in ("-L", "-h"))
-        except OSError:
-            return False
-        return {"-e": True, "-f": stat.S_ISREG(info.st_mode), "-d": stat.S_ISDIR(info.st_mode),
-                "-s": info.st_size > 0, "-L": stat.S_ISLNK(info.st_mode),
-                "-h": stat.S_ISLNK(info.st_mode)}[op]
-
-    def run(steps):
-        for op, *args in steps:
-            if op == "if":
-                test, path, yes, no = args
-                status = run(yes if predicate(test, path) else no)
-                if status is not None:
-                    return status
-            else:
-                path, *rest = args
-                if op == "exec":
-                    env.pop("_", None)
-                    env["SHLVL"] = "0"
-                else:
-                    env["_"] = path
-                    env["SHLVL"] = "1"
-                if path in (":", "echo") or len(rest) == 2:
-                    result = redirected(args, env)
-                else:
-                    result = subprocess.run(rest[0], executable=path, env=env, capture_output=True)
-                if errors is not None:
-                    errors.extend(result.stderr)
-                log.extend(result.stdout)
-                code = result.returncode
-                if op == "exec":
-                    return code
-                if code and op != "ignore":
-                    return code if code > 0 else 128 - code
-
-    status = run(steps)
-    return bytes(log), status or 0
+def run_program(data, env, errors=None, cwd=None):
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "program.json"
+        path.write_text(data)
+        result = subprocess.run([runner(), path], env=env, cwd=cwd, capture_output=True)
+    if errors is not None:
+        errors.extend(result.stderr)
+    return result.stdout, result.returncode
 
 
 class UnitScripts(unittest.TestCase):

@@ -1880,6 +1880,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "service-script"
+version = "0.221.0"
+dependencies = [
+ "libc",
+ "unit",
+]
+
+[[package]]
 name = "sha-crypt"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

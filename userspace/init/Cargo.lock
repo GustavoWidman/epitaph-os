@@ -670,6 +670,7 @@ dependencies = [
  "journal",
  "libc",
  "serde_json",
+ "service-script",
  "unit",
 ]
 
@@ -1236,6 +1237,14 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
+]
+
+[[package]]
+name = "service-script"
+version = "0.221.0"
+dependencies = [
+ "libc",
+ "unit",
 ]
 
 [[package]]

@@ -11,12 +11,45 @@ use unit::config::program::{Command, Mode, Program, Redirect, Test};
 use unit::value::Exit;
 use unit::words::Environment;
 
-use super::{execute, Failure, Step, EXEC};
-use crate::sys;
+pub mod sys;
+const EXEC: i32 = 203;
+/// The status the process ends with and what went wrong.
+#[derive(Debug)]
+pub struct Failure {
+    pub status: i32,
+    pub problem: String,
+}
+
+/// Adds what was being done and the status to an error.
+trait Step<T> {
+    fn step(self, status: i32, doing: impl FnOnce() -> String) -> Result<T, Failure>;
+}
+
+impl<T, E: std::fmt::Display> Step<T> for Result<T, E> {
+    fn step(self, status: i32, doing: impl FnOnce() -> String) -> Result<T, Failure> {
+        self.map_err(|error| Failure {
+            status,
+            problem: format!("{}: {error}", doing()),
+        })
+    }
+}
+
+/// Replaces this process with a program. Returns only if that fails.
+pub fn execute(program: &str, arguments: &[String], environment: &Environment) -> Failure {
+    let environment: Vec<String> = environment
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect();
+    let error = sys::execve(program, arguments, &environment);
+    Failure {
+        status: EXEC,
+        problem: format!("run {program}: {error}"),
+    }
+}
 
 /// A manager environment change can introduce shell startup code or
 /// special variables that the build never saw.
-pub(super) fn ordinary_environment(environment: &Environment) -> bool {
+pub fn ordinary_environment(environment: &Environment) -> bool {
     !environment.keys().any(|key| {
         key.starts_with("BASH_")
             || matches!(
@@ -38,7 +71,7 @@ pub(super) fn ordinary_environment(environment: &Environment) -> bool {
     })
 }
 
-pub(super) fn run(program: &Program, mut env: Environment) -> Result<i32, Failure> {
+pub fn run(program: &Program, mut env: Environment) -> Result<i32, Failure> {
     program.assign(&mut env);
     let tmp = program
         .binding("TMPDIR")
