@@ -15,6 +15,11 @@ fn byte() -> io::Result<Option<u8>> {
     let count = crate::signal::retry(|| {
         crate::sys::check(unsafe { libc::read(0, (&mut byte as *mut u8).cast(), 1) } as i32)
     })?;
+    // A fatal signal can arrive with the end of the input. It ends the
+    // shell before any name gets a value.
+    if crate::signal::pending().is_some() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
     Ok((count != 0).then_some(byte))
 }
 
