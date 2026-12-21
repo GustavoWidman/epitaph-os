@@ -1,3 +1,4 @@
+use alloc::{collections::VecDeque, sync::Arc};
 use core::{
     array,
     cell::UnsafeCell,
@@ -9,6 +10,7 @@ use core::{
 use ::{
     cgroup::cpu::Standing,
     sched::{Rank, Scheduling},
+    vfs::OpenFile,
 };
 
 use super::{
@@ -122,6 +124,9 @@ pub struct Task {
     /// What the task counts as in the pressure of its groups.
     pub(super) stalls: Stalls,
     pub(crate) work: TaskWork,
+    /// Files that the task still has to close, while it closes one that had
+    /// them in flight.
+    pub(crate) closing: IrqSpinLock<Option<VecDeque<Arc<OpenFile>>>>,
     user: Option<Thread>,
 }
 
@@ -187,6 +192,7 @@ impl Task {
             placed: AtomicBool::new(false),
             stalls: Stalls::new(),
             work: TaskWork::new(),
+            closing: IrqSpinLock::new(None),
             user,
         }
     }
@@ -220,6 +226,7 @@ impl Task {
             placed: AtomicBool::new(false),
             stalls: Stalls::new(),
             work: TaskWork::new(),
+            closing: IrqSpinLock::new(None),
             user: None,
         }
     }
