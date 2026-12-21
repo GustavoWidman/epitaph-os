@@ -251,8 +251,13 @@ class Words(Options):
             value = self.pattern(part["Repl"].get("Orig", {}))
             replacement = self.replacement(part["Repl"].get("With", {}))
         elif "Slice" in part:
-            value, replacement = (self.offset(part["Slice"][key]) if key in part["Slice"] else ""
-                                  for key in ("Offset", "Length"))
+            value = self.offset(part["Slice"]["Offset"]) if "Offset" in part["Slice"] else ""
+            count = len(self.program)
+            if "Length" in part["Slice"]:
+                replacement = self.offset(part["Slice"]["Length"])
+            if len(self.program) > count:
+                # Bash skips the length for an offset outside the value.
+                raise Keep("nested expansion in the length of a substring")
         elif op.startswith(("#", "%")):
             value = self.pattern(exp.get("Word", {}))
         elif op in ("?", ":?") and not exp.get("Word", {}).get("Parts"):
