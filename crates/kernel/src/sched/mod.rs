@@ -923,8 +923,11 @@ fn finish_switch() {
         (sched.previous.take(), sched.leaving.take())
     };
     if let Some(task) = previous {
+        // Once `on_cpu` is clear, another CPU may run the task until it dies
+        // there, on the stack that it frees by itself.
+        let dead = task.state() == State::Dead;
         task.on_cpu.store(false, Ordering::Release);
-        if task.state() == State::Dead {
+        if dead {
             task.release_stack();
         }
     }
