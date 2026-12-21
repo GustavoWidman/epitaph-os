@@ -318,6 +318,11 @@ impl Hooks {
         self.needs & need::ACCOUNT != 0
     }
 
+    /// Whether a rule looks at the supplementary groups of socket owners.
+    pub fn asks_groups(&self) -> bool {
+        self.needs & need::GROUPS != 0
+    }
+
     /// Takes a packet through a hook.
     pub fn run(&self, context: &mut Context) -> Outcome {
         let of = match context.ethertype {

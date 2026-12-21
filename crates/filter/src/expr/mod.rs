@@ -87,6 +87,8 @@ pub mod need {
     pub const NAT: u32 = 2;
     /// The packets and bytes of their connection.
     pub const ACCOUNT: u32 = 4;
+    /// The supplementary groups of their socket's owner.
+    pub const GROUPS: u32 = 8;
 }
 
 pub trait Expression: Send + Sync {

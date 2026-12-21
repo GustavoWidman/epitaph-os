@@ -212,6 +212,7 @@ impl Path<'_> {
             oif: self.output.map(|link| link as &dyn Device),
             meta,
             owner: None,
+            groups: &[],
             host: &machine,
             space: &net.netfilter.space,
             nfproto: 0,

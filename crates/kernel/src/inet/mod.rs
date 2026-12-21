@@ -180,6 +180,20 @@ pub struct Owner {
     pub gid: u32,
 }
 
+/// The supplementary groups of the calling thread, which the sockets it makes
+/// keep for their packets: none when it has none.
+fn supplementary_groups() -> Option<Arc<[u32]>> {
+    let cred = crate::process::cred();
+    (!cred.groups.is_empty()).then(|| cred.groups.clone())
+}
+
+/// What a packet of a socket carries of its `groups`: nothing while no rule
+/// looks at them, to spare it a reference.
+fn asked(groups: &Option<Arc<[u32]>>) -> Option<Arc<[u32]>> {
+    let asked = groups.as_ref().filter(|_| netfilter::asks_groups());
+    asked.cloned()
+}
+
 /// `IP_MTU_DISCOVER` and `IPV6_MTU_DISCOVER`, in the order of their values:
 /// how a socket other than one of TCP minds the MTU of a path.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -400,10 +414,17 @@ impl Common {
         }
     }
 
-    /// What sends the socket's packets along `path`.
-    pub fn sender(&self, path: &Path, group: Option<Arc<crate::cgroup::PacketFilters>>) -> Sender {
+    /// What sends the socket's packets along `path`. `groups` are the
+    /// [`supplementary_groups`] of its owner.
+    pub fn sender(
+        &self,
+        path: &Path,
+        group: Option<Arc<crate::cgroup::PacketFilters>>,
+        groups: &Option<Arc<[u32]>>,
+    ) -> Sender {
         Sender {
             group,
+            groups: asked(groups),
             checked: false,
             device: match self.device {
                 0 => path.device,
@@ -797,6 +818,9 @@ pub struct Sender {
     pub mark: u32,
     /// Who made its socket, if it is one's.
     pub owner: Option<Owner>,
+    /// The supplementary groups that owner had, sorted: none as well while no
+    /// rule looks at them.
+    pub groups: Option<Arc<[u32]>>,
     /// The packet was built for this machine, as the configuration of this
     /// generation had it, so it takes no route. Under another the input path
     /// looks whether the address is still there.
@@ -1089,6 +1113,7 @@ fn output_filtered(
         oif: config.link(path.oif),
         ethernet: None,
         owner: sender.owner.map(|owner| (owner.uid, owner.gid)),
+        groups: sender.groups.as_deref().unwrap_or_default(),
     };
     if out.is_filtered(Hook::Output, v6) {
         match out.pass(config, crossing, &mut datagram, meta) {

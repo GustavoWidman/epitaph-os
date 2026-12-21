@@ -488,6 +488,9 @@ fn multiport(fields: &Fields, context: &Context) -> bool {
     found != (fields.u8(47) != 0)
 }
 
+/// `XT_OWNER_SUPPL_GROUPS`
+const SUPPLEMENTARY_GROUPS: u8 = 8;
+
 fn owner(fields: &Fields, context: &Context) -> bool {
     const USER: u8 = 1;
     const GROUP: u8 = 2;
@@ -499,11 +502,22 @@ fn owner(fields: &Fields, context: &Context) -> bool {
     if wanted & SOCKET != 0 && inverted & SOCKET != 0 {
         return false;
     }
-    let is = |flag: u8, at: usize, id: u32| {
-        let within = (fields.u32(at)..=fields.u32(at + 4)).contains(&id);
-        wanted & flag == 0 || within != (inverted & flag != 0)
+    let ids = |at: usize| fields.u32(at)..=fields.u32(at + 4);
+    let is = |flag: u8, within: bool| wanted & flag == 0 || within != (inverted & flag != 0);
+    let groups = ids(8);
+    // The first supplementary group that is not below the range.
+    let supplementary = || {
+        let first = context
+            .groups
+            .partition_point(|group| group < groups.start());
+        context
+            .groups
+            .get(first)
+            .is_some_and(|group| groups.contains(group))
     };
-    is(USER, 0, user) && is(GROUP, 8, group)
+    let in_groups =
+        || groups.contains(&group) || wanted & SUPPLEMENTARY_GROUPS != 0 && supplementary();
+    is(USER, ids(0).contains(&user)) && (wanted & GROUP == 0 || is(GROUP, in_groups()))
 }
 
 fn reverse_path(flags: u8, context: &Context) -> bool {
@@ -566,6 +580,7 @@ impl Expression for Match {
     fn needs(&self) -> u32 {
         match self.info.known.name {
             "conntrack" | "connmark" | "state" => need::TRACK,
+            "owner" if self.info.fields().u8(16) & SUPPLEMENTARY_GROUPS != 0 => need::GROUPS,
             _ => 0,
         }
     }

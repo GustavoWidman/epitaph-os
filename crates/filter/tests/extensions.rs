@@ -3,9 +3,17 @@
 
 mod common;
 
+use std::net::IpAddr;
+
 use abi::Errno;
-use common::{extension, hook, verdict, Batch, World, ACCEPT, JUMP};
-use filter::context::family::{INET, IPV4, IPV6};
+use common::{datagram, extension, hook, udp, verdict, Batch, World, ACCEPT, DROP, JUMP};
+use filter::{
+    context::{
+        family::{INET, IPV4, IPV6},
+        Hook, Meta,
+    },
+    hooks::Outcome,
+};
 
 const TCP: u16 = 6;
 const UDP: u16 = 17;
@@ -133,4 +141,69 @@ fn extensions_keep_to_their_tables_and_hooks() {
     let filtering = ("nat", "filter", hook::POSTROUTING, 100);
     assert_eq!(refusal(IPV4, filtering, None, &masquerade), no);
     assert_eq!(refusal(INET, after, None, &masquerade), Some(Errno::ENOENT));
+}
+
+#[test]
+fn supplementary_groups_count_for_the_group_of_an_owner() {
+    const UID: u8 = 1;
+    const GID: u8 = 2;
+    const SUPPLEMENTARY: u8 = 8;
+    let owner = |least: u32, most: u32, flags: u8, inverted: u8| {
+        let mut info = [0; 20];
+        info[8..12].copy_from_slice(&least.to_ne_bytes());
+        info[12..16].copy_from_slice(&most.to_ne_bytes());
+        info[16] = flags;
+        info[17] = inverted;
+        extension("match", "owner", 1, &info)
+    };
+    let load = |expression: Vec<u8>| {
+        let mut world = World::new();
+        world.load(
+            &Batch::new(IPV4)
+                .table()
+                .base("base", "filter", (hook::OUTPUT, 0), ACCEPT)
+                .rule("base", &[expression, verdict(DROP, None)])
+                .end(),
+        );
+        world
+    };
+    // Whether a rule with it drops a packet of a socket whose group is 100,
+    // among the groups 4, 20 and 30.
+    let matches = |expression: Vec<u8>, socket: bool| {
+        let mut world = load(expression);
+        world.owner = socket.then(|| (1000, 100, vec![4, 20, 30]));
+        let local = |port| (IpAddr::from([127, 0, 0, 1]), port);
+        let mut packet = datagram(udp(local(1000), local(53), b"a"));
+        let mut meta = Meta::default();
+        world.hook(Hook::Output, &mut packet, &mut meta, None, None) == Outcome::Drop
+    };
+    let supplementary = GID | SUPPLEMENTARY;
+    // Only such a rule makes packets need the groups.
+    assert!(!load(owner(20, 20, GID, 0)).ruleset.hooks.asks_groups());
+    assert!(load(owner(20, 20, supplementary, 0))
+        .ruleset
+        .hooks
+        .asks_groups());
+    assert!(matches(owner(100, 100, GID, 0), true));
+    assert!(!matches(owner(20, 20, GID, 0), true));
+    for (least, most, among) in [
+        (4, 4, true),
+        (20, 20, true),
+        (30, 30, true),
+        (21, 29, false),
+        (25, 35, true),
+        (0, 3, false),
+        (31, 99, false),
+        (100, 100, true),
+    ] {
+        let found = matches(owner(least, most, supplementary, 0), true);
+        assert_eq!(found, among, "{least}-{most}");
+        let inverted = matches(owner(least, most, supplementary, GID), true);
+        assert_eq!(inverted, !among, "not {least}-{most}");
+    }
+    // The user of the rule has to fit as well.
+    assert!(!matches(owner(20, 20, supplementary | UID, 0), true));
+    // Without a socket, nothing tells of its groups, inverted or not.
+    assert!(!matches(owner(20, 20, supplementary, 0), false));
+    assert!(!matches(owner(20, 20, supplementary, GID), false));
 }

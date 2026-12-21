@@ -306,6 +306,7 @@ pub struct UdpSocket {
     pub family: Family,
     pub net: NetNs,
     group: Arc<crate::cgroup::PacketFilters>,
+    groups: Option<Arc<[u32]>>,
     state: IrqSpinLock<State>,
     head: Arc<Head>,
     inode: OwnedInode,
@@ -340,6 +341,7 @@ impl UdpSocket {
             family,
             net,
             group: crate::cgroup::PacketFilters::current(),
+            groups: super::supplementary_groups(),
             state: IrqSpinLock::new(State {
                 local: None,
                 remote: None,
@@ -659,7 +661,11 @@ impl UdpSocket {
         if verdict == Some(false) {
             return Err(Errno::EPERM);
         }
-        let mut sender = options.sender(&path, verdict.is_none().then(|| self.group.clone()));
+        let mut sender = options.sender(
+            &path,
+            verdict.is_none().then(|| self.group.clone()),
+            &self.groups,
+        );
         sender.checked = verdict.is_some();
         let (src_port, dst_port) = (src.port(), dst.port());
         let mut header = [0u8; udp::HEADER];

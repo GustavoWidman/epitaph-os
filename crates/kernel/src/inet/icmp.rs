@@ -585,6 +585,7 @@ pub struct RawSocket {
     ident: AtomicU16,
     pub net: NetNs,
     group: Arc<crate::cgroup::PacketFilters>,
+    groups: Option<Arc<[u32]>>,
     state: IrqSpinLock<State>,
     head: Arc<Head>,
     inode: OwnedInode,
@@ -612,6 +613,7 @@ impl RawSocket {
             ident: AtomicU16::new(0),
             net,
             group: crate::cgroup::PacketFilters::current(),
+            groups: super::supplementary_groups(),
             state: IrqSpinLock::new(State {
                 local: None,
                 bound: false,
@@ -824,7 +826,7 @@ impl RawSocket {
                 let mut out = Queue::new(&self.net);
                 out.send_from(
                     Packet::from_wire(Bytes::copy_from(data)),
-                    options.sender(&path, Some(self.group.clone())),
+                    options.sender(&path, Some(self.group.clone()), &self.groups),
                 );
                 out.send()?;
                 return Ok(data.len());
@@ -853,7 +855,7 @@ impl RawSocket {
             dont_fragment: whole,
             offload: false,
         };
-        let sender = options.sender(&path, Some(self.group.clone()));
+        let sender = options.sender(&path, Some(self.group.clone()), &self.groups);
         let mut out = Queue::new(&self.net);
         if self.is_icmp() {
             if data.len() < icmp::HEADER {
@@ -912,7 +914,10 @@ impl RawSocket {
         let rest = Payload::from_bytes(Bytes::copy_from(&data[head.len()..]));
         let packet = Packet::new(&head, rest, Checksum::Unchecked);
         let mut out = Queue::new(&self.net);
-        out.send_from(packet, options.sender(&path, Some(self.group.clone())));
+        out.send_from(
+            packet,
+            options.sender(&path, Some(self.group.clone()), &self.groups),
+        );
         out.send()?;
         Ok(data.len())
     }
