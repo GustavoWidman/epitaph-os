@@ -365,7 +365,9 @@ impl Notification {
                 "RELOADING" => message.reloading |= value == "1",
                 "STOPPING" => message.stopping |= value == "1",
                 "STATUS" => message.status = Some(value.to_string()),
-                "MAINPID" => message.main_pid = value.parse().ok(),
+                // No service runs in the manager, and less than that names
+                // groups of processes.
+                "MAINPID" => message.main_pid = value.parse().ok().filter(|pid| *pid > 1),
                 "WATCHDOG" => {
                     message.watchdog |= value == "1";
                     message.watchdog_trigger |= value == "trigger";

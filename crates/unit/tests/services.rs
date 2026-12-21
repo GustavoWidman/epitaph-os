@@ -345,6 +345,11 @@ fn only_those_allowed_may_notify() {
 #[test]
 fn a_service_names_its_main_process() {
     let mut world = started("Type=notify\nNotifyAccess=all\nExecStart=/daemon");
+    let main = world.main_pid("a.service");
+    for refused in ["MAINPID=-1", "MAINPID=0", "MAINPID=1", "MAINPID=x"] {
+        world.notify("a.service", refused);
+        assert_eq!(world.main_pid("a.service"), main, "{refused}");
+    }
     world.notify("a.service", "READY=1\nMAINPID=4321");
     assert_eq!(world.property("a.service", "MainPID"), "4321");
 }
