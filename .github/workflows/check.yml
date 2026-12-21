@@ -90,7 +90,17 @@ jobs:
             root: disk
             kernel: both
             scale: 2
-            filters: --skip crash
+            filters: >-
+              --skip crash --skip boot::nixos --skip boot::nixos-mixed
+              --skip boot::nixos-mixed-bash --skip boot::nixos-fallback
+              --skip boot::nixos-beside --skip boot::store
+          - arch: x86_64
+            root: disk
+            kernel: both
+            scale: 2
+            suffix: " (nixos)"
+            filters: nixos nixos-mixed nixos-mixed-bash nixos-fallback nixos-beside store
+            key: "-nixos"
           - arch: x86_64
             root: disk
             kernel: both
@@ -117,7 +127,17 @@ jobs:
             root: disk
             kernel: epitaph
             scale: 4
-            filters: --skip crash
+            filters: >-
+              --skip crash --skip boot::nixos --skip boot::nixos-mixed
+              --skip boot::nixos-mixed-bash --skip boot::nixos-fallback
+              --skip boot::nixos-beside --skip boot::store
+          - arch: aarch64
+            root: disk
+            kernel: epitaph
+            scale: 4
+            suffix: " (nixos)"
+            filters: nixos nixos-mixed nixos-mixed-bash nixos-fallback nixos-beside store
+            key: "-nixos"
           - arch: aarch64
             root: disk
             kernel: epitaph
@@ -148,7 +168,7 @@ jobs:
           cargo xtask test --arch ${{ matrix.arch }} --root ${{ matrix.root }}
           --kernel ${{ matrix.kernel }} --json build/test-results.json ${{ matrix.filters }}
       - name: Read every unit file of the NixOS machine
-        if: matrix.root == 'disk' && !matrix.suffix
+        if: matrix.key == '-nixos'
         run: |
           system=$(nix build --no-link --print-out-paths .#nixos-${{ matrix.arch }})
           NIXOS_UNITS=$system/etc/systemd/system cargo test -p unit --test nixos --locked
