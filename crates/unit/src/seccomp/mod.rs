@@ -17,7 +17,7 @@ use crate::config::sandbox::ProtectHostname;
 
 const KILL: u32 = 0x8000_0000;
 const FAIL: u32 = 0x0005_0000;
-const ALLOW: u32 = 0x7fff_0000;
+pub(crate) const ALLOW: u32 = 0x7fff_0000;
 
 const EPERM: u32 = Errno::EPERM as u32;
 const ENOSYS: u32 = Errno::ENOSYS as u32;

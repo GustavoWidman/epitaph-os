@@ -453,8 +453,15 @@ fn command_line(
         ));
     }
 
-    let script = command.script.as_deref().filter(|_| {
-        exec.call_filter.is_none()
+    let script = command.script.as_deref().filter(|script| {
+        // The plain filter also covers the stricter case where the kernel
+        // cannot enforce MemoryDenyWriteExecute independently.
+        (!confined
+            || continuation
+                .confinement
+                .filter_plain
+                .as_deref()
+                .is_none_or(|code| script.allowed_by(privileges::PERSONALITY, code)))
             && exec.pam_name.is_none()
             && exec.bounding.is_none()
             && exec.ambient == 0
