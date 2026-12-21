@@ -735,6 +735,11 @@ esac
               if place[0] != "(" or end in ("exit 3", "false", "(exit 4)", "test a = b >out")),
         ], expanded=True)
 
+    def test_status_between_assignments(self):
+        self.differential([
+            "s=1 l=$?; echo $l", "false; s=1 l=$?; echo $l", "x=$(tool fail) l=$?; echo $l", "x=$(tool fail) y=1 l=$?; echo $l$?",
+        ])
+
     def test_ending_arguments(self):
         self.differential([
             f"{command}; echo after $?" for args in ('" 7 "', "-1", "300", "abc", '""', "$x", '"$x"', "$n", "-- 3", "$n $n", "abc 1", "--")
