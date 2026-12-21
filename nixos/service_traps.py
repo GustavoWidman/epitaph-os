@@ -4,26 +4,12 @@ import re
 
 from job_script import Keep, syntax
 from service_arrays import Arrays
-from service_words import is_list, reads
-
-
-def contains(steps, test):
-    return any(test(step) or any(contains(part, test) for part in step if isinstance(part, list) and part and all(
-        isinstance(child, list) and child for child in part)) for step in steps)
-
-
-def drops(step):
-    """Whether an error of this step can end the line, but no more."""
-    return (step[0] == "arith" and len(step) == 3 and step[1] is not None or step[0] == "param" and step[3] in (":", "::")
-            or step[0] == "leave" and (len(step[2]) > 1 or any(map(is_list, step[2]))))
+from service_flow import contains_step, discards
+from service_words import reads
 
 
 def demands(step):
     return step[0] == "param" and step[3] in ("?", ":?")
-
-
-def discards(steps):
-    return contains(steps, drops)
 
 
 class Traps(Arrays):
@@ -52,7 +38,7 @@ class Traps(Arrays):
         self.trapped, self.ending, self.captured = False, None, self.captured or substitution
         body = super().isolated(*args, substitution=substitution)
         if self.trapped and (discards(body) or "errexit" not in self.options and (
-                "nounset" in self.options or contains(body, demands))):
+                "nounset" in self.options or contains_step(body, demands))):
             # What Bash has undone by the time the trap runs depends on
             # everything around this shell.
             raise Keep("error in a subshell with a trap")

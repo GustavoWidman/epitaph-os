@@ -10,6 +10,21 @@ from service_words import is_list
 from snippets import literal
 
 
+def contains_step(steps, test):
+    return any(test(step) or any(contains_step(part, test) for part in step if isinstance(part, list) and part and all(
+        isinstance(child, list) and child for child in part)) for step in steps)
+
+
+def drops(step):
+    """Whether an error of this step can end the line, but no more."""
+    return (step[0] == "arith" and len(step) == 3 and step[1] is not None or step[0] == "param" and step[3] in (":", "::")
+            or step[0] == "leave" and (len(step[2]) > 1 or any(map(is_list, step[2]))))
+
+
+def discards(steps):
+    return contains_step(steps, drops)
+
+
 class Flow(Tests):
     """Emit explicit status and variable operations for nonconstant scripts.
 

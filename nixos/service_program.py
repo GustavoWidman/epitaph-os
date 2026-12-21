@@ -5,7 +5,8 @@ import re
 
 from job_script import BUILTINS, KEYWORDS, Keep, echo, join, parse, simple
 from service_arrays import READERS, dynamic_arrays
-from service_traps import Traps, discards
+from service_flow import discards
+from service_traps import Traps
 from service_words import contains, mutates, reads
 from snippets import literal
 
