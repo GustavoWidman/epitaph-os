@@ -22,6 +22,8 @@ class Traps(Arrays):
         self.written = set()
         # Whether the current shell may have a trap at this point.
         self.trapped = False
+        # Whether errexit is ignored somewhere in a shell with a trap.
+        self.lenient = False
         # Whether the last child shell had one.
         self.left = False
         # Whether a command substitution encloses the current shell.
@@ -34,17 +36,21 @@ class Traps(Arrays):
         super().change(name, value)
 
     def isolated(self, *args, substitution=False):
-        saved = self.trapped, self.ending, self.captured
-        self.trapped, self.ending, self.captured = False, None, self.captured or substitution
+        saved = self.trapped, self.lenient, self.ending, self.captured
+        self.trapped, self.lenient, self.ending, self.captured = False, False, None, self.captured or substitution
         body = super().isolated(*args, substitution=substitution)
-        if self.trapped and (discards(body) or "errexit" not in self.options and (
+        if self.trapped and (discards(body) or (self.lenient and substitution or "errexit" not in self.options) and (
                 "nounset" in self.options or contains_step(body, demands))):
             # What Bash has undone by the time the trap runs depends on
             # everything around this shell.
             raise Keep("error in a subshell with a trap")
         self.left = self.trapped
-        self.trapped, self.ending, self.captured = saved
+        self.trapped, self.lenient, self.ending, self.captured = saved
         return body
+
+    def block(self, statements, ignored):
+        self.lenient |= ignored and self.trapped
+        return super().block(statements, ignored)
 
     def member(self, stmt):
         body = super().member(stmt)
@@ -114,6 +120,7 @@ class Traps(Arrays):
                 raise Keep("trace of a trap")
             body = []
             self.trapped = True
+            self.lenient |= self.ignored
             self.traps.append((args[0], body, self.path(), self.level, dict(self.functions)))
         self.program.append(["trap", body, errexit])
 
