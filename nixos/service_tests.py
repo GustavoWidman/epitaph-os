@@ -104,12 +104,7 @@ class Tests(Words):
         if slot is None:
             self.trace("text", [join([text, " ))"])], "(( ")
         # An arithmetic assignment may also change an imported variable.
-        for name in self.variables:
-            self.change(name)
-        if isinstance(text, str):
-            for name in re.findall(r"\b[a-zA-Z_]\w*\b", text, re.ASCII):
-                if name not in SPECIAL:
-                    self.change(name)
+        self.evaluated(text)
         return ["arith", slot, text]
 
     def arithmetic_command(self, cmd):
@@ -213,8 +208,7 @@ class Tests(Words):
                         raise Keep("array subscript in arithmetic")
                     if isinstance(operand, str) and any(key in SPECIAL or key in self.arrays for key in re.findall(r"\b[a-zA-Z_]\w*\b", operand)):
                         raise Keep("special arithmetic variable")
-                for key in self.variables:
-                    self.change(key)
+                self.evaluated(left, right)
             words = [left, op, right]
         else:
             raise Keep("unsupported double bracket test")

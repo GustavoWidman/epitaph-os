@@ -359,11 +359,14 @@ def repeated_functions(node):
 def compile_program(text, shell, environment, coreutils, resolve):
     try:
         stmts, options = parse(text, shell)
-        compiler = Compiler(text, environment, coreutils, options, resolve, shell)
-        compiler.declare_dynamic(dynamic_arrays(stmts))
-        compiler.repeated = repeated_functions(stmts)
-        compiler.lines(stmts)
-        compiler.finish_traps()
+        for numeric in (True, False):
+            compiler = Compiler(text, environment, coreutils, set(options), resolve, shell, numeric)
+            compiler.declare_dynamic(dynamic_arrays(stmts))
+            compiler.repeated = repeated_functions(stmts)
+            compiler.lines(stmts)
+            compiler.finish_traps()
+            if not compiler.assumed & compiler.loose:
+                break
 
         def bounded(steps, depth=0):
             if depth > 16:

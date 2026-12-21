@@ -59,6 +59,7 @@ class Arrays(Redirects):
             # An assignment turns an inherited string into an element.
             if self.environment(name) is not None:
                 raise Keep("array of an inherited name")
+            self.loose.add(name)
             slot = self.slot("%")
             self.dynamic[name] = slot
             self.arrays[name] = [[[slot]]]

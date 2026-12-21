@@ -743,6 +743,15 @@ esac
             "s=1 l=$?; echo $l", "false; s=1 l=$?; echo $l", "x=$(tool fail) l=$?; echo $l", "x=$(tool fail) y=1 l=$?; echo $l$?",
         ])
 
+    def test_constants_across_arithmetic(self):
+        cases = [
+            'd=dir; n=3; ((n > 2)); cd "$d"; echo a >b', 'd=dir; n=3; y=$((n + 1)); cd "$d"; echo "$y" >b',
+            'for i in a b; do d=dir; done; cd "$d"; echo "$i" >b', "d=dir; [[ 3 -gt 2 ]]; cd $d; echo a >b",
+            # A value can assign to another name.
+            'd=dir; read -r n <<<"d=5"; ((n > 2)); echo "$d"', 'd=dir; n="d=5"; for i in 1 2; do ((n > i)); echo "$d"; done',
+        ]
+        self.differential(cases, generated=len(cases))
+
     def test_ending_arguments(self):
         self.differential([
             f"{command}; echo after $?" for args in ('" 7 "', "-1", "300", "abc", '""', "$x", '"$x"', "$n", "-- 3", "$n $n", "abc 1", "--")
