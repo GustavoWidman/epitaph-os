@@ -39,10 +39,18 @@ preflight() {
     status=$(bootctl status)
     require grep -Eq 'Product: systemd-boot ' <<<"$status"
     require grep -Eq 'Secure Boot: (disabled|not supported)' <<<"$status"
-    # A specific NixOS default cannot be displaced by adding a sorted entry.
+    # A default for NixOS entries cannot select the one added here. It names
+    # a generation, a hash, or with nixos-* the newest one. The file name of
+    # an entry can also count its boots after a plus sign.
     default=$(awk '$1 == "default" {print $2}' "$esp/loader/loader.conf")
-    [[ $default =~ ^nixos-generation-[0-9]+\.conf$ && -s $esp/loader/entries/$default ]] ||
-        die "loader.conf must select an existing NixOS generation"
+    found=
+    if [[ $default =~ ^nixos-(\*|[a-z0-9-]+\.conf)$ ]]; then
+        # shellcheck disable=SC2086
+        for file in "$esp/loader/entries/"{$default,${default%.conf}+*.conf}; do
+            [[ ! -s $file ]] || found=1
+        done
+    fi
+    [[ $found ]] || die "loader.conf must select an existing NixOS generation"
     [[ ! -e $vars/LoaderEntryDefault-$guid ]] || die "EFI default overrides loader.conf"
     [[ ! -e $oneshot ]] || die "a one-shot entry is pending"
     root=$(findmnt -n -M / -o SOURCE)
