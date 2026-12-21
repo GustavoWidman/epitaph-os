@@ -72,7 +72,7 @@ fn binary(op: &str, a: i64, b: i64) -> Result<i64> {
         "+" => a.wrapping_add(b),
         "-" => a.wrapping_sub(b),
         "*" => a.wrapping_mul(b),
-        "/" | "%" if b == 0 => return Err("division by zero"),
+        "/" | "%" if b == 0 => return Err("division by 0"),
         "/" => a.wrapping_div(b),
         "%" => a.wrapping_rem(b),
         "<<" => a.wrapping_shl(b as u32),
