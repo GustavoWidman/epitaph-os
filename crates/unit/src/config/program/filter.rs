@@ -129,7 +129,10 @@ fn steps(list: &[Step], arch: Personality, all: &impl Fn(&[Sysno]) -> bool) -> b
         Step::Print(fmt, ..) => {
             !(fmt.contains("%q") || fmt.contains("%d")) || (capture() && all(&[execve]))
         }
-        Step::Arithmetic(..) | Step::Values(..) | Step::LiteralPattern(..) => true,
+        Step::Arithmetic(..)
+        | Step::Values(..)
+        | Step::LiteralPattern(..)
+        | Step::LiteralReplacement(..) => true,
         Step::While(_, cond, body) => nested(cond) && nested(body),
         Step::Redirect(_, redirects, body) => redirects_allowed(redirects) && nested(body),
         Step::Function(body) | Step::Environment(_, body) | Step::Assign(body) => nested(body),

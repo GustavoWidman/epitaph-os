@@ -49,6 +49,7 @@ pub enum Step {
     Arithmetic(Option<String>, Word),
     Match(Word, Word, String),
     LiteralPattern(String, Word),
+    LiteralReplacement(String, Word),
     Parameter(Box<Parameter>),
     Fields(String, Vec<(Field, Word)>, String, u32),
     Values(String, String, Vec<Word>),
@@ -474,6 +475,9 @@ fn decode_steps(value: &Value, depth: usize, root: &str) -> Option<Vec<Step>> {
             ),
             ("match", [value, pattern, path]) => {
                 Step::Match(word(value)?, word(pattern)?, shell(path)?)
+            }
+            ("literal-replacement", [dest, value]) => {
+                Step::LiteralReplacement(slot(dest)?, word(value)?)
             }
             ("literal-pattern", [dest, value]) => Step::LiteralPattern(slot(dest)?, word(value)?),
             ("param", [dest, name, operator, value, replacement, prepare, path]) => {

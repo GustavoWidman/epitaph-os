@@ -7,6 +7,12 @@ from job_script import (BUILTINS, INHERITED, KEYWORDS, SPECIAL, Evaluator, Keep,
 from snippets import literal
 
 
+PARAMETER_OPS = ("length", ":-", "-", ":=", "=", ":+", "+", ":?", "?", "#", "##", "%", "%%", "/", "//")
+ARITHMETIC_WRITES = ("++", "--", "=", "+=", "-=", "*=", "/=", "%=", "<<=", ">>=", "&=", "|=", "^=")
+FILE_TESTS = ("-e", "-f", "-d", "-h", "-L", "-s", "-r", "-w", "-x")
+COMPARISONS = ("=", "==", "!=", "-eq", "-ne", "-lt", "-le", "-gt", "-ge")
+
+
 def mutates(node):
     if isinstance(node, list):
         return any(map(mutates, node))
@@ -150,10 +156,33 @@ class Compiler(Evaluator):
             value = join(super().word({"Parts": [part]}, True))
             if part["Type"] in ("SglQuoted", "DblQuoted"):
                 if isinstance(value, str):
-                    value = re.sub(r"[][?*^!\\-]", lambda m: "\\" + m[0], value)
+                    value = re.sub(r"[][?*^!#%\\-]", lambda m: "\\" + m[0], value)
                 else:
                     slot = self.slot()
                     self.program.append(["literal-pattern", slot, value])
+                    value = [[slot]]
+            parts.append(value)
+        return join(parts)
+
+    def replacement(self, word):
+        # Preserve literal backslashes and ampersands until after expansion.
+        # Only then do we know the text matched by the pattern.
+        parts = []
+        for part in word.get("Parts", []):
+            kind = part["Type"]
+            if kind == "Lit" and "\\" in part["Value"]:
+                text = part["Value"]
+                if re.search(r"\\[^\\&/]|[{}~]", text):
+                    raise Keep("complex replacement escape")
+                value = re.sub(r"\\([\\&/])", lambda m: "/" if m[1] == "/" else m[0], text)
+            else:
+                value = join(super().word({"Parts": [part]}, True))
+            if kind in ("DblQuoted", "SglQuoted"):
+                if isinstance(value, str):
+                    value = re.sub(r"[\\&]", lambda m: "\\" + m[0], value)
+                else:
+                    slot = self.slot()
+                    self.program.append(["literal-replacement", slot, value])
                     value = [[slot]]
             parts.append(value)
         return join(parts)
@@ -173,7 +202,7 @@ class Compiler(Evaluator):
         if kind in ("UnaryArithm", "BinaryArithm"):
             op = expr["Op"]
             left = self.arithmetic(expr["X"])
-            if op in ("++", "--", "=", "+=", "-=", "*=", "/=", "%=", "<<=", ">>=", "&=", "|=", "^="):
+            if op in ARITHMETIC_WRITES:
                 if not isinstance(left, str):
                     raise Keep("dynamic arithmetic assignment")
                 self.assignable(left)
@@ -201,7 +230,7 @@ class Compiler(Evaluator):
             op = "//" if part["Repl"].get("All") else "/"
         else:
             op = exp.get("Op")
-        if op not in ("length", ":-", "-", ":=", "=", ":+", "+", ":?", "?", "#", "##", "%", "%%", "/", "//"):
+        if op not in PARAMETER_OPS:
             raise Keep("unsupported parameter operator")
         if any(p["Type"] == "SglQuoted" or (not quoted and p["Type"] == "DblQuoted")
                               for p in exp.get("Word", {}).get("Parts", [])):
@@ -213,9 +242,13 @@ class Compiler(Evaluator):
         replacement = ""
         if "Repl" in part:
             value = self.pattern(part["Repl"].get("Orig", {}))
-            replacement = join(self.word(part["Repl"].get("With", {}), True))
+            replacement = self.replacement(part["Repl"].get("With", {}))
         elif op.startswith(("#", "%")):
             value = self.pattern(exp.get("Word", {}))
+        elif op in ("?", ":?") and not exp.get("Word", {}).get("Parts"):
+            # An explicit word which expands to nothing is an empty
+            # diagnostic. Only an absent word selects Bash's default.
+            value = "parameter not set" if op == "?" else "parameter null or not set"
         else:
             value = join(self.word(exp.get("Word", {}), True))
         prepare = self.program[start:]
@@ -529,25 +562,27 @@ class Compiler(Evaluator):
                         # -o can also introduce a shell option query after
                         # negation, grouping or an expanded argument list.
                         arg = words[i + 1]
-                        if (i == 0 or not isinstance(arg, str) or re.fullmatch(r"[a-z][a-z-]+", arg)):
+                        if len(words) == 3 and i == 1 and not any(map(is_list, words)):
+                            continue
+                        if i == 0 or not isinstance(arg, str) or re.fullmatch(r"[a-z][a-z-]+", arg):
                             raise Keep("shell option test")
             if (any(is_list(w) for w in words) or len(words) not in (1, 2, 3)
                     or any(isinstance(w, str) and w in ("(", ")", "-a", "-o") for w in words)):
                 return ["test-argv", words]
-            if words[0] == "!" and (len(words) == 2 or (len(words) == 3 and words[1] in (
-                    "-e", "-f", "-d", "-h", "-L", "-s", "-r", "-w", "-x", "-z", "-n"))):
+            if words[0] == "!" and (len(words) == 2 or (
+                    len(words) == 3 and words[1] in FILE_TESTS + ("-z", "-n"))):
                 negate = True
                 words = words[1:]
         if len(words) == 1:
             words.insert(0, "-n")
-        if len(words) == 2 and words[0] in ("-e", "-f", "-d", "-h", "-L", "-s", "-r", "-w", "-x"):
+        if len(words) == 2 and words[0] in FILE_TESTS:
             op, path = words
             if isinstance(path, str) and path.startswith(("/dev/fd/", "/dev/std", "/proc/")):
                 raise Keep("descriptor or process test")
             step = ["test", op, path]
         elif len(words) == 2 and words[0] in ("-z", "-n"):
             step = ["test", words[0], words[1]]
-        elif len(words) == 3 and words[1] in ("=", "==", "!=", "-eq", "-ne", "-lt", "-le", "-gt", "-ge"):
+        elif len(words) == 3 and words[1] in COMPARISONS:
             step = ["compare" if double else "test", words[1], words[0], words[2]]
         else:
             if not double:
