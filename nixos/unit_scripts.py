@@ -6,7 +6,7 @@ import re
 import shlex
 import sys
 
-from job_script import Keep, evaluate
+from job_script import Keep, SHELL_CONTROLS, evaluate
 
 
 PHASES = {
@@ -120,9 +120,10 @@ def quote(word, literal):
 
 def convert(text, shell, closure, settings, key, flags):
     for directive in ("Environment", "PassEnvironment"):
-        if any(re.search(r"\b(BASH_ENV|BASHOPTS|SHELLOPTS|BASH_FUNC_)", value)
-               for value in settings.get(directive, [])):
-            raise Keep("custom shell environment")
+        for word in setting_words(settings, directive):
+            name = word.partition("=")[0]
+            if name in SHELL_CONTROLS or name.startswith(("BASH_FUNC_", "BASH_ARRAY_", "BASH_ASSOC_")):
+                raise Keep("custom shell environment")
 
     def coreutils(name):
         path = Path(closure.resolve(name, settings))
