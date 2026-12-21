@@ -60,6 +60,63 @@ INHERITED = set("""
 """.split())
 
 
+# shfmt omits zero-valued fields. A new field may represent a shell
+# operation, so never mistake an unfamiliar spelling for an absent one.
+FIELDS = {
+    "File": "Name Stmts Last",
+    "Stmt": "Comments Cmd Position Semicolon Negated Background Coprocess Redirs",
+    "CallExpr": "Assigns Args",
+    "Assign": "Append Naked Name Index Value Array",
+    "ArrayExpr": "Lparen Rparen Elems Last",
+    "Word": "Parts",
+    "Lit": "ValuePos ValueEnd Value",
+    "SglQuoted": "Left Right Dollar Value",
+    "DblQuoted": "Left Right Dollar Parts",
+    "ParamExp": "Dollar Rbrace Short Param Excl Length Index Slice Repl Names Exp",
+    "CmdSubst": "Left Right Stmts Last Backquotes TempFile ReplyVar",
+    "IfClause": "Position ThenPos FiPos Cond CondLast Then ThenLast Else Last",
+    "BinaryCmd": "OpPos Op X Y",
+    "DeclClause": "Variant Args",
+    "TestClause": "Left Right X",
+    "BinaryTest": "OpPos Op X Y",
+    "UnaryTest": "OpPos Op X",
+}
+
+# Only interface-typed children carry a Type tag. For concrete fields
+# the parent tells us which node to expect, including in nested clauses.
+CHILD_TYPES = {
+    "File": {"Stmts": "Stmt"},
+    "CallExpr": {"Assigns": "Assign", "Args": "Word"},
+    "Assign": {"Name": "Lit", "Value": "Word", "Array": "ArrayExpr"},
+    "DeclClause": {"Variant": "Lit", "Args": "Assign"},
+    "ParamExp": {"Param": "Lit"},
+    "CmdSubst": {"Stmts": "Stmt"},
+    "IfClause": {"Cond": "Stmt", "Then": "Stmt", "Else": "IfClause"},
+    "BinaryCmd": {"X": "Stmt", "Y": "Stmt"},
+}
+
+
+def validate(node, expected=None):
+    kind = node.get("Type", expected)
+    if not kind:
+        raise Keep("missing shfmt node type")
+    if expected and kind != expected:
+        raise Keep(f"expected shfmt {expected}")
+    if kind not in FIELDS:
+        # Unsupported commands and expansions have their own diagnostics
+        # when evaluated. They may also be in an untaken branch.
+        return
+    extra = node.keys() - {"Type", "Pos", "End"} - set(FIELDS[kind].split())
+    if extra:
+        line = node["Pos"]["Line"]
+        raise Keep(f"unknown shfmt {kind} field {min(extra)} at line {line}")
+    for field, value in node.items():
+        child = CHILD_TYPES.get(kind, {}).get(field)
+        if child or field in ("Cmd", "Parts", "X", "Y", "Index"):
+            for item in value if isinstance(value, list) else [value]:
+                validate(item, child)
+
+
 def simple(stmt):
     if stmt.get("Redirs"):
         raise Keep("redirection")
@@ -122,7 +179,9 @@ def parse(text, shell):
             reason = ("expansion or escape in double quotes" if 'quote `"`' in error
                       else "unterminated quote")
         raise Keep(f"{reason} at line {line}" if line.isdigit() else reason)
-    stmts = json.loads(result.stdout).get("Stmts", [])
+    tree = json.loads(result.stdout)
+    validate(tree, "File")
+    stmts = tree.get("Stmts", [])
     start, options = header(stmts)
     # The generated prologue ends with a blank line. Also accept a
     # semicolon or intervening comments as an explicit boundary.
@@ -145,7 +204,8 @@ class Evaluator:
     def expand(self, part, quoted):
         if part["Type"] == "CmdSubst":
             return self.substitution(part)
-        if (part.get("Length") and literal(part.get("Index", {})) in ("@", "*")
+        index = part.get("Index", {})
+        if (part.get("Length") and index.get("Type") == "Word" and literal(index) in ("@", "*")
                 and parameter(part, "Index", "Length") in self.empty_arrays):
             return "0"
         name = parameter(part)
@@ -200,6 +260,8 @@ class Evaluator:
     def word(self, word, assignment=False):
         # Only unquoted expansion bytes split fields. A quoted empty
         # string creates a field, while an unquoted empty value does not.
+        if word.get("Type", "Word") != "Word":
+            raise Keep("unsupported test operand")
         fields = []
         current = None
         parts = word.get("Parts", [])
