@@ -31,7 +31,10 @@ use net::{
     },
     slaac,
     source::{Candidate, Preferences},
-    wire::{ethernet::Mac, ndp::RouterAdvert},
+    wire::{
+        ethernet::Mac,
+        ndp::{Nonce, RouterAdvert},
+    },
 };
 
 use super::{flags, Interface, Kind, Name, Port, What, LOOPBACK};
@@ -738,7 +741,7 @@ enum Effect {
     Announce(Arc<Interface>, Ipv4Addr),
     /// An Ethernet interface came up: ask for routers.
     SolicitRouters(Arc<Interface>),
-    Probe(u32, Ipv6Addr),
+    Probe(u32, Ipv6Addr, Option<Nonce>),
     /// An interface went down: forget its neighbors.
     ForgetNeighbors(u32),
     /// An interface came up or went down, or has another address or MTU:
@@ -2027,7 +2030,9 @@ impl Net {
         for effect in self.publish(origin, &mut edit) {
             match effect {
                 Effect::Announce(interface, addr) => super::ethernet::announce(&interface, addr),
-                Effect::Probe(index, target) => super::ethernet::probe(self, index, target),
+                Effect::Probe(index, target, nonce) => {
+                    super::ethernet::probe(self, index, target, nonce)
+                }
                 Effect::SolicitRouters(interface) => super::ethernet::solicit_routers(interface),
                 Effect::ForgetNeighbors(index) => super::neighbor::flush(self, index),
                 Effect::Follow(interface, up) => super::links::changed(interface, up),
