@@ -1,5 +1,7 @@
 //! `ITIMER_REAL`, which `alarm` sets too: a timer of the process that
-//! sends it `SIGALRM`, once or again and again.
+//! sends it `SIGALRM`, once or again and again. It stands still from the
+//! signal until the process takes it, so that one that does not costs
+//! nothing, however short the interval.
 
 use alloc::sync::Arc;
 use core::time::Duration;
@@ -13,7 +15,7 @@ use super::{
 use crate::{
     sched::timer::{self, Expiry, TimerKey},
     sync::IrqSpinLock,
-    time,
+    time::{self, Instant},
 };
 
 pub struct Alarm(IrqSpinLock<State>);
@@ -21,6 +23,8 @@ pub struct Alarm(IrqSpinLock<State>);
 struct State {
     interval: Duration,
     armed: Option<TimerKey>,
+    /// When the timer ran out, while its signal is not taken yet.
+    ran_out: Option<Instant>,
 }
 
 impl Default for Alarm {
@@ -28,6 +32,7 @@ impl Default for Alarm {
         Alarm(IrqSpinLock::new(State {
             interval: Duration::ZERO,
             armed: None,
+            ran_out: None,
         }))
     }
 }
@@ -68,11 +73,29 @@ impl Process {
         if let Some(key) = state.armed.take() {
             timer::cancel(key);
         }
+        state.ran_out = None;
         state.interval = new.interval;
         if new.value != Duration::ZERO {
             state.armed = Some(timer::arm(time::now() + new.value, self.clone()));
         }
         old
+    }
+
+    /// The process takes a `SIGALRM`: a timer with an interval goes on, at
+    /// the next of its times that is still to come.
+    pub(super) fn go_on_with_alarm(self: &Arc<Self>) {
+        let mut state = self.alarm.0.lock();
+        let Some(ran_out) = state.ran_out.take() else {
+            return;
+        };
+        let late = time::now().saturating_duration_since(ran_out);
+        let interval = state.interval.as_nanos() as u64;
+        state.armed = (late.as_nanos() as u64)
+            .checked_div(interval)
+            .map(|missed| {
+                let next = ran_out + Duration::from_nanos((1 + missed) * interval);
+                timer::arm(next, self.clone())
+            });
     }
 }
 
@@ -83,14 +106,8 @@ impl Expiry for Process {
             if state.armed != Some(key) {
                 return;
             }
-            let late = time::now().saturating_duration_since(key.deadline());
-            let interval = state.interval.as_nanos() as u64;
-            state.armed = (late.as_nanos() as u64)
-                .checked_div(interval)
-                .map(|missed| {
-                    let next = key.deadline() + Duration::from_nanos((1 + missed) * interval);
-                    timer::arm(next, self.clone())
-                });
+            state.armed = None;
+            state.ran_out = Some(key.deadline());
         }
         let _ = signal::send_process(&self, signal::info(Signal::SIGALRM, SI_KERNEL));
     }

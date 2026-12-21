@@ -847,6 +847,9 @@ fn take(thread: &Thread, blocked: u64) -> Option<Taken> {
         let for_all = own.is_none();
         let (Message { mut info, shot, .. }, continues) =
             own.or_else(|| from(&mut process.pending.lock()))?;
+        if for_all && info.si_signo == Signal::SIGALRM.0 as i32 {
+            process.go_on_with_alarm();
+        }
         if shot.is_none_or(|shot| process.take_shot(shot, &mut info)) {
             return Some(Taken {
                 info,

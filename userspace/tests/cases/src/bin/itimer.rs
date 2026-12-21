@@ -1,5 +1,5 @@
-//! `ITIMER_REAL`: one `SIGALRM`, then one every interval, what `getitimer`
-//! says is left, and whose timer it is: not a child's, but still the
+//! `ITIMER_REAL`: one `SIGALRM`, then one every interval once the last was
+//! taken, what `getitimer` says is left, and whose timer it is: not a child's, but still the
 //! program's that `execve` puts in its place.
 
 use std::ffi::c_int;
@@ -37,6 +37,17 @@ fn get() -> Setting {
     setting
 }
 
+fn block_alarms(blocked: bool) {
+    const SIG_BLOCK: u64 = 0;
+    const SIG_UNBLOCK: u64 = 1;
+    let how = if blocked { SIG_BLOCK } else { SIG_UNBLOCK };
+    let set = 1u64 << (SIGALRM - 1);
+    must(
+        call(Sys::rt_sigprocmask, [how, &raw const set as u64, 0, 8]),
+        "rt_sigprocmask",
+    );
+}
+
 fn wait_for(alarms: u32) {
     let start = Instant::now();
     while ALARMS.load(Ordering::SeqCst) < alarms {
@@ -67,6 +78,16 @@ fn main() {
         seen,
         "alarms once taken back",
     );
+
+    // It stands still while the program does not take its signal.
+    block_alarms(true);
+    must(set([0, 1_000, 0, 1_000]), "setitimer");
+    std::thread::sleep(Duration::from_millis(30));
+    expect(get(), [0, 1_000, 0, 0], "a timer whose signal waits");
+    expect(ALARMS.load(Ordering::SeqCst), seen, "blocked alarms");
+    block_alarms(false);
+    wait_for(seen + 3);
+    must(set([0; 4]), "setitimer");
 
     must(set([7, 0, 100, 0]), "setitimer");
     let left = get();
