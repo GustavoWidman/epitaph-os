@@ -120,6 +120,7 @@ settings! {
         AddrGenMode = "addr_gen_mode",
         ProxyNdp = "proxy_ndp",
         AcceptDad = "accept_dad",
+        EnhancedDad = "enhanced_dad",
         OptimisticDad = "optimistic_dad",
         UseOptimistic = "use_optimistic",
         HopLimit = "hop_limit",
@@ -186,6 +187,7 @@ impl Values6 {
         values[V6::Autoconf as usize] = 1;
         values[V6::RouterSolicitations as usize] = -1;
         values[V6::AcceptDad as usize] = 1;
+        values[V6::EnhancedDad as usize] = 1;
         values[V6::DadTransmits as usize] = 1;
         values[V6::AcceptRaMtu as usize] = 1;
         values[V6::AcceptRaRtrPref as usize] = 1;

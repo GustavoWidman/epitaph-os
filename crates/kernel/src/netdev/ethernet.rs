@@ -413,7 +413,7 @@ pub fn solicit(interface: &Interface, addr: IpAddr, to: Option<Mac>) {
 }
 
 /// Ask from the unspecified address, without a source link-layer option.
-pub(super) fn probe(net: &Net, index: u32, target: Ipv6Addr) {
+pub(super) fn probe(net: &Net, index: u32, target: Ipv6Addr, nonce: Option<ndp::Nonce>) {
     let config = net.config();
     let Some(link) = config.link(index) else {
         return;
@@ -424,7 +424,7 @@ pub(super) fn probe(net: &Net, index: u32, target: Ipv6Addr) {
     {
         return;
     }
-    let packet = ndp::solicitation(Ipv6Addr::UNSPECIFIED, link.interface.mac, target, None);
+    let packet = ndp::dad_probe(target, nonce);
     inet::count_output(net, &packet);
     send(
         &link.interface,
@@ -499,7 +499,7 @@ pub fn ndp_input(net: &Net, index: u32, datagram: &Datagram) {
         return;
     }
     let bytes = datagram.upper_payload().to_vec();
-    let Ok(message) = Message::parse(&bytes, src, dst, datagram.ttl) else {
+    let Ok((message, nonce)) = Message::parse_with_nonce(&bytes, src, dst, datagram.ttl) else {
         interface.count(Count::ReceiveError);
         return;
     };
@@ -516,7 +516,7 @@ pub fn ndp_input(net: &Net, index: u32, datagram: &Datagram) {
             let optimistic = flags & OPTIMISTIC != 0;
             if flags & TENTATIVE != 0 {
                 if src.is_unspecified() {
-                    let _ = net.change(|draft| draft.duplicate(index, target));
+                    let _ = net.change(|draft| draft.duplicate(index, target, nonce));
                     return;
                 }
                 if !optimistic {
@@ -590,7 +590,7 @@ pub fn ndp_input(net: &Net, index: u32, datagram: &Datagram) {
                 // A competing advertisement fails DAD even for an
                 // optimistic address. Never learn a neighbor for ourselves.
                 if address.flags & TENTATIVE != 0 {
-                    let _ = net.change(|draft| draft.duplicate(index, target));
+                    let _ = net.change(|draft| draft.duplicate(index, target, None));
                 }
                 return;
             }

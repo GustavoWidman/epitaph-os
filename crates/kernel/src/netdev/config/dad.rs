@@ -2,11 +2,13 @@
 //! publishing the tentative address so even a synchronous reply can find it.
 use super::*;
 use address_flags::*;
+use net::wire::ndp::Nonce;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Dad {
     pub at: net::Instant,
     left: i32,
+    nonce: Option<Nonce>,
 }
 
 impl Config {
@@ -52,7 +54,16 @@ impl Config {
             crate::random::fill(&mut delay);
         }
         let at = inet::now() + Duration::from_millis(u64::from(u32::from_ne_bytes(delay) % 1000));
-        address.dad = Some(Dad { at, left });
+        let enhanced =
+            self.conf6.all.get(V6::EnhancedDad) != 0 || link.conf6.get(V6::EnhancedDad) != 0;
+        let nonce = enhanced.then(|| {
+            let mut bytes = [0; 6];
+            while bytes == [0; 6] {
+                crate::random::fill(&mut bytes);
+            }
+            bytes
+        });
+        address.dad = Some(Dad { at, left, nonce });
     }
 }
 
@@ -73,7 +84,8 @@ impl Draft {
             if dad.left > 0 {
                 dad.left -= 1;
                 dad.at = now + Duration::from_secs(1);
-                self.effects.push(Effect::Probe(address.ifindex, target));
+                self.effects
+                    .push(Effect::Probe(address.ifindex, target, dad.nonce));
             } else {
                 address.dad = None;
                 address.flags &= !(TENTATIVE | OPTIMISTIC);
@@ -92,7 +104,12 @@ impl Draft {
         }
     }
 
-    pub fn duplicate(&mut self, index: u32, target: Ipv6Addr) -> Result<(), Errno> {
+    pub fn duplicate(
+        &mut self,
+        index: u32,
+        target: Ipv6Addr,
+        nonce: Option<Nonce>,
+    ) -> Result<(), Errno> {
         let Some(link) = self.config.link(index).cloned() else {
             return Ok(());
         };
@@ -104,6 +121,10 @@ impl Draft {
         else {
             return Ok(());
         };
+        // RFC 7527: the link reflected our own solicitation.
+        if nonce.is_some() && address.dad.and_then(|dad| dad.nonce) == nonce {
+            return Ok(());
+        }
         address.dad = None;
         let optimistic = address.flags & OPTIMISTIC != 0;
         address.flags = address.flags & !OPTIMISTIC | DADFAILED;

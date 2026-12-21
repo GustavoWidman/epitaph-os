@@ -29,6 +29,10 @@ const TARGET_LINK_ADDRESS: u8 = 2;
 const PREFIX_INFORMATION: u8 = 3;
 const REDIRECTED_HEADER: u8 = 4;
 const MTU: u8 = 5;
+const NONCE: u8 = 14;
+
+/// RFC 7527 uses a six-byte nonce for each run of DAD.
+pub type Nonce = [u8; 6];
 
 /// The solicited-node multicast group of `address`, RFC 4291 section
 /// 2.7.1: ff02::1:ff and its low 24 bits.
@@ -108,6 +112,7 @@ pub enum Message {
 /// The options a message may carry, the first of each kind kept.
 #[derive(Default)]
 struct Options {
+    nonce: Option<Nonce>,
     source: Option<Mac>,
     target: Option<Mac>,
     mtu: Option<u32>,
@@ -139,6 +144,11 @@ impl Options {
                     };
                     slot.get_or_insert(mac);
                 }
+                NONCE if length == 8 => {
+                    options
+                        .nonce
+                        .get_or_insert(option[2..].try_into().expect("six bytes"));
+                }
                 MTU if length == 8 => {
                     options.mtu.get_or_insert(be32(option, 4));
                 }
@@ -166,6 +176,16 @@ impl Message {
     /// Parses the ICMPv6 message `bytes`, whose checksum the caller
     /// checked, from the IPv6 packet from `src` to `dst` with `hop_limit`.
     pub fn parse(bytes: &[u8], src: Ipv6Addr, dst: Ipv6Addr, hop_limit: u8) -> Result<Message> {
+        Self::parse_with_nonce(bytes, src, dst, hop_limit).map(|(message, _)| message)
+    }
+
+    /// Like [Self::parse], also returning the nonce if present.
+    pub fn parse_with_nonce(
+        bytes: &[u8],
+        src: Ipv6Addr,
+        dst: Ipv6Addr,
+        hop_limit: u8,
+    ) -> Result<(Message, Option<Nonce>)> {
         if bytes.len() < 8 {
             return Err(Malformed::Truncated);
         }
@@ -185,20 +205,20 @@ impl Message {
         let options = Options::parse(&bytes[body..])?;
         let unspecified = src.is_unspecified();
         let target = || Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[8..24]).expect("16"));
-        match kind {
+        let message = match kind {
             ROUTER_SOLICITATION => {
                 if unspecified && options.source.is_some() {
                     return Err(Malformed::BadField);
                 }
-                Ok(Message::RouterSolicitation {
+                Message::RouterSolicitation {
                     source: options.source,
-                })
+                }
             }
             ROUTER_ADVERTISEMENT => {
                 if !is_link_local(src) {
                     return Err(Malformed::BadField);
                 }
-                Ok(Message::RouterAdvertisement(RouterAdvert {
+                Message::RouterAdvertisement(RouterAdvert {
                     hop_limit: bytes[4],
                     managed: bytes[5] & 0x80 != 0,
                     other: bytes[5] & 0x40 != 0,
@@ -208,7 +228,7 @@ impl Message {
                     source: options.source,
                     mtu: options.mtu,
                     prefixes: options.prefixes,
-                }))
+                })
             }
             NEIGHBOR_SOLICITATION => {
                 let target = target();
@@ -218,10 +238,10 @@ impl Message {
                 if unspecified && (dst != solicited_node(target) || options.source.is_some()) {
                     return Err(Malformed::BadField);
                 }
-                Ok(Message::NeighborSolicitation {
+                Message::NeighborSolicitation {
                     target,
                     source: options.source,
-                })
+                }
             }
             _ => {
                 let target = target();
@@ -233,13 +253,14 @@ impl Message {
                 if target.is_multicast() || (dst.is_multicast() && flags.solicited) {
                     return Err(Malformed::BadField);
                 }
-                Ok(Message::NeighborAdvertisement {
+                Message::NeighborAdvertisement {
                     flags,
                     target,
                     target_mac: options.target,
-                })
+                }
             }
-        }
+        };
+        Ok((message, options.nonce))
     }
 
     /// The ICMPv6 message with a zero checksum.
@@ -303,6 +324,20 @@ impl Message {
     pub fn packet(&self, src: Ipv6Addr, dst: Ipv6Addr) -> Packet {
         carry(&self.emit(), src, dst)
     }
+}
+
+/// A probe from the unspecified address, with no link-layer address.
+pub fn dad_probe(target: Ipv6Addr, nonce: Option<Nonce>) -> Packet {
+    let mut bytes = Message::NeighborSolicitation {
+        target,
+        source: None,
+    }
+    .emit();
+    if let Some(nonce) = nonce {
+        bytes.extend_from_slice(&[NONCE, 1]);
+        bytes.extend_from_slice(&nonce);
+    }
+    carry(&bytes, Ipv6Addr::UNSPECIFIED, solicited_node(target))
 }
 
 /// A neighbor solicitation for `target` from `src`, to its solicited-node
@@ -387,6 +422,24 @@ mod tests {
         };
         let bytes = datagram.upper_payload().to_vec();
         Message::parse(&bytes, src, dst, datagram.ttl)
+    }
+
+    #[test]
+    fn enhanced_dad_probe() {
+        let target = addr("2001:db8::1");
+        let nonce = [1, 2, 3, 4, 5, 6];
+        let wire = dad_probe(target, Some(nonce)).to_wire();
+        assert_eq!(&wire[64..], &[14, 1, 1, 2, 3, 4, 5, 6]);
+        let parse = |bytes: &[u8]| {
+            Message::parse_with_nonce(bytes, Ipv6Addr::UNSPECIFIED, solicited_node(target), 255)
+        };
+        assert_eq!(parse(&wire[40..]).unwrap().1, Some(nonce));
+        assert_eq!(parse(&wire[40..64]).unwrap().1, None);
+        assert_eq!(parse(&wire[40..71]), Err(Malformed::Truncated));
+        let mut long = wire[40..].to_vec();
+        long[25] = 2;
+        long.extend([0; 8]);
+        assert_eq!(parse(&long).unwrap().1, None);
     }
 
     #[test]
