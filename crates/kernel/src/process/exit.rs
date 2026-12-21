@@ -16,7 +16,7 @@ use super::{
     signal::{self, CLD_DUMPED, CLD_EXITED, CLD_KILLED, SIG_IGN},
     trace, work, ExitStatus, Life, Pid, Process,
 };
-use crate::{futex, log, mm::user, sched, terminal::job, uring};
+use crate::{fatal, futex, log, mm::user, sched, terminal::job, uring};
 
 /// `exit_group`: ends every thread of the calling process. The process
 /// ends with `status` unless it is already ending with another.
@@ -205,6 +205,10 @@ impl Process {
 fn end_process(process: &Arc<Process>, status: ExitStatus) {
     if process.pid == 1 {
         log!(Emergency, "Epitaph init exited status={status}");
+        // Nothing starts it again or collects what it leaves behind. Linux
+        // panics.
+        fatal::stop_others();
+        fatal::end()
     }
     // The timer holds the process until it is taken back.
     process.set_alarm(Setting::default());

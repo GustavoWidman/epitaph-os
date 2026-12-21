@@ -1,0 +1,8 @@
+# PID 1 that exits ends the machine like a panic.
+boot default
+kernel epitaph
+options rdinit=/bin/true panic=1
+expect ^Epitaph init exited status=0$
+timeout 10
+expect ^Epitaph resets in 1 s$
+reset
