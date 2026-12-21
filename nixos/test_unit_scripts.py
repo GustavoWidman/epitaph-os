@@ -786,9 +786,10 @@ esac
                         os.killpg(process.pid, signal.SIGKILL)
 
         def compare(case):
-            (index, body), sig, group = case
+            (index, body), sig, group, ignored = case
             script, program = self.store / f"{index}.sh", self.store / f"{index}.json"
-            return case, run([runner(), program], sig, group), run([shell, script], sig, group)
+            wrapper = [shell, "-c", "trap '' INT; exec \"$@\"", "_"] if ignored else []
+            return case, run([*wrapper, runner(), program], sig, group), run([*wrapper, shell, script], sig, group)
 
         for index, body in enumerate(bodies):
             text = PLAIN + body + "\n"
@@ -797,8 +798,12 @@ esac
                 text, SHELL, closure, settings, "ExecStartPre", "", runtime=True)))
         signals = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
         with ThreadPoolExecutor(8) as executor:
-            for case, ours, bash in executor.map(compare, itertools.product(enumerate(bodies), signals, (False, True))):
-                with self.subTest(body=case[0][1], sig=case[1], group=case[2]):
+            # Nothing ends an endless loop which ignores the signal.
+            ending = [case for case in enumerate(bodies) if "while :" not in case[1]]
+            cases = [*itertools.product(enumerate(bodies), signals, (False, True), (False,)),
+                     *itertools.product(ending, (signal.SIGINT,), (True,), (True,))]
+            for case, ours, bash in executor.map(compare, cases):
+                with self.subTest(body=case[0][1], sig=case[1], group=case[2], ignored=case[3]):
                     self.assertEqual(ours, bash)
 
     def test_pipelines_and_loops(self):

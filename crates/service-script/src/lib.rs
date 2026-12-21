@@ -121,6 +121,7 @@ pub fn run_named<S: Into<OsString>>(
     env: impl IntoIterator<Item = (S, S)>,
     name: &str,
 ) -> Result<i32, Failure> {
+    signal::inherit()?;
     let mut env: Variables = env.into_iter().map(|(k, v)| (k.into(), v.into())).collect();
     // Bash resets an inherited IFS to its default at startup.
     env.remove(OsStr::new("IFS"));
