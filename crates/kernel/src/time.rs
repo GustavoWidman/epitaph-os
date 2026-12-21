@@ -227,7 +227,8 @@ pub fn ticks_at(instant: Instant) -> u64 {
     let params = params();
     let nanos = instant.as_nanos().saturating_sub(params.base_nanos);
     let ticks = (u128::from(nanos) << 32).div_ceil(u128::from(params.nanos_per_tick));
-    params.base_ticks.saturating_add(ticks as u64)
+    let ticks = u64::try_from(ticks).unwrap_or(u64::MAX);
+    params.base_ticks.saturating_add(ticks)
 }
 
 /// Linux's `jiffies`: ticks of [`HZ`] since boot, counted from where Linux
