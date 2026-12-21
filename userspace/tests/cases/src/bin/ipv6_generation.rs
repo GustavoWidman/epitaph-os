@@ -43,6 +43,13 @@ fn main() {
     );
     m.raise("lan");
     let first = stable(&m, "lan");
+    // veth has an all-zero permanent hardware address. Linux takes the
+    // identifier from two native-endian words of the SHA-1 state.
+    #[cfg(target_endian = "little")]
+    assert_eq!(
+        first,
+        "fe80::88cf:4891:a68c:e03f".parse::<Ipv6Addr>().unwrap()
+    );
     m.lower("lan");
     m.raise("lan");
     assert_eq!(stable(&m, "lan"), first);
