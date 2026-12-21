@@ -6,6 +6,7 @@ import re
 from job_script import BUILTINS, KEYWORDS, Keep, echo, join, parse, simple
 from service_arrays import READERS, dynamic_arrays
 from service_flow import discards
+from service_options import ERROR_TRAP
 from service_traps import Traps
 from service_words import contains, mutates, reads
 from snippets import literal
@@ -103,6 +104,8 @@ class Compiler(Traps):
                 words.append(name if value is None else join([name, "=", value]))
         self.trace("words", words)
         redirects = self.redirects(stmt)
+        if redirects and self.caught:
+            raise Keep("redirected declaration with a trap")
         with self.nested() as body:
             for name, value in values:
                 if variant == "local":
@@ -145,11 +148,12 @@ class Compiler(Traps):
             if any(r.get("N", {}).get("Value", "0" if r["Op"].startswith("<") else "") == "0"
                    for r in stmt["Redirs"]):
                 before = self.variables.copy()
-                self.emit(["sub", [*self.in_child(stmt), ["status", 0]]])
+                step = ["sub", [*self.in_child(stmt), ["status", 0]]]
                 self.variables = before
+                self.emit(step)
             else:
                 self.alone = True
-                self.program.append(["run" if self.checked else "try", ":", "", self.redirects(stmt)])
+                self.attempt(":", "", self.redirects(stmt))
                 self.alone = False
         elif stmt.get("Redirs") and kind not in ("CallExpr", "DeclClause", "Subshell"):
             self.compound(stmt)
@@ -180,9 +184,10 @@ class Compiler(Traps):
             before = self.variables.copy()
             saved, self.saved = self.saved, self.saved + bool(stmt.get("Redirs"))
             redirects = self.in_child(stmt)
-            self.emit(["sub", [*redirects, *self.isolated(cmd.get("Stmts", []), self.ignored)]])
+            step = ["sub", [*redirects, *self.isolated(cmd.get("Stmts", []), self.ignored)]]
             self.saved = saved
             self.variables = before
+            self.emit(step)
         elif kind == "DeclClause":
             self.declare(stmt, cmd)
         elif kind == "ArithmCmd":
@@ -228,20 +233,30 @@ class Compiler(Traps):
         own = name in ("echo", ":", "true", "exec")
         # The redirects of a builtin end before its status counts.
         inside = not redirects or own or name in self.functions
+        # Redirects of a function count as part of its call.
+        whole = bool(redirects) and name in self.functions and self.caught
+        if whole and checked:
+            raise Keep("redirected function with a trap")
+        if whole:
+            self.options.switch(ERROR_TRAP, False)
         ignored, self.ignored = self.ignored, self.ignored or not inside
         self.saved += bool(redirects)
         with self.nested() as body:
             self.builtin(name, args, redirects if own else [], pairs)
         self.saved -= bool(redirects)
         self.ignored = ignored
+        if whole:
+            self.options.switch(ERROR_TRAP, True)
         if redirects and not own:
             if name in self.functions and self.trapped and checked:
                 raise Keep("redirected function with a trap")
-            body = [["redirect", checked and inside, redirects, body]]
+            step = ["redirect", checked and inside, redirects, body]
             if not checked:
                 self.resume(start, self.path())
-            elif not inside:
-                body = [["check", body]]
+            if whole or not inside:
+                self.emit(step)
+                return
+            body = [step]
         self.program.extend(body)
 
     def temporary(self, assigns, name):
@@ -267,7 +282,6 @@ class Compiler(Traps):
         return pairs
 
     def builtin(self, name, args, redirects, pairs):
-        mode = "run" if self.checked else "try"
         if name in ("test", "["):
             self.emit(self.test_command(args))
         elif name in READERS:
@@ -282,12 +296,20 @@ class Compiler(Traps):
                 raise Keep("unsupported printf format")
             self.emit(["printf", args[0], args[1:], self.shell])
         elif name == "echo":
-            self.program.append([mode, "echo", echo(args), redirects])
+            self.attempt("echo", echo(args), redirects)
         elif name in (":", "true"):
-            self.program.append([mode, ":", "", redirects] if redirects else ["status", 0])
+            if redirects:
+                self.attempt(":", "", redirects)
+            else:
+                self.program.append(["status", 0])
         elif name == "exec" and args and isinstance(args[0], str) and not args[0].startswith("-"):
-            self.program.append(["exec" if self.checked or not redirects else "try-exec",
-                                 self.resolve(args[0]), args, *([redirects] if redirects else [])])
+            path = self.resolve(args[0])
+            if not redirects:
+                self.program.append(["exec", path, args])
+            elif self.caught:
+                self.emit(["try-exec", path, args, redirects])
+            else:
+                self.program.append(["exec" if self.checked else "try-exec", path, args, redirects])
         elif name in self.functions:
             self.call(name, args)
         elif name == "set":
@@ -332,11 +354,17 @@ class Compiler(Traps):
             # The group keeps this from becoming the exec of a subshell.
             step = ["sub", [*self.in_child(stmt), ["group", [["try", path, argv]]]]]
             self.variables = before
-            if self.checked:
-                step = ["check", [step]]
         else:
-            step = ["run" if self.checked else "try", path, argv, *([redirects] if redirects else [])]
-        self.program.append(["environment", pairs, [step]] if pairs else step)
+            step = ["try", path, argv, *([redirects] if redirects else [])]
+            if not pairs:
+                self.attempt(*step[1:])
+                return
+            if not self.caught:
+                with self.nested() as body:
+                    self.attempt(*step[1:])
+                self.program.append(["environment", pairs, body])
+                return
+        self.emit(["environment", pairs, [step]] if pairs else step)
 
 
 def repeated_functions(node):
@@ -374,12 +402,12 @@ def compile_program(text, shell, environment, coreutils, resolve):
             for index, (op, *args) in enumerate(steps):
                 if op == "exec" and index + 1 != len(steps):
                     raise Keep("non-final exec at line " + str(stmts[0]["Pos"]["Line"]))
-                if op == "trap":
+                if op in ("trap", "error-trap"):
                     bounded(args[0] or [], depth + 1)
                 elif op == "param":
                     bounded(args[-2], depth + 1)
                 elif op in ("check", "group", "not", "sub", "capture", "for", "function",
-                            "environment", "redirect", "assign", "line", "process", "processes"):
+                            "environment", "redirect", "redirect-caught", "caught", "assign", "line", "process", "processes"):
                     bounded(args[-1], depth + 1)
                 elif op in ("when", "&&", "||", "while", "until", "pipe"):
                     for body in (args[1] if op == "pipe" else args):

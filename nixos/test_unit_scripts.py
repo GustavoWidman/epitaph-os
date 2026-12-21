@@ -752,6 +752,36 @@ esac
         ]
         self.differential(cases, generated=len(cases))
 
+    def test_error_traps(self):
+        header = "s=0; trap 's=1 l=$?; echo \"T$l\"' ERR\n"
+        cases = [
+            *(start + header + body + "\necho \"$?$s\"" for start in ("", "set +e; ") for body in [
+                "false", "tool fail", "false | true", "true | false", "true | (exit 5)", "! true", "false && true", "true && false",
+                "false || true", "f() { false; return 4; }; f", "f() { false; :; }; f", "(false; echo in)", "x=$(false; echo a)",
+                "x=$(exit 4) y=1", "if false; then :; fi", "if true; then false; fi", "for i in 1 2; do false; done",
+                "{ false; echo in; } >out", "{ :; } >missing/a", "tool ok >missing/a", "while false; do :; done",
+                "case a in a) false ;; esac", "((0))", "[[ a = b ]]", "[ a = b ]", "read -r i </dev/null",
+                "exec tool ok >missing/a", "trap - ERR; false", "trap '' ERR; false", "trap 'echo U' ERR; false",
+                "f() { false; }; f || echo no", "cd missing", "x=1 tool fail",
+                "f() { return 3; }; f", "f() { [ a = b ] && echo in; }; f", "f() { return 3; }; { f; }", "f() { return 3; }; g() { f; }; g",
+            ]),
+            "trap 'exit 6' ERR; false; echo no", "trap 'exit' ERR; (exit 5); echo no", "trap 'false; echo a$?' ERR; tool fail; echo b$?",
+            "set -e; trap 'echo T$?' ERR; tool fail; echo no", "set -o pipefail; trap 'echo T$?' ERR; false | true; echo $?",
+            "caught() { echo c$?; false; return 7; }; trap caught ERR; (exit 3); echo $?",
+            "x=a; trap 'x=b' ERR; false; case $x in a) echo a ;; b) echo b ;; esac",
+        ]
+        self.differential(cases, generated=len(cases))
+
+    def test_unsupported_error_traps(self):
+        for body in [
+            "f() { trap 'echo T' ERR; false; }; f; false", "x=$(trap 'echo T' ERR; false)", "set -E; trap 'echo T' ERR; false",
+            "trap 'echo T' ERR; set -e; false", "trap 'echo T' ERR; trap 'echo E' EXIT", "trap 'echo E' EXIT; trap 'echo T' ERR",
+            "[ -f a ] && trap 'echo T' ERR; false", "set -x; trap 'echo T' ERR; false", 'trap "$x" ERR; false',
+        ]:
+            with self.subTest(body=body), self.assertRaises(Keep):
+                convert(PLAIN + body + "\n", SHELL, Closure([self.bin]),
+                        {"Environment": [f"PATH={self.bin}"]}, "ExecStartPre", "", runtime=True)
+
     def test_ending_arguments(self):
         self.differential([
             f"{command}; echo after $?" for args in ('" 7 "', "-1", "300", "abc", '""', "$x", '"$x"', "$n", "-- 3", "$n $n", "abc 1", "--")

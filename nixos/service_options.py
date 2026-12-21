@@ -6,9 +6,10 @@ from job_script import Evaluator, Keep
 from snippets import literal
 
 
-# errtrace only matters to ERR traps, which keep the wrapper.
+# errtrace only matters to ERR traps, which do not compile with it.
 SET_FLAGS = {"e": "errexit", "u": "nounset", "x": "xtrace", "f": "noglob", "E": "errtrace"}
 SET_NAMES = ("errexit", "nounset", "xtrace", "noglob", "errtrace", "pipefail")
+ERROR_TRAP = "ERR"
 SHOPT_NAMES = ("dotglob", "nullglob", "inherit_errexit")
 
 
@@ -44,6 +45,12 @@ class Options(Evaluator):
     @property
     def checked(self):
         return "errexit" in self.options and not self.ignored
+
+    @property
+    def caught(self):
+        """Whether a command which fails here runs an ERR trap. The trap
+        counts as an option, as it also depends on the path."""
+        return ERROR_TRAP in self.options and not self.ignored
 
     def path(self):
         return None if self.dead else (frozenset(self.options), self.options.unknown)
