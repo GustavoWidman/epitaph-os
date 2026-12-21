@@ -151,6 +151,21 @@ fn input_room_shrinks_with_unread_input() {
 }
 
 #[test]
+fn an_end_of_file_takes_room() {
+    let mut tty = Tty::pseudo();
+    type_keys(&mut tty, &[0x04; 5000]);
+    assert_eq!(tty.input_room(), 0);
+    let mut buf = [0; 16];
+    assert_eq!(tty.read(&mut buf), Read::Done(0));
+    let mut ends = 1;
+    while tty.read(&mut buf) == Read::Done(0) {
+        ends += 1;
+    }
+    assert_eq!(ends, 4096);
+    assert_eq!(tty.input_room(), 4095);
+}
+
+#[test]
 fn a_full_line_takes_its_end() {
     let mut tty = Tty::pseudo();
     type_keys(&mut tty, &vec![b'x'; 5000]);
