@@ -21,6 +21,8 @@ class Compiler(Evaluator):
         self.shell = shell
         self.functions = {}
         self.calls = []
+        self.scopes = []
+        self.loops = 0
         self.params = None
         self.arrays = {}
         self.serial = 0
@@ -135,6 +137,23 @@ class Compiler(Evaluator):
 
     def declare(self, cmd):
         args = cmd.get("Args", [])
+        variant = cmd["Variant"]["Value"]
+        if variant == "declare" and args and literal(args[0].get("Value", {})) == "-x":
+            variant, args = "export", args[1:]
+        if variant in ("local", "export") and args:
+            if variant == "local" and not self.calls:
+                raise Keep("local outside function")
+            for arg in args:
+                name = arg.get("Name", {}).get("Value", "")
+                self.assignable(name)
+                if any(k in arg for k in ("Append", "Array", "Index")):
+                    raise Keep("complex declaration")
+                value = None if arg.get("Naked") else join(self.word(arg.get("Value", {}), True))
+                if variant == "local":
+                    self.scopes[-1].add(name)
+                self.program.append([variant, name, value])
+                self.variables[name] = [[name]]
+            return
         if (self.depth or cmd["Variant"]["Value"] != "declare" or len(args) != 2
                 or literal(args[0].get("Value", {})) != "-a" or "Array" not in args[1]
                 or any(key in args[1] for key in ("Append", "Index"))):
@@ -267,6 +286,9 @@ class Compiler(Evaluator):
                               "null": "nullglob" in self.options, "shell": self.shell})
             else:
                 items.extend(self.word(word))
+        self.loop_body(cmd, name, items)
+
+    def loop_body(self, cmd, name=None, items=None):
         before = self.variables.copy()
         # A later iteration can see any assignment in the loop, including
         # assignments in functions. Read the slots on the loop back edge.
@@ -275,6 +297,16 @@ class Compiler(Evaluator):
                 for child in node:
                     yield from writes(child)
             elif isinstance(node, dict):
+                if node.get("Type") == "CallExpr" and node.get("Args"):
+                    if literal(node["Args"][0]) in ("read", "unset"):
+                        yield "REPLY"
+                        for arg in node["Args"][1:]:
+                            if re.fullmatch("[a-zA-Z_][a-zA-Z_0-9]*", literal(arg)):
+                                yield literal(arg)
+                if node.get("Type") == "DeclClause":
+                    for arg in node.get("Args", []):
+                        if "Name" in arg:
+                            yield arg["Name"]["Value"]
                 for key, child in node.items():
                     if key == "Assigns":
                         for arg in child:
@@ -287,10 +319,18 @@ class Compiler(Evaluator):
         for key in set(writes([cmd, *self.functions.values()])):
             if key in before or self.environment(key) is not None:
                 self.variables[key] = [[key]]
-        self.variables[name] = [[name]]
+        self.loops += 1
+        if name:
+            self.variables[name] = [[name]]
+        else:
+            cond = self.block(cmd["Cond"], False)
         body = self.block(cmd.get("Do", []), self.checked)
+        self.loops -= 1
         self.merge(before)
-        self.program.append(["for", name, items, body])
+        if name:
+            self.program.append(["for", name, items, body])
+        else:
+            self.program.append(["until" if cmd.get("Until") else "while", cond, body])
 
     def call(self, name, args):
         if name in self.calls:
@@ -304,22 +344,59 @@ class Compiler(Evaluator):
                 self.program.append(["set", slot, arg, "ok"])
                 self.params.append([[slot]])
         self.calls.append(name)
+        self.scopes.append(set())
+        before = self.variables.copy()
         body = self.block([self.functions[name]], self.checked)
+        scope = self.scopes.pop()
         self.calls.pop()
         self.params = previous
-        self.emit(["group", body])
+        if scope:
+            self.merge(before)
+        self.emit(["function" if scope else "group", body])
+
+    def pipeline(self, stmt):
+        members = []
+        merge_error = False
+        while stmt.get("Cmd", {}).get("Type") == "BinaryCmd" and stmt["Cmd"]["Op"] in ("|", "|&"):
+            cmd = stmt["Cmd"]
+            members.append((cmd["Y"], merge_error))
+            stmt = cmd["X"]
+            merge_error = cmd["Op"] == "|&"
+        members.append((stmt, merge_error))
+        parts = []
+        for member, merge_error in reversed(members):
+            if merge_error:
+                # Bash applies the implicit 2>&1 after explicit redirects.
+                dup = {"Op": ">&", "N": {"Value": "2"},
+                       "Word": {"Parts": [{"Type": "Lit", "Value": "1"}]}}
+                member = dict(member, Redirs=[*member.get("Redirs", []), dup])
+            saved = self.variables.copy()
+            parts.append(self.block([member], self.checked))
+            self.variables = saved
+        self.emit(["pipe", "pipefail" in self.options, parts])
 
     def statement(self, stmt):
         self.remaining -= 1
         if self.remaining < 0:
             raise Keep("too many inlined commands")
-        cmd = simple(dict(stmt, Negated=False), True)
+        cmd = simple(dict(stmt, Negated=False, Redirs=[]))
         kind = cmd.get("Type")
+        first = literal(cmd.get("Args", [{}])[0]) if kind == "CallExpr" and cmd.get("Args") else ""
         if stmt.get("Negated"):
             self.program.append(["not", self.block([dict(stmt, Negated=False)], False)])
+        elif stmt.get("Redirs") and (kind != "CallExpr" or first in self.functions
+                                     or first in BUILTINS - {"echo", ":", "true", "exec"}):
+            redirects = self.redirects(stmt)
+            body = self.block([dict(stmt, Redirs=[])], self.checked)
+            self.program.append(["redirect", self.checked, redirects, body])
+        elif kind == "WhileClause":
+            self.loop_body(cmd)
         elif kind == "IfClause":
             self.branch(cmd)
         elif kind == "BinaryCmd":
+            if cmd["Op"] in ("|", "|&"):
+                self.pipeline(stmt)
+                return
             if cmd["Op"] not in ("&&", "||"):
                 raise Keep("pipeline or control operator")
             left = self.block([cmd["X"]], False)
@@ -351,12 +428,29 @@ class Compiler(Evaluator):
             raise Keep("shell construct " + str(kind))
 
     def command(self, stmt, cmd):
-        if cmd.get("Assigns"):
-            if cmd.get("Args") or stmt.get("Redirs"):
-                raise Keep("command-local assignment")
-            self.assignments(cmd["Assigns"])
+        if not cmd.get("Args"):
+            if stmt.get("Redirs"):
+                raise Keep("redirected assignment")
+            self.assignments(cmd.get("Assigns", []))
             return
-        first = literal(cmd.get("Args", [{}])[0])
+        first = literal(cmd["Args"][0])
+        if first == "read":
+            self.read(cmd)
+            return
+        if cmd.get("Assigns"):
+            if first in BUILTINS or first in self.functions or not first:
+                raise Keep("command-local assignment on builtin")
+            pairs = []
+            for arg in cmd["Assigns"]:
+                if any(k in arg for k in ("Index", "Array", "Append")):
+                    raise Keep("complex command assignment")
+                name = arg["Name"]["Value"]
+                if name == "PATH" and "/" not in first:
+                    raise Keep("temporary search path")
+                pairs.append([name, join(self.word(arg.get("Value", {}), True))])
+            body = self.block([dict(stmt, Cmd=dict(cmd, Assigns=[]))], self.checked)
+            self.program.append(["environment", pairs, body])
+            return
         if first in ("test", "[") and not stmt.get("Redirs"):
             self.emit(self.test(cmd))
             return
@@ -381,6 +475,28 @@ class Compiler(Evaluator):
             raise Keep("builtin or function redirection")
         elif name in self.functions:
             self.call(name, args)
+        elif name == "set" and args in (["-o", "pipefail"], ["+o", "pipefail"]) and not self.depth:
+            if args[0] == "-o":
+                self.options.add("pipefail")
+            else:
+                self.options.discard("pipefail")
+            self.program.append(["status", 0])
+        elif name in ("break", "continue") and self.loops and len(args) <= 1:
+            count = args[0] if args else "1"
+            if not isinstance(count, str) or not re.fullmatch("[1-9][0-9]{0,8}", count):
+                raise Keep("loop control count")
+            self.program.append([name, min(int(count), self.loops)])
+        elif name == "return" and self.calls and (not args or len(args) == 1 and isinstance(args[0], str)
+                                                 and re.fullmatch("-?[0-9]{1,9}", args[0])):
+            self.scopes[-1].add("@return")
+            self.program.append(["return", *[int(arg) % 256 for arg in args]])
+        elif name == "unset" and args:
+            for key in args:
+                if not isinstance(key, str):
+                    raise Keep("dynamic unset")
+                self.assignable(key)
+                self.variables[key] = [[key]]
+                self.program.append(["unset", key])
         elif name == "false":
             self.emit(["status", 1])
         elif name == "exit" and (not args or len(args) == 1 and isinstance(args[0], str)
@@ -402,6 +518,32 @@ class Compiler(Evaluator):
         else:
             raise Keep(f"builtin or keyword {name}")
 
+    def read(self, cmd):
+        ifs = None
+        assigns = cmd.get("Assigns", [])
+        if assigns:
+            if len(assigns) != 1 or assigns[0]["Name"]["Value"] != "IFS" or assigns[0].get("Append"):
+                raise Keep("read environment")
+            ifs = join(self.word(assigns[0].get("Value", {}), True))
+        args = self.arguments(dict(cmd, Assigns=[]))[1:]
+        raw = nul = False
+        while args and isinstance(args[0], str) and args[0].startswith("-"):
+            option = args.pop(0)
+            if option == "-r":
+                raw = True
+            elif option == "-d" and args and args.pop(0) == "":
+                nul = True
+            elif option == "--":
+                break
+            else:
+                raise Keep("read option")
+        for name in args or ["REPLY"]:
+            if not isinstance(name, str):
+                raise Keep("dynamic read name")
+            self.assignable(name)
+            self.variables[name] = [[name]]
+        self.emit(["read", raw, nul, ifs, args])
+
     def external(self, argv, redirects, mode):
         path = self.resolve(argv[0])
         self.program.append([mode, path, argv, *([redirects] if redirects else [])])
@@ -419,10 +561,10 @@ def compile_program(text, shell, environment, coreutils, resolve):
             for index, (op, *args) in enumerate(steps):
                 if op == "exec" and index + 1 != len(steps):
                     raise Keep("non-final exec at line " + str(stmts[0]["Pos"]["Line"]))
-                if op in ("check", "group", "not", "sub", "capture", "for"):
+                if op in ("check", "group", "not", "sub", "capture", "for", "function", "environment", "redirect"):
                     bounded(args[-1], depth + 1)
-                elif op in ("when", "&&", "||"):
-                    for body in args:
+                elif op in ("when", "&&", "||", "while", "until", "pipe"):
+                    for body in (args[1] if op == "pipe" else args):
                         bounded(body, depth + 1)
 
         bounded(compiler.program)

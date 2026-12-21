@@ -7,6 +7,7 @@ import random
 from functools import cache
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -387,7 +388,7 @@ esac
                     self.assertEqual(errors, bash.stderr)
                 self.assertEqual(path.read_bytes() if path.exists() else None, content)
 
-        for body in ["tool <<EOF", "exec >out", "if test -e /; then tool; fi >out", "tool >$unknown",
+        for body in ["tool <<EOF", "exec >out", "tool >$unknown",
                      "tool <<EOF\n$unknown\nEOF", "tool <<<$(bad)",
                      "tool >&-", "tool <&3", "tool >/dev/tcp/example/1", "printf hi >out"]:
             with self.subTest(body=body), self.assertRaises(Keep):
@@ -550,16 +551,84 @@ esac
             r'echo -e "\u03a9\U0001f600"; x=$(tool copy <<<"-e"); echo "$x" "\u03a9"',
         ], "en_US.UTF-8")
 
+    def test_pipeline_and_loop_signals(self):
+        for body in ('{ echo ready >&2; read -r x; } | read -r y',
+                     'while true; do echo ready >&2; read -r x; done'):
+            program = convert(PLAIN + body + "\n", SHELL, Closure([]), {}, "ExecStart", "", runtime=True)
+            path = self.store / "signal.json"
+            path.write_text(encode("", 1, program))
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                with self.subTest(body=body, sig=sig), subprocess.Popen(
+                        [runner(), path], stdin=subprocess.PIPE, stderr=subprocess.PIPE,
+                        start_new_session=True) as process:
+                    try:
+                        self.assertEqual(process.stderr.readline(), b"ready\n")
+                        os.killpg(process.pid, sig)
+                        self.assertEqual(process.wait(timeout=5), -sig)
+                    finally:
+                        if process.poll() is None:
+                            os.killpg(process.pid, signal.SIGKILL)
+
+    def test_pipelines_and_loops(self):
+        self.differential([
+            'if test -e /; then tool; fi >out',
+            'tool | tool',
+            'f() { local v; }; f',
+            'f() { return; }; f',
+            'echo hello | tool copy | tool copy',
+            'tool big | tool copy | tool copy >large; echo after',
+            'tool fail |& tool copy; echo after',
+            'tool fail 2>log |& tool copy',
+            'true | tool fail |& tool copy',
+            'if { echo before; false; echo after; } | tool copy; then echo ok; fi',
+            'echo a | { read -r x; echo "$x"; }',
+            'false | true; echo after',
+            'true | false; echo unreachable',
+            'set -o pipefail; tool fail | false | true; echo unreachable',
+            'set -o pipefail; ! tool fail | true; echo ok',
+            'set -o pipefail; set +o pipefail; false | true; echo ok',
+            'set -o pipefail; if tool fail | true; then echo no; else echo yes; fi',
+            'f() { echo first; false; echo last; }; f | tool copy',
+            'f() { false; echo last; }; true | f; echo unreachable',
+            'f() { echo before; return 3; echo after; }; if f; then false; fi; echo ok',
+            'f() { return 6; }; f; echo unreachable',
+            'f() { false; return; }; f || echo yes',
+            'x=initial; f() { local x=inner; echo "$x"; }; f >log; echo "$x"',
+            'x=outer; f() { local x=mid; g; echo "$x"; }; g() { local x=inner; tool env; }; f; tool env',
+            'x=one; export x; tool env; unset x; tool env; export x=two; tool env',
+            'unset x; declare -x x; x=three; tool env',
+            'x=original; x=changed tool env; tool env',
+            'x=prefix tool env | tool copy; tool env',
+            '{ echo one; echo two; } >log; echo file; tool copy <log',
+            '{ echo nope; } >missing/file || echo ok; echo after',
+            'if true; then tool fail; fi 2>&1 || echo caught',
+            'x=first; until [ "$x" = done ]; do echo "$x"; x=done; done',
+            'x=one; while [ "$x" = one ]; do x=two; done; echo "$x"',
+            'while false; do false; done; echo ok',
+            'while true; do false; break; done; echo unreachable',
+            'for a in a b; do for b in c d; do echo "$a$b"; continue 2; done; false; done',
+            'while true; do for i in a b; do echo "$i"; break 2; done; false; done; echo after',
+            'echo -e "a\\nb" >lines; while read -r x; do echo "$x"; done <lines; echo after',
+            'echo -e "a\\nb" | { read x; echo "$x"; tool copy; }',
+            'IFS=: read -r a b <<<"x:y:z"; echo "$a" "$b"',
+            'IFS= read -r a <<<"  x  "; echo "<$a>"',
+            'read a b <<<"  x   y   z  "; echo "<$a>" "<$b>"',
+            'read <<<"  x  "; echo "<$REPLY>"',
+            r'echo -en "a\0b\0" | while read -r -d "" x; do echo "$x"; done',
+            r'echo -n last | { read -r x || echo "$x"; }',
+            'if read -r x </dev/null; then false; else echo eof; fi',
+        ])
+
     def test_unsupported_runtime(self):
         for body in [
-            'x=$(tool); echo $x', 'f() { f; }; f', 'f() { local v; }; f',
-            'f() { return; }; f', 'f() { true; }; f() { true; }',
+            'x=$(tool); echo $x', 'f() { f; }; f',
+            'f() { true; }; f() { true; }',
             *[f'x=$(echo 7); [[ $x {op} 7 ]]' for op in ("-eq", "-ne", "-ge", "-gt", "-lt", "-le")],
             '[[ abc -eq 0 ]]', '[[ 0x10 -eq 16 ]]', '[[ -010 -eq -8 ]]',
             'cd ""', 'cd .', 'cd dir/..', 'cd ./dir',
             *[f'for i in {pattern}; do echo "$i"; done'
               for pattern in ("[[:upper:]]", "[[.a.]]", "[[=a=]]")],
-            'tool | tool', 'x=$(tool); [[ $x == a* ]]',
+            'x=$(tool); [[ $x == a* ]]',
             'x=$(tool); if [ -e "$x" ]; then y=a; else y=b; fi; tool $y',
             'f() { echo hi; }; ' + ' '.join(f'g{i}() {{ g{i-1}; g{i-1}; }};'
                                            for i in range(1, 16)) + ' g0() { f; }; g15',
@@ -580,7 +649,13 @@ esac
                                    'x=$(tool copy <<<"-ne")', 'x=$(echo word; tool ok)',
                                    r'echo "$x" "a\tb"', '(cd alias; tool pwd)',
                                    'if exec tool >missing/file; then true; else echo recovered; fi',
-                                   'f "$x"', 'tool copy <<<"$x"'])
+                                   'f "$x"', 'tool copy <<<"$x"', 'tool fail |& tool copy',
+                                   'x=temp tool env', 'echo line | read -r x',
+                                   'while true; do echo body; break; done',
+                                   'until true; do false; done', 'for k in a; do continue; done',
+                                   'export y=value; unset y', 'declare -x y=test',
+                                   'while IFS=: read -r k v; do echo "$v"; done <<<"key:value"',
+                                   'g >out2', 'echo input | { read -r v; echo "$v"; }'])
             a, b = command(depth - 1), command(depth - 1)
             return rng.choice([f'if {a}; then {b}; else echo other; fi',
                                f'for i{depth} in [aZ]*; do {a}; {b}; done',
@@ -591,6 +666,7 @@ esac
         def scripts():
             for _ in range(int(os.environ.get("SCRIPT_CASES", "300"))):
                 yield (f'# seed {seed}\nf() {{ echo "$1" >>out; {rng.choice(["true", "false"])}; }}; '
+                       'g() { local z=inner; echo "$z"; return 0; }; '
                        f'x=first; {command(rng.randint(1, 3))}; echo "$x"')
         self.differential(scripts())
 

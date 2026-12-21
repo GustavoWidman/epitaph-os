@@ -243,6 +243,22 @@ in
     '';
   };
 
+  systemd.services.program-pipeline = {
+    serviceConfig.Type = "oneshot";
+    script = ''
+      set -o pipefail
+      emit() { local line="$1"; echo "$line"; return 0; }
+      emit one | ${pkgs.coreutils}/bin/cat | while read -r line; do
+        echo "$line"
+      done > /run/program-lines
+      ${pkgs.coreutils}/bin/ls -1 /proc/self/fd | ${pkgs.coreutils}/bin/cat > /run/program-pipe-fds
+      while IFS= read -r line; do
+        ${pkgs.coreutils}/bin/ls -1 /proc/self/fd
+        echo "$line"
+      done < /run/program-lines > /run/program-loop-fds
+    '';
+  };
+
   systemd.services.program-control = {
     serviceConfig.Type = "oneshot";
     script = ''
