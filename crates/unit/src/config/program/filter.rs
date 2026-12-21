@@ -137,6 +137,13 @@ fn steps(list: &[Step], arch: Personality, all: &impl Fn(&[Sysno]) -> bool) -> b
             in_child() && all(&[pipe2, duplicate]) && members.iter().all(|m| nested(m))
         }
         Step::Read(..) => all(&[read]),
+        Step::ReadFile(..) => all(&[open_file, read, fstat, lseek]),
+        Step::TestArgs(_) => all(&[
+            faccessat2,
+            if x86 { stat } else { newfstatat },
+            if x86 { lstat } else { newfstatat },
+        ]),
+        Step::Target(..) | Step::Nounset | Step::RestoreStatus(_) => true,
         Step::Jump(..) | Step::Return(_) | Step::Local(..) | Step::Export(..) | Step::Unset(_) => {
             true
         }
@@ -247,7 +254,7 @@ mod tests {
             let redirected = r#"[["redirect",true,[[">",1,"out"]],[["status",0]]]]"#;
             assert!(!permits(redirected, open));
             assert!(permits(redirected, "pipe2"));
-            let glob = r#"[["fields","@1",[["split",[["v"]]]],"/nix/store/bash",0]]"#;
+            let glob = r#"[["fields","%1",[["split",[["v"]]]],"/nix/store/bash",0]]"#;
             for call in [open, stat, "getdents64", "execve", "pipe2"] {
                 assert!(!permits(glob, call));
             }

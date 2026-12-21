@@ -1,6 +1,7 @@
 //! A folded service wrapper. The file contains [version, fragment, line,
-//! bindings, steps] with optional environment checks at the end. Matching the entire fragment also checks the values
-//! used to expand variables and resolve bare command names at build time.
+//! bindings, steps] with optional environment checks at the end. Matching the entire
+//! fragment also checks the values used to expand variables and resolve
+//! bare command names at build time.
 
 mod filter;
 
@@ -50,7 +51,12 @@ pub enum Step {
     LiteralPattern(String, Word),
     Parameter(Box<Parameter>),
     Fields(String, Vec<(Field, Word)>, String, u32),
-    Values(String, Vec<Word>),
+    Values(String, String, Vec<Word>),
+    Target(String, Vec<Word>),
+    TestArgs(Vec<Word>),
+    Nounset,
+    ReadFile(String, Word),
+    RestoreStatus(String),
     Special(String, String, Vec<Word>),
     Print(String, Vec<Word>, String),
     Cd(String),
@@ -80,6 +86,7 @@ pub enum Field {
 pub enum Word {
     Literal(String),
     Parts(Vec<Part>),
+    Fields(String),
 }
 
 impl From<&str> for Word {
@@ -203,9 +210,29 @@ fn word(value: &Value) -> Option<Word> {
     (!result.is_empty()).then_some(Word::Parts(result))
 }
 
+fn list_slot(value: &Value) -> Option<String> {
+    let name = string(value)?;
+    let digits = name.strip_prefix('%')?;
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then(|| name.into())
+}
+
+// A list reference can only stand alone in a vector of arguments.
+fn argument(value: &Value) -> Option<Word> {
+    if let Value::Array(parts) = value {
+        if let [Value::Array(name)] = parts.as_slice() {
+            if let [key] = name.as_slice() {
+                if let Some(slot) = list_slot(key) {
+                    return Some(Word::Fields(slot));
+                }
+            }
+        }
+    }
+    word(value)
+}
+
 fn item(value: &Value, root: &str) -> Option<Item> {
     let Value::Object(fields) = value else {
-        return Some(Item::Word(word(value)?));
+        return Some(Item::Word(argument(value)?));
     };
     let [(key, pattern), (d, Value::Bool(dot)), (n, Value::Bool(null)), (b, shell)] =
         fields.as_slice()
@@ -271,7 +298,7 @@ fn command(fields: &[Value], last: bool, root: &str) -> Option<Step> {
         ("echo", Value::Array(args))
             if fields.len() == 4 && !matches!(mode, Mode::Exec | Mode::TryExec) =>
         {
-            Command::EchoArgs(args.iter().map(word).collect::<Option<_>>()?)
+            Command::EchoArgs(args.iter().map(argument).collect::<Option<_>>()?)
         }
         ("echo", _) if fields.len() == 4 && !matches!(mode, Mode::Exec | Mode::TryExec) => {
             Command::Echo(string(arg)?.into())
@@ -288,7 +315,7 @@ fn command(fields: &[Value], last: bool, root: &str) -> Option<Step> {
                 && !argv.is_empty()
                 && (fields.len() == 3 || !redirects.is_empty()) =>
         {
-            let args = argv.iter().map(word).collect::<Option<_>>()?;
+            let args = argv.iter().map(argument).collect::<Option<_>>()?;
             Command::External(name.into(), args)
         }
         _ => return None,
@@ -330,7 +357,7 @@ fn decode_steps(value: &Value, depth: usize, root: &str) -> Option<Vec<Step>> {
             executable(path, root).then(|| path.to_string())
         };
         let slot = |v| variable(v).filter(|name| name.starts_with('@'));
-        let argv = |args: &[Value]| args.iter().map(word).collect::<Option<Vec<_>>>();
+        let argv = |args: &[Value]| args.iter().map(argument).collect::<Option<Vec<_>>>();
         let code = |v| descriptor(v).filter(|n| *n <= 255);
         let op = string(fields.first()?)?;
         result.push(match (op, &fields[1..]) {
@@ -454,6 +481,8 @@ fn decode_steps(value: &Value, depth: usize, root: &str) -> Option<Vec<Step>> {
                 if !matches!(
                     op,
                     ":-" | "-"
+                        | "="
+                        | "?"
                         | ":="
                         | ":+"
                         | "+"
@@ -497,9 +526,16 @@ fn decode_steps(value: &Value, depth: usize, root: &str) -> Option<Vec<Step>> {
                     };
                     pieces.push((kind, word(value)?));
                 }
-                Step::Fields(slot(dest)?, pieces, shell(path)?, *flags as u32)
+                Step::Fields(list_slot(dest)?, pieces, shell(path)?, *flags as u32)
             }
-            ("values", [dest, Value::Array(args)]) => Step::Values(slot(dest)?, argv(args)?),
+            ("values", [dest, length, Value::Array(args)]) => {
+                Step::Values(list_slot(dest)?, slot(length)?, argv(args)?)
+            }
+            ("target", [dest, Value::Array(args)]) => Step::Target(slot(dest)?, argv(args)?),
+            ("test-argv", [Value::Array(args)]) => Step::TestArgs(argv(args)?),
+            ("nounset", []) => Step::Nounset,
+            ("read-file", [dest, path]) => Step::ReadFile(slot(dest)?, word(path)?),
+            ("restore-status", [name]) => Step::RestoreStatus(slot(name)?),
             ("special", [dest, kind, Value::Array(args)])
                 if matches!(string(kind)?, "?" | "$" | "0" | "*") =>
             {
@@ -730,7 +766,13 @@ mod tests {
 
     #[test]
     fn validates_expansion_steps() {
+        assert!(decode(r#"[["test-argv",[[["%1"]],"=","x"]]]"#).is_some());
         for bad in [
+            r#"[["set","x",[["%1"]],"ok"]]"#,
+            r#"[["run","echo",[["prefix",["%1"]]],[]]]"#,
+            r#"[["fields","@1",[["split","a"]],"/nix/store/bash",0]]"#,
+            r#"[["values","%1","%2",[]]]"#,
+            r#"[["test","-d",[["%1"]]]]"#,
             r#"[["fields","@1",[["split","a"]],"/other/bash",0]]"#,
             r#"[["fields","@1",[["other","a"]],"/nix/store/bash",0]]"#,
             r#"[["match","x","?","/other/bash"]]"#,

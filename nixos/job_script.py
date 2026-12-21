@@ -235,6 +235,8 @@ def join(parts):
     size = 0
     for word in parts:
         for part in [word] if isinstance(word, str) else word:
+            if isinstance(part, list) and part[0].startswith("%"):
+                raise Keep("list in scalar expansion")
             size += len(part.encode()) if isinstance(part, str) else 1
             if size > 128 * 1024 or len(result) >= 8192:
                 raise Keep("oversized expansion")
@@ -541,6 +543,12 @@ class Evaluator:
             pieces.append(value)
         return join(pieces)
 
+    def redirect_target(self, word):
+        words = self.word(word)
+        if len(words) != 1:
+            raise Keep("ambiguous redirect")
+        return words[0]
+
     def redirects(self, stmt):
         def descriptor(value):
             if not re.fullmatch("[0-9]{1,9}", value):
@@ -558,10 +566,7 @@ class Evaluator:
                     data = self.document(redirect)
                 result.append(["here", fd, data])
                 continue
-            words = self.word(redirect["Word"])
-            if len(words) != 1:
-                raise Keep("ambiguous redirect")
-            target = words[0]
+            target = self.redirect_target(redirect["Word"])
             if op == ">&":
                 if not isinstance(target, str):
                     raise Keep("dynamic descriptor")

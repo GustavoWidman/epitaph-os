@@ -25,6 +25,8 @@ struct Shell<F, L> {
     name: OsString,
     pid: u32,
     frames: Vec<Frame>,
+    nounset: bool,
+    ambiguous: BTreeSet<String>,
     exported: BTreeSet<OsString>,
     jump: Option<(bool, u32)>,
     returning: bool,
@@ -58,6 +60,8 @@ pub(super) fn run(
         jump: None,
         returning: false,
         frames: Vec::new(),
+        nounset: false,
+        ambiguous: BTreeSet::new(),
         exported: BTreeSet::new(),
         variables: Variables::new(),
         status: 0,
@@ -66,6 +70,7 @@ pub(super) fn run(
         test,
         launch,
     };
+    shell.set("IFS", " \t\n".into());
     for (name, value) in program.bindings() {
         shell.set(name, value.into());
     }
@@ -86,7 +91,18 @@ where
     fn value(&self, name: &str) -> Option<&OsStr> {
         self.variables
             .get(OsStr::new(name))
-            .or_else(|| self.env.get(OsStr::new(name)))
+            .or_else(|| {
+                if self
+                    .frames
+                    .iter()
+                    .rev()
+                    .any(|frame| frame.contains_key(name))
+                {
+                    None
+                } else {
+                    self.env.get(OsStr::new(name))
+                }
+            })
             .map(OsString::as_os_str)
     }
 
@@ -99,41 +115,64 @@ where
         self.variables.insert(name.into(), value);
     }
 
-    fn expand(&self, word: &Word) -> OsString {
+    fn unbound(name: &str) -> Failure {
+        Failure {
+            status: 1,
+            problem: format!("{name}: unbound variable"),
+        }
+    }
+
+    fn expand(&self, word: &Word) -> Result<OsString, Failure> {
         match word {
-            Word::Literal(text) => text.into(),
+            Word::Literal(text) => Ok(text.into()),
+            Word::Fields(_) => Err(Failure {
+                status: EXEC,
+                problem: "list used as a scalar".into(),
+            }),
             Word::Parts(parts) => parts
                 .iter()
                 .map(|part| match part {
-                    Part::Text(text) => OsStr::new(text),
-                    Part::Variable(name) => self.value(name).unwrap_or_default(),
+                    Part::Text(text) => Ok(OsStr::new(text)),
+                    Part::Variable(name) => match self.value(name) {
+                        Some(value) => Ok(value),
+                        None if self.nounset || name.starts_with('@') => Err(Self::unbound(name)),
+                        None => Ok(OsStr::new("")),
+                    },
                 })
                 .collect(),
         }
     }
 
-    fn arguments(&self, words: &[Word]) -> Vec<OsString> {
+    fn arguments(&self, words: &[Word]) -> Result<Vec<OsString>, Failure> {
         let mut result = Vec::new();
         for word in words {
-            if let Word::Parts(parts) = word {
-                if let [Part::Variable(name)] = parts.as_slice() {
-                    if let Some(fields) = self.fields.get(name) {
-                        result.extend(fields.iter().cloned());
-                        continue;
-                    }
-                }
+            if let Word::Fields(name) = word {
+                let fields = self.fields.get(name).ok_or_else(|| Self::unbound(name))?;
+                result.extend(fields.iter().cloned());
+            } else {
+                result.push(self.expand(word)?);
             }
-            result.push(self.expand(word));
         }
-        result
+        Ok(result)
     }
 
     fn number(&mut self, expr: &OsStr) -> Result<i64, Failure> {
-        let mut values = self.env.clone();
-        values.extend(self.variables.clone());
+        let missing = std::cell::OnceCell::new();
+        let lookup = |key: &str| match self.value(key) {
+            Some(value) => value.to_string_lossy().into_owned(),
+            None => {
+                if self.nounset {
+                    let _ = missing.set(key.to_string());
+                }
+                String::new()
+            }
+        };
         let mut changes = Vec::new();
-        let result =
-            super::arithmetic::evaluate(&expr.to_string_lossy(), &mut values, &mut changes);
+        let result = super::arithmetic::evaluate(&expr.to_string_lossy(), &lookup, &mut changes);
+        if let Some(name) = missing.get() {
+            self.stopped = true;
+            return Err(Self::unbound(name));
+        }
         for (key, value) in changes {
             self.set(&key, value.to_string().into());
         }
@@ -161,16 +200,19 @@ where
             Command::Noop => Expanded::Noop,
             Command::Echo(text) => Expanded::Echo(text.as_bytes().to_vec()),
             Command::EchoArgs(args) => {
-                let words: Vec<_> = self.arguments(args);
+                let words: Vec<_> = self.arguments(args)?;
                 Expanded::Echo(super::echo::render(&words, locale(&self.env, "LC_CTYPE")))
             }
             Command::External(path, args) => Expanded::External {
                 path: path.clone(),
-                argv: self.arguments(args),
+                argv: self.arguments(args)?,
                 tail,
             },
         };
-        let redirects = self.redirects(redirects);
+        let Some(redirects) = self.redirects(redirects)? else {
+            self.stopped = matches!(mode, Mode::Run | Mode::Exec);
+            return Ok(1);
+        };
         let tmp = self
             .value("TMPDIR")
             .unwrap_or(OsStr::new("/tmp"))
@@ -186,17 +228,31 @@ where
         })
     }
 
-    fn redirects(&self, redirects: &[Redirect<Word>]) -> Vec<Redirect<OsString>> {
-        redirects
-            .iter()
-            .map(|r| match r {
+    fn redirects(
+        &self,
+        redirects: &[Redirect<Word>],
+    ) -> Result<Option<Vec<Redirect<OsString>>>, Failure> {
+        let mut out = Vec::new();
+        for r in redirects {
+            if let Redirect::Read(_, Word::Parts(parts))
+            | Redirect::Write(_, Word::Parts(parts))
+            | Redirect::Append(_, Word::Parts(parts)) = r
+            {
+                if matches!(parts.as_slice(), [Part::Variable(key)] if self.ambiguous.contains(key))
+                {
+                    let _ = writeln!(io::stderr(), "ambiguous redirect");
+                    return Ok(None);
+                }
+            }
+            out.push(match r {
                 Redirect::Dup(to, from) => Redirect::Dup(*to, *from),
-                Redirect::Read(fd, w) => Redirect::Read(*fd, self.expand(w)),
-                Redirect::Write(fd, w) => Redirect::Write(*fd, self.expand(w)),
-                Redirect::Append(fd, w) => Redirect::Append(*fd, self.expand(w)),
-                Redirect::Here(fd, w) => Redirect::Here(*fd, self.expand(w)),
-            })
-            .collect()
+                Redirect::Read(fd, w) => Redirect::Read(*fd, self.expand(w)?),
+                Redirect::Write(fd, w) => Redirect::Write(*fd, self.expand(w)?),
+                Redirect::Append(fd, w) => Redirect::Append(*fd, self.expand(w)?),
+                Redirect::Here(fd, w) => Redirect::Here(*fd, self.expand(w)?),
+            });
+        }
+        Ok(Some(out))
     }
 
     fn leave_loop(&mut self) -> bool {
@@ -237,16 +293,47 @@ where
             Step::Fields(slot, parts, shell, flags) => {
                 let parts = parts
                     .iter()
-                    .map(|(kind, w)| (*kind, self.expand(w)))
-                    .collect();
+                    .map(|(kind, w)| Ok((*kind, self.expand(w)?)))
+                    .collect::<Result<_, Failure>>()?;
                 let ifs = self.value("IFS").unwrap_or(OsStr::new(" \t\n"));
                 let fields = expand::fields(&self.env, shell, parts, ifs.as_bytes(), *flags)?;
                 self.fields.insert(slot.clone(), fields);
                 self.status
             }
-            Step::Values(slot, args) => {
-                let fields = self.arguments(args);
-                self.set(slot, fields.len().to_string().into());
+            Step::Nounset => {
+                self.nounset = true;
+                self.status
+            }
+            Step::RestoreStatus(slot) => self
+                .value(slot)
+                .and_then(OsStr::to_str)
+                .and_then(|v| v.parse().ok())
+                .ok_or_else(|| Self::unbound(slot))?,
+            Step::TestArgs(args) => super::test_args::run(&self.arguments(args)?, &self.test),
+            Step::Target(slot, args) => {
+                let fields = self.arguments(args)?;
+                if let [path] = fields.as_slice() {
+                    self.ambiguous.remove(slot);
+                    self.set(slot, path.clone());
+                } else {
+                    self.ambiguous.insert(slot.clone());
+                }
+                self.status
+            }
+            Step::ReadFile(slot, path) => {
+                let path = self.expand(path)?;
+                let (status, bytes) = match std::fs::read(&path) {
+                    Ok(bytes) => (0, bytes),
+                    Err(error) => {
+                        let _ = writeln!(io::stderr(), "{}: {error}", path.to_string_lossy());
+                        (1, Vec::new())
+                    }
+                };
+                self.captured(slot, status, bytes)
+            }
+            Step::Values(slot, length, args) => {
+                let fields = self.arguments(args)?;
+                self.set(length, fields.len().to_string().into());
                 self.fields.insert(slot.clone(), fields);
                 0
             }
@@ -258,7 +345,7 @@ where
                     _ => {
                         let ifs = self.value("IFS").unwrap_or(OsStr::new(" ")).as_bytes();
                         let sep = OsStr::from_bytes(&ifs[..ifs.len().min(1)]);
-                        self.arguments(args).join(sep)
+                        self.arguments(args)?.join(sep)
                     }
                 };
                 self.set(slot, value);
@@ -268,6 +355,15 @@ where
                 let previous = self.value(&p.name).map(OsStr::to_owned);
                 let missing = previous.is_none()
                     || p.op.starts_with(':') && previous.as_ref().is_some_and(|s| s.is_empty());
+                if self.nounset
+                    && previous.is_none()
+                    && matches!(
+                        p.op.as_str(),
+                        "length" | "#" | "##" | "%" | "%%" | "/" | "//"
+                    )
+                {
+                    return Err(Self::unbound(&p.name));
+                }
                 let mut value = previous.unwrap_or_default();
                 let mut status = self.status;
                 let op = p.op.as_str();
@@ -277,7 +373,7 @@ where
                     if !p.prepare.is_empty() {
                         status = self.sequence(&p.prepare)?;
                     }
-                    let word = self.expand(&p.value);
+                    let word = self.expand(&p.value)?;
                     if modify {
                         value = expand::modify(
                             &self.env,
@@ -285,9 +381,9 @@ where
                             op,
                             &value,
                             &word,
-                            &self.expand(&p.replacement),
+                            &self.expand(&p.replacement)?,
                         )?;
-                    } else if op == ":?" {
+                    } else if matches!(op, ":?" | "?") {
                         return Err(Failure {
                             status: 1,
                             problem: format!(
@@ -301,7 +397,7 @@ where
                             ),
                         });
                     } else {
-                        if op == ":=" {
+                        if matches!(op, ":=" | "=") {
                             self.set(&p.name, word.clone());
                         }
                         value = word;
@@ -313,17 +409,17 @@ where
                 status
             }
             Step::LiteralPattern(slot, value) => {
-                self.set(slot, expand::literal_pattern(&self.expand(value)));
+                self.set(slot, expand::literal_pattern(&self.expand(value)?));
                 self.status
             }
             Step::Match(value, pattern, shell) => i32::from(!expand::matches(
                 &self.env,
                 shell,
-                &self.expand(value),
-                &self.expand(pattern),
+                &self.expand(value)?,
+                &self.expand(pattern)?,
             )?),
             Step::Arithmetic(dest, expr) => {
-                let text = self.expand(expr);
+                let text = self.expand(expr)?;
                 if let Some(slot) = dest {
                     let n = self.number(&text)?;
                     self.set(slot, n.to_string().into());
@@ -333,7 +429,7 @@ where
                 }
             }
             Step::Print(fmt, words, shell) => {
-                super::printf::print(fmt, &self.arguments(words), &self.env, shell)?
+                super::printf::print(fmt, &self.arguments(words)?, &self.env, shell)?
             }
             Step::Jump(again, n) => {
                 self.jump = Some((*again, *n));
@@ -368,14 +464,16 @@ where
                 let key = OsStr::new(name);
                 let previous = self.value(name).map(OsStr::to_owned);
                 let export = self.env.contains_key(key) || self.exported.contains(key);
-                let value = word.as_ref().map(|w| self.expand(w));
+                let value = word.as_ref().map(|w| self.expand(w)).transpose()?;
                 if local {
                     let Some(frame) = self.frames.last_mut() else {
                         return Ok(1);
                     };
                     if !frame.contains_key(name) {
                         frame.insert(name.clone(), (previous, export));
-                        self.unset(name);
+                        // A valueless local hides the shell variable, but the
+                        // exported outer value remains visible to commands.
+                        self.variables.remove(key);
                         if export {
                             self.exported.insert(key.into());
                         }
@@ -398,7 +496,7 @@ where
             Step::Environment(bindings, body) => {
                 let old = self.env.clone();
                 for (name, value) in bindings {
-                    self.env.insert(name.into(), self.expand(value));
+                    self.env.insert(name.into(), self.expand(value)?);
                 }
                 let result = self.sequence(body);
                 self.env = old;
@@ -408,6 +506,7 @@ where
                 let ifs = ifs
                     .as_ref()
                     .map(|w| self.expand(w))
+                    .transpose()?
                     .or_else(|| self.value("IFS").map(OsStr::to_owned))
                     .unwrap_or_else(|| " \t\n".into());
                 let (code, values) = super::input::read(*raw, *nul, ifs.as_bytes(), names.len());
@@ -421,7 +520,10 @@ where
                 code
             }
             Step::Redirect(checked, redirects, body) => {
-                let redirects = self.redirects(redirects);
+                let Some(redirects) = self.redirects(redirects)? else {
+                    self.stopped = *checked;
+                    return Ok(1);
+                };
                 let tmp = self.value("TMPDIR").unwrap_or(OsStr::new("/tmp"));
                 match super::redirect::save(&redirects, tmp) {
                     Ok(saved) => {
@@ -490,7 +592,7 @@ where
             }
             Step::Not(body) => {
                 let result = self.sequence(body)?;
-                if self.stopped {
+                if self.stopped && self.jump.is_none() {
                     result
                 } else {
                     i32::from(result == 0)
@@ -505,7 +607,7 @@ where
                 }
             }
             Step::Set(name, value, last) => {
-                self.set(name, self.expand(value));
+                self.set(name, self.expand(value)?);
                 if *last {
                     self.status
                 } else {
@@ -516,9 +618,9 @@ where
                 self.env.remove(OsStr::new(name));
                 0
             }
-            Step::File(op, path) => i32::from(!(self.test)(*op, &self.expand(path))),
+            Step::File(op, path) => i32::from(!(self.test)(*op, &self.expand(path)?)),
             Step::Compare(op, a, b, double) => {
-                let (mut a, mut b) = (self.expand(a), self.expand(b));
+                let (mut a, mut b) = (self.expand(a)?, self.expand(b)?);
                 if *double && !matches!(op, Comparison::Same | Comparison::Different) {
                     let Some(left) = self.test_number(&a) else {
                         return Ok(1);
@@ -536,7 +638,7 @@ where
                 let mut words = Vec::new();
                 for item in items {
                     match item {
-                        Item::Word(w) => words.extend(self.arguments(std::slice::from_ref(w))),
+                        Item::Word(w) => words.extend(self.arguments(std::slice::from_ref(w))?),
                         Item::Glob {
                             pattern,
                             dot,
@@ -577,16 +679,20 @@ where
             }
             Step::Sub(body) => child(false, || self.child_body(body))?.0,
             Step::Capture(name, body) => {
-                let (status, mut bytes) = child(true, || self.child_body(body))?;
-                self.last_capture = Some(status);
-                bytes.retain(|b| *b != 0);
-                while bytes.last() == Some(&b'\n') {
-                    bytes.pop();
-                }
-                self.set(name, OsString::from_vec(bytes));
-                status
+                let (status, bytes) = child(true, || self.child_body(body))?;
+                self.captured(name, status, bytes)
             }
         })
+    }
+
+    fn captured(&mut self, name: &str, status: i32, mut bytes: Vec<u8>) -> i32 {
+        self.last_capture = Some(status);
+        bytes.retain(|b| *b != 0);
+        while bytes.last() == Some(&b'\n') {
+            bytes.pop();
+        }
+        self.set(name, OsString::from_vec(bytes));
+        status
     }
 
     fn child_body(&mut self, body: &[Step]) -> Result<i32, Failure> {
@@ -597,7 +703,7 @@ where
         }
         if let [Step::Environment(bindings, body)] = body {
             for (name, value) in bindings {
-                self.env.insert(name.into(), self.expand(value));
+                self.env.insert(name.into(), self.expand(value)?);
             }
             return self.child_body(body);
         }
