@@ -5,19 +5,6 @@ let
   enabled = config.boot.epitaph.compiled.enable;
   compile = source:
     let
-      modules = [
-        "snippets"
-        "job_script"
-        "service_options"
-        "service_words"
-        "service_tests"
-        "service_flow"
-        "service_redirects"
-        "service_arrays"
-        "service_traps"
-        "service_program"
-        "unit_scripts"
-      ];
       closure = pkgs.closureInfo { rootPaths = [ source ]; };
     in
     pkgs.runCommandLocal "compiled-system-units" {
@@ -28,7 +15,7 @@ let
       chmod -R u+w "$out"
       ${lib.concatMapStrings (name: ''
         cp ${./. + "/${name}.py"} ${name}.py
-      '') modules}
+      '') (import ./script-modules.nix)}
       python3 unit_scripts.py "$out" ${pkgs.runtimeShell} \
         ${closure}/store-paths ${pkgs.coreutils}/bin/true "$report"
     '';

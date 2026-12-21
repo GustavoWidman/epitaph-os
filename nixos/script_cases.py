@@ -341,6 +341,9 @@ class Grammar:
         ])
 
     def script(self):
+        return self.activation() if self.rng.randrange(3) == 0 else self.service()
+
+    def service(self):
         pick = self.rng.choice
         if self.rng.randrange(4):
             group = pick([self.expansion, self.expansion, self.tests, self.arithmetic,
@@ -407,6 +410,13 @@ class Grammar:
         while "#" in body:
             body = body.replace("#", self.failures() + "\n", 1)
         return start + setup + body + '\necho "$?$x$s$l$failed"'
+
+    def activation(self):
+        """Bodies for the wrapper which NixOS puts around its snippets."""
+        bodies = []
+        for _ in range(self.rng.randint(1, 3)):
+            bodies.append(self.failures() if self.rng.randrange(5) else self.service())
+        return "#activation\n" + "\n#snippet\n".join(bodies)
 
     def names(self):
         pick = self.rng.choice
