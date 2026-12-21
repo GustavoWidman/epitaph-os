@@ -1123,7 +1123,7 @@ dependencies = [
 
 [[package]]
 name = "kernel"
-version = "0.223.3"
+version = "0.224.0"
 dependencies = [
  "abi",
  "ata",
