@@ -390,7 +390,7 @@ esac
 
         for body in ["tool <<EOF", "exec >out", "tool >$unknown",
                      "tool <<EOF\n$unknown\nEOF", "tool <<<$(bad)",
-                     "tool >&-", "tool <&3", "tool >/dev/tcp/example/1", "printf hi >out"]:
+                     "tool >&-", "tool <&3", "tool >/dev/tcp/example/1"]:
             with self.subTest(body=body), self.assertRaises(Keep):
                 convert(PLAIN + body + "\n", SHELL, closure, settings, "ExecStartPre", "", runtime=True)
 
@@ -548,6 +548,7 @@ esac
             'for i in a* dir/* missing* ? [aZ]; do echo "$i"; done',
             'shopt -s nullglob; for i in [9] a*; do echo "$i"; done',
             'echo data >é; for i in ?; do echo "$i"; done',
+            'echo once >>log; x=éé; printf "%q %s %s" "$x" "${#x}" "${x#?}"',
             r'echo -e "\u03a9\U0001f600"; x=$(tool copy <<<"-e"); echo "$x" "\u03a9"',
         ], "en_US.UTF-8")
 
@@ -619,17 +620,71 @@ esac
             'if read -r x </dev/null; then false; else echo eof; fi',
         ])
 
-    def test_unsupported_runtime(self):
-        for body in [
-            'x=$(tool); echo $x', 'f() { f; }; f',
-            'f() { true; }; f() { true; }',
+    def test_special_parameters(self):
+        for body in ('echo "$0" "$$"; ( echo "$$" )', 'unset x; echo "${x:?required}"'):
+            script = PLAIN + body + "\n"
+            program = convert(script, SHELL, Closure([]), {}, "ExecStart", "", runtime=True)
+            path = self.store / "special.json"
+            path.write_text(encode("", 1, program))
+
+            def execute(argv):
+                process = subprocess.Popen(argv, env={}, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                out, err = process.communicate()
+                return process.returncode, out.replace(str(process.pid).encode(), b"<pid>"), b"required" in err
+
+            self.assertEqual(execute([runner(), path]), execute([shutil.which("bash"), "-c", script, "bash"]))
+
+    def test_expansion(self):
+        self.differential([
+            'printf hi >out',
+            'set -e; echo before >out; >out; echo after',
+            '>missing/file || echo recovered',
+            'x=$(tool); echo $x',
+            'x=$(tool); [[ $x == a* ]]',
+            'x=$(tool); if [ -e "$x" ]; then y=a; else y=b; fi; tool $y',
             *[f'x=$(echo 7); [[ $x {op} 7 ]]' for op in ("-eq", "-ne", "-ge", "-gt", "-lt", "-le")],
             '[[ abc -eq 0 ]]', '[[ 0x10 -eq 16 ]]', '[[ -010 -eq -8 ]]',
+            'x=$(echo "  a b  "); tool pre${x}post ""$x $x""',
+            'IFS=:; x=$(echo ":a::c:"); tool $x "$x"; for i in $x; do tool "$i"; done',
+            'IFS=" :"; x=$(echo "  : a :  :b:  "); tool $x; tool "a"$x"b"',
+            'IFS=; x=$(echo " a b "); tool $x',
+            'x=$(echo "a b"); declare -a a=($x "$x" *); tool "${a[@]}" "${#a[*]}"',
+            'echo hello >dir/x; tool */x; x=$(echo dir); tool "$x"/*',
+            'echo data >"star*"; tool "star*"*; echo a* [ab]*',
+            'shopt -s nullglob dotglob; tool missing* *',
+            'unset x; echo "${x:-missing}" "${x-default}" "${x:+set}" "${x+set}"',
+            'x=; echo "${x:-missing}" "${x-default}" "${x:+set}" "${x+set}"',
+            'x=; echo "${x:=value}" "$x"; tool env; echo "${x:?error}"',
+            'x=abc; echo "${x:-$(tool fail)}" "${x:+$(echo yes)}"',
+            'unset x; y=${x:-$(tool fail)}; echo unreachable',
+            'false || y=${x:-$(tool fail)}; echo "$y"',
+            'x=abcabc; echo "${#x}" "${x#a*c}" "${x##a*c}" "${x%b*c}" "${x%%b*c}"',
+            'x=abcabc; echo "${x/a/Z}" "${x//a/Z}" "${x//b/}"',
+            'false || echo "$?"; true; echo "$?"',
+            'f() { IFS=:; tool "$*" $*; }; f a b "c d"',
+            'echo $((2+3*4)) $((16#ff+010)) $((2**3**2))',
+            'x=$(echo 5); ((x += 3)); echo "$x" "$((x++))" "$x"',
+            'x=2; ((x *= 4)); [[ x -eq 8 ]]; echo "$x"',
+            'x=3; ((0 && (x=1))) || echo "$x"; ((1 || (x=2))); echo "$x"',
+            'n=0; while ((n < 3)); do echo "$n"; ((++n)); done',
+            'x=test; case "$x" in no|test*) echo hit;; *) false;; esac',
+            'x=hello; if [[ $x == h*o ]]; then echo yes; fi; [[ $x != z* ]]',
+            'x=hi; case "$x" in "h*") false;; h?) echo yes;; esac',
+            'p=$(echo "h*"); case hi in "$p"*) false;; *) echo ok;; esac',
+            'p=$(echo "h*"); [[ h*yes == "$p"* ]] && echo yes',
+            'tool foo{a,b}{1..3} {c..a} {01..05..2}',
+            r'''printf '%s %d %q %%\n' abc 0x10 'two words' def 010 '' ''',
+            r'''printf '[%s]\t%d\n' a 2 b 3 c''',
+        ])
+
+    def test_unsupported_runtime(self):
+        for body in [
+            'f() { f; }; f',
+            'f() { true; }; f() { true; }',
+            '((a[1]++))', 'printf "%f" 2', 'echo ~',
             'cd ""', 'cd .', 'cd dir/..', 'cd ./dir',
             *[f'for i in {pattern}; do echo "$i"; done'
               for pattern in ("[[:upper:]]", "[[.a.]]", "[[=a=]]")],
-            'x=$(tool); [[ $x == a* ]]',
-            'x=$(tool); if [ -e "$x" ]; then y=a; else y=b; fi; tool $y',
             'f() { echo hi; }; ' + ' '.join(f'g{i}() {{ g{i-1}; g{i-1}; }};'
                                            for i in range(1, 16)) + ' g0() { f; }; g15',
         ]:
@@ -655,7 +710,23 @@ esac
                                    'until true; do false; done', 'for k in a; do continue; done',
                                    'export y=value; unset y', 'declare -x y=test',
                                    'while IFS=: read -r k v; do echo "$v"; done <<<"key:value"',
-                                   'g >out2', 'echo input | { read -r v; echo "$v"; }'])
+                                   'g >out2', 'echo input | { read -r v; echo "$v"; }',
+                                   'echo "${x:-word}" "${x:+set}" "${#x}"',
+                                   'echo "${x#v*}" "${x%%d}" "${x//a/c}"',
+                                   'tool a* {a,b} "$x"', 'printf "%s:%d" "$x" 010',
+                                   'tool $x', 'case "$x" in a*) echo match;; *) true;; esac',
+                                   '[[ $x == v* ]]', '((n=2#11))', 'echo "$((7 * 3 + 2))"',
+                                   'echo "$?"', 'echo value | read -r -d "" y',
+                                   'if [[ $$ -gt 0 ]]; then echo pid; fi',
+                                   'echo "${x-none}" "${x+set}" "${x:=default}" "${x:?error}"',
+                                   'echo "${x##f*}" "${x%t}" "${x/i/I}"',
+                                   'for k in a b; do for j in 1; do continue 2; done; done',
+                                   'until false; do for k in 1; do break 2; done; done',
+                                   'h a "b c"', 'export x; tool env', '! false | true',
+                                   '((n=0)) || ((n += 0x10)); [[ n -gt 010 ]]',
+                                   '((1 || (n=5))); printf "%q %% " "$x"',
+                                   'd=dir; echo ok >dir/x; tool */x "$d"/*',
+                                   'v=$(echo "a::b"); (IFS=:; for j in $v; do echo "$j"; done)'])
             a, b = command(depth - 1), command(depth - 1)
             return rng.choice([f'if {a}; then {b}; else echo other; fi',
                                f'for i{depth} in [aZ]*; do {a}; {b}; done',
@@ -667,6 +738,8 @@ esac
             for _ in range(int(os.environ.get("SCRIPT_CASES", "300"))):
                 yield (f'# seed {seed}\nf() {{ echo "$1" >>out; {rng.choice(["true", "false"])}; }}; '
                        'g() { local z=inner; echo "$z"; return 0; }; '
+                       'h() { local IFS=:; echo "$*" $*; return; }; '
+                       f'set {rng.choice(["-", "+"])}o pipefail; '
                        f'x=first; {command(rng.randint(1, 3))}; echo "$x"')
         self.differential(scripts())
 

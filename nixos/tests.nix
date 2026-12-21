@@ -243,6 +243,28 @@ in
     '';
   };
 
+  systemd.services.program-expansion = {
+    serviceConfig.Type = "oneshot";
+    script = ''
+      words=$(echo "left right")
+      declare -a a=($words)
+      case "$words" in
+        left*) printf '%s\n' "''${a[@]}" > /run/program-expanded ;;
+      esac
+    '';
+  };
+
+  systemd.services.program-arithmetic = {
+    serviceConfig.Type = "oneshot";
+    script = ''
+      n=$(echo 010)
+      ((n += 16#10))
+      if [[ n -eq 24 ]]; then
+        printf '%s\n' "$((n * 2))" > /run/program-number
+      fi
+    '';
+  };
+
   systemd.services.program-pipeline = {
     serviceConfig.Type = "oneshot";
     script = ''

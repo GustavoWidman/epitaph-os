@@ -43,8 +43,8 @@ impl Program {
         // and argv), diagnostics and _exit, including error paths.
         use Sysno::*;
         all(&[
-            fcntl, close, getcwd, brk, mmap, mremap, munmap, madvise, mprotect, write, writev,
-            exit_group, exit,
+            getpid, fcntl, close, getcwd, brk, mmap, mremap, munmap, madvise, mprotect, write,
+            writev, exit_group, exit,
         ]) && (!standalone
             || (all(&[
                 execveat,
@@ -108,9 +108,31 @@ fn steps(list: &[Step], arch: Personality, all: &impl Fn(&[Sysno]) -> bool) -> b
         })
     };
     list.iter().all(|step| match step {
+        Step::Fields(_, _, _, flags) => {
+            flags & 4 != 0
+                || (all(&[
+                    open_file,
+                    getdents64,
+                    if x86 { stat } else { newfstatat },
+                    execve,
+                ]) && capture())
+        }
+        Step::Match(..) => capture() && all(&[execve]),
+        Step::Parameter(p) => {
+            nested(&p.prepare)
+                && (!matches!(
+                    p.op.as_str(),
+                    "#" | "##" | "%" | "%%" | "/" | "//" | "length"
+                ) || (capture() && all(&[execve])))
+        }
+        Step::Special(_, kind, _) => kind != "$" || all(&[getpid]),
+        Step::Print(fmt, ..) => {
+            !(fmt.contains("%q") || fmt.contains("%d")) || (capture() && all(&[execve]))
+        }
+        Step::Arithmetic(..) | Step::Values(..) | Step::LiteralPattern(..) => true,
         Step::While(_, cond, body) => nested(cond) && nested(body),
         Step::Redirect(_, redirects, body) => redirects_allowed(redirects) && nested(body),
-        Step::Function(body) | Step::Environment(_, body) => nested(body),
+        Step::Function(body) | Step::Environment(_, body) | Step::Assign(body) => nested(body),
         Step::Pipeline(_, members) => {
             in_child() && all(&[pipe2, duplicate]) && members.iter().all(|m| nested(m))
         }
@@ -225,6 +247,17 @@ mod tests {
             let redirected = r#"[["redirect",true,[[">",1,"out"]],[["status",0]]]]"#;
             assert!(!permits(redirected, open));
             assert!(permits(redirected, "pipe2"));
+            let glob = r#"[["fields","@1",[["split",[["v"]]]],"/nix/store/bash",0]]"#;
+            for call in [open, stat, "getdents64", "execve", "pipe2"] {
+                assert!(!permits(glob, call));
+            }
+            for step in [
+                r#"[["printf","%q",["v"],"/nix/store/bash"]]"#,
+                r#"[["match","x","?","/nix/store/bash"]]"#,
+                r#"[["assign",[["param","@1","x","-",[["@2"]],"",[["capture","@2",[]]],"/nix/store/bash"]]]]"#,
+            ] {
+                assert!(!permits(step, "pipe2"));
+            }
             assert!(!permits(file, open));
             assert!(!permits(file, dup));
             assert!(permits(replace, open));
