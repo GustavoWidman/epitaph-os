@@ -392,7 +392,7 @@ fn set_capabilities(held: u64, inheritable: u64) -> io::Result<()> {
     check(result as i32).map(drop)
 }
 
-const PERSONALITY: Personality = match cfg!(target_arch = "x86_64") {
+pub(super) const PERSONALITY: Personality = match cfg!(target_arch = "x86_64") {
     true => Personality::LinuxX86_64,
     false => Personality::LinuxAarch64,
 };

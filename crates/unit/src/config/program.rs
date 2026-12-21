@@ -2,6 +2,8 @@
 //! bindings, steps]. Matching the entire fragment also checks the values
 //! used to expand variables and resolve bare command names at build time.
 
+mod filter;
+
 use crate::json::{self, Value};
 use crate::value::Exit;
 use crate::words::{self, Environment};
