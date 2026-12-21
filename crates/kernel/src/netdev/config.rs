@@ -746,7 +746,8 @@ enum Effect {
     /// An Ethernet interface came up: ask for routers.
     SolicitRouters(Arc<Interface>),
     Probe(u32, Ipv6Addr, Option<Nonce>),
-    /// An interface went down: forget its neighbors.
+    /// An interface went down, or resolves its neighbors in another way:
+    /// forget them.
     ForgetNeighbors(u32),
     /// An interface came up or went down, or has another address or MTU:
     /// those joined with it follow.
@@ -1041,6 +1042,9 @@ impl Draft {
         link.flags = after;
         let link = link.clone();
         self.change_link(index);
+        if (before ^ after) & flags::NOARP != 0 {
+            self.effects.push(Effect::ForgetNeighbors(index));
+        }
         let up = after & flags::UP != 0;
         if (before & flags::UP != 0) != up {
             match up {
