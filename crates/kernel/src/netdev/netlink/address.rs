@@ -241,6 +241,12 @@ pub(super) fn add(net: &Net, request: &Message, origin: Origin) -> Result<()> {
     if v6 {
         flags |= asked
             & (address_flags::NODAD | address_flags::MANAGETEMPADDR | address_flags::HOMEADDRESS);
+        if config.optimistic(link) && asked & address_flags::OPTIMISTIC != 0 {
+            if flags & address_flags::NODAD != 0 {
+                return Err(Errno::EINVAL.into());
+            }
+            flags |= address_flags::OPTIMISTIC;
+        }
         if flags & address_flags::MANAGETEMPADDR != 0 && body.prefix_len != 64 {
             return refuse(Errno::EINVAL, "mngtmpaddr requires a prefix length of 64");
         }

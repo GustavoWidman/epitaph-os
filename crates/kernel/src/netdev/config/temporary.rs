@@ -61,11 +61,17 @@ impl Draft {
             found = true;
         }
         if !found {
-            self.create_temporary(public.ifindex, addr, now);
+            self.create_temporary(public.ifindex, addr, now, 0);
         }
     }
 
-    pub(super) fn create_temporary(&mut self, index: u32, addr: Ipv6Addr, now: net::Instant) {
+    pub(super) fn create_temporary(
+        &mut self,
+        index: u32,
+        addr: Ipv6Addr,
+        now: net::Instant,
+        attempt: i32,
+    ) {
         let Some(&public) = self.config.address(index, addr.into()) else {
             return;
         };
@@ -92,7 +98,7 @@ impl Draft {
             return;
         }
         let link = link.clone();
-        for _ in 0..link.conf6.get(V6::RegenMaxRetry) {
+        for attempt in attempt..link.conf6.get(V6::RegenMaxRetry) {
             let mut iid = [0; 8];
             crate::random::fill(&mut iid);
             let Some(candidate) = slaac::temporary(addr, iid) else {
@@ -102,7 +108,8 @@ impl Draft {
                 continue;
             }
             let child = Address {
-                flags: TEMPORARY,
+                flags: TEMPORARY | (public.flags & address_flags::OPTIMISTIC),
+                attempt,
                 valid_until: Some(life.valid),
                 preferred_until: Some(life.preferred),
                 temporary: Some(Temporary {
@@ -128,6 +135,9 @@ impl Draft {
             .addresses
             .iter_mut()
             .filter_map(|a| {
+                if a.dad.is_some() {
+                    return None;
+                }
                 let temp = a.temporary.as_mut()?;
                 temp.regenerate.filter(|at| *at <= now)?;
                 temp.regenerate = None;
@@ -136,7 +146,7 @@ impl Draft {
             .collect();
         for (index, public) in due {
             self.dirty = true;
-            self.create_temporary(index, public, now);
+            self.create_temporary(index, public, now, 0);
         }
     }
 }
