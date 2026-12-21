@@ -512,9 +512,16 @@ class Compiler(Evaluator):
                 raise Keep("unsupported double bracket test")
         else:
             original = words = self.test_words(cmd)
-            if len(words) > 1 and (words[0] == "-o" or any(
-                    w in ("-v", "-R", "-O", "-G", "-N", "-t") for w in words)):
-                raise Keep("unsupported test operator")
+            if len(words) > 1:
+                for i, w in enumerate(words):
+                    if w in ("-v", "-R", "-O", "-G", "-N", "-t"):
+                        raise Keep("unsupported test operator")
+                    if w == "-o" and i + 1 < len(words):
+                        # -o can also introduce a shell option query after
+                        # negation, grouping or an expanded argument list.
+                        arg = words[i + 1]
+                        if (i == 0 or not isinstance(arg, str) or re.fullmatch(r"[a-z][a-z-]+", arg)):
+                            raise Keep("shell option test")
             if (any(is_list(w) for w in words) or len(words) not in (1, 2, 3)
                     or any(isinstance(w, str) and w in ("(", ")", "-a", "-o") for w in words)):
                 return ["test-argv", words]

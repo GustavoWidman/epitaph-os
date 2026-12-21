@@ -21,6 +21,9 @@ fn unary(op: &OsStr, v: &OsStr, file: FileTest<'_>) -> Result<bool> {
     use Test::*;
     let meta = || std::fs::metadata(v);
     let test = match op.as_encoded_bytes() {
+        // The compiler leaves option queries with a possible option
+        // name to Bash. An unknown option is false, but consumes a word.
+        b"-o" => return Ok(false),
         b"-n" => return Ok(!v.is_empty()),
         b"-z" => return Ok(v.is_empty()),
         b"-e" | b"-a" => Exists,
@@ -97,22 +100,23 @@ fn expression(args: &[OsString], file: FileTest<'_>, depth: usize) -> Result<boo
             if let Some(value) = binary(a, op, b) {
                 return value;
             }
-            if a == "!" {
-                return Ok(!sub(&args[1..])?);
-            }
-            if a == "(" && b == ")" {
-                return Ok(!op.is_empty());
-            }
-            if op != "-a" && op != "-o" {
-                return Err("binary operator expected");
-            }
+            // With three arguments a connective in the middle wins over
+            // "!" and "(", and joins two plain words.
+            let (left, right) = (!a.is_empty(), !b.is_empty());
+            return match op.as_encoded_bytes() {
+                b"-a" => Ok(left && right),
+                b"-o" => Ok(left || right),
+                _ if a == "!" => Ok(!sub(&args[1..])?),
+                _ if a == "(" && b == ")" => Ok(!op.is_empty()),
+                _ => Err("binary operator expected"),
+            };
         }
         [a, ..] if args.len() == 4 && a == "!" => return Ok(!sub(&args[1..])?),
         [a, _, _, b] if a == "(" && b == ")" => return sub(&args[1..3]),
         _ => {}
     }
     let mut rest = args;
-    let result = group(&mut rest, file, depth)?;
+    let result = group(&mut rest, file, depth, !args[0].is_empty())?;
     if !rest.is_empty() {
         return Err("too many arguments");
     }
@@ -121,9 +125,14 @@ fn expression(args: &[OsString], file: FileTest<'_>, depth: usize) -> Result<boo
 
 // Consume operands before looking for connectives. For example, the second
 // -a in "test -f a -a -a b" is an existence test, and "=" can compare "-o".
-fn group(args: &mut &[OsString], file: FileTest<'_>, depth: usize) -> Result<bool> {
+fn group(
+    args: &mut &[OsString],
+    file: FileTest<'_>,
+    depth: usize,
+    first_word: bool,
+) -> Result<bool> {
     let mut any = false;
-    let mut all = primary(args, file, depth)?;
+    let mut all = primary(args, file, depth, first_word)?;
     while let Some((op, rest)) = args.split_first() {
         match op.as_encoded_bytes() {
             b"-a" => *args = rest,
@@ -136,12 +145,17 @@ fn group(args: &mut &[OsString], file: FileTest<'_>, depth: usize) -> Result<boo
         }
         // An invalid operand on either side is an error even if the
         // preceding operands already determine the boolean result.
-        all &= primary(args, file, depth)?;
+        all &= primary(args, file, depth, first_word)?;
     }
     Ok(any | all)
 }
 
-fn primary(args: &mut &[OsString], file: FileTest<'_>, depth: usize) -> Result<bool> {
+fn primary(
+    args: &mut &[OsString],
+    file: FileTest<'_>,
+    depth: usize,
+    first_word: bool,
+) -> Result<bool> {
     if depth > 128 {
         return Err("too many arguments");
     }
@@ -150,10 +164,35 @@ fn primary(args: &mut &[OsString], file: FileTest<'_>, depth: usize) -> Result<b
     };
     *args = rest;
     if first == "!" {
-        return Ok(!primary(args, file, depth + 1)?);
+        return Ok(!primary(args, file, depth + 1, first_word)?);
     }
     if first == "(" {
-        let value = group(args, file, depth + 1)?;
+        // Bash 5.3 treats up to four enclosed words as a fresh test.
+        // The first word is an operand even when it looks like a paren.
+        let mut nested = 0;
+        for (i, word) in rest.iter().enumerate().skip(1).take(4) {
+            if word == "(" {
+                nested += 1;
+            } else if word == ")" {
+                if nested == 0 {
+                    // Ordinary four-word expressions use the surrounding
+                    // token stream. A unary operator can consume the ")".
+                    if i == 4 && rest[0] != "!" && !(rest[0] == "(" && rest[3] == ")") {
+                        break;
+                    }
+                    *args = &rest[i + 1..];
+                    // For a single enclosed word Bash tests the first
+                    // argument of the whole command.
+                    return if i == 1 {
+                        Ok(first_word)
+                    } else {
+                        expression(&rest[..i], file, depth + 1)
+                    };
+                }
+                nested -= 1;
+            }
+        }
+        let value = group(args, file, depth + 1, first_word)?;
         let Some((end, rest)) = args.split_first() else {
             return Err("missing )");
         };
