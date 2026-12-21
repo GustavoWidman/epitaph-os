@@ -1,0 +1,343 @@
+"""Partially evaluate a makeJobScript wrapper to a sequence of program runs."""
+
+from dataclasses import dataclass
+import json
+import re
+
+from snippets import literal, parse_bash
+
+
+class Keep(Exception):
+    """The original script is needed."""
+
+
+@dataclass
+class Run:
+    argv: list[str]
+    line: int
+    replace: bool = False
+    ignore_failure: bool = False
+
+
+# Bash may synthesize these, give them special assignment semantics, or
+# change them between commands, even if the unit supplied an initial value.
+SPECIAL = set("""
+    _ BASHPID BASH BASHOPTS DIRSTACK EPOCHREALTIME EPOCHSECONDS EUID FUNCNAME
+    GROUPS HISTCMD HOSTNAME HOSTTYPE IFS LINENO MACHTYPE OLDPWD OPTARG OPTIND
+    OSTYPE PIPESTATUS PPID PWD RANDOM SECONDS SHELLOPTS SHLVL SRANDOM UID
+    ENV GLOBIGNORE HISTFILE POSIXLY_CORRECT PS4 MONOSECONDS
+""".split())
+
+
+def simple(stmt):
+    if stmt.get("Redirs"):
+        raise Keep("redirection")
+    if stmt.get("Background") or stmt.get("Coprocess"):
+        raise Keep("pipeline or control operator")
+    if stmt.get("Negated"):
+        raise Keep("negation")
+    return stmt.get("Cmd", {})
+
+
+def literals(stmt):
+    cmd = simple(stmt)
+    if cmd.get("Type") == "CallExpr" and not cmd.get("Assigns"):
+        return [literal(arg) for arg in cmd.get("Args", [])]
+    return []
+
+
+def header(stmts):
+    """Consume the generated prologue, including the strict PATH re-export."""
+    if stmts and literals(stmts[0]) == ["set", "-e"]:
+        return 1, {"errexit"}
+    options = ("errexit", "nounset", "pipefail")
+    if len(stmts) >= 4 and all(literals(stmts[i]) == ["set", "-o", name]
+                               for i, name in enumerate(options)):
+        export = simple(stmts[3])
+        args = export.get("Args", [])
+        if (export.get("Type") == "DeclClause" and export["Variant"]["Value"] == "export"
+                and len(args) == 1 and args[0].get("Name", {}).get("Value") == "PATH"
+                and not any(k in args[0] for k in ("Index", "Append", "Array"))):
+            parts = args[0].get("Value", {}).get("Parts", [])
+            if len(parts) == 1 and parts[0]["Type"] == "DblQuoted" and not parts[0].get("Dollar"):
+                parts = parts[0].get("Parts", [])
+                if len(parts) == 1 and parameter(parts[0]) == "PATH":
+                    return 4, set(options)
+    raise Keep("unrecognized makeJobScript header")
+
+
+def parameter(part, *allowed):
+    if part["Type"] == "ParamExp" and part.keys() <= {
+            "Type", "Pos", "End", "Dollar", "Rbrace", "Short", "Param", *allowed}:
+        return part["Param"]["Value"]
+
+
+def parse(text, shell):
+    if not text.startswith(f"#!{shell}\n"):
+        raise Keep("unrecognized makeJobScript header")
+    if "\0" in text or "\r" in text:
+        raise Keep("control character")
+    if text.endswith("\\\n"):
+        raise Keep(f"backslash at line {text.count(chr(10))}")
+    try:
+        result = parse_bash(text)
+    except OSError:
+        raise Keep("shfmt unavailable")
+    if result.returncode:
+        error = result.stderr
+        line = error.partition(":")[0]
+        reason = "Bash syntax outside the parser"
+        if "closing quote" in error:
+            reason = ("expansion or escape in double quotes" if 'quote `"`' in error
+                      else "unterminated quote")
+        raise Keep(f"{reason} at line {line}" if line.isdigit() else reason)
+    stmts = json.loads(result.stdout).get("Stmts", [])
+    start, options = header(stmts)
+    # The generated prologue ends with a blank line. Also accept a
+    # semicolon or intervening comments as an explicit boundary.
+    last = stmts[start - 1]
+    if (len(stmts) > start and "Semicolon" not in last
+            and stmts[start]["Pos"]["Line"] <= last["End"]["Line"] + 1):
+        raise Keep("unrecognized makeJobScript header")
+    return stmts[start:], options
+
+
+class Evaluator:
+    def __init__(self, environment, coreutils, options):
+        self.environment = environment
+        self.coreutils = coreutils
+        self.options = options
+        self.variables = {}
+        self.empty_arrays = set()
+        self.program = []
+
+    def expand(self, part, quoted):
+        if part["Type"] == "CmdSubst":
+            return self.substitution(part)
+        if (part.get("Length") and literal(part.get("Index", {})) == "@"
+                and parameter(part, "Index", "Length") in self.empty_arrays):
+            return "0"
+        name = parameter(part)
+        if name and re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", name):
+            if name in self.variables:
+                return self.variables[name]
+            if name not in SPECIAL and not name.startswith("BASH_") and name not in self.empty_arrays:
+                value = self.environment(name)
+                if value is not None:
+                    return value
+        if part["Type"] != "ParamExp":
+            raise Keep("unsupported expansion " + part["Type"])
+        raise Keep("expansion or escape in double quotes" if quoted else "parameter expansion")
+
+    def substitution(self, part):
+        stmts = part.get("Stmts", [])
+        if len(stmts) != 1 or part.get("Backquotes") or part.get("TempFile") or part.get("ReplyVar"):
+            raise Keep("command substitution")
+        cmd = simple(stmts[0])
+        args = cmd.get("Args", [])
+        if cmd.get("Type") != "CallExpr" or cmd.get("Assigns") or len(args) != 2:
+            raise Keep("command substitution")
+        name = literal(args[0])
+        tool = name.rsplit("/", 1)[-1]
+        if tool not in ("dirname", "basename"):
+            raise Keep("command substitution")
+        parts = args[1]["Parts"]
+        if len(parts) != 1 or parts[0].get("Dollar"):
+            raise Keep("command substitution")
+        arg = parts[0]
+        if arg["Type"] == "SglQuoted":
+            path = arg.get("Value", "")
+        elif arg["Type"] == "DblQuoted" and len(arg.get("Parts", [])) == 1 and literal(arg):
+            path = literal(arg)
+            if "\\" in path:
+                raise Keep("command substitution")
+        elif re.fullmatch(r"[a-zA-Z0-9_./+-]+", literal(args[1])):
+            path = literal(args[1])
+        else:
+            raise Keep("command substitution")
+        if path.startswith("-") or not self.coreutils(name):
+            raise Keep("command substitution")
+        # GNU coreutils on Linux treats // like /. Keep interior slashes,
+        # and strip trailing newlines as Bash does on substitution.
+        base = path.rstrip("/")
+        if tool == "basename":
+            result = base.rpartition("/")[2] if base else "/" if path else ""
+        else:
+            result = base.rpartition("/")[0].rstrip("/") or ("/" if path.startswith("/") else ".")
+        return result.rstrip("\n")
+
+    def word(self, word, assignment=False):
+        # Only unquoted expansion bytes split fields. A quoted empty
+        # string creates a field, while an unquoted empty value does not.
+        fields = []
+        current = None
+        parts = word.get("Parts", [])
+        if (len(parts) > 1 and parts[0]["Type"] == "DblQuoted" and literal(parts[0])
+                and parts[1]["Type"] == "Lit"):
+            raise Keep("joined words")
+        for part in parts:
+            kind = part["Type"]
+            value = part.get("Value", "")
+            if part.get("Dollar") and kind in ("SglQuoted", "DblQuoted"):
+                raise Keep("special quoting")
+            if kind == "Lit":
+                if "\\" in value:
+                    raise Keep("backslash")
+                if "~" in value:
+                    raise Keep("tilde expansion")
+                if re.search(r"[{}]", value):
+                    raise Keep("brace expansion")
+            elif kind == "DblQuoted":
+                pieces = []
+                for inner in part.get("Parts", []):
+                    if inner["Type"] == "Lit":
+                        piece = inner.get("Value", "")
+                        if "\\" in piece or "!" in piece:
+                            raise Keep("expansion or escape in double quotes")
+                    else:
+                        piece = self.expand(inner, True)
+                    pieces.append(piece)
+                value = "".join(pieces)
+            elif kind != "SglQuoted":
+                value = self.expand(part, False)
+            if not assignment and kind not in ("SglQuoted", "DblQuoted"):
+                if "noglob" not in self.options and re.search(r"[*?\[]", value):
+                    raise Keep("glob")
+                if kind != "Lit":
+                    for piece in re.findall(r"[ \t\n]+|[^ \t\n]+", value):
+                        if piece[0] in " \t\n":
+                            if current is not None:
+                                fields.append(current)
+                                current = None
+                        else:
+                            current = (current or "") + piece
+                    continue
+            current = (current or "") + value
+        if current is not None:
+            fields.append(current)
+        return fields
+
+    def assign(self, arg):
+        name = arg["Name"]["Value"]
+        if arg.get("Append") or "Index" in arg or name in self.empty_arrays:
+            raise Keep("complex assignment")
+        if (name in SPECIAL or name.startswith(("BASH_", "LC_")) or name in
+                {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM", "TZ"}
+                or self.environment(name) is not None):
+            raise Keep(f"assignment to environment or shell variable {name}")
+        if "Array" in arg:
+            if arg["Array"].get("Elems") or name in self.variables:
+                raise Keep("array assignment")
+            self.empty_arrays.add(name)
+            return
+        value = "".join(self.word(arg.get("Value", {}), assignment=True))
+        if len(value.encode()) >= 128 * 1024:
+            raise Keep("oversized assignment")
+        self.variables[name] = value
+
+    def arguments(self, cmd):
+        return [field for arg in cmd.get("Args", []) for field in self.word(arg)]
+
+    def test_words(self, cmd):
+        if cmd.get("Type") == "TestClause":
+            # [[ ... ]] does not split fields. Its right operand may be a
+            # pattern, so only compare plain strings without metacharacters.
+            test = cmd["X"]
+            op = test.get("Op")
+            if test["Type"] == "UnaryTest" and op in ("-z", "-n"):
+                return [op, "".join(self.word(test["X"], assignment=True))]
+            if test["Type"] == "BinaryTest" and op in ("=", "!=", "-gt", "-eq", "-ne"):
+                left, right = ("".join(self.word(test[k], assignment=True)) for k in ("X", "Y"))
+                if not re.search(r"[*?\\()\[]", right):
+                    return [left, op, right]
+            raise Keep("runtime or unsupported test")
+        args = cmd.get("Args", [])
+        if (cmd.get("Type") != "CallExpr" or cmd.get("Assigns") or not args
+                or literal(args[0]) not in ("test", "[")):
+            raise Keep("keyword if")
+        if literal(args[0]) == "[":
+            if literal(args[-1]) != "]":
+                raise Keep("malformed test")
+            args = args[:-1]
+        return [word for arg in args[1:] for word in self.word(arg)]
+
+    def condition(self, cond):
+        if len(cond) != 1:
+            raise Keep("keyword if")
+        stmt = cond[0]
+        cmd = simple(dict(stmt, Negated=False))
+        words = self.test_words(cmd)
+        if len(words) == 2 and words[0] in ("-z", "-n"):
+            result = (words[1] == "") == (words[0] == "-z")
+        elif len(words) == 3 and words[1] in ("=", "!="):
+            result = (words[0] == words[2]) == (words[1] == "=")
+        elif len(words) == 3 and words[0] == words[2] == "0" and words[1] in ("-gt", "-eq", "-ne"):
+            result = words[1] == "-eq"
+        else:
+            raise Keep("runtime or unsupported test")
+        return result != stmt.get("Negated", False)
+
+    def statement(self, stmt):
+        line = stmt["Pos"]["Line"]
+        cmd = simple(stmt)
+        if cmd.get("Type") == "IfClause":
+            while cmd.get("Cond") and not self.condition(cmd["Cond"]):
+                cmd = cmd.get("Else", {})
+            self.sequence(cmd.get("Then", []))
+            return
+        ignore = cmd.get("Type") == "BinaryCmd"
+        if ignore:
+            if (cmd["Op"] != "||" or literals(cmd["Y"]) not in (["true"], [":"])
+                    or simple(cmd["X"]).get("Type") != "CallExpr"):
+                raise Keep("pipeline or control operator")
+            cmd = simple(cmd["X"])
+        if cmd.get("Type") == "DeclClause" and cmd["Variant"]["Value"] == "declare":
+            args = cmd.get("Args", [])
+            if len(args) == 2 and literal(args[0].get("Value", {})) == "-a" and "Array" in args[1]:
+                self.assign(args[1])
+                return
+        if cmd.get("Type") != "CallExpr":
+            if cmd.get("Type") in ("Subshell", "FuncDecl"):
+                raise Keep("subshell or function")
+            raise Keep("shell construct " + cmd.get("Type", "redirection"))
+        if cmd.get("Assigns"):
+            if cmd.get("Args") or ignore:
+                raise Keep("assignment")
+            for arg in cmd["Assigns"]:
+                self.assign(arg)
+            return
+        words = self.arguments(cmd)
+        if not words or words[0] in ("true", ":"):
+            return
+        if words in (["set", "-f"], ["set", "-o", "noglob"]) and not ignore:
+            self.options.add("noglob")
+            return
+        replace = words[0] == "exec"
+        if replace:
+            if ignore or len(words) < 2 or words[1].startswith("-"):
+                raise Keep("unsupported exec")
+            words = words[1:]
+        if any(ord(c) < 32 and c != "\t" for word in words for c in word):
+            raise Keep("control character")
+        self.program.append(Run(words, line, replace, ignore))
+
+    def sequence(self, stmts):
+        for stmt in stmts:
+            if self.program and self.program[-1].replace:
+                raise Keep(f"non-final exec at line {self.program[-1].line}")
+            try:
+                self.statement(stmt)
+            except Keep as error:
+                if " at line " in str(error):
+                    raise
+                raise Keep(f"{error} at line {stmt['Pos']['Line']}") from error
+
+
+def evaluate(text, shell, environment, coreutils):
+    try:
+        stmts, options = parse(text, shell)
+        evaluator = Evaluator(environment, coreutils, options)
+        evaluator.sequence(stmts)
+        return evaluator.program
+    except (KeyError, IndexError, TypeError, AttributeError, RecursionError, ValueError):
+        raise Keep("unrecognized parser output")
