@@ -288,6 +288,7 @@ impl Session {
                     | Image::NixosSystemd
                     | Image::NixosMixed
                     | Image::NixosMixedBash
+                    | Image::NixosBeside
                     | Image::NixosFallback
             ) {
                 disk::test_esp(&esp)?;
@@ -363,6 +364,7 @@ impl Session {
             // For udev to name. What its services ask of the world would
             // leave the host otherwise.
             Image::Nixos
+            | Image::NixosBeside
             | Image::NixosFallback
             | Image::NixosMixed
             | Image::NixosMixedBash
@@ -441,6 +443,7 @@ impl Session {
             BootKind::Image(
                 Image::Services
                     | Image::Nixos
+                    | Image::NixosBeside
                     | Image::NixosFallback
                     | Image::NixosMixed
                     | Image::NixosMixedBash
@@ -455,7 +458,12 @@ impl Session {
             .chain(more);
         let options: Vec<String> = options.collect();
         let mut options = options.join(" ");
-        if boot.kind.direct_root(kernel) {
+        if boot.kind == BootKind::Image(Image::NixosBeside) {
+            options.push_str(
+                " rw panic=5 epitaph.trial=270 init=/usr/lib/epitaph/sh -- \
+                 /usr/lib/epitaph/boot /nix/var/nix/profiles/system",
+            );
+        } else if boot.kind.direct_root(kernel) {
             options.push_str(
                 " rw init=/usr/lib/epitaph/init -- --epitaph-activation \
                  /nix/var/nix/profiles/system/epitaph-activation",
@@ -925,6 +933,8 @@ fn check_disk(boot: &Boot, work_dir: &Path) -> Vec<Raw> {
             let start = Instant::now();
             let checked = if name == "disk::vfat_host" {
                 disk::check_esp(work_dir)
+            } else if name == "nixos::beside_disk" {
+                disk::check_beside(&disk)
             } else if name.ends_with("::fsck") {
                 disk::fsck(&disk)
             } else if name.ends_with("::metadata") {

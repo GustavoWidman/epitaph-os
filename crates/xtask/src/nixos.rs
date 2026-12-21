@@ -11,7 +11,7 @@ use crate::initramfs::{add_tests, TestFile};
 use crate::nix_store::{self, closure};
 use crate::platform::Target;
 use crate::tree::{add_store_path, read, Node, Tree};
-use crate::utils::{build_dir, path_as_str};
+use crate::utils::{build_dir, path_as_str, required_env};
 
 /// A system of `nixos/`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,6 +115,29 @@ pub(crate) fn build_test_disk(
         tree.insert("home".into(), Node::directory(0o755));
         tree.insert("home/reader".into(), Node::directory(0o700));
         tree.insert("home/reader/note".into(), Node::file(0o644, "original"));
+    }
+    if system == System::Epitaph {
+        // The beside boot takes a separate copy of this same test disk.
+        let busybox = required_env(target.busybox_env())?.join("bin/busybox");
+        tree.insert(
+            format!("{PROGRAMS}/busybox"),
+            Node::file(0o755, read(&busybox)?),
+        );
+        for applet in ["sh", "mount", "mkdir", "readlink", "chroot"] {
+            tree.insert(format!("{PROGRAMS}/{applet}"), Node::symlink("busybox"));
+        }
+        for (name, script) in [
+            ("boot", include_str!("../../../nixos/beside/boot")),
+            ("confirm", include_str!("../../../nixos/beside/confirm")),
+        ] {
+            tree.insert(format!("{PROGRAMS}/{name}"), Node::file(0o755, script));
+        }
+        tree.insert("srv".into(), Node::directory(0o755));
+        tree.insert("srv/beside".into(), Node::directory(0o755));
+        tree.insert(
+            format!("{PROGRAMS}/share"),
+            Node::file(0o444, "/srv/beside\n"),
+        );
     }
     let suite = if matches!(system, System::Mixed | System::MixedBash) {
         System::Epitaph

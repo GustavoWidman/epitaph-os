@@ -463,10 +463,39 @@ fn filesystem(image: &Path) -> Result<String, String> {
     Ok(format!("{}?offset={GPT_BYTES}", path_as_str(image)?))
 }
 
-/// `e2fsck -fn` of the filesystem on the disk at `image`, which passes if
-/// it finds nothing to fix.
+/// A read-only fsck skips journal replay and can succeed on an unclean
+/// shutdown. Check s_feature_incompat in the primary ext4 superblock too.
 pub(crate) fn fsck(image: &Path) -> Result<(), String> {
+    const INCOMPAT: u64 = GPT_BYTES + 1024 + 0x60;
+    const RECOVER: u32 = 0x4;
+    let mut features = [0; 4];
+    File::open(image)
+        .and_then(|file| file.read_exact_at(&mut features, INCOMPAT))
+        .map_err(|err| format!("read ext4 superblock of {}: {err}", image.display()))?;
+    if u32::from_le_bytes(features) & RECOVER != 0 {
+        return Err(format!(
+            "{}: ext4 still has needs_recovery set",
+            image.display()
+        ));
+    }
     e2fsck(&filesystem(image)?, "-fn", &[0])
+}
+
+/// Only the write through the shared bind should have reached the disk.
+pub(crate) fn check_beside(image: &Path) -> Result<(), String> {
+    fsck(image)?;
+    let contents = debugfs(
+        &filesystem(image)?,
+        false,
+        "cat /srv/beside/written\nls -p /etc\n",
+    )?;
+    if !contents.lines().any(|line| line == "persistent") {
+        return Err("missing shared write under /srv/beside".into());
+    }
+    if contents.contains("/beside-volatile/") {
+        return Err("overlay write reached /etc on disk".into());
+    }
+    Ok(())
 }
 
 /// Recovers a copy of the filesystem on the disk at `image` with
@@ -1166,6 +1195,20 @@ mod tests {
         fs::remove_file(&image).unwrap();
         assert_eq!(metadata.len(), bytes + 2 * GPT_BYTES);
         assert!(metadata.blocks() * 512 < 64 * MIB);
+    }
+
+    #[test]
+    fn a_pending_journal_fails_even_when_read_only_fsck_passes() {
+        let image =
+            std::env::temp_dir().join(format!("epitaph-recovery-{}.img", std::process::id()));
+        let tree = Tree::new();
+        let size = Size::of(&tree, 32 * MIB, None).unwrap();
+        let disk = write_disk(&image, &tree, &size).unwrap();
+        fsck(&image).unwrap();
+        debugfs(&disk, true, "feature needs_recovery\n").unwrap();
+        e2fsck(&disk, "-fn", &[0]).unwrap();
+        assert!(fsck(&image).unwrap_err().contains("needs_recovery"));
+        fs::remove_file(image).unwrap();
     }
 
     #[test]
