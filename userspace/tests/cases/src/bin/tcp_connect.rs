@@ -1,13 +1,16 @@
 //! TCP connection setup: refusal by a port without a listener and by port 0,
 //! blocking and non-blocking, a non-blocking connect completed through `poll` and
 //! `SO_ERROR`, the names both ends see, `accept4` flags and its `EAGAIN`,
-//! and `EISCONN` for a second connect.
+//! `EISCONN` for a second connect, and a blocking write to a socket that is
+//! still connecting.
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::os::fd::OwnedFd;
+use std::time::Duration;
 
-use cases::fail;
 use cases::net::*;
+use cases::{fail, sys};
 
 fn main() {
     let (unbound, closed) = closed_port();
@@ -17,6 +20,7 @@ fn main() {
     nonblocking_refused(closed);
     accept_nothing_pending();
     connect_twice();
+    write_while_connecting();
     drop(unbound);
 }
 
@@ -146,4 +150,46 @@ fn connect_twice() {
     let client = must(socket(AF_INET, SOCK_STREAM), "socket");
     must(connect(&client, addr), "connect");
     must_fail(connect(&client, addr), EISCONN, "a second connect");
+}
+
+/// A write waits for the end of the handshake, or for a signal.
+fn write_while_connecting() {
+    let (listener, addr) = listener(0);
+    must(listen(&listener, 0), "listen");
+    // Those that fit wait to be accepted. The next gets no answer.
+    let mut fitting = Vec::new();
+    let connecting = loop {
+        let client = must(socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK), "socket");
+        let _ = connect(&client, addr);
+        if must(poll_one(&client, POLLOUT, 100), "poll") == 0 {
+            break client;
+        }
+        fitting.push(client);
+        if fitting.len() > 16 {
+            fail("a listener with a backlog of 0 takes any number of connections");
+        }
+    };
+    let mut stream = TcpStream::from(connecting);
+    must(stream.set_nonblocking(false), "a blocking socket");
+    let mut write = || i32::from(stream.write_all(b"x").is_err());
+    let killed = sys::spawn(&mut write);
+    let writer = sys::spawn(&mut write);
+    std::thread::sleep(Duration::from_millis(100));
+    // SAFETY: a plain call for a child of this process.
+    unsafe { sys::kill(killed, sys::SIGKILL) };
+    if sys::term_signal(sys::wait(killed)) != Some(sys::SIGKILL) {
+        fail("a write to a connecting socket did not wait");
+    }
+    for _ in &fitting {
+        must(accept(&listener, 0), "accept");
+    }
+    if sys::wait(writer) != 0 {
+        fail("a write to a connecting socket failed once it was connected");
+    }
+    let (server, _) = must(accept(&listener, 0), "accept");
+    let mut byte = [0];
+    must(
+        TcpStream::from(server).read_exact(&mut byte),
+        "the byte written",
+    );
 }

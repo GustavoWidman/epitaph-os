@@ -1021,10 +1021,12 @@ impl TcpSocket {
             let ready = || {
                 let state = self.state.lock();
                 match &state.phase {
-                    Phase::Connected(connection) => (self.has_space(&state)
-                        || !connection.can_send() && connection.state().synchronized()
-                        || connection.state() == TcpState::Closed)
-                        .then_some(()),
+                    Phase::Connected(connection) => match connection.state() {
+                        // Nothing is queued before the handshake is over.
+                        TcpState::SynSent | TcpState::SynReceived => None,
+                        TcpState::Closed => Some(()),
+                        _ => (self.has_space(&state) || !connection.can_send()).then_some(()),
+                    },
                     _ => Some(()),
                 }
             };
