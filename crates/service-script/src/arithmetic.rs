@@ -167,6 +167,14 @@ impl Parser<'_> {
             } else if unit::words::is_variable(token) {
                 name = Some(token);
                 let rest = self.rest.trim_start();
+                // Bash lexes the operator following a name before looking
+                // up the name. Invalid punctuation is a syntax error even
+                // when nounset would otherwise abort the shell.
+                if rest.starts_with(|c: char| {
+                    !c.is_ascii_alphanumeric() && !"_$()+-*/%<>=!~&^|?:,".contains(c)
+                }) {
+                    return Err("invalid arithmetic operator");
+                }
                 if !active || (rest.starts_with('=') && !rest.starts_with("==")) {
                     0
                 } else {
