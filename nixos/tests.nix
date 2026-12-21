@@ -281,6 +281,21 @@ in
     '';
   };
 
+  environment.etc."test-flock".source = "${pkgs.util-linux}/bin/flock";
+
+  # Hold a lock for the life of the service, not just of one command.
+  systemd.services.program-lock = {
+    serviceConfig.Type = "exec";
+    script = ''
+      exec {LOCK}> /run/program-lock
+      ${pkgs.util-linux}/bin/flock "$LOCK"
+      trap 'echo "released $?" >> /run/program-lock-log' EXIT
+      readarray -t lines < <(echo one; echo two)
+      echo "held ''${#lines[@]} ''${lines[1]}" > /run/program-lock-log
+      ${pkgs.coreutils}/bin/sleep 600
+    '';
+  };
+
   systemd.services.program-control = {
     serviceConfig.Type = "oneshot";
     script = ''
