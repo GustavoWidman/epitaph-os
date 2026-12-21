@@ -340,7 +340,7 @@ impl Tty {
             return false;
         }
         editing.extend(terminator);
-        lines.push_back(core::mem::take(editing));
+        lines.push(core::mem::take(editing));
         true
     }
 
@@ -446,18 +446,10 @@ impl Tty {
         }
         let t = self.termios;
         match &mut self.input {
-            Input::Canonical { lines, .. } => {
-                let Some(line) = lines.front_mut() else {
-                    return Read::Block { timeout: None };
-                };
-                let n = buf.len().min(line.len());
-                buf[..n].copy_from_slice(&line[..n]);
-                line.drain(..n);
-                if line.is_empty() {
-                    lines.pop_front();
-                }
-                Read::Done(n)
-            }
+            Input::Canonical { lines, .. } => match lines.read(buf) {
+                Some(n) => Read::Done(n),
+                None => Read::Block { timeout: None },
+            },
             Input::Raw(bytes) => {
                 let min = usize::from(t.c_cc[ControlChar::VMIN.0]);
                 let time = t.c_cc[ControlChar::VTIME.0];
