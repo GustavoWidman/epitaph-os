@@ -713,7 +713,7 @@ impl Config {
                 .valid_until
                 .into_iter()
                 .chain(preferred)
-                .chain(address.dad.map(|d| d.at))
+                .chain(address.dad.and_then(|d| d.at))
                 .chain(
                     address
                         .temporary
@@ -2125,6 +2125,10 @@ impl Net {
         let published = self.config.published.lock();
         if let Some(config) = published.current() {
             announce(self, config, &[Change::Link(index)], None);
+            if config.addresses_of(index).any(|a| a.dad.is_some()) {
+                drop(published);
+                let _ = self.change(|draft| draft.carrier_changed(index));
+            }
         }
     }
 

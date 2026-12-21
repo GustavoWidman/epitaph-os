@@ -418,9 +418,10 @@ pub(super) fn probe(net: &Net, index: u32, target: Ipv6Addr, nonce: Option<ndp::
     let Some(link) = config.link(index) else {
         return;
     };
-    if !config
-        .address(index, target.into())
-        .is_some_and(|a| a.flags & TENTATIVE != 0)
+    if !link.interface.carrier()
+        || !config
+            .address(index, target.into())
+            .is_some_and(|a| a.flags & TENTATIVE != 0)
     {
         return;
     }
