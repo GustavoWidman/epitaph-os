@@ -4,7 +4,7 @@ suite=$(cat /etc/test-suite)
 for unit in program-bounding program-ambient program-secure program-pam program-root program-notify program-file \
             program-expansion program-arithmetic program-pipeline linger-users program-control program-once program-env program-access-root program-access-visitor \
             program-handled program-interrupted program-input program-document \
-            program-echo program-filtered program-fallback \
+            program-echo program-filtered program-fallback program-lock \
             program-open-failure program-write-failure; do
     systemctl cat "$unit.service" > /tmp/program-unit
     grep -E '^ExecStart=/nix/store/[^/]+-unit-script-' /tmp/program-unit
@@ -68,6 +68,21 @@ grep -Fx one /run/program-lines
 # ls itself opens descriptor 3 for the directory it is listing.
 test "$(cat /run/program-pipe-fds)" = "$(printf '0\n1\n2\n3')"
 test "$(cat /run/program-loop-fds)" = "$(printf '0\n1\n2\n3\none')"
+
+# The shell keeps the lock while its command runs. A stop runs the trap.
+rm -f /run/program-lock-log
+systemctl start program-lock.service
+for _ in $(seq 100); do
+    if grep -Fx 'held 2 two' /run/program-lock-log; then break; fi
+    sleep 0.1
+done
+grep -Fx 'held 2 two' /run/program-lock-log
+status=0
+/etc/test-flock -n -E 75 /run/program-lock true || status=$?
+test "$status" = 75
+systemctl stop program-lock.service
+/etc/test-flock -n /run/program-lock true
+test "$(cat /run/program-lock-log)" = "$(printf 'held 2 two\nreleased 0')"
 
 # A single match needs no sorting, even under the default NixOS locale.
 touch /var/lib/systemd/linger/.stale
