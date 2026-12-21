@@ -1,0 +1,142 @@
+//! Temporary addresses share the configuration timer with their public
+//! address. Only the newest one schedules a successor.
+use super::*;
+use address_flags::{DEPRECATED, MANAGETEMPADDR, TEMPORARY};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Temporary {
+    pub public: Ipv6Addr,
+    created: net::Instant,
+    pub regenerate: Option<net::Instant>,
+}
+
+impl Draft {
+    pub(super) fn remove_temporary(&mut self, public: &Address) {
+        let children: Vec<_> = self
+            .config
+            .addresses_of(public.ifindex)
+            .filter(|a| {
+                a.temporary
+                    .is_some_and(|t| IpAddr::V6(t.public) == public.addr)
+            })
+            .copied()
+            .collect();
+        for child in children {
+            self.withdraw(&child);
+        }
+    }
+
+    pub(super) fn manage_temporary(&mut self, public: Address, now: net::Instant) {
+        let IpAddr::V6(addr) = public.addr else {
+            return;
+        };
+        if public.flags & MANAGETEMPADDR == 0 {
+            return;
+        }
+        let Some(link) = self.config.link(public.ifindex).cloned() else {
+            return;
+        };
+        let mut found = false;
+        for child in self.config.addresses.iter_mut().rev() {
+            let Some(temp) = &mut child.temporary else {
+                continue;
+            };
+            if child.ifindex != public.ifindex || temp.public != addr {
+                continue;
+            }
+            let life = slaac::Lifetime::new(
+                &link.conf6,
+                temp.created,
+                link.desync.unwrap_or(0),
+                public.valid_until,
+                public.preferred_until,
+            );
+            temp.regenerate = (!found && life.regenerate > now).then_some(life.regenerate);
+            child.valid_until = Some(life.valid);
+            child.preferred_until = Some(life.preferred);
+            if life.preferred > now {
+                child.flags &= !DEPRECATED;
+            }
+            self.changes.push(Change::NewAddress(*child));
+            found = true;
+        }
+        if !found {
+            self.create_temporary(public.ifindex, addr, now);
+        }
+    }
+
+    pub(super) fn create_temporary(&mut self, index: u32, addr: Ipv6Addr, now: net::Instant) {
+        let Some(&public) = self.config.address(index, addr.into()) else {
+            return;
+        };
+        let Ok(link) = self.link_mut(index) else {
+            return;
+        };
+        if link.conf6.get(V6::UseTempaddr) <= 0 || public.flags & MANAGETEMPADDR == 0 {
+            return;
+        }
+        let max = slaac::desync_limit(&link.conf6);
+        if link.desync.is_none_or(|held| held > max) {
+            let mut bytes = [0; 4];
+            crate::random::fill(&mut bytes);
+            link.desync = Some(u32::from_ne_bytes(bytes).checked_rem(max).unwrap_or(0));
+        }
+        let life = slaac::Lifetime::new(
+            &link.conf6,
+            now,
+            link.desync.unwrap_or(0),
+            public.valid_until,
+            public.preferred_until,
+        );
+        if life.regenerate <= now {
+            return;
+        }
+        let link = link.clone();
+        for _ in 0..link.conf6.get(V6::RegenMaxRetry) {
+            let mut iid = [0; 8];
+            crate::random::fill(&mut iid);
+            let Some(candidate) = slaac::temporary(addr, iid) else {
+                continue;
+            };
+            if self.config.address(index, candidate.into()).is_some() {
+                continue;
+            }
+            let child = Address {
+                flags: TEMPORARY,
+                valid_until: Some(life.valid),
+                preferred_until: Some(life.preferred),
+                temporary: Some(Temporary {
+                    public: addr,
+                    created: now,
+                    regenerate: Some(life.regenerate),
+                }),
+                ..Address::permanent(index, link.interface.name, candidate.into(), 64)
+            };
+            let child = self.insert_address(child);
+            self.add_address_routes(&link, &child);
+            return;
+        }
+        if let Ok(link) = self.link_mut(index) {
+            link.conf6.set(V6::UseTempaddr, -1);
+            self.dirty = true;
+        }
+    }
+
+    pub(super) fn regenerate(&mut self, now: net::Instant) {
+        let due: Vec<_> = self
+            .config
+            .addresses
+            .iter_mut()
+            .filter_map(|a| {
+                let temp = a.temporary.as_mut()?;
+                temp.regenerate.filter(|at| *at <= now)?;
+                temp.regenerate = None;
+                Some((a.ifindex, temp.public))
+            })
+            .collect();
+        for (index, public) in due {
+            self.dirty = true;
+            self.create_temporary(index, public, now);
+        }
+    }
+}

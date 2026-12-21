@@ -40,6 +40,7 @@ pub mod neighbor;
 pub mod netlink;
 pub mod route;
 pub mod slaac;
+pub mod source;
 pub mod tcp;
 pub mod time;
 pub mod tun;

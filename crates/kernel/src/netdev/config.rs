@@ -12,6 +12,8 @@
 //! through [`announce`] once it is published, in the order the changes were
 //! made.
 
+mod temporary;
+
 use alloc::{sync::Arc, vec, vec::Vec};
 use core::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -27,6 +29,7 @@ use net::{
         Prefix, Route, Rule, Selector,
     },
     slaac,
+    source::{Candidate, Preferences},
     wire::{ethernet::Mac, ndp::RouterAdvert},
 };
 
@@ -41,6 +44,9 @@ use crate::{
 /// The `IFA_F_*` flags of an address.
 pub mod address_flags {
     pub const SECONDARY: u32 = 0x01;
+    pub const TEMPORARY: u32 = SECONDARY;
+    pub const HOMEADDRESS: u32 = 0x10;
+    pub const MANAGETEMPADDR: u32 = 0x100;
     pub const NODAD: u32 = 0x02;
     pub const DEPRECATED: u32 = 0x20;
     pub const PERMANENT: u32 = 0x80;
@@ -59,10 +65,9 @@ pub mod address_protocol {
 /// route a router advertises, as Linux has them.
 pub const V6_PREFIX_METRIC: u32 = 256;
 pub const V6_ROUTER_METRIC: u32 = 1024;
-/// The most addresses an interface forms from advertised prefixes, Linux's
-/// `max_addresses`, and the most routes it takes from advertisements: any
-/// station on the link can send one.
-pub const MAX_ADVERTISED_ADDRESSES: usize = 16;
+#[cfg(feature = "ktest")]
+pub use net::conf::MAX_ADVERTISED_ADDRESSES;
+/// Limit the routes a station can install with advertisements.
 pub const MAX_ADVERTISED_ROUTES: usize = 32;
 
 /// Linux's default `txqueuelen`, and its `IFALIASZ`.
@@ -99,6 +104,7 @@ pub struct Link {
     /// Its settings under `net.ipv4.conf` and `net.ipv6.conf`.
     pub conf4: Values4,
     pub conf6: Values6,
+    desync: Option<u32>,
 }
 
 /// What a packet socket asks a link to receive.
@@ -142,6 +148,7 @@ impl Link {
             alias: Arc::new([]),
             queue_len: QUEUE_LEN,
             conf4: Shared::<Values4>::default().of_new(),
+            desync: None,
             conf6: Shared::<Values6>::default().of_new(),
         }
     }
@@ -227,6 +234,7 @@ pub struct Address {
     /// address that lasts.
     pub valid_until: Option<net::Instant>,
     pub preferred_until: Option<net::Instant>,
+    temporary: Option<temporary::Temporary>,
 }
 
 impl Address {
@@ -245,6 +253,7 @@ impl Address {
             metric: 0,
             valid_until: None,
             preferred_until: None,
+            temporary: None,
         }
     }
 
@@ -570,6 +579,10 @@ impl Config {
     /// preferred source, else an address of its interface, of the scope
     /// `dst` needs.
     pub fn source_along(&self, path: &Path, dst: IpAddr) -> Option<IpAddr> {
+        self.source_with(path, dst, Preferences::default())
+    }
+
+    pub fn source_with(&self, path: &Path, dst: IpAddr, prefs: Preferences) -> Option<IpAddr> {
         if let Some(source) = path.prefsrc {
             return Some(source);
         }
@@ -578,19 +591,53 @@ impl Config {
                 return Some(dst);
             }
         }
-        self.select_source(path.oif, dst)
+        match dst {
+            IpAddr::V6(dst) => self.select_v6(path.oif, dst, prefs),
+            _ => self.select_source(path.oif, dst),
+        }
     }
 
     /// An address of interface `index` to send to `dst` from, of the same
     /// family: one of the scope `dst` needs before others, and one in the
     /// subnet of `dst` before others, else the first.
     pub fn select_source(&self, index: u32, dst: IpAddr) -> Option<IpAddr> {
+        if let IpAddr::V6(dst) = dst {
+            return self.select_v6(index, dst, Preferences::default());
+        }
         self.addresses_of(index)
-            .filter(|a| a.addr.is_ipv4() == dst.is_ipv4())
+            .filter(|a| a.addr.is_ipv4())
             .filter(|a| !ip_is_loopback(a.addr) || ip_is_loopback(dst) || index == LOOPBACK)
             .rev()
-            .max_by_key(|a| (fits(a, dst), a.prefix().contains(dst)))
+            .max_by_key(|a| a.prefix().contains(dst))
             .map(|a| a.addr)
+    }
+
+    fn select_v6(&self, index: u32, dst: Ipv6Addr, prefs: Preferences) -> Option<IpAddr> {
+        use address_flags::*;
+        self.addresses
+            .iter()
+            .filter_map(|a| {
+                let IpAddr::V6(addr) = a.addr else {
+                    return None;
+                };
+                let link = self.link(a.ifindex)?;
+                if !link.is_up() || addr.is_loopback() && !dst.is_loopback() {
+                    return None;
+                }
+                let candidate = Candidate {
+                    addr,
+                    prefix_len: a.prefix_len,
+                    outgoing: index == a.ifindex,
+                    deprecated: a.flags & DEPRECATED != 0,
+                    home: a.flags & HOMEADDRESS != 0,
+                    temporary: a.flags & TEMPORARY != 0,
+                    prefer_temporary: link.conf6.get(V6::UseTempaddr) >= 2,
+                    optimistic: false,
+                };
+                Some((candidate.rank(dst, prefs)?, a.addr))
+            })
+            .max_by(|a, b| a.0.cmp(&b.0))
+            .map(|(_, addr)| addr)
     }
 
     /// The earliest moment an advertised address or route ends or an
@@ -600,7 +647,11 @@ impl Config {
             let preferred = address
                 .preferred_until
                 .filter(|_| address.flags & address_flags::DEPRECATED == 0);
-            address.valid_until.into_iter().chain(preferred)
+            address
+                .valid_until
+                .into_iter()
+                .chain(preferred)
+                .chain(address.temporary.and_then(|t| t.regenerate))
         });
         let routes = self.timed_routes.iter().filter_map(|&(_, at)| at);
         addresses.chain(routes).min()
@@ -614,24 +665,6 @@ fn ip_is_group(addr: IpAddr) -> bool {
 
 fn ip_is_loopback(addr: IpAddr) -> bool {
     net::ip::is_loopback(addr)
-}
-
-/// Whether `address` has the scope packets to `dst` need.
-fn fits(address: &Address, dst: IpAddr) -> bool {
-    match (address.addr, dst) {
-        (IpAddr::V4(_), IpAddr::V4(_)) => true,
-        (IpAddr::V6(addr), IpAddr::V6(dst)) => {
-            let link_scoped = scope_of(IpAddr::V6(dst)) == scope::LINK
-                || (dst.is_multicast() && dst.segments()[0] & 0x000f <= 2);
-            let link_local = scope_of(IpAddr::V6(addr)) == scope::LINK;
-            if dst.is_loopback() {
-                addr.is_loopback()
-            } else {
-                link_scoped == link_local && address.flags & address_flags::DEPRECATED == 0
-            }
-        }
-        _ => false,
-    }
 }
 
 /// Something the packet path does once a change is published.
@@ -1235,6 +1268,9 @@ impl Draft {
         }
         let address = self.insert_address(address);
         self.add_address_routes(&link, &address);
+        if address.flags & address_flags::MANAGETEMPADDR != 0 {
+            self.manage_temporary(address, inet::now());
+        }
         Ok(())
     }
 
@@ -1244,7 +1280,9 @@ impl Draft {
         if self.config.addresses.iter().any(|a| a.same(&address)) {
             return address;
         }
-        address.flags &= !address_flags::SECONDARY;
+        if address.addr.is_ipv4() {
+            address.flags &= !address_flags::SECONDARY;
+        }
         if address.addr.is_ipv4() && self.config.primary_of(&address) != address {
             address.flags |= address_flags::SECONDARY;
         }
@@ -1283,6 +1321,9 @@ impl Draft {
                 self.withdraw(secondary);
             }
         }
+        if address.flags & address_flags::MANAGETEMPADDR != 0 {
+            self.remove_temporary(&address);
+        }
         self.withdraw(&address);
         Ok(())
     }
@@ -1320,11 +1361,17 @@ impl Draft {
             .find(|a| a.same(&address))
             .ok_or(Errno::EADDRNOTAVAIL)?;
         const KEPT: u32 = address_flags::SECONDARY | address_flags::NOPREFIXROUTE;
+        let managed = held.flags & address_flags::MANAGETEMPADDR != 0;
         held.flags = address.flags & !KEPT | held.flags & KEPT;
         held.valid_until = address.valid_until;
         held.preferred_until = address.preferred_until;
         let changed = *held;
         self.changes.push(Change::NewAddress(changed));
+        if changed.flags & address_flags::MANAGETEMPADDR != 0 {
+            self.manage_temporary(changed, inet::now());
+        } else if managed {
+            self.remove_temporary(&changed);
+        }
         Ok(())
     }
 
@@ -1434,22 +1481,33 @@ impl Draft {
                 }
                 address.valid_until = two_hour_rule(address.valid_until, prefix.valid, now);
                 address.preferred_until = preferred;
-                address.flags &= !address_flags::DEPRECATED;
+                if prefix.preferred == 0 {
+                    address.flags |= address_flags::DEPRECATED;
+                } else {
+                    address.flags &= !address_flags::DEPRECATED;
+                }
                 if self.config.addresses[at] != address {
                     self.config.addresses[at] = address;
                     self.changes.push(Change::NewAddress(address));
                 }
+                self.manage_temporary(address, now);
             } else if prefix.valid > 0 {
                 let formed_before = self
                     .config
                     .addresses_of(index)
-                    .filter(|a| a.addr.is_ipv6() && a.flags & address_flags::PERMANENT == 0)
+                    .filter(|a| a.addr.is_ipv6())
                     .count();
-                if formed_before >= MAX_ADVERTISED_ADDRESSES {
+                let max = link.conf6.get(V6::MaxAddresses);
+                if max != 0 && formed_before >= max as usize {
                     continue;
                 }
                 let address = Address {
-                    flags: 0,
+                    flags: address_flags::MANAGETEMPADDR
+                        | if prefix.preferred == 0 {
+                            address_flags::DEPRECATED
+                        } else {
+                            0
+                        },
                     protocol: address_protocol::ROUTER,
                     valid_until: valid,
                     preferred_until: preferred,
@@ -1457,6 +1515,7 @@ impl Draft {
                 };
                 let address = self.insert_address(address);
                 self.add_address_routes(&link, &address);
+                self.manage_temporary(address, now);
             }
         }
     }
@@ -1505,6 +1564,7 @@ impl Draft {
     /// lifetime ran out go, those whose preferred one did are deprecated,
     /// and routes go.
     pub fn expire(&mut self, now: net::Instant) {
+        self.regenerate(now);
         let ended: Vec<Address> = self
             .config
             .addresses
@@ -1585,7 +1645,8 @@ fn address_routes(config: &Config, link: &Link, address: &Address) -> Vec<Route>
     // An advertised address has the prefix route the advertisement put on
     // the link, if any.
     let prefix_route = address.flags & address_flags::NOPREFIXROUTE == 0
-        && address.protocol != address_protocol::ROUTER;
+        && address.protocol != address_protocol::ROUTER
+        && address.temporary.is_none();
     let base = Route {
         oif: link.index(),
         scope: scope::HOST,

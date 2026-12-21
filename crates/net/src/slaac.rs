@@ -2,7 +2,8 @@
 //! interface identifier a MAC makes by modified EUI-64 (RFC 4291 appendix
 //! A), and the addresses it forms in a /64.
 
-use core::net::Ipv6Addr;
+use core::{net::Ipv6Addr,time::Duration};
+use crate::{conf::{Values6,V6},Instant};
 
 use crate::wire::{ethernet::Mac, ndp};
 
@@ -35,6 +36,107 @@ pub fn from_prefix(prefix: &ndp::Prefix, mac: Mac) -> Option<Ipv6Addr> {
     let usable =
         prefix.autonomous && !link_local && prefix.preferred <= prefix.valid && prefix.len == 64;
     usable.then(|| address(prefix.prefix, mac))
+}
+
+/// The random interface identifier of RFC 8981 section 3.3.1. The caller
+/// retries with fresh bytes if the identifier is reserved.
+pub fn temporary(prefix: Ipv6Addr, iid: [u8; 8]) -> Option<Ipv6Addr> {
+    match u64::from_be_bytes(iid) {
+        0
+        | 0x0200_5eff_fe00_0000..=0x0200_5eff_feff_ffff
+        | 0xfdff_ffff_ffff_ff80..=0xfdff_ffff_ffff_ffff => None,
+        _ => {
+            let mut bytes = prefix.octets();
+            bytes[8..].copy_from_slice(&iid);
+            Some(bytes.into())
+        }
+    }
+}
+
+/// Absolute deadlines for an RFC 8981 address. A new advertisement can
+/// extend its life only within the limits measured from creation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lifetime {
+    pub valid: Instant,
+    pub preferred: Instant,
+    pub regenerate: Instant,
+}
+
+fn seconds(conf: &Values6, setting: V6) -> u64 {
+    conf.get(setting).max(0) as u64
+}
+
+/// RetransTimer is one second.
+fn advance(conf: &Values6) -> u64 {
+    seconds(conf, V6::RegenMinAdvance)
+        + seconds(conf, V6::RegenMaxRetry) * seconds(conf, V6::DadTransmits)
+}
+
+pub fn desync_limit(conf: &Values6) -> u32 {
+    seconds(conf, V6::MaxDesyncFactor)
+        .min(seconds(conf, V6::TempPreferredLft).saturating_sub(advance(conf))) as u32
+}
+
+impl Lifetime {
+    pub fn new(
+        conf: &Values6,
+        created: Instant,
+        desync: u32,
+        valid: Option<Instant>,
+        preferred: Option<Instant>,
+    ) -> Self {
+        let limit = |at: Option<Instant>, seconds| {
+            let cap = created + Duration::from_secs(seconds);
+            at.map_or(cap, |at| cap.min(at))
+        };
+        let valid = limit(valid, seconds(conf, V6::TempValidLft));
+        let advance = advance(conf);
+        let lifetime = seconds(conf, V6::TempPreferredLft).saturating_sub(u64::from(desync));
+        let preferred = valid.min(limit(preferred, lifetime.max(advance + 1)));
+        let regenerate = Instant(
+            preferred
+                .0
+                .saturating_sub(advance.saturating_mul(1_000_000_000)),
+        );
+        Self {
+            valid,
+            preferred,
+            regenerate,
+        }
+    }
+}
+
+#[cfg(test)]
+mod privacy_tests {
+    use super::*;
+    use crate::conf::Shared;
+
+    #[test]
+    fn reserved_identifiers() {
+        let prefix = "2001:db8::1".parse().unwrap();
+        for iid in [0u64, 0x0200_5eff_fe00_5213, 0xfdff_ffff_ffff_ff80] {
+            assert_eq!(temporary(prefix, iid.to_be_bytes()), None);
+        }
+        assert_eq!(
+            temporary(prefix, 2u64.to_be_bytes()),
+            Some("2001:db8::2".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn lifetime_bounds() {
+        let conf = Shared::<Values6>::default().of_new();
+        let start = Instant(0);
+        let after = |s| start + Duration::from_secs(s);
+        // RFC 8981 section 3.8 default lifetimes.
+        let life = Lifetime::new(&conf, start, 100, None, None);
+        assert_eq!(life.valid, after(172800));
+        assert_eq!(life.preferred, after(86300));
+        assert_eq!(life.regenerate, after(86295));
+        let short = Lifetime::new(&conf, start, 100, Some(after(17)), Some(after(15)));
+        assert_eq!(short.regenerate, after(10));
+        assert_eq!(short.valid, after(17));
+    }
 }
 
 #[cfg(test)]

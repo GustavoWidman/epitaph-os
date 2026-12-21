@@ -122,6 +122,7 @@ const IP_DROP_MEMBERSHIP: u32 = 36;
 const IP_MULTICAST_ALL: u32 = 49;
 const IPV6_MULTICAST_ALL: u32 = 29;
 
+const IPV6_ADDR_PREFERENCES: u32 = 72;
 const IPV6_UNICAST_HOPS: u32 = 16;
 const IPV6_MULTICAST_IF: u32 = 17;
 const IPV6_MULTICAST_HOPS: u32 = 18;
@@ -850,6 +851,7 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
             },
             IPV6_UNICAST_IF => options.unicast_if6.to_be_bytes().to_vec(),
             IPV6_V6ONLY => int(options.v6only.into()),
+            IPV6_ADDR_PREFERENCES => int(options.preferences.bits().into()),
             IPV6_UNICAST_HOPS => int(options.ttl.into()),
             IPV6_TCLASS => int(options.tos.into()),
             IPV6_MTU => path_mtu(&socket)?,
@@ -1376,6 +1378,14 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                     return Err(Errno::EINVAL);
                 }
                 set_common(&socket, |options| options.v6only = on);
+            }
+            IPV6_ADDR_PREFERENCES => {
+                let bits = read_int(value, length)?;
+                let preferences = common(&socket)
+                    .preferences
+                    .with(bits)
+                    .ok_or(Errno::EINVAL)?;
+                set_common(&socket, |options| options.preferences = preferences);
             }
             IPV6_UNICAST_HOPS => {
                 let hops = match read_int(value, length)? {

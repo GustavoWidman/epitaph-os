@@ -106,8 +106,7 @@ settings! {
 }
 
 settings! {
-    /// The IPv6 settings. Those from `AcceptDad` on are kept and shown, and
-    /// change nothing.
+    /// The IPv6 settings.
     V6 {
         Forwarding = "forwarding",
         AcceptRa = "accept_ra",
@@ -129,10 +128,17 @@ settings! {
         AcceptSourceRoute = "accept_source_route",
         KeepAddrOnDown = "keep_addr_on_down",
         UseTempaddr = "use_tempaddr",
+        TempValidLft = "temp_valid_lft",
+        TempPreferredLft = "temp_prefered_lft",
+        RegenMaxRetry = "regen_max_retry",
+        RegenMinAdvance = "regen_min_advance",
+        MaxDesyncFactor = "max_desync_factor",
+        MaxAddresses = "max_addresses",
     }
 }
 
 pub type Values4 = Values<V4, { V4::ALL.len() }>;
+pub const MAX_ADVERTISED_ADDRESSES: usize = 16;
 pub type Values6 = Values<V6, { V6::ALL.len() }>;
 
 impl Values4 {
@@ -163,6 +169,12 @@ impl Values4 {
 impl Values6 {
     const DEFAULT: Values6 = {
         let mut values = [0; V6::ALL.len()];
+        values[V6::TempValidLft as usize] = 2 * 86400;
+        values[V6::TempPreferredLft as usize] = 86400;
+        values[V6::RegenMaxRetry as usize] = 3;
+        values[V6::RegenMinAdvance as usize] = 2;
+        values[V6::MaxDesyncFactor as usize] = 600;
+        values[V6::MaxAddresses as usize] = MAX_ADVERTISED_ADDRESSES as i32;
         values[V6::HopLimit as usize] = 64;
         values[V6::Mtu as usize] = 1280;
         values[V6::AcceptRa as usize] = 1;
@@ -184,6 +196,10 @@ impl Values6 {
 
     pub fn get(&self, setting: V6) -> i32 {
         self.at(setting as usize)
+    }
+
+    pub fn set(&mut self, setting: V6, value: i32) {
+        self.choose(setting as usize, value);
     }
 
     pub fn disabled(&self) -> bool {
