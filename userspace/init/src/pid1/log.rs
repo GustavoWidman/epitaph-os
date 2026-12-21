@@ -2,7 +2,7 @@
 //! sockets of `syslog(3)` and of journald, and the manager's own messages.
 
 use std::fs::{File, Metadata, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{symlink, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::rc::Rc;
@@ -14,6 +14,7 @@ use unit::journal::{
 use unit::manager::Pid;
 use unit::name::Name;
 
+use super::console::Console;
 use super::sockets::unix;
 use super::writer::Supervisor;
 use super::Units;
@@ -28,7 +29,7 @@ pub struct Log {
     pub(super) attribution: Attribution,
     pub(super) writer: Option<Supervisor>,
     pub identity: Identity,
-    console: Option<File>,
+    pub(super) console: Option<Console>,
     /// Entries of the manager's that the console shows: those at least this
     /// important.
     status: u8,
@@ -124,16 +125,12 @@ impl Log {
         if writer.is_none() {
             problems.extend(notices);
         }
-        let console = OpenOptions::new()
-            .write(true)
-            .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
-            .open("/dev/console");
         Log {
             journal: Journal::new(KEPT),
             attribution: Attribution::default(),
             writer,
             identity,
-            console: console.ok(),
+            console: Console::open(),
             console_name: std::fs::read_to_string("/sys/class/tty/console/active")
                 .ok()
                 .and_then(|names| names.split_whitespace().next_back().map(str::to_owned)),
@@ -188,8 +185,7 @@ impl Log {
             }) {
                 let mut line = String::new();
                 Output::ShortMonotonic.print(entry, &self.identity, sequence - 1, false, &mut line);
-                // A console that takes nothing must not hold up the system.
-                let _ = console.write_all(line.replace('\n', "\r\n").as_bytes());
+                console.show(&line.replace('\n', "\r\n"));
             }
         };
         if policy.is_some_and(|p| !p.store || record.entry.priority > p.level) {

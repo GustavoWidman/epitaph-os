@@ -15,6 +15,9 @@ use crate::sys;
 /// How long the last processes have to end by themselves.
 const PATIENCE: Duration = Duration::from_secs(10);
 
+/// How long the console has to take the last messages.
+const LAST_WORDS: Duration = Duration::from_secs(5);
+
 /// What cannot be unmounted, as it is where this process or the kernel is.
 const KEPT: [&str; 5] = ["/", "/proc", "/sys", "/dev", "/run"];
 
@@ -51,6 +54,9 @@ pub fn end(action: EmergencyAction, log: &mut Log, manager: &Units) -> ! {
         _ => (libc::RB_POWER_OFF, "powering off"),
     };
     log.say(manager, None, 5, what);
+    if let Some(console) = &mut log.console {
+        console.finish(LAST_WORDS);
+    }
     // SAFETY: no pointers. The kernel does not return from it, unless it
     // cannot do what it is asked, when nothing is left to do but wait.
     unsafe {
