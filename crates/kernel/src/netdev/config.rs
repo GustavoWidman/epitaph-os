@@ -12,6 +12,7 @@
 //! through [`announce`] once it is published, in the order the changes were
 //! made.
 
+mod dad;
 mod temporary;
 
 use alloc::{sync::Arc, vec, vec::Vec};
@@ -48,6 +49,9 @@ pub mod address_flags {
     pub const HOMEADDRESS: u32 = 0x10;
     pub const STABLE_PRIVACY: u32 = 0x800;
     pub const MANAGETEMPADDR: u32 = 0x100;
+    pub const OPTIMISTIC: u32 = 0x04;
+    pub const DADFAILED: u32 = 0x08;
+    pub const TENTATIVE: u32 = 0x40;
     pub const NODAD: u32 = 0x02;
     pub const DEPRECATED: u32 = 0x20;
     pub const PERMANENT: u32 = 0x80;
@@ -253,6 +257,8 @@ pub struct Address {
     pub valid_until: Option<net::Instant>,
     pub preferred_until: Option<net::Instant>,
     temporary: Option<temporary::Temporary>,
+    dad: Option<dad::Dad>,
+    attempt: i32,
 }
 
 impl Address {
@@ -272,6 +278,8 @@ impl Address {
             valid_until: None,
             preferred_until: None,
             temporary: None,
+            dad: None,
+            attempt: 0,
         }
     }
 
@@ -280,7 +288,11 @@ impl Address {
         let IpAddr::V6(addr) = self.addr else {
             return None;
         };
-        if self.prefix_len >= 127 || !link.is_up() || link.conf6.get(V6::Forwarding) == 0 {
+        if self.flags & address_flags::TENTATIVE != 0
+            || self.prefix_len >= 127
+            || !link.is_up()
+            || link.conf6.get(V6::Forwarding) == 0
+        {
             return None;
         }
         let prefix = Ipv6Addr::from(
@@ -429,6 +441,16 @@ impl Path {
 }
 
 impl Config {
+    fn room_for_address(&self, link: &Link) -> bool {
+        let max = link.conf6.get(V6::MaxAddresses);
+        max == 0
+            || self
+                .addresses_of(link.index())
+                .filter(|a| a.addr.is_ipv6())
+                .count()
+                < max as usize
+    }
+
     pub fn stable_secret(&self, whose: Whose) -> Option<Ipv6Addr> {
         match whose {
             Whose::All => None,
@@ -652,15 +674,20 @@ impl Config {
                 if !link.is_up() || addr.is_loopback() && !dst.is_loopback() {
                     return None;
                 }
+                let optimistic = a.flags & OPTIMISTIC != 0;
+                if a.flags & TENTATIVE != 0 && !optimistic {
+                    return None;
+                }
                 let candidate = Candidate {
                     addr,
                     prefix_len: a.prefix_len,
                     outgoing: index == a.ifindex,
-                    deprecated: a.flags & DEPRECATED != 0,
+                    deprecated: a.flags & DEPRECATED != 0
+                        || optimistic && !self.use_optimistic(link),
                     home: a.flags & HOMEADDRESS != 0,
                     temporary: a.flags & TEMPORARY != 0,
                     prefer_temporary: link.conf6.get(V6::UseTempaddr) >= 2,
-                    optimistic: false,
+                    optimistic,
                 };
                 Some((candidate.rank(dst, prefs)?, a.addr))
             })
@@ -679,7 +706,13 @@ impl Config {
                 .valid_until
                 .into_iter()
                 .chain(preferred)
-                .chain(address.temporary.and_then(|t| t.regenerate))
+                .chain(address.dad.map(|d| d.at))
+                .chain(
+                    address
+                        .temporary
+                        .and_then(|t| t.regenerate)
+                        .filter(|_| address.dad.is_none()),
+                )
         });
         let routes = self.timed_routes.iter().filter_map(|&(_, at)| at);
         addresses.chain(routes).min()
@@ -701,6 +734,7 @@ enum Effect {
     Announce(Arc<Interface>, Ipv4Addr),
     /// An Ethernet interface came up: ask for routers.
     SolicitRouters(Arc<Interface>),
+    Probe(u32, Ipv6Addr),
     /// An interface went down: forget its neighbors.
     ForgetNeighbors(u32),
     /// An interface came up or went down, or has another address or MTU:
@@ -1026,6 +1060,21 @@ impl Draft {
             }
             Kind::Ethernet | Kind::Bare => {}
         }
+        let kept: Vec<_> = self
+            .config
+            .addresses
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.ifindex == index && a.addr.is_ipv6())
+            .map(|(at, a)| (at, *a))
+            .collect();
+        for (at, mut address) in kept {
+            self.config.begin_dad(&mut address);
+            self.config.addresses[at] = address;
+            if address.dad.is_none() {
+                self.changes.push(Change::NewAddress(address));
+            }
+        }
         self.start_v6(link);
         self.add_routes_of(link);
     }
@@ -1114,17 +1163,31 @@ impl Draft {
         };
         let mut address = Address::permanent(index, interface.name, formed.into(), 64);
         address.protocol = address_protocol::LINK_LOCAL;
+        if self.config.optimistic(link) && self.config.conf6.all.get(V6::Forwarding) == 0 {
+            address.flags |= address_flags::OPTIMISTIC;
+        }
         if mode >= 2 {
             address.flags |= address_flags::STABLE_PRIVACY;
         }
         self.insert_address(address);
     }
 
-    /// Takes every IPv6 address of link `index` away.
-    fn drop_v6_addresses(&mut self, index: u32) {
+    /// Only permanent, non-local addresses can survive administrative down.
+    fn drop_v6_addresses(&mut self, index: u32, retain_permanent: bool) {
         let mut removed = Vec::new();
-        self.config.addresses.retain(|address| {
+        self.config.addresses.retain_mut(|address| {
             let keep = address.ifindex != index || address.addr.is_ipv4();
+            if !keep
+                && retain_permanent
+                && address.flags & address_flags::PERMANENT != 0
+                && !matches!(address.scope, scope::LINK | scope::HOST)
+            {
+                address.dad = None;
+                if address.flags & address_flags::NODAD == 0 {
+                    address.flags |= address_flags::TENTATIVE;
+                }
+                return true;
+            }
             if !keep {
                 removed.push(*address);
             }
@@ -1182,7 +1245,7 @@ impl Draft {
             }
             match (old.conf6.disabled(), link.conf6.disabled()) {
                 (false, true) => {
-                    self.drop_v6_addresses(index);
+                    self.drop_v6_addresses(index, false);
                     self.drop_routes(|route| route.dst.addr().is_ipv6() && route.passes(index));
                 }
                 (true, false) if link.is_up() => {
@@ -1306,7 +1369,11 @@ impl Draft {
             let others = route.several().iter().any(|hop| up.contains(&hop.oif));
             route.passes(index) && !own && !others
         });
-        self.drop_v6_addresses(index);
+        let keep = match self.config.conf6.all.get(V6::KeepAddrOnDown) {
+            0 => link.conf6.get(V6::KeepAddrOnDown),
+            all => all,
+        };
+        self.drop_v6_addresses(index, keep > 0);
         self.effects.push(Effect::ForgetNeighbors(index));
     }
 
@@ -1379,6 +1446,9 @@ impl Draft {
         if address.addr.is_ipv4() && self.config.primary_of(&address) != address {
             address.flags |= address_flags::SECONDARY;
         }
+        if address.addr.is_ipv6() {
+            self.config.begin_dad(&mut address);
+        }
         let key = |a: &Address| {
             let secondary = a.flags & address_flags::SECONDARY != 0;
             (a.ifindex, a.addr.is_ipv6(), secondary)
@@ -1388,7 +1458,22 @@ impl Draft {
             .addresses
             .partition_point(|a| key(a) <= key(&address));
         self.config.addresses.insert(at, address);
-        self.changes.push(Change::NewAddress(address));
+        let automatic = address.protocol == address_protocol::LINK_LOCAL
+            || address.protocol == address_protocol::ROUTER
+            || address.temporary.is_some();
+        let optimistic = address.flags & address_flags::OPTIMISTIC != 0;
+        if address.dad.is_none()
+            || !automatic && !optimistic
+            || optimistic
+                && self
+                    .config
+                    .link(address.ifindex)
+                    .is_some_and(|link| self.config.use_optimistic(link))
+        {
+            self.changes.push(Change::NewAddress(address));
+        } else {
+            self.dirty = true;
+        }
         address
     }
 
@@ -1453,7 +1538,12 @@ impl Draft {
             .iter_mut()
             .find(|a| a.same(&address))
             .ok_or(Errno::EADDRNOTAVAIL)?;
-        const KEPT: u32 = address_flags::SECONDARY | address_flags::NOPREFIXROUTE;
+        const KEPT: u32 = address_flags::SECONDARY
+            | address_flags::NOPREFIXROUTE
+            | address_flags::TENTATIVE
+            | address_flags::DADFAILED
+            | address_flags::OPTIMISTIC
+            | address_flags::STABLE_PRIVACY;
         let managed = held.flags & address_flags::MANAGETEMPADDR != 0;
         held.flags = address.flags & !KEPT | held.flags & KEPT;
         held.valid_until = address.valid_until;
@@ -1588,17 +1678,19 @@ impl Draft {
                 }
                 self.manage_temporary(address, now);
             } else if prefix.valid > 0 {
-                let formed_before = self
-                    .config
-                    .addresses_of(index)
-                    .filter(|a| a.addr.is_ipv6())
-                    .count();
-                let max = link.conf6.get(V6::MaxAddresses);
-                if max != 0 && formed_before >= max as usize {
+                if !self.config.room_for_address(&link) {
                     continue;
                 }
                 let address = Address {
                     flags: address_flags::MANAGETEMPADDR
+                        | if self.config.optimistic(&link)
+                            && advert.source.is_some()
+                            && self.config.conf6.all.get(V6::Forwarding) == 0
+                        {
+                            address_flags::OPTIMISTIC
+                        } else {
+                            0
+                        }
                         | if stable.is_some() {
                             address_flags::STABLE_PRIVACY
                         } else {
@@ -1665,6 +1757,7 @@ impl Draft {
     /// lifetime ran out go, those whose preferred one did are deprecated,
     /// and routes go.
     pub fn expire(&mut self, now: net::Instant) {
+        self.run_dad(now);
         self.regenerate(now);
         let ended: Vec<Address> = self
             .config
@@ -1805,7 +1898,12 @@ fn address_routes(config: &Config, link: &Link, address: &Address) -> Vec<Route>
                 scope: scope::UNIVERSE,
                 ..base
             };
-            let mut routes = vec![base.clone()];
+            let mut routes = Vec::new();
+            if address.flags & address_flags::TENTATIVE == 0
+                || address.flags & address_flags::OPTIMISTIC != 0
+            {
+                routes.push(base.clone());
+            }
             routes.extend(anycast_route(link, address));
             // Linux gives `::1` its local route alone.
             let subnet = prefix_route && address.protocol != address_protocol::LOOPBACK;
@@ -1910,6 +2008,7 @@ impl Net {
         for effect in self.publish(origin, &mut edit) {
             match effect {
                 Effect::Announce(interface, addr) => super::ethernet::announce(&interface, addr),
+                Effect::Probe(index, target) => super::ethernet::probe(self, index, target),
                 Effect::SolicitRouters(interface) => super::ethernet::solicit_routers(interface),
                 Effect::ForgetNeighbors(index) => super::neighbor::flush(self, index),
                 Effect::Follow(interface, up) => super::links::changed(interface, up),

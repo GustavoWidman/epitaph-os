@@ -9,9 +9,6 @@
 //! neighbor cache, and the card's selected transmit queue takes the
 //! frame. What the card cannot do for a packet, its checksum or cutting a
 //! TCP super-segment, is done here.
-//!
-//! Duplicate address detection is not done: an address is usable as soon
-//! as it is added, as with Linux's `optimistic_dad` and `accept_dad=0`.
 
 use alloc::sync::Arc;
 use core::{
@@ -39,7 +36,11 @@ use net::{
 
 use super::{
     above,
-    config::{self, scope_of, Link, Path},
+    config::{
+        self,
+        address_flags::{OPTIMISTIC, TENTATIVE},
+        scope_of, Link, Path,
+    },
     neighbor,
     packet::{self, PacketSocket},
     Count, Direction, Frame, Interface, Kind, Offloads, Port,
@@ -411,6 +412,27 @@ pub fn solicit(interface: &Interface, addr: IpAddr, to: Option<Mac>) {
     }
 }
 
+/// Ask from the unspecified address, without a source link-layer option.
+pub(super) fn probe(net: &Net, index: u32, target: Ipv6Addr) {
+    let config = net.config();
+    let Some(link) = config.link(index) else {
+        return;
+    };
+    if !config
+        .address(index, target.into())
+        .is_some_and(|a| a.flags & TENTATIVE != 0)
+    {
+        return;
+    }
+    let packet = ndp::solicitation(Ipv6Addr::UNSPECIFIED, link.interface.mac, target, None);
+    inet::count_output(net, &packet);
+    send(
+        &link.interface,
+        Mac::ipv6_multicast(ndp::solicited_node(target)),
+        packet,
+    );
+}
+
 /// Sends `interface` a router solicitation, and arms the next one until a
 /// router answers or three went unanswered.
 pub fn solicit_routers(interface: Arc<Interface>) {
@@ -429,7 +451,7 @@ pub fn solicit_routers(interface: Arc<Interface>) {
     }
     let link_local = config
         .addresses_of(interface.index)
-        .find(|a| scope_of(a.addr) == scope::LINK);
+        .find(|a| scope_of(a.addr) == scope::LINK && a.flags & TENTATIVE == 0);
     let Some(&config::Address {
         addr: IpAddr::V6(src),
         ..
@@ -488,7 +510,19 @@ pub fn ndp_input(net: &Net, index: u32, datagram: &Datagram) {
     };
     match message {
         Message::NeighborSolicitation { target, source } => {
-            let own = config.address(index, IpAddr::V6(target)).is_some();
+            let address = config.address(index, target.into());
+            let own = address.is_some();
+            let flags = address.map_or(0, |a| a.flags);
+            let optimistic = flags & OPTIMISTIC != 0;
+            if flags & TENTATIVE != 0 {
+                if src.is_unspecified() {
+                    let _ = net.change(|draft| draft.duplicate(index, target));
+                    return;
+                }
+                if !optimistic {
+                    return;
+                }
+            }
             let anycast = config
                 .addresses_of(index)
                 .any(|a| a.anycast(link) == Some(target));
@@ -507,10 +541,10 @@ pub fn ndp_input(net: &Net, index: u32, datagram: &Datagram) {
                 flags: AdvertFlags {
                     router: link.conf6.get(V6::Forwarding) != 0,
                     solicited: !src.is_unspecified(),
-                    override_: own,
+                    override_: own && !optimistic && dst.is_multicast(),
                 },
                 target,
-                target_mac: Some(interface.mac),
+                target_mac: dst.is_multicast().then_some(interface.mac),
             };
             if src.is_unspecified() {
                 let packet = advert.packet(target, ndp::ALL_NODES);
@@ -538,6 +572,14 @@ pub fn ndp_input(net: &Net, index: u32, datagram: &Datagram) {
         } => {
             // A multicast advertisement must not claim to be solicited.
             if dst.is_multicast() && flags.solicited {
+                return;
+            }
+            if let Some(address) = config.address(index, target.into()) {
+                // A competing advertisement fails DAD even for an
+                // optimistic address. Never learn a neighbor for ourselves.
+                if address.flags & TENTATIVE != 0 {
+                    let _ = net.change(|draft| draft.duplicate(index, target));
+                }
                 return;
             }
             let update = Update::advertisement(flags.solicited, flags.override_, flags.router);

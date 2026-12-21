@@ -120,6 +120,8 @@ settings! {
         AddrGenMode = "addr_gen_mode",
         ProxyNdp = "proxy_ndp",
         AcceptDad = "accept_dad",
+        OptimisticDad = "optimistic_dad",
+        UseOptimistic = "use_optimistic",
         HopLimit = "hop_limit",
         Mtu = "mtu",
         DadTransmits = "dad_transmits",
@@ -243,8 +245,10 @@ impl Default for Shared<Values4> {
 
 impl Default for Shared<Values6> {
     fn default() -> Self {
+        let mut all = Values6::DEFAULT;
+        all.values[V6::AcceptDad as usize] = 0;
         Shared {
-            all: Values6::DEFAULT,
+            all,
             default: Values6::DEFAULT,
         }
     }
