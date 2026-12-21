@@ -70,7 +70,7 @@ let
     '';
 in
 {
-  imports = [ ./register.nix ./activation.nix ./prefetch.nix ./firewall.nix ./compiled-units.nix ./unit-scripts.nix ];
+  imports = [ ./register.nix ./activation.nix ./prefetch.nix ./firewall.nix ./compiled-units.nix ./unit-scripts.nix ./network.nix ];
 
   options.boot.epitaph.barriers = lib.mkOption {
     type = lib.types.enum [ "systemd" "narrow" ];

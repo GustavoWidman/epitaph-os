@@ -40,7 +40,7 @@ For a system evaluated by another flake, build its `config.system.build.toplevel
 
 Nix is on by default, with the NixOS build users, sandbox and socket-activated `nix-daemon`. Set `nix.enable = false;` to leave them out. Every run builds a fresh `build/<arch>/run-nixos.img`, so changes you make in the guest disappear on the next run. The machine defaults to 4 GiB of memory.
 
-QEMU leases 10.0.2.15 to the only guest on its private network. With `--net` or `--card`, dhcpcd requests the lease immediately and skips the ARP probes for a conflicting address, saving several seconds at login. Set `networking.dhcpcd.extraConfig = "";` in your module to restore dhcpcd's usual behavior.
+QEMU leases 10.0.2.15 to the only guest on its private network. With `--net` or `--card`, dhcpcd skips the ARP probes for a conflicting address, saving several seconds at login. Set `networking.dhcpcd.extraConfig = lib.mkForce "";` in your module to restore dhcpcd's usual behavior.
 
 Set packages and SSH access in the module. `--with` and `--ssh` conflict with `--nixos`. With `--net` or `--card`, QEMU forwards the printed port on 127.0.0.1 to guest port 22. For example, set `services.openssh.enable = true;`, configure a user with an authorized key and connect with `ssh -p 2222 user@127.0.0.1` if the printed port is 2222. A fresh disk also means fresh SSH host keys.
 
@@ -111,6 +111,14 @@ A service that needs a device node can require and order itself after the corres
 ```nix
 systemd.services.example.unitConfig.X-Epitaph-DefaultBarriers = "systemd";
 ```
+
+### DHCP at boot
+
+dhcpcd waits before its first DHCP request and router solicitation, for a random time of up to two seconds, so that machines that start together do not all ask at once. `network-online.target` and every service behind it wait too. `nixos/network.nix` puts `nodelay` first in `networking.dhcpcd.extraConfig`, which makes dhcpcd ask at once, as systemd-networkd does. NixOS writes an `interface` block for each interface with a static IPv6 address before these lines, so on such a machine `nodelay` holds for the last of those interfaces only.
+
+Before dhcpcd uses a new address, it asks the network with ARP for several seconds whether another machine has it. An address that `networking.interfaces` sets as well is in use from the start. On a network whose DHCP server checks the addresses it gives out, `networking.dhcpcd.extraConfig = "noarp";` leaves the question out. That also turns off dhcpcd's fallback to a link-local address.
+
+To get dhcpcd's defaults back, set `networking.dhcpcd.extraConfig = lib.mkForce "";`.
 
 ## Compiled activation
 
