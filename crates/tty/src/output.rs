@@ -4,8 +4,9 @@ use abi::{LocalFlags, OutputFlags, Termios};
 
 use crate::termios::{is_continuation, is_control, Modes};
 
-/// What the queue holds at most, so that a terminal nobody reads from
-/// cannot take all memory with echoes. Those past it are lost, as on Linux.
+/// What waits at most, here and on the line, so that a terminal nobody reads
+/// from cannot take all memory with echoes. Those past it are lost, as on
+/// Linux.
 pub const LIMIT: usize = 4 * crate::OUTPUT_CAPACITY;
 
 /// The transmit stream: written bytes and echoes, after output processing,
@@ -13,6 +14,8 @@ pub const LIMIT: usize = 4 * crate::OUTPUT_CAPACITY;
 #[derive(Debug, Default)]
 pub(crate) struct Output {
     queue: VecDeque<u8>,
+    /// What a line with a queue of its own took and has yet to send.
+    pub(crate) on_line: usize,
     /// The terminal cursor column the queued bytes leave behind, for erasing tabs.
     pub(crate) column: usize,
 }
@@ -20,6 +23,11 @@ pub(crate) struct Output {
 impl Output {
     pub(crate) fn len(&self) -> usize {
         self.queue.len()
+    }
+
+    /// How much waits, here and on the line.
+    pub(crate) fn unsent(&self) -> usize {
+        self.queue.len() + self.on_line
     }
 
     pub(crate) fn clear(&mut self) {
@@ -32,7 +40,8 @@ impl Output {
 
     /// Queues `byte` with `OPOST` processing.
     pub(crate) fn put(&mut self, termios: &Termios, byte: u8) {
-        if self.queue.len() >= LIMIT {
+        // A newline may take two.
+        if self.unsent() + 2 > LIMIT {
             return;
         }
         if termios.oflag(OutputFlags::OPOST) {
