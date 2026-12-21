@@ -40,9 +40,8 @@ pub enum Test {
 }
 
 pub(super) fn store_path(path: &str) -> bool {
-    path.strip_prefix("/nix/store/").is_some_and(|rest| {
-        rest.contains('/') && rest.split('/').all(|s| !matches!(s, "" | "." | ".."))
-    })
+    path.strip_prefix("/nix/store/")
+        .is_some_and(|rest| rest.split('/').all(|s| !matches!(s, "" | "." | "..")))
 }
 
 fn string(value: &Value) -> Option<&str> {
@@ -183,6 +182,8 @@ mod tests {
 
     #[test]
     fn validates_before_running_any_steps() {
+        // A writeShellScript derivation is itself an executable store file.
+        assert!(decode(r#"[["run","/nix/store/pkg-script",["script"]]]"#).is_some());
         let data = r#"[1,"unit",3,{},[]]"#;
         assert!(Program::decode(data, "unit", 3).is_some());
         assert!(Program::decode(data, "edited", 3).is_none());
