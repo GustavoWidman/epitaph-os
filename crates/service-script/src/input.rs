@@ -3,26 +3,30 @@ use std::ffi::OsString;
 use std::io;
 use std::os::unix::ffi::OsStringExt;
 
-/// An error leaves the variables alone. The end of the input does not.
-pub(super) fn read(
-    raw: bool,
-    nul: bool,
-    ifs: &[u8],
-    names: usize,
-) -> io::Result<(i32, Vec<OsString>)> {
-    let mut bytes = Vec::new();
-    let mut escaped = Vec::new();
+/// Input up to a delimiter, with a mark for each escaped byte.
+pub(super) struct Line {
+    bytes: Vec<u8>,
+    escaped: Vec<bool>,
+}
+
+fn byte() -> io::Result<Option<u8>> {
+    let mut byte = 0u8;
+    // SAFETY: a single byte is writable until read returns.
+    let count = crate::sys::retry(|| {
+        crate::sys::check(unsafe { libc::read(0, (&mut byte as *mut u8).cast(), 1) } as i32)
+    })?;
+    Ok((count != 0).then_some(byte))
+}
+
+pub(super) fn line(raw: bool, nul: bool) -> io::Result<(i32, Line)> {
+    let mut line = Line {
+        bytes: Vec::new(),
+        escaped: Vec::new(),
+    };
     let mut quote = false;
     let delimiter = if nul { 0 } else { b'\n' };
     let status = loop {
-        let mut byte = 0u8;
-        // SAFETY: a single byte is writable until read returns.
-        let count = crate::sys::retry(|| {
-            crate::sys::check(unsafe { libc::read(0, (&mut byte as *mut u8).cast(), 1) } as i32)
-        })?;
-        if count == 0 {
-            break 1;
-        }
+        let Some(byte) = byte()? else { break 1 };
         if !quote && byte == delimiter {
             break 0;
         }
@@ -34,43 +38,106 @@ pub(super) fn read(
             continue;
         }
         if !(quote && byte == b'\n') {
-            bytes.push(byte);
-            escaped.push(quote);
+            line.bytes.push(byte);
+            line.escaped.push(quote);
         }
         quote = false;
     };
-    if names == 0 {
-        return Ok((status, vec![OsString::from_vec(bytes)]));
+    Ok((status, line))
+}
+
+/// The elements for readarray, which takes an error for the end. A string
+/// ends at a null byte in any case.
+pub(super) fn lines(nul: bool, strip: bool) -> Vec<OsString> {
+    let delimiter = if nul { 0 } else { b'\n' };
+    let mut lines = Vec::new();
+    let mut text = Vec::new();
+    let mut push = |text: &mut Vec<u8>| {
+        let mut line = std::mem::take(text);
+        if let Some(end) = line.iter().position(|b| *b == 0) {
+            line.truncate(end);
+        }
+        lines.push(OsString::from_vec(line));
+    };
+    while let Ok(Some(byte)) = byte() {
+        if byte != delimiter {
+            text.push(byte);
+            continue;
+        }
+        if !strip {
+            text.push(byte);
+        }
+        push(&mut text);
     }
-    let sep = |i: usize| i < bytes.len() && !escaped[i] && ifs.contains(&bytes[i]);
-    let ws = |i: usize| sep(i) && b" \t\n".contains(&bytes[i]);
-    let mut at = 0;
-    let mut result = Vec::new();
-    for index in 0..names {
-        while ws(at) {
+    if !text.is_empty() {
+        push(&mut text);
+    }
+    lines
+}
+
+impl Line {
+    fn separator(&self, at: usize, ifs: &[u8]) -> bool {
+        at < self.bytes.len() && !self.escaped[at] && ifs.contains(&self.bytes[at])
+    }
+
+    fn blank(&self, at: usize, ifs: &[u8]) -> bool {
+        self.separator(at, ifs) && b" \t\n".contains(&self.bytes[at])
+    }
+
+    fn skip_blanks(&self, mut at: usize, ifs: &[u8]) -> usize {
+        while self.blank(at, ifs) {
             at += 1;
         }
-        let start = at;
-        while at < bytes.len() && !sep(at) {
-            at += 1;
+        at
+    }
+
+    /// The end of the field at `start`, and the start of the next one.
+    fn field(&self, start: usize, ifs: &[u8]) -> (usize, usize) {
+        let mut end = start;
+        while end < self.bytes.len() && !self.separator(end, ifs) {
+            end += 1;
         }
-        let mut end = at;
-        while ws(at) {
-            at += 1;
+        let mut next = self.skip_blanks(end, ifs);
+        if self.separator(next, ifs) {
+            next += 1;
         }
-        if sep(at) {
-            at += 1;
+        (end, self.skip_blanks(next, ifs))
+    }
+
+    fn text(&self, start: usize, end: usize) -> OsString {
+        OsString::from_vec(self.bytes[start..end].to_vec())
+    }
+
+    pub(super) fn whole(&self) -> OsString {
+        self.text(0, self.bytes.len())
+    }
+
+    pub(super) fn fields(&self, ifs: &[u8]) -> Vec<OsString> {
+        let mut result = Vec::new();
+        let mut at = self.skip_blanks(0, ifs);
+        while at < self.bytes.len() {
+            let (end, next) = self.field(at, ifs);
+            result.push(self.text(at, end));
+            at = next;
         }
-        while ws(at) {
-            at += 1;
-        }
-        if index + 1 == names && at < bytes.len() {
-            end = bytes.len();
-            while end > start && ws(end - 1) {
-                end -= 1;
+        result
+    }
+
+    /// Exactly `count` fields. The last one takes the rest of the line.
+    pub(super) fn split(&self, ifs: &[u8], count: usize) -> Vec<OsString> {
+        let mut result = Vec::new();
+        let mut at = self.skip_blanks(0, ifs);
+        for index in 0..count {
+            let (mut end, next) = self.field(at, ifs);
+            if index + 1 == count && next < self.bytes.len() {
+                end = self.bytes.len();
+                while end > at && self.blank(end - 1, ifs) {
+                    end -= 1;
+                }
             }
+            result.push(self.text(at, end));
+            at = next;
         }
-        result.push(OsString::from_vec(bytes[start..end].to_vec()));
+        result
     }
-    Ok((status, result))
 }

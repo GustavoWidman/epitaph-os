@@ -55,6 +55,21 @@ USES = ["echo one >&3", 'echo two >&"$A"', "tool x >&$A", "tool copy <&3", 'read
         'tool z >${unset:=out}; echo "$unset"', "echo z >a >$x", "tool z >a >$x", 'tool z >$((n += 1)); echo "$n"',
         "( : ) >${unset:=out}; echo $unset", "echo z >&3 >&-", "tool z 5>&4 4>&3 3>&5", "<$x; echo $?", ">$x; echo $?",
         "tool copy <out", 'z=$(<out); echo "$z"', "echo q >out 2>&1 >&2", "echo q | { tool copy >&3; tool fds; }"]
+FILLS = ["a=(@ b)", "a=()", "a=(@)", "a+=(@)", "a+=(@ '' \"$x\")", "readarray -t a <<<@", "mapfile a <<<@",
+         "readarray -t a < <(echo @; printf 'b c')", "readarray -d '' -t a < <(printf 'x\\0y z\\n\\0')",
+         "readarray -d '' a < <(echo @)", "read -ra a <<<@", "read -r -a a <a", "IFS=: read -ra a <<<@",
+         'a+=("${a[@]}")', 'a=("${a[@]}" @)', "declare -a a", "declare -a a=(@)", "declare b", "declare b=@",
+         "while read -r i; do a+=(\"$i\"); done < <(echo @; echo two)", "readarray -t a </dev/null"]
+READS = ['echo "${#a[@]}" "${#a[*]}"', 'tool "${a[@]}"', 'for i in "${a[@]}"; do echo "$i"; done', 'echo "${a[*]}"',
+         'echo "$a" "${a[0]}" "${a[1]}" "${a[7]}"', 'if (( ${#a[@]} > 1 )); then echo many; fi', 'x=${a[1]}; echo "$x"',
+         '[[ ${#a[@]} -gt 0 && ${a[0]} == a* ]] && echo some', 'printf "<%s>" "${a[@]}"', 'IFS=,; echo "${a[*]}"',
+         'echo "$b" "$?"', 'x=$(tool "${a[@]}"); echo "$x"', 'echo "${#a}" "${a:-none}"', 'echo "$((a + 1))"']
+PIPES = ["tool copy < <(@)", "cat_ <(@)", "tool --x=<(@) <(@)", "while read -r i; do echo \"$i\"; tool fds; done < <(@)",
+         "{ tool copy; tool fds; } < <(@)", "h <(@)", "read -r i < <(@); echo \"$i$?\"", "exec 3< <(@); tool copy <&3",
+         "x=$(tool copy < <(@)); echo \"$x$?\"", "if tool copy < <(@); then echo yes; fi", "tool copy < <(tool copy < <(@))",
+         "( tool copy < <(@); )", "tool copy < <(@) | tool copy", "! tool copy < <(@)", "tool z < <(@) >out"]
+BODIES = ["echo @", "false; echo after", "exit 3", "tool ignored", "tool fds", "echo \"$x$?\"", "x=in; echo \"$x\"", "f; echo x",
+          "tool raw", "echo one; echo two", "( false; echo sub )", "set +e; false; echo on", 'echo "$unset"; echo unset']
 CONTEXTS = [
     "@ #", "(@ #)\n#", "{ @ #; } || echo caught\n#", "x=$(@ #); echo \"$x$?\"\n#",
     "if @ false; then :; fi; #", "if [ -f a ]; then @ else @ fi; #",
@@ -291,12 +306,26 @@ class Grammar:
         if self.rng.randrange(4):
             group = pick([self.expansion, self.expansion, self.tests, self.arithmetic,
                           self.printing, self.reading, self.shell, self.options,
-                          self.descriptors])
+                          self.descriptors, self.arrays, self.processes])
             header = pick(["", "", "#strict\n", "#strict\n", "set -x\n"])
             value = shlex.quote(pick(VALUES))
             setup = pick([f"x={value}", f"export x={value}", f"x=$(printf %s {value})", "unset x"])
             return header + setup + "\np=$(printf %s " + shlex.quote(pick(VALUES)) + ")\nn=2\ni=one\n" + group() + pick(["", "\necho \"$?$x\""])
         return self.compound()
+
+    def arrays(self):
+        pick = self.rng.choice
+        fills = [pick(FILLS).replace("@", self.word(1)) + pick([";", "\n", ' || echo "$?";']) for _ in range(self.rng.randint(1, 3))]
+        reads = "; ".join(pick(READS) for _ in range(self.rng.randint(1, 3)))
+        return self.placed(" ".join(fills), reads)
+
+    def processes(self):
+        pick = self.rng.choice
+        command = pick(PIPES)
+        while "@" in command:
+            command = command.replace("@", pick(BODIES).replace("@", self.word(1)), 1)
+        return "h() { tool copy <\"$1\"; tool fds; }\n" + self.placed(
+            pick(["", pick(SETTINGS) + ";"]), command.replace("cat_ ", "tool cat ") + pick(["", "; echo \"$?\"; tool fds"]))
 
     def options(self):
         """Change options in one of the places that shares or isolates

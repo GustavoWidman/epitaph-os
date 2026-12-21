@@ -160,7 +160,10 @@ fn steps(list: &[Step], arch: Personality, all: &impl Fn(&[Sysno]) -> bool) -> b
         Step::Pipeline(_, members) => {
             in_child() && all(&[pipe2, duplicate]) && members.iter().all(|m| nested(m))
         }
-        Step::Read(..) => all(&[read]),
+        Step::Read(..) | Step::ReadArray(..) | Step::ReadFields(..) => all(&[read]),
+        Step::Elements(..) | Step::Element(..) | Step::Count(..) => true,
+        Step::Process(_, body) => in_child() && all(&[pipe2, duplicate, prlimit64]) && nested(body),
+        Step::Processes(body) => all(&[wait4]) && nested(body),
         Step::ReadFile(..) => all(&[open_file, read, fstat, lseek]),
         Step::TestArgs(_) => all(&[
             faccessat2,
@@ -280,6 +283,16 @@ mod tests {
             let redirected = r#"[["redirect",true,[[">",1,"out"]],[["status",0]]]]"#;
             assert!(!permits(redirected, open));
             assert!(permits(redirected, "pipe2"));
+            let process = r#"[["processes",[["process","@1",[["status",0]]]]]]"#;
+            for call in ["pipe2", "wait4", dup] {
+                assert!(!permits(process, call));
+            }
+            for step in [
+                r#"[["read-array","a","%1",false,true]]"#,
+                r#"[["read-fields","a","%1",false,false,null]]"#,
+            ] {
+                assert!(!permits(step, "read"));
+            }
             let opened = r#"[["open",[["fd",["<>",0,"file"]]]]]"#;
             let closed = r#"[["open",[[null,[">&",3,"-"]]]]]"#;
             for call in [open, dup] {

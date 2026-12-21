@@ -1,5 +1,6 @@
 //! Status is separate from leaving the current shell. The compiler marks
 //! each errexit site after inlining functions in their calling context.
+mod arrays;
 mod parameter;
 
 use super::expand::{self, glob, locale};
@@ -7,7 +8,7 @@ use super::{Expanded, Failure, Step as _, Variables, EXEC};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 
-use super::process::{child, pipeline};
+use super::process::{child, pipeline, Substitution};
 use super::redirect::{Access, Redirect, Saved};
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -25,6 +26,7 @@ type Frame = BTreeMap<String, (Option<OsString>, bool)>;
 
 struct Shell<F, L> {
     fields: BTreeMap<String, Vec<OsString>>,
+    processes: Vec<Substitution>,
     name: OsString,
     pid: u32,
     frames: Vec<Frame>,
@@ -54,6 +56,7 @@ pub(super) fn run(
     let mut shell = Shell {
         env,
         fields: BTreeMap::new(),
+        processes: Vec::new(),
         name: name.into(),
         pid: std::process::id(),
         jump: None,
@@ -141,8 +144,8 @@ where
         let mut result = Vec::new();
         for word in words {
             if let Word::Fields(name) = word {
-                let fields = self.fields.get(name).ok_or_else(|| Self::unbound(name))?;
-                result.extend(fields.iter().cloned());
+                // An array without an assignment has no elements.
+                result.extend(self.fields.get(name).into_iter().flatten().cloned());
             } else {
                 result.push(self.expand(word)?);
             }
@@ -370,6 +373,14 @@ where
         self.exported.remove(key);
     }
 
+    fn separators(&self, ifs: Option<&Word>) -> Result<OsString, Failure> {
+        Ok(ifs
+            .map(|w| self.expand(w))
+            .transpose()?
+            .or_else(|| self.value("IFS").map(OsStr::to_owned))
+            .unwrap_or_else(|| " \t\n".into()))
+    }
+
     fn leave_function(&mut self) {
         for (name, (value, export)) in self.frames.pop().unwrap_or_default() {
             self.unset(&name);
@@ -579,14 +590,8 @@ where
                 result?
             }
             Step::Read(raw, nul, ifs, names) => {
-                let ifs = ifs
-                    .as_ref()
-                    .map(|w| self.expand(w))
-                    .transpose()?
-                    .or_else(|| self.value("IFS").map(OsStr::to_owned))
-                    .unwrap_or_else(|| " \t\n".into());
-                let read = super::input::read(*raw, *nul, ifs.as_bytes(), names.len());
-                let (code, values) = match read {
+                let ifs = self.separators(ifs.as_ref())?;
+                let (code, line) = match super::input::line(*raw, *nul) {
                     Ok(read) => read,
                     Err(error) => {
                         let _ = writeln!(io::stderr(), "read: {error}");
@@ -594,8 +599,9 @@ where
                     }
                 };
                 if names.is_empty() {
-                    self.set("REPLY", values.into_iter().next().unwrap_or_default());
+                    self.set("REPLY", line.whole());
                 } else {
+                    let values = line.split(ifs.as_bytes(), names.len());
                     for (name, value) in names.iter().zip(values) {
                         self.set(name, value);
                     }
@@ -694,6 +700,38 @@ where
             Step::Array(name) => {
                 self.env.remove(OsStr::new(name));
                 0
+            }
+            Step::Elements(name, slot, words) => {
+                let values = self.arguments(words)?;
+                self.elements(name, slot, values);
+                0
+            }
+            Step::Element(dest, name, slot, index) => {
+                self.element(dest, name, slot, *index)?;
+                self.status
+            }
+            Step::Count(dest, name, slot) => {
+                self.count(dest, name, slot)?;
+                self.status
+            }
+            Step::ReadArray(name, slot, nul, strip) => {
+                self.elements(name, slot, super::input::lines(*nul, *strip));
+                0
+            }
+            Step::ReadFields(name, slot, raw, nul, ifs) => {
+                self.read_fields(name, slot, *raw, *nul, ifs.as_ref())?
+            }
+            Step::Process(slot, body) => {
+                let process = Substitution::start(|| self.child_body(body))?;
+                self.set(slot, process.path());
+                self.processes.push(process);
+                self.status
+            }
+            Step::Processes(body) => {
+                let before = self.processes.len();
+                let result = self.sequence(body);
+                self.processes.truncate(before);
+                result?
             }
             Step::File(op, path) => i32::from(!(self.test)(*op, &self.expand(path)?)),
             Step::Compare(op, a, b, double) => {

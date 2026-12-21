@@ -176,7 +176,8 @@ class Words(Options):
 
 
     def redirect_target(self, word):
-        words = self.word(self.tilde(word))
+        with self.processes():
+            words = self.word(self.tilde(word))
         if len(words) == 1 and not is_list(words[0]):
             return words[0]
         slot = self.slot()
@@ -283,6 +284,8 @@ class Words(Options):
             for text in self.braces(parts[0]["Value"]):
                 fields.extend(self.word({"Parts": [{"Type": "Lit", "Value": text}]}))
             return self.charge(fields)
+        if any(part["Type"] == "ProcSubst" for part in parts):
+            return [join([self.process(part) if part["Type"] == "ProcSubst" else self.quoted(part) for part in parts])]
         start = len(self.program)
         try:
             if not assignment and "IFS" in self.variables and any(
@@ -297,7 +300,62 @@ class Words(Options):
         return self.charge(result)
 
 
+    def quoted(self, part):
+        """Expand a part next to a process substitution."""
+        if part["Type"] not in ("Lit", "SglQuoted", "DblQuoted"):
+            raise Keep("process substitution in a split word")
+        return join(self.word({"Parts": [part]}))
+
+
+    @contextmanager
+    def processes(self):
+        """Allow process substitutions in the words of a command, which
+        closes their pipes when it ends."""
+        saved, self.spawns = self.spawns, True
+        try:
+            yield
+        finally:
+            self.spawns = saved
+
+
+    def process(self, part):
+        if not self.spawns or part["Op"] != "<(" or not part.get("Stmts"):
+            raise Keep("process substitution")
+        if self.tracing():
+            # It writes its trace while the command runs.
+            raise Keep("trace of a process substitution")
+        self.spawned = True
+        slot = self.slot()
+        saved = self.variables.copy()
+        # In a condition, only one in the words ignores errexit, too.
+        self.level += 1
+        body = self.isolated(part["Stmts"], self.ignored and self.simple_words)
+        self.level -= 1
+        self.variables = saved
+        self.program.append(["process", slot, body])
+        return [[slot]]
+
+
+    def element(self, part, name, quoted):
+        """Expand something other than all elements of a run-time array."""
+        index = literal(part["Index"])
+        slot = self.slot()
+        if part.get("Length") and index in ("@", "*"):
+            self.program.append(["count", slot, name, self.dynamic[name]])
+        elif any(key in part for key in ("Length", "Exp", "Repl", "Slice", "Excl")):
+            raise Keep("array expansion")
+        elif index == "*" and quoted:
+            self.program.append(["special", slot, "*", self.arrays[name]])
+        elif re.fullmatch("0|[1-9][0-9]{0,8}", index):
+            self.program.append(["element", slot, name, self.dynamic[name], int(index)])
+        else:
+            raise Keep("array expansion")
+        return [[slot]]
+
+
     def expand(self, part, quoted):
+        if "Index" in part and part.get("Param", {}).get("Value") in self.dynamic:
+            return self.element(part, part["Param"]["Value"], quoted)
         name = parameter(part)
         if part["Type"] == "ArithmExp":
             slot = self.slot()
@@ -335,7 +393,8 @@ class Words(Options):
 
     def arguments(self, cmd):
         previous, self.snapshot = self.snapshot, self.snapshot or mutates(cmd.get("Args", []))
-        words = super().arguments(dict(cmd, Args=list(map(self.tilde, cmd.get("Args", [])))))
+        with self.processes():
+            words = super().arguments(dict(cmd, Args=list(map(self.tilde, cmd.get("Args", [])))))
         self.snapshot = previous
         return words
 

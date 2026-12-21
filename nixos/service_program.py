@@ -3,12 +3,12 @@
 import re
 
 from job_script import BUILTINS, KEYWORDS, Keep, echo, join, parse, simple
-from service_redirects import Redirects
+from service_arrays import READERS, Arrays, dynamic_arrays
 from service_words import contains, mutates, reads
 from snippets import literal
 
 
-class Compiler(Redirects):
+class Compiler(Arrays):
     def lines(self, stmts):
         """Bash reads a script line by line and skips the rest of a line
         after an arithmetic error in an expansion, even with errexit."""
@@ -33,6 +33,9 @@ class Compiler(Redirects):
         capture = False
         for i, arg in enumerate(args):
             name = arg["Name"]["Value"]
+            if name in self.dynamic and "Array" in arg and "Index" not in arg and len(args) == 1:
+                self.assign_array(arg, name)
+                return
             self.assignable(name)
             if "Array" in arg and not self.depth and len(args) == 1:
                 self.declare_array({"Variant": {"Value": "declare"}, "Args": [
@@ -71,7 +74,9 @@ class Compiler(Redirects):
         flagged = variant == "declare" and args and literal(args[0].get("Value", {})) == "-x"
         if flagged:
             variant, args = ("local" if self.calls else "export"), args[1:]
-        if variant not in ("local", "export") or not args:
+        if variant == "declare" and args and not any("Name" not in arg or "Array" in arg for arg in args):
+            variant = "local" if self.calls else "plain"
+        if variant not in ("local", "export", "plain") or not args:
             if stmt.get("Redirs"):
                 raise Keep("redirected declaration")
             self.declare_array(cmd)
@@ -98,41 +103,29 @@ class Compiler(Redirects):
                     self.scopes[-1].add(name)
                 if value is not None and words[0] == "export":
                     self.trace("assign", [value], name + "=")
-                self.program.append([variant, name, value])
+                if variant == "plain":
+                    # Declaring a name without a value does nothing to it.
+                    self.program.append(["status", 0] if value is None else ["set", name, value, "ok"])
+                    if value is None:
+                        continue
+                else:
+                    self.program.append([variant, name, value])
                 if variant == "local" and flagged:
                     self.program.append(["export", name, None])
                 self.change(name)
         self.program.extend([["redirect", self.checked, redirects, body]] if redirects else body)
 
-    def declare_array(self, cmd, bare=False):
-        args = cmd.get("Args", [])
-        if (self.depth or cmd["Variant"]["Value"] != "declare" or len(args) != 2
-                or literal(args[0].get("Value", {})) != "-a" or "Array" not in args[1]
-                or any(key in args[1] for key in ("Append", "Index"))):
-            raise Keep("unsupported declaration")
-        name = args[1]["Name"]["Value"]
-        self.assignable(name)
-        if self.tracing() and not bare:
-            raise Keep("trace of an array declaration")
-        self.trace("text", [f"{name}=({' '.join(self.unparsed(e) for e in args[1]['Array'].get('Elems', []))})"]
-                   if self.tracing() else [])
-        if name in self.variables:
-            raise Keep("array reassignment")
-        values = []
-        for elem in args[1]["Array"].get("Elems", []):
-            if "Index" in elem:
-                raise Keep("indexed array assignment")
-            values.extend(self.word(elem["Value"]))
-        if any(not isinstance(v, str) for v in values):
-            slot, length = self.slot("%"), self.slot()
-            self.program.append(["values", slot, length, values])
-            self.lengths[name] = [[length]]
-            values = [[[slot]]]
-        self.arrays[name] = values
-        self.empty_arrays.add(name)
-        self.program.append(["array", name])
-
     def statement(self, stmt):
+        outer, self.spawned = self.spawned, False
+        start = len(self.program)
+        self.command_steps(stmt)
+        if self.spawned:
+            body = self.program[start:]
+            del self.program[start:]
+            self.program.append(["processes", body])
+        self.spawned = outer
+
+    def command_steps(self, stmt):
         self.remaining -= 1
         if self.remaining < 0:
             raise Keep("too many inlined commands")
@@ -271,6 +264,8 @@ class Compiler(Redirects):
         mode = "run" if self.checked else "try"
         if name in ("test", "["):
             self.emit(self.test_command(args))
+        elif name in READERS:
+            self.read_array(args)
         elif name == "read":
             self.read(args, pairs[0][1] if pairs else None)
         elif name == "printf":
@@ -322,25 +317,6 @@ class Compiler(Redirects):
         else:
             raise Keep(f"builtin or keyword {name}")
 
-    def read(self, args, ifs):
-        raw = nul = False
-        while args and isinstance(args[0], str) and args[0].startswith("-"):
-            option = args.pop(0)
-            if option == "-r":
-                raw = True
-            elif option == "-d" and args and args.pop(0) == "":
-                nul = True
-            elif option == "--":
-                break
-            else:
-                raise Keep("read option")
-        for name in args or ["REPLY"]:
-            if not isinstance(name, str):
-                raise Keep("dynamic read name")
-            self.assignable(name)
-            self.change(name)
-        self.emit(["read", raw, nul, ifs, args])
-
     def external(self, argv, stmt, pairs):
         path = self.resolve(argv[0])
         if pairs and reads(stmt.get("Redirs", []), {key for key, _ in pairs}):
@@ -370,6 +346,7 @@ def compile_program(text, shell, environment, coreutils, resolve):
     try:
         stmts, options = parse(text, shell)
         compiler = Compiler(text, environment, coreutils, options, resolve, shell)
+        compiler.declare_dynamic(dynamic_arrays(stmts))
         compiler.lines(stmts)
 
         def bounded(steps, depth=0):
@@ -381,7 +358,7 @@ def compile_program(text, shell, environment, coreutils, resolve):
                 if op == "param":
                     bounded(args[-2], depth + 1)
                 elif op in ("check", "group", "not", "sub", "capture", "for", "function",
-                            "environment", "redirect", "assign", "line"):
+                            "environment", "redirect", "assign", "line", "process", "processes"):
                     bounded(args[-1], depth + 1)
                 elif op in ("when", "&&", "||", "while", "until", "pipe"):
                     for body in (args[1] if op == "pipe" else args):

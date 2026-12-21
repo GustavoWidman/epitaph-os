@@ -54,11 +54,13 @@ class Tests(Words):
         kind = expr.get("Type")
         if kind == "Word":
             for part in expr.get("Parts", []):
-                if "Index" in part or "[" in part.get("Value", ""):
+                if "Index" in part and not part.get("Length") or "[" in part.get("Value", ""):
                     raise Keep("array subscript in arithmetic")
             text = join(self.word(expr, True))
             if isinstance(text, str) and text in SPECIAL:
                 raise Keep("special arithmetic variable")
+            if isinstance(text, str) and text in self.arrays:
+                raise Keep("array in arithmetic")
             words.append((expr["Pos"]["Offset"], expr["End"]["Offset"], text))
             return text
         if kind == "ParenArithm":
@@ -209,7 +211,7 @@ class Tests(Words):
                     pieces = [operand] if isinstance(operand, str) else operand
                     if any(isinstance(piece, str) and "[" in piece for piece in pieces):
                         raise Keep("array subscript in arithmetic")
-                    if isinstance(operand, str) and any(key in SPECIAL for key in re.findall(r"\b[a-zA-Z_]\w*\b", operand)):
+                    if isinstance(operand, str) and any(key in SPECIAL or key in self.arrays for key in re.findall(r"\b[a-zA-Z_]\w*\b", operand)):
                         raise Keep("special arithmetic variable")
                 for key in self.variables:
                     self.change(key)

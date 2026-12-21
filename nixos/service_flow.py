@@ -39,6 +39,10 @@ class Flow(Tests):
             self.program.append(["nounset"])
         self.params = []
         self.arrays = {}
+        self.dynamic = {}
+        # Whether the current command may start a process to read from, and
+        # whether it has.
+        self.spawns = self.spawned = False
         self.lengths = {}
         self.serial = 0
         self.remaining = 8192
@@ -79,9 +83,10 @@ class Flow(Tests):
             elif self.ambiguous and "errexit" in self.options:
                 raise Keep("errexit in a substitution inside a condition")
         words, self.simple_words = self.simple_words, False
+        spawns, self.spawns = self.spawns, False
         returns, self.returns = self.returns, None
         body = self.block(statements, ignored)
-        self.simple_words = words
+        self.simple_words, self.spawns = words, spawns
         self.returns = returns
         path, self.loops, self.level, self.ambiguous = saved
         self.resume(path)
@@ -176,6 +181,7 @@ class Flow(Tests):
         name = loop["Name"]["Value"]
         self.assignable(name)
         items = []
+        self.spawns = False
         for word in map(self.tilde, loop.get("Items", [])):
             pattern = literal(word)
             if re.search(r"[*?\[]", pattern) and "noglob" not in self.options:

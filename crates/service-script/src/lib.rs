@@ -183,6 +183,7 @@ fn test(op: Test, path: &OsStr) -> bool {
 // A command may handle it and finish normally. A signal sent to the
 // command alone is just status 130, like any other signalled exit.
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+static IGNORED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn interrupt(_: libc::c_int) {
     INTERRUPTED.store(true, Ordering::Relaxed);
@@ -193,7 +194,19 @@ pub fn default_sigpipe() -> Result<(), Failure> {
 }
 
 fn on_interrupt(handler: libc::sighandler_t) -> Result<(), Failure> {
+    if IGNORED.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     disposition(libc::SIGINT, handler)
+}
+
+/// The processes of a substitution do not see interrupts, and neither do
+/// the programs they start.
+fn ignore_interrupts() -> Result<(), Failure> {
+    disposition(libc::SIGINT, libc::SIG_IGN)?;
+    disposition(libc::SIGQUIT, libc::SIG_IGN)?;
+    IGNORED.store(true, Ordering::Relaxed);
+    Ok(())
 }
 
 fn disposition(signal: libc::c_int, handler: libc::sighandler_t) -> Result<(), Failure> {

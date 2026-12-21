@@ -13,6 +13,7 @@ let
         "service_tests"
         "service_flow"
         "service_redirects"
+        "service_arrays"
         "service_program"
         "unit_scripts"
       ];
