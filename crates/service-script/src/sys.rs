@@ -1,7 +1,7 @@
 //! Unix process and descriptor operations shared with the service manager.
 use std::ffi::{CString, OsStr};
 use std::io;
-use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use unit::manager::Pid;
 use unit::value::Exit;
@@ -77,7 +77,13 @@ pub fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
         for fd in pair {
             set_cloexec(fd, true)?;
         }
-        Ok(fds)
+        // A script can close its standard descriptors. A pipe must not
+        // take their place.
+        let private = |fd: OwnedFd| match fd.as_raw_fd() {
+            0..=2 => dup_above(fd.as_raw_fd(), 3),
+            _ => Ok(fd),
+        };
+        Ok((private(fds.0)?, private(fds.1)?))
     }
 }
 

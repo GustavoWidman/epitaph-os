@@ -18,6 +18,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use redirect::Redirect;
 use unit::config::program::{Mode, Program, Test};
 use unit::value::Exit;
 use unit::words::Environment;
@@ -25,7 +26,6 @@ use unit::words::Environment;
 pub mod sys;
 
 type Variables = BTreeMap<OsString, OsString>;
-type Redirect = unit::config::program::Redirect<OsString>;
 
 enum Expanded {
     External {
@@ -131,36 +131,12 @@ pub fn run_named<S: Into<OsString>>(
         test,
         |mode, command, redirects, env, tmp| {
             let Expanded::External { path, argv, tail } = command else {
-                let saved = match redirect::save(redirects, tmp) {
-                    Ok(saved) => saved,
-                    Err(error) => {
-                        let _ = writeln!(io::stderr(), "redirection: {error}");
-                        return Ok(Exit::Status(1));
-                    }
-                };
-                let code = if let Expanded::Echo(text) = command {
-                    echo(text)
-                } else {
-                    0
-                };
-                saved
-                    .restore()
-                    .step(EXEC, || "restore descriptors".into())?;
-                return Ok(Exit::Status(code));
+                return Ok(Exit::Status(match command {
+                    Expanded::Echo(text) => echo(text),
+                    _ => 0,
+                }));
             };
             let explicit = matches!(mode, Mode::Exec | Mode::TryExec);
-            if explicit || *tail {
-                // A failed redirect on a conditional exec can resume this
-                // shell, including its original environment and descriptors.
-                if mode == Mode::TryExec {
-                    if let Err(error) = redirect::try_exec(redirects, tmp) {
-                        let _ = writeln!(io::stderr(), "redirection: {error}");
-                        return Ok(Exit::Status(1));
-                    }
-                } else if !redirect(redirects, tmp) {
-                    return Ok(Exit::Status(1));
-                }
-            }
             // Bash decrements SHLVL when a command replaces its shell.
             // Only an explicit exec omits the command path in _.
             if explicit {
@@ -184,14 +160,6 @@ fn echo(text: &[u8]) -> i32 {
         return 1;
     }
     0
-}
-
-fn redirect(redirects: &[Redirect], tmp: &OsStr) -> bool {
-    if let Err(error) = redirect::apply(redirects, tmp) {
-        let _ = writeln!(io::stderr(), "redirection: {error}");
-        return false;
-    }
-    true
 }
 
 fn test(op: Test, path: &OsStr) -> bool {
@@ -263,7 +231,8 @@ fn launch(
             let _ = writeln!(io::stderr(), "{}", failure.problem);
             sys::exit(EXEC);
         }
-        if !redirect(redirects, tmp) {
+        if let Err(error) = redirect::apply(redirects, tmp) {
+            let _ = writeln!(io::stderr(), "redirection: {error}");
             sys::exit(1);
         }
         let failure = execute(path, argv, env);

@@ -550,37 +550,44 @@ class Evaluator:
         return words[0]
 
     def redirects(self, stmt):
-        def descriptor(value):
-            if not re.fullmatch("[0-9]{1,9}", value):
-                raise Keep("unsupported descriptor")
-            return int(value)
+        return [step for redirect in stmt.get("Redirs", []) for step in self.redirect(redirect)]
 
-        result = []
-        for redirect in stmt.get("Redirs", []):
-            op = redirect["Op"]
-            fd = descriptor(redirect.get("N", {}).get("Value", "0" if op.startswith("<") else "1"))
-            if op in ("<<", "<<-", "<<<"):
-                if op == "<<<":
-                    data = join([*self.word(redirect["Word"], assignment=True), "\n"])
-                else:
-                    data = self.document(redirect)
-                result.append(["here", fd, data])
-                continue
-            target = self.redirect_target(redirect["Word"])
-            if op == ">&":
-                if not isinstance(target, str):
-                    raise Keep("dynamic descriptor")
-                result.append([op, fd, descriptor(target)])
-            elif op in ("<", ">", ">>", "&>"):
-                if isinstance(target, str) and target.startswith(("/dev/tcp/", "/dev/udp/", "/dev/fd/", "/proc/")):
-                    raise Keep("special redirection path")
-                if op == "&>":
-                    result.extend([[">", 1, target], [">&", 2, 1]])
-                else:
-                    result.append([op, fd, target])
-            else:
-                raise Keep("unsupported redirection")
-        return result
+    def descriptor(self, value):
+        # Bash reads the script from 255 and moves out of the way of a
+        # redirect to it.
+        if not re.fullmatch("[0-9]{1,3}", value) or int(value) > 250:
+            raise Keep("unsupported descriptor")
+        return int(value)
+
+    def redirect(self, redirect):
+        op = redirect["Op"]
+        fd = self.descriptor(redirect.get("N", {}).get("Value", "0" if op.startswith("<") else "1"))
+        if op in ("<<", "<<-", "<<<"):
+            if op == "<<<":
+                return [["here", fd, join([*self.word(redirect["Word"], assignment=True), "\n"])]]
+            return [["here", fd, self.document(redirect)]]
+        target = self.redirect_target(redirect["Word"])
+        if op in (">&", "<&"):
+            if not isinstance(target, str):
+                return self.duplicate(op, fd, target)
+            if target == "-":
+                return [[">&", fd, "-"]]
+            if re.fullmatch("[0-9]+", target):
+                return [[">&", fd, self.descriptor(target)]]
+            if op == "<&" or fd != 1 or not target or target.endswith("-"):
+                raise Keep("unsupported descriptor")
+            op = "&>"
+        if isinstance(target, str) and target.startswith(("/dev/tcp/", "/dev/udp/", "/dev/fd/", "/proc/")):
+            raise Keep("special redirection path")
+        if op in ("&>", "&>>"):
+            return [[op[1:], 1, target], [">&", 2, 1]]
+        if op not in ("<", ">", ">>", "<>", ">|"):
+            raise Keep("unsupported redirection")
+        # Nothing here sets noclobber, the only difference of >|.
+        return [[">" if op == ">|" else op, fd, target]]
+
+    def duplicate(self, op, fd, target):
+        raise Keep("dynamic descriptor")
 
     def statement(self, stmt):
         line = stmt["Pos"]["Line"]

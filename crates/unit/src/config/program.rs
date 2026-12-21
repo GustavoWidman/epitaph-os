@@ -41,6 +41,9 @@ pub enum Step {
     Function(Vec<Step>),
     Pipeline(bool, Vec<Vec<Step>>),
     Redirect(bool, Vec<Redirect<Word>>, Vec<Step>),
+    /// Redirects that last. A name takes the number the shell chooses, or
+    /// has the number to close.
+    Open(Vec<(Option<String>, Redirect<Word>)>),
     Read(bool, bool, Option<Word>, Vec<String>),
     Local(String, Option<Word>),
     Export(String, Option<Word>),
@@ -152,7 +155,12 @@ pub enum Redirect<W = String> {
     Read(i32, W),
     Write(i32, W),
     Append(i32, W),
+    ReadWrite(i32, W),
     Dup(i32, i32),
+    /// A run-time number, or a dash to close. The flag marks `>&`, which
+    /// also takes a file for both standard output and error.
+    DupWord(i32, W, bool),
+    Close(i32),
     Here(i32, W),
 }
 
@@ -282,7 +290,15 @@ fn redirect(value: &Value) -> Option<Redirect<Word>> {
         "<" => Redirect::Read(fd, word(target)?),
         ">" => Redirect::Write(fd, word(target)?),
         ">>" => Redirect::Append(fd, word(target)?),
-        ">&" => Redirect::Dup(fd, descriptor(target)?),
+        "<>" => Redirect::ReadWrite(fd, word(target)?),
+        ">&" if string(target) == Some("-") => Redirect::Close(fd),
+        op @ (">&" | "<&") => match descriptor(target) {
+            Some(from) => Redirect::Dup(fd, from),
+            None => match word(target)? {
+                word @ Word::Parts(_) => Redirect::DupWord(fd, word, op == ">&"),
+                _ => return None,
+            },
+        },
         "here" => Redirect::Here(fd, word(target)?),
         _ => return None,
     })
@@ -438,6 +454,18 @@ fn decode_steps(value: &Value, depth: usize, root: &str) -> Option<Vec<Step>> {
             ("pipe", [Value::Bool(fail), Value::Array(parts)]) if parts.len() >= 2 => {
                 Step::Pipeline(*fail, parts.iter().map(nested).collect::<Option<_>>()?)
             }
+            ("open", [Value::Array(list)]) => Step::Open(
+                list.iter()
+                    .map(|entry| match entry {
+                        Value::Array(fields) => match fields.as_slice() {
+                            [Value::Null, r] => Some((None, redirect(r)?)),
+                            [name, r] => Some((Some(variable(name)?), redirect(r)?)),
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .collect::<Option<_>>()?,
+            ),
             ("redirect", [Value::Bool(checked), Value::Array(list), body]) => Step::Redirect(
                 *checked,
                 list.iter().map(redirect).collect::<Option<_>>()?,
@@ -682,7 +710,8 @@ impl Program {
                     | Step::Parameter(_)
                     | Step::Match(..)
                     | Step::Print(..)
-                    | Step::Trace(..) => Some(true),
+                    | Step::Trace(..)
+                    | Step::Open(_) => Some(true),
                     Step::Run(Mode::Exec, ..) => None,
                     // A redirect may fail before replacement.
                     Step::Run(Mode::TryExec, ..) => Some(ran),
@@ -791,10 +820,34 @@ mod tests {
             r#"[["return",256]]"#,
             r#"[["read",false,true,null,["x=y"]]]"#,
             r#"[["redirect",true,[["<",0]],[]]]"#,
+            r#"[["redirect",true,[[">&",3,null]],[]]]"#,
+            r#"[["redirect",true,[["<",-1,"x"]],[]]]"#,
+            r#"[["open",[["-",[">",1,"x"]]]]]"#,
+            r#"[["open",[[null,["<&"]]]]]"#,
+            r#"[["open",[[">",1,"x"]]]]"#,
             r#"[["environment",[["bad?","x"]],[]]]"#,
         ] {
             assert!(decode(invalid).is_none(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn decodes_descriptors() {
+        let program = decode(
+            r#"[["open",[["A",[">",1,"x"]],[null,[">&",3,"-"]],[null,["<&",0,[["A"]]]],
+                [null,[">&",1,[["A"]]]],[null,["<>",5,"x"]],["A",[">&",1,"-"]]]]]"#,
+        )
+        .unwrap();
+        let name = Word::Parts(vec![Part::Variable("A".into())]);
+        let expected = Step::Open(vec![
+            (Some("A".into()), Redirect::Write(1, "x".into())),
+            (None, Redirect::Close(3)),
+            (None, Redirect::DupWord(0, name.clone(), false)),
+            (None, Redirect::DupWord(1, name, true)),
+            (None, Redirect::ReadWrite(5, "x".into())),
+            (Some("A".into()), Redirect::Close(1)),
+        ]);
+        assert_eq!(program.steps(), [expected]);
     }
 
     #[test]

@@ -12,6 +12,7 @@ let
         "service_words"
         "service_tests"
         "service_flow"
+        "service_redirects"
         "service_program"
         "unit_scripts"
       ];

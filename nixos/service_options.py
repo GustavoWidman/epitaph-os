@@ -21,6 +21,7 @@ class Options(Evaluator):
 
     ignored = False
     dead = False
+    deferred = False
     level = 1
 
     @property

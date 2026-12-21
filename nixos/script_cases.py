@@ -37,6 +37,28 @@ SETTINGS = ["set -e", "set +e", "set -u", "set +u", "set -x", "set +x", "set -f"
             "set +o noglob", "shopt -s nullglob", "shopt -u nullglob dotglob",
             "shopt -s inherit_errexit", "shopt -u inherit_errexit", "shopt -s dotglob"]
 QUERIES = ["shopt -q nullglob", "shopt -pq inherit_errexit", "shopt -q dotglob nullglob"]
+OPENS = ["{A}>out", "{A}<a", "{B}>&1", "{A}>>out", "{B}<>out", "3>out", "9>>out", "3<&0", "4>&1", "5<>out",
+         "3>|out", ">out", ">>out", "2>&1", "200>out", "10>out", "<a", "&>out", "&>>out", "3>missing/a",
+         "{A}>missing/a", "3>a 4>missing/a", "3>out {B}>&3", "{A}<a 5<&$A", "{A}>@", "3>@", "3<@", "3>&$A",
+         "3>&@", ">&@", "3>&1 >out", "<missing", "4>out 4>&3", "3<<<@", "{A}<<<@", ">& out"]
+CLOSES = ["3>&-", "3<&-", "{A}>&-", "{B}<&-", "9>&-", "{x}>&-", ">&-", "<&-", "4>&- 3>&-", "3>&$x"]
+USES = ["echo one >&3", 'echo two >&"$A"', "tool x >&$A", "tool copy <&3", 'read -r i <&3; echo "$?$i"',
+        "tool fds", 'echo "$A $B"', "tool fds 3>&-", "tool fds 5>&1", "tool fds 200>&1 12>&200",
+        "{ tool fds; echo in; } 4>out", "{ echo x >&4; tool fds >&4; } 4>&1", "f 3>out", "( tool fds; echo sub >&3 ) 3>&1",
+        'x=$(echo cap >&3; tool fds); echo "$x"', "echo p | tool copy >&$B", "tool copy <&$A",
+        'while read -r i <&"$A"; do echo "$i"; break; done', "echo z >&$x", "tool z >&$x", "tool copy <>out",
+        'tool z >${unset:=out}; echo "$unset"', "echo z >a >$x", "tool z >a >$x", 'tool z >$((n += 1)); echo "$n"',
+        "( : ) >${unset:=out}; echo $unset", "echo z >&3 >&-", "tool z 5>&4 4>&3 3>&5", "<$x; echo $?", ">$x; echo $?",
+        "tool copy <out", 'z=$(<out); echo "$z"', "echo q >out 2>&1 >&2", "echo q | { tool copy >&3; tool fds; }"]
+CONTEXTS = [
+    "@ #", "(@ #)\n#", "{ @ #; } || echo caught\n#", "x=$(@ #); echo \"$x$?\"\n#",
+    "if @ false; then :; fi; #", "if [ -f a ]; then @ else @ fi; #",
+    "for i in 1 2; do @ # ; @ done; #", "while true; do @ break; done; #",
+    "case a in a) @ ;; *) @ ;; esac; #", "g() { @ return 0; }; g; #",
+    "g() { [ -f z ] && { @ return 1; }; @ }; g; #", "echo a | { @ tool copy; }; #",
+    "{ @ } >out; #", "g() { @ #; }; g || echo caught; #", "@ true && @ #",
+    "[ -f z ] && { @ exit 1; }; #", "until [ -f a ]; do @ exit; done; #",
+]
 
 
 class Grammar:
@@ -247,7 +269,8 @@ class Grammar:
         pick = self.rng.choice
         if self.rng.randrange(4):
             group = pick([self.expansion, self.expansion, self.tests, self.arithmetic,
-                          self.printing, self.reading, self.shell, self.options])
+                          self.printing, self.reading, self.shell, self.options,
+                          self.descriptors])
             header = pick(["", "", "#strict\n", "#strict\n", "set -x\n"])
             value = shlex.quote(pick(VALUES))
             setup = pick([f"x={value}", f"export x={value}", f"x=$(printf %s {value})", "unset x"])
@@ -262,17 +285,33 @@ class Grammar:
         effect = pick(["false; echo here", 'echo "$unset"; echo here', "false | true; echo here",
                        "tool z* a*", self.statement(1), "x=$(false; echo a); echo \"$x\"",
                        "f; echo here", "{ f; } || echo no", "(false; echo a); echo here"])
-        where = pick([
-            "@ #", "(@ #)\n#", "{ @ #; } || echo caught\n#", "x=$(@ #); echo \"$x$?\"\n#",
-            "if @ false; then :; fi; #", "if [ -f a ]; then @ else @ fi; #",
-            "for i in 1 2; do @ # ; @ done; #", "while true; do @ break; done; #",
-            "case a in a) @ ;; *) @ ;; esac; #", "g() { @ return 0; }; g; #",
-            "g() { [ -f z ] && { @ return 1; }; @ }; g; #", "echo a | { @ tool copy; }; #",
-            "{ @ } >out; #", "g() { @ #; }; g || echo caught; #", "@ true && @ #",
-            "[ -f z ] && { @ exit 1; }; #", "until [ -f a ]; do @ exit; done; #",
-        ])
+        return self.placed(change, effect)
+
+    def placed(self, change, effect):
         effect = "{ " + effect + "\n}"
-        return "f() { false; echo in; }\n" + where.replace("@", change).replace("#", effect)
+        return "f() { false; echo in; }\n" + self.rng.choice(CONTEXTS).replace("@", change).replace("#", effect)
+
+    def descriptors(self):
+        """Open and close descriptors which outlive the command, and look
+        at them from the shell and from its children."""
+        pick = self.rng.choice
+
+        def target():
+            word = self.word(1)
+            return "out" + word if "/" in word and word != "dir/*" else word
+
+        def use():
+            return "; ".join(pick(USES) for _ in range(self.rng.randint(1, 2)))
+
+        change = ""
+        for _ in range(self.rng.randint(1, 3)):
+            change += "exec " + pick(OPENS + CLOSES).replace("@", target()) + "; "
+            if self.rng.randrange(3) == 0:
+                change += use() + "; "
+        effect = use()
+        if self.rng.randrange(2):
+            effect += "\nexec " + pick(CLOSES + OPENS).replace("@", target()) + "\n" + use()
+        return self.placed(change, effect)
 
     def compound(self):
         pick = self.rng.choice

@@ -395,9 +395,12 @@ esac
                     self.assertEqual(errors, bash.stderr)
                 self.assertEqual(path.read_bytes() if path.exists() else None, content)
 
-        for body in ["tool <<EOF", "exec >out", "tool >$unknown",
+        for body in ["tool <<EOF", "exec >$unknown", "tool >$unknown",
                      "tool <<EOF\n$unknown\nEOF", "tool <<<$(bad)",
-                     "tool >&-", "tool <&3", "tool >/dev/tcp/example/1"]:
+                     "exec 255>out", "tool 3>&2-", "tool {A}>out", "exec {A}>$file {PATH}>out",
+                     "{ exec {A}>out; } >out", "{ exec 200>out; } >out", "exec 3>&255",
+                     "exec 2>&-", "exec <&-", "x=$(echo 1); exec >&$x", "f() { :; }; f >&-", "exec 3<&word", "exec {A}>&$file",
+                     "tool >/dev/tcp/example/1"]:
             with self.subTest(body=body), self.assertRaises(Keep):
                 convert(PLAIN + body + "\n", SHELL, closure, settings, "ExecStartPre", "", runtime=True)
 
@@ -413,6 +416,7 @@ case "$1" in
   big) printf '%100000s' z ;;
   copy) {shutil.which("cat")} ;;
   env) echo "$x" ;;
+  fds) for fd in 0 1 2 3 4 5 6 9 10 11 12 13 200; do {{ : >&$fd; }} 2>/dev/null && echo "fd $fd"; done ;;
   *) printf '<%s>\\n' "$@" ;;
 esac
 """)
@@ -440,32 +444,13 @@ esac
                         path.write_text(script)
                         result = subprocess.run([shell, path], input=STDIN, cwd=cwd, env=env,
                                                 capture_output=True)
-                    out, status = result.stdout, result.returncode
-                    errors = result.stderr.replace(os.fsencode(path) + b":", os.fsencode(shell) + b":")
-                    errors = errors.replace(os.fsencode(path), b"bash")
+                    out, errors, status = result.stdout, result.stderr, result.returncode
                     if "tool bytes" in script:
                         errors = b"".join(line for line in errors.splitlines(True)
                                           if b"ignored null byte" not in line)
                 else:
                     errors = bytearray()
                     out, status = run_program(program, env, errors, cwd, STDIN)
-                tree = {p.relative_to(cwd): (p.stat().st_mode, p.read_bytes() if p.is_file() else None)
-                        for p in cwd.rglob("*")}
-                # Compare Bash's own diagnostics by cause, ignoring shell
-                # name, line number and the platform's errno formatting.
-                # Bash pretty-prints a multi-line substitution in the
-                # diagnostic for an ambiguous redirect.
-                if (expanded or generated) and b"ambiguous redirect" in errors:
-                    errors = re.sub(rb"(?ms)^([^:\n]+: line \d+: )[^\n]*\$\("
-                                    rb"(?:(?!^[^:\n]+: line \d+: ).)*?\)[^\n]*: ambiguous redirect$",
-                                    rb"\1ambiguous redirect", bytes(errors))
-
-                # Bash also embeds the operand twice in arithmetic errors.
-                if (expanded or generated) and b"arithmetic syntax error" in errors:
-                    errors = re.sub(rb'(?ms)^([^:\n]+: line \d+: )(?:(?!^[^:\n]+: line \d+: ).)*?'
-                                    rb': arithmetic syntax error: [^\n]*\(error token is ".*?"\)$',
-                                    rb"\1arithmetic syntax error", bytes(errors))
-
                 markers = (b"integer expected", b"missing/file:", b"division by 0")
                 if expanded or generated:
                     markers += (b"unbound variable", b"ambiguous redirect", b"binary operator expected",
@@ -481,7 +466,7 @@ esac
                     if generated:
                         # Retain both the parameter's name and any custom
                         # error message. Bash prefixes them with a location.
-                        if b"unbound variable" not in line:
+                        if b"unbound variable" not in line and b"ambiguous" not in line:
                             param = re.fullmatch(rb"[^:\n]+: line \d+: (x: .*)\n", line)
                             if param:
                                 return param[1] + b"\n"
@@ -490,18 +475,43 @@ esac
                         # Shell-generated diagnostics include a location and
                         # platform-specific phrasing. Tool stderr stays exact.
                         if line.startswith(os.fsencode(shell) + b":") or line.startswith(b"bash:") or line.startswith(
-                                (b"test:", b"redirection:", b"ambiguous redirect", b"arithmetic expression:")) or b"unbound variable" in line:
+                                (b"test:", b"echo:", b"read:", b"redirection:", b"ambiguous redirect", b"arithmetic expression:")) or b"unbound variable" in line:
                             return b"<shell error>\n"
                     for marker in markers:
                         if marker in line:
                             return marker + b"\n"
                     return line
-                lines = list(map(diagnostic, bytes(errors).splitlines(True)))
+                def clean(text):
+                    """Compare Bash's own diagnostics by cause, wherever a
+                    redirect sent them, ignoring shell name, line number and
+                    the platform's errno formatting."""
+                    if program is None:
+                        text = text.replace(os.fsencode(path) + b":", os.fsencode(shell) + b":")
+                        text = text.replace(os.fsencode(path), b"bash")
+                    # Bash pretty-prints a multi-line substitution in the
+                    # diagnostic for an ambiguous redirect.
+                    if (expanded or generated) and b"ambiguous redirect" in text:
+                        text = re.sub(rb"(?ms)^([^:\n]+: line \d+: )[^\n]*\$\("
+                                      rb"(?:(?!^[^:\n]+: line \d+: ).)*?\)[^\n]*: ambiguous redirect$",
+                                      rb"\1ambiguous redirect", bytes(text))
+                    # Bash also embeds the operand twice in arithmetic errors.
+                    if (expanded or generated) and b"arithmetic syntax error" in text:
+                        text = re.sub(rb'(?ms)^([^:\n]+: line \d+: )(?:(?!^[^:\n]+: line \d+: ).)*?'
+                                      rb': arithmetic syntax error: [^\n]*\(error token is ".*?"\)$',
+                                      rb"\1arithmetic syntax error", bytes(text))
+                    # A truncated file which a descriptor still points into
+                    # starts with a hole as long as what was written before.
+                    lines = ((line, line.lstrip(b"\0")) for line in bytes(text).splitlines(True))
+                    return [(b"\0" if line != rest else b"") + diagnostic(rest) for line, rest in lines]
+
+                lines = clean(errors)
                 if "|" in script and any(line.startswith(b"+ ") for line in lines):
                     # The members of a pipeline trace concurrently.
                     lines.sort()
                 errors = b"".join(lines)
-                return status, out.replace(os.fsencode(cwd), b"<cwd>"), errors, tree
+                tree = {p.relative_to(cwd): (p.stat().st_mode, b"".join(clean(p.read_bytes())) if p.is_file() else None)
+                        for p in cwd.rglob("*")}
+                return status, b"".join(clean(out)).replace(os.fsencode(cwd), b"<cwd>"), errors, tree
 
         def compare(body):
             header = STRICT if body.startswith("#strict\n") else PLAIN
@@ -863,6 +873,31 @@ esac
             '#strict\nunset x; echo "${x?required}"',
         ], expanded=True)
 
+    def test_descriptors(self):
+        cases = [
+            'exec {A}>out; echo "$A"; tool fds; echo hi >&$A; tool x >&"$A"; exec {A}>&-; tool fds; tool copy <out',
+            'exec {A}>out {B}>&1; echo "$A $B"; exec {A}>&-; exec {A}<a; echo "$A"; tool copy <&$A',
+            'exec 3>&1; { exec 3>out; tool fds; } 3>a; echo hi >&3; f() { exec 4>&1; }; f 5>a; echo hi >&4; tool fds',
+            'exec 3>out; exec 3>a {A}>z; echo "$A"; exec 4>q {A}>zz 5>missing/a || echo "$? $A"; tool fds',
+            'exec 3<a; exec 3<missing || echo "$?"; read -r i <&3; echo "$i"; exec 3<&-; read -r i <&3; echo "$?"',
+            '#strict\nexec 3>missing/a; echo no', '#strict\nexec {A}>&-; echo no', 'A=x; exec {A}>&-; echo "$?"',
+            'x=$(exec {A}>out; echo "$A"; tool fds); echo "$x"; ( exec {A}>out; echo "$A"; ); echo a | exec 3>out; tool fds',
+            'exec >out; echo one; tool two; exec >&2; exec <out; read -r i; exec 1>z; echo "$i"',
+            'exec 3>&1 >out 2>&1; tool fail || :; echo hi >&3; exec >&3 3>&-; exec {A}>&1; echo z >&-; read -r i <&- || echo no; tool copy <out; tool fds',
+            'exec <a; exec 200>out; tool fds; echo hi >&200; exec 200>&-; exec 10>out; exec {A}>z; echo "$A"',
+            'unset u v; tool z >${u:=out}; echo "$u"; echo z >${u:=out}; echo "$u"; ( : ) >${v:=out}; echo "$v"',
+            '#strict\nunset u; tool z >"$u" || echo "$?"; <"$u" || echo "$?"; ( : ) >"$u" || echo "$?"; echo z >"$u"; echo no',
+            '#strict\nunset u; z=$(<"$u") || echo "$?"; exec 3>z 4>"$u"; echo no',
+            'unset u; echo z >z >"$u"; tool z >zz >$u; echo z >&$u || echo "$?"; tool q >y >"$(tool x >&2; echo u)"',
+            'x=3; exec 3>&1; echo hi >&$x; x=-; echo hi >&$x || echo "$?"; x=file; echo hi >&$x; tool copy <file; x=$(echo no); echo z 3>&"$x"',
+            'exec 5<>out; echo hi >&5; tool copy <out; echo one >|out; echo two &>>out; tool copy <out; echo x >& out; tool copy <out',
+            'for i in a b; do exec {A}>"$i"; echo "$A"; done; while read -r i <&3; do echo "$i"; done 3<a',
+            'f() { exec {A}>"$1.lock"; echo "$A"; tool fds; exec {A}>&-; }; f one; f two; if f three; then tool fds; fi',
+            'set -x; exec {A}>out; exec 3>&1; tool x >&$A; exec {A}>&- 3>&-; >z; <a; ( echo a ) >out',
+            'x=$(echo 1); echo hi 3>&1 >&"$x"; exec 4<<<"$x word" 5<<END\n$x\nEND\ntool copy <&4; tool copy <&5',
+        ]
+        self.differential(cases, generated=len(cases))
+
     def test_unsafe_control_flow(self):
         for body in [
             'set', 'set -', 'set -o', 'set -v', 'set -C', 'set -- a', 'set +o', 'shopt', 'shopt -s extglob',
@@ -1062,6 +1097,10 @@ esac
         self.assertEqual(set(service_tests.FILE_TESTS) | {"-n", "-z"}, set(script_cases.DOUBLE))
         self.assertTrue(set(script_cases.DOUBLE) <= set(script_cases.UNARY))
         self.assertTrue(set(script_cases.COMPARE) <= set(script_cases.BINARY))
+
+        redirects = " ".join(script_cases.OPENS + script_cases.CLOSES)
+        for operator in ("<", ">", ">>", "<>", ">|", "<&", ">&", "&>", "&>>", "<<<"):
+            self.assertRegex(redirects, rf"(?<![<>&]){re.escape(operator)}(?![<>&|])")
 
     def test_generated(self):
         seed = int(os.environ.get("SCRIPT_SEED", "33891"))
