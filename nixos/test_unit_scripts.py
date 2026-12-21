@@ -1628,13 +1628,16 @@ esac
         for path in [*files, self.bin, self.tool]:
             for op in ("-e", "-f", "-d", "-h", "-L", "-s", "-r", "-w", "-x"):
                 bodies.append(f'if [ {op} "{path}" ]; then tool 0 yes; else tool 0 no; fi')
-        for body in bodies:
-            with self.subTest(body=body):
+        cases = [(body, {}) for body in bodies]
+        # The process may already be in a shell.
+        cases += [(body, {"SHLVL": level}) for body in bodies[:6] for level in ("0", "1", "42", "998")]
+        for body, extra in cases:
+            with self.subTest(body=body, extra=extra):
                 script = PLAIN + body + "\n"
-                bash = subprocess.run([shutil.which("bash")], input=script.encode(), env=env,
+                bash = subprocess.run([shutil.which("bash")], input=script.encode(), env=env | extra,
                                       capture_output=True)
                 program = convert(script, SHELL, closure, settings, "ExecStartPre", "", runtime=True)
-                self.assertEqual(run_program(encode("", 1, program), env),
+                self.assertEqual(run_program(encode("", 1, program), env | extra),
                                  (bash.stdout, bash.returncode), bash.stderr.decode())
 
 
