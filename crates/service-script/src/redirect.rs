@@ -1,14 +1,31 @@
-//! Temporary shell redirects and permanent command redirects.
+//! Redirects of the shell itself and of the commands it starts.
 
 use std::fs::{self, File, OpenOptions, Permissions};
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-use super::Redirect;
 use crate::sys;
-use std::ffi::{CString, OsStr};
+use std::ffi::{CString, OsStr, OsString};
+
+pub(super) enum Access {
+    Read,
+    Write,
+    Append,
+    ReadWrite,
+}
+
+/// A redirect whose words are expanded.
+pub(super) enum Redirect {
+    Open(RawFd, Access, OsString),
+    Here(RawFd, OsString),
+    Dup(RawFd, RawFd),
+    Close(RawFd),
+    /// The words did not expand to a target. Bash finds out only after
+    /// it has applied the redirects in front of this one.
+    Fail(String),
+}
 
 /// Keep the private exec acknowledgement out of both sides of every dup.
 pub(super) fn protect(mut writer: OwnedFd, redirects: &[Redirect]) -> io::Result<OwnedFd> {
@@ -16,10 +33,8 @@ pub(super) fn protect(mut writer: OwnedFd, redirects: &[Redirect]) -> io::Result
         let fd = writer.as_raw_fd();
         match r {
             Redirect::Dup(to, from) => *to == fd || *from == fd,
-            Redirect::Read(to, _)
-            | Redirect::Write(to, _)
-            | Redirect::Append(to, _)
-            | Redirect::Here(to, _) => *to == fd,
+            Redirect::Open(to, ..) | Redirect::Here(to, _) | Redirect::Close(to) => *to == fd,
+            Redirect::Fail(_) => false,
         }
     }) {
         writer = sys::dup_above(writer.as_raw_fd(), writer.as_raw_fd() + 1)?;
@@ -81,103 +96,133 @@ pub(super) fn duplicate(source: RawFd, destination: RawFd) -> io::Result<()> {
     sys::check(unsafe { libc::dup2(source, destination) }).map(drop)
 }
 
-/// Preserve destinations until every redirect of a conditional exec has
-/// succeeded. Protected copies must never become sources of later dups.
-pub(super) fn try_exec(redirects: &[Redirect], tmp: &OsStr) -> io::Result<()> {
-    save(redirects, tmp).map(drop)
+fn close(fd: RawFd) {
+    // SAFETY: redirects own the descriptors of the script. No Rust owner
+    // has this number.
+    unsafe { libc::close(fd) };
 }
 
+enum Source {
+    File(OwnedFd),
+    Fd(RawFd),
+    Closed,
+}
+
+impl Redirect {
+    /// The destination and what to put there. Nothing to do is None.
+    fn source(&self, tmp: &OsStr) -> io::Result<Option<(RawFd, Source)>> {
+        Ok(Some(match self {
+            // Bash treats n>&n as a no-op even if n is closed.
+            Redirect::Dup(to, from) if to == from => return Ok(None),
+            Redirect::Dup(to, from) => (*to, Source::Fd(*from)),
+            Redirect::Close(fd) => (*fd, Source::Closed),
+            Redirect::Here(to, data) => (*to, Source::File(document(data.as_bytes(), tmp)?)),
+            Redirect::Fail(problem) => return Err(io::Error::other(problem.clone())),
+            Redirect::Open(to, access, path) => {
+                let mut options = OpenOptions::new();
+                let options = match access {
+                    Access::Read => options.read(true),
+                    Access::Write => options.write(true).create(true).truncate(true),
+                    Access::Append => options.append(true).create(true),
+                    Access::ReadWrite => options.read(true).write(true).create(true),
+                };
+                let file = options.mode(0o666).open(path).map_err(|error| {
+                    io::Error::new(error.kind(), format!("{}: {error}", path.to_string_lossy()))
+                })?;
+                (*to, Source::File(file.into()))
+            }
+        }))
+    }
+
+    fn apply(&self, tmp: &OsStr) -> io::Result<()> {
+        match self.source(tmp)? {
+            Some((to, source)) => source.store(to),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Source {
+    fn store(self, to: RawFd) -> io::Result<()> {
+        match self {
+            Source::File(file) if file.as_raw_fd() == to => {
+                sys::set_cloexec(file.into_raw_fd(), false)
+            }
+            Source::File(file) => duplicate(file.as_raw_fd(), to),
+            Source::Fd(from) => duplicate(from, to)
+                .map_err(|error| io::Error::new(error.kind(), format!("{from}: {error}"))),
+            Source::Closed => {
+                close(to);
+                Ok(())
+            }
+        }
+    }
+}
+
+pub(super) fn apply(redirects: &[Redirect], tmp: &OsStr) -> io::Result<()> {
+    redirects.iter().try_for_each(|r| r.apply(tmp))
+}
+
+/// Bash puts copies of replaced descriptors, and descriptors it chooses
+/// for the script, at this number or above.
+const BASE: RawFd = 10;
+
+/// How to undo redirects of the shell itself, in the order applied.
+/// Dropping it makes them permanent.
+#[derive(Default)]
 pub(super) struct Saved(Vec<(RawFd, Option<OwnedFd>)>);
 
-pub(super) fn save(redirects: &[Redirect], tmp: &OsStr) -> io::Result<Saved> {
-    let mut saved = Vec::new();
-    for r in redirects {
-        let fd = match r {
-            Redirect::Read(fd, _)
-            | Redirect::Write(fd, _)
-            | Redirect::Append(fd, _)
-            | Redirect::Here(fd, _)
-            | Redirect::Dup(fd, _) => *fd,
-        };
-        if saved.iter().any(|(other, _)| *other == fd) {
-            continue;
-        }
-        let copy = match sys::dup_above(fd, 10) {
-            Ok(copy) => Some(protect(copy, redirects)?),
-            Err(e) if e.raw_os_error() == Some(libc::EBADF) => None,
-            Err(e) => return Err(e),
-        };
-        saved.push((fd, copy));
-    }
-    let saved = Saved(saved);
-    if let Err(error) = apply(redirects, tmp) {
-        saved.restore()?;
-        return Err(error);
-    }
-    Ok(saved)
-}
-
 impl Saved {
+    /// A script can see the numbers of its own descriptors, and those
+    /// depend on which copies exist. Make the same ones as Bash.
+    pub(super) fn apply(&mut self, redirect: &Redirect, tmp: &OsStr) -> io::Result<()> {
+        let Some((to, source)) = redirect.source(tmp)? else {
+            return Ok(());
+        };
+        let base = match &source {
+            Source::Fd(from) if *from >= BASE => from + 1,
+            _ => BASE,
+        };
+        let copy = if matches!(&source, Source::File(file) if file.as_raw_fd() == to) {
+            None
+        } else {
+            match sys::dup_above(to, base) {
+                Ok(copy) => Some(copy),
+                Err(e) if e.raw_os_error() == Some(libc::EBADF) => None,
+                Err(e) => return Err(e),
+            }
+        };
+        self.0.push((to, copy));
+        source.store(to)
+    }
+
     pub(super) fn restore(self) -> io::Result<()> {
-        for (fd, copy) in self.0 {
+        for (fd, copy) in self.0.into_iter().rev() {
             if let Some(copy) = copy {
                 duplicate(copy.as_raw_fd(), fd)?;
             } else {
-                // SAFETY: this descriptor was closed before redirection.
-                unsafe { libc::close(fd) };
+                close(fd);
             }
         }
         Ok(())
     }
 }
 
-pub(super) fn apply(redirects: &[Redirect], tmp: &OsStr) -> io::Result<()> {
-    for redirect in redirects {
-        apply_one(redirect, tmp).map_err(|error| {
-            let target = match redirect {
-                Redirect::Read(_, path) | Redirect::Write(_, path) | Redirect::Append(_, path) => {
-                    path.to_string_lossy().into_owned()
-                }
-                Redirect::Dup(to, from) => format!("{to}>&{from}"),
-                Redirect::Here(fd, _) => format!("here-document on fd {fd}"),
-            };
-            io::Error::new(error.kind(), format!("{target}: {error}"))
-        })?;
-    }
-    Ok(())
-}
-
-fn apply_one(redirect: &Redirect, tmp: &OsStr) -> io::Result<()> {
-    let (destination, source): (_, OwnedFd) = match redirect {
-        Redirect::Dup(to, from) => {
-            // Bash treats n>&n as a no-op even if n is closed.
-            return if to == from {
-                Ok(())
-            } else {
-                duplicate(*from, *to)
-            };
-        }
-        Redirect::Here(to, data) => (*to, document(data.as_bytes(), tmp)?),
-        Redirect::Read(to, path) => (*to, File::open(path)?.into()),
-        Redirect::Write(to, path) | Redirect::Append(to, path) => {
-            let append = matches!(redirect, Redirect::Append(..));
-            let file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .mode(0o666)
-                .truncate(!append)
-                .append(append)
-                .open(path)?;
-            (*to, file.into())
-        }
-    };
-    if source.as_raw_fd() == destination {
-        sys::set_cloexec(destination, false)?;
-        let _ = source.into_raw_fd();
+/// Open the target of `{name}>target` at a number the shell chooses. It
+/// stays open even if a later redirect of the same command fails.
+pub(super) fn allocate(redirect: &Redirect, tmp: &OsStr) -> io::Result<RawFd> {
+    let copy = if let Redirect::Dup(_, from) = redirect {
+        // Bash reports this from the call as well as from the redirect.
+        sys::dup_above(*from, BASE).inspect_err(|error| {
+            let _ = writeln!(io::stderr(), "redirection: {from}: {error}");
+        })?
+    } else if let Some((_, Source::File(file))) = redirect.source(tmp)? {
+        sys::dup_above(file.as_raw_fd(), BASE)?
     } else {
-        duplicate(source.as_raw_fd(), destination)?;
-    }
-    Ok(())
+        return Err(io::Error::other("no descriptor to open"));
+    };
+    sys::set_cloexec(copy.as_raw_fd(), false)?;
+    Ok(copy.into_raw_fd())
 }
 
 #[cfg(test)]
@@ -211,7 +256,7 @@ mod tests {
             &[
                 Redirect::Here(a, "hello".into()),
                 Redirect::Dup(b, a),
-                Redirect::Read(a, "/dev/null".into()),
+                Redirect::Open(a, Access::Read, "/dev/null".into()),
             ],
             OsStr::new("/tmp"),
         )
@@ -219,9 +264,39 @@ mod tests {
         let mut result = String::new();
         second.read_to_string(&mut result).unwrap();
         assert_eq!(result, "hello");
-        let error = apply(&[Redirect::Write(a, "/".into())], OsStr::new("/tmp")).unwrap_err();
+        let error = apply(
+            &[Redirect::Open(a, Access::Write, "/".into())],
+            OsStr::new("/tmp"),
+        )
+        .unwrap_err();
         assert!(error.to_string().starts_with("/: "));
         let error = apply(&[Redirect::Dup(a, i32::MAX)], OsStr::new("/tmp")).unwrap_err();
-        assert!(error.to_string().contains(">&2147483647"));
+        assert!(error.to_string().starts_with("2147483647: "));
+    }
+
+    #[test]
+    fn undo_restores_each_descriptor_in_reverse() {
+        let mut target = File::open("/dev/null").unwrap();
+        let fd = target.as_raw_fd();
+        let tmp = OsStr::new("/tmp");
+        let mut saved = Saved::default();
+        saved.apply(&Redirect::Here(fd, "one".into()), tmp).unwrap();
+        saved.apply(&Redirect::Here(fd, "two".into()), tmp).unwrap();
+        saved.apply(&Redirect::Close(fd), tmp).unwrap();
+        assert!(sys::dup_above(fd, 0).is_err());
+        saved.restore().unwrap();
+        let mut result = String::new();
+        target.read_to_string(&mut result).unwrap();
+        assert_eq!(result, "");
+        assert!(target.metadata().unwrap().file_type().is_char_device());
+    }
+
+    #[test]
+    fn chosen_descriptors_leave_the_low_numbers_free() {
+        let open = Redirect::Open(0, Access::Read, "/dev/null".into());
+        let fd = allocate(&open, OsStr::new("/tmp")).unwrap();
+        assert!(fd >= BASE);
+        close(fd);
+        assert!(allocate(&Redirect::Dup(0, i32::MAX), OsStr::new("/tmp")).is_err());
     }
 }

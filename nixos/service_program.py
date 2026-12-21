@@ -3,12 +3,12 @@
 import re
 
 from job_script import BUILTINS, KEYWORDS, Keep, echo, join, parse, simple
-from service_flow import Flow
+from service_redirects import Redirects
 from service_words import contains, mutates, reads
 from snippets import literal
 
 
-class Compiler(Flow):
+class Compiler(Redirects):
     def assignments(self, args):
         begin = len(self.program)
         capture = False
@@ -123,11 +123,22 @@ class Compiler(Flow):
             self.program.append(["not", self.block([dict(stmt, Negated=False)], True)])
         elif not cmd and stmt.get("Redirs"):
             # A redirection alone opens the target and returns its status.
-            self.program.append(["run" if self.checked else "try", ":", "", self.redirects(stmt)])
-        elif stmt.get("Redirs") and kind not in ("CallExpr", "DeclClause"):
+            # One of standard input does so in a child.
+            if any(r.get("N", {}).get("Value", "0" if r["Op"].startswith("<") else "") == "0"
+                   for r in stmt["Redirs"]):
+                before = self.variables.copy()
+                self.emit(["sub", [*self.in_child(stmt), ["status", 0]]])
+                self.variables = before
+            else:
+                self.alone = True
+                self.program.append(["run" if self.checked else "try", ":", "", self.redirects(stmt)])
+                self.alone = False
+        elif stmt.get("Redirs") and kind not in ("CallExpr", "DeclClause", "Subshell"):
             redirects = self.redirects(stmt)
             checked, start = self.checked, self.path()
+            self.saved += 1
             body = self.block([dict(stmt, Redirs=[])], self.ignored)
+            self.saved -= 1
             if not checked:
                 # The body does not run if a target fails to open.
                 self.resume(start, self.path())
@@ -157,7 +168,10 @@ class Compiler(Flow):
             self.program.append(["group", self.block(cmd.get("Stmts", []), self.ignored)])
         elif kind == "Subshell":
             before = self.variables.copy()
-            self.emit(["sub", self.isolated(cmd.get("Stmts", []), self.ignored)])
+            saved, self.saved = self.saved, self.saved + bool(stmt.get("Redirs"))
+            redirects = self.in_child(stmt)
+            self.emit(["sub", [*redirects, *self.isolated(cmd.get("Stmts", []), self.ignored)]])
+            self.saved = saved
             self.variables = before
         elif kind == "DeclClause":
             self.declare(stmt, cmd)
@@ -191,20 +205,25 @@ class Compiler(Flow):
         with self.simple_expansion():
             pairs = self.temporary(cmd.get("Assigns", []), name)
         self.trace("words", words)
+        if name not in BUILTINS | KEYWORDS and name not in self.functions:
+            self.external(words, stmt, pairs)
+            return
+        if name == "exec" and not args:
+            self.open(stmt)
+            return
+        self.alone = name in ("echo", ":", "true", "read")
         redirects = self.redirects(stmt)
+        self.alone = False
         checked, start = self.checked, self.path()
+        self.saved += bool(redirects)
         with self.nested() as body:
-            if name in BUILTINS | KEYWORDS or name in self.functions:
-                own = name in ("echo", ":", "true", "exec")
-                self.builtin(name, args, redirects if own else [], pairs)
-                if redirects and not own:
-                    body[:] = [["redirect", checked, redirects, body[:]]]
-                    if not checked:
-                        self.resume(start, self.path())
-            else:
-                self.external(words, redirects, "run" if self.checked else "try")
-                if pairs:
-                    body[:] = [["environment", pairs, body[:]]]
+            own = name in ("echo", ":", "true", "exec")
+            self.builtin(name, args, redirects if own else [], pairs)
+        self.saved -= bool(redirects)
+        if redirects and not own:
+            body = [["redirect", checked, redirects, body]]
+            if not checked:
+                self.resume(start, self.path())
         self.program.extend(body)
 
     def temporary(self, assigns, name):
@@ -247,7 +266,8 @@ class Compiler(Flow):
         elif name in (":", "true"):
             self.program.append([mode, ":", "", redirects] if redirects else ["status", 0])
         elif name == "exec" and args and isinstance(args[0], str) and not args[0].startswith("-"):
-            self.external(args, redirects, "exec" if self.checked or not redirects else "try-exec")
+            self.program.append(["exec" if self.checked or not redirects else "try-exec",
+                                 self.resolve(args[0]), args, *([redirects] if redirects else [])])
         elif name in self.functions:
             self.call(name, args)
         elif name == "set":
@@ -302,9 +322,21 @@ class Compiler(Flow):
             self.change(name)
         self.emit(["read", raw, nul, ifs, args])
 
-    def external(self, argv, redirects, mode):
+    def external(self, argv, stmt, pairs):
         path = self.resolve(argv[0])
-        self.program.append([mode, path, argv, *([redirects] if redirects else [])])
+        if pairs and reads(stmt.get("Redirs", []), {key for key, _ in pairs}):
+            raise Keep("redirect depends on a command-local assignment")
+        redirects = self.forked_redirects(stmt)
+        if redirects is None:
+            before = self.variables.copy()
+            # The group keeps this from becoming the exec of a subshell.
+            step = ["sub", [*self.in_child(stmt), ["group", [["try", path, argv]]]]]
+            self.variables = before
+            if self.checked:
+                step = ["check", [step]]
+        else:
+            step = ["run" if self.checked else "try", path, argv, *([redirects] if redirects else [])]
+        self.program.append(["environment", pairs, [step]] if pairs else step)
 
 
 def compile_program(text, shell, environment, coreutils, resolve):

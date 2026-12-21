@@ -82,13 +82,13 @@ fn steps(list: &[Step], arch: Personality, all: &impl Fn(&[Sysno]) -> bool) -> b
     };
     let capture = || in_child() && all(&[pipe2, fstat, lseek, read, duplicate]);
     let nested = |body: &[Step]| steps(body, arch, all);
-    let redirects_allowed = |redirects: &[Redirect<Word>]| {
+    let redirects_allowed = |redirects: &[&Redirect<Word>]| {
         redirects.iter().all(|r| {
             if !all(&[duplicate]) {
                 return false;
             }
             match r {
-                Redirect::Dup(..) => true,
+                Redirect::Dup(..) | Redirect::Close(_) => true,
                 Redirect::Here(_, Word::Literal(text)) if text.is_empty() => all(&[open_file]),
                 Redirect::Here(..) => {
                     // A pipe with reduced capacity may require a
@@ -134,7 +134,12 @@ fn steps(list: &[Step], arch: Personality, all: &impl Fn(&[Sysno]) -> bool) -> b
         | Step::LiteralPattern(..)
         | Step::LiteralReplacement(..) => true,
         Step::While(_, cond, body) => nested(cond) && nested(body),
-        Step::Redirect(_, redirects, body) => redirects_allowed(redirects) && nested(body),
+        Step::Redirect(_, redirects, body) => {
+            redirects_allowed(&redirects.iter().collect::<Vec<_>>()) && nested(body)
+        }
+        Step::Open(redirects) => {
+            redirects_allowed(&redirects.iter().map(|(_, r)| r).collect::<Vec<_>>())
+        }
         Step::Function(body) | Step::Environment(_, body) | Step::Assign(body) => nested(body),
         Step::Pipeline(_, members) => {
             in_child() && all(&[pipe2, duplicate]) && members.iter().all(|m| nested(m))
@@ -181,7 +186,7 @@ fn steps(list: &[Step], arch: Personality, all: &impl Fn(&[Sysno]) -> bool) -> b
                 || (in_child() && all(&[pipe2, read]));
             launch
                 && (!matches!(command, Command::External(..)) || all(&[execve]))
-                && redirects_allowed(redirects)
+                && redirects_allowed(&redirects.iter().collect::<Vec<_>>())
         }
     })
 }
@@ -257,6 +262,12 @@ mod tests {
             let redirected = r#"[["redirect",true,[[">",1,"out"]],[["status",0]]]]"#;
             assert!(!permits(redirected, open));
             assert!(permits(redirected, "pipe2"));
+            let opened = r#"[["open",[["fd",["<>",0,"file"]]]]]"#;
+            let closed = r#"[["open",[[null,[">&",3,"-"]]]]]"#;
+            for call in [open, dup] {
+                assert!(!permits(opened, call));
+            }
+            assert!(permits(closed, open));
             let glob = r#"[["fields","%1",[["split",[["v"]]]],"/nix/store/bash",0]]"#;
             for call in [open, stat, "getdents64", "execve", "pipe2"] {
                 assert!(!permits(glob, call));

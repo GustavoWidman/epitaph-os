@@ -6,9 +6,10 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 
 use super::process::{child, pipeline};
+use super::redirect::{Access, Redirect, Saved};
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use unit::config::program::{Command, Comparison, Item, Mode, Part, Program, Redirect, Step, Word};
+use unit::config::program::{self, Command, Comparison, Item, Mode, Part, Program, Step, Word};
 use unit::value::Exit;
 
 pub(super) fn status(exit: Exit) -> i32 {
@@ -44,13 +45,7 @@ pub(super) fn run(
     env: Variables,
     name: &str,
     test: impl Fn(unit::config::program::Test, &OsStr) -> bool,
-    launch: impl FnMut(
-        Mode,
-        &Expanded,
-        &[Redirect<OsString>],
-        &mut Variables,
-        &OsStr,
-    ) -> Result<Exit, Failure>,
+    launch: impl FnMut(Mode, &Expanded, &[Redirect], &mut Variables, &OsStr) -> Result<Exit, Failure>,
 ) -> Result<i32, Failure> {
     let mut shell = Shell {
         env,
@@ -80,13 +75,7 @@ pub(super) fn run(
 impl<F, L> Shell<F, L>
 where
     F: Fn(unit::config::program::Test, &OsStr) -> bool,
-    L: FnMut(
-        Mode,
-        &Expanded,
-        &[Redirect<OsString>],
-        &mut Variables,
-        &OsStr,
-    ) -> Result<Exit, Failure>,
+    L: FnMut(Mode, &Expanded, &[Redirect], &mut Variables, &OsStr) -> Result<Exit, Failure>,
 {
     fn value(&self, name: &str) -> Option<&OsStr> {
         self.variables
@@ -193,7 +182,7 @@ where
         &mut self,
         mode: Mode,
         command: &Command<Word>,
-        redirects: &[Redirect<Word>],
+        redirects: &[program::Redirect<Word>],
         tail: bool,
     ) -> Result<i32, Failure> {
         let command = match command {
@@ -209,15 +198,25 @@ where
                 tail,
             },
         };
-        let Some(redirects) = self.redirects(redirects)? else {
-            self.stopped = matches!(mode, Mode::Run | Mode::Exec);
-            return Ok(1);
+        let tmp = self.tmp();
+        let forked = matches!(command, Expanded::External { tail: false, .. })
+            && !matches!(mode, Mode::Exec | Mode::TryExec);
+        let (redirects, saved) = if forked {
+            (self.child_redirects(redirects), Saved::default())
+        } else {
+            match self.open(redirects.iter().map(|r| (None, r)))? {
+                Some(saved) => (Vec::new(), saved),
+                None => {
+                    self.stopped = matches!(mode, Mode::Run | Mode::Exec);
+                    return Ok(i32::from(mode != Mode::Ignore));
+                }
+            }
         };
-        let tmp = self
-            .value("TMPDIR")
-            .unwrap_or(OsStr::new("/tmp"))
-            .to_owned();
-        let result = (self.launch)(mode, &command, &redirects, &mut self.env, &tmp)?;
+        let result = (self.launch)(mode, &command, &redirects, &mut self.env, &tmp);
+        saved
+            .restore()
+            .step(EXEC, || "restore descriptors".into())?;
+        let result = result?;
         if matches!(mode, Mode::Run | Mode::Exec) && result != Exit::SUCCESS {
             self.stopped = true;
         }
@@ -228,31 +227,121 @@ where
         })
     }
 
-    fn redirects(
-        &self,
-        redirects: &[Redirect<Word>],
-    ) -> Result<Option<Vec<Redirect<OsString>>>, Failure> {
-        let mut out = Vec::new();
-        for r in redirects {
-            if let Redirect::Read(_, Word::Parts(parts))
-            | Redirect::Write(_, Word::Parts(parts))
-            | Redirect::Append(_, Word::Parts(parts)) = r
-            {
-                if matches!(parts.as_slice(), [Part::Variable(key)] if self.ambiguous.contains(key))
-                {
-                    let _ = writeln!(io::stderr(), "ambiguous redirect");
+    fn tmp(&self) -> OsString {
+        self.value("TMPDIR")
+            .unwrap_or(OsStr::new("/tmp"))
+            .to_owned()
+    }
+
+    fn redirect(&self, redirect: &program::Redirect<Word>) -> Result<Vec<Redirect>, Failure> {
+        use program::Redirect as Source;
+        let ambiguous = |text: &OsStr| {
+            Redirect::Fail(format!("{}: ambiguous redirect", text.to_string_lossy()))
+        };
+        let target = |word: &Word| match word {
+            Word::Parts(parts) if matches!(parts.as_slice(), [Part::Variable(key)] if self.ambiguous.contains(key)) => {
+                Ok(None)
+            }
+            word => self.expand(word).map(Some),
+        };
+        let open = |fd: &i32, access, word: &Word| {
+            Ok(match target(word)? {
+                Some(path) => Redirect::Open(*fd, access, path),
+                None => ambiguous(OsStr::new("")),
+            })
+        };
+        Ok(vec![match redirect {
+            Source::Read(fd, w) => open(fd, Access::Read, w)?,
+            Source::Write(fd, w) => open(fd, Access::Write, w)?,
+            Source::Append(fd, w) => open(fd, Access::Append, w)?,
+            Source::ReadWrite(fd, w) => open(fd, Access::ReadWrite, w)?,
+            Source::Here(fd, w) => Redirect::Here(*fd, self.expand(w)?),
+            Source::Dup(to, from) => Redirect::Dup(*to, *from),
+            Source::Close(fd) => Redirect::Close(*fd),
+            Source::DupWord(to, w, output) => {
+                let text = target(w)?.unwrap_or_default();
+                let digits = text
+                    .to_str()
+                    .filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()));
+                match digits {
+                    Some(digits) => Redirect::Dup(*to, digits.parse().unwrap_or(-1)),
+                    None if text == "-" => Redirect::Close(*to),
+                    // Without a number, >&word is another way to write &>word.
+                    None if *output && *to == 1 && !text.is_empty() => {
+                        return Ok(vec![
+                            Redirect::Open(1, Access::Write, text),
+                            Redirect::Dup(2, 1),
+                        ]);
+                    }
+                    None => ambiguous(&text),
+                }
+            }
+        }])
+    }
+
+    /// The child of an external command expands its own redirects, so an
+    /// unset variable in them does not end this shell.
+    fn child_redirects(&self, redirects: &[program::Redirect<Word>]) -> Vec<Redirect> {
+        let mut result = Vec::new();
+        for redirect in redirects {
+            match self.redirect(redirect) {
+                Ok(redirects) => result.extend(redirects),
+                Err(error) => {
+                    result.push(Redirect::Fail(error.problem));
+                    break;
+                }
+            }
+        }
+        result
+    }
+
+    /// Redirect this shell. None if a target does not open, with the
+    /// redirects in front of it undone.
+    fn open<'a>(
+        &mut self,
+        redirects: impl Iterator<Item = (Option<&'a str>, &'a program::Redirect<Word>)>,
+    ) -> Result<Option<Saved>, Failure> {
+        let tmp = self.tmp();
+        let mut saved = Saved::default();
+        for (name, redirect) in redirects {
+            let redirects = match self.redirect(redirect) {
+                Ok(redirects) => redirects,
+                Err(error) => {
+                    saved
+                        .restore()
+                        .step(EXEC, || "restore descriptors".into())?;
+                    return Err(error);
+                }
+            };
+            for mut redirect in redirects {
+                let result = match (name, &redirect) {
+                    (Some(name), Redirect::Close(_)) => {
+                        let fd = self
+                            .value(name)
+                            .and_then(OsStr::to_str)
+                            .and_then(|v| v.trim().parse().ok())
+                            .filter(|fd| *fd >= 0);
+                        redirect = match fd {
+                            Some(fd) => Redirect::Close(fd),
+                            None => Redirect::Fail(format!("{name}: ambiguous redirect")),
+                        };
+                        saved.apply(&redirect, &tmp)
+                    }
+                    (Some(name), _) => super::redirect::allocate(&redirect, &tmp)
+                        .map(|fd| self.set(name, fd.to_string().into())),
+                    (None, _) => saved.apply(&redirect, &tmp),
+                };
+                if let Err(error) = result {
+                    // The message goes where the redirects so far send it.
+                    let _ = writeln!(io::stderr(), "redirection: {error}");
+                    saved
+                        .restore()
+                        .step(EXEC, || "restore descriptors".into())?;
                     return Ok(None);
                 }
             }
-            out.push(match r {
-                Redirect::Dup(to, from) => Redirect::Dup(*to, *from),
-                Redirect::Read(fd, w) => Redirect::Read(*fd, self.expand(w)?),
-                Redirect::Write(fd, w) => Redirect::Write(*fd, self.expand(w)?),
-                Redirect::Append(fd, w) => Redirect::Append(*fd, self.expand(w)?),
-                Redirect::Here(fd, w) => Redirect::Here(*fd, self.expand(w)?),
-            });
         }
-        Ok(Some(out))
+        Ok(Some(saved))
     }
 
     fn leave_loop(&mut self) -> bool {
@@ -329,7 +418,8 @@ where
                 let (status, bytes) = match std::fs::read(&path) {
                     Ok(bytes) => (0, bytes),
                     Err(error) => {
-                        let _ = writeln!(io::stderr(), "{}: {error}", path.to_string_lossy());
+                        let path = path.to_string_lossy();
+                        let _ = writeln!(io::stderr(), "redirection: {path}: {error}");
                         (1, Vec::new())
                     }
                 };
@@ -522,7 +612,14 @@ where
                     .transpose()?
                     .or_else(|| self.value("IFS").map(OsStr::to_owned))
                     .unwrap_or_else(|| " \t\n".into());
-                let (code, values) = super::input::read(*raw, *nul, ifs.as_bytes(), names.len());
+                let read = super::input::read(*raw, *nul, ifs.as_bytes(), names.len());
+                let (code, values) = match read {
+                    Ok(read) => read,
+                    Err(error) => {
+                        let _ = writeln!(io::stderr(), "read: {error}");
+                        return Ok(1);
+                    }
+                };
                 if names.is_empty() {
                     self.set("REPLY", values.into_iter().next().unwrap_or_default());
                 } else {
@@ -533,25 +630,19 @@ where
                 code
             }
             Step::Redirect(checked, redirects, body) => {
-                let Some(redirects) = self.redirects(redirects)? else {
+                let Some(saved) = self.open(redirects.iter().map(|r| (None, r)))? else {
                     self.stopped = *checked;
                     return Ok(1);
                 };
-                let tmp = self.value("TMPDIR").unwrap_or(OsStr::new("/tmp"));
-                match super::redirect::save(&redirects, tmp) {
-                    Ok(saved) => {
-                        let result = self.sequence(body);
-                        saved
-                            .restore()
-                            .step(EXEC, || "restore descriptors".into())?;
-                        result?
-                    }
-                    Err(error) => {
-                        let _ = writeln!(io::stderr(), "redirection: {error}");
-                        self.stopped = *checked;
-                        1
-                    }
-                }
+                let result = self.sequence(body);
+                saved
+                    .restore()
+                    .step(EXEC, || "restore descriptors".into())?;
+                result?
+            }
+            Step::Open(redirects) => {
+                let redirects = redirects.iter().map(|(name, r)| (name.as_deref(), r));
+                i32::from(self.open(redirects)?.is_none())
             }
             Step::Pipeline(fail, members) => {
                 pipeline(*fail, members, |member| self.child_body(member))?

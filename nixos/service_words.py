@@ -298,7 +298,8 @@ class Words(Options):
                 k in part for k in ("Length", "Exp", "Repl")):
             return self.parameter_op(part, key, quoted)
         value = [["IFS"]] if name == "IFS" else super().expand(part, quoted)
-        if not isinstance(value, str) and (self.snapshot or ("nounset" in self.options and name)):
+        if not isinstance(value, str) and (
+                self.snapshot or "nounset" in self.options and name and not self.deferred):
             # A later expansion can mutate this name. Under nounset even
             # a read can abort before the next substitution runs.
             slot = self.slot()
