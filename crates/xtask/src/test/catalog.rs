@@ -473,7 +473,10 @@ impl Image {
                     "test-run",
                     "native_accounts /bin/sh /etc/test-mixed-activation\n\
                      legacy_binsh /bin/sh /etc/test-legacy-binsh\n\
-                     iptables /bin/sh /etc/test-iptables\n".into(),
+                     iptables /bin/sh /etc/test-iptables\n\
+                     iptables_batches /bin/sh /etc/test-iptables-batches other\n\
+                     iptables_firewalls /bin/sh /etc/test-iptables-batches firewall\n\
+                     iptables_random /bin/sh /etc/test-iptables-batches random\n".into(),
                 ),
             ],
             Self::NixosMixedBash => vec![("test-run", "mixed_activation /bin/sh /etc/test-mixed-activation\n".into())],
@@ -623,6 +626,9 @@ impl Image {
                 "nixos::native_accounts".into(),
                 "nixos::legacy_binsh".into(),
                 "nixos::iptables".into(),
+                "nixos::iptables_batches".into(),
+                "nixos::iptables_firewalls".into(),
+                "nixos::iptables_random".into(),
             ],
             Self::NixosMixedBash => vec!["nixos::mixed_activation".into()],
             Self::NixosFallback => vec![
