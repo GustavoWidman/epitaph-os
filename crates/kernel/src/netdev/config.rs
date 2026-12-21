@@ -1435,13 +1435,24 @@ impl Draft {
         }
         if address.addr.is_ipv4() {
             self.link_mut(address.ifindex)?.conf4.settle();
+        } else if address.flags & (address_flags::NODAD | address_flags::OPTIMISTIC) == 0 {
+            // inet6_addr_add reports a manual address before DAD starts,
+            // even when interface policy lets it complete without a probe.
+            self.changes.push(Change::NewAddress(Address {
+                flags: address.flags | address_flags::TENTATIVE,
+                ..address
+            }));
         }
-        let address = self.insert_address(address);
-        self.add_address_routes(&link, &address);
-        if address.flags & address_flags::MANAGETEMPADDR != 0 {
-            self.manage_temporary(address, inet::now());
-        }
+        self.assign_address(&link, address, inet::now());
         Ok(())
+    }
+
+    fn assign_address(&mut self, link: &Link, address: Address, now: net::Instant) {
+        let address = self.insert_address(address);
+        self.add_address_routes(link, &address);
+        if address.flags & address_flags::MANAGETEMPADDR != 0 {
+            self.manage_temporary(address, now);
+        }
     }
 
     /// Puts `address`, unless the interface has it, in its place, as a
@@ -1468,13 +1479,10 @@ impl Draft {
             .addresses
             .partition_point(|a| key(a) <= key(&address));
         self.config.addresses.insert(at, address);
-        let automatic = address.protocol == address_protocol::LINK_LOCAL
-            || address.protocol == address_protocol::ROUTER
-            || address.temporary.is_some();
         let optimistic = address.flags & address_flags::OPTIMISTIC != 0;
-        if address.dad.is_none()
-            || !automatic && !optimistic
+        if address.flags & address_flags::TENTATIVE == 0
             || optimistic
+                && address.dad.is_some()
                 && self
                     .config
                     .link(address.ifindex)
@@ -1739,9 +1747,7 @@ impl Draft {
                     preferred_until: preferred,
                     ..Address::permanent(index, link.interface.name, formed, prefix.len)
                 };
-                let address = self.insert_address(address);
-                self.add_address_routes(&link, &address);
-                self.manage_temporary(address, now);
+                self.assign_address(&link, address, now);
             }
         }
     }
