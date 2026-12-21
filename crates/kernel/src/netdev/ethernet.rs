@@ -489,7 +489,10 @@ pub fn ndp_input(net: &Net, index: u32, datagram: &Datagram) {
     match message {
         Message::NeighborSolicitation { target, source } => {
             let own = config.address(index, IpAddr::V6(target)).is_some();
-            if !own && !proxied(&config, link, target) {
+            let anycast = config
+                .addresses_of(index)
+                .any(|a| a.anycast(link) == Some(target));
+            if !own && !anycast && !proxied(&config, link, target) {
                 return;
             }
             if let (false, Some(mac)) = (src.is_unspecified(), source) {
@@ -588,6 +591,12 @@ pub fn joined(config: &config::Config, index: u32, addr: Ipv6Addr) -> bool {
     let forwards = |link: &Link| link.conf6.get(V6::Forwarding) != 0;
     addr == ndp::ALL_NODES
         || addr == ndp::ALL_ROUTERS && config.link(index).is_some_and(forwards)
+        || config.link(index).is_some_and(|link| {
+            config
+                .addresses_of(index)
+                .filter_map(|a| a.anycast(link))
+                .any(|a| ndp::solicited_node(a) == addr)
+        })
         || config
             .addresses_of(index)
             .map(|a| a.addr)

@@ -248,6 +248,23 @@ impl Address {
         }
     }
 
+    /// RFC 4291 section 2.6.1, with the point-to-point exception of RFC 6164.
+    pub fn anycast(&self, link: &Link) -> Option<Ipv6Addr> {
+        let IpAddr::V6(addr) = self.addr else {
+            return None;
+        };
+        if self.prefix_len >= 127 || !link.is_up() || link.conf6.get(V6::Forwarding) == 0 {
+            return None;
+        }
+        let prefix = Ipv6Addr::from(
+            u128::from(addr)
+                & u128::MAX
+                    .checked_shl(128 - u32::from(self.prefix_len))
+                    .unwrap_or(0),
+        );
+        (!prefix.is_unspecified()).then_some(prefix)
+    }
+
     /// The IPv4 netmask.
     pub fn netmask(&self) -> Ipv4Addr {
         Ipv4Addr::from(
@@ -491,7 +508,7 @@ impl Config {
             (route.kind, hop.gateway)
         };
         let oif = match kind {
-            RouteKind::Local => LOOPBACK,
+            RouteKind::Local | RouteKind::Anycast => LOOPBACK,
             RouteKind::Unicast | RouteKind::Broadcast | RouteKind::Multicast => hop.oif,
             _ => return Err(NoRoute::Network),
         };
@@ -1048,6 +1065,27 @@ impl Draft {
                 }
                 _ => {}
             }
+            if (old.conf6.get(V6::Forwarding) != 0) != (link.conf6.get(V6::Forwarding) != 0) {
+                if link.conf6.get(V6::Forwarding) != 0 {
+                    let routes: Vec<_> = self
+                        .config
+                        .addresses_of(index)
+                        .filter_map(|a| anycast_route(&link, a))
+                        .collect();
+                    for route in routes {
+                        self.add_kernel_route(route);
+                    }
+                } else {
+                    self.drop_routes(|r| {
+                        r.oif == index
+                            && r.kind == RouteKind::Anycast
+                            && r.protocol == protocol::KERNEL
+                            && r.dst.addr().is_ipv6()
+                    });
+                }
+                self.effects
+                    .push(Effect::ReceiveMode(link.interface.clone()));
+            }
             if old.conf6.hears_routers() && !link.conf6.hears_routers() {
                 self.drop_routes(|route| {
                     route.protocol == protocol::RA && route.oif == index && route.dst.is_empty()
@@ -1525,6 +1563,14 @@ fn two_hour_rule(
     }
 }
 
+fn anycast_route(link: &Link, address: &Address) -> Option<Route> {
+    let dst = Prefix::new(address.anycast(link)?.into(), 128)?;
+    Some(Route {
+        oif: link.index(),
+        ..Route::new(table::LOCAL, dst, RouteKind::Anycast)
+    })
+}
+
 /// The routes `address` brings, as Linux's `fib_add_ifaddr` and `addrconf`
 /// add them. An address of an interface that is down brings its local
 /// route alone, and only if it is an IPv4 one.
@@ -1598,6 +1644,7 @@ fn address_routes(config: &Config, link: &Link, address: &Address) -> Vec<Route>
                 ..base
             };
             let mut routes = vec![base.clone()];
+            routes.extend(anycast_route(link, address));
             // Linux gives `::1` its local route alone.
             let subnet = prefix_route && address.protocol != address_protocol::LOOPBACK;
             let own = Prefix::masked(address.addr, address.prefix_len).filter(|_| subnet);
