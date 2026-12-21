@@ -785,6 +785,8 @@ A shell script `userspace/tests/nixos/<name>.sh` is the test `nixos::<name>`, ru
 
 `nixos::mixed_activation` boots a separate compiled disk on each kernel. Two snippets share an unexported variable across agenix's generation setup. The guest checks the order of the markers and decryption, the ID assigned at boot on a secret and a tmpfiles directory, and the ordinary Home Manager service for a user with an extra entry. One snippet deliberately fails a command. The guest checks its continuation, the later marker, the manager warning and the groups in `/run/current-system/epitaph-activation-report`. The original `nixos::activation` disk checks that the report lists no Bash group or stage 2 fallback and watches for any Bash or Perl interpreter during native activation.
 
+`nixos::legacy_binsh` checks the mixed disk's pre-merge shell layout. It verifies the directory and mode of `/bin`, the exact target of `/bin/sh` and the native `binsh` entry in the activation report.
+
 `nixos::iptables` shares the mixed disk. A socket listens before `firewall.service` starts. A network namespace checks that the fallback blocks traffic during startup, after a failed reload or start, and on a skipped retry. Stopping the active service must remove the fallback and allow a previously blocked connection. The test checks the policy captured before dispatch, the prefetch plan, successful retry and reload, and IPv4 and IPv6 connections through source, interface and timed `hash:net,iface` exceptions. A separate output rule rejects a user's connections with a TCP reset using owner, connection direction and a multiport range.
 
 ```sh
