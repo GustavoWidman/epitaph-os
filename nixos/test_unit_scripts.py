@@ -1,6 +1,8 @@
 """Exercise the installed Exec syntax and the decision to keep a wrapper."""
 
 import json
+import os
+import stat
 from pathlib import Path
 import shutil
 import subprocess
@@ -9,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from snippets import parse_bash
-from unit_scripts import Closure, PHASES, convert, rewrite
+from unit_scripts import Closure, PHASES, convert, encode, rewrite
 
 
 SHELL = "/nix/store/bash/bin/bash"
@@ -39,6 +41,45 @@ def run_commands(lines, env):
         if result.returncode and "-" not in flags:
             return log, result.returncode
     return log, 0
+
+
+def run_program(data, env):
+    version, _, _, bindings, steps = json.loads(data)
+    assert version == 1
+    env = {key: bindings.get(key, value) for key, value in env.items()}
+    log = bytearray()
+
+    def predicate(op, path):
+        modes = {"-r": os.R_OK, "-w": os.W_OK, "-x": os.X_OK}
+        if op in modes:
+            return os.access(path, modes[op], effective_ids=os.access in os.supports_effective_ids)
+        try:
+            info = os.stat(path, follow_symlinks=op not in ("-L", "-h"))
+        except OSError:
+            return False
+        return {"-e": True, "-f": stat.S_ISREG(info.st_mode), "-d": stat.S_ISDIR(info.st_mode),
+                "-s": info.st_size > 0, "-L": stat.S_ISLNK(info.st_mode),
+                "-h": stat.S_ISLNK(info.st_mode)}[op]
+
+    def run(steps):
+        for op, *args in steps:
+            if op == "if":
+                test, path, yes, no = args
+                status = run(yes if predicate(test, path) else no)
+                if status is not None:
+                    return status
+            else:
+                path, argv = args
+                result = subprocess.run(argv, executable=path, env=env, capture_output=True)
+                log.extend(result.stdout)
+                code = result.returncode
+                if op == "exec":
+                    return code
+                if code and op != "ignore":
+                    return code if code > 0 else 128 - code
+
+    status = run(steps)
+    return bytes(log), status or 0
 
 
 class UnitScripts(unittest.TestCase):
@@ -250,10 +291,32 @@ true; :; exec tool end;'''
         self.check("tool || true", [f"-+@{self.tool} tool"], flags="+")
         self.check("tool || :", [f"-@{self.tool} tool"], flags="-")
 
+    def test_program_files(self):
+        package = self.store / "hash-unit-script-one-start"
+        wrapper = package / "bin/one-start"
+        wrapper.parent.mkdir(parents=True)
+        wrapper.write_text(PLAIN + 'if [ ! -e /run/file ]; then tool; fi\n')
+        wrapper.chmod(0o755)
+        closure = Closure([package, self.bin.parent])
+        programs = self.store / ".epitaph-programs/one.service"
+        unit = f"[Service]\nType=oneshot\nEnvironment=PATH={self.bin}\nExecStart={wrapper}\n"
+        text, kept = rewrite(unit, SHELL, closure, "/true", programs=programs)
+        self.assertEqual(kept, [])
+        path = programs / "3.json"
+        self.assertEqual(text, unit + f"X-Epitaph-Program={path}\n")
+        self.assertEqual(json.loads(path.read_text()), [
+            1, text, 4, {}, [["if", "-e", "/run/file", [], [["run", str(self.tool), ["tool"]]]]]])
+        for setting in ("SystemCallFilter=~fork", "PAMName=login", "EnvironmentFile=/run/env"):
+            original = unit + setting + "\n"
+            actual, kept = rewrite(original, SHELL, closure, "/true", programs=programs)
+            self.assertEqual(actual, original)
+            self.assertTrue(kept)
+
     def test_bash_equivalence(self):
         # A shebang would replace argv[0] with the path to the script.
         subprocess.run(["cc", "-x", "c", "-", "-o", self.tool], check=True, text=True,
                        input=r"""
+            #include <signal.h>
             #include <stdio.h>
             #include <stdlib.h>
             #include <string.h>
@@ -267,6 +330,7 @@ true; :; exec tool end;'''
                         printf(" %s=%s", keys[i], value);
                 }
                 printf("\n");
+                if (!strcmp(argv[1], "signal")) raise(SIGTERM);
                 return atoi(argv[1]);
             }
         """)
@@ -303,9 +367,40 @@ true; :; exec tool end;'''
                     script = header + body + "\n"
                     bash = subprocess.run([shutil.which("bash")], input=script.encode(), env=env,
                                           capture_output=True)
+                    program = convert(script, SHELL, closure, settings, "ExecStartPre", "", runtime=True)
+                    self.assertEqual(run_program(encode("", 1, program), env),
+                                     (bash.stdout, bash.returncode), bash.stderr.decode())
                     lines = convert(script, SHELL, closure, settings, "ExecStartPre", "")
                     self.assertEqual(run_commands(lines, env), (bash.stdout, bash.returncode),
                                      bash.stderr.decode())
+
+        files = [self.store / name for name in ("regular", "empty", "link", "dangling", "missing")]
+        files[0].write_text("value")
+        files[1].touch()
+        files[2].symlink_to(files[0])
+        files[3].symlink_to(files[4])
+        bodies = [
+            'OPTIONS=changed; x=local; tool 0 "$x"; exec tool 0 "$OPTIONS"',
+            'OPTIONS=changed; x=local; exec tool 6 "$x"',
+            'x=local; tool signal; tool 0 skipped',
+            'x=local; tool signal || true; tool 0 ran',
+            'x=local; tool 19 || true',
+            'if test -e /; then tool 17; fi; tool 0 skipped',
+            'if ! [ -e / ]; then tool 9; fi',
+            'if [ ! -d / ]; then tool 1; elif test -e /; then '
+            'if test ! -f /; then tool 0 yes; else tool 3; fi; else tool 4; fi',
+        ]
+        for path in [*files, self.bin, self.tool]:
+            for op in ("-e", "-f", "-d", "-h", "-L", "-s", "-r", "-w", "-x"):
+                bodies.append(f'if [ {op} "{path}" ]; then tool 0 yes; else tool 0 no; fi')
+        for body in bodies:
+            with self.subTest(body=body):
+                script = PLAIN + body + "\n"
+                bash = subprocess.run([shutil.which("bash")], input=script.encode(), env=env,
+                                      capture_output=True)
+                program = convert(script, SHELL, closure, settings, "ExecStartPre", "", runtime=True)
+                self.assertEqual(run_program(encode("", 1, program), env),
+                                 (bash.stdout, bash.returncode), bash.stderr.decode())
 
 
 if __name__ == "__main__":
