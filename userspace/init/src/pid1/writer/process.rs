@@ -183,7 +183,8 @@ pub(super) fn errno(error: io::Error) -> i32 {
 fn run(fd: &OwnedFd, identity: &Identity, enabled: bool, transition: u64) -> io::Result<()> {
     let root = Path::new("/");
     let (config, warnings) = if enabled {
-        Config::read(root, Path::new("/etc/initrd-release").exists())
+        let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
+        Config::for_boot(root, &cmdline)
     } else {
         (Config::default(), Vec::new())
     };

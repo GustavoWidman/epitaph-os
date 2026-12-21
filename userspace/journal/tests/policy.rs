@@ -141,3 +141,40 @@ fn urgency_advances_but_traffic_never_postpones_a_sync() {
     timer.dirty(11, 2, 20);
     assert_eq!(timer.wait(clock), Some(0));
 }
+
+#[test]
+fn console_forwarding_uses_the_last_valid_override_of_each_setting() {
+    let root = std::env::temp_dir().join(format!("journal-console-{}", std::process::id()));
+    fs::create_dir_all(root.join("etc/systemd")).unwrap();
+    let read = |args: &str| {
+        let (c, warnings) = Config::for_boot(&root, args);
+        (c.forward_console, c.max_level_console, warnings.len())
+    };
+    let forward = "systemd.journald.forward_to_console";
+    let level = "systemd.journald.max_level_console";
+    assert_eq!(read(""), (false, 6, 0));
+    assert_eq!(read(forward), (true, 6, 0));
+    fs::write(
+        root.join("etc/systemd/journald.conf"),
+        "[Journal]\nForwardToConsole=yes\nMaxLevelConsole=notice\n",
+    )
+    .unwrap();
+    assert_eq!(read(""), (true, 5, 0));
+    assert_eq!(read(&format!("{forward}=no {level}=debug")), (false, 7, 0));
+    assert_eq!(
+        read(&format!("{forward}=off {forward} {level}=err {level}=4")),
+        (true, 4, 0)
+    );
+    assert_eq!(read(&format!("{forward}= {level} {level}=8")), (true, 5, 3));
+    assert_eq!(
+        read(&format!(
+            "{forward}=0 {forward}=maybe {level}=0 {level}=bad"
+        )),
+        (false, 0, 2)
+    );
+    let rd = "rd.systemd.journald.max-level-console=crit";
+    assert_eq!(read(rd), (true, 5, 0));
+    fs::write(root.join("etc/initrd-release"), "").unwrap();
+    assert_eq!(read(rd), (true, 2, 0));
+    fs::remove_dir_all(root).unwrap();
+}

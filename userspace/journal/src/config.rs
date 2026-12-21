@@ -61,6 +61,39 @@ impl Default for Config {
 }
 
 impl Config {
+    /// The manager needs the same forwarding policy as the writer before
+    /// the writer starts, and also when no journal files are requested.
+    pub fn for_boot(root: &Path, cmdline: &str) -> (Self, Vec<String>) {
+        let initrd = root.join("etc/initrd-release").exists();
+        let (mut config, mut notices) = Self::read(root, initrd);
+        // systemd 262 has credentials for storage and socket forwarding,
+        // but neither console setting has a credential.
+        let words = unit::words::split(cmdline)
+            .unwrap_or_else(|_| cmdline.split_whitespace().map(str::to_owned).collect());
+        for word in words {
+            let word = if initrd {
+                word.strip_prefix("rd.").unwrap_or(&word)
+            } else {
+                &word
+            };
+            let Some(option) = word.strip_prefix("systemd.journald.") else {
+                continue;
+            };
+            let (key, value) = option
+                .split_once('=')
+                .map_or((option, None), |(k, v)| (k, Some(v)));
+            let (setting, value) = match key.replace('-', "_").as_str() {
+                "forward_to_console" => ("ForwardToConsole", value.unwrap_or("yes")),
+                "max_level_console" => ("MaxLevelConsole", value.unwrap_or("")),
+                _ => continue,
+            };
+            if config.apply(setting, value).is_none() {
+                notices.push(format!("ignoring invalid systemd.journald.{key}"));
+            }
+        }
+        (config, notices)
+    }
+
     fn apply(&mut self, key: &str, v: &str) -> Option<()> {
         match key {
             "Storage" => {

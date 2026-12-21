@@ -342,6 +342,8 @@ If neither ruleset can be installed, PID 1 retains its local control sockets and
 
 Add `epitaph.journal-writer=1` to the kernel command line to enable journal files with Epitaph as PID 1. Omit it to use the in-memory log. To read earlier boots, keep the same `/etc/machine-id` and the same filesystem under `/var/log/journal`. The example test disks are disposable.
 
+To forward journal messages to the console from startup, add `systemd.journald.forward_to_console` to the kernel command line. `systemd.journald.max_level_console=info` is the default ceiling. Both options override their `journald.conf` settings even without the writer. The level accepts names from `emerg` through `debug` or numbers from 0 through 7.
+
 The writer reads the `[Journal]` section of `journald.conf` and the files in `journald.conf.d` under `/etc/systemd`, `/run/systemd`, `/usr/local/lib/systemd` and `/usr/lib/systemd`. It uses the first main file and takes drop-ins in filename order. For equal names the first directory wins. For example, to limit persistent storage, put this in `/etc/systemd/journald.conf.d/limits.conf` before booting.
 
 ```ini

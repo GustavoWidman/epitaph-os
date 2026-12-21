@@ -269,7 +269,7 @@ impl Init {
             problems.push(format!("cannot install the translator: {error}"));
         }
         let command_line = fs::read_to_string("/proc/cmdline").unwrap_or_default();
-        let log = Log::new(identity, &command_line);
+        let log = Log::new(identity, &command_line, &mut problems);
         let writer = log.writer.is_some();
         problems.extend(setup::generate(writer));
         let environments = setup::environments();
