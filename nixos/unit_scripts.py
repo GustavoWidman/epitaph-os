@@ -139,6 +139,18 @@ def quote(word, literal):
     return '"' + word.replace("\\", "\\\\").replace('"', '\\"').replace("\t", "\\t") + '"'
 
 
+def lookup(closure, name, path, required):
+    """Find a command in a search path which the script has set."""
+    if not re.fullmatch(r"[\w/.:+=@-]*", path, re.ASCII):
+        raise Keep("unusual search path")
+    entries = path.split(":")
+    if "/empty" in entries:
+        # NixOS puts this path, which should not exist, in front.
+        required["/empty"] = False
+        entries = [entry for entry in entries if entry != "/empty"]
+    return closure.resolve(name, {"Environment": ["PATH=" + ":".join(entries)]})
+
+
 def convert(text, shell, closure, settings, key, flags, *, runtime=False):
     for directive in (() if runtime else ("Environment", "PassEnvironment")):
         for word in setting_words(settings, directive):
@@ -150,10 +162,7 @@ def convert(text, shell, closure, settings, key, flags, *, runtime=False):
 
     def resolve(name, path=None):
         if path is not None and "/" not in name:
-            # The script has set its own.
-            if not re.fullmatch(r"[\w/.:+=@-]*", path, re.ASCII):
-                raise Keep("unusual search path")
-            return closure.resolve(name, {"Environment": ["PATH=" + path]})
+            return lookup(closure, name, path, required)
         if not runtime or "/" in name:
             return closure.resolve(name, settings)
         try:

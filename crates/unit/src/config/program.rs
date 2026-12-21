@@ -13,9 +13,20 @@ pub const MAX_BYTES: usize = 64 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Program {
     encoded: String,
-    required: Vec<(String, Option<String>)>,
+    required: Vec<(String, Condition)>,
     bindings: Vec<(String, String)>,
     steps: Vec<Step>,
+}
+
+/// What a program needs to find when it starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Condition {
+    /// The variable is set, or has this value.
+    Set,
+    Value(String),
+    /// The variable is not set. A name with a slash is a path which does
+    /// not exist.
+    Absent,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -788,10 +799,16 @@ impl Program {
     /// Check the final search path for resolved commands, and the
     /// presence of late-bound variables in a nounset script.
     pub fn accepts(&self, environment: &Environment) -> bool {
-        self.required.iter().all(|(name, expected)| {
-            environment
-                .get(name)
-                .is_some_and(|value| expected.as_ref().is_none_or(|s| s == value))
+        self.required.iter().all(|(name, condition)| {
+            let value = environment.get(name);
+            match condition {
+                Condition::Set => value.is_some(),
+                Condition::Value(expected) => value == Some(expected),
+                Condition::Absent if name.starts_with('/') => {
+                    std::fs::symlink_metadata(name).is_err()
+                }
+                Condition::Absent => value.is_none(),
+            }
         })
     }
 
@@ -816,14 +833,16 @@ impl Program {
             [] => {}
             [Value::Object(checks)] => {
                 for (key, value) in checks {
-                    if !words::is_variable(key) {
+                    let absent = *value == Value::Bool(false);
+                    if !(words::is_variable(key) || absent && key.starts_with('/')) {
                         return None;
                     }
-                    let expected = match value {
-                        Value::Null => None,
-                        _ => Some(string(value)?.into()),
+                    let condition = match value {
+                        Value::Null => Condition::Set,
+                        _ if absent => Condition::Absent,
+                        _ => Condition::Value(string(value)?.into()),
                     };
-                    required.push((key.clone(), expected));
+                    required.push((key.clone(), condition));
                 }
             }
             _ => return None,
@@ -958,7 +977,22 @@ mod tests {
         assert!(program.accepts(&env));
         env.insert("PATH".into(), "/elsewhere".into());
         assert!(!program.accepts(&env));
-        for checks in ["true", r#"{"PATH":false}"#, r#"{"!":null}"#, "{},{}"] {
+        for (check, accepted) in [
+            (r#"{"VALUE":false}"#, false),
+            (r#"{"OTHER":false}"#, true),
+            (r#"{"/":false}"#, false),
+            (r#"{"/nonexistent":false}"#, true),
+        ] {
+            let program = Program::from_handoff(&format!(r#"[1,"unit",3,{{}},[],{check}]"#));
+            assert_eq!(program.unwrap().accepts(&env), accepted, "{check}");
+        }
+        for checks in [
+            "true",
+            r#"{"PATH":true}"#,
+            r#"{"!":null}"#,
+            r#"{"/":null}"#,
+            "{},{}",
+        ] {
             assert!(Program::from_handoff(&format!(r#"[1,"unit",3,{{}},[],{checks}]"#)).is_none());
         }
     }
