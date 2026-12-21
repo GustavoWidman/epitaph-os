@@ -512,6 +512,9 @@ class Compiler(Evaluator):
                 raise Keep("unsupported double bracket test")
         else:
             original = words = self.test_words(cmd)
+            if len(words) > 1 and (words[0] == "-o" or any(
+                    w in ("-v", "-R", "-O", "-G", "-N", "-t") for w in words)):
+                raise Keep("unsupported test operator")
             if (any(is_list(w) for w in words) or len(words) not in (1, 2, 3)
                     or any(isinstance(w, str) and w in ("(", ")", "-a", "-o") for w in words)):
                 return ["test-argv", words]

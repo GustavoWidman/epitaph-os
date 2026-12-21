@@ -44,7 +44,12 @@ fn unary(op: &OsStr, v: &OsStr, file: FileTest<'_>) -> Result<bool> {
 }
 
 fn binary(a: &OsStr, op: &OsStr, b: &OsStr) -> Option<Result<bool>> {
-    let int = |s: &OsStr| s.to_str()?.trim().parse::<i64>().ok();
+    let int = |s: &OsStr| {
+        s.to_str()?
+            .trim_matches([' ', '\t', '\n'])
+            .parse::<i64>()
+            .ok()
+    };
     Some(Ok(match op.as_encoded_bytes() {
         b"=" | b"==" => a == b,
         b"!=" => a != b,
@@ -103,28 +108,72 @@ fn expression(args: &[OsString], file: FileTest<'_>, depth: usize) -> Result<boo
             }
         }
         [a, ..] if args.len() == 4 && a == "!" => return Ok(!sub(&args[1..])?),
+        [a, _, _, b] if a == "(" && b == ")" => return sub(&args[1..3]),
         _ => {}
     }
-    // -a binds more tightly than -o. Evaluate both sides, including errors.
-    let mut level = 0i32;
-    let mut and = None;
-    for (i, token) in args.iter().enumerate() {
-        match token.as_encoded_bytes() {
-            b"(" => level += 1,
-            b")" => level -= 1,
-            b"-o" if level == 0 && i > 0 => return Ok(sub(&args[..i])? | sub(&args[i + 1..])?),
-            b"-a" if level == 0 && i > 0 => and = Some(i),
-            _ => {}
+    let mut rest = args;
+    let result = group(&mut rest, file, depth)?;
+    if !rest.is_empty() {
+        return Err("too many arguments");
+    }
+    Ok(result)
+}
+
+// Consume operands before looking for connectives. For example, the second
+// -a in "test -f a -a -a b" is an existence test, and "=" can compare "-o".
+fn group(args: &mut &[OsString], file: FileTest<'_>, depth: usize) -> Result<bool> {
+    let mut any = false;
+    let mut all = primary(args, file, depth)?;
+    while let Some((op, rest)) = args.split_first() {
+        match op.as_encoded_bytes() {
+            b"-a" => *args = rest,
+            b"-o" => {
+                *args = rest;
+                any |= all;
+                all = true;
+            }
+            _ => break,
+        }
+        // An invalid operand on either side is an error even if the
+        // preceding operands already determine the boolean result.
+        all &= primary(args, file, depth)?;
+    }
+    Ok(any | all)
+}
+
+fn primary(args: &mut &[OsString], file: FileTest<'_>, depth: usize) -> Result<bool> {
+    if depth > 128 {
+        return Err("too many arguments");
+    }
+    let Some((first, rest)) = args.split_first() else {
+        return Err("argument expected");
+    };
+    *args = rest;
+    if first == "!" {
+        return Ok(!primary(args, file, depth + 1)?);
+    }
+    if first == "(" {
+        let value = group(args, file, depth + 1)?;
+        let Some((end, rest)) = args.split_first() else {
+            return Err("missing )");
+        };
+        if end != ")" {
+            return Err("missing )");
+        }
+        *args = rest;
+        return Ok(value);
+    }
+    if let [op, second, rest @ ..] = rest {
+        if let Some(result) = binary(first, op, second) {
+            *args = rest;
+            return result;
         }
     }
-    if let Some(i) = and {
-        return Ok(sub(&args[..i])? & sub(&args[i + 1..])?);
+    if let Some((arg, rest)) = rest.split_first() {
+        if let Ok(result) = unary(first, arg, file) {
+            *args = rest;
+            return Ok(result);
+        }
     }
-    if args[0] == "!" {
-        return Ok(!sub(&args[1..])?);
-    }
-    if args[0] == "(" && args[args.len() - 1] == ")" {
-        return sub(&args[1..args.len() - 1]);
-    }
-    Err("too many arguments")
+    Ok(!first.is_empty())
 }
