@@ -137,6 +137,39 @@ in
   users.users.visitor = {
     isNormalUser = true;
     uid = 1000;
+    linger = false;
+  };
+
+  # Observe each lookup without changing the stock script or its locale.
+  systemd.services.linger-users = {
+    path = lib.mkBefore [
+      (pkgs.writeShellScriptBin "id" ''
+        ${pkgs.coreutils}/bin/readlink /proc/$PPID/exe > /run/linger-parent
+        printf '%s\n' "$LANG" > /run/linger-locale
+        printf '%s\n' "$1" >> /run/linger-order
+        exec ${pkgs.coreutils}/bin/id "$@"
+      '')
+    ];
+  };
+
+  systemd.services.program-order.serviceConfig = {
+    Type = "oneshot";
+    WorkingDirectory = "/var/lib/systemd/linger";
+    ExecStart = "${pkgs.writeShellScript "linger-order" ''
+      shopt -s dotglob nullglob
+      printf '%s\n' * > /run/linger-expected
+    ''}";
+  };
+
+  systemd.services.program-control = {
+    serviceConfig.Type = "oneshot";
+    script = ''
+      result=$(${pkgs.coreutils}/bin/echo captured)
+      check() { [ "$1" = captured ]; }
+      if ! check "$result"; then exit 2; fi
+      (umask 077 && echo "$result" > /run/program-control)
+      ${parentProgram} > /run/program-control-parent
+    '';
   };
 
   security.pam.services.pam-test.text = ''
