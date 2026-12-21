@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+if [ "$(id -u)" != 0 ]; then
+    echo 'Run as root to confirm a trial.' >&2
+    exit 1
+fi
+if ! grep -Eq '(^| )epitaph\.trial=[1-9][0-9]*( |$)' /proc/cmdline; then
+    echo 'This is not a trial boot.' >&2
+    exit 1
+fi
+control=/proc/sys/kernel/epitaph_trial
+if [ "$(cat "$control")" = 0 ]; then
+    echo 'Trial already confirmed.'
+    exit 0
+fi
+echo 0 >"$control"
+echo 'Trial confirmed. The next boot still starts NixOS.'

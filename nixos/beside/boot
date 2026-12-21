@@ -1,0 +1,31 @@
+# PID 1, run by the static shell in the runtime closure. The kernel has
+# mounted the installed root and devtmpfs. Keep all activation writes in
+# memory except for the explicitly shared service directories.
+set -eu
+runtime=${0%/*}
+PATH=$runtime
+export PATH
+system=$1
+mount -t proc proc /proc
+trap 'echo "Epitaph trial setup failed" >&2; echo b >/proc/sysrq-trigger' EXIT
+
+mount -t tmpfs -o mode=0700 tmpfs /run
+mkdir /run/upper /run/work /run/root
+mount -t overlay -o lowerdir=/,upperdir=/run/upper,workdir=/run/work overlay /run/root
+root=/run/root
+mount --bind /dev "$root/dev"
+while read -r directory; do
+    [ -d "$directory" ] && [ "$(readlink -f "$directory")" = "$directory" ] || exit 1
+    mount --bind "$directory" "$root$directory"
+done <"$runtime/share"
+# Keep a disk mount visible to PID 1 even with no shared state. At
+# shutdown it can close the journal through this bind below the overlay.
+mkdir -p "$root/usr/lib/epitaph"
+mount --bind "$runtime" "$root/usr/lib/epitaph"
+mount -o remount,bind,ro "$runtime" "$root/usr/lib/epitaph"
+# Switch the namespace root too, so entering this mount namespace
+# starts at the overlay even for processes outside the chroot.
+cd "$root"
+mount --move . /
+export PATH=/bin:/sbin
+exec "$runtime/chroot" . /usr/lib/epitaph/init --epitaph-activation "$system/epitaph-activation"

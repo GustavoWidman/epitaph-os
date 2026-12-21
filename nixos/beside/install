@@ -1,0 +1,162 @@
+# The build prepends the target, store paths and payload hash to this file.
+set -euo pipefail
+export LC_ALL=C SYSTEMD_COLORS=0 SYSTEMD_PAGER=cat
+umask 077
+die() { echo "epitaph: $*" >&2; exit 1; }
+require() { "$@" || die "failed check: $*"; }
+payload() {
+    local line
+    line=$(awk '/^__ARCHIVE__$/ {print NR+1; exit}' "$0")
+    tail -n +"$line" "$0"
+}
+case ${1-} in
+    install|once|remove) action=$1 ;;
+    *) die "usage: $0 install|once|remove" ;;
+esac
+[[ $# = 1 && $EUID = 0 ]] || die "run as root with one action"
+esp=/boot
+entry=$esp/loader/entries/epitaph.conf
+dir=$esp/EFI/epitaph
+roots=/nix/var/nix/gcroots/epitaph
+profile=/nix/var/nix/profiles/system
+vars=/sys/firmware/efi/efivars
+guid=4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
+exec 9</nix/var/nix/gcroots
+flock -n 9 || die "another installation is running"
+[[ $(findmnt -n -M "$esp" -o FSTYPE) = vfat ]] || die "expected a mounted ESP at /boot"
+oneshot=$vars/LoaderEntryOneShot-$guid
+preflight() {
+    [[ $(uname -m) = "$arch" && -d /run/current-system ]] || die "expected $arch NixOS"
+    require grep -qx ID=nixos /etc/os-release
+    [[ -d $profile && -d $esp/loader/entries && -d $esp/EFI &&
+       $(findmnt -n -M "$vars" -o FSTYPE) = efivarfs &&
+       $(bootctl -p) = "$esp" && $(bootctl -x) = "$esp" ]] ||
+        die "expected a mounted ESP at /boot, efivarfs and no separate XBOOTLDR"
+    require bootctl is-installed --quiet
+    for mount in "$esp" "$vars"; do
+        require grep -qw rw <<<"$(findmnt -n -M "$mount" -o OPTIONS)"
+    done
+    status=$(bootctl status)
+    require grep -Eq 'Product: systemd-boot ' <<<"$status"
+    require grep -Eq 'Secure Boot: (disabled|not supported)' <<<"$status"
+    # A specific NixOS default cannot be displaced by adding a sorted entry.
+    default=$(awk '$1 == "default" {print $2}' "$esp/loader/loader.conf")
+    [[ $default =~ ^nixos-generation-[0-9]+\.conf$ && -s $esp/loader/entries/$default ]] ||
+        die "loader.conf must select an existing NixOS generation"
+    [[ ! -e $vars/LoaderEntryDefault-$guid ]] || die "EFI default overrides loader.conf"
+    [[ ! -e $oneshot ]] || die "a one-shot entry is pending"
+    root=$(findmnt -n -M / -o SOURCE)
+    [[ $(findmnt -n -M / -o FSTYPE) = ext4 && $(lsblk -ndo TYPE "$root") = part &&
+       $(findmnt -no TARGET -T /nix/store) =~ ^(/|/nix/store)$ &&
+       $(stat -c %d /) = "$(stat -c %d /nix/store)" ]] || die "need a plain ext4 root including /nix/store"
+    disk=$(lsblk -ndo PKNAME "$root")
+    [[ $(lsblk -ndo PTTYPE "/dev/$disk") = gpt ]] || die "expected GPT"
+    # Walk the actual root device's ancestors. In particular a SCSI disk
+    # behind USB is different from one on the PCI virtio-scsi controller.
+    device=$(realpath "/sys/class/block/$disk/device")
+    while [[ $device = /sys/devices/* ]]; do
+        driver=$(readlink "$device/driver" || :)
+        case $driver in
+            */virtio_blk|*/virtio_scsi)
+                [[ $(readlink "$device/../driver") = */virtio-pci ]] || die "need PCI virtio"
+                features=$(cat "$device/features")
+                [[ ${features:32:1} = 1 ]] || die "legacy virtio transport"
+                break ;;
+            */nvme|*/ahci)
+                [[ $(readlink "$device/subsystem") = */pci ]] || die "expected PCI disk"
+                break ;;
+            */usb-storage|*/uas) die "unsupported USB root" ;;
+        esac
+        device=${device%/*}
+    done
+    [[ $device = /sys/devices/* ]] || die "unsupported root disk controller"
+    case $(cat "/sys/class/block/$disk/queue/logical_block_size") in
+        512|4096) ;;
+        *) die "unsupported disk sector size" ;;
+    esac
+    uuid=$(lsblk -ndo PARTUUID "$root")
+    [[ $uuid =~ ^[0-9a-fA-F-]{36}$ ]] || die "no partition UUID"
+    info=$(tune2fs -l "$root")
+    require grep -Eq '^Block size: +4096$' <<<"$info"
+    for feature in $(sed -n 's/^Filesystem features: *//p' <<<"$info"); do
+        case $feature in
+            has_journal|ext_attr|resize_inode|dir_index|filetype|needs_recovery|extent|64bit|flex_bg|sparse_super|large_file|huge_file|dir_nlink|extra_isize|metadata_csum|metadata_csum_seed|orphan_file|orphan_present|inline_data) ;;
+            *) die "unsupported ext4 feature: $feature" ;;
+        esac
+    done
+    require grep -Eq '^Filesystem features: .*has_journal' <<<"$info"
+    require grep -Eq '^Journal inode: +[1-9]' <<<"$info"
+    available=$(df -Pk "$esp" | awk 'END {print $4}')
+    need=1
+    if [[ $action = install ]]; then need=$((bytes / 1024 + 1024)); fi
+    (( available >= need )) || die "insufficient free space on ESP"
+    for path in "${shared[@]}"; do
+        [[ -d $path && $(realpath "$path") = "$path" &&
+           $(stat -c %d "$path") = "$(stat -c %d /)" ]] ||
+            die "missing or separately mounted state: $path"
+    done
+}
+if [[ $action != remove ]]; then preflight; fi
+loader=loader-$arch.efi
+kernel=kernel-$arch.elf
+config() {
+    local mode=ro
+    if (( ${#shared[@]} )); then mode=rw; fi
+    echo "title Epitaph trial"
+    echo "sort-key z-epitaph"
+    echo "efi /EFI/epitaph/$loader"
+    echo "options console=$console root=PARTUUID=$uuid $mode panic=5 epitaph.trial=270 init=$runtime/sh -- $runtime/boot $system"
+}
+cleanup() {
+    rm -f "$entry" "$entry.tmp"
+    rm -f "$dir/$kernel" "$dir/$loader"
+    if [[ -d $dir ]]; then rmdir "$dir"; fi
+    rm -f "$roots/system" "$roots/runtime"
+    # Keep proof of ownership until all other files are gone.
+    shopt -s nullglob dotglob
+    for file in "$roots"/*; do
+        [[ $file = "$roots/owner" ]] || die "unexpected file: $file"
+    done
+    rm -f "$roots/owner"
+    rmdir "$roots"
+    sync
+}
+if [[ $action = install ]]; then
+    for path in "$entry" "$entry.tmp" "$dir" "$roots" /usr/lib/epitaph; do
+        [[ ! -e $path && ! -L $path ]] || die "already exists: $path"
+    done
+    [[ $(payload | sha256sum | cut -d' ' -f1) = "$digest" ]] || die "damaged archive"
+    mkdir "$roots"
+    trap cleanup EXIT
+    echo "$digest" >"$roots/owner"
+    sync
+    ln -s "$system" "$roots/system"
+    ln -s "$runtime" "$roots/runtime"
+    payload | gzip -dc | nix-store --import >/dev/null
+    mkdir "$dir"
+    cp "$runtime/$kernel" "$runtime/$loader" "$dir/"
+    config >"$entry.tmp"
+    sync
+    mv "$entry.tmp" "$entry"
+    sync
+    trap - EXIT
+else
+    [[ ! -L $roots && -f $roots/owner && $(cat "$roots/owner") = "$digest" ]] ||
+        die "no installation owned by this bundle"
+    if [[ $action = remove ]]; then
+        if [[ -e $oneshot && $(tail -c +5 "$oneshot" | tr -d '\0') = epitaph.conf ]]; then
+            bootctl set-oneshot ""
+        fi
+        cleanup
+    else
+        require cmp "$entry" <(config)
+        require cmp "$dir/$loader" "$runtime/$loader"
+        require cmp "$dir/$kernel" "$runtime/$kernel"
+        [[ ! -e $dir/initramfs-$arch.cpio && $(readlink "$roots/system") = "$system" &&
+           $(readlink "$roots/runtime") = "$runtime" && -f $system/epitaph-activation &&
+           -x $runtime/init ]] || die "incomplete trial"
+        bootctl set-oneshot epitaph.conf
+    fi
+fi
+exit 0
+__ARCHIVE__
