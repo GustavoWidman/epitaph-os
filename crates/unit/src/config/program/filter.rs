@@ -63,6 +63,10 @@ impl Program {
     }
 }
 
+fn here(text: &str) -> Redirect<Word> {
+    Redirect::Here(0, text.into())
+}
+
 fn steps(list: &[Step], arch: Personality, all: &impl Fn(&[Sysno]) -> bool) -> bool {
     use Sysno::*;
     let x86 = arch == Personality::LinuxX86_64;
@@ -191,6 +195,12 @@ fn steps(list: &[Step], arch: Personality, all: &impl Fn(&[Sysno]) -> bool) -> b
         Step::For(_, items, body) => {
             let glob = items.iter().any(|item| matches!(item, Item::Glob { .. }));
             nested(body) && (!glob || (all(&[open_file, getdents64, execve]) && capture()))
+        }
+        Step::Tables(tables) => {
+            let inputs: Vec<_> = tables.inputs.iter().map(|(_, text)| here(text)).collect();
+            all(&[socket, sendto, recvfrom, execve])
+                && capture()
+                && redirects_allowed(&inputs.iter().collect::<Vec<_>>())
         }
         Step::Cd(_) => all(&[chdir]),
         Step::Umask(_) => all(&[umask]),
@@ -329,6 +339,11 @@ mod tests {
                 r#"[["assign",[["param","@1","x","-",[["@2"]],"",[["capture","@2",[]]],"/nix/store/bash"]]]]"#,
             ] {
                 assert!(!permits(step, "pipe2"));
+            }
+            let tables =
+                r#"[["iptables",[[4,"filter"]],[],[["/nix/store/x","*filter\nCOMMIT\n"]]]]"#;
+            for call in ["socket", "sendto", "recvfrom", "execve", "pipe2", dup] {
+                assert!(!permits(tables, call));
             }
             assert!(!permits(file, open));
             assert!(!permits(file, dup));

@@ -105,6 +105,48 @@ pub enum Step {
     ErrorTrap(Option<Vec<Step>>),
     /// A command which runs the ERR trap if it fails.
     Caught(Vec<Step>),
+    /// Fill missing tables of iptables. It succeeds if they were missing.
+    Tables(Box<Tables>),
+}
+
+/// What iptables commands make together of tables which do not exist.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tables {
+    /// The tables the commands make, in that order.
+    pub created: Vec<Table>,
+    /// Tables which they only find missing.
+    pub missing: Vec<Table>,
+    /// The path of an iptables-restore and what it reads.
+    pub inputs: Vec<(String, String)>,
+}
+
+/// A protocol family of the kernel, `NFPROTO_IPV4` or `NFPROTO_IPV6`, and
+/// a name.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Table {
+    pub family: u8,
+    pub name: String,
+}
+
+impl Table {
+    fn decode(value: &Value) -> Option<Self> {
+        let Value::Array(fields) = value else {
+            return None;
+        };
+        let [Value::Unsigned(version), name] = fields.as_slice() else {
+            return None;
+        };
+        let family = match version {
+            4 => 2,
+            6 => 10,
+            _ => return None,
+        };
+        let name = string(name)?;
+        (!name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase())).then(|| Self {
+            family,
+            name: name.into(),
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -454,6 +496,24 @@ fn command(fields: &[Value], last: bool, root: &str) -> Option<Step> {
     Some(Step::Run(mode, command, redirects))
 }
 
+fn tables(created: &[Value], missing: &[Value], inputs: &[Value], root: &str) -> Option<Tables> {
+    let input = |value: &Value| {
+        let Value::Array(fields) = value else {
+            return None;
+        };
+        let [path, text] = fields.as_slice() else {
+            return None;
+        };
+        let path = string(path).filter(|path| executable(path, root))?;
+        Some((path.into(), string(text)?.into()))
+    };
+    Some(Tables {
+        created: created.iter().map(Table::decode).collect::<Option<_>>()?,
+        missing: missing.iter().map(Table::decode).collect::<Option<_>>()?,
+        inputs: inputs.iter().map(input).collect::<Option<_>>()?,
+    })
+}
+
 fn decode_steps(value: &Value, depth: usize, root: &str) -> Option<Vec<Step>> {
     let Value::Array(steps) = value else {
         return None;
@@ -768,6 +828,9 @@ fn decode_steps(value: &Value, depth: usize, root: &str) -> Option<Vec<Step>> {
             ("error-trap", [Value::Null]) => Step::ErrorTrap(None),
             ("error-trap", [body]) => Step::ErrorTrap(Some(nested(body)?)),
             ("caught", [body]) => Step::Caught(nested(body)?),
+            ("iptables", [Value::Array(created), Value::Array(missing), Value::Array(inputs)]) => {
+                Step::Tables(Box::new(tables(created, missing, inputs, root)?))
+            }
             ("exit", []) => Step::Exit(None),
             ("exit", [v]) => Step::Exit(Some(code(v)?)),
             _ => command(fields, result.len() + 1 == steps.len(), root)?,
@@ -895,6 +958,7 @@ impl Program {
                     | Step::Process(..)
                     | Step::Processes(_)
                     | Step::While(..)
+                    | Step::Tables(_)
                     | Step::Function(_) => Some(true),
                     Step::Redirect(_, _, _, body) | Step::Environment(_, body) => {
                         Some(ran).max(endings(body, ran)?)
@@ -994,6 +1058,48 @@ mod tests {
             "{},{}",
         ] {
             assert!(Program::from_handoff(&format!(r#"[1,"unit",3,{{}},[],{checks}]"#)).is_none());
+        }
+    }
+
+    #[test]
+    fn iptables_encoding() {
+        let step = |created: &str, missing: &str, inputs: &str| {
+            decode(&format!(r#"[["iptables",{created},{missing},{inputs}]]"#))
+        };
+        let restore = format!("/nix/store/{}-x/bin/iptables-restore", "a".repeat(32));
+        let program = step(
+            r#"[[4,"filter"],[6,"raw"]]"#,
+            r#"[[6,"nat"]]"#,
+            &format!(r#"[["{restore}","*filter\nCOMMIT\n"]]"#),
+        )
+        .unwrap();
+        assert!(program.may_wait());
+        let table = |family, name: &str| Table {
+            family,
+            name: name.into(),
+        };
+        assert_eq!(
+            program.steps,
+            [Step::Tables(Box::new(Tables {
+                created: vec![table(2, "filter"), table(10, "raw")],
+                missing: vec![table(10, "nat")],
+                inputs: vec![(restore, "*filter\nCOMMIT\n".into())],
+            }))]
+        );
+        for (created, missing, inputs) in [
+            ("null", "[]", "[]"),
+            (r#"[[2,"filter"]]"#, "[]", "[]"),
+            (r#"[["4","filter"]]"#, "[]", "[]"),
+            (r#"[[4,""]]"#, "[]", "[]"),
+            ("[]", r#"[[4,"Filter"]]"#, "[]"),
+            ("[]", r#"[[4,"nat",1]]"#, "[]"),
+            ("[]", "[]", r#"[["iptables-restore",""]]"#),
+            ("[]", "[]", r#"[["/nix/store/x"]]"#),
+        ] {
+            assert!(
+                step(created, missing, inputs).is_none(),
+                "{created} {missing} {inputs}"
+            );
         }
     }
 

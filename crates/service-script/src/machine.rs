@@ -10,7 +10,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 
 use super::process::{child, pipeline, Substitution};
-use super::redirect::{Access, Redirect, Saved};
+use super::redirect::{duplicate, Access, Redirect, Saved};
 use ending::{Kind, Trap};
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -826,6 +826,7 @@ where
                     1
                 }
             },
+            Step::Tables(tables) => i32::from(!self.fill(tables)?),
             Step::Umask(mask) => {
                 // SAFETY: the service process is single-threaded.
                 unsafe { libc::umask(*mask as _) };
@@ -836,6 +837,29 @@ where
                 let (status, bytes) = child(true, || self.child_shell(Kind::Substitution, body))?;
                 self.captured(name, status, bytes)
             }
+        })
+    }
+
+    /// Whether the tables were missing and have their rules now. If not,
+    /// everything is like before.
+    fn fill(&self, tables: &program::Tables) -> Result<bool, Failure> {
+        let tmp = self.tmp();
+        super::tables::fill(tables, || {
+            let (status, output) = child(true, || {
+                duplicate(1, 2).step(EXEC, || "capture stderr".into())?;
+                pipeline(true, &tables.inputs, |(path, text)| {
+                    duplicate(2, 1).step(EXEC, || "capture stdout".into())?;
+                    super::redirect::apply(&[Redirect::Here(0, text.into())], &tmp)
+                        .step(EXEC, || "restore input".into())?;
+                    Err(super::execute(
+                        path,
+                        &[OsStr::new(path).into(), OsString::from("--noflush")],
+                        &self.env,
+                    ))
+                })
+            })?;
+            // The commands have to write what they have to tell.
+            Ok(status == 0 && output.is_empty())
         })
     }
 

@@ -10,6 +10,7 @@ mod printf;
 mod process;
 mod redirect;
 mod signal;
+mod tables;
 mod test_args;
 mod trace;
 
@@ -41,7 +42,7 @@ enum Expanded {
 
 const EXEC: i32 = 203;
 /// The status the process ends with and what went wrong.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Failure {
     pub status: i32,
     pub problem: String,

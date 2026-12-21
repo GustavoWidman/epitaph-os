@@ -4,7 +4,6 @@ use super::{interrupted, signal, sys, Failure, Step as _, EXEC};
 use std::fs;
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
-use unit::config::program::Step;
 use unit::value::Exit;
 
 /// A child which writes into a pipe, and the path from which the command
@@ -100,10 +99,10 @@ pub(super) fn child(
 
 /// Keep just the previous read end in the parent. All members start
 /// before the first wait, even when a pipe fills during startup.
-pub(super) fn pipeline(
+pub(super) fn pipeline<M>(
     pipefail: bool,
-    members: &[Vec<Step>],
-    mut run: impl FnMut(&[Step]) -> Result<i32, Failure>,
+    members: &[M],
+    mut run: impl FnMut(&M) -> Result<i32, Failure>,
 ) -> Result<i32, Failure> {
     let mut pids = Vec::new();
     let mut input: Option<OwnedFd> = None;
