@@ -45,7 +45,7 @@ use crate::{
     },
     sysrq,
     time::{self, user_hz_ticks},
-    unix, uring,
+    trial, unix, uring,
 };
 
 /// The release `uname` reports.
@@ -731,6 +731,7 @@ static SYS_KERNEL: Table = Table {
             Entry::Control(|| limit(&log::RESTRICTED), set_dmesg_restrict),
         ),
         ("domainname", Entry::Name(|uts| &uts.domain)),
+        ("epitaph_trial", Entry::Control(trial::left, set_trial)),
         ("hostname", Entry::Name(|uts| &uts.host)),
         (
             "io_uring_disabled",
@@ -1040,6 +1041,11 @@ fn set_panic_timeout(text: &[u8]) -> vfs::Result<()> {
     let seconds = core::str::from_utf8(text).ok();
     let seconds = seconds.and_then(|seconds| seconds.trim().parse().ok());
     fatal::RESET_AFTER.store(seconds.ok_or(abi::Errno::EINVAL)?, Ordering::Relaxed);
+    Ok(())
+}
+
+fn set_trial(text: &[u8]) -> vfs::Result<()> {
+    trial::set(number(text)?);
     Ok(())
 }
 

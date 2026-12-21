@@ -16,7 +16,17 @@ The image layout is:
 
 `cargo xtask run <arch> --screen` opens a window on the firmware display and selects `console=tty0`. Headless runs select `console=ttyS0,115200` on x86_64 and `console=ttyAMA0` on aarch64. With both the screen and serial port named, the kernel writes to both and the last one supplies `/dev/console`. With neither named it uses the screen if available, otherwise the serial port. See `/proc/consoles` and `/sys/class/tty/console/active` for the devices in use.
 
-An `options` line in `epitaph.conf` is the kernel's command line, which `/proc/cmdline` shows. The kernel takes `panic=` from it, the seconds from a panic to a reset, and the options of [its log](architecture.md#the-kernels-log). `/init` of the disk boot's initramfs reads `root=` in it, which names the root partition as a device (`/dev/sda1`), by the GUID of its GPT entry (`PARTUUID=`), or by the UUID or label of its filesystem (`UUID=`, `LABEL=`). `/init` of `cargo xtask run`'s images reads `TERM=` and `terminal=ROWSxCOLUMNS`, the type and the size of the terminal xtask runs on.
+An `options` line in `epitaph.conf` is the kernel's command line, which `/proc/cmdline` shows. The kernel takes `panic=` from it, the seconds from a panic to a reset, and the options of [its log](architecture.md#the-kernels-log). [`epitaph.trial=`](#a-boot-on-trial) sets a time limit on the boot. `/init` of the disk boot's initramfs reads `root=` in it, which names the root partition as a device (`/dev/sda1`), by the GUID of its GPT entry (`PARTUUID=`), or by the UUID or label of its filesystem (`UUID=`, `LABEL=`). `/init` of `cargo xtask run`'s images reads `TERM=` and `terminal=ROWSxCOLUMNS`, the type and the size of the terminal xtask runs on.
+
+### A boot on trial
+
+With `epitaph.trial=SECONDS` the machine resets that long after the kernel started, unless someone confirms the boot. Use it with an entry that the boot loader takes for one boot only, as `bootctl set-oneshot` arranges. If the machine cannot be reached, it goes back by itself to the system it ran before.
+
+`/proc/sys/kernel/epitaph_trial` holds the seconds that are left, rounded up, and 0 on a boot without a limit. Write 0 to it to keep the system running, or a number of seconds to start over from there.
+
+The timer interrupt resets the machine, so a hung PID 1 or a CPU that never leaves a program does not prevent it. At boot every CPU sets its timer, in case one of them hangs with interrupts masked. The reset syncs no file system, like a power cut. To stop services cleanly, reboot before the time is up.
+
+A panic on such a boot resets the machine after 5 seconds, unless `panic=` says otherwise.
 
 ## Root filesystem and PID 1
 

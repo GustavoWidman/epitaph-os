@@ -1,0 +1,15 @@
+# A boot on trial resets by itself when its time is up, however busy the
+# machine is, unless a 0 confirms it before.
+boot default
+kernel epitaph
+options epitaph.trial=600
+expect # $
+timeout 10
+send trial=/proc/sys/kernel/epitaph_trial; cat $trial; echo 1 > $trial; echo 0 > $trial; cat $trial; sleep 2; echo confirmed
+expect ^(5\d\d|600)$
+expect ^0$
+expect ^confirmed$
+send echo 1 > $trial; for i in 1 2 3 4 5 6 7 8; do yes > /dev/null & done; echo busy
+expect ^busy$
+expect Epitaph resets, as nobody confirmed this boot in time$
+reset
