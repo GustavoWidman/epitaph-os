@@ -64,6 +64,24 @@ let
       '';
     };
 
+  # Read the interpreter's descriptors and effective credentials from a
+  # child. Its own shell and the tools it calls may have other files open.
+  inspectImage = pkgs.writeShellScript "inspect-image" ''
+    ${pkgs.coreutils}/bin/readlink /proc/$PPID/exe
+    ${pkgs.coreutils}/bin/ls -1 /proc/$PPID/fd
+    ${pkgs.gnugrep}/bin/grep -E '^Cap(Eff|Bnd|Amb):' /proc/$PPID/status
+  '';
+  imageService = name: settings: {
+    serviceConfig = {
+      Type = "oneshot";
+      StandardOutput = "truncate:/run/program-${name}";
+    } // settings;
+    script = ''
+      ${inspectImage}
+      echo complete
+    '';
+  };
+
   pamEnvConf = pkgs.writeText "pam-test-env.conf" ''
     EPITAPH_PAM_ENV DEFAULT=from-pam-env
   '';
@@ -159,6 +177,70 @@ in
       shopt -s dotglob nullglob
       printf '%s\n' * > /run/linger-expected
     ''}";
+  };
+
+  systemd.services.program-bounding = imageService "bounding" {
+    CapabilityBoundingSet = [ "CAP_NET_BIND_SERVICE" ];
+  };
+  systemd.services.program-ambient = imageService "ambient" {
+    User = "visitor";
+    AmbientCapabilities = [ "CAP_NET_BIND_SERVICE" ];
+  };
+  systemd.services.program-secure = imageService "secure" {
+    SecureBits = "noroot";
+  };
+
+  systemd.services.program-root = {
+    serviceConfig = {
+      Type = "oneshot";
+      RootDirectory = "/run/program-root";
+      StandardOutput = "truncate:/run/program-root-result";
+    };
+    script = ''
+      if [ ! -e /nix/store ]; then echo isolated; fi
+    '';
+  };
+
+  security.pam.services.program-test.text = ''
+    account required ${pkgs.linux-pam}/lib/security/pam_permit.so
+    session required ${pkgs.linux-pam}/lib/security/pam_env.so conffile=${pamEnvConf} readenv=0
+  '';
+  systemd.services.program-pam = {
+    serviceConfig = {
+      Type = "oneshot";
+      PAMName = "program-test";
+      User = "visitor";
+      StandardOutput = "truncate:/run/program-pam";
+    };
+    script = ''
+      ${inspectImage}
+      echo "$EPITAPH_PAM_ENV"
+    '';
+  };
+
+  systemd.services.program-file = {
+    serviceConfig = {
+      Type = "oneshot";
+      EnvironmentFile = "/run/program-values";
+      PassEnvironment = "VALUE";
+      StandardOutput = "truncate:/run/program-file";
+    };
+    environment.UNIT_NAME = "%n";
+    script = ''
+      echo "$UNIT_NAME" "$VALUE"
+      ${inspectImage}
+    '';
+  };
+
+  systemd.services.program-notify = {
+    serviceConfig = {
+      Type = "notify";
+      NotifyAccess = "main";
+    };
+    script = ''
+      ${pkgs.systemd}/bin/systemd-notify --ready --pid
+      ${pkgs.coreutils}/bin/sleep 600
+    '';
   };
 
   systemd.services.program-control = {

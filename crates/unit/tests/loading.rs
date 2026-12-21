@@ -992,6 +992,11 @@ fn a_long_running_service_must_replace_the_interpreter() {
                 kind == "oneshot" || safe,
                 "{kind} {steps}"
             );
+            assert_eq!(
+                service(&unit).start[0].standalone.is_some(),
+                kind != "oneshot" && !safe,
+                "{kind} {steps}"
+            );
         }
     }
 }

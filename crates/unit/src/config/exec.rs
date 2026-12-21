@@ -13,6 +13,8 @@ pub struct Command {
     pub program: String,
     /// A validated replacement for this exact wrapper invocation.
     pub script: Option<std::rc::Rc<super::program::Program>>,
+    /// A wrapper that needs a fresh process image after confinement.
+    pub standalone: Option<std::rc::Rc<super::program::Program>>,
     /// Every argument, `argv[0]` first, with variables not yet expanded.
     pub arguments: Vec<String>,
     /// `-`: a failure counts as success.
@@ -107,6 +109,7 @@ fn command(mut line: Vec<String>) -> Result<Command, String> {
     let mut command = Command {
         program: String::new(),
         script: None,
+        standalone: None,
         arguments: Vec::new(),
         ignore_failure: false,
         literal: false,

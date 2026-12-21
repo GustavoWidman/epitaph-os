@@ -4,6 +4,7 @@
 //! never runs with less confinement than its unit names.
 
 mod descriptors;
+use crate::interpreter;
 use service_script as script;
 
 use std::borrow::Cow;
@@ -243,6 +244,7 @@ pub struct Continuation {
     pub takes_user: bool,
     pub identity: Identity,
     pub private_users: PrivateUsers,
+    pub standalone: Option<std::rc::Rc<Program>>,
     pub command_program: String,
     pub command_arguments: Vec<String>,
     pub command_literal: bool,
@@ -423,6 +425,7 @@ fn command_line(
         takes_user,
         identity,
         private_users: exec.sandbox.private_users,
+        standalone: command.standalone.clone(),
         command_program: command.program.clone(),
         command_arguments: command.arguments.clone(),
         command_literal: command.literal,
@@ -462,11 +465,8 @@ fn command_line(
                 .filter_plain
                 .as_deref()
                 .is_none_or(|code| script.allowed_by(privileges::PERSONALITY, code)))
-            && exec.pam_name.is_none()
-            && exec.bounding.is_none()
-            && exec.ambient == 0
-            && exec.sandbox.secure_bits == 0
             && script::ordinary_environment(&environment)
+            && script.accepts(&environment)
     });
     finish(continuation, environment, script)
 }
@@ -493,7 +493,34 @@ fn finish(
     environment: Environment,
     script: Option<&Program>,
 ) -> Result<Never, Failure> {
-    let script = script.and_then(|s| Some((s, descriptors::inherited().ok()?)));
+    // PAM may have changed the environment. Prepare both descriptors
+    // before entering any namespaces or dropping privileges.
+    let image = c.standalone.as_ref().and_then(|program| {
+        if !script::ordinary_environment(&environment)
+            || !program.accepts(&environment)
+            || (c.confined
+                && c.confinement.filter_plain.as_deref().is_some_and(|code| {
+                    !program.standalone_allowed_by(privileges::PERSONALITY, code)
+                }))
+        {
+            return None;
+        }
+        let passed = c.descriptors.len() + usize::from(c.connection.is_some());
+        interpreter::Image::prepare(program, 3 + passed as RawFd).ok()
+    });
+    let script = script.and_then(|s| {
+        // The streams and passed descriptors occupy a contiguous prefix
+        // after placement. A filter may forbid close_range, so retain
+        // the individual closes for filtered services.
+        let cleanup = if c.confined && c.confinement.has_filter() {
+            descriptors::Cleanup::Listed(descriptors::inherited().ok()?)
+        } else {
+            descriptors::Cleanup::Above(
+                3 + c.descriptors.len().max(usize::from(c.connection.is_some())) as u32,
+            )
+        };
+        Some((s, cleanup))
+    });
     c.namespaces.enter()?;
     if c.cgroup_ns {
         ns::unshare(libc::CLONE_NEWCGROUP)
@@ -544,11 +571,16 @@ fn finish(
     if let Some(rights) = rights {
         privileges::lock(&c.confinement, &rights)?;
     }
+    if let Some(image) = image {
+        // An unsuccessful exec has not run any part of the script. Close
+        // the handoff descriptors before falling back to the wrapper.
+        image.execute(&program, &environment, c.ignore_sigpipe);
+    }
     if let Some((script, fds)) = script {
         // SAFETY: this single-threaded child now exits without unwinding.
         // The Type=exec acknowledgement and manager error pipe close here
         // too. Later failures go to the service's stderr.
-        let result = unsafe { descriptors::close_on_exec(&fds) }
+        let result = unsafe { fds.close() }
             .step(EXEC, || "close manager descriptors".into())
             .and_then(|()| script::run(script, environment).map_err(Into::into));
         match result {

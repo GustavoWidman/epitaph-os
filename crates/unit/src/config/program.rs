@@ -1,5 +1,5 @@
 //! A folded service wrapper. The file contains [version, fragment, line,
-//! bindings, steps]. Matching the entire fragment also checks the values
+//! bindings, steps] with optional environment checks at the end. Matching the entire fragment also checks the values
 //! used to expand variables and resolve bare command names at build time.
 
 mod filter;
@@ -11,6 +11,8 @@ pub const MAX_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Program {
+    encoded: String,
+    required: Vec<(String, Option<String>)>,
     bindings: Vec<(String, String)>,
     steps: Vec<Step>,
 }
@@ -354,19 +356,61 @@ impl Program {
 
     /// The host differential runner uses executables in a temporary store.
     pub fn decode_in(data: &str, fragment: &str, line: usize, root: &str) -> Option<Self> {
+        Self::parse(data, Some((fragment, line)), root)
+    }
+
+    /// The loader already matched the fragment before handing these bytes
+    /// to the interpreter. Still validate every instruction in the new image.
+    pub fn from_handoff(data: &str) -> Option<Self> {
+        Self::parse(data, None, "/nix/store/")
+    }
+
+    pub fn encoded(&self) -> &str {
+        &self.encoded
+    }
+
+    /// Check the final search path for resolved commands, and the
+    /// presence of late-bound variables in a nounset script.
+    pub fn accepts(&self, environment: &Environment) -> bool {
+        self.required.iter().all(|(name, expected)| {
+            environment
+                .get(name)
+                .is_some_and(|value| expected.as_ref().is_none_or(|s| s == value))
+        })
+    }
+
+    fn parse(data: &str, origin: Option<(&str, usize)>, root: &str) -> Option<Self> {
         if data.len() > MAX_BYTES {
             return None;
         }
         let Value::Array(fields) = json::parse(data).ok()? else {
             return None;
         };
-        let [Value::Unsigned(1), source, Value::Unsigned(position), Value::Object(values), steps] =
+        let [Value::Unsigned(1), source, Value::Unsigned(position), Value::Object(values), steps, checks @ ..] =
             fields.as_slice()
         else {
             return None;
         };
-        if string(source)? != fragment || *position != line as u64 {
+        let source = string(source)?;
+        if origin.is_some_and(|(fragment, line)| source != fragment || *position != line as u64) {
             return None;
+        }
+        let mut required = Vec::new();
+        match checks {
+            [] => {}
+            [Value::Object(checks)] => {
+                for (key, value) in checks {
+                    if !words::is_variable(key) {
+                        return None;
+                    }
+                    let expected = match value {
+                        Value::Null => None,
+                        _ => Some(string(value)?.into()),
+                    };
+                    required.push((key.clone(), expected));
+                }
+            }
+            _ => return None,
         }
         let mut bindings = Vec::new();
         for (name, value) in values {
@@ -376,6 +420,8 @@ impl Program {
             bindings.push((name.clone(), string(value)?.to_string()));
         }
         Some(Self {
+            encoded: data.into(),
+            required,
             bindings,
             steps: decode_steps(steps, 0, root)?,
         })
@@ -455,6 +501,23 @@ impl Program {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_handoff() {
+        let data = r#"[1,"unit",3,{},[],{"PATH":"/bin","VALUE":null}]"#;
+        let program = Program::decode(data, "unit", 3).unwrap();
+        assert_eq!(Program::from_handoff(program.encoded()).unwrap(), program);
+        let mut env = Environment::new();
+        env.insert("PATH".into(), "/bin".into());
+        assert!(!program.accepts(&env));
+        env.insert("VALUE".into(), String::new());
+        assert!(program.accepts(&env));
+        env.insert("PATH".into(), "/elsewhere".into());
+        assert!(!program.accepts(&env));
+        for checks in ["true", r#"{"PATH":false}"#, r#"{"!":null}"#, "{},{}"] {
+            assert!(Program::from_handoff(&format!(r#"[1,"unit",3,{{}},[],{checks}]"#)).is_none());
+        }
+    }
 
     fn decode(steps: &str) -> Option<Program> {
         let data = format!(r#"[1,"unit",3,{{"args":"new","local":"one"}},{steps}]"#);

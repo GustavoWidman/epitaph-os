@@ -287,6 +287,7 @@ fn encode_continuation(c: &Continuation, complain_fd: RawFd, report_fd: Option<R
         PrivateUsers::Identity => 2,
         PrivateUsers::Full => 3,
     });
+    out.opt_str(c.standalone.as_ref().map(|s| s.encoded()));
     out.str(&c.command_program);
     out.str_vec(&c.command_arguments);
     out.str_vec(&c.search_path);
@@ -367,6 +368,12 @@ fn decode_continuation(bytes: &[u8]) -> Option<(Continuation, RawFd, Option<RawF
         3 => PrivateUsers::Full,
         _ => return None,
     };
+    let standalone = match input.opt_str()? {
+        Some(data) => Some(std::rc::Rc::new(
+            unit::config::program::Program::from_handoff(&data)?,
+        )),
+        None => None,
+    };
     let command_program = input.str()?;
     let command_arguments = input.str_vec()?;
     let search_path = input.str_vec()?;
@@ -409,6 +416,7 @@ fn decode_continuation(bytes: &[u8]) -> Option<(Continuation, RawFd, Option<RawF
         takes_user,
         identity,
         private_users,
+        standalone,
         command_program,
         command_arguments,
         command_literal,

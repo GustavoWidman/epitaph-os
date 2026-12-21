@@ -3,6 +3,29 @@
 use std::io;
 use std::os::fd::RawFd;
 
+pub(super) enum Cleanup {
+    Above(u32),
+    Listed(Vec<RawFd>),
+}
+
+impl Cleanup {
+    /// # Safety
+    /// Only streams and the descriptors placed for this service may
+    /// survive. The caller must exit without dropping the other owners.
+    pub(super) unsafe fn close(self) -> io::Result<()> {
+        match self {
+            // SAFETY: all remaining descriptors belong to the manager,
+            // and the child will not access their owners again.
+            Self::Above(first) => crate::sys::check(unsafe {
+                libc::syscall(libc::SYS_close_range, first, u32::MAX, 0u32) as i32
+            })
+            .map(drop),
+            // SAFETY: the caller guarantees exclusive ownership as above.
+            Self::Listed(fds) => unsafe { close_on_exec(&fds) },
+        }
+    }
+}
+
 /// List them while the manager's /proc is still visible. Setup uses
 /// temporary descriptors and can replace entries with passed sockets,
 /// so check the flags only after placement.

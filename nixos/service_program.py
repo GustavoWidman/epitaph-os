@@ -15,7 +15,8 @@ class Compiler(Evaluator):
     """
 
     def __init__(self, environment, coreutils, options, resolve, shell):
-        super().__init__(environment, coreutils, options, True)
+        super().__init__(lambda name: environment(name, required_value="nounset" in options),
+                         coreutils, options, True)
         self.resolve = resolve
         self.shell = shell
         self.functions = {}
