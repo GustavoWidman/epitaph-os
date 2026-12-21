@@ -5,7 +5,7 @@ use unit::config::program::Program;
 fn main() {
     let data = fs::read_to_string(env::args_os().nth(1).unwrap()).unwrap();
     let program = Program::decode_in(&data, "", 1, "/").expect("invalid service program");
-    let status = service_script::run(&program, env::vars().collect()).unwrap_or_else(|error| {
+    let status = service_script::run(&program, env::vars_os()).unwrap_or_else(|error| {
         eprintln!("{}", error.problem);
         error.status
     });

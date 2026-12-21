@@ -7,8 +7,9 @@ use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
+use super::Redirect;
 use crate::sys;
-use unit::config::program::Redirect;
+use std::ffi::{CString, OsStr};
 
 /// Keep the private exec acknowledgement out of both sides of every dup.
 pub(super) fn protect(mut writer: OwnedFd, redirects: &[Redirect]) -> io::Result<OwnedFd> {
@@ -27,14 +28,18 @@ pub(super) fn protect(mut writer: OwnedFd, redirects: &[Redirect]) -> io::Result
     Ok(writer)
 }
 
-fn temporary(data: &[u8], tmp: &str) -> io::Result<OwnedFd> {
-    let tmp = [tmp, "/tmp", "/var/tmp", "/usr/tmp"]
-        .into_iter()
-        .find(|dir| {
-            super::test(super::Test::Directory, dir) && super::test(super::Test::Write, dir)
-        })
-        .unwrap_or(".");
-    let mut name = sys::c_string(&format!("{tmp}/sh-thd.XXXXXX")).into_bytes_with_nul();
+fn temporary(data: &[u8], tmp: &OsStr) -> io::Result<OwnedFd> {
+    let tmp = [
+        tmp,
+        OsStr::new("/tmp"),
+        OsStr::new("/var/tmp"),
+        OsStr::new("/usr/tmp"),
+    ]
+    .into_iter()
+    .find(|dir| super::test(super::Test::Directory, dir) && super::test(super::Test::Write, dir))
+    .unwrap_or(OsStr::new("."));
+    let path = std::path::Path::new(tmp).join("sh-thd.XXXXXX");
+    let mut name = CString::new(path.as_os_str().as_bytes())?.into_bytes_with_nul();
     // SAFETY: mkstemp modifies only the six Xs in this writable C string.
     let fd = sys::owned(unsafe { libc::mkstemp(name.as_mut_ptr().cast()) })?;
     let writer = File::from(fd);
@@ -50,7 +55,7 @@ fn temporary(data: &[u8], tmp: &str) -> io::Result<OwnedFd> {
     Ok(reader.into())
 }
 
-fn document(data: &[u8], tmp: &str) -> io::Result<OwnedFd> {
+fn document(data: &[u8], tmp: &OsStr) -> io::Result<OwnedFd> {
     if data.is_empty() {
         return File::open("/dev/null").map(Into::into);
     }
@@ -71,18 +76,55 @@ fn document(data: &[u8], tmp: &str) -> io::Result<OwnedFd> {
     temporary(data, tmp)
 }
 
-fn duplicate(source: RawFd, destination: RawFd) -> io::Result<()> {
+pub(super) fn duplicate(source: RawFd, destination: RawFd) -> io::Result<()> {
     // SAFETY: the command owns its descriptor table and no Rust owner
     // of the destination will run after it is replaced.
     sys::check(unsafe { libc::dup2(source, destination) }).map(drop)
 }
 
-pub(super) fn apply(redirects: &[Redirect], tmp: &str) -> io::Result<()> {
+/// Preserve destinations until every redirect of a conditional exec has
+/// succeeded. Protected copies must never become sources of later dups.
+pub(super) fn try_exec(redirects: &[Redirect], tmp: &OsStr) -> io::Result<()> {
+    let mut saved = Vec::new();
+    for r in redirects {
+        let fd = match r {
+            Redirect::Read(fd, _)
+            | Redirect::Write(fd, _)
+            | Redirect::Append(fd, _)
+            | Redirect::Here(fd, _)
+            | Redirect::Dup(fd, _) => *fd,
+        };
+        if saved.iter().any(|(other, _)| *other == fd) {
+            continue;
+        }
+        let copy = match sys::dup_above(fd, 3) {
+            Ok(copy) => Some(protect(copy, redirects)?),
+            Err(e) if e.raw_os_error() == Some(libc::EBADF) => None,
+            Err(e) => return Err(e),
+        };
+        saved.push((fd, copy));
+    }
+    let result = apply(redirects, tmp);
+    if result.is_err() {
+        for (fd, copy) in saved {
+            if let Some(copy) = copy {
+                duplicate(copy.as_raw_fd(), fd)?;
+            } else {
+                // SAFETY: this descriptor was closed before the redirects,
+                // and no Rust owner retains it after apply returns.
+                unsafe { libc::close(fd) };
+            }
+        }
+    }
+    result
+}
+
+pub(super) fn apply(redirects: &[Redirect], tmp: &OsStr) -> io::Result<()> {
     for redirect in redirects {
         apply_one(redirect, tmp).map_err(|error| {
             let target = match redirect {
                 Redirect::Read(_, path) | Redirect::Write(_, path) | Redirect::Append(_, path) => {
-                    path.clone()
+                    path.to_string_lossy().into_owned()
                 }
                 Redirect::Dup(to, from) => format!("{to}>&{from}"),
                 Redirect::Here(fd, _) => format!("here-document on fd {fd}"),
@@ -93,7 +135,7 @@ pub(super) fn apply(redirects: &[Redirect], tmp: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn apply_one(redirect: &Redirect, tmp: &str) -> io::Result<()> {
+fn apply_one(redirect: &Redirect, tmp: &OsStr) -> io::Result<()> {
     let (destination, source): (_, OwnedFd) = match redirect {
         Redirect::Dup(to, from) => {
             // Bash treats n>&n as a no-op even if n is closed.
@@ -136,7 +178,7 @@ mod tests {
     fn here_input_kind_and_bytes() {
         for len in [0, 5, 65537] {
             let bytes = vec![b'x'; len];
-            let mut input = File::from(document(&bytes, "/tmp").unwrap());
+            let mut input = File::from(document(&bytes, OsStr::new("/tmp")).unwrap());
             let kind = input.metadata().unwrap().file_type();
             assert_eq!(kind.is_char_device(), len == 0);
             assert_eq!(kind.is_fifo(), len == 5);
@@ -159,15 +201,15 @@ mod tests {
                 Redirect::Dup(b, a),
                 Redirect::Read(a, "/dev/null".into()),
             ],
-            "/tmp",
+            OsStr::new("/tmp"),
         )
         .unwrap();
         let mut result = String::new();
         second.read_to_string(&mut result).unwrap();
         assert_eq!(result, "hello");
-        let error = apply(&[Redirect::Write(a, "/".into())], "/tmp").unwrap_err();
+        let error = apply(&[Redirect::Write(a, "/".into())], OsStr::new("/tmp")).unwrap_err();
         assert!(error.to_string().starts_with("/: "));
-        let error = apply(&[Redirect::Dup(a, i32::MAX)], "/tmp").unwrap_err();
+        let error = apply(&[Redirect::Dup(a, i32::MAX)], OsStr::new("/tmp")).unwrap_err();
         assert!(error.to_string().contains(">&2147483647"));
     }
 }

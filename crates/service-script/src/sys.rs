@@ -1,7 +1,8 @@
 //! Unix process and descriptor operations shared with the service manager.
-use std::ffi::CString;
+use std::ffi::{CString, OsStr};
 use std::io;
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use unit::manager::Pid;
 use unit::value::Exit;
 
@@ -31,7 +32,12 @@ pub fn retry<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
 
 /// `text` for the kernel; what follows a NUL in it is lost.
 pub fn c_string(text: &str) -> CString {
-    let end = text.find('\0').unwrap_or(text.len());
+    native_string(text)
+}
+
+pub(crate) fn native_string(text: impl AsRef<OsStr>) -> CString {
+    let text = text.as_ref().as_bytes();
+    let end = text.iter().position(|b| *b == 0).unwrap_or(text.len());
     CString::new(&text[..end]).expect("no NUL before its first")
 }
 
@@ -102,7 +108,11 @@ pub fn dup_above(fd: RawFd, min: RawFd) -> io::Result<OwnedFd> {
 }
 
 /// Replaces this process image with `program`. Returns only on error.
-pub fn execve(program: &str, arguments: &[String], environment: &[String]) -> io::Error {
+pub fn execve(
+    program: &str,
+    arguments: &[impl AsRef<OsStr>],
+    environment: &[impl AsRef<OsStr>],
+) -> io::Error {
     let pointers = |strings: &[CString]| -> Vec<*const libc::c_char> {
         strings
             .iter()
@@ -111,8 +121,8 @@ pub fn execve(program: &str, arguments: &[String], environment: &[String]) -> io
             .collect()
     };
     let path = c_string(program);
-    let arguments: Vec<CString> = arguments.iter().map(|text| c_string(text)).collect();
-    let environment: Vec<CString> = environment.iter().map(|text| c_string(text)).collect();
+    let arguments: Vec<CString> = arguments.iter().map(native_string).collect();
+    let environment: Vec<CString> = environment.iter().map(native_string).collect();
     // SAFETY: `path`, `arguments`, `environment`, and both null-terminated
     // pointer arrays outlive the `execve` call.
     unsafe {

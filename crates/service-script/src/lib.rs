@@ -1,20 +1,38 @@
 //! Run a folded wrapper with the service's credentials and locks in force.
 
+mod echo;
+mod machine;
 mod redirect;
 
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use unit::config::program::{Command, Mode, Program, Redirect, Test};
+use unit::config::program::{Mode, Program, Test};
 use unit::value::Exit;
 use unit::words::Environment;
 
 pub mod sys;
+
+type Variables = BTreeMap<OsString, OsString>;
+type Redirect = unit::config::program::Redirect<OsString>;
+
+enum Expanded {
+    External {
+        path: String,
+        argv: Vec<OsString>,
+        tail: bool,
+    },
+    Echo(Vec<u8>),
+    Noop,
+}
+
 const EXEC: i32 = 203;
 /// The status the process ends with and what went wrong.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Failure {
     pub status: i32,
     pub problem: String,
@@ -35,10 +53,19 @@ impl<T, E: std::fmt::Display> Step<T> for Result<T, E> {
 }
 
 /// Replaces this process with a program. Returns only if that fails.
-pub fn execute(program: &str, arguments: &[String], environment: &Environment) -> Failure {
-    let environment: Vec<String> = environment
+pub fn execute<S: AsRef<OsStr>>(
+    program: &str,
+    arguments: &[S],
+    environment: &BTreeMap<S, S>,
+) -> Failure {
+    let environment: Vec<OsString> = environment
         .iter()
-        .map(|(name, value)| format!("{name}={value}"))
+        .map(|(name, value)| {
+            let mut pair = name.as_ref().to_owned();
+            pair.push("=");
+            pair.push(value);
+            pair
+        })
         .collect();
     let error = sys::execve(program, arguments, &environment);
     Failure {
@@ -71,47 +98,60 @@ pub fn ordinary_environment(environment: &Environment) -> bool {
     })
 }
 
-pub fn run(program: &Program, mut env: Environment) -> Result<i32, Failure> {
-    program.assign(&mut env);
-    let tmp = program
-        .binding("TMPDIR")
-        .or_else(|| env.get("TMPDIR").map(String::as_str))
-        .unwrap_or("/tmp")
-        .to_owned();
+/// Run in a single-threaded service child which will exec or exit.
+pub fn run<S: Into<OsString>>(
+    program: &Program,
+    env: impl IntoIterator<Item = (S, S)>,
+) -> Result<i32, Failure> {
+    let mut env: Variables = env.into_iter().map(|(k, v)| (k.into(), v.into())).collect();
     let cwd = std::env::current_dir().step(EXEC, || "get working directory".into())?;
-    env.insert("PWD".into(), cwd.to_string_lossy().into_owned());
-    program.run(test, |mode, command, redirects| {
-        if let Command::Echo(text) = command {
+    env.insert("PWD".into(), cwd.into_os_string());
+    machine::run(program, env, test, |mode, command, redirects, env, tmp| {
+        if let Expanded::Echo(text) = command {
             if redirects.is_empty() {
                 return Ok(Exit::Status(echo(text)));
             }
         }
-        // Bash increments SHLVL on entry and undoes it on explicit exec.
-        if let Command::External(path, argv) = command {
-            if mode == Mode::Exec {
-                env.remove("_");
-                env.insert("SHLVL".into(), "0".into());
-                if !redirect(redirects, &tmp) {
+        if let Expanded::External { path, argv, tail } = command {
+            let explicit = matches!(mode, Mode::Exec | Mode::TryExec);
+            if explicit || *tail {
+                // A failed redirect on a conditional exec can resume this
+                // shell, including its original environment and descriptors.
+                if mode == Mode::TryExec {
+                    if let Err(error) = redirect::try_exec(redirects, tmp) {
+                        let _ = writeln!(io::stderr(), "redirection: {error}");
+                        return Ok(Exit::Status(1));
+                    }
+                } else if !redirect(redirects, tmp) {
                     return Ok(Exit::Status(1));
                 }
-                return Err(execute(path, argv, &env));
             }
-            env.insert("_".into(), path.into());
-            env.insert("SHLVL".into(), "1".into());
+            // Bash decrements SHLVL when a command replaces its shell.
+            // Only an explicit exec omits the command path in _.
+            if explicit {
+                env.remove(OsStr::new("_"));
+            } else {
+                env.insert("_".into(), path.into());
+            }
+            let level = if explicit || *tail { "0" } else { "1" };
+            env.insert("SHLVL".into(), level.into());
+            if explicit || *tail {
+                return Err(execute(path, argv, env));
+            }
         }
-        launch(command, redirects, &env, &tmp)
+        launch(command, redirects, env, tmp)
     })
 }
 
-fn echo(text: &str) -> i32 {
-    if let Err(error) = sys::write_all(1, text.as_bytes()) {
+fn echo(text: &[u8]) -> i32 {
+    if let Err(error) = sys::write_all(1, text) {
         let _ = writeln!(io::stderr(), "echo: {error}");
         return 1;
     }
     0
 }
 
-fn redirect(redirects: &[Redirect], tmp: &str) -> bool {
+fn redirect(redirects: &[Redirect], tmp: &OsStr) -> bool {
     if let Err(error) = redirect::apply(redirects, tmp) {
         let _ = writeln!(io::stderr(), "redirection: {error}");
         return false;
@@ -119,7 +159,7 @@ fn redirect(redirects: &[Redirect], tmp: &str) -> bool {
     true
 }
 
-fn test(op: Test, path: &str) -> bool {
+fn test(op: Test, path: &OsStr) -> bool {
     let mode = match op {
         Test::Link => return fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()),
         Test::Exists => return fs::metadata(path).is_ok(),
@@ -130,7 +170,7 @@ fn test(op: Test, path: &str) -> bool {
         Test::Write => libc::W_OK,
         Test::Execute => libc::X_OK,
     };
-    let path = sys::c_string(path);
+    let path = sys::native_string(path);
     // SAFETY: path is a live NUL-terminated string. Use the IDs Bash tests.
     unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), mode, libc::AT_EACCESS) == 0 }
 }
@@ -157,15 +197,15 @@ fn on_interrupt(handler: libc::sighandler_t) -> Result<(), Failure> {
 }
 
 fn launch(
-    command: &Command,
+    command: &Expanded,
     redirects: &[Redirect],
-    env: &Environment,
-    tmp: &str,
+    env: &Variables,
+    tmp: &OsStr,
 ) -> Result<Exit, Failure> {
     let path = match command {
-        Command::External(path, _) => path.as_str(),
-        Command::Echo(_) => "echo",
-        Command::Noop => ":",
+        Expanded::External { path, .. } => path.as_str(),
+        Expanded::Echo(_) => "echo",
+        Expanded::Noop => ":",
     };
     // A program can itself exit 203. Distinguish that from an exec error
     // even for commands whose ordinary failures are ignored.
@@ -188,9 +228,9 @@ fn launch(
             sys::exit(1);
         }
         let failure = match command {
-            Command::External(_, argv) => execute(path, argv, env),
-            Command::Noop => sys::exit(0),
-            Command::Echo(text) => sys::exit(echo(text)),
+            Expanded::External { argv, .. } => execute(path, argv, env),
+            Expanded::Noop => sys::exit(0),
+            Expanded::Echo(text) => sys::exit(echo(text)),
         };
         let _ = sys::write_all(writer.as_raw_fd(), b"!");
         let _ = writeln!(io::stderr(), "{}", failure.problem);
@@ -207,7 +247,7 @@ fn launch(
     if let Exit::Signal { signal, .. } = exit {
         // Bash runs builtins in the shell itself. A fatal signal during
         // one also ends the service process, even with an ignored status.
-        if !matches!(command, Command::External(..))
+        if !matches!(command, Expanded::External { .. })
             || (signal == libc::SIGINT && INTERRUPTED.load(Ordering::Relaxed))
         {
             sys::kill(std::process::id() as _, signal)

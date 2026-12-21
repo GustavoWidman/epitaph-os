@@ -5,7 +5,6 @@
 mod filter;
 
 use crate::json::{self, Value};
-use crate::value::Exit;
 use crate::words::{self, Environment};
 
 pub const MAX_BYTES: usize = 64 * 1024;
@@ -17,32 +16,91 @@ pub struct Program {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Step {
-    Run(Mode, Command, Vec<Redirect>),
-    If(Test, String, Vec<Step>, Vec<Step>),
+pub enum Step {
+    Run(Mode, Command<Word>, Vec<Redirect<Word>>),
+    When(Vec<Step>, Vec<Step>, Vec<Step>),
+    File(Test, Word),
+    Compare(Comparison, Word, Word, bool),
+    Status(i32),
+    Set(String, Word, bool),
+    Array(String),
+    Capture(String, Vec<Step>),
+    Group(Vec<Step>),
+    Check(Vec<Step>),
+    Not(Vec<Step>),
+    Sub(Vec<Step>),
+    List(bool, Vec<Step>, Vec<Step>),
+    For(String, Vec<Item>, Vec<Step>),
+    Cd(String),
+    Umask(u32),
+    Exit(Option<i32>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Command {
-    External(String, Vec<String>),
+pub enum Word {
+    Literal(String),
+    Parts(Vec<Part>),
+}
+
+impl From<&str> for Word {
+    fn from(text: &str) -> Self {
+        Self::Literal(text.into())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Part {
+    Text(String),
+    Variable(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Item {
+    Word(Word),
+    Glob {
+        pattern: String,
+        shell: String,
+        dot: bool,
+        null: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Comparison {
+    Same,
+    Different,
+    Eq,
+    Ne,
+    Gt,
+    Ge,
+    Lt,
+    Le,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Command<W = String> {
+    External(String, Vec<W>),
     Echo(String),
+    EchoArgs(Vec<W>),
     Noop,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Redirect {
-    Read(i32, String),
-    Write(i32, String),
-    Append(i32, String),
+pub enum Redirect<W = String> {
+    Read(i32, W),
+    Write(i32, W),
+    Append(i32, W),
     Dup(i32, i32),
-    Here(i32, String),
+    Here(i32, W),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Run,
     Ignore,
+    Try,
     Exec,
+    TryExec,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,7 +116,11 @@ pub enum Test {
 }
 
 pub(super) fn store_path(path: &str) -> bool {
-    path.strip_prefix("/nix/store/")
+    executable(path, "/nix/store/")
+}
+
+fn executable(path: &str, root: &str) -> bool {
+    path.strip_prefix(root)
         .is_some_and(|rest| rest.split('/').all(|s| !matches!(s, "" | "." | "..")))
 }
 
@@ -76,7 +138,57 @@ fn descriptor(value: &Value) -> Option<i32> {
     i32::try_from(*fd).ok()
 }
 
-fn redirect(value: &Value) -> Option<Redirect> {
+fn variable(value: &Value) -> Option<String> {
+    let name = string(value)?;
+    (words::is_variable(name)
+        || name
+            .strip_prefix('@')
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())))
+    .then(|| name.into())
+}
+
+fn word(value: &Value) -> Option<Word> {
+    let Value::Array(parts) = value else {
+        return Some(string(value)?.into());
+    };
+    let mut result = Vec::new();
+    for part in parts {
+        result.push(if let Value::Array(name) = part {
+            let [key] = name.as_slice() else { return None };
+            Part::Variable(variable(key)?)
+        } else {
+            Part::Text(string(part)?.into())
+        });
+    }
+    (!result.is_empty()).then_some(Word::Parts(result))
+}
+
+fn item(value: &Value, root: &str) -> Option<Item> {
+    let Value::Object(fields) = value else {
+        return Some(Item::Word(word(value)?));
+    };
+    let [(key, pattern), (d, Value::Bool(dot)), (n, Value::Bool(null)), (b, shell)] =
+        fields.as_slice()
+    else {
+        return None;
+    };
+    if key != "glob"
+        || d != "dot"
+        || n != "null"
+        || b != "shell"
+        || !executable(string(shell)?, root)
+    {
+        return None;
+    }
+    Some(Item::Glob {
+        shell: string(shell)?.into(),
+        pattern: string(pattern)?.into(),
+        dot: *dot,
+        null: *null,
+    })
+}
+
+fn redirect(value: &Value) -> Option<Redirect<Word>> {
     let Value::Array(fields) = value else {
         return None;
     };
@@ -85,11 +197,11 @@ fn redirect(value: &Value) -> Option<Redirect> {
     };
     let fd = descriptor(fd)?;
     Some(match string(op)? {
-        "<" => Redirect::Read(fd, string(target)?.into()),
-        ">" => Redirect::Write(fd, string(target)?.into()),
-        ">>" => Redirect::Append(fd, string(target)?.into()),
+        "<" => Redirect::Read(fd, word(target)?),
+        ">" => Redirect::Write(fd, word(target)?),
+        ">>" => Redirect::Append(fd, word(target)?),
         ">&" => Redirect::Dup(fd, descriptor(target)?),
-        "here" => Redirect::Here(fd, string(target)?.into()),
+        "here" => Redirect::Here(fd, word(target)?),
         _ => return None,
     })
 }
@@ -110,29 +222,33 @@ fn command(fields: &[Value], last: bool, root: &str) -> Option<Step> {
     let mode = match string(op)? {
         "run" => Mode::Run,
         "ignore" => Mode::Ignore,
+        "try" => Mode::Try,
         "exec" if last => Mode::Exec,
+        "try-exec" => Mode::TryExec,
         _ => return None,
     };
     let command = match (name, arg) {
-        ("echo", _) if fields.len() == 4 && mode != Mode::Exec => {
+        ("echo", Value::Array(args))
+            if fields.len() == 4 && !matches!(mode, Mode::Exec | Mode::TryExec) =>
+        {
+            Command::EchoArgs(args.iter().map(word).collect::<Option<_>>()?)
+        }
+        ("echo", _) if fields.len() == 4 && !matches!(mode, Mode::Exec | Mode::TryExec) => {
             Command::Echo(string(arg)?.into())
         }
-        (":", _) if !redirects.is_empty() && mode != Mode::Exec && string(arg)?.is_empty() => {
+        (":", _)
+            if !redirects.is_empty()
+                && !matches!(mode, Mode::Exec | Mode::TryExec)
+                && string(arg)?.is_empty() =>
+        {
             Command::Noop
         }
         (_, Value::Array(argv))
-            if name.starts_with(root)
-                && !name
-                    .split('/')
-                    .skip(1)
-                    .any(|s| matches!(s, "" | "." | ".."))
+            if executable(name, root)
                 && !argv.is_empty()
                 && (fields.len() == 3 || !redirects.is_empty()) =>
         {
-            let args = argv
-                .iter()
-                .map(|v| Some(string(v)?.to_owned()))
-                .collect::<Option<_>>()?;
+            let args = argv.iter().map(word).collect::<Option<_>>()?;
             Command::External(name.into(), args)
         }
         _ => return None,
@@ -152,9 +268,10 @@ fn decode_steps(value: &Value, depth: usize, root: &str) -> Option<Vec<Step>> {
         let Value::Array(fields) = step else {
             return None;
         };
-        result.push(match fields.as_slice() {
-            [op, test, path, yes, no] if string(op)? == "if" => {
-                let test = match string(test)? {
+        let nested = |v| decode_steps(v, depth + 1, root);
+        let file = |op: &Value, path: &Value| {
+            Some(Step::File(
+                match string(op)? {
                     "-e" => Test::Exists,
                     "-f" => Test::File,
                     "-d" => Test::Directory,
@@ -164,14 +281,66 @@ fn decode_steps(value: &Value, depth: usize, root: &str) -> Option<Vec<Step>> {
                     "-w" => Test::Write,
                     "-x" => Test::Execute,
                     _ => return None,
-                };
-                Step::If(
-                    test,
-                    string(path)?.to_string(),
-                    decode_steps(yes, depth + 1, root)?,
-                    decode_steps(no, depth + 1, root)?,
-                )
+                },
+                word(path)?,
+            ))
+        };
+        let code = |v| descriptor(v).filter(|n| *n <= 255);
+        let op = string(fields.first()?)?;
+        result.push(match (op, &fields[1..]) {
+            ("if", [test, path, yes, no]) => {
+                Step::When(vec![file(test, path)?], nested(yes)?, nested(no)?)
             }
+            ("when", [cond, yes, no]) => Step::When(nested(cond)?, nested(yes)?, nested(no)?),
+            ("test", [test, path]) => match string(test)? {
+                "-n" => Step::Compare(Comparison::Different, word(path)?, "".into(), false),
+                "-z" => Step::Compare(Comparison::Same, word(path)?, "".into(), false),
+                _ => file(test, path)?,
+            },
+            ("test" | "compare", [test, left, right]) => Step::Compare(
+                match string(test)? {
+                    "=" | "==" => Comparison::Same,
+                    "!=" => Comparison::Different,
+                    "-eq" => Comparison::Eq,
+                    "-ne" => Comparison::Ne,
+                    "-gt" => Comparison::Gt,
+                    "-ge" => Comparison::Ge,
+                    "-lt" => Comparison::Lt,
+                    "-le" => Comparison::Le,
+                    _ => return None,
+                },
+                word(left)?,
+                word(right)?,
+                op == "compare",
+            ),
+            ("status", [v]) => Step::Status(code(v)?),
+            ("set", [name, value, mode]) => Step::Set(
+                variable(name)?,
+                word(value)?,
+                match string(mode)? {
+                    "last" => true,
+                    "ok" => false,
+                    _ => return None,
+                },
+            ),
+            ("array", [name]) => Step::Array(variable(name)?),
+            ("capture", [name, body]) if string(name)?.starts_with('@') => {
+                Step::Capture(variable(name)?, nested(body)?)
+            }
+            ("group", [body]) => Step::Group(nested(body)?),
+            ("check", [body]) => Step::Check(nested(body)?),
+            ("not", [body]) => Step::Not(nested(body)?),
+            ("sub", [body]) => Step::Sub(nested(body)?),
+            ("&&" | "||", [left, right]) => Step::List(op == "&&", nested(left)?, nested(right)?),
+            ("for", [name, Value::Array(items), body]) => Step::For(
+                variable(name)?,
+                items.iter().map(|i| item(i, root)).collect::<Option<_>>()?,
+                nested(body)?,
+            ),
+            ("cd", [path]) => Step::Cd(string(path)?.into()),
+            ("umask", [Value::Unsigned(mask)]) if *mask <= 0o777 => Step::Umask(*mask as u32),
+            ("exit", []) => Step::Exit(None),
+            ("exit", [v]) => Step::Exit(Some(code(v)?)),
             _ => command(fields, result.len() + 1 == steps.len(), root)?,
         });
     }
@@ -215,19 +384,54 @@ impl Program {
     /// A long-lived main process must not keep a fork of the manager
     /// waiting for its last command. An empty path needs no process.
     pub(super) fn may_wait(&self) -> bool {
-        // None for paths replaced by exec, Some(false) for paths that ran
-        // nothing and Some(true) if any surviving path ran a command.
-        fn endings(steps: &[Step], mut ran: bool) -> Option<bool> {
+        // None means exec consumed all paths. An explicit exit after a
+        // wait is unsafe even if a later instruction would replace us.
+        fn endings(steps: &[Step], mut ran: bool) -> Result<Option<bool>, ()> {
             for step in steps {
-                ran = match step {
-                    Step::Run(Mode::Exec, ..) => return None,
-                    Step::Run(..) => true,
-                    Step::If(_, _, yes, no) => endings(yes, ran).max(endings(no, ran))?,
+                let next = match step {
+                    Step::Run(Mode::Exec, ..) => None,
+                    // A redirect may fail before replacement.
+                    Step::Run(Mode::TryExec, ..) => Some(ran),
+                    Step::Exit(_) if ran => return Err(()),
+                    Step::Exit(_) => None,
+                    Step::Run(..) | Step::Capture(..) | Step::Sub(_) => Some(true),
+                    Step::When(cond, yes, no) => {
+                        let Some(before) = endings(cond, ran)? else {
+                            return Ok(None);
+                        };
+                        endings(yes, before)?.max(endings(no, before)?)
+                    }
+                    Step::Group(body) | Step::Not(body) | Step::Check(body) => endings(body, ran)?,
+                    Step::List(_, left, right) => {
+                        let Some(before) = endings(left, ran)? else {
+                            return Ok(None);
+                        };
+                        Some(before).max(endings(right, before)?)
+                    }
+                    Step::For(_, items, body) => {
+                        let ran = ran || items.iter().any(|i| matches!(i, Item::Glob { .. }));
+                        let after = Some(ran).max(endings(body, ran)?);
+                        if after == Some(true) {
+                            endings(body, true)?;
+                        }
+                        after
+                    }
+                    _ => Some(ran),
                 };
+                let Some(value) = next else { return Ok(None) };
+                ran = value;
             }
-            Some(ran)
+            Ok(Some(ran))
         }
-        endings(&self.steps, false) == Some(true)
+        !matches!(endings(&self.steps, false), Ok(None | Some(false)))
+    }
+
+    pub fn steps(&self) -> &[Step] {
+        &self.steps
+    }
+
+    pub fn bindings(&self) -> &[(String, String)] {
+        &self.bindings
     }
 
     /// Shell builtins can also see unexported assignments.
@@ -245,36 +449,6 @@ impl Program {
                 old.clone_from(value);
             }
         }
-    }
-
-    /// A successful exec never returns. An error setting up a run is fatal
-    /// even where the shell would ignore the program's exit status.
-    pub fn run<E>(
-        &self,
-        test: impl Fn(Test, &str) -> bool,
-        mut launch: impl FnMut(Mode, &Command, &[Redirect]) -> Result<Exit, E>,
-    ) -> Result<i32, E> {
-        let mut pending = vec![self.steps.iter()];
-        while let Some(steps) = pending.last_mut() {
-            match steps.next() {
-                None => {
-                    pending.pop();
-                }
-                Some(Step::If(op, path, yes, no)) => {
-                    pending.push(if test(*op, path) { yes } else { no }.iter());
-                }
-                Some(Step::Run(mode, command, redirects)) => {
-                    let exit = launch(*mode, command, redirects)?;
-                    if *mode != Mode::Ignore && exit != Exit::SUCCESS {
-                        return Ok(match exit {
-                            Exit::Status(code) => code,
-                            Exit::Signal { signal, .. } => 128 + signal,
-                        });
-                    }
-                }
-            }
-        }
-        Ok(0)
     }
 }
 
@@ -340,58 +514,51 @@ mod tests {
     }
 
     #[test]
-    fn inherited_assignments_and_errexit() {
-        let program = decode(
-            r#"[
-            ["ignore","/nix/store/pkg/tool",["one"]],
-            ["if","-e","marker",[["run","/nix/store/pkg/tool",["two"]]],[]],
-            ["exec","/nix/store/pkg/tool",["three"]]
-        ]"#,
-        )
-        .unwrap();
-        let mut env = Environment::from([("args".into(), "old".into())]);
-        program.assign(&mut env);
-        assert_eq!(program.binding("local"), Some("one"));
-        assert_eq!(env, Environment::from([("args".into(), "new".into())]));
-        for (exit, expected) in [
-            (Exit::Status(7), 7),
+    fn program_endings() {
+        let waiting = r#"[["for","i",[{"glob":"*","dot":false,"null":false,"shell":"/nix/store/bash"}],[["run","/nix/store/x",["x"]]]]]"#;
+        let program = decode(waiting).unwrap();
+        assert!(program.may_wait());
+        for (steps, unsafe_path) in [
+            (r#"[["when",[["try","/nix/store/x",["x"]]],[],[]]]"#, true),
             (
-                Exit::Signal {
-                    signal: 15,
-                    core: false,
-                },
-                143,
+                r#"[["not",[["group",[["try","/nix/store/x",["x"]]]]]],["exec","/nix/store/x",["x"]]]"#,
+                false,
+            ),
+            (
+                r#"[["sub",[]],["exit",0],["exec","/nix/store/x",["x"]]]"#,
+                true,
+            ),
+            (
+                r#"[["capture","@1",[]],["exec","/nix/store/x",["x"]]]"#,
+                false,
+            ),
+            (
+                r#"[["||",[["try","/nix/store/x",["x"]]],[["exec","/nix/store/x",["x"]]]]]"#,
+                true,
             ),
         ] {
-            let mut log = Vec::new();
-            let status = program.run(
-                |_, _| true,
-                |_, command, _| {
-                    let Command::External(_, argv) = command else {
-                        panic!()
-                    };
-                    log.push(argv[0].clone());
-                    Ok::<_, ()>(exit)
-                },
-            );
-            assert_eq!(status, Ok(expected));
-            assert_eq!(log, ["one", "two"]);
+            assert_eq!(decode(steps).unwrap().may_wait(), unsafe_path, "{steps}");
         }
-        let mut log = Vec::new();
-        assert_eq!(
-            program.run(
-                |_, _| false,
-                |mode, _, _| {
-                    log.push(mode);
-                    Ok::<_, ()>(Exit::SUCCESS)
-                }
-            ),
-            Ok(0)
-        );
-        assert_eq!(log, [Mode::Ignore, Mode::Exec]);
-        assert_eq!(
-            program.run(|_, _| false, |_, _, _| Err("fork")),
-            Err("fork")
-        );
+    }
+
+    #[test]
+    fn runtime_programs() {
+        let data = r#"[["capture","@1",[["try","/nix/store/x",["x"]]]],["set","x",[["@1"]],"last"],["for","i",[{"glob":"*","dot":true,"null":false,"shell":"/nix/store/bash"}],[["test","=",["prefix",["i"]],[["x"]]]]]]"#;
+        assert!(decode(data).unwrap().may_wait());
+        for bad in [
+            r#"[["capture","x",[]]]"#,
+            r#"[["set","x",[["1bad"]],"ok"]]"#,
+            r#"[["set","x",[["x","y"]],"last"]]"#,
+            r#"[["test","-bad","x"]]"#,
+            r#"[["for","i",[{"glob":"*"}],[]]]"#,
+            r#"[["for","i",[{"glob":"*","dot":true,"null":false,"shell":"/bin/sh"}],[]]]"#,
+            r#"[["try-exec","echo","x",[]]]"#,
+            r#"[["when",[],[],[["bad"]]]]"#,
+            r#"[["umask",512]]"#,
+            r#"[["exit",256]]"#,
+            r#"[["not","false"]]"#,
+        ] {
+            assert!(decode(bad).is_none(), "{bad}");
+        }
     }
 }
