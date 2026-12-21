@@ -9,6 +9,7 @@ mod machine;
 mod printf;
 mod process;
 mod redirect;
+mod signal;
 mod test_args;
 mod trace;
 
@@ -17,9 +18,9 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use redirect::Redirect;
+pub use signal::default_sigpipe;
 use unit::config::program::{Mode, Program, Test};
 use unit::value::Exit;
 use unit::words::Environment;
@@ -157,7 +158,10 @@ pub fn run_named<S: Into<OsString>>(
 
 fn echo(text: &[u8]) -> i32 {
     if let Err(error) = sys::write_all(1, text) {
-        let _ = writeln!(io::stderr(), "echo: {error}");
+        // A broken pipe may be a signal which ends the shell.
+        if signal::pending().is_none() {
+            let _ = writeln!(io::stderr(), "echo: {error}");
+        }
         return 1;
     }
     0
@@ -179,46 +183,15 @@ fn test(op: Test, path: &OsStr) -> bool {
     unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), mode, libc::AT_EACCESS) == 0 }
 }
 
-// Bash defers an interrupt while a foreground command has the terminal.
-// A command may handle it and finish normally. A signal sent to the
-// command alone is just status 130, like any other signalled exit.
-static INTERRUPTED: AtomicBool = AtomicBool::new(false);
-static IGNORED: AtomicBool = AtomicBool::new(false);
-
-extern "C" fn interrupt(_: libc::c_int) {
-    INTERRUPTED.store(true, Ordering::Relaxed);
-}
-
-pub fn default_sigpipe() -> Result<(), Failure> {
-    disposition(libc::SIGPIPE, libc::SIG_DFL)
-}
-
-fn on_interrupt(handler: libc::sighandler_t) -> Result<(), Failure> {
-    if IGNORED.load(Ordering::Relaxed) {
-        return Ok(());
-    }
-    disposition(libc::SIGINT, handler)
-}
-
-/// The processes of a substitution do not see interrupts, and neither do
-/// the programs they start.
-fn ignore_interrupts() -> Result<(), Failure> {
-    disposition(libc::SIGINT, libc::SIG_IGN)?;
-    disposition(libc::SIGQUIT, libc::SIG_IGN)?;
-    IGNORED.store(true, Ordering::Relaxed);
-    Ok(())
-}
-
-fn disposition(signal: libc::c_int, handler: libc::sighandler_t) -> Result<(), Failure> {
-    // SAFETY: the only handler installed is a signal-safe C function
-    // with static lifetime. SIG_DFL restores the inherited default.
-    if unsafe { libc::signal(signal, handler) } == libc::SIG_ERR {
-        return Err(Failure {
-            status: EXEC,
-            problem: format!("set signal disposition: {}", io::Error::last_os_error()),
-        });
-    }
-    Ok(())
+/// Whether an interrupt ended a child.
+fn interrupted(exit: Exit) -> bool {
+    matches!(
+        exit,
+        Exit::Signal {
+            signal: libc::SIGINT,
+            ..
+        }
+    )
 }
 
 fn launch(
@@ -232,15 +205,14 @@ fn launch(
     // even for commands whose ordinary failures are ignored.
     let (reader, writer) = sys::pipe().step(EXEC, || format!("make exec pipe for {path}"))?;
     let writer = redirect::protect(writer, redirects).step(EXEC, || "move exec pipe".into())?;
-    INTERRUPTED.store(false, Ordering::Relaxed);
-    on_interrupt(interrupt as *const () as libc::sighandler_t)?;
+    signal::defer()?;
     // SAFETY: the service process is single-threaded and exits without unwinding.
     let pid = sys::check(unsafe { libc::fork() }).step(EXEC, || format!("fork for {path}"))?;
     if pid == 0 {
         drop(reader);
         // Only the waiting parent defers SIGINT. Opening a FIFO or
         // writing a builtin can block before any exec resets the handler.
-        if let Err(failure) = on_interrupt(libc::SIG_DFL) {
+        if let Err(failure) = signal::reset() {
             let _ = sys::write_all(writer.as_raw_fd(), b"!");
             let _ = writeln!(io::stderr(), "{}", failure.problem);
             sys::exit(EXEC);
@@ -260,14 +232,8 @@ fn launch(
     let mut reader = fs::File::from(reader);
     let failed = sys::retry(|| reader.read(&mut [0u8]));
     drop(reader);
-    let exit = sys::wait_child(pid).step(EXEC, || format!("wait for {path}"))?;
-    on_interrupt(libc::SIG_DFL)?;
-    if let Exit::Signal { signal, .. } = exit {
-        if signal == libc::SIGINT && INTERRUPTED.load(Ordering::Relaxed) {
-            sys::kill(std::process::id() as _, signal)
-                .step(EXEC, || format!("re-raise signal {signal}"))?;
-        }
-    }
+    let exit = signal::wait(pid).step(EXEC, || format!("wait for {path}"))?;
+    signal::resume(interrupted(exit))?;
     if failed.step(EXEC, || format!("read exec status for {path}"))? != 0 {
         return Err(Failure {
             status: EXEC,

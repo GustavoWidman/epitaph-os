@@ -1,10 +1,9 @@
 //! Subshells, substitutions and concurrent pipeline members.
 use super::machine::status;
-use super::{sys, Failure, Step as _, EXEC};
+use super::{interrupted, signal, sys, Failure, Step as _, EXEC};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::sync::atomic::Ordering;
 use unit::config::program::Step;
 use unit::value::Exit;
 
@@ -24,7 +23,7 @@ impl Substitution {
         let pid = sys::check(unsafe { libc::fork() }).step(EXEC, || "fork shell".into())?;
         if pid == 0 {
             drop(reader);
-            let result = super::ignore_interrupts().and_then(|()| {
+            let result = signal::ignore_interrupts().and_then(|()| {
                 super::redirect::duplicate(writer.as_raw_fd(), 1)
                     .step(EXEC, || "substitution stdout".into())?;
                 drop(writer);
@@ -65,14 +64,16 @@ pub(super) fn child(
         .then(sys::pipe)
         .transpose()
         .step(EXEC, || "capture pipe".into())?;
-    super::INTERRUPTED.store(false, Ordering::Relaxed);
-    super::on_interrupt(super::interrupt as *const () as libc::sighandler_t)?;
+    // An interrupt can end the shell while it reads the output.
+    if !capture {
+        signal::defer()?;
+    }
     // SAFETY: just like an ordinary command, the child is single-threaded
     // and terminates with execve or _exit, without unwinding the caller.
     let pid = sys::check(unsafe { libc::fork() }).step(EXEC, || "fork shell".into())?;
     if pid == 0 {
         let result = (|| {
-            super::on_interrupt(libc::SIG_DFL)?;
+            signal::reset()?;
             if let Some((reader, writer)) = pipe {
                 drop(reader);
                 super::redirect::duplicate(writer.as_raw_fd(), 1)
@@ -85,27 +86,17 @@ pub(super) fn child(
     // Drain before waiting. A substitution may fill many pipe buffers.
     let output = pipe.map(|(reader, writer)| {
         drop(writer);
-        let mut bytes = Vec::new();
-        fs::File::from(reader).read_to_end(&mut bytes)?;
-        Ok::<_, io::Error>(bytes)
+        signal::drain(fs::File::from(reader))
     });
-    let result = sys::wait_child(pid).step(EXEC, || "wait for shell".into())?;
-    super::on_interrupt(libc::SIG_DFL)?;
-    if matches!(
-        result,
-        Exit::Signal {
-            signal: libc::SIGINT,
-            ..
-        }
-    ) && super::INTERRUPTED.load(Ordering::Relaxed)
-    {
-        sys::kill(std::process::id() as _, libc::SIGINT)
-            .step(EXEC, || "re-raise interrupt".into())?;
-    }
     let bytes = output
         .transpose()
         .step(EXEC, || "read capture".into())?
         .unwrap_or_default();
+    if capture {
+        signal::defer()?;
+    }
+    let result = signal::wait(pid).step(EXEC, || "wait for shell".into())?;
+    signal::resume(interrupted(result))?;
     Ok((status(result), bytes))
 }
 
@@ -118,8 +109,7 @@ pub(super) fn pipeline(
 ) -> Result<i32, Failure> {
     let mut pids = Vec::new();
     let mut input: Option<OwnedFd> = None;
-    super::INTERRUPTED.store(false, Ordering::Relaxed);
-    super::on_interrupt(super::interrupt as *const () as libc::sighandler_t)?;
+    signal::defer()?;
     let launched = (|| {
         for (i, member) in members.iter().enumerate() {
             let pipe = (i + 1 < members.len())
@@ -131,7 +121,7 @@ pub(super) fn pipeline(
             let pid = sys::check(unsafe { libc::fork() }).step(EXEC, || "fork pipeline".into())?;
             if pid == 0 {
                 let result = (|| {
-                    super::on_interrupt(libc::SIG_DFL)?;
+                    signal::reset()?;
                     if let Some(reader) = input.take() {
                         super::redirect::duplicate(reader.as_raw_fd(), 0)
                             .step(EXEC, || "pipeline stdin".into())?;
@@ -152,32 +142,24 @@ pub(super) fn pipeline(
     })();
     drop(input);
     let mut code = 0;
-    let mut interrupted = false;
+    let mut killed = false;
     let mut failure = launched.err();
     for pid in pids {
         if failure.is_some() {
             let _ = sys::kill(pid, libc::SIGKILL);
         }
-        match sys::wait_child(pid).step(EXEC, || "wait for pipeline".into()) {
+        match signal::wait(pid).step(EXEC, || "wait for pipeline".into()) {
             Ok(exit) => {
-                interrupted |= matches!(
-                    exit,
-                    Exit::Signal {
-                        signal: libc::SIGINT,
-                        ..
-                    }
-                );
+                killed |= interrupted(exit);
                 if !pipefail || exit != Exit::SUCCESS {
                     code = status(exit);
                 }
             }
+            // The members outlive a shell which a signal ends.
+            Err(error) if signal::pending().is_some() => return Err(error),
             Err(error) => failure = Some(error),
         }
     }
-    super::on_interrupt(libc::SIG_DFL)?;
-    if interrupted && super::INTERRUPTED.load(Ordering::Relaxed) {
-        sys::kill(std::process::id() as _, libc::SIGINT)
-            .step(EXEC, || "re-raise interrupt".into())?;
-    }
+    signal::resume(killed)?;
     failure.map_or(Ok(code), Err)
 }

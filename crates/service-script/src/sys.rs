@@ -102,7 +102,7 @@ pub fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
 /// Writes all of `text` to a descriptor, or as much as it takes.
 pub fn write_all(fd: RawFd, mut bytes: &[u8]) -> io::Result<()> {
     while !bytes.is_empty() {
-        let written = retry(|| {
+        let written = crate::signal::retry(|| {
             // SAFETY: the pointer and length are those of `bytes`.
             let count = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
             usize::try_from(count).map_err(|_| io::Error::last_os_error())

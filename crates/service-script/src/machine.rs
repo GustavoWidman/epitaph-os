@@ -1,6 +1,7 @@
 //! Status is separate from leaving the current shell. The compiler marks
 //! each errexit site after inlining functions in their calling context.
 mod arrays;
+mod ending;
 mod parameter;
 
 use super::expand::{self, glob, locale};
@@ -10,6 +11,7 @@ use std::io::{self, Write};
 
 use super::process::{child, pipeline, Substitution};
 use super::redirect::{Access, Redirect, Saved};
+use ending::{Kind, Trap};
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use unit::config::program::{self, Command, Comparison, Item, Mode, Part, Program, Step, Word};
@@ -35,6 +37,15 @@ struct Shell<F, L> {
     exported: BTreeSet<OsString>,
     jump: Option<(bool, u32)>,
     returning: bool,
+    /// The shell has run its trap, if any, and only has to unwind.
+    ended: bool,
+    kind: Kind,
+    /// Whether a substitution encloses the shell, at any distance.
+    substituted: bool,
+    trap: Option<Trap>,
+    /// The current steps share the environment of a single command, which
+    /// a trap must not see.
+    held: bool,
     /// The pending error ends only the current line of the script.
     discard: bool,
     env: Variables,
@@ -61,6 +72,11 @@ pub(super) fn run(
         pid: std::process::id(),
         jump: None,
         returning: false,
+        ended: false,
+        kind: Kind::Script,
+        substituted: false,
+        trap: None,
+        held: false,
         discard: false,
         frames: Vec::new(),
         nounset: false,
@@ -77,7 +93,8 @@ pub(super) fn run(
     for (name, value) in program.bindings() {
         shell.set(name, value.into());
     }
-    shell.sequence(program.steps())
+    let result = shell.sequence(program.steps());
+    shell.finish(result)
 }
 
 impl<F, L> Shell<F, L>
@@ -398,7 +415,9 @@ where
             return Ok(0);
         }
         for step in steps {
-            self.status = self.step(step)?;
+            let before = self.status;
+            let result = self.step(step);
+            self.status = self.settle(result, before)?;
             if self.stopped {
                 break;
             }
@@ -542,7 +561,7 @@ where
                 Err(error) if self.discard => {
                     let _ = writeln!(io::stderr(), "{}", error.problem);
                     self.discard = false;
-                    1
+                    error.status
                 }
                 result => result?,
             },
@@ -585,7 +604,9 @@ where
                 for (name, value) in bindings {
                     self.env.insert(name.into(), self.expand(value)?);
                 }
+                let held = std::mem::replace(&mut self.held, true);
                 let result = self.sequence(body);
+                self.held = held;
                 self.env = old;
                 result?
             }
@@ -594,7 +615,7 @@ where
                 let (code, line) = match super::input::line(*raw, *nul) {
                     Ok(read) => read,
                     Err(error) => {
-                        let _ = writeln!(io::stderr(), "read: {error}");
+                        super::input::report(&error);
                         return Ok(1);
                     }
                 };
@@ -623,9 +644,9 @@ where
                 let redirects = redirects.iter().map(|(name, r)| (name.as_deref(), r));
                 i32::from(self.open(redirects)?.is_none())
             }
-            Step::Pipeline(fail, members) => {
-                pipeline(*fail, members, |member| self.child_body(member))?
-            }
+            Step::Pipeline(fail, members) => pipeline(*fail, members, |member| {
+                self.child_shell(Kind::Subshell, member)
+            })?,
             Step::While(until, cond, body) => {
                 let mut last = 0;
                 loop {
@@ -647,9 +668,11 @@ where
                 }
                 last
             }
-            Step::Exit(n) => {
-                self.stopped = true;
-                n.unwrap_or(self.status)
+            Step::Exit(n) => self.exit(n.unwrap_or(self.status)),
+            Step::Leave(exit, args) => self.leave(*exit, args)?,
+            Step::Trap(body, errexit) => {
+                self.set_trap(body.as_deref(), *errexit)?;
+                0
             }
             Step::Run(mode, command, redirects) => {
                 self.command(*mode, command, redirects, false)?
@@ -722,7 +745,7 @@ where
                 self.read_fields(name, slot, *raw, *nul, ifs.as_ref())?
             }
             Step::Process(slot, body) => {
-                let process = Substitution::start(|| self.child_body(body))?;
+                let process = Substitution::start(|| self.child_shell(Kind::Substitution, body))?;
                 self.set(slot, process.path());
                 self.processes.push(process);
                 self.status
@@ -792,9 +815,9 @@ where
                 unsafe { libc::umask(*mask as _) };
                 0
             }
-            Step::Sub(body) => child(false, || self.child_body(body))?.0,
+            Step::Sub(body) => child(false, || self.child_shell(Kind::Subshell, body))?.0,
             Step::Capture(name, body) => {
-                let (status, bytes) = child(true, || self.child_body(body))?;
+                let (status, bytes) = child(true, || self.child_shell(Kind::Substitution, body))?;
                 self.captured(name, status, bytes)
             }
         })
@@ -817,21 +840,37 @@ where
         status
     }
 
+    /// Run a new process, which does not inherit the trap.
+    fn child_shell(&mut self, kind: Kind, body: &[Step]) -> Result<i32, Failure> {
+        self.kind = kind;
+        self.substituted |= kind == Kind::Substitution;
+        self.trap = None;
+        self.held = false;
+        let result = self.child_body(body);
+        self.finish(result)
+    }
+
     fn child_body(&mut self, body: &[Step]) -> Result<i32, Failure> {
         // A pipeline member is already isolated. A final group or
         // subshell has no continuation that needs another process.
         if let [Step::Check(inner) | Step::Group(inner) | Step::Sub(inner)] = body {
+            if matches!(body, [Step::Sub(_)]) {
+                self.kind = Kind::Subshell;
+            }
             return self.child_body(inner);
         }
-        if let Some((Step::Environment(bindings, body), prefix)) = body.split_last() {
+        if let Some((Step::Environment(bindings, inner), prefix)) = body.split_last() {
             self.sequence(prefix)?;
             if self.stopped {
                 return Ok(self.status);
             }
+            if self.trap.is_some() {
+                return self.sequence(&body[prefix.len()..]);
+            }
             for (name, value) in bindings {
                 self.env.insert(name.into(), self.expand(value)?);
             }
-            return self.child_body(body);
+            return self.child_body(inner);
         }
         // No shell needs to wait for a final ordinary external command.
         if let Some((
@@ -842,6 +881,9 @@ where
             self.sequence(prefix)?;
             if self.stopped {
                 return Ok(self.status);
+            }
+            if self.trap.is_some() {
+                return self.sequence(&body[prefix.len()..]);
             }
             return self.command(*mode, command, redirects, true);
         }

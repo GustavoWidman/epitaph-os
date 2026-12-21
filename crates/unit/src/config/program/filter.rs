@@ -192,6 +192,11 @@ fn steps(list: &[Step], arch: Personality, all: &impl Fn(&[Sysno]) -> bool) -> b
         Step::Set(..) | Step::Array(_) | Step::Exit(_) | Step::Compare(..) | Step::Status(_) => {
             true
         }
+        Step::Leave(..) => true,
+        Step::Trap(None, _) => true,
+        Step::Trap(Some(body), _) => {
+            all(&[rt_sigaction, rt_sigprocmask, rt_sigreturn, getpid, kill]) && nested(body)
+        }
         Step::File(test, _) => match test {
             Test::Read | Test::Write | Test::Execute => all(&[faccessat2]),
             Test::Link if x86 => all(&[lstat]),
@@ -299,6 +304,14 @@ mod tests {
                 assert!(!permits(opened, call));
             }
             assert!(permits(closed, open));
+            let trap = r#"[["trap",[["cd","here"]],true]]"#;
+            for call in ["rt_sigaction", "kill", "chdir"] {
+                assert!(!permits(trap, call));
+            }
+            assert!(permits(
+                r#"[["trap",null,true],["leave","exit",[[["v"]]]]]"#,
+                "kill"
+            ));
             let glob = r#"[["fields","%1",[["split",[["v"]]]],"/nix/store/bash",0]]"#;
             for call in [open, stat, "getdents64", "execve", "pipe2"] {
                 assert!(!permits(glob, call));

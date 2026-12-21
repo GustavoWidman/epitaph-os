@@ -84,6 +84,11 @@ pub enum Step {
     Cd(String),
     Umask(u32),
     Exit(Option<i32>),
+    /// exit, or else return, with arguments known only at run time.
+    Leave(bool, Vec<Word>),
+    /// Steps to run at the end of the shell, or none. The flag tells
+    /// whether errexit is on from here.
+    Trap(Option<Vec<Step>>, bool),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -732,6 +737,16 @@ fn decode_steps(value: &Value, depth: usize, root: &str) -> Option<Vec<Step>> {
             }
             ("cd", [path]) => Step::Cd(string(path)?.into()),
             ("umask", [Value::Unsigned(mask)]) if *mask <= 0o777 => Step::Umask(*mask as u32),
+            ("leave", [kind, Value::Array(args)]) => Step::Leave(
+                match string(kind)? {
+                    "exit" => true,
+                    "return" => false,
+                    _ => return None,
+                },
+                argv(args)?,
+            ),
+            ("trap", [Value::Null, Value::Bool(errexit)]) => Step::Trap(None, *errexit),
+            ("trap", [body, Value::Bool(errexit)]) => Step::Trap(Some(nested(body)?), *errexit),
             ("exit", []) => Step::Exit(None),
             ("exit", [v]) => Step::Exit(Some(code(v)?)),
             _ => command(fields, result.len() + 1 == steps.len(), root)?,
@@ -833,11 +848,12 @@ impl Program {
                     | Step::Regex(..)
                     | Step::Print(..)
                     | Step::Trace(..)
+                    | Step::Trap(..)
                     | Step::Open(_) => Some(true),
                     Step::Run(Mode::Exec, ..) => None,
                     // A redirect may fail before replacement.
                     Step::Run(Mode::TryExec, ..) => Some(ran),
-                    Step::Exit(_) if ran => return Err(()),
+                    Step::Exit(_) | Step::Leave(true, _) if ran => return Err(()),
                     Step::Exit(_) => None,
                     Step::Run(..)
                     | Step::Capture(..)

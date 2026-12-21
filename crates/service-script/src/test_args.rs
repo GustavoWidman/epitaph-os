@@ -49,12 +49,7 @@ fn unary(op: &OsStr, v: &OsStr, file: FileTest<'_>) -> Result<bool> {
 }
 
 fn binary(a: &OsStr, op: &OsStr, b: &OsStr) -> Option<Result<bool>> {
-    let int = |s: &OsStr| {
-        s.to_str()?
-            .trim_matches([' ', '\t', '\n'])
-            .parse::<i64>()
-            .ok()
-    };
+    let int = super::compare::integer;
     Some(Ok(match op.as_encoded_bytes() {
         b"=" | b"==" => a == b,
         b"!=" => a != b,
