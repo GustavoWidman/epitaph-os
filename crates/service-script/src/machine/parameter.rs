@@ -57,6 +57,7 @@ where
                 // The error is already pending while Bash expands
                 // the message, so $? in that word is one.
                 self.status = 1;
+                status = 1;
             }
             if !p.prepare.is_empty() {
                 status = self.sequence(&p.prepare)?;
@@ -75,8 +76,9 @@ where
                     &self.expand(&p.replacement)?,
                 )?;
             } else if matches!(op, ":?" | "?") {
+                // A substitution which fails in the message sets the status.
                 return Err(Failure {
-                    status: 1,
+                    status: if status == 0 { 1 } else { status },
                     problem: format!("{}: {}", p.name, word.to_string_lossy()),
                 });
             } else {

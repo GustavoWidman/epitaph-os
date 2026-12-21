@@ -1211,6 +1211,7 @@ esac
             'printf %s "$(echo a >&2)" >"$(echo out; echo b >&2)" 2>dir/z; tool copy <out',
             'unset x; f() { echo "$1" "$x"; }; f "$x" <<<"${x:=a}"',
             'f() { local x=$x z=${x:=q}; echo "$x$z"; }; x=; f',
+            'exec 2>/dev/null; unset x; : "${x?$(exit 4)}"', 'exec 2>/dev/null; unset x; : "${x?$(true)}"',
             "x='*'; tool $x $(echo data >new); tool <new", "x='*'; for i in $x $(echo data >new); do echo $i; done",
             "x='*'; a=($x $(echo data >new)); tool \"${a[@]}\"", "x='a*'; y=; tool $x ${y:=b*} $y $x",
             'f() { echo "$?$1"; }; x="p q"; false || f "$x"; false || f "$*"; false || f "$(false)"; false || f a',
