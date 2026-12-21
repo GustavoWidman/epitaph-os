@@ -20,7 +20,7 @@ use crate::{
     kprintln, log,
     mm::stack::{KernelStack, TASK_STACK_PAGES},
     percpu::{self, PerCpu, MAX_CPUS},
-    sched, time,
+    sched, time, trial,
 };
 
 /// How long a CPU may take from its start to running kernel code, and from
@@ -150,6 +150,7 @@ pub(crate) extern "C" fn secondary_main(cpu: usize) -> ! {
     }
     CurrentArch::init_secondary_platform();
     sched::init_cpu();
+    trial::watch();
     let behind = BEHIND.load(Ordering::Relaxed);
     let ahead = AHEAD.load(Ordering::Relaxed);
     let skew = time::ticks_to_nanos(behind.max(ahead).unsigned_abs());

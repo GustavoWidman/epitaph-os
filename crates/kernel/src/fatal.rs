@@ -12,7 +12,7 @@ use core::{
 
 use crate::{
     arch::{Arch, Cpu, CurrentArch},
-    cmdline, console, display, percpu, power, smp, time,
+    cmdline, console, display, percpu, power, smp, time, trial,
 };
 
 /// Seconds until the machine resets: never if 0, at once if below.
@@ -27,9 +27,12 @@ static STOPPED: AtomicUsize = AtomicUsize::new(0);
 /// sees the request when it is done, or spins for a lock.
 const PATIENCE: Duration = Duration::from_millis(100);
 
-/// Takes `panic=` from the command line.
+/// Takes `panic=` from the command line. Without it a boot on trial resets
+/// after a few seconds, as a machine that stands still never goes back.
 pub(crate) fn init() {
-    if let Some(seconds) = cmdline::value("panic").and_then(|text| text.parse().ok()) {
+    let on_trial = trial::init();
+    let seconds = cmdline::value("panic").and_then(|text| text.parse().ok());
+    if let Some(seconds) = seconds.or(on_trial.then_some(5)) {
         RESET_AFTER.store(seconds, Ordering::Relaxed);
     }
 }

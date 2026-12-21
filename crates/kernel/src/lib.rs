@@ -65,6 +65,7 @@ mod test;
 pub mod time;
 pub mod timerfd;
 mod trap;
+mod trial;
 pub mod uaccess;
 pub mod unix;
 pub mod uring;
@@ -131,6 +132,7 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
     vdso::init();
     sched::pressure::init();
     sched::init_cpu();
+    trial::watch();
     kprintln!(
         "Epitaph cpu {} up hardware_id={:#x} clock_hz={} realtime_s={}",
         percpu::this().id,
