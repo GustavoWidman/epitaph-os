@@ -32,14 +32,22 @@ BUILTINS = set("""
 """.split())
 
 
+# Imported startup files, options and lookup rules can affect even a
+# literal command. POSIX_PEDANTIC is Bash's other spelling for POSIX mode.
+SHELL_CONTROLS = set("""
+    BASH_ENV ENV BASHOPTS SHELLOPTS BASH_COMPAT BASH_XTRACEFD POSIXLY_CORRECT
+    POSIX_PEDANTIC EXECIGNORE CDPATH BASH_LOADABLES_PATH GLOBIGNORE GLOBSORT
+""".split())
+
+
 # Bash may synthesize these, give them special assignment semantics, or
 # change them between commands, even if the unit supplied an initial value.
 SPECIAL = set("""
-    _ BASHPID BASH BASHOPTS DIRSTACK EPOCHREALTIME EPOCHSECONDS EUID FUNCNAME
+    _ BASHPID BASH DIRSTACK EPOCHREALTIME EPOCHSECONDS EUID FUNCNAME
     GROUPS HISTCMD HOSTNAME HOSTTYPE IFS LINENO MACHTYPE OLDPWD OPTARG OPTIND
-    OSTYPE PIPESTATUS PPID PWD RANDOM SECONDS SHELLOPTS SHLVL SRANDOM UID
-    ENV GLOBIGNORE HISTFILE POSIXLY_CORRECT PS4 MONOSECONDS
-""".split())
+    OSTYPE PIPESTATUS PPID PWD RANDOM SECONDS SHLVL SRANDOM UID
+    COMP_WORDBREAKS HISTFILE OPTERR PS1 PS2 PS4 MONOSECONDS LINES COLUMNS
+""".split()) | SHELL_CONTROLS
 
 
 # Reassigning an imported variable also changes what child programs inherit.

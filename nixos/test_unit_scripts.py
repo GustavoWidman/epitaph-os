@@ -130,6 +130,18 @@ true; :; exec tool end;'''
         for path in ("/bin/sh", "./tool", self.bin / "absent", self.bin / "../bin/tool"):
             self.check(str(path), reason="executable outside closure or missing")
 
+    def test_shell_environment(self):
+        for name in ("OPTERR", "OPTIND", "COMP_WORDBREAKS", "PS1", "PS2", "LINES", "COLUMNS"):
+            with self.subTest(variable=name):
+                self.check(f"tool ${name}", settings=f"Environment={name}=9\n",
+                           reason="parameter expansion at line 4")
+        for name in ("BASH_ENV", "ENV", "BASHOPTS", "SHELLOPTS", "BASH_COMPAT", "POSIXLY_CORRECT",
+                     "POSIX_PEDANTIC", "EXECIGNORE", "GLOBIGNORE", "BASH_FUNC_tool", "CDPATH"):
+            for setting in (f'Environment="OTHER=value" "{name}=x"', f"PassEnvironment=USER {name}"):
+                with self.subTest(setting=setting):
+                    self.check(str(self.tool), settings=setting + "\n", reason="custom shell environment")
+        self.check("tool", [f"@{self.tool} tool"], settings="Environment=LABEL=EXECIGNORE\n")
+
     def test_service_semantics(self):
         self.check("tool", header="#!/bin/bash\nset -e\n\n", reason="unrecognized makeJobScript header")
         self.check("tool", header=f"#!{SHELL}\nset -e\n", reason="unrecognized makeJobScript header")
