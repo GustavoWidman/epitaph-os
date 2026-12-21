@@ -145,9 +145,9 @@ fn boot_at(items: &mut Vec<Item>, host: &Host, root: &Path, problems: &mut Vec<S
     let mut users = HashMap::new();
     let mut groups = HashMap::new();
     let mut resolve = |item: &mut Item| -> Result<(), String> {
-        for (owner, ids, user) in [
-            (&item.user, &mut users, true),
-            (&item.group, &mut groups, false),
+        for (owner, ids, what) in [
+            (&item.user, &mut users, "user"),
+            (&item.group, &mut groups, "group"),
         ] {
             if let Some(owner) = owner {
                 if ids.contains_key(&owner.name) {
@@ -155,13 +155,13 @@ fn boot_at(items: &mut Vec<Item>, host: &Host, root: &Path, problems: &mut Vec<S
                 }
                 let id = tmpfiles::numeric_id(&owner.name)
                     .or_else(|| {
-                        if user {
+                        if what == "user" {
                             users::user(&owner.name).map(|u| u.uid)
                         } else {
                             users::group(&owner.name)
                         }
                     })
-                    .ok_or_else(|| format!("invalid compiled ID {}", owner.name))?;
+                    .ok_or_else(|| format!("there is no {what} {}", owner.name))?;
                 ids.insert(owner.name.clone(), id);
             }
         }
