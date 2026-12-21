@@ -20,6 +20,7 @@ let
 
   # Distinguish a folded wrapper from an unnoticed fallback to Bash.
   parentProgram = pkgs.writeShellScript "parent-program" ''
+    ${pkgs.coreutils}/bin/ls -1 /proc/$PPID/fd > /run/program-fds
     exec ${pkgs.coreutils}/bin/readlink /proc/$PPID/exe
   '';
 

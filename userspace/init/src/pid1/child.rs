@@ -3,6 +3,7 @@
 //! It ends with the status systemd gives the step that failed, so a service
 //! never runs with less confinement than its unit names.
 
+mod descriptors;
 mod script;
 
 use std::borrow::Cow;
@@ -72,11 +73,11 @@ pub fn run(
     mut handed: Handed,
     programs: &Programs,
     complain_fd: RawFd,
-    report: &mut Option<OwnedFd>,
+    report_fd: Option<RawFd>,
 ) -> Failure {
     let result = match &spawn.task {
         Task::Run(command) => join(&mut handed)
-            .and_then(|()| command_line(spawn, command, handed, programs, complain_fd, report))
+            .and_then(|()| command_line(spawn, command, handed, programs, complain_fd, report_fd))
             .map(|never| match never {}),
         Task::Mount {
             what,
@@ -262,7 +263,7 @@ fn command_line(
     mut handed: Handed,
     programs: &Programs,
     complain_fd: RawFd,
-    report: &mut Option<OwnedFd>,
+    report_fd: Option<RawFd>,
 ) -> Result<Never, Failure> {
     let exec = &*possible(&spawn.exec);
     let unit = spawn.group.name.as_str();
@@ -448,7 +449,7 @@ fn command_line(
             &continuation,
             &environment,
             complain_fd,
-            report.as_ref().map(AsRawFd::as_raw_fd),
+            report_fd,
         ));
     }
 
@@ -460,7 +461,7 @@ fn command_line(
             && exec.sandbox.secure_bits == 0
             && script::ordinary_environment(&environment)
     });
-    finish(continuation, environment, script.map(|s| (s, report)))
+    finish(continuation, environment, script)
 }
 
 fn pam_tty(exec: &Exec) -> Option<String> {
@@ -483,8 +484,9 @@ fn pam_tty(exec: &Exec) -> Option<String> {
 fn finish(
     mut c: Continuation,
     environment: Environment,
-    script: Option<(&Program, &mut Option<OwnedFd>)>,
+    script: Option<&Program>,
 ) -> Result<Never, Failure> {
+    let script = script.and_then(|s| Some((s, descriptors::inherited().ok()?)));
     c.namespaces.enter()?;
     if c.cgroup_ns {
         ns::unshare(libc::CLONE_NEWCGROUP)
@@ -535,12 +537,20 @@ fn finish(
     if let Some(rights) = rights {
         privileges::lock(&c.confinement, &rights)?;
     }
-    if let Some((script, report)) = script {
-        // The interpreter starts here, just where execing Bash would have
-        // closed the Type=exec acknowledgement pipe.
-        drop(report.take());
-        let status = script::run(script, environment)?;
-        sys::exit(status);
+    if let Some((script, fds)) = script {
+        // SAFETY: this single-threaded child now exits without unwinding.
+        // The Type=exec acknowledgement and manager error pipe close here
+        // too. Later failures go to the service's stderr.
+        let result = unsafe { descriptors::close_on_exec(&fds) }
+            .step(EXEC, || "close manager descriptors".into())
+            .and_then(|()| script::run(script, environment));
+        match result {
+            Ok(status) => sys::exit(status),
+            Err(failure) => {
+                let _ = writeln!(io::stderr(), "{}: {}", c.unit, failure.problem);
+                sys::exit(failure.status);
+            }
+        }
     }
     Err(execute(&program, &arguments, &environment))
 }

@@ -21,6 +21,8 @@ for run in 1 2; do
     if grep '^local_name=' /run/program-env; then exit 1; fi
 done
 if [ "$suite" = nixos ]; then
+    # The shell's own script descriptor is unnecessary here.
+    test "$(cat /run/program-fds)" = "$(printf '0\n1\n2')" || { cat /run/program-fds; exit 1; }
     test "$(cat /run/program-parents)" = "$(readlink /proc/1/exe)"
 else
     grep -E '/(ba)?sh$' /run/program-parents
