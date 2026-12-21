@@ -1,7 +1,8 @@
 # A first-boot check must leave the second start with nothing to do.
 set -eu
 suite=$(cat /etc/test-suite)
-for unit in program-once program-env; do
+for unit in program-once program-env program-access-root program-access-visitor \
+            program-handled program-interrupted; do
     systemctl cat "$unit.service" > /tmp/program-unit
     grep -E '^ExecStart=/nix/store/[^/]+-unit-script-' /tmp/program-unit
     if [ "$suite" = nixos ]; then
@@ -27,3 +28,27 @@ if [ "$suite" = nixos ]; then
 else
     grep -E '/(ba)?sh$' /run/program-parents
 fi
+
+# Compare each result with the Bash pre-command under the same IDs.
+touch /run/program-mode
+for mode in 000 001 644; do
+    chmod "$mode" /run/program-mode
+    for user in root visitor; do
+        output=/run/program-access-$user
+        rm -f "$output"
+        systemctl start "program-access-$user.service"
+        cat "$output"
+        test "$(wc -l < "$output")" -eq 2
+        test "$(head -1 "$output")" = "$(tail -1 "$output")"
+    done
+done
+
+# Both the wrapper and its foreground process receive SIGINT. Only the
+# command that handles the interrupt lets the wrapper continue.
+systemctl start program-handled.service
+test -f /run/program-handled
+if systemctl start program-interrupted.service; then exit 1; fi
+test ! -e /run/program-interrupted
+test "$(systemctl show -P ExecMainCode program-interrupted.service)" = 2
+test "$(systemctl show -P ExecMainStatus program-interrupted.service)" = 2
+systemctl reset-failed program-interrupted.service
