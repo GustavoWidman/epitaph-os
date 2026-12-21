@@ -39,6 +39,8 @@ pub enum Step {
     Jump(bool, u32),
     Return(Option<i32>),
     Function(Vec<Step>),
+    /// A line of the script, the rest of which an arithmetic error skips.
+    Line(Vec<Step>),
     Pipeline(bool, Vec<Vec<Step>>),
     Redirect(bool, Vec<Redirect<Word>>, Vec<Step>),
     /// Redirects that last. A name takes the number the shell chooses, or
@@ -451,6 +453,7 @@ fn decode_steps(value: &Value, depth: usize, root: &str) -> Option<Vec<Step>> {
             ("return", []) => Step::Return(None),
             ("return", [n]) => Step::Return(Some(code(n)?)),
             ("function", [body]) => Step::Function(nested(body)?),
+            ("line", [body]) => Step::Line(nested(body)?),
             ("pipe", [Value::Bool(fail), Value::Array(parts)]) if parts.len() >= 2 => {
                 Step::Pipeline(*fail, parts.iter().map(nested).collect::<Option<_>>()?)
             }
@@ -735,6 +738,7 @@ impl Program {
                     }
                     Step::Group(body)
                     | Step::Assign(body)
+                    | Step::Line(body)
                     | Step::Not(body)
                     | Step::Check(body) => endings(body, ran)?,
                     Step::List(_, left, right) => {

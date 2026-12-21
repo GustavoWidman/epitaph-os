@@ -9,6 +9,25 @@ from snippets import literal
 
 
 class Compiler(Redirects):
+    def lines(self, stmts):
+        """Bash reads a script line by line and skips the rest of a line
+        after an arithmetic error in an expansion, even with errexit."""
+        lines = []
+        for stmt in stmts:
+            if lines and b"\n" not in self.text[lines[-1][-1]["End"]["Offset"]:stmt["Pos"]["Offset"]]:
+                lines[-1].append(stmt)
+            else:
+                lines.append([stmt])
+        for index, line in enumerate(lines):
+            before, start = self.variables.copy(), self.path()
+            with self.nested() as body:
+                self.sequence(line)
+            if index + 1 < len(lines) and discards(body):
+                self.merge(before)
+                self.resume(start, self.path())
+                body = [["line", body]]
+            self.program.extend(body)
+
     def assignments(self, args):
         begin = len(self.program)
         capture = False
@@ -339,11 +358,19 @@ class Compiler(Redirects):
         self.program.append(["environment", pairs, [step]] if pairs else step)
 
 
+def discards(steps):
+    """Whether an arithmetic error can end the line of these steps."""
+    return any(step[0] == "arith" and len(step) == 3 and step[1] is not None or step[0] == "param" and step[3] in (":", "::")
+               or any(discards(part) for part in step if isinstance(part, list) and part and all(
+                   isinstance(child, list) and child for child in part))
+               for step in steps)
+
+
 def compile_program(text, shell, environment, coreutils, resolve):
     try:
         stmts, options = parse(text, shell)
         compiler = Compiler(text, environment, coreutils, options, resolve, shell)
-        compiler.sequence(stmts)
+        compiler.lines(stmts)
 
         def bounded(steps, depth=0):
             if depth > 16:
@@ -354,7 +381,7 @@ def compile_program(text, shell, environment, coreutils, resolve):
                 if op == "param":
                     bounded(args[-2], depth + 1)
                 elif op in ("check", "group", "not", "sub", "capture", "for", "function",
-                            "environment", "redirect", "assign"):
+                            "environment", "redirect", "assign", "line"):
                     bounded(args[-1], depth + 1)
                 elif op in ("when", "&&", "||", "while", "until", "pipe"):
                     for body in (args[1] if op == "pipe" else args):
