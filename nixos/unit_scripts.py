@@ -138,7 +138,12 @@ def convert(text, shell, closure, settings, key, flags, *, runtime=False):
 
     required = {}
 
-    def resolve(name):
+    def resolve(name, path=None):
+        if path is not None and "/" not in name:
+            # The script has set its own.
+            if not re.fullmatch(r"[\w/.:+=@-]*", path, re.ASCII):
+                raise Keep("unusual search path")
+            return closure.resolve(name, {"Environment": ["PATH=" + path]})
         if not runtime or "/" in name:
             return closure.resolve(name, settings)
         try:
@@ -154,8 +159,8 @@ def convert(text, shell, closure, settings, key, flags, *, runtime=False):
             return closure.resolve(name, fixed)
         return closure.resolve(name, settings)
 
-    def coreutils(name):
-        path = Path(resolve(name))
+    def coreutils(name, path=None):
+        path = Path(resolve(name, path))
         return closure.coreutils is not None and path == closure.coreutils / path.name
 
     def environment(name, assigning=False):

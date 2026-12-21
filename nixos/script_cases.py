@@ -70,6 +70,13 @@ PIPES = ["tool copy < <(@)", "cat_ <(@)", "tool --x=<(@) <(@)", "while read -r i
          "( tool copy < <(@); )", "tool copy < <(@) | tool copy", "! tool copy < <(@)", "tool z < <(@) >out"]
 BODIES = ["echo @", "false; echo after", "exit 3", "tool ignored", "tool fds", "echo \"$x$?\"", "x=in; echo \"$x\"", "f; echo x",
           "tool raw", "echo one; echo two", "( false; echo sub )", "set +e; false; echo on", 'echo "$unset"; echo unset']
+DEFINITIONS = ["f() { echo 1; }; f; f() { echo 2; }; f", "if [ -f a ]; then f() { echo 3; }; f; fi", "{ f() { echo 4; }; f b; }",
+               "for i in 1 2; do f() { echo \"$i$1\"; }; f \"$x\"; done", "(f() { echo sub; }; f); f() { echo out; }; f",
+               "f() { g() { echo \"g$1\"; }; g \"$1\"; }; f a; f b", "x=$(f() { return 3; }; f; echo \"$?\"); echo \"$x\""]
+NAMES = ['T=tool; $T "$x"', 'export T="tool a"; $T $x', "f() { local T=tool; $T b; }; f", 'for _ in 1 2; do echo "$x"; done',
+         "while read -r _ i; do echo \"$i\"; done <<<@", "read -r i _ <<<@; echo \"$i\"", 'HOME=$x; tool "$HOME"; echo "$HOME"',
+         'export HOME="$x"; echo "${HOME:-none}"; (HOME=q; echo "$HOME"); echo "$HOME"', 'PATH=$PATH; tool "$x"',
+         'f() { local HOME=/a; echo "$HOME"; }; f; echo "${#HOME}"']
 CONTEXTS = [
     "@ #", "(@ #)\n#", "{ @ #; } || echo caught\n#", "x=$(@ #); echo \"$x$?\"\n#",
     "if @ false; then :; fi; #", "if [ -f a ]; then @ else @ fi; #",
@@ -306,7 +313,7 @@ class Grammar:
         if self.rng.randrange(4):
             group = pick([self.expansion, self.expansion, self.tests, self.arithmetic,
                           self.printing, self.reading, self.shell, self.options,
-                          self.descriptors, self.arrays, self.processes])
+                          self.descriptors, self.arrays, self.processes, self.names])
             header = pick(["", "", "#strict\n", "#strict\n", "set -x\n"])
             value = shlex.quote(pick(VALUES))
             setup = pick([f"x={value}", f"export x={value}", f"x=$(printf %s {value})", "unset x"])
@@ -326,6 +333,10 @@ class Grammar:
             command = command.replace("@", pick(BODIES).replace("@", self.word(1)), 1)
         return "h() { tool copy <\"$1\"; tool fds; }\n" + self.placed(
             pick(["", pick(SETTINGS) + ";"]), command.replace("cat_ ", "tool cat ") + pick(["", "; echo \"$?\"; tool fds"]))
+
+    def names(self):
+        pick = self.rng.choice
+        return self.placed(pick(DEFINITIONS + NAMES).replace("@", self.word(1)) + ";", pick(NAMES + DEFINITIONS).replace("@", self.word(1)))
 
     def options(self):
         """Change options in one of the places that shares or isolates
