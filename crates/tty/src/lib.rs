@@ -25,6 +25,7 @@
 extern crate alloc;
 
 mod input;
+pub mod line;
 mod output;
 mod termios;
 
@@ -39,6 +40,7 @@ use crate::input::{Input, CAPACITY as INPUT_CAPACITY};
 use crate::output::{drain, Output};
 use crate::termios::{is_continuation, is_control, Modes};
 
+pub use crate::output::LIMIT as OUTPUT_LIMIT;
 pub use crate::termios::default_termios;
 
 /// Bytes [`Tty::write`] queues for transmission at most. Echoes may exceed it.

@@ -6,7 +6,7 @@ use crate::termios::{is_continuation, is_control, Modes};
 
 /// What the queue holds at most, so that a terminal nobody reads from
 /// cannot take all memory with echoes. Those past it are lost, as on Linux.
-const LIMIT: usize = 4 * crate::OUTPUT_CAPACITY;
+pub const LIMIT: usize = 4 * crate::OUTPUT_CAPACITY;
 
 /// The transmit stream: written bytes and echoes, after output processing,
 /// waiting for the UART.
