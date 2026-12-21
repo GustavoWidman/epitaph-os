@@ -117,6 +117,14 @@ jobs:
             root: disk
             kernel: epitaph
             scale: 4
+            filters: --skip crash
+          - arch: aarch64
+            root: disk
+            kernel: epitaph
+            scale: 4
+            suffix: " (crash)"
+            filters: crash
+            key: "-crash"
           - arch: aarch64
             root: disk
             kernel: epitaph
