@@ -40,6 +40,8 @@ fn unary(op: &OsStr, v: &OsStr, file: FileTest<'_>) -> Result<bool> {
         b"-S" => return Ok(meta().is_ok_and(|m| m.file_type().is_socket())),
         b"-u" => return Ok(meta().is_ok_and(|m| m.mode() & 0o4000 != 0)),
         b"-g" => return Ok(meta().is_ok_and(|m| m.mode() & 0o2000 != 0)),
+        b"-O" => return Ok(meta().is_ok_and(|m| m.uid() == super::sys::effective_ids().0)),
+        b"-G" => return Ok(meta().is_ok_and(|m| m.gid() == super::sys::effective_ids().1)),
         b"-k" => return Ok(meta().is_ok_and(|m| m.mode() & 0o1000 != 0)),
         _ => return Err("unary operator expected"),
     };

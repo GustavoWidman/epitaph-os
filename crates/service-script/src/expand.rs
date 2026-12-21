@@ -13,7 +13,7 @@ pub(super) fn locale<'a>(env: &'a Variables, key: &str) -> &'a OsStr {
         .unwrap_or(OsStr::new("C"))
 }
 
-fn c_like(env: &Variables, key: &str) -> bool {
+pub(super) fn c_like(env: &Variables, key: &str) -> bool {
     matches!(
         locale(env, key).as_bytes(),
         b"C" | b"POSIX" | b"C.UTF-8" | b"C.utf8"
@@ -269,14 +269,39 @@ fn sensitive(env: &Variables, value: &[u8], pattern: &[u8]) -> bool {
             && (!c_like(env, "LC_CTYPE") || !c_like(env, "LC_COLLATE")))
 }
 
+/// Whether a pattern has an unquoted `?(`, `*(`, `+(`, `@(` or `!(`.
+fn extended(pattern: &[u8]) -> bool {
+    let mut bytes = pattern.iter();
+    let mut previous = b' ';
+    while let Some(&b) = bytes.next() {
+        if b == b'(' && b"?*+@!".contains(&previous) {
+            return true;
+        }
+        previous = b;
+        if b == b'\\' {
+            bytes.next();
+        }
+    }
+    false
+}
+
+/// Match a pattern of a [[ test, or of a case. Only the test always
+/// understands extended patterns.
 pub(super) fn matches(
     env: &Variables,
     shell: &str,
     value: &OsStr,
     pattern: &OsStr,
+    test: bool,
 ) -> Result<bool, Failure> {
-    if sensitive(env, value.as_bytes(), pattern.as_bytes()) {
-        return Ok(ask(env, shell, "[[ $1 == $2 ]]", &[value, pattern])?.0 == 0);
+    if sensitive(env, value.as_bytes(), pattern.as_bytes()) || test && extended(pattern.as_bytes())
+    {
+        let script = if test {
+            "[[ $1 == $2 ]]"
+        } else {
+            "case $1 in $2) ;; *) exit 1;; esac"
+        };
+        return Ok(ask(env, shell, script, &[value, pattern])?.0 == 0);
     }
     Ok(unit::pattern::matches_bytes(
         pattern.as_bytes(),

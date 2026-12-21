@@ -3,11 +3,14 @@
 import re
 
 from job_script import SPECIAL, Keep, join
-from service_words import Words, is_list, mutates
+from service_words import Words, contains, is_list, mutates
+from snippets import literal
 
 
 ARITHMETIC_WRITES = ("++", "--", "=", "+=", "-=", "*=", "/=", "%=", "<<=", ">>=", "&=", "|=", "^=")
 FILE_TESTS = ("-e", "-f", "-d", "-h", "-L", "-s", "-r", "-w", "-x")
+# These have no step of their own, but the interpreter knows them.
+RARE_TESTS = ("-b", "-c", "-p", "-S", "-g", "-u", "-k", "-O", "-G", "-nt", "-ot", "-ef")
 COMPARISONS = ("=", "==", "!=", "-eq", "-ne", "-lt", "-le", "-gt", "-ge")
 
 
@@ -16,7 +19,36 @@ def writes(expr):
         writes(expr[side]) for side in ("X", "Y") if isinstance(expr.get(side), dict))
 
 
+def operands(expr):
+    """Pairs of a connective and the operand behind it. The parser joins
+    them all from the right, even to a negation of the first one."""
+    if expr["Type"] == "BinaryTest" and expr["Op"] in ("&&", "||"):
+        (_, first), *rest = operands(expr["Y"])
+        return [*operands(expr["X"]), (expr["Op"], first), *rest]
+    if expr["Type"] == "UnaryTest" and expr["Op"] == "!":
+        (_, first), *rest = operands(expr["X"])
+        return [(None, dict(expr, X=first)), *rest]
+    return [(None, expr)]
+
+
+def connected(expr):
+    """Join the operands like Bash, which joins those of && first."""
+    groups = []
+    for op, operand in operands(expr):
+        if op == "&&":
+            groups[-1] = {"Type": "BinaryTest", "Op": op, "X": groups[-1], "Y": operand}
+        else:
+            groups.append(operand)
+    result = groups.pop(0)
+    for group in groups:
+        result = {"Type": "BinaryTest", "Op": "||", "X": result, "Y": group}
+    return result
+
+
 class Tests(Words):
+    # The slot for $? of the operands of the current test.
+    before = None
+
     def arithmetic(self, expr, words):
         """Check an expression and expand its words, noting their extent."""
         kind = expr.get("Type")
@@ -109,22 +141,53 @@ class Tests(Words):
 
     def test(self, cmd):
         with self.simple_expansion(mutates(cmd)):
-            return self.test_step(cmd)
+            expr = connected(cmd["X"])
+            text = self.text[cmd["Pos"]["Offset"]:cmd["End"]["Offset"]]
+            # Every operand sees the status in front of the test, unless a
+            # substitution in an earlier one replaces it.
+            several = b"&&" in text or b"||" in text
+            before, self.before = self.before, self.slot() if several and (
+                b"?" in text or contains(cmd, "CmdSubst")) else None
+            step = self.condition(expr)
+            self.before = before
+            return step
 
     def operand(self, word):
         return join(self.word(self.tilde(word), True))
 
-    def test_step(self, cmd):
-        negate = False
-        expr = cmd["X"]
-        if expr.get("Op") == "!":
-            negate = True
-            expr = expr["X"]
+    def condition(self, expr, negate=False):
+        """Lower the operands of a test, which Bash expands when it gets
+        to them."""
+        kind = expr["Type"]
+        if kind == "ParenTest":
+            step = self.condition(connected(expr["X"]))
+            return ["not", [step]] if negate else step
+        if kind == "UnaryTest" and expr["Op"] == "!":
+            return self.condition(expr["X"], not negate)
+        if kind == "BinaryTest" and expr["Op"] in ("&&", "||"):
+            with self.nested() as left:
+                left.append(self.condition(expr["X"]))
+            before = self.variables.copy()
+            with self.nested() as right:
+                if self.before:
+                    right.append(["restore-status", self.before])
+                right.append(self.condition(expr["Y"]))
+            self.merge(before)
+            return [expr["Op"], left, right]
+        step = self.test_step(expr, negate)
+        if self.before:
+            self.program.append(["special", self.before, "?", []])
+        return step
+
+    def test_step(self, expr, negate):
         op = expr.get("Op")
         head = "[[ ! " if negate else "[[ "
         # shfmt reports -h as -L. A trace shows the operator as written.
         written = re.match(rb"\S+", self.text[expr["OpPos"]["Offset"]:])[0].decode() if op else ""
-        if expr["Type"] == "UnaryTest":
+        if expr["Type"] == "Word":
+            words = ["-n", self.operand(expr)]
+            self.trace("cond", words, head)
+        elif expr["Type"] == "UnaryTest":
             words = [op, self.operand(expr["X"])]
             self.trace("cond", [written, words[1]], head)
         elif expr["Type"] == "BinaryTest":
@@ -134,10 +197,13 @@ class Tests(Words):
                     for part in expr["Y"]["Parts"])):
                 pattern = self.pattern(expr["Y"])
                 self.trace("cond", [left, written, pattern], head)
-                step = ["match", left, pattern, self.shell]
+                step = ["match", left, pattern, self.shell, True]
                 return ["not", [step]] if negate != (op == "!=") else step
-            right = self.operand(expr["Y"])
+            right = self.regex(expr["Y"]) if op == "=~" else self.operand(expr["Y"])
             self.trace("cond", [left, written, right], head)
+            if op in ("<", ">", "=~"):
+                step = ["regex", left, right, self.shell] if op == "=~" else ["order", op, left, right, self.shell]
+                return ["not", [step]] if negate else step
             if op in ("-eq", "-ne", "-gt", "-ge", "-lt", "-le"):
                 for operand in (left, right):
                     pieces = [operand] if isinstance(operand, str) else operand
@@ -150,7 +216,21 @@ class Tests(Words):
             words = [left, op, right]
         else:
             raise Keep("unsupported double bracket test")
+        if op in RARE_TESTS:
+            step = ["test-argv", words]
+            return ["not", [step]] if negate else step
         return self.simple_test(words, negate, True)
+
+    def regex(self, word):
+        """A sequence of characters and bracket expressions, which may
+        repeat, is worth a matcher. Other expressions stay with Bash."""
+        text = "".join(literal({"Parts": [part]}) or "(" for part in word["Parts"])
+        member = r"[A-Za-z0-9_.,:@%+/= -]"
+        atom = rf"(?:[A-Za-z0-9_,:@%/=.-]|\[\^?{member}+\])[*+?]?"
+        if not re.fullmatch(rf"\^?(?:{atom})+\$?", text) or any(
+                first > last for first, last in re.findall("([^]])-([^]])", text)):
+            raise Keep("unsupported regular expression")
+        return text
 
     def test_command(self, words):
         original = words = list(words)

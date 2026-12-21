@@ -477,7 +477,11 @@ esac
 
                 def diagnostic(line):
                     if line.startswith(b"+"):
-                        # A trace is exact, except for the shell's PID.
+                        # A trace is exact, except for the shell's PID and
+                        # for diagnostics which the script has read back.
+                        if generated:
+                            line = re.sub(rb"(?:redirection|" + re.escape(os.fsencode(shell)) + rb": line \d+): .*",
+                                          b"<shell error>", line)
                         return re.sub(rb"(\+ test )\d+( -gt 0)", rb"\1<pid>\2", line)
                     if expanded and (b"arithmetic syntax error" in line or line.startswith(b"arithmetic expression:")):
                         return b"arithmetic syntax error\n"
@@ -806,6 +810,8 @@ esac
             'x=hi; case "$x" in "h*") false;; h?) echo yes;; esac',
             'p=$(echo "h*"); case hi in "$p"*) false;; *) echo ok;; esac',
             'p=$(echo "h*"); [[ h*yes == "$p"* ]] && echo yes',
+            *[f'x={value}; p=$(echo "+(a|é)"); [[ $x == $p ]]; echo $?; [[ $x == "$p" ]]; echo $?; case $x in $p) echo yes;; esac'
+              for value in ("aaa", "éa", "'+(a|é)'")],
             'tool foo{a,b}{1..3} {c..a} {01..05..2}',
             r'''printf '%s %d %q %%\n' abc 0x10 'two words' def 010 '' ''',
             r'''printf '[%s]\t%d\n' a 2 b 3 c''',
@@ -929,6 +935,25 @@ esac
         )]
         self.differential(cases, generated=len(cases))
 
+    def test_double_brackets(self):
+        cases = [
+            '[[ -n a && ! -z b ]] && echo yes; [[ -z a || -n b ]]; echo "$?"; [[ -z a && $(echo no >&2) ]]; echo "$?"',
+            '[[ ! a && b ]]; echo "$?"; [[ ! a || b ]]; echo "$?"; [[ ! ( a && b ) || ! ! c ]]; echo "$?"',
+            '[[ a || b && "" ]]; echo "$?"; [[ "" && a || b ]]; echo "$?"; [[ ( a || b ) && "" ]]; echo "$?"',
+            'n=0; [[ a || $((n += 1)) ]]; [[ a && $((n += 2)) ]]; echo "$n"; unset u; [[ ${u:=x} && $u = x ]]; echo "$?"',
+            '#strict\nunset u; [[ a || $u ]]; echo "$?"; [[ a && $u ]]; echo no',
+            '[[ 08 -eq 1 || a ]]; echo "$?"; [[ ! ( 08 -eq 1 ) ]]; echo "$?"; [[ "" || $((1/0)) ]] || echo no\necho "$?"',
+            'x=é; for i in "" a B é ab; do for j in a B "$x" ab z; do [[ $i < $j ]]; echo "$?"; [[ $i > "$j" ]]; echo "$?"; done; done',
+            'for i in "" a ab-1 _ "a b" "a\nb" é; do [[ $i =~ ^[A-Za-z0-9_-]+$ ]]; echo "$?"; [[ ! $i =~ b ]]; echo "$?"; done',
+            'x=aab; [[ $x =~ ^a+b$ && $x =~ ^a*.b?$ && ! $x =~ ^ab && $x =~ [^b]b && ! $x =~ [b-z][a-z] ]]; echo "$?"',
+            '[[ -O a && -G a && ! -O missing && -c /dev/null && -p a || -b a || -S a ]]; echo "$?"; [[ -k /tmp ]]; echo "$?"',
+            '[[ a -ef a && ! a -ef dir && a -nt missing && missing -ot a ]]; echo "$?"',
+            'x="a b"; set -x; [[ ! ( -n $x && ! -z b ) || $x ]]; [[ ! ! -e a && a < b ]]; [[ x =~ ^x+$ ]]; [[ -a a || -h a ]]',
+            'if [[ -e a && ( -d dir || -f dir ) ]]; then echo yes; fi; while [[ ${n:-0} -lt 3 && a ]]; do n=$((n + 1)); done; echo "$n"',
+        ]
+        for language in ("C", "C.UTF-8"):
+            self.differential(cases, language, generated=len(cases))
+
     def test_strings(self):
         cases = [
             'x=abcdef; n=2; tool "${x:n}" "${x:$n:2}" "${x: -3}" "${x: -3:2}" "${x:1:-2}" "${x:9}" "${x:6}" "${x:0:99}" ${x:n+1}',
@@ -972,6 +997,8 @@ esac
             'for i in a; do x=$(break); done',
             'f() { true; }; unset f; f', 'echo $((UID))', '((PATH=5))',
             'unset y; tool ${y:-"p q" r}',
+            '[[ a =~ (a) ]]', '[[ a =~ "$x" ]]', '[[ a =~ "a" ]]', r'[[ a =~ \. ]]', '[[ a =~ [z-a] ]]', '[[ a =~ a{2} ]]',
+            '[[ -t 0 ]]', '[[ -v x ]]', '[[ a || -o errexit ]]', '[[ a =~ é ]]', '[[ a =~ [[:alpha:]] ]]',
             'x=a:~/b', 'echo x=~', 'echo ~$x', 'echo ~"/a"', 'echo ${x:-~}', '[[ $x == ~ ]]', 'echo ${x^^a}',
             'echo "${x:n++}"', 'tool copy <<END\n${x:1}\nEND', 'echo "${x:(n=2)}"',
         ]:
@@ -1147,8 +1174,9 @@ esac
             for name in table:
                 self.assertRegex(" ".join(script_cases.SETTINGS), rf"-\w*{name}|\b{name}\b")
         self.assertEqual(set(service_tests.COMPARISONS), set(script_cases.COMPARE))
-        self.assertEqual(set(service_tests.FILE_TESTS) | {"-n", "-z"}, set(script_cases.DOUBLE))
-        self.assertTrue(set(script_cases.DOUBLE) <= set(script_cases.UNARY))
+        self.assertEqual({*service_tests.FILE_TESTS, *service_tests.RARE_TESTS, "-n", "-z", "<", ">"},
+                         set(script_cases.DOUBLE + script_cases.ORDER))
+        self.assertTrue(set(script_cases.DOUBLE) - {"-O", "-G"} <= set(script_cases.UNARY))
         self.assertTrue(set(script_cases.COMPARE) <= set(script_cases.BINARY))
 
         redirects = " ".join(script_cases.OPENS + script_cases.CLOSES)
