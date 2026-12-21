@@ -137,7 +137,7 @@ class Evaluator:
     def expand(self, part, quoted):
         if part["Type"] == "CmdSubst":
             return self.substitution(part)
-        if (part.get("Length") and literal(part.get("Index", {})) == "@"
+        if (part.get("Length") and literal(part.get("Index", {})) in ("@", "*")
                 and parameter(part, "Index", "Length") in self.empty_arrays):
             return "0"
         name = parameter(part)
@@ -195,9 +195,6 @@ class Evaluator:
         fields = []
         current = None
         parts = word.get("Parts", [])
-        if (not assignment and len(parts) > 1 and parts[0]["Type"] == "DblQuoted" and literal(parts[0])
-                and parts[1]["Type"] == "Lit"):
-            raise Keep("joined words")
         for part in parts:
             kind = part["Type"]
             value = part.get("Value", "")
