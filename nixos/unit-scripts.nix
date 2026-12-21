@@ -8,12 +8,15 @@ let
       closure = pkgs.closureInfo { rootPaths = [ source ]; };
     in
     pkgs.runCommandLocal "compiled-system-units" {
-      nativeBuildInputs = [ pkgs.buildPackages.python3 ];
+      nativeBuildInputs = with pkgs.buildPackages; [ python3 shfmt ];
       outputs = [ "out" "report" ];
     } ''
       cp -R ${source} "$out"
       chmod -R u+w "$out"
-      python3 ${./unit_scripts.py} "$out" ${pkgs.runtimeShell} \
+      cp ${./snippets.py} snippets.py
+      cp ${./job_script.py} job_script.py
+      cp ${./unit_scripts.py} unit_scripts.py
+      python3 unit_scripts.py "$out" ${pkgs.runtimeShell} \
         ${closure}/store-paths ${pkgs.coreutils}/bin/true "$report"
     '';
 in

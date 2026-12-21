@@ -41,9 +41,13 @@ def literal(word):
     return ""
 
 
+def parse_bash(text):
+    return subprocess.run(["shfmt", "-ln", "bash", "--to-json"], input=text,
+                          text=True, capture_output=True)
+
+
 def effects(text, native=None):
-    result = subprocess.run(["shfmt", "-ln", "bash", "--to-json"], input=text,
-                            text=True, capture_output=True)
+    result = parse_bash(text)
     if result.returncode:
         return Effects(whole="Bash syntax outside the parser")
     state = Effects()

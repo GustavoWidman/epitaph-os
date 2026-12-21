@@ -1,4 +1,4 @@
-"""Replace literal makeJobScript wrappers in a compiled system unit tree."""
+"""Replace statically evaluated makeJobScript wrappers in a compiled system unit tree."""
 
 from collections import defaultdict
 from pathlib import Path
@@ -6,15 +6,13 @@ import re
 import shlex
 import sys
 
+from job_script import Keep, evaluate
+
 
 PHASES = {
     "ExecStartPre": "pre-start", "ExecStart": "start", "ExecStartPost": "post-start",
     "ExecReload": "reload", "ExecStop": "pre-stop", "ExecStopPost": "post-stop",
 }
-HEADERS = (
-    "set -e\n\n",
-    'set -o errexit\nset -o nounset\nset -o pipefail\n\nexport PATH="$PATH"\n\n',
-)
 KEYWORDS = set("""
     if then elif else fi case esac for select while until do done in function time coproc
 """.split())
@@ -27,96 +25,63 @@ BUILTINS = set("""
 """.split())
 
 
-class Keep(Exception):
-    """The original script is needed."""
+DIRECTORIES = {
+    "RUNTIME_DIRECTORY": ("RuntimeDirectory", "/run"),
+    "STATE_DIRECTORY": ("StateDirectory", "/var/lib"),
+    "CACHE_DIRECTORY": ("CacheDirectory", "/var/cache"),
+    "LOGS_DIRECTORY": ("LogsDirectory", "/var/log"),
+    "CONFIGURATION_DIRECTORY": ("ConfigurationDirectory", "/etc"),
+}
 
 
-def commands(text, shell):
-    for header in HEADERS:
-        prefix = f"#!{shell}\n{header}"
-        if text.startswith(prefix):
-            break
-    else:
-        raise Keep("unrecognized makeJobScript header")
+def setting_words(settings, key):
+    for value in settings.get(key, []):
+        # Both managers split the quoted assignments NixOS emits alike.
+        # Escapes and unit specifiers require their own expansion rules.
+        if "\\" in value or "%" in value:
+            raise Keep(f"dynamic {key}=")
+        try:
+            yield from shlex.split(value)
+        except ValueError:
+            raise Keep(f"invalid {key}=")
 
-    # Keep quote boundaries. A shell word splitter would lose the distinction
-    # between a literal dollar sign and a parameter, or a quoted and a bare ';'.
-    for number, line in enumerate(text[len(prefix):].split("\n"), prefix.count("\n") + 1):
-        def refuse(reason):
-            raise Keep(f"{reason} at line {number}")
 
-        words = []
-        line = line.lstrip(" \t")
-        while line and not line.startswith("#"):
-            if line.startswith(";"):
-                if not words:
-                    refuse("empty command")
-                yield number, words
-                words = []
-                line = line[1:].lstrip(" \t")
-                continue
-            if not words and re.match(r"[a-zA-Z_][a-zA-Z_0-9]*\+?=", line):
-                refuse("assignment")
-            if line[0] in "'\"":
-                quote = line[0]
-                word, end, line = line[1:].partition(quote)
-                if not end:
-                    refuse("unterminated quote")
-                if quote == '"' and re.search(r"[$`\\!]", word):
-                    refuse("expansion or escape in double quotes")
-                if line and line[0] not in " \t;":
-                    refuse("joined words")
-            else:
-                word = re.match(r"[^ \t;]+", line)[0]
-                line = line[len(word):]
-                for char, reason in (
-                    ("$", "parameter expansion"), ("`", "command substitution"),
-                    ("<>", "redirection"), ("|&", "pipeline or control operator"),
-                    ("()", "subshell or function"), ("*?[]", "glob"), ("{}", "brace expansion"),
-                    ("~", "tilde expansion"), ("!", "negation"), ("\\", "backslash"),
-                    ("'\"", "joined words"),
-                ):
-                    if any(c in word for c in char):
-                        refuse(reason)
-            if any(ord(c) < 32 and c != "\t" for c in word):
-                refuse("control character")
-            if not words and word in KEYWORDS:
-                refuse(f"keyword {word}")
-            words.append(word)
-            line = line.lstrip(" \t")
-        if words:
-            yield number, words
+def unit_value(settings, name):
+    for key in ("EnvironmentFile", "UnsetEnvironment", "PAMName"):
+        if settings.get(key):
+            raise Keep(f"{key}= may change {name}")
+    if name in setting_words(settings, "PassEnvironment"):
+        raise Keep(f"PassEnvironment= may change {name}")
+    value = None
+    for word in setting_words(settings, "Environment"):
+        if word.startswith(name + "="):
+            value = word[len(name) + 1:]
+    # Environment= overrides the directory variables in both managers.
+    if value is not None or name not in DIRECTORIES:
+        return value
+    key, root = DIRECTORIES[name]
+    paths = set()
+    for path in setting_words(settings, key):
+        parts = path.split("/")
+        if (parts[0] == "private" or ":" in path
+                or any(part in ("", ".", "..") for part in parts)):
+            raise Keep(f"unsupported {key}=")
+        paths.add(tuple(parts))
+    if paths:
+        # Like Directories::settle and systemd's exec_directory_sort.
+        return ":".join(root + "/" + "/".join(parts) for parts in sorted(paths))
 
 
 def search_path(settings):
-    for key in ("EnvironmentFile", "UnsetEnvironment", "PAMName"):
-        if settings.get(key):
-            raise Keep(f"{key}= may change PATH")
-    path = None
-    for key in ("PassEnvironment", "Environment"):
-        for value in settings.get(key, []):
-            # NixOS quotes each assignment. Refuse escapes and specifiers
-            # rather than guessing how a different environment would parse.
-            if "\\" in value or "%" in value:
-                raise Keep(f"dynamic {key}=")
-            try:
-                words = shlex.split(value)
-            except ValueError:
-                raise Keep(f"invalid {key}=")
-            if key == "PassEnvironment":
-                if "PATH" in words:
-                    raise Keep("PassEnvironment= may change PATH")
-                continue
-            for word in words:
-                if word.startswith("PATH="):
-                    path = word[5:]
+    path = unit_value(settings, "PATH")
     if path is None:
         raise Keep("no unit PATH")
     return path.split(":")
 
 
 class Closure:
-    def __init__(self, roots):
+    def __init__(self, roots, coreutils=None):
+        self.coreutils = coreutils
         self.roots = set(map(Path, roots))
 
     def contains(self, path):
@@ -164,27 +129,27 @@ def convert(text, shell, closure, settings, key, flags):
         if any(re.search(r"\b(BASH_ENV|BASHOPTS|SHELLOPTS|BASH_FUNC_)", value)
                for value in settings.get(directive, [])):
             raise Keep("custom shell environment")
+
+    def coreutils(name):
+        path = Path(closure.resolve(name, settings))
+        return closure.coreutils is not None and path == closure.coreutils / path.name
+
+    program = evaluate(text, shell, lambda name: unit_value(settings, name), coreutils)
+    return lower(program, closure, settings, key, flags)
+
+
+def lower(program, closure, settings, key, flags):
     result = []
-    final_exec = None
-    for number, words in commands(text, shell):
-        if final_exec:
-            raise Keep(f"non-final exec at line {final_exec}")
-        name, *args = words
-        if name in ("true", ":"):
-            continue
-        if name == "exec":
-            if not args or args[0].startswith("-"):
-                raise Keep(f"unsupported exec at line {number}")
-            final_exec = number
-            name, *args = args
+    for run in program:
+        name, *args = run.argv
         if name in BUILTINS or name in KEYWORDS:
-            raise Keep(f"builtin or keyword {name} at line {number}")
+            raise Keep(f"builtin or keyword {name} at line {run.line}")
         path = closure.resolve(name, settings)
         if "$" in path:
             raise Keep("dollar in executable path")
         # Bash passes the spelling used in the script as argv[0], including
         # when it looked up a bare command in PATH.
-        prefixes = flags
+        prefixes = "-" + flags if run.ignore_failure and "-" not in flags else flags
         if "@" in flags or path != name:
             if "@" not in prefixes:
                 prefixes += "@"
@@ -195,7 +160,7 @@ def convert(text, shell, closure, settings, key, flags):
         raise Keep("failure could continue a set -e script")
     if key == "ExecStart" and len(result) != 1 and settings.get("Type") != ["oneshot"]:
         raise Keep("Type=oneshot required without exactly one start")
-    if key == "ExecStart" and result and not (final_exec and len(result) == 1):
+    if key == "ExecStart" and result and not (len(program) == 1 and program[0].replace):
         if settings.get("KillMode", ["control-group"]) != ["control-group"]:
             raise Keep("KillMode depends on the shell PID")
         if settings.get("Type", ["simple"]) not in (["oneshot"], ["simple"], ["exec"]):
@@ -306,4 +271,5 @@ def compile_units(root, shell, closure, noop, report):
 if __name__ == "__main__":
     root, shell, paths, noop, report = sys.argv[1:]
     with open(report, "w") as output:
-        compile_units(Path(root), shell, Closure(Path(paths).read_text().splitlines()), noop, output)
+        closure = Closure(Path(paths).read_text().splitlines(), Path(noop).parent)
+        compile_units(Path(root), shell, closure, noop, output)

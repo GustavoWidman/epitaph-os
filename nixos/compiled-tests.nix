@@ -247,10 +247,14 @@ in
       python3 -m unittest test_prefetch
       touch "$out"
     '')
-    (pkgs.runCommandLocal "test-unit-scripts" { } ''
+    (pkgs.runCommandLocal "test-unit-scripts" {
+      nativeBuildInputs = with pkgs.buildPackages; [ python3 shfmt bash ];
+    } ''
+      cp ${./snippets.py} snippets.py
+      cp ${./job_script.py} job_script.py
       cp ${./unit_scripts.py} unit_scripts.py
       cp ${./test_unit_scripts.py} test_unit_scripts.py
-      ${pkgs.buildPackages.python3}/bin/python3 test_unit_scripts.py
+      python3 test_unit_scripts.py
       touch "$out"
     '')
     (pkgs.runCommandLocal "test-compiled-units" { } ''
