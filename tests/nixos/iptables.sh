@@ -18,7 +18,8 @@ $over ip address add 10.92.0.2/24 dev eth0
 $over ip -6 address add 2001:db8:92::2/64 dev eth0 nodad
 $over ip link set eth0 up
 
-connect() { timeout "${limit:-3}" ${3:-} bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; }
+# Connections that must work get long enough for an emulated machine.
+connect() { timeout "${limit:-30}" ${3:-} bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; }
 closed() {
     nft list table inet epitaph-fallback | grep -q 'hook input .*policy drop'
     connect 127.0.0.1 9123 || fail "listener not ready"
