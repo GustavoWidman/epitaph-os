@@ -18,6 +18,24 @@ def mutates(node):
             or any(map(mutates, node.values())))
 
 
+def contains(node, kind):
+    """Whether a syntax tree has a node of this type."""
+    if isinstance(node, list):
+        return any(contains(child, kind) for child in node)
+    return isinstance(node, dict) and (node.get("Type") == kind
+                                       or any(contains(child, kind) for child in node.values()))
+
+
+def reads(node, names):
+    """Whether an expansion or arithmetic in the tree can read a name."""
+    if isinstance(node, list):
+        return any(reads(child, names) for child in node)
+    if not isinstance(node, dict):
+        return False
+    return (node.get("Type") == "ArithmExp" or node.get("Param", {}).get("Value") in names
+            or any(reads(child, names) for child in node.values()))
+
+
 def is_list(word):
     return isinstance(word, list) and any(isinstance(p, list) and p[0].startswith("%") for p in word)
 
@@ -208,6 +226,9 @@ class Words(Evaluator):
 
     def word(self, word, assignment=False):
         parts = word.get("Parts", [])
+        if literal(word) == "[":
+            # A lone bracket opens no pattern. This is usually the command.
+            return ["["]
         if not assignment and len(parts) == 1 and parts[0]["Type"] == "DblQuoted":
             quoted = parts[0].get("Parts", [])
             if len(quoted) == 1 and not parts[0].get("Dollar"):
@@ -272,7 +293,7 @@ class Words(Evaluator):
 
 
     def arguments(self, cmd):
-        previous, self.snapshot = self.snapshot, mutates(cmd.get("Args", []))
+        previous, self.snapshot = self.snapshot, self.snapshot or mutates(cmd.get("Args", []))
         words = super().arguments(cmd)
         self.snapshot = previous
         return words

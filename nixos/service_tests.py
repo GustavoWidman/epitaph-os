@@ -78,56 +78,60 @@ class Tests(Words):
                 raise Keep("arithmetic comparison")
             return ["status", int(not comparisons[op])]
         negate = False
-        double = cmd["Type"] == "TestClause"
-        if double:
-            expr = cmd["X"]
-            if expr.get("Op") == "!":
-                negate = True
-                expr = expr["X"]
-            op = expr.get("Op")
-            if expr["Type"] == "UnaryTest":
-                words = [op, join(self.word(expr["X"], True))]
-            elif expr["Type"] == "BinaryTest":
-                left = join(self.word(expr["X"], True))
-                if op in ("=", "==", "!=") and any(part["Type"] not in ("DblQuoted", "SglQuoted")
-                        and (part["Type"] != "Lit" or re.search(r"[*?\\()\[]", part["Value"]))
-                        for part in expr["Y"]["Parts"]):
-                    step = ["match", left, self.pattern(expr["Y"]), self.shell]
-                    return ["not", [step]] if negate != (op == "!=") else step
-                right = join(self.word(expr["Y"], True))
-                if op in ("-eq", "-ne", "-gt", "-ge", "-lt", "-le"):
-                    for operand in (left, right):
-                        pieces = [operand] if isinstance(operand, str) else operand
-                        if any(isinstance(piece, str) and "[" in piece for piece in pieces):
-                            raise Keep("array subscript in arithmetic")
-                        if isinstance(operand, str) and any(key in SPECIAL for key in re.findall(r"\b[a-zA-Z_]\w*\b", operand)):
-                            raise Keep("special arithmetic variable")
-                    for key in self.variables:
-                        self.change(key)
-                words = [left, op, right]
-            else:
-                raise Keep("unsupported double bracket test")
+        expr = cmd["X"]
+        if expr.get("Op") == "!":
+            negate = True
+            expr = expr["X"]
+        op = expr.get("Op")
+        if expr["Type"] == "UnaryTest":
+            words = [op, join(self.word(expr["X"], True))]
+        elif expr["Type"] == "BinaryTest":
+            left = join(self.word(expr["X"], True))
+            if op in ("=", "==", "!=") and any(part["Type"] not in ("DblQuoted", "SglQuoted")
+                    and (part["Type"] != "Lit" or re.search(r"[*?\\()\[]", part["Value"]))
+                    for part in expr["Y"]["Parts"]):
+                step = ["match", left, self.pattern(expr["Y"]), self.shell]
+                return ["not", [step]] if negate != (op == "!=") else step
+            right = join(self.word(expr["Y"], True))
+            if op in ("-eq", "-ne", "-gt", "-ge", "-lt", "-le"):
+                for operand in (left, right):
+                    pieces = [operand] if isinstance(operand, str) else operand
+                    if any(isinstance(piece, str) and "[" in piece for piece in pieces):
+                        raise Keep("array subscript in arithmetic")
+                    if isinstance(operand, str) and any(key in SPECIAL for key in re.findall(r"\b[a-zA-Z_]\w*\b", operand)):
+                        raise Keep("special arithmetic variable")
+                for key in self.variables:
+                    self.change(key)
+            words = [left, op, right]
         else:
-            original = words = self.test_words(cmd)
-            if len(words) > 1:
-                for i, w in enumerate(words):
-                    if w in ("-v", "-R", "-O", "-G", "-N", "-t"):
-                        raise Keep("unsupported test operator")
-                    if w == "-o" and i + 1 < len(words):
-                        # -o can also introduce a shell option query after
-                        # negation, grouping or an expanded argument list.
-                        arg = words[i + 1]
-                        if len(words) == 3 and i == 1 and not any(map(is_list, words)):
-                            continue
-                        if i == 0 or not isinstance(arg, str) or re.fullmatch(r"[a-z][a-z-]+", arg):
-                            raise Keep("shell option test")
-            if (any(is_list(w) for w in words) or len(words) not in (1, 2, 3)
-                    or any(isinstance(w, str) and w in ("(", ")", "-a", "-o") for w in words)):
-                return ["test-argv", words]
-            if words[0] == "!" and (len(words) == 2 or (
-                    len(words) == 3 and words[1] in FILE_TESTS + ("-z", "-n"))):
-                negate = True
-                words = words[1:]
+            raise Keep("unsupported double bracket test")
+        return self.simple_test(words, negate, True)
+
+    def test_command(self, words):
+        original = words = list(words)
+        negate = False
+        if len(words) > 1:
+            for i, w in enumerate(words):
+                if w in ("-v", "-R", "-O", "-G", "-N", "-t"):
+                    raise Keep("unsupported test operator")
+                if w == "-o" and i + 1 < len(words):
+                    # -o can also introduce a shell option query after
+                    # negation, grouping or an expanded argument list.
+                    arg = words[i + 1]
+                    if len(words) == 3 and i == 1 and not any(map(is_list, words)):
+                        continue
+                    if i == 0 or not isinstance(arg, str) or re.fullmatch(r"[a-z][a-z-]+", arg):
+                        raise Keep("shell option test")
+        if (any(is_list(w) for w in words) or len(words) not in (1, 2, 3)
+                or any(isinstance(w, str) and w in ("(", ")", "-a", "-o") for w in words)):
+            return ["test-argv", words]
+        if words[0] == "!" and (len(words) == 2 or (
+                len(words) == 3 and words[1] in FILE_TESTS + ("-z", "-n"))):
+            negate = True
+            words = words[1:]
+        return self.simple_test(words, negate, False, original)
+
+    def simple_test(self, words, negate, double, original=()):
         if len(words) == 1:
             words.insert(0, "-n")
         if len(words) == 2 and words[0] in FILE_TESTS:

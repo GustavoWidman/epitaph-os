@@ -914,6 +914,22 @@ esac
             'unset x; z=("${x:-$(false)}"); echo unreachable',
         ])
 
+    def test_expansion_order(self):
+        self.differential([
+            'test -n "$(echo shown >&2)" 2>out; tool copy <out',
+            'x=$(echo first >>log) tool "$(echo second >>log)"; tool copy <log',
+            'x=a tool "$x"', 'a=0; export a=1 b=$a; echo "$b"',
+            'a=0; f() { local a=1 b=$a; echo "$b"; }; f',
+            'f() { local y=$(echo shown >&2) 2>out; }; f; tool copy <out',
+            'f() { echo "$1"; }; f "$(echo shown >&2)" 2>out; tool copy <out',
+            'read -r x <<<"$(echo a; echo shown >&2)" 2>out; echo "$x"; tool copy <out',
+            'printf %s "$(echo a >&2)" >"$(echo out; echo b >&2)" 2>dir/z; tool copy <out',
+            'unset x; f() { echo "$1" "$x"; }; f "$x" <<<"${x:=a}"',
+            'f() { local x=$x z=${x:=q}; echo "$x$z"; }; x=; f',
+            'export x=1 >"$(echo out)"; tool env; export y=$(tool fail) 2>out; echo $?',
+            'y=$(echo a; x=q tool "$x" $(echo c)); echo "$y"',
+        ])
+
     def test_replacements(self):
         self.differential([
             'x=abcabc; echo "${x/#a/z}" "${x/%c/z}" "${x/#/z}" "${x/%/z}"',

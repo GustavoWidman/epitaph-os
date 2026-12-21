@@ -710,7 +710,11 @@ where
         if let [Step::Check(inner) | Step::Group(inner) | Step::Sub(inner)] = body {
             return self.child_body(inner);
         }
-        if let [Step::Environment(bindings, body)] = body {
+        if let Some((Step::Environment(bindings, body), prefix)) = body.split_last() {
+            self.sequence(prefix)?;
+            if self.stopped {
+                return Ok(self.status);
+            }
             for (name, value) in bindings {
                 self.env.insert(name.into(), self.expand(value)?);
             }

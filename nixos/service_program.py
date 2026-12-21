@@ -1,10 +1,11 @@
 """Lower shell control flow and builtins to service steps."""
 
+from contextlib import contextmanager
 import re
 
 from job_script import BUILTINS, KEYWORDS, Keep, echo, join, parse, simple
 from service_tests import Tests
-from service_words import is_list
+from service_words import contains, is_list, mutates, reads
 from snippets import literal
 
 
@@ -88,6 +89,16 @@ class Compiler(Tests):
         return result
 
 
+    @contextmanager
+    def nested(self):
+        """Collect the steps emitted in the body of the with statement."""
+        outer, self.program = self.program, []
+        steps = self.program
+        try:
+            yield steps
+        finally:
+            self.program = outer
+
     def emit(self, step):
         self.program.append(["check", [step]] if self.checked else step)
 
@@ -110,7 +121,7 @@ class Compiler(Tests):
             name = arg["Name"]["Value"]
             self.assignable(name)
             if "Array" in arg and not self.depth and len(args) == 1:
-                self.declare({"Variant": {"Value": "declare"}, "Args": [
+                self.declare_array({"Variant": {"Value": "declare"}, "Args": [
                     {"Value": {"Parts": [{"Type": "Lit", "Value": "-a"}]}}, arg]})
                 # A bare array assignment, unlike declare -a, takes the
                 # status of the last substitution in its elements.
@@ -139,27 +150,43 @@ class Compiler(Tests):
                 self.program.append(step)
 
 
-    def declare(self, cmd):
+    def declare(self, stmt, cmd):
         args = cmd.get("Args", [])
         variant = cmd["Variant"]["Value"]
-        if variant == "declare" and args and literal(args[0].get("Value", {})) == "-x":
+        flagged = variant == "declare" and args and literal(args[0].get("Value", {})) == "-x"
+        if flagged:
             variant, args = ("local" if self.calls else "export"), args[1:]
-        if variant in ("local", "export") and args:
-            if variant == "local" and not self.calls:
-                raise Keep("local outside function")
-            for arg in args:
-                name = arg.get("Name", {}).get("Value", "")
-                self.assignable(name)
-                if any(k in arg for k in ("Append", "Array", "Index")):
-                    raise Keep("complex declaration")
-                value = None if arg.get("Naked") else join(self.word(arg.get("Value", {}), True))
+        if variant not in ("local", "export") or not args:
+            if stmt.get("Redirs"):
+                raise Keep("redirected declaration")
+            self.declare_array(cmd)
+            return
+        if variant == "local" and not self.calls:
+            raise Keep("local outside function")
+        # Expand all the values before the first assignment.
+        previous = self.snapshot
+        self.snapshot |= len(args) > 1 or mutates(stmt.get("Redirs", []))
+        values = []
+        for arg in args:
+            name = arg.get("Name", {}).get("Value", "")
+            self.assignable(name)
+            if any(k in arg for k in ("Append", "Array", "Index")):
+                raise Keep("complex declaration")
+            values.append((name, None if arg.get("Naked") else join(self.word(arg.get("Value", {}), True))))
+        self.snapshot = previous
+        redirects = self.redirects(stmt)
+        with self.nested() as body:
+            for name, value in values:
                 if variant == "local":
                     self.scopes[-1].add(name)
                 self.program.append([variant, name, value])
-                if variant == "local" and cmd["Variant"]["Value"] == "declare":
+                if variant == "local" and flagged:
                     self.program.append(["export", name, None])
                 self.change(name)
-            return
+        self.program.extend([["redirect", self.checked, redirects, body]] if redirects else body)
+
+    def declare_array(self, cmd):
+        args = cmd.get("Args", [])
         if (self.depth or cmd["Variant"]["Value"] != "declare" or len(args) != 2
                 or literal(args[0].get("Value", {})) != "-a" or "Array" not in args[1]
                 or any(key in args[1] for key in ("Append", "Index"))):
@@ -323,14 +350,12 @@ class Compiler(Tests):
             raise Keep("too many inlined commands")
         cmd = simple(dict(stmt, Negated=False, Redirs=[]))
         kind = cmd.get("Type")
-        first = literal(cmd.get("Args", [{}])[0]) if kind == "CallExpr" and cmd.get("Args") else ""
         if stmt.get("Negated"):
             self.program.append(["not", self.block([dict(stmt, Negated=False)], False)])
         elif not cmd and stmt.get("Redirs"):
             # A redirection alone opens the target and returns its status.
             self.program.append(["run" if self.checked else "try", ":", "", self.redirects(stmt)])
-        elif stmt.get("Redirs") and (kind != "CallExpr" or first in self.functions
-                                     or first in BUILTINS - {"echo", ":", "true", "exec"}):
+        elif stmt.get("Redirs") and kind not in ("CallExpr", "DeclClause"):
             redirects = self.redirects(stmt)
             body = self.block([dict(stmt, Redirs=[])], self.checked)
             self.program.append(["redirect", self.checked, redirects, body])
@@ -366,7 +391,7 @@ class Compiler(Tests):
             self.emit(["sub", self.isolated(cmd.get("Stmts", []), self.checked)])
             self.variables = before
         elif kind == "DeclClause":
-            self.declare(cmd)
+            self.declare(stmt, cmd)
         elif kind == "ArithmCmd":
             start = len(self.program)
             try:
@@ -389,34 +414,60 @@ class Compiler(Tests):
                 raise Keep("redirected assignment")
             self.assignments(cmd.get("Assigns", []))
             return
-        first = literal(cmd["Args"][0])
-        if first == "read":
-            self.read(cmd)
-            return
-        if cmd.get("Assigns"):
-            if first in BUILTINS or first in self.functions or not first:
-                raise Keep("command-local assignment on builtin")
-            pairs = []
-            for arg in cmd["Assigns"]:
-                if any(k in arg for k in ("Index", "Array", "Append")):
-                    raise Keep("complex command assignment")
-                name = arg["Name"]["Value"]
-                if name == "PATH" and "/" not in first:
-                    raise Keep("temporary search path")
-                pairs.append([name, join(self.word(arg.get("Value", {}), True))])
-            body = self.block([dict(stmt, Cmd=dict(cmd, Assigns=[]))], self.checked)
-            self.program.append(["environment", pairs, body])
-            return
-        if first in ("test", "[") and not stmt.get("Redirs"):
-            self.emit(self.test(cmd))
-            return
+        # Bash expands the words, then the assignments in front of them,
+        # then the redirects. Each may change a value read by the others.
+        previous = self.snapshot
+        self.snapshot |= bool(cmd.get("Assigns")) or mutates(stmt.get("Redirs", []))
         words = self.arguments(cmd)
+        self.snapshot = previous
         if not words or not isinstance(words[0], str):
             raise Keep("dynamic command")
         name, *args = words
+        if name == "[":
+            if literal(cmd["Args"][-1]) != "]":
+                raise Keep("malformed test")
+            args = args[:-1]
+        pairs = self.temporary(cmd.get("Assigns", []), name)
         redirects = self.redirects(stmt)
+        with self.nested() as body:
+            if name in BUILTINS | KEYWORDS or name in self.functions:
+                own = name in ("echo", ":", "true", "exec")
+                self.builtin(name, args, redirects if own else [], pairs)
+                if redirects and not own:
+                    body[:] = [["redirect", self.checked, redirects, body[:]]]
+            else:
+                self.external(words, redirects, "run" if self.checked else "try")
+                if pairs:
+                    body[:] = [["environment", pairs, body[:]]]
+        self.program.extend(body)
+
+    def temporary(self, assigns, name):
+        """Expand assignments which last for a single command."""
+        if assigns and (name in self.functions or name in BUILTINS - {"read"}):
+            raise Keep("command-local assignment on builtin")
+        pairs = []
+        for arg in assigns:
+            if any(k in arg for k in ("Index", "Array", "Append")):
+                raise Keep("complex command assignment")
+            key = arg["Name"]["Value"]
+            if name == "read" and key != "IFS" or any(key == other for other, _ in pairs):
+                raise Keep("read environment" if name == "read" else "repeated assignment")
+            if key == "PATH" and "/" not in name:
+                raise Keep("temporary search path")
+            # A later assignment sees the earlier ones, but the command's
+            # own words do not. Substitutions inherit them as well.
+            if pairs and (reads(arg, {k for k, _ in pairs}) or contains(arg, "CmdSubst")):
+                raise Keep("assignment depends on another in the same command")
+            pairs.append([key, join(self.word(arg.get("Value", {}), True))])
+        return pairs
+
+    def builtin(self, name, args, redirects, pairs):
         mode = "run" if self.checked else "try"
-        if name == "printf":
+        if name in ("test", "["):
+            self.emit(self.test_command(args))
+        elif name == "read":
+            self.read(args, pairs[0][1] if pairs else None)
+        elif name == "printf":
             if args and args[0] == "--":
                 args = args[1:]
             if not args or not isinstance(args[0], str) or args[0].startswith("-") or not re.fullmatch(
@@ -426,16 +477,9 @@ class Compiler(Tests):
         elif name == "echo":
             self.program.append([mode, "echo", echo(args), redirects])
         elif name in (":", "true"):
-            if redirects:
-                self.program.append([mode, ":", "", redirects])
-            else:
-                self.program.append(["status", 0])
-        elif name not in BUILTINS | KEYWORDS and name not in self.functions:
-            self.external(words, redirects, mode)
+            self.program.append([mode, ":", "", redirects] if redirects else ["status", 0])
         elif name == "exec" and args and isinstance(args[0], str) and not args[0].startswith("-"):
             self.external(args, redirects, "exec" if self.checked or not redirects else "try-exec")
-        elif redirects:
-            raise Keep("builtin or function redirection")
         elif name in self.functions:
             self.call(name, args)
         elif name == "set" and args in (["-e"], ["-o", "errexit"]) and not self.depth:
@@ -480,21 +524,14 @@ class Compiler(Tests):
                 a in ("dotglob", "nullglob") for a in args[1:]) and not self.depth:
             self.options.update(args[1:])
             self.program.append(["status", 0])
-        elif words in (["set", "-f"], ["set", "-o", "noglob"]) and not self.depth:
+        elif name == "set" and args in (["-f"], ["-o", "noglob"]) and not self.depth:
             self.options.add("noglob")
             self.program.append(["status", 0])
         else:
             raise Keep(f"builtin or keyword {name}")
 
 
-    def read(self, cmd):
-        ifs = None
-        assigns = cmd.get("Assigns", [])
-        if assigns:
-            if len(assigns) != 1 or assigns[0]["Name"]["Value"] != "IFS" or assigns[0].get("Append"):
-                raise Keep("read environment")
-            ifs = join(self.word(assigns[0].get("Value", {}), True))
-        args = self.arguments(dict(cmd, Assigns=[]))[1:]
+    def read(self, args, ifs):
         raw = nul = False
         while args and isinstance(args[0], str) and args[0].startswith("-"):
             option = args.pop(0)
