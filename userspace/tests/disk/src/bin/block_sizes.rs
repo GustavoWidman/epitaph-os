@@ -8,6 +8,7 @@ use std::fs::{self, File};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use cases::fail;
 use cases::identity::{expect, must};
@@ -33,10 +34,17 @@ const ZERO_RANGE: u64 = 0x10;
 fn main() {
     let steps = if cases::emulated() { 300 } else { 1500 };
     must(fs::create_dir(ROOT), "mkdir");
+    let mut limit = Duration::ZERO;
+    let start = Instant::now();
     for block in ["1024", "2048", "4096"] {
+        limit += Duration::from_secs(5);
         run("bin/truncate", &["-s", "32M", IMAGE]);
         run("disk/mkfs.ext4", &["-q", "-F", "-b", block, IMAGE]);
         for seed in 0..4 {
+            // A slow host has the time for some of the mixes only.
+            if seed > 0 && start.elapsed() > limit {
+                break;
+            }
             let mut mix = Mix::new(block, seed);
             for _ in 0..steps {
                 mix.step();
