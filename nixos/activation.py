@@ -10,10 +10,13 @@ import subprocess
 import sys
 
 from accounts import check_accounts
+from activation_script import SYSTEM, compile_script
 from agenix import compile_agenix
+from job_script import Keep
 from snippets import groups
 from sysctl import compile_sysctl
 from tmpfiles import check_mount, compile_rules
+from unit_scripts import Closure
 
 spec = json.loads(Path(sys.argv[1]).read_text())
 uids = {u["name"]: u["name"] for u in spec.get("users", [])}
@@ -129,15 +132,15 @@ report = []
 scripts = Path(sys.argv[4]) if len(sys.argv) > 4 else None
 if scripts:
     scripts.mkdir()
+closure = Closure(Path(sys.argv[5]).read_text().splitlines(), Path(sys.argv[6])) if len(sys.argv) > 6 else None
 
 
 def record(name, tier, reason):
     report.append(f"{name}\t{tier}\t{reason}")
 
 
-def script(index, names, last):
-    if last and len(names) == len(snippets) and spec["stock"]:
-        return "activate"
+def source(names, last):
+    """The text of a script which runs some of the snippets."""
     # Each one-snippet system script differs from the empty one only
     # between the prologue and the final current-system update.
     head, marker, tail = spec["emptyScript"].partition("# Make this configuration")
@@ -153,11 +156,47 @@ def script(index, names, last):
     # The final shell owns the current-system update. Its cwd, options
     # and traps still apply, and an explicit exit must skip the update.
     end = footer if last else "exit $_status\n"
+    template = Path(spec["template"]).read_text()
+    return template.replace("@snippets@", head + "\n".join(bodies) + "\n" + end)
+
+
+def script(index, names, last):
+    if last and len(names) == len(snippets) and spec["stock"]:
+        return "activate"
     path = f"epitaph-activate-{index}"
     if scripts:
-        template = Path(spec["template"]).read_text()
-        (scripts / path).write_text(template.replace("@snippets@", head + "\n".join(bodies) + "\n" + end))
+        (scripts / path).write_text(source(names, last))
     return path
+
+
+def program(index, text, path):
+    """Compile a script to a program. Returns its file name, or None and
+    why the script has to run in Bash."""
+    if not closure:
+        return None, "no closure"
+    text = text()
+    shell = text.partition("\n")[0].removeprefix("#!").strip()
+    try:
+        if not closure.executable(Path(shell)):
+            raise Keep("missing shell")
+        data = compile_script(text, shell, closure, path)
+    except Keep as error:
+        return None, str(error)
+    name = f"epitaph-activate-{index}.json"
+    if scripts:
+        (scripts / name).write_text(data)
+    return name, None
+
+
+def scripted(name, index, path, text, whole):
+    """A step which runs a script, as a program if its text compiles."""
+    step = dict(name=name, script=path)
+    file, problem = program(index, text, whole)
+    if file:
+        step["program"] = file
+    else:
+        plan["residual"].append(name)
+    return step, problem
 
 
 def finish(plan):
@@ -291,7 +330,7 @@ if not missing_users and "users" not in reasons:
 agenix = spec["agenix"] and attempt("agenixChown", age_files)
 
 ordered, reasons = groups(snippets, reasons)
-if strict and reasons:
+if strict and "users" in reasons:
     raise ValueError(f"unsupported activation: {reasons}")
 for entries in (persistent, volatile):
     entries[:] = [e for e in entries if e.get("step") not in reasons]
@@ -312,30 +351,42 @@ for user in plan["homes"]:
     record("Home Manager " + user["name"], "native", "supported entries with boot account lookup")
 
 
+def record_script(name, label, reason, problem):
+    if problem:
+        record(name, "Bash " + label, f"{reason}. No program: {problem}")
+    else:
+        record(name, "program " + label, reason)
+
+
 def boot_step(name, path, reason):
     if strict:
         raise ValueError(f"{name} requires Bash: {reason}")
-    record(name, "Bash " + name, reason)
-    plan["residual"].append(name)
-    return dict(name=name, script=path)
+    step, problem = scripted(name, re.sub("[^a-zA-Z]+", "-", name), path, Path(path).read_text, path)
+    record_script(name, name, reason, problem)
+    return step
 
 
 plan["steps"].append(dict(name="store"))
 if spec["hostResolv"]:
     plan["steps"].append(boot_step("networking.useHostResolvConf", spec["hostResolv"],
                                    "import host DNS before activation"))
+index = 0
 for group in ordered:
     name = group[0]
     if name in reasons:
         label = "+".join(group)
         last = group is ordered[-1]
-        filename = script(len(plan["residual"]), group, last)
+        filename = script(index, group, last)
         if last:
             plan["systemLinks"].remove("/run/current-system")
-        plan["steps"].append(dict(name=label, script=filename))
-        plan["residual"].append(label)
+        step, problem = scripted(label, index, filename, lambda: source(group, last), f"{SYSTEM}/{filename}")
+        index += 1
+        if strict and problem:
+            raise ValueError(f"unsupported activation snippets {label}: {problem}. To run a snippet after boot, "
+                             "add it to boot.epitaph.compiled.afterBoot.")
+        plan["steps"].append(step)
         for member in group:
-            record(member, "Bash " + label, reasons[member])
+            record_script(member, label, reasons[member], problem)
     else:
         if name == "binsh" and spec.get("legacyBinsh"):
             plan["legacyBinsh"] = dict(source=spec["legacyBinsh"],

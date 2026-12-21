@@ -38,6 +38,7 @@ in {
   system.activationScripts = {
     users.text = lib.mkIf bashAccounts (lib.mkAfter "touch /run/bash-users");
     beforeSecrets = ''
+      ${lib.optionalString bashAccounts ''test -n "$BASH_VERSION"''}
       if ! test -e /run/agenix.d; then echo first > /run/order; fi
       shared=second
     '';
