@@ -100,3 +100,9 @@ class Activation(unittest.TestCase):
         self.assertEqual(plan["residual"], [])
         error = self.build({"first": "true", "second": 'echo "$BASHPID"'}, strict=True)
         self.assertRegex(error, "ValueError: unsupported activation snippets second: .*boot.epitaph.compiled.afterBoot")
+        commands = self.root / "post-boot"
+        plan, _ = self.build({}, strict=True, postBoot=str(commands))
+        self.assertIn("program", plan["postBoot"])
+        commands.write_text(commands.read_text() + 'echo "$BASHPID"\n')
+        self.assertRegex(self.build({}, strict=True, postBoot=str(commands)),
+                         "ValueError: boot.postBootCommands requires Bash: ")

@@ -113,7 +113,7 @@ let
       };
       testStrictPostBoot = expectFailures [
         { boot.postBootCommands = "echo ready"; }
-      ] [ "Strict compiled activation cannot run boot.postBootCommands or host resolvconf in Bash." ];
+      ] [ ];
       testOrderingOnly = expectFailures [
         needsPrerequisite
         { system.activationScripts.myPrerequisite = ""; }

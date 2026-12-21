@@ -359,9 +359,9 @@ def record_script(name, label, reason, problem):
 
 
 def boot_step(name, path, reason):
-    if strict:
-        raise ValueError(f"{name} requires Bash: {reason}")
     step, problem = scripted(name, re.sub("[^a-zA-Z]+", "-", name), path, Path(path).read_text, path)
+    if strict and problem:
+        raise ValueError(f"{name} requires Bash: {problem}")
     record_script(name, name, reason, problem)
     return step
 

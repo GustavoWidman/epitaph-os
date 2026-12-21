@@ -154,7 +154,7 @@ The manager reads the installed account files for copied `/etc` files, wrappers,
 
 On a direct boot the manager mounts the special filesystems and binds the store with `boot.nixStoreMountOpts`. It makes the links in `/run` after activation. On a fully native boot it installs persistent files when the manifest hash differs from `/.epitaph-activation`. Removing that stamp requests a fresh installation. Boots with a script or a program repeat the file operations since those can change their results. `/.epitaph-etc` lists managed files so a change can remove obsolete entries and leave other files alone.
 
-When resolvconf is enabled with `networking.useHostResolvConf`, the manager imports the host's `/etc/resolv.conf` after binding the store and before activation. It runs `boot.postBootCommands` after recording `/run/booted-system` and before starting services. These are separate scripts with the generation's stage 2 interpreter and search path, and run as programs where they compile. Strict mode rejects both.
+When resolvconf is enabled with `networking.useHostResolvConf`, the manager imports the host's `/etc/resolv.conf` after binding the store and before activation. It runs `boot.postBootCommands` after recording `/run/booted-system` and before starting services. These are separate scripts with the generation's stage 2 interpreter and search path, and run as programs where they compile. Strict mode rejects one that does not.
 
 Generations with the NixOS `/etc` overlay, sysusers, userborn, or early mounts that need helpers or propagation changes use NixOS stage 2. The manifest selects that path before the manager changes any files. Stage 2 runs activation and starts the manager with the regular boot services.
 
