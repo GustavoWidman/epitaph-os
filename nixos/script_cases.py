@@ -12,6 +12,8 @@ from snippets import parse_bash
 DEFAULTS = ("-", ":-", "+", ":+", "=", ":=", "?", ":?")
 TRIMS = ("#", "##", "%", "%%")
 REPLACE = ("/", "//")
+CASES = ("^", "^^", ",", ",,")
+SLICES = (":", "::")
 UNARY = "-a -b -c -d -e -f -g -h -k -L -n -p -r -s -S -u -w -x -z".split()
 BINARY = "= == != < > -nt -ot -ef -eq -ne -lt -le -gt -ge".split()
 DOUBLE = "-e -f -d -h -L -s -r -w -x -z -n".split()
@@ -24,8 +26,9 @@ NUMBERS = ["0", "1", "-2", "010", "08", "0x", "0x10", "2#101", "64#_",
 PATTERNS = ["", "a", "b", "#", "%", "#a", "%c", "*", "?", "[a-z]", "[!b]", "&",
             r"\&", r"\\&", r"\/", '"#"', "'%'", '"*"', "'?'", "'&'", '"&"', "'/'",
             "$p", '"$p"', "$(echo a)", "'a b'"]
+OFFSETS = ["0", "1", " -1", " -2", "n", "$n", "n + 1", "(n)", " -n", "99", "08", "m", "n/0", "$(echo 1)", "$p", "${#x}"]
 VALUES = ["", "a", "abcabc", "a&b", "#a", "%c", "&", "*", "?", "[a]", "a/b", "a b", "éa",
-          "a:b", "1", "010", "0x10", "08", "\\", r"\&", r"\\&", r"\*", "a\\b"]
+          "a:b", "ABC", "Éa", "1", "010", "0x10", "08", "\\", r"\&", r"\\&", r"\*", "a\\b"]
 ESCAPES = [r"\a", r"\b", r"\e", r"\E", r"\f", r"\n", r"\r", r"\t", r"\v", r"\\",
            r"\c", r"\0", r"\101", r"\077", r"\x41", r"\u0042", r"\U00000043", r"\u00e9", r"\q"]
 IFS = ["", " ", " \t\n", ":", " :", ",:", "a", "\t", "\n", "\\", "a:b"]
@@ -81,7 +84,8 @@ class Grammar:
             return child + self.word(depth - 1)
         return pick(["a", "2", "''", "'p q'", '"$x"', "$x", '"$?"', "$?", "$#", "$1", '"$@"',
                      "$(<a)", "$(echo 2)", "$((n + 1))", "{a,b}", "a*", "[aZ]", "dir/*",
-                     "$*", '"$*"', "$9", '"$2"', "${x:-word}", "${x%a}", "${#x}", '"$i"', "0x10"])
+                     "$*", '"$*"', "$9", '"$2"', "${x:-word}", "${x%a}", "${#x}", '"$i"', "0x10",
+                     "~", "~/a", "a~b", '"$HOME"', "${x:0:1}", '"${x^}"'])
 
     def statement(self, depth):
         pick = self.rng.choice
@@ -124,9 +128,13 @@ class Grammar:
 
     def parameter(self, depth=1, operator=None):
         pick = self.rng.choice
-        op = operator or pick(DEFAULTS + TRIMS + REPLACE + ("length",))
+        op = operator or pick(DEFAULTS + TRIMS + REPLACE + CASES + SLICES + ("length",))
         if op == "length":
             return "${#x}"
+        if op in CASES:
+            return "${x" + op + "}"
+        if op in SLICES:
+            return "${x" + ":".join(["", pick(OFFSETS), pick(OFFSETS)][:len(op) + 1]) + "}"
         word = pick(PATTERNS)
         if depth and self.rng.randrange(4) == 0:
             word = self.word(depth - 1)

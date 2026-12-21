@@ -101,7 +101,7 @@ class Flow(Tests):
         slot = self.slot()
         status = self.slot()
         self.program.append(["special", status, "?", []])
-        self.program.append(["set", slot, join(self.word(cmd["Word"], True)), "last"])
+        self.program.append(["set", slot, join(self.word(self.tilde(cmd["Word"]), True)), "last"])
         before = self.variables.copy()
         start = self.path()
         paths = []
@@ -176,7 +176,7 @@ class Flow(Tests):
         name = loop["Name"]["Value"]
         self.assignable(name)
         items = []
-        for word in loop.get("Items", []):
+        for word in map(self.tilde, loop.get("Items", [])):
             pattern = literal(word)
             if re.search(r"[*?\[]", pattern) and "noglob" not in self.options:
                 if re.search(r"[*?\[]", pattern.rpartition("/")[0]) or re.search(r"[~{}\\]", pattern):

@@ -8,7 +8,8 @@ from service_options import Options
 from snippets import literal
 
 
-PARAMETER_OPS = ("length", ":-", "-", ":=", "=", ":+", "+", ":?", "?", "#", "##", "%", "%%", "/", "//")
+PARAMETER_OPS = ("length", ":-", "-", ":=", "=", ":+", "+", ":?", "?", "#", "##", "%", "%%", "/", "//",
+                 "^", "^^", ",", ",,", ":", "::")
 
 
 def mutates(node):
@@ -142,21 +143,40 @@ class Words(Options):
         return self.charge([[[slot]]])
 
 
+    def here_string(self, word):
+        return super().here_string(self.tilde(word))
+
+
     def document(self, redirect):
         # shfmt can consume an inner delimiter that Bash takes as the
         # end of the outer document. Do not run that different parse.
-        def nested(node):
+        def nested(node, key):
             if isinstance(node, list):
-                return any(map(nested, node))
-            return isinstance(node, dict) and ("Hdoc" in node or any(map(nested, node.values())))
+                return any(nested(child, key) for child in node)
+            return isinstance(node, dict) and (key in node or any(nested(child, key) for child in node.values()))
 
-        if nested(redirect.get("Hdoc")):
+        if nested(redirect.get("Hdoc"), "Hdoc"):
             raise Keep("nested here-document")
+        # An arithmetic error in a document does not end the script.
+        if nested(redirect.get("Hdoc"), "Slice"):
+            raise Keep("substring in a here-document")
         return super().document(redirect)
 
 
+    def tilde(self, word):
+        """Put the home directory in place of a leading tilde. The homes of
+        other users and the later tildes of an assignment stay with Bash."""
+        parts = word.get("Parts", [])
+        text = parts[0].get("Value", "") if parts and parts[0]["Type"] == "Lit" else ""
+        if not re.match("~(/|$)", text) or text == "~" and len(parts) > 1:
+            return word
+        home = {"Type": "ParamExp", "Param": {"Value": "HOME"}}
+        rest = [dict(parts[0], Value=text[1:])] if text != "~" else []
+        return dict(word, Parts=[{"Type": "DblQuoted", "Parts": [home]}, *rest, *parts[1:]])
+
+
     def redirect_target(self, word):
-        words = self.word(word)
+        words = self.word(self.tilde(word))
         if len(words) == 1 and not is_list(words[0]):
             return words[0]
         slot = self.slot()
@@ -209,9 +229,11 @@ class Words(Options):
             op = "length"
         elif "Repl" in part:
             op = "//" if part["Repl"].get("All") else "/"
+        elif "Slice" in part:
+            op = "::" if "Length" in part["Slice"] else ":"
         else:
             op = exp.get("Op")
-        if op not in PARAMETER_OPS:
+        if op not in PARAMETER_OPS or op[0] in "^," and exp.get("Word"):
             raise Keep("unsupported parameter operator")
         if any(p["Type"] == "SglQuoted" or (not quoted and p["Type"] == "DblQuoted")
                               for p in exp.get("Word", {}).get("Parts", [])):
@@ -224,6 +246,9 @@ class Words(Options):
         if "Repl" in part:
             value = self.pattern(part["Repl"].get("Orig", {}))
             replacement = self.replacement(part["Repl"].get("With", {}))
+        elif "Slice" in part:
+            value, replacement = (self.offset(part["Slice"][key]) if key in part["Slice"] else ""
+                                  for key in ("Offset", "Length"))
         elif op.startswith(("#", "%")):
             value = self.pattern(exp.get("Word", {}))
         elif op in ("?", ":?") and not exp.get("Word", {}).get("Parts"):
@@ -293,9 +318,9 @@ class Words(Options):
         array = parameter(part, "Index", "Length")
         if array in self.arrays and part.get("Length") and literal(part.get("Index", {})) in ("@", "*"):
             return self.lengths.get(array, str(len(self.arrays[array])))
-        key = parameter(part, "Length", "Exp", "Repl")
+        key = parameter(part, "Length", "Exp", "Repl", "Slice")
         if key and re.fullmatch(r"[a-zA-Z_]\w*", key, re.ASCII) and key not in SPECIAL and any(
-                k in part for k in ("Length", "Exp", "Repl")):
+                k in part for k in ("Length", "Exp", "Repl", "Slice")):
             return self.parameter_op(part, key, quoted)
         value = [["IFS"]] if name == "IFS" else super().expand(part, quoted)
         if not isinstance(value, str) and (
@@ -310,7 +335,7 @@ class Words(Options):
 
     def arguments(self, cmd):
         previous, self.snapshot = self.snapshot, self.snapshot or mutates(cmd.get("Args", []))
-        words = super().arguments(cmd)
+        words = super().arguments(dict(cmd, Args=list(map(self.tilde, cmd.get("Args", [])))))
         self.snapshot = previous
         return words
 

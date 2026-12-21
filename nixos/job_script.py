@@ -377,7 +377,7 @@ class Evaluator:
             if kind == "Lit":
                 if "\\" in value:
                     raise Keep("backslash")
-                if "~" in value:
+                if re.search("(^|[:=])~", value):
                     raise Keep("tilde expansion")
                 if re.search(r"[{}]", value):
                     raise Keep("brace expansion")
@@ -552,6 +552,9 @@ class Evaluator:
     def redirects(self, stmt):
         return [step for redirect in stmt.get("Redirs", []) for step in self.redirect(redirect)]
 
+    def here_string(self, word):
+        return self.word(word, assignment=True)
+
     def descriptor(self, value):
         # Bash reads the script from 255 and moves out of the way of a
         # redirect to it.
@@ -564,7 +567,7 @@ class Evaluator:
         fd = self.descriptor(redirect.get("N", {}).get("Value", "0" if op.startswith("<") else "1"))
         if op in ("<<", "<<-", "<<<"):
             if op == "<<<":
-                return [["here", fd, join([*self.word(redirect["Word"], assignment=True), "\n"])]]
+                return [["here", fd, join([*self.here_string(redirect["Word"]), "\n"])]]
             return [["here", fd, self.document(redirect)]]
         target = self.redirect_target(redirect["Word"])
         if op in (">&", "<&"):

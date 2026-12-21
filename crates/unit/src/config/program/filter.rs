@@ -122,7 +122,18 @@ fn steps(list: &[Step], arch: Personality, all: &impl Fn(&[Sysno]) -> bool) -> b
             nested(&p.prepare)
                 && (!matches!(
                     p.op.as_str(),
-                    "#" | "##" | "%" | "%%" | "/" | "//" | "length"
+                    "#" | "##"
+                        | "%"
+                        | "%%"
+                        | "/"
+                        | "//"
+                        | "length"
+                        | "^"
+                        | "^^"
+                        | ","
+                        | ",,"
+                        | ":"
+                        | "::"
                 ) || (capture() && all(&[execve])))
         }
         Step::Special(_, kind, _) => kind != "$" || all(&[getpid]),
