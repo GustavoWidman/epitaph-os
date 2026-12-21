@@ -393,6 +393,12 @@ class Compiler(Evaluator):
             if "Array" in arg and not self.depth and len(args) == 1:
                 self.declare({"Variant": {"Value": "declare"}, "Args": [
                     {"Value": {"Parts": [{"Type": "Lit", "Value": "-a"}]}}, arg]})
+                # A bare array assignment, unlike declare -a, takes the
+                # status of the last substitution in its elements.
+                if any(s[0] in ("capture", "read-file", "param") for s in self.program[begin:]):
+                    body = self.program[begin:]
+                    del self.program[begin:]
+                    self.emit(["assign", body])
                 return
             if arg.get("Append") or "Index" in arg or "Array" in arg:
                 raise Keep("complex assignment")
@@ -503,6 +509,9 @@ class Compiler(Evaluator):
                 right = join(self.word(expr["Y"], True))
                 if op in ("-eq", "-ne", "-gt", "-ge", "-lt", "-le"):
                     for operand in (left, right):
+                        pieces = [operand] if isinstance(operand, str) else operand
+                        if any(isinstance(piece, str) and "[" in piece for piece in pieces):
+                            raise Keep("array subscript in arithmetic")
                         if isinstance(operand, str) and any(key in SPECIAL for key in re.findall(r"\b[a-zA-Z_]\w*\b", operand)):
                             raise Keep("special arithmetic variable")
                     for key in self.variables:
