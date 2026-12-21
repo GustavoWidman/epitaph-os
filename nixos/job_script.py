@@ -213,6 +213,8 @@ def statements(text):
 
 
 def parse(text, shell):
+    if text.startswith(f"#! {shell} -e\n"):
+        return statements(text), {"errexit"}
     if not text.startswith(f"#!{shell}\n"):
         raise Keep("unrecognized makeJobScript header")
     stmts = statements(text)
