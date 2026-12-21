@@ -8,6 +8,7 @@ import shlex
 import sys
 
 from job_script import Branch, Keep, SHELL_CONTROLS, evaluate
+from service_program import compile_program
 
 
 PHASES = {
@@ -142,8 +143,8 @@ def convert(text, shell, closure, settings, key, flags, *, runtime=False):
     def environment(name, assigning=False):
         return unit_value(settings, name, assigning)
 
-    evaluator = evaluate(text, shell, environment, coreutils, runtime)
     if not runtime:
+        evaluator = evaluate(text, shell, environment, coreutils)
         return lower(evaluator.program, closure, settings, key, flags)
     # PAM and environment files can add shell controls. Some capabilities
     # are dropped only by exec. PID 1 checks syscall filters at spawn.
@@ -151,8 +152,6 @@ def convert(text, shell, closure, settings, key, flags, *, runtime=False):
                       "AmbientCapabilities", "SecureBits", "RootDirectory", "RootImage"):
         if settings.get(directive):
             raise Keep(f"{directive}= requires the wrapper")
-    if evaluator.empty_arrays.difference(setting_words(settings, "UnsetEnvironment")):
-        raise Keep("assignment may export an array")
 
     def steps(program):
         result = []
@@ -174,10 +173,18 @@ def convert(text, shell, closure, settings, key, flags, *, runtime=False):
                     result.append(command)
         return result
 
-    result = steps(evaluator.program)
+    try:
+        evaluator = evaluate(text, shell, environment, coreutils, True)
+        if evaluator.empty_arrays.difference(setting_words(settings, "UnsetEnvironment")):
+            raise Keep("assignment may export an array")
+    except Keep:
+        bindings, result = compile_program(text, shell, environment, coreutils,
+                                           lambda name: closure.resolve(name, settings))
+    else:
+        bindings, result = evaluator.variables, steps(evaluator.program)
     if key == "ExecStart" and settings.get("Type") != ["oneshot"] and may_wait(result):
         raise Keep("non-oneshot start may wait for a command without exec")
-    return evaluator.variables, result
+    return bindings, result
 
 
 def may_wait(steps):
@@ -187,10 +194,27 @@ def may_wait(steps):
         for op, *args in sequence:
             if not incoming or op == "exec":
                 return set()
-            if op == "if":
-                yes, no = args[2:]
+            if op in ("if", "when"):
+                if op == "when":
+                    incoming = endings(args[0], incoming)
+                yes, no = args[-2:]
                 incoming = endings(yes, incoming) | endings(no, incoming)
-            else:
+            elif op in ("group", "check", "not"):
+                incoming = endings(args[0], incoming)
+            elif op in ("&&", "||"):
+                incoming = endings(args[0], incoming)
+                incoming = incoming | endings(args[1], incoming)
+            elif op == "for":
+                if any(isinstance(word, dict) for word in args[1]):
+                    incoming = {"run"}
+                incoming = incoming | endings(args[2], incoming)
+                if "run" in incoming:
+                    endings(args[2], {"run"})
+            elif op == "exit":
+                if "run" in incoming:
+                    raise Keep("non-oneshot start may exit after waiting")
+                return set()
+            elif op in ("run", "ignore", "try", "sub", "capture"):
                 incoming = {"run"}
         return incoming
 
@@ -299,7 +323,7 @@ def rewrite(text, shell, closure, noop, blocked=None, programs=None):
                 program = convert(script, shell, closure, settings, key, flags, runtime=True)
                 bindings, steps = program
                 if not bindings and not any(
-                        step[0] == "if" or len(step) == 4 for step in steps):
+                        step[0] not in ("run", "ignore", "exec") or len(step) == 4 for step in steps):
                     raise direct
                 path = programs / f"{index}.json"
                 pending[index] = path, program

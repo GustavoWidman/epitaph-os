@@ -79,6 +79,14 @@ INHERITED = set("""
 # operation, so never mistake an unfamiliar spelling for an absent one.
 FIELDS = {
     "File": "Name Stmts Last",
+    "FuncDecl": "Position RsrvWord Parens Name Body",
+    "Block": "Lbrace Rbrace Stmts Last",
+    "Subshell": "Lparen Rparen Stmts Last",
+    "ForClause": "ForPos DoPos DonePos Select Braces Loop Do DoLast",
+    "WordIter": "Name InPos Items",
+    "ArrayElem": "Index Value Comments",
+    "ArithmCmd": "Left Right Unsigned X",
+    "BinaryArithm": "OpPos Op X Y",
     "Stmt": "Comments Cmd Position Semicolon Negated Background Coprocess Redirs",
     "Redirect": "OpPos ClosePos Op N Word Hdoc",
     "CallExpr": "Assigns Args",
@@ -102,6 +110,13 @@ FIELDS = {
 # the parent tells us which node to expect, including in nested clauses.
 CHILD_TYPES = {
     "File": {"Stmts": "Stmt"},
+    "FuncDecl": {"Name": "Lit", "Body": "Stmt"},
+    "Block": {"Stmts": "Stmt"},
+    "Subshell": {"Stmts": "Stmt"},
+    "ForClause": {"Do": "Stmt"},
+    "WordIter": {"Name": "Lit", "Items": "Word"},
+    "ArrayExpr": {"Elems": "ArrayElem"},
+    "ArrayElem": {"Value": "Word"},
     "Stmt": {"Redirs": "Redirect"},
     "Redirect": {"N": "Lit", "Word": "Word", "Hdoc": "Word"},
     "CallExpr": {"Assigns": "Assign", "Args": "Word"},
@@ -130,7 +145,7 @@ def validate(node, expected=None):
         raise Keep(f"unknown shfmt {kind} field {min(extra)} at line {line}")
     for field, value in node.items():
         child = CHILD_TYPES.get(kind, {}).get(field)
-        if child or field in ("Cmd", "Parts", "X", "Y", "Index"):
+        if child or field in ("Cmd", "Parts", "X", "Y", "Index", "Loop"):
             for item in value if isinstance(value, list) else [value]:
                 validate(item, child)
 
@@ -181,6 +196,8 @@ def parameter(part, *allowed):
 def parse(text, shell):
     if not text.startswith(f"#!{shell}\n"):
         raise Keep("unrecognized makeJobScript header")
+    if len(text) > 256 * 1024:
+        raise Keep("oversized script at line 1")
     if "\0" in text or "\r" in text:
         raise Keep("control character")
     if text.endswith("\\\n"):
@@ -208,6 +225,69 @@ def parse(text, shell):
             and stmts[start]["Pos"]["Line"] <= last["End"]["Line"] + 1):
         raise Keep("unrecognized makeJobScript header")
     return stmts[start:], options
+
+
+def join(parts):
+    """Keep literals compact. A one-element list denotes a variable reference."""
+    result = []
+    size = 0
+    for word in parts:
+        for part in [word] if isinstance(word, str) else word:
+            size += len(part.encode()) if isinstance(part, str) else 1
+            if size > 128 * 1024 or len(result) >= 8192:
+                raise Keep("oversized expansion")
+            result.append(part)
+    if all(isinstance(part, str) for part in result):
+        return "".join(result)
+    return [part for part in result if part]
+
+
+def echo(args):
+    """Fold representable, locale-independent output. Otherwise the child
+    receives the original words, so NUL and non-UTF-8 bytes stay intact."""
+    if any(not isinstance(arg, str) for arg in args):
+        return args
+    newline, escapes = True, False
+    index = 0
+    for arg in args:
+        if not re.fullmatch("-[neE]+", arg):
+            break
+        for flag in arg[1:]:
+            if flag == "n":
+                newline = False
+            else:
+                escapes = flag == "e"
+        index += 1
+    text = " ".join(args[index:]) + ("\n" if newline else "")
+    if not escapes:
+        return text
+    simple = dict(zip("abeEfnrtv\\", "\a\b\x1b\x1b\f\n\r\t\v\\"))
+    output = bytearray()
+    start = 0
+    for match in re.finditer(r"\\(0[0-7]{0,3}|x[\da-fA-F]{1,2}|u[\da-fA-F]{1,4}|"
+                             r"U[\da-fA-F]{1,8}|[abeEfnrtvc\\])", text, re.ASCII):
+        output.extend(text[start:match.start()].encode())
+        start = match.end()
+        escape = match[1]
+        if escape == "c":
+            break
+        if escape in simple:
+            output.extend(simple[escape].encode())
+        elif escape[0] == "0":
+            output.append(int(escape, 8) & 255)
+        else:
+            value = int(escape[1:], 16)
+            if escape[0] in "uU" and value > 127:
+                return args
+            output.append(value)
+    else:
+        output.extend(text[start:].encode())
+    if 0 in output:
+        return args
+    try:
+        return output.decode()
+    except UnicodeDecodeError:
+        return args
 
 
 class Evaluator:
@@ -302,16 +382,18 @@ class Evaluator:
                 for inner in part.get("Parts", []):
                     if inner["Type"] == "Lit":
                         piece = inner.get("Value", "")
-                        if "!" in piece or not re.fullmatch(r'(?:[^\\]|\\["$`\\])*', piece):
+                        if not self.runtime and ("!" in piece or not re.fullmatch(r'(?:[^\\]|\\["$`\\])*', piece)):
                             raise Keep("expansion or escape in double quotes")
                         piece = re.sub(r'\\(["$`\\])', r'\1', piece)
                     else:
                         piece = self.expand(inner, True)
                     pieces.append(piece)
-                value = "".join(pieces)
+                value = join(pieces)
             elif kind != "SglQuoted":
                 value = self.expand(part, False)
             if not assignment and kind not in ("SglQuoted", "DblQuoted"):
+                if not isinstance(value, str):
+                    raise Keep("unquoted runtime expansion")
                 if "noglob" not in self.options and re.search(r"[*?\[]", value):
                     raise Keep("glob")
                 if kind != "Lit":
@@ -321,9 +403,9 @@ class Evaluator:
                                 fields.append(current)
                                 current = None
                         else:
-                            current = (current or "") + piece
+                            current = join([current or "", piece])
                     continue
-            current = (current or "") + value
+            current = join([current or "", value])
         if current is not None:
             fields.append(current)
         return fields
@@ -449,13 +531,13 @@ class Evaluator:
                     value = re.sub(r"\n\t+", "\n", value)
                 if value:
                     start = value.endswith("\n")
-            elif not quoted and part["Type"] == "ParamExp":
+            elif not quoted and part["Type"] in ("ParamExp", "CmdSubst"):
                 value = self.expand(part, True)
                 start = False
             else:
                 raise Keep("here-document expansion")
             pieces.append(value)
-        return "".join(pieces)
+        return join(pieces)
 
     def redirects(self, stmt):
         def descriptor(value):
@@ -469,7 +551,7 @@ class Evaluator:
             fd = descriptor(redirect.get("N", {}).get("Value", "0" if op.startswith("<") else "1"))
             if op in ("<<", "<<-", "<<<"):
                 if op == "<<<":
-                    data = "".join(self.word(redirect["Word"], assignment=True)) + "\n"
+                    data = join([*self.word(redirect["Word"], assignment=True), "\n"])
                 else:
                     data = self.document(redirect)
                 result.append(["here", fd, data])
@@ -479,9 +561,11 @@ class Evaluator:
                 raise Keep("ambiguous redirect")
             target = words[0]
             if op == ">&":
+                if not isinstance(target, str):
+                    raise Keep("dynamic descriptor")
                 result.append([op, fd, descriptor(target)])
             elif op in ("<", ">", ">>", "&>"):
-                if target.startswith(("/dev/tcp/", "/dev/udp/", "/dev/fd/", "/proc/")):
+                if isinstance(target, str) and target.startswith(("/dev/tcp/", "/dev/udp/", "/dev/fd/", "/proc/")):
                     raise Keep("special redirection path")
                 if op == "&>":
                     result.extend([[">", 1, target], [">&", 2, 1]])
@@ -530,14 +614,7 @@ class Evaluator:
                 self.program.append(Run([":", ""], line, ignore_failure=ignore, redirects=redirects))
             return
         if self.runtime and words[0] == "echo":
-            newline = True
-            index = 1
-            while index < len(words) and re.fullmatch("-[neE]+", words[index]):
-                if "e" in words[index]:
-                    raise Keep("echo with escape processing")
-                newline &= "n" not in words[index]
-                index += 1
-            output = " ".join(words[index:]) + ("\n" if newline else "")
+            output = echo(words[1:])
             self.program.append(Run(["echo", output], line, ignore_failure=ignore, redirects=redirects))
             return
         if words in (["set", "-f"], ["set", "-o", "noglob"]) and not ignore and not redirects:

@@ -1,7 +1,9 @@
 """Exercise the installed Exec syntax and the decision to keep a wrapper."""
 
 import json
+import locale
 import os
+import random
 from functools import cache
 from pathlib import Path
 import shutil
@@ -341,6 +343,7 @@ esac
             'exec tool both <"$file"', 'echo bad >"$file/missing" || :; echo ok',
             'echo bad 1</dev/null', 'echo bad 1</dev/null || true; echo ok',
             'echo self 7>&7', 'echo bad 7>&8', 'echo hello >&2', 'tool both 2>&1', 'tool both 4>&2 2>&1 1>&4',
+            'echo -e hi',
             'echo; echo -n a b; echo -E -nn c; echo -nx; echo -- -n',
             r"echo 'a\nb' '' x", 'echo hello; echo "two words" >"$file"; tool <"$file"',
             'x="a  b"; tool <<<$x', 'tool <<<""', 'tool <<EOF\nEOF',
@@ -368,15 +371,224 @@ esac
                 self.assertEqual(path.read_bytes() if path.exists() else None, content)
 
         for body in ["tool <<EOF", "exec >out", "if test -e /; then tool; fi >out", "tool >$unknown",
-                     "tool <<EOF\n$unknown\nEOF", "tool <<<$(bad)", "echo -e hi",
+                     "tool <<EOF\n$unknown\nEOF", "tool <<<$(bad)",
                      "tool >&-", "tool <&3", "tool >/dev/tcp/example/1", "printf hi >out"]:
             with self.subTest(body=body), self.assertRaises(Keep):
                 convert(PLAIN + body + "\n", SHELL, closure, settings, "ExecStartPre", "", runtime=True)
+
+    def differential(self, bodies, language="C"):
+        shell = shutil.which("bash")
+        self.tool.write_text(f"""#!{shutil.which("bash")}
+case "$1" in
+  fail) echo diagnostic >&2; exit 7 ;;
+  bytes) printf 'a\\0b\\n\\n' ;;
+  invalid) printf '\\377x' ;;
+  pwd) echo "$PWD" ;;
+  big) printf '%100000s' z ;;
+  copy) {shutil.which("cat")} ;;
+  env) echo "$x" ;;
+  *) printf '<%s>\\n' "$@" ;;
+esac
+""")
+        env = {"PATH": str(self.bin), "LC_ALL": language, "x": "inherited"}
+        settings = {"Environment": [f"PATH={self.bin} LC_ALL={language} x=inherited"]}
+        closure = Closure([self.bin])
+
+        def execute(script, program=None):
+            with TemporaryDirectory() as temp:
+                cwd = Path(temp).resolve()
+                (cwd / "dir").mkdir()
+                (cwd / "alias").symlink_to("dir")
+                for name in ["a", "b b", ".hidden", "Z"]:
+                    (cwd / name).touch()
+                if program is None:
+                    result = subprocess.run([shutil.which("bash")], input=script.encode(),
+                                            cwd=cwd, env=env, capture_output=True)
+                    out, status = result.stdout, result.returncode
+                    errors = result.stderr
+                    if "tool bytes" in script:
+                        errors = b"".join(line for line in errors.splitlines(True)
+                                          if b"ignored null byte" not in line)
+                else:
+                    errors = bytearray()
+                    out, status = run_program(program, env, errors, cwd)
+                tree = {p.relative_to(cwd): (p.stat().st_mode, p.read_bytes() if p.is_file() else None)
+                        for p in cwd.rglob("*")}
+                # Compare Bash's own diagnostics by cause, ignoring shell
+                # name, line number and the platform's errno formatting.
+                def diagnostic(line):
+                    for marker in (b"integer expected", b"missing/file:"):
+                        if marker in line:
+                            return marker + b"\n"
+                    return line
+                errors = b"".join(map(diagnostic, bytes(errors).splitlines(True)))
+                return status, out.replace(os.fsencode(cwd), b"<cwd>"), errors, tree
+
+        for index, body in enumerate(bodies):
+            with self.subTest(index=index, body=body):
+                script = PLAIN.replace(SHELL, shell) + body + "\n"
+                program = convert(script, shell, closure, settings, "ExecStartPre", "", runtime=True)
+                self.assertEqual(execute(script, encode("", 1, program)), execute(script))
+
+    def test_control_flow(self):
+        self.differential([
+            'x=$(tool invalid); echo "$x"; tool env; tool "$x"; tool copy <<<"$x"',
+            'x=$(false; echo yes; tool copy <<<last); echo "$x"',
+            'x=$(echo before; tool fail); echo unreachable',
+            '(tool ok); (echo first; tool fail) || echo recovered',
+            'cd alias; tool pwd',
+            'x=$(echo abc); if [ "$x" -gt 5 ]; then echo no; else echo yes; fi',
+            '{ exec tool >missing/file; } || echo recovered; echo after',
+            '{ exec tool >log 2>missing/file; } || echo recovered; echo after',
+            'if exec tool >missing/file; then echo no; else echo recovered; fi',
+            'if exec tool ok >log; then echo unreachable; fi',
+            r'x=$(tool copy <<<"-e"); echo "$x" "a\tb"',
+            r'x=$(tool copy <<<"-ne"); echo "$x" "a\tb"; echo after',
+            *[prefix + r' "a\a\b\e\E\f\n\r\t\v\\\q\0123\x4a\u0061\U00000062" '
+              r'"stop\cafter" end; echo next'
+              for prefix in ('echo -e', 'x=$(tool copy <<<"-e"); echo "$x"')],
+            *[prefix + r' "\0\0777\xff\x\u\U\u03a9\U0001f600"'
+              for prefix in ('echo -e', 'x=$(tool copy <<<"-e"); echo "$x"')],
+            r'echo -eE "\t"; echo -Ee "\n"; echo -ne -E "\f"; echo -ex "\a"',
+            'x=$(tool bytes); echo "$x"; tool env',
+            'x=$(tool big); echo -n "$x" >out',
+            'echo "a$(tool fail)b"; echo ok',
+            'x=$(tool fail); echo unreachable',
+            'x=$(tool fail) y=$(echo later); echo "$x$y"',
+            'x="$(tool first) $(tool fail)"; echo unreachable',
+            'x=$(echo file); echo hi >"$x"; tool copy <"$x"',
+            'x=$(echo hello); tool copy <<END\ntext $x\nEND',
+            'x=$(echo a); if [[ -f $x ]]; then echo found; fi',
+            'x=$(echo a); if [ -e "$x" ]; then x=yes; else x=no; fi; echo "$x"; tool env',
+            'if tool fail; then x=a; elif tool ok; then x=b; else x=c; fi; echo "$x"',
+            'if [ -f a ]; then y="a b"; else y="a b"; fi; tool $y',
+            'if [ -f a ]; then x=1; fi; echo "$x"; x=next; tool env',
+            'if ! tool fail; then echo ok; fi; ! true; echo alive',
+            'tool fail && echo no; tool fail || echo yes',
+            'true && tool fail; echo unreachable',
+            'false || false; echo unreachable',
+            'false && true', '! tool ok', 'tool fail || exit', 'false || exit 42',
+            'if { false; echo yes; }; then echo ok; fi',
+            'f() { false; echo yes; }; if f; then echo ok; fi',
+            'f() { false; echo yes; }; f; echo unreachable',
+            'f() { false && echo yes; }; f; echo unreachable',
+            'f() { false; echo yes; }; f && echo ok',
+            'f() { false; echo yes; }; ! f; echo ok',
+            'f() { tool "$#" "$1" "$2" "$@"; }; f one "two words" ""',
+            'f() { x=changed; echo "$1"; }; x=$(echo before); f "$x"; echo "$x"',
+            'f() { tool "$@"; }; f; f ""',
+            'declare -a a=(one "two words" ""); if (( ${#a[*]} > 0 )); then tool "${a[@]}"; fi',
+            'declare -a a=(); if (( ${#a[*]} > 0 )); then unknown; fi; echo ok',
+            'x=$(echo "a b"); for i in one "$x" ""; do echo "$i"; done',
+            'for i in *; do echo "$i"; done',
+            'shopt -s dotglob nullglob; for i in *; do echo "$i"; done',
+            'for i in dir/*; do echo "$i"; done',
+            'shopt -s nullglob; for i in missing*; do false; done; echo ok',
+            'for i in a Z; do x="$x$i"; done; echo "$x"',
+            'x=outer; (x=inner; cd dir; umask 077 && echo "$x" >out); echo "$x" >out',
+            '(exit 3) || echo recovered; echo ok',
+            '(false; echo unreachable); echo unreachable',
+            '(false; echo ok) || echo unreachable',
+            '{ false && echo no; }; echo yes',
+            *[f'x=$(echo 7); if [ "$x" {op} 7 ]; then echo yes; fi; '
+              f'if [[ {operand} {op} 7 ]]; then echo yes; fi'
+              for op in ("=", "!=", "-eq", "-ne", "-ge", "-gt", "-lt", "-le")
+              for operand in (["$x"] if op in ("=", "!=") else ["7", "-3"])],
+            'x=$(echo); [ -z "$x" ] && echo empty; [[ -n $x ]] || echo empty',
+        ])
+
+    def test_byte_paths(self):
+        # Some host filesystems require well-formed Unicode names.
+        with TemporaryDirectory() as temp:
+            try:
+                Path(temp, os.fsdecode(b"\xffx")).touch()
+            except OSError as error:
+                self.skipTest(f"host filesystem rejected a non-UTF-8 name ({error.strerror})")
+        self.differential([
+            'x=$(tool invalid); echo data >"$x"; tool copy <"$x"; '
+            'if [[ -f $x ]]; then for i in *; do tool "$i"; done; fi',
+        ])
+
+    def test_single_match_needs_no_shell(self):
+        # The fixture shell does not exist. Under a non-C locale, a
+        # wildcard with one or zero matches must still work without it.
+        script = PLAIN + 'shopt -s nullglob; for i in * missing*; do echo "$i"; done\n'
+        program = convert(script, SHELL, Closure([self.bin]), {}, "ExecStartPre", "", runtime=True)
+        self.assertEqual(run_program(encode("", 1, program), {"LANG": "en_US.UTF-8"}, cwd=self.bin),
+                         (b"tool\n", 0))
+
+    def test_locale(self):
+        saved = locale.setlocale(locale.LC_ALL)
+        try:
+            locale.setlocale(locale.LC_ALL, "en_US.UTF-8")
+        except locale.Error:
+            self.skipTest("host lacks en_US.UTF-8")
+        finally:
+            locale.setlocale(locale.LC_ALL, saved)
+        self.differential([
+            'shopt -s dotglob nullglob; echo once >>log; for i in *; do echo "$i"; done',
+            'for i in a* dir/* missing* ? [aZ]; do echo "$i"; done',
+            'shopt -s nullglob; for i in [9] a*; do echo "$i"; done',
+            'echo data >é; for i in ?; do echo "$i"; done',
+            r'echo -e "\u03a9\U0001f600"; x=$(tool copy <<<"-e"); echo "$x" "\u03a9"',
+        ], "en_US.UTF-8")
+
+    def test_unsupported_runtime(self):
+        for body in [
+            'x=$(tool); echo $x', 'f() { f; }; f', 'f() { local v; }; f',
+            'f() { return; }; f', 'f() { true; }; f() { true; }',
+            *[f'x=$(echo 7); [[ $x {op} 7 ]]' for op in ("-eq", "-ne", "-ge", "-gt", "-lt", "-le")],
+            '[[ abc -eq 0 ]]', '[[ 0x10 -eq 16 ]]', '[[ -010 -eq -8 ]]',
+            'cd ""', 'cd .', 'cd dir/..', 'cd ./dir',
+            *[f'for i in {pattern}; do echo "$i"; done'
+              for pattern in ("[[:upper:]]", "[[.a.]]", "[[=a=]]")],
+            'tool | tool', 'x=$(tool); [[ $x == a* ]]',
+            'x=$(tool); if [ -e "$x" ]; then y=a; else y=b; fi; tool $y',
+            'f() { echo hi; }; ' + ' '.join(f'g{i}() {{ g{i-1}; g{i-1}; }};'
+                                           for i in range(1, 16)) + ' g0() { f; }; g15',
+        ]:
+            with self.subTest(body=body), self.assertRaisesRegex(Keep, "at line"):
+                convert(PLAIN + body + "\n", SHELL, Closure([self.bin]),
+                        {"Environment": [f"PATH={self.bin}"]}, "ExecStartPre", "", runtime=True)
+
+    def test_generated(self):
+        seed = int(os.environ.get("SCRIPT_SEED", "33891"))
+        rng = random.Random(seed)
+
+        def command(depth):
+            if depth == 0:
+                return rng.choice(['true', 'false', 'tool ok', 'tool fail', 'echo "$x"',
+                                   'x=$(echo value)', 'x=$(tool fail)', 'x=assigned',
+                                   'echo "$x" >>log', 'echo err >&2', '[[ -n $x ]]',
+                                   'x=$(tool copy <<<"-ne")', 'x=$(echo word; tool ok)',
+                                   r'echo "$x" "a\tb"', '(cd alias; tool pwd)',
+                                   'if exec tool >missing/file; then true; else echo recovered; fi',
+                                   'f "$x"', 'tool copy <<<"$x"'])
+            a, b = command(depth - 1), command(depth - 1)
+            return rng.choice([f'if {a}; then {b}; else echo other; fi',
+                               f'for i{depth} in [aZ]*; do {a}; {b}; done',
+                               f'for i{depth} in a b; do {a}; {b}; done',
+                               f'{{ {a}; {b}; }}', f'( {a}; {b} )', f'! {{ {a}; {b}; }}',
+                               f'{{ {a}; }} && {{ {b}; }}', f'{{ {a}; }} || {{ {b}; }}'])
+
+        def scripts():
+            for _ in range(int(os.environ.get("SCRIPT_CASES", "300"))):
+                yield (f'# seed {seed}\nf() {{ echo "$1" >>out; {rng.choice(["true", "false"])}; }}; '
+                       f'x=first; {command(rng.randint(1, 3))}; echo "$x"')
+        self.differential(scripts())
 
     def test_long_running_start(self):
         closure = Closure([self.bin])
         for body, safe in [
             ("x=one; tool", False),
+            ("if tool; then true; fi", False),
+            ("if tool; then exec tool; else exec tool; fi", True),
+            ("for i in *; do tool; done", False),
+            ("for i in *; do tool; done; exec tool", True),
+            ("f() { tool; }; ! f", False),
+            ("x=$(tool); exec tool", True),
+            ("(tool); exit 0; exec tool", False),
+            ("tool || exec tool", False),
             ("if test -f flag; then exec tool; fi", True),
             ("if test -f flag; then exec tool; else tool; fi", False),
             ("tool; if test -f flag; then exec tool; fi", False),
@@ -479,6 +691,8 @@ esac
         files[2].symlink_to(files[0])
         files[3].symlink_to(files[4])
         bodies = [
+            'x=$(tool 0 capture); echo "$x"; (tool 0 sub)',
+            'x=$(echo first; tool 0 last); echo "$x"; (true; tool 0 last)',
             'OPTIONS=changed; x=local; tool 0 "$x"; exec tool 0 "$OPTIONS"',
             'OPTIONS=changed; x=local; exec tool 6 "$x"',
             'x=local; tool signal; tool 0 skipped',
