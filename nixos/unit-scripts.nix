@@ -5,6 +5,14 @@ let
   enabled = config.boot.epitaph.compiled.enable;
   compile = source:
     let
+      modules = [
+        "snippets"
+        "job_script"
+        "service_words"
+        "service_tests"
+        "service_program"
+        "unit_scripts"
+      ];
       closure = pkgs.closureInfo { rootPaths = [ source ]; };
     in
     pkgs.runCommandLocal "compiled-system-units" {
@@ -13,10 +21,9 @@ let
     } ''
       cp -R ${source} "$out"
       chmod -R u+w "$out"
-      cp ${./snippets.py} snippets.py
-      cp ${./job_script.py} job_script.py
-      cp ${./service_program.py} service_program.py
-      cp ${./unit_scripts.py} unit_scripts.py
+      ${lib.concatMapStrings (name: ''
+        cp ${./. + "/${name}.py"} ${name}.py
+      '') modules}
       python3 unit_scripts.py "$out" ${pkgs.runtimeShell} \
         ${closure}/store-paths ${pkgs.coreutils}/bin/true "$report"
     '';

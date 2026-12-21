@@ -17,7 +17,8 @@ from unittest.mock import patch
 
 from snippets import parse_bash
 import script_cases
-import service_program
+import service_tests
+import service_words
 from script_cases import Grammar, shrink
 from unit_scripts import Closure, Keep, PHASES, convert, encode, rewrite
 
@@ -948,11 +949,11 @@ esac
         self.differential(cases, generated=len(cases))
 
     def test_generated_operators(self):
-        self.assertEqual(set(service_program.PARAMETER_OPS),
+        self.assertEqual(set(service_words.PARAMETER_OPS),
                          set(script_cases.DEFAULTS + script_cases.TRIMS + script_cases.REPLACE + ("length",)))
-        self.assertEqual(set(service_program.ARITHMETIC_WRITES), set(script_cases.ASSIGN + ["++", "--"]))
-        self.assertEqual(set(service_program.COMPARISONS), set(script_cases.COMPARE))
-        self.assertEqual(set(service_program.FILE_TESTS) | {"-n", "-z"}, set(script_cases.DOUBLE))
+        self.assertEqual(set(service_tests.ARITHMETIC_WRITES), set(script_cases.ASSIGN + ["++", "--"]))
+        self.assertEqual(set(service_tests.COMPARISONS), set(script_cases.COMPARE))
+        self.assertEqual(set(service_tests.FILE_TESTS) | {"-n", "-z"}, set(script_cases.DOUBLE))
         self.assertTrue(set(script_cases.DOUBLE) <= set(script_cases.UNARY))
         self.assertTrue(set(script_cases.COMPARE) <= set(script_cases.BINARY))
 

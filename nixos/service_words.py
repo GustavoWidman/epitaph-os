@@ -1,0 +1,311 @@
+"""Lower shell words, expansions and substitutions to service steps."""
+
+import re
+
+from job_script import INHERITED, SPECIAL, Evaluator, Keep, join, parameter
+from snippets import literal
+
+
+PARAMETER_OPS = ("length", ":-", "-", ":=", "=", ":+", "+", ":?", "?", "#", "##", "%", "%%", "/", "//")
+
+
+def mutates(node):
+    if isinstance(node, list):
+        return any(map(mutates, node))
+    if not isinstance(node, dict):
+        return False
+    return (node.get("Type") == "ArithmExp" or node.get("Op") in (":=", "=") and "Type" not in node
+            or any(map(mutates, node.values())))
+
+
+def is_list(word):
+    return isinstance(word, list) and any(isinstance(p, list) and p[0].startswith("%") for p in word)
+
+
+class Words(Evaluator):
+    """Expand words, leaving run-time parts in numbered slots.
+
+    The class that lowers statements supplies `isolated`, which compiles
+    the body of a substitution.
+    """
+
+    def change(self, name, value=None):
+        for names in self.recording:
+            names.add(name)
+        self.variables[name] = value if isinstance(value, str) else [[name]]
+
+
+    def slot(self, prefix="@"):
+        if self.serial >= 8192:
+            raise Keep("too many temporary variables")
+        self.serial += 1
+        return prefix + str(self.serial)
+
+
+    def charge(self, fields):
+        for word in fields:
+            self.space -= 1 + (len(word) if isinstance(word, str)
+                               else sum(len(part) if isinstance(part, str) else 1 for part in word))
+            if self.space < 0:
+                raise Keep("oversized expansion")
+        return fields
+
+
+    def braces(self, text, depth=0):
+        if depth > 16 or self.remaining <= 0:
+            raise Keep("oversized brace expansion")
+        start = text.find("{")
+        if start < 0:
+            self.remaining -= 1
+            if text:
+                yield text
+            return
+        level, last = 1, start + 1
+        choices = []
+        for end in range(last, len(text)):
+            c = text[end]
+            if c == "{":
+                level += 1
+            elif c == "}":
+                level -= 1
+                if not level:
+                    break
+            elif c == "," and level == 1:
+                choices.append(text[last:end])
+                last = end + 1
+        else:
+            raise Keep("unbalanced brace expansion")
+        group = text[start+1:end]
+        prefix, suffix = text[:start], text[end+1:]
+        if choices:
+            choices.append(text[last:end])
+        elif span := re.fullmatch(r"(-?\d+|[a-zA-Z])\.\.(-?\d+|[a-zA-Z])(?:\.\.(-?\d+))?", group):
+            letters = span[1].isalpha()
+            if letters != span[2].isalpha():
+                raise Keep("mixed brace range")
+            start, end = map(ord if letters else int, span.group(1, 2))
+            stride = max(1, abs(int(span[3] or 1))) * (1 if start <= end else -1)
+            pad = max(len(span[1]), len(span[2])) if any(re.match("-?0[0-9]", x) for x in span.group(1, 2)) else 0
+            choices = (chr(i) if letters else str(i).zfill(pad)
+                       for i in range(start, end + (1 if stride > 0 else -1), stride))
+        else:
+            raise Keep("unsupported brace expansion")
+        for choice in choices:
+            yield from self.braces(prefix + choice + suffix, depth + 1)
+
+
+    def fields(self, parts):
+        pieces = []
+        for part in parts:
+            kind = part["Type"]
+            tag = "q" if kind in ("SglQuoted", "DblQuoted") else "lit" if kind == "Lit" else "split"
+            value = join(super().word({"Parts": [part]}, True))
+            if tag == "lit" and any(x in value for x in ("[[:", "[[.", "[[=")):
+                raise Keep("locale-specific glob class")
+            pieces.append([tag, value])
+        flags = sum(1 << i for i, key in enumerate(("dotglob", "nullglob", "noglob")) if key in self.options)
+        slot = self.slot("%")
+        self.program.append(["fields", slot, pieces, self.shell, flags])
+        return self.charge([[[slot]]])
+
+
+    def document(self, redirect):
+        # shfmt can consume an inner delimiter that Bash takes as the
+        # end of the outer document. Do not run that different parse.
+        def nested(node):
+            if isinstance(node, list):
+                return any(map(nested, node))
+            return isinstance(node, dict) and ("Hdoc" in node or any(map(nested, node.values())))
+
+        if nested(redirect.get("Hdoc")):
+            raise Keep("nested here-document")
+        return super().document(redirect)
+
+
+    def redirect_target(self, word):
+        words = self.word(word)
+        if len(words) == 1 and not is_list(words[0]):
+            return words[0]
+        slot = self.slot()
+        self.program.append(["target", slot, words])
+        return [[slot]]
+
+
+    def pattern(self, word):
+        parts = []
+        for part in word.get("Parts", []):
+            value = join(super().word({"Parts": [part]}, True))
+            if part["Type"] in ("SglQuoted", "DblQuoted"):
+                if isinstance(value, str):
+                    value = re.sub(r"[][?*^!#%\\-]", lambda m: "\\" + m[0], value)
+                else:
+                    slot = self.slot()
+                    self.program.append(["literal-pattern", slot, value])
+                    value = [[slot]]
+            parts.append(value)
+        return join(parts)
+
+
+    def replacement(self, word):
+        # Preserve literal backslashes and ampersands until after expansion.
+        # Only then do we know the text matched by the pattern.
+        parts = []
+        for part in word.get("Parts", []):
+            kind = part["Type"]
+            if kind == "Lit" and "\\" in part["Value"]:
+                text = part["Value"]
+                if re.search(r"\\[^\\&/]|[{}~]", text):
+                    raise Keep("complex replacement escape")
+                value = re.sub(r"\\([\\&/])", lambda m: "/" if m[1] == "/" else m[0], text)
+            else:
+                value = join(super().word({"Parts": [part]}, True))
+            if kind in ("DblQuoted", "SglQuoted"):
+                if isinstance(value, str):
+                    value = re.sub(r"[\\&]", lambda m: "\\" + m[0], value)
+                else:
+                    slot = self.slot()
+                    self.program.append(["literal-replacement", slot, value])
+                    value = [[slot]]
+            parts.append(value)
+        return join(parts)
+
+
+    def parameter_op(self, part, name, quoted):
+        exp = part.get("Exp", {})
+        if part.get("Length"):
+            op = "length"
+        elif "Repl" in part:
+            op = "//" if part["Repl"].get("All") else "/"
+        else:
+            op = exp.get("Op")
+        if op not in PARAMETER_OPS:
+            raise Keep("unsupported parameter operator")
+        if any(p["Type"] == "SglQuoted" or (not quoted and p["Type"] == "DblQuoted")
+                              for p in exp.get("Word", {}).get("Parts", [])):
+            raise Keep("quoted default in split word")
+        if op in (":=", "="):
+            self.assignable(name)
+            self.change(name)
+        start = len(self.program)
+        replacement = ""
+        if "Repl" in part:
+            value = self.pattern(part["Repl"].get("Orig", {}))
+            replacement = self.replacement(part["Repl"].get("With", {}))
+        elif op.startswith(("#", "%")):
+            value = self.pattern(exp.get("Word", {}))
+        elif op in ("?", ":?") and not exp.get("Word", {}).get("Parts"):
+            # An explicit word which expands to nothing is an empty
+            # diagnostic. Only an absent word selects Bash's default.
+            value = "parameter not set" if op == "?" else "parameter null or not set"
+        else:
+            value = join(self.word(exp.get("Word", {}), True))
+        prepare = self.program[start:]
+        del self.program[start:]
+        slot = self.slot()
+        self.program.append(["param", slot, name, op, value, replacement, prepare, self.shell])
+        return [[slot]]
+
+
+    def word(self, word, assignment=False):
+        parts = word.get("Parts", [])
+        if not assignment and len(parts) == 1 and parts[0]["Type"] == "DblQuoted":
+            quoted = parts[0].get("Parts", [])
+            if len(quoted) == 1 and not parts[0].get("Dollar"):
+                part = quoted[0]
+                if parameter(part) == "@" and self.params is not None:
+                    return self.charge(self.params)
+                name = parameter(part, "Index")
+                if name in self.arrays and literal(part.get("Index", {})) == "@":
+                    return self.charge(self.arrays[name])
+        if not assignment and len(parts) == 1 and parts[0]["Type"] == "Lit" and "{" in parts[0]["Value"]:
+            fields = []
+            for text in self.braces(parts[0]["Value"]):
+                fields.extend(self.word({"Parts": [{"Type": "Lit", "Value": text}]}))
+            return self.charge(fields)
+        start = len(self.program)
+        try:
+            if not assignment and "IFS" in self.variables and any(
+                    p["Type"] not in ("Lit", "SglQuoted", "DblQuoted") for p in parts):
+                return self.fields(parts)
+            result = super().word(word, assignment)
+        except Keep as error:
+            if assignment or str(error) not in ("glob", "unquoted runtime expansion"):
+                raise
+            del self.program[start:]
+            return self.fields(parts)
+        return self.charge(result)
+
+
+    def expand(self, part, quoted):
+        name = parameter(part)
+        if part["Type"] == "ArithmExp":
+            slot = self.slot()
+            self.program.append(self.arithmetic_step(part["X"], slot))
+            return [[slot]]
+        if name in ("?", "$", "0", "*"):
+            slot = self.slot()
+            self.program.append(["special", slot, name, (self.params or []) if name == "*" else []])
+            return [[slot]]
+        if self.params is not None:
+            if name == "#":
+                return str(len(self.params))
+            if name and name in "123456789" and len(name) == 1:
+                if int(name) <= len(self.params):
+                    return self.params[int(name) - 1]
+                if "nounset" not in self.options:
+                    return ""
+        array = parameter(part, "Index", "Length")
+        if array in self.arrays and part.get("Length") and literal(part.get("Index", {})) in ("@", "*"):
+            return self.lengths.get(array, str(len(self.arrays[array])))
+        key = parameter(part, "Length", "Exp", "Repl")
+        if key and re.fullmatch(r"[a-zA-Z_]\w*", key, re.ASCII) and key not in SPECIAL and any(
+                k in part for k in ("Length", "Exp", "Repl")):
+            return self.parameter_op(part, key, quoted)
+        value = [["IFS"]] if name == "IFS" else super().expand(part, quoted)
+        if not isinstance(value, str) and (self.snapshot or ("nounset" in self.options and name)):
+            # A later expansion can mutate this name. Under nounset even
+            # a read can abort before the next substitution runs.
+            slot = self.slot()
+            self.program.append(["set", slot, value, "last"])
+            return [[slot]]
+        return value
+
+
+    def arguments(self, cmd):
+        previous, self.snapshot = self.snapshot, mutates(cmd.get("Args", []))
+        words = super().arguments(cmd)
+        self.snapshot = previous
+        return words
+
+
+    def substitution(self, part):
+        try:
+            return super().substitution(part)
+        except Keep:
+            pass
+        stmts = part.get("Stmts", [])
+        if not stmts or any(part.get(k) for k in ("Backquotes", "TempFile", "ReplyVar")):
+            raise Keep("command substitution")
+        slot = self.slot()
+        if len(stmts) == 1 and not stmts[0].get("Cmd") and stmts[0].get("Redirs"):
+            if any(p["Type"] not in ("Lit", "DblQuoted", "SglQuoted") for p in stmts[0]["Redirs"][0]["Word"]["Parts"]):
+                raise Keep("split file substitution")
+            redirects = self.redirects(stmts[0])
+            if len(redirects) != 1 or redirects[0][:2] != ["<", 0]:
+                raise Keep("redirection-only substitution")
+            self.program.append(["read-file", slot, redirects[0][2]])
+            return [[slot]]
+        saved = self.variables.copy()
+        body = self.isolated(stmts, False)
+        self.variables = saved
+        self.program.append(["capture", slot, body])
+        return [[slot]]
+
+
+    def assignable(self, name):
+        if name == "IFS":
+            return
+        if (name in SPECIAL | INHERITED or name.startswith(("BASH_", "LC_", "MONITOR_",
+                "TRIGGER_", "CPU_PRESSURE_", "IO_PRESSURE_", "MEMORY_PRESSURE_"))
+                or name in self.arrays or not re.fullmatch(r"[a-zA-Z_]\w*", name, re.ASCII)):
+            raise Keep(f"assignment to environment or shell variable {name}")
