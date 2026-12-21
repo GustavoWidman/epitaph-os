@@ -248,7 +248,7 @@ in
       touch "$out"
     '')
     (pkgs.runCommandLocal "test-unit-scripts" {
-      nativeBuildInputs = with pkgs.buildPackages; [ python3 shfmt bash ];
+      nativeBuildInputs = with pkgs.buildPackages; [ python3 shfmt bash stdenv.cc ];
     } ''
       cp ${./snippets.py} snippets.py
       cp ${./job_script.py} job_script.py

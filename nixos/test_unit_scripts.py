@@ -1,15 +1,42 @@
 """Exercise the installed Exec syntax and the decision to keep a wrapper."""
 
+import json
 from pathlib import Path
+import shutil
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 
-from unit_scripts import Closure, PHASES, rewrite
+from unit_scripts import Closure, PHASES, convert, rewrite
 
 
 SHELL = "/nix/store/bash/bin/bash"
 PLAIN = f"#!{SHELL}\nset -e\n\n"
 STRICT = f'#!{SHELL}\nset -o errexit\nset -o nounset\nset -o pipefail\n\nexport PATH="$PATH"\n\n'
+
+
+def run_commands(lines, env):
+    """Model the subset of systemd syntax emitted by quote() and lower()."""
+    log = b""
+    for line in lines:
+        words = []
+        while line:
+            if line.startswith('"'):
+                word, end = json.JSONDecoder().raw_decode(line)
+                line = line[end:].lstrip()
+            else:
+                word, _, line = line.partition(" ")
+            words.append(word.replace("%%", "%"))
+        flags, path = words[0].split("/", 1)
+        path = "/" + path
+        argv = words[1:] if "@" in flags else [path, *words[1:]]
+        if ":" not in flags:
+            argv = [arg.replace("$$", "$") for arg in argv]
+        result = subprocess.run(argv, executable=path, env=env, capture_output=True)
+        log += result.stdout
+        if result.returncode and "-" not in flags:
+            return log, result.returncode
+    return log, 0
 
 
 class UnitScripts(unittest.TestCase):
@@ -115,6 +142,119 @@ true; :; exec tool end;'''
         self.check("tool", key="ExecStart", settings="KillMode=process\n",
                    reason="KillMode depends on the shell PID")
         self.check("exec tool", [f"@{self.tool} tool"], key="ExecStart", settings="KillMode=process\n")
+
+    def test_headers_and_options(self):
+        self.check("tool", [f"@{self.tool} tool"],
+                   header=f"#!{SHELL}\n# generated\nset  -e; ")
+        self.check("tool", [f"@{self.tool} tool"],
+                   header=f'#!{SHELL}\nset -o errexit; set -o nounset; set -o pipefail; '
+                          'export PATH="${PATH}"; ')
+        for header in (PLAIN, STRICT):
+            self.check("x='*'; set -f; tool $x", [f'@{self.tool} tool "*"'], header=header)
+            self.check("x='*'; tool $x", reason="glob at line " + str(header.count("\n") + 1),
+                       header=header)
+        self.check("tool", header=STRICT.replace('$PATH', '${PATH:-/tmp}'),
+                   reason="unrecognized makeJobScript header")
+
+    def test_constants(self):
+        self.check('tool "$OPTIONS" $OPTIONS "$CACHE_DIRECTORY"',
+                   [f'@{self.tool} tool "a b" a b /custom'],
+                   settings='Environment=OPTIONS=old\nEnvironment="OPTIONS=a b" '
+                            'CACHE_DIRECTORY=/custom\nCacheDirectory=app\n')
+        self.check('tool "$RUNTIME_DIRECTORY" "$STATE_DIRECTORY" "$CACHE_DIRECTORY" '
+                   '"$LOGS_DIRECTORY" "$CONFIGURATION_DIRECTORY"',
+                   [f'@{self.tool} tool /run/app /var/lib/name/data /var/cache/cache '
+                    '/var/log/logs /etc/conf'],
+                   settings='RuntimeDirectory=app\nStateDirectory=name/data\nCacheDirectory=cache\n'
+                            'LogsDirectory=logs\nConfigurationDirectory=conf\n')
+        self.check('tool "$RUNTIME_DIRECTORY"', [f'@{self.tool} tool /run/a:/run/a/b:/run/z'],
+                   settings='RuntimeDirectory=z a/b\nRuntimeDirectory=a z\n')
+        for setting in ("EnvironmentFile=/run/env", "PassEnvironment=OPTIONS",
+                        "UnsetEnvironment=OPTIONS", "PAMName=login"):
+            self.check('tool "$OPTIONS"', settings=f'Environment=OPTIONS=abc\n{setting}\n',
+                       reason=setting.split("=")[0] + "= may change OPTIONS at line 4")
+        self.check('tool "$STATE_DIRECTORY"', settings="StateDirectory=%i\n",
+                   reason="dynamic StateDirectory= at line 4")
+        self.check('tool "$STATE_DIRECTORY"', settings="StateDirectory=a:b\n",
+                   reason="unsupported StateDirectory= at line 4")
+        self.check("OPTIONS=other; tool", settings="Environment=OPTIONS=abc\n",
+                   reason="assignment to environment or shell variable OPTIONS at line 4")
+
+    def test_keep_dynamic_code(self):
+        for script, reason in [
+            ('tool "$@"', "expansion or escape in double quotes"),
+            ("tool ${x:-foo}", "parameter expansion"),
+            ("tool $RANDOM", "parameter expansion"),
+            ("tool ${!name}", "parameter expansion"),
+            ("tool $((1+2))", "unsupported expansion ArithmExp"),
+            ("tool $(id)", "command substitution"),
+            ("tool $(dirname $x)", "command substitution"),
+            ("tool $(basename --help)", "command substitution"),
+            ("tool $(dirname file; tool)", "command substitution"),
+            ("if [ -e /run/file ]; then tool; fi", "runtime or unsupported test"),
+            ("if [[ -d /run ]]; then tool; fi", "runtime or unsupported test"),
+            ("tool || true >out", "redirection"),
+            ("exec tool || :", "unsupported exec"),
+            ("IFS=,; tool", "assignment to environment or shell variable IFS"),
+            ("a=(1); tool", "array assignment"),
+            ("x+=foo; tool", "complex assignment"),
+            ("x=$(false); tool", "command substitution"),
+        ]:
+            with self.subTest(script=script):
+                self.check(script, reason=reason + " at line 4")
+        self.check("tool || true; tool", reason="failure could continue a set -e script",
+                   settings="SuccessExitStatus=23\n")
+        self.check("tool || true; tool", reason="Type=oneshot required without exactly one start",
+                   key="ExecStart")
+        self.check("tool || true", [f"-+@{self.tool} tool"], flags="+")
+        self.check("tool || :", [f"-@{self.tool} tool"], flags="-")
+
+    def test_bash_equivalence(self):
+        # A shebang would replace argv[0] with the path to the script.
+        subprocess.run(["cc", "-x", "c", "-", "-o", self.tool], check=True, text=True,
+                       input=r"""
+            #include <stdio.h>
+            #include <stdlib.h>
+            #include <string.h>
+            int main(int argc, char **argv) {
+                for (int i = 0; i < argc; ++i)
+                    printf("%zu:%s", strlen(argv[i]), argv[i]);
+                printf("\n");
+                return atoi(argv[1]);
+            }
+        """)
+        for name in ("basename", "dirname"):
+            (self.bin / name).symlink_to(shutil.which(name))
+        closure = Closure([self.bin, *(p.resolve() for p in self.bin.iterdir())], self.bin)
+        env = {"PATH": str(self.bin), "OPTIONS": "left  right", "STATE_DIRECTORY": "/var/lib/s"}
+        settings = {"Environment": [f'PATH={self.bin} "OPTIONS=left  right"'], "StateDirectory": ["s"]}
+        for body in [
+            "tool 0 first; tool 7 middle; tool 0 last",
+            "tool 7 fail || true; tool 2 fail || :; exec tool 0 end",
+            "tool 7 fail || :",
+            'x=""; tool 0 $x "$x" $x"$x" ${x}end "$x$x"',
+            'a="  first\tsecond  "; b=$a; tool 0 pre${b}post "$b" $a$b',
+            'x=one y="$x two"; exec tool 0 --value="$y" $y',
+            r"""tool 0 'a "quote"' 'x\y' '$HOME' '%n' ';' "" """,
+            'tool 0 $OPTIONS "$OPTIONS" "$STATE_DIRECTORY/file"',
+            'a=""; if [ -n "$a" ]; then unknown; elif test "$a" = ""; '
+            'then a=ok; else false; fi; tool 0 "$a"',
+            'if ! [ "$OPTIONS" != "left  right" ]; then tool 0 ok; else false; fi',
+            'if test -z ""; then tool 4 fail; fi; tool 0 skipped',
+            'declare -a names=(); if [[ ${#names[@]} -gt 0 ]]; then unknown; fi; tool 0 empty',
+            'set -f; x="* ?"; tool 0 $x "$x"',
+            'tool 0 "$(dirname \'/a///b///\')" "$(basename \'a b/\')" '
+            '"$(dirname foo)" "$(basename /)" "$(basename \'\')"',
+            f"{self.tool} 0 before \\\n  after # comment\nexec tool 0 end",
+        ]:
+            for header in (PLAIN, STRICT):
+                with self.subTest(body=body, strict=header == STRICT):
+                    script = header + body + "\n"
+                    bash = subprocess.run([shutil.which("bash")], input=script.encode(), env=env,
+                                          capture_output=True)
+                    lines = convert(script, SHELL, closure, settings, "ExecStartPre", "")
+                    self.assertEqual(run_commands(lines, env), (bash.stdout, bash.returncode),
+                                     bash.stderr.decode())
 
 
 if __name__ == "__main__":
