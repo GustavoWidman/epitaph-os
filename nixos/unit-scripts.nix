@@ -15,6 +15,7 @@ let
       chmod -R u+w "$out"
       cp ${./snippets.py} snippets.py
       cp ${./job_script.py} job_script.py
+      cp ${./service_program.py} service_program.py
       cp ${./unit_scripts.py} unit_scripts.py
       python3 unit_scripts.py "$out" ${pkgs.runtimeShell} \
         ${closure}/store-paths ${pkgs.coreutils}/bin/true "$report"
