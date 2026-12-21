@@ -437,6 +437,8 @@ case "$1" in
   big) printf '%100000s' z ;;
   copy) {shutil.which("cat")} ;;
   env) echo "$x" ;;
+  cat) shift; {shutil.which("cat")} "$@" ;;
+  ignored) {sys.executable} -c 'import signal; print(signal.getsignal(2), signal.getsignal(3))' ;;
   fds) for fd in 0 1 2 3 4 5 6 9 10 11 12 13 200; do {{ : >&$fd; }} 2>/dev/null && echo "fd $fd"; done ;;
   *) printf '<%s>\\n' "$@" ;;
 esac
@@ -954,6 +956,37 @@ esac
         for language in ("C", "C.UTF-8"):
             self.differential(cases, language, generated=len(cases))
 
+    def test_arrays(self):
+        cases = [
+            'a=(x "y z"); a+=("" w); echo "${#a[@]}"; tool "${a[@]}"; echo "${a[*]}|$a|${a[1]}|${a[9]}"; for i in "${a[@]}"; do echo "$i"; done',
+            'f() { a+=("$1"); }; for i in 1 2; do f "$i"; done; tool "${a[@]}"; ( a+=(sub); echo "${#a[@]}" ); echo "${#a[@]}"',
+            "printf 'a\\0b\\n\\nc' >out; readarray -t a <out; tool \"${a[@]}\"; readarray a <out; tool \"${a[@]}\"; readarray -d '' a <out; tool \"${a[@]}\"",
+            "readarray -t a <dir; echo \"$?${#a[@]}\"; a=(x); readarray -t a </dev/null; echo \"$?${#a[@]}\"; readarray a <missing || echo \"$?${#a[@]}\"",
+            'IFS=, read -ra a <<<"a,b c,,d,"; tool "${a[@]}"; echo "${#a[@]}"; read -ra a <<<"  a\\ b  c "; tool "${a[@]}"',
+            'read -r -a a </dev/null || echo "$?${#a[@]}"; read -ra a <<<"a\\ b"; tool "${a[@]}"; a=(1); read -ra a <dir || echo "${#a[@]}"',
+            '#strict\necho "${a[@]}"; for i in "${a[@]}"; do echo no; done; a=(); echo "${#a[@]}"; echo "${a[*]}"; echo "${a[1]}"; echo no',
+            '#strict\nif false; then a+=(1); fi; echo "${#a[@]}"; echo no', '#strict\ndeclare -a a; a+=(1); echo "${a[0]}$a"; a=(); echo "$a"; echo no',
+            'a=($(echo 1; false)); echo "$?"; a+=(x $(exit 3)); echo "$?"; declare -a a=($(false)); echo "$?"; a=(z); echo "$?${#a[@]}"',
+            'set -x; a=(x); a+=("$(echo b)" "c d"); tool "${a[@]}"; readarray -t a <<<"$a"', 'a=(1); a+=(2); echo $(( ${#a[@]} * 2 )); (( ${#a[@]} == 2 )) && echo two',
+            'IFS=:; a=(1 "" 2); echo "${a[*]}"; IFS=; echo "${a[*]}"; b=("${a[@]}" "${a[*]}"); b+=("${b[@]}"); tool "${b[@]}"',
+            'false; declare b; echo "$?"; declare b=$(false) c=2; echo "$?$b$c"; f() { declare b=in; echo "$b"; }; f; echo "$b"',
+        ]
+        self.differential(cases, generated=len(cases))
+
+    def test_process_substitution(self):
+        cases = [
+            'tool cat <(echo a) <(echo b); tool <(true) --x=<(true); tool fds', 'tool copy < <(echo a; exit 3); echo "$?"; false; tool "$?" <(exit 4)',
+            'while read -r i; do echo "$i"; tool fds; n=$((n + 1)); done < <(printf "a\\nb\\n"); echo "$n"; tool fds',
+            'f() { tool copy <"$1"; tool fds; }; f <(echo a); { read -r i; echo "$i"; } < <(echo b); read -r i < <(echo c); echo "$i"',
+            '#strict\ntool copy < <(false; echo no); if tool copy < <(false; echo ignored); then echo yes; fi; tool copy < <(set +e; false; echo on)',
+            'x=out; tool copy < <(x=in; echo "$x"); echo "$x"; tool cat <(tool cat <(echo deep)); echo "$(tool cat <(echo capture))"',
+            '(tool cat <(echo sub)); tool cat <(echo a) | tool copy; echo a | tool cat - <(tool copy); ! tool cat <(echo b); tool cat <(echo c) && echo and',
+            'tool cat <(tool ignored) <(tool ignored | tool copy); tool ignored', 'exec 3< <(echo a); tool copy <&3; tool fds; exec tool cat <(echo b)',
+            'tool cat <(tool fds) <(tool fds); exec {A}<a; tool cat <(tool fds)', 'x="a b"; tool --"$x"=<(true) "$x"<(true)', 'tool cat < <(echo "$(set -x; tool a)"; set -x; tool b)',
+            'for i in 1 2; do tool cat <(echo "$i") || break; done; until tool cat <(echo until); do :; done; tool >out < <(echo x); tool copy <out',
+        ]
+        self.differential(cases, generated=len(cases))
+
     def test_strings(self):
         cases = [
             'x=abcdef; n=2; tool "${x:n}" "${x:$n:2}" "${x: -3}" "${x: -3:2}" "${x:1:-2}" "${x:9}" "${x:6}" "${x:0:99}" ${x:n+1}',
@@ -999,7 +1032,11 @@ esac
             'unset y; tool ${y:-"p q" r}',
             '[[ a =~ (a) ]]', '[[ a =~ "$x" ]]', '[[ a =~ "a" ]]', r'[[ a =~ \. ]]', '[[ a =~ [z-a] ]]', '[[ a =~ a{2} ]]',
             '[[ -t 0 ]]', '[[ -v x ]]', '[[ a || -o errexit ]]', '[[ a =~ é ]]', '[[ a =~ [[:alpha:]] ]]',
-            'x=a:~/b', 'echo x=~', 'echo ~$x', 'echo ~"/a"', 'echo ${x:-~}', '[[ $x == ~ ]]', 'echo ${x^^a}',
+            'a=(1); a[1]=2', 'a+=(x); echo ${a[@]}', 'a+=(x); echo "x${a[@]}"', 'a+=(x); echo "${a[-1]}"', 'a+=(x); echo "${a[@]:1}"',
+            'a+=(x); a=y', 'a+=(x); unset a', 'readarray a b', 'readarray', 'readarray -n 1 a', 'read -a a b', 'read -ar a',
+            'f() { local -a a; a+=(x); }; f', 'f() { declare -a a=(1 2); }; f', 'HOME+=(a)', 'a=(x); echo "$((a))"', 'a+=(x); [[ a -eq 1 ]]',
+            'tool >(tool copy)', 'x=<(true)', 'for i in <(true); do :; done', '[[ -e <(true) ]]', 'a=(<(true)); a+=(b)',
+            'set -x; tool <(true)', 'tool $x<(true)', 'x=a:~/b', 'echo x=~', 'echo ~$x', 'echo ~"/a"', 'echo ${x:-~}', '[[ $x == ~ ]]', 'echo ${x^^a}',
             'echo "${x:n++}"', 'tool copy <<END\n${x:1}\nEND', 'echo "${x:(n=2)}"',
         ]:
             with self.subTest(body=body), self.assertRaises(Keep):

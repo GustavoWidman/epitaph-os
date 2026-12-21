@@ -27,6 +27,17 @@ pub enum Step {
     Status(i32),
     Set(String, Word, bool),
     Array(String),
+    /// Assign the elements of an array, by name and list slot. Everything
+    /// else that names an array gives it in the same way.
+    Elements(String, String, Vec<Word>),
+    Element(String, String, String, usize),
+    Count(String, String, String),
+    ReadArray(String, String, bool, bool),
+    ReadFields(String, String, bool, bool, Option<Word>),
+    /// Start a process and take the path of a pipe from its output.
+    Process(String, Vec<Step>),
+    /// A command which closes the pipes of its processes at the end.
+    Processes(Vec<Step>),
     Capture(String, Vec<Step>),
     Group(Vec<Step>),
     Assign(Vec<Step>),
@@ -294,6 +305,13 @@ fn word(value: &Value) -> Option<Word> {
     (!result.is_empty()).then_some(Word::Parts(result))
 }
 
+fn optional(value: &Value) -> Option<Option<Word>> {
+    match value {
+        Value::Null => Some(None),
+        value => word(value).map(Some),
+    }
+}
+
 fn list_slot(value: &Value) -> Option<String> {
     let name = string(value)?;
     let digits = name.strip_prefix('%')?;
@@ -489,6 +507,32 @@ fn decode_steps(value: &Value, depth: usize, root: &str) -> Option<Vec<Step>> {
                 },
             ),
             ("array", [name]) => Step::Array(variable(name)?),
+            ("array", [name, list, Value::Array(args)]) => {
+                Step::Elements(variable(name)?, list_slot(list)?, argv(args)?)
+            }
+            ("element", [dest, name, list, Value::Unsigned(index)]) => Step::Element(
+                slot(dest)?,
+                variable(name)?,
+                list_slot(list)?,
+                usize::try_from(*index).ok()?,
+            ),
+            ("count", [dest, name, list]) => {
+                Step::Count(slot(dest)?, variable(name)?, list_slot(list)?)
+            }
+            ("read-array", [name, list, Value::Bool(nul), Value::Bool(strip)]) => {
+                Step::ReadArray(variable(name)?, list_slot(list)?, *nul, *strip)
+            }
+            ("read-fields", [name, list, Value::Bool(raw), Value::Bool(nul), ifs]) => {
+                Step::ReadFields(
+                    variable(name)?,
+                    list_slot(list)?,
+                    *raw,
+                    *nul,
+                    optional(ifs)?,
+                )
+            }
+            ("process", [dest, body]) => Step::Process(slot(dest)?, nested(body)?),
+            ("processes", [body]) => Step::Processes(nested(body)?),
             ("capture", [name, body]) if string(name)?.starts_with('@') => {
                 Step::Capture(variable(name)?, nested(body)?)
             }
@@ -536,19 +580,11 @@ fn decode_steps(value: &Value, depth: usize, root: &str) -> Option<Vec<Step>> {
             ("read", [Value::Bool(raw), Value::Bool(nul), ifs, Value::Array(names)]) => Step::Read(
                 *raw,
                 *nul,
-                if *ifs == Value::Null {
-                    None
-                } else {
-                    Some(word(ifs)?)
-                },
+                optional(ifs)?,
                 names.iter().map(variable).collect::<Option<_>>()?,
             ),
             ("local" | "export", [name, value]) => {
-                let value = if *value == Value::Null {
-                    None
-                } else {
-                    Some(word(value)?)
-                };
+                let value = optional(value)?;
                 if op == "local" {
                     Step::Local(variable(name)?, value)
                 } else {
@@ -808,6 +844,10 @@ impl Program {
                     | Step::Sub(_)
                     | Step::Pipeline(..)
                     | Step::Read(..)
+                    | Step::ReadArray(..)
+                    | Step::ReadFields(..)
+                    | Step::Process(..)
+                    | Step::Processes(_)
                     | Step::While(..)
                     | Step::Function(_) => Some(true),
                     Step::Redirect(_, _, body) | Step::Environment(_, body) => {
@@ -973,6 +1013,12 @@ mod tests {
     #[test]
     fn validates_expansion_steps() {
         assert!(decode(r#"[["test-argv",[[["%1"]],"=","x"]]]"#).is_some());
+        assert!(decode(
+            r#"[["array","a","%1",[[["%1"]],"x"]],["element","@2","a","%1",0],["count","@3","a","%1"],
+                ["read-array","a","%1",true,false],["read-fields","a","%1",true,false,","],
+                ["processes",[["process","@4",[["status",0]]]]]]"#
+        )
+        .is_some());
         for bad in [
             r#"[["set","x",[["%1"]],"ok"]]"#,
             r#"[["run","echo",[["prefix",["%1"]]],[]]]"#,
@@ -982,6 +1028,12 @@ mod tests {
             r#"[["fields","@1",[["split","a"]],"/other/bash",0]]"#,
             r#"[["fields","@1",[["other","a"]],"/nix/store/bash",0]]"#,
             r#"[["match","x","?","/other/bash"]]"#,
+            r#"[["array","a","@1",[]]]"#,
+            r#"[["element","@1","a","%1",-1]]"#,
+            r#"[["count","a","a","%1"]]"#,
+            r#"[["read-array","a","%1",false]]"#,
+            r#"[["read-fields","%1","%1",true,false,null]]"#,
+            r#"[["process","fd",[]]]"#,
             r#"[["order","=","a","b","/nix/store/bash"]]"#,
             r#"[["order","<","a","b","/other/bash"]]"#,
             r#"[["regex","a","(b)","/nix/store/bash"]]"#,

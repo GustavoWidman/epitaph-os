@@ -105,6 +105,8 @@ FIELDS = {
     "TestClause": "Left Right X",
     "BinaryTest": "OpPos Op X Y",
     "UnaryTest": "OpPos Op X",
+    "ParenTest": "Lparen Rparen X",
+    "ProcSubst": "OpPos Rparen Op Stmts Last",
 }
 
 # Only interface-typed children carry a Type tag. For concrete fields
@@ -114,6 +116,7 @@ CHILD_TYPES = {
     "FuncDecl": {"Name": "Lit", "Body": "Stmt"},
     "Block": {"Stmts": "Stmt"},
     "Subshell": {"Stmts": "Stmt"},
+    "ProcSubst": {"Stmts": "Stmt"},
     "ForClause": {"Do": "Stmt"},
     "WordIter": {"Name": "Lit", "Items": "Word"},
     "ArrayExpr": {"Elems": "ArrayElem"},

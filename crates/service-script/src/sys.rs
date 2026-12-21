@@ -49,6 +49,12 @@ pub fn wait_child(pid: Pid) -> io::Result<Exit> {
     Ok(exit_of(status))
 }
 
+/// Reap a child if it has already ended.
+pub fn reap(pid: Pid) -> io::Result<()> {
+    // SAFETY: a null status pointer asks for no status.
+    check(unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) }).map(drop)
+}
+
 pub fn exit_of(status: i32) -> Exit {
     match libc::WIFSIGNALED(status) {
         true => Exit::Signal {
@@ -117,6 +123,29 @@ pub fn set_cloexec(fd: RawFd, on: bool) -> io::Result<()> {
 pub fn dup_above(fd: RawFd, min: RawFd) -> io::Result<OwnedFd> {
     // SAFETY: `F_DUPFD_CLOEXEC` takes only a minimum descriptor number.
     owned(unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, min) })
+}
+
+/// Moves `fd` to the highest free number below 64, out of the way of the
+/// numbers a script uses, and lets programs inherit it.
+pub fn dup_highest(fd: OwnedFd) -> io::Result<OwnedFd> {
+    // SAFETY: `F_GETFD` takes no argument.
+    let free = |n: &RawFd| check(unsafe { libc::fcntl(*n, libc::F_GETFD) }).is_err();
+    let Some(high) = (4..table_size()?.min(64)).rev().find(free) else {
+        set_cloexec(fd.as_raw_fd(), false)?;
+        return Ok(fd);
+    };
+    // SAFETY: nothing owns the number, which is free.
+    owned(unsafe { libc::dup2(fd.as_raw_fd(), high) })
+}
+
+fn table_size() -> io::Result<RawFd> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: the kernel writes the limit into the structure.
+    check(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) })?;
+    Ok(RawFd::try_from(limit.rlim_cur).unwrap_or(RawFd::MAX))
 }
 
 /// Replaces this process image with `program`. Returns only on error.

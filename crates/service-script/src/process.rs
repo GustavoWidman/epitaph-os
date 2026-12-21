@@ -8,6 +8,55 @@ use std::sync::atomic::Ordering;
 use unit::config::program::Step;
 use unit::value::Exit;
 
+/// A child which writes into a pipe, and the path from which the command
+/// of the substitution reads. Nothing waits for it.
+pub(super) struct Substitution {
+    reader: OwnedFd,
+    pid: unit::manager::Pid,
+}
+
+impl Substitution {
+    pub(super) fn start(run: impl FnOnce() -> Result<i32, Failure>) -> Result<Self, Failure> {
+        let (reader, writer) = sys::pipe().step(EXEC, || "substitution pipe".into())?;
+        let reader = sys::dup_highest(reader).step(EXEC, || "substitution pipe".into())?;
+        // SAFETY: just like for a subshell, the child ends without
+        // unwinding the caller.
+        let pid = sys::check(unsafe { libc::fork() }).step(EXEC, || "fork shell".into())?;
+        if pid == 0 {
+            drop(reader);
+            let result = super::ignore_interrupts().and_then(|()| {
+                super::redirect::duplicate(writer.as_raw_fd(), 1)
+                    .step(EXEC, || "substitution stdout".into())?;
+                drop(writer);
+                run()
+            });
+            finish(result);
+        }
+        Ok(Self { reader, pid })
+    }
+
+    pub(super) fn path(&self) -> std::ffi::OsString {
+        format!("/dev/fd/{}", self.reader.as_raw_fd()).into()
+    }
+}
+
+impl Drop for Substitution {
+    fn drop(&mut self) {
+        // It may still run. Then whoever adopts it will reap it.
+        let _ = sys::reap(self.pid);
+    }
+}
+
+fn finish(result: Result<i32, Failure>) -> ! {
+    match result {
+        Ok(code) => sys::exit(code),
+        Err(error) => {
+            let _ = writeln!(io::stderr(), "{}", error.problem);
+            sys::exit(error.status)
+        }
+    }
+}
+
 pub(super) fn child(
     capture: bool,
     run: impl FnOnce() -> Result<i32, Failure>,
@@ -31,13 +80,7 @@ pub(super) fn child(
             }
             run()
         })();
-        match result {
-            Ok(code) => sys::exit(code),
-            Err(error) => {
-                let _ = writeln!(io::stderr(), "{}", error.problem);
-                sys::exit(error.status)
-            }
-        }
+        finish(result);
     }
     // Drain before waiting. A substitution may fill many pipe buffers.
     let output = pipe.map(|(reader, writer)| {
@@ -100,13 +143,7 @@ pub(super) fn pipeline(
                     }
                     run(member)
                 })();
-                match result {
-                    Ok(code) => sys::exit(code),
-                    Err(error) => {
-                        let _ = writeln!(io::stderr(), "{}", error.problem);
-                        sys::exit(error.status)
-                    }
-                }
+                finish(result);
             }
             pids.push(pid);
             input = pipe.map(|(reader, _)| reader);
