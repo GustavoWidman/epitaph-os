@@ -435,7 +435,7 @@ esac
                 # Compare Bash's own diagnostics by cause, ignoring shell
                 # name, line number and the platform's errno formatting.
                 def diagnostic(line):
-                    for marker in (b"integer expected", b"missing/file:"):
+                    for marker in (b"integer expected", b"missing/file:", b"division by 0"):
                         if marker in line:
                             return marker + b"\n"
                     return line
@@ -666,6 +666,10 @@ esac
             'x=$(echo 5); ((x += 3)); echo "$x" "$((x++))" "$x"',
             'x=2; ((x *= 4)); [[ x -eq 8 ]]; echo "$x"',
             'x=3; ((0 && (x=1))) || echo "$x"; ((1 || (x=2))); echo "$x"',
+            'if ((1 / 0)); then false; else echo recovered; fi; echo alive',
+            'if [[ 1/0 -lt 4 ]]; then false; else echo recovered; fi; echo alive',
+            '((1 / 0)); echo unreachable',
+            'echo "$((1 / 0))"; echo unreachable',
             'n=0; while ((n < 3)); do echo "$n"; ((++n)); done',
             'x=test; case "$x" in no|test*) echo hit;; *) false;; esac',
             'x=hello; if [[ $x == h*o ]]; then echo yes; fi; [[ $x != z* ]]',

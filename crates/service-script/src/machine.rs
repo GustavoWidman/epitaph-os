@@ -140,6 +140,16 @@ where
         result.step(1, || "arithmetic expression".into())
     }
 
+    // An error in ((...)) or [[...]] fails the command. The enclosing
+    // list decides whether errexit applies. Expansion errors still abort.
+    fn test_number(&mut self, expr: &OsStr) -> Option<i64> {
+        self.number(expr)
+            .inspect_err(|error| {
+                let _ = writeln!(io::stderr(), "{}", error.problem);
+            })
+            .ok()
+    }
+
     fn command(
         &mut self,
         mode: Mode,
@@ -313,12 +323,13 @@ where
                 &self.expand(pattern),
             )?),
             Step::Arithmetic(dest, expr) => {
-                let n = self.number(&self.expand(expr))?;
+                let text = self.expand(expr);
                 if let Some(slot) = dest {
+                    let n = self.number(&text)?;
                     self.set(slot, n.to_string().into());
                     self.status
                 } else {
-                    i32::from(n == 0)
+                    i32::from(self.test_number(&text).unwrap_or(0) == 0)
                 }
             }
             Step::Print(fmt, words, shell) => {
@@ -509,8 +520,14 @@ where
             Step::Compare(op, a, b, double) => {
                 let (mut a, mut b) = (self.expand(a), self.expand(b));
                 if *double && !matches!(op, Comparison::Same | Comparison::Different) {
-                    a = self.number(&a)?.to_string().into();
-                    b = self.number(&b)?.to_string().into();
+                    let Some(left) = self.test_number(&a) else {
+                        return Ok(1);
+                    };
+                    let Some(right) = self.test_number(&b) else {
+                        return Ok(1);
+                    };
+                    a = left.to_string().into();
+                    b = right.to_string().into();
                 }
                 compare(*op, &a, &b, *double)
             }
