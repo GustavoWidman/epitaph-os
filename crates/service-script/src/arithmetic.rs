@@ -104,6 +104,18 @@ impl Parser<'_> {
         }
         let n = self.expr(1, depth, true)?;
         if !self.rest.trim().is_empty() {
+            // Bash reads a following identifier before diagnosing a
+            // missing operator. Under nounset that read can abort a
+            // negated test instead of allowing the negation to succeed.
+            let name = self
+                .rest
+                .trim_start()
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .next()
+                .unwrap_or_default();
+            if unit::words::is_variable(name) && !self.changes.iter().any(|(key, _)| key == name) {
+                (self.lookup)(name);
+            }
             return Err("unexpected token");
         }
         Ok(n)

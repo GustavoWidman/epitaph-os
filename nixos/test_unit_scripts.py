@@ -931,6 +931,8 @@ esac
 
     def test_generated_regressions(self):
         cases = [
+            "#strict\np=$(printf %s '')\n[[ ! $? -le 'p q' ]]",
+            "#strict\np=; q=; [[ ! $? -le 'p q' ]]",
             'unset x; echo "${x?}"',
             'unset x; echo "${x:?}"',
             'unset x; echo "${x:?$*}"',
