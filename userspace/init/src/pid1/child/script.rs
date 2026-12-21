@@ -1,8 +1,9 @@
 //! Run a folded wrapper with the service's credentials and locks in force.
 
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read};
 use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use unit::config::program::{Mode, Program, Test};
 use unit::value::Exit;
@@ -68,13 +69,37 @@ fn test(op: Test, path: &str) -> bool {
     unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), mode, libc::AT_EACCESS) == 0 }
 }
 
+// Bash defers an interrupt while a foreground command has the terminal.
+// A command may handle it and finish normally. A signal sent to the
+// command alone is just status 130, like any other signalled exit.
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn interrupt(_: libc::c_int) {
+    INTERRUPTED.store(true, Ordering::Relaxed);
+}
+
+fn on_interrupt(handler: libc::sighandler_t) -> Result<(), Failure> {
+    // SAFETY: the only handler installed is a signal-safe C function
+    // with static lifetime. SIG_DFL restores the inherited default.
+    if unsafe { libc::signal(libc::SIGINT, handler) } == libc::SIG_ERR {
+        return Err(Failure {
+            status: EXEC,
+            problem: format!("set SIGINT disposition: {}", io::Error::last_os_error()),
+        });
+    }
+    Ok(())
+}
+
 fn launch(path: &str, argv: &[String], env: &Environment) -> Result<Exit, Failure> {
     // A program can itself exit 203. Distinguish that from an exec error
     // even for commands whose ordinary failures are ignored.
     let (reader, writer) = sys::pipe().step(EXEC, || format!("make exec pipe for {path}"))?;
+    INTERRUPTED.store(false, Ordering::Relaxed);
+    on_interrupt(interrupt as *const () as libc::sighandler_t)?;
     // SAFETY: the service process is single-threaded and exits without unwinding.
     let pid = sys::check(unsafe { libc::fork() }).step(EXEC, || format!("fork for {path}"))?;
     if pid == 0 {
+        // Exec resets caught signals to their default action.
         let failure = execute(path, argv, env);
         let _ = sys::write_all(writer.as_raw_fd(), b"!");
         eprintln!("{}", failure.problem);
@@ -87,6 +112,17 @@ fn launch(path: &str, argv: &[String], env: &Environment) -> Result<Exit, Failur
     let failed = sys::retry(|| reader.read(&mut [0u8]));
     drop(reader);
     let exit = sys::wait_child(pid).step(EXEC, || format!("wait for {path}"))?;
+    on_interrupt(libc::SIG_DFL)?;
+    if matches!(
+        exit,
+        Exit::Signal {
+            signal: libc::SIGINT,
+            ..
+        }
+    ) && INTERRUPTED.load(Ordering::Relaxed)
+    {
+        sys::kill(std::process::id() as _, libc::SIGINT).step(EXEC, || "re-raise SIGINT".into())?;
+    }
     if failed.step(EXEC, || format!("read exec status for {path}"))? != 0 {
         return Err(Failure {
             status: EXEC,
