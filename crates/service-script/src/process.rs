@@ -8,7 +8,7 @@ use unit::config::program::Step;
 use unit::value::Exit;
 
 /// A child which writes into a pipe, and the path from which the command
-/// of the substitution reads. Nothing waits for it.
+/// of the substitution reads. Nothing waits for its end.
 pub(super) struct Substitution {
     reader: OwnedFd,
     pid: unit::manager::Pid,
@@ -37,12 +37,10 @@ impl Substitution {
     pub(super) fn path(&self) -> std::ffi::OsString {
         format!("/dev/fd/{}", self.reader.as_raw_fd()).into()
     }
-}
 
-impl Drop for Substitution {
-    fn drop(&mut self) {
-        // It may still run. Then whoever adopts it will reap it.
-        let _ = sys::reap(self.pid);
+    /// Close the pipe. The child may go on for as long as it likes.
+    pub(super) fn close(self) -> unit::manager::Pid {
+        self.pid
     }
 }
 

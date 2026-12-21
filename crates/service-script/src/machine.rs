@@ -5,7 +5,7 @@ mod ending;
 mod parameter;
 
 use super::expand::{self, glob, locale};
-use super::{Expanded, Failure, Step as _, Variables, EXEC};
+use super::{sys, Expanded, Failure, Step as _, Variables, EXEC};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 
@@ -29,6 +29,8 @@ type Frame = BTreeMap<String, (Option<OsString>, bool)>;
 struct Shell<F, L> {
     fields: BTreeMap<String, Vec<OsString>>,
     processes: Vec<Substitution>,
+    /// Children of finished commands which have not been reaped yet.
+    finished: Vec<unit::manager::Pid>,
     name: OsString,
     pid: u32,
     frames: Vec<Frame>,
@@ -68,6 +70,7 @@ pub(super) fn run(
         env,
         fields: BTreeMap::new(),
         processes: Vec::new(),
+        finished: Vec::new(),
         name: name.into(),
         pid: std::process::id(),
         jump: None,
@@ -753,7 +756,9 @@ where
             Step::Processes(body) => {
                 let before = self.processes.len();
                 let result = self.sequence(body);
-                self.processes.truncate(before);
+                let closed = self.processes.drain(before..).map(Substitution::close);
+                self.finished.extend(closed);
+                self.finished.retain(|pid| !sys::reap(*pid));
                 result?
             }
             Step::File(op, path) => i32::from(!(self.test)(*op, &self.expand(path)?)),
@@ -846,6 +851,7 @@ where
         self.substituted |= kind == Kind::Substitution;
         self.trap = None;
         self.held = false;
+        self.finished.clear();
         let result = self.child_body(body);
         self.finish(result)
     }
