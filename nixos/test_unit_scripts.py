@@ -441,7 +441,7 @@ case "$1" in
   *) printf '<%s>\\n' "$@" ;;
 esac
 """)
-        env = {"PATH": str(self.bin), "LC_ALL": language, "x": "inherited"}
+        env = {"PATH": str(self.bin), "LC_ALL": language, "x": "inherited", "HOME": "/home/a user"}
         settings = {"Environment": [f"PATH={self.bin} LC_ALL={language} x=inherited"]}
         if generated:
             for name in ("dirname", "basename"):
@@ -815,7 +815,7 @@ esac
         for body in [
             'f() { f; }; f',
             'f() { true; }; f() { true; }',
-            '((a[1]++))', 'printf "%f" 2', 'echo ~',
+            '((a[1]++))', 'printf "%f" 2', 'echo ~root',
             'cd ""', 'cd .', 'cd dir/..', 'cd ./dir',
             *[f'for i in {pattern}; do echo "$i"; done'
               for pattern in ("[[:upper:]]", "[[.a.]]", "[[=a=]]")],
@@ -918,8 +918,8 @@ esac
 
     def test_arithmetic_errors(self):
         cases = [f"{setup}\n{line}" for setup in ("x=abc", "#strict\nx=abc") for line in (
-            'echo $((1/0)); echo same\necho "next $?"', 'y=$((08)) || echo caught\necho "next $?$y"',
-            'f() { local x=in; echo $((x + 08)); echo "$x"; }; f || echo no; x=new\necho "$x$?"',
+            'echo $((1/0)); echo same\necho "next $?"', 'y=${x:1:-5} || echo caught\necho "next $?$y"',
+            'f() { local x=in; echo ${x:1/0}; echo "$x"; }; f || echo no; x=new\necho "$x$?"',
             '(echo $((1/0)); echo same\necho in)\necho "next $?"', 'z=$(echo $((08))\necho in); echo "$z$?"\necho "$z"',
             'for i in a b; do\necho "$i"\nx=$((x=08))\necho in\ndone >out\necho "next $?$i$x"; tool copy <out',
             'set +e; false\n{ echo $((1/0)); echo same; }; echo same\nfalse\necho next',
@@ -928,6 +928,23 @@ esac
             'while true; do echo $((1/0)); break; done || :; if x=$((1/0)); then :; fi\necho next; exec tool "$((1/0))"',
         )]
         self.differential(cases, generated=len(cases))
+
+    def test_strings(self):
+        cases = [
+            'x=abcdef; n=2; tool "${x:n}" "${x:$n:2}" "${x: -3}" "${x: -3:2}" "${x:1:-2}" "${x:9}" "${x:6}" "${x:0:99}" ${x:n+1}',
+            'x=abc; echo "${x:1:-3}"; echo no', 'x=abc; echo "${x:1/0}"; echo no', 'x=abc; echo "${x:9:1/0}${unset:1/0}"',
+            'x=éàb; tool "${x:1}" "${x:0:1}" "${x: -1}" "${x^}" "${x^^}" "${#x}"',
+            "x='a b c'; tool ${x:1} \"${x:1:3}\" pre${x: -1}post; tool copy <<<${x:2}",
+            'x="hello World"; tool "${x^}" "${x^^}" "${x,}" "${x,,}" ${x^^}; x=; tool "${x^}" "${x,,}" "${x:0:1}"',
+            '#strict\nunset x; echo "${x^^}"; echo no', '#strict\nunset x; echo "${x:0:1}"; echo no',
+            'tool ~ ~/a ~/"b c" a~b x~ "~" \'~/a\' "$HOME"; x=~/dir; export y=~; tool "$x" "$y"; tool copy <<<~/a',
+            'for i in ~ ~/b; do tool "$i"; done; [[ ~ == "$HOME" ]] && echo yes; case ~/a in "$HOME/a") echo yes;; esac',
+            'f() { local x=~; tool "$1" "$x"; }; f ~/z; x=~ tool env; echo a >~/missing/file || echo no',
+            'x=7; tool "$(( $(echo 6) / 2 + $x ))" "$(( ${x:0:1} * 2 ))" "a$(( ${#x} + $(( x + 1 )) ))b"',
+            'echo from >"dir/a file"; d=$(echo dir); x=$(<"$d"/"a file"); y=$(<"$d/a file"); tool "$x" "$y"; x=$(<"$d"/missing) || echo no',
+        ]
+        self.differential(cases, generated=len(cases))
+        self.differential(cases, "C.UTF-8", generated=len(cases))
 
     def test_unsafe_control_flow(self):
         for body in [
@@ -955,6 +972,8 @@ esac
             'for i in a; do x=$(break); done',
             'f() { true; }; unset f; f', 'echo $((UID))', '((PATH=5))',
             'unset y; tool ${y:-"p q" r}',
+            'x=a:~/b', 'echo x=~', 'echo ~$x', 'echo ~"/a"', 'echo ${x:-~}', '[[ $x == ~ ]]', 'echo ${x^^a}',
+            'echo "${x:n++}"', 'tool copy <<END\n${x:1}\nEND', 'echo "${x:(n=2)}"',
         ]:
             with self.subTest(body=body), self.assertRaises(Keep):
                 convert(PLAIN + body + "\n", SHELL, Closure([self.bin]),
@@ -1121,7 +1140,8 @@ esac
 
     def test_generated_operators(self):
         self.assertEqual(set(service_words.PARAMETER_OPS),
-                         set(script_cases.DEFAULTS + script_cases.TRIMS + script_cases.REPLACE + ("length",)))
+                         set(script_cases.DEFAULTS + script_cases.TRIMS + script_cases.REPLACE
+                             + script_cases.CASES + script_cases.SLICES + ("length",)))
         self.assertEqual(set(service_tests.ARITHMETIC_WRITES), set(script_cases.ASSIGN + ["++", "--"]))
         for table in (service_options.SET_NAMES, service_options.SHOPT_NAMES, service_options.SET_FLAGS):
             for name in table:

@@ -543,6 +543,12 @@ fn decode_steps(value: &Value, depth: usize, root: &str) -> Option<Vec<Step>> {
                         | "%%"
                         | "/"
                         | "//"
+                        | "^"
+                        | "^^"
+                        | ","
+                        | ",,"
+                        | ":"
+                        | "::"
                 ) {
                     return None;
                 }
@@ -873,7 +879,7 @@ mod tests {
             r#"[["trace","words","+ ",["a"],"/other/bash"]]"#,
             r#"[["special","@2","PS1",[]]]"#,
             r#"[["printf","%f",["abc"],"/nix/store/bash"]]"#,
-            r#"[["param","@1","x","^^","a","",[],"/nix/store/bash"]]"#,
+            r#"[["param","@1","x","@Q","","",[],"/nix/store/bash"]]"#,
         ] {
             assert!(decode(bad).is_none(), "{bad}");
         }

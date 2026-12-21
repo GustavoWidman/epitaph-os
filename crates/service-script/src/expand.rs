@@ -296,7 +296,11 @@ pub(super) fn modify(
     let pat = pattern.as_bytes();
     // Bash handles a trailing escape differently during replacement
     // than in pattern tests. Ask it for just this expansion.
-    if sensitive(env, bytes, pat) || op.starts_with('/') && pat.ends_with(b"\\") {
+    let cased = op.starts_with(['^', ',']);
+    if sensitive(env, bytes, pat)
+        || cased && !c_like(env, "LC_CTYPE")
+        || op.starts_with('/') && pat.ends_with(b"\\")
+    {
         let script = match op {
             "length" => r#"printf %s "${#1}""#,
             "#" => r#"printf %s "${1#$2}""#,
@@ -304,6 +308,10 @@ pub(super) fn modify(
             "%" => r#"printf %s "${1%$2}""#,
             "%%" => r#"printf %s "${1%%$2}""#,
             "/" => r#"printf %s "${1/$2/$3}""#,
+            "^" => r#"printf %s "${1^}""#,
+            "^^" => r#"printf %s "${1^^}""#,
+            "," => r#"printf %s "${1,}""#,
+            ",," => r#"printf %s "${1,,}""#,
             _ => r#"printf %s "${1//$2/$3}""#,
         };
         return Ok(OsString::from_vec(
@@ -312,6 +320,18 @@ pub(super) fn modify(
     }
     if op == "length" {
         return Ok(bytes.len().to_string().into());
+    }
+    if cased {
+        let mut bytes = bytes.to_vec();
+        let end = if op.len() == 1 { 1 } else { bytes.len() };
+        for b in bytes.iter_mut().take(end) {
+            *b = if op.starts_with('^') {
+                b.to_ascii_uppercase()
+            } else {
+                b.to_ascii_lowercase()
+            };
+        }
+        return Ok(OsString::from_vec(bytes));
     }
     // An unquoted anchor is significant after expansion, and only for
     // the single replacement operator. Quoted anchors are escaped.
@@ -376,4 +396,22 @@ pub(super) fn modify(
     }
     out.extend_from_slice(&bytes[at..]);
     Ok(OsString::from_vec(out))
+}
+
+/// The characters of a value from `start` up to `end`, which count them
+/// like the length operator.
+pub(super) fn substring(
+    env: &Variables,
+    shell: &str,
+    value: &OsStr,
+    start: usize,
+    end: usize,
+) -> Result<OsString, Failure> {
+    if !sensitive(env, value.as_bytes(), b"") {
+        return Ok(OsStr::from_bytes(&value.as_bytes()[start..end]).into());
+    }
+    let (first, count) = (start.to_string(), (end - start).to_string());
+    let args = [value, OsStr::new(&first), OsStr::new(&count)];
+    let (_, bytes) = ask(env, shell, r#"printf %s "${1:$2:$3}""#, &args)?;
+    Ok(OsString::from_vec(bytes))
 }

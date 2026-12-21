@@ -48,7 +48,7 @@ class Compiler(Redirects):
                 raise Keep("complex assignment")
             start = len(self.program)
             with self.simple_expansion():
-                value = join(self.word(arg.get("Value", {}), assignment=True))
+                value = join(self.word(self.tilde(arg.get("Value", {})), assignment=True))
             self.trace("assign", [value], name + "=")
             capture |= any(s[0] in ("capture", "read-file") for s in self.program[start:])
             self.change(name, value)
@@ -87,7 +87,7 @@ class Compiler(Redirects):
                 self.assignable(name)
                 if any(k in arg for k in ("Append", "Array", "Index")):
                     raise Keep("complex declaration")
-                value = None if arg.get("Naked") else join(self.word(arg.get("Value", {}), True))
+                value = None if arg.get("Naked") else join(self.word(self.tilde(arg.get("Value", {})), True))
                 values.append((name, value))
                 words.append(name if value is None else join([name, "=", value]))
         self.trace("words", words)
@@ -262,7 +262,7 @@ class Compiler(Redirects):
             # own words do not. Substitutions inherit them as well.
             if pairs and (reads(arg, {k for k, _ in pairs}) or contains(arg, "CmdSubst")):
                 raise Keep("assignment depends on another in the same command")
-            value = join(self.word(arg.get("Value", {}), True))
+            value = join(self.word(self.tilde(arg.get("Value", {})), True))
             self.trace("assign", [value], key + "=")
             pairs.append([key, value])
         return pairs

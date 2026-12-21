@@ -11,6 +11,11 @@ FILE_TESTS = ("-e", "-f", "-d", "-h", "-L", "-s", "-r", "-w", "-x")
 COMPARISONS = ("=", "==", "!=", "-eq", "-ne", "-lt", "-le", "-gt", "-ge")
 
 
+def writes(expr):
+    return expr.get("Op") in ARITHMETIC_WRITES or any(
+        writes(expr[side]) for side in ("X", "Y") if isinstance(expr.get(side), dict))
+
+
 class Tests(Words):
     def arithmetic(self, expr, words):
         """Check an expression and expand its words, noting their extent."""
@@ -39,14 +44,23 @@ class Tests(Words):
         raise Keep("unsupported arithmetic expression")
 
     def arithmetic_text(self, node):
-        """Bash expands an expression in place and keeps its spacing."""
         if node.get("Unsigned") or node.get("Bracket"):
             raise Keep("unsupported arithmetic expression")
-        words = []
-        self.arithmetic(node["X"], words)
         at = node["Left"]["Offset"] + (3 if node["Type"] == "ArithmExp" else 2)
+        return self.arithmetic_span(node["X"], at, node["Right"]["Offset"])
+
+    def offset(self, expr):
+        """The offset or length of a substring."""
+        if writes(expr):
+            raise Keep("assignment in a substring expression")
+        return self.arithmetic_span(expr, expr["Pos"]["Offset"], expr["End"]["Offset"])
+
+    def arithmetic_span(self, expr, at, stop):
+        """Bash expands an expression in place and keeps its spacing."""
+        words = []
+        self.arithmetic(expr, words)
         pieces = []
-        for start, end, text in [*words, (node["Right"]["Offset"], None, "")]:
+        for start, end, text in [*words, (stop, None, "")]:
             pieces += [self.text[at:start].decode().replace("\\\n", ""), text]
             at = end
         return join(pieces)
@@ -97,6 +111,9 @@ class Tests(Words):
         with self.simple_expansion(mutates(cmd)):
             return self.test_step(cmd)
 
+    def operand(self, word):
+        return join(self.word(self.tilde(word), True))
+
     def test_step(self, cmd):
         negate = False
         expr = cmd["X"]
@@ -108,10 +125,10 @@ class Tests(Words):
         # shfmt reports -h as -L. A trace shows the operator as written.
         written = re.match(rb"\S+", self.text[expr["OpPos"]["Offset"]:])[0].decode() if op else ""
         if expr["Type"] == "UnaryTest":
-            words = [op, join(self.word(expr["X"], True))]
+            words = [op, self.operand(expr["X"])]
             self.trace("cond", [written, words[1]], head)
         elif expr["Type"] == "BinaryTest":
-            left = join(self.word(expr["X"], True))
+            left = self.operand(expr["X"])
             if op in ("=", "==", "!=") and (self.tracing() or any(part["Type"] not in ("DblQuoted", "SglQuoted")
                     and (part["Type"] != "Lit" or re.search(r"[*?\\()\[]", part["Value"]))
                     for part in expr["Y"]["Parts"])):
@@ -119,7 +136,7 @@ class Tests(Words):
                 self.trace("cond", [left, written, pattern], head)
                 step = ["match", left, pattern, self.shell]
                 return ["not", [step]] if negate != (op == "!=") else step
-            right = join(self.word(expr["Y"], True))
+            right = self.operand(expr["Y"])
             self.trace("cond", [left, written, right], head)
             if op in ("-eq", "-ne", "-gt", "-ge", "-lt", "-le"):
                 for operand in (left, right):
