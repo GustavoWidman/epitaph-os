@@ -17,6 +17,7 @@ class Run:
     line: int
     replace: bool = False
     ignore_failure: bool = False
+    assigned: frozenset[str] = frozenset()
 
 
 KEYWORDS = set("""
@@ -246,7 +247,7 @@ class Evaluator:
             raise Keep("complex assignment")
         if (name in SPECIAL or name in INHERITED or name.startswith(("BASH_", "LC_", "MONITOR_",
                 "TRIGGER_", "CPU_PRESSURE_", "IO_PRESSURE_", "MEMORY_PRESSURE_"))
-                or self.environment(name) is not None):
+                or self.environment(name, assigning=True) is not None):
             raise Keep(f"assignment to environment or shell variable {name}")
         if "Array" in arg:
             if arg["Array"].get("Elems") or name in self.variables:
@@ -344,7 +345,8 @@ class Evaluator:
             raise Keep(f"builtin or keyword {words[0]}")
         if any(ord(c) < 32 and c != "\t" for word in words for c in word):
             raise Keep("control character")
-        self.program.append(Run(words, line, replace, ignore))
+        assigned = frozenset(self.variables.keys() | self.empty_arrays)
+        self.program.append(Run(words, line, replace, ignore, assigned))
 
     def sequence(self, stmts):
         for stmt in stmts:
