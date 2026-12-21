@@ -1067,6 +1067,10 @@ esac
             'set -x; a=(x); a+=("$(echo b)" "c d"); tool "${a[@]}"; readarray -t a <<<"$a"', 'a=(1); a+=(2); echo $(( ${#a[@]} * 2 )); (( ${#a[@]} == 2 )) && echo two',
             'IFS=:; a=(1 "" 2); echo "${a[*]}"; IFS=; echo "${a[*]}"; b=("${a[@]}" "${a[*]}"); b+=("${b[@]}"); tool "${b[@]}"',
             'false; declare b; echo "$?"; declare b=$(false) c=2; echo "$?$b$c"; f() { declare b=in; echo "$b"; }; f; echo "$b"',
+            # The value of a variable can name an array in arithmetic.
+            'a=(3 4); b=(a); c=($(echo 6 7)); e=(); for n in a b c e a+1; do echo "$((n))$((n * 2 + 1))"; (( n == 3 )) && echo three; [[ $n -gt 3 ]] && echo more; done',
+            'a=(3); for i in a; do x=abcdef; echo "${x:i}"; done; readarray -t a <<<5; for i in a; do echo "$((i))"; done',
+            'a=(3 4); tool env; a+=(5); tool env; b=(6); tool env; readarray -t a </dev/null; tool env',
         ]
         self.differential(cases, generated=len(cases))
 

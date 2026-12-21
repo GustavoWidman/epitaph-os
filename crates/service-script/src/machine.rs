@@ -723,10 +723,6 @@ where
                     0
                 }
             }
-            Step::Array(name) => {
-                self.env.remove(OsStr::new(name));
-                0
-            }
             Step::Elements(name, slot, words) => {
                 let values = self.arguments(words)?;
                 self.elements(name, slot, values);

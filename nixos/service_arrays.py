@@ -182,11 +182,12 @@ class Arrays(Redirects):
                 values.extend(self.word(elem["Value"]))
         if discards(self.program[start:]):
             raise Keep("error in an array assignment")
+        slot = self.slot("%")
         if any(not isinstance(v, str) for v in values):
-            slot, length = self.slot("%"), self.slot()
+            length = self.slot()
             self.program.append(["values", slot, length, values])
             self.lengths[name] = [[length]]
             values = [[[slot]]]
         self.arrays[name] = values
         self.empty_arrays.add(name)
-        self.program.append(["array", name])
+        self.program.append(["array", name, slot, values])

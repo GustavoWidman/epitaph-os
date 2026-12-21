@@ -189,9 +189,7 @@ fn steps(list: &[Step], arch: Personality, all: &impl Fn(&[Sysno]) -> bool) -> b
         }
         Step::Cd(_) => all(&[chdir]),
         Step::Umask(_) => all(&[umask]),
-        Step::Set(..) | Step::Array(_) | Step::Exit(_) | Step::Compare(..) | Step::Status(_) => {
-            true
-        }
+        Step::Set(..) | Step::Exit(_) | Step::Compare(..) | Step::Status(_) => true,
         Step::Leave(..) => true,
         Step::Trap(None, _) => true,
         Step::Trap(Some(body), _) => {
