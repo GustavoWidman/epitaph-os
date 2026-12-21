@@ -31,6 +31,8 @@ struct Shell<F, L> {
     exported: BTreeSet<OsString>,
     jump: Option<(bool, u32)>,
     returning: bool,
+    /// The pending error ends only the current line of the script.
+    discard: bool,
     env: Variables,
     variables: Variables,
     status: i32,
@@ -54,6 +56,7 @@ pub(super) fn run(
         pid: std::process::id(),
         jump: None,
         returning: false,
+        discard: false,
         frames: Vec::new(),
         nounset: false,
         ambiguous: BTreeSet::new(),
@@ -165,6 +168,7 @@ where
         for (key, value) in changes {
             self.set(&key, value.to_string().into());
         }
+        self.discard = result.is_err();
         result.step(1, || "arithmetic expression".into())
     }
 
@@ -173,6 +177,7 @@ where
     fn test_number(&mut self, expr: &OsStr) -> Option<i64> {
         self.number(expr)
             .inspect_err(|error| {
+                self.discard = false;
                 let _ = writeln!(io::stderr(), "{}", error.problem);
             })
             .ok()
@@ -363,6 +368,18 @@ where
         self.exported.remove(key);
     }
 
+    fn leave_function(&mut self) {
+        for (name, (value, export)) in self.frames.pop().unwrap_or_default() {
+            self.unset(&name);
+            if export {
+                self.exported.insert(name.clone().into());
+            }
+            if let Some(value) = value {
+                self.set(&name, value);
+            }
+        }
+    }
+
     fn sequence(&mut self, steps: &[Step]) -> Result<i32, Failure> {
         if steps.is_empty() {
             return Ok(0);
@@ -546,22 +563,23 @@ where
             }
             Step::Function(body) => {
                 self.frames.push(Frame::new());
-                let result = self.sequence(body)?;
-                for (name, (value, export)) in self.frames.pop().unwrap() {
-                    self.unset(&name);
-                    if export {
-                        self.exported.insert(name.clone().into());
-                    }
-                    if let Some(value) = value {
-                        self.set(&name, value);
-                    }
-                }
+                let result = self.sequence(body);
+                self.leave_function();
+                let result = result?;
                 if self.returning {
                     self.returning = false;
                     self.stopped = false;
                 }
                 result
             }
+            Step::Line(body) => match self.sequence(body) {
+                Err(error) if self.discard => {
+                    let _ = writeln!(io::stderr(), "{}", error.problem);
+                    self.discard = false;
+                    1
+                }
+                result => result?,
+            },
             Step::Local(name, word) | Step::Export(name, word) => {
                 let local = matches!(step, Step::Local(..));
                 let key = OsStr::new(name);

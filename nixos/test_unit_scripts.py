@@ -487,7 +487,7 @@ esac
                     if generated:
                         # Retain both the parameter's name and any custom
                         # error message. Bash prefixes them with a location.
-                        if b"unbound variable" not in line and b"ambiguous" not in line:
+                        if not any(text in line for text in (b"unbound variable", b"ambiguous", b"error token")):
                             param = re.fullmatch(rb"[^:\n]+: line \d+: (x: .*)\n", line)
                             if param:
                                 return param[1] + b"\n"
@@ -917,6 +917,19 @@ esac
             'set -x; exec {A}>out; exec 3>&1; tool x >&$A; exec {A}>&- 3>&-; >z; <a; ( echo a ) >out',
             'x=$(echo 1); echo hi 3>&1 >&"$x"; exec 4<<<"$x word" 5<<END\n$x\nEND\ntool copy <&4; tool copy <&5',
         ]
+        self.differential(cases, generated=len(cases))
+
+    def test_arithmetic_errors(self):
+        cases = [f"{setup}\n{line}" for setup in ("x=abc", "#strict\nx=abc") for line in (
+            'echo $((1/0)); echo same\necho "next $?"', 'y=$((08)) || echo caught\necho "next $?$y"',
+            'f() { local x=in; echo $((x + 08)); echo "$x"; }; f || echo no; x=new\necho "$x$?"',
+            '(echo $((1/0)); echo same\necho in)\necho "next $?"', 'z=$(echo $((08))\necho in); echo "$z$?"\necho "$z"',
+            'for i in a b; do\necho "$i"\nx=$((x=08))\necho in\ndone >out\necho "next $?$i$x"; tool copy <out',
+            'set +e; false\n{ echo $((1/0)); echo same; }; echo same\nfalse\necho next',
+            '(( 1/0 )) || echo caught; [[ 08 -eq 1 ]] || echo caught\necho "$?"',
+            'tool <<END; echo "$((1/0))"; echo same\n$x\nEND\necho next', 'echo a | tool copy $((1/0)); echo same\necho "$?"',
+            'while true; do echo $((1/0)); break; done || :; if x=$((1/0)); then :; fi\necho next; exec tool "$((1/0))"',
+        )]
         self.differential(cases, generated=len(cases))
 
     def test_unsafe_control_flow(self):

@@ -140,7 +140,10 @@ fn steps(list: &[Step], arch: Personality, all: &impl Fn(&[Sysno]) -> bool) -> b
         Step::Open(redirects) => {
             redirects_allowed(&redirects.iter().map(|(_, r)| r).collect::<Vec<_>>())
         }
-        Step::Function(body) | Step::Environment(_, body) | Step::Assign(body) => nested(body),
+        Step::Function(body)
+        | Step::Environment(_, body)
+        | Step::Assign(body)
+        | Step::Line(body) => nested(body),
         Step::Pipeline(_, members) => {
             in_child() && all(&[pipe2, duplicate]) && members.iter().all(|m| nested(m))
         }

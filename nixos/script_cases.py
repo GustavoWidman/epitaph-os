@@ -274,7 +274,7 @@ class Grammar:
             header = pick(["", "", "#strict\n", "#strict\n", "set -x\n"])
             value = shlex.quote(pick(VALUES))
             setup = pick([f"x={value}", f"export x={value}", f"x=$(printf %s {value})", "unset x"])
-            return header + setup + "\np=$(printf %s " + shlex.quote(pick(VALUES)) + ")\nn=2\ni=one\n" + group()
+            return header + setup + "\np=$(printf %s " + shlex.quote(pick(VALUES)) + ")\nn=2\ni=one\n" + group() + pick(["", "\necho \"$?$x\""])
         return self.compound()
 
     def options(self):
