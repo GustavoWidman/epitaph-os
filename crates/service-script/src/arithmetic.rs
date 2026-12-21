@@ -1,25 +1,23 @@
 //! Shell arithmetic uses signed, wrapping 64-bit values. Operands in
 //! variables are themselves expressions, parsed with the same precedence.
-use super::Variables;
-use std::ffi::OsStr;
 
 type Result<T> = std::result::Result<T, &'static str>;
 
 struct Parser<'a> {
     rest: &'a str,
-    values: &'a mut Variables,
+    lookup: &'a dyn Fn(&str) -> String,
     changes: &'a mut Vec<(String, i64)>,
     budget: &'a mut usize,
 }
 
 pub(super) fn evaluate(
     text: &str,
-    values: &mut Variables,
+    lookup: &dyn Fn(&str) -> String,
     changes: &mut Vec<(String, i64)>,
 ) -> Result<i64> {
     Parser {
         rest: text,
-        values,
+        lookup,
         changes,
         budget: &mut 65536,
     }
@@ -27,6 +25,9 @@ pub(super) fn evaluate(
 }
 
 fn number(text: &str) -> Result<i64> {
+    if matches!(text, "0x" | "0X") {
+        return Ok(0);
+    }
     let error = "invalid integer";
     let (base, digits) = if let Some((base, digits)) = text.split_once('#') {
         (base.parse::<u32>().map_err(|_| error)?, digits)
@@ -119,7 +120,6 @@ impl Parser<'_> {
     }
 
     fn assign(&mut self, key: &str, n: i64) {
-        self.values.insert(key.into(), n.to_string().into());
         self.changes.push((key.into(), n));
     }
 
@@ -170,14 +170,18 @@ impl Parser<'_> {
                 if !active || (rest.starts_with('=') && !rest.starts_with("==")) {
                     0
                 } else {
+                    // Earlier assignments in this expression are visible
+                    // before the caller commits them to the shell.
                     let text = self
-                        .values
-                        .get(OsStr::new(token))
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_default();
+                        .changes
+                        .iter()
+                        .rev()
+                        .find(|(name, _)| name == token)
+                        .map(|(_, n)| n.to_string())
+                        .unwrap_or_else(|| (self.lookup)(token));
                     Parser {
                         rest: &text,
-                        values: self.values,
+                        lookup: self.lookup,
                         changes: self.changes,
                         budget: self.budget,
                     }
@@ -272,7 +276,7 @@ mod tests {
     use super::*;
     #[test]
     fn expressions() {
-        let mut values = Variables::new();
+        let mut changes = Vec::new();
         for (text, expect) in [
             ("x=010 + 0x10 + 2#11", 27),
             ("x *= 2", 54),
@@ -283,13 +287,13 @@ mod tests {
             ("9223372036854775807+1", i64::MIN),
         ] {
             assert_eq!(
-                evaluate(text, &mut values, &mut Vec::new()).unwrap(),
+                evaluate(text, &|_| String::new(), &mut changes).unwrap(),
                 expect,
                 "{text}"
             );
         }
         for text in ["08", "1/0", "bad[0]", "1 +"] {
-            assert!(evaluate(text, &mut values, &mut Vec::new()).is_err());
+            assert!(evaluate(text, &|_| String::new(), &mut changes).is_err());
         }
     }
 }

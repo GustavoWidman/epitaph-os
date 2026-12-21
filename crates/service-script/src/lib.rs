@@ -8,6 +8,7 @@ mod machine;
 mod printf;
 mod process;
 mod redirect;
+mod test_args;
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -117,6 +118,8 @@ pub fn run_named<S: Into<OsString>>(
     name: &str,
 ) -> Result<i32, Failure> {
     let mut env: Variables = env.into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+    // Bash resets an inherited IFS to its default at startup.
+    env.remove(OsStr::new("IFS"));
     let cwd = std::env::current_dir().step(EXEC, || "get working directory".into())?;
     env.insert("PWD".into(), cwd.into_os_string());
     machine::run(
