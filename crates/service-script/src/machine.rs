@@ -809,7 +809,14 @@ where
 
     fn captured(&mut self, name: &str, status: i32, mut bytes: Vec<u8>) -> i32 {
         self.last_capture = Some(status);
+        let length = bytes.len();
         bytes.retain(|b| *b != 0);
+        if bytes.len() < length {
+            let _ = writeln!(
+                io::stderr(),
+                "warning: command substitution: ignored null byte in input"
+            );
+        }
         while bytes.last() == Some(&b'\n') {
             bytes.pop();
         }

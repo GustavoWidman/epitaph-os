@@ -466,13 +466,10 @@ esac
                         result = subprocess.run([shell, path], input=STDIN, cwd=cwd, env=env,
                                                 capture_output=True)
                     out, errors, status = result.stdout, result.stderr, result.returncode
-                    if "tool bytes" in script:
-                        errors = b"".join(line for line in errors.splitlines(True)
-                                          if b"ignored null byte" not in line)
                 else:
                     errors = bytearray()
                     out, status = run_program(program, env, errors, cwd, STDIN)
-                markers = (b"integer expected", b"missing/file:", b"division by 0")
+                markers = (b"ignored null byte", b"integer expected", b"missing/file:", b"division by 0")
                 if expanded or generated:
                     markers += (b"unbound variable", b"ambiguous redirect", b"binary operator expected",
                                 b"too many arguments", b"unary operator expected", b"invalid number",
