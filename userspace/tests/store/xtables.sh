@@ -132,4 +132,40 @@ counted=$($in iptables -vnxL OUTPUT | tail -n 1)
 set -- $counted
 [ "$1" -gt 0 ] || { echo "no packet has the saved mark: $counted"; wrong=1; }
 
+# --suppl-groups counts the supplementary groups of a socket's owner as well.
+ip netns add owners
+trap 'ip netns delete rules; ip netns delete marks; ip netns delete owners' EXIT
+in="ip netns exec owners"
+$in ip link set lo up
+expected=
+# owner <yes|no> <rule...>: a rule of OUTPUT, and whether it is to match.
+owner() {
+    expected="$expected $1"
+    shift
+    $in iptables -A OUTPUT "$@"
+}
+owner no -p udp -m owner --gid-owner 2000
+owner yes -p udp -m owner --gid-owner 2000 --suppl-groups
+owner yes -p udp -m owner --gid-owner 1500-2500 --suppl-groups
+owner yes -p udp -m owner --gid-owner 1000 --suppl-groups
+owner no -p udp -m owner --gid-owner 3000 --suppl-groups
+owner no -p udp -m owner ! --gid-owner 2000 --suppl-groups
+owner yes -p udp -m owner ! --gid-owner 3000 --suppl-groups
+owner yes -p udp -m owner --uid-owner 1000 --gid-owner 2000 --suppl-groups
+owner no -p udp -m owner --uid-owner 1001 --gid-owner 2000 --suppl-groups
+owner no -p tcp --dport 9 -m owner --gid-owner 2000
+owner yes -p tcp --dport 9 -m owner --gid-owner 2000 --suppl-groups
+# A user in group 1000, and in group 2000 besides, sends to a closed port.
+member() { $in setpriv --reuid=1000 --regid=1000 --groups=2000 bash -c "$1"; }
+member 'echo >/dev/udp/127.0.0.1/9'
+member 'echo >/dev/tcp/127.0.0.1/9' 2>/dev/null || true
+matched=$($in iptables -vnxL OUTPUT | tail -n +3 | while read -r packets rest; do
+    if [ "$packets" -gt 0 ]; then printf ' yes'; else printf ' no'; fi
+done)
+[ "$matched" = "$expected" ] || {
+    echo "owner rules matched$matched, not$expected"
+    $in iptables -vnxL OUTPUT
+    wrong=1
+}
+
 [ $wrong = 0 ] || fail "iptables did not do as on Linux"
