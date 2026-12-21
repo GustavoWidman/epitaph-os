@@ -765,6 +765,8 @@ esac
             'echo data >$(until true; do case $? in dir/*) :;; *) :;; esac; done)',
             'for i in "$?"; do ! { continue; }; (exit 4); done',
             '[ ! = ! ]; test ! != a',
+            'test -f a -a -a a; test -n a -a -o = -o; [ "(" -f a ")" ]',
+            'test -f a -o -f missing -a -f missing; test -f a -a ! -f missing',
             'unset x; [[ "$x" = ${x=2} ]]',
             'x=$(echo 1); [ $x = 1 ]; [ $x -gt 0 ]; [ $? -eq 0 ]',
             'x=$(echo dir); test -d $x; [ ! -f $x ]',
@@ -806,6 +808,7 @@ esac
         ] + [
             '#strict\nunset x; [[ dir/*$x = $(echo err >&2) ]]',
             '#strict\nunset x; echo "$x" "$(echo err >&2)"',
+            '#strict\nunset x; f() { echo "$x" $(tool fail); }; f a b',
             '#strict\nunset x; (echo "$x") || echo recovered',
             '#strict\nunset x; echo "${x:-d}" "${x-d}" "${x:+d}" "${x+d}"',
             '#strict\nunset x; echo "${x?required}"',
@@ -815,6 +818,12 @@ esac
         for body in [
             "read -r i <<END\n${x:+''}\nEND\necho \"$i\"",
             'read -r i <<END\n$(read -r i <<END\n$(echo 2)\nEND\n\n)\nEND',
+            'read -r i <<END\n$(read -r i <<END\n0x10\nEND\n)\nEND',
+            'read -r i <<END\n$(read -r i <<END\n${#x}\nEND\n)\nEND',
+            'read -r i <<END\n$(read -r i <<END\na\nEND\n)$(echo $(echo 2) "$@"\n)\nEND',
+            'read -r i <<END\n$(read -r i <<END\n$#\nEND\n)\nEND',
+            'read -r i <<END\n$(read -r i <<END\n[aZ]\nEND\n)\nEND',
+            'test -v x', '[ -t 1 ]', 'test -o pipefail',
             'until continue; do echo no; done', 'while break; do :; done',
             'f() { break; }; for i in a b; do f; done',
             'for i in a; do (continue); done',
@@ -826,6 +835,52 @@ esac
             with self.subTest(body=body), self.assertRaises(Keep):
                 convert(PLAIN + body + "\n", SHELL, Closure([self.bin]),
                         {"Environment": [f"PATH={self.bin}"]}, "ExecStartPre", "", runtime=True)
+
+    def test_multiline_diagnostics(self):
+        # Reduced cases in which Bash includes the substitution or the
+        # expanded operand over several lines of a single diagnostic.
+        cases = [
+            'echo data >$(until true; do ((n += 1))\ndone\n)',
+            '#strict\ni=one\nf() { echo data >$(read -r i <<END\n[aZ]\nEND\n)\n}\n{ (\nf one \'two words\'\n)\n} && { { test "$i" != $#\n} || { [ $(echo 2) = $# ]\n}\n}',
+            'echo data >$(until true; do true\ndone\n)',
+            '#strict\necho data >$(until true; do [ -n 2 ]\ndone\n)',
+            '#strict\n[[ $(printf \'<%s>\\n\' a* a*\n)$(<a) -eq pre2"post" ]]',
+            'echo data >$(for i in "$@"; do echo "$i"; done\n)[aZ]',
+            '#strict\necho data >$(for i in [aZ]; do echo "$i"; done\n)',
+            '#strict\n! { echo data >$(for i in $(<a); do echo "$i"; done\n)\n}',
+            'echo data >$(read -r i <<END\na*\nEND\n)',
+            '#strict\necho data >$(until true; do continue\ndone\n)',
+            '#strict\necho data >$(y=$( [ $(<a) = "$@" ]\ntest -f ${x%a}\n);\n)',
+            'echo data >$(echo "$@" | while read -r i; do :; done\n)',
+            '#strict\necho data >$(! { echo 2 0x10\n[ -n $x ]\n}\n)',
+            '#strict\n[[ $(exec tool a*\n) -lt "$?""$x"dir/*$(echo 2) ]]',
+            "echo data >$(for i in dir/*; do printf '<%s>\\n' 'p q' 0x10\nx=a tool env\ndone\n)",
+            "#strict\n[[ $# -eq $(printf '<%s>\\n' a* 0x10\n) ]]",
+            'echo data >$(! { test -f 2\nfalse\n}\n)',
+            'test $(<a) != $(echo data >$(for i in $1; do echo "$i"; done\n)\n)',
+            "#strict\necho data >$(for i in [aZ]; do printf '<%s>\\n' 0x10 $(echo 2)\n[ -n ${x%a} ]\ndone\n)",
+            'echo data >$(until true; do case $? in dir/*) ;; *) ;; esac\ndone\n)',
+            '#strict\necho data >$(echo "$@" | while read -r i; do :; done\n)',
+            '#strict\necho data >$(while read -r i; do echo data >$#\n[ ${x%a} -lt $((n + 1)) ]\ndone <<<line\n)',
+            '#strict\necho data >$(until true; do false\ndone\n)',
+            "echo data >$(until true; do printf '%q' 'p q'\ndone\n)",
+            'f() { echo data >$(for i in $(<a); do echo "$i"; done\n)\n}\n! {\nfor i in \'p q\'; do f one \'two words\'\necho "$i" | while read -r i; do :; done\ndone\n}',
+            '#strict\necho data >$(if ((n += 1))\nthen for i in ${x%a}; do echo "$i"; done\nelse echo $?\nfi\n)',
+            'echo data >$(for i in $(<a); do tool "$i"\nfor i in a; do echo "$i"; done\ndone\n)',
+            'i=one\necho data >$(until true; do [[ "$x" -lt "$i" ]]\ndone\n)',
+            'echo data >$({ true\n} | { while read -r line; do :; done;\n}\n)',
+            '[[ "$?" -lt $(printf \'<%s>\\n\' $? $(echo 2)\n) ]]',
+            '#strict\nf() { [[ $(<a) -eq $(exec tool {a,b}\n) ]]\n}\nif f a; then echo yes; fi',
+            'x=\'a b\'\necho data >$(for i in ${x%a}; do true\nexec tool "$x"\ndone\n)',
+            '#strict\necho data >$({ test a* = "$@"\n} | { while read -r line; do :; done;\n}\n)',
+            'echo data >$(y=$(\ncase $1 in 0x10) ;; *) ;; esac\n);\n)',
+            "[[ a -eq $(printf '<%s>\\n' ${#x} ''\n) ]]",
+            '#strict\necho data >$(y=$( echo $?\ntool $#\n);\n)',
+            '! {\necho data >$(for i in [aZ]; do echo "$i"; done\n)\n}',
+            "echo data >$({ printf '%q' ''\n} | { while read -r line; do :; done;\n}\n)",
+            "(\n[[ $(echo 2) -lt $(printf '<%s>\\n' $x a\n) ]]\n)",
+        ]
+        self.differential(cases, generated=len(cases))
 
     def test_generated(self):
         seed = int(os.environ.get("SCRIPT_SEED", "33891"))
