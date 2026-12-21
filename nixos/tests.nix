@@ -196,6 +196,88 @@ in
     '';
   };
 
+  systemd.services.program-input = {
+    serviceConfig.Type = "oneshot";
+    script = ''
+      ${pkgs.coreutils}/bin/cat < /run/program-source > /run/program-loaded
+      ${pkgs.coreutils}/bin/rm /run/program-source
+      ${parentProgram} > /run/program-input-parent
+    '';
+  };
+
+  systemd.services.program-document = {
+    serviceConfig.Type = "oneshot";
+    script = ''
+      value=expanded
+      ${pkgs.writeShellScript "read-document" ''
+        if [ -p /dev/stdin ]; then echo pipe; else echo file; fi
+        exec ${pkgs.coreutils}/bin/cat
+      ''} > /run/program-document <<EOF
+      "$value" remains quoted
+      EOF
+      ${parentProgram} > /run/program-document-parent
+    '';
+  };
+
+  systemd.services.program-echo = {
+    serviceConfig = {
+      Type = "oneshot";
+      RuntimeDirectory = "program-echo";
+      RemainAfterExit = true;
+      UMask = "0027";
+    };
+    script = ''
+      echo first > "$RUNTIME_DIRECTORY/result"
+      echo second 3>> "$RUNTIME_DIRECTORY/result" >&3
+      echo ignored > "$RUNTIME_DIRECTORY/missing/result" || :
+      : > "$RUNTIME_DIRECTORY/empty"
+      ${parentProgram} > /run/program-echo-parent
+    '';
+  };
+
+  systemd.services.program-open-failure = {
+    serviceConfig.Type = "oneshot";
+    script = ''
+      ${parentProgram} > /run/program-open-failure-parent
+      exec ${pkgs.coreutils}/bin/touch /run/program-unexpected < /run/program-missing
+    '';
+  };
+
+  systemd.services.program-write-failure = {
+    serviceConfig.Type = "oneshot";
+    script = ''
+      ${parentProgram} > /run/program-write-failure-parent
+      echo unwritable 1</dev/null
+      ${pkgs.coreutils}/bin/touch /run/program-unexpected
+    '';
+  };
+
+  systemd.services.program-filtered = {
+    serviceConfig = {
+      Type = "oneshot";
+      # Bash reads its uid on startup. Only the compiled image can skip
+      # that call, proving the script was replaced even after final exec.
+      SystemCallFilter = [ ("~pipe2" + lib.optionalString compiled " getuid") ];
+      StandardOutput = "truncate:/run/program-filtered";
+    };
+    script = ''
+      value="filtered replacement"
+      exec ${pkgs.coreutils}/bin/echo "$value"
+    '';
+  };
+
+  systemd.services.program-fallback = {
+    serviceConfig = {
+      Type = "oneshot";
+      # The interpreter needs a status pipe for a foreground command.
+      SystemCallFilter = [ "~pipe2" ];
+    };
+    script = ''
+      ${parentProgram} > /run/program-fallback-parent
+      ${pkgs.coreutils}/bin/true
+    '';
+  };
+
   systemd.services.program-env = {
     environment.INHERITED = "original";
     serviceConfig = {
