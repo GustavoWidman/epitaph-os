@@ -234,6 +234,11 @@ fn route_console() {
     }
 }
 
+/// Whether [`route_console`] found a way.
+pub(super) fn routes_console() -> bool {
+    CONSOLE_VECTOR.load(Ordering::Relaxed) != 0
+}
+
 fn io_apic_read(mmio: usize, register: u32) -> u32 {
     unsafe {
         mmio::write::<u32>(mmio + IOREGSEL, register);
@@ -329,7 +334,7 @@ pub(super) fn handle_irq(vector: u8, user: bool) {
         crate::smp::on_kick();
         return;
     } else if vector == CONSOLE_VECTOR.load(Ordering::Relaxed) {
-        crate::console::on_input_interrupt();
+        crate::console::on_interrupt();
     } else {
         irq::dispatch(usize::from(vector));
     }

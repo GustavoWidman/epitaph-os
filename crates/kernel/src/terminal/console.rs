@@ -10,10 +10,10 @@ use spin::Once;
 use tty::Tty;
 use vfs::Dev;
 
-use super::{Line, Terminal, TerminalFile, INPUT};
+use super::{Line, Terminal, TerminalFile, INPUT, OUTPUT};
 use crate::{
     arch::{Arch, CurrentArch, Input, Serial, SerialNames},
-    console, sysrq,
+    sysrq,
 };
 
 /// `/dev/console`
@@ -26,7 +26,7 @@ static CONSOLE: Once<Arc<Terminal>> = Once::new();
 
 /// Sets up the line discipline. Runs before the receive interrupt is on.
 pub fn init() {
-    CONSOLE.call_once(|| Arc::new(Terminal::new(SERIAL, Line::Serial, Tty::new())));
+    CONSOLE.call_once(|| Arc::new(Terminal::new(SERIAL, Line::Serial, Tty::serial())));
 }
 
 fn terminal() -> &'static Arc<Terminal> {
@@ -38,6 +38,7 @@ pub fn open() -> TerminalFile {
     let terminal = if CHOICE.get().is_some_and(|choice| choice.foreground) {
         super::vt::open_console()
     } else {
+        terminal().state.lock().ends.opened();
         terminal().clone()
     };
     TerminalFile {
@@ -72,16 +73,24 @@ pub(crate) fn receive() {
     }
 }
 
-/// Sends everything the line discipline queued to the UART, in order.
-pub(super) fn transmit(tty: &mut Tty) {
-    let mut chunk = [0u8; 64];
-    loop {
-        let count = tty.transmit(&mut chunk);
-        if count == 0 {
-            return;
-        }
-        console::write_raw(&chunk[..count]);
+/// The port has sent what a writer waited for, or all there was.
+pub(crate) fn sent() {
+    if let Some(terminal) = CONSOLE.get() {
+        terminal.side.announce(OUTPUT);
     }
+}
+
+/// Writes to the terminal of the serial port, as a program does that does
+/// not wait. Returns how much was taken.
+#[cfg(feature = "ktest")]
+pub(crate) fn write(bytes: &[u8]) -> usize {
+    terminal().change(|state, _| state.tty.write(bytes))
+}
+
+/// `TCXONC` on the terminal of the serial port.
+#[cfg(feature = "ktest")]
+pub(crate) fn flow(action: abi::Flow) {
+    let _ = terminal().change(|state, _| state.tty.flow(action));
 }
 
 /// Reads like `read(2)` on the console for a kernel thread: blocks for

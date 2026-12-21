@@ -4,7 +4,7 @@
 use crate::{
     acpi::Fadt,
     arch::{Arch, CurrentArch, Platform},
-    log,
+    console, log,
     sync::IrqSpinLock,
 };
 
@@ -33,16 +33,18 @@ pub fn fadt() -> Fadt {
     FADT.lock().clone()
 }
 
-/// Turns the machine off, or halts this CPU when the firmware gave no way
-/// to or the machine stayed on.
+/// Turns the machine off once all output is sent, or halts this CPU when the
+/// firmware gave no way to or the machine stayed on.
 pub fn power_off() -> ! {
+    console::port::finish();
     CurrentArch::power_off(&fadt());
     CurrentArch::cpu().halt()
 }
 
-/// Resets the machine, or halts this CPU when the firmware gave no way to
-/// or the machine kept running.
+/// Resets the machine once all output is sent, or halts this CPU when the
+/// firmware gave no way to or the machine kept running.
 pub fn reset() -> ! {
+    console::port::finish();
     CurrentArch::reset(&fadt());
     CurrentArch::cpu().halt()
 }

@@ -15,6 +15,7 @@ use vfs::OpenFile;
 
 use super::{signal_group, Line, Terminal, HUNG_UP};
 use crate::{
+    console::port,
     process::{
         self,
         signal::{self, Restart, SIG_IGN, SI_KERNEL},
@@ -210,6 +211,9 @@ pub fn hang_up(terminal: &Arc<Terminal>, session_ends: bool) {
             let mut state = terminal.state.lock();
             let foreground = state.foreground();
             state.tty.hang_up();
+            if matches!(terminal.line, Line::Serial) {
+                port::transmit(&mut state.tty);
+            }
             (state.session.take(), foreground)
         };
         terminal.hangups.fetch_add(1, Ordering::AcqRel);

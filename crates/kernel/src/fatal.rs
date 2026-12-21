@@ -85,6 +85,7 @@ fn stop() -> ! {
 /// What comes after the report of a failure: the machine stands still or
 /// resets.
 pub(crate) fn end() -> ! {
+    console::port::finish();
     display::show_log();
     let seconds = RESET_AFTER.load(Ordering::Relaxed);
     if seconds == 0 || !time::runs() {

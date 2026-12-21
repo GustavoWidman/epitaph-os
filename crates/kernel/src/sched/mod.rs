@@ -670,6 +670,7 @@ pub(crate) fn on_kick() {
     tlb::poll();
     crate::mm::drain_if_asked();
     crate::log::deliver();
+    crate::console::port::deliver();
     rearm();
 }
 
