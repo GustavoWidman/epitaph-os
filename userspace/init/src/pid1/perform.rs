@@ -552,7 +552,18 @@ impl Init {
     }
 
     fn pid_file(&mut self, unit: UnitId, path: &str) -> Option<Pid> {
-        let text = fs::read_to_string(path).ok()?;
+        // The service may have made it anything, such as a pipe that nobody
+        // writes to or a device without an end.
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(path)
+            .ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut text = String::new();
+        file.take(64).read_to_string(&mut text).ok()?;
         self.daemon_pid(unit, text.trim().parse().ok()?)
     }
 

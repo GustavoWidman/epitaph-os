@@ -37,9 +37,9 @@ mod writer;
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -989,20 +989,24 @@ impl Init {
             return false;
         };
         let text = String::from_utf8_lossy(&buffer[..message.length]).into_owned();
-        let Some(pid) = message.sender.map(|sender| sender.pid) else {
+        let Some(sender) = message.sender else {
             return true;
         };
+        let pid = sender.pid;
         let name = unit_behind(&self.children, &self.manager, pid);
         let unit = name.as_ref().and_then(|name| self.manager.find(name));
         let (Some(unit), Some(name)) = (unit, name) else {
             return true;
         };
         self.store(unit, &name, &text, message.descriptors);
-        self.events.push_back(Event::Notified {
-            unit,
-            pid,
-            message: Notification::parse(&text),
-        });
+        let mut message = Notification::parse(&text);
+        // Only root gives a service a main process from elsewhere, which the
+        // manager would signal in its place.
+        message.main_pid = message
+            .main_pid
+            .filter(|main| sender.uid == 0 || cgroups::unit_of(*main).as_ref() == Some(&name));
+        self.events
+            .push_back(Event::Notified { unit, pid, message });
         // `sd_notify_barrier` waits for its descriptor to close, which it does
         // here, once all before it is taken in.
         true

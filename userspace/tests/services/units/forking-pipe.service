@@ -1,0 +1,9 @@
+[Unit]
+Description=Has a PID file that nobody writes to
+
+[Service]
+Type=forking
+PIDFile=/run/forking-pipe.pid
+ExecStart=/bin/sh -c "mkfifo /run/forking-pipe.pid; sleep 1000 &"
+TimeoutStartSec=2s
+TimeoutStopSec=2s

@@ -1,0 +1,9 @@
+[Unit]
+Description=Says that a process of another unit is its main one
+
+[Service]
+Type=notify
+NotifyAccess=all
+User=user
+KillMode=mixed
+ExecStart=/bin/sh -c "systemd-notify --ready MAINPID=$$(cat /run/thief/victim); systemd-notify MAINPID=-1; touch /run/thief/said; exec sleep 1000"
