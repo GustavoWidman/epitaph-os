@@ -45,6 +45,7 @@ struct Shell<F, L> {
     /// Whether a substitution encloses the shell, at any distance.
     substituted: bool,
     trap: Option<Trap>,
+    error_trap: Option<Vec<Step>>,
     /// The current steps share the environment of a single command, which
     /// a trap must not see.
     held: bool,
@@ -79,6 +80,7 @@ pub(super) fn run(
         kind: Kind::Script,
         substituted: false,
         trap: None,
+        error_trap: None,
         held: false,
         discard: false,
         frames: Vec::new(),
@@ -632,10 +634,11 @@ where
                 }
                 code
             }
-            Step::Redirect(checked, redirects, body) => {
+            Step::Redirect(checked, caught, redirects, body) => {
                 let Some(saved) = self.open(redirects.iter().map(|r| (None, r)))? else {
-                    self.stopped = *checked;
-                    return Ok(1);
+                    let code = if *caught { self.catch(1)? } else { 1 };
+                    self.stopped |= *checked;
+                    return Ok(code);
                 };
                 let result = self.sequence(body);
                 saved
@@ -676,6 +679,18 @@ where
             Step::Trap(body, errexit) => {
                 self.set_trap(body.as_deref(), *errexit)?;
                 0
+            }
+            Step::ErrorTrap(body) => {
+                self.error_trap.clone_from(body);
+                0
+            }
+            Step::Caught(body) => {
+                let result = self.sequence(body)?;
+                if self.stopped {
+                    result
+                } else {
+                    self.catch(result)?
+                }
             }
             Step::Run(mode, command, redirects) => {
                 self.command(*mode, command, redirects, false)?
@@ -841,11 +856,12 @@ where
         status
     }
 
-    /// Run a new process, which does not inherit the trap.
+    /// Run a new process, which does not inherit the traps.
     fn child_shell(&mut self, kind: Kind, body: &[Step]) -> Result<i32, Failure> {
         self.kind = kind;
         self.substituted |= kind == Kind::Substitution;
         self.trap = None;
+        self.error_trap = None;
         self.held = false;
         self.finished.clear();
         let result = self.child_body(body);
