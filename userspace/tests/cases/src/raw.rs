@@ -158,6 +158,7 @@ numbers! {
     mq_timedsend 242 182
     mq_unlink 241 181
     mremap 25 216
+    msync 26 227
     mseal 462 462
     msgctl 71 187
     msgget 68 186
