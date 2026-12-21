@@ -3,7 +3,7 @@
 from collections import Counter
 import re
 
-from job_script import BUILTINS, KEYWORDS, Keep, echo, join, parse, simple
+from job_script import BUILTINS, KEYWORDS, Keep, echo, join, parse, simple, statements
 from service_arrays import READERS, dynamic_arrays
 from service_flow import discards
 from service_options import ERROR_TRAP
@@ -177,6 +177,7 @@ class Compiler(Traps):
             if self.ending or name in BUILTINS | KEYWORDS:
                 raise Keep("function definition")
             self.functions[name] = cmd["Body"]
+            self.texts[id(cmd["Body"])] = self.text
             self.program.append(["status", 0])
         elif kind == "Block":
             self.program.append(["group", self.block(cmd.get("Stmts", []), self.ignored)])
@@ -226,6 +227,9 @@ class Compiler(Traps):
         if name == "exec" and not args:
             self.open(stmt)
             return
+        if name in ("source", "."):
+            self.source_file(stmt, cmd)
+            return
         self.alone = name in ("echo", ":", "true", "read")
         redirects = self.redirects(stmt)
         self.alone = False
@@ -258,6 +262,20 @@ class Compiler(Traps):
                 return
             body = [step]
         self.program.extend(body)
+
+    def source_file(self, stmt, cmd):
+        """Lower the commands of another file in place of the command."""
+        file = cmd.get("Sourced")
+        if (not file or stmt.get("Redirs") or cmd.get("Assigns") or self.calls or self.loops or self.ignored
+                or self.ending or self.trapped or self.armed):
+            raise Keep("builtin or keyword source")
+        text, self.text = self.text, file["Text"].encode()
+        with self.nested() as body:
+            self.sequence(file["Stmts"])
+        self.text = text
+        if discards(body):
+            raise Keep("line skipped in another file")
+        self.emit(["group", body or [["status", 0]]])
 
     def temporary(self, assigns, name):
         """Expand assignments which last for a single command."""
@@ -384,9 +402,24 @@ def repeated_functions(node):
     return {name for name, count in names.items() if count > 1}
 
 
-def compile_program(text, shell, environment, coreutils, resolve):
+def attach_sources(node, read):
+    """Parse the files which the script reads commands from."""
+    if isinstance(node, list):
+        for child in node:
+            attach_sources(child, read)
+    elif isinstance(node, dict):
+        for child in list(node.values()):
+            attach_sources(child, read)
+        args = node.get("Args", []) if node.get("Type") == "CallExpr" else []
+        if len(args) == 2 and literal(args[0]) in ("source", ".") and (path := literal(args[1])).startswith("/"):
+            text = read(path)
+            node["Sourced"] = {"Text": text, "Stmts": statements(text)}
+
+
+def compile_program(text, shell, environment, coreutils, resolve, read):
     try:
         stmts, options = parse(text, shell)
+        attach_sources(stmts, read)
         for numeric in (True, False):
             compiler = Compiler(text, environment, coreutils, set(options), resolve, shell, numeric)
             compiler.declare_dynamic(dynamic_arrays(stmts))

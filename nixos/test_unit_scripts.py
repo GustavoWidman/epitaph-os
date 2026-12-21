@@ -752,6 +752,18 @@ esac
         ]
         self.differential(cases, generated=len(cases))
 
+    def test_sourced_files(self):
+        library = self.bin / "library.sh"
+        library.write_text('x=in\nwarn() { echo "warn $1 $x" >&2; }\nfalse\n')
+        source = f"source {library}\n"
+        cases = [source + "echo $?; warn a; x=out; warn b", f"x=out; . {library}; echo $x", f"set -e; {source}echo no"]
+        self.differential(cases, generated=len(cases))
+        for body in ("source /missing", f"source {library} a", f"f() {{ . {library}; }}; f", f"if . {library}; then :; fi",
+                     f"source {library} >out"):
+            with self.subTest(body=body), self.assertRaises(Keep):
+                convert(PLAIN + body + "\n", SHELL, Closure([self.bin.parent]),
+                        {"Environment": [f"PATH={self.bin}"]}, "ExecStartPre", "", runtime=True)
+
     def test_error_traps(self):
         header = "s=0; trap 's=1 l=$?; echo \"T$l\"' ERR\n"
         cases = [

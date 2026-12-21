@@ -201,16 +201,21 @@ def parameter(part, *allowed):
         return part["Param"]["Value"]
 
 
-def parse(text, shell):
-    if not text.startswith(f"#!{shell}\n"):
-        raise Keep("unrecognized makeJobScript header")
+def statements(text):
+    """Parse a whole file."""
     if len(text) > 256 * 1024:
         raise Keep("oversized script at line 1")
     if "\0" in text or "\r" in text:
         raise Keep("control character")
     if text.endswith("\\\n"):
         raise Keep(f"backslash at line {text.count(chr(10))}")
-    stmts = syntax(text)
+    return syntax(text)
+
+
+def parse(text, shell):
+    if not text.startswith(f"#!{shell}\n"):
+        raise Keep("unrecognized makeJobScript header")
+    stmts = statements(text)
     start, options = header(stmts)
     # The generated prologue ends with a blank line. Also accept a
     # semicolon or intervening comments as an explicit boundary.
