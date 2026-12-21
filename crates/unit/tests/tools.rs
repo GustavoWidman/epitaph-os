@@ -269,6 +269,20 @@ fn entries_print_as_journalctl_prints_them() {
 }
 
 #[test]
+fn a_long_name_does_not_multiply_with_the_lines_of_a_message() {
+    let datagram = format!("{}:{}x", "a".repeat(100_000), "\n".repeat(48_000));
+    let mut out = String::new();
+    Output::parse("short").unwrap().print(
+        &syslog(datagram.as_bytes()),
+        &identity(),
+        9,
+        false,
+        &mut out,
+    );
+    assert!(out.len() < 8 << 20, "{} bytes", out.len());
+}
+
+#[test]
 fn syslog_messages_give_their_priority_name_and_process() {
     let read = |text: &str| {
         let entry = syslog(text.as_bytes());
