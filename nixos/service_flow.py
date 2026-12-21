@@ -192,9 +192,14 @@ class Flow(Tests):
         if loop["Type"] != "WordIter" or "InPos" not in loop or cmd.get("Select") or cmd.get("Braces"):
             raise Keep("unsupported for loop")
         name = self.target(loop["Name"]["Value"])
-        items = []
         self.spawns = False
-        for word in map(self.tilde, loop.get("Items", [])):
+        with self.expanded():
+            items = self.loop_items(map(self.tilde, loop.get("Items", [])))
+        self.loop_body(cmd, name, items)
+
+    def loop_items(self, words):
+        items = []
+        for word in words:
             pattern = literal(word)
             if re.search(r"[*?\[]", pattern) and "noglob" not in self.options:
                 if re.search(r"[*?\[]", pattern.rpartition("/")[0]) or re.search(r"[~{}\\]", pattern):
@@ -206,7 +211,7 @@ class Flow(Tests):
                               "null": "nullglob" in self.options, "shell": self.shell})
             else:
                 items.extend(self.word(word))
-        self.loop_body(cmd, name, items)
+        return items
 
     def loop_body(self, cmd, name=None, items=None):
         before = self.variables.copy()

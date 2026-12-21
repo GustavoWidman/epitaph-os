@@ -404,10 +404,20 @@ class Words(Options):
         return value
 
 
+    @contextmanager
+    def expanded(self):
+        """Expand a list of words. Bash splits them and looks for matching
+        files only after it has run every substitution."""
+        start = len(self.program)
+        yield
+        self.program[start:] = sorted(self.program[start:], key=lambda step: step[0] == "fields")
+
+
     def arguments(self, cmd):
         previous, self.snapshot = self.snapshot, self.snapshot or mutates(cmd.get("Args", []))
         with self.processes():
-            words = super().arguments(dict(cmd, Args=list(map(self.tilde, cmd.get("Args", [])))))
+            with self.expanded():
+                words = super().arguments(dict(cmd, Args=list(map(self.tilde, cmd.get("Args", [])))))
         self.snapshot = previous
         return words
 
