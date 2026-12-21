@@ -26,7 +26,6 @@ pub enum Step {
     Compare(Comparison, Word, Word, bool),
     Status(i32),
     Set(String, Word, bool),
-    Array(String),
     /// Assign the elements of an array, by name and list slot. Everything
     /// else that names an array gives it in the same way.
     Elements(String, String, Vec<Word>),
@@ -511,7 +510,6 @@ fn decode_steps(value: &Value, depth: usize, root: &str) -> Option<Vec<Step>> {
                     _ => return None,
                 },
             ),
-            ("array", [name]) => Step::Array(variable(name)?),
             ("array", [name, list, Value::Array(args)]) => {
                 Step::Elements(variable(name)?, list_slot(list)?, argv(args)?)
             }

@@ -13,9 +13,10 @@ where
     L: FnMut(Mode, &Expanded, &[Redirect], &mut Variables, &OsStr) -> Result<Exit, Failure>,
 {
     pub(super) fn elements(&mut self, name: &str, slot: &str, values: Vec<OsString>) {
-        match values.first() {
-            Some(first) => self.set(name, first.clone()),
-            None => self.unset(name),
+        // Children never see an array, even one with an inherited name.
+        self.unset(name);
+        if let Some(first) = values.first() {
+            self.set(name, first.clone());
         }
         self.fields.insert(slot.into(), values);
     }
