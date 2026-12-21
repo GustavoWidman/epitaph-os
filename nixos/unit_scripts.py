@@ -1,12 +1,13 @@
 """Replace statically evaluated makeJobScript wrappers in a compiled system unit tree."""
 
 from collections import defaultdict
+import json
 from pathlib import Path
 import re
 import shlex
 import sys
 
-from job_script import Keep, SHELL_CONTROLS, evaluate
+from job_script import Branch, Keep, SHELL_CONTROLS, evaluate
 
 
 PHASES = {
@@ -118,7 +119,7 @@ def quote(word, literal):
     return '"' + word.replace("\\", "\\\\").replace('"', '\\"').replace("\t", "\\t") + '"'
 
 
-def convert(text, shell, closure, settings, key, flags):
+def convert(text, shell, closure, settings, key, flags, *, runtime=False):
     for directive in ("Environment", "PassEnvironment"):
         for word in setting_words(settings, directive):
             name = word.partition("=")[0]
@@ -132,8 +133,34 @@ def convert(text, shell, closure, settings, key, flags):
     def environment(name, assigning=False):
         return unit_value(settings, name, assigning)
 
-    program = evaluate(text, shell, environment, coreutils)
-    return lower(program, closure, settings, key, flags)
+    evaluator = evaluate(text, shell, environment, coreutils, runtime)
+    if not runtime:
+        return lower(evaluator.program, closure, settings, key, flags)
+    # PAM and environment files can add shell controls. Some capabilities
+    # are dropped only by exec, and a syscall filter may distinguish Bash's
+    # libc from the one linked into the manager.
+    for directive in ("PAMName", "EnvironmentFile", "SystemCallFilter", "CapabilityBoundingSet",
+                      "SecureBits", "RootDirectory", "RootImage"):
+        if settings.get(directive):
+            raise Keep(f"{directive}= requires the wrapper")
+    if evaluator.empty_arrays.difference(setting_words(settings, "UnsetEnvironment")):
+        raise Keep("assignment may export an array")
+
+    def steps(program):
+        result = []
+        for step in program:
+            if isinstance(step, Branch):
+                yes, no = steps(step.yes), steps(step.no)
+                if step.test.negate:
+                    yes, no = no, yes
+                result.append(["if", step.test.op, step.test.path, yes, no])
+            else:
+                path = closure.resolve(step.argv[0], settings)
+                op = "exec" if step.replace else "ignore" if step.ignore_failure else "run"
+                result.append([op, path, step.argv])
+        return result
+
+    return evaluator.variables, steps(evaluator.program)
 
 
 def lower(program, closure, settings, key, flags):
@@ -189,7 +216,17 @@ def wrapper(value, phase, closure):
     return flags, path.read_bytes().decode()
 
 
-def rewrite(text, shell, closure, noop, blocked=None):
+# The loader checks the complete installed fragment, including the path of
+# the program and the exact position of its wrapper. This also binds PATH
+# and any environment values used during partial evaluation.
+def encode(fragment, line, program):
+    data = json.dumps([1, fragment, line, *program], ensure_ascii=False, separators=(",", ":"))
+    if len(data.encode()) > 64 * 1024:
+        raise Keep("oversized service program")
+    return data
+
+
+def rewrite(text, shell, closure, noop, blocked=None, programs=None):
     lines = text.splitlines(keepends=True)
     settings = defaultdict(list)
     wrappers = {}
@@ -212,6 +249,7 @@ def rewrite(text, shell, closure, noop, blocked=None):
         if key in PHASES and "-unit-script-" in value:
             wrappers[index] = key, value
 
+    pending = {}
     kept = []
     empty_start = None
     for index, (key, value) in wrappers.items():
@@ -219,7 +257,18 @@ def rewrite(text, shell, closure, noop, blocked=None):
             if blocked:
                 raise Keep(blocked)
             flags, script = wrapper(value, PHASES[key], closure)
-            result = convert(script, shell, closure, settings, key, flags)
+            try:
+                result = convert(script, shell, closure, settings, key, flags)
+            except Keep as direct:
+                if programs is None:
+                    raise
+                program = convert(script, shell, closure, settings, key, flags, runtime=True)
+                bindings, steps = program
+                if not bindings and not any(step[0] == "if" for step in steps):
+                    raise direct
+                path = programs / f"{index}.json"
+                pending[index] = path, program
+                continue
             if not result:
                 settings[key].remove(value)
                 if key == "ExecStart":
@@ -240,6 +289,26 @@ def rewrite(text, shell, closure, noop, blocked=None):
         if not stop_only and not settings["ExecStart"]:
             argv0 = " true" if "@" in flags else ""
             lines[index] = f"ExecStart={flags}{noop}{argv0}\n"
+    if pending:
+        updated = lines.copy()
+        positions = {}
+        line = 1
+        for index, original in enumerate(lines):
+            if index in pending:
+                path, _ = pending[index]
+                positions[index] = line
+                updated[index] = original.rstrip("\n") + f"\nX-Epitaph-Program={path}\n"
+            line += updated[index].count("\n")
+        fragment = "".join(updated)
+        try:
+            for index, (path, program) in pending.items():
+                data = encode(fragment, positions[index], program)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(data)
+            return fragment, kept
+        except (OSError, UnicodeError, Keep) as error:
+            for index in pending:
+                kept.append((PHASES[wrappers[index][0]], str(error)))
     return "".join(lines), kept
 
 
@@ -264,7 +333,8 @@ def compile_units(root, shell, closure, noop, report):
                        for i, c in enumerate(name) if c in "-@")):
             blocked = "unit has drop-ins"
         text = data.decode("utf-8", "surrogateescape")
-        updated, kept = rewrite(text, shell, closure, noop, blocked)
+        programs = root / ".epitaph-programs" / path.name
+        updated, kept = rewrite(text, shell, closure, noop, blocked, programs)
         for phase, reason in kept:
             print(f"{name} {phase}: {reason}", file=report)
         if updated != text:

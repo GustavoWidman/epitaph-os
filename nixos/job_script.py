@@ -1,4 +1,4 @@
-"""Partially evaluate a makeJobScript wrapper to a sequence of program runs."""
+"""Partially evaluate a makeJobScript wrapper to runs and file tests."""
 
 from dataclasses import dataclass
 import json
@@ -18,6 +18,20 @@ class Run:
     replace: bool = False
     ignore_failure: bool = False
     assigned: frozenset[str] = frozenset()
+
+
+@dataclass
+class Predicate:
+    op: str
+    path: str
+    negate: bool
+
+
+@dataclass
+class Branch:
+    test: Predicate
+    yes: list
+    no: list
 
 
 KEYWORDS = set("""
@@ -193,7 +207,9 @@ def parse(text, shell):
 
 
 class Evaluator:
-    def __init__(self, environment, coreutils, options):
+    def __init__(self, environment, coreutils, options, runtime):
+        self.runtime = runtime
+        self.depth = 0
         self.environment = environment
         self.coreutils = coreutils
         self.options = options
@@ -310,11 +326,13 @@ class Evaluator:
 
     def assign(self, arg):
         name = arg["Name"]["Value"]
+        if self.runtime and (self.program or self.depth):
+            raise Keep("assignment after a run or inside a runtime branch")
         if arg.get("Append") or "Index" in arg or name in self.empty_arrays:
             raise Keep("complex assignment")
         if (name in SPECIAL or name in INHERITED or name.startswith(("BASH_", "LC_", "MONITOR_",
                 "TRIGGER_", "CPU_PRESSURE_", "IO_PRESSURE_", "MEMORY_PRESSURE_"))
-                or self.environment(name, assigning=True) is not None):
+                or (not self.runtime and self.environment(name, assigning=True) is not None)):
             raise Keep(f"assignment to environment or shell variable {name}")
         if "Array" in arg:
             if arg["Array"].get("Elems") or name in self.variables:
@@ -358,6 +376,17 @@ class Evaluator:
         stmt = cond[0]
         cmd = simple(dict(stmt, Negated=False))
         words = self.test_words(cmd)
+        negate = stmt.get("Negated", False)
+        if self.runtime and cmd["Type"] == "CallExpr":
+            if len(words) == 3 and words[0] == "!" and words[1].startswith("-"):
+                negate = not negate
+                words = words[1:]
+            if len(words) == 2 and words[0] in ("-e", "-f", "-d", "-h", "-L", "-s", "-r", "-w", "-x"):
+                # Bash treats descriptor names specially. The interpreter
+                # still has private close-on-exec descriptors at this point.
+                if words[1].startswith(("/dev/fd/", "/dev/std", "/proc/")):
+                    raise Keep("descriptor or process test")
+                return Predicate(words[0], words[1], negate)
         if len(words) == 2 and words[0] in ("-z", "-n"):
             result = (words[1] == "") == (words[0] == "-z")
         elif len(words) == 3 and words[1] in ("=", "!="):
@@ -366,15 +395,35 @@ class Evaluator:
             result = words[1] == "-eq"
         else:
             raise Keep("runtime or unsupported test")
-        return result != stmt.get("Negated", False)
+        return result != negate
+
+    def conditional(self, cmd):
+        while cmd.get("Cond"):
+            test = self.condition(cmd["Cond"])
+            if isinstance(test, Predicate):
+                if self.depth >= 16:
+                    raise Keep("deeply nested file tests")
+                # Neither arm may change the expansion state seen by the
+                # other arm or by statements after the branch.
+                self.depth += 1
+                outer, self.program = self.program, []
+                self.sequence(cmd.get("Then", []))
+                yes, self.program = self.program, []
+                self.conditional(cmd.get("Else", {}))
+                outer.append(Branch(test, yes, self.program))
+                self.program = outer
+                self.depth -= 1
+                return
+            if test:
+                break
+            cmd = cmd.get("Else", {})
+        self.sequence(cmd.get("Then", []))
 
     def statement(self, stmt):
         line = stmt["Pos"]["Line"]
         cmd = simple(stmt)
         if cmd.get("Type") == "IfClause":
-            while cmd.get("Cond") and not self.condition(cmd["Cond"]):
-                cmd = cmd.get("Else", {})
-            self.sequence(cmd.get("Then", []))
+            self.conditional(cmd)
             return
         ignore = cmd.get("Type") == "BinaryCmd"
         if ignore:
@@ -401,6 +450,8 @@ class Evaluator:
         if not words or words[0] in ("true", ":"):
             return
         if words in (["set", "-f"], ["set", "-o", "noglob"]) and not ignore:
+            if self.depth:
+                raise Keep("conditional shell option")
             self.options.add("noglob")
             return
         replace = words[0] == "exec"
@@ -417,7 +468,7 @@ class Evaluator:
 
     def sequence(self, stmts):
         for stmt in stmts:
-            if self.program and self.program[-1].replace:
+            if self.program and isinstance(self.program[-1], Run) and self.program[-1].replace:
                 raise Keep(f"non-final exec at line {self.program[-1].line}")
             try:
                 self.statement(stmt)
@@ -427,11 +478,11 @@ class Evaluator:
                 raise Keep(f"{error} at line {stmt['Pos']['Line']}") from error
 
 
-def evaluate(text, shell, environment, coreutils):
+def evaluate(text, shell, environment, coreutils, runtime=False):
     try:
         stmts, options = parse(text, shell)
-        evaluator = Evaluator(environment, coreutils, options)
+        evaluator = Evaluator(environment, coreutils, options, runtime)
         evaluator.sequence(stmts)
-        return evaluator.program
+        return evaluator
     except (KeyError, IndexError, TypeError, AttributeError, RecursionError, ValueError):
         raise Keep("unrecognized parser output")
