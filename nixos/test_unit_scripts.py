@@ -723,6 +723,7 @@ esac
             "trap 'echo out' EXIT; x=$(trap 'echo in' EXIT; echo a); echo $x; (echo b); (trap 'echo s $?' EXIT; exit 5) || echo $?",
             "c() { local r=$?; echo \"c$r$1$x\"; return 7; }; trap 'c a; echo $?' EXIT; x=3; exit $x",
             "trap 'exec tool $?' EXIT; exit 4", "trap 'echo a\necho b $?' EXIT; false", "trap 'x=1; echo $x $y' EXIT; y=2",
+            "y=$(set -eu; trap 'echo a; tool fail; echo b' EXIT; : ${x?}); echo $?$y",
             "(trap 'echo $x $?' EXIT; f() { local x=3; exit 4; }; f) | tool copy", "set -e; (trap 'echo $?' EXIT; unset nope; echo \"$nope\")",
             *("set %s\nx=out; unset nope\nf() { local x=in; %s; }\ntrap 'echo \"T$x$?\" >&2; echo shown' EXIT\n%s\necho next $?"
               % (options, end, place)
@@ -1134,7 +1135,7 @@ esac
             "trap 'echo a' EXIT TERM", "trap", "trap -p", "trap \"$x\" EXIT", "trap 'trap - EXIT' EXIT", "trap f EXIT; f() { true; }",
             "f() { true; }; trap f EXIT; f() { false; }", "set -e; trap 'echo a' EXIT; f() { false; }; f >out",
             "x=$(trap 'echo a' EXIT; { exit 3; } >out)", "x=$( (trap 'echo a' EXIT; { exit 3; } >out) )", "tool <(trap 'echo a' EXIT)", "trap 'f() { true; }' EXIT",
-            "(trap 'echo a' EXIT; : $((1/0)))", "y=$(trap 'echo a' EXIT; n='1 b'; exit $n)", "set +e; (trap 'echo a' EXIT; : ${x?})",
+            "(trap 'echo a' EXIT; : $((1/0)))", "y=$(set -e; trap 'echo a' EXIT; : ${x?} || true)", "y=$(trap 'echo a' EXIT; n='1 b'; exit $n)", "set +e; (trap 'echo a' EXIT; : ${x?})",
             "set +e -u; (trap 'echo a' EXIT; true)", "true | { trap 'echo a' EXIT; }", "true | while true; do trap 'echo a' EXIT; break; done",
             "set -x; trap 'echo a' EXIT",
             'if tool; then f() { true; }; fi; f', '(f() { true; }); f', 'for i in a; do f; f() { true; }; done', 'PATH=$(tool); tool',
