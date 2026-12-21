@@ -300,8 +300,12 @@ where
                 self.fields.insert(slot.clone(), fields);
                 self.status
             }
-            Step::Nounset => {
-                self.nounset = true;
+            Step::Nounset(on) => {
+                self.nounset = *on;
+                self.status
+            }
+            Step::Trace(kind, head, words, shell) => {
+                super::trace::print(*kind, head, &self.arguments(words)?, &self.env, shell)?;
                 self.status
             }
             Step::RestoreStatus(slot) => self

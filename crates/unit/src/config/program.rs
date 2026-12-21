@@ -55,7 +55,8 @@ pub enum Step {
     Values(String, String, Vec<Word>),
     Target(String, Vec<Word>),
     TestArgs(Vec<Word>),
-    Nounset,
+    Nounset(bool),
+    Trace(Trace, String, Vec<Word>, String),
     ReadFile(String, Word),
     RestoreStatus(String),
     Special(String, String, Vec<Word>),
@@ -74,6 +75,19 @@ pub struct Parameter {
     pub replacement: Word,
     pub prepare: Vec<Step>,
     pub shell: String,
+}
+
+/// How a line of set -x shows its words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trace {
+    /// The quoted words of a command.
+    Words,
+    /// The quoted value of an assignment. An empty one stays empty.
+    Assign,
+    /// The operands of a [[ test, which are not quoted.
+    Condition,
+    /// The text of a for, case or arithmetic command.
+    Text,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -537,7 +551,20 @@ fn decode_steps(value: &Value, depth: usize, root: &str) -> Option<Vec<Step>> {
             }
             ("target", [dest, Value::Array(args)]) => Step::Target(slot(dest)?, argv(args)?),
             ("test-argv", [Value::Array(args)]) => Step::TestArgs(argv(args)?),
-            ("nounset", []) => Step::Nounset,
+            ("nounset", []) => Step::Nounset(true),
+            ("nounset", [Value::Bool(on)]) => Step::Nounset(*on),
+            ("trace", [kind, head, Value::Array(words), path]) => Step::Trace(
+                match string(kind)? {
+                    "words" => Trace::Words,
+                    "assign" => Trace::Assign,
+                    "cond" => Trace::Condition,
+                    "text" => Trace::Text,
+                    _ => return None,
+                },
+                string(head)?.into(),
+                argv(words)?,
+                shell(path)?,
+            ),
             ("read-file", [dest, path]) => Step::ReadFile(slot(dest)?, word(path)?),
             ("restore-status", [name]) => Step::RestoreStatus(slot(name)?),
             ("special", [dest, kind, Value::Array(args)])
@@ -651,9 +678,11 @@ impl Program {
         fn endings(steps: &[Step], mut ran: bool) -> Result<Option<bool>, ()> {
             for step in steps {
                 let next = match step {
-                    Step::Fields(..) | Step::Parameter(_) | Step::Match(..) | Step::Print(..) => {
-                        Some(true)
-                    }
+                    Step::Fields(..)
+                    | Step::Parameter(_)
+                    | Step::Match(..)
+                    | Step::Print(..)
+                    | Step::Trace(..) => Some(true),
                     Step::Run(Mode::Exec, ..) => None,
                     // A redirect may fail before replacement.
                     Step::Run(Mode::TryExec, ..) => Some(ran),
@@ -781,6 +810,10 @@ mod tests {
             r#"[["fields","@1",[["other","a"]],"/nix/store/bash",0]]"#,
             r#"[["match","x","?","/other/bash"]]"#,
             r#"[["arith","ordinary","2+2"]]"#,
+            r#"[["nounset",1]]"#,
+            r#"[["trace","other","+ ",["a"],"/nix/store/bash"]]"#,
+            r#"[["trace","words","+ ","a","/nix/store/bash"]]"#,
+            r#"[["trace","words","+ ",["a"],"/other/bash"]]"#,
             r#"[["special","@2","PS1",[]]]"#,
             r#"[["printf","%f",["abc"],"/nix/store/bash"]]"#,
             r#"[["param","@1","x","^^","a","",[],"/nix/store/bash"]]"#,

@@ -117,7 +117,7 @@ fn steps(list: &[Step], arch: Personality, all: &impl Fn(&[Sysno]) -> bool) -> b
                     execve,
                 ]) && capture())
         }
-        Step::Match(..) => capture() && all(&[execve]),
+        Step::Match(..) | Step::Trace(..) => capture() && all(&[execve]),
         Step::Parameter(p) => {
             nested(&p.prepare)
                 && (!matches!(
@@ -146,7 +146,7 @@ fn steps(list: &[Step], arch: Personality, all: &impl Fn(&[Sysno]) -> bool) -> b
             if x86 { stat } else { newfstatat },
             if x86 { lstat } else { newfstatat },
         ]),
-        Step::Target(..) | Step::Nounset | Step::RestoreStatus(_) => true,
+        Step::Target(..) | Step::Nounset(_) | Step::RestoreStatus(_) => true,
         Step::Jump(..) | Step::Return(_) | Step::Local(..) | Step::Export(..) | Step::Unset(_) => {
             true
         }
@@ -264,6 +264,7 @@ mod tests {
             for step in [
                 r#"[["printf","%q",["v"],"/nix/store/bash"]]"#,
                 r#"[["match","x","?","/nix/store/bash"]]"#,
+                r#"[["trace","words","+ ",["x"],"/nix/store/bash"]]"#,
                 r#"[["assign",[["param","@1","x","-",[["@2"]],"",[["capture","@2",[]]],"/nix/store/bash"]]]]"#,
             ] {
                 assert!(!permits(step, "pipe2"));

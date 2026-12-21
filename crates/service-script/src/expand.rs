@@ -81,8 +81,9 @@ impl Name {
     }
 }
 
+/// The characters Bash escapes in a quoted part of a pattern.
 pub(super) fn literal_pattern(value: &OsStr) -> OsString {
-    escape(value, b"*?[]!^-#%\\")
+    escape(value, b"*?[]!^-#%\\().:=|")
 }
 
 pub(super) fn literal_replacement(value: &OsStr) -> OsString {

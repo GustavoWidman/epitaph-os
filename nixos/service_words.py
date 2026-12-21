@@ -1,8 +1,10 @@
 """Lower shell words, expansions and substitutions to service steps."""
 
+from contextlib import contextmanager
 import re
 
-from job_script import INHERITED, SPECIAL, Evaluator, Keep, join, parameter
+from job_script import INHERITED, SPECIAL, Keep, join, parameter
+from service_options import Options
 from snippets import literal
 
 
@@ -40,12 +42,25 @@ def is_list(word):
     return isinstance(word, list) and any(isinstance(p, list) and p[0].startswith("%") for p in word)
 
 
-class Words(Evaluator):
+class Words(Options):
     """Expand words, leaving run-time parts in numbered slots.
 
     The class that lowers statements supplies `isolated`, which compiles
     the body of a substitution.
     """
+
+    @contextmanager
+    def simple_expansion(self, unstable=False):
+        """Expand the words of a simple command or test. Substitutions in
+        them ignore errexit whenever the command does. Take a copy of the
+        variables if something later in the command can change them."""
+        saved = self.simple_words, self.snapshot
+        self.simple_words = True
+        self.snapshot |= unstable
+        try:
+            yield
+        finally:
+            self.simple_words, self.snapshot = saved
 
     def change(self, name, value=None):
         for names in self.recording:
@@ -155,7 +170,7 @@ class Words(Evaluator):
             value = join(super().word({"Parts": [part]}, True))
             if part["Type"] in ("SglQuoted", "DblQuoted"):
                 if isinstance(value, str):
-                    value = re.sub(r"[][?*^!#%\\-]", lambda m: "\\" + m[0], value)
+                    value = re.sub(r"[][?*^!#%().:=|\\-]", lambda m: "\\" + m[0], value)
                 else:
                     slot = self.slot()
                     self.program.append(["literal-pattern", slot, value])
@@ -261,7 +276,7 @@ class Words(Evaluator):
         name = parameter(part)
         if part["Type"] == "ArithmExp":
             slot = self.slot()
-            self.program.append(self.arithmetic_step(part["X"], slot))
+            self.program.append(self.arithmetic_step(part, slot))
             return [[slot]]
         if name in ("?", "$", "0", "*"):
             slot = self.slot()
@@ -300,10 +315,11 @@ class Words(Evaluator):
 
 
     def substitution(self, part):
-        try:
-            return super().substitution(part)
-        except Keep:
-            pass
+        if not self.tracing():
+            try:
+                return super().substitution(part)
+            except Keep:
+                pass
         stmts = part.get("Stmts", [])
         if not stmts or any(part.get(k) for k in ("Backquotes", "TempFile", "ReplyVar")):
             raise Keep("command substitution")
@@ -317,7 +333,7 @@ class Words(Evaluator):
             self.program.append(["read-file", slot, redirects[0][2]])
             return [[slot]]
         saved = self.variables.copy()
-        body = self.isolated(stmts, False)
+        body = self.isolated(stmts, self.ignored, substitution=True)
         self.variables = saved
         self.program.append(["capture", slot, body])
         return [[slot]]

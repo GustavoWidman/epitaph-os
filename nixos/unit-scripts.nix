@@ -8,8 +8,10 @@ let
       modules = [
         "snippets"
         "job_script"
+        "service_options"
         "service_words"
         "service_tests"
+        "service_flow"
         "service_program"
         "unit_scripts"
       ];
