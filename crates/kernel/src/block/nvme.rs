@@ -614,7 +614,14 @@ impl Watched for Controller {
             if queue.lock().has(expired) {
                 // It may have ended with its interrupt lost.
                 self.interrupt(index);
-                late |= queue.lock().has(expired);
+                match queue.lock().has(expired) {
+                    true => late = true,
+                    false => log!(
+                        Warning,
+                        "Epitaph nvme{}: a command ended without an interrupt",
+                        self.index
+                    ),
+                }
             }
         }
         if late {

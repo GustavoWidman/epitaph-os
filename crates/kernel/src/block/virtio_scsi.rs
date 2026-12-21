@@ -679,7 +679,13 @@ impl Watched for Host {
             if is_late {
                 // It may have ended with its interrupt lost.
                 self.interrupt(index);
-                late |= queue.lock().has(expired);
+                match queue.lock().has(expired) {
+                    true => late = true,
+                    false => log!(
+                        Warning,
+                        "Epitaph virtio-scsi: a command ended without an interrupt"
+                    ),
+                }
             }
         }
         if late {
