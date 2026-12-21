@@ -1007,6 +1007,8 @@ pub struct Mm {
     space: SplitLock<AddressSpace, Faulted>,
     /// Faults brought many pages that [`Mm::alone`] has not counted.
     has_grown: AtomicBool,
+    /// How many threads run in it.
+    threads: AtomicU32,
     /// The barriers its threads said they would ask for, as the commands of
     /// `membarrier` that say so.
     barriers: AtomicU32,
@@ -1020,6 +1022,7 @@ impl Mm {
             root: space.root().clone(),
             space: SplitLock::new(space),
             has_grown: AtomicBool::new(false),
+            threads: AtomicU32::new(0),
             barriers: AtomicU32::new(0),
             aio: aio::Contexts::new(),
         });
@@ -1183,6 +1186,37 @@ impl Mm {
     }
 }
 
+/// The address space that a thread runs in. The last thread to let go of it
+/// frees its memory, even while someone else has it for a moment, such as who
+/// takes a truncated file's pages out of every address space. So whoever
+/// waited for the process, or needs the memory that its end was to free,
+/// finds it free.
+struct ThreadMm(Arc<Mm>);
+
+impl ThreadMm {
+    fn new(mm: Arc<Mm>) -> ThreadMm {
+        mm.threads.fetch_add(1, Ordering::Relaxed);
+        ThreadMm(mm)
+    }
+}
+
+impl core::ops::Deref for ThreadMm {
+    type Target = Arc<Mm>;
+
+    fn deref(&self) -> &Arc<Mm> {
+        &self.0
+    }
+}
+
+impl Drop for ThreadMm {
+    fn drop(&mut self) {
+        if self.threads.fetch_sub(1, Ordering::AcqRel) == 1 {
+            // The mappings hold files, which go without the lock.
+            drop(self.with(AddressSpace::clear));
+        }
+    }
+}
+
 /// Counts what CPUs noted while they shared the address space before it
 /// goes, which its drop checks against the pages its tables map. Its
 /// threads count that as they leave it, but the last to let go of it may be
@@ -1306,7 +1340,7 @@ impl ThreadSignals {
 /// replace. `None` once the thread has exited.
 #[derive(Default)]
 struct Resources {
-    mm: Option<Arc<Mm>>,
+    mm: Option<ThreadMm>,
     files: Option<Arc<FdTable>>,
     fs: Option<Arc<FsContext>>,
     /// The semaphore operations to take back, once there may be some.
@@ -1322,7 +1356,7 @@ impl Resources {
         namespaces: Arc<Namespaces>,
     ) -> Resources {
         Resources {
-            mm,
+            mm: mm.map(ThreadMm::new),
             files: Some(files),
             fs: Some(fs),
             undo: None,
@@ -1606,7 +1640,7 @@ impl Thread {
     /// The address space of any thread; `None` once it lets go of it on
     /// its way out.
     pub fn live_mm(&self) -> Option<Arc<Mm>> {
-        self.resources.peek().mm.clone()
+        self.resources.peek().mm.as_deref().cloned()
     }
 
     pub fn live_files(&self) -> Option<Arc<FdTable>> {

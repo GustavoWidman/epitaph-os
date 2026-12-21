@@ -99,6 +99,8 @@ pub struct AddressSpace {
     scan_from: u64,
     /// The pages that `MADV_PAGEOUT` sent to swap, to write.
     pushed: Vec<crate::mm::swap::Pushed>,
+    /// Whether [`AddressSpace::clear`] took everything away.
+    is_clear: bool,
 }
 
 /// What a fault could not do without sleeping: read a page into memory,
@@ -207,6 +209,7 @@ impl AddressSpace {
             gaps: Gaps::new(layout.mmap_top),
             scan_from: 0,
             pushed: Vec::new(),
+            is_clear: false,
         })
     }
 
@@ -1098,10 +1101,15 @@ impl AddressSpace {
     }
 }
 
-impl Drop for AddressSpace {
-    /// No CPU translates through the root afterwards, so the tables and
-    /// pages go without a flush.
-    fn drop(&mut self) {
+impl AddressSpace {
+    /// Frees every page and table but the root's, and returns the mappings,
+    /// to be dropped once no lock is held. No CPU translates through the
+    /// root afterwards, so the tables and pages go without a flush. Nothing
+    /// maps anything here again.
+    pub fn clear(&mut self) -> BTreeMap<u64, Vma> {
+        if core::mem::replace(&mut self.is_clear, true) {
+            return BTreeMap::new();
+        }
         self.root.release();
         let mut pages = Resident::default();
         paging::entries(
@@ -1120,6 +1128,16 @@ impl Drop for AddressSpace {
         );
         debug_assert_eq!(pages, self.resident());
         debug_assert_eq!(self.vmas().map(Vma::pages).sum::<u64>(), self.mapped());
+        paging::free_user_tables(self.root.table());
+        self.counts = Counts::default();
+        self.gaps = Gaps::new(self.layout.mmap_top);
+        core::mem::take(&mut self.vmas)
+    }
+}
+
+impl Drop for AddressSpace {
+    fn drop(&mut self) {
+        self.clear();
         paging::free_user_root(self.root.table());
     }
 }

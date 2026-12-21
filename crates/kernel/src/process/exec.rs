@@ -10,7 +10,7 @@ use super::{
     current, persona,
     signal::{self, SI_KERNEL, SI_USER},
     trace::{self, Seal},
-    work, Current, Life, Mm, Pid, Process, Thread,
+    work, Current, Life, Mm, Pid, Process, Thread, ThreadMm,
 };
 use crate::{
     arch::{CurrentArch, TrapFrame, User, UserFrame},
@@ -109,7 +109,8 @@ pub fn execve(
     }
     let mm = Mm::new(image.address_space);
     mm.activate();
-    if let Some(old) = thread.change_resources(|resources| resources.mm.replace(mm)) {
+    if let Some(old) = thread.change_resources(|resources| resources.mm.replace(ThreadMm::new(mm)))
+    {
         process.leave_memory(&old);
     }
     thread

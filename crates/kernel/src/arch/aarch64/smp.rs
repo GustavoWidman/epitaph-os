@@ -55,6 +55,7 @@ pub(super) unsafe fn start_cpu(
     }
     if let Some((params, root)) = BOOT_PAGES.lock().take() {
         frame::free_frames(params, 0);
+        paging::free_user_tables(root);
         paging::free_user_root(root);
     }
     let start = aarch64_secondary_start as *const () as u64;

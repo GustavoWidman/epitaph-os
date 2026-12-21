@@ -641,11 +641,22 @@ fn tables_in(frame: PhysAddr, slots: usize) -> impl Iterator<Item = PhysAddr> {
         .map(CurrentArch::entry_address)
 }
 
-/// Frees a user root and every table of its user half. The frames those
-/// tables map are the caller's to release first.
+/// Frees a user root that [`free_user_tables`] left without tables.
 pub fn free_user_root(root: PhysAddr) {
-    tables_in(root, USER_ROOT_SLOTS).for_each(|table| free_tables(table, LEVELS - 1));
     free_table(root);
+}
+
+/// Frees every table of the user half of `root`, which maps nothing there
+/// afterwards. The caller released the frames they map, and no CPU
+/// translates through the root.
+pub fn free_user_tables(root: PhysAddr) {
+    for entry in &table(root)[..USER_ROOT_SLOTS] {
+        let found = entry.load(Ordering::Relaxed);
+        if CurrentArch::is_present(found) && CurrentArch::is_table(found) {
+            entry.store(0, Ordering::Relaxed);
+            free_tables(CurrentArch::entry_address(found), LEVELS - 1);
+        }
+    }
 }
 
 fn free_tables(table_frame: PhysAddr, level: usize) {

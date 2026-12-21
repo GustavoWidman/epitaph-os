@@ -26,7 +26,7 @@ impl Thread {
         let resources = self.resources.peek();
         match shared {
             Shared::Io => address(self.io_context.get()),
-            Shared::Memory => address(resources.mm.as_ref()),
+            Shared::Memory => address(resources.mm.as_deref()),
             Shared::Files => address(resources.files.as_ref()),
             Shared::Fs => address(resources.fs.as_ref()),
             Shared::Undo => address(resources.undo.as_ref()),
