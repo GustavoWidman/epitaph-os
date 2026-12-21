@@ -620,8 +620,10 @@ impl Output {
             let _ = write!(out, "[{pid}]");
         }
         out.push_str(": ");
-        // Further lines of a message are indented below its first.
-        let indent = out.len() - start;
+        // Further lines of a message are indented below its first, but its
+        // sender chooses how many there are and how long its name is.
+        const DEEPEST: usize = 128;
+        let indent = (out.len() - start).min(DEEPEST);
         for (index, line) in String::from_utf8_lossy(&entry.message)
             .split('\n')
             .enumerate()
