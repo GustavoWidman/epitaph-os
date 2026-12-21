@@ -418,7 +418,7 @@ esac
 
         for body in ["tool <<EOF", "exec >$unknown", "tool >$unknown",
                      "tool <<EOF\n$unknown\nEOF", "tool <<<$(bad)",
-                     "exec 255>out", "tool 3>&2-", "tool {A}>out", "exec {A}>$file {PATH}>out",
+                     "exec 255>out", "tool 3>&2-", "tool {A}>out", "exec {PATH}>out; tool",
                      "{ exec {A}>out; } >out", "{ exec 200>out; } >out", "exec 3>&255",
                      "exec 2>&-", "exec <&-", "x=$(echo 1); exec >&$x", "f() { :; }; f >&-", "exec 3<&word", "exec {A}>&$file",
                      "tool >/dev/tcp/example/1"]:
@@ -706,6 +706,12 @@ esac
                         if process.poll() is None:
                             os.killpg(process.pid, signal.SIGKILL)
 
+    def test_definitions(self):
+        self.differential([
+            *script_cases.DEFINITIONS, *(name.replace("@", '"p q r"') for name in script_cases.NAMES),
+            "set -x; for _ in 1 2; do echo a; done", "((PATH=5)); echo \"$PATH\"", "((HOME=5)); echo \"$HOME\"", "exec {PATH}>out; [ -n \"$PATH\" ] && echo set",
+        ])
+
     def test_pipelines_and_loops(self):
         self.differential([
             'if test -e /; then tool; fi >out',
@@ -822,7 +828,6 @@ esac
     def test_unsupported_runtime(self):
         for body in [
             'f() { f; }; f',
-            'f() { true; }; f() { true; }',
             '((a[1]++))', 'printf "%f" 2', 'echo ~root',
             'cd ""', 'cd .', 'cd dir/..', 'cd ./dir',
             *[f'for i in {pattern}; do echo "$i"; done'
@@ -1028,7 +1033,7 @@ esac
             'for i in a; do (continue); done',
             'for i in a; do echo hi | { break; }; done',
             'for i in a; do x=$(break); done',
-            'f() { true; }; unset f; f', 'echo $((UID))', '((PATH=5))',
+            'f() { true; }; unset f; f', 'echo $((UID))',
             'unset y; tool ${y:-"p q" r}',
             '[[ a =~ (a) ]]', '[[ a =~ "$x" ]]', '[[ a =~ "a" ]]', r'[[ a =~ \. ]]', '[[ a =~ [z-a] ]]', '[[ a =~ a{2} ]]',
             '[[ -t 0 ]]', '[[ -v x ]]', '[[ a || -o errexit ]]', '[[ a =~ é ]]', '[[ a =~ [[:alpha:]] ]]',
@@ -1038,6 +1043,8 @@ esac
             'tool >(tool copy)', 'x=<(true)', 'for i in <(true); do :; done', '[[ -e <(true) ]]', 'a=(<(true)); a+=(b)',
             'set -x; tool <(true)', 'tool $x<(true)', 'x=a:~/b', 'echo x=~', 'echo ~$x', 'echo ~"/a"', 'echo ${x:-~}', '[[ $x == ~ ]]', 'echo ${x^^a}',
             'echo "${x:n++}"', 'tool copy <<END\n${x:1}\nEND', 'echo "${x:(n=2)}"',
+            'if tool; then f() { true; }; fi; f', '(f() { true; }); f', 'for i in a; do f; f() { true; }; done', 'PATH=$(tool); tool',
+            'PATH=/bin; tool', 'HOME=a; echo ~', 'unset HOME', 'if tool; then T=tool; else T=true; fi; $T', 'for _ in a; do echo "$_"; done',
         ]:
             with self.subTest(body=body), self.assertRaises(Keep):
                 convert(PLAIN + body + "\n", SHELL, Closure([self.bin]),

@@ -92,6 +92,8 @@ class Compiler(Arrays):
                 self.assignable(name)
                 if any(k in arg for k in ("Append", "Array", "Index")):
                     raise Keep("complex declaration")
+                if arg.get("Naked") and name in ("HOME", "PATH"):
+                    raise Keep("declaration of an inherited name")
                 value = None if arg.get("Naked") else join(self.word(self.tilde(arg.get("Value", {})), True))
                 values.append((name, value))
                 words.append(name if value is None else join([name, "=", value]))
@@ -112,7 +114,7 @@ class Compiler(Arrays):
                     self.program.append([variant, name, value])
                 if variant == "local" and flagged:
                     self.program.append(["export", name, None])
-                self.change(name)
+                self.change(name, value)
         self.program.extend([["redirect", self.checked, redirects, body]] if redirects else body)
 
     def statement(self, stmt):
@@ -172,8 +174,8 @@ class Compiler(Arrays):
             self.loop(cmd)
         elif kind == "FuncDecl":
             name = cmd["Name"]["Value"]
-            if self.depth or name in self.functions or name in BUILTINS | KEYWORDS:
-                raise Keep("conditional or repeated function definition")
+            if name in BUILTINS | KEYWORDS:
+                raise Keep("function definition")
             self.functions[name] = cmd["Body"]
             self.program.append(["status", 0])
         elif kind == "Block":
@@ -297,8 +299,8 @@ class Compiler(Arrays):
             for key in args:
                 if not isinstance(key, str):
                     raise Keep("dynamic unset")
-                if key in self.functions:
-                    raise Keep("unset function")
+                if key in self.functions or key in ("HOME", "PATH"):
+                    raise Keep("unset function or search path")
                 self.assignable(key)
                 self.change(key)
                 self.program.append(["unset", key])

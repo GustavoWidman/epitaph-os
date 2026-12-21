@@ -143,10 +143,10 @@ class Arrays(Redirects):
                 raise Keep("read option")
             self.emit(["read-fields", array, self.dynamic[array], raw, null, ifs])
             return
+        if not all(isinstance(name, str) for name in names):
+            raise Keep("dynamic read name")
+        names = list(map(self.target, names))
         for name in names or ["REPLY"]:
-            if not isinstance(name, str):
-                raise Keep("dynamic read name")
-            self.assignable(name)
             self.change(name)
         self.emit(["read", raw, null, ifs, names])
 

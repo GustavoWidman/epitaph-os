@@ -170,6 +170,9 @@ class Words(Options):
         text = parts[0].get("Value", "") if parts and parts[0]["Type"] == "Lit" else ""
         if not re.match("~(/|$)", text) or text == "~" and len(parts) > 1:
             return word
+        if "HOME" in self.variables:
+            # Some builds of Bash still use the value it started with.
+            raise Keep("tilde after an assignment to HOME")
         home = {"Type": "ParamExp", "Param": {"Value": "HOME"}}
         rest = [dict(parts[0], Value=text[1:])] if text != "~" else []
         return dict(word, Parts=[{"Type": "DblQuoted", "Parts": [home]}, *rest, *parts[1:]])
@@ -424,8 +427,16 @@ class Words(Options):
         return [[slot]]
 
 
+    def target(self, name):
+        """Where a loop or read stores a value. Bash sets _ again before
+        anything could read it, so that one needs only a slot."""
+        if name == "_":
+            return self.slot()
+        self.assignable(name)
+        return name
+
     def assignable(self, name):
-        if name == "IFS":
+        if name in ("IFS", "HOME", "PATH"):
             return
         if (name in SPECIAL | INHERITED or name.startswith(("BASH_", "LC_", "MONITOR_",
                 "TRIGGER_", "CPU_PRESSURE_", "IO_PRESSURE_", "MEMORY_PRESSURE_"))

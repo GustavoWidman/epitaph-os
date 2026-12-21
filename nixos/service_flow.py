@@ -19,9 +19,9 @@ class Flow(Tests):
 
     def __init__(self, text, environment, coreutils, options, resolve, shell):
         super().__init__(lambda name: environment(name, required_value="nounset" in self.options),
-                         coreutils, Settings(options), True)
+                         lambda name: coreutils(name, self.search_path()), Settings(options), True)
         self.text = text.encode()
-        self.resolve = resolve
+        self.resolve = lambda name: resolve(name, self.search_path())
         self.shell = shell
         self.functions = {}
         self.calls = []
@@ -48,6 +48,13 @@ class Flow(Tests):
         self.remaining = 8192
         self.space = 256 * 1024
 
+    def search_path(self):
+        """The PATH the script has set, or None for that of the unit."""
+        path = self.variables.get("PATH")
+        if path is not None and not isinstance(path, str):
+            raise Keep("dynamic search path")
+        return path
+
     @contextmanager
     def nested(self):
         """Collect the steps emitted in the body of the with statement."""
@@ -63,8 +70,13 @@ class Flow(Tests):
             raise Keep("deeply nested commands")
         self.depth += 1
         previous, self.ignored = self.ignored, ignored
+        known = self.functions.copy()
         with self.nested() as steps:
             self.sequence(statements)
+        for name, body in self.functions.items():
+            if known.get(name) is not body:
+                # The definition need not have run, or not in this shell.
+                self.functions[name] = None
         self.ignored = previous
         self.depth -= 1
         return steps
@@ -178,8 +190,7 @@ class Flow(Tests):
         loop = cmd["Loop"]
         if loop["Type"] != "WordIter" or "InPos" not in loop or cmd.get("Select") or cmd.get("Braces"):
             raise Keep("unsupported for loop")
-        name = loop["Name"]["Value"]
-        self.assignable(name)
+        name = self.target(loop["Name"]["Value"])
         items = []
         self.spawns = False
         for word in map(self.tilde, loop.get("Items", [])):
@@ -218,7 +229,7 @@ class Flow(Tests):
             with self.nested() as head:
                 if name and self.tracing():
                     text = " ".join(map(self.unparsed, cmd["Loop"].get("Items", [])))
-                    self.trace("text", [f"for {name} in {text}"])
+                    self.trace("text", [f"for {cmd['Loop']['Name']['Value']} in {text}"])
             body = head + self.block(cmd.get("Do", []), self.ignored)
             self.loops = outer
             # Each iteration starts with the options of the first.
@@ -261,6 +272,8 @@ class Flow(Tests):
     def call(self, name, args):
         if name in self.calls:
             raise Keep("recursive function")
+        if not self.functions[name]:
+            raise Keep("function which may not be defined")
         previous, self.params = self.params, []
         for arg in args:
             if is_list(arg):
