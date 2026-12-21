@@ -521,6 +521,9 @@ esac
                     if program is None:
                         text = text.replace(os.fsencode(path) + b":", os.fsencode(shell) + b":")
                         text = text.replace(os.fsencode(path), b"bash")
+                        # In captured output an error can follow other text.
+                        text = re.sub(rb"(?<=[^\n\0])" + re.escape(os.fsencode(shell)) + rb": line \d+: (?=[^:\n]+: [^:\n]+$)",
+                                      b"redirection: ", bytes(text), flags=re.M)
                     text = re.sub(rb"(?m) \(os error \d+\)$", b"", bytes(text))
                     # Bash pretty-prints a multi-line substitution in the
                     # diagnostic for an ambiguous redirect.
