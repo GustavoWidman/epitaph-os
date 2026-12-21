@@ -53,11 +53,15 @@ class Arrays(Redirects):
     keeps its first element in the variable, which is what a plain
     expansion of an array means."""
 
+    def absent(self, name):
+        """Whether the shell starts without this name."""
+        return self.environment(name) is None
+
     def declare_dynamic(self, names):
         for name in sorted(names):
             self.assignable(name)
             # An assignment turns an inherited string into an element.
-            if self.environment(name) is not None:
+            if not self.absent(name):
                 raise Keep("array of an inherited name")
             self.loose.add(name)
             slot = self.slot("%")
@@ -168,6 +172,7 @@ class Arrays(Redirects):
             raise Keep("unsupported declaration")
         name = args[1]["Name"]["Value"]
         self.assignable(name)
+        self.absent(name)
         if self.tracing() and not bare:
             raise Keep("trace of an array declaration")
         self.trace("text", [f"{name}=({' '.join(self.unparsed(e) for e in args[1]['Array'].get('Elems', []))})"]

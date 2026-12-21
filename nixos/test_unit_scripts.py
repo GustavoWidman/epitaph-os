@@ -23,6 +23,7 @@ import script_cases
 import service_options
 import service_tests
 import service_words
+from activation_script import compile_script
 from script_cases import Grammar, shrink
 from unit_scripts import Closure, Keep, PHASES, convert, encode, rewrite
 
@@ -31,6 +32,56 @@ SHELL = "/nix/store/bash/bin/bash"
 PLAIN = f"#!{SHELL}\nset -e\n\n"
 STDIN = b"input one\ninput two\n"
 STRICT = f'#!{SHELL}\nset -o errexit\nset -o nounset\nset -o pipefail\n\nexport PATH="$PATH"\n\n'
+
+
+# The wrapper of nixpkgs, with a tool in place of the final link.
+ACTIVATION = """#!@shell@
+
+export PATH="$PATH"
+
+source @library@
+
+systemConfig='@out@'
+
+export PATH=/empty
+for i in @missing@ @package@; do
+    PATH=$PATH:$i/bin:$i/sbin
+done
+
+_status=0
+trap "_status=1 _localstatus=\\$?" ERR
+
+# Ensure a consistent umask.
+umask 0022
+
+@snippets@
+tool link "$(tool "$systemConfig")" >current
+
+exit $_status
+"""
+SNIPPET = """#### Activation script snippet @name@:
+_localstatus=0
+@body@
+
+if (( _localstatus > 0 )); then
+  printf "Activation script snippet '%s' failed (%s)\\n" "@name@" "$_localstatus"
+fi
+
+"""
+
+
+def activation(shell, package, bodies):
+    """A script with some snippets, as the build of a system installs it."""
+    library = package / "lib.sh"
+    library.write_text('warn() {\n    printf "\\033[1;35mwarning:\\033[0m %s\\n" "$*" >&2\n}\n')
+    (package / "sbin").mkdir(exist_ok=True)
+    snippets = "".join(SNIPPET.replace("@name@", f"part{index}").replace("@body@", body)
+                       for index, body in enumerate(bodies))
+    text = ACTIVATION
+    for name, value in (("shell", shell), ("library", library), ("missing", package / "other"), ("package", package),
+                        ("snippets", snippets)):
+        text = text.replace(f"@{name}@", str(value))
+    return text
 
 
 def run_commands(lines, env):
@@ -551,10 +602,15 @@ esac
                 return status, b"".join(clean(out)).replace(os.fsencode(cwd), b"<cwd>"), errors, tree
 
         def compare(body):
-            header = STRICT if body.startswith("#strict\n") else PLAIN
-            script = header.replace(SHELL, shell) + body + "\n"
-            program = convert(script, shell, closure, settings, "ExecStartPre", "", runtime=True)
-            data = encode("", 1, program)
+            if body.startswith("#activation\n"):
+                script = activation(shell, self.bin.parent, body.partition("\n")[2].split("\n#snippet\n"))
+                data = compile_script(script, shell, Closure([self.bin.parent], self.bin if generated else None), "")
+                script, data = (text.replace("@out@", "/nix/store/hash-system") for text in (script, data))
+            else:
+                header = STRICT if body.startswith("#strict\n") else PLAIN
+                script = header.replace(SHELL, shell) + body + "\n"
+                program = convert(script, shell, closure, settings, "ExecStartPre", "", runtime=True)
+                data = encode("", 1, program)
             ours, bash = execute(script, data), execute(script)
             for _ in range(5):
                 if ours == bash or "|" not in body or not re.search("set .*x", body):
@@ -793,6 +849,43 @@ esac
             with self.subTest(body=body), self.assertRaises(Keep):
                 convert(PLAIN + body + "\n", SHELL, Closure([self.bin]),
                         {"Environment": [f"PATH={self.bin}"]}, "ExecStartPre", "", runtime=True)
+
+    def test_activation(self):
+        cases = ["#activation\n" + "\n#snippet\n".join(bodies) for bodies in [
+            ["echo a", "tool a >out"],
+            ["false\necho on", "echo b"], ["echo a", "tool fail\ntool ok"], ["false", "false; true", "echo end"],
+            ["warn 'a b'", 'if [ -f "$systemConfig/a" ]; then false; fi'],
+            ["shared=1", 'echo "$shared$_status$_localstatus"'], ["f() { false; echo in; }", "f\nf || true"],
+            ["exit 3", "echo no"], ["umask 077; echo a >out", "tool ok"], ["PATH=$PATH:/other", "tool $PATH"],
+            ["trap - ERR", "false"], ["cd dir; tool fail", "echo a >out"], ["for i in a b; do tool $i; done", 'echo "$i"'],
+        ]]
+        self.differential(cases, generated=len(cases))
+
+    def test_unsupported_activation(self):
+        shell = shutil.which("bash")
+        closure = Closure([self.bin.parent], self.bin)
+
+        def compile_text(text):
+            return compile_script(text, shell, closure, "script")
+
+        plain = activation(shell, self.bin.parent, ["echo a"])
+        program = compile_text(plain)
+        # Nothing may be at the path which leads the search path.
+        self.assertIs(json.loads(program)[5]["/empty"], False)
+        self.assertIn("@out@", program)
+        # The header replaces the inherited path before anything uses it.
+        self.assertNotIn("PATH", json.loads(program)[5])
+        used = compile_text(plain.replace("systemConfig=", 'x="$PATH"; systemConfig=', 1))
+        self.assertIsNone(json.loads(used)[5]["PATH"])
+        for before, after in [
+            ("echo a", 'echo "$BASH_VERSION"'), ("echo a", "eval 'echo a'"), ("echo a", "/bin/true"), ("echo a", "missing"),
+            ("echo a", "@out@/sw/bin/true"), ("echo a", ": @out@"), ("echo a", "source /other"), ("export PATH=/empty\n", ""),
+            (f"#!{shell}", "#!/bin/other"), (f"#!{shell}", f"#!{shell} -e"), ("echo a", "tool " + "a" * 65536),
+            ("lib.sh", "none.sh"),
+        ]:
+            self.assertIn(before, plain)
+            with self.subTest(before=before, after=after[:40]), self.assertRaises(Keep):
+                compile_text(plain.replace(before, after, 1))
 
     def test_ending_arguments(self):
         self.differential([

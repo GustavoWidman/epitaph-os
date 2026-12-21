@@ -416,12 +416,17 @@ def attach_sources(node, read):
             node["Sourced"] = {"Text": text, "Stmts": statements(text)}
 
 
-def compile_program(text, shell, environment, coreutils, resolve, read):
+def compile_program(text, shell, environment, coreutils, resolve, read, *, script=None):
+    """Lower a service script. `script` has the differences of another kind
+    of script, see activation_script."""
     try:
-        stmts, options = parse(text, shell)
+        stmts, options = script.parse(text, shell) if script else parse(text, shell)
         attach_sources(stmts, read)
         for numeric in (True, False):
             compiler = Compiler(text, environment, coreutils, set(options), resolve, shell, numeric)
+            if script:
+                compiler.opaque = script.opaque
+                compiler.absent = script.absent
             compiler.declare_dynamic(dynamic_arrays(stmts))
             compiler.repeated = repeated_functions(stmts)
             compiler.lines(stmts)

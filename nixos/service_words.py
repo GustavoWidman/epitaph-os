@@ -63,6 +63,8 @@ class Words(Options):
         finally:
             self.simple_words, self.snapshot = saved
 
+    # A text to find in the installed script instead of its real value.
+    opaque = None
     # Whether to rely on names which only ever hold numbers.
     numeric = True
 
@@ -74,7 +76,7 @@ class Words(Options):
         if not (re.fullmatch("-?[0-9]+", value, re.ASCII) if known
                 else value and len(value) == 1 and value[0][0] in self.numbers):
             self.loose.add(name)
-        if known:
+        if known and not (self.opaque and self.opaque in value):
             self.variables[name] = value
 
     def record(self, name):
