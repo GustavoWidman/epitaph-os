@@ -422,7 +422,7 @@ esac
         for body in ["tool <<EOF", "exec >$unknown", "tool >$unknown",
                      "tool <<EOF\n$unknown\nEOF", "tool <<<$(bad)",
                      "exec 255>out", "tool 3>&2-", "tool {A}>out", "exec {PATH}>out; tool",
-                     "{ exec {A}>out; } >out", "{ exec 200>out; } >out", "exec 3>&255",
+                     "{ exec {A}>out; } >out", "A=10; { exec {A}>&-; } >out", "{ exec 200>out; } >out", "exec 3>&255",
                      "exec 2>&-", "exec <&-", "x=$(echo 1); exec >&$x", "f() { :; }; f >&-", "exec 3<&word", "exec {A}>&$file",
                      "tool >/dev/tcp/example/1"]:
             with self.subTest(body=body), self.assertRaises(Keep):
