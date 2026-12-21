@@ -84,7 +84,8 @@ impl Target {
                 }
                 true
             }
-            "CONNMARK" => fields.u8(12) <= 2,
+            // The direction of the shift and its width.
+            "CONNMARK" if info.revision == 2 => fields.u8(12) <= 1 && fields.u8(13) < 32,
             "REJECT" => fields.u32(0) <= 8,
             _ => true,
         };
@@ -123,27 +124,30 @@ impl Target {
     fn connection_mark(&self, fields: &Fields, context: &mut Context) {
         const SET: u8 = 0;
         const SAVE: u8 = 1;
+        const RESTORE: u8 = 2;
         let Some(conn) = context.meta.track.conn.clone() else {
             return;
         };
         let (value, of_conn, of_packet) = (fields.u32(0), fields.u32(4), fields.u32(8));
-        let (left, bits) = match self.info.revision {
-            2 => (fields.u8(13) == 0, u32::from(fields.u8(14))),
-            _ => (true, 0),
+        // `struct xt_connmark_tginfo2` has the shift before the mode.
+        let (left, bits, mode) = match self.info.revision {
+            2 => (fields.u8(12) == 0, u32::from(fields.u8(13)), fields.u8(14)),
+            _ => (true, 0, fields.u8(12)),
         };
         let shift = |mark: u32| match left {
             true => mark.checked_shl(bits).unwrap_or(0),
             false => mark.checked_shr(bits).unwrap_or(0),
         };
         let old = conn.mark.load(Relaxed);
-        let new = match fields.u8(12) {
+        let new = match mode {
             SET => shift(old & !of_conn ^ value),
             SAVE => old & !of_conn ^ shift(context.meta.mark & of_packet),
-            _ => {
+            RESTORE => {
                 let restored = shift(old & of_conn);
                 context.meta.mark = context.meta.mark & !of_packet ^ restored;
                 return;
             }
+            _ => return,
         };
         if new != old {
             conn.mark.store(new, Relaxed);

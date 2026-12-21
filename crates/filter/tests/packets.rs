@@ -6,9 +6,9 @@ use std::{net::IpAddr, time::Duration};
 
 use abi::Errno;
 use common::{
-    datagram, ends, equals, expression, extension, hook, load, masquerading, packet, payload, tcp,
-    to_port, udp, verdict, Batch, World, ACCEPT, ACK, CONTINUE, DROP, GOTO, INSIDE, JUMP, OUTSIDE,
-    RETURN, ROUTER, RST, SYN,
+    datagram, ends, equals, expression, extension, hook, load, masquerading, meta, packet, payload,
+    tcp, to_port, udp, verdict, Batch, World, ACCEPT, ACK, CONTINUE, DROP, GOTO, INSIDE, JUMP,
+    OUTSIDE, RETURN, ROUTER, RST, SYN,
 };
 use filter::{
     context::{family, Hook, Meta, Reject, State},
@@ -768,4 +768,47 @@ fn only_netlink_insertions_count_as_inserts() {
     other.space.settings.set(Setting::Max, 1);
     assert!(insert().is_ok());
     assert_eq!(other.space.statistics.own().insert.load(Relaxed), 1);
+}
+
+#[test]
+fn a_mark_goes_to_the_connection_and_back() {
+    const MARK: u32 = 3;
+    const SAVE: u8 = 1;
+    const RESTORE: u8 = 2;
+    let mark = |value: u32| {
+        let mut info = value.to_ne_bytes().to_vec();
+        info.extend(u32::MAX.to_ne_bytes());
+        extension("target", "MARK", 2, &info)
+    };
+    // The direction and width of the shift come before the mode in revision 2.
+    let connmark = |mode| {
+        let mut info = [0; 16];
+        info[4..12].fill(0xff);
+        info[14] = mode;
+        extension("target", "CONNMARK", 2, &info)
+    };
+    let mut world = World::new();
+    world.load(
+        &Batch::new(family::IPV4)
+            .table()
+            .base("f", "filter", (hook::FORWARD, FILTER), DROP)
+            .rule(
+                "f",
+                &[mark(0x42), connmark(SAVE), mark(7), connmark(RESTORE)],
+            )
+            .rule(
+                "f",
+                &[
+                    meta(MARK),
+                    equals(&0x42_u32.to_ne_bytes()),
+                    verdict(ACCEPT, None),
+                ],
+            )
+            .end(),
+    );
+    let mut packet = datagram(udp(client(1000), server(53), b"a"));
+    assert_eq!(
+        world.forward(&mut packet, &INSIDE, &OUTSIDE),
+        Outcome::Accept
+    );
 }
