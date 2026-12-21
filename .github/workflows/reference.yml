@@ -47,8 +47,16 @@ jobs:
             artifact: -2
           - root: disk
             suffix: " (other boots)"
-            filters: --skip boot::swap --skip boot::store --skip boot::disk
+            filters: >-
+              --skip boot::swap --skip boot::store --skip boot::disk
+              --skip boot::nixos --skip boot::nixos-mixed
+              --skip boot::nixos-mixed-bash --skip boot::nixos-fallback
+              --skip boot::nixos-beside
             artifact: -other
+          - root: disk
+            suffix: " (nixos)"
+            filters: nixos nixos-mixed nixos-mixed-bash nixos-fallback nixos-beside
+            artifact: -nixos
           - root: disk
             suffix: " (store and disk)"
             filters: store disk
