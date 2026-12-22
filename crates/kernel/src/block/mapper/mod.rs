@@ -460,6 +460,14 @@ impl Mapped {
         Ok(told)
     }
 
+    /// Has the last close remove the disk, which someone had open, and removes
+    /// it here if that close came before it could know. Fails as
+    /// [`Mapped::remove`] does while the disk stays.
+    fn remove_once_closed(self: &Arc<Self>) -> Result<bool, Errno> {
+        self.remove_on_close.store(true, Ordering::Release);
+        self.remove(&[], true)
+    }
+
     /// Removes the disk once its last user is gone, if that was asked for.
     /// The caller has the disk's opens locked.
     pub(super) fn last_close(self: &Arc<Self>) {
@@ -558,6 +566,11 @@ impl Mapped {
 
     pub fn test_message(&self, words: &str) -> Result<(), Errno> {
         self.message(0, words)
+    }
+
+    /// Removes every disk, those that are open with their last close.
+    pub fn test_remove_all() {
+        control::remove_all(true);
     }
 
     /// The table as programs see it.
