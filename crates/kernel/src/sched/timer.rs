@@ -110,9 +110,26 @@ pub fn arm(deadline: Instant, expiry: Arc<dyn Expiry>) -> TimerKey {
     percpu::this().sched.lock().add_timer(deadline, expiry)
 }
 
+/// [`arm`] on every CPU, each with an `expiry` of its own.
+pub fn arm_everywhere(deadline: Instant, expiry: impl Fn() -> Arc<dyn Expiry>) {
+    for cpu in percpu::online().iter().filter_map(percpu::get) {
+        let expiry = expiry();
+        let mut sched = cpu.sched.lock();
+        sched.insert_timer(deadline, expiry);
+    }
+    // Each sets its own timer for what it has.
+    super::rearm_timers();
+}
+
 impl CpuSched {
     /// [`arm`] for the CPU whose state this is, the calling one.
     pub(super) fn add_timer(&mut self, deadline: Instant, expiry: Arc<dyn Expiry>) -> TimerKey {
+        let key = self.insert_timer(deadline, expiry);
+        self.arm();
+        key
+    }
+
+    fn insert_timer(&mut self, deadline: Instant, expiry: Arc<dyn Expiry>) -> TimerKey {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let key = TimerKey {
             deadline,
@@ -120,7 +137,6 @@ impl CpuSched {
             cpu: self.id,
         };
         self.timers.insert(key, expiry);
-        self.arm();
         key
     }
 }

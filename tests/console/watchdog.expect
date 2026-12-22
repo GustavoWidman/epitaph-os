@@ -1,0 +1,15 @@
+# Once a number of seconds is written to the watchdog, the machine resets that
+# long after, and half a minute later. A new number or a 0 comes before that.
+boot default
+kernel epitaph
+options loglevel=4
+expect # $
+send w=/proc/sys/kernel/epitaph_watchdog; cat $w; echo 1 > $w; echo 300 > $w; sleep 2; cat $w; echo 0 > $w; cat $w
+expect ^0$
+expect ^29\d$
+expect ^0$
+timeout 45
+send echo 1 > $w; sleep 5; cat $w; echo waits
+expect ^2\d$\n^waits$
+expect ^Epitaph resets, as PID 1 no longer says that it runs$
+reset

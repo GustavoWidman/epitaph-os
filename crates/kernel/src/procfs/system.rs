@@ -764,6 +764,10 @@ static SYS_KERNEL: Table = Table {
         ),
         ("domainname", Entry::Name(|uts| &uts.domain)),
         ("epitaph_trial", Entry::Control(trial::left, set_trial)),
+        (
+            "epitaph_watchdog",
+            Entry::Control(trial::watchdog_left, set_watchdog),
+        ),
         ("hostname", Entry::Name(|uts| &uts.host)),
         (
             "io_uring_disabled",
@@ -1080,6 +1084,12 @@ fn set_panic_timeout(text: &[u8]) -> vfs::Result<()> {
 fn set_trial(text: &[u8]) -> vfs::Result<()> {
     process::require(Capability::SysAdmin)?;
     trial::set(number(text)?);
+    Ok(())
+}
+
+fn set_watchdog(text: &[u8]) -> vfs::Result<()> {
+    process::require(Capability::SysAdmin)?;
+    trial::set_watchdog(number(text)?);
     Ok(())
 }
 
