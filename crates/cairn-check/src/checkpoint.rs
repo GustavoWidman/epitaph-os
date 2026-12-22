@@ -50,13 +50,13 @@ impl Prefix {
             let root = Pointer::decode(&b[32..]);
             let mut valid = true;
             for (ok, reason) in [
-                (&b[..8] == b"CAIRN004", "magic"),
-                (checksum(&b[..136]) == word(&b[136..]), "checksum"),
+                (&b[..8] == b"CAIRN005", "magic"),
+                (checksum(&b[..152]) == word(&b[152..]), "checksum"),
                 (
                     !b[72..136].iter().skip_while(|&&v| v != 0).any(|&v| v != 0),
                     "label",
                 ),
-                (b[140..].iter().all(|&v| v == 0), "padding"),
+                (b[156..].iter().all(|&v| v == 0), "padding"),
                 (generation > 0, "generation"),
                 (long(&b[16..]) >= 2, "object counter"),
                 (word(&b[24..]) < RING, "log head"),
@@ -102,6 +102,7 @@ impl Prefix {
         let state = &mut self.state;
         state.end = blocks;
         state.next = long(&b[16..]);
+        state.secret = [long(&b[136..]), long(&b[144..])];
         state.node(scan, Pointer::decode(&b[32..]), (0, 0, 0), None, None);
         state.changed.insert(1);
         state.validate("checkpoint", scan.report);

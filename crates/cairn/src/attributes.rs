@@ -26,10 +26,14 @@ fn item(name: &[u8], value: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// The items of all the attributes that a new object has.
-pub(super) fn items(id: u64, attributes: &[(&[u8], &[u8])]) -> Result<Vec<(Key, Vec<u8>)>> {
+pub(super) fn items(
+    secret: &[u8; 16],
+    id: u64,
+    attributes: &[(&[u8], &[u8])],
+) -> Result<Vec<(Key, Vec<u8>)>> {
     let mut items: Vec<(Key, Vec<u8>)> = Vec::with_capacity(attributes.len());
     for (name, value) in attributes {
-        let mut key = Key(id, ATTRIBUTE, names::hash(&[name]));
+        let mut key = Key(id, ATTRIBUTE, names::hash(secret, name));
         while items.iter().any(|(other, _)| *other == key) {
             key.2 += 1;
         }
@@ -40,7 +44,7 @@ pub(super) fn items(id: u64, attributes: &[(&[u8], &[u8])]) -> Result<Vec<(Key, 
 
 impl<D: Device> Volume<D> {
     fn attribute_slot(&self, id: u64, name: &[u8]) -> core::result::Result<Key, Option<Key>> {
-        self.slot(Key(id, ATTRIBUTE, names::hash(&[name])), |v| {
+        self.slot(Key(id, ATTRIBUTE, names::hash(&self.secret, name)), |v| {
             parse(v).is_ok_and(|(other, _)| other == name)
         })
     }

@@ -8,7 +8,7 @@ use core::{
 };
 
 use abi::{Errno, FallocFlags, Pod, Statx, Timespec};
-use cairn::{Device, Volume, BLOCK};
+use cairn::{Device, Format, Volume, BLOCK};
 use vfs::{
     ahead::Nearby, flags::STATX_DIOALIGN, FileSystem, Inode, NodeKind, RenameMode, SetAttr,
     TimeSet, TrimRange, WriteAt, PAGE_SIZE,
@@ -250,8 +250,14 @@ fn mount(sectors: Sectors) -> Result<(Arc<cairnfs::CairnFs>, Arc<Fragile>), &'st
 }
 
 fn empty() -> Result<Sectors, &'static str> {
-    let volume = Volume::format(Sectors::default(), [7; 16], b"test", 1)
-        .map_err(|_| "the volume was not made")?;
+    let format = Format {
+        uuid: [7; 16],
+        label: b"test",
+        secret: [1; 16],
+        now: 1,
+    };
+    let volume =
+        Volume::format(Sectors::default(), &format).map_err(|_| "the volume was not made")?;
     Ok(volume.into_device())
 }
 

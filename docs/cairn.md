@@ -156,7 +156,7 @@ The first three rows are averages from the [prototype](#the-prototype). A durabi
 
 ## The format
 
-This section specifies version `CAIRN004`. Integers are unsigned, little endian, with widths in bits. Fields are consecutive without alignment. Checksums are CRC-32C (iSCSI, reflected polynomial 0x82f63b78, initial and final XOR 0xffffffff). Block and sector numbers start at zero. A block is 4,096 bytes and a sector 512 bytes.
+This section specifies version `CAIRN005`. Integers are unsigned, little endian, with widths in bits. Fields are consecutive without alignment. Checksums are CRC-32C (iSCSI, reflected polynomial 0x82f63b78, initial and final XOR 0xffffffff). Block and sector numbers start at zero. A block is 4,096 bytes and a sector 512 bytes.
 
 ### Checkpoint
 
@@ -164,7 +164,7 @@ Blocks 0 and 1 each contain a superblock. Format writes slot 0 at generation 1 a
 
 | Byte | Width | Field |
 | ---: | ---: | --- |
-| 0 | 64 | ASCII `CAIRN004` |
+| 0 | 64 | ASCII `CAIRN005` |
 | 8 | 64 | Positive checkpoint generation |
 | 16 | 64 | Next unused object number, at least 2 |
 | 24 | 32 | First log sector relative to sector 16, below 524,288 |
@@ -173,7 +173,8 @@ Blocks 0 and 1 each contain a superblock. Format writes slot 0 at generation 1 a
 | 48 | 64 | Free-space index link |
 | 56 | 128 | UUID |
 | 72 | 512 | Label, filled up with zeros |
-| 136 | 32 | Checksum of bytes 0 through 135 |
+| 136 | 128 | Secret of the hashes |
+| 152 | 32 | Checksum of bytes 0 through 151 |
 
 The rest of each superblock is zero. A tree pointer is a block (32), checksum (32) of the whole four-block node and generation (64), positive and at most that of its parent. A map link is a block (32) and checksum (32) of one whole block.
 
@@ -219,7 +220,7 @@ A leaf entry is a key, length (32, at most 4,096) and that many value bytes. Obj
 
 Times are signed nanoseconds since 1970, which reach from 1677 to 2262.
 
-The hash is FNV-1a starting at 0xcbf29ce484222325, XOR each byte then multiply by 0x100000001b3 modulo 2⁶⁴. An argument made of one holds its upper 55 bits in bits 7 through 61 and a slot in bits 0 through 6. Items whose hashes agree have different slots, and an item keeps its slot while it exists, though others may go. So the argument of a NAME item is the position of the name in its directory: `readdir` can go on from one after any change to the others, and it leaves two values of a file offset free for `.` and `..`.
+The hash is SipHash-2-4 with the secret of the superblock as its key, random bits from when the volume was made. So nobody can find 128 names that share a hash with another and keep it out of a directory. An argument made of one holds its upper 55 bits in bits 7 through 61 and a slot in bits 0 through 6. Items whose hashes agree have different slots, and an item keeps its slot while it exists, though others may go. So the argument of a NAME item is the position of the name in its directory: `readdir` can go on from one after any change to the others, and it leaves two values of a file offset free for `.` and `..`.
 
 Names contain 1 through 255 bytes, exclude slash and NUL and cannot be `.` or `..`. They are unique within a directory. Names of attributes contain 1 through 255 bytes, exclude NUL and are unique for their object. Every NAME item has a PARENT item of the child that names the same directory and name, and the other way round. A directory has one link and one name. The root has one link, no name and no PARENT item. The links of any other object are its names. An object other than the root has no names exactly if it is an orphan, and then it has an ORPHAN item. The parent chain of every named object reaches the root. Only directories hold NAME items.
 

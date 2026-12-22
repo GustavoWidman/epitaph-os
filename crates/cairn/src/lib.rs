@@ -37,12 +37,12 @@ const LOG: u32 = 65536 * SECTORS;
 const BASE: u32 = 2 + LOG / SECTORS;
 /// Bytes of the name of a volume.
 pub const LABEL: usize = 64;
-const SUPER_SIZE: usize = 56 + 16 + LABEL;
+const SUPER_SIZE: usize = 56 + 16 + LABEL + 16;
 const RECORD_HEADER: usize = 4 + 8 + 4; // length, generation, previous checksum
 const RECORD_OVERHEAD: usize = RECORD_HEADER + 4; // trailing checksum
 /// How much goes to the disk in one write of the log or of cached blocks.
 const PIECE: usize = 1 << 20;
-const MAGIC: &[u8; 8] = b"CAIRN004";
+const MAGIC: &[u8; 8] = b"CAIRN005";
 
 pub use cairn_device::{Device, Error, Result};
 
@@ -203,6 +203,7 @@ struct Super {
     space: [u8; 8],
     uuid: [u8; 16],
     label: [u8; LABEL],
+    secret: [u8; 16],
 }
 
 impl Super {
@@ -222,6 +223,7 @@ impl Super {
         let space = take(&mut bytes, 8)?.try_into().unwrap();
         let uuid = take(&mut bytes, 16)?.try_into().unwrap();
         let label = take(&mut bytes, LABEL)?.try_into().unwrap();
+        let secret = take(&mut bytes, 16)?.try_into().unwrap();
         if u32le(&mut bytes)? != crc(&buf[..SUPER_SIZE]) || bytes.iter().any(|&b| b != 0) {
             return Err(Error::Corrupt);
         }
@@ -233,8 +235,22 @@ impl Super {
             space,
             uuid,
             label,
+            secret,
         })
     }
+}
+
+/// What a new volume starts with.
+#[derive(Clone, Copy, Debug)]
+pub struct Format<'a> {
+    pub uuid: [u8; 16],
+    /// Up to [`LABEL`] bytes without a zero.
+    pub label: &'a [u8],
+    /// Random bits for the hashes of names. Who knows them can make names
+    /// that keep others out of a directory.
+    pub secret: [u8; 16],
+    /// The time, in nanoseconds since 1970.
+    pub now: i64,
 }
 
 /// What the first superblock of a device says of its volume, if it looks
@@ -477,6 +493,7 @@ pub struct Volume<D> {
     given: u64,
     uuid: [u8; 16],
     label: [u8; LABEL],
+    secret: [u8; 16],
     /// What the caller has promised to store and has not yet. Changes that
     /// need its room fail with [`Error::Full`].
     pub promised: Promise,
@@ -506,23 +523,26 @@ impl<D: Device> Volume<D> {
             given: 0,
             uuid: [0; 16],
             label: [0; LABEL],
+            secret: [0; 16],
             promised: Promise::default(),
             now: 0,
         })
     }
 
     /// Makes an empty volume on a device, which loses all that it has. The
-    /// superuser owns the root directory, made at the time `now`.
-    pub fn format(disk: D, uuid: [u8; 16], label: &[u8], now: i64) -> Result<Self> {
+    /// superuser owns the root directory.
+    pub fn format(disk: D, format: &Format<'_>) -> Result<Self> {
+        let label = format.label;
         if label.len() > LABEL || label.contains(&0) {
             return Err(Error::Invalid);
         }
         let mut fs = Self::empty(disk)?;
-        fs.uuid = uuid;
+        fs.uuid = format.uuid;
         fs.label[..label.len()].copy_from_slice(label);
-        fs.now = now;
+        fs.secret = format.secret;
+        fs.now = format.now;
         fs.disk.write(0, &[0; 3 * BLOCK])?;
-        let root = New::of(Kind::Directory, 0o755).inode(1, 0, now);
+        let root = New::of(Kind::Directory, 0o755).inode(1, 0, format.now);
         fs.tree.set(Key(ROOT, INODE, 0), Some(root.encode()))?;
         fs.checkpoint()?;
         Ok(fs)
@@ -626,6 +646,7 @@ impl<D: Device> Volume<D> {
         fs.head = header.head;
         fs.uuid = header.uuid;
         fs.label = header.label;
+        fs.secret = header.secret;
         fs.space.load(&mut fs.disk, &mut &header.space[..])?;
         fs.tree.load(&mut fs.disk, &fs.space, header.root)?;
         fs.replay()?;
@@ -945,6 +966,7 @@ impl<D: Device> Volume<D> {
         self.space.save(&mut self.disk, &mut header)?;
         header.extend(self.uuid);
         header.extend(self.label);
+        header.extend(self.secret);
         debug_assert_eq!(header.len(), SUPER_SIZE);
         header.extend(crc(&header).to_le_bytes());
         header.resize(BLOCK, 0);
