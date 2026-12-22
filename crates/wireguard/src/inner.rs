@@ -84,10 +84,26 @@ pub fn outer_class(class: u8) -> u8 {
     }
 }
 
-/// Whether a packet of `inner` has to be marked as congested, because the
-/// one around it was.
-pub fn marks(outer: u8, inner: u8) -> bool {
-    outer & ECN == CONGESTED && inner & ECN != 0
+/// Marks `packet`, which came in one of the class `outer`, as congested if
+/// that one was and if its own sender understands it.
+pub fn mark(outer: u8, packet: &mut [u8]) {
+    let Some([first, second, ..]) = packet.first_chunk_mut::<IPV4_HEADER>() else {
+        return;
+    };
+    let v4 = *first >> 4 == 4;
+    let shift = if v4 { 0 } else { 4 };
+    let ecn = *second >> shift & ECN;
+    if outer & ECN != CONGESTED || ecn == 0 {
+        return;
+    }
+    *second |= CONGESTED << shift;
+    if v4 {
+        // RFC 1624: the checksum loses what its sum gains.
+        let gained = u32::from(CONGESTED - ecn);
+        let sum = u32::from(u16::from_be_bytes([packet[10], packet[11]])) + 0xffff - gained;
+        let sum = (sum & 0xffff) + (sum >> 16);
+        packet[10..12].copy_from_slice(&(sum as u16).to_be_bytes());
+    }
 }
 
 #[cfg(test)]
@@ -141,13 +157,35 @@ mod tests {
         assert_eq!(read(&[], 0), Err(Dishonest::Type));
     }
 
+    /// The sum of an IPv4 header, whose checksum is right if this is.
+    fn sum(header: &[u8]) -> u32 {
+        let words = header.chunks(2).map(|word| [word[0], word[1]]);
+        let sum: u32 = words.map(|word| u32::from(u16::from_be_bytes(word))).sum();
+        (sum & 0xffff) + (sum >> 16)
+    }
+
     #[test]
     fn congestion_passes_through() {
         assert_eq!([0xb8, 0xb9, 0xba, 0xbb].map(outer_class), [0, 1, 2, 2]);
-        assert_eq!(
-            [0, 1, 2, 3].map(|inner| marks(3, inner)),
-            [false, true, true, true]
-        );
-        assert!(![0, 1, 2, 3].iter().any(|&inner| marks(2, inner)));
+        for (outer, ecn) in (0..4).flat_map(|outer| (0..4).map(move |ecn| (outer, ecn))) {
+            let marked = if outer == 3 && ecn != 0 { 3 } else { ecn };
+            for id in [0u16, 0x4321, 0xba46, 0xba47, 0xffff] {
+                let mut v4 = [0; 20];
+                v4[..6].copy_from_slice(&[0x45, 0xb8 | ecn, 0, 20, (id >> 8) as u8, id as u8]);
+                let checksum = !(sum(&v4) as u16);
+                v4[10..12].copy_from_slice(&checksum.to_be_bytes());
+                mark(outer, &mut v4);
+                assert_eq!(read(&v4, 20).unwrap().class, 0xb8 | marked);
+                assert_eq!(sum(&v4), 0xffff);
+            }
+            let mut v6 = [0; 40];
+            v6[..2].copy_from_slice(&[0x6b, 0x8f | ecn << 4]);
+            mark(outer, &mut v6);
+            assert_eq!(read(&v6, 40).unwrap().class, 0xb8 | marked);
+            assert_eq!(v6[1] & 0xf, 0xf);
+            assert_eq!(v6[2..], [0; 38]);
+        }
+        mark(3, &mut [0x45; 19]);
+        mark(3, &mut []);
     }
 }
