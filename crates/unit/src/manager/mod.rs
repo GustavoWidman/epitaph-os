@@ -1206,6 +1206,7 @@ impl<F: Files> Manager<F> {
     fn report_load(&mut self, unit: UnitId) {
         if self.units[unit].unit.transient {
             self.transient.insert(unit);
+            self.suspects.insert(unit);
         } else {
             self.transient.remove(&unit);
         }

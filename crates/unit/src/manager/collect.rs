@@ -33,11 +33,11 @@ impl<F: Files> Manager<F> {
     }
 
     /// Whether units like this one get new names for as long as the machine
-    /// runs, as mounts, devices and instances do. Of units with a file of their
-    /// own there are only so many.
+    /// runs, as mounts, devices, instances and transient units do. Of others
+    /// with a file of their own there are only so many.
     pub(super) fn is_passing(&self, unit: UnitId) -> bool {
         let config = &self.units[unit].unit;
-        config.source.is_none() || config.name.instance().is_some()
+        config.source.is_none() || config.transient || config.name.instance().is_some()
     }
 
     /// Has a unit looked at that went down or was not to run at all.
@@ -72,6 +72,21 @@ impl<F: Files> Manager<F> {
         self.config(unit).deps.values().flatten().any(is_other) || wants.iter().any(is_other)
     }
 
+    /// Adds the units that keep one of `idle` and are idle too: two that depend
+    /// on each other may have ended one after the other.
+    fn with_idle_dependents(&self, mut idle: BTreeSet<UnitId>) -> BTreeSet<UnitId> {
+        let mut next: Vec<UnitId> = idle.iter().copied().collect();
+        while let Some(unit) = next.pop() {
+            for &other in self.units[unit].edges.values().flatten() {
+                let may_go = self.is_passing(other) && self.is_idle(other);
+                if may_go && self.declares(other, unit) && idle.insert(other) {
+                    next.push(other);
+                }
+            }
+        }
+        idle
+    }
+
     /// Of `idle`, those that no other unit depends on. A circle of them does
     /// not keep itself.
     fn unneeded(&self, mut idle: BTreeSet<UnitId>) -> BTreeSet<UnitId> {
@@ -92,27 +107,19 @@ impl<F: Files> Manager<F> {
     }
 
     pub(super) fn collect(&mut self) {
-        // One that ended keeps its state for a client's reference, but not
-        // the pipes of whoever started it.
-        for &id in &self.transient {
-            let active = self.active(id);
-            let entry = &mut self.units[id];
-            if entry.job.is_none() && entry.nop_job.is_none() && active.is_down() {
-                if let State::Service(service) = &mut entry.state {
-                    service.streams = Default::default();
-                }
-            }
-        }
         loop {
-            let suspects = std::mem::take(&mut self.suspects);
-            let (mut idle, busy): (BTreeSet<UnitId>, BTreeSet<UnitId>) = suspects
-                .into_iter()
-                .filter(|&unit| self.units.get(unit).is_some())
-                .partition(|&unit| self.is_idle(unit));
-            // Those are looked at again until they have ended.
+            let mut suspects = std::mem::take(&mut self.suspects);
+            suspects.retain(|&unit| self.units.get(unit).is_some());
+            for &unit in &suspects {
+                self.drop_streams(unit);
+            }
+            let (idle, mut busy): (BTreeSet<UnitId>, BTreeSet<UnitId>) =
+                suspects.into_iter().partition(|&unit| self.is_idle(unit));
+            // Those are looked at again until they have ended. A passing one
+            // that runs becomes a suspect when it goes down.
+            busy.retain(|&unit| self.active(unit).is_down() || !self.is_passing(unit));
             self.suspects = busy;
-            let transient = self.transient.iter().copied();
-            idle.extend(transient.filter(|&unit| self.is_idle(unit)));
+            let mut idle = self.with_idle_dependents(idle);
             for (unit, _) in self.references.keys() {
                 idle.remove(unit);
             }
@@ -126,6 +133,18 @@ impl<F: Files> Manager<F> {
                 }
             }
             self.forget(&gone);
+        }
+    }
+
+    /// One that ended keeps its state for a client's reference, but not the
+    /// pipes of whoever started it.
+    fn drop_streams(&mut self, unit: UnitId) {
+        let is_down = self.active(unit).is_down();
+        let entry = &mut self.units[unit];
+        if let State::Service(service) = &mut entry.state {
+            if is_down && entry.job.is_none() && entry.nop_job.is_none() {
+                service.streams = Default::default();
+            }
         }
     }
 

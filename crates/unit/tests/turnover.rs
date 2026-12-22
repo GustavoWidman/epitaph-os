@@ -126,6 +126,25 @@ fn instances_leave_nothing_behind() {
     });
 }
 
+/// Each keeps the other until both have ended.
+#[test]
+fn two_that_want_each_other_leave_nothing_behind() {
+    let unit = |other: &str| {
+        format!("[Unit]\nDefaultDependencies=no\nWants={other}@%i.service\n[Service]\nExecStart=/daemon")
+    };
+    let (left, right) = (unit("right"), unit("left"));
+    let mut world = World::new(&[("left@.service", &left), ("right@.service", &right)]);
+    leaves_nothing(&mut world, |world, number| {
+        world.start(&format!("left@{number}.service"));
+        for side in ["left", "right"] {
+            let name = format!("{side}@{number}.service");
+            assert_eq!(world.state(&name), "active (running)");
+            world.exit(&name, Exit::SUCCESS);
+            world.pass(1.0);
+        }
+    });
+}
+
 #[test]
 fn requests_for_what_is_not_there_leave_nothing_behind() {
     let mut world = World::new(&[]);
