@@ -1905,3 +1905,12 @@ fn lines_with_a_plus_are_the_oldest() {
         );
     }
 }
+
+#[test]
+fn short_full_names_the_day_and_the_zone() {
+    let mut out = String::new();
+    let entry = entry("web.service", 6, "hello");
+    let output = Output::parse("short-full").unwrap();
+    output.print(&entry, &identity(), 9, false, &mut out);
+    assert_eq!(out, "Tue 2026-12-15 04:55:28 UTC box prog[42]: hello\n");
+}

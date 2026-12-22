@@ -8,7 +8,7 @@ use std::rc::Rc;
 use crate::config::exec::LogRate;
 use crate::manager::{Clock, Pid};
 use crate::value::{Usec, SEC};
-use crate::zone::Zone;
+use crate::zone::{Zone, DAY};
 
 mod attribution;
 pub use attribution::{Attribution, Description};
@@ -720,6 +720,7 @@ pub use crate::pattern::matches;
 pub enum Output {
     #[default]
     Short,
+    ShortFull,
     ShortIso,
     ShortMonotonic,
     Cat,
@@ -729,7 +730,8 @@ pub enum Output {
 impl Output {
     pub fn parse(text: &str) -> Option<Output> {
         Some(match text {
-            "short" | "short-full" => Output::Short,
+            "short" => Output::Short,
+            "short-full" => Output::ShortFull,
             "short-iso" => Output::ShortIso,
             "short-monotonic" => Output::ShortMonotonic,
             "cat" => Output::Cat,
@@ -775,6 +777,24 @@ impl Output {
                     out,
                     "{month} {:02} {:02}:{:02}:{:02}",
                     at.day, at.hour, at.minute, at.second
+                );
+            }
+            Output::ShortFull => {
+                let instant = (realtime / SEC) as i64;
+                let at = local.reading(instant);
+                // The epoch was a Thursday.
+                let weekday = (at.seconds().div_euclid(DAY) + 4).rem_euclid(7);
+                let _ = write!(
+                    out,
+                    "{} {:04}-{:02}-{:02} {:02}:{:02}:{:02} {}",
+                    WEEKDAYS[weekday as usize],
+                    at.year,
+                    at.month,
+                    at.day,
+                    at.hour,
+                    at.minute,
+                    at.second,
+                    local.at(instant).name
                 );
             }
             Output::ShortIso => {
@@ -829,6 +849,8 @@ impl Output {
         out.push('\n');
     }
 }
+
+const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
 const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
