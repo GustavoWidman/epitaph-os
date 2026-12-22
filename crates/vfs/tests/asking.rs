@@ -4,11 +4,11 @@
 
 use std::sync::{Arc, Mutex};
 
-use abi::{OpenFlags, WatchMask, AT_FDCWD};
+use abi::{OpenFlags, Timespec, WatchMask, AT_FDCWD};
 use vfs::{
     inotify::{Identity, Instance},
     Access, Created, Cred, Dev, DirEntry, Errno, FileSystem, FileType, FileUsage, Inode, Metadata,
-    MountFlags, NameLock, NewNode, Refresh, Result, SetAttr, Shown, Whence, WriteAt,
+    MountFlags, NameLock, NewNode, Refresh, Result, SetAttr, Shown, TimeSet, Whence, WriteAt,
 };
 
 mod common;
@@ -78,17 +78,28 @@ impl FileSystem for Far {
 }
 
 impl Inode for Node {
-    /// Nobody but root gets anywhere by these bits.
+    /// Nobody but root gets anywhere by these bits, and the server counts no
+    /// links.
     fn metadata(&self) -> Metadata {
         Metadata {
             size: *self.size.lock().unwrap(),
+            nlink: 0,
             is_decided_elsewhere: true,
             ..Metadata::kept_by_kernel(5, self.file_type, 0o1000)
         }
     }
 
     fn setattr(&self, _attr: &SetAttr) -> Result<()> {
+        self.say("set");
         Ok(())
+    }
+
+    fn heeds_owner(&self) -> bool {
+        self.file.is_some()
+    }
+
+    fn is_removed(&self) -> bool {
+        false
     }
 
     fn refresh(&self, _mask: u32, _how: Refresh) -> Result<Shown> {
@@ -156,6 +167,10 @@ impl Inode for View {
 
     fn identity(&self) -> Identity {
         self.node.identity()
+    }
+
+    fn is_removed(&self) -> bool {
+        self.node.is_removed()
     }
 
     fn read_at(&self, _offset: u64, buf: &mut [u8]) -> Result<usize> {
@@ -252,6 +267,23 @@ fn who_only_asks_is_told_apart() {
     assert_eq!(said(&log), ["decide 12"]);
     world.chdir("/far").unwrap();
     assert_eq!(said(&log), ["decide 9"]);
+}
+
+#[test]
+fn others_change_what_the_filesystem_lets_them() {
+    let (world, log) = world();
+    let (dir, file) = (world.lookup("/far").unwrap(), world.lookup("/far/file"));
+    let file = file.unwrap();
+    said(&log);
+    let other = &user(12);
+    let time = Some(TimeSet::At(Timespec::default()));
+    assert_eq!(dir.chmod(other, 0o777), Err(Errno::EPERM));
+    assert_eq!(dir.set_times(other, time, None), Err(Errno::EPERM));
+    assert_eq!(said(&log), Vec::<String>::new());
+    file.chmod(other, 0o777).unwrap();
+    file.chown(other, Some(12), None).unwrap();
+    file.set_times(other, time, None).unwrap();
+    assert_eq!(said(&log), ["set"; 3]);
 }
 
 #[test]

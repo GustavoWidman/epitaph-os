@@ -543,11 +543,12 @@ impl Path {
         if meta.lacks_owner() {
             return Err(Errno::EOVERFLOW);
         }
-        if !meta.owned_by(cred) {
+        let heeds_owner = self.inode().heeds_owner();
+        if heeds_owner && !meta.owned_by(cred) {
             return Err(Errno::EPERM);
         }
         let mut perm = mode & 0o7777;
-        if !meta.may_set_group_id(cred) {
+        if heeds_owner && !meta.may_set_group_id(cred) {
             perm &= !S_ISGID;
         }
         self.change(&SetAttr {
@@ -573,7 +574,8 @@ impl Path {
         let names_group = || meta.gid == NOBODY && rules();
         let allowed = (keeps_owner || names_owner()) && (own_group || names_group())
             || meta.yields_to(cred, Capability::Chown);
-        if !allowed {
+        let heeds_owner = self.inode().heeds_owner();
+        if heeds_owner && !allowed {
             return Err(Errno::EPERM);
         }
         let stored = self.stored(uid.unwrap_or(meta.uid), gid.unwrap_or(meta.gid))?;
@@ -585,7 +587,7 @@ impl Path {
         if !meta.is_dir() {
             let bits = meta.set_id_bits(cred);
             if bits != 0 {
-                if !meta.owned_by(cred) {
+                if heeds_owner && !meta.owned_by(cred) {
                     return Err(Errno::EPERM);
                 }
                 attr.perm = Some(meta.perm & !bits);
@@ -611,10 +613,11 @@ impl Path {
             return Err(Errno::EOVERFLOW);
         }
         if !meta.owned_by(cred) && !self.inode().allows_utime(cred) {
-            if (atime, mtime) != (Some(TimeSet::Now), Some(TimeSet::Now)) {
+            if (atime, mtime) == (Some(TimeSet::Now), Some(TimeSet::Now)) {
+                self.access(cred, Access::WRITE)?;
+            } else if self.inode().heeds_owner() {
                 return Err(Errno::EPERM);
             }
-            self.access(cred, Access::WRITE)?;
         }
         self.change(&SetAttr {
             atime,

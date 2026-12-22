@@ -1666,7 +1666,7 @@ impl OpenFile {
             return Err(Errno::ENOTDIR);
         }
         let inode = self.inode_of_path()?;
-        if path.is_unlinked() {
+        if path.is_unlinked() || inode.is_removed() {
             return Err(Errno::ENOENT);
         }
         // The offset is not held across the listing, which may sleep on a
@@ -1684,10 +1684,6 @@ impl OpenFile {
         });
         let own = listed.is_some();
         listed.unwrap_or(Ok(()))?;
-        // Who lists by itself may count links in a way of its own.
-        if meta.nlink == 0 && !own {
-            return Err(Errno::ENOENT);
-        }
         // Offsets 0 and 1 are `.` and `..`; offset `n + 2` is cookie `n`.
         if out.position == 0 && !own {
             out.push(meta.ino, Some(FileType::Directory), b".", 1);
