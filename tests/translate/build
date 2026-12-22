@@ -19,7 +19,8 @@ for arch in aarch64 x86_64; do
     "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -c clock.c -o "$out/clock-$arch.o"
     "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -c signals.c -o "$out/signals-$arch.o"
     "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -c library.c -o "$out/library-$arch.o"
-    names="c rust atomic float files sandboxed clock signals threads code library"
+    "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -c alias.c -o "$out/alias-$arch.o"
+    names="c rust atomic float files sandboxed clock signals threads code alias library"
     set --
     if [ "$arch" = aarch64 ]; then
         "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -march=armv8-a+lse -c atomic.c -o "$out/lse-$arch.o"

@@ -47,7 +47,8 @@ pub struct Link {
 /// Generated control flow, including every synchronous fault site.
 #[derive(Debug)]
 pub struct Unit {
-    /// Original bytes of each decoded basic block in a relocatable unit.
+    /// Original bytes of each decoded basic block in a relocatable or
+    /// checked unit.
     pub sources: Vec<(u64, Vec<u8>)>,
     pub(crate) fixups: Vec<(usize, Fixup)>,
     // The address is embedded in code, so the allocation must outlive
@@ -98,6 +99,22 @@ impl Node {
                 && to <= self.instructions.last().unwrap().pc
         })
     }
+}
+
+/// Targets that a checked unit reaches only through an external edge.
+/// Every cycle has a back edge and every return follows a call, so no
+/// path inside the unit runs the same bytes twice.
+pub(super) fn apart(features: Features, nodes: &[Node]) -> Vec<u64> {
+    if !features.checked {
+        return Vec::new();
+    }
+    nodes
+        .iter()
+        .flat_map(|n| {
+            let call = matches!(n.exit, Exit::Call(_)).then_some(&n.targets);
+            n.back_edges().chain(call.into_iter().flatten().copied())
+        })
+        .collect()
 }
 
 fn graph<B: AsRef<[u8]>>(
@@ -168,7 +185,8 @@ fn graph<B: AsRef<[u8]>>(
             if !matches!(exit, Exit::Call(_)) {
                 let mut next = cursor;
                 for &target in &targets {
-                    if queue.contains(&target) {
+                    // A checked unit never enters a back edge's target from here.
+                    if queue.contains(&target) || features.checked && target <= last.pc {
                         continue;
                     }
                     if let Tier::Hot(visits) = tier {
@@ -193,7 +211,12 @@ fn graph<B: AsRef<[u8]>>(
         if features.relocatable
             && matches!(
                 exit,
-                Exit::Trap | Exit::Breakpoint | Exit::Counter(_) | Exit::X87(_) | Exit::Fma(_)
+                Exit::Trap
+                    | Exit::Breakpoint
+                    | Exit::Counter(_)
+                    | Exit::Flush(_)
+                    | Exit::X87(_)
+                    | Exit::Fma(_)
             )
         {
             for (slot, v) in &mut last.writes {
@@ -205,7 +228,7 @@ fn graph<B: AsRef<[u8]>>(
             }
         }
         nodes.push(Node {
-            source: if features.relocatable {
+            source: if features.relocatable || features.checked {
                 bytes.unwrap().as_ref()[..len].to_vec()
             } else {
                 Vec::new()
@@ -219,7 +242,10 @@ fn graph<B: AsRef<[u8]>>(
     // A poll can expose all registers to a handler before the next node.
     // Make the predecessors of such a label keep even immediately overwritten
     // registers live. Calls and returns have a separate continuation path.
-    let polls: Vec<_> = nodes.iter().flat_map(Node::back_edges).collect();
+    let mut exposed = apart(features, &nodes);
+    if features.signal.is_some() {
+        exposed.extend(nodes.iter().flat_map(Node::back_edges));
+    }
     let mut inputs = vec![0; nodes.len()];
     let mut outputs = vec![0; nodes.len()];
     let pcs: Vec<_> = nodes.iter().map(|n| n.pc).collect();
@@ -234,7 +260,7 @@ fn graph<B: AsRef<[u8]>>(
                 1 << PC
             };
             for target in &node.targets {
-                if features.signal.is_some() && polls.contains(target) {
+                if exposed.contains(target) {
                     live = ir::ALL;
                     break;
                 }
@@ -357,7 +383,7 @@ pub fn tiered_unit<B: AsRef<[u8]>>(
     }
     let remaining = matches!(tier, Tier::Cold).then(|| Box::new(AtomicU64::new(THRESHOLD)));
     let mut unit = emit::unit(guest, host, features, base, &nodes, remaining);
-    if features.relocatable {
+    if features.relocatable || features.checked {
         unit.sources = nodes.into_iter().map(|n| (n.pc, n.source)).collect();
     }
     Ok(unit)
@@ -627,5 +653,97 @@ mod tests {
             assert_eq!(u.links.len(), 1);
             assert_eq!(u.links[0].target, 8);
         }
+    }
+
+    #[test]
+    fn a_checked_unit_leaves_at_every_loop_call_and_return() {
+        // DEC EAX; JNE start; CALL 0x20; SYSCALL
+        let x86 = [
+            0xff, 0xc8, 0x75, 0xfc, 0xe8, 0x17, 0, 0, 0, 0x0f, 0x05, 0, 0, 0,
+        ];
+        // SUBS W0,W0,#1; B.NE start; BL 0x20; SVC #0
+        let arm = [0x71000400u32, 0x54ffffe1, 0x94000006, 0xd4000001]
+            .map(u32::to_le_bytes)
+            .concat();
+        for (guest, bytes, call) in [(X86, &x86[..], 4), (Arm, &arm[..], 8)] {
+            for host in [Arm, X86] {
+                for signal in [None, Some(4096)] {
+                    let translate = |checked| {
+                        let features = Features {
+                            checked,
+                            signal,
+                            ..Features::default()
+                        };
+                        unit(guest, host, features, 0, 0, |pc| bytes.get(pc as usize..)).unwrap()
+                    };
+                    let targets = |u: &Unit| u.links.iter().map(|l| l.target).collect::<Vec<_>>();
+                    let plain = translate(false);
+                    assert!(!targets(&plain).contains(&0));
+                    assert!(plain.sources.is_empty());
+                    let checked = translate(true);
+                    assert_eq!(targets(&checked), [0, 0x20], "{guest:?} on {host:?}");
+                    let spans: Vec<_> = checked.sources.iter().map(|s| s.0).collect();
+                    assert_eq!(spans, [0, call]);
+                    for (pc, source) in &checked.sources {
+                        assert!(bytes[*pc as usize..].starts_with(source));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_checked_back_edge_does_not_fall_into_its_target() {
+        // 0: CBNZ X1,#16; 4: B #12; 8: SVC; 12: B #20; 16: B #12; 20: SVC.
+        // The loop head at 12 follows the node at 16, which jumps back. Both
+        // ways to it leave the unit.
+        let bytes = [
+            0xb5000081u32,
+            0x14000002,
+            0xd4000001,
+            0x14000002,
+            0x17ffffff,
+            0xd4000001,
+        ]
+        .map(u32::to_le_bytes)
+        .concat();
+        let features = Features {
+            checked: true,
+            ..Features::default()
+        };
+        for host in [Arm, X86] {
+            let u = unit(Arm, host, features, 0, 0, |pc| bytes.get(pc as usize..)).unwrap();
+            let heads = u.links.iter().filter(|l| l.target == 12);
+            assert_eq!(heads.count(), 2);
+        }
+    }
+
+    #[test]
+    fn an_instruction_cache_flush_ends_its_unit() {
+        // IC IVAU,X3; SVC #0
+        let bytes = [0xd50b7523u32, 0xd4000001].map(u32::to_le_bytes).concat();
+        let u = unit(Arm, X86, Features::default(), 0, 0, |pc| {
+            bytes.get(pc as usize..)
+        })
+        .unwrap();
+        assert_eq!(u.stops, [Exit::Flush(3)]);
+        assert!(u.text.sites.iter().all(|s| s.pc == 0));
+    }
+
+    #[test]
+    fn cache_type_asks_for_both_kinds_of_maintenance() {
+        // MRS X0,CTR_EL0; SVC #0
+        let bytes = [0xd53b0020u32, 0xd4000001].map(u32::to_le_bytes).concat();
+        let nodes = graph(Arm, X86, Features::default(), 0, Tier::Eager, |pc| {
+            bytes.get(pc as usize..)
+        })
+        .unwrap();
+        let [(0, Value::Imm(ctr))] = nodes[0].instructions[0].writes[..] else {
+            panic!()
+        };
+        const IDC_AND_DIC: u64 = 3 << 28;
+        assert_eq!(ctr & IDC_AND_DIC, 0);
+        // Four words shifted by four is a line of 64 bytes.
+        assert_eq!((ctr & 15, (ctr >> 16) & 15), (4, 4));
     }
 }

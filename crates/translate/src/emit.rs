@@ -146,6 +146,10 @@ trait Machine {
         unreachable!()
     }
     fn call(&mut self, next: u64) -> usize;
+    /// A call without a prediction. The guest already has its return address.
+    fn plain_call(&mut self) -> usize {
+        self.jump(false)
+    }
     fn matched_return(&mut self);
     fn fallbacks(&mut self, _: &mut Vec<Site>) -> Vec<(usize, [u8; 4])> {
         Vec::new()
@@ -449,6 +453,10 @@ fn graph<M: Machine>(
             .signal
             .filter(|_| nodes.iter().any(|n| n.back_edges().any(|to| to == pc)))
     };
+    let apart = crate::unit::apart(features, nodes);
+    // Only an edge inside the unit can fall through to the next node.
+    let falls =
+        |index: usize, pc| nodes.get(index + 1).is_some_and(|n| n.pc == pc) && !apart.contains(&pc);
     #[cfg(feature = "profile")]
     let mut layout = profile::Layout::default();
     for (index, node) in nodes.iter().enumerate() {
@@ -459,11 +467,12 @@ fn graph<M: Machine>(
             notifications.push((m.poll(offset), node.pc));
         }
         if features.signal.is_none()
+            && !features.checked
             && node.targets.get(1) == Some(&node.pc)
             && m.loop_body(node, features, &mut sites)
         {
             let next = node.targets[0];
-            if nodes.get(index + 1).is_none_or(|n| n.pc != next) {
+            if !falls(index, next) {
                 branches.push((m.jump(false), next));
             }
             continue;
@@ -514,7 +523,17 @@ fn graph<M: Machine>(
             }
         }
         if let Exit::Call(next) = node.exit {
-            if let Some(&target) = node.targets.first() {
+            if features.checked {
+                if let Some(&target) = node.targets.first() {
+                    branches.push((m.plain_call(), target));
+                } else {
+                    m.cache(false);
+                    m.indirect(None);
+                    #[cfg(feature = "profile")]
+                    layout.misses.push(m.code().len());
+                    m.leave(0);
+                }
+            } else if let Some(&target) = node.targets.first() {
                 branches.push((m.call(next), target));
                 // Matched returns publish the callee's locals. The
                 // caller can cache different slots in those registers.
@@ -537,23 +556,25 @@ fn graph<M: Machine>(
                     // Put the more frequent successor on the fallthrough
                     // path. Predicate-register branches lack an inverse
                     // condition code, so retain their original polarity.
-                    if let Some(code) = last
-                        .condition
-                        .filter(|_| nodes.get(index + 1).is_some_and(|n| n.pc == taken))
-                    {
+                    if let Some(code) = last.condition.filter(|_| falls(index, taken)) {
                         branches.push((m.condition(Some(code ^ 1)), first));
                         continue;
                     }
                     branches.push((m.condition(last.condition), taken));
                 }
             }
-            if nodes.get(index + 1).is_none_or(|n| n.pc != first) {
+            if !falls(index, first) {
                 branches.push((m.jump(false), first));
             }
         } else {
             m.cache(false);
             let token = match node.exit {
-                Exit::Trap | Exit::Breakpoint | Exit::Counter(_) | Exit::X87(_) | Exit::Fma(_) => {
+                Exit::Trap
+                | Exit::Breakpoint
+                | Exit::Counter(_)
+                | Exit::Flush(_)
+                | Exit::X87(_)
+                | Exit::Fma(_) => {
                     stops.push(node.exit);
                     base + stops.len()
                 }
@@ -599,7 +620,10 @@ fn graph<M: Machine>(
         m.leave(0);
     }
     for (at, target) in branches {
-        if let Some(&(_, offset)) = labels.iter().find(|(pc, _)| *pc == target) {
+        let label = labels
+            .iter()
+            .find(|(pc, _)| *pc == target && !apart.contains(pc));
+        if let Some(&(_, offset)) = label {
             m.patch(at, offset);
         } else {
             let offset = m.code().len();

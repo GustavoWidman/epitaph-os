@@ -5,6 +5,8 @@ epitaph::native!();
 
 fn main() {
     installed(|| {
+        run(&format!("/bin/alias-{NATIVE}"), &[]);
+        run(&format!("/bin/alias-{FOREIGN}"), &[]);
         run(&format!("/bin/code-{NATIVE}"), &[]);
         let output = Command::new(format!("/bin/code-{FOREIGN}"))
             .env("EPITAPH_TRANSLATE_LOG", "1")

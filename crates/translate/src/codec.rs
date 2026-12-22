@@ -185,6 +185,7 @@ impl Features {
     pub fn encode(self, out: &mut Vec<u8>) {
         let Self {
             relocatable,
+            checked,
             signal,
             guest_bit_counts,
             private_memory,
@@ -204,6 +205,7 @@ impl Features {
         let mut w = Writer::new(out);
         let flags = [
             relocatable,
+            checked,
             guest_bit_counts,
             private_memory,
             tso,
@@ -313,6 +315,10 @@ fn encode_exit(w: &mut Writer<'_>, e: Exit) {
             w.put_u8(7);
             w.put_opt(dst, Writer::put_u8);
         }
+        Exit::Flush(reg) => {
+            w.put_u8(11);
+            w.put_u8(reg);
+        }
         Exit::Divide(d) => {
             w.put_u8(8);
             w.put_u8(d.bits);
@@ -357,6 +363,7 @@ fn decode_exit(r: &mut Reader<'_>) -> Option<Exit> {
         }
         9 => Some(Exit::X87(X87::decode(r)?)),
         10 => Some(Exit::Fma(Fma::decode(r)?)),
+        11 => Some(Exit::Flush(r.get_u8().filter(|&reg| reg < 32)?)),
         _ => None,
     }
 }

@@ -381,6 +381,33 @@ A store fault there retires the units that read the page, restores write
 access and retries the guest instruction. A write forbidden by the
 guest's own protection goes through normal signal delivery.
 
+Write protection says nothing about memory that something else can
+change. The tracker marks each mapping that is shared, and each private
+file mapping made from a descriptor open for writing, as a private page
+shows its file until the first store to it. The mark outlives
+`mprotect` and `mremap`. An instruction from a marked page makes its
+unit a checked one:
+
+- The unit keeps the bytes it was decoded from. The dispatcher compares
+  them with memory before each entry and translates again when they
+  differ. It never puts the unit into the lookup table, and no other
+  unit links to it.
+- Loops, calls and returns leave the unit, and a call from it records no
+  return prediction. Changed bytes therefore count from the next jump
+  backwards, call or return at the latest.
+- The page stays writable, and no saved unit comes from it. A unit that
+  starts in other memory ends before such a page.
+
+`CTR_EL0` has IDC and DIC clear, so that Arm programs clean and
+invalidate the lines they change. `IC IVAU` ends its unit and retires
+every unit with an instruction from that line.
+
+Some changes stay unseen: those that another process, or a descriptor
+opened later, makes to a file under a private mapping, and those to
+System V segments. On Arm an `IC IVAU` in the process covers them. A
+process with a system call filter does not learn the mode of the
+descriptor, and its private file mappings count as unchanging.
+
 A replacement mapping invalidates old code before entering the kernel.
 Only side-effect-free queries can retry a kernel copy after EFAULT.
 Reads, waits, receives and other consuming calls thaw their destinations

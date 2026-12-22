@@ -37,6 +37,7 @@ pub(super) fn programs(
             "signals",
             "threads",
             "code",
+            "alias",
             "float",
             "files",
             "sandboxed",

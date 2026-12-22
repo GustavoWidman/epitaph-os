@@ -13,6 +13,7 @@ impl Exit {
             | Self::Trap
             | Self::Breakpoint
             | Self::Counter(_)
+            | Self::Flush(_)
             | Self::X87(_)
             | Self::Fma(_) => true,
         }
@@ -41,6 +42,7 @@ impl Exit {
             | Self::Trap
             | Self::Breakpoint
             | Self::Counter(_)
+            | Self::Flush(_)
             | Self::X87(_)
             | Self::Fma(_) => {}
         }
