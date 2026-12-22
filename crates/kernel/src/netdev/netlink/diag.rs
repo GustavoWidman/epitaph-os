@@ -27,6 +27,9 @@ use crate::{
 };
 
 const IPPROTO_RAW: u8 = 255;
+/// The state by which a request asks for TCP's sockets that only have a port.
+/// The answer has them closed.
+const BOUND_INACTIVE: u8 = 13;
 /// The highest address family and one.
 const AF_MAX: u8 = 46;
 
@@ -94,6 +97,11 @@ fn internet(net: &Net, request: &Message, header: Header, dump: bool) -> Result<
         None => wanted.protocol,
     };
     let sockets = match protocol {
+        ip::TCP if dump && wanted.states & 1 << BOUND_INACTIVE != 0 => {
+            let mut all = sockets::tcp(net);
+            all.extend(sockets::bound_tcp(net));
+            all
+        }
         ip::TCP => sockets::tcp(net),
         ip::UDP => sockets::udp(net),
         IPPROTO_RAW => sockets::raw(net),
@@ -139,8 +147,12 @@ fn internet(net: &Net, request: &Message, header: Header, dump: bool) -> Result<
     let matches = |shown: &Shown| {
         let (line, ports) = (&shown.line, wanted.id);
         let port = |wanted: u16, port: u16| wanted == 0 || wanted == port;
+        let state = match (protocol, line.state) {
+            (ip::TCP, sockets::CLOSED) => BOUND_INACTIVE,
+            (_, state) => state,
+        };
         line.v6 == v6
-            && wanted.states & 1 << line.state != 0
+            && wanted.states & 1 << state != 0
             && port(ports.local.port(), line.local.port())
             && port(ports.remote.port(), line.remote.port())
             && filter.as_ref().is_none_or(|filter| {
@@ -239,7 +251,9 @@ fn describe(out: &mut AttributeWriter, wanted: &InetRequest, shown: &Shown, priv
             &memory(received, shown.buffers, sent, shown.drops),
         );
     }
-    if let Some(info) = &shown.info {
+    // Those of TCP that only have a port come without.
+    let info = shown.info.as_ref();
+    if let Some(info) = info.filter(|_| line.state != sockets::CLOSED) {
         if wanted.wants(attribute::INFO) {
             out.bytes(attribute::INFO, &info.to_linux());
         }
