@@ -626,7 +626,7 @@ A FIFO in a filesystem has such a pipe while anyone has it open, found by its in
 
 `O_ASYNC` on a pipe or a socket sends `SIGIO` to the thread, process or group named by `F_SETOWN` or `F_SETOWN_EX` when readiness changes. `F_SETSIG` selects a signal that carries the descriptor, event code and poll mask, and `F_GETSIG` returns the selection.
 
-`splice`, `sendfile` and `copy_file_range` from a file hand the file's pages to the writing side, which copies their bytes once, straight from the page cache, or takes them without a copy when it is `/dev/null`. `splice` from a pipe takes the bytes out into a 64 KiB kernel buffer and keeps their room in the pipe, so nobody else reads them; what the writing side does not take goes back to the front, so a short write loses nothing. `tee` only looks at them. A pipe on the writing side is offered only what it has room for. A `write` to `/dev/null` takes every byte without reading one, as on Linux.
+`splice`, `sendfile` and `copy_file_range` from a file hand the file's pages to the writing side, which copies their bytes once, straight from the page cache, or takes them without a copy when it is `/dev/null`. The offset of the file is free for others while the writing side waits, and ends where the call does. `splice` from a pipe takes the bytes out into a 64 KiB kernel buffer and keeps their room in the pipe, so nobody else reads them; what the writing side does not take goes back to the front, so a short write loses nothing. `tee` only looks at them. A pipe on the writing side is offered only what it has room for. A `write` to `/dev/null` takes every byte without reading one, as on Linux.
 
 ## System V IPC and message queues
 

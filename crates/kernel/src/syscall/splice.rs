@@ -104,7 +104,10 @@ impl End<'_> {
 fn copy(input: &mut End, output: &mut End, len: usize, nonblocking: bool) -> Result<usize> {
     let len = len.min(MAX_COUNT);
     if !input.pipe {
-        return copy_from_file(input, output, len, nonblocking);
+        return match input.offset.is_none() && input.file.has_offsets() {
+            true => copy_from_position(input.file, output, len, nonblocking),
+            false => copy_from_file(input, output, len, nonblocking),
+        };
     }
     let mut buf = vec![0u8; len.min(CHUNK)];
     let mut done = 0;
@@ -149,6 +152,29 @@ fn copy_to(input: &mut End, output: &mut End, len: usize, nonblocking: bool) -> 
 fn report_copy(input: &OpenFile, output: &OpenFile, moved: usize) {
     input.accessed(moved);
     output.modified(moved);
+}
+
+/// [`copy_from_file`] from the file's own position on, which is read once, and
+/// moved once the copy ends: the output may wait for as long as another
+/// program likes, and whoever uses the position meanwhile neither waits with
+/// it nor changes what is copied.
+fn copy_from_position(
+    file: &OpenFile,
+    output: &mut End,
+    len: usize,
+    nonblocking: bool,
+) -> Result<usize> {
+    let mut position = i64::try_from(file.position()).map_err(|_| Errno::EINVAL)?;
+    let mut input = End {
+        file,
+        pipe: false,
+        offset: Some(&mut position),
+    };
+    let copied = copy_from_file(&mut input, output, len, nonblocking)?;
+    if copied > 0 {
+        file.set_position(position as u64);
+    }
+    Ok(copied)
 }
 
 /// Copies from a file that is not a pipe: the output writes each piece
