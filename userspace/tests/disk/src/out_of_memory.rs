@@ -23,7 +23,7 @@ const MIB: usize = 1 << 20;
 const SIGKILL: i32 = 9;
 
 /// How a program takes memory.
-const HOGS: [&str; 5] = ["touch", "threads", "read", "vforks", "polls"];
+const HOGS: [&str; 6] = ["touch", "threads", "read", "vforks", "polls", "watchers"];
 /// How many threads work on files meanwhile.
 const WORKERS: usize = 2;
 /// How many files each of them must have done after a program ended.
@@ -39,6 +39,9 @@ const NOBODY: u32 = 65534;
 /// that a user may ask for.
 const POLLERS: usize = 64;
 const DESCRIPTORS: u64 = 4096;
+/// What is left as more of them come to wait for one file: less than a list of
+/// all the others in one piece takes.
+const LEFT_FOR_WATCHERS: usize = 4 * MIB;
 const RLIMIT_NOFILE: u64 = 7;
 const POLLIN: u64 = 1;
 const CLONE_VM: u64 = 0x100;
@@ -104,9 +107,10 @@ fn wait_in_vain(file: u64) {
     let _ = call(Sys::ppoll, [asked.as_ptr() as u64, DESCRIPTORS, 0, 0, 0]);
 }
 
-/// Takes most of the memory, and has many threads wait for files. Then
-/// takes what is left.
-fn take_by_waits(total: usize) {
+/// Takes most of the memory, and has many threads wait for files. With
+/// `shared` all wait for the same one, most of them before the memory is gone.
+/// Then takes what is left.
+fn take_by_waits(total: usize, shared: bool) {
     become_user(NOBODY, NOBODY, &[]);
     let most = [DESCRIPTORS; 2];
     let limit = [0, RLIMIT_NOFILE, most.as_ptr() as u64, 0];
@@ -114,19 +118,31 @@ fn take_by_waits(total: usize) {
         |result: Result<u64, i32>, what| must(result.map_err(io::Error::from_raw_os_error), what);
     made(call(Sys::prlimit64, limit), "prlimit64");
     let new_file = || made(call(Sys::eventfd2, [0, 0]), "eventfd2");
+    let file = new_file();
     let full = Barrier::new(POLLERS + 1);
     thread::scope(|scope| {
         for _ in 0..POLLERS {
             let wait = || {
-                let file = new_file();
+                let file = if shared { file } else { new_file() };
                 full.wait();
                 wait_in_vain(file);
             };
             let small = thread::Builder::new().stack_size(128 << 10);
             must(small.spawn_scoped(scope, wait), "starting a thread");
         }
-        let _held = take_all_but(LEFT);
-        full.wait();
+        let _held = if shared {
+            full.wait();
+            thread::sleep(Duration::from_secs(1));
+            let held = take_all_but(LEFT_FOR_WATCHERS);
+            for _ in 0..2 {
+                scope.spawn(|| wait_in_vain(file));
+            }
+            held
+        } else {
+            let held = take_all_but(LEFT);
+            full.wait();
+            held
+        };
         thread::sleep(Duration::from_secs(1));
         take(total, "touch");
     });
@@ -141,7 +157,8 @@ fn hog(how: &str) -> ! {
             }
         }),
         "vforks" => take_by_vforks(total),
-        "polls" => take_by_waits(total),
+        "polls" => take_by_waits(total, false),
+        "watchers" => take_by_waits(total, true),
         _ => take(total, how),
     }
     fail("more memory than the machine has")

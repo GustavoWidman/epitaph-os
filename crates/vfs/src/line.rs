@@ -2,7 +2,7 @@
 //! may have a hundred thousand requests wait for one file or one futex.
 
 use alloc::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
 };
 
@@ -11,29 +11,46 @@ use crate::file::{same_watcher, PollEvents, Watcher};
 /// A queue that keeps its order as its members leave from anywhere in it.
 /// Each has a place, a number that grows from one to the next.
 pub struct Line<T> {
-    /// Ordered by place. Those that left are `None` until enough have, and
-    /// neither the first nor the last is.
+    /// The first [`Line::NEAR`] members, ordered by place. Those that left are
+    /// `None` until enough have, and neither the first nor the last is.
     members: VecDeque<(u64, Option<T>)>,
     gone: usize,
     next: u64,
+    /// The members behind those, which are too many for one piece of memory.
+    /// There are none unless `members` is full: whoever takes members out of
+    /// that moves as many up before the call returns, in [`Line::move_up`].
+    far: BTreeMap<u64, T>,
 }
 
 impl<T> Line<T> {
     /// How many that left are not worth closing ranks for.
     const FEW: usize = 16;
-    /// How many it keeps no memory for once they have left.
-    const MANY: usize = 512;
+    /// How many are kept in one piece, those that left and still have their
+    /// place in it among them. It keeps its room, as waiting is not to take
+    /// an allocation.
+    const NEAR: usize = 512;
 
     pub const fn new() -> Line<T> {
         Line {
             members: VecDeque::new(),
             gone: 0,
             next: 0,
+            far: BTreeMap::new(),
         }
     }
 
+    /// Whether there may be members in `far`, which a short line does not
+    /// look at.
+    fn is_full(&self) -> bool {
+        self.members.len() >= Self::NEAR
+    }
+
     pub fn len(&self) -> usize {
-        self.members.len() - self.gone
+        let near = self.members.len() - self.gone;
+        match self.is_full() {
+            true => near + self.far.len(),
+            false => near,
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -44,20 +61,26 @@ impl<T> Line<T> {
     pub fn push(&mut self, member: T) -> u64 {
         let place = self.next;
         self.next += 1;
-        self.members.push_back((place, Some(member)));
+        match self.is_full() {
+            true => drop(self.far.insert(place, member)),
+            false => self.members.push_back((place, Some(member))),
+        }
         place
     }
 
     /// Takes out whoever is at `place`.
     pub fn remove(&mut self, place: u64) -> Option<T> {
         let at = match self.members.front() {
-            Some(&(first, _)) if first == place => 0,
+            Some(&(first, _)) if first == place => Ok(0),
             _ => self
                 .members
-                .binary_search_by_key(&place, |&(place, _)| place)
-                .ok()?,
+                .binary_search_by_key(&place, |&(place, _)| place),
         };
-        let member = self.members[at].1.take()?;
+        let member = match at {
+            Ok(at) => self.members[at].1.take()?,
+            Err(_) if self.is_full() => return self.far.remove(&place),
+            Err(_) => return None,
+        };
         self.gone += 1;
         self.close_ranks();
         Some(member)
@@ -81,8 +104,16 @@ impl<T> Line<T> {
                 each(member);
             }
         }
-        if count > 0 {
-            self.gone += count as usize;
+        let near = count;
+        if self.is_full() && count < most {
+            let meant = self.far.extract_if(.., |_, member| is_meant(member));
+            for (_, member) in meant.take((most - count) as usize) {
+                count += 1;
+                each(member);
+            }
+        }
+        if near > 0 {
+            self.gone += near as usize;
             self.close_ranks();
         }
         count
@@ -90,17 +121,21 @@ impl<T> Line<T> {
 
     /// The members in order, each with its place.
     pub fn iter(&self) -> impl Iterator<Item = (u64, &T)> {
-        let members = self.members.iter();
-        members.filter_map(|(place, member)| Some((*place, member.as_ref()?)))
+        let near = self.members.iter();
+        let near = near.filter_map(|(place, member)| Some((*place, member.as_ref()?)));
+        let far = self.is_full().then(|| self.far.iter()).into_iter();
+        near.chain(far.flatten().map(|(&place, member)| (place, member)))
     }
 
     pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
-        self.members
-            .iter_mut()
-            .filter_map(|(_, member)| member.as_mut())
+        let far = self.is_full().then(|| self.far.values_mut());
+        let near = self.members.iter_mut();
+        near.filter_map(|(_, member)| member.as_mut())
+            .chain(far.into_iter().flatten())
     }
 
     fn close_ranks(&mut self) {
+        let was_full = self.is_full();
         while let Some((_, None)) = self.members.front() {
             self.members.pop_front();
             self.gone -= 1;
@@ -113,9 +148,19 @@ impl<T> Line<T> {
             self.members.retain(|(_, member)| member.is_some());
             self.gone = 0;
         }
-        // Keeps the room for a few, as waiting is not to take an allocation.
-        if self.members.capacity() > Self::MANY && 4 * self.members.len() < Self::MANY {
-            self.members.shrink_to(Self::MANY / 2);
+        if was_full {
+            self.move_up();
+        }
+    }
+
+    /// Fills the room in `members` with the first of those behind them.
+    #[cold]
+    fn move_up(&mut self) {
+        while !self.is_full() {
+            let Some((place, member)) = self.far.pop_first() else {
+                return;
+            };
+            self.members.push_back((place, Some(member)));
         }
     }
 }

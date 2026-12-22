@@ -881,7 +881,7 @@ The locks are taken in this order: the names a directory changes, the file's `io
 
 ## Readiness and events
 
-Every file whose readiness changes (a pipe, a socket, the console, an eventfd, a timerfd, a signalfd, an epoll instance) has a readiness head: a list of watchers, each with the events it cares about, which is indexed once it is long. A change notifies the head with the events it may have caused, which wakes only the watchers whose events intersect, outside the file's own lock. A file whose `FileOps` has no head is always ready, as a regular file is. Notifying allocates nothing.
+Every file whose readiness changes (a pipe, a socket, the console, an eventfd, a timerfd, a signalfd, an epoll instance) has a readiness head: a list of watchers, each with the events it cares about, which is indexed once it is long. The first 512 are in one piece of memory and the others in a tree, so that no number of them needs a large piece. A change notifies the head with the events it may have caused, which wakes only the watchers whose events intersect, outside the file's own lock. A file whose `FileOps` has no head is always ready, as a regular file is. Notifying allocates nothing.
 
 `poll`, `ppoll`, `select` and `pselect6` check each descriptor first and return at once when any is ready. Otherwise the calling task becomes a watcher on the head of every descriptor it waits on, checks again, sleeps until a head wakes it, its deadline passes or a signal arrives, and leaves every head before it returns. `select` reports its sets the way Linux maps `POLLIN`, `POLLOUT` and `POLLPRI` onto them and writes back the time left.
 
