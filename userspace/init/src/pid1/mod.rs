@@ -51,7 +51,8 @@ use unit::journalctl::Reading;
 use unit::load::snapshot::Snapshot;
 use unit::load::{Loader, SEARCH_PATH};
 use unit::manager::{
-    Action, Event, Group, Manager, Mounted, Notification, Pid, Request, Spawn, Task, UnitId, Whom,
+    Action, Event, Group, Manager, Mounted, Notification, Pid, Request, Spawn, Store, Task, UnitId,
+    Whom,
 };
 use unit::name::{Kind, Name};
 use unit::quota::{Limits, Quota};
@@ -219,6 +220,9 @@ struct Init {
     sockets: HashMap<Name, Listening>,
     connections: HashMap<u64, OwnedFd>,
     last_connection: u64,
+    /// The descriptors of notifications that the manager is yet to hear of.
+    passed: HashMap<u64, Vec<OwnedFd>>,
+    last_passed: u64,
     /// What services stored with `FDSTORE=1`.
     stored: HashMap<Name, Vec<(OwnedFd, String)>>,
     /// A control command can start while the main child still sets up.
@@ -369,6 +373,8 @@ impl Init {
             sockets: HashMap::new(),
             connections: HashMap::new(),
             last_connection: 0,
+            passed: HashMap::new(),
+            last_passed: 0,
             stored: HashMap::new(),
             shared: HashMap::new(),
             credential_readers: HashMap::new(),
@@ -692,6 +698,10 @@ impl Init {
         }
         let asked = match &event {
             Event::Request { client, .. } => *client,
+            Event::Notified { unit, pid, message } => {
+                self.store(*unit, *pid, message);
+                None
+            }
             _ => None,
         };
         let boot = self.sysctl.is_some() && matches!(event, Event::Request { client: None, .. });
@@ -1188,8 +1198,13 @@ impl Init {
         let (Some(unit), Some(name)) = (unit, name) else {
             return true;
         };
-        self.store(unit, &name, &text, message.descriptors);
+        let descriptors = message.descriptors;
         let mut message = Notification::parse(&text);
+        if !descriptors.is_empty() {
+            self.last_passed += 1;
+            self.passed.insert(self.last_passed, descriptors);
+            message.passed = Some(self.last_passed);
+        }
         // Only root gives a service a main process from elsewhere, which the
         // manager would signal in its place.
         message.main_pid = message
@@ -1197,22 +1212,32 @@ impl Init {
             .filter(|main| sender.uid == 0 || cgroups::unit_of(*main).as_ref() == Some(&name));
         self.events
             .push_back(Event::Notified { unit, pid, message });
-        // `sd_notify_barrier` waits for its descriptor to close, which it does
-        // here, once all before it is taken in.
         true
     }
 
     /// Keeps the descriptors of a message with `FDSTORE=1`, or drops those
-    /// that `FDSTOREREMOVE=1` names.
-    fn store(&mut self, unit: UnitId, name: &Name, text: &str, descriptors: Vec<OwnedFd>) {
-        let has = |line: &str| text.lines().any(|held| held == line);
-        let label = text.lines().find_map(|line| line.strip_prefix("FDNAME="));
-        let label = label.unwrap_or("stored");
-        if has("FDSTOREREMOVE=1") {
-            if let Some(stored) = self.stored.get_mut(name) {
-                stored.retain(|(_, held)| held != label);
+    /// that `FDSTOREREMOVE=1` names, if its sender has a say in the unit.
+    /// `sd_notify_barrier` waits for its descriptor to close, which it does
+    /// here, once all before it is taken in.
+    fn store(&mut self, unit: UnitId, pid: Pid, message: &Notification) {
+        let passed = message.passed.and_then(|id| self.passed.remove(&id));
+        let Some(wanted) = &message.store else {
+            return;
+        };
+        if !self.manager.takes_notifications(unit, pid) {
+            return;
+        }
+        let name = self.manager.name_of(unit);
+        let (label, descriptors) = match wanted {
+            Store::Remove(label) => {
+                if let Some(stored) = self.stored.get_mut(name) {
+                    stored.retain(|(_, held)| held != label);
+                }
+                return;
             }
-        } else if has("FDSTORE=1") {
+            Store::Keep(label) => (label, passed.unwrap_or_default()),
+        };
+        if !descriptors.is_empty() {
             let most = match &self.manager.config(unit).body {
                 unit::config::Body::Service(service) => service.fd_store_max as usize,
                 _ => 0,
@@ -1220,7 +1245,7 @@ impl Init {
             let stored = self.stored.entry(name.clone()).or_default();
             for descriptor in descriptors {
                 if stored.len() < most {
-                    stored.push((descriptor, label.to_string()));
+                    stored.push((descriptor, label.clone()));
                 }
             }
         }
