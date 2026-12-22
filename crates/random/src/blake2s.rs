@@ -1,9 +1,9 @@
-//! The BLAKE2s hash (RFC 7693) with 32 bytes of output.
+//! The BLAKE2s hash (RFC 7693).
 
 use crate::wipe;
 
-/// How many bytes a hash or a key has.
-const HASH: usize = 32;
+/// The most bytes a hash or a key has.
+const MOST: usize = 32;
 const BLOCK: usize = 64;
 
 const IV: [u32; 8] = [
@@ -43,8 +43,9 @@ const MIXED: [[usize; 4]; 8] = [
     [3, 4, 9, 14],
 ];
 
-/// A hash of what it has been given so far.
-pub struct Blake2s {
+/// A hash of what it has been given so far, `N` bytes long. One of another
+/// length is another function: it is not the start of a longer one.
+pub struct Blake2s<const N: usize = MOST> {
     state: [u32; 8],
     /// The bytes compressed into `state`.
     hashed: u64,
@@ -54,14 +55,15 @@ pub struct Blake2s {
     waiting: usize,
 }
 
-impl Blake2s {
-    pub const fn new() -> Blake2s {
-        Blake2s::starting(0)
+impl<const N: usize> Blake2s<N> {
+    pub const fn new() -> Self {
+        Self::starting(0)
     }
 
-    const fn starting(key_len: u32) -> Blake2s {
+    const fn starting(key_len: u32) -> Self {
+        const { assert!(N > 0 && N <= MOST) };
         let mut state = IV;
-        state[0] ^= 0x0101_0000 | key_len << 8 | HASH as u32;
+        state[0] ^= 0x0101_0000 | key_len << 8 | N as u32;
         Blake2s {
             state,
             hashed: 0,
@@ -70,10 +72,11 @@ impl Blake2s {
         }
     }
 
-    /// A hash only who has `key` can compute.
-    pub fn keyed(key: &[u8; HASH]) -> Blake2s {
-        let mut hash = Blake2s::starting(HASH as u32);
-        hash.block[..HASH].copy_from_slice(key);
+    /// A hash only who has `key`, of 1 to 32 bytes, can compute.
+    pub fn keyed(key: &[u8]) -> Self {
+        assert!((1..=MOST).contains(&key.len()), "a key of another length");
+        let mut hash = Self::starting(key.len() as u32);
+        hash.block[..key.len()].copy_from_slice(key);
         hash.waiting = BLOCK;
         hash
     }
@@ -93,13 +96,13 @@ impl Blake2s {
         }
     }
 
-    pub fn finish(mut self) -> [u8; HASH] {
+    pub fn finish(mut self) -> [u8; N] {
         self.hashed += self.waiting as u64;
         self.block[self.waiting..].fill(0);
         self.compress(true);
-        let mut out = [0; HASH];
-        for (bytes, word) in out.as_chunks_mut().0.iter_mut().zip(self.state) {
-            *bytes = word.to_le_bytes();
+        let mut out = [0; N];
+        for (bytes, word) in out.chunks_mut(4).zip(self.state) {
+            bytes.copy_from_slice(&word.to_le_bytes()[..bytes.len()]);
         }
         out
     }
@@ -139,13 +142,13 @@ fn mix(v: &mut [u32; 16], [a, b, c, d]: [usize; 4], x: u32, y: u32) {
     v[b] = (v[b] ^ v[c]).rotate_right(7);
 }
 
-impl Default for Blake2s {
+impl<const N: usize> Default for Blake2s<N> {
     fn default() -> Self {
-        Blake2s::new()
+        Self::new()
     }
 }
 
-impl Drop for Blake2s {
+impl<const N: usize> Drop for Blake2s<N> {
     /// The block may hold a key or what was hashed, and the state stands for
     /// all of it.
     fn drop(&mut self) {
