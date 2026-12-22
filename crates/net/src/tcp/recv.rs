@@ -310,6 +310,11 @@ impl ReceiveQueue {
         count
     }
 
+    /// Whether there are more runs than one acknowledgment is sure to tell.
+    pub fn is_scattered(&self) -> bool {
+        self.runs().nth(2).is_some()
+    }
+
     /// The held pieces merged into contiguous runs.
     fn runs(&self) -> impl Iterator<Item = (Seq, Seq)> + '_ {
         let mut pieces = self.ahead.iter().peekable();

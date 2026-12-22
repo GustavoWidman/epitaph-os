@@ -97,6 +97,7 @@ pub enum Stat {
     WindowProbe,
     KeepAlive,
     DelayedAck,
+    AckCompressed,
     TcpMigrateReqSuccess,
     TcpMigrateReqFailure,
 

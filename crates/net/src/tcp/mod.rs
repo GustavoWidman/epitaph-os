@@ -13,6 +13,7 @@
 //! retransmission timeout follows RFC 6298 with Linux's 200 ms floor. There is
 //! no probe for a loss at the very end (TLP), which waits for that timeout.
 
+mod ack;
 mod conn;
 mod flight;
 mod paws;
@@ -71,6 +72,8 @@ pub struct Config {
     pub linger2: Option<Duration>,
     /// The first segments are acknowledged at once.
     pub quick_ack: bool,
+    /// `SO_RCVLOWAT`: how much the program waits for.
+    pub low_water: usize,
     pub ttl: u8,
     pub tos: u8,
     /// The packets never leave the machine, so checksums are skipped.
@@ -101,6 +104,7 @@ impl Default for Config {
             user_timeout: Duration::ZERO,
             linger2: Some(Duration::from_secs(60)),
             quick_ack: true,
+            low_water: 1,
             ttl: 64,
             tos: 0,
             offload: false,
@@ -233,6 +237,8 @@ pub enum Counter {
     WindowProbe,
     KeepAlive,
     DelayedAck,
+    /// An acknowledgment of data past a gap that the next one stands for.
+    AckCompressed,
 }
 
 /// Where a connection's packets go.

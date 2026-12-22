@@ -210,6 +210,7 @@ impl Options {
             syn_retries: self.syn_count,
             user_timeout: Duration::from_millis(self.user_timeout.into()),
             quick_ack: self.quickack,
+            low_water: self.common.low_water,
             ttl: self.common.unicast_ttl(&path),
             tos: self.common.tos,
             offload: true,
@@ -1542,9 +1543,11 @@ impl TcpSocket {
             state.options.common.read_bytes(peek, taken);
             if !peek {
                 *waiting = state.tell_read();
-                // A read that needs no window update changes no deadline.
+                // A read that needs no answer changes no deadline. One that
+                // goes on answers at its end.
                 if let Phase::Connected(connection) = &mut state.phase {
-                    if connection.window_update_pending() {
+                    let goes_on = taken < length && connection.readable() > 0;
+                    if !goes_on && connection.answer_read() {
                         connection.output(now(), &mut out.from(sender));
                         self.arm(state);
                     }
@@ -1754,6 +1757,15 @@ impl TcpSocket {
         self.update_options(|options| options.quickack = on, true);
     }
 
+    /// What `TCP_QUICKACK` says, which changes as the ends take turns.
+    pub fn acks_quickly(&self) -> bool {
+        let state = self.state.lock();
+        match &state.phase {
+            Phase::Connected(connection) => connection.acks_quickly(),
+            _ => state.options.quickack,
+        }
+    }
+
     fn update_options(&self, change: impl FnOnce(&mut Options), quick_ack: bool) {
         let mut out = Queue::new(&self.net);
         {
@@ -1795,6 +1807,7 @@ impl TcpSocket {
                     connection.config.send_buffer = config.send_buffer;
                 }
                 connection.config.receive_buffer = config.receive_buffer;
+                connection.config.low_water = config.low_water;
                 connection.config.linger2 = config.linger2;
                 if before.common.keepalive != options.common.keepalive
                     || before.keep_idle != options.keep_idle
