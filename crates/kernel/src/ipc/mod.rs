@@ -19,7 +19,14 @@ use cred::{Cred, NsKind};
 use spin::Once;
 use vfs::Path;
 
-use crate::{fs::vfs, namespace::Origin, process::current, time};
+use crate::{
+    fs::vfs,
+    namespace::Origin,
+    process::{current, signal, Restart},
+    sched::WaitQueue,
+    sync::IrqSpinLock,
+    time::{self, Instant},
+};
 
 /// The number Linux keeps for the initial namespace.
 const INITIAL: u32 = 0xefffffff;
@@ -65,6 +72,50 @@ impl Namespace {
     pub fn queues_root(&self) -> &Path {
         self.queues_root
             .call_once(|| vfs().detached(self.mqueue.clone()))
+    }
+}
+
+/// A thread that waits for others to do what it asked for. Who does it, under
+/// the lock of the object that names the waiter, then only tells it how it
+/// went.
+struct Waiter<T> {
+    outcome: IrqSpinLock<Option<Result<T, Errno>>>,
+    done: WaitQueue,
+}
+
+impl<T> Waiter<T> {
+    fn new() -> Waiter<T> {
+        Waiter {
+            outcome: IrqSpinLock::new(None),
+            done: WaitQueue::new(),
+        }
+    }
+
+    fn finish(&self, outcome: Result<T, Errno>) {
+        *self.outcome.lock() = Some(outcome);
+        self.done.wake_all();
+    }
+
+    /// Waits for the outcome until `deadline` (`EAGAIN`), or until a signal
+    /// comes. `cancel` then takes the waiter from the object, and returns
+    /// false if somebody has done so to finish it, which counts.
+    fn wait(&self, deadline: Option<Instant>, cancel: impl FnOnce() -> bool) -> Result<T, Errno> {
+        let outcome = || self.outcome.lock().take();
+        let given_up = match signal::wait(&self.done, deadline, Restart::Never, outcome) {
+            Ok(Some(outcome)) => return outcome,
+            Ok(None) => Errno::EAGAIN,
+            Err(err) => err,
+        };
+        match cancel() {
+            true => Err(given_up),
+            false => self.done.wait_until(outcome),
+        }
+    }
+}
+
+impl<T> PartialEq for Waiter<T> {
+    fn eq(&self, other: &Waiter<T>) -> bool {
+        core::ptr::eq(self, other)
     }
 }
 

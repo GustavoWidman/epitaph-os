@@ -5,12 +5,14 @@
 //! and there, so a semaphore that is zero for a moment lets everyone go who
 //! waited for that. Operations with `SEM_UNDO` are remembered for whoever
 //! asked, and taken back when they end.
+//!
+//! Who waits after a change is gone over in the order they came, and again
+//! from the front once one of them changed something in turn. Thousands may
+//! wait, so the walk goes on where it was if that change cannot help those
+//! before, and a set can have it done in pieces, between which its owner lets
+//! go of its lock.
 
-use alloc::{
-    collections::{BTreeMap, VecDeque},
-    vec,
-    vec::Vec,
-};
+use alloc::{collections::BTreeMap, vec, vec::Vec};
 
 use abi::Errno;
 
@@ -56,17 +58,64 @@ struct Pending<W> {
     waiter: W,
 }
 
+/// Those who wait, by the number of their arrival.
+type Line<W> = BTreeMap<u64, Pending<W>>;
+
 /// A set. `W` names a waiter to whoever wakes it.
 pub struct Set<W> {
+    values: Values,
+    /// Those who wait to change something.
+    changing: Line<W>,
+    /// Those who only wait for zeros.
+    watching: Line<W>,
+    /// How many of `changing` have more than one operation.
+    lists: usize,
+    /// The number of the next to wait.
+    next: u64,
+    /// Where the walk over those who wait is, after a change.
+    walk: Option<Walk>,
+    /// How many operations a piece of the walk tries, or a few more.
+    piece: usize,
+}
+
+/// The semaphores of a set, and what is to be taken back from them.
+struct Values {
     semaphores: Vec<Semaphore>,
-    /// In the order they came.
-    pending: VecDeque<Pending<W>>,
     /// What to add for each owner when it ends, per semaphore.
     undo: BTreeMap<Owner, Vec<i32>>,
+    /// A semaphore was or came to be zero in an attempt since this was unset.
+    met_zero: bool,
+}
+
+/// A walk over those who wait: first those who only wait for zeros, which
+/// others may then take away, and then those who change something, up to the
+/// first who can. Everyone the walk is past cannot go on with the values as
+/// they are.
+struct Walk {
+    /// The next of `watching`, unless the walk is past all of them.
+    watching: Option<u64>,
+    /// The next of `changing`.
+    changing: u64,
+}
+
+impl Walk {
+    const START: Walk = Walk {
+        watching: Some(0),
+        changing: 0,
+    };
 }
 
 /// Waiters that are done, and how: the caller wakes them.
 pub type Finished<W> = Vec<(W, Result<()>)>;
+
+/// Whether the walk after a change is over. If not, the set is to
+/// [go on](Set::go_on) with it before anything else is done with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum Settled {
+    Yes,
+    No,
+}
 
 /// How an attempt at a list of operations went.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,24 +127,39 @@ pub enum Attempt {
 }
 
 impl<W: PartialEq> Set<W> {
+    /// One of `count` semaphores that settles at once whatever changes.
     pub fn new(count: usize) -> Set<W> {
+        Set::in_pieces(count, usize::MAX)
+    }
+
+    /// One that tries about `piece` operations of those who wait after a
+    /// change, and leaves the others to [`Set::go_on`].
+    pub fn in_pieces(count: usize, piece: usize) -> Set<W> {
         Set {
-            semaphores: vec![Semaphore::default(); count],
-            pending: VecDeque::new(),
-            undo: BTreeMap::new(),
+            values: Values {
+                semaphores: vec![Semaphore::default(); count],
+                undo: BTreeMap::new(),
+                met_zero: false,
+            },
+            changing: Line::new(),
+            watching: Line::new(),
+            lists: 0,
+            next: 0,
+            walk: None,
+            piece,
         }
     }
 
     pub fn len(&self) -> usize {
-        self.semaphores.len()
+        self.values.semaphores.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.semaphores.is_empty()
+        self.values.semaphores.is_empty()
     }
 
     fn semaphore(&self, number: usize) -> Result<&Semaphore> {
-        self.semaphores.get(number).ok_or(Errno::EINVAL)
+        self.values.semaphores.get(number).ok_or(Errno::EINVAL)
     }
 
     pub fn value(&self, number: usize) -> Result<i32> {
@@ -103,7 +167,7 @@ impl<W: PartialEq> Set<W> {
     }
 
     pub fn values(&self) -> impl Iterator<Item = i32> + '_ {
-        self.semaphores.iter().map(|it| it.value)
+        self.values.semaphores.iter().map(|it| it.value)
     }
 
     /// Who changed semaphore `number` last.
@@ -119,11 +183,13 @@ impl<W: PartialEq> Set<W> {
             let op = pending.ops[pending.blocking];
             op.semaphore == number && (op.change == 0) == zero
         };
-        Ok(self.pending.iter().filter(waits).count())
+        let pending = self.changing.values().chain(self.watching.values());
+        Ok(pending.filter(waits).count())
     }
 
     /// Does all of `ops`, if nothing is in the way, and then adds who else
-    /// can go on to `finished`. Otherwise the caller may [wait](Set::wait).
+    /// can go on to `finished`, as far as a piece goes. Otherwise the caller
+    /// may [wait](Set::wait).
     pub fn operate(
         &mut self,
         ops: &[Op],
@@ -133,7 +199,7 @@ impl<W: PartialEq> Set<W> {
         if ops.iter().any(|op| op.semaphore >= self.len()) {
             return Err(Errno::EFBIG);
         }
-        let attempt = self.attempt(ops, caller)?;
+        let attempt = self.values.attempt(ops, caller)?;
         if attempt == Attempt::Done && changes(ops) {
             self.settle(finished);
         }
@@ -143,20 +209,166 @@ impl<W: PartialEq> Set<W> {
     /// Keeps `ops`, of which number `blocking` has to wait, for `waiter`,
     /// until it is finished or [cancelled](Set::cancel).
     pub fn wait(&mut self, ops: Vec<Op>, caller: Caller, blocking: usize, waiter: W) {
-        self.pending.push_back(Pending {
+        let line = match changes(&ops) {
+            true => &mut self.changing,
+            false => &mut self.watching,
+        };
+        self.lists += usize::from(is_list(&ops) && changes(&ops));
+        let pending = Pending {
             ops,
             caller,
             blocking,
             waiter,
-        });
+        };
+        line.insert(self.next, pending);
+        self.next += 1;
     }
 
     /// Takes `waiter` back; false if it is finished already.
     pub fn cancel(&mut self, waiter: &W) -> bool {
-        let found = self.pending.iter().position(|it| it.waiter == *waiter);
-        found.and_then(|at| self.pending.remove(at)).is_some()
+        let place = |line: &Line<W>| {
+            let mut line = line.iter();
+            line.find(|(_, it)| it.waiter == *waiter).map(|(&at, _)| at)
+        };
+        if let Some(at) = place(&self.changing) {
+            self.take_changing(at);
+            return true;
+        }
+        let watching = place(&self.watching);
+        watching.and_then(|at| self.watching.remove(&at)).is_some()
     }
 
+    fn take_changing(&mut self, at: u64) -> Pending<W> {
+        let pending = self.changing.remove(&at).expect("it is there");
+        self.lists -= usize::from(is_list(&pending.ops));
+        pending
+    }
+
+    /// Has everyone go on who can after a change, or as many as a piece of
+    /// the walk gets to.
+    fn settle(&mut self, finished: &mut Finished<W>) {
+        debug_assert!(self.walk.is_none(), "the set was not settled");
+        self.walk = Some(Walk::START);
+        let _ = self.go_on(finished);
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.walk.is_none()
+    }
+
+    /// Goes on with the walk after a change for another piece, and adds who
+    /// is done to `finished`.
+    pub fn go_on(&mut self, finished: &mut Finished<W>) -> Settled {
+        let mut left = self.piece;
+        while let Some(walk) = &mut self.walk {
+            if left == 0 {
+                return Settled::No;
+            }
+            if let Some(from) = walk.watching {
+                let Some((&at, pending)) = self.watching.range_mut(from..).next() else {
+                    walk.watching = None;
+                    continue;
+                };
+                walk.watching = Some(at + 1);
+                left = left.saturating_sub(pending.ops.len());
+                if let Some(outcome) = pending.attempt(&mut self.values) {
+                    let pending = self.watching.remove(&at).expect("it is there");
+                    finished.push((pending.waiter, outcome));
+                }
+                continue;
+            }
+            let Some((&at, pending)) = self.changing.range_mut(walk.changing..).next() else {
+                self.walk = None;
+                break;
+            };
+            walk.changing = at + 1;
+            left = left.saturating_sub(pending.ops.len());
+            self.values.met_zero = false;
+            let Some(outcome) = pending.attempt(&mut self.values) else {
+                continue;
+            };
+            if outcome.is_ok() {
+                walk.watching = self.values.met_zero.then_some(0);
+                // A single operation that waited took something away. That
+                // helps nobody before it whose only operation does, too.
+                if is_list(&pending.ops) || self.lists != 0 {
+                    walk.changing = 0;
+                }
+            }
+            let pending = self.take_changing(at);
+            finished.push((pending.waiter, outcome));
+        }
+        Settled::Yes
+    }
+
+    /// Gives semaphore `number` a value, whatever is to be taken back from
+    /// it.
+    pub fn set_value(
+        &mut self,
+        number: usize,
+        value: i32,
+        pid: i32,
+        finished: &mut Finished<W>,
+    ) -> Result<()> {
+        if !(0..=VALUE_MAX).contains(&value) {
+            return Err(Errno::ERANGE);
+        }
+        let semaphore = (self.values.semaphores.get_mut(number)).ok_or(Errno::EINVAL)?;
+        *semaphore = Semaphore { value, pid };
+        for undo in self.values.undo.values_mut() {
+            undo[number] = 0;
+        }
+        self.settle(finished);
+        Ok(())
+    }
+
+    /// Gives every semaphore its value in `values`, of which there is one
+    /// for each, and forgets what was to be taken back.
+    pub fn set_values(
+        &mut self,
+        values: &[u16],
+        pid: i32,
+        finished: &mut Finished<W>,
+    ) -> Result<()> {
+        if values.iter().any(|&value| i32::from(value) > VALUE_MAX) {
+            return Err(Errno::ERANGE);
+        }
+        for (semaphore, &value) in self.values.semaphores.iter_mut().zip(values) {
+            let value = value.into();
+            *semaphore = Semaphore { value, pid };
+        }
+        self.values.undo.clear();
+        self.settle(finished);
+        Ok(())
+    }
+
+    /// `caller` ends: takes back what it asked to. A value stays between
+    /// zero and the highest, whatever is taken back from it. Reports whether
+    /// there was anything.
+    pub fn end(&mut self, caller: Caller, finished: &mut Finished<W>) -> bool {
+        let Some(undo) = self.values.undo.remove(&caller.owner) else {
+            return false;
+        };
+        for (semaphore, change) in self.values.semaphores.iter_mut().zip(undo) {
+            if change != 0 {
+                semaphore.value = (semaphore.value + change).clamp(0, VALUE_MAX);
+                semaphore.pid = caller.pid;
+            }
+        }
+        self.settle(finished);
+        true
+    }
+
+    /// The set goes away: everyone who waits fails with `EIDRM`.
+    pub fn remove(self) -> Finished<W> {
+        let mut pending = self.changing;
+        pending.extend(self.watching);
+        let pending = pending.into_values();
+        pending.map(|it| (it.waiter, Err(Errno::EIDRM))).collect()
+    }
+}
+
+impl Values {
     /// Does all of `ops` or leaves everything as it was.
     fn attempt(&mut self, ops: &[Op], caller: Caller) -> Result<Attempt> {
         let mut outcome = Ok(Attempt::Done);
@@ -176,6 +388,7 @@ impl<W: PartialEq> Set<W> {
                 break;
             }
             self.semaphores[op.semaphore].value = result;
+            self.met_zero |= value == 0 || result == 0;
             done += 1;
         }
         if done == ops.len() {
@@ -207,110 +420,25 @@ impl<W: PartialEq> Set<W> {
         }
         fits
     }
+}
 
-    /// Lets everyone go on who can after a change: first those who change
-    /// nothing, which may wait for a value the others then take away.
-    fn settle(&mut self, finished: &mut Finished<W>) {
-        loop {
-            self.settle_kind(false, finished);
-            if !self.settle_kind(true, finished) {
-                return;
+impl<W> Pending<W> {
+    /// Tries the operations again, and returns how they went unless they
+    /// still have to wait.
+    fn attempt(&mut self, values: &mut Values) -> Option<Result<()>> {
+        match values.attempt(&self.ops, self.caller) {
+            Ok(Attempt::Blocked(blocking)) => {
+                self.blocking = blocking;
+                None
             }
+            Ok(Attempt::Done) => Some(Ok(())),
+            Err(err) => Some(Err(err)),
         }
     }
+}
 
-    /// Goes over the waiters that change something, or over those that do
-    /// not. Stops at and reports the first that changed something.
-    fn settle_kind(&mut self, changing: bool, finished: &mut Finished<W>) -> bool {
-        let mut at = 0;
-        while at < self.pending.len() {
-            if changes(&self.pending[at].ops) != changing {
-                at += 1;
-                continue;
-            }
-            let ops = core::mem::take(&mut self.pending[at].ops);
-            let outcome = match self.attempt(&ops, self.pending[at].caller) {
-                Ok(Attempt::Blocked(blocking)) => {
-                    let pending = &mut self.pending[at];
-                    (pending.ops, pending.blocking) = (ops, blocking);
-                    at += 1;
-                    continue;
-                }
-                Ok(Attempt::Done) => Ok(()),
-                Err(err) => Err(err),
-            };
-            let pending = self.pending.remove(at).expect("it is there");
-            finished.push((pending.waiter, outcome));
-            if changing && outcome.is_ok() {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Gives semaphore `number` a value, whatever is to be taken back from
-    /// it.
-    pub fn set_value(
-        &mut self,
-        number: usize,
-        value: i32,
-        pid: i32,
-        finished: &mut Finished<W>,
-    ) -> Result<()> {
-        if !(0..=VALUE_MAX).contains(&value) {
-            return Err(Errno::ERANGE);
-        }
-        let semaphore = self.semaphores.get_mut(number).ok_or(Errno::EINVAL)?;
-        *semaphore = Semaphore { value, pid };
-        for undo in self.undo.values_mut() {
-            undo[number] = 0;
-        }
-        self.settle(finished);
-        Ok(())
-    }
-
-    /// Gives every semaphore its value in `values`, of which there is one
-    /// for each, and forgets what was to be taken back.
-    pub fn set_values(
-        &mut self,
-        values: &[u16],
-        pid: i32,
-        finished: &mut Finished<W>,
-    ) -> Result<()> {
-        if values.iter().any(|&value| i32::from(value) > VALUE_MAX) {
-            return Err(Errno::ERANGE);
-        }
-        for (semaphore, &value) in self.semaphores.iter_mut().zip(values) {
-            let value = value.into();
-            *semaphore = Semaphore { value, pid };
-        }
-        self.undo.clear();
-        self.settle(finished);
-        Ok(())
-    }
-
-    /// `caller` ends: takes back what it asked to. A value stays between
-    /// zero and the highest, whatever is taken back from it. Reports whether
-    /// there was anything.
-    pub fn end(&mut self, caller: Caller, finished: &mut Finished<W>) -> bool {
-        let Some(undo) = self.undo.remove(&caller.owner) else {
-            return false;
-        };
-        for (semaphore, change) in self.semaphores.iter_mut().zip(undo) {
-            if change != 0 {
-                semaphore.value = (semaphore.value + change).clamp(0, VALUE_MAX);
-                semaphore.pid = caller.pid;
-            }
-        }
-        self.settle(finished);
-        true
-    }
-
-    /// The set goes away: everyone who waits fails with `EIDRM`.
-    pub fn remove(self) -> Finished<W> {
-        let pending = self.pending.into_iter();
-        pending.map(|it| (it.waiter, Err(Errno::EIDRM))).collect()
-    }
+fn is_list(ops: &[Op]) -> bool {
+    ops.len() > 1
 }
 
 fn changes(ops: &[Op]) -> bool {
@@ -490,5 +618,204 @@ mod tests {
         assert_eq!(values(&set), [1, VALUE_MAX]);
         run(&mut set, &[op(0, -5)], OTHER, 7).unwrap();
         assert_eq!(set.remove(), [(7, Err(Errno::EIDRM))]);
+    }
+
+    /// A set that goes over everyone who waits from the front again after
+    /// each change, which is what the walk of [`Set`] has to come to.
+    struct Model {
+        values: Values,
+        pending: Vec<Pending<u32>>,
+    }
+
+    impl Model {
+        fn operate(&mut self, ops: &[Op], caller: Caller, waiter: u32) -> Result<Finished<u32>> {
+            match self.values.attempt(ops, caller)? {
+                Attempt::Done => Ok(self.settle()),
+                Attempt::Blocked(blocking) => {
+                    self.pending.push(Pending {
+                        ops: ops.to_vec(),
+                        caller,
+                        blocking,
+                        waiter,
+                    });
+                    Ok(Vec::new())
+                }
+            }
+        }
+
+        fn settle(&mut self) -> Finished<u32> {
+            let mut finished = Vec::new();
+            loop {
+                self.pass(false, &mut finished);
+                if !self.pass(true, &mut finished) {
+                    return finished;
+                }
+            }
+        }
+
+        /// Goes over those who change something, up to the first who can, or
+        /// over all who do not. Reports whether something changed.
+        fn pass(&mut self, changing: bool, finished: &mut Finished<u32>) -> bool {
+            let mut at = 0;
+            while at < self.pending.len() {
+                let pending = &mut self.pending[at];
+                let outcome = match changes(&pending.ops) == changing {
+                    true => pending.attempt(&mut self.values),
+                    false => None,
+                };
+                let Some(outcome) = outcome else {
+                    at += 1;
+                    continue;
+                };
+                finished.push((self.pending.remove(at).waiter, outcome));
+                if changing && outcome.is_ok() {
+                    return true;
+                }
+            }
+            false
+        }
+
+        fn waiting(&self, number: usize, zero: bool) -> usize {
+            let blocking = self.pending.iter().map(|it| it.ops[it.blocking]);
+            blocking
+                .filter(|op| op.semaphore == number && (op.change == 0) == zero)
+                .count()
+        }
+    }
+
+    /// Numbers that look random.
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, end: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 16) % end
+        }
+
+        fn op(&mut self, semaphores: usize) -> Op {
+            Op {
+                semaphore: self.below(semaphores as u64) as usize,
+                change: match self.below(8) {
+                    0..=1 => 0,
+                    2..=5 => -1 - self.below(3) as i32,
+                    _ => 1 + self.below(3) as i32,
+                },
+                nowait: self.below(12) == 0,
+                undo: self.below(4) == 0,
+            }
+        }
+    }
+
+    /// Does what `seed` says with a set that settles in pieces of `piece`
+    /// operations and with the model, whose waiters have up to `longest`
+    /// operations.
+    fn compare(seed: u64, piece: usize, longest: u64) -> usize {
+        const SEMAPHORES: usize = 3;
+        let mut random = Random(seed);
+        let mut set = Set::in_pieces(SEMAPHORES, piece);
+        let mut model = Model {
+            values: Set::<u32>::new(SEMAPHORES).values,
+            pending: Vec::new(),
+        };
+        let mut done = 0;
+        for waiter in 0..120 {
+            let caller = Caller {
+                pid: waiter as i32 + 1,
+                owner: random.below(4),
+            };
+            let mut finished = Vec::new();
+            let number = random.below(SEMAPHORES as u64) as usize;
+            let expected = match random.below(20) {
+                0 => {
+                    let value = random.below(9) as i32;
+                    let set = set.set_value(number, value, caller.pid, &mut finished);
+                    set.unwrap();
+                    let pid = caller.pid;
+                    model.values.semaphores[number] = Semaphore { value, pid };
+                    let undo = model.values.undo.values_mut();
+                    undo.for_each(|undo| undo[number] = 0);
+                    model.settle()
+                }
+                1 => {
+                    let had = set.end(caller, &mut finished);
+                    let undo = model.values.undo.remove(&caller.owner);
+                    assert_eq!(had, undo.is_some());
+                    for (at, change) in undo.into_iter().flatten().enumerate() {
+                        if change != 0 {
+                            let semaphore = &mut model.values.semaphores[at];
+                            let value = (semaphore.value + change).clamp(0, VALUE_MAX);
+                            let pid = caller.pid;
+                            *semaphore = Semaphore { value, pid };
+                        }
+                    }
+                    match had {
+                        true => model.settle(),
+                        false => Vec::new(),
+                    }
+                }
+                2 => {
+                    let waiter = random.below(waiter.max(1).into()) as u32;
+                    let place = model.pending.iter().position(|it| it.waiter == waiter);
+                    assert_eq!(set.cancel(&waiter), place.is_some());
+                    place.map(|place| model.pending.remove(place));
+                    Vec::new()
+                }
+                _ => {
+                    let count = 1 + random.below(longest);
+                    let ops: Vec<_> = (0..count).map(|_| random.op(SEMAPHORES)).collect();
+                    let attempt = set.operate(&ops, caller, &mut finished);
+                    if let Ok(Attempt::Blocked(blocking)) = attempt {
+                        set.wait(ops.clone(), caller, blocking, waiter);
+                    }
+                    let expected = model.operate(&ops, caller, waiter);
+                    assert_eq!(attempt.err(), expected.as_ref().err().copied());
+                    expected.unwrap_or_default()
+                }
+            };
+            while set.go_on(&mut finished) == Settled::No {}
+            assert_eq!(finished, expected, "seed {seed}, step {waiter}");
+            done += finished.len();
+            for number in 0..SEMAPHORES {
+                let theirs = model.values.semaphores[number];
+                assert_eq!(set.value(number), Ok(theirs.value));
+                assert_eq!(set.pid(number), Ok(theirs.pid));
+                for zero in [false, true] {
+                    assert_eq!(set.waiting(number, zero), Ok(model.waiting(number, zero)));
+                }
+            }
+        }
+        done
+    }
+
+    #[test]
+    fn waiters_go_on_as_if_each_change_began_from_the_front() {
+        let mut done = 0;
+        for seed in 1..3000 {
+            for piece in [1, 5, usize::MAX] {
+                done += compare(seed, piece, 1) + compare(seed, piece, 4);
+            }
+        }
+        assert!(done > 100_000, "only {done} waiters went on");
+    }
+
+    #[test]
+    fn those_a_change_cannot_help_are_passed_once() {
+        const EACH: u32 = 1000;
+        let mut set = Set::in_pieces(2, 1);
+        for waiter in 0..2 * EACH {
+            let ops = [op((waiter / EACH) as usize, -1)];
+            run(&mut set, &ops, ME, waiter).unwrap();
+        }
+        let mut finished = Vec::new();
+        set.set_value(1, EACH as i32, 1, &mut finished).unwrap();
+        let mut pieces = 1;
+        while set.go_on(&mut finished) == Settled::No {
+            pieces += 1;
+        }
+        let finished: Vec<_> = finished.into_iter().map(|(waiter, _)| waiter).collect();
+        assert!(finished.into_iter().eq(EACH..2 * EACH));
+        assert!(pieces <= 2 * EACH + 2, "{pieces} operations tried");
     }
 }
