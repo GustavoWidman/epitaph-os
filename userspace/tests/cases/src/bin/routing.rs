@@ -463,6 +463,47 @@ fn routes() {
     expect(answers(&fork, "10.9.0.1", |_| {}), Some("left"), "by IPv6");
 }
 
+/// A gateway is where the table of its route says, before the rules do.
+fn gateways() {
+    let fork = Fork::new();
+    let here = &fork.here;
+    let table = TABLE.to_ne_bytes();
+    let left = here.index("left").to_ne_bytes();
+    let try_table = |to: &str, via: &str, more: &[(u16, &[u8])]| {
+        let attributes = [&[(RTA_TABLE, &table[..])], more].concat();
+        here.try_route(RTN_UNICAST, to, via, &attributes)
+    };
+    for (net, gateway, to, near) in [
+        ("10.7.0.0/24", "10.7.0.1", "10.9.0.0/16", "10.2.0.2"),
+        ("fd07::/64", "fd07::1", "fd09::/16", "fd02::2"),
+    ] {
+        let unreachable = match gateway.contains(':') {
+            true => -EHOSTUNREACH,
+            false => -ENETUNREACH,
+        };
+        expect(try_table(to, gateway, &[]), unreachable, "a far gateway");
+        let (address, length) = prefix(net);
+        let (family, bytes) = octets(address);
+        let mut body = rtmsg(family, length);
+        body[6] = RT_SCOPE_LINK;
+        let direct = [(RTA_TABLE, &table[..]), (RTA_DST, &bytes), (RTA_OIF, &left)];
+        let code = here.ask(RTM_NEWROUTE, CREATE, &body, &direct);
+        expect(code, 0, "a network in another table");
+        expect(try_table(to, gateway, &[]), 0, "a gateway in it");
+        let code = here.try_route(RTN_UNICAST, to, gateway, &[]);
+        expect(code, unreachable, "the gateway for the main table");
+        // One that the table knows a longer way to is on a link still.
+        let everything = if family == AF_INET as u8 {
+            "default"
+        } else {
+            "default6"
+        };
+        expect(try_table(everything, gateway, &[]), 0, "a default route");
+        let more = [(RTA_PRIORITY, &5u32.to_ne_bytes()[..])];
+        expect(try_table(to, near, &more), 0, "a gateway of the main table");
+    }
+}
+
 /// `struct rtnexthop` with its gateway.
 fn hop(index: i32, weight: u8, via: &str) -> Vec<u8> {
     let (_, bytes) = octets(via.parse().unwrap());
@@ -982,6 +1023,7 @@ fn main() {
     rules();
     actions();
     routes();
+    gateways();
     hops();
     marks();
     packet_information();
