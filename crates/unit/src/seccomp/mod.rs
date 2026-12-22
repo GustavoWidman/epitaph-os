@@ -89,16 +89,53 @@ fn action(error: Option<&str>) -> u32 {
     }
 }
 
+/// The calls `filter` names, sorted: those an allow list lets through, or
+/// those a deny list refuses, with the error that one of them has of its own.
+pub fn listed(filter: &CallFilter) -> Vec<String> {
+    let mut listed = BTreeMap::new();
+    if !filter.deny_list {
+        for name in members("@default") {
+            listed.insert(name, None);
+        }
+    }
+    for entry in &filter.entries {
+        for name in members(&entry.name) {
+            match entry.inverted {
+                true => listed.remove(name),
+                false => listed.insert(name, entry.error.as_deref().filter(|_| filter.deny_list)),
+            };
+        }
+    }
+    let line = |(name, error): (&str, Option<&str>)| match error {
+        None => name.to_string(),
+        Some(error) => format!("{name}:{}", error_name(error)),
+    };
+    listed.into_iter().map(line).collect()
+}
+
+/// An error given by its name or value, by its name.
+fn error_name(text: &str) -> String {
+    let named = Errno::ALL
+        .into_iter()
+        .find(|known| errno(text) == Some(*known as u32));
+    named.map_or(text.to_string(), |errno| errno.name().to_string())
+}
+
+/// The call called `name`, or every call of the group.
+fn members(name: &str) -> Vec<&str> {
+    match GROUPS.iter().find(|(group, _)| *group == name) {
+        Some((_, all)) => all.iter().flat_map(|name| members(name)).collect(),
+        None => vec![name],
+    }
+}
+
 /// The numbers of a call or of every call of a group.
 fn numbers(name: &str, table: Table, into: &mut Vec<u32>) {
-    match GROUPS.iter().find(|(group, _)| *group == name) {
-        Some((_, members)) => {
-            for member in *members {
-                numbers(member, table, into);
-            }
-        }
-        None => into.extend(table.number(name)),
-    }
+    into.extend(
+        members(name)
+            .into_iter()
+            .filter_map(|name| table.number(name)),
+    );
 }
 
 /// The program for the settings of `exec` that need one. A 32-bit call on

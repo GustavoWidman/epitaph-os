@@ -11,7 +11,7 @@ use unit::bus::path::{
     bus_label_escape, bus_label_unescape, job_path, parse_job_path, parse_unit_path, unit_path,
 };
 use unit::bus::{Error, Inputs, Object};
-use unit::config::Dep;
+use unit::config::{exec, resources, Dep};
 use unit::manager::{Boot, Clock, Event};
 use unit::name::Name;
 use unit::systemctl::Usage;
@@ -116,6 +116,22 @@ fn signature(name: &str) -> &'static str {
         | "User"
         | "Group"
         | "PAMName"
+        | "NotifyAccess"
+        | "WorkingDirectory"
+        | "RootDirectory"
+        | "KeyringMode"
+        | "PrivateTmpEx"
+        | "PrivateUsersEx"
+        | "PrivatePIDs"
+        | "NetworkNamespacePath"
+        | "IPCNamespacePath"
+        | "UserNamespacePath"
+        | "ProtectSystem"
+        | "ProtectHome"
+        | "ProtectProc"
+        | "ProcSubset"
+        | "ProtectControlGroupsEx"
+        | "RuntimeDirectoryPreserve"
         | "StatusText"
         | "Result"
         | "What"
@@ -132,8 +148,35 @@ fn signature(name: &str) -> &'static str {
         | "ManagedOOMMemoryPressure"
         | "ManagedOOMPreference" => "s",
         "SocketBindAllow" | "SocketBindDeny" => "a(iiqq)",
-        "RestrictNetworkInterfaces" => "(bas)",
-        "Environment"
+        "RestrictNetworkInterfaces" | "RestrictAddressFamilies" | "SystemCallFilter" => "(bas)",
+        "ProtectHostnameEx" => "(ss)",
+        "EnvironmentFiles" => "a(sb)",
+        "BindPaths" | "BindReadOnlyPaths" => "a(ssbt)",
+        "TemporaryFileSystem" | "DeviceAllow" => "a(ss)",
+        "IPAddressAllow" | "IPAddressDeny" => "a(iayu)",
+        _ if name.ends_with("DirectorySymlink") => "a(sst)",
+        _ if name.ends_with("DirectoryMode") => "u",
+        "UMask" => "u",
+        "SecureBits" | "SystemCallErrorNumber" => "i",
+        "CapabilityBoundingSet" | "AmbientCapabilities" | "MountFlags" | "RestrictNamespaces" => {
+            "t"
+        }
+        "PassEnvironment"
+        | "UnsetEnvironment"
+        | "ExecSearchPath"
+        | "SupplementaryGroups"
+        | "SystemCallArchitectures"
+        | "RuntimeDirectory"
+        | "StateDirectory"
+        | "CacheDirectory"
+        | "LogsDirectory"
+        | "ConfigurationDirectory"
+        | "ReadWritePaths"
+        | "ReadOnlyPaths"
+        | "InaccessiblePaths"
+        | "ExecPaths"
+        | "NoExecPaths"
+        | "Environment"
         | "Names"
         | "Documentation"
         | "DropInPaths"
@@ -162,6 +205,28 @@ fn signature(name: &str) -> &'static str {
         | "Accept"
         | "MemoryAccounting"
         | "TasksAccounting"
+        | "RootDirectoryStartOnly"
+        | "DynamicUser"
+        | "NoNewPrivileges"
+        | "MountAPIVFS"
+        | "BindLogSockets"
+        | "PrivateMounts"
+        | "PrivateTmp"
+        | "PrivateUsers"
+        | "PrivateDevices"
+        | "PrivateIPC"
+        | "PrivateNetwork"
+        | "ProtectClock"
+        | "ProtectControlGroups"
+        | "ProtectHostname"
+        | "ProtectKernelLogs"
+        | "ProtectKernelModules"
+        | "ProtectKernelTunables"
+        | "RestrictRealtime"
+        | "RestrictSUIDSGID"
+        | "LockPersonality"
+        | "MemoryDenyWriteExecute"
+        | "RemoveIPC"
         | "Delegate" => "b",
         "NFailedUnits"
         | "NNames"
@@ -2998,4 +3063,200 @@ CollectMode=inactive-or-failed
             Error::InvalidArgs,
         );
     }
+}
+
+#[test]
+fn a_unit_tells_what_its_processes_run_in() {
+    let mut world = World::new(&[
+        ("plain.service", "[Service]\nExecStart=/daemon"),
+        (
+            "box.service",
+            "[Service]\nExecStart=/daemon\nEnvironment=ONE=1 \"TWO=2 two\" ONE=3\n\
+             EnvironmentFile=-/run/env\nEnvironmentFile=/etc/env\nDynamicUser=yes\n\
+             WorkingDirectory=-/srv\nUMask=0027\nProtectKernelLogs=yes\n\
+             CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SYSLOG\n\
+             AmbientCapabilities=CAP_NET_BIND_SERVICE\nReadWritePaths=-+/a /b\n\
+             BindPaths=-/a:/b\nBindReadOnlyPaths=/c:/d:norbind\nTemporaryFileSystem=/t:ro\n\
+             StateDirectory=a:b a:c d::ro\nRuntimeDirectoryPreserve=restart\n\
+             ProtectHostname=private:box\nMountFlags=slave\nRestrictNamespaces=user net\n\
+             RestrictAddressFamilies=AF_NETLINK AF_UNIX\nSystemCallArchitectures=native\n\
+             SystemCallFilter=~@raw-io reboot:1\nSystemCallFilter=iopl\n\
+             SystemCallErrorNumber=EPERM\nNotifyAccess=all\nIPAddressDeny=any\n\
+             IPAddressAllow=10.1.2.3/8 localhost\nDeviceAllow=/dev/null rw\n\
+             DeviceAllow=char-pts\nDevicePolicy=closed",
+        ),
+    ]);
+    let names = ["plain.service", "box.service"].map(Name::new);
+    let [_, id] = names.map(|name| world.manager.look_up(&name));
+    let list = |kind: &str, items: Vec<Vec<Value>>| {
+        Array(kind.into(), items.into_iter().map(Struct).collect())
+    };
+    let named = |allows, names: &[&str]| Struct(vec![Bool(allows), strings(names)]);
+
+    let plain = unit(&world, "plain.service", "Service");
+    for (name, value) in [
+        ("Environment", strings(&[])),
+        ("CapabilityBoundingSet", U64(u64::MAX)),
+        ("RestrictNamespaces", U64(u64::MAX)),
+        ("RestrictAddressFamilies", named(false, &[])),
+        ("SystemCallFilter", named(false, &[])),
+        ("SystemCallErrorNumber", I32(i32::MAX - 1)),
+        ("ProtectSystem", string("no")),
+        ("PrivateTmpEx", string("no")),
+        ("KeyringMode", string("private")),
+        ("UMask", U32(0o022)),
+        ("StateDirectoryMode", U32(0o755)),
+        ("NotifyAccess", string("none")),
+    ] {
+        assert_eq!(plain[name], value, "{name}");
+    }
+
+    let service = unit(&world, "box.service", "Service");
+    let path = |path: &str, link: &str, flags| vec![string(path), string(link), U64(flags)];
+    let address =
+        |family, bytes: &[u8], length| vec![I32(family), Bytes(bytes.to_vec()), U32(length)];
+    let mut localhost = [0; 16];
+    localhost[15] = 1;
+    for (name, value) in [
+        ("Environment", strings(&["ONE=3", "TWO=2 two"])),
+        (
+            "EnvironmentFiles",
+            list(
+                "(sb)",
+                vec![
+                    vec![string("/run/env"), Bool(true)],
+                    vec![string("/etc/env"), Bool(false)],
+                ],
+            ),
+        ),
+        ("WorkingDirectory", string("!/srv")),
+        ("UMask", U32(0o027)),
+        // What other settings bring with them counts.
+        ("CapabilityBoundingSet", U64(1 << 10)),
+        ("NoNewPrivileges", Bool(true)),
+        ("ProtectSystem", string("strict")),
+        ("ProtectHome", string("read-only")),
+        ("PrivateTmp", Bool(true)),
+        ("PrivateTmpEx", string("disconnected")),
+        ("RemoveIPC", Bool(true)),
+        ("AmbientCapabilities", U64(1 << 10)),
+        ("ReadWritePaths", strings(&["-+/a", "/b"])),
+        (
+            "BindPaths",
+            list(
+                "(ssbt)",
+                vec![vec![string("/a"), string("/b"), Bool(true), U64(16384)]],
+            ),
+        ),
+        (
+            "BindReadOnlyPaths",
+            list(
+                "(ssbt)",
+                vec![vec![string("/c"), string("/d"), Bool(false), U64(0)]],
+            ),
+        ),
+        (
+            "TemporaryFileSystem",
+            list("(ss)", vec![vec![string("/t"), string("ro")]]),
+        ),
+        ("StateDirectory", strings(&["a", "d"])),
+        (
+            "StateDirectorySymlink",
+            list(
+                "(sst)",
+                vec![path("a", "b", 0), path("a", "c", 0), path("d", "", 1)],
+            ),
+        ),
+        ("RuntimeDirectoryPreserve", string("restart")),
+        ("ProtectHostname", Bool(true)),
+        (
+            "ProtectHostnameEx",
+            Struct(vec![string("private"), string("box")]),
+        ),
+        ("MountFlags", U64(1 << 19)),
+        ("RestrictNamespaces", U64(0x5000_0000)),
+        (
+            "RestrictAddressFamilies",
+            named(true, &["AF_NETLINK", "AF_UNIX"]),
+        ),
+        ("SystemCallArchitectures", strings(&["native"])),
+        (
+            "SystemCallFilter",
+            named(
+                false,
+                &[
+                    "ioperm",
+                    "pciconfig_iobase",
+                    "pciconfig_read",
+                    "pciconfig_write",
+                    "reboot:EPERM",
+                    "s390_pci_mmio_read",
+                    "s390_pci_mmio_write",
+                ],
+            ),
+        ),
+        ("SystemCallErrorNumber", I32(1)),
+        ("NotifyAccess", string("all")),
+        (
+            "IPAddressAllow",
+            list(
+                "(iayu)",
+                vec![
+                    address(2, &[10, 0, 0, 0], 8),
+                    address(2, &[127, 0, 0, 0], 8),
+                    address(10, &localhost, 128),
+                ],
+            ),
+        ),
+        (
+            "DeviceAllow",
+            list(
+                "(ss)",
+                vec![
+                    vec![string("/dev/null"), string("rw")],
+                    vec![string("char-pts"), string("rwm")],
+                ],
+            ),
+        ),
+        ("DevicePolicy", string("closed")),
+    ] {
+        assert_eq!(service[name], value, "{name}");
+    }
+
+    // The kernel did not take these, so the unit does not have them.
+    for setting in [
+        "IPAddressAllow",
+        "IPAddressDeny",
+        "DeviceAllow",
+        "DevicePolicy",
+    ] {
+        world.manager.refused(id, setting);
+    }
+    let service = unit(&world, "box.service", "Service");
+    assert_eq!(service["IPAddressAllow"], list("(iayu)", Vec::new()));
+    assert_eq!(service["IPAddressDeny"], list("(iayu)", Vec::new()));
+    assert_eq!(service["DeviceAllow"], list("(ss)", Vec::new()));
+    assert_eq!(service["DevicePolicy"], string("auto"));
+}
+
+#[test]
+fn a_setting_nobody_applies_has_no_property() {
+    let mut world = World::new(&[(
+        "a.service",
+        "[Service]\nExecStart=/daemon\nMemoryKSM=yes\nRestrictFileSystems=ext4",
+    )]);
+    let id = world.manager.look_up(&Name::new("a.service"));
+    let service = unit(&world, "a.service", "Service");
+    let not_applied = [exec::NOT_APPLIED, resources::NOT_APPLIED].concat();
+    for name in &not_applied {
+        assert!(!service.contains_key(name), "{name}");
+    }
+    let show = world.manager.properties(id);
+    assert!(
+        show.contains(&(
+            "SettingsNotApplied",
+            "MemoryKSM RestrictFileSystems".to_string()
+        )),
+        "{show:?}"
+    );
 }

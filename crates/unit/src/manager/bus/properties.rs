@@ -8,10 +8,11 @@
 use dbus::Value::{Bool, Struct, I32, U16, U32, U64};
 use dbus::{Signature, Value};
 
+use super::execution;
 use super::introspect::{specific, JOB, MANAGER, UNIT};
 use super::path::{job_path, unit_path};
 use super::Error;
-use crate::config::exec::{Command, Privileges};
+use crate::config::exec::{Command, Exec, Privileges};
 use crate::config::networks::BindRule;
 use crate::config::service::{Kill, Service, DEFAULT_TIMEOUT};
 use crate::config::socket::{Listen, Socket};
@@ -98,7 +99,7 @@ impl Wanted<'_> {
 
 /// A property that is read from an `A` and a `B`, such as a unit's settings
 /// and its state.
-struct Row<A: 'static, B: 'static = ()> {
+pub(super) struct Row<A: 'static, B: 'static = ()> {
     name: &'static str,
     kind: &'static str,
     /// `PropertiesChanged` carries it.
@@ -106,9 +107,13 @@ struct Row<A: 'static, B: 'static = ()> {
     read: fn(&A, &B) -> Value,
 }
 
-type Table<A, B = ()> = &'static [Row<A, B>];
+pub(super) type Table<A, B = ()> = &'static [Row<A, B>];
 
-const fn row<A, B>(name: &'static str, kind: &'static str, read: fn(&A, &B) -> Value) -> Row<A, B> {
+pub(super) const fn row<A, B>(
+    name: &'static str,
+    kind: &'static str,
+    read: fn(&A, &B) -> Value,
+) -> Row<A, B> {
     Row {
         name,
         kind,
@@ -169,7 +174,7 @@ pub(super) fn string(value: impl Into<String>) -> Value {
 }
 
 /// The empty string stands for what is not set.
-fn optional(value: Option<&str>) -> Value {
+pub(super) fn optional(value: Option<&str>) -> Value {
     string(value.unwrap_or_default())
 }
 
@@ -178,12 +183,12 @@ fn process(pid: Option<crate::manager::Pid>) -> Value {
     U32(pid.unwrap_or(0) as u32)
 }
 
-fn strings(values: impl IntoIterator<Item = impl Into<String>>) -> Value {
+pub(super) fn strings(values: impl IntoIterator<Item = impl Into<String>>) -> Value {
     Value::Array("s".into(), values.into_iter().map(string).collect())
 }
 
 /// The last one set comes first, as in systemd.
-fn bind_rules(rules: &[BindRule]) -> Value {
+pub(super) fn bind_rules(rules: &[BindRule]) -> Value {
     let fields = |rule: &BindRule| {
         Struct(vec![
             I32(rule.family),
@@ -197,6 +202,17 @@ fn bind_rules(rules: &[BindRule]) -> Value {
 
 /// `UID` and `GID` of a unit whose processes run as nobody in particular.
 pub(in crate::manager) const NOBODY: u32 = u32::MAX;
+
+fn read_exec(exec: &Exec, reader: &mut Reader<'_>) {
+    for table in [
+        execution::EXEC,
+        execution::SWITCHES,
+        execution::DIRECTORIES,
+        execution::DIRECTORY_LINKS,
+    ] {
+        reader.read(table, exec, &());
+    }
+}
 
 fn has_cgroup(kind: Kind) -> bool {
     matches!(
@@ -303,6 +319,7 @@ impl<F: Files> Manager<F> {
             (Body::Service(service), State::Service(state)) => {
                 reader.read(SERVICE, service, state);
                 reader.read(SERVICE_COMMANDS, service, state);
+                read_exec(&service.exec, reader);
                 reader.read(KILL, &service.kill, &());
             }
             (Body::Scope(scope), State::Scope(state)) => {
@@ -313,6 +330,7 @@ impl<F: Files> Manager<F> {
                 reader.read(ADDRESSES, &socket.listen, &());
                 reader.read(SOCKET, socket, state);
                 reader.read(SOCKET_COMMANDS, socket, state);
+                read_exec(&socket.exec, reader);
             }
             // One the manager provides has no addresses of its own, and
             // `list-sockets` asks for them of every socket.
@@ -331,6 +349,7 @@ impl<F: Files> Manager<F> {
         }
         if has_cgroup(kind) {
             reader.read(CGROUP, &entry.unit, &());
+            reader.read(execution::FILTERS, &entry.unit, &entry.refused);
         }
         if matches!(kind, Kind::Service | Kind::Scope) {
             reader.read(OOM_POLICY, &entry.unit, &());
@@ -790,10 +809,11 @@ const SERVICE: Table<Service, ServiceState> = &[
     row("RuntimeMaxUSec", "t", |it, _| U64(it.runtime_max)),
     row("WatchdogUSec", "t", |it, _| U64(it.watchdog)),
     row("RemainAfterExit", "b", |it, _| Bool(it.remain_after_exit)),
-    row("User", "s", |it, _| optional(it.exec.user.as_deref())),
-    row("Group", "s", |it, _| optional(it.exec.group.as_deref())),
-    row("PAMName", "s", |it, _| {
-        optional(it.exec.pam_name.as_deref())
+    row("NotifyAccess", "s", |it, _| {
+        string(it.notify_access().as_str())
+    }),
+    row("RootDirectoryStartOnly", "b", |it, _| {
+        Bool(it.exec.sandbox.root_start_only)
     }),
     live("MainPID", "u", |_, state| process(state.main)),
     live("ControlPID", "u", |_, state| process(state.control)),
@@ -967,22 +987,6 @@ const CGROUP: Table<Unit> = &[
     }),
     row("TasksMax", "t", |unit, _| {
         U64(unit.resources.tasks_max.unwrap_or(INFINITY))
-    }),
-    row("SocketBindAllow", "a(iiqq)", |unit, _| {
-        bind_rules(&unit.resources.binds.allow)
-    }),
-    row("SocketBindDeny", "a(iiqq)", |unit, _| {
-        bind_rules(&unit.resources.binds.deny)
-    }),
-    row("RestrictNetworkInterfaces", "(bas)", |unit, _| {
-        let interfaces = &unit.resources.interfaces;
-        Struct(vec![
-            Bool(interfaces.allow),
-            strings(interfaces.names.iter().map(String::as_str)),
-        ])
-    }),
-    row("DevicePolicy", "s", |unit, _| {
-        string(unit.resources.devices.policy.as_str())
     }),
     row("Delegate", "b", |unit, _| {
         Bool(unit.resources.delegate.is_some())

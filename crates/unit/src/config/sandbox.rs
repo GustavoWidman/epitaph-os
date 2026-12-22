@@ -1,6 +1,8 @@
 //! The settings that take files, devices, networks and kernel interfaces away
 //! from a unit's processes: the sandboxing `systemd.exec(5)` describes.
 
+use std::fmt;
+
 use super::exec::{DirectoryKind, Exec, Preserve};
 use super::{flag, Outcome, Scope};
 use crate::name::normalize_path;
@@ -17,6 +19,16 @@ pub enum PrivateTmp {
     Disconnected,
 }
 
+impl PrivateTmp {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PrivateTmp::No => "no",
+            PrivateTmp::Connected => "connected",
+            PrivateTmp::Disconnected => "disconnected",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ProtectSystem {
     #[default]
@@ -26,6 +38,17 @@ pub enum ProtectSystem {
     Strict,
 }
 
+impl ProtectSystem {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProtectSystem::No => "no",
+            ProtectSystem::Yes => "yes",
+            ProtectSystem::Full => "full",
+            ProtectSystem::Strict => "strict",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ProtectHome {
     #[default]
@@ -33,6 +56,17 @@ pub enum ProtectHome {
     Yes,
     ReadOnly,
     Tmpfs,
+}
+
+impl ProtectHome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProtectHome::No => "no",
+            ProtectHome::Yes => "yes",
+            ProtectHome::ReadOnly => "read-only",
+            ProtectHome::Tmpfs => "tmpfs",
+        }
+    }
 }
 
 /// `ProtectProc=`: what becomes of the processes of other users in `/proc`.
@@ -46,6 +80,13 @@ pub enum ProtectProc {
 }
 
 impl ProtectProc {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProtectProc::Default => "default",
+            other => other.hidepid(),
+        }
+    }
+
     /// The value of procfs's `hidepid=`.
     pub fn hidepid(self) -> &'static str {
         match self {
@@ -70,6 +111,15 @@ pub enum ProtectControlGroups {
 }
 
 impl ProtectControlGroups {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProtectControlGroups::No => "no",
+            ProtectControlGroups::Yes => "yes",
+            ProtectControlGroups::Private => "private",
+            ProtectControlGroups::Strict => "strict",
+        }
+    }
+
     pub fn needs_namespace(self) -> bool {
         matches!(
             self,
@@ -87,6 +137,16 @@ pub enum ProtectHostname {
     Private,
 }
 
+impl ProtectHostname {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProtectHostname::No => "no",
+            ProtectHostname::Yes => "yes",
+            ProtectHostname::Private => "private",
+        }
+    }
+}
+
 /// `PrivateUsers=`: which ids a user namespace of the service's own maps.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PrivateUsers {
@@ -100,6 +160,17 @@ pub enum PrivateUsers {
     Full,
 }
 
+impl PrivateUsers {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PrivateUsers::No => "no",
+            PrivateUsers::Own => "self",
+            PrivateUsers::Identity => "identity",
+            PrivateUsers::Full => "full",
+        }
+    }
+}
+
 /// Which way mounts and unmounts spread between the service's mount namespace
 /// and those it makes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +178,31 @@ pub enum Propagation {
     Shared,
     Slave,
     Private,
+}
+
+impl Propagation {
+    pub const ALL: [Propagation; 3] = [
+        Propagation::Shared,
+        Propagation::Slave,
+        Propagation::Private,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Propagation::Shared => "shared",
+            Propagation::Slave => "slave",
+            Propagation::Private => "private",
+        }
+    }
+
+    /// The `MS_*` flag of `mount(2)`.
+    pub fn flag(self) -> u64 {
+        match self {
+            Propagation::Shared => 1 << 20,
+            Propagation::Slave => 1 << 19,
+            Propagation::Private => 1 << 18,
+        }
+    }
 }
 
 /// `KeyringMode=`.
@@ -119,6 +215,16 @@ pub enum Keyring {
     Shared,
 }
 
+impl Keyring {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Keyring::Inherit => "inherit",
+            Keyring::Private => "private",
+            Keyring::Shared => "shared",
+        }
+    }
+}
+
 /// A path of `ReadWritePaths=` and its siblings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Place {
@@ -127,6 +233,14 @@ pub struct Place {
     pub optional: bool,
     /// `+`: it is below `RootDirectory=`.
     pub below_root: bool,
+}
+
+impl fmt::Display for Place {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mark = |set, mark| if set { mark } else { "" };
+        let optional = mark(self.optional, "-");
+        write!(f, "{optional}{}{}", mark(self.below_root, "+"), self.path)
+    }
 }
 
 /// An entry of `BindPaths=` or `BindReadOnlyPaths=`.
@@ -229,6 +343,14 @@ const ADDRESS_FAMILIES: [(&str, u32); 47] = [
     ("AF_SMC", 43),
     ("AF_XDP", 44),
 ];
+
+/// The name of an address family. Of two the common one comes first above.
+pub fn family_name(number: u32) -> Option<&'static str> {
+    let known = ADDRESS_FAMILIES
+        .iter()
+        .find(|(_, family)| *family == number);
+    known.map(|(name, _)| *name)
+}
 
 /// The bits of `SecureBits=` by name.
 const SECURE_BITS: [(&str, u32); 6] = [

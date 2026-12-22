@@ -1,6 +1,7 @@
 //! The groups of `SystemCallFilter=`, as `systemd-analyze syscall-filter`
-//! lists them, without the calls that neither the architectures Epitaph runs on
-//! nor 32-bit x86 have.
+//! lists them. A filter has no numbers for the calls that neither the
+//! architectures Epitaph runs on nor 32-bit x86 have, but who asks what it
+//! names gets the whole group.
 
 /// Each group's calls, and the groups that belong to it.
 pub(super) const GROUPS: [(&str, &[&str]); 29] = [
@@ -58,10 +59,27 @@ pub(super) const GROUPS: [(&str, &[&str]); 29] = [
             "settimeofday",
         ],
     ),
-    ("@cpu-emulation", &["modify_ldt", "vm86", "vm86old"]),
+    (
+        "@cpu-emulation",
+        &[
+            "modify_ldt",
+            "subpage_prot",
+            "switch_endian",
+            "vm86",
+            "vm86old",
+        ],
+    ),
     (
         "@debug",
-        &["lookup_dcookie", "perf_event_open", "pidfd_getfd", "ptrace"],
+        &[
+            "lookup_dcookie",
+            "perf_event_open",
+            "pidfd_getfd",
+            "ptrace",
+            "rtas",
+            "s390_runtime_instr",
+            "sys_debug_setcontext",
+        ],
     ),
     (
         "@default",
@@ -69,6 +87,7 @@ pub(super) const GROUPS: [(&str, &[&str]); 29] = [
             "@sandbox",
             "arch_prctl",
             "brk",
+            "cacheflush",
             "clock_getres",
             "clock_getres_time64",
             "clock_gettime",
@@ -118,6 +137,8 @@ pub(super) const GROUPS: [(&str, &[&str]); 29] = [
             "pause",
             "prlimit64",
             "restart_syscall",
+            "riscv_flush_icache",
+            "riscv_hwprobe",
             "rseq",
             "rt_sigreturn",
             "sched_getaffinity",
@@ -125,6 +146,7 @@ pub(super) const GROUPS: [(&str, &[&str]); 29] = [
             "set_robust_list",
             "set_thread_area",
             "set_tid_address",
+            "set_tls",
             "sigreturn",
             "time",
             "ugetrlimit",
@@ -311,10 +333,12 @@ pub(super) const GROUPS: [(&str, &[&str]); 29] = [
             "getsockname",
             "getsockopt",
             "listen",
+            "recv",
             "recvfrom",
             "recvmmsg",
             "recvmmsg_time64",
             "recvmsg",
+            "send",
             "sendmmsg",
             "sendmsg",
             "sendto",
@@ -410,6 +434,7 @@ pub(super) const GROUPS: [(&str, &[&str]); 29] = [
             "rt_sigqueueinfo",
             "rt_tgsigqueueinfo",
             "setns",
+            "swapcontext",
             "tgkill",
             "times",
             "tkill",
@@ -420,7 +445,18 @@ pub(super) const GROUPS: [(&str, &[&str]); 29] = [
             "waitpid",
         ],
     ),
-    ("@raw-io", &["ioperm", "iopl"]),
+    (
+        "@raw-io",
+        &[
+            "ioperm",
+            "iopl",
+            "pciconfig_iobase",
+            "pciconfig_read",
+            "pciconfig_write",
+            "s390_pci_mmio_read",
+            "s390_pci_mmio_write",
+        ],
+    ),
     ("@reboot", &["kexec_file_load", "kexec_load", "reboot"]),
     (
         "@resources",
@@ -496,6 +532,7 @@ pub(super) const GROUPS: [(&str, &[&str]); 29] = [
             "msync",
             "sync",
             "sync_file_range",
+            "sync_file_range2",
             "syncfs",
         ],
     ),
@@ -518,6 +555,7 @@ pub(super) const GROUPS: [(&str, &[&str]); 29] = [
             "@signal",
             "@sync",
             "@timer",
+            "arm_fadvise64_64",
             "capget",
             "capset",
             "copy_file_range",

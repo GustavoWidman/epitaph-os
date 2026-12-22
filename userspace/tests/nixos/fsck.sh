@@ -7,7 +7,9 @@ fail() { echo "$*"; systemctl status "$unit" || true; exit 1; }
 
 [ "$(show Result "$unit")" = success ] || fail "the check at boot failed"
 [ "$(show ActiveState "$unit")" = active ] || fail "nothing checked $disk"
-show Requires boot.mount | tr ' ' '\n' | grep -qxF "$unit" || fail "/boot does not require $unit"
+# `systemctl` quotes the words of a list for a shell.
+eval "set -- $(show Requires boot.mount)"
+printf '%s\n' "$@" | grep -qxF "$unit" || fail "/boot does not require $unit"
 checked=$(show ExecMainExitTimestampMonotonic "$unit")
 mounted=$(show ActiveEnterTimestampMonotonic boot.mount)
 [ "$checked" -le "$mounted" ] || fail "/boot was mounted at $mounted, checked at $checked"
