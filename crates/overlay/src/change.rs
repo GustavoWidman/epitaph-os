@@ -69,7 +69,7 @@ impl Node {
         let shared = &self.shared;
         let dir = self.raise(Want::Attributes)?;
         let node = dir.owned(node)?;
-        let _changes = shared.changes.lock();
+        let _changes = shared.changes.lock_killable()?;
         shared.writable()?;
         self.takes(name)?;
         let is_dir = node.kind == NodeKind::Directory;
@@ -120,7 +120,7 @@ impl Node {
         let shared = &self.shared;
         let real = node.raise(Want::Attributes)?;
         let dir = self.raise(Want::Attributes)?;
-        let _changes = shared.changes.lock();
+        let _changes = shared.changes.lock_killable()?;
         shared.writable()?;
         self.takes(name)?;
         let body = node.body();
@@ -162,7 +162,7 @@ impl Node {
     pub fn remove_child(&self, name: &[u8], is_dir: bool) -> Result<()> {
         if is_dir {
             // One that stays is no reason to copy where it is.
-            let _changes = self.shared.changes.lock();
+            let _changes = self.shared.changes.lock_killable()?;
             let child = self.child(name)?.ok_or(Errno::ENOENT)?;
             if !child.is_empty()? {
                 return Err(Errno::ENOTEMPTY);
@@ -171,7 +171,7 @@ impl Node {
         let dir = self.raise(Want::Attributes)?;
         loop {
             let child = {
-                let _changes = self.shared.changes.lock();
+                let _changes = self.shared.changes.lock_killable()?;
                 let child = self.child(name)?.ok_or(Errno::ENOENT)?;
                 if !child.wants_index() {
                     return self.remove_now(&dir, name, &child, is_dir);
@@ -285,14 +285,14 @@ impl Node {
         let found = || self.to_move(old_name, new_dir, new_name, mode);
         {
             // Nothing is copied for a move that cannot be.
-            let _changes = self.shared.changes.lock();
+            let _changes = self.shared.changes.lock_killable()?;
             found()?;
         }
         self.raise(Want::Attributes)?;
         new_dir.raise(Want::Attributes)?;
         loop {
             let missing = {
-                let _changes = self.shared.changes.lock();
+                let _changes = self.shared.changes.lock_killable()?;
                 let (old, new) = found()?;
                 let wants = |node: &Arc<Node>| node.body().upper.is_none();
                 let target = new.clone().filter(|new| match exchange {
