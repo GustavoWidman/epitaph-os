@@ -29,6 +29,7 @@ members = [
   "crates/intel-net",
   "crates/ipc",
   "crates/kernel",
+  "crates/kexec",
   "crates/keymap",
   "crates/keys",
   "crates/klog",

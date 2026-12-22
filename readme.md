@@ -536,6 +536,7 @@ add each kind of test.
 │   ├── boot/          # what the loader hands the kernel
 │   ├── efi/           # uefi's runtime services, and the variables of `efivarfs`
 │   ├── smbios/        # what the firmware says the machine is
+│   ├── kexec/         # which files another kernel may start from, and what memory it finds
 │   ├── abi/           # the linux abi as personalities, tables generated from the headers
 │   ├── cred/          # users, groups and capabilities, and linux's rules for changing them
 │   ├── errata/        # which cpus leak or misbehave, by linux's lists
