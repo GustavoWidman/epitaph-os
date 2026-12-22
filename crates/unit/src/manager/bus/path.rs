@@ -6,6 +6,8 @@ use crate::manager::JobId;
 use crate::name::Name;
 
 pub const MANAGER: &str = "/org/freedesktop/systemd1";
+/// Where `systemctl log-level` looks.
+pub(super) const LOG_CONTROL: &str = "/org/freedesktop/LogControl1";
 const UNIT: &str = "/org/freedesktop/systemd1/unit/";
 const JOB: &str = "/org/freedesktop/systemd1/job/";
 

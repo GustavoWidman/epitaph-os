@@ -9,6 +9,7 @@ use crate::name::Kind;
 pub(super) const MANAGER: &str = "org.freedesktop.systemd1.Manager";
 pub(super) const SCOPE: &str = "org.freedesktop.systemd1.Scope";
 pub(super) const UNIT: &str = "org.freedesktop.systemd1.Unit";
+pub(super) const LOG_CONTROL: &str = "org.freedesktop.LogControl1";
 pub(super) const JOB: &str = "org.freedesktop.systemd1.Job";
 pub(super) const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 pub(super) const PEER: &str = "org.freedesktop.DBus.Peer";
@@ -162,6 +163,7 @@ impl<F: Files> Manager<F> {
             Object::Manager => vec![MANAGER],
             Object::Unit(id) => vec![UNIT, specific(self.name_of(id).kind())],
             Object::Job(_) => vec![JOB],
+            Object::LogControl => vec![LOG_CONTROL],
         };
         names.extend([PROPERTIES, PEER, INTROSPECT]);
         names
@@ -190,8 +192,12 @@ impl<F: Files> Manager<F> {
             }
             if !matches!(interface, PROPERTIES | PEER | INTROSPECT) {
                 for property in self.get_all(object, interface, inputs)? {
+                    let access = match property.name {
+                        "LogLevel" => "readwrite",
+                        _ => "read",
+                    };
                     xml.push_str(&format!(
-                        r#"<property name="{}" type="{}" access="read"/>"#,
+                        r#"<property name="{}" type="{}" access="{access}"/>"#,
                         property.name, property.kind
                     ));
                 }
@@ -212,7 +218,10 @@ impl<F: Files> Manager<F> {
         match path {
             "/" => child("org"),
             "/org" => child("freedesktop"),
-            "/org/freedesktop" => child("systemd1"),
+            "/org/freedesktop" => {
+                child("LogControl1");
+                child("systemd1");
+            }
             "/org/freedesktop/systemd1/unit" => {
                 for unit in self.list() {
                     child(&bus_label_escape(unit.name.as_str()));
