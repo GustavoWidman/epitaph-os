@@ -901,6 +901,7 @@ static SYS_KERNEL_PTY: Table = Table {
     entries: &[
         ("max", Entry::File(|| line(devpts::MAX.into()))),
         ("nr", Entry::File(|| line(devpts::count().into()))),
+        ("reserve", Entry::File(|| line(devpts::RESERVE.into()))),
     ],
 };
 
