@@ -190,6 +190,12 @@ let
 in
 {
   boot.epitaph.compiled.enable = true;
+  # The same services without any program, for the tests that switch.
+  specialisation.plain-scripts.configuration.boot.epitaph.compiled.serviceScripts = false;
+  # nixos-version contains the names of the specialisations, and a
+  # specialisation has none itself. The two would differ in their packages and
+  # so in the D-Bus configuration, and a switch would reload the bus.
+  system.tools.nixos-version.enable = false;
   # Only the after_boot test creates the directory. Boot and normal
   # switches must leave every unit healthy.
   boot.epitaph.compiled.afterBoot = lib.mkIf (!server) [ "testFailure" "testMarker" ];

@@ -186,3 +186,32 @@ test "$(stat -c %a /run/program-echo/result)" = 640
 test -f /run/program-echo/empty
 test ! -s /run/program-echo/empty
 grep -Fx 'filtered replacement' /run/program-filtered
+
+# The program only stands for the line it was compiled from, in a unit that
+# nobody has changed. A drop-in may set the same command again.
+unit=program-echo.service
+changes=/run/systemd/system/$unit.d
+command=$(systemctl cat "$unit" | sed -n 's/^ExecStart=//p')
+mkdir -p "$changes"
+restart() {
+    rm -f /run/program-echo-parent
+    systemctl daemon-reload
+    systemctl restart "$unit"
+}
+for change in "Nice=1" "ExecStart=\nExecStart=$command"; do
+    printf "[Service]\n$change\n" > "$changes/override.conf"
+    restart
+    grep -E '/(ba)?sh$' /run/program-echo-parent
+done
+replaced=/run/program-replaced
+printf "[Service]\nExecStart=\nExecStart=/run/current-system/sw/bin/touch $replaced\n" > "$changes/override.conf"
+restart
+test -f "$replaced"
+test ! -e /run/program-echo-parent
+rm -r "$changes" "$replaced"
+restart
+if [ "$suite" = nixos ]; then
+    test "$(cat /run/program-echo-parent)" = "$(readlink /proc/1/exe)"
+else
+    grep -E '/(ba)?sh$' /run/program-echo-parent
+fi
