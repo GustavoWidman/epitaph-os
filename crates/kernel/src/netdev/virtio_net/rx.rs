@@ -272,6 +272,7 @@ impl Net {
     /// finds more than one budget.
     pub(super) fn poll_forever(&self, index: usize) {
         let pair = &self.pairs()[index];
+        sched::current().count_as_deferred();
         loop {
             sched::sleep_until_woken(None, || pair.polling.load(Ordering::Acquire));
             while self.poll(pair, qdisc::budget(usize::from(QUEUE_SIZE)), true) {

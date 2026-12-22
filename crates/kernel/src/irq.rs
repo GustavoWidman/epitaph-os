@@ -7,6 +7,7 @@
 //! message, and is read without a lock when the interrupt arrives.
 
 pub mod count;
+pub mod time;
 
 use alloc::{boxed::Box, vec::Vec};
 use core::ptr;
@@ -90,10 +91,11 @@ pub fn dispatch(slot: usize) {
 pub(crate) fn on_interrupt_stack<F: FnMut()>(from: &Interrupted, mut handle: F) {
     let interrupt = profile::ON.then(|| Interrupt::enter(from));
     let cpu = percpu::this();
-    cpu.timing.interrupt();
+    cpu.served.enter(cpu.timing.interrupt());
     // SAFETY: an interrupt masks the others and none is served yet, so the
     // stack is free.
     unsafe { switch_stack(&mut handle) };
+    cpu.served.leave();
     if let Some(interrupt) = interrupt {
         interrupt.leave();
     }

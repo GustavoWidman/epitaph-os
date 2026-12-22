@@ -183,6 +183,7 @@ impl Backlog {
     /// The thread of the CPU, which is the only one it runs on.
     fn run(&self) {
         self.has_thread.store(true, Ordering::Release);
+        sched::current().count_as_deferred();
         loop {
             let is_mine = || self.is_handed_over.swap(false, Ordering::Acquire);
             self.work.wait_until(|| is_mine().then_some(()));

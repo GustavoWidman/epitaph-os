@@ -108,6 +108,9 @@ pub struct Task {
     /// Set while a call of the task's must not wait; see `sched::attempt`.
     pub(super) impatient: AtomicBool,
     pub(super) time: Counter,
+    /// Set for a kernel thread whose time in `/proc/stat` is that of deferred
+    /// work.
+    pub(super) deferred: AtomicBool,
     pub(super) shared: Shared,
     /// How often the task left its CPU because it had to wait, and because
     /// it was another's turn. Only the CPU that runs the task counts.
@@ -186,6 +189,7 @@ impl Task {
             dozes: AtomicBool::new(false),
             impatient: AtomicBool::new(false),
             time: Counter::new(),
+            deferred: AtomicBool::new(false),
             shared: Shared::default(),
             waits: AtomicU64::new(0),
             turns: AtomicU64::new(0),
@@ -221,6 +225,7 @@ impl Task {
             dozes: AtomicBool::new(false),
             impatient: AtomicBool::new(false),
             time: Counter::new(),
+            deferred: AtomicBool::new(false),
             shared: Shared::default(),
             waits: AtomicU64::new(0),
             turns: AtomicU64::new(0),

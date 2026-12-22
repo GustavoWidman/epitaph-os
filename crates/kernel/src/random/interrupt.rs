@@ -30,9 +30,9 @@ impl Timing {
 
     /// Stirs in the time now. Every step of it can be undone, so different
     /// times leave different states. The state is no hash: it goes through
-    /// the pool's before it counts.
+    /// the pool's before it counts. Returns the time.
     #[inline]
-    pub(crate) fn interrupt(&self) {
+    pub(crate) fn interrupt(&self) -> u64 {
         const ODD: u64 = 0x9e37_79b9_7f4a_7c15;
         let now = CurrentArch::timing();
         let [a, b] = self.state.get();
@@ -44,6 +44,7 @@ impl Timing {
         if count >= PER_BIT {
             self.give(now);
         }
+        now
     }
 
     #[cfg(feature = "ktest")]

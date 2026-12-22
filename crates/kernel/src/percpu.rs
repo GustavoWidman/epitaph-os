@@ -17,6 +17,7 @@ use ::random::Generator;
 use crate::{
     arch::{Context, CurrentArch},
     cgroup::memory,
+    irq,
     mm::{
         self,
         stack::{KernelStack, LARGE_STACK_PAGES},
@@ -83,6 +84,8 @@ pub struct PerCpu {
     /// When this CPU's interrupts came; touched only by this CPU with
     /// interrupts masked.
     pub(crate) timing: random::Timing,
+    /// The time this CPU's interrupts took.
+    pub(crate) served: irq::time::Served,
     /// Frames on their way between interfaces.
     pub(crate) backlog: Backlog,
     pub(crate) doorbells: Doorbells,
@@ -157,6 +160,7 @@ pub fn create(id: usize, hardware_id: u64) -> &'static PerCpu {
         echoes: Echoes::new(),
         random: IrqSpinLock::new(Generator::new()),
         timing: random::Timing::new(),
+        served: irq::time::Served::new(),
         backlog: Backlog::new(),
         doorbells: Doorbells::new(),
         interrupt_stack: KernelStack::new(LARGE_STACK_PAGES)

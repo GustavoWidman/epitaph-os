@@ -5,6 +5,10 @@
 //! task spent it in user mode or in the kernel is sampled, so that entering
 //! the kernel costs nothing: a tick every [`TICK`] looks at which of the two
 //! it interrupted. A CPU ticks only while it runs tasks.
+//!
+//! A task's time has the interrupts that came meanwhile in it. The time of a
+//! CPU does not: it is that of its tasks, of nothing to do, and of interrupts,
+//! each on its own.
 
 use core::{
     ptr,
@@ -218,26 +222,45 @@ pub struct QueueTimes {
 pub struct CpuTimes {
     pub user: u64,
     pub system: u64,
+    /// Without a task to run, and none that waits for a disk.
     pub idle: u64,
+    /// Without a task to run while one waits for a disk that went to sleep
+    /// on this CPU.
+    pub iowait: u64,
+    pub irq: u64,
+    /// The deferred work of interrupts, in them and in the threads that go on
+    /// with it.
+    pub softirq: u64,
     /// Time with tasks since the last tick, which comes to be the user's
     /// or the system's with the next.
     unsampled: u64,
+    /// What interrupts took of the time of tasks.
+    interrupted: u64,
 }
 
 impl CpuTimes {
-    /// What the CPU ran tasks, all of it.
+    /// What the CPU did other than wait, interrupts included.
     pub fn busy(self) -> Split {
         Split {
             user: self.user,
-            system: self.system + self.unsampled,
+            system: self.system + self.unsampled + self.irq + self.softirq,
         }
+    }
+
+    /// What the CPU ran tasks, with the interrupts that came meanwhile.
+    fn ran(self) -> u64 {
+        self.busy().total() + self.interrupted
     }
 
     pub(super) const ZERO: CpuTimes = CpuTimes {
         user: 0,
         system: 0,
         idle: 0,
+        iowait: 0,
+        irq: 0,
+        softirq: 0,
         unsampled: 0,
+        interrupted: 0,
     };
 }
 
@@ -245,17 +268,46 @@ impl CpuSched {
     /// Gives the time until `now` to `current`, which this CPU runs.
     pub(super) fn charge(&mut self, current: &Task, now: Instant) {
         let spent = now.saturating_duration_since(self.switched_at).as_nanos() as u64;
-        self.switched_at = now;
+        // Another CPU may have charged it later than an interrupt began.
+        self.switched_at = self.switched_at.max(now);
+        let interrupted = self.interrupted(spent);
+        let left = spent - interrupted;
         if self.is_idle(current) {
-            self.times.idle += spent;
+            match self.disk_waits {
+                0 => self.times.idle += left,
+                _ => self.times.iowait += left,
+            }
         } else {
-            self.times.unsampled += spent;
+            self.times.unsampled += left;
+            self.times.interrupted += interrupted;
             current.time.ran(spent);
             if current.is_followed() {
                 current.count_for_process();
             }
             self.charge_groups(current, spent);
         }
+    }
+
+    /// How many of the last `spent` nanoseconds went to interrupts. One that
+    /// is not over, or took longer, counts the next time.
+    fn interrupted(&mut self, spent: u64) -> u64 {
+        let served = percpu::get(self.id).map_or(0, |cpu| cpu.served.total());
+        let interrupted = served.saturating_sub(self.served).min(spent);
+        self.served += interrupted;
+        interrupted
+    }
+
+    /// A task that waits for a disk goes to sleep on this CPU.
+    pub(super) fn wait_for_disk(&mut self) {
+        self.disk_waits += 1;
+    }
+
+    /// Such a task wakes up at `now`, while this CPU runs `current`.
+    pub(super) fn disk_answered(&mut self, current: &Task, now: Instant) {
+        if self.is_idle(current) {
+            self.charge(current, now);
+        }
+        self.disk_waits -= 1;
     }
 
     /// `next` comes to run on this CPU at `now`, ending its wait.
@@ -276,6 +328,7 @@ impl CpuSched {
         let unsampled = core::mem::take(&mut self.times.unsampled);
         match user {
             true => self.times.user += unsampled,
+            false if current.deferred.load(Ordering::Relaxed) => self.times.softirq += unsampled,
             false => self.times.system += unsampled,
         }
         if self.is_idle(current) {
@@ -295,18 +348,24 @@ impl CpuSched {
 
 /// What `cpu` did until now.
 pub fn cpu_times(cpu: &PerCpu) -> CpuTimes {
-    let sched = cpu.sched.lock();
-    let mut times = sched.times;
-    if sched.is_idle(cpu.current.load(Ordering::Relaxed)) {
-        times.idle += sched.since_switch();
+    let mut sched = cpu.sched.lock();
+    // SAFETY: the current task stays the CPU's until it switches, for which
+    // it needs the lock of this.
+    let current = unsafe { cpu.current.load(Ordering::Relaxed).as_ref() };
+    if let Some(idle) = current.filter(|task| sched.is_idle(*task)) {
+        sched.charge(idle, time::now());
     }
+    let mut times = sched.times;
+    let served = cpu.served.times();
+    times.irq += served.handlers;
+    times.softirq += served.deferred;
     times
 }
 
 /// What `cpu` ran and how long tasks waited for it, until now.
 pub fn queue_times(cpu: &PerCpu) -> QueueTimes {
     let sched = cpu.sched.lock();
-    let mut ran = sched.times.busy().total();
+    let mut ran = sched.times.ran();
     if !sched.is_idle(cpu.current.load(Ordering::Relaxed)) {
         ran += sched.since_switch();
     }
@@ -331,6 +390,12 @@ impl CpuSched {
 }
 
 impl Task {
+    /// Has the time of the task, a kernel thread that goes on with the
+    /// deferred work of interrupts, count as that of such work.
+    pub fn count_as_deferred(&self) {
+        self.deferred.store(true, Ordering::Relaxed);
+    }
+
     /// What the task spent until now.
     pub fn time(&self) -> Sample {
         loop {
