@@ -659,7 +659,13 @@ pub fn ioctl(fd: i32, cmd: u32, arg: u64) -> Result {
         Ioctl::FIONCLEX => with_files(|files| files.set_cloexec(fd, false)).map(|()| 0),
         Ioctl::FS_IOC_GETFLAGS | Ioctl::FS_IOC_SETFLAGS if !is_device(&file) => {
             let path = file.path().ok_or(Errno::ENOTTY)?;
-            let flags = path.inode().file_flags().ok_or(Errno::ENOTTY)?;
+            let Some(flags) = path.inode().file_flags() else {
+                if Ioctl(cmd) == Ioctl::FS_IOC_SETFLAGS && path.read_only() {
+                    return Err(Errno::EROFS);
+                }
+                // The filesystem may have to ask somebody.
+                return file.ioctl(cmd, arg);
+            };
             if Ioctl(cmd) == Ioctl::FS_IOC_GETFLAGS {
                 uaccess::write(arg, &flags)?;
             } else {

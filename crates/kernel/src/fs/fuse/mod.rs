@@ -8,10 +8,12 @@
 mod connection;
 mod data;
 mod device;
+mod ioctl;
 mod lock;
 mod names;
 mod node;
 mod open;
+mod poll;
 mod read;
 mod worker;
 mod write;

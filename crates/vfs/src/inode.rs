@@ -15,7 +15,7 @@ use crate::names::Known;
 use crate::tag::Tag;
 use crate::{
     Access, Acl, AclKind, Acls, Cred, Errno, FileOps, Lock, LockRequest, MountNs, Page, Path,
-    Result, SleepyMutex, Told, Watcher, WriteErrors,
+    PollEvents, PollHead, Result, SleepyMutex, Told, Watcher, WriteErrors,
 };
 
 pub const S_ISUID: u32 = 0o4000;
@@ -830,6 +830,24 @@ pub trait Inode: Any + Send + Sync {
     /// permissions, and sees to the lists itself, says no.
     fn hands_down_acls(&self) -> bool {
         true
+    }
+
+    /// `ioctl` with a number that is only the filesystem's to know, on the
+    /// open file.
+    fn ioctl(&self, _cmd: u32, _arg: u64) -> Result<u64> {
+        Err(Errno::ENOTTY)
+    }
+
+    /// The events that the open file is ready for: any, for one that never
+    /// waits.
+    fn poll(&self) -> PollEvents {
+        PollEvents::IN | PollEvents::OUT | PollEvents::RDNORM | PollEvents::WRNORM
+    }
+
+    /// Where the open file announces changes to what [`Inode::poll`] returns;
+    /// `None` for one that is always ready.
+    fn poll_head(&self) -> Option<Arc<dyn PollHead>> {
+        None
     }
 
     /// Whether the filesystem keeps the locks on the open file itself, those

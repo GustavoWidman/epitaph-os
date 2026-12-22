@@ -38,6 +38,7 @@ use vfs::{Page, PollEvents, PollHead, Watcher, WriteErrors, PAGE_SIZE};
 use super::{
     data::{Span, Unsaved},
     node::Node,
+    poll::Watches,
     worker,
     write::Fill,
     READABLE, WRITABLE,
@@ -172,6 +173,8 @@ pub struct Connection {
     pub owner: UserNs,
     pids: PidNs,
     pub rules: Rules,
+    /// Who waits for events of open files.
+    pub watches: Watches,
     /// Counts the changes to attributes, so that an answer that is older than
     /// a change is told.
     changes: AtomicU64,
@@ -209,6 +212,7 @@ impl Connection {
             owner,
             pids,
             rules,
+            watches: Watches::new(),
             changes: AtomicU64::new(1),
             key: [word(0), word(4), word(8), word(12)],
             nodes: SpinLock::new(BTreeMap::new()),

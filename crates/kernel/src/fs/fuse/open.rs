@@ -22,14 +22,16 @@ use ::fuse::{
 };
 use abi::{Errno, FallocFlags, OpenFlags, Personality};
 use cred::{Capability, Cred};
+use spin::Once;
 use vfs::{
     ahead::Nearby, inotify::Identity, Access, Acl, AclKind, Arrival, Cached, Created, DirEntry,
-    DirectIo, FileType, FileUsage, Flow, Inode, Lock, LockRequest, Metadata, Page, Refresh,
-    SetAttr, Shown, Tag, Told, Watcher, WriteAt, PAGE_SIZE,
+    DirectIo, FileType, FileUsage, Flow, Inode, Lock, LockRequest, Metadata, Page, PollEvents,
+    PollHead, Refresh, SetAttr, Shown, Tag, Told, Watcher, WriteAt, PAGE_SIZE,
 };
 
 use super::{
     node::{Node, STATX_BLOCKS},
+    poll::Watch,
     read::{Done, Sink},
     write::Fill,
 };
@@ -56,6 +58,8 @@ pub struct View {
     /// Who took a lock of the whole file through it, for servers that keep
     /// those; 0 if nobody did.
     pub flock_owner: AtomicU64,
+    /// Who waits for events of it, once somebody has.
+    pub watch: Once<Arc<Watch>>,
 }
 
 /// The flags of an open file as servers know them, which are those of the
@@ -130,6 +134,7 @@ impl View {
             said,
             is_emptied,
             flock_owner: AtomicU64::new(0),
+            watch: Once::new(),
         })
     }
 
@@ -250,6 +255,9 @@ fn shown<'a>(record: &Record<'a>) -> DirEntry<'a> {
 
 impl Drop for View {
     fn drop(&mut self) {
+        if let Some(watch) = self.watch.get() {
+            self.node.connection.watches.remove(watch);
+        }
         if let Some(handle) = self.handle {
             let node = &self.node;
             let mut release = ReleaseIn {
@@ -332,6 +340,22 @@ impl Inode for View {
 
     fn removexattr(&self, name: &[u8]) -> Result<()> {
         self.node.remove_value(name)
+    }
+
+    fn ioctl(&self, cmd: u32, arg: u64) -> Result<u64> {
+        self.control(cmd, arg)
+    }
+
+    fn poll(&self) -> PollEvents {
+        self.events()
+    }
+
+    fn poll_head(&self) -> Option<Arc<dyn PollHead>> {
+        // As on Linux, a directory cannot be watched.
+        match self.node.is_dir() {
+            true => None,
+            false => Some(self.watch().head.clone()),
+        }
     }
 
     fn keeps_locks(&self, whole: bool) -> bool {
