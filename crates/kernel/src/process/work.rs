@@ -94,6 +94,9 @@ pub(super) struct Queue {
 
 struct Left {
     work: VecDeque<Arc<dyn Work>>,
+    /// The thread was told of it, wherever it is, and takes all there is by
+    /// then.
+    is_called: bool,
     /// The thread has ended.
     closed: bool,
 }
@@ -103,6 +106,7 @@ impl Queue {
         Queue {
             left: IrqSpinLock::new(Left {
                 work: VecDeque::new(),
+                is_called: false,
                 closed: false,
             }),
             any: AtomicBool::new(false),
@@ -118,6 +122,7 @@ impl Queue {
     fn take(&self) -> VecDeque<Arc<dyn Work>> {
         let mut left = self.left.lock();
         self.any.store(false, Ordering::Relaxed);
+        left.is_called = false;
         mem::take(&mut left.work)
     }
 
@@ -134,7 +139,7 @@ impl Queue {
 /// Leaves `work` for `task` to do soon, whatever it is doing. May be called
 /// from an interrupt handler.
 pub fn leave(task: &Arc<Task>, work: Arc<dyn Work>) {
-    if put(task, work) {
+    if put(task, work, false) {
         sched::interrupt(task);
     }
 }
@@ -142,35 +147,36 @@ pub fn leave(task: &Arc<Task>, work: Arc<dyn Work>) {
 /// [`leave`] for a thread that is in no hurry: one that runs its program does
 /// the work the next time it is in the kernel.
 pub fn leave_quietly(task: &Arc<Task>, work: Arc<dyn Work>) {
-    if put(task, work) {
+    if put(task, work, true) {
         sched::wake(task);
     }
 }
 
-/// Leaves `work`, and reports whether `task` is there to do it.
-fn put(task: &Arc<Task>, work: Arc<dyn Work>) -> bool {
+/// Leaves `work`, and reports whether `task` is to be told: not if it has
+/// ended, nor if it has yet to come for what was left before. An interrupt for
+/// each piece would cost a thread that is behind more than the work itself.
+fn put(task: &Arc<Task>, work: Arc<dyn Work>, is_quiet: bool) -> bool {
     let Some(thread) = task.user() else {
         orphan(work);
         return false;
     };
-    let refused = {
+    {
         let mut left = thread.work.left.lock();
-        match left.closed {
-            true => Some(work),
-            false => {
-                left.work.push_back(work);
-                thread.work.any.store(true, Ordering::Release);
-                None
+        if !left.closed {
+            let knows = left.is_called || is_quiet && !left.work.is_empty();
+            left.is_called |= !is_quiet;
+            left.work.push_back(work);
+            thread.work.any.store(true, Ordering::Release);
+            drop(left);
+            if !knows {
+                thread.notify();
+                task.set_woken();
             }
+            return !knows;
         }
-    };
-    if let Some(work) = refused {
-        orphan(work);
-        return false;
     }
-    thread.notify();
-    task.set_woken();
-    true
+    orphan(work);
+    false
 }
 
 /// Whether work is left for the calling thread.
