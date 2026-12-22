@@ -15,7 +15,7 @@ use order::store_first;
 
 use super::{area, drop_clean, frame_of, write_out, Pushed, TABLE};
 use crate::{
-    cgroup::memory::{self, Account},
+    cgroup::memory::{self, Account, Choice},
     log,
     mm::frame,
     process::{self, Mm},
@@ -86,10 +86,10 @@ impl Hand {
     }
 
     /// Goes on until `pages` frames are free or it was at the end more than
-    /// [`TURNS`] times, and returns how many it freed. With `account`, only
-    /// its pages go, and with `users`, which are sorted, it passes every
+    /// [`TURNS`] times, and returns how many it freed. Only pages of
+    /// `choice` go, and with `users`, which are sorted, it passes every
     /// other address space without a look.
-    fn go_on(&self, account: Option<&Account>, users: Option<&[Weak<Mm>]>, pages: u64) -> u64 {
+    fn go_on(&self, choice: &Choice, users: Option<&[Weak<Mm>]>, pages: u64) -> u64 {
         let (mut place, mut from) = self.get();
         let mut out = Vec::new();
         let (mut freed, mut turns) = (0, 0);
@@ -116,7 +116,7 @@ impl Hand {
                 (place, from) = (place + 1, 0);
                 continue;
             }
-            let scanned = mm.with(|space| space.scan(&mut from, SCAN, account, &mut out));
+            let scanned = mm.with(|space| space.scan(&mut from, SCAN, choice, &mut out));
             drop(mm);
             if scanned.is_over {
                 (place, from) = (place + 1, 0);
@@ -180,6 +180,7 @@ fn has_areas() -> bool {
 }
 
 fn run() {
+    let mut is_stuck = false;
     loop {
         let wanted = || {
             let short = frame::free_pages() < 2 * frame::kept();
@@ -191,64 +192,75 @@ fn run() {
         {
             continue;
         }
-        if HOPELESS.load(Ordering::Relaxed) && !ASKED.load(Ordering::Acquire) {
+        if (is_stuck || HOPELESS.load(Ordering::Relaxed)) && !ASKED.load(Ordering::Acquire) {
             // Nothing could go the last time: look again a while later.
             sched::sleep(HOPELESS_WAIT);
             HOPELESS.store(false, Ordering::Relaxed);
         }
         store_first(&ASKED, false);
-        sched::memory_stall(make_room);
+        is_stuck = !sched::memory_stall(make_room);
     }
 }
 
-/// Frees memory until there is room again, or nothing more can go.
-fn make_room() {
+/// Frees memory until there is room again, or nothing more can go, which is
+/// `false`. What `memory.low` protects goes only once programs have to wait
+/// for memory.
+fn make_room() -> bool {
     /// The pages it looks for at a time, among files first.
     const AT_ONCE: u64 = 1024;
     let goal = 4 * frame::kept();
     loop {
         let free = frame::free_pages();
         if free >= goal {
-            break;
+            return true;
         }
         let want = ((goal - free) as u64).min(AT_ONCE);
-        let files = memory::reclaim_files(want);
-        if files >= want {
-            continue;
-        }
-        if !may_take(None) {
+        let mut is_full = false;
+        let take = |choice: &Choice| {
+            let files = memory::reclaim_files(choice, want);
+            is_full = files < want && !may_take(None);
+            match files < want && !is_full {
+                true => files + reclaim(choice, want - files),
+                false => files,
+            }
+        };
+        let gone = match frame::shortage() {
+            0 => memory::above_low(take),
+            _ => memory::in_depth(None, take),
+        };
+        if is_full {
             HOPELESS.store(true, Ordering::Relaxed);
-            break;
         }
-        if files + reclaim(None, want - files) == 0 {
-            break;
+        if is_full || gone == 0 {
+            return false;
         }
     }
 }
 
-/// Sends up to `pages` pages of programs to swap, of `account` if given,
-/// and returns how many frames that freed: first those that only the swap
+/// Sends up to `pages` pages of programs to swap, of those that `choice`
+/// has, and returns how many frames that freed: first those that only the swap
 /// cache has, then those that were not used since the clock last came by, for
 /// [`TURNS`] of it at most. Called with nothing held; waits for the writes,
 /// and for another reclaim that runs.
-pub fn reclaim(account: Option<&Account>, pages: u64) -> u64 {
+pub fn reclaim(choice: &Choice, pages: u64) -> u64 {
     if !has_areas() {
         return 0;
     }
+    let account = choice.account();
     let users = account.map(memory::users_of);
     let _scanning = SCANNING.lock();
-    let mut freed = shrink_cache(account, pages);
+    let mut freed = shrink_cache(choice, pages);
     if freed >= pages {
         return freed;
     }
     let hand = account.map_or(&HAND, |account| &account.owner.hand);
-    freed += hand.go_on(account, users.as_deref(), pages - freed);
+    freed += hand.go_on(choice, users.as_deref(), pages - freed);
     if account.is_some() && freed == 0 && may_take(account) {
         // What processes that went to other groups left charged here.
-        freed = hand.go_on(account, None, pages);
+        freed = hand.go_on(choice, None, pages);
     }
     if account.is_none() {
-        HOPELESS.store(freed == 0, Ordering::Relaxed);
+        HOPELESS.store(freed == 0 && !choice.may_deepen(), Ordering::Relaxed);
     }
     freed
 }
@@ -276,7 +288,7 @@ pub fn write(mut pushed: Vec<Pushed>) -> u64 {
 /// used. Each area is looked at from where the last look stopped, for some
 /// slots for each page wanted, so that a cache of pages still mapped costs
 /// little; an area smaller than one look is looked at whole.
-fn shrink_cache(account: Option<&Account>, pages: u64) -> u64 {
+fn shrink_cache(choice: &Choice, pages: u64) -> u64 {
     /// The slots one look at an area goes through with its lock held.
     const LOOK_AT: u32 = 4096;
     /// The slots looked at for each page wanted.
@@ -306,7 +318,7 @@ fn shrink_cache(account: Option<&Account>, pages: u64) -> u64 {
                         let frame = frame_of(pfn);
                         (state.is_clean() || state.is_unnamed())
                             && frame::page_info(frame).refcount() == 1
-                            && account.is_none_or(|account| memory::is_charged_to(frame, account))
+                            && choice.takes(frame)
                     })
                 });
                 for (slot, _) in cached.take(wanted.len()) {

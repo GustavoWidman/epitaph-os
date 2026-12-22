@@ -48,8 +48,9 @@ const OPTIONS: [&str; 6] = [
     "pids_localevents",
 ];
 
-/// The bit of `nsdelegate`.
+/// The bits of `nsdelegate` and `memory_recursiveprot`.
 const NSDELEGATE: u32 = 1;
+const MEMORY_RECURSIVEPROT: u32 = 8;
 
 /// The options in force, for every mount.
 static CHOSEN: AtomicU32 = AtomicU32::new(0);
@@ -128,6 +129,12 @@ fn choose(options: u32, by: &CgroupNs) {
 /// change neither the limits of that nor who is in it.
 pub(super) fn delegates() -> bool {
     CHOSEN.load(Ordering::Relaxed) & NSDELEGATE != 0
+}
+
+/// Whether what `memory.min` and `memory.low` protect in a group is for those
+/// below it that claim nothing, too.
+pub(super) fn is_recursive() -> bool {
+    CHOSEN.load(Ordering::Relaxed) & MEMORY_RECURSIVEPROT != 0
 }
 
 /// The name of the file or directory at `path`, from the group `from`, if it

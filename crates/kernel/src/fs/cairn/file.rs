@@ -18,7 +18,7 @@ use super::{
 };
 use crate::{
     block::{cache, pages::Lookup, Batch, Op},
-    cgroup::memory::{self, Account},
+    cgroup::memory::{self, Choice},
     mm::{contents, Row},
     process, sched,
     sync::MutexGuard,
@@ -488,29 +488,32 @@ impl Node {
 
     /// Drops up to `want` clean pages no one holds or maps. Takes no lock it
     /// would wait for.
-    pub(super) fn reclaim(&self, want: usize) -> usize {
-        self.pages.reclaim(want, &|index| {
+    pub(super) fn reclaim(&self, choice: &Choice, want: usize) -> usize {
+        self.pages.reclaim(choice, want, &|index| {
             self.unsaved
                 .try_lock()
                 .is_none_or(|unsaved| unsaved.contains(index))
         })
     }
 
-    /// Drops up to `want` clean pages that are charged to `account` or below
-    /// it, or any, and that no one holds or maps.
-    pub(super) fn reclaim_of(&self, account: Option<&Account>, want: usize) -> usize {
+    /// Drops up to `want` clean pages of `choice` that no one holds or maps.
+    pub(super) fn reclaim_of(&self, choice: &Choice, want: usize) -> usize {
         let keep = |index| self.unsaved.lock().contains(index);
-        self.pages.reclaim_of(account, want, &keep)
+        self.pages.reclaim_of(choice, want, &keep)
     }
 
-    /// Unmaps up to `want` clean pages that are charged to `account` or
-    /// below it wherever they are mapped, and returns how many.
-    pub(super) fn unmap_of(&self, account: Option<&Account>, want: usize) -> usize {
+    /// Unmaps up to `want` clean pages of `choice` wherever they are mapped,
+    /// and returns how many.
+    pub(super) fn unmap_of(&self, choice: &Choice, want: usize) -> usize {
         let Some(me) = self.me.upgrade() else {
             return 0;
         };
         let unsaved = |index| self.unsaved.lock().contains(index);
-        if self.pages.mapped_of(account, 1, &unsaved).is_empty() {
+        if self
+            .pages
+            .mapped_of(&choice.ahead(), 1, &unsaved)
+            .is_empty()
+        {
             return 0;
         }
         let inode: Arc<dyn Inode> = me;
@@ -518,7 +521,7 @@ impl Node {
         process::for_each_mm(|mm| mm.with(|space| space.locked_of(&inode, &mut locked)));
         let keep = |index| locked.contains(index) || unsaved(index);
         // Holding them, no other page comes to be at their addresses.
-        let pages = self.pages.mapped_of(account, want, &keep);
+        let pages = self.pages.mapped_of(choice, want, &keep);
         if pages.is_empty() {
             return 0;
         }

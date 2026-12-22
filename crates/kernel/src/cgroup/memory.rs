@@ -40,7 +40,7 @@ use core::{
 
 use abi::{Errno, Signal};
 use cgroup::{
-    memory::{Bytes, Event, Loose, SwapEvent, BATCH, NO_LIMIT},
+    memory::{Bytes, Event, Loose, Protection, Settings, SwapEvent, BATCH, NO_LIMIT},
     Id,
 };
 
@@ -78,6 +78,8 @@ pub struct Owner {
     payers: AtomicU32,
     /// What the account's pages have beside its objects.
     loose: Loose,
+    /// Whether it counts in [`CLAIMS`].
+    claims: AtomicBool,
     /// Where the look for its pages to send to swap goes on.
     pub hand: swap::Hand,
 }
@@ -145,6 +147,7 @@ pub fn open(group: Id, above: Option<Arc<Account>>) -> Option<Arc<Account>> {
         group,
         payers: AtomicU32::new(0),
         loose: Loose::new(),
+        claims: AtomicBool::new(false),
         hand: swap::Hand::default(),
     };
     let account = Account::new(owner, above, percpu::all().count());
@@ -199,6 +202,7 @@ pub fn close(account: &Account) {
     empty_stocks(account);
     let number = account.owner.number();
     mm::empty_bytes(|ahead| ahead == number);
+    note_claims(account, false);
     if account.retire() {
         forget(account);
     }
@@ -746,6 +750,180 @@ fn give_back(spilled: Option<(u32, u32)>) {
     }
 }
 
+/// The accounts with something in `memory.min` or `memory.low`.
+static CLAIMS: AtomicUsize = AtomicUsize::new(0);
+
+/// Gives `account` the limits of its group.
+pub fn configure(account: &Account, settings: Settings) {
+    account.configure(settings);
+    note_claims(account, settings.min | settings.low != 0);
+}
+
+/// Notes in [`CLAIMS`] whether `account` has something in `memory.min` or
+/// `memory.low`. Called with the lock of the groups.
+fn note_claims(account: &Account, claims: bool) {
+    if account.owner.claims.swap(claims, Ordering::Relaxed) != claims {
+        match claims {
+            true => CLAIMS.fetch_add(1, Ordering::Relaxed),
+            false => CLAIMS.fetch_sub(1, Ordering::Relaxed),
+        };
+    }
+}
+
+/// Which pages one pass over them takes back: those of a group and of the
+/// ones below it, or of all, but for what `memory.min` and `memory.low`
+/// protect.
+pub struct Choice<'a> {
+    account: Option<&'a Account>,
+    /// `None` where no group protects anything.
+    protection: Option<Protection<'a, Owner>>,
+}
+
+impl<'a> Choice<'a> {
+    /// For a shortage of `account`, or of the machine. Allocates nothing and
+    /// waits for nothing.
+    pub fn new(account: Option<&'a Account>) -> Choice<'a> {
+        let protects = CLAIMS.load(Ordering::Relaxed) != 0;
+        Choice {
+            account,
+            protection: protects.then(|| Protection::new(account, super::files::is_recursive())),
+        }
+    }
+
+    /// Every page there is, as for a filesystem that is unmounted.
+    pub const fn all() -> Choice<'static> {
+        Choice {
+            account: None,
+            protection: None,
+        }
+    }
+
+    /// The same for a look that comes before the one that takes the pages,
+    /// so that they count once.
+    pub fn ahead(&self) -> Choice<'a> {
+        Choice {
+            account: self.account,
+            protection: self.protection.as_ref().map(Protection::again),
+        }
+    }
+
+    pub fn account(&self) -> Option<&'a Account> {
+        self.account
+    }
+
+    /// Whether the page at `frame` may go. The caller keeps it from becoming
+    /// free.
+    #[inline]
+    pub fn has(&self, frame: PhysAddr) -> bool {
+        self.account
+            .is_none_or(|account| is_charged_to(frame, account))
+            && self.protection.as_ref().is_none_or(|protection| {
+                payer_of(frame)
+                    .is_none_or(|account| protection.may_take(account.owner.group, account))
+            })
+    }
+
+    /// Counts that the page at `frame`, which [`Choice::has`], goes.
+    #[inline]
+    pub fn take(&self, frame: PhysAddr) {
+        if let Some(protection) = &self.protection {
+            if let Some(account) = payer_of(frame) {
+                protection.take(account.owner.group, account);
+            }
+        }
+    }
+
+    /// Whether the page at `frame` may go, which then counts as one that
+    /// does.
+    pub fn takes(&self, frame: PhysAddr) -> bool {
+        let has = self.has(frame);
+        if has {
+            self.take(frame);
+        }
+        has
+    }
+
+    /// Goes on to what `memory.low` protects, once nothing else is left.
+    /// `false` if that would find nothing more.
+    pub fn deepen(&self) -> bool {
+        self.protection.as_ref().is_some_and(Protection::deepen)
+    }
+
+    /// Whether [`Choice::deepen`] would find something more.
+    pub fn may_deepen(&self) -> bool {
+        self.protection.as_ref().is_some_and(Protection::may_deepen)
+    }
+
+    /// Ends the pass, and counts whose `memory.low` did not hold. Called
+    /// without the lock of the groups.
+    fn tell(self) {
+        drop(self);
+        tell_breaches();
+    }
+}
+
+impl Drop for Choice<'_> {
+    /// Notes whose `memory.low` did not hold. The lock of the groups may be
+    /// held here, so that [`tell_breaches`] counts it.
+    fn drop(&mut self) {
+        for group in self.protection.iter().flat_map(Protection::breached) {
+            for place in &BREACHES {
+                let noted = place.compare_exchange(0, group, Ordering::Relaxed, Ordering::Relaxed);
+                if noted.is_ok() || noted == Err(group) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// The groups that gave up what `memory.low` protects, and were not told.
+static BREACHES: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+
+/// Counts in `memory.events` whose `memory.low` did not hold. Called with
+/// nothing held.
+fn tell_breaches() {
+    for place in &BREACHES {
+        if place.load(Ordering::Relaxed) != 0 {
+            let group = place.swap(0, Ordering::Relaxed);
+            if group != 0 {
+                count_in(group, Event::Low);
+            }
+        }
+    }
+}
+
+/// Runs `take`, which returns how many pages went, for a shortage of
+/// `account` or of the machine, and once more without regard to `memory.low`
+/// if there was nothing else.
+pub fn in_depth(account: Option<&Account>, mut take: impl FnMut(&Choice) -> u64) -> u64 {
+    let choice = Choice::new(account);
+    let taken = loop {
+        let taken = take(&choice);
+        if taken > 0 || !choice.deepen() {
+            break taken;
+        }
+    };
+    choice.tell();
+    taken
+}
+
+/// Runs `take`, which returns how many pages went, for the machine, and leaves
+/// what `memory.low` protects.
+pub fn above_low(take: impl FnOnce(&Choice) -> u64) -> u64 {
+    let choice = Choice::new(None);
+    take(&choice)
+}
+
+/// The account that pays for the page at `frame`, for as long as that is not
+/// free.
+fn payer_of<'a>(frame: PhysAddr) -> Option<&'a Account> {
+    match number_in(frame::page_info(frame).note()) {
+        0 => None,
+        number => Some(held(number)),
+    }
+}
+
 /// Whether the page at `frame` is charged to `account` or below it. The
 /// caller keeps the page from becoming free.
 pub fn is_charged_to(frame: PhysAddr, account: &Account) -> bool {
@@ -938,6 +1116,7 @@ pub fn settle_before_sleep() {
 
 #[cold]
 fn settle_for(thread: &Thread, holds: Holds) -> Result<(), Errno> {
+    tell_breaches();
     relieve(thread, Short::Machine, holds)?;
     let Some(account) = thread.process().membership().payer().account() else {
         return Ok(());
@@ -1222,6 +1401,33 @@ fn room_for(short: Short, pages: u64, busy: bool) -> Room {
         return Room::Made;
     }
     short.count(Event::Max);
+    let choice = Choice::new(short.account());
+    let room = loop {
+        let room = take_back(&choice, short, pages, busy);
+        if room.is_some() || !choice.deepen() {
+            break room;
+        }
+    };
+    choice.tell();
+    if let Some(room) = room {
+        return room;
+    }
+    static ENDING: Mutex<()> = Mutex::new(());
+    let _ending = ENDING.lock();
+    short.empty_stocks();
+    if short.excess(pages) == 0 {
+        return Room::Made;
+    }
+    // What `swapoff` brings back is not worth a process.
+    if matches!(short, Short::Machine) && swap::reopens(areas) {
+        return Room::Soon;
+    }
+    end_one(short, pages)
+}
+
+/// One pass of [`room_for`] over what `choice` has. `None` if nothing is left
+/// of that, so that `memory.low` gives way or a process ends.
+fn take_back(choice: &Choice, short: Short, pages: u64, busy: bool) -> Option<Room> {
     // A good part of them at a time, as each time looks at all of them.
     let (files, spared) = (short.files(), short.spared());
     let ahead = (files / 16).clamp(BATCH.into(), 1024);
@@ -1234,9 +1440,9 @@ fn room_for(short: Short, pages: u64, busy: bool) -> Room {
     let swaps = swap::may_take(short.account());
     if busy && swap_first {
         swap::wake_writer();
-        return Room::Soon;
+        return Some(Room::Soon);
     }
-    let gone = reclaim(short, want, spared, busy, swap_first);
+    let gone = reclaim(choice, short, want, spared, busy, swap_first);
     if is_machine && gone >= want {
         NEED.end();
     }
@@ -1245,15 +1451,15 @@ fn room_for(short: Short, pages: u64, busy: bool) -> Room {
     let has_swap = is_machine && swap::stats().total > 0;
     let is_enough = || !has_swap || !swaps && short.excess(pages) == 0;
     if gone >= want || gone > 0 && is_enough() {
-        return Room::Made;
+        return Some(Room::Made);
     }
     if busy && swaps {
         swap::wake_writer();
-        return Room::Soon;
+        return Some(Room::Soon);
     }
     let to_swap = || {
         let want = short.excess(pages) + ahead;
-        let gone = swap::reclaim(short.account(), want);
+        let gone = swap::reclaim(choice, want);
         if is_machine && gone >= want {
             NEED.end();
         }
@@ -1261,13 +1467,17 @@ fn room_for(short: Short, pages: u64, busy: bool) -> Room {
         gone > 0
     };
     if !busy && (swaps || !is_machine) && to_swap() {
-        return Room::Made;
+        return Some(Room::Made);
     }
-    if swap_first && reclaim(short, short.excess(pages) + ahead, spared, busy, false) > 0 {
-        return Room::Made;
+    if swap_first {
+        let want = short.excess(pages) + ahead;
+        if reclaim(choice, short, want, spared, busy, false) > 0 {
+            return Some(Room::Made);
+        }
     }
     // Then even the files that programs use. A machine with swap keeps a part
-    // of them for as long as another process could end instead.
+    // of them for as long as another process could end instead, or something
+    // could go that only `memory.low` protects.
     if is_machine && short.files() > spared {
         let (kept, is_over) = match has_swap {
             false => (0, true),
@@ -1275,52 +1485,46 @@ fn room_for(short: Short, pages: u64, busy: bool) -> Room {
         };
         if short.files() > kept.max(spared) {
             let want = usize::try_from(short.excess(pages) + ahead).unwrap_or(usize::MAX);
-            let mut dropped = caches::drop_all_unused(want);
+            let mut dropped = caches::drop_all_unused(choice, want);
             if dropped < want {
-                dropped += caches::drop_used(want - dropped);
+                dropped += caches::drop_used(choice, want - dropped);
             }
             if dropped > 0 {
-                return Room::Made;
+                return Some(Room::Made);
             }
         }
         if !is_over {
-            return if gone > 0 { Room::Made } else { Room::Soon };
+            return match gone {
+                0 if choice.may_deepen() => None,
+                0 => Some(Room::Soon),
+                _ => Some(Room::Made),
+            };
         }
     }
     // What a disk must have first may still go.
     if busy && short.files() > spared {
-        return Room::Soon;
+        return (!choice.may_deepen()).then_some(Room::Soon);
     }
     // With swap full a look at all of memory finds next to nothing, so only
     // who is about to end a process takes one.
     if !busy && !swaps && is_machine && to_swap() {
-        return Room::Made;
+        return Some(Room::Made);
     }
     // The looks at files so far may have been at a part of them, and what a
     // disk did not have yet is there now.
     if is_machine {
         let want = usize::try_from(short.excess(pages) + ahead).unwrap_or(usize::MAX);
-        let mut gone = caches::drop_all_unused(want);
+        let mut gone = caches::drop_all_unused(choice, want);
         if gone < want && !busy {
             caches::write_back_of(None);
-            gone += caches::drop_all_unused(want - gone);
+            gone += caches::drop_all_unused(choice, want - gone);
         }
         if gone >= want || gone > 0 && !has_swap {
             NEED.end();
-            return Room::Made;
+            return Some(Room::Made);
         }
     }
-    static ENDING: Mutex<()> = Mutex::new(());
-    let _ending = ENDING.lock();
-    short.empty_stocks();
-    if short.excess(pages) == 0 {
-        return Room::Made;
-    }
-    // What `swapoff` brings back is not worth a process.
-    if is_machine && swap::reopens(areas) {
-        return Room::Soon;
-    }
-    end_one(short, pages)
+    None
 }
 
 /// Whether pages of programs go to swap before the pages of files that
@@ -1420,31 +1624,39 @@ fn count_in(group: Id, event: Event) {
 /// leaves out the latter, and for the machine the look at all of the cache.
 /// There a page that is mapped goes only if no program used it for a while;
 /// [`caches::drop_used`] takes the others. With `swap_first`, only those that
-/// nobody uses go.
-fn reclaim(short: Short, pages: u64, spared: u64, busy: bool, swap_first: bool) -> u64 {
+/// nobody uses go. Of pages, only those that `choice` has go, which is one for
+/// `short`.
+fn reclaim(
+    choice: &Choice,
+    short: Short,
+    pages: u64,
+    spared: u64,
+    busy: bool,
+    swap_first: bool,
+) -> u64 {
     let want = usize::try_from(pages).unwrap_or(usize::MAX);
     let more = || !swap_first && short.files() > spared;
     let Some(account) = short.account() else {
-        let mut taken = caches::drop_unused(want);
+        let mut taken = caches::drop_unused(choice, want);
         if taken < want && more() {
-            taken += caches::drop_mapped(want - taken);
+            taken += caches::drop_mapped(choice, want - taken);
         }
         // The rest takes long, so it waits until swap has no room.
         if taken > 0 || busy || !more() || swap::may_take(None) {
             return taken as u64;
         }
-        taken = caches::drop_all_unused(want);
+        taken = caches::drop_all_unused(choice, want);
         if taken == 0 {
             caches::write_back_of(None);
-            taken = caches::drop_mapped(want);
+            taken = caches::drop_mapped(choice, want);
         }
         if taken == 0 {
-            taken = caches::drop_all_unused(want);
+            taken = caches::drop_all_unused(choice, want);
         }
         return taken as u64;
     };
-    let unused = || caches::reclaim_of(Some(account), want) as u64;
-    let mapped = || match caches::unmap_of(Some(account), want) {
+    let unused = || caches::reclaim_of(choice, want) as u64;
+    let mapped = || match caches::unmap_of(&choice.ahead(), want) {
         0 => 0,
         _ => unused(),
     };
@@ -1466,13 +1678,14 @@ fn reclaim(short: Short, pages: u64, spared: u64, busy: bool, swap_first: bool) 
     taken
 }
 
-/// Takes up to `pages` of files back for the machine, and returns how many
-/// went: what the swap writer frees first, for a bounded cost. Those that
-/// programs map only go while swap has no room, down to what the processes
-/// run.
-pub fn reclaim_files(pages: u64) -> u64 {
+/// Takes up to `pages` of files of `choice`, which is one for the machine,
+/// back, and returns how many went: what the swap writer frees first, for a
+/// bounded cost. Those that programs map only go while swap has no room, down
+/// to what the processes run.
+pub fn reclaim_files(choice: &Choice, pages: u64) -> u64 {
     let short = Short::Machine;
-    reclaim(short, pages, short.spared(), true, swap_first(short))
+    let swap_first = swap_first(short);
+    reclaim(choice, short, pages, short.spared(), true, swap_first)
 }
 
 /// Takes `pages` back for `memory.reclaim`, of files and then to swap:
@@ -1480,11 +1693,13 @@ pub fn reclaim_files(pages: u64) -> u64 {
 pub fn reclaim_asked(account: &Account, pages: u64) -> Result<(), Errno> {
     let mut taken = 0;
     while taken < pages {
-        let files = reclaim(Short::Group(account), pages - taken, 0, false, false);
-        let taken_now = match files {
-            0 => swap::reclaim(Some(account), pages - taken),
-            some => some,
-        };
+        let left = pages - taken;
+        let taken_now = in_depth(Some(account), |choice| {
+            match reclaim(choice, Short::Group(account), left, 0, false, false) {
+                0 => swap::reclaim(choice, left),
+                some => some,
+            }
+        });
         match taken_now {
             0 => return Err(Errno::EAGAIN),
             some => taken += some,
@@ -1493,13 +1708,20 @@ pub fn reclaim_asked(account: &Account, pages: u64) -> Result<(), Errno> {
     Ok(())
 }
 
+/// Takes `pages` of files back of a group past `memory.high`.
+fn reclaim_files_of(account: &Account, pages: u64) -> u64 {
+    in_depth(Some(account), |choice| {
+        reclaim(choice, Short::Group(account), pages, 0, false, false)
+    })
+}
+
 /// Has `account` keep the limits that the caller gave it, who waits until it
 /// does, if it can.
 pub fn enforce(account: &Account) {
     empty_stocks(account);
     let excess = account.pages().saturating_sub(account.high());
     if excess > 0 {
-        sched::memory_stall(|| reclaim(Short::Group(account), excess, 0, false, false));
+        sched::memory_stall(|| reclaim_files_of(account, excess));
     }
     let _ = relieve(
         process::current().thread(),
@@ -1533,7 +1755,7 @@ fn slow_down_now(thread: &Thread, account: &Account) {
             continue;
         }
         count(above, Event::High);
-        reclaim(Short::Group(above), excess, 0, false, false);
+        reclaim_files_of(above, excess);
         let excess = above.pages().saturating_sub(high);
         furthest = furthest.max((excess << 20) / high.max(1));
     }

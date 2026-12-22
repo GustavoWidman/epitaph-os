@@ -8,7 +8,7 @@ use cgroup::memory::Kind;
 
 use super::{page_flags, take_out, usage::is_memory, AddressSpace, Resident, Sharing, Traits, Vma};
 use crate::{
-    cgroup::memory::{self, Account},
+    cgroup::memory::{self, Choice},
     mm::{
         paging::{self, Entry as Place, Leaf, TABLE_SPAN},
         swap::{self, Pushed},
@@ -55,14 +55,14 @@ impl AddressSpace {
     /// that no table is there for cost next to nothing, however many a
     /// program reserves. A page that was used since the last look is noted
     /// as not, and one that was not goes to swap, or is dropped if its
-    /// mapping is droppable. With `account`, only its pages do. Adds the
+    /// mapping is droppable. Only pages of `choice` do. Adds the
     /// pages that went to `out`, which the caller writes once it has dropped
     /// the lock.
     pub fn scan(
         &mut self,
         from: &mut u64,
         budget: u64,
-        account: Option<&Account>,
+        choice: &Choice,
         out: &mut Vec<Pushed>,
     ) -> Scanned {
         let before = out.len();
@@ -89,7 +89,7 @@ impl AddressSpace {
                 let end = whole.end.min(of_table).min(start + left);
                 let pieces = PushPieces {
                     vma,
-                    account,
+                    choice,
                     how: Push::Old,
                 };
                 pieces.walk(
@@ -127,7 +127,7 @@ impl AddressSpace {
         let mut batch = Batch::new(Scope::User(&self.root));
         let pieces = PushPieces {
             vma,
-            account: None,
+            choice: &Choice::all(),
             how: if now { Push::Now } else { Push::Age },
         };
         let mut scanned = Scanned::default();
@@ -198,7 +198,7 @@ impl AddressSpace {
 /// A walk that sends pages of one mapping to swap.
 struct PushPieces<'a> {
     vma: &'a Vma,
-    account: Option<&'a Account>,
+    choice: &'a Choice<'a>,
     how: Push,
 }
 
@@ -244,6 +244,7 @@ impl PushPieces<'_> {
                 scanned.full |= swap::entry_of(frame).is_none();
                 return;
             };
+            self.choice.take(frame);
             let virt = leaf.virt;
             gone.count(frame);
             batch.page(virt);
@@ -255,10 +256,6 @@ impl PushPieces<'_> {
     /// Whether the page of `leaf` is one of a program's own that may go.
     fn wanted(&self, leaf: &Leaf) -> bool {
         let frame = leaf.frame();
-        is_memory(frame)
-            && memory::kind_of(frame) == Some(Kind::Private)
-            && self
-                .account
-                .is_none_or(|account| memory::is_charged_to(frame, account))
+        is_memory(frame) && memory::kind_of(frame) == Some(Kind::Private) && self.choice.has(frame)
     }
 }

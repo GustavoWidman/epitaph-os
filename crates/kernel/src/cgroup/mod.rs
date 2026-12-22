@@ -287,7 +287,7 @@ fn write(id: Id, file: File, data: &[u8], doer: &Doer) -> Result<(), Errno> {
             Effect::Memory => {
                 account = tree.handle(id).memory();
                 if let Some(account) = &account {
-                    account.configure(tree.memory(id));
+                    memory::configure(account, tree.memory(id));
                 }
             }
             Effect::Reclaim(_) => account = tree.handle(id).memory(),

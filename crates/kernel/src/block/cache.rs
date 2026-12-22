@@ -15,7 +15,10 @@ use super::{
     pages::{Lookup, Pages},
     Batch, BlockDevice, Op, SECTOR_SIZE,
 };
-use crate::mm::{self, PhysAddr, Row};
+use crate::{
+    cgroup::memory::Choice,
+    mm::{self, PhysAddr, Row},
+};
 
 const SHARDS: usize = 32;
 /// Pages read after a missing page, when they are missing too.
@@ -322,7 +325,7 @@ impl Cache {
             if dropped >= want {
                 break;
             }
-            dropped += shard.reclaim(want - dropped, &|_| false);
+            dropped += shard.reclaim(&Choice::all(), want - dropped, &|_| false);
         }
         dropped
     }

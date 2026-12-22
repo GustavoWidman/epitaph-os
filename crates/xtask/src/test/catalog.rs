@@ -73,7 +73,8 @@ pub(crate) enum Image {
     Usb,
     /// The disk image on a small machine. `/libexec/pressure` takes most of
     /// its memory and then writes and reads back a file larger than what is
-    /// left, and `/libexec/out_of_memory` takes more than there is.
+    /// left, `/libexec/out_of_memory` takes more than there is, and
+    /// `/libexec/memory_low` as much as makes others give theirs up.
     Pressure,
     /// The disk image on a small machine with a blank disk beside it, which
     /// each case of `/libexec/swap` makes a swap area of, to run with more
@@ -624,7 +625,8 @@ impl Image {
                     format!(
                         "{PRESSURE_TEST} /libexec/pressure {PRESSURE_FILE_MIB} {PRESSURE_FREE_MIB}\n\
                          {LOOP_TEST} /bin/sh /tests/loop_mount.sh pressure\n\
-                         {OUT_OF_MEMORY_TEST} /libexec/out_of_memory\n"
+                         {OUT_OF_MEMORY_TEST} /libexec/out_of_memory\n\
+                         {MEMORY_LOW_TEST} /libexec/memory_low\n"
                     ),
                 ),
             ],
@@ -709,10 +711,15 @@ impl Image {
                 "nixos::home_fallback".into(),
             ],
             Self::UsbNet => vec!["usbnet::traffic".into(), "usbnet::unplug".into()],
-            Self::Pressure => [PRESSURE_TEST, LOOP_TEST, OUT_OF_MEMORY_TEST]
-                .iter()
-                .map(|test| format!("pressure::{test}"))
-                .collect(),
+            Self::Pressure => [
+                PRESSURE_TEST,
+                LOOP_TEST,
+                OUT_OF_MEMORY_TEST,
+                MEMORY_LOW_TEST,
+            ]
+            .iter()
+            .map(|test| format!("pressure::{test}"))
+            .collect(),
             Self::Swap => SWAP_TESTS
                 .iter()
                 .map(|case| format!("swap::{case}"))
@@ -810,8 +817,10 @@ const PRESSURE_FILE_MIB: u32 = 48;
 const PRESSURE_FREE_MIB: u32 = 24;
 const LOOP_TEST: &str = "loop";
 const PRESSURE_TEST: &str = "write_beyond_memory";
-/// The boot's other test, which runs the machine out of memory.
+/// The boot's test that runs the machine out of memory.
 const OUT_OF_MEMORY_TEST: &str = "out_of_memory";
+/// Its test of what `memory.low` keeps while the machine runs short.
+const MEMORY_LOW_TEST: &str = "memory_low";
 
 /// The swap boot's memory and the size of its blank disk, in MiB: the
 /// disk holds what `swap::timings` writes beyond three times the memory.

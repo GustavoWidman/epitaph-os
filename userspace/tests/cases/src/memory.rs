@@ -237,6 +237,11 @@ pub fn available() -> u64 {
     kib_in("/proc/meminfo", "MemAvailable")
 }
 
+/// The memory that nothing uses, in kB.
+pub fn free() -> u64 {
+    kib_in("/proc/meminfo", "MemFree")
+}
+
 /// The value of `name` in `/proc/self/<file>`, in kB.
 pub fn kib(file: &str, name: &str) -> u64 {
     kib_in(&format!("/proc/self/{file}"), name)

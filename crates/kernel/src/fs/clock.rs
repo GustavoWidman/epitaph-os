@@ -10,7 +10,8 @@ use core::{
 use vfs::{Inode, PageSet};
 
 use crate::{
-    block::pages::Pages,
+    block::pages::{takes, Pages},
+    cgroup::memory::Choice,
     process, sched,
     sync::SpinLock,
     time::{self, Instant},
@@ -30,7 +31,13 @@ pub(super) trait InMemory: Inode + 'static {
 /// A mounted filesystem whose files the clocks go over.
 pub(super) trait Clocked {
     /// See [`Clock::drop_mapped`].
-    fn drop_mapped(&self, want: usize, visits: &mut usize, any: bool) -> (usize, bool);
+    fn drop_mapped(
+        &self,
+        choice: &Choice,
+        want: usize,
+        visits: &mut usize,
+        any: bool,
+    ) -> (usize, bool);
 }
 
 /// The hands of one filesystem.
@@ -69,13 +76,14 @@ impl Clock {
         }
     }
 
-    /// Drops up to `want` clean pages of `nodes` that no one holds or maps
-    /// and that were not used since the last sweep came by, from where that
-    /// ended, for as long as `visits` are left: each file is one, and each of
-    /// its pages. Takes no lock it would wait for and allocates nothing.
+    /// Drops up to `want` clean pages of `nodes` and `choice` that no one
+    /// holds or maps and that were not used since the last sweep came by, from
+    /// where that ended, for as long as `visits` are left: each file is one,
+    /// and each of its pages. Takes no lock it would wait for and allocates nothing.
     pub(super) fn sweep<K, N>(
         &self,
         nodes: &SpinLock<BTreeMap<K, Arc<N>>>,
+        choice: &Choice,
         want: usize,
         visits: &mut usize,
     ) -> usize
@@ -94,7 +102,7 @@ impl Clock {
             while !is_over && dropped < want && *visits > 0 {
                 let keep = |index| node.may_be_unsaved(index);
                 let gone;
-                (gone, is_over) = node.pages().sweep_on(want - dropped, visits, &keep);
+                (gone, is_over) = node.pages().sweep_on(choice, want - dropped, visits, &keep);
                 dropped += gone;
             }
             if !is_over {
@@ -136,14 +144,15 @@ impl Clock {
         }
     }
 
-    /// Goes on with the turn over the pages of `nodes` that programs map, for
-    /// as long as `visits` are left, and drops up to about `want` of those
+    /// Goes on with the turn over the pages of `nodes` and `choice` that
+    /// programs map, for as long as `visits` are left, and drops up to about `want` of those
     /// that no program used since the last turn, or with `any` of all.
     /// Returns how many it dropped, and whether the turn is over. Waits for
     /// spin locks only.
     pub(super) fn drop_mapped<K, N>(
         &self,
         nodes: &SpinLock<BTreeMap<K, Arc<N>>>,
+        choice: &Choice,
         want: usize,
         visits: &mut usize,
         any: bool,
@@ -183,7 +192,7 @@ impl Clock {
             let mut is_over = true;
             if let Some(node) = next {
                 let gone;
-                (gone, is_over) = drop_mapped_of(&node, turn, want - dropped, visits, any);
+                (gone, is_over) = drop_mapped_of(&node, choice, turn, want - dropped, visits, any);
                 dropped += gone;
                 *visits = visits.saturating_sub(FILE);
             }
@@ -199,6 +208,7 @@ impl Clock {
 /// pages as a table maps.
 fn drop_mapped_of<N: InMemory>(
     node: &Arc<N>,
+    choice: &Choice,
     turn: u64,
     want: usize,
     visits: &mut usize,
@@ -214,7 +224,7 @@ fn drop_mapped_of<N: InMemory>(
     let keep = |index| node.is_unsaved(index);
     let is_over = node
         .pages()
-        .next_mapped(turn, &mut pages, visits, any, &keep);
+        .next_mapped(choice, turn, &mut pages, visits, any, &keep);
     if pages.is_empty() {
         return (0, is_over);
     }
@@ -229,6 +239,7 @@ fn drop_mapped_of<N: InMemory>(
         let mut used = used.iter();
         pages.retain(|_| used.next() == Some(&false));
     }
+    pages.retain(|(_, page)| takes(choice, page));
     if pages.is_empty() {
         return (0, is_over);
     }

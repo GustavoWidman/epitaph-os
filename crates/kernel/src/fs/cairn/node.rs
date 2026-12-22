@@ -33,7 +33,7 @@ use crate::{
         pages::{Lookup, Pages},
         Completion, SECTOR_SIZE,
     },
-    cgroup::memory::{Account, ForAll},
+    cgroup::memory::{Account, Choice, ForAll},
     sched,
     sync::{Mutex, RwLock, SpinLock, SpinLockGuard, WriteGuard},
 };
@@ -261,7 +261,7 @@ impl Node {
     /// Drops every clean page no one holds or maps and the names; returns
     /// about how many pages that frees.
     pub(super) fn drop_clean(&self) -> usize {
-        self.reclaim_of(None, usize::MAX) + forget(self.names.lock())
+        self.reclaim_of(&Choice::all(), usize::MAX) + forget(self.names.lock())
     }
 
     /// Forgets the names, unless somebody has their lock.
