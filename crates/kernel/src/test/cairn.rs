@@ -42,6 +42,7 @@ pub(super) const TESTS: &[Test] = &[
     ("promises_hold", promises_hold),
     ("trims", trims),
     ("trims_among_writers", trims_among_writers),
+    ("reads_beside_a_checkpoint", reads_beside_a_checkpoint),
     ("failed_write", failed_write),
     ("lost_growth", lost_growth),
     ("refused_cuts", refused_cuts),
@@ -881,6 +882,60 @@ fn trims_among_writers() -> TestResult {
     check(
         left.len() as u64 == filler.metadata().size && left.iter().all(|&byte| byte == 0x3e),
         "a trim took what a file has",
+    )
+}
+
+/// While a checkpoint sends many overwrites to their places and the disk
+/// takes none of them, others look up names and read files.
+fn reads_beside_a_checkpoint() -> TestResult {
+    // Half of them do not make the volume take a checkpoint by itself.
+    const PAGES: usize = 1536;
+    let (fs, disk) = mount(empty()?)?;
+    let root = fs.root();
+    let mut data = vec![0x3e; PAGES * PAGE_SIZE];
+    let db = file(&root, b"db", &data)?;
+    let other = pattern(1, 8 * PAGE_SIZE);
+    file(&root, b"other", &other)?;
+    fs.sync().map_err(|_| "sync failed")?;
+    for index in (0..PAGES).step_by(2) {
+        let at = index * PAGE_SIZE;
+        let page = pattern(index as u32, PAGE_SIZE);
+        db.write_at(WriteAt::Offset(at as u64), &page)
+            .map_err(|_| "a page was not written")?;
+        data[at..at + PAGE_SIZE].copy_from_slice(&page);
+    }
+    fs.sync().map_err(|_| "sync of the overwrites failed")?;
+    drop(db);
+    fs.drop_caches();
+
+    disk.holds_writes.store(true, Ordering::Relaxed);
+    let join = Join::new();
+    let closed = fs.clone();
+    join.spawn(move || {
+        closed
+            .remount(true)
+            .map_err(|_| "the volume did not become read-only")
+    })?;
+    let is_sending = waits_for(|| !disk.held.lock().is_empty());
+    let has_read = Arc::new(AtomicBool::new(false));
+    let (dir, done) = (root.clone(), has_read.clone());
+    join.spawn(move || {
+        let other_file = dir.lookup(b"other").map_err(|_| "a name is missing")?;
+        check(reads(&other_file, &other), "a file reads wrong")?;
+        done.store(true, Ordering::Release);
+        Ok(())
+    })?;
+    let has_read = waits_for(|| has_read.load(Ordering::Acquire));
+    let is_held = !disk.held.lock().is_empty();
+    disk.holds_writes.store(false, Ordering::Relaxed);
+    disk.release();
+    join.wait(2)?;
+    check(is_sending && is_held, "no write of the checkpoint waited")?;
+    check(has_read, "a reader waited for a checkpoint")?;
+    let mut volume = open(disk.durable.lock().clone())?;
+    check(
+        contents(&mut volume, &[b"db"])? == data,
+        "a file differs after a checkpoint in parts",
     )
 }
 

@@ -31,6 +31,9 @@ const UNDER_WAY: usize = 24 << 20;
 /// How many before a write waits whoever holds the volume, and with it
 /// everybody who needs the volume.
 const MOST_UNDER_WAY: usize = 32 << 20;
+/// How many while data goes to the places it has, in many small writes. A
+/// flush waits for all of them, and a slow disk does some hundred a second.
+const SCATTERED_UNDER_WAY: usize = 1 << 20;
 
 /// A write whose pages have to stay until the disk has them.
 struct Write {
@@ -182,6 +185,11 @@ impl Writes {
     /// for the disk because of that lock.
     pub(super) fn throttle(&self) {
         self.wait_below(UNDER_WAY);
+    }
+
+    /// [`throttle`](Self::throttle) for who sends data to the places it has.
+    pub(super) fn throttle_scattered(&self) {
+        self.wait_below(SCATTERED_UNDER_WAY);
     }
 
     /// Waits for the oldest writes while more than `most` bytes are under way.

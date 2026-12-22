@@ -79,6 +79,11 @@ const WRITEBACK_WAVE: usize = 64;
 const COMMIT_INTERVAL: Duration = Duration::from_secs(5);
 /// How old a checkpoint gets while there are changes.
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(30);
+/// How many bytes of data a checkpoint may send to their blocks while it has
+/// the volume. More go before it.
+const MOST_AT_ONCE: usize = 1 << 20;
+/// How often what came meanwhile goes before a checkpoint too.
+const ROUNDS: usize = 4;
 /// How long closing the filesystem waits for whoever holds an unlinked
 /// inode to let go of it: the kernel holds one for a moment while it writes
 /// files back or reclaims memory, a program for as long as it likes.
@@ -215,7 +220,8 @@ impl Shared {
     /// Makes the changes up to the generation `wanted` durable, or all, unless
     /// a flush that ran while this one waited has done so. Frees the orphans
     /// nothing holds first. Takes a checkpoint in place of a record when the
-    /// last is old or the volume holds more than memory can spare.
+    /// volume holds more than memory can spare, or if all changes are wanted
+    /// and the last is old.
     fn commit_through(&self, wanted: Option<u64>) -> Result<(), Errno> {
         let is_done = || {
             self.read_only.load(Ordering::Relaxed)
@@ -227,25 +233,65 @@ impl Shared {
         if self.writes.failed() {
             return Err(Errno::EIO);
         }
+        let is_old = || {
+            let age = time::now().saturating_duration_since(*self.saved.lock());
+            wanted.is_none() && age >= CHECKPOINT_INTERVAL
+        };
+        if is_old() || self.volume.holds_much() {
+            self.send_unsent()?;
+        }
         let _one = self.committing.lock();
         if is_done() {
             return Ok(());
         }
         self.reap();
-        let old = time::now().saturating_duration_since(*self.saved.lock()) >= CHECKPOINT_INTERVAL;
-        let generation = {
-            let mut volume = self.volume.write_anyway();
-            if !volume.is_saved() && (old || self.volume.holds_much()) {
-                volume.checkpoint().map_err(report)?;
-                self.saved_now(&volume);
-                return Ok(());
-            }
-            volume.log().map_err(report)?;
-            volume.generation()
-        };
+        let mut volume = self.volume.write_anyway();
+        if !volume.is_saved() && (is_old() || self.volume.holds_much()) {
+            volume.checkpoint().map_err(report)?;
+            self.saved_now(&volume);
+            return Ok(());
+        }
+        self.make_durable(volume)
+    }
+
+    /// Has the log take all changes of `volume` and flushes it, without the
+    /// lock. The caller holds `committing`.
+    fn make_durable(&self, mut volume: Writer<'_>) -> Result<(), Errno> {
+        volume.log().map_err(report)?;
+        let generation = volume.generation();
+        drop(volume);
         if generation > self.durable.load(Ordering::Acquire) {
             self.writes.flush()?;
             self.durable.fetch_max(generation, Ordering::AcqRel);
+        }
+        Ok(())
+    }
+
+    /// Sends the data that waits for a checkpoint to its blocks, but for a
+    /// little, so that the checkpoint does not keep others from the volume
+    /// for as long as the disk needs for that. The volume is free between two
+    /// parts and while the disk is behind, and others may commit.
+    fn send_unsent(&self) -> Result<(), Errno> {
+        for _ in 0..ROUNDS {
+            if self.volume.unsent() <= MOST_AT_ONCE {
+                break;
+            }
+            {
+                let _one = self.committing.lock();
+                let volume = self.volume.write_anyway();
+                if volume.needs_log() {
+                    self.make_durable(volume)?;
+                }
+            }
+            let durable = self.durable.load(Ordering::Acquire);
+            let mut next = Some(0);
+            while let Some(block) = next {
+                self.writes.throttle_scattered();
+                let mut volume = self.volume.write_anyway();
+                next = volume
+                    .write_back(durable, block, MOST_AT_ONCE)
+                    .map_err(report)?;
+            }
         }
         Ok(())
     }
@@ -276,6 +322,7 @@ impl Shared {
         let mut written = Ok(());
         loop {
             written = written.and(self.write_back_all());
+            self.send_unsent()?;
             {
                 let _one = self.committing.lock();
                 self.reap();
