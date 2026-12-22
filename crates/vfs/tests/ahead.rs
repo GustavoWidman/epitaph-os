@@ -21,6 +21,18 @@ fn a_sequential_reader_keeps_a_growing_window_in_flight() {
 }
 
 #[test]
+fn a_window_stays_within_what_is_wanted() {
+    let mut reads = Reads::default();
+    assert_eq!(reads.plan_within(0, 0, 8), (0..8, None));
+    assert_eq!(reads.plan_within(1, 1, 8), (1..2, Some(8..16)));
+    assert_eq!(reads.plan_within(2, 9, 8), (2..10, Some(16..24)));
+    let mut reads = Reads::default();
+    for page in 0..100 {
+        assert_eq!(reads.plan_within(page, page, 0), (page..page + 1, None));
+    }
+}
+
+#[test]
 fn a_read_elsewhere_ends_the_run() {
     let mut reads = Reads::default();
     reads.plan(0, 3);

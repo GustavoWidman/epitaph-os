@@ -76,7 +76,8 @@ fn map(
     file: &Arc<OpenFile>,
     sharing: Sharing,
 ) -> Result<VirtAddr, &'static str> {
-    let object = FileObject::new(file.clone()).ok_or("a tmpfs file has no pages to map")?;
+    let object =
+        FileObject::new(file.clone(), true).map_err(|_| "a tmpfs file has no pages to map")?;
     space
         .map(
             Placement::Anywhere,

@@ -22,7 +22,7 @@ use crate::path::{Path, STATX_ATTRS_KNOWN, STATX_BASIC_STATS, STATX_SIZE};
 use crate::position::Position;
 use crate::xattr::SocketXattrs;
 use crate::{
-    Access, Cred, Dev, DirectIo, Errno, FileType, Inode, Metadata, Refresh, Result, SetAttr,
+    Access, Cred, Dev, DirectIo, Errno, FileType, Flow, Inode, Metadata, Refresh, Result, SetAttr,
     TimeSet, Told, WriteAt, WriteErrors, PAGE_SIZE,
 };
 
@@ -988,6 +988,12 @@ impl OpenFile {
         self.view.as_ref().or(self.path.as_ref().map(Path::inode))
     }
 
+    /// The inode that this opening alone has, where the filesystem has one for
+    /// each.
+    pub fn view(&self) -> Option<&Arc<dyn Inode>> {
+        self.view.as_ref()
+    }
+
     /// A descriptor of it in the table of files with the number `table` is
     /// closed: see [`Inode::descriptor_closed`].
     pub fn descriptor_closed(&self, table: u64) -> Result<()> {
@@ -1157,22 +1163,41 @@ impl OpenFile {
         self.flags().contains(OpenFlags::O_NONBLOCK)
     }
 
+    /// Runs `transfer` at the description's offset, which it returns the new
+    /// one of. The offset is held meanwhile, so that no two reads that share
+    /// a description get the same bytes. A stream has none, and a read of it
+    /// that waits holds up no write.
+    fn at_offset<T>(&self, transfer: impl FnOnce(u64) -> Result<(T, u64)>) -> Result<T> {
+        if self.flow() == Flow::Stream {
+            return transfer(0).map(|(moved, _)| moved);
+        }
+        let offset = self.offset.hold();
+        let (moved, end) = transfer(offset.get())?;
+        offset.set(end);
+        Ok(moved)
+    }
+
+    /// See [`Inode::flow`].
+    fn flow(&self) -> Flow {
+        self.view
+            .as_ref()
+            .map_or(Flow::Anywhere, |view| view.flow())
+    }
+
     pub fn read(&self, buf: &mut [u8]) -> Result<usize> {
         match &self.io {
             Io::Path { .. } => Err(Errno::EBADF),
             Io::Inode(access) | Io::Ops(access, _) if !access.readable() => Err(Errno::EBADF),
-            // The offset is held across the read, so that no two reads that
-            // share a description get the same bytes.
             Io::Inode(_) => {
                 let inode = self.data_inode()?;
-                let offset = self.offset.hold();
-                let (at, len) = (offset.get(), buf.len());
-                let read = match self.direct(inode, at, len)? {
-                    true => read_pieces(buf, |sink| inode.read_direct(at, len, sink))?,
-                    false => inode.read_at(at, buf)?,
-                };
-                offset.advance(read);
-                Ok(read)
+                self.at_offset(|offset| {
+                    let len = buf.len();
+                    let read = match self.direct(inode, offset, len)? {
+                        true => read_pieces(buf, |sink| inode.read_direct(offset, len, sink))?,
+                        false => inode.read_at(offset, buf)?,
+                    };
+                    Ok((read, offset + read as u64))
+                })
             }
             Io::Ops(_, ops) if ops.size().is_some() => {
                 let offset = self.offset.hold();
@@ -1195,13 +1220,13 @@ impl OpenFile {
         match &self.io {
             Io::Inode(access) if access.readable() => {
                 let inode = self.data_inode()?;
-                let offset = self.offset.hold();
-                let read = match self.direct(inode, offset.get(), len)? {
-                    true => inode.read_direct(offset.get(), len, sink)?,
-                    false => inode.read_to(offset.get(), len, sink)?,
-                };
-                offset.advance(read);
-                Ok(read)
+                self.at_offset(|offset| {
+                    let read = match self.direct(inode, offset, len)? {
+                        true => inode.read_direct(offset, len, sink)?,
+                        false => inode.read_to(offset, len, sink)?,
+                    };
+                    Ok((read, offset + read as u64))
+                })
             }
             Io::Ops(access, ops) if access.readable() && ops.size().is_none() => {
                 ops.read_to(self, len, sink)
@@ -1237,7 +1262,7 @@ impl OpenFile {
     pub fn has_offsets(&self) -> bool {
         match &self.io {
             Io::Path { .. } => false,
-            Io::Inode(_) => true,
+            Io::Inode(_) => self.flow() == Flow::Anywhere,
             Io::Ops(_, ops) => ops.size().is_some(),
         }
     }
@@ -1311,7 +1336,7 @@ impl OpenFile {
     pub fn reads_whole(&self) -> bool {
         match &self.io {
             Io::Path { .. } => false,
-            Io::Inode(_) => true,
+            Io::Inode(_) => self.flow() == Flow::Anywhere,
             Io::Ops(_, ops) => ops.size().is_some() || ops.is_endless(),
         }
     }
@@ -1328,14 +1353,13 @@ impl OpenFile {
             Io::Inode(access) | Io::Ops(access, _) if !access.writable() => Err(Errno::EBADF),
             Io::Inode(_) => {
                 let inode = self.data_inode()?;
-                let offset = self.offset.hold();
-                let at = write_at(flags, offset.get());
-                let (written, end) = match self.direct_at(inode, at, buf.len())? {
-                    true => inode.write_direct(at, buf)?,
-                    false => inode.write_at(at, buf)?,
-                };
-                offset.set(end);
-                drop(offset);
+                let written = self.at_offset(|offset| {
+                    let at = write_at(flags, offset);
+                    match self.direct_at(inode, at, buf.len())? {
+                        true => inode.write_direct(at, buf),
+                        false => inode.write_at(at, buf),
+                    }
+                })?;
                 self.sync_written(flags, inode)?;
                 Ok(written)
             }
@@ -1412,11 +1436,8 @@ impl OpenFile {
         }
         Some((|| {
             let inode = self.data_inode()?;
-            let offset = self.offset.hold();
-            let at = write_at(flags, offset.get());
-            let (written, end) = inode.write_from(at, len, fill)?;
-            offset.set(end);
-            drop(offset);
+            let written =
+                self.at_offset(|offset| inode.write_from(write_at(flags, offset), len, fill))?;
             self.sync_written(flags, inode)?;
             Ok(written)
         })())
@@ -1571,6 +1592,7 @@ impl OpenFile {
             Io::Inode(access) | Io::Ops(access, _) if !allowed(*access) => Err(Errno::EBADF),
             Io::Ops(..) => Err(Errno::ESPIPE),
             Io::Inode(_) if offset < 0 => Err(Errno::EINVAL),
+            Io::Inode(_) if self.flow() != Flow::Anywhere => Err(Errno::ESPIPE),
             Io::Inode(_) => self.data_inode(),
         }
     }
@@ -1585,6 +1607,18 @@ impl OpenFile {
 
     fn inode_of_path(&self) -> Result<&Arc<dyn Inode>> {
         self.inode().ok_or(Errno::EBADF)
+    }
+
+    /// Where a filesystem that answers that itself has the first data or the
+    /// first hole from `offset` on, if `whence` asks for that.
+    fn sought(&self, offset: i64, whence: Whence) -> Option<Result<u64>> {
+        let offset = u64::try_from(offset).ok()?;
+        let hole = match whence {
+            Whence::Data => false,
+            Whence::Hole => true,
+            _ => return None,
+        };
+        self.view.as_ref()?.seek_data(offset, hole)
     }
 
     /// [`Inode::next_data`]; what is no regular file has no holes.
@@ -1614,6 +1648,14 @@ impl OpenFile {
                 None => return ops.seek(offset, whence),
             },
             Io::Inode(_) => {
+                if self.flow() != Flow::Anywhere {
+                    return Err(Errno::ESPIPE);
+                }
+                if let Some(found) = self.sought(offset, whence) {
+                    let at = found?;
+                    self.offset.hold().set(at);
+                    return Ok(at);
+                }
                 let inode = self.inode_of_path()?;
                 if whence != Whence::Set && whence != Whence::Cur {
                     inode.refresh(STATX_SIZE, Refresh::AsNeeded)?;

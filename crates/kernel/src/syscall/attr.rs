@@ -1,7 +1,7 @@
 //! Names and metadata: links, renames, permissions, owners, times, sizes,
 //! and what a filesystem reports about itself.
 
-use alloc::{vec, vec::Vec};
+use alloc::{sync::Arc, vec, vec::Vec};
 
 use abi::{
     AtFlags, Cachestat, CachestatRange, Errno, FallocFlags, Pod, Statfs, Timespec, WatchMask,
@@ -9,7 +9,8 @@ use abi::{
 };
 use cred::{Capability, FileCaps, IdKind, FILE_CAPS_XATTR};
 use vfs::{
-    Access, AclKind, Cached, Caller, Dev, FileType, FsStats, OpenFile, Path, TimeSet, S_ISVTX,
+    Access, AclKind, Cached, Caller, Dev, FileType, FsStats, Inode, OpenFile, Path, TimeSet,
+    S_ISVTX,
 };
 
 use super::{read_path, with_caller, Result};
@@ -367,6 +368,7 @@ pub(crate) fn allocate(file: &OpenFile, mode: u32, offset: i64, len: i64) -> Res
         return Err(Errno::EBADF);
     }
     let location = file.path().ok_or(Errno::ESPIPE)?;
+    let inode = file.inode().ok_or(Errno::ESPIPE)?;
     match location.file_type() {
         FileType::Regular => {}
         FileType::Directory => return Err(Errno::EISDIR),
@@ -387,15 +389,13 @@ pub(crate) fn allocate(file: &OpenFile, mode: u32, offset: i64, len: i64) -> Res
     if !shifts && !mode.contains(FallocFlags::FALLOC_FL_KEEP_SIZE) {
         check_new_size(location, offset.saturating_add(len) as u64)?;
     }
-    super::rw::writing(file, || {
-        location.inode().fallocate(mode, offset as u64, len as u64)
-    })?;
+    super::rw::writing(file, || inode.fallocate(mode, offset as u64, len as u64))?;
     location.tell(WatchMask::IN_MODIFY);
     if mode.intersects(FallocFlags::FALLOC_FL_PUNCH_HOLE | FallocFlags::FALLOC_FL_ZERO_RANGE) {
         // Whole pages left the file. The rest of it was zeroed in place.
         let page = PAGE_SIZE as u64;
         let pages = (offset as u64).div_ceil(page)..(offset + len) as u64 / page;
-        let inode = vfs::holder_of(location.inode());
+        let inode = vfs::holder_of(inode);
         process::for_each_mm(|mm| mm.with(|space| space.file_punched(&inode, pages.clone())));
     }
     Ok(0)
@@ -497,7 +497,7 @@ pub fn fadvise64(fd: i32, offset: i64, len: i64, advice: u32) -> Result {
 }
 
 pub(crate) fn advise_file(file: &OpenFile, offset: i64, len: i64, advice: u32) -> Result {
-    let Some(location) = file.path() else {
+    let Some((location, inode)) = file.path().zip(file.inode()) else {
         return Err(Errno::ESPIPE);
     };
     if location.file_type() == FileType::Fifo {
@@ -509,7 +509,7 @@ pub(crate) fn advise_file(file: &OpenFile, offset: i64, len: i64, advice: u32) -
     if advice == POSIX_FADV_WILLNEED {
         // No length means to the end.
         let len = if len == 0 { i64::MAX } else { len };
-        will_need(location, offset.max(0) as u64, len as u64);
+        will_need(inode, offset.max(0) as u64, len as u64);
     }
     if advice == POSIX_FADV_DONTNEED && location.file_type() == FileType::Regular {
         // A page that is only partly in the range may still be needed, but
@@ -521,7 +521,7 @@ pub(crate) fn advise_file(file: &OpenFile, offset: i64, len: i64, advice: u32) -
             _ => u64::MAX,
         };
         if start.div_ceil(page) < end {
-            location.inode().wont_need(start.div_ceil(page)..end);
+            inode.wont_need(start.div_ceil(page)..end);
         }
     }
     Ok(0)
@@ -579,7 +579,8 @@ pub fn readahead(fd: i32, offset: i64, count: u64) -> Result {
     ) {
         return Err(Errno::EINVAL);
     }
-    will_need(location, offset.max(0) as u64, count);
+    let inode = file.inode().ok_or(Errno::EINVAL)?;
+    will_need(inode, offset.max(0) as u64, count);
     Ok(0)
 }
 
@@ -587,16 +588,16 @@ pub fn readahead(fd: i32, offset: i64, count: u64) -> Result {
 /// would have on their way at once for a fast disk.
 const MAX_AHEAD: u64 = (2 << 20) / PAGE_SIZE as u64;
 
-fn will_need(location: &Path, offset: u64, len: u64) {
-    if location.file_type() != FileType::Regular {
+fn will_need(inode: &Arc<dyn Inode>, offset: u64, len: u64) {
+    let metadata = inode.metadata();
+    if metadata.file_type != FileType::Regular {
         return;
     }
     let page = PAGE_SIZE as u64;
-    let file_pages = location.metadata().size.div_ceil(page);
+    let file_pages = metadata.size.div_ceil(page);
     let start = offset / page;
     let end = offset.saturating_add(len).div_ceil(page).min(file_pages);
     if start < end {
-        let inode = location.inode();
         inode.will_need(start..end.min(start + MAX_AHEAD));
     }
 }

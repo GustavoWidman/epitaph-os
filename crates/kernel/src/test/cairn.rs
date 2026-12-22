@@ -762,7 +762,7 @@ fn mapped(
     let file = vfs
         .open(&caller, AT_FDCWD, path, OpenFlags::O_RDONLY, 0)
         .map_err(|_| "a file was not opened")?;
-    let object = FileObject::new(file).ok_or("a file has no pages to map")?;
+    let object = FileObject::new(file, true).map_err(|_| "a file has no pages to map")?;
     let mut space = AddressSpace::new().map_err(|_| "no memory for an address space")?;
     let address = space
         .map(

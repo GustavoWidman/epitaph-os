@@ -352,7 +352,7 @@ pub fn attach(id: i32, how: Attach) -> Result<VirtAddr, Errno> {
     }
     // Kept past the lock of the address space: if the mapping fails, this may
     // be the last of the segment, with all its pages.
-    let object = Arc::new(FileObject::new(OpenFile::regular(file, flags)?).ok_or(Errno::ENOMEM)?);
+    let object = Arc::new(FileObject::new(OpenFile::regular(file, flags)?, true)?);
     let backing = Backing::Object {
         object: object.clone(),
         first_page: 0,
