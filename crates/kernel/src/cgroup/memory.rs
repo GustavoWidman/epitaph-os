@@ -837,9 +837,6 @@ fn room_for(short: Short, pages: u64, busy: bool) -> Room {
     if reclaim(short, short.excess(pages) + ahead, spared, busy) > 0 {
         return Room::Made;
     }
-    if busy && files > spared {
-        return Room::Soon;
-    }
     // Then pages of programs go to swap, if there is room for them. A caller
     // that may hold what the writer needs leaves the work to it.
     if busy && swap::may_take(short.account()) {
@@ -851,6 +848,17 @@ fn room_for(short: Short, pages: u64, busy: bool) -> Room {
             empty_stocks(account);
         }
         return Room::Made;
+    }
+    // Then even the files that programs use, down to what they run.
+    if matches!(short, Short::Machine) && short.files() > spared {
+        let want = usize::try_from(short.excess(pages) + ahead).unwrap_or(usize::MAX);
+        if caches::drop_used(want) > 0 {
+            return Room::Made;
+        }
+    }
+    // What a disk must have first may still go.
+    if busy && short.files() > spared {
+        return Room::Soon;
     }
     static ENDING: Mutex<()> = Mutex::new(());
     let _ending = ENDING.lock();
@@ -886,7 +894,8 @@ fn count_in(group: Id, event: Event) {
 /// many went. Pages that nobody uses go first, then what is known of files
 /// that nobody uses. Then, if there are more than `spared` pages of files,
 /// so do those that are mapped and, unless `busy`, those that a disk must
-/// have first.
+/// have first. For the machine, a page that is mapped goes only if no program
+/// used it for a while; [`caches::drop_used`] takes the others.
 fn reclaim(short: Short, pages: u64, spared: u64, busy: bool) -> u64 {
     let want = usize::try_from(pages).unwrap_or(usize::MAX);
     let account = short.account();
@@ -897,13 +906,20 @@ fn reclaim(short: Short, pages: u64, spared: u64, busy: bool) -> u64 {
         crate::fs::forget_names();
         taken = caches::forget_unused(want) as u64;
     }
-    if taken == 0 && more() && caches::unmap_of(account, want) > 0 {
-        taken = unused();
+    let mapped = || match account {
+        Some(_) if caches::unmap_of(account, want) == 0 => 0,
+        Some(_) => unused(),
+        None => caches::drop_mapped(want) as u64,
+    };
+    if taken == 0 && more() {
+        taken = mapped();
     }
     if taken == 0 && more() && !busy {
         caches::write_back_of(account);
-        caches::unmap_of(account, want);
-        taken = unused();
+        taken = mapped();
+        if taken == 0 {
+            taken = unused();
+        }
     }
     if let Some(account) = account.filter(|_| taken > 0) {
         account.reclaimed(percpu::this().id, taken);

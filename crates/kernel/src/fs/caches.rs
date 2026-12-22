@@ -2,11 +2,12 @@
 //! pages of files that the disk does not have yet, and what can go when
 //! memory runs low.
 
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use vfs::PAGE_SIZE;
 
-use super::{cairn, ext4, vfat};
+use super::{cairn, clock::Clocked, ext4, vfat};
 use crate::{cgroup::memory::Account, mm};
 
 const PAGE: u64 = PAGE_SIZE as u64;
@@ -57,6 +58,48 @@ const MOST_ROOM: usize = 256;
 /// page the second time it comes by, so two do when all of the cache can go;
 /// the rest is for pages that cannot.
 const VISITS: usize = 16;
+
+/// Every mounted filesystem with a clock for the pages that programs map.
+fn clocked() -> impl Iterator<Item = Arc<dyn Clocked>> {
+    ext4::clocked().chain(cairn::clocked())
+}
+
+/// Drops up to about `want` clean file pages that programs map and did not
+/// use since the last turn over all of them, from every mounted filesystem,
+/// and returns how many. It looks at some pages for each that it wants, and
+/// at no page twice in a second, so that it may find none though some could
+/// go. Waits for spin locks only.
+pub fn drop_mapped(want: usize) -> usize {
+    let mut visits = want.saturating_mul(VISITS);
+    let mut dropped = 0;
+    for shared in clocked() {
+        if dropped >= want || visits == 0 {
+            break;
+        }
+        dropped += shared.drop_mapped(want - dropped, &mut visits, false).0;
+    }
+    dropped
+}
+
+/// [`drop_mapped`] for when nothing else is left to go: looks at every page
+/// that programs map, and when they used all of them, drops those that are
+/// next. Returns 0 only if none can go.
+pub fn drop_used(want: usize) -> usize {
+    for shared in clocked() {
+        // The rest of a turn for either, and a whole one.
+        for any in [false, true, true] {
+            loop {
+                let mut visits = want.saturating_mul(VISITS);
+                match shared.drop_mapped(want, &mut visits, any) {
+                    (0, true) => break,
+                    (0, false) => {}
+                    (dropped, _) => return dropped,
+                }
+            }
+        }
+    }
+    0
+}
 
 /// Drops up to about `want` clean cache pages no one maps, from every
 /// mounted filesystem. Never waits for a lock, so it may run where an

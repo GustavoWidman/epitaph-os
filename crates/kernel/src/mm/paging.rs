@@ -386,6 +386,26 @@ pub fn make_young(root: PhysAddr, virt: VirtAddr) {
     }
 }
 
+/// Takes the note away that the page at `virt` was used, and returns whether
+/// it was there. A CPU whose TLB holds the entry may use the page without
+/// making the note again, until something else takes the entry's place.
+pub fn take_young(root: PhysAddr, virt: VirtAddr) -> bool {
+    let Ok((place, entry)) = leaf(root, virt) else {
+        return false;
+    };
+    let is_young = CurrentArch::is_young(entry);
+    if is_young {
+        // Who changes the entry meanwhile uses the page, too.
+        let _ = place.compare_exchange(
+            entry,
+            CurrentArch::old(entry),
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
+    }
+    is_young
+}
+
 /// Changes the access rights of the page at `virt`, keeping its frame. A
 /// change that takes a right away needs a flush, which the caller does; a
 /// CPU that still uses the old rights after one that grants more faults,

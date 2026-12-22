@@ -1,30 +1,71 @@
-//! The clock by which reclaim finds the pages of files that nobody needs,
+//! The clocks by which reclaim finds the pages of files that nobody needs,
 //! on every filesystem that keeps its files in memory by their inodes.
 
-use alloc::{collections::BTreeMap, sync::Arc};
-use core::sync::atomic::{AtomicU64, Ordering};
+use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
+use core::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
-use crate::{block::pages::Pages, sync::SpinLock};
+use vfs::{Inode, PageSet};
+
+use crate::{
+    block::pages::Pages,
+    process, sched,
+    sync::SpinLock,
+    time::{self, Instant},
+};
 
 /// A file with pages in memory.
-pub(super) trait InMemory {
+pub(super) trait InMemory: Inode + 'static {
     fn pages(&self) -> &Pages;
 
-    /// Whether the disk does not have the page at `index` yet, without a wait
-    /// for a lock: `true` when that is not known.
+    /// Whether the disk does not have the page at `index` yet.
+    fn is_unsaved(&self, index: u64) -> bool;
+
+    /// The same without a wait for a lock: `true` when that is not known.
     fn may_be_unsaved(&self, index: u64) -> bool;
 }
 
-/// The hand of one filesystem.
+/// A mounted filesystem whose files the clocks go over.
+pub(super) trait Clocked {
+    /// See [`Clock::drop_mapped`].
+    fn drop_mapped(&self, want: usize, visits: &mut usize, any: bool) -> (usize, bool);
+}
+
+/// The hands of one filesystem.
 pub(super) struct Clock {
     /// The inode that the next [`Clock::sweep`] starts with.
     sweep_from: AtomicU64,
+    turn: SpinLock<Turn>,
+}
+
+/// The turn over the pages that programs map.
+struct Turn {
+    /// Its number, from 1 on.
+    number: u64,
+    began: Instant,
+    /// The inode it goes on with.
+    from: u64,
 }
 
 impl Clock {
+    /// How long a turn takes at least. A page that some program uses more
+    /// often than that is seen to be used in every turn, so it stays for as
+    /// long as there is something else to take, however fast memory goes.
+    const LEAST: Duration = Duration::from_secs(1);
+    /// Where the turn goes on once it went through every file. No inode has
+    /// the number.
+    const OVER: u64 = u64::MAX;
+
     pub(super) fn new() -> Clock {
         Clock {
             sweep_from: AtomicU64::new(0),
+            turn: SpinLock::new(Turn {
+                number: 1,
+                began: Instant::from_nanos(0),
+                from: 0,
+            }),
         }
     }
 
@@ -63,4 +104,134 @@ impl Clock {
         }
         dropped
     }
+
+    /// The number of the turn to go on with, and the inode; `None` until it
+    /// is time for the next, unless it may begin `early`.
+    fn current(&self, early: bool) -> Option<(u64, u64)> {
+        let mut turn = self.turn.lock();
+        if turn.from == Self::OVER {
+            let now = time::now();
+            if !early && now.saturating_duration_since(turn.began) < Self::LEAST {
+                return None;
+            }
+            *turn = Turn {
+                number: turn.number + 1,
+                began: now,
+                from: 0,
+            };
+        }
+        Some((turn.number, turn.from))
+    }
+
+    /// Has the turn `number` go on with the inode `from`, unless it is over
+    /// and another began. Two CPUs that go on with one turn may come here in
+    /// any order, and so take it back to a file that it went through: that
+    /// one knows the last turn that went through it, and has nothing more to
+    /// give to this one.
+    fn go_on_from(&self, number: u64, from: u64) {
+        let mut turn = self.turn.lock();
+        if turn.number == number {
+            turn.from = from;
+        }
+    }
+
+    /// Goes on with the turn over the pages of `nodes` that programs map, for
+    /// as long as `visits` are left, and drops up to about `want` of those
+    /// that no program used since the last turn, or with `any` of all.
+    /// Returns how many it dropped, and whether the turn is over. Waits for
+    /// spin locks only.
+    pub(super) fn drop_mapped<K, N>(
+        &self,
+        nodes: &SpinLock<BTreeMap<K, Arc<N>>>,
+        want: usize,
+        visits: &mut usize,
+        any: bool,
+    ) -> (usize, bool)
+    where
+        K: Copy + Ord + Into<u64> + TryFrom<u64>,
+        N: InMemory,
+    {
+        /// What it costs to look for the pages of one file in every address
+        /// space, in pages looked at.
+        const FILE: usize = 128;
+        /// How many files without pages it passes before others may have the
+        /// lock.
+        const AT_ONCE: usize = 1024;
+        let mut dropped = 0;
+        let Some((turn, mut from)) = self.current(any) else {
+            return (0, true);
+        };
+        while dropped < want && *visits > 0 {
+            let mut seen = 0;
+            let most = AT_ONCE.min(*visits);
+            let next = K::try_from(from).ok().and_then(|first| {
+                let nodes = nodes.lock();
+                let mut nodes = nodes.range(first..).take(most);
+                let next = nodes.find(|(&number, node)| {
+                    seen += 1;
+                    from = number.into();
+                    !node.pages().is_empty()
+                });
+                next.map(|(_, node)| node.clone())
+            });
+            if next.is_none() && seen < most {
+                self.go_on_from(turn, Self::OVER);
+                return (dropped, true);
+            }
+            *visits -= seen;
+            let mut is_over = true;
+            if let Some(node) = next {
+                let gone;
+                (gone, is_over) = drop_mapped_of(&node, turn, want - dropped, visits, any);
+                dropped += gone;
+                *visits = visits.saturating_sub(FILE);
+            }
+            from += u64::from(is_over);
+            self.go_on_from(turn, from);
+            sched::reschedule_if_needed();
+        }
+        (dropped, false)
+    }
+}
+
+/// [`Clock::drop_mapped`] for the file `node`: in one step, at most as many
+/// pages as a table maps.
+fn drop_mapped_of<N: InMemory>(
+    node: &Arc<N>,
+    turn: u64,
+    want: usize,
+    visits: &mut usize,
+    any: bool,
+) -> (usize, bool) {
+    const AT_ONCE: usize = 512;
+    // More than it wants, as most of them may be in use.
+    let at_once = if any { want.min(AT_ONCE) } else { AT_ONCE };
+    let (mut pages, mut used) = (Vec::new(), Vec::new());
+    if pages.try_reserve_exact(at_once).is_err() || used.try_reserve_exact(at_once).is_err() {
+        return (0, true);
+    }
+    let keep = |index| node.is_unsaved(index);
+    let is_over = node
+        .pages()
+        .next_mapped(turn, &mut pages, visits, any, &keep);
+    if pages.is_empty() {
+        return (0, is_over);
+    }
+    let inode: Arc<dyn Inode> = node.clone();
+    if any {
+        let mut locked = PageSet::new();
+        process::for_each_mm(|mm| mm.with(|space| space.locked_of(&inode, &mut locked)));
+        pages.retain(|(index, _)| !locked.contains(*index));
+    } else {
+        used.resize(pages.len(), false);
+        process::for_each_mm(|mm| mm.with(|space| space.age_file(&inode, &pages, &mut used)));
+        let mut used = used.iter();
+        pages.retain(|_| used.next() == Some(&false));
+    }
+    if pages.is_empty() {
+        return (0, is_over);
+    }
+    // Holding them, no other page comes to be at their addresses.
+    process::for_each_mm(|mm| mm.with(|space| space.unmap_file(&inode, &pages)));
+    (node.pages().drop_these(&pages, &keep), is_over)
 }

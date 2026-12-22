@@ -88,7 +88,7 @@ use crate::{
 
 use super::{
     caches::{dirty_and_dirtyable, make_room, DIRTY, WRITING},
-    clock::{Clock, InMemory},
+    clock::{Clock, Clocked, InMemory},
 };
 
 mod fiemap;
@@ -1119,6 +1119,19 @@ fn mounted() -> Vec<Arc<Shared>> {
     MOUNTED.lock().iter().filter_map(Weak::upgrade).collect()
 }
 
+impl Clocked for Shared {
+    fn drop_mapped(&self, want: usize, visits: &mut usize, any: bool) -> (usize, bool) {
+        self.clock.drop_mapped(&self.nodes, want, visits, any)
+    }
+}
+
+/// What the mounted filesystems have for the clock of mapped pages.
+pub(super) fn clocked() -> impl Iterator<Item = Arc<dyn Clocked>> {
+    mounted()
+        .into_iter()
+        .map(|shared| shared as Arc<dyn Clocked>)
+}
+
 /// Drops up to `want` clean pages that no one maps and that were not used
 /// since the last sweep, for as long as `visits` are left. Never waits for a
 /// lock and allocates nothing.
@@ -2030,6 +2043,10 @@ fn forget(mut names: SpinLockGuard<'_, Names>) -> usize {
 impl InMemory for Node {
     fn pages(&self) -> &Pages {
         &self.pages
+    }
+
+    fn is_unsaved(&self, index: u64) -> bool {
+        self.unsaved.lock().contains(index)
     }
 
     fn may_be_unsaved(&self, index: u64) -> bool {

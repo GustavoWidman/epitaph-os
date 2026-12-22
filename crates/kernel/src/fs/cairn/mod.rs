@@ -48,7 +48,7 @@ use vfs::{Dev, FileSystem, FsStats, Handle, Inode, PAGE_SIZE};
 
 use super::{
     caches::{dirty_and_dirtyable, make_room},
-    clock::{Clock, InMemory},
+    clock::{Clock, Clocked, InMemory},
 };
 use crate::{
     block::{pages::Pages, BlockDevice, BlockFile},
@@ -619,10 +619,27 @@ impl InMemory for Node {
         &self.pages
     }
 
+    fn is_unsaved(&self, index: u64) -> bool {
+        self.unsaved.lock().contains(index)
+    }
+
     fn may_be_unsaved(&self, index: u64) -> bool {
         let unsaved = self.unsaved.try_lock();
         unsaved.is_none_or(|unsaved| unsaved.contains(index))
     }
+}
+
+impl Clocked for Shared {
+    fn drop_mapped(&self, want: usize, visits: &mut usize, any: bool) -> (usize, bool) {
+        self.clock.drop_mapped(&self.nodes, want, visits, any)
+    }
+}
+
+/// What the mounted volumes have for the clock of mapped pages.
+pub(super) fn clocked() -> impl Iterator<Item = Arc<dyn Clocked>> {
+    mounted()
+        .into_iter()
+        .map(|shared| shared as Arc<dyn Clocked>)
 }
 
 /// Drops up to `want` clean pages that no one maps and that were not used

@@ -15,7 +15,7 @@ use vfs::{ahead::Nearby, Inode, OpenFile, Page, PageSet, Path};
 
 use super::{
     object::{is_guard, shared_ref, zero_page},
-    page_flags, AddressSpace, Backing, Fault, MemoryObject, Resident, Sharing, Traits,
+    page_flags, AddressSpace, Backing, Fault, MemoryObject, Resident, Sharing, Traits, Vma,
 };
 use crate::{
     cgroup::memory,
@@ -310,13 +310,17 @@ impl AddressSpace {
         }
     }
 
-    /// Unmaps `pages` of the file `inode`, which are in order, wherever
-    /// they are mapped and nobody may store to them. The next access maps
-    /// them again.
-    pub fn unmap_file(&mut self, inode: &Arc<dyn Inode>, pages: &[(u64, Arc<Page>)]) {
+    /// Calls `visit` with the number in `pages`, which are in order, of each
+    /// page of the file `inode` that is mapped here, with its mapping, where
+    /// that is and whether a store to it would fault. Copies that private
+    /// mappings made of a page are not it.
+    fn each_mapped(
+        &self,
+        inode: &Arc<dyn Inode>,
+        pages: &[(u64, Arc<Page>)],
+        mut visit: impl FnMut(usize, &Vma, VirtAddr, bool),
+    ) {
         let table = self.root().table();
-        let mut gone = Resident::default();
-        let mut batch = Batch::new(Scope::User(self.root()));
         for vma in self.vmas() {
             let Backing::Object { object, first_page } = &vma.backing else {
                 continue;
@@ -324,24 +328,53 @@ impl AddressSpace {
             if !is_of(object, inode) {
                 continue;
             }
-            let end = first_page + (vma.end.as_u64() - vma.start.as_u64()) / PAGE_SIZE as u64;
+            let end = first_page + vma.pages();
             let from = pages.partition_point(|(index, _)| index < first_page);
             let within = pages[from..].iter().take_while(|(index, _)| *index < end);
-            for (index, page) in within {
+            for (at, (index, page)) in within.enumerate() {
                 let virt =
                     VirtAddr::new(vma.start.as_u64() + (index - first_page) * PAGE_SIZE as u64);
-                let frame = page_frame(page);
-                // Not a copy that a private mapping made of it.
-                let mapped = paging::query(table, virt).is_some_and(|(found, flags)| {
-                    found == frame && !flags.contains(PageFlags::WRITE)
-                });
-                if mapped && paging::unmap(table, virt).is_ok() {
-                    batch.page(virt);
-                    gone.count(frame);
-                    batch.release(frame);
+                if let Some((found, flags)) = paging::query(table, virt) {
+                    if found == page_frame(page) {
+                        visit(from + at, vma, virt, !flags.contains(PageFlags::WRITE));
+                    }
                 }
             }
         }
+    }
+
+    /// Notes in `used` which of `pages` of the file `inode`, which are in
+    /// order, were used here since the last look, are locked or may be
+    /// stored to.
+    pub fn age_file(
+        &mut self,
+        inode: &Arc<dyn Inode>,
+        pages: &[(u64, Arc<Page>)],
+        used: &mut [bool],
+    ) {
+        let table = self.root().table();
+        self.each_mapped(inode, pages, |at, vma, virt, is_read_only| {
+            used[at] |= paging::take_young(table, virt)
+                || !is_read_only
+                || vma.traits.contains(Traits::LOCKED);
+        });
+    }
+
+    /// Unmaps `pages` of the file `inode`, which are in order, wherever
+    /// they are mapped and nobody may store to them. The next access maps
+    /// them again.
+    pub fn unmap_file(&mut self, inode: &Arc<dyn Inode>, pages: &[(u64, Arc<Page>)]) {
+        let table = self.root().table();
+        let mut gone = Resident::default();
+        let mut batch = Batch::new(Scope::User(self.root()));
+        self.each_mapped(inode, pages, |at, _, virt, is_read_only| {
+            if is_read_only && paging::unmap(table, virt).is_ok() {
+                let frame = page_frame(&pages[at].1);
+                batch.page(virt);
+                gone.count(frame);
+                batch.release(frame);
+            }
+        });
         drop(batch);
         self.counts.take(gone);
     }
