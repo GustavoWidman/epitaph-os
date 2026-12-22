@@ -965,7 +965,7 @@ nix develop -c cargo xtask test nixos::home_manager nixos-systemd::home_manager 
 
 `nixos::bus` checks that PID 1 owns `org.freedesktop.systemd1` on dbus-broker. It runs `hostnamectl hostname` and `timedatectl show -p CanNTP` to exercise activation and unit property reads. `nixos::bus_access` runs `busctl` as the test user, looks up nginx and checks that `StartUnit` returns `org.freedesktop.DBus.Error.AccessDenied`. The same user can read the state of a unit file but not mask a unit.
 
-`nixos::bus_services` runs `timedatectl`, `hostnamectl` and `localectl`, whose daemons ask the manager about units and have it enable them. `nixos::bus_unit_files` makes the calls about unit files with `busctl` and compares the changes, the states and the errors with those of systemd. It also waits for the signal `UnitFilesChanged`. Both pass in the `nixos-systemd` boot too.
+`nixos::bus_services` runs `timedatectl`, `hostnamectl` and `localectl`, whose daemons ask the manager about units and have it enable them. `nixos::bus_unit_files` makes the calls about unit files with `busctl` and compares the changes, the states and the errors with those of systemd. It also waits for the signal `UnitFilesChanged`. Both pass in the `nixos-systemd` boot too. `nixos::bus_slow_files` suspends the disk under a directory of units. A call that reads a file there has to wait until the disk goes on, while the manager answers others and restarts a unit. A client that leaves meanwhile must not keep the manager busy.
 
 `nixos::machined` runs `machinectl list`, checks that `systemd-machined` is an active service of type `dbus` and gives the `mymachines` name service two seconds to answer a lookup for an unknown machine.
 
