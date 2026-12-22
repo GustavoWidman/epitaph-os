@@ -356,12 +356,25 @@ pub struct Notification {
     pub extend_timeout: Option<Usec>,
     pub errno: Option<i32>,
     pub monotonic: Option<Usec>,
+    /// What it asks for the descriptors that the manager keeps.
+    pub store: Option<Store>,
+    /// The descriptors that came with it, by a number of the supervisor's.
+    pub passed: Option<u64>,
+}
+
+/// A request about stored descriptors, with the name they go by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Store {
+    Keep(String),
+    Remove(String),
 }
 
 impl Notification {
     /// Reads the `KEY=value` lines of a message.
     pub fn parse(text: &str) -> Notification {
         let mut message = Notification::default();
+        let mut label = None;
+        let [mut keep, mut remove] = [false; 2];
         for (key, value) in text.lines().filter_map(|line| line.split_once('=')) {
             match key {
                 "READY" => message.ready |= value == "1",
@@ -379,11 +392,26 @@ impl Notification {
                 "EXTEND_TIMEOUT_USEC" => message.extend_timeout = value.parse().ok(),
                 "ERRNO" => message.errno = value.parse().ok(),
                 "MONOTONIC_USEC" => message.monotonic = value.parse().ok(),
+                "FDSTORE" => keep |= value == "1",
+                "FDSTOREREMOVE" => remove |= value == "1",
+                "FDNAME" if is_descriptor_name(value) => label = Some(value),
                 _ => {}
             }
         }
+        let label = || label.unwrap_or("stored").to_string();
+        message.store = match (remove, keep) {
+            (true, _) => Some(Store::Remove(label())),
+            (false, true) => Some(Store::Keep(label())),
+            (false, false) => None,
+        };
         message
     }
+}
+
+/// Whether a name can stand in `LISTEN_FDNAMES`, where `:` separates them.
+fn is_descriptor_name(text: &str) -> bool {
+    let fits = |byte: u8| (b' '..=b'~').contains(&byte) && byte != b':';
+    (1..=255).contains(&text.len()) && text.bytes().all(fits)
 }
 
 /// One name for a device in udev's database. Only its sysfs name has wants.

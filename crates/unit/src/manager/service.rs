@@ -1209,17 +1209,24 @@ impl<F: Files> Manager<F> {
 
     // Notifications.
 
-    pub(super) fn service_notified(&mut self, unit: UnitId, pid: Pid, message: &Notification) {
+    /// Whether `NotifyAccess=` lets a process of the unit speak for it.
+    pub fn takes_notifications(&self, unit: UnitId, pid: Pid) -> bool {
         let State::Service(state) = &self.units[unit].state else {
-            return;
+            return false;
         };
-        let allowed = match self.service(unit).notify_access() {
+        match self.service(unit).notify_access() {
             NotifyAccess::None => false,
             NotifyAccess::Main => state.main == Some(pid),
             NotifyAccess::Exec => state.main == Some(pid) || state.control == Some(pid),
             NotifyAccess::All => true,
-        };
-        if !allowed {
+        }
+    }
+
+    pub(super) fn service_notified(&mut self, unit: UnitId, pid: Pid, message: &Notification) {
+        if !matches!(self.units[unit].state, State::Service(_)) {
+            return;
+        }
+        if !self.takes_notifications(unit, pid) {
             let text = format!("ignored a notification from process {pid}, which may not send any");
             self.log_unit(unit, 4, text);
             return;
