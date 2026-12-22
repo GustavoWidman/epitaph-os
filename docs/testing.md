@@ -507,6 +507,12 @@ workspace's `cargo test --example vectors` checks generated code,
 including the recorded Arm instructions. The boot tests run the same
 recordings on the other host architecture.
 
+`cargo test --example vectors advsimd` in that workspace runs every
+register-only Advanced SIMD word that translates. `EPITAPH_ARM_ROUNDS`
+multiplies the inputs it compares with an Arm CPU, and
+`EPITAPH_RECORD_SIMD="$PWD/tests/translate/simd.txt"` records its
+digests.
+
 On x86-64 Linux, the translator workspace's `vectors` example writes
 native reference data to standard output. Use `native-record` for
 `tests/translate/native.txt`, `record 4096` for `x86_64.txt`,
