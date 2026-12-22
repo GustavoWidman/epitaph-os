@@ -32,6 +32,8 @@ mod inotify;
 mod input;
 pub mod ipc;
 pub mod irq;
+#[cfg(all(feature = "kcov", target_arch = "x86_64"))]
+mod kcov;
 pub mod locks;
 pub mod log;
 pub mod mm;

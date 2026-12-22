@@ -128,7 +128,12 @@ impl Inode for Root {
         self.0.set(attr)
     }
 
-    fn lookup(&self, _: &[u8]) -> Result<Arc<dyn Inode>> {
+    fn lookup(&self, _name: &[u8]) -> Result<Arc<dyn Inode>> {
+        // The other two directories have it as well, which hurts nobody.
+        #[cfg(all(feature = "kcov", target_arch = "x86_64"))]
+        if _name == crate::kcov::NAME {
+            return Ok(Arc::new(crate::kcov::Node::new()));
+        }
         Err(Errno::ENOENT)
     }
 

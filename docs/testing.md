@@ -581,6 +581,19 @@ The runner starts and stops the kernel's profile around each test through `/proc
 \x1eEPP end
 ```
 
+## Coverage for a fuzzer
+
+A kernel built with the `kcov` feature and the compiler's coverage pass has `/sys/kernel/debug/kcov`, through which a program learns what code its own system calls ran. It has the interface of Linux's `KCOV` for addresses, `KCOV_TRACE_PC`, which [syzkaller](https://github.com/google/syzkaller) uses. It is for `x86_64` alone, and no other build has any of it:
+
+```sh
+cargo build -p kernel --target x86_64-unknown-none --target-dir target/kcov --features kcov \
+    --config 'target.x86_64-unknown-none.rustflags=["-Cpasses=sancov-module","-Cllvm-args=-sanitizer-coverage-level=3","-Cllvm-args=-sanitizer-coverage-trace-pc"]'
+```
+
+The pass puts a call of `__sanitizer_cov_trace_pc` on every edge of the kernel's code. That function is assembly in `crates/kernel/src/kcov.rs`, as the pass would have a Rust function call itself. It writes the address it returns to into the buffer of the running thread, which the scheduler names for the CPU at each switch. Interrupt handlers leave no trace, since they run on another stack than the thread's. With the feature but without the pass the file is there and every trace is empty.
+
+Epitaph has no `/proc/kallsyms`, from which syzkaller takes the range of the kernel's code. It lies between the symbols `__text_start` and `__text_end`.
+
 ## Memory
 
 `console::memory_idle` and `nixos::memory_idle` print what a machine uses that does nothing: a shell and no more, and a NixOS system five seconds after it settled. They print fields of `/proc/meminfo` as `bench idle_<boot>_<field>`, and two numbers that the guest has no say in: `_memory`, what QEMU gave the machine, and `_touched`, how much of it holds anything but zeros. `user::memory_bench` makes many of each thing that a program can have, such as processes, pipes, sockets and mounts, and prints how many KiB one takes of `MemFree`, and as `<name>_left` how much is still missing once all of them are gone. These and `disk::bench_memory`, which prints what stays in use after a walk through a file tree, judge nothing and wait for seconds, so they run only when a filter names them, on both kernels:

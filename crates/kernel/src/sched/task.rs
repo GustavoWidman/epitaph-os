@@ -132,6 +132,8 @@ pub struct Task {
     /// Files that the task still has to close, while it closes one that had
     /// them in flight.
     pub(crate) closing: IrqSpinLock<Option<VecDeque<Arc<OpenFile>>>>,
+    #[cfg(all(feature = "kcov", target_arch = "x86_64"))]
+    pub(crate) traced: crate::kcov::Traced,
     user: Option<Thread>,
 }
 
@@ -200,6 +202,8 @@ impl Task {
             stalls: Stalls::new(),
             work: TaskWork::new(),
             closing: IrqSpinLock::new(None),
+            #[cfg(all(feature = "kcov", target_arch = "x86_64"))]
+            traced: crate::kcov::Traced::new(),
             user,
         }
     }
@@ -236,6 +240,8 @@ impl Task {
             stalls: Stalls::new(),
             work: TaskWork::new(),
             closing: IrqSpinLock::new(None),
+            #[cfg(all(feature = "kcov", target_arch = "x86_64"))]
+            traced: crate::kcov::Traced::new(),
             user: None,
         }
     }
