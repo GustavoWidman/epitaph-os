@@ -7,6 +7,7 @@ use crate::{
     log,
     sched::{self, WaitQueue},
     sync::{IrqSpinLock, Mutex},
+    time,
 };
 use ::usb::{
     bulk::{self, Status},
@@ -246,6 +247,7 @@ impl Transport {
         len: u32,
     ) -> Result<u32> {
         let mut retries = 5;
+        let start = time::now();
         while retries > 0 {
             if self.dev.gone.load(Ordering::Acquire) {
                 return Err(Error::Removed);
@@ -289,7 +291,13 @@ impl Transport {
                             Outcome::Done => return Ok(moved),
                             // A drive spinning up reports NOT READY, 04/01.
                             // Only this answer extends the discovery deadline.
-                            Outcome::Busy if cdb == scsi::test_unit_ready() => {
+                            // An empty slot of a card reader may give it for
+                            // ever, while the reader's other slots wait.
+                            Outcome::Busy
+                                if cdb == scsi::test_unit_ready()
+                                    && time::now().saturating_duration_since(start)
+                                        < self.dev.host.limits.ready =>
+                            {
                                 retries += 1;
                                 delay(100);
                             }

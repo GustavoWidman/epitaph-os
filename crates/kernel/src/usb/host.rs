@@ -73,7 +73,18 @@ use register::*;
 pub(super) mod simulated;
 
 const SECOND: Duration = Duration::from_secs(1);
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long the devices of a controller get.
+pub(super) struct Limits {
+    /// For a command, before the driver aborts it.
+    pub command: Duration,
+    /// For a disk to spin up.
+    pub ready: Duration,
+}
+/// A disk gets as long as on Linux.
+const LIMITS: Limits = Limits {
+    command: Duration::from_secs(3),
+    ready: Duration::from_secs(100),
+};
 /// How long the command ring may take to stop.
 const ABORT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long an endpoint may take to start after its doorbell.
@@ -195,8 +206,7 @@ pub struct Host {
     _scratch: Vec<Shared>,
     _table: Shared,
     commands: Mutex<Ring>,
-    /// How long a command may take before the driver aborts it.
-    command_timeout: Duration,
+    pub(super) limits: Limits,
     event_ring: Shared,
     events: IrqSpinLock<Events>,
     dead: AtomicBool,
@@ -233,11 +243,10 @@ impl Host {
         function.enable();
         take_ports(&function);
         let regs = function.registers(0, 0, function.regions[0].len as usize)?;
-        Self::run(function, regs, COMMAND_TIMEOUT)
+        Self::run(function, regs, LIMITS)
     }
 
-    /// Starts a controller that gets `command_timeout` for each command.
-    fn run(function: Function, regs: Registers, command_timeout: Duration) -> Result<Arc<Self>> {
+    fn run(function: Function, regs: Registers, limits: Limits) -> Result<Arc<Self>> {
         if regs.len() < 32 || function.vectors() == 0 {
             return Err(Error::Invalid("missing xHCI registers or vector"));
         }
@@ -332,7 +341,7 @@ impl Host {
             _scratch: scratch,
             _table: table,
             commands: Mutex::new(commands),
-            command_timeout,
+            limits,
             event_ring,
             events: IrqSpinLock::new(Events {
                 cursor: Cursor::new(ENTRIES).unwrap(),
@@ -493,7 +502,7 @@ impl Host {
     pub fn command(&self, trb: Trb) -> Result<u8> {
         let mut ring = self.commands.lock();
         let transfer = self.submit(&mut ring, 0, 0, &[trb], Notify::Wait)?;
-        let event = match self.wait(&transfer, self.command_timeout) {
+        let event = match self.wait(&transfer, self.limits.command) {
             Some(event) => event,
             None => self.abort(&ring, &transfer)?,
         };
