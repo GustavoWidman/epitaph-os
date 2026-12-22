@@ -14,8 +14,8 @@ use crate::inotify::Identity;
 use crate::names::Known;
 use crate::tag::Tag;
 use crate::{
-    Access, Acl, AclKind, Acls, Cred, Errno, FileOps, MountNs, Page, Path, Result, SleepyMutex,
-    Told, Watcher, WriteErrors,
+    Access, Acl, AclKind, Acls, Cred, Errno, FileOps, Lock, LockRequest, MountNs, Page, Path,
+    Result, SleepyMutex, Told, Watcher, WriteErrors,
 };
 
 pub const S_ISUID: u32 = 0o4000;
@@ -830,6 +830,26 @@ pub trait Inode: Any + Send + Sync {
     /// permissions, and sees to the lists itself, says no.
     fn hands_down_acls(&self) -> bool {
         true
+    }
+
+    /// Whether the filesystem keeps the locks on the open file itself, those
+    /// of `flock` if they are of the `whole` file and else those of `fcntl`.
+    fn keeps_locks(&self, _whole: bool) -> bool {
+        false
+    }
+
+    /// The lock that is in the way of `wanted`, for a filesystem that
+    /// [keeps](Inode::keeps_locks) them, with the process that has it: 0 for
+    /// one that cannot be told.
+    fn lock_conflict(&self, _wanted: &LockRequest) -> Result<Option<Lock<i32>>> {
+        Err(Errno::EOPNOTSUPP)
+    }
+
+    /// Takes a lock or lets go of one, for a filesystem that
+    /// [keeps](Inode::keeps_locks) them. While another is in the way it fails
+    /// with `EAGAIN`, or `waits` until a signal comes.
+    fn set_lock(&self, _lock: &LockRequest, _waits: bool) -> Result<()> {
+        Err(Errno::EOPNOTSUPP)
     }
 
     /// Reads a regular file. Holes and the range past the end read as

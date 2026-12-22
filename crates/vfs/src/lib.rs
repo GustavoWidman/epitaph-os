@@ -70,7 +70,9 @@ pub use self::inode::{
     S_ISVTX, WHITEOUT_DEV, XATTR_CREATE, XATTR_REPLACE,
 };
 pub use self::line::{Line, Watchers};
-pub use self::lock::{Held as HeldLocks, Lock, LockKind, LockWaiters, Locks, Span, LAST_BYTE};
+pub use self::lock::{
+    Held as HeldLocks, Lock, LockKind, LockRequest, LockWaiters, Locks, Span, LAST_BYTE,
+};
 pub use self::mount::MountFlags;
 pub use self::mount_ns::{MountNs, NewMount};
 pub use self::names::{init as init_names, Known};

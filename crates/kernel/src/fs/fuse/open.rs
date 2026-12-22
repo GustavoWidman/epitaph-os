@@ -6,20 +6,26 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::{any::Any, ops::Range};
+use core::{
+    any::Any,
+    ops::Range,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use ::fuse::{
     answer::{self, Opened},
     dirents::{Entries, Record},
-    proto::{flags, fopen, Opcode, OpenIn, ReadIn, ReleaseIn, OPEN_KILL_SUIDGID},
+    proto::{
+        flags, fopen, Opcode, OpenIn, ReadIn, ReleaseIn, OPEN_KILL_SUIDGID, RELEASE_FLOCK_UNLOCK,
+    },
     request::Request,
 };
 use abi::{Errno, FallocFlags, OpenFlags, Personality};
 use cred::{Capability, Cred};
 use vfs::{
     ahead::Nearby, inotify::Identity, Access, Acl, AclKind, Arrival, Cached, Created, DirEntry,
-    DirectIo, FileType, FileUsage, Flow, Inode, Metadata, Page, Refresh, SetAttr, Shown, Tag, Told,
-    Watcher, WriteAt, PAGE_SIZE,
+    DirectIo, FileType, FileUsage, Flow, Inode, Lock, LockRequest, Metadata, Page, Refresh,
+    SetAttr, Shown, Tag, Told, Watcher, WriteAt, PAGE_SIZE,
 };
 
 use super::{
@@ -47,6 +53,9 @@ pub struct View {
     pub said: u32,
     /// The server emptied the file as it opened it.
     is_emptied: bool,
+    /// Who took a lock of the whole file through it, for servers that keep
+    /// those; 0 if nobody did.
+    pub flock_owner: AtomicU64,
 }
 
 /// The flags of an open file as servers know them, which are those of the
@@ -120,6 +129,7 @@ impl View {
             flags,
             said,
             is_emptied,
+            flock_owner: AtomicU64::new(0),
         })
     }
 
@@ -242,11 +252,16 @@ impl Drop for View {
     fn drop(&mut self) {
         if let Some(handle) = self.handle {
             let node = &self.node;
-            let release = ReleaseIn {
+            let mut release = ReleaseIn {
                 fh: handle,
                 flags: self.flags,
                 ..ReleaseIn::default()
             };
+            let owner = self.flock_owner.load(Ordering::Relaxed);
+            if owner != 0 {
+                release.release_flags = RELEASE_FLOCK_UNLOCK;
+                release.lock_owner = node.connection.lock_owner(owner);
+            }
             let node = node.clone();
             let connection = node.connection.clone();
             connection.release(node.id, node.is_dir(), release, Some(node));
@@ -317,6 +332,18 @@ impl Inode for View {
 
     fn removexattr(&self, name: &[u8]) -> Result<()> {
         self.node.remove_value(name)
+    }
+
+    fn keeps_locks(&self, whole: bool) -> bool {
+        self.has_own_locks(whole)
+    }
+
+    fn lock_conflict(&self, wanted: &LockRequest) -> Result<Option<Lock<i32>>> {
+        self.ask_conflict(wanted)
+    }
+
+    fn set_lock(&self, lock: &LockRequest, waits: bool) -> Result<()> {
+        self.ask_lock(lock, waits)
     }
 
     fn above(&self) -> Result<Arc<dyn Inode>> {

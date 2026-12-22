@@ -26,6 +26,18 @@ pub struct Span {
     pub last: u64,
 }
 
+/// What a filesystem is asked for that keeps the locks on its files itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LockRequest {
+    /// Stands for who has it: a table of files, or an open file.
+    pub owner: u64,
+    /// `None` to let go of what there is.
+    pub kind: Option<LockKind>,
+    pub span: Span,
+    /// It is one of `flock`, which those of `fcntl` do not see.
+    pub is_whole: bool,
+}
+
 impl Span {
     pub const FILE: Span = Span {
         first: 0,
