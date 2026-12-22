@@ -5,6 +5,7 @@ use std::mem;
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::Path;
 
+use unit::notify::{self, Processes};
 use unit::value::SEC;
 
 use crate::sys::{self, check};
@@ -22,61 +23,47 @@ pub fn run(name: &str, arguments: &[String]) -> i32 {
     }
 }
 
+const HELP: &str = "systemd-notify [OPTIONS…] [VARIABLE=VALUE…]
+
+  --ready               Inform the manager about startup finishing
+  --reloading           Inform the manager about a reload of the configuration
+  --stopping            Inform the manager about shutdown
+  --pid[=PID]           Set the main process: auto, self, parent or a number
+  --status TEXT         Set the status text
+  --booted              Check whether the system was booted up with systemd
+  --no-block            Do not wait until the operation is finished
+  -h --help             Show this help
+  --version             Show package version";
+
 fn notify(arguments: &[String]) -> Result<i32, String> {
-    let mut lines = Vec::new();
-    let mut block = true;
-    // A script runs this program, and it is the script that counts, unless
-    // it became this program: a message must not seem to be the manager's.
     // SAFETY: neither call takes pointers.
     let (own, parent) = unsafe { (libc::getpid(), libc::getppid()) };
     let manager = std::env::var("MANAGERPID").ok();
-    let manager = manager.and_then(|pid| pid.parse().ok());
-    let parent = match parent <= 1 || Some(parent) == manager {
-        true => own,
-        false => parent,
+    let processes = Processes {
+        own,
+        parent,
+        manager: manager.and_then(|pid| pid.parse().ok()),
     };
-    let mut sender = parent;
-    for argument in arguments {
-        let (option, value) = match argument.split_once('=') {
-            Some((option, value)) if option.starts_with("--") => (option, Some(value)),
-            _ => (argument.as_str(), None),
-        };
-        match (option, value) {
-            ("--ready", None) => lines.push("READY=1".to_string()),
-            ("--stopping", None) => lines.push("STOPPING=1".to_string()),
-            ("--reloading", None) => {
-                let now = sys::clock().monotonic;
-                lines.push(format!("RELOADING=1\nMONOTONIC_USEC={now}"));
-            }
-            ("--status", Some(status)) => lines.push(format!("STATUS={status}")),
-            ("--pid", None) => lines.push(format!("MAINPID={parent}")),
-            ("--pid", Some(pid)) => {
-                sender = pid
-                    .parse()
-                    .map_err(|_| format!("not a process ID: {pid}"))?;
-                lines.push(format!("MAINPID={pid}"));
-            }
-            ("--no-block", None) => block = false,
-            ("--booted", None) => {
-                return Ok(i32::from(!Path::new("/run/systemd/system").is_dir()));
-            }
-            (option, _) if option.starts_with('-') => {
-                return Err(format!("unrecognized option '{argument}'"));
-            }
-            _ if argument.contains('=') => lines.push(argument.clone()),
-            _ => return Err(format!("not an assignment: {argument}")),
-        }
+    let request = notify::request(arguments, processes, sys::clock().monotonic)?;
+    if request.help {
+        println!("{HELP}");
+        return Ok(0);
     }
-    if lines.is_empty() {
-        return Err("nothing to say".to_string());
+    if request.version {
+        println!("{}", super::VERSION);
+        return Ok(0);
+    }
+    if request.booted {
+        return Ok(i32::from(!Path::new("/run/systemd/system").is_dir()));
     }
     let place = std::env::var("NOTIFY_SOCKET").unwrap_or_default();
     if place.is_empty() {
         return Err("NOTIFY_SOCKET is not set, so nobody listens".to_string());
     }
     let failed = |error: io::Error| format!("cannot tell the service manager: {error}");
-    send(&place, &lines.join("\n"), sender, None).map_err(failed)?;
-    if block {
+    let sender = request.sender;
+    send(&place, &request.lines.join("\n"), sender, None).map_err(failed)?;
+    if request.block {
         barrier(&place, sender).map_err(failed)?;
     }
     Ok(0)

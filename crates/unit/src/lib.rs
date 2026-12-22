@@ -22,6 +22,7 @@ pub mod mount_table;
 pub mod mounts;
 pub mod name;
 pub mod networks;
+pub mod notify;
 pub mod pattern;
 pub mod quota;
 pub mod root;
