@@ -3,17 +3,22 @@
 //! Who changes a volume publishes how full it is as it lets go of the lock,
 //! so that others can ask without it.
 
+use alloc::{collections::BTreeSet, sync::Arc, vec::Vec};
 use core::{
     ops::{Deref, DerefMut},
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 use abi::Errno;
-use cairn::{Absent, Error, Promise, Volume};
+use cairn::{Absent, Device, Error, Fetched, Promise, Volume, Wanted};
 
-use super::{disk::Disk, report, PAGE};
+use super::{
+    disk::{Disk, Writes},
+    report, PAGE,
+};
 use crate::{
-    mm, sched,
+    mm,
+    sched::{self, WaitQueue},
     sync::{ReadGuard, RwLock, SpinLock, WriteGuard},
 };
 
@@ -39,8 +44,42 @@ pub(super) fn memory_to_mount() -> usize {
     (2 * most_memory()).saturating_sub(TREES.load(Ordering::Relaxed))
 }
 
+/// How often who needs leaves of a tree reads them beside others before it
+/// keeps the volume for itself.
+pub(super) const ROUNDS: usize = 4;
+/// How often that was not enough.
+pub(crate) static LAST_RESORTS: AtomicUsize = AtomicUsize::new(0);
+/// The most leaves that are read ahead of who needs one.
+const MOST_AHEAD: usize = 16;
+
+/// What was read last of a tree.
+#[derive(Default)]
+struct Ahead {
+    last: Option<Wanted>,
+    count: usize,
+}
+
+impl Ahead {
+    /// How many leaves to read from the `first` that somebody needs, or none
+    /// besides those needed if it is not behind the last.
+    fn count(&mut self, first: &Wanted) -> usize {
+        let last = self.last.as_ref();
+        self.count = match last.is_some_and(|last| first.is_behind(last)) {
+            true => (2 * self.count).clamp(2, MOST_AHEAD),
+            false => 0,
+        };
+        self.count
+    }
+}
+
 pub(super) struct Shelf {
     volume: RwLock<Volume<Disk>>,
+    writes: Arc<Writes>,
+    /// The first blocks of the leaves that somebody reads without the
+    /// volume, and where others wait who need one of them.
+    reading: SpinLock<BTreeSet<u32>>,
+    read: WaitQueue,
+    ahead: SpinLock<Ahead>,
     /// What this volume has of [`TREES`].
     tree: AtomicUsize,
     available: AtomicU64,
@@ -64,6 +103,10 @@ impl Shelf {
             held: AtomicUsize::new(volume.held()),
             unsent: AtomicUsize::new(volume.unsent()),
             failed: AtomicBool::new(volume.has_failed()),
+            writes: volume.device().0.clone(),
+            reading: SpinLock::new(BTreeSet::new()),
+            read: WaitQueue::new(),
+            ahead: SpinLock::new(Ahead::default()),
             volume: RwLock::new(volume),
             promised: SpinLock::new(Promise::default()),
         }
@@ -83,22 +126,104 @@ impl Shelf {
         &self,
         mut look: impl FnMut(&Volume<Disk>) -> cairn::Result<T>,
     ) -> Result<T, Errno> {
-        loop {
+        for _ in 0..ROUNDS {
             let looked = look(&self.volume.read());
             match looked {
                 Err(Error::Absent(absent)) => self.fetch(&absent)?,
                 result => return result.map_err(report),
             }
         }
+        self.write_at_last().look(look).map_err(report)
     }
 
-    /// Reads the leaves of the tree that somebody found `absent`. The caller
-    /// does not hold the volume.
+    /// The volume for who needs leaves of the tree and found others absent
+    /// after each of [`ROUNDS`] rounds. Who has it alone reads them under the
+    /// lock, and nobody takes them away meanwhile.
+    pub(super) fn write_at_last(&self) -> Writer<'_> {
+        LAST_RESORTS.fetch_add(1, Ordering::Relaxed);
+        self.write_anyway()
+    }
+
+    /// Reads the leaves of the tree that somebody found `absent`, while others
+    /// use the volume. The caller does not hold it, and looks again after
+    /// this. Leaves that are wanted one after the other come in growing
+    /// numbers, as in a walk over many files.
     pub(super) fn fetch(&self, absent: &Absent) -> Result<(), Errno> {
         if !sched::may_wait() {
             return Err(Errno::EAGAIN);
         }
-        self.write_anyway().fetch(absent).map_err(report)
+        let mut wanted = {
+            let volume = self.volume.read();
+            let wanted = volume.wanted(absent, 0);
+            match wanted.first().map(|first| self.ahead.lock().count(first)) {
+                None => return Ok(()),
+                Some(0) => wanted,
+                Some(count) => volume.wanted(absent, count),
+            }
+        };
+        self.ahead.lock().last = wanted.last().cloned();
+        let first = wanted[0].block();
+        {
+            let mut reading = self.reading.lock();
+            let is_first = reading.insert(first);
+            wanted
+                .retain(|leaf| is_first && (leaf.block() == first || reading.insert(leaf.block())));
+        }
+        if wanted.is_empty() {
+            // If that read fails, the caller finds out by one of its own.
+            self.read
+                .wait_until(|| (!self.reading.lock().contains(&first)).then_some(()));
+            return Ok(());
+        }
+        let result = self.read_leaves(&wanted);
+        {
+            let mut reading = self.reading.lock();
+            for leaf in &wanted {
+                reading.remove(&leaf.block());
+            }
+        }
+        self.read.wake_all();
+        result
+    }
+
+    /// Reads leaves without the volume and then puts them there. Says how the
+    /// first went. With little memory only that one comes.
+    fn read_leaves(&self, mut wanted: &[Wanted]) -> Result<(), Errno> {
+        let mut bytes = Vec::new();
+        if bytes
+            .try_reserve_exact(wanted.len() * Wanted::BYTES)
+            .is_err()
+        {
+            wanted = &wanted[..1];
+            bytes
+                .try_reserve_exact(Wanted::BYTES)
+                .map_err(|_| Errno::ENOMEM)?;
+        }
+        bytes.resize(wanted.len() * Wanted::BYTES, 0);
+        let nodes = bytes.chunks_mut(Wanted::BYTES);
+        let mut places: Vec<_> = wanted.iter().map(Wanted::block).zip(nodes).collect();
+        let mut disk = Disk(self.writes.clone());
+        // One that fails is no reason to go without the others.
+        let are_all_read = disk.read_each(&mut places).is_ok();
+        let results = wanted.iter().zip(places).map(|(leaf, (block, node))| {
+            if !are_all_read {
+                disk.read(block, node)?;
+            }
+            leaf.check(node)
+        });
+        let mut results: Vec<cairn::Result<Fetched>> = results.collect();
+        let first = results.swap_remove(0);
+        let mut volume = self.write_anyway();
+        for leaf in results.into_iter().flatten() {
+            volume.put(leaf);
+        }
+        match first {
+            Ok(leaf) => volume.put(leaf),
+            // A checkpoint gave its blocks to something else.
+            Err(_) if !volume.wants(&wanted[0]) => {}
+            Err(err) => return Err(report(err)),
+        }
+        Ok(())
     }
 
     /// The volume to write, at the present time, even while it becomes
