@@ -202,28 +202,27 @@ pub fn walk_and_read(fs: &mut Volume<SparseDisk>) -> Result<()> {
     let mut steps = 0usize;
     visited.insert(ROOT);
     while let Some(dir) = stack.pop() {
-        let entries: Vec<_> = fs
-            .list(dir, 0)?
-            .map(|e| e.map(|e| (e.name.to_vec(), e.id, e.kind)))
-            .collect::<Result<_>>()?;
+        let entries: Vec<_> = fs.look(|fs| {
+            fs.list(dir, 0)?
+                .map(|e| e.map(|e| (e.name.to_vec(), e.id, e.kind)))
+                .collect()
+        })?;
         for (name, id, listed) in entries {
             steps += 1;
             if steps > 16_384 {
                 return Err(Error::Corrupt);
             }
-            if fs.lookup(dir, &name)? != id {
+            if fs.look(|fs| fs.lookup(dir, &name))? != id {
                 return Err(Error::Corrupt);
             }
-            let Inode { kind, size, .. } = fs.inode(id)?;
+            let Inode { kind, size, .. } = fs.look(|fs| fs.inode(id))?;
             if kind != listed {
                 return Err(Error::Corrupt);
             }
-            for name in fs.names(id) {
-                name?;
-            }
-            for attribute in fs.attributes(id) {
-                attribute?;
-            }
+            fs.look(|fs| {
+                fs.names(id).try_for_each(|name| name.map(drop))?;
+                fs.attributes(id).try_for_each(|item| item.map(drop))
+            })?;
             match kind {
                 Kind::Directory => {
                     if size != 0 || !visited.insert(id) {

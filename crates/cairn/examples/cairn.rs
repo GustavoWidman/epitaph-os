@@ -1,6 +1,6 @@
 //! The host half of cargo xtask bench cairn.
 #![forbid(unsafe_code)]
-use cairn::{Device, Error, Format, Kind, New, Result, Volume, BLOCK, ROOT, SECTOR};
+use cairn::{Device, Error, Format, Inode, Kind, New, Result, Volume, BLOCK, ROOT, SECTOR};
 use cairn_loads::{offsets, pattern, Archive, Files, Node, Stage, Stats, COUNT, MIB, PAGE, SIZE};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -83,25 +83,38 @@ struct Host<'a> {
 }
 
 impl Host<'_> {
-    fn parent<'a>(&self, path: &'a str) -> (u64, &'a [u8]) {
+    fn parent<'a>(&mut self, path: &'a str) -> (u64, &'a [u8]) {
         let mut parent = ROOT;
         let mut parts = path.split('/');
         let name = parts.next_back().unwrap();
         for part in parts {
-            parent = self.fs.lookup(parent, part.as_bytes()).unwrap();
+            parent = self.lookup(parent, part.as_bytes());
         }
         (parent, name.as_bytes())
     }
 
-    fn walk(&self, dir: u64, prefix: &str, all: &mut BTreeMap<String, (Kind, u64)>) {
-        for e in self.fs.list(dir, 0).unwrap() {
-            let e = e.unwrap();
-            let path = format!("{prefix}{}", std::str::from_utf8(e.name).unwrap());
-            assert_eq!(self.fs.inode(e.id).unwrap().kind, e.kind);
-            if e.kind == Kind::Directory {
-                self.walk(e.id, &format!("{path}/"), all);
+    fn lookup(&mut self, parent: u64, name: &[u8]) -> u64 {
+        self.fs.look(|fs| fs.lookup(parent, name)).unwrap()
+    }
+
+    fn inode(&mut self, id: u64) -> Inode {
+        self.fs.look(|fs| fs.inode(id)).unwrap()
+    }
+
+    fn walk(&mut self, dir: u64, prefix: &str, all: &mut BTreeMap<String, (Kind, u64)>) {
+        let entries = self.fs.look(|fs| {
+            let entries = fs.list(dir, 0)?;
+            entries
+                .map(|e| e.map(|e| (e.name.to_vec(), e.kind, e.id)))
+                .collect::<Result<Vec<_>>>()
+        });
+        for (name, kind, id) in entries.unwrap() {
+            let path = format!("{prefix}{}", std::str::from_utf8(&name).unwrap());
+            assert_eq!(self.inode(id).kind, kind);
+            if kind == Kind::Directory {
+                self.walk(id, &format!("{path}/"), all);
             }
-            assert!(all.insert(path, (e.kind, e.id)).is_none());
+            assert!(all.insert(path, (kind, id)).is_none());
         }
     }
 
@@ -111,8 +124,8 @@ impl Host<'_> {
         assert!(buf == data, "object {id}, offset {offset}");
     }
 
-    fn stat(&self, id: u64) -> (Kind, usize) {
-        let inode = self.fs.inode(id).unwrap();
+    fn stat(&mut self, id: u64) -> (Kind, usize) {
+        let inode = self.inode(id);
         (inode.kind, inode.size)
     }
 
@@ -165,7 +178,8 @@ impl Files for Host<'_> {
     }
     fn sync_directory(&mut self, path: &str) {
         let (p, name) = self.parent(path);
-        self.fs.fsync(self.fs.lookup(p, name).unwrap()).unwrap();
+        let id = self.lookup(p, name);
+        self.fs.fsync(id).unwrap();
     }
     fn checkpoint(&mut self) {
         self.fs.checkpoint().unwrap();
@@ -206,7 +220,7 @@ impl Files for Host<'_> {
                 }
                 Node::File(bytes, exec) => {
                     assert_eq!(kind, Kind::File);
-                    assert_eq!((self.fs.inode(id).unwrap().perm & 0o111 != 0), *exec);
+                    assert_eq!((self.inode(id).perm & 0o111 != 0), *exec);
                     *bytes
                 }
                 Node::Link(target) => {
@@ -214,7 +228,7 @@ impl Files for Host<'_> {
                     target.as_bytes()
                 }
             };
-            assert_eq!(self.fs.inode(id).unwrap().size, bytes.len());
+            assert_eq!(self.inode(id).size, bytes.len());
             self.check(id, 0, bytes);
         }
         if stage >= Stage::Small {

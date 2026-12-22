@@ -102,6 +102,8 @@ pub fn explain(error: Error) -> String {
         Error::TooLarge => "file too large",
         Error::Memory => "not enough memory",
         Error::NotEmpty => "the directory is not empty",
+        // Only who asks a volume without `look` sees this.
+        Error::Absent(_) => "a part of the volume was not read",
     }
     .into()
 }

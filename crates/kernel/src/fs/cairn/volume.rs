@@ -8,11 +8,12 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
-use cairn::{Promise, Volume};
+use abi::Errno;
+use cairn::{Absent, Error, Promise, Volume};
 
-use super::{disk::Disk, PAGE};
+use super::{disk::Disk, report, PAGE};
 use crate::{
-    mm,
+    mm, sched,
     sync::{ReadGuard, RwLock, SpinLock, WriteGuard},
 };
 
@@ -68,8 +69,36 @@ impl Shelf {
         }
     }
 
+    /// The volume to read. What needs the tree goes through
+    /// [`look`](Self::look), as not all of it is in memory.
     pub(super) fn read(&self) -> ReadGuard<'_, Volume<Disk>> {
         self.volume.read()
+    }
+
+    /// Does what only reads, together with others, and reads the leaves of
+    /// the tree that it needs. `look` starts again after each time that some
+    /// were not there. Fails with `EAGAIN` if the caller must not wait for
+    /// them.
+    pub(super) fn look<T>(
+        &self,
+        mut look: impl FnMut(&Volume<Disk>) -> cairn::Result<T>,
+    ) -> Result<T, Errno> {
+        loop {
+            let looked = look(&self.volume.read());
+            match looked {
+                Err(Error::Absent(absent)) => self.fetch(&absent)?,
+                result => return result.map_err(report),
+            }
+        }
+    }
+
+    /// Reads the leaves of the tree that somebody found `absent`. The caller
+    /// does not hold the volume.
+    pub(super) fn fetch(&self, absent: &Absent) -> Result<(), Errno> {
+        if !sched::may_wait() {
+            return Err(Errno::EAGAIN);
+        }
+        self.write_anyway().fetch(absent).map_err(report)
     }
 
     /// The volume to write, at the present time, even while it becomes

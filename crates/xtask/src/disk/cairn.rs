@@ -81,17 +81,19 @@ pub(super) fn write_disk(image: &Path, tree: &Tree, size: &Size) -> Result<(), S
     fsck(image)
 }
 
-fn find(volume: &Volume<Image>, path: &str) -> cairn::Result<u64> {
+fn find(volume: &mut Volume<Image>, path: &str) -> cairn::Result<u64> {
     path.split('/')
         .filter(|name| !name.is_empty())
-        .try_fold(ROOT, |id, name| volume.lookup(id, name.as_bytes()))
+        .try_fold(ROOT, |id, name| {
+            volume.look(|volume| volume.lookup(id, name.as_bytes()))
+        })
 }
 
 /// Puts `files`, `(name, contents)`, in `/etc`, in place of any there.
 pub(super) fn set_etc(image: &Path, files: &[(&str, &[u8])]) -> Result<(), String> {
     let mut volume = mount(image, true)?;
     let mut set = || {
-        let etc = find(&volume, "/etc")?;
+        let etc = find(&mut volume, "/etc")?;
         for (name, contents) in files {
             match volume.remove(etc, name.as_bytes()) {
                 Ok(()) | Err(cairn::Error::Missing) => {}
@@ -159,8 +161,8 @@ pub(super) fn extract(image: &Path, dir: &str, scratch: &Path) -> Result<(), Str
     while let Some(path) = waiting.pop() {
         let of_volume = |err| failed(&path, explain(err));
         let of_host = |err: std::io::Error| failed(&path, err.to_string());
-        let id = find(&volume, &path).map_err(of_volume)?;
-        let inode = volume.inode(id).map_err(of_volume)?;
+        let id = find(&mut volume, &path).map_err(of_volume)?;
+        let inode = volume.look(|volume| volume.inode(id)).map_err(of_volume)?;
         let to = scratch.join(path.trim_start_matches('/'));
         let mut data = Vec::new();
         if matches!(inode.kind, Kind::File | Kind::Symlink) {
@@ -170,9 +172,13 @@ pub(super) fn extract(image: &Path, dir: &str, scratch: &Path) -> Result<(), Str
         match inode.kind {
             Kind::Directory => {
                 fs::create_dir_all(&to).map_err(of_host)?;
-                for entry in volume.list(id, 0).map_err(of_volume)? {
-                    let name = String::from_utf8_lossy(entry.map_err(of_volume)?.name).into_owned();
-                    waiting.push(format!("{path}/{name}"));
+                let names = volume.look(|volume| {
+                    let entries = volume.list(id, 0)?;
+                    entries.map(|entry| Ok(entry?.name.to_vec())).collect()
+                });
+                let names: Vec<Vec<u8>> = names.map_err(of_volume)?;
+                for name in names {
+                    waiting.push(format!("{path}/{}", String::from_utf8_lossy(&name)));
                 }
             }
             Kind::File => fs::write(&to, &data).map_err(of_host)?,

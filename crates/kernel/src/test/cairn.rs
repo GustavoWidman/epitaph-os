@@ -283,15 +283,21 @@ fn open(sectors: Sectors) -> Result<Volume<Sectors>, &'static str> {
     Volume::mount(sectors).map_err(|_| "the disk has no good volume")
 }
 
+/// The object that `volume` has under `name` in its root.
+fn named(volume: &mut Volume<Sectors>, name: &[u8]) -> cairn::Result<u64> {
+    volume.look(|volume| volume.lookup(cairn::ROOT, name))
+}
+
 /// What the file at `path` has in `volume`.
 fn contents(volume: &mut Volume<Sectors>, path: &[&[u8]]) -> Result<Vec<u8>, &'static str> {
     let mut id = cairn::ROOT;
     for name in path {
         id = volume
-            .lookup(id, name)
+            .look(|volume| volume.lookup(id, name))
             .map_err(|_| "a name is missing on the disk")?;
     }
-    let size = volume.inode(id).map_err(|_| "an inode is missing")?.size;
+    let inode = volume.look(|volume| volume.inode(id));
+    let size = inode.map_err(|_| "an inode is missing")?.size;
     let mut data = vec![0; size];
     let read = volume.read(id, 0, &mut data);
     check(read == Ok(size), "a file does not read on the disk")?;
@@ -443,7 +449,7 @@ fn read_write() -> TestResult {
         "the truncated file differs on the disk",
     )?;
     check(
-        volume.lookup(cairn::ROOT, b"many") == Err(cairn::Error::Missing),
+        named(&mut volume, b"many") == Err(cairn::Error::Missing),
         "a removed directory is still on the disk",
     )
 }
@@ -490,9 +496,9 @@ fn unlinked_while_open() -> TestResult {
     fs.unmounted();
     drop(fs);
     let left = core::mem::take(&mut *disk.durable.lock());
-    let volume = open(left)?;
+    let mut volume = open(left)?;
     check(
-        volume.lookup(cairn::ROOT, b"doomed") == Err(cairn::Error::Missing),
+        named(&mut volume, b"doomed") == Err(cairn::Error::Missing),
         "the unlinked file is on the disk",
     )
 }
@@ -768,8 +774,8 @@ fn unwritten_ends() -> TestResult {
             contents(&mut volume, &[name])? == data,
             "a file with a punched end differs on the disk",
         )?;
-        let id = volume.lookup(cairn::ROOT, name);
-        let inode = id.and_then(|id| volume.inode(id));
+        let id = named(&mut volume, name);
+        let inode = id.and_then(|id| volume.look(|volume| volume.inode(id)));
         let mtime = inode.map_err(|_| "an inode is missing")?.mtime;
         check(
             !sets_time || mtime == set.tv_sec * 1_000_000_000,
@@ -1552,9 +1558,9 @@ fn damage_stops_writers() -> TestResult {
             && root.create(b"new", new_node(NodeKind::Regular)).err() == Some(Errno::EROFS),
         "a volume that takes no changes took one",
     )?;
-    let volume = open(disk.durable.lock().clone())?;
+    let mut volume = open(disk.durable.lock().clone())?;
     check(
-        volume.lookup(cairn::ROOT, b"hurt") == Ok(hurt),
+        named(&mut volume, b"hurt") == Ok(hurt),
         "a change that failed is on the disk",
     )
 }
@@ -1602,7 +1608,7 @@ fn cairn_short_of_memory() -> TestResult {
     let mut volume = open(disk.durable.lock().clone())?;
     check(
         contents(&mut volume, &[b"waiting"])? == data
-            && volume.lookup(cairn::ROOT, b"gone") == Err(cairn::Error::Missing),
+            && named(&mut volume, b"gone") == Err(cairn::Error::Missing),
         "the disk differs from what was synced",
     )
 }
