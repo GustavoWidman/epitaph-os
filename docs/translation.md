@@ -558,6 +558,17 @@ x87 boundary cases. For integer divide errors the recording checks
 SIGFPE, the fault address relative to the instruction and the register
 image before either result register changes.
 
+The [Arm SIMD decoder test](../crates/translate/src/tests/baseline.rs)
+reads the floating-point and Advanced SIMD encodings of Armv8.0 from
+[a table](../tests/translate/arm-host/src/baseline.rs) independent of
+the decoder, and requires every word to translate except those of the
+mnemonics it lists. `cargo test --example vectors advsimd` in
+`userspace/translator` runs each register-only word as a block and a
+unit, with the host's instructions and without. An Arm host compares
+them with its CPU, and both hosts with the
+[digests](../tests/translate/simd.txt) that an Arm CPU recorded into the
+file named by `EPITAPH_RECORD_SIMD`.
+
 ## Applications
 
 Run `EPITAPH_TRANSLATE_APPS=1 cargo xtask test apps --kernel epitaph
