@@ -259,12 +259,30 @@ fn descriptor_ceiling() {
     must(fs::write(path, old), "restore nr_open");
 }
 
+/// How many threads there may be in all holds root back, too.
+fn threads_of_everyone() {
+    const MOST: &str = "/proc/sys/kernel/threads-max";
+    let set = |most: &str| fs::write(MOST, most).map_err(|err| err.raw_os_error().unwrap_or(0));
+    let before = must(fs::read_to_string(MOST), "reading threads-max");
+    expect(set("0"), Err(EINVAL), "no threads");
+    expect(set("1073741824"), Err(EINVAL), "more threads than numbers");
+    must(set("1"), "setting threads-max");
+    let made = call(Sys::clone, [SIGCHLD, 0, 0, 0, 0]);
+    if made == Ok(0) {
+        must(call(Sys::exit_group, [0]), "exit_group");
+    }
+    must(set(&before), "setting it back");
+    expect(made, Err(EAGAIN), "one thread too many");
+    sys::wait(sys::spawn(|| 0));
+}
+
 fn main() {
     report_if_asked();
     descriptor_ceiling();
     changes();
     descriptors();
     processes();
+    threads_of_everyone();
     file_size();
     core_dumps();
     let _ = fs::remove_file("/tmp/rlimits-program");

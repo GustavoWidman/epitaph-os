@@ -78,6 +78,7 @@ pub(crate) fn orphan(
     body: impl FnOnce() -> sched::Next + Send + 'static,
 ) -> Result<(Arc<Process>, Arc<Task>), MapError> {
     let pid = number.get();
+    limits::count_most_threads();
     let birth = Birth {
         autoreap: false,
         parent: Weak::new(),

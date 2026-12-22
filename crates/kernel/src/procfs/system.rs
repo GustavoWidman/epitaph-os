@@ -40,7 +40,7 @@ use crate::{
     },
     namespace::{Clock, Net},
     netdev, percpu,
-    process::{self, coredump, pid::PID_MAX, trace::access},
+    process::{self, coredump, pid::PID_MAX, trace::access, MOST_THREADS, MOST_THREADS_RANGE},
     random::{self, NEEDED},
     sched,
     sync::IrqSpinLock,
@@ -875,7 +875,13 @@ static SYS_KERNEL: Table = Table {
             ),
         ),
         ("tainted", Entry::File(|| line(0))),
-        ("threads-max", Entry::File(|| line(65536))),
+        (
+            "threads-max",
+            Entry::Control(
+                || limit(&MOST_THREADS),
+                |text| set_within(&MOST_THREADS, MOST_THREADS_RANGE, text),
+            ),
+        ),
         (
             "unprivileged_bpf_disabled",
             Entry::Control(
