@@ -75,6 +75,14 @@ overflow from the product or a zero idiom's flags from constants.
 The reverse backend can fuse a comparison with its immediate branch
 consumer. Other Arm flag values live in State.
 
+Addresses go to the host as the program has them. Linux lets an Arm
+program keep a tag in the top byte of a pointer, which an x86 host
+refuses, so programs that do so, such as those built with HWASan, end
+with SIGSEGV there. A mask on each access would slow down all others.
+The other way round an Arm host ignores the top byte of an x86
+program's pointer, where an x86 CPU raises #GP for one that is not
+canonical.
+
 An x86 guest sees x86-64-v2, AES, PCLMULQDQ, MOVBE and SHA in CPUID.
 Its segment registers take the selectors of Linux's own descriptors and
 the null selector. Any other raises #GP, as do the instructions that
