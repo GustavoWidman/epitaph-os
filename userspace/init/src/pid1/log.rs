@@ -36,7 +36,11 @@ pub struct Log {
     status: u8,
     console_name: Option<String>,
     /// Forwarding before the writer reports its policy, or without a writer.
-    console_level: Option<u8>,
+    forward_console: bool,
+    /// The least important priority that the console gets of others.
+    console_level: u8,
+    /// Whether lines say when they were sent, as those of the kernel do.
+    console_time: bool,
     /// The native socket stays ready while a packet has more records.
     pub native_token: u64,
     /// The number of the kernel's next message.
@@ -139,7 +143,10 @@ impl Log {
                 true => 6,
                 false => 3,
             },
-            console_level: config.forward_console.then_some(config.max_level_console),
+            forward_console: config.forward_console,
+            console_level: config.max_level_console,
+            console_time: std::fs::read("/sys/module/printk/parameters/time")
+                .map_or(true, |on| on.starts_with(b"Y")),
             native_token: 0,
             kernel_next: 0,
             boot_time: 0,
@@ -179,11 +186,17 @@ impl Log {
                 return;
             };
             let entry = &record.entry;
-            let level = policy.map_or(self.console_level, |p| p.console.then_some(p.console_level));
-            let forward = level.is_some_and(|max| entry.priority <= max);
+            let (all, level) = policy.map_or((self.forward_console, self.console_level), |p| {
+                (p.console, p.console_level)
+            });
+            let forward = (all || record.console) && entry.priority <= level;
             if entry.show_on_console(self.status, forward, || {
                 manager.uses_console(self.console_name.as_deref())
             }) {
+                if entry.origin != Origin::Manager {
+                    console.show(&entry.console_line(self.console_time));
+                    return;
+                }
                 let mut line = String::new();
                 Output::ShortMonotonic.print(entry, &self.identity, sequence - 1, false, &mut line);
                 console.show(&line.replace('\n', "\r\n"));
@@ -386,6 +399,8 @@ pub struct Stream {
     priority: u8,
     facility: Option<u16>,
     prefixed: bool,
+    /// The console is to have the lines as well.
+    console: bool,
     /// The least important priority kept.
     most: u8,
     /// The lines read so far of a header that is still to come.
@@ -414,6 +429,8 @@ impl Stream {
             priority: exec.syslog_level,
             facility: Some(exec.syslog_facility),
             prefixed: exec.syslog_prefix,
+            // The two streams of a process share a socket.
+            console: [&exec.stdout, &exec.stderr].contains(&&unit::config::exec::Stream::Console),
             most: exec.log_level_max,
             header: None,
             _place: None,
@@ -435,6 +452,7 @@ impl Stream {
             priority: 6,
             facility: None,
             prefixed: false,
+            console: false,
             most: 7,
             header: Some(Vec::new()),
             _place: Some(place),
@@ -496,6 +514,7 @@ impl Stream {
                 self.priority = header.priority;
                 self.facility = header.facility;
                 self.prefixed = header.prefixed;
+                self.console = header.console;
                 self.header = None;
             }
             return true;
@@ -506,21 +525,19 @@ impl Stream {
         };
         let priority = own.map_or(self.priority, |n| (n & 7) as u8);
         if !text.is_empty() && priority <= self.most {
-            log.add(
-                manager,
-                Entry {
-                    clock: Default::default(),
-                    priority,
-                    unit: self.unit.clone(),
-                    identifier: self.identifier.clone(),
-                    origin: self.sender.map_or(Origin::Unknown, Origin::Process),
-                    facility: own.filter(|n| *n > 7).map(|n| n >> 3).or(self.facility),
-                    transport: Transport::Stdout,
-                    message: text.to_vec(),
-                    ..Default::default()
-                }
-                .into(),
-            );
+            let mut record = Record::from(Entry {
+                clock: Default::default(),
+                priority,
+                unit: self.unit.clone(),
+                identifier: self.identifier.clone(),
+                origin: self.sender.map_or(Origin::Unknown, Origin::Process),
+                facility: own.filter(|n| *n > 7).map(|n| n >> 3).or(self.facility),
+                transport: Transport::Stdout,
+                message: text.to_vec(),
+                ..Default::default()
+            });
+            record.console = self.console;
+            log.add(manager, record);
         }
         true
     }
