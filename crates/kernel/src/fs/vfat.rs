@@ -2,6 +2,7 @@
 //! mutex. File data goes through the block device's write-through page cache.
 //! An inode number follows its short directory slot across a rename.
 
+use super::mounts::{self, Found, Mount, Mounts, OnDisk};
 use crate::{
     block::{BlockDevice, BlockFile, Op, SECTOR_SIZE},
     process, sched,
@@ -15,7 +16,10 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::{
+    ops::Deref,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+};
 use fat::{CodePage, Entry, Error, File, Filesystem, ShortName};
 use vfs::{
     Cred, Dev, DirEntry, FileSystem, FileType, FileUsage, FsStats, Inode, Metadata, NewNode,
@@ -117,31 +121,28 @@ impl Settings {
     }
 }
 
-struct Source(BlockFile);
+struct Source(Arc<BlockDevice>);
 impl fat::BlockDevice for Source {
     fn bytes(&self) -> u64 {
-        self.0.device.bytes()
+        self.0.bytes()
     }
     fn logical(&self) -> u32 {
-        self.0.device.disk.logical()
+        self.0.disk.logical()
     }
     fn read(&self, at: u64, data: &mut [u8]) -> fat::Result<()> {
-        let d = &self.0.device;
+        let d = &self.0;
         d.cache.read(d, at, data).map_err(|_| Error::Io)
     }
     fn write(&self, at: u64, data: &[u8]) -> fat::Result<()> {
-        let d = &self.0.device;
+        let d = &self.0;
         d.cache.write(d, at, data).map_err(|_| Error::Io)
     }
     fn flush(&self) -> fat::Result<()> {
-        self.0.device.flush().map_err(|_| Error::Io)
+        self.0.flush().map_err(|_| Error::Io)
     }
     fn discard(&self, at: u64, len: u64) -> fat::Result<()> {
         let run = (at / SECTOR_SIZE, len / SECTOR_SIZE);
-        self.0
-            .device
-            .erase(Op::Discard, [run])
-            .map_err(|_| Error::Io)
+        self.0.erase(Op::Discard, [run]).map_err(|_| Error::Io)
     }
 }
 
@@ -253,6 +254,18 @@ struct Volume {
     root: Arc<Node>,
     source: String,
     device: Arc<BlockDevice>,
+    mounts: Mounts<Volume>,
+    /// Held while `sync` has the volume, which leaves one alone that is shut
+    /// down. A disk may take long to answer: no other volume waits.
+    is_open: Mutex<bool>,
+}
+/// One mount of a volume.
+struct Mounted(Mount<Volume>);
+impl Deref for Mounted {
+    type Target = Volume;
+    fn deref(&self) -> &Volume {
+        &self.0
+    }
 }
 struct Node {
     shared: Arc<Shared>,
@@ -264,22 +277,25 @@ struct Node {
     tag: Tag,
 }
 
+/// Mounts the volume on `device`. The same device mounted again is the same
+/// volume with the options it has, or a new one after the last unmount of
+/// that, which it waits for.
 pub fn mount(
     device: Arc<BlockDevice>,
     source: String,
     ro: bool,
     options: Options,
 ) -> Result<Arc<dyn FileSystem>> {
+    let _one = match mounts::find(&MOUNTED, &MOUNTING, &device, ro)? {
+        Found::Nothing(one) => one,
+        Found::Mounted(volume) => return Ok(Arc::new(Mounted(volume))),
+    };
     if !ro && device.read_only() {
         return Err(Errno::EACCES);
     }
     let opts = options.settings;
-    let mut fs = Filesystem::mount(
-        Source(BlockFile::open(device.clone(), true)?),
-        !ro,
-        opts.short,
-    )
-    .map_err(errno)?;
+    let claim = BlockFile::open(device.clone(), true)?;
+    let mut fs = Filesystem::mount(Source(device.clone()), !ro, opts.short).map_err(errno)?;
     fs.set_code_page(opts.page);
     let root = fs.root();
     let mut meta = Metadata::kept_by_kernel(1, FileType::Directory, opts.mode(true, false));
@@ -311,41 +327,54 @@ pub fn mount(
         root,
         source,
         device,
+        mounts: Mounts::new(claim),
+        is_open: Mutex::new(true),
     });
-    let mut mounted = MOUNTED.lock();
-    // A mount that failed after this left its volume here.
-    mounted.retain(|listed| listed.volume.strong_count() > 0);
-    mounted.push(Arc::new(Listed {
-        volume: Arc::downgrade(&volume),
-        is_mounted: Mutex::new(true),
-    }));
-    drop(mounted);
-    Ok(volume)
+    MOUNTED.lock().push(Arc::downgrade(&volume));
+    Ok(Arc::new(Mounted(Mount::first(volume))))
 }
 
-/// A volume in [`MOUNTED`].
-struct Listed {
-    volume: Weak<Volume>,
-    /// Held while `sync` has the volume, so that its unmount leaves it in use
-    /// by nobody. A disk may take long to answer: no other volume waits.
-    is_mounted: Mutex<bool>,
-}
-
-static MOUNTED: SpinLock<Vec<Arc<Listed>>> = SpinLock::new(Vec::new());
+static MOUNTED: SpinLock<Vec<Weak<Volume>>> = SpinLock::new(Vec::new());
+/// One mount at a time, so a device mounted twice at once is one volume.
+static MOUNTING: Mutex<()> = Mutex::new(());
 
 /// Makes what every mounted volume holds durable, as `sync` asks.
 pub(super) fn sync_all() {
-    let mounted = MOUNTED.lock().clone();
-    for listed in mounted {
-        let is_mounted = listed.is_mounted.lock();
-        let volume = listed.volume.upgrade().filter(|_| *is_mounted);
-        if let Some(volume) = volume.filter(|volume| !volume.read_only()) {
-            let _ = volume.sync();
+    let volumes: Vec<_> = {
+        let mounted = MOUNTED.lock();
+        mounted.iter().filter_map(Weak::upgrade).collect()
+    };
+    for volume in volumes {
+        let is_open = volume.is_open.lock();
+        if *is_open && !volume.is_read_only() {
+            let _ = volume.root.fsync(false);
         }
     }
 }
 
-impl FileSystem for Volume {
+impl OnDisk for Volume {
+    fn mounts(&self) -> &Mounts<Self> {
+        &self.mounts
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.root.shared.read_only()
+    }
+
+    fn shut_down(&self) {
+        *self.is_open.lock() = false;
+        let mut state = self.root.shared.state.lock();
+        // A volume that a removed file could not be freed on stays marked as in
+        // use, for fsck.
+        let _ = match state.reap(true) {
+            Ok(()) => state.fs.unmount(),
+            Err(_) => state.fs.sync(),
+        };
+        self.root.shared.publish(&state.fs);
+    }
+}
+
+impl FileSystem for Mounted {
     fn root(&self) -> Arc<dyn Inode> {
         self.root.clone()
     }
@@ -424,23 +453,7 @@ impl FileSystem for Volume {
         Options::parse(bytes).map(drop)
     }
     fn unmounted(&self) {
-        let listed = {
-            let mut mounted = MOUNTED.lock();
-            let is_self = |one: &Arc<Listed>| core::ptr::eq(one.volume.as_ptr(), self);
-            let at = mounted.iter().position(is_self);
-            at.map(|at| mounted.swap_remove(at))
-        };
-        if let Some(listed) = listed {
-            *listed.is_mounted.lock() = false;
-        }
-        let mut state = self.root.shared.state.lock();
-        // A volume that a removed file could not be freed on stays marked as in
-        // use, for fsck.
-        let _ = match state.reap(true) {
-            Ok(()) => state.fs.unmount(),
-            Err(_) => state.fs.sync(),
-        };
-        self.root.shared.publish(&state.fs);
+        self.0.end();
     }
 }
 
