@@ -2,6 +2,7 @@
 //! the encoding names it. Elsewhere a read gives zero and a write vanishes.
 
 mod bits;
+mod clamped;
 mod convert;
 mod doubling;
 mod elements;
