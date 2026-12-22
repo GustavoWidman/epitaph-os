@@ -4,6 +4,8 @@
 //! ended, and every process is reaped once.
 
 use std::ffi::c_int;
+use std::hint;
+use std::sync::atomic::Ordering;
 
 use cases::groups::{spawn_in, Group};
 use cases::identity::{expect, must};
@@ -25,6 +27,7 @@ fn main() {
     running_orphan();
     ended_orphan();
     unheard_orphan();
+    orphans_that_end_together();
     further_up();
     handed_on();
 }
@@ -154,15 +157,52 @@ fn unheard_orphan() {
                     7
                 },
                 |pid| {
-                    orphan.store(pid as u64, std::sync::atomic::Ordering::Relaxed);
+                    orphan.store(pid as u64, Ordering::Relaxed);
                 },
             );
             expect(reap(0), Err(ECHILD), "a wait for children that end alone");
-            let pid = orphan.load(std::sync::atomic::Ordering::Relaxed);
+            let pid = orphan.load(Ordering::Relaxed);
             // Linux lets the wait go on before it gives up the id.
             until("the orphan to be gone", || {
                 call(Sys::kill, [pid, 0]) == Err(ESRCH)
             });
+        }
+    });
+}
+
+/// Neither has it when orphans end while they are handed over, which takes
+/// longer with others that ended before.
+fn orphans_that_end_together() {
+    const RUNNING: u64 = 3;
+    const ENDED: usize = 16;
+    subreaper("one that ignores SIGCHLD of many", || {
+        let [ready, go] = shared::<2>();
+        sys::set_handler(SIGCHLD, SIG_IGN, 0);
+        for round in 0..40 {
+            ready.store(0, Ordering::Relaxed);
+            go.store(0, Ordering::Relaxed);
+            sys::spawn(|| {
+                sys::set_handler(SIGCHLD, SIG_DFL, 0);
+                for _ in 0..RUNNING {
+                    sys::spawn(|| {
+                        ready.fetch_add(1, Ordering::Relaxed);
+                        while go.load(Ordering::Relaxed) == 0 {
+                            hint::spin_loop();
+                        }
+                        // The end comes at another point of each round.
+                        for turn in 0..round % 8 * 2000 {
+                            hint::black_box(turn);
+                        }
+                        0
+                    });
+                }
+                let ended: Vec<Pid> = (0..ENDED).map(|_| sys::spawn(|| 0)).collect();
+                ended.into_iter().for_each(until_ended);
+                until("all to run", || ready.load(Ordering::Relaxed) == RUNNING);
+                go.store(1, Ordering::Relaxed);
+                0
+            });
+            until("no child to be left", || reap(WNOHANG) == Err(ECHILD));
         }
     });
 }
@@ -211,6 +251,10 @@ fn handed_on() {
             while reap(WNOHANG).is_ok_and(|(pid, _)| pid > 0) {}
         }
         while reap(0).is_ok() {}
-        expect(group.number("pids.current", ""), 0, "what is left");
+        // Linux lets the wait go on before a child that ended alone gives up
+        // its place in the group.
+        until("the group to be empty", || {
+            group.number("pids.current", "") == 0
+        });
     });
 }
