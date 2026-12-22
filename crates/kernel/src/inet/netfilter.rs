@@ -26,8 +26,8 @@ use filter::{
         Event, Space,
     },
     context::{
-        self, Context, Device, Hook, Meta, Origin, Query, Reject, Route as Answer, Socket as Found,
-        State,
+        self, Context, Device, Hook, Id, Meta, Origin, Query, Reject, Route as Answer,
+        Socket as Found, State,
     },
     hooks::Outcome,
     lock,
@@ -372,6 +372,26 @@ impl<'a> Machine<'a> {
 }
 
 impl context::Host for Machine<'_> {
+    fn named(&self, id: Id) -> Option<u32> {
+        let names = &self.net.origin.owner;
+        match id {
+            Id::User(uid) => names.global_uid(uid),
+            Id::Group(gid) => names.global_gid(gid),
+        }
+    }
+
+    fn shown(&self, id: Id) -> u32 {
+        let names = &self.net.origin.owner;
+        match id {
+            Id::User(uid) => names.shown_uid(uid),
+            Id::Group(gid) => names.shown_gid(gid),
+        }
+    }
+
+    fn is_home(&self) -> bool {
+        crate::process::user_ns() == self.net.origin.owner
+    }
+
     fn ipsets(&self) -> Option<&filter::ipset::Sets> {
         Some(&self.net.netfilter.ipsets)
     }

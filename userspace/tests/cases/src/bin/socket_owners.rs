@@ -6,8 +6,8 @@
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 
-use cases::identity::expect;
-use cases::namespaces::must;
+use cases::identity::{become_user, expect, isolated};
+use cases::namespaces::{map_to_root, must, unshare, CLONE_NEWNET, CLONE_NEWUSER};
 use cases::net::{set_int, SOL_SOCKET};
 use cases::networks::{eventually, Machine};
 use cases::nftables::*;
@@ -18,6 +18,7 @@ const TCP: u8 = 6;
 const UDP: u8 = 17;
 const FIN: u8 = 1;
 const SO_RCVBUF: i32 = 8;
+const PR_SET_DUMPABLE: u64 = 4;
 /// Who listens, who accepts, and who sends datagrams. The groups are ten more.
 const LISTENER: u32 = 1001;
 const ACCEPTER: u32 = 1002;
@@ -196,6 +197,33 @@ fn datagrams(net: &Network) {
     expect(packets(&net.server, "udp"), 1, "all datagrams");
 }
 
+/// In a network of a user namespace, owners have the numbers of that.
+fn named_by_namespace() {
+    const USER: u32 = 1000;
+    become_user(USER, USER, &[]);
+    must(call(Sys::prctl, [PR_SET_DUMPABLE, 1]), "dumpable");
+    must(unshare(CLONE_NEWUSER | CLONE_NEWNET), "unshare");
+    map_to_root(USER, USER);
+    let machine = Machine::new();
+    let mut batch = Batch::new()
+        .table()
+        .base("out", ("filter", OUTPUT, 0), ACCEPT);
+    for (name, owner) in [
+        ("root", by_user(0)),
+        ("group", by_group(0)),
+        ("outside", by_user(USER)),
+    ] {
+        batch = batch
+            .counter(name)
+            .rule("out", &[from_port(UDP, PORT), owner, count(name)]);
+    }
+    batch.load(&machine);
+    let sender = machine.on(|| must(UdpSocket::bind(("127.0.0.1", PORT)), "a socket"));
+    must(sender.send_to(b"hello", ("127.0.0.1", 9)), "a datagram");
+    let counted = ["root", "group", "outside"].map(|name| packets(&machine, name));
+    expect(counted, [1, 1, 0], "datagrams of the namespace's root");
+}
+
 fn main() {
     let (client, server) = (Machine::new(), Machine::new());
     client.join("up", &server, "up");
@@ -211,4 +239,5 @@ fn main() {
     life(&net);
     full(&net);
     datagrams(&net);
+    isolated(named_by_namespace);
 }

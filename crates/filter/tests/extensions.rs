@@ -6,7 +6,7 @@ mod common;
 use std::net::IpAddr;
 
 use abi::Errno;
-use common::{datagram, extension, hook, udp, verdict, Batch, World, ACCEPT, DROP, JUMP};
+use common::{datagram, equals, extension, hook, udp, verdict, Batch, World, ACCEPT, DROP, JUMP};
 use filter::{
     context::{
         family::{INET, IPV4, IPV6},
@@ -246,4 +246,84 @@ fn supplementary_groups_count_for_the_group_of_an_owner() {
     // Without a socket, nothing tells of its groups, inverted or not.
     assert!(!matches(owner(20, 20, supplementary, 0), false));
     assert!(!matches(owner(20, 20, supplementary, GID), false));
+}
+
+/// `xt_owner` and `meta skuid` go by the user namespace of the network, and
+/// the kernel's log by the first one.
+#[test]
+fn owners_have_the_numbers_of_their_network() {
+    const FIRST: u32 = 100_000;
+    const USER: u32 = 10;
+    const GROUP: u32 = 11;
+    let owner = |flag: u8, least: u32, most: u32| {
+        let mut info = [0; 20];
+        for at in [0, 8] {
+            info[at..at + 4].copy_from_slice(&least.to_ne_bytes());
+            info[at + 4..at + 8].copy_from_slice(&most.to_ne_bytes());
+        }
+        info[16] = flag;
+        vec![extension("match", "owner", 1, &info)]
+    };
+    let is = |key: u32, id: u32| vec![common::meta(key), equals(&id.to_ne_bytes())];
+    let run = |rule: &[Vec<u8>], owner: (u32, u32)| {
+        let mut world = World::new();
+        world.machine.first_id.set(Some(FIRST));
+        world.owner = Some((owner.0, owner.1, vec![]));
+        let rule = [rule, &[verdict(DROP, None)]].concat();
+        world.load(
+            &Batch::new(IPV4)
+                .table()
+                .base("base", "filter", (hook::OUTPUT, 0), ACCEPT)
+                .rule("base", &rule)
+                .end(),
+        );
+        let local = |port| (IpAddr::from([127, 0, 0, 1]), port);
+        let mut packet = datagram(udp(local(1000), local(53), b"a"));
+        let mut meta = Meta::default();
+        world.hook(Hook::Output, &mut packet, &mut meta, None, None) == Outcome::Drop
+    };
+    let root = (FIRST, FIRST + 5);
+    let stranger = (3, 5);
+    for (rule, of_root, of_stranger) in [
+        (owner(1, 0, 0), true, false),
+        (owner(1, 3, 3), false, false),
+        (owner(1, 0, 999), true, false),
+        (owner(2, 5, 5), true, false),
+        (is(USER, 0), true, false),
+        (is(GROUP, 5), true, false),
+        (is(USER, FIRST), false, false),
+        (is(USER, 65534), false, true),
+    ] {
+        assert_eq!(
+            (run(&rule, root), run(&rule, stranger)),
+            (of_root, of_stranger)
+        );
+    }
+
+    let refused = |rule: &[Vec<u8>], is_abroad: bool| {
+        let mut world = World::new();
+        world.machine.first_id.set(Some(FIRST));
+        world.machine.is_abroad.set(is_abroad);
+        let batch = Batch::new(IPV4)
+            .table()
+            .base("base", "filter", (hook::OUTPUT, 0), ACCEPT)
+            .rule("base", rule)
+            .end();
+        world.run(&batch).iter().find_map(|ack| ack.error)
+    };
+    let no = Some(Errno::EINVAL);
+    assert_eq!(refused(&owner(1, 0, 999), false), None);
+    assert_eq!(
+        refused(&owner(1, 0, 1000), false),
+        no,
+        "a user without a name"
+    );
+    assert_eq!(
+        refused(&owner(2, 0, 1000), false),
+        no,
+        "a group without one"
+    );
+    assert_eq!(refused(&owner(1, 0, 0), true), no, "by who has other names");
+    assert_eq!(refused(&owner(4, 0, 0), true), None, "of any socket");
+    assert_eq!(refused(&is(USER, 0), true), None);
 }

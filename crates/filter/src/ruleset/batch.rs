@@ -496,6 +496,10 @@ impl<'a> Batch<'a> {
         Ok(self.table(table).set(place).ok_or(Errno::ENOENT)?)
     }
 
+    pub(crate) fn host(&self) -> &dyn Host {
+        self.host
+    }
+
     pub(crate) fn ipsets(&self) -> Option<&crate::ipset::Sets> {
         self.host.ipsets()
     }
