@@ -1428,7 +1428,10 @@ impl Init {
                 }
             }
             match Reading::parse(arguments, &self.host.boot_id, sys::clock().realtime) {
-                Err(problem) => client.answer(&Reply::refused(refusal(&problem))),
+                Err(problem) => {
+                    let failed = self.log.writer.as_ref().is_some_and(|w| w.failed);
+                    client.answer(&Reply::refused(refusal(&problem, failed)));
+                }
                 Ok(None) if self.log.writer.as_ref().is_some_and(|w| w.enabled) => {
                     client.answer(&Reply::refused("Invalid parameter"))
                 }

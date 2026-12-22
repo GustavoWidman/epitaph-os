@@ -681,11 +681,16 @@ fn a_stream_is_cut_into_lines() {
 fn a_refusal_of_the_log_in_memory_names_the_files() {
     let arguments = ["--grep=x".to_string()];
     let problem = Reading::parse(&arguments, "0123456789abcdef0123456789abcdef", 0).unwrap_err();
-    let text = refusal(&problem);
-    let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines[0], "unrecognized option '--grep'");
-    assert_eq!(lines.len(), 2);
-    assert!(lines[1].ends_with("epitaph.journal-writer"), "{text}");
+    for failed in [false, true] {
+        let text = refusal(&problem, failed);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "unrecognized option '--grep'");
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].contains("epitaph.journal-writer"), "{text}");
+        assert_eq!(lines[1].contains("has failed"), failed, "{text}");
+        let way = "journalctl --directory=/var/log/journal";
+        assert_eq!(lines[1].contains(way), failed, "{text}");
+    }
 }
 
 #[test]

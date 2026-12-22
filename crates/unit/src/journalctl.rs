@@ -185,9 +185,14 @@ impl Reading {
 }
 
 /// What `journalctl` prints when the reader of the log in memory refuses
-/// what it is asked. The last line says where the rest is to be had.
-pub fn refusal(problem: &str) -> String {
-    format!("{problem}\njournalctl: this reads the log in memory; for journal files see epitaph.journal-writer")
+/// what it is asked. The last line says where the rest is to be had, and
+/// whether the journal writer has failed.
+pub fn refusal(problem: &str, writer_failed: bool) -> String {
+    let why = match writer_failed {
+        true => "the journal writer of epitaph.journal-writer has failed (journalctl --writer-state), so this reads the log in memory; for earlier boots: journalctl --directory=/var/log/journal",
+        false => "this reads the log in memory; for journal files see epitaph.journal-writer",
+    };
+    format!("{problem}\njournalctl: {why}")
 }
 
 /// The manager has one sequence per boot. A checkpoint from an older

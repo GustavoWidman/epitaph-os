@@ -45,6 +45,8 @@ fn ask(name: &str, arguments: &[String]) -> i32 {
             "--flush" | "--sync" | "--rotate" | "--relinquish-var" | "--writer-state"));
         let installed = std::path::Path::new("/etc/epitaph").is_dir();
         let enabled = std::path::Path::new("/run/systemd/journal/io.systemd.journal").exists();
+        // The files of a writer that failed lack what the manager still has.
+        let failed = std::path::Path::new(wire::WRITER_FAILED).exists();
         let external = arguments.iter().any(|arg| {
             arg.starts_with("--directory=")
                 || arg == "--directory"
@@ -56,7 +58,7 @@ fn ask(name: &str, arguments: &[String]) -> i32 {
                     .strip_prefix("--namespace=")
                     .is_some_and(|ns| !matches!(ns, "" | "*") && !ns.starts_with('+'))
         });
-        if !control && (external || (installed && enabled)) {
+        if !control && (external || (installed && enabled && !failed)) {
             let error = Command::new("/etc/epitaph/journalctl")
                 .args(arguments)
                 .exec();

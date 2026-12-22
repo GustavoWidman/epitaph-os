@@ -7,6 +7,10 @@ use std::os::unix::net::UnixStream;
 /// Where the manager listens.
 pub const SOCKET: &str = "/run/systemd/manager";
 
+/// Is there while the journal writer that ran last has failed, and the
+/// journal files lack what the manager keeps.
+pub const WRITER_FAILED: &str = "/run/systemd/journal/writer-failed";
+
 /// The longest request taken.
 pub const REQUEST_MAX: usize = 64 * 1024;
 
