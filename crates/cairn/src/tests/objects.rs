@@ -801,6 +801,24 @@ fn files_of_many_extents_go_in_steps() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_mount_reads_many_nodes_at_once() -> Result<()> {
+    let mut fs = format_disk(Disk::default())?;
+    for i in 0..600 {
+        fs.file(ROOT, format!("{i}").as_bytes(), &[1; 4000])?;
+    }
+    fs.checkpoint()?;
+    let nodes = fs.tree.leaves_of((Key::default(), Key(u64::MAX, 0, 0)));
+    assert!(nodes > 200, "{nodes}");
+    let mut disk = fs.disk;
+    disk.reads = 0;
+    let fs = Volume::mount(disk)?;
+    assert_eq!(list(&fs, ROOT)?.len(), 600);
+    // The superblocks, the bitmaps with their index, and the log are few.
+    assert!(fs.disk.reads < 30, "{}", fs.disk.reads);
+    Ok(())
+}
+
 /// Has a record in the log that the volume would not write, but whose
 /// checksum is good.
 fn forge(fs: &mut Volume<Disk>, changes: &[Change]) -> Result<()> {

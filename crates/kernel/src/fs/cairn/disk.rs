@@ -225,22 +225,29 @@ impl Writes {
 pub(super) struct Disk(pub(super) Arc<Writes>);
 
 impl Disk {
-    fn fetch(&self, sector: u64, data: &mut [u8]) -> Result<(), Errno> {
-        // One of them may be to these sectors.
+    /// Reads `places`, each from the sector that comes with it, in one batch.
+    fn fetch(&self, places: &mut [(u64, &mut [u8])]) -> Result<(), Errno> {
+        // One of the writes may be to these sectors.
         self.0.wait_for(self.0.sent())?;
-        let count = data.len().div_ceil(PAGE_SIZE) as u64;
+        let pages_of = |data: &[u8]| data.len().div_ceil(PAGE_SIZE);
+        let count = places.iter().map(|(_, data)| pages_of(data)).sum();
         let mut row = Row::default();
         let mut batch = Batch::new(&self.0.device);
-        let mut pages = Vec::with_capacity(count as usize);
-        for (index, bytes) in data.chunks(PAGE_SIZE).enumerate() {
-            let page = self.0.page(&mut row, index as u64, count)?;
-            let at = sector + (index * (PAGE_SIZE / SECTOR)) as u64;
-            batch.page(Op::Read, at, &page, 0, bytes.len())?;
-            pages.push(page);
+        let mut pages = Vec::with_capacity(count);
+        for (sector, data) in places.iter() {
+            for (index, bytes) in data.chunks(PAGE_SIZE).enumerate() {
+                let page = self.0.page(&mut row, pages.len() as u64, count as u64)?;
+                let at = sector + (index * (PAGE_SIZE / SECTOR)) as u64;
+                batch.page(Op::Read, at, &page, 0, bytes.len())?;
+                pages.push(page);
+            }
         }
         // The disk is done with the pages after this, whatever it says.
         batch.submit().wait()?;
-        for (page, bytes) in pages.iter().zip(data.chunks_mut(PAGE_SIZE)) {
+        let data = places
+            .iter_mut()
+            .flat_map(|(_, data)| data.chunks_mut(PAGE_SIZE));
+        for (page, bytes) in pages.iter().zip(data) {
             page.read(0, bytes);
         }
         Ok(())
@@ -256,7 +263,20 @@ impl Device for Disk {
         let pieces = data.chunks_mut(PIECE).enumerate();
         for (index, piece) in pieces {
             let at = sector + (index * (PIECE / SECTOR)) as u64;
-            self.fetch(at, piece).map_err(|_| Error::Io)?;
+            self.fetch(&mut [(at, piece)]).map_err(|_| Error::Io)?;
+        }
+        Ok(())
+    }
+
+    fn read_each(&mut self, places: &mut [(u32, &mut [u8])]) -> cairn::Result<()> {
+        let most = places.iter().map(|(_, data)| data.len()).max();
+        for places in places.chunks_mut(PIECE / most.unwrap_or(PIECE).clamp(1, PIECE)) {
+            let sector = |block: u32| u64::from(block) * (cairn::BLOCK / SECTOR) as u64;
+            let mut places: Vec<_> = places
+                .iter_mut()
+                .map(|(block, data)| (sector(*block), &mut **data))
+                .collect();
+            self.fetch(&mut places).map_err(|_| Error::Io)?;
         }
         Ok(())
     }

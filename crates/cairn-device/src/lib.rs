@@ -23,6 +23,13 @@ pub trait Device {
     fn read(&mut self, block: u32, data: &mut [u8]) -> Result<()> {
         self.read_sectors(u64::from(block) * u64::from(SECTORS), data)
     }
+    /// Reads several places, each from the block that comes with it. A device
+    /// that serves requests in parallel can have all of them at once.
+    fn read_each(&mut self, places: &mut [(u32, &mut [u8])]) -> Result<()> {
+        places
+            .iter_mut()
+            .try_for_each(|(block, data)| self.read(*block, data))
+    }
     fn write(&mut self, block: u32, data: &[u8]) -> Result<()> {
         self.write_sectors(u64::from(block) * u64::from(SECTORS), data)
     }

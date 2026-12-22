@@ -13,6 +13,8 @@ pub(super) const MAX_VALUE: usize = BLOCK;
 const HEADER: usize = 5; // level, length
 const POINTER: usize = 16; // block, checksum, generation
 const FANOUT: usize = (NODE - HEADER) / (KEY + POINTER);
+/// How many nodes a mount reads at once, 1 MiB.
+const READ: usize = 64;
 /// The bytes of items that a leaf takes at least between two splits.
 ///
 /// A leaf splits at the first item that starts in its second half. With the
@@ -359,31 +361,37 @@ impl Tree {
         entries.first().map(|e| e.1).ok_or(Error::Corrupt)
     }
 
+    /// Reads all nodes, [`READ`] of them at once where a level has so many.
     pub fn load(&mut self, disk: &mut impl Device, space: &Space, root: Pointer) -> Result<()> {
         let mut todo = vec![(root, Key::default(), None, None)];
         let mut seen = alloc::collections::BTreeSet::new();
-        let mut buf = vec![0; NODE];
-        while let Some((ptr, low, high, expected)) = todo.pop() {
-            space.validate_node(ptr.0)?;
-            for b in ptr.0..ptr.0 + NODE_BLOCKS {
-                if !seen.insert(b) {
+        let mut bytes = vec![0; READ * NODE];
+        while !todo.is_empty() {
+            let nodes = todo.split_off(todo.len().saturating_sub(READ));
+            for (ptr, ..) in &nodes {
+                space.validate_node(ptr.0)?;
+                // Nodes start at multiples of their size.
+                if !seen.insert(ptr.0) {
                     return Err(Error::Corrupt);
                 }
             }
-            disk.read(ptr.0, &mut buf)?;
-            let node = parse(&buf, ptr, low, high, expected, disk.blocks())?;
-            match node {
-                Node::Leaf(leaf) => {
-                    if self.leaves.insert(low, leaf).is_some() {
-                        return Err(Error::Corrupt);
+            let places = nodes.iter().map(|(ptr, ..)| ptr.0);
+            let mut places: Vec<_> = places.zip(bytes.chunks_mut(NODE)).collect();
+            disk.read_each(&mut places)?;
+            for ((ptr, low, high, expected), (_, node)) in nodes.into_iter().zip(&places) {
+                match parse(node, ptr, low, high, expected, disk.blocks())? {
+                    Node::Leaf(leaf) => {
+                        if self.leaves.insert(low, leaf).is_some() {
+                            return Err(Error::Corrupt);
+                        }
                     }
-                }
-                Node::Branch(level, children) => {
-                    self.obsolete.push(ptr.0);
-                    let mut upper = high;
-                    for (key, child) in children.into_iter().rev() {
-                        todo.push((child, key, upper, Some(level - 1)));
-                        upper = Some(key);
+                    Node::Branch(level, children) => {
+                        self.obsolete.push(ptr.0);
+                        let mut upper = high;
+                        for (key, child) in children.into_iter().rev() {
+                            todo.push((child, key, upper, Some(level - 1)));
+                            upper = Some(key);
+                        }
                     }
                 }
             }
