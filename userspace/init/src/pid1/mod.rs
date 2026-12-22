@@ -86,6 +86,10 @@ const STREAMS: Limits = Limits {
     others: 3584,
     each: 512,
 };
+/// How many notifications are read before the others get their turn.
+const NOTIFICATIONS: usize = 64;
+/// How many ended children are taken in at a time.
+const EXITS: usize = 256;
 /// How many connections a listener takes before the others get their turn.
 const ACCEPTS: usize = 64;
 /// How long a listener rests when there is no descriptor left for a
@@ -201,6 +205,10 @@ struct Init {
     /// What happened and the manager has not heard of yet.
     events: VecDeque<Event>,
     children: HashMap<Pid, UnitId>,
+    /// Whether more children may have ended than were taken in.
+    unreaped: bool,
+    /// How many notifications the socket holds at most.
+    notify_queue: usize,
     utmp: HashMap<Pid, [u8; 4]>,
     cgroups: Cgroups,
     /// Where each group is in the event loop.
@@ -350,6 +358,8 @@ impl Init {
             varlink: varlink::Varlink::default(),
             events: VecDeque::new(),
             children: HashMap::new(),
+            unreaped: false,
+            notify_queue: setup::datagram_queue(),
             utmp: HashMap::new(),
             cgroups: Cgroups::default(),
             groups: HashMap::new(),
@@ -625,7 +635,8 @@ impl Init {
                     .and_then(writer::Supervisor::deadline),
             )
             .min();
-        let timeout = match (self.events.is_empty() && !self.log.pending(), deadline) {
+        let idle = self.events.is_empty() && !self.log.pending() && !self.unreaped;
+        let timeout = match (idle, deadline) {
             (false, _) => 0,
             (true, None) => -1,
             (true, Some(at)) => {
@@ -647,6 +658,9 @@ impl Init {
             || due.is_some_and(|due| due <= sys::clock().monotonic)
         {
             self.events.push_back(Event::Tick);
+        }
+        if self.unreaped {
+            self.reap();
         }
         for (token, events) in ready {
             self.ready(token, events);
@@ -815,7 +829,13 @@ impl Init {
                     self.signalled(signal);
                 }
             }
-            Source::Notify(fd) => while self.read_notification(fd) {},
+            Source::Notify(fd) => {
+                for _ in 0..NOTIFICATIONS {
+                    if !self.read_notification(fd) {
+                        break;
+                    }
+                }
+            }
             Source::Complaints(fd) => self.read_complaints(fd),
             Source::Syslog(fd) | Source::Native(fd) => {
                 let Init {
@@ -1039,18 +1059,33 @@ impl Init {
         self.events.push_back(Event::DaemonReload);
     }
 
-    /// Takes in every child that has ended, after what it said before.
+    /// Takes in the children that have ended, after what they said before.
     fn reap(&mut self) {
-        while let Some((pid, exit)) = sys::reap() {
+        let mut ended = Vec::new();
+        self.unreaped = true;
+        for _ in 0..EXITS {
+            let Some((pid, exit)) = sys::reap() else {
+                self.unreaped = false;
+                break;
+            };
             self.log.attribution.forget(pid);
             if self.writer_reaped(pid, exit) {
                 continue;
             }
-            let Some(unit) = self.children.get(&pid).copied() else {
-                // An orphan: its unit's group tells when it was the last.
-                continue;
-            };
-            self.hear(pid);
+            // Without a unit it is an orphan, and the group of its unit
+            // tells when it was the last.
+            if let Some(unit) = self.children.get(&pid) {
+                ended.push((pid, *unit, exit));
+            }
+        }
+        if ended.is_empty() {
+            return;
+        }
+        for (pid, ..) in &ended {
+            self.hear(*pid);
+        }
+        self.hear_notifications();
+        for (pid, unit, exit) in ended {
             // Draining the last stream data can sample the child again.
             self.log.attribution.forget(pid);
             self.children.remove(&pid);
@@ -1083,13 +1118,35 @@ impl Init {
         }
     }
 
+    /// Takes in the notifications that are there by now. Those that others
+    /// go on sending meanwhile wait for their turn.
+    fn hear_notifications(&mut self) {
+        let notify = |(token, source): (&u64, &Source)| {
+            matches!(source, Source::Notify(_)).then_some(*token)
+        };
+        let Some(token) = self.sources.iter().find_map(notify) else {
+            return;
+        };
+        let Some(source) = self.sources.remove(&token) else {
+            return;
+        };
+        if let Source::Notify(fd) = &source {
+            for _ in 0..self.notify_queue {
+                if !self.read_notification(fd) {
+                    break;
+                }
+            }
+        }
+        self.sources.insert(token, source);
+    }
+
     /// Reads what a process that has ended left behind: that it ran its
-    /// program, its output and its notifications.
+    /// program and its output.
     fn hear(&mut self, pid: Pid) {
         let of_process = |source: &Source| match source {
             Source::Executed { pid: child, .. } => *child == pid,
             Source::Stream(stream) => stream.pid == Some(pid),
-            Source::Notify(_) | Source::Complaints(_) => true,
+            Source::Complaints(_) => true,
             _ => false,
         };
         let mut tokens: Vec<u64> = self
