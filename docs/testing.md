@@ -823,6 +823,15 @@ nix develop -c cargo xtask test nixos::home_manager nixos-systemd::home_manager 
 
 Under systemd, `nixos-systemd::boot_waits` checks how long PID 1 takes to get to the generators and how long the mount of `/run/wrappers` waits after `local-fs-pre.target`. It allows for the speed of the machine by measuring how long the same boot spent running generators and loading units.
 
+### Control group socket programs
+
+`user::socket_programs` loads programs by hand on both kernels. It checks which ones are refused, hash maps and frozen arrays, and what programs do to a socket that is made, bound, connected, sent from and closed: refuse it with an error of their own, rewrite its address or grant a low port. It attaches them through links too, replaces the program of one, and removes the group of another. `services::socket_rules` gives services and a socket unit `SocketBindAllow=`, `SocketBindDeny=` and `RestrictNetworkInterfaces=` and changes them under a running service. `nixos::socket_rules` and `nixos-systemd::socket_rules` do the same with the programs of either service manager.
+
+```sh
+cargo xtask test user::socket_programs services::socket_rules --arch aarch64 --kernel both --jobs 3
+cargo xtask test nixos::socket_rules nixos-systemd::socket_rules --arch aarch64 --release --jobs 2
+```
+
 ### Control group IP programs
 
 `user::ip_programs` loads the instructions of systemd 262.2, exercises the array and longest-prefix map commands, checks refusals and moves a process away from its sockets. It sends TCP, UDP and raw IP over both loopback families. On open sockets it changes parent attachments, deletes and restores a prefix, and resets a counter. Separate programs count attempts and accepted packets, including the retransmission after a TCP refusal. `user::veth` counts an exchange between network namespaces. Under systemd, `server::ip_accounting` gives a transient unit `IPAddressDeny=any`, `IPAddressAllow=localhost` and `IPAccounting=yes`. It checks the error on a connected UDP socket and all four counters for one byte echoed on loopback.

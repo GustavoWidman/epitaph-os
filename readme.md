@@ -314,7 +314,7 @@ add each kind of test.
   the kernel returns `ENOEXEC`. the [kernel interface](docs/translators.md) describes
   what tracing and core dumps can see.
 - **some of a unit file is only read.** under epitaph's own pid 1 services run in their sandbox,
-  but what systemd does with bpf programs, such as `DeviceAllow` and `IPAddressDeny`, is named in
+  but a few settings, such as `IPAccounting` and `BPFProgram`, are named in
   `systemctl status` as not applied, and a service that wants a disk image for its root doesn't
   start. the manager serves its private d-bus socket and the system bus.
 - **it has only met qemu.** the pl011, pl031 and gic addresses on aarch64 are the ones qemu's
