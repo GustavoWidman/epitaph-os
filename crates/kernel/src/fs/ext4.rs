@@ -56,7 +56,7 @@ use alloc::{
     vec::Vec,
 };
 use core::{
-    ops::{Deref, Range},
+    ops::{Deref, Range, RangeBounds},
     sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering},
     time::Duration,
 };
@@ -473,6 +473,8 @@ struct Shared {
     /// Files the flusher writes back at once, without a commit.
     soon: SpinLock<BTreeSet<u32>>,
     flusher: sched::WaitQueue,
+    /// Who needs the blocks of a removed file that a wave writes.
+    waves: sched::WaitQueue,
     stop: AtomicBool,
     /// The mounts of it in the tree.
     mounts: AtomicUsize,
@@ -788,41 +790,77 @@ impl Shared {
     /// The files go in waves, each file's data sent before the wave waits
     /// for any, so their writes reach the disk together. A wave holds its
     /// files' writeback locks, taken in inode order like every other
-    /// holder of more than one. It holds no file of a later wave, which may
-    /// lose its last name meanwhile: a commit then frees it unwritten.
+    /// holder of more than one. It leaves out a file that nobody can read any
+    /// more, which stays listed as dirty for one who opens it by its handle
+    /// before a commit frees it.
     fn write_back_files(&self, files: &[u32]) -> Result<(), Errno> {
         let mut result = Ok(());
-        for wave in files.chunks(WRITEBACK_WAVE) {
-            let wave: Vec<Arc<Node>> = {
-                let dirty = self.dirty.lock();
-                wave.iter()
-                    .filter_map(|ino| dirty.get(ino).cloned())
-                    .collect()
-            };
-            let mut pending = Vec::with_capacity(wave.len());
-            for node in wave.iter().filter(|node| !self.is_lost(node)) {
+        for files in files.chunks(WRITEBACK_WAVE) {
+            let wave = Wave::new(self, files);
+            let mut pending = Vec::with_capacity(wave.files.len());
+            for node in &wave.files {
+                if self.is_left_to_waves(node) {
+                    wave.is_through_with(node);
+                    continue;
+                }
                 match node.start_write_back() {
-                    Ok(Some(started)) => pending.push(started),
-                    Ok(None) => {}
-                    Err(err) => result = Err(err),
+                    Ok(Some(started)) => pending.push((node, started)),
+                    ended => {
+                        result = ended.map(drop).and(result);
+                        wave.is_through_with(node);
+                    }
                 }
             }
-            for started in pending {
+            for (node, started) in pending {
                 if let Err(err) = started.finish() {
                     result = Err(err);
                 }
+                wave.is_through_with(node);
             }
         }
         result
     }
 
     /// Whether nobody can read the file of `node` any more, which has no name
-    /// and which nothing holds but the caller. It stays listed as dirty, for
-    /// one who opens it by its handle before a commit frees it.
-    fn is_lost(&self, node: &Arc<Node>) -> bool {
+    /// and which nothing holds but waves.
+    fn is_left_to_waves(&self, node: &Arc<Node>) -> bool {
+        let _nodes = self.nodes.lock();
+        is_left(node, &self.dirty.lock())
+    }
+
+    /// Waits until no wave writes a removed file any more that nothing else
+    /// holds, so that a commit can free its blocks. Each is waited for once:
+    /// no later wave takes it. `EINTR` for a caller that is killed meanwhile,
+    /// which must not go on to wait for the same disk in a commit. The caller
+    /// holds no writeback lock, as a wave may wait for that.
+    fn wait_for_removed(&self) -> Result<(), Errno> {
+        let is_killed = || {
+            let task = sched::current();
+            task.user().is_some_and(process::signal::is_killed)
+        };
+        let mut next = 0;
+        while let Some(ino) = self.first_removed_in_wave(next..) {
+            next = ino + 1;
+            let ended = || match self.first_removed_in_wave(ino..=ino) {
+                None => Some(Ok(())),
+                Some(_) => is_killed().then_some(Err(Errno::EINTR)),
+            };
+            sched::io_wait(|| self.waves.wait_until(ended))?;
+        }
+        Ok(())
+    }
+
+    /// The first removed file of `range` that a wave is still to be through
+    /// with, and that nothing but waves holds.
+    fn first_removed_in_wave(&self, range: impl RangeBounds<u32>) -> Option<u32> {
+        let orphans = self.orphans.lock();
         let nodes = self.nodes.lock();
-        let listed = nodes.contains_key(&node.ino) && self.dirty.lock().contains_key(&node.ino);
-        listed && node.raw.lock().links == 0 && Arc::strong_count(node) == 3
+        let dirty = self.dirty.lock();
+        orphans.range(range).copied().find(|ino| {
+            nodes
+                .get(ino)
+                .is_some_and(|node| node.waves.are_writing() && is_left(node, &dirty))
+        })
     }
 
     /// Commits when the transaction nears what the journal holds, or has the
@@ -914,8 +952,13 @@ impl Shared {
     /// since the last commit count as free where blocks are kept from the
     /// caller, so that for them there is no need to.
     fn free_doomed(&self, needed: u64) -> Result<(), Errno> {
-        let helps = || self.fs.read().stats().free_blocks < needed && self.any_doomed();
-        if sched::may_wait() && helps() {
+        let lacks = || self.fs.read().stats().free_blocks < needed;
+        if !sched::may_wait() || !lacks() {
+            return Ok(());
+        }
+        self.wait_for_removed()?;
+        let helps = || lacks() && self.any_doomed();
+        if helps() {
             let _one = self.turn_to_commit();
             if helps() {
                 self.commit_in_turn(None)?;
@@ -937,14 +980,20 @@ impl Shared {
     /// What `attempt` makes of the filesystem, tried again as
     /// [`Shared::after_commits`] for as long as it says with `None` that it
     /// needs the blocks a commit frees.
-    /// The caller holds none of the locks a commit takes.
+    /// The caller holds none of the locks a commit takes, nor a writeback
+    /// lock.
     fn with_room<T>(
         &self,
         attempt: impl Fn(&Filesystem<Source>) -> Result<Option<T>, Errno>,
     ) -> Result<T, Errno> {
         let attempt = || attempt(&self.fs.read());
-        let first = attempt()?;
-        first.map_or_else(|| self.after_commits(attempt), Ok)
+        if let Some(done) = attempt()? {
+            return Ok(done);
+        }
+        if sched::may_wait() {
+            self.wait_for_removed()?;
+        }
+        self.after_commits(attempt)
     }
 
     fn unreserve(&self, blocks: u64) {
@@ -1125,10 +1174,95 @@ fn spare_blocks(stats: &ext4::Stats) -> u64 {
     (stats.blocks / 50).clamp(16, 4096)
 }
 
-/// Whether anything but the tables of [`Shared`], whose dirty files are
-/// `dirty`, holds `node`.
+/// Whether anything but the filesystem's own lists, `dirty` and those of its
+/// nodes, and waves that are through with it holds `node`. The nodes are
+/// locked.
 fn is_held(node: &Arc<Node>, dirty: &BTreeMap<u32, Arc<Node>>) -> bool {
-    Arc::strong_count(node) > 1 + usize::from(dirty.contains_key(&node.ino))
+    node.waves.are_writing() || is_open(node, dirty)
+}
+
+/// [`is_held`], of holders other than waves.
+fn is_open(node: &Arc<Node>, dirty: &BTreeMap<u32, Arc<Node>>) -> bool {
+    let listed = usize::from(dirty.contains_key(&node.ino));
+    Arc::strong_count(node) > 1 + listed + node.waves.holding.load(Ordering::Relaxed)
+}
+
+/// Whether `node` has no name and nothing but waves holds it. The nodes are
+/// locked.
+fn is_left(node: &Arc<Node>, dirty: &BTreeMap<u32, Arc<Node>>) -> bool {
+    node.raw.lock().links == 0 && !is_open(node, dirty)
+}
+
+/// The files that [`Shared::write_back_files`] writes at a time.
+struct Wave<'a> {
+    shared: &'a Shared,
+    files: Vec<Arc<Node>>,
+}
+
+/// The waves that have a file, counted while the nodes are locked. Who waits
+/// for the blocks of a removed file looks at `writing`: they can be freed once
+/// that is zero, though a wave keeps its references until all of its files are
+/// written, as the locks it holds borrow them. `holding` tells those references
+/// from the ones of programs that have the file open.
+#[derive(Default)]
+struct Waves {
+    /// Those with a reference to it.
+    holding: AtomicUsize,
+    /// Those of them that are not through with it.
+    writing: AtomicUsize,
+}
+
+impl Waves {
+    fn are_writing(&self) -> bool {
+        self.writing.load(Ordering::Relaxed) != 0
+    }
+}
+
+impl<'a> Wave<'a> {
+    /// A wave of those of `files` that are dirty and that somebody can read.
+    fn new(shared: &'a Shared, files: &[u32]) -> Self {
+        let mut wave = Vec::with_capacity(files.len());
+        let _nodes = shared.nodes.lock();
+        let dirty = shared.dirty.lock();
+        for node in files.iter().filter_map(|ino| dirty.get(ino)) {
+            if !is_left(node, &dirty) {
+                node.waves.holding.fetch_add(1, Ordering::Relaxed);
+                node.waves.writing.fetch_add(1, Ordering::Relaxed);
+                wave.push(node.clone());
+            }
+        }
+        Self {
+            shared,
+            files: wave,
+        }
+    }
+
+    /// Lets who waits for the blocks of `node` have a commit free it: the wave
+    /// has only the reference left, and does not look at the file again.
+    fn is_through_with(&self, node: &Node) {
+        {
+            let _nodes = self.shared.nodes.lock();
+            node.waves.writing.fetch_sub(1, Ordering::Relaxed);
+        }
+        self.shared.waves.wake_all();
+    }
+}
+
+impl Drop for Wave<'_> {
+    fn drop(&mut self) {
+        for node in self.files.drain(..) {
+            // The last reference to a file that was freed since goes once the
+            // nodes are not locked any more.
+            let _freed = {
+                let nodes = self.shared.nodes.lock();
+                node.waves.holding.fetch_sub(1, Ordering::Relaxed);
+                let is_there = nodes
+                    .get(&node.ino)
+                    .is_some_and(|it| Arc::ptr_eq(it, &node));
+                (!is_there).then_some(node)
+            };
+        }
+    }
 }
 
 /// The first of `orphans` from inode `from` on that has no links and that
@@ -1520,6 +1654,7 @@ fn start(
         kick: AtomicBool::new(false),
         soon: SpinLock::new(BTreeSet::new()),
         flusher: sched::WaitQueue::new(),
+        waves: sched::WaitQueue::new(),
         stop: AtomicBool::new(false),
         mounts: AtomicUsize::new(1),
         grpid: AtomicBool::new(false),
@@ -2120,6 +2255,7 @@ struct Node {
     /// another caller started, and a truncate does not free blocks a
     /// writeback is writing.
     writeback: Mutex<()>,
+    waves: Waves,
     /// The transaction that last changed the inode, and the last that
     /// changed what reading its data needs (size and blocks), so `fsync`
     /// and `fdatasync` commit only when the file needs it.
@@ -2236,6 +2372,7 @@ impl Node {
             lost: WriteErrors::default(),
             delayed: SpinLock::new(PageSet::new()),
             writeback: Mutex::new(()),
+            waves: Waves::default(),
             changed: AtomicU64::new(sequence),
             data_changed: AtomicU64::new(sequence),
             usage: FileUsage::default(),
