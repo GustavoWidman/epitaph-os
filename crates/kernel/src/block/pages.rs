@@ -309,6 +309,24 @@ impl Pages {
         });
     }
 
+    /// Empties the slot at `index` unless it holds `page`, whoever else holds
+    /// what is there. A read on its way there goes on, for those who wait for
+    /// it already and nobody else.
+    pub fn keep_only(&self, index: u64, page: Option<&Arc<Page>>) {
+        let mut slots = self.slots.lock();
+        let is_there = match settled(&mut slots, index) {
+            Some(Slot::Ready(found, _)) => page.is_some_and(|page| Arc::ptr_eq(found, page)),
+            Some(Slot::Loading(_)) => false,
+            None => return,
+        };
+        if is_there {
+            return;
+        }
+        if let Some(Slot::Loading(load)) = slots.remove(index) {
+            load.done.keep(load.page);
+        }
+    }
+
     /// Drops every page in `range`, ready or being read, whoever else
     /// holds them: what a truncate or a hole punch cut from a file. A page
     /// being read is dropped once the disk is done with its memory.

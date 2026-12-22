@@ -8,6 +8,7 @@ use alloc::{boxed::Box, format, string::String, sync::Arc, vec, vec::Vec};
 use core::{
     ptr::NonNull,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    time::Duration,
 };
 
 use abi::Errno;
@@ -27,6 +28,7 @@ use crate::{
     fs::ext4 as ext4fs,
     mm::{self, frame, PhysAddr},
     pci::Function,
+    sched,
     sync::IrqSpinLock,
     virtio_pci::{self, Transport},
 };
@@ -40,6 +42,7 @@ pub(super) const TESTS: &[Test] = &[
     ("pages_outlive_reads", pages_outlive_reads),
     ("immediate_read_error", immediate_read_error),
     ("device_short_of_memory", device_short_of_memory),
+    ("reads_beside_writes", reads_beside_writes),
     ("direct_in_single_frames", direct_in_single_frames),
     ("ext4_htree_lookups", ext4_htree_lookups),
     ("ext4_extents_and_holes", ext4_extents_and_holes),
@@ -1112,6 +1115,108 @@ fn device_short_of_memory() -> TestResult {
         pages.all(|(index, page)| intact(index, page)),
         "the disk has something else than was written",
     )
+}
+
+/// The device cache keeps nothing that a write made old: not a page that was
+/// read ahead while the write was on its way, also when another part of that
+/// page was written from it, and not what a failed write should have brought.
+fn reads_beside_writes() -> TestResult {
+    /// Holds the writes back, or fails them, while it is told to.
+    struct Holding {
+        ram: Arc<RamDisk>,
+        holds: AtomicBool,
+        fails: AtomicBool,
+        held: IrqSpinLock<Vec<Request>>,
+    }
+    impl Driver for Holding {
+        fn submit(&self, requests: Vec<Request>) {
+            for request in requests {
+                if request.op == Op::Write && self.fails.load(Ordering::Relaxed) {
+                    request.done.complete(false);
+                } else if request.op == Op::Write && self.holds.load(Ordering::Relaxed) {
+                    self.held.lock().push(request);
+                } else {
+                    self.ram.submit(vec![request]);
+                }
+            }
+        }
+    }
+    impl Holding {
+        /// Waits for `count` writes that it holds.
+        fn wait(&self, count: usize) {
+            while self.held.lock().len() < count {
+                sched::sleep(Duration::from_millis(1));
+            }
+        }
+        /// Lets the oldest of them go on.
+        fn let_go(&self) {
+            let oldest = self.held.lock().remove(0);
+            self.ram.submit(vec![oldest]);
+        }
+    }
+    const HALF: usize = PAGE_SIZE / 2;
+    let before = pattern(5, 8 * PAGE_SIZE);
+    let after = pattern(6, PAGE_SIZE);
+    let driver = Arc::new(Holding {
+        ram: Arc::new(RamDisk {
+            bytes: IrqSpinLock::new(before.clone()),
+            served: IrqSpinLock::new(Vec::new()),
+            limits: spin::Once::new(),
+        }),
+        holds: AtomicBool::new(true),
+        fails: AtomicBool::new(false),
+        held: IrqSpinLock::new(Vec::new()),
+    });
+    let (device, _) = ram_device_with(Vec::new(), 8 * PAGE, |disk| {
+        disk.driver = crate::block::Backend::Hardware(driver.clone());
+        driver.ram.limits.call_once(|| disk.limits);
+    });
+    // Writes `range` of the bytes of `after` to the page at `index`.
+    let write = |index: u64, range: core::ops::Range<usize>| {
+        let (device, data) = (device.clone(), after[range.clone()].to_vec());
+        let writer = Join::new();
+        writer.spawn(move || {
+            let at = index * PAGE + range.start as u64;
+            let written = device.cache.write_many(&device, &[(at, &data)]);
+            check(written == Ok(()), "a write failed")
+        })?;
+        Ok::<_, &'static str>(writer)
+    };
+    let has = |index: u64, bytes: &[u8]| {
+        let mut back = vec![0u8; PAGE_SIZE];
+        device.cache.read(&device, index * PAGE, &mut back) == Ok(()) && back == bytes
+    };
+    let was = |index: usize| &before[index * PAGE_SIZE..][..PAGE_SIZE];
+
+    let writer = write(1, 0..PAGE_SIZE)?;
+    driver.wait(1);
+    check(has(0, was(0)), "the page before a write differs")?;
+    check(device.cache.len() > 1, "nothing was read ahead")?;
+    driver.let_go();
+    writer.wait(1)?;
+    check(has(1, &after), "a page read ahead of a write stayed")?;
+
+    device.cache.forget(0..u64::MAX);
+    let first = write(3, 0..HALF)?;
+    driver.wait(1);
+    check(has(2, was(2)), "the page before two writes differs")?;
+    let second = write(3, HALF..PAGE_SIZE)?;
+    driver.wait(2);
+    driver.let_go();
+    first.wait(1)?;
+    check(
+        has(3, &[&after[..HALF], &was(3)[HALF..]].concat()),
+        "half a page was not written",
+    )?;
+    driver.let_go();
+    second.wait(1)?;
+    check(has(3, &after), "a page read between two writes stayed")?;
+
+    check(has(4, was(4)), "a page that nobody wrote differs")?;
+    driver.fails.store(true, Ordering::Relaxed);
+    let written = device.cache.write_many(&device, &[(4 * PAGE, &after)]);
+    check(written == Err(Errno::EIO), "a write that failed did not")?;
+    check(has(4, was(4)), "the cache has what the disk refused")
 }
 
 /// Files go, and their directory is read from the disk for it, when there
