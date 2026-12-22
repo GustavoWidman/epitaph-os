@@ -51,7 +51,11 @@
           ] ++ modules;
         }).config.system.build.toplevel;
     in
-    { lib = { inherit nixos; }; } //
+    {
+      lib = { inherit nixos; };
+      # Runs a machine on Epitaph beside NixOS. See docs/installed.md.
+      nixosModules.default = ./nixos/installed;
+    } //
     flake-utils.lib.eachDefaultSystem (system:
       let
         overlays = [ rust-overlay.overlays.default ];
@@ -206,7 +210,10 @@
           export EPITAPH_LINUX_MODULES_AARCH64="${linuxModules linuxKernel.aarch64}"
         '';
       in {
-        packages = {
+        packages = import ./nixos/installed/package.nix {
+          inherit pkgs;
+          rust = rustToolchain [ ];
+        } // {
           nixos-x86_64 = tested system "x86_64" (homeTests ++ [ ./nixos/test-esp.nix ./nixos/agenix-tests.nix ./nixos/epitaph.nix ./nixos/compiled-tests.nix ]);
           nixos-aarch64 = tested system "aarch64" (homeTests ++ [ ./nixos/test-esp.nix ./nixos/agenix-tests.nix ./nixos/epitaph.nix ./nixos/compiled-tests.nix ]);
           nixos-x86_64-mixed = tested system "x86_64" (mixedTests false);

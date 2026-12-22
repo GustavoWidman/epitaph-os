@@ -80,6 +80,8 @@ Real hardware comes after image generation and QEMU boot tests are repeatable. K
 
 ## A one-time boot beside NixOS
 
+To run Epitaph for good from the root of NixOS, see [installed.md](installed.md).
+
 Use a disposable UEFI machine first. The two systems can share service
 data. Back up the disk before allowing a new kernel or service version to
 write to it. Have an independent way to reset the machine. The trial
