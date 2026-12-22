@@ -283,7 +283,7 @@ impl Transient {
                         }
                         continue;
                     }
-                    if let Some(line) = kinds::setting(kind, key, value)? {
+                    if let Some(line) = kinds::setting(kind, key, value, &host.zones)? {
                         line
                     } else if matches!(kind, Kind::Timer | Kind::Path) {
                         if key == "ExecStart" {

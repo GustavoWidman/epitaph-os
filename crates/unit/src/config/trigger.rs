@@ -104,8 +104,10 @@ impl Timer {
         match key {
             "OnCalendar" => {
                 let text = scope.expand(value)?;
-                self.calendar
-                    .push(Calendar::parse(&text).ok_or("not a calendar expression")?);
+                self.calendar.push(
+                    Calendar::parse(&text, &scope.host().zones)
+                        .ok_or("not a calendar expression")?,
+                );
             }
             "Unit" => self.unit = Some(scope.expand(value)?),
             "Persistent" => self.persistent = flag(value)?,

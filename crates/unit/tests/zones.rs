@@ -1,0 +1,239 @@
+//! Calendars on the clocks of time zones. The expected times are those of
+//! systemd's own tests where they have the case.
+
+mod common;
+
+use std::cell::Cell;
+
+use common::host;
+use common::world::World;
+use unit::calendar::Calendar;
+use unit::load::Loader;
+use unit::manager::{Event, Manager};
+use unit::specifier::Host;
+use unit::zone::{Zone, Zones};
+
+const BERLIN: &str = "CET-1CEST,M3.5.0,M10.5.0/3";
+
+/// A file of the zone database that has nothing but a rule.
+fn file(rule: &str) -> Vec<u8> {
+    let block = [
+        b"TZif2".as_slice(),
+        &[0; 15],
+        &[0; 16],
+        // One setting, and a name of four bytes with its end.
+        &[0, 0, 0, 1, 0, 0, 0, 4],
+        &[0; 6],
+        b"UTC\0",
+    ]
+    .concat();
+    [&block, &block, b"\n".as_slice(), rule.as_bytes(), b"\n"].concat()
+}
+
+fn rule(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "Europe/Berlin" => BERLIN,
+        "Europe/Helsinki" => "EET-2EEST,M3.5.0/3,M10.5.0/4",
+        "Europe/Dublin" => "IST-1GMT0,M10.5.0,M3.5.0/1",
+        "Pacific/Auckland" => "NZST-12NZDT,M9.5.0,M4.1.0/3",
+        "America/Sao_Paulo" => "<-03>3",
+        _ => return None,
+    })
+}
+
+/// A machine in Berlin.
+fn zones() -> Zones {
+    Zones::new(|name| rule(name.unwrap_or("Europe/Berlin")).map(file))
+}
+
+fn next(zone: &str, text: &str, after: i64) -> Option<i64> {
+    let local = Zone::from_rule(zone).expect(zone);
+    Calendar::parse(text, &zones())
+        .expect(text)
+        .next(after, &local)
+}
+
+#[test]
+fn calendars_go_by_the_zone_they_name_or_the_local_one() {
+    let helsinki = rule("Europe/Helsinki").expect("a rule");
+    for (zone, text, after, expected) in [
+        ("UTC0", "2016-03-27 03:17:00", 12345, Some(1_459_048_620)),
+        (BERLIN, "2016-03-27 03:17:00", 12345, Some(1_459_041_420)),
+        // The clocks go from 03:00 to 04:00.
+        (helsinki, "2016-03-27 03:17:00", 12345, None),
+        (
+            helsinki,
+            "2016-03-27 03:17:00 UTC",
+            12345,
+            Some(1_459_048_620),
+        ),
+        (BERLIN, "Sun 16:00:00", 1_456_041_600, Some(1_456_066_800)),
+        (BERLIN, "*-04-31", 12345, None),
+        ("UTC0", "2016-02~01 UTC", 12345, Some(1_456_704_000)),
+        ("UTC0", "Mon 2017-05~01..07 UTC", 12345, Some(1_496_016_000)),
+        ("UTC0", "Mon 2017-05~07/1 UTC", 12345, Some(1_496_016_000)),
+        (
+            "UTC0",
+            "*-*-01/5 04:00:00 UTC",
+            1_646_010_000,
+            Some(1_646_107_200),
+        ),
+        (
+            "UTC0",
+            "*-01/7-01 04:00:00 UTC",
+            1_664_607_600,
+            Some(1_672_545_600),
+        ),
+        (
+            "UTC0",
+            "*-*-1/11 23:00:00 UTC",
+            1_763_938_800,
+            Some(1_764_630_000),
+        ),
+        (
+            helsinki,
+            "2017-09-09 20:42:00 Pacific/Auckland",
+            12345,
+            Some(1_504_946_520),
+        ),
+        (
+            "UTC0",
+            "2017-09-24 03:30:00 Pacific/Auckland",
+            12345,
+            Some(1_506_177_000),
+        ),
+        ("UTC0", "2017-09-24 02:30:00 Pacific/Auckland", 12345, None),
+        // A time that comes twice, and the one an hour later.
+        (
+            "UTC0",
+            "2017-04-02 02:30:00 Pacific/Auckland",
+            12345,
+            Some(1_491_053_400),
+        ),
+        (
+            "UTC0",
+            "2017-04-02 02:30:00 Pacific/Auckland",
+            1_491_053_400,
+            None,
+        ),
+        (
+            "UTC0",
+            "2017-04-02 03:30:00 Pacific/Auckland",
+            12345,
+            Some(1_491_060_600),
+        ),
+        // Berlin is on summer time in July. A calendar that asks for winter
+        // time then has ended.
+        (BERLIN, "12:00 CET", 1_767_225_600, Some(1_767_265_200)),
+        (BERLIN, "12:00 CET", 1_782_864_000, None),
+        (BERLIN, "12:00 CEST", 1_782_864_000, Some(1_782_900_000)),
+        // Nor does summer time come where there is none any more.
+        ("<-03>3", "12:00 CEST", 1_782_864_000, None),
+        // Winter time is the one with the flag of summer time.
+        (
+            "UTC0",
+            "Sun *-*-* 01:00:00 Europe/Dublin",
+            1_616_412_478,
+            Some(1_617_494_400),
+        ),
+        (
+            "IST-1GMT-0,M10.5.0/1,M3.5.0/1",
+            "hourly",
+            1_743_292_800,
+            Some(1_743_296_400),
+        ),
+    ] {
+        assert_eq!(next(zone, text, after), expected, "{text} in {zone}");
+    }
+}
+
+#[test]
+fn only_known_zones_end_a_calendar() {
+    let zones = zones();
+    for (text, is_known) in [
+        ("daily", true),
+        ("12:00 utc", true),
+        ("12:00 cest", true),
+        ("Mon *-*-* 12:00 America/Sao_Paulo", true),
+        ("UTC", false),
+        ("Europe/Berlin", false),
+        ("12:00 EST", false),
+        ("12:00 Europe/Atlantis", false),
+        ("12:00 ../Europe/Berlin", false),
+        ("12:00 /Europe/Berlin", false),
+        ("12:00 UTC UTC", false),
+    ] {
+        assert_eq!(Calendar::parse(text, &zones).is_some(), is_known, "{text}");
+    }
+}
+
+#[test]
+fn zone_files_that_make_no_sense_are_refused() {
+    let whole = file(BERLIN);
+    assert!(Zone::parse(&whole).is_some());
+    for length in 0..whole.len() {
+        assert_eq!(Zone::parse(&whole[..length]), None, "{length} bytes");
+    }
+    // No count, kind or place in the file may lead outside of it.
+    for index in 0..whole.len() {
+        for value in [0, 1, 0x7f, 0x80, 0xff] {
+            let mut file = whole.clone();
+            file[index] = value;
+            if let Some(zone) = Zone::parse(&file) {
+                zone.at(0);
+                zone.at(i64::from(u32::MAX));
+            }
+        }
+    }
+    for rule in [
+        "CET",
+        "CET-1CEST",
+        "CET-1CEST,M3.5.0",
+        "C-1",
+        "CET-1CEST,M13.5.0,M10.5.0",
+    ] {
+        assert_eq!(Zone::from_rule(rule), None, "{rule}");
+    }
+}
+
+#[test]
+fn times_are_shown_with_the_name_of_their_zone() {
+    let zones = zones();
+    let show = |at| zones.local().timestamp(at);
+    assert_eq!(show(1_459_040_399), "2016-03-27 01:59:59 CET");
+    assert_eq!(show(1_459_040_400), "2016-03-27 03:00:00 CEST");
+    let sao_paulo = zones.named("America/Sao_Paulo").expect("a zone");
+    assert_eq!(sao_paulo.timestamp(0), "1969-12-31 21:00:00 -03");
+}
+
+#[test]
+fn a_calendar_timer_follows_the_zone_of_the_machine() {
+    thread_local!(static LOCAL: Cell<&'static str> = const { Cell::new("Europe/Berlin") });
+    let units = [
+        (
+            "a.timer",
+            "[Unit]\nDefaultDependencies=no\n[Timer]\nOnCalendar=12:00",
+        ),
+        (
+            "a.service",
+            "[Unit]\nDefaultDependencies=no\n[Service]\nType=oneshot\nExecStart=/true",
+        ),
+    ];
+    let mut world = World::new(&units);
+    let host = Host {
+        zones: Zones::new(|name| rule(name.unwrap_or(LOCAL.get())).map(file)),
+        ..host()
+    };
+    let paths = unit::load::SEARCH_PATH.map(str::to_string).to_vec();
+    let loader = Loader::new(world.tree.clone(), host, paths);
+    world.manager = Manager::new(loader, world.clock, 7);
+    // It is 09:00 in Berlin, and 05:00 in São Paulo.
+    world.start("a.timer");
+    world.pass(2.0 * 3600.0);
+    LOCAL.set("America/Sao_Paulo");
+    world.event(Event::Zone);
+    world.pass(2.0 * 3600.0);
+    assert_eq!(world.started.len(), 0, "it is noon in Berlin, but not here");
+    world.pass(3.0 * 3600.0);
+    assert_eq!(world.started.len(), 1);
+}

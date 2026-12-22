@@ -26,3 +26,4 @@ pub mod systemctl;
 pub mod tmpfiles;
 pub mod value;
 pub mod words;
+pub mod zone;

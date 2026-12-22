@@ -10,6 +10,7 @@ use crate::config::{Body, Dep};
 use crate::load::Files;
 use crate::name::Name;
 use crate::value::{format_span, Usec, INFINITY};
+use crate::zone::Zone;
 
 /// One unit, in short.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -183,11 +184,16 @@ impl<F: Files> Manager<F> {
         units
     }
 
+    /// The zone that times are shown in.
+    pub(crate) fn zone(&self) -> &Zone {
+        self.loader.host().zones.local()
+    }
+
     /// The properties of `systemctl show`, in the order it prints them.
     pub fn properties(&self, unit: UnitId) -> Vec<(&'static str, String)> {
         self.show_properties(unit)
             .iter()
-            .map(Property::text)
+            .map(|property| property.text(self.zone()))
             .collect()
     }
 
@@ -200,7 +206,8 @@ impl<F: Files> Manager<F> {
 }
 
 impl Property {
-    pub(crate) fn text(&self) -> (&'static str, String) {
+    /// Times are on the clocks of `zone`.
+    pub(crate) fn text(&self, zone: &Zone) -> (&'static str, String) {
         let name = self.name;
         let text = match &self.value {
             Value::String(text) => text.clone(),
@@ -220,7 +227,7 @@ impl Property {
                 | "ManagedOOMMemoryPressureDurationUSec" => format_span(*n),
                 "CPUWeight" if *n == INFINITY => "[not set]".into(),
                 "MemoryHigh" | "MemoryMax" | "TasksMax" if *n == INFINITY => "infinity".into(),
-                _ if name.ends_with("Timestamp") => timestamp(*n),
+                _ if name.ends_with("Timestamp") => timestamp(*n, zone),
                 _ => n.to_string(),
             },
             Value::Bytes(bytes) => bytes.iter().map(|byte| format!("{byte:02x}")).collect(),
@@ -248,10 +255,10 @@ impl Property {
     }
 }
 
-fn timestamp(realtime: Usec) -> String {
+fn timestamp(realtime: Usec, zone: &Zone) -> String {
     match realtime {
         0 => String::new(),
-        realtime => crate::calendar::timestamp((realtime / crate::value::SEC) as i64),
+        realtime => zone.timestamp((realtime / crate::value::SEC) as i64),
     }
 }
 
@@ -267,6 +274,6 @@ fn unexpected_property_shapes_still_have_text() {
             name: "Other",
             value,
         };
-        assert!(!property.text().1.is_empty());
+        assert!(!property.text(&Zone::utc()).1.is_empty());
     }
 }

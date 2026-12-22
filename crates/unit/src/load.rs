@@ -107,6 +107,11 @@ impl<F: Files> Loader<F> {
         &self.host
     }
 
+    /// Reads the machine's zone again. Returns whether it is another one.
+    pub(crate) fn refresh_zone(&mut self) -> bool {
+        self.host.zones.refresh()
+    }
+
     /// Forgets what the directories held, as `daemon-reload` asks.
     pub fn rescan(&mut self) {
         self.files.rescan();

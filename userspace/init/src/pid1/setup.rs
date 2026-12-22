@@ -16,10 +16,13 @@ use unit::load::snapshot::{Snapshot, Tree};
 use unit::load::Files;
 use unit::specifier::Host;
 use unit::words::{self, Environment};
+use unit::zone::Zones;
 
 use super::directories::make_directories;
 use super::paths::is_mount_point;
 use crate::sys;
+
+pub const LOCAL_ZONE: &str = "/etc/localtime";
 
 /// Linux takes the datagram queue length at socket creation. The byte
 /// buffer alone does not let a burst of small notifications or journal
@@ -190,8 +193,19 @@ pub fn host(problems: &mut Vec<String>) -> (Host, bool, Identity) {
             .min()
             .unwrap_or(0),
         os_release: variables("/etc/os-release"),
+        zones: Zones::new(zone_file),
     };
     (host, existing.is_none(), identity)
+}
+
+/// What a zone's clocks do, from the files that the C library reads too.
+fn zone_file(name: Option<&str>) -> Option<Vec<u8>> {
+    let Some(name) = name else {
+        return fs::read(LOCAL_ZONE).ok();
+    };
+    ["/etc/zoneinfo", "/usr/share/zoneinfo"]
+        .iter()
+        .find_map(|directory| fs::read(format!("{directory}/{name}")).ok())
 }
 
 /// The memory of the machine, in bytes.

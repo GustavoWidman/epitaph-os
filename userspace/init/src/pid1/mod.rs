@@ -110,6 +110,8 @@ enum Source {
     Mounts(File),
     Swaps(File),
     Udev(Box<Paths>),
+    /// The machine's time zone.
+    Zone(Box<Paths>),
 }
 
 impl Source {
@@ -482,6 +484,17 @@ impl Init {
                 self.say(None, 4, format!("cannot watch the udev database: {error}"));
             }
         }
+        match Paths::new(vec![(
+            unit::config::trigger::Watch::Changed,
+            setup::LOCAL_ZONE.into(),
+        )]) {
+            Ok(paths) => {
+                self.add_or_say(Source::Zone(Box::new(paths)));
+            }
+            Err(error) => {
+                self.say(None, 4, format!("cannot watch the time zone: {error}"));
+            }
+        }
         if let Ok(mounts) = File::open("/proc/self/mountinfo") {
             // Where the table cannot be waited on it is read when asked for.
             let _ = self.add(Source::Mounts(mounts));
@@ -513,7 +526,9 @@ impl Init {
             Source::BusPeer(peer) => (&peer.socket, peer.interest()),
             Source::VarlinkPeer(peer) => (&peer.socket, libc::EPOLLIN),
             Source::Client(client) => (&client.socket, libc::EPOLLIN),
-            Source::Paths(_, paths) | Source::Udev(paths) => (paths.descriptor(), libc::EPOLLIN),
+            Source::Paths(_, paths) | Source::Udev(paths) | Source::Zone(paths) => {
+                (paths.descriptor(), libc::EPOLLIN)
+            }
             Source::Kernel(file) | Source::Prefetch(file) => (file, libc::EPOLLIN),
             Source::Mounts(file) | Source::Swaps(file) => (file, libc::EPOLLPRI),
             // Their owners add them.
@@ -818,6 +833,11 @@ impl Init {
                 if let Some(event) = self.devices.changed(paths) {
                     self.events.push_back(event);
                 }
+            }
+            Source::Zone(paths) => {
+                // The link can point elsewhere without a change to any zone.
+                paths.read();
+                self.events.push_back(Event::Zone);
             }
             Source::Mounts(_) => self.events.push_back(Event::Mounts(mounts())),
             Source::Swaps(_) => self.read_swaps(),
