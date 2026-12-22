@@ -19,6 +19,10 @@ impl FileOps for Null {
         true
     }
 
+    fn ignores_offsets(&self) -> bool {
+        true
+    }
+
     fn read(&self, _file: &OpenFile, _buf: &mut [u8]) -> vfs::Result<usize> {
         Ok(0)
     }
@@ -46,6 +50,10 @@ impl FileOps for Zero {
     }
 
     fn is_endless(&self) -> bool {
+        true
+    }
+
+    fn ignores_offsets(&self) -> bool {
         true
     }
 

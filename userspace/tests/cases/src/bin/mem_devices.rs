@@ -1,12 +1,17 @@
 //! `/dev/null`, `/dev/zero`, `/dev/full` and `/dev/urandom` have no size and
-//! no position: `lseek` works on them and stays at 0. `/dev/full` has no room.
+//! no position: `lseek` works on them and stays at 0, and `pread` and `pwrite`
+//! work at any offset but a negative one. `/dev/full` has no room.
 
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileExt;
 
 use cases::fail;
 use cases::identity::expect;
+use cases::raw::{call, Sys};
 
+const EINVAL: i32 = 22;
 const ENOSPC: i32 = 28;
 
 fn main() {
@@ -31,5 +36,14 @@ fn main() {
         }
         let mut bytes = [1; 8];
         expect(file.read(&mut bytes).ok(), Some(has), path);
+        for offset in [0, 1 << 40] {
+            let what = format!("{path} at {offset}");
+            let written = file.write_at(b"words", offset);
+            expect(written.map_err(|err| err.raw_os_error()), takes, &what);
+            let read = file.read_at(&mut bytes, offset);
+            expect(read.map_err(|err| err.raw_os_error()), Ok(has), &what);
+        }
+        let args = [file.as_raw_fd() as u64, bytes.as_mut_ptr() as u64, 8, !0];
+        expect(call(Sys::pread64, args), Err(EINVAL), "a negative offset");
     }
 }
