@@ -507,3 +507,70 @@ pub fn holders(device: &BlockDevice) -> Vec<Arc<BlockDevice>> {
     });
     holders
 }
+
+/// What the tests in the kernel do without a program and its ioctls.
+#[cfg(feature = "ktest")]
+impl Mapped {
+    /// A disk with a table of `lines`: start, sectors, kind and parameters.
+    pub fn test_new(
+        lines: &[(u64, u64, &str, &str)],
+    ) -> Result<(Arc<Mapped>, Arc<BlockDevice>), Errno> {
+        let minor = {
+            let mut disks = DISKS.lock();
+            let minor = (0..MINORS).find(|minor| !disks.contains_key(minor));
+            let minor = minor.ok_or(Errno::EBUSY)?;
+            let slot = Slot {
+                disk: Mapped::new(minor),
+                name: format!("test-{minor}"),
+                uuid: String::new(),
+            };
+            disks.insert(minor, slot);
+            minor
+        };
+        let disk = DISKS.lock()[&minor].disk.clone();
+        let made = disk.test_load(lines).and_then(|()| disk.test_resume());
+        if let Err(err) = made {
+            disk.test_remove();
+            return Err(err);
+        }
+        let device = super::device(Dev::new(MAJOR, minor)).ok_or(Errno::ENXIO)?;
+        Ok((disk, device))
+    }
+
+    pub fn test_load(self: &Arc<Self>, lines: &[(u64, u64, &str, &str)]) -> Result<(), Errno> {
+        let lines = lines.iter().map(|&(start, sectors, kind, line)| {
+            Ok(::mapper::Table {
+                extent: ::mapper::Extent { start, sectors },
+                kind,
+                line,
+            })
+        });
+        self.load(Table::new(lines, false)?)
+    }
+
+    pub fn test_suspend(self: &Arc<Self>) {
+        let _ = self.suspend(false);
+    }
+
+    pub fn test_resume(self: &Arc<Self>) -> Result<(), Errno> {
+        self.resume(&mut self.setup.lock(), &[]).map(|_| ())
+    }
+
+    pub fn test_message(&self, words: &str) -> Result<(), Errno> {
+        self.message(0, words)
+    }
+
+    /// The table as programs see it.
+    pub fn test_line(&self) -> String {
+        let mut reply = ::mapper::Reply::new(4096).expect("memory for a table");
+        if let Some(table) = self.table() {
+            table.write(&mut reply, true);
+        }
+        String::from_utf8_lossy(reply.bytes()).into_owned()
+    }
+
+    pub fn test_remove(self: &Arc<Self>) {
+        let removed = self.remove(&[], false);
+        assert!(removed.is_ok(), "a test's disk stays: {removed:?}");
+    }
+}

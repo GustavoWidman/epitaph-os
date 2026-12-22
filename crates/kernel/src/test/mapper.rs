@@ -1,0 +1,814 @@
+//! The device mapper over disks in memory that note what reaches them, hold
+//! requests back and go away.
+
+use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+
+use abi::Errno;
+use aes::{Engine, Run, Xts};
+use vfs::{Dev, Page, PAGE_SIZE};
+
+use super::{check, sched::Join, storage::short_of_memory, walk::stack_used, Test, TestResult};
+use crate::{
+    block::{
+        self, mapper::Mapped, stack::MOST, Backend, Batch, BlockDevice, Disk, Driver, Features,
+        Limits, Op, Request, Segment, SECTOR_SIZE,
+    },
+    kprintln,
+    mm::PhysAddr,
+    sched,
+    sync::IrqSpinLock,
+};
+
+pub const TESTS: &[Test] = &[
+    ("crypt_is_aes_xts", crypt_is_aes_xts),
+    ("crypt_counts_large_units", crypt_counts_large_units),
+    ("crypt_large_requests", crypt_large_requests),
+    ("flushes_reach_every_disk", flushes_reach_every_disk),
+    ("durable_writes_pass_through", durable_writes_pass_through),
+    ("discards_ask_for_leave", discards_ask_for_leave),
+    ("targets_split_requests", targets_split_requests),
+    ("a_lost_disk_fails_requests", a_lost_disk_fails_requests),
+    ("crypt_short_of_memory", crypt_short_of_memory),
+    ("crypt_bounds_its_pages", crypt_bounds_its_pages),
+    ("suspended_disks_wait", suspended_disks_wait),
+    ("a_wiped_key_is_gone", a_wiped_key_is_gone),
+    ("circles_and_bad_tables", circles_and_bad_tables),
+    ("stacks_up_to_the_most", stacks_up_to_the_most),
+    ("disks_named_twice", disks_named_twice),
+];
+
+const SECTOR: usize = SECTOR_SIZE as usize;
+/// What [`MOST`] disks on top of each other may add to the stack that a
+/// request to a disk takes.
+const ROOM: usize = 3584;
+/// The key of the tests, in the hexadecimal of a table and as bytes.
+const KEY: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\
+                   202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f";
+
+fn key() -> [u8; 64] {
+    core::array::from_fn(|i| i as u8)
+}
+
+/// A disk in memory.
+struct Ram {
+    bytes: IrqSpinLock<Vec<u8>>,
+    /// Each request but reads, and whether a write was to be durable.
+    served: IrqSpinLock<Vec<(Op, u64, u64, bool)>>,
+    lost: AtomicBool,
+    /// Whether requests wait in `held`.
+    holds: AtomicBool,
+    held: IrqSpinLock<Vec<Request>>,
+    /// The most bytes that waited at once.
+    most: AtomicUsize,
+}
+
+impl Ram {
+    fn serve(&self, request: Request) {
+        if self.lost.load(Ordering::Relaxed) {
+            return request.done.complete(false);
+        }
+        if request.op != Op::Read {
+            let served = (request.op, request.sector, request.sectors, request.fua);
+            self.served.lock().push(served);
+        }
+        let mut bytes = self.bytes.lock();
+        let mut at = request.sector as usize * SECTOR;
+        for segment in &request.segments {
+            let memory = PhysAddr::new(segment.phys).to_virt().as_ptr::<u8>();
+            let len = segment.len as usize;
+            let disk = bytes[at..at + len].as_mut_ptr();
+            // SAFETY: the segment is memory that the request's owner keeps
+            // for the request, and the range lies inside the disk.
+            unsafe {
+                match request.op {
+                    Op::Read => core::ptr::copy_nonoverlapping(disk, memory, len),
+                    _ => core::ptr::copy_nonoverlapping(memory, disk, len),
+                }
+            }
+            at += len;
+        }
+        drop(bytes);
+        request.done.complete(true);
+    }
+
+    /// Serves what waits.
+    fn release(&self) {
+        let held = core::mem::take(&mut *self.held.lock());
+        held.into_iter().for_each(|request| self.serve(request));
+    }
+
+    fn take_served(&self) -> Vec<(Op, u64, u64, bool)> {
+        core::mem::take(&mut *self.served.lock())
+    }
+}
+
+impl Driver for Ram {
+    fn submit(&self, requests: Vec<Request>) {
+        if self.holds.load(Ordering::Relaxed) {
+            let mut held = self.held.lock();
+            held.extend(requests);
+            let sectors: u64 = held.iter().map(|request| request.sectors).sum();
+            self.most
+                .fetch_max(sectors as usize * SECTOR, Ordering::Relaxed);
+            return;
+        }
+        requests.into_iter().for_each(|request| self.serve(request));
+    }
+}
+
+/// A [`Ram`] that tables can name, until it is dropped.
+struct Below {
+    ram: Arc<Ram>,
+    name: String,
+    entry: Arc<crate::device::Device>,
+}
+
+impl Drop for Below {
+    fn drop(&mut self) {
+        block::withdraw(&self.entry);
+    }
+}
+
+fn below(sectors: usize, features: Features) -> Below {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let ram = Arc::new(Ram {
+        bytes: IrqSpinLock::new(vec![0; sectors * SECTOR]),
+        served: IrqSpinLock::new(Vec::new()),
+        lost: AtomicBool::new(false),
+        holds: AtomicBool::new(false),
+        held: IrqSpinLock::new(Vec::new()),
+        most: AtomicUsize::new(0),
+    });
+    // The numbers of nobody: 240 to 254 are for such use.
+    let dev = Dev::new(240, NEXT.fetch_add(1, Ordering::Relaxed));
+    let disk = Disk {
+        name: format!("ram{}", dev.minor),
+        sectors: sectors as u64,
+        sector_size: 512,
+        physical_sector_size: 512,
+        features,
+        limits: Limits {
+            max_segments: 128,
+            max_segment_bytes: u32::MAX,
+            max_sectors: 1024,
+            whole_pages: false,
+            max_discard_sectors: 64,
+            discard_granularity: 512,
+            max_write_zeroes_sectors: 0,
+        },
+        driver: Backend::Hardware(ram.clone()),
+        stats: Default::default(),
+        sequence: 0,
+        users: Default::default(),
+        wwid: None,
+        namespace: None,
+    };
+    let entry = block::publish(None, block::whole_disk(disk, dev));
+    Below {
+        ram,
+        name: format!("240:{}", dev.minor),
+        entry,
+    }
+}
+
+const CACHED: Features = Features {
+    read_only: false,
+    flush: true,
+    fua: false,
+    discard: true,
+    write_zeroes: false,
+    rotational: false,
+};
+const DURABLE: Features = Features {
+    fua: true,
+    ..CACHED
+};
+
+/// A mapped disk that goes with its value.
+struct Upper {
+    disk: Arc<Mapped>,
+    device: Arc<BlockDevice>,
+}
+
+impl Drop for Upper {
+    fn drop(&mut self) {
+        self.disk.test_remove();
+    }
+}
+
+fn upper(lines: &[(u64, u64, &str, &str)]) -> Result<Upper, &'static str> {
+    let made = Mapped::test_new(lines);
+    let (disk, device) = made.map_err(|_| "the table was refused")?;
+    Ok(Upper { disk, device })
+}
+
+fn crypt(below: &Below, sectors: usize, options: &str) -> Result<Upper, &'static str> {
+    let line = format!("aes-xts-plain64 {KEY} 0 {} 0{options}", below.name);
+    upper(&[(0, sectors as u64, "crypt", &line)])
+}
+
+fn pattern(seed: usize, len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i * 7 + i / 251 + seed) as u8).collect()
+}
+
+/// `bytes` in pages, and back.
+fn paged(bytes: &[u8]) -> Result<Vec<Arc<Page>>, &'static str> {
+    let page = |bytes: &[u8]| {
+        let page = Page::new().ok()?;
+        block::cache::store(&page, 0, bytes);
+        Some(Arc::new(page))
+    };
+    let pages: Option<Vec<_>> = bytes.chunks(PAGE_SIZE).map(page).collect();
+    pages.ok_or("no pages for the test")
+}
+
+fn unpaged(pages: &[Arc<Page>], len: usize) -> Vec<u8> {
+    let mut bytes = vec![0; pages.len() * PAGE_SIZE];
+    for (page, bytes) in pages.iter().zip(bytes.chunks_mut(PAGE_SIZE)) {
+        page.read(0, bytes);
+    }
+    bytes.truncate(len);
+    bytes
+}
+
+/// A batch of `op` over `pages` from `sector` on, `step` bytes at a time.
+fn batch<'a>(
+    device: &'a BlockDevice,
+    op: Op,
+    sector: u64,
+    pages: &[Arc<Page>],
+    len: usize,
+    step: usize,
+) -> Result<Batch<'a>, &'static str> {
+    let mut batch = Batch::new(device);
+    fill(&mut batch, op, sector, pages, len, step)?;
+    Ok(batch)
+}
+
+fn fill(
+    batch: &mut Batch<'_>,
+    op: Op,
+    sector: u64,
+    pages: &[Arc<Page>],
+    len: usize,
+    step: usize,
+) -> TestResult {
+    for at in (0..len).step_by(step) {
+        let segment = Segment {
+            phys: block::cache::page_address(&pages[at / PAGE_SIZE], at % PAGE_SIZE),
+            len: step.min(len - at) as u32,
+        };
+        let sector = sector + (at / SECTOR) as u64;
+        let pushed = match op {
+            Op::Read => batch.read(sector, segment),
+            _ => batch.write(sector, segment),
+        };
+        pushed.map_err(|_| "a request was refused")?;
+    }
+    Ok(())
+}
+
+fn write(device: &BlockDevice, sector: u64, bytes: &[u8], step: usize) -> TestResult {
+    let pages = paged(bytes)?;
+    let done = batch(device, Op::Write, sector, &pages, bytes.len(), step)?.submit();
+    done.wait().map_err(|_| "a write failed")
+}
+
+fn read(device: &BlockDevice, sector: u64, len: usize) -> Result<Vec<u8>, &'static str> {
+    let pages = paged(&vec![0; len])?;
+    let done = batch(device, Op::Read, sector, &pages, len, PAGE_SIZE)?.submit();
+    done.wait().map_err(|_| "a read failed")?;
+    Ok(unpaged(&pages, len))
+}
+
+/// What the units of `bytes` are on the disk.
+fn sealed(bytes: &[u8], first: u64, step: u64, unit: usize) -> Vec<u8> {
+    let xts = Xts::new(&key(), Engine::Software).expect("a key of 64 bytes");
+    let run = Run {
+        number: first,
+        step,
+        unit,
+        units: bytes.len() / unit,
+    };
+    let mut out = vec![0; bytes.len()];
+    // SAFETY: both are as long as the run.
+    unsafe { xts.encrypt(run, bytes.as_ptr(), out.as_mut_ptr()) };
+    out
+}
+
+/// Sectors go down encrypted by their numbers, whatever pieces they come in,
+/// and come back.
+fn crypt_is_aes_xts() -> TestResult {
+    let below = below(256, CACHED);
+    let line = format!("aes-xts-plain64 {KEY} 100 {} 32", below.name);
+    let upper = upper(&[(0, 128, "crypt", &line)])?;
+    let data = pattern(1, 40 * SECTOR);
+    for step in [SECTOR, 2 * SECTOR, PAGE_SIZE] {
+        write(&upper.device, 5, &data, step)?;
+        let at = (32 + 5) * SECTOR;
+        let stored = below.ram.bytes.lock()[at..at + data.len()].to_vec();
+        check(
+            stored == sealed(&data, 105, 1, SECTOR),
+            "the disk has something else than AES-XTS",
+        )?;
+        check(
+            read(&upper.device, 5, data.len())? == data,
+            "a read differs",
+        )?;
+        below.ram.bytes.lock().fill(0);
+    }
+    Ok(())
+}
+
+/// Units of a page have the number of their first sector or, if that is
+/// asked for, count one by one.
+fn crypt_counts_large_units() -> TestResult {
+    let below = below(256, CACHED);
+    let data = pattern(2, 5 * PAGE_SIZE);
+    for (options, first, step) in [
+        (" 1 sector_size:4096", 16, 8),
+        (" 2 sector_size:4096 iv_large_sectors", 2, 1),
+    ] {
+        let upper = crypt(&below, 256, options)?;
+        check(
+            upper.device.disk.logical() == 4096,
+            "the disk takes less than a unit",
+        )?;
+        write(&upper.device, 16, &data, PAGE_SIZE)?;
+        let at = 16 * SECTOR;
+        let stored = below.ram.bytes.lock()[at..at + data.len()].to_vec();
+        check(
+            stored == sealed(&data, first, step, 4096),
+            "the disk has other units",
+        )?;
+        check(
+            read(&upper.device, 16, data.len())? == data,
+            "a read differs",
+        )?;
+    }
+    Ok(())
+}
+
+/// Requests that threads help with, several at once.
+fn crypt_large_requests() -> TestResult {
+    const LEN: usize = 6 << 20;
+    let below = below(LEN / SECTOR, CACHED);
+    let upper = crypt(&below, LEN / SECTOR, "")?;
+    let data = pattern(3, LEN);
+    write(&upper.device, 0, &data, PAGE_SIZE)?;
+    let stored = below.ram.bytes.lock().clone();
+    check(stored == sealed(&data, 0, 1, SECTOR), "the disk differs")?;
+    check(read(&upper.device, 0, LEN)? == data, "a read differs")
+}
+
+/// A flush goes once to each disk below that has a cache.
+fn flushes_reach_every_disk() -> TestResult {
+    let disks = [
+        below(64, CACHED),
+        below(64, DURABLE),
+        below(64, Features::default()),
+    ];
+    let line = |i: usize, start: u64| format!("{} {start}", disks[i].name);
+    let upper = upper(&[
+        (0, 8, "linear", &line(0, 0)),
+        (8, 8, "linear", &line(1, 0)),
+        (16, 8, "linear", &line(2, 0)),
+        (24, 8, "linear", &line(0, 8)),
+    ])?;
+    upper.device.flush().map_err(|_| "a flush failed")?;
+    let flushes = disks.each_ref().map(|below| below.ram.take_served());
+    let one = vec![(Op::Flush, 0, 0, false)];
+    check(
+        flushes == [one.clone(), one, Vec::new()],
+        "flushes went elsewhere",
+    )?;
+    check(
+        !upper.device.disk.features().fua,
+        "a disk without FUA promises it",
+    )
+}
+
+/// A write that is to be durable is so on the disk below.
+fn durable_writes_pass_through() -> TestResult {
+    let below = below(64, DURABLE);
+    let upper = crypt(&below, 64, "")?;
+    check(upper.device.disk.features().fua, "FUA got lost")?;
+    let pages = paged(&pattern(4, PAGE_SIZE))?;
+    for through in [true, false] {
+        let mut batch = Batch::new(&upper.device);
+        if through {
+            batch = batch.write_through();
+        }
+        fill(&mut batch, Op::Write, 8, &pages, PAGE_SIZE, PAGE_SIZE)?;
+        batch.submit().wait().map_err(|_| "a write failed")?;
+        check(
+            below.ram.take_served() == [(Op::Write, 8, 8, through)],
+            "a write is not as durable as asked for",
+        )?;
+    }
+    Ok(())
+}
+
+/// What a discard leaves tells where data was, so `crypt` passes them on only
+/// if its line says so.
+fn discards_ask_for_leave() -> TestResult {
+    let below = below(1024, CACHED);
+    let runs = [(8, 100)];
+    {
+        let upper = crypt(&below, 1024, "")?;
+        check(
+            upper.device.erase(Op::Discard, runs) == Err(Errno::EOPNOTSUPP),
+            "a discard was taken",
+        )?;
+    }
+    let upper = crypt(&below, 1024, " 1 allow_discards")?;
+    let discarded = upper.device.erase(Op::Discard, runs);
+    discarded.map_err(|_| "a discard failed")?;
+    let mut served = below.ram.take_served();
+    served.sort_by_key(|&(_, sector, ..)| sector);
+    check(
+        served == [(Op::Discard, 8, 64, false), (Op::Discard, 72, 36, false)],
+        "another range was discarded",
+    )?;
+    drop(upper);
+    let unit = |options| {
+        let upper = crypt(&below, 1024, options)?;
+        Ok::<_, &'static str>(upper.device.disk.discard_granularity())
+    };
+    check(
+        unit("")? == 0 && unit(" 2 allow_discards sector_size:4096")? == 4096,
+        "the smallest discard is another",
+    )
+}
+
+/// One request over several targets.
+fn targets_split_requests() -> TestResult {
+    let below = below(64, CACHED);
+    let upper = upper(&[
+        (0, 3, "linear", &format!("{} 20", below.name)),
+        (3, 2, "zero", ""),
+        (5, 11, "linear", &format!("{} 40", below.name)),
+        (16, 8, "error", ""),
+    ])?;
+    let mut data = pattern(5, 16 * SECTOR);
+    write(&upper.device, 0, &data, PAGE_SIZE)?;
+    {
+        let disk = below.ram.bytes.lock();
+        check(
+            disk[20 * SECTOR..23 * SECTOR] == data[..3 * SECTOR]
+                && disk[40 * SECTOR..51 * SECTOR] == data[5 * SECTOR..],
+            "sectors went elsewhere",
+        )?;
+    }
+    data[3 * SECTOR..5 * SECTOR].fill(0);
+    check(
+        read(&upper.device, 0, data.len())? == data,
+        "a read differs",
+    )?;
+    check(
+        read(&upper.device, 8, 16 * SECTOR).is_err(),
+        "a read of an error target went well",
+    )
+}
+
+/// A disk that goes away fails what is sent to it, and the mapping goes as
+/// any other.
+fn a_lost_disk_fails_requests() -> TestResult {
+    let below = below(4096, CACHED);
+    let upper = crypt(&below, 4096, "")?;
+    let data = pattern(6, 1 << 20);
+    write(&upper.device, 0, &data, PAGE_SIZE)?;
+    below.ram.lost.store(true, Ordering::Relaxed);
+    for len in [PAGE_SIZE, data.len()] {
+        check(
+            read(&upper.device, 0, len).is_err(),
+            "a read went well without a disk",
+        )?;
+        check(
+            write(&upper.device, 0, &data[..len], PAGE_SIZE).is_err(),
+            "a write went well without a disk",
+        )?;
+    }
+    check(
+        upper.device.flush().is_err(),
+        "a flush went well without a disk",
+    )?;
+    below.ram.lost.store(false, Ordering::Relaxed);
+    check(
+        read(&upper.device, 0, data.len())? == data,
+        "the disk came back and a read differs",
+    )
+}
+
+/// Lets `ram` serve what it holds again and again until `work` is done.
+fn served_meanwhile<T>(ram: &Arc<Ram>, work: impl FnOnce() -> T) -> Result<T, &'static str> {
+    let over = Arc::new(AtomicU32::new(0));
+    ram.holds.store(true, Ordering::Relaxed);
+    let (disk, end) = (ram.clone(), over.clone());
+    let thread = sched::spawn("ram-disk", move || {
+        while end.load(Ordering::Acquire) == 0 {
+            disk.release();
+            sched::yield_now();
+        }
+        disk.holds.store(false, Ordering::Relaxed);
+        disk.release();
+        end.store(2, Ordering::Release);
+    });
+    thread.map_err(|_| "no thread for the disk")?;
+    let result = work();
+    over.store(1, Ordering::Release);
+    while over.load(Ordering::Acquire) != 2 {
+        sched::yield_now();
+    }
+    Ok(result)
+}
+
+/// Writes go on when there is no memory for the contents of files, though
+/// the disk takes its time with each, and reads do.
+fn crypt_short_of_memory() -> TestResult {
+    const LEN: usize = 4 << 20;
+    let below = below(LEN / SECTOR, CACHED);
+    let upper = crypt(&below, LEN / SECTOR, "")?;
+    let data = pattern(7, LEN);
+    let (out, back) = (paged(&data)?, paged(&vec![0; LEN])?);
+    let result = short_of_memory(|| {
+        served_meanwhile(&below.ram, || -> TestResult {
+            let written = batch(&upper.device, Op::Write, 0, &out, LEN, PAGE_SIZE)?.submit();
+            written.wait().map_err(|_| "a write failed")?;
+            let read = batch(&upper.device, Op::Read, 0, &back, LEN, PAGE_SIZE)?.submit();
+            read.wait().map_err(|_| "a read failed")
+        })
+    })?;
+    result??;
+    check(unpaged(&back, LEN) == data, "a read differs")
+}
+
+/// However much is written, no more than its share of the memory is on the
+/// way to a slow disk.
+fn crypt_bounds_its_pages() -> TestResult {
+    const LEN: usize = 48 << 20;
+    const MOST: usize = 32 << 20;
+    let below = below(LEN / SECTOR, CACHED);
+    let upper = crypt(&below, LEN / SECTOR, "")?;
+    let page = paged(&pattern(8, PAGE_SIZE))?;
+    let written = served_meanwhile(&below.ram, || -> TestResult {
+        let mut batch = Batch::new(&upper.device);
+        for sector in (0..LEN / SECTOR).step_by(PAGE_SIZE / SECTOR) {
+            fill(
+                &mut batch,
+                Op::Write,
+                sector as u64,
+                &page,
+                PAGE_SIZE,
+                PAGE_SIZE,
+            )?;
+        }
+        batch.submit().wait().map_err(|_| "a write failed")
+    })?;
+    written?;
+    check(
+        below.ram.most.load(Ordering::Relaxed) <= MOST,
+        "more pages were out than a target may have",
+    )
+}
+
+/// A suspend waits for what is in flight, and a request that comes then
+/// waits for the resume.
+fn suspended_disks_wait() -> TestResult {
+    let below = below(64, CACHED);
+    let upper = crypt(&below, 64, "")?;
+    let pages = paged(&pattern(9, PAGE_SIZE))?;
+    let write = || batch(&upper.device, Op::Write, 0, &pages, PAGE_SIZE, PAGE_SIZE);
+    let first = write()?.submit();
+    first.wait().map_err(|_| "a write failed")?;
+    upper.disk.test_suspend();
+    below.ram.take_served();
+    let second = write()?.submit();
+    for _ in 0..100 {
+        sched::yield_now();
+    }
+    check(
+        !second.is_done() && below.ram.take_served().is_empty(),
+        "a suspended disk took a write",
+    )?;
+    let resumed = upper.disk.test_resume();
+    resumed.map_err(|_| "the disk was not resumed")?;
+    second.wait().map_err(|_| "the write that waited failed")?;
+    check(
+        below.ram.take_served().len() == 1,
+        "the write that waited got lost",
+    )
+}
+
+/// A key goes only from a suspended disk, which does not go on before it has
+/// one again, and the table shows zeroes for it.
+fn a_wiped_key_is_gone() -> TestResult {
+    let below = below(64, CACHED);
+    let upper = crypt(&below, 64, "")?;
+    let data = pattern(10, PAGE_SIZE);
+    write(&upper.device, 0, &data, PAGE_SIZE)?;
+    let shown = |key: &str| upper.disk.test_line().contains(key);
+    check(shown(KEY), "the table does not show the key")?;
+    check(
+        upper.disk.test_message("key wipe") == Err(Errno::EINVAL),
+        "a key went while requests may use it",
+    )?;
+    upper.disk.test_suspend();
+    let wiped = upper.disk.test_message("key wipe");
+    wiped.map_err(|_| "the key was not wiped")?;
+    check(
+        !shown(&KEY[..16]) && shown(&"0".repeat(128)),
+        "a wiped key is shown",
+    )?;
+    check(
+        upper.disk.test_resume() == Err(Errno::EAGAIN),
+        "a disk went on without its key",
+    )?;
+    check(
+        upper.disk.test_message(&format!("key set {}", &KEY[..64])) == Err(Errno::EINVAL),
+        "a shorter key was taken",
+    )?;
+    let set = upper.disk.test_message(&format!("key set {KEY}"));
+    set.map_err(|_| "the key was not taken")?;
+    let resumed = upper.disk.test_resume();
+    resumed.map_err(|_| "the disk was not resumed")?;
+    check(read(&upper.device, 0, PAGE_SIZE)? == data, "a read differs")
+}
+
+/// Tables that cannot work are refused, and leave their devices free.
+fn circles_and_bad_tables() -> TestResult {
+    let below = below(64, CACHED);
+    let refused = |lines: &[(u64, u64, &str, &str)]| match Mapped::test_new(lines) {
+        Ok((disk, _)) => {
+            disk.test_remove();
+            false
+        }
+        Err(_) => true,
+    };
+    let name = &below.name;
+    let ends_late = format!("{name} 1");
+    let short = format!("aes-xts-plain64 {} 0 {name} 0", &KEY[..48]);
+    let odd = format!("aes-xts-plain64 {KEY} 0 {name} 0 1 sector_size:4096");
+    for lines in [
+        &[(0, 64, "linear", ends_late.as_str())][..],
+        &[(0, 8, "linear", "240:9999 0")],
+        &[(0, 8, "nothing", "")],
+        &[(8, 8, "zero", "")],
+        &[(0, 8, "zero", ""), (9, 8, "zero", "")],
+        &[(0, 8, "crypt", &short)],
+        &[(0, 9, "crypt", &odd)],
+        &[],
+    ] {
+        check(refused(lines), "a bad table was taken")?;
+    }
+    let line = format!("{name} 0");
+    let outer = upper(&[(0, 64, "linear", &line)])?;
+    let own = format!("{}:{} 0", outer.device.dev.major, outer.device.dev.minor);
+    check(
+        outer.disk.test_load(&[(0, 64, "linear", &own)]).is_err(),
+        "a disk was made of itself",
+    )?;
+    let taken = block::BlockFile::open(block::device(below_dev(&below)).ok_or("no disk")?, true);
+    check(
+        matches!(taken, Err(Errno::EBUSY)),
+        "someone else got a disk that a table has",
+    )?;
+    drop(outer);
+    let free = block::BlockFile::open(block::device(below_dev(&below)).ok_or("no disk")?, true);
+    check(free.is_ok(), "a table that went kept its disk")
+}
+
+/// The parameters of a `linear` line for all of `device`.
+fn all_of(device: &BlockDevice) -> String {
+    format!("{}:{} 0", device.dev.major, device.dev.minor)
+}
+
+/// The stack that a write of `bytes` to `device` and a read of them take
+/// where they are sent and where the disk below ends them, out of a few runs
+/// that no interrupt lengthened.
+fn stack_of_requests(
+    ram: &Arc<Ram>,
+    device: &BlockDevice,
+    bytes: &[u8],
+) -> Result<[usize; 4], &'static str> {
+    let pages = paged(bytes)?;
+    let mut least = [usize::MAX; 4];
+    for _ in 0..5 {
+        for (at, op) in [Op::Write, Op::Read].into_iter().enumerate() {
+            let batch = batch(device, op, 0, &pages, bytes.len(), PAGE_SIZE)?;
+            ram.holds.store(true, Ordering::Relaxed);
+            let (sent, done) = stack_used(|| batch.submit());
+            ram.holds.store(false, Ordering::Relaxed);
+            let (ended, ()) = stack_used(|| ram.release());
+            done.wait().map_err(|_| "a request failed")?;
+            least[2 * at] = least[2 * at].min(sent);
+            least[2 * at + 1] = least[2 * at + 1].min(ended);
+        }
+    }
+    Ok(least)
+}
+
+/// As many disks as may be on top of each other serve requests within the
+/// stack that is left for them, and there is no way to one more.
+fn stacks_up_to_the_most() -> TestResult {
+    let join = Join::new();
+    join.spawn(|| {
+        const SECTORS: u64 = 256;
+        let data = pattern(3, SECTORS as usize * SECTOR);
+        for kind in ["linear", "crypt"] {
+            let ram = below(SECTORS as usize, CACHED);
+            let whole = block::device(below_dev(&ram)).ok_or("no disk")?;
+            let raw = stack_of_requests(&ram.ram, &whole, &data)?;
+            // The last goes first, as it has the others.
+            let mut disks: Vec<Upper> = Vec::new();
+            let mut top = whole.clone();
+            while disks.len() < MOST {
+                let on = all_of(&top);
+                let line = match kind == "crypt" || disks.len() + 1 == MOST {
+                    true => ("crypt", format!("aes-xts-plain64 {KEY} 0 {on}")),
+                    false => ("linear", on),
+                };
+                disks.insert(0, upper(&[(0, SECTORS, line.0, &line.1)])?);
+                top = disks[0].device.clone();
+                let used = stack_of_requests(&ram.ram, &top, &data)?;
+                let more: [usize; 4] = core::array::from_fn(|i| used[i].saturating_sub(raw[i]));
+                kprintln!(
+                    "Epitaph mapper stack kind={kind} disks={} write={} its_end={} read={} its_end={}",
+                    disks.len(),
+                    more[0],
+                    more[1],
+                    more[2],
+                    more[3],
+                );
+                check(
+                    more.iter().all(|&more| more <= ROOM),
+                    "requests took more stack than there is for them",
+                )?;
+            }
+            write(&top, 0, &data, PAGE_SIZE)?;
+            check(top.flush().is_ok(), "a flush failed")?;
+            check(
+                read(&top, 0, data.len())? == data,
+                "the data did not come back through all disks",
+            )?;
+
+            let more = all_of(&top);
+            check(
+                matches!(
+                    Mapped::test_new(&[(0, 8, "linear", &more)]),
+                    Err(Errno::EMLINK)
+                ),
+                "a disk went on top of too many",
+            )?;
+            // Nor does the top get something below it.
+            let other = below(SECTORS as usize, CACHED);
+            let other = upper(&[(0, SECTORS, "linear", &format!("{} 0", other.name))])?;
+            let bottom = disks.last().ok_or("no disks")?;
+            let deeper = all_of(&other.device);
+            check(
+                bottom.disk.test_load(&[(0, SECTORS, "linear", &deeper)]) == Err(Errno::EMLINK),
+                "a disk went below too many",
+            )?;
+        }
+        Ok(())
+    })?;
+    join.wait(1)
+}
+
+/// Disks that each have the one below twice are looked at once each, and
+/// serve their halves from there.
+fn disks_named_twice() -> TestResult {
+    const HALF: u64 = 64;
+    let ram = below(HALF as usize, CACHED);
+    let mut disks: Vec<Upper> = Vec::new();
+    let mut top = block::device(below_dev(&ram)).ok_or("no disk")?;
+    while disks.len() < MOST {
+        let on = all_of(&top);
+        let lines = [(0, HALF, "linear", &*on), (HALF, HALF, "linear", &*on)];
+        disks.insert(0, upper(&lines)?);
+        top = disks[0].device.clone();
+    }
+    let mut looks = 0;
+    let walked = top.disk.visit(&mut |_| {
+        looks += 1;
+        Ok(())
+    });
+    check(
+        walked.is_ok() && looks == MOST + 1,
+        "a disk was looked at more than once",
+    )?;
+    let data = pattern(5, HALF as usize * SECTOR);
+    write(&top, HALF, &data, PAGE_SIZE)?;
+    check(
+        read(&top, 0, data.len())? == data,
+        "the halves are not the same sectors",
+    )
+}
+
+fn below_dev(below: &Below) -> Dev {
+    match &below.entry.what {
+        crate::device::What::Block(block) => block.dev,
+        _ => unreachable!("a disk is a block device"),
+    }
+}

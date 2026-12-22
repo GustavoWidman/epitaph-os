@@ -12,6 +12,7 @@ mod disks;
 mod dma;
 mod exec;
 mod file_map;
+mod mapper;
 mod mm;
 pub(crate) mod net;
 mod process;
@@ -50,6 +51,7 @@ const SUITES: &[(&str, &[Test])] = &[
     ("sched", sched::TESTS),
     ("smp", smp::TESTS),
     ("storage", storage::TESTS),
+    ("mapper", mapper::TESTS),
     ("disks", disks::TESTS),
     ("dma", dma::TESTS),
     ("net", net::TESTS),
