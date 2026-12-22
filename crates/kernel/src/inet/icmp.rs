@@ -225,7 +225,7 @@ pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
     stats.icmp(v6, false, header.kind);
     deliver_icmp(out.net, datagram, header, index);
     if v6 && matches!(header.kind, 130 | 131) {
-        super::multicast::reports::input(out.net, index, datagram);
+        super::multicast::input(out.net, index, datagram);
         return;
     }
     if v6

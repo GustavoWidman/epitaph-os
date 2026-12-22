@@ -1,18 +1,39 @@
 //! Group membership belongs to a socket even before it has a port. The
-//! interface sees the union of the traffic requested by those sockets.
-
-pub(super) mod reports;
+//! interface sees the union of the traffic requested by those sockets, and
+//! tells routers of it. [`net::multicast`] has the rules; one timer covers
+//! the reports of a namespace.
 
 use abi::Errno;
-use alloc::{collections::BTreeMap, vec::Vec};
+use alloc::{sync::Arc, vec::Vec};
 use core::{
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::atomic::Ordering,
+    time::Duration,
 };
-use net::route::Flow;
+use net::{
+    ip::Datagram,
+    multicast::{Limits, Refused, Told},
+    route::Flow,
+    wire::{
+        ethernet::Mac,
+        multicast::{self, Record, Version},
+    },
+};
 
-use super::settings::Settings;
-use crate::{namespace::Net, netdev::ethernet, sync::IrqSpinLock};
+pub use net::multicast::{Change, Filter};
+
+use super::{kernel_instant, now, settings::Settings};
+use crate::{
+    namespace::Net,
+    netdev::{ethernet, Kind, LOOPBACK},
+    random,
+    sched::timer::{self, Expiry, TimerKey},
+    sync::IrqSpinLock,
+};
+
+/// How long the timer leaves the CPU to others when more is due than it does
+/// at a time.
+const PAUSE: Duration = Duration::from_millis(1);
 
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
@@ -33,37 +54,14 @@ impl Default for Options {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Filter {
-    pub include: bool,
-    pub sources: Vec<IpAddr>,
+#[derive(Default)]
+struct State {
+    held: net::multicast::Memberships,
+    armed: Option<TimerKey>,
 }
-
-impl Filter {
-    fn accepts(&self, source: IpAddr) -> bool {
-        self.sources.contains(&source) == self.include
-    }
-}
-
-pub enum Change {
-    Join,
-    Leave,
-    Source {
-        include: bool,
-        add: bool,
-        source: IpAddr,
-    },
-    Replace(Filter),
-}
-
-type Members = BTreeMap<u64, Filter>;
-type Groups = BTreeMap<(u32, IpAddr), Members>;
 
 #[derive(Default)]
-pub struct Memberships {
-    groups: IrqSpinLock<Groups>,
-    reports: IrqSpinLock<reports::Reports>,
-}
+pub struct Memberships(IrqSpinLock<State>);
 
 pub fn limit(settings: &Settings, v6: bool) -> usize {
     let limit = if v6 {
@@ -91,6 +89,43 @@ pub fn interface(net: &Net, index: u32, address: Ipv4Addr, group: IpAddr) -> Opt
     config.path(&Flow::to(group)).ok().map(|path| path.oif)
 }
 
+fn errno(refused: Refused) -> Errno {
+    match refused {
+        Refused::Joined => Errno::EADDRINUSE,
+        Refused::Unknown | Refused::Known => Errno::EADDRNOTAVAIL,
+        Refused::Mode => Errno::EINVAL,
+        Refused::Many => Errno::ENOBUFS,
+        Refused::Memory => Errno::ENOMEM,
+    }
+}
+
+fn number() -> u64 {
+    let mut bytes = [0; 8];
+    random::fill(&mut bytes);
+    u64::from_ne_bytes(bytes)
+}
+
+impl State {
+    /// Sets the timer for what is to be told next, `earliest` at the
+    /// earliest.
+    fn arm(&mut self, net: &Net, earliest: net::Instant) {
+        let Some(next) = self.held.next() else {
+            if let Some(key) = self.armed.take() {
+                timer::cancel(key);
+            }
+            return;
+        };
+        let at = kernel_instant(next.max(earliest));
+        if self.armed.is_some_and(|timer| timer.deadline() <= at) {
+            return;
+        }
+        if let Some(key) = self.armed.take() {
+            timer::cancel(key);
+        }
+        self.armed = Some(timer::arm(at, Arc::new(Wake(net.clone()))));
+    }
+}
+
 impl Memberships {
     pub fn change(
         &self,
@@ -101,117 +136,66 @@ impl Memberships {
         change: Change,
     ) -> Result<(), Errno> {
         let settings = &net.inet.settings;
-        let mut groups = self.groups.lock();
-        let key = (index, group);
-        let joined = groups.contains_key(&key);
-        let before = reports::aggregate(groups.get(&key));
-        let old = groups.get(&key).and_then(|members| members.get(&socket));
-        let next = match change {
-            Change::Join if old.is_some() => return Err(Errno::EADDRINUSE),
-            Change::Join => Some(Filter::default()),
-            Change::Leave => None,
-            Change::Replace(filter) if filter.include && filter.sources.is_empty() => None,
-            Change::Replace(_) if old.is_none() => return Err(Errno::EINVAL),
-            Change::Replace(filter) => Some(filter),
-            Change::Source {
-                include,
-                add,
-                source,
-            } => {
-                if old.is_none() && !(include && add) {
-                    return Err(Errno::EINVAL);
-                }
-                let mut filter = old.cloned().unwrap_or_default();
-                if filter.include != include && !filter.sources.is_empty() {
-                    return Err(Errno::EINVAL);
-                }
-                filter.include = include;
-                if add {
-                    if filter.sources.len() >= limit(settings, group.is_ipv6()) {
-                        return Err(Errno::ENOBUFS);
-                    }
-                    if filter.sources.contains(&source) {
-                        return Err(Errno::EADDRNOTAVAIL);
-                    }
-                    filter.sources.push(source);
-                    if group.is_ipv4() {
-                        filter.sources.sort_unstable();
-                    }
-                } else {
-                    let pos = filter
-                        .sources
-                        .iter()
-                        .position(|s| *s == source)
-                        .ok_or(Errno::EADDRNOTAVAIL)?;
-                    filter.sources.remove(pos);
-                }
-                (!include || !filter.sources.is_empty()).then_some(filter)
-            }
+        let load = |limit: &core::sync::atomic::AtomicI32| {
+            usize::try_from(limit.load(Ordering::Relaxed)).unwrap_or(0)
         };
-        if let Some(filter) = next {
-            if old.is_none() && group.is_ipv4() {
-                let count = groups
-                    .iter()
-                    .filter(|((_, g), m)| g.is_ipv4() && m.contains_key(&socket))
-                    .count();
-                if count >= settings.igmp_max_memberships.load(Ordering::Relaxed).max(0) as usize {
-                    return Err(Errno::ENOBUFS);
-                }
-            }
-            groups.entry(key).or_default().insert(socket, filter);
-        } else {
-            let members = groups.get_mut(&key).ok_or(Errno::EADDRNOTAVAIL)?;
-            members.remove(&socket).ok_or(Errno::EADDRNOTAVAIL)?;
-            if members.is_empty() {
-                groups.remove(&key);
-            }
-        }
-        self.reports
-            .lock()
-            .change(net, key, before, reports::aggregate(groups.get(&key)));
-        let changed = joined != groups.contains_key(&key);
-        drop(groups);
-        if changed {
-            crate::netdev::netlink::group_changed(net, index, group, !joined);
+        let limits = Limits {
+            groups: load(&settings.igmp_max_memberships),
+            sources: limit(settings, group.is_ipv6()),
+            memory: load(&settings.optmem_max),
+        };
+        let at = now();
+        let joined = {
+            let mut state = self.0.lock();
+            let key = (index, group);
+            let changed = state
+                .held
+                .change(socket, key, change, &limits, at)
+                .map_err(errno)?;
+            state.arm(net, at);
+            changed
+        };
+        if let Some(joined) = joined {
+            crate::netdev::netlink::group_changed(net, index, group, joined);
         }
         refresh(net, index);
         Ok(())
     }
 
     pub fn close(&self, net: &Net, socket: u64) {
-        let mut changed = Vec::new();
-        self.groups.lock().retain(|&key, members| {
-            if members.contains_key(&socket) {
-                let before = reports::aggregate(Some(members));
-                members.remove(&socket);
-                self.reports
-                    .lock()
-                    .change(net, key, before, reports::aggregate(Some(members)));
-                if members.is_empty() {
-                    changed.push(key);
+        loop {
+            let left = {
+                let mut state = self.0.lock();
+                let left = state.held.leave_any(socket, now());
+                state.arm(net, now());
+                left
+            };
+            match left {
+                Some(((index, group), true)) => {
+                    crate::netdev::netlink::group_changed(net, index, group, false);
+                    refresh(net, index);
                 }
+                Some(_) => {}
+                None => return,
             }
-            !members.is_empty()
-        });
-        for (index, group) in changed {
-            crate::netdev::netlink::group_changed(net, index, group, false);
-            refresh(net, index);
         }
     }
 
-    pub fn forget(&self, index: u32) {
-        self.groups.lock().retain(|(i, _), _| *i != index);
-        self.reports.lock().forget(index);
+    pub fn forget(&self, net: &Net, index: u32) {
+        let mut state = self.0.lock();
+        state.held.forget(index);
+        state.arm(net, now());
     }
 
-    /// Cancels the reports of a namespace that ends.
-    pub fn end(&self) {
-        self.reports.lock().end();
+    /// Cancels the reports of a namespace that ends. The timer would hold it.
+    pub fn end(&self, net: &Net) {
+        let mut state = self.0.lock();
+        state.held.end();
+        state.arm(net, now());
     }
 
     pub fn querier(&self, index: u32) -> u8 {
-        use net::wire::multicast::Version;
-        match self.reports.lock().version(index, false) {
+        match self.0.lock().held.version(index, false, now()) {
             Version::Igmp1 => 1,
             Version::Legacy => 2,
             Version::Sources => 3,
@@ -219,21 +203,36 @@ impl Memberships {
     }
 
     pub fn filter(&self, socket: u64, index: u32, group: IpAddr) -> Option<(u32, Filter)> {
-        self.groups.lock().iter().find_map(|(&(i, g), members)| {
-            if group != g || index != 0 && i != index {
-                return None;
-            }
-            Some((i, members.get(&socket)?.clone()))
-        })
+        let state = self.0.lock();
+        let (index, filter) = state.held.filter(socket, index, group)?;
+        Some((index, filter.clone()))
     }
 
-    pub fn snapshot(&self, index: u32) -> Vec<(IpAddr, Vec<Filter>)> {
-        self.groups
-            .lock()
-            .iter()
-            .filter(|((i, _), _)| *i == index)
-            .map(|((_, group), members)| (*group, members.values().cloned().collect()))
-            .collect()
+    /// The groups of interface `index`, and how many sockets are in each.
+    pub fn list(&self, index: u32) -> Vec<(IpAddr, usize)> {
+        let mut all = Vec::new();
+        for six in [false, true] {
+            let mut after = None;
+            loop {
+                let some = self.0.lock().held.list(index, six, after);
+                let Some((last, _)) = some.last() else {
+                    break;
+                };
+                after = Some(*last);
+                all.extend(some);
+            }
+        }
+        all
+    }
+
+    /// Whether interface `index` is in more than `most` groups.
+    pub fn exceeds(&self, index: u32, most: usize) -> bool {
+        self.0.lock().held.exceeds(index, most)
+    }
+
+    /// How many sockets exclude and how many include each source of `group`.
+    pub fn sources(&self, index: u32, group: IpAddr) -> Vec<(IpAddr, [usize; 2])> {
+        self.0.lock().held.sources((index, group))
     }
 
     pub fn accepts(
@@ -244,11 +243,11 @@ impl Memberships {
         source: IpAddr,
         all: bool,
     ) -> bool {
-        let groups = self.groups.lock();
-        groups
-            .get(&(index, group))
-            .and_then(|members| members.get(&socket))
-            .map_or(all, |filter| filter.accepts(source))
+        let state = self.0.lock();
+        state
+            .held
+            .wants(socket, (index, group), source)
+            .unwrap_or(all)
     }
 
     pub fn joined(
@@ -262,17 +261,98 @@ impl Memberships {
             IpAddr::V4(v4) => v4 == Ipv4Addr::new(224, 0, 0, 1),
             IpAddr::V6(v6) => ethernet::joined(config, index, v6),
         };
-        builtin
-            || self
-                .groups
-                .lock()
-                .get(&(index, group))
-                .is_some_and(|members| members.values().any(|filter| filter.accepts(source)))
+        builtin || self.0.lock().held.accepts((index, group), source)
     }
 }
 
 fn refresh(net: &Net, index: u32) {
     if let Some(link) = net.config().link(index) {
         crate::netdev::config::set_receive_mode(&link.interface);
+    }
+}
+
+/// Takes a query or a report that came to interface `index`.
+pub(crate) fn input(net: &Net, index: u32, datagram: &Datagram) {
+    if index == LOOPBACK {
+        return;
+    }
+    let Ok(message) = multicast::input(datagram) else {
+        return;
+    };
+    let six = datagram.src.is_ipv6();
+    let at = now();
+    let mut state = net.inet.groups.0.lock();
+    state.held.input(index, six, message, at, &mut number);
+    state.arm(net, at + PAUSE);
+}
+
+/// The timer of a namespace's reports.
+struct Wake(Net);
+
+impl Expiry for Wake {
+    fn expire(self: Arc<Self>, key: TimerKey) {
+        let net = &self.0;
+        let told = {
+            let mut state = net.inet.groups.0.lock();
+            if state.armed != Some(key) {
+                return;
+            }
+            state.armed = None;
+            let at = now();
+            let told = state.held.expire(at, &mut number);
+            state.arm(net, at + PAUSE);
+            told
+        };
+        for told in &told {
+            send(net, told);
+        }
+    }
+}
+
+fn send(net: &Net, told: &Told) {
+    let Told {
+        key: (index, group),
+        version,
+        record,
+        ref sources,
+    } = *told;
+    let config = net.config();
+    let Some(link) = config.link(index).filter(|link| link.is_up()) else {
+        return;
+    };
+    let src = match group {
+        IpAddr::V4(_) => config
+            .select_source(index, group)
+            .unwrap_or(Ipv4Addr::UNSPECIFIED.into()),
+        IpAddr::V6(_) => config
+            .addresses_of(index)
+            .map(|a| a.addr)
+            .find(|a| matches!(a, IpAddr::V6(v6) if v6.is_unicast_link_local()))
+            .unwrap_or(Ipv6Addr::UNSPECIFIED.into()),
+    };
+    let (base, width) = if group.is_ipv6() { (76, 16) } else { (40, 4) };
+    let max = link.mtu.min(65535).saturating_sub(base) / width;
+    if max == 0 {
+        return;
+    }
+    let mut rest = &sources[..];
+    loop {
+        let (list, tail) = rest.split_at(max.min(rest.len()));
+        let Ok((dst, packet)) = multicast::report(src, group, version, record, list) else {
+            return;
+        };
+        let mac = match dst {
+            _ if link.interface.kind == Kind::Bare => Mac::ZERO,
+            IpAddr::V4(v4) => Mac::ipv4_multicast(v4),
+            IpAddr::V6(v6) => Mac::ipv6_multicast(v6),
+        };
+        ethernet::send(&link.interface, mac, packet);
+        if tail.is_empty()
+            || version != Version::Sources
+            || matches!(record, Record::Exclude | Record::ToExclude)
+        {
+            break;
+        }
+        rest = tail;
     }
 }

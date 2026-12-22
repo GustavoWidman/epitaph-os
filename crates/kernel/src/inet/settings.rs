@@ -9,6 +9,8 @@ use core::{
 use net::icmp::Rates;
 
 pub struct Settings {
+    /// The most memory that the options of a socket take.
+    pub optmem_max: AtomicI32,
     pub igmp_max_memberships: AtomicI32,
     pub igmp_max_msf: AtomicI32,
     pub mld_max_msf: AtomicI32,
@@ -39,6 +41,7 @@ impl Default for Settings {
     fn default() -> Settings {
         let rates = Rates::default();
         Settings {
+            optmem_max: AtomicI32::new(128 << 10),
             igmp_max_memberships: AtomicI32::new(20),
             igmp_max_msf: AtomicI32::new(10),
             mld_max_msf: AtomicI32::new(64),

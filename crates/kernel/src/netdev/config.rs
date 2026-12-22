@@ -2098,7 +2098,7 @@ impl Net {
                     Change::NewAddress(address) | Change::DelAddress(address) => address.ifindex,
                     Change::Link(index) => *index,
                     Change::DelLink(link) => {
-                        self.inet.groups.forget(link.index());
+                        self.inet.groups.forget(self, link.index());
                         continue;
                     }
                     _ => continue,

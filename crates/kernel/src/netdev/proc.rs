@@ -402,8 +402,8 @@ pub(super) fn groups(net: &Net, config: &Config, link: &Link) -> BTreeMap<IpAddr
         .chain(v6.into_iter().map(IpAddr::V6))
         .map(|addr| (addr, 1))
         .collect();
-    for (group, members) in net.inet.groups.snapshot(link.index()) {
-        *groups.entry(group).or_default() += members.len();
+    for (group, users) in net.inet.groups.list(link.index()) {
+        *groups.entry(group).or_default() += users;
     }
     groups
 }
@@ -520,17 +520,9 @@ fn sources(net: &Net, six: bool) -> String {
     for link in &net.config().links {
         let index = link.index();
         let name = link.interface.name.as_str();
-        for (group, members) in net.inet.groups.snapshot(index) {
-            if group.is_ipv6() != six {
-                continue;
-            }
-            let mut counts = BTreeMap::new();
-            for member in members {
-                for source in member.sources {
-                    counts.entry(source).or_insert([0usize; 2])[usize::from(member.include)] += 1;
-                }
-            }
-            for (source, [exclude, include]) in counts {
+        let groups = net.inet.groups.list(index).into_iter();
+        for (group, _) in groups.filter(|(group, _)| group.is_ipv6() == six) {
+            for (source, [exclude, include]) in net.inet.groups.sources(index, group) {
                 let _ = write!(out, "{index:3} {name:>6.6}");
                 for addr in [group, source] {
                     out.push(' ');
