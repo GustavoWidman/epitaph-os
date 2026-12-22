@@ -128,16 +128,15 @@ pub(super) fn mount() -> Vfs {
         fail(format_args!("unsupported rootfstype={kind}"));
     }
     let options = cmdline::value("rootflags").unwrap_or_default();
-    if ext4::check_options(options.as_bytes()).is_err() {
-        fail(format_args!("invalid ext4 rootflags={options}"));
-    }
+    let options = ext4::MountOptions::parse(options.as_bytes())
+        .unwrap_or_else(|_| fail(format_args!("invalid ext4 rootflags={options}")));
     let read_only = cmdline::options()
         .filter(|s| matches!(*s, "ro" | "rw"))
         .last()
         != Some("rw");
     let device = find(root);
     let source = format!("/dev/{}", device.name);
-    let fs = ext4::mount(device, source, read_only)
+    let fs = ext4::mount_with(device, source, read_only, options)
         .unwrap_or_else(|err| fail(format_args!("cannot mount root={root}: {err:?}")));
     let vfs = Vfs::new(fs, Arc::new(dev::Devices));
     let mut flags = MountFlags::RELATIME;
