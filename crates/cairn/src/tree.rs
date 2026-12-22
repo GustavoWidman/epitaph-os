@@ -40,7 +40,7 @@ impl Key {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Pointer(pub(super) u32, pub(super) u32, pub(super) u64);
 
 impl Pointer {
@@ -64,6 +64,49 @@ impl Pointer {
     pub fn decode(input: &mut &[u8]) -> Result<Self> {
         Ok(Self(u32le(input)?, u32le(input)?, u64le(input)?))
     }
+}
+
+/// A leaf that somebody needs and that is only on the disk. It can be read
+/// and checked while others change the volume.
+#[derive(Clone)]
+pub struct Wanted {
+    low: Key,
+    /// The first key of the leaf behind it.
+    high: Key,
+    ptr: Pointer,
+}
+
+impl Wanted {
+    /// The bytes that a leaf has on the disk.
+    pub const BYTES: usize = NODE;
+
+    /// The first of the blocks that have it.
+    pub fn block(&self) -> u32 {
+        self.ptr.0
+    }
+
+    /// The leaf that `node` is, or [`Error::Corrupt`] if it is another or none.
+    pub fn check(&self, node: &[u8]) -> Result<Fetched> {
+        // Only a branch has blocks to look at.
+        match parse(node, self.ptr, self.low, Some(self.high), Some(0), 0)? {
+            Node::Leaf(leaf) => Ok(Fetched {
+                wanted: self.clone(),
+                leaf,
+            }),
+            Node::Branch(..) => Err(Error::Corrupt),
+        }
+    }
+
+    /// Whether this is the leaf behind `other`.
+    pub fn is_behind(&self, other: &Self) -> bool {
+        self.low == other.high
+    }
+}
+
+/// A [`Wanted`] leaf that was read and is good.
+pub struct Fetched {
+    wanted: Wanted,
+    leaf: Leaf,
 }
 
 /// About how much memory a leaf takes that is in the index and nowhere else.
@@ -157,14 +200,39 @@ impl Tree {
     }
 
     /// Up to [`READ`] leaves that are not in memory, of those that `absent`
-    /// asks for.
-    pub fn missing(&self, absent: &Absent) -> Vec<Key> {
+    /// asks for. If they are fewer than `ahead`, those behind them make up
+    /// for it, until one is in memory.
+    pub fn wanted(&self, absent: &Absent, ahead: usize) -> Vec<Wanted> {
         let key = |place: cairn_device::Place| Key(place.0, place.1, place.2);
-        self.under((key(absent.low), key(absent.high)))
-            .filter(|(_, slot)| slot.leaf.is_none())
-            .map(|(key, _)| key)
-            .take(READ)
-            .collect()
+        let high = key(absent.high);
+        let mut wanted = Vec::new();
+        for (&low, slot) in self.slots.range(self.lower(key(absent.low))..) {
+            let is_asked_for = low <= high;
+            let is_enough = !is_asked_for && (wanted.len() >= ahead || slot.leaf.is_some());
+            if is_enough || wanted.len() == READ {
+                break;
+            }
+            wanted.extend(self.want(low));
+        }
+        wanted
+    }
+
+    /// The leaf at `low`, if it is only on the disk.
+    fn want(&self, low: Key) -> Option<Wanted> {
+        let mut slots = self.slots.range(low..);
+        let (_, slot) = slots.next().filter(|(&key, _)| key == low)?;
+        let last = Key(u64::MAX, u8::MAX, u64::MAX);
+        Some(Wanted {
+            low,
+            high: slots.next().map_or(last, |(&high, _)| high),
+            ptr: slot.saved.filter(|_| slot.leaf.is_none())?,
+        })
+    }
+
+    /// Whether the leaf is still not in memory and where it was then.
+    pub fn wants(&self, wanted: &Wanted) -> bool {
+        let slot = self.slots.get(&wanted.low);
+        slot.is_some_and(|slot| slot.leaf.is_none() && slot.saved == Some(wanted.ptr))
     }
 
     /// How many leaves come at most when items with `bytes` in all go to
@@ -399,7 +467,7 @@ impl Tree {
 
     /// The leaves not in memory that [`merge`](Self::merge) wants to join
     /// others with. With them there may be more.
-    pub fn neighbours(&self) -> Vec<Key> {
+    pub fn neighbours(&self) -> Vec<Wanted> {
         let mut wanted = Vec::new();
         for (key, bytes) in self.sparse() {
             let mut sides = [self.before(key), self.after(key)].into_iter();
@@ -413,6 +481,9 @@ impl Tree {
         }
         wanted.dedup();
         wanted
+            .into_iter()
+            .filter_map(|key| self.want(key))
+            .collect()
     }
 
     /// Joins leaves that changed and are less than half full with a
@@ -572,60 +643,43 @@ impl Tree {
         Ok(())
     }
 
-    /// Reads the leaves at `keys`, or the first of them if there is no memory
-    /// for all, and says of each how that went. One that is there already
-    /// stays.
-    pub fn read(&mut self, disk: &mut impl Device, mut keys: &[Key]) -> Vec<Result<()>> {
+    /// Reads the leaves that are `wanted`, or the first of them if there is no
+    /// memory for all, and says of each how that went.
+    pub fn read(&mut self, disk: &mut impl Device, mut wanted: &[Wanted]) -> Vec<Result<()>> {
         let mut bytes = Vec::new();
-        if bytes.try_reserve_exact(keys.len() * NODE).is_err() {
-            keys = &keys[..1];
+        if bytes.try_reserve_exact(wanted.len() * NODE).is_err() {
+            wanted = &wanted[..1];
             if bytes.try_reserve_exact(NODE).is_err() {
                 return vec![Err(Error::Memory)];
             }
         }
-        bytes.resize(keys.len() * NODE, 0);
-        let pointers = keys.iter().map(|key| self.slots.get(key)?.saved);
-        let pointers: Vec<Option<Pointer>> = pointers.collect();
-        let mut places: Vec<_> = pointers
-            .iter()
-            .zip(bytes.chunks_mut(NODE))
-            .filter_map(|(ptr, node)| Some((ptr.as_ref()?.0, node)))
-            .collect();
+        bytes.resize(wanted.len() * NODE, 0);
+        let nodes = bytes.chunks_mut(NODE);
+        let mut places: Vec<_> = wanted.iter().map(Wanted::block).zip(nodes).collect();
         // One that fails is no reason to go without the others.
-        let mut results = Vec::with_capacity(keys.len());
         let are_all_read = disk.read_each(&mut places).is_ok();
-        for ((&key, ptr), node) in keys.iter().zip(pointers).zip(bytes.chunks_mut(NODE)) {
-            results.push(ptr.map_or(Ok(()), |ptr| {
-                if !are_all_read {
-                    disk.read(ptr.0, node)?;
-                }
-                self.put(key, ptr, node, disk.blocks())
-            }));
-        }
-        results
+        let results = wanted.iter().zip(places).map(|(wanted, (block, node))| {
+            if !are_all_read {
+                disk.read(block, node)?;
+            }
+            self.put(wanted.check(node)?);
+            Ok(())
+        });
+        results.collect()
     }
 
-    /// Has the leaf at `key` in memory, which is `node` if the disk still has
-    /// it where `ptr` says.
-    fn put(&mut self, key: Key, ptr: Pointer, node: &[u8], blocks: u32) -> Result<()> {
-        let mut slots = self.slots.range_mut(key..);
-        let Some((&low, slot)) = slots.next().filter(|(&low, _)| low == key) else {
-            return Ok(());
-        };
-        if slot.leaf.is_some() || slot.saved.is_none_or(|saved| saved.0 != ptr.0) {
-            return Ok(());
+    /// Has a leaf in memory, if it is still wanted. After a checkpoint its
+    /// blocks may have something else.
+    pub fn put(&mut self, fetched: Fetched) {
+        let Fetched { wanted, leaf } = fetched;
+        if !self.wants(&wanted) {
+            return;
         }
-        // The leaves behind it may be gone, and with them the end of its
-        // range that the disk has.
-        let last = Key(u64::MAX, u8::MAX, u64::MAX);
-        let high = slots.next().map_or(last, |(&high, _)| high);
-        let Node::Leaf(leaf) = parse(node, ptr, low, Some(high), Some(0), blocks)? else {
-            return Err(Error::Corrupt);
-        };
-        self.memory -= slot.memory();
-        slot.leaf = Some(Box::new(leaf));
-        self.memory += slot.memory();
-        Ok(())
+        if let Some(slot) = self.slots.get_mut(&wanted.low) {
+            self.memory -= slot.memory();
+            slot.leaf = Some(Box::new(leaf));
+            self.memory += slot.memory();
+        }
     }
 
     /// Where the disk has the leaf of `key`.
