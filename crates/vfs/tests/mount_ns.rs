@@ -3,12 +3,19 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::hint;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
 use abi::{AtFlags, AT_FDCWD};
 use common::*;
 use cred::{NsKind, UserNs};
-use vfs::{Caller, Errno, FsContext, MountFlags, MountNs, Path, Propagation, Result};
+use vfs::{
+    tmpfs::Tmpfs, Caller, Dev, Errno, FileSystem, FileType, FsContext, Inode, Metadata, MountFlags,
+    MountNs, Path, Propagation, Result, SetAttr,
+};
 
 /// A process in a mount namespace.
 struct Seat<'a> {
@@ -594,7 +601,6 @@ fn a_mount_goes_below_another() {
 /// reaches it runs ends after the unmount, not under the lock it holds.
 #[test]
 fn a_namespace_ends_during_an_unmount_that_reaches_it() {
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Barrier;
     use std::time::Duration;
 
@@ -756,4 +762,239 @@ fn a_long_line_of_mounts_goes() {
         assert_eq!(lesser.shows("sub"), 2);
         lesser.chdir("/");
     });
+}
+
+/// A filesystem whose end takes until somebody says so.
+struct Lingering {
+    files: Arc<Tmpfs>,
+    ends: mpsc::Sender<()>,
+    may_end: Mutex<mpsc::Receiver<()>>,
+}
+
+impl FileSystem for Lingering {
+    fn root(&self) -> Arc<dyn Inode> {
+        self.files.root()
+    }
+    fn dev(&self) -> Dev {
+        self.files.dev()
+    }
+    fn name(&self) -> &'static str {
+        "lingering"
+    }
+    fn unmounted(&self) {
+        self.ends.send(()).unwrap();
+        self.may_end.lock().unwrap().recv().unwrap();
+    }
+}
+
+/// A directory that goes takes the mounts on it in other namespaces along.
+/// Names around it change while the filesystem of one takes long to end.
+#[test]
+fn names_change_while_a_filesystem_ends() {
+    let world = world();
+    let first = Seat::first(&world);
+    let second = first.unshare(UserNs::INITIAL);
+    for at in ["/a", "/b"] {
+        let (ends, ended) = mpsc::channel();
+        let (end, may_end) = mpsc::channel();
+        let lingering = Lingering {
+            files: world.tmpfs(7),
+            ends,
+            may_end: Mutex::new(may_end),
+        };
+        let place = second.at(at);
+        second
+            .mounts
+            .mount(&place, Arc::new(lingering), MountFlags::default())
+            .unwrap();
+        drop(place);
+        let (done, changed) = mpsc::channel();
+        thread::scope(|scope| {
+            let remover = scope.spawn(|| match at {
+                "/a" => world.rmdir(at),
+                _ => world.rename("/c", at, 0),
+            });
+            ended.recv().unwrap();
+            scope.spawn(|| {
+                world.write_file("/file", b"");
+                world.rename("/file", "/other", 0).unwrap();
+                world.unlink("/other").unwrap();
+                done.send(()).unwrap();
+            });
+            let changed = changed.recv_timeout(Duration::from_secs(20));
+            end.send(()).unwrap();
+            changed.expect("others change names meanwhile");
+            remover.join().unwrap().unwrap();
+        });
+    }
+}
+
+/// A filesystem of one directory, whose name goes between the look of a mount
+/// at the name and the moment the mount is on it.
+struct Going {
+    root: Arc<Above>,
+}
+
+/// The root, with the directory in it.
+struct Above(Arc<Place>);
+
+struct Place {
+    looks: mpsc::Sender<()>,
+    is_gone: Mutex<mpsc::Receiver<()>>,
+}
+
+impl FileSystem for Going {
+    fn root(&self) -> Arc<dyn Inode> {
+        self.root.clone()
+    }
+    fn dev(&self) -> Dev {
+        Dev::new(0, 831)
+    }
+    fn name(&self) -> &'static str {
+        "going"
+    }
+}
+
+impl Inode for Above {
+    fn metadata(&self) -> Metadata {
+        Metadata::kept_by_kernel(1, FileType::Directory, 0o755)
+    }
+    fn setattr(&self, _: &SetAttr) -> Result<()> {
+        Err(Errno::EPERM)
+    }
+    fn lookup(&self, _: &[u8]) -> Result<Arc<dyn Inode>> {
+        Ok(self.0.clone())
+    }
+    fn rmdir(&self, _: &[u8]) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl Inode for Place {
+    fn metadata(&self) -> Metadata {
+        Metadata::kept_by_kernel(2, FileType::Directory, 0o755)
+    }
+    fn setattr(&self, _: &SetAttr) -> Result<()> {
+        Err(Errno::EPERM)
+    }
+    fn mountable(&self) -> bool {
+        self.looks.send(()).unwrap();
+        let is_gone = self.is_gone.lock().unwrap();
+        is_gone.recv_timeout(Duration::from_secs(20)).unwrap();
+        true
+    }
+}
+
+/// A mount does not stay on a directory whose name goes at the same moment.
+#[test]
+fn a_mount_and_the_end_of_its_place_at_once() {
+    let world = world();
+    let first = Seat::first(&world);
+    let (looks, looked) = mpsc::channel();
+    let (gone, is_gone) = mpsc::channel();
+    let place = Place {
+        looks,
+        is_gone: Mutex::new(is_gone),
+    };
+    let going = Going {
+        root: Arc::new(Above(Arc::new(place))),
+    };
+    let flags = MountFlags::default();
+    first
+        .mounts
+        .mount(&first.at("/a"), Arc::new(going), flags)
+        .unwrap();
+    let second = first.unshare(UserNs::INITIAL);
+    let place = second.at("/a/place");
+    let filesystem = world.tmpfs(7);
+    thread::scope(|scope| {
+        let mount = scope.spawn(|| second.mounts.mount(&place, filesystem.clone(), flags));
+        looked.recv_timeout(Duration::from_secs(20)).unwrap();
+        world.rmdir("/a/place").unwrap();
+        gone.send(()).unwrap();
+        mount.join().unwrap().unwrap();
+    });
+    assert_eq!(Arc::strong_count(&filesystem), 1, "it is still mounted");
+}
+
+/// Spins, for the other thread to be in the middle of something short.
+fn wait_for(it: &AtomicBool) {
+    while !it.load(Ordering::Acquire) {
+        hint::spin_loop();
+    }
+}
+
+/// Who removes a directory sees the mount on it at any moment of a
+/// `pivot_root` that puts another one there.
+#[test]
+fn a_pivot_and_the_end_of_its_place_at_once() {
+    let world = world();
+    let first = Seat::first(&world);
+    for _ in 0..200 {
+        world.mkdir("/place").unwrap();
+        let second = first.unshare(UserNs::INITIAL);
+        second.mount("/place", 2).unwrap();
+        // Each has a directory for the other to go to.
+        let outer = [second.at("/place"), second.at("/place/a")];
+        second.mount("/place/a", 3).unwrap();
+        let inner = [second.at("/place/a"), second.at("/place/a/a")];
+        let mut turns = [(&outer, &inner), (&inner, &outer)].into_iter().cycle();
+        let mut turn = || {
+            let ([root, _], [new, old]) = turns.next().unwrap();
+            second.mounts.pivot_root(root, new, old)
+        };
+        let [is_turning, is_gone] = [false; 2].map(AtomicBool::new);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                wait_for(&is_turning);
+                world.rmdir("/place").unwrap();
+                is_gone.store(true, Ordering::Release);
+            });
+            for _ in 0..4 {
+                turn().unwrap();
+            }
+            is_turning.store(true, Ordering::Release);
+            while turn().is_ok() && !is_gone.load(Ordering::Acquire) {
+                hint::spin_loop();
+            }
+        });
+        assert_eq!(turn(), Err(Errno::EINVAL), "they are still mounted");
+    }
+}
+
+/// A copy of a tree of mounts does not keep one on a directory whose name
+/// goes while the copy is made.
+#[test]
+fn a_recursive_bind_and_the_end_of_a_place_at_once() {
+    let world = world();
+    let first = Seat::first(&world);
+    let second = first.unshare(UserNs::INITIAL);
+    let place = "/a/place";
+    let filesystem = world.tmpfs(7);
+    let flags = MountFlags::default();
+    // Enough for the copy to take a while.
+    for number in 0..300 {
+        let other = format!("/a/{number}");
+        world.mkdir(&other).unwrap();
+        second.bind("/b", &other).unwrap();
+    }
+    for _ in 0..50 {
+        world.mkdir(place).unwrap();
+        second
+            .mounts
+            .mount(&second.at(place), filesystem.clone(), flags)
+            .unwrap();
+        let (from, to) = (second.at("/a"), second.at("/c"));
+        let is_copying = AtomicBool::new(false);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                wait_for(&is_copying);
+                world.rmdir(place).unwrap();
+            });
+            is_copying.store(true, Ordering::Release);
+            second.mounts.bind(&from, &to, true).unwrap();
+        });
+        assert_eq!(Arc::strong_count(&filesystem), 1, "it is still mounted");
+        second.unmount("/c").unwrap();
+    }
 }
