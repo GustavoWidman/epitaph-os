@@ -72,6 +72,20 @@ guarded() {
     test "$left" -le 300
 }
 
+# checks: that the module's check passes, and not while sshd hangs.
+checks() {
+    unit=$(systemctl cat epitaph-confirm | sed -n 's|^ExecStart=\(/nix/store/[^ ]*\).*|\1|p')
+    check=$(grep -o '/nix/store/[^ ;]*-epitaph-good' "$unit")
+    timeout 5 "$check"
+    systemctl kill --kill-whom=main -s STOP sshd
+    # The port is as it was. The check would wait 10 s at each address, longer
+    # than the host lets sshd be silent.
+    ss -Hltn 'sport = :22' | grep -q .
+    fails timeout 5 "$check"
+    systemctl kill --kill-whom=main -s CONT sshd
+    "$check"
+}
+
 # logged STEP KERNEL: that the journal has the boot of STEP on the KERNEL.
 logged() {
     journalctl --no-pager -u installed-test -o cat |
@@ -218,6 +232,7 @@ case $step in
         started epitaph one
         confirmed
         logged install linux
+        checks
         ls $entries/epitaph-*+1*.conf
         # A generation that does not build changes nothing.
         state > /tmp/before
