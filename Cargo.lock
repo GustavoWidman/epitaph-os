@@ -1146,7 +1146,7 @@ dependencies = [
 
 [[package]]
 name = "kernel"
-version = "0.234.0"
+version = "0.235.0"
 dependencies = [
  "abi",
  "aes",
