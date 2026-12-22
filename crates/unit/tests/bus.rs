@@ -1483,6 +1483,63 @@ mod calls {
     }
 
     #[test]
+    fn a_job_names_those_that_wait_for_it_and_those_it_waits_for() {
+        let unit = |ordering: &str| {
+            format!(
+                "[Unit]\nDefaultDependencies=no\n{ordering}\n\
+                 [Service]\nType=notify\nExecStart=/daemon"
+            )
+        };
+        let (a, b, c) = (
+            unit(""),
+            unit("After=a.service\nRequires=a.service"),
+            unit("After=b.service\nRequires=b.service"),
+        );
+        let mut world = World::new(&[("a.service", &a), ("b.service", &b), ("c.service", &c)]);
+        let start = manager("StartUnit", vec![string("c.service"), string("replace")]);
+        answer(&mut world, start);
+        let id = |world: &World, name: &str| {
+            let jobs = world.manager.jobs();
+            let job = jobs.iter().find(|job| job.unit.as_str() == name);
+            job.expect("a job").id
+        };
+        let ids = ["a.service", "b.service", "c.service"].map(|name| id(&world, name));
+        let numbers = |reply: Message| -> Vec<u32> {
+            let [Array(signature, jobs)] = reply.body.as_slice() else {
+                panic!("{reply:?}")
+            };
+            assert_eq!(signature, "(usssoo)");
+            let number = |job: &Value| match job {
+                Struct(fields) => match fields[0] {
+                    U32(number) => number,
+                    _ => panic!("{job:?}"),
+                },
+                _ => panic!("{job:?}"),
+            };
+            jobs.iter().map(number).collect()
+        };
+        let beside = |world: &mut World, method: &str, job: u32| {
+            numbers(answer(world, manager(method, vec![U32(job)])))
+        };
+        // Only those next to it in the order.
+        let [a, b, c] = ids;
+        assert_eq!(beside(&mut world, "GetJobAfter", a), [b]);
+        assert_eq!(beside(&mut world, "GetJobAfter", b), [c]);
+        assert_eq!(beside(&mut world, "GetJobAfter", c), Vec::<u32>::new());
+        assert_eq!(beside(&mut world, "GetJobBefore", a), Vec::<u32>::new());
+        assert_eq!(beside(&mut world, "GetJobBefore", b), [a]);
+        assert_eq!(beside(&mut world, "GetJobBefore", c), [b]);
+        let path = format!("/org/freedesktop/systemd1/job/{b}");
+        for (method, expected) in [("GetAfter", c), ("GetBefore", a)] {
+            let call =
+                Message::method_call(12, &path, method).interface("org.freedesktop.systemd1.Job");
+            assert_eq!(numbers(answer(&mut world, call)), [expected], "{method}");
+        }
+        let gone = manager("GetJobAfter", vec![U32(c + 1000)]);
+        error(&mut world, gone, Error::NoSuchJob);
+    }
+
+    #[test]
     fn unit_methods_and_live_job() {
         let mut world = World::new(&[(
             "worker.service",
