@@ -346,7 +346,7 @@ fn updates_are_emitted_on_start_stop_reload_and_failure() {
         stream: &|_, _| None,
         resolve: &|_| unreachable!(),
         uid: Some(0),
-        unit_uid: &|_| unreachable!(),
+        owner: &|_| [None; 2],
         owns: &|_, _| unreachable!(),
         unit_of: &|_, _| None,
         environment: &env,

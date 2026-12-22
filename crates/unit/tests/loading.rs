@@ -1222,6 +1222,135 @@ fn programs_of_templates_belong_to_their_instances() {
     assert!(!attached("app@own.service"));
 }
 
+/// `systemctl is-enabled` of systemd 262 says the same of these files.
+#[test]
+fn a_unit_file_is_enabled_as_systemd_sees_it() {
+    const ETC: &str = "/etc/systemd/system";
+    const RUN: &str = "/run/systemd/system";
+    const LIB: &str = "/usr/lib/systemd/system";
+    let install = "[Service]\nExecStart=/a\n[Install]\nWantedBy=multi-user.target\nAlias=b.service";
+    let plain = "[Service]\nExecStart=/a";
+    type Links<'a> = &'a [(&'a str, &'a str)];
+    let cases: [(&str, &str, Links<'_>, &str); 16] = [
+        (LIB, plain, &[], "static"),
+        (LIB, install, &[], "disabled"),
+        (
+            LIB,
+            "[Service]\nExecStart=/a\n[Install]\nAlso=c.service",
+            &[],
+            "indirect",
+        ),
+        ("/run/systemd/generator", plain, &[], "generated"),
+        ("/run/systemd/transient", plain, &[], "transient"),
+        (LIB, "", &[], "masked"),
+        (RUN, "", &[], "masked-runtime"),
+        (LIB, plain, &[(ETC, "x.target.wants/a.service")], "enabled"),
+        (
+            LIB,
+            plain,
+            &[(ETC, "x.target.upholds/a.service")],
+            "enabled",
+        ),
+        (
+            LIB,
+            plain,
+            &[(RUN, "x.target.requires/a.service")],
+            "enabled-runtime",
+        ),
+        (LIB, plain, &[(LIB, "x.target.wants/a.service")], "static"),
+        (LIB, install, &[(ETC, "b.service")], "enabled"),
+        (LIB, install, &[(ETC, "c.service")], "indirect"),
+        ("/nix/store/units", install, &[(ETC, "a.service")], "linked"),
+        (
+            "/nix/store/units",
+            plain,
+            &[(RUN, "a.service")],
+            "linked-runtime",
+        ),
+        (
+            "/nix/store/units",
+            plain,
+            &[(ETC, "a.service"), (ETC, "x.target.wants/a.service")],
+            "enabled",
+        ),
+    ];
+    for (home, text, links, state) in cases {
+        let tree = Tree::default();
+        let file = format!("{home}/a.service");
+        tree.file(&file, text);
+        for (dir, name) in links {
+            tree.link(&format!("{dir}/{name}"), &file);
+        }
+        let answer = tree.loader().file_state(&Name::new("a.service"));
+        assert_eq!(answer, Some(state), "{home} {links:?} {text}");
+    }
+
+    let tree = Tree::default();
+    tree.file(&format!("{LIB}/a@.service"), plain);
+    let link = format!("{LIB}/x.target.wants/a@1.service");
+    tree.link(&link, "../a@.service");
+    tree.file(&format!("{LIB}/a@.mount"), "[Mount]\nWhere=/a");
+    tree.link(
+        &format!("{ETC}/other.service"),
+        "/usr/lib/systemd/system/o.service",
+    );
+    tree.file(&format!("{LIB}/o.service"), install);
+    tree.link(
+        &format!("{ETC}/dangling.service"),
+        "/nowhere/dangling.service",
+    );
+    for (name, state) in [
+        ("a@1.service", Some("static")),
+        ("a@.service", Some("static")),
+        ("a@1.mount", Some("bad")),
+        ("other.service", Some("alias")),
+        ("dangling.service", Some("bad")),
+        ("none.service", None),
+        ("b.slice", None),
+    ] {
+        assert_eq!(tree.loader().file_state(&Name::new(name)), state, "{name}");
+    }
+
+    // The manager's own units have the state of the files they replace.
+    let loader = tree.loader().providing(&["o.service", "p.service"]);
+    assert_eq!(loader.file_state(&Name::new("o.service")), Some("indirect"));
+    assert_eq!(loader.file_state(&Name::new("p.service")), None);
+}
+
+#[test]
+fn the_first_rule_that_matches_is_the_preset() {
+    let tree = Tree::units(&[
+        ("a.service", "[Service]\nExecStart=/a"),
+        ("a@.service", "[Service]\nExecStart=/a"),
+        ("b.service", "[Service]\nExecStart=/a"),
+        ("c.service", "[Service]\nExecStart=/a"),
+        ("d.service", ""),
+    ]);
+    let preset = |name: &str| {
+        let loader = tree.loader();
+        loader.file_preset(&loader.load(&Name::new(name)))
+    };
+    assert_eq!(preset("a.service"), "enabled");
+    assert_eq!(preset("absent.service"), "");
+    assert_eq!(preset("a.slice"), "");
+    tree.file(
+        "/usr/lib/systemd/system-preset/50-a.preset",
+        "# a comment\nenable a.*\nenable a@.service one two\ndisable b.service\nwhat c.service\n",
+    );
+    tree.file("/usr/lib/systemd/system-preset/60-b.preset", "enable *");
+    tree.file("/etc/systemd/system-preset/60-b.preset", "ignore\t*");
+    tree.file("/etc/systemd/system-preset/00-c.conf", "disable *");
+    for (name, answer) in [
+        ("a.service", "enabled"),
+        ("a@three.service", "enabled"),
+        ("b.service", "disabled"),
+        ("c.service", "ignored"),
+        ("d.service", "ignored"),
+    ] {
+        assert_eq!(preset(name), answer, "{name}");
+    }
+}
+
 /// Files that count each time the loader looks for a program.
 struct Watched {
     tree: Tree,

@@ -36,7 +36,8 @@ pub struct Caller<'a, F: Files> {
     pub pid: Pid,
     /// Only read-only calls may omit the bus driver's credentials.
     pub uid: Option<u32>,
-    pub unit_uid: &'a dyn Fn(&Name) -> Option<u32>,
+    /// The user and the group that a unit's processes run as, if it has any.
+    pub owner: &'a dyn Fn(&Name) -> [Option<u32>; 2],
     pub owns: &'a dyn Fn(Pid, u32) -> Result<bool, (Error, String)>,
     /// Resolve a descriptor index and check access for input or output.
     pub stream: &'a dyn Fn(u32, bool) -> Option<Rc<OwnedFd>>,
@@ -53,7 +54,7 @@ impl<F: Files> Caller<'_, F> {
         if self.uid == Some(0) {
             return Ok(());
         }
-        let (Some(sender), Some(owner)) = (self.uid, (self.unit_uid)(target)) else {
+        let (Some(sender), Some(owner)) = (self.uid, (self.owner)(target)[0]) else {
             return Err((
                 Error::AccessDenied,
                 "Unknown sender or unit credentials.".into(),
@@ -509,7 +510,12 @@ impl<F: Files> Manager<F> {
             }
             _ => None,
         };
+        let owner = match object {
+            Object::Unit(id) => (caller.owner)(self.name_of(id)),
+            _ => [None; 2],
+        };
         let inputs = Inputs {
+            owner,
             environment: Some(caller.environment),
             usage: measures.as_ref().map(|(usage, _)| usage),
             stored: measures.as_ref().map(|(_, stored)| *stored),

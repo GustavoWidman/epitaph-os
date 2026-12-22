@@ -118,6 +118,8 @@ pub trait System {
     fn program(&self, pid: Pid) -> Option<String>;
     /// How many descriptors are held for a unit.
     fn stored(&self, unit: &Name) -> usize;
+    /// The user and the group its processes run as.
+    fn owner(&self, unit: &Name) -> [Option<u32>; 2];
     fn journal(&self) -> Option<&Journal>;
     fn identity(&self) -> &Identity;
 }
@@ -614,11 +616,12 @@ impl Query {
                 environment: None,
                 usage: usage.as_ref(),
                 stored: usage.as_ref().map(|_| system.stored(name)),
+                owner: system.owner(name),
             };
             let block = manager
                 .show_properties(unit, &inputs, wanted)
                 .iter()
-                .map(|property| property.text(manager.zone()))
+                .flat_map(|property| property.lines(manager.zone()))
                 .collect();
             blocks.push(block);
         }
@@ -847,7 +850,8 @@ impl Query {
         }
         out.push('\n');
         let mut line = |label: &str, value: &str| {
-            let _ = writeln!(out, "{label:>11}: {value}");
+            let colon = if label.is_empty() { " " } else { ":" };
+            let _ = writeln!(out, "{label:>11}{colon} {value}");
         };
         let loaded = match (&config.load, &config.source) {
             (Load::Loaded, Some(source)) => format!("loaded ({source})"),
@@ -899,10 +903,16 @@ impl Query {
         {
             line("Condition", "start condition unmet");
         }
-        for name in ["TriggeredBy", "Triggers", "Listen"] {
+        for name in ["TriggeredBy", "Triggers"] {
             let text = property(name);
             if !text.is_empty() {
                 line(name, &text);
+            }
+        }
+        if let Some(listen) = properties.get("Listen") {
+            let addresses: Vec<_> = listen.lines(manager.zone());
+            for (index, (name, text)) in addresses.iter().enumerate() {
+                line(if index == 0 { name } else { "" }, text);
             }
         }
         if !config.documentation.is_empty() {

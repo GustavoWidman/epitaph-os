@@ -50,6 +50,8 @@ pub struct Inputs<'a> {
     pub environment: Option<&'a Environment>,
     pub usage: Option<&'a Usage>,
     pub stored: Option<usize>,
+    /// The user and the group the unit's processes run as.
+    pub owner: [Option<u32>; 2],
 }
 
 #[derive(Debug, PartialEq)]
@@ -190,6 +192,9 @@ fn bind_rules(rules: &[BindRule]) -> Value {
     Value::Array("(iiqq)".into(), rules.iter().rev().map(fields).collect())
 }
 
+/// `UID` and `GID` of a unit whose processes run as nobody in particular.
+pub(in crate::manager) const NOBODY: u32 = u32::MAX;
+
 fn has_cgroup(kind: Kind) -> bool {
     matches!(
         kind,
@@ -321,9 +326,15 @@ impl<F: Files> Manager<F> {
         }
     }
 
-    /// What the supervisor measured of a unit whose type has a cgroup.
+    /// What the supervisor knows of a unit whose type has a cgroup.
     fn read_measured(&self, unit: UnitId, inputs: &Inputs<'_>, reader: &mut Reader<'_>) {
         let kind = self.name_of(unit).kind();
+        if matches!(
+            kind,
+            Kind::Service | Kind::Socket | Kind::Mount | Kind::Swap
+        ) {
+            reader.read(OWNER, &inputs.owner, &());
+        }
         if let (Kind::Service, Some(count)) = (kind, inputs.stored) {
             reader.read(STORED, &count, &());
         }
@@ -425,6 +436,15 @@ impl<F: Files> Manager<F> {
         }),
         row("DropInPaths", "as", |m, id| {
             strings(&m.config(*id).drop_ins)
+        }),
+        row("UnitFileState", "s", |m, id| {
+            string(m.loader.unit_state(m.config(*id)))
+        }),
+        row("UnitFilePreset", "s", |m, id| {
+            string(m.loader.file_preset(m.config(*id)))
+        }),
+        row("NeedDaemonReload", "b", |m, id| {
+            Bool(m.loader.is_outdated(m.config(*id)))
         }),
         row("LoadError", "(ss)", |m, id| load_error(m.config(*id))),
         row("Transient", "b", |m, id| Bool(m.config(*id).transient)),
@@ -789,6 +809,12 @@ const CGROUP: Table<Unit> = &[
 const OOM_POLICY: Table<Unit> = &[row("OOMPolicy", "s", |unit, _| {
     string(unit.resources.oom_policy().as_str())
 })];
+
+/// The largest number stands for none, as in systemd.
+const OWNER: Table<[Option<u32>; 2]> = &[
+    row("UID", "u", |[user, _], _| U32(user.unwrap_or(NOBODY))),
+    row("GID", "u", |[_, group], _| U32(group.unwrap_or(NOBODY))),
+];
 
 const STORED: Table<usize> = &[row("NFileDescriptorStore", "u", |count, _| {
     U32(*count as u32)

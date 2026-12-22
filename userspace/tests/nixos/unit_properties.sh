@@ -1,0 +1,80 @@
+# What the bus and `systemctl show` say of a unit, with either manager. The
+# expected words are those that systemd prints for the same units.
+set -eu
+export PATH=/run/current-system/sw/bin:$PATH
+sleep=/run/current-system/sw/bin/sleep
+units=/run/systemd/system
+fail() {
+    echo "$*"
+    exit 1
+}
+same() { [ "$2" = "$3" ] || fail "$1: '$2' is not '$3'"; }
+show() { systemctl show -P "$1" "$2"; }
+trap 'systemctl stop props.socket props.service props-user.service || true
+    rm -rf $units/props* /run/systemd/system-preset/00-a-props.preset
+    systemctl daemon-reload' EXIT
+
+mkdir -p $units /run/systemd/system-preset
+printf '[Service]\nExecStart=%s 600\n[Install]\nWantedBy=multi-user.target\n' $sleep > $units/props.service
+printf '[Service]\nExecStart=%s 600\nUser=nobody\n' $sleep > $units/props-user.service
+printf '[Socket]\nListenStream=/run/props.sock\nListenDatagram=127.0.0.1:4711\n' > $units/props.socket
+echo 'disable props.service' > /run/systemd/system-preset/00-a-props.preset
+systemctl daemon-reload
+systemctl start props.service props-user.service
+
+# Whether a unit file is enabled is what `is-enabled` finds on the disk.
+systemctl list-units --all --plain --no-legend | cut -d' ' -f1 > /tmp/props-units
+xargs systemctl show -p Id,UnitFileState,FragmentPath -- < /tmp/props-units |
+    awk -F= '
+        { value[$1] = $2 }
+        /^$/ { row() }
+        END { row() }
+        function row() {
+            if (value["FragmentPath"]) print value["Id"], value["UnitFileState"]
+            delete value
+        }' | sort -u > /tmp/props-states
+[ "$(wc -l < /tmp/props-states)" -gt 50 ] || fail "few unit files: $(cat /tmp/props-states)"
+cut -d' ' -f1 /tmp/props-states > /tmp/props-ids
+xargs systemctl is-enabled -- < /tmp/props-ids > /tmp/props-enabled || true
+paste -d' ' /tmp/props-ids /tmp/props-enabled > /tmp/props-expected
+cmp /tmp/props-states /tmp/props-expected || {
+    diff /tmp/props-states /tmp/props-expected
+    fail "UnitFileState is not what is-enabled says"
+}
+same "not enabled" "$(show UnitFileState props.service)" disabled
+same "a slice without a file" "$(show UnitFileState props-none.slice)" ""
+printf '[Service]\nExecStart=%s 600\n' $sleep > $units/props-gone.service
+systemctl daemon-reload
+systemctl start props-gone.service
+rm $units/props-gone.service
+same "a file that is gone" "$(show UnitFileState props-gone.service)" bad
+systemctl stop props-gone.service
+systemctl enable --runtime props.service
+same enabled "$(show UnitFileState props.service)" enabled-runtime
+systemctl disable --runtime props.service
+
+same "the preset" "$(show UnitFilePreset props.service)" disabled
+same "the preset of NixOS" "$(show UnitFilePreset props-user.service)" ignored
+
+same "the user" "$(show UID props-user.service) $(show GID props-user.service)" \
+    "$(id -u nobody) $(id -g nobody)"
+same "no user" "$(show UID props.service) $(show GID props.service)" "[not set] [not set]"
+same "a user on the bus" "$(busctl get-property org.freedesktop.systemd1 \
+    /org/freedesktop/systemd1/unit/props_2duser_2eservice \
+    org.freedesktop.systemd1.Service UID)" "u $(id -u nobody)"
+
+same "as read" "$(show NeedDaemonReload props.service)" no
+echo '# more' >> $units/props.service
+same "a file written" "$(show NeedDaemonReload props.service)" yes
+systemctl daemon-reload
+same "read again" "$(show NeedDaemonReload props.service)" no
+mkdir $units/props.service.d
+printf '[Service]\nRestartSec=5\n' > $units/props.service.d/more.conf
+same "a new drop-in" "$(show NeedDaemonReload props.service)" yes
+systemctl daemon-reload
+same "the drop-in read" "$(show NeedDaemonReload props.service)" no
+
+systemctl stop props.service
+systemctl start props.socket
+same "the addresses" "$(show Listen props.socket)" "/run/props.sock (Stream)
+127.0.0.1:4711 (Datagram)"

@@ -1,6 +1,7 @@
 //! Finding a unit's files: the search path and its precedence, drop-ins,
 //! templates, aliases, masks and the `.wants` and `.requires` directories.
 
+mod install;
 pub mod snapshot;
 
 use std::cell::OnceCell;
@@ -49,7 +50,8 @@ pub trait Files: 'static {
     fn list(&self, path: &str) -> Vec<String>;
     /// Where a symbolic link points, if `path` is one.
     fn link(&self, path: &str) -> Option<String>;
-    /// What becomes another number when a directory gets or loses a name.
+    /// What becomes another number when a directory gets or loses a name, or
+    /// when a file is written.
     fn stamp(&self, path: &str) -> u128;
 }
 
@@ -298,6 +300,11 @@ impl<F: Files> Loader<F> {
             unit.refuse_manual_stop = true;
             return unit;
         }
+        self.load_file(name)
+    }
+
+    /// What the files say of a unit, even of one that the manager provides.
+    fn load_file(&self, name: &Name) -> Unit {
         let index = self.index();
         let mut fragment = None;
         for file in std::iter::once(name.clone()).chain(name.template()) {
@@ -314,7 +321,8 @@ impl<F: Files> Loader<F> {
             break;
         }
         let names = self.names(name);
-        let drop_ins = self.drop_ins(&names);
+        let entries = &self.index().entries;
+        let drop_ins = self.drop_ins(&names, &|dir| entries.get(dir).map_or(&[], Vec::as_slice));
         // These always exist. A target such as `time-set.target` exists only
         // when someone ships it, though ordering against it is harmless.
         let built_in = matches!(name.kind(), Kind::Device | Kind::Slice);
@@ -347,6 +355,7 @@ impl<F: Files> Loader<F> {
                 unit.add_dep(dep, wanted);
             }
         }
+        unit.written = self.written(&unit);
         unit
     }
 
@@ -389,9 +398,9 @@ impl<F: Files> Loader<F> {
     }
 
     /// The drop-ins of `names`, in the order they apply: by file name, each
-    /// from the first directory that has it.
-    fn drop_ins(&self, names: &[Name]) -> Vec<Source> {
-        let entries = &self.index().entries;
+    /// from the first directory that has it. `roots` says which directories of
+    /// the search path have a directory of a name.
+    fn drop_ins<'a>(&self, names: &[Name], roots: &dyn Fn(&str) -> &'a [usize]) -> Vec<Source> {
         let mut dirs: Vec<String> = Vec::new();
         for name in names {
             dirs.push(format!("{name}.d"));
@@ -408,7 +417,7 @@ impl<F: Files> Loader<F> {
         dirs.push(format!("{}.d", names[0].kind().suffix()));
         let mut found: HashMap<String, String> = HashMap::new();
         for dir in dirs {
-            for &root in entries.get(&dir).into_iter().flatten() {
+            for &root in roots(&dir) {
                 let path = format!("{}/{dir}", self.paths[root]);
                 for file in self.list(&path) {
                     if file.ends_with(".conf") {

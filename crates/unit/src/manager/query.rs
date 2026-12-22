@@ -2,7 +2,7 @@
 
 use dbus::Value;
 
-use super::bus::{Inputs, Property, Wanted};
+use super::bus::{Inputs, Property, Wanted, NOBODY};
 use super::service::Phase;
 use super::{Active, Manager, Pid, State, UnitId};
 use crate::config::exec::Stream;
@@ -207,12 +207,33 @@ impl<F: Files> Manager<F> {
     pub fn properties(&self, unit: UnitId) -> Vec<(&'static str, String)> {
         self.show_properties(unit, &Inputs::default(), Wanted::All)
             .iter()
-            .map(|property| property.text(self.zone()))
+            .flat_map(|property| property.lines(self.zone()))
             .collect()
     }
 }
 
 impl Property {
+    /// The lines of `systemctl show`. A list of structures has one for each.
+    pub(crate) fn lines(&self, zone: &Zone) -> Vec<(&'static str, String)> {
+        let entry = |item: &Value| match item {
+            Value::Struct(fields) => match (self.name, fields.as_slice()) {
+                ("Listen", [Value::String(kind), Value::String(address)]) => {
+                    Some(format!("{address} ({kind})"))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        match &self.value {
+            Value::Array(_, items) if matches!(self.name, "Listen") => items
+                .iter()
+                .filter_map(entry)
+                .map(|text| (self.name, text))
+                .collect(),
+            _ => vec![self.text(zone)],
+        }
+    }
+
     /// Times are on the clocks of `zone`.
     pub(crate) fn text(&self, zone: &Zone) -> (&'static str, String) {
         let name = self.name;
@@ -220,6 +241,7 @@ impl Property {
             Value::String(text) => text.clone(),
             Value::Bool(value) => if *value { "yes" } else { "no" }.into(),
             Value::I32(n) => n.to_string(),
+            Value::U32(NOBODY) if matches!(name, "UID" | "GID") => "[not set]".into(),
             Value::U32(n) => n.to_string(),
             Value::U64(n) => match name {
                 "CPUUsageNSec" | "MemoryCurrent" | "MemoryPeak" | "TasksCurrent"
@@ -247,11 +269,6 @@ impl Property {
                 .iter()
                 .map(|item| match item {
                     Value::String(text) => text.clone(),
-                    // Listen prints only the address of each (type, address).
-                    Value::Struct(pair) => match pair.as_slice() {
-                        [Value::String(_), Value::String(address)] => address.clone(),
-                        _ => format!("{item:?}"),
-                    },
                     _ => format!("{item:?}"),
                 })
                 .collect::<Vec<_>>()

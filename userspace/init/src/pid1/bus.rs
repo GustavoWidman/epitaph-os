@@ -14,7 +14,7 @@ use unit::bus::{self, Caller, Dispatch};
 use unit::manager::{Action, Event, JobId, Pid, Refusal, UnitId};
 use unit::value::Usec;
 
-use super::{sockets, unit_behind, Init, Source};
+use super::{owner_of, sockets, unit_behind, Init, Source};
 use crate::sys;
 
 const SOCKET: &str = "/run/systemd/private";
@@ -475,7 +475,7 @@ impl Init {
             },
             resolve: &|id| super::cgroups::resolve(id, &descriptors),
             uid,
-            unit_uid: &|name| Some(self.owners.get(name)?[0]?.0),
+            owner: &|name| owner_of(&self.owners, name),
             owns: &|pid, uid| {
                 super::cgroups::owned_by(pid, uid).map_err(|error| {
                     (

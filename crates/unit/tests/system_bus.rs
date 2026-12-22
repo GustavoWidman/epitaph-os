@@ -342,7 +342,7 @@ fn signals_follow_subscribers_and_requesters() {
             stream: &|_, _| None,
             resolve: &|_| unreachable!(),
             uid: Some(0),
-            unit_uid: &|_| unreachable!(),
+            owner: &|_| [None; 2],
             owns: &|_, _| unreachable!(),
             unit_of: &|_, _| None,
             environment: &Environment::new(),
