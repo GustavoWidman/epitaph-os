@@ -6,8 +6,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use cred::{Capability, Cred};
 use spin::Mutex;
 use vfs::{
-    Acls, Dev, Errno, FileSystem, FsStats, Host, Inode, Metadata, NewNode, NodeKind, Path, Result,
-    SleepyMutex,
+    Access, Acls, Dev, Errno, FileSystem, FsStats, Host, Inode, Metadata, NewNode, NodeKind, Path,
+    Result, SleepyMutex,
 };
 
 use crate::{
@@ -15,7 +15,8 @@ use crate::{
     marks::{Mark, Origin, Prefix},
     node::{Body, Node},
     options::{self, Asked, Config, Durable, Redirect, Uuid, Xino},
-    shared::{clean, forget, Numbers, Shared, Source},
+    rights::Mounter,
+    shared::{forget, Numbers, Shared, Source},
 };
 
 /// The name of the filesystem type.
@@ -33,6 +34,8 @@ const SMALL_NUMBERS: i32 = 1;
 /// Where in the work directory files are made, and where the index is.
 const WORK: &[u8] = b"work";
 const INDEX: &[u8] = b"index";
+/// What in the first of them keeps it from being used again.
+const INCOMPATIBLE: &[u8] = b"incompat";
 
 /// The upper and work directories of the mounts there are, by address.
 static IN_USE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -96,6 +99,7 @@ impl Overlay {
         let mut claims = Claims::default();
         let mut sources = alloc::vec![Source::default()];
         sources[0].dev = new_dev();
+        let mounter = Mounter::new(cred);
         let trusted = cred.capable(Capability::SysAdmin);
         let prefix = match config.userxattr {
             true => Prefix::User,
@@ -115,15 +119,15 @@ impl Overlay {
             let base = work_base(&layer, &asked_upper.path, &asked_work.path)?;
             claims.claim(&base, config.index)?;
             owner = asked_upper.path.stored(cred.fsuid, cred.fsgid)?;
-            work = make_work(&base, owner)?.filter(|_| !asked_upper.path.read_only());
+            work = make_work(&mounter, &base, owner)?.filter(|_| !asked_upper.path.read_only());
             if let Some(work) = &work {
                 marks = trusted || prefix == Prefix::User;
-                marks = marks && takes_marks(work, prefix);
+                marks = marks && takes_marks(&mounter, work, prefix);
                 if !marks {
                     do_without_marks(&mut config);
                 }
                 if config.durable == Durable::Volatile {
-                    leave_volatile(&base, owner)?;
+                    leave_volatile(&mounter, &base, owner)?;
                 }
                 small &= has_small_numbers(&asked_upper.path) == Some(true);
             }
@@ -174,7 +178,9 @@ impl Overlay {
         roots.extend(work.iter().map(Real::address));
 
         let uuid = match &upper {
-            Some((layer, _)) if marks => own_uuid(&Real::root(layer), prefix, &mut config, host),
+            Some((layer, _)) if marks => {
+                own_uuid(&mounter, &Real::root(layer), prefix, &mut config, host)
+            }
             _ => None,
         };
         let (base, upper) = upper.map(|(layer, base)| (base, layer)).unzip();
@@ -189,11 +195,7 @@ impl Overlay {
             roots,
             sources,
             numbers,
-            // Who may read and search everything needs no check.
-            mounter: match cred.capable(Capability::DacOverride) {
-                true => None,
-                false => Some(cred.clone()),
-            },
+            mounter,
             owner,
             ns: cred.user_ns.clone(),
             trusted,
@@ -210,7 +212,7 @@ impl Overlay {
             seed: (half(0), half(8)),
         };
         if let (Some(base), Some(upper), true) = (&base, &upper, config.index) {
-            shared.index = open_index(&shared, base, &Real::root(upper))?;
+            shared.index = open_index(&mut shared, base, &Real::root(upper))?;
         }
         shared.config.index = shared.index.is_some();
 
@@ -415,36 +417,35 @@ fn directory(owner: (u32, u32)) -> NewNode<'static> {
 /// there. `None` if there can be none, which leaves the overlay read-only.
 /// `EINVAL` for one that a mount used that did not care for what is on the
 /// disk, and that may have lost some of it.
-fn make_work(base: &Real, owner: (u32, u32)) -> Result<Option<Real>> {
-    if let Some(work) = base.child(WORK, None)? {
-        if let Some(incompatible) = directory_in(&work, b"incompat")? {
-            if !incompatible.list(None)?.is_empty() {
-                return Err(Errno::EINVAL);
-            }
-        }
-        if clean(base, WORK).is_err() {
-            return Ok(None);
-        }
+fn make_work(mounter: &Mounter, base: &Real, owner: (u32, u32)) -> Result<Option<Real>> {
+    if let Ok(true) = is_incompatible(mounter, base) {
+        return Err(Errno::EINVAL);
     }
-    let Ok(inode) = base.inode.create(WORK, directory(owner)) else {
-        return Ok(None);
-    };
-    Ok(Some(base.at(inode)))
+    let cleaned = mounter.clean(base, WORK);
+    let made = cleaned.and_then(|()| mounter.create(base, WORK, directory(owner)));
+    Ok(made.ok())
 }
 
-fn directory_in(dir: &Real, name: &[u8]) -> Result<Option<Real>> {
-    match dir.metadata().is_dir() {
-        true => Ok(dir
-            .child(name, None)?
-            .filter(|found| found.metadata().is_dir())),
-        false => Ok(None),
+/// Whether an earlier mount left word in the work directory `base` that no
+/// other may use it, as [`leave_volatile`] does.
+fn is_incompatible(mounter: &Mounter, base: &Real) -> Result<bool> {
+    let mut dir = base.clone();
+    for name in [WORK, INCOMPATIBLE] {
+        match mounter.child(&dir, name)? {
+            Some(found) if found.metadata().is_dir() => dir = found,
+            _ => return Ok(false),
+        }
     }
+    mounter.may(&dir, Access::READ)?;
+    Ok(!dir.list(None)?.is_empty())
 }
 
 /// Whether the upper layer takes the overlay's attributes.
-fn takes_marks(work: &Real, prefix: Prefix) -> bool {
+fn takes_marks(mounter: &Mounter, work: &Real, prefix: Prefix) -> bool {
     let name = Mark::Opaque.name(prefix);
-    let set = work.inode.setxattr(&name, b"0", 0);
+    let set = mounter
+        .may_mark(work, prefix)
+        .and_then(|()| work.inode.setxattr(&name, b"0", 0));
     set.and_then(|()| work.inode.removexattr(&name)).is_ok()
 }
 
@@ -462,19 +463,19 @@ fn do_without_marks(config: &mut Config) {
 
 /// Leaves a sign in the work directory that keeps the layer from being
 /// mounted again.
-fn leave_volatile(base: &Real, owner: (u32, u32)) -> Result<()> {
+fn leave_volatile(mounter: &Mounter, base: &Real, owner: (u32, u32)) -> Result<()> {
     let mut dir = base.clone();
-    for name in [WORK, b"incompat", b"volatile"] {
-        dir = match dir.child(name, None)? {
+    for name in [WORK, INCOMPATIBLE, b"volatile"] {
+        dir = match mounter.child(&dir, name)? {
             Some(found) => found,
-            None => dir.at(dir.inode.create(name, directory(owner))?),
+            None => mounter.create(&dir, name, directory(owner))?,
         };
     }
     let sign = NewNode {
         kind: NodeKind::Regular,
         ..directory(owner)
     };
-    dir.inode.create(b"dirty", sign).map(drop)
+    mounter.create(&dir, b"dirty", sign).map(drop)
 }
 
 /// The addresses of the roots of the layers. `ELOOP` if one of them is in
@@ -503,6 +504,7 @@ fn check_overlaps(asked: &Asked) -> Result<Vec<usize>> {
 /// The number of the overlay, which is written down in its upper layer. One
 /// that was used without a number goes without.
 fn own_uuid(
+    mounter: &Mounter,
     upper: &Real,
     prefix: Prefix,
     config: &mut Config,
@@ -519,7 +521,11 @@ fn own_uuid(
     }
     let used = upper.inode.getxattr(&Mark::Impure.name(prefix)).is_ok();
     let uuid = host.uuid();
-    if config.uuid == Uuid::Auto && used || upper.inode.setxattr(&name, &uuid, 0).is_err() {
+    let kept = || {
+        mounter.may_mark(upper, prefix)?;
+        upper.inode.setxattr(&name, &uuid, 0)
+    };
+    if config.uuid == Uuid::Auto && used || kept().is_err() {
         config.uuid = Uuid::Null;
         return None;
     }
@@ -528,8 +534,10 @@ fn own_uuid(
 }
 
 /// The directory of the index, after a look at whether it belongs to these
-/// layers: `ESTALE` if not.
-fn open_index(shared: &Shared, base: &Real, upper: &Real) -> Result<Option<Real>> {
+/// layers: `ESTALE` if not. Where it cannot be made the overlay is
+/// read-only.
+fn open_index(shared: &mut Shared, base: &Real, upper: &Real) -> Result<Option<Real>> {
+    let mounter = &shared.mounter;
     if shared.work.is_none() {
         return Ok(None);
     }
@@ -537,23 +545,26 @@ fn open_index(shared: &Shared, base: &Real, upper: &Real) -> Result<Option<Real>
         return Ok(None);
     };
     matches_mark(shared, upper, Mark::Origin, &origin)?;
-    let index = match base.child(INDEX, None)? {
-        Some(index) => index,
-        None => match base.inode.create(INDEX, directory(shared.owner)) {
-            Ok(inode) => base.at(inode),
-            Err(_) => return Ok(None),
-        },
+    let found = mounter.child(base, INDEX);
+    let index = found.and_then(|found| match found {
+        Some(index) => Ok(index),
+        None => mounter.create(base, INDEX, directory(shared.owner)),
+    });
+    let Ok(index) = index else {
+        shared.work = None;
+        return Ok(None);
     };
     let Some(of_upper) = shared.origin_of(upper) else {
         return Ok(None);
     };
     matches_mark(shared, &index, Mark::Upper, &of_upper)?;
+    mounter.may(&index, Access::READ | Access::EXEC)?;
     for entry in index.list(None)? {
         let Some(file) = index.child(&entry.name, None)? else {
             continue;
         };
         if is_orphan(shared, &file, &file.metadata()) {
-            clean(&index, &entry.name)?;
+            mounter.clean(&index, &entry.name)?;
         }
     }
     Ok(Some(index))

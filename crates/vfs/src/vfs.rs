@@ -914,17 +914,12 @@ impl Vfs {
     /// Write and search permission on `dir`, and the sticky-bit rule.
     /// `EOVERFLOW` for a file whose owner has no name in the mount.
     fn may_delete(&self, cred: &Cred, dir: &Path, child: &Path) -> Result<()> {
-        if child.metadata().lacks_owner() {
+        let (dir_meta, meta) = (dir.metadata(), child.metadata());
+        if meta.lacks_owner() {
             return Err(Errno::EOVERFLOW);
         }
-        dir.access(cred, Access::WRITE | Access::EXEC)?;
-        if dir.has_flag(crate::flags::APPEND)
-            || child.has_flag(crate::flags::PROTECTED)
-            || dir.metadata().spares(cred, &child.metadata())
-        {
-            return Err(Errno::EPERM);
-        }
-        Ok(())
+        dir.access_with(&dir_meta, cred, Access::WRITE | Access::EXEC)?;
+        Path::may_take_name((&**dir.inode(), &dir_meta), (&**child.inode(), &meta), cred)
     }
 
     /// `renameat2` with `RENAME_NOREPLACE`, `RENAME_EXCHANGE` and

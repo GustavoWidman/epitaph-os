@@ -67,7 +67,7 @@ impl Search<'_> {
     fn entry(&mut self, base: &Real, start: usize, end: usize) -> Result<Option<Real>> {
         let shared = self.shared;
         let last_component = end == self.name.len();
-        let Some(found) = base.child(&self.name[start..end], shared.mounter())? else {
+        let Some(found) = base.child(&self.name[start..end], shared.reader())? else {
             return Ok(None);
         };
         let meta = found.metadata();
@@ -351,7 +351,7 @@ pub fn search_data(shared: &Shared, path: &[u8]) -> Result<Real> {
             .split(|&byte| byte == b'/')
             .filter(|name| !name.is_empty())
         {
-            match at.child(name, shared.mounter()) {
+            match at.child(name, shared.reader()) {
                 Ok(Some(child)) => at = child,
                 Ok(None) | Err(Errno::ENOTDIR) => return Ok(None),
                 Err(err) => return Err(err),

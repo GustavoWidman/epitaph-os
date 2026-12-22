@@ -9,7 +9,7 @@
 use alloc::vec::Vec;
 
 use vfs::{
-    AclKind, Acls, Errno, FileType, Inode, Metadata, NewNode, NodeKind, RenameMode, Result,
+    Access, AclKind, Acls, Errno, FileType, Inode, Metadata, NewNode, NodeKind, RenameMode, Result,
     SetAttr, TimeSet, WriteAt,
 };
 
@@ -129,7 +129,7 @@ impl Node {
                 let work = shared.writable()?;
                 // One that lost its name gets none back.
                 let linkable = self.place().is_some() || to_index;
-                (None, work.at(work.inode.unnamed(node, linkable)?))
+                (None, shared.mounter.create_unnamed(work, node, linkable)?)
             }
             false => {
                 let (name, copy) = shared.make(node)?;
@@ -142,7 +142,9 @@ impl Node {
                 _ => meta.size,
             };
             if regular && !hollow && size > 0 {
-                copy_data(&*body.data()?.inode, &*copy.inode, size)?;
+                let data = body.data()?;
+                shared.mounter.may(data, Access::READ)?;
+                copy_data(&*data.inode, &*copy.inode, size)?;
                 if shared.config.durable == Durable::Auto {
                     copy.inode.fsync(false)?;
                 }
@@ -152,7 +154,7 @@ impl Node {
                 shared.set_origin(&copy, origin.as_ref())?;
             }
             if hollow {
-                shared.set_mark(&copy, Mark::Metacopy, b"", Err(Errno::EOPNOTSUPP))?;
+                shared.mark_new(&copy, Mark::Metacopy, b"", Err(Errno::EOPNOTSUPP))?;
             }
             copy.inode.setattr(&SetAttr {
                 size: regular.then_some(size),
@@ -203,10 +205,10 @@ impl Node {
         let _changes = shared.changes.lock();
         let work = shared.writable()?;
         let name_in = |dir: &Real, name: &[u8]| match temporary {
-            None => self.publish(copy, || dir.inode.link(name, &copy.inode)),
+            None => self.publish(copy, || shared.mounter.link(copy, dir, name)),
             Some(temporary) => {
                 let mode = RenameMode::NoReplace;
-                work.inode.rename(temporary, &dir.inode, name, mode)
+                shared.mounter.rename(work, temporary, dir, name, mode)
             }
         };
         let place = self.place();
@@ -223,8 +225,8 @@ impl Node {
             // Whoever has it open changes a file that is in no directory.
             if let Some(temporary) = temporary {
                 match below.is_dir() {
-                    true => work.inode.rmdir(temporary)?,
-                    false => work.inode.unlink(temporary)?,
+                    true => shared.mounter.rmdir(work, temporary)?,
+                    false => shared.mounter.unlink(work, temporary)?,
                 }
             }
             done();
@@ -236,7 +238,7 @@ impl Node {
         dir.mark_impure(&above)?;
         let times = above.metadata();
         name_in(&above, &name)?;
-        restore_times(&above, &times);
+        shared.mounter.restore_times(&above, &times);
         done();
         dir.relist(&name, Some(self.file_type));
         Ok(())
@@ -261,8 +263,8 @@ impl Node {
             shared.set_mark(upper, Mark::Nlink, &mark, Ok(()))?;
         }
         let times = above.metadata();
-        above.inode.link(name, &upper.inode)?;
-        restore_times(&above, &times);
+        shared.mounter.link(upper, &above, name)?;
+        shared.mounter.restore_times(&above, &times);
         shared.note_links(upper, links)
     }
 
@@ -272,7 +274,11 @@ impl Node {
         if want == Want::Data && size > 0 {
             let caps = upper.inode.getxattr(FILE_CAPS).ok();
             let meta = upper.metadata();
-            copy_data(&*self.body().data()?.inode, &*upper.inode, size)?;
+            let body = self.body();
+            let data = body.data()?;
+            self.shared.mounter.may(data, Access::READ)?;
+            self.shared.mounter.may(upper, Access::WRITE)?;
+            copy_data(&*data.inode, &*upper.inode, size)?;
             upper.inode.setattr(&SetAttr {
                 mtime: Some(TimeSet::At(meta.mtime)),
                 ..SetAttr::default()
@@ -308,16 +314,6 @@ impl Shared {
         let more = links.wrapping_sub(real.metadata().nlink) as i32;
         self.set_mark(real, Mark::Nlink, &Extra::OfUpper(more).encode(), Ok(()))
     }
-}
-
-/// Sets the times of a directory back to those in `meta`, after a change
-/// that nobody made who uses the overlay.
-pub fn restore_times(dir: &Real, meta: &Metadata) {
-    let _ = dir.inode.setattr(&SetAttr {
-        atime: Some(TimeSet::At(meta.atime)),
-        mtime: Some(TimeSet::At(meta.mtime)),
-        ..SetAttr::default()
-    });
 }
 
 /// Copies the first `size` bytes of a file, but for its holes.

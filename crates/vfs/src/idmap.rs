@@ -36,7 +36,7 @@ impl Mount {
 
 impl Metadata {
     /// Whether the file belongs to a user or a group without a name here.
-    pub(crate) fn lacks_owner(&self) -> bool {
+    pub fn lacks_owner(&self) -> bool {
         self.uid == NOBODY || self.gid == NOBODY
     }
 }

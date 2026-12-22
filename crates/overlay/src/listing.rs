@@ -238,7 +238,7 @@ impl Node {
         // Without a type: there is none, whatever is below.
         let mut merged: BTreeMap<Vec<u8>, Option<(FileType, Option<u64>)>> = BTreeMap::new();
         for real in body.upper.iter().chain(&*body.lower) {
-            for listed in real.list(shared.mounter())? {
+            for listed in real.list(shared.reader())? {
                 if merged.contains_key(&listed.name) {
                     continue;
                 }
