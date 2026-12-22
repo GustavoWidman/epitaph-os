@@ -38,6 +38,7 @@ fn main() {
     write(other, b"\x1b[2;3H\x1b[6n").unwrap();
     expect_data(other, b"\x1b[2;3R", "cursor report");
     set_termios(other, saved).unwrap();
+    answers_to_answers(other);
     screen_dump(other);
     switching(front, other);
     cases::namespaces::with_sys(|| watch_switch(front));
@@ -192,6 +193,35 @@ fn keyboard(front: i32) {
     expect_soon(|| poll(front, 0) & POLLIN, POLLIN, "keyboard readable");
     expect_data(front, b"a", "QEMU keyboard");
     set_termios(front, saved).unwrap();
+}
+
+/// An answer of the screen can edit the unfinished line so that its echo asks
+/// the next question. The console goes on however often that happens.
+fn answers_to_answers(tty: i32) {
+    const ECHOCTL: u32 = 0o1000;
+    const VERASE: usize = 2;
+    const VREPRINT: usize = 12;
+    const ATTRIBUTES: &[u8] = b"\x1b[c";
+    let saved = termios(tty);
+    let mut edited = saved;
+    edited.lflag &= !ECHOCTL;
+    // The answer ESC [ ? 6 c loses its ? to the 6, which leaves the question.
+    edited.cc[VERASE] = b'6';
+    set_termios(tty, edited).unwrap();
+    write(tty, ATTRIBUTES).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    // The ? of the next answer prints the line again, and so asks again.
+    edited.cc[VERASE] = saved.cc[VERASE];
+    edited.cc[VREPRINT] = b'?';
+    set_termios(tty, edited).unwrap();
+    write(tty, ATTRIBUTES).unwrap();
+    set_termios(tty, saved).unwrap();
+    make_raw(tty);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    control(tty, TCFLSH, 2).unwrap();
+    write(tty, b"\x1b[4;5H\x1b[6n").unwrap();
+    expect_data(tty, b"\x1b[4;5R", "cursor report");
+    set_termios(tty, saved).unwrap();
 }
 
 fn screen_dump(other: i32) {
