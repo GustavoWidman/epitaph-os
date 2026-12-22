@@ -812,25 +812,30 @@ impl Tables {
 
     /// The route on whose link `gateway` is, as table `id` has it or else
     /// the rules, through `oif` unless zero. Linux refuses a gateway
-    /// route without one.
+    /// route without one. The routes of table `id` that lead further say
+    /// nothing about a link.
     pub fn on_link(&self, id: u32, gateway: IpAddr, oif: u32) -> Option<Found<'_>> {
         let flow = Flow {
             oif,
             ..Flow::to(gateway)
         };
+        let is_near = |found: &Found| {
+            found.hop.gateway.is_none() && matches!(found.route.kind, Kind::Unicast | Kind::Local)
+        };
+        let v6 = gateway.is_ipv6();
         let own = self.table(id).and_then(|table| {
-            table.family(gateway.is_ipv6()).find(bits(gateway), |list| {
+            table.family(v6).find(bits(gateway), |list| {
                 list.iter().find_map(|route| {
+                    if !v6 && route.scope < scope::LINK {
+                        return None;
+                    }
                     let hop = route.choose(&flow, |_| true)?;
                     Some(Found { route, hop })
                 })
             })
         });
-        own.or_else(|| self.lookup(&flow, |_| true).ok())
-            .filter(|found| {
-                found.hop.gateway.is_none()
-                    && matches!(found.route.kind, Kind::Unicast | Kind::Local)
-            })
+        own.filter(is_near)
+            .or_else(|| self.lookup(&flow, |_| true).ok().filter(is_near))
     }
 }
 
@@ -1304,6 +1309,22 @@ mod tests {
         tables.insert(own, Insert::ADD).unwrap();
         assert_eq!(on_link(&tables, 9, v4(8, 8, 8, 8), 3), Some(3));
         assert_eq!(on_link(&tables, 9, v4(10, 0, 2, 2), 2), Some(2));
+        // One of it that leads further leaves the word to the others.
+        for (dst, gateway) in [
+            (prefix(v4(0, 0, 0, 0), 0), v4(8, 8, 8, 8)),
+            (prefix(v6("::"), 0), v6("fe80::1")),
+        ] {
+            let further = Route {
+                table: 9,
+                ..unicast(dst, Some(gateway), 3, 0)
+            };
+            tables.insert(further, Insert::ADD).unwrap();
+        }
+        tables
+            .insert(unicast(prefix(v6("fd00::"), 64), None, 2, 256), Insert::ADD)
+            .unwrap();
+        assert_eq!(on_link(&tables, 9, v4(10, 0, 2, 2), 0), Some(2));
+        assert_eq!(on_link(&tables, 9, v6("fd00::2"), 0), Some(2));
     }
 
     /// Lookups among as many routes as a full table of a small provider has,

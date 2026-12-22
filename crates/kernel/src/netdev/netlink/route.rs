@@ -10,8 +10,7 @@ use net::{
         RouteBody, Writer,
     },
     route::{
-        protocol, rtax, scope, table, Flow, Found, Hop, Insert, Kind, Metrics, Prefix, Route,
-        Selector,
+        protocol, rtax, scope, table, Flow, Hop, Insert, Kind, Metrics, Prefix, Route, Selector,
     },
     Instant,
 };
@@ -422,9 +421,9 @@ impl Request {
             let mut hops = self.hops.clone();
             for hop in &mut hops {
                 if self.v6 {
-                    check_v6(config, hop)?;
+                    check_v6(config, self.table, hop)?;
                 } else {
-                    check_v4(config, route.scope, hop)?;
+                    check_v4(config, self.table, route.scope, hop)?;
                 }
             }
             route.set_hops(&hops);
@@ -439,7 +438,7 @@ impl Request {
 }
 
 /// `fib_check_nh`.
-fn check_v4(config: &Config, scope: u8, hop: &mut Hop) -> Result<()> {
+fn check_v4(config: &Config, table: u32, scope: u8, hop: &mut Hop) -> Result<()> {
     if scope == scope::HOST {
         if hop.gateway.is_some() {
             let why = "Route with host scope can not have a gateway";
@@ -459,7 +458,7 @@ fn check_v4(config: &Config, scope: u8, hop: &mut Hop) -> Result<()> {
                 return refuse(Errno::EINVAL, "Nexthop has invalid gateway");
             }
         } else {
-            match next_hop(config, gateway, hop.oif) {
+            match next_hop(config, table, gateway, hop.oif) {
                 Some(oif) => hop.oif = oif,
                 None => return refuse(Errno::ENETUNREACH, "Nexthop has invalid gateway"),
             }
@@ -469,7 +468,7 @@ fn check_v4(config: &Config, scope: u8, hop: &mut Hop) -> Result<()> {
 }
 
 /// `ip6_route_check_nh`.
-fn check_v6(config: &Config, hop: &mut Hop) -> Result<()> {
+fn check_v6(config: &Config, table: u32, hop: &mut Hop) -> Result<()> {
     if let Some(gateway) = hop.gateway {
         if config.is_local(gateway) {
             return refuse(Errno::EINVAL, "Gateway can not be a local address");
@@ -478,7 +477,7 @@ fn check_v6(config: &Config, hop: &mut Hop) -> Result<()> {
             return refuse(Errno::EINVAL, "Invalid gateway address");
         }
         if !hop.onlink {
-            match next_hop(config, gateway, hop.oif) {
+            match next_hop(config, table, gateway, hop.oif) {
                 Some(oif) => hop.oif = oif,
                 None => return refuse(Errno::EHOSTUNREACH, "Nexthop has invalid gateway"),
             }
@@ -487,11 +486,11 @@ fn check_v6(config: &Config, hop: &mut Hop) -> Result<()> {
     up(config, hop.oif)
 }
 
-/// The interface `gateway` is on, which must be `oif` unless that is zero.
-fn next_hop(config: &Config, gateway: IpAddr, oif: u32) -> Option<u32> {
-    let found = config.routes.on_link(table::MAIN, gateway, oif)?;
-    let Found { route, hop } = found;
-    (matches!(route.kind, Kind::Unicast | Kind::Local) && hop.gateway.is_none()).then_some(hop.oif)
+/// The interface `gateway` is on, for a route of `table`, which must be `oif`
+/// unless that is zero.
+fn next_hop(config: &Config, table: u32, gateway: IpAddr, oif: u32) -> Option<u32> {
+    let found = config.routes.on_link(table, gateway, oif)?;
+    Some(found.hop.oif)
 }
 
 /// Fails unless interface `index` is there and up.
