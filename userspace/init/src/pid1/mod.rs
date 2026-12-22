@@ -317,6 +317,11 @@ pub fn run() -> ! {
                 let _ = set_watchdog(watchdog.end());
             }
             init.drain_writer();
+            // Among them may be the device of a filesystem whose server is
+            // gone. While somebody holds it, who unmounts the filesystem
+            // waits for the server's next start.
+            init.stored.clear();
+            init.passed.clear();
             shutdown::end(action, &mut init.log, &init.manager);
         }
     }
