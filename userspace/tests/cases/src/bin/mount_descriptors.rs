@@ -2,9 +2,10 @@
 //! relatives, and `mount_setattr`.
 
 use std::fs;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{symlink, MetadataExt};
 
-use cases::identity::{become_user, expect};
+use cases::identity::{become_user, expect, isolated};
 use cases::mount_fds::{self, close, command, fsmount, fsopen, set, CREATE, RECONFIGURE};
 use cases::namespaces::*;
 use cases::raw::{at, call, text, Sys, CWD, EBUSY, EINVAL, ELOOP, ENODEV, EPERM, EROFS};
@@ -391,6 +392,41 @@ fn fresh_namespaces() {
     close(ns);
 }
 
+/// A mount of a namespace's file keeps the namespace, so it may not be moved
+/// into that one, or into one made later: it would never go.
+fn kept_namespace() {
+    must(fs::write(path("place"), ""), "a file");
+    let namespace = || must(fs::File::open("/proc/self/ns/mnt"), "a namespace");
+    let enter = |to: &fs::File| {
+        let args = [to.as_raw_fd() as u64, CLONE_NEWNS];
+        must(call(Sys::setns, args), "setns");
+    };
+    let tree_of = |namespace: &fs::File| {
+        let empty = text("");
+        let flags = OPEN_TREE_CLONE | AT_EMPTY_PATH;
+        let args = [namespace.as_raw_fd() as u64, at(&empty), flags];
+        must(call(Sys::open_tree, args), "a tree")
+    };
+    isolated(|| {
+        let first = namespace();
+        must(unshare(CLONE_NEWNS), "unshare");
+        let second = namespace();
+        enter(&first);
+        let tree = tree_of(&second);
+        enter(&second);
+        expect(attach(tree, "place"), Err(ELOOP), "one that keeps itself");
+        must(unshare(CLONE_NEWNS), "unshare");
+        expect(attach(tree, "place"), Err(ELOOP), "one made later");
+        enter(&first);
+        must(attach(tree, "place"), "the one made before");
+        close(tree);
+        must(umount(&path("place"), 0), "umount");
+        let own = tree_of(&first);
+        expect(attach(own, "place"), Err(ELOOP), "its own");
+        close(own);
+    });
+}
+
 fn main() {
     let _ = fs::create_dir_all(HERE);
     inside(0, || {
@@ -406,6 +442,7 @@ fn main() {
         copied();
         attributes();
         beneath();
+        kept_namespace();
         unprivileged();
     });
 }

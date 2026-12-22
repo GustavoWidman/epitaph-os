@@ -434,11 +434,23 @@ impl MountNs {
         if from.is_unlinked() {
             return Err(Errno::ENOENT);
         }
+        // The files of namespaces below it are not copied.
+        if self.would_stay(from.inode()) {
+            return Err(Errno::EINVAL);
+        }
         let copy = {
             let _tree = tree();
             self.copied(from, recursive, Copied::Alike)?
         };
         self.graft(copy, to)
+    }
+
+    /// Whether the namespace would keep itself, through others or not, and
+    /// never go, if `inode` was mounted in it: a mount of a namespace's file
+    /// keeps that one, so only those made later may be mounted here.
+    fn would_stay(&self, inode: &Arc<dyn Inode>) -> bool {
+        let kept = inode.pins_mounts();
+        kept.is_some_and(|ns| ns.serial <= self.serial)
     }
 
     /// A tree of its own with a copy of what `from` shows.
@@ -449,12 +461,6 @@ impl MountNs {
         let alone = from.mount.internal && from.dentry.name_alone().is_some();
         let anonymous = from.mount.ns().is_some_and(|ns| ns.anonymous);
         if !from.mount.is_in(self) && !alone && !anonymous {
-            return Err(Errno::EINVAL);
-        }
-        // A namespace that kept itself, through others or not, would never
-        // go.
-        let pinned = from.inode().pins_mounts();
-        if pinned.is_some_and(|ns| ns.serial <= self.serial) {
             return Err(Errno::EINVAL);
         }
         let copy = match recursive {
@@ -499,11 +505,9 @@ impl MountNs {
         if !mount.is_in(self) {
             let ns = mount.ns().filter(|ns| ns.anonymous);
             let ns = ns.ok_or(Errno::EINVAL)?;
-            let keeps_us = |it: &Arc<Mount>| {
-                let pinned = it.root.inode().pins_mounts();
-                pinned.is_some_and(|ns| ns.serial <= self.serial)
-            };
-            if mount.mountpoint().is_some() || mount.tree().iter().any(keeps_us) {
+            let tree = mount.tree();
+            let stays = tree.iter().any(|it| self.would_stay(it.root.inode()));
+            if mount.mountpoint().is_some() || stays {
                 return Err(Errno::EINVAL);
             }
             cred.require_in(&ns.owner, Capability::SysAdmin)?;
@@ -517,7 +521,8 @@ impl MountNs {
     /// `MS_MOVE`: attaches the mount whose root is `from` at `to` instead,
     /// on top of whatever is mounted there. Fails with `EINVAL` if `from`
     /// is not the root of a mount, or is the root of the tree, or must stay
-    /// where it is, and with `ELOOP` if `to` lies inside the mount it moves.
+    /// where it is, and with `ELOOP` if `to` lies inside the mount it moves
+    /// or the namespace would keep itself with it.
     ///
     /// `from` may also be the root of a tree that only a descriptor holds,
     /// which is a tree no more then.
@@ -566,7 +571,8 @@ impl MountNs {
         if !movable || propagation::is_shared(&to.mount) && unbindable() {
             return Err(Errno::EINVAL);
         }
-        if to.mount.is_on_top_of(mount) {
+        let stays = tree.iter().any(|it| self.would_stay(it.root.inode()));
+        if stays || to.mount.is_on_top_of(mount) {
             return Err(Errno::ELOOP);
         }
         gone.places.extend(mount.take_off());
