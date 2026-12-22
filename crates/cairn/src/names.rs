@@ -182,7 +182,12 @@ impl<D: Device> Volume<D> {
         } else {
             data.len().div_ceil(BLOCK)
         };
-        let items = if blocks == 0 { data.len() } else { 0 };
+        let mut items = if blocks == 0 { data.len() } else { 0 };
+        let attributes = attributes::items(self.next, new.attributes)?;
+        items += attributes
+            .iter()
+            .map(|(_, v)| tree::ITEM_HEADER + v.len())
+            .sum::<usize>();
         self.reserve(blocks, items, true)?;
         let id = self.next;
         let mut changes = Vec::new();
@@ -195,6 +200,7 @@ impl<D: Device> Volume<D> {
             }
             None => changes.push((Key(0, ORPHAN, id), Some(Vec::new()))),
         }
+        changes.extend(attributes.into_iter().map(|(key, v)| (key, Some(v))));
         if new.kind.holds_data() {
             if blocks == 0 {
                 changes.push((Key(id, INLINE, 0), Some(data.to_vec())));

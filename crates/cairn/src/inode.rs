@@ -63,16 +63,18 @@ pub struct Inode {
 
 /// What a new object starts with.
 #[derive(Clone, Copy, Debug)]
-pub struct New {
+pub struct New<'a> {
     pub kind: Kind,
     pub perm: u16,
     pub flags: u32,
     pub uid: u32,
     pub gid: u32,
     pub rdev: u32,
+    /// Extended attributes, with different names.
+    pub attributes: &'a [(&'a [u8], &'a [u8])],
 }
 
-impl New {
+impl New<'_> {
     /// An object of the superuser's with the permissions `perm`.
     pub fn of(kind: Kind, perm: u16) -> Self {
         Self {
@@ -82,6 +84,7 @@ impl New {
             uid: 0,
             gid: 0,
             rdev: 0,
+            attributes: &[],
         }
     }
 

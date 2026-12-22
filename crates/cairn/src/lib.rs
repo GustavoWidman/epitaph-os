@@ -38,6 +38,8 @@ pub const LABEL: usize = 64;
 const SUPER_SIZE: usize = 56 + 16 + LABEL;
 const RECORD_HEADER: usize = 4 + 8 + 4; // length, generation, previous checksum
 const RECORD_OVERHEAD: usize = RECORD_HEADER + 4; // trailing checksum
+/// How much goes to the disk in one write of the log or of cached blocks.
+const PIECE: usize = 1 << 20;
 const MAGIC: &[u8; 8] = b"CAIRN004";
 
 pub use cairn_device::{Device, Error, Result};
@@ -133,14 +135,14 @@ impl Pending {
         RECORD_OVERHEAD + self.items.len() + self.data_len
     }
 
-    fn encode(&self, record: &mut Vec<u8>) {
+    fn encode(&self, mut put: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
         let mut start = 0;
         for (at, data, len) in &self.runs {
-            record.extend_from_slice(&self.items[start..*at]);
-            record.extend_from_slice(&data[..*len]);
+            put(&self.items[start..*at])?;
+            put(&data[..*len])?;
             start = *at;
         }
-        record.extend_from_slice(&self.items[start..]);
+        put(&self.items[start..])
     }
 
     fn clear(&mut self) {
@@ -148,6 +150,46 @@ impl Pending {
         self.runs.clear();
         self.data_len = 0;
         self.inodes.clear();
+    }
+}
+
+/// Where a record goes: to the log from an offset of the ring on, a piece
+/// at a time.
+struct Output<'a, D> {
+    disk: &'a mut D,
+    at: u32,
+    sum: u32,
+    piece: &'a mut Vec<u8>,
+}
+
+impl<D: Device> Output<'_, D> {
+    fn put(&mut self, mut bytes: &[u8]) -> Result<()> {
+        self.sum = crc_on(self.sum, bytes);
+        while !bytes.is_empty() {
+            let room = PIECE - self.piece.len();
+            let (part, rest) = bytes.split_at(bytes.len().min(room));
+            self.piece.extend_from_slice(part);
+            bytes = rest;
+            if self.piece.len() == PIECE {
+                self.send()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn send(&mut self) -> Result<()> {
+        let len = self.piece.len().next_multiple_of(SECTOR);
+        self.piece.resize(len, 0);
+        let sectors = (len / SECTOR) as u32;
+        let split = (LOG - self.at).min(sectors) as usize * SECTOR;
+        for (at, part) in [(self.at, &self.piece[..split]), (0, &self.piece[split..])] {
+            if !part.is_empty() {
+                self.disk.write_sectors(LOG_START + u64::from(at), part)?;
+            }
+        }
+        self.at = (self.at + sectors) % LOG;
+        self.piece.clear();
+        Ok(())
     }
 }
 
@@ -257,6 +299,8 @@ pub struct Volume<D> {
     failed: bool,
     // Places for nodes that the change under way leaves free.
     keep: u32,
+    // Blocks that files got, less those they lost, since the mount.
+    given: u64,
     uuid: [u8; 16],
     label: [u8; LABEL],
     /// The time of the changes to come, in nanoseconds since 1970.
@@ -282,6 +326,7 @@ impl<D: Device> Volume<D> {
             in_place: false,
             failed: false,
             keep: 0,
+            given: 0,
             uuid: [0; 16],
             label: [0; LABEL],
             now: 0,
@@ -319,6 +364,29 @@ impl<D: Device> Volume<D> {
         &self.label[..len.unwrap_or(LABEL)]
     }
 
+    /// The last record that the log has, or the last checkpoint. A change
+    /// is in the next one, and durable with it.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Whether the last checkpoint has every change.
+    pub fn is_saved(&self) -> bool {
+        self.used == 0 && self.pending.items.is_empty()
+    }
+
+    /// Bytes that stay in memory until the next checkpoint.
+    pub fn held(&self) -> usize {
+        self.pages.len() * BLOCK + self.pending.items.len()
+    }
+
+    /// A count that grows with each block a file gets and shrinks with each
+    /// it loses, and wraps. What a change of one file adds to it is what
+    /// that file has more.
+    pub fn given(&self) -> u64 {
+        self.given
+    }
+
     pub fn usage(&self) -> Usage {
         // As for a change that describes a block of data.
         let keep = self.nodes(1, true);
@@ -340,9 +408,9 @@ impl<D: Device> Volume<D> {
         let mut blank = None;
         let mut best: Option<(u64, u32, Super)> = None;
         for slot in 0..2 {
-            let mut buf = [0; BLOCK];
+            let mut buf = vec![0; BLOCK];
             disk.read(slot, &mut buf)?;
-            if buf == [0; BLOCK] {
+            if buf.iter().all(|&byte| byte == 0) {
                 blank = Some(slot);
                 continue;
             }
@@ -459,22 +527,20 @@ impl<D: Device> Volume<D> {
             return Err(Error::Full);
         }
         let generation = self.next_generation()?;
-        let record = &mut self.buffer;
-        record.clear();
-        record.reserve(sectors as usize * SECTOR);
-        record.extend((size as u32).to_le_bytes());
-        record.extend(generation.to_le_bytes());
-        record.extend(self.chain.to_le_bytes());
-        self.pending.encode(record);
-        self.chain = crc(record);
-        record.extend(self.chain.to_le_bytes());
-        record.resize(sectors as usize * SECTOR, 0);
-        let at = (self.head + self.used) % LOG;
-        let split = (LOG - at).min(sectors) as usize * SECTOR;
-        self.disk
-            .write_sectors(LOG_START + u64::from(at), &record[..split])?;
-        if split < record.len() {
-            self.disk.write_sectors(LOG_START, &record[split..])?;
+        let mut output = Output {
+            disk: &mut self.disk,
+            at: (self.head + self.used) % LOG,
+            sum: 0,
+            piece: &mut self.buffer,
+        };
+        output.put(&(size as u32).to_le_bytes())?;
+        output.put(&generation.to_le_bytes())?;
+        output.put(&self.chain.to_le_bytes())?;
+        self.pending.encode(|bytes| output.put(bytes))?;
+        self.chain = output.sum;
+        output.put(&self.chain.to_le_bytes())?;
+        if !output.piece.is_empty() {
+            output.send()?;
         }
         self.pending.clear();
         self.generation += 1;
@@ -525,6 +591,12 @@ impl<D: Device> Volume<D> {
         Ok(())
     }
 
+    /// Sends the changes so far to the log. They are durable once the device
+    /// has been flushed, which may take place while others go on.
+    pub fn log(&mut self) -> Result<()> {
+        self.commit(Self::write_log)
+    }
+
     /// The log is ordered, so making one object durable also covers its
     /// directory entry and everything before it.
     pub fn fsync(&mut self, id: u64) -> Result<()> {
@@ -564,7 +636,8 @@ impl<D: Device> Volume<D> {
             let mut end = start + BLOCK;
             let mut next = block + 1;
             merged.clear();
-            while let Some((_, (other, at))) = pages.next_if(|(b, _)| *b == next) {
+            let last = block + (PIECE / BLOCK) as u32;
+            while let Some((_, (other, at))) = pages.next_if(|(b, _)| *b == next && *b < last) {
                 next += 1;
                 if merged.is_empty() && Arc::ptr_eq(&run, &other) && at == end {
                     end += BLOCK;
