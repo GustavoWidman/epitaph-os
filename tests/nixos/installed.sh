@@ -1,4 +1,4 @@
-# One step of the `nixos-installed` boot: checks what the machine started, and
+# One step of a `nixos-installed` boot: checks what the machine started, and
 # leads to the next step. crates/xtask/src/test/installed.rs has their order.
 set -eux
 exec 2>&1
@@ -377,6 +377,8 @@ case $step in
     menu)
         # The switch on Epitaph made the generation for both systems.
         started linux two
+        logged first epitaph
+        logged crashed epitaph
         # Once it has passed its checks, the machine would return to it.
         for _ in $(seq 100); do
             ! grep -q "/$(basename "$(readlink $test/systems/two)")\"" /var/lib/epitaph/nixos || break
@@ -385,14 +387,32 @@ case $step in
         falls_back two
         # The power went while NixOS wrote its configuration.
         : > /boot/loader/loader.tmp
+        to one boot
+        next written
+        ;;
+    written)
+        started epitaph one
+        confirmed
+        next end
+        systemctl --no-block poweroff
+        exit 0
+        ;;
+
+    # The life in which a boot fails before anyone confirmed it, again and again.
+    good)
+        # A boot that was confirmed before is no reason to start Epitaph again
+        # after one that was not.
+        started epitaph one
+        confirmed
         to exits boot
+        # The NixOS of `exits` has not started yet.
+        falls_back one
         next exits
         ;;
     exits)
-        started linux exits
+        started linux one
         answered
-        logged first epitaph
-        logged crashed epitaph
+        logged good epitaph
         # The power goes while a switch arms the entry that failed: the file
         # of the failed boot is still there beside the one with a try.
         chosen=$(cat /var/lib/epitaph/chosen)
@@ -456,7 +476,7 @@ case $step in
         exit 0
         ;;
 
-    # The other life: Epitaph leaves the configuration and comes back.
+    # The life in which Epitaph leaves the configuration and comes back.
     leave)
         started epitaph one
         confirmed
