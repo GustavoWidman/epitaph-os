@@ -35,7 +35,7 @@ use alloc::{
     vec::Vec,
 };
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use core::{fmt::Write, ops::Bound, ptr};
+use core::{any::Any, fmt::Write, ops::Bound, ptr};
 
 use abi::{EpollEvent, EpollFlags, Errno};
 use vfs::{FileOps, OpenFile, PollEvents, PollHead, Watcher};
@@ -64,6 +64,10 @@ const EXCLUSIVE_OK: u32 = EpollFlags::EPOLLIN.0
     | EpollFlags::EPOLLEXCLUSIVE.0;
 /// How many epolls may be around another, as Linux's `EP_MAX_NESTS`.
 const MAX_NESTING: usize = 4;
+/// How many ways may lead up from a file through two epolls, through three and
+/// so on, as on Linux: each is one more announcement for an event of the
+/// file. Any number of epolls may have the file itself.
+const MAX_PATHS: [u32; MAX_NESTING] = [500, 100, 50, 10];
 /// The `IN` an epoll announces when an interest becomes ready.
 const READY: PollEvents = PollEvents(PollEvents::IN.0 | PollEvents::RDNORM.0);
 /// How many interests are gone through with a lock held.
@@ -176,10 +180,58 @@ impl Near {
             }
         }
     }
+
+    /// Up to [`BATCH`] of those after `last`, which goes on to the last of
+    /// them; `None` at the end.
+    fn next(&self, last: &mut Bound<usize>) -> Option<Vec<(Arc<Epoll>, u32)>> {
+        let rest = self.0.range((*last, Bound::Unbounded)).take(BATCH);
+        let mut next = Vec::new();
+        let mut is_over = true;
+        for (&address, (epoll, times)) in rest {
+            next.extend(epoll.upgrade().map(|epoll| (epoll, *times)));
+            *last = Bound::Excluded(address);
+            is_over = false;
+        }
+        (!is_over).then_some(next)
+    }
+}
+
+/// The ways from a file up through the epolls around it, by how many epolls
+/// they lead through after the first.
+#[derive(Default)]
+struct Paths([u32; MAX_NESTING]);
+
+impl Paths {
+    /// Counts the ways that go on from `epoll`, to which `times` lead through
+    /// `passed` others. `EINVAL` if there are too many.
+    fn count(&mut self, epoll: &Epoll, passed: usize, times: u32) -> Result<(), Errno> {
+        let mut is_end = true;
+        let mut last = Bound::Unbounded;
+        while let Some(outer) = epoll.around(&mut last) {
+            for (outer, more) in outer {
+                if passed == MAX_NESTING {
+                    return Err(Errno::EINVAL);
+                }
+                is_end = false;
+                self.count(&outer, passed + 1, times.saturating_mul(more))?;
+            }
+        }
+        if !is_end || passed == 0 {
+            return Ok(());
+        }
+        let count = &mut self.0[passed - 1];
+        *count = count.saturating_add(times);
+        match *count > MAX_PATHS[passed - 1] {
+            true => Err(Errno::EINVAL),
+            false => Ok(()),
+        }
+    }
 }
 
 struct State {
     interest: BTreeMap<Key, Arc<Interest>>,
+    /// The epolls in this one.
+    inner: Near,
     ready: List<Ready>,
     /// Goes on with everything that happens to the ready list.
     clock: u64,
@@ -357,6 +409,7 @@ impl Epoll {
             outer: IrqSpinLock::default(),
             state: IrqSpinLock::new(State {
                 interest: BTreeMap::new(),
+                inner: Near::default(),
                 ready: List::new(),
                 clock: 0,
             }),
@@ -443,11 +496,27 @@ impl Epoll {
             _counted: counted,
         });
         self.state.lock().interest.insert(key, interest.clone());
-        if let Some(inner) = inner {
+        if let Some(inner) = &inner {
+            self.state.lock().inner.add(inner);
             inner.outer.lock().add(self);
         }
         let watcher: Arc<dyn Watcher> = interest.clone();
         file.on_release(watcher.clone());
+        // Whichever of two comes last, an interest or an epoll around its
+        // epoll, sees the other here.
+        let checked = match &inner {
+            Some(inner) => check_paths_in(inner),
+            None if self.outer.lock().0.is_empty() => Ok(()),
+            None => {
+                let _nesting = NESTING.lock();
+                check_paths(file)
+            }
+        };
+        if let Err(err) = checked {
+            file.forget_release(&watcher);
+            self.forget(&interest);
+            return Err(err);
+        }
         let shared = match event.events & EpollFlags::EPOLLEXCLUSIVE.0 {
             0 => PollEvents(0),
             _ => PollEvents::SHARED,
@@ -517,26 +586,32 @@ impl Epoll {
         }
     }
 
-    /// Calls `each` with every interest, by their keys, with the lock held.
-    /// Lets go of it in between.
-    fn for_each_interest(&self, mut each: impl FnMut(&Arc<Interest>, &State)) {
-        let mut from = Bound::Unbounded;
-        loop {
-            let mut last = None;
-            {
-                let state = self.state.lock();
-                let interests = state.interest.range((from, Bound::Unbounded));
-                for (key, interest) in interests.take(BATCH) {
-                    each(interest, &state);
-                    last = Some(*key);
-                }
-            }
-            match last {
-                Some(last) => from = Bound::Excluded(last),
-                None => return,
-            }
-            sched::reschedule_if_needed();
+    /// What `look` makes of up to [`BATCH`] of the interests after `last`,
+    /// which goes on to the last of them; `None` at the end.
+    fn next_interests<T>(
+        &self,
+        last: &mut Bound<Key>,
+        look: impl Fn(&Arc<Interest>, &State) -> Option<T>,
+    ) -> Option<Vec<T>> {
+        sched::reschedule_if_needed();
+        let state = self.state.lock();
+        let rest = state.interest.range((*last, Bound::Unbounded)).take(BATCH);
+        let mut next = Vec::new();
+        let mut is_over = true;
+        for (&key, interest) in rest {
+            next.extend(look(interest, &state));
+            *last = Bound::Excluded(key);
+            is_over = false;
         }
+        (!is_over).then_some(next)
+    }
+
+    /// The files in it that are no epolls, some at a time.
+    fn files(&self, last: &mut Bound<Key>) -> Option<Vec<Arc<OpenFile>>> {
+        self.next_interests(last, |interest, _| match interest.inner {
+            Some(_) => None,
+            None => interest.file.upgrade(),
+        })
     }
 
     /// Takes an interest that no head calls any more out of both lists.
@@ -558,6 +633,7 @@ impl Epoll {
     fn leave(&self, interest: &Interest) {
         if let Some(inner) = interest.inner.as_ref().and_then(Weak::upgrade) {
             inner.outer.lock().remove(self);
+            self.state.lock().inner.remove(&inner);
         }
     }
 
@@ -570,19 +646,14 @@ impl Epoll {
         Ok(())
     }
 
-    /// The epolls in this one.
-    fn inside(self: &Arc<Self>) -> Vec<Arc<Epoll>> {
-        // Let go of outside the lock, as it may be the last to hold them.
-        let mut files: Vec<Arc<OpenFile>> = Vec::new();
-        self.for_each_interest(|interest, _| files.extend(interest.file.upgrade()));
-        files.iter().filter_map(|file| file.ops_as()).collect()
+    /// The next of the epolls in this one: see [`Near::next`].
+    fn inside(&self, last: &mut Bound<usize>) -> Option<Vec<(Arc<Epoll>, u32)>> {
+        self.state.lock().inner.next(last)
     }
 
-    /// The epolls that this one is in.
-    fn around(self: &Arc<Self>) -> Vec<Arc<Epoll>> {
-        let outer = self.outer.lock();
-        let epolls = outer.0.values();
-        epolls.filter_map(|(epoll, _)| epoll.upgrade()).collect()
+    /// The next of the epolls that this one is in.
+    fn around(&self, last: &mut Bound<usize>) -> Option<Vec<(Arc<Epoll>, u32)>> {
+        self.outer.lock().next(last)
     }
 
     /// Hands up to `max` ready interests' events to `emit` and returns
@@ -711,32 +782,75 @@ impl Epoll {
     }
 }
 
-fn once_each(epolls: &mut Vec<Arc<Epoll>>) {
-    epolls.sort_unstable_by_key(Arc::as_ptr);
-    epolls.dedup_by(|a, b| Arc::ptr_eq(a, b));
+/// Some of the epolls next to one, and where the next ones begin.
+type Next = fn(&Epoll, &mut Bound<usize>) -> Option<Vec<(Arc<Epoll>, u32)>>;
+
+/// The epolls that `next` gives for one of `level`, each once.
+fn next_level(level: &[Arc<Epoll>], next: Next) -> Vec<Arc<Epoll>> {
+    let mut found = BTreeMap::new();
+    for epoll in level {
+        let mut last = Bound::Unbounded;
+        while let Some(some) = next(epoll, &mut last) {
+            found.extend(
+                some.into_iter()
+                    .map(|(epoll, _)| (Arc::as_ptr(&epoll), epoll)),
+            );
+            sched::reschedule_if_needed();
+        }
+    }
+    found.into_values().collect()
 }
 
 /// How many epolls one can go from `epoll`, each time to one of those that
 /// `next` gives. `ELOOP` if that is more than `most`, or if it leads to
 /// `end`.
-fn levels(
-    epoll: &Arc<Epoll>,
-    next: fn(&Arc<Epoll>) -> Vec<Arc<Epoll>>,
-    end: &Arc<Epoll>,
-    most: usize,
-) -> Result<usize, Errno> {
+fn levels(epoll: &Arc<Epoll>, next: Next, end: &Arc<Epoll>, most: usize) -> Result<usize, Errno> {
     let mut level = vec![epoll.clone()];
     for passed in 0..=most {
         if level.iter().any(|epoll| Arc::ptr_eq(epoll, end)) {
             return Err(Errno::ELOOP);
         }
-        level = level.iter().flat_map(next).collect();
-        once_each(&mut level);
+        level = next_level(&level, next);
         if level.is_empty() {
             return Ok(passed);
         }
     }
     Err(Errno::ELOOP)
+}
+
+/// Whether there are no more ways than [`MAX_PATHS`] up from any file in
+/// `epoll` or in the epolls in that. The caller holds [`NESTING`].
+fn check_paths_in(epoll: &Arc<Epoll>) -> Result<(), Errno> {
+    let mut level = vec![epoll.clone()];
+    while !level.is_empty() {
+        for epoll in &level {
+            let mut last = Bound::Unbounded;
+            while let Some(files) = epoll.files(&mut last) {
+                files.iter().try_for_each(check_paths)?;
+            }
+        }
+        level = next_level(&level, Epoll::inside);
+    }
+    Ok(())
+}
+
+/// Whether there are no more ways than [`MAX_PATHS`] up from `file`. The
+/// caller holds [`NESTING`].
+fn check_paths(file: &Arc<OpenFile>) -> Result<(), Errno> {
+    let mut paths = Paths::default();
+    let mut last = Bound::Unbounded;
+    while let Some(hooks) = file.next_release_hooks(&mut last, BATCH) {
+        for hook in hooks {
+            let hook: Arc<dyn Any + Send + Sync> = hook;
+            let interest = hook.downcast::<Interest>().ok();
+            let epoll = interest.and_then(|interest| interest.epoll.upgrade());
+            if let Some(epoll) = epoll {
+                paths.count(&epoll, 0, 1)?;
+            }
+        }
+        sched::reschedule_if_needed();
+    }
+    Ok(())
 }
 
 impl FileOps for Epoll {
@@ -784,9 +898,12 @@ impl FileOps for Epoll {
     /// inspecting a file, whose last reference may go away here.
     fn fdinfo(&self) -> String {
         let mut interests = Vec::new();
-        self.for_each_interest(|interest, state| {
-            interests.push(Look::begin(interest.clone(), state));
-        });
+        let mut last = Bound::Unbounded;
+        let look =
+            |interest: &Arc<Interest>, state: &State| Some(Look::begin(interest.clone(), state));
+        while let Some(some) = self.next_interests(&mut last, look) {
+            interests.extend(some);
+        }
         let mut text = String::new();
         for look in interests {
             let Some(file) = look.interest.file.upgrade() else {

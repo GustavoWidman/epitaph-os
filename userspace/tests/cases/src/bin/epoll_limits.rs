@@ -14,6 +14,9 @@ use cases::raw::{call, Sys, EEXIST, EINVAL, ENOSPC};
 use cases::{fail, sys};
 
 const LIMIT: &str = "fs/epoll/max_user_watches";
+const RLIMIT_NOFILE: u64 = 7;
+/// Both limits of [`RLIMIT_NOFILE`].
+static FILES: [u64; 2] = [4096; 2];
 const USER: u32 = 4321;
 const OTHER: u32 = 4322;
 
@@ -172,8 +175,58 @@ fn gone_ones() {
     }
 }
 
+/// So many ways may lead up from a file through two epolls, through three and
+/// so on.
+const MAX_PATHS: [usize; 4] = [500, 100, 50, 10];
+
+/// Epolls in one another, the innermost first.
+fn chain(len: usize) -> Vec<Epoll> {
+    let chain: Vec<Epoll> = (0..len).map(|_| Epoll::new()).collect();
+    for pair in chain.windows(2) {
+        must(pair[1].add(pair[0].0.as_raw_fd()), "nest");
+    }
+    chain
+}
+
+fn paths() {
+    let (reader, _writer) = must(pipe(), "pipe");
+    let file = reader.as_raw_fd();
+    for (at, most) in MAX_PATHS.into_iter().enumerate() {
+        let what = format!("ways through {} epolls", at + 2);
+        let chain = chain(at + 1);
+        let top = chain[at].0.as_raw_fd();
+        must(chain[0].add(file), "the file");
+        let around: Vec<Epoll> = (0..=most).map(|_| Epoll::new()).collect();
+        for epoll in &around[..most] {
+            expect(epoll.add(top), Ok(()), &what);
+        }
+        expect(around[most].add(top), Err(EINVAL), &format!("more {what}"));
+        // Without the file there are no ways from it.
+        expect(chain[0].control(EPOLL_CTL_DEL, file), Ok(()), "delete");
+        expect(around[most].add(top), Ok(()), "an epoll with no file in it");
+        let again = chain[0].add(file);
+        expect(again, Err(EINVAL), &format!("the file with more {what}"));
+        expect(around[0].control(EPOLL_CTL_DEL, top), Ok(()), "delete");
+        expect(chain[0].add(file), Ok(()), &format!("again {most} {what}"));
+        drop(chain);
+    }
+    // Any number may have the file itself.
+    let many: Vec<Epoll> = (0..1100).map(|_| Epoll::new()).collect();
+    for epoll in &many {
+        expect(epoll.add(file), Ok(()), "one of many epolls with a file");
+    }
+}
+
 fn main() {
+    must(
+        call(
+            Sys::prlimit64,
+            [0, RLIMIT_NOFILE, &raw const FILES as u64, 0],
+        ),
+        "prlimit",
+    );
     interests();
     many_ready();
     gone_ones();
+    paths();
 }

@@ -6,7 +6,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
-use core::ops::{BitAnd, BitOr, Range};
+use core::ops::{BitAnd, BitOr, Bound, Range};
 use core::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 
 use abi::{Dirent64, OpenFlags, Pod, Stat, Statx, WatchMask};
@@ -332,7 +332,7 @@ pub trait PollHead: Send + Sync {
 
 /// Something that waits for readiness: a task in `poll` or a blocking
 /// call, or an `epoll` interest.
-pub trait Watcher: Send + Sync {
+pub trait Watcher: Send + Sync + Any {
     /// Some of `events` may have become ready. It runs under the head's
     /// lock, maybe in an interrupt handler, so it must not block.
     fn wake(self: Arc<Self>, events: PollEvents);
@@ -824,6 +824,23 @@ impl OpenFile {
 
     pub fn forget_release(&self, hook: &Arc<dyn Watcher>) {
         self.release_hooks.lock().remove(&address_of(hook));
+    }
+
+    /// Up to `most` of the hooks after `last`, which goes on to the last of
+    /// them; `None` at the end.
+    pub fn next_release_hooks(
+        &self,
+        last: &mut Bound<usize>,
+        most: usize,
+    ) -> Option<Vec<Arc<dyn Watcher>>> {
+        let hooks = self.release_hooks.lock();
+        let rest = hooks.range((*last, Bound::Unbounded)).take(most);
+        let mut next = Vec::new();
+        for (&address, hook) in rest {
+            next.push(hook.clone());
+            *last = Bound::Excluded(address);
+        }
+        (!next.is_empty()).then_some(next)
     }
 
     /// The location it was opened by; `None` for an anonymous description.
