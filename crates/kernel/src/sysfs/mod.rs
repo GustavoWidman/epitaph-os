@@ -234,7 +234,10 @@ impl Node {
             }
         })?;
         let (links, directories) = match &self.thing {
-            Thing::Machine => (machine::links(at, &self.tree.net), machine::directories(at)),
+            Thing::Machine => (
+                machine::links(at, wanted, &self.tree.net),
+                machine::directories(at),
+            ),
             Thing::Device(device) => (device::links(device, at), Vec::new()),
             Thing::Interface(index) => {
                 let link = self.link(*index)?;
@@ -253,17 +256,22 @@ impl Node {
         // The devices that are below, and the directories on the way there.
         let here = join(&self.place()?, at);
         let mut ways = Vec::new();
-        let mut below = |path: &str, thing: Thing| match entry_towards(&here, path) {
-            Some((name, true)) if is_wanted(name) => add(name, &thing, String::new(), Content::Dir),
-            Some((name, false)) if is_wanted(name) => ways.push(String::from(name)),
+        // Each lookup goes over all devices, so it copies nothing of those
+        // that it does not want.
+        let mut below = |path: &str, thing: &dyn Fn() -> Thing| match entry_towards(&here, path) {
+            Some((name, _)) if !is_wanted(name) => {}
+            Some((name, true)) => add(name, &thing(), String::new(), Content::Dir),
+            Some((name, false)) if ways.last().is_none_or(|last| last != name) => {
+                ways.push(String::from(name))
+            }
             _ => {}
         };
         if here.is_empty() || here.starts_with("devices") {
             for device in all() {
-                below(&device.path.clone(), Thing::Device(device));
+                below(&device.path, &|| Thing::Device(device.clone()));
             }
             for link in &self.tree.net.config().links {
-                below(&link.interface.path(), Thing::Interface(link.index()));
+                below(&link.interface.path(), &|| Thing::Interface(link.index()));
             }
         }
         for name in ways {
