@@ -281,6 +281,7 @@ fn datagram(frame: &Frame) -> Datagram {
         end: frame.packet.len(),
         dont_fragment: false,
         fragment: false,
+        longest: 0,
         packet: frame.packet.clone(),
     }
 }

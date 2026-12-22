@@ -91,7 +91,7 @@ pub fn snmp(net: &Net) -> String {
     let stats = &net.inet.stats;
     let get = |stat| stats.get(false, stat) as i64;
     let mut out = String::new();
-    let timeouts = net.inet.reassembler.lock().timeouts as i64;
+    let timeouts = net.inet.reassembler(false).lock().timeouts as i64;
     let forwards = net.config().conf4.all.get(V4::Forwarding) != 0;
     table(
         &mut out,
@@ -282,7 +282,7 @@ pub fn netstat(net: &Net) -> String {
             ("TCPMigrateReqFailure", get(Stat::TcpMigrateReqFailure)),
         ],
     );
-    let overlaps = net.inet.reassembler.lock().overlaps;
+    let overlaps = net.inet.reassembler(false).lock().overlaps;
     table(
         &mut out,
         "IpExt",
@@ -356,13 +356,17 @@ impl Used {
     }
 }
 
+/// How many datagrams of a family wait for a fragment, and their bytes.
+fn pieces(net: &Net, v6: bool) -> (usize, usize) {
+    let reassembler = net.inet.reassembler(v6).lock();
+    (reassembler.in_progress(), reassembler.held())
+}
+
 /// `/proc/net/sockstat`
 pub fn sockstat(net: &Net) -> String {
     let (v4, v6) = (Used::of(net, Family::V4), Used::of(net, Family::V6));
     let all = |used: &Used| used.tcp - used.orphans + used.udp + used.raw;
-    let reassembler = net.inet.reassembler.lock();
-    let (pieces, held) = (reassembler.in_progress(), reassembler.held());
-    drop(reassembler);
+    let (pieces, held) = pieces(net, false);
     let tcp = v4.tcp + v6.tcp;
     // Both families share each protocol's memory budget. Charge what
     // the queues hold, in pages, without touching a counter on enqueue.
@@ -394,8 +398,10 @@ pub fn sockstat(net: &Net) -> String {
 /// `/proc/net/sockstat6`
 pub fn sockstat6(net: &Net) -> String {
     let used = Used::of(net, Family::V6);
+    let (pieces, held) = pieces(net, true);
     format!(
-        "TCP6: inuse {}\nUDP6: inuse {}\nRAW6: inuse {}\nFRAG6: inuse 0 memory 0\n",
+        "TCP6: inuse {}\nUDP6: inuse {}\nRAW6: inuse {}\n\
+         FRAG6: inuse {pieces} memory {held}\n",
         used.tcp, used.udp, used.raw,
     )
 }

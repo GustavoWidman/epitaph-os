@@ -29,7 +29,11 @@ use filter::context::Hook;
 use net::{
     bridge::{Audience, Flags, Heard, Origin, State, Station, Stations, Switch},
     netlink::{ifla_br, ifla_brport},
-    wire::ethernet::{ethertype, Mac},
+    wire::{
+        ethernet::{ethertype, Mac},
+        ipv6,
+    },
+    Packet,
 };
 use spin::Once;
 
@@ -745,17 +749,11 @@ impl Bridge {
         };
         if self.pass(layout, from, Some(to), &mut frame, hook) {
             let member = &layout.members[to];
-            if frame.filter.as_ref().is_some_and(|meta| meta.reassembled)
-                && frame.packet.len() > member.mtu
-                && frame.packet.gso.is_none()
-            {
-                if let Some(id) = frame.packet.front().get(4..6) {
-                    let id = u16::from_be_bytes([id[0], id[1]]);
-                    if let Ok(pieces) = net::frag::fragment(&frame.packet, member.mtu, id) {
-                        for packet in pieces {
-                            backlog::send(&member.port, Frame::new(frame.header, packet));
-                        }
-                    }
+            let longest = frame.filter.as_ref().map_or(0, |meta| meta.longest);
+            let too_long = frame.packet.len() > member.mtu && frame.packet.gso.is_none();
+            if longest != 0 && too_long {
+                for packet in pieces(&frame.packet, member.mtu, longest) {
+                    backlog::send(&member.port, Frame::new(frame.header, packet));
                 }
                 return;
             }
@@ -931,6 +929,26 @@ impl Device for Bridge {
     fn what(&self) -> What<'_> {
         What::Bridge(self)
     }
+}
+
+/// What `packet`, put together for the rules from fragments of `longest` bytes
+/// at most, goes on as over a link of `mtu`. One of IPv6 is cut as its sender
+/// did, or dropped if the link does not take that, as no router may do it.
+#[cold]
+fn pieces(packet: &Packet, mtu: usize, longest: usize) -> Vec<Packet> {
+    let front = packet.front();
+    let cut = match front.first().map(|first| first >> 4) {
+        Some(6) if longest <= mtu => {
+            let length = longest.max(ipv6::MIN_MTU).min(mtu);
+            net::frag::fragment(packet, length, inet::fragment_id(packet))
+        }
+        Some(4) if front.len() >= 6 => {
+            let id = u16::from_be_bytes([front[4], front[5]]);
+            net::frag::fragment(packet, mtu, id.into())
+        }
+        _ => return Vec::new(),
+    };
+    cut.unwrap_or_default()
 }
 
 /// A new one without ports, in no namespace yet, whose address was chosen if

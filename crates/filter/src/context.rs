@@ -318,8 +318,9 @@ pub struct Meta {
     pub bridge_index: u32,
     /// Resume after br_netfilter when DNAT has waited for a neighbour.
     pub resume_bridge: bool,
-    /// An IPv4 packet assembled for bridge connection tracking.
-    pub reassembled: bool,
+    /// The length of the longest fragment of a packet that was put together
+    /// for the connection tracking of a bridge, zero for none.
+    pub longest: usize,
     /// Set by `meta nftrace`.
     pub trace: bool,
 }

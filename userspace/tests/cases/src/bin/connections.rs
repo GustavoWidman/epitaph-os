@@ -138,15 +138,60 @@ fn clients(net: &Network, server: &str, addresses: [&str; 2], router: &str) {
 
 /// What is too long for a wire goes in pieces, which are one datagram for the
 /// router and pieces again after it.
-fn pieces(net: &Network) {
-    let far = datagrams(&net.server, "10.2.0.2", PORT);
-    let near = datagrams(&net.clients[0], "10.1.0.2", 0);
+fn pieces(net: &Network, client: &str, server: &str) {
+    let far = datagrams(&net.server, server, PORT);
+    let near = datagrams(&net.clients[0], client, 0);
     let sent: Vec<u8> = (0..5000).map(|at| (at / 3) as u8).collect();
-    must(near.send_to(&sent, "10.2.0.2:7000"), "a long datagram");
+    let to = must(far.local_addr(), "an address");
+    must(near.send_to(&sent, to), "a long datagram");
     let (bytes, from) = heard(&far);
     expect(bytes == sent, true, "a long datagram whole");
     must(far.send_to(&sent, from), "a long answer");
     expect(heard(&near).0 == sent, true, "a long answer whole");
+    expect(
+        packets(&net.router, "invalid"),
+        0,
+        "pieces without a connection",
+    );
+}
+
+/// A router cuts a datagram of IPv6 as its sender did, and tells it when the
+/// next wire takes less.
+fn pieces_as_sent(net: &Network) {
+    let far = datagrams(&net.server, "fd02::2", PORT);
+    let near = datagrams(&net.clients[0], "fd01:0::2", 0);
+    let to = must(far.local_addr(), "an address");
+    let mut last = net.server.fragments();
+    // How many pieces a wire of each size needs.
+    for (near_mtu, far_mtu, count) in [(1280, 1500, 5), (1500, 1300, 5), (1500, 1500, 4)] {
+        for (machine, name, mtu) in [
+            (&net.clients[0], "up", near_mtu),
+            (&net.router, "near0", near_mtu),
+            (&net.router, "far", far_mtu),
+            (&net.server, "up", far_mtu),
+        ] {
+            machine.mtu(name, mtu);
+        }
+        // Forgets what a router said of the way.
+        expect(net.clients[0].forget("default6"), 0, "no route");
+        net.clients[0].route("default6", "fd01:0::1");
+        if near_mtu > far_mtu {
+            must(
+                near.send_to(&[1; 5000], to),
+                "one too long for the next wire",
+            );
+            must(far.set_read_timeout(Some(SOON)), "a timeout");
+            let lost = far.recv(&mut [0; 9000]).map_err(|error| error.kind());
+            expect(lost, Err(ErrorKind::WouldBlock), "what the wire took");
+            let whole = Some(Duration::from_secs(3));
+            must(far.set_read_timeout(whole), "a timeout");
+        }
+        must(near.send_to(&[2; 5000], to), "a long datagram");
+        expect(heard(&far).0, vec![2; 5000], "a long datagram whole");
+        let seen = net.server.fragments();
+        expect(seen - last, count, "how many pieces it was in");
+        last = seen;
+    }
 }
 
 /// Streams through both translations, into a wire that takes less at once.
@@ -296,14 +341,16 @@ fn sizes() {
 fn main() {
     let net = Network::new();
     with_sys(sizes);
-    let parts: [(&str, &dyn Fn()); 7] = [
+    let parts: [(&str, &dyn Fn()); 9] = [
         ("clients", &|| {
             clients(&net, "10.2.0.2", ["10.1.0.2", "10.1.1.2"], "10.2.0.1")
         }),
         ("clients of IPv6", &|| {
             clients(&net, "fd02::2", ["fd01:0::2", "fd01:1::2"], "fd02::1")
         }),
-        ("pieces", &|| pieces(&net)),
+        ("pieces", &|| pieces(&net, "10.1.0.2", "10.2.0.2")),
+        ("pieces of IPv6", &|| pieces(&net, "fd01:0::2", "fd02::2")),
+        ("pieces as sent", &|| pieces_as_sent(&net)),
         ("errors", &|| errors(&net)),
         ("ports", &|| ports(&net)),
         ("streams", &|| streams(&net)),

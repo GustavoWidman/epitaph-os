@@ -638,7 +638,7 @@ impl UdpSocket {
         if no_check && size != 0 {
             return Err(Errno::EINVAL);
         }
-        let dont_fragment = options.forbids_cutting(&path, dst.ip(), largest)?;
+        let dont_fragment = options.forbids_cutting(&path, largest)?;
         let route = Route {
             src: src.ip(),
             dst: dst.ip(),

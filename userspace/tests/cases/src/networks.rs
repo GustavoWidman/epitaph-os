@@ -373,6 +373,15 @@ impl Machine {
         self.ask(RTM_DELROUTE, 0, &body, &[(RTA_DST, &bytes)])
     }
 
+    /// How many fragments of IPv6 came that it put together.
+    pub fn fragments(&self) -> u64 {
+        let path = "/proc/net/snmp6";
+        let text = must(self.on(|| fs::read_to_string(path)), path);
+        let line = text.lines().find(|line| line.starts_with("Ip6ReasmReqds"));
+        let number = line.and_then(|line| line.split_whitespace().nth(1));
+        must(number.expect("a counter").parse(), "a number")
+    }
+
     /// Writes `value` to `/proc/sys/net/<setting>`.
     pub fn set(&self, setting: &str, value: impl ToString) {
         let path = format!("/proc/sys/net/{setting}");

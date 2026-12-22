@@ -9,6 +9,8 @@ pub const HEADER: usize = 40;
 pub const MIN_MTU: usize = 1280;
 /// The most extension headers one packet may chain before it is dropped.
 const MAX_EXTENSIONS: usize = 8;
+/// The length of a Fragment header.
+pub const FRAGMENT: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
@@ -47,29 +49,24 @@ impl Header {
         let mut next = bytes[6];
         let mut at = HEADER;
         let mut fragmented = false;
+        // A later fragment has none of the headers that its own names.
+        let mut later = false;
         for index in 0..=MAX_EXTENSIONS {
-            let length = match next {
-                protocol::HOP_BY_HOP if index != 0 => return Err(Malformed::BadField),
-                protocol::HOP_BY_HOP | protocol::ROUTING | protocol::DEST_OPTIONS => {
-                    let header = bytes.get(at..at + 2).ok_or(Malformed::Truncated)?;
-                    (usize::from(header[1]) + 1) * 8
-                }
-                protocol::AUTH => {
-                    let header = bytes.get(at..at + 2).ok_or(Malformed::Truncated)?;
-                    (usize::from(header[1]) + 2) * 4
-                }
-                protocol::FRAGMENT => {
-                    let header = bytes.get(at..at + 8).ok_or(Malformed::Truncated)?;
-                    let field = be16(header, 2);
-                    // An atomic fragment, offset 0 without more fragments,
-                    // is the whole packet.
-                    fragmented |= field & 0xfff9 != 0;
-                    8
-                }
-                _ => break,
+            if later {
+                break;
+            }
+            let Some(length) = extension(bytes, next, at)? else {
+                break;
             };
-            if index == MAX_EXTENSIONS {
+            if index == MAX_EXTENSIONS || (next == protocol::HOP_BY_HOP && index != 0) {
                 return Err(Malformed::BadField);
+            }
+            if next == protocol::FRAGMENT {
+                let field = be16(bytes, at + 2);
+                // An atomic fragment, offset 0 without more fragments,
+                // is the whole packet.
+                fragmented |= field & 0xfff9 != 0;
+                later = field & 0xfff8 != 0;
             }
             if at + length > end || at + length > bytes.len() {
                 return Err(Malformed::Truncated);
@@ -100,6 +97,97 @@ impl Header {
         out[7] = self.hop_limit;
         out[8..24].copy_from_slice(&self.src.octets());
         out[24..40].copy_from_slice(&self.dst.octets());
+    }
+}
+
+/// The length of the extension header `next` at `at` of `bytes`, `None` for
+/// a header of an upper layer.
+fn extension(bytes: &[u8], next: u8, at: usize) -> Result<Option<usize>> {
+    let word = |unit: usize, more: usize| {
+        let header = bytes.get(at..at + 2).ok_or(Malformed::Truncated)?;
+        Ok(Some((usize::from(header[1]) + more) * unit))
+    };
+    match next {
+        protocol::HOP_BY_HOP | protocol::ROUTING | protocol::DEST_OPTIONS => word(8, 1),
+        protocol::AUTH => word(4, 2),
+        protocol::FRAGMENT if bytes.len() < at + FRAGMENT => Err(Malformed::Truncated),
+        protocol::FRAGMENT => Ok(Some(FRAGMENT)),
+        _ => Ok(None),
+    }
+}
+
+/// Where the headers that routers read end in the packet that begins with
+/// `bytes`, and where the last of them names the next: as Linux has it, the
+/// options for the destination count to them unless they are behind a Routing
+/// header, whose end they are for.
+pub fn for_routers(bytes: &[u8]) -> Result<(usize, usize)> {
+    if bytes.len() < HEADER {
+        return Err(Malformed::Truncated);
+    }
+    let (mut at, mut named_at) = (HEADER, 6);
+    let mut routed = false;
+    loop {
+        let next = bytes[named_at];
+        match next {
+            protocol::HOP_BY_HOP => {}
+            protocol::ROUTING => routed = true,
+            protocol::DEST_OPTIONS if !routed => {}
+            _ => return Ok((at, named_at)),
+        }
+        named_at = at;
+        at += extension(bytes, next, at)?.unwrap_or_default();
+        if at > bytes.len() {
+            return Err(Malformed::Truncated);
+        }
+    }
+}
+
+/// A Fragment header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fragment {
+    /// Where it is in its packet, and where the header before names it.
+    pub at: usize,
+    pub named_at: usize,
+    /// The first header of what was cut.
+    pub next: u8,
+    /// Where the part that follows was in what was cut.
+    pub offset: usize,
+    pub more: bool,
+    pub id: u32,
+}
+
+impl Fragment {
+    /// The first one in the packet that begins with `bytes`.
+    pub fn find(bytes: &[u8]) -> Result<Option<Fragment>> {
+        if bytes.len() < HEADER {
+            return Err(Malformed::Truncated);
+        }
+        let mut named_at = 6;
+        let mut at = HEADER;
+        while let Some(length) = extension(bytes, bytes[named_at], at)? {
+            if bytes[named_at] == protocol::FRAGMENT {
+                let field = be16(bytes, at + 2);
+                return Ok(Some(Fragment {
+                    at,
+                    named_at,
+                    next: bytes[at],
+                    offset: usize::from(field & 0xfff8),
+                    more: field & 1 != 0,
+                    id: u32::from_be_bytes(bytes[at + 4..at + 8].try_into().expect("4 bytes")),
+                }));
+            }
+            named_at = at;
+            at += length;
+        }
+        Ok(None)
+    }
+
+    /// Writes it, whose place in the packet is for the caller to know.
+    pub fn emit(&self, out: &mut [u8]) {
+        out[..2].copy_from_slice(&[self.next, 0]);
+        let field = self.offset as u16 | u16::from(self.more);
+        out[2..4].copy_from_slice(&field.to_be_bytes());
+        out[4..8].copy_from_slice(&self.id.to_be_bytes());
     }
 }
 
@@ -157,6 +245,11 @@ mod tests {
         assert_eq!(header.protocol, protocol::TCP);
         assert_eq!(header.upper_offset, HEADER + 8 + 16 + 8);
         assert!(!header.fragmented);
+        let fragment = Fragment::find(&bytes).unwrap().unwrap();
+        assert_eq!((fragment.at, fragment.named_at), (HEADER + 24, HEADER + 8));
+        assert_eq!((fragment.next, fragment.id), (protocol::TCP, 1));
+        assert_eq!((fragment.offset, fragment.more), (0, false));
+        assert_eq!(Fragment::find(&packet(protocol::TCP, &[], 20)), Ok(None));
     }
 
     #[test]
@@ -182,6 +275,13 @@ mod tests {
         let frag = [protocol::UDP, 0, 0, 8, 0, 0, 0, 1];
         let bytes = packet(protocol::FRAGMENT, &[&frag], 8);
         assert!(Header::parse(&bytes, bytes.len()).unwrap().fragmented);
+        // What a later fragment begins with is no header.
+        let frag = [protocol::DEST_OPTIONS, 0, 0, 8, 0, 0, 0, 1];
+        let mut bytes = packet(protocol::FRAGMENT, &[&frag], 8);
+        bytes[HEADER + 8..].fill(0xff);
+        let header = Header::parse(&bytes, bytes.len()).unwrap();
+        assert_eq!(header.protocol, protocol::DEST_OPTIONS);
+        assert_eq!(header.upper_offset, HEADER + 8);
         // A payload length past the packet.
         let bytes = packet(protocol::TCP, &[], 20);
         assert_eq!(

@@ -852,7 +852,7 @@ impl RawSocket {
             return Err(Errno::EMSGSIZE);
         }
         let header_len = if dst.is_ipv6() { 40 } else { 20 };
-        let whole = options.forbids_cutting(&path, dst, header_len + data.len())?;
+        let whole = options.forbids_cutting(&path, header_len + data.len())?;
         let route = Route {
             src,
             dst,
