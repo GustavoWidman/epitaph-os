@@ -66,3 +66,6 @@ uring = { path = "../uring" }
 usb = { path = "../usb" }
 vfs = { path = "../vfs" }
 virtio = { path = "../virtio" }
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+errata.workspace = true

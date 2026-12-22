@@ -19,6 +19,7 @@ members = [
   "crates/cpio",
   "crates/cred",
   "crates/dbus",
+  "crates/errata",
   "crates/ext4",
   "crates/fat",
   "crates/filter",
@@ -79,6 +80,7 @@ coredump = { path = "crates/coredump" }
 cpio = { path = "crates/cpio" }
 cred = { path = "crates/cred" }
 epitaph-boot = { path = "crates/boot" }
+errata = { path = "crates/errata" }
 ipc = { path = "crates/ipc" }
 keys = { path = "crates/keys" }
 klog = { path = "crates/klog" }

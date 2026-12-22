@@ -103,6 +103,22 @@ pub(super) fn inl(port: u16) -> u32 {
     value
 }
 
+/// What this CPU is.
+pub(super) fn identity() -> errata::x86_64::Cpu {
+    let first = __cpuid(0);
+    let words = [first.ebx, first.ecx, first.edx];
+    errata::x86_64::Cpu::new(words, __cpuid(1).eax)
+}
+
+/// The revision of the microcode of this CPU, which is Intel's.
+pub(super) fn microcode() -> u32 {
+    const IA32_BIOS_SIGN_ID: u32 = 0x8b;
+    write_msr(IA32_BIOS_SIGN_ID, 0);
+    // `cpuid` puts it into the register.
+    __cpuid(1);
+    (read_msr(IA32_BIOS_SIGN_ID) >> 32) as u32
+}
+
 /// ECX of CPUID leaf 1.
 pub(super) fn feature_ecx() -> u32 {
     __cpuid(1).ecx

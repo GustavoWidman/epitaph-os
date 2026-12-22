@@ -628,6 +628,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
 
 [[package]]
+name = "errata"
+version = "0.0.0"
+
+[[package]]
 name = "errno"
 version = "0.3.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1158,6 +1162,7 @@ dependencies = [
  "cpio",
  "cred",
  "epitaph-boot",
+ "errata",
  "ext4",
  "fat",
  "filter",
