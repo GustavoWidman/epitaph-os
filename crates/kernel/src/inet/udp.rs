@@ -650,8 +650,11 @@ impl UdpSocket {
         let verdict = if state.remote == Some(dst) && !out.is_filtered_leaving() {
             self.group.send_udp(
                 &mut state.egress,
-                route.src,
-                route.dst,
+                &bpf::skb::Flow {
+                    src: route.src,
+                    dst: route.dst,
+                    interface: path.oif,
+                },
                 ip_header + udp::HEADER + length,
             )
         } else {
@@ -835,9 +838,9 @@ impl UdpSocket {
         let queued = {
             let mut state = self.state.lock();
             let allow = if state.remote.is_some() {
-                self.group.receive_udp(&mut state.ingress, datagram)
+                self.group.receive_udp(&mut state.ingress, datagram, index)
             } else {
-                self.group.receive(datagram)
+                self.group.receive(datagram, index)
             };
             if !allow {
                 return;

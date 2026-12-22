@@ -716,7 +716,7 @@ impl RawSocket {
                 return false;
             }
             let limit = state.options.receive_buffer.unwrap_or(DEFAULT_BUFFER);
-            if blocked || !self.group.receive(datagram) {
+            if blocked || !self.group.receive(datagram, index) {
                 return true;
             }
             // The same bytes as `raw_data` gives.

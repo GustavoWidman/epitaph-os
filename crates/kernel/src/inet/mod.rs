@@ -653,6 +653,9 @@ pub struct Path {
     pub device: u32,
     /// The address to send from, unless the socket has its own.
     source: Option<IpAddr>,
+    /// The interface that packets leave by, as long as nothing sends them
+    /// elsewhere.
+    pub oif: u32,
 }
 
 impl Path {
@@ -713,6 +716,7 @@ fn path_with(net: &Net, mut flow: Flow, prefs: net::source::Preferences) -> Resu
             _ => 0,
         },
         source: config.source_with(&path, flow.dst, prefs),
+        oif: path.oif,
     })
 }
 
@@ -863,6 +867,14 @@ impl Sender {
             }),
             ..Sender::default()
         }
+    }
+
+    /// Whether the programs of the socket's control group let the packet
+    /// leave through `interface`.
+    #[inline]
+    fn lets_out(&self, packet: &Packet, interface: u32) -> bool {
+        let group = self.group.as_ref();
+        group.is_none_or(|group| group.send(packet, interface))
     }
 }
 
@@ -1064,16 +1076,11 @@ fn output(
     meta.mark = sender.mark;
     meta.priority = sender.transmit.priority;
     let filtered = !sender.checked && out.is_filtered_leaving();
-    if !filtered
-        && sender
-            .group
-            .as_ref()
-            .is_some_and(|group| !group.send(&packet))
-    {
-        return false;
-    }
     // What is said for this machine needs no route, but passes hooks by.
     if let Some(generation) = sender.local.filter(|_| !filtered) {
+        if !sender.lets_out(&packet, LOOPBACK) {
+            return false;
+        }
         loopback(
             config,
             packet,
@@ -1106,6 +1113,9 @@ fn output(
     };
     if filtered {
         return output_filtered(config, packet, sender, path, meta, out);
+    }
+    if !sender.lets_out(&packet, path.oif) {
+        return false;
     }
     leave_whole(config, &path, dst, packet, sender, meta, out);
     true
@@ -1170,11 +1180,7 @@ fn output_filtered(
             return false;
         }
     }
-    if sender
-        .group
-        .as_ref()
-        .is_some_and(|group| !group.send(&datagram.packet))
-    {
+    if !sender.lets_out(&datagram.packet, path.oif) {
         return false;
     }
     datagram.packet.transmit.priority = meta.priority;
