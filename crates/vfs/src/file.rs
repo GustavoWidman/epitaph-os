@@ -19,10 +19,11 @@ use crate::inode::{holder_of, same_object};
 use crate::inotify;
 use crate::line::address_of;
 use crate::path::{Path, STATX_ATTRS_KNOWN, STATX_BASIC_STATS};
+use crate::position::Position;
 use crate::xattr::SocketXattrs;
 use crate::{
-    Access, Cred, Dev, DirectIo, Errno, FileType, Inode, Metadata, Result, SetAttr, SleepyMutex,
-    TimeSet, Told, WriteAt, WriteErrors, PAGE_SIZE,
+    Access, Cred, Dev, DirectIo, Errno, FileType, Inode, Metadata, Result, SetAttr, TimeSet, Told,
+    WriteAt, WriteErrors, PAGE_SIZE,
 };
 
 /// Appends the next bytes that a program writes to a buffer, which has room
@@ -540,7 +541,7 @@ pub struct OpenFile {
     path: Option<Path>,
     io: Io,
     flags: AtomicU32,
-    offset: SleepyMutex<u64>,
+    pub(crate) offset: Position,
     /// What the kernel keeps with the description, once it needs to.
     attachment: Mutex<Option<Arc<dyn Any + Send + Sync>>>,
     /// What hears of the description going away, by its address: `epoll`
@@ -771,7 +772,7 @@ impl OpenFile {
             path,
             io,
             flags: AtomicU32::new(flags.0 & !OPEN_ONLY),
-            offset: SleepyMutex::new(0),
+            offset: Position::default(),
             attachment: Mutex::new(None),
             release_hooks: Mutex::new(BTreeMap::new()),
             unlock: Once::new(),
@@ -918,7 +919,7 @@ impl OpenFile {
         let mount = self.path.as_ref().map_or(0, Path::mount_id);
         let mut text = alloc::format!(
             "pos:\t{}\nflags:\t0{flags:o}\nmnt_id:\t{mount}\nino:\t{}\n",
-            *self.offset.lock(),
+            self.offset.get(),
             self.stat().ino,
         );
         if let Io::Ops(_, ops) = &self.io {
@@ -962,12 +963,12 @@ impl OpenFile {
 
     /// The offset the next `read` or `write` starts at.
     pub fn position(&self) -> u64 {
-        *self.offset.lock()
+        self.offset.get()
     }
 
     /// Moves the offset of a file that has one.
     pub fn set_position(&self, offset: u64) {
-        *self.offset.lock() = offset;
+        self.offset.hold().set(offset);
     }
 
     /// Tells the [`inotify`](crate::inotify) watches that the file was
@@ -1069,21 +1070,21 @@ impl OpenFile {
             // share a description get the same bytes.
             Io::Inode(_) => {
                 let inode = self.data_inode()?;
-                let mut offset = self.offset.lock();
-                let read = match self.direct(inode, *offset, buf.len())? {
-                    true => inode.read_direct(*offset, buf.len(), &mut |piece| {
+                let offset = self.offset.hold();
+                let read = match self.direct(inode, offset.get(), buf.len())? {
+                    true => inode.read_direct(offset.get(), buf.len(), &mut |piece| {
                         buf[..piece.len()].copy_from_slice(piece);
                         Ok(piece.len())
                     })?,
-                    false => inode.read_at(*offset, buf)?,
+                    false => inode.read_at(offset.get(), buf)?,
                 };
-                *offset += read as u64;
+                offset.advance(read);
                 Ok(read)
             }
             Io::Ops(_, ops) if ops.size().is_some() => {
-                let mut offset = self.offset.lock();
-                let read = self.read_device(&**ops, *offset, buf)?;
-                *offset += read as u64;
+                let offset = self.offset.hold();
+                let read = self.read_device(&**ops, offset.get(), buf)?;
+                offset.advance(read);
                 Ok(read)
             }
             Io::Ops(_, ops) => ops.read(self, buf),
@@ -1101,21 +1102,21 @@ impl OpenFile {
         match &self.io {
             Io::Inode(access) if access.readable() => {
                 let inode = self.data_inode()?;
-                let mut offset = self.offset.lock();
-                let read = match self.direct(inode, *offset, len)? {
-                    true => inode.read_direct(*offset, len, sink)?,
-                    false => inode.read_to(*offset, len, sink)?,
+                let offset = self.offset.hold();
+                let read = match self.direct(inode, offset.get(), len)? {
+                    true => inode.read_direct(offset.get(), len, sink)?,
+                    false => inode.read_to(offset.get(), len, sink)?,
                 };
-                *offset += read as u64;
+                offset.advance(read);
                 Ok(read)
             }
             Io::Ops(access, ops) if access.readable() && ops.size().is_none() => {
                 ops.read_to(self, len, sink)
             }
             Io::Ops(access, ops) if access.readable() => {
-                let mut offset = self.offset.lock();
-                let read = read_bounced(self, &**ops, *offset, len, sink)?;
-                *offset += read as u64;
+                let offset = self.offset.hold();
+                let read = read_bounced(self, &**ops, offset.get(), len, sink)?;
+                offset.advance(read);
                 Ok(read)
             }
             _ => Err(Errno::EBADF),
@@ -1226,22 +1227,22 @@ impl OpenFile {
             Io::Inode(access) | Io::Ops(access, _) if !access.writable() => Err(Errno::EBADF),
             Io::Inode(_) => {
                 let inode = self.data_inode()?;
-                let mut offset = self.offset.lock();
-                let at = write_at(flags, *offset);
+                let offset = self.offset.hold();
+                let at = write_at(flags, offset.get());
                 let (written, end) = match self.direct_at(inode, at, buf.len())? {
                     true => inode.write_direct(at, buf)?,
                     false => inode.write_at(at, buf)?,
                 };
-                *offset = end;
+                offset.set(end);
                 drop(offset);
                 self.sync_written(flags, inode)?;
                 Ok(written)
             }
             Io::Ops(_, ops) if ops.size().is_some() => {
-                let offset = *self.offset.lock();
+                let offset = self.offset.get();
                 let written = self.write_device(flags, &**ops, offset, buf)?;
                 if ops.advances_on_write() {
-                    *self.offset.lock() = offset + written as u64;
+                    self.offset.hold().set(offset + written as u64);
                 }
                 Ok(written)
             }
@@ -1289,10 +1290,10 @@ impl OpenFile {
         }
         Some((|| {
             let inode = self.data_inode()?;
-            let mut offset = self.offset.lock();
-            let at = write_at(flags, *offset);
+            let offset = self.offset.hold();
+            let at = write_at(flags, offset.get());
             let (written, end) = inode.write_from(at, len, fill)?;
-            *offset = end;
+            offset.set(end);
             drop(offset);
             self.sync_written(flags, inode)?;
             Ok(written)
@@ -1495,10 +1496,10 @@ impl OpenFile {
             },
             Io::Inode(_) => self.inode_of_path()?.metadata().size as i64,
         };
-        let mut position = self.offset.lock();
+        let position = self.offset.hold();
         let new = match whence {
             Whence::Set => Some(offset),
-            Whence::Cur => (*position as i64).checked_add(offset),
+            Whence::Cur => (position.get() as i64).checked_add(offset),
             Whence::End => size.checked_add(offset),
             Whence::Data | Whence::Hole if !(0..size).contains(&offset) => {
                 return Err(Errno::ENXIO)
@@ -1518,18 +1519,19 @@ impl OpenFile {
         let new = new
             .and_then(|new| u64::try_from(new).ok())
             .ok_or(Errno::EINVAL)?;
-        *position = new;
+        position.set(new);
         Ok(new)
     }
 
     fn seek_address(&self, offset: i64, whence: Whence) -> Result<u64> {
-        let mut position = self.offset.lock();
-        *position = match whence {
+        let position = self.offset.hold();
+        let new = match whence {
             Whence::Set => offset as u64,
-            Whence::Cur => position.wrapping_add_signed(offset),
+            Whence::Cur => position.get().wrapping_add_signed(offset),
             _ => return Err(Errno::EINVAL),
         };
-        Ok(*position)
+        position.set(new);
+        Ok(new)
     }
 
     /// `getdents64`: fills `buf` with `linux_dirent64` records, `.` and `..`
@@ -1548,7 +1550,7 @@ impl OpenFile {
         }
         // The offset is not held across the listing, which may sleep on a
         // disk.
-        let position = *self.offset.lock();
+        let position = self.offset.get();
         let mut out = DirentWriter {
             buf,
             written: 0,
@@ -1574,7 +1576,7 @@ impl OpenFile {
         if out.written == 0 && out.full {
             return Err(Errno::EINVAL);
         }
-        *self.offset.lock() = out.position;
+        self.offset.hold().set(out.position);
         Ok(out.written)
     }
 
@@ -1582,7 +1584,7 @@ impl OpenFile {
     pub fn write_offset(&self) -> u64 {
         match self.path() {
             Some(path) if self.flags().contains(OpenFlags::O_APPEND) => path.metadata().size,
-            _ => *self.offset.lock(),
+            _ => self.offset.get(),
         }
     }
 
