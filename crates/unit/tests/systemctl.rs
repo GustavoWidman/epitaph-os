@@ -226,7 +226,6 @@ fn what_this_manager_has_not_is_named() {
     for (text, what) in [
         ("bind a /x /y", "mounts into a running unit"),
         ("mount-image a /x /y", "mounts into a running unit"),
-        ("log-level", "log level to read or set"),
         ("log-target journal", "log target to read or set"),
         (
             "service-watchdogs no",
@@ -252,6 +251,7 @@ fn what_this_manager_has_not_is_named() {
     for text in [
         "clean a --what=state",
         "freeze a",
+        "log-level debug",
         "--kill-value 3 kill -s RTMIN+1 a",
         "thaw a",
         "service-log-level a debug",

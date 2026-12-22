@@ -877,6 +877,8 @@ pub struct Manager<F> {
     /// Units to look at once the jobs at hand are planned: whether anything
     /// still needs them, or still holds them up.
     doubts: VecDeque<UnitId>,
+    /// The lowest priority of its own that the manager still logs.
+    log_level: u8,
     /// Units that lost a job, for what triggers them to hear of it.
     settled: VecDeque<UnitId>,
     deferred: Vec<UnitId>,
@@ -916,6 +918,7 @@ impl<F: Files> Manager<F> {
             actions: Vec::new(),
             queue: VecDeque::new(),
             doubts: VecDeque::new(),
+            log_level: 6,
             settled: VecDeque::new(),
             deferred: Vec::new(),
             reconsider_deferred: false,
@@ -984,6 +987,12 @@ impl<F: Files> Manager<F> {
             }
         }
         actions
+    }
+
+    /// Whether a message of the manager's own at `priority` goes into the
+    /// log, as `LogLevel` says.
+    pub fn logs(&self, priority: u8) -> bool {
+        priority <= self.log_level
     }
 
     /// Record the first change in place, so each observer can read all

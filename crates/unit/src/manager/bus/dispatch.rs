@@ -8,12 +8,13 @@ use dbus::Value::{Array, Bool, ObjectPath, String as Str, Struct, Variant, I32, 
 use dbus::{field, Message, Signature, Value};
 
 use super::introspect::{
-    methods, specific, DBUS, INTROSPECT, JOB, MANAGER, PEER, PROPERTIES, SCOPE, UNIT,
+    methods, specific, DBUS, INTROSPECT, JOB, LOG_CONTROL, MANAGER, PEER, PROPERTIES, SCOPE, UNIT,
 };
 use super::path::{self, job_path, parse_job_path, parse_unit_path, unit_path};
 use super::properties::string;
 use super::transient::strings;
 use super::{Error, FileCall, Inputs, Object, Property, Settings, Transient, Wanted};
+use crate::config::exec::{priority, PRIORITIES};
 use crate::config::JobMode;
 use crate::load::Files;
 use crate::manager::{
@@ -272,6 +273,8 @@ impl<F: Files> Manager<F> {
         let args = call.body.as_slice();
         let object = if text == path::MANAGER {
             Some(Object::Manager)
+        } else if text == path::LOG_CONTROL {
+            Some(Object::LogControl)
         } else if text == "/org/freedesktop/systemd1/unit/self" {
             (caller.unit_of)(self, caller.pid)
                 .and_then(|name| self.find(&name))
@@ -309,6 +312,16 @@ impl<F: Files> Manager<F> {
                 return Ok(answer(vec![]))
             }
             (PEER, "GetMachineId", _) => string(&self.loader.host().machine_id),
+            (PROPERTIES, "Set", [Str(owner), Str(name), Variant(value)])
+                if name == "LogLevel"
+                    && matches!(
+                        (object, owner.as_str()),
+                        (Object::Manager, MANAGER) | (Object::LogControl, LOG_CONTROL)
+                    ) =>
+            {
+                self.set_log_level(value)?;
+                return Ok(answer(vec![]));
+            }
             (PROPERTIES, "Set", _) => {
                 return Err((Error::PropertyReadOnly, "Property is read-only.".into()))
             }
@@ -537,6 +550,21 @@ impl<F: Files> Manager<F> {
             _ => Error::InvalidArgs,
         };
         Name::parse(name).ok_or_else(|| (error, "Invalid unit name.".into()))
+    }
+
+    pub(super) fn log_level_name(&self) -> &'static str {
+        PRIORITIES[usize::from(self.log_level)]
+    }
+
+    fn set_log_level(&mut self, value: &Value) -> Result<(), Failure> {
+        let Str(level) = value else {
+            return Err(invalid());
+        };
+        self.log_level = priority(level).map_err(|_| {
+            let text = format!("Invalid log level '{level}'");
+            (Error::InvalidArgs, text)
+        })?;
+        Ok(())
     }
 
     fn describe_object(
