@@ -183,6 +183,14 @@ fn mounts_hold_back_programs_and_devices() {
     assert_eq!(program(b"/tool", &user(1000)), Ok(()));
     assert_eq!(program(b"/mnt/tool", &user(1000)), Err(Errno::EACCES));
     assert_eq!(program(b"/mnt", &user(1000)), Err(Errno::EACCES));
+    let may = |path, access| {
+        let target = world.lookup(path).unwrap();
+        world.vfs.access(&target, &world.cred, access)
+    };
+    assert_eq!(may("/tool", Access::EXEC), Ok(()));
+    assert_eq!(may("/mnt/tool", Access::EXEC), Err(Errno::EACCES));
+    assert_eq!(may("/mnt/tool", Access::READ), Ok(()));
+    assert_eq!(may("/mnt", Access::EXEC), Ok(()));
     let root = world.lookup("/mnt").unwrap();
     world
         .mounts

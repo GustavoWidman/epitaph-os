@@ -5,13 +5,13 @@ use std::fmt::Display;
 use std::fs;
 use std::io::ErrorKind;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 use cases::fail;
 use cases::identity::expect;
 use cases::memory::{Region, MAP_SHARED, PAGE, PROT_RW};
 use cases::net::poll_one;
-use cases::raw::{at, call, text, Sys, CWD, EBUSY, EINVAL, EPERM, EROFS};
+use cases::raw::{at, call, text, Sys, CWD, EACCES, EBUSY, EINVAL, EPERM, EROFS};
 
 const MS_RDONLY: u64 = 1;
 const MS_NOEXEC: u64 = 8;
@@ -110,6 +110,29 @@ fn directories() {
     unmount(&path("shown"));
     expect(info("shown"), None, "the table without it");
     expect(read("tree/sub/file"), "in sub".into(), "the source after");
+}
+
+/// `access` finds no program on a mount that runs none, whatever the mode of
+/// the file says, and before it says that nothing can be written there.
+fn programs() {
+    const X_OK: u64 = 1;
+    const W_OK: u64 = 2;
+    let may = |name: &str, mode: u64| {
+        let name = text(&path(name));
+        call(Sys::faccessat2, [CWD, at(&name), mode, 0]).map(drop)
+    };
+    let mode = fs::Permissions::from_mode(0o755);
+    must(fs::set_permissions(path("tree/sub/file"), mode), "chmod");
+    bind(&path("tree/sub"), &path("shown"), 0);
+    expect(may("shown/file", X_OK), Ok(()), "a program");
+    let flags = MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOEXEC;
+    must(mount("", &path("shown"), "", flags), "a remount");
+    expect(may("shown/file", X_OK), Err(EACCES), "none there");
+    expect(may("shown/file", X_OK | W_OK), Err(EACCES), "nor to write");
+    expect(may("shown/file", W_OK), Err(EROFS), "a write there");
+    expect(may("shown", X_OK), Ok(()), "a directory there");
+    expect(may("tree/sub/file", X_OK), Ok(()), "a program still");
+    unmount(&path("shown"));
 }
 
 fn files() {
@@ -374,6 +397,7 @@ fn main() {
     }
     must(fs::write(path("tree/sub/file"), "in sub"), "a file");
     directories();
+    programs();
     needless_flag();
     files();
     trees();
