@@ -12,6 +12,7 @@
 //! reuses the indirect blocks; Linux reads either.
 
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use crate::crc::crc32c;
 use crate::data::{EXTENT_LEN, EXTENT_MAGIC, INIT_MAX_LEN, LOGICAL_LIMIT};
@@ -517,31 +518,30 @@ impl<S: BlockSource> Filesystem<S> {
         self.insert_extents(inode, &[extent])
     }
 
-    /// [`Filesystem::insert_extent`] for a hole that `new`, which are in
-    /// order and follow each other in the file, cover together.
+    /// [`Filesystem::insert_extent`] for the holes that `new`, which are in
+    /// the order of the file, cover.
     pub(crate) fn insert_extents(
         &mut self,
         inode: &mut Inode,
         new: &[Extent],
     ) -> Result<(), Error> {
-        let (Some(first), Some(last)) = (new.first(), new.last()) else {
+        if new.is_empty() {
             return Ok(());
-        };
+        }
         if let &[extent] = new {
             if extent.len <= extent.max_len() && self.append_extent(inode, extent)? {
                 return Ok(());
             }
         }
         let (mut extents, nodes) = self.load_extents(inode)?;
-        let at = extents.partition_point(|e| e.logical < first.logical);
+        extents.extend(new.iter().copied().flat_map(pieces));
+        extents.sort_by_key(|extent| extent.logical);
         if extents
-            .get(at)
-            .is_some_and(|next| next.logical < last.end())
-            || at > 0 && extents[at - 1].end() > first.logical
+            .windows(2)
+            .any(|pair| pair[0].end() > pair[1].logical)
         {
             return Err(Error::Corrupt("extent overlap"));
         }
-        extents.splice(at..at, new.iter().copied().flat_map(pieces));
         coalesce(&mut extents);
         self.store_extents(inode, &extents, nodes)
     }
@@ -608,49 +608,45 @@ impl<S: BlockSource> Filesystem<S> {
         Ok(())
     }
 
-    /// Marks logical blocks `start..end` of `inode` written where unwritten
-    /// extents map them.
+    /// Marks the logical blocks `ranges` of `inode`, which are in order and
+    /// apart, written where unwritten extents map them.
     pub(crate) fn mark_written(
         &mut self,
         inode: &mut Inode,
-        start: u64,
-        end: u64,
+        ranges: &[Range<u64>],
     ) -> Result<(), Error> {
         let (extents, nodes) = self.load_extents(inode)?;
-        if !extents
-            .iter()
-            .any(|e| e.unwritten && e.logical < end && e.end() > start)
-        {
-            return Ok(());
-        }
-        let mut out = Vec::with_capacity(extents.len() + 2);
+        let mut out = Vec::with_capacity(extents.len() + 2 * ranges.len());
+        let mut changed = false;
+        let mut next = 0;
         for e in extents {
-            if !e.unwritten || e.end() <= start || e.logical >= end {
-                out.push(e);
-                continue;
-            }
-            let from = start.max(e.logical);
-            let to = end.min(e.end());
-            if e.logical < from {
-                out.push(Extent {
-                    len: from - e.logical,
-                    ..e
-                });
-            }
-            out.push(Extent {
+            // The blocks before `at` are in `out`.
+            let mut at = e.logical;
+            let part = |from: u64, to: u64, unwritten| Extent {
                 logical: from,
                 len: to - from,
                 physical: e.physical + (from - e.logical),
-                unwritten: false,
-            });
-            if e.end() > to {
-                out.push(Extent {
-                    logical: to,
-                    len: e.end() - to,
-                    physical: e.physical + (to - e.logical),
-                    unwritten: true,
-                });
+                unwritten,
+            };
+            while next < ranges.len() && ranges[next].end <= at {
+                next += 1;
             }
+            let here = ranges[next..].iter().take_while(|r| r.start < e.end());
+            for range in here.filter(|_| e.unwritten) {
+                let (from, to) = (range.start.max(at), range.end.min(e.end()));
+                if at < from {
+                    out.push(part(at, from, true));
+                }
+                out.push(part(from, to, false));
+                changed = true;
+                at = to;
+            }
+            if at < e.end() {
+                out.push(part(at, e.end(), e.unwritten));
+            }
+        }
+        if !changed {
+            return Ok(());
         }
         coalesce(&mut out);
         self.store_extents(inode, &out, nodes)

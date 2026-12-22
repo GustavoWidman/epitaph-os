@@ -708,3 +708,61 @@ fn kept_blocks_stay_free() {
     rig.create(ROOT, b"another", NodeKind::Directory).unwrap();
     rig.finish();
 }
+
+/// Scattered blocks get their place, and are marked written, all in one call
+/// as they do one by one.
+#[test]
+fn scattered_ranges_go_in_one_pass() {
+    const BLOCKS: u64 = 3000;
+    let mut rig = Rig::mount(ext4_image(64 * MIB, &[]));
+    let ranges: Vec<_> = (0..BLOCKS).map(|i| 3 * i..3 * i + 1 + i % 2).collect();
+    let mut maps = Vec::new();
+    for name in [&b"together"[..], b"apart"] {
+        let ino = rig.create(ROOT, name, NodeKind::Regular).unwrap();
+        // Something in the middle is there already.
+        rig.fs.allocate_unwritten(ino, 1000, 50).unwrap();
+        let runs = match name {
+            b"together" => rig.fs.allocate_ranges(ino, &ranges).unwrap(),
+            _ => {
+                let one = |range: &std::ops::Range<u64>| {
+                    let count = range.end - range.start;
+                    rig.fs.allocate_unwritten(ino, range.start, count).unwrap()
+                };
+                ranges.iter().flat_map(one).collect()
+            }
+        };
+        let mut content = vec![0u8; (3 * BLOCKS * 4096) as usize];
+        for run in &runs {
+            let at = (run.logical * 4096) as usize;
+            let data = rw::pattern(run.logical as u32, run.len as usize * 4096);
+            rig.dev.put(run.physical * 4096, &data);
+            content[at..at + data.len()].copy_from_slice(&data);
+        }
+        let (size, now) = (content.len() as u64, rig.now());
+        // The last hundred stay unwritten and read as zeros.
+        let (done, left) = ranges.split_at(ranges.len() - 100);
+        content[(left[0].start * 4096) as usize..].fill(0);
+        match name {
+            b"together" => {
+                rig.fs.ranges_written(ino, done, size, Some(now)).unwrap();
+            }
+            _ => {
+                for range in done {
+                    let count = range.end - range.start;
+                    rig.fs.written(ino, range.start, count, 0, None).unwrap();
+                }
+                rig.fs.written(ino, 0, 0, size, Some(now)).unwrap();
+            }
+        }
+        rig.model.nodes.insert(ino, rw::Node::File(content));
+        let inode = rig.fs.inode(ino).unwrap();
+        let map = |block| {
+            let (mapping, unwritten) = rig.fs.allocation(&inode, block).unwrap();
+            (mapping.physical.is_some(), unwritten)
+        };
+        maps.push((0..3 * BLOCKS).map(map).collect::<Vec<_>>());
+    }
+    assert_eq!(maps[0], maps[1]);
+    rig.check_live();
+    rig.finish();
+}
