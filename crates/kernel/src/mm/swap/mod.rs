@@ -450,6 +450,7 @@ pub fn read(entry: Entry) -> Result<(), Fault> {
     let Some(area) = area(entry.area()) else {
         return Ok(());
     };
+    failing::may_fail!(return Err(Fault::OutOfMemory));
     let first = loop {
         match frame::alloc_frame(Purpose::Program) {
             Some(frame) => break frame,
@@ -469,6 +470,7 @@ pub fn read(entry: Entry) -> Result<(), Fault> {
     let cluster = 1usize << (CLUSTER.load(Ordering::Relaxed) as usize).min(MOST_CLUSTER);
     let enough = frame::kept() + MOST_READ;
     while spares + 1 < cluster && frame::free_pages() > enough {
+        failing::may_fail!(break);
         let Some(frame) = frame::alloc_frame(Purpose::Program) else {
             break;
         };

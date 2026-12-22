@@ -281,6 +281,7 @@ fn keep_larger(place: &mut Option<Tail>, tail: Tail) -> Option<Tail> {
 
 /// The memory of a block and the block.
 fn make(index: u32) -> Option<(PhysAddr, Block)> {
+    failing::may_fail!(return None);
     let first = frame::alloc_row(ORDER, Purpose::Contents)?;
     if !memory::charge_row(first, PAGES as u32, Kind::Shared) {
         put_row(first);

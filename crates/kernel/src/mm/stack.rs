@@ -39,6 +39,8 @@ pub struct KernelStack {
 
 impl KernelStack {
     pub fn new(pages: usize) -> Result<Self, MapError> {
+        // Of any stack, also one that the cache has.
+        failing::may_fail!(return Err(MapError::OutOfMemory));
         if pages == TASK_STACK_PAGES {
             if let Some(bottom) = CACHE.lock().pop() {
                 return Ok(Self { bottom, pages });
@@ -48,14 +50,16 @@ impl KernelStack {
         // page stays unmapped as the guard below.
         let reserved = paging::reserve_kernel_pages(pages + 1)?;
         let bottom = VirtAddr::new(reserved.as_u64() + PAGE_SIZE as u64);
+        let frame = || {
+            failing::may_fail!(return None);
+            frame::alloc_frames(0)
+        };
         for mapped in 0..pages {
             let page = VirtAddr::new(bottom.as_u64() + (mapped * PAGE_SIZE) as u64);
-            let result = frame::alloc_frames(0)
-                .ok_or(MapError::OutOfMemory)
-                .and_then(|frame| {
-                    paging::map(kernel_root(), page, frame, PageFlags::WRITE)
-                        .inspect_err(|_| frame::free_frames(frame, 0))
-                });
+            let result = frame().ok_or(MapError::OutOfMemory).and_then(|frame| {
+                paging::map(kernel_root(), page, frame, PageFlags::WRITE)
+                    .inspect_err(|_| frame::free_frames(frame, 0))
+            });
             tally::add(Use::Stacks, i64::from(result.is_ok()));
             if let Err(err) = result {
                 // The addresses are not reused: they were never all mapped.

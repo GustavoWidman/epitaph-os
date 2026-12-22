@@ -234,6 +234,10 @@ impl PushPieces<'_> {
             if scanned.full && swap::entry_of(frame).is_none() {
                 return;
             }
+            failing::may_fail!({
+                scanned.full = true;
+                return;
+            });
             if out.try_reserve(1).is_err() {
                 scanned.full = true;
                 return;

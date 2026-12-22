@@ -177,6 +177,7 @@ pub fn swapon(path: Path, flags: u32) -> Result<(), Errno> {
             device.cache.read(&device, 0, &mut first)?;
             let header = Header::parse(&first, device.bytes() / PAGE_SIZE as u64, false)?;
             let mut runs = Vec::new();
+            failing::may_fail!(return Err(Errno::ENOMEM));
             runs.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
             runs.push((0, 0));
             (
@@ -203,6 +204,7 @@ pub fn swapon(path: Path, flags: u32) -> Result<(), Errno> {
         FileType::Directory => return Err(Errno::EISDIR),
         _ => return Err(Errno::EINVAL),
     };
+    failing::may_fail!(return Err(Errno::ENOMEM));
     let slots = Slots::new(header.pages, &header.bad).map_err(|_| Errno::ENOMEM)?;
     let priority = match flags & swap::SWAP_FLAG_PREFER {
         0 => NEXT_PRIORITY.fetch_sub(1, Ordering::Relaxed),
@@ -448,6 +450,7 @@ fn frame_to_read_into() -> Option<PhysAddr> {
             return None;
         }
     }
+    failing::may_fail!(return None);
     frame::alloc_frame(Purpose::Program)
 }
 

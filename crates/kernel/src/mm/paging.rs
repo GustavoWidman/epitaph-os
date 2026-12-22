@@ -869,6 +869,7 @@ pub fn allocate_table() -> Option<PhysAddr> {
     if !shortage::has_one() {
         return None;
     }
+    failing::may_fail!(return None);
     let table = frame::alloc_zeroed_frames(0)?;
     Some(new_table(table))
 }

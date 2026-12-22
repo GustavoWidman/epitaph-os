@@ -27,6 +27,7 @@ impl Row {
     /// holds whatever its memory last held.
     pub fn page(&mut self, index: u64, end: u64) -> Result<Page, Errno> {
         if self.rest.is_none() && index.is_multiple_of(PAGES) && end - index >= PAGES {
+            failing::may_fail!(return Page::uninit());
             self.rest = frame::alloc_row(ORDER, Purpose::Contents).map(|first| (first, PAGES));
         }
         let Some((frame, left)) = self.rest else {

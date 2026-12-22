@@ -259,6 +259,7 @@ pub(super) fn zeroed_frame(kind: Kind) -> Result<PhysAddr, Fault> {
     if !memory::may_grow() {
         return Err(Fault::OutOfMemory);
     }
+    failing::may_fail!(return Err(Fault::OutOfMemory));
     let frame = frame::alloc_zeroed_frame(Purpose::Program).ok_or(Fault::OutOfMemory)?;
     memory::charge(frame, kind);
     Ok(frame)
@@ -269,6 +270,7 @@ pub(super) fn copy_frame(frame: PhysAddr) -> Option<PhysAddr> {
     if !memory::may_grow() {
         return None;
     }
+    failing::may_fail!(return None);
     let copy = frame::alloc_frame(Purpose::Program)?;
     unsafe {
         ptr::copy_nonoverlapping(
@@ -297,6 +299,7 @@ impl KernelPages {
     pub fn new(count: usize) -> Option<KernelPages> {
         let mut pages = KernelPages::default();
         for _ in 0..count {
+            failing::may_fail!(return None);
             pages.frames.push(frame::alloc_zeroed_frames(0)?);
         }
         Some(pages)

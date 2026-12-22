@@ -436,6 +436,7 @@ fn map_next_group(
     if !leaves.is_free(start..start + SPAN) {
         return None;
     }
+    failing::may_fail!(return None);
     let row = frame::alloc_row(GROUP_ORDER, Purpose::Program)?;
     let frames = || (0..FAULT_AROUND).map(|at| (at, PhysAddr::from_pfn(row.pfn() + at as usize)));
     let give_back = || frames().for_each(|(_, frame)| frame::put_frames(frame));
