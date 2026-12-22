@@ -640,6 +640,66 @@ fn zero_window_probes_until_the_reader_reads() {
     assert!(done && got == data, "got {} of {}", got.len(), data.len());
 }
 
+/// The client of a connection whose server took no more than its buffer holds.
+fn shut_window(seed: u64) -> (Net, Key, Key) {
+    let config = Config {
+        receive_buffer: 16 << 10,
+        ..config()
+    };
+    let mut net = Net::new(v4(1), v4(2), config, Faults::default(), seed);
+    let (client, server) = handshake(&mut net);
+    let data = pattern(64 << 10, seed);
+    let mut written = 0;
+    net.run(Duration::from_secs(20), |net| {
+        net.act(true, |host, now, out| {
+            host.write(now, client, &data, &mut written, out)
+        });
+        false
+    });
+    assert_eq!(net.a.conn(client).info(net.now).snd_wnd, 0);
+    (net, client, server)
+}
+
+/// Why the client's connection ended within `time`, and after how long.
+fn ends(net: &mut Net, client: Key, time: Duration) -> Option<(Option<Error>, Duration)> {
+    let start = net.now;
+    let mut end = None;
+    net.run(time, |net| {
+        let connection = net.a.connections.get(&client);
+        let error = connection.and_then(|connection| connection.error());
+        if connection.is_none_or(|connection| connection.state() == State::Closed) {
+            end = Some((error, net.now.since(start)));
+        }
+        end.is_some()
+    });
+    end
+}
+
+#[test]
+fn a_shut_window_is_waited_for_while_the_peer_answers() {
+    let (mut net, client, _server) = shut_window(73);
+    let hours = Duration::from_secs(4 * 3600);
+    assert_eq!(ends(&mut net, client, hours), None);
+    net.cut = true;
+    let (error, after) = ends(&mut net, client, hours).expect("probed for ever");
+    assert_eq!(error, Some(Error::TimedOut));
+    assert!(after > Duration::from_secs(600), "{after:?}");
+}
+
+#[test]
+fn an_orphan_does_not_wait_for_a_shut_window() {
+    for silent in [false, true] {
+        let (mut net, client, _server) = shut_window(74);
+        net.cut = silent;
+        net.act(true, |host, now, out| {
+            host.conn(client).close(now, out);
+        });
+        let end = ends(&mut net, client, Duration::from_secs(3600));
+        let (_, after) = end.expect("an orphan stayed");
+        assert!(after < Duration::from_secs(400), "{after:?}");
+    }
+}
+
 /// Both ends have more to say than the other has room for, and one of them
 /// said more than that. Each refuses what the other sends and says so, but not
 /// for ever.

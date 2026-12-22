@@ -32,6 +32,9 @@ const OBJECTION_INTERVAL: Duration = Duration::from_millis(500);
 /// Linux's `tcp_retries2` and `tcp_synack_retries`.
 const MAX_RETRIES: u32 = 15;
 const SYNACK_RETRIES: u32 = 5;
+/// How many probes of a shut window go unanswered before a connection that no
+/// program has any more ends, `tcp_orphan_retries` of Linux.
+const ORPHAN_PROBES: u32 = 8;
 /// The initial congestion window in segments, RFC 6928.
 const INITIAL_WINDOW: usize = 10;
 /// The window scale offered, Linux's for its default `tcp_rmem`.
@@ -130,6 +133,8 @@ pub struct Connection {
     cork_at: Option<Instant>,
     /// Zero window probes since the window closed.
     persist_probes: u32,
+    /// Those since the peer last acknowledged anything.
+    unanswered_probes: u32,
     /// The last answer to a segment without data that was not as it should be.
     objected_at: Option<Instant>,
     /// Keepalive probes since the peer was last heard.
@@ -237,6 +242,7 @@ impl Connection {
             close_at: None,
             cork_at: None,
             persist_probes: 0,
+            unanswered_probes: 0,
             objected_at: None,
             keepalive_probes: 0,
             last_heard: now,
@@ -801,14 +807,14 @@ impl Connection {
         if due(self.persist_at) {
             self.persist_at = None;
             if self.snd_wnd == 0 && self.snd_end > self.snd_nxt {
+                if self.is_shut_out() {
+                    return self.finish(Some(Error::TimedOut));
+                }
                 out.count(Counter::WindowProbe);
                 self.send_probe(out);
                 self.persist_probes += 1;
-                let wait = self
-                    .rto()
-                    .saturating_mul(1 << self.persist_probes.min(10))
-                    .min(MAX_RTO);
-                self.persist_at = Some(now + wait);
+                self.unanswered_probes += 1;
+                self.persist_at = Some(now + self.probe_interval());
             }
         }
         if due(self.keepalive_at) {
@@ -836,6 +842,22 @@ impl Connection {
         }
         self.output(now, out);
         events
+    }
+
+    /// How long to wait for an answer to the last probe of a shut window.
+    fn probe_interval(&self) -> Duration {
+        self.rto()
+            .saturating_mul(1 << self.persist_probes.min(10))
+            .min(MAX_RTO)
+    }
+
+    /// Whether to give up on a shut window. A peer may keep one for as long
+    /// as it answers and there is a program that waits.
+    fn is_shut_out(&self) -> bool {
+        match self.orphaned {
+            true => self.unanswered_probes >= ORPHAN_PROBES || self.probe_interval() == MAX_RTO,
+            false => self.unanswered_probes >= MAX_RETRIES,
+        }
     }
 
     fn retransmit_timeout(&mut self, now: Instant) -> Events {
@@ -1108,6 +1130,7 @@ impl Connection {
             return None;
         }
         self.stats.last_ack_received = now;
+        self.unanswered_probes = 0;
         if self.sack {
             for &(left, right) in segment.header.options.sack_blocks() {
                 let (left, right) = (Seq(left), Seq(right));
