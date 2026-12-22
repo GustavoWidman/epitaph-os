@@ -1,8 +1,12 @@
 //! Transmit disciplines. Cards keep one in each transmit ring's lock.
 //! A software link takes its own lock only when a discipline is attached.
 //! Never call another device or the input path with that lock held.
+//!
+//! One CPU at a time takes the frames from a software link's discipline, a
+//! few at a time as hops of its [`backlog`], so that no sender does so for
+//! as long as others, or a loop of links, bring more.
 
-use super::{Count, Frame, Interface, Port};
+use super::{backlog, Count, Frame, Interface, Port};
 use crate::{
     inet,
     sched::timer::{self, Expiry, TimerKey},
@@ -13,7 +17,10 @@ use alloc::{
     boxed::Box,
     sync::{Arc, Weak},
 };
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::{
+    mem,
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+};
 use filter::context::Meta;
 use net::wire::ethernet::ethertype;
 use queue::{Kind, Packet, Queue};
@@ -76,9 +83,9 @@ impl Packet for Pending {
     }
     fn memory(&self) -> u32 {
         let storage = match self {
-            Self::Software(out) => core::mem::size_of_val(&**out),
-            Self::Virtio(slot) => core::mem::size_of_val(&**slot),
-            Self::Intel(slot) => core::mem::size_of_val(&**slot),
+            Self::Software(out) => mem::size_of_val(&**out),
+            Self::Virtio(slot) => mem::size_of_val(&**slot),
+            Self::Intel(slot) => mem::size_of_val(&**slot),
         };
         self.bytes() + (size_of::<Self>() + storage) as u32
     }
@@ -159,6 +166,8 @@ impl Packet for Frame {
 pub struct Discipline {
     pub queue: Queue<Pending>,
     timer: Option<TimerKey>,
+    /// Somebody takes the frames of a software link out, or its drain waits
+    /// in the backlog of a CPU.
     running: bool,
 }
 impl Discipline {
@@ -219,9 +228,7 @@ impl Expiry for Wake {
             .as_mut()
             .is_some_and(|q| q.expired(key))
         {
-            if let Some(interface) = port.interface() {
-                run(&interface, None);
-            }
+            resume(&port);
         }
     }
 }
@@ -273,49 +280,68 @@ impl Interface {
 }
 
 /// Run a configured software link. Packets sent in answer to one of
-/// these join the same queue and are taken by the outermost drain.
+/// these join the same queue and are taken by whoever drains it.
 pub fn send(interface: &Interface, p: Outgoing) {
-    run(interface, Some(p));
-}
-
-fn run(interface: &Interface, incoming: Option<Outgoing>) {
     let port = &interface.port;
     let mut state = port.traffic.state.lock();
     let Some(q) = state.as_mut() else {
         return;
     };
-    if let Some(p) = incoming {
-        if matches!(q.queue.kind, Kind::Noqueue) {
-            drop(state);
-            deliver(interface, p);
-            return;
-        }
-        if !q.running && q.queue.bypass(&p.frame) {
-            q.running = true;
-            q.queue.sent_direct(&p.frame);
-            drop(state);
-            deliver(interface, p);
-            state = port.traffic.state.lock();
-        } else {
-            let before = q.queue.stats.drops;
-            q.queue
-                .enqueue(Pending::Software(Box::new(p)), time::now().as_nanos());
-            for _ in before..q.queue.stats.drops {
-                interface.count(Count::SendDropped);
-            }
-            if q.running {
-                return;
-            }
-            q.running = true;
-        }
-    } else if q.running {
-        return;
-    } else {
-        q.running = true;
+    if matches!(q.queue.kind, Kind::Noqueue) {
+        drop(state);
+        return deliver(interface, p);
     }
-    loop {
+    if !q.running && q.queue.bypass(&p.frame) {
+        q.running = true;
+        q.queue.sent_direct(&p.frame);
+        drop(state);
+        deliver(interface, p);
+        state = port.traffic.state.lock();
         let Some(q) = state.as_mut() else {
             return;
+        };
+        if q.queue.empty() {
+            q.running = false;
+            return;
+        }
+    } else {
+        let before = q.queue.stats.drops;
+        q.queue
+            .enqueue(Pending::Software(Box::new(p)), time::now().as_nanos());
+        for _ in before..q.queue.stats.drops {
+            interface.count(Count::SendDropped);
+        }
+        if mem::replace(&mut q.running, true) {
+            return;
+        }
+    }
+    drop(state);
+    backlog::drain(port);
+}
+
+/// Goes on with the discipline of a software link whose time to wait is over.
+fn resume(port: &Arc<Port>) {
+    let was_running = match port.traffic.state.lock().as_mut() {
+        Some(q) => mem::replace(&mut q.running, true),
+        None => return,
+    };
+    if !was_running {
+        backlog::drain(port);
+    }
+}
+
+/// Delivers up to `most` packets of a software link for who set `running`.
+/// Returns how many, and whether to go on: nobody runs the link if not.
+pub(super) fn drain(port: &Arc<Port>, most: usize) -> (usize, bool) {
+    let interface = port.interface();
+    for sent in 0..most {
+        let mut state = port.traffic.state.lock();
+        let Some(q) = state.as_mut() else {
+            return (sent, false);
+        };
+        let Some(interface) = &interface else {
+            q.running = false;
+            return (sent, false);
         };
         let before = q.queue.stats.drops;
         let p = q.queue.dequeue(time::now().as_nanos());
@@ -325,15 +351,15 @@ fn run(interface: &Interface, incoming: Option<Outgoing>) {
         let Some(p) = p else {
             q.running = false;
             q.arm(port, 0);
-            return;
+            return (sent, false);
         };
         let Pending::Software(p) = p else {
             unreachable!("hardware slot on a software link");
         };
         drop(state);
         deliver(interface, *p);
-        state = port.traffic.state.lock();
     }
+    (most, true)
 }
 
 fn deliver(interface: &Interface, p: Outgoing) {
@@ -343,6 +369,6 @@ fn deliver(interface: &Interface, p: Outgoing) {
         interface.count(Count::Sent(interface.length_of(&p.frame)));
         device.transmit(p.frame);
     } else {
-        super::backlog::receive(&interface.port, p.frame);
+        backlog::receive(&interface.port, p.frame);
     }
 }
