@@ -13,9 +13,6 @@ pub(super) const INLINE_LIMIT: usize = BLOCK - 1;
 /// Writes from this size on go to new blocks instead of the log.
 pub(super) const DIRECT: usize = 64 * 1024;
 const RUN: usize = 256 * BLOCK;
-/// How many extents one record sets free that shortens a file. Each takes up
-/// to 67 bytes of it.
-const STEP: usize = if cfg!(test) { 64 } else { 1 << 18 };
 
 // One CRC per block. The birth generation tells whether replay still needs
 // the original data to validate a NEW record.
@@ -522,37 +519,30 @@ impl<D: Device> Volume<D> {
         Ok(())
     }
 
-    /// The block to cut a file at that has more extents after the block
-    /// `keep` than one record can set free.
-    pub(super) fn step(&self, id: u64, keep: usize) -> Result<Option<usize>> {
-        let (low, high) = (Key(id, EXTENT, keep as u64), Key(id, EXTENT, u64::MAX));
-        self.tree.need(low, high)?;
-        let extents = || self.tree.range(low, high);
-        let Some(more) = extents().count().checked_sub(STEP + 1) else {
-            return Ok(None);
-        };
-        let extent = extents().nth(more + 1).transpose()?;
-        Ok(extent.map(|(key, _)| key.2 as usize))
-    }
-
-    /// Shortens a file until one record can take all after `size` away.
-    pub(super) fn cut(&mut self, id: u64, size: usize) -> Result<()> {
-        while let Some(block) = self.look(|fs| fs.step(id, size.div_ceil(BLOCK)))? {
-            // A damaged volume may have extents past the end of the file,
-            // where no step makes it shorter.
-            if block >= self.look(|fs| fs.inode(id))?.size.div_ceil(BLOCK) {
-                return Err(Error::Corrupt);
-            }
-            self.attempt(|fs| fs.resize(id, block * BLOCK))?;
-        }
+    /// Resizes a regular file. Growing it leaves a hole. One that loses the
+    /// extents of more than [`at_once`](Self::at_once) leaves gets there in
+    /// several records. If a crash comes between two of them,
+    /// [`release_orphans`](Self::release_orphans) does the rest.
+    pub fn truncate(&mut self, id: u64, size: usize) -> Result<()> {
+        while !self.truncate_part(id, size)? {}
         Ok(())
     }
 
-    /// Resizes a regular file. Growing it leaves a hole. One that loses
-    /// more extents than a record can set free gets there in several, and
-    /// a crash may leave it with a size in between.
-    pub fn truncate(&mut self, id: u64, size: usize) -> Result<()> {
+    /// Does as much of a [`truncate`](Self::truncate) as one record can, and
+    /// returns whether the file has the `size` then. Others may have the
+    /// volume between two parts, but nobody may change the size of this file
+    /// or its data before the last. If one fails, the file stays as long as
+    /// the others left it.
+    pub fn truncate_part(&mut self, id: u64, size: usize) -> Result<bool> {
         self.writable()?;
+        let part = self.next_part(id, size);
+        if part.is_err() {
+            self.give_up_truncation(id);
+        }
+        part
+    }
+
+    fn next_part(&mut self, id: u64, size: usize) -> Result<bool> {
         let inode = self.look(|fs| fs.inode(id))?;
         if inode.kind != Kind::File {
             return Err(Error::Invalid);
@@ -560,19 +550,72 @@ impl<D: Device> Volume<D> {
         if size > MAX_SIZE {
             return Err(Error::TooLarge);
         }
-        if inode.size == size {
-            return Ok(());
+        let old = inode.size;
+        let part = self
+            .last_part(id, size.div_ceil(BLOCK))
+            .filter(|_| size < old);
+        let Some(block) = part else {
+            if size != old {
+                self.attempt(|fs| fs.resize(id, size, None))?;
+            }
+            return Ok(true);
+        };
+        // A damaged volume may have extents past the end of the file, where
+        // no part makes it shorter.
+        if block >= old.div_ceil(BLOCK) {
+            return Err(Error::Corrupt);
         }
-        if size < inode.size {
-            self.cut(id, size)?;
+        if (1..=INLINE_LIMIT).contains(&size) {
+            // The last part needs room, unlike the others. If there is none,
+            // the file should stay whole.
+            self.reserve(Needs::ITEM)?;
         }
-        self.attempt(|fs| fs.resize(id, size))
+        self.attempt(|fs| fs.resize(id, block * BLOCK, Some(size)))?;
+        Ok(false)
     }
 
-    pub(super) fn resize(&mut self, id: u64, size: usize) -> Result<()> {
+    /// Has no mount go on with a truncation that failed after a part. The
+    /// file may get other data until then, which it would lose.
+    fn give_up_truncation(&mut self, id: u64) {
+        let item = Key(0, ORPHAN, id);
+        let given_up = self.attempt(|fs| {
+            // One without a value is a file without a name.
+            if fs.tree.get(item)?.is_none_or(|goal| goal.is_empty()) {
+                return Ok(());
+            }
+            fs.reserve(Needs::REMOVAL)?;
+            fs.record(vec![(item, None)])
+        });
+        self.failed |= given_up.is_err();
+    }
+
+    /// Fails with [`Error::Absent`] unless the leaves are in memory that the
+    /// next [`truncate_part`](Self::truncate_part) needs.
+    pub fn need_to_truncate(&self, id: u64, size: usize) -> Result<()> {
+        self.inode(id)?;
+        self.tree.get(Key(id, INLINE, 0))?;
+        let keep = size.div_ceil(BLOCK);
+        let first = self.last_part(id, keep).unwrap_or(keep.saturating_sub(1));
+        self.tree
+            .need(Key(id, EXTENT, first as u64), Key(id, EXTENT, u64::MAX))
+    }
+
+    /// Sets the size of a file. If that is a part of a truncation to `goal`,
+    /// the record says so, unless the file has no name and goes after a crash.
+    pub(super) fn resize(&mut self, id: u64, size: usize, goal: Option<usize>) -> Result<()> {
         let mut inode = self.inode(id)?;
         let old = inode.size;
         let mut changes = Vec::new();
+        let truncation = Key(0, ORPHAN, id);
+        if inode.links != 0 {
+            match goal {
+                Some(goal) => {
+                    changes.push((truncation, Some((goal as u64).to_le_bytes().to_vec())))
+                }
+                None if self.tree.get(truncation)?.is_some() => changes.push((truncation, None)),
+                None => {}
+            }
+        }
         let inline = Key(id, INLINE, 0);
         if size <= INLINE_LIMIT {
             // Data that moves from a block to an item takes more of a node
@@ -580,7 +623,11 @@ impl<D: Device> Volume<D> {
             self.reserve(match size {
                 _ if size <= old && old <= INLINE_LIMIT => Needs::IN_PLACE,
                 0 => Needs::REMOVAL,
-                _ => Needs::ITEM,
+                // The item of a truncation can go as well.
+                _ => Needs {
+                    touched: Needs::ITEM.touched + 1,
+                    ..Needs::ITEM
+                },
             })?;
             let mut bytes = vec![0; size];
             self.copy(id, 0, &mut bytes)?;

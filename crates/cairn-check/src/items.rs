@@ -278,7 +278,7 @@ impl State {
                 }),
                 _ => {
                     self.changed.insert(arg);
-                    b.is_empty()
+                    matches!(b.len(), 0 | 8)
                 }
             };
         if valid {
@@ -333,7 +333,7 @@ impl State {
                 continue;
             }
             let links = self.incoming.get(&id).map_or(&[][..], Vec::as_slice);
-            let orphan = self.items.contains_key(&(0, ORPHAN, id));
+            let orphan = self.items.get(&(0, ORPHAN, id));
             let Some(Inode {
                 kind,
                 links: count,
@@ -346,7 +346,7 @@ impl State {
                         .push(format!("{at}: directory entry without inode {id}"));
                 }
                 if id == 1
-                    || orphan
+                    || orphan.is_some()
                     || self
                         .items
                         .range((id, 0, 0)..=(id, 255, u64::MAX))
@@ -365,7 +365,13 @@ impl State {
                     links.len()
                 ));
             }
-            if orphan != (count == 0) {
+            let agrees = match orphan.map(Vec::as_slice) {
+                None => count != 0,
+                Some([]) => count == 0,
+                // A file on its way to a smaller size.
+                Some(goal) => count != 0 && kind == 1 && long(goal) < size,
+            };
+            if !agrees {
                 report.errors.push(format!(
                     "{at}: inode {id} with {count} links disagrees with the orphans"
                 ));

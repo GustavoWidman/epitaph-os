@@ -287,6 +287,23 @@ fn an_object_without_a_name_is_an_orphan() {
 }
 
 #[test]
+fn a_file_that_is_being_truncated_has_the_size_to_come() {
+    let with = |goal: u64, links: u32| {
+        let mut t = tree();
+        t[2].3 = linked(1, links, 8192);
+        t.insert(0, (0, 7, 2, goal.to_le_bytes().to_vec()));
+        t
+    };
+    accept(with(0, 1));
+    accept(with(8191, 1));
+    expect(image(with(8192, 1), FREE), "inode 2", "orphans");
+    expect(image(with(0, 0), FREE), "inode 2", "orphans");
+    let mut t = with(0, 1);
+    t[0] = (0, 7, 1, vec![0; 8]);
+    expect(image(t, FREE), "inode 1", "orphans");
+}
+
+#[test]
 fn attributes_hash_to_their_key() {
     let good = attribute(b"user.a", b"value");
     let mut t = tree();

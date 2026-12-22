@@ -845,6 +845,124 @@ fn large_files_go_a_few_leaves_at_a_time() -> Result<()> {
     Ok(())
 }
 
+/// Whoever mounts the volume after a crash between two parts of a truncation
+/// finds the file as if there had been none.
+#[test]
+fn a_mount_ends_a_truncation() -> Result<()> {
+    for size in [0, 100, 40 * BLOCK, 41 * BLOCK - 1] {
+        let mut fs = format_disk(Disk::default())?;
+        let id = sparse(&mut fs, b"cut")?;
+        fs.checkpoint()?;
+        let mut whole = Volume::mount(fs.disk.clone())?;
+        whole.truncate(id, size)?;
+        whole.checkpoint()?;
+        let free = whole.usage().free;
+        let mut expected = vec![0; size];
+        assert_eq!(whole.read(id, 0, &mut expected)?, size);
+
+        fs.now = 7;
+        let mut parts = 0;
+        while !fs.truncate_part(id, size)? {
+            parts += 1;
+            // Others change the volume meanwhile.
+            fs.file(ROOT, format!("{parts}").as_bytes(), b"")?;
+            fs.fsync(id)?;
+            let mut crashed = mount(fs.disk.clone())?;
+            let left = crashed.inode(id)?.size;
+            assert!(left > size && left == fs.inode(id)?.size);
+            assert_eq!(crashed.truncations()?, [id]);
+            crashed.now = 9;
+            assert_eq!(crashed.release_orphans()?, 1);
+            assert_eq!(crashed.truncations()?, []);
+            check(&mut crashed, id, &expected);
+            assert_eq!(crashed.inode(id)?.mtime, 7);
+            for i in 1..=parts {
+                crashed.remove(ROOT, format!("{i}").as_bytes())?;
+            }
+            crashed.checkpoint()?;
+            let mut crashed = mount(crashed.disk)?;
+            assert_eq!(crashed.usage().free, free);
+            assert_eq!(crashed.release_orphans()?, 0);
+        }
+        assert!(parts >= 3, "{parts}");
+        fs.fsync(id)?;
+        let mut fs = mount(fs.disk)?;
+        assert_eq!(fs.release_orphans()?, 0);
+        check(&mut fs, id, &expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_file_can_lose_its_name_halfway_through_a_truncation() -> Result<()> {
+    let mut fs = format_disk(Disk::default())?;
+    fs.checkpoint()?;
+    let free = fs.usage().free;
+    for keep in [true, false] {
+        let id = sparse(&mut fs, b"x")?;
+        assert!(!fs.truncate_part(id, BLOCK)?);
+        if keep {
+            fs.unlink(ROOT, b"x", true)?;
+            assert!(!fs.truncate_part(id, BLOCK)?);
+            // It goes with whatever it has, not to a size.
+            assert_eq!(fs.truncations()?, []);
+            fs.fsync(id)?;
+            let mut crashed = mount(fs.disk.clone())?;
+            assert_eq!(crashed.release_orphans()?, 1);
+            assert_eq!(crashed.inode(id), Err(Error::Missing));
+            fs.truncate(id, BLOCK)?;
+            fs.release(id)?;
+        } else {
+            fs.remove(ROOT, b"x")?;
+        }
+        assert_eq!(fs.inode(id), Err(Error::Missing));
+        fs.checkpoint()?;
+        let mut again = mount(fs.disk)?;
+        assert_eq!(again.usage().free, free);
+        assert_eq!(again.release_orphans()?, 0);
+        fs = again;
+    }
+    Ok(())
+}
+
+/// What is in the file later has nothing to do with the truncation.
+#[test]
+fn a_truncation_that_failed_is_over() -> Result<()> {
+    let mut fs = format_disk(Disk::default())?;
+    // The list of orphans is in another leaf than the inode.
+    for i in 0..100 {
+        fs.file(ROOT, format!("{i}").as_bytes(), &[1; 1000])?;
+    }
+    let id = sparse(&mut fs, b"x")?;
+    fs.checkpoint()?;
+    // The disk loses the leaf with the inode, or the one with the last extents.
+    for has_inode in [false, true] {
+        assert!(!fs.truncate_part(id, 0)?);
+        assert_eq!(fs.look(|fs| fs.truncations())?, [id]);
+        fs.checkpoint()?;
+        let left = fs.look(|fs| fs.inode(id))?.size;
+        fs.drop_clean(usize::MAX);
+        let needed = |fs: &Volume<Disk>| match fs.need_to_truncate(id, 0) {
+            Err(Error::Absent(absent)) => absent,
+            other => panic!("the leaves are there: {other:?}"),
+        };
+        if has_inode {
+            fs.fetch(&needed(&fs))?;
+        }
+        fs.disk.unreadable = Some(fs.wanted(&needed(&fs), 0)[0].block());
+        assert_eq!(fs.truncate(id, 0), Err(Error::Io));
+        assert!(!fs.has_failed());
+        fs.disk.unreadable = None;
+        assert_eq!(fs.look(|fs| fs.truncations())?, []);
+        assert_eq!(fs.look(|fs| fs.inode(id))?.size, left);
+        fs.fsync(id)?;
+        fs = mount(fs.disk)?;
+        assert_eq!(fs.release_orphans()?, 0);
+        assert_eq!(fs.look(|fs| fs.inode(id))?.size, left);
+    }
+    Ok(())
+}
+
 #[test]
 fn a_mount_reads_many_nodes_at_once() -> Result<()> {
     let mut fs = format_disk(Disk::default())?;
