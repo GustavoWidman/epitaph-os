@@ -302,10 +302,12 @@ pub type Sockets = IrqSpinLock<Vec<Arc<NetlinkSocket>>>;
 
 /// Announces `changes`, which made the `config` of `net`, to the sockets in
 /// their groups, and to the one that asked for them if it wants an echo.
-pub(super) fn announce(net: &Net, config: &Config, changes: &[Change], origin: Option<Origin>) {
-    for change in changes {
-        uevent::link_changed(config, change);
-    }
+pub(super) fn announce<'a>(
+    net: &Net,
+    config: &Config,
+    changes: impl Iterator<Item = &'a Change>,
+    origin: Option<Origin>,
+) {
     let sockets = net.netlink.lock();
     let echo = origin.filter(|origin| origin.echo);
     let groups = sockets
@@ -318,6 +320,8 @@ pub(super) fn announce(net: &Net, config: &Config, changes: &[Change], origin: O
     for change in changes {
         let (data, group) = request::notification(config, change, origin);
         if !data.is_empty() {
+            // Who deletes a link gets no echo of what that begins with.
+            let echo = echo.filter(|_| !matches!(change, Change::Closed(_)));
             let port = echo.map(|echo| echo.port);
             broadcast(&sockets, Protocol::Route, Queued::new(data, group), port);
         }

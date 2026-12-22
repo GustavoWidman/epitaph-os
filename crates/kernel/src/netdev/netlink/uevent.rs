@@ -108,7 +108,7 @@ pub fn announce_link(
 
 /// Tells of the interface that a `change` brought, renamed or took, which
 /// made `config`.
-pub(super) fn link_changed(config: &Config, change: &Change) {
+pub(in crate::netdev) fn link_changed(config: &Config, change: &Change) {
     let interface = |index: &u32| config.link(*index).map(|link| &link.interface);
     // The keys are too few for an event to be refused.
     let _ = match change {
