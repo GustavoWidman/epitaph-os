@@ -151,7 +151,7 @@ impl Host {
         let key = (local, remote);
         if let Some(connection) = self.connections.get_mut(&key) {
             let syn_only = segment.has(Flags::SYN) && !segment.has(Flags::ACK);
-            if syn_only && connection.time_wait_accepts(&segment) {
+            if syn_only && connection.time_wait_accepts(now, &segment) {
                 self.connections.remove(&key);
             } else {
                 let events = connection.input(now, &segment, out);

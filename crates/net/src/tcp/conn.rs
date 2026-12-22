@@ -618,14 +618,14 @@ impl Connection {
 
     /// Whether a SYN for this connection's addresses may end its
     /// `TIME_WAIT` and start a new one, RFC 6191.
-    pub fn time_wait_accepts(&self, syn: &Segment) -> bool {
+    pub fn time_wait_accepts(&self, now: Instant, syn: &Segment) -> bool {
         if self.state != State::TimeWait {
             return false;
         }
-        match self.timestamp_of(syn) {
-            Some(value) => (value.wrapping_sub(self.peer_clock.recent()) as i32) > 0,
-            None => syn.seq() > self.rcv_nxt,
-        }
+        let age = self
+            .timestamp_of(syn)
+            .map_or(0, |value| self.peer_clock.age(value, now));
+        age < 0 || age == 0 && syn.seq() > self.rcv_nxt
     }
 
     /// Where a new connection's ISS may start after this one's
@@ -2127,5 +2127,30 @@ mod tests {
         rx.input(Instant(0), &old, &mut wire);
         assert!(wire.is_empty());
         assert_eq!(rx.objected_at, None);
+    }
+
+    #[test]
+    fn a_syn_of_the_same_tick_ends_time_wait() {
+        let (_, mut rx) = connected(Config::default());
+        rx.enter_time_wait(Instant(0));
+        let (local, remote) = (rx.remote(), rx.local());
+        let mut wire = Vec::new();
+        let config = Config::default();
+        let mut syn = |iss, stamp| {
+            let mut tx = Connection::connect(config, local, remote, iss, stamp, Instant(0));
+            tx.output(Instant(0), &mut wire);
+            segment(wire.pop().unwrap())
+        };
+        let (older, later) = (rx.rcv_nxt - 1, rx.rcv_nxt + 1);
+        rx.peer_clock.set(5, Instant(0));
+        for (iss, stamp, accepts) in [
+            (later, 5, true),
+            (older, 5, false),
+            (older, 6, true),
+            (later, 4, false),
+        ] {
+            let syn = syn(iss, stamp);
+            assert_eq!(rx.time_wait_accepts(Instant(0), &syn), accepts);
+        }
     }
 }
