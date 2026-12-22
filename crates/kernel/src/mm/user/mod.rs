@@ -339,10 +339,15 @@ impl AddressSpace {
                 return Err(Errno::EOVERFLOW);
             }
         }
+        // Nothing can fail any more once the old mappings are gone.
+        if self.vmas.len() > MAP_COUNT.load(Ordering::Relaxed) {
+            return Err(Errno::ENOMEM);
+        }
         let start = match placement {
             Placement::Fixed(addr) => {
                 let start = checked_range(addr, len)?;
                 self.check_unsealed(start, start + len)?;
+                self.check_cut(start, start + len)?;
                 self.remove_range(start, start + len);
                 start
             }
@@ -368,9 +373,6 @@ impl AddressSpace {
                 .or_else(|| self.find_low_gap(len))
                 .ok_or(Errno::ENOMEM)?,
         };
-        if self.vmas.len() > MAP_COUNT.load(Ordering::Relaxed) {
-            return Err(Errno::ENOMEM);
-        }
         let backing = match (sharing, backing) {
             (Sharing::Shared, Backing::Anonymous) => Backing::Object {
                 object: Arc::new(SharedAnonymous::new(len / PAGE_SIZE as u64)),
@@ -473,14 +475,20 @@ impl AddressSpace {
         }
         let start = checked_range(start, len).map_err(|_| Errno::EINVAL)?;
         self.check_unsealed(start, start + len)?;
-        let cuts_out = |vma: &Vma| vma.start.as_u64() < start && start + len < vma.end.as_u64();
-        if self.vmas.len() >= MAP_COUNT.load(Ordering::Relaxed)
-            && self.vma_at(VirtAddr::new(start)).is_some_and(cuts_out)
-        {
-            return Err(Errno::ENOMEM);
-        }
+        self.check_cut(start, start + len)?;
         self.remove_range(start, start + len);
         Ok(())
+    }
+
+    /// `ENOMEM` if to take `start..end` out of the middle of a mapping would
+    /// make one mapping too many.
+    fn check_cut(&self, start: u64, end: u64) -> Result<(), Errno> {
+        let cuts_out = |vma: &Vma| vma.start.as_u64() < start && end < vma.end.as_u64();
+        let is_full = self.vmas.len() >= MAP_COUNT.load(Ordering::Relaxed);
+        match is_full && self.vma_at(VirtAddr::new(start)).is_some_and(cuts_out) {
+            true => Err(Errno::ENOMEM),
+            false => Ok(()),
+        }
     }
 
     /// Changes the protection of `start..start + len`, which mappings must
