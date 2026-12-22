@@ -160,6 +160,7 @@ pub fn clone(frame: &mut TrapFrame, mut args: CloneArgs) -> Result<Pid, Errno> {
     let thread = current.thread();
     let parent = current.process();
     let event = trace::clone_event(args.flags, args.exit_signal);
+    let ends_with_tracer = trace::ends_with_tracer(thread);
     let sibling = args.has(CloneFlags::CLONE_THREAD);
     let making = match sibling {
         true => None,
@@ -395,7 +396,7 @@ pub fn clone(frame: &mut TrapFrame, mut args: CloneArgs) -> Result<Pid, Errno> {
     }
     drop(number);
     if event.is_some() || args.has(CloneFlags::CLONE_PTRACE) {
-        trace::inherit(thread, &task);
+        trace::inherit(thread, &task, ends_with_tracer);
     }
     if matches!(process.life(), Life::Exiting(_)) || process.membership().freezing() {
         task.user().expect("a user task").notify();
