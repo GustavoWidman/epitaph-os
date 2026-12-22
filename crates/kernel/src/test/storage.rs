@@ -212,12 +212,43 @@ fn virtqueue_round_trip() -> TestResult {
 /// A disk in memory, which records every request it serves.
 pub(super) struct RamDisk {
     bytes: IrqSpinLock<Vec<u8>>,
+    limits: spin::Once<Limits>,
     served: IrqSpinLock<Vec<(Op, u64, u64, usize)>>,
+}
+
+/// Panics if `request` is larger than a disk with `limits` takes, or its
+/// memory lies as the disk does not take it.
+pub(super) fn assert_within(request: &Request, limits: &Limits) {
+    let most = match request.op {
+        Op::Read | Op::Write => limits.max_sectors,
+        Op::Flush => 0,
+        Op::Discard => limits.max_discard_sectors,
+        Op::WriteZeroes => limits.max_write_zeroes_sectors,
+    };
+    let (op, sectors, segments) = (request.op, request.sectors, &request.segments);
+    assert!(sectors <= most, "{op:?} of {sectors} sectors, not {most}");
+    assert!(segments.len() <= limits.max_segments, "{op:?} {segments:?}");
+    let len: u64 = segments.iter().map(|segment| u64::from(segment.len)).sum();
+    if matches!(op, Op::Read | Op::Write) {
+        assert_eq!(len, sectors * SECTOR_SIZE, "{op:?} {segments:?}");
+    }
+    let fits = |segment: &Segment| segment.len <= limits.max_segment_bytes;
+    assert!(segments.iter().all(fits), "{op:?} {segments:?}");
+    let on_page = |at: u64| at.is_multiple_of(PAGE);
+    let meets =
+        |pair: &[Segment]| on_page(pair[0].phys + u64::from(pair[0].len)) && on_page(pair[1].phys);
+    assert!(
+        !limits.whole_pages || segments.windows(2).all(meets),
+        "{op:?} {segments:?}"
+    );
 }
 
 impl Driver for RamDisk {
     fn submit(&self, requests: Vec<Request>) {
         for request in requests {
+            if let Some(limits) = self.limits.get() {
+                assert_within(&request, limits);
+            }
             self.served.lock().push((
                 request.op,
                 request.sector,
@@ -267,6 +298,7 @@ pub(super) fn ram_device_with(
     let sectors = size / SECTOR_SIZE;
     let ram = Arc::new(RamDisk {
         bytes: IrqSpinLock::new(image),
+        limits: spin::Once::new(),
         served: IrqSpinLock::new(Vec::new()),
     });
     let mut disk = Disk {
@@ -299,6 +331,7 @@ pub(super) fn ram_device_with(
         namespace: None,
     };
     change(&mut disk);
+    ram.limits.call_once(|| disk.limits);
     let device = Arc::new(BlockDevice {
         disk: Arc::new(disk),
         name: String::from("ram"),
@@ -712,6 +745,7 @@ fn ext4_failing_disk() -> TestResult {
     let image = image();
     let ram = Arc::new(RamDisk {
         bytes: IrqSpinLock::new(image.clone()),
+        limits: spin::Once::new(),
         served: IrqSpinLock::new(Vec::new()),
     });
     let driver = Arc::new(Failing {
@@ -722,6 +756,7 @@ fn ext4_failing_disk() -> TestResult {
     let size = image.len() as u64;
     let (device, _) = ram_device_with(image, size, |disk| {
         disk.driver = crate::block::Backend::Hardware(driver.clone());
+        driver.ram.limits.call_once(|| disk.limits);
     });
     let fs = ext4fs::mount(device, String::from("ram"), true)
         .map_err(|_| "the crafted image did not mount")?;
