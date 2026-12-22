@@ -16,7 +16,7 @@ use std::time::{Duration, SystemTime};
 
 use unit::name::{normalize_path, Name};
 use unit::specifier::{Context, Host, User};
-use unit::tmpfiles::{self, device, path_matches, Item, Kind, Scope, DIRECTORIES};
+use unit::tmpfiles::{self, device, path_matches, Item, Kind, DIRECTORIES};
 use unit::words;
 
 use crate::held::{self, gather, Held, Visitor};
@@ -28,32 +28,45 @@ use crate::users;
 const MISTAKES: i32 = 65;
 const NOT_MADE: i32 = 73;
 
-#[derive(Default)]
-struct Request {
-    create: bool,
-    clean: bool,
-    remove: bool,
-    /// Forgive what the kernel does not let it do.
-    graceful: bool,
-    user: bool,
-    scope: Scope,
-    files: Vec<String>,
-}
+const HELP: &str = "systemd-tmpfiles [OPTIONS…] [CONFIGURATION FILE…]
+
+  --create                  Create and adjust files and directories
+  --clean                   Clean up files and directories
+  --remove                  Remove files and directories marked for removal
+  --cat-config              Print the configuration files
+  --user                    Execute user configuration
+  --boot                    Execute actions only safe at boot
+  --graceful                Quietly ignore unknown users or groups
+  --prefix=PATH             Only apply rules with the specified prefix
+  --exclude-prefix=PATH     Ignore rules with the specified prefix
+  -h --help                 Show this help
+  --version                 Show package version";
 
 pub fn run(name: &str, arguments: &[String]) -> i32 {
-    let request = match parse(arguments) {
+    let request = match tmpfiles::request(arguments) {
         Ok(request) => request,
         Err(problem) => {
             eprintln!("{name}: {problem}");
             return 1;
         }
     };
+    if request.help {
+        println!("{HELP}");
+        return 0;
+    }
+    if request.version {
+        println!("{}", super::VERSION);
+        return 0;
+    }
     let user = request.user.then(current_user);
     let directories = match &user {
         Some(user) => user_directories(user),
         None => DIRECTORIES.map(String::from).into(),
     };
     let files = read(&request.files, &directories);
+    if request.cat_config {
+        return cat(&files);
+    }
     let (items, problems) = tmpfiles::parse_as(&files, &host(), user.as_ref());
     let mut status = 0;
     for problem in &problems {
@@ -126,6 +139,25 @@ pub fn run(name: &str, arguments: &[String]) -> i32 {
         }
     }
     status
+}
+
+/// Prints the files of the configuration, each under its path.
+fn cat(files: &[(String, String)]) -> i32 {
+    let mut out = String::new();
+    for (path, text) in files {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        let end = if text.is_empty() || text.ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
+        out += &format!("# {path}\n{text}{end}");
+    }
+    // Who reads a part and closes the pipe has made no mistake.
+    let _ = io::stdout().write_all(out.as_bytes());
+    0
 }
 
 /// The manifest contains the same items as the command. Resolve names
@@ -213,33 +245,6 @@ fn boot_at(items: &mut Vec<Item>, host: &Host, root: &Path, problems: &mut Vec<S
                 }
             }
         }
-    }
-}
-
-fn parse(arguments: &[String]) -> Result<Request, String> {
-    let mut request = Request::default();
-    for argument in arguments {
-        match argument.split_once('=') {
-            Some(("--prefix", path)) => request.scope.prefixes.push(path.to_string()),
-            Some(("--exclude-prefix", path)) => request.scope.excluded.push(path.to_string()),
-            _ => match argument.as_str() {
-                "--create" => request.create = true,
-                "--clean" => request.clean = true,
-                "--remove" => request.remove = true,
-                "--user" => request.user = true,
-                "--boot" => request.scope.boot = true,
-                "--graceful" => request.graceful = true,
-                "--no-pager" => {}
-                option if option.starts_with('-') => {
-                    return Err(format!("unrecognized option '{option}'"));
-                }
-                file => request.files.push(file.to_string()),
-            },
-        }
-    }
-    match request.create || request.clean || request.remove {
-        true => Ok(request),
-        false => Err("give one of --create, --clean and --remove".to_string()),
     }
 }
 

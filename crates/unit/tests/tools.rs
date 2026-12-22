@@ -2058,3 +2058,36 @@ fn precise_outputs_have_the_microseconds() {
         assert_eq!(out, format!("{time} box prog[42]: hello\n"));
     }
 }
+
+#[test]
+fn tmpfiles_reads_its_command_line() {
+    let request = |line: &str| {
+        let arguments: Vec<String> = line.split_whitespace().map(str::to_string).collect();
+        tmpfiles::request(&arguments)
+    };
+    for line in [
+        "--create --prefix /run --exclude-prefix /run/x a.conf",
+        "--create --prefix=/run --exclude-prefix=/run/x -- a.conf",
+    ] {
+        let asked = request(line).expect(line);
+        assert_eq!(asked.scope.prefixes, ["/run"], "{line}");
+        assert_eq!(asked.scope.excluded, ["/run/x"], "{line}");
+        assert_eq!(asked.files, ["a.conf"], "{line}");
+        assert!(asked.create && !asked.remove, "{line}");
+    }
+    // Looking needs no command to carry out.
+    assert!(request("--cat-config").unwrap().cat_config);
+    assert!(request("--help").unwrap().help);
+    assert!(request("-h --create").unwrap().help);
+    assert!(request("--version").unwrap().version);
+    let refused = |line: &str| request(line).unwrap_err();
+    assert_eq!(refused("--create --prefix"), "--prefix needs a value");
+    assert_eq!(
+        refused("--create --root=/x"),
+        "unrecognized option '--root=/x'"
+    );
+    assert_eq!(
+        refused("a.conf"),
+        "give one of --create, --clean and --remove"
+    );
+}

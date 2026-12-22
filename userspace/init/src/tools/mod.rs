@@ -10,6 +10,9 @@ use unit::config::EmergencyAction;
 
 use crate::{sys, wire};
 
+/// What `--version` of each tool says.
+const VERSION: &str = "systemd 262 (262.2)\n+EPITAPH +SECCOMP default-hierarchy=unified";
+
 /// Runs a tool: its name and arguments in, its exit status out.
 pub type Tool = fn(&str, &[String]) -> i32;
 
@@ -28,7 +31,7 @@ fn ask(name: &str, arguments: &[String]) -> i32 {
     // Version probes work before the manager socket is available and
     // without permission to read the journal.
     if matches!(arguments, [flag] if flag == "--version") {
-        println!("systemd 262 (262.2)\n+EPITAPH +SECCOMP default-hierarchy=unified");
+        println!("{VERSION}");
         return 0;
     }
     if name == "journalctl" && matches!(arguments, [arg] if arg == "--smart-relinquish-var") {
