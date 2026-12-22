@@ -74,8 +74,12 @@ impl Hid {
             serial,
             id: [3, id.vendor, id.product, id.revision],
         };
-        let report = dev.interrupt(*endpoint).ok()?;
         let input = capabilities.register(Some(on), identity, super::changed)?;
+        // Last, as the device writes to its memory from here on.
+        let Ok(report) = dev.interrupt(*endpoint) else {
+            input.unregister();
+            return None;
+        };
         Some(Self {
             input,
             report: Some(report),
