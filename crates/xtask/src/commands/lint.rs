@@ -3,9 +3,10 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::sync::Mutex;
 
 use crate::platform::Target;
-use crate::utils::{run_command, workspace_root};
+use crate::utils::{run_command, side_by_side, workspace_root};
 
 /// The feature sets the kernel is built with.
 const KERNELS: [&str; 6] = [
@@ -27,13 +28,14 @@ const SCRIPTS: [&str; 4] = [
 ];
 
 /// Makes every check, and fails with the names of those that found
-/// something.
+/// something. Cargo lets one command at a time into a target directory, so
+/// each lane has its own.
 pub(crate) fn lint() -> Result<(), String> {
     let root = workspace_root();
     let userspace = root.join("userspace");
     let (tests, init) = (userspace.join("tests"), userspace.join("init"));
     let translator = userspace.join("translator");
-    let mut lints = Lints::default();
+    let lints = Lints::default();
 
     for (what, dir) in [
         ("the workspace", &root),
@@ -49,19 +51,66 @@ pub(crate) fn lint() -> Result<(), String> {
             &["fmt", "--all", "--check"],
         );
     }
-    lints.clippy(
-        "the host crates",
-        &root,
-        &[
-            "--workspace",
-            "--exclude=kernel",
-            "--exclude=loader",
-            "--all-targets",
-            "--locked",
-        ],
-    );
-    for target in [Target::X86_64, Target::Aarch64] {
+    lints.run("the workflows".to_string(), &root, "actionlint", &[]);
+    lints.run("the scripts".to_string(), &root, "shellcheck", &SCRIPTS);
+    let targets = [Target::X86_64, Target::Aarch64];
+    side_by_side(vec![
+        Box::new(|| {
+            lints.clippy(
+                "the host crates",
+                &root,
+                &[
+                    "--workspace",
+                    "--exclude=kernel",
+                    "--exclude=loader",
+                    "--all-targets",
+                    "--locked",
+                ],
+            );
+            lints.kernels(Target::X86_64, "target");
+            Ok(())
+        }),
+        Box::new(|| {
+            lints.kernels(Target::Aarch64, "target/lint");
+            Ok(())
+        }),
+        Box::new(|| {
+            for target in targets {
+                let linux = format!("--target={}", target.linux_target());
+                lints.clippy(
+                    &format!("the {} translator", target.as_str()),
+                    &translator,
+                    &["--release", "--bins", "--examples", &linux, "--locked"],
+                );
+                lints.clippy(
+                    &format!("the {} userspace tests", target.as_str()),
+                    &tests,
+                    &["--workspace", "--release", &linux, "--locked"],
+                );
+                lints.clippy(
+                    &format!("the {} service manager", target.as_str()),
+                    &init,
+                    &["--release", &linux],
+                );
+            }
+            Ok(())
+        }),
+    ])?;
+    lints.finish()
+}
+
+#[derive(Default)]
+struct Lints {
+    failed: Mutex<Vec<String>>,
+}
+
+impl Lints {
+    /// Checks the kernel and the loader for `target`, with what cargo makes
+    /// in the directory `built` of the workspace.
+    fn kernels(&self, target: Target, built: &str) {
+        let root = workspace_root();
         let arch = target.as_str();
+        let built = format!("--target-dir={built}");
         for features in KERNELS {
             let name = match features {
                 "" => format!("the {arch} kernel"),
@@ -69,58 +118,33 @@ pub(crate) fn lint() -> Result<(), String> {
             };
             let target = format!("--target={}", target.kernel_target());
             let features = format!("--features={features}");
-            lints.clippy(&name, &root, &["-p=kernel", &target, &features, "--locked"]);
+            let options = ["-p=kernel", &target, &features, &built, "--locked"];
+            self.clippy(&name, &root, &options);
         }
         let loader = format!("--target={}", target.loader_target());
-        lints.clippy(
+        self.clippy(
             &format!("the {arch} loader"),
             &root,
-            &["-p=loader", &loader, "--locked"],
-        );
-        let linux = format!("--target={}", target.linux_target());
-        lints.clippy(
-            &format!("the {arch} translator"),
-            &translator,
-            &["--release", "--bins", "--examples", &linux, "--locked"],
-        );
-        lints.clippy(
-            &format!("the {arch} userspace tests"),
-            &tests,
-            &["--workspace", "--release", &linux, "--locked"],
-        );
-        lints.clippy(
-            &format!("the {arch} service manager"),
-            &init,
-            &["--release", &linux],
+            &["-p=loader", &loader, &built, "--locked"],
         );
     }
-    lints.run("the workflows".to_string(), &root, "actionlint", &[]);
-    lints.run("the scripts".to_string(), &root, "shellcheck", &SCRIPTS);
-    lints.finish()
-}
 
-#[derive(Default)]
-struct Lints {
-    failed: Vec<String>,
-}
-
-impl Lints {
-    fn clippy(&mut self, what: &str, dir: &Path, options: &[&str]) {
+    fn clippy(&self, what: &str, dir: &Path, options: &[&str]) {
         let args = [&["clippy", "--quiet"], options, &["--", "-Dwarnings"]].concat();
         self.run(what.to_string(), dir, "cargo", &args);
     }
 
-    fn run(&mut self, name: String, dir: &Path, program: &str, args: &[&str]) {
-        println!("checking {name}");
+    fn run(&self, name: String, dir: &Path, program: &str, args: &[&str]) {
         let mut command = Command::new(program);
-        if let Err(err) = run_command(command.current_dir(dir).args(args), &name) {
+        let action = format!("check {name}");
+        if let Err(err) = run_command(command.current_dir(dir).args(args), &action) {
             println!("{err}");
-            self.failed.push(name);
+            self.failed.lock().unwrap().push(name);
         }
     }
 
     fn finish(self) -> Result<(), String> {
-        match self.failed.as_slice() {
+        match self.failed.into_inner().unwrap().as_slice() {
             [] => Ok(()),
             failed => Err(format!("{} found something", failed.join(", "))),
         }
