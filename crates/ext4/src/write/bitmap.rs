@@ -651,6 +651,7 @@ impl<S: BlockSource> Filesystem<S> {
     /// Frees inode `ino`, a directory if `dir`.
     pub(crate) fn free_inode(&mut self, ino: u32, dir: bool) -> Result<(), Error> {
         let (group, index, g) = self.ready_to_free_inode(ino, dir)?;
+        self.state()?.above.forget(ino);
         set_bit(self.block_mut(g.inode_bitmap)?, index, false);
         self.put_group(group, &g)?;
         self.free_inodes += 1;

@@ -1070,7 +1070,10 @@ pub trait Inode: Any + Send + Sync {
     }
 
     /// Moves entry `old_name` of this directory to `new_name` in `new_dir`.
-    /// The VFS has ruled out moving a directory into its own subtree.
+    /// `EINVAL` for a directory that would come to lie below itself. The VFS
+    /// rules that out by the names it knows, which are not all if the
+    /// filesystem is mounted twice, or is a layer of an overlay too: the
+    /// filesystem looks at what it has itself.
     fn rename(
         &self,
         _old_name: &[u8],

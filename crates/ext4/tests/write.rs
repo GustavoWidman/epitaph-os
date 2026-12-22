@@ -4,9 +4,9 @@
 
 mod rw;
 
-use ext4::{Error, NewNode, NodeKind, Rename, Xattr, XattrSet, CHANGEABLE_FLAGS};
-use rw::churn::churn;
-use rw::{ext4_image, Rig};
+use ext4::{Error, Filesystem, NewNode, NodeKind, Rename, Xattr, XattrSet, CHANGEABLE_FLAGS};
+use rw::churn::{churn, churn_dirs};
+use rw::{ext4_image, Mem, Rig};
 
 const ROOT: u32 = 2;
 const MIB: u64 = 1 << 20;
@@ -91,6 +91,88 @@ fn a_rename_leaves_a_whiteout() {
     }
     rig.check_live();
     rig.finish();
+}
+
+#[test]
+fn a_directory_does_not_move_below_itself() {
+    let mut rig = Rig::mount(ext4_image(32 * MIB, &[]));
+    let top = rig.create(ROOT, b"top", NodeKind::Directory).unwrap();
+    let mid = rig.create(top, b"mid", NodeKind::Directory).unwrap();
+    let low = rig.create(mid, b"low", NodeKind::Directory).unwrap();
+    rig.create(low, b"file", NodeKind::Regular).unwrap();
+    for (from, to) in [
+        ((ROOT, &b"top"[..]), (low, &b"new"[..])),
+        ((top, b"mid"), (low, b"new")),
+        ((mid, b"low"), (low, b"new")),
+    ] {
+        for mode in [Rename::Replace, Rename::NoReplace] {
+            let moved = rig.rename(from.0, from.1, to.0, to.1, mode);
+            assert!(matches!(moved, Err(Error::Invalid)), "{moved:?}");
+        }
+        for (from, to) in [(from, (low, &b"file"[..])), ((low, b"file"), from)] {
+            let moved = rig.rename(from.0, from.1, to.0, to.1, Rename::Exchange);
+            assert!(matches!(moved, Err(Error::Invalid)), "{moved:?}");
+        }
+    }
+    rig.rename(mid, b"low", top, b"low", Rename::Replace)
+        .unwrap();
+    rig.rename(top, b"mid", low, b"mid", Rename::Replace)
+        .unwrap();
+    let moved = rig.rename(top, b"low", mid, b"new", Rename::Replace);
+    assert!(matches!(moved, Err(Error::Invalid)), "{moved:?}");
+    rig.check_live();
+    rig.finish();
+}
+
+/// The `..` of the directory at the top of a damaged tree leads to each of
+/// those below it in turn, and a walk up goes round for ever.
+#[test]
+fn a_directory_does_not_move_into_a_tree_that_goes_round() {
+    let mut rig = Rig::mount(ext4_image(
+        32 * MIB,
+        &["-O", "^metadata_csum,^metadata_csum_seed"],
+    ));
+    rig.create(ROOT, b"moved", NodeKind::Directory).unwrap();
+    let mut dirs = vec![ROOT];
+    for _ in 0..9 {
+        let above = *dirs.last().unwrap();
+        dirs.push(rig.create(above, b"dir", NodeKind::Directory).unwrap());
+    }
+    let image = rig.finish();
+    // The directory's own block starts with `.` and `..`, and a copy of it in
+    // the journal does too.
+    let dot = [&dirs[1].to_le_bytes()[..], &[12, 0, 1, 2, b'.', 0, 0, 0]].concat();
+    let dots = [&dot[..], &ROOT.to_le_bytes()].concat();
+    let blocks = image.chunks(4096).enumerate();
+    let blocks: Vec<_> = blocks
+        .filter(|(_, block)| block.starts_with(&dots))
+        .map(|(number, _)| number * 4096 + dot.len())
+        .collect();
+    assert!(!blocks.is_empty());
+    for to in &dirs[1..] {
+        let mut image = image.clone();
+        for &above in &blocks {
+            image[above..above + 4].copy_from_slice(&to.to_le_bytes());
+        }
+        let mut fs = Filesystem::mount(Mem::new(image), rw::at(1_700_000_100)).unwrap();
+        let now = rw::at(1_700_000_200);
+        let moved = fs.rename(ROOT, b"moved", dirs[9], b"moved", Rename::Replace, now);
+        assert!(matches!(moved, Err(Error::Corrupt(_))), "{moved:?}");
+    }
+}
+
+/// Directories that move, trade places, go and come again with the inode of
+/// another: each is known to be where it is, so none moves below itself and
+/// any other move works.
+#[test]
+fn directories_move_anywhere_but_below_themselves() {
+    for seed in 1..=8 {
+        let mut rig = Rig::mount(ext4_image(32 * MIB, &[]));
+        let refused = churn_dirs(&mut rig, seed, 1500);
+        assert!(refused > 100, "{refused}");
+        rig.check_live();
+        rig.finish();
+    }
 }
 
 fn churn_image(image: Vec<u8>, seeds: std::ops::RangeInclusive<u64>, steps: usize, max_write: u64) {
