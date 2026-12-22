@@ -91,6 +91,17 @@ pub struct Throttling {
     pub throttled_time: u64,
 }
 
+impl Drop for Group {
+    /// The groups above go one after the other, not one within the other:
+    /// they have no greatest depth.
+    fn drop(&mut self) {
+        let mut next = self.above.take();
+        while let Some(above) = next {
+            next = Arc::into_inner(above).and_then(|mut above| above.above.take());
+        }
+    }
+}
+
 impl Group {
     pub fn new(id: Id, above: Option<Arc<Group>>) -> Arc<Group> {
         let cpus = percpu::all().count();

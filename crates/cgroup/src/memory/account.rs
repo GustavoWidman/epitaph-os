@@ -93,6 +93,17 @@ pub enum SwapEvent {
     Fail,
 }
 
+impl<T> Drop for Account<T> {
+    /// The accounts above go one after the other, not one within the other:
+    /// groups have no greatest depth.
+    fn drop(&mut self) {
+        let mut next = self.parent.take();
+        while let Some(above) = next {
+            next = Arc::into_inner(above).and_then(|mut above| above.parent.take());
+        }
+    }
+}
+
 impl<T> Account<T> {
     /// An account below `parent`, for a machine with `cpus` CPUs.
     pub fn new(owner: T, parent: Option<Arc<Account<T>>>, cpus: usize) -> Arc<Account<T>> {

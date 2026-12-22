@@ -14,6 +14,7 @@
 use alloc::{
     collections::{BTreeMap, VecDeque},
     sync::Arc,
+    vec,
     vec::Vec,
 };
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -189,6 +190,8 @@ static NEXT_TIMELINE: AtomicU64 = AtomicU64::new(1 << 32);
 pub struct RunQueue<G, T> {
     top: Node<G, T>,
     groups: Vec<Option<Node<G, T>>>,
+    /// Which of those are nobody's.
+    free: Vec<usize>,
     places: BTreeMap<Id, usize>,
     /// The groups with busy tasks, in no order.
     busy: Vec<usize>,
@@ -204,6 +207,7 @@ impl<G: Group, T: Task> RunQueue<G, T> {
         RunQueue {
             top: Node::new(None, None, 0, number as u64),
             groups: Vec::new(),
+            free: Vec::new(),
             places: BTreeMap::new(),
             busy: Vec::new(),
             counted: 0,
@@ -242,21 +246,44 @@ impl<G: Group, T: Task> RunQueue<G, T> {
     }
 
     fn place_of(&mut self, group: &Arc<G>) -> At {
-        if let Some(&at) = self.places.get(&group.id()) {
-            return Some(at);
+        match self.places.get(&group.id()) {
+            Some(&at) => Some(at),
+            None => self.make_places(group),
         }
-        let above = self.place(group.above());
+    }
+
+    /// Makes a place for `group` and for the groups above that have none
+    /// here, the highest first. There is no greatest depth, so this does not
+    /// call itself for them.
+    #[cold]
+    fn make_places(&mut self, group: &Arc<G>) -> At {
+        let mut new = vec![group];
+        let mut at = None;
+        while let Some(above) = new[new.len() - 1].above() {
+            if let Some(&known) = self.places.get(&above.id()) {
+                at = Some(known);
+                break;
+            }
+            new.push(above);
+        }
+        for group in new.into_iter().rev() {
+            at = Some(self.make_place(group, at));
+        }
+        at
+    }
+
+    /// Puts `group` below the one at `above`.
+    fn make_place(&mut self, group: &Arc<G>, above: At) -> usize {
         let depth = self.node(above).depth + 1;
         let timeline = NEXT_TIMELINE.fetch_add(1, Ordering::Relaxed);
         let node = Node::new(Some(group.clone()), above, depth, timeline);
-        let at = self.groups.iter().position(Option::is_none);
-        let at = at.unwrap_or_else(|| {
+        let at = self.free.pop().unwrap_or_else(|| {
             self.groups.push(None);
             self.groups.len() - 1
         });
         self.groups[at] = Some(node);
         self.places.insert(group.id(), at);
-        Some(at)
+        at
     }
 
     /// `task` of `group` comes to this CPU to run.
@@ -571,18 +598,24 @@ impl<G: Group, T: Task> RunQueue<G, T> {
 
     /// A waiting task that `is`, which stays in the queue.
     pub fn find(&self, is: impl Fn(&T) -> bool) -> Option<&T> {
-        self.find_from(None, &is)
-    }
-
-    /// A task that `is` of those that wait at `at` and below it.
-    fn find_from(&self, at: At, is: &impl Fn(&T) -> bool) -> Option<&T> {
-        let node = self.node(at);
-        let own = node.tasks.iter().map(|(_, task)| task);
-        let idlers = node.idlers.iter().map(|task| &**task);
-        own.chain(idlers).find(|task| is(task)).or_else(|| {
-            let mut below = node.below.iter();
-            below.find_map(|&below| self.find_from(Some(below), is))
-        })
+        let mut left = Vec::new();
+        let mut node = &self.top;
+        loop {
+            let own = node.tasks.iter().map(|(_, task)| task);
+            let idlers = node.idlers.iter().map(|task| &**task);
+            if let Some(found) = own.chain(idlers).find(|task| is(task)) {
+                return Some(found);
+            }
+            // A line of groups with one below each takes no memory.
+            let next = match node.below.split_first() {
+                Some((&first, others)) => {
+                    left.extend_from_slice(others);
+                    first
+                }
+                None => left.pop()?,
+            };
+            node = self.node(Some(next));
+        }
     }
 
     /// Takes the waiting task of `group` that `is` the one meant. It leaves
@@ -674,6 +707,7 @@ impl<G: Group, T: Task> RunQueue<G, T> {
     pub fn forget(&mut self, id: Id) {
         if let Some(at) = self.places.remove(&id) {
             self.groups[at] = None;
+            self.free.push(at);
         }
     }
 }

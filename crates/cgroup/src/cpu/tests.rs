@@ -616,6 +616,24 @@ fn a_task_is_found_in_any_group_without_leaving() {
     assert_eq!(queue.len(), 3);
 }
 
+#[test]
+fn a_group_can_be_deeper_than_a_stack_would_hold() {
+    let mut groups: Vec<G> = Vec::new();
+    for id in 2..100_002 {
+        let deeper = group(id, groups.last(), 100);
+        groups.push(deeper);
+    }
+    let mut queue = Queue::new(0);
+    add(&mut queue, Arc::new(busy(groups.last(), 7)));
+    let found = queue.find(|task| task.number == 7);
+    assert_eq!(found.map(|task| task.number), Some(7));
+    let task = queue.remove(groups.last(), |task| task.number == 7);
+    assert_eq!(task.map(|task| task.number), Some(7));
+    // The deepest first, as the groups of this test hold those above them.
+    drop(queue);
+    while groups.pop().is_some() {}
+}
+
 struct Random(u64);
 
 impl Random {
