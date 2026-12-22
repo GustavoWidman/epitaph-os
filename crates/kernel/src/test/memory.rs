@@ -15,6 +15,8 @@ use crate::{
     sched::report::kernel_threads,
 };
 
+const SLABS: &str = "slabs";
+
 /// What each use of memory has, in pages.
 type Uses = [(&'static str, u64); 7];
 
@@ -23,7 +25,7 @@ type Uses = [(&'static str, u64); 7];
 pub(super) struct Memory {
     free: u64,
     uses: Uses,
-    slabs: mm::Slabs,
+    slabs: [mm::Slabs; mm::SLAB_SIZES],
     threads: usize,
 }
 
@@ -35,7 +37,7 @@ impl Memory {
             uses: [
                 ("page tables", pages(Use::Tables)),
                 ("kernel stacks", pages(Use::Stacks)),
-                ("slabs", pages(Use::Slabs)),
+                (SLABS, pages(Use::Slabs)),
                 ("large buffers", pages(Use::Buffers)),
                 ("private pages", in_use(Kind::Private)),
                 ("shared pages", in_use(Kind::Shared)),
@@ -46,16 +48,41 @@ impl Memory {
         }
     }
 
-    /// Fails unless as much memory is free as when this was taken, with the
-    /// uses that have more or fewer pages. What none of them has belongs to
-    /// one that nobody counts.
+    /// Fails unless as much memory is free as when this was taken, but for
+    /// pages of slabs that no more objects are in, with the uses that have more
+    /// or fewer pages. What none of them has belongs to one that nobody counts.
     pub(super) fn is_back(&self) -> TestResult {
-        let now = Memory::now();
-        if now.free == self.free {
-            return Ok(());
+        match self.missing() {
+            None => Ok(()),
+            // The text stays for good, as the reasons of all tests do.
+            Some(text) => Err(String::leak(text)),
         }
-        // The text stays for good, as the reasons of all tests do.
-        Err(String::leak(self.changes(&now)))
+    }
+
+    /// Why [`Memory::is_back`] would fail.
+    pub(super) fn missing(&self) -> Option<String> {
+        let now = Memory::now();
+        let is_back = now.free == self.free || self.is_only_spread(&now);
+        (!is_back).then(|| self.changes(&now))
+    }
+
+    /// Whether the difference is only in how many pages the slabs have for the
+    /// same objects. A slab keeps its page while one object is left in it, which
+    /// may be another thread's. A leak has an object more.
+    fn is_only_spread(&self, now: &Memory) -> bool {
+        let mut slab_pages = 0;
+        for (before, now) in self.slabs.iter().zip(&now.slabs) {
+            if now.objects > before.objects {
+                return false;
+            }
+            slab_pages += now.pages - before.pages;
+        }
+        self.free as i64 - now.free as i64 == slab_pages
+            && self
+                .uses
+                .iter()
+                .zip(&now.uses)
+                .all(|(before, now)| before == now || now.0 == SLABS)
     }
 
     fn changes(&self, now: &Memory) -> String {
@@ -73,10 +100,16 @@ impl Memory {
             unnamed -= change;
             add(name, change);
         }
-        for ((size, before), (_, now)) in self.slabs.iter().zip(now.slabs) {
-            add(&format!("slabs of {size} bytes"), more(now, *before));
-        }
         add("others", unnamed);
+        for (before, now) in self.slabs.iter().zip(now.slabs) {
+            let (pages, objects) = (now.pages - before.pages, now.objects - before.objects);
+            if (pages, objects) != (0, 0) {
+                let size = now.size;
+                parts.push(format!(
+                    "slabs of {size} bytes {pages:+} with {objects:+} objects"
+                ));
+            }
+        }
         format!(
             "{missing} pages did not come back: {}; {} kernel threads before, {} after",
             parts.join(", "),

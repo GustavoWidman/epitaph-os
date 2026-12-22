@@ -5,7 +5,7 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use core::alloc::Layout;
+use core::{alloc::Layout, hint::black_box};
 
 use vfs::Page;
 
@@ -29,6 +29,7 @@ pub(super) const TESTS: &[Test] = &[
     ("map_round_trip", map_round_trip),
     ("returns_memory", returns_memory),
     ("spared_stacks", spared_stacks),
+    ("one_object_left", one_object_left),
 ];
 
 /// `memcpy`, `memmove`, `memset` and `memcmp` of every length that takes a
@@ -106,6 +107,24 @@ fn returns_memory() -> TestResult {
     map_round_trip()?;
 
     before.is_back()
+}
+
+/// One object that a test leaves in a slab of its own is a leak. The page of
+/// that slab is none if as many objects are there as before.
+fn one_object_left() -> TestResult {
+    let new = || black_box(Box::new([0u64; 40]));
+    let old = new();
+    let before = Memory::now();
+    // The first ones go to slabs that have room, and the last to a new one.
+    let mut taken: Vec<_> = (0..1000).map(|_| new()).collect();
+    let last = taken.pop();
+    drop(taken);
+    let is_seen = before.missing().is_some();
+    drop(old);
+    let with_as_many = before.is_back();
+    drop(last);
+    check(is_seen, "an object left behind was not seen")?;
+    with_as_many
 }
 
 fn heap_churn() -> TestResult {
