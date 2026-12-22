@@ -142,6 +142,8 @@ static MOUNTING: Mutex<()> = Mutex::new(());
 /// The filesystem's bytes, from the device's page cache.
 pub struct Source {
     device: Arc<BlockDevice>,
+    /// Whether a commit tells the disk which blocks it freed.
+    discards: bool,
 }
 
 /// Bytes of a cached device page.
@@ -193,7 +195,7 @@ impl ext4::BlockDevice for Source {
     }
 
     fn discard(&self, runs: &[(u64, u64)]) {
-        if self.device.disk.features.discard {
+        if self.discards {
             let runs = runs
                 .iter()
                 .map(|&(start, len)| (start / SECTOR_SIZE, len / SECTOR_SIZE));
@@ -452,6 +454,8 @@ struct Shared {
     changes: RwLock<()>,
     /// One commit or checkpoint on its way to the disk at a time.
     committing: Mutex<()>,
+    /// `discard`: commits tell the disk which blocks they freed.
+    discard: AtomicBool,
     /// The files with dirty pages, writeback in flight, or times not yet
     /// in the transaction.
     dirty: SpinLock<BTreeMap<u32, Arc<Node>>>,
@@ -490,6 +494,9 @@ impl Shared {
     fn configure(&self, options: &MountOptions) {
         if let Some(grpid) = options.grpid {
             self.grpid.store(grpid, Ordering::Relaxed);
+        }
+        if let Some(discard) = options.discard {
+            self.discard.store(discard, Ordering::Relaxed);
         }
         if let Some(uid) = options.resuid {
             self.resuid.store(uid, Ordering::Relaxed);
@@ -543,6 +550,7 @@ impl Shared {
     fn source(&self) -> Source {
         Source {
             device: self.device.clone(),
+            discards: self.discard.load(Ordering::Relaxed) && self.device.disk.discards(),
         }
     }
 
@@ -1244,6 +1252,7 @@ fn open(
 ) -> Result<Filesystem<Source>, Errno> {
     let source_of = || Source {
         device: device.clone(),
+        discards: false,
     };
     let opened = Filesystem::open(source_of(), Options { read_only: true }).map_err(report)?;
     let stats = opened.stats();
@@ -1304,6 +1313,7 @@ fn open(
 fn mount_to_write(device: &Arc<BlockDevice>) -> Result<Filesystem<Source>, Errno> {
     let source_of = || Source {
         device: device.clone(),
+        discards: false,
     };
     Filesystem::mount(source_of(), now()).map_err(|err| {
         let damaged = matches!(err, Error::Checksum(_))
@@ -1343,6 +1353,7 @@ fn start(
         read_only: AtomicBool::new(read_only),
         changes: RwLock::new(()),
         committing: Mutex::new(()),
+        discard: AtomicBool::new(false),
         dirty: SpinLock::new(BTreeMap::new()),
         data_writes: AtomicU64::new(0),
         flushed_writes: AtomicU64::new(0),
@@ -1393,6 +1404,8 @@ pub struct MountOptions {
     noload: bool,
     /// `grpid`: a new file gets the group of its directory.
     grpid: Option<bool>,
+    /// `discard`: commits tell the disk which blocks they freed.
+    discard: Option<bool>,
     /// The user and the group that may take the blocks reserved for root.
     resuid: Option<u32>,
     resgid: Option<u32>,
@@ -1420,6 +1433,8 @@ impl MountOptions {
                 "noload" | "norecovery" => self.noload = true,
                 "grpid" | "bsdgroups" => self.grpid = Some(true),
                 "nogrpid" | "sysvgroups" => self.grpid = Some(false),
+                "discard" => self.discard = Some(true),
+                "nodiscard" => self.discard = Some(false),
                 _ => return Ok(is_flag(option)),
             }
             return Ok(true);
@@ -1494,8 +1509,6 @@ fn is_flag(option: &str) -> bool {
             | "nobarrier"
             | "delalloc"
             | "nodelalloc"
-            | "discard"
-            | "nodiscard"
             | "dioread_lock"
             | "dioread_nolock"
             | "nodioread_nolock"
@@ -1623,6 +1636,11 @@ impl FileSystem for Ext4Fs {
 
     fn sync(&self) -> vfs::Result<()> {
         self.shared.sync()
+    }
+
+    fn options(&self) -> String {
+        let discard = self.shared.discard.load(Ordering::Relaxed);
+        String::from(if discard { ",discard" } else { "" })
     }
 
     fn remount(&self, read_only: bool) -> vfs::Result<()> {
