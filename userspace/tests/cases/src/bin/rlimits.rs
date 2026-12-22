@@ -6,7 +6,8 @@ use std::ffi::c_int;
 use std::fs;
 
 use cases::identity::*;
-use cases::raw::{at, call, text, Sys, CWD, EAGAIN, EINVAL, EMFILE, EPERM, ESRCH};
+use cases::namespaces::{map_to_root, CLONE_NEWUSER};
+use cases::raw::{at, call, text, Sys, CWD, EACCES, EAGAIN, EINVAL, EMFILE, EPERM, ESRCH};
 use cases::{fail, sys};
 
 const CPU: u64 = 0;
@@ -20,6 +21,7 @@ const EFBIG: i32 = 27;
 const SIGABRT: i32 = 6;
 const SIGXFSZ: i32 = 25;
 const SIGCHLD: u64 = 17;
+const PR_SET_DUMPABLE: u64 = 4;
 
 fn set(pid: i32, resource: u64, soft: u64, hard: u64) -> Result<u64, i32> {
     let limit = [soft, hard];
@@ -259,13 +261,24 @@ fn descriptor_ceiling() {
     must(fs::write(path, old), "restore nr_open");
 }
 
-/// How many threads there may be in all holds root back, too.
+/// How many threads there may be in all holds root back, too. Only the
+/// machine's own root sets it, not that of another user namespace.
 fn threads_of_everyone() {
     const MOST: &str = "/proc/sys/kernel/threads-max";
     let set = |most: &str| fs::write(MOST, most).map_err(|err| err.raw_os_error().unwrap_or(0));
     let before = must(fs::read_to_string(MOST), "reading threads-max");
     expect(set("0"), Err(EINVAL), "no threads");
     expect(set("1073741824"), Err(EINVAL), "more threads than numbers");
+    let refused = sys::spawn(|| {
+        become_user(USER, GROUP, &[]);
+        expect(set(&before), Err(EACCES), "threads-max as a user");
+        must(call(Sys::prctl, [PR_SET_DUMPABLE, 1, 0, 0, 0]), "dumpable");
+        must(call(Sys::unshare, [CLONE_NEWUSER]), "unshare");
+        map_to_root(USER, GROUP);
+        expect(set(&before), Err(EACCES), "threads-max as its root");
+        0
+    });
+    expect(sys::wait(refused), 0, "a user");
     must(set("1"), "setting threads-max");
     let made = call(Sys::clone, [SIGCHLD, 0, 0, 0, 0]);
     if made == Ok(0) {
