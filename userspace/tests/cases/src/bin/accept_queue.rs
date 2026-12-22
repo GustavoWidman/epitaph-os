@@ -269,11 +269,13 @@ fn defers(port: u16) {
             }
         }
     }
-    expect(
-        scene.accepted().len(),
-        BACKLOG + 1,
-        "the length of a full queue",
-    );
+    let accepted = scene.accepted().len();
+    // The waits of all end at once. Two that end on two CPUs may both see the
+    // last place, as two handshakes may on Linux.
+    let more = usize::from(must(thread::available_parallelism(), "CPUs").get() > 1);
+    if !(BACKLOG + 1..=BACKLOG + 1 + more).contains(&accepted) {
+        fail(format!("{accepted} connections in a full queue"));
+    }
 }
 
 fn resets(port: u16) {
