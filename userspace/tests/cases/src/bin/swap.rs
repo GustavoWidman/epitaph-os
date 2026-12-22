@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use cases::bench::report;
 use cases::corefile::{self, CoreFile};
+use cases::failing::Countdown;
 use cases::groups::{self, spawn_in, Group};
 use cases::kernel_log::KernelLog;
 use cases::memory::{
@@ -133,6 +134,7 @@ fn run(case: &str, disk: &str, seed: u64, steps: Option<usize>) {
         "full" => full(disk),
         "on_loop" => on_loop(disk),
         "failing" => failing(disk),
+        "no_memory" => no_memory(disk),
         "claim" => claim(disk),
         "racing_off" => racing_off(disk),
         "stress" => stress(disk, seed, steps.unwrap_or(STRESS_STEPS)),
@@ -3184,6 +3186,59 @@ fn on_loop(_disk: &str) {
     let wanted = if is_epitaph() { Err(EINVAL) } else { Ok(()) };
     check("swapon of a file on a loop device", result, wanted);
     shell(&format!("umount {MOUNT} && rm -f {IMAGE} && rmdir {MOUNT}"));
+}
+
+/// `swapon`, `swapoff` and the way of pages out and back, each with one
+/// request for memory of its own that fails: the first, the second and so on.
+fn no_memory(disk: &str) {
+    let countdown = Countdown::open();
+    let names = || swaps().into_iter().map(|area| area.name);
+    mkswap(disk, pages_in(disk), &[5, 9]);
+    let failed = countdown.each(
+        || swapon(disk, 0),
+        |on| match on {
+            Ok(()) => swapoff(disk).unwrap_or_else(|errno| fail(format!("swapoff: {errno}"))),
+            Err(errno) => {
+                check("swapon without memory", errno, ENOMEM);
+                check("the areas after it", names().count(), 0);
+            }
+        },
+    );
+    println!("swapon: {failed} requests");
+    check("requests of swapon", failed > 0, true);
+
+    let area = Area::on(disk, 0);
+    let pages = 64;
+    let region = private(pages);
+    fill(&region, 0..pages, 103);
+    let failed = countdown.each(
+        || {
+            let out = region.advise(0..pages, MADV_PAGEOUT);
+            (out, wrong_at(region.at, 0..pages, Some(103)))
+        },
+        |seen| check("pages that went out and came back", seen, (Ok(()), None)),
+    );
+    println!("out and back: {failed} requests");
+    check("requests of a page's way", failed > 0, true);
+
+    countdown.each(
+        || {
+            let _ = region.advise(0..pages, MADV_PAGEOUT);
+            swapoff(disk)
+        },
+        |off| match off {
+            Ok(()) => {
+                let on = swapon(disk, 0);
+                on.unwrap_or_else(|errno| fail(format!("swapon: {errno}")));
+            }
+            Err(errno) => {
+                check("swapoff without memory", errno, ENOMEM);
+                check("the areas after it", names().count(), 1);
+            }
+        },
+    );
+    expect(&region, 0..pages, Some(103), "pages of failed swapoffs");
+    area.off();
 }
 
 /// The slots on swap of `pages` of `region` in process `pid`, as its
