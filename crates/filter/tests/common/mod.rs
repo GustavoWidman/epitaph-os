@@ -10,7 +10,7 @@ use std::{
 use abi::Errno;
 use filter::{
     conntrack::Space,
-    context::{Context, Device, Hook, Host, Meta, Query, Route, Socket},
+    context::{Context, Device, Hook, Host, Meta, Origin, Query, Route, Socket},
     hooks::Outcome,
     ruleset::{self, Ack, Limits, Ruleset},
     wire::{Answer, Asker, Generic, Put},
@@ -206,6 +206,8 @@ pub struct World {
     /// The user, group and supplementary groups of the socket that packets
     /// come from.
     pub owner: Option<(u32, u32, Vec<u32>)>,
+    /// Packets without an owner come from a socket of the kernel.
+    pub kernel: bool,
     pub machine: Machine,
     pub space: Space,
     pub ruleset: Ruleset,
@@ -219,6 +221,7 @@ impl World {
         space.open(&machine);
         World {
             owner: None,
+            kernel: false,
             machine,
             space,
             ruleset: Ruleset::new(),
@@ -296,7 +299,11 @@ impl World {
             iif: iif.map(|link| link as &dyn Device),
             oif: oif.map(|link| link as &dyn Device),
             meta,
-            owner: self.owner.as_ref().map(|&(user, group, _)| (user, group)),
+            origin: match &self.owner {
+                &Some((user, group, _)) => Origin::Program { user, group },
+                None if self.kernel => Origin::Kernel,
+                None => Origin::Nobody,
+            },
             groups: self.owner.as_ref().map_or(&[], |(_, _, groups)| groups),
             host: &self.machine,
             space: &self.space,

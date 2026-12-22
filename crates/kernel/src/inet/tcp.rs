@@ -39,7 +39,7 @@ use super::{
     pair::{self, End, Given, Pair, Wish},
     ports::{Entry, ReuseportGroup},
     stats::Stat,
-    Common, Family, Owner, Path, Queue, Seen, Sender, SEGMENT_LIMIT,
+    Common, Family, Origin, Owner, Path, Queue, Seen, Sender, SEGMENT_LIMIT,
 };
 use crate::{
     fs::nameless::socket_inode,
@@ -335,8 +335,9 @@ impl Phase {
 
 struct State {
     group: Arc<crate::cgroup::PacketFilters>,
-    /// The supplementary groups of whoever made the socket or the one that
-    /// listened for it.
+    /// The supplementary groups of the owner in `options`: whoever made the
+    /// socket or accepted it, or for a connection that waits for `accept`
+    /// whoever made the listener.
     groups: Option<Arc<[u32]>>,
     phase: Phase,
     /// The bound address, in its own family: an IPv6 socket bound to an
@@ -485,6 +486,21 @@ impl State {
         }
     }
 
+    /// Whose the connection's packets are: the listener's in the handshake, then
+    /// nobody's until a program has the connection open, and nobody's again
+    /// once it closed it.
+    fn origin(&self) -> Origin {
+        let state = match &self.phase {
+            Phase::Connected(connection) => connection.state(),
+            _ => TcpState::Closed,
+        };
+        match (state, self.released) {
+            (TcpState::TimeWait, _) => Origin::Nobody,
+            (TcpState::SynReceived, _) | (_, false) => self.options.common.owner.origin(),
+            (_, true) => Origin::Nobody,
+        }
+    }
+
     /// What sends the connection's packets.
     fn sender(&self) -> Sender {
         Sender {
@@ -493,7 +509,8 @@ impl State {
             device: self.options.common.device,
             mark: self.options.common.mark,
             transmit: self.options.common.transmit,
-            owner: Some(self.options.common.owner),
+            uid: self.options.common.owner.uid,
+            origin: self.origin(),
             groups: super::asked(&self.groups),
             socket: Some(self.seen()),
             own_mtu: false,
@@ -985,6 +1002,8 @@ impl TcpSocket {
         };
         {
             let mut state = child.state.lock();
+            state.options.common.owner = Owner::current();
+            state.groups = super::supplementary_groups();
             state.released = false;
             state.hold = Some(self.net.hold());
         }

@@ -203,11 +203,7 @@ pub fn socket(domain: u32, raw_type: u32, protocol: u32) -> Result<Arc<OpenFile>
         Family::V4 => IPPROTO_ICMP,
         Family::V6 => IPPROTO_ICMPV6,
     };
-    let cred = cred();
-    let owner = Owner {
-        uid: cred.euid,
-        gid: cred.egid,
-    };
+    let owner = Owner::current();
     let net = Net::current();
     let kind = raw_type & SOCK_TYPE_MASK;
     let (socket, made) = match kind {

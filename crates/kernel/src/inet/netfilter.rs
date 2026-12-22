@@ -25,7 +25,8 @@ use filter::{
         Event, Space,
     },
     context::{
-        self, Context, Device, Hook, Meta, Query, Reject, Route as Answer, Socket as Found, State,
+        self, Context, Device, Hook, Meta, Origin, Query, Reject, Route as Answer, Socket as Found,
+        State,
     },
     hooks::Outcome,
     lock,
@@ -511,8 +512,7 @@ pub struct Crossing<'a> {
     pub oif: Option<&'a Link>,
     /// The header of the frame it came in.
     pub ethernet: Option<&'a Header>,
-    /// The user and group of the socket it comes from.
-    pub owner: Option<(u32, u32)>,
+    pub origin: Origin,
     /// The supplementary groups of that socket.
     pub groups: &'a [u32],
     /// What else rules see of it.
@@ -526,7 +526,7 @@ impl<'a> Crossing<'a> {
             iif: Some(link),
             oif: None,
             ethernet,
-            owner: None,
+            origin: Origin::Nobody,
             groups: &[],
             sender: None,
         }
@@ -609,7 +609,7 @@ impl Queue<'_> {
             iif: crossing.iif.map(|link| link as &dyn Device),
             oif: crossing.oif.map(|link| link as &dyn Device),
             meta,
-            owner: crossing.owner,
+            origin: crossing.origin,
             groups: crossing.groups,
             host: &machine,
             space: &self.net.netfilter.space,
@@ -661,7 +661,7 @@ impl Queue<'_> {
     pub fn flow_again(&self, datagram: &Datagram, meta: &Meta, sender: &Sender) -> Flow {
         let mut flow = datagram.flow(LOOPBACK);
         flow.mark = meta.mark;
-        flow.uid = sender.owner.as_ref().map_or(0, |owner| owner.uid);
+        flow.uid = sender.uid;
         flow.oif = sender.device;
         spread(self.net, &mut flow);
         flow

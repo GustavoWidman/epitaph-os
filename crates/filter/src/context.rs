@@ -23,6 +23,18 @@ pub mod family {
     pub const IPV6: u8 = 10;
 }
 
+/// Whose a packet is, by the file of the socket that sent it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Origin {
+    /// No socket of this machine sent it, or one that no program has open.
+    #[default]
+    Nobody,
+    /// A socket of the kernel, which has no file.
+    Kernel,
+    /// A socket whose file somebody opened as `user` and `group`.
+    Program { user: u32, group: u32 },
+}
+
 /// Linux packet types carried by a frame.
 pub mod packet_type {
     /// Addressed to the receiving device.
@@ -290,8 +302,7 @@ pub struct Context<'a> {
     pub iif: Option<&'a dyn Device>,
     pub oif: Option<&'a dyn Device>,
     pub meta: &'a mut Meta,
-    /// The user and group of the socket it comes from.
-    pub owner: Option<(u32, u32)>,
+    pub origin: Origin,
     /// The supplementary groups of that socket, sorted. They may be left out
     /// unless [`Hooks::asks_groups`](crate::hooks::Hooks::asks_groups).
     pub groups: &'a [u32],

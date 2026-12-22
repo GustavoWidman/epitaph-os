@@ -4,7 +4,7 @@ mod common;
 use abi::Errno;
 use common::{datagram, equals, meta, payload, udp, verdict, Batch, Link, World, ACCEPT, DROP};
 use filter::{
-    context::{family, Bridge, Context, Hook, Meta},
+    context::{family, Bridge, Context, Hook, Meta, Origin},
     hooks::{self, Outcome},
     wire::Put,
 };
@@ -52,7 +52,7 @@ fn frame(world: &World, family: u8, hook: Hook, link: &Link) -> Outcome {
         iif: Some(link),
         oif: None,
         meta: &mut Meta::default(),
-        owner: None,
+        origin: Origin::Nobody,
         groups: &[],
         host: &world.machine,
         space: &world.space,
@@ -267,7 +267,7 @@ fn log_records_distinguish_ports_from_the_bridge() {
         iif: Some(&br),
         oif: Some(&br),
         meta: &mut meta,
-        owner: None,
+        origin: Origin::Nobody,
         groups: &[],
         host: &world.machine,
         space: &world.space,

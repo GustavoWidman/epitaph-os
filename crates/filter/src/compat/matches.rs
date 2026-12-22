@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     conntrack::{status, tuple},
-    context::{family, Context, State},
+    context::{family, Context, Origin, State},
     data::{Registers, Verdict},
     expr::{need, packet_type, route, state::Bucket, Build, Expression, Place},
     ruleset::Table,
@@ -496,12 +496,15 @@ fn owner(fields: &Fields, context: &Context) -> bool {
     const GROUP: u8 = 2;
     const SOCKET: u8 = 4;
     let (wanted, inverted) = (fields.u8(16), fields.u8(17));
-    let Some((user, group)) = context.owner else {
+    if context.origin == Origin::Nobody {
         return (wanted ^ inverted) & wanted == 0;
-    };
+    }
     if wanted & SOCKET != 0 && inverted & SOCKET != 0 {
         return false;
     }
+    let Origin::Program { user, group } = context.origin else {
+        return (wanted ^ inverted) & wanted & (USER | GROUP) == 0;
+    };
     let ids = |at: usize| fields.u32(at)..=fields.u32(at + 4);
     let is = |flag: u8, within: bool| wanted & flag == 0 || within != (inverted & flag != 0);
     let groups = ids(8);

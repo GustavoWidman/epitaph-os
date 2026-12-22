@@ -144,6 +144,46 @@ fn extensions_keep_to_their_tables_and_hooks() {
 }
 
 #[test]
+fn a_socket_of_the_kernel_exists_without_an_owner() {
+    const UID: u8 = 1;
+    const GID: u8 = 2;
+    const SOCKET: u8 = 4;
+    let drops = |flags: u8, inverted: u8, kernel: bool| {
+        let mut info = [0; 20];
+        info[16] = flags;
+        info[17] = inverted;
+        let rule = [extension("match", "owner", 1, &info), verdict(DROP, None)];
+        let mut world = World::new();
+        world.kernel = kernel;
+        world.load(
+            &Batch::new(IPV4)
+                .table()
+                .base("base", "filter", (hook::OUTPUT, 0), ACCEPT)
+                .rule("base", &rule)
+                .end(),
+        );
+        let local = |port| (IpAddr::from([127, 0, 0, 1]), port);
+        let mut packet = datagram(udp(local(1000), local(53), b"a"));
+        let mut meta = Meta::default();
+        world.hook(Hook::Output, &mut packet, &mut meta, None, None) == Outcome::Drop
+    };
+    // Flags of the rule, those it inverts, and whether it matches what comes
+    // from the kernel and from no socket.
+    for (flags, inverted, kernel, nobody) in [
+        (SOCKET, 0, true, false),
+        (SOCKET, SOCKET, false, true),
+        (UID, 0, false, false),
+        (UID, UID, true, true),
+        (GID, GID, true, true),
+        (UID | GID, UID, false, false),
+        (SOCKET | UID, UID, true, false),
+    ] {
+        let found = (drops(flags, inverted, true), drops(flags, inverted, false));
+        assert_eq!(found, (kernel, nobody), "{flags:#x} without {inverted:#x}");
+    }
+}
+
+#[test]
 fn supplementary_groups_count_for_the_group_of_an_owner() {
     const UID: u8 = 1;
     const GID: u8 = 2;
