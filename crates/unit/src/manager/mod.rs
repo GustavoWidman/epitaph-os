@@ -1302,12 +1302,7 @@ impl<F: Files> Manager<F> {
             self.order_target(unit);
         }
         if slice_filter_changed {
-            limits.extend(self.units.ids().into_iter().filter(|&id| {
-                matches!(
-                    self.name_of(id).kind(),
-                    Kind::Service | Kind::Scope | Kind::Socket
-                ) && !self.active(id).is_down()
-            }));
+            limits.extend(self.filtered_by_slices());
             limits.sort_unstable();
             limits.dedup();
         }
@@ -1843,14 +1838,25 @@ impl<F: Files> Manager<F> {
         Ok(())
     }
 
+    /// The units that run and whose packets the rules of slices are about.
+    pub(super) fn filtered_by_slices(&self) -> Vec<UnitId> {
+        let mut units = self.units.ids();
+        units.retain(|&unit| {
+            let kind = self.name_of(unit).kind();
+            let has_group = matches!(
+                kind,
+                Kind::Service | Kind::Scope | Kind::Socket | Kind::Mount | Kind::Swap
+            );
+            has_group && !self.active(unit).is_down()
+        });
+        units
+    }
+
     /// Fold slice rules into the leaf so a local allow can override a
     /// parent denial. Separate cgroup programs would combine with AND.
     pub fn group(&self, unit: UnitId) -> Group {
         let mut group = self.units[unit].unit.group();
-        if matches!(
-            group.name.kind(),
-            Kind::Service | Kind::Scope | Kind::Socket
-        ) {
+        if group.name.kind() != Kind::Slice {
             let path = crate::defaults::group_path(&group.slice, &group.name);
             for part in std::iter::once("-.slice")
                 .chain(path.split('/').filter(|part| part.ends_with(".slice")))
