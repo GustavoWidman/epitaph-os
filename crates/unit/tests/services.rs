@@ -601,6 +601,40 @@ fn a_reload_may_begin_and_end_in_one_message() {
 }
 
 #[test]
+fn a_reload_of_its_own_accord_reaches_other_units() {
+    for told in ["RELOADING=1", "RELOADING=1\nREADY=1"] {
+        let mut world = World::new(&[
+            (
+                "a.service",
+                "[Unit]\nDefaultDependencies=no\nPropagatesReloadTo=b.service c.service\n\
+                 [Service]\nType=notify\nExecStart=/daemon\n",
+            ),
+            (
+                "b.service",
+                &service("ExecStart=/daemon\nExecReload=/true reload"),
+            ),
+            (
+                "c.service",
+                &service("ExecStart=/daemon\nExecReload=/true reload"),
+            ),
+        ]);
+        world.start("b.service");
+        world.start("a.service");
+        world.notify("a.service", "READY=1");
+        assert!(!world
+            .started
+            .contains(&"b.service: /true reload".to_string()));
+        world.notify("a.service", told);
+        assert!(world
+            .started
+            .contains(&"b.service: /true reload".to_string()));
+        assert_eq!(world.state("c.service"), "inactive (dead)");
+        world.notify("a.service", "READY=1");
+        assert_eq!(world.state("a.service"), "active (running)");
+    }
+}
+
+#[test]
 fn a_reload_has_one_timeout_for_both_of_its_steps() {
     let mut world = started("Type=notify-reload\nExecStart=/daemon\nTimeoutStartSec=10");
     world.notify("a.service", "READY=1");
