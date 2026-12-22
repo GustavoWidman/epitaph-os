@@ -119,6 +119,7 @@ struct Group {
     path: String,
     firewall: super::firewall::Firewall,
     devices: super::devices::Devices,
+    networks: super::networks::Networks,
     /// `cgroup.events`, which says whether a process is left.
     events: Option<File>,
     /// `memory.events`, if the group has the controller.
@@ -146,6 +147,10 @@ pub struct Made {
     pub problems: Vec<String>,
     pub firewall_error: Option<io::Error>,
     pub devices_error: Option<io::Error>,
+    pub binds_error: Option<io::Error>,
+    pub interfaces_error: Option<io::Error>,
+    /// The interfaces the unit names that there are not.
+    pub missing_interfaces: Vec<String>,
 }
 
 impl Cgroups {
@@ -160,6 +165,7 @@ impl Cgroups {
                 path,
                 firewall: Default::default(),
                 devices: Default::default(),
+                networks: Default::default(),
                 events: None,
                 memory: None,
                 starved: 0,
@@ -181,6 +187,18 @@ impl Cgroups {
                 .update(&known.path, &group.resources.devices)
                 .err();
         }
+        made.binds_error = known
+            .networks
+            .limit_binds(&known.path, &group.resources.binds)
+            .err();
+        made.interfaces_error = known
+            .networks
+            .limit_interfaces(
+                &known.path,
+                &group.resources.interfaces,
+                &mut made.missing_interfaces,
+            )
+            .err();
         hand_down(&known.path, &group.resources, &mut made.problems);
         // A retained group needs fresh watches under its new token.
         if known.events.is_none() {

@@ -16,6 +16,7 @@ mod failure;
 mod firewall;
 mod leftovers;
 mod log;
+mod networks;
 mod pam;
 mod paths;
 mod perform;
