@@ -109,17 +109,14 @@ fn main() {
     }
     let (dir, reader) = (&args[1], &args[2]);
     assert!(run(reader, &["--version"]).starts_with(b"systemd 262 "));
-    let identity = Identity {
-        boot: Id::uuid(
-            fs::read_to_string("/proc/sys/kernel/random/boot_id")
-                .unwrap()
-                .trim(),
-        )
-        .unwrap(),
-        machine: Id::parse(fs::read_to_string("/etc/machine-id").unwrap().trim()).unwrap(),
-        hostname: "fixture".into(),
-        stable: true,
-    };
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    let machine = fs::read_to_string("/etc/machine-id").unwrap();
+    let identity = Identity::new(
+        "fixture".into(),
+        Id::uuid(boot.trim()).unwrap(),
+        Id::parse(machine.trim()).unwrap(),
+        true,
+    );
     let directory = File::open(dir).unwrap();
     if args.get(3).is_some_and(|mode| mode == "storage") {
         if Path::new("/etc/epitaph/journalctl").exists() {

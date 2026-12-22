@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
-use super::{Process, Sender};
+use super::{Fields, Process, Sender};
 use crate::manager::Pid;
 use crate::name::Name;
 use crate::value::{Usec, SEC};
@@ -17,12 +17,15 @@ const EXPIRY: Usec = 5 * SEC;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Description {
     pub unit: Option<Rc<str>>,
-    pub process: Rc<Process>,
+    /// Its credentials, its program and its group. An entry has the same
+    /// ones as the entry before unless there was a lookup in between.
+    pub fields: Rc<Fields>,
 }
 
 struct Context {
     sender: Sender,
     sampled: Usec,
+    process: Process,
     known: Description,
 }
 
@@ -36,6 +39,8 @@ impl Attribution {
     /// As in systemd, a cgroup move can leave journal attribution up to one
     /// second behind. Hits never extend that interval. A credential change
     /// forces an immediate lookup, even for a previously unattributed sender.
+    /// Nothing tells of another program in the same process or of a move, so
+    /// both show once the interval is over.
     /// What a lookup no longer finds stays as it was.
     pub fn describe(
         &mut self,
@@ -56,7 +61,7 @@ impl Attribution {
                 if now.saturating_sub(context.sampled) < SEC {
                     return context.known.clone();
                 }
-                before = Some(context.known.clone());
+                before = self.remove(pid);
             }
             self.forget(pid);
         }
@@ -67,12 +72,15 @@ impl Attribution {
         let (unit, mut process) = lookup(pid);
         let mut unit = unit.map(|name| Rc::from(name.as_str()));
         if let Some(before) = before {
-            unit = unit.or(before.unit);
+            unit = unit.or(before.known.unit);
             process.keep(&before.process);
         }
+        let mut fields = Fields::default();
+        sender.fields(|name, value| fields.add(name, value));
+        process.fields(|name, value| fields.add(name, value));
         let known = Description {
             unit,
-            process: process.into(),
+            fields: fields.into(),
         };
         self.ages.insert((now, pid));
         self.senders.insert(
@@ -80,16 +88,21 @@ impl Attribution {
             Context {
                 sender,
                 sampled: now,
+                process,
                 known: known.clone(),
             },
         );
         known
     }
 
+    fn remove(&mut self, pid: Pid) -> Option<Context> {
+        let context = self.senders.remove(&pid)?;
+        self.ages.remove(&(context.sampled, pid));
+        Some(context)
+    }
+
     pub fn forget(&mut self, pid: Pid) {
-        if let Some(context) = self.senders.remove(&pid) {
-            self.ages.remove(&(context.sampled, pid));
-        }
+        self.remove(pid);
     }
 
     pub fn stopped(&mut self, name: &Name) {
@@ -125,6 +138,14 @@ mod tests {
         }
     }
 
+    fn shown(known: &Description) -> Vec<String> {
+        let mut fields = Vec::new();
+        known.fields.visit(|name, value| {
+            fields.push(format!("{name}={}", String::from_utf8_lossy(value)));
+        });
+        fields
+    }
+
     #[test]
     fn a_sender_that_ended_is_described_as_before() {
         let mut cache = Attribution::default();
@@ -133,13 +154,42 @@ mod tests {
         let unit = Name::new("a.service");
         let first = cache.describe(SENDER, 0, |_| (Some(unit), process));
         let ended = cache.describe(SENDER, SEC, |_| (None, Process::default()));
-        assert_eq!((&ended.unit, &ended.process), (&first.unit, &first.process));
+        assert_eq!(ended, first);
         let other = Sender { uid: 9, ..SENDER };
         let other = cache.describe(other, SEC + 1, |_| (None, Process::default()));
-        assert_eq!(
-            (other.unit, *other.process == Process::default()),
-            (None, true)
-        );
+        assert_eq!(other.unit, None);
+        assert_eq!(shown(&other), ["_PID=7", "_UID=9", "_GID=2"]);
+    }
+
+    #[test]
+    fn another_program_and_another_group_show_after_one_second() {
+        let mut cache = Attribution::default();
+        let mut at = |now, comm: &[u8], group| {
+            shown(&cache.describe(SENDER, now, |_| {
+                let mut process = Process::default();
+                process.set_program(comm, b"", b"");
+                process.set_group(group);
+                (None, process)
+            }))
+        };
+        let said = |comm: &str, group: &str| {
+            let fields = [
+                "_PID=7",
+                "_UID=1",
+                "_GID=2",
+                comm,
+                group,
+                "_SYSTEMD_SLICE=-.slice",
+            ];
+            fields.map(str::to_string).to_vec()
+        };
+        let first = said("_COMM=sh", "_SYSTEMD_CGROUP=/a.service");
+        assert_eq!(at(0, b"sh", "/a.service"), first);
+        assert_eq!(at(SEC - 1, b"cat", "/b.service"), first);
+        let second = said("_COMM=cat", "_SYSTEMD_CGROUP=/a.service");
+        assert_eq!(at(SEC, b"cat", "/a.service"), second);
+        let third = said("_COMM=cat", "_SYSTEMD_CGROUP=/b.service");
+        assert_eq!(at(2 * SEC, b"cat", "/b.service"), third);
     }
 
     #[test]

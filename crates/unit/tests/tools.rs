@@ -7,8 +7,8 @@ use common::{host, Tree};
 use unit::config::exec::LogRate;
 use unit::config::{EmergencyAction, JobMode};
 use unit::journal::{
-    kernel, matches, native, prefixed, syslog, Entry, Filter, Id, Identity, Journal, Lines, Origin,
-    Output, Process, Record, Sender, SourceTime, StreamHeader, Transport, LINE_MAX,
+    kernel, matches, native, prefixed, syslog, Attribution, Entry, Filter, Id, Identity, Journal,
+    Lines, Origin, Output, Process, Record, Sender, SourceTime, StreamHeader, Transport, LINE_MAX,
 };
 use unit::journalctl::Reading;
 use unit::manager::{Action, Clock, Event, JobResult, Pid, Request};
@@ -18,12 +18,9 @@ use unit::tmpfiles::{self, path_matches, Kind, Scope};
 use unit::value::{DAY, SEC};
 
 fn identity() -> Identity {
-    Identity {
-        hostname: "box".into(),
-        boot: Id::from_bytes([0xab; 16]).unwrap(),
-        machine: Id::from_bytes([0xcd; 16]).unwrap(),
-        stable: true,
-    }
+    let boot = Id::from_bytes([0xab; 16]).unwrap();
+    let machine = Id::from_bytes([0xcd; 16]).unwrap();
+    Identity::new("box".into(), boot, machine, true)
 }
 
 fn entry(unit: &str, priority: u8, message: &str) -> Entry {
@@ -567,32 +564,34 @@ fn only_authenticated_metadata_can_identify_the_sender() {
     let name = "A".repeat(64);
     let data = format!("_UID=0\n_PID=1\n_SYSTEMD_UNIT=other\n_COMM=other\nUNIT=other\na=x\nB!=x\n3D=x\n=x\n{name}A=x\n{name}=ok\n");
     let (mut record, _) = native(data.as_bytes()).unwrap();
-    record.entry.origin = Origin::Process(Sender {
+    let sender = Sender {
         pid: 23,
         uid: 24,
         gid: 25,
-    });
+    };
+    record.entry.origin = Origin::Process(sender);
     record.entry.unit = Some("actual".into());
     let mut process = Process::default();
     process.set_program(b"cat\n", b"/bin/cat", b"cat\0-n\0");
     process.set_group("/system.slice/actual");
     process.set_invocation("efefefefefefefefefefefefefefefef");
-    record.process = Some(process.into());
+    let known = Attribution::default().describe(sender, 0, |_| (None, process));
+    record.sender = Some(known.fields);
     assert_eq!(
         fields(&record),
         [
             "UNIT=other",
             &format!("{name}=ok"),
             "PRIORITY=6",
+            "_TRANSPORT=journal",
+            "_SYSTEMD_UNIT=actual",
             "_BOOT_ID=abababababababababababababababab",
             "_MACHINE_ID=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
             "_HOSTNAME=box",
             "_RUNTIME_SCOPE=system",
-            "_TRANSPORT=journal",
             "_PID=23",
             "_UID=24",
             "_GID=25",
-            "_SYSTEMD_UNIT=actual",
             "_COMM=cat",
             "_EXE=/bin/cat",
             "_CMDLINE=cat -n",

@@ -268,7 +268,7 @@ impl Decoded {
         if sequence != 0 {
             record.entry.source = self.source;
             record.entry.unit = self.known.unit.clone();
-            record.process = Some(self.known.process.clone());
+            record.sender = Some(self.known.fields.clone());
             record.entry.origin = Origin::Process(self.sender);
             let mut fields = Vec::new();
             record.fields(identity, |k, v| {

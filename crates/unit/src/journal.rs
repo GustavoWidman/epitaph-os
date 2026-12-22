@@ -16,6 +16,9 @@ pub use attribution::{Attribution, Description};
 mod backlog;
 pub use backlog::Backlog;
 
+mod fields;
+pub use fields::Fields;
+
 mod process;
 pub use process::Process;
 
@@ -83,9 +86,26 @@ pub struct Identity {
     pub machine: Id,
     /// Persistent history requires both the kernel boot ID and a saved machine ID.
     pub stable: bool,
+    /// What every entry says of the system.
+    fields: Fields,
 }
 
 impl Identity {
+    pub fn new(hostname: String, boot: Id, machine: Id, stable: bool) -> Self {
+        let mut fields = Fields::default();
+        fields.add("_BOOT_ID", &boot.hex());
+        fields.add("_MACHINE_ID", &machine.hex());
+        fields.add("_HOSTNAME", hostname.as_bytes());
+        fields.add("_RUNTIME_SCOPE", b"system");
+        Self {
+            hostname,
+            boot,
+            machine,
+            stable,
+            fields,
+        }
+    }
+
     /// A substitute boot ID is local to this manager. Even a stable machine
     /// ID cannot make that sequence domain suitable for persistent history.
     pub fn resolve(
@@ -118,12 +138,7 @@ impl Identity {
         if !saved {
             problems.push("No stable machine ID, limiting the journal to runtime storage".into());
         }
-        Self {
-            hostname,
-            boot,
-            machine,
-            stable: kernel.is_some() && saved,
-        }
+        Self::new(hostname, boot, machine, kernel.is_some() && saved)
     }
 }
 
@@ -146,6 +161,15 @@ pub struct Sender {
     pub pid: Pid,
     pub uid: u32,
     pub gid: u32,
+}
+
+impl Sender {
+    fn fields(self, mut emit: impl FnMut(&str, &[u8])) {
+        let mut buf = [0; 20];
+        emit("_PID", decimal(&mut buf, self.pid));
+        emit("_UID", decimal(&mut buf, self.uid));
+        emit("_GID", decimal(&mut buf, self.gid));
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -188,11 +212,12 @@ pub struct Entry {
 
 /// Native fields borrow the input through admission. For other transports
 /// the entry itself holds the full message until it goes into the ring.
-/// What is known of the sender's process goes to the files and not there.
+/// What is known of the sender goes to the files and not there.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Record<'a> {
     pub entry: Entry,
-    pub process: Option<Rc<Process>>,
+    /// What a lookup of the sender found, with its credentials.
+    pub sender: Option<Rc<Fields>>,
     native: Vec<(&'a str, &'a [u8])>,
     /// The sender wants the console to have it as well, as with
     /// `StandardOutput=journal+console`.
@@ -203,7 +228,7 @@ impl From<Entry> for Record<'_> {
     fn from(entry: Entry) -> Self {
         Self {
             entry,
-            process: None,
+            sender: None,
             native: Vec::new(),
             console: false,
         }
@@ -223,6 +248,24 @@ fn decimal(buf: &mut [u8; 20], value: impl std::fmt::Display) -> &[u8] {
 impl Record<'_> {
     /// Visits each field in full, including multiple values of a name.
     pub fn fields(&self, identity: &Identity, mut emit: impl FnMut(&str, &[u8])) {
+        self.own_fields(&mut emit);
+        for fields in self.shared_fields(identity) {
+            fields.visit(&mut emit);
+        }
+    }
+
+    /// The fields that other entries have as well.
+    pub fn shared_fields<'b>(
+        &'b self,
+        identity: &'b Identity,
+    ) -> impl Iterator<Item = &'b Fields> + Clone {
+        [Some(&identity.fields), self.sender.as_deref()]
+            .into_iter()
+            .flatten()
+    }
+
+    /// Those that are made for this entry.
+    pub fn own_fields(&self, mut emit: impl FnMut(&str, &[u8])) {
         let entry = &self.entry;
         let mut buf = [0; 20];
         for &(name, value) in &self.native {
@@ -243,25 +286,19 @@ impl Record<'_> {
         if !self.native.iter().any(|(name, _)| *name == "PRIORITY") {
             emit("PRIORITY", decimal(&mut buf, entry.priority));
         }
-        entry.metadata(identity, &mut emit);
+        let sender = entry.origin.sender().filter(|_| self.sender.is_none());
+        entry.metadata(sender, &mut emit);
         if entry.origin == Origin::Manager {
             // journalctl -u finds what is said of a unit by this group.
             emit("_SYSTEMD_CGROUP", b"/init.scope");
             emit("_SYSTEMD_SLICE", b"-.slice");
         }
-        if let Some(process) = &self.process {
-            process.fields(emit);
-        }
     }
 }
 
 impl Entry {
-    fn metadata(&self, identity: &Identity, mut emit: impl FnMut(&str, &[u8])) {
+    fn metadata(&self, sender: Option<Sender>, mut emit: impl FnMut(&str, &[u8])) {
         let mut buf = [0; 20];
-        emit("_BOOT_ID", &identity.boot.hex());
-        emit("_MACHINE_ID", &identity.machine.hex());
-        emit("_HOSTNAME", identity.hostname.as_bytes());
-        emit("_RUNTIME_SCOPE", b"system");
         emit("_TRANSPORT", self.transport.name().as_bytes());
         match self.source {
             SourceTime::Unknown => {}
@@ -272,10 +309,8 @@ impl Entry {
             }
             SourceTime::Socket(time) => emit("_SOURCE_REALTIME_TIMESTAMP", decimal(&mut buf, time)),
         }
-        if let Some(sender) = self.origin.sender() {
-            emit("_PID", decimal(&mut buf, sender.pid));
-            emit("_UID", decimal(&mut buf, sender.uid));
-            emit("_GID", decimal(&mut buf, sender.gid));
+        if let Some(sender) = sender {
+            sender.fields(&mut emit);
         }
         if self.origin == Origin::Manager {
             emit("_SYSTEMD_UNIT", b"init.scope");
@@ -792,7 +827,8 @@ fn json(entry: &Entry, identity: &Identity, number: u64, all: bool, out: &mut St
         "__MONOTONIC_TIMESTAMP",
         entry.clock.monotonic.to_string().as_bytes(),
     );
-    entry.metadata(identity, &mut emit);
+    identity.fields.visit(&mut emit);
+    entry.metadata(entry.origin.sender(), &mut emit);
     emit("PRIORITY", entry.priority.to_string().as_bytes());
     if let Some(name) = &entry.identifier {
         emit("SYSLOG_IDENTIFIER", name.as_bytes());
@@ -1017,7 +1053,7 @@ pub fn native(mut rest: &[u8]) -> Option<(Record<'_>, &[u8])> {
     (!native.is_empty()).then_some((
         Record {
             entry,
-            process: None,
+            sender: None,
             native,
             console: false,
         },

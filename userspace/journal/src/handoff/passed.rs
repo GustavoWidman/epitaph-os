@@ -2,7 +2,7 @@
 //! full input, and projects one entry at a time to the admission loop.
 use super::*;
 use std::rc::Rc;
-use unit::journal::{Description, Entry, Process, SourceTime, LINE_MAX};
+use unit::journal::{Description, Entry, Fields, SourceTime, LINE_MAX};
 
 const DECODE: u16 = 7;
 const PROJECT: u16 = 8;
@@ -57,7 +57,7 @@ impl Passed {
                 let unit = known.unit.as_deref().unwrap_or_default();
                 v.push(unit.len() as u8);
                 v.extend(unit.as_bytes());
-                known.process.encode(&mut v);
+                v.extend(known.fields.bytes());
                 v
             }
             Self::Project {
@@ -119,7 +119,7 @@ impl Passed {
                 let time = u64::from_le_bytes(array(&mut data)?);
                 let [n] = array(&mut data)?;
                 let unit = text(take(&mut data, n as usize)?)?;
-                let process = Process::decode(data).ok_or_else(invalid)?;
+                let fields = Fields::parse(data).ok_or_else(invalid)?;
                 if pid <= 0 {
                     return Err(invalid());
                 }
@@ -134,7 +134,7 @@ impl Passed {
                     source,
                     known: Description {
                         unit: (!unit.is_empty()).then(|| Rc::from(unit)),
-                        process: process.into(),
+                        fields: fields.into(),
                     },
                 }));
             }

@@ -98,26 +98,6 @@ impl Process {
             }
         }
     }
-
-    /// The form in which it goes to the child that writes the files.
-    pub fn encode(&self, out: &mut Vec<u8>) {
-        for value in &self.0 {
-            let value = value.as_deref().unwrap_or_default();
-            out.extend((value.len() as u32).to_le_bytes());
-            out.extend(value);
-        }
-    }
-
-    pub fn decode(mut data: &[u8]) -> Option<Process> {
-        let mut process = Process::default();
-        for field in 0..NAMES.len() {
-            let (length, rest) = data.split_first_chunk()?;
-            let (value, rest) = rest.split_at_checked(u32::from_le_bytes(*length) as usize)?;
-            process.set(field, value);
-            data = rest;
-        }
-        data.is_empty().then_some(process)
-    }
 }
 
 /// The last of the slices at the start of a path, and what comes after them.
@@ -266,20 +246,5 @@ mod tests {
                 "_SYSTEMD_INVOCATION_ID=aa"
             ]
         );
-    }
-
-    #[test]
-    fn it_comes_out_of_its_encoding_whole_or_not_at_all() {
-        let mut process = Process::default();
-        process.set_program(b"cat\n", b"/bin/cat", b"cat\0-n\0");
-        process.set_invocation("aa");
-        let mut data = Vec::new();
-        process.encode(&mut data);
-        assert_eq!(Process::decode(&data), Some(process));
-        for length in 0..data.len() {
-            assert_eq!(Process::decode(&data[..length]), None);
-        }
-        data.push(0);
-        assert_eq!(Process::decode(&data), None);
     }
 }
