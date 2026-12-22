@@ -51,7 +51,7 @@ nix develop -c cargo xtask test --json build/results.json
 | `--vary-smp` | | Rotate each soak round through 1, 2, 4 and 8 CPUs, capped at the host CPU count. Requires `--repeat` or `--for` and conflicts with `--cpus` |
 | `--release` | | Boot kernels without debug assertions and overflow checks, for timings such as `user::bench`, `user::call_bench`, `user::wake_bench`, `user::sched_bench`, `user::share_bench`, `user::poll_bench`, `user::inotify_bench`, `user::random_bench`, `user::map_bench`, `user::gap_bench`, `user::net_bench`, `nix::bench`, `nix::bench_http`, `store::bench`, the `disk::bench_*` tests, `services::bench`, `nixos::nginx`, `net::dhcp`, `net::curl`, `net::hostfwd_host` and the `fsbench` boot |
 
-The `rust`, `fsbench`, `hello`, `apps`, `nixos-login`, `nixos-systemd`, `server` and `server-epitaph` boots run only when a filter names them. A boot runs only the tests the filters name: xtask writes the filters to the kernel's command line as `tests=mm,net::curl`, and tests that it leaves out as `without=memory_bench`, and the kernel's suite and the userspace runner skip the rest, so one test takes about a second on a native guest. Every test passes in a machine of its own. The boot also runs what the named tests need: the DHCP lease on the `net` boot, and the guest's end of a test the host takes part in. A filter that names a boot (`ktest-smp4`), or only a check the host makes afterwards (`disk::fsck`), runs all of that boot's tests. xtask learns the kernel test names only when the kernel reports them, so a filter that matches no name it knows, such as `mm`, selects the `ktest` boots. A filter that matches nothing is an error. A filter keeps the boots of every CPU count; `--cpus` narrows them.
+The `rust`, `fsbench`, `hello`, `apps`, `xfstests`, `nixos-login`, `nixos-systemd`, `server` and `server-epitaph` boots run only when a filter names them. A boot runs only the tests the filters name: xtask writes the filters to the kernel's command line as `tests=mm,net::curl`, and tests that it leaves out as `without=memory_bench`, and the kernel's suite and the userspace runner skip the rest, so one test takes about a second on a native guest. Every test passes in a machine of its own. The boot also runs what the named tests need: the DHCP lease on the `net` boot, and the guest's end of a test the host takes part in. A filter that names a boot (`ktest-smp4`), or only a check the host makes afterwards (`disk::fsck`), runs all of that boot's tests. xtask learns the kernel test names only when the kernel reports them, so a filter that matches no name it knows, such as `mm`, selects the `ktest` boots. A filter that matches nothing is an error. A filter keeps the boots of every CPU count; `--cpus` narrows them.
 
 `--skip boot::swap` leaves the whole swap boot out. With `swap --skip swap::touch` the boot still runs, but xtask omits `swap::touch` from the list and results. A skipped test can still run inside the guest, so other tests keep their prerequisites. A skip that matches nothing has no effect. An empty selection is an error.
 
@@ -385,6 +385,7 @@ Every machine has 4 CPUs, passed to QEMU as `-smp 4`. Epitaph also boots `ktest`
 | `hello` | Epitaph, Linux | 4 | The store boot's disk with the compiler, the source and the nixpkgs derivation of GNU hello, which nix builds. Only on request. |
 | `apps` | Epitaph, Linux | 4 | An ext4 root with git, node, a JDK, podman, PostgreSQL, Valkey, fio and QEMU's disk tools from nixpkgs, and the scripts of `userspace/tests/apps`, which put each to work. The machine has 2 GiB. Only on request. |
 | `debug` | Epitaph, Linux | 4 | An ext4 root with gdb and strace from nixpkgs, and the scripts of `userspace/tests/debug`, which debug and trace programs with them. The machine has 2 GiB. |
+| `xfstests` | Epitaph, Linux | 4 | A small ext4 root with [xfstests](#xfstests) and three blank disks for its filesystems. The machine has 3 GiB. Only on request. |
 | `fsbench` | Epitaph, Linux | 4 | The disk boot running the timings of `userspace/tests/fsbench`. Only on request. |
 | `services` | Epitaph, Linux | 4 | An initramfs whose `/init` is Epitaph's service manager, with the targets of `userspace/init/units` and the units of `userspace/tests/services/units`. One of them runs the scripts of `userspace/tests/services`, then the manager stops everything and powers off. |
 | `nixos` | Epitaph, Linux | 4 | The NixOS system of `nixos/` on an ext4 disk, under Epitaph's service manager; see [nixos.md](nixos.md). A service of it runs the scripts of `userspace/tests/nixos` once the system is up. The machine has 2 GiB and a virtio network card, which gets an address from QEMU and reaches neither the host nor the internet. |
@@ -405,7 +406,7 @@ The fixtures under `/fixtures` are a 100 MiB file of pseudo-random words, an 8 M
 
 Each boot gets a copy of the disk of its own in its run directory, which QEMU attaches writable, `-drive if=none,format=raw,discard=unmap`, on a `virtio-blk-pci`, a `scsi-hd`, an `ide-hd` on AHCI or an `nvme` device. xtask writes the GPT of a copy for `nvme-4k` again in 4 KiB sectors, and `/etc/logical-block` holds the logical block the disk has. In the `disk`, `scsi`, `sata` and `nvme` boots a spare disk comes before it, so the root is on the second disk of its kind. The spare is a 16 MiB ext4 filesystem labelled `spare`, on which QEMU's `blkdebug` fails the reads of one block of `/bad-read` and the writes of one block of `/bad-write`. Epitaph boots the default kernel with the disk boot's initramfs on its ESP; Linux boots it with `-kernel` and `-initrd`. The initramfs's `/init`, `userspace/disk-initramfs/init`, mounts devtmpfs and proc, loads the modules under `/lib/modules` in name order when the kernel has `/proc/modules`, waits up to 5 s for the partition that `root=` on the command line names, mounts it read-write with `mount -t ext4` at `/newroot` with a tmpfs on its `/tmp`, and runs `switch_root` to the runner. Epitaph finds the root by the filesystem's label on virtio-blk, by the partition's GUID on virtio-scsi and by the filesystem's UUID on SATA and NVMe; Linux, which may number disks in any order, always by the UUID. A step that fails aborts the boot's suite with its reason and powers off.
 
-Linux's initramfs carries the modules that read the disk: `virtio_pci`, `virtio_blk`, `virtio_scsi`, `sd_mod`, `ahci`, `sr_mod`, `nvme` and `ext4`, those of the net boot, `virtio_net` and `af_packet`, for the store boot `veth`, `bridge`, `8021q`, `tun`, `tcp_diag` and `udp_diag`, and for the `store`, `apps` and `nixos` boots what nftables and iptables load on demand, with every module they depend on, from the `modules.dep` of the kernel's modules, decompressed and named so that name order loads each after its dependencies. The aarch64 kernel builds all but `virtio_scsi`, `nvme` and `veth` in. The dev shell names the modules' store path in `EPITAPH_LINUX_MODULES_X86_64` and `EPITAPH_LINUX_MODULES_AARCH64` without fetching it; building the Linux disk boot fetches it with `nix build --max-jobs 0`. Epitaph's initramfs carries no modules.
+Linux's initramfs carries the modules that read the disk: `virtio_pci`, `virtio_blk`, `virtio_scsi`, `sd_mod`, `ahci`, `sr_mod`, `nvme` and `ext4`, those of the net boot, `virtio_net` and `af_packet`, for the xfstests boot `dm_flakey`, `dm_log_writes`, `dm_snapshot`, `dm_thin_pool` and `quota_v2`, for the store boot `veth`, `bridge`, `8021q`, `tun`, `tcp_diag` and `udp_diag`, and for the `store`, `apps` and `nixos` boots what nftables and iptables load on demand, with every module they depend on, from the `modules.dep` of the kernel's modules, decompressed and named so that name order loads each after its dependencies. The aarch64 kernel builds all but `virtio_scsi`, `nvme` and `veth` in. The dev shell names the modules' store path in `EPITAPH_LINUX_MODULES_X86_64` and `EPITAPH_LINUX_MODULES_AARCH64` without fetching it; building the Linux disk boot fetches it with `nix build --max-jobs 0`. Epitaph's initramfs carries no modules.
 
 Before a boot, xtask may put files in the copy's `/etc` with `debugfs`: `test-suite` names the suite, and `test-run`, one `name program args...` line a test, replaces the runner's walk of `/tests`; the `scsi`, `sata`, `nvme`, `pressure`, `swap`, `net` and `fsbench` boots run their tests that way, the scripts of the latter two from `/libexec/net` and `/libexec/fsbench`. Once the machine is off, xtask checks the copy on the host and reports each check as a test. `disk::fsck`, and `fsck` of every other boot with a disk but `net`, pass when `e2fsck -fn` finds nothing to fix. `disk::written`, `scsi::written`, `sata::written` and `nvme::written` dump `/written` with `debugfs rdump` and check every file each test's `MANIFEST` lists, one `hash size path` line a file with the 64-bit FNV-1a of its contents, and that no other file is there. `disk::metadata` checks each inode `/meta/META` lists, one `path mode uid gid mtime nanoseconds extra` line each, against what `debugfs stat` reads: type and mode, owner, mtime and a symlink's target or a device's numbers.
 
@@ -772,6 +773,46 @@ the name, result, exit status and any diagnostic. Only exit zero passes.
 machine is the aarch64 Linux guest. `EPITAPH_LTP` takes space-separated
 names from the first column of the lists, including exceptions, so a case
 can be checked on its own. Unknown names fail the run.
+
+### xfstests
+
+`xfstests::check` runs [xfstests](https://git.kernel.org/pub/scm/fs/xfs/xfstests-dev.git),
+the tests that Linux's filesystem developers share, on ext4. It has a boot of
+its own, `xfstests`, which runs only on request: a machine with 3 GiB of
+memory, a small ext4 root with the suite and its tools from nixpkgs, and three
+blank virtio disks that sparse files on the host hold. The suite keeps one
+filesystem on the first (`TEST_DEV`, 6 GiB), makes a new one on the second for
+most tests (`SCRATCH_DEV`, 8 GiB) and logs writes to the third
+(`LOGWRITES_DEV`, 4 GiB).
+
+```sh
+nix develop -c cargo xtask test xfstests --arch x86_64 --kernel both
+EPITAPH_XFSTESTS="generic/013 ext4/001" nix develop -c cargo xtask test xfstests --arch x86_64
+EPITAPH_XFSTESTS="-g log" EPITAPH_XFSTESTS_MKFS="-b 1024" nix develop -c cargo xtask test xfstests --arch x86_64
+```
+
+`EPITAPH_XFSTESTS` holds the arguments of the suite's `check` and defaults to
+`-g quick`. `EPITAPH_XFSTESTS_MKFS` and `EPITAPH_XFSTESTS_MOUNT` hold options for
+`mkfs.ext4` and for `mount`. The disks also hold what a test finds missing: a
+test that needs a feature the kernel does not have says `[not run]` and why,
+which is no failure. `userspace/tests/xfstests/lib/exclude` lists the tests that
+a run of a group leaves out, each with the reason. A test that is named runs
+even so.
+
+Every line of `check` is in the boot's log after `xfstests:`, with the first
+lines of the difference for a test that fails. After most tests `check` has
+`e2fsck` look at the filesystems that it used. Each test runs in a control
+group, through stand-ins for the commands of systemd that `check` uses, and
+what is left of it ends with it. A test that takes more than two minutes is
+killed and fails. The run stops at one that does not end even then, and shows
+where its tasks wait. All tests together have 18 minutes, so the `auto` group
+takes several runs with a part of its names each. `EPITAPH_TIMEOUT_SCALE` scales
+both limits.
+
+Results are worth comparing with the same version of Linux every time. The
+dev shell's `EPITAPH_LINUX_X86_64` and `EPITAPH_LINUX_MODULES_X86_64` name its
+kernel and modules; `nix develop -c env` with other store paths boots another
+kernel, such as nixpkgs' `linuxPackages_6_18.kernel`.
 
 ### A debug test
 

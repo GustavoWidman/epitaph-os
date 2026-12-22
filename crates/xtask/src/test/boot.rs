@@ -13,6 +13,7 @@ use super::build::{image_path, initramfs_path, kernel_path};
 use super::catalog::{
     Boot, BootKind, Image, Kernel, CONSOLE_TEST, SCREEN_PANIC, SHUTDOWN_TEST, SWAP_DISK_MIB,
     SWAP_FAILED_READS, SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND,
+    XFSTESTS_DISKS,
 };
 use super::expect::{Script, Step};
 use super::hang;
@@ -327,6 +328,19 @@ impl Session {
                     mib_a_second: Some(SWAP_SLOW_MIB_A_SECOND),
                     ..data_drive(&slow)
                 });
+            }
+            let blank = XFSTESTS_DISKS.map(|(id, gib)| {
+                let path = work_dir.join(format!("{id}.img"));
+                (id, gib, path)
+            });
+            if image == Image::Xfstests {
+                for (id, gib, path) in &blank {
+                    blank_file(path, gib << 30)?;
+                    drives.push(Drive {
+                        id,
+                        ..data_drive(path)
+                    });
+                }
             }
             disks = drive_args(boot.target, boot.disk, &drives)?;
             if image == Image::Usb && boot.target == crate::platform::Target::X86_64 {

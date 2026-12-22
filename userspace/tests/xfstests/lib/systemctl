@@ -1,0 +1,12 @@
+#!/bin/sh
+# systemctl stop NAME: ends what is left of a scope of systemd-run.
+[ "$1" = stop ] || exit 0
+group=/sys/fs/cgroup/xfstests/$2
+[ -d "$group" ] || exit 0
+for _ in $(seq 300); do
+    rmdir "$group" 2> /dev/null && exit 0
+    echo 1 > "$group/cgroup.kill"
+    sleep 0.1
+done
+echo "$2" > /xfstests/stuck
+exit 1

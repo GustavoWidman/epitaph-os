@@ -86,6 +86,7 @@ fn parts(kernel: Kernel, kind: BootKind) -> (KernelBuild, Initramfs) {
             | Image::Store
             | Image::Hello
             | Image::Apps
+            | Image::Xfstests
             | Image::Debug
             | Image::Nixos
             | Image::NixosBeside
@@ -201,13 +202,14 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
             .into_iter()
             .filter(|&system| uses(nixos::disk_path(target, system)))
             .collect();
-        let (user, nix, disk, store, hello, apps, debug, services) = (
+        let (user, nix, disk, store, hello, apps, xfstests, debug, services) = (
             needs(Initramfs::User, None),
             needs(Initramfs::Nix, None),
             uses(RootFs::Ext4.image_path(target)) || uses(RootFs::Cairn.image_path(target)),
             uses(store_image_path(target, "store")),
             uses(store_image_path(target, "hello")),
             uses(store_image_path(target, "apps")),
+            uses(store_image_path(target, "xfstests")),
             uses(store_image_path(target, "debug")),
             needs(Initramfs::Services, None),
         );
@@ -219,6 +221,7 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
             || store
             || hello
             || apps
+            || xfstests
             || debug
             || services
             || !systems.is_empty()
@@ -482,6 +485,27 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                     &files(&suites.apps, &binaries),
                     &tools,
                     &paths,
+                )?;
+            }
+            if xfstests {
+                let lib = userspace_dir().join("xfstests/lib");
+                let programs: Vec<(String, PathBuf)> = fs::read_dir(&lib)
+                    .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+                    .map_err(|err| format!("failed to list {}: {err}", lib.display()))?
+                    .into_iter()
+                    .map(|file| {
+                        let name = file.file_name().to_string_lossy().into_owned();
+                        (format!("xfstests/{name}"), file.path())
+                    })
+                    .collect();
+                build_store_disk(
+                    target,
+                    Image::Xfstests.as_str(),
+                    Image::Xfstests.test_deadline(),
+                    &runner,
+                    &files(&suites.xfstests, &binaries),
+                    &programs,
+                    &nix_store::fetch(target.xfstests_env())?,
                 )?;
             }
             if debug {

@@ -1,0 +1,12 @@
+#!/bin/sh
+# systemd-run ... --unit NAME --scope COMMAND...: a control group for each of
+# the tests, as `check` asks systemd for, so that nothing of one outlives it.
+while [ "$1" != --scope ]; do
+    if [ "$1" = --unit ]; then unit=$2; fi
+    shift
+done
+shift
+group=/sys/fs/cgroup/xfstests/$unit
+mkdir -p "$group"
+echo $$ > "$group/cgroup.procs"
+exec "$@"

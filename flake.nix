@@ -122,6 +122,43 @@
           util-linux
           valkey
         ]);
+        # What the xfstests image's disk holds, likewise: the tests, and the
+        # tools that they look for.
+        xfstestsPrograms = storePaths (p: with p; [
+          xfstests
+          acl
+          attr
+          bash
+          bc
+          coreutils
+          diffutils
+          e2fsprogs
+          file
+          findutils
+          fio
+          fsverity-utils
+          gawk
+          getconf
+          gnugrep
+          gnused
+          gnutar
+          gzip
+          keyutils
+          libcap
+          lvm2.bin
+          openssl
+          perl
+          procps
+          psmisc
+          python3
+          quota
+          sqlite
+          thin-provisioning-tools
+          util-linux
+          which
+          xfsprogs
+          xz
+        ]);
         # What the debug image's disk holds, likewise: the debuggers, and
         # programs to use them on.
         debugPrograms = storePaths (p: [ p.bash p.coreutils p.python3 p.gdbHostCpuOnly p.strace ]);
@@ -200,6 +237,8 @@
           export EPITAPH_STORE_AARCH64="${storePrograms "aarch64-linux"}"
           export EPITAPH_APPS_X86_64="${appPrograms "x86_64-linux"}"
           export EPITAPH_APPS_AARCH64="${appPrograms "aarch64-linux"}"
+          export EPITAPH_XFSTESTS_X86_64="${xfstestsPrograms "x86_64-linux"}"
+          export EPITAPH_XFSTESTS_AARCH64="${xfstestsPrograms "aarch64-linux"}"
           export EPITAPH_DEBUG_X86_64="${debugPrograms "x86_64-linux"}"
           export EPITAPH_DEBUG_AARCH64="${debugPrograms "aarch64-linux"}"
           export EPITAPH_HELLO_X86_64="${helloDerivation "x86_64-linux"}"

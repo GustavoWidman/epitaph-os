@@ -99,6 +99,14 @@ impl Target {
         }
     }
 
+    /// The variable naming the programs of the xfstests image.
+    pub(crate) fn xfstests_env(self) -> &'static str {
+        match self {
+            Self::X86_64 => "EPITAPH_XFSTESTS_X86_64",
+            Self::Aarch64 => "EPITAPH_XFSTESTS_AARCH64",
+        }
+    }
+
     /// The variable naming the programs of the apps image.
     pub(crate) fn apps_env(self) -> &'static str {
         match self {
