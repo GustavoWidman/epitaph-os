@@ -42,6 +42,7 @@ pub static KNOWN: &[Known] = &[
         .hooks(OUTPUT | POSTROUTING),
     known("physdev", &[(0, 66)]).of(families::IP),
     known("pkttype", &[(0, 8)]),
+    known("recent", &[(0, 212), (1, 228)]).of(families::IP),
     known("rpfilter", &[(0, 1)])
         .of(families::IP)
         .hooks(PREROUTING),

@@ -296,6 +296,36 @@ impl Budget {
     }
 }
 
+/// What else of the namespace is counted with its rules and sets.
+#[derive(Clone)]
+pub(crate) struct Allowance {
+    budget: Arc<Budget>,
+    limit: usize,
+}
+
+impl Allowance {
+    /// Counts `bytes` for as long as what this returns is there, or fails
+    /// when it is too much.
+    pub fn charge(&self, bytes: usize) -> Option<Charge> {
+        self.budget.change(0, bytes, self.limit).ok()?;
+        Some(Charge {
+            budget: self.budget.clone(),
+            bytes,
+        })
+    }
+}
+
+pub(crate) struct Charge {
+    budget: Arc<Budget>,
+    bytes: usize,
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.budget.used.fetch_sub(self.bytes, Relaxed);
+    }
+}
+
 #[derive(Default)]
 struct State {
     count: u32,
@@ -554,6 +584,14 @@ pub struct Sets {
 impl Sets {
     pub(crate) fn available(&self, old: usize, limit: usize) -> usize {
         limit.saturating_sub(self.budget.used.load(Relaxed).saturating_sub(old))
+    }
+
+    /// The namespace's, where all of it together may take `limit`.
+    pub(crate) fn allowance(&self, limit: usize) -> Allowance {
+        Allowance {
+            budget: self.budget.clone(),
+            limit,
+        }
     }
 
     pub(crate) fn rules(&self, old: usize, new: usize, limit: usize) -> bool {

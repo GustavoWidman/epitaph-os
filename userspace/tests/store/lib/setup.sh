@@ -14,6 +14,8 @@ BASH_PATH=$(package bash)
 COREUTILS_PATH=$(package ls)
 export PATH HOME BASH_PATH COREUTILS_PATH
 fail() { echo "$*"; exit 1; }
+# is <what> <got> <want>
+is() { [ "$2" = "$3" ] || fail "$1: '$2', not '$3'"; }
 
 if [ ! -e /nix/var/nix/gcroots/nix ]; then
     mkdir -p /nix/var/nix/gcroots /etc/nix

@@ -875,6 +875,8 @@ Connections are tracked once a rule asks for it, through `ct`, address translati
 
 The `ipset` tool speaks protocols 6 and 7 over `NETLINK_NETFILTER`. The iptables match `set` (revisions 0 through 4) and target `SET` (0 through 3) refer to a set by the number that `SO_IP_SET` gives them. A rule keeps that number in use, and a swap replaces the contents behind it on every CPU. A list can hold other sets but no lists. The namespace owns the sets and charges them against the ruleset's limit. A packet can add or delete an entry or take a mark, priority or transmit queue from one.
 
+The match `recent` keeps lists of addresses, which `/proc/net/xt_recent` shows and lets the host's root change. Rules that name the same list share it, and it goes with the last of them. As with Linux's defaults it has at most 100 addresses, and forgets the one not seen for longest when a new one comes. Each address has the times of its last 32 packets, or of as many as the largest `--hitcount` needs. The times are in milliseconds since the machine started. Lists count against the ruleset's limit, and a packet whose address finds no memory is dropped.
+
 The hash types are `hash:ip`, `hash:net`, `hash:ip,port`, `hash:net,port`, `hash:ip,port,ip`, `hash:ip,port,net`, `hash:net,net`, `hash:net,iface`, `hash:mac` and `hash:ip,mark`. There are also `bitmap:ip`, `bitmap:ip,mac`, `bitmap:port` and `list:set`. The bitmap types use the same sparse storage as the hash types. Hash order, eviction by `forceadd` and the reported memory size depend on that storage. Each CPU remembers the last lookup of a plain set until a change. Network keys try only prefix lengths present in the set, longest first. A lookup checks a timeout even before the timer returns the space. A dump walks the table a page at a time and may see concurrent changes. One request may expand ranges to at most 1048576 elements. `hash:net,iface` distinguishes a `physdev:` port from a logical interface with the same name.
 
 The `bridge` family sees frames at prerouting, input, forward, output and postrouting. The input and output names are those of the ports. `meta ibrname` and `obrname` give the bridge, and the incoming port has a PVID and VLAN protocol when VLAN filtering is on. The Ethernet payload includes the tag. The network payload starts after it. A rule that asks about a connection enables tracking of bridged IP at priority −200. Rejects at prerouting and input return by the incoming port. `arp` has input and output hooks for this machine's ARP traffic. `ebtables-nft` and `arptables-nft` use the same chains and the xtables extensions of their families. Bridges have the matches for any family besides, and ARP has `MARK`.
@@ -886,7 +888,7 @@ The following facilities are unavailable. Requests for missing modules fail with
 - flowtables and device offload
 - `dup` outside `netdev`, the expressions `tproxy`, `queue`, `synproxy`, `osf`, `secmark`, `tunnel` and `xfrm`, the labels and helpers of `ct`, `rt` for a next hop and `socket cgroupv2`
 - expected connections and the helpers that make them, so active FTP does not come through
-- the `recent` match and the rarer extensions of iptables, and all of `iptables-legacy`
+- the rarer extensions of iptables, and all of `iptables-legacy`
 - `nft monitor trace` and `nfnetlink_queue`
 
 IPv6 fragments are not put together, so a rule sees each alone and its connection is invalid. NFLOG has no batching, sequence numbers or connection attributes.

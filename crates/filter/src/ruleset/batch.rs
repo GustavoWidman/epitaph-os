@@ -23,6 +23,7 @@ use crate::{
     data::{Chains, Value, MOST_DATA},
     expr::{self, Build, Counter, Expression, Kind, Place, Use},
     hooks::Hooks,
+    ipset::Allowance,
     map::Secret,
     set::{flag, Element, Elements, Fixed, Live, Set, Shape},
     wire::{blame, Asker, Attrs, Generic, Refused, Result},
@@ -173,6 +174,8 @@ pub struct Batch<'a> {
     flags: u16,
     reply: Header,
     limits: Limits,
+    /// For what rules keep outside of the ruleset.
+    allowance: Option<Allowance>,
     host: &'a dyn Host,
     secret: Secret,
 }
@@ -426,6 +429,7 @@ impl<'a> Batch<'a> {
     ) -> Batch<'a> {
         let half = || u64::from(host.random()) << 32 | u64::from(host.random());
         let secret = Secret([half(), half()]);
+        let allowance = host.ipsets().map(|sets| sets.allowance(limits.memory));
         let mut limits = limits;
         if let Some(sets) = host.ipsets() {
             limits.memory = sets.available(ruleset.cost, limits.memory);
@@ -454,6 +458,7 @@ impl<'a> Batch<'a> {
                 ..Header::default()
             },
             limits,
+            allowance,
             host,
             secret,
         }
@@ -498,6 +503,10 @@ impl<'a> Batch<'a> {
 
     pub(crate) fn host(&self) -> &dyn Host {
         self.host
+    }
+
+    pub(crate) fn allowance(&self) -> Option<&Allowance> {
+        self.allowance.as_ref()
     }
 
     pub(crate) fn ipsets(&self) -> Option<&crate::ipset::Sets> {

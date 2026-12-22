@@ -91,7 +91,7 @@ pub(crate) const FILTER: [&str; 16] = [
     "nft_socket",
 ];
 /// What the disk boots load on top for the matches and targets of iptables.
-const XTABLES: [&str; 69] = [
+const XTABLES: [&str; 70] = [
     "arpt_mangle",
     "ebt_802_3",
     "ebt_among",
@@ -158,6 +158,7 @@ const XTABLES: [&str; 69] = [
     "xt_owner",
     "xt_physdev",
     "xt_pkttype",
+    "xt_recent",
     "xt_state",
     "xt_statistic",
     "xt_tcpudp",

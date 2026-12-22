@@ -15,6 +15,7 @@ use crate::{
 
 mod bridge;
 mod matches;
+mod recent;
 mod set;
 mod targets;
 
@@ -296,6 +297,12 @@ pub fn parse_match(attrs: &Attrs, build: &mut Build) -> Result<Arc<dyn Expressio
     }
     if attrs.string(NAME, LONGEST + 1)? == Some(b"set") {
         return Ok(Arc::new(set::Rule::parse(
+            Info::parse(matches::KNOWN, attrs, build)?,
+            build,
+        )?));
+    }
+    if attrs.string(NAME, LONGEST + 1)? == Some(b"recent") {
+        return Ok(Arc::new(recent::Rule::parse(
             Info::parse(matches::KNOWN, attrs, build)?,
             build,
         )?));

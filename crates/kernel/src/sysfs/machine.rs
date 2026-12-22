@@ -167,6 +167,7 @@ const BUILTINS: &[&str] = &[
     "xt_owner",
     "xt_physdev",
     "xt_pkttype",
+    "xt_recent",
     "xt_set",
     "xt_state",
     "xt_statistic",

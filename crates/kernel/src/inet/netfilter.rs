@@ -116,6 +116,8 @@ pub struct Netfilter {
     pub logs: filter::nflog::Groups<netlink::NetlinkSocket>,
     pub space: Space,
     pub ipsets: filter::ipset::Sets,
+    /// The lists of the match `recent`.
+    pub recent: filter::recent::Lists,
     /// The timer that takes away what timed out runs.
     sweeping: AtomicBool,
     /// The namespace went.
@@ -407,6 +409,10 @@ impl context::Host for Machine<'_> {
 
     fn ipsets(&self) -> Option<&filter::ipset::Sets> {
         Some(&self.net.netfilter.ipsets)
+    }
+
+    fn recent(&self) -> Option<&filter::recent::Lists> {
+        Some(&self.net.netfilter.recent)
     }
 
     fn now(&self) -> net::Instant {
