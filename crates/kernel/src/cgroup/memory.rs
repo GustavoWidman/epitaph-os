@@ -857,10 +857,9 @@ fn room_for(short: Short, pages: u64, busy: bool) -> Room {
         }
         return Room::Made;
     }
-    // Then even the files that programs use, down to what they run.
-    if matches!(short, Short::Machine) && short.files() > spared {
+    if matches!(short, Short::Machine) {
         let want = usize::try_from(short.excess(pages) + ahead).unwrap_or(usize::MAX);
-        if caches::drop_used(want) > 0 {
+        if last_files(want, short.files() > spared, busy) > 0 {
             return Room::Made;
         }
     }
@@ -903,11 +902,15 @@ fn count_in(group: Id, event: Event) {
 /// that nobody uses. Then, if there are more than `spared` pages of files,
 /// so do those that are mapped and, unless `busy`, those that a disk must
 /// have first. For the machine, a page that is mapped goes only if no program
-/// used it for a while; [`caches::drop_used`] takes the others.
+/// used it for a while, and nobody waits for the disk, which only gets to
+/// work: the rest is for [`last_files`], after swap.
 fn reclaim(short: Short, pages: u64, spared: u64, busy: bool) -> u64 {
     let want = usize::try_from(pages).unwrap_or(usize::MAX);
     let account = short.account();
-    let unused = || caches::reclaim_of(account, want) as u64;
+    let unused = || match account {
+        Some(_) => caches::reclaim_of(account, want) as u64,
+        None => caches::drop_unused(want) as u64,
+    };
     let more = || short.files() > spared;
     let mut taken = unused();
     if taken == 0 && account.is_none() {
@@ -922,7 +925,11 @@ fn reclaim(short: Short, pages: u64, spared: u64, busy: bool) -> u64 {
     if taken == 0 && more() {
         taken = mapped();
     }
-    if taken == 0 && more() && !busy {
+    if account.is_none() {
+        if taken < pages && caches::dirty_pages() >= want {
+            caches::write_back_soon();
+        }
+    } else if taken == 0 && more() && !busy {
         caches::write_back_of(account);
         taken = mapped();
         if taken == 0 {
@@ -1234,6 +1241,27 @@ fn end_one(short: Short) -> Room {
             });
     }
     Room::Soon
+}
+
+/// Drops up to about `want` pages of files when nothing can go to swap, and
+/// returns how many. If there are `more` than those that programs run, that
+/// is, unless `busy`, those that a disk must have first, and then even those
+/// that programs use. At last it goes over all that nobody maps, so that no
+/// process ends while one of them is left.
+fn last_files(want: usize, more: bool, busy: bool) -> usize {
+    let unused = || caches::reclaim_of(None, want);
+    let mut dropped = 0;
+    if more && !busy && caches::dirty_pages() > 0 {
+        caches::write_back_of(None);
+        dropped = unused();
+    }
+    if dropped == 0 && more {
+        dropped = caches::drop_used(want);
+    }
+    if dropped == 0 {
+        dropped = unused();
+    }
+    dropped
 }
 
 /// Tells the kernel's log that `victim`, which has `mm`, ends for the memory

@@ -3,12 +3,19 @@
 //! memory runs low.
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::{
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    time::Duration,
+};
 
 use vfs::PAGE_SIZE;
 
 use super::{cairn, clock::Clocked, ext4, vfat};
-use crate::{cgroup::memory::Account, mm};
+use crate::{
+    cgroup::memory::Account,
+    mm,
+    time::{self, Instant},
+};
 
 const PAGE: u64 = PAGE_SIZE as u64;
 
@@ -42,12 +49,42 @@ pub(super) fn make_room(pages: usize) {
     if stats.free_bytes > stats.total_bytes / 32 {
         return;
     }
-    let want = pages.clamp(LEAST_ROOM, MOST_ROOM);
-    let mut visits = want * VISITS;
-    let dropped = ext4::sweep(want, &mut visits);
-    if dropped < want {
-        cairn::sweep(want - dropped, &mut visits);
+    sweep(pages.clamp(LEAST_ROOM, MOST_ROOM));
+}
+
+/// Drops up to `want` clean file pages that no one maps and that were not
+/// used since the last sweep came by, and returns how many. It looks at some
+/// pages for each that it wants, from where the last sweep ended, so that it
+/// may find none though some could go. Never waits for a lock and allocates
+/// nothing.
+fn sweep(want: usize) -> usize {
+    let mut visits = want.saturating_mul(VISITS);
+    match ext4::sweep(want, &mut visits) {
+        dropped if dropped < want => dropped + cairn::sweep(want - dropped, &mut visits),
+        dropped => dropped,
     }
+}
+
+/// Drops up to about `want` clean file pages that no one maps, and returns
+/// how many. It looks at all of the cache if a [`sweep`] finds none, but not
+/// for a second after that found fewer than it wanted: a large cache whose
+/// pages are all mapped or dirty must not cost its length each time that
+/// memory is short. Waits for spin locks only.
+pub fn drop_unused(want: usize) -> usize {
+    const NOT_FOR: Duration = Duration::from_secs(1);
+    /// When it may look at all of them again, in ns after the start.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dropped = sweep(want);
+    let next = Instant::from_nanos(NEXT.load(Ordering::Relaxed));
+    if dropped > 0 || time::now() < next {
+        return dropped;
+    }
+    let dropped = reclaim_of(None, want);
+    if dropped < want {
+        let next = time::now() + NOT_FOR;
+        NEXT.store(next.as_nanos(), Ordering::Relaxed);
+    }
+    dropped
 }
 
 /// How many pages [`make_room`] frees at least, which pays for the look.
@@ -149,6 +186,13 @@ fn in_turn(want: usize, first: impl Fn(usize) -> usize, second: impl Fn(usize) -
 pub fn write_back_of(account: Option<&Account>) {
     ext4::write_back_of(account);
     cairn::write_back_of(account);
+}
+
+/// Has the flushers write every file back now, for a caller that does not
+/// wait for them.
+pub fn write_back_soon() {
+    ext4::kick_all();
+    cairn::kick_all();
 }
 
 /// Writes back and commits every mounted filesystem, as `sync` asks.

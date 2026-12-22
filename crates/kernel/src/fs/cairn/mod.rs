@@ -734,6 +734,13 @@ pub(super) fn write_back_of(account: Option<&Account>) {
     }
 }
 
+/// See [`super::caches::write_back_soon`].
+pub(super) fn kick_all() {
+    for shared in mounted() {
+        shared.kick();
+    }
+}
+
 /// Writes back and commits every mounted volume, as `sync` asks.
 pub(super) fn sync_all() {
     for shared in mounted() {
