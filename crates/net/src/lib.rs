@@ -38,6 +38,7 @@ pub mod icmp;
 pub mod ip;
 pub mod neighbor;
 pub mod netlink;
+pub mod pile;
 pub mod route;
 pub mod slaac;
 pub mod source;

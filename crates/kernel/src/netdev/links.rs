@@ -151,7 +151,7 @@ pub fn add(
     let below = port.below();
     for lower in &below {
         let link = lower.link().ok_or(Errno::ENODEV)?;
-        if above::depth(port) > MOST_LAYERS {
+        if above::under(port).longest() > MOST_LAYERS {
             return Err(Errno::EMLINK);
         }
         let over = lower.above();
@@ -225,13 +225,14 @@ pub fn enslave(interface: &Interface, master: &Interface) -> Result<(), Errno> {
     if above::bridge_of(port).is_some() {
         return Err(Errno::ELOOP);
     }
-    if above::stands_on(port, &master.port) {
+    let under = above::under(port);
+    if under.contains(&master.port) {
         return Err(Errno::EBUSY);
     }
     if port.above().is_some_and(|above| !above.macvlans.is_empty()) {
         return Err(Errno::EBUSY);
     }
-    if above::depth(port) + 1 + above::height(&master.port) > MOST_LAYERS {
+    if under.longest() + above::over(&master.port).longest() > MOST_LAYERS {
         return Err(Errno::EMLINK);
     }
     let number = bridge.add(port)?;

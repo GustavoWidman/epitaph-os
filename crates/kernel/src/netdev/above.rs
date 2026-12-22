@@ -11,6 +11,7 @@ use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::Ordering;
 
 use abi::Errno;
+use net::pile::Reach;
 
 use super::{
     backlog, bridge::Bridge, config::Membership, ethernet, flags, macvlan, vlan::Vlan, Count,
@@ -86,6 +87,26 @@ impl Port {
             What::Macvlan(macvlan) => alloc::vec![macvlan.lower.clone()],
             What::Bridge(bridge) => bridge.members(),
             _ => Vec::new(),
+        }
+    }
+
+    /// Shows `visit` the ports this one stands on.
+    fn each_below(&self, visit: &mut dyn FnMut(&Port)) {
+        match self.what() {
+            What::Vlan(vlan) => visit(&vlan.lower),
+            What::Macvlan(macvlan) => visit(&macvlan.lower),
+            What::Bridge(bridge) => {
+                let layout = bridge.layout();
+                layout.members.iter().for_each(|m| visit(&m.port));
+            }
+            _ => {}
+        }
+    }
+
+    /// Shows `visit` the ports that stand on this one.
+    fn each_above(&self, visit: &mut dyn FnMut(&Port)) {
+        if let Some(above) = self.above() {
+            above.all().for_each(|port| visit(port));
         }
     }
 }
@@ -182,22 +203,16 @@ pub(super) fn ask_below(port: &Port, membership: Membership, more: bool) {
     }
 }
 
-/// How many interfaces are below `port` at the deepest, itself included.
-pub(super) fn depth(port: &Port) -> usize {
-    let below = port.below();
-    1 + below.iter().map(|port| depth(port)).max().unwrap_or(0)
+/// What `port` stands on, however far down, and itself. What stands where
+/// must not change meanwhile.
+pub(super) fn under(port: &Port) -> Reach<Port> {
+    Reach::of(port, &Port::each_below)
 }
 
-/// How many interfaces are above `port` at the highest.
-pub(super) fn height(port: &Port) -> usize {
-    let above = port.above();
-    let above = above.iter().flat_map(|above| above.all());
-    above.map(|port| 1 + height(port)).max().unwrap_or(0)
-}
-
-/// Whether `port` is `other` or stands on it.
-pub(super) fn stands_on(port: &Port, other: &Port) -> bool {
-    core::ptr::eq(port, other) || port.below().iter().any(|port| stands_on(port, other))
+/// What stands on `port`, however far up, and itself. What stands where must
+/// not change meanwhile.
+pub(super) fn over(port: &Port) -> Reach<Port> {
+    Reach::of(port, &Port::each_above)
 }
 
 /// The bridge `port` is the interface of.
