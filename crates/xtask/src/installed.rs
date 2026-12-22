@@ -10,7 +10,7 @@ use crate::commands::{package, Flavor};
 use crate::disk::{add_esp, write_disk, write_file, Size, MIB};
 use crate::image::systemd_boot_path;
 use crate::initramfs::build_disk_initramfs;
-use crate::linux_modules::{self, DISK, FILTER, XTABLES};
+use crate::linux_modules;
 use crate::nix_store::{self, closure, registration};
 use crate::nixos::{DIRECTORIES, PROGRAMS};
 use crate::platform::Target;
@@ -40,7 +40,7 @@ pub(crate) fn build(target: Target, flavor: Flavor) -> Result<(), String> {
     let _ = fs::remove_dir_all(&dir);
     let programs = dir.join("epitaph");
     package(target, &[], flavor, &programs)?;
-    let mut modules = [&DISK[..], &FILTER, &XTABLES].concat();
+    let mut modules = linux_modules::disk(target);
     modules.push("efivarfs");
     let modules = linux_modules::modules(target, &modules)?;
     let initramfs = build_disk_initramfs(target, "installed-linux", &modules)?;
