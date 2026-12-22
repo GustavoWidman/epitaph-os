@@ -179,6 +179,15 @@ fn operation(client: u64, name: Name, member: &str, args: &[Value]) -> Result<Ev
                 signal: *signal,
             })
         }
+        ("QueueSignal", [Str(whom), I32(signal), I32(value)]) => {
+            return Ok(Event::QueueSignal {
+                client,
+                name,
+                whom: KillWhom::parse(whom).map_err(refused)?,
+                signal: *signal,
+                value: *value,
+            })
+        }
         ("Ref" | "Unref", []) => {
             return Ok(Event::Reference {
                 client,
@@ -434,8 +443,8 @@ impl<F: Files> Manager<F> {
                         // Loading it here would put the collected name back
                         // in GetUnit and ListUnits as a missing unit.
                         let known_only = match method {
-                            "KillUnit" | "ResetFailedUnit" | "UnrefUnit" | "FreezeUnit"
-                            | "ThawUnit" => true,
+                            "KillUnit" | "QueueSignalUnit" | "ResetFailedUnit" | "UnrefUnit"
+                            | "FreezeUnit" | "ThawUnit" => true,
                             "StopUnit" => name.kind() == Kind::Scope,
                             _ => false,
                         };
@@ -523,9 +532,8 @@ impl<F: Files> Manager<F> {
             return Ok(owner);
         }
         let error = match method {
-            "GetUnit" | "ResetFailedUnit" | "KillUnit" | "FreezeUnit" | "ThawUnit" => {
-                Error::NoSuchUnit
-            }
+            "GetUnit" | "ResetFailedUnit" | "KillUnit" | "QueueSignalUnit" | "FreezeUnit"
+            | "ThawUnit" => Error::NoSuchUnit,
             _ => Error::InvalidArgs,
         };
         Name::parse(name).ok_or_else(|| (error, "Invalid unit name.".into()))
