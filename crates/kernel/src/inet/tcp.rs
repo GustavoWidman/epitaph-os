@@ -2336,7 +2336,7 @@ impl TcpSocket {
             let Phase::Connected(connection) = &mut state.phase else {
                 return false;
             };
-            if syn && connection.time_wait_accepts(segment) {
+            if syn && connection.time_wait_accepts(now(), segment) {
                 let events = connection.abort(&mut out.from(sender));
                 let after = self.after(&mut state, events);
                 drop(state);
