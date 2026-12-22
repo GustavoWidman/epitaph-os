@@ -5,6 +5,7 @@ mod common;
 use common::world::World;
 use dbus::{Message, Value as BusValue};
 use unit::bus::{Caller, Dispatch as BusDispatch};
+use unit::dynamic::DynamicUsers;
 use unit::json::{self, Value};
 use unit::manager::Event;
 use unit::name::Name;
@@ -528,4 +529,83 @@ fn caller_authorization_and_varlink_errors() {
             ),
         ])
     );
+}
+
+#[test]
+fn a_dynamic_user_is_found_by_name_and_number() {
+    let mut users = DynamicUsers::default();
+    let ask = |users: &DynamicUsers, method: &str, parameters: &str, more: bool| {
+        let raw = format!(
+            r#"{{"method":"io.systemd.UserDatabase.{method}","parameters":{{{parameters}}},"more":{more}}}"#
+        );
+        let request = Request::parse(raw.as_bytes()).unwrap();
+        match unit::varlink::users::dispatch(&request, users) {
+            Some(Dispatch::Reply(reply)) => {
+                assert!(!reply.subscribe);
+                String::from_utf8(reply.bytes).unwrap()
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    let service = r#""service":"io.systemd.DynamicUser""#;
+    let error = |name: &str| format!("{{\"error\":\"io.systemd.UserDatabase.{name}\"}}\0");
+    let none = error("NoRecordFound");
+    assert_eq!(ask(&users, "GetUserRecord", service, true), none);
+
+    let a = users.take("a", &Name::new("a.service"), |_| false).unwrap();
+    let b = users.take("b", &Name::new("b.service"), |_| false).unwrap();
+    let user = |name: &str, id: u32| {
+        format!(
+            concat!(
+                r#"{{"parameters":{{"record":{{"userName":"{name}","uid":{id},"gid":{id},"#,
+                r#""realName":"Dynamic User","homeDirectory":"/","shell":"/sbin/nologin","#,
+                r#""locked":true,"service":"io.systemd.DynamicUser","disposition":"dynamic"}}}}"#
+            ),
+            name = name,
+            id = id
+        )
+    };
+    let by_id = format!(r#""uid":{a},{service}"#);
+    let found = format!("{}}}\0", user("a", a));
+    assert_eq!(ask(&users, "GetUserRecord", &by_id, false), found);
+    let by_name = format!(r#""uid":null,"userName":"a",{service}"#);
+    assert_eq!(ask(&users, "GetUserRecord", &by_name, false), found);
+    let both = format!(r#""uid":{b},"userName":"a",{service}"#);
+    let conflict = error("ConflictingRecordFound");
+    assert_eq!(ask(&users, "GetUserRecord", &both, false), conflict);
+    let missing = format!(r#""userName":"c",{service}"#);
+    assert_eq!(ask(&users, "GetUserRecord", &missing, false), none);
+
+    let group = format!(r#""gid":{b},{service}"#);
+    let group = ask(&users, "GetGroupRecord", &group, false);
+    assert!(group.contains(&format!(
+        r#""groupName":"b","description":"Dynamic Group","gid":{b}"#
+    )));
+    let member = format!(r#""userName":"a",{service}"#);
+    assert_eq!(ask(&users, "GetMemberships", &member, true), none);
+
+    // All of them, the last of which says that it is.
+    let all = ask(&users, "GetUserRecord", service, true);
+    let expected = format!(
+        "{},\"continues\":true}}\0{}}}\0",
+        user("a", a),
+        user("b", b)
+    );
+    assert_eq!(all, expected);
+    let once = ask(&users, "GetUserRecord", service, false);
+    assert!(once.contains("org.varlink.service.ExpectedMore"));
+
+    let other = r#""service":"io.systemd.Multiplexer""#;
+    assert_eq!(
+        ask(&users, "GetUserRecord", other, true),
+        error("BadService")
+    );
+    for wrong in ["", r#""uid":4294967296"#, r#""uid":"1""#, r#""name":"a""#] {
+        let parameters = match wrong {
+            "" => String::new(),
+            _ => format!("{wrong},{service}"),
+        };
+        let reply = ask(&users, "GetUserRecord", &parameters, false);
+        assert!(reply.contains(ERROR_INVALID_PARAMETER), "{wrong}: {reply}");
+    }
 }
