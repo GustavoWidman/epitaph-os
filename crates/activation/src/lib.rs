@@ -419,8 +419,10 @@ impl Plan {
         };
         // A script can change even the persistent files of this generation.
         // So can its program.
-        let changed =
-            changed || self.post_boot.is_some() || self.steps.iter().any(|s| s.script.is_some());
+        let changed = changed
+            || self.post_boot.is_some()
+            || self.steps.iter().any(|s| s.script.is_some())
+            || self.etc_is_foreign(root)?;
         if changed {
             remove(&stamp)?;
         }
@@ -514,6 +516,18 @@ impl Plan {
         Ok(changed)
     }
 
+    /// Whether another system activated its own /etc after this one, as
+    /// NixOS does when a machine runs both. It leaves the stamp alone.
+    fn etc_is_foreign(&self, root: &Path) -> io::Result<bool> {
+        for entry in self.persistent.iter().filter(|e| e.path == "/etc/static") {
+            if let Action::Link { source } = &entry.action {
+                let link = fs::read_link(destination(root, &entry.path)?);
+                return Ok(link.ok().as_deref() != Some(Path::new(source)));
+            }
+        }
+        Ok(false)
+    }
+
     // Keep a list of managed leaves. Never sweep unrelated files such as
     // host keys, machine-id or the machine's configuration.
     fn clean_etc(&self, root: &Path) -> io::Result<()> {
@@ -539,8 +553,46 @@ impl Plan {
                 }
             }
         }
+        if names.contains("/etc/static") {
+            // What NixOS's own activation put there: it lists its copies, and
+            // its links are those into /etc/static.
+            let copies = fs::read_to_string(root.join("etc/.clean")).unwrap_or_default();
+            for name in copies.lines() {
+                let path = format!("/etc/{name}");
+                if !names.contains(path.as_str()) {
+                    remove(&destination(root, &path)?)?;
+                }
+            }
+            remove_static(&root.join("etc"), "/etc", &names)?;
+        }
         write(&index, &serde_json::to_vec(&names)?, None)
     }
+}
+
+/// Removes the links into /etc/static below `dir`, which is `name`, that
+/// `names` does not have.
+fn remove_static(dir: &Path, name: &str, names: &BTreeSet<&str>) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let Some(file) = entry
+            .file_name()
+            .to_str()
+            .map(|file| format!("{name}/{file}"))
+        else {
+            continue;
+        };
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            remove_static(&path, &file, names)?;
+        } else if kind.is_symlink()
+            && fs::read_link(&path)?.starts_with("/etc/static")
+            && !names.contains(file.as_str())
+        {
+            remove(&path)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -682,6 +734,60 @@ mod tests {
         let (_, problems) = boot('c').unwrap();
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(stamp.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn nixos_activates_between_boots() {
+        let root = std::env::temp_dir().join(format!("activation-nixos-{}", std::process::id()));
+        fs::create_dir_all(root.join("etc")).unwrap();
+        let etc = |name: &str| root.join("etc").join(name);
+        let boot = || {
+            let digest = "a".repeat(64);
+            let input = json!({
+                "version": 1, "mounts": [], "store": [], "parameters": {},
+                "persistent": [
+                    {"op":"link","path":"/etc/static","source":"/nix/store/epitaph-etc"},
+                    {"op":"link","path":"/etc/fstab","source":"/etc/static/fstab"}
+                ],
+                "volatile": [], "systemLinks": []
+            });
+            let data = format!("{digest}\n{input}");
+            let (hash, plan) = parse(&data).unwrap();
+            plan.apply(
+                &root,
+                Path::new("/system"),
+                hash,
+                &|_, _| panic!(),
+                &mut Vec::new(),
+            )
+            .unwrap()
+        };
+        assert!(boot());
+        assert!(!boot());
+
+        replace(&etc("static"), |tmp| symlink("/nix/store/nixos-etc", tmp)).unwrap();
+        fs::create_dir(etc("ssh")).unwrap();
+        symlink("/etc/static/ssh/config", etc("ssh/config")).unwrap();
+        symlink("/run/systemd/resolve/stub", etc("resolv.conf")).unwrap();
+        fs::write(etc("copied"), "").unwrap();
+        fs::write(etc("host-key"), "").unwrap();
+        fs::write(etc(".clean"), "copied\nfstab\n").unwrap();
+        assert!(boot());
+        assert_eq!(
+            fs::read_link(etc("static")).unwrap(),
+            Path::new("/nix/store/epitaph-etc")
+        );
+        for (name, kept) in [
+            ("ssh/config", false),
+            ("copied", false),
+            ("fstab", true),
+            ("resolv.conf", true),
+            ("host-key", true),
+        ] {
+            assert_eq!(fs::symlink_metadata(etc(name)).is_ok(), kept, "{name}");
+        }
+        assert!(!boot());
         fs::remove_dir_all(root).unwrap();
     }
 
