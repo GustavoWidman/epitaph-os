@@ -52,10 +52,10 @@ umount /run/theirs/mount
 
 # A FIFO without a reader does not hold up the lines after it.
 mkfifo /run/pipe
-printf 'w /run/pipe - - - - text\nf /run/after - - - - text\n' > /tmp/pipe.conf
+printf 'w /run/pipe - - - - text\nf /run/piped - - - - text\n' > /tmp/pipe.conf
 timeout 10 systemd-tmpfiles --create /tmp/pipe.conf 2> /dev/null
 [ $? != 124 ] || fail "it waits for a reader"
-same "the line after the FIFO" "$(cat /run/after)" text
+same "the line after the FIFO" "$(cat /run/piped)" text
 
 echo 'd /tmp/trial-ep 0750 9987 9987 -' > /tmp/e.conf
 systemd-tmpfiles --create /tmp/e.conf || fail "numeric owner"

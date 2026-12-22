@@ -495,10 +495,14 @@ impl Run<'_> {
                 let found = fs::symlink_metadata(path)?;
                 // It may be reached through a link of root's.
                 let follow = found.is_symlink() && found.uid() == 0;
+                // A FIFO in the place of the file has nobody at its other
+                // end, and PID 1 does not wait for one.
+                let flags = libc::O_NONBLOCK | libc::O_NOCTTY;
+                let flags = flags | if follow { 0 } else { libc::O_NOFOLLOW };
                 let mut file = OpenOptions::new()
                     .append(item.force)
                     .write(true)
-                    .custom_flags(if follow { 0 } else { libc::O_NOFOLLOW })
+                    .custom_flags(flags)
                     .open(path)?;
                 let text = item.argument.as_deref().unwrap_or_default();
                 file.write_all(text.as_bytes())?;

@@ -132,6 +132,16 @@ fn removing_leaves_what_other_lines_are_about() {
 }
 
 #[test]
+fn writing_does_not_wait_for_a_reader() {
+    let root = scratch("fifo");
+    let name = c_string(&root.join("fifo").to_string_lossy());
+    // SAFETY: `name` outlives the call.
+    check(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }).unwrap();
+    assert_eq!(apply(&root, "w /fifo - - - - text").len(), 1);
+    held::remove(&root).unwrap();
+}
+
+#[test]
 fn cleaning_can_keep_the_first_level() {
     let root = scratch("level");
     fs::create_dir_all(root.join("t/a/b")).unwrap();
