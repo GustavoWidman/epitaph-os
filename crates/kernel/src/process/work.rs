@@ -34,8 +34,9 @@ use crate::{
 pub enum By {
     /// The thread it was left for.
     Owner,
-    /// The same as it ends: it says what is over, and begins nothing, as
-    /// others could keep it busy for good.
+    /// The same as it ends or runs another program: it says what is over, and
+    /// begins nothing, as others could keep it busy for good, and as the next
+    /// program may have privileges that this one has not.
     Leaver,
     /// A kernel thread, as the owner has ended.
     Kernel,
@@ -264,15 +265,11 @@ pub fn attend<T>(head: &Head, mut ready: impl FnMut() -> Option<T>) -> T {
 }
 
 /// Waits for the transfers under way that need the calling thread, and does
-/// the work they leave.
-pub(super) fn settle() {
-    settle_by(By::Owner);
-}
-
-fn settle_by(by: By) {
+/// the work they leave without beginning what was to follow it.
+pub fn settle() {
     let current = current();
     let queue = &current.thread().work;
-    while run_by(by) || queue.expected.load(Ordering::Acquire) > 0 {
+    while run_by(By::Leaver) || queue.expected.load(Ordering::Acquire) > 0 {
         let ready =
             || (queue.has_any() || queue.expected.load(Ordering::Acquire) == 0).then_some(());
         poll::block(None, None, ready).expect("nothing interrupts it");
@@ -283,7 +280,7 @@ fn settle_by(by: By) {
 /// the kernel's to do.
 pub(super) fn finish() {
     loop {
-        settle_by(By::Leaver);
+        settle();
         if current().thread().work.close() {
             return;
         }

@@ -6,7 +6,7 @@ use abi::{uring::*, Errno};
 use uring::cancel::Target;
 
 use super::{request::Request, Result, Ring};
-use crate::{syscall::time::deadline_after, uaccess};
+use crate::{sched::Task, syscall::time::deadline_after, uaccess};
 
 impl Ring {
     /// The first request under way that `is_meant`, among those with this
@@ -39,6 +39,20 @@ impl Ring {
             let _ = request.cancel();
         }
         !meant.is_empty()
+    }
+
+    /// Ends every request of `owner`, the calling thread, that can be, and has
+    /// the others end once they can.
+    pub(super) fn abandon_everything(&self, owner: &Arc<Task>) {
+        for request in self.find_all(None, |request| Arc::ptr_eq(request.owner(), owner)) {
+            request.abandon();
+        }
+    }
+
+    /// Whether anything that `owner` asked for is not over.
+    pub(super) fn has_some_of(&self, owner: &Arc<Task>) -> bool {
+        let is_its = |request: &Request| Arc::ptr_eq(request.owner(), owner);
+        self.has_deferred_of(owner) || self.find(None, is_its).is_some()
     }
 
     /// Cancels what the arguments of an `ASYNC_CANCEL` or of a synchronous

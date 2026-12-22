@@ -585,6 +585,14 @@ impl Request {
         Ok(is_counted.into())
     }
 
+    /// Cancels the request for its thread, which makes none any more: also one
+    /// that has run out does not begin again.
+    pub(super) fn abandon(self: &Arc<Self>) {
+        if self.cancel() == Err(Errno::EALREADY) {
+            self.state.fetch_or(CANCELLED, Ordering::AcqRel);
+        }
+    }
+
     /// Whether it is a timeout that was cancelled, and of which only the result
     /// is yet to come.
     pub(super) fn is_called_off(&self) -> bool {
