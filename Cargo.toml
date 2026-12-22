@@ -50,6 +50,7 @@ members = [
   "crates/swap",
   "crates/screen",
   "crates/scsi",
+  "crates/spcr",
   "crates/translate",
   "crates/tty",
   "crates/uevent",
