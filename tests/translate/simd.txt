@@ -135,11 +135,13 @@ smlal ed0dda558ac10627
 smlsl 216d9ab708e95564
 smov 56eaf7ef4418e7bd
 smull c8d31dbfea280184
+sqabs 57883b1459e770ed
 sqadd c872de57e3767d7c
 sqdmlal 54e941db74f41e2c
 sqdmlsl fa0e1525b52219de
 sqdmulh 8f6036b53bfaa468
 sqdmull cf4d68d1a1d8eeac
+sqneg aced04a278bdc51d
 sqrdmulh 0813d2960a57872f
 sqrshl d51d426b391e5e04
 sqrshrn 478b1082e7fc07eb
@@ -164,6 +166,7 @@ ssubl 1c108781b24ad5f4
 ssubw fb1fa1bf989df242
 sub 0de877d0a0f9b70e
 subhn 44f3c639ae048a57
+suqadd 08188091d03ceb7c
 tbl 64f79e646545b63d
 tbx 07658ef189ee5a20
 trn1 faaab81205324451
@@ -206,6 +209,7 @@ ursra 84cf53041b0daee4
 ushl a3414b4b30a8e740
 ushll 26f87f2161c20ff8
 ushr 226d3a6284be2cf0
+usqadd db830703b3c0ed7f
 usra 8e6e6d22dfd8e939
 usubl 4002640cb180ebbd
 usubw f507616027c3870f
