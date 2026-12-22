@@ -1,5 +1,6 @@
 //! Layouts specific to [`Personality::LinuxAarch64`](crate::Personality::LinuxAarch64).
 
+pub mod cache;
 pub mod hwcap;
 
 use crate::ipc::IpcPerm;

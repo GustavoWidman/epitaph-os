@@ -1,9 +1,15 @@
+use abi::aarch64::cache::{self, DIC};
 use abi::aarch64::hwcap::{Register::*, Registers, Source, FEATURES};
 use abi::AuxType;
+use cases::memory::{Region, MAP_ANONYMOUS, MAP_PRIVATE};
 use std::arch::asm;
-use std::fs;
+use std::ffi::c_int;
+use std::{fs, mem};
 
 pub const FIELD: &str = "Features";
+
+/// `CTR_EL0.IDC`: the data caches need no cleaning before new code runs.
+const IDC: u64 = 1 << 28;
 
 fn auxv() -> [u64; 3] {
     unsafe extern "C" {
@@ -65,7 +71,42 @@ fn registers(section: &str) -> Registers {
     ids
 }
 
+/// What `CTR_EL0` tells of the caches holds for the CPU, and code that is
+/// written over other code runs once what it asks for is done.
+fn check_caches() {
+    let (ctr, midr): (u64, u64);
+    // SAFETY: a program may read both.
+    unsafe { asm!("mrs {}, ctr_el0", "mrs {}, midr_el1", out(reg) ctr, out(reg) midr) };
+    let shown = cache::for_programs(ctr, midr);
+    assert_eq!(ctr, shown, "CTR_EL0 of a CPU with MIDR {midr:#x}");
+
+    const READ_WRITE_RUN: c_int = 7;
+    let page = Region::map(1, READ_WRITE_RUN, MAP_PRIVATE | MAP_ANONYMOUS, -1).unwrap();
+    let code = page.at;
+    // SAFETY: the page holds the function alone, whose lines the caches are
+    // told of.
+    unsafe {
+        let function: extern "C" fn() -> u32 = mem::transmute(code);
+        for value in 0..1000u32 {
+            // movz w0, value; ret
+            code.cast::<[u32; 2]>()
+                .write_volatile([0x5280_0000 | value << 5, 0xd65f_03c0]);
+            if ctr & IDC == 0 {
+                asm!("dc cvau, {}", in(reg) code);
+            }
+            asm!("dsb ish");
+            if ctr & DIC == 0 {
+                asm!("ic ivau, {}", "dsb ish", in(reg) code);
+            }
+            asm!("isb");
+            assert_eq!(function(), value);
+        }
+    }
+    page.unmap(0..1);
+}
+
 pub fn check(section: &str, flags: &[&str]) -> Registers {
+    check_caches();
     let words = auxv();
     assert_ne!(words[0] & (1 << 11), 0);
     let ids = registers(section);

@@ -380,16 +380,18 @@ impl RegisterRead {
 
 /// Reads an ID register for the program and takes it past the instruction,
 /// if `read` is of one. `HWCAP_CPUID` promises that, and glibc and Go's
-/// runtime rely on it.
+/// runtime rely on it. `CTR_EL0` traps only where programs are not to see it
+/// as it is.
 fn read_id(frame: &mut TrapFrame, read: Option<RegisterRead>) -> bool {
-    let Some(RegisterRead {
-        from: (3, 0, 0, crm, op2),
-        to,
-    }) = read
-    else {
+    let Some(RegisterRead { from, to }) = read else {
         return false;
     };
-    let Some(value) = super::features::read_id(crm, op2) else {
+    let value = match from {
+        (3, 0, 0, crm, op2) => super::features::read_id(crm, op2),
+        (3, 3, 0, 0, 1) => Some(super::control::cache_type()),
+        _ => None,
+    };
+    let Some(value) = value else {
         return false;
     };
     if let Some(register) = frame.x.get_mut(to) {
