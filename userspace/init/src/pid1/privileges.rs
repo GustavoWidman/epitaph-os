@@ -52,7 +52,6 @@ impl Identity {
                     problem: format!("find the user {name}"),
                 })
             }
-            None if exec.dynamic_user => Some(dynamic(unit.as_str())?),
             None if exec.pam_name.is_some() => users::user("root"),
             None => None,
         };

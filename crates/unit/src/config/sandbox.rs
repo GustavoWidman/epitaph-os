@@ -5,8 +5,8 @@ use std::fmt;
 
 use super::exec::{DirectoryKind, Exec, Preserve};
 use super::{flag, Outcome, Scope};
-use crate::name::normalize_path;
-use crate::{value, words};
+use crate::name::{normalize_path, Name};
+use crate::{dynamic, value, words};
 
 /// `PrivateTmp=`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -766,10 +766,18 @@ impl Namespace {
 impl Exec {
     /// Applies what the sandboxing settings imply for each other and for the
     /// capabilities. `default_dependencies` says whether the unit waits for
-    /// `/var` to be mounted, or `var_mounted` that it does so on its own.
-    pub(super) fn settle_sandbox(&mut self, default_dependencies: bool, var_mounted: bool) {
+    /// `/var` to be mounted, or `var_mounted` that it does so on its own. A
+    /// user that exists only while the unit `name` runs has the name of it.
+    pub(super) fn settle_sandbox(
+        &mut self,
+        name: &Name,
+        default_dependencies: bool,
+        var_mounted: bool,
+    ) {
         let sandbox = &mut self.sandbox;
         if self.dynamic_user {
+            let user = self.user.get_or_insert_with(|| dynamic::user_name(name));
+            self.group.get_or_insert_with(|| user.clone());
             // Nothing the user owns may outlive the service: the next one
             // may get the same id.
             if sandbox.private_tmp == PrivateTmp::No {
