@@ -11,10 +11,13 @@ use crate::value::{Usec, SEC};
 use crate::zone::civil;
 
 mod attribution;
-pub use attribution::Attribution;
+pub use attribution::{Attribution, Description};
 
 mod backlog;
 pub use backlog::Backlog;
+
+mod process;
+pub use process::Process;
 
 /// The longest message kept; the rest of a longer one is cut off.
 pub const LINE_MAX: usize = 48 * 1024;
@@ -185,9 +188,11 @@ pub struct Entry {
 
 /// Native fields borrow the input through admission. For other transports
 /// the entry itself holds the full message until it goes into the ring.
+/// What is known of the sender's process goes to the files and not there.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Record<'a> {
     pub entry: Entry,
+    pub process: Option<Rc<Process>>,
     native: Vec<(&'a str, &'a [u8])>,
     /// The sender wants the console to have it as well, as with
     /// `StandardOutput=journal+console`.
@@ -198,6 +203,7 @@ impl From<Entry> for Record<'_> {
     fn from(entry: Entry) -> Self {
         Self {
             entry,
+            process: None,
             native: Vec::new(),
             console: false,
         }
@@ -237,7 +243,10 @@ impl Record<'_> {
         if !self.native.iter().any(|(name, _)| *name == "PRIORITY") {
             emit("PRIORITY", decimal(&mut buf, entry.priority));
         }
-        entry.metadata(identity, emit);
+        entry.metadata(identity, &mut emit);
+        if let Some(process) = &self.process {
+            process.fields(emit);
+        }
     }
 }
 
@@ -990,6 +999,7 @@ pub fn native(mut rest: &[u8]) -> Option<(Record<'_>, &[u8])> {
     (!native.is_empty()).then_some((
         Record {
             entry,
+            process: None,
             native,
             console: false,
         },

@@ -8,7 +8,7 @@ use unit::config::exec::LogRate;
 use unit::config::{EmergencyAction, JobMode};
 use unit::journal::{
     kernel, matches, native, prefixed, syslog, Entry, Filter, Id, Identity, Journal, Lines, Origin,
-    Output, Record, Sender, SourceTime, StreamHeader, Transport, LINE_MAX,
+    Output, Process, Record, Sender, SourceTime, StreamHeader, Transport, LINE_MAX,
 };
 use unit::journalctl::Reading;
 use unit::manager::{Action, Clock, Event, JobResult, Pid, Request};
@@ -498,7 +498,7 @@ fn native_framing_keeps_binary_values_and_separates_entries() {
 #[test]
 fn only_authenticated_metadata_can_identify_the_sender() {
     let name = "A".repeat(64);
-    let data = format!("_UID=0\n_PID=1\n_SYSTEMD_UNIT=other\nUNIT=other\na=x\nB!=x\n3D=x\n=x\n{name}A=x\n{name}=ok\n");
+    let data = format!("_UID=0\n_PID=1\n_SYSTEMD_UNIT=other\n_COMM=other\nUNIT=other\na=x\nB!=x\n3D=x\n=x\n{name}A=x\n{name}=ok\n");
     let (mut record, _) = native(data.as_bytes()).unwrap();
     record.entry.origin = Origin::Process(Sender {
         pid: 23,
@@ -506,6 +506,11 @@ fn only_authenticated_metadata_can_identify_the_sender() {
         gid: 25,
     });
     record.entry.unit = Some("actual".into());
+    let mut process = Process::default();
+    process.set_program(b"cat\n", b"/bin/cat", b"cat\0-n\0");
+    process.set_group("/system.slice/actual");
+    process.set_invocation("efefefefefefefefefefefefefefefef");
+    record.process = Some(process.into());
     assert_eq!(
         fields(&record),
         [
@@ -520,7 +525,13 @@ fn only_authenticated_metadata_can_identify_the_sender() {
             "_PID=23",
             "_UID=24",
             "_GID=25",
-            "_SYSTEMD_UNIT=actual"
+            "_SYSTEMD_UNIT=actual",
+            "_COMM=cat",
+            "_EXE=/bin/cat",
+            "_CMDLINE=cat -n",
+            "_SYSTEMD_CGROUP=/system.slice/actual",
+            "_SYSTEMD_SLICE=system.slice",
+            "_SYSTEMD_INVOCATION_ID=efefefefefefefefefefefefefefefef"
         ]
         .map(|s| s.as_bytes().to_vec())
     );

@@ -92,8 +92,19 @@ fn check_watches() {
     }
 }
 
+/// Sends a packet to the journal, which looks at the process while it stays.
+fn say(packet: &str) {
+    let socket = std::os::unix::net::UnixDatagram::unbound().unwrap();
+    socket.connect("/run/systemd/journal/socket").unwrap();
+    socket.send(packet.as_bytes()).unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(1));
+}
+
 fn main() {
     let args: Vec<_> = std::env::args().collect();
+    if args[1] == "say" {
+        return say(&args[2]);
+    }
     let (dir, reader) = (&args[1], &args[2]);
     assert!(run(reader, &["--version"]).starts_with(b"systemd 262 "));
     let identity = Identity {

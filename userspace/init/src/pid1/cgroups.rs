@@ -458,20 +458,28 @@ fn remove(path: &str) -> io::Result<()> {
 
 /// The unit whose group a process is in.
 pub fn unit_of(pid: Pid) -> Option<Name> {
+    unit_in(&path_of(pid)?)
+}
+
+/// The path of the group of a process below the root of them all.
+pub fn path_of(pid: Pid) -> Option<String> {
     // Read through the unified hierarchy line without statting procfs
     // or reading again for EOF. Only journal attribution caches a sample.
     let file = File::open(format!("/proc/{pid}/cgroup")).ok()?;
     let mut reader = BufReader::with_capacity(512, file);
     let mut line = String::new();
-    let path = loop {
+    loop {
         line.clear();
         if reader.read_line(&mut line).ok()? == 0 {
             return None;
         }
         if let Some(path) = line.strip_prefix("0::") {
-            break path.trim_end_matches('\n');
+            return Some(path.trim_end_matches('\n').to_string());
         }
-    };
+    }
+}
+
+pub fn unit_in(path: &str) -> Option<Name> {
     // The first component that is no slice: what is below belongs to it.
     let unit = path
         .split('/')

@@ -1,9 +1,10 @@
-//! The journal's view of a sender's unit. Only log attribution may use it.
+//! The journal's view of a sender: its unit, its program and its group. Only
+//! log attribution may use it.
 
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
-use super::Sender;
+use super::{Process, Sender};
 use crate::manager::Pid;
 use crate::name::Name;
 use crate::value::{Usec, SEC};
@@ -12,10 +13,17 @@ use crate::value::{Usec, SEC};
 const CAPACITY: usize = 128;
 const EXPIRY: Usec = 5 * SEC;
 
+/// What the entries of a sender say of it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Description {
+    pub unit: Option<Rc<str>>,
+    pub process: Rc<Process>,
+}
+
 struct Context {
     sender: Sender,
     sampled: Usec,
-    unit: Option<Rc<str>>,
+    known: Description,
 }
 
 #[derive(Default)]
@@ -28,12 +36,13 @@ impl Attribution {
     /// As in systemd, a cgroup move can leave journal attribution up to one
     /// second behind. Hits never extend that interval. A credential change
     /// forces an immediate lookup, even for a previously unattributed sender.
-    pub fn unit(
+    /// What a lookup no longer finds stays as it was.
+    pub fn describe(
         &mut self,
         sender: Sender,
         now: Usec,
-        lookup: impl FnOnce(Pid) -> Option<Name>,
-    ) -> Option<Rc<str>> {
+        lookup: impl FnOnce(Pid) -> (Option<Name>, Process),
+    ) -> Description {
         while let Some(&(time, pid)) = self.ages.first() {
             if now.saturating_sub(time) < EXPIRY {
                 break;
@@ -41,9 +50,13 @@ impl Attribution {
             self.forget(pid);
         }
         let pid = sender.pid;
+        let mut before = None;
         if let Some(context) = self.senders.get(&pid) {
-            if context.sender == sender && now.saturating_sub(context.sampled) < SEC {
-                return context.unit.clone();
+            if context.sender == sender {
+                if now.saturating_sub(context.sampled) < SEC {
+                    return context.known.clone();
+                }
+                before = Some(context.known.clone());
             }
             self.forget(pid);
         }
@@ -51,17 +64,26 @@ impl Attribution {
             let &(_, oldest) = self.ages.first().unwrap();
             self.forget(oldest);
         }
-        let unit = lookup(pid).map(|name| Rc::from(name.as_str()));
+        let (unit, mut process) = lookup(pid);
+        let mut unit = unit.map(|name| Rc::from(name.as_str()));
+        if let Some(before) = before {
+            unit = unit.or(before.unit);
+            process.keep(&before.process);
+        }
+        let known = Description {
+            unit,
+            process: process.into(),
+        };
         self.ages.insert((now, pid));
         self.senders.insert(
             pid,
             Context {
                 sender,
                 sampled: now,
-                unit: unit.clone(),
+                known: known.clone(),
             },
         );
-        unit
+        known
     }
 
     pub fn forget(&mut self, pid: Pid) {
@@ -72,7 +94,7 @@ impl Attribution {
 
     pub fn stopped(&mut self, name: &Name) {
         self.senders.retain(|&pid, context| {
-            if context.unit.as_deref() == Some(name.as_str()) {
+            if context.known.unit.as_deref() == Some(name.as_str()) {
                 self.ages.remove(&(context.sampled, pid));
                 return false;
             }
@@ -90,6 +112,35 @@ mod tests {
         uid: 1,
         gid: 2,
     };
+
+    impl Attribution {
+        fn unit(
+            &mut self,
+            sender: Sender,
+            now: Usec,
+            lookup: impl FnOnce(Pid) -> Option<Name>,
+        ) -> Option<Rc<str>> {
+            let lookup = |pid| (lookup(pid), Process::default());
+            self.describe(sender, now, lookup).unit
+        }
+    }
+
+    #[test]
+    fn a_sender_that_ended_is_described_as_before() {
+        let mut cache = Attribution::default();
+        let mut process = Process::default();
+        process.set_program(b"cat\n", b"/bin/cat", b"cat\0");
+        let unit = Name::new("a.service");
+        let first = cache.describe(SENDER, 0, |_| (Some(unit), process));
+        let ended = cache.describe(SENDER, SEC, |_| (None, Process::default()));
+        assert_eq!((&ended.unit, &ended.process), (&first.unit, &first.process));
+        let other = Sender { uid: 9, ..SENDER };
+        let other = cache.describe(other, SEC + 1, |_| (None, Process::default()));
+        assert_eq!(
+            (other.unit, *other.process == Process::default()),
+            (None, true)
+        );
+    }
 
     #[test]
     fn a_move_is_seen_one_second_after_the_sample() {

@@ -8,8 +8,8 @@ use std::os::unix::fs::{symlink, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::rc::Rc;
 
 use unit::journal::{
-    kernel, native, prefixed, syslog, Attribution, Entry, Identity, Journal, Lines, Origin, Output,
-    Record, SourceTime, StreamHeader, Transport,
+    kernel, native, prefixed, syslog, Attribution, Description, Entry, Identity, Journal, Lines,
+    Origin, Output, Process, Record, SourceTime, StreamHeader, Transport,
 };
 use unit::manager::Pid;
 use unit::name::Name;
@@ -59,8 +59,11 @@ struct Packet {
     offset: usize,
     sender: Option<Sender>,
     source: SourceTime,
-    unit: Option<Rc<str>>,
+    known: Description,
 }
+
+/// Looks a process up, with the unit that is known already if there is one.
+pub type Lookup<'a> = &'a dyn Fn(Pid, Option<&str>) -> (Option<Name>, Process);
 
 /// The sockets programs log to.
 pub struct Endpoints {
@@ -263,20 +266,17 @@ impl Log {
         true
     }
 
-    fn sender_unit(
-        &mut self,
-        sender: Sender,
-        unit_of: &dyn Fn(Pid) -> Option<Name>,
-    ) -> Option<Rc<str>> {
+    fn describe(&mut self, sender: Sender, unit: Option<&str>, lookup: Lookup<'_>) -> Description {
+        let now = sys::clock().monotonic;
         self.attribution
-            .unit(sender, sys::clock().monotonic, unit_of)
+            .describe(sender, now, |pid| lookup(pid, unit))
     }
 
     pub fn read_syslog(
         &mut self,
         manager: &Units,
         socket: &OwnedFd,
-        unit_of: &dyn Fn(Pid) -> Option<Name>,
+        lookup: Lookup<'_>,
     ) -> Option<usize> {
         let message = sys::receive(socket, &mut self.buffer).ok()?;
         self.syslog_time = if let SourceTime::Socket(t) = message.source {
@@ -285,13 +285,15 @@ impl Log {
             0
         };
         if !message.truncated {
-            let mut entry = syslog(&self.buffer[..message.length]);
-            entry.source = message.source;
+            let mut record = Record::from(syslog(&self.buffer[..message.length]));
+            record.entry.source = message.source;
             if let Some(sender) = message.sender.filter(|s| s.pid > 0) {
-                entry.origin = Origin::Process(sender);
-                entry.unit = self.sender_unit(sender, unit_of);
+                let known = self.describe(sender, None, lookup);
+                record.entry.origin = Origin::Process(sender);
+                record.entry.unit = known.unit;
+                record.process = Some(known.process);
             }
-            self.add(manager, entry.into());
+            self.add(manager, record);
         }
         Some(message.length)
     }
@@ -302,7 +304,7 @@ impl Log {
         &mut self,
         manager: &Units,
         socket: &OwnedFd,
-        unit_of: &dyn Fn(Pid) -> Option<Name>,
+        lookup: Lookup<'_>,
     ) -> Option<usize> {
         if let Some(mut packet) = self.pending.take() {
             let used = self.next_native(
@@ -310,7 +312,7 @@ impl Log {
                 &packet.data[packet.offset..],
                 packet.sender,
                 packet.source,
-                &packet.unit,
+                &packet.known,
             );
             packet.offset += used;
             if packet.offset < packet.data.len() {
@@ -328,7 +330,9 @@ impl Log {
         if !message.truncated {
             let sender = message.sender.filter(|s| s.pid > 0);
             let source = message.source;
-            let unit = sender.and_then(|s| self.sender_unit(s, unit_of));
+            let known = sender
+                .map(|sender| self.describe(sender, None, lookup))
+                .unwrap_or_default();
             if message.descriptors.len() == 1 {
                 if length == 0 {
                     if let Some(sender) = sender {
@@ -338,7 +342,7 @@ impl Log {
                                 message.descriptors.into_iter().next().unwrap(),
                                 sender,
                                 source,
-                                unit,
+                                known,
                             );
                     }
                 }
@@ -346,14 +350,14 @@ impl Log {
                 // Parse the first record in the receive buffer. Only a
                 // multi-record datagram needs storage across turns.
                 let buffer = std::mem::take(&mut self.buffer);
-                let used = self.next_native(manager, &buffer[..length], sender, source, &unit);
+                let used = self.next_native(manager, &buffer[..length], sender, source, &known);
                 if used < length {
                     self.pending = Some(Packet {
                         data: buffer[used..length].to_vec(),
                         offset: 0,
                         sender,
                         source,
-                        unit,
+                        known,
                     });
                 }
                 self.buffer = buffer;
@@ -373,7 +377,7 @@ impl Log {
         data: &[u8],
         sender: Option<Sender>,
         source: SourceTime,
-        unit: &Option<Rc<str>>,
+        known: &Description,
     ) -> usize {
         let Some((mut record, rest)) = native(data) else {
             return data.len();
@@ -381,7 +385,8 @@ impl Log {
         record.entry.source = source;
         if let Some(sender) = sender {
             record.entry.origin = Origin::Process(sender);
-            record.entry.unit = unit.clone();
+            record.entry.unit = known.unit.clone();
+            record.process = Some(known.process.clone());
         }
         self.add(manager, record);
         data.len() - rest.len()
@@ -403,6 +408,7 @@ pub struct Stream {
     /// What was read and there is no room for yet.
     rest: Vec<u8>,
     unit: Option<Rc<str>>,
+    process: Option<Rc<Process>>,
     identifier: Option<Rc<str>>,
     priority: u8,
     facility: Option<u16>,
@@ -434,6 +440,7 @@ impl Stream {
             fixed_unit: true,
             lines: Lines::default(),
             unit: Some(unit.as_str().into()),
+            process: None,
             identifier: Some(identifier.into()),
             priority: exec.syslog_level,
             facility: Some(exec.syslog_facility),
@@ -458,6 +465,7 @@ impl Stream {
             fixed_unit: false,
             lines: Lines::default(),
             unit: None,
+            process: None,
             identifier: None,
             priority: 6,
             facility: None,
@@ -471,12 +479,7 @@ impl Stream {
 
     /// Reads what is there, up to a limit so that others get their turn.
     /// Returns whether more can come.
-    pub fn read(
-        &mut self,
-        log: &mut Log,
-        manager: &Units,
-        unit_of: &dyn Fn(Pid) -> Option<Name>,
-    ) -> bool {
+    pub fn read(&mut self, log: &mut Log, manager: &Units, lookup: Lookup<'_>) -> bool {
         let rest = std::mem::take(&mut self.rest);
         if !self.split(&rest, log, manager) {
             return false;
@@ -503,14 +506,29 @@ impl Stream {
                 }
                 self.sender = sender;
             }
-            if !self.fixed_unit {
-                self.unit = sender.and_then(|s| log.sender_unit(s, unit_of));
+            let fixed = self.unit.as_deref().filter(|_| self.fixed_unit);
+            if self.has_lines(&buffer[..message.length]) {
+                let known = sender.map(|sender| log.describe(sender, fixed, lookup));
+                if !self.fixed_unit {
+                    self.unit = known.as_ref().and_then(|known| known.unit.clone());
+                }
+                self.process = known.map(|known| known.process);
             }
             if !self.split(&buffer[..message.length], log, manager) {
                 return false;
             }
         }
         true
+    }
+
+    /// Whether there is more than the header. That comes from who starts the
+    /// program, in the process that only then becomes the program.
+    fn has_lines(&self, bytes: &[u8]) -> bool {
+        let left = self
+            .header
+            .as_ref()
+            .map_or(0, |header| StreamHeader::LINES - header.len());
+        bytes.split_inclusive(|byte| *byte == b'\n').count() > left
     }
 
     pub fn unhandled(&self) -> u64 {
@@ -576,6 +594,7 @@ impl Stream {
                 message: text.to_vec(),
                 ..Default::default()
             });
+            record.process = self.process.clone();
             record.console = self.console;
             log.add(manager, record);
         }

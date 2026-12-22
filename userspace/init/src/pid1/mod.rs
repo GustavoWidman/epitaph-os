@@ -48,7 +48,7 @@ use std::time::SystemTime;
 use unit::config::exec::{DirectoryKind, Stream as Output};
 use unit::config::{Condition, EmergencyAction, JobMode};
 use unit::dynamic::DynamicUsers;
-use unit::journal::{Identity, Journal, SourceTime};
+use unit::journal::{Identity, Journal, Process, SourceTime};
 use unit::journalctl::Reading;
 use unit::load::snapshot::Snapshot;
 use unit::load::{Loader, SEARCH_PATH};
@@ -935,14 +935,14 @@ impl Init {
                     manager,
                     ..
                 } = self;
-                let unit_of = |pid| unit_behind(children, manager, pid);
+                let lookup = |pid, unit: Option<&str>| describe(children, manager, pid, unit);
                 // Yield after 64 records or a quarter MiB, whichever
                 // comes first. Always finish the current record.
                 let mut bytes = 0;
                 for _ in 0..64 {
                     let read = match token == log.native_token {
-                        true => log.read_native(manager, fd, &unit_of),
-                        false => log.read_syslog(manager, fd, &unit_of),
+                        true => log.read_native(manager, fd, &lookup),
+                        false => log.read_syslog(manager, fd, &lookup),
                     };
                     let Some(length) = read else { break };
                     bytes += length;
@@ -978,8 +978,9 @@ impl Init {
                 }
             }
             Source::Stream(stream) => {
-                let unit_of = |pid| unit_behind(&self.children, &self.manager, pid);
-                keep = stream.read(&mut self.log, &self.manager, &unit_of);
+                let (children, manager) = (&self.children, &self.manager);
+                let lookup = |pid, unit: Option<&str>| describe(children, manager, pid, unit);
+                keep = stream.read(&mut self.log, manager, &lookup);
                 // A child may still hold the same open file. Closing our
                 // descriptor alone can leave the hangup ready forever.
                 if !keep {
@@ -1179,7 +1180,6 @@ impl Init {
                 self.unreaped = false;
                 break;
             };
-            self.log.attribution.forget(pid);
             if self.writer_reaped(pid, exit) {
                 continue;
             }
@@ -1188,6 +1188,8 @@ impl Init {
             let unit = self.children.get(&pid).copied();
             if let Some(unit) = unit.or_else(|| self.led_by(pid)) {
                 ended.push((pid, unit, exit));
+            } else {
+                self.log.attribution.forget(pid);
             }
         }
         if ended.is_empty() {
@@ -1198,7 +1200,7 @@ impl Init {
         }
         self.hear_notifications();
         for (pid, unit, exit) in ended {
-            // Draining the last stream data can sample the child again.
+            // Until its last output was read, that came from this process.
             self.log.attribution.forget(pid);
             self.children.remove(&pid);
             // It may outlive its unit.
@@ -1570,9 +1572,45 @@ impl Init {
 /// The unit a process belongs to: that of its group, or the one that started
 /// it if the group is gone.
 fn unit_behind(children: &HashMap<Pid, UnitId>, manager: &Units, pid: Pid) -> Option<Name> {
+    unit_in(children, manager, pid, cgroups::path_of(pid).as_deref())
+}
+
+fn unit_in(
+    children: &HashMap<Pid, UnitId>,
+    manager: &Units,
+    pid: Pid,
+    group: Option<&str>,
+) -> Option<Name> {
     let known = || manager.known_name(*children.get(&pid)?).cloned();
     let owned = || manager.known_name(manager.owner(pid)?).cloned();
-    cgroups::unit_of(pid).or_else(known).or_else(owned)
+    group
+        .and_then(cgroups::unit_in)
+        .or_else(known)
+        .or_else(owned)
+}
+
+/// What the journal says of a process: its unit, its program, its group and
+/// the invocation of the unit, or that of `known` if the process is gone.
+fn describe(
+    children: &HashMap<Pid, UnitId>,
+    manager: &Units,
+    pid: Pid,
+    known: Option<&str>,
+) -> (Option<Name>, Process) {
+    let mut process = processes::describe(pid);
+    let group = cgroups::path_of(pid);
+    if let Some(group) = group.as_deref().filter(|path| *path != "/") {
+        process.set_group(group);
+    }
+    let unit = unit_in(children, manager, pid, group.as_deref());
+    // The user's own manager gives its units their invocations.
+    if !process.has_user_unit() {
+        let name = unit.clone().or_else(|| known.and_then(Name::parse));
+        if let Some(id) = name.and_then(|name| manager.find(&name)) {
+            process.set_invocation(manager.invocation(id));
+        }
+    }
+    (unit, process)
 }
 
 /// What `systemctl` shows beyond what the manager knows.

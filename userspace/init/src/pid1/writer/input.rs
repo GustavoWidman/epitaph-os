@@ -7,10 +7,9 @@ use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::rc::Rc;
 
 use journal::handoff::{Message, Passed};
-use unit::journal::{native, Entry, Identity, Origin, Sender, SourceTime};
+use unit::journal::{native, Description, Entry, Identity, Origin, Sender, SourceTime};
 use unit::value::SEC;
 
 use super::{send, Supervisor};
@@ -26,7 +25,7 @@ pub(super) struct Input {
     fd: Option<OwnedFd>,
     sender: Sender,
     source: SourceTime,
-    unit: Option<Rc<str>>,
+    known: Description,
     deadline: u64,
 }
 
@@ -43,7 +42,7 @@ pub(super) struct Inputs {
 }
 
 impl Supervisor {
-    pub fn pass(&mut self, fd: OwnedFd, sender: Sender, source: SourceTime, unit: Option<Rc<str>>) {
+    pub fn pass(&mut self, fd: OwnedFd, sender: Sender, source: SourceTime, known: Description) {
         let inputs = &mut self.inputs;
         if inputs.pending.len() >= 8 || !self.queue.reserve(CHARGE) {
             inputs.rejected += 1;
@@ -56,7 +55,7 @@ impl Supervisor {
             fd: Some(fd),
             sender,
             source,
-            unit,
+            known,
             deadline: sys::clock().monotonic + 30 * SEC,
         });
     }
@@ -100,7 +99,7 @@ impl Supervisor {
                 token: p.token,
                 sender: p.sender,
                 source: p.source,
-                unit: p.unit.as_deref().unwrap_or_default().into(),
+                known: p.known.clone(),
             }
             .encode();
             crate::pid1::sockets::pass(fd, p.fd.as_ref().unwrap(), &bytes)?;
@@ -148,7 +147,7 @@ impl Log {
                     identifier: (!identifier.is_empty()).then(|| identifier.into()),
                     message,
                     source: input.source,
-                    unit: input.unit.clone(),
+                    unit: input.known.unit.clone(),
                     origin: Origin::Process(input.sender),
                     ..Default::default()
                 };
@@ -206,7 +205,7 @@ pub(super) struct Decoded {
     token: u64,
     sender: Sender,
     source: SourceTime,
-    unit: Option<Rc<str>>,
+    known: Description,
     data: Vec<u8>,
     offset: usize,
 }
@@ -217,7 +216,7 @@ impl Decoded {
             token,
             sender,
             source,
-            unit,
+            known,
         } = packet
         else {
             return Err(io::ErrorKind::InvalidData.into());
@@ -226,7 +225,7 @@ impl Decoded {
             token,
             sender,
             source,
-            unit: (!unit.is_empty()).then(|| unit.into()),
+            known,
             data: read_file(fd, sender.uid)?,
             offset: 0,
         })
@@ -268,7 +267,8 @@ impl Decoded {
         self.offset = self.data.len() - rest.len();
         if sequence != 0 {
             record.entry.source = self.source;
-            record.entry.unit = self.unit.clone();
+            record.entry.unit = self.known.unit.clone();
+            record.process = Some(self.known.process.clone());
             record.entry.origin = Origin::Process(self.sender);
             let mut fields = Vec::new();
             record.fields(identity, |k, v| {
