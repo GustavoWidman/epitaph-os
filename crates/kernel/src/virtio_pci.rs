@@ -64,13 +64,13 @@ const NUM_QUEUES: usize = 0x12;
 const DEVICE_STATUS: usize = 0x14;
 const CONFIG_GENERATION: usize = 0x15;
 const QUEUE_SELECT: usize = 0x16;
-const QUEUE_SIZE: usize = 0x18;
+pub(crate) const QUEUE_SIZE: usize = 0x18;
 const QUEUE_MSIX_VECTOR: usize = 0x1a;
 const QUEUE_ENABLE: usize = 0x1c;
 const QUEUE_NOTIFY_OFF: usize = 0x1e;
-const QUEUE_DESC: usize = 0x20;
-const QUEUE_DRIVER: usize = 0x28;
-const QUEUE_DEVICE: usize = 0x30;
+pub(crate) const QUEUE_DESC: usize = 0x20;
+pub(crate) const QUEUE_DRIVER: usize = 0x28;
+pub(crate) const QUEUE_DEVICE: usize = 0x30;
 const COMMON_LEN: usize = 0x38;
 
 /// How long a reset may take. One that was unplugged never says it is done.
@@ -141,15 +141,20 @@ impl Transport {
     /// A device that was unplugged, whose registers read as ones, for tests.
     #[cfg(feature = "ktest")]
     pub fn unplugged(function: Function) -> Option<Transport> {
-        let registers = crate::pci::nowhere()?;
-        Some(Transport {
+        Some(Transport::simulated(crate::pci::nowhere()?, function))
+    }
+
+    /// A device that a test plays, with `registers` for all it has.
+    #[cfg(feature = "ktest")]
+    pub fn simulated(registers: Registers, function: Function) -> Transport {
+        Transport {
             common: registers.clone(),
             notify: registers.clone(),
             notify_multiplier: 0,
             device: Config(registers),
             reset_limit: Duration::from_millis(500),
             function,
-        })
+        }
     }
 
     fn read8(&self, offset: usize) -> u8 {

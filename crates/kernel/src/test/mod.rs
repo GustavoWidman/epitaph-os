@@ -37,8 +37,8 @@ use core::{
 };
 
 use crate::{
-    block, cmdline, console::print_unlocked, kprintln, netdev::virtio_net, power, profile, time,
-    usb,
+    block, cmdline, console::print_unlocked, kprintln, netdev::virtio_net, power, profile,
+    terminal::hvc, time, usb,
 };
 
 pub(crate) type TestResult = Result<(), &'static str>;
@@ -69,6 +69,7 @@ const SUITES: &[(&str, &[Test])] = &[
     ("virtio_net", virtio_net::test::TESTS),
     ("unix", unix::TESTS),
     ("usb", usb::TESTS),
+    ("hvc", hvc::test::TESTS),
     ("console", console::TESTS),
 ];
 
