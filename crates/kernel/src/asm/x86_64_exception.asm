@@ -36,34 +36,12 @@
     pop rax
 .endm
 
-.macro exception_stub_with_error_code name, vector
-    .text
-    .code64
-    .global \name
-\name:
-    push_registers
-    mov rcx, [rsp + 15 * 8]
-    mov edi, \vector
-    mov rsi, rsp
-    lea rdx, [rsp + 16 * 8]
-    call x86_64_exception_entry
-    pop_registers
-    add rsp, 8
-    iretq
-.endm
-
-// NMIs and double faults run on their own stacks; every other vector goes
-// through x86_64_trap_stubs. A double fault never returns.
-exception_stub_with_error_code exception_stub_double_fault, 8
-
-// An NMI may come before the `swapgs` of an entry from user mode, or after that
-// of a return, so whose GS base is loaded says more than CS. The kernel's alone
-// is in the upper half: a program cannot write its own, as `CR4.FSGSBASE` is
-// clear on every CPU (see `control.rs`). The number is that of IA32_GS_BASE.
-.extern x86_64_nmi
-.global x86_64_nmi_entry
-x86_64_nmi_entry:
-    push_registers
+// Loads the kernel's GS base, and leaves its upper half as it was in EBX. These
+// exceptions may come before the `swapgs` of an entry from user mode, or after
+// that of a return, so whose GS base is loaded says more than CS. The kernel's
+// alone is in the upper half: a program cannot write its own, as `CR4.FSGSBASE`
+// is clear on every CPU (see `control.rs`). The number is that of IA32_GS_BASE.
+.macro load_kernel_gs
     cld
     mov ecx, 0xc0000101
     rdmsr
@@ -72,6 +50,15 @@ x86_64_nmi_entry:
     js 1f
     swapgs
 1:
+.endm
+
+// NMIs, machine checks and double faults run on their own stacks; every other
+// vector goes through x86_64_trap_stubs. Only an NMI returns.
+.extern x86_64_nmi
+.global x86_64_nmi_entry
+x86_64_nmi_entry:
+    push_registers
+    load_kernel_gs
     call x86_64_nmi
     test ebx, ebx
     js 2f
@@ -79,3 +66,24 @@ x86_64_nmi_entry:
 2:
     pop_registers
     iretq
+
+.extern x86_64_machine_check
+.global x86_64_machine_check_entry
+x86_64_machine_check_entry:
+    push_registers
+    load_kernel_gs
+    lea rdi, [rsp + 15 * 8]
+    call x86_64_machine_check
+    ud2
+
+.global x86_64_double_fault_entry
+x86_64_double_fault_entry:
+    push_registers
+    load_kernel_gs
+    mov rcx, [rsp + 15 * 8]
+    mov edi, 8
+    mov rsi, rsp
+    lea rdx, [rsp + 16 * 8]
+    sub rsp, 8
+    call x86_64_exception_entry
+    ud2

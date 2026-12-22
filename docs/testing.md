@@ -1100,6 +1100,7 @@ expect ^hello-42$
 | --- | --- |
 | `boot <image>` | Required, first: `ktest`, `user`, `nix`, `disk`, `scsi`, `sata`, `nvme`, `nixos-login` or `default` |
 | `kernel <kernel>` | Run only on `epitaph` or `linux` |
+| `arch <architecture>` | Run only on `x86_64` or `aarch64` |
 | `options <text>` | Add to the kernel's command line. The script gets a boot of its own |
 | `timeout <seconds>` | Time each later `expect` may wait; 20 by default |
 | `expect <regex>` | Wait until the regex matches console output that no earlier `expect` consumed |

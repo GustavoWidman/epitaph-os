@@ -10,6 +10,8 @@ pub enum ExceptionKind {
     GeneralProtection,
     DoubleFault,
     StackOverflow,
+    #[cfg(target_arch = "x86_64")]
+    MachineCheck,
     Unknown,
 }
 
@@ -22,6 +24,8 @@ impl ExceptionKind {
             Self::GeneralProtection => "general_protection",
             Self::DoubleFault => "double_fault",
             Self::StackOverflow => "stack_overflow",
+            #[cfg(target_arch = "x86_64")]
+            Self::MachineCheck => "machine_check",
             Self::Unknown => "unknown",
         }
     }

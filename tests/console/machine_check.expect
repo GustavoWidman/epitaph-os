@@ -1,0 +1,10 @@
+# An error that the CPU found while programs run ends the machine, with what the
+# CPU says of it. One CPU gets the error; on Intel, Linux waits for the others,
+# which should get it too, before it ends.
+boot default
+arch x86_64
+options panic=1
+expect # $
+send for i in 1 2 3 4; do while :; do :; done & done; echo mce-test
+expect (^Epitaph exception kind=machine_check .* mcg_status=0x5 bank2=0xbe00000000000005 addr=0x1234000 misc=0x8c$\n(.*\n)*^Epitaph resets in 1 s$|^.*Kernel panic - not syncing: (Fatal (local )?machine check|Timeout: Not all CPUs entered broadcast exception handler).*$\n(.*\n)*^.*Rebooting in 1 seconds\.\.$)
+reset
