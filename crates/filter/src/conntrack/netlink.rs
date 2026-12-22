@@ -17,6 +17,7 @@ use super::{
     settings::Setting,
     status, tcp,
     tuple::{self, Tuple},
+    zone::{change, Zone},
     Conn, Event, Space,
 };
 use crate::{
@@ -65,6 +66,7 @@ mod attribute {
 
 const TUPLE_IP: u16 = 1;
 const TUPLE_PROTOCOL: u16 = 2;
+const TUPLE_ZONE: u16 = 3;
 const V4_SRC: u16 = 1;
 const V4_DST: u16 = 2;
 const V6_SRC: u16 = 3;
@@ -82,7 +84,19 @@ const TCP_SCALE_REPLY: u16 = 3;
 const TCP_FLAGS: u16 = 4;
 const TCP_FLAGS_REPLY: u16 = 5;
 
-fn write_tuple(out: &mut AttributeWriter, kind: u16, tuple: &Tuple) {
+/// Writes the tuples of both directions and the zone they are in.
+fn write_tuples(out: &mut AttributeWriter, conn: &Conn) {
+    let Zone { id, only } = conn.zone;
+    for (reply, kind) in [(false, attribute::ORIGINAL), (true, attribute::REPLY)] {
+        let zone = (id != 0 && only == Some(reply)).then_some(id);
+        write_tuple(out, kind, conn.tuple(reply), zone);
+    }
+    if id != 0 && only.is_none() {
+        out.be16(attribute::ZONE, id);
+    }
+}
+
+fn write_tuple(out: &mut AttributeWriter, kind: u16, tuple: &Tuple, zone: Option<u16>) {
     out.nested(kind | NESTED, |out| {
         out.nested(TUPLE_IP | NESTED, |out| {
             let ends = [tuple.src, tuple.dst];
@@ -115,14 +129,33 @@ fn write_tuple(out: &mut AttributeWriter, kind: u16, tuple: &Tuple) {
                 out.be16(DST_PORT, tuple.dport);
             }
         });
+        if let Some(zone) = zone {
+            out.be16(TUPLE_ZONE, zone);
+        }
     });
 }
 
-fn read_tuple(attrs: &Attrs, kind: u16, v6: bool) -> Result<Option<Tuple>> {
+/// The zone that a request names for both directions.
+fn read_zone(attrs: &Attrs) -> Result<Zone> {
+    Ok(Zone {
+        id: attrs.be16(attribute::ZONE)?.unwrap_or(0),
+        only: None,
+    })
+}
+
+/// Reads the tuple of one direction, and `zone` if it is for that alone.
+fn read_tuple(attrs: &Attrs, kind: u16, v6: bool, zone: &mut Zone) -> Result<Option<Tuple>> {
     let Some(tuple) = attrs.nested(kind) else {
         return Ok(None);
     };
     let invalid = Errno::EINVAL;
+    if let Some(id) = tuple.be16(TUPLE_ZONE)? {
+        if zone.id != 0 {
+            return Err(invalid.into());
+        }
+        let only = Some(kind == attribute::REPLY);
+        *zone = Zone { id, only };
+    }
     let ip = tuple.nested(TUPLE_IP).ok_or(invalid)?;
     let proto = tuple.nested(TUPLE_PROTOCOL).ok_or(invalid)?;
     let address = |v4: u16, v6_kind: u16| -> Result<u128> {
@@ -237,8 +270,7 @@ impl Shown {
 /// Writes all there is to know of a connection.
 fn write(writer: &mut Writer, header: Header, conn: &Conn, shown: Shown) -> bool {
     writer.message(header, &body_of(conn), |out| {
-        write_tuple(out, attribute::ORIGINAL, &conn.original);
-        write_tuple(out, attribute::REPLY, &conn.reply);
+        write_tuples(out, conn);
         out.be32(attribute::STATUS, conn.status());
         out.be32(attribute::MARK, conn.mark.load(Relaxed));
         out.be32(attribute::ID, conn.id);
@@ -271,8 +303,7 @@ pub(super) fn event(space: &Space, conn: &Conn, event: Event, now: Instant) -> V
     };
     let mut writer = Writer::new(usize::MAX);
     writer.message(header, &body_of(conn), |out| {
-        write_tuple(out, attribute::ORIGINAL, &conn.original);
-        write_tuple(out, attribute::REPLY, &conn.reply);
+        write_tuples(out, conn);
         out.be32(attribute::ID, conn.id);
         out.be32(attribute::STATUS, conn.status());
         let ended = event == Event::Destroy;
@@ -337,7 +368,7 @@ impl Filter {
         family
             && is(conn.mark.load(Relaxed), self.mark)
             && is(conn.status(), self.status)
-            && self.zone.is_none_or(|zone| zone == conn.zone)
+            && self.zone.is_none_or(|zone| zone == conn.zone.id)
     }
 }
 
@@ -455,11 +486,12 @@ fn cpu_statistics(cpu: usize, all: &super::Statistics) -> Item {
 /// The connection with one of the tuples a request names.
 fn find(space: &Space, family: u8, attrs: &Attrs, now: Instant) -> Result<(Arc<Conn>, bool)> {
     let v6 = is_v6(family)?;
-    let tuple = match read_tuple(attrs, attribute::ORIGINAL, v6)? {
+    let mut zone = read_zone(attrs)?;
+    let tuple = match read_tuple(attrs, attribute::ORIGINAL, v6, &mut zone)? {
         Some(tuple) => tuple,
-        None => read_tuple(attrs, attribute::REPLY, v6)?.ok_or(Errno::EINVAL)?,
+        None => read_tuple(attrs, attribute::REPLY, v6, &mut zone)?.ok_or(Errno::EINVAL)?,
     };
-    Ok(space.find(&tuple, now).ok_or(Errno::ENOENT)?)
+    Ok(space.find(&tuple, zone, now).ok_or(Errno::ENOENT)?)
 }
 
 fn is_v6(family: u8) -> Result<bool> {
@@ -488,11 +520,13 @@ fn delete(space: &Space, family: u8, attrs: &Attrs, now: Instant) -> Result<()> 
 fn change(space: &Space, family: u8, attrs: &Attrs, flags: u16, host: &dyn Host) -> Result<()> {
     let now = host.now();
     let v6 = is_v6(family)?;
-    let found = match find(space, family, attrs, now) {
-        Err(refused) if refused.errno == Errno::ENOENT => None,
-        found => Some(found?.0),
-    };
-    if let Some(conn) = found {
+    let mut zone = read_zone(attrs)?;
+    let original = read_tuple(attrs, attribute::ORIGINAL, v6, &mut zone)?;
+    let reply = read_tuple(attrs, attribute::REPLY, v6, &mut zone)?;
+    let found = original
+        .or(reply)
+        .and_then(|tuple| space.find(&tuple, zone, now));
+    if let Some((conn, _)) = found {
         if flags & flags::EXCL != 0 {
             return Err(Errno::EEXIST.into());
         }
@@ -500,14 +534,15 @@ fn change(space: &Space, family: u8, attrs: &Attrs, flags: u16, host: &dyn Host)
             return Err(Errno::EOPNOTSUPP.into());
         }
         update(&conn, attrs, now)?;
-        space.tell(Event::Update, &conn, now);
+        space.tell(Event::Update, change::ALL, &conn, now);
         return Ok(());
     }
     if flags & flags::CREATE == 0 {
         return Err(Errno::ENOENT.into());
     }
-    let original = read_tuple(attrs, attribute::ORIGINAL, v6)?.ok_or(Errno::EINVAL)?;
-    let reply = read_tuple(attrs, attribute::REPLY, v6)?.ok_or(Errno::EINVAL)?;
+    let (Some(original), Some(reply)) = (original, reply) else {
+        return Err(Errno::EINVAL.into());
+    };
     if !attrs.has(attribute::TIMEOUT) {
         return Err(Errno::EINVAL.into());
     }
@@ -516,6 +551,7 @@ fn change(space: &Space, family: u8, attrs: &Attrs, flags: u16, host: &dyn Host)
     }
     let id = space.next.fetch_add(1, Relaxed);
     let mut conn = Conn::new(original, reply, id, now, host.clock());
+    conn.zone = zone;
     let mut bits = status::NAT_DONE;
     for (kind, end) in [
         (attribute::NAT_DESTINATION, End::Destination),

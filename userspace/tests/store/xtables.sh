@@ -66,6 +66,11 @@ refuses iptables -A INPUT -p udp -j CHECKSUM --checksum-fill
 takes iptables -t raw -A PREROUTING -j CT --notrack
 takes iptables -t raw -A OUTPUT -j NOTRACK
 refuses iptables -A INPUT -j CT --notrack
+takes iptables -t raw -A PREROUTING -j CT --zone 7
+takes iptables -t raw -A OUTPUT -j CT --zone-orig mark --ctevents new,destroy
+takes ip6tables -t raw -A PREROUTING -j CT --zone-reply 7
+expect 4 "No such file or directory" iptables -t raw -A OUTPUT -p tcp -j CT --helper nothing
+expect 4 "No such file or directory" iptables -t raw -A OUTPUT -p tcp -j CT --timeout nothing
 refuses iptables -t mangle -A PREROUTING -j NOTRACK
 takes iptables -t nat -A PREROUTING -p tcp -j DNAT --to-destination 192.0.2.1
 takes iptables -t nat -A POSTROUTING -j MASQUERADE

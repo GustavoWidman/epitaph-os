@@ -31,11 +31,13 @@ pub mod settings;
 mod show;
 pub mod tcp;
 pub mod tuple;
+pub mod zone;
 
 pub use conn::{status, Conn, Counter};
 use settings::{Setting, Settings};
 use tcp::{Seen, Tcp};
 use tuple::Tuple;
+use zone::{change, Zone};
 
 /// The parts of the table, each with a lock.
 const PARTS: usize = 256;
@@ -61,6 +63,14 @@ pub struct Statistics {
 struct Entry {
     conn: Arc<Conn>,
     reply: bool,
+}
+
+impl Entry {
+    /// Whether it is that of packets with `tuple` when their connection is in
+    /// `zone`.
+    fn is(&self, tuple: &Tuple, zone: Zone) -> bool {
+        self.conn.tuple(self.reply) == tuple && self.conn.zone.of(self.reply) == zone.of(self.reply)
+    }
 }
 
 struct Table {
@@ -129,10 +139,10 @@ impl Space {
         self.settings.get(Setting::Max)
     }
 
-    fn hash(&self, tuple: &Tuple) -> u64 {
+    fn hash(&self, tuple: &Tuple, zone: u16) -> u64 {
         self.table
             .get()
-            .map_or(0, |table| tuple.hash(&table.secret))
+            .map_or(0, |table| tuple.hash(zone, &table.secret))
     }
 
     fn part(&self, hash: u64) -> Option<(usize, &Lock<Map<Entry>>)> {
@@ -140,14 +150,30 @@ impl Space {
         Some((index, &self.table.get()?.parts[index]))
     }
 
-    /// The connection with packets of `tuple`, and whether they are its
-    /// answers.
-    pub fn find(&self, tuple: &Tuple, now: Instant) -> Option<(Arc<Conn>, bool)> {
-        let hash = self.hash(tuple);
+    /// The connection with packets of `tuple` in `zone`, and whether they are
+    /// its answers.
+    pub fn find(&self, tuple: &Tuple, zone: Zone, now: Instant) -> Option<(Arc<Conn>, bool)> {
+        let (first, second) = (zone.of(false), zone.of(true));
+        let found = self.find_numbered(tuple, zone, first, now);
+        if found.is_some() || first == second {
+            return found;
+        }
+        self.find_numbered(tuple, zone, second, now)
+    }
+
+    /// The same for packets that are in the zone with that number.
+    fn find_numbered(
+        &self,
+        tuple: &Tuple,
+        zone: Zone,
+        number: u16,
+        now: Instant,
+    ) -> Option<(Arc<Conn>, bool)> {
+        let hash = self.hash(tuple, number);
         let (_, part) = self.part(hash)?;
         let entry = part
             .lock()
-            .get(hash, |entry| entry.conn.tuple(entry.reply) == tuple)?
+            .get(hash, |entry| entry.is(tuple, zone))?
             .clone();
         if entry.conn.is_expired(now) {
             self.kill(&entry.conn, now);
@@ -163,7 +189,7 @@ impl Space {
             return false;
         }
         for reply in [false, true] {
-            let hash = self.hash(conn.tuple(reply));
+            let hash = self.hash(conn.tuple(reply), conn.zone.of(reply));
             if let Some((_, part)) = self.part(hash) {
                 part.lock().remove(hash, |entry| {
                     entry.reply == reply && Arc::ptr_eq(&entry.conn, conn)
@@ -173,7 +199,7 @@ impl Space {
         self.count.fetch_sub(1, Relaxed);
         let lived = now.since(conn.start).as_nanos() as u64;
         conn.died.store(conn.born.saturating_add(lived), Relaxed);
-        self.tell(Event::Destroy, conn, now);
+        self.tell(Event::Destroy, change::DESTROY, conn, now);
         true
     }
 
@@ -229,16 +255,18 @@ impl Space {
         self.listening.store(groups, Relaxed);
     }
 
-    /// Tells of a change that a rule made.
+    /// Tells of the new mark that a rule gave a connection.
     pub fn changed(&self, conn: &Arc<Conn>, now: Instant) {
         if conn.has(status::CONFIRMED) {
-            self.tell(Event::Update, conn, now);
+            self.tell(Event::Update, change::MARK, conn, now);
         }
     }
 
-    /// Puts an event with those to tell, when somebody listens.
-    fn tell(&self, event: Event, conn: &Arc<Conn>, now: Instant) {
-        if self.listening.load(Relaxed) & 1 << event.group() == 0 {
+    /// Puts an event with those to tell, when somebody listens and may hear
+    /// of one of the `changes`.
+    fn tell(&self, event: Event, changes: u16, conn: &Arc<Conn>, now: Instant) {
+        let heard = self.listening.load(Relaxed) & 1 << event.group() != 0;
+        if !heard || changes & conn.events == 0 {
             return;
         }
         let message = netlink::event(self, conn, event, now);
@@ -326,9 +354,10 @@ impl Space {
             _ => None,
         };
         let bytes = datagram.end;
+        let zone = zone_of(context);
         // Once more when the connection there is makes way for another one.
         for _ in 0..2 {
-            let track = match self.find(&tuple, now) {
+            let track = match self.find(&tuple, zone, now) {
                 Some((conn, reply)) => {
                     if !self.follow(&conn, reply, segment.as_ref(), now)? {
                         self.kill(&conn, now);
@@ -342,12 +371,14 @@ impl Space {
                         conn: Some(conn),
                         state,
                         reply,
+                        template: None,
                     }
                 }
                 None => Track {
                     conn: Some(self.begin(&tuple, segment.as_ref(), context, now)?),
                     state: State::New,
                     reply: false,
+                    template: None,
                 },
             };
             if self.settings.is_on(Setting::Accounting) {
@@ -370,7 +401,13 @@ impl Space {
         now: Instant,
     ) -> Option<bool> {
         let settings = &self.settings;
-        let mut changed = false;
+        let mut changes = 0;
+        let mut mark = |bit: u32, change: u16| {
+            if conn.mark_status(bit) {
+                changes |= change;
+            }
+        };
+        let mut moves = false;
         if let Some((header, len)) = segment {
             let seen = conn.tcp.lock().take(header, *len, reply, settings.rules());
             match seen {
@@ -383,7 +420,7 @@ impl Space {
                     assured,
                     wait,
                 } => {
-                    changed |= moved;
+                    moves = moved;
                     let reset = state == tcp::State::Close && !conn.has(status::SEEN_REPLY);
                     if reset && reply {
                         // Refused: nothing more comes of it.
@@ -391,7 +428,7 @@ impl Space {
                         return Some(true);
                     }
                     if assured && (reply || conn.has(status::SEEN_REPLY)) {
-                        changed |= conn.mark_status(status::ASSURED);
+                        mark(status::ASSURED, change::ASSURED);
                     }
                     conn.keep(now, settings.of_tcp(state, wait));
                 }
@@ -406,14 +443,17 @@ impl Space {
             let time = settings.idle(conn.original.protocol, stream);
             conn.keep(now, time);
             if stream && !conn.original.is_icmp() {
-                changed |= conn.mark_status(status::ASSURED);
+                mark(status::ASSURED, change::ASSURED);
             }
         }
         if reply {
-            changed |= conn.mark_status(status::SEEN_REPLY);
+            mark(status::SEEN_REPLY, change::REPLY);
         }
-        if changed {
-            self.tell(Event::Update, conn, now);
+        if moves {
+            changes |= change::PROTOCOL;
+        }
+        if changes != 0 {
+            self.tell(Event::Update, changes, conn, now);
         }
         Some(true)
     }
@@ -439,7 +479,13 @@ impl Space {
             return None;
         }
         let id = self.next.fetch_add(1, Relaxed);
-        let conn = Conn::new(*tuple, reply, id, now, context.host.clock());
+        let mut conn = Conn::new(*tuple, reply, id, now, context.host.clock());
+        conn.zone = zone_of(context);
+        let events = context.meta.track.template.and_then(|one| one.events);
+        conn.events = events.unwrap_or(match self.settings.is_on(Setting::Events) {
+            true => change::ALL,
+            false => 0,
+        });
         let time = match state {
             Some(state) => {
                 *conn.tcp.lock() = state;
@@ -460,7 +506,7 @@ impl Space {
         if self.count() < max {
             return true;
         }
-        let start = self.hash(tuple) as usize % PARTS;
+        let start = self.hash(tuple, 0) as usize % PARTS;
         let tries = if max == 0 { 0 } else { TRIED };
         for index in 0..tries {
             let loose = self
@@ -487,11 +533,12 @@ impl Space {
     /// The connection that an error of ICMP is about.
     fn look_for_error(&self, context: &Context, now: Instant) -> Option<Track> {
         let quote = Quote::read(context, context.datagram.upper + icmp::HEADER)?;
-        let (conn, reply) = self.find(&quote.tuple.invert()?, now)?;
+        let (conn, reply) = self.find(&quote.tuple.invert()?, zone_of(context), now)?;
         Some(Track {
             conn: Some(conn),
             state: State::Related,
             reply,
+            template: None,
         })
     }
 
@@ -516,7 +563,7 @@ impl Space {
     /// Puts a connection in the table under both its tuples, unless another
     /// one has either, which comes back.
     fn insert(&self, conn: &Arc<Conn>, now: Instant) -> Result<(), Entry> {
-        let hashes = [self.hash(&conn.original), self.hash(&conn.reply)];
+        let hashes = [false, true].map(|reply| self.hash(conn.tuple(reply), conn.zone.of(reply)));
         let (Some((first, a)), Some((second, b))) = (self.part(hashes[0]), self.part(hashes[1]))
         else {
             return Ok(());
@@ -534,7 +581,7 @@ impl Space {
                 };
                 let tuple = conn.tuple(reply);
                 let found = part.get(hashes[usize::from(reply)], |entry| {
-                    entry.conn.tuple(entry.reply) == tuple
+                    entry.is(tuple, conn.zone)
                 });
                 taken = taken.or(found.cloned());
             }
@@ -561,7 +608,14 @@ impl Space {
             self.count.fetch_add(1, Relaxed);
             break;
         }
-        self.tell(Event::New, conn, now);
+        let mut changes = change::NEW;
+        if conn.original.protocol == protocol::TCP {
+            changes |= change::PROTOCOL;
+        }
+        if conn.mark.load(Relaxed) != 0 {
+            changes |= change::MARK;
+        }
+        self.tell(Event::New, changes, conn, now);
         Ok(())
     }
 
@@ -570,7 +624,10 @@ impl Space {
     fn clash(&self, context: &mut Context, taken: Entry) -> bool {
         let track = &mut context.meta.track;
         let same = track.conn.as_ref().is_some_and(|conn| {
-            conn.original == taken.conn.original && conn.reply == taken.conn.reply
+            let zones = [conn.zone, taken.conn.zone].map(|zone| [zone.of(false), zone.of(true)]);
+            conn.original == taken.conn.original
+                && conn.reply == taken.conn.reply
+                && zones[0] == zones[1]
         });
         if same && taken.conn.original.protocol != protocol::TCP {
             self.statistics.own().clash.fetch_add(1, Relaxed);
@@ -590,6 +647,12 @@ impl Space {
         }
         added
     }
+}
+
+/// The zone that a rule put the packet in.
+fn zone_of(context: &Context) -> Zone {
+    let template = context.meta.track.template;
+    template.map_or(Zone::default(), |one| one.zone(context.meta.mark))
 }
 
 /// A packet that an error of ICMP quotes.

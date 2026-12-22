@@ -11,7 +11,7 @@ use net::{
     Instant,
 };
 
-use crate::conntrack::{Conn, Space};
+use crate::conntrack::{zone::Template, Conn, Space};
 
 /// `NFPROTO_*`, the families of tables.
 pub mod family {
@@ -234,6 +234,16 @@ pub struct Track {
     pub state: State,
     /// It goes from the one who answers to the one who asked.
     pub reply: bool,
+    /// What a rule says of the connection while nobody has looked for it.
+    pub template: Option<Template>,
+}
+
+impl Track {
+    /// Whether no rule has said anything of the connection, and nobody has
+    /// looked for it: the first one to speak decides.
+    pub fn is_open(&self) -> bool {
+        self.conn.is_none() && self.template.is_none() && self.state == State::Unknown
+    }
 }
 
 /// What the filter keeps with a packet from one hook to the next.

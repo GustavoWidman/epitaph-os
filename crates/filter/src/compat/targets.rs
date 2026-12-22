@@ -15,7 +15,10 @@ use super::{
     families, known, Fields, Info, Known, FORWARD, INPUT, OUTPUT, POSTROUTING, PREROUTING,
 };
 use crate::{
-    conntrack::nat::{flag, End, Range},
+    conntrack::{
+        nat::{flag, End, Range},
+        zone::{Template, Zone},
+    },
     context::{family, Context, Reject},
     data::{Registers, Value, Verdict},
     expr::{need, route, target, Build, Expression, Exthdr, Notrack, Place},
@@ -119,15 +122,15 @@ impl Target {
             "NFLOG" => fields.u16(8) & !1 == 0 && info.bytes[75] == 0,
             "LOG" => fields.u8(0) < 8 && info.bytes[31] == 0,
             "CT" => {
-                // Only to leave packets alone: there are no helpers, and no
-                // zones.
-                const NOTRACK: u16 = 1;
-                let known_flags = if info.revision == 2 { 0x1f } else { NOTRACK };
+                let known_flags = match info.revision {
+                    2 => 0x1f,
+                    _ => NOTRACK,
+                };
                 if fields.u16(0) & !known_flags != 0 {
                     return Err(Errno::EINVAL.into());
                 }
                 if fields.u16(0) & NOTRACK == 0 {
-                    return Err(Errno::EOPNOTSUPP.into());
+                    refuse_names(&info, build)?;
                 }
                 true
             }
@@ -239,6 +242,57 @@ impl Target {
     }
 }
 
+/// `XT_CT_NOTRACK`
+const NOTRACK: u16 = 1;
+
+/// Refuses the helper and the timeout policy that `CT` names, as there are
+/// none.
+fn refuse_names(info: &Info, build: &Build) -> Result<()> {
+    let policy = if info.revision == 0 { 28..28 } else { 28..60 };
+    let protocol = build
+        .compat
+        .is_some_and(|(protocol, inverted)| protocol != 0 && !inverted);
+    let unknown = if protocol {
+        Errno::ENOENT
+    } else {
+        Errno::EINVAL
+    };
+    for (name, unknown) in [(12..28, Errno::ENOENT), (policy, unknown)] {
+        let name = &info.bytes[name];
+        if name.first().is_some_and(|&byte| byte != 0) {
+            return Err(match name.contains(&0) {
+                true => unknown,
+                false => Errno::ENAMETOOLONG,
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// What `CT` says of the connection of a packet: `struct xt_ct_target_info`
+/// begins with the flags, the zone, and the events of the connection and of
+/// those it expects.
+fn template(fields: &Fields) -> Template {
+    const ORIGINAL: u16 = 1 << 2;
+    const REPLY: u16 = 1 << 3;
+    const BY_MARK: u16 = 1 << 4;
+    let flags = fields.u16(0);
+    let (own, expected) = (fields.u32(4), fields.u32(8));
+    Template {
+        zone: Zone {
+            id: fields.u16(2),
+            only: match flags & (ORIGINAL | REPLY) {
+                ORIGINAL => Some(false),
+                REPLY => Some(true),
+                _ => None,
+            },
+        },
+        by_mark: flags & BY_MARK != 0,
+        events: (own | expected != 0).then_some(own as u16),
+    }
+}
+
 fn ended(passes: bool) -> Verdict {
     match passes {
         true => Verdict::Accept,
@@ -259,6 +313,12 @@ impl Expression for Target {
         let fields = &self.info.fields();
         match self.info.known.name {
             "CONNMARK" => self.connection_mark(fields, context),
+            "CT" if fields.u16(0) & NOTRACK == 0 => {
+                let track = &mut context.meta.track;
+                if track.is_open() {
+                    track.template = Some(template(fields));
+                }
+            }
             "CT" | "NOTRACK" => Notrack::apply(context),
             "DNAT" | "SNAT" => {
                 let end = match self.info.known.name {
@@ -317,6 +377,7 @@ impl Expression for Target {
     fn needs(&self) -> u32 {
         match self.info.known.name {
             "CONNMARK" => need::TRACK,
+            "CT" if self.info.fields().u16(0) & NOTRACK == 0 => need::TRACK,
             "DNAT" | "SNAT" | "NETMAP" | "MASQUERADE" | "REDIRECT" => need::TRACK | need::NAT,
             _ => 0,
         }

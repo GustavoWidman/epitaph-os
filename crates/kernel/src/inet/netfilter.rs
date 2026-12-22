@@ -22,6 +22,7 @@ use filter::{
     conntrack::{
         settings::Setting,
         tuple::{self, Tuple},
+        zone::Zone,
         Event, Space,
     },
     context::{
@@ -275,7 +276,7 @@ pub fn original_destination(
         protocol: ip::TCP,
         v6: local.is_ipv6(),
     };
-    let (conn, _) = net.netfilter.space.find(&answers, now())?;
+    let (conn, _) = net.netfilter.space.find(&answers, Zone::default(), now())?;
     let first = &conn.original;
     Some(SocketAddr::new(tuple::ip(first.dst, first.v6), first.dport))
 }
