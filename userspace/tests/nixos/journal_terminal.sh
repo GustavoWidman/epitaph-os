@@ -22,7 +22,7 @@ restart() {
     await is_new
     # Fails if lines came since the last one and went with the writer, which
     # the next test that waits for the journal would hear of otherwise.
-    journalctl --sync || :
+    said=$(journalctl --sync 2>&1) || echo "journalctl --sync failed: $said" >&2
 }
 # What the terminal shows, by its lines.
 screen() { fold -w "$(stty size < /dev/tty9 | cut -d ' ' -f 2)" /dev/vcs9; }
