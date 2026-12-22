@@ -16,8 +16,8 @@ use core::{
 
 use abi::{Errno, WatchMask};
 use vfs::{
-    inotify, Cred, Dev, DirEntry, FileSystem, FileType, Inode, Metadata, NewNode, NodeKind, Path,
-    RenameMode, Result, SetAttr, Tag,
+    inotify, Cred, Dev, DirEntry, FileSystem, FileType, Inode, Metadata, NameLock, NewNode,
+    NodeKind, Path, RenameMode, Result, SetAttr, Tag,
 };
 
 use super::{attributes::Attributes, vfs};
@@ -226,6 +226,10 @@ impl Drop for Number {
 impl FileSystem for DevPts {
     fn root(&self) -> Arc<dyn Inode> {
         self.root.clone()
+    }
+
+    fn name_lock(&self) -> Option<&NameLock> {
+        None
     }
 
     fn dev(&self) -> Dev {

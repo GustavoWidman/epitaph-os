@@ -10,13 +10,16 @@ use std::time::Duration;
 
 use common::*;
 use vfs::tmpfs::Tmpfs;
-use vfs::{Dev, FileSystem, Inode, MountFlags, Result};
+use vfs::{Dev, FileSystem, Inode, MountFlags, NameLock, Result};
 
 const SOON: Duration = Duration::from_secs(10);
 
 /// A tmpfs that holds changes off while it is closed.
 struct Gated {
     files: Arc<Tmpfs>,
+    /// Shares its lock of names, so that a change that waits here with the
+    /// lock held holds up names there.
+    beside: Arc<dyn FileSystem>,
     closed: Mutex<bool>,
     moved: Condvar,
     waiting: AtomicUsize,
@@ -34,6 +37,10 @@ impl Gated {
 impl FileSystem for Gated {
     fn root(&self) -> Arc<dyn Inode> {
         self.files.root()
+    }
+
+    fn name_lock(&self) -> Option<&NameLock> {
+        self.beside.name_lock()
     }
 
     fn dev(&self) -> Dev {
@@ -68,6 +75,7 @@ fn gated() -> (Arc<World>, Arc<Gated>) {
     let world = World::new();
     let filesystem = Arc::new(Gated {
         files: world.tmpfs(2),
+        beside: world.lookup("/").unwrap().filesystem().clone(),
         closed: Mutex::new(false),
         moved: Condvar::new(),
         waiting: AtomicUsize::new(0),

@@ -13,8 +13,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use cred::{Cred, UserNs};
 use spin::Mutex;
 use vfs::{
-    Access, Acls, Dev, Errno, FileSystem, FileType, Host, Metadata, NewNode, NodeKind, RenameMode,
-    Result, SleepyMutex, WHITEOUT_DEV,
+    Access, Acls, Dev, Errno, FileSystem, FileType, Host, Metadata, NameLock, NewNode, NodeKind,
+    RenameMode, Result, SleepyMutex, WHITEOUT_DEV,
 };
 
 use crate::{
@@ -90,6 +90,7 @@ pub struct Shared {
     /// Whether directories keep the names they looked up: until the last
     /// mount goes away.
     pub remembers: AtomicBool,
+    pub name_lock: NameLock,
     /// Held while names in the upper layer change.
     pub changes: SleepyMutex<()>,
     /// The nodes there are, by the address of a file they stand for.

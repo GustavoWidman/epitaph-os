@@ -63,8 +63,9 @@ pub use self::file::{
 pub use self::initramfs::{unpack_initramfs, UnpackError};
 pub use self::inode::{
     holder_of, Arrival, Cached, Change, Dev, DirEntry, DirectIo, FileSystem, FileType, FileUsage,
-    FsStats, Handle, Host, Inode, Metadata, NewNode, NodeKind, RenameMode, SetAttr, TimeSet,
-    TrimRange, WriteAt, S_ISGID, S_ISUID, S_ISVTX, WHITEOUT_DEV, XATTR_CREATE, XATTR_REPLACE,
+    FsStats, Handle, Host, Inode, Metadata, NameLock, NewNode, NodeKind, RenameMode, SetAttr,
+    TimeSet, TrimRange, WriteAt, S_ISGID, S_ISUID, S_ISVTX, WHITEOUT_DEV, XATTR_CREATE,
+    XATTR_REPLACE,
 };
 pub use self::line::{Line, Watchers};
 pub use self::lock::{Lock, LockKind, LockWaiters, Locks, Span, LAST_BYTE};

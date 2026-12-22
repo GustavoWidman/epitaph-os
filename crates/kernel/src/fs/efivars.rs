@@ -25,7 +25,7 @@ use efi::{
 use klog::RateLimit;
 use vfs::{
     flags::IMMUTABLE, inotify, Cred, Dev, DirEntry, FileOps, FileSystem, FileType, FsStats, Inode,
-    Metadata, NewNode, NodeKind, OpenFile, PollEvents, RenameMode, Result, SetAttr,
+    Metadata, NameLock, NewNode, NodeKind, OpenFile, PollEvents, RenameMode, Result, SetAttr,
 };
 
 use super::{attributes::Attributes, next_dev};
@@ -50,6 +50,7 @@ struct Variables {
     dev: Dev,
     options: Options,
     root: Arc<Root>,
+    name_lock: NameLock,
     /// By [`variable::key`].
     files: IrqSpinLock<BTreeMap<Vec<u8>, Arc<File>>>,
     next_ino: AtomicU64,
@@ -100,6 +101,7 @@ pub fn mount(options: &[u8], cred: &Cred) -> Result<Arc<dyn FileSystem>> {
             variables: this.clone(),
             attributes: Attributes::new(0o755, options.uid, options.gid),
         }),
+        name_lock: NameLock::new(),
         files: IrqSpinLock::new(BTreeMap::new()),
         next_ino: AtomicU64::new(ROOT_INO + 1),
     });
@@ -195,6 +197,10 @@ impl Variables {
 impl FileSystem for Variables {
     fn root(&self) -> Arc<dyn Inode> {
         self.root.clone()
+    }
+
+    fn name_lock(&self) -> Option<&NameLock> {
+        Some(&self.name_lock)
     }
 
     fn dev(&self) -> Dev {

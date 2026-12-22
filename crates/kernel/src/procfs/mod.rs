@@ -45,7 +45,7 @@ use cred::{Capability, NsKind};
 use net::conf::Whose;
 use vfs::{
     inotify::Identity, Access, Cred, Dev, DirEntry, FileOps, FileSystem, FileType, Inode, Metadata,
-    NewNode, OpenFile, Path, PollEvents, PollHead, Result, SetAttr,
+    NameLock, NewNode, OpenFile, Path, PollEvents, PollHead, Result, SetAttr,
 };
 
 use crate::{
@@ -75,6 +75,10 @@ impl FileSystem for ProcFs {
             process: None,
             view: self.view.clone(),
         })
+    }
+
+    fn name_lock(&self) -> Option<&NameLock> {
+        None
     }
 
     fn dev(&self) -> Dev {

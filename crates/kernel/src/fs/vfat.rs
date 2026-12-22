@@ -18,8 +18,8 @@ use alloc::{
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use fat::{CodePage, Entry, Error, File, Filesystem, ShortName};
 use vfs::{
-    Cred, Dev, DirEntry, FileSystem, FileType, FileUsage, FsStats, Inode, Metadata, NewNode,
-    NodeKind, RenameMode, Result, SetAttr, Tag, TimeSet, Told, TrimRange, WriteAt,
+    Cred, Dev, DirEntry, FileSystem, FileType, FileUsage, FsStats, Inode, Metadata, NameLock,
+    NewNode, NodeKind, RenameMode, Result, SetAttr, Tag, TimeSet, Told, TrimRange, WriteAt,
 };
 
 pub struct Options {
@@ -251,6 +251,7 @@ impl Shared {
 
 struct Volume {
     root: Arc<Node>,
+    name_lock: NameLock,
     source: String,
     device: Arc<BlockDevice>,
 }
@@ -309,6 +310,7 @@ pub fn mount(
     });
     let volume = Arc::new(Volume {
         root,
+        name_lock: NameLock::new(),
         source,
         device,
     });
@@ -349,6 +351,11 @@ impl FileSystem for Volume {
     fn root(&self) -> Arc<dyn Inode> {
         self.root.clone()
     }
+
+    fn name_lock(&self) -> Option<&NameLock> {
+        Some(&self.name_lock)
+    }
+
     fn dev(&self) -> Dev {
         self.device.dev
     }
