@@ -1,5 +1,12 @@
 #![no_std]
 
+#[cfg(test)]
+extern crate std;
+
+pub mod elf;
+pub mod map;
+pub mod tables;
+
 pub const BOOT_INFO_VERSION: u32 = 8;
 
 /// The most bytes of random seed the loader hands over.
@@ -9,12 +16,18 @@ pub const SEED_MAX: usize = 64;
 /// entry point, whose length is in itself.
 pub const SMBIOS_TABLE: usize = 32;
 
+pub const PAGE_SIZE: u64 = 4096;
+
 /// Virtual address of physical address 0 in the direct map.
 pub const PHYS_OFFSET: u64 = 0xffff_8000_0000_0000;
+/// The addresses that a kernel can be linked at, but for the last page, whose
+/// end no address has.
+pub const KERNEL_IMAGE_BASE: u64 = 0xffff_ffff_8000_0000;
+pub const KERNEL_IMAGE_END: u64 = 0xffff_ffff_ffff_f000;
 
 /// Where the RAM ends that the kernel uses and the direct map has. The kernel
 /// notes a frame by its number in 32 bits, and all ones for none.
-pub const RAM_END: u64 = (u32::MAX as u64) * 4096;
+pub const RAM_END: u64 = (u32::MAX as u64) * PAGE_SIZE;
 
 pub const UEFI_MEMORY_DESCRIPTOR_VERSION: u32 = 1;
 
@@ -123,7 +136,7 @@ pub struct EfiMemoryDescriptor {
 
 impl EfiMemoryDescriptor {
     pub const fn end(&self) -> u64 {
-        self.physical_start + self.page_count * 4096
+        self.physical_start + self.page_count * PAGE_SIZE
     }
 
     /// Whether the firmware's runtime services need the range for as long as

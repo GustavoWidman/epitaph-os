@@ -7,6 +7,7 @@ use core::{
 };
 
 use epitaph_boot::{
+    map::{self, Layout, FRAME_NOTE_SIZE},
     memory_type_is_ram, EfiMemoryDescriptor, RAM_END, UEFI_MEMORY_TYPE_BOOT_SERVICES_CODE,
     UEFI_MEMORY_TYPE_LOADER_CODE,
 };
@@ -39,7 +40,7 @@ pub enum FrameState {
     Kept = 4,
 }
 
-const _: () = assert!(size_of::<PageInfo>() == 16);
+const _: () = assert!(size_of::<PageInfo>() == FRAME_NOTE_SIZE);
 
 /// Per-frame metadata, indexed by physical frame number.
 ///
@@ -240,13 +241,10 @@ static FRAMES: IrqSpinLock<FreeLists> = IrqSpinLock::new(FreeLists {
     low: 0,
 });
 
-/// Pages below 1 MiB the allocator never hands out, for code a CPU runs
-/// in real mode.
-pub const LOW_PAGES: usize = 4;
-const LOW_END_PFN: usize = 0x100;
+/// The first page of those that the allocator never hands out.
 static LOW_RUN: AtomicUsize = AtomicUsize::new(0);
 
-/// The first of `LOW_PAGES` free pages below 1 MiB that the allocator
+/// The first of the [`epitaph_boot::map::LOW_PAGES`] free pages below 1 MiB that the allocator
 /// kept back, if the firmware left any.
 pub fn low_pages() -> Option<PhysAddr> {
     match LOW_RUN.load(Ordering::Relaxed) {
@@ -273,27 +271,11 @@ pub(super) fn init(
                 .saturating_sub(descriptor.physical_start.max(RAM_END))
         })
         .sum();
-    let memory_map = memory_map.filter_map(|mut descriptor| {
-        let end = descriptor.end().min(RAM_END);
-        let len = end.checked_sub(descriptor.physical_start)?;
-        descriptor.page_count = len / PAGE_SIZE as u64;
-        Some(descriptor)
-    });
-    let runs = Runs::of(
-        memory_map
-            .clone()
-            .filter(|descriptor| memory_type_is_ram(descriptor.memory_type))
-            .map(|descriptor| {
-                PhysAddr::new(descriptor.physical_start).pfn()
-                    ..PhysAddr::new(descriptor.end()).pfn()
-            }),
-    );
-    let frame_count = runs.frames();
-    if frame_count == 0 {
-        return Err(InitError::BadBootInfo);
-    }
-    let array_pages = (frame_count * size_of::<PageInfo>()).div_ceil(PAGE_SIZE);
-    let usable = memory_map.filter(EfiMemoryDescriptor::is_usable);
+    let layout = Layout::of(memory_map.clone()).map_err(|err| match err {
+        map::Error::NoRam => InitError::BadBootInfo,
+        map::Error::NoRoomForNotes => InitError::NoMemoryForPageInfo,
+    })?;
+    let usable = map::in_reach(memory_map).filter(EfiMemoryDescriptor::is_usable);
     for descriptor in usable.clone() {
         if matches!(
             descriptor.memory_type,
@@ -302,37 +284,20 @@ pub(super) fn init(
             clear_firmware_code(&descriptor);
         }
     }
-    let array_start = usable
-        .clone()
-        .find(|descriptor| descriptor.page_count as usize >= array_pages)
-        .ok_or(InitError::NoMemoryForPageInfo)?
-        .physical_start;
-    let array_pfns =
-        PhysAddr::new(array_start).pfn()..PhysAddr::new(array_start).pfn() + array_pages;
 
-    let array = PhysAddr::new(array_start).to_virt().as_ptr::<PageInfo>();
-    for index in 0..frame_count {
+    let array = PhysAddr::from_pfn(layout.notes.start)
+        .to_virt()
+        .as_ptr::<PageInfo>();
+    for index in 0..layout.frames.frames() {
         unsafe { ptr::write(array.add(index), PageInfo::new()) };
     }
     // SAFETY: nothing reads them yet, as no other CPU runs.
     unsafe {
         PAGES = array;
-        RUNS = runs;
+        RUNS = layout.frames;
     }
 
-    let low = usable.clone().find_map(|descriptor| {
-        let start = PhysAddr::new(descriptor.physical_start).pfn().max(1);
-        let end = PhysAddr::new(descriptor.end()).pfn().min(LOW_END_PFN);
-        [start, array_pfns.end]
-            .into_iter()
-            .map(|first| first..first + LOW_PAGES)
-            .find(|run| {
-                run.start >= start
-                    && run.end <= end
-                    && (run.end <= array_pfns.start || run.start >= array_pfns.end)
-            })
-    });
-    let mut holes = [array_pfns.clone(), low.clone().unwrap_or(0..0)];
+    let mut holes = [layout.notes, layout.low.clone().unwrap_or(0..0)];
     holes.sort_unstable_by_key(|hole| hole.start);
 
     let mut frames = FRAMES.lock();
@@ -346,7 +311,7 @@ pub(super) fn init(
         frames.add_range(start, end);
     }
     frames.low = (frames.total_pages / 64).clamp(LEAST_LOW, MOST_LOW);
-    if let Some(low) = low {
+    if let Some(low) = layout.low {
         LOW_RUN.store(low.start, Ordering::Relaxed);
     }
     Ok(skipped)

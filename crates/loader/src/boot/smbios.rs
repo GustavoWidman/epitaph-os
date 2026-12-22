@@ -3,14 +3,12 @@
 
 use core::slice;
 
-use epitaph_boot::{MEMORY_TYPE_BOOT_DATA, SMBIOS_TABLE};
+use epitaph_boot::{MEMORY_TYPE_BOOT_DATA, PAGE_SIZE, SMBIOS_TABLE};
 use smbios::{Entry, ENTRY_MAX};
 use uefi::boot::{self, MemoryType};
 use uefi::mem::memory_map::MemoryMap;
 use uefi::table::cfg::{SMBIOS3_GUID, SMBIOS_GUID};
 use uefi::Status;
-
-use crate::paging::PAGE_SIZE;
 
 /// Copies the entry point and the table behind it. Empty if there is none.
 pub(super) fn copy() -> Result<&'static [u8], Status> {

@@ -4,7 +4,7 @@
 use core::{ptr, slice};
 
 use efi::{memory::Attributes, smbios};
-use epitaph_boot::{MEMORY_TYPE_BOOT_DATA, UEFI_MEMORY_RUNTIME};
+use epitaph_boot::{MEMORY_TYPE_BOOT_DATA, PAGE_SIZE, UEFI_MEMORY_RUNTIME};
 use uefi::{
     boot::MemoryType,
     guid,
@@ -17,7 +17,6 @@ use uefi::{
 };
 
 use super::{allocate, allocate_bytes};
-use crate::paging::PAGE_SIZE;
 
 const PROPERTIES_TABLE: Guid = guid!("eb66918a-7eef-402a-842e-931d21c38ae9");
 const ATTRIBUTES_TABLE: Guid = guid!("dcfa911d-26eb-469f-a220-38b7dc461220");

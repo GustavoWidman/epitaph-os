@@ -34,7 +34,7 @@ impl Run {
 }
 
 /// The runs, the longest one first.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Runs {
     runs: [Run; MOST],
     count: usize,

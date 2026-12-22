@@ -8,8 +8,10 @@ use core::convert::Infallible;
 use core::slice;
 
 use epitaph_boot::{
-    BootInfo, BOOT_INFO_VERSION, COMMAND_LINE_MAX, MEMORY_TYPE_BOOT_DATA, MEMORY_TYPE_INITRD,
-    MEMORY_TYPE_KERNEL_IMAGE, PHYS_OFFSET, RAM_END, SEED_MAX,
+    elf::{self, KernelImage, LoadSegment, Machine},
+    tables::{self, Access, Native, Tables},
+    BootInfo, EfiMemoryDescriptor, BOOT_INFO_VERSION, COMMAND_LINE_MAX, MEMORY_TYPE_BOOT_DATA,
+    MEMORY_TYPE_INITRD, MEMORY_TYPE_KERNEL_IMAGE, PAGE_SIZE, PHYS_OFFSET, RAM_END, SEED_MAX,
 };
 use uefi::boot::{self, MemoryType};
 use uefi::mem::memory_map::{MemoryMap as _, MemoryMapMut as _};
@@ -20,8 +22,7 @@ use uefi::{println, CStr16, Guid, Status};
 
 use crate::{
     arch,
-    elf::{self, KernelImage, LoadSegment},
-    paging::{Access, PageTables, IN_REACH, PAGE_SIZE},
+    paging::{allocate_table, FirmwareFrames, IN_REACH},
 };
 
 /// The longest path of a file that an option names, with its end.
@@ -48,6 +49,9 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
     let kernel_path = options::path(options, "epitaph.kernel", &mut path)?;
     let file = read_kernel(kernel_path.unwrap_or(arch::KERNEL_PATH))?;
     let image = KernelImage::parse(file).map_err(|_| Status::LOAD_ERROR)?;
+    if image.machine() != Machine::THIS {
+        return Err(Status::LOAD_ERROR);
+    }
     let kernel = load_kernel(&image)?;
     let mut path = [0; PATH_MAX];
     let initramfs = MemoryType(MEMORY_TYPE_INITRD);
@@ -60,16 +64,32 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
     let framebuffer = screen::find();
     let firmware = firmware::find()?;
 
-    let mut tables = PageTables::new(gib_blocks)?;
     let mut memory_map = boot::memory_map(MemoryType::LOADER_DATA).map_err(|err| err.status())?;
     memory_map.sort();
-    tables.map_ram(&memory_map, RAM_END, PHYS_OFFSET, Access::DATA)?;
+    let ranges = memory_map.entries().map(|range| EfiMemoryDescriptor {
+        memory_type: range.ty.0,
+        physical_start: range.phys_start,
+        page_count: range.page_count,
+        ..Default::default()
+    });
+    let tables = Tables::new(allocate_table()?, gib_blocks);
+    tables
+        .map_ram::<Native>(
+            &mut FirmwareFrames,
+            ranges.clone(),
+            RAM_END,
+            PHYS_OFFSET,
+            Access::DATA,
+        )
+        .map_err(status)?;
     for segment in image.segments() {
         let segment = segment.map_err(|_| Status::LOAD_ERROR)?;
-        kernel.map_segment(&mut tables, &segment)?;
+        kernel.map_segment(&tables, &segment)?;
     }
-    let mut identity = PageTables::with_root(arch::identity_root(tables.root)?, gib_blocks);
-    identity.map_ram(&memory_map, u64::MAX, 0, Access::LOADER)?;
+    let identity = Tables::new(arch::identity_root(tables.root)?, gib_blocks);
+    identity
+        .map_ram::<Native>(&mut FirmwareFrames, ranges, u64::MAX, 0, Access::STUB)
+        .map_err(status)?;
     // The last map comes to memory that the firmware picks, so the kernel gets
     // a copy. It may have grown by what was allocated since.
     let room = memory_map.meta().map_size + 2 * PAGE_SIZE as usize;
@@ -205,25 +225,14 @@ struct LoadedKernel {
 }
 
 fn load_kernel(image: &KernelImage<'_>) -> Result<LoadedKernel, Status> {
-    let mut virt_start = u64::MAX;
-    let mut virt_end = 0;
-    for segment in image.segments() {
-        let segment = segment.map_err(|_| Status::LOAD_ERROR)?;
-        let (start, end) = segment_pages(&segment);
-        virt_start = virt_start.min(start);
-        virt_end = virt_end.max(end);
-    }
-    if virt_start >= virt_end {
-        return Err(Status::LOAD_ERROR);
-    }
-
-    let size = virt_end - virt_start;
+    let span = image.span().map_err(|_| Status::LOAD_ERROR)?;
+    let size = span.end - span.start;
     let phys_base = allocate(MemoryType(MEMORY_TYPE_KERNEL_IMAGE), page_count(size))?;
     let bytes = unsafe { slice::from_raw_parts_mut(phys_base as *mut u8, size as usize) };
     bytes.fill(0);
     for segment in image.segments() {
         let segment = segment.map_err(|_| Status::LOAD_ERROR)?;
-        let offset = (segment.virtual_address() - virt_start) as usize;
+        let offset = (segment.virtual_address() - span.start) as usize;
         let data = segment.file_data();
         bytes[offset..offset + data.len()].copy_from_slice(data);
     }
@@ -231,36 +240,35 @@ fn load_kernel(image: &KernelImage<'_>) -> Result<LoadedKernel, Status> {
 
     Ok(LoadedKernel {
         phys_base,
-        virt_base: virt_start,
+        virt_base: span.start,
         size,
     })
 }
 
 impl LoadedKernel {
-    fn map_segment(
-        &self,
-        tables: &mut PageTables,
-        segment: &LoadSegment<'_>,
-    ) -> Result<(), Status> {
-        let (start, end) = segment_pages(segment);
+    fn map_segment(&self, tables: &Tables, segment: &LoadSegment<'_>) -> Result<(), Status> {
+        let pages = segment.pages().map_err(|_| Status::LOAD_ERROR)?;
         let access = Access {
             writable: segment.is_writable(),
             executable: segment.is_executable(),
         };
-        tables.map_range(
-            start,
-            self.phys_base + (start - self.virt_base),
-            end - start,
-            access,
-        )
+        tables
+            .map_range::<Native>(
+                &mut FirmwareFrames,
+                pages.start,
+                self.phys_base + (pages.start - self.virt_base),
+                pages.end - pages.start,
+                access,
+            )
+            .map_err(status)
     }
 }
 
-fn segment_pages(segment: &LoadSegment<'_>) -> (u64, u64) {
-    let start = segment.virtual_address() & !(PAGE_SIZE - 1);
-    let end =
-        (segment.virtual_address() + segment.memory_size() as u64).next_multiple_of(PAGE_SIZE);
-    (start, end)
+fn status(err: tables::Error) -> Status {
+    match err {
+        tables::Error::OutOfMemory => Status::OUT_OF_RESOURCES,
+        tables::Error::AlreadyMapped | tables::Error::Unaligned => Status::LOAD_ERROR,
+    }
 }
 
 fn find_rsdp() -> u64 {
