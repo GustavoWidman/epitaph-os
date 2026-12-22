@@ -566,8 +566,10 @@ impl Unit {
         else {
             return;
         };
-        if !program::store_path(path)
-            || !program::store_path(&command.program)
+        let Some(path) = program::locate(path, &source.path) else {
+            return;
+        };
+        if !program::store_path(&command.program)
             || !is_script_package(&command.program)
             || command.arguments.len() != 1
             || assignment
@@ -579,7 +581,7 @@ impl Unit {
         {
             return;
         }
-        command.script = read(path)
+        command.script = read(&path)
             .and_then(|data| program::Program::decode(&data, &source.text, assignment.line))
             .map(std::rc::Rc::new);
     }

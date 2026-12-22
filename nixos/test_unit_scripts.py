@@ -25,7 +25,7 @@ import service_tests
 import service_words
 from activation_script import compile_script
 from script_cases import Grammar, shrink
-from unit_scripts import Closure, Keep, PHASES, convert, encode, rewrite
+from unit_scripts import Closure, Keep, PHASES, compile_units, convert, encode, rewrite
 
 
 SHELL = "/nix/store/bash/bin/bash"
@@ -383,7 +383,7 @@ true; :; exec tool end;'''
         text, kept = rewrite(unit, SHELL, closure, "/true", programs=programs)
         self.assertEqual(kept, [])
         path = programs / "3.json"
-        self.assertEqual(text, unit + f"X-Epitaph-Program={path}\n")
+        self.assertEqual(text, unit + "X-Epitaph-Program=.epitaph-programs/one.service/3.json\n")
         self.assertEqual(json.loads(path.read_text()), [
             1, text, 4, {}, [["if", "-e", "/run/file", [], [["run", str(self.tool), ["tool"]]]]]])
         self.tool.write_text("exit 7\n")
@@ -402,6 +402,28 @@ true; :; exec tool end;'''
             actual, kept = rewrite(original, SHELL, closure, "/true", programs=programs)
             self.assertEqual(actual, text + setting + "\n")
             self.assertEqual(kept, [])
+
+    def test_unchanged_unit(self):
+        # A switch compares the text of the units in two generations.
+        package = self.store / "hash-unit-script-one-start"
+        wrapper = package / "bin/one-start"
+        wrapper.parent.mkdir(parents=True)
+        wrapper.write_text(PLAIN + "if [ ! -e /run/file ]; then tool; fi\n")
+        wrapper.chmod(0o755)
+        unit = f"[Service]\nType=oneshot\nEnvironment=PATH={self.bin}\nExecStart={wrapper}\n"
+        source = self.store / "source.service"
+        source.write_text(unit)
+        texts = []
+        for generation, other in ("first", "one"), ("second", "two"):
+            root = self.store / generation
+            root.mkdir()
+            (root / "one.service").symlink_to(source)
+            (root / "other.service").write_text(f"[Service]\nExecStart=/bin/{other}\n")
+            compile_units(root, SHELL, Closure([package, self.bin.parent, source, root]), "/true", sys.stderr)
+            texts.append((root / "one.service").read_text())
+            name = texts[-1].split("X-Epitaph-Program=")[1].strip()
+            self.assertEqual(json.loads((root / name).read_text())[1], texts[-1])
+        self.assertEqual(*texts)
 
     def test_runtime_environment(self):
         script = PLAIN + 'echo "$VALUE"\n'

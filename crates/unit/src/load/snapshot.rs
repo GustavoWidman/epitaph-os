@@ -187,17 +187,15 @@ impl<F: Files> Files for Snapshot<F> {
 
     fn read_program(&self, path: &str) -> Option<String> {
         // Programs live beside their fragments in the immutable directory.
-        // Their directives use the store spelling rather than the /etc link.
-        if let Some(Some(tree)) = self.tree.get() {
-            if let Some(rest) = path
-                .strip_prefix(&tree.resolved)
-                .filter(|p| p.starts_with('/'))
-            {
-                if let Lookup::Found(entry, _) = self.lookup(&format!("{}{rest}", self.directory)) {
-                    if let Contents::Text(data) = &entry.contents {
-                        return Some(data.clone());
-                    }
-                }
+        // A directive may use the store spelling rather than the /etc link.
+        let tree = self.tree.get().and_then(Option::as_ref);
+        let linked = tree
+            .and_then(|tree| path.strip_prefix(&tree.resolved))
+            .filter(|rest| rest.starts_with('/'))
+            .map(|rest| format!("{}{rest}", self.directory));
+        if let Lookup::Found(entry, _) = self.lookup(linked.as_deref().unwrap_or(path)) {
+            if let Contents::Text(data) = &entry.contents {
+                return Some(data.clone());
             }
         }
         self.disk.read_program(path)

@@ -968,6 +968,26 @@ fn a_service_program_belongs_to_one_unchanged_wrapper() {
 }
 
 #[test]
+fn a_service_program_may_be_named_from_the_directory_of_its_unit() {
+    let wrapper = "/nix/store/pkg-unit-script-app-start/bin/app-start";
+    for (path, file, accepted) in [
+        (".programs/app/1.json", ".programs/app/1.json", true),
+        ("./1.json", "1.json", false),
+        (".programs/../1.json", "1.json", false),
+        (".programs//1.json", ".programs/1.json", false),
+        ("/etc/systemd/system/1.json", "1.json", false),
+    ] {
+        let text = format!("[Service]\nExecStart={wrapper}\nX-Epitaph-Program={path}\n");
+        let tree = Tree::units(&[("app.service", &text)]);
+        let exec = r#"["exec","/nix/store/tool",["tool"]]"#;
+        let fragment = unit::json::Value::String(text).encode();
+        tree.unit(file, &format!("[1,{fragment},2,{{}},[{exec}]]"));
+        let unit = tree.loader().load(&Name::new("app.service"));
+        assert_eq!(service(&unit).start[0].script.is_some(), accepted, "{path}");
+    }
+}
+
+#[test]
 fn a_service_program_needs_the_script_of_a_package() {
     let path = "/nix/store/units/program.json";
     for (command, accepted) in [

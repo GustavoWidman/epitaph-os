@@ -9,7 +9,8 @@ for unit in program-bounding program-ambient program-secure program-pam program-
     systemctl cat "$unit.service" > /tmp/program-unit
     grep -E '^ExecStart=/nix/store/[^/]+-unit-script-' /tmp/program-unit
     if [ "$suite" = nixos ]; then
-        grep -E '^X-Epitaph-Program=/nix/store/' /tmp/program-unit
+        name=$(sed -n 's/^X-Epitaph-Program=//p' /tmp/program-unit | head -n 1)
+        test -f "/etc/systemd/system/$name"
         report=/run/current-system/epitaph-unit-scripts
         test -f "$report"
         if grep "^$unit " "$report"; then exit 1; fi
