@@ -7,7 +7,7 @@ use core::net::IpAddr;
 use net::{
     bytes::Checksum,
     ip::Datagram,
-    wire::{ethernet::ethertype, ipv4, protocol, udp},
+    wire::{ethernet::ethertype, ipv4, ipv6, protocol, udp},
     Instant,
 };
 
@@ -206,6 +206,8 @@ pub trait Host {
     fn recent(&self) -> Option<&crate::recent::Lists> {
         None
     }
+    /// How many connections the namespace keeps at most.
+    fn most_connections(&self) -> usize;
     fn now(&self) -> Instant;
     /// Nanoseconds since 1970.
     fn clock(&self) -> u64;
@@ -474,6 +476,26 @@ impl Context<'_> {
             self.datagram.src = src.into();
             self.datagram.dst = dst.into();
         }
+    }
+
+    /// Writes the type of service, or traffic class, of the packet.
+    pub fn set_tos(&mut self, tos: u8) {
+        if tos == self.datagram.tos {
+            return;
+        }
+        if self.is_v4() {
+            const CHECKSUM: usize = 10;
+            let front = self.front_mut(ipv4::HEADER);
+            let old = [front[0], front[1]];
+            front[1] = tos;
+            let new = [front[0], tos];
+            fix(front, CHECKSUM, &old, &new, false);
+        } else {
+            let front = self.front_mut(ipv6::HEADER);
+            front[0] = front[0] & 0xf0 | tos >> 4;
+            front[1] = front[1] & 0x0f | tos << 4;
+        }
+        self.refresh();
     }
 
     /// Where the checksum of the upper layer lies, and whether zero there

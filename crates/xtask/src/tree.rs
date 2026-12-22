@@ -47,7 +47,7 @@ impl Node {
 /// Where nix keeps files whose names differ only in case on a host that
 /// does not tell them apart: all but one of them have this and a number
 /// after their names.
-const CASE_HACK: &str = "~nix~case~hack~";
+pub(crate) const CASE_HACK: &str = "~nix~case~hack~";
 
 /// Adds the store file or directory `source` at `path`, with its own modes,
 /// links and names.

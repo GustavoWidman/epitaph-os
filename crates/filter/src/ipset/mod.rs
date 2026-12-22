@@ -309,20 +309,33 @@ impl Allowance {
     pub fn charge(&self, bytes: usize) -> Option<Charge> {
         self.budget.change(0, bytes, self.limit).ok()?;
         Some(Charge {
-            budget: self.budget.clone(),
+            allowance: self.clone(),
             bytes,
         })
     }
 }
 
 pub(crate) struct Charge {
-    budget: Arc<Budget>,
+    allowance: Allowance,
     bytes: usize,
+}
+
+impl Charge {
+    /// Counts `bytes` instead, or says that it is too much and changes
+    /// nothing. Less is never too much.
+    pub fn resize(&mut self, bytes: usize) -> bool {
+        let Allowance { budget, limit } = &self.allowance;
+        let fits = budget.change(self.bytes, bytes, *limit).is_ok();
+        if fits {
+            self.bytes = bytes;
+        }
+        fits
+    }
 }
 
 impl Drop for Charge {
     fn drop(&mut self) {
-        self.budget.used.fetch_sub(self.bytes, Relaxed);
+        self.allowance.budget.used.fetch_sub(self.bytes, Relaxed);
     }
 }
 

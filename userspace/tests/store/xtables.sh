@@ -63,6 +63,9 @@ takes iptables -A FORWARD -m physdev --physdev-out port
 # Targets of one table.
 takes iptables -t mangle -A POSTROUTING -p udp -j CHECKSUM --checksum-fill
 refuses iptables -A INPUT -p udp -j CHECKSUM --checksum-fill
+takes iptables -t mangle -A INPUT -j DSCP --set-dscp 63
+refuses iptables -A INPUT -j DSCP --set-dscp 1
+refuses ip6tables -A INPUT -j TOS --set-tos 1
 takes iptables -t raw -A PREROUTING -j CT --notrack
 takes iptables -t raw -A OUTPUT -j NOTRACK
 refuses iptables -A INPUT -j CT --notrack

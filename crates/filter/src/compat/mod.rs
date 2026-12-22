@@ -14,6 +14,7 @@ use crate::{
 };
 
 mod bridge;
+mod connlimit;
 mod matches;
 mod recent;
 mod set;
@@ -30,6 +31,8 @@ const IS_TARGET: u16 = 3;
 
 /// The longest name, `XT_EXTENSION_MAXNAMELEN`.
 const LONGEST: usize = 29;
+/// `XT_DSCP_MAX`
+const MOST_DSCP: u8 = 63;
 /// The most bytes of one struct.
 const MOST: usize = 1024;
 
@@ -295,19 +298,13 @@ pub fn parse_match(attrs: &Attrs, build: &mut Build) -> Result<Arc<dyn Expressio
     if find(particular, attrs, build.family).is_ok() {
         return bridge::parse(attrs, build, particular, false);
     }
-    if attrs.string(NAME, LONGEST + 1)? == Some(b"set") {
-        return Ok(Arc::new(set::Rule::parse(
-            Info::parse(matches::KNOWN, attrs, build)?,
-            build,
-        )?));
-    }
-    if attrs.string(NAME, LONGEST + 1)? == Some(b"recent") {
-        return Ok(Arc::new(recent::Rule::parse(
-            Info::parse(matches::KNOWN, attrs, build)?,
-            build,
-        )?));
-    }
-    Ok(Arc::new(matches::Match::parse(attrs, build)?))
+    let info = Info::parse(matches::KNOWN, attrs, build)?;
+    Ok(match info.known.name {
+        "connlimit" => Arc::new(connlimit::Rule::parse(info, build)?),
+        "recent" => Arc::new(recent::Rule::parse(info, build)?),
+        "set" => Arc::new(set::Rule::parse(info, build)?),
+        _ => Arc::new(matches::Match::parse(info, build)?),
+    })
 }
 
 pub fn parse_target(attrs: &Attrs, build: &mut Build) -> Result<Arc<dyn Expression>> {

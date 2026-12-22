@@ -107,7 +107,7 @@ impl Times {
 }
 
 /// An address of a family, as [`tuple::Address`].
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Key {
     address: [u8; 16],
     v6: bool,
@@ -121,7 +121,7 @@ impl Key {
         }
     }
 
-    fn masked(self, mask: [u8; 16]) -> Key {
+    pub fn masked(self, mask: [u8; 16]) -> Key {
         let mask = match self.v6 {
             true => u128::from_be_bytes(mask),
             false => u32::from_be_bytes([mask[0], mask[1], mask[2], mask[3]]).into(),
