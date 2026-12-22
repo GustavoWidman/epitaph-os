@@ -97,6 +97,22 @@ impl ReceiveQueue {
         !self.ahead.is_empty()
     }
 
+    /// The first part of `start..end` that waits past a gap already.
+    pub fn held_part(&self, start: Seq, end: Seq) -> Option<(Seq, Seq)> {
+        let first = self
+            .ahead
+            .partition_point(|(at, held)| *at + held.len() <= start);
+        let mut part = None;
+        for (at, held) in self.ahead.range(first..) {
+            let (from, to) = part.unwrap_or(((*at).max(start), (*at).max(start)));
+            if *at > to || to >= end {
+                break;
+            }
+            part = Some((from, (*at + held.len()).min(end)));
+        }
+        part.filter(|(from, to)| from < to)
+    }
+
     /// Takes in segment data at `seq`, which the caller trimmed so that it
     /// starts no earlier than `next`, the next byte expected, and ends
     /// inside the window. Returns how far `next` moves.

@@ -104,6 +104,8 @@ pub struct Connection {
     peer_clock: PeerClock,
     ts_offset: u32,
     sack: bool,
+    /// Data of the peer that came again, which the next segment tells it.
+    came_again: Option<(Seq, Seq)>,
     scoreboard: Scoreboard,
 
     cwnd: usize,
@@ -224,6 +226,7 @@ impl Connection {
             peer_clock: PeerClock::default(),
             ts_offset,
             sack: false,
+            came_again: None,
             scoreboard: Scoreboard::default(),
             cwnd: INITIAL_WINDOW * default_mss(remote),
             ssthresh: usize::MAX,
@@ -1027,6 +1030,7 @@ impl Connection {
     /// One without data may be such an answer itself, and two ends that do
     /// not agree would go on for ever, so those get one only now and then.
     fn object(&mut self, now: Instant, segment: &Segment) {
+        self.note_old(segment);
         if segment.payload.is_empty() {
             let last = self.objected_at.replace(now);
             if last.is_some_and(|at| now.since(at) < OBJECTION_INTERVAL) {
@@ -1035,6 +1039,15 @@ impl Connection {
             }
         }
         self.ack_now = true;
+    }
+
+    /// Keeps in mind which data of `segment` was acknowledged before.
+    fn note_old(&mut self, segment: &Segment) {
+        let start = segment.seq();
+        let end = (start + segment.payload.len()).min(self.rcv_nxt);
+        if start < end {
+            self.came_again = Some((start, end));
+        }
     }
 
     fn timestamp_of(&self, segment: &Segment) -> Option<u32> {
@@ -1371,6 +1384,7 @@ impl Connection {
         let mut payload = segment.payload.clone();
         let mut fin = segment.has(Flags::FIN);
         if seq < self.rcv_nxt {
+            self.note_old(segment);
             let skip = self.rcv_nxt.since(seq);
             if skip > payload.len() {
                 // Everything, FIN included, came before.
@@ -1406,6 +1420,10 @@ impl Connection {
             self.rcv_mss = self.rcv_mss.max(length.min(self.adv_mss));
             let in_order = seq == self.rcv_nxt;
             let had_gap = self.receive.has_gap();
+            if had_gap {
+                let held = self.receive.held_part(seq, seq + length);
+                self.came_again = held.or(self.came_again);
+            }
             self.receive.limit(self.config.receive_buffer);
             let moved = self.receive.insert(self.rcv_nxt, seq, payload);
             if !in_order {
@@ -1519,14 +1537,20 @@ impl Connection {
         }
     }
 
-    /// What arrived past a gap, as the next segment tells the peer.
+    /// What came twice, RFC 2883, and what arrived past a gap, as the next
+    /// segment tells the peer.
     fn sack_blocks(&self) -> ([(Seq, Seq); tcp::MAX_SACK], usize) {
         let mut blocks = [(Seq(0), Seq(0)); tcp::MAX_SACK];
-        if !self.sack || !self.receive.has_gap() {
+        if !self.sack {
             return (blocks, 0);
         }
         let room = if self.timestamps { 3 } else { tcp::MAX_SACK };
-        let count = self.receive.sack_blocks(&mut blocks[..room]);
+        let twice = usize::from(self.came_again.is_some());
+        blocks[0] = self.came_again.unwrap_or(blocks[0]);
+        let mut count = twice;
+        if self.receive.has_gap() {
+            count += self.receive.sack_blocks(&mut blocks[twice..room]);
+        }
         (blocks, count)
     }
 
@@ -1634,6 +1658,9 @@ impl Connection {
         if end > self.snd_max {
             self.snd_max = end;
         }
+        if !syn {
+            self.came_again = None;
+        }
         if length > 0 {
             self.unacked_since.get_or_insert(now);
         }
@@ -1738,8 +1765,8 @@ impl Connection {
         if !can_send_data {
             return;
         }
-        let size = self.segment_size();
         loop {
+            let size = self.segment_size();
             if self.snd_nxt < self.snd_max {
                 if let Some((_, end)) = self.scoreboard.covering(self.snd_nxt) {
                     self.snd_nxt = end;
@@ -2152,5 +2179,44 @@ mod tests {
             let syn = syn(iss, stamp);
             assert_eq!(rx.time_wait_accepts(Instant(0), &syn), accepts);
         }
+    }
+
+    /// The answers of `rx` to `segments`, at `now`.
+    fn answers(rx: &mut Connection, now: Instant, segments: &[Segment]) -> Vec<Segment> {
+        let mut answers = Vec::new();
+        for segment in segments {
+            rx.input(now, segment, &mut answers);
+        }
+        answers.into_iter().map(segment).collect()
+    }
+
+    const LATER: Instant = Instant(1_000_000);
+
+    #[test]
+    fn what_comes_twice_is_told() {
+        let (mut tx, mut rx) = connected(Config::default());
+        let sent = stream(&mut tx, 4);
+        let block = |first: usize, last: usize| {
+            let end = sent[last].seq() + sent[last].len();
+            (sent[first].seq().0, end.0)
+        };
+        let blocks = |answers: Vec<Segment>| {
+            let last = answers.last().unwrap();
+            last.header.options.sack_blocks().to_vec()
+        };
+        answers(&mut rx, LATER, &sent[..1]);
+        // Before the gap, then behind it, where the second block has it.
+        let answer = answers(&mut rx, LATER, &sent[..1]);
+        assert_eq!(blocks(answer), [block(0, 0)]);
+        let answer = answers(&mut rx, LATER, &sent[2..]);
+        assert_eq!(blocks(answer), [block(2, 3)]);
+        let answer = answers(&mut rx, LATER, &sent[3..]);
+        assert_eq!(blocks(answer), [block(3, 3), block(2, 3)]);
+        // It is told once.
+        rx.ack_now = true;
+        let mut answer = Vec::new();
+        rx.output(LATER, &mut answer);
+        let answer = answer.into_iter().map(segment).collect();
+        assert_eq!(blocks(answer), [block(2, 3)]);
     }
 }
