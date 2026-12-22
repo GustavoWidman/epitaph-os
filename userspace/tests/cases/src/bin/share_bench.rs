@@ -49,6 +49,7 @@ const ROUNDS: &[(&str, Make)] = &[
     ("wake_nobody", wake_nobody),
     ("touch_page", touch_page),
     ("map_page", map_page),
+    ("read_zeroes", read_zeroes),
 ];
 
 fn main() {
@@ -263,6 +264,22 @@ fn touch_page(_: usize) -> Round {
     Box::new(move || {
         touch(page);
         let args = [page, PAGE as u64, MADV_DONTNEED];
+        must(call(Sys::madvise, args), "MADV_DONTNEED");
+    })
+}
+
+/// Reads 64 pages that nobody wrote to, for which there may be one page of
+/// zeroes for all.
+fn read_zeroes(_: usize) -> Round {
+    const MADV_DONTNEED: u64 = 4;
+    const PAGES: usize = 64;
+    let pages = map(PAGES * PAGE);
+    Box::new(move || {
+        for page in 0..PAGES {
+            // SAFETY: the mapping is this thread's own and large enough.
+            unsafe { ((pages as usize + page * PAGE) as *const u8).read_volatile() };
+        }
+        let args = [pages, (PAGES * PAGE) as u64, MADV_DONTNEED];
         must(call(Sys::madvise, args), "MADV_DONTNEED");
     })
 }
