@@ -410,30 +410,33 @@ fn adopt(process: &Process, orphans: Vec<Arc<Process>>) {
     let Some(init) = ns.reaper().or_else(|| super::find(1)) else {
         return;
     };
-    let mut above = process.parent();
-    let (reaper, ended) = loop {
+    let nearest = |mut above: Option<Arc<Process>>| loop {
         let reaper = above
             .filter(|above| above.pid != init.pid && above.pid_ns().level() == ns.level())
             .unwrap_or_else(|| init.clone());
-        let takes = reaper.pid == init.pid || reaper.controls.subreaper.load(Ordering::Relaxed);
-        if takes {
-            let alone = ends_alone(&reaper, Some(Signal::SIGCHLD));
-            // One that ends later sees its new parent and tells it, and so
-            // does a tracer that lets go of one.
-            let ended: Vec<_> = orphans
-                .iter()
-                .filter_map(|orphan| Some((orphan, orphan.pass_on(&reaper, alone)?)))
-                .collect();
-            let mut family = reaper.family.lock();
-            if !family.closed || reaper.pid == init.pid {
-                family.children.extend(orphans.iter().cloned());
-                break (reaper.clone(), ended);
-            }
-            ended.iter().for_each(|(orphan, _)| orphan.has_told());
+        if reaper.pid == init.pid || reaper.controls.subreaper.load(Ordering::Relaxed) {
+            break reaper;
         }
         above = reaper.parent();
     };
-    for (orphan, status) in ended {
-        tell(&reaper, orphan, Some(Signal::SIGCHLD), status);
+    let mut reaper = nearest(process.parent());
+    for orphan in &orphans {
+        let ended = loop {
+            let alone = ends_alone(&reaper, Some(Signal::SIGCHLD));
+            // One that ends once it has the new parent tells it, and so does
+            // a tracer that lets go of one. If it leaves no zombie, it takes
+            // itself out of the children, so it has to be there by then.
+            let mut family = reaper.family.lock();
+            if !family.closed || reaper.pid == init.pid {
+                let ended = orphan.pass_on(&reaper, alone);
+                family.children.push(orphan.clone());
+                break ended;
+            }
+            drop(family);
+            reaper = nearest(reaper.parent());
+        };
+        if let Some(status) = ended {
+            tell(&reaper, orphan, Some(Signal::SIGCHLD), status);
+        }
     }
 }
