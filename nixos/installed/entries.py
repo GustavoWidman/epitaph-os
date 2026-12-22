@@ -3,6 +3,7 @@
 `install SYSTEM` runs after NixOS's own installer. It gives each generation
 that has an entry one of Epitaph, and has the machine start SYSTEM's next.
 `confirm` and `stop` run on Epitaph, once the boot is good and as it ends.
+`seen` runs on NixOS once its boot is good. `status` runs on both.
 
 An entry is armed with one try. systemd-boot takes that away, by renaming
 the entry, before it starts the kernel, and passes over an entry without
@@ -26,6 +27,15 @@ SLACK = 1 << 20
 # Boots in a row that were confirmed and then ended without a shutdown.
 CRASHES = 3
 LOADER = "4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+# Has the garbage collector keep the NixOS that the machine returns to.
+ROOT = "/nix/var/nix/gcroots/epitaph-nixos"
+# There is one once a switch on NixOS has chosen what to return to.
+SWITCHED = "/run/epitaph-switched"
+COUNTS = {
+    "yes": "counts boots",
+    "no": "does not count boots, so NixOS stays the default",
+    None: "may count boots, which the first boot of Epitaph shows",
+}
 SECURE_BOOT = "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
 
 
@@ -187,14 +197,14 @@ def settings(machine):
     return {k: v.strip() for k, _, v in (line.partition(" ") for line in lines)}
 
 
-def prefer(machine, entry):
-    """Has systemd-boot start `entry` while it has tries, or never again."""
+def select(machine, **entries):
+    """Has systemd-boot start the entry `preferred` while it has tries, and
+    otherwise `default`. What is not given stays as it is."""
     lines = machine.config.read_text().splitlines()
-    kept = [line for line in lines if line.split(" ")[0] != "preferred"]
-    if entry is not None:
-        kept.append(f"preferred {entry}")
-    if kept != lines:
-        replace(machine.config, "".join(f"{line}\n" for line in kept).encode())
+    new = [line for line in lines if line.split(" ")[0] not in entries]
+    new += [f"{key} {entry}" for key, entry in entries.items()]
+    if new != lines:
+        replace(machine.config, "".join(f"{line}\n" for line in new).encode())
 
 
 class Generation:
@@ -220,55 +230,153 @@ class Generation:
         self.text = "".join(f"{line}\n" for line in text).encode()
 
 
-def generations(machine):
-    """The systems that NixOS's entries start and that have an Epitaph half."""
+class Fallback:
+    """The NixOS that the machine returns to. That is the one of the last switch
+    on NixOS, or one that ran and passed the checks since. A switch on Epitaph
+    leaves it as it is, since nobody has seen the new one start.
+
+    NixOS's installer removes the entry of a generation that is gone, or over
+    `configurationLimit`. Then this has an entry and files of its own."""
+
+    def __init__(self, machine, state, own):
+        self.system, self.title = state["system"], state["title"]
+        self.sources, self.text = {}, None
+        if self.system in own:
+            self.entry = own[self.system]["id"]
+            return
+        boot = json.loads(machine.path(f"{self.system}/boot.json").read_text())
+        spec = boot["org.nixos.bootspec.v1"]
+        tree = boot.get("org.nixos.systemd-boot", {}).get("devicetree")
+        if spec.get("initrdSecrets") or boot.get("org.nixos.extra-initrd.v1", {}).get("paths"):
+            raise Problem(f"{self.title} needs more than its store path has to start")
+        head = [f"title {self.title}, kept", f"version {state['version']}"]
+        head.append(f"sort-key {state['sort-key']}")
+        for key, path in [("linux", spec["kernel"]), ("initrd", spec["initrd"]), ("devicetree", tree)]:
+            if path:
+                source = machine.path(path)
+                name = f"{digest(source.read_bytes())[:32]}-{key}"
+                self.sources[name] = source
+                head.append(f"{key} /EFI/epitaph/{name}")
+        options = " ".join([f"init={spec['init']}", *spec["kernelParams"]])
+        self.text = "".join(f"{line}\n" for line in [*head, f"options {options}"]).encode()
+        self.entry = f"epitaph-nixos-{digest(self.text)[:32]}.conf"
+
+
+def installed(machine):
+    """The systems that NixOS's entries start, with the fields of the entry."""
     found = {}
     for path in sorted(machine.entries.glob("nixos-*.conf")):
         lines = path.read_text().splitlines()
         fields = {k: v for k, _, v in (line.partition(" ") for line in lines)}
         init = re.search(r"(?:^| )init=(\S+)/init(?: |$)", fields.get("options", ""))
-        if init and machine.path(f"{init[1]}/epitaph-boot.json").exists():
-            title, version = fields.get("title", ""), fields.get("version", "0")
-            found[init[1]] = Generation(machine, init[1], title, version)
+        if init:
+            found[init[1]] = fields | {"id": path.name}
     return found
+
+
+def generations(machine, own):
+    """Those of the systems that have an Epitaph half."""
+    return {
+        system: Generation(machine, system, fields.get("title", ""), fields.get("version", "0"))
+        for system, fields in own.items()
+        if machine.path(f"{system}/epitaph-boot.json").exists()
+    }
+
+
+def keep(machine, system, fields):
+    """Notes that the machine returns to `system`."""
+    state = {
+        "system": system,
+        "title": fields.get("title", ""),
+        "version": fields.get("version", "0"),
+        "sort-key": fields.get("sort-key", "nixos"),
+    }
+    machine.write("nixos", json.dumps(state))
+    root(machine, system)
+
+
+def root(machine, system):
+    """Has the garbage collector leave `system` alone."""
+    link = machine.path(ROOT)
+    new = link.with_name(link.name + ".new")
+    new.unlink(missing_ok=True)
+    new.symlink_to(system)
+    os.rename(new, link)
+
+
+def last_seen(machine):
+    """What `keep` noted, if the system is still there."""
+    state = json.loads(machine.read("nixos") or "null")
+    return state if state and machine.path(state["system"]).exists() else None
+
+
+def fallback(machine, own):
+    """The NixOS that the machine returns to, or None if NixOS's installer is
+    to choose."""
+    state = last_seen(machine)
+    try:
+        return Fallback(machine, state, own) if state else None
+    except (Problem, OSError, KeyError, ValueError) as error:
+        say(f"cannot keep the last NixOS that ran, so the new one takes its place: {error}")
+        return None
 
 
 def install(machine, system):
     # The installer of NixOS has just written the configuration, without
     # `preferred`: the machine starts NixOS until the end of this.
     system = str(system)
-    found = generations(machine)
+    own = installed(machine)
+    found = generations(machine, own)
     chosen = found.get(system)
     if chosen is None:
         raise Problem(f"NixOS wrote no entry for {system}")
     machine.files.mkdir(parents=True, exist_ok=True)
+    state = last_seen(machine)
+    if state and machine.on_epitaph():
+        root(machine, state["system"])
+    else:
+        keep(machine, system, own[system])
+        machine.path(SWITCHED).touch()
+    last = fallback(machine, own)
 
     # First what no generation names, which makes room.
     kept = {generation.entry for generation in found.values()}
+    if last:
+        kept.add(last.entry)
     for path in machine.entries.glob("epitaph-*"):
         if re.sub(r"\+\d+(-\d+)?\.conf$", ".conf", path.name) not in kept:
             path.unlink()
     files = {name for generation in found.values() for name in generation.sources}
+    if last:
+        files |= last.sources.keys()
     for path in machine.files.iterdir():
         if path.name not in files:
             path.unlink()
 
+    present = {path.name for path in machine.files.iterdir()}
+    if last and last.text:
+        try:
+            fill(machine, last.title, last.sources, present)
+            path = machine.entries / last.entry
+            if not path.exists() or path.read_bytes() != last.text:
+                path.unlink(missing_ok=True)
+                create(path, last.text)
+        except Problem as problem:
+            say(problem)
+            last = None
+    if last and last.system != system:
+        select(machine, default=last.entry)
+        say(f"if a boot fails, the machine returns to {last.title}, the last that ran")
+
     others = [generation for generation in found.values() if generation is not chosen]
     for generation in [chosen, *others]:
-        missing = {
-            name: source
-            for name, source in generation.sources.items()
-            if not (machine.files / name).exists()
-        }
-        need = sum(source.stat().st_size for source in missing.values()) + SLACK
-        if missing and need > machine.free():
-            text = f"{machine.esp} has no room for the {need} bytes of {generation.system}"
+        try:
+            fill(machine, generation.system, generation.sources, present)
+        except Problem as problem:
             if generation is chosen:
-                raise Problem(f"{text}; the machine starts NixOS")
-            say(text)
+                raise Problem(f"{problem}; the machine starts NixOS") from None
+            say(problem)
             continue
-        for name, source in missing.items():
-            copy(source, machine.files / name)
         paths = named(machine, generation.entry)
         if not any(whole(path) for path in paths):
             for path in paths:
@@ -278,6 +386,19 @@ def install(machine, system):
     machine.write("crashes", 0)
     machine.write("chosen", chosen.entry)
     start(machine, chosen.entry)
+
+
+def fill(machine, what, sources, present):
+    """Copies the files that are not `present`, if there is room for all."""
+    missing = {name: source for name, source in sources.items() if name not in present}
+    need = sum(source.stat().st_size for source in missing.values()) + SLACK
+    if missing and need > machine.free():
+        raise Problem(
+            f"{machine.esp} has no room for the {need} bytes of {what}"
+        )
+    for name, source in missing.items():
+        copy(source, machine.files / name)
+        present.add(name)
 
 
 def copy(source, path):
@@ -307,7 +428,7 @@ def start(machine, entry):
         return
     arm(machine, entry)
     if counts == "yes":
-        prefer(machine, entry)
+        select(machine, preferred=entry)
         say(f"the next boot starts {entry}")
     elif machine.on_epitaph():
         say("whether this machine counts boots is not known yet. Switch from NixOS, or confirm this boot first.")
@@ -346,7 +467,7 @@ def confirm(machine):
             # Arm it first, so that it is never the choice without a count.
             arm(machine, entry)
             if machine.read("chosen") == entry:
-                prefer(machine, entry)
+                select(machine, preferred=entry)
     if machine.read("counts") == "no":
         say("the firmware did not lower the count of this boot's entry. NixOS stays the default.")
     elif crashes >= CRASHES:
@@ -364,6 +485,49 @@ def stop(machine):
         arm(machine, entry)
 
 
+def seen(machine):
+    """NixOS runs, and passed the checks of a boot."""
+    system = os.readlink(machine.path("/run/booted-system"))
+    own = installed(machine)
+    last = fallback(machine, own)
+    # A switch since the start has chosen already.
+    if machine.path(SWITCHED).exists() or system not in own or (last and last.system == system):
+        return
+    # The old one is free to go once nothing starts it.
+    select(machine, default=own[system]["id"])
+    keep(machine, system, own[system])
+    say(f"if a boot of Epitaph fails, the machine returns to {own[system].get('title', system)}")
+
+
+def status(machine):
+    own, conf = installed(machine), settings(machine)
+    chosen = machine.read("chosen")
+    paths = named(machine, chosen) if chosen else []
+    left = sum(tries(path) or 0 for path in paths)
+    system = os.readlink(machine.path("/run/booted-system"))
+    if machine.on_epitaph():
+        runs = f"Epitaph, {booted(machine)}"
+        failed = chosen != booted(machine) and not left
+    else:
+        runs = own.get(system, {}).get("title", "NixOS")
+        failed = not left
+    title = next((l.removeprefix("title ") for p in paths for l in p.read_text().splitlines()), chosen)
+    if failed:
+        outcome = "its boot failed, and it starts again after the next switch"
+    elif conf.get("preferred") == chosen:
+        outcome = "starts next"
+    else:
+        outcome = "is not selected"
+    last = last_seen(machine) or {}
+    print(f"runs:       {runs}")
+    print(f"            {system}")
+    print(f"installed:  {title}")
+    print(f"            {outcome}")
+    print(f"falls back: {last.get('title')}")
+    print(f"            {last.get('system')}")
+    print(f"firmware:   {COUNTS[machine.read('counts')]}")
+
+
 def main(arguments):
     esp, action, *rest = arguments
     machine = Machine(esp)
@@ -371,7 +535,7 @@ def main(arguments):
         if action == "install":
             install(machine, *rest)
         else:
-            {"confirm": confirm, "stop": stop}[action](machine)
+            {"confirm": confirm, "stop": stop, "seen": seen, "status": status}[action](machine)
     except (Problem, OSError) as error:
         say(error)
         return 1
