@@ -7,6 +7,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::time::Duration;
 
 use cases::identity::*;
+use cases::namespaces::{inside, mount};
 use cases::pty::{self, *};
 use cases::raw::*;
 use cases::{fail, sys};
@@ -365,6 +366,41 @@ fn termio() {
     pty::close(slave);
 }
 
+/// The instances of other mount namespaces leave a quarter of all terminals
+/// to those of the first.
+fn reserve() {
+    const DIR: &str = "/tmp/pty-reserve";
+    const RLIMIT_NOFILE: u64 = 7;
+    let setting = |name: &str| {
+        let text = fs::read_to_string(format!("/proc/sys/kernel/pty/{name}"));
+        let text = text.unwrap_or_else(|err| fail(format!("pty/{name}: {err}")));
+        text.trim().parse::<u64>().ok()
+    };
+    expect(setting("max"), Some(4096), "the most terminals");
+    expect(setting("reserve"), Some(1024), "the reserve");
+    fs::create_dir(DIR).unwrap_or_else(|err| fail(format!("mkdir {DIR}: {err}")));
+    inside(0, || {
+        let limit = [5000u64; 2];
+        let limit = [0, RLIMIT_NOFILE, limit.as_ptr() as u64, 0];
+        must(call(Sys::prlimit64, limit), "prlimit64");
+        let mounted = mount("devpts", DIR, "devpts", 0);
+        must(mounted, "mount devpts");
+        let ptmx = format!("{DIR}/ptmx");
+        let mut made = (0..4096).map(|_| pty::open(&ptmx, O_RDWR | O_NOCTTY));
+        let last = made.find(|opened| opened.is_err());
+        expect(
+            last.map(|end| end.err()),
+            Some(Some(ENOSPC)),
+            "one too many",
+        );
+        let taken = setting("nr").unwrap_or(0);
+        expect((3000..=3072).contains(&taken), true, "what they may take");
+        let (master, _) = pty::master();
+        pty::close(master);
+    });
+    let _ = fs::remove_dir(DIR);
+}
+
 fn main() {
     termio();
     names();
@@ -374,4 +410,5 @@ fn main() {
     master_closes();
     packets();
     instances();
+    reserve();
 }

@@ -20,7 +20,7 @@ use vfs::{
     RenameMode, Result, SetAttr,
 };
 
-use super::attributes::Attributes;
+use super::{attributes::Attributes, vfs};
 use crate::{
     process,
     sync::IrqSpinLock,
@@ -30,6 +30,10 @@ use crate::{
 /// The most pseudo-terminals there are at once, in all instances:
 /// `/proc/sys/kernel/pty/max`.
 pub const MAX: u32 = 4096;
+/// How many of them only the instances mounted in the first mount namespace
+/// may take, so that a container leaves some to who manages the machine:
+/// `/proc/sys/kernel/pty/reserve`.
+pub const RESERVE: u32 = 1024;
 static COUNT: AtomicU32 = AtomicU32::new(0);
 
 const ROOT_INO: u64 = 1;
@@ -87,6 +91,8 @@ impl Options {
 pub struct DevPts {
     dev: Dev,
     options: IrqSpinLock<Options>,
+    /// How many terminals there may be in all when it makes another.
+    most: u32,
     root: Arc<Root>,
     ptmx: Arc<Node>,
     /// The terminals that have a name, by number.
@@ -104,9 +110,15 @@ impl DevPts {
     pub fn new(dev: Dev, options: &[u8]) -> Result<Arc<DevPts>> {
         let cred = process::cred();
         let options = Options::parse(options, &cred)?;
+        let mounts = process::current().thread().namespaces().mounts.clone();
+        let most = match Arc::ptr_eq(&mounts, vfs().mounts()) {
+            true => MAX,
+            false => MAX - RESERVE,
+        };
         Ok(Arc::new_cyclic(|this| DevPts {
             dev,
             options: IrqSpinLock::new(options),
+            most,
             root: Arc::new(Root {
                 instance: this.clone(),
                 attributes: Attributes::new(0o755, cred.fsuid, cred.fsgid),
@@ -146,7 +158,7 @@ impl DevPts {
         let mut numbers = self.numbers.lock();
         let free = (0..max)
             .find(|number| !numbers.contains(number))
-            .filter(|_| COUNT.load(Ordering::Relaxed) < MAX)
+            .filter(|_| COUNT.load(Ordering::Relaxed) < self.most)
             .ok_or(Errno::ENOSPC)?;
         numbers.insert(free);
         COUNT.fetch_add(1, Ordering::Relaxed);
