@@ -51,6 +51,25 @@ confirmed() {
     test -e /run/host-check
     test "$(cat /var/lib/epitaph/counts)" = yes
     grep -q '^preferred epitaph-' /boot/loader/loader.conf
+    guarded
+}
+
+# guarded: that the kernel resets the machine when the service manager hangs,
+# unless the configuration of the generation says otherwise. It begins a while
+# after the confirmation.
+guarded() {
+    if [ "$(cat /etc/test-generation)" = two ]; then
+        sleep 2
+        test "$(cat /proc/sys/kernel/epitaph_watchdog)" = 0
+        return
+    fi
+    for _ in $(seq 100); do
+        left=$(cat /proc/sys/kernel/epitaph_watchdog)
+        [ "$left" = 0 ] || break
+        sleep 0.2
+    done
+    test "$left" -gt 200
+    test "$left" -le 300
 }
 
 # logged STEP KERNEL: that the journal has the boot of STEP on the KERNEL.
