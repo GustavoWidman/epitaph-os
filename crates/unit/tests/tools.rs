@@ -3,6 +3,7 @@
 mod common;
 
 use std::rc::Rc;
+use unit::notify::{self, Processes};
 
 use common::world::World;
 use common::{host, Tree};
@@ -2091,4 +2092,42 @@ fn tmpfiles_reads_its_command_line() {
         refused("a.conf"),
         "give one of --create, --clean and --remove"
     );
+}
+
+#[test]
+fn notify_reads_its_command_line() {
+    let request = |arguments: &[&str]| {
+        let arguments: Vec<String> = arguments.iter().map(|word| word.to_string()).collect();
+        let processes = Processes {
+            own: 30,
+            parent: 20,
+            manager: Some(10),
+        };
+        notify::request(&arguments, processes, 7)
+    };
+    let asked = request(&["--status", "half way there", "--ready", "X_Y=1"]).unwrap();
+    assert_eq!(asked.lines, ["STATUS=half way there", "READY=1", "X_Y=1"]);
+    assert!(asked.block);
+    assert_eq!(asked.sender, 20);
+    for (argument, pid) in [
+        ("--pid", 20),
+        ("--pid=", 20),
+        ("--pid=auto", 20),
+        ("--pid=self", 30),
+        ("--pid=parent", 20),
+        ("--pid=44", 44),
+    ] {
+        let asked = request(&[argument]).expect(argument);
+        assert_eq!(asked.sender, pid, "{argument}");
+        assert_eq!(asked.lines, [format!("MAINPID={pid}")], "{argument}");
+    }
+    assert!(request(&["--booted"]).unwrap().booted);
+    assert!(request(&["--help"]).unwrap().help);
+    assert!(request(&["--version"]).unwrap().version);
+    let refused = |arguments: &[&str]| request(arguments).unwrap_err();
+    assert_eq!(refused(&["--status"]), "--status needs a value");
+    assert_eq!(refused(&["--pid=soon"]), "not a process ID: soon");
+    assert_eq!(refused(&["--uid=1"]), "unrecognized option '--uid=1'");
+    assert_eq!(refused(&["ready"]), "not an assignment: ready");
+    assert_eq!(refused(&["--no-block"]), "nothing to say");
 }
