@@ -20,7 +20,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use abi::{InotifyEvent, Pod, WatchMask};
 use spin::Mutex;
@@ -43,6 +43,14 @@ pub static LIMITS: Limits = Limits {
     user_instances: AtomicU32::new(128),
     user_watches: AtomicU32::new(8192),
 };
+
+/// How much memory the unread events of all instances of a user may take.
+/// Linux charges it to the memory control group instead. A queue with the
+/// usual number of the longest events takes a thirteenth of it.
+const USER_MEMORY: usize = 64 << 20;
+/// What an instance may hold of that whatever the others of its user do, so
+/// that one whose reader sleeps silences no other.
+const OWN_MEMORY: usize = 256 << 10;
 
 /// What names an object of a filesystem for as long as a watch holds its
 /// inode: see [`Inode::identity`].
@@ -95,6 +103,8 @@ struct Registry {
 struct User {
     instances: u32,
     watches: u32,
+    /// The memory of the unread events.
+    memory: Arc<AtomicUsize>,
 }
 
 /// One watch.
@@ -122,6 +132,9 @@ struct State {
     events: VecDeque<Event>,
     /// What every event takes in a reader's buffer.
     bytes: usize,
+    /// The memory the events take, and that of all of the user.
+    memory: usize,
+    of_user: Arc<AtomicUsize>,
     limit: usize,
     /// Whether the event that says some were left out is there.
     overflowed: bool,
@@ -141,6 +154,11 @@ impl Event {
     fn len(&self) -> usize {
         size_of::<InotifyEvent>() + InotifyEvent::padded_len(self.name.len())
     }
+
+    /// The memory it takes.
+    fn memory(&self) -> usize {
+        size_of::<Event>() + self.name.len()
+    }
 }
 
 impl State {
@@ -148,7 +166,7 @@ impl State {
     /// first one too many is left out for one that says so, and those
     /// after it are left out alone.
     fn push(&mut self, event: Event) -> bool {
-        let event = if self.events.len() < self.limit {
+        let event = if self.has_room(&event) {
             let same = |last: &Event| {
                 last.wd == event.wd && last.mask == event.mask && last.name == event.name
             };
@@ -167,8 +185,33 @@ impl State {
             }
         };
         self.bytes += event.len();
+        self.count(event.memory() as isize);
         self.events.push_back(event);
         true
+    }
+
+    fn pop(&mut self) {
+        if let Some(event) = self.events.pop_front() {
+            self.bytes -= event.len();
+            self.count(-(event.memory() as isize));
+        }
+    }
+
+    fn has_room(&self, event: &Event) -> bool {
+        let (own, all) = (self.memory, self.of_user.load(Ordering::Relaxed));
+        let fits = |held: usize, most| held + event.memory() <= most;
+        self.events.len() < self.limit && (fits(own, OWN_MEMORY) || fits(all, USER_MEMORY))
+    }
+
+    fn count(&mut self, change: isize) {
+        self.memory = self.memory.wrapping_add_signed(change);
+        self.of_user.fetch_add(change as usize, Ordering::Relaxed);
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        self.count(-(self.memory as isize));
     }
 }
 
@@ -449,7 +492,7 @@ impl Instance {
     /// An instance of `user`, which calls `ready` whenever it has something
     /// new to read. `EMFILE` if the user has too many.
     pub fn new(user: u32, ready: impl Fn() + Send + Sync + 'static) -> Result<Instance> {
-        with(|registry, _| {
+        let of_user = with(|registry, _| {
             let limit = LIMITS.user_instances.load(Ordering::Relaxed);
             let count = registry.user(user);
             if count.instances >= limit {
@@ -457,13 +500,15 @@ impl Instance {
                 return Err(Errno::EMFILE);
             }
             count.instances += 1;
-            Ok(())
+            Ok(count.memory.clone())
         })?;
         Ok(Instance {
             queue: Arc::new(Queue {
                 state: Mutex::new(State {
                     events: VecDeque::new(),
                     bytes: 0,
+                    memory: 0,
+                    of_user,
                     overflowed: false,
                     limit: LIMITS.queued_events.load(Ordering::Relaxed) as usize,
                     last: 0,
@@ -561,8 +606,7 @@ impl Instance {
             if event.mask == WatchMask::IN_Q_OVERFLOW {
                 state.overflowed = false;
             }
-            state.bytes -= len;
-            state.events.pop_front();
+            state.pop();
         }
         match filled {
             0 if state.events.is_empty() => None,
