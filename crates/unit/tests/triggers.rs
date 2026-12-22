@@ -629,12 +629,9 @@ fn fixed_delay_follows_the_machine_and_unit_across_restarts() {
     ]);
     let delay = |world: &mut World, name: &str| {
         world.start(name);
-        let at = world
-            .property(name, "NextElapseUSecRealtime")
-            .parse::<u64>()
-            .unwrap();
+        let at = world.manager.deadline().unwrap();
         world.stop(name);
-        at - world.clock.realtime - 60_000_000
+        at - world.clock.monotonic - 60_000_000
     };
     let first = delay(&mut world, "a.timer");
     assert!(first < 3_600_000_000);
