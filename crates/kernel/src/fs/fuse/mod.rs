@@ -12,6 +12,7 @@ mod ioctl;
 mod lock;
 mod names;
 mod node;
+mod notify;
 mod open;
 mod poll;
 mod read;

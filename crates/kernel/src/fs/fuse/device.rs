@@ -17,13 +17,14 @@ use ::fuse::{
     queue::{Answer, Failure, Taken},
 };
 use abi::Errno;
-use buffer::{Buffer, Bytes};
+use buffer::Bytes;
 use cred::UserNs;
 use spin::Once;
 use vfs::{Dev, FileOps, Gather, OpenFile, PollEvents, PollHead};
 
 use super::{
     connection::{Call, Connection},
+    notify::{self, gathered},
     Shared, READABLE, WRITABLE,
 };
 use crate::{
@@ -138,7 +139,10 @@ impl Device {
         let header = gathered(OutHeader::SIZE, gather)?;
         let header = OutHeader::read(&header).ok_or(Errno::EINVAL)?;
         if header.is_notification() {
-            return Err(Errno::EINVAL);
+            if header.len as usize != len {
+                return Err(Errno::EINVAL);
+            }
+            return notify::take(connection, header.error, body_len, gather).map(|()| len);
         }
         match connection.change(|queue| queue.answer(*device, &header, len))? {
             Answer::Interrupt => Ok(len),
@@ -165,18 +169,6 @@ impl Device {
                 err.map_or(Ok(len), Err)
             }
         }
-    }
-}
-
-/// The next `len` bytes that the server writes.
-fn gathered(len: usize, gather: Gather<'_>) -> Result<Bytes> {
-    if len == 0 {
-        return Ok(Bytes::default());
-    }
-    let mut buffer = Buffer::try_new(len).ok_or(Errno::ENOMEM)?;
-    match gather(&mut buffer, len) == len {
-        true => Ok(buffer.freeze()),
-        false => Err(Errno::EFAULT),
     }
 }
 

@@ -11,7 +11,7 @@
 
 use alloc::{
     boxed::Box,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Weak},
     vec::Vec,
 };
@@ -173,6 +173,8 @@ pub struct Connection {
     pub owner: UserNs,
     pids: PidNs,
     pub rules: Rules,
+    /// Goes on when no name that is remembered holds any more.
+    epoch: AtomicU64,
     /// Who waits for events of open files.
     pub watches: Watches,
     /// Counts the changes to attributes, so that an answer that is older than
@@ -212,6 +214,7 @@ impl Connection {
             owner,
             pids,
             rules,
+            epoch: AtomicU64::new(0),
             watches: Watches::new(),
             changes: AtomicU64::new(1),
             key: [word(0), word(4), word(8), word(12)],
@@ -414,6 +417,16 @@ impl Connection {
     pub fn process_of(&self, pid: u32) -> i32 {
         let pid = i32::try_from(pid).ok().filter(|&pid| pid > 0);
         pid.and_then(|pid| self.pids.id(pid)).unwrap_or(0)
+    }
+
+    /// Names that were looked up in another epoch do not hold.
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    /// Has every name looked up before it is used again.
+    pub fn expire_names(&self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     /// The number that stands for the owner `owner` of locks.
@@ -654,6 +667,29 @@ impl Connection {
         self.put(&call, ids, how).map(drop)
     }
 
+    /// Sends the server what it asked for from the pages of a file, under the
+    /// number `number` that it chose.
+    pub fn send_retrieved(&self, request: Request, body: Body, number: u64) -> Result<()> {
+        let call = Arc::new(Call {
+            request,
+            body,
+            _span: None,
+            waiter: None,
+            then: SpinLock::new(None),
+            answer: SpinLock::new(None),
+        });
+        let now = time::now().as_nanos();
+        self.with(|queue| queue.send_retrieved(&call.request, number, call.clone(), now))?;
+        self.readers.notify(READABLE);
+        Ok(())
+    }
+
+    /// Hands the server everything again that it has read and not answered.
+    pub fn resend(self: &Arc<Self>) {
+        let ending = self.change(|queue| queue.resend());
+        self.end_each(ending);
+    }
+
     /// Ends every request that `ending` is about.
     fn end_each(self: &Arc<Self>, ending: Ending) {
         let mut last = 0;
@@ -800,6 +836,11 @@ impl Connection {
     /// Forgets every name in every directory.
     pub fn forget_names(&self) {
         self.each_node(|node| node.forget_names());
+    }
+
+    /// Forgets the names of the nodes `ids` that only names keep.
+    pub fn prune(&self, ids: &BTreeSet<u64>) {
+        self.each_node(|node| node.prune(ids));
     }
 
     /// Calls `visit` with every node, with no lock held. Allocates nothing.
