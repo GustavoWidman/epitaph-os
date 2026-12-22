@@ -197,6 +197,37 @@ fn zone_files_that_make_no_sense_are_refused() {
 }
 
 #[test]
+fn a_file_gives_its_changes_and_then_its_rule() {
+    let header = |changes: u8, settings: u8, names: u8| {
+        // Six counts of four bytes, of which the first three are none.
+        let mut block = [b"TZif2".as_slice(), &[0; 15], &[0; 15]].concat();
+        block.extend([changes, 0, 0, 0, settings, 0, 0, 0, names]);
+        block
+    };
+    // From two hours behind to one ahead, with a rule of three ahead.
+    let file = [
+        header(0, 1, 4).as_slice(),
+        &[0; 6],
+        b"UTC\0",
+        &header(1, 2, 8),
+        &1_700_000_010_i64.to_be_bytes(),
+        &[1],
+        &(-7200_i32).to_be_bytes(),
+        &[0, 0],
+        &3600_i32.to_be_bytes(),
+        &[0, 4],
+        b"AAA\0BBB\0",
+        b"\nCCC-3\n",
+    ]
+    .concat();
+    let zone = Zone::parse(&file).expect("a zone");
+    assert_eq!(zone.at(1_700_000_009).name, "AAA");
+    // The rule holds from the last change on.
+    assert_eq!(zone.at(1_700_000_010).name, "CCC");
+    assert_eq!(zone.at(1_700_000_010).offset, 10_800);
+}
+
+#[test]
 fn times_are_shown_with_the_name_of_their_zone() {
     let zones = zones();
     let show = |at| zones.local().timestamp(at);
