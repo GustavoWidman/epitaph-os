@@ -550,6 +550,25 @@ fn full_during_allocation_returns_every_run() -> Result<()> {
 }
 
 #[test]
+fn blocks_of_a_cancelled_write_wait_for_a_checkpoint() -> Result<()> {
+    let mut fs = format_disk(Disk {
+        capacity: Some(BASE + 330),
+        ..Disk::default()
+    })?;
+    let free = fs.space.free();
+    let mut changes = Vec::new();
+    // No `reserve` before it, so it runs out of blocks halfway.
+    let full = fs.allocate(ROOT, 0, &vec![7; 512 * BLOCK], false, &mut changes);
+    assert_eq!(full, Err(Error::Full));
+    assert!(!fs.disk.writes.is_empty());
+    assert_eq!((fs.space.free(), fs.space.unused()), (0, free));
+    fs.checkpoint()?;
+    assert_eq!(fs.space.free(), free);
+    clean(&mut fs.disk);
+    Ok(())
+}
+
+#[test]
 fn sync_after_unlink() -> Result<()> {
     let mut fs = format_disk(Disk::default())?;
     let id = fs.file(ROOT, b"x", b"data")?;
