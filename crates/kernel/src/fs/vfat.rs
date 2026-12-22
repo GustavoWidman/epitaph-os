@@ -3,8 +3,8 @@
 //! An inode number follows its short directory slot across a rename.
 
 use crate::{
-    block::{BlockDevice, BlockFile},
-    process,
+    block::{BlockDevice, BlockFile, Op, SECTOR_SIZE},
+    process, sched,
     sync::{Mutex, SpinLock},
     time,
 };
@@ -19,7 +19,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use fat::{CodePage, Entry, Error, File, Filesystem, ShortName};
 use vfs::{
     Cred, Dev, DirEntry, FileSystem, FileType, FileUsage, FsStats, Inode, Metadata, NewNode,
-    NodeKind, RenameMode, Result, SetAttr, TimeSet, Told, WriteAt,
+    NodeKind, RenameMode, Result, SetAttr, TimeSet, Told, TrimRange, WriteAt,
 };
 
 pub struct Options {
@@ -135,6 +135,13 @@ impl fat::BlockDevice for Source {
     }
     fn flush(&self) -> fat::Result<()> {
         self.0.device.flush().map_err(|_| Error::Io)
+    }
+    fn discard(&self, at: u64, len: u64) -> fat::Result<()> {
+        let run = (at / SECTOR_SIZE, len / SECTOR_SIZE);
+        self.0
+            .device
+            .erase(Op::Discard, [run])
+            .map_err(|_| Error::Io)
     }
 }
 
@@ -339,6 +346,30 @@ impl FileSystem for Volume {
     }
     fn sync(&self) -> Result<()> {
         self.root.fsync(false)
+    }
+    fn may_trim(&self) -> Result<()> {
+        match self.device.disk.discards() {
+            true => Ok(()),
+            false => Err(Errno::EOPNOTSUPP),
+        }
+    }
+    fn trim(&self, range: TrimRange) -> Result<u64> {
+        let granularity = u64::from(self.device.disk.discard_granularity());
+        let shortest = range.shortest.max(granularity);
+        let state = &self.root.shared.state;
+        let mut trimming = {
+            let mut state = state.lock();
+            state.reap(false)?;
+            let trimming = state.fs.trim(range.start, range.len, shortest);
+            trimming.map_err(errno)?
+        };
+        while state.lock().fs.trim_step(&mut trimming).map_err(errno)? {
+            if process::signal::is_ending(process::current().process()) {
+                return Err(Errno::EINTR);
+            }
+            sched::reschedule_if_needed();
+        }
+        Ok(trimming.trimmed())
     }
     fn remount(&self, ro: bool) -> Result<()> {
         let mut state = self.root.shared.state.lock();

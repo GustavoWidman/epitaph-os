@@ -712,6 +712,8 @@ The kernel claims the partition exclusively and serializes changes under a sleep
 
 A writable mount or `mount -o remount,rw` marks the volume dirty in the boot sector and, on FAT16 and FAT32, in FAT entry 1. Unmount and `mount -o remount,ro` flush changes before marking it clean. A volume found dirty at mount stays dirty for `fsck.fat`. A read-only remount frees unlinked files and returns `EBUSY` if any are still open, even for reading. Their clusters must remain available to readers and freeing them later would require writing to a read-only volume. FAT has no journal and a power loss can interrupt a directory change.
 
+`FITRIM` discards the free clusters. It looks at the FAT in memory, up to 65,536 entries or 128 MiB of discards at a time, and lets go of the mutex in between. There is no `discard` mount option.
+
 `uid`, `gid`, `umask`, `fmask` and `dmask` supply ownership and permissions. The only permission stored in a file is its read-only bit. Times are UTC, with two-second resolution for modifications and one day for accesses. A file may hold up to 4 GiB less one byte. There are no links, special files or shared file mappings.
 
 ## ext4
