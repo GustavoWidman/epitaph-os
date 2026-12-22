@@ -366,31 +366,7 @@ pub fn links(device: &Device, at: &str) -> Vec<(String, String)> {
 
 /// Processors as ranges: `0-3`.
 pub fn list(cpus: CpuSet) -> String {
-    let mut out = String::new();
-    let mut range: Option<(usize, usize)> = None;
-    let mut push = |(first, last): (usize, usize)| {
-        let comma = if out.is_empty() { "" } else { "," };
-        let _ = match first == last {
-            true => write!(out, "{comma}{first}"),
-            false => write!(out, "{comma}{first}-{last}"),
-        };
-    };
-    for cpu in cpus.iter() {
-        range = match range {
-            Some((first, last)) if last + 1 == cpu => Some((first, cpu)),
-            other => {
-                if let Some(done) = other {
-                    push(done);
-                }
-                Some((cpu, cpu))
-            }
-        };
-    }
-    if let Some(done) = range {
-        push(done);
-    }
-    out.push('\n');
-    out
+    ::cgroup::cpuset::list(cpus.0)
 }
 
 /// Processors as a number with a bit for each, as many digits as those that
