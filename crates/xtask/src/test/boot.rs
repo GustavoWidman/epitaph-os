@@ -577,7 +577,7 @@ impl Session {
                     format!("{} {options}", boot.target.serial_console())
                 };
                 set_kernel_options(boot.target, &image, &options, work_dir)?;
-                disks.extend(boot_disk_args(boot.target, &image)?);
+                disks.extend(boot_disk_args(boot.target, boot.variant.board, &image)?);
                 qemu_command(boot.machine(memory), &vars, &disks)?
             }
             Kernel::Linux => linux_command(
@@ -827,7 +827,10 @@ impl Session {
                 if image == Image::NixosLogin && !status.success() {
                     break Err(Stop::Failed(format!("QEMU exited with {status}")));
                 }
-                let finished = suite.as_ref().is_none_or(|suite| suite.end().is_some());
+                // What a script that ends with the machine did not see of the
+                // suite does not count.
+                let finished = boot.scripts.iter().any(|script| script.resets())
+                    || suite.as_ref().is_none_or(|suite| suite.end().is_some());
                 break if finished && driver.done() {
                     Ok(())
                 } else {

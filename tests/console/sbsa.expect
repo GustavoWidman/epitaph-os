@@ -1,0 +1,14 @@
+# A board that has nothing where QEMU's `virt` has it: the tables name the
+# serial port, the firmware tells the time, and PSCI resets the machine.
+boot default
+kernel epitaph
+machine sbsa-ref
+timeout 240
+expect # $
+send grep -c ^processor /proc/cpuinfo; cat /sys/class/tty/console/active; test $(date +%Y) -ge 2025 && echo "the year is $((40 + 2))"
+expect ^4$\n^ttyAMA0$\n^the year is 42$
+send seq 3000 > /tmp/lines; cat /tmp/lines; test -c /dev/rtc0 && test -d /sys/firmware/efi && echo "both $((40 + 2))"
+expect ^3000$\n^both 42$
+send echo bye; busybox reboot -f
+expect ^bye$
+reset

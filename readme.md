@@ -321,8 +321,8 @@ add each kind of test.
   but a few settings, such as `IPAccounting` and `BPFProgram`, are named in
   `systemctl status` as not applied, and a service that wants a disk image for its root doesn't
   start. the manager serves its private d-bus socket and the system bus.
-- **it has only met qemu.** the pl011, pl031 and gic addresses on aarch64 are the ones qemu's
-  `virt` machine uses, and no real hardware has booted it.
+- **it has only met qemu.** on aarch64 that is its `virt` and `sbsa-ref` machines, and no real
+  hardware has booted it.
 
 ## file structure
 

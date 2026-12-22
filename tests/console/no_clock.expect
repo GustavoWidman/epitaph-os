@@ -1,0 +1,9 @@
+# A machine whose clock nothing names, and whose firmware may not be asked,
+# starts in 1970. No other device is taken for a clock.
+boot default
+kernel epitaph
+machine virt-unknown
+options efi=noruntime
+expect # $
+send date +%Y; ls /dev/rtc0; dmesg | grep -c "the clock starts in 1970"
+expect ^1970$\n^ls: /dev/rtc0: No such file or directory$\n^1$

@@ -17,7 +17,7 @@ use crate::initramfs::build_disk_initramfs;
 use crate::net::Card;
 use crate::nix_store::fetch_packages;
 use crate::nixos;
-use crate::platform::{Accel, AccelChoice, Target};
+use crate::platform::{Accel, AccelChoice, Board, Target};
 use crate::ssh;
 use crate::stop::{describe_stop, stands_still};
 use crate::utils::cli::bytes_of;
@@ -41,6 +41,8 @@ pub(crate) const DEFAULT_CPUS: u32 = 4;
 pub(crate) struct Machine<'a> {
     pub(crate) target: Target,
     pub(crate) accel: Accel,
+    /// The board, if not the usual one.
+    pub(crate) board: Option<Board>,
     pub(crate) cpus: u32,
     /// As QEMU's `-m` takes it.
     pub(crate) memory: &'a str,
@@ -56,15 +58,21 @@ impl Machine<'_> {
             Target::X86_64 => ("qemu-system-x86_64", "q35", X86_64_CPU),
             Target::Aarch64 => ("qemu-system-aarch64", "virt,gic-version=3", AARCH64_CPU),
         };
-        let cpu = match self.accel {
+        let board = self.board.map_or(board, Board::machine);
+        let accel = match self.board.is_some_and(Board::is_emulated) {
+            true => Accel::Tcg,
+            false => self.accel,
+        };
+        let memory = self.board.and_then(Board::memory).unwrap_or(self.memory);
+        let cpu = match accel {
             Accel::Tcg => emulated,
             Accel::Kvm | Accel::Hvf => "host",
         };
         let mut command = Command::new(program);
         command
-            .args(["-machine", board, "-accel", self.accel.qemu_option()])
+            .args(["-machine", board, "-accel", accel.qemu_option()])
             .args(["-cpu", cpu, "-smp", &self.cpus.to_string()])
-            .args(["-m", self.memory])
+            .args(["-m", memory])
             .args(self.memory_is_ready.then_some("-mem-prealloc"))
             .args(EXIT_WITH_XTASK);
         command
@@ -199,6 +207,7 @@ pub(crate) fn run_qemu(options: &RunOptions) -> Result<(), String> {
     let machine = Machine {
         target,
         accel: options.accel.of(target)?,
+        board: None,
         cpus: options.smp,
         memory: options.memory.as_deref().unwrap_or(memory),
         memory_is_ready: false,
@@ -283,7 +292,7 @@ pub(crate) fn run_qemu(options: &RunOptions) -> Result<(), String> {
                 // private copy of the ESP on virtio-mmio, as in test boots.
                 let esp = dir.join("sata-esp.img");
                 copy_file(&runtime_image, &esp)?;
-                disks = boot_disk_args(target, &esp)?;
+                disks = boot_disk_args(target, None, &esp)?;
                 boot.boots = false;
             }
             let drives: Vec<Drive> = [Some(boot), root].into_iter().flatten().collect();
@@ -291,7 +300,7 @@ pub(crate) fn run_qemu(options: &RunOptions) -> Result<(), String> {
             disks
         }
         None => {
-            let mut disks = boot_disk_args(target, &runtime_image)?;
+            let mut disks = boot_disk_args(target, None, &runtime_image)?;
             disks.extend(drive_args(target, DiskDevice::VirtioBlk, root.as_slice())?);
             disks
         }
@@ -466,18 +475,32 @@ pub(crate) fn qemu_command(
     disks: &[String],
 ) -> Result<Command, String> {
     let mut command = machine.command();
-    command.args(firmware_args(machine.target, firmware_vars)?);
+    let work_dir = firmware_vars.parent().unwrap_or(Path::new("."));
+    let firmware = match machine.board {
+        Some(board) => board.firmware_args(work_dir)?,
+        None => None,
+    };
+    command.args(match firmware {
+        Some(args) => args,
+        None => firmware_args(machine.target, firmware_vars)?,
+    });
     command.args(disks);
     command.args(NO_BOOT_MENU);
     Ok(command)
 }
 
-/// The boot image at `image_path` on the machine's own virtio device: on
-/// aarch64 one that is not on PCI, which Epitaph does not see.
-pub(crate) fn boot_disk_args(target: Target, image_path: &Path) -> Result<Vec<String>, String> {
-    let model = match target {
-        Target::X86_64 => "virtio-blk-pci",
-        Target::Aarch64 => "virtio-blk-device",
+/// The boot image at `image_path` on a device of the machine's own: on
+/// aarch64's `virt` one that is not on PCI, which Epitaph does not see, and on
+/// `sbsa-ref` a disk of its SATA controller, which is not on PCI either.
+pub(crate) fn boot_disk_args(
+    target: Target,
+    board: Option<Board>,
+    image_path: &Path,
+) -> Result<Vec<String>, String> {
+    let model = match (target, board) {
+        (_, Some(Board::SbsaRef)) => "ide-hd",
+        (Target::X86_64, _) => "virtio-blk-pci",
+        (Target::Aarch64, _) => "virtio-blk-device",
     };
     Ok(vec![
         "-drive".into(),

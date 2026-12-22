@@ -165,6 +165,7 @@ pub(super) fn run(target: Target, accel: Accel, cpus: u32, rounds: u32) -> Resul
             let machine = Machine {
                 target,
                 accel,
+                board: None,
                 cpus,
                 memory: "2G",
                 memory_is_ready: true,

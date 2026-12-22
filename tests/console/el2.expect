@@ -1,0 +1,12 @@
+# The firmware runs at EL2 where there may be a hypervisor. Every CPU starts
+# there too, and PSCI takes other calls.
+boot default
+kernel epitaph
+machine virt-el2
+timeout 60
+expect # $
+send grep -c ^processor /proc/cpuinfo; cat /sys/class/tty/console/active; test $(date +%Y) -ge 2025 && echo "the year is $((40 + 2))"
+expect ^4$\n^ttyAMA0$\n^the year is 42$
+send echo bye; busybox reboot -f
+expect ^bye$
+reset

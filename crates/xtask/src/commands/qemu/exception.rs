@@ -123,7 +123,7 @@ fn test_qemu_gdbstub_exception(
     let mut command = qemu_command(
         case.machine,
         firmware_vars,
-        &boot_disk_args(case.machine.target, runtime_image)?,
+        &boot_disk_args(case.machine.target, None, runtime_image)?,
     )?;
     command.args(HEADLESS).arg("-no-shutdown");
     command.args(gdb.args()?);
