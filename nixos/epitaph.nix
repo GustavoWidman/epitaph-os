@@ -91,5 +91,16 @@ in
       out = systemd;
       outputs = [ "out" ];
     };
+
+    # NixOS puts the configured systemd on Podman's PATH for systemd-run,
+    # which is systemd's own here as well. With the original store path the
+    # wrapped Podman is the one of the binary cache.
+    virtualisation.podman.package = lib.mkDefault (pkgs.podman // {
+      override = args: pkgs.podman.override (args // {
+        extraPackages = map
+          (pkg: if pkg == config.systemd.package then pkgs.systemd else pkg)
+          args.extraPackages;
+      });
+    });
   };
 }
