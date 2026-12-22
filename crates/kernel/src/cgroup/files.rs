@@ -29,6 +29,7 @@ use super::{
 };
 use crate::{
     fs::{attributes::Attributes, text::Text},
+    mm::shared_size,
     namespace::CgroupNs,
     poll::Head,
     sched,
@@ -534,10 +535,12 @@ struct Node {
     attributes: Attributes,
     xattrs: IrqSpinLock<Xattrs>,
     /// Counts what [`Dir::changed`] told.
-    changes: AtomicU64,
+    changes: AtomicU32,
     head: Head,
     this: Weak<Node>,
 }
+
+const _: () = assert!(shared_size::<Node>() <= 256);
 
 impl Node {
     fn new(group: Id, file: File, (uid, gid): Owner) -> Arc<Node> {
@@ -546,7 +549,7 @@ impl Node {
             file,
             attributes: Attributes::new(file.mode(), uid, gid),
             xattrs: IrqSpinLock::new(Xattrs::new()),
-            changes: AtomicU64::new(1),
+            changes: AtomicU32::new(1),
             head: Head::new(),
             this: this.clone(),
         })
@@ -590,7 +593,7 @@ impl Inode for Node {
                 .user()
                 .map(|thread| thread.namespaces().cgroup.clone()),
             text: Text::new(cred),
-            seen: AtomicU64::new(0),
+            seen: AtomicU32::new(0),
             peak: AtomicU64::new(NOT_WRITTEN),
         })))
     }
@@ -631,7 +634,7 @@ struct Opened {
     ns: Option<Arc<CgroupNs>>,
     text: Text,
     /// [`Node::changes`] when `text` was last written.
-    seen: AtomicU64,
+    seen: AtomicU32,
     /// The pages in use when `memory.peak` was written to through it, or
     /// [`NOT_WRITTEN`].
     peak: AtomicU64,
