@@ -526,7 +526,10 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
             }
         }
         if needs(Initramfs::Disk, Some(Kernel::Linux)) {
-            let modules = linux_modules::modules(target, &[&DISK[..], &FILTER, &XTABLES].concat())?;
+            let modules = linux_modules::modules(
+                target,
+                &[linux_modules::ciphers(target), &DISK, &FILTER, &XTABLES].concat(),
+            )?;
             build_disk_initramfs(target, "disk-linux", &modules)?;
         }
         if needs(Initramfs::Disk, Some(Kernel::Epitaph)) {

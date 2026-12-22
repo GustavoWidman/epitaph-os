@@ -85,9 +85,9 @@
         nixPrograms = system:
           storePaths (p: [ p.bash p.coreutils p.python3 p.openssh p.curl p.ethtool p.cacert ]) system;
         translatedPrograms = storePaths (p: [ p.bash p.coreutils ]);
-        # Tools for mounting and checking images in the disk boot, and
-        # `free` for the swap boot.
-        diskTools = storePaths (p: [ p.util-linux p.e2fsprogs p.procps ]);
+        # Tools for mounting, checking and encrypting images in the disk
+        # boot, and `free` for the swap boot.
+        diskTools = storePaths (p: [ p.util-linux p.e2fsprogs p.procps p.cryptsetup p.lvm2.bin ]);
         # What the store image's disk holds, likewise: nix, what its tests
         # build with, programs that isolate others with namespaces, and a
         # tunnel and what measures it.

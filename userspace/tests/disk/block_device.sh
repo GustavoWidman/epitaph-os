@@ -20,7 +20,8 @@ case $root in
     disk=${root%1}
     name=${disk#/dev/}
     case $name in
-    vd*) major=254 ;;
+    # Linux gives it the first major number that is free.
+    vd*) major=$(sed -n 's/^ *\([0-9]*\) virtblk$/\1/p' /proc/devices) ;;
     sd*) major=8 ;;
     esac
     minor=$(($(place "${name#?d}") * 16))
