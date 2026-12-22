@@ -144,6 +144,7 @@ fn run(case: &str, disk: &str, seed: u64, steps: Option<usize>) {
         "crypt_timings" => crypt_timings(disk),
         "hog" => hog(disk),
         "crowd" => crowd(disk),
+        "streamed" => streamed(disk),
         _ => fail(format!("no case {case}")),
     }
 }
@@ -1042,6 +1043,79 @@ fn crowd(disk: &str) {
     check("the crowd that ended with it", killed, 0);
     check("the writer", writer, 0);
     log.killed("Out of memory", taker, "swap");
+    area.off();
+}
+
+/// A program reads through a mapped file of half the memory, over and over,
+/// while another holds the rest of the memory and all but a sixteenth of the
+/// swap. New pages of the file come for those that go, so nobody has to end.
+fn streamed(disk: &str) {
+    const FILE: &str = "/streamed";
+    const LONG: Duration = Duration::from_secs(8);
+    let area = Area::on(disk, 0);
+    must_lock();
+    let shared = Region::anonymous(1, memory::MAP_SHARED);
+    // SAFETY: the page is there until the case ends, and only used as this.
+    let [is_held, is_over, rounds] = unsafe { &*shared.at.cast::<[AtomicU32; 3]>() };
+    let pages = pages_of(memory()) / 2;
+    let mut file = File::create(FILE).unwrap_or_else(|err| fail(format!("{FILE}: {err}")));
+    for page in 0..pages {
+        file.write_all(&[(page % 251) as u8; PAGE])
+            .unwrap_or_else(|err| fail(format!("{FILE}: {err}")));
+    }
+    let file = File::open(FILE).unwrap_or_else(|err| fail(format!("{FILE}: {err}")));
+    call(Sys::sync, [0; 6]).unwrap_or_else(|errno| fail(format!("sync: {errno}")));
+
+    let holder = sys::spawn(|| {
+        end_with_parent();
+        unlock();
+        while meminfo("SwapFree") > meminfo("SwapTotal") / 16 {
+            let more = private(256);
+            fill(&more, 0..256, 9);
+            std::mem::forget(more);
+        }
+        is_held.store(1, Ordering::SeqCst);
+        while is_over.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        0
+    });
+    while is_held.load(Ordering::SeqCst) == 0 && !has_ended(holder) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    check("the swap nearly full", is_held.load(Ordering::SeqCst), 1);
+
+    let reader = sys::spawn(|| {
+        end_with_parent();
+        unlock();
+        let at = mapped(pages * PAGE, 1, 1, Some(&file));
+        let start = Instant::now();
+        while start.elapsed() < LONG {
+            for page in 0..pages {
+                // SAFETY: the file is mapped there, and nobody shortens it.
+                let got = unsafe { ((at + page * PAGE) as *const u8).read_volatile() };
+                check(
+                    "a page of the file",
+                    (page, got),
+                    (page, (page % 251) as u8),
+                );
+            }
+            rounds.fetch_add(1, Ordering::SeqCst);
+        }
+        0
+    });
+    let reader = sys::wait(reader);
+    eprintln!(
+        "read {} times, {} kB of files, {} kB of swap free",
+        rounds.load(Ordering::SeqCst),
+        meminfo("Cached"),
+        meminfo("SwapFree"),
+    );
+    check("the reader", reader, 0);
+    check("whether the other one ended", has_ended(holder), false);
+    is_over.store(1, Ordering::SeqCst);
+    check("the other one", sys::wait(holder), 0);
+    let _ = fs::remove_file(FILE);
     area.off();
 }
 
