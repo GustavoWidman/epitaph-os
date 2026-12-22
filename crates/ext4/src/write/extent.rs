@@ -14,7 +14,7 @@
 use alloc::vec::Vec;
 
 use crate::crc::crc32c;
-use crate::data::{EXTENT_LEN, EXTENT_MAGIC, INIT_MAX_LEN};
+use crate::data::{EXTENT_LEN, EXTENT_MAGIC, INIT_MAX_LEN, LOGICAL_LIMIT};
 use crate::inode::{Inode, EXTENTS_FL};
 use crate::{le16, le32, set16, set32, BlockSource, Error, Filesystem};
 
@@ -54,15 +54,32 @@ impl Extent {
     }
 }
 
-/// What a walk of an inode's direct and indirect blocks has found.
-struct BlockMap {
+/// What a walk of an extent tree or a block map has found.
+struct Walk {
     extents: Vec<Extent>,
     nodes: Vec<u64>,
-    /// The logical block that the next pointer to data maps.
-    logical: u64,
-    /// How many more blocks a sound map can name: no more than the
-    /// filesystem has.
+    /// The logical block after the last one seen.
+    end: u64,
+    /// How many more blocks a sound file can name: no more than the
+    /// filesystem has. Bounds what a damaged one takes in memory.
     left: u64,
+}
+
+impl Walk {
+    fn new(blocks: u64) -> Self {
+        Self {
+            extents: Vec::new(),
+            nodes: Vec::new(),
+            end: 0,
+            left: blocks,
+        }
+    }
+
+    fn count(&mut self, blocks: u64) -> Result<(), Error> {
+        let left = self.left.checked_sub(blocks);
+        self.left = left.ok_or(Error::Corrupt("block map loop"))?;
+        Ok(())
+    }
 }
 
 /// Merges the neighbours of `extents` that continue each other.
@@ -205,52 +222,59 @@ impl<S: BlockSource> Filesystem<S> {
         if entries > ROOT_MAX || depth > MAX_DEPTH {
             return Err(Error::Corrupt("extent header"));
         }
-        let mut extents = Vec::new();
-        let mut nodes = Vec::new();
-        self.collect(inode, &root[..], entries, depth, &mut extents, &mut nodes)?;
-        let mut end = 0;
-        for extent in &extents {
-            if extent.len == 0 || extent.logical < end {
-                return Err(Error::Corrupt("extent order"));
-            }
-            if extent.physical <= self.sb.first_data_block as u64
-                || extent.physical + extent.len > self.sb.blocks_count
-            {
-                return Err(Error::Corrupt("block location"));
-            }
-            end = extent.end();
-        }
-        Ok((extents, nodes))
+        let mut walk = Walk::new(self.sb.blocks_count);
+        let all = (0, LOGICAL_LIMIT);
+        self.collect(inode, &root[..], entries, depth, all, &mut walk)?;
+        Ok((walk.extents, walk.nodes))
     }
 
+    /// Adds the extents below the `entries` entries of `node` to `walk`.
+    /// They lie in logical blocks `low..high`, each after the last.
     fn collect(
         &self,
         inode: &Inode,
         node: &[u8],
         entries: usize,
         depth: u16,
-        extents: &mut Vec<Extent>,
-        nodes: &mut Vec<u64>,
+        (low, high): (u64, u64),
+        walk: &mut Walk,
     ) -> Result<(), Error> {
+        let entry = |i: usize| &node[EXTENT_LEN * (i + 1)..EXTENT_LEN * (i + 2)];
         for i in 0..entries {
-            let e = &node[EXTENT_LEN * (i + 1)..EXTENT_LEN * (i + 2)];
             if depth == 0 {
-                extents.push(parse_leaf(e));
+                let extent = parse_leaf(entry(i));
+                if extent.len == 0 || extent.logical < walk.end.max(low) || extent.end() > high {
+                    return Err(Error::Corrupt("extent order"));
+                }
+                if extent.physical <= self.sb.first_data_block as u64
+                    || extent.physical + extent.len > self.sb.blocks_count
+                {
+                    return Err(Error::Corrupt("block location"));
+                }
+                walk.count(extent.len)?;
+                walk.end = extent.end();
+                walk.extents.push(extent);
                 continue;
             }
-            let child = index_child(e);
+            let first = le32(entry(i), 0) as u64;
+            let next = match i + 1 < entries {
+                true => le32(entry(i + 1), 0) as u64,
+                false => high,
+            };
+            if first < low || first >= next || next > high {
+                return Err(Error::Corrupt("extent index order"));
+            }
+            let child = index_child(entry(i));
             if child <= self.sb.first_data_block as u64 || child >= self.sb.blocks_count {
                 return Err(Error::Corrupt("extent index"));
             }
-            if nodes.len() > self.sb.blocks_count as usize {
-                return Err(Error::Corrupt("extent tree loop"));
-            }
-            nodes.push(child);
+            walk.count(1)?;
+            walk.nodes.push(child);
             let block = self.read_block(child)?;
             let count = self.check_node(inode, &block, depth - 1)?;
             let copy = block.to_vec();
             drop(block);
-            self.collect(inode, &copy, count, depth - 1, extents, nodes)?;
+            self.collect(inode, &copy, count, depth - 1, (first, next), walk)?;
         }
         Ok(())
     }
@@ -258,52 +282,44 @@ impl<S: BlockSource> Filesystem<S> {
     /// The runs of blocks that the 12 direct and 3 indirect pointers of
     /// `inode` map, and its indirect blocks.
     fn load_block_map(&self, inode: &Inode) -> Result<(Vec<Extent>, Vec<u64>), Error> {
-        let mut map = BlockMap {
-            extents: Vec::new(),
-            nodes: Vec::new(),
-            logical: 0,
-            left: self.sb.blocks_count,
-        };
+        let mut walk = Walk::new(self.sb.blocks_count);
         for i in 0..15 {
             let depth = (i as u32).saturating_sub(11);
-            self.collect_map(le32(&inode.block, 4 * i), depth, &mut map)?;
+            self.collect_map(le32(&inode.block, 4 * i), depth, &mut walk)?;
         }
-        Ok((map.extents, map.nodes))
+        Ok((walk.extents, walk.nodes))
     }
 
-    /// Adds to `map` what `pointer`, `depth` indirect blocks above the
+    /// Adds to `walk` what `pointer`, `depth` indirect blocks above the
     /// data, maps.
-    fn collect_map(&self, pointer: u32, depth: u32, map: &mut BlockMap) -> Result<(), Error> {
+    fn collect_map(&self, pointer: u32, depth: u32, walk: &mut Walk) -> Result<(), Error> {
         let pointers = self.sb.block_size / 4;
         if pointer == 0 {
-            map.logical += u64::from(pointers).pow(depth);
+            walk.end += u64::from(pointers).pow(depth);
             return Ok(());
         }
         let physical = u64::from(pointer);
         if physical <= self.sb.first_data_block as u64 || physical >= self.sb.blocks_count {
             return Err(Error::Corrupt("block location"));
         }
-        map.left = map
-            .left
-            .checked_sub(1)
-            .ok_or(Error::Corrupt("block map loop"))?;
+        walk.count(1)?;
         if depth > 0 {
-            map.nodes.push(physical);
+            walk.nodes.push(physical);
             let node = self.read_block(physical)?.to_vec();
             return (0..pointers as usize)
-                .try_for_each(|i| self.collect_map(le32(&node, 4 * i), depth - 1, map));
+                .try_for_each(|i| self.collect_map(le32(&node, 4 * i), depth - 1, walk));
         }
         let extent = Extent {
-            logical: map.logical,
+            logical: walk.end,
             len: 1,
             physical,
             unwritten: false,
         };
-        match map.extents.last_mut() {
+        match walk.extents.last_mut() {
             Some(last) if last.joins(&extent) => last.len += 1,
-            _ => map.extents.push(extent),
+            _ => walk.extents.push(extent),
         }
-        map.logical += 1;
+        walk.end += 1;
         Ok(())
     }
 

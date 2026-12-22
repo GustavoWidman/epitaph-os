@@ -3,7 +3,7 @@
 //! data.
 
 mod common;
-
+mod rw;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 
@@ -193,4 +193,56 @@ fn random_damage_with_checksums() {
 fn random_damage_without_checksums() {
     survive_damage(without_metadata_csum(fuzz_sample(1024)), 1000, 3);
     survive_damage(without_metadata_csum(fuzz_sample(4096)), 500, 4);
+}
+
+/// An extent tree whose index entries all name the same block would come to
+/// tens of thousands of blocks of extents, and more with every level. The
+/// writer, which reads a whole tree, stops at the first repetition.
+#[test]
+fn a_tree_that_repeats_a_block_is_an_error() {
+    let args = ["-b", "1024", "-O", "none,ext_attr,filetype,extent"];
+    let image = rw::mkfs(16 << 20, &args);
+    let mut fs = Filesystem::mount(rw::Mem::new(image), rw::at(1)).unwrap();
+    let node = rw::Rig::new_node(ext4::NodeKind::Regular);
+    let ino = fs.create(2, b"file", node, rw::at(2)).unwrap().ino;
+    for i in 0..200 {
+        fs.fallocate(ino, i * 2048, 1024, false, rw::at(2)).unwrap();
+    }
+    fs.unmount().unwrap();
+    let mut image = fs.source().bytes();
+
+    let word = |bytes: &[u8]| u32::from_le_bytes(bytes[..4].try_into().unwrap());
+    let stat = rw::debugfs(&image, "stat /file");
+    let leaf = stat.split("(ETB0):").nth(1).expect("a tree block");
+    let leaf: u32 = leaf.split([',', '\n']).next().unwrap().parse().unwrap();
+    assert_eq!(word(&image[leaf as usize * 1024..]) & 0xFFFF, 0xF30A);
+    let index = |depth: u16, entries: u16, child: u32| {
+        let mut node = Vec::new();
+        for half in [0xF30A, entries, entries, depth, 0, 0] {
+            node.extend_from_slice(&half.to_le_bytes());
+        }
+        for i in 0..u32::from(entries) {
+            node.extend_from_slice(&(i * 1000).to_le_bytes());
+            node.extend_from_slice(&child.to_le_bytes());
+            node.extend_from_slice(&[0; 4]);
+        }
+        node
+    };
+    // Blocks that nothing uses hold the levels between.
+    let (lower, upper) = (15_000u32, 15_001u32);
+    for (at, node) in [(lower, index(1, 84, leaf)), (upper, index(2, 84, lower))] {
+        image[at as usize * 1024..][..node.len()].copy_from_slice(&node);
+    }
+    let root = index(3, 4, upper);
+    let script: String = root
+        .chunks(4)
+        .enumerate()
+        .map(|(i, bytes)| format!("sif /file block[{i}] {}\n", word(bytes)))
+        .collect();
+    let image = rw::debugfs_script(&image, &script, &[]);
+
+    let mut fs = Filesystem::mount(rw::Mem::new(image), rw::at(3)).unwrap();
+    fs.source().fail_read.set(Some(100));
+    let cut = fs.truncate(ino, 5000, rw::at(4)).map(drop);
+    assert!(matches!(cut, Err(Error::Corrupt(_))), "{cut:?}");
 }
