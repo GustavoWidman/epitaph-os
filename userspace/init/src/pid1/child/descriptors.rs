@@ -26,31 +26,6 @@ impl Cleanup {
     }
 }
 
-/// Closes everything above the standard streams but `kept`. The manager can
-/// have more open than the process may, which could then open nothing.
-///
-/// # Safety
-/// The caller must never use or drop the Rust owners of other descriptors.
-pub(super) unsafe fn close_others(mut kept: Vec<RawFd>) -> io::Result<()> {
-    kept.retain(|&fd| fd > 2);
-    kept.sort_unstable();
-    kept.dedup();
-    let mut first = 3;
-    let ends = kept.iter().map(|&fd| fd as u32).chain([u32::MAX]);
-    for end in ends {
-        // The last descriptor to close, which is none next to a kept one.
-        let last = if end == u32::MAX { end } else { end - 1 };
-        if first <= last {
-            // SAFETY: the caller gives these up.
-            crate::sys::check(unsafe {
-                libc::syscall(libc::SYS_close_range, first, last, 0u32) as i32
-            })?;
-        }
-        first = end.saturating_add(1);
-    }
-    Ok(())
-}
-
 /// List them while the manager's /proc is still visible. Setup uses
 /// temporary descriptors and can replace entries with passed sockets,
 /// so check the flags only after placement.
