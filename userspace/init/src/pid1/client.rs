@@ -183,9 +183,14 @@ impl Client {
         let mut print = |number: u64| {
             let entry = journal.get(number);
             if let Some(entry) = entry.filter(|entry| reading.filter.admits(entry)) {
-                reading
-                    .output
-                    .print(entry, &log.identity, number, reading.all, &mut text);
+                reading.output.print_on(
+                    &reading.local,
+                    entry,
+                    &log.identity,
+                    number,
+                    reading.all,
+                    &mut text,
+                );
                 *last = Some((number, entry.clock));
             }
             text.len()

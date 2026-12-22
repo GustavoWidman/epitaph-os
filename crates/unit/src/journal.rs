@@ -8,7 +8,7 @@ use std::rc::Rc;
 use crate::config::exec::LogRate;
 use crate::manager::{Clock, Pid};
 use crate::value::{Usec, SEC};
-use crate::zone::civil;
+use crate::zone::Zone;
 
 mod attribution;
 pub use attribution::{Attribution, Description};
@@ -738,9 +738,22 @@ impl Output {
         })
     }
 
-    /// Adds `entry` to `out`, with the end of its line.
+    /// Adds `entry` to `out`, with the end of its line. Wall times are UTC.
     pub fn print(
         self,
+        entry: &Entry,
+        identity: &Identity,
+        number: u64,
+        all: bool,
+        out: &mut String,
+    ) {
+        self.print_on(&Zone::utc(), entry, identity, number, all, out);
+    }
+
+    /// [`Output::print`] with wall times on the clocks of `local`.
+    pub fn print_on(
+        self,
+        local: &Zone,
         entry: &Entry,
         identity: &Identity,
         number: u64,
@@ -756,15 +769,31 @@ impl Output {
             }
             Output::Json => return json(entry, identity, number, all, out),
             Output::Short => {
-                let (_, month, day, hour, minute, second) = broken_down(realtime);
-                let month = MONTHS[month as usize - 1];
-                let _ = write!(out, "{month} {day:02} {hour:02}:{minute:02}:{second:02}");
-            }
-            Output::ShortIso => {
-                let (year, month, day, hour, minute, second) = broken_down(realtime);
+                let at = local.reading((realtime / SEC) as i64);
+                let month = MONTHS[at.month as usize - 1];
                 let _ = write!(
                     out,
-                    "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}+00:00"
+                    "{month} {:02} {:02}:{:02}:{:02}",
+                    at.day, at.hour, at.minute, at.second
+                );
+            }
+            Output::ShortIso => {
+                let instant = (realtime / SEC) as i64;
+                let at = local.reading(instant);
+                let offset = local.at(instant).offset;
+                let sign = if offset < 0 { '-' } else { '+' };
+                let ahead = offset.unsigned_abs() / 60;
+                let _ = write!(
+                    out,
+                    "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{sign}{:02}:{:02}",
+                    at.year,
+                    at.month,
+                    at.day,
+                    at.hour,
+                    at.minute,
+                    at.second,
+                    ahead / 60,
+                    ahead % 60
                 );
             }
             Output::ShortMonotonic => {
@@ -804,14 +833,6 @@ impl Output {
 const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
-
-/// Year, month, day, hour, minute and second in UTC.
-fn broken_down(realtime: Usec) -> (i64, u32, u32, u64, u64, u64) {
-    let seconds = realtime / SEC;
-    let (year, month, day) = civil((seconds / 86_400) as i64);
-    let rest = seconds % 86_400;
-    (year, month, day, rest / 3600, rest / 60 % 60, rest % 60)
-}
 
 /// The in-memory journal has one sequence per boot. Its sequence number
 /// remains unique even if two messages arrived in the same microsecond.

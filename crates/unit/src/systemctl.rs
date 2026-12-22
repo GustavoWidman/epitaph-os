@@ -1122,11 +1122,12 @@ impl Query {
             return;
         };
         let lines = self.options.lines.unwrap_or(10);
+        let local = manager.clocks();
         let mut log = String::new();
         for number in journal.tail(&filter, lines)..journal.range().end {
             let entry = journal.get(number).filter(|entry| filter.admits(entry));
             if let Some(entry) = entry {
-                Output::Short.print(entry, system.identity(), number, false, &mut log);
+                Output::Short.print_on(&local, entry, system.identity(), number, false, &mut log);
             }
         }
         if !log.is_empty() {

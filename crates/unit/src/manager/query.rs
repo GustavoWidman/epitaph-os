@@ -1,6 +1,7 @@
 //! What the manager can be asked about its units, as `systemctl` shows it.
 
 use std::net::IpAddr;
+use std::rc::Rc;
 
 use dbus::Value;
 
@@ -207,6 +208,11 @@ impl<F: Files> Manager<F> {
         units.sort_by(|a, b| self.name_of(*a).cmp(self.name_of(*b)));
         units.dedup();
         units
+    }
+
+    /// The machine's clocks, for what is read and printed on them.
+    pub fn clocks(&self) -> Rc<Zone> {
+        self.zones().local().clone()
     }
 
     /// The zone that times are shown in.

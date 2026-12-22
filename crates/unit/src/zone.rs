@@ -105,6 +105,12 @@ pub struct Found {
     pub summer: bool,
 }
 
+impl Default for Zone {
+    fn default() -> Zone {
+        Zone::utc()
+    }
+}
+
 impl Zone {
     pub fn utc() -> Zone {
         Zone {
