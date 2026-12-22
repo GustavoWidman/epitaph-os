@@ -125,7 +125,7 @@ pub(crate) fn parse(stem: &str, text: &str) -> Result<Script, String> {
             "machine" => {
                 board = Some(Board::parse(argument).ok_or_else(|| {
                     error(format!(
-                        "unknown machine `{argument}`; use virt-el2, virt-unknown or sbsa-ref"
+                        "unknown machine `{argument}`; use virt-el2, virt-unknown, virt-screen or sbsa-ref"
                     ))
                 })?)
             }

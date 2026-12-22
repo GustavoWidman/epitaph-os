@@ -844,7 +844,7 @@ A shell script `userspace/tests/firmware/<name>.sh` is the test `firmware::<name
 
 The kernel tests under `ktest::firmware` make the calls themselves. One points a call at an address that nothing is mapped at, and checks that the kernel survives and makes no other.
 
-`console::firmware_reset` has the firmware reset the machine, with `reboot=efi`. `console::el2`, `console::no_clock`, `console::no_serial` and `console::sbsa` boot aarch64's kernel on machines that are not QEMU's usual `virt`: with the firmware at EL2, with a clock that nothing names, without a serial port and on `sbsa-ref`. No board of QEMU's has a 16550 in its SPCR table, or needs the ACPI reset register, so `ktest::aarch64` plays the registers of both in memory.
+`console::firmware_reset` has the firmware reset the machine, with `reboot=efi`. `console::el2`, `console::no_clock`, `console::no_serial`, `console::sbsa` and `console::serial_and_screen` boot aarch64's kernel on machines that are not QEMU's usual `virt`: with the firmware at EL2, with a clock that nothing names, without a serial port, on `sbsa-ref`, and with a screen but no `console=`. No board of QEMU's has a 16550 in its SPCR table, or needs the ACPI reset register, so `ktest::aarch64` plays the registers of both in memory.
 
 `console::noruntime` boots with `efi=noruntime`, where there are no variables and no `/dev/rtc0`, and the time is still right.
 
@@ -1130,7 +1130,7 @@ expect ^hello-42$
 | `timeout <seconds>` | Time each later `expect` may wait; 20 by default |
 | `expect <regex>` | Wait until the regex matches console output that no earlier `expect` consumed |
 | `send <text>` | Type the text and a newline |
-| `machine <name>` | Another board of QEMU's than the usual one, on aarch64 alone and in a boot of its own: `virt-el2`, whose firmware runs at EL2, `virt-unknown`, whose tables do not say that QEMU made them, or `sbsa-ref`, with the firmware that QEMU's own tests take. It needs `kernel epitaph` |
+| `machine <name>` | Another board of QEMU's than the usual one, on aarch64 alone and in a boot of its own: `virt-el2`, whose firmware runs at EL2, `virt-unknown`, whose tables do not say that QEMU made them, `virt-screen`, which has a screen and no `console=` on the kernel's command line, or `sbsa-ref`, with the firmware that QEMU's own tests take. It needs `kernel epitaph` |
 | `sendraw <text>` | Type the text alone |
 | `report` | Look into the machine as for a hung boot, and add the report to the console output; needs `kernel epitaph` |
 | `reset` | Last: wait for the machine to reset, before which it may print nothing more. With `options`, a `ktest` boot then needs no end of its suite |

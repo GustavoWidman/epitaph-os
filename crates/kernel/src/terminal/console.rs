@@ -169,6 +169,9 @@ pub(crate) fn select() {
         }
         if devices.is_empty() {
             devices.push(Device::Screen);
+            if CurrentArch::serial().is_console() {
+                devices.push(Device::Serial);
+            }
         }
         devices
     });

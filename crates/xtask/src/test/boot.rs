@@ -36,7 +36,7 @@ use crate::gdbstub::GdbSocket;
 use crate::image::set_kernel_options;
 use crate::monitor::Monitor;
 use crate::net::Card;
-use crate::platform::Accel;
+use crate::platform::{Accel, Board};
 use crate::stop::{describe_stop, Description, STOPPED};
 use crate::utils::copy_file;
 
@@ -568,10 +568,10 @@ impl Session {
                 let built = boot.variant.image.clone();
                 let built = built.unwrap_or_else(|| image_path(boot.target, boot.kind));
                 let image = prepare_runtime_image(work_dir, &built)?;
-                let options = if options
+                let has_console = options
                     .split_whitespace()
-                    .any(|s| s.starts_with("console="))
-                {
+                    .any(|s| s.starts_with("console="));
+                let options = if has_console || boot.variant.board == Some(Board::Screen) {
                     options
                 } else {
                     format!("{} {options}", boot.target.serial_console())
@@ -592,7 +592,7 @@ impl Session {
         }
         let console = boot.console();
         if boot.target == crate::platform::Target::Aarch64 {
-            if console.screen {
+            if console.screen || boot.variant.board == Some(Board::Screen) {
                 command.args(["-device", "ramfb"]);
             }
             if console.keyboard() {
