@@ -111,6 +111,7 @@ fn sample(machine: Machine, dir: &Path, side: &str, round: usize) -> Result<Stri
             faults: None,
             boots: false,
             flushes: true,
+            mib_a_second: None,
         };
         let disks = drive_args(machine.target, DiskDevice::VirtioBlk, &[drive])?;
         let mut c = linux_command(

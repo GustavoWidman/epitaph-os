@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use super::build::{image_path, initramfs_path, kernel_path};
 use super::catalog::{
     Boot, BootKind, Image, Kernel, CONSOLE_TEST, SCREEN_PANIC, SHUTDOWN_TEST, SWAP_DISK_MIB,
-    SWAP_FAILED_READS, SWAP_FAILED_WRITES, SWAP_FAULTY_MIB,
+    SWAP_FAILED_READS, SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND,
 };
 use super::expect::{Script, Step};
 use super::hang;
@@ -268,6 +268,7 @@ impl Session {
                     faults: Some(&faults),
                     boots: false,
                     flushes: false,
+                    mib_a_second: None,
                 });
             }
             drives.push(Drive {
@@ -300,25 +301,27 @@ impl Session {
             }
             let swap = work_dir.join("swap.img");
             let faulty = work_dir.join("faulty.img");
+            let slow = work_dir.join("slow.img");
             let faulty_faults = work_dir.join("faulty-faults.conf");
             if image == Image::Swap {
                 blank_file(&swap, SWAP_DISK_MIB << 20)?;
                 drives.push(Drive {
                     id: "swap",
-                    image: &swap,
-                    faults: None,
-                    boots: false,
-                    flushes: false,
+                    ..data_drive(&swap)
                 });
                 blank_file(&faulty, SWAP_FAULTY_MIB << 20)?;
                 fs::write(&faulty_faults, faulty_swap_faults())
                     .map_err(|err| format!("failed to write {}: {err}", faulty_faults.display()))?;
                 drives.push(Drive {
                     id: "faulty",
-                    image: &faulty,
                     faults: Some(&faulty_faults),
-                    boots: false,
-                    flushes: false,
+                    ..data_drive(&faulty)
+                });
+                blank_file(&slow, SWAP_SLOW_MIB << 20)?;
+                drives.push(Drive {
+                    id: "slow",
+                    mib_a_second: Some(SWAP_SLOW_MIB_A_SECOND),
+                    ..data_drive(&slow)
                 });
             }
             disks = drive_args(boot.target, boot.disk, &drives)?;
@@ -1022,6 +1025,7 @@ pub(super) fn data_drive(image: &Path) -> Drive<'_> {
         faults: None,
         boots: false,
         flushes: false,
+        mib_a_second: None,
     }
 }
 

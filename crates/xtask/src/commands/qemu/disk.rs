@@ -54,6 +54,8 @@ pub(crate) struct Drive<'a> {
     /// in the host's cache without one, which outlives QEMU, however QEMU
     /// ends.
     pub(crate) flushes: bool,
+    /// How many MiB it moves in a second at most, if it is a slow one.
+    pub(crate) mib_a_second: Option<u32>,
 }
 
 /// `drives`, each on a `device` of its own, in the order a kernel finds
@@ -84,9 +86,12 @@ pub(crate) fn drive_args(
             true => "",
             false => ",cache.no-flush=on",
         };
+        let speed = drive.mib_a_second.map_or(String::new(), |mib| {
+            format!(",throttling.bps-total={}", u64::from(mib) << 20)
+        });
         add(
             "-drive",
-            format!("if=none,id={id},format=raw,discard=unmap{flush},file={file}"),
+            format!("if=none,id={id},format=raw,discard=unmap{flush}{speed},file={file}"),
         );
         let model = match device {
             DiskDevice::VirtioBlk => "virtio-blk-pci".to_string(),
@@ -176,6 +181,7 @@ mod tests {
             faults: None,
             boots,
             flushes: true,
+            mib_a_second: None,
         }
     }
 
@@ -217,5 +223,21 @@ mod tests {
             args[1].ends_with(",file=blkdebug:/faults.conf:disk.img"),
             "{args:?}"
         );
+    }
+
+    #[test]
+    fn a_slow_disk_has_a_limit() {
+        let slow = Drive {
+            mib_a_second: Some(100),
+            ..drive("slow", false)
+        };
+        let drives = [slow, drive("data", false)];
+        let args = drive_args(Target::Aarch64, DiskDevice::VirtioBlk, &drives).unwrap();
+        let limits: Vec<bool> = args
+            .iter()
+            .filter(|arg| arg.starts_with("if=none"))
+            .map(|arg| arg.contains(",throttling.bps-total=104857600,"))
+            .collect();
+        assert_eq!(limits, [true, false], "{args:?}");
     }
 }

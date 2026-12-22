@@ -600,7 +600,11 @@ impl Image {
                                 _ => None,
                             };
                             let args = args.unwrap_or_default();
-                            format!("{case} /libexec/swap {case} {SWAP_DISK}{args}\n")
+                            let disk = match *case {
+                                "hog" => SWAP_SLOW,
+                                _ => SWAP_DISK,
+                            };
+                            format!("{case} /libexec/swap {case} {disk}{args}\n")
                         })
                         .collect(),
                 ),
@@ -765,6 +769,11 @@ const SWAP_DISK: &str = "/dev/vdb";
 /// The swap boot's small disk, in MiB, which fails the writes of some of
 /// its pages and the reads of others.
 pub(crate) const SWAP_FAULTY_MIB: u64 = 4;
+/// Where the swap boot finds its slow disk, after the small one, its size in
+/// MiB, a third more than the memory, and how many it moves in a second.
+const SWAP_SLOW: &str = "/dev/vdd";
+pub(crate) const SWAP_SLOW_MIB: u64 = SWAP_MEMORY_MIB as u64 * 4 / 3;
+pub(crate) const SWAP_SLOW_MIB_A_SECOND: u32 = 100;
 /// The pages of the small disk whose writes fail, and those whose reads do:
 /// `FAILED_WRITES` and `FAILED_READS` of `/libexec/swap`.
 pub(crate) const SWAP_FAILED_WRITES: std::ops::Range<u64> = 1..257;
@@ -780,7 +789,7 @@ fn swap_run(variable: &str) -> Option<String> {
 }
 
 /// The cases of `/libexec/swap` that the swap boot runs, in order.
-const SWAP_TESTS: [&str; 24] = [
+const SWAP_TESTS: [&str; 25] = [
     "tools",
     "encrypted",
     "touch",
@@ -805,6 +814,7 @@ const SWAP_TESTS: [&str; 24] = [
     "stress",
     "timings",
     "crypt_timings",
+    "hog",
 ];
 
 /// A crash test: `writer` runs `/libexec/crash` with `workload` on a copy
