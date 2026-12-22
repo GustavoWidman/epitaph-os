@@ -7,7 +7,7 @@ use dbus::Value;
 
 use super::bus::{Inputs, Property, Wanted, NOBODY, RECURSIVE};
 use super::service::Phase;
-use super::{Active, Manager, Pid, State, UnitId};
+use super::{Active, Clock, Manager, Pid, State, UnitId};
 use crate::config::exec::{capability_names, Stream};
 use crate::config::sandbox::{Propagation, NAMESPACES};
 use crate::config::{Body, Dep};
@@ -162,7 +162,9 @@ impl<F: Files> Manager<F> {
             .any(|&unit| self.active(unit) == Active::Failed);
         if self.is_stopping() {
             "stopping"
-        } else if !self.jobs.is_empty() {
+        } else if self.boot.finish == Clock::default() && !self.jobs.is_empty() {
+            // Not with a later job: whoever is told this waits for the signal
+            // that the start is over, which comes once.
             "starting"
         } else if failed {
             "degraded"
