@@ -70,8 +70,7 @@ impl Cache {
             let (page, done) = match slot {
                 Lookup::Ready(page) => return Ok(page),
                 Lookup::Loading(page, done) => (page, done),
-                // A different reader started the read before us.
-                Lookup::Absent => continue,
+                Lookup::Absent => return Err(Errno::EIO),
             };
             match self.shard(index).wait(index, page, &done) {
                 Err(Errno::EIO) if ahead != 0 => ahead = 0,
@@ -81,15 +80,16 @@ impl Cache {
     }
 
     /// Starts reading the page at `index`, unless another reader did
-    /// first, and the missing ones after it up to `end`.
+    /// first, and the missing ones after it up to `end`. Returns what its
+    /// slot holds then.
     ///
     /// A filesystem reads its metadata here, also to delete the files of a
     /// program that ends for want of memory. The page at `index` therefore
     /// comes from what is kept for the kernel when nothing else is left.
     fn load(&self, device: &BlockDevice, index: u64, end: u64) -> Result<Lookup, Errno> {
-        // Keep the completion for the initiating reader. A fresh lookup
-        // could already have discarded a slot whose read failed.
-        let mut first = None;
+        // A lookup after the read could find the slot empty, as a read that
+        // failed leaves it.
+        let mut first = Lookup::Absent;
         let mut batch = Batch::new(device);
         let done = batch.completion();
         let mut row = Row::default();
@@ -113,7 +113,10 @@ impl Cache {
                 Err(_) => break,
             };
             let page = Arc::new(page);
-            if !self.shard(next).begin(next, &page, &done) {
+            if let Err(taken) = self.shard(next).begin(next, &page, &done) {
+                if next == index {
+                    first = taken;
+                }
                 break;
             }
             if let Err(err) =
@@ -126,11 +129,11 @@ impl Cache {
                 break;
             }
             if next == index {
-                first = Some(page);
+                first = Lookup::Loading(page, done.clone());
             }
         }
         batch.submit();
-        Ok(first.map_or(Lookup::Absent, |page| Lookup::Loading(page, done)))
+        Ok(first)
     }
 
     /// Copies device bytes from `offset` into `buf`.
