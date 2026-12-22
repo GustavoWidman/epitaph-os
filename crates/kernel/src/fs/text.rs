@@ -1,7 +1,7 @@
 //! The text of a file that the kernel writes when it is read, as one
 //! opening of the file sees it.
 
-use alloc::{string::String, vec::Vec};
+use alloc::vec::Vec;
 
 use abi::Errno;
 use cred::{Capability, Cred};
@@ -117,7 +117,7 @@ impl Text {
         &self,
         offset: u64,
         buf: &mut [u8],
-        mut write: impl FnMut(u64) -> Result<Option<(String, u64)>, Errno>,
+        mut write: impl FnMut(u64) -> Result<Option<(Vec<u8>, u64)>, Errno>,
     ) -> Result<usize, Errno> {
         let mut last = self.last.lock();
         let mut before = 0;
@@ -130,7 +130,7 @@ impl Text {
             if last.used == last.text.len() {
                 match write(last.next) {
                     Ok(Some((text, next))) => {
-                        last.text = text.into_bytes();
+                        last.text = text;
                         last.next = next;
                     }
                     Ok(None) => {
