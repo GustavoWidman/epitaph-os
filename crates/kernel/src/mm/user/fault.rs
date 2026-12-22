@@ -65,27 +65,20 @@ impl AddressSpace {
     }
 
     /// What everyone who maps the byte at `addr` knows it by if its mapping
-    /// is shared, faulting it in: an object and a place in it. `None` if it is
+    /// is shared, faulting it in: the number of the object it is in and its
+    /// place there, which stay the same when the page moves. `None` if it is
     /// private, and `EFAULT` if nobody may read there.
-    pub fn shared_place(&mut self, addr: VirtAddr) -> Result<Option<(usize, u64)>, abi::Errno> {
-        let frame = self.resolve_alone(addr, Access::Read, true);
-        let frame = frame.map_err(|_| abi::Errno::EFAULT)?;
-        let offset = addr.as_u64() % PAGE_SIZE as u64;
-        let is_shared = |vma: &&Vma| vma.sharing == Sharing::Shared;
-        Ok(self.vma_at(addr).filter(is_shared).map(|vma| {
-            // The frames of what is not on a disk stay the same.
-            let in_memory = (0, frame.as_u64() + offset);
-            let Backing::Object { object, first_page } = &vma.backing else {
-                return in_memory;
-            };
-            match object.inode().filter(|_| object.tracks_writes()) {
-                Some(inode) => {
-                    let start = addr.as_u64() - vma.start.as_u64();
-                    let inode = Arc::as_ptr(inode).cast::<()>() as usize;
-                    (inode, first_page * PAGE_SIZE as u64 + start)
-                }
-                None => in_memory,
+    pub fn shared_place(&mut self, addr: VirtAddr) -> Result<Option<(u64, u64)>, abi::Errno> {
+        let resolved = self.resolve_alone(addr, Access::Read, true);
+        resolved.map_err(|_| abi::Errno::EFAULT)?;
+        let vma = self.vma_at(addr);
+        let vma = vma.filter(|vma| vma.sharing == Sharing::Shared);
+        Ok(vma.and_then(|vma| match &vma.backing {
+            Backing::Object { object, first_page } => {
+                let start = addr.as_u64() - vma.start.as_u64();
+                Some((object.serial(), first_page * PAGE_SIZE as u64 + start))
             }
+            Backing::Anonymous => None,
         }))
     }
 

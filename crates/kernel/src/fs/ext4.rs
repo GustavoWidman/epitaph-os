@@ -68,7 +68,7 @@ use vfs::{
     ahead::{Faults, Marks, Nearby, Reads},
     flags, Acl, AclKind, Acls, Arrival, Cached, Dev, DirEntry, DirectIo, FileSystem, FileType,
     FileUsage, FsStats, Handle, Inode, Known, Metadata, NewNode, Page, PageSet, PollEvents,
-    RenameMode, SetAttr, TimeSet, Told, TrimRange, Watcher, WriteAt, WriteErrors, PAGE_SIZE,
+    RenameMode, SetAttr, Tag, TimeSet, Told, TrimRange, Watcher, WriteAt, WriteErrors, PAGE_SIZE,
     S_ISGID, S_ISUID, XATTR_CREATE, XATTR_REPLACE,
 };
 
@@ -1957,6 +1957,7 @@ struct Node {
     /// `None` for a name it does not have.
     names: SpinLock<Names>,
     known: Known,
+    tag: Tag,
     /// Serializes the changes to the file's data and size, and holds them
     /// off while a direct transfer finds its blocks.
     io: RwLock<()>,
@@ -2050,6 +2051,7 @@ impl Node {
             runs: AtomicBool::new(false),
             names: SpinLock::new(BTreeMap::new()),
             known: Known::default(),
+            tag: Tag::default(),
             io: RwLock::new(()),
             direct: AtomicUsize::new(0),
             direct_done: WaitQueue::new(),
@@ -3366,6 +3368,10 @@ impl Inode for Node {
 
     fn usage(&self) -> Option<&FileUsage> {
         Some(&self.usage)
+    }
+
+    fn tag(&self) -> Option<&Tag> {
+        Some(&self.tag)
     }
 
     fn known(&self) -> Option<&Known> {

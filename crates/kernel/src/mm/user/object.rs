@@ -7,7 +7,7 @@ use core::{
 
 use abi::Errno;
 use cgroup::memory::Kind;
-use vfs::ahead::Nearby;
+use vfs::{ahead::Nearby, Serial};
 
 use super::Fault;
 use crate::{
@@ -26,6 +26,10 @@ use crate::{
 /// drops it with `frame::put_frames` when the page stops belonging to it.
 /// A mapping holds a reference of its own for every page it maps.
 pub trait MemoryObject: Send + Sync {
+    /// The number of what holds the pages, however many objects stand for
+    /// it: who shares a word of memory knows it by this and its place.
+    fn serial(&self) -> u64;
+
     /// Page `index`, with a new reference for the caller. Without
     /// `create`, a page the object does not hold may come back as the
     /// shared zero page, which only a private mapping may map, and only
@@ -125,6 +129,7 @@ pub struct SharedAnonymous {
     pages: u64,
     frames: IrqSpinLock<BTreeMap<u64, PhysAddr>>,
     writable: bool,
+    serial: Serial,
 }
 
 impl SharedAnonymous {
@@ -133,6 +138,7 @@ impl SharedAnonymous {
             pages,
             frames: IrqSpinLock::new(BTreeMap::new()),
             writable: true,
+            serial: Serial::new(),
         }
     }
 
@@ -146,6 +152,10 @@ impl SharedAnonymous {
 }
 
 impl MemoryObject for SharedAnonymous {
+    fn serial(&self) -> u64 {
+        self.serial.get()
+    }
+
     fn frame(&self, index: u64, _create: bool) -> Result<PhysAddr, Fault> {
         if index >= self.pages {
             return Err(Fault::Bus);
@@ -253,14 +263,16 @@ pub(super) fn copy_frame(frame: PhysAddr) -> Option<PhysAddr> {
 
 /// Pages the kernel fills and address spaces map, such as the vDSO and its
 /// data page, or a ring that a program shares with the kernel.
+#[derive(Default)]
 pub struct KernelPages {
     frames: Vec<PhysAddr>,
+    serial: Serial,
 }
 
 impl KernelPages {
     /// `count` zeroed pages.
     pub fn new(count: usize) -> Option<KernelPages> {
-        let mut pages = KernelPages { frames: Vec::new() };
+        let mut pages = KernelPages::default();
         for _ in 0..count {
             pages.frames.push(frame::alloc_zeroed_frames(0)?);
         }
@@ -269,7 +281,7 @@ impl KernelPages {
 
     /// None yet, for [`KernelPages::push`].
     pub(super) fn none() -> KernelPages {
-        KernelPages { frames: Vec::new() }
+        KernelPages::default()
     }
 
     /// Adds a page that others have too, with a reference for this.
@@ -290,6 +302,10 @@ impl KernelPages {
 }
 
 impl MemoryObject for KernelPages {
+    fn serial(&self) -> u64 {
+        self.serial.get()
+    }
+
     fn frame(&self, index: u64, _create: bool) -> Result<PhysAddr, Fault> {
         match self.frames.get(index as usize) {
             Some(&frame) => Ok(shared_ref(frame)),

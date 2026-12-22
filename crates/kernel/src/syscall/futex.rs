@@ -39,7 +39,7 @@ pub fn futex(address: u64, op: u32, val: u32, timeout: u64, address2: u64, val3:
     if realtime && !matches!(command, FUTEX_WAIT | FUTEX_WAIT_BITSET) {
         return Err(Errno::ENOSYS);
     }
-    let key = with_mm(|mm| futex::key(mm, address, private))?;
+    let key = futex::key(address, private)?;
     match command {
         FUTEX_WAIT | FUTEX_WAIT_BITSET => {
             let bitset = if command == FUTEX_WAIT {
@@ -69,12 +69,12 @@ pub fn futex(address: u64, op: u32, val: u32, timeout: u64, address2: u64, val3:
             if (val as i32) < 0 || (requeue_count as i32) < 0 {
                 return Err(Errno::EINVAL);
             }
-            let to = with_mm(|mm| futex::key(mm, address2, private))?;
+            let to = futex::key(address2, private)?;
             let expected = (command == FUTEX_CMP_REQUEUE).then_some(val3);
             futex::requeue(address, key, to, val, requeue_count, expected)
         }
         FUTEX_WAKE_OP => {
-            let second = with_mm(|mm| futex::key(mm, address2, private))?;
+            let second = futex::key(address2, private)?;
             let meets = change_word(address2, val3)?;
             let mut woken = futex::wake(key, at_least_one(val), MATCH_ANY)?;
             if meets {
@@ -132,7 +132,7 @@ fn change_word(address: u64, encoded: u32) -> Result<bool> {
 
 /// `FUTEX_WAIT` until `until`, which it keeps if a stop interrupts it.
 pub(super) fn wait_until(address: u64, is_private: bool, expected: u32, until: Instant) -> Result {
-    let key = with_mm(|mm| futex::key(mm, address, is_private))?;
+    let key = futex::key(address, is_private)?;
     let restart = Restart::Resume(Resume::Futex {
         address,
         is_private,
@@ -161,7 +161,7 @@ const CLOCK_MONOTONIC: i32 = 1;
 fn key(address: u64, flags: u32) -> Result<Key> {
     check_flags(flags)?;
     let private = flags & FUTEX2_PRIVATE != 0;
-    with_mm(|mm| futex::key(mm, address, private))
+    futex::key(address, private)
 }
 
 fn check_flags(flags: u32) -> Result<()> {

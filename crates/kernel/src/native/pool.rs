@@ -14,6 +14,7 @@ use core::{
 use abi::native::BLOCK;
 use buffer::{Block, Buffer, Home, Tail};
 use cgroup::memory::Kind;
+use vfs::Serial;
 
 use crate::{
     cgroup::memory,
@@ -51,6 +52,7 @@ pub struct Pool {
     /// Somebody found no block.
     is_short: AtomicBool,
     is_closed: AtomicBool,
+    serial: Serial,
 }
 
 struct Free {
@@ -83,6 +85,7 @@ impl Pool {
             tails: [const { Apart(IrqSpinLock::new(None)) }; TAILS],
             is_short: AtomicBool::new(false),
             is_closed: AtomicBool::new(false),
+            serial: Serial::new(),
         })
     }
 
@@ -305,6 +308,10 @@ impl Home for Pool {
 }
 
 impl MemoryObject for Pool {
+    fn serial(&self) -> u64 {
+        self.serial.get()
+    }
+
     fn frame(&self, index: u64, _create: bool) -> Result<PhysAddr, Fault> {
         // Held until there is the reference, so that `trim` does not give the
         // page back before that.

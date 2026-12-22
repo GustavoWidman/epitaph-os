@@ -41,6 +41,8 @@ pub struct FileObject {
     /// Whether it counts as a shared mapping that may write the file, which
     /// keeps `F_SEAL_WRITE` off until it goes away.
     holds_writes: bool,
+    /// The number of the inode.
+    serial: u64,
 }
 
 impl FileObject {
@@ -49,15 +51,19 @@ impl FileObject {
     /// mapping may ever store.
     pub fn new(file: Arc<OpenFile>) -> Option<FileObject> {
         let inode = file.holder()?;
-        match inode.with_page(0, false, &mut |_| {}) {
-            Err(Errno::ENODEV) => None,
-            _ => Some(FileObject {
-                inode,
-                writable: file.access().is_some_and(|access| access.writable()),
-                file,
-                holds_writes: false,
-            }),
+        if let Err(Errno::ENODEV) = inode.with_page(0, false, &mut |_| {}) {
+            return None;
         }
+        let tag = inode.tag();
+        debug_assert!(tag.is_some(), "a file with pages has a tag");
+        let serial = tag?.serial.get();
+        Some(FileObject {
+            inode,
+            writable: file.access().is_some_and(|access| access.writable()),
+            file,
+            holds_writes: false,
+            serial,
+        })
     }
 
     fn path(&self) -> &Path {
@@ -89,6 +95,10 @@ impl Drop for FileObject {
 }
 
 impl MemoryObject for FileObject {
+    fn serial(&self) -> u64 {
+        self.serial
+    }
+
     fn grows(&self) -> bool {
         true
     }

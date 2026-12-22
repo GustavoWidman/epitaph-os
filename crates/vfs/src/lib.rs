@@ -41,6 +41,7 @@ mod page_index;
 mod path;
 mod propagation;
 mod shared_dirs;
+mod tag;
 pub mod tmpfs;
 mod vfs;
 mod walk;
@@ -76,6 +77,7 @@ pub use self::propagation::Propagation;
 pub use self::shared_dirs::{
     PROTECTED_FIFOS, PROTECTED_HARDLINKS, PROTECTED_REGULAR, PROTECTED_SYMLINKS,
 };
+pub use self::tag::{Serial, Tag};
 pub use self::vfs::{Caller, OpenChecks, Vfs, RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_WHITEOUT};
 pub use self::write_errors::{Told, WriteErrors};
 pub use self::xattr::Xattrs;
