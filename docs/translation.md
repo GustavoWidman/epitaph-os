@@ -499,7 +499,9 @@ return address.
 The [fault entry](../userspace/translator/src/access.rs) recognizes
 faults in the checked copy by its instruction range. For generated
 code, the cache finds the unit and its recovery map. A misaligned
-ordered access can resume at a fallback with explicit barriers.
+ordered access resumes at a fallback with explicit barriers. After
+sixteen of them at one guest instruction the unit is retired, and those
+that replace it have the fallback in the place of the access.
 Otherwise the runtime reconstructs the state and reenters the dispatcher
 on an empty host stack. A fault elsewhere in the translator is fatal.
 

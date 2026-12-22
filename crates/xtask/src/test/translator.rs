@@ -47,6 +47,7 @@ pub(super) fn programs(
             "fault",
             "illegal",
             "library",
+            "misaligned",
         ] {
             let file = format!("{name}-{arch}");
             files.push(TestFile::Tool(file.clone(), guests.join(file)));
