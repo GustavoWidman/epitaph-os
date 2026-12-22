@@ -255,6 +255,23 @@ fn a_batch_may_be_cut_anywhere() {
     }
 }
 
+/// Who is to end for the memory that its batch takes needs no more of it.
+#[test]
+fn a_batch_ends_with_who_sent_it() {
+    let run = |steps| {
+        let world = World::new();
+        world.machine.steps.set(steps);
+        ruleset::run_batch(&world.ruleset, RULES, &ASKER, &world.machine, LIMITS, false)
+    };
+    assert!(run(usize::MAX).ruleset.is_some());
+    for steps in 0..5 {
+        let outcome = run(steps);
+        assert!(outcome.ruleset.is_none());
+        let last = outcome.acks.last().and_then(|ack| ack.error);
+        assert_eq!(last, Some(abi::Errno::EINTR), "after {steps} steps");
+    }
+}
+
 #[test]
 fn only_the_owner_can_delete_a_table_by_handle() {
     use filter::wire::{Asker, Put};

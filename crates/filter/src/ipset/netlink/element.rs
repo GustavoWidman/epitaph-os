@@ -232,7 +232,7 @@ impl Set {
                         return Err(error::HASH_RANGE);
                     }
                     if (*work).is_multiple_of(256) {
-                        host.breathe();
+                        host.breathe().map_err(|errno| errno as i32)?;
                     }
                     let mut k = Key {
                         ip: [first, second],

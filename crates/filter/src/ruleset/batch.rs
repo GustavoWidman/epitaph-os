@@ -294,8 +294,9 @@ fn attempt(
             );
             break;
         }
-        host.breathe();
+        let goes_on = host.breathe().map_err(Refused::from);
         let mut result = match header.kind {
+            _ if goes_on.is_err() => goes_on,
             _ if header.flags & nlm::REQUEST == 0 => Err(Errno::EINVAL.into()),
             kind if kind >> 8 != SUBSYSTEM.into() => Err(Errno::EINVAL.into()),
             _ => batch.take(&message),
@@ -312,7 +313,8 @@ fn attempt(
             _ => {}
         }
         result = result.and(senseless.map_or(Ok(()), Err));
-        let exhausted = matches!(&result, Err(refused) if refused.errno == Errno::ENOMEM);
+        let exhausted = matches!(&result, Err(refused)
+            if matches!(refused.errno, Errno::ENOMEM | Errno::EINTR));
         add(&message, result, &mut failed);
         if exhausted {
             break;
@@ -1445,7 +1447,7 @@ impl<'a> Batch<'a> {
         for (_, one) in list.iter() {
             let one = Attrs::new(one);
             let element = self.read_element(table, place, &one, false)?;
-            self.host.breathe();
+            self.host.breathe()?;
             let result = self.add_element(table, place, Arc::new(element), flags);
             result.map_err(|refused| refused.at(one.get(a::element::KEY)))?;
         }
@@ -1591,7 +1593,7 @@ impl<'a> Batch<'a> {
         for (_, one) in list.iter() {
             let one = Attrs::new(one);
             let like = self.read_element(table, place, &one, true)?;
-            self.host.breathe();
+            self.host.breathe()?;
             match self.remove_element(table, place, &like) {
                 Err(refused) if refused.errno == Errno::ENOENT && forgiving => {}
                 Err(refused) => return Err(refused.at(one.get(a::element::KEY))),

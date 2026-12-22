@@ -361,7 +361,7 @@ impl Sets {
             command::FLUSH => {
                 for e in self.selected(name)? {
                     e.slot.get().purge(0, true);
-                    host.breathe();
+                    host.breathe().map_err(|errno| errno as i32)?;
                 }
             }
             command::RENAME => {

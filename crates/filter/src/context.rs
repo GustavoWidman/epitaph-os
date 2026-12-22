@@ -243,8 +243,11 @@ pub trait Host {
     /// The socket of this machine that a packet which came by `device` is for.
     fn socket(&self, datagram: &Datagram, device: u32) -> Option<Socket>;
     /// Lets others have the CPU, between the steps of a batch that may have
-    /// very many.
-    fn breathe(&self) {}
+    /// very many. An error if who asked for them is to end instead, and may
+    /// have no more memory for them.
+    fn breathe(&self) -> Result<(), abi::Errno> {
+        Ok(())
+    }
     /// Writes a line of the kernel's log.
     fn log(&self, level: u8, line: &[u8]);
     /// A complete IPv4 datagram at the bridge tracking step, if this
