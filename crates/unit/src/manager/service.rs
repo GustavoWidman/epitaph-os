@@ -571,6 +571,7 @@ impl<F: Files> Manager<F> {
     }
 
     fn spawn_failed(&mut self, unit: UnitId, phase: Phase) {
+        let is_first = self.service_state(unit).command == 0;
         match phase {
             Phase::Reload => {
                 self.service_state_mut(unit).reload_failed = true;
@@ -578,7 +579,12 @@ impl<F: Files> Manager<F> {
             }
             Phase::Stop => self.enter_signal(unit, Phase::StopSigterm, Outcome::Resources),
             Phase::StopPost => self.enter_signal(unit, Phase::FinalSigterm, Outcome::Resources),
-            _ => self.enter_dead(unit, Outcome::Resources, true),
+            // Nothing runs yet that would have to end.
+            Phase::Condition | Phase::StartPre if is_first => {
+                self.enter_dead(unit, Outcome::Resources, true);
+            }
+            Phase::StartPost => self.enter_stop(unit, Outcome::Resources),
+            _ => self.enter_signal(unit, Phase::StopSigterm, Outcome::Resources),
         }
     }
 
