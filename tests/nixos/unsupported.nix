@@ -23,6 +23,8 @@ let
     xfs-nofail = [ (on "/home" (disk part "xfs" { options = [ "nofail" ]; })) ];
     xfs-noauto = [ (on "/home" (disk part "xfs" { options = [ "noauto" ]; })) ];
     nfs = [ (on "/net" (disk "host:/x" "nfs" { })) ''"/net", as it has no nfs'' ];
+    sshfs = [ (on "/net" (disk "user@host:/x" "sshfs" { })) ];
+    fuse = [ (on "/net" (disk "remote:x" "fuse.rclone" { })) ];
     data-lvm = [ (on "/data" (disk "/dev/mapper/vg-data" "ext4" { })) "on Epitaph sets up LVM, RAID or LUKS volumes at boot" ];
     crypttab = [ { environment.etc.crypttab.text = "data /dev/sdb1 /key"; } "!/etc/crypttab" ];
     zfs = [
