@@ -63,7 +63,7 @@ After NixOS writes its entries, `nixos/installed/entries.py` gives each generati
 
 ### The count
 
-The name of an entry, such as `epitaph-0123+1.conf`, says that it has one try left. systemd-boot renames it to `epitaph-0123+0-1.conf` before it starts the kernel. `preferred` in `loader.conf` selects Epitaph's entry only while it has tries. `default` selects that of [the NixOS to return to](#the-nixos-to-return-to). The entry names the loader with `linux`, not `efi`, as systemd-boot counts no boots of an entry with `efi`.
+The name of an entry, such as `epitaph-0123+1.conf`, says that it has one try left. systemd-boot renames it to `epitaph-0123+0-1.conf` before it starts the kernel. `preferred` in `loader.conf` selects Epitaph's entry only while it has tries. `default` selects that of [the NixOS to return to](#the-nixos-to-return-to). The sort key puts each entry of Epitaph behind that of its generation, so systemd-boot also starts NixOS if `loader.conf` is lost. The entry names the loader with `linux`, not `efi`, as systemd-boot counts no boots of an entry with `efi`.
 
 1. A switch gives the entry its try.
 2. The boot takes it.

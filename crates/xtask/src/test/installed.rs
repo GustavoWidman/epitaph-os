@@ -37,11 +37,12 @@ const NIXOS: Duration = Duration::from_secs(60);
 /// up to two seconds and then checks for several whether its address is free.
 const SILENCE: Duration = Duration::from_secs(20);
 
-/// The step whose boot stops at the menu of systemd-boot. The entries of
-/// Epitaph's two generations come first there, then the newest of NixOS.
+/// The step whose boot stops at the menu of systemd-boot. The newest entry of
+/// NixOS is the first there, above the selected one of Epitaph. More steps up
+/// than the menu has entries end there.
 const MENU: &str = "menu";
 const MENU_ENTRY: &str = "Epitaph (NixOS";
-const NEWEST_NIXOS: &[u8] = b"jj\r";
+const NEWEST_NIXOS: &[u8] = b"kkkkkkkk\r";
 
 /// How a boot is to end.
 #[derive(Clone, Copy, PartialEq, Eq)]
