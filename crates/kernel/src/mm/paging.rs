@@ -553,6 +553,10 @@ fn walk(
         base,
         frame: table_frame,
     };
+    if level == 1 {
+        // A walk may take long, and others wait for this CPU's answer.
+        tlb::poll();
+    }
     let _held = (holds && level == 1).then(|| leaves().hold());
     let span = span(level);
     let first = range.start.saturating_sub(base) / span;
@@ -631,37 +635,151 @@ fn tables_in(frame: PhysAddr) -> impl Iterator<Item = PhysAddr> {
         .map(CurrentArch::entry_address)
 }
 
-/// Frees a user root that [`free_user_tables`] left without tables.
+/// Where the first last-level table that covers a page of `range` has the
+/// first of them, which `root` need not map.
+pub fn first_table(root: PhysAddr, range: Range<u64>) -> Option<VirtAddr> {
+    first_table_in(root, LEVELS, 0, &range).map(VirtAddr::new)
+}
+
+/// [`first_table`] under the table in `table_frame`, which is as in [`walk`].
+fn first_table_in(
+    table_frame: PhysAddr,
+    level: usize,
+    base: u64,
+    range: &Range<u64>,
+) -> Option<u64> {
+    if level == 1 {
+        return Some(base.max(range.start));
+    }
+    let span = span(level);
+    let first = range.start.saturating_sub(base) / span;
+    let end = range.end.saturating_sub(base).div_ceil(span);
+    (first..end.min(ENTRIES_PER_TABLE as u64)).find_map(|slot| {
+        let entry = table(table_frame)[slot as usize].load(Ordering::Relaxed);
+        if !CurrentArch::is_present(entry) || !CurrentArch::is_table(entry) {
+            return None;
+        }
+        let below = CurrentArch::entry_address(entry);
+        first_table_in(below, level - 1, base + slot * span, range)
+    })
+}
+
+/// How many bytes the pages of a last-level table cover.
+pub const TABLE_SPAN: u64 = span(2);
+
+/// Tables that were taken out from under a root with all they lead to, to be
+/// freed one by one. The tables of a level are in a list: each has the frame
+/// number of the next where a page notes whom it is charged to, which nobody
+/// is for a table.
+pub struct Detached {
+    /// The first table of each level below the root's, from the last level.
+    first: [u32; LEVELS - 1],
+}
+
+impl Detached {
+    pub fn is_empty(&self) -> bool {
+        self.first == [frame::NO_PFN; LEVELS - 1]
+    }
+
+    fn push(&mut self, table_frame: PhysAddr, level: usize) {
+        let first = &mut self.first[level - 1];
+        frame::page_info(table_frame).set_note(*first);
+        *first = table_frame.pfn() as u32;
+    }
+
+    /// Takes out what `root` has of `range`: whole tables where the range
+    /// covers all that they lead to, and the entries of the others through
+    /// `visit`. That is a few thousand steps at most, however long the range.
+    /// Before anything of it is freed, the caller flushes all that the TLBs
+    /// hold of the root if a table went.
+    pub fn take(&mut self, root: PhysAddr, range: Range<u64>, visit: &mut impl FnMut(Entry)) {
+        self.take_in(root, LEVELS, 0, &range, visit);
+    }
+
+    /// [`Detached::take`] under the table in `table_frame`, which is as in
+    /// [`walk`].
+    fn take_in(
+        &mut self,
+        table_frame: PhysAddr,
+        level: usize,
+        base: u64,
+        range: &Range<u64>,
+        visit: &mut impl FnMut(Entry),
+    ) {
+        if level == 1 {
+            return walk(table_frame, level, base, range, false, visit);
+        }
+        let span = span(level);
+        let first = range.start.saturating_sub(base) / span;
+        let end = range.end.saturating_sub(base).div_ceil(span);
+        for slot in first..end.min(ENTRIES_PER_TABLE as u64) {
+            let place = &table(table_frame)[slot as usize];
+            let entry = place.load(Ordering::Relaxed);
+            if !CurrentArch::is_present(entry) || !CurrentArch::is_table(entry) {
+                continue;
+            }
+            let below = CurrentArch::entry_address(entry);
+            let low = base + slot * span;
+            if range.start <= low && low + span <= range.end {
+                place.store(0, Ordering::Relaxed);
+                self.push(below, level - 1);
+            } else {
+                self.take_in(below, level - 1, low, range, visit);
+            }
+        }
+    }
+
+    /// Frees one table, after `visit` saw what it maps. `false` if none is
+    /// left. The entries that `visit` gets say nothing of where they were.
+    pub fn free_one(&mut self, visit: &mut impl FnMut(Entry)) -> bool {
+        let Some(at) = self.first.iter().position(|&pfn| pfn != frame::NO_PFN) else {
+            return false;
+        };
+        let table_frame = PhysAddr::from_pfn(self.first[at] as usize);
+        let info = frame::page_info(table_frame);
+        self.first[at] = info.note();
+        info.set_note(0);
+        match at {
+            0 => {
+                let all = 0..TABLE_SPAN;
+                walk(table_frame, 1, 0, &all, false, visit);
+            }
+            _ => tables_in(table_frame).for_each(|table| self.push(table, at)),
+        }
+        free_table(table_frame);
+        true
+    }
+}
+
+impl Default for Detached {
+    fn default() -> Self {
+        Self {
+            first: [frame::NO_PFN; LEVELS - 1],
+        }
+    }
+}
+
+impl Drop for Detached {
+    fn drop(&mut self) {
+        debug_assert!(self.is_empty(), "tables that nobody freed");
+    }
+}
+
+/// Frees a user root that has no tables left.
 pub fn free_user_root(root: PhysAddr) {
     free_table(root);
 }
 
-/// Frees every table of the user half of `root`, which maps nothing there
-/// afterwards, and returns how many there were. The caller released the
-/// frames they map, and no CPU translates through the root.
-pub fn free_user_tables(root: PhysAddr) -> u64 {
-    let mut freed = 0;
-    for entry in &table(root)[..USER_ROOT_SLOTS] {
-        let found = entry.load(Ordering::Relaxed);
-        if CurrentArch::is_present(found) && CurrentArch::is_table(found) {
-            entry.store(0, Ordering::Relaxed);
-            freed += free_tables(CurrentArch::entry_address(found), LEVELS - 1);
-        }
-    }
-    freed
-}
+/// The addresses that the user half of a root translates.
+pub const USER_HALF: Range<u64> = 0..USER_ROOT_SLOTS as u64 * span(LEVELS);
 
-/// Frees the table in `table_frame` and those it leads to, and returns how
-/// many that is.
-fn free_tables(table_frame: PhysAddr, level: usize) -> u64 {
-    let below = match level > 1 {
-        true => tables_in(table_frame)
-            .map(|table| free_tables(table, level - 1))
-            .sum(),
-        false => 0,
-    };
-    free_table(table_frame);
-    1 + below
+/// Frees every table of the user half of `root`, which maps nothing there
+/// afterwards. The caller released the frames they map, and no CPU
+/// translates through the root.
+pub fn free_user_tables(root: PhysAddr) {
+    let mut tables = Detached::default();
+    tables.take(root, USER_HALF, &mut |_| {});
+    while tables.free_one(&mut |_| {}) {}
 }
 
 pub fn translate(root: PhysAddr, virt: VirtAddr) -> Option<PhysAddr> {

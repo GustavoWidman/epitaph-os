@@ -88,7 +88,9 @@ use crate::{
     ipc::sem::Undo,
     mm::{
         tlb::{self, Root, Scope},
-        user::{self, Access, AddressSpace, Advice, Fault, Faulted, Missing, Outcome},
+        user::{
+            self, Access, AddressSpace, Advice, Fault, Faulted, Missing, Outcome, Remains, Resident,
+        },
         VirtAddr, PAGE_SIZE,
     },
     namespace::{Identity, Namespaces, PidNs},
@@ -1111,9 +1113,46 @@ impl Mm {
         tlb::barrier(Scope::User(&self.root), code);
     }
 
-    /// Runs `f` on the address space. `f` must not block.
+    /// Runs `f` on the address space. `f` must not block. What `f` took out
+    /// of it is free by the time this returns.
     pub fn with<R>(&self, f: impl FnOnce(&mut AddressSpace) -> R) -> R {
-        f(&mut self.alone())
+        let mut space = self.alone();
+        let result = f(&mut space);
+        let remains = space.take_remains();
+        drop(space);
+        if let Some(remains) = remains {
+            self.free(remains, || {});
+        }
+        result
+    }
+
+    /// [`Mm::with`] for a caller that holds nothing, when `f` may take a lot
+    /// out: other threads have their turns while that is freed.
+    pub fn with_turns<R>(&self, f: impl FnOnce(&mut AddressSpace) -> R) -> R {
+        let (result, remains) = {
+            let mut space = self.alone();
+            (f(&mut space), space.take_remains())
+        };
+        if let Some(remains) = remains {
+            self.free(remains, sched::reschedule_if_needed);
+        }
+        result
+    }
+
+    /// Frees `remains` with a call of `between` after each table.
+    fn free(&self, mut remains: Remains, between: impl Fn()) {
+        /// How many tables go before their pages are counted.
+        const TABLES: usize = 64;
+        let mut is_more = true;
+        while is_more {
+            let mut gone = Resident::default();
+            is_more = (0..TABLES).all(|_| {
+                let is_freed = remains.free_one(&self.root, &mut gone);
+                between();
+                is_freed
+            });
+            self.alone().went(gone);
+        }
     }
 
     /// Runs `f` on the address space like [`Mm::with`], and when a fault in
@@ -1126,7 +1165,12 @@ impl Mm {
         let result = self.with_reads(|| {
             let mut space = self.alone();
             let result = f(&mut space);
-            (result, space.take_missing())
+            let (missing, remains) = (space.take_missing(), space.take_remains());
+            drop(space);
+            if let Some(remains) = remains {
+                self.free(remains, || {});
+            }
+            (result, missing)
         });
         result.0
     }
@@ -1216,32 +1260,63 @@ impl Mm {
         (resolved, space.take_missing())
     }
 
-    /// Takes `advice` for `range` as [`AddressSpace::advise`] does, with
-    /// others at the same time if it can.
+    /// Takes `advice` for `range` as [`AddressSpace::advise`] does, in steps
+    /// if it is about pages, with others at the same time if it can. The
+    /// caller holds nothing.
     pub fn advise(&self, range: Range<u64>, advice: Advice) -> Result<(), abi::Errno> {
+        if matches!(advice, Advice::Keep { .. }) {
+            return self.with(|space| space.advise(range, advice));
+        }
+        let mut at = range.start;
+        let mut hole = false;
+        while at < range.end {
+            let step = self.advise_step(at..range.end, advice)?;
+            let step = step.ok_or(abi::Errno::ENOMEM)?;
+            hole |= step.start > at;
+            at = step.end;
+            sched::reschedule_if_needed();
+        }
+        match hole {
+            true => Err(abi::Errno::ENOMEM),
+            false => Ok(()),
+        }
+    }
+
+    /// Takes `advice` for the first part of `range`, as long as one hold of
+    /// the lock is to be, and returns that part: `None` if nothing is mapped
+    /// there.
+    fn advise_step(
+        &self,
+        range: Range<u64>,
+        advice: Advice,
+    ) -> Result<Option<Range<u64>>, abi::Errno> {
         // The most pages there ever were is known once those that came are
         // counted, which has to be before some go.
         let has_grown =
             self.has_grown.load(Ordering::Relaxed) && self.has_grown.swap(false, Ordering::Relaxed);
-        if advice == Advice::PageOut {
-            let (advised, pushed) = {
-                let mut space = self.alone();
-                let advised = space.advise(range, advice);
-                (advised, space.take_pushed())
-            };
-            crate::mm::swap::write(pushed);
-            return advised;
-        }
-        let shared = (!has_grown).then(|| self.space.share()).flatten();
+        let shared = (!has_grown && advice.is_shared())
+            .then(|| self.space.share())
+            .flatten();
         if let Some(space) = shared {
+            let Some(step) = space.first_step(range) else {
+                return Ok(None);
+            };
             let mut outcome = Outcome::default();
-            let advised = space.advise_beside(range.clone(), advice, &mut outcome);
+            let advised = space.advise_beside(step.clone(), advice, &mut outcome);
             space.note().add(&outcome);
-            if let Some(result) = advised {
-                return result;
-            }
+            return advised.map(|()| Some(step));
         }
-        self.alone().advise(range, advice)
+        let mut space = self.alone();
+        let Some(step) = space.first_step(range) else {
+            return Ok(None);
+        };
+        let advised = space.advise(step.clone(), advice);
+        let pushed = space.take_pushed();
+        drop(space);
+        if !pushed.is_empty() {
+            crate::mm::swap::write(pushed);
+        }
+        advised.map(|()| Some(step))
     }
 
     fn activate(&self) {
@@ -1274,8 +1349,7 @@ impl core::ops::Deref for ThreadMm {
 impl Drop for ThreadMm {
     fn drop(&mut self) {
         if self.threads.fetch_sub(1, Ordering::AcqRel) == 1 {
-            // The mappings hold files, which go without the lock.
-            drop(self.with(AddressSpace::clear));
+            self.with_turns(AddressSpace::clear);
         }
     }
 }

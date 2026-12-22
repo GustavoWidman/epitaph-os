@@ -12,7 +12,7 @@ use super::{
     Sharing, Traits, Vma,
 };
 use crate::mm::{
-    paging::{self, Entry as Place, LeafTable, PageFlags},
+    paging::{self, Entry as Place, LeafTable, PageFlags, TABLE_SPAN},
     swap,
     tlb::{Batch, Scope},
     VirtAddr, PAGE_SIZE,
@@ -40,6 +40,14 @@ pub enum Advice {
     /// mapping of its own, unlike a change of protection.
     Guard,
     Unguard,
+}
+
+impl Advice {
+    /// Whether [`AddressSpace::advise_beside`] takes it: what programs ask
+    /// for all the time, to drop contents.
+    pub fn is_shared(self) -> bool {
+        matches!(self, Advice::Discard { .. } | Advice::Free)
+    }
 }
 
 impl Vma {
@@ -131,19 +139,16 @@ impl AddressSpace {
     }
 
     /// [`AddressSpace::advise`] at the same time as the faults of other
-    /// threads, for the advice that programs give all the time: to drop
-    /// contents. Notes what went in `outcome`. `None` for other advice, which
-    /// has to have the address space alone.
+    /// threads, for the advice that [`Advice::is_shared`] picks. Notes what
+    /// went in `outcome`.
     pub fn advise_beside(
         &self,
         range: Range<u64>,
         advice: Advice,
         outcome: &mut Outcome,
-    ) -> Option<Result<(), Errno>> {
-        if !matches!(advice, Advice::Discard { .. } | Advice::Free) {
-            return None;
-        }
-        Some(for_mappings(self, range, |space, piece| {
+    ) -> Result<(), Errno> {
+        debug_assert!(advice.is_shared());
+        for_mappings(self, range, |space, piece| {
             let (start, end) = (VirtAddr::new(piece.start), VirtAddr::new(piece.end));
             let vma = space.vma_at(start).expect("a mapping");
             vma.may_lose_contents(advice)?;
@@ -159,7 +164,25 @@ impl AddressSpace {
                 Place::Swapped(swapped) => swap::free(swapped.clear()),
             });
             Ok(())
-        }))
+        })
+    }
+
+    /// The part of `range` to go through in one hold of the lock: what its
+    /// first mapping has of it, up to where the pages of a few tables end.
+    /// `None` if nothing is mapped there.
+    pub fn first_step(&self, range: Range<u64>) -> Option<Range<u64>> {
+        const TABLES: u64 = 8;
+        let vma = self.mapping_from(VirtAddr::new(range.start))?;
+        let start = vma.start.as_u64().max(range.start);
+        let end = vma.end.as_u64().min(range.end);
+        if start >= end {
+            return None;
+        }
+        let first = paging::first_table(self.root.table(), start..end);
+        let most = first.map_or(end, |first| {
+            (first.as_u64() / TABLE_SPAN + TABLES) * TABLE_SPAN
+        });
+        Some(start..end.min(most))
     }
 
     /// Calls `f` with the part of `range` that each mapping covers, in

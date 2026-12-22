@@ -354,7 +354,7 @@ fn root_in_use() -> TestResult {
             Ok(())
         })?;
         let began = spin_until(|| tlb::pause::IS_HELD.load(Ordering::SeqCst));
-        drop(old_space.clear());
+        old_space.clear();
         let is_held = tlb::pause::IS_HELD.load(Ordering::SeqCst);
         join.wait(1)?;
         check(began, "the other CPU did not switch")?;

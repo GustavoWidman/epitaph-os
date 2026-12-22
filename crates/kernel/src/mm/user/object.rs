@@ -194,7 +194,9 @@ impl MemoryObject for SharedAnonymous {
 
 impl Drop for SharedAnonymous {
     fn drop(&mut self) {
-        for &frame in self.frames.lock().values() {
+        // With the lock let go of, so that interrupts get through.
+        let frames = core::mem::take(&mut *self.frames.lock());
+        for frame in frames.into_values() {
             frame::put_frames(frame);
         }
     }
