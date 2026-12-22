@@ -32,3 +32,36 @@ pub const NAME_LOW_MAX: usize = 1024;
 pub const PAGE_SIZE: usize = 4096;
 /// What `statfs` reports as the type of the filesystem.
 pub const MAGIC: i64 = 0x6573_5546;
+
+/// What stands for the owner of a lock, whose number in the kernel is an
+/// address that no server may know: `owner` in 32 rounds of a cipher with a
+/// `key` that is the connection's own.
+pub fn scramble(key: [u32; 4], owner: u64) -> u64 {
+    let (mut low, mut high) = (owner as u32, (owner >> 32) as u32);
+    let mut sum = 0u32;
+    let mix = |half: u32| ((half << 4) ^ (half >> 5)).wrapping_add(half);
+    let part = |sum: u32, at: u32| sum.wrapping_add(key[at as usize & 3]);
+    for _ in 0..32 {
+        low = low.wrapping_add(mix(high) ^ part(sum, sum));
+        sum = sum.wrapping_add(0x9e37_79b9);
+        high = high.wrapping_add(mix(low) ^ part(sum, sum >> 11));
+    }
+    u64::from(low) | u64::from(high) << 32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scramble;
+
+    /// The vectors of XTEA, with the words of the block in order.
+    #[test]
+    fn owners_are_scrambled() {
+        let key = [0x0001_0203, 0x0405_0607, 0x0809_0a0b, 0x0c0d_0e0f];
+        let words = |low: u32, high: u32| u64::from(low) | u64::from(high) << 32;
+        assert_eq!(
+            scramble(key, words(0x4142_4344, 0x4546_4748)),
+            words(0x497d_f3d0, 0x7261_2cb5)
+        );
+        assert_ne!(scramble([0; 4], 1), scramble([1, 0, 0, 0], 1));
+    }
+}
