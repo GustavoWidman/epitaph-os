@@ -121,7 +121,7 @@ struct Group<T> {
     cpu: cpu::Settings,
     memory: memory::Memory,
     pids: Pids,
-    filters: [devices::Filters; 3],
+    filters: [devices::Filters; devices::HOOKS],
 }
 
 impl<T> Group<T> {

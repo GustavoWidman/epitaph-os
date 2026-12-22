@@ -2365,7 +2365,9 @@ impl TcpSocket {
     ) {
         let (options, filter, path, group, groups, gate, reuseport) = {
             let mut state = self.state.lock();
-            if !state.group.receive(arrived.datagram, arrived.index) || arrived.kept(&state.filter) == 0 {
+            if !state.group.receive(arrived.datagram, arrived.index)
+                || arrived.kept(&state.filter) == 0
+            {
                 return;
             }
             let filter = state.filter.clone();
