@@ -358,6 +358,7 @@ add each kind of test.
 │   ├── gpt/           # gpt partition tables
 │   ├── virtio/        # virtqueues
 │   ├── scsi/          # scsi disk commands and the answers to them
+│   ├── spcr/          # the serial port that acpi names
 │   ├── ata/           # sata commands, identify data and ahci descriptors
 │   ├── nvme/          # nvme queue pairs, commands and identify data
 │   ├── usb/           # xHCI rings, USB descriptors, bulk storage and HID reports
