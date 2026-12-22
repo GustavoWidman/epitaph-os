@@ -245,6 +245,35 @@ static int last_page(void) {
     return 0;
 }
 
+// Another thread waits in a loop until its jump becomes a NOP.
+static void *spin(void *loop) {
+    __atomic_store_n(&reading,1,__ATOMIC_RELEASE);
+    ((function)loop)();
+    return 0;
+}
+static int patched_loop(void) {
+#ifdef __x86_64__
+    enum { JUMP=0x9090feeb, NOP=0x90909066, RETURN=0xc3 };
+#else
+    enum { JUMP=0x14000000, NOP=0xd503201f, RETURN=0xd65f03c0 };
+#endif
+    uint *p=mmap(0,PAGE,RWX,PRIVATE_ANON,-1,0);
+    if (p==(void *)-1) return 80;
+    p[0]=JUMP;
+    p[1]=RETURN;
+    publish(p);
+    __atomic_store_n(&reading,0,__ATOMIC_RELEASE);
+    word thread;
+    if (pthread_create(&thread,0,spin,p)) return 81;
+    while (!__atomic_load_n(&reading,__ATOMIC_ACQUIRE)) {}
+    usleep(20000);
+    __atomic_store_n(p,NOP,__ATOMIC_RELEASE);
+    publish(p);
+    void *result;
+    if (pthread_join(thread,&result)) return 82;
+    return munmap(p,PAGE)!=0;
+}
+
 // A call that waits for a ring can write to any page, and here does so to
 // the one with the code. New code has to run there meanwhile, as only that
 // ends the call.
@@ -362,6 +391,8 @@ int main(void){
     if (own) return own;
     int last=last_page();
     if (last) return last;
+    int left=patched_loop();
+    if (left) return left;
     int entered=during_enter(run);
     if (entered) return entered;
     if (run()!=19) return 58;

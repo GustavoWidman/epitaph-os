@@ -236,10 +236,14 @@ impl Pool {
     }
 
     /// An empty notification makes a back edge return to the dispatcher.
-    /// Leave existing signals and the kernel's GONE marker intact.
+    /// Leave existing signals and the kernel's GONE marker intact. The
+    /// calling thread is outside generated code.
     pub fn interrupt(&self) {
         for &address in &self.blocks {
             let ptr = address as *mut Thread;
+            if ptr == Thread::current() {
+                continue;
+            }
             // SAFETY: the kernel and dispatcher access this aligned word
             // atomically while the pool retains the mapping.
             let state =
@@ -248,7 +252,9 @@ impl Pool {
                 0,
                 epitaph::translation::SIGNALLED,
                 Ordering::SeqCst,
-                Ordering::Relaxed,
+                // A thread that is just taking its last notification finds
+                // the retired unit gone when it looks for its next one.
+                Ordering::SeqCst,
             );
         }
     }
