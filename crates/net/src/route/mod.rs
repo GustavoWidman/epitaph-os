@@ -12,7 +12,7 @@
 
 mod rule;
 mod sweep;
-pub(crate) mod trie;
+pub mod trie;
 
 use alloc::{collections::BTreeSet, sync::Arc, vec::Vec};
 use core::{
