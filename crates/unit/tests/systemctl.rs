@@ -119,3 +119,26 @@ fn the_names_of_a_reload_or_try_restart_are_one_request() {
         assert_eq!(request, Request::ReloadOrTryRestart);
     }
 }
+
+#[test]
+fn a_verb_that_takes_nothing_is_refused_with_an_argument() {
+    for line in [
+        "poweroff now",
+        "reboot web.service",
+        "reboot -f now",
+        "halt 0",
+        "default web",
+        "rescue web",
+        "emergency web",
+        "daemon-reload web",
+        "daemon-reexec web",
+        "is-system-running web",
+    ] {
+        assert_eq!(
+            systemctl::parse(&words(line)),
+            Err("Too many arguments.".to_string()),
+            "{line}"
+        );
+        assert!(!lacks(&words(line)), "{line}");
+    }
+}
