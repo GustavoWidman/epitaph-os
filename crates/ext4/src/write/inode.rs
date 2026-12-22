@@ -42,6 +42,13 @@ impl<S: BlockSource> Filesystem<S> {
         Ok((block, (within % sb.block_size as u64) as usize))
     }
 
+    /// Brings the block of inode `ino` into the transaction, so that
+    /// [`Filesystem::write_inode`] cannot fail after other changes.
+    pub(crate) fn ready_inode(&mut self, ino: u32) -> Result<(), Error> {
+        let (block, _) = self.inode_location(ino)?;
+        self.block_mut(block).map(drop)
+    }
+
     /// Writes `inode` into its slot: every field `Inode` carries, over the
     /// bytes there, so fields it does not carry keep their values; then the
     /// checksum.
