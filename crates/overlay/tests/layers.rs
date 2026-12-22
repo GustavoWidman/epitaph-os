@@ -516,11 +516,13 @@ fn the_mounter_has_to_have_access_too() {
         world.write_file(&path, b"x");
         at(&world, &path).chmod(&world.cred, mode).unwrap();
     }
-    world.cred = std::sync::Arc::new(Cred::user(5, 5));
-    mount(&world, "/m", &format!("{LAYERS},userxattr")).unwrap();
-    world.cred = std::sync::Arc::new(Cred::root());
-    assert_eq!(world.read_file("/m/mine"), Err(Errno::EACCES));
-    assert_eq!(world.read_file("/m/other").unwrap(), b"x");
+    for option in ["", ",override_creds", ",nooverride_creds"] {
+        world.cred = std::sync::Arc::new(Cred::user(5, 5));
+        mount(&world, "/m", &format!("{LAYERS},userxattr{option}")).unwrap();
+        world.cred = std::sync::Arc::new(Cred::root());
+        assert_eq!(world.read_file("/m/mine"), Err(Errno::EACCES), "{option}");
+        assert_eq!(world.read_file("/m/other").unwrap(), b"x");
+    }
     // The copy is the mounter's to make, though the file is not theirs.
     write_at(&world, "/m/other", b"y", 0).unwrap();
     assert_eq!(world.read_file("/b/other").unwrap(), b"x");

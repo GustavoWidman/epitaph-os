@@ -65,9 +65,8 @@ pub struct Shared {
     pub roots: Vec<usize>,
     pub sources: Vec<Source>,
     pub numbers: Numbers,
-    /// Whose rights the files of the layers are used with. `None` uses those
-    /// of whoever uses the overlay, which were checked against the same
-    /// owners and modes.
+    /// Whose rights the files of the layers are used with. `None` for a
+    /// mounter who may read and search everything, which takes no check.
     pub mounter: Option<Arc<Cred>>,
     /// Who owns what the overlay makes for itself.
     pub owner: (u32, u32),

@@ -119,10 +119,6 @@ pub struct Asked {
     pub upper: Option<Named>,
     pub work: Option<Named>,
     pub config: Config,
-    /// Whether the files of the layers are used with the rights of who
-    /// changes the overlay rather than of who mounted it, said with
-    /// `nooverride_creds`.
-    pub own_rights: bool,
     given: Given,
 }
 
@@ -220,7 +216,6 @@ impl Default for Asked {
             upper: None,
             work: None,
             config: Config::DEFAULT,
-            own_rights: false,
             given: Given::default(),
         }
     }
@@ -302,8 +297,9 @@ impl Asked {
             b"volatile" if flag => config.durable = Durable::Volatile,
             b"userxattr" if flag => config.userxattr = true,
             b"default_permissions" if flag => config.default_permissions = true,
-            b"override_creds" if flag => self.own_rights = false,
-            b"nooverride_creds" if flag => self.own_rights = true,
+            // The files of the layers are used with the mounter's rights
+            // either way.
+            b"override_creds" | b"nooverride_creds" if flag => {}
             _ => return Err(Errno::EINVAL),
         }
         Ok(())
