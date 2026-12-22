@@ -1,6 +1,8 @@
 //! Register-only Advanced SIMD operations. Load both sources before
 //! writing the result, including when the table and destination overlap.
 
+mod integer;
+
 use super::{Machine, X86};
 use crate::VECTOR;
 
@@ -42,6 +44,9 @@ impl X86 {
         let (x, y) = (slot(w, 5), slot(w, 16));
         let size = ((w >> 22) & 3) as usize;
         let high = w & 0x4000 != 0;
+        if self.integer(w) {
+            return true;
+        }
         match w & 0xffe0fc00 {
             _ if w & 0xff3ffc00 == 0x4e209800 && size < 3 => {
                 // CMEQ #0
@@ -142,16 +147,6 @@ impl X86 {
                         .extend([0x0f, 0xc6, 0xc1, if high { 0xdd } else { 0x88 }]),
                     _ => self.packed_reg(if high { 0x6d } else { 0x6c }, 0, 1),
                 }
-            }
-            0x2e20c000 | 0x6e20c000 => {
-                // UMULL/UMULL2.8H
-                self.movdqu(true, 0, x);
-                self.movdqu(true, 1, y);
-                self.packed_reg(0xef, 2, 2);
-                for r in [0, 1] {
-                    self.packed_reg(if w & (1 << 30) == 0 { 0x60 } else { 0x68 }, r, 2);
-                }
-                self.packed_reg(0xd5, 0, 1);
             }
             _ => return false,
         }
