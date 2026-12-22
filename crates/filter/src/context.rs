@@ -120,6 +120,19 @@ pub struct Route {
     pub mtu: u32,
 }
 
+/// The route that the tables have for an address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lookup {
+    /// `RTN_*`
+    pub kind: u8,
+    /// The interface that packets take, of several hops that of one.
+    pub oif: u32,
+    /// Whether some hop leaves by the interface that was asked about.
+    pub passes: bool,
+    /// How long its prefix is.
+    pub length: u8,
+}
+
 /// What to look a route up with.
 #[derive(Clone, Copy, Debug)]
 pub struct Query {
@@ -214,6 +227,10 @@ pub trait Host {
     fn random(&self) -> u32;
     fn cpu(&self) -> u32;
     fn route(&self, query: &Query) -> Option<Route>;
+    /// What the tables alone have for `query`, or nothing when no route leads
+    /// there. [`Host::route`] sends to an interface that `query` names even
+    /// then.
+    fn lookup(&self, query: &Query, device: u32) -> Option<Lookup>;
     /// The kind of `address`, `RTN_*`, as an address of this machine, or of
     /// one interface when one is given.
     fn address_kind(&self, address: IpAddr, device: Option<u32>) -> u8;

@@ -10,7 +10,7 @@ use std::{
 use abi::Errno;
 use filter::{
     conntrack::Space,
-    context::{Context, Device, Hook, Host, Id, Meta, Origin, Query, Route, Socket},
+    context::{Context, Device, Hook, Host, Id, Lookup, Meta, Origin, Query, Route, Socket},
     hooks::Outcome,
     ruleset::{self, Ack, Limits, Ruleset},
     wire::{Answer, Asker, Generic, Put},
@@ -185,6 +185,20 @@ impl Host for Machine {
             kind: self.address_kind(query.dst, None),
             oif: device.0,
             mtu: 1500,
+        })
+    }
+
+    /// One side is a network of its own and the other has a default route.
+    fn lookup(&self, query: &Query, device: u32) -> Option<Lookup> {
+        let routes = [(&INSIDE, 24), (&OUTSIDE, 0)];
+        let (link, length) = routes.into_iter().find(|&(link, length)| {
+            (query.oif == 0 || query.oif == link.0) && (length == 0 || is_inside(query.dst))
+        })?;
+        Some(Lookup {
+            kind: self.address_kind(query.dst, None),
+            oif: link.0,
+            passes: link.0 == device,
+            length,
         })
     }
 

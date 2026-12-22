@@ -545,10 +545,14 @@ fn owner(fields: &Fields, context: &Context) -> bool {
 fn reverse_path(flags: u8, context: &Context) -> bool {
     const LOOSE: u8 = 1;
     const WITH_MARK: u8 = 2;
+    const ACCEPT_LOCAL: u8 = 4;
     const INVERTED: u8 = 8;
-    let inverted = flags & INVERTED != 0;
-    let back = route::comes_back(context, flags & WITH_MARK != 0, flags & LOOSE != 0);
-    back != inverted
+    let back = route::Back {
+        loose: flags & LOOSE != 0,
+        with_mark: flags & WITH_MARK != 0,
+        accept_local: flags & ACCEPT_LOCAL != 0,
+    };
+    back.holds(context) != (flags & INVERTED != 0)
 }
 
 fn tcp(fields: &Fields, context: &Context) -> bool {

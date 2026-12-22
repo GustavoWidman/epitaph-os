@@ -26,7 +26,7 @@ use filter::{
         Event, Space,
     },
     context::{
-        self, Context, Device, Hook, Id, Meta, Origin, Query, Reject, Route as Answer,
+        self, Context, Device, Hook, Id, Lookup, Meta, Origin, Query, Reject, Route as Answer,
         Socket as Found, State,
     },
     hooks::Outcome,
@@ -386,6 +386,21 @@ impl<'a> Machine<'a> {
     }
 }
 
+/// The packet that a rule asks for the route of.
+fn flow_of(query: &Query) -> Flow {
+    Flow {
+        src: query.src.filter(|src| !src.is_unspecified()),
+        iif: match query.iif {
+            0 => LOOPBACK,
+            iif => iif,
+        },
+        oif: query.oif,
+        mark: query.mark,
+        tos: query.tos,
+        ..Flow::to(query.dst)
+    }
+}
+
 impl context::Host for Machine<'_> {
     fn named(&self, id: Id) -> Option<u32> {
         let names = &self.net.origin.owner;
@@ -442,23 +457,21 @@ impl context::Host for Machine<'_> {
     }
 
     fn route(&self, query: &Query) -> Option<Answer> {
-        let iif = match query.iif {
-            0 => LOOPBACK,
-            iif => iif,
-        };
-        let flow = Flow {
-            src: query.src.filter(|src| !src.is_unspecified()),
-            iif,
-            oif: query.oif,
-            mark: query.mark,
-            tos: query.tos,
-            ..Flow::to(query.dst)
-        };
-        let path = self.config.path(&flow).ok()?;
+        let path = self.config.path(&flow_of(query)).ok()?;
         Some(Answer {
             kind: path.kind.rtm(),
             oif: path.oif,
             mtu: path.mtu as u32,
+        })
+    }
+
+    fn lookup(&self, query: &Query, device: u32) -> Option<Lookup> {
+        let found = self.config.find(&flow_of(query)).ok()?;
+        Some(Lookup {
+            kind: found.route.kind.rtm(),
+            oif: found.hop.oif,
+            passes: found.route.passes(device),
+            length: found.route.dst.len(),
         })
     }
 
