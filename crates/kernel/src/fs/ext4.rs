@@ -91,6 +91,7 @@ use crate::{
 use super::{
     caches::{dirty_and_dirtyable, make_room, DIRTY, WRITING},
     clock::{Clock, Clocked, InMemory},
+    mounts::{self, Found, Mount, Mounts, OnDisk},
 };
 
 mod fiemap;
@@ -451,8 +452,6 @@ struct Shared {
     nanoseconds: bool,
     fs: mounted::Mounted,
     device: Arc<BlockDevice>,
-    /// Held through the last unmount, including the final checkpoint.
-    claim: Mutex<Option<BlockFile>>,
     /// Every inode read so far, with its pages, so a second lookup hands
     /// out the same one and a file read again comes from memory. Only
     /// `drop_caches`, reclaim and the freeing of unlinked inodes let them
@@ -509,7 +508,7 @@ struct Shared {
     waves: sched::WaitQueue,
     stop: AtomicBool,
     /// The mounts of it in the tree.
-    mounts: AtomicUsize,
+    mounts: Mounts<Shared>,
     /// Whether a new file gets the group of its directory in any case.
     grpid: AtomicBool,
     /// `minixdf`: `statfs` counts the blocks of the filesystem's own tables.
@@ -1490,6 +1489,21 @@ impl Shared {
         }
         forgotten
     }
+}
+
+impl OnDisk for Shared {
+    fn mounts(&self) -> &Mounts<Self> {
+        &self.mounts
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.read_only.load(Ordering::Relaxed)
+    }
+
+    /// A frozen one waits for whoever mounts the device again to thaw it.
+    fn outlives_mounts(&self) -> bool {
+        self.freezing.is_frozen()
+    }
 
     /// Stops the flusher, writes everything out, frees every unlinked
     /// inode and marks the disk cleanly unmounted.
@@ -1845,7 +1859,7 @@ pub fn sync_all() {
 }
 
 pub struct Ext4Fs {
-    shared: Arc<Shared>,
+    shared: Mount<Shared>,
     root: Arc<Node>,
 }
 
@@ -1854,7 +1868,8 @@ pub struct Ext4Fs {
 /// orphan list holds. A read-only mount of a
 /// writable disk that needs recovery replays the journal too, as Linux
 /// does; on a read-only disk it reads what is there. The same device
-/// mounted again is the same filesystem. A filesystem that does not fit
+/// mounted again is the same filesystem, or a new one after the last
+/// unmount of that, which it waits for. A filesystem that does not fit
 /// its device, or uses a feature the crate does not have, fails with
 /// `EINVAL` and says why.
 pub fn mount(
@@ -1873,24 +1888,13 @@ pub fn mount_with(
     read_only: bool,
     options: MountOptions,
 ) -> Result<Arc<Ext4Fs>, Errno> {
-    let _one = MOUNTING.lock();
-    let existing = {
-        let mut mounted = MOUNTED.lock();
-        mounted.retain(|shared| shared.strong_count() > 0);
-        mounted.iter().filter_map(Weak::upgrade).find(|shared| {
-            let in_use = shared.mounts.load(Ordering::Relaxed) > 0 || shared.freezing.is_frozen();
-            Arc::ptr_eq(&shared.device, &device) && in_use
-        })
-    };
-    if let Some(shared) = existing {
-        if shared.read_only.load(Ordering::Relaxed) != read_only {
-            return Err(Errno::EBUSY);
+    let _one = match mounts::find(&MOUNTED, &MOUNTING, &device, read_only)? {
+        Found::Nothing(one) => one,
+        Found::Mounted(shared) => {
+            let root = Node::get(shared.filesystem(), ROOT_INO).map_err(report)?;
+            return Ok(Arc::new(Ext4Fs { shared, root }));
         }
-        shared.mounts.fetch_add(1, Ordering::Relaxed);
-        shared.is_mounted_again();
-        let root = Node::get(&shared, ROOT_INO).map_err(report)?;
-        return Ok(Arc::new(Ext4Fs { shared, root }));
-    }
+    };
     if !read_only && device.read_only() {
         return Err(Errno::EACCES);
     }
@@ -2008,7 +2012,6 @@ fn start(
         nanoseconds: fs.has_nanoseconds(),
         fs: mounted::Mounted::new(fs),
         device: claim.device.clone(),
-        claim: Mutex::new(Some(claim)),
         nodes: SpinLock::new(BTreeMap::new()),
         clock: Clock::new(),
         source,
@@ -2032,7 +2035,7 @@ fn start(
         flusher: sched::WaitQueue::new(),
         waves: sched::WaitQueue::new(),
         stop: AtomicBool::new(false),
-        mounts: AtomicUsize::new(1),
+        mounts: Mounts::new(claim),
         grpid: AtomicBool::new(false),
         minixdf: AtomicBool::new(false),
         root_blocks: stats.reserved_blocks,
@@ -2043,6 +2046,7 @@ fn start(
     match run(&shared) {
         Ok(root) => {
             MOUNTED.lock().push(Arc::downgrade(&shared));
+            let shared = Mount::first(shared);
             Ok(Arc::new(Ext4Fs { shared, root }))
         }
         Err(err) => {
@@ -2242,7 +2246,7 @@ impl FileSystem for Ext4Fs {
         if raw.links == 0 && !is_open() {
             return Err(Errno::ESTALE);
         }
-        Ok(Node::insert(&self.shared, &fs, raw))
+        Ok(Node::insert(self.shared.filesystem(), &fs, raw))
     }
 
     fn root(&self) -> Arc<dyn Inode> {
@@ -2398,11 +2402,7 @@ impl FileSystem for Ext4Fs {
     }
 
     fn unmounted(&self) {
-        let last = self.shared.mounts.fetch_sub(1, Ordering::AcqRel) == 1;
-        if last && !self.shared.outlives_mounts() {
-            self.shared.shut_down();
-            self.shared.claim.lock().take();
-        }
+        self.shared.end();
     }
 }
 
