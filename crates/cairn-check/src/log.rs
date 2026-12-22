@@ -26,7 +26,9 @@ impl Prefix {
                         "{at}: broken record chain at generation {generation}"
                     ));
                 } else if next || (linked && self.chain != 0) {
-                    scan.report.interrupted = Some(format!("{at}: damaged record header"));
+                    scan.report
+                        .interrupted
+                        .push(format!("{at}: damaged record header"));
                 }
                 return;
             }
@@ -42,7 +44,9 @@ impl Prefix {
             }
             let sum = checksum(&buf[..len - 4]);
             if sum != word(&buf[len - 4..]) {
-                scan.report.interrupted = Some(format!("{at}: record checksum mismatch"));
+                scan.report
+                    .interrupted
+                    .push(format!("{at}: record checksum mismatch"));
                 return;
             }
             let mut changes = Vec::new();
@@ -132,8 +136,9 @@ impl State {
                 return false;
             }
             if checksum(&page) != word(&v[12 + i as usize * 4..]) {
-                scan.report.interrupted =
-                    Some(format!("{at}: direct block {block} checksum mismatch"));
+                scan.report
+                    .interrupted
+                    .push(format!("{at}: direct block {block} checksum mismatch"));
                 return false;
             }
         }

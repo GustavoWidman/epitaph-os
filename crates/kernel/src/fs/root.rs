@@ -39,11 +39,11 @@ impl Volume {
     /// Only ext filesystems and Cairn are candidates for the disk root.
     fn for_root(device: &BlockDevice) -> Self {
         let mut bytes = [0; 136];
-        if device.bytes() < 1024 + bytes.len() as u64
-            || device.cache.read(device, 1024, &mut bytes).is_err()
-        {
+        if device.bytes() < 1024 + bytes.len() as u64 {
             return Self::default();
         }
+        // Zeros if they cannot be read, which are no ext filesystem.
+        let _ = device.cache.read(device, 1024, &mut bytes);
         match Self::parse(&bytes) {
             volume if volume.uuid.is_empty() && volume.label.is_empty() => {
                 Self::cairn(device).unwrap_or_default()
@@ -53,10 +53,8 @@ impl Volume {
     }
 
     fn cairn(device: &BlockDevice) -> Option<Self> {
-        let mut first = vec![0; 2 * swap::PAGE];
-        device.cache.read(device, 0, &mut first).ok()?;
-        let (uuid, label) = cairn::identify(&first)?;
-        Some(Self::new(label.to_vec(), uuid))
+        let (uuid, label) = cairn::identify(device)?;
+        Some(Self::new(label, uuid))
     }
 
     pub(super) fn read(device: &BlockDevice) -> Self {
@@ -66,7 +64,8 @@ impl Volume {
         }
         let mut page = vec![0; swap::PAGE];
         if device.cache.read(device, 0, &mut page).is_err() {
-            return Self::default();
+            // Cairn has a second superblock.
+            return Self::cairn(device).unwrap_or_default();
         }
         if let Ok(area) = swap::Header::parse(&page, bytes / swap::PAGE as u64, false) {
             return Self::new(area.label, area.uuid);

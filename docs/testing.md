@@ -272,7 +272,7 @@ checksum, record chain, tree, allocation, size and namespace diagnostics.
 The Cairn tests run the checker on formatted images and at recovery,
 including every simulated cut. They check
 tree splits and removal, log wrap, a missing data write, loss of each sector
-of an append, fallback to the other superblock, and overwrites in place and
+of an append, a bad superblock beside a good one, and overwrites in place and
 in new blocks. A sparse device over 1 TiB checks the precise set of bitmap
 and index pages written at a checkpoint. The tests also check the size of a database batch and that adjacent
 appends go to their final blocks in one request. The power-cut test discards

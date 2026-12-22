@@ -111,7 +111,8 @@ pub(super) fn fsck(image: &Path) -> Result<(), String> {
     let report = cairn_check::check(&mut open(image, false)?);
     let interrupted = report
         .interrupted
-        .map(|end| format!("the log was cut off: {end}"));
+        .into_iter()
+        .map(|part| format!("a write was cut off: {part}"));
     let errors: Vec<String> = report.errors.into_iter().chain(interrupted).collect();
     if !errors.is_empty() {
         return Err(damage(image, &errors));

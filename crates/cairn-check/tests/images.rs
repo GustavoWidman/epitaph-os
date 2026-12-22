@@ -153,7 +153,8 @@ fn image(items: Vec<Item>, free: u32) -> Image {
     header.extend(SECRET.map(u64::to_le_bytes).as_flattened());
     header.extend(crc32c(&header).to_le_bytes());
     header.resize(B, 0);
-    disk.insert(0, header);
+    disk.insert(0, header.clone());
+    disk.insert(1, header);
     disk.insert(BASE + 16, index);
     Image(disk)
 }
