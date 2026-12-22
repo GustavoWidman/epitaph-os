@@ -2,6 +2,7 @@
 //! every usable frame.
 
 use core::{
+    ops::Range,
     ptr,
     sync::atomic::{AtomicU16, AtomicU32, AtomicU8, AtomicUsize, Ordering},
 };
@@ -257,6 +258,16 @@ pub fn low_pages() -> Option<PhysAddr> {
 /// for each frame of `RUNS`.
 static mut PAGES: *const PageInfo = ptr::null();
 static mut RUNS: Runs = Runs::NONE;
+
+/// Where the notes on all frames are: whole pages, one after the other.
+pub fn notes() -> Range<u64> {
+    let runs = &raw const RUNS;
+    // SAFETY: `init` wrote both before anyone asked.
+    let (pages, frames) = unsafe { (PAGES, (&*runs).frames()) };
+    let start = PhysAddr::from_direct(pages as u64).as_u64();
+    let len = (frames * FRAME_NOTE_SIZE).next_multiple_of(PAGE_SIZE);
+    start..start + len as u64
+}
 
 /// Returns how many bytes of RAM lie past the end of what the kernel uses.
 pub(super) fn init(

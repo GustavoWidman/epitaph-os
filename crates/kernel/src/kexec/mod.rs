@@ -1,0 +1,171 @@
+//! Starting another kernel in place of this one, without the firmware.
+//!
+//! `kexec_file_load` does the work of the loader while this kernel runs on:
+//! it copies the next one into free memory, builds its page tables and its
+//! boot information, and checks what can be checked. `reboot` then brings the
+//! devices, the other CPUs and the interrupt controllers to rest and enters
+//! it. The way from there takes no memory for the next kernel, whose frames are
+//! all its own by then, but for its boot information: that goes over this
+//! kernel's notes on frames at the very end. A driver may map the registers of
+//! its device once more to stop it, which takes address space and perhaps a page
+//! table. If a part of the machine does not come to rest, the machine resets
+//! through the firmware, as the next kernel's memory would not be safe from it.
+
+mod load;
+mod memory;
+
+use alloc::boxed::Box;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use ::cred::Capability;
+use abi::Errno;
+
+use crate::{
+    arch::kexec::{mask_lines, quiet_cpu, quiet_platform},
+    block::Shutdown,
+    console, device, fatal, kprintln,
+    percpu::{self, CpuSet},
+    power, process, sched,
+    sync::IrqSpinLock,
+    uaccess,
+};
+use load::Next;
+pub use load::Roots;
+
+const UNLOAD: u64 = 1 << 0;
+const ON_CRASH: u64 = 1 << 1;
+const NO_INITRAMFS: u64 = 1 << 2;
+const DEBUG: u64 = 1 << 3;
+const NO_CMA: u64 = 1 << 4;
+const FORCE_DTB: u64 = 1 << 5;
+/// What asks for nothing that would be different here.
+const IGNORED: u64 = DEBUG | NO_CMA | FORCE_DTB;
+
+/// The longest command line, with the zero at its end.
+const MOST_COMMAND_LINE: u64 = 4096;
+
+/// What starts next.
+static NEXT: IrqSpinLock<Option<Box<Next>>> = IrqSpinLock::new(None);
+static IS_LOADED: AtomicBool = AtomicBool::new(false);
+
+/// Held by who loads, unloads or starts a kernel. Others do not wait for it.
+struct Turn;
+
+static TAKEN: AtomicBool = AtomicBool::new(false);
+
+impl Turn {
+    fn take() -> Result<Self, Errno> {
+        match TAKEN.swap(true, Ordering::Acquire) {
+            false => Ok(Turn),
+            true => Err(Errno::EBUSY),
+        }
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        TAKEN.store(false, Ordering::Release);
+    }
+}
+
+/// Whether there is a kernel to start.
+pub fn is_loaded() -> bool {
+    IS_LOADED.load(Ordering::Relaxed)
+}
+
+/// `kexec_file_load`: gets the kernel in the file `kernel` ready to start,
+/// with the initramfs in `initramfs`, in place of the one that was ready
+/// before; or with `UNLOAD` just drops that one. A kernel for a crash is not
+/// supported.
+pub fn file_load(
+    kernel: i32,
+    initramfs: i32,
+    command_line_len: u64,
+    command_line: u64,
+    flags: u64,
+) -> Result<u64, Errno> {
+    process::require(Capability::SysBoot)?;
+    if flags & !(UNLOAD | ON_CRASH | NO_INITRAMFS | IGNORED) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let _turn = Turn::take()?;
+    if flags & ON_CRASH != 0 {
+        return Err(Errno::EINVAL);
+    }
+    if flags & UNLOAD != 0 {
+        replace(None);
+        return Ok(0);
+    }
+    let kernel = load::read_kernel(kernel)?;
+    let image = load::parse(&kernel)?;
+    let mut supply = load::supply();
+    let initramfs = match flags & NO_INITRAMFS {
+        0 => Some(load::read_initramfs(initramfs, &mut supply)?),
+        _ => None,
+    };
+    let mut text = alloc::vec::Vec::new();
+    if command_line_len > MOST_COMMAND_LINE {
+        return Err(Errno::EINVAL);
+    }
+    text.resize(command_line_len as usize, 0);
+    uaccess::copy_from_user(command_line, &mut text)?;
+    if text.last().is_some_and(|&byte| byte != 0) {
+        return Err(Errno::EINVAL);
+    }
+    let next = Next::new(&image, initramfs, &text, &mut supply)?;
+    replace(Some(Box::new(next)));
+    Ok(0)
+}
+
+fn replace(next: Option<Box<Next>>) {
+    IS_LOADED.store(next.is_some(), Ordering::Relaxed);
+    let old = core::mem::replace(&mut *NEXT.lock(), next);
+    drop(old);
+}
+
+/// Starts the loaded kernel, from which there is no way back. Returns only if
+/// there is none, or somebody loads one right now.
+pub fn start() -> Errno {
+    let _turn = match Turn::take() {
+        Ok(turn) => turn,
+        Err(busy) => return busy,
+    };
+    let Some(next) = NEXT.lock().take() else {
+        return Errno::EINVAL;
+    };
+    move_to_boot_cpu();
+    kprintln!("Epitaph starts the next kernel");
+    if let Err(why) = device::shut_down(Shutdown::NextKernel) {
+        reset_instead(why);
+    }
+    console::port::finish();
+    mask_lines();
+    // Another CPU may stop with a lock held, so from here on nothing takes one
+    // that is held with interrupts on.
+    if let Err(cpu) = fatal::park_others() {
+        reset_instead(format_args!("CPU {cpu} does not stop"));
+    }
+    quiet_cpu();
+    if !quiet_platform() {
+        reset_instead("an interrupt controller does not stop");
+    }
+    // SAFETY: nothing else runs, and nothing outside the CPU writes to memory.
+    unsafe { next.enter() }
+}
+
+/// The firmware started this kernel on the boot CPU, and the next one must
+/// run on it as well: on `x86_64` the signal that starts any other CPU has
+/// this one start the firmware.
+fn move_to_boot_cpu() {
+    sched::set_affinity(&sched::current(), CpuSet(1));
+    while percpu::this().id != 0 {
+        sched::yield_now();
+    }
+}
+
+fn reset_instead(why: impl core::fmt::Display) -> ! {
+    console::print_unlocked(format_args!(
+        "Epitaph cannot start the next kernel, and resets: {why}\n"
+    ));
+    power::reset()
+}

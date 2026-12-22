@@ -18,6 +18,7 @@ mod fpu;
 mod gdt;
 pub(crate) mod i8042;
 mod idt;
+pub mod kexec;
 mod kvm;
 pub(crate) mod leaks;
 mod machine_check;

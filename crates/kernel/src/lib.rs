@@ -36,6 +36,7 @@ pub mod ipc;
 pub mod irq;
 #[cfg(all(feature = "kcov", target_arch = "x86_64"))]
 mod kcov;
+pub mod kexec;
 mod lkdtm;
 pub mod locks;
 pub mod log;

@@ -17,6 +17,7 @@ use crate::{
     acpi::{Madt, MPIDR_AFFINITY},
     mm::{paging::map_mmio, PhysAddr},
     mmio,
+    percpu::{self, MAX_CPUS},
     profile::Interrupted,
     sync::IrqSpinLock,
 };
@@ -67,6 +68,8 @@ static CONSOLE_INTID: AtomicU32 = AtomicU32::new(0);
 /// The MADT's redistributor ranges, mapped whole once for every CPU to
 /// find its own in: virtual address, physical address and length.
 static REDISTRIBUTORS: IrqSpinLock<Vec<(usize, u64, usize)>> = IrqSpinLock::new(Vec::new());
+/// Where each CPU's own is mapped.
+static FRAMES: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
 
 pub(super) fn init(madt: &Madt) {
     let gicd = map_mmio(
@@ -114,6 +117,7 @@ pub(super) fn init(madt: &Madt) {
 /// PPI, and turns on its CPU interface.
 pub(super) fn init_cpu() {
     let (gicr, phys) = find_redistributor();
+    FRAMES[percpu::this().id].store(gicr, Ordering::Relaxed);
     write32(
         gicr + GICR_WAKER,
         read32(gicr + GICR_WAKER) & !GICR_WAKER_PROCESSOR_SLEEP,
@@ -277,6 +281,30 @@ fn clear_active_priorities() {
             options(nomem, nostack, preserves_flags)
         );
     }
+}
+
+/// Has this CPU take no more interrupts, and its redistributor raise none.
+pub(super) fn stop_cpu() {
+    // SAFETY: the register is this CPU's.
+    unsafe {
+        asm!(
+            "msr icc_igrpen1_el1, xzr",
+            "isb",
+            options(nomem, nostack, preserves_flags)
+        )
+    };
+    let gicr = FRAMES[percpu::this().id].load(Ordering::Relaxed);
+    write32(gicr + GICR_ICENABLER0, u32::MAX);
+    its::stop_lpis(gicr);
+}
+
+/// Has the distributor pass nothing on, and the translation service none of
+/// the devices' messages. Reports whether they stopped.
+pub(super) fn stop() -> bool {
+    let its = its::stop();
+    let gicd = DISTRIBUTOR.load(Ordering::Relaxed);
+    write32(gicd + GICD_CTLR, read32(gicd + GICD_CTLR) & !GICD_CTLR_GRP1);
+    its::wait_until(|| read32(gicd + GICD_CTLR) & GICD_CTLR_RWP == 0) && its
 }
 
 fn wait_while_set(register: usize, bits: u32) {

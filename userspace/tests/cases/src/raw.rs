@@ -124,6 +124,7 @@ numbers! {
     ioprio_get 252 31
     ioprio_set 251 30
     kcmp 312 272
+    kexec_file_load 320 294
     keyctl 250 219
     kill 62 129
     landlock_add_rule 445 445

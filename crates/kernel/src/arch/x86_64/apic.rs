@@ -198,6 +198,29 @@ fn end_served() {
     }
 }
 
+/// Masks every line, and with them the interrupts that old devices send.
+pub(super) fn mask_lines() {
+    for io_apic in LINES.get().iter().flat_map(|lines| &lines.io_apics) {
+        for input in 0..io_apic.inputs {
+            io_apic_write(io_apic.mmio, IOREDTBL + 2 * input, REDIRECT_MASKED);
+        }
+    }
+}
+
+/// Has this CPU take no more interrupts but for the ones that start it. Its
+/// local APIC stays on for those.
+pub(super) fn stop_cpu() {
+    if timer_takes_deadlines() {
+        start_timer_until(0);
+    }
+    stop_timer();
+    for entry in [LVT_TIMER, LVT_LINT0, LVT_ERROR] {
+        write(entry, LVT_MASKED);
+    }
+    end_served();
+    write(SPURIOUS, u32::from(SPURIOUS_VECTOR));
+}
+
 /// Has `handler` run on this CPU for each interrupt of `device`, whose line is
 /// `isa_irq` on a PC. The handler quiets the device, if the line says so by
 /// its level.

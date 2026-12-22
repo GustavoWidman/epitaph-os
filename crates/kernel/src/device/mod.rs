@@ -22,7 +22,7 @@ use crate::{
 
 #[cfg(feature = "ktest")]
 pub use probe::unstopped;
-pub use probe::{probe, shut_down};
+pub use probe::{found, probe, shut_down};
 
 /// Every device, each after the one it is on. Who reads them keeps them as
 /// they were, and a change makes others.

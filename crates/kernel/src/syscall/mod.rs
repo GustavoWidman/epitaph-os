@@ -322,6 +322,7 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::setitimer => process::setitimer(a0 as i32, a1, a2),
         Sysno::alarm => process::alarm(a0 as u32),
         Sysno::reboot => process::reboot(a0 as u32, a1 as u32, a2 as u32),
+        Sysno::kexec_file_load => crate::kexec::file_load(fd(a0), fd(a1), a2, a3, a4),
         Sysno::sync => process::sync(),
         Sysno::setpgid => process::setpgid(a0 as i32, a1 as i32),
         Sysno::getpgid => process::getpgid(a0 as i32),

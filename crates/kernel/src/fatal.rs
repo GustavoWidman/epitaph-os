@@ -6,12 +6,12 @@
 
 use core::{
     hint::spin_loop,
-    sync::atomic::{AtomicI32, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
 
 use crate::{
-    arch::{Arch, Cpu, CurrentArch},
+    arch::{kexec, Arch, Cpu, CurrentArch},
     cmdline, console, display, log, percpu, power, smp, time, trial,
 };
 
@@ -20,12 +20,21 @@ pub static RESET_AFTER: AtomicI32 = AtomicI32::new(0);
 
 /// The CPU that failed first, plus one.
 static FAILED: AtomicUsize = AtomicUsize::new(0);
-/// How many CPUs stopped for it.
-static STOPPED: AtomicUsize = AtomicUsize::new(0);
+/// The CPUs that stopped for it, a bit each.
+static STOPPED: AtomicU64 = AtomicU64::new(0);
+/// Whether nothing failed and the CPUs stop for the next kernel, which wants
+/// to start them.
+static PARKS: AtomicBool = AtomicBool::new(false);
+
+/// Whether something else is where the notes on frames were.
+static NOTES_ARE_GONE: AtomicBool = AtomicBool::new(false);
 
 /// How long the others have to stop. One that runs with interrupts masked
 /// sees the request when it is done, or spins for a lock.
 const PATIENCE: Duration = Duration::from_millis(100);
+/// The same before the next kernel starts. A machine whose host is busy gets
+/// the time it needs, as the alternative is to go through the firmware.
+const PARK_PATIENCE: Duration = Duration::from_secs(5);
 
 /// How often [`wait`] spins for a second without a clock. How long that takes
 /// differs a lot between CPUs.
@@ -45,28 +54,66 @@ pub(crate) fn init() {
 /// Stops every other CPU where it is. Does not return on a CPU that fails
 /// after another one did.
 pub(crate) fn stop_others() {
+    stop_within(PATIENCE);
+}
+
+/// Stops every other CPU in the state that the next kernel starts it from.
+/// Fails with one that does not stop.
+pub(crate) fn park_others() -> Result<(), usize> {
+    PARKS.store(true, Ordering::Release);
+    let others = stop_within(PARK_PATIENCE);
+    let missing = others.0 & !STOPPED.load(Ordering::Acquire);
+    if missing != 0 {
+        return Err(missing.trailing_zeros() as usize);
+    }
+    let deadline = time::now() + PARK_PATIENCE;
+    for cpu in others.iter().filter_map(percpu::get) {
+        while !kexec::is_parked(cpu.hardware_id) {
+            if time::now() >= deadline {
+                return Err(cpu.id);
+            }
+            spin_loop();
+        }
+    }
+    Ok(())
+}
+
+/// Has a failure from here on do no more than say what it is and reset the
+/// machine: the notes on frames are about to go.
+pub(crate) fn give_up_notes() {
+    NOTES_ARE_GONE.store(true, Ordering::Release);
+}
+
+pub(crate) fn has_notes() -> bool {
+    !NOTES_ARE_GONE.load(Ordering::Acquire)
+}
+
+/// Asks every other CPU to stop, waits up to `patience` until they have, and
+/// says which ones it asked.
+fn stop_within(patience: Duration) -> percpu::CpuSet {
     CurrentArch::cpu().disable_interrupts();
     if !percpu::ready() {
-        return;
+        return percpu::CpuSet(0);
     }
     let me = percpu::this().id;
     match FAILED.compare_exchange(0, me + 1, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) if PARKS.load(Ordering::Acquire) => {}
         Ok(_) => log::show_all(),
         // A failure in the report of another.
-        Err(failed) if failed == me + 1 => return,
+        Err(failed) if failed == me + 1 => return percpu::CpuSet(0),
         Err(_) => stop(),
     }
     let others = percpu::CpuSet(percpu::online().0 & !(1 << me));
-    let count = others.0.count_ones() as usize;
     for cpu in others.iter().filter_map(percpu::get) {
         smp::kick_now(cpu);
     }
-    let deadline = time::runs().then(|| time::now() + PATIENCE);
-    while STOPPED.load(Ordering::Acquire) < count
+    let deadline = time::runs().then(|| time::now() + patience);
+    while STOPPED.load(Ordering::Acquire) & others.0 != others.0
         && deadline.is_some_and(|deadline| time::now() < deadline)
     {
         spin_loop();
     }
+    others
 }
 
 /// Stops the calling CPU for good if another one failed. The handler of the
@@ -83,13 +130,23 @@ pub(crate) fn stop_if_asked() {
 #[cold]
 fn stop() -> ! {
     CurrentArch::cpu().disable_interrupts();
-    STOPPED.fetch_add(1, Ordering::Release);
-    CurrentArch::cpu().halt()
+    let parks = PARKS.load(Ordering::Acquire);
+    if parks {
+        kexec::quiet_cpu();
+    }
+    STOPPED.fetch_or(1 << percpu::this().id, Ordering::Release);
+    match parks {
+        true => kexec::park(),
+        false => CurrentArch::cpu().halt(),
+    }
 }
 
 /// What comes after the report of a failure: the machine stands still or
-/// resets.
+/// resets. With its devices stopped for the next kernel it resets at once.
 pub(crate) fn end() -> ! {
+    if !has_notes() {
+        power::reset()
+    }
     console::finish_report();
     display::show_log();
     let seconds = RESET_AFTER.load(Ordering::Relaxed);

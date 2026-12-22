@@ -124,6 +124,9 @@ pub struct Function {
     /// The function that bridges to its bus, unless that is a root's.
     pub bridge: Option<Address>,
     pub regions: [Region; BARS],
+    /// Whether it might reach memory when it was found, before anything here
+    /// changed that.
+    pub was_bus_master: bool,
     config: usize,
 }
 
@@ -152,6 +155,7 @@ impl Function {
             config_len: CONFIG_SMALL,
             bridge: None,
             regions: [Region::default(); BARS],
+            was_bus_master: true,
             config: PhysAddr::new(config.address(0)).to_virt().as_u64() as usize,
         }
     }
@@ -250,7 +254,8 @@ impl Function {
         }
     }
 
-    fn is_bridge(&self) -> bool {
+    /// Whether it leads to another PCI bus.
+    pub fn is_bridge(&self) -> bool {
         self.read8(HEADER_TYPE) & !HEADER_MULTIFUNCTION == HEADER_BRIDGE
     }
 
@@ -482,8 +487,9 @@ pub fn functions() -> Vec<Function> {
                         if (window.first_bus..=window.last_bus).contains(&secondary)
                             && secondary > bus
                         {
-                            // Firmware may leave out the bus mastering, without
-                            // which nothing behind the bridge reaches memory.
+                            // Firmware may leave out the bus mastering, and a
+                            // kernel before this one took it away. Without it
+                            // nothing behind the bridge reaches memory.
                             found_function.enable();
                             buses.push((secondary, Some(address)));
                         }
@@ -531,12 +537,14 @@ fn probe(window: &EcamWindow, address: Address) -> Option<Function> {
         config_len: CONFIG_SMALL,
         bridge: None,
         regions: Default::default(),
+        was_bus_master: false,
         config,
     };
     if function.read16(0) == VENDOR_NONE {
         return None;
     }
     function.identify();
+    function.was_bus_master = function.is_bus_master();
     Some(function)
 }
 

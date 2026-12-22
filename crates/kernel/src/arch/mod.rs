@@ -24,6 +24,11 @@ pub use contract::{
 };
 
 #[cfg(target_arch = "aarch64")]
+pub use aarch64::kexec;
+#[cfg(target_arch = "x86_64")]
+pub use x86_64::kexec;
+
+#[cfg(target_arch = "aarch64")]
 pub type CurrentArch = aarch64::Aarch64;
 #[cfg(target_arch = "x86_64")]
 pub type CurrentArch = x86_64::X86_64;

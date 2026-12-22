@@ -34,15 +34,15 @@ const CACHE_LINE: usize = 64;
 
 /// What the start code loads, in its order.
 #[repr(C)]
-struct Params {
-    mair: u64,
-    tcr: u64,
-    ttbr0: u64,
-    ttbr1: u64,
-    sctlr: u64,
-    stack: u64,
-    arg: u64,
-    entry: u64,
+pub(super) struct Params {
+    pub mair: u64,
+    pub tcr: u64,
+    pub ttbr0: u64,
+    pub ttbr1: u64,
+    pub sctlr: u64,
+    pub stack: u64,
+    pub arg: u64,
+    pub entry: u64,
 }
 
 /// The boot pages of the last start: the parameters, the one-to-one table,
@@ -97,8 +97,7 @@ pub(super) unsafe fn prepare_cpu(
     // The CPU reads the parameters and runs the start code with its caches
     // off, so both must reach memory.
     clean(params.to_virt().as_u64() as usize, size_of::<Params>());
-    let end = aarch64_secondary_end as *const () as usize;
-    clean(start as usize, end - start as usize);
+    clean_start_code();
     clean(identity.to_virt().as_u64() as usize, PAGE_SIZE);
 
     Ok(CpuStart {
@@ -138,8 +137,20 @@ extern "C" fn aarch64_secondary_entry(arg: usize) -> ! {
     crate::smp::secondary_main(arg)
 }
 
+/// Cleans the page of code that runs with the MMU off to memory.
+pub(super) fn clean_start_code() {
+    let start = aarch64_secondary_start as *const () as usize;
+    let end = aarch64_secondary_end as *const () as usize;
+    clean(start, end - start);
+}
+
+/// `SCTLR_EL1` as the kernel runs with it.
+pub(super) fn sctlr() -> u64 {
+    read(Register::Sctlr)
+}
+
 /// Cleans `len` bytes at `start` from the data caches to memory.
-fn clean(start: usize, len: usize) {
+pub(super) fn clean(start: usize, len: usize) {
     let mut line = start & !(CACHE_LINE - 1);
     while line < start + len {
         unsafe { asm!("dc cvac, {}", in(reg) line, options(nostack, preserves_flags)) };

@@ -154,6 +154,7 @@ pub fn probe(device: &Arc<Device>, function: Function) -> Result<(), &'static st
     if !capabilities.usable() {
         return Err("no NVM command set with 4 KiB pages");
     }
+    device::found(&function, registers.read::<u32>(CC) & CC_ENABLE != 0);
     let cpus: Vec<usize> = percpu::online().iter().collect();
     let wanted = cpus.len().min(function.vectors());
     if wanted == 0 {

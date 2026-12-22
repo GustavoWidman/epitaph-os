@@ -158,6 +158,7 @@ impl Controller {
         }
         let regs = function.registers(ABAR, 0, length)?;
         claim_firmware(&regs)?;
+        device::found(&function, regs.read::<u32>(GHC) & INTERRUPT_ENABLE != 0);
         regs.write(GHC, AE);
         let cap = regs.read::<u32>(CAP);
         if cap & capability::S64A == 0 {

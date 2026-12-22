@@ -106,6 +106,8 @@ const DEVICE_IDS: u64 = 1 << 13;
 static PROPERTIES: AtomicU64 = AtomicU64::new(0);
 /// How many bits the interrupt IDs in the tables have.
 static ID_BITS: AtomicU32 = AtomicU32::new(LPI_ID_BITS);
+/// The physical address of each CPU's pending table.
+static PENDING: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 /// Each CPU's redistributor as an ITS command may name it: its physical
 /// address and its processor number. `GITS_TYPER.PTA` says which.
 static REDISTRIBUTORS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(u64::MAX) }; MAX_CPUS];
@@ -236,6 +238,7 @@ pub(super) fn init_cpu(gicr: usize, phys: u64, typer: u64) {
         read32(gicr + GICR_CTLR) | GICR_CTLR_ENABLE_LPIS,
     );
     let cpu = crate::percpu::this().id;
+    PENDING[cpu].store(pending.as_u64(), Ordering::Relaxed);
     PROCESSORS[cpu].store((typer >> 8) & 0xffff, Ordering::Release);
     REDISTRIBUTORS[cpu].store(phys, Ordering::Release);
 }
@@ -252,6 +255,39 @@ fn disable_lpis(gicr: usize) -> bool {
         && read32(gicr + GICR_CTLR) & GICR_CTLR_ENABLE_LPIS == 0
 }
 
+/// Has the redistributor at `gicr`, this CPU's, raise no more LPIs. The next
+/// kernel leaves it its tables if it does not let go of them.
+pub(super) fn stop_lpis(gicr: usize) {
+    if PROPERTIES.load(Ordering::Relaxed) != 0 {
+        disable_lpis(gicr);
+    }
+}
+
+/// The memory that the redistributors may go on using, as addresses and
+/// lengths. What the kernel before this one left is among it, even if no
+/// CPU of this one uses it: a redistributor may have it all the same.
+pub(super) fn tables() -> impl Iterator<Item = (PhysAddr, u64)> {
+    let id_bits = ID_BITS.load(Ordering::Relaxed);
+    let new = |address: &AtomicU64, len: u64| {
+        let address = address.load(Ordering::Relaxed);
+        let is_new = address != 0 && kept_table(address, len).is_none();
+        is_new.then(|| (PhysAddr::new(address), len.next_multiple_of(PAGE as u64)))
+    };
+    let pending = PENDING
+        .iter()
+        .filter_map(move |address| new(address, pending_len(id_bits)));
+    let kept = mm::memory_map(mm::boot_info())
+        .filter(|range| range.memory_type == MEMORY_TYPE_INTERRUPT_TABLES)
+        .map(|range| {
+            let start = PhysAddr::new(range.physical_start);
+            (start, range.end() - range.physical_start)
+        });
+    new(&PROPERTIES, properties_len(id_bits))
+        .into_iter()
+        .chain(pending)
+        .chain(kept)
+}
+
 /// Has the ITS translate nothing more, and waits until it is done with its
 /// tables and its queue.
 fn disable_its(mmio: usize) -> bool {
@@ -262,8 +298,13 @@ fn disable_its(mmio: usize) -> bool {
     wait_until(|| read32(mmio + GITS_CTLR) & GITS_CTLR_QUIESCENT != 0)
 }
 
+/// Stops the ITS, and reports whether it did.
+pub(super) fn stop() -> bool {
+    ITS.get().is_none_or(|its| disable_its(its.mmio))
+}
+
 /// Waits up to a second, as Linux does.
-fn wait_until(done: impl Fn() -> bool) -> bool {
+pub(super) fn wait_until(done: impl Fn() -> bool) -> bool {
     let start = timer::ticks();
     while !done() {
         if timer::ticks() - start > timer::hz() {

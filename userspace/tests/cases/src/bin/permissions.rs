@@ -275,6 +275,10 @@ fn system() {
         ("reboot", &[CAP_SYS_BOOT], EPERM, &|| {
             call(Sys::reboot, [0xfee1_dead, 672_274_793, 0, 0])
         }),
+        // Unloads the next kernel, of which there is none.
+        ("kexec_file_load", &[CAP_SYS_BOOT], EPERM, &|| {
+            call(Sys::kexec_file_load, [u64::MAX, u64::MAX, 0, 0, 1])
+        }),
         ("a raw socket", &[CAP_NET_RAW], EPERM, &|| {
             call(Sys::socket, [2, 3, 1])
         }),

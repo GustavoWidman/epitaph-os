@@ -1,0 +1,250 @@
+//! Memory for the parts of the next kernel. They are in one piece only as the
+//! next kernel sees them.
+
+use alloc::vec::Vec;
+use core::{ops::Range, slice};
+
+use abi::Errno;
+use epitaph_boot::{tables, BootRange};
+use kexec::Taken;
+
+use crate::{
+    mm::{
+        frame::{self, Purpose, MAX_ORDER},
+        PhysAddr, PAGE_SIZE,
+    },
+    sched::reschedule_if_needed,
+};
+
+const PAGE: u64 = PAGE_SIZE as u64;
+/// The entries of a page table.
+const ENTRIES: usize = PAGE_SIZE / size_of::<u64>();
+/// How many bytes are worked on before another task may have the CPU.
+pub const STEP: u64 = 1 << 20;
+
+/// Where the pages of the next kernel come from: anywhere but where it wants
+/// to put its notes on frames.
+pub struct Supply {
+    room: Range<u64>,
+    /// Pages from there. They go back at the end, as the allocator would only
+    /// hand them out again before that.
+    set_aside: Vec<(PhysAddr, u64)>,
+}
+
+impl Supply {
+    /// Keeps out of the addresses in `room`.
+    pub fn new(room: Range<u64>) -> Self {
+        Self {
+            room,
+            set_aside: Vec::new(),
+        }
+    }
+
+    /// `2^order` pages in one piece.
+    fn row(&mut self, order: usize) -> Option<PhysAddr> {
+        loop {
+            let frames = match order {
+                0 => frame::alloc_frame(Purpose::Program)?,
+                _ => frame::alloc_row(order, Purpose::Program)?,
+            };
+            let start = frames.as_u64();
+            if start + (PAGE << order) <= self.room.start || start >= self.room.end {
+                return Some(frames);
+            }
+            self.set_aside.push((frames, 1 << order));
+            reschedule_if_needed();
+        }
+    }
+}
+
+impl Drop for Supply {
+    fn drop(&mut self) {
+        for &(frames, pages) in &self.set_aside {
+            put(frames.as_u64(), pages * PAGE);
+        }
+    }
+}
+
+fn put(start: u64, len: u64) {
+    for page in (start..start + len).step_by(PAGE_SIZE) {
+        frame::put_frames(PhysAddr::new(page));
+        reschedule_if_needed();
+    }
+}
+
+/// Pages that go back when it is dropped.
+pub struct Memory {
+    /// What they are to the next kernel, by the types of the memory map.
+    kind: u32,
+    /// Whole pages each.
+    pieces: Vec<BootRange>,
+}
+
+impl Memory {
+    /// At least `len` bytes, in as few pieces as there are.
+    pub fn new(kind: u32, len: u64, supply: &mut Supply) -> Option<Self> {
+        let mut memory = Memory {
+            kind,
+            pieces: Vec::new(),
+        };
+        let mut left = len.div_ceil(PAGE);
+        let mut order = MAX_ORDER;
+        while left != 0 {
+            order = order.min(left.ilog2() as usize);
+            let Some(frames) = supply.row(order) else {
+                order = order.checked_sub(1)?;
+                continue;
+            };
+            memory.add(frames, 1 << order);
+            left -= 1 << order;
+            reschedule_if_needed();
+        }
+        Some(memory)
+    }
+
+    fn add(&mut self, frames: PhysAddr, pages: u64) {
+        let (phys, len) = (frames.as_u64(), pages * PAGE);
+        match self.pieces.last_mut() {
+            Some(last) if last.phys + last.len == phys => last.len += len,
+            _ => self.pieces.push(BootRange { phys, len }),
+        }
+    }
+
+    pub fn len(&self) -> u64 {
+        self.pieces.iter().map(|piece| piece.len).sum()
+    }
+
+    pub fn pieces(&self) -> &[BootRange] {
+        &self.pieces
+    }
+
+    /// Where the bytes in `range` are.
+    pub fn runs(&self, range: Range<u64>) -> impl Iterator<Item = BootRange> + '_ {
+        let mut start = 0;
+        self.pieces.iter().filter_map(move |piece| {
+            let first = range.start.max(start);
+            let end = range.end.min(start + piece.len);
+            let run = (first < end).then(|| BootRange {
+                phys: piece.phys + (first - start),
+                len: end - first,
+            });
+            start += piece.len;
+            run
+        })
+    }
+
+    /// Has `write` fill the bytes in `range` one part after the other, each of
+    /// no more than [`STEP`].
+    pub fn fill(
+        &mut self,
+        range: Range<u64>,
+        mut write: impl FnMut(&mut [u8]) -> Result<(), Errno>,
+    ) -> Result<(), Errno> {
+        for run in self.runs(range) {
+            let end = run.phys + run.len;
+            for phys in (run.phys..end).step_by(STEP as usize) {
+                let start = PhysAddr::new(phys).to_virt().as_ptr();
+                let len = STEP.min(end - phys) as usize;
+                // SAFETY: the bytes are in this memory's own frames.
+                write(unsafe { slice::from_raw_parts_mut(start, len) })?;
+                reschedule_if_needed();
+            }
+        }
+        Ok(())
+    }
+
+    /// Panics if the bytes go past the end: a kernel must not start with a
+    /// part of them.
+    pub fn write(&mut self, at: u64, mut bytes: &[u8]) {
+        let end = at + bytes.len() as u64;
+        let copy = |to: &mut [u8]| {
+            let (now, later) = bytes.split_at(to.len());
+            to.copy_from_slice(now);
+            bytes = later;
+            Ok(())
+        };
+        let _ = self.fill(at..end, copy);
+        assert!(bytes.is_empty(), "a part of the next kernel is cut off");
+    }
+
+    pub fn taken(&self) -> impl Iterator<Item = Taken> + '_ {
+        self.pieces.iter().map(|piece| Taken {
+            memory_type: self.kind,
+            start: piece.phys,
+            pages: piece.len / PAGE,
+        })
+    }
+}
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        for piece in &self.pieces {
+            put(piece.phys, piece.len);
+        }
+    }
+}
+
+/// The next kernel's page tables.
+pub struct TableFrames(Vec<PhysAddr>);
+
+impl TableFrames {
+    pub const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    pub fn taken(&self, memory_type: u32) -> impl Iterator<Item = Taken> + '_ {
+        self.0.iter().map(move |table| Taken {
+            memory_type,
+            start: table.as_u64(),
+            pages: 1,
+        })
+    }
+}
+
+/// Adds tables to `tables` with frames from `supply`.
+pub struct TableBuilder<'a> {
+    pub tables: &'a mut TableFrames,
+    pub supply: &'a mut Supply,
+}
+
+impl tables::Frames for TableBuilder<'_> {
+    fn allocate(&mut self) -> Option<u64> {
+        let table = self.supply.row(0)?;
+        self.tables.0.push(table);
+        let table = table.as_u64();
+        for index in 0..ENTRIES {
+            self.write(table, index, 0);
+        }
+        Some(table)
+    }
+
+    fn read(&self, table: u64, index: usize) -> u64 {
+        // SAFETY: `allocate` returned the table, and `index` is below 512.
+        unsafe {
+            PhysAddr::new(table)
+                .to_virt()
+                .as_ptr::<u64>()
+                .add(index)
+                .read()
+        }
+    }
+
+    fn write(&mut self, table: u64, index: usize, entry: u64) {
+        // SAFETY: as above, and no CPU translates through the table yet.
+        unsafe {
+            PhysAddr::new(table)
+                .to_virt()
+                .as_ptr::<u64>()
+                .add(index)
+                .write(entry)
+        }
+    }
+}
+
+impl Drop for TableFrames {
+    fn drop(&mut self) {
+        for &table in &self.0 {
+            frame::put_frames(table);
+        }
+    }
+}
