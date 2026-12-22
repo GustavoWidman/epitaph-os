@@ -4,7 +4,10 @@
 //! a virtio entropy device.
 
 use alloc::{sync::Arc, vec::Vec};
-use core::time::Duration;
+use core::{
+    sync::atomic::{compiler_fence, Ordering},
+    time::Duration,
+};
 
 use abi::{Errno, OpenFlags};
 use random::{chacha, Blake2s};
@@ -12,6 +15,7 @@ use vfs::{OpenFile, PollEvents};
 
 use super::{check, sched::Join, Test, TestResult};
 use crate::{
+    arch::{CurrentArch, Platform},
     dev::random::Random,
     percpu::{self, CpuSet},
     random::{self as kernel, virtio_rng, NEEDED},
@@ -97,13 +101,19 @@ fn device_answers() -> TestResult {
     Ok(())
 }
 
+/// The interrupt is one that the CPU sends itself. One that ends a sleep may
+/// never come: a CPU that is late finds the time over before it waits.
 fn interrupts_count() -> TestResult {
-    let before = percpu::this().timing.state();
-    sched::sleep(Duration::from_millis(2));
-    check(
-        percpu::this().timing.state() != before,
-        "an interrupt left no trace",
-    )
+    let cpu = percpu::this();
+    let before = cpu.timing.state();
+    CurrentArch::send_kick(cpu.hardware_id);
+    let deadline = time::now() + PATIENCE;
+    while cpu.timing.state() == before {
+        check(time::now() < deadline, "an interrupt left no trace")?;
+        // The interrupt writes to what the loop reads.
+        compiler_fence(Ordering::SeqCst);
+    }
+    Ok(())
 }
 
 /// Without a seed there are still bytes that differ, but no one who wants
