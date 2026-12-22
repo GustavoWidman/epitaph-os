@@ -54,7 +54,11 @@ fn main() {
     legacy(0x17);
 
     // A zero response code identifies an IGMPv1 querier. Join after
-    // hearing it so the unsolicited report uses the old format.
+    // hearing it so the unsolicited report uses the old format. It is a
+    // switch that has no address.
+    query[10..16].fill(0);
+    let sum = checksum(&query[..24]);
+    query[10..12].copy_from_slice(&sum.to_be_bytes());
     query[25..28].fill(0);
     let sum = checksum(&query[24..]);
     query[26..28].copy_from_slice(&sum.to_be_bytes());

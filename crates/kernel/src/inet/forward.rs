@@ -44,10 +44,16 @@ use crate::{
 /// address.
 #[inline]
 pub fn is_martian(config: &Config, link: &Link, datagram: &Datagram) -> bool {
+    const IGMP: u8 = 2;
     let odd = match (datagram.src, datagram.dst) {
         (IpAddr::V4(src), IpAddr::V4(dst)) => {
-            // A host without an address yet asks everybody for one.
-            src.is_broadcast() || src.is_multicast() || src.octets()[0] == 0 && !dst.is_broadcast()
+            // A host without an address yet asks everybody for one, and a
+            // switch without one asks who is in which group.
+            let to_all = match dst.octets() {
+                [224, 0, 0, _] => true,
+                _ => dst.is_broadcast() || dst.is_multicast() && datagram.protocol == IGMP,
+            };
+            src.is_broadcast() || src.is_multicast() || src.octets()[0] == 0 && !to_all
         }
         (IpAddr::V6(src), _) => {
             src.is_multicast() || src.is_unspecified() && datagram.protocol != ip::ICMPV6
