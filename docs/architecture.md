@@ -1055,7 +1055,7 @@ The manager makes, moves and removes these directories as root, and they may be 
 
 `QueueSignalUnit`, which `systemctl kill --kill-value` calls, queues a realtime signal with a value for the main and the control process of a unit. The other processes of its group get none, as the kernel has only so much room for queued signals.
 
-`systemctl log-level` reads and sets `LogLevel` at `/org/freedesktop/LogControl1`. Messages of the manager's own below that priority are not written to the journal. The manager has none below `info`, so `debug` adds nothing.
+`systemctl log-level` reads and sets `LogLevel` at `/org/freedesktop/LogControl1`. Messages of the manager's own below that priority are not written to the journal. The manager has none below `info`, so `debug` adds nothing. The level starts as `LogLevel=` of `system.conf` has it, and `systemd.log_level=` on the command line of the kernel overrides that.
 
 For a mount or a swap area, a child makes the system call so that PID 1 can go on starting other units. PID 1 reads `/proc/self/mountinfo` and `/proc/swaps` at boot and watches both for changes with `epoll`. It keeps the text of the first and takes over only the lines that came or went, so a container that starts beside thousands of mounts costs it no look at their units. An area that another program turns on gets a unit too. When `umount.target` starts, a swap file is released before its filesystem is unmounted.
 

@@ -270,6 +270,11 @@ fn memory() -> u64 {
     kilobytes.unwrap_or(0) * 1024
 }
 
+/// The text of `system.conf`.
+pub fn system_conf() -> String {
+    fs::read_to_string("/etc/systemd/system.conf").unwrap_or_default()
+}
+
 /// The environments of `system.conf`: the manager's own, and what every
 /// service starts from.
 pub struct Environments {
@@ -278,7 +283,7 @@ pub struct Environments {
 }
 
 pub fn environments() -> Environments {
-    let text = fs::read_to_string("/etc/systemd/system.conf").unwrap_or_default();
+    let text = system_conf();
     let (assignments, _) = file::parse(&text);
     let read = |key: &str| -> Environment {
         assignments
