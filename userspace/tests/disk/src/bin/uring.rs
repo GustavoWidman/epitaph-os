@@ -280,6 +280,27 @@ fn synced() {
     }
 }
 
+/// The call that submits a write which syncs does not wait for the disk: it is
+/// back before the write has ended, at least once.
+fn unwaited_syncs() {
+    const WRITES: usize = 200;
+    let ring = Ring::new(1);
+    let mut options = OpenOptions::new();
+    let options = options.write(true).create(true).custom_flags(O_DSYNC);
+    let file = must(options.open(WRITTEN), "open");
+    let data = [3u8; BLOCK];
+    let mut early = 0;
+    for _ in 0..WRITES {
+        ring.push(Sqe::new(Op::WRITE, 1).on(&file).from(&data));
+        expect(ring.submit(), Ok(1), "io_uring_enter");
+        early += usize::from(ring.ready() == 0);
+        expect(ring.wait().res, BLOCK as i32, "a synced write");
+    }
+    println!("{early} of {WRITES} writes that sync ended after the call");
+    expect(early > 0, true, "a call that does not wait for the disk");
+    must(fs::remove_file(WRITTEN), "remove");
+}
+
 /// Starts a queue of reads that nobody waits for.
 fn leave_reads(ring: &Ring, file: &File, vectors: &[Vector]) {
     let reads: Vec<Sqe> = (0..)
@@ -368,6 +389,7 @@ fn main() {
     }
     hasty_writes();
     synced();
+    unwaited_syncs();
     ends();
     ends_unasked();
 }
