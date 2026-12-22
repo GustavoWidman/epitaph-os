@@ -23,7 +23,7 @@ use crate::manager::scope::ScopeState;
 use crate::manager::service::ServiceState;
 use crate::manager::socket::SocketState;
 use crate::manager::trigger::TimerState;
-use crate::manager::{Active, Clock, JobId, JobState, Manager, State, UnitId};
+use crate::manager::{Active, Boot, Clock, JobId, JobState, Manager, State, UnitId};
 use crate::name::Kind;
 use crate::systemctl::Usage;
 use crate::value::{Exit, INFINITY};
@@ -232,6 +232,8 @@ impl<F: Files> Manager<F> {
                 known(&[MANAGER])?;
                 reader.read(Self::SUMMARY, self, &());
                 reader.read(Self::MANAGER, self, &());
+                reader.read(BOOT, &self.boot, &());
+                reader.read(REBOOTS, &(), &());
                 if let Some(environment) = inputs.environment {
                     reader.read(Self::ENVIRONMENT, self, environment);
                 }
@@ -395,10 +397,6 @@ impl<F: Files> Manager<F> {
         // The manager reports its cgroup prefix without the trailing slash.
         row("ControlGroup", "s", |_, _| string("")),
         row("DefaultStandardOutput", "s", |_, _| string("journal")),
-        row("UserspaceTimestamp", "t", |m, _| U64(m.startup.realtime)),
-        row("UserspaceTimestampMonotonic", "t", |m, _| {
-            U64(m.startup.monotonic)
-        }),
     ];
 
     const ENVIRONMENT: Table<Self, Environment> = &[row("Environment", "as", |m, given| {
@@ -612,6 +610,70 @@ fn ending(exit: Option<Exit>) -> (i32, i32) {
         Some(Exit::Signal { signal, core }) => (if core { 3 } else { 2 }, signal),
     }
 }
+
+/// The rows of moments, each in the time since the epoch and since the kernel
+/// started, as systemd has them.
+macro_rules! moments {
+    ($of:ty: $($name:literal => $read:expr,)*) => {
+        &[$(
+            row($name, "t", |it, _| {
+                let read: fn(&$of) -> Clock = $read;
+                U64(read(it).realtime)
+            }),
+            row(concat!($name, "Monotonic"), "t", |it, _| {
+                let read: fn(&$of) -> Clock = $read;
+                U64(read(it).monotonic)
+            }),
+        )*]
+    };
+}
+
+const UNKNOWN: Clock = Clock {
+    monotonic: 0,
+    realtime: 0,
+};
+
+/// What `systemd-analyze` works with. Moments that nobody took are zero, which
+/// it leaves out.
+const BOOT: Table<Boot> = moments! { Boot:
+    // The boot loader's own times are not read.
+    "FirmwareTimestamp" => |_| UNKNOWN,
+    "LoaderTimestamp" => |_| UNKNOWN,
+    "KernelTimestamp" => |boot| Clock {
+        monotonic: 0,
+        realtime: boot.userspace.realtime.saturating_sub(boot.userspace.monotonic),
+    },
+    "InitRDTimestamp" => |boot| boot.initrd,
+    "UserspaceTimestamp" => |boot| boot.userspace,
+    "FinishTimestamp" => |boot| boot.finish,
+    // There is no security policy to load, so that is over at once. Without
+    // the time `systemd-analyze` takes the machine for a container.
+    "SecurityStartTimestamp" => |boot| boot.userspace,
+    "SecurityFinishTimestamp" => |boot| boot.userspace,
+    "GeneratorsStartTimestamp" => |boot| boot.generators[0],
+    "GeneratorsFinishTimestamp" => |boot| boot.generators[1],
+    // Units are loaded when something first needs them, not in one step.
+    "UnitsLoadStartTimestamp" => |_| UNKNOWN,
+    "UnitsLoadFinishTimestamp" => |_| UNKNOWN,
+    "UnitsLoadTimestamp" => |_| UNKNOWN,
+    // The initramfs has no service manager.
+    "InitRDSecurityStartTimestamp" => |_| UNKNOWN,
+    "InitRDSecurityFinishTimestamp" => |_| UNKNOWN,
+    "InitRDGeneratorsStartTimestamp" => |_| UNKNOWN,
+    "InitRDGeneratorsFinishTimestamp" => |_| UNKNOWN,
+    "InitRDUnitsLoadStartTimestamp" => |_| UNKNOWN,
+    "InitRDUnitsLoadFinishTimestamp" => |_| UNKNOWN,
+    // A shutdown is not timed, and leaves nothing to the next boot.
+    "ShutdownStartTimestamp" => |_| UNKNOWN,
+    "ShutdownFinishTimestamp" => |_| UNKNOWN,
+    "PreviousShutdownStartTimestamp" => |_| UNKNOWN,
+    "PreviousShutdownFinishTimestamp" => |_| UNKNOWN,
+    "PreviousShutdownLateStartTimestamp" => |_| UNKNOWN,
+    "PreviousShutdownLateFinishTimestamp" => |_| UNKNOWN,
+};
+
+/// Userspace cannot start again without the kernel.
+const REBOOTS: Table<()> = &[row("SoftRebootsCount", "u", |_, _| U32(0))];
 
 const LOADED: Table<usize> = &[row("NNames", "u", |count, _| U32(*count as u32))];
 

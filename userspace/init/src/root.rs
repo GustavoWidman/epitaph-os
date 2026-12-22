@@ -23,6 +23,10 @@ use crate::sys;
 /// The name it is started by.
 pub const NAME: &str = "epitaph-root";
 
+/// Tells the service manager when this program began, in microseconds since
+/// boot and since the epoch.
+pub const BEGAN: &str = "EPITAPH_INITRD_BEGAN";
+
 const CHECKER: &str = "/e2fsck";
 /// Where the archive has a directory for the root filesystem.
 const PLACE: &str = "/newroot";
@@ -55,6 +59,7 @@ fn say(level: u8, text: &str) {
 }
 
 fn start() -> Result<std::convert::Infallible, String> {
+    let began = sys::clock();
     let begin = Instant::now();
     mount("devtmpfs", "/dev", "devtmpfs", libc::MS_NOSUID, "mode=755")?;
     mount("proc", "/proc", "proc", 0, "")?;
@@ -88,6 +93,7 @@ fn start() -> Result<std::convert::Infallible, String> {
     let error = Command::new(format!("/{PROGRAMS}/init"))
         .arg("--epitaph-activation")
         .arg(format!("{}/epitaph-activation", root.system))
+        .env(BEGAN, format!("{} {}", began.monotonic, began.realtime))
         .exec();
     Err(format!("cannot run the service manager: {error}"))
 }
