@@ -434,11 +434,6 @@ struct Shared {
     /// The device name `mount` was given, for `/proc/mounts`.
     source: String,
     read_only: AtomicBool,
-    /// Held to read by a change whose data must reach the disk before any
-    /// commit that holds its metadata starts, such as inline data moving
-    /// to a block; a commit holds it to write while it takes the running
-    /// transaction out.
-    changes: RwLock<()>,
     /// One commit, checkpoint or step of a trim on its way to the disk at a
     /// time.
     committing: Mutex<()>,
@@ -609,10 +604,7 @@ impl Shared {
     /// [`Shared::commit_through`].
     fn commit_running(&self) -> Result<bool, Errno> {
         self.checkpoint_if_needed()?;
-        let commit = {
-            let _changes = self.changes.write();
-            self.fs.write().prepare_commit().map_err(report)?
-        };
+        let commit = self.fs.write().prepare_commit().map_err(report)?;
         let Some(commit) = commit else {
             return Ok(false);
         };
@@ -1403,7 +1395,6 @@ fn start(
         clock: Clock::new(),
         source,
         read_only: AtomicBool::new(read_only),
-        changes: RwLock::new(()),
         committing: Mutex::new(()),
         freezing: freeze::Freezing::new(),
         commits_waiting: AtomicUsize::new(0),
@@ -3011,11 +3002,9 @@ impl Node {
     }
 
     /// Moves inline data out of the inode into a block of its own, so the
-    /// file can grow past what the inode holds. Page 0 takes the data
-    /// before the inode lets go of it, so no reader looks at the block
-    /// early, and it goes to the block on the disk before any commit can
-    /// take the transaction that names the block: inline data was durable,
-    /// and a crash must not turn it into zeros.
+    /// file can grow past what the inode holds. The block goes to the disk
+    /// from page 0, which has the data, while the filesystem is locked: no
+    /// commit names it before.
     fn uninline(&self) -> Result<(), Errno> {
         if !self.raw.lock().is_inline() {
             return Ok(());
@@ -3025,29 +3014,21 @@ impl Node {
             Err(Errno::ENXIO) => None,
             page => Some(page?),
         };
-        let _changes = self.shared.changes.read();
-        let moved = {
-            let mut fs = self.shared.write_as_caller();
-            let moved = fs.uninline(self.ino, now()).map_err(report)?;
-            let raw = fs.unlinked_inode(self.ino).map_err(report)?;
-            self.changed(&fs, raw, true);
-            moved
-        };
-        // An empty file has neither.
-        let (Some((physical, _)), Some(page)) = (moved, page) else {
-            return Ok(());
-        };
         let bs = self.shared.block_size;
-        let mut batch = Batch::new(&self.shared.device);
-
-        batch.page(
-            Op::Write,
-            physical * bs / SECTOR_SIZE,
-            &page,
-            0,
-            bs as usize,
-        )?;
-        batch.submit().wait()
+        let write = |physical, _: &[u8]| {
+            // Only a file with data has it written.
+            let page = page.as_ref().ok_or(Error::Io)?;
+            let mut batch = Batch::new(&self.shared.device);
+            let sector = physical * bs / SECTOR_SIZE;
+            let sent = batch.page(Op::Write, sector, page, 0, bs as usize);
+            sent.and_then(|()| batch.submit().wait())
+                .map_err(source_error)
+        };
+        let mut fs = self.shared.write_as_caller();
+        fs.uninline(self.ino, now(), write).map_err(report)?;
+        let raw = fs.unlinked_inode(self.ino).map_err(report)?;
+        self.changed(&fs, raw, true);
+        Ok(())
     }
 
     /// Where the blocks of `ranges` are, their holes given new ones, which

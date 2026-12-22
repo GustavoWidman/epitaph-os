@@ -7,7 +7,10 @@ mod rw;
 
 use std::collections::BTreeSet;
 
-use ext4::{Error, FileType, Filesystem, Inode, NewNode, NodeKind, Rename, Xattr, XattrSet};
+use ext4::{
+    BlockDevice, Error, FileType, Filesystem, Inode, NewNode, NodeKind, Rename, Time, Xattr,
+    XattrSet,
+};
 use rw::{assert_clean, at, debugfs_script, mkfs, Mem};
 
 type Fs = Filesystem<Mem>;
@@ -36,6 +39,8 @@ enum Layout {
 enum Fault {
     Allocation(u32),
     Read(usize),
+    /// A write of the operation itself, not of a commit.
+    Write(usize),
     /// A read of the operation or of the commit after it would have to
     /// wait, for a caller that must not.
     Wait(usize),
@@ -45,7 +50,7 @@ impl Fault {
     fn error(self) -> Error {
         match self {
             Fault::Allocation(_) => Error::NoSpace,
-            Fault::Read(_) => Error::Io,
+            Fault::Read(_) | Fault::Write(_) => Error::Io,
             Fault::Wait(_) => Error::WouldWait,
         }
     }
@@ -94,7 +99,7 @@ fn image(layout: Layout) -> Vec<u8> {
                 .create(dir, name, node(NodeKind::Regular), at(3))
                 .unwrap();
             if name == b"big" {
-                fs.uninline(file.ino, at(3)).unwrap();
+                uninline(&mut fs, file.ino, at(3)).unwrap();
                 // Enough extents, none next to another, for a tree with
                 // more than one leaf.
                 for i in 0..100 {
@@ -252,6 +257,12 @@ fn mount(image: &[u8], prepare: &dyn Fn(&mut Fs, &Names)) -> (Fs, Names) {
     (fs, names)
 }
 
+fn uninline(fs: &mut Fs, ino: u32, now: Time) -> Result<(), Error> {
+    let dev = fs.source().clone();
+    let bs = fs.block_size() as u64;
+    fs.uninline(ino, now, |block, data| dev.write(&[(block * bs, data)]))
+}
+
 fn find(fs: &Fs, dir: u32, name: &[u8]) -> u32 {
     let dir = fs.inode(dir).unwrap();
     fs.lookup(&dir, name).unwrap().unwrap().ino
@@ -371,9 +382,10 @@ fn each_fault(
     operation: Operation<'_>,
     check: Outcome<'_>,
 ) {
-    let faults: [fn(usize) -> Fault; 3] = [
+    let faults: [fn(usize) -> Fault; 4] = [
         |after| Fault::Allocation(after as u32),
         Fault::Read,
+        Fault::Write,
         Fault::Wait,
     ];
     for fault in faults {
@@ -388,6 +400,10 @@ fn each_fault(
                     fs.source().read_error.set(fault.error());
                     fs.source().fail_read.set(Some(after));
                 }
+                Fault::Write(after) => {
+                    let done = fs.source().events.borrow().len();
+                    *fs.source().fail_at.borrow_mut() = Some(done + after);
+                }
             }
             let result = operation(&mut fs, &names);
             if matches!(fault, Fault::Wait(_)) && result.is_ok() {
@@ -398,8 +414,11 @@ fn each_fault(
                     });
                 }
             }
-            let to_come = fs.fail_allocation(None);
-            if to_come || fs.source().fail_read.take().is_some() {
+            let last = fs.source().fail_at.take();
+            let to_come = fs.fail_allocation(None)
+                || fs.source().fail_read.take().is_some()
+                || last.is_some_and(|at| fs.source().events.borrow().len() <= at && result.is_ok());
+            if to_come {
                 result.unwrap();
                 break;
             }
@@ -635,7 +654,7 @@ fn attributes_and_contents() {
         }
         check.atomic("uninline", &|fs, at_| {
             let ino = find_or_io(fs, at_.d, b"f")?;
-            fs.uninline(ino, at(12)).map(drop)
+            uninline(fs, ino, at(12))
         });
         for size in [0, 1024, 150 * 1024] {
             check.atomic("truncate", &|fs, at_| {
