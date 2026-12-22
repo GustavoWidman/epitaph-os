@@ -732,6 +732,45 @@ fn layers_and_the_overlay_may_have_other_owners() {
     assert_eq!(anyone, Err(Errno::EOVERFLOW));
 }
 
+#[test]
+fn capabilities_are_for_the_root_that_the_overlay_shows() {
+    let mut world = world();
+    mkdirs(&world, &["/up", "/up/u", "/up/w"]);
+    world.write_file("/b/f", b"data");
+    // Revision 2 of `struct vfs_cap_data`, which names no root and so is for
+    // user 0, and revision 3, which ends in the root's id.
+    let plain = [[0, 0, 0, 2], [0, 4, 0, 0], [0; 4], [0; 4], [0; 4]].concat();
+    let of = |root: u32| {
+        let mut caps = plain.clone();
+        caps[3] = 3;
+        caps.extend(root.to_le_bytes());
+        caps
+    };
+    let name = "security.capability";
+    setxattr(&world, "/b/f", name, &plain).unwrap();
+    give(&world, "/b", &owners(10_000));
+    let options = "lowerdir=/b,upperdir=/up/u,workdir=/up/w";
+    mount(&world, "/m", options).unwrap();
+    assert_eq!(getxattr(&world, "/m/f", name), Ok(of(10_000)));
+    at(&world, "/m/f").chmod(&world.cred, 0o755).unwrap();
+    assert_eq!(getxattr(&world, "/up/u/f", name), Ok(of(10_000)));
+    assert_eq!(getxattr(&world, "/m/f", name), Ok(of(10_000)));
+    unmount(&world, "/m");
+
+    world.unlink("/up/u/f").unwrap();
+    give(&world, "/up", &owners(10_000));
+    // Somebody the upper layer has a name for.
+    let mut cred = Cred::root();
+    (cred.fsuid, cred.fsgid) = (10_000, 10_000);
+    world.cred = Arc::new(cred);
+    mount(&world, "/m", options).unwrap();
+    at(&world, "/m/f").chmod(&world.cred, 0o700).unwrap();
+    assert_eq!(getxattr(&world, "/up/u/f", name), Ok(plain.clone()));
+    setxattr(&world, "/m/f", name, &of(10_005)).unwrap();
+    assert_eq!(getxattr(&world, "/up/u/f", name), Ok(of(5)));
+    assert_eq!(getxattr(&world, "/m/f", name), Ok(of(10_005)));
+}
+
 /// Whether user `id` may read `path`.
 fn reads(world: &World, path: &str, id: u32) -> Result<(), Errno> {
     at(world, path).access(&Cred::user(id, id), Access::READ)

@@ -366,8 +366,8 @@ fn copy_attributes(shared: &Shared, from: &Real, to: &Real) -> Result<()> {
             to.set_acl(kind, from.acl(kind)?, true)?;
             continue;
         }
-        let value = from.inode.getxattr(name)?;
-        match to.inode.setxattr(name, &value, 0) {
+        let value = from.attribute(name)?;
+        match to.set_attribute(name, &value, 0) {
             Err(Errno::EOPNOTSUPP) if !decides_access(name) => {}
             set => set?,
         }

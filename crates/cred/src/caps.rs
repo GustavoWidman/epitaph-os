@@ -268,6 +268,21 @@ impl FileCaps {
         }
     }
 
+    /// The attribute `data` for the root that `other` gives for the one it
+    /// has. `None` if that is none. What grants nothing stays as it is.
+    pub fn renamed(data: Vec<u8>, other: impl Fn(u32) -> Option<u32>) -> Option<Vec<u8>> {
+        let Some(caps) = FileCaps::parse(&data) else {
+            return Some(data);
+        };
+        let root = other(caps.root)?;
+        // The first revision has room for no root.
+        let has_room = data.len() >= 20;
+        match root == caps.root {
+            true => Some(data),
+            false => has_room.then(|| with_root(&data, root)),
+        }
+    }
+
     /// Whether `setxattr` takes `data` as an attribute: revision 2 or 3
     /// with its exact size.
     pub fn is_settable(data: &[u8]) -> bool {
