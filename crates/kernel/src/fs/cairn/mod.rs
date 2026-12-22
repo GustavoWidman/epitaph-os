@@ -40,7 +40,7 @@ use alloc::{
     vec::Vec,
 };
 use core::{
-    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -51,6 +51,7 @@ use vfs::{Dev, FileSystem, FsStats, Handle, Inode, TrimRange, WriteErrors, PAGE_
 use super::{
     caches::{dirty_and_dirtyable, make_room},
     clock::{Clock, Clocked, InMemory},
+    mounts::{self, Found, Mount, Mounts, OnDisk},
 };
 use crate::{
     block::{pages::Pages, BlockDevice, BlockFile},
@@ -136,8 +137,6 @@ struct Shared {
     writes: Arc<Writes>,
     device: Arc<BlockDevice>,
     uuid: [u8; 16],
-    /// Held through the last unmount, including the final checkpoint.
-    claim: Mutex<Option<BlockFile>>,
     /// Every inode read so far, with its pages, so a second lookup hands
     /// out the same one and a file read again comes from memory. Only
     /// `drop_caches`, reclaim and the freeing of unlinked inodes let them
@@ -176,13 +175,8 @@ struct Shared {
     soon: SpinLock<BTreeSet<u64>>,
     flusher: sched::WaitQueue,
     stop: AtomicBool,
-    /// The mounts of it in the tree. One that has none left never gets
-    /// another: its last unmount shuts it down.
-    mounts: AtomicUsize,
-    /// Whether the last unmount is over and has let go of the device, and
-    /// where a mount of the same device waits for that.
-    is_gone: AtomicBool,
-    gone: sched::WaitQueue,
+    /// The mounts of it in the tree.
+    mounts: Mounts<Shared>,
 }
 
 impl Shared {
@@ -649,50 +643,6 @@ impl Shared {
         }
         forgotten
     }
-
-    /// Counts one mount more, unless the last is gone.
-    fn join(&self) -> bool {
-        let more = |mounts| (mounts > 0).then_some(mounts + 1);
-        self.mounts
-            .try_update(Ordering::AcqRel, Ordering::Relaxed, more)
-            .is_ok()
-    }
-
-    /// Takes one mount off. With the last the filesystem shuts down and lets
-    /// go of the device.
-    fn leave(&self) {
-        if self.mounts.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.shut_down();
-            self.claim.lock().take();
-            self.is_gone.store(true, Ordering::Release);
-            self.gone.wake_all();
-        }
-    }
-
-    /// Stops the flusher, writes everything out and takes a checkpoint.
-    fn shut_down(&self) {
-        self.stop.store(true, Ordering::Release);
-        self.flusher.wake_all();
-        if !self.read_only.load(Ordering::Relaxed) {
-            if let Err(err) = self.close(false) {
-                log!(
-                    Error,
-                    "Epitaph cairn: unmounting {} failed: {err:?}",
-                    self.device.name
-                );
-            }
-        }
-        self.read_only.store(true, Ordering::Relaxed);
-        // The nodes hold the filesystem; letting them go breaks the cycle.
-        let nodes = core::mem::take(&mut *self.nodes.lock());
-        let dirty = core::mem::take(&mut *self.dirty.lock());
-        for node in dirty.values() {
-            node.forget_dirty(0..u64::MAX);
-        }
-        drop((nodes, dirty));
-        // The volume went to the disk past the cache of the device.
-        self.device.cache.forget(0..u64::MAX);
-    }
 }
 
 /// Runs the flusher of `shared`: writes everything back and commits every
@@ -867,8 +817,43 @@ pub(super) fn sync_all() {
     }
 }
 
+impl OnDisk for Shared {
+    fn mounts(&self) -> &Mounts<Self> {
+        &self.mounts
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.read_only.load(Ordering::Relaxed)
+    }
+
+    /// Stops the flusher, writes everything out and takes a checkpoint.
+    fn shut_down(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.flusher.wake_all();
+        if !self.read_only.load(Ordering::Relaxed) {
+            if let Err(err) = self.close(false) {
+                log!(
+                    Error,
+                    "Epitaph cairn: unmounting {} failed: {err:?}",
+                    self.device.name
+                );
+            }
+        }
+        self.read_only.store(true, Ordering::Relaxed);
+        // The nodes hold the filesystem; letting them go breaks the cycle.
+        let nodes = core::mem::take(&mut *self.nodes.lock());
+        let dirty = core::mem::take(&mut *self.dirty.lock());
+        for node in dirty.values() {
+            node.forget_dirty(0..u64::MAX);
+        }
+        drop((nodes, dirty));
+        // The volume went to the disk past the cache of the device.
+        self.device.cache.forget(0..u64::MAX);
+    }
+}
+
 pub struct CairnFs {
-    shared: Arc<Shared>,
+    shared: Mount<Shared>,
     root: Arc<Node>,
 }
 
@@ -894,19 +879,12 @@ pub fn mount(
     source: String,
     read_only: bool,
 ) -> Result<Arc<CairnFs>, Errno> {
-    let _one = loop {
-        let one = MOUNTING.lock();
-        let Some(shared) = holder_of(&device) else {
-            break one;
-        };
-        if shared.join() {
-            return join(shared, read_only);
+    let _one = match mounts::find(&MOUNTED, &MOUNTING, &device, read_only)? {
+        Found::Nothing(one) => one,
+        Found::Mounted(shared) => {
+            let root = Node::get(shared.filesystem(), cairn::ROOT)?;
+            return Ok(Arc::new(CairnFs { shared, root }));
         }
-        // Other volumes can be mounted meanwhile.
-        drop(one);
-        shared
-            .gone
-            .wait_until(|| shared.is_gone.load(Ordering::Acquire).then_some(()));
     };
     if !read_only && device.read_only() {
         return Err(Errno::EACCES);
@@ -914,30 +892,6 @@ pub fn mount(
     let claim = BlockFile::open(device, true)?;
     let volume = open(&claim.device, read_only)?;
     start(volume, claim, source, read_only)
-}
-
-/// The filesystem that has the claim on `device`, mounted or shutting down.
-fn holder_of(device: &Arc<BlockDevice>) -> Option<Arc<Shared>> {
-    MOUNTED.lock().retain(|shared| shared.strong_count() > 0);
-    mounted().into_iter().find(|shared| {
-        Arc::ptr_eq(&shared.device, device) && !shared.is_gone.load(Ordering::Acquire)
-    })
-}
-
-/// Another mount of `shared`, which counts it already. `EBUSY` if one of them
-/// is read-only and the other is not.
-fn join(shared: Arc<Shared>, read_only: bool) -> Result<Arc<CairnFs>, Errno> {
-    let root = match shared.read_only.load(Ordering::Relaxed) == read_only {
-        true => Node::get(&shared, cairn::ROOT),
-        false => Err(Errno::EBUSY),
-    };
-    match root {
-        Ok(root) => Ok(Arc::new(CairnFs { shared, root })),
-        Err(err) => {
-            shared.leave();
-            Err(err)
-        }
-    }
 }
 
 /// Opens the volume on `device` for [`mount`]. Its own function, so that its
@@ -988,7 +942,6 @@ fn start(
         durable: AtomicU64::new(volume.generation()),
         volume: Shelf::new(volume),
         device: claim.device.clone(),
-        claim: Mutex::new(Some(claim)),
         nodes: SpinLock::new(BTreeMap::new()),
         clock: Clock::new(),
         source,
@@ -1005,9 +958,7 @@ fn start(
         soon: SpinLock::new(BTreeSet::new()),
         flusher: sched::WaitQueue::new(),
         stop: AtomicBool::new(false),
-        mounts: AtomicUsize::new(1),
-        is_gone: AtomicBool::new(false),
-        gone: sched::WaitQueue::new(),
+        mounts: Mounts::new(claim),
     });
     let root = Node::get(&shared, cairn::ROOT)?;
     let thread = shared.clone();
@@ -1017,6 +968,7 @@ fn start(
         return Err(Errno::ENOMEM);
     }
     MOUNTED.lock().push(Arc::downgrade(&shared));
+    let shared = Mount::first(shared);
     Ok(Arc::new(CairnFs { shared, root }))
 }
 
@@ -1055,7 +1007,7 @@ impl FileSystem for CairnFs {
                 false => Err(Errno::ESTALE),
             };
         }
-        let node = Node::get(&self.shared, id).map_err(|err| match err {
+        let node = Node::get(self.shared.filesystem(), id).map_err(|err| match err {
             Errno::ENOENT => Errno::ESTALE,
             err => err,
         })?;
@@ -1179,6 +1131,6 @@ impl FileSystem for CairnFs {
     }
 
     fn unmounted(&self) {
-        self.shared.leave();
+        self.shared.end();
     }
 }

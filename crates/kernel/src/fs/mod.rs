@@ -9,6 +9,7 @@ pub mod devpts;
 pub(crate) mod disk;
 mod efivars;
 pub mod ext4;
+mod mounts;
 pub mod nameless;
 pub mod nsfs;
 mod pseudo;
