@@ -78,8 +78,10 @@ use crate::{
 
 /// The most payload a TCP packet to another machine carries. What is more
 /// than one segment the card cuts, or the output path for a card that
-/// cannot.
-pub const SEGMENT_LIMIT: usize = 64 * 1024 - 1024;
+/// cannot. Headers take what is left of the longest IP packet, which is as
+/// much as Linux leaves them: 45 segments of an Ethernet fit, and what a
+/// write of 64 KiB has more than those is less than a segment.
+pub const SEGMENT_LIMIT: usize = 65535 - 320;
 /// The hop limit a socket sends with until `IP_TTL` changes it.
 pub const DEFAULT_TTL: u8 = 64;
 
