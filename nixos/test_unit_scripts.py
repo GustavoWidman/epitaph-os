@@ -1606,6 +1606,7 @@ esac
             *["k=2; c=$(echo k=k+1)\n" + body + '\necho "$k"'
               for body in ('echo "$k${HOME:$c:1}$k"', 'echo "$k" "${HOME:1:c}" "$k"', '[[ $k == "${HOME:c:1}" || $k == 3 ]] && echo yes',
                            'for i in "${HOME:c:1}" "$k"; do echo "$i$k"; done', 'f() { echo "${HOME:c:1}"; }; f', 'k=9 tool "${HOME:c:1}"')],
+            *["trap 'echo \"$?\"' ERR\nx=a; p=$(echo a); c=$(echo x=3)\n" + body + '\necho "$x"' for body in ('echo "$((c + 1))"', 'echo "${HOME:c:1}"')],
             'tool level | tool copy; { :; tool level; } | tool copy; : | tool level; (tool level) | tool copy; tool level',
         ]
         self.differential(cases, generated=len(cases))
