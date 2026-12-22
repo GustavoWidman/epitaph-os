@@ -7,18 +7,37 @@ use crate::config::Dep;
 use crate::load::Files;
 use crate::name::Name;
 
+/// The names of the devices that are only in one of the two or not the same in
+/// both, in order.
+fn differing(one: &BTreeMap<Name, Device>, two: &BTreeMap<Name, Device>) -> Vec<Name> {
+    let (mut one, mut two) = (one.iter().peekable(), two.iter().peekable());
+    let mut names = Vec::new();
+    while let Some(name) = (one.peek().into_iter().chain(two.peek()))
+        .map(|(name, _)| *name)
+        .min()
+    {
+        let is_next = |(at, _): &(&Name, &Device)| *at == name;
+        let (left, right) = (one.next_if(is_next), two.next_if(is_next));
+        if left != right {
+            names.push(name.clone());
+        }
+    }
+    names
+}
+
 impl<F: Files> Manager<F> {
     pub(super) fn update_devices(&mut self, devices: BTreeMap<Name, Device>) {
-        if devices == self.devices {
+        let changed = differing(&self.devices, &devices);
+        if changed.is_empty() {
             return;
         }
         let previous = std::mem::replace(&mut self.devices, devices);
         let mut changes = Vec::new();
         self.loader.refresh();
-        for (name, old) in &previous {
-            if self.devices.get(name) == Some(old) {
+        for name in &changed {
+            let Some(old) = previous.get(name) else {
                 continue;
-            }
+            };
             let unit = self.add(name);
             self.unlink_device(unit, old);
             if !self.devices.contains_key(name) {
@@ -26,13 +45,10 @@ impl<F: Files> Manager<F> {
                 changes.push((unit, false));
             }
         }
-        let changed: Vec<_> = self
-            .devices
-            .iter()
-            .filter(|(name, device)| previous.get(name) != Some(device))
-            .map(|(name, device)| (name.clone(), device.ready))
-            .collect();
-        for (name, ready) in changed {
+        for name in changed {
+            let Some(ready) = self.devices.get(&name).map(|device| device.ready) else {
+                continue;
+            };
             let new = self.fresh.len();
             let unit = self.add(&name);
             if self.fresh.len() == new {
