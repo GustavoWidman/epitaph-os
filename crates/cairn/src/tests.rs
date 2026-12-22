@@ -9,12 +9,15 @@ struct Disk {
     fail_discard: bool,
     sectors: BTreeMap<u64, Vec<u8>>,
     writes: Vec<(u64, usize)>,
+    /// How often it was asked to read.
+    reads: usize,
 }
 impl Device for Disk {
     fn blocks(&self) -> u32 {
         self.capacity.unwrap_or(BASE + 32768)
     }
     fn read_sectors(&mut self, sector: u64, data: &mut [u8]) -> Result<()> {
+        self.reads += 1;
         for (i, buf) in data.as_chunks_mut::<SECTOR>().0.iter_mut().enumerate() {
             if let Some(page) = self.sectors.get(&(sector + i as u64)) {
                 buf.copy_from_slice(page);
@@ -22,6 +25,14 @@ impl Device for Disk {
                 buf.fill(0);
             }
         }
+        Ok(())
+    }
+    fn read_each(&mut self, places: &mut [(u32, &mut [u8])]) -> Result<()> {
+        let reads = self.reads;
+        for (block, data) in places {
+            self.read(*block, data)?;
+        }
+        self.reads = reads + 1;
         Ok(())
     }
     fn write_sectors(&mut self, sector: u64, data: &[u8]) -> Result<()> {
