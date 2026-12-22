@@ -31,6 +31,7 @@ use crate::{
     cgroup::watches_sockets,
     inet::{
         self,
+        errors::Sent,
         filter::Filter,
         icmp::RawSocket,
         netfilter,
@@ -867,9 +868,7 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
                 Socket::Raw(raw) => int(raw.hdrincl().into()),
                 _ => int(0),
             },
-            IP_RECVERR => {
-                int(matches!(&socket, Socket::Udp(udp) if udp.receive_errors(false)).into())
-            }
+            IP_RECVERR => int(options.receive_errors[0].into()),
             IP_BIND_ADDRESS_NO_PORT => int(options.no_port.into()),
             IP_MULTICAST_TTL => int(options.multicast.hops.into()),
             IP_MULTICAST_IF => options.multicast_address.octets().to_vec(),
@@ -900,9 +899,7 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
             IPV6_FREEBIND => int(options.freebind.into()),
             IPV6_TRANSPARENT => int(options.transparent.into()),
             IPV6_MTU_DISCOVER => int(options.discover as i64),
-            IPV6_RECVERR => {
-                int(matches!(&socket, Socket::Udp(udp) if udp.receive_errors(true)).into())
-            }
+            IPV6_RECVERR => int(options.receive_errors[1].into()),
             _ => return Err(Errno::ENOPROTOOPT),
         },
         (IPPROTO_ICMPV6, Socket::Raw(raw)) if name == ICMP_FILTER && raw.filters(Family::V6) => raw
@@ -992,6 +989,21 @@ fn unicast_if(socket: &Socket, value: u64, length: u32, six: bool) -> Result<()>
         }
     });
     Ok(())
+}
+
+/// `IP_RECVERR`, or `IPV6_RECVERR` for `six`. Without it the errors that the
+/// queue has are gone, those of the other family too.
+fn receive_errors(socket: &Socket, six: bool, on: bool) {
+    set_common(socket, |options| {
+        options.receive_errors[usize::from(six)] = on
+    });
+    if !on {
+        match socket {
+            Socket::Tcp(_) => {}
+            Socket::Udp(socket) => socket.forget_errors(),
+            Socket::Raw(socket) => socket.forget_errors(),
+        }
+    }
 }
 
 /// `IP_MTU_DISCOVER` and `IPV6_MTU_DISCOVER`.
@@ -1386,10 +1398,7 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 IP_ADD_MEMBERSHIP..=MCAST_MSFILTER => {
                     multicast::membership(&socket, false, name, value, length)?
                 }
-                IP_RECVERR => match &socket {
-                    Socket::Udp(udp) => udp.set_receive_errors(false, length != 0 && flag()?),
-                    _ => return Err(Errno::ENOPROTOOPT),
-                },
+                IP_RECVERR => receive_errors(&socket, false, length != 0 && flag()?),
                 IP_BIND_ADDRESS_NO_PORT => {
                     let on = flag()?;
                     set_common(&socket, |options| options.no_port = on);
@@ -1471,11 +1480,8 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
             IPV6_JOIN_GROUP | IPV6_LEAVE_GROUP | MCAST_JOIN_GROUP..=MCAST_MSFILTER => {
                 multicast::membership(&socket, true, name, value, length)?
             }
-            IPV6_RECVERR => match &socket {
-                Socket::Udp(udp) if length >= 4 => udp.set_receive_errors(true, flag()?),
-                Socket::Udp(_) => return Err(Errno::EINVAL),
-                _ => return Err(Errno::ENOPROTOOPT),
-            },
+            IPV6_RECVERR if length < 4 => return Err(Errno::EINVAL),
+            IPV6_RECVERR => receive_errors(&socket, true, flag()?),
             IPV6_MTU_DISCOVER => set_discover(&socket, value, length)?,
             IPV6_RECVPKTINFO | IPV6_RECVHOPLIMIT | IPV6_RECVTCLASS | IPV6_ORIGDSTADDR => {
                 let on = flag()?;
@@ -1771,6 +1777,16 @@ fn receive(file: &OpenFile, socket: &Socket, sink: &mut Sink, flags: Flags) -> R
     })
 }
 
+/// Takes the next entry of the error queue of `socket`. Nothing goes on that of
+/// a TCP socket, whose calls fail with the errors of its connection.
+fn next_error(socket: &Socket) -> Result<Sent> {
+    match socket {
+        Socket::Tcp(_) => Err(Errno::EAGAIN),
+        Socket::Udp(socket) => socket.recv_error(),
+        Socket::Raw(socket) => socket.recv_error(),
+    }
+}
+
 pub fn recvfrom(
     file: &OpenFile,
     socket: &Socket,
@@ -1780,24 +1796,22 @@ pub fn recvfrom(
     address: u64,
     address_length: u64,
 ) -> Result {
-    if let Socket::Udp(udp) = socket {
-        if raw_flags & MSG_ERRQUEUE != 0 {
-            let sent = udp.recv_error()?;
-            let copied = sent.data.len().min(length as usize);
-            uaccess::copy_to_user(buf, &sent.data[..copied])?;
-            if address != 0 {
-                if let Some(dst) = sent.destination {
-                    write_address(socket.family(), address, address_length, dst)?;
-                } else {
-                    super::net::put_address(address, address_length, &[])?;
-                }
-            }
-            return Ok(if raw_flags & MSG_TRUNC != 0 {
-                sent.data.len()
+    if raw_flags & MSG_ERRQUEUE != 0 {
+        let sent = next_error(socket)?;
+        let copied = sent.data.len().min(length as usize);
+        uaccess::copy_to_user(buf, &sent.data[..copied])?;
+        if address != 0 {
+            if let Some(dst) = sent.destination {
+                write_address(socket.family(), address, address_length, dst)?;
             } else {
-                copied
-            } as u64);
+                super::net::put_address(address, address_length, &[])?;
+            }
         }
+        return Ok(if raw_flags & MSG_TRUNC != 0 {
+            sent.data.len()
+        } else {
+            copied
+        } as u64);
     }
     let flags = flags(socket, raw_flags)?;
     let stream = matches!(socket, Socket::Tcp(_));
@@ -1826,31 +1840,35 @@ pub fn receive_message(
     header: &mut Msghdr,
     raw_flags: u32,
 ) -> Result {
-    if let Socket::Udp(udp) = socket {
-        if raw_flags & MSG_ERRQUEUE != 0 {
-            let sent = udp.recv_error()?;
-            let copied = Sink::new(vectors, false).put(&sent.data)?;
-            if let Some(dst) = sent.destination.filter(|_| header.msg_name != 0) {
-                let (name, len) = encode(socket.family(), dst);
-                uaccess::copy_to_user(
-                    header.msg_name,
-                    &name[..len.min(header.msg_namelen as usize)],
-                )?;
-                header.msg_namelen = len as u32;
-            } else {
-                header.msg_namelen = 0;
-            }
-            header.msg_flags = MSG_ERRQUEUE;
-            if copied < sent.data.len() {
-                header.msg_flags |= MSG_TRUNC;
-            }
-            control::write(header, &sent.control)?;
-            return Ok(if raw_flags & MSG_TRUNC != 0 {
-                sent.data.len()
-            } else {
-                copied
-            } as u64);
+    if raw_flags & MSG_ERRQUEUE != 0 {
+        let sent = next_error(socket)?;
+        let copied = Sink::new(vectors, false).put(&sent.data)?;
+        if let Some(dst) = sent.destination.filter(|_| header.msg_name != 0) {
+            let (name, len) = encode(socket.family(), dst);
+            uaccess::copy_to_user(
+                header.msg_name,
+                &name[..len.min(header.msg_namelen as usize)],
+            )?;
+            header.msg_namelen = len as u32;
+        } else {
+            header.msg_namelen = 0;
         }
+        header.msg_flags = MSG_ERRQUEUE;
+        if copied < sent.data.len() {
+            header.msg_flags |= MSG_TRUNC;
+        }
+        let mut told = sent.arrival.map_or(Vec::new(), |arrival| {
+            let mut options = common(socket);
+            options.tells = options.tells.of_header();
+            control::told(socket.net(), &options, &arrival)
+        });
+        told.extend(sent.control);
+        control::write(header, &told)?;
+        return Ok(if raw_flags & MSG_TRUNC != 0 {
+            sent.data.len()
+        } else {
+            copied
+        } as u64);
     }
     let flags = flags(socket, raw_flags)?;
     let stream = matches!(socket, Socket::Tcp(_));

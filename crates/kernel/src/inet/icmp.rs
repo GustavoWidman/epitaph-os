@@ -33,6 +33,7 @@ use vfs::{FileOps, OpenFile, OwnedInode, PollEvents, PollHead};
 
 use super::{
     diag::Shown,
+    errors::{self, Ear, Errors, Report, Sent, Verdict},
     filter::Filter,
     settings,
     stats::Stat,
@@ -124,22 +125,30 @@ pub fn complaint(
     Some((packet, sender))
 }
 
-/// A router or a host says that the datagram of `quoted`, one of this
-/// machine's, did not get there, for `error`; `hard` unless that may pass.
-/// A TCP connection that is being made fails, and a connected UDP or ping
-/// socket hears of a hard one.
-pub fn unreachable(quoted: &Quoted, error: Errno, hard: bool, out: &mut Queue) {
+/// The ICMP message `report` says that the datagram of `quoted`, one of this
+/// machine's, did not get there. A TCP connection that is being made fails,
+/// and what other socket sent it hears.
+fn returned(net: &Net, quoted: &Quoted, verdict: Verdict, report: &Report, out: &mut Queue) {
     let local = SocketAddr::new(quoted.src, quoted.source_port());
     let remote = SocketAddr::new(quoted.dst, quoted.destination_port());
+    let family = family_of(quoted.dst);
     match quoted.protocol {
-        ip::UDP if hard => super::udp::failed(out.net, local, remote, error),
-        ip::TCP => super::tcp::failed((local, remote), quoted.sequence(), error, out),
-        ip::ICMP | ip::ICMPV6 if hard => {
-            if let Some(socket) = pinged(out.net, quoted) {
-                socket.failed(error);
+        ip::UDP => {
+            let data = &report.quote[quoted.payload_at..];
+            super::udp::returned(net, (local, remote), verdict, report, data);
+        }
+        ip::TCP if !verdict.too_big && verdict.error != Errno::EPROTO => {
+            super::tcp::failed((local, remote), quoted.sequence(), verdict.error, out)
+        }
+        ip::ICMP | ip::ICMPV6 => {
+            if let Some(socket) = pinged(net, quoted) {
+                socket.returned(quoted, verdict, report);
             }
         }
         _ => {}
+    }
+    for socket in net.inet.raw.of(family, quoted.protocol) {
+        socket.returned(quoted, verdict, report);
     }
 }
 
@@ -297,59 +306,29 @@ pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
     let Some(quoted) = Quoted::parse(&bytes).filter(|q| net.is_local(q.src)) else {
         return;
     };
-    let failed = |quoted: &Quoted, error, hard, out: &mut Queue| {
-        if quoted.protocol != ip::UDP {
-            return unreachable(quoted, error, hard, out);
-        }
-        let local = SocketAddr::new(quoted.src, quoted.source_port());
-        let remote = SocketAddr::new(quoted.dst, quoted.destination_port());
-        let report = super::udp::Complaint {
-            offender: datagram.src,
-            kind: header.kind,
-            code: header.code,
-            data: &bytes[quoted.payload_at..],
-        };
-        super::udp::complaint(out.net, local, remote, error, hard, report);
+    let report = Report {
+        header,
+        from: datagram.src,
+        arrival: Arrival::of(datagram, index),
+        quote: &bytes,
     };
-    let size = u32::from_be_bytes(header.rest) as usize;
-    if v6 {
-        use icmp::v6::*;
-        match (header.kind, header.code) {
-            (PACKET_TOO_BIG, _) => too_big(&quoted, size, out),
-            (DEST_UNREACHABLE, NO_ROUTE) => {
-                failed(&quoted, Errno::ENETUNREACH, false, out);
-            }
-            (DEST_UNREACHABLE, BEYOND_SCOPE | ADDRESS_UNREACHABLE) | (TIME_EXCEEDED, _) => {
-                failed(&quoted, Errno::EHOSTUNREACH, false, out);
-            }
-            (DEST_UNREACHABLE, PORT_UNREACHABLE) => {
-                failed(&quoted, Errno::ECONNREFUSED, true, out);
-            }
-            (DEST_UNREACHABLE, _) => failed(&quoted, Errno::EACCES, true, out),
-            _ => {}
+    if let Some(verdict) = Verdict::of(&header, v6) {
+        if verdict.too_big {
+            let mtu = errors::detail(&header, v6) as usize;
+            too_big(&quoted, mtu, out);
         }
-    } else {
-        use icmp::v4::*;
-        match (header.kind, header.code) {
-            (DEST_UNREACHABLE, FRAGMENTATION_NEEDED) => too_big(&quoted, size & 0xffff, out),
-            (DEST_UNREACHABLE, NET_UNREACHABLE) => {
-                failed(&quoted, Errno::ENETUNREACH, false, out);
-            }
-            (DEST_UNREACHABLE, HOST_UNREACHABLE) | (TIME_EXCEEDED, _) => {
-                failed(&quoted, Errno::EHOSTUNREACH, false, out);
-            }
-            (DEST_UNREACHABLE, PROTOCOL_UNREACHABLE) => {
-                failed(&quoted, Errno::ENOPROTOOPT, true, out);
-            }
-            (DEST_UNREACHABLE, PORT_UNREACHABLE) => {
-                failed(&quoted, Errno::ECONNREFUSED, true, out);
-            }
-            (DEST_UNREACHABLE, _) => failed(&quoted, Errno::EHOSTUNREACH, true, out),
-            (REDIRECT, _) => {
-                let gateway = Ipv4Addr::from(header.rest);
-                redirected(net, datagram.src, index, quoted.dst, gateway);
-            }
-            _ => {}
+        returned(net, &quoted, verdict, &report, out);
+    } else if !v6 && header.kind == icmp::v4::REDIRECT {
+        let gateway = Ipv4Addr::from(header.rest);
+        redirected(net, datagram.src, index, quoted.dst, gateway);
+        // It got there nevertheless, but who pings wants to know.
+        let verdict = Verdict {
+            error: Errno::EREMOTEIO,
+            hard: false,
+            too_big: false,
+        };
+        if let Some(socket) = pinged(net, &quoted).filter(|_| quoted.protocol == ip::ICMP) {
+            socket.returned(&quoted, verdict, &report);
         }
     }
 }
@@ -576,7 +555,21 @@ struct State {
     /// `ICMP_FILTER` or `ICMP6_FILTER`: a set bit blocks that type.
     icmp_filter: [u32; 8],
     filter: Filter,
-    error: Option<Errno>,
+    errors: Errors,
+}
+
+impl State {
+    /// The error queue, and what of the socket matters to it.
+    fn errors(&mut self, family: Family) -> (&mut Errors, Ear<'_>) {
+        let limit = self.options.receive_buffer.unwrap_or(DEFAULT_BUFFER);
+        let ear = Ear {
+            family,
+            options: &self.options,
+            connected: self.remote.is_some(),
+            room: limit.saturating_sub(self.inbox.held()),
+        };
+        (&mut self.errors, ear)
+    }
 }
 
 /// A raw socket of one protocol: ICMP or ICMPv6, whose checksums the
@@ -635,7 +628,7 @@ impl RawSocket {
                 hdrincl: protocol == RAW_PROTOCOL,
                 icmp_filter: [0; 8],
                 filter: Filter::default(),
-                error: None,
+                errors: Errors::default(),
             }),
             head: Arc::new(Head::new()),
             inode: socket_inode(match (family, ping) {
@@ -668,17 +661,62 @@ impl RawSocket {
         Ok(())
     }
 
-    /// Tells a connected socket of `error`, once.
-    fn failed(&self, error: Errno) {
-        {
-            let mut state = self.state.lock();
-            if state.remote.is_none() {
+    /// The ICMP message `report` says that the datagram of `quoted`, which may
+    /// be this socket's, did not get there.
+    fn returned(&self, quoted: &Quoted, verdict: Verdict, report: &Report) {
+        let v6 = self.family == Family::V6;
+        let upper = quoted.payload_at - quoted.upper.len();
+        let mut state = self.state.lock();
+        let discover = state.options.discover;
+        let device = state.options.device;
+        if state.local.is_some_and(|local| local != quoted.src) {
+            return;
+        }
+        let verdict = if self.ping {
+            match errors::for_ping(verdict, discover, v6) {
+                Some(verdict) => verdict,
+                None => return,
+            }
+        } else {
+            let peer = state.remote.is_none_or(|remote| remote == quoted.dst);
+            if !peer || (device != 0 && device != report.arrival.index) {
                 return;
             }
-            state.error = Some(error);
+            // A socket that brings its own IP headers gets them back.
+            errors::for_raw(verdict, discover, v6)
+        };
+        let from = if state.hdrincl { 0 } else { upper };
+        let (errors, ear) = state.errors(self.family);
+        let destination = SocketAddr::new(quoted.dst, 0);
+        if errors.hear(&ear, destination, verdict, report, &report.quote[from..]) {
+            let events = errors::events(&state.options);
+            drop(state);
+            self.head.notify(events);
         }
-        self.head
-            .notify(PollEvents::ERR | PollEvents::IN | PollEvents::OUT);
+    }
+
+    /// The error of a datagram for `dst` that is too long for the `mtu` it has
+    /// to keep to, which goes on the error queue too.
+    #[cold]
+    fn too_long(&self, dst: IpAddr, mtu: usize) -> Errno {
+        let mut state = self.state.lock();
+        let (errors, ear) = state.errors(self.family);
+        if errors.refuse(&ear, SocketAddr::new(dst, 0), mtu) {
+            let events = errors::events(&state.options);
+            drop(state);
+            self.head.notify(events);
+        }
+        Errno::EMSGSIZE
+    }
+
+    /// Drops what the error queue has of errors.
+    pub fn forget_errors(&self) {
+        self.state.lock().errors.forget();
+    }
+
+    /// Takes the next entry of the error queue, `EAGAIN` without one.
+    pub fn recv_error(&self) -> Result<Sent, Errno> {
+        self.state.lock().errors.take()
     }
 
     fn is_icmp(&self) -> bool {
@@ -829,8 +867,9 @@ impl RawSocket {
                 let flow = self.flow(&options, Some(header.src.into()), header.dst.into());
                 let path = options.path(&self.net, flow)?;
                 if data.len() > options.mtu(&path) {
-                    return Err(Errno::EMSGSIZE);
+                    return Err(self.too_long(dst, options.mtu(&path)));
                 }
+                self.report()?;
                 let mut out = Queue::new(&self.net);
                 let sender = self.sender(&options, &path, seen);
                 out.send_from(Packet::from_wire(Bytes::copy_from(data)), sender);
@@ -852,7 +891,12 @@ impl RawSocket {
             return Err(Errno::EMSGSIZE);
         }
         let header_len = if dst.is_ipv6() { 40 } else { 20 };
-        let whole = options.forbids_cutting(&path, header_len + data.len())?;
+        let whole = options
+            .forbids_cutting(&path, header_len + data.len())
+            .map_err(|mtu| self.too_long(dst, mtu))?;
+        if self.ping {
+            self.report()?;
+        }
         let route = Route {
             src,
             dst,
@@ -881,6 +925,14 @@ impl RawSocket {
         }
         out.send()?;
         Ok(data.len())
+    }
+
+    /// Fails with the error of an earlier send, once.
+    fn report(&self) -> Result<(), Errno> {
+        match self.take_error() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// What sends a packet with `options` for a socket that rules see as `seen`.
@@ -913,8 +965,9 @@ impl RawSocket {
             return Err(Errno::EACCES);
         }
         if path.local.is_none() && data.len() > options.mtu(&path) {
-            return Err(Errno::EMSGSIZE);
+            return Err(self.too_long(dst.into(), options.mtu(&path)));
         }
+        self.report()?;
         if head[12..16] == [0; 4] {
             let IpAddr::V4(src) = path.source()? else {
                 return Err(invalid());
@@ -943,7 +996,7 @@ impl RawSocket {
     ) -> Result<Received, Errno> {
         let take = || -> Option<Result<Message, Errno>> {
             let mut state = self.state.lock();
-            if let Some(error) = state.error.take() {
+            if let Some(error) = state.errors.pending.take() {
                 return Some(Err(error));
             }
             let message = state.inbox.take(flags.peek, 0)?;
@@ -1090,7 +1143,7 @@ impl RawSocket {
     }
 
     pub fn take_error(&self) -> Option<Errno> {
-        self.state.lock().error.take()
+        self.state.lock().errors.pending.take()
     }
 }
 
@@ -1120,8 +1173,8 @@ impl FileOps for RawSocket {
         if !state.inbox.is_empty() {
             ready = ready | PollEvents::IN | PollEvents::RDNORM;
         }
-        if state.error.is_some() {
-            ready = ready | PollEvents::ERR;
+        if state.errors.any() {
+            ready = ready | errors::events(&state.options);
         }
         ready
     }

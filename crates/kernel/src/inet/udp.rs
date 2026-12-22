@@ -9,7 +9,6 @@ use alloc::{
     collections::VecDeque,
     format,
     sync::{Arc, Weak},
-    vec,
     vec::Vec,
 };
 use core::{
@@ -17,10 +16,7 @@ use core::{
     time::Duration,
 };
 
-use abi::{
-    socket::{AF_INET, AF_INET6},
-    Errno, Ioctl,
-};
+use abi::{Errno, Ioctl};
 use buffer::Buffer;
 use net::{
     gso,
@@ -33,6 +29,7 @@ use vfs::{FileOps, OpenFile, OwnedInode, PollEvents, PollHead};
 use super::{
     destination,
     diag::Shown,
+    errors::{self, Ear, Errors, Report, Sent, Verdict},
     filter::Filter,
     ports::{Entry, Taker},
     stats::Stat,
@@ -41,7 +38,7 @@ use super::{
 use crate::{
     fs::nameless::socket_inode,
     namespace::{Net, NetNs},
-    netdev::{ioctl, socket::Control},
+    netdev::ioctl,
     poll::Head,
     process::{signal::Restart, with_cred},
     stamp::{self, Last, Stamps},
@@ -54,17 +51,7 @@ use crate::{
 pub const DEFAULT_BUFFER: usize = 212_992;
 /// What a queued datagram costs besides its bytes, so that a flood of
 /// empty datagrams fills the queue too.
-const OVERHEAD: usize = 256;
-
-/// The messages of the error queue: `IP_RECVERR` and `IPV6_RECVERR` at the
-/// level of their protocols.
-const RECVERR: (u32, u32) = (0, 11);
-const RECVERR6: (u32, u32) = (41, 25);
-
-/// Where an entry of the error queue came from, `SO_EE_ORIGIN_*`.
-const ORIGIN_ICMP: u8 = 2;
-const ORIGIN_ICMP6: u8 = 3;
-const ORIGIN_TIMESTAMPING: u8 = 4;
+pub(super) const OVERHEAD: usize = 256;
 
 /// The largest payload of one datagram: what fits in an IPv4 datagram,
 /// and in the 16-bit length of an IPv6 payload.
@@ -72,14 +59,6 @@ pub fn max_payload(dst: IpAddr) -> usize {
     match dst {
         IpAddr::V4(_) => 65_535 - 20 - udp::HEADER,
         IpAddr::V6(_) => 65_535 - udp::HEADER,
-    }
-}
-
-fn error_events(options: &Common) -> PollEvents {
-    if options.tells.has(super::Tells::SELECT_ERROR) {
-        PollEvents::ERR | PollEvents::PRI
-    } else {
-        PollEvents::ERR
     }
 }
 
@@ -140,6 +119,11 @@ impl Inbox {
         self.messages
             .front()
             .map_or(0, |message| message.data.len())
+    }
+
+    /// What the queue holds against its limit.
+    pub fn held(&self) -> usize {
+        self.bytes
     }
 
     /// The bytes queued, as `/proc/net/udp` counts them.
@@ -203,61 +187,6 @@ struct Outgoing {
     data: Bytes,
 }
 
-/// What the host that returned an ICMP error said.
-pub struct Complaint<'a> {
-    pub offender: IpAddr,
-    pub kind: u8,
-    pub code: u8,
-    pub data: &'a [u8],
-}
-
-/// What the error queue has of a datagram that was sent: an error it met, or
-/// when it left.
-pub struct Sent {
-    /// The bytes of it that are known.
-    pub data: Vec<u8>,
-    pub control: Vec<Control>,
-    /// Where it went, unless this tells of a time.
-    pub destination: Option<SocketAddr>,
-    error: Option<Errno>,
-}
-
-/// The `sock_extended_err` with what `origin` has to say of a datagram, and
-/// the address behind it: that of `offender`, if there is one.
-fn extended(
-    v6: bool,
-    error: Errno,
-    [origin, kind, code]: [u8; 3],
-    data: u32,
-    offender: Option<IpAddr>,
-) -> Control {
-    let mut bytes = Vec::with_capacity(16 + 28);
-    bytes.extend((error as u32).to_ne_bytes());
-    bytes.extend([origin, kind, code, 0]);
-    bytes.extend(0u32.to_ne_bytes());
-    bytes.extend(data.to_ne_bytes());
-    let (level, name) = if v6 { RECVERR6 } else { RECVERR };
-    match offender {
-        Some(IpAddr::V4(addr)) => {
-            bytes.extend((AF_INET as u16).to_ne_bytes());
-            bytes.extend([0; 2]);
-            bytes.extend(addr.octets());
-        }
-        Some(IpAddr::V6(addr)) => {
-            bytes.extend((AF_INET6 as u16).to_ne_bytes());
-            bytes.extend([0; 6]);
-            bytes.extend(addr.octets());
-        }
-        None => {}
-    }
-    bytes.resize(16 + if v6 { 28 } else { 16 }, 0);
-    Control {
-        level,
-        kind: name,
-        data: bytes,
-    }
-}
-
 struct State {
     /// The bound address, in its own family: an IPv6 socket bound to an
     /// IPv4-mapped address holds the IPv4 one.
@@ -271,7 +200,7 @@ struct State {
     options: Common,
     inbox: Inbox,
     last: Last,
-    error: Option<Errno>,
+    errors: Errors,
     read_shut: bool,
     write_shut: bool,
     drops: u64,
@@ -285,23 +214,20 @@ struct State {
     cork: bool,
     /// The datagram that the sends so far have left to be added to.
     pending: Option<Outgoing>,
-    /// The error queue, and what it holds against the receive buffer.
-    sent: VecDeque<Sent>,
-    sent_bytes: usize,
     /// The number of the next send whose time is told.
     next_id: u32,
-    /// `IP_RECVERR` and `IPV6_RECVERR`
-    receive_errors: [bool; 2],
 }
 
 impl State {
-    /// Puts `sent` on the error queue if there is room.
-    fn keep(&mut self, sent: Sent) {
-        let cost = sent.data.len() + OVERHEAD;
-        if self.sent_bytes + self.inbox.bytes + cost <= limit(&self.options) {
-            self.sent_bytes += cost;
-            self.sent.push_back(sent);
-        }
+    /// The error queue, and what of the socket matters to it.
+    fn errors(&mut self, family: Family) -> (&mut Errors, Ear<'_>) {
+        let ear = Ear {
+            family,
+            options: &self.options,
+            connected: self.remote.is_some(),
+            room: limit(&self.options).saturating_sub(self.inbox.held()),
+        };
+        (&mut self.errors, ear)
     }
 }
 
@@ -355,7 +281,7 @@ impl UdpSocket {
                 options: Common::new(family, owner),
                 inbox: Inbox::default(),
                 last: Last::default(),
-                error: None,
+                errors: Errors::default(),
                 read_shut: false,
                 write_shut: false,
                 drops: 0,
@@ -364,10 +290,7 @@ impl UdpSocket {
                 batches: false,
                 cork: false,
                 pending: None,
-                sent: VecDeque::new(),
-                sent_bytes: 0,
                 next_id: 0,
-                receive_errors: [false; 2],
             }),
             head: Arc::new(Head::new()),
             inode: socket_inode(match family {
@@ -445,7 +368,7 @@ impl UdpSocket {
             state.local = Some(SocketAddr::new(source, local.port()));
         }
         state.remote = Some(remote);
-        state.error = None;
+        state.errors.pending = None;
         let ports = &self.net.inet.udp;
         ports.update(local.port(), self, |entry| entry.remote = Some(remote))
     }
@@ -523,7 +446,7 @@ impl UdpSocket {
         if state.local.is_none_or(|addr| addr.port() == 0) {
             may_autobind()?;
         }
-        if let Some(error) = state.error.take() {
+        if let Some(error) = state.errors.pending.take() {
             return Err(error);
         }
         if state.write_shut {
@@ -638,7 +561,10 @@ impl UdpSocket {
         if no_check && size != 0 {
             return Err(Errno::EINVAL);
         }
-        let dont_fragment = options.forbids_cutting(&path, largest)?;
+        let dont_fragment = match options.forbids_cutting(&path, largest) {
+            Ok(forbids) => forbids,
+            Err(mtu) => return Err(self.too_long(state, dst, mtu)),
+        };
         let route = Route {
             src: src.ip(),
             dst: dst.ip(),
@@ -718,6 +644,29 @@ impl UdpSocket {
         Ok(())
     }
 
+    /// The error of a datagram for `dst` that is too long for the `mtu` it has
+    /// to keep to, which goes on the error queue too.
+    #[cold]
+    fn too_long(
+        &self,
+        mut state: IrqSpinLockGuard<'_, State>,
+        dst: SocketAddr,
+        mtu: usize,
+    ) -> Errno {
+        // An unconnected socket of IPv4 has no port to tell of.
+        let port = match state.remote {
+            None if dst.is_ipv4() => 0,
+            _ => dst.port(),
+        };
+        let (errors, ear) = state.errors(self.family);
+        if errors.refuse(&ear, SocketAddr::new(dst.ip(), port), mtu) {
+            let events = errors::events(&state.options);
+            drop(state);
+            self.head.notify(events);
+        }
+        Errno::EMSGSIZE
+    }
+
     /// Puts on the error queue that the packet with `data` left at `at`, as
     /// `stamps` asks.
     #[cold]
@@ -731,48 +680,21 @@ impl UdpSocket {
             false => 0,
         };
         state.next_id = state.next_id.wrapping_add(stamps.id().into());
-        let origin = [ORIGIN_TIMESTAMPING, 0, 0];
-        let told = extended(self.family == Family::V6, Errno::ENOMSG, origin, id, None);
-        state.keep(Sent {
-            data,
-            destination: None,
-            error: None,
-            control: vec![stamp, told],
-        });
-        let events = error_events(&state.options);
+        let (errors, ear) = state.errors(self.family);
+        errors.left(&ear, data, stamp, id);
+        let events = errors::events(&state.options);
         drop(state);
         self.head.notify(events);
     }
 
-    /// `IP_RECVERR`, or `IPV6_RECVERR` for `six`.
-    pub fn receive_errors(&self, six: bool) -> bool {
-        self.state.lock().receive_errors[usize::from(six)]
-    }
-
-    pub fn set_receive_errors(&self, six: bool, on: bool) {
-        let mut state = self.state.lock();
-        state.receive_errors[usize::from(six)] = on;
-        if !on {
-            state
-                .sent
-                .retain(|entry| entry.destination.is_none_or(|dst| dst.is_ipv6() != six));
-            state.sent_bytes = state
-                .sent
-                .iter()
-                .map(|entry| entry.data.len() + OVERHEAD)
-                .sum();
-        }
+    /// Drops what the error queue has of errors.
+    pub fn forget_errors(&self) {
+        self.state.lock().errors.forget();
     }
 
     /// Takes the next entry of the error queue, `EAGAIN` without one.
     pub fn recv_error(&self) -> Result<Sent, Errno> {
-        let mut state = self.state.lock();
-        let sent = state.sent.pop_front().ok_or(Errno::EAGAIN)?;
-        state.sent_bytes -= sent.data.len() + OVERHEAD;
-        if sent.error.is_some() && state.error == sent.error {
-            state.error = state.sent.iter().find_map(|entry| entry.error);
-        }
-        Ok(sent)
+        self.state.lock().errors.take()
     }
 
     /// Receives one datagram, handing up to `max` bytes of it to `sink`.
@@ -785,7 +707,7 @@ impl UdpSocket {
     ) -> Result<Received, Errno> {
         let take = || -> Option<Result<Option<Message>, Errno>> {
             let mut state = self.state.lock();
-            if let Some(error) = state.error.take() {
+            if let Some(error) = state.errors.pending.take() {
                 return Some(Err(error));
             }
             let offset = state.options.peek_start(flags.peek);
@@ -874,16 +796,6 @@ impl UdpSocket {
         }
     }
 
-    /// An ICMP error about a datagram this socket sent: a connected
-    /// socket reports it, as on Linux.
-    fn error(&self, error: Errno) {
-        let mut state = self.state.lock();
-        state.error = Some(error);
-        let events = error_events(&state.options);
-        drop(state);
-        self.head.notify(events);
-    }
-
     pub fn shutdown(&self, how: u32) -> Result<(), Errno> {
         use abi::socket::{SHUT_RD, SHUT_RDWR, SHUT_WR};
         let mut state = self.state.lock();
@@ -957,7 +869,7 @@ impl UdpSocket {
     }
 
     pub fn take_error(&self) -> Option<Errno> {
-        self.state.lock().error.take()
+        self.state.lock().errors.pending.take()
     }
 
     fn poll_events(&self) -> PollEvents {
@@ -972,8 +884,8 @@ impl UdpSocket {
         if state.read_shut && state.write_shut {
             ready = ready | PollEvents::HUP;
         }
-        if state.error.is_some() || !state.sent.is_empty() {
-            ready = ready | error_events(&state.options);
+        if state.errors.any() {
+            ready = ready | errors::events(&state.options);
         }
         ready | WRITABLE
     }
@@ -1006,7 +918,7 @@ impl UdpSocket {
 
     /// Bytes charged to the receive buffer, including datagram overhead.
     pub(super) fn buffered(&self) -> usize {
-        self.state.lock().inbox.bytes
+        self.state.lock().inbox.held()
     }
 
     /// A line of `/proc/net/udp`.
@@ -1111,55 +1023,30 @@ pub fn input(datagram: &Datagram, index: u32, group: bool, meta: &super::Meta, o
     }
 }
 
-/// The host that `report` names returned a datagram that went from `local` of
-/// `net` to `remote`, for the reason `error`. A socket that asked for such
-/// errors gets them all, any other that is connected those that are `hard`.
-pub fn complaint(
+/// An ICMP message, `report`, says that a datagram from `local` of `net` to
+/// `remote` with the `data` did not get there.
+pub fn returned(
     net: &Net,
-    local: SocketAddr,
-    remote: SocketAddr,
-    error: Errno,
-    hard: bool,
-    report: Complaint,
+    (local, remote): (SocketAddr, SocketAddr),
+    verdict: Verdict,
+    report: &Report,
+    data: &[u8],
 ) {
-    let Some(socket) = net
-        .inet
-        .udp
-        .lookup(local.port(), local.ip(), remote, None, |_| true)
-    else {
+    let ports = &net.inet.udp;
+    let socket = ports.lookup(local.port(), local.ip(), remote, None, |_| true);
+    let Some(socket) = socket else {
         return;
     };
     let mut state = socket.state.lock();
-    let six = remote.is_ipv6();
-    if state.receive_errors[usize::from(six)] {
-        let origin = match six {
-            true => ORIGIN_ICMP6,
-            false => ORIGIN_ICMP,
-        };
-        let origin = [origin, report.kind, report.code];
-        state.keep(Sent {
-            data: report.data.to_vec(),
-            destination: Some(remote),
-            error: Some(error),
-            control: vec![extended(six, error, origin, 0, Some(report.offender))],
-        });
-    } else if !hard || state.remote.is_none() {
+    let discover = state.options.discover;
+    let Some(verdict) = errors::for_udp(verdict, discover, remote.is_ipv6()) else {
         return;
-    }
-    state.error = Some(error);
-    let events = error_events(&state.options);
-    drop(state);
-    socket.head.notify(events);
-}
-
-/// An ICMP error says a datagram from `local` of `net` to `remote` did not
-/// get there.
-pub fn failed(net: &Net, local: SocketAddr, remote: SocketAddr, error: Errno) {
-    let connected = |entry: &Entry<UdpSocket>| entry.remote.is_some();
-    let ports = &net.inet.udp;
-    let socket = ports.lookup(local.port(), local.ip(), remote, None, connected);
-    if let Some(socket) = socket {
-        socket.error(error);
+    };
+    let (errors, ear) = state.errors(socket.family);
+    if errors.hear(&ear, remote, verdict, report, data) {
+        let events = errors::events(&state.options);
+        drop(state);
+        socket.head.notify(events);
     }
 }
 
