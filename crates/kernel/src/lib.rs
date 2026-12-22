@@ -78,7 +78,7 @@ pub mod virtio_pci;
 
 use core::panic::PanicInfo;
 
-use epitaph_boot::{BootInfo, BOOT_INFO_VERSION};
+use epitaph_boot::{BootInfo, BOOT_INFO_VERSION, RAM_END};
 
 use crate::arch::{Arch, Cpu, CurrentArch, Paging, Platform, Serial};
 
@@ -99,18 +99,26 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
     };
     cmdline::init(boot_info);
     fatal::init();
-    if let Err(err) = mm::init(boot_info) {
-        fail(match err {
+    let skipped = match mm::init(boot_info) {
+        Ok(skipped) => skipped,
+        Err(err) => fail(match err {
             mm::InitError::BadBootInfo => "boot info does not describe this kernel's layout",
             mm::InitError::NoMemoryForPageInfo => "no memory for the page info array",
-        });
-    }
+        }),
+    };
     initrd::init(boot_info);
     log::init();
     CurrentArch::serial().init();
     // A failure of what follows needs the way to reset the machine.
     power::init(boot_info.rsdp_addr);
     CurrentArch::init_kernel_address_space();
+    if skipped != 0 {
+        log!(
+            Warning,
+            "{} KiB of RAM stay unused, past the {RAM_END:#x} that the kernel reaches",
+            skipped / 1024,
+        );
+    }
     display::init(boot_info);
 
     let stats = mm::stats();

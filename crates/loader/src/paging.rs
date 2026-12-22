@@ -1,6 +1,6 @@
 use core::{ptr, slice};
 
-use epitaph_boot::{memory_type_is_ram, MEMORY_TYPE_PAGE_TABLES};
+use epitaph_boot::{memory_type_is_ram, MEMORY_TYPE_PAGE_TABLES, RAM_END};
 use uefi::{
     boot::{self, AllocateType, MemoryType},
     mem::memory_map::MemoryMap,
@@ -10,6 +10,9 @@ use uefi::{
 use crate::arch;
 
 pub(crate) const PAGE_SIZE: u64 = 4096;
+/// Where the loader puts what the kernel reads. The firmware would rather take
+/// the last RAM there is, which may lie past what the kernel reaches.
+pub(crate) const IN_REACH: AllocateType = AllocateType::MaxAddress(RAM_END - 1);
 const ENTRIES_PER_TABLE: usize = 512;
 const ROOT_LEVEL: usize = 4;
 
@@ -47,10 +50,12 @@ impl PageTables {
         Self { root, gib_blocks }
     }
 
-    /// Maps every RAM range of the firmware memory map at `phys + offset`.
+    /// Maps every RAM range of the firmware memory map below `limit` at
+    /// `phys + offset`.
     pub(crate) fn map_ram(
         &mut self,
         memory_map: &impl MemoryMap,
+        limit: u64,
         offset: u64,
         access: Access,
     ) -> Result<(), Status> {
@@ -60,7 +65,10 @@ impl PageTables {
                 continue;
             }
             let start = descriptor.phys_start;
-            let end = start + descriptor.page_count * PAGE_SIZE;
+            let end = (start + descriptor.page_count * PAGE_SIZE).min(limit);
+            if start >= end {
+                continue;
+            }
             run = match run {
                 Some((run_start, run_end)) if run_end == start => Some((run_start, end)),
                 Some((run_start, run_end)) => {
@@ -131,12 +139,8 @@ impl PageTables {
 }
 
 pub(crate) fn allocate_table() -> Result<u64, Status> {
-    let page = boot::allocate_pages(
-        AllocateType::AnyPages,
-        MemoryType(MEMORY_TYPE_PAGE_TABLES),
-        1,
-    )
-    .map_err(|err| err.status())?;
+    let page = boot::allocate_pages(IN_REACH, MemoryType(MEMORY_TYPE_PAGE_TABLES), 1)
+        .map_err(|err| err.status())?;
     unsafe { ptr::write_bytes(page.as_ptr(), 0, PAGE_SIZE as usize) };
     Ok(page.as_ptr() as u64)
 }

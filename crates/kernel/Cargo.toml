@@ -45,6 +45,7 @@ cpio.workspace = true
 cred.workspace = true
 epitaph-boot.workspace = true
 pressure.workspace = true
+ram.workspace = true
 sched.workspace = true
 screen.workspace = true
 spin = { version = "0.9", default-features = false, features = ["once"] }

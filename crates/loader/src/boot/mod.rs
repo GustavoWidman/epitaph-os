@@ -7,9 +7,9 @@ use core::slice;
 
 use epitaph_boot::{
     BootInfo, BOOT_INFO_VERSION, COMMAND_LINE_MAX, MEMORY_TYPE_BOOT_DATA, MEMORY_TYPE_INITRD,
-    MEMORY_TYPE_KERNEL_IMAGE, PHYS_OFFSET, SEED_MAX,
+    MEMORY_TYPE_KERNEL_IMAGE, PHYS_OFFSET, RAM_END, SEED_MAX,
 };
-use uefi::boot::{self, AllocateType, MemoryType};
+use uefi::boot::{self, MemoryType};
 use uefi::mem::memory_map::{MemoryMap as _, MemoryMapMut as _};
 use uefi::proto::loaded_image::LoadedImage;
 use uefi::proto::media::file::{File, FileAttribute, FileInfo, FileMode, RegularFile};
@@ -19,7 +19,7 @@ use uefi::{println, CStr16, Status};
 use crate::{
     arch,
     elf::{self, KernelImage, LoadSegment},
-    paging::{Access, PageTables, PAGE_SIZE},
+    paging::{Access, PageTables, IN_REACH, PAGE_SIZE},
 };
 
 /// The longest path of a file that an option names, with its end.
@@ -59,24 +59,31 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
     let mut tables = PageTables::new(gib_blocks)?;
     let mut memory_map = boot::memory_map(MemoryType::LOADER_DATA).map_err(|err| err.status())?;
     memory_map.sort();
-    tables.map_ram(&memory_map, PHYS_OFFSET, Access::DATA)?;
+    tables.map_ram(&memory_map, RAM_END, PHYS_OFFSET, Access::DATA)?;
     for segment in image.segments() {
         let segment = segment.map_err(|_| Status::LOAD_ERROR)?;
         kernel.map_segment(&mut tables, &segment)?;
     }
     let mut identity = PageTables::with_root(arch::identity_root(tables.root)?, gib_blocks);
-    identity.map_ram(&memory_map, 0, Access::LOADER)?;
+    identity.map_ram(&memory_map, u64::MAX, 0, Access::LOADER)?;
+    // The last map comes to memory that the firmware picks, so the kernel gets
+    // a copy. It may have grown by what was allocated since.
+    let room = memory_map.meta().map_size + 2 * PAGE_SIZE as usize;
+    let copy = allocate_bytes(MemoryType(MEMORY_TYPE_BOOT_DATA), room)?;
     drop(memory_map);
 
     let memory_map = unsafe { boot::exit_boot_services(MemoryType(MEMORY_TYPE_BOOT_DATA)) };
     let meta = memory_map.meta();
+    // One that does not fit has more ranges than any firmware adds here.
+    let map_len = meta.map_size.min(room);
+    copy[..map_len].copy_from_slice(&memory_map.buffer()[..map_len]);
     let boot_info = boot_info_page as *mut BootInfo;
     unsafe {
         boot_info.write(BootInfo {
             version: BOOT_INFO_VERSION,
             memory_map_desc_version: meta.desc_version,
-            memory_map_phys: memory_map.buffer().as_ptr() as u64,
-            memory_map_len: meta.map_size as u64,
+            memory_map_phys: copy.as_ptr() as u64,
+            memory_map_len: map_len as u64,
             memory_map_desc_size: meta.desc_size as u64,
             phys_offset: PHYS_OFFSET,
             kernel_phys_base: kernel.phys_base,
@@ -252,7 +259,7 @@ fn find_rsdp() -> u64 {
 }
 
 fn allocate(memory_type: MemoryType, pages: u64) -> Result<u64, Status> {
-    boot::allocate_pages(AllocateType::AnyPages, memory_type, pages as usize)
+    boot::allocate_pages(IN_REACH, memory_type, pages as usize)
         .map(|page| page.as_ptr() as u64)
         .map_err(|err| err.status())
 }
