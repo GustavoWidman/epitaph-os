@@ -5,7 +5,7 @@
 
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cases::identity::{become_user, expect};
 use cases::namespaces::must;
@@ -529,12 +529,23 @@ fn answers(fork: &Fork, to: &str, set_up: impl Fn(&UdpSocket)) -> Option<&'stati
     });
     let socket = must(fork.here.on(|| UdpSocket::bind(any)), "a client");
     set_up(&socket);
-    must(socket.send_to(b"who", (to, PORT)), "a question");
+    let port = must(socket.local_addr(), "the client's port").port();
+    let mut asked: Option<Instant> = None;
     let mut answer = None;
+    // A datagram may get lost, for example while the neighbour is looked up.
     eventually("a question at one of the two", || {
+        if asked.is_none_or(|at| at.elapsed() >= Duration::from_millis(100)) {
+            must(socket.send_to(b"who", (to, PORT)), "a question");
+            asked = Some(Instant::now());
+        }
+        // One that an earlier client sent may still come.
+        let is_ours = |server: &UdpSocket| {
+            let from = server.recv_from(&mut [0; 8]);
+            from.is_ok_and(|(_, from)| from.port() == port)
+        };
         answer = servers
             .iter()
-            .find(|(_, server)| server.recv_from(&mut [0; 8]).is_ok())
+            .find(|(_, server)| is_ours(server))
             .map(|(name, _)| *name);
         answer.is_some()
     });
