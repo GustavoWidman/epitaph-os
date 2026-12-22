@@ -416,60 +416,49 @@ pub(super) fn modify(
         ("/", [c @ (b'#' | b'%'), rest @ ..]) => (Some(*c), rest),
         _ => (None, pat),
     };
-    let matches = |s: &[u8]| unit::pattern::matches_bytes(pat, s);
+    let pattern = unit::pattern::Pattern::new(pat);
     if op.starts_with(['#', '%']) {
-        for i in 0..=bytes.len() {
-            let len = if op.len() == 2 { bytes.len() - i } else { i };
-            let (candidate, rest) = if op.starts_with('#') {
-                bytes.split_at(len)
-            } else {
-                let (a, b) = bytes.split_at(bytes.len() - len);
-                (b, a)
-            };
-            if matches(candidate) {
-                return Ok(OsStr::from_bytes(rest).into());
-            }
-        }
-        return Ok(value.into());
+        let longest = op.len() == 2;
+        let rest = if op.starts_with('#') {
+            &bytes[pattern.prefix(bytes, longest).unwrap_or(0)..]
+        } else {
+            &bytes[..bytes.len() - pattern.suffix(bytes, longest).unwrap_or(0)]
+        };
+        return Ok(OsStr::from_bytes(rest).into());
     }
     if pat.is_empty() && anchor.is_none() {
         return Ok(value.into());
     }
     let mut out = Vec::new();
     let mut at = 0;
-    while at < bytes.len() || at == 0 || (at == bytes.len() && anchor == Some(b'%')) {
-        let end = if anchor == Some(b'%') {
-            matches(&bytes[at..]).then_some(bytes.len())
-        } else if pat.iter().any(|c| b"*?[\\".contains(c)) {
-            (at..=bytes.len()).rev().find(|i| matches(&bytes[at..*i]))
-        } else {
-            bytes[at..].starts_with(pat).then_some(at + pat.len())
+    loop {
+        let rest = &bytes[at..];
+        let found = match anchor {
+            Some(b'#') => pattern.prefix(rest, true).map(|end| (0, end)),
+            Some(_) => pattern
+                .suffix(rest, true)
+                .map(|size| (rest.len() - size, rest.len())),
+            None => pattern.find(rest),
         };
-        if let Some(end) = end {
-            let mut chars = replacement.as_bytes().iter().copied().peekable();
-            while let Some(c) = chars.next() {
-                if c == b'\\' && matches!(chars.peek(), Some(b'&' | b'\\')) {
-                    out.push(chars.next().unwrap());
-                } else if c == b'&' {
-                    out.extend_from_slice(&bytes[at..end]);
-                } else {
-                    out.push(c);
-                }
-            }
-            if op == "/" {
-                at = end;
-                break;
-            }
-            if end > at {
-                at = end;
-                continue;
+        let Some((start, end)) = found else {
+            break;
+        };
+        // An empty match is only one in an empty value or at an anchor.
+        out.extend_from_slice(&rest[..start]);
+        let mut chars = replacement.as_bytes().iter().copied().peekable();
+        while let Some(c) = chars.next() {
+            if c == b'\\' && matches!(chars.peek(), Some(b'&' | b'\\')) {
+                out.extend(chars.next());
+            } else if c == b'&' {
+                out.extend_from_slice(&rest[start..end]);
+            } else {
+                out.push(c);
             }
         }
-        if at == bytes.len() || anchor == Some(b'#') {
+        at += end;
+        if op == "/" || at == bytes.len() {
             break;
         }
-        out.push(bytes[at]);
-        at += 1;
     }
     out.extend_from_slice(&bytes[at..]);
     Ok(OsString::from_vec(out))
