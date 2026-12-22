@@ -172,6 +172,20 @@ fn a_socket_that_waits_to_be_stopped_turns_connections_away() {
 }
 
 #[test]
+fn flush_pending_drops_what_a_service_left_unread() {
+    let mut world = World::new(&[
+        ("a.socket", &socket("ListenStream=/run/a\nFlushPending=yes")),
+        ("a.service", DAEMON),
+    ]);
+    world.start("a.socket");
+    world.connect("a.socket");
+    world.flushed.clear();
+    world.exit("a.service", Exit::SUCCESS);
+    assert_eq!(world.state("a.socket"), "active (listening)");
+    assert_eq!(world.flushed, ["a.socket"]);
+}
+
+#[test]
 fn a_socket_whose_commands_fail_or_hang_does_not_come_up() {
     let mut world = World::new(&[
         (
