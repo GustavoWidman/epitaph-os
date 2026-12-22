@@ -220,3 +220,45 @@ fn halt_poweroff_and_reboot_have_their_own_options() {
         Err("unrecognized option '-z'".to_string())
     );
 }
+
+#[test]
+fn what_this_manager_has_not_is_named() {
+    for (text, what) in [
+        ("freeze a", "freeze"),
+        ("thaw a", "freeze"),
+        ("clean a --what=state", "clean"),
+        ("bind a /x /y", "mounts into a running unit"),
+        ("mount-image a /x /y", "mounts into a running unit"),
+        ("log-level", "log level to read or set"),
+        ("service-log-level a debug", "log level to read or set"),
+        ("log-target journal", "log target to read or set"),
+        (
+            "service-watchdogs no",
+            "switch for the watchdogs of services",
+        ),
+        ("enqueue-marked", "units marked for a restart"),
+        ("kill --kill-value=3 a", "value to send with a signal"),
+        (
+            "--kill-value 3 kill -s HUP a",
+            "value to send with a signal",
+        ),
+        (
+            "kill -s HUP --kill-subgroup=/x a",
+            "way to signal a part of a unit",
+        ),
+        ("list-jobs --after", "record of which job waits for which"),
+        ("--before list-jobs", "record of which job waits for which"),
+    ] {
+        let arguments = words(text);
+        assert_eq!(
+            systemctl::parse(&arguments).unwrap_err(),
+            format!("This manager has no {what}."),
+            "{text}"
+        );
+        // systemd's client would only be told of an unknown method.
+        assert!(!systemctl::lacks(&arguments), "{text}");
+    }
+    for text in ["kill -s HUP a", "list-dependencies --before a", "enable a"] {
+        assert!(systemctl::lacks(&words(text)), "{text}");
+    }
+}
