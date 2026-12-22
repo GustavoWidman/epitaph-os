@@ -37,7 +37,7 @@ use super::{
     settings,
     stats::Stat,
     udp::{copy_out, Inbox, Message, Received, RecvFlags, DEFAULT_BUFFER},
-    Arrival, Asked, Common, Family, Owner, Queue, Sender,
+    Arrival, Asked, Common, Family, Owner, Path, Queue, Seen, Sender,
 };
 use crate::{
     fs::nameless::socket_inode,
@@ -119,7 +119,7 @@ pub fn complaint(
     }
     let sender = Sender {
         device: flow.oif,
-        ..Sender::default()
+        ..Sender::machine()
     };
     Some((packet, sender))
 }
@@ -282,7 +282,7 @@ pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
             } else {
                 0
             },
-            ..Sender::default()
+            ..Sender::machine()
         };
         return send(route, reply, payload, sender, out);
     }
@@ -791,7 +791,7 @@ impl RawSocket {
     /// socket's protocol; as `asked`. A ping socket sends echo requests
     /// only, with its own ident.
     pub fn send(&self, data: &[u8], to: Option<SocketAddr>, asked: &Asked) -> Result<usize, Errno> {
-        let (local, dst, options, hdrincl) = {
+        let (local, dst, options, hdrincl, seen) = {
             let state = self.state.lock();
             let dst = match to {
                 Some(to) => super::destination(to).ip(),
@@ -799,7 +799,8 @@ impl RawSocket {
             };
             let source = asked.source.filter(|source| !source.is_unspecified());
             let options = asked.over(state.options);
-            (source.or(state.local), dst, options, state.hdrincl)
+            let seen = state.options.seen(state.local);
+            (source.or(state.local), dst, options, state.hdrincl, seen)
         };
         if dst.is_ipv6() != (self.family == Family::V6) {
             return Err(Errno::EINVAL);
@@ -824,14 +825,12 @@ impl RawSocket {
                     return Err(Errno::EMSGSIZE);
                 }
                 let mut out = Queue::new(&self.net);
-                out.send_from(
-                    Packet::from_wire(Bytes::copy_from(data)),
-                    options.sender(&path, Some(self.group.clone()), &self.groups),
-                );
+                let sender = self.sender(&options, &path, seen);
+                out.send_from(Packet::from_wire(Bytes::copy_from(data)), sender);
                 out.send()?;
                 return Ok(data.len());
             }
-            return self.send_whole(data, options);
+            return self.send_whole(data, options, seen);
         }
         let flow = self.flow(&options, local, dst);
         let path = options.path(&self.net, flow)?;
@@ -855,7 +854,7 @@ impl RawSocket {
             dont_fragment: whole,
             offload: false,
         };
-        let sender = options.sender(&path, Some(self.group.clone()), &self.groups);
+        let sender = self.sender(&options, &path, seen);
         let mut out = Queue::new(&self.net);
         if self.is_icmp() {
             if data.len() < icmp::HEADER {
@@ -877,10 +876,18 @@ impl RawSocket {
         Ok(data.len())
     }
 
+    /// What sends a packet with `options` for a socket that rules see as `seen`.
+    fn sender(&self, options: &Common, path: &Path, seen: Seen) -> Sender {
+        Sender {
+            socket: Some(seen),
+            ..options.sender(path, Some(self.group.clone()), &self.groups)
+        }
+    }
+
     /// Sends `data`, an IPv4 datagram with its header, filling in the
     /// total length, the checksum, an id and a source the header leaves
     /// zero, as Linux's `IP_HDRINCL` does.
-    fn send_whole(&self, data: &[u8], options: Common) -> Result<usize, Errno> {
+    fn send_whole(&self, data: &[u8], options: Common, seen: Seen) -> Result<usize, Errno> {
         let invalid = || Errno::EINVAL;
         if data.len() < ipv4::HEADER || data.len() > 65_535 {
             return Err(invalid());
@@ -914,10 +921,7 @@ impl RawSocket {
         let rest = Payload::from_bytes(Bytes::copy_from(&data[head.len()..]));
         let packet = Packet::new(&head, rest, Checksum::Unchecked);
         let mut out = Queue::new(&self.net);
-        out.send_from(
-            packet,
-            options.sender(&path, Some(self.group.clone()), &self.groups),
-        );
+        out.send_from(packet, self.sender(&options, &path, seen));
         out.send()?;
         Ok(data.len())
     }

@@ -174,6 +174,7 @@ pub(super) fn pass(
         ethernet: Some(&frame.header),
         owner: None,
         groups: &[],
+        sender: None,
     };
     let dst = datagram.dst;
     let verdict = out.pass(config, crossing, &mut datagram, meta);

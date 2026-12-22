@@ -355,11 +355,17 @@ impl Device for Link {
 pub struct Machine<'a> {
     net: &'a Net,
     config: &'a Config,
+    /// What the packet comes from.
+    sender: Option<Found>,
 }
 
 impl<'a> Machine<'a> {
     pub fn of(net: &'a Net, config: &'a Config) -> Machine<'a> {
-        Machine { net, config }
+        Machine {
+            net,
+            config,
+            sender: None,
+        }
     }
 }
 
@@ -440,6 +446,10 @@ impl context::Host for Machine<'_> {
         link.map_or([0; 16], |link| link.interface.name.padded())
     }
 
+    fn sender(&self) -> Option<Found> {
+        self.sender
+    }
+
     fn socket(&self, datagram: &Datagram, device: u32) -> Option<Found> {
         let front = datagram.upper_front();
         let port = |at: usize| u16::from_be_bytes([front[at], front[at + 1]]);
@@ -448,16 +458,11 @@ impl context::Host for Machine<'_> {
         }
         let remote = SocketAddr::new(datagram.src, port(0));
         let local = SocketAddr::new(datagram.dst, port(2));
-        let (options, bound) = match datagram.protocol {
-            ip::TCP => tcp::socket_for(self.net, local, remote, device)?,
-            ip::UDP => udp::socket_for(self.net, local, remote, device)?,
-            _ => return None,
-        };
-        Some(Found {
-            transparent: options.transparent,
-            mark: options.mark,
-            wildcard: bound.is_none_or(|address| address.is_unspecified()),
-        })
+        match datagram.protocol {
+            ip::TCP => tcp::socket_for(self.net, local, remote, device),
+            ip::UDP => udp::socket_for(self.net, local, remote, device),
+            _ => None,
+        }
     }
 
     fn arp_reply(&self, device: u32, message: &net::wire::arp::Message) {
@@ -510,6 +515,8 @@ pub struct Crossing<'a> {
     pub owner: Option<(u32, u32)>,
     /// The supplementary groups of that socket.
     pub groups: &'a [u32],
+    /// What else rules see of it.
+    pub sender: Option<Found>,
 }
 
 impl<'a> Crossing<'a> {
@@ -521,6 +528,7 @@ impl<'a> Crossing<'a> {
             ethernet,
             owner: None,
             groups: &[],
+            sender: None,
         }
     }
 }
@@ -579,7 +587,10 @@ impl Queue<'_> {
             header.emit(&mut bytes);
             &mut bytes[..header.len()]
         });
-        let machine = Machine::of(self.net, config);
+        let machine = Machine {
+            sender: crossing.sender,
+            ..Machine::of(self.net, config)
+        };
         let mut context = Context {
             hook: crossing.hook,
             ethertype: match datagram.dst {

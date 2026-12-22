@@ -73,6 +73,9 @@ pub struct Machine {
     pub lines: RefCell<Vec<String>>,
     /// NFLOG group and optional rule copy limit in bytes.
     pub copies: RefCell<Vec<(u16, Option<u32>)>>,
+    /// The sockets that a packet comes from and is for.
+    pub sender: Cell<Option<Socket>>,
+    pub receiver: Cell<Option<Socket>>,
 }
 
 pub const ROUTER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
@@ -86,6 +89,8 @@ impl Machine {
             random: Cell::new(1),
             lines: RefCell::default(),
             copies: RefCell::default(),
+            sender: Cell::default(),
+            receiver: Cell::default(),
         }
     }
 
@@ -177,8 +182,12 @@ impl Host for Machine {
         }
     }
 
+    fn sender(&self) -> Option<Socket> {
+        self.sender.get()
+    }
+
     fn socket(&self, _: &Datagram, _: u32) -> Option<Socket> {
-        None
+        self.receiver.get()
     }
 
     fn nflog(&self, _: &Context, group: u16, _: &[u8], length: Option<u32>) {

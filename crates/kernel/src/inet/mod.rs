@@ -43,7 +43,7 @@ use core::{
     time::Duration,
 };
 
-use ::filter::context::{Hook, Meta};
+use ::filter::context::{Hook, Meta, Socket as Seen, Whole};
 use abi::Errno;
 use net::{
     bytes::Checksum,
@@ -437,6 +437,18 @@ impl Common {
             suppress_loop: !self.multicast.looping,
             suppress_loop6: !self.multicast6.looping,
             own_mtu: self.discover >= Discover::Probe,
+            socket: None,
+        }
+    }
+
+    /// What rules see of a whole socket that is bound to `address`.
+    fn seen(&self, address: Option<IpAddr>) -> Seen {
+        Seen {
+            transparent: self.transparent,
+            whole: Some(Whole {
+                mark: self.mark,
+                wildcard: address.is_none_or(|address| address.is_unspecified()),
+            }),
         }
     }
 
@@ -821,6 +833,9 @@ pub struct Sender {
     /// The supplementary groups that owner had, sorted: none as well while no
     /// rule looks at them.
     pub groups: Option<Arc<[u32]>>,
+    /// What else rules see of its socket, whose mark another call than this
+    /// one set.
+    pub socket: Option<Seen>,
     /// The packet was built for this machine, as the configuration of this
     /// generation had it, so it takes no route. Under another the input path
     /// looks whether the address is still there.
@@ -831,6 +846,24 @@ pub struct Sender {
     /// family.
     pub suppress_loop: bool,
     pub suppress_loop6: bool,
+}
+
+impl Sender {
+    /// What the machine says of itself. Linux has sockets for that, which are
+    /// bound to no address and have no mark, and rules see them.
+    fn machine() -> Sender {
+        let whole = Whole {
+            mark: 0,
+            wildcard: true,
+        };
+        Sender {
+            socket: Some(Seen {
+                transparent: false,
+                whole: Some(whole),
+            }),
+            ..Sender::default()
+        }
+    }
 }
 
 /// Packets a call sends, delivered by [`Queue::flush`] once the call holds
@@ -1114,6 +1147,7 @@ fn output_filtered(
         ethernet: None,
         owner: sender.owner.map(|owner| (owner.uid, owner.gid)),
         groups: sender.groups.as_deref().unwrap_or_default(),
+        sender: sender.socket,
     };
     if out.is_filtered(Hook::Output, v6) {
         match out.pass(config, crossing, &mut datagram, meta) {

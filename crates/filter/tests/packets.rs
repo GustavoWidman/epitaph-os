@@ -11,7 +11,7 @@ use common::{
     OUTSIDE, RETURN, ROUTER, RST, SYN,
 };
 use filter::{
-    context::{family, Hook, Meta, Reject, State},
+    context::{family, Hook, Meta, Reject, Socket, State, Whole},
     hooks::Outcome,
     wire::Put,
 };
@@ -797,4 +797,45 @@ fn a_mark_goes_to_the_connection_and_back() {
         world.forward(&mut packet, &INSIDE, &OUTSIDE),
         Outcome::Accept
     );
+}
+
+#[test]
+fn a_socket_is_looked_up_only_for_what_came_by_an_interface() {
+    const MARK: u32 = 1;
+    let mark = expression("socket", |out| {
+        out.be32(1, MARK);
+        out.be32(2, 1);
+    });
+    let rule = [mark, equals(&7u32.to_ne_bytes()), verdict(DROP, None)];
+    let mut world = World::new();
+    world.load(
+        &Batch::new(family::IPV4)
+            .table()
+            .base("in", "filter", (hook::INPUT, 0), ACCEPT)
+            .rule("in", &rule)
+            .base("out", "filter", (hook::OUTPUT, 0), ACCEPT)
+            .rule("out", &rule)
+            .end(),
+    );
+    let marked = |mark, whole: bool| Socket {
+        transparent: false,
+        whole: whole.then_some(Whole {
+            mark,
+            wildcard: false,
+        }),
+    };
+    let passes = |hook, iif, oif| {
+        let mut packet = datagram(udp(client(1000), server(53), b"a"));
+        world.hook(hook, &mut packet, &mut Meta::default(), iif, oif) == Outcome::Accept
+    };
+    let arrives = || passes(Hook::Input, Some(&INSIDE), None);
+    let leaves = || passes(Hook::Output, None, Some(&OUTSIDE));
+
+    world.machine.receiver.set(Some(marked(7, true)));
+    assert!(!arrives());
+    assert!(leaves(), "the receiver's socket is not the sender's");
+    world.machine.sender.set(Some(marked(7, true)));
+    assert!(!leaves());
+    world.machine.sender.set(Some(marked(7, false)));
+    assert!(leaves(), "a connection in its handshake has no mark");
 }

@@ -32,7 +32,7 @@ use vfs::{FileOps, OpenFile, OwnedInode, PollEvents, PollHead};
 
 use super::{
     destination, diag::Shown, filter::Filter, ports::Entry, stats::Stat, Arrival, Asked, Common,
-    Family, Owner, Queue,
+    Family, Owner, Queue, Seen,
 };
 use crate::{
     fs::nameless::socket_inode,
@@ -657,6 +657,7 @@ impl UdpSocket {
         } else {
             None
         };
+        let seen = state.options.seen(state.local.map(|local| local.ip()));
         drop(state);
         if verdict == Some(false) {
             return Err(Errno::EPERM);
@@ -667,6 +668,7 @@ impl UdpSocket {
             &self.groups,
         );
         sender.checked = verdict.is_some();
+        sender.socket = Some(seen);
         let (src_port, dst_port) = (src.port(), dst.port());
         let mut header = [0u8; udp::HEADER];
         udp::Header {
@@ -1012,16 +1014,11 @@ impl UdpSocket {
 
 /// The options and the own address of the socket that a datagram from
 /// `remote` to `local` on interface `index` is for.
-pub fn socket_for(
-    net: &Net,
-    local: SocketAddr,
-    remote: SocketAddr,
-    index: u32,
-) -> Option<(Common, Option<IpAddr>)> {
+pub fn socket_for(net: &Net, local: SocketAddr, remote: SocketAddr, index: u32) -> Option<Seen> {
     let ports = &net.inet.udp;
     let socket = ports.lookup(local.port(), local.ip(), remote, Some(index), |_| true)?;
     let state = socket.state.lock();
-    Some((state.options, state.local.map(|local| local.ip())))
+    Some(state.options.seen(state.local.map(|local| local.ip())))
 }
 
 /// A datagram arriving for UDP.
