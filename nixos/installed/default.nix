@@ -60,8 +60,16 @@ let
         ExecStop = "${entries} ${efi} stop";
       };
       script = ''
+        # In emergency mode multi-user.target is gone, and this starts all the
+        # same, as nothing is left to wait for.
+        up() {
+          systemctl is-active --quiet local-fs.target &&
+            systemctl is-active --quiet multi-user.target &&
+            ! systemctl is-active --quiet emergency.target &&
+            ! systemctl is-active --quiet rescue.target
+        }
         # The kernel's deadline ends this when the check never passes.
-        until ${pkgs.writeShellScript "epitaph-check" "set -eu\n${cfg.confirm}"}; do
+        until up && ${pkgs.writeShellScript "epitaph-check" "set -eu\n${cfg.confirm}"}; do
           sleep 2
         done
         ${entries} ${efi} confirm
@@ -198,7 +206,8 @@ in
       type = lib.types.lines;
       description = ''
         Shell commands that check a boot after `multi-user.target`. They run
-        until they succeed, which confirms the boot. The module's own wait for
+        until they succeed, which confirms the boot. A boot in rescue or
+        emergency mode is never confirmed. The module's own commands wait for
         the network and for OpenSSH, if the configuration has them. A definition
         adds commands after those, and one with `lib.mkForce` replaces them.
       '';

@@ -106,6 +106,8 @@ impl Life {
                 End::Shutdown("panics"),
                 End::Failure("a target that never comes", "epitaph-root: mounted", 30),
                 End::Shutdown("waits"),
+                End::Failure("a mount that fails", "You are in emergency mode", 40),
+                End::Shutdown("unmounted"),
                 End::Shutdown("stays"),
                 End::Shutdown("uncounted"),
                 End::Shutdown("back"),
