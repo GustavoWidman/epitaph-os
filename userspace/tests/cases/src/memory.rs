@@ -247,7 +247,8 @@ pub fn kib(file: &str, name: &str) -> u64 {
     kib_in(&format!("/proc/self/{file}"), name)
 }
 
-fn kib_in(path: &str, name: &str) -> u64 {
+/// The value of `name` in the file at `path`, in kB.
+pub fn kib_in(path: &str, name: &str) -> u64 {
     let text = std::fs::read_to_string(path)
         .unwrap_or_else(|err: io::Error| fail(format!("{path}: {err}")));
     text.lines()
