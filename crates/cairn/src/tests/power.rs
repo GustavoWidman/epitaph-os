@@ -10,7 +10,7 @@ struct Node {
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
-struct State {
+pub(super) struct State {
     /// Each name with what is behind it. A slash stands for the second
     /// directory.
     files: BTreeMap<u8, Node>,
@@ -19,7 +19,7 @@ struct State {
 }
 
 impl State {
-    fn data(&self, name: u8) -> Option<&Vec<u8>> {
+    pub fn data(&self, name: u8) -> Option<&Vec<u8>> {
         self.files.get(&name).map(|node| &node.data)
     }
 
@@ -58,17 +58,17 @@ impl State {
     }
 }
 
-struct Rng(u64);
+pub(super) struct Rng(pub u64);
 
 impl Rng {
-    fn below(&mut self, n: usize) -> usize {
+    pub fn below(&mut self, n: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         self.0 as usize % n
     }
 
-    fn data(&mut self) -> Vec<u8> {
+    pub fn data(&mut self) -> Vec<u8> {
         let len = match self.below(5) {
             0 => self.below(BLOCK),
             1 => self.below(20 * 1024),
@@ -190,11 +190,36 @@ fn state(fs: &mut Volume<impl Device>) -> Result<State> {
     Ok(state)
 }
 
-struct Sim {
+/// What the disk was told since the last flush.
+enum Request {
+    Write(u64, Vec<u8>),
+    /// A discard that is over.
+    Discard(u32, u32),
+}
+
+/// What a discarded block reads as.
+static WIPED: [u8; BLOCK] = [0xa5; BLOCK];
+
+impl Request {
+    fn apply(&self, image: &mut Image) -> Result<()> {
+        match self {
+            Self::Write(sector, bytes) => image.write_sectors(*sector, bytes),
+            Self::Discard(block, count) => {
+                (*block..block + count).try_for_each(|block| image.write(block, &WIPED))
+            }
+        }
+    }
+}
+
+pub(super) struct Sim {
     stable: Image,
-    queue: Vec<(u64, Vec<u8>)>,
+    queue: Vec<Request>,
+    /// Runs of the discards under way.
+    discarding: Vec<(u32, u32)>,
+    /// Leaves out the cuts.
+    pub unchecked: bool,
     // First is the last completed barrier, last includes the operation in flight.
-    states: Vec<State>,
+    pub states: Vec<State>,
     rng: Rng,
     cuts: usize,
 }
@@ -202,8 +227,8 @@ struct Sim {
 impl Sim {
     fn ordered(&self) -> Result<Image> {
         let mut image = self.stable.clone();
-        for (sector, bytes) in &self.queue {
-            image.write_sectors(*sector, bytes)?;
+        for request in &self.queue {
+            request.apply(&mut image)?;
         }
         Ok(image)
     }
@@ -218,7 +243,13 @@ impl Sim {
             if self.rng.below(2) == 0 {
                 continue;
             }
-            let (sector, bytes) = &self.queue[i];
+            let (sector, bytes) = match &self.queue[i] {
+                Request::Write(sector, bytes) => (sector, bytes),
+                discard => {
+                    discard.apply(&mut image)?;
+                    continue;
+                }
+            };
             let tear = self.rng.below(4) == 0;
             for (j, buf) in bytes.chunks(SECTOR).enumerate() {
                 if !tear || self.rng.below(2) == 0 {
@@ -230,13 +261,24 @@ impl Sim {
     }
 
     fn cut(&mut self) -> Result<()> {
+        if self.unchecked {
+            return Ok(());
+        }
         self.cuts += 1;
         for scenario in 0..4 {
-            let image = match scenario {
+            let mut image = match scenario {
                 0 => self.stable.clone(),
                 1 => self.ordered()?,
                 _ => self.torn()?,
             };
+            // A discard under way has come to any of its blocks.
+            for &(block, count) in &self.discarding {
+                for block in block..block + count {
+                    if scenario == 1 || self.rng.below(2) == 0 {
+                        image.write(block, &WIPED)?;
+                    }
+                }
+            }
             let recovered = recover(image).and_then(|mut fs| state(&mut fs));
             assert!(
                 recovered.as_ref().is_ok_and(|s| self.states.contains(s)),
@@ -244,11 +286,19 @@ impl Sim {
                 self.cuts,
                 recovered.err()
             );
-            if self.queue.is_empty() {
+            if self.queue.is_empty() && self.discarding.is_empty() {
                 break;
             }
         }
         Ok(())
+    }
+
+    fn is_discarding(&self, sector: u64, bytes: usize) -> bool {
+        let n = u64::from(SECTORS);
+        let end = sector + (bytes / SECTOR) as u64;
+        self.discarding.iter().any(|&(block, count)| {
+            sector < u64::from(block + count) * n && u64::from(block) * n < end
+        })
     }
 }
 
@@ -258,6 +308,7 @@ impl Device for Sim {
     }
 
     fn read_sectors(&mut self, sector: u64, data: &mut [u8]) -> Result<()> {
+        assert!(!self.is_discarding(sector, data.len()));
         if self.queue.is_empty() {
             return self.stable.read_sectors(sector, data);
         }
@@ -265,17 +316,31 @@ impl Device for Sim {
     }
 
     fn write_sectors(&mut self, sector: u64, data: &[u8]) -> Result<()> {
+        assert!(!self.is_discarding(sector, data.len()));
         self.cut()?;
-        self.queue.push((sector, data.to_vec()));
+        self.queue.push(Request::Write(sector, data.to_vec()));
         self.cut()
     }
 
     fn flush(&mut self) -> Result<()> {
         self.cut()?;
-        for (sector, data) in self.queue.drain(..) {
-            self.stable.write_sectors(sector, &data)?;
+        for request in self.queue.drain(..) {
+            request.apply(&mut self.stable)?;
         }
         Ok(())
+    }
+
+    fn discard(&mut self, runs: &[(u32, u32)]) -> Result<()> {
+        assert!(self.discarding.is_empty());
+        self.discarding = runs.to_vec();
+        self.cut()
+    }
+
+    fn finish_discards(&mut self) {
+        let over = self.discarding.drain(..);
+        self.queue
+            .extend(over.map(|(block, count)| Request::Discard(block, count)));
+        self.cut().unwrap();
     }
 }
 
@@ -288,7 +353,7 @@ fn parent(fs: &Volume<impl Device>, name: u8) -> Result<u64> {
     }
 }
 
-enum Op {
+pub(super) enum Op {
     Store,
     Create(Vec<u8>),
     Append(Vec<u8>),
@@ -307,7 +372,7 @@ enum Op {
     Checkpoint,
 }
 
-fn step(fs: &mut Volume<Sim>, name: u8, op: Op) -> Result<()> {
+pub(super) fn step(fs: &mut Volume<Sim>, name: u8, op: Op) -> Result<()> {
     let mut next = fs.disk.states.last().unwrap().clone();
     match &op {
         Op::Store => next.create(b'/', Vec::new()),
@@ -399,7 +464,7 @@ fn step(fs: &mut Volume<Sim>, name: u8, op: Op) -> Result<()> {
     Ok(())
 }
 
-fn volume(seed: u64, blocks: u32, wrap: bool) -> Result<Volume<Sim>> {
+pub(super) fn volume(seed: u64, blocks: u32, wrap: bool) -> Result<Volume<Sim>> {
     let mut fs = format_disk(Image {
         capacity: BASE + blocks,
         blocks: BTreeMap::new(),
@@ -411,6 +476,8 @@ fn volume(seed: u64, blocks: u32, wrap: bool) -> Result<Volume<Sim>> {
     mount(Sim {
         stable: fs.disk,
         queue: Vec::new(),
+        discarding: Vec::new(),
+        unchecked: false,
         states: vec![State::default()],
         rng: Rng(seed ^ 0x9e3779b97f4a7c15),
         cuts: 0,
