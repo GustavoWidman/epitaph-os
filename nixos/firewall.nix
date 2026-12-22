@@ -47,22 +47,12 @@ let
     && cfg.package.outPath == pkgs.iptables.outPath
     && !(builtins.elem "--disable-nftables" (cfg.package.configureFlags or [ ]))
     && stock;
-  protect = "${firewall}/nft -f ${firewall}/fallback.nft";
-  release = "${firewall}/nft delete table inet epitaph-fallback";
-  firewall = pkgs.runCommandLocal "epitaph-firewall" { } ''
-    mkdir "$out"
-    ln -s ${pkgs.nftables}/bin/nft "$out/nft"
-    ${lib.optionalString (!iptables) ''
-      # Both includes are private to the NixOS module. Check the preamble
-      # before removing the runtime include, leaving user rules untouched.
-      head -n 5 ${rules} > header
-      grep -Fx '#! ${pkgs.nftables}/bin/nft -f' header
-      test "$(sed -n '3p' header)" = 'include "/run/nftables/deletions.nft"'
-      deletions=$(sed -n '5s|^include "\(/nix/store/[^/]*-nftables-deletions\)"$|\1|p' header)
-      cp "$deletions" "$out/deletions.nft"
-      sed '3d' ${rules} > "$out/ruleset.nft"
-    ''}
-    cat > "$out/fallback.nft" <<'EOF'
+  # The commands name nothing but nft and these rules. A switch reloads the
+  # firewall when its unit changes, which should only follow from a rule.
+  nftables = "${pkgs.nftables}/bin/nft";
+  protect = "${nftables} -f ${fallback}";
+  release = "${nftables} delete table inet epitaph-fallback";
+  fallback = pkgs.writeText "epitaph-fallback.nft" ''
     table inet epitaph-fallback
     delete table inet epitaph-fallback
     table inet epitaph-fallback {
@@ -75,7 +65,21 @@ let
         type filter hook forward priority filter; policy drop;
       }
     }
-    EOF
+  '';
+  firewall = pkgs.runCommandLocal "epitaph-firewall" { } ''
+    mkdir "$out"
+    ln -s ${nftables} "$out/nft"
+    ${lib.optionalString (!iptables) ''
+      # Both includes are private to the NixOS module. Check the preamble
+      # before removing the runtime include, leaving user rules untouched.
+      head -n 5 ${rules} > header
+      grep -Fx '#! ${pkgs.nftables}/bin/nft -f' header
+      test "$(sed -n '3p' header)" = 'include "/run/nftables/deletions.nft"'
+      deletions=$(sed -n '5s|^include "\(/nix/store/[^/]*-nftables-deletions\)"$|\1|p' header)
+      cp "$deletions" "$out/deletions.nft"
+      sed '3d' ${rules} > "$out/ruleset.nft"
+    ''}
+    cp ${fallback} "$out/fallback.nft"
     ${lib.optionalString nft.checkRuleset ''
       export NIX_REDIRECTS=${lib.escapeShellArg (lib.concatStringsSep ":"
         (lib.mapAttrsToList (n: v: "${n}=${v}") nft.checkRulesetRedirects))}
@@ -123,7 +127,7 @@ in
           # Stop should open the machine even after a failed reload. Add
           # and delete in one batch so a missing table is also a success.
           ExecStop = lib.mkAfter [
-            ''${firewall}/nft "add table inet epitaph-fallback; delete table inet epitaph-fallback"''
+            ''${nftables} "add table inet epitaph-fallback; delete table inet epitaph-fallback"''
           ];
           ExecReload = lib.mkBefore [ protect ];
         }
