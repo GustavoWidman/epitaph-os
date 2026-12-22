@@ -441,8 +441,10 @@ fn empty(area: &Area) -> Result<(), Errno> {
 fn frame_to_read_into() -> Option<PhysAddr> {
     const AT_ONCE: u64 = 64;
     while frame::shortage() > 0 {
-        let taken = crate::cgroup::memory::reclaim_files(AT_ONCE);
-        if taken == 0 && super::reclaim(None, AT_ONCE) == 0 {
+        let is_none_left = crate::cgroup::memory::reclaim_files(AT_ONCE) == 0
+            && super::reclaim(None, AT_ONCE) == 0
+            && fs::caches::drop_all_unused(AT_ONCE as usize) == 0;
+        if is_none_left {
             return None;
         }
     }

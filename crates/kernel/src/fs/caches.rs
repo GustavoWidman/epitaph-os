@@ -3,12 +3,12 @@
 //! memory runs low.
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use vfs::PAGE_SIZE;
 
 use super::{cairn, clock::Clocked, ext4, vfat};
-use crate::{cgroup::memory::Account, mm};
+use crate::{cgroup::memory::Account, mm, time};
 
 const PAGE: u64 = PAGE_SIZE as u64;
 
@@ -42,13 +42,60 @@ pub(super) fn make_room(pages: usize) {
     if stats.free_bytes > stats.total_bytes / 32 {
         return;
     }
-    let want = pages.clamp(LEAST_ROOM, MOST_ROOM);
-    let mut visits = want * VISITS;
+    sweep(pages.clamp(LEAST_ROOM, MOST_ROOM));
+}
+
+/// Drops up to `want` clean pages that no one maps and that were not used
+/// since the last sweep came by. Looks at some for each that it wants, from
+/// where that one ended, and returns how many it dropped.
+fn sweep(want: usize) -> usize {
+    let mut visits = want.saturating_mul(VISITS);
     let dropped = ext4::sweep(want, &mut visits);
-    if dropped < want {
-        cairn::sweep(want - dropped, &mut visits);
+    match want - dropped.min(want) {
+        0 => dropped,
+        left => dropped + cairn::sweep(left, &mut visits),
     }
 }
+
+/// Drops up to about `want` pages for a machine short of memory of what
+/// nobody uses: clean pages of files that no one maps, then what is known of
+/// files. Returns how many went. Waits for spin locks only.
+pub fn drop_all_unused(want: usize) -> usize {
+    let dropped = reclaim_of(None, want);
+    if dropped >= want {
+        return dropped;
+    }
+    super::forget_names();
+    dropped + forget_unused(want - dropped)
+}
+
+/// [`drop_all_unused`] at a bounded cost. Where programs map most of the
+/// cache, a look at all of it takes long and finds next to nothing. So one is
+/// the last for [`REST`] times as long as it took, and until then each call
+/// only looks at a few pages more: 0 does not say that nothing could go.
+pub fn drop_unused(want: usize) -> usize {
+    /// When the next look at all of them may start, in ns since boot, or
+    /// `u64::MAX` while one is under way.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    const REST: u32 = 16;
+    let began = time::now();
+    let next = NEXT.load(Ordering::Relaxed);
+    let is_due = began.as_nanos() >= next
+        && NEXT
+            .compare_exchange(next, u64::MAX, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok();
+    if !is_due {
+        return sweep(want.min(MOST_SWEPT));
+    }
+    let dropped = drop_all_unused(want);
+    let now = time::now();
+    let rest = now.saturating_duration_since(began) * REST;
+    NEXT.store((now + rest).as_nanos(), Ordering::Relaxed);
+    dropped
+}
+
+/// The most pages that [`drop_unused`] wants from a sweep.
+const MOST_SWEPT: usize = 1024;
 
 /// How many pages [`make_room`] frees at least, which pays for the look.
 const LEAST_ROOM: usize = 32;
@@ -101,9 +148,18 @@ pub fn drop_used(want: usize) -> usize {
     0
 }
 
+/// Drops up to about `want` clean cache pages no one maps where an allocation
+/// failed, and returns how many: those that a sweep finds, or else any. Never
+/// waits for a lock.
+pub(super) fn reclaim_at_once(want: usize) -> usize {
+    match sweep(want) {
+        0 => reclaim(want),
+        dropped => dropped,
+    }
+}
+
 /// Drops up to about `want` clean cache pages no one maps, from every
-/// mounted filesystem. Never waits for a lock, so it may run where an
-/// allocation failed. Returns how many it dropped.
+/// mounted filesystem. Never waits for a lock. Returns how many it dropped.
 pub fn reclaim(want: usize) -> usize {
     in_turn(want, ext4::reclaim, cairn::reclaim)
 }
