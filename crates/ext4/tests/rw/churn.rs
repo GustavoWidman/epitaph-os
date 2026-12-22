@@ -196,6 +196,53 @@ pub fn churn(rig: &mut Rig, seed: u64, steps: usize, max_write: u64) {
     }
 }
 
+/// Runs `steps` random moves of a few directories on `rig`, checks each
+/// outcome against the model, and returns how many were refused for a
+/// directory that would lie below itself.
+pub fn churn_dirs(rig: &mut Rig, seed: u64, steps: usize) -> usize {
+    const DIRS: usize = 12;
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let mut refused = 0;
+    for step in 0..steps {
+        let (dirs, _, subdirs) = survey(rig);
+        let to = rng.pick(&dirs).unwrap();
+        // No other entry has it.
+        let name = format!("d{step}").into_bytes();
+        if subdirs.len() < DIRS {
+            rig.create(to, &name, NodeKind::Directory).unwrap();
+            continue;
+        }
+        let (from, old, moved) = rng.pick(&subdirs).unwrap();
+        let below = match rng.below(8) {
+            0 => {
+                let empty = matches!(&rig.model.nodes[&moved], Node::Dir(e) if e.is_empty());
+                if empty {
+                    rig.rmdir(from, &old).unwrap();
+                    // Its inode can go to another now.
+                    rig.commit();
+                }
+                continue;
+            }
+            1..=3 => {
+                let (to, name, other) = rng.pick(&subdirs).unwrap();
+                let below = moved != other && (inside(rig, to, moved) || inside(rig, from, other));
+                let got = rig.rename(from, &old, to, &name, Rename::Exchange);
+                (below, got)
+            }
+            _ => {
+                let below = inside(rig, to, moved);
+                (below, rig.rename(from, &old, to, &name, Rename::Replace))
+            }
+        };
+        match below {
+            (true, Err(ext4::Error::Invalid)) => refused += 1,
+            (false, Ok(())) => {}
+            (below, got) => panic!("step {step}: {got:?}, below itself: {below}"),
+        }
+    }
+    refused
+}
+
 /// What rename should fail with, or `None` for success.
 fn expected_rename(
     rig: &Rig,

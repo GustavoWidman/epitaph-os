@@ -55,6 +55,38 @@ fn rejects_bad_geometry() {
     }
 }
 
+/// Moves directories in the volume `data` of `fs`, which has "nested" in the
+/// root and in each "nested" down to the directory `low`.
+fn never_below_itself(data: &Memory, fs: &mut Filesystem<&Memory>, low: u32) {
+    let root = fs.root();
+    let first = fs.lookup(root, "nested").unwrap();
+    let second = fs.open(&first).unwrap().directory().unwrap();
+    for (from, to) in [(root, low), (second, low), (root, second)] {
+        for replace in [false, true] {
+            let moved = fs.rename(from, "nested", to, "new", replace);
+            assert!(matches!(moved, Err(Error::Invalid)));
+        }
+    }
+    fs.create(low, "leaf", true, false, 0).unwrap();
+    fs.rename(low, "leaf", root, "leaf", false).unwrap();
+    fs.rename(root, "leaf", second, "leaf", false).unwrap();
+
+    // The first entry after `.` and `..` is the next "nested".
+    let next = fs.lookup(second, "nested").unwrap().position as usize;
+    let above = next - 32..next;
+    let mut damaged = data.0.borrow()[above.clone()].to_vec();
+    assert_eq!(&damaged[..3], b".. ");
+    damaged[26..28].copy_from_slice(&(low as u16).to_le_bytes());
+    let intact = data.0.borrow()[above.clone()].to_vec();
+    data.0.borrow_mut()[above.clone()].copy_from_slice(&damaged);
+    let moved = fs.rename(second, "leaf", low, "leaf", false);
+    assert!(matches!(moved, Err(Error::Corrupt)));
+    data.0.borrow_mut()[above].copy_from_slice(&intact);
+
+    let leaf = fs.remove(second, "leaf", true).unwrap();
+    fs.release(fs.open(&leaf).unwrap()).unwrap();
+}
+
 #[test]
 fn interchange() {
     for tool in ["mkfs.fat", "mcopy", "mdir", "fsck.fat"] {
@@ -107,6 +139,8 @@ fn interchange() {
             parent = fs.open(&e).unwrap().directory().unwrap();
         }
         let free = fs.stats().free;
+        never_below_itself(&data, &mut fs, parent);
+        assert_eq!(fs.stats().free, free);
         for i in 0..64 {
             let e = fs
                 .create(
