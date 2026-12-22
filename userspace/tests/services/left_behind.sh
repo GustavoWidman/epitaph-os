@@ -36,3 +36,25 @@ systemctl stop left.service
 [ -e $group ] || fail "the group went with a process in it"
 kill "$(cat /run/left)"
 until_ [ ! -e $group ]
+
+# An instance goes when it is over, but not before its last process.
+cat > /run/systemd/system/spared@.service << END
+[Service]
+ExecStart=/bin/sleep 1000
+KillMode=none
+END
+systemctl daemon-reload
+systemctl start spared@1.service
+pid=$(systemctl show -P MainPID spared@1.service)
+systemctl stop spared@1.service
+listed() {
+    systemctl list-units --all --plain --no-legend spared@1.service | wc -l
+}
+systemctl list-units --all > /dev/null
+same "units with a process" "$(listed)" 1
+property spared@1.service ActiveState inactive
+kill "$pid"
+is_unlisted() {
+    [ "$(listed)" = 0 ]
+}
+until_ is_unlisted

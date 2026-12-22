@@ -1,9 +1,9 @@
 //! Which units the manager stops knowing. systemd keeps a unit that runs,
-//! that has a job or a client's reference, or that another it keeps depends
-//! on. Here that goes for transient units, for instances and units without a
-//! file, for those that were loaded only because somebody asked about them, and
-//! for what these depend on. Others stay once they are loaded, with what there
-//! is to say about how they ended.
+//! that has processes, a job or a client's reference, or that another it keeps
+//! depends on. Here that goes for transient units, for instances and units
+//! without a file, for those that were loaded only because somebody asked about
+//! them, and for what these depend on. Others stay once they are loaded, with
+//! what there is to say about how they ended.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -60,7 +60,8 @@ impl<F: Files> Manager<F> {
             (&entry.unit.body, &entry.state),
             (Body::Service(service), State::Service(_)) if service.fd_store_preserve
         );
-        ended && entry.job.is_none() && entry.nop_job.is_none() && !holds_descriptors
+        let has_job = entry.job.is_some() || entry.nop_job.is_some();
+        ended && !entry.occupied && !has_job && !holds_descriptors
     }
 
     /// Whether `unit` says that it depends on `other`. Edges also come from

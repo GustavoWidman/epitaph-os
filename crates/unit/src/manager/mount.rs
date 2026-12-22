@@ -243,11 +243,7 @@ impl<F: Files> Manager<F> {
     /// Takes the state that the kernel's table gives it.
     fn mount_settled(&mut self, unit: UnitId) {
         self.mount_state(unit).control = None;
-        let name = self.name(unit);
-        self.actions.push(super::Action::Release {
-            name,
-            directories: Vec::new(),
-        });
+        self.release_group(unit, Vec::new());
         let state = self.mount_state(unit);
         let phase = match (state.present, state.outcome != Outcome::Success) {
             (true, _) => Phase::Mounted,
