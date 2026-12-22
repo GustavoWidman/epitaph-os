@@ -760,6 +760,8 @@ pub struct Manager<F> {
     /// Units to look at once the jobs at hand are planned: whether anything
     /// still needs them, or still holds them up.
     doubts: VecDeque<UnitId>,
+    /// Units that lost a job, for what triggers them to hear of it.
+    settled: VecDeque<UnitId>,
     deferred: Vec<UnitId>,
     reconsider_deferred: bool,
     invocations: u64,
@@ -789,6 +791,7 @@ impl<F: Files> Manager<F> {
             actions: Vec::new(),
             queue: VecDeque::new(),
             doubts: VecDeque::new(),
+            settled: VecDeque::new(),
             deferred: Vec::new(),
             reconsider_deferred: false,
             invocations: 0,
@@ -819,6 +822,10 @@ impl<F: Files> Manager<F> {
         self.expire();
         loop {
             self.run_jobs();
+            if let Some(unit) = self.settled.pop_front() {
+                self.job_ended(unit);
+                continue;
+            }
             match self.doubts.pop_front() {
                 Some(unit) => self.resolve_doubt(unit),
                 None if std::mem::take(&mut self.reconsider_deferred) => self.retry_sockets(),
@@ -1458,6 +1465,12 @@ impl<F: Files> Manager<F> {
             }
             self.doubts.push_back(unit);
         }
+        self.tell_triggers(unit);
+        self.queue_neighbours(unit);
+    }
+
+    /// Lets the sockets, timers and paths that start a unit follow it.
+    fn tell_triggers(&mut self, unit: UnitId) {
         for trigger in self.related(unit, &[Dep::TriggeredBy]) {
             match self.units[trigger].state {
                 State::Socket(_) => self.socket_service_changed(trigger, unit),
@@ -1466,7 +1479,15 @@ impl<F: Files> Manager<F> {
                 _ => {}
             }
         }
-        self.queue_neighbours(unit);
+    }
+
+    /// A start may end without the unit changing its state: a condition did
+    /// not hold, what it needs failed, it took too long or was canceled. What
+    /// triggered it then waits for the next occasion.
+    fn job_ended(&mut self, unit: UnitId) {
+        if self.active(unit).is_down() {
+            self.tell_triggers(unit);
+        }
     }
 
     /// A unit came up without a job: start what it needs, stop what it

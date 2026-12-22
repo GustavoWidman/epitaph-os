@@ -517,10 +517,12 @@ impl<F: Files> Manager<F> {
         let gave_up = self.units[service].limited;
         let restarting = matches!(&self.units[service].state,
             State::Service(state) if state.will_restart());
+        // Its job says when it ends whether the unit came up.
+        let starts = !accept && self.units[service].job.is_some();
         if down && gave_up && !accept {
             self.socket_state(unit).failed = Some("service-start-limit-hit");
             self.socket_commands(unit, Phase::StopPre);
-        } else if down && !restarting || !down && !accept {
+        } else if down && !restarting && !starts || !down && !accept {
             self.socket_settled(unit);
         }
     }

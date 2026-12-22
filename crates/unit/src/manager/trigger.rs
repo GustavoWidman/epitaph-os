@@ -451,6 +451,11 @@ impl<F: Files> Manager<F> {
             self.path_failed(unit);
             return;
         }
+        // Its job says when it ends whether the unit came up.
+        if down && self.units[triggered].job.is_some() {
+            return;
+        }
+        let state = self.path_state(unit);
         if !down {
             state.running = true;
         } else if state.running {

@@ -627,6 +627,8 @@ impl<F: Files> Manager<F> {
             });
         }
         self.doubts.push_back(unit);
+        // Not at once: a job that takes the place of this one is yet to come.
+        self.settled.push_back(unit);
         self.queue_neighbours(unit);
     }
 
