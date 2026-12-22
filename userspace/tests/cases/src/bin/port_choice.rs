@@ -1,7 +1,8 @@
 //! Which ports the system picks. `connect` takes those with the parity of
 //! the lowest port of the range first and `bind` the others, so that many
-//! connections leave ports for `bind`. The ports of datagram sockets cannot be
-//! guessed from each other.
+//! connections leave ports for `bind`. A port picked for `bind` is shared
+//! with nobody, whatever the reuse options say, and the ports of datagram
+//! sockets cannot be guessed from each other.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -12,6 +13,7 @@ use cases::identity::{expect, isolated};
 use cases::namespaces::*;
 use cases::net::{self, must, *};
 use cases::netlink::EADDRNOTAVAIL;
+use cases::turns::is_epitaph;
 
 const RANGE: &str = "/proc/sys/net/ipv4/ip_local_port_range";
 const STEP_WIDTH: &str = "/proc/sys/net/ipv4/ip_local_port_step_width";
@@ -48,16 +50,19 @@ fn code<T>(result: std::io::Result<T>) -> Option<i32> {
     result.err().and_then(|error| error.raw_os_error())
 }
 
-/// A stream socket bound to a port that the system picked.
-fn bound() -> std::io::Result<(OwnedFd, u16)> {
-    let fd = must(socket(AF_INET, SOCK_STREAM), "a socket");
+/// A socket bound to a port that the system picked, with `option` set.
+fn bound(kind: i32, option: Option<i32>) -> std::io::Result<(OwnedFd, u16)> {
+    let fd = must(socket(AF_INET, kind), "a socket");
+    if let Some(option) = option {
+        must(set_int(&fd, SOL_SOCKET, option, 1), "a reuse option");
+    }
     net::bind(&fd, localhost(0))?;
     let port = must(local_addr(&fd), "getsockname").port();
     Ok((fd, port))
 }
 
 fn stream() -> (OwnedFd, u16) {
-    must(bound(), "a bind to port 0")
+    must(bound(SOCK_STREAM, None), "a bind to port 0")
 }
 
 /// A listener outside of the range.
@@ -99,7 +104,7 @@ fn parities(width: &str) {
         let held: Vec<_> = (0..HALF).map(|_| stream()).collect();
         let ports: BTreeSet<u16> = held.iter().map(|(_, port)| *port).collect();
         expect(ports, every_other(LOW + 1), "the ports of binds");
-        let one_more = bound();
+        let one_more = bound(SOCK_STREAM, None);
         expect(code(one_more), Some(EADDRINUSE), "a bind without a port");
         let one_more = TcpStream::connect(localhost(30000));
         expect(
@@ -140,6 +145,30 @@ fn other_parity() {
     });
 }
 
+/// Every socket has a port of its own until there are none, though the
+/// reuse options would let all of them share one that they name.
+fn unshared(kind: i32, option: Option<i32>) {
+    in_small_range(|| {
+        let mut held = Vec::new();
+        for _ in LOW..=HIGH {
+            held.push(must(bound(kind, option), "a bind to port 0"));
+        }
+        let ports: BTreeSet<u16> = held.iter().map(|(_, port)| *port).collect();
+        expect(
+            ports,
+            (LOW..=HIGH).collect(),
+            &format!("the ports of kind {kind} with option {option:?}"),
+        );
+        let one_more = bound(kind, option);
+        expect(code(one_more), Some(EADDRINUSE), "a bind without a port");
+        // `SO_REUSEADDR` takes the lower half of the range first.
+        if kind == SOCK_STREAM && option == Some(SO_REUSEADDR) {
+            let lower = held[..HALF].iter().all(|(_, port)| *port < LOW + 32);
+            expect(lower, true, "the first ports are of the lower half");
+        }
+    });
+}
+
 /// A range of the socket's own is used up by connections alone.
 fn own_range() {
     in_small_range(|| {
@@ -176,6 +205,14 @@ fn main() {
     parities("37");
     closed_connections();
     other_parity();
+    unshared(SOCK_DGRAM, None);
+    for option in [SO_REUSEADDR, SO_REUSEPORT] {
+        unshared(SOCK_STREAM, Some(option));
+        // Linux shares picked ports between datagram sockets before 7.4.
+        if is_epitaph() {
+            unshared(SOCK_DGRAM, Some(option));
+        }
+    }
     own_range();
     datagrams();
 }
