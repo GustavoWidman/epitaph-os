@@ -140,6 +140,8 @@ enum Source {
     },
     /// `cgroup.events` and `memory.events` of a unit, which [`Cgroups`] owns.
     Group(UnitId),
+    /// The same of a unit that ended and left processes behind.
+    Leftover(Name),
     Paths(UnitId, Box<Paths>),
     Mounts(File),
     Swaps(File),
@@ -161,7 +163,7 @@ impl Source {
             | Source::Notify(_)
             | Source::JournalWriter(_) => 1,
             Source::Signals(_) => 2,
-            Source::Group(_) => 4,
+            Source::Group(_) | Source::Leftover(_) => 4,
             _ => 3,
         }
     }
@@ -614,7 +616,7 @@ impl Init {
             Source::Kernel(file) | Source::Prefetch(file) => (file, libc::EPOLLIN),
             Source::Mounts(file) | Source::Swaps(file) => (file, libc::EPOLLPRI),
             // Their owners add them.
-            Source::Console | Source::Socket(_) | Source::Group(_) => {
+            Source::Console | Source::Socket(_) | Source::Group(_) | Source::Leftover(_) => {
                 self.sources.insert(token, source);
                 return Ok(token);
             }
@@ -990,6 +992,13 @@ impl Init {
                         self.log.attribution.stopped(name);
                         self.events.push_back(Event::Empty { unit });
                     }
+                }
+            }
+            Source::Leftover(name) => {
+                self.reap();
+                if self.clear_leftover(name) {
+                    self.groups.remove(name);
+                    keep = false;
                 }
             }
             Source::Paths(unit, paths) => {
