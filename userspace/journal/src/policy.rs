@@ -1,5 +1,5 @@
 //! Space and time policy, independent of the disk or the event loop.
-use crate::config::Limits;
+use crate::config::{Config, Limits, Mode};
 use crate::{Storage, Writer};
 
 const MIB: u64 = 1 << 20;
@@ -67,6 +67,20 @@ impl Limits {
             file_limit,
             table_limit,
         }
+    }
+}
+
+impl Config {
+    /// The limits of files under `/run`. They stay small enough for a flush
+    /// to `/var` if there can be one.
+    pub fn resolve_runtime(&self, total: u64, used: u64, page: u64) -> Metrics {
+        let mut metrics = self.runtime.resolve(total, used, page);
+        if self.storage != Mode::Volatile {
+            // /var may not yet be mounted. Use the smallest possible
+            // default system segment until its actual size is known.
+            metrics.clamp_runtime(&self.system.resolve(0, 0, page));
+        }
+        metrics
     }
 }
 

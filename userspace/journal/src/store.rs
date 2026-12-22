@@ -125,11 +125,7 @@ impl Store {
         let metrics = if persistent {
             config.system.resolve(total, used, page)
         } else {
-            let mut metrics = config.runtime.resolve(total, used, page);
-            // /var may not yet be mounted. Use the smallest possible
-            // default system segment until its actual size is known.
-            metrics.clamp_runtime(&config.system.resolve(0, 0, page));
-            metrics
+            config.resolve_runtime(total, used, page)
         };
         let store = Self {
             dir,

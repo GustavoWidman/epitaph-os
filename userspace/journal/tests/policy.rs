@@ -178,3 +178,25 @@ fn console_forwarding_uses_the_last_valid_override_of_each_setting() {
     assert_eq!(read(rd), (true, 2, 0));
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn files_that_never_leave_run_have_the_size_that_was_asked_for() {
+    let mut config = Config {
+        runtime: Limits {
+            max_size: Some(64 * MIB),
+            max_use: Some(500 * MIB),
+            ..Limits::default()
+        },
+        ..Config::default()
+    };
+    for (storage, size) in [
+        (Mode::Volatile, 64 * MIB),
+        (Mode::Auto, MIB / 2),
+        (Mode::Persistent, MIB / 2),
+    ] {
+        config.storage = storage;
+        let metrics = config.resolve_runtime(1000 * MIB, 0, 4096);
+        assert_eq!((metrics.file_limit, metrics.table_limit), (size, size));
+        assert_eq!(metrics.max_use, 500 * MIB);
+    }
+}
