@@ -34,7 +34,7 @@ use crate::{
     process::{
         acting_as, current,
         work::{self, By, DropInTask, Expected, Work},
-        workers::{Class, Identity, Job, Withdrawal},
+        workers::{Class, Identity, Job, Ticket, Withdrawal, WAITING_BYTES},
     },
     sched::{
         self,
@@ -50,6 +50,9 @@ const OWNED: u32 = 1 << 0;
 /// What it waits for may have come since the owner looked.
 const CALLED: u32 = 1 << 1;
 const CANCELLED: u32 = 1 << 2;
+
+/// The ticket of a request that is no job.
+const NO_TICKET: u64 = u64::MAX;
 
 /// What a request is known by.
 #[derive(Clone)]
@@ -151,6 +154,8 @@ pub struct Request {
     place: AtomicU32,
     state: AtomicU32,
     waits: AtomicU8,
+    /// Its number among the jobs, once it is one.
+    ticket: AtomicU64,
     /// A ring has called it.
     is_echo: AtomicBool,
     /// Its thread ends, so what it waits for calls the kernel's.
@@ -173,7 +178,7 @@ impl Ring {
         rest.shrink_to_fit();
         self.hold(1 + rest.len() as u32);
         let most = 16384 + 4 * self.layout.cq_entries as usize;
-        let bytes = size_of::<Request>() as u64 + Entry::bytes(rest.len());
+        let bytes = size_of::<Request>() as u64 + WAITING_BYTES + Entry::bytes(rest.len());
         let room = match self.pending.lock().len() < most {
             true => Room::take(bytes),
             false => Err(Errno::EAGAIN),
@@ -248,6 +253,7 @@ impl Request {
             place: AtomicU32::new(0),
             state: AtomicU32::new(OWNED),
             waits: AtomicU8::new(Waits::Call as u8),
+            ticket: AtomicU64::new(NO_TICKET),
             is_echo: AtomicBool::new(false),
             is_orphan: AtomicBool::new(false),
             body: IrqSpinLock::new(None),
@@ -630,7 +636,9 @@ impl Request {
         self.state.fetch_or(CANCELLED, Ordering::AcqRel);
         let process = self.owner.user().ok_or(Errno::ENOENT)?.process();
         let job: Arc<dyn Job> = self.clone();
-        match process.workers().withdraw(&job) {
+        let number = self.ticket.load(Ordering::Acquire);
+        let ticket = (number != NO_TICKET).then(|| Ticket::of(number));
+        match process.workers().withdraw(&job, ticket) {
             Withdrawal::Waiting => {
                 let body = self.take_body();
                 self.end_soon(body);
@@ -717,6 +725,10 @@ impl Job for Request {
     fn withdrawn(self: Arc<Self>) {
         let body = self.take_body();
         self.conclude(body, Outcome::error(Errno::ECANCELED));
+    }
+
+    fn waits_as(&self, ticket: Ticket) {
+        self.ticket.store(ticket.number(), Ordering::Release);
     }
 }
 
