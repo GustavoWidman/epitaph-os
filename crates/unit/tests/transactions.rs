@@ -1084,3 +1084,45 @@ fn a_unit_with_two_jobs_brings_along_what_either_asks_for() {
     assert_eq!(world.started, ["x.service: /daemon", "z.service: /daemon"]);
     world.assert_idle();
 }
+
+#[test]
+fn isolating_a_target_keeps_what_the_triggers_that_stay_started() {
+    let mut world = World::new(&[
+        (
+            "a.socket",
+            "[Unit]\nDefaultDependencies=no\n[Socket]\nListenStream=/run/a\n",
+        ),
+        ("a.service", DAEMON),
+        (
+            "b.socket",
+            "[Unit]\nDefaultDependencies=no\n[Socket]\nListenStream=/run/b\n",
+        ),
+        ("b.service", DAEMON),
+        (
+            "all.target",
+            "[Unit]\nDefaultDependencies=no\nWants=a.socket\nAllowIsolate=yes\n",
+        ),
+    ]);
+    for name in ["a", "b"] {
+        world.start(&format!("{name}.socket"));
+        world.connect(&format!("{name}.socket"));
+    }
+    world.request(Request::Start, "all.target", JobMode::Isolate);
+    assert_eq!(world.state("a.service"), "active (running)");
+    assert_eq!(world.state("b.service"), "inactive (dead)");
+    assert_eq!(world.state("b.socket"), "inactive (dead)");
+}
+
+#[test]
+fn isolating_a_target_leaves_mounts_and_swaps() {
+    let mut world = World::new(&[
+        ("data.mount", "[Mount]\nWhat=/dev/x\nWhere=/data\n"),
+        ("disk.swap", "[Swap]\nWhat=/disk\n"),
+        ("a.service", &service("", "/daemon")),
+    ]);
+    for name in ["data.mount", "disk.swap", "a.service"] {
+        let unit = world.manager.look_up(&Name::new(name));
+        let kept = world.manager.config(unit).ignore_on_isolate;
+        assert_eq!(kept, name != "a.service", "{name}");
+    }
+}
