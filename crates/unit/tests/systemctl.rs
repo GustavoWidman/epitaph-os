@@ -236,8 +236,6 @@ fn what_this_manager_has_not_is_named() {
             "kill -s HUP --kill-subgroup=/x a",
             "way to signal a part of a unit",
         ),
-        ("list-jobs --after", "record of which job waits for which"),
-        ("--before list-jobs", "record of which job waits for which"),
     ] {
         let arguments = words(text);
         assert_eq!(
@@ -258,6 +256,8 @@ fn what_this_manager_has_not_is_named() {
         "service-log-target a",
         "kill -s HUP a",
         "list-dependencies --before a",
+        "list-jobs --after",
+        "--before list-jobs",
         "enable a",
     ] {
         assert!(systemctl::lacks(&words(text)), "{text}");
