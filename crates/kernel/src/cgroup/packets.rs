@@ -8,12 +8,12 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use bpf::skb::{self, Action};
+use bpf::skb::{self, Action, Flow};
 use cgroup::devices::{Filter, Hook, Program};
 use net::{ip::Datagram, Bytes, Packet};
 
 use super::{with_tree, Id, Tree};
-use crate::{process, sync::Published};
+use crate::{netdev::LOOPBACK, process, sync::Published};
 
 #[derive(Default)]
 struct Chain {
@@ -56,14 +56,14 @@ impl Chain {
         allow
     }
 
-    fn specialize(&self, src: IpAddr, dst: IpAddr) -> Option<Action> {
+    fn specialize(&self, flow: &Flow) -> Option<Action> {
         let mut action = Action::accept();
         if let Some(filters) = self.programs.get() {
             for filter in filters.iter() {
                 let Program::Packet(p) = &filter.program else {
                     return None;
                 };
-                action.append(p.for_flow(src, dst)?);
+                action.append(p.for_flow(flow)?);
             }
         }
         Some(action)
@@ -76,26 +76,24 @@ impl Chain {
 pub struct DatagramCache(Option<Box<Decision>>);
 
 struct Decision {
-    src: IpAddr,
-    dst: IpAddr,
+    flow: Flow,
     stamp: u64,
     action: Option<Action>,
 }
 
 impl DatagramCache {
     #[inline]
-    fn allows(&mut self, chain: &Chain, src: IpAddr, dst: IpAddr, length: usize) -> Option<bool> {
+    fn allows(&mut self, chain: &Chain, flow: &Flow, length: usize) -> Option<bool> {
         let stamp = chain.version();
         if stamp & 1 == 0 {
             return Some(true);
         }
         if self.0.as_ref().is_none_or(|d| {
             d.stamp != stamp
-                || d.src != src
-                || d.dst != dst
+                || d.flow != *flow
                 || d.action.as_ref().is_some_and(|a| !a.valid())
         }) {
-            self.resolve(chain, stamp, src, dst)?;
+            self.resolve(chain, stamp, flow)?;
         }
         let action = self.0.as_ref()?.action.as_ref()?;
         action.count(1, length as u64);
@@ -103,14 +101,13 @@ impl DatagramCache {
     }
 
     #[cold]
-    fn resolve(&mut self, chain: &Chain, stamp: u64, src: IpAddr, dst: IpAddr) -> Option<()> {
-        let action = chain.specialize(src, dst);
+    fn resolve(&mut self, chain: &Chain, stamp: u64, flow: &Flow) -> Option<()> {
+        let action = chain.specialize(flow);
         if stamp != chain.version() || action.as_ref().is_some_and(|a| !a.valid()) {
             return None;
         }
         self.0 = Some(Box::new(Decision {
-            src,
-            dst,
+            flow: *flow,
             stamp,
             action,
         }));
@@ -226,13 +223,23 @@ impl PacketFilters {
         src: IpAddr,
         dst: IpAddr,
     ) -> Option<Box<Direct>> {
-        let mut data = self.egress.specialize(src, dst)?;
-        data.append(peer.ingress.specialize(src, dst)?);
+        let there = Flow {
+            src,
+            dst,
+            interface: LOOPBACK,
+        };
+        let back = Flow {
+            src: dst,
+            dst: src,
+            interface: LOOPBACK,
+        };
+        let mut data = self.egress.specialize(&there)?;
+        data.append(peer.ingress.specialize(&there)?);
         let ack = if core::ptr::eq(self, peer) && src == dst {
             None
         } else {
-            let mut ack = peer.egress.specialize(dst, src)?;
-            ack.append(self.ingress.specialize(dst, src)?);
+            let mut ack = peer.egress.specialize(&back)?;
+            ack.append(self.ingress.specialize(&back)?);
             Some(ack)
         };
         let direct = Direct { stamps, data, ack };
@@ -243,26 +250,47 @@ impl PacketFilters {
     pub fn send_udp(
         &self,
         cache: &mut DatagramCache,
-        src: IpAddr,
-        dst: IpAddr,
+        flow: &Flow,
         length: usize,
     ) -> Option<bool> {
-        cache.allows(&self.egress, src, dst, length)
+        cache.allows(&self.egress, flow, length)
     }
 
     #[inline]
-    pub fn receive_udp(&self, cache: &mut DatagramCache, datagram: &Datagram) -> bool {
+    pub fn receive_udp(
+        &self,
+        cache: &mut DatagramCache,
+        datagram: &Datagram,
+        interface: u32,
+    ) -> bool {
+        let flow = Flow {
+            src: datagram.src,
+            dst: datagram.dst,
+            interface,
+        };
         cache
-            .allows(&self.ingress, datagram.src, datagram.dst, datagram.end)
-            .unwrap_or_else(|| self.receive(datagram))
+            .allows(&self.ingress, &flow, datagram.end)
+            .unwrap_or_else(|| self.receive(datagram, interface))
     }
 
-    pub fn receive(&self, datagram: &Datagram) -> bool {
-        !self.ingress.active() || self.ingress.allows(Data(&datagram.packet, datagram.end))
+    /// Whether a datagram that came in on `interface` gets through.
+    pub fn receive(&self, datagram: &Datagram, interface: u32) -> bool {
+        !self.ingress.active()
+            || self.ingress.allows(Data {
+                packet: &datagram.packet,
+                length: datagram.end,
+                interface,
+            })
     }
 
-    pub fn send(&self, packet: &Packet) -> bool {
-        !self.egress.active() || self.egress.allows(Data(packet, packet.len()))
+    /// Whether a packet that leaves through `interface` gets through.
+    pub fn send(&self, packet: &Packet, interface: u32) -> bool {
+        !self.egress.active()
+            || self.egress.allows(Data {
+                packet,
+                length: packet.len(),
+                interface,
+            })
     }
 }
 
@@ -282,14 +310,21 @@ pub fn refresh(tree: &Tree, id: Id, hook: Hook) {
     }
 }
 
-struct Data<'a>(&'a Packet, usize);
+struct Data<'a> {
+    packet: &'a Packet,
+    length: usize,
+    interface: u32,
+}
 
 impl skb::Packet for Data<'_> {
     fn length(&self) -> u32 {
-        self.1 as u32
+        self.length as u32
+    }
+    fn interface(&self) -> u32 {
+        self.interface
     }
     fn protocol(&self) -> u16 {
-        match self.0.front().first().map(|b| b >> 4) {
+        match self.packet.front().first().map(|b| b >> 4) {
             Some(4) => 0x0800u16.to_be(),
             Some(6) => 0x86ddu16.to_be(),
             _ => 0,
@@ -298,15 +333,15 @@ impl skb::Packet for Data<'_> {
 
     fn load(&self, offset: u32, mut into: &mut [u8]) -> bool {
         let mut skip = offset as usize;
-        if skip + into.len() > self.1 {
+        if skip + into.len() > self.length {
             return false;
         }
-        if let Some(bytes) = self.0.front().get(skip..skip + into.len()) {
+        if let Some(bytes) = self.packet.front().get(skip..skip + into.len()) {
             into.copy_from_slice(bytes);
             return true;
         }
-        for piece in core::iter::once(self.0.head())
-            .chain(self.0.payload.pieces().iter().map(Bytes::as_slice))
+        for piece in core::iter::once(self.packet.head())
+            .chain(self.packet.payload.pieces().iter().map(Bytes::as_slice))
         {
             if skip >= piece.len() {
                 skip -= piece.len();

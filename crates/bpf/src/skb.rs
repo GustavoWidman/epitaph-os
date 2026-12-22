@@ -22,7 +22,17 @@ const FP: usize = 10;
 pub trait Packet {
     fn length(&self) -> u32;
     fn protocol(&self) -> u16;
+    /// The number of the interface that it came in on or leaves through.
+    fn interface(&self) -> u32;
     fn load(&self, offset: u32, into: &mut [u8]) -> bool;
+}
+
+/// What all packets of a flow in one direction have in common.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Flow {
+    pub src: IpAddr,
+    pub dst: IpAddr,
+    pub interface: u32,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -43,6 +53,8 @@ enum Holds {
     Map(usize),
     Nullable(usize),
     Value(usize),
+    /// A byte of the only value of a map.
+    Global(usize, usize),
 }
 
 impl Holds {
@@ -103,6 +115,16 @@ enum Op {
     Or(usize, u32),
     Length(usize),
     Protocol(usize),
+    Interface(usize),
+    /// The low half of a register, without the rest of it.
+    Narrow(usize, usize),
+    /// `size` bytes at `at` of the only value of a map.
+    Global {
+        to: usize,
+        slot: usize,
+        at: usize,
+        size: usize,
+    },
     Store(usize, usize),
     StoreImmediate(usize, [u8; 4]),
     LoadBytes(u32, Range<usize>),
@@ -111,6 +133,8 @@ enum Op {
     Add(usize, usize),
     Branch {
         register: usize,
+        /// The bits of the register to compare.
+        mask: u64,
         value: u64,
         equal: bool,
         target: usize,
@@ -243,10 +267,19 @@ impl Program {
                 0xbf if to != FP && offset == 0 && value == 0 => {
                     state.registers[to] = src;
                     match src {
-                        Context | Stack(_) | Map(_) => Op::Skip,
+                        Context | Stack(_) | Map(_) | Global(..) => Op::Skip,
                         _ if src.scalar() => Op::Copy(to, from),
                         _ => return Err(Access(at)),
                     }
+                }
+                0xbc if to != FP && offset == 0 && value == 0 => {
+                    state.registers[to] = match src {
+                        Constant(number) => Constant(number as u32 as u64),
+                        Verdict => Verdict,
+                        Number => Number,
+                        _ => return Err(Access(at)),
+                    };
+                    Op::Narrow(to, from)
                 }
                 0x07 if to != FP && immediate => {
                     let Stack(base) = dst else {
@@ -266,14 +299,32 @@ impl Program {
                     state.registers[to] = Number;
                     Op::Or(to, value as u32)
                 }
-                0x61 if to != FP && value == 0 => {
-                    if src != Context {
-                        return Err(Access(at));
-                    }
+                0x61 | 0x69 | 0x71 if to != FP && value == 0 => {
                     state.registers[to] = Number;
-                    match offset {
-                        0 => Op::Length(to),
-                        16 => Op::Protocol(to),
+                    match (src, code, offset) {
+                        (Context, 0x61, 0) => Op::Length(to),
+                        (Context, 0x61, 16) => Op::Protocol(to),
+                        (Context, 0x61, 40) => Op::Interface(to),
+                        (Global(slot, base), ..) => {
+                            let size = match code {
+                                0x61 => 4,
+                                0x69 => 2,
+                                _ => 1,
+                            };
+                            let end = |start: usize| start.checked_add(size);
+                            let start = base
+                                .checked_add_signed(offset.into())
+                                .filter(|&start| {
+                                    end(start).is_some_and(|end| end <= maps[slot].value_size())
+                                })
+                                .ok_or(Access(at))?;
+                            Op::Global {
+                                to,
+                                slot,
+                                at: start,
+                                size,
+                            }
+                        }
                         _ => return Err(Access(at)),
                     }
                 }
@@ -292,9 +343,14 @@ impl Program {
                         return Err(Access(at));
                     }
                 }
-                0x18 if to != FP && from == 1 && offset == 0 => {
-                    if raw.get(at + 1) != Some(&Instruction::default())
-                        || targets.contains_key(&(at + 1))
+                0x18 if to != FP && matches!(from, 1 | 2) && offset == 0 => {
+                    let second = raw.get(at + 1).copied().unwrap_or(raw[at]);
+                    let start = second.value as u32 as usize;
+                    let clear = Instruction {
+                        value: second.value,
+                        ..Instruction::default()
+                    };
+                    if second != clear || from == 1 && start != 0 || targets.contains_key(&(at + 1))
                     {
                         return Err(Operation(at));
                     }
@@ -306,7 +362,13 @@ impl Program {
                             maps.push(map);
                             maps.len() - 1
                         });
-                    state.registers[to] = Map(slot);
+                    state.registers[to] = if from == 1 {
+                        Map(slot)
+                    } else if maps[slot].only().is_some() && start < maps[slot].value_size() {
+                        Global(slot, start)
+                    } else {
+                        return Err(Operation(at));
+                    };
                     ops.push(Op::Skip);
                     Op::Skip
                 }
@@ -351,13 +413,17 @@ impl Program {
                     }
                     Op::Add(offset as usize / 8, from)
                 }
-                0x15 | 0x55 | 0x05 if from == 0 && offset >= 0 => {
+                0x15 | 0x55 | 0x16 | 0x56 | 0x05 if from == 0 && offset >= 0 => {
                     let target = at + 1 + offset as usize;
                     if target >= raw.len() {
                         return Err(Operation(at));
                     }
                     let mut taken = state;
-                    let equal = code == 0x15;
+                    let equal = matches!(code, 0x15 | 0x16);
+                    let mask = match code {
+                        0x16 | 0x56 => u64::from(u32::MAX),
+                        _ => u64::MAX,
+                    };
                     let branch = if code == 0x05 {
                         if to != 0 || value != 0 {
                             return Err(Operation(at));
@@ -366,7 +432,7 @@ impl Program {
                         Op::Jump(target)
                     } else {
                         match dst {
-                            Nullable(slot) if value == 0 => {
+                            Nullable(slot) if value == 0 && mask == u64::MAX => {
                                 let (null, valid) = if equal {
                                     (&mut taken, &mut state)
                                 } else {
@@ -380,7 +446,8 @@ impl Program {
                         }
                         Op::Branch {
                             register: to,
-                            value: value as u64,
+                            mask,
+                            value: value as u64 & mask,
                             equal,
                             target,
                         }
@@ -423,9 +490,9 @@ impl Program {
         }
     }
 
-    /// Fold only reads that are invariant for the given IP endpoints.
-    pub fn for_flow(&self, src: IpAddr, dst: IpAddr) -> Option<Action> {
-        specialize(&self.ops, &self.maps, Some((src, dst)))
+    /// Fold only reads that are invariant for the flow.
+    pub fn for_flow(&self, flow: &Flow) -> Option<Action> {
+        specialize(&self.ops, &self.maps, Some(flow))
     }
 
     pub fn allows(&self, packet: &impl Packet) -> bool {
@@ -446,6 +513,13 @@ impl Program {
                 Op::Or(to, value) => registers[to] = u64::from(registers[to] as u32 | value),
                 Op::Length(to) => registers[to] = packet.length().into(),
                 Op::Protocol(to) => registers[to] = packet.protocol().into(),
+                Op::Interface(to) => registers[to] = packet.interface().into(),
+                Op::Narrow(to, from) => registers[to] = registers[from] as u32 as u64,
+                Op::Global { to, slot, at, size } => {
+                    let value = self.maps[slot].only().and_then(|v| v.load(at, size));
+                    let Some(value) = value else { return false };
+                    registers[to] = value;
+                }
                 Op::Store(start, from) => {
                     stack[start..start + 4].copy_from_slice(&(registers[from] as u32).to_ne_bytes())
                 }
@@ -481,11 +555,12 @@ impl Program {
                 }
                 Op::Branch {
                     register,
+                    mask,
                     value,
                     equal,
                     target,
                 } => {
-                    if (registers[register] == value) == equal {
+                    if (registers[register] & mask == value) == equal {
                         pc = target;
                     }
                 }
@@ -542,7 +617,7 @@ impl Action {
     }
 }
 
-fn load_address((src, dst): (IpAddr, IpAddr), start: u32, into: &mut [u8]) -> Option<()> {
+fn load_address(&Flow { src, dst, .. }: &Flow, start: u32, into: &mut [u8]) -> Option<()> {
     // Only the contiguous source and destination fields are invariant.
     let mut bytes = [0; 32];
     let (base, addresses) = match (src, dst) {
@@ -565,7 +640,7 @@ fn load_address((src, dst): (IpAddr, IpAddr), start: u32, into: &mut [u8]) -> Op
 
 /// Evaluate the checked operations with unknown length and, at program
 /// load, unknown endpoints. Only fixed array additions may survive.
-fn specialize(ops: &[Op], maps: &[Arc<dyn Map>], flow: Option<(IpAddr, IpAddr)>) -> Option<Action> {
+fn specialize(ops: &[Op], maps: &[Arc<dyn Map>], flow: Option<&Flow>) -> Option<Action> {
     #[derive(Clone, Copy)]
     enum Scalar {
         Constant(u64),
@@ -595,10 +670,26 @@ fn specialize(ops: &[Op], maps: &[Arc<dyn Map>], flow: Option<(IpAddr, IpAddr)>)
             Op::Or(to, n) => registers[to] = Constant(u64::from(registers[to].known()? as u32 | n)),
             Op::Length(to) => registers[to] = Length,
             Op::Protocol(to) => {
-                registers[to] = match flow {
-                    Some((IpAddr::V4(_), _)) => Constant(0x0800u16.to_be().into()),
-                    Some((IpAddr::V6(_), _)) => Constant(0x86ddu16.to_be().into()),
+                registers[to] = match flow.map(|flow| flow.src) {
+                    Some(IpAddr::V4(_)) => Constant(0x0800u16.to_be().into()),
+                    Some(IpAddr::V6(_)) => Constant(0x86ddu16.to_be().into()),
                     None => Unknown,
+                }
+            }
+            Op::Interface(to) => {
+                registers[to] = flow.map_or(Unknown, |flow| Constant(flow.interface.into()));
+            }
+            Op::Narrow(to, from) => {
+                registers[to] = match registers[from] {
+                    Constant(n) => Constant(n as u32 as u64),
+                    // A length has 32 bits.
+                    other => other,
+                }
+            }
+            Op::Global { to, slot, at, size } => {
+                registers[to] = match maps[slot].constant() {
+                    true => Constant(maps[slot].only()?.load(at, size)?),
+                    false => Unknown,
                 }
             }
             Op::Store(start, from) => stack[start..start + 4]
@@ -642,11 +733,12 @@ fn specialize(ops: &[Op], maps: &[Arc<dyn Map>], flow: Option<(IpAddr, IpAddr)>)
             }
             Op::Branch {
                 register,
+                mask,
                 value,
                 equal,
                 target,
             } => {
-                if (registers[register].known()? == value) == equal {
+                if (registers[register].known()? & mask == value) == equal {
                     pc = target;
                 }
             }

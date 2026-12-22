@@ -1722,6 +1722,7 @@ impl TcpSocket {
                     broadcast: false,
                     device: 0,
                     source: None,
+                    oif: 0,
                 });
                 connection.config.nodelay = config.nodelay;
                 connection.config.user_timeout = config.user_timeout;
@@ -2275,7 +2276,7 @@ impl TcpSocket {
         let after = {
             let mut state = self.look();
             let sender = state.sender();
-            if !state.group.receive(arrived.datagram) {
+            if !state.group.receive(arrived.datagram, arrived.index) {
                 return true;
             }
             let keep = arrived.kept(&state.filter);
@@ -2364,7 +2365,7 @@ impl TcpSocket {
     ) {
         let (options, filter, path, group, groups, gate, reuseport) = {
             let mut state = self.state.lock();
-            if !state.group.receive(arrived.datagram) || arrived.kept(&state.filter) == 0 {
+            if !state.group.receive(arrived.datagram, arrived.index) || arrived.kept(&state.filter) == 0 {
                 return;
             }
             let filter = state.filter.clone();
