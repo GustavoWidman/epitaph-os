@@ -13,6 +13,7 @@ members = [
   "crates/cairn-check",
   "crates/cairn-device",
   "crates/cgroup",
+  "crates/checksum",
   "crates/clock",
   "crates/coredump",
   "crates/cpio",

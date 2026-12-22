@@ -265,7 +265,7 @@ dependencies = [
  "cairn-check",
  "cairn-device",
  "cairn-loads",
- "crc",
+ "checksum",
  "crc32c",
  "rustix",
 ]
@@ -328,6 +328,10 @@ dependencies = [
  "poly1305",
  "zeroize",
 ]
+
+[[package]]
+name = "checksum"
+version = "0.0.0"
 
 [[package]]
 name = "cipher"
@@ -627,6 +631,7 @@ dependencies = [
 name = "ext4"
 version = "0.0.0"
 dependencies = [
+ "checksum",
  "ext4",
 ]
 
@@ -1136,6 +1141,7 @@ dependencies = [
  "bpf",
  "buffer",
  "cgroup",
+ "checksum",
  "clock",
  "coredump",
  "cpio",

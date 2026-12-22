@@ -46,7 +46,6 @@ mod xattr;
 
 use core::fmt;
 
-pub use crc::use_instructions as use_crc_instructions;
 pub use data::Mapping;
 pub use dir::{DirEntry, Entry};
 pub use inode::{Inode, Time, CHANGEABLE_FLAGS, VISIBLE_FLAGS};
