@@ -79,7 +79,6 @@ impl Opcode {
             | Opcode::CopyFileRange => Without::Fails(Errno::EOPNOTSUPP),
             Opcode::Rename2 => Without::Fails(Errno::EINVAL),
             Opcode::Link => Without::Fails(Errno::EPERM),
-            Opcode::Ioctl => Without::Fails(Errno::ENOTTY),
             Opcode::Open
             | Opcode::Opendir
             | Opcode::Create
