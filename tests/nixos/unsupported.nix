@@ -33,6 +33,11 @@ let
     swap-encrypted = [
       { swapDevices = [ { device = "/dev/sda3"; randomEncryption.enable = true; } ]; }
     ];
+    swap-file = [ { swapDevices = [ { device = "/swap"; size = 256; } ]; } ];
+    swap-file-encrypted = [
+      { swapDevices = [ { device = "/swap"; size = 256; randomEncryption.enable = true; } ]; }
+      "encrypted swap file /swap"
+    ];
     bond = [ { networking.bonds.bond0.interfaces = [ "eth0" ]; } "!networking.bonds" ];
     module = [
       ({ config, ... }: { boot.extraModulePackages = [ config.boot.kernelPackages.v4l2loopback ]; })

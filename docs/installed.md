@@ -36,6 +36,7 @@ The machine needs systemd-boot 260 or newer, an ext4 root under `/dev`, and an E
 | The root on an LVM, RAID or LUKS volume, `/dev/mapper` or `/dev/md` | Refuses it: nothing in the initramfs sets them up |
 | A filesystem of its own for `/nix`, `/etc`, `/usr`, `/var`, `/var/lib` or `/var/lib/nixos`, or one with `neededForBoot` | Refuses it: the initramfs mounts the root alone, and activation reads these before the service manager mounts the others |
 | Another filesystem on an LVM, RAID or LUKS volume, which nothing sets up at boot, or of a type other than ext4, vfat, cairn, overlay and those without a disk | Refuses it, unless it has the option `nofail` or `noauto`: a local one that is required ends the boot in [emergency mode](nixos.md#default-boot-ordering) |
+| A swap file with a `size` and `randomEncryption` | Refuses it: its volume needs a loop disk, and Epitaph takes no swap on one. The file without encryption works, and so does a partition with it |
 | ZFS pools, `/etc/crypttab`, `networking.bonds`, `boot.extraModulePackages` | Warns, as the machine runs without them |
 
 What only NixOS should have goes into the configuration as always, and `boot.epitaph.configuration` takes it out of Epitaph's half:
