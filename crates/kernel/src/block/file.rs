@@ -81,6 +81,7 @@ impl Drop for BlockFile {
             *count -= 1;
             if *count == 0 {
                 users.partitions.remove(&self.device.dev);
+                self.device.cache.invalidate();
             }
         }
         if self.exclusive {
@@ -88,14 +89,15 @@ impl Drop for BlockFile {
             users.claims.remove(&self.device.dev);
         }
         if users.count == 0 {
+            // Until the next open the data may change where the cache does
+            // not see it: in the file of a loop disk, in a mapped disk's
+            // target, or through a mapped disk on top.
+            super::forget_pages(&self.device.disk);
             if let Some(driver) = self.device.disk.loop_device() {
                 let backing = driver.last_close(&users);
                 drop(users);
                 drop(backing);
             } else if let Some(disk) = self.device.disk.mapped() {
-                // What a target makes of data shows from the next open on,
-                // as on Linux: `zero` keeps none.
-                self.device.cache.drop_unused();
                 disk.last_close();
             }
         }

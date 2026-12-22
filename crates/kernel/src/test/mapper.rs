@@ -32,6 +32,7 @@ pub const TESTS: &[Test] = &[
     ("crypt_short_of_memory", crypt_short_of_memory),
     ("crypt_bounds_its_pages", crypt_bounds_its_pages),
     ("suspended_disks_wait", suspended_disks_wait),
+    ("closed_disks_forget_pages", closed_disks_forget_pages),
     ("a_wiped_key_is_gone", a_wiped_key_is_gone),
     ("circles_and_bad_tables", circles_and_bad_tables),
     ("stacks_up_to_the_most", stacks_up_to_the_most),
@@ -598,6 +599,44 @@ fn suspended_disks_wait() -> TestResult {
     check(
         below.ram.take_served().len() == 1,
         "the write that waited got lost",
+    )
+}
+
+/// The last close leaves nothing in the cache, not even a page whose read
+/// ends later, and one before the last leaves everything.
+fn closed_disks_forget_pages() -> TestResult {
+    let below = below(64, CACHED);
+    let upper = upper(&[(0, 64, "linear", &format!("{} 0", below.name))])?;
+    let device = &upper.device;
+    let open = || block::BlockFile::open(device.clone(), false).map_err(|_| "no open");
+    let (first, last) = (open()?, open()?);
+    let page = device.cache.page(device, 0);
+    page.map_err(|_| "a read failed")?;
+    let held = device.cache.len();
+    drop(first);
+    check(
+        held != 0 && device.cache.len() == held,
+        "an open disk lost its pages",
+    )?;
+    drop(last);
+    check(device.cache.is_empty(), "a closed disk kept its pages")?;
+
+    let last = open()?;
+    upper.disk.test_suspend();
+    let read = sched::attempt(|| device.cache.page(device, 0));
+    let waits = matches!(read, Err(Errno::EAGAIN)) && !device.cache.is_empty();
+    drop(last);
+    let forgotten = device.cache.is_empty();
+    let resumed = upper.disk.test_resume();
+    resumed.map_err(|_| "the disk was not resumed")?;
+    // Waits for all that is on its way.
+    upper.disk.test_suspend();
+    let resumed = upper.disk.test_resume();
+    resumed.map_err(|_| "the disk was not resumed")?;
+    check(waits, "the read did not wait for the disk")?;
+    check(
+        forgotten && device.cache.is_empty(),
+        "a page came in after the last close",
     )
 }
 

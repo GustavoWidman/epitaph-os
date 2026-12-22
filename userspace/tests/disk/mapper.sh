@@ -141,5 +141,46 @@ if grep -q "(epitaph)" /proc/version; then
     done
 fi
 
+# What is written through a disk shows in the device below.
+part /fixtures/random 0 8 > /tmp/new
+part "$two" 4000 8 > /tmp/want
+dmsetup create over --table "0 64 linear $two 4000"
+dd if=/tmp/new of=/dev/mapper/over conv=fsync 2> /dev/null
+dmsetup remove over
+part "$two" 4000 8 | cmp - /tmp/new || fail "the device below has what it had before"
+
+# A device keeps what it read while a program or a mount has it open, and
+# reads again after that. The filesystem does not use its last block.
+mkdir -p /mnt
+last=$((16 * 2048 - 8))
+behind() { dd if="$1" of=/tmp/one bs=512 seek=$last conv=notrunc 2> /dev/null; }
+mkfs.ext4 -q -F -b 4096 "$one"
+part /dev/zero 0 8 > /tmp/want
+for hold in program mount; do
+    behind /tmp/want
+    case $hold in
+    program) exec 7< "$one" ;;
+    mount) mount -r -t ext4 "$one" /mnt ;;
+    esac
+    part "$one" $last 8 | cmp - /tmp/want || fail "$hold: not what the file has"
+    behind /tmp/new
+    part "$one" $last 8 | cmp - /tmp/want || fail "$hold: an open device read again"
+    case $hold in
+    program) exec 7<&- ;;
+    mount) umount /mnt ;;
+    esac
+    part "$one" $last 8 | cmp - /tmp/new || fail "$hold: a closed device kept its pages"
+done
+
+# So does a partition, whatever else of the disk is open.
+printf 'label: gpt\nstart=2048,size=8192\n' | sfdisk -q /tmp/two
+parts=$(losetup -fP --show /tmp/two)
+exec 7< "$parts"
+part "${parts}p1" 0 8 > /tmp/want
+dd if=/tmp/new of=/tmp/two bs=512 seek=2048 conv=notrunc 2> /dev/null
+part "${parts}p1" 0 8 | cmp - /tmp/new || fail "a closed partition kept its pages"
+exec 7<&-
+losetup -d "$parts"
+
 losetup -d "$one" "$two"
-rm /tmp/one /tmp/two /tmp/want
+rm /tmp/one /tmp/two /tmp/want /tmp/new

@@ -1216,6 +1216,17 @@ pub fn device(dev: Dev) -> Option<Arc<BlockDevice>> {
     DEVICES.lock().get(&dev).map(|entry| entry.device.clone())
 }
 
+/// Empties the caches of `disk` and its partitions, also of what is still
+/// being read, which would be old if the disk changed meanwhile. Writes go
+/// through a cache, so nothing gets lost.
+fn forget_pages(disk: &Arc<Disk>) {
+    for device in devices() {
+        if Arc::ptr_eq(&device.disk, disk) {
+            device.cache.invalidate();
+        }
+    }
+}
+
 /// Every block device, disks before their partitions.
 pub fn devices() -> Vec<Arc<BlockDevice>> {
     DEVICES
