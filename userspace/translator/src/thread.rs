@@ -9,12 +9,62 @@ use translate::State;
 pub const SLOTS: usize = 4096;
 pub type Table = [[AtomicU64; 2]; SLOTS];
 
+/// What an x86 CPU says of an exception. Linux keeps the last one of each
+/// thread and shows it in the frames of later signals too.
+#[derive(Clone, Copy, Default)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(dead_code, reason = "no Arm frame has it")
+)]
+pub struct Trap {
+    pub number: u64,
+    pub error: u64,
+}
+
+impl Trap {
+    pub const DIVIDE: Self = Self::exception(0);
+    pub const BREAKPOINT: Self = Self::exception(3);
+    pub const INVALID: Self = Self::exception(6);
+    const PRESENT: u64 = 1;
+    const WRITE: u64 = 2;
+    const USER: u64 = 4;
+    const FETCH: u64 = 16;
+
+    const fn exception(number: u64) -> Self {
+        Self { number, error: 0 }
+    }
+
+    pub const fn protection(error: u64) -> Self {
+        Self { number: 13, error }
+    }
+
+    /// `present` when the page is there and forbids the access.
+    pub fn access(present: bool, write: bool) -> Self {
+        let mut error = Self::USER;
+        if present {
+            error |= Self::PRESENT;
+        }
+        if write {
+            error |= Self::WRITE;
+        }
+        Self { number: 14, error }
+    }
+
+    pub fn fetch(present: bool) -> Self {
+        let mut trap = Self::access(present, false);
+        trap.error |= Self::FETCH;
+        trap
+    }
+}
+
 #[repr(C, align(16))]
 pub struct Thread {
     own: usize,
     pub state: State,
     pub area: Area,
     pub raised: abi::Siginfo,
+    /// The last exception of the program, as its signal frames tell it.
+    pub trap: Trap,
     pub lookup: Table,
     pub epoch: AtomicU64,
     exiting: AtomicBool,
@@ -125,6 +175,7 @@ impl Pool {
                     (*ptr).exiting.store(false, Ordering::Release);
                     (&raw mut (*ptr).state).write(state);
                     (&raw mut (*ptr).raised).write(abi::Siginfo::zeroed());
+                    (&raw mut (*ptr).trap).write(Trap::default());
                     (&raw mut (*ptr).area.state).write(0);
                     (&raw mut (*ptr).lookup).write_bytes(0, 1);
                 }

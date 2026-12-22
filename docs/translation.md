@@ -463,8 +463,12 @@ frame to the selected program stack. An interrupted syscall may have to
 run again. In that case the saved PC points at the trap, with arguments
 still in place. A handler can edit the saved PC, general registers,
 condition codes and floating-point image. On x86 that image includes
-the x87 stack in FXSAVE order. On Arm the frame record links to the
-interrupted caller and the vDSO supplies the default return address.
+the x87 stack in FXSAVE order, and the number and error code of the
+thread's last exception. The host instruction tells reads from writes
+for a page fault. One that both reads and writes memory counts as a
+read when the page is missing, unless it has LOCK. On Arm the frame
+record links to the interrupted caller and the vDSO supplies the default
+return address.
 
 The [fault entry](../userspace/translator/src/access.rs) recognizes
 faults in the checked copy by its instruction range. For generated

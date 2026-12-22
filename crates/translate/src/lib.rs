@@ -14,6 +14,8 @@ mod codec;
 mod emit;
 #[cfg(feature = "profile")]
 pub use emit::profile;
+mod host;
+pub use host::arm_writes;
 mod ir;
 mod simd;
 mod unit;

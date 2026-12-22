@@ -10,7 +10,7 @@ use crate::{
 use crate::{
     lock::Lock,
     system::{self, EXEC, READ, WRITE},
-    thread::{Table, SLOTS},
+    thread::{Table, Trap, SLOTS},
     GUEST, HOST,
 };
 use abi::Siginfo;
@@ -637,12 +637,20 @@ pub fn recover(host: u64, info: &Siginfo, context: &mut crate::recover::Ucontext
             // Arm may strip the top-byte tag when reporting the fault.
             // A guest #GP carries SI_KERNEL and a null fault address.
             let page_mask = 0x00ff_ffff_ffff_f000;
+            #[cfg(target_arch = "aarch64")]
+            {
+                // The host PC lies in the text of this unit.
+                let write = translate::arm_writes((host as *const u32).read());
+                let present = info.si_signo == 11 && info.si_code == crate::SEGV_ACCERR;
+                (*ptr).trap = Trap::access(present, write);
+            }
             if GUEST == Arch::X86
                 && info.si_signo == 11
                 && address & page_mask == translate::GENERAL_PROTECTION & page_mask
             {
                 fault.si_code = 128;
                 fault._sifields[0] = 0;
+                (*ptr).trap = Trap::protection(0);
             }
             (&raw mut (*ptr).raised).write(fault);
         }
