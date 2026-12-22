@@ -920,11 +920,19 @@ pub trait Inode: Any + Send + Sync {
         false
     }
 
-    /// Whether page `index` takes stores through a shared mapping as it
+    /// Whether page `index` could take stores through a shared mapping as it
     /// is: it is in memory and the file counts it as changed. Never
-    /// sleeps; a mapping that finds `false` calls [`Inode::page_mkwrite`]
-    /// with no lock held, then asks again.
+    /// sleeps.
     fn page_writable(&self, _index: u64) -> bool {
+        true
+    }
+
+    /// A store through a shared mapping faulted on page `index`. If the page
+    /// is [writable](Inode::page_writable) and the file may change, the
+    /// file's times do, and the mapping lets stores through. It calls
+    /// [`Inode::page_mkwrite`] with no lock held if this is `false`, then
+    /// asks again. Never sleeps.
+    fn page_stored(&self, _index: u64) -> bool {
         true
     }
 

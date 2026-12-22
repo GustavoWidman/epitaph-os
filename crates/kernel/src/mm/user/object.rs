@@ -65,22 +65,29 @@ pub trait MemoryObject: Send + Sync {
     /// reading through a mapping does not fault on every page.
     fn frames_in(&self, _range: Range<u64>, _visit: &mut dyn FnMut(u64, PhysAddr)) {}
 
-    /// Whether a shared mapping must ask [`MemoryObject::page_writable`]
+    /// Whether a shared mapping must ask [`MemoryObject::page_stored`]
     /// before it lets stores reach a page, because the object writes its
-    /// pages back to a disk and must learn which ones changed.
+    /// pages back to a disk and must learn which ones changed, and when.
     fn tracks_writes(&self) -> bool {
         false
     }
 
-    /// Whether page `index` takes stores through a shared mapping as it
-    /// is. Never sleeps.
+    /// Whether page `index` changed since the object wrote it back. Never
+    /// sleeps.
     fn page_writable(&self, _index: u64) -> bool {
         true
     }
 
+    /// Tells the object of a store to page `index` through a shared mapping,
+    /// which may let stores through if this is `true`. If not, the page needs
+    /// [`MemoryObject::prepare_write`] first. Never sleeps.
+    fn page_stored(&self, _index: u64) -> bool {
+        true
+    }
+
     /// Readies page `index` for stores through a shared mapping, so that
-    /// [`MemoryObject::page_writable`] holds. May sleep; never called
-    /// under a lock.
+    /// [`MemoryObject::page_stored`] lets them through. May sleep; never
+    /// called under a lock.
     fn prepare_write(&self, _index: u64) -> Result<(), Fault> {
         Ok(())
     }

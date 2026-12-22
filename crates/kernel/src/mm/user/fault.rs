@@ -198,7 +198,7 @@ impl AddressSpace {
         let shared = vma.sharing == Sharing::Shared;
         if let (Backing::Object { object, first_page }, true) = (&vma.backing, shared) {
             let index = first_page + (page.as_u64() - vma.start.as_u64()) / PAGE_SIZE as u64;
-            if object.tracks_writes() && !object.page_writable(index) {
+            if object.tracks_writes() && !object.page_stored(index) {
                 return outcome.misses(object, index, Need::Store);
             }
         }
@@ -331,8 +331,10 @@ impl AddressSpace {
                 };
                 if shared {
                     // A page whose stores the object tracks is mapped
-                    // read-only until it is readied for them.
-                    let ready = !object.tracks_writes() || object.page_writable(index);
+                    // read-only until the first of them, also if it changed
+                    // before: the store changes the times of the file.
+                    let tracked = object.tracks_writes();
+                    let ready = !tracked || write && may_write && object.page_stored(index);
                     if write && may_write && !ready {
                         frame::put_frames(frame);
                         return outcome.misses(object, index, Need::Store);
@@ -474,13 +476,14 @@ fn map_around(
         .saturating_add(group)
         .min(vma.end.as_u64());
     let index_of = |addr: u64| first_page + (addr - vma.start.as_u64()) / PAGE_SIZE as u64;
-    let writable = vma.sharing == Sharing::Shared && vma.protection.contains(Protection::WRITE);
-    let tracked = object.tracks_writes();
+    // The first store to a page that the object tracks has to fault.
+    let writable = vma.sharing == Sharing::Shared
+        && vma.protection.contains(Protection::WRITE)
+        && !object.tracks_writes();
+    let flags = page_flags(vma.protection, writable);
     let group = index_of(start)..index_of(end);
     object.frames_in(group.clone(), &mut |index, frame| {
         let virt = VirtAddr::new(vma.start.as_u64() + (index - first_page) * PAGE_SIZE as u64);
-        let writable = writable && (!tracked || object.page_writable(index));
-        let flags = page_flags(vma.protection, writable);
         if table.map(virt, frame, flags) {
             shared_ref(frame);
             mapped.count(frame);
