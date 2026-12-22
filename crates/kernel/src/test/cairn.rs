@@ -1174,6 +1174,10 @@ fn failed_write() -> TestResult {
         lost.fsync(false) == Err(Errno::EIO),
         "a failed write was not reported",
     )?;
+    check(
+        fs.sync() == Err(Errno::EIO),
+        "syncfs does not tell of a failed write",
+    )?;
     disk.fails_writes.store(false, Ordering::Relaxed);
     let before = disk.written.lock().0.len();
     check(

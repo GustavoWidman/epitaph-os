@@ -440,6 +440,8 @@ struct Shared {
     /// The device name `mount` was given, for `/proc/mounts`.
     source: String,
     read_only: AtomicBool,
+    /// The writebacks of any file that lost data, for `syncfs`.
+    lost: WriteErrors,
     /// One commit, checkpoint or step of a trim on its way to the disk at a
     /// time.
     committing: Mutex<()>,
@@ -1653,6 +1655,7 @@ fn start(
         clock: Clock::new(),
         source,
         read_only: AtomicBool::new(read_only),
+        lost: WriteErrors::default(),
         committing: Mutex::new(()),
         freezing: freeze::Freezing::new(),
         commits_waiting: AtomicUsize::new(0),
@@ -1941,6 +1944,10 @@ impl FileSystem for Ext4Fs {
 
     fn sync(&self) -> vfs::Result<()> {
         self.shared.sync()
+    }
+
+    fn lost(&self) -> Option<&WriteErrors> {
+        Some(&self.shared.lost)
     }
 
     fn options(&self) -> String {
@@ -2931,7 +2938,10 @@ impl Node {
                 let mut kept = self.mtime.lock();
                 *kept = kept.or(mtime);
             }
-            Err(_) => self.lost.record(),
+            Err(_) => {
+                self.lost.record();
+                self.shared.lost.record();
+            }
         }
         self.unlisted();
         result
