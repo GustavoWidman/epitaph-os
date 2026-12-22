@@ -6,7 +6,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use vfs::PAGE_SIZE;
 
-use super::{cairn, ext4};
+use super::{cairn, ext4, vfat};
 use crate::{cgroup::memory::Account, mm};
 
 const PAGE: u64 = PAGE_SIZE as u64;
@@ -98,4 +98,5 @@ pub fn write_back_of(account: Option<&Account>) {
 pub fn sync_all() {
     ext4::sync_all();
     cairn::sync_all();
+    vfat::sync_all();
 }

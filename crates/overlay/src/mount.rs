@@ -313,6 +313,9 @@ impl FileSystem for Overlay {
     }
 
     fn unmounted(&self) {
+        if !self.read_only() {
+            let _ = self.sync();
+        }
         self.shared.remembers.store(false, Ordering::Relaxed);
         forget(|node| Arc::ptr_eq(&node.shared, &self.shared));
     }
