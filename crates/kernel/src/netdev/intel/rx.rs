@@ -192,12 +192,15 @@ impl Net {
     pub(super) fn worker(&self, index: usize) {
         let pair = &self.pairs[index];
         sched::current().count_as_deferred();
-        loop {
-            sched::sleep_until_woken(None, || pair.scheduled.load(Ordering::Acquire));
-            pair.scheduled.store(false, Ordering::Release);
-            while self.poll(pair, index) {
-                sched::yield_now();
-            }
-        }
+        let frames = || pair.scheduled.load(Ordering::Acquire);
+        sched::serve(
+            || sched::sleep_until_woken(None, frames).then_some(()),
+            |()| {
+                pair.scheduled.store(false, Ordering::Release);
+                while self.poll(pair, index) {
+                    sched::yield_now();
+                }
+            },
+        );
     }
 }
