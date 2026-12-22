@@ -276,6 +276,25 @@ fn frame_blocks() -> TestResult {
     Ok(())
 }
 
+/// Runs `work` while every free block of memory is a single frame, so that
+/// the heap makes large buffers of those.
+pub(super) fn in_single_frames<T>(work: impl FnOnce() -> T) -> T {
+    let mut held = Vec::with_capacity(mm::stats().total_bytes as usize / PAGE_SIZE / 2);
+    for order in (1..=frame::MAX_ORDER).rev() {
+        while let Some(block) = frame::alloc_row(order, frame::Purpose::Kernel) {
+            for pair in (0..1 << order).step_by(2) {
+                frame::free_frames(PhysAddr::from_pfn(block.pfn() + pair), 0);
+                held.push(PhysAddr::from_pfn(block.pfn() + pair + 1));
+            }
+        }
+    }
+    let result = work();
+    for frame in held {
+        frame::free_frames(frame, 0);
+    }
+    result
+}
+
 /// The heap makes large buffers while every free block is a single frame,
 /// and gives their memory back.
 fn scattered_buffers() -> TestResult {

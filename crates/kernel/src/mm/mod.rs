@@ -20,6 +20,8 @@ pub use cache::{drain_if_asked, CpuCaches};
 pub use heap::bytes_taken;
 pub use row::{kept_page, Row};
 
+use core::ptr;
+
 use epitaph_boot::{BootInfo, EfiMemoryDescriptor};
 
 pub const PAGE_SIZE: usize = 4096;
@@ -82,26 +84,29 @@ pub fn is_scattered(bytes: &[u8]) -> bool {
     scattered::contains(bytes.as_ptr() as u64)
 }
 
+/// The physical address of `byte`, which is on the heap. The bytes after it
+/// in the same page follow it there too, and those of the next page may not.
+pub fn physical_address(byte: &u8) -> PhysAddr {
+    let at = ptr::from_ref(byte) as u64;
+    match scattered::contains(at) {
+        false => PhysAddr::from_direct(at),
+        true => paging::translate(paging::kernel_root(), VirtAddr::new(at))
+            .expect("a buffer is mapped as long as it lives"),
+    }
+}
+
 /// The physical memory behind `bytes`, which are on the heap: each piece's
 /// address and length, in order.
 pub fn physical_runs(bytes: &[u8]) -> impl Iterator<Item = (PhysAddr, usize)> + '_ {
-    let start = bytes.as_ptr() as u64;
     let scattered = is_scattered(bytes);
     let mut done = 0;
     core::iter::from_fn(move || {
-        let left = bytes.len() - done;
-        let at = start + done as u64;
-        if left == 0 {
-            return None;
-        }
-        let (phys, len) = match scattered {
-            false => (PhysAddr::from_direct(at), left),
-            true => {
-                let within = at as usize % PAGE_SIZE;
-                let phys = paging::translate(paging::kernel_root(), VirtAddr::new(at))
-                    .expect("a buffer is mapped as long as it lives");
-                (phys, left.min(PAGE_SIZE - within))
-            }
+        let left = &bytes[done..];
+        let phys = physical_address(left.first()?);
+        let in_page = PAGE_SIZE - phys.as_u64() as usize % PAGE_SIZE;
+        let len = match scattered {
+            false => left.len(),
+            true => left.len().min(in_page),
         };
         done += len;
         Some((phys, len))

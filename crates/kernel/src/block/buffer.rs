@@ -1,7 +1,7 @@
 //! Buffers for direct transfers to a block device.
 
 use super::{Batch, Op, Segment, PAGE_SIZE, SECTOR_SIZE};
-use crate::sync::Mutex;
+use crate::{mm, sync::Mutex};
 use abi::Errno;
 use alloc::sync::Arc;
 
@@ -68,10 +68,10 @@ impl Bounce {
         while pos < end {
             let piece = (pos / PAGE_SIZE + 1) * PAGE_SIZE;
             let piece = piece.min(end) - pos;
-            // SAFETY: `pos` lies inside the allocation.
-            let virt = unsafe { self.ptr.as_ptr().add(pos) } as u64;
+            // The heap may have made the buffer of single frames.
+            let phys = mm::physical_address(&self.bytes_mut()[pos]);
             let segment = Segment {
-                phys: crate::mm::PhysAddr::from_direct(virt).as_u64(),
+                phys: phys.as_u64(),
                 len: piece as u32,
             };
             batch.buffer(op, sector, segment, pos)?;
