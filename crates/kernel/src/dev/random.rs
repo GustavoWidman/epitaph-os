@@ -27,6 +27,10 @@ impl FileOps for Random {
         true
     }
 
+    fn ignores_offsets(&self) -> bool {
+        true
+    }
+
     fn read(&self, file: &OpenFile, buf: &mut [u8]) -> vfs::Result<usize> {
         let mut rest = buf;
         self.read_to(file, rest.len(), &mut |bytes| {

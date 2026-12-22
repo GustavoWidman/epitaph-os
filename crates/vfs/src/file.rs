@@ -94,6 +94,12 @@ pub trait FileOps: Send + Sync + Any {
         false
     }
 
+    /// Whether `pread` and `pwrite` work on a file without a size, wherever
+    /// they are to go, as on `/dev/null`.
+    fn ignores_offsets(&self) -> bool {
+        false
+    }
+
     /// Whether the offsets of a file with a size are addresses: `lseek` goes
     /// to any of 64 bits, and knows no end to go from.
     fn seeks_addresses(&self) -> bool {
@@ -1116,6 +1122,12 @@ impl OpenFile {
             Io::Inode(_) => true,
             Io::Ops(_, ops) => ops.size().is_some(),
         }
+    }
+
+    /// Whether the file is a stream that takes any offset and goes on where
+    /// it is.
+    pub fn ignores_offsets(&self) -> bool {
+        matches!(&self.io, Io::Ops(_, ops) if ops.ignores_offsets())
     }
 
     /// Starts to read `len` bytes at `offset` past the page cache, without

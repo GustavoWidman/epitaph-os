@@ -196,8 +196,8 @@ pub fn read(fd: i32, buf: u64, count: u64) -> Result {
 }
 
 pub fn pread64(fd: i32, buf: u64, count: u64, offset: i64) -> Result {
-    let file = file(fd)?;
-    read_buffer(&file, Some(offset), buf, count)
+    let (file, offset) = positional(fd, offset)?;
+    read_buffer(&file, offset, buf, count)
 }
 
 pub fn readv(fd: i32, iov: u64, count: u64) -> Result {
@@ -206,8 +206,8 @@ pub fn readv(fd: i32, iov: u64, count: u64) -> Result {
 }
 
 pub fn preadv(fd: i32, iov: u64, count: u64, offset: i64) -> Result {
-    let file = positional(fd, offset)?;
-    read_vectors(&file, Some(offset), &CallVectors::read(iov, count)?)
+    let (file, offset) = positional(fd, offset)?;
+    read_vectors(&file, offset, &CallVectors::read(iov, count)?)
 }
 
 /// `preadv2`: an offset of -1 is the file's own position.
@@ -227,24 +227,28 @@ fn flagged(file: &OpenFile, flags: u32, vectors: &[Iovec]) -> Result<Manner> {
     }
 }
 
-/// The file `fd` is, for a transfer at `offset`.
-fn positional(fd: i32, offset: i64) -> Result<Arc<OpenFile>> {
+/// The file `fd` is and where a transfer at `offset` goes, which is `None`
+/// for a device that never looks at it, such as `/dev/null`.
+fn positional(fd: i32, offset: i64) -> Result<(Arc<OpenFile>, Option<i64>)> {
     if offset < 0 {
         return Err(Errno::EINVAL);
     }
     let file = file(fd)?;
-    // Said before what the descriptor may do is looked at.
-    if !file.is_path_only() && !file.has_offsets() {
-        return Err(Errno::ESPIPE);
+    if file.has_offsets() || file.is_path_only() {
+        return Ok((file, Some(offset)));
     }
-    Ok(file)
+    // Said before what the descriptor may do is looked at.
+    match file.ignores_offsets() {
+        true => Ok((file, None)),
+        false => Err(Errno::ESPIPE),
+    }
 }
 
 /// The file `fd` is and where `preadv2` or `pwritev2` at `offset` goes.
 fn either(fd: i32, offset: i64) -> Result<(Arc<OpenFile>, Option<i64>)> {
     match offset {
         -1 => Ok((file(fd)?, None)),
-        offset => Ok((positional(fd, offset)?, Some(offset))),
+        offset => positional(fd, offset),
     }
 }
 
@@ -417,8 +421,8 @@ pub fn write(fd: i32, buf: u64, count: u64) -> Result {
 }
 
 pub fn pwrite64(fd: i32, buf: u64, count: u64, offset: i64) -> Result {
-    let file = file(fd)?;
-    write_buffer(&file, Some(offset), Manner::of(&file), buf, count)
+    let (file, offset) = positional(fd, offset)?;
+    write_buffer(&file, offset, Manner::of(&file), buf, count)
 }
 
 pub fn writev(fd: i32, iov: u64, count: u64) -> Result {
@@ -432,10 +436,10 @@ pub fn writev(fd: i32, iov: u64, count: u64) -> Result {
 }
 
 pub fn pwritev(fd: i32, iov: u64, count: u64, offset: i64) -> Result {
-    let file = positional(fd, offset)?;
+    let (file, offset) = positional(fd, offset)?;
     write_vectors(
         &file,
-        Some(offset),
+        offset,
         Manner::of(&file),
         &CallVectors::read(iov, count)?,
     )
