@@ -1264,7 +1264,21 @@ fn start(
         stop: AtomicBool::new(false),
         mounts: AtomicUsize::new(1),
     });
-    let root = Node::get(&shared, ROOT_INO).map_err(report)?;
+    match run(&shared) {
+        Ok(root) => {
+            MOUNTED.lock().push(Arc::downgrade(&shared));
+            Ok(Arc::new(Ext4Fs { shared, root }))
+        }
+        Err(err) => {
+            shared.shut_down();
+            Err(err)
+        }
+    }
+}
+
+/// Reads the root of the filesystem `shared` and starts its flusher.
+fn run(shared: &Arc<Shared>) -> Result<Arc<Node>, Errno> {
+    let root = Node::get(shared, ROOT_INO).map_err(report)?;
     if root.raw().file_type() != ext4::FileType::Directory {
         log!(Error, "Epitaph ext4: the root is not a directory");
         return Err(Errno::EUCLEAN);
@@ -1273,8 +1287,7 @@ fn start(
     if sched::spawn("ext4-flush", move || flusher(thread)).is_err() {
         return Err(Errno::ENOMEM);
     }
-    MOUNTED.lock().push(Arc::downgrade(&shared));
-    Ok(Arc::new(Ext4Fs { shared, root }))
+    Ok(root)
 }
 
 /// Checks the syntax of ext4 mount options. The journal and allocation
