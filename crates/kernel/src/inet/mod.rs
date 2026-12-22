@@ -1347,7 +1347,7 @@ impl net::tcp::Output for From<'_, '_> {
 }
 
 /// The destination of a packet the stack built.
-fn packet_destination(packet: &Packet) -> Option<IpAddr> {
+pub(crate) fn packet_destination(packet: &Packet) -> Option<IpAddr> {
     let front = packet.front();
     match front.first()? >> 4 {
         4 if front.len() >= ipv4::HEADER => {

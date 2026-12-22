@@ -161,6 +161,10 @@ pub enum Taker {
     /// `bind` or `listen` of a stream socket.
     Stream,
     Datagram,
+    /// A datagram socket of the kernel's own. A tunnel opens it as it comes up,
+    /// under the lock of the configuration and with interrupts masked, where
+    /// nothing may give way.
+    Kernel,
 }
 
 /// How many ports are tried before others may have the CPU.
@@ -245,8 +249,9 @@ impl<S> Ports<S> {
 
     /// Takes `port` for a socket, or with port 0 an ephemeral port of `range`,
     /// which `own`, its `IP_LOCAL_PORT_RANGE`, can narrow. For that the caller
-    /// has no lock, as a search can take long and gives way to others. `ENOMEM`
-    /// if there is no memory for one more in the list of the port.
+    /// has no lock, as a search can take long and gives way to others, but for
+    /// [`Taker::Kernel`]. `ENOMEM` if there is no memory for one more in the
+    /// list of the port.
     pub fn bind(
         &self,
         port: u16,
@@ -291,6 +296,10 @@ impl<S> Ports<S> {
         let taken = match taker {
             Taker::Stream => first(bind(range, reuseaddr, random), take),
             Taker::Datagram => first(datagram(range, random as u32), take),
+            Taker::Kernel => {
+                let taken = datagram(range, random as u32).find_map(take);
+                taken.map(|port| (port, 0))
+            }
         };
         taken.map_or(Err(Errno::EADDRINUSE), |(port, _)| port)
     }
