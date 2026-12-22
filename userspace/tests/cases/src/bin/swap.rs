@@ -142,6 +142,7 @@ fn run(case: &str, disk: &str, seed: u64, steps: Option<usize>) {
         "reach" => reach(disk),
         "limited" => limited(disk),
         "full" => full(disk),
+        "small_blocks" => small_blocks(disk),
         "on_loop" => on_loop(disk),
         "failing" => failing(disk),
         "claim" => claim(disk),
@@ -3246,24 +3247,98 @@ fn full(disk: &str) {
     area.off();
 }
 
+fn shell(script: &str) {
+    let status = Command::new("/bin/sh")
+        .args([
+            "-c",
+            &format!("PATH=/nix/profile/disk:/nix/profile/bin:/bin; {script}"),
+        ])
+        .status()
+        .unwrap_or_else(|err| fail(format!("{script}: {err}")));
+    if !status.success() {
+        fail(format!("{script}: {status}"));
+    }
+}
+
+/// Swap files on a filesystem with blocks of 1 KiB, whose extents need not
+/// start on a page of the disk. Swap takes the pages that the file has whole,
+/// and writes to nothing else there.
+fn small_blocks(disk: &str) {
+    const MOUNT: &str = "/swap-blocks";
+    const FILE: &str = "/swap-blocks/swapfile";
+    const OTHER: &str = "/swap-blocks/other";
+    const PAGES: usize = 2048;
+    /// Not a multiple of a page.
+    const PIECE: usize = 5 << 10;
+    let _ = swapoff(disk);
+    // With blocks this small, mke2fs makes a larger orphan file than Linux
+    // mounts.
+    shell(&format!(
+        "umount {MOUNT} 2>/dev/null; mkfs.ext4 -q -F -b 1024 -O ^orphan_file {disk} && \
+         mkdir -p {MOUNT} && \
+         mount -t ext4 {disk} {MOUNT}"
+    ));
+    // Both files grow by turns, so that the blocks of one are beside those of
+    // the other.
+    let create = |path| File::create(path).unwrap_or_else(|err| fail(format!("{path}: {err}")));
+    let (mut file, mut other) = (create(FILE), create(OTHER));
+    let mut left = PAGES * PAGE;
+    while left != 0 {
+        let len = left.min(PIECE * 100);
+        for (to, byte) in [(&mut file, 0), (&mut other, 7)] {
+            for piece in vec![byte; len].chunks(PIECE) {
+                let written = to.write_all(piece).and_then(|()| match left % 3 {
+                    0 => to.sync_data(),
+                    _ => Ok(()),
+                });
+                written.unwrap_or_else(|err| fail(format!("writing below {MOUNT}: {err}")));
+            }
+        }
+        left -= len;
+    }
+    drop((file, other));
+    mkswap(FILE, PAGES as u64, &[]);
+    swapon(FILE, 0).unwrap_or_else(|errno| fail(format!("swapon {FILE} failed with {errno}")));
+    let area = Area { path: FILE.into() };
+    let size = swaps()[0].size;
+    if size == 0 || size > (PAGES as u64 - 1) * 4 {
+        fail(format!("an area of {size} KiB in a file of {PAGES} pages"));
+    }
+    let region = private(PAGES * 2);
+    fill(&region, 0..PAGES * 2, 111);
+    let _ = region.advise(0..PAGES * 2, MADV_PAGEOUT);
+    let out = count_swapped(&region, 0..PAGES * 2) as u64;
+    if out == 0 || out > size / 4 {
+        fail(format!("{out} pages went to an area of {size} KiB"));
+    }
+    expect(&region, 0..PAGES * 2, Some(111), "pages of the file");
+    drop(region);
+    area.off();
+    // The filesystem's own check reads the disk, and this the other file.
+    shell(&format!(
+        "umount {MOUNT} && e2fsck -fn {disk} && mount -t ext4 {disk} {MOUNT}"
+    ));
+    let kept = fs::read(OTHER).unwrap_or_else(|err| fail(format!("{OTHER}: {err}")));
+    check("the length of the other file", kept.len(), PAGES * PAGE);
+    if let Some(at) = kept.iter().position(|&byte| byte != 7) {
+        fail(format!("byte {at} of the other file is {}", kept[at]));
+    }
+
+    // A hole behind what the header asks for.
+    let file = open_writable(FILE, 0);
+    let grown = file.set_len((PAGES * PAGE * 2) as u64);
+    grown.unwrap_or_else(|err| fail(format!("truncating {FILE}: {err}")));
+    drop(file);
+    check("swapon of a file with a hole", swapon(FILE, 0), Err(EINVAL));
+    shell(&format!("umount {MOUNT} && rmdir {MOUNT}"));
+}
+
 /// A swap file on an ext4 filesystem that a loop device holds is refused,
 /// as a loop device is: writing to it allocates memory. Linux takes it.
 fn on_loop(_disk: &str) {
     const IMAGE: &str = "/swap-loop.img";
     const MOUNT: &str = "/swap-loop";
     const FILE: &str = "/swap-loop/swapfile";
-    let shell = |script: &str| {
-        let status = Command::new("/bin/sh")
-            .args([
-                "-c",
-                &format!("PATH=/nix/profile/disk:/nix/profile/bin:/bin; {script}"),
-            ])
-            .status()
-            .unwrap_or_else(|err| fail(format!("{script}: {err}")));
-        if !status.success() {
-            fail(format!("{script}: {status}"));
-        }
-    };
     shell(&format!(
         "umount {MOUNT} 2>/dev/null; rm -f {IMAGE}; truncate -s 32M {IMAGE} && \
          mkfs.ext4 -q -F -b 4096 {IMAGE} && mkdir -p {MOUNT} && \

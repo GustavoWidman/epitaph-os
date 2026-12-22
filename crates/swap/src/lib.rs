@@ -1,7 +1,7 @@
 //! Swap areas as the kernel keeps them, without any I/O: the header that
 //! `mkswap` writes at the start of an area, the entries that stand for a
-//! page in a page table while it is out, and what each slot of an area
-//! holds.
+//! page in a page table while it is out, where the slots of a swap file are,
+//! and what each slot of an area holds.
 
 #![no_std]
 
@@ -9,12 +9,14 @@ extern crate alloc;
 
 mod entry;
 mod header;
+mod runs;
 mod slots;
 #[cfg(test)]
 mod tests;
 
 pub use entry::{Entry, AREAS, SLOTS};
 pub use header::{Header, MAX_BAD_PAGES, PAGE};
+pub use runs::Runs;
 pub use slots::{Slot, Slots, MAX_COUNT};
 
 /// The bits of `swapon`'s flags: a priority of its own, and discards.

@@ -192,15 +192,15 @@ pub fn swapon(path: Path, flags: u32) -> Result<(), Errno> {
         FileType::Regular => {
             let file = path.swap()?;
             let mut header = None;
-            let (device, runs) =
+            let (device, found) =
                 fs::ext4::start_swap(&**path.inode(), &mut first, |first, size| {
                     let found = Header::parse(first, size / PAGE_SIZE as u64, true)?;
-                    let pages = u64::from(found.pages);
-                    header = Some(found);
-                    Ok(pages)
+                    Ok(header.insert(found).pages)
                 })?;
             check(&device)?;
-            let header = header.expect("it gave the pages");
+            let mut header = header.expect("it gave the slots");
+            let runs;
+            (runs, header.pages) = found.finish()?;
             (device, runs, Hold::File { _file: file }, header, true)
         }
         FileType::Directory => return Err(Errno::EISDIR),
