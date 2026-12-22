@@ -168,6 +168,9 @@ impl Driver for Fragile {
             if !fails {
                 self.serve(&request);
             }
+            // Decided under the lock that `release` takes, or a request could
+            // join the ones that wait after the last release.
+            let mut held = self.held.lock();
             let is_held = match request.op {
                 Op::Discard => self.holds_discards.load(Ordering::Relaxed),
                 Op::Write => {
@@ -181,9 +184,10 @@ impl Driver for Fragile {
                 if request.op == Op::Discard {
                     self.waited.fetch_add(1, Ordering::Relaxed);
                 }
-                self.held.lock().push(request);
+                held.push(request);
                 continue;
             }
+            drop(held);
             request.done.complete(!fails);
         }
     }
