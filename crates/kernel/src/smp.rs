@@ -89,8 +89,13 @@ impl Kicks {
 ///   else before it sends it.
 /// - comes to be idle only now, it takes the lock of its queue before it
 ///   halts. The task was put there under that lock, so it finds it.
+///
+/// With one CPU up there is none to send an IPI to. Then it does nothing, and
+/// interrupts stay as they are.
 #[must_use]
 pub struct HeldKicks {
+    /// It counts in [`Kicks::held`].
+    holds: bool,
     interrupts_enabled: bool,
     /// It belongs to the CPU it was made on.
     _of_this_cpu: PhantomData<*const ()>,
@@ -98,10 +103,18 @@ pub struct HeldKicks {
 
 #[inline]
 pub fn hold_kicks() -> HeldKicks {
+    if !percpu::has_several() {
+        return HeldKicks {
+            holds: false,
+            interrupts_enabled: false,
+            _of_this_cpu: PhantomData,
+        };
+    }
     let interrupts_enabled = CurrentArch::cpu().disable_interrupts();
     let held = &percpu::this().kicks.held;
     held.store(held.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
     HeldKicks {
+        holds: true,
         interrupts_enabled,
         _of_this_cpu: PhantomData,
     }
@@ -110,6 +123,9 @@ pub fn hold_kicks() -> HeldKicks {
 impl Drop for HeldKicks {
     #[inline]
     fn drop(&mut self) {
+        if !self.holds {
+            return;
+        }
         let Kicks { held, waiting } = &percpu::this().kicks;
         let others = held.load(Ordering::Relaxed) - 1;
         held.store(others, Ordering::Relaxed);
