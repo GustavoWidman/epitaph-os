@@ -313,6 +313,10 @@ add each kind of test.
 - **foreign programs require a [translator](docs/translation.md).** without one installed
   the kernel returns `ENOEXEC`. the [kernel interface](docs/translators.md) describes
   what tracing and core dumps can see.
+- **old cpus leak, and it lets them.** on a cpu with meltdown (intel before cascade lake,
+  cortex-a75) any program can read all memory, containers included, so don't run anything
+  there that you don't trust. a line at boot says so, and `docs/architecture.md` lists the
+  other leaks and what is guarded.
 - **some of a unit file is only read.** under epitaph's own pid 1 services run in their sandbox,
   but a few settings, such as `IPAccounting` and `BPFProgram`, are named in
   `systemctl status` as not applied, and a service that wants a disk image for its root doesn't

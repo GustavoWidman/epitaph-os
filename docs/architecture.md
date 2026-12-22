@@ -183,6 +183,10 @@ It has none of the guards that cost time at each system call or switch, so a mac
 | Branch history | Arm CPUs from Cortex-A72 to Neoverse V2, Intel without `BHI_DIS_S` | Memory of the kernel, with fitting code in it |
 | Retbleed, SRSO, ITS | Zen 1 to 5, Intel from Skylake to Rocket Lake | Memory of the kernel, with fitting code in it |
 
+Do not run programs you do not trust on a CPU with Meltdown, in a container either: any program there can read the memory of the kernel and of every other program. The kernel has no separate page tables for user mode, and no option turns such a guard on. `/sys/devices/system/cpu/vulnerabilities/meltdown` says `Vulnerable` on such a CPU.
+
+Arm CPUs without `CSV2` need a call to the firmware against Spectre v2 (`ARCH_WORKAROUND_1`), which the kernel does not make.
+
 A hypervisor guards itself and its guests from each other, and not the programs of one guest. The kernel loads no microcode: the firmware or the hypervisor has to.
 
 `cargo test -p errata` checks the lists and the words, `ktest::smp::control_registers` reads the registers back on each CPU, and `user::cpu_leaks` reads the files on both kernels.

@@ -48,6 +48,8 @@ What only NixOS should have goes into the configuration as always, and `boot.epi
 boot.epitaph.configuration.fileSystems."/data".options = [ "noauto" ];
 ```
 
+Epitaph does not guard a CPU with Meltdown, such as an Intel one from before Cascade Lake, so do not run programs you do not trust on such a machine, in a container either. A line at boot says so there, and [the kernel's guards](architecture.md#leaks-of-the-cpu) has the other leaks.
+
 Epitaph's loader is not signed, so with Secure Boot on the machine keeps starting NixOS, and a switch says so. [What does not work](nixos.md#what-does-not-work) applies as well.
 
 ## Generations
