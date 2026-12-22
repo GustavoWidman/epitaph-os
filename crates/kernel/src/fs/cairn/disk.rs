@@ -6,8 +6,11 @@
 //! makes everything after it fail: only a fresh mount can tell what the disk
 //! has.
 
-use alloc::{sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
+use core::{
+    ops::Range,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+};
 
 use abi::Errno;
 use cairn::{Device, Error, SECTOR};
@@ -33,13 +36,22 @@ const MOST_UNDER_WAY: usize = 32 << 20;
 struct Write {
     number: u64,
     done: Arc<Completion>,
+    sectors: Range<u64>,
     pages: Vec<Arc<Page>>,
+}
+
+/// The writes on their way in the order of their numbers, with some that are
+/// over behind one that is not.
+#[derive(Default)]
+struct UnderWay {
+    writes: VecDeque<Write>,
+    bytes: usize,
 }
 
 /// The writes on their way to a disk.
 pub(super) struct Writes {
     device: Arc<BlockDevice>,
-    under_way: SpinLock<Vec<Write>>,
+    under_way: SpinLock<UnderWay>,
     /// How many there have been.
     sent: AtomicU64,
     /// The discards that a trim started last.
@@ -51,7 +63,7 @@ impl Writes {
     pub(super) fn new(device: Arc<BlockDevice>) -> Arc<Writes> {
         Arc::new(Writes {
             device,
-            under_way: SpinLock::new(Vec::new()),
+            under_way: SpinLock::new(UnderWay::default()),
             sent: AtomicU64::new(0),
             discards: SpinLock::new(None),
             failed: AtomicBool::new(false),
@@ -90,10 +102,31 @@ impl Writes {
     pub(super) fn wait_for(&self, sent: u64) -> Result<(), Errno> {
         let mine: Vec<Arc<Completion>> = {
             let under_way = self.under_way.lock();
-            let mine = under_way.iter().filter(|write| write.number <= sent);
+            let mine = under_way.writes.iter();
+            let mine = mine.take_while(|write| write.number <= sent);
             mine.map(|write| write.done.clone()).collect()
         };
-        for done in mine {
+        self.wait(mine)
+    }
+
+    /// Waits until the disk has taken every write to one of `places`.
+    fn wait_for_sectors(&self, places: &[Range<u64>]) -> Result<(), Errno> {
+        let meets = |write: &&Write| {
+            let is_met = |place: &Range<u64>| {
+                write.sectors.start < place.end && place.start < write.sectors.end
+            };
+            places.iter().any(is_met)
+        };
+        let theirs: Vec<Arc<Completion>> = {
+            let under_way = self.under_way.lock();
+            let theirs = under_way.writes.iter().filter(meets);
+            theirs.map(|write| write.done.clone()).collect()
+        };
+        self.wait(theirs)
+    }
+
+    fn wait(&self, writes: Vec<Arc<Completion>>) -> Result<(), Errno> {
+        for done in writes {
             if done.wait().is_err() {
                 self.fail();
             }
@@ -102,19 +135,21 @@ impl Writes {
         self.result()
     }
 
-    /// Lets the pages go of the writes that are over.
+    /// Lets the pages go of the writes that are over, up to the first that is
+    /// not.
     fn forget_finished(&self) {
-        let finished: Vec<Write> = {
-            let mut under_way = self.under_way.lock();
-            let is_over = |write: &mut Write| write.done.is_done();
-            let finished: Vec<Write> = under_way.extract_if(.., is_over).collect();
+        let mut finished = Vec::new();
+        let mut under_way = self.under_way.lock();
+        while let Some(write) = under_way.writes.pop_front_if(|write| write.done.is_done()) {
+            under_way.bytes -= write.pages.len() * PAGE_SIZE;
             // Under the lock, so that who does not find a write here knows
             // what became of it.
-            if finished.iter().any(|write| !write.done.succeeded()) {
+            if !write.done.succeeded() {
                 self.fail();
             }
-            finished
-        };
+            finished.push(write);
+        }
+        drop(under_way);
         drop(finished);
     }
 
@@ -155,9 +190,8 @@ impl Writes {
             self.forget_finished();
             let oldest = {
                 let under_way = self.under_way.lock();
-                let pages: usize = under_way.iter().map(|write| write.pages.len()).sum();
-                match under_way.first() {
-                    Some(first) if pages * PAGE_SIZE > most => first.done.clone(),
+                match under_way.writes.front() {
+                    Some(first) if under_way.bytes > most => first.done.clone(),
                     _ => return,
                 }
             };
@@ -187,33 +221,39 @@ impl Writes {
         let mut row = Row::default();
         let mut batch = Batch::new(&self.device);
         let mut pages = Vec::with_capacity(count as usize);
+        // Where the pages of the batch start.
+        let mut start = sector;
         for (index, bytes) in data.chunks(PAGE_SIZE).enumerate() {
+            let at = sector + (index * (PAGE_SIZE / SECTOR)) as u64;
             let page = match row.page(index as u64, count) {
                 Ok(page) => Arc::new(page),
                 Err(_) => {
                     if !pages.is_empty() {
                         let part = core::mem::replace(&mut batch, Batch::new(&self.device));
-                        self.submit(part, core::mem::take(&mut pages));
+                        self.submit(part, start..at, core::mem::take(&mut pages));
+                        start = at;
                     }
                     self.page(&mut row, index as u64, count)?
                 }
             };
             cache::store(&page, 0, bytes);
-            let at = sector + (index * (PAGE_SIZE / SECTOR)) as u64;
             batch.page(Op::Write, at, &page, 0, bytes.len())?;
             pages.push(page);
         }
-        self.submit(batch, pages);
+        let end = sector + (data.len() / SECTOR) as u64;
+        self.submit(batch, start..end, pages);
         Ok(())
     }
 
-    /// Sends `batch`, which writes `pages`, to the disk.
-    fn submit(&self, batch: Batch<'_>, pages: Vec<Arc<Page>>) {
+    /// Sends `batch`, which writes `pages` to `sectors`, to the disk.
+    fn submit(&self, batch: Batch<'_>, sectors: Range<u64>, pages: Vec<Arc<Page>>) {
         let mut under_way = self.under_way.lock();
         let number = self.sent.fetch_add(1, Ordering::AcqRel) + 1;
-        under_way.push(Write {
+        under_way.bytes += pages.len() * PAGE_SIZE;
+        under_way.writes.push_back(Write {
             number,
             done: batch.completion(),
+            sectors,
             pages,
         });
         drop(under_way);
@@ -227,8 +267,11 @@ pub(super) struct Disk(pub(super) Arc<Writes>);
 impl Disk {
     /// Reads `places`, each from the sector that comes with it, in one batch.
     fn fetch(&self, places: &mut [(u64, &mut [u8])]) -> Result<(), Errno> {
-        // One of the writes may be to these sectors.
-        self.0.wait_for(self.0.sent())?;
+        let sectors: Vec<Range<u64>> = places
+            .iter()
+            .map(|(sector, data)| *sector..sector + data.len().div_ceil(SECTOR) as u64)
+            .collect();
+        self.0.wait_for_sectors(&sectors)?;
         let pages_of = |data: &[u8]| data.len().div_ceil(PAGE_SIZE);
         let count = places.iter().map(|(_, data)| pages_of(data)).sum();
         let mut row = Row::default();
