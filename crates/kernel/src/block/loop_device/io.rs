@@ -14,6 +14,9 @@ use crate::{
     sync::{IrqSpinLock, Mutex, MutexGuard},
 };
 
+/// The most zeroes written to a file at once.
+const ZEROES: usize = 64 * 1024;
+
 /// The file and memory stay alive even for reads that nobody waits for.
 struct Work {
     backing: Arc<Backing>,
@@ -256,6 +259,20 @@ impl Work {
 }
 
 impl Backing {
+    fn write_zeroes(&self, offset: u64, len: usize) -> Result<()> {
+        let zeroes = vec![0; len.min(ZEROES)];
+        let mut done = 0;
+        while done < len {
+            let at = WriteAt::Offset(offset + done as u64);
+            let piece = &zeroes[..zeroes.len().min(len - done)];
+            match self.inode.write_at(at, piece)? {
+                (0, _) => return Err(Errno::EIO),
+                (written, _) => done += written,
+            }
+        }
+        Ok(())
+    }
+
     fn transfer(&self, request: &Request, sectors: u64, cursor: &mut Cursor<'_>) -> Result<()> {
         let offset = self.info.lo_offset + request.sector * SECTOR_SIZE;
         let len = (sectors * SECTOR_SIZE) as usize;
@@ -271,7 +288,15 @@ impl Backing {
                         .erase(Op::WriteZeroes, [(offset / SECTOR_SIZE, request.sectors)]);
                 }
                 let flags = FallocFlags::FALLOC_FL_KEEP_SIZE | FallocFlags::FALLOC_FL_PUNCH_HOLE;
-                inode.fallocate(flags, offset, len as u64)
+                match inode.fallocate(flags, offset, len as u64) {
+                    // A filesystem without holes, such as FAT.
+                    Err(Errno::EOPNOTSUPP) if request.op == Op::WriteZeroes => {
+                        self.write_zeroes(offset, len)
+                    }
+                    // Nobody may count on what a discard leaves.
+                    Err(Errno::EOPNOTSUPP) => Ok(()),
+                    done => done,
+                }
             }
             Op::Read => {
                 let got = if self.block.is_some() {
