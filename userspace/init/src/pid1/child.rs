@@ -308,10 +308,12 @@ fn command_line(
     // process is not.
     unsafe { libc::setsid() };
 
-    let identity = match handed.identity.take() {
-        Some(identity) => identity?,
-        None => Identity::find(unit, exec)?,
-    };
+    let identity = handed.identity.take().unwrap_or_else(|| {
+        Err(Failure {
+            status: USER,
+            problem: "find its user".to_string(),
+        })
+    })?;
     let is_main = spawn.role == Role::Main;
     let confined = command.privileges != Privileges::Full;
     let [tmp, var_tmp] = match &handed.shared {

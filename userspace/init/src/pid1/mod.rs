@@ -46,6 +46,7 @@ use std::time::SystemTime;
 
 use unit::config::exec::{DirectoryKind, Stream as Output};
 use unit::config::{Condition, EmergencyAction, JobMode};
+use unit::dynamic::DynamicUsers;
 use unit::journal::{Identity, Journal};
 use unit::journalctl::Reading;
 use unit::load::snapshot::Snapshot;
@@ -231,6 +232,7 @@ struct Init {
     shared: HashMap<Name, shared::Handle>,
     /// The users and groups of the units that run.
     owners: HashMap<Name, [Option<Claim>; 2]>,
+    dynamic_users: DynamicUsers,
     paths: HashMap<UnitId, u64>,
     log: Log,
     end: Option<EmergencyAction>,
@@ -379,6 +381,7 @@ impl Init {
             shared: HashMap::new(),
             credential_readers: HashMap::new(),
             owners: HashMap::new(),
+            dynamic_users: DynamicUsers::default(),
             paths: HashMap::new(),
             end: None,
         };
