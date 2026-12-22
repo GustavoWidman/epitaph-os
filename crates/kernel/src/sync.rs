@@ -3,7 +3,7 @@ use core::{
     cell::UnsafeCell,
     hint::spin_loop,
     ops::{Deref, DerefMut},
-    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    sync::atomic::{fence, AtomicBool, AtomicU32, Ordering},
     time::Duration,
 };
 
@@ -60,6 +60,21 @@ impl<T> IrqSpinLock<T> {
         Self {
             locked: AtomicBool::new(false),
             value: UnsafeCell::new(value),
+        }
+    }
+
+    /// Comes after every holder that looked for what this CPU stored before
+    /// this and missed it: waits until it let go, and sees what it changed.
+    /// A holder looks once it let go, with a load that acquires, and pays
+    /// nothing for the order.
+    ///
+    /// On x86_64 to take a lock is a barrier, so a holder that missed the
+    /// store has the lock by the load here. On aarch64 a load that acquires
+    /// comes after the release that lets go.
+    pub fn pass(&self) {
+        fence(Ordering::SeqCst);
+        while self.locked.load(Ordering::Acquire) {
+            relax();
         }
     }
 

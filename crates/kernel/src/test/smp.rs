@@ -46,6 +46,7 @@ pub(super) const TESTS: &[Test] = &[
     ("locked_counter", locked_counter),
     ("split_lock", split_lock),
     ("store_then_look", store_then_look),
+    ("passed_lock", passed_lock),
     ("tlb_shootdown", tlb_shootdown),
     ("barrier_waits", barrier_waits),
     ("root_in_use", root_in_use),
@@ -213,10 +214,11 @@ fn split_lock() -> TestResult {
 }
 
 /// What the two CPUs of [`never_both_miss`] store, each in a cache line of
-/// its own.
+/// its own, and a lock to store under.
 #[derive(Default)]
 struct Stored {
     words: [Apart; 2],
+    lock: IrqSpinLock<()>,
 }
 
 #[derive(Default)]
@@ -271,6 +273,23 @@ fn store_then_look() -> TestResult {
         stored.words[1 - OWN].0.load(Ordering::Acquire) < round
     }
     never_both_miss([look::<0>, look::<1>])
+}
+
+/// Who stores and then passes a lock sees what a holder stored that looked
+/// too early once it let go.
+fn passed_lock() -> TestResult {
+    let holds = |stored: &Stored, round| {
+        let held = stored.lock.lock();
+        stored.words[0].0.store(round, Ordering::Relaxed);
+        drop(held);
+        stored.words[1].0.load(Ordering::Acquire) < round
+    };
+    let passes = |stored: &Stored, round| {
+        stored.words[1].0.store(round, Ordering::Relaxed);
+        stored.lock.pass();
+        stored.words[0].0.load(Ordering::Relaxed) < round
+    };
+    never_both_miss([holds, passes])
 }
 
 /// A lock that is held stays so, whoever fails to take it.
