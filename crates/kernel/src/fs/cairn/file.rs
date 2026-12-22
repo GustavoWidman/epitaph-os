@@ -5,7 +5,7 @@ use alloc::{sync::Arc, vec::Vec};
 use core::{ops::Range, sync::atomic::Ordering};
 
 use abi::Errno;
-use cairn::{Kind, Place, Volume, SECTOR};
+use cairn::{Kind, Place, Promise, Volume, SECTOR};
 use vfs::{Inode, Page, PageSet, Told, WriteAt, PAGE_SIZE};
 
 use super::{
@@ -24,9 +24,9 @@ use crate::{
 
 const SECTORS_PER_PAGE: u64 = (PAGE_SIZE / SECTOR) as u64;
 /// The most pages of a file that go to the volume together, an extent.
-const RUN: u64 = 256;
+const RUN: u64 = cairn::MOST_STORED as u64;
 /// The most when memory is short. Still no part of the log.
-const SHORT_RUN: u64 = 16;
+const SHORT_RUN: u64 = cairn::LEAST_STORED as u64;
 
 /// The cached pages of a file that differ from the disk.
 #[derive(Default)]
@@ -41,6 +41,73 @@ pub(super) struct Unsaved {
 impl Unsaved {
     pub(super) fn contains(&self, index: u64) -> bool {
         self.dirty.contains(index) || self.writing.contains(index)
+    }
+}
+
+/// Pages, and how many rows of consecutive ones they are.
+#[derive(Default)]
+pub(super) struct Rows {
+    pages: PageSet,
+    count: usize,
+}
+
+impl Rows {
+    fn of(pages: PageSet) -> Rows {
+        let count = pages.runs(0..u64::MAX).count();
+        Rows { pages, count }
+    }
+
+    fn promise(&self) -> Promise {
+        Promise {
+            blocks: self.pages.len(),
+            rows: self.count,
+        }
+    }
+
+    /// How many ends of the row `run` have a page of the set beside them.
+    fn neighbours(&self, run: &Range<u64>) -> usize {
+        let before = run.start.checked_sub(1);
+        usize::from(before.is_some_and(|index| self.pages.contains(index)))
+            + usize::from(self.pages.contains(run.end))
+    }
+
+    /// Adds the pages of `other`, none of which it has.
+    fn add(&mut self, other: &Rows) {
+        for run in other.pages.runs(0..u64::MAX) {
+            self.count = self.count + 1 - self.neighbours(&run);
+            self.pages.insert(run);
+        }
+    }
+
+    fn remove(&mut self, range: Range<u64>) {
+        loop {
+            let next = self.pages.runs(range.clone()).next();
+            let Some(run) = next else {
+                break;
+            };
+            self.count = self.count + self.neighbours(&run) - 1;
+            self.pages.remove(run);
+        }
+    }
+}
+
+/// The dirty pages of a file that have no blocks, each with one promised.
+#[derive(Default)]
+pub(super) struct Promised {
+    /// Of the pages in [`Unsaved::dirty`].
+    dirty: Rows,
+    /// Of those in [`Unsaved::writing`]. What comes beside them meanwhile is a
+    /// row of its own.
+    writing: Rows,
+}
+
+impl Promised {
+    pub(super) fn len(&self) -> usize {
+        self.dirty.pages.len() + self.writing.pages.len()
+    }
+
+    fn promise(&self) -> Promise {
+        self.dirty.promise().and(self.writing.promise())
     }
 }
 
@@ -73,9 +140,19 @@ impl Node {
         self.size().div_ceil(PAGE)
     }
 
-    /// Marks pages dirty.
-    fn mark_dirty(&self, pages: Range<u64>) {
-        let added = self.unsaved.lock().dirty.insert(pages);
+    /// Marks pages dirty, of which those of `rows` were promised blocks.
+    fn mark_dirty(&self, pages: Range<u64>, rows: &Rows) {
+        let added = {
+            let mut unsaved = self.unsaved.lock();
+            if rows.count != 0 {
+                let mut promised = self.promised.lock();
+                let old = promised.dirty.promise().and(rows.promise());
+                promised.dirty.add(rows);
+                let new = promised.dirty.promise();
+                self.shared.volume.promise_instead(old, new);
+            }
+            unsaved.dirty.insert(pages)
+        };
         DIRTY.fetch_add(added, Ordering::Relaxed);
         process::count_disk_write(added as u64 * PAGE, false);
         self.listed();
@@ -106,16 +183,23 @@ impl Node {
 
     /// Drops the dirty marks and promises of pages cut by a truncate or hole.
     pub(super) fn forget_dirty(&self, pages: Range<u64>) {
-        let gone = self.unsaved.lock().dirty.remove(pages.clone());
+        let gone = {
+            let mut unsaved = self.unsaved.lock();
+            self.change_promised(|promised| promised.dirty.remove(pages.clone()));
+            unsaved.dirty.remove(pages)
+        };
         DIRTY.fetch_sub(gone, Ordering::Relaxed);
         process::count_disk_write(gone as u64 * PAGE, true);
-        self.forget_promised(pages);
     }
 
-    /// Gives back the blocks promised to the pages in `range`.
-    fn forget_promised(&self, range: Range<u64>) {
-        let gone = self.promised.lock().remove(range);
-        self.shared.take_back(gone as u64);
+    /// Makes a `change` to the promised pages, and to what the volume knows of
+    /// them.
+    fn change_promised(&self, change: impl FnOnce(&mut Promised)) {
+        let mut promised = self.promised.lock();
+        let old = promised.promise();
+        change(&mut promised);
+        let new = promised.promise();
+        self.shared.volume.promise_instead(old, new);
     }
 
     /// Writes the file's dirty pages and its time to the volume, and waits
@@ -132,6 +216,8 @@ impl Node {
         let pages = {
             let mut unsaved = self.unsaved.lock();
             unsaved.writing = core::mem::take(&mut unsaved.dirty);
+            let mut promised = self.promised.lock();
+            promised.writing = core::mem::take(&mut promised.dirty);
             unsaved.writing.clone()
         };
         if pages.is_empty() && self.is_stored() {
@@ -165,8 +251,20 @@ impl Node {
             Ok(_) => RUN,
             Err(_) => SHORT_RUN,
         };
-        for all in pages.runs(0..size.div_ceil(PAGE)) {
-            let mut start = all.start;
+        let end = size.div_ceil(PAGE);
+        let mut start = 0;
+        while let Some(all) = pages.runs(start..end).next() {
+            // What was promised blocks goes apart from the rest.
+            let (all, is_promised) = {
+                let promised = self.promised.lock();
+                let next = promised.writing.pages.runs(all.clone()).next();
+                match next {
+                    Some(next) if next.start == all.start => (next, true),
+                    Some(next) => (all.start..next.start, false),
+                    None => (all, false),
+                }
+            };
+            start = all.start;
             while start < all.end {
                 // The volume takes the checksums of this copy, as programs
                 // may store to the pages meanwhile.
@@ -198,14 +296,17 @@ impl Node {
                 let mtime = *self.mtime.lock();
                 let before = self.shared.writes.sent();
                 self.change_data(&mut volume, |volume| {
-                    volume.store(self.id, (run.start * PAGE) as usize, &buffer, mtime)
+                    let offset = (run.start * PAGE) as usize;
+                    volume.store(self.id, offset, &buffer, mtime, is_promised)
                 })?;
                 let after = self.shared.writes.sent();
                 if after != before {
                     *sent = Some(after);
                 }
                 drop(volume);
-                self.forget_promised(run);
+                if is_promised {
+                    self.change_promised(|promised| promised.writing.remove(run));
+                }
             }
         }
         let mut volume = self.shared.volume.write();
@@ -255,6 +356,12 @@ impl Node {
         {
             let mut unsaved = self.unsaved.lock();
             let taken = core::mem::take(&mut unsaved.writing);
+            self.change_promised(|promised| {
+                let left = core::mem::take(&mut promised.writing);
+                if again {
+                    promised.dirty.add(&left);
+                }
+            });
             WRITING.fetch_sub(taken.len(), Ordering::Relaxed);
             if again {
                 let before = unsaved.dirty.len();
@@ -534,28 +641,33 @@ impl Node {
 
     /// Promises a block to each page of `range` that has none and no promise
     /// yet, or fails with `ENOSPC`; writeback gives them blocks. Returns the
-    /// pages it promised one.
-    pub(super) fn promise(&self, range: Range<u64>) -> Result<PageSet, Errno> {
+    /// pages it promised one, for [`Node::mark_dirty`]. The caller holds
+    /// `io`.
+    fn promise(&self, range: Range<u64>) -> Result<Rows, Errno> {
         // A dirty page has a block or the promise of one.
         let is_dirty = |index| self.unsaved.lock().dirty.contains(index);
         if range.end - range.start == 1 && is_dirty(range.start) {
-            return Ok(PageSet::new());
+            return Ok(Rows::default());
         }
-        self.shared.with_room(|| {
-            let volume = self.shared.volume.read();
-            let mut pages = self.holes(&volume, range.clone())?;
+        self.shared.with_room(|volume| {
+            let mut pages = self.holes(volume, range.clone())?;
             if pages.is_empty() {
-                return Ok(Some(pages));
+                return Ok(Ok(Rows::default()));
             }
-            let mut promised = self.promised.lock();
-            for run in promised.runs(range.clone()) {
-                pages.remove(run);
+            {
+                let promised = self.promised.lock();
+                for rows in [&promised.dirty, &promised.writing] {
+                    for run in rows.pages.runs(range.clone()) {
+                        pages.remove(run);
+                    }
+                }
             }
-            if !self.shared.promise(&volume, pages.len() as u64) {
-                return Ok(None);
-            }
-            promised.union(&pages);
-            Ok(Some(pages))
+            let rows = Rows::of(pages);
+            let more = rows.promise();
+            Ok(match self.shared.volume.promise(volume, more) {
+                true => Ok(rows),
+                false => Err(more),
+            })
         })
     }
 
@@ -686,6 +798,14 @@ impl Node {
         if size > old {
             self.zero_tail(old)?;
         }
+        let becomes_item = 0 < size && size < PAGE && old >= PAGE;
+        if size > old || becomes_item {
+            self.shared.room_for_names()?;
+        }
+        if becomes_item && self.unsaved.lock().dirty.contains(0) {
+            // The page had a block, so none was promised to it.
+            self.write_back()?;
+        }
         // One in flight may have the pages this cuts.
         let _writeback = self.writeback.lock();
         let cut = size.div_ceil(PAGE)..u64::MAX;
@@ -721,6 +841,16 @@ impl Node {
         if offset >= end {
             return Ok(());
         }
+        // The hole can make two rows of promised pages out of one.
+        let spare = Promise { blocks: 0, rows: 1 };
+        self.shared.hold_room(spare)?;
+        let punched = self.punch_with_room(offset, end);
+        let nothing = Promise::default();
+        self.shared.volume.promise_instead(spare, nothing);
+        punched
+    }
+
+    fn punch_with_room(&self, offset: u64, end: u64) -> Result<(), Errno> {
         // One in flight may have the pages this cuts.
         let _writeback = self.writeback.lock();
         let first = offset.next_multiple_of(PAGE);
@@ -771,7 +901,7 @@ impl Node {
             self.zero_tail(old_size)?;
         }
         let (first, last) = (offset / PAGE, (end - 1) / PAGE);
-        let promised = self.promise(first..last + 1)?;
+        let mut promised = self.promise(first..last + 1)?;
         // The pages are held until they are dirty, so reclaim cannot drop
         // them in between, and filled before the size covers them, so a
         // reader never sees a page this write has not reached.
@@ -828,9 +958,10 @@ impl Node {
         } else {
             end.div_ceil(PAGE)
         };
-        for run in promised.runs(reached..u64::MAX) {
-            self.forget_promised(run);
-        }
+        let old = promised.promise();
+        promised.remove(reached..u64::MAX);
+        let new = promised.promise();
+        self.shared.volume.promise_instead(old, new);
         if written == 0 {
             result?;
             return Err(Errno::EFAULT);
@@ -838,7 +969,7 @@ impl Node {
         // The size first: a writeback leaves out dirty pages past it.
         self.size.fetch_max(end, Ordering::AcqRel);
         self.modified();
-        self.mark_dirty(first..reached);
+        self.mark_dirty(first..reached, &promised);
         Ok((written, end))
     }
 
@@ -849,9 +980,9 @@ impl Node {
             return Err(Errno::ENXIO);
         }
         let page = self.page(index, index..index + 1)?;
-        self.promise(index..index + 1)?;
+        let promised = self.promise(index..index + 1)?;
         self.modified();
-        self.mark_dirty(index..index + 1);
+        self.mark_dirty(index..index + 1, &promised);
         drop(page);
         Ok(())
     }

@@ -22,7 +22,12 @@ use vfs::{
     XATTR_REPLACE,
 };
 
-use super::{disk::Disk, errno, file::Unsaved, now, report, Shared, INO64_GENERATION, PAGE};
+use super::{
+    disk::Disk,
+    errno,
+    file::{Promised, Unsaved},
+    now, report, Shared, INO64_GENERATION, PAGE,
+};
 use crate::{
     block::{
         pages::{Lookup, Pages},
@@ -70,8 +75,8 @@ pub(super) struct Node {
     pub(super) unsaved: SpinLock<Unsaved>,
     /// The writebacks that lost data, for each `fsync` that has not told.
     pub(super) lost: WriteErrors,
-    /// The dirty pages without blocks, each with one promised.
-    pub(super) promised: SpinLock<PageSet>,
+    /// Locked after `unsaved`, if both are.
+    pub(super) promised: SpinLock<Promised>,
     /// Held across a writeback of the file, so `fsync` waits for one
     /// another caller started, and a truncate does not take pages from it.
     pub(super) writeback: Mutex<()>,
@@ -202,7 +207,7 @@ impl Node {
             pages: Pages::of_checked_file(),
             unsaved: SpinLock::new(Unsaved::default()),
             lost: WriteErrors::default(),
-            promised: SpinLock::new(PageSet::new()),
+            promised: SpinLock::new(Promised::default()),
             writeback: Mutex::new(()),
             changed: AtomicU64::new(generation),
             data_changed: AtomicU64::new(generation),
@@ -1251,6 +1256,9 @@ impl Inode for Node {
         keeps_group_id: bool,
     ) -> vfs::Result<()> {
         self.shared.writable()?;
+        if acl.is_some() {
+            self.shared.room_for_names()?;
+        }
         let _rights = self.known().map(Known::changing_rights);
         // As on Linux, the bit stays when a list goes away.
         let drops_group_id = kind == AclKind::Access && acl.is_some() && !keeps_group_id;
@@ -1300,6 +1308,7 @@ impl Inode for Node {
 
     fn setxattr(&self, name: &[u8], value: &[u8], flags: u32) -> vfs::Result<()> {
         self.shared.writable()?;
+        self.shared.room_for_names()?;
         {
             let mut volume = self.shared.volume.write();
             let exists = volume.attribute(self.id, name).is_ok();
