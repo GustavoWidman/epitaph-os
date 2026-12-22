@@ -57,6 +57,7 @@ pub mod uring;
 pub mod vgetrandom;
 pub mod watch_table;
 pub mod watches;
+pub mod wireguard;
 
 /// Ends the test as failed, with `message` as the last line of its output so
 /// that it becomes the reason the runner reports.
