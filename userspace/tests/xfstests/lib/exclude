@@ -1,1 +1,27 @@
-# Tests that the xfstests boot leaves out, one a line, with the reason.
+# Tests that the xfstests boot leaves out, one a line, with the reason. All of
+# them fail on Linux in this boot too.
+
+# Adding an encryption key to the session's keyring fails with `ENOKEY` in this
+# boot.
+ext4/024
+generic/397
+generic/398
+generic/399
+generic/419
+generic/421
+generic/429
+generic/435
+generic/440
+generic/593
+
+# It runs a copy of `ls` under another name, and the coreutils of the image are
+# one program that goes by its name.
+generic/452
+
+# They expect glibc's words for `EDQUOT`, and the image's `ln` and `mv` say it
+# in others.
+generic/681
+generic/682
+
+# It calls `rm` without a file, which the image's `rm` refuses.
+generic/746
