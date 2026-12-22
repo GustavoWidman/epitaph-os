@@ -938,7 +938,7 @@ fn room_for(short: Short, pages: u64, busy: bool) -> Room {
     if matches!(short, Short::Machine) && swap::reopens(areas) {
         return Room::Soon;
     }
-    end_one(short)
+    end_one(short, pages)
 }
 
 /// The most pages of files that a group at its limit keeps mapped.
@@ -1219,8 +1219,9 @@ fn standing(process: &Process, now: Instant) -> Standing {
 
 /// Ends the process of `short` whose end frees the most, and with it the
 /// group that says it ends as a whole. Waits for nothing, and ends nobody
-/// while the memory of another is on its way back.
-fn end_one(short: Short) -> Room {
+/// while the memory of another is on its way back, or once there is room for
+/// `pages` more.
+fn end_one(short: Short, pages: u64) -> Room {
     let group = short.group();
     let within = with_tree(|tree| match tree.is_removed(group) {
         true => Vec::new(),
@@ -1251,6 +1252,12 @@ fn end_one(short: Short) -> Room {
     if *standing == Standing::Ends {
         victim.oom.end.chosen.store(true, Ordering::Relaxed);
         return Room::Soon;
+    }
+    // One that was already gone at the look at the processes may have given
+    // its memory back since the caller found too little.
+    short.empty_stocks();
+    if short.excess(pages) == 0 {
+        return Room::Made;
     }
     short.count(Event::Out);
     let (path, whole) = with_tree(|tree| {
