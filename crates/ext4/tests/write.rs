@@ -234,6 +234,103 @@ fn inline_files_and_directories_grow_out_of_the_inode() {
     rig.finish();
 }
 
+/// Where inode `ino` is in `image`, whose blocks have 4096 bytes.
+fn place(image: &[u8], ino: u32) -> std::ops::Range<usize> {
+    let said = rw::debugfs(image, &format!("imap <{ino}>"));
+    let (block, offset) = said
+        .split_once("located at block ")
+        .and_then(|(_, at)| at.trim().split_once(", offset 0x"))
+        .unwrap_or_else(|| panic!("no place of inode {ino}: {said}"));
+    let offset = usize::from_str_radix(offset, 16).unwrap();
+    let start = block.parse::<usize>().unwrap() * 4096 + offset;
+    start..start + 256
+}
+
+/// Where the hash of the attribute `name` with the prefix `index` is in
+/// `inode`.
+fn hash_of(inode: &[u8], index: u8, name: &[u8]) -> usize {
+    let head = [name.len() as u8, index];
+    let entry = (160..inode.len() - 16)
+        .find(|&at| inode[at..].starts_with(&head) && inode[at + 16..].starts_with(name));
+    entry.expect("the attribute is in the inode") + 12
+}
+
+/// Gives the inline directory `dir` of `image` more names for `file`, its
+/// only one, in the attribute, as Linux does once the block map is full.
+fn grow_inline(image: &mut [u8], dir: u32, file: u32, names: [&[u8; 24]; 2]) {
+    let links = place(image, file).start + 0x1a;
+    image[links] += 2;
+    let at = place(image, dir);
+    let inode = &mut image[at];
+    inode[4] = 128;
+    // The offset of the value from the first entry, at 164, and its length.
+    inode[166] = 24;
+    inode[172] = 68;
+    for (at, len, name) in [(188, 32, names[0]), (220, 36, names[1])] {
+        inode[at..at + 4].copy_from_slice(&file.to_le_bytes());
+        inode[at + 4..at + 8].copy_from_slice(&[len, 0, 24, 1]);
+        inode[at + 8..at + 32].copy_from_slice(name);
+    }
+}
+
+/// As on Linux, which changes the names of an inline directory in place and
+/// leaves the rest of the attribute that holds them, a hash too.
+#[test]
+fn attributes_in_the_inode_have_no_hash() {
+    const DATA: (u8, &[u8]) = (7, b"data");
+    const FIRST: &[u8; 24] = b"1-name-of-twenty-four-ch";
+    const SECOND: &[u8; 24] = b"2-name-of-twenty-four-ch";
+    // Without checksums, so that the test can write to an inode.
+    let features = rw::EXT4.replace("metadata_csum,metadata_csum_seed,", "");
+    let features = format!("none,{features},inline_data");
+    let options = ["-b", "4096", "-I", "256", "-O", &features];
+    let tree: [(&str, &[u8]); 2] = [("dir/", b""), ("dir/0-name-of-twenty-four-ch", b"")];
+    let mut image = rw::mkfs_tree(16 * MIB, &options, &tree);
+    let rig = Rig::mount(image.clone());
+    let dir = rig.model_lookup(ROOT, b"dir");
+    let only = rig.model_lookup(dir, b"0-name-of-twenty-four-ch");
+    grow_inline(&mut image, dir, only, [FIRST, SECOND]);
+    rw::assert_clean(&image);
+
+    let mut rig = Rig::mount(image);
+    let now = rig.now();
+    rig.unlink(dir, FIRST).unwrap();
+    let file = rig.create(ROOT, b"file", NodeKind::Regular).unwrap();
+    for (name, value) in [
+        (&b"user.small"[..], &b"value"[..]),
+        (b"security.capability", &[1, 0, 0, 2, 0, 4, 0, 0]),
+    ] {
+        rig.fs
+            .set_xattr(file, name, value, XattrSet::Any, now)
+            .unwrap();
+    }
+    let mut image = rig.finish();
+    for (ino, (index, name)) in [
+        (dir, DATA),
+        (file, (1, b"small")),
+        (file, (6, b"capability")),
+    ] {
+        let inode = &image[place(&image, ino)];
+        let at = hash_of(inode, index, name);
+        assert_eq!(inode[at..at + 4], [0; 4], "the hash of {index} {name:?}");
+    }
+
+    let inode = place(&image, dir);
+    let name = inode.start + 220 + 8;
+    assert!(image[name..].starts_with(SECOND));
+    image[name] = b'3';
+    rw::assert_clean(&image);
+
+    // A hash that an entry has all the same is gone with the next change.
+    let hash = inode.start + hash_of(&image[inode], DATA.0, DATA.1);
+    image[hash..hash + 4].copy_from_slice(&[1, 2, 3, 4]);
+    assert!(!rw::fsck(&image).0, "e2fsck takes a hash that is wrong");
+    let mut rig = Rig::mount(image);
+    rig.unlink(dir, b"3-name-of-twenty-four-ch").unwrap();
+    let image = rig.finish();
+    assert_eq!(image[hash..hash + 4], [0; 4]);
+}
+
 #[test]
 fn extended_attributes_in_the_inode_and_a_block() {
     let mut rig = Rig::mount(ext4_image(16 * MIB, &[]));
