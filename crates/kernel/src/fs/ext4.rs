@@ -4318,8 +4318,6 @@ impl Inode for Node {
                 self.zero_in_page(old_size, old_size.next_multiple_of(PAGE))?;
                 self.write_back()?;
             }
-            // A writeback in flight may be writing blocks a punch frees.
-            let _writeback = self.writeback.lock();
             // Data in the range goes from the cache only once nothing can
             // fail any more, for want of room or of an edge that reads.
             let zeroed = match change {
@@ -4331,6 +4329,8 @@ impl Inode for Node {
                 Change::Punch => 0,
                 _ => self.reserve_holes(blocks.clone())?,
             };
+            // A writeback in flight may be writing blocks a punch frees.
+            let _writeback = self.writeback.lock();
             let changed = self.shared.change(|fs| {
                 if end >= old_size && change != Change::Fill {
                     self.record_size(fs)?;
