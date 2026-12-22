@@ -114,7 +114,8 @@ fn the_names_of_a_reload_or_try_restart_are_one_request() {
         "force-reload",
         "condreload",
     ] {
-        let Ok(Call::Jobs { request, .. }) = systemctl::parse(&words(&format!("{verb} a"))) else {
+        let Ok(Call::Jobs { request, .. }) = systemctl::parse(&words(&format!("{verb} a")), false)
+        else {
             panic!("{verb}");
         };
         assert_eq!(request, Request::ReloadOrTryRestart);
@@ -128,6 +129,7 @@ fn a_verb_that_takes_nothing_is_refused_with_an_argument() {
         "reboot web.service",
         "reboot -f now",
         "halt 0",
+        "kexec now",
         "default web",
         "rescue web",
         "emergency web",
@@ -136,7 +138,7 @@ fn a_verb_that_takes_nothing_is_refused_with_an_argument() {
         "is-system-running web",
     ] {
         assert_eq!(
-            systemctl::parse(&words(line)),
+            systemctl::parse(&words(line), false),
             Err("Too many arguments.".to_string()),
             "{line}"
         );
@@ -150,6 +152,7 @@ fn forced_twice_asks_nobody_to_end_the_system() {
         ("reboot -ff", EmergencyAction::RebootForce),
         ("poweroff --force --force", EmergencyAction::PoweroffForce),
         ("-f halt -f", EmergencyAction::HaltForce),
+        ("kexec -ff", EmergencyAction::KexecForce),
     ] {
         assert_eq!(systemctl::immediate(&words(line)), Some(action), "{line}");
     }
@@ -239,7 +242,7 @@ fn what_this_manager_has_not_is_named() {
     ] {
         let arguments = words(text);
         assert_eq!(
-            systemctl::parse(&arguments).unwrap_err(),
+            systemctl::parse(&arguments, false).unwrap_err(),
             format!("This manager has no {what}."),
             "{text}"
         );

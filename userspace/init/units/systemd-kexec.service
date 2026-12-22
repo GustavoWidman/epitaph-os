@@ -1,0 +1,10 @@
+[Unit]
+Description=Starts the loaded kernel
+DefaultDependencies=no
+Requires=shutdown.target umount.target final.target
+After=shutdown.target umount.target final.target
+SuccessAction=kexec-force
+
+[Service]
+Type=oneshot
+ExecStart=:true

@@ -340,6 +340,9 @@ impl Init {
                 EmergencyAction::Reboot => {
                     self.start_unit("reboot.target", JobMode::ReplaceIrreversibly);
                 }
+                EmergencyAction::Kexec => {
+                    self.start_unit("kexec.target", JobMode::ReplaceIrreversibly);
+                }
                 EmergencyAction::Halt => {
                     self.start_unit("halt.target", JobMode::ReplaceIrreversibly)
                 }

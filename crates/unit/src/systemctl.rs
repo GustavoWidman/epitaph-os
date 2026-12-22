@@ -282,7 +282,7 @@ const UNKNOWN_OPTION: &str = "unrecognized option";
 /// answer itself. systemd's `systemctl` does, on the unit files or over the
 /// manager's D-Bus socket.
 pub fn lacks(arguments: &[String]) -> bool {
-    parse(arguments).is_err_and(|problem| {
+    parse(arguments, true).is_err_and(|problem| {
         problem.starts_with(UNKNOWN_VERB) || problem.starts_with(UNKNOWN_OPTION)
     })
 }
@@ -490,14 +490,16 @@ pub fn immediate(arguments: &[String]) -> Option<EmergencyAction> {
             "poweroff" => Some(EmergencyAction::PoweroffForce),
             "reboot" => Some(EmergencyAction::RebootForce),
             "halt" => Some(EmergencyAction::HaltForce),
+            "kexec" => Some(EmergencyAction::KexecForce),
             _ => None,
         },
         _ => None,
     }
 }
 
-/// Reads the arguments of `systemctl`, without its own name.
-pub fn parse(arguments: &[String]) -> Result<Call, String> {
+/// Reads the arguments of `systemctl`, without its own name. While a kernel is
+/// loaded, `reboot` starts that one, as with systemd, unless it is forced.
+pub fn parse(arguments: &[String], kernel_is_loaded: bool) -> Result<Call, String> {
     if let Some(what) = absent(arguments) {
         return Err(format!("This manager has no {what}."));
     }
@@ -549,6 +551,7 @@ pub fn parse(arguments: &[String]) -> Result<Call, String> {
         "poweroff",
         "reboot",
         "halt",
+        "kexec",
         "daemon-reload",
         "daemon-reexec",
         "is-system-running",
@@ -571,7 +574,14 @@ pub fn parse(arguments: &[String]) -> Result<Call, String> {
         "rescue" => target("rescue.target", JobMode::Isolate),
         "emergency" => target("emergency.target", JobMode::Isolate),
         "poweroff" => down("poweroff.target", EmergencyAction::PoweroffForce),
+        "reboot" if kernel_is_loaded && options.force == 0 => {
+            down("kexec.target", EmergencyAction::KexecForce)
+        }
         "reboot" => down("reboot.target", EmergencyAction::RebootForce),
+        "kexec" if !kernel_is_loaded && options.force == 0 => {
+            return Err("No kexec kernel loaded.".into());
+        }
+        "kexec" => down("kexec.target", EmergencyAction::KexecForce),
         "halt" => down("halt.target", EmergencyAction::HaltForce),
         "daemon-reload" | "daemon-reexec" => Call::DaemonReload,
         "set-environment" | "unset-environment" => {

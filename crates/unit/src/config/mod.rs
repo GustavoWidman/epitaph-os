@@ -287,6 +287,9 @@ pub enum EmergencyAction {
     PoweroffForce,
     Reboot,
     RebootForce,
+    /// Starts the kernel that is loaded, or restarts the machine if none is.
+    Kexec,
+    KexecForce,
     Halt,
     HaltForce,
 }
@@ -300,6 +303,8 @@ impl EmergencyAction {
             EmergencyAction::PoweroffForce => "poweroff-force",
             EmergencyAction::Reboot => "reboot",
             EmergencyAction::RebootForce => "reboot-force",
+            EmergencyAction::Kexec => "kexec",
+            EmergencyAction::KexecForce => "kexec-force",
             EmergencyAction::Halt => "halt",
             EmergencyAction::HaltForce => "halt-force",
         }
@@ -312,10 +317,12 @@ impl EmergencyAction {
             "poweroff-force" | "poweroff-immediate" | "exit-force" => {
                 EmergencyAction::PoweroffForce
             }
-            "reboot" | "kexec" | "soft-reboot" => EmergencyAction::Reboot,
-            "reboot-force" | "reboot-immediate" | "kexec-force" | "soft-reboot-force" => {
+            "reboot" | "soft-reboot" => EmergencyAction::Reboot,
+            "reboot-force" | "reboot-immediate" | "soft-reboot-force" => {
                 EmergencyAction::RebootForce
             }
+            "kexec" => EmergencyAction::Kexec,
+            "kexec-force" => EmergencyAction::KexecForce,
             "halt" => EmergencyAction::Halt,
             "halt-force" | "halt-immediate" => EmergencyAction::HaltForce,
             _ => return None,

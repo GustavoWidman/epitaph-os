@@ -1,0 +1,6 @@
+[Unit]
+Description=Reboot into the loaded kernel
+DefaultDependencies=no
+Requires=systemd-kexec.service
+After=systemd-kexec.service
+AllowIsolate=yes
