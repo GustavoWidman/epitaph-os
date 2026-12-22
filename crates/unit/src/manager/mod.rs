@@ -35,7 +35,7 @@ use crate::config::socket::Socket;
 use crate::config::trigger::Watch;
 use crate::config::{Body, Condition, Dep, EmergencyAction, JobMode, Load, Unit};
 use crate::defaults::Barriers;
-use crate::load::{Files, Loader};
+use crate::load::{FileStates, Files, Loader};
 use crate::mount_table::Changes;
 use crate::name::{Kind, Name};
 use crate::value::{Exit, Usec, INFINITY};
@@ -722,6 +722,7 @@ pub struct Timestamps {
 
 struct Entry {
     unit: Unit,
+    file_states: FileStates,
     /// The names that lead to it.
     names: Vec<Name>,
     edges: BTreeMap<Dep, Vec<UnitId>>,
@@ -755,6 +756,7 @@ impl Entry {
         Entry {
             state: State::initial(&unit),
             unit,
+            file_states: FileStates::default(),
             names: Vec::new(),
             edges: BTreeMap::new(),
             job: None,

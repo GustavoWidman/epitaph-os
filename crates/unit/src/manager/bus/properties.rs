@@ -464,10 +464,12 @@ impl<F: Files> Manager<F> {
             strings(&m.config(*id).drop_ins)
         }),
         row("UnitFileState", "s", |m, id| {
-            string(m.loader.unit_state(m.config(*id)))
+            let entry = &m.units[*id];
+            string(m.loader.unit_state(&entry.unit, &entry.file_states))
         }),
         row("UnitFilePreset", "s", |m, id| {
-            string(m.loader.file_preset(m.config(*id)))
+            let entry = &m.units[*id];
+            string(m.loader.unit_preset(&entry.unit, &entry.file_states))
         }),
         row("NeedDaemonReload", "b", |m, id| {
             Bool(m.loader.is_outdated(m.config(*id)))
