@@ -130,7 +130,7 @@ impl Queues {
         self.existing.fetch_add(1, Ordering::Relaxed);
         let queue = Arc::new_cyclic(|this| Queue {
             this: this.clone(),
-            queues: self.clone(),
+            queues: Arc::downgrade(self),
             ino: self.next_ino.fetch_add(1, Ordering::Relaxed),
             attributes: Attributes::new(perm, cred.fsuid, cred.fsgid),
             unlinked: AtomicBool::new(false),
@@ -256,7 +256,9 @@ impl Inode for Root {
 /// A queue, which is a file and what its descriptors read.
 pub struct Queue {
     this: Weak<Queue>,
-    queues: Arc<Queues>,
+    /// Those of its namespace, which hold it by its name. One that is open
+    /// may outlive them.
+    queues: Weak<Queues>,
     ino: u64,
     attributes: Attributes,
     unlinked: AtomicBool,
@@ -464,7 +466,9 @@ impl Queue {
 
 impl Drop for Queue {
     fn drop(&mut self) {
-        self.queues.existing.fetch_sub(1, Ordering::Relaxed);
+        if let Some(queues) = self.queues.upgrade() {
+            queues.existing.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 
