@@ -1,6 +1,6 @@
 #![no_std]
 
-pub const BOOT_INFO_VERSION: u32 = 7;
+pub const BOOT_INFO_VERSION: u32 = 8;
 
 /// The most bytes of random seed the loader hands over.
 pub const SEED_MAX: usize = 64;
@@ -82,6 +82,15 @@ pub struct BootInfo {
     pub smbios_phys: u64,
     pub smbios_len: u64,
     pub framebuffer: Framebuffer,
+    /// The firmware's system table, which leads to its runtime services.
+    pub efi_system_table: u64,
+    /// Which of the services work, a bit for each as in the table
+    /// `EFI_RT_PROPERTIES_TABLE`.
+    pub efi_supported: u64,
+    /// A copy of the firmware's `EFI_MEMORY_ATTRIBUTES_TABLE` in
+    /// `MEMORY_TYPE_BOOT_DATA`, or zero for both when there is none.
+    pub efi_attributes_phys: u64,
+    pub efi_attributes_len: u64,
 }
 
 /// The screen as the firmware set it up: rows of pixels of four bytes each.
