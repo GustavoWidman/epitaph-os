@@ -11,35 +11,7 @@ let
     python3 ${./units.py} ${config.system.build.etc}/etc/systemd/system > "$out"
   '';
 
-  tools = [
-    "halt"
-    "journalctl"
-    "poweroff"
-    "reboot"
-    "systemctl"
-    "systemd-notify"
-    "systemd-tmpfiles"
-  ];
-
-  # systemd with the manager in place of the programs that only talk to
-  # systemd as the first process. Its unit files and settings, under
-  # `example`, name the package they are in.
-  systemd = pkgs.runCommandLocal "systemd-without-manager" { } ''
-    mkdir -p $out/bin
-    for entry in ${pkgs.systemd}/{*,bin/*}; do
-      [ "$entry" = ${pkgs.systemd}/bin ] || ln -s $entry $out/''${entry#${pkgs.systemd}/}
-    done
-    for tool in ${toString tools}; do
-      ln -sf ${manager} $out/bin/$tool
-    done
-
-    rm $out/example
-    cp -r ${pkgs.systemd}/example $out/example
-    chmod -R u+w $out/example
-    grep -rl ${pkgs.systemd} $out/example | while read -r file; do
-      substituteInPlace $file --replace-fail ${pkgs.systemd} $out
-    done
-  '';
+  systemd = import ./systemd-without-manager.nix { inherit pkgs manager; };
 
   # Dynamically linked PAM session helper for the static musl service manager.
   # Compiled with the build host's clang and lld against the target's glibc

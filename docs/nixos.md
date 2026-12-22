@@ -86,7 +86,7 @@ The flake's `lib.nixos` evaluates any module list the same way, on any host:
 }).config.system.build.toplevel
 ```
 
-The manager lives at `/usr/lib/epitaph/init`, outside the store, so a change to it does not change the system. `epitaph.nix` links `systemctl`, `journalctl`, `poweroff`, `reboot`, `halt`, `systemd-notify` and `systemd-tmpfiles` to it in a copy of the systemd package whose other programs are systemd's own. It also builds a small dynamically linked PAM helper against `linux-pam` and installs it at `/etc/epitaph/pam` for units that set `PAMName=`.
+The manager lives at `/usr/lib/epitaph/init`, outside the store, so a change to it does not change the system. `systemd-without-manager.nix` links `systemctl`, `journalctl`, `poweroff`, `reboot`, `halt`, `systemd-notify` and `systemd-tmpfiles` to it in a copy of the systemd package whose other programs are systemd's own. `epitaph.nix` also builds a small dynamically linked PAM helper against `linux-pam` and installs it at `/etc/epitaph/pam` for units that set `PAMName=`.
 
 ## Unit files
 
