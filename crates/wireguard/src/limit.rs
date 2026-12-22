@@ -93,8 +93,9 @@ impl Limiter {
     }
 
     /// Looks at `count` sources, going round from where the last call ended,
-    /// and forgets those who sent nothing for some time.
-    pub fn sweep(&mut self, now: Instant, count: usize) {
+    /// and forgets those who sent nothing for some time. Says whether that was
+    /// the end of a round.
+    pub fn sweep(&mut self, now: Instant, count: usize) -> bool {
         for _ in 0..count {
             let from = self.looked.map_or(Bound::Unbounded, Bound::Excluded);
             let next = self.sources.range((from, Bound::Unbounded)).next();
@@ -102,10 +103,11 @@ impl Limiter {
             self.looked = next.map(|(source, _)| source);
             match next {
                 Some((source, true)) => drop(self.sources.remove(&source)),
-                None if self.sources.is_empty() => return,
-                _ => {}
+                Some(_) => {}
+                None => return true,
             }
         }
+        false
     }
 
     /// How many sources it knows.
@@ -173,11 +175,14 @@ mod tests {
         assert!(limiter.allow(address(SOURCES), at(2500)));
         // Each message has it forget only a few.
         assert!(limiter.len() >= SOURCES - LOOKS);
-        limiter.sweep(at(2500), SOURCES + 1);
+        // The first round began with those.
+        assert!(!limiter.sweep(at(2500), 1));
+        assert!(limiter.sweep(at(2500), SOURCES + 1));
+        assert!(limiter.sweep(at(2500), SOURCES + 1));
         assert_eq!(limiter.len(), 1);
-        limiter.sweep(at(3499), SOURCES);
+        assert!(limiter.sweep(at(3499), SOURCES));
         assert_eq!(limiter.len(), 1);
-        limiter.sweep(at(3500), 2);
+        assert!(limiter.sweep(at(3500), 2));
         assert!(limiter.is_empty());
     }
 }
