@@ -21,6 +21,8 @@ extern crate alloc;
 mod aead;
 pub mod cookie;
 pub mod handshake;
+pub mod inner;
+pub mod limit;
 pub mod message;
 mod noise;
 mod secret;
