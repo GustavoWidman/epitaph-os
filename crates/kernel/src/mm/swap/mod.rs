@@ -21,7 +21,7 @@ use ::swap::{Entry, AREAS as MOST_AREAS};
 
 pub use self::{
     area::{opened, reopens, swapoff, swapon, Area},
-    writer::{may_take, reclaim, wake_writer, write},
+    writer::{may_take, reclaim, wake_writer, write, Hand},
 };
 use super::{
     frame::{self, Purpose},

@@ -1,9 +1,12 @@
 //! The writer: a thread that sends pages of programs to swap ahead of the
 //! shortage, and the reclaim that a thread short of memory runs itself.
 
-use alloc::{sync::Weak, vec::Vec};
+use alloc::{
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 use core::{
-    sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -26,8 +29,7 @@ static ASKED: AtomicBool = AtomicBool::new(false);
 static WAKE: WaitQueue = WaitQueue::new();
 /// One reclaim at a time looks through the address spaces.
 static SCANNING: Mutex<()> = Mutex::new(());
-/// The address space the next reclaim starts with.
-static NEXT: AtomicUsize = AtomicUsize::new(0);
+static HAND: Hand = Hand::new();
 /// Where the next look for frames that only the swap cache has starts in
 /// each area.
 static SHRINK_FROM: [AtomicU32; MOST_AREAS] = [const { AtomicU32::new(0) }; MOST_AREAS];
@@ -46,6 +48,88 @@ const HOPELESS_WAIT: Duration = Duration::from_millis(100);
 const SCAN: u64 = 512;
 /// The most pages one reclaim sends to swap before it writes them.
 const WRITE_AT_ONCE: usize = 256;
+
+/// How often a reclaim comes to the end of all address spaces before it gives
+/// up: once for the rest of a turn, then a whole one that notes every page as
+/// unused, and one that finds those that stayed so.
+const TURNS: usize = 2;
+
+/// Where the clock over the pages of programs goes on: the address space, by
+/// how many came before it, and the address there. It stays in an address
+/// space until it went through it, and then goes to the next, so a page goes
+/// only if nobody used it for as long as the hand took to go around.
+/// Written with [`SCANNING`] held. The machine has one, and each control
+/// group one of its own.
+#[derive(Default)]
+pub struct Hand {
+    place: AtomicU64,
+    from: AtomicU64,
+}
+
+impl Hand {
+    const fn new() -> Hand {
+        Hand {
+            place: AtomicU64::new(0),
+            from: AtomicU64::new(0),
+        }
+    }
+
+    fn get(&self) -> (u64, u64) {
+        let of = |part: &AtomicU64| part.load(Ordering::Relaxed);
+        (of(&self.place), of(&self.from))
+    }
+
+    fn set(&self, place: u64, from: u64) {
+        self.place.store(place, Ordering::Relaxed);
+        self.from.store(from, Ordering::Relaxed);
+    }
+
+    /// Goes on until `pages` frames are free or it was at the end more than
+    /// [`TURNS`] times, and returns how many it freed. With `account`, only
+    /// its pages go, and with `users`, which are sorted, it passes every
+    /// other address space without a look.
+    fn go_on(&self, account: Option<&Account>, users: Option<&[Weak<Mm>]>, pages: u64) -> u64 {
+        let (mut place, mut from) = self.get();
+        let mut out = Vec::new();
+        let (mut freed, mut turns) = (0, 0);
+        while freed < pages {
+            // Held only for one scan: an address space that its program let
+            // go of meanwhile goes with its slots in swap then, not when this
+            // reclaim ends, after it waited for writes.
+            let Some((found, mm)) = process::space_from(place) else {
+                turns += 1;
+                if turns > TURNS {
+                    break;
+                }
+                (place, from) = (0, 0);
+                continue;
+            };
+            if found != place {
+                (place, from) = (found, 0);
+            }
+            let is_foreign = users.is_some_and(|users| {
+                let at = users.binary_search_by_key(&Arc::as_ptr(&mm), Weak::as_ptr);
+                at.is_err()
+            });
+            if is_foreign {
+                (place, from) = (place + 1, 0);
+                continue;
+            }
+            let scanned = mm.with(|space| space.scan(&mut from, SCAN, account, &mut out));
+            drop(mm);
+            if scanned.is_over {
+                (place, from) = (place + 1, 0);
+            }
+            let is_enough = out.len() as u64 >= pages - freed;
+            if out.len() >= WRITE_AT_ONCE || scanned.full || is_enough {
+                freed += write(core::mem::take(&mut out));
+            }
+            sched::reschedule_if_needed();
+        }
+        self.set(place, from);
+        freed + write(out)
+    }
+}
 
 /// Starts the writer, once.
 pub(super) fn start() {
@@ -136,50 +220,25 @@ fn make_room() {
 
 /// Sends up to `pages` pages of programs to swap, of `account` if given,
 /// and returns how many frames that freed: first those that only the swap
-/// cache has, then those that were not used since the last look, going
-/// over every address space twice at most. Called with nothing held; waits
-/// for the writes, and for another reclaim that runs.
+/// cache has, then those that were not used since the clock last came by, for
+/// [`TURNS`] of it at most. Called with nothing held; waits for the writes,
+/// and for another reclaim that runs.
 pub fn reclaim(account: Option<&Account>, pages: u64) -> u64 {
     if !has_areas() {
         return 0;
     }
+    let users = account.map(memory::users_of);
     let _scanning = SCANNING.lock();
     let mut freed = shrink_cache(account, pages);
     if freed >= pages {
         return freed;
     }
-    // Weak, and each held only for one scan: an address space that its
-    // program let go of meanwhile goes with its slots in swap then, not
-    // when this reclaim ends, after it waited for writes.
-    let spaces: Vec<Weak<Mm>> = process::spaces();
-    if spaces.is_empty() {
-        return freed;
+    let hand = account.map_or(&HAND, |account| &account.owner.hand);
+    freed += hand.go_on(account, users.as_deref(), pages - freed);
+    if account.is_some() && freed == 0 && may_take(account) {
+        // What processes that went to other groups left charged here.
+        freed = hand.go_on(account, None, pages);
     }
-    let first = NEXT.fetch_add(1, Ordering::Relaxed) % spaces.len();
-    let mut out = Vec::new();
-    'spaces: for at in 0..spaces.len() {
-        let weak = &spaces[(first + at) % spaces.len()];
-        let mut wraps = 0;
-        while wraps < 2 {
-            let Some(mm) = weak.upgrade() else {
-                break;
-            };
-            let scanned = mm.with(|space| space.scan(SCAN, account, &mut out));
-            drop(mm);
-            wraps += usize::from(scanned.wrapped);
-            if out.len() >= WRITE_AT_ONCE || scanned.full || scanned.wrapped {
-                freed += write(core::mem::take(&mut out));
-            }
-            if freed >= pages {
-                break 'spaces;
-            }
-            sched::reschedule_if_needed();
-            if scanned.looked == 0 {
-                break;
-            }
-        }
-    }
-    freed += write(out);
     if account.is_none() {
         HOPELESS.store(freed == 0, Ordering::Relaxed);
     }

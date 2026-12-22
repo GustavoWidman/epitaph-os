@@ -20,7 +20,12 @@
 //! A machine that runs short of memory is settled the same way, by whoever
 //! took some of the last pages, over all that there is.
 
-use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
+use alloc::{
+    boxed::Box,
+    string::String,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 use core::{
     ptr::null_mut,
     sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, Ordering},
@@ -59,6 +64,8 @@ pub struct Owner {
     group: Id,
     /// How many [`Payer`]s have the account.
     payers: AtomicU32,
+    /// Where the look for its pages to send to swap goes on.
+    pub hand: swap::Hand,
 }
 
 impl Owner {
@@ -123,6 +130,7 @@ pub fn open(group: Id, above: Option<Arc<Account>>) -> Option<Arc<Account>> {
         number: AtomicU32::new(0),
         group,
         payers: AtomicU32::new(0),
+        hand: swap::Hand::default(),
     };
     let account = Account::new(owner, above, percpu::all().count());
     loop {
@@ -1091,6 +1099,22 @@ fn memory_of(process: &Process) -> Option<Arc<Mm>> {
         let mut users = threads.iter().filter_map(|task| task.user());
         users.find_map(Thread::live_mm)
     })
+}
+
+/// The address spaces of the processes in the group of `account` and below
+/// it, in the order of their addresses. Pages of the group may be in others,
+/// too, as they stay charged to it when a process goes to another.
+pub fn users_of(account: &Account) -> Vec<Weak<Mm>> {
+    let group = account.owner.group;
+    let within = with_tree(|tree| match tree.is_removed(group) {
+        true => Vec::new(),
+        false => super::processes_within(tree, group),
+    });
+    let spaces = within.iter().filter_map(|process| memory_of(process));
+    let mut spaces: Vec<Weak<Mm>> = spaces.map(|mm| Arc::downgrade(&mm)).collect();
+    spaces.sort_unstable_by_key(Weak::as_ptr);
+    spaces.dedup_by_key(|mm| mm.as_ptr());
+    spaces
 }
 
 /// How a process counts for [`end_one`].

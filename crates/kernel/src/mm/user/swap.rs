@@ -23,8 +23,8 @@ pub struct Scanned {
     /// The entries of tables it went through, and one for each stretch
     /// without any that it skipped.
     pub looked: u64,
-    /// Whether it came to the end of the address space and began again.
-    pub wrapped: bool,
+    /// Whether it came to the end of the address space.
+    pub is_over: bool,
     /// Whether a page could not go for want of room in swap.
     pub full: bool,
 }
@@ -49,34 +49,32 @@ enum Push {
 }
 
 impl AddressSpace {
-    /// Looks at pages of private memory from where the last scan ended, until
-    /// it [looked at](Scanned::looked) `budget`: addresses that no table is
-    /// there for cost next to nothing, however many a program reserves. A
-    /// page that was used since the last
-    /// look is noted as not, and one that was not goes to swap, or is
-    /// dropped if its mapping is droppable. With `account`, only its pages
-    /// do. Adds the pages that went to `out`, which the caller writes once
-    /// it has dropped the lock.
+    /// Looks at pages of private memory from the address `from` on, which it
+    /// moves to where the next look goes on, until it
+    /// [looked at](Scanned::looked) `budget` or came to the end: addresses
+    /// that no table is there for cost next to nothing, however many a
+    /// program reserves. A page that was used since the last look is noted
+    /// as not, and one that was not goes to swap, or is dropped if its
+    /// mapping is droppable. With `account`, only its pages do. Adds the
+    /// pages that went to `out`, which the caller writes once it has dropped
+    /// the lock.
     pub fn scan(
         &mut self,
+        from: &mut u64,
         budget: u64,
         account: Option<&Account>,
         out: &mut Vec<Pushed>,
     ) -> Scanned {
         let before = out.len();
         let mut scanned = Scanned::default();
-        let mut at = self.scan_from;
+        let mut at = *from;
         let mut gone = Resident::default();
         let mut batch = Batch::new(Scope::User(&self.root));
         while scanned.looked < budget {
             let next = self.mapping_from(VirtAddr::new(at));
             let Some(vma) = next else {
-                if scanned.wrapped {
-                    break;
-                }
-                scanned.wrapped = true;
-                at = 0;
-                continue;
+                scanned.is_over = true;
+                break;
             };
             let whole = at.max(vma.start.as_u64())..vma.end.as_u64();
             at = whole.end;
@@ -106,7 +104,7 @@ impl AddressSpace {
                 at = end;
             }
         }
-        self.scan_from = at;
+        *from = at;
         drop(batch);
         swap::settle(&out[before..]);
         self.counts.take(gone);
