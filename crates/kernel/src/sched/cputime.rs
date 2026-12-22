@@ -8,7 +8,7 @@
 
 use core::{
     ptr,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -118,6 +118,42 @@ impl Counter {
     }
 }
 
+/// The time of the tasks of a process together, while it has somebody look at
+/// that in every tick. Any CPU adds to it.
+#[derive(Default)]
+pub struct Sum {
+    ran: AtomicU64,
+    user_ticks: AtomicU64,
+    system_ticks: AtomicU64,
+}
+
+impl Sum {
+    pub fn sample(&self) -> Sample {
+        Sample {
+            ran: self.ran.load(Ordering::Relaxed),
+            user_ticks: self.user_ticks.load(Ordering::Relaxed),
+            system_ticks: self.system_ticks.load(Ordering::Relaxed),
+        }
+    }
+
+    /// The counts, each with that of `sample`.
+    fn with(&self, sample: Sample) -> [(&AtomicU64, u64); 3] {
+        [
+            (&self.ran, sample.ran),
+            (&self.user_ticks, sample.user_ticks),
+            (&self.system_ticks, sample.system_ticks),
+        ]
+    }
+}
+
+/// The part of a task's time that is in the [`Sum`] of its process.
+#[derive(Default)]
+pub(super) struct Shared {
+    /// Whether the task adds to it whenever it is charged.
+    follows: AtomicBool,
+    passed: Sum,
+}
+
 /// The waits of a task in run queues, as Linux's `sched_info` counts them
 /// for `/proc/<pid>/schedstat`: when the task joined a queue, how long it
 /// waited in all, and how many times it came to run after a wait. Written
@@ -215,6 +251,9 @@ impl CpuSched {
         } else {
             self.times.unsampled += spent;
             current.time.ran(spent);
+            if current.is_followed() {
+                current.count_for_process();
+            }
             self.charge_groups(current, spent);
         }
     }
@@ -312,6 +351,43 @@ impl Task {
     /// ago or less. Takes no lock.
     pub fn time_charged(&self) -> Sample {
         self.time.sample()
+    }
+
+    /// Whether the time of the task is part of the sum its process keeps.
+    pub fn is_followed(&self) -> bool {
+        self.shared.follows.load(Ordering::Relaxed)
+    }
+
+    /// Has the task add its time to that sum from here on.
+    pub fn follow(&self) {
+        self.shared.follows.store(true, Ordering::Relaxed);
+    }
+
+    #[cold]
+    fn count_for_process(&self) {
+        if let Some(thread) = self.user() {
+            thread.process().count_time(self);
+        }
+    }
+
+    /// Adds to `sum` what the task was charged since it last did. The parts
+    /// add up to the time of the task, whoever else does so at once.
+    pub fn add_time(&self, sum: &Sum) {
+        let counts = self.shared.passed.with(self.time_charged());
+        for ((passed, now), (sum, _)) in counts.into_iter().zip(sum.with(Sample::default())) {
+            let before = passed.fetch_max(now, Ordering::Relaxed);
+            sum.fetch_add(now.saturating_sub(before), Ordering::Relaxed);
+        }
+    }
+
+    /// Adds to `sum` what is left of the `time` the task counts with in the
+    /// end. It adds nothing after that.
+    pub fn add_last_time(&self, sum: &Sum, time: Sample) {
+        let counts = self.shared.passed.with(time);
+        for ((passed, now), (sum, _)) in counts.into_iter().zip(sum.with(Sample::default())) {
+            let before = passed.swap(u64::MAX, Ordering::Relaxed);
+            sum.fetch_add(now.saturating_sub(before), Ordering::Relaxed);
+        }
     }
 
     /// Nanoseconds the task waited in run queues, and how many times it

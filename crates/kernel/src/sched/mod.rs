@@ -39,7 +39,7 @@ use core::{
 };
 
 pub use attempt::{attempt, may_wait, patiently};
-pub use cputime::{context_switches, cpu_times, queue_times, QueueTimes, Sample, Split, TICK};
+pub use cputime::{context_switches, cpu_times, queue_times, QueueTimes, Sample, Split, Sum, TICK};
 pub use group::{set_place, Group, Place, Throttling};
 pub use idle::idle;
 pub(crate) use idle::Idle;
@@ -658,7 +658,7 @@ pub(crate) fn on_timer_interrupt(user: bool) {
         balance(cpu);
     }
     if let (true, Some(thread)) = (ticked, current.user()) {
-        thread.process().check_cpu_timers();
+        thread.process().check_cpu_timers(current, thread);
     }
 }
 

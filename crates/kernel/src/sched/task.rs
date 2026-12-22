@@ -14,7 +14,7 @@ use ::{
 };
 
 use super::{
-    cputime::{Counter, Queued},
+    cputime::{Counter, Queued, Shared},
     group::Place,
     pressure::Stalls,
 };
@@ -107,6 +107,7 @@ pub struct Task {
     /// Set while a call of the task's must not wait; see `sched::attempt`.
     pub(super) impatient: AtomicBool,
     pub(super) time: Counter,
+    pub(super) shared: Shared,
     /// How often the task left its CPU because it had to wait, and because
     /// it was another's turn. Only the CPU that runs the task counts.
     waits: AtomicU64,
@@ -184,6 +185,7 @@ impl Task {
             dozes: AtomicBool::new(false),
             impatient: AtomicBool::new(false),
             time: Counter::new(),
+            shared: Shared::default(),
             waits: AtomicU64::new(0),
             turns: AtomicU64::new(0),
             queued: Queued::new(),
@@ -218,6 +220,7 @@ impl Task {
             dozes: AtomicBool::new(false),
             impatient: AtomicBool::new(false),
             time: Counter::new(),
+            shared: Shared::default(),
             waits: AtomicU64::new(0),
             turns: AtomicU64::new(0),
             queued: Queued::new(),
