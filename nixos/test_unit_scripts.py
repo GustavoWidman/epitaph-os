@@ -535,6 +535,7 @@ case "$1" in
   invalid) printf '\\377x' ;;
   pwd) echo "$PWD" ;;
   big) printf '%100000s' z ;;
+  long) printf '%2000000s' z ;;
   copy) {shutil.which("cat")} ;;
   env) echo "$x" ;;
   cat) shift; {shutil.which("cat")} "$@" ;;
@@ -802,6 +803,18 @@ esac
             'echo once >>log; x=éé; printf "%q %s %s" "$x" "${#x}" "${x#?}"',
             r'echo -e "\u03a9\U0001f600"; x=$(tool copy <<<"-e"); echo "$x" "\u03a9"',
         ], "en_US.UTF-8")
+
+    def test_long_values(self):
+        """Values which no process can get as an argument."""
+        for language in ("C", "en_US.UTF-8"):
+            with self.subTest(language=language):
+                self.differential(["x=é$(tool long)é; " + body for body in [
+                    'y=${x//z/b}; echo "${#x} ${#y}"', 'echo "${x:0:3}|${x: -3}|${x%é}" >out', 'echo "${x#é}|${x^^}" >out',
+                    'case $x in é*zé) echo hit ;; *) echo miss ;; esac', '[[ $x == *z? ]] && echo hit; [[ $x == a* ]] || echo miss',
+                    '[[ $x =~ z+.$ ]] && echo hit; [[ $x < b ]] || echo miss', 'printf "%s %d" "$x" 7 >out',
+                    'printf "%q" "$x" >out', 'export x; echo "${#x} ${x:0:2}"', 'for i in $x; do echo "${#i}"; done',
+                    'y=$x$x; y=${y/z/$x}; echo "${#y}"', 'set -x; y=$x; set +x; echo "${#y}"',
+                ]], language)
 
     def test_pipeline_and_loop_signals(self):
         for body in ('{ echo ready >&2; read -r x; } | read -r y',

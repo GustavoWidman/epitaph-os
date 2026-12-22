@@ -3,7 +3,7 @@
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd, RawFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use crate::sys;
@@ -42,7 +42,15 @@ pub(super) fn protect(mut writer: OwnedFd, redirects: &[Redirect]) -> io::Result
     Ok(writer)
 }
 
-fn temporary(data: &[u8], tmp: &OsStr) -> io::Result<OwnedFd> {
+/// An open file in a directory for temporary files, whose name is gone.
+#[cfg(not(target_os = "linux"))]
+pub(super) fn unnamed(tmp: &OsStr) -> io::Result<OwnedFd> {
+    let (file, name) = make(tmp)?;
+    fs::remove_file(name)?;
+    Ok(file.into())
+}
+
+fn make(tmp: &OsStr) -> io::Result<(File, OsString)> {
     let tmp = [
         tmp,
         OsStr::new("/tmp"),
@@ -56,10 +64,15 @@ fn temporary(data: &[u8], tmp: &OsStr) -> io::Result<OwnedFd> {
     let mut name = CString::new(path.as_os_str().as_bytes())?.into_bytes_with_nul();
     // SAFETY: mkstemp modifies only the six Xs in this writable C string.
     let fd = sys::owned(unsafe { libc::mkstemp(name.as_mut_ptr().cast()) })?;
-    let writer = File::from(fd);
+    name.pop();
+    Ok((File::from(fd), OsString::from_vec(name)))
+}
+
+fn temporary(data: &[u8], tmp: &OsStr) -> io::Result<OwnedFd> {
+    let (writer, name) = make(tmp)?;
     #[cfg(not(target_os = "linux"))]
-    let reader = File::open(std::ffi::OsStr::from_bytes(&name[..name.len() - 1]))?;
-    fs::remove_file(std::ffi::OsStr::from_bytes(&name[..name.len() - 1]))?;
+    let reader = File::open(&name)?;
+    fs::remove_file(name)?;
     writer.set_permissions(Permissions::from_mode(0o600))?;
     sys::write_all(writer.as_raw_fd(), data)?;
     // Reopen read-only at offset zero without looking up a mutable name.

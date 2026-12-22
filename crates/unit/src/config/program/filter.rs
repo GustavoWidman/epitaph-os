@@ -85,6 +85,8 @@ fn steps(list: &[Step], arch: Personality, all: &impl Fn(&[Sysno]) -> bool) -> b
         ])
     };
     let capture = || in_child() && all(&[pipe2, fstat, lseek, read, duplicate]);
+    // A question to Bash, which gets long values in a file in memory.
+    let ask = || capture() && all(&[execve, memfd_create]);
     let nested = |body: &[Step]| steps(body, arch, all);
     let redirects_allowed = |redirects: &[&Redirect<Word>]| {
         redirects.iter().all(|r| {
@@ -114,16 +116,9 @@ fn steps(list: &[Step], arch: Personality, all: &impl Fn(&[Sysno]) -> bool) -> b
     list.iter().all(|step| match step {
         Step::Fields(_, _, _, flags) => {
             flags & 4 != 0
-                || (all(&[
-                    open_file,
-                    getdents64,
-                    if x86 { stat } else { newfstatat },
-                    execve,
-                ]) && capture())
+                || (all(&[open_file, getdents64, if x86 { stat } else { newfstatat }]) && ask())
         }
-        Step::Match(..) | Step::Order(..) | Step::Regex(..) | Step::Trace(..) => {
-            capture() && all(&[execve])
-        }
+        Step::Match(..) | Step::Order(..) | Step::Regex(..) | Step::Trace(..) => ask(),
         Step::Parameter(p) => {
             nested(&p.prepare)
                 && (!matches!(
@@ -140,12 +135,10 @@ fn steps(list: &[Step], arch: Personality, all: &impl Fn(&[Sysno]) -> bool) -> b
                         | ",,"
                         | ":"
                         | "::"
-                ) || (capture() && all(&[execve])))
+                ) || ask())
         }
         Step::Special(_, kind, _) => kind != "$" || all(&[getpid]),
-        Step::Print(fmt, ..) => {
-            !(fmt.contains("%q") || fmt.contains("%d")) || (capture() && all(&[execve]))
-        }
+        Step::Print(fmt, ..) => !(fmt.contains("%q") || fmt.contains("%d")) || ask(),
         Step::Arithmetic(..)
         | Step::Values(..)
         | Step::LiteralPattern(..)
@@ -194,7 +187,7 @@ fn steps(list: &[Step], arch: Personality, all: &impl Fn(&[Sysno]) -> bool) -> b
         Step::Sub(body) => in_child() && nested(body),
         Step::For(_, items, body) => {
             let glob = items.iter().any(|item| matches!(item, Item::Glob { .. }));
-            nested(body) && (!glob || (all(&[open_file, getdents64, execve]) && capture()))
+            nested(body) && (!glob || (all(&[open_file, getdents64]) && ask()))
         }
         Step::Tables(tables) => {
             let inputs: Vec<_> = tables.inputs.iter().map(|(_, text)| here(text)).collect();
@@ -336,10 +329,14 @@ mod tests {
                 r#"[["order","<","x","y","/nix/store/bash"]]"#,
                 r#"[["regex","x","^x$","/nix/store/bash"]]"#,
                 r#"[["trace","words","+ ",["x"],"/nix/store/bash"]]"#,
-                r#"[["assign",[["param","@1","x","-",[["@2"]],"",[["capture","@2",[]]],"/nix/store/bash"]]]]"#,
             ] {
-                assert!(!permits(step, "pipe2"));
+                for call in ["pipe2", "execve", "memfd_create"] {
+                    assert!(!permits(step, call));
+                }
             }
+            let assign = r#"[["assign",[["param","@1","x","-",[["@2"]],"",[["capture","@2",[]]],"/nix/store/bash"]]]]"#;
+            assert!(!permits(assign, "pipe2"));
+            assert!(permits(assign, "memfd_create"));
             let tables =
                 r#"[["iptables",[[4,"filter"]],[],[["/nix/store/x","*filter\nCOMMIT\n"]]]]"#;
             for call in ["socket", "sendto", "recvfrom", "execve", "pipe2", dup] {

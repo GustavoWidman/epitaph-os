@@ -21,7 +21,7 @@ pub(super) fn print(
             _ => r#"PS4= BASH_XTRACEFD=1; set -x; x=$1"#,
         };
         let values: Vec<&OsStr> = words.iter().map(OsString::as_os_str).collect();
-        let text = expand::ask(env, shell, script, &values)?.1;
+        let text = expand::ask(env, shell, script, 0, &values)?.1;
         // Both scripts print two bytes in front of the words.
         line.extend_from_slice(text.get(2..).unwrap_or_default());
     } else {
