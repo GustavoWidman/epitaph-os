@@ -169,9 +169,9 @@ fn clearing_a_running_bulk_pipe_reinstalls_only_that_endpoint() {
         let input = Ram(std::array::from_fn(|_| Cell::new(0)));
         layout.write(&output, 0, &[7 << 27, 42, 17, u32::MAX]);
         layout.write(&output, 5, &[2, 0x4000036, 1, 0, 512]);
-        assert!(layout.halted(&output, 5));
+        assert_eq!(layout.state(&output, 5), state::HALTED);
         layout.write(&output, 5, &[1]);
-        assert!(!layout.halted(&output, 5));
+        assert_eq!(layout.state(&output, 5), state::RUNNING);
         let command = layout.reset_toggle(&input, &output, 0x1000, 2, 5, 0x123456781);
         assert_eq!(command, Trb::command(12, 2, 0, 0x1000));
         assert_eq!((input.load(0), input.load(4)), (32, 33));
