@@ -17,6 +17,7 @@ pub mod init;
 pub mod notify;
 pub mod options;
 pub mod proto;
+pub mod queue;
 pub mod request;
 
 #[cfg(test)]
