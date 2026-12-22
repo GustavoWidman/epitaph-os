@@ -26,7 +26,7 @@ use crate::{
 pub fn brk(address: u64) -> Result {
     let current = current();
     with_mm(|mm| {
-        let (old, new, traits) = mm.with(|space| {
+        let (old, new, traits) = mm.with_turns(|space| {
             let old = space.brk().as_u64();
             let traits = space.future_traits();
             let more = address.saturating_sub(old);
@@ -164,7 +164,7 @@ pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64)
     let populate =
         flags.contains(MapFlags::MAP_POPULATE) && !flags.contains(MapFlags::MAP_NONBLOCK);
     let map_in = |mm: &Arc<Mm>, backing, name| {
-        let (pages, traits) = mm.with(|space| {
+        let (pages, traits) = mm.with_turns(|space| {
             let traits = space.future_traits().changed(asked, refused);
             if traits.contains(Traits::LOCKED) && !may_lock_more(space.locked(), len as u64) {
                 return Err(Errno::EAGAIN);
@@ -264,7 +264,7 @@ pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64)
 }
 
 pub fn munmap(address: u64, len: u64) -> Result {
-    with_mm(|mm| mm.with(|space| space.unmap(VirtAddr::new(address), len as usize)))?;
+    with_mm(|mm| mm.with_turns(|space| space.unmap(VirtAddr::new(address), len as usize)))?;
     Ok(0)
 }
 
@@ -379,7 +379,7 @@ pub fn mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_address: u64
         true => new_len as u64,
         false => (new_len as u64).saturating_sub(old_len as u64),
     };
-    let (start, locked) = mm.with(|space| {
+    let (start, locked) = mm.with_turns(|space| {
         let old = VirtAddr::new(old);
         let vma = space.vma_at(old);
         let is = |what: fn(&Vma) -> bool| vma.is_some_and(what);

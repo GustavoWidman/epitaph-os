@@ -118,10 +118,10 @@ impl Root {
         self.tables.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Counts `tables` tables that went from under the root.
-    pub fn uncount_tables(&self, tables: u64) {
-        let before = self.tables.fetch_sub(tables, Ordering::Relaxed);
-        debug_assert!(before >= tables, "{tables} of {before} tables went");
+    /// Counts a table that was under the root and is free.
+    pub fn uncount_table(&self) {
+        let before = self.tables.fetch_sub(1, Ordering::Relaxed);
+        debug_assert!(before > 0, "a table went that never came");
     }
 
     /// How many tables the root leads to.
@@ -351,6 +351,11 @@ impl<'a> Batch<'a> {
                 self.pages = Pages::All;
             }
         }
+    }
+
+    /// Tables went, or more translations than are worth naming.
+    pub fn everything(&mut self) {
+        self.pages = Pages::All;
     }
 
     /// Drops a reference to `frame` once no CPU can reach it any more.

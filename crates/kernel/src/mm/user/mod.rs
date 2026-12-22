@@ -8,6 +8,7 @@ mod file;
 mod gaps;
 pub mod layout;
 mod object;
+mod remains;
 mod swap;
 mod usage;
 mod vma;
@@ -26,6 +27,7 @@ pub use self::{
     fault::{Access, Fault, Outcome},
     file::FileObject,
     object::{KernelPages, MemoryObject, SharedAnonymous},
+    remains::Remains,
     swap::Scanned,
     usage::{Faulted, Resident, Share, Usage},
     vma::{Backing, Protection, Sharing, Traits, Vma, VmaName},
@@ -37,7 +39,6 @@ use self::{
     usage::Counts,
 };
 use super::{
-    frame,
     paging::{self, Entry as Place, Leaf, LeafTable, PageFlags},
     swap as swap_space,
     tlb::{self, Batch, Root, Scope},
@@ -54,6 +55,10 @@ pub static MAP_COUNT: AtomicUsize = AtomicUsize::new(65530);
 pub(super) fn init() {
     object::init_special_pages();
 }
+
+/// How many tables an unmap frees with their pages before it leaves the rest
+/// for later: as many as a program's usual small ones need.
+const TABLES_AT_ONCE: usize = 4;
 
 /// Where `map` puts a new mapping.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,6 +104,8 @@ pub struct AddressSpace {
     scan_from: u64,
     /// The pages that `MADV_PAGEOUT` sent to swap, to write.
     pushed: Vec<crate::mm::swap::Pushed>,
+    /// What is left to free of mappings that are gone.
+    remains: Remains,
     /// Whether [`AddressSpace::clear`] took everything away.
     is_clear: bool,
 }
@@ -209,6 +216,7 @@ impl AddressSpace {
             gaps: Gaps::new(layout.mmap_top),
             scan_from: 0,
             pushed: Vec::new(),
+            remains: Remains::default(),
             is_clear: false,
         })
     }
@@ -1089,10 +1097,45 @@ impl AddressSpace {
         for key in starts {
             let vma = self.vmas.remove(&key).expect("listed mapping");
             self.counts.shrink(vma.pages());
-            self.unmap_where(vma.start, vma.end, |_| true);
-            self.forget_swapped(vma.start, vma.end);
+            if matches!(vma.backing, Backing::Object { .. }) {
+                self.remains.mappings.push(vma);
+            }
         }
+        let mut gone = Resident::default();
+        let mut batch = Batch::new(Scope::User(&self.root));
+        let tables = &mut self.remains.tables;
+        tables.take(self.root.table(), start..end, &mut |place| match place {
+            Place::Page(leaf) => take_out(leaf, &mut batch, &mut gone),
+            Place::Swapped(swapped) => swap_space::free(swapped.clear()),
+        });
+        if !tables.is_empty() {
+            batch.everything();
+        }
+        drop(batch);
+        self.counts.take(gone);
         self.note_free(start, end);
+        self.free_some(TABLES_AT_ONCE);
+    }
+
+    /// Frees up to `tables` of the tables that are gone, with their pages.
+    /// Whether more are left.
+    fn free_some(&mut self, tables: usize) -> bool {
+        let mut gone = Resident::default();
+        let is_more = (0..tables).all(|_| self.remains.free_one(&self.root, &mut gone));
+        self.counts.take(gone);
+        is_more
+    }
+
+    /// What there is to free once the lock is let go of, for
+    /// [`AddressSpace::went`] to hear of.
+    pub fn take_remains(&mut self) -> Option<Remains> {
+        let is_any = !self.remains.is_empty();
+        is_any.then(|| core::mem::take(&mut self.remains))
+    }
+
+    /// Counts pages of what [`AddressSpace::take_remains`] gave that are free.
+    pub fn went(&mut self, gone: Resident) {
+        self.counts.take(gone);
     }
 
     /// Unmaps the pages from `start` to `end` whose frame `wanted` picks,
@@ -1121,44 +1164,32 @@ impl AddressSpace {
 }
 
 impl AddressSpace {
-    /// Frees every page and table but the root's, and returns the mappings,
-    /// to be dropped once no lock is held. No CPU translates through the
-    /// root afterwards, so the tables and pages go without a flush. Nothing
-    /// maps anything here again.
-    pub fn clear(&mut self) -> BTreeMap<u64, Vma> {
+    /// Takes away every mapping, page and table but the root's, for
+    /// [`AddressSpace::take_remains`]. No CPU translates through the root
+    /// afterwards, so they go without a flush. Nothing maps anything here
+    /// again.
+    pub fn clear(&mut self) {
         if core::mem::replace(&mut self.is_clear, true) {
-            return BTreeMap::new();
+            return;
         }
         self.root.release();
-        let mut pages = Resident::default();
-        paging::entries(
-            self.root.table(),
-            VirtAddr::new(0),
-            VirtAddr::new(USER_END),
-            |place| match place {
-                Place::Page(leaf) => {
-                    if cfg!(debug_assertions) {
-                        pages.count(leaf.frame());
-                    }
-                    frame::put_frames(leaf.frame());
-                }
-                Place::Swapped(swapped) => swap_space::free(swapped.entry),
-            },
-        );
-        debug_assert_eq!(pages, self.resident());
         debug_assert_eq!(self.vmas().map(Vma::pages).sum::<u64>(), self.mapped());
-        let freed = paging::free_user_tables(self.root.table());
-        self.root.uncount_tables(freed);
-        debug_assert_eq!(self.root.tables(), 0, "tables that nobody freed");
-        self.counts = Counts::default();
+        let tables = &mut self.remains.tables;
+        tables.take(self.root.table(), paging::USER_HALF, &mut |_| {
+            unreachable!("the half ends where a table does")
+        });
+        self.remains.all = core::mem::take(&mut self.vmas);
+        self.counts.clear();
         self.gaps = Gaps::new(self.layout.mmap_top);
-        core::mem::take(&mut self.vmas)
     }
 }
 
 impl Drop for AddressSpace {
     fn drop(&mut self) {
         self.clear();
+        while self.free_some(TABLES_AT_ONCE) {}
+        debug_assert_eq!(self.resident(), Resident::default());
+        debug_assert_eq!(self.root.tables(), 0, "tables that nobody freed");
         paging::free_user_root(self.root.table());
     }
 }

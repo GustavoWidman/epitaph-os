@@ -147,6 +147,15 @@ impl Counts {
         }
     }
 
+    /// Forgets what mappings covered, all of which are gone. Their pages stay
+    /// counted until they are free.
+    pub fn clear(&mut self) {
+        *self = Self {
+            resident: self.resident,
+            ..Self::default()
+        };
+    }
+
     pub fn take(&mut self, pages: Resident) {
         self.most_resident = self.most_resident.max(self.resident.total());
         self.resident -= pages;

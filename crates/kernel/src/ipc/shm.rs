@@ -369,7 +369,7 @@ pub fn attach(id: i32, how: Attach) -> Result<VirtAddr, Errno> {
 /// `start`.
 pub fn detach(start: VirtAddr) -> Result<(), Errno> {
     let mm = current().thread().mm();
-    mm.with(|space| {
+    mm.with_turns(|space| {
         let pieces = pieces(space, start);
         if pieces.is_empty() {
             return Err(Errno::EINVAL);
