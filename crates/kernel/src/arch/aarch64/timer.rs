@@ -1,18 +1,23 @@
 //! The generic timer as the clock and the EL1 virtual timer as each CPU's
 //! one-shot deadline, and the PL031 real-time clock.
 
-use core::arch::asm;
+use core::{
+    arch::asm,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use efi::table::Supported;
 
 use crate::{
+    acpi::Madt,
     firmware,
     mm::{paging::map_mmio, PhysAddr},
     mmio,
 };
 
-/// PL031 on QEMU `virt`.
+/// The PL031 of QEMU's `virt`, and whether this is one.
 const RTC_PHYS: u64 = 0x0901_0000;
+static IS_VIRT: AtomicBool = AtomicBool::new(false);
 const RTC_DATA: usize = 0x000;
 const TIMER_ENABLE: u64 = 1;
 
@@ -63,10 +68,16 @@ pub(super) fn disarm() {
     };
 }
 
+/// Remembers whether the machine has a clock at an address that is known.
+pub(super) fn find_clock(madt: &Madt) {
+    IS_VIRT.store(madt.is_by_qemu, Ordering::Relaxed);
+}
+
 /// The time of the PL031, unless the firmware tells the time: the clock is
-/// its own then, and no table of the machine names it.
+/// its own then. Only the byte code of ACPI names a clock, which the kernel
+/// does not run, so it knows none but that of QEMU's `virt`.
 pub(super) fn rtc_unix_seconds() -> Option<u64> {
-    if firmware::supports(Supported::GET_TIME) {
+    if firmware::supports(Supported::GET_TIME) || !IS_VIRT.load(Ordering::Relaxed) {
         return None;
     }
     let rtc = map_mmio(PhysAddr::new(RTC_PHYS), 4096).expect("cannot map the RTC");
