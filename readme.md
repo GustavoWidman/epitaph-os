@@ -425,8 +425,7 @@ add each kind of test.
 
 - **most drivers have only met qemu.** the intel, usb, sata and nvme ones have never seen the
   hardware they are written for, and the realtek one has only host tests.
-- **the network has gaps.** bridges don't speak spanning tree, so a loop of them is a loop. a
-  tcp segment lost at the very end of a transfer waits for the retransmission timeout.
+- **the network has gaps.** bridges don't speak spanning tree, so a loop of them is a loop.
 - **the firewall has no flowtables.** it filters ip, arp, bridges and individual devices.
   `nfnetlink_queue`, connection helpers (so active ftp) and all of `iptables-legacy` are missing.
   `docs/architecture.md` has the whole list.

@@ -91,6 +91,8 @@ pub enum Stat {
     Timeout,
     SynRetransmit,
     FastRetransmit,
+    LossProbe,
+    LossProbeRecovery,
     OutOfOrder,
     OutOfOrderDrop,
     ZeroWindowDrop,

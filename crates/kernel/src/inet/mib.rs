@@ -269,6 +269,8 @@ pub fn netstat(net: &Net) -> String {
             ("SyncookiesFailed", 0),
             ("TCPRcvQDrop", 0),
             ("TCPTimeouts", get(Stat::Timeout)),
+            ("TCPLossProbes", get(Stat::LossProbe)),
+            ("TCPLossProbeRecovery", get(Stat::LossProbeRecovery)),
             ("TCPSynRetrans", get(Stat::SynRetransmit)),
             ("TCPFastRetrans", get(Stat::FastRetransmit)),
             ("TCPOFOQueue", get(Stat::OutOfOrder)),
