@@ -10,6 +10,7 @@ use unit::config::Condition;
 use unit::journal::matches;
 use unit::specifier::Host;
 use unit::value::{boolean, size};
+use unit::virtualization::is_container;
 
 use super::paths::{is_mount_point, not_empty};
 use super::programs::is_executable;
@@ -109,7 +110,7 @@ impl Checks<'_> {
             },
             "FirstBoot" => boolean(argument)? == self.first_boot,
             "NeedsUpdate" => needs_update(argument),
-            "Virtualization" => virtualization(argument),
+            "Virtualization" => virtualization(argument, self.host.virtualization),
             "ACPower" => boolean(argument)?,
             "CPUs" => {
                 // SAFETY: no pointers.
@@ -178,32 +179,18 @@ fn needs_update(place: &str) -> bool {
     }
 }
 
-fn virtualization(argument: &str) -> bool {
-    let container = Path::new("/run/systemd/container").exists();
-    let vendor = fs::read_to_string("/sys/class/dmi/id/sys_vendor").unwrap_or_default();
-    let processor = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
-    let flagged = processor
-        .lines()
-        .any(|line| line.starts_with("flags") && line.contains(" hypervisor"));
-    let machine =
-        vendor.contains("QEMU") || flagged || in_device_tree(Path::new("/proc/device-tree"));
+fn virtualization(argument: &str, held: &str) -> bool {
+    let container = is_container(held);
     match argument {
-        "vm" => machine && !container,
+        "vm" => !held.is_empty() && !container,
         "container" => container,
         "private-users" => fs::read_to_string("/proc/self/uid_map")
             .is_ok_and(|map| map.split_whitespace().nth(2) != Some("4294967295")),
-        "qemu" => machine,
-        argument => boolean(argument).is_some_and(|wanted| wanted == (machine || container)),
+        argument => match boolean(argument) {
+            Some(wanted) => wanted != held.is_empty(),
+            None => !held.is_empty() && argument == held,
+        },
     }
-}
-
-/// Whether the device tree at `tree` is that of a virtual machine: it names a
-/// hypervisor, QEMU's configuration device or the machine that has no name.
-fn in_device_tree(tree: &Path) -> bool {
-    let qemu = |entry: fs::DirEntry| entry.file_name().to_string_lossy().contains("fw-cfg");
-    tree.join("hypervisor/compatible").exists()
-        || fs::read_dir(tree).is_ok_and(|entries| entries.flatten().any(qemu))
-        || fs::read(tree.join("compatible")).is_ok_and(|text| text == b"linux,dummy-virt\0")
 }
 
 type Order = fn(Ordering) -> bool;

@@ -407,6 +407,9 @@ impl<F: Files> Manager<F> {
         row("Architecture", "s", |m, _| {
             string(&m.loader.host().architecture)
         }),
+        row("Virtualization", "s", |m, _| {
+            string(m.loader.host().virtualization)
+        }),
         // The manager reports its cgroup prefix without the trailing slash.
         row("ControlGroup", "s", |_, _| string("")),
         row("DefaultStandardOutput", "s", |_, _| string("journal")),

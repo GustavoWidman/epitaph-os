@@ -57,6 +57,8 @@ pub struct Host {
     /// `/etc/os-release`, for `%A`, `%B`, `%M`, `%o`, `%w` and `%W`.
     pub os_release: Vec<(String, String)>,
     pub zones: Zones,
+    /// The name of the hypervisor or the container manager, or nothing.
+    pub virtualization: &'static str,
 }
 
 impl Host {
