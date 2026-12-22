@@ -1,0 +1,15 @@
+# A shutdown thaws a frozen service, so the service gets SIGTERM as any other
+# does and can end in order.
+boot nixos-login
+options epitaph.frozen-shutdown
+timeout 45
+expect nixos login:
+send root
+expect Password:
+send epitaph
+expect root@nixos:~\]#
+send systemd-run -q --unit=iced bash -c 'trap "echo saved-$((6*7)) >/dev/console; exit 0" TERM; while :; do sleep 1; done' && systemctl freeze iced && printf '\\n' && systemctl show -P FreezerState iced
+expect ^frozen$
+expect root@nixos:~\]#
+send poweroff
+expect saved-42$

@@ -11,6 +11,7 @@ mod clean;
 mod collect;
 mod device;
 mod environment;
+mod freeze;
 mod job;
 mod kill;
 mod mount;
@@ -231,6 +232,13 @@ pub enum Action {
         unit: UnitId,
         result: JobResult,
         requesters: Vec<u64>,
+    },
+    /// Writes whether the processes of the unit's group may run. Answered
+    /// by [`Event::Froze`] once the kernel has done it.
+    Freeze {
+        unit: UnitId,
+        group: Box<Group>,
+        frozen: bool,
     },
     /// The answer to a request with no return value.
     Reply {
@@ -547,6 +555,16 @@ pub enum Event {
         what: Vec<Resource>,
     },
     ResetFailed(Vec<Name>),
+    Freeze {
+        client: u64,
+        name: Name,
+        frozen: bool,
+    },
+    Froze {
+        unit: UnitId,
+        frozen: bool,
+        result: Result<(), String>,
+    },
     DaemonReload,
     /// A call changed the links or files of units on the disk.
     UnitFilesChanged,
@@ -673,6 +691,7 @@ impl Event {
             | Event::Starved { unit }
             | Event::Released { unit }
             | Event::Empty { unit }
+            | Event::Froze { unit, .. }
             | Event::Signalled { unit, .. }
             | Event::Checked { unit, .. }
             | Event::Notified { unit, .. }
@@ -700,6 +719,7 @@ impl Event {
                 | Event::OneshotFinished { .. }
                 | Event::Spawned { .. }
                 | Event::Released { .. }
+                | Event::Froze { .. }
                 | Event::Signalled { .. }
                 | Event::Checked { .. }
                 | Event::Listening { .. }
@@ -773,6 +793,7 @@ struct Entry {
     refused: Vec<&'static str>,
     /// It is over, but there may still be processes in its cgroup.
     occupied: bool,
+    freezer: freeze::Freezer,
 }
 
 impl Entry {
@@ -797,6 +818,7 @@ impl Entry {
             log_fields: Vec::new(),
             refused: Vec::new(),
             occupied: false,
+            freezer: Default::default(),
         }
     }
 }
@@ -831,6 +853,8 @@ pub struct Manager<F> {
     /// Whether the groups have the limits for the start and the stop of the
     /// system.
     startup_limits: bool,
+    /// How many units were asked to freeze or thaw and do not run again.
+    freezers_held: usize,
     actions: Vec<Action>,
     /// Units whose jobs may have become runnable.
     queue: VecDeque<JobId>,
@@ -872,6 +896,7 @@ impl<F: Files> Manager<F> {
                 ..Boot::default()
             },
             startup_limits: true,
+            freezers_held: 0,
             actions: Vec::new(),
             queue: VecDeque::new(),
             doubts: VecDeque::new(),
@@ -1064,6 +1089,21 @@ impl<F: Files> Manager<F> {
                 self.actions.push(action);
             }
             Event::KillResult { request, any } => self.actions.push(request.reply(any)),
+            Event::Freeze {
+                client,
+                name,
+                frozen,
+            } => {
+                if let Err(reason) = self.freeze_unit(client, &name, frozen) {
+                    let result = Err(reason);
+                    self.actions.push(Action::Reply { client, result });
+                }
+            }
+            Event::Froze {
+                unit,
+                frozen,
+                result,
+            } => self.froze(unit, frozen, result),
             Event::Clean { client, name, what } => {
                 let result = self.clean_unit(&name, &what);
                 self.actions.push(Action::Reply { client, result });
@@ -1575,6 +1615,7 @@ impl<F: Files> Manager<F> {
         if before.is_up() && !after.is_up() {
             times.active_exit = clock;
         }
+        self.thaw_ended(unit);
 
         let unexpected = self.job_follows(unit, after, reloaded);
         if unexpected && before != after {
@@ -1737,6 +1778,10 @@ impl<F: Files> Manager<F> {
         let any = |deps: &[Dep], holds: &dyn Fn(UnitId) -> bool| {
             self.related(unit, deps).into_iter().any(holds)
         };
+        // Nothing could be done to it until it is thawed.
+        if self.is_frozen(unit) {
+            return None;
+        }
         let active = self.active(unit);
         if active.is_down() {
             let held = any(&[Dep::UpheldBy], &|other| self.active(other).is_up());

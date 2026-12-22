@@ -84,6 +84,11 @@ pub struct World {
     /// Encoded `io.systemd.ManagedOOM` update frames emitted by the manager.
     pub managed_oom_updates: Vec<Vec<u8>>,
     pub signals: Vec<(String, i32)>,
+    /// Groups that were written to freeze or thaw.
+    pub frozen: Vec<(String, bool)>,
+    /// Whether the kernel takes its time over that, so that the test says
+    /// when it is done.
+    pub freezes_wait: bool,
     pub pidfds: Vec<Pid>,
     pub adopted: Vec<(Pid, Option<String>)>,
     /// Events handled since time last moved.
@@ -139,6 +144,8 @@ impl World {
             forgotten: Vec::new(),
             managed_oom_updates: Vec::new(),
             signals: Vec::new(),
+            frozen: Vec::new(),
+            freezes_wait: false,
             pidfds: Vec::new(),
             adopted: Vec::new(),
             events: 0,
@@ -261,6 +268,18 @@ impl World {
                     conditions: self.holds || conditions.is_empty(),
                     asserts: self.holds || asserts.is_empty(),
                 })
+            }
+            Action::Freeze {
+                unit,
+                group,
+                frozen,
+            } => {
+                self.frozen.push((group.name.to_string(), frozen));
+                return (!self.freezes_wait).then_some(Event::Froze {
+                    unit,
+                    frozen,
+                    result: Ok(()),
+                });
             }
             Action::Limit(group) => self.limited.push((group.name.to_string(), group.resources)),
             Action::Release {

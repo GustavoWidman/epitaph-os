@@ -450,6 +450,8 @@ impl<F: Files> Manager<F> {
         }),
         live("ActiveState", "s", |m, id| string(m.active(*id).as_str())),
         live("SubState", "s", |m, id| string(m.sub_state(*id))),
+        live("FreezerState", "s", |m, id| string(m.freezer_state(*id))),
+        row("CanFreeze", "b", |m, id| Bool(m.can_freeze(*id))),
         row("FragmentPath", "s", |m, id| {
             optional(m.config(*id).source.as_deref())
         }),

@@ -37,6 +37,9 @@ pub enum Error {
     UnitLinked,
     UnitBadPath,
     InteractiveAuthorizationRequired,
+    UnitInactive,
+    FrozenByParent,
+    FreezeCancelled,
     /// An error number, under the name the bus has for it.
     System(&'static str),
 }
@@ -165,6 +168,9 @@ impl Error {
             Self::InteractiveAuthorizationRequired => {
                 "org.freedesktop.DBus.Error.InteractiveAuthorizationRequired"
             }
+            Self::UnitInactive => "org.freedesktop.systemd1.UnitInactive",
+            Self::FrozenByParent => "org.freedesktop.systemd1.FrozenByParent",
+            Self::FreezeCancelled => "org.freedesktop.systemd1.FreezeCancelled",
             Self::System(name) => name,
         }
     }

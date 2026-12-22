@@ -266,7 +266,6 @@ fn absent(arguments: &[String]) -> Option<&'static str> {
         options.any(|argument| argument.split('=').next() == Some(option))
     };
     Some(match words(arguments).next()? {
-        "freeze" | "thaw" => "freeze",
         "bind" | "mount-image" => "mounts into a running unit",
         "log-level" => "log level to read or set",
         "log-target" => "log target to read or set",
@@ -650,6 +649,7 @@ pub fn finished(problems: &[String], results: &[(Name, JobResult)], quiet: bool)
             }
             JobResult::Timeout => format!("Job for {name} timed out."),
             JobResult::Assert => format!("Assertion failed on job for {name}."),
+            JobResult::Frozen => format!("Cannot perform operation on frozen unit {name}."),
             _ => format!(
                 "Job for {name} failed.\nSee \"systemctl status {name}\" and \
                  \"journalctl -xeu {name}\" for details."
@@ -1212,6 +1212,10 @@ impl Query {
         let result = property("Result");
         if info.sub != active {
             let _ = write!(active, " ({})", info.sub);
+        }
+        let freezer = manager.freezer_state(unit);
+        if freezer != "running" {
+            let _ = write!(active, " ({freezer})");
         }
         if !matches!(result.as_str(), "" | "success") {
             let _ = write!(active, " (Result: {result})");

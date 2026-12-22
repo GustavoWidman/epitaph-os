@@ -373,6 +373,22 @@ impl Cgroups {
         }
     }
 
+    /// Writes whether the processes of a unit's group, and of those below
+    /// it, may run. Returns its `cgroup.events` to wait on while the kernel
+    /// is not done.
+    pub fn freeze(&self, unit: &Name, frozen: bool) -> io::Result<Option<File>> {
+        let Some(group) = self.units.get(unit) else {
+            return Ok(None);
+        };
+        let file = format!("{}/cgroup.freeze", group.path);
+        match fs::write(file, if frozen { "1" } else { "0" }) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            written => written?,
+        }
+        let mut events = File::open(format!("{}/cgroup.events", group.path))?;
+        Ok((!settled(&mut events, frozen)).then_some(events))
+    }
+
     /// The file to watch for the end of the processes that a unit left.
     pub fn watch(&mut self, unit: &Name) -> Option<RawFd> {
         let group = self.units.get_mut(unit)?;
@@ -415,6 +431,13 @@ fn hand_down(path: &str, resources: &Resources, problems: &mut Vec<String>) {
             }
         }
     }
+}
+
+/// Whether the group that `events` is of has frozen or thawed. One that is
+/// gone has done all it ever will.
+pub fn settled(events: &mut File, frozen: bool) -> bool {
+    let wanted = if frozen { "frozen 1" } else { "frozen 0" };
+    read_again(events).is_none_or(|text| text.lines().any(|line| line == wanted))
 }
 
 /// The text of a file that changes, from its start.

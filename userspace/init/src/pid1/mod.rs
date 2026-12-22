@@ -149,6 +149,12 @@ enum Source {
     Group(UnitId),
     /// The same of a unit that ended and left processes behind.
     Leftover(UnitId, Name),
+    /// The `cgroup.events` of a unit that is to freeze or thaw.
+    Freezer {
+        unit: UnitId,
+        events: File,
+        frozen: bool,
+    },
     Paths(UnitId, Box<Paths>),
     Mounts(File),
     Swaps(File),
@@ -253,6 +259,8 @@ struct Init {
     cgroups: Cgroups,
     /// Where each group is in the event loop.
     groups: HashMap<Name, u64>,
+    /// The sources that wait for a group to freeze or thaw.
+    freezing: HashMap<Name, u64>,
     programs: Programs,
     environment: Environment,
     complain: OwnedFd,
@@ -448,6 +456,7 @@ impl Init {
             utmp: HashMap::new(),
             cgroups: Cgroups::default(),
             groups: HashMap::new(),
+            freezing: HashMap::new(),
             programs: Programs::new(environments.manager),
             environment: environments.services,
             complain,
@@ -677,7 +686,9 @@ impl Init {
             }
             Source::Kernel(file) | Source::Prefetch(file) => (file, libc::EPOLLIN),
             Source::FileCall(report) => (report.as_ref(), libc::EPOLLIN),
-            Source::Mounts(file) | Source::Swaps(file) => (file, libc::EPOLLPRI),
+            Source::Mounts(file) | Source::Swaps(file) | Source::Freezer { events: file, .. } => {
+                (file, libc::EPOLLPRI)
+            }
             // Their owners add them.
             Source::Console | Source::Socket(_) | Source::Group(_) | Source::Leftover(..) => {
                 self.sources.insert(token, source);
@@ -1086,6 +1097,22 @@ impl Init {
                         self.log.attribution.stopped(name);
                         self.events.push_back(Event::Empty { unit });
                     }
+                }
+            }
+            Source::Freezer {
+                unit,
+                events,
+                frozen,
+            } => {
+                if cgroups::settled(events, *frozen) {
+                    keep = false;
+                    self.freezing.retain(|_, waiting| *waiting != token);
+                    let (unit, frozen) = (*unit, *frozen);
+                    self.events.push_back(Event::Froze {
+                        unit,
+                        frozen,
+                        result: Ok(()),
+                    });
                 }
             }
             Source::Leftover(unit, name) => {

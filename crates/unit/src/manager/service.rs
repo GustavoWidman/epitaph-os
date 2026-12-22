@@ -686,8 +686,24 @@ impl<F: Files> Manager<F> {
 
     fn arm_watchdog(&mut self, unit: UnitId) {
         let now = self.clock.monotonic;
+        let frozen = self.is_frozen(unit);
         let state = self.service_state_mut(unit);
-        state.watchdog_deadline = (state.watchdog > 0).then(|| now.saturating_add(state.watchdog));
+        let watched = state.watchdog > 0 && !frozen;
+        state.watchdog_deadline = watched.then(|| now.saturating_add(state.watchdog));
+    }
+
+    /// Stops the watchdog of a service that freezes, and gives one that is
+    /// thawed its whole time again.
+    pub(super) fn watchdog_follows_freezer(&mut self, unit: UnitId) {
+        let State::Service(state) = &self.units[unit].state else {
+            return;
+        };
+        let running = state.phase == Phase::Running && state.watchdog_deadline.is_none();
+        if self.is_frozen(unit) {
+            self.service_state_mut(unit).watchdog_deadline = None;
+        } else if running && self.service(unit).kind != Type::Forking {
+            self.arm_watchdog(unit);
+        }
     }
 
     fn enter_running(&mut self, unit: UnitId, outcome: Outcome) {
