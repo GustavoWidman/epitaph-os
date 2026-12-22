@@ -28,6 +28,15 @@ impl Sources {
         self.compiling.is_some()
     }
 
+    /// Roots that read this page. A unit being built from it is discarded.
+    pub fn touch(&mut self, page: u64) -> Vec<u64> {
+        let roots = self.pages.get(&page).cloned().unwrap_or_default();
+        if self.compiling.is_some_and(|pc| roots.contains(&pc)) {
+            self.compiling = None;
+        }
+        roots
+    }
+
     pub fn take(&mut self, r: Range<u64>) -> BTreeSet<u64> {
         let mut victims = BTreeSet::new();
         while let Some((&key, _)) = self.pages.range(r.clone()).next() {

@@ -127,6 +127,13 @@ extern "C" fn resume(thread: &mut Thread) -> ! {
                     }
                 }
             }
+            Exit::Flush(register) => {
+                dispatch::flush_line(if register == 31 {
+                    0
+                } else {
+                    s.r[usize::from(register)]
+                });
+            }
             Exit::Divide(d) => {
                 if d.complete(s).is_none() {
                     dispatch::divide(s.pc);

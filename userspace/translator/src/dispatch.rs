@@ -2,8 +2,9 @@
 //! link. Writers unlink first, advance the epoch and defer reclamation
 //! until no reader from the old generation can still reach the text.
 use crate::{
+    access,
     arena::{Arena, CAPACITY},
-    mappings::{page, Fetch, Images, Maps},
+    mappings::{self, page, Fetch, Images, Maps},
     Thread,
 };
 use crate::{
@@ -77,8 +78,19 @@ struct Text {
     len: usize,
     unit: Unit,
     older: Option<usize>,
+    /// The source can change unseen. Only the dispatcher enters this
+    /// text, after a comparison.
+    checked: bool,
 }
 impl Text {
+    fn current(&self) -> bool {
+        let mut scratch = [0; mappings::NODE];
+        !self.checked
+            || self.unit.sources.iter().all(|(pc, bytes)| {
+                let dst = &mut scratch[..bytes.len()];
+                access::read(*pc, dst) == bytes.len() && dst == bytes
+            })
+    }
     fn entry(&self) -> usize {
         self.address + self.unit.entry
     }
@@ -212,7 +224,15 @@ impl Cache {
 
     fn invalidate(&mut self, r: core::ops::Range<u64>) {
         let victims = self.maps.sources.take(r.clone());
-        if !victims.is_empty() {
+        self.retire(victims);
+        // Restoring write access comes last. Any subsequent translation
+        // must freeze the page again before it can observe the new bytes.
+        self.maps.thaw(r);
+    }
+
+    fn retire(&mut self, victims: impl IntoIterator<Item = u64>) {
+        let mut victims = victims.into_iter().peekable();
+        if victims.peek().is_some() {
             // No dispatcher can install another edge under this lock.
             // Remove the roots first, then tables and every incoming edge.
             // A CPU which has sampled an old target still owns its epoch.
@@ -260,9 +280,6 @@ impl Cache {
             EPOCH.fetch_add(1, Ordering::SeqCst);
             self.collect();
         }
-        // Restoring write access comes last. Any subsequent translation
-        // must freeze the page again before it can observe the new bytes.
-        self.maps.thaw(r);
     }
 
     fn install(
@@ -270,6 +287,7 @@ impl Cache {
         pc: u64,
         mut unit: Unit,
         mut storage: Arc<MaybeUninit<Text>>,
+        checked: bool,
     ) -> Option<usize> {
         let len = unit.text.code.len();
         let Some(address) = self.arena.allocate(len) else {
@@ -288,7 +306,9 @@ impl Cache {
         // The arena owns the executable bytes. Recovery only needs
         // their bounds and the per-instruction metadata.
         unit.text.code = Vec::new();
-        unit.discard_inputs();
+        if !checked {
+            unit.discard_inputs();
+        }
         let older = self.find(pc).map(|text| text.address);
         if let Some(old) = older {
             self.unlink(pc, old);
@@ -299,6 +319,7 @@ impl Cache {
             len,
             unit,
             older,
+            checked,
             pc,
             live: AtomicBool::new(true),
             next: AtomicPtr::new(bucket(pc).load(Ordering::Relaxed)),
@@ -308,24 +329,26 @@ impl Cache {
         let text = unsafe { storage.assume_init() };
         self.text.insert(address, Arc::clone(&text));
         bucket(pc).store(Arc::as_ptr(&text).cast_mut(), Ordering::Release);
-        if let Some(old) = older {
-            let old = &self.text[&old];
-            old.patch(
-                Link {
-                    offset: old.unit.entry,
-                    target: pc,
-                },
-                Some(text.entry()),
-            );
-        }
-        for &(from, link) in &self.incoming[slot(pc) % EDGES] {
-            if link.target == pc {
-                self.text[&from].patch(link, Some(text.entry()));
+        if !checked {
+            if let Some(old) = older {
+                let old = &self.text[&old];
+                old.patch(
+                    Link {
+                        offset: old.unit.entry,
+                        target: pc,
+                    },
+                    Some(text.entry()),
+                );
+            }
+            for &(from, link) in &self.incoming[slot(pc) % EDGES] {
+                if link.target == pc {
+                    self.text[&from].patch(link, Some(text.entry()));
+                }
             }
         }
         for &link in &text.unit.links {
             self.incoming[slot(link.target) % EDGES].push((address, link));
-            if let Some(target) = self.find(link.target) {
+            if let Some(target) = self.find(link.target).filter(|t| !t.checked) {
                 text.patch(link, Some(target.entry()));
             }
         }
@@ -344,12 +367,17 @@ fn compile(pc: u64) -> Result<(), i32> {
         let cache = guard.as_mut().unwrap();
         cache.collect();
         let hot = match cache.find(pc) {
+            Some(text) if !text.current() => {
+                cache.retire([pc]);
+                false
+            }
             Some(text) if !text.unit.promote() => return Ok(()),
             Some(_) => true,
             None => false,
         };
         cache.maps.sources.begin(pc);
         let mut features = cache.features;
+        features.checked = cache.maps.shared(pc);
         if let Some(archive) = &mut cache.archive {
             if let Some((unit, observed, moved)) =
                 archive.lookup(&mut cache.maps, pc, base, features.private_memory, hot)
@@ -361,7 +389,7 @@ fn compile(pc: u64) -> Result<(), i32> {
                         == count
                 }) {
                     cache.archive.as_mut().unwrap().hit(moved);
-                    cache.install(pc, unit, storage);
+                    cache.install(pc, unit, storage, false);
                     return Ok(());
                 }
             }
@@ -421,7 +449,7 @@ fn compile(pc: u64) -> Result<(), i32> {
             return 11;
         };
         if log {
-            let count = bytes.len().min(if GUEST == Arch::Arm { 4 } else { 15 });
+            let count = bytes.len().min(mappings::LONGEST as usize);
             system::log(format_args!(
                 "translator: illegal instruction at {pc:#x}: {:02x?}\n",
                 &bytes[..count]
@@ -437,7 +465,7 @@ fn compile(pc: u64) -> Result<(), i32> {
             hot.then_some(&observed.borrow()),
         );
     }
-    cache.install(pc, unit, storage);
+    cache.install(pc, unit, storage, features.checked);
     Ok(())
 }
 
@@ -464,6 +492,10 @@ impl Active<'_> {
             if text.pc == pc {
                 if text.unit.promote() {
                     return None;
+                }
+                if text.checked {
+                    // No table entry, so that the next one compares too.
+                    return text.current().then_some(text.address);
                 }
                 let slot = &table[(pc as usize >> 2) % SLOTS];
                 slot[0].store(pc, Ordering::Relaxed);
@@ -681,6 +713,23 @@ pub fn change(op: abi::Sysno, nr: u64, args: [u64; 6]) -> epitaph::Result<u64> {
         }
     }
     cache.maps.change(op, nr, args)
+}
+
+/// The program names one line of its instruction cache. Units made from
+/// other lines of the page stay.
+pub fn flush_line(address: u64) {
+    const LINE: u64 = 64;
+    let line = address & !(LINE - 1);
+    let mut guard = CACHE.lock();
+    let cache = guard.as_mut().unwrap();
+    let mut roots = cache.maps.sources.touch(page(address));
+    roots.retain(|&pc| {
+        cache.find(pc).is_some_and(|text| {
+            let sites = &text.unit.text.sites;
+            sites.iter().any(|s| s.pc & !(LINE - 1) == line)
+        })
+    });
+    cache.retire(roots);
 }
 
 pub fn unprotect(address: u64, len: u64) -> bool {

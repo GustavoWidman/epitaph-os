@@ -381,6 +381,11 @@ impl Machine for Arm {
         self.record_call(next);
         self.branch_link()
     }
+    fn plain_call(&mut self) -> usize {
+        // The branch stub publishes the PC of the target itself.
+        self.stack = None;
+        self.jump(false)
+    }
     fn indirect_call(&mut self, next: u64) -> usize {
         self.record_call(next);
         self.lookup(true, None).unwrap()

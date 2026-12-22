@@ -22,11 +22,40 @@ use translate::Arch;
 const SIZE: u64 = PAGE as u64;
 // Internal provenance, stripped before passing protections to the kernel.
 const FILE: u64 = 1 << 63;
+// The bytes can change without a store through this mapping, so write
+// protection proves nothing. Units from here check their source instead.
+const SHARED: u64 = 1 << 62;
+const PROTECTION: u64 = READ | WRITE | EXEC;
 const MASK: u64 = SIZE - 1;
 const MREMAP_FIXED: u64 = 2;
 const MREMAP_DONTUNMAP: u64 = 4;
 pub fn page(address: u64) -> u64 {
     address & !MASK
+}
+
+/// The most bytes that one node of a unit can come from.
+pub const NODE: usize = 64 * 15;
+/// The longest instruction of the guest.
+pub const LONGEST: u64 = if matches!(GUEST, Arch::Arm) { 4 } else { 15 };
+
+/// A mapping whose contents another mapping or descriptor can change.
+/// A private mapping shows changes to its file until the first store to
+/// each page, so a descriptor open for writing counts too.
+fn shares(flags: u64, descriptor: u64) -> bool {
+    const GETFL: u64 = 3;
+    const ACCESS_MODE: u64 = 3;
+    let private = u64::from(MapFlags::MAP_PRIVATE.0);
+    if flags & 3 != private {
+        return true;
+    }
+    if flags & u64::from(MapFlags::MAP_ANONYMOUS.0) != 0 {
+        return false;
+    }
+    // A program with a system call filter keeps the translator from
+    // asking. Its mapping then counts as one of an unchanging file.
+    let args = [descriptor, GETFL, 0, 0, 0, 0];
+    // SAFETY: F_GETFL takes no pointer and changes nothing.
+    unsafe { epitaph::call(number(Sysno::fcntl), args) }.is_ok_and(|f| f & ACCESS_MODE != 0)
 }
 
 fn range(start: u64, len: u64) -> Range<u64> {
@@ -104,7 +133,7 @@ impl Maps {
     }
 
     fn protect(&mut self, p: u64, frozen: bool) -> bool {
-        let prot = self.at(p) & !FILE;
+        let prot = self.at(p) & PROTECTION;
         let actual = if frozen { (prot | READ) & !WRITE } else { prot };
         // SAFETY: this is one guest page, never a runtime mapping.
         // The dispatch lock excludes a concurrent change of ownership.
@@ -122,8 +151,27 @@ impl Maps {
         true
     }
 
-    fn file_range(&self, r: Range<u64>) -> bool {
-        self.at(r.start) & FILE != 0 && self.boundaries.range(r).all(|(_, prot)| prot & FILE != 0)
+    /// Change the permissions and keep the provenance of each part. A write
+    /// permission permanently disqualifies a part from the archive,
+    /// including JITs that alternate RW and RX.
+    fn reprotect(&mut self, r: Range<u64>, prot: u64) {
+        let mut start = r.start;
+        while start < r.end {
+            let next = self.boundaries.range(start + 1..r.end).next();
+            let end = next.map_or(r.end, |(&key, _)| key);
+            let kept = if prot & WRITE == 0 {
+                SHARED | FILE
+            } else {
+                SHARED
+            };
+            self.set(start..end, prot | self.at(start) & kept);
+            start = end;
+        }
+    }
+
+    /// Whether an instruction at this address can come from shared memory.
+    pub fn shared(&self, pc: u64) -> bool {
+        (self.at(pc) | self.at(pc.saturating_add(LONGEST - 1))) & SHARED != 0
     }
 
     pub fn cacheable(&self, address: u64) -> bool {
@@ -134,7 +182,7 @@ impl Maps {
         !sources.is_empty()
             && sources.iter().all(|(pc, bytes)| {
                 !bytes.is_empty()
-                    && bytes.len() <= 960
+                    && bytes.len() <= NODE
                     && self.cacheable(*pc)
                     && (page(*pc) == page(*pc + bytes.len() as u64 - 1)
                         || self.cacheable(*pc + bytes.len() as u64 - 1))
@@ -144,7 +192,7 @@ impl Maps {
     /// Called under the publication lock. A hit participates in exactly
     /// the same reverse index and invalidations as decoded instructions.
     pub fn validate(&mut self, root: u64, sources: &[(u64, Vec<u8>)]) -> bool {
-        let mut scratch = [0u8; 960];
+        let mut scratch = [0u8; NODE];
         if !self.eligible(sources)
             || !sources.iter().all(|(pc, bytes)| {
                 let dst = &mut scratch[..bytes.len()];
@@ -196,25 +244,18 @@ impl Maps {
         let result = unsafe { program_call(nr, args) }?;
         match op {
             Sysno::mmap => {
-                let private_file = d & u64::from(MapFlags::MAP_ANONYMOUS.0 | 3)
-                    == u64::from(MapFlags::MAP_PRIVATE.0);
-                self.set(
-                    range(result, b),
-                    (c & !FILE)
-                        | if private_file && c & WRITE == 0 {
-                            FILE
-                        } else {
-                            0
-                        },
-                );
+                let kind = if shares(d, e) {
+                    SHARED
+                } else if d & u64::from(MapFlags::MAP_ANONYMOUS.0) == 0 && c & WRITE == 0 {
+                    FILE
+                } else {
+                    0
+                };
+                self.set(range(result, b), c & PROTECTION | kind);
             }
             Sysno::munmap => self.set(range(a, b), 0),
             Sysno::mprotect | Sysno::pkey_mprotect => {
-                // A write permission permanently disqualifies this mapping,
-                // including JITs that alternate RW and RX.
-                let r = range(a, b);
-                let file = c & WRITE == 0 && self.file_range(r.clone());
-                self.set(r, (c & !FILE) | if file { FILE } else { 0 });
+                self.reprotect(range(a, b), c & PROTECTION);
             }
             Sysno::mremap => {
                 let prot = self.at(a) & !FILE;
@@ -234,12 +275,14 @@ impl Maps {
 pub struct Fetch<'a> {
     maps: RefCell<&'a mut Maps>,
     root: u64,
+    checked: bool,
     blocked: core::cell::Cell<bool>,
     check: RefCell<Vec<(u64, Vec<u8>)>>,
 }
 impl<'a> Fetch<'a> {
     pub fn new(maps: &'a mut Maps, root: u64) -> Self {
         Self {
+            checked: maps.shared(root),
             maps: RefCell::new(maps),
             root,
             blocked: core::cell::Cell::new(false),
@@ -250,17 +293,19 @@ impl<'a> Fetch<'a> {
         if pc >= START {
             return None;
         }
-        let mut bytes = vec![0; 64 * if GUEST == Arch::Arm { 4 } else { 15 }];
+        let mut bytes = vec![0; 64 * LONGEST as usize];
         let mut done = 0;
         let mut maps = self.maps.borrow_mut();
         while done < bytes.len() {
             let address = pc + done as u64;
             let p = page(address);
             let prot = maps.at(p);
-            if prot & EXEC == 0 || address >= START {
+            // A unit that does not check its source stops at shared memory.
+            let shared = prot & SHARED != 0;
+            if prot & EXEC == 0 || address >= START || shared && !self.checked {
                 break;
             }
-            let writable = prot & WRITE != 0;
+            let writable = prot & WRITE != 0 && !shared;
             if writable
                 && maps
                     .outputs

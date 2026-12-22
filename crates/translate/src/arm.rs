@@ -26,6 +26,7 @@ const NOP: u32 = 0xd503201f;
 const CNTFRQ_EL0: u32 = 0xd53be000;
 const CNTVCT_EL0: u32 = 0xd53be040;
 const CTR_EL0: u32 = 0xd53b0020;
+const IC_IVAU: u32 = 0xd50b7520;
 const DCZID_EL0: u32 = 0xd53b00e0;
 const DC_ZVA: u32 = 0xd50b7420;
 const ISB: u32 = 0xd5033fdf;
@@ -118,14 +119,15 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
                 }
             }));
         }
-        // DC CVAC, CVAU and CIVAC, and IC IVAU. Linux lets EL0 run all four.
-        // Executable writes already detach the translations. Preserve
-        // ordering with respect to publication.
-        _ if matches!(w & !31,0xd50b7a20|0xd50b7b20|0xd50b7e20|0xd50b7520) => b.ordered(),
+        // DC CVAC, CVAU and CIVAC, which Linux lets EL0 run like IC IVAU.
+        // Preserve ordering with respect to publication.
+        _ if matches!(w & !31, 0xd50b7a20 | 0xd50b7b20 | 0xd50b7e20) => b.ordered(),
+        _ if w & !31 == IC_IVAU => b.exit.set(Some(Exit::Flush(d))),
         _ if w & !31 == CNTFRQ_EL0 => put(b, d, Imm(1_000_000_000)),
         _ if w & !31 == CNTVCT_EL0 => b.exit.set(Some(Exit::Counter(Some(d)))),
-        // 64-byte lines. Stores to translated pages invalidate the code.
-        _ if w & !31 == CTR_EL0 => put(b, d, Imm((1 << 31) | (3 << 28) | (4 << 16) | 4)),
+        // 64-byte lines. IDC and DIC are clear, so that programs name the
+        // lines they change. Not every store to code is seen.
+        _ if w & !31 == CTR_EL0 => put(b, d, Imm((1 << 31) | (4 << 16) | 4)),
         // Prefetch hints need no guest access and cannot fault.
         _ if matches!(w & 0xffc00000, 0xf9800000)
             || w & 0xffe04c00 == 0xf8a04800

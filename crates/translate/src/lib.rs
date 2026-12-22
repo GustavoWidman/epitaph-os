@@ -46,6 +46,10 @@ pub enum Arch {
 pub struct Features {
     /// Retain decoded inputs and emit patchable addresses for a saved unit.
     pub relocatable: bool,
+    /// The code can change unseen, so the caller compares the retained
+    /// inputs before each entry. Every loop, call and return then leaves
+    /// the unit, and none of them can come back into its middle.
+    pub checked: bool,
     /// Byte offset from State to the kernel's notification word, if present.
     pub signal: Option<u16>,
     /// Decode the REP aliases of BSF and BSR as TZCNT and LZCNT.
@@ -101,6 +105,9 @@ pub enum Exit {
     /// Read the virtual counter. Arm supplies a destination register,
     /// x86 splits the result between EDX and EAX.
     Counter(Option<u8>),
+    /// Drop what was made from the instruction cache line whose address
+    /// is in this Arm register.
+    Flush(u8),
     /// Complete a double-width x86 division or report a divide error.
     Divide(Division),
     /// Finish a register-stack operation after its last guest memory access.
@@ -413,7 +420,7 @@ fn decode_for(
         let Some(len) = decoded else { break };
         let next = pc.wrapping_add(len as u64);
         let exit = b.exit.get();
-        if let Some(Exit::Trap | Exit::Breakpoint | Exit::Counter(_)) = exit {
+        if let Some(Exit::Trap | Exit::Breakpoint | Exit::Counter(_) | Exit::Flush(_)) = exit {
             b.write(PC, Value::Imm(next));
         }
         let instruction = b.finish(pc);
