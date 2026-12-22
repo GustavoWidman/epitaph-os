@@ -3,9 +3,10 @@
 
 use std::time::{Duration, Instant};
 
-use cases::groups::{hog, spawn_in, usage, used, Group};
+use cases::groups::{hog, spawn_in, until_out_of_time, usage, used, Group};
 use cases::identity::{expect, must};
-use cases::supervise::{end_with_parent, until};
+use cases::sched::{set, FIFO, OTHER};
+use cases::supervise::{end_with_parent, put_down, until};
 use cases::uring::{enter, setup, sq, Params, Ring, Sqe};
 use cases::{fail, sys};
 
@@ -13,6 +14,7 @@ fn main() {
     quota();
     quota_above();
     ends_without_time();
+    real_time_without_time();
     poller();
 }
 
@@ -86,6 +88,29 @@ fn ends_without_time() {
     until("it stops", || usage(&group) > ms(0));
     group.set("cgroup.kill", 1);
     expect(sys::term_signal(sys::wait(child)), Some(9), "cgroup.kill");
+    group.remove();
+}
+
+/// A quota does not hold for real-time threads, so one that waits for time
+/// when it becomes one goes on.
+fn real_time_without_time() {
+    let group = Group::new("urgent", "+cpu");
+    group.set("cpu.max", "1000 1000000");
+    let child = hog(&group, false);
+    until_out_of_time(&group);
+    // This one has to look on a machine with one CPU too.
+    must(set(0, FIFO, 2), "sched_setscheduler");
+    let (start, before) = (Instant::now(), usage(&group));
+    must(set(child, FIFO, 1), "sched_setscheduler");
+    until("it goes on", || usage(&group) - before > ms(20));
+    let took = start.elapsed();
+    put_down(child);
+    must(set(0, OTHER, 0), "sched_setscheduler");
+    if took > ms(700) {
+        fail(format!(
+            "a real-time thread waited for a quota for {took:?}"
+        ));
+    }
     group.remove();
 }
 
