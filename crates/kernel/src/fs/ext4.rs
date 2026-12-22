@@ -481,7 +481,7 @@ struct Shared {
     nodes: SpinLock<BTreeMap<u32, Arc<Node>>>,
     clock: Clock,
     /// The device name `mount` was given, for `/proc/mounts`.
-    source: String,
+    source: Vec<u8>,
     read_only: AtomicBool,
     /// The writebacks of any file that lost data, for `syncfs`.
     lost: WriteErrors,
@@ -1906,7 +1906,7 @@ pub struct Ext4Fs {
 /// `EINVAL` and says why.
 pub fn mount(
     device: Arc<BlockDevice>,
-    source: String,
+    source: Vec<u8>,
     read_only: bool,
 ) -> Result<Arc<Ext4Fs>, Errno> {
     mount_with(device, source, read_only, MountOptions::default())
@@ -1916,7 +1916,7 @@ pub fn mount(
 /// filesystem that needs it can only be read.
 pub fn mount_with(
     device: Arc<BlockDevice>,
-    source: String,
+    source: Vec<u8>,
     read_only: bool,
     options: MountOptions,
 ) -> Result<Arc<Ext4Fs>, Errno> {
@@ -2035,7 +2035,7 @@ fn mount_to_write(device: &Arc<BlockDevice>) -> Result<Filesystem<Source>, Errno
 fn start(
     fs: Filesystem<Source>,
     claim: BlockFile,
-    source: String,
+    source: Vec<u8>,
     read_only: bool,
     options: MountOptions,
 ) -> Result<Arc<Ext4Fs>, Errno> {
@@ -2303,7 +2303,7 @@ impl FileSystem for Ext4Fs {
         Some(self.shared.fs.read().stats().uuid)
     }
 
-    fn source(&self) -> Option<String> {
+    fn source(&self) -> Option<Vec<u8>> {
         Some(self.shared.source.clone())
     }
 

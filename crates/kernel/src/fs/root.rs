@@ -151,7 +151,7 @@ pub(super) fn mount() -> Vfs {
         .last()
         != Some("rw");
     let device = find(root);
-    let source = format!("/dev/{}", device.name);
+    let source = format!("/dev/{}", device.name).into_bytes();
     let mounted: Result<Arc<dyn FileSystem>, _> = match of_ext4 {
         None => cairn::mount(device, source, read_only).map(|fs| fs as _),
         Some(options) => ext4::mount_with(device, source, read_only, options).map(|fs| fs as _),

@@ -176,7 +176,7 @@ impl Mounted {
     pub(crate) fn source(&self) -> Vec<u8> {
         match (&self.source, self.fs.source()) {
             (Some(source), _) => source.clone(),
-            (None, Some(source)) => source.into_bytes(),
+            (None, Some(source)) => source,
             (None, None) => self.fs.name().into(),
         }
     }
