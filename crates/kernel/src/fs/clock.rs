@@ -116,7 +116,8 @@ impl Clock {
             }
             *turn = Turn {
                 number: turn.number + 1,
-                began: now,
+                // One before its time says nothing of who used a page since.
+                began: if early { turn.began } else { now },
                 from: 0,
             };
         }

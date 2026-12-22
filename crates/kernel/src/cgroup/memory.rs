@@ -982,19 +982,28 @@ fn room_for(short: Short, pages: u64, busy: bool) -> Room {
     let (files, spared) = (short.files(), short.spared());
     let ahead = (files / 16).clamp(BATCH.into(), 1024);
     let swap_first = swap_first(short);
-    if reclaim(short, short.excess(pages) + ahead, spared, busy, swap_first) > 0 {
+    let is_machine = matches!(short, Short::Machine);
+    let want = short.excess(pages) + ahead;
+    let gone = reclaim(short, want, spared, busy, swap_first);
+    if is_machine && gone >= want {
+        NEED.end();
+    }
+    if gone > 0 {
         return Room::Made;
     }
     // Then pages of programs go to swap, if there is room for them. A caller
     // that may hold what the writer needs leaves the work to it.
-    let is_machine = matches!(short, Short::Machine);
     let swaps = swap::may_take(short.account());
     if busy && swaps {
         swap::wake_writer();
         return Room::Soon;
     }
     let to_swap = || {
-        let gone = swap::reclaim(short.account(), short.excess(pages) + ahead);
+        let want = short.excess(pages) + ahead;
+        let gone = swap::reclaim(short.account(), want);
+        if is_machine && gone >= want {
+            NEED.end();
+        }
         short.empty_stocks();
         gone > 0
     };
@@ -1004,11 +1013,20 @@ fn room_for(short: Short, pages: u64, busy: bool) -> Room {
     if swap_first && reclaim(short, short.excess(pages) + ahead, spared, busy, false) > 0 {
         return Room::Made;
     }
-    // Then even the files that programs use, down to what they run.
+    // Then even the files that programs use. A machine with swap keeps a part
+    // of them for as long as another process could end instead.
     if is_machine && short.files() > spared {
-        let want = usize::try_from(short.excess(pages) + ahead).unwrap_or(usize::MAX);
-        if caches::drop_used(want) > 0 {
-            return Room::Made;
+        let (kept, is_over) = match swap::stats().total {
+            0 => (0, true),
+            _ => NEED.go_on(short.files()),
+        };
+        if short.files() > kept.max(spared) {
+            let want = usize::try_from(short.excess(pages) + ahead).unwrap_or(usize::MAX);
+            if caches::drop_used(want) > 0 {
+                return Room::Made;
+            }
+        } else if !is_over {
+            return Room::Soon;
         }
     }
     // What a disk must have first may still go.
@@ -1034,10 +1052,76 @@ fn room_for(short: Short, pages: u64, busy: bool) -> Room {
 }
 
 /// Whether pages of programs go to swap before the pages of files that
-/// programs map do: for the machine, for as long as swap has room. A program
-/// comes back to what it runs at once, and to much of its memory never.
+/// programs map do: for the machine, for as long as swap has plenty of room. A
+/// program comes back to what it runs at once, and to much of its memory
+/// never. The last of swap goes beside the files that nobody used for a
+/// while, so that those are known once it is full.
 fn swap_first(short: Short) -> bool {
-    matches!(short, Short::Machine) && swap::may_take(None)
+    let has_plenty = || {
+        let swap = swap::stats();
+        swap.free > swap.total / 8
+    };
+    matches!(short, Short::Machine) && swap::may_take(None) && has_plenty()
+}
+
+/// A time in which the machine is short of memory and has nothing left to
+/// give but pages of files that programs used a moment ago.
+///
+/// It keeps a part of those, as Linux's MGLRU does with `min_ttl_ms`, and ends
+/// a process if that leaves too little: the programs would only read them
+/// again, and the one that took the memory would go on.
+struct Need {
+    /// When it began, and when it was last seen, in ns since boot; 0 for
+    /// never.
+    since: AtomicU64,
+    seen: AtomicU64,
+    /// The pages of files there were as it began.
+    files: AtomicU64,
+}
+
+static NEED: Need = Need {
+    since: AtomicU64::new(0),
+    seen: AtomicU64::new(0),
+    files: AtomicU64::new(0),
+};
+
+impl Need {
+    /// The part of the memory that is kept for files. With a sixty-fourth, as
+    /// without swap, hundreds of processes only wait for their code.
+    const KEPT: u64 = 8;
+    /// The part of the files there were that may go, if that leaves less than
+    /// [`Need::KEPT`]. Where a program reads through a large file, new pages
+    /// come for those that go, and it never gets to this.
+    const GONE: u64 = 4;
+    /// How long it lasts before a process ends for it: a turn of the clock
+    /// over the pages that programs map, of a second at least, and half of
+    /// that to go through them. All that nobody used have gone by then.
+    const LONGEST: Duration = Duration::from_millis(1500);
+    /// How long nobody sees it before it is over. Who is short of memory
+    /// looks again after [`SOON`].
+    const APART: Duration = Duration::from_secs(1);
+
+    /// Says that it is so with `files` pages of files. Returns how many of
+    /// them are to stay, and whether it lasted for long enough to end a
+    /// process.
+    fn go_on(&self, files: u64) -> (u64, bool) {
+        let now = time::now();
+        let seen = self.seen.swap(now.as_nanos(), Ordering::Relaxed);
+        if seen == 0 || now.saturating_duration_since(Instant::from_nanos(seen)) > Self::APART {
+            self.since.store(now.as_nanos(), Ordering::Relaxed);
+            self.files.store(files, Ordering::Relaxed);
+        }
+        let had = self.files.load(Ordering::Relaxed);
+        let kept = (all_pages() / Self::KEPT).min(had - had / Self::GONE);
+        let since = Instant::from_nanos(self.since.load(Ordering::Relaxed));
+        (kept, now.saturating_duration_since(since) >= Self::LONGEST)
+    }
+
+    /// Says that it is over: enough went that nobody used or that swap took,
+    /// or a process ends for it.
+    fn end(&self) {
+        self.seen.store(0, Ordering::Relaxed);
+    }
 }
 
 /// The most pages of files that a group at its limit keeps mapped.
@@ -1380,6 +1464,9 @@ fn end_one(short: Short, pages: u64) -> Room {
         log!(Info, "Epitaph memory: {path} is at its limit");
     }
     say_killed(short, victim, mm.as_deref());
+    if matches!(short, Short::Machine) {
+        NEED.end();
+    }
     end(victim);
     // Who shares its memory keeps it, too, but is not counted.
     if let Some(mm) = mm {
