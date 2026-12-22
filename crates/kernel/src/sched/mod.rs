@@ -575,7 +575,7 @@ fn enqueue(cpu: &PerCpu, task: Arc<Task>) {
         was_empty
     } else if rank == Rank::ORDINARY && running == Rank::ORDINARY {
         let ends = sched.slice_end.filter(|_| !was_empty);
-        let switches = sched.meet_equal(cpu, task);
+        let switches = sched.meet_equal(cpu, task, now);
         switches || sched.slice_end != ends && sched.slice_end < Some(sched.armed)
     } else {
         sched.add(task);
@@ -601,13 +601,12 @@ impl CpuSched {
     /// Queues the ordinary `task` on `cpu`, whose state this is and which runs
     /// another one. If `task` is further behind, it goes first, though not
     /// before the other has run for a while. Reports whether it goes first at
-    /// once.
-    fn meet_equal(&mut self, cpu: &PerCpu, task: Arc<Task>) -> bool {
+    /// once. The caller took the time `now` under the lock.
+    fn meet_equal(&mut self, cpu: &PerCpu, task: Arc<Task>, now: Instant) -> bool {
         // SAFETY: the current task stays the CPU's until it switches, for
         // which it needs the lock of this.
         let current = unsafe { &*cpu.current.load(Ordering::Relaxed) };
         let waits = task.scheduling().policy == Policy::Batch;
-        let now = time::now();
         self.charge(current, now);
         if !self.add_next_to(current, task) || waits {
             return false;
