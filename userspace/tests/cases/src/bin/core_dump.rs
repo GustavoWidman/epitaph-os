@@ -385,8 +385,15 @@ fn notes() {
         .find(|note| note.kind == NT_PRFPREG)
         .unwrap();
     if vectors.u64(VECTOR) != MAGIC {
-        for (row, bytes) in vectors.data.chunks(32).enumerate() {
-            eprintln!("{:3}: {bytes:02x?}", row * 32);
+        let others = core.notes[start + 1..].iter();
+        let own = others.take_while(|note| note.kind != NT_PRSTATUS);
+        for note in core.notes[start..=start].iter().chain(own) {
+            eprintln!("note {:#x}, {} bytes", note.kind, note.data.len());
+            for (row, bytes) in note.data.chunks(32).enumerate() {
+                if bytes.iter().any(|&byte| byte != 0) {
+                    eprintln!("{:4}: {bytes:02x?}", row * 32);
+                }
+            }
         }
     }
     expect(vectors.u64(VECTOR), MAGIC, "a vector register");
