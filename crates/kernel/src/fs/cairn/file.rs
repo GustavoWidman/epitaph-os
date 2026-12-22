@@ -309,6 +309,10 @@ impl Node {
                         run.end -= 1;
                     }
                     let len = (run.end - run.start) * PAGE;
+                    failing::may_fail!({
+                        most = (most / 2).max(1);
+                        continue;
+                    });
                     match buffer.try_reserve_exact(len as usize) {
                         Ok(()) => break run,
                         Err(_) if most == 1 => return Err(Errno::ENOMEM),

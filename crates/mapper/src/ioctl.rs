@@ -141,6 +141,7 @@ impl fmt::Write for Reply {
 impl Reply {
     /// One of `room` bytes at most. `ENOMEM` if there is no memory for them.
     pub fn new(room: usize) -> Result<Reply, Errno> {
+        failing::may_fail!(return Err(Errno::ENOMEM));
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(room).map_err(|_| Errno::ENOMEM)?;
         Ok(Reply {

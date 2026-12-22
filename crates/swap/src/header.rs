@@ -64,6 +64,7 @@ impl Header {
         if bad_count > MAX_BAD_PAGES || bad_count > 0 && is_file {
             return Err(Errno::EINVAL);
         }
+        failing::may_fail!(return Err(Errno::ENOMEM));
         let mut bad = Vec::new();
         bad.try_reserve(bad_count).map_err(|_| Errno::ENOMEM)?;
         for index in 0..bad_count {

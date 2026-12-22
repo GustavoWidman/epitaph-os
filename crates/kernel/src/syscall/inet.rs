@@ -1558,6 +1558,7 @@ impl Source<'_> {
     pub(super) fn gather(&self, offset: usize, length: usize) -> Result<Bytes> {
         let mut cursor = self.cursor();
         cursor.skip(offset);
+        failing::may_fail!(return Err(Errno::ENOMEM));
         vfs::gathered(length, &mut |buffer, length| cursor.append(buffer, length))
     }
 

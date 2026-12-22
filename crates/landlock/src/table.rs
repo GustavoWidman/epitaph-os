@@ -29,6 +29,7 @@ impl<K: Copy + Ord, V: Clone> Table<K, V> {
     }
 
     pub(crate) fn try_clone(&self) -> Result<Table<K, V>> {
+        failing::may_fail!(return Err(Errno::ENOMEM));
         let mut pages = Vec::new();
         let room = pages.try_reserve_exact(self.0.len());
         room.map_err(|_| Errno::ENOMEM)?;
@@ -94,6 +95,7 @@ impl<K: Copy + Ord, V: Clone> Table<K, V> {
 
     /// Sees to it that there is room for another page.
     fn reserve(&mut self) -> Result<()> {
+        failing::may_fail!(return Err(Errno::ENOMEM));
         self.0.try_reserve(1).map_err(|_| Errno::ENOMEM)
     }
 
@@ -108,6 +110,7 @@ impl<K: Copy + Ord, V: Clone> Table<K, V> {
 
 /// A page of its own with `entries` and room for more.
 fn page<K: Copy + Ord, V: Clone>(entries: &[(K, V)], charge: Charge) -> Result<Page<K, V>> {
+    failing::may_fail!(return Err(Errno::ENOMEM));
     let mut page: Vec<(K, V)> = Vec::new();
     let room = page.try_reserve_exact(Table::<K, V>::ROOM);
     room.map_err(|_| Errno::ENOMEM)?;

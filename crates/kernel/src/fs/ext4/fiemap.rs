@@ -166,6 +166,7 @@ pub fn swap_runs(
         if run.flags & (DELALLOC | DATA_INLINE | UNKNOWN) != 0 || !aligned {
             return Err(Errno::EINVAL);
         }
+        failing::may_fail!(return Err(Errno::ENOMEM));
         runs.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
         runs.push(((at / PAGE) as u32, run.physical / crate::block::SECTOR_SIZE));
         at = (run.logical + run.length).min(end);

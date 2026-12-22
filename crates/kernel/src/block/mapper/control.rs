@@ -140,6 +140,7 @@ impl Call {
             return Err(Errno::ENOMEM);
         }
         let mut bytes = Vec::new();
+        failing::may_fail!(return Err(Errno::ENOMEM));
         bytes.try_reserve_exact(size).map_err(|_| Errno::ENOMEM)?;
         bytes.resize(size, 0);
         let copied = uaccess::copy_from_user(arg, &mut bytes);

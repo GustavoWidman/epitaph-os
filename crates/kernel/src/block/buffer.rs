@@ -21,6 +21,7 @@ impl Bounce {
     pub fn new(len: usize) -> Result<Self, Errno> {
         let layout = core::alloc::Layout::from_size_align(len.max(1), PAGE_SIZE)
             .map_err(|_| Errno::EINVAL)?;
+        failing::may_fail!(return Err(Errno::ENOMEM));
         // SAFETY: the layout has a non-zero size.
         let ptr = unsafe { alloc::alloc::alloc(layout) };
         let ptr = core::ptr::NonNull::new(ptr).ok_or(Errno::ENOMEM)?;

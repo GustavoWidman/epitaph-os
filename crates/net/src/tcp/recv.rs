@@ -330,6 +330,7 @@ impl ReceiveQueue {
 
 /// `piece` in a buffer of its own, `None` if there is no memory for it.
 fn copied(piece: &Bytes) -> Option<Bytes> {
+    failing::may_fail!(return None);
     let mut copy = Buffer::try_new(piece.len())?;
     copy.extend(piece);
     Some(copy.freeze())

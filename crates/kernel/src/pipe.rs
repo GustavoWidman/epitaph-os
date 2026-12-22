@@ -228,10 +228,12 @@ impl Ring {
 /// Adds zeroed pages to `pages` until there are `count`.
 fn add_pages(pages: &mut Vec<Box<[u8; PAGE_SIZE]>>, count: usize) -> Result<(), Errno> {
     while pages.len() < count {
+        failing::may_fail!(return Err(Errno::ENOMEM));
         let mut page = Vec::new();
         (page.try_reserve_exact(PAGE_SIZE)).map_err(|_| Errno::ENOMEM)?;
         page.resize(PAGE_SIZE, 0);
         let page = page.into_boxed_slice().try_into();
+        failing::may_fail!(return Err(Errno::ENOMEM));
         pages.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
         pages.push(page.expect("a page was filled"));
     }

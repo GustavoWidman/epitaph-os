@@ -83,6 +83,7 @@ struct Times {
 impl Times {
     fn new(room: usize, allowance: &Allowance) -> Option<Times> {
         let charge = allowance.charge(room * size_of::<u64>())?;
+        failing::may_fail!(return None);
         let mut list = Vec::new();
         list.try_reserve_exact(room).ok()?;
         Some(Times {
@@ -172,6 +173,7 @@ impl Spare {
     fn fill(&mut self, (room, is_new): (u32, bool), allowance: &Allowance) -> Option<()> {
         if is_new && self.slots.is_none() {
             let charge = allowance.charge(MOST * size_of::<Slot>())?;
+            failing::may_fail!(return None);
             let mut slots = Vec::new();
             slots.try_reserve_exact(MOST).ok()?;
             self.slots = Some((slots, charge));

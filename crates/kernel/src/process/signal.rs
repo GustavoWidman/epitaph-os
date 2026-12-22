@@ -253,6 +253,12 @@ impl Queued {
     }
 }
 
+/// Makes sure that `queue` has room for one more, if there is the memory.
+fn has_room(queue: &mut VecDeque<Queued>) -> bool {
+    failing::may_fail!(return false);
+    queue.try_reserve(1).is_ok()
+}
+
 impl Pending {
     pub fn set(&self) -> u64 {
         self.set
@@ -312,7 +318,7 @@ impl Pending {
         if absorbs && self.set & bit(signal) != 0 {
             return Ok(());
         }
-        let fits = !matches!(one.place, Place::Full) && self.queue.try_reserve(1).is_ok();
+        let fits = !matches!(one.place, Place::Full) && has_room(&mut self.queue);
         if fits {
             self.queue.push_back(one);
         } else if !one.arrives_bare() {
@@ -399,6 +405,7 @@ impl Making<'_> {
     pub fn begin(thread: &Thread) -> Result<Making<'_>, Errno> {
         {
             let mut pending = thread.process().pending.lock();
+            failing::may_fail!(return Err(Errno::ENOMEM));
             (pending.makers.try_reserve(1)).map_err(|_| Errno::ENOMEM)?;
             pending.makers.push(Maker {
                 tid: thread.tid(),

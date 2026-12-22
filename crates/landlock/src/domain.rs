@@ -49,6 +49,7 @@ impl Domain {
         if outer.len() == MAX_LAYERS {
             return Err(Errno::E2BIG);
         }
+        failing::may_fail!(return Err(Errno::ENOMEM));
         let mut layers = Vec::new();
         let room = layers.try_reserve_exact(outer.len() + 1);
         room.map_err(|_| Errno::ENOMEM)?;

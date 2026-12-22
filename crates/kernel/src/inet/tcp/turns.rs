@@ -97,7 +97,10 @@ impl TcpSocket {
             true => self.room_there(len),
             false => None,
         };
-        there.or_else(|| Buffer::try_new(len))
+        there.or_else(|| {
+            failing::may_fail!(return None);
+            Buffer::try_new(len)
+        })
     }
 
     /// Not if something still has to let the bytes through, as the other end

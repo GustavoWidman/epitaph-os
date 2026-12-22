@@ -225,6 +225,7 @@ pub fn confine(
                 true => threads,
                 false => &[],
             };
+            failing::may_fail!(return Err(Errno::ENOMEM));
             replaced
                 .try_reserve(others.len() + 1)
                 .map_err(|_| Errno::ENOMEM)?;

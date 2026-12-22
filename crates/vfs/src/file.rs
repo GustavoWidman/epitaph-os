@@ -49,6 +49,9 @@ pub trait FileOps: Send + Sync + Any {
     /// Writes `len` bytes like [`FileOps::write`], which `gather` copies to
     /// where the file wants them.
     fn write_with(&self, file: &OpenFile, len: usize, gather: Gather) -> Result<usize> {
+        // Not in `gathered`, which the files of procfs use too: the write that
+        // has no more requests fail would itself.
+        failing::may_fail!(return Err(Errno::ENOMEM));
         self.write_owned(file, gathered(len, gather)?)
     }
 

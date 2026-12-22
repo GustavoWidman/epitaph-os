@@ -34,6 +34,7 @@ unsafe impl Sync for Page {}
 
 impl Page {
     pub fn new() -> Result<Page> {
+        failing::may_fail!(return Err(Errno::ENOMEM));
         // SAFETY: the layout has a non-zero size.
         let ptr = NonNull::new(unsafe { alloc_zeroed(LAYOUT) }).ok_or(Errno::ENOMEM)?;
         Ok(Page { ptr })
@@ -43,6 +44,7 @@ impl Page {
     /// that fills every byte before anyone reads them, such as a page a
     /// disk reads into.
     pub fn uninit() -> Result<Page> {
+        failing::may_fail!(return Err(Errno::ENOMEM));
         // SAFETY: the layout has a non-zero size.
         let ptr = NonNull::new(unsafe { alloc(LAYOUT) }).ok_or(Errno::ENOMEM)?;
         Ok(Page { ptr })

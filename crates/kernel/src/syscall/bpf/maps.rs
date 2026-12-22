@@ -355,6 +355,7 @@ pub(super) fn create(attr: &Attributes) -> Result {
                 return Err(Errno::ENOMEM);
             }
             let mut words = Vec::new();
+            failing::may_fail!(return Err(Errno::ENOMEM));
             words.try_reserve_exact(count).map_err(|_| Errno::ENOMEM)?;
             words.resize_with(count, AtomicU64::default);
             Data::Array(Arc::new(words))

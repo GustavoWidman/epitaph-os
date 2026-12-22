@@ -208,6 +208,7 @@ fn drop_mapped_of<N: InMemory>(
     // More than it wants, as most of them may be in use.
     let at_once = if any { want.min(AT_ONCE) } else { AT_ONCE };
     let (mut pages, mut used) = (Vec::new(), Vec::new());
+    failing::may_fail!(return (0, true));
     if pages.try_reserve_exact(at_once).is_err() || used.try_reserve_exact(at_once).is_err() {
         return (0, true);
     }

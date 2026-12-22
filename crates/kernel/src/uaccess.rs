@@ -227,6 +227,7 @@ fn whole(copied: usize, len: usize) -> Result<(), Errno> {
 /// without zeroing it first.
 pub fn read_vec(src: u64, len: usize) -> Result<Vec<u8>, Errno> {
     let mut bytes = Vec::new();
+    failing::may_fail!(return Err(Errno::ENOMEM));
     bytes.try_reserve_exact(len).map_err(|_| Errno::ENOMEM)?;
     let spare = unsafe { slice::from_raw_parts_mut(bytes.as_mut_ptr(), len) };
     copy_from_user(src, spare)?;

@@ -819,12 +819,14 @@ fn snapshot(mm: &Mm, filter: Filter, root: &vfs::Path) -> Option<Snapshot> {
                 }
             }
         };
+        failing::may_fail!(return None);
         found.mappings.try_reserve(1).ok()?;
         found.mappings.push(mapping);
         // Past this many bytes there is no note about files.
         if let Some((file, page)) = file.filter(|_| names <= coredump::MAX_FILES) {
             let path = file.name_from(root);
             names += path.len() + 25;
+            failing::may_fail!(return None);
             found.files.try_reserve(1).ok()?;
             found.files.push(File {
                 start: mapping.start,
