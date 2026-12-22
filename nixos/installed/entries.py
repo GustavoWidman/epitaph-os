@@ -452,6 +452,12 @@ def start(machine, entry):
         return
     if machine.variable(f"LoaderEntryPreferred-{LOADER}") is not None:
         say("the EFI variable LoaderEntryPreferred overrides loader.conf. Remove it to start Epitaph.")
+    selected = (machine.variable(f"LoaderEntryDefault-{LOADER}") or b"").decode("utf-16-le", "replace")
+    if re.match("epitaph-(?!nixos-)", selected):
+        say(
+            "the EFI variable LoaderEntryDefault starts an entry of Epitaph even after its boots"
+            " failed. Remove it with `bootctl set-default \"\"`."
+        )
     counts = machine.read("counts")
     if counts == "no":
         say(
