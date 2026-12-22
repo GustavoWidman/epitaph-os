@@ -65,6 +65,10 @@ impl EventFd {
 }
 
 impl FileOps for EventFd {
+    fn copies(&self) -> bool {
+        true
+    }
+
     fn read(&self, file: &OpenFile, buf: &mut [u8]) -> vfs::Result<usize> {
         let out = buf.get_mut(..8).ok_or(Errno::EINVAL)?;
         let value = match self.take() {
