@@ -273,7 +273,7 @@ What is missing:
 - **Attributes above 4 KiB.** Linux allows 64 KiB. ext4 has the limit of a block for all of a file's attributes together.
 - **Disks with 4 KiB logical sectors.** The log needs sectors of 512 bytes.
 - **Growing a volume.** The superblock has the length of the device, and a mount refuses any other.
-- **A tree larger than memory.** Mounting reads all of the tree and it stays in memory.
+- **A tree larger than memory.** Mounting reads all of the tree and it stays in the kernel's memory, which no process or control group is charged for. An empty file takes some 0.9 KiB of it, one of 1,000 bytes 2.2 KiB and one of 4,000 bytes 5.3 KiB; a larger file needs its extents only, 37 bytes and what the tree has for an item for each 1 MiB in one piece. The trees of all volumes together may take a quarter of memory. After that new names and data that grows a file fail with `ENOSPC`, while removals and overwrites work. A mount fails with `ENOMEM` once the trees would take half.
 - **Quotas**, compression, clones and snapshots.
 
 ## Programs

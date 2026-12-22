@@ -21,8 +21,27 @@ use crate::{
 const LEAST_HELD: usize = 4 << 20;
 const MOST_HELD: usize = 64 << 20;
 
+/// About how much memory the trees of all volumes take, which nothing can
+/// give back while they are mounted.
+static TREES: AtomicUsize = AtomicUsize::new(0);
+
+/// How much the trees may take together. A volume whose files would need
+/// more is full.
+fn most_memory() -> usize {
+    (mm::stats().total_bytes / 4) as usize
+}
+
+/// How much the tree of a volume may take that is about to be mounted. The
+/// others may have grown to what [`most_memory`] says, and so may this one
+/// have on this machine, when no others were there.
+pub(super) fn memory_to_mount() -> usize {
+    (2 * most_memory()).saturating_sub(TREES.load(Ordering::Relaxed))
+}
+
 pub(super) struct Shelf {
     volume: RwLock<Volume<Disk>>,
+    /// What this volume has of [`TREES`].
+    tree: AtomicUsize,
     available: AtomicU64,
     held: AtomicUsize,
     unsent: AtomicUsize,
@@ -36,7 +55,10 @@ pub(super) struct Shelf {
 
 impl Shelf {
     pub(super) fn new(volume: Volume<Disk>) -> Self {
+        let tree = volume.memory();
+        TREES.fetch_add(tree, Ordering::Relaxed);
         Self {
+            tree: AtomicUsize::new(tree),
             available: AtomicU64::new(volume.usage().available as u64),
             held: AtomicUsize::new(volume.held()),
             unsent: AtomicUsize::new(volume.unsent()),
@@ -57,6 +79,10 @@ impl Shelf {
         let mut volume = self.volume.write();
         volume.now = super::now();
         volume.promised = self.promised();
+        let others = TREES
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.tree.load(Ordering::Relaxed));
+        volume.most_memory = most_memory().saturating_sub(others);
         Writer {
             shelf: self,
             volume,
@@ -108,6 +134,12 @@ impl Shelf {
     }
 }
 
+impl Drop for Shelf {
+    fn drop(&mut self) {
+        TREES.fetch_sub(self.tree.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+}
+
 pub(super) struct Writer<'a> {
     shelf: &'a Shelf,
     volume: WriteGuard<'a, Volume<Disk>>,
@@ -134,6 +166,11 @@ impl Drop for Writer<'_> {
         self.shelf.held.store(self.volume.held(), Ordering::Release);
         let unsent = self.volume.unsent();
         self.shelf.unsent.store(unsent, Ordering::Release);
+        // Nobody else has the lock, so the two agree.
+        let tree = self.volume.memory();
+        TREES.fetch_add(tree, Ordering::Relaxed);
+        let before = self.shelf.tree.swap(tree, Ordering::Relaxed);
+        TREES.fetch_sub(before, Ordering::Relaxed);
         if self.volume.has_failed() {
             self.shelf.failed.store(true, Ordering::Release);
         }

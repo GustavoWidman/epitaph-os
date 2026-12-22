@@ -100,6 +100,7 @@ pub fn explain(error: Error) -> String {
         Error::Exists => "the file is there already",
         Error::Invalid => "invalid argument",
         Error::TooLarge => "file too large",
+        Error::Memory => "not enough memory",
         Error::NotEmpty => "the directory is not empty",
     }
     .into()

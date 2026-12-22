@@ -45,6 +45,8 @@ pub enum Error {
     Invalid,
     /// A size past what the format has room for.
     TooLarge,
+    /// The tree would take more memory than it may.
+    Memory,
     NotEmpty,
 }
 pub type Result<T> = core::result::Result<T, Error>;
