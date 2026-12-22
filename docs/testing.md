@@ -211,7 +211,7 @@ Use an otherwise idle host for timings and a separate run for the profile.
 
 ### Journal files
 
-The `services`, `nixos` and `server-epitaph` fixtures enable the [journal writer](nixos.md#journal-files). Two separate tests use a fresh system disk on each boot and carry a second ext4 volume and a machine ID from one boot to the next.
+The `services` fixture asks for the [journal writer](nixos.md#journal-files), and the NixOS fixtures have it by default. Two separate tests use a fresh system disk on each boot and carry a second ext4 volume and a machine ID from one boot to the next.
 
 ```sh
 nix develop -c cargo xtask test journal-reboot --kernel both

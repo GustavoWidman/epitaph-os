@@ -1,4 +1,4 @@
-use journal::config::{Config, Limits, Mode};
+use journal::config::{writes_files, Config, Limits, Mode};
 use journal::policy::Timer;
 use std::fs;
 use unit::manager::Clock;
@@ -199,4 +199,32 @@ fn files_that_never_leave_run_have_the_size_that_was_asked_for() {
         assert_eq!((metrics.file_limit, metrics.table_limit), (size, size));
         assert_eq!(metrics.max_use, 500 * MIB);
     }
+}
+
+#[test]
+fn files_are_written_where_there_is_a_reader_unless_the_command_line_says() {
+    for reader in [false, true] {
+        assert_eq!(writes_files("quiet root=/dev/vda", reader), reader);
+        assert_eq!(writes_files("epitaph.journal-writer=maybe", reader), reader);
+        for on in ["", "=1", "=yes", "=true"] {
+            assert!(writes_files(
+                &format!("ro epitaph.journal-writer{on} quiet"),
+                reader
+            ));
+        }
+        for off in ["=0", "=no", "=false"] {
+            assert!(!writes_files(
+                &format!("epitaph.journal-writer{off}"),
+                reader
+            ));
+        }
+    }
+    assert!(!writes_files(
+        "epitaph.journal-writer=1 epitaph.journal-writer=0",
+        true
+    ));
+    assert!(writes_files(
+        "epitaph.journal-writer=0 epitaph.journal-writer",
+        false
+    ));
 }

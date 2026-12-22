@@ -34,7 +34,7 @@ let
       efi.canTouchEfiVariables = lib.mkForce false;
     };
     environment.systemPackages = [ status ];
-    boot.kernelParams = lib.optional cfg.journal "epitaph.journal-writer=1";
+    boot.kernelParams = lib.optional (!cfg.journal) "epitaph.journal-writer=0";
     system.systemBuilderCommands = ''
       ln -s ${programs config} "$out/epitaph-programs"
     '';

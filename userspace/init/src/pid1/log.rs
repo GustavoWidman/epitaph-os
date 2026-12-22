@@ -129,7 +129,10 @@ impl Log {
                     .iter()
                     .any(|v| has(&format!("{option}={v}")))
         };
-        let writer = on("epitaph.journal-writer").then(|| Supervisor::new(true));
+        // NixOS links systemd's journalctl there, which reads the files.
+        let reader = std::path::Path::new("/etc/epitaph/journalctl").exists();
+        let writer =
+            journal::config::writes_files(command_line, reader).then(|| Supervisor::new(true));
         if writer.is_none() {
             problems.extend(notices);
         }
