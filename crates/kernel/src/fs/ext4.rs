@@ -482,6 +482,8 @@ struct Shared {
     mounts: AtomicUsize,
     /// Whether a new file gets the group of its directory in any case.
     grpid: AtomicBool,
+    /// `minixdf`: `statfs` counts the blocks of the filesystem's own tables.
+    minixdf: AtomicBool,
     /// The blocks reserved for root, and the user and the group that may
     /// take them too.
     root_blocks: u64,
@@ -494,6 +496,9 @@ impl Shared {
     fn configure(&self, options: &MountOptions) {
         if let Some(grpid) = options.grpid {
             self.grpid.store(grpid, Ordering::Relaxed);
+        }
+        if let Some(minixdf) = options.minixdf {
+            self.minixdf.store(minixdf, Ordering::Relaxed);
         }
         if let Some(discard) = options.discard {
             self.discard.store(discard, Ordering::Relaxed);
@@ -1673,6 +1678,7 @@ fn start(
         stop: AtomicBool::new(false),
         mounts: AtomicUsize::new(1),
         grpid: AtomicBool::new(false),
+        minixdf: AtomicBool::new(false),
         root_blocks: stats.reserved_blocks,
         resuid: AtomicU32::new(stats.reserved_for.0),
         resgid: AtomicU32::new(stats.reserved_for.1),
@@ -1712,6 +1718,8 @@ pub struct MountOptions {
     noload: bool,
     /// `grpid`: a new file gets the group of its directory.
     grpid: Option<bool>,
+    /// `minixdf`: `statfs` counts the filesystem's own tables too.
+    minixdf: Option<bool>,
     /// `discard`: commits tell the disk which blocks they freed.
     discard: Option<bool>,
     /// The user and the group that may take the blocks reserved for root.
@@ -1741,6 +1749,8 @@ impl MountOptions {
                 "noload" | "norecovery" => self.noload = true,
                 "grpid" | "bsdgroups" => self.grpid = Some(true),
                 "nogrpid" | "sysvgroups" => self.grpid = Some(false),
+                "bsddf" => self.minixdf = Some(false),
+                "minixdf" => self.minixdf = Some(true),
                 "discard" => self.discard = Some(true),
                 "nodiscard" => self.discard = Some(false),
                 _ => return Ok(is_flag(option)),
@@ -1806,8 +1816,6 @@ fn is_flag(option: &str) -> bool {
         option,
         "acl"
             | "user_xattr"
-            | "bsddf"
-            | "minixdf"
             | "debug"
             | "nouid32"
             | "journal_checksum"
@@ -1915,7 +1923,10 @@ impl FileSystem for Ext4Fs {
         Some(FsStats {
             magic: EXT4_SUPER_MAGIC,
             block_size: u64::from(stats.block_size),
-            blocks: stats.blocks,
+            blocks: match self.shared.minixdf.load(Ordering::Relaxed) {
+                true => stats.blocks,
+                false => stats.blocks.saturating_sub(stats.own_blocks),
+            },
             free_blocks: free,
             available_blocks: free.saturating_sub(stats.reserved_blocks),
             files: u64::from(stats.inodes),
@@ -1951,8 +1962,12 @@ impl FileSystem for Ext4Fs {
     }
 
     fn options(&self) -> String {
-        let discard = self.shared.discard.load(Ordering::Relaxed);
-        String::from(if discard { ",discard" } else { "" })
+        let shared = &self.shared;
+        let options = [(&shared.minixdf, ",minixdf"), (&shared.discard, ",discard")];
+        let set = options
+            .iter()
+            .filter(|(is_set, _)| is_set.load(Ordering::Relaxed));
+        set.map(|&(_, name)| name).collect()
     }
 
     fn may_trim(&self) -> vfs::Result<()> {

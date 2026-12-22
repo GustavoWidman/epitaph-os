@@ -230,6 +230,8 @@ impl FileType {
 pub struct Stats {
     pub block_size: u32,
     pub blocks: u64,
+    /// The blocks of the filesystem's own tables and journal.
+    pub own_blocks: u64,
     /// The sum of the group descriptors' free block counts.
     pub free_blocks: u64,
     /// The free blocks that the next commit frees: no call hands them out
@@ -255,6 +257,7 @@ pub struct Stats {
 pub struct Filesystem<S: BlockSource> {
     source: S,
     sb: Superblock,
+    own_blocks: u64,
     free_blocks: u64,
     /// How many of them allocations have to leave.
     kept_blocks: u64,
@@ -388,6 +391,7 @@ impl<S: BlockSource> Filesystem<S> {
         drop(raw);
         let mut fs = Self {
             source,
+            own_blocks: sb.first_data_block.into(),
             sb,
             free_blocks: 0,
             kept_blocks: 0,
@@ -396,12 +400,18 @@ impl<S: BlockSource> Filesystem<S> {
             verified: Verified::new(),
         };
         for group in 0..fs.sb.groups {
+            fs.own_blocks += fs.sb.own_blocks(group);
             let group = fs.group(group)?;
             fs.free_blocks += group.free_blocks as u64;
             fs.free_inodes += group.free_inodes;
         }
         if fs.free_blocks > fs.sb.blocks_count || fs.free_inodes > fs.sb.inodes_count {
             return Err(Error::Corrupt("free counts"));
+        }
+        if fs.has_journal() {
+            // One that cannot be read fails who uses it.
+            let journal = fs.unlinked_inode(fs.sb.journal_inum);
+            fs.own_blocks += journal.map_or(0, |inode| inode.size >> fs.sb.block_shift);
         }
         Ok(fs)
     }
@@ -435,6 +445,7 @@ impl<S: BlockSource> Filesystem<S> {
         Stats {
             block_size: self.sb.block_size,
             blocks: self.sb.blocks_count,
+            own_blocks: self.own_blocks,
             free_blocks: self.free_blocks,
             uncommitted_blocks: self.uncommitted_blocks(),
             reserved_blocks: self.sb.reserved_blocks,

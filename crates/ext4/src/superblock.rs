@@ -326,6 +326,29 @@ impl Superblock {
         !self.sparse_super || sparse_has_super(group)
     }
 
+    /// The blocks of `group` that hold no data in any file: its superblock
+    /// backup, descriptors, bitmaps and inode table, and what is kept for the
+    /// descriptors to grow.
+    pub(crate) fn own_blocks(&self, group: u32) -> u64 {
+        let per_block = self.block_size / self.desc_size;
+        let has_super = self.has_super(u64::from(group));
+        let descriptors = match self.first_meta_bg {
+            // The first two groups and the last of those that a block describes.
+            Some(first) if group / per_block >= first => {
+                let within = group % per_block;
+                u32::from(within < 2 || within == per_block - 1)
+            }
+            first if has_super => first.unwrap_or(self.groups.div_ceil(per_block)),
+            _ => 0,
+        };
+        let reserved = if has_super {
+            self.reserved_gdt_blocks
+        } else {
+            0
+        };
+        u64::from(u32::from(has_super) + descriptors + reserved + 2) + self.inode_table_blocks()
+    }
+
     /// Blocks of one group's inode table.
     pub(crate) fn inode_table_blocks(&self) -> u64 {
         self.inodes_per_group as u64 * self.inode_size as u64 / self.block_size as u64
