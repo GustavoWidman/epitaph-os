@@ -349,6 +349,26 @@ fn a_removed_group_stays_while_something_is_counted_in_it() {
 }
 
 #[test]
+fn a_line_of_groups_is_forgotten_with_the_last() {
+    const DEPTH: u32 = 3000;
+    let mut tree = tree();
+    let mut line = vec![ROOT];
+    for _ in 0..DEPTH {
+        line.push(make(&mut tree, line[line.len() - 1], "d"));
+    }
+    let deepest = line.pop().unwrap();
+    tree.charge(deepest).unwrap();
+    line.iter()
+        .rev()
+        .for_each(|&above| tree.remove(above, b"d").unwrap());
+    let root = tree.group(ROOT);
+    assert_eq!((root.descendants, root.removed_descendants), (0, DEPTH));
+    tree.uncharge(deepest, 1);
+    assert_eq!(tree.group(ROOT).removed_descendants, 0);
+    assert_eq!(tree.count(), 1);
+}
+
+#[test]
 fn members_are_named_by_one_number() {
     assert_eq!(member(b" 12\n"), Ok(12));
     assert_eq!(member(b"0"), Ok(0));
@@ -361,7 +381,17 @@ fn members_are_named_by_one_number() {
 fn check(tree: &Tree<Id>, members: &BTreeMap<u32, (Id, bool)>, charges: &BTreeMap<Id, u64>) {
     for &id in tree.groups.keys() {
         let group = tree.group(id);
-        assert!(!group.removed || group.removed_children > 0 || group.pids.current > 0);
+        assert!(!group.removed || group.removed_descendants > 0 || group.pids.current > 0);
+        let is_below = |other: Id| other != id && tree.is_within(other, id);
+        let (removed, live): (Vec<Id>, Vec<Id>) = (tree.groups.keys())
+            .filter(|&&other| is_below(other))
+            .partition(|&&other| tree.group(other).removed);
+        let counted = (group.descendants, group.removed_descendants);
+        assert_eq!(counted, (live.len() as u32, removed.len() as u32));
+        let common = |other| tree.upward(id).find(|&at| tree.is_within(other, at));
+        for &other in tree.groups.keys() {
+            assert_eq!(Some(tree.common(id, other)), common(other));
+        }
         if id == ROOT || group.removed {
             continue;
         }

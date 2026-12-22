@@ -98,8 +98,9 @@ struct Group<T> {
     /// Nothing names the group any more; it stays while an unreaped process
     /// is counted in it, or such a group is below it.
     removed: bool,
-    /// Removed groups directly below.
-    removed_children: u32,
+    /// Live groups below, and removed ones that are still there.
+    descendants: u32,
+    removed_descendants: u32,
     max_depth: i32,
     max_descendants: i32,
     members: Members,
@@ -160,7 +161,8 @@ impl<T: Clone> Tree<T> {
             children: BTreeMap::new(),
             subtree_control: Controllers::NONE,
             removed: false,
-            removed_children: 0,
+            descendants: 0,
+            removed_descendants: 0,
             max_depth: i32::MAX,
             max_descendants: i32::MAX,
             members: Members::default(),
@@ -202,6 +204,16 @@ impl<T: Clone> Tree<T> {
     /// `id` and every group above it, the root last.
     fn upward(&self, id: Id) -> impl Iterator<Item = Id> + '_ {
         core::iter::successors(Some(id), |id| self.groups.get(id)?.parent)
+    }
+
+    /// Has `change` change `id` and every group above it.
+    fn change_upward(&mut self, id: Id, mut change: impl FnMut(&mut Group<T>)) {
+        let mut at = Some(id);
+        while let Some(id) = at {
+            let group = self.group_mut(id);
+            change(group);
+            at = group.parent;
+        }
     }
 
     /// `id` and every live group below it, parents first.
@@ -306,9 +318,13 @@ impl<T: Clone> Tree<T> {
 
     /// The nearest group that holds both `a` and `b`.
     pub fn common(&self, a: Id, b: Id) -> Id {
-        self.upward(a)
-            .find(|&above| self.is_within(b, above))
-            .unwrap_or(ROOT)
+        let depth = |id| self.upward(id).count();
+        let (mut a, mut b) = ((a, depth(a)), (b, depth(b)));
+        while a.0 != b.0 {
+            let deeper = if a.1 >= b.1 { &mut a } else { &mut b };
+            *deeper = (self.group(deeper.0).parent.unwrap_or(ROOT), deeper.1 - 1);
+        }
+        a.0
     }
 
     /// Makes group `name` in `parent`. `make` gives its handle, from its
@@ -324,33 +340,21 @@ impl<T: Clone> Tree<T> {
         }
         let freezing = group.freezing;
         for (depth, above) in (1i64..).zip(self.upward(parent)) {
-            let full =
-                self.descendants(above) as i64 >= i64::from(self.group(above).max_descendants);
-            if full || depth > i64::from(self.group(above).max_depth) {
+            let above = self.group(above);
+            let full = i64::from(above.descendants) >= i64::from(above.max_descendants);
+            if full || depth > i64::from(above.max_depth) {
                 return Err(Errno::EAGAIN);
             }
         }
         let handle = make(self.next);
         let id = self.insert(handle.clone(), Some(parent), name.to_vec(), freezing);
         self.group_mut(parent).children.insert(name.to_vec(), id);
+        self.change_upward(parent, |above| above.descendants += 1);
         if !freezing {
             self.group_mut(parent).thawed_children += 1;
             self.settle(parent);
         }
         Ok(handle)
-    }
-
-    /// Live groups below `id`.
-    fn descendants(&self, id: Id) -> usize {
-        self.downward(id).len() - 1
-    }
-
-    /// Removed groups below `id` that are still there.
-    fn removed_descendants(&self, id: Id) -> usize {
-        self.groups
-            .iter()
-            .filter(|&(&other, group)| group.removed && other != id && self.is_within(other, id))
-            .count()
     }
 
     /// Removes group `name` of `parent`. `EBUSY` while it has a process or
@@ -363,11 +367,13 @@ impl<T: Clone> Tree<T> {
         }
         let thawed = !group.frozen;
         self.group_mut(id).removed = true;
-        let above = self.group_mut(parent);
-        above.children.remove(name);
-        above.removed_children += 1;
+        self.group_mut(parent).children.remove(name);
+        self.change_upward(parent, |above| {
+            above.descendants -= 1;
+            above.removed_descendants += 1;
+        });
         if thawed {
-            above.thawed_children -= 1;
+            self.group_mut(parent).thawed_children -= 1;
             self.settle(parent);
         }
         self.collect(id);
@@ -376,16 +382,26 @@ impl<T: Clone> Tree<T> {
 
     /// Forgets removed group `id` once nothing is counted in it, and then
     /// the removed ones above it that waited for that.
-    fn collect(&mut self, mut id: Id) {
+    fn collect(&mut self, id: Id) {
+        let mut at = id;
+        let mut forgotten = 0;
+        let mut goes = true;
         loop {
-            let group = self.group(id);
-            let held = group.pids.current > 0 || group.removed_children > 0 || group.viewpoints > 0;
-            let Some(parent) = group.parent.filter(|_| group.removed && !held) else {
+            let group = self.group_mut(at);
+            group.removed_descendants -= forgotten;
+            let held =
+                group.pids.current > 0 || group.removed_descendants > 0 || group.viewpoints > 0;
+            goes &= group.removed && !held;
+            let Some(parent) = group.parent else {
                 return;
             };
-            self.groups.remove(&id);
-            self.group_mut(parent).removed_children -= 1;
-            id = parent;
+            if goes {
+                self.groups.remove(&at);
+                forgotten += 1;
+            } else if forgotten == 0 {
+                return;
+            }
+            at = parent;
         }
     }
 
