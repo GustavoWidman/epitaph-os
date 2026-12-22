@@ -149,6 +149,19 @@ fn calendars_go_by_the_zone_they_name_or_the_local_one() {
     }
 }
 
+/// At 02:30 CET, an hour after 02:30 CEST, the last 02:45 CEST has been. What
+/// comes later that day is on CET.
+#[test]
+fn a_calendar_on_summer_time_ends_as_the_clocks_are_put_back() {
+    for (text, after, expected) in [
+        ("*:45 CEST", 1_792_888_200, Some(1_792_889_100)),
+        ("*:45 CEST", 1_792_891_800, None),
+        ("1..3:0:30 CEST", 1_792_892_713, None),
+    ] {
+        assert_eq!(next(BERLIN, text, after), expected, "{text} after {after}");
+    }
+}
+
 /// The pairs of systemd's test-calendarspec.c that use what is parsed here.
 #[test]
 fn calendars_have_a_normal_form() {
