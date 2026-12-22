@@ -18,6 +18,7 @@ pub mod identity;
 pub mod idmapped_mounts;
 pub mod ip_bpf;
 pub mod ipc;
+pub mod kernel_log;
 pub mod landlock;
 pub mod memory;
 pub mod mount_fds;

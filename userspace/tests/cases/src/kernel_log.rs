@@ -1,0 +1,85 @@
+//! What the kernel says in its log while a test runs.
+
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::os::unix::fs::OpenOptionsExt;
+
+use crate::supervise::until;
+use crate::{fail, sys};
+
+/// The kernel's log from when it was opened on.
+pub struct KernelLog(File);
+
+impl KernelLog {
+    pub fn from_now() -> KernelLog {
+        const O_NONBLOCK: i32 = 0o4000;
+        let mut log = OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NONBLOCK)
+            .open("/dev/kmsg")
+            .unwrap_or_else(|err| fail(format!("/dev/kmsg: {err}")));
+        log.seek(SeekFrom::End(0))
+            .unwrap_or_else(|err| fail(format!("the end of /dev/kmsg: {err}")));
+        KernelLog(log)
+    }
+
+    /// The next message, if there is one.
+    fn next(&mut self) -> Option<String> {
+        let mut record = [0; 8192];
+        loop {
+            let len = match self.0.read(&mut record) {
+                Ok(len) => len,
+                Err(err) if err.kind() == ErrorKind::WouldBlock => return None,
+                // Messages that new ones replaced before they were read.
+                Err(err) if err.kind() == ErrorKind::BrokenPipe => continue,
+                Err(err) => fail(format!("reading /dev/kmsg: {err}")),
+            };
+            let record = String::from_utf8_lossy(&record[..len]);
+            let text = record.split_once(';').map_or("", |(_, text)| text);
+            return Some(text.lines().next().unwrap_or_default().into());
+        }
+    }
+
+    /// Waits for the message that `why`, which is what ran out of memory,
+    /// ended the process `pid` called `name`, and fails unless it says what
+    /// Linux does. Returns how many KiB of its own the process had in memory.
+    pub fn killed(&mut self, why: &str, pid: sys::Pid, name: &str) -> u64 {
+        let start = format!("{why}: Killed process {pid} ({name}) ");
+        let mut found = None;
+        until(&format!("a message {start:?}"), || {
+            while let Some(message) = self.next() {
+                if let Some(rest) = message.strip_prefix(&start) {
+                    found = Some(rest.to_string());
+                    return true;
+                }
+            }
+            false
+        });
+        let rest = found.unwrap_or_default();
+        let fields: Option<Vec<(&str, &str)>> = rest
+            .split_whitespace()
+            .map(|field| field.trim_end_matches(',').split_once(':'))
+            .collect();
+        let fields = fields.unwrap_or_default();
+        let names: Vec<&str> = fields.iter().map(|(name, _)| *name).collect();
+        let kib = |at: usize| fields[at].1.strip_suffix("kB")?.parse::<u64>().ok();
+        let are_whole = names
+            == [
+                "total-vm",
+                "anon-rss",
+                "file-rss",
+                "shmem-rss",
+                "UID",
+                "pgtables",
+                "oom_score_adj",
+            ]
+            && [0, 1, 2, 3, 5].into_iter().all(|at| kib(at).is_some())
+            && [4, 6]
+                .into_iter()
+                .all(|at| fields[at].1.parse::<i64>().is_ok());
+        if !are_whole {
+            fail(format!("the kernel says {rest:?} of {pid}"));
+        }
+        kib(1).unwrap_or_default()
+    }
+}
