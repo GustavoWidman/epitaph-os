@@ -6,22 +6,18 @@ let
   inherit (pkgs) lib;
   arch = pkgs.stdenv.hostPlatform.parsed.cpu.name;
   root = ../..;
+  # Names what no build reads, not what one does: the crates also take files
+  # from `targets`, `docs` and `tests`, and a new one must not be missing here.
+  # The flake has only the files that git tracks.
   src = lib.fileset.toSource {
     inherit root;
-    fileset = lib.fileset.difference
-      (lib.fileset.unions [
-        ../../.cargo
-        ../../Cargo.toml
-        ../../Cargo.lock
-        ../../crates
-        ../../userspace
-        ../../nixos
-        ../../tests/nixos
-        # Crates of the workspaces name these.
-        ../../tests/translate/arm-host
-        ../../docs/native.md
-      ])
-      ../../nixos/installed;
+    fileset = lib.fileset.difference root (lib.fileset.unions [
+      ../../.github
+      ../../flake.lock
+      ../../flake.nix
+      ../../nixos/installed
+      ../../readme.md
+    ]);
   };
   # Each of the three workspaces that the parts are in has a lockfile.
   vendor = pkgs.symlinkJoin {
