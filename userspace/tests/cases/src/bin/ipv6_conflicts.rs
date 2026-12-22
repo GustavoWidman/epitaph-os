@@ -81,8 +81,12 @@ fn main() {
     m.lower("lan");
     peer.address("peer", &format!("{addr}/64"));
     m.raise("lan");
-    eventually("IPv6 disabled", || {
-        m.get("ipv6/conf/lan/disable_ipv6") == "1"
+    let disabled = || m.get("ipv6/conf/lan/disable_ipv6") == "1";
+    eventually_or("IPv6 disabled", disabled, || {
+        let settings = ["disable_ipv6", "accept_dad", "dad_transmits"]
+            .map(|name| m.get(&format!("ipv6/conf/lan/{name}")));
+        let [own, theirs] = [ipv6_addresses(&m, "lan"), ipv6_addresses(&peer, "peer")];
+        format!(", with {settings:?}, {own:x?} and the peer's {theirs:x?} for {addr}")
     });
     // Linux has the setting first and takes the addresses away after it.
     eventually("no addresses", || ipv6_addresses(&m, "lan").is_empty());
