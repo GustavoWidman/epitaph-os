@@ -58,3 +58,30 @@ is_unlisted() {
     [ "$(listed)" = 0 ]
 }
 until_ is_unlisted
+
+# PID 1 rests while a slice that was down runs again above such a process.
+cat > /run/systemd/system/sliced.service << END
+[Service]
+Slice=spare.slice
+ExecStart=/bin/sleep 1000
+KillMode=none
+END
+systemctl daemon-reload
+# In clock ticks, of which a second has 100.
+cpu_time() {
+    set -- $(sed 's/.*) //' /proc/1/stat)
+    echo $((${12} + ${13}))
+}
+systemctl start sliced.service
+pid=$(systemctl show -P MainPID sliced.service)
+systemctl stop spare.slice
+until_ is spare.slice inactive
+[ -e /sys/fs/cgroup/spare.slice/sliced.service ] || fail "the group of the slice went"
+systemctl start spare.slice
+before=$(cpu_time)
+sleep 1
+spent=$(($(cpu_time) - before))
+[ $spent -lt 30 ] || fail "PID 1 took $spent hundredths of a second"
+systemctl stop spare.slice
+kill "$pid"
+until_ [ ! -e /sys/fs/cgroup/spare.slice ]
