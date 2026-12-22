@@ -680,7 +680,7 @@ impl Vfs {
             _ => making(kind.file_type()),
         };
         dir.confine(caller.cred, right)?;
-        dir.access(caller.cred, Access::WRITE | Access::EXEC)?;
+        may_create(caller.cred, dir)?;
         match kind {
             // A whiteout stands for no device.
             NodeKind::CharDevice(Dev { major: 0, minor: 0 }) => {}
@@ -855,8 +855,7 @@ impl Vfs {
             }
             .check(caller.cred)?;
         }
-        dir.access(caller.cred, Access::WRITE | Access::EXEC)?;
-        dir.stored(caller.cred.fsuid, caller.cred.fsgid)?;
+        may_create(caller.cred, &dir)?;
         if old.is_dir() || old.metadata().lacks_owner() {
             return Err(Errno::EPERM);
         }
@@ -1062,8 +1061,7 @@ impl Vfs {
                 }
             }
             None => {
-                new.dir.access(caller.cred, Access::WRITE | Access::EXEC)?;
-                new.dir.stored(caller.cred.fsuid, caller.cred.fsgid)?;
+                may_create(caller.cred, &new.dir)?;
                 takes_names(&new.dir)?;
             }
         }
@@ -1124,6 +1122,13 @@ fn takes_names(dir: &Path) -> Result<()> {
         true => Err(Errno::ENOENT),
         false => Ok(()),
     }
+}
+
+/// Whether `cred` may add a name to `dir`: `EOVERFLOW` for a user or group
+/// without a name in the mount, whatever its rights to the directory.
+fn may_create(cred: &Cred, dir: &Path) -> Result<()> {
+    dir.stored(cred.fsuid, cred.fsgid)?;
+    dir.access(cred, Access::WRITE | Access::EXEC)
 }
 
 /// What `caller` makes in `dir` with the permissions `perm`: its own, with
