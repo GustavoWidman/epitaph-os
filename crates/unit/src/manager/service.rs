@@ -1140,9 +1140,6 @@ impl<F: Files> Manager<F> {
         let good = outcome == Outcome::Success;
         match phase {
             Phase::Condition | Phase::StartPre if good => self.after_commands(unit, phase),
-            Phase::Condition if outcome == Outcome::Condition => {
-                self.enter_dead(unit, outcome, false);
-            }
             Phase::Condition | Phase::StartPre => {
                 self.enter_signal(unit, Phase::StopSigterm, outcome);
             }
