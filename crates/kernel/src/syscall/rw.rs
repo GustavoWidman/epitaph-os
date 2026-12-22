@@ -304,8 +304,7 @@ pub(super) fn write_room(file: &OpenFile, offset: Option<i64>, count: u64) -> Re
 /// Whether `file` is `/dev/null` open for writing, which takes any write
 /// whole and never looks at its bytes.
 fn discards(file: &OpenFile) -> bool {
-    file.access().is_some_and(|access| access.writable())
-        && file.ops_as::<crate::dev::mem::Null>().is_some()
+    file.access().is_some_and(|access| access.writable()) && file.is_ops::<crate::dev::mem::Null>()
 }
 
 /// Writes the next `count` bytes of `source` to `file` as `manner` says, at

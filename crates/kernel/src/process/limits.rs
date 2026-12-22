@@ -10,7 +10,7 @@ use core::{
 use abi::{Errno, Rlimit, Signal};
 use cred::{Capability, Cred};
 
-use super::{current, signal, Process, Thread};
+use super::{current, signal, with_thread, Process, Thread};
 use crate::{
     mm::{
         self,
@@ -373,7 +373,7 @@ pub fn may_lock_more(locked: u64, more: u64) -> bool {
 /// Whether the calling process has an `RLIMIT_FSIZE` at all.
 #[inline]
 pub fn limits_file_size() -> bool {
-    current().process().soft_limit(RLIMIT_FSIZE) != RLIM_INFINITY
+    with_thread(|thread| thread.process().soft_limit(RLIMIT_FSIZE)) != RLIM_INFINITY
 }
 
 /// How many of `count` bytes the calling process may write at `offset` of
