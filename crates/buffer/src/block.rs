@@ -7,7 +7,7 @@ use core::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
-use super::{Buffer, Bytes, Header, OF_BLOCK};
+use super::{Buffer, Bytes, Header, FLAGS, OF_BLOCK};
 
 /// How many shares the one who fills a block has to give away.
 const SPARE: u32 = 1 << 20;
@@ -54,7 +54,7 @@ impl Block {
     /// They are initialized, and nobody else writes to them until the block is
     /// dropped.
     pub unsafe fn new(data: NonNull<u8>, capacity: u32, index: u32) -> Block {
-        assert!(capacity & OF_BLOCK == 0);
+        assert!(capacity & FLAGS == 0);
         let head = Box::new(Head {
             header: Header::of(capacity | OF_BLOCK, data),
             index,
@@ -111,7 +111,7 @@ impl Tail {
     #[inline]
     pub fn room(&self) -> usize {
         // SAFETY: the spare shares keep the head.
-        let capacity = unsafe { self.head.as_ref() }.header.capacity & !OF_BLOCK;
+        let capacity = unsafe { self.head.as_ref() }.header.capacity & !FLAGS;
         (capacity - self.next) as usize
     }
 
