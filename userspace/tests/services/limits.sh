@@ -18,6 +18,7 @@ is_set $group/cpu.weight 250
 is_set $group/cpu.max "50000 100000"
 is_set $group/memory.high 50331648
 is_set $group/memory.max 67108864
+is_set $group/memory.swap.max 0
 is_set $group/memory.oom.group 1
 is_set $group/pids.max 8
 is_set $slice/memory.max 268435456
@@ -27,7 +28,7 @@ property limits.service ControlGroup /bound.slice/bound-in.slice/limits.service
 property limits.service TasksCurrent 1
 property bound.slice TasksCurrent 1
 systemctl status limits.service > /tmp/status
-for line in 'Tasks: 1 (limit: 8)' 'Memory: .* (high: 48.0M max: 64.0M peak: ' 'CPU: '; do
+for line in 'Tasks: 1 (limit: 8)' 'Memory: .* (high: 48.0M max: 64.0M swap max: 0B peak: ' 'CPU: '; do
     grep -q "$line" /tmp/status || fail "no '$line' in $(cat /tmp/status)"
 done
 

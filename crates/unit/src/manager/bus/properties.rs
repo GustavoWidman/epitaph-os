@@ -552,6 +552,7 @@ fn cgroup(config: &Unit, view: View, all: &mut Vec<Property>) {
         ),
         property("MemoryHigh", U64(resources.memory_high)),
         property("MemoryMax", U64(resources.memory_max)),
+        property("MemorySwapMax", U64(resources.memory_swap_max)),
         property("TasksAccounting", Bool(resources.tasks_accounting)),
         property("TasksMax", U64(resources.tasks_max.unwrap_or(INFINITY))),
         property("SocketBindAllow", bind_rules(&resources.binds.allow)),
