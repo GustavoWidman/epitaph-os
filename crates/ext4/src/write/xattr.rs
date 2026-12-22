@@ -93,7 +93,7 @@ fn ext4_acl(value: &[u8]) -> Result<Vec<u8>, Error> {
 
 /// Lays `attrs` out in `area` from byte `first`, with values from the end
 /// of `area` and offsets from `base`: entries, a zero word, then values.
-/// `None` when they do not fit.
+/// `None` when they do not fit. No entry has a hash.
 fn lay_out(area: &mut [u8], first: usize, base: usize, attrs: &[&Stored]) -> Option<()> {
     let mut at = first;
     let mut values_end = area.len();
@@ -115,7 +115,6 @@ fn lay_out(area: &mut [u8], first: usize, base: usize, attrs: &[&Stored]) -> Opt
         };
         set16(e, 2, offset as u16);
         set32(e, 8, attr.value.len() as u32);
-        set32(e, 12, entry_hash(&attr.name, &attr.value));
         e[ENTRY_LEN..ENTRY_LEN + attr.name.len()].copy_from_slice(&attr.name);
         area[values_end..values_end + attr.value.len()].copy_from_slice(&attr.value);
         area[values_end + attr.value.len()..values_end + space].fill(0);
@@ -183,6 +182,9 @@ impl<S: BlockSource> Filesystem<S> {
         }
         let mut area = alloc::vec![0u8; len];
         set32(&mut area, 0, MAGIC);
+        // The entries go without a hash, as on Linux, which leaves the hash of
+        // an inline directory as it is when it changes a name in place.
+        // e2fsck ends at an inode whose hash is wrong.
         let refs: Vec<&Stored> = attrs.iter().collect();
         let base = 4;
         let entries = &mut area[base..];
@@ -254,10 +256,11 @@ impl<S: BlockSource> Filesystem<S> {
         set32(&mut block, 8, 1);
         let mut hash: u32 = 0;
         let mut at = BLOCK_HEADER_LEN;
-        while le32(&block, at) != 0 {
-            let entry_hash = le32(&block, at + 12);
-            hash = (hash << 16) ^ (hash >> 16) ^ entry_hash;
-            at += entry_len(block[at] as usize);
+        for attr in &attrs {
+            let entry = entry_hash(&attr.name, &attr.value);
+            set32(&mut block, at + 12, entry);
+            hash = (hash << 16) ^ (hash >> 16) ^ entry;
+            at += entry_len(attr.name.len());
         }
         set32(&mut block, 12, hash);
         let shared = inode.file_acl != 0 && self.block_attrs(inode)?.1 > 1;
