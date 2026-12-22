@@ -1,5 +1,6 @@
 # Mount options that change what a mount does: `noload` leaves the journal
-# alone, `grpid` gives a new file its directory's group.
+# alone, `grpid` gives a new file its directory's group, `minixdf` has `statfs`
+# count the blocks of the filesystem's own tables.
 set -eu
 PATH=/nix/profile/disk:/nix/profile/bin:/bin
 fail() { echo "$*"; exit 1; }
@@ -46,6 +47,18 @@ mkdir /options/shared/dir
 mount -o remount,nogrpid /options
 touch /options/shared/own
 [ "$(group shared/own)" = 0 ] || fail 'nogrpid: the group of the directory'
+umount /options
+
+about() { dumpe2fs -h /options.img 2> /dev/null | sed -n "s/^$1: *//p"; }
+all=$(about 'Block count')
+data=$((all - $(about 'Overhead clusters')))
+mount -t ext4 -o loop /options.img /options
+[ "$(stat -f -c %b /options)" = $data ] || fail "$(stat -f -c %b /options) blocks for data, not $data"
+mount -o remount,minixdf /options
+[ "$(stat -f -c %b /options)" = "$all" ] || fail "minixdf: $(stat -f -c %b /options) blocks, not $all"
+grep -q ' /options ext4 .*minixdf' /proc/mounts || fail 'minixdf is not among the options'
+mount -o remount,bsddf /options
+[ "$(stat -f -c %b /options)" = $data ] || fail 'bsddf changes nothing'
 umount /options
 
 # The superblock is read from where it always is, so another place fails.

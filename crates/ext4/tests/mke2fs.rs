@@ -3,9 +3,10 @@
 //! directories, an htree directory and attributes set by debugfs.
 
 mod common;
+mod rw;
 
 use common::*;
-use ext4::{FileType, Mapping};
+use ext4::{FileType, Filesystem, Mapping, Options};
 
 const IMAGE: &[u8] = include_bytes!("data/mke2fs.img");
 
@@ -171,4 +172,27 @@ fn htree_and_inline_directories_resolve() {
     assert_eq!(fs.lookup(&many, b"name-300").unwrap(), None);
     assert_eq!(fs.lookup(&sub, b"..").unwrap().unwrap().ino, 2);
     assert!(walk(&fs).is_ok());
+}
+
+/// `mke2fs` writes how many blocks the filesystem's own tables and journal
+/// take to `s_overhead_clusters`.
+#[test]
+fn own_blocks_match_mke2fs() {
+    const MIB: u64 = 1 << 20;
+    let formats: [&[&str]; 7] = [
+        &["-b", "4096"],
+        &["-b", "1024"],
+        &["-b", "2048", "-I", "128"],
+        &["-b", "1024", "-O", "^has_journal"],
+        &["-b", "1024", "-O", "^resize_inode,^flex_bg"],
+        &["-b", "1024", "-O", "sparse_super2"],
+        &["-b", "1024", "-O", "meta_bg,^resize_inode"],
+    ];
+    for format in formats {
+        let image = rw::mkfs(200 * MIB, format);
+        let source = rw::Mem::new(image.clone());
+        let fs = Filesystem::open(source, Options { read_only: true }).unwrap();
+        let written = u32::from_le_bytes(image[1024 + 0x248..][..4].try_into().unwrap());
+        assert_eq!(fs.stats().own_blocks, u64::from(written), "{format:?}");
+    }
 }
