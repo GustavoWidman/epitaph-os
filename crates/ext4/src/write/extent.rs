@@ -236,11 +236,23 @@ impl<S: BlockSource> Filesystem<S> {
         Ok(())
     }
 
+    fn ready_to_free_each(&mut self, blocks: &[u64]) -> Result<(), Error> {
+        blocks
+            .iter()
+            .try_for_each(|&block| self.ready_to_free(block, 1))
+    }
+
+    fn free_each(&mut self, blocks: &[u64]) -> Result<(), Error> {
+        blocks
+            .iter()
+            .try_for_each(|&block| self.free_blocks(block, 1))
+    }
+
     /// Writes `extents` as `inode`'s tree, reusing the blocks `old` of the
     /// tree it replaces and allocating or freeing the difference near
     /// `goal`. Updates `i_block` and `i_blocks`; the caller writes the
     /// inode. The tree stays as it was when there is no room for a larger
-    /// one.
+    /// one, or on any other failure.
     pub(crate) fn store_extents(
         &mut self,
         inode: &mut Inode,
@@ -280,17 +292,19 @@ impl<S: BlockSource> Filesystem<S> {
                     next_goal = block + 1;
                 }
                 Err(err) => {
-                    for &block in &blocks[reused..] {
-                        self.free_blocks(block, 1)?;
-                    }
+                    self.free_each(&blocks[reused..])?;
                     return Err(err);
                 }
             }
         }
+        if let Err(err) = self.ready_to_free_each(&old) {
+            self.free_each(&blocks[reused..])?;
+            return Err(err);
+        }
         let spb = self.sectors_per_block();
         let freed = old.len() as u64;
         for block in old {
-            self.free_blocks(block, 1)?;
+            self.release_blocks(block, 1)?;
         }
         inode.blocks = inode.blocks + new_blocks as u64 * spb - freed * spb;
 
@@ -438,7 +452,7 @@ impl<S: BlockSource> Filesystem<S> {
     }
 
     /// Unmaps logical blocks `start..end` of `inode` and frees the blocks
-    /// they mapped. Updates `i_blocks`.
+    /// they mapped. Updates `i_blocks`. Changes nothing when it fails.
     pub(crate) fn remove_extents(
         &mut self,
         inode: &mut Inode,
@@ -474,20 +488,23 @@ impl<S: BlockSource> Filesystem<S> {
                 });
             }
         }
+        for &(physical, len) in &freed {
+            self.ready_to_free(physical, len)?;
+        }
+        let spb = self.sectors_per_block();
         if kept.is_empty() {
             // An empty tree goes back to an empty root.
-            let spb = self.sectors_per_block();
+            self.ready_to_free_each(&nodes)?;
             for &node in &nodes {
-                self.free_blocks(node, 1)?;
+                self.release_blocks(node, 1)?;
             }
-            inode.blocks -= nodes.len() as u64 * spb;
+            inode.blocks = inode.blocks.saturating_sub(nodes.len() as u64 * spb);
             inode.block = super::inode::empty_extent_root();
         } else {
             self.store_extents(inode, &kept, nodes)?;
         }
-        let spb = self.sectors_per_block();
         for (physical, len) in freed {
-            self.free_blocks(physical, len)?;
+            self.release_blocks(physical, len)?;
             inode.blocks = inode.blocks.saturating_sub(len * spb);
         }
         Ok(())
