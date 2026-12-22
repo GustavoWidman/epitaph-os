@@ -25,7 +25,7 @@ fn unlinked(fs: &mut Filesystem<Mem>, orphans: bool) -> Vec<u32> {
             gid: 0,
             xattrs: &[],
         };
-        let inode = fs.create(ROOT, name.as_bytes(), node, at(2)).unwrap();
+        let inode = fs.create(ROOT, name.as_bytes(), node, at(2)).unwrap().inode;
         if inode.ino.is_multiple_of(INODES_PER_BLOCK) {
             fs.unlink(ROOT, name.as_bytes(), at(3)).unwrap();
             if orphans {
@@ -141,12 +141,12 @@ fn an_orphan_list_ends_at_what_cannot_be_on_it() {
         xattrs: &[],
     };
     let fifo = fs.create(ROOT, b"fifo", node(NodeKind::Fifo), at(2));
-    let fifo = fifo.unwrap().ino;
+    let fifo = fifo.unwrap().inode.ino;
     fs.commit().unwrap();
     let mut orphans = Vec::new();
     for name in [b"first", b"other"] {
         let ino = fs.create(ROOT, name, node(NodeKind::Regular), at(2));
-        let ino = ino.unwrap().ino;
+        let ino = ino.unwrap().inode.ino;
         fs.unlink(ROOT, name, at(3)).unwrap();
         orphans.push(ino);
     }

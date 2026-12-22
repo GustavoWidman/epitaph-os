@@ -1204,6 +1204,15 @@ impl Shared {
         fs.release(ino, now()).map_err(report)
     }
 
+    /// Takes `raw`, which a change just wrote, into its node, if one is
+    /// cached.
+    fn changed(&self, fs: &Filesystem<Source>, raw: ext4::Inode) {
+        let node = self.nodes.lock().get(&raw.ino).cloned();
+        if let Some(node) = node {
+            node.changed(fs, raw, false);
+        }
+    }
+
     /// Takes the newest copy of inode `ino` into its node, if one is
     /// cached.
     fn refresh(&self, fs: &Filesystem<Source>, ino: u32) {
@@ -4819,10 +4828,10 @@ impl Inode for Node {
         };
         self.shared.room_for_names()?;
         let child = self.shared.change_names(|fs| {
-            let raw = fs.create(self.ino, name, new, now()).map_err(report)?;
-            self.shared.refresh(fs, self.ino);
-            self.name(name, Some(raw.ino));
-            let child = Node::insert(&self.shared, fs, raw);
+            let made = fs.create(self.ino, name, new, now()).map_err(report)?;
+            self.changed(fs, made.dir, false);
+            self.name(name, Some(made.inode.ino));
+            let child = Node::insert(&self.shared, fs, made.inode);
             child.keep_acls(node.acls.clone());
             Ok(child)
         })?;
@@ -4868,13 +4877,13 @@ impl Inode for Node {
             if first && !target.linkable.load(Ordering::Relaxed) {
                 return Err(Errno::ENOENT);
             }
-            let raw = fs.link(self.ino, name, target.ino, now()).map_err(report)?;
-            target.changed(&fs, raw, false);
+            let linked = fs.link(self.ino, name, target.ino, now()).map_err(report)?;
+            target.changed(&fs, linked.inode, false);
             if first {
                 target.linkable.store(false, Ordering::Relaxed);
                 self.shared.orphans.lock().remove(&target.ino);
             }
-            self.shared.refresh(&fs, self.ino);
+            self.changed(&fs, linked.dir, false);
             self.name(name, Some(target.ino));
         }
         self.shared.after_change();
@@ -4888,12 +4897,13 @@ impl Inode for Node {
         let _changing = self.known.changing(name);
         {
             let mut fs = self.shared.fs.write();
-            let child = fs.unlink(self.ino, name, now()).map_err(report)?;
-            self.shared.refresh(&fs, self.ino);
-            self.shared.refresh(&fs, child.ino);
+            let gone = fs.unlink(self.ino, name, now()).map_err(report)?;
+            let (ino, links) = (gone.inode.ino, gone.inode.links);
+            self.changed(&fs, gone.dir, false);
+            self.shared.changed(&fs, gone.inode);
             self.name(name, None);
-            if child.links == 0 {
-                self.shared.unlinked(&mut fs, child.ino)?;
+            if links == 0 {
+                self.shared.unlinked(&mut fs, ino)?;
             }
         }
         self.shared.after_change();
@@ -4907,11 +4917,12 @@ impl Inode for Node {
         let _changing = self.known.changing(name);
         {
             let mut fs = self.shared.fs.write();
-            let child = fs.rmdir(self.ino, name, now()).map_err(report)?;
-            self.shared.refresh(&fs, self.ino);
-            self.shared.refresh(&fs, child.ino);
+            let gone = fs.rmdir(self.ino, name, now()).map_err(report)?;
+            let ino = gone.inode.ino;
+            self.changed(&fs, gone.dir, false);
+            self.shared.changed(&fs, gone.inode);
             self.name(name, None);
-            self.shared.unlinked(&mut fs, child.ino)?;
+            self.shared.unlinked(&mut fs, ino)?;
         }
         self.shared.after_change();
         Ok(())
@@ -4946,33 +4957,26 @@ impl Inode for Node {
             self.write_back_source(old_name, target, new_name)?;
         }
         self.shared.change_names(|fs| {
-            let moved = self.named(fs, old_name)?.ok_or(Errno::ENOENT)?;
-            let other = target.named(fs, new_name)?;
-            let replaced = fs
+            let renamed = fs
                 .rename(self.ino, old_name, target.ino, new_name, how, now())
                 .map_err(report)?;
-            self.shared.refresh(fs, self.ino);
-            if target.ino != self.ino {
-                self.shared.refresh(fs, target.ino);
+            // Nothing changed if both names were of one file.
+            let Some(renamed) = renamed else {
+                return Ok(());
+            };
+            self.name(old_name, renamed.left);
+            target.name(new_name, Some(renamed.moved.ino));
+            self.changed(fs, renamed.from, false);
+            if let Some(to) = renamed.to {
+                target.changed(fs, to, false);
             }
-            self.shared.refresh(fs, moved);
-            if other != Some(moved) {
-                if let Some(ino) = other {
-                    self.shared.refresh(fs, ino);
+            self.shared.changed(fs, renamed.moved);
+            if let Some(other) = renamed.other {
+                let (ino, links) = (other.ino, other.links);
+                self.shared.changed(fs, other);
+                if links == 0 {
+                    self.shared.unlinked(fs, ino)?;
                 }
-                let left = match mode {
-                    RenameMode::Replace | RenameMode::NoReplace => None,
-                    RenameMode::Exchange => other,
-                    RenameMode::Whiteout { .. } => fs
-                        .lookup(&self.raw(), old_name)
-                        .map_err(report)?
-                        .map(|entry| entry.ino),
-                };
-                self.name(old_name, left);
-                target.name(new_name, Some(moved));
-            }
-            if let Some(victim) = replaced.filter(|victim| victim.links == 0) {
-                self.shared.unlinked(fs, victim.ino)?;
             }
             Ok(())
         })?;

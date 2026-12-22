@@ -36,6 +36,7 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 
 use crate::crc::crc32c;
+use crate::inode::Inode;
 use crate::journal::{Block, Journal};
 use crate::superblock::{self, Group, INCOMPAT_RECOVER};
 use crate::{le16, le32, set16, set32, BlockDevice, BlockSource, Error, Filesystem, Options};
@@ -99,6 +100,30 @@ impl Rename {
             Rename::NoReplace | Rename::Whiteout { replace: false, .. }
         )
     }
+}
+
+/// The inodes a change of one name wrote, as they are on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Named {
+    /// The one the name is or was of.
+    pub inode: Inode,
+    /// The directory the name is or was in.
+    pub dir: Inode,
+}
+
+/// The inodes a rename wrote, as they are on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Renamed {
+    /// The directory of the old name.
+    pub from: Inode,
+    /// That of the new one, if it is another.
+    pub to: Option<Inode>,
+    pub moved: Inode,
+    /// The one the new name was of. It has the old name after an exchange,
+    /// and one link fewer otherwise.
+    pub other: Option<Inode>,
+    /// The number of the inode the old name is of.
+    pub left: Option<u32>,
 }
 
 /// How `set_xattr` treats an attribute that exists, or not.
