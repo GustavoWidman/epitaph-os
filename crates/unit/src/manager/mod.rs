@@ -1504,8 +1504,9 @@ impl<F: Files> Manager<F> {
 
     /// A unit went down without a job: stop what cannot be without it.
     fn drag_down(&mut self, unit: UnitId) {
-        for other in self.related(unit, &[Dep::BoundBy]) {
-            if !self.active(other).is_down() {
+        for other in self.related(unit, &[Dep::BoundBy, Dep::PropagatesStopTo]) {
+            let active = self.active(other);
+            if !active.is_down() && active != Active::Deactivating {
                 self.enqueue(other, Request::Stop, JobMode::Replace);
             }
         }

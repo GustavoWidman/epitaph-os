@@ -1169,3 +1169,32 @@ fn restarting_a_unit_does_not_bring_back_what_is_being_stopped() {
     assert_eq!(world.state("b.service"), "failed (failed)");
     world.assert_idle();
 }
+
+#[test]
+fn a_stop_is_passed_on_from_a_unit_that_ends_or_restarts() {
+    type Act<'a> = &'a dyn Fn(&mut World);
+    let restart = |world: &mut World| {
+        world.request(Request::Restart, "a.service", JobMode::Replace);
+    };
+    let end = |world: &mut World| world.exit("a.service", Exit::SUCCESS);
+    let stop = |world: &mut World| world.stop("a.service");
+    let cases: [(&str, Act, &str); 4] = [
+        ("", &restart, "inactive (dead)"),
+        ("Wants=b.service", &restart, "active (running)"),
+        ("", &end, "inactive (dead)"),
+        ("", &stop, "inactive (dead)"),
+    ];
+    for (also, act, expected) in cases {
+        let a = service(&format!("PropagatesStopTo=b.service\n{also}"), "/daemon a");
+        let b = service("", "/daemon b");
+        let mut world = World::new(&[("a.service", &a), ("b.service", &b)]);
+        world.start("a.service");
+        world.start("b.service");
+        world.started.clear();
+        act(&mut world);
+        assert_eq!(world.state("b.service"), expected, "{also}");
+        let again = world.started.iter().any(|line| line.contains("/daemon b"));
+        assert_eq!(again, expected.starts_with("active"), "{also}");
+        world.assert_idle();
+    }
+}
