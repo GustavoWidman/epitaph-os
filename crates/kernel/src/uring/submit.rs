@@ -21,7 +21,7 @@ use super::{
     ops::{self, Action, Context, Flow, Outcome, Stage},
     request::{Ended, Name},
     resources::FileRef,
-    Result, Ring, RingFile, Room,
+    Nature, Result, Ring, RingFile, Room,
 };
 use crate::{
     namespace::Clock,
@@ -800,7 +800,7 @@ impl Ring {
             links: IrqSpinLock::new(Some((entry, rest))),
             count,
         });
-        self.leave(owner, next, false, None);
+        self.leave(owner, next, Nature::default());
     }
 }
 
