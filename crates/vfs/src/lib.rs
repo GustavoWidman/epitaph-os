@@ -89,6 +89,7 @@ pub type Result<T> = core::result::Result<T, Errno>;
 /// run and finish. Until it is set, a waiter spins.
 static RELAX: spin::Once<fn()> = spin::Once::new();
 static PAUSE: spin::Once<fn()> = spin::Once::new();
+static ENDING: spin::Once<fn()> = spin::Once::new();
 
 /// Sets what a task waiting for a VFS lock held across I/O does between
 /// tries.
@@ -100,6 +101,21 @@ pub fn set_relax(relax: fn()) {
 /// held, to let others run whose turn it is.
 pub fn set_pause(pause: fn()) {
     PAUSE.call_once(|| pause);
+}
+
+/// Sets what is called as something goes whose end may wait, such as an open
+/// file, to check that no lock is held that the wait would keep.
+pub fn set_ending(ending: fn()) {
+    ENDING.call_once(|| ending);
+}
+
+/// Something goes whose end may wait.
+fn ending() {
+    if cfg!(debug_assertions) {
+        if let Some(ending) = ENDING.get() {
+            ending();
+        }
+    }
 }
 
 fn pause() {

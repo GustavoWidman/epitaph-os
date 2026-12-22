@@ -64,7 +64,7 @@ use crate::{
     },
     percpu::{self, CpuSet, PerCpu, MAX_CPUS},
     process::Thread,
-    profile, smp,
+    profile, smp, sync,
     time::{self, Instant},
 };
 
@@ -755,6 +755,7 @@ fn schedule() {
 /// have others run.
 fn switch(yields: bool) {
     let interrupts = CurrentArch::cpu().disable_interrupts();
+    sync::check_spinlocks();
     let cpu = percpu::this();
     cpu.doorbells.release();
     let mut sched = cpu.sched.lock();

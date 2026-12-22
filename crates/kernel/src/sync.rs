@@ -465,7 +465,7 @@ impl<T> SpinLock<T> {
         {
             spin_while(&self.locked);
         }
-        SpinLockGuard { lock: self }
+        SpinLockGuard::new(self)
     }
 
     /// Takes the lock if it is free.
@@ -474,12 +474,59 @@ impl<T> SpinLock<T> {
         self.locked
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
-            .then(|| SpinLockGuard { lock: self })
+            .then(|| SpinLockGuard::new(self))
     }
 }
 
 pub struct SpinLockGuard<'a, T> {
     lock: &'a SpinLock<T>,
+    /// Whether the CPU counts it. One that was taken before the CPU had its
+    /// block is not.
+    #[cfg(debug_assertions)]
+    is_counted: bool,
+}
+
+impl<'a, T> SpinLockGuard<'a, T> {
+    /// The guard of `lock`, which the caller has taken.
+    #[inline]
+    fn new(lock: &'a SpinLock<T>) -> Self {
+        SpinLockGuard {
+            lock,
+            #[cfg(debug_assertions)]
+            is_counted: {
+                let is_counted = percpu::ready();
+                if is_counted {
+                    let count = &percpu::this().spinlocks;
+                    count.fetch_add(1, Ordering::Relaxed);
+                }
+                is_counted
+            },
+        }
+    }
+}
+
+/// Fails if the CPU has a spinlock, or masks interrupts as it does with an
+/// [`IrqSpinLock`], where something goes that may wait or let another task
+/// run: who then wants the lock on this CPU never gets it.
+pub fn check_unlocked() {
+    #[cfg(debug_assertions)]
+    if percpu::ready() {
+        let enabled = CurrentArch::cpu().disable_interrupts();
+        check_spinlocks();
+        CurrentArch::cpu().restore_interrupts(enabled);
+        assert!(enabled, "a task may wait with interrupts masked");
+    }
+}
+
+/// Fails if the CPU has a [`SpinLock`], where its task gives the CPU up. The
+/// caller masks interrupts.
+#[inline]
+pub(crate) fn check_spinlocks() {
+    #[cfg(debug_assertions)]
+    {
+        let count = percpu::this().spinlocks.load(Ordering::Relaxed);
+        assert_eq!(count, 0, "a task may wait under a spinlock");
+    }
 }
 
 impl<T> Deref for SpinLockGuard<'_, T> {
@@ -501,6 +548,11 @@ impl<T> DerefMut for SpinLockGuard<'_, T> {
 impl<T> Drop for SpinLockGuard<'_, T> {
     fn drop(&mut self) {
         self.lock.locked.store(false, Ordering::Release);
+        #[cfg(debug_assertions)]
+        if self.is_counted {
+            let count = &percpu::this().spinlocks;
+            count.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 
