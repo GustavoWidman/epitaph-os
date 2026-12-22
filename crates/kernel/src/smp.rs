@@ -6,17 +6,21 @@
 //! until the CPU runs kernel code. The two then compare clocks, and the new
 //! CPU sets up its interrupt controller and timer, makes its boot thread
 //! its idle task, and goes online.
+//!
+//! A CPU that takes too long is given up. It may still come later, when the
+//! next one is on its way: then it finds that nobody waits for it and stops.
+//! Its stack and its block are never used again.
 
 use core::{
     hint::spin_loop,
     mem,
-    sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
 
 use crate::{
     acpi::Madt,
-    arch::{CurrentArch, Platform},
+    arch::{Arch, CpuStart, CurrentArch, Platform},
     kprintln, log,
     mm::stack::{KernelStack, TASK_STACK_PAGES},
     percpu::{self, PerCpu, MAX_CPUS},
@@ -32,10 +36,11 @@ const CLOCK_ROUNDS: u64 = 2000;
 /// How many CPUs the MADT lists, up to `MAX_CPUS`.
 static LISTED: AtomicUsize = AtomicUsize::new(1);
 
-/// The stage the CPU being started has reached.
-static STAGE: AtomicUsize = AtomicUsize::new(0);
-const STAGE_ENTERED: usize = 1;
-const STAGE_CLOCK_DONE: usize = 2;
+/// The address of the block of the CPU that the boot CPU waits for, or 0.
+/// Whoever of the two sets it to 0 decides whether that CPU is in or given up.
+static AWAITED: AtomicUsize = AtomicUsize::new(0);
+/// The boot CPU is through with the clocks of the CPU being started.
+static CLOCK_DONE: AtomicBool = AtomicBool::new(false);
 
 /// The last clock reading either CPU made during the comparison.
 static CLOCK_LAST: AtomicU64 = AtomicU64::new(0);
@@ -90,7 +95,8 @@ pub fn listed_cpus() -> usize {
     LISTED.load(Ordering::Relaxed)
 }
 
-/// Starts one CPU as number `id`, and reports whether it came up.
+/// Starts one CPU as number `id`, and reports whether that is taken: it is by
+/// a CPU that came into the kernel, even if it is not online yet.
 fn start(id: usize, hardware_id: u64) -> bool {
     let fail = |reason: &str| {
         log!(
@@ -103,27 +109,96 @@ fn start(id: usize, hardware_id: u64) -> bool {
         return fail("no memory for its stack");
     };
     let cpu = percpu::create(id, hardware_id);
-    STAGE.store(0, Ordering::SeqCst);
+    let block = cpu as *const PerCpu as usize;
+    CLOCK_DONE.store(false, Ordering::SeqCst);
+    AWAITED.store(block, Ordering::SeqCst);
     CLOCK_LAST.store(0, Ordering::SeqCst);
     BEHIND.store(0, Ordering::Relaxed);
     AHEAD.store(0, Ordering::Relaxed);
     let top = stack.top();
     // The stack becomes the idle task's, for as long as the machine runs.
     mem::forget(stack);
-    if let Err(reason) =
-        unsafe { CurrentArch::start_cpu(hardware_id, top, cpu as *const PerCpu as usize) }
-    {
+    // SAFETY: the stack is new and never freed, and the CPU is started once.
+    let start = unsafe { CurrentArch::prepare_cpu(hardware_id, top, block) };
+    if let Err(reason) = start.and_then(send) {
+        AWAITED.store(0, Ordering::Relaxed);
         return fail(reason);
     }
-    if !wait_for(|| STAGE.load(Ordering::Acquire) == STAGE_ENTERED) {
+    if !wait_for(|| AWAITED.load(Ordering::Acquire) == 0) && no_longer_awaited(block) {
         return fail("it did not start");
     }
     compare_clocks(false);
-    STAGE.store(STAGE_CLOCK_DONE, Ordering::Release);
+    CLOCK_DONE.store(true, Ordering::Release);
     if !wait_for(|| percpu::online().contains(id)) {
-        return fail("it did not go online");
+        fail("it did not go online");
     }
     true
+}
+
+/// Ends the wait for the CPU of `block`, and reports whether it still was on.
+fn no_longer_awaited(block: usize) -> bool {
+    AWAITED
+        .compare_exchange(block, 0, Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok()
+}
+
+fn send(start: CpuStart) -> Result<(), &'static str> {
+    #[cfg(feature = "ktest")]
+    if late::puts_off(start) {
+        return Ok(());
+    }
+    CurrentArch::start_cpu(start)
+}
+
+/// With `late_cpu` on the command line, the first CPU to be started gets to
+/// know of it only when the start of the next one is prepared.
+#[cfg(feature = "ktest")]
+pub mod late {
+    use super::*;
+    use crate::cmdline;
+
+    static STEP: AtomicUsize = AtomicUsize::new(0);
+    static START: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    /// How long the late one has before the next.
+    const AHEAD: Duration = Duration::from_millis(20);
+
+    /// Whether a CPU was started late.
+    pub fn is_there() -> bool {
+        STEP.load(Ordering::Relaxed) == 2
+    }
+
+    pub(super) fn puts_off(start: CpuStart) -> bool {
+        if !cmdline::options().any(|option| option == "late_cpu") {
+            return false;
+        }
+        match STEP.load(Ordering::Relaxed) {
+            0 => {
+                let fields = [start.hardware_id, start.code, start.parameters];
+                for (to, field) in START.iter().zip(fields) {
+                    to.store(field, Ordering::Relaxed);
+                }
+                STEP.store(1, Ordering::Relaxed);
+                true
+            }
+            1 => {
+                let [hardware_id, code, parameters] =
+                    START.each_ref().map(|field| field.load(Ordering::Relaxed));
+                let is_sent = CurrentArch::start_cpu(CpuStart {
+                    hardware_id,
+                    code,
+                    parameters,
+                });
+                is_sent.expect("the late CPU cannot be started");
+                let deadline = time::now() + AHEAD;
+                while time::now() < deadline {
+                    spin_loop();
+                }
+                STEP.store(2, Ordering::Relaxed);
+                false
+            }
+            _ => false,
+        }
+    }
 }
 
 fn wait_for(mut done: impl FnMut() -> bool) -> bool {
@@ -141,11 +216,15 @@ fn wait_for(mut done: impl FnMut() -> bool) -> bool {
 /// kernel's address space on its own stack, with interrupts masked. `cpu`
 /// is its per-CPU block.
 pub(crate) extern "C" fn secondary_main(cpu: usize) -> ! {
+    if !no_longer_awaited(cpu) {
+        // Another CPU may have the number by now.
+        CurrentArch::cpu().halt()
+    }
+    // SAFETY: `start` passes the address of a block that it leaks.
     let cpu: &'static PerCpu = unsafe { &*(cpu as *const PerCpu) };
     percpu::install(cpu);
-    STAGE.store(STAGE_ENTERED, Ordering::Release);
     compare_clocks(true);
-    while STAGE.load(Ordering::Acquire) != STAGE_CLOCK_DONE {
+    while !CLOCK_DONE.load(Ordering::Acquire) {
         spin_loop();
     }
     CurrentArch::init_secondary_platform();

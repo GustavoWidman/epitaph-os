@@ -4,7 +4,7 @@ use core::arch::x86_64::__cpuid;
 use super::{apic, clock, cpu, exception, kvm, paging, random, serial, smp, X86_64};
 use crate::{
     acpi::{ByteRegister, Fadt, Madt},
-    arch::contract::platform::Platform,
+    arch::contract::platform::{CpuStart, Platform},
     irq::Msi,
     time::{self, Instant},
 };
@@ -55,12 +55,17 @@ impl Platform for X86_64 {
         apic::send_kick(hardware_id as u32);
     }
 
-    unsafe fn start_cpu(
+    unsafe fn prepare_cpu(
         hardware_id: u64,
         stack_top: usize,
         arg: usize,
-    ) -> Result<(), &'static str> {
-        unsafe { smp::start_cpu(hardware_id, stack_top, arg) }
+    ) -> Result<CpuStart, &'static str> {
+        // SAFETY: the caller's.
+        unsafe { smp::prepare_cpu(hardware_id, stack_top, arg) }
+    }
+
+    fn start_cpu(start: CpuStart) -> Result<(), &'static str> {
+        smp::start_cpu(start)
     }
 
     fn allocate_msi(_requester_id: u32, cpus: &[usize]) -> Result<Vec<(Msi, usize)>, &'static str> {

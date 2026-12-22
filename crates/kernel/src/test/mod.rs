@@ -141,12 +141,13 @@ fn tests() -> impl Iterator<Item = (Name, fn() -> TestResult)> {
 
 /// Whether the command line asks for a test: with `tests=`, only for those
 /// whose name has the `::` segments of one of its filters, which commas
-/// separate, in a row.
+/// separate, in a row. The last `tests=` counts, as for any option.
 fn wanted(name: &Name) -> bool {
     let options = core::str::from_utf8(cmdline::get()).unwrap_or_default();
     let filters = options
         .split_whitespace()
-        .find_map(|option| option.strip_prefix("tests="));
+        .filter_map(|option| option.strip_prefix("tests="))
+        .next_back();
     let name = ["ktest", name.suite, name.test];
     filters.is_none_or(|filters| {
         filters.split(',').any(|filter| {

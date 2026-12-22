@@ -5,11 +5,14 @@
 #[cfg(not(test))]
 core::arch::global_asm!(include_str!("../../asm/aarch64_secondary.S"));
 
-use core::arch::asm;
+use core::{
+    arch::asm,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use super::platform::psci_call;
 use crate::{
-    arch::{CurrentArch, Paging},
+    arch::{CpuStart, CurrentArch, Paging},
     mm::{
         frame,
         paging::{self, kernel_root, PageFlags},
@@ -39,21 +42,25 @@ struct Params {
     entry: u64,
 }
 
-/// A started CPU's boot pages: the parameters and the one-to-one table,
-/// freed by the next start.
-static BOOT_PAGES: crate::sync::IrqSpinLock<Option<(PhysAddr, PhysAddr)>> =
+/// The boot pages of the last start: the parameters, the one-to-one table,
+/// and the argument, which no two starts share. The next start frees them if
+/// the CPU is through with them, and otherwise leaves them to it for good.
+static BOOT_PAGES: crate::sync::IrqSpinLock<Option<(PhysAddr, PhysAddr, usize)>> =
     crate::sync::IrqSpinLock::new(None);
+/// The argument of the last CPU that is through with its boot pages.
+static THROUGH: AtomicUsize = AtomicUsize::new(0);
 
-pub(super) unsafe fn start_cpu(
+pub(super) unsafe fn prepare_cpu(
     mpidr: u64,
     stack_top: usize,
     arg: usize,
-) -> Result<(), &'static str> {
-    let fadt = power::fadt();
-    if fadt.psci.is_none() {
+) -> Result<CpuStart, &'static str> {
+    if power::fadt().psci.is_none() {
         return Err("the FADT names no PSCI conduit");
     }
-    if let Some((params, root)) = BOOT_PAGES.lock().take() {
+    let last = BOOT_PAGES.lock().take();
+    let through = THROUGH.load(Ordering::Acquire);
+    if let Some((params, root, _)) = last.filter(|&(.., arg)| arg == through) {
         frame::free_frames(params, 0);
         paging::free_user_tables(root);
         paging::free_user_root(root);
@@ -71,7 +78,7 @@ pub(super) unsafe fn start_cpu(
     )
     .map_err(|_| "cannot map the start code")?;
     let params = frame::alloc_zeroed_frames(0).ok_or("no memory for the start parameters")?;
-    *BOOT_PAGES.lock() = Some((params, identity));
+    *BOOT_PAGES.lock() = Some((params, identity, arg));
 
     let fields = Params {
         mair: read(Register::Mair),
@@ -91,7 +98,20 @@ pub(super) unsafe fn start_cpu(
     clean(start as usize, end - start as usize);
     clean(identity.to_virt().as_u64() as usize, PAGE_SIZE);
 
-    match psci_call(&fadt, PSCI_CPU_ON, mpidr, code.as_u64(), params.as_u64()) {
+    Ok(CpuStart {
+        hardware_id: mpidr,
+        code: code.as_u64(),
+        parameters: params.as_u64(),
+    })
+}
+
+pub(super) fn start_cpu(start: CpuStart) -> Result<(), &'static str> {
+    let CpuStart {
+        hardware_id,
+        code,
+        parameters,
+    } = start;
+    match psci_call(&power::fadt(), PSCI_CPU_ON, hardware_id, code, parameters) {
         0 => Ok(()),
         _ => Err("PSCI CPU_ON failed"),
     }
@@ -111,6 +131,7 @@ extern "C" fn aarch64_secondary_entry(arg: usize) -> ! {
             options(nostack, preserves_flags)
         )
     };
+    THROUGH.store(arg, Ordering::Release);
     crate::smp::secondary_main(arg)
 }
 

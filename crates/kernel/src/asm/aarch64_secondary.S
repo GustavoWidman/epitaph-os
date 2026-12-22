@@ -1,6 +1,6 @@
 // The first code a CPU that PSCI `CPU_ON` started runs: at its physical
 // address, at EL1, with the MMU off and every exception masked. x0 holds
-// the physical address of the boot parameters `start_cpu` wrote:
+// the physical address of the boot parameters `prepare_cpu` wrote:
 //
 //   0 MAIR_EL1   8 TCR_EL1   16 TTBR0_EL1   24 TTBR1_EL1   32 SCTLR_EL1
 //  40 stack top  48 argument  56 entry

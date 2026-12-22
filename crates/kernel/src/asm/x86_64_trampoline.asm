@@ -4,7 +4,8 @@
 // protected mode, turns on PAE paging with the temporary root at `OFF_CR3`,
 // which maps the low 2 MiB one to one and the kernel half as the kernel
 // does, enters long mode, and jumps to the entry at `OFF_ENTRY` with the
-// argument at `OFF_ARG` on the stack at `OFF_STACK`.
+// argument at `OFF_ARG` on the stack at `OFF_STACK`. Those are for the
+// processor whose APIC ID is at `OFF_OWNER`. Any other stops.
 //
 // Everything is addressed relative to the start of the copy: in real mode
 // through DS = CS, afterwards through EBX, which holds its physical address.
@@ -23,6 +24,7 @@
 .set OFF_STACK, 0x248
 .set OFF_ARG, 0x250
 .set OFF_ENTRY, 0x258
+.set OFF_OWNER, 0x260
 
 .section .text.ap_trampoline, "ax"
 .code16
@@ -88,10 +90,34 @@ ap_long:
     mov ss, ax
     mov rsp, qword ptr [rbx + OFF_STACK]
     mov rdi, qword ptr [rbx + OFF_ARG]
-    mov rax, qword ptr [rbx + OFF_ENTRY]
+    mov rbp, qword ptr [rbx + OFF_ENTRY]
+    // The APIC ID, as `hardware_id` finds it. The owner is read after the
+    // others: `prepare_cpu` clears it before it changes them.
+    mov rsi, rbx
+    xor eax, eax
+    cpuid
+    cmp eax, 0xb
+    jb ap_initial_id
+    mov eax, 0xb
+    xor ecx, ecx
+    cpuid
+    test ebx, ebx
+    jnz ap_has_id
+ap_initial_id:
+    mov eax, 1
+    cpuid
+    mov edx, ebx
+    shr edx, 24
+ap_has_id:
+    cmp qword ptr [rsi + OFF_OWNER], rdx
+    jne ap_stop
+    mov rax, rbp
     xor ebp, ebp
     call rax
     ud2
+ap_stop:
+    hlt
+    jmp ap_stop
 
 .org OFF_GDT
 ap_gdt:
@@ -112,6 +138,7 @@ ap_gdt:
 .org OFF_CR3
 .global x86_64_ap_params
 x86_64_ap_params:
+    .quad 0
     .quad 0
     .quad 0
     .quad 0
