@@ -283,6 +283,16 @@ pub enum Preserve {
     Restart,
 }
 
+impl Preserve {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Preserve::No => "no",
+            Preserve::Yes => "yes",
+            Preserve::Restart => "restart",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Credential {
     /// An absolute file, directory or socket path, or a name in the credential stores.
@@ -374,6 +384,12 @@ const CAPABILITIES: [&str; 41] = [
 
 /// Every capability, as a set with one bit each.
 pub const ALL_CAPABILITIES: u64 = (1 << CAPABILITIES.len()) - 1;
+
+/// The names of the capabilities in `set`, as in `capabilities(7)`.
+pub fn capability_names(set: u64) -> impl Iterator<Item = &'static str> {
+    let names = CAPABILITIES.iter().enumerate();
+    names.filter_map(move |(bit, name)| (set & 1 << bit != 0).then_some(*name))
+}
 
 /// The number of a capability named as in `capabilities(7)`.
 pub fn capability(name: &str) -> Option<u32> {

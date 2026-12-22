@@ -1229,6 +1229,57 @@ fn a_command_has_a_line_with_its_run() {
 }
 
 #[test]
+fn what_processes_run_in_has_the_words_of_systemctl() {
+    let mut world = world(&[
+        (
+            "a.service",
+            "[Service]\nExecStart=/daemon\nEnvironment=ONE=1 \"TWO=a $b\"\n\
+             EnvironmentFile=-/run/env\nCapabilityBoundingSet=CAP_CHOWN CAP_KILL\n\
+             BindPaths=-/a:/b /c\nTemporaryFileSystem=/t:ro /u\nIPAddressDeny=any\n\
+             DeviceAllow=/dev/null rw\nRestrictNamespaces=user net\nUMask=7\n\
+             SystemCallFilter=~reboot\nRestrictAddressFamilies=none\n\
+             ProtectHostname=yes:box\nMountFlags=private\nStateDirectory=a:b",
+        ),
+        (
+            "b.service",
+            "[Service]\nExecStart=/daemon\nRestrictNamespaces=yes",
+        ),
+        ("c.service", "[Service]\nExecStart=/daemon"),
+    ]);
+    let names = "Environment,EnvironmentFiles,CapabilityBoundingSet,BindPaths,\
+        TemporaryFileSystem,IPAddressDeny,DeviceAllow,RestrictNamespaces,UMask,\
+        SystemCallFilter,RestrictAddressFamilies,ProtectHostnameEx,MountFlags,\
+        StateDirectoryMode,StateDirectorySymlink";
+    let out = ask(&mut world, &format!("show a.service -p {names}")).out;
+    let mut lines: Vec<&str> = out.lines().collect();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        [
+            "BindPaths=-/a:/b:rbind /c:/c:rbind",
+            "CapabilityBoundingSet=cap_chown cap_kill",
+            "DeviceAllow=/dev/null rw",
+            "Environment=ONE=1 \"TWO=a \\$b\"",
+            "EnvironmentFiles=/run/env (ignore_errors=yes)",
+            "IPAddressDeny=0.0.0.0/0 ::/0",
+            "MountFlags=private",
+            "ProtectHostnameEx=yes:box",
+            "RestrictAddressFamilies=",
+            "RestrictNamespaces=net user",
+            "StateDirectoryMode=0755",
+            "StateDirectorySymlink=a:b",
+            "SystemCallFilter=~reboot",
+            "TemporaryFileSystem=/t:ro /u",
+            "UMask=0007",
+        ]
+    );
+    for (unit, namespaces) in [("b.service", "yes\n"), ("c.service", "no\n")] {
+        let out = ask(&mut world, &format!("show {unit} -P RestrictNamespaces")).out;
+        assert_eq!(out, namespaces);
+    }
+}
+
+#[test]
 fn units_and_their_dependencies_are_listed() {
     let mut world = system();
     world.manager.look_up(&Name::new("idle.service"));

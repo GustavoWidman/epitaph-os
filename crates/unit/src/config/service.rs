@@ -84,6 +84,17 @@ pub enum NotifyAccess {
     All,
 }
 
+impl NotifyAccess {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NotifyAccess::None => "none",
+            NotifyAccess::Main => "main",
+            NotifyAccess::Exec => "exec",
+            NotifyAccess::All => "all",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum KillMode {
     /// Every process of the unit gets every signal.

@@ -883,7 +883,7 @@ nix develop -c cargo xtask test nixos::home_manager nixos-systemd::home_manager 
 
 `nixos::boot_times` cancels the start job of the tests' own unit, which is the last one of the boot, and compares the times of the boot with each other. `systemd-analyze` must then print them, the slowest units and the critical chain.
 
-`nixos::unit_properties` runs under Epitaph's manager and under systemd, and both have to give the same words: for how each unit file is enabled, for the users, addresses and timers of units it writes, and for how the commands of a service went.
+`nixos::unit_properties` runs under Epitaph's manager and under systemd, and both have to give the same words: for how each unit file is enabled, for the users, addresses and timers of units it writes, for how the commands of a service went, and for the environment and the sandbox of a service. `systemd-analyze security` has to come to the same score with both.
 
 `nixos::bus` checks that PID 1 owns `org.freedesktop.systemd1` on dbus-broker. It runs `hostnamectl hostname` and `timedatectl show -p CanNTP` to exercise activation and unit property reads. `nixos::bus_access` runs `busctl` as the test user, looks up nginx and checks that `StartUnit` returns `org.freedesktop.DBus.Error.AccessDenied`.
 

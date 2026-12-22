@@ -1,11 +1,14 @@
 //! What the manager can be asked about its units, as `systemctl` shows it.
 
+use std::net::IpAddr;
+
 use dbus::Value;
 
-use super::bus::{Inputs, Property, Wanted, NOBODY};
+use super::bus::{Inputs, Property, Wanted, NOBODY, RECURSIVE};
 use super::service::Phase;
 use super::{Active, Manager, Pid, State, UnitId};
-use crate::config::exec::Stream;
+use crate::config::exec::{capability_names, Stream};
+use crate::config::sandbox::{Propagation, NAMESPACES};
 use crate::config::{Body, Dep};
 use crate::load::Files;
 use crate::name::Name;
@@ -235,13 +238,25 @@ impl Property {
                     let next = next.as_deref().unwrap_or("n/a");
                     Some(format!("{{ {base}={text} ; next_elapse={next} }}"))
                 }
+                ("EnvironmentFiles", [Value::String(path), Value::Bool(optional)]) => {
+                    let optional = if *optional { "yes" } else { "no" };
+                    Some(format!("{path} (ignore_errors={optional})"))
+                }
+                ("DeviceAllow", [Value::String(device), Value::String(access)]) => {
+                    Some(format!("{device} {access}"))
+                }
+                (name, [Value::String(path), Value::String(link), Value::U64(_)])
+                    if name.ends_with("Symlink") =>
+                {
+                    Some(format!("{path}:{link}"))
+                }
                 (name, fields) if name.starts_with("Exec") => command(fields, zone),
                 _ => None,
             },
             _ => None,
         };
         match &self.value {
-            Value::Array(kind, items) if kind.starts_with('(') => items
+            Value::Array(kind, items) if kind.starts_with('(') && !self.is_one_line() => items
                 .iter()
                 .map(|item| {
                     (
@@ -254,6 +269,18 @@ impl Property {
         }
     }
 
+    /// Whether it is a list of structures that has one line for all of them.
+    fn is_one_line(&self) -> bool {
+        matches!(
+            self.name,
+            "BindPaths"
+                | "BindReadOnlyPaths"
+                | "TemporaryFileSystem"
+                | "IPAddressAllow"
+                | "IPAddressDeny"
+        )
+    }
+
     /// Times are on the clocks of `zone`.
     pub(crate) fn text(&self, zone: &Zone) -> (&'static str, String) {
         let name = self.name;
@@ -262,8 +289,21 @@ impl Property {
             Value::Bool(value) => if *value { "yes" } else { "no" }.into(),
             Value::I32(n) => n.to_string(),
             Value::U32(NOBODY) if matches!(name, "UID" | "GID") => "[not set]".into(),
+            Value::U32(mode) if name == "UMask" || name.ends_with("Mode") => {
+                format!("{mode:04o}")
+            }
             Value::U32(n) => n.to_string(),
             Value::U64(n) => match name {
+                "CapabilityBoundingSet" | "AmbientCapabilities" => {
+                    let names: Vec<_> = capability_names(*n).collect();
+                    names.join(" ").to_lowercase()
+                }
+                "RestrictNamespaces" => namespaces(*n),
+                "MountFlags" => Propagation::ALL
+                    .into_iter()
+                    .find(|it| it.flag() == *n)
+                    .map_or("", Propagation::as_str)
+                    .into(),
                 "CPUUsageNSec" | "MemoryCurrent" | "MemoryPeak" | "TasksCurrent"
                     if *n == INFINITY =>
                 {
@@ -291,13 +331,24 @@ impl Property {
             Value::Array(_, items) => items
                 .iter()
                 .map(|item| match item {
-                    Value::String(text) => text.clone(),
+                    Value::String(text) => quote(text),
+                    Value::Struct(fields) => entry(fields).unwrap_or_else(|| format!("{item:?}")),
                     _ => format!("{item:?}"),
                 })
                 .collect::<Vec<_>>()
                 .join(" "),
             Value::Struct(fields) => match fields.as_slice() {
                 [Value::U32(id), Value::ObjectPath(_)] => id.to_string(),
+                [Value::Bool(allows), Value::Array(_, names)] => {
+                    let mark = if *allows { "" } else { "~" };
+                    format!("{mark}{}", words(names))
+                }
+                [Value::String(kind), Value::String(name)] if self.name == "ProtectHostnameEx" => {
+                    match name.is_empty() {
+                        true => kind.clone(),
+                        false => format!("{kind}:{name}"),
+                    }
+                }
                 [Value::String(_), Value::String(problem)] => problem.clone(),
                 _ => format!("{:?}", self.value),
             },
@@ -307,19 +358,73 @@ impl Property {
     }
 }
 
+fn words(values: &[Value]) -> String {
+    let words = values.iter().filter_map(|value| match value {
+        Value::String(word) => Some(word.as_str()),
+        _ => None,
+    });
+    words.collect::<Vec<_>>().join(" ")
+}
+
+/// A word of a list as a shell reads it back.
+fn quote(word: &str) -> String {
+    let escaped = |c: char| "\"\\`$".contains(c);
+    let quoted = |c: char| c.is_ascii_control() || " *?['()<>|&;!".contains(c);
+    if !word.contains(|c| escaped(c) || quoted(c)) {
+        return word.to_string();
+    }
+    let mut text = String::from("\"");
+    for c in word.chars() {
+        if escaped(c) {
+            text.push('\\');
+        }
+        text.push(c);
+    }
+    text + "\""
+}
+
+/// The kinds a unit may still make, in the words of the setting.
+fn namespaces(retained: u64) -> String {
+    let names = NAMESPACES
+        .iter()
+        .filter(|(_, bit)| retained & u64::from(*bit) != 0);
+    let names: Vec<_> = names.map(|(name, _)| *name).collect();
+    match names.len() {
+        0 => "yes".into(),
+        n if n == NAMESPACES.len() => "no".into(),
+        _ => names.join(" "),
+    }
+}
+
+/// A structure of a list that has one line.
+fn entry(fields: &[Value]) -> Option<String> {
+    Some(match fields {
+        [Value::String(path), Value::String(options)] => match options.is_empty() {
+            true => path.clone(),
+            false => format!("{path}:{options}"),
+        },
+        [Value::String(source), Value::String(place), Value::Bool(optional), Value::U64(flags)] => {
+            let mark = if *optional { "-" } else { "" };
+            let below = if *flags == RECURSIVE { ":rbind" } else { "" };
+            format!("{mark}{source}:{place}{below}")
+        }
+        [Value::I32(_), Value::Bytes(address), Value::U32(length)] => {
+            let address = match <[u8; 4]>::try_from(address.as_slice()) {
+                Ok(address) => IpAddr::from(address),
+                Err(_) => IpAddr::from(<[u8; 16]>::try_from(address.as_slice()).ok()?),
+            };
+            format!("{address}/{length}")
+        }
+        _ => return None,
+    })
+}
+
 /// A command as `systemctl show` prints it.
 fn command(fields: &[Value], zone: &Zone) -> Option<String> {
     let [Value::String(path), Value::Array(_, arguments), prefixes, Value::U64(started), _, Value::U64(exited), _, Value::U32(pid), Value::I32(code), Value::I32(status)] =
         fields
     else {
         return None;
-    };
-    let words = |values: &[Value]| {
-        let words = values.iter().filter_map(|value| match value {
-            Value::String(word) => Some(word.as_str()),
-            _ => None,
-        });
-        words.collect::<Vec<_>>().join(" ")
     };
     let prefixes = match prefixes {
         Value::Bool(ignored) => {

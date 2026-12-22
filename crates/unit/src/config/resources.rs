@@ -804,6 +804,13 @@ impl DeviceAccess {
         self.0 == Self::ALL.0
     }
 
+    /// The letters of `DeviceAllow=`.
+    pub fn letters(self) -> String {
+        let letters = [(Self::READ, 'r'), (Self::WRITE, 'w'), (Self::MKNOD, 'm')];
+        let set = letters.into_iter().filter(|(bit, _)| self.0 & bit != 0);
+        set.map(|(_, letter)| letter).collect()
+    }
+
     /// Parses a combination of `r`, `w`, and `m`. An empty string means all
     /// three (`rwm`), as in systemd's `DeviceAllow=`.
     pub fn parse(text: &str) -> Option<DeviceAccess> {
@@ -832,6 +839,16 @@ pub enum DeviceTarget {
     Char(String),
     /// `block-<pattern>`: `*`, a major number, or a `/proc/devices` pattern.
     Block(String),
+}
+
+impl std::fmt::Display for DeviceTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DeviceTarget::Path(path) => f.write_str(path),
+            DeviceTarget::Char(pattern) => write!(f, "char-{pattern}"),
+            DeviceTarget::Block(pattern) => write!(f, "block-{pattern}"),
+        }
+    }
 }
 
 /// One `DeviceAllow=` rule.

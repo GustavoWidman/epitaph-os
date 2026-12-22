@@ -153,3 +153,138 @@ for setting in OnClockChange=no OnTimezoneChange=no AccuracyUSec=1s RandomizedDe
     DeferReactivation=no; do
     same "${setting%%=*}" "$(show "${setting%%=*}" props.timer)" "${setting#*=}"
 done
+
+# What a unit asks for its processes, with what one setting brings with it
+# for another. It says so without having run.
+cat > $units/props-box.service <<UNIT
+[Service]
+ExecStart=$sleep 600
+Environment=ONE=1 "TWO=2 two" ONE=3
+EnvironmentFile=-/run/props.env
+PassEnvironment=PASSED
+UnsetEnvironment=UNSET
+User=nobody
+SupplementaryGroups=users
+WorkingDirectory=-/tmp
+UMask=0027
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SYSLOG
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateUsers=identity
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectClock=yes
+ProtectControlGroups=private
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectProc=invisible
+ProcSubset=pid
+ReadWritePaths=-/var/tmp -+/srv
+InaccessiblePaths=/root
+BindPaths=/var:/mnt
+BindReadOnlyPaths=-/etc:/opt:norbind
+TemporaryFileSystem=/home:ro
+MountFlags=slave
+StateDirectory=props:props-link
+RuntimeDirectory=props
+RuntimeDirectoryMode=0700
+RestrictNamespaces=~user net
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=~@raw-io reboot:1
+SystemCallErrorNumber=EPERM
+IPAddressDeny=any
+IPAddressAllow=10.1.2.3/8
+DeviceAllow=/dev/null rw
+UNIT
+while IFS= read -r line; do
+    same "${line%%=*}" "$(show "${line%%=*}" props-box.service)" "${line#*=}"
+done <<'LINES'
+Environment=ONE=3 "TWO=2 two"
+EnvironmentFiles=/run/props.env (ignore_errors=yes)
+PassEnvironment=PASSED
+UnsetEnvironment=UNSET
+User=nobody
+Group=
+SupplementaryGroups=users
+DynamicUser=no
+WorkingDirectory=!/tmp
+UMask=0027
+CapabilityBoundingSet=cap_net_bind_service
+AmbientCapabilities=cap_net_bind_service
+SecureBits=0
+NoNewPrivileges=yes
+KeyringMode=private
+NotifyAccess=none
+PrivateTmp=yes
+PrivateTmpEx=connected
+PrivateDevices=yes
+PrivateUsers=yes
+PrivateUsersEx=identity
+PrivateMounts=no
+PrivateNetwork=no
+PrivateIPC=no
+PrivatePIDs=no
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectControlGroupsEx=private
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectProc=invisible
+ProcSubset=pid
+RootDirectory=
+MountAPIVFS=no
+BindLogSockets=no
+ReadWritePaths=-/var/tmp -+/srv
+ReadOnlyPaths=
+InaccessiblePaths=/root
+BindPaths=/var:/mnt:rbind
+BindReadOnlyPaths=-/etc:/opt
+TemporaryFileSystem=/home:ro
+MountFlags=slave
+StateDirectory=props
+StateDirectoryMode=0755
+StateDirectorySymlink=props:props-link
+RuntimeDirectory=props
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=no
+RestrictNamespaces=cgroup ipc mnt pid uts time
+RestrictAddressFamilies=AF_NETLINK AF_UNIX
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=~ioperm iopl pciconfig_iobase pciconfig_read pciconfig_write reboot:EPERM s390_pci_mmio_read s390_pci_mmio_write
+SystemCallErrorNumber=1
+IPAddressAllow=10.0.0.0/8
+DevicePolicy=closed
+LINES
+same "the devices" "$(show DeviceAllow props-box.service | sort)" "/dev/null rw
+char-rtc r"
+# systemd's own judge of a sandbox finds in it what it finds with systemd.
+# The filter leaves `modify_ldt` in reach, which only x86_64 has.
+case $(uname -m) in
+    x86_64) exposed=3.1 ;;
+    *) exposed=3.0 ;;
+esac
+exposure() {
+    systemd-analyze security --no-pager "$1" > /tmp/props-security
+    sed -n 's/.*Overall exposure level.*: \([0-9.]*\) .*/\1/p' /tmp/props-security
+}
+same "the exposure of a sandbox" "$(exposure props-box.service)" $exposed
+same "the exposure without one" "$(exposure props.service)" 9.6
