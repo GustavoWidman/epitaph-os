@@ -8,6 +8,7 @@ use std::process::Command;
 
 use crate::nix_store;
 use crate::platform::Target;
+use crate::tree::CASE_HACK;
 use crate::utils::{path_as_str, required_env};
 
 /// The ciphers that the device mapper encrypts disks with, which load before
@@ -91,7 +92,7 @@ pub(crate) const FILTER: [&str; 16] = [
     "nft_socket",
 ];
 /// What the disk boots load on top for the matches and targets of iptables.
-const XTABLES: [&str; 70] = [
+const XTABLES: [&str; 73] = [
     "arpt_mangle",
     "ebt_802_3",
     "ebt_among",
@@ -139,6 +140,7 @@ const XTABLES: [&str; 70] = [
     "xt_set",
     "xt_CHECKSUM",
     "xt_CT",
+    "xt_DSCP",
     "xt_LOG",
     "xt_MASQUERADE",
     "xt_NETMAP",
@@ -146,8 +148,10 @@ const XTABLES: [&str; 70] = [
     "xt_TCPMSS",
     "xt_addrtype",
     "xt_comment",
+    "xt_connlimit",
     "xt_connmark",
     "xt_conntrack",
+    "xt_dscp",
     "xt_iprange",
     "xt_length",
     "xt_limit",
@@ -220,7 +224,7 @@ pub(crate) fn modules(target: Target, wanted: &[&str]) -> Result<Vec<(String, Ve
         .enumerate()
         .map(|(index, file)| {
             let name = format!("{index:03}-{}.ko", module_name(file));
-            Ok((name, decompress(&dir.join(file))?))
+            Ok((name, decompress(&stored(&dir.join(file))?)?))
         })
         .collect()
 }
@@ -283,8 +287,26 @@ fn module_name(file: &str) -> String {
     stem.replace('-', "_")
 }
 
+/// Where the store has `file`: nix adds a suffix on a disk that takes its name
+/// for that of another file, as macOS does for `xt_dscp` and `xt_DSCP`.
+fn stored(file: &Path) -> Result<PathBuf, String> {
+    let failed = |err| format!("failed to list the directory of {}: {err}", file.display());
+    let suffixed = format!("{}{CASE_HACK}", path_as_str(file)?);
+    let entries = fs::read_dir(file.parent().unwrap_or(file)).map_err(failed)?;
+    for entry in entries {
+        let path = entry.map_err(failed)?.path();
+        if path
+            .to_str()
+            .is_some_and(|path| path.starts_with(&suffixed))
+        {
+            return Ok(path);
+        }
+    }
+    Ok(file.to_path_buf())
+}
+
 fn decompress(file: &Path) -> Result<Vec<u8>, String> {
-    if file.extension().is_none_or(|ext| ext != "xz") {
+    if !path_as_str(file)?.contains(".ko.xz") {
         return fs::read(file).map_err(|err| format!("failed to read {}: {err}", file.display()));
     }
     let output = Command::new("xz")

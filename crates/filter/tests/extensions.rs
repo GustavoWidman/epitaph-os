@@ -6,7 +6,9 @@ mod common;
 use std::net::IpAddr;
 
 use abi::Errno;
-use common::{datagram, equals, extension, hook, udp, verdict, Batch, World, ACCEPT, DROP, JUMP};
+use common::{
+    datagram, equals, extension, hook, sum, udp, verdict, Batch, World, ACCEPT, DROP, JUMP,
+};
 use filter::{
     context::{
         family::{INET, IPV4, IPV6},
@@ -326,4 +328,99 @@ fn owners_have_the_numbers_of_their_network() {
     assert_eq!(refused(&owner(1, 0, 0), true), no, "by who has other names");
     assert_eq!(refused(&owner(4, 0, 0), true), None, "of any socket");
     assert_eq!(refused(&is(USER, 0), true), None);
+}
+
+#[test]
+fn the_type_of_service_is_matched_and_set() {
+    const MANGLE: Chain = ("mangle", "filter", hook::PREROUTING, -150);
+    let set = |dscp: u8| extension("target", "DSCP", 0, &[dscp]);
+    let is = |dscp: u8, inverted: u8| extension("match", "dscp", 0, &[dscp, inverted]);
+    let tos = |value: u8, mask: u8| extension("target", "TOS", 1, &[value, mask]);
+    let has = |mask, value, inverted| extension("match", "tos", 1, &[mask, value, inverted]);
+    let (domain, invalid) = (Some(Errno::EDOM), Some(Errno::EINVAL));
+    for (chain, expression, want) in [
+        (MANGLE, set(63), None),
+        (MANGLE, set(64), domain),
+        (MANGLE, tos(0xff, 0xff), None),
+        (PREROUTING, set(1), invalid),
+        (PREROUTING, tos(1, 1), invalid),
+        (PREROUTING, is(63, 1), None),
+        (PREROUTING, is(64, 0), domain),
+        (PREROUTING, has(0xff, 0xff, 1), None),
+        (PREROUTING, has(0xff, 0xff, 2), invalid),
+    ] {
+        assert_eq!(refusal(IPV4, chain, None, &expression), want);
+        assert_eq!(refusal(IPV6, chain, None, &expression), want);
+    }
+
+    let ends = |family| match family {
+        IPV4 => ["192.0.2.1", "192.0.2.2"],
+        _ => ["2001:db8::1", "2001:db8::2"],
+    };
+    for family in [IPV4, IPV6] {
+        let [src, dst] = ends(family).map(|text| text.parse::<IpAddr>().unwrap());
+        // Takes a packet that has `before` through a rule.
+        let run = |before: u8, rule: &[Vec<u8>]| {
+            let mut world = World::new();
+            let (table, kind, at, priority) = MANGLE;
+            world.load(
+                &Batch::named(family, table)
+                    .table()
+                    .base("a", kind, (at, priority), ACCEPT)
+                    .rule("a", rule)
+                    .end(),
+            );
+            let mut bytes = udp((src, 1000), (dst, 53), b"abc");
+            match family {
+                IPV4 => {
+                    bytes[1] = before;
+                    bytes[10..12].fill(0);
+                    let checksum = !sum(&bytes[..20]);
+                    bytes[10..12].copy_from_slice(&checksum.to_be_bytes());
+                }
+                _ => {
+                    bytes[0] |= before >> 4;
+                    // With a flow label, which stays.
+                    bytes[1] = before << 4 | 0xa;
+                }
+            }
+            let mut packet = datagram(bytes);
+            let mut meta = Meta::default();
+            let outcome = world.hook(Hook::Prerouting, &mut packet, &mut meta, None, None);
+            let bytes = packet.packet.to_wire();
+            let after = match family {
+                IPV4 => {
+                    assert_eq!(sum(&bytes[..20]), 0xffff, "the checksum");
+                    bytes[1]
+                }
+                _ => {
+                    assert_eq!((bytes[0] >> 4, bytes[1] & 0xf), (6, 0xa));
+                    bytes[0] << 4 | bytes[1] >> 4
+                }
+            };
+            assert_eq!(packet.tos, after, "what later rules see");
+            (outcome, after)
+        };
+        for (before, rule, after) in [
+            (0x01, set(46), 0xb9),
+            (0xff, set(0), 0x03),
+            (0xb9, set(46), 0xb9),
+            (0x5a, tos(0x10, 0xff), 0x10),
+            (0x5a, tos(0x0f, 0x0c), 0x5d),
+            (0x5a, tos(0xff, 0), 0xa5),
+        ] {
+            assert_eq!(run(before, &[rule]), (Outcome::Accept, after));
+        }
+        for (before, rule, holds) in [
+            (0xb9, is(46, 0), true),
+            (0xb9, is(46, 1), false),
+            (0xb9, is(45, 0), false),
+            (0x5a, has(0xf0, 0x50, 0), true),
+            (0x5a, has(0xf0, 0x50, 1), false),
+            (0x5a, has(0xf0, 0x5a, 0), false),
+        ] {
+            let outcome = run(before, &[rule, verdict(DROP, None)]).0;
+            assert_eq!(outcome == Outcome::Drop, holds, "{before:x}");
+        }
+    }
 }

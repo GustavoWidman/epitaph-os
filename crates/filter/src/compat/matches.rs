@@ -6,7 +6,8 @@ use abi::Errno;
 use net::{netlink::AttributeWriter, wire::protocol};
 
 use super::{
-    families, known, Fields, Info, Known, FORWARD, INPUT, OUTPUT, POSTROUTING, PREROUTING,
+    families, known, Fields, Info, Known, FORWARD, INPUT, MOST_DSCP, OUTPUT, POSTROUTING,
+    PREROUTING,
 };
 use crate::{
     conntrack::{status, tuple},
@@ -14,15 +15,17 @@ use crate::{
     data::{Registers, Verdict},
     expr::{need, packet_type, route, state::Bucket, Build, Expression, Place},
     ruleset::Table,
-    wire::{Attrs, Result},
+    wire::Result,
 };
 
 pub static KNOWN: &[Known] = &[
     known("addrtype", &[(0, 12)]).of(families::IPV4),
     known("addrtype", &[(1, 8)]).of(families::IP),
     known("comment", &[(0, 256)]),
+    known("connlimit", &[(1, 32)]).of(families::IP).shown(24),
     known("connmark", &[(1, 12)]),
     known("conntrack", &[(1, 152), (2, 156), (3, 164)]),
+    known("dscp", &[(0, 2)]).of(families::IP),
     known("icmp", &[(0, 4)])
         .of(families::IPV4)
         .protocol(protocol::ICMP),
@@ -53,6 +56,7 @@ pub static KNOWN: &[Known] = &[
     known("tcp", &[(0, 12)])
         .of(families::IP)
         .protocol(protocol::TCP),
+    known("tos", &[(1, 3)]).of(families::IP),
     known("udp", &[(0, 10)])
         .of(families::IP)
         .protocol(protocol::UDP),
@@ -83,8 +87,7 @@ pub struct Match {
 }
 
 impl Match {
-    pub fn parse(attrs: &Attrs, build: &mut Build) -> Result<Match> {
-        let info = Info::parse(KNOWN, attrs, build)?;
+    pub fn parse(info: Info, build: &Build) -> Result<Match> {
         let fields = info.fields();
         let fits = match info.known.name {
             "tcp" => fields.u8(11) & !0x0f == 0,
@@ -132,6 +135,8 @@ impl Match {
                 }
                 (1..=31).contains(&flags)
             }
+            "dscp" if fields.u8(0) > MOST_DSCP => return Err(Errno::EDOM.into()),
+            "tos" => fields.u8(2) <= 1,
             "statistic" => fields.u16(0) <= 1 && fields.u16(2) & !1 == 0,
             "rpfilter" => {
                 let table = build.table().name.as_ref();
@@ -160,6 +165,7 @@ impl Match {
                 let conn = context.meta.track.conn.as_ref();
                 conn.is_some_and(|conn| masked(fields, conn.mark.load(Relaxed)))
             }
+            "dscp" => (context.datagram.tos >> 2 == fields.u8(0)) != (fields.u8(1) != 0),
             "mark" => masked(fields, context.meta.mark),
             "icmp" | "icmp6" => icmp(fields, context),
             "iprange" => range(fields, context),
@@ -199,6 +205,10 @@ impl Match {
             }
             "statistic" => self.statistic(fields, context),
             "tcp" => tcp(fields, context),
+            "tos" => {
+                let same = context.datagram.tos & fields.u8(0) == fields.u8(1);
+                same != (fields.u8(2) != 0)
+            }
             "udp" => {
                 let Some((protocol::UDP, upper)) = context.upper() else {
                     return false;

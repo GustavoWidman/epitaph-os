@@ -12,7 +12,8 @@ use net::{
 };
 
 use super::{
-    families, known, Fields, Info, Known, FORWARD, INPUT, OUTPUT, POSTROUTING, PREROUTING,
+    families, known, Fields, Info, Known, FORWARD, INPUT, MOST_DSCP, OUTPUT, POSTROUTING,
+    PREROUTING,
 };
 use crate::{
     conntrack::{
@@ -53,6 +54,7 @@ pub static KNOWN: &[Known] = &[
     known("DNAT", &[(1, RANGE), (2, 44)])
         .table("nat")
         .hooks(DESTINATION_HOOKS),
+    known("DSCP", &[(0, 1)]).of(families::IP).table("mangle"),
     known("LOG", &[(0, 32)]).of(families::IP),
     known("NFLOG", &[(0, 76)]).of(families::IP),
     known("MARK", &[(2, 8)]).of(families::IP | families::ARP),
@@ -98,6 +100,7 @@ pub static KNOWN: &[Known] = &[
     known("TCPMSS", &[(0, 2)])
         .of(families::IP)
         .protocol(protocol::TCP),
+    known("TOS", &[(1, 2)]).of(families::IP).table("mangle"),
 ];
 
 pub struct Target {
@@ -119,6 +122,7 @@ impl Target {
             "DNAT" | "SNAT" => info.revision != 0 || fields.u32(0) == 1,
             "MASQUERADE" | "REDIRECT" => ranges && flags & flag::ADDRESSES == 0,
             "NETMAP" => ranges && flags & flag::ADDRESSES != 0,
+            "DSCP" if fields.u8(0) > MOST_DSCP => return Err(Errno::EDOM.into()),
             "NFLOG" => fields.u16(8) & !1 == 0 && info.bytes[75] == 0,
             "LOG" => fields.u8(0) < 8 && info.bytes[31] == 0,
             "CT" => {
@@ -327,6 +331,15 @@ impl Expression for Target {
                 };
                 let range = self.range(context.is_v6());
                 return ended(context.space.translate(context, &range, end));
+            }
+            "DSCP" => {
+                const CONGESTION: u8 = 3;
+                let kept = context.datagram.tos & CONGESTION;
+                context.set_tos(kept | fields.u8(0) << 2);
+            }
+            "TOS" => {
+                let (value, mask) = (fields.u8(0), fields.u8(1));
+                context.set_tos(context.datagram.tos & !mask ^ value);
             }
             "NETMAP" => {
                 let end = End::of(context.hook);

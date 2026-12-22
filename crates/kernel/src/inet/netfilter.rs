@@ -415,6 +415,10 @@ impl context::Host for Machine<'_> {
         Some(&self.net.netfilter.recent)
     }
 
+    fn most_connections(&self) -> usize {
+        self.net.netfilter.space.settings.get(Setting::Max) as usize
+    }
+
     fn now(&self) -> net::Instant {
         now()
     }

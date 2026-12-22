@@ -69,6 +69,7 @@ pub static OUTSIDE: Link = Link(3, "out0");
 pub struct Machine {
     pub ipsets: filter::ipset::Sets,
     pub recent: filter::recent::Lists,
+    pub most_connections: Cell<usize>,
     pub now: Cell<Duration>,
     random: Cell<u32>,
     pub lines: RefCell<Vec<String>>,
@@ -92,6 +93,7 @@ impl Machine {
         Machine {
             ipsets: Default::default(),
             recent: Default::default(),
+            most_connections: Cell::new(usize::MAX),
             now: Cell::new(Duration::from_secs(100)),
             random: Cell::new(1),
             lines: RefCell::default(),
@@ -142,6 +144,10 @@ impl Host for Machine {
 
     fn recent(&self) -> Option<&filter::recent::Lists> {
         Some(&self.recent)
+    }
+
+    fn most_connections(&self) -> usize {
+        self.most_connections.get()
     }
 
     fn now(&self) -> Instant {
@@ -596,7 +602,7 @@ pub fn to_port(port: u16) -> Vec<Vec<u8>> {
 }
 
 /// One's complement sum of 16-bit words, folded.
-fn sum(bytes: &[u8]) -> u16 {
+pub fn sum(bytes: &[u8]) -> u16 {
     let mut sum: u32 = bytes
         .chunks(2)
         .map(|pair| u32::from(pair[0]) << 8 | u32::from(*pair.get(1).unwrap_or(&0)))
