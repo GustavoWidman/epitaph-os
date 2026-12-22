@@ -55,6 +55,9 @@ ExecStop=/bin/sh -c "until [ -e /run/asked ]; do sleep 0.01; done"
 TimeoutStopSec=20
 UNIT
 systemctl daemon-reload
+systemctl start waited.service
+systemctl start waited.socket 2> /dev/null && fail "a socket started beside its service"
+systemctl stop waited.service
 systemctl start holder.service || fail "holder.service did not start"
 systemctl stop --no-block waited.socket
 until_ is holder.service deactivating
