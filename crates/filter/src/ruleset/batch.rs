@@ -25,7 +25,7 @@ use crate::{
     hooks::Hooks,
     ipset::Allowance,
     map::Secret,
-    set::{flag, Element, Elements, Fixed, Live, Set, Shape},
+    set::{flag, Element, Elements, Fixed, Leaving, Set, Shape, View},
     wire::{blame, Asker, Attrs, Generic, Refused, Result},
 };
 
@@ -61,6 +61,8 @@ pub struct Outcome {
     /// wants to hear them.
     pub events: Vec<(Vec<u8>, bool)>,
     pub acks: Vec<Ack>,
+    /// What to take away once nobody has the old ruleset.
+    pub leaving: Leaving,
 }
 
 /// An element that the batch puts in a live set, or takes out.
@@ -321,7 +323,7 @@ fn attempt(
         });
     }
     let seq = batch.reply.seq;
-    let (ruleset, mut events) = batch.commit();
+    let (ruleset, mut events, leaving) = batch.commit();
     if listening {
         events.push((super::get::generation(&ruleset, asker, seq), false));
     }
@@ -329,6 +331,7 @@ fn attempt(
         ruleset: Some(ruleset),
         events,
         acks,
+        leaving,
     })
 }
 
@@ -1742,21 +1745,26 @@ impl<'a> Batch<'a> {
     }
 
     /// Makes the ruleset ready for packets.
-    fn commit(mut self) -> (Ruleset, Vec<(Vec<u8>, bool)>) {
-        for (&(table, place, key, catch_all), element) in &self.staged {
-            let table = self.ruleset.tables.get(table);
-            let Some(set) = table.and_then(|table| table.set(place)) else {
+    fn commit(mut self) -> (Ruleset, Vec<(Vec<u8>, bool)>, Leaving) {
+        let mut leaving = Leaving::default();
+        let staged = core::mem::take(&mut self.staged);
+        let mut sets: Vec<(u32, u32)> = staged.keys().map(|key| (key.0, key.1)).collect();
+        sets.dedup();
+        for (table, place) in sets {
+            let Some(table_of) = self.ruleset.tables.get_mut(table) else {
                 continue;
             };
-            let Elements::Live(live) = &set.elements else {
+            let Some(set) = table_of.sets.get_mut(place) else {
                 continue;
             };
-            match element {
-                Some(element) => live.put(element.clone()),
-                None => {
-                    live.remove(&Element::like(key, catch_all));
-                }
-            }
+            let Elements::Live(view) = &mut set.elements else {
+                continue;
+            };
+            let changes: Vec<_> = staged_in(&staged, table, place)
+                .map(|(&(_, _, key, catch_all), new)| (Element::like(key, catch_all), new))
+                .collect();
+            let changes = changes.iter().map(|(like, new)| (like, new.as_ref()));
+            view.change(changes, &mut leaving);
         }
         let secret = self.secret;
         let places: Vec<u32> = self.ruleset.tables.iter().map(|(at, _)| at).collect();
@@ -1765,7 +1773,7 @@ impl<'a> Batch<'a> {
         }
         self.ruleset.hooks = Arc::new(Hooks::build(&self.ruleset));
         self.retell();
-        (self.ruleset, self.events)
+        (self.ruleset, self.events, leaving)
     }
 
     /// Builds what packets run through in a table, where it changed.
@@ -1996,7 +2004,7 @@ fn read_set(attrs: &Attrs, secret: Secret, live: &Arc<AtomicUsize>) -> Result<Se
         size = MOST_ADDED;
     }
     let elements = match Set::is_live(flags) {
-        true => Elements::Live(Arc::new(Live::new(secret, live.clone()))),
+        true => Elements::Live(View::new(secret, live.clone())),
         false => Elements::Fixed(Arc::new(Fixed::default())),
     };
     Ok(Set {
@@ -2128,6 +2136,8 @@ impl Ruleset {
         if let Some(sets) = host.ipsets() {
             sets.rules(self.cost, batch.ruleset.cost, limits.memory);
         }
-        batch.commit()
+        // No set loses elements that keeps others.
+        let (ruleset, events, _) = batch.commit();
+        (ruleset, events)
     }
 }

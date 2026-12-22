@@ -90,6 +90,7 @@ impl NetlinkSocket {
             let outcome = run_batch(&old, data, &asker(port), &machine, limits(net), listening);
             if let Some(ruleset) = outcome.ruleset {
                 filter.publish(net, old, ruleset);
+                outcome.leaving.leave();
             }
             announce(net, outcome.events, port);
             outcome.acks

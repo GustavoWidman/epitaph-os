@@ -2,17 +2,24 @@
 
 mod common;
 
-use std::time::Duration;
+use std::{
+    sync::{atomic::Ordering::Relaxed, Arc},
+    time::Duration,
+};
 
 use abi::Errno;
 use common::{Batch, World};
 use filter::{
     context::{family, Host},
     data::Value,
-    set::{element, flag, Set},
+    ruleset::Ruleset,
+    set::{element, flag, Element, Elements, Set, View},
     wire::Put,
 };
-use net::netlink::{flags, AttributeWriter};
+use net::{
+    netlink::{flags, AttributeWriter},
+    Instant,
+};
 
 fn set(batch: &mut Batch, bits: u32, more: impl FnOnce(&mut AttributeWriter)) {
     batch.table().message(9, flags::CREATE, |out| {
@@ -127,6 +134,110 @@ fn change(batch: &mut Batch, kind: u16, byte: u8) {
     elements(batch, kind, flags::CREATE, |out| {
         out.nested(1, |out| key(out, byte))
     });
+}
+
+/// The keys from 1 to 9 that a packet finds, with how long each stays, and
+/// those that a dump shows.
+fn seen(set: &Set, now: Instant) -> (Vec<(u8, u64)>, Vec<u8>) {
+    let found = (1..10).filter_map(|byte| {
+        let found = set.get(&Value::new(&[byte]).unwrap(), now)?;
+        Some((byte, found.timeout.load(Relaxed) / 1_000_000))
+    });
+    let mut dumped: Vec<u8> = set.list().iter().map(|one| one.key.as_slice()[0]).collect();
+    dumped.sort_unstable();
+    (found.collect(), dumped)
+}
+
+fn of(ruleset: &Ruleset) -> &Set {
+    ruleset.table(0).unwrap().set(0).unwrap()
+}
+
+#[test]
+fn a_ruleset_keeps_its_elements_until_no_packet_goes_through_it() {
+    const NEW: u16 = 12;
+    const DELETE: u16 = 14;
+    let mut world = World::new();
+    let mut batch = timed(flag::EVAL, 8);
+    for byte in [1, 2, 3] {
+        change(&mut batch, NEW, byte);
+    }
+    world.load(&batch.end());
+    let now = world.machine.now();
+    let mut batch = Batch::new(family::IPV4);
+    // One goes, one comes, one comes back and one gets another time.
+    change(&mut batch, DELETE, 1);
+    change(&mut batch, NEW, 4);
+    change(&mut batch, DELETE, 2);
+    for byte in [2, 3] {
+        elements(&mut batch, NEW, flags::CREATE, |out| {
+            out.nested(1, |out| {
+                key(out, byte);
+                out.be64(4, 1000);
+            });
+        });
+    }
+    let (old, leaving, _) = world.begin(&batch.end());
+    let before = (vec![(1, 5000), (2, 5000), (3, 5000)], vec![1, 2, 3]);
+    let after = (vec![(2, 1000), (3, 1000), (4, 5000)], vec![2, 3, 4]);
+    assert_eq!(seen(of(&old), now), before);
+    assert_eq!(seen(current(&world), now), after);
+
+    // A packet at the old rules adds what the new ones have, and at the new
+    // ones what they have no more.
+    let Elements::Live(first) = &of(&old).elements else {
+        panic!("a fixed set");
+    };
+    let Elements::Live(second) = &current(&world).elements else {
+        panic!("a fixed set");
+    };
+    let add = |view: &View, byte| {
+        let key = Value::new(&[byte]).unwrap();
+        let made = view.get_or_add(&key, now, 16, || Arc::new(Element::new(key)));
+        made.unwrap().1
+    };
+    assert!(add(first, 4));
+    assert!(!add(second, 1));
+    assert!(!add(first, 5));
+    let after = (
+        vec![(1, 0), (2, 1000), (3, 1000), (4, 5000), (5, 0)],
+        vec![1, 2, 3, 4, 5],
+    );
+    assert_eq!(seen(of(&world.ruleset), now), after);
+    assert_eq!(second.len(), 8);
+    leaving.leave();
+    assert_eq!(seen(current(&world), now), after);
+    assert_eq!(second.len(), 5);
+    assert_eq!(seen(of(&old), now).1, [1, 5]);
+}
+
+#[test]
+fn a_set_changes_its_catch_all_for_new_packets_only() {
+    let mut world = World::new();
+    let catch_all = |batch: &mut Batch, kind, time: u64| {
+        elements(batch, kind, flags::CREATE, |out| {
+            out.nested(1, |out| {
+                out.be32(3, element::CATCH_ALL);
+                out.be64(4, time);
+            });
+        });
+    };
+    let mut batch = timed(0, 4);
+    catch_all(&mut batch, 12, 1000);
+    world.load(&batch.end());
+    let now = world.machine.now();
+    let time = |set: &Set| {
+        let found = set.get(&Value::new(&[1]).unwrap(), now);
+        found.map(|found| found.timeout.load(Relaxed) / 1_000_000)
+    };
+    for (kind, before, after) in [(12, Some(1000), Some(2000)), (14, Some(2000), None)] {
+        let mut batch = Batch::new(family::IPV4);
+        catch_all(&mut batch, kind, 2000);
+        let (old, leaving, _) = world.begin(&batch.end());
+        assert_eq!((time(of(&old)), time(current(&world))), (before, after));
+        leaving.leave();
+        assert_eq!((time(of(&old)), time(current(&world))), (None, after));
+        assert_eq!(current(&world).len(), usize::from(after.is_some()));
+    }
 }
 
 #[test]

@@ -13,6 +13,7 @@ use filter::{
     context::{Context, Device, Hook, Host, Id, Lookup, Meta, Origin, Query, Route, Socket},
     hooks::Outcome,
     ruleset::{self, Ack, Limits, Ruleset},
+    set::Leaving,
     wire::{Answer, Asker, Generic, Put},
 };
 use net::{
@@ -284,18 +285,20 @@ impl World {
 
     /// Runs a batch, and returns what it says of each message.
     pub fn run(&mut self, batch: &[u8]) -> Vec<Ack> {
-        let outcome = ruleset::run_batch(
-            &self.ruleset,
-            batch,
-            &ASKER,
-            &self.machine,
-            self.limits,
-            true,
-        );
+        let (_, leaving, acks) = self.begin(batch);
+        leaving.leave();
+        acks
+    }
+
+    /// Runs a batch up to where packets may still go through the ruleset
+    /// before it, which comes with what goes after them.
+    pub fn begin(&mut self, batch: &[u8]) -> (Ruleset, Leaving, Vec<Ack>) {
+        let old = self.ruleset.clone();
+        let outcome = ruleset::run_batch(&old, batch, &ASKER, &self.machine, self.limits, true);
         if let Some(ruleset) = outcome.ruleset {
             self.ruleset = ruleset;
         }
-        outcome.acks
+        (old, outcome.leaving, outcome.acks)
     }
 
     /// Runs a batch that has to work.

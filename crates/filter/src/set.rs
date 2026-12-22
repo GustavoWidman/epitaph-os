@@ -66,6 +66,10 @@ pub struct Element {
     pub timeout: AtomicU64,
     /// When it goes, or zero.
     pub expires: AtomicU64,
+    /// The first state of a live set that has it, and the first that has it
+    /// no more: see [`View`].
+    pub(crate) since: AtomicU64,
+    pub(crate) until: AtomicU64,
 }
 
 impl Element {
@@ -80,6 +84,8 @@ impl Element {
             expressions: Box::new([]),
             timeout: AtomicU64::new(0),
             expires: AtomicU64::new(0),
+            since: AtomicU64::new(0),
+            until: AtomicU64::new(u64::MAX),
         }
     }
 
@@ -109,6 +115,14 @@ impl Element {
     pub fn is_expired(&self, now: Instant) -> bool {
         let expires = self.expires.load(Relaxed);
         expires != 0 && expires <= now.nanos()
+    }
+
+    fn is_in(&self, state: u64) -> bool {
+        self.since.load(Relaxed) <= state && !self.is_gone(state)
+    }
+
+    fn is_gone(&self, state: u64) -> bool {
+        self.until.load(Relaxed) <= state
     }
 
     /// Starts its time anew.
@@ -199,15 +213,38 @@ pub struct Fixed {
     near: Option<Near>,
 }
 
-/// The elements of a set that changes in place.
-pub struct Live {
+/// The elements of a set that changes in place, shared by the rulesets that
+/// have the set.
+struct Live {
     secret: Secret,
     parts: [Lock<Map<Arc<Element>>>; PARTS],
-    catch_all: Lock<Option<Arc<Element>>>,
+    catch_all: Lock<Vec<Arc<Element>>>,
     count: AtomicUsize,
     tracking: AtomicUsize,
     /// What the elements of all such sets of a ruleset count for.
     cost: Arc<AtomicUsize>,
+}
+
+/// The elements of a [`Live`] set as one ruleset sees them. A batch that
+/// changes some counts one state on, so that packets on their way through the
+/// rules before it find what those had, until nobody has these rules.
+#[derive(Clone)]
+pub struct View {
+    live: Arc<Live>,
+    state: u64,
+}
+
+/// Elements that a new ruleset has no more and the one before it does.
+#[derive(Default)]
+pub struct Leaving(Vec<(Arc<Live>, Arc<Element>)>);
+
+impl Leaving {
+    /// Takes them away, once no packet goes through the old ruleset.
+    pub fn leave(self) {
+        for (live, element) in self.0 {
+            live.take(&element, |one| Arc::ptr_eq(one, &element));
+        }
+    }
 }
 
 const PARTS: usize = 16;
@@ -218,7 +255,7 @@ const MOST_COST: usize = 64 << 20;
 #[derive(Clone)]
 pub enum Elements {
     Fixed(Arc<Fixed>),
-    Live(Arc<Live>),
+    Live(View),
 }
 
 #[derive(Clone)]
@@ -265,7 +302,7 @@ impl Set {
             Elements::Fixed(fixed) => {
                 self.index.tracks || fixed.catch_all.as_ref().is_some_and(|one| one.tracks())
             }
-            Elements::Live(live) => live.tracking.load(Relaxed) != 0,
+            Elements::Live(view) => view.live.tracking.load(Relaxed) != 0,
         };
         let needs = if tracks { need::TRACK } else { 0 };
         self.expressions
@@ -498,7 +535,6 @@ impl Fixed {
     /// Replace the times without resetting counters or changing a published element.
     pub(crate) fn renew(&mut self, old: &Element, times: &Element) {
         let renewed = Arc::new(Element {
-            key: old.key,
             end: old.end,
             flags: old.flags,
             data: old.data,
@@ -507,6 +543,7 @@ impl Fixed {
             expressions: old.expressions.clone(),
             timeout: AtomicU64::new(times.timeout.load(Relaxed)),
             expires: AtomicU64::new(times.expires.load(Relaxed)),
+            ..Element::new(old.key)
         });
         if old.is_catch_all() {
             self.catch_all = Some(renewed);
@@ -691,25 +728,6 @@ impl Shape {
 }
 
 impl Live {
-    pub fn len(&self) -> usize {
-        self.count.load(Relaxed)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    pub fn new(secret: Secret, cost: Arc<AtomicUsize>) -> Live {
-        Live {
-            secret,
-            parts: Default::default(),
-            catch_all: Lock::default(),
-            count: AtomicUsize::new(0),
-            tracking: AtomicUsize::new(0),
-            cost,
-        }
-    }
-
     /// Counts an element that came in.
     fn hold(&self, element: &Element) {
         if element.tracks() {
@@ -721,16 +739,11 @@ impl Live {
 
     /// Counts an element no more.
     fn let_go(&self, element: &Element) {
-        if element.tracks() {
+        if element.tracks() && element.until.load(Relaxed) == u64::MAX {
             self.tracking.fetch_sub(1, Relaxed);
         }
         self.count.fetch_sub(1, Relaxed);
         self.cost.fetch_sub(element.cost(), Relaxed);
-    }
-
-    /// Whether packets may add no more when there can be `most`.
-    fn is_full(&self, most: usize) -> bool {
-        self.len() >= most || self.cost.load(Relaxed) >= MOST_COST
     }
 
     fn part(&self, key: &Value) -> (u64, &Lock<Map<Arc<Element>>>) {
@@ -738,34 +751,101 @@ impl Live {
         (hash, &self.parts[(hash >> 32) as usize % PARTS])
     }
 
+    /// The element with the key of `like` that `is` picks.
+    fn find(&self, like: &Element, is: impl Fn(&Element) -> bool) -> Option<Arc<Element>> {
+        if like.is_catch_all() {
+            return self.catch_all.lock().iter().find(|one| is(one)).cloned();
+        }
+        let (hash, part) = self.part(&like.key);
+        let part = part.lock();
+        part.get(hash, |one| one.key == like.key && is(one))
+            .cloned()
+    }
+
+    /// Takes that out.
+    fn take(&self, like: &Element, is: impl Fn(&Arc<Element>) -> bool) {
+        let old = if like.is_catch_all() {
+            let mut all = self.catch_all.lock();
+            let place = all.iter().position(is);
+            place.map(|place| all.remove(place))
+        } else {
+            let (hash, part) = self.part(&like.key);
+            let mut part = part.lock();
+            part.remove(hash, |one| one.key == like.key && is(one))
+        };
+        old.iter().for_each(|old| self.let_go(old));
+    }
+
+    /// Whether packets may add no more when there can be `most`.
+    fn is_full(&self, most: usize) -> bool {
+        self.count.load(Relaxed) >= most || self.cost.load(Relaxed) >= MOST_COST
+    }
+
+    /// Takes out what has timed out.
+    fn sweep(&self, now: Instant) {
+        let stays = |element: &Arc<Element>| {
+            let stays = !element.is_expired(now);
+            if !stays {
+                self.let_go(element);
+            }
+            stays
+        };
+        self.catch_all.lock().retain(stays);
+        for part in &self.parts {
+            part.lock().retain(stays);
+        }
+    }
+}
+
+impl View {
+    pub fn new(secret: Secret, cost: Arc<AtomicUsize>) -> View {
+        let live = Live {
+            secret,
+            parts: Default::default(),
+            catch_all: Lock::default(),
+            count: AtomicUsize::new(0),
+            tracking: AtomicUsize::new(0),
+            cost,
+        };
+        View {
+            live: Arc::new(live),
+            state: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.live.count.load(Relaxed)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     fn default(&self, now: Instant) -> Option<Found<'_>> {
-        let found = self.catch_all.lock().clone();
+        let all = self.live.catch_all.lock();
+        let found = all.iter().find(|one| one.is_in(self.state)).cloned();
         found
             .filter(|element| !element.is_expired(now))
             .map(Found::Live)
     }
 
     fn get(&self, key: &Value, now: Instant) -> Option<Found<'_>> {
-        let (hash, part) = self.part(key);
-        let found = part.lock().get(hash, |old| old.key == *key).cloned();
+        let (hash, part) = self.live.part(key);
+        let is = |one: &Arc<Element>| one.key == *key && one.is_in(self.state);
+        let found = part.lock().get(hash, is).cloned();
         found
             .filter(|element| !element.is_expired(now))
             .map(Found::Live)
     }
 
     pub fn find(&self, like: &Element, now: Instant) -> Option<Arc<Element>> {
-        let found = match like.is_catch_all() {
-            true => self.default(now),
-            false => self.get(&like.key, now),
-        };
-        match found? {
-            Found::Live(element) => Some(element),
-            Found::Fixed(_) => None,
-        }
+        let found = self.live.find(like, |one| one.is_in(self.state));
+        found.filter(|element| !element.is_expired(now))
     }
 
     /// The element with `key`, or the one that `make` makes unless there
-    /// are `most`; whether it was there.
+    /// are `most`; whether it was there. One that the next ruleset has
+    /// counts as well.
     pub fn get_or_add(
         &self,
         key: &Value,
@@ -773,92 +853,107 @@ impl Live {
         most: usize,
         make: impl FnOnce() -> Arc<Element>,
     ) -> Option<(Arc<Element>, bool)> {
-        let (hash, part) = self.part(key);
-        if self.is_full(most) {
-            let found = part.lock().get(hash, |old| old.key == *key).cloned();
-            if let Some(found) = found.filter(|element| !element.is_expired(now)) {
+        let live = &*self.live;
+        let (hash, part) = live.part(key);
+        let find = |part: &Map<Arc<Element>>| {
+            let of = |one: &Arc<Element>| one.key == *key && !one.is_expired(now);
+            let found = part.get(hash, |one| of(one) && one.is_in(self.state));
+            let found = found.or_else(|| part.get(hash, |one| of(one) && !one.is_gone(self.state)));
+            found.cloned()
+        };
+        if live.is_full(most) {
+            if let Some(found) = find(&part.lock()) {
                 return Some((found, true));
             }
-            self.sweep(now);
-            if self.is_full(most) {
+            live.sweep(now);
+            if live.is_full(most) {
                 return None;
             }
         }
         let mut part = part.lock();
-        if let Some(found) = part.get(hash, |old| old.key == *key) {
-            if !found.is_expired(now) {
-                return Some((found.clone(), true));
-            }
-            let old = part.remove(hash, |old| old.key == *key);
-            old.iter().for_each(|old| self.let_go(old));
+        if let Some(found) = find(&part) {
+            return Some((found, true));
         }
+        let old = part.remove(hash, |one| one.key == *key && one.is_expired(now));
+        old.iter().for_each(|old| live.let_go(old));
         let element = make();
         part.insert(hash, element.clone());
-        self.hold(&element);
+        live.hold(&element);
         Some((element, false))
     }
 
-    /// Puts an element in, in the place of any with its key.
-    pub fn put(&self, element: Arc<Element>) {
-        self.hold(&element);
-        let old = if element.is_catch_all() {
-            self.catch_all.lock().replace(element)
-        } else {
-            let (hash, part) = self.part(&element.key);
-            let mut part = part.lock();
-            let old = part.remove(hash, |old| old.key == element.key);
-            part.insert(hash, element);
-            old
-        };
-        old.iter().for_each(|old| self.let_go(old));
+    /// Takes the element with the key of `like` out for every ruleset.
+    pub fn remove(&self, like: &Element) {
+        self.live.take(like, |one| one.is_in(self.state));
     }
 
-    pub fn remove(&self, like: &Element) -> Option<Arc<Element>> {
-        let old = if like.is_catch_all() {
-            self.catch_all.lock().take()
-        } else {
-            let (hash, part) = self.part(&like.key);
-            part.lock().remove(hash, |old| old.key == like.key)
-        };
-        old.iter().for_each(|old| self.let_go(old));
-        old
+    /// Makes this the view of a new ruleset, which has the element of each
+    /// change in the place of any with its key, or none. What `leaving` gets
+    /// stays for the rulesets before.
+    pub fn change<'a>(
+        &mut self,
+        changes: impl Iterator<Item = (&'a Element, Option<&'a Arc<Element>>)>,
+        leaving: &mut Leaving,
+    ) {
+        let live = &*self.live;
+        let before = self.state;
+        self.state += 1;
+        for (like, new) in changes {
+            let retire = |old: Option<&Arc<Element>>| {
+                let old = old?;
+                old.until.store(self.state, Relaxed);
+                if old.tracks() {
+                    live.tracking.fetch_sub(1, Relaxed);
+                }
+                Some(old.clone())
+            };
+            if let Some(new) = new {
+                new.since.store(self.state, Relaxed);
+                live.hold(new);
+            }
+            let old = if like.is_catch_all() {
+                let mut all = live.catch_all.lock();
+                let old = retire(all.iter().find(|one| one.is_in(before)));
+                all.extend(new.cloned());
+                old
+            } else {
+                let (hash, part) = live.part(&like.key);
+                let mut part = part.lock();
+                let is = |one: &Arc<Element>| one.key == like.key && one.is_in(before);
+                let old = retire(part.get(hash, is));
+                if let Some(new) = new {
+                    part.insert(hash, new.clone());
+                }
+                old
+            };
+            leaving.0.extend(old.map(|old| (self.live.clone(), old)));
+        }
     }
 
     pub fn list(&self) -> Vec<Arc<Element>> {
+        let is = |one: &&Arc<Element>| one.is_in(self.state);
         let mut all = Vec::new();
-        for part in &self.parts {
-            all.extend(part.lock().iter().cloned());
+        for part in &self.live.parts {
+            all.extend(part.lock().iter().filter(is).cloned());
         }
-        all.extend(self.catch_all.lock().clone());
+        all.extend(self.live.catch_all.lock().iter().filter(is).cloned());
         all
     }
 
     /// Takes out what has timed out.
     pub fn sweep(&self, now: Instant) {
-        if let Some(old) = self
-            .catch_all
-            .lock()
-            .take_if(|element| element.is_expired(now))
-        {
-            self.let_go(&old);
-        }
-        for part in &self.parts {
-            part.lock().retain(|element| {
-                let stays = !element.is_expired(now);
-                if !stays {
-                    self.let_go(element);
-                }
-                stays
-            });
-        }
+        self.live.sweep(now);
     }
 }
 
 impl Drop for Live {
     fn drop(&mut self) {
-        for element in self.list() {
-            self.let_go(&element);
+        let parts = self.parts.iter().map(|part| part.lock());
+        for part in parts {
+            part.iter().for_each(|element| self.let_go(element));
         }
+        let all = self.catch_all.lock();
+        all.iter().for_each(|element| self.let_go(element));
     }
 }
 
