@@ -920,6 +920,8 @@ An `aarch64` machine other than `ktest`'s may have no source of random bytes but
 
 ### The disk drivers
 
+The `ktest::usb` tests run the xHCI driver on a controller and devices that a thread plays, whose registers are plain memory, for what QEMU's devices never do. `ktest::usb::keyboard` checks that a keyboard is found and that its reports arrive one after another.
+
 `cargo test -p ata` checks disk and packet IDENTIFY pages, command encoding, queue depth, TRIM limits, pass-through restrictions and malformed error logs. `cargo test -p scsi -p nvme` feeds the parsers of both crates answers cut at every length and filled with random bytes, and the NVMe queue pair completions for slots that carry nothing; none may panic. The `ktest::disks` tests have the drivers keep commands from their disks: one lost command is sent again after a reset and succeeds, and one that is lost every time fails with `EIO` and leaves the disk working. `ktest::disks::sata_bad_sectors` submits 32 reads at once. QEMU's `blkdebug` fails every fourth sector. The test checks each error and every byte of the 24 good sectors. The `ktest` kernel waits a quarter to half a second for a command instead of 30 seconds.
 
 ### The serial port

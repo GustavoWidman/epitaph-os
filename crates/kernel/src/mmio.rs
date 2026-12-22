@@ -152,6 +152,15 @@ impl Registers {
         })
     }
 
+    /// Memory in place of the registers of a device that a test plays.
+    #[cfg(feature = "ktest")]
+    pub fn simulated(memory: &'static crate::dma::Shared) -> Registers {
+        Registers {
+            start: PhysAddr::new(memory.address(0)).to_virt().as_u64() as usize,
+            len: memory.len(),
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }

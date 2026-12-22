@@ -31,10 +31,10 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
-use crate::{block, cmdline, console::print_unlocked, kprintln, power, profile, time};
+use crate::{block, cmdline, console::print_unlocked, kprintln, power, profile, time, usb};
 
-type TestResult = Result<(), &'static str>;
-type Test = (&'static str, fn() -> TestResult);
+pub(crate) type TestResult = Result<(), &'static str>;
+pub(crate) type Test = (&'static str, fn() -> TestResult);
 
 const SUITES: &[(&str, &[Test])] = &[
     ("mm", mm::TESTS),
@@ -54,6 +54,7 @@ const SUITES: &[(&str, &[Test])] = &[
     ("dma", dma::TESTS),
     ("net", net::TESTS),
     ("unix", unix::TESTS),
+    ("usb", usb::TESTS),
     ("console", console::TESTS),
 ];
 
@@ -202,7 +203,7 @@ impl<T: Display> Display for OneLine<T> {
     }
 }
 
-fn check(condition: bool, reason: &'static str) -> TestResult {
+pub(crate) fn check(condition: bool, reason: &'static str) -> TestResult {
     if condition {
         Ok(())
     } else {

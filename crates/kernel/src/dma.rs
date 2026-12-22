@@ -148,3 +148,19 @@ pub fn received(buffer: &mut Buffer, len: usize) -> Result<(), &'static str> {
     unsafe { buffer.wrote(len) };
     Ok(())
 }
+
+/// Reads the word at `address` as a device does that a test plays: the driver
+/// under test named the memory to it.
+#[cfg(feature = "ktest")]
+pub fn device_load<T: Word>(address: u64) -> T {
+    // SAFETY: the driver answers for the address, as with any device. All of
+    // memory is mapped, and drivers give out aligned words of `Shared`.
+    unsafe { T::load(PhysAddr::new(address).to_virt().as_u64() as *mut T) }
+}
+
+/// Writes the word at `address`, as [`device_load`] reads it.
+#[cfg(feature = "ktest")]
+pub fn device_store<T: Word>(address: u64, value: T) {
+    // SAFETY: as in `device_load`.
+    unsafe { T::store(PhysAddr::new(address).to_virt().as_u64() as *mut T, value) }
+}
