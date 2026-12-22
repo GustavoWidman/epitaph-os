@@ -76,7 +76,8 @@ pub fn run(
     complain_fd: RawFd,
     report_fd: Option<RawFd>,
 ) -> Failure {
-    let result = match &spawn.task {
+    let owned = own_descriptors(spawn, &handed, complain_fd, report_fd);
+    let result = owned.and_then(|()| match &spawn.task {
         Task::Run(command) => join(&mut handed)
             .and_then(|()| command_line(spawn, command, handed, programs, complain_fd, report_fd))
             .map(|never| match never {}),
@@ -92,11 +93,45 @@ pub fn run(
         }
         Task::Swapoff { what } => sys::swapoff(what).step(1, || format!("swapoff {what}")),
         Task::Unmount { place } => sys::unmount(place, 0).step(32, || format!("unmount {place}")),
-    };
+    });
     result.err().unwrap_or(Failure {
         status: 0,
         problem: String::new(),
     })
+}
+
+/// Leaves the process with the descriptors it was handed and with the limits
+/// that a program starts with.
+fn own_descriptors(
+    spawn: &Spawn,
+    handed: &Handed,
+    complain_fd: RawFd,
+    report_fd: Option<RawFd>,
+) -> Result<(), Failure> {
+    let mut kept = vec![complain_fd];
+    kept.extend(report_fd);
+    kept.extend(handed.descriptors.iter().map(|(fd, _)| *fd));
+    let mut keep = |fd: Option<RawFd>| kept.extend(fd);
+    keep(handed.credential_pipe.as_ref().map(AsRawFd::as_raw_fd));
+    keep(handed.journal.as_ref().map(AsRawFd::as_raw_fd));
+    keep(handed.connection.as_ref().map(AsRawFd::as_raw_fd));
+    if let Some(cgroup) = &handed.cgroup {
+        keep(Some(cgroup.door.as_raw_fd()));
+        keep(cgroup.inner.as_ref().map(AsRawFd::as_raw_fd));
+    }
+    if let Some(shared) = &handed.shared {
+        let shared = shared.borrow();
+        keep(shared.network().map(AsRawFd::as_raw_fd));
+        keep(shared.ipc().map(AsRawFd::as_raw_fd));
+    }
+    for stream in &spawn.streams {
+        keep(stream.as_ref().map(|fd| fd.as_raw_fd()));
+    }
+    // SAFETY: this process ends or becomes another program without a use of
+    // the manager's own descriptors.
+    unsafe { descriptors::close_others(kept) }
+        .and_then(|()| sys::restore_file_limit())
+        .step(LIMITS, || "leave the manager's descriptors".to_string())
 }
 
 /// Resumes a service child after the external PAM helper opened its session.

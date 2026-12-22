@@ -8,6 +8,7 @@ use std::ffi::CStr;
 use std::io;
 use std::mem::{self, MaybeUninit};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::OnceLock;
 
 use unit::journal::SourceTime;
 use unit::manager::{Clock, Pid};
@@ -441,6 +442,49 @@ pub fn accept(socket: &impl AsRawFd, flags: i32) -> io::Result<OwnedFd> {
             )
         })
     })
+}
+
+/// Whether a connection was not taken for want of descriptors or memory. It
+/// waits on, and its listener stays ready.
+pub fn is_exhausted(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+    )
+}
+
+/// How many descriptors the manager may have. What users make it open has
+/// limits of its own.
+const FILES: libc::rlim_t = 512 << 10;
+
+/// The descriptor limits that the manager began with, once they are raised.
+static GIVEN_FILES: OnceLock<libc::rlimit> = OnceLock::new();
+
+fn set_file_limit(limit: &libc::rlimit) -> io::Result<()> {
+    // SAFETY: `limit` outlives the call.
+    check(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, limit) }).map(drop)
+}
+
+/// Lets the manager have more descriptors than a program gets.
+pub fn raise_file_limit() -> io::Result<()> {
+    let mut given = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `given` outlives the call.
+    check(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut given) })?;
+    let given = *GIVEN_FILES.get_or_init(|| given);
+    let most = given.rlim_max.max(FILES);
+    let all = |most| libc::rlimit {
+        rlim_cur: most,
+        rlim_max: most,
+    };
+    set_file_limit(&all(most)).or_else(|_| set_file_limit(&all(given.rlim_max)))
+}
+
+/// Gives a child the limits that the manager began with.
+pub fn restore_file_limit() -> io::Result<()> {
+    GIVEN_FILES.get().map_or(Ok(()), set_file_limit)
 }
 
 /// The shell pattern's matches in the filesystem, sorted.

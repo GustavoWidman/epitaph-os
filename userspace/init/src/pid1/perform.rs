@@ -177,10 +177,7 @@ impl Init {
             } => {
                 // An accepted connection keeps the packet filters of its
                 // listener, which opened in the socket unit's group.
-                let connection = self.sockets.get(&name).and_then(|listening| {
-                    let mut open = listening.open.iter();
-                    open.find_map(|listener| sys::accept(&listener.fd, 0).ok())
-                })?;
+                let connection = self.accept_for(&name)?;
                 if let unit::config::Body::Socket(socket) = &self.manager.config(unit).body {
                     let attributes = socket.xattr_accept.clone();
                     self.socket_attributes(
@@ -520,6 +517,27 @@ impl Init {
             self.say(Some(name), 4, text);
         }
         Ok(Some(shared))
+    }
+
+    /// Takes a connection to one of the sockets of a unit.
+    fn accept_for(&mut self, name: &Name) -> Option<OwnedFd> {
+        let mut exhausted = Vec::new();
+        let listening = self.sockets.get(name)?;
+        let mut open = listening.open.iter().enumerate();
+        let connection = open.find_map(|(index, listener)| match sys::accept(&listener.fd, 0) {
+            Ok(connection) => Some(connection),
+            Err(error) => {
+                let token = listening.tokens.get(index);
+                if let Some(token) = token.filter(|_| sys::is_exhausted(&error)) {
+                    exhausted.push((*token, listener.fd.as_raw_fd(), error));
+                }
+                None
+            }
+        });
+        for (token, listener, error) in exhausted {
+            self.rest(token, listener, &error);
+        }
+        connection
     }
 
     fn watch_socket(&mut self, unit: UnitId, name: &Name, on: bool) {

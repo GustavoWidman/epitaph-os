@@ -66,6 +66,7 @@ fn detach(socket: i32) -> io::Result<OwnedFd> {
     };
     // SAFETY: the socket survives at fd 3. Every other inherited fd is
     // closed or replaced. Their Rust owners never run in this process.
+    sys::restore_file_limit()?;
     unsafe {
         sys::check(libc::setsid())?;
         sys::check(libc::setrlimit(libc::RLIMIT_CORE, &core))?;

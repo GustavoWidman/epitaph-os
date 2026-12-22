@@ -21,6 +21,7 @@ pub mod mounts;
 pub mod name;
 pub mod networks;
 pub mod pattern;
+pub mod quota;
 pub mod seccomp;
 pub mod specifier;
 pub mod systemctl;

@@ -54,6 +54,7 @@ use unit::manager::{
     Action, Event, Group, Manager, Mounted, Notification, Pid, Request, Spawn, Task, UnitId, Whom,
 };
 use unit::name::{Kind, Name};
+use unit::quota::{Limits, Quota};
 use unit::specifier::Host;
 use unit::systemctl::{self, Call, Reply, Usage};
 use unit::value::{format_size, format_span, Exit, Usec, MSEC, SEC, SIGKILL};
@@ -68,12 +69,28 @@ use self::paths::{unescape, Paths};
 use self::processes::{command_line, program};
 use self::programs::Programs;
 use self::setup::Disk;
-use crate::sys::{self, Epoll};
+use crate::sys::{self, Epoll, Sender};
 use crate::wire;
 
 const NOTIFY: &str = "/run/systemd/notify";
 const STAMPS: &str = "/var/lib/systemd/timers";
-const CONNECTIONS_MAX: usize = 128;
+/// Connections of the tools and to the journal's varlink socket.
+const CLIENTS: Limits = Limits {
+    total: 128,
+    others: 96,
+    each: 32,
+};
+/// Connections to `/run/systemd/journal/stdout`, as many as journald takes.
+const STREAMS: Limits = Limits {
+    total: 4096,
+    others: 3584,
+    each: 512,
+};
+/// How many connections a listener takes before the others get their turn.
+const ACCEPTS: usize = 64;
+/// How long a listener rests when there is no descriptor left for a
+/// connection. It stays ready, so waiting for it would not wait.
+const REST: Usec = SEC / 10;
 
 /// What a descriptor in the event loop is for.
 enum Source {
@@ -140,6 +157,14 @@ struct Listening {
     tokens: Vec<u64>,
 }
 
+impl Listening {
+    /// The descriptor that is watched as `token`.
+    fn watched(&self, token: u64) -> Option<&OwnedFd> {
+        let place = self.tokens.iter().position(|known| *known == token)?;
+        Some(&self.open.get(place)?.fd)
+    }
+}
+
 /// A user or a group that a unit runs as, and whether its IPC objects are to
 /// go with the last such unit.
 type Claim = (u32, bool);
@@ -165,6 +190,12 @@ struct Init {
     epoll: Epoll,
     sources: HashMap<u64, Source>,
     last_token: u64,
+    client_places: Quota,
+    stream_places: Quota,
+    /// Listeners that nothing waits for until then.
+    resting: Vec<(u64, Usec)>,
+    /// When the log last heard of one.
+    rest_told: Option<Usec>,
     bus: bus::Bus,
     varlink: varlink::Varlink,
     /// What happened and the manager has not heard of yet.
@@ -311,6 +342,10 @@ impl Init {
             epoll: Epoll::new()?,
             sources: HashMap::new(),
             last_token: 0,
+            client_places: Quota::new(CLIENTS),
+            stream_places: Quota::new(STREAMS),
+            resting: Vec::new(),
+            rest_told: None,
             bus: bus::Bus::default(),
             varlink: varlink::Varlink::default(),
             events: VecDeque::new(),
@@ -403,6 +438,10 @@ impl Init {
             return Ok(init);
         }
 
+        // The programs that activation runs would inherit it.
+        if let Err(error) = sys::raise_file_limit() {
+            init.say(None, 4, format!("cannot have more descriptors: {error}"));
+        }
         init.events.push_back(Event::Mounts(mounts()));
         init.events.push_back(init.devices.snapshot(None));
         init.read_swaps();
@@ -578,6 +617,7 @@ impl Init {
             .into_iter()
             .chain(self.bus.deadline())
             .chain(self.trial_check.map(|check| check.next))
+            .chain(self.resting.iter().map(|(_, until)| *until))
             .chain(
                 self.log
                     .writer
@@ -600,6 +640,7 @@ impl Init {
             ready.push((native, libc::EPOLLIN as u32));
         }
         self.expire_bus();
+        self.resume();
         ready.sort_by_key(|(token, _)| self.sources.get(token).map_or(u8::MAX, Source::rank));
         // What is due does not wait for everybody else to fall silent.
         if ready.is_empty() && self.events.is_empty()
@@ -688,6 +729,70 @@ impl Init {
         }
     }
 
+    /// Takes a connection, if one waits and there is a descriptor for it.
+    fn accept(&mut self, token: u64, listener: &OwnedFd) -> Option<OwnedFd> {
+        match sys::accept(listener, libc::SOCK_NONBLOCK) {
+            Ok(socket) => Some(socket),
+            Err(error) => {
+                if sys::is_exhausted(&error) {
+                    self.rest(token, listener.as_raw_fd(), &error);
+                }
+                None
+            }
+        }
+    }
+
+    /// Leaves a listener alone for a while.
+    fn rest(&mut self, token: u64, listener: RawFd, error: &io::Error) {
+        if self.resting.iter().any(|(known, _)| *known == token)
+            || self.epoll.modify(&listener, 0, token).is_err()
+        {
+            return;
+        }
+        let now = sys::clock().monotonic;
+        self.resting.push((token, now + REST));
+        // It goes on for as long as whoever has them all holds on to them.
+        if self.rest_told.is_none_or(|told| now >= told + 10 * SEC) {
+            self.rest_told = Some(now);
+            self.say(None, 3, format!("cannot take a connection: {error}"));
+        }
+    }
+
+    /// Waits again for the listeners that have rested.
+    fn resume(&mut self) {
+        if self.resting.is_empty() {
+            return;
+        }
+        let now = sys::clock().monotonic;
+        let due = |&(token, until): &(u64, Usec)| (until <= now).then_some(token);
+        let tokens: Vec<u64> = self.resting.iter().filter_map(due).collect();
+        self.resting.retain(|(_, until)| *until > now);
+        for token in tokens {
+            let listener = match self.sources.get(&token) {
+                Some(
+                    Source::Streams(fd)
+                    | Source::BusListener(fd)
+                    | Source::VarlinkListener(fd)
+                    | Source::Control(fd)
+                    | Source::JournalListener(fd),
+                ) => fd,
+                // It may have been closed since.
+                Some(Source::Socket(unit)) => {
+                    let name = self.manager.known_name(*unit);
+                    let Some(fd) = name
+                        .and_then(|name| self.sockets.get(name))
+                        .and_then(|listening| listening.watched(token))
+                    else {
+                        continue;
+                    };
+                    fd
+                }
+                _ => continue,
+            };
+            let _ = self.epoll.modify(listener, libc::EPOLLIN, token);
+        }
+    }
+
     // What happens.
 
     fn ready(&mut self, token: u64, events: u32) {
@@ -751,11 +856,14 @@ impl Init {
                 }
             }
             Source::Streams(fd) => {
-                if let Ok(socket) = sys::accept(fd, libc::SOCK_NONBLOCK) {
+                if let Some(socket) = self.accept(token, fd) {
                     let _ = sys::set_option(&socket, libc::SOL_SOCKET, libc::SO_PASSCRED, 1);
-                    let sender = sys::peer(&socket).ok();
-                    let stream = Stream::connected(socket, sender);
-                    self.add_or_say(Source::Stream(Box::new(stream)));
+                    let place =
+                        |sender: Sender| Some((sender, self.stream_places.take(sender.uid)?));
+                    if let Some((sender, place)) = sys::peer(&socket).ok().and_then(place) {
+                        let stream = Stream::connected(socket, sender, place);
+                        self.add_or_say(Source::Stream(Box::new(stream)));
+                    }
                 }
             }
             Source::Stream(stream) => {
@@ -767,22 +875,22 @@ impl Init {
                     self.epoll.remove(&stream.socket);
                 }
             }
-            Source::BusListener(fd) => self.accept_bus(fd),
+            Source::BusListener(fd) => self.accept_bus(token, fd),
             Source::BusPeer(_) => {
                 self.sources.insert(token, source);
                 return self.serve_bus(token, events);
             }
-            Source::VarlinkListener(fd) => self.accept_varlink(fd),
+            Source::VarlinkListener(fd) => self.accept_varlink(token, fd),
             Source::VarlinkPeer(_) => {
                 self.sources.insert(token, source);
                 return self.serve_varlink(token, events);
             }
             Source::Control(fd) | Source::JournalListener(fd) => {
-                while let Ok(socket) = sys::accept(fd, libc::SOCK_NONBLOCK) {
-                    if self.clients().count() >= CONNECTIONS_MAX {
-                        continue;
-                    }
-                    if let Ok(mut client) = Client::new(socket) {
+                for _ in 0..ACCEPTS {
+                    let Some(socket) = self.accept(token, fd) else {
+                        break;
+                    };
+                    if let Some(mut client) = Client::new(socket, &self.client_places) {
                         client.journal_link = journal_link;
                         self.add_or_say(Source::Client(Box::new(client)));
                     }
