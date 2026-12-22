@@ -61,6 +61,14 @@ A generation with another release of Epitaph waits for the next start. The switc
 
 To tell whether a restart is due, compare the links `kernel` and `initrd` of `/run/booted-system` and `/run/current-system`. On Epitaph they name its kernel and its initramfs. They change with each release, also with one whose kernel has the same bytes. `kernel-modules` is there too and always the same, as Epitaph has no modules. The links right in a generation, such as those of `/nix/var/nix/profiles/system`, are those of Linux, so on Epitaph a tool has to read them in `/nix/var/nix/profiles/system/epitaph`. The module has `system.autoUpgrade` do that. With `allowReboot` it restarts the machine for another release of Epitaph and for a generation without the module, but not for another kernel of Linux. If a release of NixOS compares in another way, the evaluation fails and names the option to turn off.
 
+The running system on Epitaph is the generation's half, so `/run/current-system` names another store path than the profile, even when nothing is out of date. `epitaph-installed status` says what runs. `nixos-rebuild`, deploy-rs and morph go by the profile and do not notice, but a tool that expects the two paths to be equal is wrong on Epitaph:
+
+- `colmena apply --reboot` waits until the machine is back and then ends with an error, although the restart was good. It leaves out the keys with `uploadAt = "post-activation"`, which `colmena upload-keys` uploads. Without `--reboot` colmena does not compare.
+- comin says after a deployment with `boot` that a restart is due, also once the machine has restarted.
+- `nh os info` warns that the profile is out of sync and marks no generation as the running one.
+
+A switch goes through the generation, as in `/nix/var/nix/profiles/system/bin/switch-to-configuration`. The half has no boot loader, so `/run/current-system/bin/switch-to-configuration boot` only prints a warning that says so, and `switch` there does what `test` does.
+
 ## Boot entries
 
 After NixOS writes its entries, `nixos/installed/entries.py` gives each generation that has a half for Epitaph an entry of its own. Entries and files go once no generation names them. The kernel, the loader and the initramfs are in `/EFI/epitaph`, named by their contents, so that generations share them. Each of the files is written beside its final name, synced and renamed. A switch reads those that are there and writes a damaged one again. Before a copy the script checks that the ESP has room for it and for a kernel and an initrd of NixOS as large as those of the generation, with 1 MiB to spare, so that the next `nixos-rebuild` does not find a full ESP. If it has none for the new generation, the switch fails and the machine starts NixOS. The same goes for a kernel's command line of more than 3872 characters, which [the loader refuses](boot.md).
