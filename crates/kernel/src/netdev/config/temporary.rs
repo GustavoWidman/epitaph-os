@@ -21,9 +21,7 @@ impl Draft {
             })
             .copied()
             .collect();
-        for child in children {
-            self.withdraw(&child);
-        }
+        self.withdraw(public.ifindex, &children);
     }
 
     pub(super) fn manage_temporary(&mut self, public: Address, now: net::Instant) {

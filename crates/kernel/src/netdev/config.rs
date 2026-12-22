@@ -15,7 +15,12 @@
 mod dad;
 mod temporary;
 
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    vec,
+    vec::Vec,
+};
 use core::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::atomic::{AtomicU64, Ordering},
@@ -329,12 +334,25 @@ impl Address {
         Prefix::masked(addr, self.prefix_len).expect("a valid prefix length")
     }
 
-    /// Whether `other` is this address: an interface has an IPv4 address
-    /// once in each of its subnets, and an IPv6 one once.
+    /// What tells this address from the others of its interface, which has
+    /// an IPv4 address once in each of its subnets, and an IPv6 one once.
+    fn identity(&self) -> (IpAddr, Option<(IpAddr, u8)>) {
+        let subnet = || {
+            let prefix = self.prefix();
+            (prefix.addr(), prefix.len())
+        };
+        (self.addr, self.addr.is_ipv4().then(subnet))
+    }
+
+    /// Whether `other` is this address.
     fn same(&self, other: &Address) -> bool {
         self.ifindex == other.ifindex
             && self.addr == other.addr
-            && (self.addr.is_ipv6() || self.prefix() == other.prefix())
+            && self.identity() == other.identity()
+    }
+
+    fn is_secondary(&self) -> bool {
+        self.addr.is_ipv4() && self.flags & address_flags::SECONDARY != 0
     }
 }
 
@@ -838,9 +856,7 @@ impl Draft {
         let link = self.link_mut(index)?.clone();
         self.set_flags(index, 0)?;
         let addresses: Vec<Address> = self.config.addresses_of(index).copied().collect();
-        for address in addresses {
-            self.withdraw(&address);
-        }
+        self.withdraw(index, &addresses);
         self.config.routes.forget_hops(index);
         self.drop_routes(|route| route.oif == index);
         let at = self.config.links.iter().position(|l| l.index() == index);
@@ -979,9 +995,7 @@ impl Draft {
         self.take_mac(index, mac)?;
         let own = |a: &&Address| a.protocol == address_protocol::LINK_LOCAL;
         let held = self.config.addresses_of(index).find(own).copied();
-        if let Some(address) = held {
-            self.withdraw(&address);
-        }
+        self.withdraw(index, held.as_slice());
         let link = self.link_mut(index)?.clone();
         if link.is_up() && !link.conf6.disabled() {
             self.add_link_local(&link);
@@ -1388,10 +1402,15 @@ impl Draft {
         }
     }
 
+    /// Takes every route `gone` picks out of the tables.
+    fn take_routes(&mut self, gone: impl Fn(&Route) -> bool) -> Vec<Route> {
+        self.config.timed_routes.retain(|(route, _)| !gone(route));
+        self.config.routes.remove_where(gone)
+    }
+
     /// Drops every route `gone` picks.
     fn drop_routes(&mut self, gone: impl Fn(&Route) -> bool) {
-        let dropped = self.config.routes.remove_where(&gone);
-        self.config.timed_routes.retain(|(route, _)| !gone(route));
+        let dropped = self.take_routes(gone);
         self.changes
             .extend(dropped.into_iter().map(Change::DelRoute));
     }
@@ -1537,44 +1556,98 @@ impl Draft {
             .iter()
             .find(|a| a.same(address))
             .ok_or(Errno::EADDRNOTAVAIL)?;
-        if address.addr.is_ipv4() && address.flags & address_flags::SECONDARY == 0 {
-            let secondaries: Vec<Address> = self
-                .config
-                .addresses_of(address.ifindex)
-                .filter(|a| a.flags & address_flags::SECONDARY != 0)
-                .filter(|a| a.prefix() == address.prefix())
-                .copied()
-                .collect();
-            for secondary in &secondaries {
-                self.withdraw(secondary);
-            }
-        }
-        if address.flags & address_flags::MANAGETEMPADDR != 0 {
-            self.remove_temporary(&address);
-        }
-        self.withdraw(&address);
+        self.remove_addresses(&[address]);
         Ok(())
     }
 
-    fn withdraw(&mut self, address: &Address) {
-        let index = address.ifindex;
+    /// Removes the addresses `ended`, those of one interface together, and
+    /// what goes with each.
+    fn remove_addresses(&mut self, ended: &[Address]) {
+        for ended in ended.chunk_by(|a, b| a.ifindex == b.ifindex) {
+            let index = ended[0].ifindex;
+            let primary = |a: &&Address| a.addr.is_ipv4() && !a.is_secondary();
+            let subnets = ended.iter().filter(primary).map(|a| a.identity().1);
+            let subnets: BTreeSet<_> = subnets.collect();
+            let public = |a: &&Address| a.flags & address_flags::MANAGETEMPADDR != 0;
+            let publics: BTreeSet<_> = ended.iter().filter(public).map(|a| a.addr).collect();
+            let follows = |a: &&Address| {
+                let public = a.temporary.map(|temporary| temporary.public.into());
+                public.is_some_and(|public| publics.contains(&public))
+                    || a.is_secondary() && subnets.contains(&a.identity().1)
+            };
+            let mut gone: Vec<Address> = self
+                .config
+                .addresses_of(index)
+                .filter(follows)
+                .copied()
+                .collect();
+            let known: BTreeSet<_> = gone.iter().map(Address::identity).collect();
+            gone.extend(ended.iter().filter(|a| !known.contains(&a.identity())));
+            self.withdraw(index, &gone);
+        }
+    }
+
+    /// Takes the addresses `gone` from interface `index` with the routes that
+    /// no other address of it brings. An interface may have many thousands,
+    /// so this looks at each of them and at each route a few times only.
+    fn withdraw(&mut self, index: u32, gone: &[Address]) {
         let Some(link) = self.config.link(index).cloned() else {
             return;
         };
-        let mut routes = address_routes(&self.config, &link, address);
-        self.config.addresses.retain(|a| !a.same(address));
-        self.changes.push(Change::DelAddress(*address));
-        for other in self.config.addresses_of(index) {
-            let kept = address_routes(&self.config, &link, other);
-            routes.retain(|route| !kept.contains(route));
-        }
-        self.drop_routes(|route| routes.contains(route));
-        if address.addr.is_ipv6() {
+        if gone.is_empty() {
             return;
         }
-        if !self.config.addresses.iter().any(|a| a.addr == address.addr) {
-            self.drop_routes(|route| route.prefsrc == Some(address.addr));
+        let key = |route: &Route| (route.table, route.dst.addr(), route.dst.len(), route.metric);
+        let brought = |config: &Config, address: &Address| address_routes(config, &link, address);
+        let brings: Vec<Vec<Route>> = gone.iter().map(|a| brought(&self.config, a)).collect();
+        let mut routes: BTreeMap<_, Vec<Route>> = BTreeMap::new();
+        for route in brings.iter().flatten() {
+            let same = routes.entry(key(route)).or_default();
+            if !same.contains(route) {
+                same.push(route.clone());
+            }
         }
+        let identities: BTreeSet<_> = gone.iter().map(Address::identity).collect();
+        self.config
+            .addresses
+            .retain(|a| a.ifindex != index || !identities.contains(&a.identity()));
+        for other in self.config.addresses_of(index) {
+            for kept in brought(&self.config, other) {
+                if let Some(same) = routes.get_mut(&key(&kept)) {
+                    same.retain(|route| *route != kept);
+                }
+            }
+        }
+        let picked = |route: &Route| routes.get(&key(route)).is_some_and(|r| r.contains(route));
+        let mut dropped: BTreeMap<_, Vec<Route>> = BTreeMap::new();
+        for route in self.take_routes(picked) {
+            dropped.entry(key(&route)).or_default().push(route);
+        }
+        // A route follows the last address that brings it, as Linux announces
+        // them.
+        let mut changes = Vec::new();
+        for (address, brings) in gone.iter().zip(&brings).rev() {
+            for route in brings.iter().rev() {
+                let Some(same) = dropped.get_mut(&key(route)) else {
+                    continue;
+                };
+                if let Some(at) = same.iter().position(|dropped| dropped == route) {
+                    changes.push(Change::DelRoute(same.swap_remove(at)));
+                }
+            }
+            changes.push(Change::DelAddress(*address));
+        }
+        self.changes.extend(changes.into_iter().rev());
+
+        let ipv4 = gone.iter().filter(|a| a.addr.is_ipv4());
+        let mut lost: BTreeSet<IpAddr> = ipv4.map(|a| a.addr).collect();
+        if lost.is_empty() {
+            return;
+        }
+        for held in &self.config.addresses {
+            lost.remove(&held.addr);
+        }
+        self.drop_routes(|route| route.prefsrc.is_some_and(|source| lost.contains(&source)));
         if !self.config.addresses_of(index).any(|a| a.addr.is_ipv4()) {
             self.drop_routes(|route| route.oif == index && route.dst.addr().is_ipv4());
         }
@@ -1837,9 +1910,7 @@ impl Draft {
             .filter(|a| a.valid_until.is_some_and(|until| until <= now))
             .copied()
             .collect();
-        for address in ended {
-            let _ = self.remove_address(&address);
-        }
+        self.remove_addresses(&ended);
         for address in &mut self.config.addresses {
             if address.flags & address_flags::DEPRECATED == 0
                 && address.preferred_until.is_some_and(|until| until <= now)
@@ -1898,8 +1969,12 @@ fn address_routes(config: &Config, link: &Link, address: &Address) -> Vec<Route>
     };
     match address.addr {
         IpAddr::V4(_) => {
+            let primary = match address.is_secondary() {
+                true => config.primary_of(address),
+                false => *address,
+            };
             let base = Route {
-                prefsrc: Some(config.primary_of(address).addr),
+                prefsrc: Some(primary.addr),
                 ..base
             };
             let mut routes = vec![base.clone()];
