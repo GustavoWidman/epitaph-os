@@ -2,6 +2,8 @@
 
 mod common;
 
+use std::rc::Rc;
+
 use common::world::World;
 use common::{host, Tree};
 use unit::config::exec::LogRate;
@@ -17,7 +19,7 @@ use unit::name::Name;
 use unit::systemctl::{self, Call, Reply, System, Usage};
 use unit::tmpfiles::{self, path_matches, Kind, Scope};
 use unit::value::{Exit, Usec, DAY, SEC};
-use unit::zone::Zones;
+use unit::zone::{Zone, Zones};
 
 fn identity() -> Identity {
     let boot = Id::from_bytes([0xab; 16]).unwrap();
@@ -1786,4 +1788,84 @@ fn units_that_somebody_only_asks_about_are_not_kept() {
     world.start("idle@a.service");
     assert_eq!(world.state("idle@a.service"), "active (running)");
     assert!(names(&world).contains(&"side@a.service".to_string()));
+}
+
+const BERLIN: &str = "CET-1CEST,M3.5.0,M10.5.0/3";
+
+/// A file of the zone database that has nothing but the rule of Berlin.
+fn berlin_file() -> Vec<u8> {
+    let block = [
+        b"TZif2".as_slice(),
+        &[0; 15],
+        &[0; 16],
+        // One setting, and a name of four bytes with its end.
+        &[0, 0, 0, 1, 0, 0, 0, 4],
+        &[0; 6],
+        b"UTC\0",
+    ]
+    .concat();
+    [&block, &block, b"\n".as_slice(), BERLIN.as_bytes(), b"\n"].concat()
+}
+
+#[test]
+fn the_log_is_read_on_the_machines_clocks() {
+    let local = Rc::new(Zone::from_rule(BERLIN).unwrap());
+    let print = |output: &str, local: &Rc<Zone>, second: u64| {
+        let mut entry = entry("web.service", 6, "hello");
+        entry.clock.realtime = second * SEC;
+        let mut out = String::new();
+        let output = Output::parse(output).unwrap();
+        output.print_on(local, &entry, &identity(), 9, false, &mut out);
+        out.split(" box ").next().unwrap().to_string()
+    };
+    // The clocks go from 02:00 to 03:00 on 2027-03-28, and from 03:00 back
+    // to 02:00 on 2027-10-31.
+    for (second, short, iso) in [
+        (
+            1_806_195_599,
+            "Mar 28 01:59:59",
+            "2027-03-28T01:59:59+01:00",
+        ),
+        (
+            1_806_195_600,
+            "Mar 28 03:00:00",
+            "2027-03-28T03:00:00+02:00",
+        ),
+        (
+            1_824_944_399,
+            "Oct 31 02:59:59",
+            "2027-10-31T02:59:59+02:00",
+        ),
+        (
+            1_824_944_400,
+            "Oct 31 02:00:00",
+            "2027-10-31T02:00:00+01:00",
+        ),
+    ] {
+        assert_eq!(print("short", &local, second), short);
+        assert_eq!(print("short-iso", &local, second), iso);
+    }
+
+    // A date given to `--since` is of the same clocks, unless it says UTC.
+    let zones = Zones::new(|name| name.is_none().then(berlin_file));
+    let since = |text: &str| {
+        let arguments = ["--since".to_string(), text.to_string()];
+        let reading = Reading::parse(&arguments, &"0".repeat(32), 0, &zones);
+        reading.unwrap().unwrap().filter.since.unwrap() / SEC
+    };
+    assert_eq!(since("2027-03-28 01:59:59"), 1_806_195_599);
+    assert_eq!(since("2027-03-28 03:00:00"), 1_806_195_600);
+    assert_eq!(since("2027-03-28 01:00:00 UTC"), 1_806_195_600);
+    assert_eq!(since("@1806195600"), 1_806_195_600);
+
+    // A machine without a zone, or with a file that is none, reads UTC.
+    let junk: fn(Option<&str>) -> Option<Vec<u8>> = |_| Some(b"junk".to_vec());
+    for zones in [Zones::new(|_| None), Zones::new(junk)] {
+        let local = zones.local();
+        assert_eq!(print("short", local, 1_806_195_600), "Mar 28 01:00:00");
+        assert_eq!(
+            print("short-iso", local, 1_806_195_600),
+            "2027-03-28T01:00:00+00:00"
+        );
+    }
 }

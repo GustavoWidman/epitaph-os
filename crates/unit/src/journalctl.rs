@@ -1,5 +1,7 @@
 //! What `journalctl` is asked.
 
+use std::rc::Rc;
+
 use crate::calendar::{clocks, Clocks};
 use crate::config::exec::priority;
 use crate::journal::{Filter, Journal, Output};
@@ -18,6 +20,8 @@ pub struct Reading {
     pub reverse: bool,
     pub all: bool,
     pub show_cursor: bool,
+    /// The clocks of the times given and printed.
+    pub local: Rc<Zone>,
     /// Sequence numbers in cursors start at one, journal indexes at zero.
     after: Option<u64>,
 }
@@ -34,7 +38,10 @@ impl Reading {
         now: Usec,
         zones: &Zones,
     ) -> Result<Option<Reading>, String> {
-        let mut reading = Reading::default();
+        let mut reading = Reading {
+            local: zones.local().clone(),
+            ..Reading::default()
+        };
         let mut explicit_lines = false;
         let mut no_tail = false;
         let mut rest = arguments.iter().peekable();
@@ -225,8 +232,9 @@ fn after_cursor(text: &str, boot_id: &str) -> Option<u64> {
     })
 }
 
-/// Wall time in microseconds. A date is in UTC, or in the zone that ends it.
-/// The dates that `systemctl show` prints are among those it takes.
+/// Wall time in microseconds. A date is on the machine's clocks, or in the
+/// zone that ends it. The dates that `systemctl show` prints are among those
+/// it takes.
 fn since(text: &str, now: Usec, zones: &Zones) -> Option<Usec> {
     if text == "now" {
         return Some(now);
@@ -278,9 +286,8 @@ fn since(text: &str, now: Usec, zones: &Zones) -> Option<Usec> {
     if weekday.is_some_and(|day| !day.eq_ignore_ascii_case(WEEKDAYS[reading.weekday()])) {
         return None;
     }
-    let utc = Zone::utc();
     let (zone, summer) = match &clocks {
-        Clocks::Local => (&utc, None),
+        Clocks::Local => (&**zones.local(), None),
         Clocks::LocalIn { summer } => (&**zones.local(), Some(*summer)),
         Clocks::Of(_, zone) => (&**zone, None),
     };
