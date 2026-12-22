@@ -1027,6 +1027,72 @@ fn blocks_of_files_are_counted() -> Result<()> {
     Ok(())
 }
 
+/// What is free changes at once with the blocks of files and at a checkpoint
+/// with the nodes of the tree, and with nothing else. So a file that comes and
+/// goes gives all its blocks back, and what differs over a checkpoint is what
+/// the tree grew or shrank by, which other changes can have caused.
+#[test]
+fn free_blocks_follow_files_and_checkpoints() -> Result<()> {
+    let all = (Key::default(), Key(u64::MAX, u8::MAX, u64::MAX));
+    // After a checkpoint: the leaves, and those above that the next writes.
+    let nodes = |fs: &Volume<Disk>| fs.tree.leaves_of(all) + fs.tree.written(0, 0);
+    let (mut grew, mut shrank) = (false, false);
+    for seed in 1..=40 {
+        let mut rng = Rng(seed);
+        let mut fs = format_disk(Disk::default())?;
+        let (mut saved, mut given) = (nodes(&fs), 0u64);
+        let free = |fs: &Volume<Disk>, saved: usize, given: u64| {
+            let Usage { total, free, .. } = fs.usage();
+            let blocks = given.wrapping_add(fs.given()) as usize;
+            assert_eq!(total - free, saved * tree::NODE_BLOCKS as usize + blocks);
+            free
+        };
+        let mut names: Vec<Vec<u8>> = Vec::new();
+        for i in 0..400 {
+            if rng.below(3) == 0 && !names.is_empty() {
+                fs.remove(ROOT, &names.swap_remove(rng.below(names.len())))?;
+            } else {
+                let width = 8 + rng.below(80);
+                let name = format!("{i:0width$}").into_bytes();
+                let len = [100, 3000, 9000, 70_000][rng.below(4)];
+                fs.file(ROOT, &name, &vec![i as u8; rng.below(len)])?;
+                names.push(name);
+            }
+            let before = free(&fs, saved, given);
+            if rng.below(20) != 0 {
+                continue;
+            }
+            let id = fs.file(ROOT, b"counted", &vec![7; 64 * BLOCK])?;
+            fs.write(id, 64 * BLOCK, &vec![7; 192 * BLOCK])?;
+            fs.log()?;
+            assert_eq!(free(&fs, saved, given), before - 256);
+            fs.remove(ROOT, b"counted")?;
+            fs.log()?;
+            assert_eq!(free(&fs, saved, given), before);
+            match rng.below(3) {
+                0 => {
+                    fs.checkpoint()?;
+                    saved = nodes(&fs);
+                    let after = free(&fs, saved, given);
+                    grew |= after < before;
+                    shrank |= after > before;
+                }
+                // This compares the bitmaps with what has an owner as well.
+                1 => {
+                    given = given.wrapping_add(fs.given());
+                    fs = mount(fs.disk)?;
+                    // It counts what it finds in the log.
+                    given = given.wrapping_sub(fs.given());
+                    assert_eq!(free(&fs, saved, given), before);
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(grew && shrank);
+    Ok(())
+}
+
 /// A record larger than one write to the log, at the end of the ring too.
 #[test]
 fn large_records_go_in_pieces() -> Result<()> {
