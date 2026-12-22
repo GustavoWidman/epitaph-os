@@ -84,6 +84,7 @@ struct Updates {
     config: Option<Admission>,
     warnings: Vec<String>,
     passed: Option<Passed>,
+    room: Option<u64>,
     closed: bool,
 }
 
@@ -105,6 +106,7 @@ pub(super) struct Supervisor {
     starts: u64,
     last_exit: i32,
     notice: Notice,
+    room: u64,
 }
 
 impl Supervisor {
@@ -127,6 +129,7 @@ impl Supervisor {
             starts: 0,
             last_exit: 0,
             notice: Notice::default(),
+            room: 0,
         }
     }
 
@@ -227,7 +230,9 @@ impl Supervisor {
                 Response::Closed(errno) if errno > 0 => {
                     return Err(io::Error::from_raw_os_error(errno))
                 }
-                Response::Batch { acks, sync } if self.ready => {
+                Response::Batch { acks, sync, room } if self.ready => {
+                    updates.room = Some(room);
+                    self.room = room;
                     for ack in acks {
                         if ack.published && ack.errno != 0 {
                             self.controls.failure = ack.errno;
@@ -295,7 +300,7 @@ impl Supervisor {
             concat!(
                 "pid={} ready={} starts={} exit={} storage={} queued={} bytes={} flight={} ring={} ",
                 "lost={} lost_bytes={} urgent={} uncertain={} first={} last={} published={} ",
-                "synced={} errno={} warnings={} rejected={} ",
+                "synced={} errno={} warnings={} rejected={} room={} ",
                 "rotations={} spare_hits={} spare_misses={} archive_joins={} join_ns={}\n"
             ),
             self.pid.unwrap_or(0),
@@ -316,7 +321,7 @@ impl Supervisor {
             q.published,
             q.synced,
             q.last_errno,
-            self.policy.map_or(0, |p| p.warnings), self.inputs.rejected,
+            self.policy.map_or(0, |p| p.warnings), self.inputs.rejected, self.room,
             stats.rotations, stats.spare_hits, stats.spare_misses, stats.archive_joins, stats.join_ns
         )
     }
@@ -398,6 +403,9 @@ impl Init {
         }
         if let Some(policy) = updates.config {
             self.log.configure(policy, first);
+        }
+        if let Some(room) = updates.room {
+            self.log.journal.set_room(room);
         }
         for warning in updates.warnings {
             self.log.writer_notice(&self.manager, warning);

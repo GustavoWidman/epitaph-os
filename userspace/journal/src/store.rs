@@ -17,6 +17,7 @@ use crate::vacuum::{charge, filesystem, page_size, Usage};
 use crate::{Mapping, Storage, WriteError, Writer};
 use unit::journal::{Id, Origin};
 use unit::manager::Clock;
+use unit::value::SEC;
 
 const MAX_USERS: usize = 64;
 // One older fence and its successor can run together. Each keeps a
@@ -63,6 +64,8 @@ pub struct Store {
     stats: RotationStats,
     timer: Timer,
     usage: Option<(Usage, SystemTime)>,
+    /// How much the files may still grow by, and when that was found out.
+    room: Option<(u64, u64)>,
     acl_warning: Option<io::Error>,
     pub sealing_keys: bool,
 }
@@ -138,6 +141,7 @@ impl Store {
             stats: RotationStats::default(),
             timer: Timer::default(),
             usage: None,
+            room: None,
             acl_warning: None,
             sealing_keys,
         };
@@ -186,7 +190,32 @@ impl Store {
         let usage = self.dir.vacuum(&self.metrics, now, retention, |_| false)?;
         self.timer.vacuum = usage.next_expiry;
         self.usage = Some((usage, self.dir.fd.metadata()?.modified()?));
+        self.room = None;
         Ok(())
+    }
+
+    /// How many bytes the files may still grow by. As with journald, that is
+    /// looked up every 30 seconds and after files have been removed.
+    pub fn room(&mut self, now: u64) -> u64 {
+        const MAX_AGE: u64 = 30 * SEC;
+        let known = self
+            .room
+            .filter(|&(_, at)| now.saturating_sub(at) < MAX_AGE);
+        let (room, _) = known.unwrap_or_else(|| {
+            let room = self.measure_room().unwrap_or(0);
+            *self.room.insert((room, now))
+        });
+        room
+    }
+
+    fn measure_room(&mut self) -> io::Result<u64> {
+        self.check_directory()?;
+        let used = match &self.usage {
+            Some((usage, _)) => usage.used,
+            None => self.dir.usage()?.used,
+        };
+        let available = filesystem(&self.dir.fd)?.1;
+        Ok(self.metrics.limit(used, available).saturating_sub(used))
     }
 
     // Only the writer creates and grows active files. Invalidate cached
