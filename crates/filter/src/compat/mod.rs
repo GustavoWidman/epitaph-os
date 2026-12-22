@@ -16,6 +16,7 @@ use crate::{
 mod bridge;
 mod connlimit;
 mod matches;
+mod mss;
 mod recent;
 mod set;
 mod targets;
@@ -230,7 +231,7 @@ impl Info {
                     || flags & 8 != 0 && from(PREROUTING | INPUT)
             }
             // Clamping to the path MTU before the route is known.
-            "TCPMSS" => fields.u16(0) == 0xffff && from(!(FORWARD | OUTPUT | POSTROUTING)),
+            "TCPMSS" => fields.u16(0) == mss::OF_PATH && from(!(FORWARD | OUTPUT | POSTROUTING)),
             // The port out of locally sent packets that are not bridged.
             "physdev" => {
                 const OUT: u8 = 2;
