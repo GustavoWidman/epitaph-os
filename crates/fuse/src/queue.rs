@@ -640,15 +640,27 @@ impl<T: Clone> Queue<T> {
         }
     }
 
-    /// Stops waiting for a request.
+    /// Stops waiting for a request. A server that has it hears that nobody
+    /// wants the answer.
     pub fn abandon(&mut self, key: u64) -> Abandoned {
-        let Some(entry) = self.entries.get_mut(&key) else {
+        let Some(entry) = self.entries.get(&key) else {
             return Abandoned::Ended;
         };
         if matches!(entry.stage, Stage::Held | Stage::Pending(_)) {
             self.end(key, Err(Errno::EINTR));
             return Abandoned::Unsent;
         }
+        if !entry.interrupted {
+            self.interrupt(key);
+        }
+        self.disown(key)
+    }
+
+    /// Stops waiting for a request that the server is to get all the same.
+    pub fn disown(&mut self, key: u64) -> Abandoned {
+        let Some(entry) = self.entries.get_mut(&key) else {
+            return Abandoned::Ended;
+        };
         if !entry.is_orphan() {
             self.orphans += 1;
         }
@@ -866,6 +878,16 @@ mod tests {
             InHeader::read(&header).unwrap().unique
         }
 
+        /// Reads which request the server is to give up, if it is told that
+        /// next.
+        fn interrupted(&mut self) -> Option<u64> {
+            self.interrupts.first()?;
+            let Ok(Some(Taken::Message(bytes))) = self.take(ROOM) else {
+                panic!("no interrupt");
+            };
+            Some(InterruptIn::read(&bytes[InHeader::SIZE..])?.unique)
+        }
+
         fn reply(&mut self, device: u32, unique: u64, error: i32, body: usize) -> Reply {
             let len = OutHeader::SIZE + body;
             let header = OutHeader {
@@ -925,6 +947,19 @@ mod tests {
     }
 
     #[test]
+    fn a_disowned_request_still_arrives() {
+        let (mut queue, device) = queue();
+        let key = queue.put(7, CALL);
+        assert_eq!(queue.disown(key), Abandoned::Orphan);
+        queue.check();
+        assert_eq!(queue.read(device), key);
+        queue.reply(device, key, 0, 80).unwrap();
+        assert_eq!(queue.finish(key, Ok(())), Ok(ended(7, true, Ok(()))));
+        assert_eq!(queue.disown(key), Abandoned::Ended);
+        queue.check();
+    }
+
+    #[test]
     fn answers_that_do_not_fit() {
         let (mut queue, device) = queue();
         for (error, body) in [(0, 79), (0, 81), (0, 0), (-2, 1)] {
@@ -977,12 +1012,42 @@ mod tests {
         let key = queue.put(2, CALL);
         let unique = queue.read(device);
         assert_eq!(queue.abandon(key), Abandoned::Orphan);
+        assert_eq!(queue.interrupted(), Some(unique));
         assert_eq!(queue.abandon(key), Abandoned::Orphan);
+        assert_eq!(queue.interrupted(), None);
         queue.check();
         assert_eq!(queue.waiting(), 1);
         assert!(queue.reply(device, unique, 0, 80).is_ok());
         assert_eq!(queue.finish(key, Ok(())), Ok(ended(2, true, Ok(()))));
         queue.check();
+    }
+
+    #[test]
+    fn a_killed_caller_asks_the_server_to_stop() {
+        let (mut queue, device) = queue();
+        // While a reader copies the request, after the server has it, and after
+        // it heard of another signal.
+        let reading = queue.put(1, CALL);
+        let Some(Taken::Request { .. }) = queue.take(ROOM).unwrap() else {
+            panic!("no request");
+        };
+        assert_eq!(queue.abandon(reading), Abandoned::Orphan);
+        assert_eq!(queue.interrupted(), None);
+        assert_eq!(queue.copied(reading, device, true), Ok(None));
+        assert_eq!(queue.interrupted(), Some(reading));
+
+        let told = queue.put(2, CALL);
+        let unique = queue.read(device);
+        queue.interrupt(told);
+        assert_eq!(queue.interrupted(), Some(unique));
+        assert_eq!(queue.abandon(told), Abandoned::Orphan);
+        assert_eq!(queue.interrupted(), None);
+
+        // What the server is to do all the same is not taken back.
+        let stays = queue.put(3, CALL);
+        queue.read(device);
+        assert_eq!(queue.disown(stays), Abandoned::Orphan);
+        assert_eq!(queue.interrupted(), None);
     }
 
     #[test]
@@ -1004,6 +1069,7 @@ mod tests {
             let key = queue.put(0, CALL);
             last = queue.read(device);
             queue.abandon(key);
+            assert_eq!(queue.interrupted(), Some(last));
         }
         assert_eq!(queue.ready(false), Ok(false));
         assert!(queue.reply(device, last, -5, 0).is_ok());
