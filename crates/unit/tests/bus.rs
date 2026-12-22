@@ -392,6 +392,16 @@ fn socket_addresses_and_connections() {
 }
 
 #[test]
+fn a_socket_the_manager_provides_has_an_empty_list_of_addresses() {
+    let mut world = World::new(&[]);
+    let loader = world.tree.loader().providing(&["own.socket"]);
+    world.manager = unit::manager::Manager::new(loader, world.clock, 7);
+    world.start("own.socket");
+    let socket = unit(&world, "own.socket", "Socket");
+    assert_eq!(socket["Listen"], Array("(ss)".into(), Vec::new()));
+}
+
+#[test]
 fn timer_clocks_are_distinct() {
     let mut world = World::new(&[
         (

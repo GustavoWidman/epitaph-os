@@ -451,6 +451,11 @@ fn service(entry: &Entry, view: View, all: &mut Vec<Property>) {
 
 fn socket(entry: &Entry, view: View, all: &mut Vec<Property>) {
     let (Body::Socket(socket), State::Socket(state)) = (&entry.unit.body, &entry.state) else {
+        // One the manager provides has no addresses of its own, and
+        // `list-sockets` asks for them of every socket.
+        if view == View::Bus {
+            all.push(property("Listen", Value::Array("(ss)".into(), Vec::new())));
+        }
         return;
     };
     if view == View::Bus {
