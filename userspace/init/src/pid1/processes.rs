@@ -1,8 +1,27 @@
 //! What `/proc` says of a process.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
 
+use unit::journal::Process;
 use unit::manager::Pid;
+
+/// How much of its arguments every entry of a process has.
+const ARGUMENTS: u64 = 4096;
+
+/// The program of a process as the journal has it.
+pub fn describe(pid: Pid) -> Process {
+    let mut process = Process::default();
+    let comm = fs::read(format!("/proc/{pid}/comm")).unwrap_or_default();
+    let exe = fs::read_link(format!("/proc/{pid}/exe")).unwrap_or_default();
+    let mut arguments = Vec::new();
+    if let Ok(file) = File::open(format!("/proc/{pid}/cmdline")) {
+        let _ = file.take(ARGUMENTS).read_to_end(&mut arguments);
+    }
+    process.set_program(&comm, exe.as_os_str().as_bytes(), &arguments);
+    process
+}
 
 /// The name of the program a process runs, as the kernel has it.
 pub fn program(pid: Pid) -> Option<String> {

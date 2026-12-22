@@ -1,7 +1,8 @@
 //! Decode requests accompany exactly one descriptor. The child owns the
 //! full input, and projects one entry at a time to the admission loop.
 use super::*;
-use unit::journal::{Entry, SourceTime, LINE_MAX};
+use std::rc::Rc;
+use unit::journal::{Description, Entry, Process, SourceTime, LINE_MAX};
 
 const DECODE: u16 = 7;
 const PROJECT: u16 = 8;
@@ -14,7 +15,7 @@ pub enum Passed {
         token: u64,
         sender: Sender,
         source: SourceTime,
-        unit: String,
+        known: Description,
     },
     Project {
         token: u64,
@@ -40,7 +41,7 @@ impl Passed {
                 token,
                 sender,
                 source,
-                unit,
+                known,
             } => {
                 let mut v = start(DECODE);
                 v.extend(token.to_le_bytes());
@@ -53,7 +54,10 @@ impl Passed {
                     0
                 };
                 v.extend(stamp.to_le_bytes());
+                let unit = known.unit.as_deref().unwrap_or_default();
+                v.push(unit.len() as u8);
                 v.extend(unit.as_bytes());
+                known.process.encode(&mut v);
                 v
             }
             Self::Project {
@@ -113,7 +117,10 @@ impl Passed {
                 let uid = u32::from_le_bytes(array(&mut data)?);
                 let gid = u32::from_le_bytes(array(&mut data)?);
                 let time = u64::from_le_bytes(array(&mut data)?);
-                if pid <= 0 || data.len() > 255 {
+                let [n] = array(&mut data)?;
+                let unit = text(take(&mut data, n as usize)?)?;
+                let process = Process::decode(data).ok_or_else(invalid)?;
+                if pid <= 0 {
                     return Err(invalid());
                 }
                 let source = if time == 0 {
@@ -125,7 +132,10 @@ impl Passed {
                     token,
                     sender: Sender { pid, uid, gid },
                     source,
-                    unit: text(data)?,
+                    known: Description {
+                        unit: (!unit.is_empty()).then(|| Rc::from(unit)),
+                        process: process.into(),
+                    },
                 }));
             }
             PROJECT => {

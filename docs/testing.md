@@ -783,6 +783,8 @@ A shell script `userspace/tests/services/<name>.sh` is the test `services::<name
 
 `services::stalled` stops the journal's writer and later kills one with a full queue, while a service prints 40,000 lines. The service has to wait, for at most five seconds at a time, and the manager has to start another service meanwhile. The files then have to say how much was lost, and the next sync has to fail once.
 
+`nixos::journal_sender` writes from a service, from `logger` and from a unit of a user's own manager and has `journalctl` find each entry by its program, command line, slice, cgroup and invocation. `nixos-systemd::journal_sender` expects the same of journald.
+
 `services::tmpfiles_race` runs six `systemd-tmpfiles --create` on one configuration of 1200 directories, FIFOs, links and files at once and checks that all succeed.
 
 `services::directories` starts a service with a `RuntimeDirectory=` 200 times while another program of the same user looks for a file in that directory. The program may find nothing there, but must never be refused.

@@ -255,7 +255,7 @@ fn first_policy_filters_pending_records_without_renumbering() {
 #[test]
 fn passed_records_have_bounded_tokens_and_ordered_decisions() {
     use journal::handoff::Passed;
-    use unit::journal::SourceTime;
+    use unit::journal::{Description, Process, SourceTime};
     let sender = Sender {
         pid: 40,
         uid: 1002,
@@ -265,12 +265,17 @@ fn passed_records_have_bounded_tokens_and_ordered_decisions() {
         realtime: 100,
         monotonic: 11,
     };
+    let mut process = Process::default();
+    process.set_program(b"cat\n", b"/bin/cat", b"cat\0");
     for message in [
         Passed::Decode {
             token: 1,
             sender,
             source: SourceTime::Socket(86),
-            unit: "foo.service".into(),
+            known: Description {
+                unit: Some("foo.service".into()),
+                process: process.into(),
+            },
         },
         Passed::Project {
             token: 1,
