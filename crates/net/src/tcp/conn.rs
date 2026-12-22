@@ -696,6 +696,7 @@ impl Connection {
     /// Takes in the next bytes of the peer, which handed them over.
     pub fn take_over(&mut self, now: Instant, bytes: Bytes) {
         let length = bytes.len();
+        self.receive.limit(self.config.receive_buffer);
         self.receive.push(bytes);
         self.rcv_nxt = self.rcv_nxt + length;
         self.rcv_adv = self.rcv_adv.max(self.rcv_nxt + self.window_space());
@@ -1354,6 +1355,7 @@ impl Connection {
             self.rcv_mss = self.rcv_mss.max(length.min(self.adv_mss));
             let in_order = seq == self.rcv_nxt;
             let had_gap = self.receive.has_gap();
+            self.receive.limit(self.config.receive_buffer);
             let moved = self.receive.insert(self.rcv_nxt, seq, payload);
             if !in_order {
                 out.count(if self.receive.dropped() {
