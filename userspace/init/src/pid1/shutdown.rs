@@ -60,7 +60,12 @@ pub fn end(action: EmergencyAction, log: &mut Log, manager: &Units) -> ! {
     // SAFETY: no pointers. The kernel does not return from it, unless it
     // cannot do what it is asked, when nothing is left to do but wait.
     unsafe {
-        libc::reboot(command);
+        match command {
+            libc::RB_AUTOBOOT => sys::restart(),
+            _ => {
+                libc::reboot(command);
+            }
+        }
         loop {
             libc::pause();
         }

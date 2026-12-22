@@ -816,3 +816,28 @@ pub fn ambient_capabilities() -> u64 {
     }
     mask
 }
+
+/// Where `reboot ARG` and `systemctl --reboot-argument=` leave the word for
+/// the kernel, as systemd's do.
+pub const REBOOT_PARAMETER: &str = "/run/systemd/reboot-param";
+
+/// Starts the machine again, with the word left for the kernel if there is
+/// one. Returns if the kernel refuses.
+pub fn restart() {
+    let text = std::fs::read_to_string(REBOOT_PARAMETER).unwrap_or_default();
+    let parameter = text.lines().next().filter(|line| !line.is_empty());
+    if let Some(parameter) = parameter.and_then(|line| CString::new(line).ok()) {
+        // SAFETY: the pointer is of a string that outlives the call.
+        unsafe {
+            libc::syscall(
+                libc::SYS_reboot,
+                libc::LINUX_REBOOT_MAGIC1,
+                libc::LINUX_REBOOT_MAGIC2,
+                libc::LINUX_REBOOT_CMD_RESTART2,
+                parameter.as_ptr(),
+            )
+        };
+    }
+    // SAFETY: no pointers.
+    unsafe { libc::reboot(libc::RB_AUTOBOOT) };
+}
