@@ -67,11 +67,20 @@ fn check_plain(path: &str) {
     check_file(path, &one, &one);
     check_file(path, &one, &other);
 
+    // One open file reads and writes at the same position.
+    must(fs::write(path, bytes()), "the file");
+    must((&one).seek(SeekFrom::Start(100)), "a seek");
+    let fd = one.as_raw_fd() as u64;
+    let sent = call(Sys::sendfile, [fd, fd, 0, 2 * LEN as u64]);
+    expect(sent, Ok(LEN as u64 - 100), "what sendfile sent");
+    let position = must((&one).stream_position(), "the position");
+    expect(position, LEN as u64, "the position after it");
+    expect(must(fs::read(path), "the file") == bytes(), true, "it");
+
     // A range in the page that it is copied to.
     must(fs::write(path, bytes()), "the file");
     let (mut from, mut to) = (500i64, 200i64);
     let offsets = [&raw mut from as u64, &raw mut to as u64];
-    let fd = one.as_raw_fd() as u64;
     let copied = call(
         Sys::copy_file_range,
         [fd, offsets[0], fd, offsets[1], 300, 0],
