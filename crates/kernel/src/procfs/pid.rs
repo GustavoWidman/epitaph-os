@@ -560,8 +560,8 @@ pub(super) fn read(pid: Pid, file: File, view: &PidNs, opener: &Cred) -> Result<
             };
             Ok(says.into())
         }
-        File::Stat => stat(pid, Scope::Process, view).map(String::into_bytes),
-        File::ThreadStat => stat(pid, Scope::Thread, view).map(String::into_bytes),
+        File::Stat => stat(pid, Scope::Process, view),
+        File::ThreadStat => stat(pid, Scope::Thread, view),
         File::Statm => {
             let sizes = mm(pid).map(|mm| Sizes::of(&mm)).unwrap_or_default();
             Ok(sizes.statm().into_bytes())
@@ -769,7 +769,7 @@ fn io(events: Events) -> Vec<u8> {
 
 /// `stat` of a process, or of one thread alone. Every process has this much
 /// to show, one that has ended too.
-fn stat(pid: Pid, scope: Scope, view: &PidNs) -> Result<String> {
+fn stat(pid: Pid, scope: Scope, view: &PidNs) -> Result<Vec<u8>> {
     let process = &process(pid)?;
     let own_task = process.thread(pid);
     let task = speaker(process, pid);
@@ -780,7 +780,6 @@ fn stat(pid: Pid, scope: Scope, view: &PidNs) -> Result<String> {
     let scheduling = task.as_ref().map(|task| task.scheduling());
     let scheduling = scheduling.unwrap_or(Scheduling::DEFAULT);
     let (nice, realtime) = (i32::from(scheduling.nice), i32::from(scheduling.priority));
-    let comm = String::from_utf8_lossy(&comm(process, own_task.as_ref())).into_owned();
     let sizes = mm.as_deref().map(Sizes::of).unwrap_or_default();
     let resident = sizes.resident();
     // Where a process keeps things is not for everyone to know.
@@ -808,9 +807,12 @@ fn stat(pid: Pid, scope: Scope, view: &PidNs) -> Result<String> {
         }
         None => (0, -1),
     };
-    let mut out = format!(
-        "{} ({comm}) {} {} {} {} {terminal} {foreground} {} {} {} {} {} {} {} {} {} {} {nice} {threads} 0 {start} {} {resident}",
-        number(process, pid, view),
+    let mut out = Lines::default();
+    let _ = write!(out, "{} (", number(process, pid, view));
+    out.push_bytes(&comm(process, own_task.as_ref()));
+    let _ = write!(
+        out,
+        ") {} {} {} {} {terminal} {foreground} {} {} {} {} {} {} {} {} {} {} {nice} {threads} 0 {start} {} {resident}",
         thread::state(process, own_task.as_ref()).0,
         process.ppid(view),
         view.shown(group.pgid),
@@ -840,7 +842,7 @@ fn stat(pid: Pid, scope: Scope, view: &PidNs) -> Result<String> {
         env.start,
         env.end,
     );
-    Ok(out)
+    Ok(out.into_bytes())
 }
 
 /// Like [`stat`], for a process that has ended too, without what went then.

@@ -4,7 +4,9 @@
 use std::ffi::{CString, OsStr};
 use std::fs::{self, File};
 use std::os::fd::AsRawFd;
+use std::os::linux::net::SocketAddrExt;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::{SocketAddr, UnixListener};
 use std::path::{Path, PathBuf};
 
 use cases::fail;
@@ -29,6 +31,7 @@ fn main() {
         for name in names() {
             mounts(&name);
             process(&name);
+            sockets(&name);
             maps(&name);
         }
     });
@@ -141,6 +144,27 @@ fn process(name: &[u8]) {
         }
     }
     has("/proc/self/status", &[b"Name:\t", &shown, b"\nUmask:"]);
+    // These have the name alone or between brackets, where nothing is escaped.
+    has("/proc/self/comm", &[name, b"\n"]);
+    has("/proc/self/stat", &[b" (", name, b") "]);
+}
+
+/// Sockets bound to `name` as a path and as an abstract name.
+fn sockets(name: &[u8]) {
+    let path = place(name);
+    let bound = must(UnixListener::bind(&path), "bind");
+    has(
+        "/proc/self/net/unix",
+        &[b" ", path.as_os_str().as_bytes(), b"\n"],
+    );
+    drop(bound);
+    must(fs::remove_file(&path), "rm");
+
+    let abstracted = [b"escaped\0", name].concat();
+    let address = must(SocketAddr::from_abstract_name(&abstracted), "an address");
+    let bound = must(UnixListener::bind_addr(&address), "bind");
+    has("/proc/self/net/unix", &[b" @escaped@", name, b"\n"]);
+    drop(bound);
 }
 
 /// A mapping of a file called `name`.

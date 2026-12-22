@@ -25,7 +25,6 @@
 use alloc::{
     collections::{btree_map::Entry, BTreeMap, VecDeque},
     format,
-    string::String,
     sync::{Arc, Weak},
     vec::Vec,
 };
@@ -55,6 +54,7 @@ use crate::{
         signal::{self, Restart, SI_USER},
         Process,
     },
+    procfs::Lines,
     sched,
     stamp::Stamps,
     sync::IrqSpinLock,
@@ -1922,9 +1922,10 @@ impl Socket {
 }
 
 /// `/proc/net/unix`
-pub fn proc_unix(net: &Net) -> String {
+pub fn proc_unix(net: &Net) -> Vec<u8> {
     const ACCEPTS: u32 = 1 << 16;
-    let mut out = String::from("Num       RefCount Protocol Flags    Type St Inode Path\n");
+    let mut out = Lines::default();
+    out.push("Num       RefCount Protocol Flags    Type St Inode Path\n");
     for socket in sockets(net) {
         let shown = socket.shown();
         let flags = if shown.state == Shown::LISTENING {
@@ -1950,16 +1951,19 @@ pub fn proc_unix(net: &Net) -> String {
         match &shown.address {
             Address::Unnamed => {}
             Address::Path(path) => {
-                let _ = write!(out, " {}", String::from_utf8_lossy(path));
+                out.push(" ");
+                out.push_bytes(path);
             }
             Address::Abstract(name) => {
-                let name = String::from_utf8_lossy(name).replace('\0', "@");
-                let _ = write!(out, " @{name}");
+                out.push(" @");
+                for &byte in name.iter() {
+                    out.push_bytes(&[if byte == 0 { b'@' } else { byte }]);
+                }
             }
         }
-        out.push('\n');
+        out.push("\n");
     }
-    out
+    out.into_bytes()
 }
 
 impl Drop for Socket {

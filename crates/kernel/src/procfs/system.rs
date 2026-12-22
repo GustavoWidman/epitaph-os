@@ -148,11 +148,13 @@ pub(super) enum NetText {
     /// With the users that things belong to, as a user namespace names them:
     /// that of who opened the file.
     Named(fn(&Net, &UserNs) -> String),
+    /// With names that need not be UTF-8.
+    Bytes(fn(&Net) -> Vec<u8>),
 }
 
 /// The files of `/proc/<pid>/net`.
 pub(super) static NET: [NetFile; 33] = {
-    use NetText::{Named, Plain};
+    use NetText::{Bytes, Named, Plain};
     [
         ("anycast6", Plain(netdev::proc::anycast6)),
         ("arp", Plain(netdev::proc::arp)),
@@ -189,7 +191,7 @@ pub(super) static NET: [NetFile; 33] = {
         ("tcp6", Named(inet::proc::tcp6)),
         ("udp", Named(inet::proc::udp4)),
         ("udp6", Named(inet::proc::udp6)),
-        ("unix", Plain(unix::proc_unix)),
+        ("unix", Bytes(unix::proc_unix)),
     ]
 };
 
