@@ -518,6 +518,8 @@ pub struct Tables {
     v6: Rules,
     /// Some route was for a type of service, or had several hops.
     particular: bool,
+    /// Some IPv4 route to this machine was not for an address it has.
+    local: bool,
 }
 
 impl Default for Tables {
@@ -534,7 +536,14 @@ impl Tables {
             v4: Rules::new(false),
             v6: Rules::new(true),
             particular: false,
+            local: false,
         }
+    }
+
+    /// Whether the addresses of this machine do not tell which IPv4 sources
+    /// may be, so that the route to a source has to be looked at.
+    pub fn decide_sources(&self) -> bool {
+        self.local || self.v4.are_custom()
     }
 
     /// Whether a packet's destination, and the interface it is bound to, are
@@ -632,6 +641,7 @@ impl Tables {
         let (id, dst) = (route.table, route.dst);
         // IPv6 makes one route with several hops of routes with one.
         self.particular |= route.tos != 0 || !route.several().is_empty();
+        self.local |= !v6 && route.kind == Kind::Local && route.protocol != protocol::KERNEL;
         let list = self.at(id, dst);
         let start = list.partition_point(|r| r.order() < route.order());
         let end = list.partition_point(|r| r.order() <= route.order());
@@ -904,6 +914,26 @@ mod tests {
         assert_eq!(v6_net.addr(), v6("fec0::"));
         assert!(Prefix::new(v6("fec0::1"), 128).is_some());
         assert_eq!(Prefix::new(v6("fec0::1"), 129), None);
+    }
+
+    #[test]
+    fn custom_rules_and_local_routes_decide_sources() {
+        let mut tables = dhcp_table();
+        assert!(!tables.decide_sources());
+        let added = Rule::new(100, Action::Lookup(table::MAIN));
+        tables.rules_mut(true).add(added.clone());
+        assert!(!tables.decide_sources());
+        tables.rules_mut(false).add(added.clone());
+        tables.rules_mut(false).remove(|rule| *rule == added);
+        assert!(tables.decide_sources());
+
+        let mut tables = dhcp_table();
+        let route = Route {
+            protocol: protocol::STATIC,
+            ..local(v4(10, 0, 3, 1), 1)
+        };
+        tables.insert(route, Insert::ADD).unwrap();
+        assert!(tables.decide_sources());
     }
 
     #[test]
