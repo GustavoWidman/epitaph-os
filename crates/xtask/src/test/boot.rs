@@ -823,6 +823,11 @@ impl Session {
             output.push_str(&format!("\n{heading}\n{report}"));
             tail.push_str(&format!("\n{}", summary.trim_end()));
         }
+        if let Some(report) = hang::describe_tests(&output, &kernel) {
+            let report = format!("Tests of {} that took too long:\n{report}", boot.name());
+            println!("{report}");
+            output.push_str(&format!("\n{report}"));
+        }
         let _ = fs::write(log, &output);
 
         let stopped = stopped.map_err(|stop| match stop {
