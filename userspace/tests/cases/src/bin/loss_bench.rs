@@ -16,7 +16,6 @@ use cases::namespaces::must;
 use cases::networks::Machine;
 use cases::tunnel::{Tunnel, IFF_NO_PI, IFF_TUN};
 
-const STREAM_BYTES: usize = 64 << 20;
 const CHUNK: usize = 64 << 10;
 /// Of so many packets one is lost or late.
 const ONE_OF: u64 = 100;
@@ -71,8 +70,10 @@ fn stream(fault: Fault) -> f64 {
                 }
             }
         });
+        // An emulated machine takes many times as long.
+        let length = if cases::emulated() { 8 << 20 } else { 64 << 20 };
         let chunk = vec![0x5a; CHUNK];
-        for _ in 0..STREAM_BYTES / CHUNK {
+        for _ in 0..length / CHUNK {
             must(sender.write_all(&chunk), "write");
         }
         drop(sender);
