@@ -325,9 +325,23 @@ pub fn set_scheduling(
     task: &Arc<Task>,
     change: impl FnOnce(Scheduling) -> Result<Scheduling, Errno>,
 ) -> Result<(), Errno> {
-    reclass(task, change)?;
+    {
+        let _waking = task.wake_lock.lock();
+        let new = change(task.scheduling())?;
+        reclass(task, new, task.lent());
+    }
     lift_limits(task);
     Ok(())
+}
+
+/// Lends `task` `rank` from here on, which it runs with if its own is lower,
+/// or takes back what it was lent for [`Rank::NOTHING`]. It keeps its policy.
+pub fn lend(task: &Arc<Task>, rank: Rank) {
+    {
+        let _waking = task.wake_lock.lock();
+        reclass(task, task.scheduling(), rank);
+    }
+    lift_limits(task);
 }
 
 /// Wakes `task` if it waits for its group to get time and is real-time, which
@@ -339,19 +353,17 @@ fn lift_limits(task: &Arc<Task>) {
     }
 }
 
-fn reclass(
-    task: &Arc<Task>,
-    change: impl FnOnce(Scheduling) -> Result<Scheduling, Errno>,
-) -> Result<(), Errno> {
-    let _waking = task.wake_lock.lock();
-    let old = task.scheduling();
-    let new = change(old)?;
+/// Has `task` run as `new` says, or with the rank it is `lent` if that is
+/// higher. The caller has its `wake_lock`.
+fn reclass(task: &Arc<Task>, new: Scheduling, lent: Rank) {
+    let (old, was) = (task.scheduling(), task.rank());
+    let rank = new.rank().max(lent);
     let turns = |scheduling: Scheduling| scheduling.policy == Policy::RoundRobin;
     let shares = |scheduling: Scheduling| cgroup::cpu::shares(scheduling.nice.into());
-    let weighs = !new.rank().is_realtime() && shares(new) != shares(old);
-    if (new.rank(), turns(new)) == (old.rank(), turns(old)) && !weighs {
-        task.store_scheduling(new);
-        return Ok(());
+    let weighs = !rank.is_realtime() && shares(new) != shares(old);
+    if (rank, turns(new)) == (was, turns(old)) && !weighs {
+        task.store_scheduling(new, lent);
+        return;
     }
     loop {
         let cpu = percpu::get(task.cpu()).expect("task belongs to a CPU that is not up");
@@ -372,11 +384,10 @@ fn reclass(
         }
         // Only ordinary tasks count as busy.
         task.busy.store(false, Ordering::Relaxed);
-        task.store_scheduling(new);
+        task.store_scheduling(new, lent);
         task.standing.reweigh(shares(old), shares(new));
         task.begin_turn();
         if runs {
-            let rank = new.rank();
             sched.join(task);
             cpu.set_rank(cpu.rank(), rank);
             if rank.is_realtime() && !sched.queue.is_empty() {
@@ -406,6 +417,6 @@ fn reclass(
             );
         }
         starving.tell_here();
-        return Ok(());
+        return;
     }
 }

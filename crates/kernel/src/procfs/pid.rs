@@ -11,7 +11,11 @@ use core::{
 use abi::{Errno, OpenFlags, Signal};
 use cred::{Capability, Cred, Extent, IdKind, UserNs};
 use vfs::{Access, FdTable, MountNs, OpenFile, Result};
-use ::{cgroup::number as numeral, coredump::Filter, sched::Scheduling};
+use ::{
+    cgroup::number as numeral,
+    coredump::Filter,
+    sched::{Rank, Scheduling},
+};
 
 use super::{
     memory::Sizes,
@@ -843,6 +847,8 @@ fn stat(pid: Pid, scope: Scope, view: &PidNs) -> Result<Vec<u8>> {
     let scheduling = task.as_ref().map(|task| task.scheduling());
     let scheduling = scheduling.unwrap_or(Scheduling::DEFAULT);
     let (nice, realtime) = (i32::from(scheduling.nice), i32::from(scheduling.priority));
+    // With what it is lent, unlike the last fields.
+    let rank = task.as_ref().map_or(Rank::ORDINARY, |task| task.rank());
     let sizes = mm.as_deref().map(Sizes::of).unwrap_or_default();
     let resident = sizes.resident();
     // Where a process keeps things is not for everyone to know.
@@ -889,9 +895,9 @@ fn stat(pid: Pid, scope: Scope, view: &PidNs) -> Result<Vec<u8>> {
         user_hz_ticks(own.time.system),
         user_hz_ticks(children.time.user),
         user_hz_ticks(children.time.system),
-        match realtime {
+        match rank.priority() {
             0 => 20 + nice,
-            _ => -1 - realtime,
+            priority => -1 - i32::from(priority),
         },
         sizes.mapped * PAGE_SIZE as u64,
     );

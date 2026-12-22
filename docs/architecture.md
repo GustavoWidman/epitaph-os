@@ -266,6 +266,8 @@ Real-time tasks wait in a queue of their own for each CPU, which goes before the
 
 A task of `SCHED_IDLE` runs when its control group has nothing else to run there, for a millisecond at a time, and when it has waited for 341 ms, which is the share of a task of weight 3 next to one of 1024. It counts as no load for other CPUs to take over.
 
+A task that has a futex which a real-time task waits for with `FUTEX_LOCK_PI` runs with the rank of that one until it lets go of it, if its own is lower. It then waits in the real-time queue, also when its control group has no time left. Its policy, its nice value and what its children get stay as they are, and `/proc/<pid>/stat` shows the rank it has. An ordinary waiter lends nothing, where Linux lends its nice value.
+
 The `sched` crate has what needs no kernel: the rules on who may set which policy within `RLIMIT_RTPRIO` and `RLIMIT_NICE`, what `SCHED_RESET_ON_FORK` leaves to a child, the real-time queue, when the others get their turn, and the lines of tasks that wait for a lock. `SCHED_DEADLINE` and clamps on utilization are refused.
 
 ## TLB shootdown
