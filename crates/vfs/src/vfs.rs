@@ -885,8 +885,8 @@ impl Vfs {
             return Err(Errno::EROFS);
         }
         let walk = self.walk(caller);
-        let _changing = parent.dir.start_change()?;
-        let _namespace = self.namespace.lock();
+        let changing = parent.dir.start_change()?;
+        let namespace = self.namespace.lock();
         let child = walk.step(&parent.dir, &name)?;
         let is_dir = child.is_dir();
         let wrong_type = match (remove_dir, is_dir) {
@@ -914,12 +914,19 @@ impl Vfs {
             }
             parent.dir.dentry.detach(&child.dentry);
         }
-        self.mounts.unmount_from(&child);
+        let covered = child.dentry.may_be_mountpoint().then(|| child.clone());
         let event = WatchMask::IN_DELETE | inotify::kind(child.file_type());
         // The watches on a file nobody has open end before the directory's
         // hear that its name is gone.
         drop(child);
         inotify::entry(&**parent.dir.inode(), event, &name);
+        // The last mount of another filesystem may take long to go, and a
+        // freeze of this one does not wait for it.
+        drop(namespace);
+        drop(changing);
+        if let Some(covered) = covered {
+            self.mounts.unmount_from(&covered);
+        }
         Ok(())
     }
 
@@ -987,7 +994,7 @@ impl Vfs {
             return Err(Errno::EROFS);
         }
         let walk = self.walk(caller);
-        let _changing = old.dir.start_change()?;
+        let changing = old.dir.start_change()?;
         // What fails here fails again below, in the order errors have.
         let ready = |from: &Parent, name, to: &Parent, new_name| {
             let moved = walk.step(&from.dir, name)?;
@@ -1002,7 +1009,7 @@ impl Vfs {
         if mode == RenameMode::Exchange {
             let _ = ready(&new, new_name, &old, old_name);
         }
-        let _namespace = self.namespace.lock();
+        let namespace = self.namespace.lock();
         let source = walk.step(&old.dir, old_name)?;
         let target = match walk.step(&new.dir, new_name) {
             Ok(target) => Some(target),
@@ -1111,13 +1118,16 @@ impl Vfs {
                 (false, false) => adopt(),
             }
         }
-        if let Some(replaced) = replaced {
-            self.mounts.unmount_from(replaced);
-        }
         let (from, to) = ((&old.dir, &old_name[..]), (&new.dir, &new_name[..]));
         tell_move(&source, from, to, replaced);
         if let Some(exchanged) = exchanged {
             tell_move(exchanged, to, from, None);
+        }
+        // As in `unlinkat`.
+        drop(namespace);
+        drop(changing);
+        if let Some(replaced) = replaced {
+            self.mounts.unmount_from(replaced);
         }
         Ok(())
     }

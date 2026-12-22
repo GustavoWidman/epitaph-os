@@ -623,6 +623,18 @@ impl Mount {
         Some(at)
     }
 
+    /// Takes `other` off its place, which is returned, and puts the mount
+    /// there. Who removes the name of the place meanwhile sees a mount on it
+    /// all the time, and so takes the one off that is there in the end.
+    pub(crate) fn replace(self: &Arc<Self>, other: &Mount) -> Option<Path> {
+        let at = other.mountpoint()?;
+        at.dentry.count_mount(true);
+        other.take_off();
+        self.put(at.clone());
+        at.dentry.count_mount(false);
+        Some(at)
+    }
+
     /// Leaves the mount covering what it covers below, which is out of any
     /// tree and keeps it from here on, with no way back down from it.
     pub(crate) fn leave_on(self: &Arc<Self>) -> Option<Path> {

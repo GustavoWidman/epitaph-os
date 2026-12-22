@@ -24,7 +24,7 @@
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use abi::WatchMask;
 use spin::Mutex;
@@ -230,6 +230,13 @@ impl Dentry {
         false
     }
 
+    /// Whether the name went by the time a mount was put on the dentry, for
+    /// who put it there: whoever removed the name may not have seen it.
+    pub(crate) fn went(&self) -> bool {
+        fence(Ordering::SeqCst);
+        self.is_unlinked()
+    }
+
     pub(crate) fn is_unlinked(&self) -> bool {
         self.unlinked.load(Ordering::Relaxed)
     }
@@ -357,8 +364,12 @@ impl Dentry {
     }
 
     /// Marks `child` as no longer in the tree after its entry was removed.
+    /// The caller then unmounts what [`Dentry::may_be_mountpoint`] tells of.
     pub(crate) fn detach(&self, child: &Arc<Dentry>) {
         child.unlinked.store(true, Ordering::Relaxed);
+        // With the one in `went`: a mount that is put there meanwhile is seen
+        // here, or who puts it sees the mark.
+        fence(Ordering::SeqCst);
         self.disown(child);
     }
 
