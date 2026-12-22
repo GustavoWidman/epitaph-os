@@ -476,6 +476,10 @@ impl Host {
                 whole_pages: false,
                 max_discard_sectors: max_unmap.min(u64::from(u32::MAX)) << block_shift,
                 max_write_zeroes_sectors: 0,
+                discard_granularity: limits
+                    .unmap_granularity
+                    .saturating_mul(block)
+                    .max(capacity.physical_block_size),
             },
             driver: crate::block::Backend::Hardware(Arc::new(Unit {
                 host: self.clone(),

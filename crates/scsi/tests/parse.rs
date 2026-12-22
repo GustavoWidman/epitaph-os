@@ -112,11 +112,13 @@ fn product_data_pages_are_cut_to_what_arrived() {
     limits[8..12].copy_from_slice(&2048u32.to_be_bytes());
     limits[20..24].copy_from_slice(&4096u32.to_be_bytes());
     limits[24..28].copy_from_slice(&1u32.to_be_bytes());
+    limits[28..32].copy_from_slice(&8u32.to_be_bytes());
     limits[36..44].copy_from_slice(&7u64.to_be_bytes());
     let want = BlockLimits {
         max_transfer: 2048,
         max_unmap: 4096,
         max_unmap_ranges: 1,
+        unmap_granularity: 8,
         max_write_same: 7,
     };
     assert_eq!(block_limits(&limits), want);
@@ -124,6 +126,7 @@ fn product_data_pages_are_cut_to_what_arrived() {
         block_limits(&limits[..26]),
         BlockLimits {
             max_unmap_ranges: 0,
+            unmap_granularity: 0,
             max_write_same: 0,
             ..want
         }

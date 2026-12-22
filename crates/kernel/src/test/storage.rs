@@ -264,6 +264,7 @@ fn ram_device_with(
             whole_pages: false,
             max_discard_sectors: 0,
             max_write_zeroes_sectors: 0,
+            discard_granularity: 0,
         },
         driver: crate::block::Backend::Hardware(ram.clone()),
         stats: Default::default(),

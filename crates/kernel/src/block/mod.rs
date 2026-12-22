@@ -147,6 +147,8 @@ pub struct Limits {
     /// The largest discard and write-zeroes requests, in sectors.
     pub max_discard_sectors: u64,
     pub max_write_zeroes_sectors: u64,
+    /// The smallest range the disk can discard, in bytes.
+    pub discard_granularity: u32,
 }
 
 /// What a disk can do beyond reading.
@@ -191,6 +193,8 @@ pub struct Media {
     sequence: AtomicU64,
     /// Pages prefetched on a cache miss.
     ahead: AtomicU64,
+    /// The smallest range a file under the disk gives back, 0 if none.
+    discard_granularity: AtomicU32,
 }
 
 impl Media {
@@ -201,6 +205,7 @@ impl Media {
             read_only: AtomicBool::new(false),
             sequence: AtomicU64::new(0),
             ahead: AtomicU64::new(cache::READAHEAD),
+            discard_granularity: AtomicU32::new(0),
         }
     }
 
@@ -252,6 +257,20 @@ impl Disk {
         self.media().map_or(self.physical_sector_size, |m| {
             m.block.load(Ordering::Acquire)
         })
+    }
+
+    /// The smallest range the disk can discard, in bytes, 0 for a disk that
+    /// discards nothing. A file's disk has what is under it now.
+    pub fn discard_granularity(&self) -> u32 {
+        match &self.driver {
+            Backend::File(driver) => driver.media.discard_granularity.load(Ordering::Acquire),
+            Backend::Hardware(_) if self.features.discard => self.limits.discard_granularity,
+            Backend::Hardware(_) => 0,
+        }
+    }
+
+    pub fn discards(&self) -> bool {
+        self.discard_granularity() != 0
     }
 
     /// The read-ahead window, in pages.
@@ -394,12 +413,22 @@ impl BlockDevice {
         // The drivers count in 32 bits; a whole number of logical blocks.
         let block_sectors = u64::from(self.disk.logical()) / SECTOR_SIZE;
         let most = most.min(1 << 31) / block_sectors * block_sectors;
+        // A disk ignores the part of a discard that does not cover one of
+        // its units whole, so requests meet where units do.
+        let unit = match op {
+            Op::Discard => u64::from(self.disk.discard_granularity()) / SECTOR_SIZE,
+            _ => 1,
+        };
         let mut batch = Batch::new(self);
         for (sector, sectors) in runs {
             let mut at = sector;
             let end = sector.checked_add(sectors).ok_or(Errno::EINVAL)?;
             while at < end {
-                let len = (end - at).min(most.max(block_sectors));
+                let mut len = (end - at).min(most.max(block_sectors));
+                let past = (self.start + at + len) % unit.max(1);
+                if at + len < end && past < len {
+                    len -= past;
+                }
                 batch.push(op, at, len, None)?;
                 at += len;
             }
@@ -630,7 +659,7 @@ impl<'a> Batch<'a> {
             Op::Read => true,
             Op::Write => !read_only,
             Op::Flush => disk.features.flush,
-            Op::Discard => disk.features.discard && !read_only,
+            Op::Discard => disk.discards() && !read_only,
             Op::WriteZeroes => disk.features.write_zeroes && !read_only,
         };
         if !allowed {

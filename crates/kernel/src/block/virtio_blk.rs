@@ -12,7 +12,7 @@ use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec, vec::Vec};
 use spin::Once;
 use virtio::{fill_indirect, Descriptor, Segment as Buffer};
 
-use super::{Disk, Driver, Features, Kind, Limits, Op, Request};
+use super::{Disk, Driver, Features, Kind, Limits, Op, Request, SECTOR_SIZE};
 use crate::{
     device::Device,
     irq::Handler,
@@ -41,6 +41,7 @@ const PHYSICAL_BLOCK_EXP: usize = 0x18;
 const NUM_QUEUES: usize = 0x22;
 const MAX_DISCARD_SECTORS: usize = 0x24;
 const MAX_DISCARD_SEG: usize = 0x28;
+const DISCARD_SECTOR_ALIGNMENT: usize = 0x2c;
 const MAX_WRITE_ZEROES_SECTORS: usize = 0x30;
 const MAX_WRITE_ZEROES_SEG: usize = 0x34;
 
@@ -124,6 +125,7 @@ pub fn probe(device: &Arc<Device>, function: Function) -> Result<(), &'static st
         num_queues: c.u16(NUM_QUEUES),
         max_discard_sectors: c.u32(MAX_DISCARD_SECTORS),
         max_discard_seg: c.u32(MAX_DISCARD_SEG),
+        discard_alignment: c.u32(DISCARD_SECTOR_ALIGNMENT),
         max_write_zeroes_sectors: c.u32(MAX_WRITE_ZEROES_SECTORS),
         max_write_zeroes_seg: c.u32(MAX_WRITE_ZEROES_SEG),
     });
@@ -209,6 +211,10 @@ pub fn probe(device: &Arc<Device>, function: Function) -> Result<(), &'static st
             whole_pages: false,
             max_discard_sectors: u64::from(config.max_discard_sectors),
             max_write_zeroes_sectors: u64::from(config.max_write_zeroes_sectors),
+            discard_granularity: config
+                .discard_alignment
+                .saturating_mul(SECTOR_SIZE as u32)
+                .max(sector_size),
         },
         driver: crate::block::Backend::Hardware(blk),
         stats: Default::default(),
@@ -230,6 +236,8 @@ struct Config {
     num_queues: u16,
     max_discard_sectors: u32,
     max_discard_seg: u32,
+    /// In sectors, 0 if the disk does not say.
+    discard_alignment: u32,
     max_write_zeroes_sectors: u32,
     max_write_zeroes_seg: u32,
 }
