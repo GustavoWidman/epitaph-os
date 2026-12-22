@@ -182,7 +182,17 @@ prefers() {
             grep -q '+1\(-[0-9]*\)\?\.conf$' /tmp/files
             ;;
     esac
-    grep '^default nixos-' /boot/loader/loader.conf
+    grep '^default \(epitaph-\)\?nixos-' /boot/loader/loader.conf
+}
+
+# falls_back GENERATION: that a boot of Epitaph that fails leads to its NixOS.
+falls_back() {
+    system=$(readlink "$test/systems/$1")
+    epitaph-installed status | tee /tmp/status
+    grep -A 1 '^falls back:' /tmp/status | grep -qx " *$system"
+    test "$(readlink /nix/var/nix/gcroots/epitaph-nixos)" = "$system"
+    entry=$(sed -n 's/^default //p' /boot/loader/loader.conf)
+    grep -q "init=$system/init " "$entries/$entry"
 }
 
 # What a switch that fails must leave as it was.
@@ -223,6 +233,8 @@ case $step in
         test "$(readlink /run/current-system)" = "$(readlink "$(readlink $test/systems/two)/epitaph")"
         grep -q 'the next boot starts epitaph-' /tmp/switch
         grep '^preferred epitaph-' /boot/loader/loader.conf
+        # The NixOS of `two` has not started yet.
+        falls_back one
         next second
         ;;
     second)
@@ -247,6 +259,12 @@ case $step in
     menu)
         # The switch on Epitaph made the generation for both systems.
         started linux two
+        # Once it has passed its checks, the machine would return to it.
+        for _ in $(seq 100); do
+            ! grep -q "/$(basename "$(readlink $test/systems/two)")\"" /var/lib/epitaph/nixos || break
+            sleep 0.2
+        done
+        falls_back two
         to exits boot
         next exits
         ;;
@@ -375,16 +393,28 @@ case $step in
         started epitaph newer
         confirmed
         remember
+        # Nothing but the machine's way back holds the NixOS of `one`.
+        falls_back one
+        nix-env -p $profile --delete-generations old
         to hangs switch
+        falls_back one
+        grep '^default epitaph-nixos-' /boot/loader/loader.conf
+        fails grep -l "init=$(readlink $test/systems/one)/init" $entries/nixos-*
+        nix-store --gc --print-dead > /tmp/dead
+        fails grep -qx "$(readlink $test/systems/one)" /tmp/dead
         test "$(cat /etc/test-generation)" = hangs
         test "$(readlink /proc/1/exe)" = "$(cat /run/manager)"
         prefers epitaph
         next hung
         ;;
     hung)
-        # Not what ran before: NixOS of the generation that hung.
-        started linux hangs
+        # The NixOS of `hangs` has never started. This one has an entry and a
+        # kernel of its own, as its generation is gone.
+        started linux one
         answered
+        falls_back one
+        grep -A 1 '^installed: ' /tmp/status | grep -q 'its boot failed'
+        test "$(readlink -f $profile)" = "$(readlink $test/systems/hangs)"
         next end
         systemctl --no-block poweroff
         exit 0

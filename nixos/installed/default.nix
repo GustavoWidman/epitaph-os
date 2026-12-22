@@ -33,6 +33,7 @@ let
       systemd-boot.enable = lib.mkForce false;
       efi.canTouchEfiVariables = lib.mkForce false;
     };
+    environment.systemPackages = [ status ];
     boot.kernelParams = lib.optional cfg.journal "epitaph.journal-writer=1";
     system.systemBuilderCommands = ''
       ln -s ${programs config} "$out/epitaph-programs"
@@ -60,22 +61,31 @@ let
         ExecStop = "${entries} ${efi} stop";
       };
       script = ''
-        # In emergency mode multi-user.target is gone, and this starts all the
-        # same, as nothing is left to wait for.
-        up() {
-          systemctl is-active --quiet local-fs.target &&
-            systemctl is-active --quiet multi-user.target &&
-            ! systemctl is-active --quiet emergency.target &&
-            ! systemctl is-active --quiet rescue.target
-        }
         # The kernel's deadline ends this when the check never passes.
-        until up && ${pkgs.writeShellScript "epitaph-check" "set -eu\n${cfg.confirm}"}; do
+        until ${good}; do
           sleep 2
         done
         ${entries} ${efi} confirm
       '';
     };
   };
+  check = pkgs.writeShellScript "epitaph-check" "set -eu\n${cfg.confirm}";
+  # Whether a boot is good. In emergency mode multi-user.target is gone, and
+  # what waited for it starts all the same.
+  good = pkgs.writeShellScript "epitaph-good" ''
+    systemctl is-active --quiet local-fs.target &&
+      systemctl is-active --quiet multi-user.target &&
+      ! systemctl is-active --quiet emergency.target &&
+      ! systemctl is-active --quiet rescue.target &&
+      exec ${check}
+  '';
+  status = pkgs.writeShellScriptBin "epitaph-installed" ''
+    if [ "$*" != status ]; then
+      echo "usage: epitaph-installed status" >&2
+      exit 2
+    fi
+    exec ${entries} ${efi} status
+  '';
 
   programs = inner: pkgs.runCommandLocal "epitaph-programs" { } ''
     mkdir $out
@@ -253,6 +263,29 @@ in
         ss -Hltn 'sport = :${toString port}' | grep -q .
       '') sshd.ports
     ));
+
+    environment.systemPackages = [ status ];
+    systemd.services.epitaph-seen = {
+      description = "Have a failed boot of Epitaph return to this NixOS";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "multi-user.target" ];
+      unitConfig = {
+        DefaultDependencies = false;
+        RequiresMountsFor = [ efi "/var/lib/epitaph" ];
+      };
+      conflicts = [ "shutdown.target" ];
+      before = [ "shutdown.target" ];
+      restartIfChanged = false;
+      path = [ config.systemd.package pkgs.coreutils pkgs.gnugrep pkgs.iproute2 ];
+      # No job of the start of NixOS waits for it.
+      serviceConfig.Type = "exec";
+      script = ''
+        until ${good}; do
+          sleep 10
+        done
+        ${entries} ${efi} seen
+      '';
+    };
 
     boot.loader.systemd-boot.extraInstallCommands = lib.mkAfter ''
       ${entries} ${efi} install "$1"

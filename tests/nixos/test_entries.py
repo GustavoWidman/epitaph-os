@@ -23,10 +23,11 @@ class Machine(entries.Machine):
     def __init__(self, directory):
         root = Path(directory)
         super().__init__(root / "boot", root / "var/lib/epitaph", root)
-        for path in [self.entries, root / "boot/EFI", root / "proc/sys/kernel"]:
+        for path in [self.entries, root / "boot/EFI", root / "proc/sys/kernel", root / "run", root / "nix/var/nix/gcroots"]:
             path.mkdir(parents=True)
         self.oneshot = None
         self.room = 1 << 30
+        (root / "boot/l").write_bytes(bytes(300))
         self.generations = []
 
     def set_oneshot(self, entry):
@@ -41,6 +42,11 @@ class Machine(entries.Machine):
         system = f"/nix/store/{name}"
         directory = self.path(system)
         directory.mkdir(parents=True)
+        for kind in ["linux", "initrd"]:
+            (directory / kind).write_text(f"{kind} of {name}")
+        boot = {"init": f"{system}/init", "kernelParams": ["quiet"]}
+        boot |= {"kernel": f"{system}/linux", "initrd": f"{system}/initrd"}
+        (directory / "boot.json").write_text(json.dumps({"org.nixos.bootspec.v1": boot}))
         if epitaph:
             spec = {"options": f"root=/dev/vda2 epitaph.system={system}"}
             for kind, data in [("kernel", kernel), ("loader", "l"), ("initramfs", "i")]:
@@ -72,6 +78,30 @@ class Machine(entries.Machine):
         files = [p for p in entries.named(self, entry) if "\nlinux " in p.read_text()]
         return min(files, key=order, default=None)
 
+    def top(self):
+        """The first entry of the menu, which starts if nothing else is
+        selected. The bad ones come last there."""
+        def order(path):
+            lines = path.read_text().splitlines()
+            fields = {k: v for k, _, v in (line.partition(" ") for line in lines)}
+            return entries.tries(path) == 0, fields["sort-key"], -int(fields["version"])
+
+        files = [p for p in self.entries.iterdir() if "\nlinux " in p.read_text()]
+        return min(files, key=order).name
+
+    def boot_nixos(self, entry):
+        text = (self.entries / entry).read_text()
+        for name in re.findall(r"^(?:linux|initrd) (\S+)$", text, re.M):
+            path = self.esp / name.lstrip("/")
+            if not path.exists():
+                raise AssertionError(f"{entry} has no {name}")
+        self.booted(re.search(r"init=(\S+)/init", text)[1])
+
+    def booted(self, system):
+        link = self.path("/run/booted-system")
+        link.unlink(missing_ok=True)
+        link.symlink_to(system)
+
     def start(self):
         """Starts the machine, and returns what runs then."""
         conf = entries.settings(self)
@@ -83,8 +113,10 @@ class Machine(entries.Machine):
             if path and entries.tries(path) == 0:
                 path = None
         control = self.path("/proc/sys/kernel/epitaph_trial")
+        self.path(entries.SWITCHED).unlink(missing_ok=True)
         if not path:
             control.unlink(missing_ok=True)
+            self.boot_nixos(conf["default"])
             return conf["default"]
         text = path.read_text()
         # systemd-boot does not count the boots of an entry with `efi`.
@@ -99,6 +131,7 @@ class Machine(entries.Machine):
         [options] = [l for l in text.splitlines() if l.startswith("options ")]
         self.path("/proc/cmdline").write_text(options.removeprefix("options "))
         control.write_text("300\n")
+        self.booted(re.search(r"epitaph\.system=(\S+)", text)[1])
         return chosen
 
 
@@ -120,7 +153,7 @@ class Power:
         self.left -= 1
 
     def __enter__(self):
-        fsync, unlink = os.fsync, Path.unlink
+        fsync, unlink, rename = os.fsync, Path.unlink, os.rename
 
         def synced(fd):
             try:
@@ -133,6 +166,8 @@ class Power:
 
         def renamed(old, new):
             self.write()
+            if os.path.islink(old):
+                return rename(old, new)
             shutil.copyfile(old, new)
             self.write()
             unlink(Path(old))
@@ -232,7 +267,7 @@ class Entries(unittest.TestCase):
         entries.stop(machine)
         self.assertEqual(machine.start(), entry)
         for _ in range(3):
-            self.assertNixos(machine.start(), "two")
+            self.assertNixos(machine.start(), "one")
         machine.switch(two)
         self.assertEqual(machine.start(), entry)
 
@@ -262,12 +297,12 @@ class Entries(unittest.TestCase):
         machine.switch(machine.generation("two"))
         entries.stop(machine)
         machine.start()
-        self.assertNixos(machine.start(), "two")
+        self.assertNixos(machine.start(), "one")
         machine.oneshot = old
         self.assertEqual(machine.start(), old)
         entries.confirm(machine)
         entries.stop(machine)
-        self.assertNixos(machine.start(), "two")
+        self.assertNixos(machine.start(), "one")
 
     def cuts(self, prepare, act):
         """Has the power go at each write of `act` in turn. No more than one
@@ -285,7 +320,7 @@ class Entries(unittest.TestCase):
                 machine.start()
                 for _ in range(3):
                     with self.subTest(at=at, files=files):
-                        self.assertTrue(machine.start().startswith("nixos-"))
+                        self.assertRegex(machine.start(), "^(epitaph-)?nixos-")
                 if ended:
                     # It has several writes, and all of them had their turn.
                     self.assertGreater(at, 2)
@@ -328,6 +363,12 @@ class Entries(unittest.TestCase):
             machine.generation("two")
 
         self.cuts(another, lambda machine: machine.switch("/nix/store/two"))
+
+        def last(machine):
+            another(machine)
+            (machine.entries / "nixos-one.conf").unlink()
+
+        self.cuts(last, lambda machine: machine.switch("/nix/store/two"))
 
     def test_what_a_cut_left_is_put_right(self):
         machine = self.machine
@@ -393,7 +434,102 @@ class Entries(unittest.TestCase):
         entries.stop(machine)
         self.assertNotEqual(self.epitaph(), old)
         self.assertEqual(machine.start(), self.epitaph())
+        self.assertKept(machine.start(), "one")
+
+    def assertKept(self, started, name):
+        """The entry is not of NixOS's installer, and starts `name`."""
+        self.assertRegex(started, r"^epitaph-nixos-\w+\.conf$")
+        system = f"/nix/store/{name}"
+        self.assertEqual(os.readlink(self.machine.path("/run/booted-system")), system)
+        self.assertEqual(os.readlink(self.machine.path(entries.ROOT)), system)
+
+    def test_a_generation_of_epitaph_waits_for_its_nixos(self):
+        machine = self.machine
+        self.proven()
+        two = machine.generation("two")
+        machine.switch(two)
+        entries.stop(machine)
+        machine.start()
+        self.assertNixos(machine.start(), "one")
+        entries.seen(machine)
+        self.assertNixos(machine.start(), "one")
+        # Somebody picks it in the menu.
+        machine.boot_nixos("nixos-two.conf")
+        entries.seen(machine)
+        self.assertEqual(os.readlink(machine.path(entries.ROOT)), two)
         self.assertNixos(machine.start(), "two")
+
+    def test_a_switch_on_nixos_chooses_at_once(self):
+        machine = self.machine
+        self.proven()
+        machine.start()
+        self.assertNixos(machine.start(), "one")
+        machine.switch(machine.generation("two"))
+        # The one that runs passes its checks only after that.
+        entries.seen(machine)
+        machine.start()
+        self.assertNixos(machine.start(), "two")
+
+    def test_the_last_nixos_outlives_its_generation(self):
+        machine = self.machine
+        self.proven()
+        (machine.entries / "nixos-one.conf").unlink()
+        for name in ["two", "three"]:
+            machine.switch(machine.generation(name))
+            entries.stop(machine)
+            machine.start()
+            entries.confirm(machine)
+        machine.switch("/nix/store/three")
+        entries.stop(machine)
+        machine.start()
+        self.assertKept(machine.start(), "one")
+        # NixOS writes its entry again, as after a rollback.
+        entry = machine.entries / "nixos-one.conf"
+        entry.write_text("title NixOS\nlinux /l\noptions init=/nix/store/one/init\nsort-key nixos\n")
+        machine.switch("/nix/store/one")
+        self.assertEqual(list(machine.entries.glob("epitaph-nixos-*")), [])
+        self.assertEqual(list(machine.files.glob("*-linux")), [])
+
+    def test_the_last_nixos_cannot_be_kept(self):
+        def secrets(machine):
+            path = machine.path("/nix/store/one/boot.json")
+            boot = json.loads(path.read_text())
+            boot["org.nixos.bootspec.v1"]["initrdSecrets"] = "/nix/store/secrets"
+            path.write_text(json.dumps(boot))
+
+        def full(machine):
+            machine.room = entries.SLACK
+
+        def gone(machine):
+            shutil.rmtree(machine.path("/nix/store/one"))
+
+        for spoil in [secrets, full, gone]:
+            with self.subTest(spoil.__name__), tempfile.TemporaryDirectory() as directory:
+                self.machine = machine = Machine(directory)
+                self.proven()
+                (machine.entries / "nixos-one.conf").unlink()
+                spoil(machine)
+                machine.switch(machine.generation("two"))
+                entries.stop(machine)
+                machine.start()
+                self.assertNixos(machine.start(), "two")
+
+    def test_status(self):
+        def status():
+            with mock.patch("builtins.print") as printed:
+                entries.status(self.machine)
+            return "\n".join(call.args[0] for call in printed.call_args_list)
+
+        machine = self.machine
+        self.proven()
+        machine.switch(machine.generation("two"))
+        self.assertRegex(status(), r"installed:  Epitaph \(NixOS \(Generation 2\)\)\n +starts next")
+        self.assertRegex(status(), r"falls back: NixOS \(Generation 1\)\n +/nix/store/one")
+        entries.stop(machine)
+        machine.start()
+        machine.start()
+        self.assertRegex(status(), r"runs:       NixOS \(Generation 1\)\n +/nix/store/one")
+        self.assertRegex(status(), r"installed:  Epitaph \(NixOS \(Generation 2\)\)\n +its boot failed")
 
     def test_no_room(self):
         machine = self.machine
@@ -403,7 +539,7 @@ class Entries(unittest.TestCase):
         machine.nixos(two)
         with self.assertRaises(entries.Problem):
             entries.install(machine, two)
-        self.assertNixos(machine.start(), "two")
+        self.assertNixos(machine.start(), "one")
         # An older generation without room does not stop the switch.
         machine.switch("/nix/store/one")
         self.assertEqual(machine.start(), self.epitaph())
