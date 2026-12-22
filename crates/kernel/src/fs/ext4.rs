@@ -1831,7 +1831,8 @@ impl Writeback<'_> {
     /// Waits for the data, then marks the blocks it went to written and
     /// raises the size on disk to cover it, in the running transaction.
     /// The pages of a write the disk failed count as clean, as on Linux:
-    /// the file's next `fsync` says so.
+    /// the file's next `fsync` says so. The file keeps the length that it
+    /// got with them.
     fn finish(self) -> Result<(), Errno> {
         let node = self.node;
         let shared = &node.shared;
@@ -1848,10 +1849,7 @@ impl Writeback<'_> {
                 shared.device.name
             );
         }
-        let end = match data {
-            Ok(()) => self.end.map_or(0, |end| end.min(node.size())),
-            Err(_) => 0,
-        };
+        let end = self.end.map_or(0, |end| end.min(node.size()));
         let recorded = shared.change(|fs| {
             if data.is_ok() {
                 fs.ranges_written(node.ino, &unwritten(&self.runs), 0, None)?;
