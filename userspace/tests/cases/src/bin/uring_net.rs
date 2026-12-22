@@ -11,6 +11,7 @@ use std::os::unix::net::UnixStream;
 use cases::identity::{expect, must};
 use cases::net::{self, Addr, Iovec, MsgHdr};
 use cases::raw::{EBADF, EINVAL, ESPIPE};
+use cases::supervise::until;
 use cases::uring::{cqe, register, setup, sqe, Cqe, Op, Ring, Sqe, ALLOC};
 
 const ENOTSOCK: i32 = 88;
@@ -29,6 +30,8 @@ const MSG_WAITALL: u32 = 0x100;
 const MSG_DONTWAIT: u32 = 0x40;
 
 /// `SOCKET_URING_OP_*`
+const SIOCINQ: u64 = 0;
+const SIOCOUTQ: u64 = 1;
 const GETSOCKOPT: u64 = 2;
 const SETSOCKOPT: u64 = 3;
 const GETSOCKNAME: u64 = 5;
@@ -289,7 +292,7 @@ fn more_to_accept() {
 /// The options and names of a socket that has no descriptor.
 fn commands() {
     let ring = &Ring::new(8);
-    let (client, server) = pair();
+    let (client, mut server) = pair();
     let (here, there) = (client.local_addr(), client.peer_addr());
     must(
         ring.register_all(register::FILES, &[client.as_raw_fd()]),
@@ -327,6 +330,18 @@ fn commands() {
         expect(ring.run(ask), 0, "a name");
         let name = std::hint::black_box(&name).get();
         expect(name, want.ok(), "the name");
+    }
+    let queued = |command: u64| Sqe::new(Op::URING_CMD, 1).slot(0).off(command);
+    expect(ring.run(queued(SIOCINQ)), 0, "nothing to read");
+    must(server.write_all(b"twelve bytes"), "write");
+    until("all of it came", || ring.run(queued(SIOCINQ)) == 12);
+    expect(ring.run(queued(SIOCOUTQ)), 0, "nothing is on its way");
+    let (listening, _) = listener();
+    let (unix, _other) = must(UnixStream::pair(), "socketpair");
+    for command in [SIOCINQ, SIOCOUTQ] {
+        let one = Sqe::new(Op::URING_CMD, 1).off(command);
+        expect(ring.run(one.on(&listening)), -EINVAL, "one that listens");
+        expect(ring.run(one.on(&unix)), -EOPNOTSUPP, "a Unix socket");
     }
     let f = must(File::open("/proc/self/exe"), "open a file");
     let of_file = Sqe::new(Op::URING_CMD, 1).on(&f);
