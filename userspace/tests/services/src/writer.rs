@@ -258,7 +258,7 @@ pub fn passed() -> io::Result<()> {
     assert_eq!(done["pid"], pid);
     assert_eq!(
         output("journalctl", &["-t", "passed", "-o", "cat"])?,
-        "sealed\nsecond\nmutable\n"
+        "sealed\nsecond\nmutable\nwrong\n"
     );
     Ok(())
 }
