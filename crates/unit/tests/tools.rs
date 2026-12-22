@@ -366,6 +366,32 @@ fn syslog_messages_give_their_priority_name_and_process() {
         read("just some text: here"),
         (5, None, None, "just some text: here".to_string())
     );
+    for whole in [
+        "http://example.com is down",
+        "a:b c: d",
+        ": x",
+        "[3]: x",
+        "",
+    ] {
+        assert_eq!(
+            read(&format!("<13>{whole}")),
+            (5, None, None, whole.to_string())
+        );
+    }
+    for (text, identifier, pid, message) in [
+        ("Foo::Bar[12]: hello", "Foo::Bar", Some(12), "hello"),
+        ("a[1][2]: x", "a[1]", Some(2), "x"),
+        ("a[b]: x", "a", None, "x"),
+        ("a[1: x", "a[1", None, "x"),
+        ("  a:  x", "a", None, " x"),
+        ("a:\tx", "a", None, "x"),
+        ("a:", "a", None, ""),
+    ] {
+        assert_eq!(
+            read(&format!("<13>{text}")),
+            (5, name(identifier), pid, message.to_string())
+        );
+    }
     assert_eq!(prefixed(b"<3>x"), (Some(3), b"x".as_slice()));
     for plain in ["<>x", "<x>y", "<+3>x", "<3", "x<3>"] {
         assert_eq!(prefixed(plain.as_bytes()), (None, plain.as_bytes()));
