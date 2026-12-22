@@ -3,7 +3,7 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::AtomicBool;
 
-use cred::{Cred, IdKind};
+use cred::{Cred, FileCaps, IdKind, FILE_CAPS_XATTR};
 use vfs::{
     Access, Acl, AclKind, Acls, Errno, FileType, Inode, Metadata, NewNode, Path, Result, SetAttr,
     WHITEOUT_DEV,
@@ -105,6 +105,29 @@ impl Real {
         };
         let acl = acl.map(stored).transpose()?;
         self.inode.set_acl(kind, acl, keeps_group_id)
+    }
+
+    /// Extended attribute `name`. The capabilities of a program are for the
+    /// root that the overlay has for the one of the layer.
+    pub fn attribute(&self, name: &[u8]) -> Result<Vec<u8>> {
+        let root = &self.layer.root;
+        let value = self.inode.getxattr(name)?;
+        if name != FILE_CAPS_XATTR || root.owners().is_none() {
+            return Ok(value);
+        }
+        let shown = |id| root.shown_id(IdKind::User, id);
+        FileCaps::renamed(value, shown).ok_or(Errno::EOVERFLOW)
+    }
+
+    /// Sets what [`Real::attribute`] gives.
+    pub fn set_attribute(&self, name: &[u8], value: &[u8], flags: u32) -> Result<()> {
+        let root = &self.layer.root;
+        if name != FILE_CAPS_XATTR || root.owners().is_none() {
+            return self.inode.setxattr(name, value, flags);
+        }
+        let stored = |id| root.stored_id(IdKind::User, id);
+        let value = FileCaps::renamed(value.to_vec(), stored).ok_or(Errno::EINVAL)?;
+        self.inode.setxattr(name, &value, flags)
     }
 
     /// Changes attributes of the file; the owners are those in the overlay.

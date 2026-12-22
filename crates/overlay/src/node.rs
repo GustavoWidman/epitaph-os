@@ -816,7 +816,7 @@ impl Inode for Node {
 
     fn getxattr(&self, name: &[u8]) -> Result<Vec<u8>> {
         let name = self.shared.prefix.stored(name);
-        self.body().top().inode.getxattr(&name)
+        self.body().top().attribute(&name)
     }
 
     fn listxattr(&self) -> Result<Vec<u8>> {
@@ -837,7 +837,7 @@ impl Inode for Node {
     fn setxattr(&self, name: &[u8], value: &[u8], flags: u32) -> Result<()> {
         let name = self.shared.prefix.stored(name);
         let upper = self.raise(Want::Attributes)?;
-        upper.inode.setxattr(&name, value, flags)
+        upper.set_attribute(&name, value, flags)
     }
 
     fn removexattr(&self, name: &[u8]) -> Result<()> {
