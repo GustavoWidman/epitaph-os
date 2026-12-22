@@ -544,3 +544,113 @@ fn deferred_triggers_wait_only_for_destructive_conflicts() {
     world.connect("a.socket");
     assert_eq!(world.state("a.service"), "active (running)");
 }
+
+/// A socket, a timer and a path for `a.service`, all of them started.
+fn triggered(service: &str, others: &[(&str, &str)]) -> World {
+    let timer = "[Unit]\nDefaultDependencies=no\n[Timer]\nOnActiveSec=10\nOnCalendar=*:0/5";
+    let path = "[Unit]\nDefaultDependencies=no\n[Path]\nPathChanged=/x";
+    let socket = socket("ListenStream=/run/a");
+    let mut units = vec![
+        ("a.timer", timer),
+        ("a.path", path),
+        ("a.socket", &socket),
+        ("a.service", service),
+    ];
+    units.extend(others);
+    let mut world = World::new(&units);
+    for name in ["a.timer", "a.path", "a.socket"] {
+        world.start(name);
+        assert!(world.state(name).starts_with("active"));
+    }
+    world
+}
+
+/// Has each of them start the unit once and checks that they wait again when
+/// `end` is over, and that they start it once it can.
+#[track_caller]
+fn they_wait_again(mut world: World, end: impl Fn(&mut World), mend: impl Fn(&mut World)) {
+    let path = world.id("a.path");
+    let touch = |world: &mut World| {
+        let (holds, changed) = (false, true);
+        world.event(Event::PathChanged {
+            unit: path,
+            holds,
+            changed,
+        });
+        world.settle();
+    };
+    world.pass(10.0);
+    end(&mut world);
+    touch(&mut world);
+    end(&mut world);
+    world.connect("a.socket");
+    end(&mut world);
+    assert_eq!(world.state("a.timer"), "active (waiting)");
+    assert_eq!(world.state("a.path"), "active (waiting)");
+    assert_eq!(world.state("a.socket"), "active (listening)");
+    assert_eq!(world.watched, ["a.socket"]);
+    let jobs = world.manager.jobs();
+    assert!(jobs.iter().all(|job| job.unit.as_str() != "a.service"));
+
+    mend(&mut world);
+    let starts = |world: &World| {
+        let of_a = |line: &&String| line.starts_with("a.service");
+        world.started.iter().filter(of_a).count()
+    };
+    assert_eq!(starts(&world), 0);
+    world.pass(300.0);
+    assert_eq!(starts(&world), 1, "the timer");
+    world.exit("a.service", Exit::SUCCESS);
+    touch(&mut world);
+    assert_eq!(starts(&world), 2, "the path");
+    world.exit("a.service", Exit::SUCCESS);
+    world.connect("a.socket");
+    assert_eq!(starts(&world), 3, "the socket");
+}
+
+#[test]
+fn what_triggers_a_unit_waits_again_after_a_condition_that_does_not_hold() {
+    let service = DAEMON.replace("[Service]", "ConditionPathExists=/x\n[Service]");
+    let mut world = triggered(&service, &[]);
+    world.holds = false;
+    they_wait_again(world, |_| {}, |world| world.holds = true);
+}
+
+#[test]
+fn what_triggers_a_unit_waits_again_after_its_requirement_fails() {
+    let service = DAEMON.replace(
+        "[Service]",
+        "Requires=b.service\nAfter=b.service\n[Service]",
+    );
+    let needed = "[Unit]\nDefaultDependencies=no\nStartLimitBurst=0\n[Service]\nType=oneshot\n\
+                  RemainAfterExit=yes\nExecStart=/exit 0";
+    let world = triggered(
+        &service,
+        &[("b.service", &needed.replace("exit 0", "exit 1"))],
+    );
+    let mend = |world: &mut World| {
+        world.tree.unit("b.service", needed);
+        world.event(Event::DaemonReload);
+    };
+    they_wait_again(world, |_| {}, mend);
+}
+
+#[test]
+fn what_triggers_a_unit_waits_again_after_its_job_ends_early() {
+    let service = DAEMON.replace("[Service]", "JobTimeoutSec=5\nAfter=b.service\n[Service]");
+    let slow = "[Unit]\nDefaultDependencies=no\n[Service]\nType=oneshot\nExecStart=/daemon";
+    let blocked = || {
+        let mut world = triggered(&service, &[("b.service", slow)]);
+        world.start("b.service");
+        world
+    };
+    let mend = |world: &mut World| world.stop("b.service");
+    they_wait_again(blocked(), |world| world.pass(5.0), mend);
+    let cancel = |world: &mut World| {
+        let jobs = world.manager.jobs();
+        let job = jobs.iter().find(|job| job.unit.as_str() == "a.service");
+        let id = job.expect("it has a job").id;
+        world.event(Event::CancelJob { client: 1, id });
+    };
+    they_wait_again(blocked(), cancel, mend);
+}
