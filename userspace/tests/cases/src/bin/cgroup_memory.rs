@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use cases::groups::{map, spawn_in, touch, Group};
 use cases::identity::{expect, must};
+use cases::kernel_log::KernelLog;
 use cases::memory::{Region, MAP_PRIVATE};
 use cases::raw::{at, call, text, Sys, EAGAIN, EINVAL, ENOMEM};
 use cases::supervise::{close, end_with_parent, pause, pidfd_open, poll, until, PATIENCE, POLLIN};
@@ -32,6 +33,7 @@ fn main() {
     kills_no_more();
     kills_in_a_system_call();
     kills_as_a_whole();
+    says_who_was_killed();
     chooses();
     lowered();
     slows_down();
@@ -426,6 +428,21 @@ fn kills_as_a_whole() {
     for child in [outside, spared] {
         cases::supervise::put_down(child);
     }
+}
+
+/// The kernel's log names the process, and the memory it had.
+fn says_who_was_killed() {
+    let group = Group::new("says", "+memory");
+    group.set("memory.max", 16 * M);
+    let mut log = KernelLog::from_now();
+    let child = spawn_in(&group, || {
+        touch(32 * M);
+        0
+    });
+    killed(child, "one past the limit");
+    let own = 1024 * log.killed("Memory cgroup out of memory", child, "cgroup_memory");
+    let is_about = (12 * M..16 * M + SLACK).contains(&own);
+    expect(is_about, true, &format!("{own} bytes in the log"));
 }
 
 fn adjust(preference: i32) {

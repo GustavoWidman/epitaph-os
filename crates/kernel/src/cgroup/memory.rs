@@ -1163,22 +1163,11 @@ fn end_one(short: Short) -> Room {
         (tree.path(group, cgroup::ROOT).unwrap_or_default(), whole)
     });
     let mm = memory_of(victim);
-    let kib = mm
-        .as_ref()
-        .map_or(0, |mm| mm.with(|space| space.resident().total()))
-        * PAGE_SIZE as u64
-        / 1024;
-    let (path, name) = (String::from_utf8_lossy(&path), victim.comm());
-    let why = match short {
-        Short::Group(_) => format_args!("{path} is at its limit"),
-        Short::Machine => format_args!("the machine is out of it"),
-    };
-    log!(
-        Error,
-        "Epitaph memory: {why}, ending process {} \"{}\" with {kib} KiB",
-        victim.pid(),
-        String::from_utf8_lossy(&name),
-    );
+    if let Short::Group(_) = short {
+        let path = String::from_utf8_lossy(&path);
+        log!(Info, "Epitaph memory: {path} is at its limit");
+    }
+    say_killed(short, victim, mm.as_deref());
     end(victim);
     // Who shares its memory keeps it, too, but is not counted.
     if let Some(mm) = mm {
@@ -1199,9 +1188,39 @@ fn end_one(short: Short) -> Room {
         processes
             .iter()
             .filter(|process| may_end(process) && !Arc::ptr_eq(process, victim))
-            .for_each(end);
+            .for_each(|process| {
+                say_killed(short, process, memory_of(process).as_deref());
+                end(process);
+            });
     }
     Room::Soon
+}
+
+/// Tells the kernel's log that `victim`, which has `mm`, ends for the memory
+/// of `short`, in the words of Linux, which people and programs look for.
+fn say_killed(short: Short, victim: &Process, mm: Option<&Mm>) {
+    let kib = |pages: u64| pages * PAGE_SIZE as u64 / 1024;
+    let sizes =
+        mm.map(|mm| mm.with(|space| (space.mapped(), space.resident(), space.table_pages())));
+    let (mapped, resident, tables) = sizes.unwrap_or_default();
+    let why = match short {
+        Short::Group(_) => "Memory cgroup out of memory",
+        Short::Machine => "Out of memory",
+    };
+    log!(
+        Error,
+        "{why}: Killed process {} ({}) total-vm:{}kB, anon-rss:{}kB, file-rss:{}kB, \
+         shmem-rss:{}kB, UID:{} pgtables:{}kB oom_score_adj:{}",
+        victim.pid(),
+        String::from_utf8_lossy(&victim.comm()),
+        kib(mapped),
+        kib(resident.anonymous),
+        kib(resident.file),
+        kib(resident.shared),
+        victim.cred().uid,
+        kib(tables),
+        victim.oom.get(),
+    );
 }
 
 /// Ends `process`, and counts that for its group.
