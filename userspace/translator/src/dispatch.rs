@@ -650,7 +650,8 @@ pub fn recover(host: u64, info: &Siginfo, context: &mut crate::recover::Ucontext
             {
                 fault.si_code = 128;
                 fault._sifields[0] = 0;
-                (*ptr).trap = Trap::protection(0);
+                let error = address & !page_mask;
+                (*ptr).trap = Trap::protection(if error & 7 == 2 { error } else { 0 });
             }
             (&raw mut (*ptr).raised).write(fault);
         }

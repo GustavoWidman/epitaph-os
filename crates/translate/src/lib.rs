@@ -24,6 +24,8 @@ pub use unit::{tiered_unit, unit, Link, Tier, Unit};
 
 pub use simd::fused::Fma;
 /// A faulting page reserved for synthetic x86 general protection faults.
+/// The offset is the error code of INT n, whose low bits are 010. Misaligned
+/// vectors reach the first multiples of four.
 pub const GENERAL_PROTECTION: u64 = (1 << 60) | (1 << 55);
 
 pub use x86::{Division, FloatingStack, X87};

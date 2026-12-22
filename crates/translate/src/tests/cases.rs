@@ -600,6 +600,54 @@ fn x86_absolute_moves_stack_destinations_and_locked_bits() {
 }
 
 #[test]
+fn x86_instructions_for_the_kernel_raise_a_protection_fault() {
+    for (bytes, error) in [
+        (&[0xf4][..], 0),                  // HLT
+        (&[0xfa], 0),                      // CLI
+        (&[0xfb], 0),                      // STI
+        (&[0xe4, 0x80], 0),                // IN AL,0x80
+        (&[0x66, 0xef], 0),                // OUT DX,AX
+        (&[0xf3, 0x6c], 0),                // REP INSB
+        (&[0xcd, 0x80], 0x402),            // INT 0x80
+        (&[0xcd, 0x04], 0x22),             // INT 4
+        (&[0x0f, 0x06], 0),                // CLTS
+        (&[0x0f, 0x32], 0),                // RDMSR
+        (&[0x0f, 0x20, 0xc0], 0),          // MOV RAX,CR0
+        (&[0x44, 0x0f, 0x20, 0xc0], 0),    // MOV RAX,CR8
+        (&[0x0f, 0x23, 0xf8], 0),          // MOV DR7,RAX
+        (&[0x0f, 0x00, 0xd0], 0),          // LLDT AX
+        (&[0x0f, 0x01, 0x54, 0x24, 8], 0), // LGDT [RSP+8]
+        (&[0x0f, 0x01, 0xf0], 0),          // LMSW AX
+        (&[0x0f, 0x01, 0x38], 0),          // INVLPG [RAX]
+        (&[0x0f, 0x01, 0xf8], 0),          // SWAPGS
+    ] {
+        let mut code = bytes.to_vec();
+        code.extend([0x0f, 0x05]);
+        let (instructions, _) = decode(X86, 0, &code).unwrap();
+        let first = &instructions[0];
+        assert_eq!(instructions[1].pc, bytes.len() as u64, "{bytes:02x?}");
+        assert!(first.writes.is_empty());
+        let step = first.steps.last().unwrap();
+        assert!(matches!(step.op, Op::Load(8, 0)));
+        let address = crate::GENERAL_PROTECTION + error;
+        assert_eq!(step.args[0], Imm(address), "{bytes:02x?}");
+    }
+    let (instructions, exit) = decode(X86, 0, &[0xcd, 3]).unwrap();
+    assert_eq!((instructions.len(), exit), (1, Exit::Breakpoint));
+    // Registers that do not exist, SGDT, SMSW, RDTSCP and SLDT.
+    for bytes in [
+        &[0x0f, 0x20, 0xc8][..],
+        &[0x44, 0x0f, 0x21, 0xc0],
+        &[0x0f, 0x01, 0x00],
+        &[0x0f, 0x01, 0xe0],
+        &[0x0f, 0x01, 0xf9],
+        &[0x0f, 0x00, 0xc0],
+    ] {
+        assert!(decode(X86, 0, bytes).is_err(), "{bytes:02x?}");
+    }
+}
+
+#[test]
 fn x86_pop_flags_preserves_the_user_mode_interrupt_flag() {
     let mut cpu = Cpu::new();
     cpu.slots[4] = 32;
