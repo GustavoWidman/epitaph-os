@@ -5,11 +5,15 @@ use core::arch::asm;
 use abi::aarch64::hwcap::{Register::*, Registers, Source};
 use spin::Once;
 
-use crate::percpu::{self, MAX_CPUS};
+use crate::{
+    arch::StoreBypass,
+    percpu::{self, MAX_CPUS},
+};
 
 struct Cpu {
     midr: u64,
     ids: Registers,
+    store_bypass: StoreBypass,
 }
 
 static CPUS: [Once<Cpu>; MAX_CPUS] = [const { Once::new() }; MAX_CPUS];
@@ -47,8 +51,24 @@ fn identify() -> Cpu {
     ids.set(Mmfr1, read!("id_aa64mmfr1_el1"));
     ids.set(Mmfr2, read!("id_aa64mmfr2_el1"));
 
+    let store_bypass = store_bypass_of(midr, &ids);
     apply_errata(&mut ids, midr, || read!("revidr_el1"));
-    Cpu { midr, ids }
+    Cpu {
+        midr,
+        ids,
+        store_bypass,
+    }
+}
+
+/// What one CPU does, by Linux's list of those that never do it.
+fn store_bypass_of(midr: u64, ids: &Registers) -> StoreBypass {
+    let has_ssbs = ids.0[Pfr1 as usize] >> 4 & 0xf != 0;
+    match (midr >> 24 & 0xff, midr >> 4 & 0xfff) {
+        // Cortex-A35, A53 and A55, Brahma-B53, and two of Kryo's.
+        (0x41, 0xd03..=0xd05) | (0x42, 0x100) | (0x51, 0x803 | 0x805) => StoreBypass::Never,
+        _ if has_ssbs => StoreBypass::ByThread,
+        _ => StoreBypass::Always,
+    }
 }
 
 fn apply_errata(ids: &mut Registers, midr: u64, revision: impl FnOnce() -> u64) {
@@ -80,6 +100,25 @@ fn common() -> &'static Registers {
             .enumerate()
             .filter(|(id, _)| online.contains(*id));
         Registers::common(cpus.map(|(_, cpu)| &cpu.get().unwrap().ids))
+    })
+}
+
+/// What holds for a thread that may run on any CPU.
+pub(super) fn store_bypass() -> StoreBypass {
+    static ALL: Once<StoreBypass> = Once::new();
+    *ALL.call_once(|| {
+        let online = percpu::online();
+        let any = |wanted| {
+            let mut cpus = online.iter().filter_map(|cpu| CPUS[cpu].get());
+            cpus.any(|cpu| cpu.store_bypass == wanted)
+        };
+        if any(StoreBypass::Always) {
+            StoreBypass::Always
+        } else if any(StoreBypass::ByThread) {
+            StoreBypass::ByThread
+        } else {
+            StoreBypass::Never
+        }
     })
 }
 
