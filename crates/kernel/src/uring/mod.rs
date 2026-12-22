@@ -107,7 +107,7 @@ pub(crate) struct User {
 
 impl User {
     /// The user of the calling thread.
-    fn of_caller() -> Arc<User> {
+    pub fn of_caller() -> Arc<User> {
         let is_privileged = capable(Capability::SysResource) || capable(Capability::SysAdmin);
         let name = (with_cred(|cred| cred.uid), is_privileged);
         let mut users = USERS.lock();
@@ -205,17 +205,10 @@ impl Room {
         }
     }
 
-    fn take(user: &Arc<User>, bytes: u64) -> Result<Room> {
+    pub fn take(user: &Arc<User>, bytes: u64) -> Result<Room> {
         let mut room = Room::none(user);
         room.grow(bytes)?;
         Ok(room)
-    }
-
-    /// Room for the calling thread, for what there may be none of.
-    pub fn take_some(bytes: u64) -> Result<Option<Room>> {
-        (bytes > 0)
-            .then(|| Room::take(&User::of_caller(), bytes))
-            .transpose()
     }
 
     fn grow(&mut self, bytes: u64) -> Result<()> {
