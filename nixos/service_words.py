@@ -146,7 +146,12 @@ class Words(Options):
         if self.serial >= 8192:
             raise Keep("too many temporary variables")
         self.serial += 1
-        return prefix + str(self.serial)
+        slot = prefix + str(self.serial)
+        # Statements which are lowered twice get the same slots, not always
+        # for the same values.
+        self.numbers.discard(slot)
+        self.plain.discard(slot)
+        return slot
 
 
     def charge(self, fields):
