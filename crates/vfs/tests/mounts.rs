@@ -1,5 +1,8 @@
 mod common;
 
+use std::sync::Barrier;
+use std::thread;
+
 use abi::{AtFlags, AT_FDCWD};
 use common::*;
 use vfs::{Dev, Errno, FsContext, MountFlags};
@@ -423,6 +426,128 @@ fn a_directory_moved_out_of_a_bind_mount_has_no_name_there() {
     );
     world.rename("/mnt/walker", "/mnt/sub/walker", 0).unwrap();
     assert_eq!(world.read_file("../file").unwrap(), b"in the mount");
+}
+
+/// `/part/walker`, seen through a mount of `/part` alone at `/at`, and
+/// `/other`, all in a filesystem at `/fs` that is new.
+fn partly_shown(world: &World) {
+    let at = world.lookup("/fs").unwrap();
+    let flags = MountFlags::default();
+    world.mounts.mount(&at, world.tmpfs(3), flags).unwrap();
+    for name in ["/fs/part", "/fs/part/walker", "/fs/other"] {
+        world.mkdir(name).unwrap();
+    }
+}
+
+fn world_for_parts() -> World {
+    let world = World::new();
+    world.mkdir("/fs").unwrap();
+    world.mkdir("/at").unwrap();
+    world
+}
+
+#[test]
+fn an_exchange_takes_a_directory_out_of_a_bind_mount() {
+    let ends = ["/fs/part/walker", "/fs/other/dir"];
+    for [old, new] in [ends, [ends[1], ends[0]]] {
+        for other_is_file in [false, true] {
+            let world = world_for_parts();
+            partly_shown(&world);
+            match other_is_file {
+                true => world.write_file(ends[1], b""),
+                false => world.mkdir(ends[1]).unwrap(),
+            }
+            bind(&world, "/fs/part", "/at", false).unwrap();
+            world.chdir("/at/walker").unwrap();
+            let inside = world.stat("..").unwrap().ino;
+            assert_eq!(world.stat("/fs/part").unwrap().ino, inside);
+            world.rename(old, new, vfs::RENAME_EXCHANGE).unwrap();
+            assert_eq!(world.stat("..").err(), Some(Errno::ENOENT));
+        }
+    }
+}
+
+/// However deep the directories are that it moves from and to.
+#[test]
+fn a_directory_leaves_a_bind_mount_only_when_it_moves_out_of_it() {
+    for (from, to) in (0..4).flat_map(|from| (0..4).map(move |to| (from, to))) {
+        for target in ["part/to", "other"] {
+            let world = world_for_parts();
+            partly_shown(&world);
+            let deep = |top: &str, depth| {
+                let mut dir = format!("/fs/{top}");
+                for _ in 0..depth {
+                    dir.push_str("/d");
+                    world.mkdir(&dir).unwrap();
+                }
+                dir
+            };
+            world.mkdir("/fs/part/to").unwrap();
+            let (old, new) = (deep("part", from), deep(target, to));
+            world.mkdir(&format!("{old}/dir")).unwrap();
+            bind(&world, "/fs/part", "/at", false).unwrap();
+            let at = old.replacen("/fs/part", "/at", 1);
+            world.chdir(&format!("{at}/dir")).unwrap();
+            let moved = world.rename(&format!("{old}/dir"), &format!("{new}/dir"), 0);
+            moved.unwrap();
+            let above = world.stat("..").map(|above| above.ino);
+            let expected = match target {
+                "other" => Err(Errno::ENOENT),
+                _ => Ok(world.stat(&new).unwrap().ino),
+            };
+            assert_eq!(above, expected, "{old} to {new}");
+        }
+    }
+}
+
+/// Moves `walker` out of the part while others do `look`, which returns what
+/// `..` is in it through the mount of the part, or `None` once it is gone.
+fn look_while_it_moves(look: impl Fn(&World) -> Option<u64> + Sync, is_bound: bool) {
+    let world = world_for_parts();
+    for _ in 0..2000 {
+        partly_shown(&world);
+        let inside = world.stat("/fs/part").unwrap().ino;
+        if is_bound {
+            bind(&world, "/fs/part", "/at", false).unwrap();
+            world.chdir("/at/walker").unwrap();
+        }
+        let start = Barrier::new(2);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                let moved = world.rename("/fs/part/walker", "/fs/other/walker", 0);
+                moved.unwrap();
+            });
+            start.wait();
+            while let Some(above) = look(&world) {
+                assert_eq!(above, inside, "`..` leads out of the mount");
+            }
+        });
+        world.chdir("/").unwrap();
+        for place in ["/at", "/fs"] {
+            let at = world.lookup(place).unwrap();
+            world.mounts.unmount(at, true).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_walk_up_beside_a_move_stays_in_the_bind_mount() {
+    look_while_it_moves(|world| world.stat("..").ok().map(|above| above.ino), true);
+}
+
+#[test]
+fn a_bind_mount_beside_a_move_does_not_lead_out() {
+    let look = |world: &World| {
+        let at = world.lookup("/at").unwrap();
+        if at.is_mount_root() {
+            world.mounts.unmount(at, true).unwrap();
+        }
+        bind(world, "/fs/part", "/at", false).unwrap();
+        world.chdir("/at/walker").ok()?;
+        world.stat("..").ok().map(|above| above.ino)
+    };
+    look_while_it_moves(look, false);
 }
 
 /// The way up from a mount on a directory that moved goes through that.
