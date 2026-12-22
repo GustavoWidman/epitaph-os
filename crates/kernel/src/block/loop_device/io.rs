@@ -96,6 +96,11 @@ impl Queue {
 
 impl Loop {
     /// Queues every request of a batch with one wakeup.
+    ///
+    /// Not inlined into `Batch::send`, which is on the stack once for each
+    /// mapped disk that a request goes through and would take the room for
+    /// this every time.
+    #[inline(never)]
     pub(in crate::block) fn submit(
         &self,
         requests: Vec<Request>,
