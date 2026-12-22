@@ -5,6 +5,7 @@ use core::{net::SocketAddr, time::Duration};
 
 use super::{
     build,
+    paws::PeerClock,
     recv::ReceiveQueue,
     send::{Scoreboard, SendQueue},
     Config, Counter, Error, Events, Info, Output, Segment, Seq, State, Timer,
@@ -83,6 +84,8 @@ pub struct Connection {
 
     irs: Seq,
     rcv_nxt: Seq,
+    /// The last acknowledgment sent.
+    rcv_acked: Seq,
     /// The right edge of the window last advertised.
     rcv_adv: Seq,
     rcv_wscale: u8,
@@ -98,7 +101,7 @@ pub struct Connection {
     /// The largest segment received.
     rcv_mss: usize,
     timestamps: bool,
-    ts_recent: u32,
+    peer_clock: PeerClock,
     ts_offset: u32,
     sack: bool,
     scoreboard: Scoreboard,
@@ -208,6 +211,7 @@ impl Connection {
             hold: false,
             irs: Seq(0),
             rcv_nxt: Seq(0),
+            rcv_acked: Seq(0),
             rcv_adv: Seq(0),
             rcv_wscale: 0,
             receive: ReceiveQueue::default(),
@@ -217,7 +221,7 @@ impl Connection {
             adv_mss,
             rcv_mss: default_mss(remote),
             timestamps: false,
-            ts_recent: 0,
+            peer_clock: PeerClock::default(),
             ts_offset,
             sack: false,
             scoreboard: Scoreboard::default(),
@@ -294,7 +298,7 @@ impl Connection {
         connection.irs = syn.seq();
         connection.rcv_nxt = syn.seq() + 1;
         connection.rcv_adv = connection.rcv_nxt;
-        connection.negotiate(&syn.header.options);
+        connection.negotiate(now, &syn.header.options);
         connection.snd_wnd = usize::from(syn.header.window);
         connection.max_snd_wnd = connection.snd_wnd;
         connection.snd_wl1 = syn.seq();
@@ -367,7 +371,7 @@ impl Connection {
     }
 
     /// Takes the peer's SYN options.
-    fn negotiate(&mut self, options: &Options) {
+    fn negotiate(&mut self, now: Instant, options: &Options) {
         let peer_mss = options
             .mss
             .map_or(default_mss(self.remote), |mss| usize::from(mss).max(64));
@@ -378,7 +382,7 @@ impl Connection {
         self.sack = options.sack_permitted;
         if let Some((value, _)) = options.timestamp {
             self.timestamps = true;
-            self.ts_recent = value;
+            self.peer_clock.set(value, now);
         }
         let overhead = if self.timestamps { TIMESTAMP_LEN } else { 0 };
         let peer_mss = peer_mss.min(self.config.max_segment.unwrap_or(usize::MAX));
@@ -618,9 +622,9 @@ impl Connection {
         if self.state != State::TimeWait {
             return false;
         }
-        match (self.timestamps, syn.header.options.timestamp) {
-            (true, Some((value, _))) => (value.wrapping_sub(self.ts_recent) as i32) > 0,
-            _ => syn.seq() > self.rcv_nxt,
+        match self.timestamp_of(syn) {
+            Some(value) => (value.wrapping_sub(self.peer_clock.recent()) as i32) > 0,
+            None => syn.seq() > self.rcv_nxt,
         }
     }
 
@@ -696,6 +700,7 @@ impl Connection {
         self.receive.limit(self.config.receive_buffer);
         self.receive.push(bytes);
         self.rcv_nxt = self.rcv_nxt + length;
+        self.rcv_acked = self.rcv_nxt;
         self.rcv_adv = self.rcv_adv.max(self.rcv_nxt + self.window_space());
         self.snd_wl1 = self.rcv_nxt;
         self.is_seen = true;
@@ -974,7 +979,7 @@ impl Connection {
         self.irs = segment.seq();
         self.rcv_nxt = segment.seq() + 1;
         self.rcv_adv = self.rcv_nxt;
-        self.negotiate(&segment.header.options);
+        self.negotiate(now, &segment.header.options);
         self.last_heard = now;
         if has_ack {
             self.snd_una = ack;
@@ -1032,6 +1037,31 @@ impl Connection {
         self.ack_now = true;
     }
 
+    fn timestamp_of(&self, segment: &Segment) -> Option<u32> {
+        let (value, _) = segment.header.options.timestamp?;
+        self.timestamps.then_some(value)
+    }
+
+    /// Whether the timestamp of `segment` is that of an old one, RFC 7323
+    /// section 5. A duplicate acknowledgment that says nothing new may be as
+    /// old as a retransmission of the peer takes, as on Linux.
+    fn is_replay(&self, now: Instant, segment: &Segment) -> bool {
+        let Some(value) = self.timestamp_of(segment) else {
+            return false;
+        };
+        if !self.peer_clock.is_replay(value, now) {
+            return false;
+        }
+        let window = usize::from(segment.header.window) << self.snd_wscale;
+        let is_duplicate = segment.has(Flags::ACK)
+            && segment.is_empty()
+            && segment.seq() == self.rcv_nxt
+            && segment.ack() == self.snd_una
+            && !self.takes_window(segment, window);
+        let ticks = self.rto().as_millis() as i32;
+        !is_duplicate || self.peer_clock.age(value, now) > ticks + ticks / 5
+    }
+
     fn input_synchronized(
         &mut self,
         now: Instant,
@@ -1039,14 +1069,13 @@ impl Connection {
         out: &mut impl Output,
     ) -> Events {
         let flags = segment.header.flags;
-        // PAWS, RFC 7323 section 5.
-        if self.timestamps && !flags.has(Flags::RST) {
-            if let Some((value, _)) = segment.header.options.timestamp {
-                if (value.wrapping_sub(self.ts_recent) as i32) < 0 {
-                    self.object(now, segment);
-                    return Events::NONE;
-                }
+        if !flags.has(Flags::RST) && self.is_replay(now, segment) {
+            // Acknowledgments that others overtook are common.
+            let is_old_ack = flags.has(Flags::ACK) && segment.is_empty();
+            if !is_old_ack || segment.seq() >= self.rcv_nxt {
+                self.object(now, segment);
             }
+            return Events::NONE;
         }
         if !self.acceptable(segment) {
             // A SYN for a connection still in TIME_WAIT is the caller's,
@@ -1058,11 +1087,11 @@ impl Connection {
         }
         self.last_heard = now;
         self.keepalive_probes = 0;
-        if self.timestamps {
-            if let Some((value, _)) = segment.header.options.timestamp {
-                if segment.seq() <= self.rcv_nxt {
-                    self.ts_recent = value;
-                }
+        if let Some(value) = self.timestamp_of(segment) {
+            // Not that of a later segment, as the peer times what is
+            // acknowledged by what comes back, RFC 7323 section 4.3.
+            if segment.seq() <= self.rcv_acked {
+                self.peer_clock.advance(value, now);
             }
         }
         if flags.has(Flags::RST) {
@@ -1471,7 +1500,10 @@ impl Connection {
 
     /// A header with the options every segment carries; the window and
     /// timestamps are filled in by `transmit`.
-    fn header(&self, seq: Seq, flags: Flags, window: u16) -> tcp::Header {
+    fn header(&mut self, seq: Seq, flags: Flags, window: u16) -> tcp::Header {
+        if flags.has(Flags::ACK) {
+            self.rcv_acked = self.rcv_nxt;
+        }
         tcp::Header {
             src_port: self.local.port(),
             dst_port: self.remote.port(),
@@ -1546,11 +1578,11 @@ impl Connection {
             }
             header.options.sack_permitted = offer || self.sack;
             if offer || self.timestamps {
-                header.options.timestamp = Some((self.ts_value(now), self.ts_recent));
+                header.options.timestamp = Some((self.ts_value(now), self.peer_clock.recent()));
             }
         } else {
             if self.timestamps {
-                header.options.timestamp = Some((self.ts_value(now), self.ts_recent));
+                header.options.timestamp = Some((self.ts_value(now), self.peer_clock.recent()));
             }
             let (blocks, count) = self.sack_blocks();
             for (slot, (left, right)) in header.options.sack.iter_mut().zip(&blocks[..count]) {
@@ -1684,7 +1716,7 @@ impl Connection {
         Options {
             timestamp: self
                 .timestamps
-                .then(|| (self.ts_value(now), self.ts_recent)),
+                .then(|| (self.ts_value(now), self.peer_clock.recent())),
             ..Options::default()
         }
     }
@@ -1993,6 +2025,10 @@ mod tests {
         sent.into_iter().map(segment).collect()
     }
 
+    fn stamp(segment: &mut Segment, value: u32) {
+        segment.header.options.timestamp.as_mut().unwrap().0 = value;
+    }
+
     #[test]
     fn a_late_acknowledgment_does_not_narrow_the_window() {
         let (mut tx, mut rx) = connected(Config::default());
@@ -2017,5 +2053,79 @@ mod tests {
         shut.header.window = 0;
         tx.input(Instant(0), &shut, &mut Vec::new());
         assert_eq!(tx.snd_wnd, 0);
+    }
+
+    #[test]
+    fn a_segment_may_be_one_tick_older_than_one_that_overtook_it() {
+        let (mut tx, mut rx) = connected(Config::default());
+        let mss = tx.mss();
+        let mut sent = stream(&mut tx, 3);
+        // As if it had been sent again when the clock had gone on.
+        stamp(&mut sent[0], 1);
+        rx.input(Instant(0), &sent[0], &mut Vec::new());
+        assert_eq!(rx.peer_clock.recent(), 1);
+        rx.input(Instant(0), &sent[1], &mut Vec::new());
+        assert_eq!(rx.readable(), 2 * mss);
+        stamp(&mut sent[2], u32::MAX);
+        let mut answers = Vec::new();
+        rx.input(Instant(0), &sent[2], &mut answers);
+        assert_eq!(rx.readable(), 2 * mss);
+        assert_eq!(answers.len(), 1);
+    }
+
+    #[test]
+    fn the_timestamp_is_that_of_what_is_acknowledged() {
+        let (mut tx, mut rx) = connected(Config::default());
+        let mut sent = stream(&mut tx, 3);
+        for (value, sent) in (1..).zip(&mut sent) {
+            stamp(sent, value);
+        }
+        let mut answers = Vec::new();
+        rx.input(Instant(0), &sent[0], &mut answers);
+        assert!(answers.is_empty());
+        rx.input(Instant(0), &sent[1], &mut answers);
+        let answer = segment(answers.pop().unwrap());
+        assert_eq!(answer.header.options.timestamp.unwrap().1, 1);
+        rx.input(Instant(0), &sent[2], &mut answers);
+        assert_eq!(rx.peer_clock.recent(), 3);
+    }
+
+    #[test]
+    fn a_silent_peer_may_have_any_timestamp() {
+        let (mut tx, mut rx) = connected(Config::default());
+        let mss = tx.mss();
+        let mut sent = stream(&mut tx, 2);
+        for sent in &mut sent {
+            stamp(sent, u32::MAX / 2 + 2);
+        }
+        let hour = Instant(0) + Duration::from_secs(3600);
+        rx.input(Instant(0), &sent[0], &mut Vec::new());
+        assert_eq!(rx.readable(), 0);
+        rx.input(hour, &sent[0], &mut Vec::new());
+        rx.input(hour, &sent[1], &mut Vec::new());
+        assert_eq!(rx.readable(), 2 * mss);
+    }
+
+    #[test]
+    fn old_acknowledgments_get_no_answer() {
+        let (mut tx, mut rx) = connected(Config::default());
+        rx.peer_clock.set(10, Instant(0));
+        let mut wire = Vec::new();
+        tx.ack_now = true;
+        tx.output(Instant(0), &mut wire);
+        let old = segment(wire.pop().unwrap());
+        // It is older than what is there and says nothing new.
+        rx.input(Instant(0), &old, &mut wire);
+        assert!(wire.is_empty());
+        assert_eq!(rx.objected_at, None);
+        for sent in stream(&mut tx, 2) {
+            rx.peer_clock.set(0, Instant(0));
+            rx.input(Instant(0), &sent, &mut wire);
+        }
+        wire.clear();
+        rx.peer_clock.set(10_000, Instant(0));
+        rx.input(Instant(0), &old, &mut wire);
+        assert!(wire.is_empty());
+        assert_eq!(rx.objected_at, None);
     }
 }

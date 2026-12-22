@@ -13,6 +13,7 @@
 //! 200 ms floor.
 
 mod conn;
+mod paws;
 pub mod recv;
 pub mod send;
 pub mod seq;
