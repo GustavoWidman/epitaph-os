@@ -38,6 +38,8 @@ pub const UEFI_MEMORY_TYPE_PERSISTENT: u32 = 14;
 /// writes put together, and as ordinary memory is.
 pub const UEFI_MEMORY_WC: u64 = 1 << 1;
 pub const UEFI_MEMORY_WB: u64 = 1 << 3;
+/// The firmware's runtime services use the range, whatever its type.
+pub const UEFI_MEMORY_RUNTIME: u64 = 1 << 63;
 
 /// OS-loader memory types (UEFI reserves 0x8000_0000 and up for OS loaders).
 /// The kernel never hands these frames to its allocator.
@@ -114,6 +116,26 @@ impl EfiMemoryDescriptor {
     pub const fn end(&self) -> u64 {
         self.physical_start + self.page_count * 4096
     }
+
+    /// Whether the firmware's runtime services need the range for as long as
+    /// the machine runs.
+    pub const fn is_runtime(&self) -> bool {
+        self.attributes & UEFI_MEMORY_RUNTIME != 0
+    }
+
+    /// Whether the kernel may hand the range to its page allocator once the
+    /// loader has jumped to it.
+    pub const fn is_usable(&self) -> bool {
+        !self.is_runtime()
+            && matches!(
+                self.memory_type,
+                UEFI_MEMORY_TYPE_CONVENTIONAL
+                    | UEFI_MEMORY_TYPE_LOADER_CODE
+                    | UEFI_MEMORY_TYPE_LOADER_DATA
+                    | UEFI_MEMORY_TYPE_BOOT_SERVICES_CODE
+                    | UEFI_MEMORY_TYPE_BOOT_SERVICES_DATA
+            )
+    }
 }
 
 /// Whether a range of this type is RAM that belongs in the direct map.
@@ -125,23 +147,6 @@ pub const fn memory_type_is_ram(memory_type: u32) -> bool {
             | UEFI_MEMORY_TYPE_MMIO
             | UEFI_MEMORY_TYPE_MMIO_PORT_SPACE
             | UEFI_MEMORY_TYPE_PAL_CODE
-    )
-}
-
-/// Whether the kernel may hand a range of this type to its page allocator
-/// once the loader has jumped to it. That includes what the firmware's
-/// runtime services would run from: nothing calls them, as power, reset and
-/// the clock go through ACPI, PSCI and devices.
-pub const fn memory_type_is_usable(memory_type: u32) -> bool {
-    matches!(
-        memory_type,
-        UEFI_MEMORY_TYPE_CONVENTIONAL
-            | UEFI_MEMORY_TYPE_LOADER_CODE
-            | UEFI_MEMORY_TYPE_LOADER_DATA
-            | UEFI_MEMORY_TYPE_BOOT_SERVICES_CODE
-            | UEFI_MEMORY_TYPE_BOOT_SERVICES_DATA
-            | UEFI_MEMORY_TYPE_RUNTIME_SERVICES_CODE
-            | UEFI_MEMORY_TYPE_RUNTIME_SERVICES_DATA
     )
 }
 
@@ -167,6 +172,36 @@ pub fn command_line(options: &[u16], buffer: &mut [u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn range(memory_type: u32, attributes: u64) -> EfiMemoryDescriptor {
+        EfiMemoryDescriptor {
+            memory_type,
+            attributes,
+            ..EfiMemoryDescriptor::default()
+        }
+    }
+
+    #[test]
+    fn runtime_services_keep_their_memory() {
+        for memory_type in [
+            UEFI_MEMORY_TYPE_RUNTIME_SERVICES_CODE,
+            UEFI_MEMORY_TYPE_RUNTIME_SERVICES_DATA,
+        ] {
+            assert!(!range(memory_type, UEFI_MEMORY_WB).is_usable());
+        }
+        // Firmware marks other ranges that its services use.
+        let data = UEFI_MEMORY_TYPE_BOOT_SERVICES_DATA;
+        assert!(range(data, UEFI_MEMORY_WB).is_usable());
+        assert!(!range(data, UEFI_MEMORY_WB | UEFI_MEMORY_RUNTIME).is_usable());
+    }
+
+    #[test]
+    fn what_the_loader_leaves_for_the_kernel_is_kept() {
+        for memory_type in [MEMORY_TYPE_KERNEL_IMAGE, MEMORY_TYPE_BOOT_DATA] {
+            assert!(!range(memory_type, UEFI_MEMORY_WB).is_usable());
+        }
+        assert!(range(UEFI_MEMORY_TYPE_CONVENTIONAL, UEFI_MEMORY_WB).is_usable());
+    }
 
     #[test]
     fn the_installer_knows_the_longest_command_line() {
