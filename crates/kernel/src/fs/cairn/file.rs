@@ -759,20 +759,14 @@ impl Node {
         }
     }
 
-    /// Zeroes file bytes `start..end`, which lie in one page, in the page
-    /// cache, reading the page first, so that nobody reads what the volume
-    /// has there before it is zeroed too. The caller keeps the page until
-    /// then.
-    fn zero_in_page(&self, start: u64, end: u64) -> Result<Option<Arc<Page>>, Errno> {
+    /// The page with the file bytes `start..end`, which lie in one, read if
+    /// it is not in the cache. `None` if there are none.
+    fn page_of(&self, start: u64, end: u64) -> Result<Option<Arc<Page>>, Errno> {
         let index = start / PAGE;
         if start >= end || index >= self.file_pages() {
             return Ok(None);
         }
-        let page = self.page(index, index..index + 1)?;
-        let within = (start % PAGE) as usize;
-        let len = (end - start) as usize;
-        contents::fill(&page, within..within + len, |bytes| bytes.fill(0));
-        Ok(Some(page))
+        self.page(index, index..index + 1).map(Some)
     }
 
     /// Zeroes what a mapping stored past the end of the file, at `size`, in
@@ -782,7 +776,11 @@ impl Node {
         let end = size.next_multiple_of(PAGE);
         match size == end || !self.pages.holds_any(size / PAGE..end / PAGE) {
             true => Ok(()),
-            false => self.zero_in_page(size, end).map(drop),
+            false => {
+                let page = self.page_of(size, end)?;
+                zero(&page, size, end);
+                Ok(())
+            }
         }
     }
 
@@ -808,30 +806,29 @@ impl Node {
         }
         // One in flight may have the pages this cuts.
         let _writeback = self.writeback.lock();
-        let cut = size.div_ceil(PAGE)..u64::MAX;
-        let mut last = None;
-        if size < old {
-            last = self.zero_in_page(size, size.next_multiple_of(PAGE))?;
-            self.size.store(size, Ordering::Release);
-            self.pages.remove(cut.clone());
-            self.forget_dirty(cut.clone());
-        }
-        let truncated = {
-            let mut volume = self.shared.volume.write();
-            let now = volume.now;
-            self.change_data(&mut volume, |volume| {
-                volume.truncate(self.id, size as usize)?;
-                volume.update(self.id, |inode| (inode.mtime, inode.ctime) = (now, now))
-            })
+        let end = size.next_multiple_of(PAGE);
+        // Kept, so that nobody has to read it while the volume has zeros at
+        // the end of it and the cache does not.
+        let last = match size < old {
+            true => self.page_of(size, end)?,
+            false => None,
         };
-        drop(last);
-        if size < old {
-            // A reader that saw the old size may have read more since.
-            self.pages.remove(cut);
-        }
-        truncated?;
+        let mut volume = self.shared.volume.write();
+        let now = volume.now;
+        // The pages stay as they are if the volume cannot do it.
+        self.change_data(&mut volume, |volume| {
+            volume.truncate(self.id, size as usize)?;
+            volume.update(self.id, |inode| (inode.mtime, inode.ctime) = (now, now))
+        })?;
+        zero(&last, size, end);
         self.size.store(size, Ordering::Release);
         *self.mtime.lock() = None;
+        drop(volume);
+        if size < old {
+            let cut = end / PAGE..u64::MAX;
+            self.pages.remove(cut.clone());
+            self.forget_dirty(cut);
+        }
         Ok(())
     }
 
@@ -854,27 +851,30 @@ impl Node {
         // One in flight may have the pages this cuts.
         let _writeback = self.writeback.lock();
         let first = offset.next_multiple_of(PAGE);
-        let head = self.zero_in_page(offset, first.min(end))?;
-        let tail = match end - end % PAGE {
-            start if start >= first => self.zero_in_page(start, end)?,
-            _ => None,
-        };
-        let whole = first / PAGE..end / PAGE;
-        let whole = whole.start..whole.end.max(whole.start);
+        let last = end - end % PAGE;
+        let head = (offset, first.min(end));
+        let tail = (last.max(first), end);
+        // Kept, so that nobody has to read them while the volume has zeros
+        // there and the cache does not.
+        let edges = [
+            (self.page_of(head.0, head.1)?, head),
+            (self.page_of(tail.0, tail.1)?, tail),
+        ];
+        let mut volume = self.shared.volume.write();
+        // The pages stay as they are if the volume cannot do it.
+        self.change_data(&mut volume, |volume| {
+            volume.punch(self.id, offset as usize, (end - offset) as usize)
+        })?;
+        for (page, (start, end)) in &edges {
+            zero(page, *start, *end);
+        }
+        let whole = first / PAGE..last.max(first) / PAGE;
+        drop(volume);
         self.pages.remove(whole.clone());
-        self.forget_dirty(whole.clone());
-        let punched = {
-            let mut volume = self.shared.volume.write();
-            self.change_data(&mut volume, |volume| {
-                volume.punch(self.id, offset as usize, (end - offset) as usize)
-            })
-        };
-        drop((head, tail));
-        // A reader may have read what was there before.
-        self.pages.remove(whole);
+        self.forget_dirty(whole);
         self.modified();
         self.listed();
-        punched
+        Ok(())
     }
 
     /// Writes `len` bytes that `fill` copies in; see [`Inode::write_from`].
@@ -985,6 +985,16 @@ impl Node {
         self.mark_dirty(index..index + 1, &promised);
         drop(page);
         Ok(())
+    }
+}
+
+/// Zeroes the file bytes `start..end` in `page`, which has them, if there is
+/// one.
+fn zero(page: &Option<Arc<Page>>, start: u64, end: u64) {
+    if let Some(page) = page {
+        let within = (start % PAGE) as usize;
+        let range = within..within + (end - start) as usize;
+        contents::fill(page, range, |bytes| bytes.fill(0));
     }
 }
 
