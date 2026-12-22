@@ -1111,6 +1111,33 @@ fn pam_name_is_not_listed_as_unapplied_in_status() {
 }
 
 #[test]
+fn show_answers_a_unit_at_a_time() {
+    let mut world = system();
+    let machine = Machine {
+        identity: identity(),
+        journal: Journal::new(1 << 20),
+        processes: Vec::new(),
+    };
+    let showing = |world: &World, line: &str| match call(line) {
+        Ok(Call::Query(query)) => query.showing(&world.manager),
+        _ => panic!("not a query: {line}"),
+    };
+    assert!(showing(&world, "status web").is_none());
+    let mut some = showing(&world, "show web bad a/b -p Id").unwrap();
+    assert_eq!(some.reply.status, 1);
+    assert!(!some.is_over());
+    let mut next = |world: &mut World| some.next(&mut world.manager, &machine);
+    assert_eq!(next(&mut world).as_deref(), Some("Id=web.service\n"));
+    assert_eq!(next(&mut world).as_deref(), Some("\nId=bad.service\n"));
+    assert_eq!(next(&mut world), None);
+    assert!(some.is_over());
+    let count = world.manager.list().len();
+    let mut all = showing(&world, "show * -p Id").unwrap();
+    let texts = std::iter::from_fn(|| all.next(&mut world.manager, &machine));
+    assert_eq!(texts.count(), count);
+}
+
+#[test]
 fn show_prints_properties_and_cat_the_files() {
     let mut world = system();
     let reply = ask(&mut world, "show web -p ActiveState,MainPID");

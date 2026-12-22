@@ -1496,6 +1496,10 @@ impl Init {
         }
         match call {
             Call::Query(query) => {
+                if let Some(showing) = query.showing(&self.manager) {
+                    client.state = State::Showing(Box::new(showing));
+                    return;
+                }
                 let reply = query.answer(
                     &mut self.manager,
                     &Machine {
@@ -1561,8 +1565,14 @@ impl Init {
 
     /// Writes what there is for a client. Returns whether it stays.
     fn write_client(&mut self, token: u64, client: &mut Client) -> bool {
+        // One unit for each time around the loop.
+        if !client.is_blocked() {
+            self.show_next(client);
+        }
+        let shows = matches!(client.state, State::Showing(_));
         match client.write(&self.log) {
             Ok(more) => {
+                let more = more || shows;
                 let out = if more { libc::EPOLLOUT } else { 0 };
                 let events = libc::EPOLLIN | out;
                 self.epoll.modify(&client.socket, events, token).is_ok()
@@ -1584,6 +1594,31 @@ impl Init {
             .collect();
         for token in behind {
             self.write_again(token);
+        }
+    }
+
+    /// Makes the next part of an answer to `systemctl show`.
+    fn show_next(&mut self, client: &mut Client) {
+        let State::Showing(showing) = &mut client.state else {
+            return;
+        };
+        let mut showing = std::mem::take(showing);
+        let machine = Machine {
+            client,
+            stored: &self.stored,
+            owners: &self.owners,
+            cgroups: &self.cgroups,
+            log: &self.log,
+        };
+        if let Some(text) = showing.next(&mut self.manager, &machine) {
+            client.show(&text);
+        }
+        if showing.is_over() {
+            client.answer(&showing.reply);
+            // What it loaded to look at goes again.
+            self.events.push_back(Event::Tick);
+        } else {
+            client.state = State::Showing(showing);
         }
     }
 

@@ -7,7 +7,7 @@ use unit::journalctl::Reading;
 use unit::manager::{Clock, JobResult};
 use unit::name::Name;
 use unit::quota::{Place, Quota};
-use unit::systemctl::{self, Reply};
+use unit::systemctl::{self, Reply, Showing};
 
 use super::log::Log;
 use crate::wire::{self, END, ERR, OUT};
@@ -45,6 +45,8 @@ pub enum State {
         next: u64,
         last: Option<(u64, Clock)>,
     },
+    /// `systemctl show` prints it a unit at a time.
+    Showing(Box<Showing>),
     /// All of the answer is made.
     Answered,
 }
@@ -131,6 +133,13 @@ impl Client {
         self.output.extend(response.as_bytes());
         self.output.push(0);
         self.state = State::Answered;
+    }
+
+    /// Adds the next unit to the answer.
+    pub fn show(&mut self, text: &str) {
+        if !text.is_empty() {
+            wire::frame(OUT, text.as_bytes(), &mut self.output);
+        }
     }
 
     pub fn answer(&mut self, reply: &Reply) {

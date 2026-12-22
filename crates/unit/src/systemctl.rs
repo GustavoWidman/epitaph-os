@@ -2,7 +2,7 @@
 //! arguments to the manager, which plans the jobs they ask for or answers
 //! from what it knows.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
 use dbus::Value;
@@ -478,11 +478,126 @@ pub fn finished(problems: &[String], results: &[(Name, JobResult)], quiet: bool)
     reply
 }
 
+/// A `systemctl show` that prints one unit after the other, so that whoever
+/// answers can do something else in between.
+#[derive(Clone, Debug, Default)]
+pub struct Showing {
+    options: Options,
+    /// The units to print yet, after the manager itself if it is `None`.
+    left: VecDeque<Option<Name>>,
+    started: bool,
+    /// What there is to say besides the units, and the status to end with.
+    pub reply: Reply,
+}
+
+impl Showing {
+    /// The text of the next unit, or nothing after the last.
+    pub fn next<F: Files>(
+        &mut self,
+        manager: &mut Manager<F>,
+        system: &dyn System,
+    ) -> Option<String> {
+        let name = self.left.pop_front()?;
+        let mut text = match std::mem::replace(&mut self.started, true) {
+            true => "\n".to_string(),
+            false => String::new(),
+        };
+        self.options.show(manager, system, name.as_ref(), &mut text);
+        Some(text)
+    }
+
+    pub fn is_over(&self) -> bool {
+        self.left.is_empty()
+    }
+}
+
+impl Options {
+    /// Prints the properties of a unit, or of the manager without one.
+    fn show<F: Files>(
+        &self,
+        manager: &mut Manager<F>,
+        system: &dyn System,
+        unit: Option<&Name>,
+        out: &mut String,
+    ) {
+        let wanted = match self.properties.as_slice() {
+            [] => Wanted::All,
+            names => Wanted::Named(names),
+        };
+        let block: Vec<(&'static str, String)> = match unit {
+            None => {
+                let summary = manager.summary();
+                summary.iter().map(|p| p.text(manager.zone())).collect()
+            }
+            Some(name) => {
+                let unit = manager.ask(name);
+                let name = manager.name_of(unit);
+                let usage = Property::measured(wanted).then(|| system.usage(name));
+                let inputs = Inputs {
+                    environment: None,
+                    usage: usage.as_ref(),
+                    stored: usage.as_ref().map(|_| system.stored(name)),
+                    owner: system.owner(name),
+                };
+                manager
+                    .show_properties(unit, &inputs, wanted)
+                    .iter()
+                    .flat_map(|property| property.lines(manager.zone()))
+                    .collect()
+            }
+        };
+        for (name, value) in block {
+            if !wanted.names(name) {
+                continue;
+            }
+            // Asked for everything, an empty property needs `--all`.
+            if value.is_empty() && matches!(wanted, Wanted::All) && !self.all {
+                continue;
+            }
+            let _ = match self.value {
+                true => writeln!(out, "{value}"),
+                false => writeln!(out, "{name}={value}"),
+            };
+        }
+    }
+}
+
 impl Query {
+    /// What to print unit by unit, if this is `systemctl show`.
+    pub fn showing<F: Files>(&self, manager: &Manager<F>) -> Option<Showing> {
+        if self.kind != QueryKind::Show {
+            return None;
+        }
+        let mut reply = Reply::default();
+        let mut left: VecDeque<_> = self
+            .patterns
+            .is_empty()
+            .then_some(None)
+            .into_iter()
+            .collect();
+        left.extend(self.names(manager, &mut reply).into_iter().map(Some));
+        Some(Showing {
+            options: self.options.clone(),
+            left,
+            started: false,
+            reply,
+        })
+    }
+
     pub fn answer<F: Files>(&self, manager: &mut Manager<F>, system: &dyn System) -> Reply {
+        if let Some(mut showing) = self.showing(manager) {
+            let mut out = String::new();
+            while let Some(text) = showing.next(manager, system) {
+                out.push_str(&text);
+            }
+            return Reply {
+                out,
+                ..showing.reply
+            };
+        }
         match self.kind {
+            QueryKind::Show => unreachable!("answered above"),
             QueryKind::Status => self.status(manager, system),
-            QueryKind::Show => self.show(manager, system),
             QueryKind::Cat => self.cat(manager),
             QueryKind::ListUnits => self.list_units(manager),
             QueryKind::ListJobs => self.list_jobs(manager),
@@ -509,20 +624,23 @@ impl Query {
 
     /// The units the patterns name, loading those that are not.
     fn units<F: Files>(&self, manager: &mut Manager<F>, reply: &mut Reply) -> Vec<UnitId> {
-        let mut units = Vec::new();
+        let names = self.names(manager, reply);
+        names.iter().map(|name| manager.ask(name)).collect()
+    }
+
+    /// The names of those units. A pattern stands for units that are loaded.
+    fn names<F: Files>(&self, manager: &Manager<F>, reply: &mut Reply) -> Vec<Name> {
+        let mut names = Vec::new();
         for pattern in &self.patterns {
             if pattern.contains(['*', '?', '[']) {
-                let names = manager.list();
-                let names = names
-                    .iter()
-                    .filter(|info| matches(pattern, info.name.as_str()));
-                units.extend(names.filter_map(|info| manager.find(&info.name)));
+                let known = manager.list().into_iter().map(|info| info.name);
+                names.extend(known.filter(|name| matches(pattern, name.as_str())));
                 continue;
             }
             // `status` also takes the ID of a process.
             if let Some(pid) = pattern.parse::<Pid>().ok().filter(|pid| *pid > 0) {
                 match manager.owner(pid) {
-                    Some(unit) => units.push(unit),
+                    Some(unit) => names.push(manager.name_of(unit).clone()),
                     None => {
                         let _ = writeln!(reply.err, "PID {pid} does not belong to any unit.");
                         reply.status = 4;
@@ -531,14 +649,14 @@ impl Query {
                 continue;
             }
             match unit_name(pattern) {
-                Ok(name) => units.push(manager.ask(&name)),
+                Ok(name) => names.push(name),
                 Err(problem) => {
                     let _ = writeln!(reply.err, "{problem}");
                     reply.status = 1;
                 }
             }
         }
-        units
+        names
     }
 
     fn check<F: Files>(
@@ -593,54 +711,6 @@ impl Query {
                 if !text.is_empty() && !text.ends_with('\n') {
                     reply.out.push('\n');
                 }
-            }
-        }
-        reply
-    }
-
-    fn show<F: Files>(&self, manager: &mut Manager<F>, system: &dyn System) -> Reply {
-        let mut reply = Reply::default();
-        let mut blocks: Vec<Vec<(&'static str, String)>> = Vec::new();
-        if self.patterns.is_empty() {
-            let summary = manager.summary();
-            blocks.push(summary.iter().map(|p| p.text(manager.zone())).collect());
-        }
-        let wanted = match self.options.properties.as_slice() {
-            [] => Wanted::All,
-            names => Wanted::Named(names),
-        };
-        for unit in self.units(manager, &mut reply) {
-            let name = manager.name_of(unit);
-            let usage = Property::measured(wanted).then(|| system.usage(name));
-            let inputs = Inputs {
-                environment: None,
-                usage: usage.as_ref(),
-                stored: usage.as_ref().map(|_| system.stored(name)),
-                owner: system.owner(name),
-            };
-            let block = manager
-                .show_properties(unit, &inputs, wanted)
-                .iter()
-                .flat_map(|property| property.lines(manager.zone()))
-                .collect();
-            blocks.push(block);
-        }
-        for (index, block) in blocks.iter().enumerate() {
-            if index > 0 {
-                reply.out.push('\n');
-            }
-            for (name, value) in block {
-                if !wanted.names(name) {
-                    continue;
-                }
-                // Asked for everything, an empty property needs `--all`.
-                if value.is_empty() && matches!(wanted, Wanted::All) && !self.options.all {
-                    continue;
-                }
-                let _ = match self.options.value {
-                    true => writeln!(reply.out, "{value}"),
-                    false => writeln!(reply.out, "{name}={value}"),
-                };
             }
         }
         reply
