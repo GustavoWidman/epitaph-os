@@ -341,6 +341,62 @@ fn a_failed_unmount_is_forgotten_once_somebody_else_unmounts() {
     assert_eq!(world.result("srv.mount"), "success");
 }
 
+const SRV: (&str, &str) = (
+    "srv.mount",
+    "[Unit]\nDefaultDependencies=no\n[Mount]\nWhat=tmpfs\nWhere=/srv\nType=tmpfs",
+);
+
+#[test]
+fn a_mount_unit_is_there_until_the_last_mount_at_its_place_goes() {
+    let mut world = World::new(&[]);
+    world.set_mounts(&["/srv", "/mnt", "/srv"]);
+    for (mounts, state) in [
+        (&["/mnt", "/srv"][..], "active (mounted)"),
+        (&["/srv", "/mnt", "/srv"], "active (mounted)"),
+        (&["/srv"], "active (mounted)"),
+        (&["/mnt"], "inactive (dead)"),
+    ] {
+        world.set_mounts(mounts);
+        assert_eq!(world.state("srv.mount"), state, "with {mounts:?}");
+    }
+}
+
+#[test]
+fn a_mount_that_went_before_the_table_was_read_is_gone() {
+    let mut world = World::new(&[SRV]);
+    world.set_mounts(&["/"]);
+    world.start("srv.mount");
+    assert_eq!(world.state("srv.mount"), "active (mounted)");
+    world.set_mounts(&["/"]);
+    assert_eq!(world.state("srv.mount"), "inactive (dead)");
+}
+
+#[test]
+fn a_mount_below_the_one_that_a_unit_took_away_is_its_mount() {
+    for files in [&[SRV][..], &[]] {
+        let mut world = World::new(files);
+        world.set_mounts(&["/srv", "/srv"]);
+        world.stop("srv.mount");
+        world.set_mounts(&["/srv"]);
+        assert_eq!(world.state("srv.mount"), "active (mounted)");
+        world.stop("srv.mount");
+        world.set_mounts(&[]);
+        assert_eq!(world.state("srv.mount"), "inactive (dead)");
+    }
+}
+
+#[test]
+fn a_mount_whose_file_went_is_what_the_kernel_says() {
+    let mut world = World::new(&[SRV]);
+    world.set_mounts(&["/srv"]);
+    world.tree.remove("/etc/systemd/system/srv.mount");
+    world.event(Event::DaemonReload);
+    assert_eq!(world.property("srv.mount", "LoadState"), "loaded");
+    assert_eq!(world.property("srv.mount", "What"), "none");
+    world.set_mounts(&[]);
+    assert_eq!(world.state("srv.mount"), "inactive (dead)");
+}
+
 #[test]
 fn the_target_starts_required_mounts_after_mount_discovery() {
     let mut world = World::new(&[

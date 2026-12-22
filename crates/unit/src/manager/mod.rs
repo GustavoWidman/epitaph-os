@@ -35,6 +35,7 @@ use crate::config::trigger::Watch;
 use crate::config::{Body, Condition, Dep, EmergencyAction, JobMode, Load, Unit};
 use crate::defaults::Barriers;
 use crate::load::{Files, Loader};
+use crate::mount_table::Changes;
 use crate::name::{Kind, Name};
 use crate::value::{Exit, Usec, INFINITY};
 
@@ -183,6 +184,9 @@ pub enum Action {
     /// Install a fragment or drop-in before the caller receives its reply.
     WriteUnit(crate::config::Source),
     RemoveTransient(Name),
+    /// Answer with all of the kernel's table of mounts, as [`Changes::whole`]
+    /// says.
+    ReadMounts,
     UnitNew(Name),
     UnitRemoved(Name),
     /// A job was installed. Merging another request does not announce it again.
@@ -439,15 +443,6 @@ pub struct Device {
     pub wants: Vec<Name>,
 }
 
-/// A mount in the kernel's table.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Mounted {
-    pub place: String,
-    pub what: String,
-    pub kind: String,
-    pub options: String,
-}
-
 #[derive(Clone, Debug)]
 pub enum Event {
     /// The names currently tagged by udev, including those not yet ready.
@@ -621,7 +616,8 @@ pub enum Event {
         unit: UnitId,
         pid: Option<Pid>,
     },
-    Mounts(Vec<Mounted>),
+    /// What changed in the kernel's table, starting with an empty one.
+    Mounts(Changes),
     /// Paths and priorities from /proc/swaps.
     Swaps(Vec<(String, i32)>),
 }
@@ -775,6 +771,11 @@ pub struct Manager<F> {
     jobs: BTreeMap<JobId, Job>,
     references: HashMap<(UnitId, u64), u32>,
     transient: BTreeSet<UnitId>,
+    /// How many lines of the kernel's table of mounts have the place of each
+    /// name.
+    mounts: HashMap<Name, u32>,
+    /// Mounts that a command of theirs changed since the table was looked at.
+    unsure_mounts: Vec<UnitId>,
     /// Units that may have nothing left to be kept for.
     suspects: BTreeSet<UnitId>,
     /// Units taken out of the graph whose slots are not free yet.
@@ -811,6 +812,8 @@ impl<F: Files> Manager<F> {
             jobs: BTreeMap::new(),
             references: HashMap::new(),
             transient: BTreeSet::new(),
+            mounts: HashMap::new(),
+            unsure_mounts: Vec::new(),
             suspects: BTreeSet::new(),
             retired: Vec::new(),
             last_job: 0,
@@ -1074,7 +1077,7 @@ impl<F: Files> Manager<F> {
             Event::PidFile { unit, pid } => self.service_pid_file(unit, pid),
             Event::Zone => self.zone_changed(),
             Event::ClockSet => self.clock_set(),
-            Event::Mounts(mounts) => self.mounts_changed(&mounts),
+            Event::Mounts(changes) => self.mounts_changed(changes),
             Event::Swaps(swaps) => self.swaps_changed(swaps),
         }
     }
@@ -1305,6 +1308,7 @@ impl<F: Files> Manager<F> {
         let mut limits = Vec::new();
         let mut managed_oom = Vec::new();
         let mut slice_filter_changed = false;
+        let mut read_mounts = false;
         let units = self.units.ids();
         for &unit in &units {
             if self.find(self.name_of(unit)) != Some(unit) {
@@ -1338,6 +1342,11 @@ impl<F: Files> Manager<F> {
                     managed_oom.push(unit);
                 }
             } else if self.units[unit].unit.source.is_some() {
+                // A mount without a file is what the kernel says it is.
+                let mounted = self.mounts.contains_key(&name);
+                if mounted && fresh.load == Load::NotFound {
+                    read_mounts = true;
+                }
                 self.units[unit].unit.load = fresh.load;
             }
         }
@@ -1359,6 +1368,9 @@ impl<F: Files> Manager<F> {
         });
         let gone: Vec<UnitId> = gone.collect();
         self.suspects.extend(gone);
+        if read_mounts {
+            self.actions.push(Action::ReadMounts);
+        }
         if slice_filter_changed {
             limits.extend(self.filtered_by_slices());
             limits.sort_unstable();

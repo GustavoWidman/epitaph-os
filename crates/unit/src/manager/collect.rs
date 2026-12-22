@@ -61,7 +61,10 @@ impl<F: Files> Manager<F> {
             (Body::Service(service), State::Service(_)) if service.fd_store_preserve
         );
         let has_job = entry.job.is_some() || entry.nop_job.is_some();
-        ended && !entry.occupied && !has_job && !holds_descriptors
+        // The kernel's table may have another mount there than the one that
+        // its command took away.
+        let mounted = entry.names.iter().any(|it| self.mounts.contains_key(it));
+        ended && !mounted && !entry.occupied && !has_job && !holds_descriptors
     }
 
     /// Whether `unit` says that it depends on `other`. Edges also come from

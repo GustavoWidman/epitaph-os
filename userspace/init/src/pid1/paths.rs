@@ -7,6 +7,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
 
 use unit::config::trigger::Watch;
+use unit::mount_table;
 
 use crate::sys::{self, c_string};
 
@@ -188,21 +189,5 @@ pub fn is_mount_point(path: &str) -> bool {
     mounts
         .lines()
         .filter_map(|line| line.split(' ').nth(4))
-        .any(|place| unescape(place) == path)
-}
-
-/// A path as the kernel's tables print it, with `\040` for a space.
-pub fn unescape(text: &str) -> String {
-    let mut bytes = Vec::new();
-    let mut rest = text.as_bytes();
-    while let [byte, tail @ ..] = rest {
-        let code = tail
-            .get(..3)
-            .and_then(|digits| std::str::from_utf8(digits).ok())
-            .and_then(|digits| u8::from_str_radix(digits, 8).ok())
-            .filter(|_| *byte == b'\\');
-        bytes.push(code.unwrap_or(*byte));
-        rest = if code.is_some() { &tail[3..] } else { tail };
-    }
-    String::from_utf8_lossy(&bytes).into_owned()
+        .any(|place| mount_table::unescape(place) == path)
 }

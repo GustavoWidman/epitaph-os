@@ -9,9 +9,9 @@ use std::path::{Component, Path, PathBuf};
 
 use libc::{MS_BIND, MS_MOVE, MS_REC, MS_SLAVE};
 use unit::config::sandbox::Propagation;
+use unit::mount_table;
 use unit::mounts::{below, Entry, Plan, State, What, CREDENTIALS, EMPTY, OS_RELEASE, STAGE};
 
-use super::paths::unescape;
 use crate::namespaces::{self as ns, Attributes};
 use crate::sys::{self, c_string, check};
 
@@ -109,7 +109,7 @@ fn build(plan: &mut Plan) -> io::Result<()> {
     let places = text.lines().filter_map(|line| line.split(' ').nth(4));
     let mounts: Vec<String> = places
         .filter_map(|place| {
-            let place = unescape(place);
+            let place = mount_table::unescape(place);
             let seen = below(&place, STAGE)?;
             Some(if seen.is_empty() { "/" } else { seen }.to_string())
         })
@@ -361,7 +361,7 @@ fn replace(target: &str, kind: &str, flags: u64, options: &str) -> io::Result<()
     let table = fs::read_to_string("/proc/self/mountinfo")?;
     let mut kept: Vec<(String, _)> = Vec::new();
     for place in table.lines().filter_map(|line| line.split(' ').nth(4)) {
-        let place = unescape(place);
+        let place = mount_table::unescape(place);
         let is_below = |above: &str| below(&place, above).is_some_and(|rest| !rest.is_empty());
         // Those further down come with the one above them.
         if is_below(target) && !kept.iter().any(|(above, _)| is_below(above)) {
