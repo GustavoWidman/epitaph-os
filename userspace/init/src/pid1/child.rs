@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use unit::config::exec::{Command, Exec, Limit, Privileges, Stream, WorkingDirectory};
 use unit::config::program::Program;
-use unit::config::sandbox::{PrivateUsers, ProtectControlGroups, ProtectHostname};
+use unit::config::sandbox::{Namespace, PrivateUsers, ProtectControlGroups, ProtectHostname};
 use unit::manager::{Role, Spawn, Task};
 use unit::mounts::{Plan, Start};
 use unit::words::{self, Environment};
@@ -144,6 +144,28 @@ fn own_descriptors(
         .step(LIMITS, || "leave the manager's descriptors".to_string())
 }
 
+/// Where a process tells the manager what it runs without.
+struct Complaints {
+    unit: String,
+    fd: RawFd,
+}
+
+impl Complaints {
+    /// `error` is why the process has no namespace of `kind`.
+    fn without(&self, kind: Namespace, error: &io::Error) {
+        let code = error.raw_os_error().unwrap_or(libc::EIO);
+        let text = format!("{}\n!{} {code}", self.unit, kind.as_str());
+        let _ = sys::write_all(self.fd, text.as_bytes());
+    }
+}
+
+/// Reads what [`Complaints::without`] wrote after the unit's name.
+pub fn without(text: &str) -> Option<(Namespace, io::Error)> {
+    let (kind, code) = text.strip_prefix('!')?.split_once(' ')?;
+    let error = io::Error::from_raw_os_error(code.parse().ok()?);
+    Some((Namespace::parse(kind)?, error))
+}
+
 /// Resumes a service child after the external PAM helper opened its session.
 pub fn resume(arguments: &[String]) -> ! {
     let (mut continuation, environment, complain, report) = match pam::load(arguments) {
@@ -158,7 +180,11 @@ pub fn resume(arguments: &[String]) -> ! {
         Ok(groups) => {
             continuation.identity.merge_groups(&groups);
             continuation.confinement.ambient |= sys::ambient_capabilities();
-            match finish(continuation, environment, None) {
+            let complaints = Complaints {
+                unit: unit.clone(),
+                fd: complain.as_raw_fd(),
+            };
+            match finish(continuation, environment, None, &complaints) {
                 Ok(never) => match never {},
                 Err(failure) => failure,
             }
@@ -356,8 +382,18 @@ fn command_line(
     complain_fd: RawFd,
     report_fd: Option<RawFd>,
 ) -> Result<Never, Failure> {
-    let exec = &*possible(&spawn.exec);
     let unit = spawn.group.name.as_str();
+    let confined = command.privileges != Privileges::Full;
+    let complaints = Complaints {
+        unit: unit.to_string(),
+        fd: complain_fd,
+    };
+    let exec = possible(&spawn.exec);
+    if confined && matches!(exec, Cow::Owned(_)) {
+        let error = io::Error::from_raw_os_error(libc::ENOSYS);
+        complaints.without(Namespace::Cgroup, &error);
+    }
+    let exec = &*exec;
     // SAFETY: no pointers. It fails only for a group's leader, which a new
     // process is not.
     unsafe { libc::setsid() };
@@ -369,7 +405,6 @@ fn command_line(
         })
     })?;
     let is_main = spawn.role == Role::Main;
-    let confined = command.privileges != Privileges::Full;
     let [tmp, var_tmp] = match &handed.shared {
         Some(shared) => shared.borrow().directories(),
         None => [None, None],
@@ -559,7 +594,7 @@ fn command_line(
             && script::ordinary_environment(&environment)
             && script.accepts(&environment)
     });
-    finish(continuation, environment, script)
+    finish(continuation, environment, script, &complaints)
 }
 
 fn pam_tty(exec: &Exec) -> Option<String> {
@@ -583,6 +618,7 @@ fn finish(
     mut c: Continuation,
     environment: Environment,
     script: Option<&Program>,
+    complaints: &Complaints,
 ) -> Result<Never, Failure> {
     // PAM may have changed the environment. Prepare both descriptors
     // before entering any namespaces or dropping privileges.
@@ -621,11 +657,13 @@ fn finish(
         go_through(inner)?;
     }
     match &mut c.plan {
-        Some(plan) => stage::enter(plan).step(NAMESPACE, || "set up mounts for it".to_string())?,
+        Some(plan) => stage::enter(plan, |error| complaints.without(Namespace::Mount, error))
+            .step(NAMESPACE, || "set up mounts for it".to_string())?,
         None => change_root(c.root_directory.as_deref())?,
     }
     if c.confined {
-        hostname(c.protect_hostname, c.hostname.as_deref())?;
+        let without = |error: &io::Error| complaints.without(Namespace::Uts, error);
+        hostname(c.protect_hostname, c.hostname.as_deref(), without)?;
     }
     if c.takes_user {
         c.identity.enter_groups()?;
@@ -784,13 +822,21 @@ fn change_root(root: Option<&str>) -> Result<(), Failure> {
         .step(CHROOT, || format!("make {root} the root"))
 }
 
-/// Gives the process a host name nobody else sees it change.
-fn hostname(protect: ProtectHostname, name: Option<&str>) -> Result<(), Failure> {
+/// Gives the process a host name nobody else sees it change, or tells
+/// `without` why it cannot have one.
+fn hostname(
+    protect: ProtectHostname,
+    name: Option<&str>,
+    without: impl FnOnce(&io::Error),
+) -> Result<(), Failure> {
     if protect == ProtectHostname::No {
         return Ok(());
     }
     match ns::unshare(libc::CLONE_NEWUTS) {
-        Err(error) if ns::is_unavailable(&error) => return Ok(()),
+        Err(error) if ns::is_unavailable(&error) => {
+            without(&error);
+            return Ok(());
+        }
         made => made.step(NAMESPACE, || "make a UTS namespace".to_string())?,
     }
     let Some(name) = name else {
@@ -1186,4 +1232,70 @@ fn working_directory(
         result => result,
     }
     .step(CHDIR, || format!("change to {path}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_process_runs_without_reaches_the_manager() {
+        let (ours, theirs) = sys::socket_pair(libc::SOCK_DGRAM).unwrap();
+        let complaints = Complaints {
+            unit: "a.service".to_string(),
+            fd: theirs.as_raw_fd(),
+        };
+        let read = || {
+            let mut buffer = [0; 256];
+            let length = sys::receive(&ours, &mut buffer).unwrap().length;
+            let text = String::from_utf8(buffer[..length].to_vec()).unwrap();
+            let (unit, problem) = text.split_once('\n').unwrap();
+            assert_eq!(unit, "a.service");
+            let (kind, error) = without(problem).unwrap();
+            (kind, error.raw_os_error())
+        };
+        let denied = io::Error::from_raw_os_error(libc::EPERM);
+        for kind in [Namespace::Mount, Namespace::Uts, Namespace::Cgroup] {
+            complaints.without(kind, &denied);
+            assert_eq!(read(), (kind, Some(libc::EPERM)));
+        }
+        assert!(without("start /bin/x: not found").is_none());
+
+        // SAFETY: no pointers.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        // The kernel lets an ordinary user make neither of these.
+        let result = hostname(ProtectHostname::Private, Some("own"), |error| {
+            complaints.without(Namespace::Uts, error)
+        });
+        assert!(result.is_ok());
+        assert_eq!(read(), (Namespace::Uts, Some(libc::EPERM)));
+        let exec = Exec {
+            no_new_privileges: true,
+            sandbox: unit::config::sandbox::Sandbox {
+                protect_kernel_logs: true,
+                ..Exec::default().sandbox
+            },
+            ..Exec::default()
+        };
+        let mut plan = Plan::new(&Start {
+            unit: "a.service",
+            exec: &exec,
+            confined: true,
+            rooted: true,
+            main: true,
+            tmp: None,
+            var_tmp: None,
+            notify: None,
+        })
+        .unwrap();
+        let enter = |plan: &mut Plan| {
+            stage::enter(plan, |error| complaints.without(Namespace::Mount, error))
+        };
+        enter(&mut plan).unwrap();
+        assert_eq!(read(), (Namespace::Mount, Some(libc::EPERM)));
+        plan.required = true;
+        assert!(enter(&mut plan).is_err());
+    }
 }
