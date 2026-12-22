@@ -89,6 +89,10 @@ rev32 0be037ab9a3abf70
 rev64 c7b052a33cc0246c
 rshrn 489ae015f8b5982b
 rsubhn 714b41bec3a47bf6
+saba 9dabe8fc1acc9355
+sabal 3e026ed23f83ee14
+sabd f26978a82b9bac65
+sabdl f590f6037813f136
 sadalp 8706f2118ef93d7a
 saddl dd7c4b784e6d9cbb
 saddlp ab5936ee5b055aae
@@ -125,6 +129,10 @@ tbl 64f79e646545b63d
 tbx 07658ef189ee5a20
 trn1 faaab81205324451
 trn2 1f5757ac5210358e
+uaba 27b1dbd13f99483e
+uabal 1179149058863e1a
+uabd a4cc88575438d56a
+uabdl 0c2b8414f66f4cab
 uadalp cb3b499f7a6ca4b5
 uaddl 802b2bcc3be9a527
 uaddlp 129c72df2f97d81d

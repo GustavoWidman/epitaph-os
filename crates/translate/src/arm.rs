@@ -3,8 +3,10 @@
 
 mod elements;
 mod floating;
+mod halving;
 mod integer;
 mod lanes;
+mod long;
 mod memory;
 mod saturating;
 mod vector;
