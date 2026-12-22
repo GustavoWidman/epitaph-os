@@ -2,7 +2,7 @@
 //! child can fill the queue but cannot grow it or hold up the manager.
 use super::*;
 use std::collections::VecDeque;
-use unit::journal::{Identity, Record, Transport};
+use unit::journal::{Fields, Identity, Record, Transport};
 
 pub(super) const BYTES: usize = 2 << 20;
 const RESERVE: usize = 128 << 10;
@@ -95,12 +95,14 @@ impl Queue {
         // Leave room for the optional SYSLOG_FACILITY and SYSLOG_PID
         // fields without enlarging every native or stdout allocation.
         let overhead = if entry.facility.is_some() || entry.syslog_pid.is_some() {
-            448
+            256
         } else {
-            384
+            192
         };
-        let mut bytes =
-            Vec::with_capacity((entry.message.len() + overhead).min(available).max(MESSAGE));
+        let shared = record.shared_fields(identity).map(Fields::bytes);
+        let shared_len: usize = shared.clone().map(<[u8]>::len).sum();
+        let expected = entry.message.len() + shared_len + overhead;
+        let mut bytes = Vec::with_capacity(expected.min(available).max(MESSAGE));
         bytes.extend(entry.clock.realtime.to_le_bytes());
         bytes.extend(entry.clock.monotonic.to_le_bytes());
         bytes.push(entry.priority);
@@ -117,15 +119,16 @@ impl Queue {
             }
         }
         let mut len = MESSAGE;
-        record.fields(identity, |key, value| {
+        record.own_fields(|key, value| {
             len = len.saturating_add(5 + key.len() + value.len());
             if len <= available {
-                bytes.extend(((key.len() + 1 + value.len()) as u32).to_le_bytes());
-                bytes.extend(key.as_bytes());
-                bytes.push(b'=');
-                bytes.extend(value);
+                Fields::write(&mut bytes, key, value);
             }
         });
+        len = len.saturating_add(shared_len);
+        if len <= available {
+            shared.for_each(|fields| bytes.extend(fields));
+        }
         let charge = len
             .saturating_add(len.div_ceil(PAYLOAD) * (HEADER + PART))
             .saturating_add(size_of::<Pending>());

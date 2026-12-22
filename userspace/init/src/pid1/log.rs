@@ -8,8 +8,8 @@ use std::os::unix::fs::{symlink, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::rc::Rc;
 
 use unit::journal::{
-    kernel, native, prefixed, syslog, Attribution, Description, Entry, Identity, Journal, Lines,
-    Origin, Output, Process, Record, SourceTime, StreamHeader, Transport,
+    kernel, native, prefixed, syslog, Attribution, Description, Entry, Fields, Identity, Journal,
+    Lines, Origin, Output, Process, Record, SourceTime, StreamHeader, Transport,
 };
 use unit::manager::Pid;
 use unit::name::Name;
@@ -291,7 +291,7 @@ impl Log {
                 let known = self.describe(sender, None, lookup);
                 record.entry.origin = Origin::Process(sender);
                 record.entry.unit = known.unit;
-                record.process = Some(known.process);
+                record.sender = Some(known.fields);
             }
             self.add(manager, record);
         }
@@ -386,7 +386,7 @@ impl Log {
         if let Some(sender) = sender {
             record.entry.origin = Origin::Process(sender);
             record.entry.unit = known.unit.clone();
-            record.process = Some(known.process.clone());
+            record.sender = Some(known.fields.clone());
         }
         self.add(manager, record);
         data.len() - rest.len()
@@ -408,7 +408,8 @@ pub struct Stream {
     /// What was read and there is no room for yet.
     rest: Vec<u8>,
     unit: Option<Rc<str>>,
-    process: Option<Rc<Process>>,
+    /// What the lines of that sender say of it.
+    known: Option<Rc<Fields>>,
     identifier: Option<Rc<str>>,
     priority: u8,
     facility: Option<u16>,
@@ -440,7 +441,7 @@ impl Stream {
             fixed_unit: true,
             lines: Lines::default(),
             unit: Some(unit.as_str().into()),
-            process: None,
+            known: None,
             identifier: Some(identifier.into()),
             priority: exec.syslog_level,
             facility: Some(exec.syslog_facility),
@@ -465,7 +466,7 @@ impl Stream {
             fixed_unit: false,
             lines: Lines::default(),
             unit: None,
-            process: None,
+            known: None,
             identifier: None,
             priority: 6,
             facility: None,
@@ -512,7 +513,7 @@ impl Stream {
                 if !self.fixed_unit {
                     self.unit = known.as_ref().and_then(|known| known.unit.clone());
                 }
-                self.process = known.map(|known| known.process);
+                self.known = known.map(|known| known.fields);
             }
             if !self.split(&buffer[..message.length], log, manager) {
                 return false;
@@ -528,7 +529,10 @@ impl Stream {
             .header
             .as_ref()
             .map_or(0, |header| StreamHeader::LINES - header.len());
-        bytes.split_inclusive(|byte| *byte == b'\n').count() > left
+        bytes
+            .split_inclusive(|byte| *byte == b'\n')
+            .nth(left)
+            .is_some()
     }
 
     pub fn unhandled(&self) -> u64 {
@@ -594,7 +598,7 @@ impl Stream {
                 message: text.to_vec(),
                 ..Default::default()
             });
-            record.process = self.process.clone();
+            record.sender = self.known.clone();
             record.console = self.console;
             log.add(manager, record);
         }

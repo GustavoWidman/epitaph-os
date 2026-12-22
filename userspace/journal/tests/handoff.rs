@@ -5,12 +5,7 @@ use unit::manager::Clock;
 
 fn push(q: &mut Queue, seq: u64, n: usize, priority: u8) {
     let id = Id::from_bytes([3; 16]).unwrap();
-    let identity = Identity {
-        boot: id,
-        machine: id,
-        hostname: "here".into(),
-        stable: true,
-    };
+    let identity = Identity::new("here".into(), id, id, true);
     let entry = Entry {
         clock: Clock {
             realtime: 100,
@@ -256,7 +251,7 @@ fn first_policy_filters_pending_records_without_renumbering() {
 #[test]
 fn passed_records_have_bounded_tokens_and_ordered_decisions() {
     use journal::handoff::Passed;
-    use unit::journal::{Description, Process, SourceTime};
+    use unit::journal::{Description, Fields, SourceTime};
     let sender = Sender {
         pid: 40,
         uid: 1002,
@@ -266,8 +261,7 @@ fn passed_records_have_bounded_tokens_and_ordered_decisions() {
         realtime: 100,
         monotonic: 11,
     };
-    let mut process = Process::default();
-    process.set_program(b"cat\n", b"/bin/cat", b"cat\0");
+    let fields = Fields::parse(b"\x09\0\0\0_COMM=cat").unwrap();
     for message in [
         Passed::Decode {
             token: 1,
@@ -275,7 +269,7 @@ fn passed_records_have_bounded_tokens_and_ordered_decisions() {
             source: SourceTime::Socket(86),
             known: Description {
                 unit: Some("foo.service".into()),
-                process: process.into(),
+                fields: fields.into(),
             },
         },
         Passed::Project {
