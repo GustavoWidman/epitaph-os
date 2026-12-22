@@ -379,12 +379,22 @@ impl<S: BlockSource> Filesystem<S> {
         Ok(Some((start, len)))
     }
 
+    /// Has the calls from here on fail with `NoSpace` rather than leave
+    /// fewer than `blocks` blocks free.
+    pub fn keep_blocks(&mut self, blocks: u64) {
+        self.kept_blocks = blocks;
+    }
+
     /// Allocates a run of up to `want` blocks, at least one: the first
     /// free one at or after `goal` in its group, else the first free one of
     /// the next groups with any. `NoSpace` when there is none.
     pub(crate) fn alloc_blocks(&mut self, goal: u64, want: u64) -> Result<(u64, u64), Error> {
         self.may_allocate()?;
-        let want = want.max(1);
+        let spare = self.free_blocks.saturating_sub(self.kept_blocks);
+        if spare == 0 {
+            return Err(Error::NoSpace);
+        }
+        let want = want.clamp(1, spare);
         let goal = goal.clamp(self.sb.first_data_block as u64, self.sb.blocks_count - 1);
         let goal_group = self.group_of(goal);
         let groups = self.sb.groups;

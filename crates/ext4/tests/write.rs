@@ -691,3 +691,20 @@ fn edited_leaves_can_become_indexes_or_be_freed_before_commit() {
         rig.finish();
     }
 }
+
+/// Blocks that a caller has to leave are not handed out, while a name that
+/// needs none is still made, and the next caller may take them.
+#[test]
+fn kept_blocks_stay_free() {
+    let mut rig = Rig::mount(ext4_image(32 * MIB, &[]));
+    let free = rig.fs.stats().free_blocks;
+    rig.fs.keep_blocks(free - 1);
+    rig.create(ROOT, b"last", NodeKind::Directory).unwrap();
+    let full = rig.create(ROOT, b"another", NodeKind::Directory);
+    assert!(matches!(full, Err(Error::NoSpace)), "{full:?}");
+    rig.create(ROOT, b"file", NodeKind::Regular).unwrap();
+    assert_eq!(rig.fs.stats().free_blocks, free - 1);
+    rig.fs.keep_blocks(0);
+    rig.create(ROOT, b"another", NodeKind::Directory).unwrap();
+    rig.finish();
+}
