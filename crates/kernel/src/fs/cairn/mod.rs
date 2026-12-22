@@ -138,6 +138,9 @@ struct Shared {
     /// The device name `mount` was given, for `/proc/mounts`.
     source: String,
     read_only: AtomicBool,
+    /// Whether it is about to become read-only. It takes no change any more,
+    /// but commits and writebacks go on until the last checkpoint is done.
+    closing: AtomicBool,
     /// One flush or checkpoint at a time, which those who wait for it share.
     committing: Mutex<()>,
     /// One step of a trim at a time.
@@ -169,7 +172,10 @@ struct Shared {
 
 impl Shared {
     fn writable(&self) -> Result<(), Errno> {
-        match self.read_only.load(Ordering::Relaxed) || self.writes.failed() {
+        // In this order: one that is closing no more is read-only already.
+        let is_closed =
+            self.closing.load(Ordering::Acquire) || self.read_only.load(Ordering::Relaxed);
+        match is_closed || self.writes.failed() {
             true => Err(Errno::EROFS),
             false => Ok(()),
         }
@@ -911,6 +917,7 @@ fn start(
         clock: Clock::new(),
         source,
         read_only: AtomicBool::new(read_only),
+        closing: AtomicBool::new(false),
         committing: Mutex::new(()),
         trimming: Mutex::new(()),
         saved: SpinLock::new(time::now()),
@@ -1066,11 +1073,15 @@ impl FileSystem for CairnFs {
         if read_only {
             shared.sync()?;
             // No change starts from here on; those on their way are out
-            // once the filesystem is closed.
-            shared.read_only.store(true, Ordering::Relaxed);
-            return shared.close(true).inspect_err(|_| {
-                shared.read_only.store(false, Ordering::Relaxed);
-            });
+            // once the filesystem is closed. It is read-only only then, as
+            // nobody commits anything on one that is.
+            shared.closing.store(true, Ordering::Relaxed);
+            let closed = shared.close(true);
+            if closed.is_ok() {
+                shared.read_only.store(true, Ordering::Relaxed);
+            }
+            shared.closing.store(false, Ordering::Release);
+            return closed;
         }
         if shared.device.read_only() || shared.writes.failed() {
             return Err(Errno::EROFS);
