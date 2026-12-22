@@ -26,6 +26,7 @@ mod personality;
 mod pod;
 pub mod ptrace;
 pub mod rseq;
+pub mod rtc;
 pub mod sched;
 pub mod seccomp;
 pub mod sg;

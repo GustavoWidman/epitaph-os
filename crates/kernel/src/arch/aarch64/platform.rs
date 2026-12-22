@@ -75,7 +75,7 @@ impl Platform for Aarch64 {
         timer::arm(time::ticks_at(deadline));
     }
 
-    fn rtc_unix_seconds() -> u64 {
+    fn rtc_unix_seconds() -> Option<u64> {
         timer::rtc_unix_seconds()
     }
 

@@ -231,7 +231,7 @@ fn mount_devfs(vfs: &Vfs, host: Arc<dyn Host>) -> vfs::Result<()> {
 fn char_location(device: &crate::device::Device, create: bool) -> Option<(Arc<dyn Inode>, &str)> {
     use crate::device::What;
     let is_dynamic = match device.what {
-        What::Input(_) | What::Usb(_) | What::Virtual(_) | What::Vcs(_) => true,
+        What::Input(_) | What::Clock | What::Usb(_) | What::Virtual(_) | What::Vcs(_) => true,
         What::Node(node) => dev::NODES.iter().all(|fixed| fixed.dev != node.dev),
         _ => false,
     };

@@ -2,6 +2,7 @@
 
 pub(crate) mod mem;
 pub(crate) mod random;
+pub(crate) mod rtc;
 
 use alloc::sync::Arc;
 
@@ -195,6 +196,7 @@ impl SpecialFiles for Devices {
             TUN => Arc::new(TunFile::open()),
             #[cfg(all(feature = "kcov", target_arch = "x86_64"))]
             crate::kcov::DEV => Arc::new(crate::kcov::Kcov::default()),
+            rtc::DEV => Arc::new(rtc::open()?),
             console::DEV => Arc::new(console::open()),
             console::SERIAL => Arc::new(console::open_serial(flags)?),
             hvc::DEV => Arc::new(hvc::open(flags)?),

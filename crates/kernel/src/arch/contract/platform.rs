@@ -83,8 +83,9 @@ pub trait Platform {
     /// it has passed.
     fn arm_timer(deadline: Instant);
 
-    /// The wall clock, read from the real-time clock.
-    fn rtc_unix_seconds() -> u64;
+    /// The wall clock, read from the real-time clock. `None` on a machine
+    /// without one that the kernel is to read itself.
+    fn rtc_unix_seconds() -> Option<u64>;
 
     /// Turns the machine off with the method `fadt` names. Returns when it
     /// names none or the machine stayed on.

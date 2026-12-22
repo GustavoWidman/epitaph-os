@@ -108,7 +108,7 @@ impl Platform for X86_64 {
         apic::start_timer(count.clamp(1, u128::from(u32::MAX)) as u32);
     }
 
-    fn rtc_unix_seconds() -> u64 {
+    fn rtc_unix_seconds() -> Option<u64> {
         clock::rtc_unix_seconds()
     }
 
