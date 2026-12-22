@@ -45,6 +45,7 @@ use core::{
 
 use ::filter::context::{Hook, Meta, Socket as Seen, Whole};
 use abi::Errno;
+use bpf::socket::Kind as Event;
 use net::{
     bytes::Checksum,
     exception::Exceptions,
@@ -65,6 +66,7 @@ use netfilter::{Crossing, Passage};
 
 use self::stats::Stat;
 use crate::{
+    cgroup::PacketFilters,
     irq,
     namespace::Net,
     netdev::{self, config, Config, Count, Direction, Kind, Link, LOOPBACK},
@@ -80,6 +82,41 @@ use crate::{
 pub const SEGMENT_LIMIT: usize = 64 * 1024 - 1024;
 /// The hop limit a socket sends with until `IP_TTL` changes it.
 pub const DEFAULT_TTL: u8 = 64;
+
+/// What programs see of a socket that `common` belongs to. A protocol of its
+/// own fills in the rest.
+fn seen(
+    family: Family,
+    protocol: u8,
+    common: &Common,
+    local: SocketAddr,
+    remote: Option<SocketAddr>,
+) -> bpf::socket::Socket {
+    // `TCP_ESTABLISHED` and `TCP_CLOSE`, whatever the protocol.
+    let state = if remote.is_some() { 1 } else { 7 };
+    let in_family = |address: SocketAddr| match family {
+        Family::V4 => address,
+        Family::V6 => SocketAddr::new(ip::map(address.ip()).into(), address.port()),
+    };
+    bpf::socket::Socket {
+        device: common.device,
+        family: family.raw(),
+        kind: abi::socket::SOCK_DGRAM,
+        protocol: protocol.into(),
+        mark: common.mark,
+        priority: common.transmit.priority,
+        source: Some(in_family(local)),
+        destination: remote.map(in_family),
+        state,
+    }
+}
+
+/// Runs the programs that see sockets close, for one that `group` has.
+fn close_seen(group: &PacketFilters, socket: impl FnOnce() -> bpf::socket::Socket) {
+    if crate::cgroup::watches_sockets() && group.events.has(Event::Release) {
+        group.events.release(&socket());
+    }
+}
 
 /// An address family of internet sockets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1659,6 +1696,20 @@ impl Socket {
             Socket::Udp(socket) => socket.owned(),
             Socket::Raw(socket) => socket.owned(),
         }
+    }
+
+    /// The programs of the control group that the socket was made in, if they
+    /// have any for `event`.
+    pub fn programs(&self, event: Event) -> Option<Arc<PacketFilters>> {
+        if !crate::cgroup::watches_sockets() {
+            return None;
+        }
+        let group = match self {
+            Socket::Tcp(socket) => socket.group(),
+            Socket::Udp(socket) => socket.group().clone(),
+            Socket::Raw(socket) => socket.group().clone(),
+        };
+        group.events.has(event).then_some(group)
     }
 
     pub fn family(&self) -> Family {

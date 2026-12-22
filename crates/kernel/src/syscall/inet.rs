@@ -3,6 +3,7 @@
 //! memory and the sockets of `inet`.
 
 mod multicast;
+mod programs;
 use multicast::{IP_MSFILTER, MCAST_JOIN_GROUP, MCAST_MSFILTER};
 
 use alloc::{sync::Arc, vec::Vec};
@@ -27,6 +28,7 @@ use super::{
     Result,
 };
 use crate::{
+    cgroup::watches_sockets,
     inet::{
         self,
         filter::Filter,
@@ -207,16 +209,24 @@ pub fn socket(domain: u32, raw_type: u32, protocol: u32) -> Result<Arc<OpenFile>
         gid: cred.egid,
     };
     let net = Net::current();
-    let ops: Arc<dyn vfs::FileOps> = match raw_type & SOCK_TYPE_MASK {
+    let kind = raw_type & SOCK_TYPE_MASK;
+    let (socket, made) = match kind {
         SOCK_STREAM => match protocol {
-            0 | IPPROTO_TCP => TcpSocket::new(family, owner, net),
+            0 | IPPROTO_TCP => {
+                let made = programs::make(family, kind, IPPROTO_TCP)?;
+                (Socket::Tcp(TcpSocket::new(family, owner, net)), made)
+            }
             _ => return Err(Errno::EPROTONOSUPPORT),
         },
         SOCK_DGRAM => match protocol {
-            0 | IPPROTO_UDP => UdpSocket::new(family, owner, net),
+            0 | IPPROTO_UDP => {
+                let made = programs::make(family, kind, IPPROTO_UDP)?;
+                (Socket::Udp(UdpSocket::new(family, owner, net)), made)
+            }
             protocol if protocol == icmp => {
                 may_ping(&net)?;
-                RawSocket::new_ping(family, owner, net)
+                let made = programs::make(family, kind, protocol)?;
+                (Socket::Raw(RawSocket::new_ping(family, owner, net)), made)
             }
             _ => return Err(Errno::EPROTONOSUPPORT),
         },
@@ -228,9 +238,23 @@ pub fn socket(domain: u32, raw_type: u32, protocol: u32) -> Result<Arc<OpenFile>
                 Ok(protocol) => protocol,
             };
             net.require(Capability::NetRaw)?;
-            RawSocket::new(family, protocol, owner, net)
+            let made = programs::make(family, kind, protocol.into())?;
+            let socket = RawSocket::new(family, protocol, owner, net);
+            (Socket::Raw(socket), made)
         }
         _ => return Err(Errno::ESOCKTNOSUPPORT),
+    };
+    if let Some([device, mark, priority]) = made {
+        set_common(&socket, |options| {
+            options.device = device;
+            options.mark = mark;
+            options.transmit.priority = priority;
+        });
+    }
+    let ops: Arc<dyn vfs::FileOps> = match socket {
+        Socket::Tcp(socket) => socket,
+        Socket::Udp(socket) => socket,
+        Socket::Raw(socket) => socket,
     };
     open(ops, raw_type & SOCK_NONBLOCK != 0)
 }
@@ -359,8 +383,8 @@ fn write_address(family: Family, buffer: u64, length: u64, address: SocketAddr) 
 
 /// Checks an address to bind: one of this machine's or the wildcard, unless
 /// the socket may have any, and a port below 1024 only with
-/// `CAP_NET_BIND_SERVICE`.
-fn check_bind(socket: &Socket, address: SocketAddr) -> Result<()> {
+/// `CAP_NET_BIND_SERVICE` or if `any_port`.
+fn check_bind(socket: &Socket, address: SocketAddr, any_port: bool) -> Result<()> {
     if let (Socket::Tcp(_) | Socket::Udp(_), IpAddr::V4(_)) = (socket, address.ip()) {
         if socket.family() == Family::V6 && v6only(socket) {
             return Err(Errno::EINVAL);
@@ -371,7 +395,7 @@ fn check_bind(socket: &Socket, address: SocketAddr) -> Result<()> {
     {
         return Err(Errno::EADDRNOTAVAIL);
     }
-    let port = !matches!(socket, Socket::Raw(_));
+    let port = !any_port && !matches!(socket, Socket::Raw(_));
     let start = socket.net().inet.unprivileged.start();
     let privileged = port && (1..start).contains(&address.port());
     if privileged && !socket.net().allows(Capability::NetBindService) {
@@ -461,14 +485,21 @@ fn may_send(domain: &Domain, family: Family, name: &Name) -> Result<()> {
 }
 
 pub fn bind(socket: Socket, name: &Name) -> Result {
-    let argument = Argument::of(name)?;
-    let address = argument.to_bind(socket.family());
+    let mut argument = Argument::of(name)?;
     let right = match socket {
         Socket::Udp(_) => Ports::LANDLOCK_ACCESS_NET_BIND_UDP,
         _ => Ports::LANDLOCK_ACCESS_NET_BIND_TCP,
     };
-    let address = confine(&socket, right, &argument, address)?;
-    check_bind(&socket, address)?;
+    let address = argument.to_bind(socket.family());
+    let (address, any_port) = if watches_sockets() {
+        // Programs see an address before anything but its length is checked.
+        confine(&socket, right, &argument, Ok(()))?;
+        let any_port = programs::bind(&socket, &mut argument)?;
+        (argument.to_bind(socket.family())?, any_port)
+    } else {
+        (confine(&socket, right, &argument, address)?, false)
+    };
+    check_bind(&socket, address, any_port)?;
     match socket {
         Socket::Tcp(socket) => socket.bind(address)?,
         Socket::Udp(socket) => socket.bind(address)?,
@@ -525,13 +556,20 @@ fn bound_device(socket: &Socket) -> Vec<u8> {
 
 pub fn connect(file: &OpenFile, socket: Socket, name: &Name) -> Result {
     let datagram = !matches!(socket, Socket::Tcp(_));
-    let argument = Argument::of(name)?;
-    let target = argument.target(socket.family(), datagram);
+    let mut argument = Argument::of(name)?;
     let right = match socket {
         Socket::Udp(_) => Ports::LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP,
         _ => Ports::LANDLOCK_ACCESS_NET_CONNECT_TCP,
     };
-    let address = match confine(&socket, right, &argument, target)? {
+    let target = if watches_sockets() {
+        confine(&socket, right, &argument, Ok(()))?;
+        programs::connect(&socket, &mut argument)?;
+        argument.target(socket.family(), datagram)?
+    } else {
+        let target = argument.target(socket.family(), datagram);
+        confine(&socket, right, &argument, target)?
+    };
+    let address = match target {
         Target::Address(address) => Some(peer(&socket, address)?),
         Target::Unspecified => None,
     };
@@ -1558,7 +1596,7 @@ pub fn send(
     let pending =
         (to.is_some() || asks.length != 0) && matches!(socket, Socket::Udp(udp) if udp.pending());
     let to = if pending { None } else { to };
-    let asked = match socket {
+    let mut asked = match socket {
         _ if pending || asks.length == 0 => Asked::default(),
         Socket::Tcp(_) => Asked::default(),
         _ => control::asked(socket.net(), socket.family(), asks)?,
@@ -1570,7 +1608,13 @@ pub fn send(
         None => None,
         Some(_) if matches!(socket, Socket::Tcp(_)) => None,
         Some(to) => match Argument::of(to)?.target(socket.family(), true)? {
-            Target::Address(address) => Some(peer(socket, address)?),
+            Target::Address(address) => {
+                let to = peer(socket, address)?;
+                Some(match watches_sockets() {
+                    true => peer(socket, programs::send(socket, address, &mut asked)?)?,
+                    false => to,
+                })
+            }
             Target::Unspecified => return Err(Errno::EAFNOSUPPORT),
         },
     };

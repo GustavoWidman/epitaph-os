@@ -972,6 +972,25 @@ impl RawSocket {
         SocketAddr::new(local.unwrap_or_else(|| self.family.any()), self.ident())
     }
 
+    pub fn group(&self) -> &Arc<crate::cgroup::PacketFilters> {
+        &self.group
+    }
+
+    /// What programs see of the socket.
+    pub fn seen(&self) -> bpf::socket::Socket {
+        let local = self.local_address();
+        let state = self.state.lock();
+        let remote = state.remote.map(|remote| SocketAddr::new(remote, 0));
+        let seen = super::seen(self.family, self.protocol, &state.options, local, remote);
+        match self.ping {
+            true => seen,
+            false => bpf::socket::Socket {
+                kind: abi::socket::SOCK_RAW,
+                ..seen
+            },
+        }
+    }
+
     pub fn peer_address(&self) -> Result<SocketAddr, Errno> {
         let remote = self.state.lock().remote.ok_or(Errno::ENOTCONN)?;
         Ok(SocketAddr::new(remote, 0))
@@ -1126,6 +1145,7 @@ impl FileOps for RawSocket {
     }
 
     fn release(&self, _file: &OpenFile) {
+        super::close_seen(&self.group, || self.seen());
         self.net.inet.groups.close(&self.net, self.inode.ino);
         self.net.inet.raw.remove(self);
     }

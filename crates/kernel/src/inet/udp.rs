@@ -903,6 +903,17 @@ impl UdpSocket {
             .unwrap_or_else(|| SocketAddr::new(self.family.any(), 0))
     }
 
+    pub fn group(&self) -> &Arc<crate::cgroup::PacketFilters> {
+        &self.group
+    }
+
+    /// What programs see of the socket.
+    pub fn seen(&self) -> bpf::socket::Socket {
+        let state = self.state.lock();
+        let local = state.local.unwrap_or(SocketAddr::new(self.family.any(), 0));
+        super::seen(self.family, ip::UDP, &state.options, local, state.remote)
+    }
+
     pub fn peer_address(&self) -> Result<SocketAddr, Errno> {
         self.state.lock().remote.ok_or(Errno::ENOTCONN)
     }
@@ -1220,6 +1231,7 @@ impl FileOps for UdpSocket {
     }
 
     fn release(&self, _file: &OpenFile) {
+        super::close_seen(&self.group, || self.seen());
         UdpSocket::release(self);
     }
 

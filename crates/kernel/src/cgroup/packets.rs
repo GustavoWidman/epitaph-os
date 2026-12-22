@@ -1,6 +1,6 @@
 //! Effective packet programs. All sockets made in a group share one pair
-//! of lists. Only opening the first socket and changing attachments walk
-//! the hierarchy.
+//! of lists, beside those of the programs that see what happens to a socket.
+//! Only opening the first socket and changing attachments walk the hierarchy.
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
@@ -153,6 +153,8 @@ impl Direct {
 pub struct PacketFilters {
     ingress: Chain,
     egress: Chain,
+    /// What runs when something happens to a socket.
+    pub events: super::sockets::Events,
 }
 
 impl PacketFilters {
@@ -170,6 +172,7 @@ impl PacketFilters {
                     filters
                         .egress
                         .replace(tree.effective_filters(id, Hook::Egress));
+                    filters.events.fill(tree, id);
                     Arc::new(filters)
                 })
                 .clone()
@@ -291,14 +294,18 @@ pub fn refresh(tree: &Tree, id: Id, hook: Hook) {
     if hook == Hook::Device {
         return;
     }
+    if let Hook::Socket(_) = hook {
+        super::sockets::mark_used();
+    }
     for dir in tree.within(id) {
         if let Some(filters) = dir.packets.get() {
-            let chain = if hook == Hook::Ingress {
-                &filters.ingress
-            } else {
-                &filters.egress
-            };
-            chain.replace(tree.effective_filters(dir.id(), hook));
+            let effective = tree.effective_filters(dir.id(), hook);
+            match hook {
+                Hook::Ingress => filters.ingress.replace(effective),
+                Hook::Egress => filters.egress.replace(effective),
+                Hook::Socket(kind) => filters.events.replace(kind, effective),
+                Hook::Device => {}
+            }
         }
     }
 }
