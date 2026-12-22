@@ -928,23 +928,76 @@ impl Node {
             true => self.page_of(size, end)?,
             false => None,
         };
-        let mut volume = self.shared.to_change()?;
-        let now = volume.now;
-        // The pages stay as they are if the volume cannot do it.
-        self.change_data(&mut volume, |volume| {
-            volume.truncate(self.id, size as usize)?;
-            volume.update(self.id, |inode| (inode.mtime, inode.ctime) = (now, now))
-        })?;
-        zero(&last, size, end);
-        self.size.store(size, Ordering::Release);
-        *self.mtime.lock() = None;
-        drop(volume);
+        let shared = &self.shared;
+        shared.truncating.fetch_add(1, Ordering::AcqRel);
+        let truncated = self.truncate_parts(size, &last);
+        shared.truncating.fetch_sub(1, Ordering::AcqRel);
+        truncated?;
         if size < old {
             let cut = end / PAGE..u64::MAX;
             self.pages.remove(cut.clone());
             self.forget_dirty(cut);
         }
         Ok(())
+    }
+
+    /// Has the volume give the file its `size`, of which `last` is the last
+    /// page if that is cut. Others can have the volume between the parts of a
+    /// large file and while the disk reads the leaves for one.
+    fn truncate_parts(&self, size: u64, last: &Option<Arc<Page>>) -> Result<(), Errno> {
+        let shared = &self.shared;
+        let part = |is_first: bool| {
+            // If the disk does not have them, the volume says so, and gives a
+            // truncation up that has begun.
+            let _ = shared
+                .volume
+                .look(|volume| volume.need_to_truncate(self.id, size as usize));
+            let mut volume = match is_first {
+                true => shared.to_change()?,
+                false => shared.to_go_on()?,
+            };
+            let now = volume.now;
+            let mut is_done = false;
+            self.change_data(&mut volume, |volume| {
+                is_done = volume.truncate_part(self.id, size as usize)?;
+                if is_done {
+                    volume.update(self.id, |inode| (inode.mtime, inode.ctime) = (now, now))?;
+                }
+                Ok(())
+            })?;
+            if is_done {
+                zero(last, size, size.next_multiple_of(PAGE));
+                self.size.store(size, Ordering::Release);
+                *self.mtime.lock() = None;
+            }
+            Ok(is_done)
+        };
+        // The pages stay as they are if the volume cannot do it.
+        let mut is_done = part(true)?;
+        while !is_done {
+            is_done = part(false).inspect_err(|_| self.follow_size())?;
+        }
+        Ok(())
+    }
+
+    /// Takes the size that the volume has for the file, which is smaller, and
+    /// lets go of the pages after it. The caller holds `io`, or nobody writes
+    /// to the file.
+    pub(super) fn follow_size(&self) {
+        let mut volume = self.shared.volume.write_anyway();
+        let id = self.id;
+        let Ok((size, blocks)) =
+            volume.look(|volume| Ok((volume.inode(id)?.size, volume.blocks(id)?)))
+        else {
+            return;
+        };
+        let cut = size as u64 / PAGE..u64::MAX;
+        self.size.store(size as u64, Ordering::Release);
+        self.blocks.store(blocks as u64, Ordering::Relaxed);
+        self.changed(&mut volume, true);
+        drop(volume);
+        self.pages.remove(cut.clone());
+        self.forget_dirty(cut);
     }
 
     /// Makes file bytes `offset..end` a hole. The caller holds `io`.
