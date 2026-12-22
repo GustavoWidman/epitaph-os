@@ -1,18 +1,19 @@
 //! The drivers of virtio-scsi, SATA, ATAPI and NVMe disks, on a disk of each that xtask
 //! gives the machine: 16 MiB that read as zeros.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{sync::Arc, vec, vec::Vec};
 
 use abi::Errno;
 
 use super::{check, Test, TestResult};
 use crate::{
-    block::{self, watchdog, Batch, BlockDevice, Op, Segment, SECTOR_SIZE},
-    mm::{frame, PAGE_SIZE},
+    block::{self, virtio_scsi, watchdog, Batch, BlockDevice, Op, Segment, SECTOR_SIZE},
+    mm::{self, frame, PAGE_SIZE},
 };
 
 pub(super) const TESTS: &[Test] = &[
     ("names_and_sizes", names_and_sizes),
+    ("scsi_long_answer", scsi_long_answer),
     ("sata_bad_sectors", sata_bad_sectors),
     ("sata_timeouts", sata_timeouts),
     ("optical_reads", optical_reads),
@@ -47,6 +48,20 @@ fn names_and_sizes() -> TestResult {
         check(!disk.read_only(), "a disk is read-only")?;
     }
     Ok(())
+}
+
+/// A target may list more units than fit a page, in a buffer that is made of
+/// single frames when memory is in pieces.
+fn scsi_long_answer() -> TestResult {
+    const LEN: usize = 8 * PAGE_SIZE;
+    super::mm::in_single_frames(|| {
+        let buffer = vec![0u8; LEN];
+        check(mm::is_scattered(&buffer), "a buffer is a block")?;
+        check(
+            virtio_scsi::units_listed_in(LEN).as_deref() == Some(&[0]),
+            "the target does not list its unit",
+        )
+    })
 }
 
 /// Reads a page from each disk into memory that holds something else,
