@@ -1491,15 +1491,22 @@ impl<F: Files> Manager<F> {
     /// A unit came up without a job: start what it needs, stop what it
     /// conflicts with.
     fn pull_along(&mut self, unit: UnitId) {
-        for other in self.related(unit, &[Dep::Requires, Dep::BindsTo, Dep::Wants]) {
-            let ordered = self.edges(unit, Dep::After).contains(&other);
-            let exists = self.units[other].unit.load != Load::NotFound;
-            if !ordered && exists && self.active(other).is_down() {
-                self.enqueue(other, Request::Start, JobMode::Replace);
+        let ends = |active: Active| active.is_down() || active == Active::Deactivating;
+        // What is only wanted gives way to a job in place.
+        for (deps, mode) in [
+            (&[Dep::Requires, Dep::BindsTo][..], JobMode::Replace),
+            (&[Dep::Wants], JobMode::Fail),
+        ] {
+            for other in self.related(unit, deps) {
+                let ordered = self.edges(unit, Dep::After).contains(&other);
+                let exists = self.units[other].unit.load != Load::NotFound;
+                if !ordered && exists && ends(self.active(other)) {
+                    self.enqueue(other, Request::Start, mode);
+                }
             }
         }
         for other in self.related(unit, &[Dep::Conflicts, Dep::ConflictedBy]) {
-            if !self.active(other).is_down() {
+            if !ends(self.active(other)) {
                 self.enqueue(other, Request::Stop, JobMode::Replace);
             }
         }
