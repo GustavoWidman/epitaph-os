@@ -58,7 +58,12 @@ const ICR_LEVEL: u32 = 1 << 15;
 const ICR_INIT: u32 = 0b101 << 8;
 const ICR_STARTUP: u32 = 0b110 << 8;
 const SPURIOUS: u32 = 0xf0;
+/// The first of eight registers with a bit for each interrupt being served.
+const IN_SERVICE: u32 = 0x100;
+const VERSION: u32 = 0x30;
 const LVT_TIMER: u32 = 0x320;
+const LVT_THERMAL: u32 = 0x330;
+const LVT_COUNTERS: u32 = 0x340;
 const LVT_LINT0: u32 = 0x350;
 const LVT_LINT1: u32 = 0x360;
 const LVT_ERROR: u32 = 0x370;
@@ -68,6 +73,8 @@ const TIMER_DIVIDE: u32 = 0x3e0;
 const LVT_MASKED: u32 = 1 << 16;
 /// An NMI, in the interrupt command register too.
 const LVT_NMI: u32 = 0b100 << 8;
+const LVT_DELIVERY: u32 = 0b111 << 8;
+const LVT_SMI: u32 = 0b010 << 8;
 const LVT_TSC_DEADLINE: u32 = 0b10 << 17;
 const SOFTWARE_ENABLE: u32 = 1 << 8;
 const DIVIDE_BY_16: u32 = 0b0011;
@@ -163,9 +170,32 @@ pub(super) fn init_local_apic() {
         },
     );
     write(LVT_ERROR, LVT_MASKED);
+    // Older local APICs lack these two.
+    let entries = (read(VERSION) >> 16) & 0xff;
+    if entries >= 4 {
+        write(LVT_COUNTERS, LVT_MASKED);
+    }
+    // The cooling of the machine may depend on an SMI to the firmware.
+    if entries >= 5 && read(LVT_THERMAL) & LVT_DELIVERY != LVT_SMI {
+        write(LVT_THERMAL, LVT_MASKED);
+    }
     write(LVT_TIMER, LVT_MASKED | u32::from(TIMER_VECTOR));
     write(TIMER_DIVIDE, DIVIDE_BY_16);
     write(SPURIOUS, SOFTWARE_ENABLE | u32::from(SPURIOUS_VECTOR));
+    end_served();
+}
+
+/// Ends the interrupts that whatever ran before took and did not end. Lower
+/// ones would never come in. One that waited is served in its place and
+/// takes a turn of its own.
+fn end_served() {
+    let is_serving = || (0..8).any(|word| read(IN_SERVICE + word * 0x10) != 0);
+    for _ in 0..=u8::MAX {
+        if !is_serving() {
+            return;
+        }
+        write(EOI, 0);
+    }
 }
 
 /// Has `handler` run on this CPU for each interrupt of `device`, whose line is

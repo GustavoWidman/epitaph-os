@@ -13,24 +13,36 @@
 //! with its priority and enable bit, and has a pending table of its own.
 //! The kernel hands out LPIs from 8192 up, and names each by its distance
 //! from 8192 as its `irq` slot.
+//!
+//! A redistributor may refuse to let go of its two tables until it is reset.
+//! So a kernel that starts another one marks their memory as
+//! `MEMORY_TYPE_INTERRUPT_TABLES`, and the next kernel goes on with them.
 
 use alloc::{collections::BTreeMap, vec::Vec};
 use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 
+use epitaph_boot::{map::is_all, MEMORY_TYPE_INTERRUPT_TABLES};
 use spin::Once;
 
+use super::{
+    gic::{GICR_CTLR, GICR_CTLR_RWP},
+    timer,
+};
 use crate::{
     irq::{Msi, SLOTS},
-    mm::{frame, paging::map_mmio, PhysAddr},
+    log,
+    mm::{self, frame, paging::map_mmio, PhysAddr},
     mmio,
     percpu::MAX_CPUS,
     sync::IrqSpinLock,
 };
 
 pub(super) const FIRST_LPI: u32 = 8192;
+/// With fewer bits in an interrupt ID there are no LPIs.
+const MIN_ID_BITS: u32 = 14;
 /// LPI IDs have this many bits, so the configuration table covers
 /// `FIRST_LPI..1 << LPI_ID_BITS`.
-const LPI_ID_BITS: u32 = 14;
+const LPI_ID_BITS: u32 = MIN_ID_BITS;
 const LPI_COUNT: usize = (1 << LPI_ID_BITS) - FIRST_LPI as usize;
 const LPI_PRIORITY: u8 = 0xa0;
 const LPI_ENABLE: u8 = 1;
@@ -42,6 +54,16 @@ const GICR_CTLR_ENABLE_LPIS: u32 = 1;
 const GICR_PROPBASER: usize = 0x70;
 const GICR_PENDBASER: usize = 0x78;
 const PENDBASER_PTZ: u64 = 1 << 62;
+/// The bits of an interrupt ID, less one.
+const PROPBASER_ID_BITS: u64 = 0b1_1111;
+/// The addresses in the two registers.
+const PROPBASER_TABLE: u64 = 0x000f_ffff_ffff_f000;
+const PENDBASER_TABLE: u64 = 0x000f_ffff_ffff_0000;
+/// The block of frames for a configuration table.
+const PROPERTIES_ORDER: usize = LPI_COUNT
+    .div_ceil(PAGE)
+    .next_power_of_two()
+    .trailing_zeros() as usize;
 
 const GITS_SIZE: usize = 0x2_0000;
 const GITS_CTLR: usize = 0x0000;
@@ -52,6 +74,7 @@ const GITS_CREADR: usize = 0x0090;
 const GITS_BASER: usize = 0x0100;
 const GITS_TRANSLATER: u64 = 0x1_0040;
 const GITS_CTLR_ENABLED: u32 = 1;
+const GITS_CTLR_QUIESCENT: u32 = 1 << 31;
 const GITS_TYPER_PTA: u64 = 1 << 19;
 const BASER_TYPE_DEVICES: u64 = 1;
 const BASER_TYPE_COLLECTIONS: u64 = 4;
@@ -81,6 +104,8 @@ const DEVICE_IDS: u64 = 1 << 13;
 /// The physical address of the LPI configuration table, zero while the
 /// kernel uses no LPIs.
 static PROPERTIES: AtomicU64 = AtomicU64::new(0);
+/// How many bits the interrupt IDs in the tables have.
+static ID_BITS: AtomicU32 = AtomicU32::new(LPI_ID_BITS);
 /// Each CPU's redistributor as an ITS command may name it: its physical
 /// address and its processor number. `GITS_TYPER.PTA` says which.
 static REDISTRIBUTORS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(u64::MAX) }; MAX_CPUS];
@@ -107,23 +132,69 @@ struct State {
 
 static NEXT_LPI: AtomicU32 = AtomicU32::new(FIRST_LPI);
 
-/// Allocates the LPI configuration table every redistributor shares, all
-/// LPIs disabled, when the distributor supports LPIs and an ITS exists.
-pub(super) fn init_lpis(gicd_typer: u32, its_bases: &[u64]) {
+/// Finds the LPI configuration table every redistributor shares, all LPIs
+/// disabled, when the distributor supports LPIs and an ITS exists. `gicr` is
+/// this CPU's redistributor.
+pub(super) fn init_lpis(gicd_typer: u32, its_bases: &[u64], gicr: usize) {
     if gicd_typer & GICD_TYPER_LPIS == 0 || its_bases.is_empty() {
         return;
     }
-    let order = LPI_COUNT
-        .div_ceil(PAGE)
-        .next_power_of_two()
-        .trailing_zeros() as usize;
-    let Some(table) = frame::alloc_zeroed_frames(order) else {
-        return;
+    let table = match kept_properties(read64(gicr + GICR_PROPBASER)) {
+        Some((table, id_bits)) => {
+            let len = properties_len(id_bits) as usize;
+            // SAFETY: the table is this long, and only the redistributors
+            // read it.
+            unsafe { table.to_virt().as_ptr::<u8>().write_bytes(0, len) };
+            fence(Ordering::SeqCst);
+            ID_BITS.store(id_bits, Ordering::Relaxed);
+            Some(table)
+        }
+        None => frame::alloc_zeroed_frames(PROPERTIES_ORDER),
     };
-    PROPERTIES.store(table.as_u64(), Ordering::Relaxed);
+    if let Some(table) = table {
+        PROPERTIES.store(table.as_u64(), Ordering::Relaxed);
+    }
 }
 
-/// Points this CPU's redistributor at the configuration table and a new
+/// The bytes of a configuration table, with one for each LPI.
+fn properties_len(id_bits: u32) -> u64 {
+    (1 << id_bits) - u64::from(FIRST_LPI)
+}
+
+/// The bytes of a pending table, with a bit for each interrupt ID.
+fn pending_len(id_bits: u32) -> u64 {
+    (1 << id_bits) / 8
+}
+
+/// The block of frames for a pending table, which must be 64 KiB aligned. A
+/// block from the buddy allocator is aligned as it is long.
+fn pending_order(id_bits: u32) -> usize {
+    let pages = pending_len(id_bits).div_ceil(PAGE as u64).max(16);
+    pages.next_power_of_two().trailing_zeros() as usize
+}
+
+/// The configuration table that a redistributor has in `propbaser`, and the
+/// bits of an interrupt ID in it, if the kernel that ran before this one left
+/// it for this one. That kernel may have used more LPIs than this one does,
+/// and the redistributors go by its number. Every such table has enough.
+fn kept_properties(propbaser: u64) -> Option<(PhysAddr, u32)> {
+    const { assert!(SLOTS + FIRST_LPI as usize <= 1 << MIN_ID_BITS) };
+    let id_bits = (propbaser & PROPBASER_ID_BITS) as u32 + 1;
+    if id_bits < MIN_ID_BITS {
+        return None;
+    }
+    let table = kept_table(propbaser & PROPBASER_TABLE, properties_len(id_bits))?;
+    Some((table, id_bits))
+}
+
+/// The table of `len` bytes at `address`, if the kernel that ran before this
+/// one left all of it for this one.
+fn kept_table(address: u64, len: u64) -> Option<PhysAddr> {
+    let map = mm::memory_map(mm::boot_info());
+    is_all(map, MEMORY_TYPE_INTERRUPT_TABLES, address, len).then(|| PhysAddr::new(address))
+}
+
+/// Points this CPU's redistributor at the configuration table and its
 /// pending table, enables its LPIs, and records how the ITS names it.
 /// `gicr` is its mapping and `phys` its physical address.
 pub(super) fn init_cpu(gicr: usize, phys: u64, typer: u64) {
@@ -131,23 +202,76 @@ pub(super) fn init_cpu(gicr: usize, phys: u64, typer: u64) {
     if properties == 0 {
         return;
     }
-    // The pending table holds a bit per interrupt ID and is 64 KiB aligned,
-    // which a block of 16 frames from the buddy allocator is.
-    let Some(pending) = frame::alloc_zeroed_frames(4) else {
+    let id_bits = ID_BITS.load(Ordering::Relaxed);
+    let pending = read64(gicr + GICR_PENDBASER) & PENDBASER_TABLE;
+    let kept = kept_table(pending, pending_len(id_bits));
+    let is_kept = kept.is_some();
+    // One that does not let go must have the tables that the others get.
+    let propbaser = read64(gicr + GICR_PROPBASER);
+    let has_ours = propbaser & PROPBASER_TABLE == properties
+        && propbaser & PROPBASER_ID_BITS == u64::from(id_bits - 1);
+    if !disable_lpis(gicr) && !(is_kept && has_ours) {
+        log!(
+            Error,
+            "Epitaph GIC: a redistributor keeps tables that this kernel cannot use, \
+             so its CPU gets no messages"
+        );
+        return;
+    }
+    let Some(pending) = kept.or_else(|| frame::alloc_zeroed_frames(pending_order(id_bits))) else {
         return;
     };
+    // A redistributor that still has its LPIs on ignores these two.
     write64(
         gicr + GICR_PROPBASER,
-        properties | REDIST_CACHEABLE | u64::from(LPI_ID_BITS - 1),
+        properties | REDIST_CACHEABLE | u64::from(id_bits - 1),
     );
+    let empty = if is_kept { 0 } else { PENDBASER_PTZ };
     write64(
         gicr + GICR_PENDBASER,
-        pending.as_u64() | REDIST_CACHEABLE | PENDBASER_PTZ,
+        pending.as_u64() | REDIST_CACHEABLE | empty,
     );
-    write32(gicr, read32(gicr) | GICR_CTLR_ENABLE_LPIS);
+    write32(
+        gicr + GICR_CTLR,
+        read32(gicr + GICR_CTLR) | GICR_CTLR_ENABLE_LPIS,
+    );
     let cpu = crate::percpu::this().id;
     PROCESSORS[cpu].store((typer >> 8) & 0xffff, Ordering::Release);
     REDISTRIBUTORS[cpu].store(phys, Ordering::Release);
+}
+
+/// Has the redistributor at `gicr` stop using its tables, and reports whether
+/// it did.
+fn disable_lpis(gicr: usize) -> bool {
+    let control = read32(gicr + GICR_CTLR);
+    if control & GICR_CTLR_ENABLE_LPIS == 0 {
+        return true;
+    }
+    write32(gicr + GICR_CTLR, control & !GICR_CTLR_ENABLE_LPIS);
+    wait_until(|| read32(gicr + GICR_CTLR) & GICR_CTLR_RWP == 0)
+        && read32(gicr + GICR_CTLR) & GICR_CTLR_ENABLE_LPIS == 0
+}
+
+/// Has the ITS translate nothing more, and waits until it is done with its
+/// tables and its queue.
+fn disable_its(mmio: usize) -> bool {
+    write32(
+        mmio + GITS_CTLR,
+        read32(mmio + GITS_CTLR) & !GITS_CTLR_ENABLED,
+    );
+    wait_until(|| read32(mmio + GITS_CTLR) & GITS_CTLR_QUIESCENT != 0)
+}
+
+/// Waits up to a second, as Linux does.
+fn wait_until(done: impl Fn() -> bool) -> bool {
+    let start = timer::ticks();
+    while !done() {
+        if timer::ticks() - start > timer::hz() {
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+    true
 }
 
 /// Brings up the first ITS: its device and collection tables and its
@@ -163,6 +287,11 @@ pub(super) fn init_its(its_bases: &[u64]) {
         return;
     };
     let mmio = mmio.as_u64() as usize;
+    // One that runs may write to the tables of whoever set it up.
+    if !disable_its(mmio) {
+        log!(Error, "Epitaph GIC: the translation service does not stop");
+        return;
+    }
     let typer = read64(mmio + GITS_TYPER);
     for index in 0..8 {
         let register = mmio + GITS_BASER + index * 8;
@@ -274,7 +403,7 @@ pub(super) fn allocate_msi(
         let lpi = first_lpi + index as u32;
         let event = first_event + index as u32;
         // SAFETY: the configuration table holds a byte for every LPI below
-        // `1 << LPI_ID_BITS`, which `SLOTS` keeps `lpi` under.
+        // `1 << MIN_ID_BITS`, which `SLOTS` keeps `lpi` under.
         unsafe {
             properties
                 .as_ptr::<u8>()

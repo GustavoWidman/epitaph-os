@@ -22,6 +22,26 @@ pub enum Error {
     NoRoomForNotes,
 }
 
+/// Whether all of the `len` bytes at `address` are memory of the type
+/// `memory_type` in `memory_map`, which is in the order of the addresses.
+pub fn is_all(
+    memory_map: impl Iterator<Item = EfiMemoryDescriptor>,
+    memory_type: u32,
+    address: u64,
+    len: u64,
+) -> bool {
+    let Some(end) = address.checked_add(len) else {
+        return false;
+    };
+    let mut at = address;
+    for range in memory_map.filter(|range| range.memory_type == memory_type) {
+        if (range.physical_start..range.end()).contains(&at) {
+            at = range.end();
+        }
+    }
+    at > address && at >= end
+}
+
 /// What a kernel takes of the memory in a map, by page number.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Layout {
@@ -94,8 +114,8 @@ fn pages(range: &EfiMemoryDescriptor) -> Range<usize> {
 mod tests {
     use super::*;
     use crate::{
-        MEMORY_TYPE_KERNEL_IMAGE, UEFI_MEMORY_TYPE_CONVENTIONAL as FREE,
-        UEFI_MEMORY_TYPE_RESERVED as RESERVED,
+        MEMORY_TYPE_INTERRUPT_TABLES, MEMORY_TYPE_KERNEL_IMAGE,
+        UEFI_MEMORY_TYPE_CONVENTIONAL as FREE, UEFI_MEMORY_TYPE_RESERVED as RESERVED,
     };
 
     fn layout(ranges: &[(u32, Range<u64>)]) -> Result<Layout, Error> {
@@ -152,6 +172,34 @@ mod tests {
                 low: None,
             })
         );
+    }
+
+    #[test]
+    fn tells_whether_a_piece_is_of_one_type() {
+        const TABLES: u32 = MEMORY_TYPE_INTERRUPT_TABLES;
+        let pages = [(TABLES, 1..3), (FREE, 3..4), (TABLES, 4..5), (TABLES, 5..6)];
+        let is_table = |address, len| {
+            let ranges = pages
+                .iter()
+                .map(|(memory_type, pages)| EfiMemoryDescriptor {
+                    memory_type: *memory_type,
+                    physical_start: pages.start * PAGE_SIZE,
+                    page_count: pages.end - pages.start,
+                    ..Default::default()
+                });
+            is_all(ranges, TABLES, address, len)
+        };
+        assert!(is_table(0x1000, 0x2000));
+        assert!(is_table(0x1800, 0x1800));
+        assert!(!is_table(0x1000, 0x2001));
+        assert!(!is_table(0x0, 0x1000));
+        assert!(!is_table(0x0, 0x2000));
+        assert!(!is_table(0x3000, 0x1000));
+        // Two ranges, one after the other.
+        assert!(is_table(0x4800, 0x1800));
+        assert!(!is_table(0x4800, 0x1801));
+        assert!(!is_table(0x6000, 1));
+        assert!(!is_table(0x1000, u64::MAX));
     }
 
     #[test]
