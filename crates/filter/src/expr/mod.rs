@@ -27,7 +27,7 @@ pub mod target;
 
 pub use basic::{Cmp, Compare};
 pub use connection::Notrack;
-pub use exthdr::{option, Exthdr};
+pub use exthdr::Exthdr;
 pub use lookup::{stateful, Lookup, VERDICT};
 pub use meta::{packet_type, Key as MetaKey};
 pub use payload::{Base, Payload};
