@@ -153,6 +153,14 @@ pub struct Limits {
     pub discard_granularity: u32,
 }
 
+impl Limits {
+    /// The most bytes of one segment in one request.
+    fn most_bytes(&self) -> u32 {
+        let request = self.max_sectors.saturating_mul(SECTOR_SIZE);
+        request.min(self.max_segment_bytes.into()) as u32
+    }
+}
+
 /// What a disk can do beyond reading.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Features {
@@ -687,6 +695,25 @@ impl Segment {
         crate::mm::PhysAddr::new(self.phys).to_virt().as_ptr()
     }
 
+    /// Whether `next` goes on where this ends, and both are one segment that
+    /// the disk takes.
+    fn takes(&self, next: Segment, limits: &Limits) -> bool {
+        self.phys + u64::from(self.len) == next.phys
+            && self.len + next.len <= limits.max_segment_bytes
+    }
+
+    /// How many of its first bytes, at most `most`, make a request of whole
+    /// blocks of `block` bytes. They end with a page if they can, so that the
+    /// rest may join them in one request. 0 if a block is larger than `most`.
+    fn first_part(&self, most: u32, block: u32) -> u32 {
+        let past = (self.phys + u64::from(most)) % PAGE_SIZE as u64;
+        let to_page = most.saturating_sub(past as u32);
+        match to_page / block {
+            0 => most / block * block,
+            blocks => blocks * block,
+        }
+    }
+
     /// Zeroes the memory, for a read that has yet to complete.
     fn zero(&self) {
         // SAFETY: as in `put`.
@@ -820,7 +847,8 @@ impl<'a> Batch<'a> {
     }
 
     /// Adds a request, merged into the last one when it continues it on the
-    /// disk and the limits allow. `sector` counts from the start of the
+    /// disk and the limits allow. A read or a write that is larger than the
+    /// disk takes becomes several. `sector` counts from the start of the
     /// device; requests outside it, or not of whole logical blocks, fail
     /// with `EIO`.
     pub fn push(
@@ -851,21 +879,42 @@ impl<'a> Batch<'a> {
         if end > self.device.sectors() || (sector | sectors) & (block_sectors - 1) != 0 {
             return Err(Errno::EIO);
         }
-        let sector = self.device.start + sector;
+        let mut sector = self.device.start + sector;
+        let Some(mut segment) = segment else {
+            self.add(op, sector, sectors, None);
+            return Ok(());
+        };
+        let most = disk.limits.most_bytes();
+        while segment.len > most {
+            let len = segment.first_part(most, disk.logical());
+            if len == 0 {
+                return Err(Errno::EIO);
+            }
+            let part = Segment { len, ..segment };
+            let sectors = u64::from(len) / SECTOR_SIZE;
+            self.add(op, sector, sectors, Some(part));
+            sector += sectors;
+            segment.phys += u64::from(len);
+            segment.len -= len;
+        }
+        let sectors = u64::from(segment.len) / SECTOR_SIZE;
+        self.add(op, sector, sectors, Some(segment));
+        Ok(())
+    }
+
+    /// Adds a request from `sector` of the disk on, which is no larger than
+    /// the disk takes, or merges it into the last one.
+    fn add(&mut self, op: Op, sector: u64, sectors: u64, segment: Option<Segment>) {
+        let limits = &self.device.disk.limits;
         if let (Some(last), Some(segment)) = (self.requests.last_mut(), segment) {
-            if merges(last, op, sector, sectors, segment, &disk.limits) {
+            if merges(last, op, sector, sectors, segment, limits) {
                 last.sectors += sectors;
                 last.done.merges += 1;
                 match last.segments.last_mut() {
-                    Some(tail)
-                        if tail.phys + u64::from(tail.len) == segment.phys
-                            && tail.len + segment.len <= disk.limits.max_segment_bytes =>
-                    {
-                        tail.len += segment.len;
-                    }
+                    Some(tail) if tail.takes(segment, limits) => tail.len += segment.len,
                     _ => last.segments.push(segment),
                 }
-                return Ok(());
+                return;
             }
         }
         self.done.pending.fetch_add(1, Ordering::AcqRel);
@@ -877,7 +926,6 @@ impl<'a> Batch<'a> {
             fua: self.fua && op == Op::Write,
             done: stats::Ticket::new(self.done.clone(), self.device, op),
         });
-        Ok(())
     }
 
     /// The fault tests need a separate result for each request in one
@@ -977,18 +1025,15 @@ fn merges(
     segment: Segment,
     limits: &Limits,
 ) -> bool {
-    let tail_end = last
-        .segments
-        .last()
-        .map_or(0, |tail| tail.phys + u64::from(tail.len));
-    let contiguous_memory = tail_end == segment.phys;
+    let tail = last.segments.last();
+    let joins = tail.is_some_and(|tail| tail.takes(segment, limits));
+    let tail_end = tail.map_or(0, |tail| tail.phys + u64::from(tail.len));
     let on_pages = (tail_end | segment.phys).is_multiple_of(PAGE_SIZE as u64);
     matches!(op, Op::Read | Op::Write)
         && last.op == op
         && last.sector + last.sectors == sector
         && last.sectors + sectors <= limits.max_sectors
-        && (contiguous_memory
-            || last.segments.len() < limits.max_segments && (on_pages || !limits.whole_pages))
+        && (joins || last.segments.len() < limits.max_segments && (on_pages || !limits.whole_pages))
 }
 
 struct Published {

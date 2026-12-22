@@ -11,14 +11,20 @@ use abi::Errno;
 use aes::{Engine, Run, Xts};
 use vfs::{Dev, Page, PAGE_SIZE};
 
-use super::{check, sched::Join, storage::short_of_memory, walk::stack_used, Test, TestResult};
+use super::{
+    check,
+    sched::Join,
+    storage::{assert_within, short_of_memory},
+    walk::stack_used,
+    Test, TestResult,
+};
 use crate::{
     block::{
         self, mapper::Mapped, stack::MOST, Backend, Batch, BlockDevice, Disk, Driver, Features,
         Limits, Op, Request, Segment, SECTOR_SIZE,
     },
     kprintln,
-    mm::PhysAddr,
+    mm::{frame, PhysAddr},
     sched,
     sync::IrqSpinLock,
     time,
@@ -28,6 +34,10 @@ pub const TESTS: &[Test] = &[
     ("crypt_is_aes_xts", crypt_is_aes_xts),
     ("crypt_counts_large_units", crypt_counts_large_units),
     ("crypt_large_requests", crypt_large_requests),
+    (
+        "small_disks_get_small_requests",
+        small_disks_get_small_requests,
+    ),
     ("flushes_reach_every_disk", flushes_reach_every_disk),
     ("durable_writes_pass_through", durable_writes_pass_through),
     ("discards_ask_for_leave", discards_ask_for_leave),
@@ -62,6 +72,7 @@ fn key() -> [u8; 64] {
 /// A disk in memory.
 struct Ram {
     bytes: IrqSpinLock<Vec<u8>>,
+    limits: Limits,
     /// Each request but reads, and whether a write was to be durable.
     served: IrqSpinLock<Vec<(Op, u64, u64, bool)>>,
     lost: AtomicBool,
@@ -114,6 +125,9 @@ impl Ram {
 
 impl Driver for Ram {
     fn submit(&self, requests: Vec<Request>) {
+        for request in &requests {
+            assert_within(request, &self.limits);
+        }
         if self.holds.load(Ordering::Relaxed) {
             let mut held = self.held.lock();
             held.extend(requests);
@@ -140,9 +154,15 @@ impl Drop for Below {
 }
 
 fn below(sectors: usize, features: Features) -> Below {
+    below_with(sectors, features, SECTOR as u32, LIMITS)
+}
+
+/// One with blocks of `block` bytes that takes what `limits` say.
+fn below_with(sectors: usize, features: Features, block: u32, limits: Limits) -> Below {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let ram = Arc::new(Ram {
         bytes: IrqSpinLock::new(vec![0; sectors * SECTOR]),
+        limits,
         served: IrqSpinLock::new(Vec::new()),
         lost: AtomicBool::new(false),
         holds: AtomicBool::new(false),
@@ -154,18 +174,10 @@ fn below(sectors: usize, features: Features) -> Below {
     let disk = Disk {
         name: format!("ram{}", dev.minor),
         sectors: sectors as u64,
-        sector_size: 512,
-        physical_sector_size: 512,
+        sector_size: block,
+        physical_sector_size: block,
         features,
-        limits: Limits {
-            max_segments: 128,
-            max_segment_bytes: u32::MAX,
-            max_sectors: 1024,
-            whole_pages: false,
-            max_discard_sectors: 64,
-            discard_granularity: 512,
-            max_write_zeroes_sectors: 0,
-        },
+        limits,
         driver: Backend::Hardware(ram.clone()),
         stats: Default::default(),
         sequence: 0,
@@ -181,6 +193,15 @@ fn below(sectors: usize, features: Features) -> Below {
     }
 }
 
+const LIMITS: Limits = Limits {
+    max_segments: 128,
+    max_segment_bytes: u32::MAX,
+    max_sectors: 1024,
+    whole_pages: false,
+    max_discard_sectors: 64,
+    discard_granularity: 512,
+    max_write_zeroes_sectors: 0,
+};
 const CACHED: Features = Features {
     read_only: false,
     flush: true,
@@ -369,6 +390,86 @@ fn crypt_large_requests() -> TestResult {
     let stored = below.ram.bytes.lock().clone();
     check(stored == sealed(&data, 0, 1, SECTOR), "the disk differs")?;
     check(read(&upper.device, 0, LEN)? == data, "a read differs")
+}
+
+/// A mapped disk takes more at once than most disks below it, which get
+/// what they take, wherever the memory starts in its page.
+fn small_disks_get_small_requests() -> TestResult {
+    const ORDER: usize = 8;
+    const LEN: usize = PAGE_SIZE << ORDER;
+    let nvme = Limits {
+        whole_pages: true,
+        ..LIMITS
+    };
+    let usb = Limits {
+        max_segments: 256,
+        max_segment_bytes: 64 << 10,
+        max_sectors: 240,
+        ..nvme
+    };
+    let few_segments = Limits {
+        max_segments: 2,
+        max_segment_bytes: 3 * SECTOR as u32,
+        ..LIMITS
+    };
+    let kinds = [(nvme, 512), (nvme, 4096), (usb, 512), (few_segments, 512)];
+    let memory = frame::alloc_zeroed_frames(ORDER).ok_or("no memory for the test")?;
+    let virt = memory.to_virt().as_ptr::<u8>();
+    // SAFETY: the frames are the test's alone, and no request has them while
+    // this is in use.
+    let bytes = || unsafe { core::slice::from_raw_parts_mut(virt, LEN) };
+    let through = |device: &BlockDevice, op: Op, from: usize, len: usize| {
+        let mut batch = Batch::new(device);
+        let segment = Segment {
+            phys: memory.as_u64() + from as u64,
+            len: len as u32,
+        };
+        let pushed = match op {
+            Op::Read => batch.read(8, segment),
+            _ => batch.write(8, segment),
+        };
+        pushed.map_err(|_| "a request was refused")?;
+        let done = batch.submit().wait();
+        done.map_err(|_| "a request failed")
+    };
+    let result = kinds.into_iter().try_for_each(|(limits, block)| {
+        let ram = below_with(8 + LEN / SECTOR, CACHED, block, limits);
+        let whole = block::device(below_dev(&ram)).ok_or("no disk")?;
+        let sectors = whole.sectors();
+        let linear = || upper(&[(0, sectors, "linear", &all_of(&whole))]);
+        for kind in ["none", "linear", "crypt", "crypt on linear"] {
+            // The last goes first, as it has the other.
+            let disks: Vec<Upper> = match kind {
+                "none" => Vec::new(),
+                "linear" => vec![linear()?],
+                "crypt" => vec![crypt(&ram, sectors as usize, "")?],
+                _ => {
+                    let lower = linear()?;
+                    let line = format!("aes-xts-plain64 {KEY} 0 {}", all_of(&lower.device));
+                    vec![upper(&[(0, sectors, "crypt", &line)])?, lower]
+                }
+            };
+            let top = disks.first().map_or(&whole, |upper| &upper.device);
+            for (from, len) in [(0, LEN), (SECTOR, LEN - PAGE_SIZE)] {
+                let data = pattern(from + kind.len(), len);
+                bytes()[from..from + len].copy_from_slice(&data);
+                through(top, Op::Write, from, len)?;
+                let at = 8 * SECTOR;
+                let stored = ram.ram.bytes.lock()[at..at + len].to_vec();
+                let wanted = match kind.starts_with("crypt") {
+                    true => sealed(&data, 8, 1, SECTOR),
+                    false => data.clone(),
+                };
+                check(stored == wanted, "the disk has something else")?;
+                bytes().fill(0);
+                through(top, Op::Read, from, len)?;
+                check(bytes()[from..from + len] == data, "a read differs")?;
+            }
+        }
+        Ok(())
+    });
+    frame::free_frames(memory, ORDER);
+    result
 }
 
 /// A flush goes once to each disk below that has a cache.
