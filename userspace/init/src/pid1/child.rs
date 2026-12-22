@@ -610,7 +610,9 @@ fn run_program(
     match result {
         Ok(status) => sys::exit(status),
         Err(failure) => {
-            let _ = writeln!(io::stderr(), "{label}: {}", failure.problem);
+            if !failure.problem.is_empty() {
+                let _ = writeln!(io::stderr(), "{label}: {}", failure.problem);
+            }
             sys::exit(failure.status);
         }
     }

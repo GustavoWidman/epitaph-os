@@ -109,8 +109,8 @@ where
                 }
                 Ok(self.exit(code))
             }
-            Err(error) if errexit && !self.discard => {
-                let _ = writeln!(io::stderr(), "{}", error.problem);
+            Err(mut error) if errexit && !self.discard => {
+                error.report();
                 Ok(self.exit(error.status))
             }
             result => result,
@@ -137,8 +137,8 @@ where
         if self.trap.is_none() {
             return result;
         }
-        let code = result.unwrap_or_else(|error| {
-            let _ = writeln!(io::stderr(), "{}", error.problem);
+        let code = result.unwrap_or_else(|mut error| {
+            error.report();
             error.status
         });
         Ok(self.exit(code))
@@ -156,8 +156,8 @@ where
         match self.sequence(&trap.body) {
             Ok(last) if self.stopped => last,
             Ok(_) => code,
-            Err(error) => {
-                let _ = writeln!(io::stderr(), "{}", error.problem);
+            Err(mut error) => {
+                error.report();
                 if trap.errexit {
                     error.status
                 } else {

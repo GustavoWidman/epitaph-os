@@ -220,9 +220,9 @@ where
     // list decides whether errexit applies. Expansion errors still abort.
     fn test_number(&mut self, expr: &OsStr) -> Option<i64> {
         self.number(expr)
-            .inspect_err(|error| {
+            .map_err(|mut error| {
                 self.discard = false;
-                let _ = writeln!(io::stderr(), "{}", error.problem);
+                error.report();
             })
             .ok()
     }
@@ -588,8 +588,8 @@ where
                 result
             }
             Step::Line(body) => match self.sequence(body) {
-                Err(error) if self.discard => {
-                    let _ = writeln!(io::stderr(), "{}", error.problem);
+                Err(mut error) if self.discard => {
+                    error.report();
                     self.discard = false;
                     error.status
                 }
@@ -665,7 +665,10 @@ where
                     self.stopped |= *checked;
                     return Ok(code);
                 };
-                let result = self.sequence(body);
+                let mut result = self.sequence(body);
+                if let Err(error) = &mut result {
+                    error.report();
+                }
                 saved
                     .restore()
                     .step(EXEC, || "restore descriptors".into())?;
