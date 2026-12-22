@@ -6,6 +6,7 @@ struct Disk {
     capacity: Option<u32>,
     fail_write: bool,
     fail_flush: bool,
+    fail_discard: bool,
     sectors: BTreeMap<u64, Vec<u8>>,
     writes: Vec<(u64, usize)>,
 }
@@ -40,6 +41,20 @@ impl Device for Disk {
             return Err(Error::Io);
         }
         Ok(())
+    }
+    fn discard(&mut self, runs: &[(u32, u32)]) -> Result<()> {
+        for &(block, count) in runs {
+            for (_, page) in self
+                .sectors
+                .range_mut(first_sector(block)..first_sector(block + count))
+            {
+                page.fill(0xa5);
+            }
+        }
+        match core::mem::take(&mut self.fail_discard) {
+            true => Err(Error::Io),
+            false => Ok(()),
+        }
     }
 }
 
@@ -620,6 +635,7 @@ fn colliding_names_survive_replay_and_removal() -> Result<()> {
 mod damage;
 mod objects;
 mod power;
+mod trim;
 
 #[test]
 fn checkpoint_writes_only_changed_map_paths() -> Result<()> {

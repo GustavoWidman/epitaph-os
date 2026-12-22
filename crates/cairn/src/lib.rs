@@ -20,6 +20,8 @@ mod names;
 pub use names::Entry;
 mod space;
 mod tree;
+mod trim;
+pub use trim::Trimming;
 
 pub const BLOCK: usize = 4096;
 pub const ROOT: u64 = 1;
@@ -483,24 +485,30 @@ impl<D: Device> Volume<D> {
 
     /// Finds room for a change ahead of it: `blocks` for data and nodes for
     /// `bytes` of items besides those that describe the blocks. Takes a
-    /// checkpoint if what it sets free is needed.
+    /// checkpoint if what it sets free is needed, and waits for a trim that
+    /// has too much.
     fn reserve(&mut self, blocks: usize, bytes: usize, grows: bool) -> Result<()> {
         // An extent has up to 256 blocks and a checksum for each.
         let bytes = bytes + 5 * blocks;
         let blocks = u32::try_from(blocks).map_err(|_| Error::Full)?;
-        for last in [false, true] {
+        let mut saved = false;
+        loop {
             let keep = self.nodes(bytes, grows);
             if self.space.places() >= keep && self.space.room(keep) >= blocks {
                 self.keep = keep;
                 return Ok(());
             }
+            if self.space.is_holding() {
+                self.settle_discards();
+                continue;
+            }
             let better = self.space.unused() - self.space.free() != 0 || self.tree.is_changed();
-            if last || !better || self.space.unused() < blocks {
-                break;
+            if saved || !better || self.space.unused() < blocks {
+                return Err(Error::Full);
             }
             self.checkpoint()?;
+            saved = true;
         }
-        Err(Error::Full)
     }
 
     // A record starts at a sector boundary. Several changes can share the
@@ -665,6 +673,10 @@ impl<D: Device> Volume<D> {
     }
 
     fn save(&mut self) -> Result<()> {
+        // The new nodes may need what a trim has.
+        if self.space.places() < self.nodes(0, false) {
+            self.settle_discards();
+        }
         // A new root can commit fresh blocks directly. Only in-place
         // writes need a durable log to repair the old root after a cut.
         if self.in_place {

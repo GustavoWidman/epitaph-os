@@ -10,6 +10,16 @@ pub trait Device {
     fn write_sectors(&mut self, sector: u64, data: &[u8]) -> Result<()>;
     fn flush(&mut self) -> Result<()>;
 
+    /// Starts to tell the device that the blocks of `runs`, each a first
+    /// block and a count, have nothing worth keeping. They may read as
+    /// anything from then on. A device that has no use for that ignores it.
+    fn discard(&mut self, _runs: &[(u32, u32)]) -> Result<()> {
+        Ok(())
+    }
+    /// Waits until no discard is under way. Until then nobody writes to the
+    /// blocks.
+    fn finish_discards(&mut self) {}
+
     fn read(&mut self, block: u32, data: &mut [u8]) -> Result<()> {
         self.read_sectors(u64::from(block) * u64::from(SECTORS), data)
     }

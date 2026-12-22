@@ -5,6 +5,9 @@ use super::*;
 const GROUP: u32 = 1 << 18;
 pub(super) const MAP: u32 = 9; // eight bitmap pages and room for one index page
 const PAGES: usize = 8;
+/// The blocks that a bitmap page describes. A trim goes through them one
+/// region at a time.
+pub(super) const REGION: u32 = 8 * BLOCK as u32;
 const FANOUT: usize = BLOCK / 8;
 /// A shorter run than asked for is taken once a whole group has nothing
 /// better than this many blocks or more to offer.
@@ -81,6 +84,21 @@ pub(super) struct Space {
     /// Blocks of `retired`.
     leaving: u32,
     total: u32,
+    /// Free runs that a trim has. The bitmaps in memory have them as used,
+    /// those on the disk as free.
+    held: Vec<(u32, u32)>,
+    /// How often blocks became free.
+    releases: u64,
+    regions: Vec<Region>,
+}
+
+/// What a trim knows of a region.
+#[derive(Clone, Copy, Default)]
+struct Region {
+    /// The release that last set blocks of it free, counted from 1.
+    freed: u64,
+    /// The shortest run that a trim of it since then looked for.
+    least: Option<u32>,
 }
 
 /// How many places for a node a byte of a bitmap has.
@@ -134,7 +152,11 @@ impl Space {
             places: 0,
             leaving: 0,
             total: 0,
+            held: Vec::new(),
+            releases: 0,
+            regions: Vec::new(),
         };
+        space.regions = vec![Region::default(); space.maps.len() * PAGES];
         space.count();
         space.total = space.free;
         Ok(space)
@@ -153,9 +175,16 @@ impl Space {
         self.total
     }
 
-    /// Blocks that are free, or will be once a checkpoint is durable.
+    /// Blocks that are free, or will be once a checkpoint is durable or a
+    /// trim gives them back.
     pub fn unused(&self) -> u32 {
-        self.free.saturating_add(self.leaving)
+        let held: u32 = self.held.iter().map(|&(_, count)| count).sum();
+        self.free.saturating_add(held).saturating_add(self.leaving)
+    }
+
+    /// The end of what the bitmaps describe.
+    pub fn end(&self) -> u32 {
+        self.end
     }
 
     pub fn free(&self) -> u32 {
@@ -370,7 +399,98 @@ impl Space {
     }
 
     pub fn release(&mut self, block: u32, count: u32) {
+        self.releases += 1;
+        let (first, last) = (Self::region(block), Self::region(block + count - 1));
+        self.regions[first..=last].fill(Region {
+            freed: self.releases,
+            least: None,
+        });
         self.mark(block, count, true);
+    }
+
+    fn region(block: u32) -> usize {
+        ((block - BASE) / REGION) as usize
+    }
+
+    pub fn starts_region(&self, block: u32) -> bool {
+        (block - BASE).is_multiple_of(REGION)
+    }
+
+    /// Where the region of `block` ends.
+    pub fn region_end(&self, block: u32) -> u32 {
+        let left = REGION - (block - BASE) % REGION;
+        block + left.min(self.end - block)
+    }
+
+    /// The first run of free blocks from `from` to the end of its region.
+    pub fn free_run(&self, from: u32) -> Option<(u32, u32)> {
+        let end = self.region_end(from);
+        // The bits from `at` to the end of a byte.
+        let bits = |at: u32| {
+            let (group, byte, _) = Self::location(at);
+            self.maps[group][byte] >> ((at - BASE) % 8)
+        };
+        let next_byte = |at: u32| at + 8 - (at - BASE) % 8;
+        let mut start = from;
+        while bits(start) == 0 {
+            start = next_byte(start);
+            if start >= end {
+                return None;
+            }
+        }
+        start += bits(start).trailing_zeros();
+        let mut at = start;
+        // No bit past the end is set.
+        while at < end {
+            let next = next_byte(at);
+            at += bits(at).trailing_ones();
+            if at != next {
+                break;
+            }
+        }
+        Some((start, at - start))
+    }
+
+    /// Takes free `runs` out of reach until [`give_back`](Self::give_back).
+    pub fn hold(&mut self, runs: Vec<(u32, u32)>) {
+        for &(block, count) in &runs {
+            self.mark(block, count, false);
+        }
+        self.held = runs;
+    }
+
+    pub fn held(&self) -> &[(u32, u32)] {
+        &self.held
+    }
+
+    pub fn is_holding(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    pub fn give_back(&mut self) {
+        for (block, count) in core::mem::take(&mut self.held) {
+            self.mark(block, count, true);
+        }
+    }
+
+    pub fn releases(&self) -> u64 {
+        self.releases
+    }
+
+    /// Whether a trim that leaves alone runs shorter than `least` has nothing
+    /// to do in the region of `block`.
+    pub fn is_trimmed(&self, block: u32, least: u32) -> bool {
+        let trimmed = self.regions[Self::region(block)].least;
+        trimmed.is_some_and(|trimmed| trimmed <= least)
+    }
+
+    /// Remembers that a trim went through the region of `block`, which began
+    /// after `began` releases and left alone runs shorter than `least`.
+    pub fn trimmed(&mut self, block: u32, began: u64, least: u32) {
+        let region = &mut self.regions[Self::region(block)];
+        if region.freed <= began {
+            region.least = Some(region.least.map_or(least, |old| old.min(least)));
+        }
     }
 
     pub fn retire(&mut self, block: u32, count: u32) -> Result<()> {
@@ -386,6 +506,17 @@ impl Space {
             self.release(block, count);
         }
         self.leaving = 0;
+        // The new root has as free what a trim has. That stays out of reach.
+        let held = core::mem::take(&mut self.held);
+        for &(block, count) in &held {
+            self.mark(block, count, true);
+        }
+        self.write(disk, header)?;
+        self.hold(held);
+        Ok(())
+    }
+
+    fn write(&mut self, disk: &mut impl Device, header: &mut Vec<u8>) -> Result<()> {
         let mut dirty: Vec<_> = if self.levels[0].links[0].block == 0 {
             self.originals.clear();
             (0..self.maps.len() * PAGES).collect()
