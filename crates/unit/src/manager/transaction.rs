@@ -551,6 +551,8 @@ impl<F: Files> Manager<F> {
             plan.drop_job(loser);
             plan.collect_garbage();
         }
+        // The job that each one went into.
+        let mut heirs: Vec<usize> = (0..plan.jobs.len()).collect();
         let groups: Vec<Vec<usize>> = plan.of_unit.values().cloned().collect();
         for jobs in groups {
             let live: Vec<usize> = jobs
@@ -565,9 +567,19 @@ impl<F: Files> Manager<F> {
                     .kind
                     .merge(plan.jobs[*job].kind)
                     .ok_or_else(|| Refusal::JobsConflicting("its requirements conflict".into()))?;
-                plan.jobs[*first].kind = merged;
-                plan.jobs[*job].gone = true;
+                let other = &mut plan.jobs[*job];
+                other.gone = true;
+                let (matters, links) = (other.matters, std::mem::take(&mut other.links));
+                let heir = &mut plan.jobs[*first];
+                heir.kind = merged;
+                heir.matters |= matters;
+                heir.links.extend(links);
+                heirs[*job] = *first;
             }
+        }
+        // What a job asked for is still asked for.
+        for link in plan.jobs.iter_mut().flat_map(|job| &mut job.links) {
+            link.from = heirs[link.from];
         }
         Ok(())
     }
