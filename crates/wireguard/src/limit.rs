@@ -1,0 +1,164 @@
+//! When there are too many handshakes to answer them all, and how many a
+//! source that proved its address may still have.
+
+use alloc::collections::BTreeMap;
+use core::{net::IpAddr, time::Duration};
+
+use net::Instant;
+
+/// The most handshake messages that wait at a time.
+pub const WAITING: usize = 4096;
+/// From this many on, a sender has to prove its address.
+const MANY: usize = WAITING / 8;
+/// It has to for this long after there were as many.
+const CALM: Duration = Duration::from_secs(1);
+
+/// Whether there is too much to do.
+#[derive(Default)]
+pub struct Load {
+    last: Option<Instant>,
+}
+
+impl Load {
+    pub const fn new() -> Load {
+        Load { last: None }
+    }
+
+    /// Whether there is, with `waiting` messages.
+    pub fn is_high(&mut self, waiting: usize, now: Instant) -> bool {
+        if waiting >= MANY {
+            self.last = Some(now);
+        }
+        self.last.take_if(|last| *last + CALM <= now);
+        self.last.is_some()
+    }
+}
+
+/// A message costs a twentieth of a second, and a source saves up for five.
+const COST: Duration = Duration::from_millis(50);
+const MOST: Duration = Duration::from_millis(250);
+/// Who sent nothing for this long has saved up in full.
+const FORGET: Duration = Duration::from_secs(1);
+/// How many sources are known at a time.
+const SOURCES: usize = 1 << 16;
+
+struct Saved {
+    time: Duration,
+    at: Instant,
+}
+
+/// Holds each source to a rate. An IPv6 source is a network of 64 bits,
+/// which is what a customer gets.
+#[derive(Default)]
+pub struct Limiter {
+    sources: BTreeMap<(bool, u64), Saved>,
+    swept: Instant,
+}
+
+impl Limiter {
+    pub const fn new() -> Limiter {
+        Limiter {
+            sources: BTreeMap::new(),
+            swept: Instant(0),
+        }
+    }
+
+    /// Whether `source` may have one more.
+    pub fn allow(&mut self, source: IpAddr, now: Instant) -> bool {
+        self.sweep(now);
+        let source = match source {
+            IpAddr::V4(address) => (false, u64::from(address.to_bits())),
+            IpAddr::V6(address) => (true, (address.to_bits() >> 64) as u64),
+        };
+        let full = self.sources.len() >= SOURCES;
+        let saved = match self.sources.get_mut(&source) {
+            Some(saved) => saved,
+            None if full => return false,
+            None => self.sources.entry(source).or_insert(Saved {
+                time: MOST,
+                at: now,
+            }),
+        };
+        let time = MOST.min(saved.time + now.since(saved.at));
+        saved.at = now;
+        let left = time.checked_sub(COST);
+        saved.time = left.unwrap_or(time);
+        left.is_some()
+    }
+
+    /// Forgets, once in a while, who sent nothing for some time.
+    pub fn sweep(&mut self, now: Instant) {
+        if !self.sources.is_empty() && self.swept + FORGET <= now {
+            self.sources.retain(|_, saved| now < saved.at + FORGET);
+            self.swept = now;
+        }
+    }
+
+    /// How many sources it knows.
+    pub fn len(&self) -> usize {
+        self.sources.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sources.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(millis: u64) -> Instant {
+        Instant(0) + Duration::from_millis(millis)
+    }
+
+    #[test]
+    fn load_is_high_for_a_while_after_many() {
+        let mut load = Load::new();
+        assert!(!load.is_high(511, at(0)));
+        assert!(load.is_high(512, at(10)));
+        assert!(load.is_high(0, at(1009)));
+        assert!(!load.is_high(0, at(1010)));
+        assert!(!load.is_high(511, at(1011)));
+    }
+
+    #[test]
+    fn a_source_has_a_burst_and_then_a_rate() {
+        let mut limiter = Limiter::new();
+        let one = "192.0.2.1".parse().unwrap();
+        let other = "192.0.2.2".parse().unwrap();
+        assert!((0..5).all(|_| limiter.allow(one, at(100))));
+        assert!(!limiter.allow(one, at(100)));
+        assert!(limiter.allow(other, at(100)));
+        assert!(!limiter.allow(one, at(149)));
+        assert!(limiter.allow(one, at(150)));
+        assert!(!limiter.allow(one, at(199)));
+        assert!(limiter.allow(one, at(200)));
+        // It saves up for no more than the burst.
+        assert!((0..5).all(|_| limiter.allow(one, at(900))));
+        assert!(!limiter.allow(one, at(900)));
+    }
+
+    #[test]
+    fn a_network_of_ipv6_is_one_source() {
+        let mut limiter = Limiter::new();
+        let host = |n: u32| format!("2001:db8:0:{}::{n}", n / 100);
+        let mut allow = |n| limiter.allow(host(n).parse().unwrap(), at(5));
+        assert!((0..5).all(&mut allow));
+        assert!(!(5..99).any(&mut allow));
+        assert!(allow(100));
+    }
+
+    #[test]
+    fn it_knows_so_many_sources_and_forgets_them() {
+        let mut limiter = Limiter::new();
+        let address = |n: usize| IpAddr::V4((n as u32).into());
+        assert!((0..SOURCES).all(|n| limiter.allow(address(n), at(1500))));
+        assert!(!limiter.allow(address(SOURCES), at(1500)));
+        assert!(limiter.allow(address(0), at(1500)));
+        assert!(limiter.allow(address(SOURCES), at(2500)));
+        assert_eq!(limiter.len(), 1);
+        limiter.sweep(at(3500));
+        assert!(limiter.is_empty());
+    }
+}
