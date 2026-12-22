@@ -64,6 +64,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "failing"
+version = "0.0.0"
+
+[[package]]
 name = "journal"
 version = "0.0.0"
 dependencies = [
@@ -145,6 +149,7 @@ name = "swap"
 version = "0.0.0"
 dependencies = [
  "abi",
+ "failing",
 ]
 
 [[package]]

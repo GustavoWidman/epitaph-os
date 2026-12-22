@@ -7,3 +7,4 @@ license.workspace = true
 [dependencies]
 abi.workspace = true
 aes = { path = "../aes" }
+failing.workspace = true

@@ -16,9 +16,10 @@ ktest = ["cred/ktest", "ext4/craft"]
 # Samples the CPUs while `/proc/profile` is told to, for
 # `cargo xtask test --profile`.
 profile = []
-# `/sys/kernel/debug/kcov`, for a fuzzer. It takes compiler flags as well, see
-# docs/testing.md, and x86_64.
-kcov = []
+# For a fuzzer: `/sys/kernel/debug/kcov`, which takes compiler flags as well
+# and x86_64, and requests for memory that fail on purpose. See
+# docs/testing.md.
+kcov = ["failing/on"]
 
 [dependencies]
 abi.workspace = true
@@ -35,6 +36,7 @@ coredump.workspace = true
 ipc.workspace = true
 keys.workspace = true
 klog.workspace = true
+failing.workspace = true
 landlock.workspace = true
 order.workspace = true
 overlay.workspace = true

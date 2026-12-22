@@ -650,6 +650,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "failing"
+version = "0.0.0"
+
+[[package]]
 name = "fat"
 version = "0.0.0"
 
@@ -674,6 +678,7 @@ name = "filter"
 version = "0.0.0"
 dependencies = [
  "abi",
+ "failing",
  "net",
  "spin",
 ]
@@ -1164,6 +1169,7 @@ dependencies = [
  "epitaph-boot",
  "errata",
  "ext4",
+ "failing",
  "fat",
  "filter",
  "gpt 0.0.0",
@@ -1219,6 +1225,7 @@ name = "landlock"
 version = "0.0.0"
 dependencies = [
  "abi",
+ "failing",
 ]
 
 [[package]]
@@ -1280,6 +1287,7 @@ version = "0.0.0"
 dependencies = [
  "abi",
  "aes",
+ "failing",
 ]
 
 [[package]]
@@ -1348,6 +1356,7 @@ name = "net"
 version = "0.0.0"
 dependencies = [
  "buffer",
+ "failing",
 ]
 
 [[package]]
@@ -2040,6 +2049,7 @@ name = "swap"
 version = "0.0.0"
 dependencies = [
  "abi",
+ "failing",
 ]
 
 [[package]]
@@ -2349,6 +2359,7 @@ dependencies = [
  "buffer",
  "cpio",
  "cred",
+ "failing",
  "landlock",
  "spin",
 ]

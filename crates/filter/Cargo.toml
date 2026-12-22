@@ -6,5 +6,6 @@ license.workspace = true
 
 [dependencies]
 abi.workspace = true
+failing.workspace = true
 net = { path = "../net" }
 spin = { version = "0.9", default-features = false, features = ["mutex", "spin_mutex", "once"] }

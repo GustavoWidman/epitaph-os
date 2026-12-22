@@ -9,6 +9,7 @@ abi.workspace = true
 buffer.workspace = true
 cpio = { path = "../cpio" }
 cred.workspace = true
+failing.workspace = true
 landlock.workspace = true
 spin = { version = "0.9", default-features = false, features = ["mutex", "spin_mutex", "rwlock", "once"] }
 

@@ -21,6 +21,7 @@ members = [
   "crates/dbus",
   "crates/errata",
   "crates/ext4",
+  "crates/failing",
   "crates/fat",
   "crates/filter",
   "crates/gpt",
@@ -79,6 +80,7 @@ clock = { path = "crates/clock" }
 coredump = { path = "crates/coredump" }
 cpio = { path = "crates/cpio" }
 cred = { path = "crates/cred" }
+failing = { path = "crates/failing" }
 epitaph-boot = { path = "crates/boot" }
 errata = { path = "crates/errata" }
 ipc = { path = "crates/ipc" }
