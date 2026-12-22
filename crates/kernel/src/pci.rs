@@ -493,6 +493,25 @@ pub fn functions() -> Vec<Function> {
     found
 }
 
+/// The configuration space of a function that is not there, for tests: it
+/// reads as ones and keeps nothing.
+#[cfg(feature = "ktest")]
+pub fn nowhere() -> Option<Registers> {
+    let window = WINDOWS.get()?.first()?;
+    let address = (0..32).map(|device| Address {
+        segment: window.segment,
+        bus: window.first_bus,
+        device,
+        function: 0,
+    });
+    let absent = address
+        .into_iter()
+        .find(|&at| probe(window, at).is_none())?;
+    let start = window.base + (u64::from(absent.device) << 15);
+    // SAFETY: configuration space is no memory of the kernel's.
+    unsafe { Registers::map(PhysAddr::new(start), CONFIG_LARGE) }.ok()
+}
+
 fn probe(window: &EcamWindow, address: Address) -> Option<Function> {
     let bus_config = bus_config(window, address.bus)?;
     let config =
