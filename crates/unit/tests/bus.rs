@@ -12,7 +12,7 @@ use unit::bus::path::{
 };
 use unit::bus::{Error, Inputs, Object};
 use unit::config::Dep;
-use unit::manager::{Boot, Clock};
+use unit::manager::{Boot, Clock, Event};
 use unit::name::Name;
 use unit::systemctl::Usage;
 use unit::value::{Exit, INFINITY, SEC};
@@ -194,6 +194,12 @@ fn signature(name: &str) -> &'static str {
         "Job" => "(uo)",
         "SoftRebootsCount" => "u",
         "LoadError" => "(ss)",
+        _ if name.starts_with("Exec") && !name.contains("Timestamp") => {
+            match name.ends_with("Ex") {
+                true => "a(sasasttttuii)",
+                false => "a(sasbttttuii)",
+            }
+        }
         "Listen" => "a(ss)",
         "TimersMonotonic" => "a(stt)",
         "TimersCalendar" => "a(sst)",
@@ -410,6 +416,99 @@ fn socket_addresses_and_connections() {
             .get_all(Object::Unit(instance), "", &Inputs::default()),
         Err(Error::UnknownObject)
     );
+}
+
+/// The program, its arguments, the prefixes, the four times, the PID and the
+/// end of each command.
+fn commands(value: &Value) -> Vec<&[Value]> {
+    fn fields(item: &Value) -> &[Value] {
+        match item {
+            Struct(fields) => fields,
+            _ => panic!("{item:?} is no command"),
+        }
+    }
+    match value {
+        Array(_, items) => items.iter().map(fields).collect(),
+        _ => panic!("{value:?} is no list"),
+    }
+}
+
+#[test]
+fn a_unit_tells_how_each_of_its_commands_went() {
+    let text = "[Unit]\nDefaultDependencies=no\n[Service]\nExecStartPre=-+/exit 3\n\
+        ExecStartPre=/true\nExecStart=:/daemon -x $HOME\nExecStop=/true a";
+    let socket = "[Unit]\nDefaultDependencies=no\n[Socket]\nListenStream=/s\nExecStartPre=/exit 0";
+    let mut world = World::new(&[("a.service", text), ("b.socket", socket)]);
+    let times = |started: Clock, exited: Clock| {
+        [started, exited]
+            .map(|clock| [U64(clock.realtime), U64(clock.monotonic)])
+            .concat()
+    };
+    let none = Clock::default();
+    world.manager.look_up(&Name::new("a.service"));
+    let before = unit(&world, "a.service", "Service");
+    let not_run = [times(none, none), vec![U32(0), I32(0), I32(0)]].concat();
+    assert_eq!(commands(&before["ExecStart"])[0][3..], not_run);
+
+    world.pass(1.);
+    let start = world.clock;
+    world.start("a.service");
+    world.start("b.socket");
+    let main = world.main_pid("a.service") as u32;
+    let service = unit(&world, "a.service", "Service");
+    let pre = commands(&service["ExecStartPre"]);
+    assert_eq!(pre.len(), 2);
+    let program = |path: &str, arguments: &[&str]| vec![string(path), strings(arguments)];
+    let head = [program("/exit", &["/exit", "3"]), vec![Bool(true)]].concat();
+    assert_eq!(pre[0][..3], head);
+    assert_eq!(pre[0][8..], [I32(1), I32(3)]);
+    assert_eq!(pre[1][8..], [I32(1), I32(0)]);
+    let pre = commands(&service["ExecStartPreEx"]);
+    assert_eq!(pre[0][2], strings(&["ignore-failure", "privileged"]));
+    let running = [
+        program("/daemon", &["/daemon", "-x", "$HOME"]),
+        vec![Bool(false)],
+        times(start, none),
+        vec![U32(main), I32(0), I32(0)],
+    ];
+    assert_eq!(commands(&service["ExecStart"]), [running.concat()]);
+    let start_ex = commands(&service["ExecStartEx"]);
+    assert_eq!(start_ex[0][2], strings(&["no-env-expand"]));
+    assert_eq!(commands(&service["ExecStop"])[0][3..], not_run);
+    assert_eq!(
+        service["ExecCondition"],
+        Array("(sasbttttuii)".into(), Vec::new())
+    );
+    let sockets = unit(&world, "b.socket", "Socket");
+    assert_eq!(commands(&sockets["ExecStartPre"])[0][8..], [I32(1), I32(0)]);
+
+    // The numbers stay with a command that a reload leaves as it is.
+    world
+        .tree
+        .unit("a.service", &text.replace("/true a", "/true b"));
+    world.event(Event::DaemonReload);
+    let service = unit(&world, "a.service", "Service");
+    assert_eq!(commands(&service["ExecStart"])[0][7], U32(main));
+    world.pass(1.);
+    let end = world.clock;
+    world.exit(
+        "a.service",
+        Exit::Signal {
+            signal: 9,
+            core: false,
+        },
+    );
+    let service = unit(&world, "a.service", "Service");
+    let killed = [times(start, end), vec![U32(main), I32(2), I32(9)]].concat();
+    assert_eq!(commands(&service["ExecStart"])[0][3..], killed);
+    assert_eq!(service["ExecMainExitTimestamp"], U64(end.realtime));
+
+    // Those of another command do not pass for its own.
+    world.tree.unit("a.service", &text.replace("-x", "-y"));
+    world.event(Event::DaemonReload);
+    let service = unit(&world, "a.service", "Service");
+    assert_eq!(commands(&service["ExecStart"])[0][3..], not_run);
+    assert_eq!(commands(&service["ExecStartPre"])[0][8..], [I32(1), I32(3)]);
 }
 
 #[test]

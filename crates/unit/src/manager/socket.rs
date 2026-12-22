@@ -3,6 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
+use super::runs::Runs;
 use super::{
     Action, Active, JobResult, Manager, Pid, Request, Role, SpawnWith, State, Task, UnitId, Whom,
 };
@@ -14,7 +15,7 @@ use crate::name::{Kind, Name};
 use crate::value::{Exit, ExitSet, Usec, INFINITY, SIGKILL, SIGTERM};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Phase {
+pub(super) enum Phase {
     #[default]
     Dead,
     StartPre,
@@ -46,6 +47,7 @@ pub(super) struct SocketState {
     failed: Option<&'static str>,
     pub control: Option<Pid>,
     command: usize,
+    pub runs: Runs<Phase>,
     pub deadline: Option<Usec>,
     /// How many connections it accepted, and how many are open.
     pub accepted: u64,
@@ -55,6 +57,17 @@ pub(super) struct SocketState {
     peers: HashMap<UnitId, Peer>,
     /// When it last started its service, against `TriggerLimitBurst=`.
     triggers: VecDeque<Usec>,
+}
+
+/// The commands of a phase.
+pub(super) fn commands_of(socket: &Socket, phase: Phase) -> &[Command] {
+    match phase {
+        Phase::StartPre => &socket.start_pre,
+        Phase::StartPost => &socket.start_post,
+        Phase::StopPre => &socket.stop_pre,
+        Phase::StopPost => &socket.stop_post,
+        _ => &[],
+    }
 }
 
 impl SocketState {
@@ -160,24 +173,15 @@ impl<F: Files> Manager<F> {
             self.log_unit(unit, 3, text);
             return Err(JobResult::Failed);
         }
-        self.socket_state(unit).failed = None;
+        let state = self.socket_state(unit);
+        state.failed = None;
+        state.runs = Runs::default();
         self.socket_commands(unit, Phase::StartPre);
         Ok(())
     }
 
-    fn commands_of(&self, unit: UnitId, phase: Phase) -> &[Command] {
-        let socket = self.socket(unit);
-        match phase {
-            Phase::StartPre => &socket.start_pre,
-            Phase::StartPost => &socket.start_post,
-            Phase::StopPre => &socket.stop_pre,
-            Phase::StopPost => &socket.stop_post,
-            _ => &[],
-        }
-    }
-
     fn socket_commands(&mut self, unit: UnitId, phase: Phase) {
-        match self.commands_of(unit, phase).first().cloned() {
+        match commands_of(self.socket(unit), phase).first().cloned() {
             Some(command) => {
                 self.socket_state(unit).command = 0;
                 self.set_socket_phase(unit, phase);
@@ -247,12 +251,19 @@ impl<F: Files> Manager<F> {
 
     pub(super) fn socket_spawned(&mut self, unit: UnitId, pid: Option<Pid>) {
         match pid {
-            Some(pid) => self.socket_state(unit).control = Some(pid),
+            Some(pid) => {
+                let now = self.clock;
+                let state = self.socket_state(unit);
+                state.control = Some(pid);
+                state.runs.started(state.phase, state.command, pid, now);
+            }
             None => self.socket_command_ended(unit, Some("resources")),
         }
     }
 
     pub(super) fn socket_exited(&mut self, unit: UnitId, pid: Pid, exit: Exit) {
+        let now = self.clock;
+        self.socket_state(unit).runs.ended(pid, exit, now);
         if self.socket_state(unit).control != Some(pid) {
             return;
         }
@@ -261,7 +272,7 @@ impl<F: Files> Manager<F> {
             let state = self.socket_state(unit);
             (state.phase, state.command)
         };
-        let command = self.commands_of(unit, phase).get(index);
+        let command = commands_of(self.socket(unit), phase).get(index);
         let failure = match exit {
             Exit::Status(_) => "exit-code",
             Exit::Signal { core: true, .. } => "core-dump",
@@ -269,7 +280,9 @@ impl<F: Files> Manager<F> {
         };
         let good = exit.is_clean(&ExitSet::default(), false)
             || command.is_none_or(|command| command.ignore_failure);
-        let next = self.commands_of(unit, phase).get(index + 1).cloned();
+        let next = commands_of(self.socket(unit), phase)
+            .get(index + 1)
+            .cloned();
         if !good {
             self.log_unit(unit, 5, format!("control process exited, {exit}"));
             self.socket_command_ended(unit, Some(failure));

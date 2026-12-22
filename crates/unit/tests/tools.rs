@@ -15,7 +15,7 @@ use unit::manager::{Action, Clock, Event, JobResult, Pid, Request};
 use unit::name::Name;
 use unit::systemctl::{self, Call, Reply, System, Usage};
 use unit::tmpfiles::{self, path_matches, Kind, Scope};
-use unit::value::{DAY, SEC};
+use unit::value::{Exit, DAY, SEC};
 
 fn identity() -> Identity {
     let boot = Id::from_bytes([0xab; 16]).unwrap();
@@ -1190,6 +1190,42 @@ fn each_setting_of_a_timer_has_a_line() {
          TimersMonotonic={ OnUnitActiveUSec=2h ; next_elapse=0 }\n\
          TimersMonotonic={ OnBootUSec=1h 30min ; next_elapse=0 }\n"
     );
+}
+
+#[test]
+fn a_command_has_a_line_with_its_run() {
+    let mut world = world(&[(
+        "a.service",
+        "[Service]\nExecStartPre=-!/exit 3\nExecStart=/daemon -x\nExecStop=/true",
+    )]);
+    world.start("a.service");
+    let pid = world.main_pid("a.service");
+    let show = "show a.service -p ExecStartPre,ExecStartPreEx,ExecStart,ExecStop,ExecReload";
+    let start = ask(&mut world, "show a.service -P ExecMainStartTimestamp").out;
+    let start = start.trim();
+    let first = pid - 1;
+    assert_eq!(
+        ask(&mut world, show).out,
+        format!(
+            "ExecStart={{ path=/daemon ; argv[]=/daemon -x ; ignore_errors=no ; \
+             start_time=[{start}] ; stop_time=[n/a] ; pid={pid} ; code=(null) ; status=0/0 }}\n\
+             ExecStartPre={{ path=/exit ; argv[]=/exit 3 ; ignore_errors=yes ; \
+             start_time=[{start}] ; stop_time=[{start}] ; pid={first} ; code=exited ; status=3 }}\n\
+             ExecStartPreEx={{ path=/exit ; argv[]=/exit 3 ; flags=ignore-failure no-setuid ; \
+             start_time=[{start}] ; stop_time=[{start}] ; pid={first} ; code=exited ; status=3 }}\n\
+             ExecStop={{ path=/true ; argv[]=/true ; ignore_errors=no ; \
+             start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }}\n"
+        )
+    );
+    world.exit(
+        "a.service",
+        Exit::Signal {
+            signal: 15,
+            core: false,
+        },
+    );
+    let out = ask(&mut world, "show a.service -P ExecStart").out;
+    assert!(out.ends_with("; code=killed ; status=15/TERM }\n"), "{out}");
 }
 
 #[test]

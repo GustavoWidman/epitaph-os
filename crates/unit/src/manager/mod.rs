@@ -15,6 +15,7 @@ mod kill;
 mod mount;
 mod query;
 mod refusal;
+mod runs;
 mod scope;
 mod service;
 mod socket;
@@ -1358,7 +1359,19 @@ impl<F: Files> Manager<F> {
                 let notify_oom = running && fresh.can_set_managed_oom();
                 slice_filter_changed |= name.kind() == Kind::Slice
                     && self.units[unit].unit.resources.ip != fresh.resources.ip;
-                self.units[unit].unit = fresh;
+                let entry = &mut self.units[unit];
+                match (&mut entry.state, &entry.unit.body, &fresh.body) {
+                    (State::Service(state), Body::Service(old), Body::Service(new)) => {
+                        let of = service::commands_of;
+                        state.runs.keep(|phase| of(old, phase) == of(new, phase));
+                    }
+                    (State::Socket(state), Body::Socket(old), Body::Socket(new)) => {
+                        let of = socket::commands_of;
+                        state.runs.keep(|phase| of(old, phase) == of(new, phase));
+                    }
+                    _ => {}
+                }
+                entry.unit = fresh;
                 self.update_bus_watch(unit);
                 self.report_load(unit);
                 if limited {

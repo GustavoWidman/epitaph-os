@@ -10,7 +10,7 @@ fail() {
 }
 same() { [ "$2" = "$3" ] || fail "$1: '$2' is not '$3'"; }
 show() { systemctl show -P "$1" "$2"; }
-trap 'systemctl stop props.timer props.socket props.service props-user.service || true
+trap 'systemctl stop props.timer props.socket props.service props-user.service props-exec.service || true
     rm -rf $units/props* /run/systemd/system-preset/00-a-props.preset
     systemctl daemon-reload' EXIT
 
@@ -90,6 +90,47 @@ systemctl stop props.service
 systemctl start props.socket
 same "the addresses" "$(show Listen props.socket)" "/run/props.sock (Stream)
 127.0.0.1:4711 (Datagram)"
+
+# Each command says how its last run went.
+cat > $units/props-exec.service <<UNIT
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecCondition=/run/current-system/sw/bin/true
+ExecStartPre=-/run/current-system/sw/bin/bash -c 'exit 3'
+ExecStart=/run/current-system/sw/bin/true one two
+ExecStart=:/run/current-system/sw/bin/bash -c 'kill -TERM \$\$' \$HOME
+SuccessExitStatus=SIGTERM
+ExecStop=/run/current-system/sw/bin/true
+UNIT
+systemctl daemon-reload
+systemctl start props-exec.service
+show ExecStart props-exec.service > /tmp/props-exec
+cat /tmp/props-exec
+# Without the times and the PIDs, which are checked against the bus below.
+plain() { sed -E 's/_time=\[[^]/]+\]/_time=[at]/g; s/pid=[1-9][0-9]*/pid=N/' /tmp/props-exec; }
+bin=/run/current-system/sw/bin
+same "the commands" "$(plain)" \
+    "{ path=$bin/true ; argv[]=$bin/true one two ; ignore_errors=no ; start_time=[at] ; stop_time=[at] ; pid=N ; code=exited ; status=0 }
+{ path=$bin/bash ; argv[]=$bin/bash -c kill -TERM \$\$ \$HOME ; ignore_errors=no ; start_time=[at] ; stop_time=[at] ; pid=N ; code=killed ; status=15/TERM }"
+show ExecStartPreEx props-exec.service > /tmp/props-exec
+same "a command that may fail" "$(plain)" \
+    "{ path=$bin/bash ; argv[]=$bin/bash -c exit 3 ; flags=ignore-failure ; start_time=[at] ; stop_time=[at] ; pid=N ; code=exited ; status=3 }"
+show ExecStop props-exec.service > /tmp/props-exec
+same "a command that did not run" "$(plain)" \
+    "{ path=$bin/true ; argv[]=$bin/true ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }"
+# The last seven fields are those of the last command: when it began and
+# ended on both clocks, its PID and its end.
+busctl get-property org.freedesktop.systemd1 \
+    /org/freedesktop/systemd1/unit/props_2dexec_2eservice \
+    org.freedesktop.systemd1.Service ExecStart > /tmp/props-exec
+awk -v now="$(cut -d' ' -f1 /proc/uptime)" -v date="$(date +%s)" '{
+    began = $(NF - 5) / 1e6; ended = $(NF - 3) / 1e6
+    exit !(began <= ended && ended <= now + 0.1 && now - began < 60 &&
+        date - $(NF - 6) / 1e6 < 60 && $(NF - 4) >= $(NF - 6) &&
+        $(NF - 1) == 2 && $NF == 15)
+}' /tmp/props-exec || fail "the last run: $(cat /tmp/props-exec)"
+systemctl stop props-exec.service
 
 systemctl start props.timer
 timer() {
