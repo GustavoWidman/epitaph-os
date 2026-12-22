@@ -1,3 +1,4 @@
+mod options;
 mod screen;
 mod seed;
 
@@ -22,13 +23,11 @@ use crate::{
     paging::{Access, PageTables, PAGE_SIZE},
 };
 
+/// The longest path of a file that an option names, with its end.
+const PATH_MAX: usize = 256;
+
 pub(crate) fn boot() -> Result<Infallible, Status> {
     let gib_blocks = arch::prepare()?;
-    let file = read_kernel(arch::KERNEL_PATH)?;
-    let initrd = read_file(arch::INITRAMFS_PATH, MemoryType(MEMORY_TYPE_INITRD))?.unwrap_or(&[]);
-    let image = KernelImage::parse(file).map_err(|_| Status::LOAD_ERROR)?;
-    let kernel = load_kernel(&image)?;
-
     // `BootInfo`, with the random seed and the command line after it.
     let boot_info_page = allocate(MemoryType(MEMORY_TYPE_BOOT_DATA), 1)?;
     let seed_phys = boot_info_page + size_of::<BootInfo>() as u64;
@@ -37,9 +36,21 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
     let cmdline_phys = seed_phys + SEED_MAX as u64;
     let cmdline_room = (boot_info_page + PAGE_SIZE - cmdline_phys) as usize;
     // SAFETY: the rest of the page is this slice's alone.
-    let cmdline_len = read_command_line(unsafe {
-        slice::from_raw_parts_mut(cmdline_phys as *mut u8, cmdline_room)
-    });
+    let cmdline = unsafe { slice::from_raw_parts_mut(cmdline_phys as *mut u8, cmdline_room) };
+    let cmdline_len = read_command_line(cmdline);
+    let options = &cmdline[..cmdline_len];
+
+    let mut path = [0; PATH_MAX];
+    let kernel_path = options::path(options, "epitaph.kernel", &mut path)?;
+    let file = read_kernel(kernel_path.unwrap_or(arch::KERNEL_PATH))?;
+    let image = KernelImage::parse(file).map_err(|_| Status::LOAD_ERROR)?;
+    let kernel = load_kernel(&image)?;
+    let mut path = [0; PATH_MAX];
+    let initramfs = MemoryType(MEMORY_TYPE_INITRD);
+    let initrd = match options::path(options, "epitaph.initramfs", &mut path)? {
+        Some(path) => read_file(path, initramfs)?.ok_or(Status::NOT_FOUND)?,
+        None => read_file(arch::INITRAMFS_PATH, initramfs)?.unwrap_or(&[]),
+    };
     let rsdp_addr = find_rsdp();
     let framebuffer = screen::find();
 

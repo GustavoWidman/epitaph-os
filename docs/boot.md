@@ -47,7 +47,7 @@ The PCI drivers for virtio-blk, virtio-scsi, NVMe and AHCI publish their disks a
 
 ## Loader handoff
 
-The loader reads `/EFI/epitaph/kernel-<arch>.elf`, copies its `PT_LOAD` segments into one physically contiguous allocation, and builds fresh four-level page tables:
+The loader reads `/EFI/epitaph/kernel-<arch>.elf`, or the file of the boot volume that `epitaph.kernel=` in the entry's `options` names, copies its `PT_LOAD` segments into one physically contiguous allocation, and builds fresh four-level page tables:
 
 - the kernel image at its link address, `0xffff_ffff_8000_0000`, with each segment's permissions;
 - every RAM range of the firmware memory map at `PHYS_OFFSET` (`0xffff_8000_0000_0000`), read-write and never executable, with 1 GiB or 2 MiB blocks where alignment allows;
@@ -64,7 +64,7 @@ The loader tags its own allocations with OS-loader memory types so the kernel ca
 | `0x8000_0002` | `BootInfo`, the command line, the random seed and the final memory map |
 | `0x8000_0003` | The initramfs, read from `/EFI/epitaph/initramfs-<arch>.cpio` |
 
-A missing initramfs leaves `initrd_phys` and `initrd_len` zero. The kernel reads the archive through the direct map and can hand its frames to the allocator once nothing reads it.
+`epitaph.initramfs=` names another initramfs. With both options, entries with different kernels fit on one boot volume. A file that an option names has to be there. A missing default initramfs leaves `initrd_phys` and `initrd_len` zero. The kernel reads the archive through the direct map and can hand its frames to the allocator once nothing reads it.
 
 `framebuffer` in `BootInfo` describes the screen that the firmware set up, or is all zero.
 
