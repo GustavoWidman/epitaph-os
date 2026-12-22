@@ -3,7 +3,7 @@ use core::arch::asm;
 
 use super::{gic, gicv2m, its, random, serial, smp, timer, Aarch64};
 use crate::{
-    acpi::{Fadt, Madt, PsciConduit},
+    acpi::{ByteRegister, Fadt, Madt, PsciConduit},
     arch::contract::platform::{CpuStart, Platform},
     irq::Msi,
     time::{self, Instant},
@@ -79,14 +79,29 @@ impl Platform for Aarch64 {
         timer::rtc_unix_seconds()
     }
 
+    /// PSCI, which returns only if it cannot, and then the FADT's register.
     fn reset(fadt: &Fadt) {
         const PSCI_SYSTEM_RESET: u64 = 0x8400_0009;
         psci_call(fadt, PSCI_SYSTEM_RESET, 0, 0, 0);
+        write_byte(&fadt.reset);
     }
 
     fn power_off(fadt: &Fadt) {
         const PSCI_SYSTEM_OFF: u64 = 0x8400_0008;
         psci_call(fadt, PSCI_SYSTEM_OFF, 0, 0, 0);
+        write_byte(&fadt.sleep_control);
+    }
+}
+
+/// Writes what the FADT says to the register that it names, if it does, and
+/// gives the machine 20 ms to act on it.
+fn write_byte(register: &Option<(ByteRegister, u8)>) {
+    if let Some((ByteRegister::Memory(register), value)) = register {
+        register.write(0, *value);
+        let start = timer::ticks();
+        while timer::ticks() - start < timer::hz() / 50 {
+            core::hint::spin_loop();
+        }
     }
 }
 

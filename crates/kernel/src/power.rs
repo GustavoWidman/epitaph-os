@@ -1,12 +1,12 @@
 //! Turning the machine off or resetting it, by the methods the ACPI FADT
-//! names.
+//! names, and else through the firmware's runtime services.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{
     acpi::Fadt,
     arch::{Arch, CurrentArch, Platform},
-    console, log,
+    cmdline, console, firmware, log,
     sync::IrqSpinLock,
     trial,
 };
@@ -51,7 +51,12 @@ pub fn fadt() -> Fadt {
 pub fn power_off() -> ! {
     trial::call_off();
     console::port::finish();
-    CurrentArch::power_off(&fadt());
+    let fadt = fadt();
+    CurrentArch::power_off(&fadt);
+    // A machine that ACPI turns off may still take a moment to go.
+    if fadt.soft_off.is_none() && fadt.sleep_control.is_none() {
+        firmware::reset(firmware::Reset::Shutdown);
+    }
     CurrentArch::cpu().halt()
 }
 
@@ -59,6 +64,17 @@ pub fn power_off() -> ! {
 /// firmware gave no way to or the machine kept running.
 pub fn reset() -> ! {
     console::port::finish();
+    if cmdline::value("reboot").is_some_and(asks_firmware) {
+        firmware::reset(firmware::Reset::Cold);
+    }
     CurrentArch::reset(&fadt());
+    firmware::reset(firmware::Reset::Cold);
     CurrentArch::cpu().halt()
+}
+
+/// Whether the value of `reboot=` has the firmware reset the machine before
+/// anything else is tried. A word of it counts by its first letter, as on
+/// Linux.
+fn asks_firmware(value: &str) -> bool {
+    value.split(',').any(|word| word.starts_with('e'))
 }

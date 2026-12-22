@@ -22,7 +22,7 @@ pub(crate) use self::call::fault;
 #[cfg(feature = "ktest")]
 pub(crate) use self::call::mend;
 use crate::{
-    cmdline,
+    cmdline, log,
     mm::{self, PhysAddr},
 };
 
@@ -194,6 +194,32 @@ pub fn set_time(time: &Time) -> Result<(), Status> {
             [(&raw const *time).addr() as u64, 0, 0, 0, 0],
         )
     }
+}
+
+/// What the firmware is to do with a machine that stops.
+#[derive(Clone, Copy, Debug)]
+pub enum Reset {
+    Cold = 0,
+    Shutdown = 2,
+}
+
+/// Has the firmware reset the machine or turn it off. Returns if it cannot.
+pub fn reset(how: Reset) {
+    let Some(firmware) = FIRMWARE.get() else {
+        return;
+    };
+    let service = firmware.services.reset_system;
+    if !firmware.supported.contains(Supported::RESET_SYSTEM) || service == 0 {
+        return;
+    }
+    log!(Info, "efi: the firmware stops the machine: {how:?}");
+    // SAFETY: how to reset, no failure, and no data to say why. The machine
+    // stops, so no program goes on here.
+    let status = unsafe { call::make_last(service, [how as u64, 0, 0, 0, 0]) };
+    log!(
+        Error,
+        "efi: the machine still runs after ResetSystem: {status:?}"
+    );
 }
 
 /// Puts the variable that follows `last` in its place, or the first if its
