@@ -28,6 +28,11 @@ impl Sources {
         self.compiling.is_some()
     }
 
+    pub fn reads(&self, page: u64, root: u64) -> bool {
+        let roots = self.pages.get(&page);
+        roots.is_some_and(|roots| roots.binary_search(&root).is_ok())
+    }
+
     /// Roots that read this page. A unit being built from it is discarded.
     pub fn touch(&mut self, page: u64) -> Vec<u64> {
         let roots = self.pages.get(&page).cloned().unwrap_or_default();

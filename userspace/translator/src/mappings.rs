@@ -29,6 +29,7 @@ const FILE: u64 = 1 << 63;
 // The bytes can change without a store through this mapping, so write
 // protection proves nothing. Units from here check their source instead.
 // The stack counts too: hardly an instruction passes without a store to it.
+// So does a page whose code stores to it, which could never run protected.
 const SHARED: u64 = 1 << 62;
 const PROTECTION: u64 = READ | WRITE | EXEC;
 const MASK: u64 = SIZE - 1;
@@ -224,6 +225,11 @@ impl Maps {
             self.set(start..end, prot | self.at(start) & kept);
             start = end;
         }
+    }
+
+    /// Leave a page writable from here on, as its code stores to it.
+    pub fn mark(&mut self, p: u64) {
+        self.set(p..p + SIZE, self.at(p) | SHARED);
     }
 
     /// The part of `shared` that lasts longer than a call.

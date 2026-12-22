@@ -26,6 +26,7 @@ extern long read(int,void *,word),write(int,const void *,word);
 extern int pthread_create(word *,const void *,void *(*)(void *),void *);
 extern int pthread_join(word,void **);
 extern void _exit(int);
+extern unsigned alarm(unsigned);
 extern int fork(void),waitpid(int,int *,int);
 
 enum { PAGE = 4096, RWX = 7, RX = 5, PRIVATE_ANON = 0x22, FIXED = 16 };
@@ -181,10 +182,36 @@ static int during_read(void) {
     return 0;
 }
 
+// Code with its data on the same page stores to it each time it runs.
+static int own_page(void) {
+    enum { SLOT=256 };
+    uint *p=mmap(0,PAGE,RWX,PRIVATE_ANON,-1,0);
+    if (p==(void *)-1) return 60;
+    for (uint value=1;value<4;value++) {
+#ifdef __x86_64__
+        p[0]=0xb8909090; // NOP / MOV EAX,imm32
+        p[1]=value;
+        p[2]=0x05899090; // NOP / MOV [RIP+disp32],EAX
+        p[3]=SLOT*4-16;
+        p[4]=0xc3;
+#else
+        p[0]=instruction(value);
+        p[1]=0x10000001 | (SLOT-1)<<5; // ADR X1,slot
+        p[2]=0xb9000020; // STR W0,[X1]
+        p[3]=0xd65f03c0; // RET
+#endif
+        for (uint i=0;i<4;i++) publish(p+i);
+        for (uint i=0;i<CALLS;i++) {
+            p[SLOT]=0;
+            if (((function)p)()!=value || p[SLOT]!=value) return 61;
+        }
+    }
+    return munmap(p,PAGE)!=0;
+}
+
 // A call that waits for a ring can write to any page, and here does so to
 // the one with the code. New code has to run there meanwhile, as only that
 // ends the call.
-extern unsigned alarm(unsigned);
 static int ring;
 static void *blocked_enter(void *unused) {
     (void)unused;
@@ -294,6 +321,9 @@ int main(void){
     int copied=during_read();
     if (copied) return copied;
     if (run()!=19) return 49;
+    alarm(30);
+    int own=own_page();
+    if (own) return own;
     int entered=during_enter(run);
     if (entered) return entered;
     if (run()!=19) return 58;
