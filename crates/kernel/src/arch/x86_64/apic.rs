@@ -7,6 +7,7 @@
 
 use alloc::vec::Vec;
 use core::{
+    arch::asm,
     ops::{Range, RangeInclusive},
     sync::atomic::{fence, AtomicBool, AtomicU8, AtomicUsize, Ordering},
 };
@@ -422,13 +423,19 @@ pub(super) fn send_startup(apic_id: u32, page: u8) {
 
 /// Writes the interrupt command register: one 64-bit write in x2APIC
 /// mode, the destination then the command in xAPIC mode, which no
-/// interrupt on this CPU may split.
+/// interrupt on this CPU may split. What this CPU stored before is there for
+/// the one that gets the interrupt. The write in xAPIC mode sees to that, as
+/// one to device memory, but `wrmsr` does not wait for stores.
 fn send(apic_id: u32, command: u32) {
     match XAPIC_BASE.load(Ordering::Relaxed) {
-        0 => write_msr(
-            X2APIC_MSR_BASE + (ICR_LOW >> 4),
-            (u64::from(apic_id) << 32) | u64::from(command),
-        ),
+        0 => {
+            // SAFETY: the instructions only wait.
+            unsafe { asm!("mfence", "lfence", options(nostack, preserves_flags)) };
+            write_msr(
+                X2APIC_MSR_BASE + (ICR_LOW >> 4),
+                (u64::from(apic_id) << 32) | u64::from(command),
+            );
+        }
         _ => {
             let interrupts = <cpu::Cpu as crate::arch::Cpu>::disable_interrupts(cpu::Cpu);
             write(ICR_HIGH, apic_id << 24);
