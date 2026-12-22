@@ -38,8 +38,10 @@ pub mod sched;
 #[cfg(target_arch = "x86_64")]
 pub mod segment;
 pub mod sent_to_itself;
+pub mod served;
 pub mod signals;
 pub mod socket_xattrs;
+pub mod stopped_server;
 pub mod supervise;
 pub mod trace;
 pub mod translator;

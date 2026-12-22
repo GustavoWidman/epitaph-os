@@ -6,6 +6,9 @@ linux * disk::inline_grow
 # Linux opens a file below an overlay with O_TRUNC, and thus empties it, before
 # it asks Landlock whether the file in the overlay may be cut.
 linux * user::overlay_confined
+# On Linux a process whose request the server of a filesystem has read cannot be
+# killed until the answer comes.
+linux * user::fuse_killed
 # Unix streams reject MSG_OOB.
 epitaph * user::unix_urgent
 # Epitaph treats O_DIRECT pipes as byte streams.

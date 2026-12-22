@@ -8,3 +8,4 @@ publish.workspace = true
 [dependencies]
 abi = { path = "../../../crates/abi" }
 epitaph = { path = "../../epitaph" }
+fuse = { path = "../../../crates/fuse" }
