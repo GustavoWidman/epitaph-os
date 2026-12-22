@@ -3772,8 +3772,13 @@ impl Node {
 
     /// Reserves a block for each hole of `range` that has none reserved yet,
     /// or fails with `ENOSPC`; writeback gives them blocks. Returns the holes
-    /// it reserved for.
+    /// it reserved for. The caller holds `io`.
     fn delay(&self, range: Range<u64>) -> Result<PageSet, Errno> {
+        // Whoever changes names would hold up a write over a file that has its
+        // blocks. The caller holds `io`, without which none of them is freed.
+        if self.has_blocks(range.clone()) {
+            return Ok(PageSet::new());
+        }
         self.shared.with_room(|fs, claimed| {
             let mut holes = PageSet::new();
             for hole in self.holes(fs, range.clone())? {
@@ -3816,6 +3821,20 @@ impl Node {
                 Tried::Lacks(blocks) => Tried::Lacks(blocks),
             })
         })
+    }
+
+    /// Whether the extents in the inode map each block of `range`. A file that
+    /// has more extents than fit there may have them all the same.
+    fn has_blocks(&self, range: Range<u64>) -> bool {
+        let raw = self.raw.lock();
+        let mut at = range.start;
+        while at < range.end {
+            let Some(run) = raw.extent_at(at) else {
+                return false;
+            };
+            at = run.logical + run.len;
+        }
+        true
     }
 
     /// The runs of `range` that no block is mapped to.

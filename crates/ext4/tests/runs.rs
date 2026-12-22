@@ -268,3 +268,37 @@ fn a_search_reads_few_bitmaps() {
     let read = pages as usize - rig.dev.cold.borrow().len();
     assert!((4..=10).contains(&read), "the search read {read} pages");
 }
+
+/// The extents in an inode say the same as the tree that they are the root
+/// of, until the tree is deeper than the inode.
+#[test]
+fn an_inode_knows_its_first_extents() {
+    let mut rig = Rig::mount(ext4_image(16 * MIB, &[]));
+    let ino = file(&mut rig, "file");
+    for (extents, at) in (0..5).map(|i| (i + 1, 10 * i)) {
+        rig.fs.allocate_unwritten(ino, at, 4).unwrap();
+        if at == 10 {
+            let now = rig.now();
+            let bs = u64::from(rig.fs.block_size());
+            rig.fs
+                .written(ino, at, 2, (at + 2) * bs, Some(now))
+                .unwrap();
+        }
+        let inode = rig.fs.inode(ino).unwrap();
+        let mut known = 0;
+        for block in 0..60 {
+            let (mapping, unwritten) = rig.fs.allocation(&inode, block).unwrap();
+            let Some(run) = inode.extent_at(block) else {
+                assert!(mapping.physical.is_none() || extents >= 4, "{block}");
+                continue;
+            };
+            known += 1;
+            assert_eq!(Some(run.physical + block - run.logical), mapping.physical);
+            assert_eq!(run.logical + run.len - block, mapping.len, "{block}");
+            assert_eq!(run.unwritten, unwritten, "{block}");
+        }
+        // The second is in two halves, only one of them written.
+        let fits = extents <= 3;
+        assert_eq!(known, if fits { 4 * extents } else { 0 }, "{extents}");
+    }
+}
