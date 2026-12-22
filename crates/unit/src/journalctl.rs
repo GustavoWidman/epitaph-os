@@ -6,7 +6,7 @@ use crate::calendar::{clocks, Clocks};
 use crate::config::exec::priority;
 use crate::journal::{Entry, Filter, Journal, Output, Style};
 use crate::name::Name;
-use crate::value::{Usec, SEC};
+use crate::value::{span, Usec, SEC};
 use crate::zone::{self, Zone, Zones, WEEKDAYS};
 
 /// Which entries to print, how, and whether to go on with new ones.
@@ -145,7 +145,7 @@ impl Reading {
                     "-S" | "--since" => {
                         let time = value()?;
                         reading.filter.since = Some(
-                            since(&time, now, zones)
+                            timestamp(&time, now, zones)
                                 .ok_or_else(|| format!("Failed to parse timestamp: {time}"))?,
                         );
                     }
@@ -276,15 +276,26 @@ fn after_cursor(text: &str, boot_id: &str) -> Option<u64> {
     })
 }
 
-/// Wall time in microseconds. A date is on the machine's clocks, or in the
-/// zone that ends it. The dates that `systemctl show` prints are among those
-/// it takes.
-fn since(text: &str, now: Usec, zones: &Zones) -> Option<Usec> {
+/// Wall time in microseconds, as systemd's tools take it: `now`, `today`,
+/// `yesterday`, `tomorrow`, `@SECONDS`, a span before or after now, a time of
+/// today, or a date with or without one. Days and times are on the machine's
+/// clocks, or in the zone that ends them, and may start with their weekday.
+/// The dates that `systemctl show` prints are among those it takes.
+fn timestamp(text: &str, now: Usec, zones: &Zones) -> Option<Usec> {
     if text == "now" {
         return Some(now);
     }
     if let Some(seconds) = text.strip_prefix('@') {
         return seconds.parse::<Usec>().ok()?.checked_mul(SEC);
+    }
+    if let Some(span) = text.strip_prefix('+') {
+        return now.checked_add(self::span(span)?);
+    }
+    if let Some(span) = text.strip_prefix('-').or(text.strip_suffix(" ago")) {
+        return Some(now.saturating_sub(self::span(span)?));
+    }
+    if let Some(span) = text.strip_suffix(" left") {
+        return now.checked_add(self::span(span)?);
     }
     let (text, clocks) = clocks(text, zones);
     let (weekday, text) = match text.split_once(' ') {
@@ -293,50 +304,68 @@ fn since(text: &str, now: Usec, zones: &Zones) -> Option<Usec> {
         }
         _ => (None, text),
     };
-    let (date, time) = text.split_once(' ').unwrap_or((text, "00:00:00"));
-    let mut fields = date.split('-');
-    let year = fields.next()?.parse::<i64>().ok()?;
-    let month = fields.next()?.parse::<i64>().ok()?;
-    let day = fields.next()?.parse::<i64>().ok()?;
-    if fields.next().is_some()
-        || !(1970..=9999).contains(&year)
-        || !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-    {
-        return None;
-    }
-    if day > i64::from(zone::month_length(year, month as u32)) {
-        return None;
-    }
-    let mut fields = time.split(':');
-    let hour = fields.next()?.parse::<i64>().ok()?;
-    let minute = fields.next()?.parse::<i64>().ok()?;
-    let second = fields.next().unwrap_or("0").parse::<i64>().ok()?;
-    if fields.next().is_some()
-        || !(0..24).contains(&hour)
-        || !(0..60).contains(&minute)
-        || !(0..60).contains(&second)
-    {
-        return None;
-    }
-    let reading = zone::Reading {
-        year,
-        month,
-        day,
-        hour,
-        minute,
-        second,
-    };
-    if weekday.is_some_and(|day| !day.eq_ignore_ascii_case(WEEKDAYS[reading.weekday()])) {
-        return None;
-    }
     let (zone, summer) = match &clocks {
         Clocks::Local => (&**zones.local(), None),
         Clocks::LocalIn { summer } => (&**zones.local(), Some(*summer)),
         Clocks::Of(_, zone) => (&**zone, None),
     };
-    let instant = zone.find(&reading, summer, &mut 0).instant;
+    let mut wall = zone::Reading {
+        hour: 0,
+        minute: 0,
+        second: 0,
+        ..zone.reading((now / SEC) as i64)
+    };
+    let time = match text {
+        "today" => None,
+        "yesterday" => {
+            wall.day -= 1;
+            None
+        }
+        "tomorrow" => {
+            wall.day += 1;
+            None
+        }
+        time if !time.contains('-') => Some(time),
+        dated => {
+            let (date, time) = match dated.split_once([' ', 'T']) {
+                Some((date, time)) => (date, Some(time)),
+                None => (dated, None),
+            };
+            (wall.year, wall.month, wall.day) = self::date(date)?;
+            time
+        }
+    };
+    if let Some(time) = time {
+        (wall.hour, wall.minute, wall.second) = self::time(time)?;
+    }
+    // A day before the first or after the last of its month is one of the
+    // month beside it.
+    let wall = zone::Reading::new(wall.seconds());
+    if weekday.is_some_and(|day| !day.eq_ignore_ascii_case(WEEKDAYS[wall.weekday()])) {
+        return None;
+    }
+    let instant = zone.find(&wall, summer, &mut 0).instant;
     Usec::try_from(instant).ok()?.checked_mul(SEC)
+}
+
+/// `2026-12-15`: the year, the month and the day.
+fn date(text: &str) -> Option<(i64, i64, i64)> {
+    let mut fields = text.split('-').map(|field| field.parse::<u32>().ok());
+    let (year, month, day) = (fields.next()??, fields.next()??, fields.next()??);
+    let known = fields.next().is_none()
+        && (1970..=9999).contains(&year)
+        && (1..=12).contains(&month)
+        && (1..=crate::zone::month_length(year.into(), month)).contains(&day);
+    known.then(|| (year.into(), month.into(), day.into()))
+}
+
+/// `04:55`, or with the seconds.
+fn time(text: &str) -> Option<(i64, i64, i64)> {
+    let mut fields = text.split(':').map(|field| field.parse::<u32>().ok());
+    let (hour, minute) = (fields.next()??, fields.next()??);
+    let second = fields.next().unwrap_or(Some(0))?;
+    let known = fields.next().is_none() && hour < 24 && minute < 60 && second < 60;
+    known.then(|| (hour.into(), minute.into(), second.into()))
 }
 
 /// `err`, which is all from `emerg` to it, or `warning..err`.
