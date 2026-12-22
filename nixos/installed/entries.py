@@ -333,10 +333,13 @@ def confirm(machine):
     crashes = int(machine.read("crashes") or 0)
     # A shutdown takes this back.
     machine.write("crashes", crashes + 1)
+    paths = named(machine, entry)
+    if not paths:
+        # A switch collects the entry of a generation that is gone, also while
+        # its system runs. The entry that the switch chose has its own try.
+        say(f"no generation has {entry} any more. The last switch chose what starts next.")
+        return
     if machine.read("counts") is None:
-        paths = named(machine, entry)
-        if not paths:
-            raise Problem(f"{entry} is not on the ESP")
         counted = all(tries(path) == 0 for path in paths)
         machine.write("counts", "yes" if counted else "no")
         if counted:
@@ -356,8 +359,9 @@ def confirm(machine):
 def stop(machine):
     """The system shuts down in order."""
     machine.write("crashes", 0)
-    if machine.read("counts") == "yes":
-        arm(machine, booted(machine))
+    entry = booted(machine)
+    if machine.read("counts") == "yes" and named(machine, entry):
+        arm(machine, entry)
 
 
 def main(arguments):
