@@ -636,14 +636,7 @@ impl<S: BlockSource> Filesystem<S> {
         // Like Linux, a size no larger than the file's also drops blocks
         // past it, such as `fallocate` with `KEEP_SIZE` left there.
         if size <= inode.size && self.has_data_blocks(inode) {
-            let first = size.div_ceil(bs);
-            if inode.has_extents() {
-                self.remove_extents(inode, first, LOGICAL_LIMIT)?;
-            } else if first == 0 {
-                self.free_block_map(inode)?;
-            } else {
-                return Err(Error::Unsupported("block map truncate"));
-            }
+            self.remove_extents(inode, size.div_ceil(bs), LOGICAL_LIMIT)?;
         }
         inode.size = size;
         Ok(())
@@ -660,49 +653,6 @@ impl<S: BlockSource> Filesystem<S> {
             && !(inode.file_type() == FileType::Symlink
                 && !inode.has_extents()
                 && inode.size < BLOCK_LEN as u64)
-    }
-
-    /// Frees every block of a file mapped by a block map, the indirect
-    /// blocks included.
-    fn free_block_map(&mut self, inode: &mut Inode) -> Result<(), Error> {
-        let mut blocks = Vec::new();
-        for i in 0..15 {
-            let pointer = le32(&inode.block, 4 * i) as u64;
-            if pointer != 0 {
-                let depth = i.saturating_sub(11);
-                self.collect_map(pointer, depth, &mut blocks)?;
-            }
-        }
-        for &block in &blocks {
-            self.ready_to_free(block, 1)?;
-        }
-        for block in blocks {
-            self.release_blocks(block, 1)?;
-        }
-        inode.block = [0; BLOCK_LEN];
-        inode.blocks = 0;
-        Ok(())
-    }
-
-    fn collect_map(&self, pointer: u64, depth: usize, out: &mut Vec<u64>) -> Result<(), Error> {
-        if pointer <= self.sb.first_data_block as u64 || pointer >= self.sb.blocks_count {
-            return Err(Error::Corrupt("block location"));
-        }
-        if out.len() as u64 > self.sb.blocks_count {
-            return Err(Error::Corrupt("block map loop"));
-        }
-        out.push(pointer);
-        if depth == 0 {
-            return Ok(());
-        }
-        let node = self.read_block(pointer)?.to_vec();
-        for i in 0..node.len() / 4 {
-            let child = le32(&node, 4 * i) as u64;
-            if child != 0 {
-                self.collect_map(child, depth - 1, out)?;
-            }
-        }
-        Ok(())
     }
 
     /// Writes `data` as `inode`'s inline data: `i_block`, then
@@ -819,15 +769,12 @@ impl<S: BlockSource> Filesystem<S> {
         Ok(inode)
     }
 
-    /// Regular file `ino`, which keeps its data in extents, to change.
+    /// Regular file `ino`, which keeps its data in blocks, to change.
     fn writable_file(&mut self, ino: u32) -> Result<Inode, Error> {
         self.state()?;
         let inode = self.read_inode(ino, true)?;
         if inode.file_type() != FileType::Regular || inode.is_inline() {
             return Err(Error::Invalid);
-        }
-        if !inode.has_extents() {
-            return Err(Error::Unsupported("block map writes"));
         }
         self.ready_inode(ino)?;
         Ok(inode)
@@ -954,7 +901,7 @@ impl<S: BlockSource> Filesystem<S> {
         let bs = self.sb.block_size as u64;
         let first = offset.div_ceil(bs);
         let end = (offset.saturating_add(len) / bs).min(LOGICAL_LIMIT);
-        if first < end && inode.has_extents() {
+        if first < end {
             self.remove_extents(&mut inode, first, end)?;
         }
         inode.mtime = now;
@@ -1084,11 +1031,7 @@ impl<S: BlockSource> Filesystem<S> {
 
     fn free_contents(&mut self, inode: &mut Inode) -> Result<(), Error> {
         if self.has_data_blocks(inode) {
-            if inode.has_extents() {
-                self.remove_extents(inode, 0, LOGICAL_LIMIT)?;
-            } else {
-                self.free_block_map(inode)?;
-            }
+            self.remove_extents(inode, 0, LOGICAL_LIMIT)?;
         }
         self.release_xattr_block(inode)?;
         Ok(())
