@@ -1097,6 +1097,30 @@ fn restart_prevent_and_force_statuses() {
 }
 
 #[test]
+fn a_oneshot_service_that_succeeds_is_not_forced_to_restart() {
+    for (command, state) in [
+        ("/true", "inactive (dead)"),
+        ("/exit 3", "activating (auto-restart)"),
+    ] {
+        let world = started(&format!(
+            "Type=oneshot\nExecStart={command}\nRestartForceExitStatus=0 3"
+        ));
+        assert_eq!(world.state("a.service"), state, "{command}");
+    }
+}
+
+#[test]
+fn a_service_with_processes_that_may_not_be_killed_does_not_restart() {
+    let mut world = started(
+        "ExecStart=/stubborn\nExecStop=/true\nSendSIGKILL=no\nTimeoutStopSec=1\nRestart=always\n\
+         RuntimeMaxSec=1",
+    );
+    world.pass(10.0);
+    assert_eq!(world.state("a.service"), "failed (failed)");
+    assert_eq!(world.running("a.service").len(), 1);
+}
+
+#[test]
 fn success_exit_status_adds_to_the_clean_ones() {
     let settings = "ExecStart=/daemon\nSuccessExitStatus=42 TEMPFAIL SIGKILL";
     for (exit, result) in [
