@@ -2654,6 +2654,18 @@ impl Node {
         pages.len()
     }
 
+    /// Raises the size on the disk to the one programs see, where writeback
+    /// has not: a change is about to drop the data at the end that would
+    /// have.
+    fn record_size(&self, fs: &mut Filesystem<Source>) -> Result<(), Error> {
+        let size = self.size();
+        if size > self.raw.lock().size {
+            let raw = fs.written(self.ino, 0, 0, size, None)?;
+            self.changed(fs, raw, true);
+        }
+        Ok(())
+    }
+
     /// Maps the pages of `indexes` read-only in every shared mapping, so
     /// a store after writeback cleaned them faults and marks them dirty
     /// again.
@@ -4060,6 +4072,9 @@ impl Inode for Node {
                 _ => self.reserve_holes(blocks.clone())?,
             };
             let changed = self.shared.change(|fs| {
+                if end >= old_size && change != Change::Fill {
+                    self.record_size(fs)?;
+                }
                 let raw = match change {
                     Change::Fill => fs.fallocate(self.ino, offset, len, keep_size, now),
                     Change::Punch => fs.punch(self.ino, offset, len, now),
