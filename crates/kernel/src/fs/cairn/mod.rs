@@ -38,7 +38,6 @@
 
 use alloc::{
     collections::{BTreeMap, BTreeSet},
-    string::String,
     sync::{Arc, Weak},
     vec::Vec,
 };
@@ -148,7 +147,7 @@ struct Shared {
     nodes: SpinLock<BTreeMap<u64, Arc<Node>>>,
     clock: Clock,
     /// The device name `mount` was given, for `/proc/mounts`.
-    source: String,
+    source: Vec<u8>,
     read_only: AtomicBool,
     /// The writebacks of any file that lost data, for `syncfs`.
     lost: WriteErrors,
@@ -1020,7 +1019,7 @@ fn unused_orphans(
 /// device without a volume.
 pub fn mount(
     device: Arc<BlockDevice>,
-    source: String,
+    source: Vec<u8>,
     read_only: bool,
 ) -> Result<Arc<CairnFs>, Errno> {
     let _one = match mounts::find(&MOUNTED, &MOUNTING, &device, read_only)? {
@@ -1085,7 +1084,7 @@ fn open(device: &Arc<BlockDevice>, read_only: bool) -> Result<Volume<Disk>, Errn
 fn start(
     volume: Volume<Disk>,
     claim: BlockFile,
-    source: String,
+    source: Vec<u8>,
     read_only: bool,
 ) -> Result<Arc<CairnFs>, Errno> {
     let shared = Arc::new(Shared {
@@ -1226,7 +1225,7 @@ impl FileSystem for CairnFs {
         Some(self.shared.uuid)
     }
 
-    fn source(&self) -> Option<String> {
+    fn source(&self) -> Option<Vec<u8>> {
         Some(self.shared.source.clone())
     }
 
