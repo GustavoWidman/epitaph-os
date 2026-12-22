@@ -1261,8 +1261,12 @@ impl Mm {
 
     /// Runs `f`, which says what page it misses, until it misses none or
     /// that cannot be read, with none of the locks that `f` takes held while
-    /// it is. Also says whether a page was read.
-    fn with_reads<R>(&self, mut f: impl FnMut() -> (R, Option<Missing>)) -> (R, bool) {
+    /// it is. Also says whether a page was read, or why the one it misses
+    /// cannot be.
+    fn with_reads<R>(
+        &self,
+        mut f: impl FnMut() -> (R, Option<Missing>),
+    ) -> (R, Result<bool, Fault>) {
         let mut has_read = false;
         loop {
             let (result, missing) = f();
@@ -1272,13 +1276,16 @@ impl Mm {
             match missing {
                 Some(next) if next.is_next() => {
                     let _ = read(&next);
-                    return (result, has_read);
+                    return (result, Ok(has_read));
                 }
-                Some(missing) if read(&missing).is_ok() => {
+                Some(missing) => {
+                    if let Err(why) = read(&missing) {
+                        return (result, Err(why));
+                    }
                     has_read |= !missing.is_write();
                     memory::fault_read();
                 }
-                _ => return (result, has_read),
+                None => return (result, Ok(has_read)),
             }
         }
     }
@@ -1287,10 +1294,10 @@ impl Mm {
     /// it.
     pub fn fault(&self, thread: &Thread, address: VirtAddr, access: Access) -> Result<(), Fault> {
         let (resolved, read) = self.with_reads(|| self.resolve(address, access));
-        if resolved.is_ok() {
-            thread.faults.count(read);
-        }
-        resolved
+        let has_read = read?;
+        resolved?;
+        thread.faults.count(has_read);
+        Ok(())
     }
 
     /// Resolves a fault as far as it goes without sleeping, with others at

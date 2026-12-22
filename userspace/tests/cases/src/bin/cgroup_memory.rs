@@ -4,18 +4,16 @@
 
 use std::fs;
 use std::io::{Read, Seek, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::AsRawFd;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use cases::groups::{map, spawn_in, touch, Group};
+use cases::groups::{adjust, fill, map, memfd, spawn_in, touch, Group};
 use cases::identity::{expect, must};
 use cases::kernel_log::KernelLog;
 use cases::memory::{Region, MAP_PRIVATE, MAP_SHARED, PAGE, PROT_READ};
-use cases::raw::{at, call, text, Sys, EAGAIN, EINVAL, ENOMEM};
-use cases::supervise::{
-    close, end_with_parent, pause, pidfd_open, poll, shared, until, PATIENCE, POLLIN,
-};
+use cases::raw::{call, Sys, EAGAIN, EINVAL, ENOMEM};
+use cases::supervise::{alive, close, end_with_parent, pause, shared, until, PATIENCE};
 use cases::turns::is_epitaph;
 use cases::{fail, sys};
 
@@ -76,13 +74,6 @@ fn killed(child: sys::Pid, what: &str) {
     expect(sys::term_signal(sys::wait(child)), Some(9), what);
 }
 
-fn alive(child: sys::Pid) -> bool {
-    let fd = must(pidfd_open(child, 0), "pidfd_open");
-    let ended = poll(fd, POLLIN, Duration::ZERO) != 0;
-    close(fd);
-    !ended
-}
-
 /// What the files that take a size make of it.
 fn limits() {
     let group = Group::new("limits", "+memory");
@@ -115,19 +106,6 @@ fn limits() {
     for key in ["low", "high", "max", "oom", "oom_kill", "oom_group_kill"] {
         expect(event(&group, key), 0, key);
     }
-}
-
-/// An empty file in memory.
-fn memfd() -> fs::File {
-    let name = text("memory");
-    let fd = must(call(Sys::memfd_create, [at(&name), 0]), "memfd_create");
-    // SAFETY: the call made the descriptor.
-    unsafe { fs::File::from_raw_fd(fd as i32) }
-}
-
-fn fill(mut file: &fs::File, bytes: u64) -> std::io::Result<()> {
-    let piece = [1; 64 << 10];
-    (0..bytes / piece.len() as u64).try_for_each(|_| file.write_all(&piece))
 }
 
 fn counts() {
@@ -447,11 +425,6 @@ fn says_who_was_killed() {
     let own = 1024 * log.killed("Memory cgroup out of memory", child, "cgroup_memory");
     let is_about = (12 * M..16 * M + SLACK).contains(&own);
     expect(is_about, true, &format!("{own} bytes in the log"));
-}
-
-fn adjust(preference: i32) {
-    fs::write("/proc/self/oom_score_adj", preference.to_string())
-        .unwrap_or_else(|err| fail(format!("oom_score_adj: {err}")));
 }
 
 /// `oom_score_adj` says who goes first, and who never does.

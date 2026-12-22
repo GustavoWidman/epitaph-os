@@ -3,7 +3,7 @@
 use std::fmt::Display;
 use std::fs;
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::thread;
 use std::time::Duration;
 
@@ -244,4 +244,24 @@ pub fn touch(bytes: u64) {
         // SAFETY: the page is in the mapping.
         unsafe { (page as *mut u8).write_volatile(1) };
     }
+}
+
+/// An empty file in memory.
+pub fn memfd() -> fs::File {
+    let name = text("memory");
+    let fd = must(call(Sys::memfd_create, [at(&name), 0]), "memfd_create");
+    // SAFETY: the call made the descriptor.
+    unsafe { fs::File::from_raw_fd(fd as i32) }
+}
+
+/// Writes `bytes` to `file`, in pieces.
+pub fn fill(mut file: &fs::File, bytes: u64) -> std::io::Result<()> {
+    let piece = [1; 64 << 10];
+    (0..bytes / piece.len() as u64).try_for_each(|_| file.write_all(&piece))
+}
+
+/// How much the caller is to be ended when memory runs out: at -1000, never.
+pub fn adjust(preference: i32) {
+    fs::write("/proc/self/oom_score_adj", preference.to_string())
+        .unwrap_or_else(|err| fail(format!("oom_score_adj: {err}")));
 }
