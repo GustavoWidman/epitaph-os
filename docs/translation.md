@@ -88,7 +88,8 @@ Its segment registers take the selectors of Linux's own descriptors and
 the null selector. Any other raises #GP, as do the instructions that
 only a kernel may run, misaligned vectors and addresses that are not
 canonical. Far jumps, calls and returns, IRET and loads of far pointers
-are not there and raise SIGILL.
+are not there and raise SIGILL. INT 4, a gate that Linux opens to
+programs, raises #GP too and not the overflow trap.
 The runtime chooses optional host instructions separately. In particular
 Arm SHA-256 operates on four rounds while the guest consumes two.
 The emitter extracts the intermediate words and reuses the final pair
