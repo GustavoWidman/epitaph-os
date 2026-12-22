@@ -698,7 +698,8 @@ impl MountNs {
     /// namespace, for a caller with these credentials. Changes none if one
     /// may not have what it would get, which is `EPERM` or what
     /// [`may_own`] says, or would become read-only with a file open for
-    /// writing through it, which is `EBUSY`.
+    /// writing through it, which is `EBUSY`. `EINVAL` for a namespace that
+    /// lacks a map of users or of groups.
     pub fn set_flags(
         &self,
         at: &Path,
@@ -706,7 +707,7 @@ impl MountNs {
         owners: Option<(&UserNs, &Cred)>,
         change: impl Fn(MountFlags) -> MountFlags,
     ) -> Result<()> {
-        if !at.is_mount_root() {
+        if !at.is_mount_root() || owners.is_some_and(|(owners, _)| !owners.is_mapped()) {
             return Err(Errno::EINVAL);
         }
         let _tree = tree();

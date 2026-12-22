@@ -162,6 +162,16 @@ fn a_mount_takes_owners_once_and_before_others_see_it() {
     world.mounts.bind(&mnt, &files, false).unwrap();
     assert_eq!(world.stat("/files/5").unwrap().uid, 10_005);
 
+    // A namespace without both maps has no owners to give.
+    for mapped in [None, Some(IdKind::User), Some(IdKind::Group)] {
+        let half = root.enter_new_user_ns(8).unwrap().user_ns;
+        if let Some(kind) = mapped {
+            half.set_map(kind, b"0 10000 1000", &root, &root).unwrap();
+        }
+        let copy = mount(&world, "/", "/files", &half);
+        assert_eq!(copy, Err(Errno::EINVAL), "with a map of {mapped:?}");
+    }
+
     // Only who rules over the filesystem gives its files others.
     let (at, apart) = world
         .mounts

@@ -23,6 +23,11 @@ const CAPS: &str = "security.capability";
 /// The namespace file of kind `kind` of a process in a new user namespace
 /// with `map` for its users and groups.
 fn namespace(map: &str, kind: &str) -> File {
+    namespace_with(&["uid_map", "gid_map"], map, kind)
+}
+
+/// [`namespace`] with `map` in `files` only.
+fn namespace_with(files: &[&str], map: &str, kind: &str) -> File {
     let (ours, theirs) = turns();
     let child = sys::spawn(|| {
         must(unshare(CLONE_NEWUSER), "unshare");
@@ -31,7 +36,7 @@ fn namespace(map: &str, kind: &str) -> File {
     });
     ours.take();
     let process = child.to_string();
-    for file in ["uid_map", "gid_map"] {
+    for file in files {
         must(put(&process, file, map), file);
     }
     let ns = must(File::open(format!("/proc/{child}/ns/{kind}")), "its file");
@@ -226,6 +231,13 @@ fn refused(dir: &str) {
     expect(give(tree, &net), Err(EINVAL), "one of another kind");
     let own = must(File::open("/proc/self/ns/user"), "a namespace");
     expect(give(tree, &own), Err(EPERM), "the first one");
+    for files in [&[][..], &["uid_map"], &["gid_map"]] {
+        let half = namespace_with(files, "0 10000 1000", "user");
+        let what = format!("one with {files:?} only");
+        expect(give(tree, &half), Err(EINVAL), &what);
+        // Whatever else is wrong with the mount.
+        expect(give(copy(&mnt), &half), Err(EINVAL), &what);
+    }
     let gone = set(tree, 0, MOUNT_ATTR_IDMAP, 0);
     expect(gone, Err(EINVAL), "taking them away");
     let both = MOUNT_ATTR_IDMAP | MOUNT_ATTR_RDONLY;

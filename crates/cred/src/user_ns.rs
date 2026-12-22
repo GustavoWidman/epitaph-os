@@ -242,6 +242,14 @@ impl UserNs {
         }
     }
 
+    /// Whether it has a map of users and one of groups.
+    pub fn is_mapped(&self) -> bool {
+        self.0.as_ref().is_none_or(|nested| {
+            let maps = [IdKind::User, IdKind::Group].map(|kind| UserNs::map(nested, kind));
+            maps.iter().all(|map| map.is_completed())
+        })
+    }
+
     /// What the initial namespace calls the `count` ids from `id` on, if
     /// they are one range there too.
     fn outward(&self, kind: IdKind, id: u32, count: u32) -> Option<u32> {
