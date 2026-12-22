@@ -25,6 +25,7 @@ pub mod inner;
 pub mod limit;
 pub mod message;
 mod noise;
+pub mod peer;
 mod secret;
 pub mod timers;
 pub mod transport;
