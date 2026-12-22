@@ -22,6 +22,7 @@ pub struct Reading {
     pub reverse: bool,
     pub all: bool,
     no_hostname: bool,
+    utc: bool,
     pub show_cursor: bool,
     /// The clocks of the times given and printed.
     pub local: Rc<Zone>,
@@ -163,6 +164,7 @@ impl Reading {
                     "-x" | "--catalog" | "-q" | "--quiet" | "-l" | "--full" | "-m" | "--merge"
                     | "--no-pager" | "--system" => {}
                     "-W" | "--no-hostname" => reading.no_hostname = true,
+                    "--utc" => reading.utc = true,
                     _ => return Err(format!("unrecognized option '{flag}'")),
                 }
             }
@@ -199,7 +201,10 @@ impl Reading {
 
     pub fn style(&self) -> Style {
         Style {
-            local: self.local.clone(),
+            local: match self.utc {
+                true => Rc::default(),
+                false => self.local.clone(),
+            },
             all: self.all,
             no_hostname: self.no_hostname,
         }
