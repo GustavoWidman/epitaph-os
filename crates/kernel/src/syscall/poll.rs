@@ -15,7 +15,7 @@ use crate::{
     poll::{self, ALWAYS},
     process::{
         current, persona,
-        signal::{self, Restart},
+        signal::{self, Restart, Resume},
         with_files, work,
     },
     sched, time,
@@ -44,8 +44,9 @@ impl Target {
 }
 
 /// Waits until one of `targets` is ready or `deadline` passes, and
-/// returns how many are ready.
-fn wait(targets: &mut [Target], deadline: Option<Instant>) -> Result<u64> {
+/// returns how many are ready. A signal has the call restart as `restart`
+/// says.
+fn wait(targets: &mut [Target], deadline: Option<Instant>, restart: Restart) -> Result<u64> {
     let scan = |targets: &mut [Target]| {
         let ready = targets
             .iter_mut()
@@ -69,8 +70,7 @@ fn wait(targets: &mut [Target], deadline: Option<Instant>) -> Result<u64> {
             Some(head)
         })
         .collect();
-    let result =
-        work::through(|| poll::block(deadline, Some(Restart::NoHandler), || scan(targets)));
+    let result = work::through(|| poll::block(deadline, Some(restart), || scan(targets)));
     for head in &heads {
         head.unwatch(&watcher);
     }
@@ -80,7 +80,15 @@ fn wait(targets: &mut [Target], deadline: Option<Instant>) -> Result<u64> {
 pub fn poll(fds: u64, count: u64, timeout_ms: i32) -> Result {
     let deadline =
         (timeout_ms >= 0).then(|| deadline_after(Duration::from_millis(timeout_ms as u64)));
-    with_files(|files| poll_fds(files, fds, count, deadline))
+    poll_until(fds, count, deadline)
+}
+
+/// `poll` until `deadline`, which it keeps if a stop interrupts it.
+pub(super) fn poll_until(fds: u64, count: u64, deadline: Option<Instant>) -> Result {
+    let restart = deadline.map_or(Restart::NoHandler, |until| {
+        Restart::Resume(Resume::Poll { fds, count, until })
+    });
+    with_files(|files| poll_fds(files, fds, count, deadline, restart))
 }
 
 /// `ppoll`: `poll` with a `timespec` timeout, under the signal mask at
@@ -91,10 +99,9 @@ pub fn ppoll(fds: u64, count: u64, timeout: u64, sigmask: u64, set_size: u64) ->
         address => Some(deadline_after(read_duration(address)?)),
     };
     let result = with_sigmask(sigmask, set_size, || {
-        with_files(|files| poll_fds(files, fds, count, deadline))
+        with_files(|files| poll_fds(files, fds, count, deadline, Restart::NoHandler))
     });
-    write_left(timeout, deadline, timespec);
-    result
+    write_left(timeout, deadline, timespec, result)
 }
 
 /// Runs `call` under the signal mask at `sigmask`, if any. A signal that
@@ -118,7 +125,13 @@ pub(crate) fn with_sigmask(sigmask: u64, set_size: u64, call: impl FnOnce() -> R
     result
 }
 
-fn poll_fds(files: &FdTable, address: u64, count: u64, deadline: Option<Instant>) -> Result {
+fn poll_fds(
+    files: &FdTable,
+    address: u64,
+    count: u64,
+    deadline: Option<Instant>,
+    restart: Restart,
+) -> Result {
     if count > u64::from(files.limit()) {
         return Err(Errno::EINVAL);
     }
@@ -132,7 +145,7 @@ fn poll_fds(files: &FdTable, address: u64, count: u64, deadline: Option<Instant>
         events: PollEvents(u32::from(fd.events as u16)) | ALWAYS | PollEvents::NVAL,
         revents: PollEvents(0),
     }));
-    let ready = wait(&mut targets, deadline)?;
+    let ready = wait(&mut targets, deadline, restart)?;
     let mut results = targets.iter();
     for entry in bytes.as_chunks_mut::<{ size_of::<Pollfd>() }>().0 {
         let fd = Pollfd::read_from(entry).expect("a whole entry");
@@ -170,12 +183,25 @@ const SELECT_SETS: [PollEvents; 3] = [
 
 /// Writes what is left until `deadline` over the timeout at `address`, as
 /// Linux does and a call that starts again after a signal needs. A program
-/// may keep its timeout where it cannot write.
-fn write_left<T: Pod>(address: u64, deadline: Option<Instant>, timeout: fn(Duration) -> T) {
-    let Some(deadline) = deadline else { return };
-    if !current().thread().has_persona(persona::STICKY_TIMEOUTS) {
+/// may keep its timeout where it cannot write, or have it left alone: a call
+/// that a signal interrupts then fails rather than wait all of it again.
+/// Returns the `result` of the call.
+fn write_left<T: Pod>(
+    address: u64,
+    deadline: Option<Instant>,
+    timeout: fn(Duration) -> T,
+    result: Result,
+) -> Result {
+    let Some(deadline) = deadline else {
+        return result;
+    };
+    let is_written = !current().thread().has_persona(persona::STICKY_TIMEOUTS) && {
         let left = deadline.saturating_duration_since(time::now());
-        let _ = uaccess::write(address, &timeout(left));
+        uaccess::write(address, &timeout(left)).is_ok()
+    };
+    match result {
+        Err(Errno::EINTR) if !is_written => Err(signal::interrupted(Restart::Never)),
+        result => result,
     }
 }
 
@@ -200,11 +226,11 @@ pub fn select(nfds: i32, sets: [u64; 3], timeout: u64) -> Result {
         }
     };
     let result = with_files(|files| select_fds(files, nfds, sets, deadline));
-    write_left(timeout, deadline, |left| Timeval {
+    let timeval = |left: Duration| Timeval {
         tv_sec: left.as_secs() as i64,
         tv_usec: i64::from(left.subsec_micros()),
-    });
-    result
+    };
+    write_left(timeout, deadline, timeval, result)
 }
 
 /// `pselect6`: `select` with a `timespec` timeout, which it updates to the
@@ -222,8 +248,7 @@ pub fn pselect6(nfds: i32, sets: [u64; 3], timeout: u64, sigmask: u64) -> Result
     let result = with_sigmask(mask, set_size, || {
         with_files(|files| select_fds(files, nfds, sets, deadline))
     });
-    write_left(timeout, deadline, timespec);
-    result
+    write_left(timeout, deadline, timespec, result)
 }
 
 fn select_fds(files: &FdTable, nfds: i32, sets: [u64; 3], deadline: Option<Instant>) -> Result {
@@ -258,7 +283,7 @@ fn select_fds(files: &FdTable, nfds: i32, sets: [u64; 3], deadline: Option<Insta
             });
         }
     }
-    wait(&mut targets, deadline)?;
+    wait(&mut targets, deadline, Restart::NoHandler)?;
     let mut count = 0;
     for set in 0..3 {
         if sets[set] == 0 {

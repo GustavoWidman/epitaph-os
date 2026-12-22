@@ -72,7 +72,7 @@ pub(crate) use self::limits::{may_grow_stack, stack_limit};
 pub use self::membership::Membership;
 use self::seccomp::Seccomp;
 use self::signal::Pending;
-pub use self::signal::Restart;
+pub use self::signal::{Restart, Resume};
 use self::slack::TimerSlack;
 use self::timers::Timers;
 use self::trace::{access::Exception, Trace};
@@ -1600,8 +1600,8 @@ pub struct Thread {
     restart: IrqSpinLock<Option<Restart>>,
     /// Whether `restart` says so, which is seldom and which every call asks.
     may_restart: AtomicBool,
-    /// Where `restart_syscall` resumes an interrupted sleep.
-    restart_deadline: IrqSpinLock<Option<Instant>>,
+    /// The interrupted call that `restart_syscall` goes on with.
+    resume: IrqSpinLock<Option<Resume>>,
     /// `set_tid_address`: where to clear the tid and wake a futex at exit.
     clear_child_tid: AtomicU64,
     /// `set_robust_list`: the head of the robust futex list.
@@ -1682,7 +1682,7 @@ impl Thread {
             is_leaving: AtomicBool::new(false),
             restart: IrqSpinLock::new(None),
             may_restart: AtomicBool::new(false),
-            restart_deadline: IrqSpinLock::new(None),
+            resume: IrqSpinLock::new(None),
             clear_child_tid: AtomicU64::new(0),
             persona: AtomicU32::new(0),
             robust_list: AtomicU64::new(0),
@@ -1931,8 +1931,8 @@ impl Thread {
         self.restart.lock().take()
     }
 
-    pub fn take_restart_deadline(&self) -> Option<Instant> {
-        self.restart_deadline.lock().take()
+    pub fn take_resume(&self) -> Option<Resume> {
+        self.resume.lock().take()
     }
 
     pub fn set_clear_child_tid(&self, address: u64) {

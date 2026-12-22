@@ -132,14 +132,34 @@ pub enum Restart {
     /// Restart whatever runs (`ERESTARTNOINTR`): attaching to a thread in
     /// `execve`.
     Always,
-    /// Restart only when no handler runs (`ERESTARTNOHAND`): `poll`,
+    /// Restart only when no handler runs (`ERESTARTNOHAND`): `ppoll`,
     /// `rt_sigsuspend`, `pause`.
     NoHandler,
-    /// Continue the sleep through `restart_syscall` when no handler runs
-    /// (`ERESTART_RESTARTBLOCK`): `nanosleep`.
-    Sleep(Instant),
+    /// Go on through `restart_syscall` when no handler runs
+    /// (`ERESTART_RESTARTBLOCK`): a call with a relative timeout, which would
+    /// have all of it again if it were made anew.
+    Resume(Resume),
     /// Never restart, even after a stop (`EINTR`): `epoll_wait`.
     Never,
+}
+
+/// What `restart_syscall` goes on with, until the time the call was to end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Resume {
+    Sleep {
+        until: Instant,
+    },
+    Poll {
+        fds: u64,
+        count: u64,
+        until: Instant,
+    },
+    Futex {
+        address: u64,
+        is_private: bool,
+        expected: u32,
+        until: Instant,
+    },
 }
 
 impl Restart {
@@ -1463,7 +1483,7 @@ fn starts_over(restart: Restart, handler: Option<u64>) -> bool {
         (Restart::Never, _) => false,
         (_, None) | (Restart::Always, _) => true,
         (Restart::Sys, Some(flags)) => flags & SigactionFlags::SA_RESTART.0 != 0,
-        (Restart::NoHandler | Restart::Sleep(_), Some(_)) => false,
+        (Restart::NoHandler | Restart::Resume(_), Some(_)) => false,
     }
 }
 
@@ -1478,11 +1498,11 @@ fn finish_restart(frame: &mut TrapFrame, restart: Option<Restart>, handler: Opti
         return;
     }
     match restart {
-        Restart::Sleep(deadline) => {
+        Restart::Resume(call) => {
             let number = HOST_PERSONALITY
                 .syscall_number(Sysno::restart_syscall)
                 .expect("every personality has restart_syscall");
-            *current().thread().restart_deadline.lock() = Some(deadline);
+            *current().thread().resume.lock() = Some(call);
             frame.redirect_syscall(u64::from(number));
         }
         Restart::Sys | Restart::Always | Restart::NoHandler => frame.restart_syscall(),
@@ -1616,8 +1636,8 @@ pub fn take_for_translator(
             let flags = handler.map(|(_, action)| action.sa_flags);
             let fate = restart.map(|restart| match (starts_over(restart, flags), restart) {
                 (false, _) => CallFate::Fails,
-                (true, Restart::Sleep(deadline)) => {
-                    *thread.restart_deadline.lock() = Some(deadline);
+                (true, Restart::Resume(call)) => {
+                    *thread.resume.lock() = Some(call);
                     CallFate::Resumes
                 }
                 (true, _) => CallFate::Repeats,

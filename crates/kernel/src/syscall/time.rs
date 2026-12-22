@@ -9,14 +9,14 @@ use abi::{timex::Timex, Errno, Timespec, Timeval};
 use clock::Steering;
 use cred::Capability;
 
-use super::Result;
+use super::{futex, poll, Result};
 use crate::{
     namespace::Clock,
     process::{
         self,
         cputime::CpuClock,
         current,
-        signal::{self, Restart},
+        signal::{self, Restart, Resume},
     },
     time::{
         self,
@@ -240,7 +240,7 @@ pub fn clock_nanosleep(id: i32, flags: u32, request: u64, remaining: u64) -> Res
 /// `EINTR` and the time left in `remaining`; one without, such as a stop
 /// and continue, resumes it through `restart_syscall` with the same end.
 fn sleep(deadline: Instant, remaining: u64) -> Result {
-    match signal::sleep(Deadline::At(deadline), Restart::Sleep(deadline)) {
+    match sleep_until(deadline) {
         Ok(()) => Ok(0),
         Err(errno) => {
             if remaining != 0 {
@@ -252,14 +252,27 @@ fn sleep(deadline: Instant, remaining: u64) -> Result {
     }
 }
 
-/// `restart_syscall`: resumes the sleep a signal without a handler
+fn sleep_until(until: Instant) -> Result<()> {
+    signal::sleep(
+        Deadline::At(until),
+        Restart::Resume(Resume::Sleep { until }),
+    )
+}
+
+/// `restart_syscall`: goes on with the call that a signal without a handler
 /// interrupted. With nothing to resume it fails with `EINTR`, as on Linux.
 pub fn restart_syscall() -> Result {
-    let Some(deadline) = current().thread().take_restart_deadline() else {
-        return Err(Errno::EINTR);
-    };
-    signal::sleep(Deadline::At(deadline), Restart::Sleep(deadline))?;
-    Ok(0)
+    match current().thread().take_resume() {
+        None => Err(Errno::EINTR),
+        Some(Resume::Sleep { until }) => sleep_until(until).map(|()| 0),
+        Some(Resume::Poll { fds, count, until }) => poll::poll_until(fds, count, Some(until)),
+        Some(Resume::Futex {
+            address,
+            is_private,
+            expected,
+            until,
+        }) => futex::wait_until(address, is_private, expected, until),
+    }
 }
 
 /// The monotonic instant a relative timeout ends at.
