@@ -7,7 +7,7 @@ use ::mapper::{Extent, Layout, Linear, Reply, SECTOR};
 use abi::{AtFlags, Errno};
 use vfs::Dev;
 
-use super::Parent;
+use super::{crypt::Crypt, Parent};
 use crate::{
     block::{self, stats::Ticket, Batch, BlockDevice, BlockFile, Features, Op, Request, Segment},
     sync::Mutex,
@@ -150,6 +150,7 @@ impl Part {
 /// What serves some of the sectors.
 pub(super) enum Target {
     Linear(Part),
+    Crypt(Arc<Crypt>),
     /// Reads zeroes and forgets what is written.
     Zero,
     Error,
@@ -162,6 +163,7 @@ impl Target {
                 let linear = Linear::parse(line)?;
                 Target::Linear(Part::open(linear.device, linear.start, sectors)?)
             }
+            "crypt" => Target::Crypt(Arc::new(Crypt::new(line, sectors)?)),
             "zero" if line.trim().is_empty() => Target::Zero,
             "error" => Target::Error,
             _ => return Err(Errno::EINVAL),
@@ -171,6 +173,7 @@ impl Target {
     fn kind(&self) -> &'static str {
         match self {
             Target::Linear(_) => "linear",
+            Target::Crypt(_) => "crypt",
             Target::Zero => "zero",
             Target::Error => "error",
         }
@@ -179,20 +182,32 @@ impl Target {
     fn part(&self) -> Option<&Part> {
         match self {
             Target::Linear(part) => Some(part),
+            Target::Crypt(crypt) => Some(&crypt.part),
             Target::Zero | Target::Error => None,
         }
     }
 
     /// The smallest transfer it takes, in bytes.
     fn logical(&self) -> u32 {
-        self.part()
-            .map_or(SECTOR as u32, |part| part.device().disk.logical())
+        let below = self
+            .part()
+            .map_or(SECTOR as u32, |part| part.device().disk.logical());
+        match self {
+            Target::Crypt(crypt) => below.max(crypt.options.unit),
+            _ => below,
+        }
     }
 
     /// The smallest range it can discard, in bytes, 0 if it discards nothing.
     fn discards(&self) -> u32 {
+        let below = |part: &Part| match part.device().disk.discard_granularity() {
+            0 => 0,
+            unit => unit.max(self.logical()),
+        };
         match self {
-            Target::Linear(part) => part.device().disk.discard_granularity(),
+            Target::Linear(part) => below(part),
+            Target::Crypt(crypt) if !crypt.options.allow_discards => 0,
+            Target::Crypt(crypt) => below(&crypt.part),
             Target::Zero | Target::Error => self.logical(),
         }
     }
@@ -289,12 +304,33 @@ impl Table {
         &self.lowers
     }
 
+    fn crypts(&self) -> impl Iterator<Item = &Arc<Crypt>> {
+        self.layout.iter().filter_map(|(_, target)| match target {
+            Target::Crypt(crypt) => Some(crypt),
+            _ => None,
+        })
+    }
+
+    /// Whether no `crypt` target had its key wiped.
+    pub(super) fn has_keys(&self) -> bool {
+        self.crypts().all(|crypt| crypt.has_key())
+    }
+
+    /// Hands `words` to the target of `sector`, for a suspended disk.
+    pub(super) fn message(&self, sector: u64, words: &str) -> Result<(), Errno> {
+        match self.layout.find(sector) {
+            Some((_, Target::Crypt(crypt))) => crypt.message(words),
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
     /// Writes the targets to `reply`, with the lines that make them if
     /// `lines`. None of them has anything else to say of itself.
     pub(super) fn write(&self, reply: &mut Reply, lines: bool) {
         for (extent, target) in self.layout.iter() {
             reply.table(extent, target.kind(), |out| match target {
                 Target::Linear(part) if lines => part.write(out),
+                Target::Crypt(crypt) if lines => crypt.write(out),
                 _ => {}
             });
         }
@@ -383,10 +419,18 @@ impl Target {
             (Target::Linear(part), Op::Discard) => {
                 part.discard(piece.start, piece.sectors, parent.clone())
             }
+            (Target::Crypt(crypt), Op::Discard) => {
+                let parent = parent.clone();
+                crypt.part.discard(piece.start, piece.sectors, parent)
+            }
             (Target::Linear(part), op) => {
                 let parent = parent.clone();
                 let end = move |ok| parent.end(ok);
                 part.transfer(op, piece.start, memory.pieces(), work.fua, end)
+            }
+            (Target::Crypt(crypt), Op::Read) => crypt.read(piece.start, memory, parent),
+            (Target::Crypt(crypt), Op::Write) => {
+                return crypt.write_to(piece.start, memory, work.fua, parent);
             }
         };
         (piece.sectors, batch)

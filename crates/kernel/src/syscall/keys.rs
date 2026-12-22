@@ -72,6 +72,14 @@ fn with_keys<R>(work: impl FnOnce(Desk) -> R) -> R {
     work(ALL.enter(&cred, &mut held, now(), serial))
 }
 
+/// The payload of the key `name` of the type `kind` in the calling thread's
+/// keyrings, for the kernel to use and not to show: `ENOKEY` if they have
+/// none.
+pub fn payload(kind: &str, name: &str) -> Result<aes::Secret> {
+    let payload = with_keys(|mut keys| keys.payload(kind.as_bytes(), name.as_bytes()));
+    payload.map(aes::Secret::new)
+}
+
 /// `/proc/keys`.
 pub fn table() -> String {
     with_keys(|mut keys| keys.table())

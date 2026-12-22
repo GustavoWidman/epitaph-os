@@ -88,6 +88,11 @@ pub(crate) fn has_crc32() -> bool {
     common().supports(Source::Id(Isar0, 16, 1))
 }
 
+/// Whether every CPU has the AES instructions.
+pub(crate) fn has_aes() -> bool {
+    common().supports(Source::Id(Isar0, 4, 1))
+}
+
 pub(crate) fn hwcaps() -> [u64; 3] {
     static WORDS: Once<[u64; 3]> = Once::new();
     *WORDS.call_once(|| common().hwcaps())

@@ -38,6 +38,18 @@ pub(crate) fn has_crc32c() -> bool {
     core::arch::x86_64::__cpuid(1).ecx & SSE4_2 != 0
 }
 
+/// Whether every CPU that is up has the instructions that the `aes` crate
+/// uses: the AES extension on AArch64, AES-NI and SSE 4.1 on x86-64.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn has_aes() -> bool {
+    aarch64::features::has_aes()
+}
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn has_aes() -> bool {
+    const NEEDED: u32 = 1 << 25 | 1 << 19;
+    core::arch::x86_64::__cpuid(1).ecx & NEEDED == NEEDED
+}
+
 #[cfg(all(target_arch = "aarch64", feature = "ktest"))]
 pub(crate) fn run_probe() -> ! {
     aarch64::run_probe()

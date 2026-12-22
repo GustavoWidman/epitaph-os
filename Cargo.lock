@@ -1130,6 +1130,7 @@ name = "kernel"
 version = "0.233.0"
 dependencies = [
  "abi",
+ "aes",
  "ata",
  "backtrace",
  "bpf",
