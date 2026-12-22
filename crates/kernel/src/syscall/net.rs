@@ -22,6 +22,7 @@ use super::{
     with_caller, Result,
 };
 use crate::{
+    cgroup::memory,
     fs::vfs,
     namespace::Net,
     netdev::socket::Kept,
@@ -462,7 +463,9 @@ impl AnySocket {
                     _ => to.map(|name| address_in(name)).transpose()?,
                 };
                 let ancillary = read_control(control)?;
-                let data = source.gather(0, source.len().min(CHUNK))?;
+                let length = source.len().min(CHUNK);
+                memory::wait_for_room(length)?;
+                let data = source.gather(0, length)?;
                 send(file, socket, data, ancillary, to, raw_flags)
             }
         }

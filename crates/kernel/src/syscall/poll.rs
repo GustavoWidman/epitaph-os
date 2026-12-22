@@ -10,8 +10,11 @@ use core::time::Duration;
 use abi::{Errno, Pod, Pollfd, Timespec, Timeval};
 use vfs::{FdTable, OpenFile, PollEvents, PollHead, Watcher};
 
-use super::{signal::check_set_size, time::deadline_after, time::read_duration, Result};
+use super::{
+    between_steps, signal::check_set_size, time::deadline_after, time::read_duration, Result,
+};
 use crate::{
+    cgroup::memory,
     poll::{self, ALWAYS},
     process::{
         current, persona,
@@ -43,6 +46,36 @@ impl Target {
     }
 }
 
+/// Up to how many descriptors a call takes memory for without a look at how
+/// much there is.
+const FEW: usize = 64;
+
+/// How many descriptors a call watches before it settles what that took.
+const STEP: usize = 1024;
+
+/// An empty list with room for what a call keeps of `count` descriptors.
+fn list<T>(count: usize) -> Result<Vec<T>> {
+    let mut list = Vec::new();
+    list.try_reserve_exact(count).map_err(|_| Errno::ENOMEM)?;
+    Ok(list)
+}
+
+/// Waits for the memory that a call takes for `count` descriptors, if they
+/// are many.
+fn wait_for_room(count: usize, restart: Restart) -> Result<()> {
+    const EACH: usize = size_of::<Pollfd>() + size_of::<Target>() + size_of::<Arc<dyn PollHead>>();
+    memory::wait_for_room(count * EACH).map_err(|err| stopped(err, restart))
+}
+
+/// The error of a call that a shortage of memory stopped, which restarts as
+/// `restart` says if a signal did.
+fn stopped(err: Errno, restart: Restart) -> Errno {
+    match err {
+        Errno::EINTR => signal::interrupted(restart),
+        err => err,
+    }
+}
+
 /// Waits until one of `targets` is ready or `deadline` passes, and
 /// returns how many are ready. A signal has the call restart as `restart`
 /// says.
@@ -62,16 +95,23 @@ fn wait(targets: &mut [Target], deadline: Option<Instant>, restart: Restart) -> 
         return Ok(0);
     }
     let watcher: Arc<dyn Watcher> = sched::current();
-    let heads: Vec<Arc<dyn PollHead>> = targets
-        .iter()
-        .filter_map(|target| {
-            let head = target.file.as_ref()?.poll_head()?;
+    let mut heads: Vec<Arc<dyn PollHead>> = list(targets.len())?;
+    let mut watched = Ok(());
+    for (index, target) in targets.iter().enumerate() {
+        if index > 0 && index.is_multiple_of(STEP) {
+            watched = between_steps().map_err(|err| stopped(err, restart));
+            if watched.is_err() {
+                break;
+            }
+        }
+        if let Some(head) = target.file.as_ref().and_then(|file| file.poll_head()) {
             head.watch(watcher.clone(), target.events);
-            Some(head)
-        })
-        .collect();
+            heads.push(head);
+        }
+    }
     let end = Deadline::from(deadline).within(slack::of_poll(deadline));
-    let result = work::through(|| poll::block_until(end, Some(restart), || scan(targets)));
+    let result = watched
+        .and_then(|()| work::through(|| poll::block_until(end, Some(restart), || scan(targets))));
     for head in &heads {
         head.unwatch(&watcher);
     }
@@ -136,10 +176,17 @@ fn poll_fds(
     if count > u64::from(files.limit()) {
         return Err(Errno::EINVAL);
     }
-    let mut bytes = vec![0u8; count as usize * size_of::<Pollfd>()];
-    uaccess::copy_from_user(address, &mut bytes)?;
+    let count = count as usize;
+    let size = count * size_of::<Pollfd>();
+    let (mut bytes, mut targets) = if count <= FEW {
+        let mut bytes = vec![0u8; size];
+        uaccess::copy_from_user(address, &mut bytes)?;
+        (bytes, Vec::with_capacity(count))
+    } else {
+        wait_for_room(count, restart)?;
+        (uaccess::read_vec(address, size)?, list(count)?)
+    };
     // A negative descriptor is skipped: no events, never ready.
-    let mut targets: Vec<Target> = Vec::with_capacity(count as usize);
     let asked = Pollfd::all_from(&bytes).filter(|fd| fd.fd >= 0);
     targets.extend(asked.map(|fd| Target {
         file: files.get(fd.fd).ok(),
@@ -269,8 +316,11 @@ fn select_fds(files: &FdTable, nfds: i32, sets: [u64; 3], deadline: Option<Insta
         }
     }
     let member = |set: &[u64], fd: i32| set[fd as usize / 64] & (1 << (fd % 64)) != 0;
-    let mut fds = Vec::new();
-    let mut targets = Vec::new();
+    let asked = |word: usize| bits.iter().fold(0, |all, set| all | set[word]).count_ones();
+    let count = (0..words).map(asked).sum::<u32>() as usize;
+    wait_for_room(count, Restart::NoHandler)?;
+    let mut fds = list(count)?;
+    let mut targets = list(count)?;
     for fd in 0..nfds {
         let events = (0..3)
             .filter(|&set| member(&bits[set], fd))

@@ -52,7 +52,7 @@ use crate::{
     percpu,
     process::{
         self,
-        signal::{self, SI_KERNEL},
+        signal::{self, Restart, SI_KERNEL},
         Mm, Process, Thread,
     },
     sched::{self, Task, WaitQueue},
@@ -718,6 +718,15 @@ pub fn settle(holds: Holds) -> Result<(), Errno> {
     })
 }
 
+/// [`settle`] before a sleep that lasts for as long as a program likes: it may
+/// be in user mode again only after many others took as much. The caller holds
+/// nothing, and either nobody is to wake it yet or it looks again afterwards
+/// at what it waits for. What cannot be settled is left.
+#[inline]
+pub fn settle_before_sleep() {
+    let _ = settle(Holds::Nothing);
+}
+
 #[cold]
 fn settle_for(thread: &Thread, holds: Holds) -> Result<(), Errno> {
     relieve(thread, Short::Machine, holds)?;
@@ -752,6 +761,24 @@ pub fn wait_for_some(holds: Holds) -> Waited {
             Some(Err(_)) | None => Waited::Never,
         }
     })
+}
+
+/// Has a call wait, before it takes `bytes` for as much as its program asked
+/// for, until the machine has memory again that a program may have. Threads
+/// that do so at once would otherwise take its last pages between them, as
+/// each settles only after it took its own. The caller holds nothing. `ENOMEM`
+/// if nothing is left that could go, and `EINTR` if the thread is to end or
+/// stop first, for a call that has done nothing yet and starts again.
+#[inline]
+pub fn wait_for_room(bytes: usize) -> Result<(), Errno> {
+    if bytes <= PAGE_SIZE || !sched::may_wait() {
+        return Ok(());
+    }
+    match wait_for_some(Holds::Nothing) {
+        Waited::Enough => Ok(()),
+        Waited::Ends => Err(signal::interrupted(Restart::Always)),
+        Waited::Never => Err(Errno::ENOMEM),
+    }
 }
 
 /// Waits a little for the machine to have memory again, in a thread that may

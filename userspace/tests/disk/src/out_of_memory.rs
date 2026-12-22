@@ -5,11 +5,12 @@
 
 use std::fs::{self, File};
 use std::hint::black_box;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Barrier;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,7 +23,7 @@ const MIB: usize = 1 << 20;
 const SIGKILL: i32 = 9;
 
 /// How a program takes memory.
-const HOGS: [&str; 4] = ["touch", "threads", "read", "vforks"];
+const HOGS: [&str; 5] = ["touch", "threads", "read", "vforks", "polls"];
 /// How many threads work on files meanwhile.
 const WORKERS: usize = 2;
 /// How many files each of them must have done after a program ended.
@@ -30,10 +31,16 @@ const ROUNDS: usize = 3;
 /// How many programs that work on files, too, are to end before the one that
 /// takes memory.
 const VOLUNTEERS: usize = 3;
-/// How much a user's program leaves, which a chain of children then takes in
-/// the kernel: more than the kernel keeps for itself.
+/// How much a user's program leaves, which a chain of children or threads that
+/// wait then take in the kernel: more than the kernel keeps for itself.
 const LEFT: usize = 12 * MIB;
 const NOBODY: u32 = 65534;
+/// How many threads wait at once, and for how many descriptors each, the most
+/// that a user may ask for.
+const POLLERS: usize = 64;
+const DESCRIPTORS: u64 = 4096;
+const RLIMIT_NOFILE: u64 = 7;
+const POLLIN: u64 = 1;
 const CLONE_VM: u64 = 0x100;
 const CLONE_VFORK: u64 = 0x4000;
 const SIGCHLD: u64 = 17;
@@ -64,15 +71,21 @@ fn take(total: usize, how: &str) {
     }
 }
 
+/// Takes memory until no more than `left` is there.
+fn take_all_but(left: usize) -> Vec<Vec<u8>> {
+    let mut held = Vec::new();
+    while meminfo("MemAvailable") > left {
+        held.push(black_box(vec![1u8; MIB]));
+    }
+    held
+}
+
 /// Takes most of the memory, and has a child that does nothing but the same
 /// as its parent, which waits in `vfork` for it, for as many as a user may
 /// have. The last takes what is left.
 fn take_by_vforks(total: usize) {
     become_user(NOBODY, NOBODY, &[]);
-    let mut held = Vec::new();
-    while meminfo("MemAvailable") > LEFT {
-        held.push(black_box(vec![1u8; MIB]));
-    }
+    let _held = take_all_but(LEFT);
     // Each child goes on with the stack of its parent, which never does.
     let vfork = || call(Sys::clone, [CLONE_VM | CLONE_VFORK | SIGCHLD, 0, 0, 0, 0]);
     loop {
@@ -84,6 +97,41 @@ fn take_by_vforks(total: usize) {
     }
 }
 
+/// Waits for a file that is never ready, by as many descriptors as there may
+/// be.
+fn wait_in_vain(file: u64) {
+    let asked = vec![file | POLLIN << 32; DESCRIPTORS as usize];
+    let _ = call(Sys::ppoll, [asked.as_ptr() as u64, DESCRIPTORS, 0, 0, 0]);
+}
+
+/// Takes most of the memory, and has many threads wait for files. Then
+/// takes what is left.
+fn take_by_waits(total: usize) {
+    become_user(NOBODY, NOBODY, &[]);
+    let most = [DESCRIPTORS; 2];
+    let limit = [0, RLIMIT_NOFILE, most.as_ptr() as u64, 0];
+    let made =
+        |result: Result<u64, i32>, what| must(result.map_err(io::Error::from_raw_os_error), what);
+    made(call(Sys::prlimit64, limit), "prlimit64");
+    let new_file = || made(call(Sys::eventfd2, [0, 0]), "eventfd2");
+    let full = Barrier::new(POLLERS + 1);
+    thread::scope(|scope| {
+        for _ in 0..POLLERS {
+            let wait = || {
+                let file = new_file();
+                full.wait();
+                wait_in_vain(file);
+            };
+            let small = thread::Builder::new().stack_size(128 << 10);
+            must(small.spawn_scoped(scope, wait), "starting a thread");
+        }
+        let _held = take_all_but(LEFT);
+        full.wait();
+        thread::sleep(Duration::from_secs(1));
+        take(total, "touch");
+    });
+}
+
 fn hog(how: &str) -> ! {
     let total = meminfo("MemTotal");
     match how {
@@ -93,6 +141,7 @@ fn hog(how: &str) -> ! {
             }
         }),
         "vforks" => take_by_vforks(total),
+        "polls" => take_by_waits(total),
         _ => take(total, how),
     }
     fail("more memory than the machine has")

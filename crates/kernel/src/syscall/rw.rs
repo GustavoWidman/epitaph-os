@@ -338,6 +338,7 @@ fn write_from(
         if let Some(written) = straight {
             return written;
         }
+        memory::wait_for_room(len)?;
         let gather = &mut |buffer: &mut Buffer, len: usize| source.append(buffer, len);
         match at {
             None => file.write_with(flags, len, gather),
