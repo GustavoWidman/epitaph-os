@@ -8,8 +8,8 @@ use abi::{socket::*, Cmsghdr, Errno, Msghdr, Pod, SocketOption};
 
 use super::{
     inet::{
-        IPPROTO_IP, IPPROTO_IPV6, IPPROTO_UDP, IPV6_HOPLIMIT, IPV6_PKTINFO, IPV6_TCLASS,
-        IP_PKTINFO, IP_TOS, IP_TTL, SO_MARK, SO_RXQ_OVFL, UDP_GRO, UDP_SEGMENT,
+        IPPROTO_IP, IPPROTO_IPV6, IPPROTO_UDP, IPV6_DONTFRAG, IPV6_HOPLIMIT, IPV6_PKTINFO,
+        IPV6_TCLASS, IP_PKTINFO, IP_TOS, IP_TTL, SO_MARK, SO_RXQ_OVFL, UDP_GRO, UDP_SEGMENT,
     },
     Result,
 };
@@ -96,6 +96,13 @@ pub(super) fn asked(net: &Net, family: Family, given: super::net::Control) -> Re
             }
             (IPPROTO_IPV6, IPV6_HOPLIMIT) if family == Family::V6 => asked.ttl = byte(-1)?,
             (IPPROTO_IPV6, IPV6_TCLASS) if family == Family::V6 => asked.tos = byte(-1)?,
+            (IPPROTO_IPV6, IPV6_DONTFRAG) if family == Family::V6 => {
+                asked.whole6 = Some(match number()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(Errno::EINVAL),
+                });
+            }
             (IPPROTO_UDP, UDP_SEGMENT) => {
                 let bytes = data.try_into().map_err(|_| Errno::EINVAL)?;
                 asked.segment = Some(u16::from_ne_bytes(bytes));

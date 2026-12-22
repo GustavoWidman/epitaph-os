@@ -33,7 +33,7 @@ use super::{
     filter::Filter,
     ports::{Entry, Taker},
     stats::Stat,
-    Arrival, Asked, Common, Family, Owner, Queue, Seen,
+    Arrival, Asked, Common, Family, Owner, Queue, Seen, TooLong,
 };
 use crate::{
     fs::nameless::socket_inode,
@@ -141,6 +141,22 @@ pub struct Received {
     pub copied: usize,
     /// The datagram's whole length.
     pub length: usize,
+    /// In place of a datagram, where one was too long to go whole, and the MTU
+    /// of the path there.
+    pub path_mtu: Option<(SocketAddr, u32)>,
+}
+
+impl Received {
+    /// Without a datagram: what `path_mtu` tells, or the end.
+    pub fn nothing(path_mtu: Option<(SocketAddr, u32)>) -> Received {
+        Received {
+            from: path_mtu.map(|(to, _)| to),
+            arrival: None,
+            copied: 0,
+            length: 0,
+            path_mtu,
+        }
+    }
 }
 
 /// Hands up to `max` bytes of `data` to `sink`.
@@ -561,9 +577,9 @@ impl UdpSocket {
         if no_check && size != 0 {
             return Err(Errno::EINVAL);
         }
-        let dont_fragment = match options.forbids_cutting(&path, largest) {
+        let dont_fragment = match options.forbids_cutting(&path, largest, true) {
             Ok(forbids) => forbids,
-            Err(mtu) => return Err(self.too_long(state, dst, mtu)),
+            Err(too_long) => return Err(self.too_long(state, dst, too_long)),
         };
         let route = Route {
             src: src.ip(),
@@ -644,14 +660,14 @@ impl UdpSocket {
         Ok(())
     }
 
-    /// The error of a datagram for `dst` that is too long for the `mtu` it has
-    /// to keep to, which goes on the error queue too.
+    /// The error of a datagram for `dst` that is `too_long`, which goes on the
+    /// error queue too.
     #[cold]
     fn too_long(
         &self,
         mut state: IrqSpinLockGuard<'_, State>,
         dst: SocketAddr,
-        mtu: usize,
+        too_long: TooLong,
     ) -> Errno {
         // An unconnected socket of IPv4 has no port to tell of.
         let port = match state.remote {
@@ -659,7 +675,7 @@ impl UdpSocket {
             _ => dst.port(),
         };
         let (errors, ear) = state.errors(self.family);
-        if errors.refuse(&ear, SocketAddr::new(dst.ip(), port), mtu) {
+        if errors.refuse(&ear, SocketAddr::new(dst.ip(), port), too_long) {
             let events = errors::events(&state.options);
             drop(state);
             self.head.notify(events);
@@ -705,8 +721,14 @@ impl UdpSocket {
         nonblocking: bool,
         sink: &mut dyn FnMut(&[u8]) -> Result<usize, Errno>,
     ) -> Result<Received, Errno> {
-        let take = || -> Option<Result<Option<Message>, Errno>> {
+        let mut path_mtu = None;
+        let mut take = || -> Option<Result<Option<Message>, Errno>> {
             let mut state = self.state.lock();
+            let tells = state.options.tells;
+            path_mtu = state.errors.take_path(tells);
+            if path_mtu.is_some() {
+                return Some(Ok(None));
+            }
             if let Some(error) = state.errors.pending.take() {
                 return Some(Err(error));
             }
@@ -737,12 +759,7 @@ impl UdpSocket {
             }
         };
         let Some(message) = message else {
-            return Ok(Received {
-                from: None,
-                arrival: None,
-                copied: 0,
-                length: 0,
-            });
+            return Ok(Received::nothing(path_mtu));
         };
         let copied = copy_out(&message.data, max, sink)?;
         Ok(Received {
@@ -750,6 +767,7 @@ impl UdpSocket {
             arrival: Some(message.arrival),
             copied,
             length: message.data.len(),
+            path_mtu: None,
         })
     }
 
@@ -1038,8 +1056,9 @@ pub fn returned(
         return;
     };
     let mut state = socket.state.lock();
-    let discover = state.options.discover;
-    let Some(verdict) = errors::for_udp(verdict, discover, remote.is_ipv6()) else {
+    let v6 = remote.is_ipv6();
+    let discover = state.options.discovery(v6);
+    let Some(verdict) = errors::for_udp(verdict, discover, v6) else {
         return;
     };
     let (errors, ear) = state.errors(socket.family);

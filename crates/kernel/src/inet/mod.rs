@@ -210,6 +210,12 @@ pub struct Common {
     pub tells: Tells,
     pub stamps: Stamps,
     pub discover: Discover,
+    pub discover6: Discover,
+    /// `IPV6_MTU`: the longest fragments of IPv6 to cut a datagram into, zero
+    /// for what the path takes.
+    pub fragments6: u32,
+    /// `IPV6_DONTFRAG`: a send of more than goes in one packet fails.
+    pub whole6: bool,
     /// `IP_RECVERR` and `IPV6_RECVERR`: errors of what was sent go on the
     /// error queue.
     pub receive_errors: [bool; 2],
@@ -275,6 +281,15 @@ fn asked(groups: &Option<Arc<[u32]>>) -> Option<Arc<[u32]>> {
     asked.cloned()
 }
 
+/// Why a datagram is too long to go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TooLong {
+    /// The length of the longest packet that may.
+    pub mtu: usize,
+    /// `IPV6_DONTFRAG` forbade to cut it.
+    pub whole: bool,
+}
+
 /// `IP_MTU_DISCOVER` and `IPV6_MTU_DISCOVER`, in the order of their values:
 /// how a socket other than one of TCP minds the MTU of a path.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -310,7 +325,7 @@ impl Discover {
 
 /// A set of the things a receive can tell of a datagram besides its bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Tells(u16);
+pub struct Tells(u32);
 
 impl Tells {
     /// `IP_PKTINFO`: where the datagram was sent and where it came in.
@@ -338,6 +353,9 @@ impl Tells {
     pub const SELECT_ERROR: Tells = Tells(1 << 11);
     /// `TCP_INQ`: how many bytes a read of a stream left.
     pub const TCP_INQ: Tells = Tells(1 << 12);
+    /// `IPV6_RECVPATHMTU`: with what MTU a datagram was too long to send
+    /// whole.
+    pub const PATH_MTU: Tells = Tells(1 << 13);
 
     pub fn has(self, one: Tells) -> bool {
         self.0 & one.0 != 0
@@ -403,6 +421,8 @@ pub struct Asked {
     pub mark: Option<u32>,
     /// `UDP_SEGMENT`
     pub segment: Option<u16>,
+    /// `IPV6_DONTFRAG`
+    pub whole6: Option<bool>,
 }
 
 impl Asked {
@@ -416,6 +436,7 @@ impl Asked {
             options.multicast6.hops = ttl;
         }
         options.tos = self.tos.unwrap_or(options.tos);
+        options.whole6 = self.whole6.unwrap_or(options.whole6);
         options.mark = self.mark.unwrap_or(options.mark);
         options.transmit.departure = self.departure.unwrap_or(0);
         options
@@ -461,6 +482,9 @@ impl Default for Common {
             tells: Tells::default(),
             stamps: Stamps::default(),
             discover: Discover::default(),
+            discover6: Discover::default(),
+            fragments6: 0,
+            whole6: false,
             receive_errors: [false; 2],
         }
     }
@@ -531,8 +555,12 @@ impl Common {
             local: path.local,
             suppress_loop: !self.multicast.looping,
             suppress_loop6: !self.multicast6.looping,
-            own_mtu: self.discover >= Discover::Probe,
-            cuts6: if self.discover.cuts() { usize::MAX } else { 0 },
+            own_mtu: self.discovery(path.v6) >= Discover::Probe,
+            cuts6: match self.fragments6 {
+                _ if !self.discover6.cuts() => 0,
+                0 => usize::MAX,
+                longest => longest as usize,
+            },
             socket: None,
         }
     }
@@ -561,23 +589,39 @@ impl Common {
         }
     }
 
-    /// The largest packet the socket takes to go along `path` whole.
-    pub fn mtu(&self, path: &Path) -> usize {
-        match self.discover >= Discover::Probe {
-            true => path.own_mtu,
-            false => path.mtu,
+    /// What it asked for a family.
+    pub fn discovery(&self, v6: bool) -> Discover {
+        match v6 {
+            true => self.discover6,
+            false => self.discover,
         }
     }
 
-    /// Whether routers must not cut a packet of `size` bytes. If it would have
-    /// to be cut here and may not be, the most bytes that may go.
-    pub fn forbids_cutting(&self, path: &Path, size: usize) -> Result<bool, usize> {
-        use Discover::*;
-        let whole = path.local.is_some() || size <= self.mtu(path);
-        if !whole && !self.discover.cuts() {
-            return Err(self.mtu(path));
+    /// The largest packet the socket takes to go along `path` whole.
+    pub fn mtu(&self, path: &Path) -> usize {
+        let mtu = match self.discovery(path.v6) >= Discover::Probe {
+            true => path.own_mtu,
+            false => path.mtu,
+        };
+        match self.fragments6 {
+            longest @ 1.. if path.v6 => mtu.min(longest as usize),
+            _ => mtu,
         }
-        Ok(match self.discover {
+    }
+
+    /// Whether routers must not cut a packet of `size` bytes, or why it is too
+    /// long if it would have to be cut here and may not be. The answer to
+    /// `IPV6_DONTFRAG` counts if the socket `heeds` that.
+    pub fn forbids_cutting(&self, path: &Path, size: usize, heeds: bool) -> Result<bool, TooLong> {
+        use Discover::*;
+        let (discover, mtu) = (self.discovery(path.v6), self.mtu(path));
+        // The way to this machine takes whatever the socket lets go.
+        let whole = size <= mtu || path.local.is_some() && mtu >= path.mtu;
+        let kept = heeds && path.v6 && self.whole6;
+        if !whole && (kept || !discover.cuts()) {
+            return Err(TooLong { mtu, whole: kept });
+        }
+        Ok(match discover {
             Do | Probe => true,
             Want => whole,
             Dont | Interface | Omit => false,
@@ -735,6 +779,8 @@ pub fn kernel_instant(at: net::Instant) -> crate::time::Instant {
 /// Where packets to a destination go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Path {
+    /// It is one of IPv6.
+    v6: bool,
     /// A router is on it.
     gateway: bool,
     /// The outgoing IPv6 interface default.
@@ -803,6 +849,7 @@ fn path_with(net: &Net, mut flow: Flow, prefs: net::source::Preferences) -> Resu
         advmss => advmss,
     };
     Ok(Path {
+        v6: flow.dst.is_ipv6(),
         gateway: path.gateway.is_some(),
         hop_limit: outgoing
             .filter(|_| flow.dst.is_ipv6())
@@ -1352,7 +1399,11 @@ fn leave_whole(
             return;
         }
     }
-    if let Some(packet) = leave(config, path, dst, packet, sender.cuts6, meta, out) {
+    let cuts6 = match sender.cuts6 {
+        1.. if ip::packet_size(&packet) <= path.mtu => usize::MAX,
+        cuts6 => cuts6,
+    };
+    if let Some(packet) = leave(config, path, dst, packet, cuts6, meta, out) {
         let quoted = net::icmp::Quoted::parse(packet.front());
         if let Some(quoted) = quoted {
             icmp::too_big(&quoted, path.mtu, out);

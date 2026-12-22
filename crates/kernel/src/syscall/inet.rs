@@ -134,6 +134,9 @@ const IPV6_JOIN_GROUP: u32 = 20;
 const IPV6_LEAVE_GROUP: u32 = 21;
 const IPV6_MTU_DISCOVER: u32 = 23;
 const IPV6_MTU: u32 = 24;
+const IPV6_RECVPATHMTU: u32 = 60;
+const IPV6_PATHMTU: u32 = 61;
+pub(super) const IPV6_DONTFRAG: u32 = 62;
 const IPV6_RECVERR: u32 = 25;
 const IPV6_V6ONLY: u32 = 26;
 const IPV6_HDRINCL: u32 = 36;
@@ -525,7 +528,7 @@ fn peer(socket: &Socket, address: SocketAddr) -> Result<SocketAddr> {
 }
 
 /// The MTU of the route to a connected socket's peer, for `IP_MTU`.
-fn path_mtu(socket: &Socket) -> Result<Vec<u8>> {
+fn path_mtu(socket: &Socket) -> Result<usize> {
     let peer = match socket {
         Socket::Tcp(socket) => socket.peer_address(),
         Socket::Udp(socket) => socket.peer_address(),
@@ -533,7 +536,18 @@ fn path_mtu(socket: &Socket) -> Result<Vec<u8>> {
     }?;
     let flow = common(socket).flow(protocol(socket) as u8, local_address(socket), peer);
     let path = inet::path(socket.net(), flow).map_err(|_| Errno::ENOTCONN)?;
-    Ok(int(path.mtu as i64))
+    Ok(path.mtu)
+}
+
+/// `struct ip6_mtuinfo`: an IPv6 address, the interface that it is of, and the
+/// MTU of the path there.
+fn mtu_info(to: Option<SocketAddr>, device: u32, mtu: u32) -> Vec<u8> {
+    let mut info = match to {
+        Some(to) => encode(Family::V6, to).0,
+        None => [0; SOCKADDR_IN6],
+    };
+    info[24..].copy_from_slice(&device.to_ne_bytes());
+    [&info[..], &mtu.to_ne_bytes()].concat()
 }
 
 /// The name of the device a socket is bound to, for `SO_BINDTODEVICE`:
@@ -856,7 +870,7 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
             IP_LOCAL_PORT_RANGE => options.port_range.to_ne_bytes().to_vec(),
             IP_TOS => int(options.tos.into()),
             IP_TTL => int(options.ttl.into()),
-            IP_MTU => path_mtu(&socket)?,
+            IP_MTU => int(path_mtu(&socket)? as i64),
             IP_PKTINFO | IP_RECVTTL | IP_RECVTOS | IP_ORIGDSTADDR => {
                 int(options.tells.has(told_by(level, name)).into())
             }
@@ -887,18 +901,20 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
             IPV6_ADDR_PREFERENCES => int(options.preferences.bits().into()),
             IPV6_UNICAST_HOPS => int(options.unicast_hops.unwrap_or(inet::DEFAULT_TTL).into()),
             IPV6_TCLASS => int(options.tos.into()),
-            IPV6_MTU => path_mtu(&socket)?,
+            IPV6_MTU => int(path_mtu(&socket)? as i64),
+            IPV6_PATHMTU if room.bytes()? < SOCKADDR_IN6 + 4 => return Err(Errno::EINVAL),
+            IPV6_PATHMTU => mtu_info(None, 0, path_mtu(&socket)? as u32),
+            IPV6_DONTFRAG => int(options.whole6.into()),
             IPV6_MULTICAST_HOPS => int(options.multicast6.hops.into()),
             IPV6_MULTICAST_IF => int(options.multicast6.index.into()),
             IPV6_MULTICAST_LOOP => int(options.multicast6.looping.into()),
             IPV6_MULTICAST_ALL => int(options.multicast6.all.into()),
             MCAST_MSFILTER => return multicast::get(&socket, true, name, room),
-            IPV6_RECVPKTINFO | IPV6_RECVHOPLIMIT | IPV6_RECVTCLASS | IPV6_ORIGDSTADDR => {
-                int(options.tells.has(told_by(level, name)).into())
-            }
+            IPV6_RECVPKTINFO | IPV6_RECVHOPLIMIT | IPV6_RECVTCLASS | IPV6_ORIGDSTADDR
+            | IPV6_RECVPATHMTU => int(options.tells.has(told_by(level, name)).into()),
             IPV6_FREEBIND => int(options.freebind.into()),
             IPV6_TRANSPARENT => int(options.transparent.into()),
-            IPV6_MTU_DISCOVER => int(options.discover as i64),
+            IPV6_MTU_DISCOVER => int(options.discover6 as i64),
             IPV6_RECVERR => int(options.receive_errors[1].into()),
             _ => return Err(Errno::ENOPROTOOPT),
         },
@@ -943,6 +959,7 @@ fn told_by(level: u32, name: u32) -> Tells {
         (IPPROTO_IP, _) => Tells::TOS,
         (_, IPV6_RECVPKTINFO) => Tells::INFO6,
         (_, IPV6_RECVHOPLIMIT) => Tells::HOP_LIMIT,
+        (_, IPV6_RECVPATHMTU) => Tells::PATH_MTU,
         _ => Tells::CLASS,
     }
 }
@@ -1004,13 +1021,6 @@ fn receive_errors(socket: &Socket, six: bool, on: bool) {
             Socket::Raw(socket) => socket.forget_errors(),
         }
     }
-}
-
-/// `IP_MTU_DISCOVER` and `IPV6_MTU_DISCOVER`.
-fn set_discover(socket: &Socket, value: u64, length: u32) -> Result<()> {
-    let discover = Discover::from_raw(read_int(value, length)?).ok_or(Errno::EINVAL)?;
-    set_common(socket, |options| options.discover = discover);
-    Ok(())
 }
 
 /// Reads the value of `SO_PRIORITY`. Priorities above those of interactive
@@ -1382,7 +1392,10 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                     let on = flag()?;
                     set_transparent(&socket, on)?;
                 }
-                IP_MTU_DISCOVER => set_discover(&socket, value, length)?,
+                IP_MTU_DISCOVER => {
+                    let discover = Discover::from_raw(number()?).ok_or(Errno::EINVAL)?;
+                    set_common(&socket, |options| options.discover = discover);
+                }
                 IP_MULTICAST_LOOP => {
                     let on = flag()?;
                     set_common(&socket, |options| options.multicast.looping = on);
@@ -1412,92 +1425,119 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 _ => return Err(Errno::ENOPROTOOPT),
             }
         }
-        (IPPROTO_IPV6, _) if socket.family() == Family::V6 => match name {
-            IPV6_HDRINCL => match &socket {
-                Socket::Raw(raw) if !raw.ping && length >= 4 => raw.set_hdrincl(flag()?),
-                Socket::Raw(raw) if !raw.ping => return Err(Errno::EINVAL),
-                _ => return Err(Errno::ENOPROTOOPT),
-            },
-            IPV6_UNICAST_IF => unicast_if(&socket, value, length, true)?,
-            IPV6_V6ONLY => {
-                let on = flag()?;
-                if local_address(&socket).port() != 0 {
-                    return Err(Errno::EINVAL);
-                }
-                set_common(&socket, |options| options.v6only = on);
-            }
-            IPV6_ADDR_PREFERENCES => {
-                let bits = read_int(value, length)?;
-                let preferences = common(&socket)
-                    .preferences
-                    .with(bits)
-                    .ok_or(Errno::EINVAL)?;
-                set_common(&socket, |options| options.preferences = preferences);
-            }
-            IPV6_UNICAST_HOPS => {
-                let hops = match read_int(value, length)? {
-                    -1 => None,
-                    hops @ 0..=255 => Some(hops as u8),
-                    _ => return Err(Errno::EINVAL),
-                };
-                set_common(&socket, |options| options.unicast_hops = hops);
-            }
-            IPV6_TCLASS => {
-                let class = read_int(value, length)?;
-                let class = if class == -1 { 0 } else { class as u8 };
-                set_common(&socket, |options| options.tos = class);
-            }
-            IPV6_MULTICAST_HOPS => {
-                if matches!(socket, Socket::Tcp(_)) {
-                    return Err(Errno::ENOPROTOOPT);
-                }
-                if length < 4 {
-                    return Err(Errno::EINVAL);
-                }
-                let hops = match read_int(value, length)? {
-                    -1 => 1,
-                    hops => u8::try_from(hops).map_err(|_| Errno::EINVAL)?,
-                };
-                set_common(&socket, |options| options.multicast6.hops = hops);
-            }
-            IPV6_MULTICAST_IF => multicast::outgoing(&socket, true, value, length)?,
-            IPV6_MULTICAST_LOOP | IPV6_MULTICAST_ALL => {
-                if length < 4 {
-                    return Err(Errno::EINVAL);
-                }
-                let n = read_int(value, length)?;
-                if name == IPV6_MULTICAST_LOOP && !(0..=1).contains(&n) {
-                    return Err(Errno::EINVAL);
-                }
-                set_common(&socket, |options| {
-                    if name == IPV6_MULTICAST_LOOP {
-                        options.multicast6.looping = n != 0;
-                    } else {
-                        options.multicast6.all = n != 0;
+        (IPPROTO_IPV6, _) if socket.family() == Family::V6 => {
+            // A whole `int` or more, unlike the options of IPv4.
+            let number = || match length {
+                0..4 => Err(Errno::EINVAL),
+                _ => read_int(value, length),
+            };
+            let flag = || number().map(|value| value != 0);
+            match name {
+                IPV6_HDRINCL => match &socket {
+                    Socket::Raw(raw) if !raw.ping => raw.set_hdrincl(flag()?),
+                    _ => return Err(Errno::ENOPROTOOPT),
+                },
+                IPV6_UNICAST_IF => unicast_if(&socket, value, length, true)?,
+                IPV6_V6ONLY => {
+                    let on = flag()?;
+                    if local_address(&socket).port() != 0 {
+                        return Err(Errno::EINVAL);
                     }
-                });
+                    set_common(&socket, |options| options.v6only = on);
+                }
+                IPV6_ADDR_PREFERENCES => {
+                    let bits = number()?;
+                    let preferences = common(&socket)
+                        .preferences
+                        .with(bits)
+                        .ok_or(Errno::EINVAL)?;
+                    set_common(&socket, |options| options.preferences = preferences);
+                }
+                IPV6_UNICAST_HOPS => {
+                    let hops = match number()? {
+                        -1 => None,
+                        hops @ 0..=255 => Some(hops as u8),
+                        _ => return Err(Errno::EINVAL),
+                    };
+                    set_common(&socket, |options| options.unicast_hops = hops);
+                }
+                IPV6_TCLASS => {
+                    const ECN: u8 = 3;
+                    let class = match number()? {
+                        -1 => 0,
+                        class => u8::try_from(class).map_err(|_| Errno::EINVAL)?,
+                    };
+                    // How a stream marks congestion is its own.
+                    let kept = if matches!(socket, Socket::Tcp(_)) {
+                        ECN
+                    } else {
+                        0
+                    };
+                    set_common(&socket, |options| {
+                        options.tos = class & !kept | options.tos & kept;
+                    });
+                }
+                IPV6_MULTICAST_HOPS => {
+                    if matches!(socket, Socket::Tcp(_)) {
+                        return Err(Errno::ENOPROTOOPT);
+                    }
+                    let hops = match number()? {
+                        -1 => 1,
+                        hops => u8::try_from(hops).map_err(|_| Errno::EINVAL)?,
+                    };
+                    set_common(&socket, |options| options.multicast6.hops = hops);
+                }
+                IPV6_MULTICAST_IF => multicast::outgoing(&socket, true, value, length)?,
+                IPV6_MULTICAST_LOOP | IPV6_MULTICAST_ALL => {
+                    let n = number()?;
+                    if name == IPV6_MULTICAST_LOOP && !(0..=1).contains(&n) {
+                        return Err(Errno::EINVAL);
+                    }
+                    set_common(&socket, |options| {
+                        if name == IPV6_MULTICAST_LOOP {
+                            options.multicast6.looping = n != 0;
+                        } else {
+                            options.multicast6.all = n != 0;
+                        }
+                    });
+                }
+                IPV6_JOIN_GROUP | IPV6_LEAVE_GROUP | MCAST_JOIN_GROUP..=MCAST_MSFILTER => {
+                    multicast::membership(&socket, true, name, value, length)?
+                }
+                IPV6_RECVERR => receive_errors(&socket, true, flag()?),
+                IPV6_MTU_DISCOVER => {
+                    let discover = Discover::from_raw(number()?).ok_or(Errno::EINVAL)?;
+                    set_common(&socket, |options| options.discover6 = discover);
+                }
+                IPV6_MTU => {
+                    let mtu = number()?;
+                    if mtu != 0 && mtu < net::wire::ipv6::MIN_MTU as i32 {
+                        return Err(Errno::EINVAL);
+                    }
+                    set_common(&socket, |options| options.fragments6 = mtu as u32);
+                }
+                IPV6_DONTFRAG => {
+                    // Linux takes a value that is too short for zero.
+                    let on = length >= 4 && flag()?;
+                    set_common(&socket, |options| options.whole6 = on);
+                }
+                IPV6_RECVPKTINFO | IPV6_RECVHOPLIMIT | IPV6_RECVTCLASS | IPV6_ORIGDSTADDR
+                | IPV6_RECVPATHMTU => {
+                    let on = flag()?;
+                    let tells = told_by(level, name);
+                    set_common(&socket, |options| options.tells.set(tells, on));
+                }
+                IPV6_FREEBIND => {
+                    let on = flag()?;
+                    set_common(&socket, |options| options.freebind = on);
+                }
+                IPV6_TRANSPARENT => {
+                    let on = flag()?;
+                    set_transparent(&socket, on)?;
+                }
+                _ => return Err(Errno::ENOPROTOOPT),
             }
-            IPV6_JOIN_GROUP | IPV6_LEAVE_GROUP | MCAST_JOIN_GROUP..=MCAST_MSFILTER => {
-                multicast::membership(&socket, true, name, value, length)?
-            }
-            IPV6_RECVERR if length < 4 => return Err(Errno::EINVAL),
-            IPV6_RECVERR => receive_errors(&socket, true, flag()?),
-            IPV6_MTU_DISCOVER => set_discover(&socket, value, length)?,
-            IPV6_RECVPKTINFO | IPV6_RECVHOPLIMIT | IPV6_RECVTCLASS | IPV6_ORIGDSTADDR => {
-                let on = flag()?;
-                let tells = told_by(level, name);
-                set_common(&socket, |options| options.tells.set(tells, on));
-            }
-            IPV6_FREEBIND => {
-                let on = flag()?;
-                set_common(&socket, |options| options.freebind = on);
-            }
-            IPV6_TRANSPARENT => {
-                let on = flag()?;
-                set_transparent(&socket, on)?;
-            }
-            _ => return Err(Errno::ENOPROTOOPT),
-        },
+        }
         (IPPROTO_ICMPV6, Socket::Raw(raw)) if name == ICMP_FILTER && raw.filters(Family::V6) => {
             if length < 32 {
                 return Err(Errno::EINVAL);
@@ -1737,6 +1777,8 @@ struct Got {
     length: usize,
     from: Option<SocketAddr>,
     arrival: Option<Arrival>,
+    /// Without a message, where one was too long to go, and the MTU there.
+    path_mtu: Option<(SocketAddr, u32)>,
 }
 
 fn receive(file: &OpenFile, socket: &Socket, sink: &mut Sink, flags: Flags) -> Result<Got> {
@@ -1748,6 +1790,7 @@ fn receive(file: &OpenFile, socket: &Socket, sink: &mut Sink, flags: Flags) -> R
         length: received.length,
         from: received.from,
         arrival: received.arrival,
+        path_mtu: received.path_mtu,
     };
     let datagram_flags = udp::RecvFlags {
         peek: flags.peek,
@@ -1770,6 +1813,7 @@ fn receive(file: &OpenFile, socket: &Socket, sink: &mut Sink, flags: Flags) -> R
                 length: copied,
                 from: tcp.peer_address().ok(),
                 arrival: None,
+                path_mtu: None,
             }
         }
         Socket::Udp(udp) => datagram(udp.recv(room, datagram_flags, nonblocking, &mut put)?),
@@ -1893,6 +1937,13 @@ pub fn receive_message(
     let mut told = got.arrival.map_or(Vec::new(), |arrival| {
         control::told(socket.net(), &common(socket), &arrival)
     });
+    if let Some((to, mtu)) = got.path_mtu {
+        told.push(crate::netdev::socket::Control {
+            level: IPPROTO_IPV6,
+            kind: IPV6_PATHMTU,
+            data: mtu_info(Some(to), common(socket).device, mtu),
+        });
+    }
     if let Socket::Tcp(tcp) = socket {
         if let Some(bytes) = tcp.inq() {
             told.push(crate::netdev::socket::Control {

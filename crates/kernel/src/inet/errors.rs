@@ -12,7 +12,7 @@ use abi::{
 use net::wire::icmp::{self, Header};
 use vfs::PollEvents;
 
-use super::{udp::OVERHEAD, Arrival, Common, Discover, Family, Tells};
+use super::{udp::OVERHEAD, Arrival, Common, Discover, Family, Tells, TooLong};
 use crate::netdev::socket::Control;
 
 /// The messages of the error queue: `IP_RECVERR` and `IPV6_RECVERR` at the
@@ -203,6 +203,9 @@ pub struct Errors {
     bytes: usize,
     /// `SO_ERROR`
     pub pending: Option<Errno>,
+    /// The last destination that `IPV6_DONTFRAG` kept a datagram from, and
+    /// the MTU of its path, for the next receive.
+    path: Option<(SocketAddr, u32)>,
 }
 
 impl Errors {
@@ -256,13 +259,17 @@ impl Errors {
         true
     }
 
-    /// A send to `destination` failed because its datagram was longer than
-    /// the `mtu` it had to keep to. Whether the socket hears.
-    pub fn refuse(&mut self, ear: &Ear, destination: SocketAddr, mtu: usize) -> bool {
+    /// A send to `destination` failed because its datagram was `too_long`.
+    /// Whether the error queue has it.
+    pub fn refuse(&mut self, ear: &Ear, destination: SocketAddr, too_long: TooLong) -> bool {
+        let mtu = too_long.mtu as u32;
+        if too_long.whole && ear.options.tells.has(Tells::PATH_MTU) {
+            self.path = Some((SocketAddr::new(destination.ip(), 0), mtu));
+        }
         if !ear.wants(destination) {
             return false;
         }
-        let numbers = [mtu as u32, 0];
+        let numbers = [mtu, 0];
         let origin = [ORIGIN_LOCAL, 0, 0];
         let told = extended(ear.family, Errno::EMSGSIZE, origin, numbers, None);
         let sent = Sent {
@@ -301,6 +308,15 @@ impl Errors {
             None => {}
         }
         Ok(sent)
+    }
+
+    /// Takes the MTU that a receive tells of in place of a datagram, if the
+    /// socket asked for that, as `tells` says, and a send was refused since.
+    pub fn take_path(&mut self, tells: Tells) -> Option<(SocketAddr, u32)> {
+        match tells.has(Tells::PATH_MTU) {
+            true => self.path.take(),
+            false => None,
+        }
     }
 
     /// Drops every error, as a socket that no longer asks for them has it.
