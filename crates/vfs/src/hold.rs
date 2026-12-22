@@ -9,6 +9,7 @@ use spin::{Mutex, Once};
 
 use crate::cpus::{self, Heat};
 use crate::mount::Mount;
+use crate::Path;
 
 /// Keeps a mount alive. Only paths in use keep it busy.
 pub(crate) enum Hold {
@@ -64,6 +65,18 @@ impl Hold {
         match self {
             Hold::Listed(entry) => Hold::Listed(entry.clone()),
             _ => self.clone(),
+        }
+    }
+
+    /// Where the mount is attached. On the way down from a listed one the
+    /// mounts below are no busier either.
+    pub fn mountpoint(&self) -> Option<Path> {
+        match self {
+            Hold::Listed(entry) => entry.mount.with_mountpoint(|at| Path {
+                mount: at.mount.listed.hold().unwrap_or_else(|| at.mount.clone()),
+                dentry: at.dentry.clone(),
+            }),
+            _ => Mount::mountpoint(self),
         }
     }
 
@@ -130,6 +143,10 @@ pub(crate) struct Entry {
 pub(crate) struct Listed(Mutex<Weak<Entry>>);
 
 impl Listed {
+    fn hold(&self) -> Option<Hold> {
+        self.0.lock().upgrade().map(Hold::Listed)
+    }
+
     fn entry(&self, mount: &Arc<Mount>) -> Arc<Entry> {
         let mut known = self.0.lock();
         known.upgrade().unwrap_or_else(|| {

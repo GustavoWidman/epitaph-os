@@ -7,6 +7,7 @@ use std::thread;
 use std::time::Duration;
 
 use cases::namespaces::{inside, mount, must, umount};
+use cases::raw::{call, Sys, ENOENT};
 
 const MS_BIND: u64 = 4096;
 const MS_MOVE: u64 = 8192;
@@ -14,15 +15,28 @@ const MS_MOVE: u64 = 8192;
 /// The mounts in a long table, which takes longer to read than a few changes
 /// of it.
 const MANY: usize = 2000;
+/// The directories between a mount and the one on it, which a name goes
+/// through.
+const DEPTH: usize = 1000;
+
 const HERE: &str = "/tmp/umount_readers";
 
 fn main() {
     inside(0, || {
         must(fs::create_dir_all(HERE), "mkdir");
         must(mount("tmpfs", HERE, "tmpfs", 0), "a place for the test");
-        for name in ["one", "other", "shared"] {
+        for name in ["one", "other", "shared", "tree"] {
             must(fs::create_dir(at(name)), "mkdir");
         }
+        let deep = "/d".repeat(DEPTH);
+        must(fs::create_dir_all(at("tree") + &deep), "mkdir");
+        beside_both(200, "one below another", || {
+            must(mount(&at("tree"), &at("one"), "", MS_BIND), "a bind mount");
+            let top = at("one") + &deep;
+            must(mount("tmpfs", &top, "tmpfs", 0), "a mount on it");
+            must(umount(&top, 0), "umount of the one on it");
+        });
+
         must(mount("tmpfs", &at("shared"), "tmpfs", 0), "a mount");
         for number in 0..MANY {
             another(&number.to_string());
@@ -48,6 +62,11 @@ fn another(name: &str) {
     must(mount(&at("shared"), &place, "", MS_BIND), "another mount");
 }
 
+fn beside_both(times: u32, which: &str, make: impl Fn()) {
+    beside("mountinfo", read_table, times, which, &make);
+    beside("statmount", look_at_last, times, which, &make);
+}
+
 /// Has `make` put a mount on `one` and unmounts it, again and again, while
 /// another thread does `read` so many times.
 fn beside(reader: &str, read: fn(), times: u32, which: &str, make: impl Fn()) {
@@ -69,4 +88,30 @@ fn beside(reader: &str, read: fn(), times: u32, which: &str, make: impl Fn()) {
 
 fn read_table() {
     must(fs::read("/proc/self/mountinfo"), "mountinfo");
+}
+
+/// Asks for all that `statmount` says about the mounts that came last.
+fn look_at_last() {
+    const ALL: u64 = 0x7fff;
+    const ROOT: u64 = u64::MAX;
+    const REVERSE: u64 = 1;
+    let (mut ids, mut said) = ([0_u64; 4], [0_u64; 1024]);
+    let request = [24, ROOT, 0];
+    let room = [ids.as_mut_ptr() as u64, ids.len() as u64];
+    let count = call(
+        Sys::listmount,
+        [request.as_ptr() as u64, room[0], room[1], REVERSE],
+    );
+    for &id in &ids[..must(count, "listmount") as usize] {
+        let request = [24, id, ALL];
+        let room = [said.as_mut_ptr() as u64, size_of_val(&said) as u64];
+        match call(
+            Sys::statmount,
+            [request.as_ptr() as u64, room[0], room[1], 0],
+        ) {
+            // It may be gone by now.
+            Ok(_) | Err(ENOENT) => {}
+            Err(errno) => must(Err(errno), "statmount"),
+        }
+    }
 }

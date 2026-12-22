@@ -193,7 +193,7 @@ fn mount_in(ns: &MountNs, root: &Path, id: u64) -> Result<Path> {
     let mut found = None;
     ns.visit_roots(|at| {
         if unique(at.mount_id()) == id {
-            found = Some(at.clone());
+            found = Some(at.for_look());
         }
     });
     let found = found.ok_or(Errno::ENOENT)?;
