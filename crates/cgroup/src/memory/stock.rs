@@ -67,19 +67,19 @@ impl Stock {
         (spilled.1 > 0).then_some(spilled)
     }
 
-    /// Puts a page of `account` back that became free. Returns what to give
-    /// back to the account: the page itself while another's are here.
-    pub fn put_back(&self, account: u32) -> Option<(u32, u32)> {
-        let before = self.change(|(held, pages)| match held == account || pages == 0 {
-            true if pages < 2 * BATCH => Some((account, pages + 1)),
-            true => Some((account, BATCH)),
-            false => None,
+    /// Puts `count` pages of `account` back that became free. Returns what to
+    /// give back to the account: the pages themselves while another's are
+    /// here.
+    pub fn put_back(&self, account: u32, count: u32) -> Option<(u32, u32)> {
+        let keep = |pages: u32| if pages > 2 * BATCH { BATCH } else { pages };
+        let before = self.change(|(held, pages)| {
+            (held == account || pages == 0).then(|| (account, keep(pages + count)))
         });
-        match before {
-            Some((_, pages)) if pages < 2 * BATCH => None,
-            Some(_) => Some((account, BATCH + 1)),
-            None => Some((account, 1)),
-        }
+        let spilled = match before {
+            Some((_, pages)) => pages + count - keep(pages + count),
+            None => count,
+        };
+        (spilled > 0).then_some((account, spilled))
     }
 
     /// Takes everything out if it belongs to an account that `wanted`

@@ -550,7 +550,7 @@ fn release(pfn: usize, order: usize) {
     let info = page_info(PhysAddr::from_pfn(pfn));
     let note = info.note();
     if note != 0 {
-        memory::uncharge(note);
+        memory::uncharge(note, 1 << order);
         info.set_note(0);
     }
     info.object.store(0, Ordering::Relaxed);
