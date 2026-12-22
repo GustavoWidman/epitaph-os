@@ -39,6 +39,10 @@ use disk::fnv64;
 use disk::written::{must, Rng, PAGE};
 
 const ROOT: &str = "/crash";
+/// The file that the `loop` and `luks` workloads have their filesystem in.
+const IMAGE: &str = "/crash.img";
+const KEY: &str = "/crash.key";
+const MAPPED: &str = "/dev/mapper/crash";
 const DIRS: usize = 4;
 /// The directories of the `journal` workload.
 const JOURNAL_DIRS: usize = 32;
@@ -130,7 +134,7 @@ fn write(rng: &mut Rng, console: &mut File, workload: &str, kernel: &str) {
     sync_dir("/");
     say(console, "crash: ready");
     match workload {
-        "loop" => loop_writes(rng, console),
+        "loop" | "luks" => loop_writes(rng, console),
         "mixed" => mixed(rng, console, kernel == "linux"),
         "trim" => {
             thread::spawn(trim_forever);
@@ -557,7 +561,7 @@ fn walk(dir: &str, console: &mut File) {
     }
 }
 
-fn check(console: &mut File, on_loop: bool) {
+fn check(console: &mut File, workload: &str) {
     if fs::metadata(format!("{ROOT}/low")).is_ok() {
         check_copies();
     }
@@ -571,9 +575,14 @@ fn check(console: &mut File, on_loop: bool) {
         File::open(&path).and_then(|file| file.sync_all()),
         "fsync after the crash",
     );
-    if on_loop {
+    if workload == "loop" {
         run("umount", &[ROOT]);
-        run("e2fsck", &["-fn", "/crash.img"]);
+        run("e2fsck", &["-fn", IMAGE]);
+    }
+    if workload == "luks" {
+        run("umount", &[ROOT]);
+        run("e2fsck", &["-fn", MAPPED]);
+        run("cryptsetup", &["close", "crash"]);
     }
     say(console, "crash: checked");
 }
@@ -581,14 +590,46 @@ fn check(console: &mut File, on_loop: bool) {
 /// Both boots mount the same file. Only the first makes a filesystem in
 /// it. No sync of the outer filesystem follows the inner file's fsync.
 fn loop_mount() {
-    let image = "/crash.img";
-    if !std::path::Path::new(image).exists() {
-        must(fs::create_dir(ROOT), "creating the mount point");
-        run("truncate", &["-s", "128M", image]);
-        run("mkfs.ext4", &["-q", "-F", "-b", "4096", image]);
+    if is_new() {
+        run("mkfs.ext4", &["-q", "-F", "-b", "4096", IMAGE]);
         sync_dir("/");
     }
-    run("mount", &["-t", "ext4", "-o", "loop", image, ROOT]);
+    run("mount", &["-t", "ext4", "-o", "loop", IMAGE, ROOT]);
+}
+
+/// Makes the file and the mount point, unless they are there.
+fn is_new() -> bool {
+    if std::path::Path::new(IMAGE).exists() {
+        return false;
+    }
+    must(fs::create_dir(ROOT), "creating the mount point");
+    run("truncate", &["-s", "128M", IMAGE]);
+    true
+}
+
+/// [`loop_mount`] with a LUKS volume in the file and the filesystem in that.
+fn luks_mount() {
+    let new = is_new();
+    let _ = fs::create_dir("/run");
+    must(fs::write(KEY, "crash"), "writing the key");
+    let key = ["-q", "--key-file", KEY];
+    if new {
+        // Memory-hard functions would take most of the machine's.
+        let quick = ["--pbkdf", "pbkdf2", "--pbkdf-force-iterations", "1000"];
+        run(
+            "cryptsetup",
+            &[&key[..], &quick, &["luksFormat", IMAGE]].concat(),
+        );
+    }
+    run(
+        "cryptsetup",
+        &[&key[..], &["open", IMAGE, "crash"]].concat(),
+    );
+    if new {
+        run("mkfs.ext4", &["-q", "-b", "4096", MAPPED]);
+        sync_dir("/");
+    }
+    run("mount", &["-t", "ext4", MAPPED, ROOT]);
 }
 
 fn run(tool: &str, args: &[&str]) {
@@ -626,11 +667,13 @@ fn main() {
     let workload = std::env::args().nth(2).unwrap_or_else(|| "mixed".into());
     let kernel = std::env::args().nth(3).unwrap_or_else(|| "epitaph".into());
     let mut console = console();
-    if workload == "loop" {
-        loop_mount();
+    match workload.as_str() {
+        "loop" => loop_mount(),
+        "luks" => luks_mount(),
+        _ => {}
     }
     if fs::metadata(format!("{ROOT}/started")).is_ok() {
-        check(&mut console, workload == "loop");
+        check(&mut console, &workload);
     } else {
         write(
             &mut Rng(0x6372_6173_6800 + seed),
