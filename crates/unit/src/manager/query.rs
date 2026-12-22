@@ -13,7 +13,7 @@ use crate::config::{Body, Dep};
 use crate::load::Files;
 use crate::name::Name;
 use crate::value::{precise_span, Exit, Usec, INFINITY, SEC};
-use crate::zone::{Zone, Zones};
+use crate::zone::{Zone, Zones, WEEKDAYS};
 
 /// One unit, in short.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -480,13 +480,18 @@ fn is_date(name: &str) -> bool {
     name.ends_with("Timestamp") || matches!(name, "NextElapseUSecRealtime" | "LastTriggerUSec")
 }
 
+/// `Fri 2027-01-15 08:00:00 UTC`
 fn timestamp(realtime: Usec, zone: &Zone) -> String {
     /// systemd writes no later date than `9999-12-30 23:59:59 UTC`.
     const LAST: Usec = 253_402_214_399 * SEC;
     match realtime {
         0 | INFINITY => String::new(),
         realtime if realtime > LAST => "--- XXXX-XX-XX XX:XX:XX".into(),
-        realtime => zone.timestamp((realtime / SEC) as i64),
+        realtime => {
+            let instant = (realtime / SEC) as i64;
+            let weekday = WEEKDAYS[zone.reading(instant).weekday()];
+            format!("{weekday} {}", zone.timestamp(instant))
+        }
     }
 }
 
