@@ -388,7 +388,9 @@ shows its file until the first store to it. The mark outlives
 `mprotect` and `mremap`. The stack has it too, down to its limit, as a
 page of it that holds code takes stores all the time. It is executable
 when `PT_GNU_STACK` of the program says so, or after an `mprotect` with
-`PROT_GROWSDOWN`, which reaches down to its start. An instruction from a
+`PROT_GROWSDOWN`, which reaches down to its start. A page gets the mark
+when a store faults in a unit from that very page: the unit could never
+get past the store while the page is protected. An instruction from a
 marked page makes its unit a checked one:
 
 - The unit keeps the bytes it was decoded from. The dispatcher compares

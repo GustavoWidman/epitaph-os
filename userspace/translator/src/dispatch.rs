@@ -623,6 +623,7 @@ pub fn recover(host: u64, info: &Siginfo, context: &mut crate::recover::Ucontext
         return false;
     };
     let address = info._sifields[0];
+    let root = text.pc;
     let retry = info.si_signo == 11 && info.si_code == 2 && cache.maps.writable(address);
     let ptr = Thread::current();
     // SAFETY: this PC is in a running unit with the state base in its
@@ -652,6 +653,9 @@ pub fn recover(host: u64, info: &Siginfo, context: &mut crate::recover::Ucontext
     }
     if retry {
         let p = page(address);
+        if cache.maps.sources.reads(p, root) {
+            cache.maps.mark(p);
+        }
         cache.invalidate(p..p + system::PAGE as u64);
     } else if cache.log {
         system::log(format_args!(
