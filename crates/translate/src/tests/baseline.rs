@@ -8,9 +8,6 @@ use arm_host::baseline::form;
 /// Rd and Rn. Some classes keep an opcode in one of the two fields.
 const REGISTERS: [(u32, u32); 4] = [(0, 1), (8, 0), (16, 1), (24, 0)];
 
-/// Instructions of the list that the decoder still refuses.
-const MISSING: &[&str] = &[];
-
 #[test]
 fn arm_decoder_takes_the_floating_point_and_simd_of_armv8() {
     let mut refused = BTreeMap::new();
@@ -40,9 +37,8 @@ fn arm_decoder_takes_the_floating_point_and_simd_of_armv8() {
         invented.len(),
         invented.iter().take(16).collect::<Vec<_>>()
     );
-    assert_eq!(
-        refused.keys().copied().collect::<Vec<_>>(),
-        MISSING,
+    assert!(
+        refused.is_empty(),
         "refused, with a count and an example: {refused:x?}"
     );
 }
