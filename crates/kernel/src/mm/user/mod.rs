@@ -541,17 +541,13 @@ impl AddressSpace {
         let mut batch = Batch::new(Scope::User(&self.root));
         for vma in self.vmas.range_mut(start..end).map(|(_, vma)| vma) {
             vma.protection = protection;
-            let may_write = |leaf: &Leaf| match &vma.backing {
-                // The first store to a clean page has to fault, or nobody
-                // writes it back.
-                Backing::Object { object, first_page }
-                    if vma.sharing == Sharing::Shared && object.tracks_writes() =>
-                {
-                    let page = (leaf.virt.as_u64() - vma.start.as_u64()) / PAGE_SIZE as u64;
-                    object.page_writable(first_page + page)
-                }
-                _ => vma.sharing == Sharing::Shared,
-            };
+            // The first store to a page of a file that tracks them has to
+            // fault, or nobody writes the page back or changes the times.
+            let may_write = vma.sharing == Sharing::Shared
+                && match &vma.backing {
+                    Backing::Object { object, .. } => !object.tracks_writes(),
+                    Backing::Anonymous => true,
+                };
             paging::leaves(root, vma.start, vma.end, |mut leaf| {
                 if is_guard(leaf.frame()) {
                     return;
@@ -559,7 +555,7 @@ impl AddressSpace {
                 // A private page keeps its write right only if it already has
                 // it: a read-only private page may be shared copy-on-write.
                 let writable = protection.contains(Protection::WRITE)
-                    && (leaf.flags().contains(PageFlags::WRITE) || may_write(&leaf));
+                    && (leaf.flags().contains(PageFlags::WRITE) || may_write);
                 let flags = page_flags(protection, writable);
                 if flags != leaf.flags() {
                     leaf.protect(flags);

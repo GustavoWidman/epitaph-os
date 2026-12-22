@@ -150,6 +150,10 @@ impl MemoryObject for FileObject {
         self.inode.page_writable(index)
     }
 
+    fn page_stored(&self, index: u64) -> bool {
+        self.inode.page_stored(index)
+    }
+
     fn prepare_write(&self, index: u64) -> Result<(), Fault> {
         match self.inode.page_mkwrite(index) {
             Ok(()) => Ok(()),

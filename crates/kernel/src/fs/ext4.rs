@@ -3445,6 +3445,14 @@ impl Node {
         Ok(())
     }
 
+    /// Whether all of page `index` is dirty, and may take more stores.
+    fn takes_stores(&self, unsaved: &Unsaved, index: u64) -> bool {
+        let is_whole = |blocks: &UnsavedBlocks| {
+            !blocks.held && self.page_blocks(index).all(|at| blocks.dirty.contains(at))
+        };
+        unsaved.dirty.contains(index) && unsaved.blocks.as_deref().is_none_or(is_whole)
+    }
+
     /// Holds off stores through mappings to the pages that the file bytes
     /// `start..end` begin and end in, whose blocks are about to come or go
     /// while the pages stay. A store marks the blocks dirty that its page has
@@ -4122,11 +4130,20 @@ impl Inode for Node {
     }
 
     fn page_writable(&self, index: u64) -> bool {
+        self.takes_stores(&self.unsaved.lock(), index)
+    }
+
+    fn page_stored(&self, index: u64) -> bool {
+        if self.changeable().is_err() {
+            return false;
+        }
+        // The writeback that takes the page takes the time after it.
         let unsaved = self.unsaved.lock();
-        let is_whole = |blocks: &UnsavedBlocks| {
-            !blocks.held && self.page_blocks(index).all(|at| blocks.dirty.contains(at))
-        };
-        unsaved.dirty.contains(index) && unsaved.blocks.as_deref().is_none_or(is_whole)
+        let takes = self.takes_stores(&unsaved, index);
+        if takes {
+            self.modified();
+        }
+        takes
     }
 
     fn page_mkwrite(&self, index: u64) -> vfs::Result<()> {

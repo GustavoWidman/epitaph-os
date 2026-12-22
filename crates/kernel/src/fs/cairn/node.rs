@@ -956,6 +956,19 @@ impl Inode for Node {
         self.unsaved.lock().dirty.contains(index)
     }
 
+    fn page_stored(&self, index: u64) -> bool {
+        if self.changeable().is_err() {
+            return false;
+        }
+        // The writeback that takes the page takes the time after it.
+        let unsaved = self.unsaved.lock();
+        let takes = unsaved.dirty.contains(index);
+        if takes {
+            self.modified();
+        }
+        takes
+    }
+
     fn page_mkwrite(&self, index: u64) -> vfs::Result<()> {
         self.changeable()?;
         self.shared.throttle(self, 1);

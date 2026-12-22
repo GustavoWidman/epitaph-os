@@ -613,12 +613,17 @@ fn mapped_pages() -> TestResult {
     mapped
         .load_page(1, Nearby::Unknown)
         .map_err(|_| "a page did not load")?;
-    check(!mapped.page_writable(1), "a clean page takes stores")?;
+    check(!mapped.page_stored(1), "a clean page takes stores")?;
     mapped.map_writable().map_err(|_| "mapping failed")?;
     mapped
         .page_mkwrite(1)
         .map_err(|_| "a page takes no stores")?;
     check(mapped.page_writable(1), "a page forgot that it is written")?;
+    let before = mapped.metadata().mtime;
+    check(mapped.page_stored(1), "a dirty page takes no stores")?;
+    let after = mapped.metadata().mtime;
+    let moved = (after.tv_sec, after.tv_nsec) > (before.tv_sec, before.tv_nsec);
+    check(moved, "a store left the time of the file")?;
     mapped
         .with_page(1, false, &mut |page| {
             if let Some(page) = page {
