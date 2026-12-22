@@ -10,7 +10,7 @@ use cases::aio::{self, Context, Iocb};
 use cases::identity::{expect, must};
 use cases::raw::{call, Sys};
 use cases::sys;
-use cases::uring::{enter, Op, Ring, Sqe, Time};
+use cases::uring::{enter, register, Op, Ring, Sqe, Time};
 
 const POLLIN: u32 = 1;
 /// `FUTEX2_SIZE_U32 | FUTEX2_PRIVATE`
@@ -25,6 +25,12 @@ fn pipe() -> (File, File) {
 /// A ring with `count` times `sqe` under way.
 fn with_many(count: u32, sqe: Sqe) -> Ring {
     let ring = Ring::new(4096);
+    fill(&ring, count, sqe);
+    ring
+}
+
+/// Has `ring` do `sqe` `count` times, which has to wait each time.
+fn fill(ring: &Ring, count: u32, sqe: Sqe) {
     let mut left = count;
     while left > 0 {
         let batch = left.min(ring.params.sq_entries);
@@ -32,7 +38,17 @@ fn with_many(count: u32, sqe: Sqe) -> Ring {
         left -= must(ring.submit(), "submit");
     }
     expect(ring.peek(), None, "all of them wait");
-    ring
+}
+
+/// Takes the next `count` results.
+fn take(ring: &Ring, count: u32) {
+    let mut over = 0;
+    while over < count {
+        must(ring.enter(0, 1, enter::GETEVENTS), "wait");
+        while ring.peek().is_some() {
+            over += 1;
+        }
+    }
 }
 
 /// Closes `ring`, and waits for what the thread has to do for it.
@@ -47,13 +63,7 @@ fn polls(count: u32) {
     let poll = Sqe::new(Op::POLL_ADD, 1).on(&reader).op_flags(POLLIN);
     let ring = with_many(count, poll);
     must(writer.write_all(b"x"), "write");
-    let mut over = 0;
-    while over < count {
-        must(ring.enter(0, 1, enter::GETEVENTS), "wait");
-        while ring.peek().is_some() {
-            over += 1;
-        }
-    }
+    take(&ring, count);
     // And those that end with their ring.
     let (reader, _writer) = pipe();
     close(with_many(count, poll.on(&reader)));
@@ -81,6 +91,30 @@ fn futexes(count: u32) {
     close(with_many(count, wait));
 }
 
+/// Jobs that wait for one of a few workers, which wait for good, and are taken
+/// back as their ring is closed.
+fn jobs(count: u32) {
+    let (reader, mut writer) = pipe();
+    let (_out, into) = pipe();
+    let poll = Sqe::new(Op::POLL_ADD, 1).on(&reader).op_flags(POLLIN);
+    let ring = with_many(count, poll);
+    let mut most = [4u32, 4];
+    let address = most.as_mut_ptr() as u64;
+    must(
+        ring.register(register::IOWQ_MAX_WORKERS, address, 2),
+        "have a few workers",
+    );
+    // The requests that end leave their places to those that come, from the
+    // last to the first: so the ring gets to the newest jobs first.
+    must(writer.write_all(b"x"), "write");
+    take(&ring, count);
+    let (empty, _writer) = pipe();
+    let splice = Sqe::new(Op::SPLICE, 2).on(&into).at(u64::MAX, 1);
+    let splice = splice.off(u64::MAX).file_index(empty.as_raw_fd() as u32);
+    fill(&ring, count, splice);
+    close(ring);
+}
+
 fn aio_polls(count: u32) {
     let (reader, mut writer) = pipe();
     let context = Context::new(count);
@@ -106,10 +140,11 @@ fn main() {
         test(count);
         start.elapsed()
     };
-    let tests: [(&str, Test); 4] = [
+    let tests: [(&str, Test); 5] = [
         ("polls", polls),
         ("timeouts", timeouts),
         ("futexes", futexes),
+        ("jobs", jobs),
         ("polls of AIO", aio_polls),
     ];
     for (what, test) in tests {

@@ -12,6 +12,7 @@ pub mod aio;
 pub mod buffers;
 pub mod cancel;
 pub mod entry;
+pub mod jobs;
 pub mod restrict;
 pub mod setup;
 pub mod slots;

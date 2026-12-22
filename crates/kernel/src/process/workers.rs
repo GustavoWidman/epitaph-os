@@ -7,12 +7,14 @@
 //! list of the process's threads, so signals and `/proc` pass them by, but
 //! what they use counts as the process's.
 
-use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
+use alloc::{sync::Arc, vec::Vec};
 use core::{
+    ops::Range,
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     time::Duration,
 };
 
+use ::uring::jobs::Waiting;
 use cred::Cred;
 use spin::Once;
 use vfs::{FdTable, FsContext};
@@ -82,12 +84,47 @@ pub trait Job: Send + Sync {
 
     /// It was taken back before a worker got to it.
     fn withdrawn(self: Arc<Self>);
+
+    /// It waits for a worker as `ticket`, which one that may be taken back
+    /// by itself keeps. Called under a lock.
+    fn waits_as(&self, _ticket: Ticket) {}
+}
+
+/// Which of the jobs that were handed in one is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ticket(u64);
+
+impl Ticket {
+    fn new(at: usize, number: u64) -> Ticket {
+        Ticket(number * CLASSES as u64 + at as u64)
+    }
+
+    /// As one that [`Ticket::number`] returned.
+    pub fn of(number: u64) -> Ticket {
+        Ticket(number)
+    }
+
+    pub fn number(self) -> u64 {
+        self.0
+    }
+
+    /// The index of its class, and its place among the jobs of that.
+    fn place(self) -> (usize, u64) {
+        let classes = CLASSES as u64;
+        ((self.0 % classes) as usize, self.0 / classes)
+    }
 }
 
 struct Item {
     job: Arc<dyn Job>,
     identity: Identity,
 }
+
+/// The bytes that a job takes while it waits, in the nodes of a tree that may
+/// be half empty.
+pub const WAITING_BYTES: u64 = 2 * (size_of::<Item>() + size_of::<u64>()) as u64;
+/// How many jobs are looked at with the lock held.
+const AT_ONCE: usize = 64;
 
 /// A job that a worker is doing.
 struct Running {
@@ -98,7 +135,7 @@ struct Running {
 
 #[derive(Default)]
 struct State {
-    waiting: [VecDeque<Item>; CLASSES],
+    waiting: [Waiting<Item>; CLASSES],
     running: Vec<Running>,
     workers: [u32; CLASSES],
     idle: [u32; CLASSES],
@@ -109,7 +146,7 @@ struct State {
 impl State {
     /// Takes the next job that waits in class `at`, for the idle `worker`.
     fn begin(&mut self, at: usize, worker: &Arc<Task>) -> Option<Item> {
-        let item = self.waiting[at].pop_front()?;
+        let item = self.waiting[at].pop()?;
         self.idle[at] -= 1;
         self.running.push(Running {
             job: item.job.clone(),
@@ -164,7 +201,8 @@ impl Workers {
                 drop(state);
                 return job.withdrawn();
             }
-            state.waiting[at].push_back(Item { job, identity });
+            job.waits_as(Ticket::new(at, state.waiting[at].next_number()));
+            state.waiting[at].push(Item { job, identity });
             let idle = state.idle[at] as usize;
             let limit = self.limits[at].load(Ordering::Relaxed);
             let short = state.waiting[at].len() > idle && state.workers[at] < limit;
@@ -179,27 +217,26 @@ impl Workers {
             // Another worker gets to it, or else nobody does.
             let mut state = self.state.lock();
             state.workers[at] -= 1;
-            let stranded = match state.workers[at] {
-                0 => core::mem::take(&mut state.waiting[at]),
-                _ => VecDeque::new(),
-            };
+            let is_stranded = state.workers[at] == 0;
+            let stranded = 0..state.waiting[at].next_number();
             drop(state);
-            stranded.into_iter().for_each(|item| item.job.withdrawn());
+            if is_stranded {
+                self.take_back(at, stranded, |_| true);
+            }
         }
     }
 
-    /// Takes back `job`, or tells the worker that is at it to stop waiting.
-    /// One that had not begun is the caller's to end.
-    pub fn withdraw(&self, job: &Arc<dyn Job>) -> Withdrawal {
+    /// Takes back `job`, which waits as `ticket` if it does, or tells the
+    /// worker that is at it to stop waiting. One that had not begun is the
+    /// caller's to end.
+    pub fn withdraw(&self, job: &Arc<dyn Job>, ticket: Option<Ticket>) -> Withdrawal {
         let same = |other: &Arc<dyn Job>| core::ptr::addr_eq(Arc::as_ptr(other), Arc::as_ptr(job));
         let mut state = self.state.lock();
-        for waiting in &mut state.waiting {
-            if let Some(at) = waiting.iter().position(|item| same(&item.job)) {
-                let item = waiting.remove(at);
-                drop(state);
-                drop(item);
-                return Withdrawal::Waiting;
-            }
+        let waiting = ticket.map(Ticket::place);
+        if let Some(item) = waiting.and_then(|(at, number)| state.waiting[at].remove(number)) {
+            drop(state);
+            drop(item);
+            return Withdrawal::Waiting;
         }
         match state.running.iter().find(|running| same(&running.job)) {
             Some(running) => {
@@ -234,24 +271,25 @@ impl Workers {
     }
 
     fn give_up(&self, waiting: impl Fn(&Item) -> bool, running: impl Fn(&Running) -> bool) {
-        let mut over = Vec::new();
-        {
-            let mut state = self.state.lock();
-            for queue in &mut state.waiting {
-                let (gone, stay) = core::mem::take(queue)
-                    .into_iter()
-                    .partition(|item| waiting(item));
-                let (gone, stay): (VecDeque<Item>, VecDeque<Item>) = (gone, stay);
-                *queue = stay;
-                over.extend(gone);
-            }
-            state
-                .running
-                .iter()
-                .filter(|one| running(one))
-                .for_each(|one| interrupt(&one.worker));
+        for at in 0..CLASSES {
+            self.take_back(at, 0..u64::MAX, &waiting);
         }
-        over.into_iter().for_each(|item| item.job.withdrawn());
+        let state = self.state.lock();
+        let meant = state.running.iter().filter(|one| running(one));
+        meant.for_each(|one| interrupt(&one.worker));
+    }
+
+    /// Ends the jobs of class `at` that wait with these `numbers` and are
+    /// meant, some at a time.
+    fn take_back(&self, at: usize, mut numbers: Range<u64>, is_meant: impl Fn(&Item) -> bool) {
+        while !numbers.is_empty() {
+            let mut over = Vec::new();
+            numbers = {
+                let mut state = self.state.lock();
+                state.waiting[at].take_among(numbers, AT_ONCE, &is_meant, &mut over)
+            };
+            over.into_iter().for_each(|item| item.job.withdrawn());
+        }
     }
 
     /// The most workers for bounded and for unbounded jobs at once, which
