@@ -475,6 +475,13 @@ impl FileOps for End {
                     }
                     continue;
                 }
+                let has_room = ring.free() > 0;
+                drop(ring);
+                if waited && has_room {
+                    // Another took part of the room that this one woke for.
+                    // The rest may be enough for one with less to write.
+                    head.pass_on(DRAINED, false);
+                }
             }
             if file.nonblocking() {
                 return if written > 0 {
@@ -488,9 +495,9 @@ impl FileOps for End {
                 if ring.readers == 0 || ring.free() >= room_needed {
                     return Some(());
                 }
-                let is_some = ring.free() > 0;
+                let has_room = ring.free() > 0;
                 drop(ring);
-                if is_some {
+                if has_room {
                     // Enough for one with less to write, perhaps.
                     head.pass_on(DRAINED, true);
                 }

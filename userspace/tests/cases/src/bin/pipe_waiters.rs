@@ -4,18 +4,25 @@
 use std::io::{pipe, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 use cases::identity::{expect, must};
 use cases::ipc::{catch, expect_success, until_asleep, Waiting};
-use cases::raw::{call, Sys, EINTR};
-use cases::supervise::{close, put_down, shared};
+use cases::pty::{self, FIONREAD, O_NONBLOCK, O_WRONLY, POLLOUT};
+use cases::raw::{call, Sys, EAGAIN, EINTR};
+use cases::supervise::{close, put_down, shared, PATIENCE};
 use cases::sys::{self, EPIPE};
+use cases::{fail, turns::is_epitaph};
 
 const BLOCK: usize = 4096;
 const WAITERS: usize = 8;
 const ROUNDS: usize = 300;
 /// How many each of a crowd writes.
 const PIECES: usize = 500;
+/// What a pipe holds.
+const CAPACITY: usize = 16 * BLOCK;
+/// How long writers of all sizes go on.
+const TIME: Duration = Duration::from_secs(1);
 
 /// A child that reads `len` bytes at most, and gets `want`.
 fn reader(from: &PipeReader, len: usize, want: usize) -> sys::Pid {
@@ -39,7 +46,7 @@ fn write(to: &PipeWriter, bytes: &[u8]) -> Result<u64, i32> {
 /// A pipe that takes nothing more.
 fn full_pipe() -> (PipeReader, PipeWriter) {
     let (from, mut to) = must(pipe(), "pipe");
-    must(to.write_all(&[0; 16 * BLOCK]), "filling a pipe");
+    must(to.write_all(&[0; CAPACITY]), "filling a pipe");
     (from, to)
 }
 
@@ -187,10 +194,63 @@ fn crowd() {
     expect(sums[1].load(Relaxed), sums[0].load(Relaxed), "what arrived");
 }
 
+/// One writer waits for room for a block, one for room for a few bytes, and
+/// one takes what room it finds without waiting. The reader takes a block only
+/// once nothing more fits, so it needs each that has something that fits.
+fn sizes() {
+    const FEW: usize = 100;
+    const MOST: usize = BLOCK - 2 * FEW;
+    let (from, to) = full_pipe();
+    let path = format!("/proc/self/fd/{}", to.as_raw_fd());
+    let hasty = must(pty::open(&path, O_WRONLY | O_NONBLOCK), "open");
+    let waits = |len: usize| {
+        sys::spawn(|| loop {
+            expect(write(&to, &[1; BLOCK][..len]), Ok(len as u64), "write");
+        })
+    };
+    let writers = [
+        waits(BLOCK),
+        waits(FEW),
+        sys::spawn(|| loop {
+            match pty::write(hasty, &[1; MOST]) {
+                Err(EAGAIN) => std::thread::yield_now(),
+                written => expect(written, Ok(MOST), "write"),
+            }
+        }),
+    ];
+    // Linux gives each write to a full pipe a page of its own, and says when
+    // there is none.
+    let counts_bytes = is_epitaph();
+    let is_full = || match counts_bytes {
+        true => {
+            let held = must(pty::get(from.as_raw_fd(), FIONREAD), "FIONREAD");
+            held as usize + FEW > CAPACITY
+        }
+        false => pty::poll(to.as_raw_fd(), 0) & POLLOUT == 0,
+    };
+    let start = Instant::now();
+    let mut blocks = 0;
+    while start.elapsed() < TIME {
+        let since = Instant::now();
+        while !is_full() {
+            if since.elapsed() > PATIENCE {
+                fail(format!("block {blocks}: a writer sleeps beside its room"));
+            }
+            std::thread::yield_now();
+        }
+        must((&from).read_exact(&mut [0; BLOCK]), "read");
+        blocks += 1;
+    }
+    println!("{blocks} blocks from writers of all sizes");
+    writers.into_iter().for_each(put_down);
+    pty::close(hasty);
+}
+
 fn main() {
     readers();
     writers();
     ends();
     signals();
     crowd();
+    sizes();
 }
