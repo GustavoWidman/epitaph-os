@@ -62,6 +62,19 @@ X /tmp/private-%b
         self.assertTrue(child["mode"]["if_new"] and child["force"])
         self.assertEqual(adjust["kind"], "Adjust")
 
+    def test_exclusions(self):
+        config = self.vendor / "tmp.conf"
+        exclusions = [{"kind": "Exclude", "path": "/tmp/keep-*"}, {"kind": "ExcludeAlone", "path": "/tmp/private-%b"}]
+        for line in ("D! /tmp 1777 root root", "R! /tmp/*"):
+            with self.subTest(line=line):
+                config.write_text(f"x /tmp/keep-*\n{line}\nX /tmp/private-%b - - - 1d\n")
+                remover, *rest = self.compile()["items"]
+                self.assertIn(remover["kind"], ("EmptiedDirectory", "RemoveTree"))
+                self.assertEqual(rest, exclusions)
+        # Nothing is removed below what the other rules name.
+        config.write_text("x /tmp/keep-*\nd /tmp\nr /tmp/lock")
+        self.assertEqual([r["path"] for r in self.compile()["items"]], ["/tmp", "/tmp/lock"])
+
     def test_reject_or_defer_whole_file(self):
         for line in ("k /x", "f~ /x", "d /x 0755 65535", "a /x - - - - u:missing:r", "d /%P", "d /../etc", "b /x"):
             with self.subTest(line=line):
