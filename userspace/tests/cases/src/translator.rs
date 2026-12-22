@@ -53,17 +53,38 @@ pub fn cache_counts(dir: &str, path: &str, args: &[&str]) -> (usize, usize, usiz
 
 pub fn installed(test: impl Fn()) {
     installed_once(|| {
-        const DIR: &str = "/tmp/translator-suite";
-        // These test drivers are single-threaded. Each command inherits
-        // the same environment, including its fork and exec descendants.
-        std::env::remove_var(CACHE);
-        test();
-        make_cache_dir(DIR, 0o700);
-        std::env::set_var(CACHE, DIR);
-        test();
-        test();
-        std::fs::remove_dir_all(DIR).unwrap();
+        uncached(&test);
+        cached(&test);
     });
+}
+
+// These test drivers are single-threaded. Each command inherits the same
+// environment, including its fork and exec descendants.
+pub fn uncached(test: impl Fn()) {
+    std::env::remove_var(CACHE);
+    test();
+}
+
+/// Runs `test` with an empty cache, then with what that left in it.
+pub fn cached(test: impl Fn()) {
+    const DIR: &str = "/tmp/translator-suite";
+    make_cache_dir(DIR, 0o700);
+    std::env::set_var(CACHE, DIR);
+    test();
+    test();
+    std::fs::remove_dir_all(DIR).unwrap();
+}
+
+/// Runs foreign coreutils and bash, with a program that takes the place of
+/// the shell.
+pub fn dynamic() {
+    let command = |name: &str, args: &[&str]| run(&format!("/nix/profile/bin/{name}"), args);
+    assert_eq!(command("printf", &["%08x", "42"]), b"0000002a");
+    let script = "printf '%s ' \"$((6 * 7))\"; exec /nix/profile/bin/uname -m";
+    assert_eq!(
+        command("bash", &["--norc", "-c", script]),
+        format!("42 {FOREIGN}\n").as_bytes()
+    );
 }
 
 pub fn installed_once(test: impl FnOnce()) {
