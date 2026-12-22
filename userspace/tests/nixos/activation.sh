@@ -23,7 +23,9 @@ if [ "$(cat /etc/test-suite)" = nixos ]; then
     grep -q '/perl' /activation-interpreters
     test "$(cat /run/activation-checked)" = clean
     test -f /run/current-system/epitaph-unit-scripts
-    systemctl cat nginx.service | grep -Eq '^ExecStartPre=/nix/store/[^/]+/bin/nginx -c .* -t$'
+    script='^ExecStartPre=/nix/store/[^/]+-unit-script-nginx-pre-start/bin/nginx-pre-start$'
+    line=$(grep -nE "$script" /etc/systemd/system/nginx.service | cut -d: -f1)
+    test -f "/etc/systemd/system/.epitaph-programs/nginx.service/$line.json"
 
     # A completed oneshot has no current PID either way. ExecMainPID
     # remembers even a short-lived command after it exits.

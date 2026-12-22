@@ -17,7 +17,6 @@ class Run:
     line: int
     replace: bool = False
     ignore_failure: bool = False
-    assigned: frozenset[str] = frozenset()
     redirects: list = field(default_factory=list)
 
 
@@ -321,8 +320,7 @@ def echo(args):
 
 
 class Evaluator:
-    def __init__(self, environment, coreutils, options, runtime):
-        self.runtime = runtime
+    def __init__(self, environment, coreutils, options):
         self.depth = 0
         self.environment = environment
         self.coreutils = coreutils
@@ -416,8 +414,6 @@ class Evaluator:
                 for inner in part.get("Parts", []):
                     if inner["Type"] == "Lit":
                         piece = inner.get("Value", "")
-                        if not self.runtime and ("!" in piece or not re.fullmatch(r'(?:[^\\]|\\["$`\\])*', piece)):
-                            raise Keep("expansion or escape in double quotes")
                         piece = re.sub(r'\\(["$`\\])', r'\1', piece)
                     else:
                         piece = self.expand(inner, True)
@@ -449,13 +445,12 @@ class Evaluator:
 
     def assign(self, arg):
         name = arg["Name"]["Value"]
-        if self.runtime and (self.program or self.depth):
+        if self.program or self.depth:
             raise Keep("assignment after a run or inside a runtime branch")
         if arg.get("Append") or "Index" in arg or name in self.empty_arrays:
             raise Keep("complex assignment")
         if (name in SPECIAL or name in INHERITED or name.startswith(("BASH_", "LC_", "MONITOR_",
-                "TRIGGER_", "CPU_PRESSURE_", "IO_PRESSURE_", "MEMORY_PRESSURE_"))
-                or (not self.runtime and self.environment(name, assigning=True) is not None)):
+                "TRIGGER_", "CPU_PRESSURE_", "IO_PRESSURE_", "MEMORY_PRESSURE_"))):
             raise Keep(f"assignment to environment or shell variable {name}")
         if "Array" in arg:
             if arg["Array"].get("Elems") or name in self.variables:
@@ -500,7 +495,7 @@ class Evaluator:
         cmd = simple(dict(stmt, Negated=False))
         words = self.test_words(cmd)
         negate = stmt.get("Negated", False)
-        if self.runtime and cmd["Type"] == "CallExpr":
+        if cmd["Type"] == "CallExpr":
             if len(words) == 3 and words[0] == "!" and words[1].startswith("-"):
                 negate = not negate
                 words = words[1:]
@@ -637,17 +632,17 @@ class Evaluator:
 
     def statement(self, stmt):
         line = stmt["Pos"]["Line"]
-        cmd = simple(stmt, self.runtime)
+        cmd = simple(stmt, True)
         if cmd.get("Type") == "IfClause":
             self.conditional(cmd)
             return
         ignore = cmd.get("Type") == "BinaryCmd"
         if ignore:
             if (cmd["Op"] != "||" or literals(cmd["Y"]) not in (["true"], [":"])
-                    or simple(cmd["X"], self.runtime).get("Type") != "CallExpr"):
+                    or simple(cmd["X"], True).get("Type") != "CallExpr"):
                 raise Keep("pipeline or control operator")
             stmt = cmd["X"]
-            cmd = simple(stmt, self.runtime)
+            cmd = simple(stmt, True)
         redirects = self.redirects(stmt)
         if cmd.get("Type") == "DeclClause" and cmd["Variant"]["Value"] == "declare":
             args = cmd.get("Args", [])
@@ -673,7 +668,7 @@ class Evaluator:
             if redirects:
                 self.program.append(Run([":", ""], line, ignore_failure=ignore, redirects=redirects))
             return
-        if self.runtime and words[0] == "echo":
+        if words[0] == "echo":
             output = echo(words[1:])
             self.program.append(Run(["echo", output], line, ignore_failure=ignore, redirects=redirects))
             return
@@ -691,8 +686,7 @@ class Evaluator:
             raise Keep(f"builtin or keyword {words[0]}")
         if any(ord(c) < 32 and c != "\t" for word in words for c in word):
             raise Keep("control character")
-        assigned = frozenset(self.variables.keys() | self.empty_arrays)
-        self.program.append(Run(words, line, replace, ignore, assigned, redirects))
+        self.program.append(Run(words, line, replace, ignore, redirects))
 
     def sequence(self, stmts):
         for stmt in stmts:
@@ -706,10 +700,10 @@ class Evaluator:
                 raise Keep(f"{error} at line {stmt['Pos']['Line']}") from error
 
 
-def evaluate(text, shell, environment, coreutils, runtime=False):
+def evaluate(text, shell, environment, coreutils):
     try:
         stmts, options = parse(text, shell)
-        evaluator = Evaluator(environment, coreutils, options, runtime)
+        evaluator = Evaluator(environment, coreutils, options)
         evaluator.sequence(stmts)
         return evaluator
     except (KeyError, IndexError, TypeError, AttributeError, RecursionError, ValueError):

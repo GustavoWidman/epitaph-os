@@ -9,8 +9,12 @@ for unit in program-bounding program-ambient program-secure program-pam program-
     systemctl cat "$unit.service" > /tmp/program-unit
     grep -E '^ExecStart=/nix/store/[^/]+-unit-script-' /tmp/program-unit
     if [ "$suite" = nixos ]; then
-        name=$(sed -n 's/^X-Epitaph-Program=//p' /tmp/program-unit | head -n 1)
-        test -f "/etc/systemd/system/$name"
+        # The unit is as NixOS wrote it. The program is beside it, under
+        # the number of the line.
+        if grep X-Epitaph /tmp/program-unit; then exit 1; fi
+        units=/etc/systemd/system
+        line=$(grep -nE '^ExecStart=/nix/store/[^/]+-unit-script-' "$units/$unit.service" | head -n 1 | cut -d: -f1)
+        test -f "$units/.epitaph-programs/$unit.service/$line.json"
         report=/run/current-system/epitaph-unit-scripts
         test -f "$report"
         if grep "^$unit " "$report"; then exit 1; fi

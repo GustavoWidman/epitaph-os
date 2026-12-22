@@ -1,5 +1,7 @@
-# Rewrite the output of generateUnits once, before /etc, the snapshot and
-# the dependency check consume it. Leave user and initrd units alone.
+# Add service programs to the output of generateUnits once, before /etc, the
+# snapshot and the dependency check consume it. The units themselves stay
+# byte for byte as NixOS wrote them, because a switch restarts a service
+# whose unit has changed. Leave user and initrd units alone.
 { config, lib, pkgs, ... }:
 let
   enabled = config.boot.epitaph.compiled.enable;
@@ -12,12 +14,12 @@ let
       outputs = [ "out" "report" ];
     } ''
       cp -R ${source} "$out"
-      chmod -R u+w "$out"
+      chmod u+w "$out"
       ${lib.concatMapStrings (name: ''
         cp ${./. + "/${name}.py"} ${name}.py
       '') (import ./script-modules.nix)}
-      python3 unit_scripts.py "$out" ${pkgs.runtimeShell} \
-        ${closure}/store-paths ${pkgs.coreutils}/bin/true "$report"
+      python3 unit_scripts.py ${source} "$out" ${pkgs.runtimeShell} \
+        ${closure}/store-paths ${pkgs.coreutils}/bin "$report"
     '';
 in
 {

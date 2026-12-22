@@ -1,4 +1,4 @@
-"""Replace the shell scripts of services in a compiled system unit tree."""
+"""Compile the shell scripts of services to programs beside their units."""
 
 from collections import defaultdict
 import json
@@ -7,7 +7,7 @@ import re
 import shlex
 import sys
 
-from job_script import INHERITED, Branch, Keep, SHELL_CONTROLS, evaluate
+from job_script import INHERITED, Branch, Keep, evaluate
 from iptables_rules import VERSION
 from service_batches import CONTROLS, batches, changes_iptables
 from service_program import bounded, compile_program
@@ -39,14 +39,11 @@ def setting_words(settings, key):
             raise Keep(f"invalid {key}=")
 
 
-def unit_value(settings, name, assigning=False):
+def unit_value(settings, name):
     for key in ("EnvironmentFile", "PAMName"):
         if settings.get(key):
             raise Keep(f"{key}= may change {name}")
-    unset = set(setting_words(settings, "UnsetEnvironment"))
-    if assigning and name in unset:
-        return None
-    if any(word.partition("=")[0] == name for word in unset):
+    if any(word.partition("=")[0] == name for word in setting_words(settings, "UnsetEnvironment")):
         raise Keep(f"UnsetEnvironment= may change {name}")
     if name in setting_words(settings, "PassEnvironment"):
         raise Keep(f"PassEnvironment= may change {name}")
@@ -140,17 +137,6 @@ class Closure:
         raise Keep("command missing from PATH")
 
 
-def quote(word, literal):
-    # Specifiers are expanded even inside quotes. The ':' prefix disables
-    # variable expansion, in which case doubling '$' would pass two dollars.
-    word = word.replace("%", "%%")
-    if not literal:
-        word = word.replace("$", "$$")
-    if re.fullmatch(r"[a-zA-Z0-9_./+=:@!-]+", word):
-        return word
-    return '"' + word.replace("\\", "\\\\").replace('"', '\\"').replace("\t", "\\t") + '"'
-
-
 def lookup(closure, name, path, required):
     """Find a command in a search path which the script has set."""
     if not re.fullmatch(r"[\w/.:+=@-]*", path, re.ASCII):
@@ -163,19 +149,13 @@ def lookup(closure, name, path, required):
     return closure.resolve(name, {"Environment": ["PATH=" + ":".join(entries)]})
 
 
-def convert(text, shell, closure, settings, key, flags, *, runtime=False):
-    for directive in (() if runtime else ("Environment", "PassEnvironment")):
-        for word in setting_words(settings, directive):
-            name = word.partition("=")[0]
-            if name in SHELL_CONTROLS or name.startswith(("BASH_FUNC_", "BASH_ARRAY_", "BASH_ASSOC_")):
-                raise Keep("custom shell environment")
-
+def convert(text, shell, closure, settings):
     required = {}
 
     def resolve(name, path=None):
         if path is not None and "/" not in name:
             return lookup(closure, name, path, required)
-        if not runtime or "/" in name:
+        if "/" in name:
             return closure.resolve(name, settings)
         try:
             unit_value(settings, "PATH")
@@ -194,12 +174,8 @@ def convert(text, shell, closure, settings, key, flags, *, runtime=False):
         path = Path(resolve(name, path))
         return closure.coreutils is not None and path == closure.coreutils / path.name
 
-    def environment(name, assigning=False):
-        return unit_value(settings, name, assigning)
-
-    if not runtime:
-        evaluator = evaluate(text, shell, environment, coreutils)
-        return lower(evaluator.program, closure, settings, key, flags)
+    def environment(name):
+        return unit_value(settings, name)
 
     def steps(program):
         result = []
@@ -222,7 +198,7 @@ def convert(text, shell, closure, settings, key, flags, *, runtime=False):
         return result
 
     try:
-        evaluator = evaluate(text, shell, environment, coreutils, True)
+        evaluator = evaluate(text, shell, environment, coreutils)
         if evaluator.empty_arrays and evaluator.empty_arrays.difference(setting_words(settings, "UnsetEnvironment")):
             raise Keep("assignment may export an array")
     except Keep:
@@ -270,42 +246,6 @@ def batched(program, closure, settings):
     return bindings, result, {**(checks[0] if checks else {}), **dict.fromkeys(sorted(CONTROLS), False)}
 
 
-def lower(program, closure, settings, key, flags):
-    result = []
-    for run in program:
-        # Even an ordinary assignment keeps the export attribute if the
-        # manager supplied a variable of the same name. Exec directives
-        # cannot express that conditional environment change. Only a bare
-        # name in UnsetEnvironment= guarantees its absence for the wrapper.
-        if run.assigned:
-            possible = run.assigned.difference(setting_words(settings, "UnsetEnvironment"))
-            if possible:
-                raise Keep(f"assignment may export {min(possible)} at line {run.line}")
-        name, *args = run.argv
-        path = closure.resolve(name, settings)
-        if "$" in path:
-            raise Keep("dollar in executable path")
-        # Bash passes the spelling used in the script as argv[0], including
-        # when it looked up a bare command in PATH.
-        prefixes = "-" + flags if run.ignore_failure and "-" not in flags else flags
-        if "@" in flags or path != name:
-            if "@" not in prefixes:
-                prefixes += "@"
-            args.insert(0, name)
-        result.append(" ".join(quote(w, ":" in flags) for w in [prefixes + path, *args]))
-
-    if len(result) > 1 and ("-" in flags or settings.get("SuccessExitStatus")):
-        raise Keep("failure could continue a set -e script")
-    if key == "ExecStart" and len(result) != 1 and settings.get("Type") != ["oneshot"]:
-        raise Keep("Type=oneshot required without exactly one start")
-    if key == "ExecStart" and result and not (len(program) == 1 and program[0].replace):
-        if settings.get("KillMode", ["control-group"]) != ["control-group"]:
-            raise Keep("KillMode depends on the shell PID")
-        if settings.get("Type", ["simple"]) not in (["oneshot"], ["simple"], ["exec"]):
-            raise Keep("service type depends on the shell PID")
-    return result
-
-
 def module_script(value, shell, closure):
     """Whether this runs a script which a module has written to its own
     package, with errexit in the first line."""
@@ -334,12 +274,12 @@ def wrapper(value, phase, closure):
         raise Keep("missing argv[0]")
     if not closure.executable(path):
         raise Keep("missing wrapper")
-    return flags, path.read_bytes().decode()
+    return path.read_bytes().decode()
 
 
-# The loader checks the complete installed fragment, including the path of
-# the program and the exact position of its wrapper. This also binds PATH
-# and any environment values used during partial evaluation.
+# The loader checks the complete fragment and the line of the wrapper.
+# This also binds PATH and any environment values used during partial
+# evaluation.
 def encode(fragment, line, program):
     data = json.dumps([1, fragment, line, *program], ensure_ascii=False, separators=(",", ":"))
     if len(data.encode()) > 64 * 1024:
@@ -347,12 +287,15 @@ def encode(fragment, line, program):
     return data
 
 
-def rewrite(text, shell, closure, noop, blocked=None, programs=None):
-    lines = text.splitlines(keepends=True)
+def compile_unit(text, shell, closure, blocked=None):
+    """The programs for the scripts of a unit, by the line of each script,
+    and the scripts that stay in Bash, with the reason."""
+    # The loader counts line feeds alone.
+    lines = text.split("\n")
     settings = defaultdict(list)
     wrappers = {}
     section = ""
-    for index, line in enumerate(lines):
+    for number, line in enumerate(lines, 1):
         line = line.strip()
         if line.endswith("\\"):
             blocked = "continued unit directive"
@@ -368,117 +311,70 @@ def rewrite(text, shell, closure, noop, blocked=None, programs=None):
                 blocked = "command list reset"
             settings[key].clear()
         if key in PHASES and ("-unit-script-" in value or module_script(value, shell, closure)):
-            wrappers[index] = key, value
+            wrappers[number] = key, value
 
-    pending = {}
+    programs = {}
     kept = []
-    empty_start = None
-    for index, (key, value) in wrappers.items():
+    for number, (key, value) in wrappers.items():
         try:
             if blocked:
                 raise Keep(blocked)
-            flags, script = wrapper(value, PHASES[key], closure)
-            try:
-                result = convert(script, shell, closure, settings, key, flags)
-            except Keep as direct:
-                if programs is None:
-                    raise
-                program = convert(script, shell, closure, settings, key, flags, runtime=True)
-                if not any(program):
-                    raise direct
-                pending[index] = programs / f"{index}.json", program
-                continue
-            # A process for each command takes longer than a batch.
-            if programs and key.startswith("ExecStart") and sum("/iptables" in c or "/ip6tables" in c for c in result) > 2:
+            script = wrapper(value, PHASES[key], closure)
+            program = convert(script, shell, closure, settings)
+            data = None
+            # The rules are there on a reload or a stop.
+            if key.startswith("ExecStart"):
                 try:
-                    program = convert(script, shell, closure, settings, key, flags, runtime=True)
-                    if batched(program, closure, settings) is not program:
-                        pending[index] = programs / f"{index}.json", program
-                        continue
+                    data = encode(text, number, batched(program, closure, settings))
                 except Keep:
                     pass
-            if not result:
-                settings[key].remove(value)
-                if key == "ExecStart":
-                    empty_start = index, flags
-            lines[index] = "".join(f"{key}={command}\n" for command in result)
+            programs[number] = data or encode(text, number, program)
         except (OSError, UnicodeError):
             kept.append((PHASES[key], "unreadable wrapper"))
         except Keep as error:
             kept.append((PHASES[key], str(error)))
-
-    # Both managers reject a service with neither a start nor a stop.
-    # A stop alone is valid only for oneshots that remain active.
-    if empty_start:
-        index, flags = empty_start
-        stop_only = (settings["Type"] == ["oneshot"]
-                     and settings["RemainAfterExit"] in (["yes"], ["true"], ["1"])
-                     and settings["ExecStop"])
-        if not stop_only and not settings["ExecStart"]:
-            argv0 = " true" if "@" in flags else ""
-            lines[index] = f"ExecStart={flags}{noop}{argv0}\n"
-    if pending:
-        updated = lines.copy()
-        positions = {}
-        line = 1
-        for index, original in enumerate(lines):
-            if index in pending:
-                # Relative to the directory of the units. With its store path a
-                # change to any unit would change this one too, and a switch
-                # would restart it.
-                path = "/".join(pending[index][0].parts[-3:])
-                positions[index] = line
-                updated[index] = original.rstrip("\n") + f"\nX-Epitaph-Program={path}\n"
-            line += updated[index].count("\n")
-        fragment = "".join(updated)
-        try:
-            for index, (path, program) in pending.items():
-                try:
-                    # The rules are there on a reload or a stop.
-                    start = wrappers[index][0].startswith("ExecStart")
-                    data = encode(fragment, positions[index],
-                                  batched(program, closure, settings) if start else program)
-                except Keep:
-                    data = encode(fragment, positions[index], program)
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(data)
-            return fragment, kept
-        except (OSError, UnicodeError, Keep) as error:
-            for index in pending:
-                kept.append((PHASES[wrappers[index][0]], str(error)))
-    return "".join(lines), kept
+    return programs, kept
 
 
-def compile_units(root, shell, closure, noop, report):
+def compile_units(source, root, shell, closure, report):
+    """Put the programs for the units of source into root, a copy of it. A
+    switch restarts a service whose unit has changed, so the units
+    themselves stay as they are."""
     # generateUnits links the fragments and makes relative aliases and
-    # dependency links. Replace just the fragment, never its store target.
-    fragments = sorted(root.glob("*.service")) + sorted(root.glob("*.service.d/*.conf"))
+    # dependency links.
+    fragments = sorted(source.glob("*.service")) + sorted(source.glob("*.service.d/*.conf"))
     for path in fragments:
         if path.is_symlink() and not path.readlink().is_absolute():
             continue
         if not closure.contains(path.resolve()) or not path.is_file():
             continue
-        data = path.read_bytes()
         name = path.stem if path.suffix == ".service" else path.parent.name.removesuffix(".service.d")
         # A drop-in can change Type, PATH or which commands are reset.
         blocked = None
-        if (path.suffix == ".conf" or (root / "service.d").exists()
-                or (root / f"{name}.service.d").exists()
-                or any((root / f"{name[:i + 1]}.service.d").exists()
+        if (path.suffix == ".conf" or (source / "service.d").exists()
+                or (source / f"{name}.service.d").exists()
+                or any((source / f"{name[:i + 1]}.service.d").exists()
                        for i, c in enumerate(name) if c in "-@")):
             blocked = "unit has drop-ins"
-        text = data.decode("utf-8", "surrogateescape")
-        programs = root / ".epitaph-programs" / path.name
-        updated, kept = rewrite(text, shell, closure, noop, blocked, programs)
+        data = path.read_bytes()
+        try:
+            data.decode()
+        except UnicodeError:
+            blocked = "unit is not UTF-8"
+        programs, kept = compile_unit(data.decode("utf-8", "surrogateescape"), shell, closure, blocked)
+        if programs and (root / path.relative_to(source)).read_bytes() != data:
+            programs = {}
+            kept.append(("unit", "the copy differs from its source"))
         for phase, reason in kept:
             print(f"{name} {phase}: {reason}", file=report)
-        if updated != text:
-            path.unlink()
-            path.write_bytes(updated.encode("utf-8", "surrogateescape"))
+        directory = root / ".epitaph-programs" / path.name
+        for number, program in programs.items():
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / f"{number}.json").write_text(program)
 
 
 if __name__ == "__main__":
-    root, shell, paths, noop, report = sys.argv[1:]
+    source, root, shell, paths, coreutils, report = sys.argv[1:]
     with open(report, "w") as output:
-        closure = Closure(Path(paths).read_text().splitlines(), Path(noop).parent)
-        compile_units(Path(root), shell, closure, noop, output)
+        closure = Closure(Path(paths).read_text().splitlines(), Path(coreutils))
+        compile_units(Path(source), Path(root), shell, closure, output)

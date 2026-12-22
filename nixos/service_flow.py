@@ -34,7 +34,7 @@ class Flow(Tests):
 
     def __init__(self, text, environment, coreutils, options, resolve, shell, numeric=True):
         super().__init__(lambda name: environment(name, required_value="nounset" in self.options),
-                         lambda name: coreutils(name, self.search_path()), Settings(options), True)
+                         lambda name: coreutils(name, self.search_path()), Settings(options))
         self.text = self.script = text.encode()
         self.resolve = lambda name: resolve(name, self.search_path())
         self.shell = shell

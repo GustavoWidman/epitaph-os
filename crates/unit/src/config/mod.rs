@@ -536,12 +536,14 @@ impl Unit {
         Self::parse_with_programs(name, fragment, drop_ins, host, &|_| None)
     }
 
+    /// `program` gives the service program for the script on a line of the
+    /// fragment.
     pub(crate) fn parse_with_programs(
         name: Name,
         fragment: Option<&Source>,
         drop_ins: &[Source],
         host: &Host,
-        read: &dyn Fn(&str) -> Option<String>,
+        program: &dyn Fn(usize) -> Option<String>,
     ) -> Unit {
         let mut unit = Unit::empty(name.clone());
         unit.transient =
@@ -556,7 +558,7 @@ impl Unit {
             },
         };
         for source in fragment.into_iter().chain(drop_ins) {
-            unit.read(source, &scope, read);
+            unit.read(source, &scope, program);
         }
         unit.resources.settle(name.kind(), host);
         unit.check();
@@ -567,8 +569,7 @@ impl Unit {
         &mut self,
         source: &Source,
         assignment: &file::Assignment,
-        path: &str,
-        read: &dyn Fn(&str) -> Option<String>,
+        program: &dyn Fn(usize) -> Option<String>,
     ) {
         let Body::Service(service) = &mut self.body else {
             return;
@@ -577,9 +578,6 @@ impl Unit {
             .commands(&assignment.key)
             .and_then(|list| list.last_mut())
         else {
-            return;
-        };
-        let Some(path) = program::locate(path, &source.path) else {
             return;
         };
         if !program::store_path(&command.program)
@@ -594,12 +592,17 @@ impl Unit {
         {
             return;
         }
-        command.script = read(&path)
+        command.script = program(assignment.line)
             .and_then(|data| program::Program::decode(&data, &source.text, assignment.line))
             .map(std::rc::Rc::new);
     }
 
-    fn read(&mut self, source: &Source, scope: &Scope<'_>, read: &dyn Fn(&str) -> Option<String>) {
+    fn read(
+        &mut self,
+        source: &Source,
+        scope: &Scope<'_>,
+        program: &dyn Fn(usize) -> Option<String>,
+    ) {
         let (assignments, malformed) = file::parse(&source.text);
         let mut notices = Vec::new();
         for line in malformed {
@@ -620,8 +623,7 @@ impl Unit {
             ]
             .iter()
             .any(|dir| std::path::Path::new(&source.path).starts_with(dir));
-        let mut assignments = assignments.into_iter().peekable();
-        while let Some(assignment) = assignments.next() {
+        for assignment in assignments {
             let key = assignment.key.as_str();
             let section = assignment.section.as_str();
             let outcome = match section {
@@ -655,14 +657,9 @@ impl Unit {
             };
             let (kind, text) = match outcome {
                 Ok(Outcome::Applied) => {
+                    // A drop-in can change what the script was compiled for.
                     if section == "Service" && self.drop_ins.is_empty() && key.starts_with("Exec") {
-                        if let Some(next) = assignments.peek().filter(|next| {
-                            next.key == "X-Epitaph-Program"
-                                && next.section == section
-                                && next.line == assignment.line + 1
-                        }) {
-                            self.attach_program(source, &assignment, &next.value, read);
-                        }
+                        self.attach_program(source, &assignment, program);
                     }
                     continue;
                 }

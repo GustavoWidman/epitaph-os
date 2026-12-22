@@ -2,6 +2,9 @@
 
 mod common;
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use common::Tree;
 use unit::config::exec::{Credential, DirectoryKind, Privileges, Stream, ALL_CAPABILITIES};
 use unit::config::service::{KillMode, NotifyAccess, Type};
@@ -9,6 +12,7 @@ use unit::config::socket::{Address, Listen};
 use unit::config::{Body, Dep, Load, NoticeKind, Unit};
 use unit::defaults::Barriers;
 use unit::generate::{self, Generated};
+use unit::load::{Files, Loader, SEARCH_PATH};
 use unit::name::Name;
 use unit::value::{MINUTE, SEC};
 
@@ -999,59 +1003,205 @@ fn fstab_dependencies_distinguish_devices_from_mounts() {
     );
 }
 
-#[test]
-fn a_service_program_belongs_to_one_unchanged_wrapper() {
-    let path = "/nix/store/units/.epitaph-programs/app.service/1.json";
-    let wrapper = "/nix/store/pkg-unit-script-app-start/bin/app-start";
-    let text = format!(
-        "[Service]\nType=oneshot\nExecStart=/before\nExecStart=-{wrapper}\nX-Epitaph-Program={path}\n"
-    );
-    let tree = Tree::units(&[("app.service", &text)]);
-    let attached = || {
-        let unit = tree.loader().load(&Name::new("app.service"));
-        let start = &service(&unit).start;
-        assert!(start[0].script.is_none());
-        start[1].script.is_some()
-    };
-    assert!(!attached());
-    let fragment = unit::json::Value::String(text.clone()).encode();
-    tree.file(path, &format!("[1,{fragment},4,{{}},[]]"));
-    assert!(attached());
-    tree.unit("app.service", &text.replace("=-", "="));
-    assert!(!attached());
+const SCRIPT: &str = "/nix/store/pkg-unit-script-app-start/bin/app-start";
+
+/// Puts a program beside a unit, for the text and the line that it records.
+fn add_program(tree: &Tree, unit: &str, line: usize, text: &str, steps: &str) {
+    let text = unit::json::Value::String(text.into()).encode();
     tree.unit(
-        "app.service",
-        &text.replace("Type=", "Environment=x=y\nType="),
+        &format!(".epitaph-programs/{unit}/{line}.json"),
+        &format!("[1,{text},{line},{{}},{steps}]"),
     );
-    assert!(!attached());
-    tree.unit("app.service", &text);
-    tree.unit("app.service.d/local.conf", "[Service]\nEnvironment=x=other");
-    assert!(!attached());
 }
 
 #[test]
-fn a_service_program_may_be_named_from_the_directory_of_its_unit() {
-    let wrapper = "/nix/store/pkg-unit-script-app-start/bin/app-start";
-    for (path, file, accepted) in [
-        (".programs/app/1.json", ".programs/app/1.json", true),
-        ("./1.json", "1.json", false),
-        (".programs/../1.json", "1.json", false),
-        (".programs//1.json", ".programs/1.json", false),
-        ("/etc/systemd/system/1.json", "1.json", false),
+fn a_service_program_belongs_to_one_unchanged_wrapper() {
+    let text = format!("[Service]\nType=oneshot\nExecStart=/before\nExecStart=-{SCRIPT}\n");
+    let tree = Tree::units(&[("app.service", &text)]);
+    let attached = || {
+        let unit = tree.load("app.service");
+        let start = &service(&unit).start;
+        assert!(start[0].script.is_none());
+        assert_eq!(start[1].program, SCRIPT);
+        start[1].script.is_some()
+    };
+    assert!(!attached());
+    add_program(&tree, "other.service", 4, &text, "[]");
+    assert!(!attached());
+    add_program(&tree, "app.service", 3, &text, "[]");
+    assert!(!attached());
+    add_program(&tree, "app.service", 4, &text, "[]");
+    assert!(attached());
+    for (from, to) in [
+        ("=-", "="),
+        ("Type=", "Environment=x=y\nType="),
+        ("Type=", "Environment=x=y\n\nType="),
+        ("bin/app-start\n", "bin/app-start\\\n\n"),
     ] {
-        let text = format!("[Service]\nExecStart={wrapper}\nX-Epitaph-Program={path}\n");
+        tree.unit("app.service", &text.replacen(from, to, 1));
+        assert!(!attached(), "{to:?}");
+    }
+    tree.unit("app.service", &text);
+    assert!(attached());
+}
+
+#[test]
+fn a_changed_service_does_not_run_its_program() {
+    let text = format!("[Service]\nExecStart={SCRIPT}\n");
+    for (path, change, runs) in [
+        // What `systemctl edit --runtime` and `set-property` write.
+        (
+            "/run/systemd/system/app.service.d/override.conf",
+            "ExecStart=\nExecStart=/bin/other",
+            "/bin/other",
+        ),
+        (
+            "/run/systemd/system/app.service.d/override.conf",
+            "ExecStartPre=/bin/other",
+            SCRIPT,
+        ),
+        (
+            "/run/systemd/system.control/app.service.d/50-Nice.conf",
+            "Nice=1",
+            SCRIPT,
+        ),
+        ("/run/systemd/system/service.d/all.conf", "Nice=1", SCRIPT),
+        // The same command again. Only the original line has a program.
+        (
+            "/run/systemd/system/app.service.d/override.conf",
+            "ExecStart=\nExecStart=@script@",
+            SCRIPT,
+        ),
+        // A whole file in front of the one with the programs.
+        (
+            "/run/systemd/system.control/app.service",
+            "ExecStart=@script@",
+            SCRIPT,
+        ),
+        (
+            "/run/systemd/transient/app.service",
+            "ExecStart=/bin/other",
+            "/bin/other",
+        ),
+    ] {
         let tree = Tree::units(&[("app.service", &text)]);
-        let exec = r#"["exec","/nix/store/tool",["tool"]]"#;
-        let fragment = unit::json::Value::String(text).encode();
-        tree.unit(file, &format!("[1,{fragment},2,{{}},[{exec}]]"));
-        let unit = tree.loader().load(&Name::new("app.service"));
-        assert_eq!(service(&unit).start[0].script.is_some(), accepted, "{path}");
+        add_program(&tree, "app.service", 2, &text, "[]");
+        let command = |present| {
+            let unit = tree.load("app.service");
+            let [command] = service(&unit).start.as_slice() else {
+                panic!("{path}: {change}");
+            };
+            assert_eq!(command.script.is_some(), present, "{path}: {change}");
+            command.program.clone()
+        };
+        assert_eq!(command(true), SCRIPT);
+        tree.file(
+            path,
+            &format!("[Service]\n{}\n", change.replace("@script@", SCRIPT)),
+        );
+        assert_eq!(command(false), runs);
+        tree.remove(path);
+        assert_eq!(command(true), SCRIPT);
     }
 }
 
 #[test]
+fn a_file_behind_the_one_with_a_program_changes_nothing() {
+    let text = format!("[Service]\nExecStart={SCRIPT}\n");
+    let tree = Tree::units(&[("app.service", &text)]);
+    add_program(&tree, "app.service", 2, &text, "[]");
+    tree.file(
+        "/run/systemd/system/app.service",
+        "[Service]\nExecStart=/bin/other\n",
+    );
+    assert!(service(&tree.load("app.service")).start[0].script.is_some());
+}
+
+#[test]
+fn an_unknown_key_names_no_program() {
+    // Generations made by other versions may carry this key.
+    let path = ".epitaph-programs/app.service/1.json";
+    let text = format!("[Service]\nExecStart={SCRIPT}\nX-Epitaph-Program={path}\n");
+    let tree = Tree::units(&[("app.service", &text)]);
+    let fragment = unit::json::Value::String(text.clone()).encode();
+    tree.unit(path, &format!("[1,{fragment},2,{{}},[]]"));
+    let unit = tree.load("app.service");
+    assert!(service(&unit).start[0].script.is_none());
+    assert!(unit.notices.is_empty());
+}
+
+#[test]
+fn programs_of_templates_belong_to_their_instances() {
+    let text = format!("[Service]\nExecStart={SCRIPT}\n");
+    let tree = Tree::units(&[("app@.service", &text), ("app@own.service", &text)]);
+    add_program(&tree, "app@.service", 2, &text, "[]");
+    let attached = |name| service(&tree.load(name)).start[0].script.is_some();
+    assert!(attached("app@one.service"));
+    assert!(!attached("app@own.service"));
+}
+
+/// Files that count each time the loader looks for a program.
+struct Watched {
+    tree: Tree,
+    looks: Rc<RefCell<Vec<String>>>,
+}
+
+impl Watched {
+    fn note(&self, kind: &str, path: &str) {
+        if let Some((_, rest)) = path.split_once("/.epitaph-programs") {
+            self.looks.borrow_mut().push(format!("{kind} {rest}"));
+        }
+    }
+}
+
+impl Files for Watched {
+    fn read(&self, path: &str) -> Option<String> {
+        self.note("read", path);
+        self.tree.read(path)
+    }
+
+    fn list(&self, path: &str) -> Vec<String> {
+        self.note("list", path);
+        self.tree.list(path)
+    }
+
+    fn link(&self, path: &str) -> Option<String> {
+        self.note("link", path);
+        Files::link(&self.tree, path)
+    }
+
+    fn stamp(&self, path: &str) -> u128 {
+        self.tree.stamp(path)
+    }
+}
+
+#[test]
+fn units_without_programs_cost_no_lookup() {
+    let text = format!("[Service]\nType=oneshot\nExecStart={SCRIPT}\nExecStart={SCRIPT}\n");
+    let tree = Tree::units(&[
+        ("a.service", &text),
+        ("b.service", &text),
+        ("c.service", &text),
+    ]);
+    add_program(&tree, "a.service", 4, &text, "[]");
+    let looks = Rc::default();
+    let files = Watched {
+        tree,
+        looks: Rc::clone(&looks),
+    };
+    let paths = SEARCH_PATH.map(str::to_string).to_vec();
+    let loader = Loader::new(files, common::host(), paths);
+    for name in ["a.service", "b.service", "c.service", "missing.service"] {
+        loader.load(&Name::new(name));
+    }
+    assert_eq!(
+        *looks.borrow(),
+        ["list ", "list /a.service", "read /a.service/4.json"]
+    );
+}
+
+#[test]
 fn a_service_program_needs_the_script_of_a_package() {
-    let path = "/nix/store/units/program.json";
     for (command, accepted) in [
         ("@/nix/store/pkg-app-start/bin/app-start app-start", true),
         ("/nix/store/pkg-app/bin/app", true),
@@ -1062,12 +1212,10 @@ fn a_service_program_needs_the_script_of_a_package() {
         ("@/nix/store/pkg-app/bin/app app x", false),
         ("/bin/app", false),
     ] {
-        let text =
-            format!("[Service]\nType=oneshot\nExecStart={command}\nX-Epitaph-Program={path}\n");
+        let text = format!("[Service]\nType=oneshot\nExecStart={command}\n");
         let tree = Tree::units(&[("app.service", &text)]);
-        let fragment = unit::json::Value::String(text).encode();
-        tree.file(path, &format!("[1,{fragment},3,{{}},[]]"));
-        let unit = tree.loader().load(&Name::new("app.service"));
+        add_program(&tree, "app.service", 3, &text, "[]");
+        let unit = tree.load("app.service");
         assert_eq!(
             service(&unit).start[0].script.is_some(),
             accepted,
@@ -1078,24 +1226,20 @@ fn a_service_program_needs_the_script_of_a_package() {
 
 #[test]
 fn a_long_running_service_must_replace_the_interpreter() {
-    let path = "/nix/store/units/program.json";
-    let wrapper = "/nix/store/pkg-unit-script-app-start/bin/app-start";
     let run = r#"["run","/nix/store/tool",["tool"]]"#;
     let exec = r#"["exec","/nix/store/tool",["tool"]]"#;
     for kind in ["oneshot", "simple", "exec", "notify"] {
         // The service type need not be known when the program is read.
-        let text =
-            format!("[Service]\nExecStart={wrapper}\nX-Epitaph-Program={path}\nType={kind}\n");
+        let text = format!("[Service]\nExecStart={SCRIPT}\nType={kind}\n");
         let tree = Tree::units(&[("app.service", &text)]);
-        let fragment = unit::json::Value::String(text).encode();
         for (steps, safe) in [
             (format!(r#"[["if","-e","x",[{exec}],[]]]"#), true),
             (format!(r#"[["if","-e","x",[{run}],[]],{exec}]"#), true),
             (format!(r#"[{run},["if","-e","x",[{exec}],[]]]"#), false),
             (format!(r#"[["if","-e","x",[{exec}],[{run}]]]"#), false),
         ] {
-            tree.file(path, &format!("[1,{fragment},2,{{}},{steps}]"));
-            let unit = tree.loader().load(&Name::new("app.service"));
+            add_program(&tree, "app.service", 2, &text, &steps);
+            let unit = tree.load("app.service");
             assert_eq!(
                 service(&unit).start[0].script.is_some(),
                 kind == "oneshot" || safe,

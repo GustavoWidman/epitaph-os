@@ -14,7 +14,7 @@ import iptables_cases
 from iptables_cases import HANDWRITTEN, VALUES, Generator, statuses
 from iptables_rules import FAILED, MATCHES, TARGETS, VERSION, Ruleset, Unknown, parse
 import unit_scripts
-from unit_scripts import PHASES, Closure, rewrite
+from unit_scripts import PHASES, Closure, compile_unit
 
 
 SHELL = "/nix/store/bash/bin/bash"
@@ -56,13 +56,10 @@ class Iptables(unittest.TestCase):
         script.write_text(f"#!{SHELL}\nset -e\n\n{body}\n")
         script.chmod(0o755)
         unit = f"[Service]\nType=oneshot\nEnvironment=PATH={self.bin}\n{settings}{key}={script}\n"
-        programs = self.store / "programs"
-        shutil.rmtree(programs, ignore_errors=True)
-        text, kept = rewrite(unit, SHELL, Closure([package, self.package]), "/true", programs=programs)
+        programs, kept = compile_unit(unit, SHELL, Closure([package, self.package]))
         self.assertEqual(kept, [])
-        if "X-Epitaph-Program" not in text:
-            return []
-        _, _, _, _, steps, *self.required = json.loads(next(programs.iterdir()).read_text())
+        (program,) = programs.values()
+        _, _, _, _, steps, *self.required = json.loads(program)
         return steps
 
     def batches(self, body, **options):
