@@ -4,13 +4,13 @@
 
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cases::identity::*;
 use cases::namespaces::{inside, mount};
 use cases::pty::{self, *};
 use cases::raw::*;
-use cases::{fail, sys};
+use cases::{cpu, fail, sys};
 
 const IN: i16 = POLLIN;
 const OUT: i16 = POLLOUT;
@@ -105,6 +105,51 @@ fn data() {
     expect(pty::termios(master), settings, "settings from the master");
     pty::close(terminal);
     pty::close(master);
+}
+
+/// While a line of 4094 characters is printed again for each of 2048 bytes,
+/// others get their turns on the same CPU. A host may stop the machine for a
+/// while, so one good round is enough.
+fn long_line() {
+    let is_in_turn = (0..5).any(|_| {
+        let (longest, whole) = reprinting();
+        println!("the longest wait was {longest:?} of {whole:?}");
+        longest < Duration::from_millis(10) || longest < whole / 4
+    });
+    expect(is_in_turn, true, "a turn in time");
+}
+
+/// How long another process waits at most while the line is printed again,
+/// and how long that takes.
+fn reprinting() -> (Duration, Duration) {
+    const REPRINT: u8 = 0x12;
+    // On Linux a write of 8192 to a master that nobody reads may never return.
+    const TIMES: usize = 2048;
+    let (master, terminal) = pty::pair();
+    must(pty::write(master, &[b'x'; 4094]), "write a line");
+    cpu::pin(cpu::usable()[0]);
+    // The writer may run before this process gets to go on.
+    let start = Instant::now();
+    let writer = sys::spawn(|| {
+        let written = pty::write(master, &[REPRINT; TIMES]);
+        expect(written, Ok(TIMES), "write");
+        0
+    });
+    let mut longest = Duration::ZERO;
+    let mut status = 0;
+    const WNOHANG: i32 = 1;
+    let mut before = start;
+    // SAFETY: `status` outlives the call.
+    while unsafe { sys::waitpid(writer, &mut status, WNOHANG) } == 0 {
+        std::thread::sleep(Duration::from_millis(1));
+        longest = longest.max(before.elapsed());
+        before = Instant::now();
+    }
+    let whole = start.elapsed();
+    expect(status, 0, "how the writer ended");
+    pty::close(terminal);
+    pty::close(master);
+    (longest, whole)
 }
 
 fn readiness() {
@@ -405,6 +450,7 @@ fn main() {
     termio();
     names();
     data();
+    long_line();
     readiness();
     terminal_closes();
     master_closes();
