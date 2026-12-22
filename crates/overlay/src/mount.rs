@@ -293,6 +293,20 @@ impl FileSystem for Overlay {
         }
     }
 
+    /// The files that change are in the filesystem of the upper layer.
+    fn start_change(&self) -> Result<usize> {
+        match &self.shared.upper {
+            Some(upper) => upper.root.filesystem().start_change(),
+            None => Ok(0),
+        }
+    }
+
+    fn end_change(&self, started: usize) {
+        if let Some(upper) = &self.shared.upper {
+            upper.root.filesystem().end_change(started);
+        }
+    }
+
     fn remount(&self, read_only: bool) -> Result<()> {
         if read_only {
             if !self.read_only() {

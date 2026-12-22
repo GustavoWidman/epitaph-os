@@ -1136,6 +1136,29 @@ pub trait FileSystem: Send + Sync {
         false
     }
 
+    /// Puts everything on the disk and holds changes off until
+    /// [`FileSystem::thaw`]. `EBUSY` if it is frozen, `EOPNOTSUPP` for a
+    /// filesystem that has no use for it.
+    fn freeze(&self) -> Result<()> {
+        Err(Errno::EOPNOTSUPP)
+    }
+
+    /// Lets changes go on; `EINVAL` if the filesystem is not frozen.
+    fn thaw(&self) -> Result<()> {
+        Err(Errno::EINVAL)
+    }
+
+    /// Lets the caller make a change under locks that others may want
+    /// meanwhile, for which it must not wait for a thaw: it waits here, and
+    /// no freeze begins until [`FileSystem::end_change`] gets what this
+    /// returns. Taken before those locks, and once, since a freeze on its
+    /// way holds off the second and waits for the first.
+    fn start_change(&self) -> Result<usize> {
+        Ok(0)
+    }
+
+    fn end_change(&self, _started: usize) {}
+
     /// Whether [`FileSystem::by_handle`] finds files, and the directories
     /// that have them if handles are to be `connectable`.
     fn finds_by_handle(&self, _connectable: bool) -> bool {

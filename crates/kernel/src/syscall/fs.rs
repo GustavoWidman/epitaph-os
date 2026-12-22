@@ -635,6 +635,17 @@ pub fn ioctl(fd: i32, cmd: u32, arg: u64) -> Result {
             crate::fs::ext4::fiemap(&**path.inode(), arg)?;
             Ok(0)
         }
+        Ioctl::FIFREEZE | Ioctl::FITHAW => {
+            process::require(Capability::SysAdmin)?;
+            let filesystem = file.path().map(|path| path.filesystem());
+            match (Ioctl(cmd), filesystem) {
+                (Ioctl::FIFREEZE, Some(filesystem)) => filesystem.freeze()?,
+                (Ioctl::FIFREEZE, None) => return Err(Errno::EOPNOTSUPP),
+                (_, Some(filesystem)) => filesystem.thaw()?,
+                (_, None) => return Err(Errno::EINVAL),
+            }
+            Ok(0)
+        }
         Ioctl::FITRIM if !is_device(&file) => trim(file.path().ok_or(Errno::ENOTTY)?, arg),
         Ioctl::FIONREAD
             if file

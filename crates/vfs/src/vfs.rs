@@ -411,7 +411,10 @@ impl Vfs {
         match change.filter(|_| target.inode().backing().is_some()) {
             // A program that runs is not touched.
             Some(change) => target.while_writing(flags, || {
-                target.inode().ready_change(change)?;
+                {
+                    let _changing = target.start_change()?;
+                    target.inode().ready_change(change)?;
+                }
                 OpenFile::open_inode(target.clone(), access, flags)
             }),
             None => OpenFile::open_inode(target, access, flags),
@@ -447,7 +450,10 @@ impl Vfs {
         dir.access(caller.cred, Access::WRITE | Access::EXEC)?;
         let node = new_node(caller, &dir, NodeKind::Regular, mode & 0o7777)?;
         let linkable = !flags.contains(OpenFlags::O_EXCL);
-        let inode = dir.inode().unnamed(node, linkable)?;
+        let inode = {
+            let _changing = dir.start_change()?;
+            dir.inode().unnamed(node, linkable)?
+        };
         let name = format!("#{}", inode.metadata().ino);
         let file = dir.unnamed(name.as_bytes(), inode);
         let rights = file.confine_opening(caller.cred, access, false)?;
@@ -688,6 +694,7 @@ impl Vfs {
         takes_names(dir)?;
         let node = new_node(caller, dir, kind, perm)?;
         let dentry = {
+            let _changing = dir.start_change()?;
             // Nobody moves the file before it has its dentry.
             let _entries = dir.dentry.keep_entries();
             let inode = dir.inode().create(name, node)?;
@@ -819,6 +826,7 @@ impl Vfs {
         if old.has_flag(crate::flags::PROTECTED) {
             return Err(Errno::EPERM);
         }
+        let _changing = dir.start_change()?;
         // What fails here fails again below, in the order errors have.
         if !old.is_dir()
             && dir
@@ -874,6 +882,7 @@ impl Vfs {
             return Err(Errno::EROFS);
         }
         let walk = self.walk(caller);
+        let _changing = parent.dir.start_change()?;
         let _namespace = self.namespace.lock();
         let child = walk.step(&parent.dir, &name)?;
         let is_dir = child.is_dir();
@@ -974,6 +983,7 @@ impl Vfs {
             return Err(Errno::EROFS);
         }
         let walk = self.walk(caller);
+        let _changing = old.dir.start_change()?;
         // What fails here fails again below, in the order errors have.
         let ready = |from: &Parent, name, to: &Parent, new_name| {
             let moved = walk.step(&from.dir, name)?;
