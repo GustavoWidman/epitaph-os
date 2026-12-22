@@ -412,7 +412,7 @@ Run these controls as root.
 | --- | --- |
 | `journalctl --writer-state` | Show the child PID, readiness, storage location, queue depth, losses and last error. |
 | `journalctl --flush` | Request migration from runtime storage to persistent storage. The flush unit normally does this at boot. |
-| `journalctl --sync` | Drain pending messages and sync the active store. An error can report dropped records since the previous sync. |
+| `journalctl --sync` | Store and sync all that was written to a unit's output, to syslog or to the journal's sockets before the call. This leaves out what is still in a pipe to another process, such as `tee`. An error can report dropped records since the previous sync. |
 | `journalctl --rotate` | Close and archive the active files. |
 | `journalctl --relinquish-var` | Switch back to runtime files before unmounting persistent storage. |
 

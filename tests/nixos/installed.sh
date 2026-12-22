@@ -113,7 +113,9 @@ case $step in
         started epitaph two
         confirmed
         next crashed
-        echo "installed: the last words before the crash"
+        # What this script prints goes through a pipe to `tee`, which can
+        # still have it when the sync is over.
+        echo "installed: the last words before the crash" | systemd-cat
         journalctl --sync
         echo c > /proc/sysrq-trigger
         sleep infinity
