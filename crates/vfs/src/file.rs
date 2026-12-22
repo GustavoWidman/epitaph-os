@@ -958,6 +958,11 @@ impl OpenFile {
         *self.offset.lock()
     }
 
+    /// Moves the offset of a file that has one.
+    pub fn set_position(&self, offset: u64) {
+        *self.offset.lock() = offset;
+    }
+
     /// Tells the [`inotify`](crate::inotify) watches that the file was
     /// opened.
     pub(crate) fn opened(&self) {

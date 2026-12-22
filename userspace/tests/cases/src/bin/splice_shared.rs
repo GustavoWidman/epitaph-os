@@ -1,7 +1,9 @@
 //! A pipe that several take bytes from, one of them with a `splice` that
-//! waits for room on its other side: each byte goes to one of them.
+//! waits for room on its other side: each byte goes to one of them. A file
+//! that is sent there keeps its offset free for the others.
 
-use std::io::{pipe, ErrorKind, PipeReader, Read, Write};
+use std::fs::{self, File};
+use std::io::{pipe, ErrorKind, PipeReader, Read, Seek, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -144,6 +146,45 @@ fn killed() {
     expect(left == bytes, true, "what a killed splice left");
 }
 
+/// The offset of a file is there for others while a `sendfile` from it waits.
+/// They do not change what it sends, and it leaves the offset where it ended.
+fn beside_a_sendfile() {
+    const PATH: &str = "/tmp/splice_shared";
+    let got = shared::<1>();
+    let bytes: Vec<u8> = (0..STREAM + BLOCK).map(|at| (at / 7) as u8).collect();
+    must(fs::write(PATH, &bytes), "a file");
+    let mut file = must(File::open(PATH), "open");
+    let (full, mut other, filled) = full_stream();
+    let sender = sys::spawn(|| {
+        let (to, from) = (full.as_raw_fd() as u64, file.as_raw_fd() as u64);
+        let len = bytes.len() as u64;
+        expect(call(Sys::sendfile, [to, from, 0, len]), Ok(len), "sendfile");
+        0
+    });
+    until_asleep(sender);
+    let reader = sys::spawn(|| {
+        let mut file = &file;
+        must(file.read_exact(&mut [0; 10]), "read");
+        got[0].store(must(file.stream_position(), "lseek"), Relaxed);
+        0
+    });
+    until("a read beside a sendfile", || got[0].load(Relaxed) != 0);
+    expect(got[0].load(Relaxed), 10, "the offset beside a sendfile");
+    expect_success(reader, "the read");
+
+    let mut passed = vec![0; filled + bytes.len()];
+    let (first, rest) = passed.split_at_mut(filled + STREAM * 3 / 4);
+    must(other.read_exact(first), "receive");
+    let offset = must(file.stream_position(), "lseek");
+    expect(offset, 10, "the offset amid a sendfile");
+    must(other.read_exact(rest), "receive");
+    expect_success(sender, "the sendfile");
+    expect(passed[filled..] == bytes, true, "what was sent");
+    let end = must(file.stream_position(), "lseek");
+    expect(end, bytes.len() as u64, "the offset after a sendfile");
+    must(fs::remove_file(PATH), "unlink");
+}
+
 /// Two splices and a reader share a stream of bytes.
 fn shared_out() {
     let mut seed = 1u32;
@@ -203,5 +244,6 @@ fn main() {
     beside_a_reader();
     interrupted();
     killed();
+    beside_a_sendfile();
     shared_out();
 }
