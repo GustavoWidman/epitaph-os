@@ -234,6 +234,24 @@ in
     '';
   };
 
+  # A tunnel to a machine that its test makes. The test starts it too, as the
+  # boot must not wait for it. The keys are of no use elsewhere.
+  networking.wireguard.interfaces.wg0 = {
+    ips = [ "10.90.0.1/24" ];
+    listenPort = 51820;
+    privateKey = "6JZcGGSVWNtxsFHkDiBFrmXWzOT8tSL8P2F9qBfTR3E=";
+    peers = [
+      {
+        name = "other";
+        publicKey = "8S0QIMqkqQ71c3HZjEtZdPRzQKbgA7wlrbiAyv4SkFM=";
+        endpoint = "10.91.0.2:51820";
+        allowedIPs = [ "10.90.0.2/32" "10.92.0.0/16" ];
+        persistentKeepalive = 25;
+      }
+    ];
+  };
+  systemd.targets.wireguard-wg0.wantedBy = lib.mkForce [ ];
+
   security.pam.services.program-test.text = ''
     account required ${pkgs.linux-pam}/lib/security/pam_permit.so
     session required ${pkgs.linux-pam}/lib/security/pam_env.so conffile=${pamEnvConf} readenv=0
