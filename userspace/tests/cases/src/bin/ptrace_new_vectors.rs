@@ -1,6 +1,11 @@
 //! A signal handler starts with the vector and floating point registers of a
 //! new program on x86_64. A debugger that stops it there sees those, and not
 //! what the program had in them before the signal.
+//!
+//! Epitaph saves every register at a stop, into memory of its own. An image
+//! whose header leaves registers out, with bytes from before in their place,
+//! does not come up here: `a_debugger_sees_nothing_from_before` in
+//! `crates/ptrace` has those.
 
 #[cfg(target_arch = "x86_64")]
 fn main() {
