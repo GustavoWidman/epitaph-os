@@ -474,6 +474,98 @@ fn hop(index: i32, weight: u8, via: &str) -> Vec<u8> {
     hop
 }
 
+/// The attributes of the route to the network `to` in a table, if there is one.
+fn found(machine: &Machine, to: &str, table: u32) -> Option<Message> {
+    let (family, bytes) = octets(prefix(to).0);
+    let mut body = route_dump();
+    body[0] = family;
+    let request = Request::new(RTM_GETROUTE, NLM_F_DUMP, 31, &body);
+    let routes = dump(&machine.netlink, request, RTM_NEWROUTE, 31);
+    routes.into_iter().find(|route| {
+        route.attr(12, RTA_DST).as_deref() == Some(&bytes)
+            && route.attr(12, RTA_TABLE).as_deref() == Some(&table.to_ne_bytes())
+    })
+}
+
+/// What stays of routes when an address or an interface that they name goes.
+fn losses() {
+    let machine = Machine::new();
+    let links = [("left", 1), ("right", 2)];
+    for (name, net) in links {
+        expect(machine.add("dummy", name, &[], &[]), 0, "an interface");
+        machine.raise(name);
+        machine.address(name, &format!("10.{net}.0.1/24"));
+        machine.address(name, &format!("fd0{net}::1/64"));
+    }
+    let (left, right) = (machine.index("left"), machine.index("right"));
+    let main = u32::from(RT_TABLE_MAIN);
+    let is_there = |to: &str, table: u32, want: bool, what: &str| {
+        expect(found(&machine, to, table).is_some(), want, what);
+    };
+    let forget = |name: &str, address: &str| {
+        let (address, length) = prefix(address);
+        let (family, bytes) = octets(address);
+        let body = ifaddrmsg(family, length, 0, machine.index(name));
+        let code = machine.ask(RTM_DELADDR, 0, &body, &[(IFA_LOCAL, &bytes)]);
+        expect(code, 0, "an address deleted");
+    };
+    let (two, one, sent) = ("10.8.0.0/16", "10.9.0.0/16", "10.7.0.0/16");
+    let hops = [hop(left, 1, "10.1.0.2"), hop(right, 1, "10.2.0.2")].concat();
+    let source = octets("10.1.0.1".parse().unwrap()).1;
+    let oif = right.to_ne_bytes();
+    let add = |to: &str, via: &str, more: &[(u16, &[u8])]| {
+        let code = machine.try_route(RTN_UNICAST, to, via, more);
+        expect(code, 0, "a route");
+    };
+    add(two, "", &[(RTA_MULTIPATH, &hops)]);
+    add(one, "10.1.0.2", &[]);
+    for table in [main, TABLE] {
+        let table = table.to_ne_bytes();
+        let more = [
+            (RTA_TABLE, &table[..]),
+            (RTA_OIF, &oif),
+            (RTA_PREFSRC, &source),
+        ];
+        add(sent, "", &more);
+    }
+
+    // The interface takes no part in IPv4 without an address.
+    forget("left", "10.1.0.1/24");
+    is_there(two, main, true, "a route with a hop elsewhere");
+    is_there(one, main, false, "a route without another hop");
+    is_there(sent, main, false, "a route from no address");
+    is_there(sent, TABLE, true, "one that another table has");
+    for n in 1..9 {
+        leads(&machine, &format!("10.8.0.{n}"), &[], "right");
+    }
+
+    expect(machine.forget(two), 0, "a route deleted");
+    machine.address("left", "10.1.0.1/24");
+    add(two, "", &[(RTA_MULTIPATH, &hops)]);
+    let vias = ["fd01::2", "fd02::2"];
+    let hops = [hop(left, 1, vias[0]), hop(right, 1, vias[1])].concat();
+    add("fd08::/16", "", &[(RTA_MULTIPATH, &hops)]);
+    expect(machine.remove("left"), 0, "an interface deleted");
+    is_there(two, main, false, "an IPv4 route with a hop to nowhere");
+    is_there(
+        "fd08::/16",
+        main,
+        true,
+        "an IPv6 route with a hop elsewhere",
+    );
+
+    machine.address("right", "fd02::5/64");
+    let source = octets("fd02::5".parse().unwrap()).1;
+    add("fd07::/16", "", &[(RTA_OIF, &oif), (RTA_PREFSRC, &source)]);
+    let preferred = || {
+        let route = found(&machine, "fd07::/16", main);
+        route.expect("an IPv6 route").attr(12, RTA_PREFSRC)
+    };
+    expect(preferred(), Some(source), "a source");
+    forget("right", "fd02::5/64");
+    expect(preferred(), None, "a source that is gone");
+}
+
 /// Several hops of one route, chosen by what a packet says of its flow.
 fn hops() {
     let fork = Fork::new();
@@ -897,5 +989,6 @@ fn main() {
     metrics();
     strict();
     neighbors();
+    losses();
     privileges();
 }

@@ -856,8 +856,13 @@ impl Draft {
         let link = self.link_mut(index)?.clone();
         self.set_flags(index, 0)?;
         let addresses: Vec<Address> = self.config.addresses_of(index).copied().collect();
+        // An IPv4 route goes with any of its hops, an IPv6 one with the last.
+        self.drop_routes(|route| {
+            let several = !route.several().is_empty() && route.dst.addr().is_ipv4();
+            several && route.passes(index)
+        });
         self.withdraw(index, &addresses);
-        self.config.routes.forget_hops(index);
+        self.config.routes.forget_hops(index, true);
         self.drop_routes(|route| route.oif == index);
         let at = self.config.links.iter().position(|l| l.index() == index);
         let last = self.config.links.remove(at.ok_or(Errno::ENODEV)?);
@@ -1239,7 +1244,8 @@ impl Draft {
             keep
         });
         self.changes
-            .extend(removed.into_iter().map(Change::DelAddress));
+            .extend(removed.iter().copied().map(Change::DelAddress));
+        self.forget_sources(&removed);
     }
 
     /// Writes a setting of `net.ipv4.conf`.
@@ -1419,10 +1425,7 @@ impl Draft {
     /// routes: they still name this machine.
     fn bring_down(&mut self, link: &Link) {
         let index = link.index();
-        let up: Vec<u32> = (self.config.links.iter())
-            .filter(|link| link.is_up() && link.index() != index)
-            .map(Link::index)
-            .collect();
+        let up = self.up_besides(index);
         self.drop_routes(|route| {
             let own = route.kind == RouteKind::Local && route.dst.addr().is_ipv4();
             // A route with another way stays while that way is open.
@@ -1548,7 +1551,8 @@ impl Draft {
 
     /// Removes `address` and the routes only it brings. The secondary
     /// addresses of an IPv4 subnet go with its primary one, and with the
-    /// last IPv4 address of an interface go all its IPv4 routes.
+    /// last IPv4 address of an interface go all IPv4 routes that have no
+    /// other way.
     pub fn remove_address(&mut self, address: &Address) -> Result<(), Errno> {
         let address = *self
             .config
@@ -1639,18 +1643,49 @@ impl Draft {
         }
         self.changes.extend(changes.into_iter().rev());
 
-        let ipv4 = gone.iter().filter(|a| a.addr.is_ipv4());
-        let mut lost: BTreeSet<IpAddr> = ipv4.map(|a| a.addr).collect();
-        if lost.is_empty() {
-            return;
+        self.forget_sources(gone);
+        let is_ipv4 = |a: &Address| a.addr.is_ipv4();
+        if gone.iter().any(is_ipv4) && !self.config.addresses_of(index).any(is_ipv4) {
+            // A route with another way stays while that way is open.
+            let up = self.up_besides(index);
+            self.drop_routes(|route| {
+                let others = route.several().iter().any(|hop| up.contains(&hop.oif));
+                route.dst.addr().is_ipv4() && route.passes(index) && !others
+            });
+            self.config.routes.forget_hops(index, false);
         }
+    }
+
+    /// Forgets those of the addresses `gone` that no interface has any more
+    /// as the source of routes. An IPv4 route of the main table goes with the
+    /// source it prefers, and an IPv6 one stays without.
+    fn forget_sources(&mut self, gone: &[Address]) {
+        let mut lost: BTreeSet<IpAddr> = gone.iter().map(|a| a.addr).collect();
         for held in &self.config.addresses {
             lost.remove(&held.addr);
         }
-        self.drop_routes(|route| route.prefsrc.is_some_and(|source| lost.contains(&source)));
-        if !self.config.addresses_of(index).any(|a| a.addr.is_ipv4()) {
-            self.drop_routes(|route| route.oif == index && route.dst.addr().is_ipv4());
+        if lost.is_empty() {
+            return;
         }
+        let prefers = |route: &Route| route.prefsrc.is_some_and(|source| lost.contains(&source));
+        self.drop_routes(|route| {
+            route.table == table::MAIN && route.dst.addr().is_ipv4() && prefers(route)
+        });
+        self.config
+            .routes
+            .forget_sources(|source| lost.contains(&source));
+        for (route, _) in &mut self.config.timed_routes {
+            if prefers(route) {
+                route.prefsrc = None;
+            }
+        }
+    }
+
+    /// The interfaces besides `index` that are up.
+    fn up_besides(&self, index: u32) -> BTreeSet<u32> {
+        let links = self.config.links.iter();
+        let up = links.filter(|link| link.is_up() && link.index() != index);
+        up.map(Link::index).collect()
     }
 
     /// Refreshing a tentative address must not announce it before DAD.
