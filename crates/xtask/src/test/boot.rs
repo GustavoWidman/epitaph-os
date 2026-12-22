@@ -445,20 +445,10 @@ impl Session {
         .then(|| "systemd.tty.term.console=dumb".to_string());
         let more = boot.variant.options.clone();
         let options = root.into_iter().chain(tests).chain(without);
-        // Enable the private writer only in the manager test fixtures.
-        let journal = matches!(
-            boot.kind,
-            BootKind::Image(
-                Image::Services
-                    | Image::Nixos
-                    | Image::NixosBeside
-                    | Image::NixosFallback
-                    | Image::NixosMixed
-                    | Image::NixosMixedBash
-                    | Image::ServerEpitaph
-            )
-        )
-        .then(|| "epitaph.journal-writer=1".to_string());
+        // The services fixture is no NixOS system, which would have journal
+        // files without being asked.
+        let journal = (boot.kind == BootKind::Image(Image::Services))
+            .then(|| "epitaph.journal-writer=1".to_string());
         let options = options
             .chain(emulated)
             .chain(terminal)

@@ -1,0 +1,21 @@
+# With epitaph.journal-writer=0 a NixOS system has no journal files, and
+# journalctl reads the log in memory.
+boot nixos-login
+options epitaph.journal-writer=0
+timeout 45
+expect nixos login:
+send root
+expect Password:
+send epitaph
+expect root@nixos:~\]#
+send logger -t probe kept-in-memory; journalctl -b -t probe -o cat
+expect ^kept-in-memory$
+expect root@nixos:~\]#
+send printf '\\n'; ls /var/log/journal/*/*.journal /run/log/journal/*/*.journal 2>/dev/null | wc -l
+expect ^0$
+expect root@nixos:~\]#
+send journalctl --grep=kept
+expect ^unrecognized option '--grep'$
+expect ^journalctl: this reads the log in memory; for journal files see epitaph.journal-writer$
+expect root@nixos:~\]#
+send poweroff

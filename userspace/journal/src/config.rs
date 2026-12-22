@@ -60,6 +60,21 @@ impl Default for Config {
     }
 }
 
+/// Whether the journal is written to files: what the last
+/// `epitaph.journal-writer` of the kernel's command line says, and where
+/// none says, whether the system has a reader for them.
+pub fn writes_files(cmdline: &str, reader: bool) -> bool {
+    cmdline
+        .split_whitespace()
+        .filter_map(|word| match word.strip_prefix("epitaph.journal-writer")? {
+            "" | "=1" | "=yes" | "=true" => Some(true),
+            "=0" | "=no" | "=false" => Some(false),
+            _ => None,
+        })
+        .next_back()
+        .unwrap_or(reader)
+}
+
 impl Config {
     /// The manager needs the same forwarding policy as the writer before
     /// the writer starts, and also when no journal files are requested.

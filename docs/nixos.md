@@ -392,7 +392,7 @@ If neither ruleset can be installed, PID 1 retains its local control sockets and
 
 ## Journal files
 
-Add `epitaph.journal-writer=1` to the kernel command line to enable journal files with Epitaph as PID 1. Omit it to use the in-memory log. To read earlier boots, keep the same `/etc/machine-id` and the same filesystem under `/var/log/journal`. The example test disks are disposable.
+With Epitaph as PID 1 a NixOS system writes journal files. `epitaph.journal-writer=0` on the kernel command line turns them off and leaves the log in memory, which lasts one boot and whose `journalctl` knows fewer options. A system without `/etc/epitaph/journalctl`, the reader of the files that NixOS provides, keeps the log in memory unless `epitaph.journal-writer=1` asks for files. To read earlier boots, keep the same `/etc/machine-id` and the same filesystem under `/var/log/journal`. The example test disks are disposable.
 
 To forward journal messages to the console from startup, add `systemd.journald.forward_to_console` to the kernel command line. `systemd.journald.max_level_console=info` is the default ceiling. Both options override their `journald.conf` settings even without the writer. The level accepts names from `emerg` through `debug` or numbers from 0 through 7.
 
