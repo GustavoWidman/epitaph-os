@@ -14,7 +14,9 @@ use crate::inode::{
     inherited_flags, Inode, BLOCK_LEN, CHANGEABLE_FLAGS, EXTENTS_FL, INLINE_DATA_FL,
 };
 use crate::xattr::{inline_tail, INDEX_SYSTEM, INLINE_DATA_NAME};
-use crate::{le32, set32, BlockDevice, BlockSource, Error, FileType, Filesystem, Time, Xattr};
+use crate::{
+    le16, le32, set16, set32, BlockDevice, BlockSource, Error, FileType, Filesystem, Time, Xattr,
+};
 
 /// The most links an inode takes; a directory with `dir_nlink` counts as
 /// 1 past it.
@@ -1218,22 +1220,75 @@ impl<S: BlockSource> Filesystem<S> {
         Ok(())
     }
 
-    /// Indexes the list on disk, rejecting cycles.
-    pub(super) fn orphan_chain(&self) -> Result<Orphans, Error> {
-        let mut chain = Orphans {
-            head: self.sb.last_orphan,
-            ..Orphans::default()
-        };
+    /// Indexes the list on disk up to its end, or to an inode that cannot be
+    /// on it. For that it also returns the inode before, 0 for none.
+    pub(super) fn orphan_chain(&self) -> Result<(Orphans, Option<u32>), Error> {
+        let mut chain = Orphans::default();
         let mut previous = 0;
-        let mut ino = chain.head;
+        let mut ino = self.sb.last_orphan;
         while ino != 0 {
-            if ino > self.sb.inodes_count || chain.previous.insert(ino, previous).is_some() {
-                return Err(Error::Corrupt("orphan list"));
+            let orphan = match chain.previous.contains_key(&ino) {
+                true => None,
+                false => self.possible_orphan(ino)?,
+            };
+            let Some(orphan) = orphan else {
+                return Ok((chain, Some(previous)));
+            };
+            if previous == 0 {
+                chain.head = ino;
             }
+            chain.previous.insert(ino, previous);
             previous = ino;
-            ino = self.load(ino)?.dtime;
+            ino = orphan.dtime;
         }
-        Ok(chain)
+        Ok((chain, None))
+    }
+
+    /// Inode `ino` if a crash may have left it to be freed or cut: not a
+    /// reserved one, one that is free or damaged, or one that has links and no
+    /// size.
+    fn possible_orphan(&self, ino: u32) -> Result<Option<Inode>, Error> {
+        let sb = &self.sb;
+        if !(sb.first_ino..=sb.inodes_count).contains(&ino) {
+            return Ok(None);
+        }
+        let (group, index) = (
+            (ino - 1) / sb.inodes_per_group,
+            (ino - 1) % sb.inodes_per_group,
+        );
+        let group = self.group(group)?;
+        if !group.holds(index, sb) {
+            return Ok(None);
+        }
+        let bitmap = self.read_block(group.inode_bitmap)?;
+        if bitmap[index as usize / 8] & 1 << (index % 8) == 0 {
+            return Ok(None);
+        }
+        let inode = match self.load(ino) {
+            Err(Error::Corrupt(_)) => return Ok(None),
+            loaded => loaded?,
+        };
+        let has_size = matches!(
+            inode.file_type(),
+            FileType::Regular | FileType::Directory | FileType::Symlink
+        );
+        Ok((inode.links == 0 || has_size).then_some(inode))
+    }
+
+    /// Ends the orphan list on disk after inode `last`, 0 for none. What the
+    /// rest of it named stays in use, so `e2fsck` is to check the filesystem.
+    pub(super) fn cut_orphans(&mut self, last: u32) -> Result<(), Error> {
+        if last == 0 {
+            set32(self.sb_mut()?, 0xE8, 0);
+        } else {
+            let mut inode = self.load_to_change(last)?;
+            inode.dtime = 0;
+            self.write_inode(&inode)?;
+        }
+        let sb = self.sb_mut()?;
+        let state = le16(sb, 0x3A) | ERROR_FS;
+        set16(sb, 0x3A, state);
+        Ok(())
     }
 }
 
@@ -1277,6 +1332,9 @@ impl<S: BlockDevice> Filesystem<S> {
         }
     }
 }
+
+/// The bit of `s_state` for a filesystem that has errors.
+const ERROR_FS: u16 = 2;
 
 /// `orphan_file`: Linux keeps orphans in a file of inode-number slots.
 const COMPAT_ORPHAN_FILE: u32 = 0x1000;
@@ -1334,13 +1392,14 @@ impl<S: BlockDevice> Filesystem<S> {
                     .collect()
             };
             for (slot, orphan) in found {
-                if orphan > self.sb.inodes_count || orphan == ino {
-                    return Err(Error::Corrupt("orphan file entry"));
-                }
-                if self.load(orphan)?.links == 0 {
-                    self.release(orphan, now)?;
-                } else {
-                    self.cut_to_size(orphan)?;
+                match self.possible_orphan(orphan)? {
+                    Some(inode) if inode.links == 0 => self.release(orphan, now)?,
+                    Some(_) if orphan != ino => self.cut_to_size(orphan)?,
+                    _ => {
+                        let sb = self.sb_mut()?;
+                        let state = le16(sb, 0x3A) | ERROR_FS;
+                        set16(sb, 0x3A, state);
+                    }
                 }
                 let has_csum = self.sb.csum_seed.is_some();
                 let block = self.block_mut(physical)?;

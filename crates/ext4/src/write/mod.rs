@@ -363,8 +363,8 @@ const RO_COMPAT_PROJECT: u32 = 0x2000;
 impl<S: BlockDevice> Filesystem<S> {
     /// Opens the filesystem on `source` to write it: replays the journal
     /// if it needs recovery, marks the filesystem in use, and frees the
-    /// inodes on the orphan list that a crash left there. `now` stamps the
-    /// mount.
+    /// inodes on the orphan list that a crash left there. A list that names
+    /// what cannot be on it ends there, as on Linux. `now` stamps the mount.
     ///
     /// Refuses with `Unsupported` what [`Filesystem::open`] refuses for a
     /// writable open (but `needs_recovery`, which it replays), and
@@ -422,7 +422,7 @@ impl<S: BlockDevice> Filesystem<S> {
             self.set_journal_features(journal)?;
             self.write_journal_superblock(journal, 0)?;
         }
-        let orphans = self.orphan_chain()?;
+        let (orphans, cut_after) = self.orphan_chain()?;
         self.state = Some(State {
             txn: Txn::default(),
             committed: BTreeMap::new(),
@@ -440,6 +440,9 @@ impl<S: BlockDevice> Filesystem<S> {
             #[cfg(feature = "craft")]
             allocations_left: None,
         });
+        if let Some(last) = cut_after {
+            self.cut_orphans(last)?;
+        }
         let has_journal = self
             .state
             .as_ref()

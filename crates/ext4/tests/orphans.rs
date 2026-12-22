@@ -4,8 +4,8 @@ mod common;
 mod rw;
 
 use common::{crc32c, patch_superblock};
-use ext4::{Filesystem, NewNode, NodeKind};
-use rw::{assert_clean, at, debugfs, ext4_image, Mem};
+use ext4::{Filesystem, NewNode, NodeKind, Options};
+use rw::{assert_clean, at, debugfs, debugfs_script, ext4_image, Mem};
 
 const ROOT: u32 = 2;
 const MIB: u64 = 1 << 20;
@@ -79,7 +79,7 @@ fn an_orphan_file_with_more_than_the_journal_has_blocks() {
         .map(|block| block.parse().unwrap())
         .collect();
     let seed = u32::from_le_bytes(image[1024 + 0x270..1024 + 0x274].try_into().unwrap());
-    let raw = Filesystem::open(Mem::new(image.clone()), ext4::Options { read_only: true })
+    let raw = Filesystem::open(Mem::new(image.clone()), Options { read_only: true })
         .unwrap()
         .unlinked_inode(file)
         .unwrap();
@@ -105,5 +105,72 @@ fn an_orphan_file_with_more_than_the_journal_has_blocks() {
         *dev.fail_at.borrow_mut() = Some(writes * part / 8);
         assert!(Filesystem::mount(dev.clone(), at(10)).is_err());
         assert_freed(dev.bytes(), orphans.len(), free_inodes);
+    }
+}
+
+/// Runs `request` of debugfs on `image`.
+fn edited(image: &[u8], request: &str) -> Vec<u8> {
+    debugfs_script(image, &format!("{request}\n"), &[])
+}
+
+/// Mounts `image`, whose orphan list names what cannot be on it: the mount
+/// frees `orphans` files, ends the list and asks for `e2fsck`.
+fn assert_cut(image: Vec<u8>, orphans: u32, what: &str) {
+    let is_bad = |image: &[u8]| image[1024 + 0x3A] & 2 != 0;
+    let free_inodes = Filesystem::open(Mem::new(image.clone()), Options { read_only: true });
+    let free_inodes = free_inodes.unwrap().stats().free_inodes;
+    assert!(!is_bad(&image), "{what}");
+    let mounted = Filesystem::mount(Mem::new(image), at(10));
+    let mut fs = mounted.unwrap_or_else(|err| panic!("{what}: {err:?}"));
+    assert_eq!(fs.stats().free_inodes, free_inodes + orphans, "{what}");
+    fs.unmount().unwrap();
+    let image = fs.source().bytes();
+    assert_eq!(image[1024 + 0xE8..1024 + 0xEC], [0; 4], "{what}");
+    assert!(is_bad(&image), "{what}");
+    assert_clean(&image);
+}
+
+#[test]
+fn an_orphan_list_ends_at_what_cannot_be_on_it() {
+    let mut fs = Filesystem::mount(Mem::new(ext4_image(16 * MIB, &[])), at(1)).unwrap();
+    let node = |kind| NewNode {
+        kind,
+        perm: 0o644,
+        uid: 0,
+        gid: 0,
+        xattrs: &[],
+    };
+    let fifo = fs.create(ROOT, b"fifo", node(NodeKind::Fifo), at(2));
+    let fifo = fifo.unwrap().ino;
+    fs.commit().unwrap();
+    let mut orphans = Vec::new();
+    for name in [b"first", b"other"] {
+        let ino = fs.create(ROOT, name, node(NodeKind::Regular), at(2));
+        let ino = ino.unwrap().ino;
+        fs.unlink(ROOT, name, at(3)).unwrap();
+        orphans.push(ino);
+    }
+    // The last of them is the head of the list.
+    let without = {
+        let mut fs = Filesystem::mount(Mem::new(ext4_image(16 * MIB, &[])), at(1)).unwrap();
+        fs.create(ROOT, b"fifo", node(NodeKind::Fifo), at(2))
+            .unwrap();
+        fs.unmount().unwrap();
+        fs.source().bytes()
+    };
+    let past = fs.stats().inodes + 1;
+    let free = orphans[1] + 100;
+    for bad in (1..=10).chain([past, free, fifo]) {
+        let image = edited(&without, &format!("ssv last_orphan {bad}"));
+        assert_cut(image, 0, &format!("{bad} as the first"));
+    }
+    for &ino in &orphans {
+        fs.orphan(ino).unwrap();
+    }
+    fs.unmount().unwrap();
+    let image = fs.source().bytes();
+    for bad in [7, past, free, fifo, orphans[1]] {
+        let request = format!("sif <{}> dtime {bad}", orphans[0]);
+        assert_cut(edited(&image, &request), 2, &format!("{bad} as the last"));
     }
 }
