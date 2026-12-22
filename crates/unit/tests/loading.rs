@@ -646,6 +646,51 @@ fn skipping_pressure_watches_needs_no_controller() {
 }
 
 #[test]
+fn what_processes_run_in_has_no_effect_on_mounts_and_swaps() {
+    for (name, own) in [
+        ("data.mount", "[Mount]\nWhat=tmpfs\nWhere=/data\nType=tmpfs"),
+        ("disk.swap", "[Swap]\nWhat=/disk"),
+    ] {
+        let load = |settings: &str| {
+            let unit = Tree::units(&[(name, &format!("{own}\n{settings}"))]).load(name);
+            assert_eq!(unit.load, Load::Loaded, "{name}: {settings}");
+            unit
+        };
+        let unit = load(
+            "Environment=A=1\nLimitNOFILE=64\nUser=user\nPrivateTmp=yes\nUMask=77\nKillMode=process\n\
+             SendSIGKILL=no\nNice=5",
+        );
+        assert_eq!(
+            unit.not_applied(),
+            [
+                "Environment",
+                "KillMode",
+                "LimitNOFILE",
+                "Nice",
+                "PrivateTmp",
+                "SendSIGKILL",
+                "UMask",
+                "User",
+            ],
+            "{name}"
+        );
+        // A service with one of these does not load.
+        let unit = load("RootImage=/image\nAppArmorProfile=strict\nPrivateUsers=managed");
+        assert_eq!(
+            unit.not_applied(),
+            ["AppArmorProfile", "PrivateUsers", "RootImage"],
+            "{name}"
+        );
+        // These ask for what is so anyway.
+        let unit = load("TimeoutSec=5\nPrivateTmp=no\nKillMode=control-group\nEnvironment=");
+        assert!(unit.notices.is_empty(), "{name}: {:?}", unit.notices);
+        let unit = load("Nonsense=1\nNice=loud");
+        let kinds: Vec<NoticeKind> = unit.notices.iter().map(|notice| notice.kind).collect();
+        assert_eq!(kinds, [NoticeKind::Unknown, NoticeKind::Invalid], "{name}");
+    }
+}
+
+#[test]
 fn every_setting_without_effect_is_found() {
     // The table is searched by halves, so it has to be in order.
     for keys in [

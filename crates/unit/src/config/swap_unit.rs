@@ -1,6 +1,8 @@
 //! The device or file behind a swap unit and the flags for swapon(2).
 
-use super::{number, timeout, Outcome, Scope};
+use super::exec::Exec;
+use super::service::Kill;
+use super::{number, only_read, timeout, Outcome, Scope};
 use crate::name::{normalize_path, Kind, Name};
 use crate::value::Usec;
 use swap::{
@@ -32,7 +34,10 @@ impl Swap {
             "Priority" => self.priority = Some(priority(value)?),
             "Options" => self.options = scope.expand(value)?,
             "TimeoutSec" => self.timeout = Some(timeout(value)?),
-            _ => return Ok(Outcome::Unknown),
+            _ => {
+                let (mut kill, mut exec) = (Kill::default(), Exec::default());
+                return only_read(&mut kill, &mut exec, key, value, scope);
+            }
         }
         Ok(Outcome::Applied)
     }
