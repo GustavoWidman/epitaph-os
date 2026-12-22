@@ -107,13 +107,15 @@ impl Write {
 impl<D: Device> Volume<D> {
     fn cancel_allocations(&mut self, changes: &[Change]) -> Result<()> {
         // One overwrite may have reserved runs in several extents.
-        // None of these changes has reached the log or tree.
+        // None of these changes has reached the log or tree. But a device
+        // may still be writing direct data, so nobody gets those blocks
+        // before the flush of a checkpoint.
         for (key, value) in changes {
             let mut bytes = value.as_deref().unwrap_or_default();
             match key.1 {
                 NEW => {
                     let e = Extent::parse(bytes)?;
-                    self.space.release(e.block, e.count() as u32);
+                    self.space.retire(e.block, e.count() as u32)?;
                 }
                 LOGGED => {
                     let block = u32le(&mut bytes)?;
