@@ -5,8 +5,14 @@ mod common;
 
 use abi::Errno;
 use common::disk::{Memory, Node};
+use common::world::World;
+use dbus::Value::{Array, Bool, String as Str, Struct, U64};
+use dbus::{field, Kind, Message, Value};
+use unit::bus::{path, Caller, Dispatch};
 use unit::install::{Change, Disk, Done, Flags, Installer, Outcome};
 use unit::load::SEARCH_PATH;
+use unit::systemctl::Usage;
+use unit::words::Environment;
 
 const APP: &str = "[Install]\nWantedBy=multi-user.target\nAlias=app-alias.service\n";
 const APP_FILE: &str = "/usr/lib/systemd/system/app.service";
@@ -343,4 +349,151 @@ fn the_default_target_is_a_link() {
         disk.set_default(true, "own.target"),
         (Err(Errno::ELOOP), refused)
     );
+}
+
+fn list(names: &[&str]) -> Value {
+    Array("s".into(), names.iter().map(|name| text(name)).collect())
+}
+
+fn text(text: &str) -> Value {
+    Str(text.into())
+}
+
+fn steps(steps: &[(&str, &str, &str)]) -> Value {
+    let step = |(what, path, source): &(&str, &str, &str)| {
+        Struct(vec![text(what), text(path), text(source)])
+    };
+    Array("(sss)".into(), steps.iter().map(step).collect())
+}
+
+impl Memory {
+    /// The body of the reply to a call, or the name and text of its error,
+    /// and whether files changed.
+    fn call(&self, member: &str, body: Vec<Value>) -> (Result<Vec<Value>, [String; 2]>, bool) {
+        let mut world = World::new(&[]);
+        let caller = Caller {
+            client: 1,
+            pid: 0,
+            stream: &|_, _| None,
+            resolve: &|_| unreachable!(),
+            uid: Some(1000),
+            owner: &|_| unreachable!(),
+            owns: &|_, _| unreachable!(),
+            unit_of: &|_, _| None,
+            environment: &Environment::new(),
+            measure: &|_| (Usage::default(), 0),
+        };
+        let call = Message::method_call(7, path::MANAGER, member).body(body);
+        let (reply, changed) = match world.manager.dispatch(&call, &caller) {
+            Dispatch::Reply(reply) => (reply, false),
+            Dispatch::Files(call) => {
+                assert_eq!(call.privileged(), member != "GetDefaultTarget");
+                let answer = world.manager.work(&call, self);
+                (answer.message, answer.changed)
+            }
+            Dispatch::Event(_) => panic!("{member} is no call about unit files"),
+        };
+        assert_eq!(
+            reply.header.field(field::REPLY_SERIAL),
+            Some(&Value::U32(7))
+        );
+        if reply.header.kind == Kind::MethodReturn {
+            return (Ok(reply.body), changed);
+        }
+        let (Some(Str(name)), [Str(text)]) =
+            (reply.header.field(field::ERROR_NAME), reply.body.as_slice())
+        else {
+            panic!("{reply:?}")
+        };
+        (Err([name.clone(), text.clone()]), changed)
+    }
+
+    fn error(&self, member: &str, body: Vec<Value>) -> [String; 2] {
+        self.call(member, body).0.unwrap_err()
+    }
+}
+
+#[test]
+fn calls_answer_with_the_changes() {
+    let disk = Memory::new(&[("app.service", APP), ("plain.service", "")]);
+    let made = steps(&[("symlink", ALIAS, APP_FILE), ("symlink", WANTS, APP_FILE)]);
+    let gone = steps(&[("unlink", ALIAS, ""), ("unlink", WANTS, "")]);
+    let app = || list(&["app.service"]);
+    let enable = |names| vec![names, Bool(false), Bool(false)];
+    let answer = disk.call("EnableUnitFiles", enable(app()));
+    assert_eq!(answer, (Ok(vec![Bool(true), made.clone()]), true));
+    let answer = disk.call("EnableUnitFiles", enable(app()));
+    assert_eq!(answer, (Ok(vec![Bool(true), steps(&[])]), false));
+    let answer = disk.call("EnableUnitFiles", enable(list(&["plain.service"])));
+    assert_eq!(answer, (Ok(vec![Bool(false), steps(&[])]), false));
+    let answer = disk.call("DisableUnitFiles", vec![app(), Bool(false)]);
+    assert_eq!(answer, (Ok(vec![gone.clone()]), true));
+    let answer = disk.call("EnableUnitFilesWithFlags", vec![app(), U64(2)]);
+    assert_eq!(answer, (Ok(vec![Bool(true), made]), true));
+    let member = "DisableUnitFilesWithFlagsAndInstallInfo";
+    let answer = disk.call(member, vec![app(), U64(0)]);
+    assert_eq!(answer, (Ok(vec![Bool(true), gone]), true));
+    let answer = disk.call("DisableUnitFilesWithFlags", vec![app(), U64(0)]);
+    assert_eq!(answer, (Ok(vec![steps(&[])]), false));
+    let mask = "/etc/systemd/system/app.service";
+    let answer = disk.call("MaskUnitFiles", enable(app()));
+    let masked = steps(&[("symlink", mask, "/dev/null")]);
+    assert_eq!(answer, (Ok(vec![masked]), true));
+    let answer = disk.call("UnmaskUnitFiles", vec![app(), Bool(false)]);
+    assert_eq!(answer, (Ok(vec![steps(&[("unlink", mask, "")])]), true));
+}
+
+#[test]
+fn calls_name_and_set_the_default_target() {
+    let disk = Memory::new(&[("graphical.target", "")]);
+    let missing = [
+        "org.freedesktop.DBus.Error.FileNotFound",
+        "No such file or directory",
+    ];
+    assert_eq!(disk.error("GetDefaultTarget", vec![]), missing);
+    let set = |name: &str| vec![text(name), Bool(false)];
+    let link = "/etc/systemd/system/default.target";
+    let file = "/usr/lib/systemd/system/graphical.target";
+    let answer = disk.call("SetDefaultTarget", set("graphical.target"));
+    let made = steps(&[("symlink", link, file)]);
+    assert_eq!(answer, (Ok(vec![made]), true));
+    let answer = disk.call("GetDefaultTarget", vec![]);
+    assert_eq!(answer, (Ok(vec![text("graphical.target")]), false));
+    let refused = ["org.freedesktop.DBus.Error.InvalidArgs", "Invalid argument"];
+    assert_eq!(disk.error("SetDefaultTarget", set("app.service")), refused);
+}
+
+#[test]
+fn calls_that_fail_tell_why() {
+    let mut disk = Memory::new(&[("app.service", APP)]);
+    let enable = |name: &str| vec![list(&[name]), Bool(false), Bool(false)];
+    let missing = [
+        "org.freedesktop.systemd1.NoSuchUnit",
+        "Unit none.service does not exist",
+    ];
+    assert_eq!(
+        disk.error("EnableUnitFiles", enable("none.service")),
+        missing
+    );
+    let invalid = "org.freedesktop.DBus.Error.InvalidArgs";
+    let bad = disk.error("EnableUnitFiles", enable("bad"));
+    assert_eq!(bad, [invalid, "File bad: Invalid argument"]);
+    let bad = disk.error("DisableUnitFiles", vec![list(&["bad"]), Bool(false)]);
+    let setting = "org.freedesktop.systemd1.BadUnitSetting";
+    assert_eq!(bad, [setting, "Invalid unit name bad"]);
+    let bad = disk.error("MaskUnitFiles", enable("bad"));
+    assert_eq!(bad, [invalid, "Invalid argument"]);
+    // A flag that nobody knows, and one that has no meaning to a call.
+    for (member, flags) in [
+        ("EnableUnitFilesWithFlags", 256),
+        ("DisableUnitFilesWithFlags", 2),
+    ] {
+        let bad = disk.error(member, vec![list(&["app.service"]), U64(flags)]);
+        assert_eq!(bad, [invalid, "Invalid argument"]);
+    }
+    disk.read_only = Some("/etc");
+    let (answer, changed) = disk.call("EnableUnitFiles", enable("app.service"));
+    let text = format!("File {ALIAS}: Read-only file system");
+    assert_eq!(answer.unwrap_err(), ["System.Error.EROFS", &text]);
+    assert!(!changed);
 }

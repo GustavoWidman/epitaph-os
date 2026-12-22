@@ -13,7 +13,7 @@ use super::introspect::{
 use super::path::{self, job_path, parse_job_path, parse_unit_path, unit_path};
 use super::properties::string;
 use super::transient::strings;
-use super::{Error, Inputs, Object, Property, Settings, Transient, Wanted};
+use super::{Error, FileCall, Inputs, Object, Property, Settings, Transient, Wanted};
 use crate::config::JobMode;
 use crate::load::Files;
 use crate::manager::{
@@ -86,16 +86,24 @@ pub enum Dispatch {
     /// JobReply or Reply will answer the call. ResetFailed and DaemonReload
     /// have no such action and are answered after performing the event.
     Event(Event),
+    /// To be carried out away from the manager.
+    Files(FileCall),
 }
 
 pub(super) type Failure = (Error, String);
 
-fn failure(serial: u32, (error, text): Failure) -> Message {
+pub(super) fn failure(serial: u32, (error, text): Failure) -> Message {
     Message::error(serial, serial, error.name()).body(vec![string(text)])
 }
 
 fn refused(reason: Refusal) -> Failure {
     (reason.error(), reason.to_string())
+}
+
+/// The answer to a call when too many wait before it.
+pub fn busy(serial: u32) -> Message {
+    let text = "Too many outstanding bus requests.";
+    failure(serial, (Error::LimitsExceeded, text.into()))
 }
 
 /// An action answering a method call, addressed to its original call serial.
@@ -275,6 +283,11 @@ impl<F: Files> Manager<F> {
 
         let interface = check_method(self.interfaces(object), interface, member, args)?;
         let client = caller.client;
+        if interface == MANAGER {
+            if let Some(files) = FileCall::parse(header.serial, member, args)? {
+                return Ok(Dispatch::Files(files));
+            }
+        }
         let result = match (interface, member.as_str(), args) {
             (PEER, "Ping", _) | (MANAGER, "Subscribe" | "Unsubscribe", _) => {
                 return Ok(answer(vec![]))
@@ -679,6 +692,7 @@ impl<F: Files> Manager<F> {
                 }
             }
             Action::Reloading(on) => vec![signal("Reloading", vec![Bool(*on)])],
+            Action::UnitFilesChanged => vec![signal("UnitFilesChanged", vec![])],
             Action::UnitChanged(id) => {
                 let Some(entry) = self.units.get(*id) else {
                     return Vec::new();

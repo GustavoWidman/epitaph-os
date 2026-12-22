@@ -465,7 +465,7 @@ impl<F: Files> Manager<F> {
             string(m.loader.unit_preset(&entry.unit, &entry.file_states))
         }),
         row("NeedDaemonReload", "b", |m, id| {
-            Bool(m.loader.is_outdated(m.config(*id)))
+            Bool(m.files_changed || m.loader.is_outdated(m.config(*id)))
         }),
         row("LoadError", "(ss)", |m, id| load_error(m.config(*id))),
         row("Transient", "b", |m, id| Bool(m.config(*id).transient)),

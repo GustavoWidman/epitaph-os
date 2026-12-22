@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::os::fd::OwnedFd;
 
 use dbus::auth::{Client, External};
-use dbus::Value::{ObjectPath, String as Str, U32};
+use dbus::Value::{Array, Bool, DictEntry, ObjectPath, String as Str, Struct, Variant, U32};
 use dbus::{field, Kind, Message, Value};
 
 use super::introspect::DBUS;
@@ -23,7 +23,12 @@ use crate::value::{Usec, SEC};
 const DRIVER: &str = "/org/freedesktop/DBus";
 const ACTIVATOR: &str = "org.freedesktop.systemd1.Activator";
 const SERVICE: &str = "org.freedesktop.systemd1";
+const POLKIT: &str = "org.freedesktop.PolicyKit1";
+const POLKIT_PATH: &str = "/org/freedesktop/PolicyKit1/Authority";
+const POLKIT_AUTHORITY: &str = "org.freedesktop.PolicyKit1.Authority";
 pub const TIMEOUT: Usec = 25 * SEC;
+/// The flag of a call whose sender lets polkit ask a person.
+const INTERACTIVE: u8 = 4;
 
 impl<F: Files> Manager<F> {
     /// A socket can be listening long before the first client starts the
@@ -119,6 +124,26 @@ fn unprivileged(call: &Message) -> bool {
             | "Unsubscribe"
             | "AddMatch"
             | "RemoveMatch"
+            | "GetDefaultTarget"
+            | "GetUnitFileState"
+            | "ListUnitFiles"
+            | "ListUnitFilesByPatterns"
+    )
+}
+
+/// Calls that Dispatch, or polkit after it, can grant to others than root.
+fn decided_later(call: &Message) -> bool {
+    matches!(
+        text(call, field::MEMBER),
+        "AttachProcessesToUnit"
+            | "EnableUnitFiles"
+            | "EnableUnitFilesWithFlags"
+            | "DisableUnitFiles"
+            | "DisableUnitFilesWithFlags"
+            | "DisableUnitFilesWithFlagsAndInstallInfo"
+            | "MaskUnitFiles"
+            | "UnmaskUnitFiles"
+            | "SetDefaultTarget"
     )
 }
 
@@ -130,7 +155,7 @@ fn needs_pid(call: &Message) -> bool {
         )
         || matches!(
             (text(call, field::MEMBER), call.body.as_slice()),
-            ("AttachProcessesToUnit", [_, _, Value::Array(_, pids)])
+            ("AttachProcessesToUnit", [_, _, Array(_, pids)])
                 if pids.contains(&U32(0))
         )
         || matches!(call.header.field(field::PATH), Some(ObjectPath(p)) if p == MANAGER)
@@ -157,6 +182,12 @@ pub enum Delivery {
     },
     Activate(String),
     Left(u64),
+    /// Polkit's answer to a question of [`SystemBus::ask_polkit`], with the
+    /// name and the text of the error if it is no.
+    Verdict {
+        question: u32,
+        refusal: Option<(String, String)>,
+    },
 }
 
 struct Sender {
@@ -212,6 +243,9 @@ pub struct SystemBus {
     lookups: HashMap<u32, Lookup>,
     watches: HashMap<UnitId, String>,
     queries: HashMap<u32, NameQuery>,
+    /// Questions to polkit and the names of the senders they are about. A
+    /// person may take any time to answer.
+    questions: HashMap<u32, String>,
 }
 
 impl SystemBus {
@@ -227,6 +261,7 @@ impl SystemBus {
             lookups: HashMap::new(),
             watches: HashMap::new(),
             queries: HashMap::new(),
+            questions: HashMap::new(),
         }
     }
 
@@ -250,7 +285,9 @@ impl SystemBus {
     fn next_serial(&mut self) -> u32 {
         loop {
             self.serial = self.serial.wrapping_add(1).max(5);
-            if !self.lookups.contains_key(&self.serial) && !self.queries.contains_key(&self.serial)
+            if !self.lookups.contains_key(&self.serial)
+                && !self.queries.contains_key(&self.serial)
+                && !self.questions.contains_key(&self.serial)
             {
                 return self.serial;
             }
@@ -399,12 +436,39 @@ impl SystemBus {
         driver_call(serial, "GetConnectionUnixProcessID", vec![string(owner)])
     }
 
+    /// Asks whether the sender of a call may manage unit files.
+    pub fn ask_polkit(&mut self, call: &Message) -> (u32, Message) {
+        let serial = self.next_serial();
+        let sender = text(call, field::SENDER);
+        self.questions.insert(serial, sender.into());
+        let name = DictEntry(Box::new((
+            string("name"),
+            Variant(Box::new(string(sender))),
+        )));
+        let interactive = call.header.flags & INTERACTIVE != 0;
+        let message = Message::method_call(serial, POLKIT_PATH, "CheckAuthorization")
+            .interface(POLKIT_AUTHORITY)
+            .destination(POLKIT)
+            .body(vec![
+                Struct(vec![
+                    string("system-bus-name"),
+                    Array("{sv}".into(), vec![name]),
+                ]),
+                string("org.freedesktop.systemd1.manage-unit-files"),
+                Array("{ss}".into(), vec![]),
+                U32(interactive.into()),
+                string(""),
+            ]);
+        (serial, message)
+    }
+
     fn name_changed(&mut self, name: &str, old: &str, new: &str) -> Vec<Delivery> {
         let mut deliveries = Vec::new();
         if name == old && new.is_empty() {
             if let Some(sender) = self.senders.remove(name) {
                 self.subscribers.remove(&sender.client);
                 self.lookups.retain(|_, q| q.name != name);
+                self.questions.retain(|_, asker| asker != name);
                 deliveries.push(Delivery::Left(sender.client));
             }
         }
@@ -452,6 +516,14 @@ impl SystemBus {
                     descriptors,
                 },
             ));
+        }
+        // Polkit answers under its unique name. The driver lets through only
+        // replies from the one that was asked, and speaks for one it lacks.
+        if let Some(&U32(question)) = message.header.field(field::REPLY_SERIAL) {
+            if self.questions.remove(&question).is_some() {
+                let refusal = verdict(&message).err();
+                return Ok(vec![Delivery::Verdict { question, refusal }]);
+            }
         }
         if sender != DBUS {
             return Ok(vec![]);
@@ -543,9 +615,7 @@ impl SystemBus {
         // delegation boundary. Dispatch checks ownership of the whole batch.
         let credential = match sender.uid {
             Some(uid)
-                if uid != 0
-                    && !unprivileged(&call.message)
-                    && text(&call.message, field::MEMBER) != "AttachProcessesToUnit" =>
+                if uid != 0 && !unprivileged(&call.message) && !decided_later(&call.message) =>
             {
                 return reject(&call.message, Error::AccessDenied)
             }
@@ -593,6 +663,43 @@ impl SystemBus {
             },
         );
         vec![Delivery::Send(request)]
+    }
+}
+
+/// What polkit's answer means for the call, as systemd reads it.
+fn verdict(message: &Message) -> Result<(), (String, String)> {
+    let refuse = |error: Error, text: &str| Err((error.name().into(), text.into()));
+    if message.header.kind == Kind::Error {
+        let name = text(message, field::ERROR_NAME);
+        return match name.strip_prefix(POLKIT).unwrap_or(name) {
+            // Without polkit only root may.
+            "org.freedesktop.DBus.Error.ServiceUnknown"
+            | "org.freedesktop.systemd1.NoSuchUnit"
+            | "org.freedesktop.DBus.Error.NameHasNoOwner"
+            | ".Error.Failed"
+            | ".Error.Cancelled"
+            | ".Error.NotAuthorized" => refuse(Error::AccessDenied, "Permission denied"),
+            _ => {
+                let text = match message.body.first() {
+                    Some(Str(text)) => text.clone(),
+                    _ => String::new(),
+                };
+                Err((name.into(), text))
+            }
+        };
+    }
+    let answer = match message.body.as_slice() {
+        [Struct(answer)] => answer.as_slice(),
+        _ => &[],
+    };
+    match answer {
+        [Bool(true), ..] => Ok(()),
+        [Bool(false), Bool(true), ..] => refuse(
+            Error::InteractiveAuthorizationRequired,
+            "Access denied as the requested operation requires interactive authentication. \
+             However, interactive authentication has not been enabled by the calling program.",
+        ),
+        _ => refuse(Error::AccessDenied, "Permission denied"),
     }
 }
 

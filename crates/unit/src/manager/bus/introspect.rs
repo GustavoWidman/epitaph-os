@@ -31,7 +31,8 @@ pub(super) fn specific(kind: Kind) -> &'static str {
     }
 }
 
-// Each method has zero or more arguments and at most one result.
+// The name, the types of the arguments, and those of the results with a
+// space between.
 type Method = (&'static str, &'static [&'static str], &'static str);
 
 pub(super) fn methods(interface: &str) -> &'static [Method] {
@@ -72,6 +73,22 @@ pub(super) fn methods(interface: &str) -> &'static [Method] {
             ("Unsubscribe", &[], ""),
             ("Reload", &[], ""),
             ("Reexecute", &[], ""),
+            ("EnableUnitFiles", &["as", "b", "b"], "b a(sss)"),
+            ("DisableUnitFiles", &["as", "b"], "a(sss)"),
+            ("EnableUnitFilesWithFlags", &["as", "t"], "b a(sss)"),
+            ("DisableUnitFilesWithFlags", &["as", "t"], "a(sss)"),
+            (
+                "DisableUnitFilesWithFlagsAndInstallInfo",
+                &["as", "t"],
+                "b a(sss)",
+            ),
+            ("MaskUnitFiles", &["as", "b", "b"], "a(sss)"),
+            ("UnmaskUnitFiles", &["as", "b"], "a(sss)"),
+            ("SetDefaultTarget", &["s", "b"], "a(sss)"),
+            ("GetDefaultTarget", &[], "s"),
+            ("GetUnitFileState", &["s"], "s"),
+            ("ListUnitFiles", &[], "a(ss)"),
+            ("ListUnitFilesByPatterns", &["as", "as"], "a(ss)"),
         ],
         UNIT => &[
             ("SetProperties", &["b", "a(sv)"], ""),
@@ -110,6 +127,7 @@ fn signals(interface: &str) -> &'static [(&'static str, &'static [&'static str])
             ("JobNew", &["u", "o", "s"]),
             ("JobRemoved", &["u", "o", "s", "s"]),
             ("Reloading", &["b"]),
+            ("UnitFilesChanged", &[]),
         ],
         PROPERTIES => &[("PropertiesChanged", &["s", "a{sv}", "as"])],
         _ => &[],
@@ -131,12 +149,12 @@ impl<F: Files> Manager<F> {
         let mut xml = String::from("<node>");
         for interface in self.interfaces(object) {
             xml.push_str(&format!(r#"<interface name="{interface}">"#));
-            for (name, args, result) in methods(interface) {
+            for (name, args, results) in methods(interface) {
                 xml.push_str(&format!(r#"<method name="{name}">"#));
                 for arg in *args {
                     xml.push_str(&format!(r#"<arg type="{arg}" direction="in"/>"#));
                 }
-                if !result.is_empty() {
+                for result in results.split_whitespace() {
                     xml.push_str(&format!(r#"<arg type="{result}" direction="out"/>"#));
                 }
                 xml.push_str("</method>");
