@@ -148,7 +148,9 @@ pub(super) fn closed(socket: &NetlinkSocket, port: u32) {
     let _writer = filter.writer();
     let config = net.config();
     let machine = Machine::of(net, &config);
-    let (ruleset, events): (Ruleset, _) = filter.ruleset().without_owner(port, &machine, listening);
+    // Much may go with the old rules, and not under the lock of `publish`.
+    let old = filter.ruleset();
+    let (ruleset, events): (Ruleset, _) = old.without_owner(port, &machine, listening);
     filter.publish(net, ruleset);
     announce(net, events, port);
 }
