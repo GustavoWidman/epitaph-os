@@ -75,10 +75,14 @@ fn locate(root: &Path, dir: Arc<dyn Inode>) -> Result<Path> {
     let mut at = dir;
     while !same_inode(root.inode(), &at) {
         let above = at.above()?;
-        if same_inode(&above, &at) {
+        below.push(core::mem::replace(&mut at, above));
+        // The root of the filesystem is in itself, and on a damaged disk
+        // directories may be in each other. A circle comes back to the one
+        // looked at here before the next power of two that is as long.
+        let seen = below.len().next_power_of_two() / 2;
+        if same_inode(&below[seen], &at) {
             return Err(Errno::ESTALE);
         }
-        below.push(core::mem::replace(&mut at, above));
     }
     let mut location = root.clone();
     while let Some(dir) = below.pop() {
