@@ -380,6 +380,21 @@ class Entries(unittest.TestCase):
         self.assertEqual(len(list(machine.entries.glob("epitaph-*"))), 2)
         self.assertEqual(len(list(machine.files.iterdir())), 3)
 
+    def test_the_entry_of_the_running_system_goes(self):
+        machine = self.machine
+        self.proven()
+        old = self.epitaph()
+        (machine.entries / "nixos-one.conf").unlink()
+        machine.switch(machine.generation("two"))
+        self.assertEqual(entries.named(machine, old), [])
+        # The switch restarts the unit, and later the machine shuts down.
+        entries.stop(machine)
+        entries.confirm(machine)
+        entries.stop(machine)
+        self.assertNotEqual(self.epitaph(), old)
+        self.assertEqual(machine.start(), self.epitaph())
+        self.assertNixos(machine.start(), "two")
+
     def test_no_room(self):
         machine = self.machine
         self.proven()
