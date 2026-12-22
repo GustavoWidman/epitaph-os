@@ -136,6 +136,13 @@ pub fn online() -> CpuSet {
     CpuSet(ONLINE.load(Ordering::Acquire))
 }
 
+/// Whether more than one CPU is up.
+#[inline]
+pub fn has_several() -> bool {
+    let online = ONLINE.load(Ordering::Relaxed);
+    online & online.wrapping_sub(1) != 0
+}
+
 /// Every block of a CPU that is up.
 pub fn all() -> impl Iterator<Item = &'static PerCpu> {
     online().iter().filter_map(get)
