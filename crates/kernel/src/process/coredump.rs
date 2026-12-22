@@ -616,7 +616,7 @@ impl Output<'_> {
         }
         let current = current();
         while !bytes.is_empty() {
-            let _ = cgroup::memory::settle();
+            let _ = cgroup::memory::settle(cgroup::memory::Holds::Something);
             if !goes_on(current.thread()) {
                 return false;
             }

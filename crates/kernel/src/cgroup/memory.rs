@@ -28,7 +28,9 @@ use alloc::{
 };
 use core::{
     ptr::null_mut,
-    sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{
+        AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+    },
     time::Duration,
 };
 
@@ -53,7 +55,7 @@ use crate::{
         signal::{self, SI_KERNEL},
         Mm, Process, Thread,
     },
-    sched::{self, Task},
+    sched::{self, Task, WaitQueue},
     sync::{IrqSpinLock, Mutex},
     time::{self, Instant},
 };
@@ -709,21 +711,21 @@ pub fn owe() {
 /// in between two steps of a long system call. `ENOMEM` if nothing is left
 /// that could go, and `EINTR` if the thread ends first.
 #[inline]
-pub fn settle() -> Result<(), Errno> {
+pub fn settle(holds: Holds) -> Result<(), Errno> {
     sched::with_current(|task| match task.user() {
-        Some(thread) if thread.take_owed_memory() => settle_for(thread),
+        Some(thread) if thread.take_owed_memory() => settle_for(thread, holds),
         _ => Ok(()),
     })
 }
 
 #[cold]
-fn settle_for(thread: &Thread) -> Result<(), Errno> {
-    relieve(thread, Short::Machine)?;
+fn settle_for(thread: &Thread, holds: Holds) -> Result<(), Errno> {
+    relieve(thread, Short::Machine, holds)?;
     let Some(account) = thread.process().membership().payer().account() else {
         return Ok(());
     };
     for above in account.upward() {
-        relieve(thread, Short::Group(above))?;
+        relieve(thread, Short::Group(above), holds)?;
     }
     slow_down(thread, &account);
     Ok(())
@@ -740,11 +742,10 @@ pub enum Waited {
     Never,
 }
 
-/// Waits until the machine has memory again that a program may have. Called
-/// with nothing held.
-pub fn wait_for_some() -> Waited {
+/// Waits until the machine has memory again that a program may have.
+pub fn wait_for_some(holds: Holds) -> Waited {
     sched::with_current(|task| {
-        let relieved = task.user().map(|me| relieve(me, Short::Machine));
+        let relieved = task.user().map(|me| relieve(me, Short::Machine, holds));
         match relieved {
             Some(Ok(())) => Waited::Enough,
             Some(Err(Errno::EINTR)) => Waited::Ends,
@@ -778,12 +779,72 @@ pub fn patiently<T>(mut get: impl FnMut() -> Result<T, Errno>) -> Result<T, Errn
     }
 }
 
+/// Whether a thread may hold a lock, or anything else that others wait for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Holds {
+    /// It holds nothing.
+    Nothing,
+    /// It may hold something.
+    Something,
+}
+
+/// How many threads make room for the machine at a time. More find the same
+/// pages, and wait for each other's locks.
+const MOST_TURNS: usize = 1;
+
+/// The turns that are taken, and who waits for one.
+struct Turns {
+    taken: AtomicUsize,
+    waiting: WaitQueue,
+}
+
+static TURNS: Turns = Turns {
+    taken: AtomicUsize::new(0),
+    waiting: WaitQueue::new(),
+};
+
+/// A turn at making room for the machine, which comes before every lock.
+struct Turn;
+
+impl Turn {
+    /// Waits for a turn; `None` once the machine has enough memory without
+    /// one, or `thread`, the caller, ends. The caller holds nothing, as the
+    /// one whose turn it is may need any lock of an address space or a file.
+    fn wait(thread: &Thread) -> Option<Turn> {
+        TURNS.waiting.wait_until(|| {
+            if signal::ends(thread) || Short::Machine.excess(0) == 0 {
+                return Some(None);
+            }
+            let more = |taken: usize| (taken < MOST_TURNS).then_some(taken + 1);
+            let taken = TURNS
+                .taken
+                .try_update(Ordering::Acquire, Ordering::Relaxed, more);
+            taken.is_ok().then(|| Some(Turn))
+        })
+    }
+}
+
+impl Drop for Turn {
+    /// Wakes all that wait, as most of them find enough memory.
+    fn drop(&mut self) {
+        TURNS.taken.fetch_sub(1, Ordering::Release);
+        TURNS.waiting.wake_all();
+    }
+}
+
 /// Has memory of `short` go until it has enough, or `thread`, the caller,
-/// ends, which is `EINTR`. `ENOMEM` if nothing is left that could go.
-fn relieve(thread: &Thread, short: Short) -> Result<(), Errno> {
+/// ends, which is `EINTR`. `ENOMEM` if nothing is left that could go. For
+/// the machine, a caller that holds nothing waits for its turn.
+fn relieve(thread: &Thread, short: Short, holds: Holds) -> Result<(), Errno> {
+    let takes_turns = holds == Holds::Nothing && matches!(short, Short::Machine);
+    let mut turn = None;
     while short.excess(0) > 0 {
         if signal::ends(thread) {
             return Err(Errno::EINTR);
+        }
+        if takes_turns && turn.is_none() {
+            turn = sched::memory_stall(|| Turn::wait(thread));
+            continue;
         }
         match make_room(short, 0, false) {
             Room::Made => {}
@@ -829,7 +890,7 @@ fn check_for(thread: &Thread) -> Result<(), Errno> {
         return Ok(());
     };
     let mut above = account.upward();
-    above.try_for_each(|above| relieve(thread, Short::Group(above)))
+    above.try_for_each(|above| relieve(thread, Short::Group(above), Holds::Something))
 }
 
 /// What has too little memory.
@@ -1069,7 +1130,11 @@ pub fn enforce(account: &Account) {
     if excess > 0 {
         sched::memory_stall(|| reclaim(Short::Group(account), excess, 0, false, false));
     }
-    let _ = relieve(process::current().thread(), Short::Group(account));
+    let _ = relieve(
+        process::current().thread(),
+        Short::Group(account),
+        Holds::Something,
+    );
 }
 
 /// Slows `thread`, the caller, down for being in a group past
