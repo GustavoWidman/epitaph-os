@@ -34,6 +34,7 @@ const HELP: &str = "systemd-tmpfiles [OPTIONS…] [CONFIGURATION FILE…]
   --clean                   Clean up files and directories
   --remove                  Remove files and directories marked for removal
   --cat-config              Print the configuration files
+  --dry-run                 Say what would be done and change nothing
   --user                    Execute user configuration
   --boot                    Execute actions only safe at boot
   --graceful                Quietly ignore unknown users or groups
@@ -132,7 +133,11 @@ pub fn run(name: &str, arguments: &[String]) -> i32 {
             continue;
         }
         for item in &items {
-            if let Err(error) = run.step(item, step, request.graceful) {
+            let done = match request.dry_run {
+                true => run.foresee(item, step),
+                false => run.step(item, step, request.graceful),
+            };
+            if let Err(error) = done {
                 eprintln!("<3>{}: {error}", item.path);
                 status = NOT_MADE;
             }
@@ -462,6 +467,116 @@ impl Run<'_> {
         outcome
     }
 
+    // Saying. None of this may change anything, so it shares nothing with
+    // what does but the walk that cleans, which is told to remove nothing.
+
+    fn foresee(&mut self, item: &Item, step: Step) -> io::Result<()> {
+        match step {
+            Step::Clean => self.clean_as(item, true),
+            Step::Remove => self.foresee_removal(item),
+            Step::Create => {
+                self.foresee_creation(item);
+                Ok(())
+            }
+        }
+    }
+
+    fn foresee_removal(&self, item: &Item) -> io::Result<()> {
+        if !matches!(
+            item.kind,
+            Kind::Remove | Kind::RemoveTree | Kind::EmptiedDirectory
+        ) {
+            return Ok(());
+        }
+        for name in self.matches(item) {
+            let Ok(found) = fs::symlink_metadata(&name) else {
+                continue;
+            };
+            if found.is_dir() && item.kind != Kind::Remove {
+                let place = Place::find(&name, false)?;
+                let held = Held::open(&place.path)?;
+                Cleaner::new(self.items, &held, None, false, true)?.clean(held, &name)?;
+            }
+            if item.kind != Kind::EmptiedDirectory {
+                eprintln!("Would remove \"{name}\".");
+            }
+        }
+        Ok(())
+    }
+
+    fn foresee_creation(&self, item: &Item) {
+        let path = item.path.as_str();
+        let kind = match item.kind {
+            Kind::File => "file",
+            Kind::Directory | Kind::EmptiedDirectory => "directory",
+            Kind::Pipe => "FIFO",
+            Kind::Device { .. } => "device node",
+            Kind::Link => "symlink",
+            Kind::Copy => "copy",
+            Kind::Write => {
+                for path in self.matches(item) {
+                    if fs::symlink_metadata(&path).is_ok() {
+                        eprintln!("Would write to \"{path}\".");
+                    }
+                }
+                return;
+            }
+            Kind::Adjust | Kind::AdjustTree | Kind::Attributes(_) | Kind::ExistingDirectory => {
+                for path in self.matches(item) {
+                    self.foresee_change(item, &path);
+                }
+                return;
+            }
+            Kind::Exclude | Kind::ExcludeAlone | Kind::Remove | Kind::RemoveTree => return,
+        };
+        let factory = format!("/usr/share/factory{path}");
+        let from = item.argument.as_deref().unwrap_or(&factory);
+        if fs::symlink_metadata(path).is_ok() {
+            if item.kind == Kind::Link && fs::read_link(path).is_ok_and(|to| to != Path::new(from))
+            {
+                if item.force || item.replace {
+                    eprintln!("Would replace \"{path}\".");
+                }
+                return;
+            }
+            return self.foresee_change(item, path);
+        }
+        let above = Path::new(path).parent().unwrap_or(Path::new("/"));
+        match item.kind {
+            Kind::Copy if Path::new(from).exists() => {
+                eprintln!("Would copy \"{from}\" to \"{path}\".")
+            }
+            Kind::Copy => {}
+            Kind::Link if item.if_target && !above.join(from).exists() => {}
+            Kind::File
+                if item.credential && item.argument.as_deref().and_then(credential).is_none() => {}
+            _ => eprintln!("Would create {kind} \"{path}\"."),
+        }
+    }
+
+    /// What would become of a file that is there.
+    fn foresee_change(&self, item: &Item, path: &str) {
+        let Ok(found) = fs::symlink_metadata(path) else {
+            return;
+        };
+        if let Kind::Attributes(_) = item.kind {
+            eprintln!("Would set attributes of \"{path}\".");
+            return;
+        }
+        let (user, group, mode) = self.wanted(item, &found, false, 0);
+        if user.is_some_and(|uid| uid != found.uid()) || group.is_some_and(|id| id != found.gid()) {
+            let owner = user.unwrap_or(found.uid());
+            let group = group.unwrap_or(found.gid());
+            eprintln!("Would change \"{path}\" to owner {owner}:{group}.");
+        }
+        if !found.is_symlink() && mode != found.mode() & 0o7777 {
+            eprintln!("Would change \"{path}\" to mode {mode:o}.");
+        }
+        if item.kind == Kind::AdjustTree && found.is_dir() {
+            eprintln!("Would adjust what is below \"{path}\".");
+        }
+    }
+
     // Making.
 
     fn create(&mut self, item: &Item) -> io::Result<()> {
@@ -658,6 +773,32 @@ impl Run<'_> {
         if !found.is_dir() && found.nlink() > 1 && !links_are_protected() {
             return Err(problem("the file has other names".to_string()));
         }
+        let (user, group, mode) = self.wanted(item, &found, new, usual);
+        let bits = found.mode() & 0o7777;
+        let moves = user.is_some_and(|uid| uid != found.uid())
+            || group.is_some_and(|gid| gid != found.gid());
+        if moves {
+            if !found.is_symlink() && bits & mode != bits {
+                fs::set_permissions(held.path(), Permissions::from_mode(bits & mode))?;
+            }
+            held.chown(user, group)?;
+        }
+        // A new owner loses the special bits.
+        if !found.is_symlink() && (mode != bits || moves) {
+            fs::set_permissions(held.path(), Permissions::from_mode(mode))?;
+        }
+        Ok(())
+    }
+
+    /// The owner, group and mode that an item wants a file to have. Without
+    /// one of the first two, the file keeps what it has.
+    fn wanted(
+        &self,
+        item: &Item,
+        found: &fs::Metadata,
+        new: bool,
+        usual: u32,
+    ) -> (Option<u32>, Option<u32>, u32) {
         let user = item
             .user
             .as_ref()
@@ -675,19 +816,7 @@ impl Run<'_> {
             None if new => usual,
             None => bits,
         };
-        let moves = user.is_some_and(|uid| uid != found.uid())
-            || group.is_some_and(|gid| gid != found.gid());
-        if moves {
-            if !found.is_symlink() && bits & mode != bits {
-                fs::set_permissions(held.path(), Permissions::from_mode(bits & mode))?;
-            }
-            held.chown(user, group)?;
-        }
-        // A new owner loses the special bits.
-        if !found.is_symlink() && (mode != bits || moves) {
-            fs::set_permissions(held.path(), Permissions::from_mode(mode))?;
-        }
-        Ok(())
+        (user, group, mode)
     }
 
     fn adjust_tree(&mut self, item: &Item, path: &Path) -> io::Result<()> {
@@ -770,10 +899,15 @@ impl Run<'_> {
 
     /// Removes what is in a directory, except for what other items are about.
     fn empty(&self, directory: Held, name: &str) -> io::Result<()> {
-        Cleaner::new(self.items, &directory, None, false)?.clean(directory, name)
+        Cleaner::new(self.items, &directory, None, false, false)?.clean(directory, name)
     }
 
     fn clean(&mut self, item: &Item) -> io::Result<()> {
+        self.clean_as(item, false)
+    }
+
+    /// Cleans for an item, or with `dry` only says what would go.
+    fn clean_as(&mut self, item: &Item, dry: bool) -> io::Result<()> {
         // An X rule can name a directory below an x exclusion. The
         // enclosing cleanup never enters it, so run its own age pass.
         let inherited = if item.kind == Kind::ExcludeAlone {
@@ -798,7 +932,8 @@ impl Run<'_> {
             if !held.metadata()?.is_dir() {
                 return Ok(());
             }
-            Cleaner::new(run.items, &held, Some(before), item.keep_first_level)?.clean(held, name)
+            let keep = item.keep_first_level;
+            Cleaner::new(run.items, &held, Some(before), keep, dry)?.clean(held, name)
         })
     }
 }
@@ -810,6 +945,8 @@ struct Cleaner<'a> {
     before: Option<SystemTime>,
     /// Not what is in the directory itself, only what is below that.
     keep_first_level: bool,
+    /// Say what would go and remove nothing.
+    dry: bool,
     device: u64,
     mount: Option<u64>,
     /// Whether the directory is where its filesystem is mounted.
@@ -824,6 +961,7 @@ impl<'a> Cleaner<'a> {
         directory: &Held,
         before: Option<SystemTime>,
         keep_first_level: bool,
+        dry: bool,
     ) -> io::Result<Cleaner<'a>> {
         let mount = directory.mount();
         let above = Held::open(directory.path().join(".."))?;
@@ -831,6 +969,7 @@ impl<'a> Cleaner<'a> {
             items,
             before,
             keep_first_level,
+            dry,
             device: directory.metadata()?.dev(),
             mount,
             is_mount_point: above.mount() != mount,
@@ -916,7 +1055,10 @@ impl Visitor for Cleaner<'_> {
             return Ok(!recovers && file.mount() == self.mount && !is_locked(file));
         }
         if claim.is_none() && self.may_go(step) {
-            unless_in_use(fs::remove_file(step.path))?;
+            match self.dry {
+                true => eprintln!("Would remove \"{}\".", step.name.display()),
+                false => unless_in_use(fs::remove_file(step.path))?,
+            }
         }
         Ok(false)
     }
@@ -924,6 +1066,10 @@ impl Visitor for Cleaner<'_> {
     fn leave(&mut self, step: &held::Step) -> io::Result<()> {
         let stays = self.keep_first_level && step.depth == 1;
         if stays || self.claim(step.name).is_some() || !self.is_old(step.found.mtime()) {
+            return Ok(());
+        }
+        if self.dry {
+            eprintln!("Would remove directory \"{}\".", step.name.display());
             return Ok(());
         }
         unless_in_use(fs::remove_dir(step.path))

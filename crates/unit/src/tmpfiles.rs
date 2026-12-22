@@ -374,6 +374,8 @@ pub struct Request {
     /// Forgive what the kernel does not let it do.
     pub graceful: bool,
     pub user: bool,
+    /// Say what would be done and change nothing.
+    pub dry_run: bool,
     /// Print the configuration and do nothing.
     pub cat_config: bool,
     pub help: bool,
@@ -408,6 +410,7 @@ pub fn request(arguments: &[String]) -> Result<Request, String> {
             ("--user", None) => request.user = true,
             ("--boot", None) => request.scope.boot = true,
             ("--graceful", None) => request.graceful = true,
+            ("--dry-run", None) => request.dry_run = true,
             ("--cat-config", None) => request.cat_config = true,
             ("-h" | "--help", None) => request.help = true,
             ("--version", None) => request.version = true,

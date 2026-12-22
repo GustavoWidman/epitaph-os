@@ -2080,6 +2080,7 @@ fn tmpfiles_reads_its_command_line() {
     assert!(request("--help").unwrap().help);
     assert!(request("-h --create").unwrap().help);
     assert!(request("--version").unwrap().version);
+    assert!(request("--dry-run --create").unwrap().dry_run);
     let refused = |line: &str| request(line).unwrap_err();
     assert_eq!(refused("--create --prefix"), "--prefix needs a value");
     assert_eq!(
