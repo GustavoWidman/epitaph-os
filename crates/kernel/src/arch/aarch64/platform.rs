@@ -12,6 +12,7 @@ use crate::{
 impl Platform for Aarch64 {
     fn init_platform(madt: &Madt) {
         timer::disarm();
+        timer::find_clock(madt);
         gic::init(madt);
         serial::serial().enable_receive_interrupt();
     }

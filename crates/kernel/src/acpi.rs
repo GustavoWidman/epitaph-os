@@ -37,6 +37,10 @@ pub struct Madt {
     /// The processors the firmware lists as usable, in table order: local
     /// APIC IDs on `x86_64`, MPIDR affinity values on `aarch64`.
     pub cpus: Vec<u64>,
+    /// QEMU made the tables, as it does for `virt`, but not for boards whose
+    /// firmware brings its own.
+    #[cfg(target_arch = "aarch64")]
+    pub is_by_qemu: bool,
 }
 
 /// A GICv2m frame.
@@ -73,7 +77,11 @@ impl Madt {
     }
 
     fn parse(table: Bytes) -> Self {
-        let mut madt = Madt::default();
+        let mut madt = Madt {
+            #[cfg(target_arch = "aarch64")]
+            is_by_qemu: table.slice(10, 6) == b"BOCHS ",
+            ..Madt::default()
+        };
         let mut offset = 44;
         while offset + 2 <= table.len {
             let (kind, len) = (table.u8(offset), usize::from(table.u8(offset + 1)));
