@@ -118,6 +118,19 @@ impl Init {
                     },
                 });
             }
+            Action::Queue {
+                unit,
+                processes,
+                signal,
+                value,
+                request,
+            } => {
+                let mut any = false;
+                for pid in processes {
+                    any |= self.queue_signal(unit, pid, signal, value).is_ok();
+                }
+                return Some(Event::KillResult { request, any });
+            }
             Action::Check {
                 unit,
                 conditions,

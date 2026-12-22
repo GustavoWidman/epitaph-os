@@ -107,6 +107,62 @@ pub fn signal_process(process: &OwnedFd, signal: i32) -> io::Result<()> {
     check(result as libc::c_int).map(drop)
 }
 
+/// The kernel's `siginfo_t` for a queued signal, which `libc` gives no way
+/// to fill in.
+#[repr(C)]
+struct Queued {
+    signal: i32,
+    errno: i32,
+    code: i32,
+    pad: i32,
+    sender: libc::pid_t,
+    uid: libc::uid_t,
+    /// The `sigval`, of which an `int` is the low half.
+    value: u64,
+    rest: [u64; 12],
+}
+
+const _: () = assert!(size_of::<Queued>() == size_of::<libc::siginfo_t>());
+
+fn queued(signal: i32, value: i32) -> Queued {
+    Queued {
+        signal,
+        errno: 0,
+        code: libc::SI_QUEUE,
+        pad: 0,
+        // SAFETY: no pointers.
+        sender: unsafe { libc::getpid() },
+        uid: 0,
+        value: u64::from(value as u32),
+        rest: [0; 12],
+    }
+}
+
+/// `sigqueue`, for a child that has not been waited for.
+pub fn queue(pid: libc::pid_t, signal: i32, value: i32) -> io::Result<()> {
+    let info = queued(signal, value);
+    // SAFETY: the kernel reads a whole `siginfo_t` from `info`.
+    let result = unsafe { libc::syscall(libc::SYS_rt_sigqueueinfo, pid, signal, &raw const info) };
+    check(result as libc::c_int).map(drop)
+}
+
+/// The same for a process that is watched, and never another that has its
+/// number since.
+pub fn queue_to_process(process: &OwnedFd, signal: i32, value: i32) -> io::Result<()> {
+    let info = queued(signal, value);
+    // SAFETY: the kernel reads a whole `siginfo_t` from `info`.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            process.as_raw_fd(),
+            signal,
+            &raw const info,
+            0u32,
+        )
+    };
+    check(result as libc::c_int).map(drop)
+}
+
 pub fn clock() -> Clock {
     let read = |id| {
         let mut time = MaybeUninit::<libc::timespec>::zeroed();

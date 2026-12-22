@@ -271,7 +271,6 @@ fn absent(arguments: &[String]) -> Option<&'static str> {
         "log-target" => "log target to read or set",
         "service-watchdogs" => "switch for the watchdogs of services",
         "enqueue-marked" => "units marked for a restart",
-        "kill" if given("--kill-value") => "value to send with a signal",
         "kill" if given("--kill-subgroup") => "way to signal a part of a unit",
         "list-jobs" if given("--after") || given("--before") => {
             "record of which job waits for which"

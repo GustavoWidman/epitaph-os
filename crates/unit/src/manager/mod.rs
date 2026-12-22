@@ -275,6 +275,15 @@ pub enum Action {
         then: Vec<i32>,
         request: Option<KillRequest>,
     },
+    /// Queues `signal` with `value` for each of the processes. Answered by
+    /// [`Event::KillResult`].
+    Queue {
+        unit: UnitId,
+        processes: Vec<Pid>,
+        signal: i32,
+        value: i32,
+        request: KillRequest,
+    },
     /// Answered by [`Event::Checked`]. Whoever checks logs what does not hold.
     Check {
         unit: UnitId,
@@ -544,6 +553,13 @@ pub enum Event {
         name: Name,
         whom: KillWhom,
         signal: i32,
+    },
+    QueueSignal {
+        client: u64,
+        name: Name,
+        whom: KillWhom,
+        signal: i32,
+        value: i32,
     },
     KillResult {
         request: KillRequest,
@@ -1086,6 +1102,20 @@ impl<F: Files> Manager<F> {
                             client,
                             result: Err(problem),
                         });
+                self.actions.push(action);
+            }
+            Event::QueueSignal {
+                client,
+                name,
+                whom,
+                signal,
+                value,
+            } => {
+                let queued = self.queue_signal(client, &name, whom, signal, value);
+                let action = queued.unwrap_or_else(|reason| Action::Reply {
+                    client,
+                    result: Err(reason),
+                });
                 self.actions.push(action);
             }
             Event::KillResult { request, any } => self.actions.push(request.reply(any)),

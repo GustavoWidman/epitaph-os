@@ -275,7 +275,7 @@ pub const SIGPIPE: i32 = 13;
 pub const SIGTERM: i32 = 15;
 pub const SIGCONT: i32 = 18;
 
-const SIGRTMIN: i32 = 34;
+pub(crate) const SIGRTMIN: i32 = 34;
 pub(crate) const SIGRTMAX: i32 = 64;
 
 /// A signal by number or name, with or without `SIG`, or `RTMIN+n`.

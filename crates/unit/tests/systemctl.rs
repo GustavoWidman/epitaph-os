@@ -233,11 +233,6 @@ fn what_this_manager_has_not_is_named() {
             "switch for the watchdogs of services",
         ),
         ("enqueue-marked", "units marked for a restart"),
-        ("kill --kill-value=3 a", "value to send with a signal"),
-        (
-            "--kill-value 3 kill -s HUP a",
-            "value to send with a signal",
-        ),
         (
             "kill -s HUP --kill-subgroup=/x a",
             "way to signal a part of a unit",
@@ -257,6 +252,7 @@ fn what_this_manager_has_not_is_named() {
     for text in [
         "clean a --what=state",
         "freeze a",
+        "--kill-value 3 kill -s RTMIN+1 a",
         "thaw a",
         "service-log-level a debug",
         "service-log-target a",
