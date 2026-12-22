@@ -1300,6 +1300,10 @@ The scripts of `userspace/tests/fsbench` are the tests of the `fsbench` boot and
 
 An `aarch64` machine other than `ktest`'s may have no source of random bytes but time: without `RNDR` in its CPU its firmware has no seed either, and Epitaph seeds its pool from late sleeps. Linux, booted without firmware, gets a seed from QEMU's device tree there.
 
+### The wireguard crate
+
+`cargo test -p wireguard` tests the WireGuard protocol on the host. `transcript.rs` compares a handshake with a preshared key, its codes, a cookie and packets both ways, byte for byte, with what wireguard-go made of the same keys, random bytes and time. The other tests drive two ends in simulated time over a network that loses, repeats and reorders messages: `timing.rs` checks when an end speaks up by itself, `network.rs` that every packet comes at most once and that sessions recover, and `cookies.rs` what an end with too much to do asks for. `hostile.rs` sends random and damaged messages; `WIREGUARD_CASES` raises their number from 3000.
+
 ### The disk drivers
 
 The `ktest::usb` tests run the xHCI driver on a controller and devices that a thread plays, whose registers are plain memory, for what QEMU's devices never do. `ktest::usb::keyboard` checks that a keyboard is found and that its reports arrive one after another in the same memory, `ktest::usb::hid_without_input` that the driver asks an interface for no report if nothing would take it, such as the media keys of a keyboard, and `ktest::usb::silent_device` that a device which never takes an address costs neither the controller nor the keyboard beside it. `ktest::usb::stop_before_start` checks that an endpoint which starts late is stopped all the same. `ktest::usb::stuck_disk` checks that a disk which never answers a read does not keep the keyboard beside it waiting. `ktest::usb::unready_slot` checks that a slot of a card reader which says for ever that it is becoming ready does not hide the next slot. `ktest::usb::dropped_report` checks that a report goes nowhere once its keyboard is let go. A command has 1 second there instead of 3, and a disk 1 second to become ready instead of 100.

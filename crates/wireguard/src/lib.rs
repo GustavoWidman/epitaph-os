@@ -19,6 +19,7 @@
 extern crate alloc;
 
 mod aead;
+pub mod allowed;
 pub mod cookie;
 pub mod handshake;
 pub mod inner;
