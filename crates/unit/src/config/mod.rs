@@ -486,7 +486,12 @@ impl Unit {
             allow_isolate: false,
             ignore_on_isolate: matches!(
                 name.kind(),
-                Kind::Device | Kind::Slice | Kind::Scope | Kind::Automount
+                Kind::Device
+                    | Kind::Slice
+                    | Kind::Scope
+                    | Kind::Automount
+                    | Kind::Mount
+                    | Kind::Swap
             ),
             survive_final_kill: false,
             on_failure_job_mode: JobMode::Replace,

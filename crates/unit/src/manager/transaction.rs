@@ -332,16 +332,19 @@ impl<F: Files> Manager<F> {
         self.link_existing(unit);
     }
 
-    /// Adds a stop for every unit the plan does not mention.
+    /// Adds a stop for every unit the plan does not mention. What a socket,
+    /// timer or path that stays has started stays too.
     fn isolate(&mut self, plan: &mut Plan) {
-        for unit in self.units.ids() {
+        let stays = |unit: UnitId| {
+            self.units[unit].unit.ignore_on_isolate || plan.jobs_of(unit).next().is_some()
+        };
+        let mut stopped = self.units.ids();
+        stopped.retain(|&unit| {
             let idle = self.active(unit).is_down() && self.units[unit].job.is_none();
-            if self.units[unit].unit.ignore_on_isolate
-                || plan.jobs_of(unit).next().is_some()
-                || idle
-            {
-                continue;
-            }
+            let triggers = self.related(unit, &[Dep::TriggeredBy]);
+            !idle && !stays(unit) && !triggers.into_iter().any(stays)
+        });
+        for unit in stopped {
             let job = plan.jobs.len();
             plan.jobs.push(Planned {
                 id: self.next_job_id(),
