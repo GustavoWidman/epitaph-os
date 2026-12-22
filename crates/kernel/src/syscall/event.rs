@@ -5,8 +5,8 @@ use alloc::sync::Arc;
 use core::time::Duration;
 
 use abi::{
-    AtFlags, EpollCtl, EpollEvent, Errno, EventFlags, Itimerspec, OpenFlags, Personality,
-    WatchMask, AT_FDCWD,
+    AtFlags, EpollCtl, EpollEvent, EpollFlags, Errno, EventFlags, Itimerspec, OpenFlags,
+    Personality, WatchMask, AT_FDCWD,
 };
 use cred::Capability;
 use vfs::{Access, FileOps, OpenFile, PollEvents};
@@ -77,7 +77,12 @@ pub(crate) fn read_control(personality: Personality, op: u32, event: u64) -> Res
         let mut bytes = [0u8; 16];
         let size = EpollEvent::size(personality);
         uaccess::copy_from_user(event, &mut bytes[..size])?;
-        Ok(EpollEvent::decode(personality, &bytes).expect("a whole event"))
+        let mut event = EpollEvent::decode(personality, &bytes).expect("a whole event");
+        // Who may not keep the machine awake does not get to ask for it.
+        if !process::capable(Capability::BlockSuspend) {
+            event.events &= !EpollFlags::EPOLLWAKEUP.0;
+        }
+        Ok(event)
     };
     Ok(match EpollCtl(op) {
         EpollCtl::EPOLL_CTL_ADD => Control::Add(read_event()?),
