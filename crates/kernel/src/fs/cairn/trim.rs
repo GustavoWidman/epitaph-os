@@ -55,12 +55,14 @@ impl Shared {
         if self.writes.failed() {
             return Err(Errno::EIO);
         }
-        let started = self.volume.write().start_discards(trimming);
+        let started = self.volume.write_anyway().start_discards(trimming);
         if !started.map_err(report)? {
             return Ok(false);
         }
         let done = self.writes.end_discards();
-        self.volume.write().finish_discards(trimming, done.is_ok());
+        self.volume
+            .write_anyway()
+            .finish_discards(trimming, done.is_ok());
         done.map(|()| true)
     }
 }

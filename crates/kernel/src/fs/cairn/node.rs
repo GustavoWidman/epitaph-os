@@ -421,7 +421,6 @@ impl Node {
     /// Makes what `node` asks for in this directory, with a name or without.
     fn make(&self, name: Option<&[u8]>, node: NewNode<'_>) -> Result<Arc<Node>, Errno> {
         self.dir()?;
-        self.shared.writable()?;
         self.shared.room_for_names()?;
         let (kind, target, rdev) = match node.kind {
             NodeKind::Regular => (Kind::File, &[][..], Dev::default()),
@@ -449,7 +448,7 @@ impl Node {
             rdev: u32::try_from(rdev.encode()).map_err(|_| Errno::EINVAL)?,
             attributes: &attributes,
         };
-        let mut volume = self.shared.volume.write();
+        let mut volume = self.shared.to_change()?;
         let id = match name {
             Some(name) => volume.create(self.id, name, &new, target),
             None => volume.unnamed(&new),
@@ -469,10 +468,9 @@ impl Node {
 
     fn remove(&self, name: &[u8], directory: bool) -> Result<(), Errno> {
         self.dir()?;
-        self.shared.writable()?;
         let _changing = self.known.changing(name);
         {
-            let mut volume = self.shared.volume.write();
+            let mut volume = self.shared.to_change()?;
             let id = volume.lookup(self.id, name).map_err(report)?;
             let raw = volume.inode(id).map_err(report)?;
             match (raw.kind == Kind::Directory, directory) {
@@ -598,10 +596,9 @@ impl Inode for Node {
     }
 
     fn set_file_flags(&self, flags: u32) -> vfs::Result<()> {
-        self.shared.writable()?;
         let _io = self.io.write();
         {
-            let mut volume = self.shared.volume.write();
+            let mut volume = self.shared.to_change()?;
             let old = self.raw.lock().flags;
             if flags & !CHANGEABLE_FLAGS != 0 {
                 return Err(Errno::EOPNOTSUPP);
@@ -645,11 +642,10 @@ impl Inode for Node {
                 return;
             }
         }
-        if self.shared.writable().is_err() {
-            return;
-        }
         {
-            let mut volume = self.shared.volume.write();
+            let Ok(mut volume) = self.shared.to_change() else {
+                return;
+            };
             // Without room for it the time stays as it is.
             if volume.update(self.id, |inode| inode.atime = now).is_err() {
                 return;
@@ -711,7 +707,6 @@ impl Inode for Node {
     }
 
     fn setattr(&self, attr: &SetAttr) -> vfs::Result<()> {
-        self.shared.writable()?;
         if self.raw.lock().flags & flags::IMMUTABLE != 0 {
             return Err(Errno::EPERM);
         }
@@ -732,7 +727,7 @@ impl Inode for Node {
             || attr.atime.is_some()
             || attr.mtime.is_some();
         if attr.size.is_none() || changes_more {
-            let mut volume = self.shared.volume.write();
+            let mut volume = self.shared.to_change()?;
             if let Some(perm) = attr.perm {
                 let mut acls = self.acls_in(&volume)?;
                 if acls.access.is_some() {
@@ -1091,12 +1086,11 @@ impl Inode for Node {
 
     fn link(&self, name: &[u8], inode: &Arc<dyn Inode>) -> vfs::Result<()> {
         self.dir()?;
-        self.shared.writable()?;
         let _changing = self.known.changing(name);
         let target = self.of(inode)?;
         self.shared.room_for_names()?;
         {
-            let mut volume = self.shared.volume.write();
+            let mut volume = self.shared.to_change()?;
             let first = !target.is_named();
             if first && !target.linkable.load(Ordering::Relaxed) {
                 return Err(Errno::ENOENT);
@@ -1130,7 +1124,6 @@ impl Inode for Node {
         mode: RenameMode,
     ) -> vfs::Result<()> {
         self.dir()?;
-        self.shared.writable()?;
         let target = self.of(new_dir)?;
         target.dir()?;
         let _changing = [
@@ -1151,7 +1144,7 @@ impl Inode for Node {
             self.write_back_source(old_name, target, new_name)?;
         }
         {
-            let mut volume = self.shared.volume.write();
+            let mut volume = self.shared.to_change()?;
             let moved = self.named(&volume, old_name)?.ok_or(Errno::ENOENT)?;
             let other = target.named(&volume, new_name)?;
             let rename = |volume: &mut Volume<Disk>, keep: bool| {
@@ -1255,7 +1248,6 @@ impl Inode for Node {
         acl: Option<Arc<Acl>>,
         keeps_group_id: bool,
     ) -> vfs::Result<()> {
-        self.shared.writable()?;
         if acl.is_some() {
             self.shared.room_for_names()?;
         }
@@ -1263,7 +1255,7 @@ impl Inode for Node {
         // As on Linux, the bit stays when a list goes away.
         let drops_group_id = kind == AclKind::Access && acl.is_some() && !keeps_group_id;
         {
-            let mut volume = self.shared.volume.write();
+            let mut volume = self.shared.to_change()?;
             let mut acls = self.acls_in(&volume)?;
             let old = u32::from(self.raw.lock().perm);
             let mut perm = acls.set(kind, acl, old);
@@ -1307,10 +1299,9 @@ impl Inode for Node {
     }
 
     fn setxattr(&self, name: &[u8], value: &[u8], flags: u32) -> vfs::Result<()> {
-        self.shared.writable()?;
         self.shared.room_for_names()?;
         {
-            let mut volume = self.shared.volume.write();
+            let mut volume = self.shared.to_change()?;
             let exists = volume.attribute(self.id, name).is_ok();
             match flags {
                 0 => {}
@@ -1330,9 +1321,8 @@ impl Inode for Node {
     }
 
     fn removexattr(&self, name: &[u8]) -> vfs::Result<()> {
-        self.shared.writable()?;
         {
-            let mut volume = self.shared.volume.write();
+            let mut volume = self.shared.to_change()?;
             self.file_caps.store(FILE_CAPS_UNKNOWN, Ordering::Release);
             match volume.set_attribute(self.id, name, None) {
                 Ok(()) => {}

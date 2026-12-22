@@ -45,8 +45,10 @@ impl Shelf {
         self.volume.read()
     }
 
-    /// The volume to change, at the present time.
-    pub(super) fn write(&self) -> Writer<'_> {
+    /// The volume to write, at the present time, even while it becomes
+    /// read-only: for commits, writebacks and trims. What a program changes
+    /// goes through [`Shared::to_change`](super::Shared::to_change).
+    pub(super) fn write_anyway(&self) -> Writer<'_> {
         let mut volume = self.volume.write();
         volume.now = super::now();
         volume.promised = self.promised();
