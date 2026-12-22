@@ -119,6 +119,50 @@ fn room_is_known_with_the_leaves_only() -> Result<()> {
     fs.reserve(needs())
 }
 
+/// Those that nobody used go first. One that changed stays until a checkpoint
+/// has it, and nothing is lost with those that go.
+#[test]
+fn clean_leaves_go_in_turn() -> Result<()> {
+    let (mut fs, files) = many_files()?;
+    fs.load_all()?;
+    fs.write(files[300], 0, &[9; 10])?;
+    let (whole, one) = (fs.memory(), tree::NODE);
+    assert_eq!(whole - fs.clean(), fs.held() - fs.pending.items.len());
+    // After a turn in which all are used, the hand takes the first.
+    assert!((one..2 * one).contains(&fs.drop_clean(1)));
+    // This one is used again each time.
+    let mut left = fs.clean();
+    while left > 2 * one {
+        assert_eq!(fs.inode(files[1000])?.size, 700);
+        assert!(fs.drop_clean(one) >= one);
+        assert!(fs.clean() < left);
+        left = fs.clean();
+    }
+    assert_eq!(fs.inode(files[1000])?.size, 700);
+    assert!(matches!(fs.inode(files[1500]), Err(Error::Absent(_))));
+
+    fs.drop_clean(usize::MAX);
+    assert_eq!(fs.clean(), 0);
+    // Whoever asks for more does not look at the whole index for it.
+    let visited = fs.tree.visited;
+    assert_eq!(fs.drop_clean(usize::MAX), 0);
+    assert_eq!(fs.tree.visited, visited);
+    assert!(fs.tree.counts());
+    assert!((one..3 * one).contains(&fs.memory()), "{}", fs.memory());
+    assert_eq!(fs.inode(files[300])?.size, 700);
+    fs.checkpoint()?;
+    assert!(fs.tree.counts());
+    fs.drop_clean(usize::MAX);
+    assert_eq!(fs.memory(), 0);
+    for (i, &id) in files.iter().enumerate() {
+        let mut data = vec![0; 700];
+        let read = fs.read(id, 0, &mut data)?;
+        let start = if i == 300 { 9 } else { i as u8 };
+        assert_eq!((read, data[0], data[699]), (700, start, i as u8));
+    }
+    Ok(())
+}
+
 /// Leaves can be read while others change the volume, one after the other
 /// ahead of who needs them. One that was written anew meanwhile stays out.
 #[test]

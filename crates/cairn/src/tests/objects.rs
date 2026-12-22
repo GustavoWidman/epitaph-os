@@ -879,13 +879,12 @@ fn a_mount_for_writing_flushes_first() -> Result<()> {
     Ok(())
 }
 
-/// A volume whose tree has all the memory it may take is full, but what frees
-/// some or needs no more goes on. A mount stops before it has read it all.
+/// A volume whose index has all the memory it may take is full, but what
+/// frees some or needs no more goes on. A mount stops before it has it all.
 #[test]
-fn a_tree_takes_no_more_memory_than_it_may() -> Result<()> {
-    const MOST: usize = 4 << 20;
-    // A node, and what the tree has for its items.
-    const LEAF: usize = tree::NODE + 4096;
+fn an_index_takes_no_more_memory_than_it_may() -> Result<()> {
+    const LEAVES: usize = 250;
+    const MOST: usize = Tree::index_of(LEAVES);
     let mut fs = format_disk(Disk::default())?;
     let old = fs.file(ROOT, b"old", &[1; 100_000])?;
     fs.most_memory = MOST;
@@ -897,8 +896,10 @@ fn a_tree_takes_no_more_memory_than_it_may() -> Result<()> {
         }
     };
     assert_eq!(error, Error::Full);
-    assert!((MOST / 2000..MOST / 1200).contains(&count), "{count} files");
-    assert!((MOST - LEAF..MOST + LEAF).contains(&fs.memory()));
+    // Each leaf is between half full and full of files of 1,000 bytes.
+    assert!((LEAVES * 7..LEAVES * 16).contains(&count), "{count} files");
+    // The last change may add a leaf.
+    assert!((LEAVES..=LEAVES + 1).contains(&(fs.index() / Tree::index_of(1))));
     assert_eq!(fs.usage().available, 0);
     assert!(!fs.fits(Promise { blocks: 1, rows: 1 }));
     assert!(!fs.make_room(Promise::default())?);
@@ -911,22 +912,21 @@ fn a_tree_takes_no_more_memory_than_it_may() -> Result<()> {
     fs.write(old, 0, &[3; 100_000])?;
     fs.checkpoint()?;
 
-    let mut disk = fs.disk;
-    disk.reads = 0;
-    let small = Volume::mount_within(disk.clone(), MOST / 2);
+    let small = Volume::mount_within(fs.disk.clone(), MOST / 2);
     assert!(matches!(small, Err(Error::Memory)));
-    let mut fs = Volume::mount_within(disk, 2 * MOST)?;
+    let mut fs = Volume::mount_within(fs.disk, 2 * MOST)?;
     fs.most_memory = MOST;
-    let memory = fs.memory();
+    let index = fs.index();
     for i in 0..count {
         fs.remove(ROOT, format!("{i}").as_bytes())?;
     }
     fs.checkpoint()?;
-    assert!(fs.memory() < 2 * LEAF, "{} of {memory} left", fs.memory());
+    let left = fs.index();
+    assert!(left <= Tree::index_of(2), "{left} of {index} left");
     fs.file(ROOT, b"new", &[4; 1000])?;
-    let kept = fs.memory();
     fs.checkpoint()?;
-    assert_eq!(mount(fs.disk)?.memory(), kept);
+    let kept = fs.index();
+    assert_eq!(mount(fs.disk)?.index(), kept);
     Ok(())
 }
 

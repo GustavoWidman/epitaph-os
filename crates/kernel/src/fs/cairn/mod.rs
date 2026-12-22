@@ -589,7 +589,9 @@ impl Shared {
 
     /// Drops up to `want` clean pages no one holds or maps, then the names
     /// that directories were asked for. Takes no lock it would wait for and
-    /// allocates nothing; see [`reclaim`].
+    /// allocates nothing; see [`reclaim`]. The lock of the volume is not for
+    /// here, as it takes a spin lock to let go of it. So leaves of the tree
+    /// go later, if there is not enough of the rest.
     fn reclaim(&self, want: usize) -> usize {
         let Some(nodes) = self.nodes.try_lock() else {
             return 0;
@@ -606,6 +608,9 @@ impl Shared {
                 break;
             }
             dropped += node.try_forget_names();
+        }
+        if dropped < want {
+            self.volume.ask(want - dropped);
         }
         dropped
     }
@@ -780,7 +785,15 @@ pub(super) fn forget_unused(want: usize) -> usize {
         let left = want.saturating_mul(per_page).saturating_sub(forgotten);
         forgotten += shared.forget_unused(left);
     }
-    forgotten.div_ceil(per_page)
+    let mut freed = forgotten.div_ceil(per_page);
+    // One leaf has what it takes to find some 25 files, so they go last.
+    for shared in mounted() {
+        if freed >= want {
+            break;
+        }
+        freed += shared.volume.try_drop_leaves(want - freed);
+    }
+    freed
 }
 
 /// See [`super::caches::unmap_of`].
@@ -982,6 +995,27 @@ pub fn check_options(options: &[u8]) -> vfs::Result<()> {
     }
 }
 
+#[cfg(feature = "ktest")]
+impl CairnFs {
+    /// Has the volume let go of leaves of its tree once all volumes have more
+    /// than `bytes`.
+    pub(crate) fn limit_leaves(&self, bytes: usize) {
+        self.shared.volume.limit_leaves(bytes);
+    }
+
+    /// Bytes of its leaves that are in memory, and of those that could go.
+    pub(crate) fn leaves(&self) -> (usize, usize) {
+        self.shared.volume.leaves()
+    }
+}
+
+/// How often somebody kept a volume while the disk read leaves of its tree,
+/// as others dropped them again and again.
+#[cfg(feature = "ktest")]
+pub(crate) fn last_resorts() -> usize {
+    volume::LAST_RESORTS.load(Ordering::Relaxed)
+}
+
 impl FileSystem for CairnFs {
     fn reconfigure(&self, options: &[u8], _cred: &vfs::Cred) -> vfs::Result<()> {
         check_options(options)
@@ -1086,7 +1120,8 @@ impl FileSystem for CairnFs {
         };
         let dropped = unused.iter().map(|node| node.page_count()).sum::<usize>();
         drop(unused);
-        dropped + used.iter().map(|node| node.drop_clean()).sum::<usize>()
+        let dropped = dropped + used.iter().map(|node| node.drop_clean()).sum::<usize>();
+        dropped + self.shared.volume.drop_leaves()
     }
 
     fn sync(&self) -> vfs::Result<()> {

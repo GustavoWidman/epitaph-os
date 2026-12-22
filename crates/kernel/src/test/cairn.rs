@@ -47,6 +47,7 @@ pub(super) const TESTS: &[Test] = &[
     ("trims_among_writers", trims_among_writers),
     ("reads_beside_a_checkpoint", reads_beside_a_checkpoint),
     ("leaves_beside_others", leaves_beside_others),
+    ("leaves_that_go", leaves_that_go),
     ("failed_write", failed_write),
     ("lost_growth", lost_growth),
     ("refused_cuts", refused_cuts),
@@ -1086,6 +1087,124 @@ fn leaves_beside_others() -> TestResult {
     check(reads == 1, "two who need the same part read it twice")?;
     let found = found.lock();
     check(are_over && found[0] == found[1], "a name has two files")
+}
+
+/// A tree four times as large as its leaves may be, with readers, a writer
+/// and somebody who wants memory back. What they read is what was written, and
+/// after a power cut everything is there that was synced.
+fn leaves_that_go() -> TestResult {
+    const FILES: usize = 3000;
+    const SIZE: usize = 700;
+    const MOST: usize = 512 << 10;
+    /// The next of a row of numbers in no order.
+    fn chosen(state: &mut usize) -> usize {
+        *state = (*state * 1_103_515_245 + 12_345) % (1 << 31);
+        (*state >> 8) % FILES
+    }
+    let name = |i: usize| format!("{i}");
+    let (fs, disk) = mount(empty()?)?;
+    let root = fs.root();
+    for i in 0..FILES {
+        file(&root, name(i).as_bytes(), &[i as u8; SIZE])?;
+        sched::yield_now();
+    }
+    drop(root);
+    fs.unmounted();
+    let left = core::mem::take(&mut *disk.durable.lock());
+    let (fs, disk) = mount(left)?;
+    let root = fs.root();
+    let is_whole = |file: &Arc<dyn Inode>| {
+        let mut data = [0; SIZE + 1];
+        let read = file.read_at(0, &mut data);
+        read == Ok(SIZE) && data[1..SIZE].iter().all(|&byte| byte == data[0])
+    };
+    for i in 0..FILES {
+        let file = root.lookup(name(i).as_bytes());
+        check(file.is_ok_and(|file| is_whole(&file)), "a file differs")?;
+    }
+    check(fs.leaves().0 > 4 * MOST, "the tree is too small")?;
+    fs.limit_leaves(MOST);
+
+    // A read that must not wait has what it needs read, and then gets it.
+    let held = root.lookup(b"77").map_err(|_| "a name is missing")?;
+    fs.drop_caches();
+    check(fs.leaves().1 < MOST / 8, "leaves stayed that could go")?;
+    let is_read = waits_for(|| sched::attempt(|| is_whole(&held)));
+    check(is_read, "a read that must not wait never gets its page")?;
+    drop(held);
+
+    let before = cairnfs::last_resorts();
+    let is_over = Arc::new(AtomicBool::new(false));
+    let most = Arc::new(AtomicUsize::new(0));
+    let join = Join::new();
+    for reader in 0..2 {
+        let (fs, root) = (fs.clone(), root.clone());
+        let (is_over, most) = (is_over.clone(), most.clone());
+        join.spawn(move || {
+            let mut state = reader;
+            while !is_over.load(Ordering::Acquire) {
+                let file = root.lookup(name(chosen(&mut state)).as_bytes());
+                let file = file.map_err(|_| "a name is missing")?;
+                check(is_whole(&file), "a file differs among writers")?;
+                most.fetch_max(fs.leaves().1, Ordering::Relaxed);
+                sched::yield_now();
+            }
+            Ok(())
+        })?;
+    }
+    let (reclaimed, over) = (fs.clone(), is_over.clone());
+    join.spawn(move || {
+        for round in 0.. {
+            if over.load(Ordering::Acquire) {
+                break;
+            }
+            match round % 8 {
+                0 => drop(reclaimed.drop_caches()),
+                _ => drop(crate::fs::caches::forget_unused(16)),
+            }
+            sched::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    })?;
+
+    let mut state = 7;
+    let mut written = || -> Result<BTreeMap<usize, u8>, &'static str> {
+        let mut written = BTreeMap::new();
+        for round in 0..600 {
+            let i = chosen(&mut state);
+            let file = root.lookup(name(i).as_bytes());
+            let file = file.map_err(|_| "a name is missing for a writer")?;
+            file.write_at(WriteAt::Offset(0), &[round as u8; SIZE])
+                .map_err(|_| "an overwrite failed")?;
+            written.insert(i, round as u8);
+            if round % 100 == 99 {
+                fs.sync().map_err(|_| "a sync failed")?;
+            }
+            sched::yield_now();
+        }
+        Ok(written)
+    };
+    let written = written();
+    is_over.store(true, Ordering::Release);
+    join.wait(3)?;
+    let written = written?;
+    crate::kprintln!(
+        "Epitaph cairn: {} readers kept the volume, {} since the start",
+        cairnfs::last_resorts() - before,
+        cairnfs::last_resorts()
+    );
+    check(
+        most.load(Ordering::Relaxed) <= MOST,
+        "leaves that could go take more than they may",
+    )?;
+
+    let mut volume = open(disk.durable.lock().clone())?;
+    for i in 0..FILES {
+        let byte = written.get(&i).copied().unwrap_or(i as u8);
+        let data = contents(&mut volume, &[name(i).as_bytes()])?;
+        check(data == [byte; SIZE], "a file differs after a power cut")?;
+    }
+    Ok(())
 }
 
 /// Files with less than a block go into the tree, where the last of them

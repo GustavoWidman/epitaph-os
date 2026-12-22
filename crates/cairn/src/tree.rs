@@ -1,9 +1,14 @@
 //! B+ tree. The index in memory has the lower bound of every leaf and where it
-//! is. The leaves come when somebody needs them: until then whoever asks for
-//! an item of one gets [`Error::Absent`]. Checkpoints reuse clean leaves and
-//! pack the separator levels bottom up.
+//! is. The leaves come when somebody needs them, and those that the disk has
+//! too can go again: whoever asks for an item of one that is not there gets
+//! [`Error::Absent`]. Checkpoints reuse clean leaves and pack the separator
+//! levels bottom up.
 
 use super::*;
+use core::{
+    ops::Bound::{Excluded, Included, Unbounded},
+    sync::atomic::{AtomicBool, Ordering},
+};
 pub(super) use leaf::SPLIT;
 use leaf::{Leaf, MOST_LEFT};
 
@@ -18,12 +23,6 @@ const POINTER: usize = 16; // block, checksum, generation
 const FANOUT: usize = (NODE - HEADER) / (KEY + POINTER);
 /// How many nodes are read at once at most, 1 MiB.
 pub(super) const READ: usize = 64;
-
-/// About how much memory an item with a value of `bytes` bytes comes to in a
-/// tree that grows. Splits leave leaves about half full at worst.
-pub(super) const fn memory(bytes: usize) -> usize {
-    2 * (ITEM_HEADER + bytes) + 8
-}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(super) struct Key(pub u64, pub u8, pub u64);
@@ -119,6 +118,8 @@ struct Slot {
     saved: Option<Pointer>,
     /// The leaf, unless it is only on the disk.
     leaf: Option<Box<Leaf>>,
+    /// Whether somebody looked into it since [`Tree::drop_clean`] came by.
+    used: AtomicBool,
 }
 
 impl Slot {
@@ -126,13 +127,28 @@ impl Slot {
         Self {
             saved: None,
             leaf: Some(Box::new(leaf)),
+            used: AtomicBool::new(true),
         }
     }
 
-    /// What it takes once the leaf is there, which any reader can ask for.
+    /// The leaf for who looks into it. Readers on several CPUs do not write
+    /// to the same line for it more than once.
+    fn look(&self) -> Option<&Leaf> {
+        let leaf = self.leaf.as_deref()?;
+        if !self.used.load(Ordering::Relaxed) {
+            self.used.store(true, Ordering::Relaxed);
+        }
+        Some(leaf)
+    }
+
+    /// What its leaf takes, if that is in memory.
     fn memory(&self) -> usize {
-        let leaf = self.leaf.as_ref();
-        SLOT + leaf.map_or(Leaf::LEAST_MEMORY, |leaf| leaf.memory())
+        self.leaf.as_ref().map_or(0, |leaf| leaf.memory())
+    }
+
+    /// What [`Tree::drop_clean`] can have of that.
+    fn clean(&self) -> usize {
+        self.saved.map_or(0, |_| self.memory())
     }
 
     fn is_empty(&self) -> bool {
@@ -164,13 +180,20 @@ fn absent(low: Key, high: Key) -> Error {
 pub(super) struct Tree {
     /// All leaves, by the first key that each may have.
     slots: BTreeMap<Key, Slot>,
-    /// About how much memory all leaves take.
+    /// About how much memory the leaves take that are there.
     memory: usize,
+    /// How much of it those take that the disk has too.
+    clean: usize,
+    /// Where [`drop_clean`](Self::drop_clean) goes on.
+    hand: Key,
     obsolete: Vec<u32>,
     /// Leaves that the next checkpoint writes.
     changed: usize,
     #[cfg(test)]
     pub replaced: Vec<Key>,
+    /// Leaves that [`drop_clean`](Self::drop_clean) looked at.
+    #[cfg(test)]
+    pub visited: usize,
     /// Checkpoints join no leaves, not even a first one without items.
     #[cfg(test)]
     pub keep_first: bool,
@@ -278,8 +301,57 @@ impl Tree {
         (first + second).saturating_sub(self.obsolete.len())
     }
 
+    /// About how much memory the leaves take that are there.
     pub fn memory(&self) -> usize {
         self.memory
+    }
+
+    /// How much of it leaves take that the disk has too.
+    pub fn clean(&self) -> usize {
+        self.clean
+    }
+
+    /// About how much memory `leaves` take in the index, whether they are
+    /// there or not.
+    pub const fn index_of(leaves: usize) -> usize {
+        leaves.saturating_mul(SLOT)
+    }
+
+    /// The same for all leaves.
+    pub fn index(&self) -> usize {
+        Self::index_of(self.slots.len())
+    }
+
+    /// Lets go of leaves that the disk has too until they gave back `want`
+    /// bytes, and returns how many they did. A hand goes over the leaves in
+    /// the order of their keys, and one that was used since it last came by
+    /// stays, unless there are not enough others. Allocates nothing, and ends
+    /// with the last leaf that can go, however long the index is.
+    pub fn drop_clean(&mut self, want: usize) -> usize {
+        let before = self.memory;
+        let from = self.hand;
+        // The first turn may only find used ones.
+        for _ in 0..2 {
+            for part in [(Included(from), Unbounded), (Unbounded, Excluded(from))] {
+                for (&key, slot) in self.slots.range_mut(part) {
+                    if before - self.memory >= want || self.clean == 0 {
+                        self.hand = key;
+                        return before - self.memory;
+                    }
+                    #[cfg(test)]
+                    {
+                        self.visited += 1;
+                    }
+                    let bytes = slot.clean();
+                    if bytes != 0 && !core::mem::take(slot.used.get_mut()) {
+                        self.memory -= bytes;
+                        self.clean -= bytes;
+                        slot.leaf = None;
+                    }
+                }
+            }
+        }
+        before - self.memory
     }
 
     pub fn is_changed(&self) -> bool {
@@ -290,7 +362,7 @@ impl Tree {
     /// a leaf that is not in memory.
     pub fn range(&self, low: Key, high: Key) -> impl Iterator<Item = Result<(Key, &[u8])>> {
         self.under((low, high)).flat_map(move |(key, slot)| {
-            let leaf = slot.leaf.as_deref();
+            let leaf = slot.look();
             let missing = leaf.is_none().then(|| Err(absent(key, high)));
             let items = leaf.map(|leaf| leaf.within(low, high));
             items.into_iter().flatten().map(Ok).chain(missing)
@@ -307,7 +379,7 @@ impl Tree {
     /// The last item whose key is `key` or before it.
     pub fn floor(&self, key: Key) -> Result<Option<(Key, &[u8])>> {
         for (&low, slot) in self.slots.range(..=key).rev() {
-            let leaf = slot.leaf.as_deref().ok_or_else(|| absent(low, key))?;
+            let leaf = slot.look().ok_or_else(|| absent(low, key))?;
             let (Ok(end) | Err(end)) = leaf.find(key).map(|slot| slot + 1);
             if let Some(slot) = end.checked_sub(1) {
                 return Ok(Some(leaf.item(slot)));
@@ -320,7 +392,7 @@ impl Tree {
         let Some((&low, slot)) = self.slots.range(..=key).next_back() else {
             return Ok(None);
         };
-        let leaf = slot.leaf.as_deref().ok_or_else(|| absent(low, key))?;
+        let leaf = slot.look().ok_or_else(|| absent(low, key))?;
         Ok(leaf.find(key).ok().map(|slot| leaf.item(slot).1))
     }
 
@@ -333,9 +405,11 @@ impl Tree {
             .ok_or(Error::Corrupt)?;
         let leaf = slot.leaf.as_deref_mut().ok_or_else(|| absent(low, key))?;
         let index = leaf.find(key).map_err(|_| Error::Corrupt)?;
+        *slot.used.get_mut() = true;
         if let Some(ptr) = slot.saved.take() {
             self.obsolete.push(ptr.0);
             self.changed += 1;
+            self.clean -= leaf.memory();
         }
         #[cfg(test)]
         self.replaced.push(key);
@@ -356,7 +430,11 @@ impl Tree {
         });
         let old = (slot.memory(), usize::from(slot.is_changed(low)));
         let leaf = slot.leaf.as_deref_mut().ok_or_else(|| absent(low, key))?;
-        self.obsolete.extend(slot.saved.take().map(|ptr| ptr.0));
+        *slot.used.get_mut() = true;
+        if let Some(ptr) = slot.saved.take() {
+            self.obsolete.push(ptr.0);
+            self.clean -= old.0;
+        }
         let found = leaf.find(key);
         #[cfg(test)]
         if found.is_ok() {
@@ -408,6 +486,7 @@ impl Tree {
     fn forget(&mut self, key: Key) -> Option<Slot> {
         let gone = self.slots.remove(&key)?;
         self.memory -= gone.memory();
+        self.clean -= gone.clean();
         self.obsolete.extend(gone.saved.map(|ptr| ptr.0));
         Some(gone)
     }
@@ -520,6 +599,7 @@ impl Tree {
                 continue;
             };
             self.memory -= slot.memory();
+            self.clean -= slot.clean();
             if let Some(leaf) = &mut slot.leaf {
                 leaf.append(&gone);
             }
@@ -558,7 +638,9 @@ impl Tree {
                 }
                 (None, None) => return Err(Error::Corrupt),
             };
-            slot.saved = Some(saved);
+            if slot.saved.replace(saved).is_none() {
+                self.clean += slot.memory();
+            }
             entries.push((key, saved));
         }
         let mut level = 0;
@@ -584,8 +666,8 @@ impl Tree {
 
     /// Reads the nodes above the leaves, [`READ`] of them at once where a
     /// level has so many, and learns from them where the leaves are. A root
-    /// that is a leaf comes too. Stops with [`Error::Memory`] when all leaves
-    /// together would take more than `most`.
+    /// that is a leaf comes too. Stops with [`Error::Memory`] when the index
+    /// would take more than `most`.
     pub fn load(
         &mut self,
         disk: &mut impl Device,
@@ -613,13 +695,13 @@ impl Tree {
                     let slot = Slot {
                         saved: Some(ptr),
                         leaf: leaf.map(Box::new),
+                        used: AtomicBool::new(true),
                     };
                     self.memory += slot.memory();
-                    if self.memory > most {
-                        return Err(Error::Memory);
-                    }
+                    self.clean += slot.clean();
                     match self.slots.insert(key, slot) {
                         Some(_) => Err(Error::Corrupt),
+                        None if Self::index_of(self.slots.len()) > most => Err(Error::Memory),
                         None => Ok(()),
                     }
                 };
@@ -676,9 +758,11 @@ impl Tree {
             return;
         }
         if let Some(slot) = self.slots.get_mut(&wanted.low) {
-            self.memory -= slot.memory();
             slot.leaf = Some(Box::new(leaf));
+            // It is there for somebody who has yet to look.
+            *slot.used.get_mut() = true;
             self.memory += slot.memory();
+            self.clean += slot.clean();
         }
     }
 
@@ -692,7 +776,7 @@ impl Tree {
     /// Lets a random leaf go that the disk has too, or all of them.
     #[cfg(test)]
     pub fn drop_some(&mut self, random: u64) {
-        let is_clean = |slot: &&mut Slot| slot.saved.is_some() && slot.leaf.is_some();
+        let is_clean = |slot: &&mut Slot| slot.clean() != 0;
         let count = self.slots.values_mut().filter(is_clean).count() as u64;
         let Some(chosen) = (random >> 8).checked_rem(count) else {
             return;
@@ -701,10 +785,18 @@ impl Tree {
         for (index, slot) in clean {
             if random.is_multiple_of(16) || index as u64 == chosen {
                 self.memory -= slot.memory();
+                self.clean -= slot.clean();
                 slot.leaf = None;
-                self.memory += slot.memory();
             }
         }
+    }
+
+    /// Whether what is counted along is what the leaves have.
+    #[cfg(test)]
+    pub fn counts(&self) -> bool {
+        let memory = self.slots.values().map(Slot::memory).sum::<usize>();
+        let clean = self.slots.values().map(Slot::clean).sum::<usize>();
+        (self.memory, self.clean) == (memory, clean)
     }
 }
 

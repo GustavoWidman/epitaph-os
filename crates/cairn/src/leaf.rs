@@ -120,11 +120,8 @@ impl Leaf {
     /// About how much memory it takes: its node, and lists that have room for
     /// a third more than they need.
     pub fn memory(&self) -> usize {
-        Self::LEAST_MEMORY + 8 * self.len()
+        NODE + 256 + 8 * self.len()
     }
-
-    /// What one takes without items.
-    pub const LEAST_MEMORY: usize = NODE + 256;
 
     fn key_at(&self, start: u16) -> Key {
         let mut item = &self.node[usize::from(start)..];
