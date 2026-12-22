@@ -505,7 +505,7 @@ fn timer(entry: &Entry, view: View, clock: Clock, all: &mut Vec<Property>) {
 }
 
 fn mount(entry: &Entry, all: &mut Vec<Property>) {
-    let Body::Mount(mount) = &entry.unit.body else {
+    let (Body::Mount(mount), State::Mount(state)) = (&entry.unit.body, &entry.state) else {
         return;
     };
     all.extend([
@@ -513,6 +513,8 @@ fn mount(entry: &Entry, all: &mut Vec<Property>) {
         property("Where", string(&mount.place)),
         property("Type", string(&mount.kind)),
         property("Options", string(&mount.options)),
+        property("ControlPID", U32(state.control.unwrap_or(0) as u32)),
+        property("Result", string(state.outcome.as_str())),
     ]);
 }
 
