@@ -89,7 +89,7 @@ impl NetlinkSocket {
             let old = filter.ruleset();
             let outcome = run_batch(&old, data, &asker(port), &machine, limits(net), listening);
             if let Some(ruleset) = outcome.ruleset {
-                filter.publish(net, ruleset);
+                filter.publish(net, old, ruleset);
             }
             announce(net, outcome.events, port);
             outcome.acks
@@ -148,10 +148,9 @@ pub(super) fn closed(socket: &NetlinkSocket, port: u32) {
     let _writer = filter.writer();
     let config = net.config();
     let machine = Machine::of(net, &config);
-    // Much may go with the old rules, and not under the lock of `publish`.
     let old = filter.ruleset();
     let (ruleset, events): (Ruleset, _) = old.without_owner(port, &machine, listening);
-    filter.publish(net, ruleset);
+    filter.publish(net, old, ruleset);
     announce(net, events, port);
 }
 

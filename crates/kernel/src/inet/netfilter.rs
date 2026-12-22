@@ -150,8 +150,10 @@ impl Netfilter {
         self.writer.lock()
     }
 
-    /// Makes `ruleset` the one that packets go through.
-    pub fn publish(&self, net: &Net, ruleset: Ruleset) {
+    /// Makes `ruleset` the one that packets go through, in the place of
+    /// `old`. Waits for those on their way through that: much may go with
+    /// it, and not in an interrupt, where the last of them may be.
+    pub fn publish(&self, net: &Net, old: Arc<Ruleset>, ruleset: Ruleset) {
         let hooks = &ruleset.hooks;
         if hooks.asks_groups() {
             // Before the rules, so that what is sent once they are there
@@ -170,6 +172,7 @@ impl Netfilter {
         if active != 0 {
             self.sweep(net);
         }
+        gone(old);
     }
 
     /// Starts the timer that takes away what timed out.
@@ -189,15 +192,23 @@ impl Netfilter {
     pub fn end(&self) {
         self.ended.store(true, Ordering::Relaxed);
         self.active.store(0, Ordering::Relaxed);
-        // Much may go with the last rules, and not under a lock.
-        let last = self.published.get();
-        if last.is_some() {
+        let last = self.published.get().map(|last| (*last).clone());
+        if let Some(last) = last {
             self.published.lock().publish(Arc::new(Ruleset::new()));
+            gone(last);
         }
-        drop(last);
         self.ipsets.clear();
         self.space.listen(0);
         self.space.forget(now(), |_| true);
+    }
+}
+
+/// Waits until nobody else has a ruleset that is not published any more, and
+/// frees it.
+fn gone(ruleset: Arc<Ruleset>) {
+    const PAUSE: Duration = Duration::from_millis(1);
+    while Arc::strong_count(&ruleset) > 1 {
+        sched::sleep(PAUSE);
     }
 }
 
