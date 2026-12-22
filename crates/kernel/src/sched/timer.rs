@@ -107,7 +107,10 @@ impl Timers {
 /// Runs `expiry` at `deadline`, or at the next timer interrupt if that has
 /// passed.
 pub fn arm(deadline: Instant, expiry: Arc<dyn Expiry>) -> TimerKey {
-    percpu::this().sched.lock().add_timer(deadline, expiry)
+    let mut sched = percpu::this().sched.lock();
+    let key = sched.insert_timer(deadline, expiry);
+    super::let_go(sched);
+    key
 }
 
 /// [`arm`] on every CPU, each with an `expiry` of its own.
@@ -122,14 +125,7 @@ pub fn arm_everywhere(deadline: Instant, expiry: impl Fn() -> Arc<dyn Expiry>) {
 }
 
 impl CpuSched {
-    /// [`arm`] for the CPU whose state this is, the calling one.
-    pub(super) fn add_timer(&mut self, deadline: Instant, expiry: Arc<dyn Expiry>) -> TimerKey {
-        let key = self.insert_timer(deadline, expiry);
-        self.arm();
-        key
-    }
-
-    fn insert_timer(&mut self, deadline: Instant, expiry: Arc<dyn Expiry>) -> TimerKey {
+    pub(super) fn insert_timer(&mut self, deadline: Instant, expiry: Arc<dyn Expiry>) -> TimerKey {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let key = TimerKey {
             deadline,

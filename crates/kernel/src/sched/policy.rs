@@ -19,8 +19,8 @@ use ::sched::{Policy, Queue, Rank, Relief, Scheduling};
 use abi::Errno;
 
 use super::{
-    choose_cpu, enqueue, group::Starving, pressure, schedule, with_current, CpuSched, State, Task,
-    SHORT_SLICE, SLICE,
+    choose_cpu, enqueue, group::Starving, let_go, pressure, schedule, with_current, CpuSched,
+    State, Task, SHORT_SLICE, SLICE,
 };
 use crate::{
     percpu::{self, CpuSet, PerCpu},
@@ -372,8 +372,7 @@ pub fn set_scheduling(
                 cpu.ask_to_switch();
             }
             if ptr::eq(cpu, percpu::this()) {
-                sched.arm();
-                drop(sched);
+                let_go(sched);
                 pull(cpu);
             } else {
                 drop(sched);
