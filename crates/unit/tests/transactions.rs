@@ -992,6 +992,30 @@ fn a_missing_device_keeps_only_its_job_timeout() {
 }
 
 #[test]
+fn a_running_job_has_a_timeout_of_its_own_whatever_the_order() {
+    let ends_after = |settings: &str| {
+        let text = format!(
+            "[Unit]\nDefaultDependencies=no\n{settings}\n\
+             [Service]\nType=oneshot\nExecStart=/daemon"
+        );
+        let mut world = World::new(&[("a.service", &text)]);
+        world.start("a.service");
+        let deadline = world.manager.deadline();
+        deadline.map(|at| (at - world.clock.monotonic) / unit::value::SEC)
+    };
+    let running = "JobRunningTimeoutSec=3";
+    for settings in [
+        format!("{running}\nJobTimeoutSec=20"),
+        format!("JobTimeoutSec=20\n{running}"),
+        running.to_string(),
+    ] {
+        assert_eq!(ends_after(&settings), Some(3), "{settings}");
+    }
+    assert_eq!(ends_after("JobTimeoutSec=20"), Some(20));
+    assert_eq!(ends_after("JobRunningTimeoutSec=0"), None);
+}
+
+#[test]
 fn udev_takes_over_an_outstanding_node_watch() {
     let mut world = World::new(&[]);
     world.start("dev-late.device");
