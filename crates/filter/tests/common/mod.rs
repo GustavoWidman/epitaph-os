@@ -10,7 +10,7 @@ use std::{
 use abi::Errno;
 use filter::{
     conntrack::Space,
-    context::{Context, Device, Hook, Host, Meta, Origin, Query, Route, Socket},
+    context::{Context, Device, Hook, Host, Id, Meta, Origin, Query, Route, Socket},
     hooks::Outcome,
     ruleset::{self, Ack, Limits, Ruleset},
     wire::{Answer, Asker, Generic, Put},
@@ -76,6 +76,11 @@ pub struct Machine {
     /// The sockets that a packet comes from and is for.
     pub sender: Cell<Option<Socket>>,
     pub receiver: Cell<Option<Socket>>,
+    /// The 1000 users and groups from this one on are those that rules know,
+    /// by numbers from zero.
+    pub first_id: Cell<Option<u32>>,
+    /// Who loads rules is in another user namespace than the network.
+    pub is_abroad: Cell<bool>,
 }
 
 pub const ROUTER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
@@ -91,6 +96,8 @@ impl Machine {
             copies: RefCell::default(),
             sender: Cell::default(),
             receiver: Cell::default(),
+            first_id: Cell::default(),
+            is_abroad: Cell::default(),
         }
     }
 
@@ -107,6 +114,26 @@ fn is_inside(address: IpAddr) -> bool {
 }
 
 impl Host for Machine {
+    fn named(&self, id: Id) -> Option<u32> {
+        match self.first_id.get() {
+            None => Some(id.number()),
+            Some(first) => (id.number() < 1000).then(|| first + id.number()),
+        }
+        .filter(|&number| number != u32::MAX)
+    }
+
+    fn shown(&self, id: Id) -> u32 {
+        const NOBODY: u32 = 65534;
+        let inside = id.number().checked_sub(self.first_id.get().unwrap_or(0));
+        inside
+            .filter(|&number| self.first_id.get().is_none() || number < 1000)
+            .unwrap_or(NOBODY)
+    }
+
+    fn is_home(&self) -> bool {
+        !self.is_abroad.get()
+    }
+
     fn ipsets(&self) -> Option<&filter::ipset::Sets> {
         Some(&self.ipsets)
     }

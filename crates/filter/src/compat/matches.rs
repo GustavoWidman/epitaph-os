@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     conntrack::{status, tuple},
-    context::{family, Context, Origin, State},
+    context::{family, Context, Id, Origin, State},
     data::{Registers, Verdict},
     expr::{need, packet_type, route, state::Bucket, Build, Expression, Place},
     ruleset::Table,
@@ -104,12 +104,16 @@ impl Match {
             }
             "owner" => {
                 const KNOWN_FLAGS: u8 = 0xf;
-                // The last id of all stands for none.
-                let ids = |flag: u8, at: usize| {
+                let host = build.batch.host();
+                let ids = |flag: u8, at: usize, id: fn(u32) -> Id| {
                     let (least, most) = (fields.u32(at), fields.u32(at + 4));
-                    fields.u8(16) & flag == 0 || least <= most && most != u32::MAX
+                    let named = || host.named(id(least)).zip(host.named(id(most)));
+                    fields.u8(16) & flag == 0
+                        || host.is_home()
+                            && least <= most
+                            && named().is_some_and(|(least, most)| least <= most)
                 };
-                fields.u8(16) & !KNOWN_FLAGS == 0 && ids(1, 0) && ids(2, 8)
+                fields.u8(16) & !KNOWN_FLAGS == 0 && ids(1, 0, Id::User) && ids(2, 8, Id::Group)
             }
             "physdev" => {
                 let flags = fields.u8(65);
@@ -505,9 +509,13 @@ fn owner(fields: &Fields, context: &Context) -> bool {
     let Origin::Program { user, group } = context.origin else {
         return (wanted ^ inverted) & wanted & (USER | GROUP) == 0;
     };
-    let ids = |at: usize| fields.u32(at)..=fields.u32(at + 4);
+    // Without a name there is nobody whom the number may be.
+    let ids = |at: usize, id: fn(u32) -> Id| {
+        let end = |at: usize| context.host.named(id(fields.u32(at)));
+        end(at).unwrap_or(u32::MAX)..=end(at + 4).unwrap_or(0)
+    };
     let is = |flag: u8, within: bool| wanted & flag == 0 || within != (inverted & flag != 0);
-    let groups = ids(8);
+    let groups = ids(8, Id::Group);
     // The first supplementary group that is not below the range.
     let supplementary = || {
         let first = context
@@ -520,7 +528,7 @@ fn owner(fields: &Fields, context: &Context) -> bool {
     };
     let in_groups =
         || groups.contains(&group) || wanted & SUPPLEMENTARY_GROUPS != 0 && supplementary();
-    is(USER, ids(0).contains(&user)) && (wanted & GROUP == 0 || is(GROUP, in_groups()))
+    is(USER, ids(0, Id::User).contains(&user)) && (wanted & GROUP == 0 || is(GROUP, in_groups()))
 }
 
 fn reverse_path(flags: u8, context: &Context) -> bool {

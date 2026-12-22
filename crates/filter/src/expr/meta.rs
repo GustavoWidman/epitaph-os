@@ -5,7 +5,7 @@ use net::{netlink::AttributeWriter, wire::ethernet::Mac};
 
 use super::{Build, Expression, Op};
 use crate::{
-    context::{Context, Hook, Origin},
+    context::{Context, Hook, Id, Origin},
     data::{Reg, Registers, Verdict},
     ruleset::Table,
     wire::{blame, Attrs, Put, Result},
@@ -161,7 +161,11 @@ impl Key {
                 let Origin::Program { user, group } = context.origin else {
                     return false;
                 };
-                registers.set(reg, if self == Key::User { user } else { group });
+                let id = match self {
+                    Key::User => Id::User(user),
+                    _ => Id::Group(group),
+                };
+                registers.set(reg, context.host.shown(id));
             }
             Key::Trace => registers.set8(reg, context.meta.trace.into()),
             Key::RouteClass | Key::Cgroup => registers.set(reg, 0),

@@ -169,8 +169,35 @@ pub struct Whole {
     pub wildcard: bool,
 }
 
+/// A user or a group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Id {
+    User(u32),
+    Group(u32),
+}
+
+impl Id {
+    pub fn number(self) -> u32 {
+        let (Id::User(number) | Id::Group(number)) = self;
+        number
+    }
+}
+
 /// What rules ask of the kernel.
 pub trait Host {
+    /// Who a rule means that names `id` in the user namespace of the network,
+    /// by the number that [`Origin`] has: nobody when it has no such one.
+    fn named(&self, id: Id) -> Option<u32> {
+        Some(id.number()).filter(|&number| number != u32::MAX)
+    }
+    /// What rules see of `id`, a number that [`Origin`] has.
+    fn shown(&self, id: Id) -> u32 {
+        id.number()
+    }
+    /// Whether the user namespace of who loads rules is that of the network.
+    fn is_home(&self) -> bool {
+        true
+    }
     /// The namespace's sets, when installing iptables rules.
     fn ipsets(&self) -> Option<&crate::ipset::Sets> {
         None

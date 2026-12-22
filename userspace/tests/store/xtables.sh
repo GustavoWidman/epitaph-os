@@ -182,4 +182,21 @@ done)
     wrong=1
 }
 
+# A network of a user has owners by the names of that user's namespace, where
+# user 1000 is root and nobody else has a name.
+inside=$(setpriv --reuid=1000 --regid=1000 --clear-groups unshare --user --map-root-user --net bash -c '
+ip link set lo up
+for owner in 0 1000; do
+    iptables -A OUTPUT -p udp -m owner --uid-owner $owner
+    echo "$owner: $?"
+done
+iptables -A OUTPUT -p udp -m owner --gid-owner 0
+echo >/dev/udp/127.0.0.1/9
+iptables -vnxL OUTPUT | tail -n +3 | while read -r packets rest; do echo "$packets"; done
+' 2>/dev/null) || true
+[ "$(echo $inside)" = "0: 0 1000: 4 1 1" ] || {
+    echo "owners in a namespace of users: $inside"
+    wrong=1
+}
+
 [ $wrong = 0 ] || fail "iptables did not do as on Linux"
