@@ -5,7 +5,7 @@ use core::{
     time::Duration,
 };
 
-use abi::{OpenFlags, Timespec, AT_FDCWD};
+use abi::{OpenFlags, Signal, Timespec, AT_FDCWD};
 use cred::{Cred, UserNs};
 use vfs::{tmpfs::Tmpfs, Caller, Dev, FdTable, FsContext, Host, Vfs};
 
@@ -25,9 +25,13 @@ use crate::{
         init::orphan,
         membership::Birthplace,
         pid::{self, FIRST_REUSED, PID_MAX},
-        Mm, Process,
+        signal, Mm, Process,
     },
-    sched::{self, State, Task},
+    sched::{
+        self,
+        pause::{at, forget, Point},
+        State, Task,
+    },
     time,
 };
 
@@ -38,6 +42,7 @@ pub(super) const TESTS: &[Test] = &[
     ("namespaces_go_unlocked", namespaces_go_unlocked),
     ("directories_go_unlocked", directories_go_unlocked),
     ("fifo_meets_who_left", fifo_meets_who_left),
+    ("signal_between_looks", signal_between_looks),
 ];
 
 /// Ids start over past the highest and skip every one still in use, given
@@ -391,6 +396,118 @@ fn fifo_meets_who_left() -> TestResult {
         )?;
     }
     Ok(())
+}
+
+/// How long a thread gets to hear of a signal.
+const HEARING: Duration = Duration::from_secs(2);
+
+/// A thread that has looked for signals, found none and is about to sleep
+/// hears of one that comes right then, whomever it is for: before the thread
+/// is marked blocked, when nobody wakes it, and after. One that it blocks does
+/// not keep it awake.
+fn signal_between_looks() -> TestResult {
+    type Send = fn(&Lone);
+    let sends: [(Send, &str); 4] = [
+        (
+            |lone| {
+                let _ = signal::send_thread(&lone.task, own(Signal::SIGUSR1));
+            },
+            "a signal to a thread that went to sleep was lost",
+        ),
+        (
+            |lone| {
+                let _ = signal::send_process(&lone.process, own(Signal::SIGUSR1));
+            },
+            "a signal to a process whose thread went to sleep was lost",
+        ),
+        (
+            |lone| {
+                let _ = signal::send_process(&lone.process, own(Signal::SIGKILL));
+            },
+            "a thread that went to sleep did not hear of the end",
+        ),
+        (
+            |lone| {
+                signal::change_mask(lone.thread(), |signals| {
+                    signals.mask &= !signal::bit(Signal::SIGUSR2);
+                });
+            },
+            "a thread that let a signal through went to sleep",
+        ),
+    ];
+    for point in [Point::Looked, Point::Marked] {
+        for (send, lost) in sends {
+            check(hears(point, send)?, lost)?;
+        }
+    }
+    Ok(())
+}
+
+fn own(signal: Signal) -> abi::Siginfo {
+    signal::info(signal, signal::SI_USER)
+}
+
+/// Whether a thread wakes up for what `send` does at `point`. It blocks
+/// `SIGUSR2`, of which it has one.
+fn hears(point: Point, send: fn(&Lone)) -> Result<bool, &'static str> {
+    let gone = Arc::new(Gone::default());
+    let (over, sent, early) = (flag(), flag(), flag());
+    // Nobody wakes the parent.
+    let parent = Lone::new(&gone, || {})?;
+    let ended = Arc::new(AtomicUsize::new(0));
+    let child = {
+        let (over, sent, early, ended) = (over.clone(), sent.clone(), early.clone(), ended.clone());
+        Lone::new(&gone, move || {
+            signal::change_mask(current().thread(), |signals| {
+                signals.mask |= signal::bit(Signal::SIGUSR2);
+            });
+            let _ = signal::send_thread(current().task(), own(Signal::SIGUSR2));
+            early.store(signal::pending(), Ordering::Relaxed);
+            let mut heard = false;
+            sched::sleep_until_woken(None, || {
+                heard = signal::pending();
+                heard || over.load(Ordering::Acquire)
+            });
+            let heard = heard && sent.load(Ordering::Relaxed);
+            ended.store(1 + usize::from(heard), Ordering::Release);
+        })?
+    };
+    Birthplace::reserve(parent.thread(), None, false)
+        .map_err(|_| "the fork was refused")?
+        .add_process(parent.thread(), &child.process, &child.task);
+    let child = Arc::new(child);
+    {
+        let (receiver, sent) = (child.clone(), sent.clone());
+        at(&child.task, point, move || {
+            sent.store(true, Ordering::Relaxed);
+            send(&receiver);
+        });
+    }
+    sched::wake(&child.task);
+    let end = time::now() + HEARING;
+    while ended.load(Ordering::Acquire) == 0 {
+        if time::now() >= end {
+            // Lets go of the thread, which missed it.
+            over.store(true, Ordering::Release);
+            sched::wake(&child.task);
+        }
+        sched::yield_now();
+    }
+    let heard = ended.load(Ordering::Acquire) == 2;
+    forget();
+    let child = Arc::into_inner(child).ok_or("an event goes on")?;
+    child.end();
+    parent.end();
+    check(
+        !early.load(Ordering::Relaxed),
+        "a signal that a thread blocks interrupts it",
+    )?;
+    check(sent.load(Ordering::Relaxed), "the thread did not sleep")?;
+    Ok(heard)
+}
+
+fn flag() -> Arc<AtomicBool> {
+    Arc::new(AtomicBool::new(false))
 }
 
 fn open_fifo(tree: &Vfs, flags: OpenFlags) -> vfs::Result<()> {

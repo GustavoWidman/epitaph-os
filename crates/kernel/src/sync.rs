@@ -180,6 +180,80 @@ impl<T> Drop for IrqSpinLockGuard<'_, T> {
     }
 }
 
+/// What there is to know about a value without its lock.
+pub trait Show {
+    /// Where that stands.
+    type Sign: Default;
+
+    /// Says on `sign` how the value is.
+    fn show(&self, sign: &Self::Sign);
+}
+
+/// An [`IrqSpinLock`] with a sign outside, which says of the value what others
+/// have to know so often that they had better not take the lock for it. Every
+/// holder leaves the sign right before it lets go, whatever it changed, so a
+/// change that the sign misses cannot be written.
+///
+/// What a CPU reads on the sign may be old by the time it goes by it, just as
+/// what it found out under the lock would be once it let go. And as with the
+/// lock, who hears of a change in any way finds it on the sign: the holder
+/// wrote it there before it let go and told anybody.
+pub struct SignedLock<T: Show> {
+    value: IrqSpinLock<T>,
+    sign: T::Sign,
+}
+
+impl<T: Show> SignedLock<T> {
+    pub fn new(value: T) -> Self {
+        let sign = T::Sign::default();
+        value.show(&sign);
+        Self {
+            value: IrqSpinLock::new(value),
+            sign,
+        }
+    }
+
+    #[inline(always)]
+    pub fn lock(&self) -> SignedLockGuard<'_, T> {
+        SignedLockGuard {
+            value: self.value.lock(),
+            sign: &self.sign,
+        }
+    }
+
+    #[inline(always)]
+    pub fn sign(&self) -> &T::Sign {
+        &self.sign
+    }
+}
+
+pub struct SignedLockGuard<'a, T: Show> {
+    value: IrqSpinLockGuard<'a, T>,
+    sign: &'a T::Sign,
+}
+
+impl<T: Show> Deref for SignedLockGuard<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+impl<T: Show> DerefMut for SignedLockGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.value
+    }
+}
+
+impl<T: Show> Drop for SignedLockGuard<'_, T> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        // The lock goes after this, with the field.
+        self.value.show(self.sign);
+    }
+}
+
 /// An [`IrqSpinLock`] that CPUs may also hold together, to look at the value
 /// without changing it. Each has a part of the lock to itself then, which says
 /// that it holds it and where it notes what is to be done to the value, so
