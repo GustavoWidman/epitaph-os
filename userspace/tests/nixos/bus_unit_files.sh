@@ -4,6 +4,7 @@ set -eu
 export PATH=/run/current-system/sw/bin:$PATH LC_ALL=C
 units=/run/systemd/system
 etc=/etc/systemd/system
+preset=/run/systemd/system-preset/00-a-asked.preset
 fail() {
     echo "$*"
     exit 1
@@ -25,7 +26,7 @@ refuses() {
     same "$*" "$said" "Call failed: $expected"
 }
 trap 'kill $watcher 2> /dev/null || true
-    rm -rf $units/asked* $units/*/asked*
+    rm -rf $units/asked* $units/*/asked* /tmp/asked-* $preset
     systemctl daemon-reload' EXIT
 watcher=
 
@@ -96,3 +97,40 @@ refuses "File $etc/asked-alias.service: Read-only file system" \
 refuses 'Refusing to operate on linked unit file multi-user.target' \
     SetDefaultTarget sb multi-user.target false
 refuses 'Unit asked-none.target does not exist' SetDefaultTarget sb asked-none.target false
+
+# Presets, dependencies and files elsewhere.
+rm -rf $units/asked-alias.service $wants
+links=$(call EnableUnitFiles asbb 1 asked.service true false)
+links=$(call GetUnitFileLinks sb asked.service true)
+case $links in
+    "as 2 "*"\"$wants\""*) ;;
+    *) fail "GetUnitFileLinks: $links" ;;
+esac
+call ReenableUnitFiles asbb 1 asked.service true false | grep -q '^ba(sss) true 4 "unlink" ' ||
+    fail "ReenableUnitFiles"
+printf '[Unit]\nDescription=asked\n' > $units/asked.target
+wanted=$units/asked.target.wants/asked-static.service
+answers "a(sss) 1 \"symlink\" \"$wanted\" \"$units/asked-static.service\"" \
+    AddDependencyUnitFiles asssbb 1 asked-static.service asked.target Wants true false
+printf '[Service]\nExecStart=/true\n' > /tmp/asked-linked.service
+answers "a(sss) 1 \"symlink\" \"$units/asked-linked.service\" \"/tmp/asked-linked.service\"" \
+    LinkUnitFiles asbb 1 /tmp/asked-linked.service true false
+answers 's "linked-runtime"' GetUnitFileState s asked-linked.service
+refuses 'File asked-linked.service: Invalid argument' \
+    LinkUnitFiles asbb 1 asked-linked.service true false
+mkdir -p $units/asked.service.d
+printf '[Unit]\nDescription=asked\n' > $units/asked.service.d/more.conf
+gone="\"unlink\" \"$units/asked.service.d/more.conf\" \"\" \"unlink\" \"$units/asked.service.d\" \"\""
+answers "a(sss) 2 $gone" RevertUnitFiles as 1 asked.service
+[ ! -e $units/asked.service.d ] || fail "the drop-in is still there"
+[ -e $file ] || fail "a unit without one of a vendor is gone"
+# NixOS has a preset that leaves every unit as it is.
+answers 'ba(sss) false 0' PresetUnitFiles asbb 1 asked.service true false
+answers 'a(sss) 0' PresetAllUnitFiles sbb "" true false
+refuses 'Invalid argument' PresetAllUnitFiles sbb some true false
+mkdir -p ${preset%/*}
+echo 'disable asked.service' > $preset
+answers 'ba(sss) false 0' PresetUnitFilesWithMode assbb 1 asked.service enable-only true false
+call PresetUnitFiles asbb 1 asked.service true false | grep -q '^ba(sss) false 2 "unlink" ' ||
+    fail "PresetUnitFiles"
+[ ! -L $wants ] || fail "the preset left the link"

@@ -14,7 +14,7 @@ use super::properties::string;
 use super::transient;
 use super::Error;
 use crate::devices::fnmatch;
-use crate::install::{Change, Disk, Flags, Installer, Outcome, Stat};
+use crate::install::{Change, Disk, Done, Flags, Installer, Outcome, PresetMode, Stat};
 use crate::load::{Files, Loader};
 use crate::manager::Manager;
 use crate::name::Name;
@@ -30,7 +30,18 @@ const PATTERNS_MAX: usize = 4096;
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Work {
     Enable(Flags, Vec<String>),
+    Reenable(Flags, Vec<String>),
     Disable(Flags, Vec<String>),
+    Link(Flags, Vec<String>),
+    Preset(Flags, PresetMode, Vec<String>),
+    PresetAll(Flags, PresetMode),
+    Revert(Vec<String>),
+    AddDependency {
+        flags: Flags,
+        names: Vec<String>,
+        target: String,
+        kind: String,
+    },
     Mask(Flags, Vec<String>),
     Unmask(Flags, Vec<String>),
     SetDefault {
@@ -39,6 +50,8 @@ enum Work {
     },
     GetDefault,
     State(String),
+    /// The links that disabling a unit would remove.
+    Links(Flags, Vec<String>),
     /// Without states or patterns every one matches.
     List {
         states: Vec<String>,
@@ -64,6 +77,10 @@ pub struct Answer {
 fn names(value: &Value) -> Result<Vec<String>, Failure> {
     let names = transient::strings(value)?;
     Ok(names.into_iter().map(str::to_owned).collect())
+}
+
+fn preset_mode(mode: &str) -> Result<PresetMode, Failure> {
+    PresetMode::parse(mode).ok_or_else(|| system(Errno::EINVAL))
 }
 
 fn flags(bits: u64, allowed: u64) -> Result<Flags, Failure> {
@@ -96,6 +113,39 @@ impl FileCall {
             }
             ("EnableUnitFilesWithFlags", [files, U64(bits)]) => {
                 Work::Enable(flags(*bits, RUNTIME | FORCE | PORTABLE)?, names(files)?)
+            }
+            ("ReenableUnitFiles", [files, Bool(runtime), Bool(force)]) => {
+                Work::Reenable(plain(*runtime, *force), names(files)?)
+            }
+            ("LinkUnitFiles", [files, Bool(runtime), Bool(force)]) => {
+                Work::Link(plain(*runtime, *force), names(files)?)
+            }
+            ("PresetUnitFiles", [files, Bool(runtime), Bool(force)]) => {
+                Work::Preset(plain(*runtime, *force), PresetMode::Full, names(files)?)
+            }
+            ("PresetUnitFilesWithMode", [files, Str(mode), Bool(runtime), Bool(force)]) => {
+                let mode = preset_mode(mode)?;
+                Work::Preset(plain(*runtime, *force), mode, names(files)?)
+            }
+            ("PresetAllUnitFiles", [Str(mode), Bool(runtime), Bool(force)]) => {
+                Work::PresetAll(plain(*runtime, *force), preset_mode(mode)?)
+            }
+            ("RevertUnitFiles", [files]) => Work::Revert(names(files)?),
+            (
+                "AddDependencyUnitFiles",
+                [files, Str(target), Str(kind), Bool(runtime), Bool(force)],
+            ) => Work::AddDependency {
+                flags: plain(*runtime, *force),
+                names: names(files)?,
+                target: target.clone(),
+                kind: kind.clone(),
+            },
+            ("GetUnitFileLinks", [Str(name), Bool(runtime)]) => {
+                let flags = Flags {
+                    dry_run: true,
+                    ..plain(*runtime, false)
+                };
+                Work::Links(flags, vec![name.clone()])
             }
             ("DisableUnitFiles", [files, Bool(runtime)]) => {
                 Work::Disable(plain(*runtime, false), names(files)?)
@@ -136,7 +186,10 @@ impl FileCall {
             }
             _ => return Ok(None),
         };
-        let tells_info = matches!(work, Work::Enable(..)) || member.ends_with("AndInstallInfo");
+        let tells_info = matches!(
+            work,
+            Work::Enable(..) | Work::Reenable(..) | Work::Preset(..)
+        ) || member.ends_with("AndInstallInfo");
         Ok(Some(Self {
             serial,
             work,
@@ -148,7 +201,7 @@ impl FileCall {
     pub fn privileged(&self) -> bool {
         !matches!(
             self.work,
-            Work::GetDefault | Work::State(_) | Work::List { .. }
+            Work::GetDefault | Work::State(_) | Work::Links(..) | Work::List { .. }
         )
     }
 
@@ -164,6 +217,30 @@ impl FileCall {
         let outcome = match &self.work {
             Work::Enable(flags, names) => installer.enable(*flags, names),
             Work::Disable(flags, names) => installer.disable(*flags, names),
+            Work::Reenable(flags, names) => installer.reenable(*flags, names),
+            Work::Link(flags, names) => installer.link(*flags, names),
+            Work::Preset(flags, mode, names) => installer.preset(*flags, *mode, names),
+            Work::PresetAll(flags, mode) => installer.preset_all(*flags, *mode),
+            Work::Revert(names) => installer.revert(names),
+            Work::AddDependency {
+                flags,
+                names,
+                target,
+                kind,
+            } => match kind.as_str() {
+                "Wants" => installer.add_dependency(*flags, names, target, false),
+                "Requires" => installer.add_dependency(*flags, names, target, true),
+                _ => Err(Errno::EINVAL),
+            },
+            Work::Links(flags, names) => {
+                let links = installer.disable(*flags, names).map(|_| {
+                    let links = installer.changes.iter();
+                    let links = links.filter(|link| link.what == Ok(Done::Unlink));
+                    links.map(|link| string(&link.path)).collect()
+                });
+                let body = links.map(|links| vec![Array("s".into(), links)]);
+                return self.answer(body.map_err(system), false);
+            }
             Work::Mask(flags, names) => installer.mask(*flags, names),
             Work::Unmask(flags, names) => installer.unmask(*flags, names),
             Work::SetDefault { name, force } => installer.set_default(*force, name),

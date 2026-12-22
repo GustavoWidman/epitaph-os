@@ -8,6 +8,10 @@
 
 mod find;
 mod links;
+pub(crate) mod presets;
+mod revert;
+
+pub use presets::Mode as PresetMode;
 
 use abi::Errno;
 
@@ -120,6 +124,8 @@ pub struct Installer<'a, D> {
     /// The directories unit files are in, the first winning.
     search: &'a [String],
     pub changes: Vec<Change>,
+    /// Leave out the links that cannot be made, as presets do.
+    lenient: bool,
 }
 
 impl<'a, D: Disk> Installer<'a, D> {
@@ -129,6 +135,7 @@ impl<'a, D: Disk> Installer<'a, D> {
             host,
             search,
             changes: Vec::new(),
+            lenient: false,
         }
     }
 
@@ -181,9 +188,76 @@ impl<'a, D: Disk> Installer<'a, D> {
             }
             any |= units[at].has_rules() || !units[at].also.is_empty();
         }
-        let marked = self.mark_for_removal(&mut units)?;
-        self.remove_links(marked, flags.directory(), flags.dry_run)?;
+        let mut marked = self.mark_for_removal(&mut units)?;
+        self.remove_links(&mut marked, flags.directory(), flags.dry_run)?;
         Ok(any || self.changed())
+    }
+
+    /// Makes the links anew, also those of a file elsewhere.
+    pub fn reenable(&mut self, flags: Flags, names_or_paths: &[String]) -> Outcome {
+        let names = names_or_paths.iter().map(|name| links::file_name(name));
+        let names: Vec<String> = names.map(str::to_string).collect();
+        self.disable(flags, &names)?;
+        self.enable(flags, names_or_paths)
+    }
+
+    /// Links files elsewhere into the directory of units, and no more.
+    pub fn link(&mut self, flags: Flags, paths: &[String]) -> Outcome {
+        let mut files: Vec<&String> = Vec::new();
+        for path in paths {
+            let stat = match path.starts_with('/') {
+                true if Name::parse(links::file_name(path)).is_some() => self.disk.stat(path),
+                true => Err(Errno::EUCLEAN),
+                false => Err(Errno::EINVAL),
+            };
+            let checked = match stat {
+                Ok(Stat::File | Stat::Empty) if self.is_in_search_path(path) => continue,
+                Ok(Stat::File | Stat::Empty) if self.is_underneath_search_path(path) => {
+                    Err(Errno::ETXTBSY)
+                }
+                Ok(Stat::File | Stat::Empty) => Ok(()),
+                Ok(Stat::Link) => Err(Errno::ELOOP),
+                Ok(Stat::Directory) => Err(Errno::EISDIR),
+                Ok(Stat::Other) => Err(Errno::EBADF),
+                Err(error) => Err(error),
+            };
+            checked.map_err(|error| self.failed(error, path, None))?;
+            if !files.contains(&path) {
+                files.push(path);
+            }
+        }
+        let mut outcome = Ok(false);
+        for path in files {
+            let link = format!("{}/{}", flags.config(), links::file_name(path));
+            let made = self.create_link(path, &link, flags.force);
+            gather(&mut outcome, made.map(|()| false));
+        }
+        outcome
+    }
+
+    /// Has the unit `target` want or require others.
+    pub fn add_dependency(
+        &mut self,
+        flags: Flags,
+        names: &[String],
+        target: &str,
+        requires: bool,
+    ) -> Outcome {
+        if Name::parse(target).is_none() {
+            return Err(self.failed(Errno::EUCLEAN, target, None));
+        }
+        let mut units = Units::default();
+        let at = self.discover_and_check(&mut units, target, Search::FOLLOW)?;
+        let target = units[at].name.to_string();
+        for name in names {
+            let at = self.discover_and_check(&mut units, name, Search::FOLLOW)?;
+            let list = match requires {
+                true => &mut units[at].required_by,
+                false => &mut units[at].wanted_by,
+            };
+            *list = vec![target.clone()];
+        }
+        self.apply(&mut units, flags, Search::FOLLOW)
     }
 
     pub fn mask(&mut self, flags: Flags, names: &[String]) -> Outcome {
@@ -238,7 +312,7 @@ impl<'a, D: Disk> Installer<'a, D> {
             self.did(Done::Unlink, path.clone(), None);
             marked.push(path);
         }
-        let removed = self.remove_links(marked, flags.config(), flags.dry_run);
+        let removed = self.remove_links(&mut marked, flags.config(), flags.dry_run);
         gather(&mut outcome, removed.map(|()| false));
         outcome
     }
