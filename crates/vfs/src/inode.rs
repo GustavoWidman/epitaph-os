@@ -1136,6 +1136,11 @@ pub trait FileSystem: Send + Sync {
         false
     }
 
+    /// Whether the filesystem is of a type that keeps quotas, on or off.
+    fn may_have_quotas(&self) -> bool {
+        false
+    }
+
     /// Puts everything on the disk and holds changes off until
     /// [`FileSystem::thaw`]. `EBUSY` if it is frozen, `EOPNOTSUPP` for a
     /// filesystem that has no use for it.
