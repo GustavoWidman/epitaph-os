@@ -6,7 +6,7 @@ mod common;
 use std::net::IpAddr;
 
 use common::{
-    datagram, expression, extension, hook, load, packet, Batch, World, ACCEPT, INSIDE, SYN,
+    datagram, expression, extension, hook, load, packet, udp, Batch, World, ACCEPT, INSIDE, SYN,
 };
 use filter::{
     context::{
@@ -210,4 +210,53 @@ fn options_of_a_segment_are_looked_through_to_their_end() {
     assert_eq!(fate(SCALE, 6, &[]), [Drops, Drops]);
     // Nobody asks for an option.
     assert_eq!(judge(TCP, with_option(0, false), segment(15, &[])), Holds);
+}
+
+/// `struct xt_conntrack_mtinfo3` with flags, the inverted ones of them,
+/// states and statuses.
+fn connection(flags: u16, inverted: u16, states: u16, statuses: u16) -> Vec<u8> {
+    let mut info = [0; 164];
+    for (at, value) in [
+        (146, flags),
+        (148, inverted),
+        (150, states),
+        (152, statuses),
+    ] {
+        info[at..at + 2].copy_from_slice(&value.to_ne_bytes());
+    }
+    info[136] = TCP;
+    extension("match", "conntrack", 3, &info)
+}
+
+#[test]
+fn a_packet_of_no_connection_has_a_state_only() {
+    const STATE: u16 = 1;
+    const PROTOCOL: u16 = 2;
+    const STATUS: u16 = 0x40;
+    const UNTRACKED: u16 = 1 << 8;
+    const CONFIRMED: u16 = 8;
+    let (src, dst) = ends(false);
+    let bytes = udp((src, 1), (dst, 2), b"abc");
+    let fate = |rule, track| {
+        let first = match track {
+            true => vec![],
+            false => vec![expression("notrack", |_| {})],
+        };
+        judge_after(first, UDP, rule, bytes.clone())
+    };
+    assert_eq!(fate(connection(STATE, 0, UNTRACKED, 0), false), Holds);
+    assert_eq!(fate(connection(STATE, STATE, UNTRACKED, 0), false), Not);
+    // What else the rule wants is of a connection and is not looked at.
+    assert_eq!(
+        fate(connection(STATE | PROTOCOL, 0, UNTRACKED, 0), false),
+        Holds
+    );
+    for flag in [PROTOCOL, STATUS] {
+        assert_eq!(fate(connection(flag, 0, 0, 0), false), Not);
+        assert_eq!(fate(connection(flag, flag, 0, 0), false), Not);
+    }
+    // No status is one that no connection has.
+    assert_eq!(fate(connection(STATUS, 0, 0, 0), true), Not);
+    assert_eq!(fate(connection(STATUS, STATUS, 0, 0), true), Holds);
+    assert_eq!(fate(connection(STATUS, STATUS, 0, CONFIRMED), true), Holds);
 }

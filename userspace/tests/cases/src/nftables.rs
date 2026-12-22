@@ -417,6 +417,11 @@ fn load(register: [u8; 4], value: &[u8]) -> Vec<u8> {
     expression("immediate", &[(1, &register), (2, &data)])
 }
 
+/// Keeps a packet from being of any connection.
+pub fn untracked() -> Vec<Vec<u8>> {
+    vec![expression("notrack", &[])]
+}
+
 /// Counts a packet with the counter `name`.
 pub fn count(name: &str) -> Vec<Vec<u8>> {
     vec![expression("objref", &[(1, &be(1)), (2, &text(name))])]

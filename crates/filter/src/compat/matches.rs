@@ -304,7 +304,7 @@ impl Match {
             }
         }
         let Some(conn) = conn else {
-            return wanted & !STATE == 0;
+            return has(STATE);
         };
         if has(DIRECTION) && track.reply != not(DIRECTION) {
             return false;
@@ -342,12 +342,7 @@ impl Match {
             }
         }
         if has(STATUS) {
-            let bits = u32::from(bits);
-            let found = conn.status();
-            let is = match bits {
-                0 => found & status::CONFIRMED == 0,
-                bits => found & bits != 0,
-            };
+            let is = conn.status() & u32::from(bits) != 0;
             if is == not(STATUS) {
                 return false;
             }

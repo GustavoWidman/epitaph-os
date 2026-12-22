@@ -1,7 +1,8 @@
 //! Matches of iptables at the edges of what they can tell: packets that end
-//! inside of their header, which a rule about it drops.
+//! inside of their header, which a rule about it drops, and packets of no
+//! connection.
 
-use std::net::SocketAddr;
+use std::net::{SocketAddr, UdpSocket};
 
 use cases::identity::expect;
 use cases::namespaces::must;
@@ -15,9 +16,12 @@ const TCP: u8 = 6;
 const UDP: u8 = 17;
 /// Before anybody puts fragments together.
 const FIRST: i32 = -500;
+/// `NF_IP_PRI_RAW`, before connections are tracked.
+const RAW: i32 = -300;
 
 fn main() {
     ends_of_packets();
+    no_connection();
 }
 
 /// A machine with a link that nobody answers on.
@@ -51,9 +55,11 @@ fn judge(
     let of = || cases::nftables::protocol(protocol);
     Batch::of_family(family)
         .table()
+        .base("early", ("filter", OUTPUT, RAW), ACCEPT)
         .base("out", ("filter", OUTPUT, priority), ACCEPT)
         .counter("holds")
         .counter("on")
+        .rule("early", &[to_port(UDP, UNTRACKED), untracked()])
         .rule_for("out", protocol, &[of(), rule, count("holds")])
         .rule("out", &[of(), count("on")])
         .load(machine);
@@ -67,6 +73,9 @@ fn judge(
         counts => cases::fail(format!("the counts {counts:?} of one packet")),
     }
 }
+
+/// The port that packets to are of no connection.
+const UNTRACKED: u16 = 7201;
 
 /// Sends `upper` as what a datagram of IPv4 has from `offset` on, of which
 /// more follows if `more`.
@@ -181,6 +190,53 @@ fn ends_of_packets() {
     ] {
         let found = judge(&machine, (IPV4, protocol, FIRST), rule, || {
             send_part(&machine, protocol, upper, offset, more);
+        });
+        expect(found, fate, what);
+    }
+}
+
+fn no_connection() {
+    /// `XT_CONNTRACK_*`
+    const STATE: u16 = 1;
+    const PROTOCOL: u16 = 2;
+    const STATUS: u16 = 0x40;
+    /// `XT_CONNTRACK_STATE_UNTRACKED`
+    const OF_NONE: u16 = 1 << 8;
+    let machine = alone();
+    let socket = machine.on(|| must(UdpSocket::bind("10.5.0.1:0"), "a socket"));
+    // `struct xt_conntrack_mtinfo3`: what counts, what is inverted of it,
+    // states and statuses. The protocol is that of others.
+    let rule = |flags: u16, inverted: u16, states: u16| {
+        let mut info = [0; 168];
+        for (at, value) in [(146, flags), (148, inverted), (150, states)] {
+            info[at..at + 2].copy_from_slice(&value.to_ne_bytes());
+        }
+        info[136..138].copy_from_slice(&u16::from(TCP).to_ne_bytes());
+        extension("match", "conntrack", 3, &info)
+    };
+    for (what, port, rule, fate) in [
+        ("no connection", UNTRACKED, rule(STATE, 0, OF_NONE), Holds),
+        (
+            "some connection",
+            UNTRACKED,
+            rule(STATE, STATE, OF_NONE),
+            Not,
+        ),
+        (
+            "the protocol of none",
+            UNTRACKED,
+            rule(STATE | PROTOCOL, 0, OF_NONE),
+            Holds,
+        ),
+        ("only that", UNTRACKED, rule(PROTOCOL, PROTOCOL, 0), Not),
+        ("no status of none", UNTRACKED, rule(STATUS, 0, 0), Not),
+        ("the protocol", 9, rule(PROTOCOL, 0, 0), Not),
+        ("another protocol", 9, rule(PROTOCOL, PROTOCOL, 0), Holds),
+        ("no status", 9, rule(STATUS, 0, 0), Not),
+        ("not no status", 9, rule(STATUS, STATUS, 0), Holds),
+    ] {
+        let found = judge(&machine, (IPV4, UDP, 0), rule, || {
+            must(socket.send_to(b"hello", ("10.5.0.9", port)), "a datagram");
         });
         expect(found, fate, what);
     }
