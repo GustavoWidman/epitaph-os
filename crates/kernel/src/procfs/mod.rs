@@ -12,6 +12,7 @@ mod memory;
 pub mod mounts;
 mod next_id;
 mod pid;
+mod recent;
 mod system;
 mod thread;
 mod view;
@@ -120,6 +121,8 @@ enum Dir {
     /// What the process sees of the network.
     Net(Pid),
     NetStat(Pid),
+    /// The lists of the match `recent`.
+    Recent(Pid),
     /// `/proc/sys/net/ipv4/conf` and the one of IPv6, and what is in it.
     Confs(conf::Family),
     Conf(conf::Family, Whose),
@@ -187,6 +190,8 @@ enum File {
     /// The file at this place in [`system::NET`].
     Net(Pid, usize),
     ConntrackStat(Pid),
+    /// The list with this number.
+    Recent(Pid, u64),
     FdInfo(Pid, i32),
     /// The setting at this place among those of its family.
     Conf(conf::Family, Whose, usize),
@@ -371,11 +376,13 @@ impl Node {
                 | Dir::FdInfos(pid)
                 | Dir::Namespaces(pid)
                 | Dir::Net(pid)
-                | Dir::NetStat(pid),
+                | Dir::NetStat(pid)
+                | Dir::Recent(pid),
             )
             | Node::File(
                 File::Net(pid, _)
                 | File::ConntrackStat(pid)
+                | File::Recent(pid, _)
                 | File::Pid(pid, _)
                 | File::FdInfo(pid, _),
             )
@@ -420,6 +427,9 @@ impl Node {
             Node::Dir(Dir::Net(pid)) => pid_ino(pid, 5),
             Node::Dir(Dir::NetStat(pid)) => pid_ino(pid, 8),
             Node::File(File::ConntrackStat(pid)) => pid_ino(pid, 9),
+            Node::Dir(Dir::Recent(pid)) => pid_ino(pid, 10),
+            // Above those of any process.
+            Node::File(File::Recent(_, number)) => 1 << 63 | number,
             Node::File(File::Net(pid, index)) => pid_ino(pid, 0xc0 + index as u64),
             Node::Link(Link::Namespace(pid, index)) => pid_ino(pid, 0x80 + index as u64),
             Node::Dir(Dir::Tasks(pid)) => pid_ino(pid, 6),
@@ -444,7 +454,8 @@ impl Node {
                 | File::NextId { .. }
                 | File::Name { .. }
                 | File::NetSetting { .. }
-                | File::Conf(..),
+                | File::Conf(..)
+                | File::Recent(..),
             ) => true,
             Node::File(File::Pid(_, file)) => pid::writable(file),
             _ => false,
@@ -530,9 +541,10 @@ impl Inode for ProcInode {
             Node::File(_) => (0o444, 1),
             Node::Link(_) => (0o777, 1),
         };
-        let (uid, gid) = self
-            .process
-            .as_ref()
+        // The lists of `recent` are the host's root's in every namespace.
+        let is_recent = matches!(node, Node::File(File::Recent(..)));
+        let process = self.process.as_ref().filter(|_| !is_recent);
+        let (uid, gid) = process
             .and_then(Weak::upgrade)
             .filter(|process| {
                 matches!(
@@ -544,7 +556,7 @@ impl Inode for ProcInode {
                 let cred = process.cred();
                 (cred.euid, cred.egid)
             })
-            .or_else(|| self.process.as_ref()?.upgrade()?.program_root())
+            .or_else(|| process?.upgrade()?.program_root())
             .unwrap_or_default();
         let now = system::now();
         Metadata {
@@ -633,6 +645,10 @@ impl Inode for ProcInode {
                     .map(Some)
             }
             Node::File(File::Own { open, .. }) => return open().map(Some),
+            Node::File(File::Recent(pid, number)) => {
+                self.live()?;
+                return recent::open(pid, number).map(Some);
+            }
             Node::File(File::Pid(pid, pid::File::Mem)) => {
                 return Ok(Some(Arc::new(pid::open_memory(pid)?)));
             }
@@ -728,6 +744,11 @@ impl Inode for ProcInode {
                 .map(|(_, node)| node)
                 .ok_or(Errno::ENOENT)?,
             Node::Dir(Dir::Net(pid)) if name == b"stat" => Node::Dir(Dir::NetStat(pid)),
+            Node::Dir(Dir::Net(pid)) if name == b"xt_recent" => Node::Dir(Dir::Recent(pid)),
+            Node::Dir(Dir::Recent(pid)) => {
+                let number = pid::net(pid)?.netfilter.recent.number(name);
+                Node::File(File::Recent(pid, number.ok_or(Errno::ENOENT)?))
+            }
             Node::Dir(Dir::NetStat(pid)) => {
                 if name != b"nf_conntrack" {
                     return Err(Errno::ENOENT);
@@ -822,8 +843,14 @@ impl Inode for ProcInode {
                     Node::File(File::ConntrackStat(pid)),
                 ));
             }
+            Node::Dir(Dir::Recent(pid)) => {
+                for (name, number) in pid::net(pid)?.netfilter.recent.names() {
+                    entries.push((name.to_vec(), Node::File(File::Recent(pid, number))));
+                }
+            }
             Node::Dir(Dir::Net(pid)) => {
                 entries.push((b"stat".to_vec(), Node::Dir(Dir::NetStat(pid))));
+                entries.push((b"xt_recent".to_vec(), Node::Dir(Dir::Recent(pid))));
                 for (index, (name, _)) in system::NET.iter().enumerate() {
                     let node = Node::File(File::Net(pid, index));
                     entries.push((name.as_bytes().to_vec(), node));

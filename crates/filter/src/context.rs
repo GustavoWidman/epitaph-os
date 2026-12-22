@@ -202,6 +202,10 @@ pub trait Host {
     fn ipsets(&self) -> Option<&crate::ipset::Sets> {
         None
     }
+    /// The lists of the match `recent`, in the same case.
+    fn recent(&self) -> Option<&crate::recent::Lists> {
+        None
+    }
     fn now(&self) -> Instant;
     /// Nanoseconds since 1970.
     fn clock(&self) -> u64;

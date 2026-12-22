@@ -68,6 +68,7 @@ pub static OUTSIDE: Link = Link(3, "out0");
 /// the same with IPv6.
 pub struct Machine {
     pub ipsets: filter::ipset::Sets,
+    pub recent: filter::recent::Lists,
     pub now: Cell<Duration>,
     random: Cell<u32>,
     pub lines: RefCell<Vec<String>>,
@@ -90,6 +91,7 @@ impl Machine {
     pub fn new() -> Machine {
         Machine {
             ipsets: Default::default(),
+            recent: Default::default(),
             now: Cell::new(Duration::from_secs(100)),
             random: Cell::new(1),
             lines: RefCell::default(),
@@ -136,6 +138,10 @@ impl Host for Machine {
 
     fn ipsets(&self) -> Option<&filter::ipset::Sets> {
         Some(&self.ipsets)
+    }
+
+    fn recent(&self) -> Option<&filter::recent::Lists> {
+        Some(&self.recent)
     }
 
     fn now(&self) -> Instant {
