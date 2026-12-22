@@ -58,6 +58,13 @@ fn settings_become_the_files_of_the_group() {
         ("CPUQuota=50%\nCPUQuota=", "cpu.max", "max 100000"),
         // No quota is below a millisecond, so the period grows.
         ("CPUQuota=0.5%", "cpu.max", "1000 200000"),
+        ("", "cpuset.cpus", ""),
+        ("AllowedCPUs=2", "cpuset.cpus", "2"),
+        ("AllowedCPUs=5,0-2 3", "cpuset.cpus", "0-3 5"),
+        ("AllowedCPUs=7\nAllowedCPUs=6", "cpuset.cpus", "6-7"),
+        ("AllowedCPUs=7\nAllowedCPUs=", "cpuset.cpus", ""),
+        ("", "cpuset.mems", ""),
+        ("AllowedMemoryNodes=0", "cpuset.mems", "0"),
         ("", "memory.max", "max"),
         ("MemoryMax=64M", "memory.max", "67108864"),
         ("MemoryMax=10000", "memory.max", "8192"),
@@ -102,6 +109,11 @@ fn what_makes_no_sense_changes_nothing() {
         "CPUWeight=10001",
         "CPUQuota=0%",
         "CPUQuota=20",
+        "AllowedCPUs=1-",
+        "AllowedCPUs=0 2-1",
+        "AllowedCPUs=8192",
+        "AllowedMemoryNodes=all",
+        "StartupAllowedCPUs=x",
         "MemoryMax=0",
         "MemoryMax=lots",
         "MemoryMax=%",
@@ -115,6 +127,7 @@ fn what_makes_no_sense_changes_nothing() {
         "OOMPolicy=panic",
         "DelegateSubgroup=a/b",
         "DelegateSubgroup=cgroup.procs",
+        "DelegateSubgroup=cpuset.cpus",
         "DelegateSubgroup=.control",
     ] {
         let unit = parse(setting);
@@ -127,11 +140,16 @@ fn what_makes_no_sense_changes_nothing() {
 
 #[test]
 fn a_group_gets_the_controllers_its_limits_need() {
-    use Controller::{Cpu, Memory, Pids};
+    use Controller::{Cpu, Cpuset, Memory, Pids};
     for (settings, controllers) in [
         ("", vec![Memory, Pids]),
         ("CPUWeight=100", vec![Cpu, Memory, Pids]),
         ("CPUQuota=10%", vec![Cpu, Memory, Pids]),
+        ("AllowedCPUs=0", vec![Cpuset, Memory, Pids]),
+        ("AllowedCPUs=0\nAllowedCPUs=", vec![Memory, Pids]),
+        ("AllowedMemoryNodes=0", vec![Cpuset, Memory, Pids]),
+        ("StartupAllowedCPUs=0", vec![Cpuset, Memory, Pids]),
+        ("StartupAllowedMemoryNodes=0", vec![Cpuset, Memory, Pids]),
         ("MemoryAccounting=no", vec![Pids]),
         ("MemoryAccounting=no\nMemoryMax=1M", vec![Memory, Pids]),
         ("MemoryAccounting=no\nMemorySwapMax=0", vec![Memory, Pids]),
@@ -153,7 +171,7 @@ fn a_group_gets_the_controllers_its_limits_need() {
             "MemoryAccounting=no\nTasksAccounting=no\nTasksMax=infinity",
             vec![],
         ),
-        ("Delegate=yes", vec![Cpu, Memory, Pids]),
+        ("Delegate=yes", vec![Cpu, Cpuset, Memory, Pids]),
         ("MemoryAccounting=no\nDelegate=cpu", vec![Cpu, Pids]),
     ] {
         assert_eq!(
@@ -253,7 +271,9 @@ fn limits_follow_the_files_of_a_unit_that_runs() {
 
 #[test]
 fn some_limits_are_others_while_the_system_starts_and_stops() {
-    let limits = "CPUWeight=200\nStartupCPUWeight=300\nMemoryLow=8M\nStartupMemoryLow=32M\nMemoryHigh=64M\nStartupMemoryHigh=48M\n\
+    let limits = "CPUWeight=200\nStartupCPUWeight=300\nAllowedCPUs=0\n\
+        StartupAllowedCPUs=1-3\nStartupAllowedMemoryNodes=0\n\
+        MemoryLow=8M\nStartupMemoryLow=32M\nMemoryHigh=64M\nStartupMemoryHigh=48M\n\
         MemoryMax=96M\nStartupMemoryMax=infinity\nMemorySwapMax=16M\nStartupMemorySwapMax=0";
     let service = |settings: &str| format!("[Unit]\nDefaultDependencies=no\n[Service]\n{settings}");
     let mut world = World::new(&[
@@ -289,6 +309,13 @@ fn some_limits_are_others_while_the_system_starts_and_stops() {
         files.map(|(_, value)| value).collect::<Vec<_>>().join(" ")
     };
     let group = |world: &World, name: &str| values(&world.manager.group(world.id(name)).resources);
+    let cpus = |world: &World| {
+        let files = world.manager.group(world.id("a.service")).resources.files();
+        let sets = files
+            .into_iter()
+            .filter(|(name, _)| name.starts_with("cpuset."));
+        sets.map(|(_, value)| value).collect::<Vec<_>>()
+    };
     let (startup, normal) = (
         "300 33554432 50331648 max 0",
         "200 8388608 67108864 100663296 16777216",
@@ -299,6 +326,7 @@ fn some_limits_are_others_while_the_system_starts_and_stops() {
     world.start("plain.service");
     world.start("a.service");
     assert_eq!(group(&world, "a.service"), startup);
+    assert_eq!(cpus(&world), ["1-3", "0"]);
     assert_eq!(group(&world, "plain.service"), "200 0 max max max");
     let (_, slice) = world.limited.iter().find(|it| it.0 == "a.slice").unwrap();
     assert_eq!(values(slice), "100 0 max 1073741824 max");
@@ -323,6 +351,7 @@ fn some_limits_are_others_while_the_system_starts_and_stops() {
     world.exit("slow.service", unit::value::Exit::SUCCESS);
     assert_eq!(written(&mut world), normal_files);
     assert_eq!(group(&world, "a.service"), normal);
+    assert_eq!(cpus(&world), ["0", ""]);
 
     // Later jobs do not start the system again.
     world.start("slow.service");
@@ -330,6 +359,11 @@ fn some_limits_are_others_while_the_system_starts_and_stops() {
     assert!(world.limited.is_empty());
     assert_eq!(world.property("a.service", "StartupCPUWeight"), "300");
     assert_eq!(world.property("a.service", "StartupMemoryLow"), "33554432");
+    assert_eq!(world.property("a.service", "AllowedCPUs"), "0");
+    assert_eq!(
+        world.property("a.service", "StartupAllowedCPUs"),
+        "0e00000000000000"
+    );
     assert_eq!(world.property("a.service", "StartupMemoryHigh"), "50331648");
     assert_eq!(world.property("a.service", "StartupMemoryMax"), "infinity");
     assert_eq!(world.property("a.service", "StartupMemorySwapMax"), "0");

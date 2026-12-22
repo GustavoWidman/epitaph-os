@@ -318,6 +318,7 @@ fn signature(name: &str) -> &'static str {
         | "NextElapseUSecRealtime"
         | "NextElapseUSecMonotonic" => "t",
         "InvocationID" => "ay",
+        _ if name.ends_with("CPUs") || name.ends_with("MemoryNodes") => "ay",
         "Job" => "(uo)",
         "Conditions" | "Asserts" => "a(sbbsi)",
         "SoftRebootsCount" => "u",
@@ -420,6 +421,8 @@ fn a_service_reports_its_job_then_its_invocation_and_usage() {
     assert!(!common.contains_key("ControlGroup"));
     let usage = Usage {
         cpu: Some(2345),
+        cpus: vec![0, 1, 9],
+        nodes: vec![0],
         tasks: Some(3),
         memory: Some(4096),
         memory_peak: Some(8192),
@@ -449,6 +452,15 @@ fn a_service_reports_its_job_then_its_invocation_and_usage() {
     assert_eq!(service["TasksMax"], U64(4915));
     assert_eq!(service["MemoryMax"], U64(2 << 20));
     assert_eq!(service["CPUUsageNSec"], U64(2_345_000));
+    assert_eq!(
+        service["EffectiveCPUs"],
+        Bytes(vec![0b11, 0b10, 0, 0, 0, 0, 0, 0])
+    );
+    assert_eq!(
+        service["EffectiveMemoryNodes"],
+        Bytes(vec![1, 0, 0, 0, 0, 0, 0, 0])
+    );
+    assert_eq!(service["AllowedCPUs"], Bytes(vec![]));
     assert_eq!(service["TasksCurrent"], U64(3));
     assert_eq!(service["MemoryCurrent"], U64(4096));
     assert_eq!(service["MemoryPeak"], U64(8192));
@@ -1398,6 +1410,8 @@ mod calls {
             (
                 Usage {
                     cpu: Some(42),
+                    cpus: vec![0],
+                    nodes: vec![0],
                     memory: Some(10),
                     memory_peak: Some(11),
                     tasks: Some(1),
@@ -1436,6 +1450,8 @@ mod calls {
                 let live = matches!(
                     key,
                     "CPUUsageNSec"
+                        | "EffectiveCPUs"
+                        | "EffectiveMemoryNodes"
                         | "MemoryCurrent"
                         | "MemoryPeak"
                         | "TasksCurrent"

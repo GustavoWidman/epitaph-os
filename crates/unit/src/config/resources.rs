@@ -5,7 +5,7 @@ use super::networks::{BindRules, Interfaces};
 use super::{flag, span, Outcome, Scope};
 use crate::name::{normalize_path, Kind};
 use crate::system_conf::UnitDefaults;
-use crate::value::{self, Usec, INFINITY, MSEC, SEC};
+use crate::value::{self, cpu_ranges, Usec, INFINITY, MSEC, SEC};
 use crate::words;
 
 /// A part of the kernel that limits and counts one kind of resource. A group
@@ -13,16 +13,23 @@ use crate::words;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Controller {
     Cpu,
+    Cpuset,
     Memory,
     Pids,
 }
 
 impl Controller {
-    pub const ALL: [Controller; 3] = [Controller::Cpu, Controller::Memory, Controller::Pids];
+    pub const ALL: [Controller; 4] = [
+        Controller::Cpu,
+        Controller::Cpuset,
+        Controller::Memory,
+        Controller::Pids,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Controller::Cpu => "cpu",
+            Controller::Cpuset => "cpuset",
             Controller::Memory => "memory",
             Controller::Pids => "pids",
         }
@@ -206,6 +213,8 @@ impl Pressure {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Startup {
     pub cpu_weight: Option<u64>,
+    pub cpus: Vec<u32>,
+    pub nodes: Vec<u32>,
     pub memory_low: Option<u64>,
     pub memory_high: Option<u64>,
     pub memory_max: Option<u64>,
@@ -225,6 +234,10 @@ pub struct Resources {
     pub cpu_quota: Usec,
     /// How often it gets its part of that.
     pub cpu_period: Usec,
+    /// The CPUs and the memory nodes it may use, in order; none for all of
+    /// its slice's.
+    pub cpus: Vec<u32>,
+    pub nodes: Vec<u32>,
     /// How much of its memory is never reclaimed for others, and how much
     /// only when nothing else is left.
     pub memory_min: u64,
@@ -265,6 +278,8 @@ impl Default for Resources {
             devices: DeviceFilter::default(),
             cpu_quota: INFINITY,
             cpu_period: 100 * MSEC,
+            cpus: Vec::new(),
+            nodes: Vec::new(),
             memory_min: 0,
             memory_low: 0,
             memory_high: INFINITY,
@@ -289,8 +304,6 @@ impl Default for Resources {
 /// The settings for which the kernel has no controller, or the manager does
 /// nothing. The unit runs without them.
 pub const NOT_APPLIED: &[&str] = &[
-    "AllowedCPUs",
-    "AllowedMemoryNodes",
     "BPFProgram",
     "BindNetworkInterface",
     "CPUSetPartition",
@@ -312,8 +325,6 @@ pub const NOT_APPLIED: &[&str] = &[
     "IPEgressFilterPath",
     "IPIngressFilterPath",
     "NFTSet",
-    "StartupAllowedCPUs",
-    "StartupAllowedMemoryNodes",
     "StartupIOWeight",
 ];
 
@@ -447,6 +458,24 @@ impl Resources {
                     _ => span(value)?.clamp(MSEC, SEC),
                 };
             }
+            "AllowedCPUs"
+            | "AllowedMemoryNodes"
+            | "StartupAllowedCPUs"
+            | "StartupAllowedMemoryNodes" => {
+                let more = value::cpus(value)?;
+                let set = match key {
+                    "AllowedCPUs" => &mut self.cpus,
+                    "AllowedMemoryNodes" => &mut self.nodes,
+                    "StartupAllowedCPUs" => &mut self.startup.cpus,
+                    _ => &mut self.startup.nodes,
+                };
+                if value.is_empty() {
+                    set.clear();
+                }
+                set.extend(more);
+                set.sort_unstable();
+                set.dedup();
+            }
             // The scheduler counts it for every group.
             "CPUAccounting" => drop(flag(value)?),
             "MemoryMin" => self.memory_min = protection(value)?,
@@ -568,7 +597,9 @@ impl Resources {
     }
 
     pub(crate) fn valid_subgroup(value: &str) -> bool {
-        let taken = ["cgroup", "cpu", "memory", "pids", "io", "irq", "misc"];
+        let taken = [
+            "cgroup", "cpu", "cpuset", "memory", "pids", "io", "irq", "misc",
+        ];
         let prefix = value.split_once('.').map(|(prefix, _)| prefix);
         value.len() <= 255
             && !value.contains('/')
@@ -711,6 +742,12 @@ impl Resources {
     pub fn use_startup(&mut self) {
         let startup = &self.startup;
         self.cpu_weight = startup.cpu_weight.or(self.cpu_weight);
+        if !startup.cpus.is_empty() {
+            self.cpus.clone_from(&startup.cpus);
+        }
+        if !startup.nodes.is_empty() {
+            self.nodes.clone_from(&startup.nodes);
+        }
         self.memory_low = startup.memory_low.unwrap_or(self.memory_low);
         self.memory_high = startup.memory_high.unwrap_or(self.memory_high);
         self.memory_max = startup.memory_max.unwrap_or(self.memory_max);
@@ -730,6 +767,11 @@ impl Resources {
             Controller::Cpu => {
                 let weight = self.cpu_weight.or(self.startup.cpu_weight);
                 weight.is_some() || limited(&["cpu.max"])
+            }
+            Controller::Cpuset => {
+                let startup = &self.startup;
+                let sets = [&self.cpus, &self.nodes, &startup.cpus, &startup.nodes];
+                sets.iter().any(|set| !set.is_empty())
             }
             Controller::Memory => {
                 let files = [
@@ -757,7 +799,7 @@ impl Resources {
 
     /// What the files of the unit's group have to say. Without any setting
     /// that is what those of a new group do.
-    pub fn files(&self) -> [(&'static str, String); 9] {
+    pub fn files(&self) -> [(&'static str, String); 11] {
         let limit = |limit: u64| match limit {
             INFINITY => "max".to_string(),
             limit => limit.to_string(),
@@ -784,6 +826,8 @@ impl Resources {
         [
             ("cpu.weight", self.cpu_weight.unwrap_or(100).to_string()),
             ("cpu.max", quota),
+            ("cpuset.cpus", cpu_ranges(self.cpus.iter().copied())),
+            ("cpuset.mems", cpu_ranges(self.nodes.iter().copied())),
             ("memory.min", memory(self.memory_min)),
             ("memory.low", memory(self.memory_low)),
             ("memory.high", memory(self.memory_high)),

@@ -3,6 +3,7 @@ use crate::config::networks::{
     is_interface, BindRule, BindRules, Interfaces, AF_INET, AF_INET6, IPPROTO_TCP, IPPROTO_UDP,
 };
 use crate::config::resources::{IpFilter, Resources};
+use crate::value::{cpu_ranges, cpus_in};
 
 // None means this isn't a resource property. Some deprecated accounting
 // switches are accepted by systemd without writing a setting.
@@ -137,7 +138,7 @@ pub(super) fn resource(kind: Kind, key: &str, value: &Value) -> Result<Option<St
             let Bytes(mask) = value else {
                 return Err(invalid());
             };
-            format!("{key}=\n{key}={}", ranges(mask))
+            format!("{key}=\n{key}={}", cpu_ranges(cpus_in(mask)))
         }
         "DevicePolicy" => format!("{key}={}", choice(value, &["auto", "closed", "strict"])?),
         "ManagedOOMSwap" | "ManagedOOMMemoryPressure" => {
@@ -187,25 +188,6 @@ pub(super) fn resource(kind: Kind, key: &str, value: &Value) -> Result<Option<St
         _ => return Ok(None),
     };
     Ok(Some(line))
-}
-
-pub(super) fn ranges(mask: &[u8]) -> String {
-    let mut bits = (0..mask.len() * 8)
-        .filter(|bit| mask[bit / 8] & (1 << (bit % 8)) != 0)
-        .peekable();
-    let mut ranges = Vec::new();
-    while let Some(start) = bits.next() {
-        let mut end = start;
-        while bits.next_if_eq(&(end + 1)).is_some() {
-            end += 1;
-        }
-        ranges.push(if start == end {
-            start.to_string()
-        } else {
-            format!("{start}-{end}")
-        });
-    }
-    ranges.join(" ")
 }
 
 pub(super) fn update_device_allow(

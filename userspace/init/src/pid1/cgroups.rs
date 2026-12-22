@@ -15,7 +15,7 @@ use unit::defaults::group_path;
 use unit::manager::{self, Pid, Process};
 use unit::name::Name;
 use unit::systemctl::Usage;
-use unit::value::SIGKILL;
+use unit::value::{self, SIGKILL};
 
 use crate::sys;
 
@@ -127,7 +127,7 @@ struct Group {
     /// How many processes the kernel has ended for lack of memory.
     starved: u64,
     /// What the files with its limits say.
-    limits: [(&'static str, String); 9],
+    limits: [(&'static str, String); 11],
     /// Applied `ManagedOOMPreference=` extended attribute state.
     oom_preference: ManagedOomPreference,
 }
@@ -221,7 +221,8 @@ impl Cgroups {
             if limit.1 == value {
                 continue;
             }
-            match fs::write(format!("{}/{file}", known.path), &value) {
+            // An empty line is a value too, and nothing at all would write none.
+            match fs::write(format!("{}/{file}", known.path), format!("{value}\n")) {
                 Ok(()) => limit.1 = value,
                 Err(error) => made
                     .problems
@@ -302,7 +303,10 @@ impl Cgroups {
         };
         let read = |file: &str| fs::read_to_string(format!("{}/{file}", group.path)).ok();
         let number = |file: &str| read(file)?.trim().parse().ok();
+        let set = |file: &str| read(file).and_then(|text| value::cpus(&text).ok());
         Usage {
+            cpus: set("cpuset.cpus.effective").unwrap_or_default(),
+            nodes: set("cpuset.mems.effective").unwrap_or_default(),
             cpu: read("cpu.stat").and_then(|text| number_after(&text, "usage_usec ")),
             memory: number("memory.current"),
             memory_peak: number("memory.peak"),

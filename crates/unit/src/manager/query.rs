@@ -13,7 +13,7 @@ use crate::config::sandbox::{Propagation, NAMESPACES};
 use crate::config::{Body, Dep};
 use crate::load::Files;
 use crate::name::Name;
-use crate::value::{precise_span, signal_name, Exit, Usec, INFINITY, SEC};
+use crate::value::{cpu_ranges, cpus_in, precise_span, signal_name, Exit, Usec, INFINITY, SEC};
 use crate::zone::{Zone, Zones, WEEKDAYS};
 
 /// One unit, in short.
@@ -371,6 +371,15 @@ impl Property {
                 _ => n.to_string(),
             },
             Value::Bytes(bytes) if name == "StandardInputData" => base64(bytes),
+            // The Startup forms are bytes to systemctl, as any other array.
+            Value::Bytes(mask)
+                if matches!(
+                    name,
+                    "AllowedCPUs" | "AllowedMemoryNodes" | "EffectiveCPUs" | "EffectiveMemoryNodes"
+                ) =>
+            {
+                cpu_ranges(cpus_in(mask))
+            }
             Value::Bytes(bytes) => bytes.iter().map(|byte| format!("{byte:02x}")).collect(),
             Value::Array(_, items) => items
                 .iter()

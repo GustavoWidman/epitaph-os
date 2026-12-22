@@ -371,9 +371,6 @@ pub(crate) fn resource_limit(resource: usize, value: &str) -> Result<(u64, u64),
     Ok((soft, hard))
 }
 
-/// More CPUs than a set of them can name.
-const CPUS: u32 = 8192;
-
 const CAPABILITIES: [&str; 41] = [
     "CAP_CHOWN",
     "CAP_DAC_OVERRIDE",
@@ -901,15 +898,7 @@ impl Exec {
                 if value.is_empty() {
                     self.affinity.clear();
                 }
-                let words = value.split(|c: char| c == ',' || c.is_whitespace());
-                for word in words.filter(|word| !word.is_empty()) {
-                    let (low, high) = word.split_once('-').unwrap_or((word, word));
-                    let cpu = |text: &str| text.parse().ok().filter(|cpu: &u32| *cpu < CPUS);
-                    match (cpu(low), cpu(high)) {
-                        (Some(low), Some(high)) if low <= high => self.affinity.extend(low..=high),
-                        _ => return Err(format!("not a range of CPUs: {word}")),
-                    }
-                }
+                self.affinity.extend(value::cpus(value)?);
                 self.affinity.sort_unstable();
                 self.affinity.dedup();
             }

@@ -847,6 +847,8 @@ impl System for Machine {
         match unit.as_str() {
             "web.service" => Usage {
                 cpu: Some(1_234_567),
+                cpus: vec![0, 1, 2, 7],
+                nodes: vec![0],
                 memory: Some(5 << 20),
                 memory_peak: Some(6_500_000),
                 tasks: Some(3),
@@ -1251,6 +1253,8 @@ fn show_prints_properties_and_cat_the_files() {
         reply.out,
         "MemoryMax=infinity\nTasksMax=4915\nCPUUsageNSec=1234567000\nMemoryCurrent=5242880\n"
     );
+    let reply = ask(&mut world, "show web -p AllowedCPUs,EffectiveCPUs");
+    assert_eq!(reply.out, "AllowedCPUs=\nEffectiveCPUs=0-2 7\n");
     let reply = ask(&mut world, "show bad -p ControlGroup,TasksCurrent");
     assert_eq!(
         reply.out,
