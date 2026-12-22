@@ -311,6 +311,22 @@ pub fn parse(arguments: &[String]) -> Result<Call, String> {
             options: options.clone(),
         })
     };
+    // An argument to these is a mistake, and the one who makes it does not
+    // expect the machine to go down.
+    let takes_nothing = [
+        "default",
+        "rescue",
+        "emergency",
+        "poweroff",
+        "reboot",
+        "halt",
+        "daemon-reload",
+        "daemon-reexec",
+        "is-system-running",
+    ];
+    if takes_nothing.contains(&verb) && !patterns.is_empty() {
+        return Err("Too many arguments.".to_string());
+    }
     Ok(match verb {
         "start" => jobs(Request::Start, names()?, JobMode::Replace),
         "stop" => jobs(Request::Stop, names()?, JobMode::Replace),
