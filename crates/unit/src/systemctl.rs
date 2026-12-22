@@ -314,6 +314,74 @@ pub fn now(arguments: &[String]) -> Option<(Vec<String>, Vec<String>)> {
     Some((files, job))
 }
 
+/// What `halt`, `poweroff` and `reboot` are asked, whose options are their
+/// own.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Compat {
+    /// `halt`, `poweroff` or `reboot`.
+    pub verb: &'static str,
+    /// Without the manager, as `systemctl` does it when forced twice.
+    pub force: bool,
+    pub no_sync: bool,
+    /// Only to write a record of it, of which there is none here.
+    pub wtmp_only: bool,
+    /// The word for the kernel that `reboot` may be given.
+    pub parameter: Option<String>,
+}
+
+/// Reads the arguments of the tool of that name, as systemd reads them.
+pub fn compat(name: &str, arguments: &[String]) -> Result<Compat, String> {
+    let mut asked = Compat {
+        verb: match name {
+            "halt" => "halt",
+            "poweroff" => "poweroff",
+            _ => "reboot",
+        },
+        ..Compat::default()
+    };
+    let mut words = Vec::new();
+    let mut rest = arguments.iter();
+    while let Some(argument) = rest.next() {
+        let flags: Vec<String> = match argument.as_str() {
+            "--" => {
+                words.extend(rest.by_ref().cloned());
+                continue;
+            }
+            long if long.starts_with("--") => vec![long.to_string()],
+            short if short.len() > 1 && short.starts_with('-') => {
+                short.chars().skip(1).map(|c| format!("-{c}")).collect()
+            }
+            word => {
+                words.push(word.to_string());
+                continue;
+            }
+        };
+        for flag in flags {
+            match flag.as_str() {
+                "--halt" => asked.verb = "halt",
+                "--reboot" => asked.verb = "reboot",
+                "-p" | "--poweroff" => {
+                    if asked.verb != "reboot" {
+                        asked.verb = "poweroff";
+                    }
+                }
+                "-f" | "--force" => asked.force = true,
+                "-n" | "--no-sync" => asked.no_sync = true,
+                "-w" | "--wtmp-only" => asked.wtmp_only = true,
+                // There is no record to leave out and nobody to tell.
+                "-d" | "--no-wtmp" | "--no-wall" | "-i" | "-h" => {}
+                _ => return Err(format!("{UNKNOWN_OPTION} '{flag}'")),
+            }
+        }
+    }
+    if asked.verb == "reboot" && words.len() <= 1 {
+        asked.parameter = words.pop();
+    } else if !words.is_empty() {
+        return Err("Too many arguments.".to_string());
+    }
+    Ok(asked)
+}
+
 /// What `--force` given twice asks for: the end of the system by the tool's
 /// own system call, without the manager, which may be what does not answer.
 pub fn immediate(arguments: &[String]) -> Option<EmergencyAction> {
