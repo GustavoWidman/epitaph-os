@@ -1,6 +1,7 @@
 //! What the tests share: units in memory, and a system that runs them.
 #![allow(dead_code)]
 
+pub mod disk;
 pub mod world;
 
 use std::cell::RefCell;

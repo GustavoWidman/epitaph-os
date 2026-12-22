@@ -12,6 +12,7 @@ pub mod devices;
 pub mod dynamic;
 pub mod file;
 pub mod generate;
+pub mod install;
 pub mod journal;
 pub mod journalctl;
 pub mod json;
