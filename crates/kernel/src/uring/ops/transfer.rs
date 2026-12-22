@@ -10,6 +10,7 @@ use super::{without_memory, Context, Flow, Memory, Outcome, Stage};
 use crate::{
     process::{capable, workers::Class},
     syscall::{
+        between_steps,
         direct::Direct,
         net::AnySocket,
         rw::{self, Manner, Vectors},
@@ -187,6 +188,10 @@ impl Transfer {
                     // written to there.
                     let is_over = moved == 0 || self.done == self.wanted;
                     if is_over || !file.has_offsets() {
+                        return self.end(Ok(()));
+                    }
+                    // It came up short because the thread is to end.
+                    if between_steps().is_err() {
                         return self.end(Ok(()));
                     }
                     self.memory.vectors.advance(moved);

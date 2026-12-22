@@ -14,6 +14,7 @@ use cases::memory::{
 use cases::raw::{call, Sys, EFAULT};
 use cases::supervise::end_with_parent;
 use cases::turns::is_epitaph;
+use cases::uring::{register, sqe, Op, Ring, Sqe};
 use cases::{cpu, emulated, fail, gap, shared_host, sys};
 
 const MAP_NORESERVE: c_int = 0x4000;
@@ -96,6 +97,36 @@ fn copy(size: usize) -> Result<u64, i32> {
     call(Sys::process_vm_readv, [pid, to, count, from, count, 0])
 }
 
+/// Replaces all files of a ring's table again and again.
+fn replace_files(size: usize, flags: u8) -> Result<u64, i32> {
+    const FILES: usize = 512;
+    let none = [-1i32; FILES];
+    let ring = Ring::new((size * 1024) as u32);
+    ring.register_all(register::FILES, &none)?;
+    let update = Sqe::new(Op::FILES_UPDATE, 1).at(none.as_ptr() as u64, FILES as u32);
+    (0..size * 1024).for_each(|_| ring.push(update.with(flags)));
+    ring.submit().map(u64::from)
+}
+
+fn update_files(size: usize) -> Result<u64, i32> {
+    replace_files(size, 0)
+}
+
+fn update_files_in_a_chain(size: usize) -> Result<u64, i32> {
+    replace_files(size, sqe::IO_LINK)
+}
+
+/// Reads 256 MiB of nothing, `size` times.
+fn read_holes(size: usize) -> Result<u64, i32> {
+    const BYTES: usize = 256 << 20;
+    let holes = file(BYTES / PAGE);
+    let to = sink(BYTES);
+    let ring = Ring::new(size as u32);
+    let read = Sqe::new(Op::READ, 1).on(&holes);
+    (0..size).for_each(|_| ring.push(read.at(to.at as u64, BYTES as u32)));
+    ring.submit().map(u64::from)
+}
+
 type Call = (&'static str, fn(usize) -> Result<u64, i32>, usize);
 
 const CALLS: &[Call] = &[
@@ -104,6 +135,9 @@ const CALLS: &[Call] = &[
     ("move_pages", move_pages, 8),
     ("mincore", mincore, 4096),
     ("process_vm_readv", copy, 4),
+    ("updates of a ring's files", update_files, 4),
+    ("a chain of them", update_files_in_a_chain, 4),
+    ("reads of a ring", read_holes, 8),
 ];
 
 /// Runs `call` in a child on the caller's CPU.

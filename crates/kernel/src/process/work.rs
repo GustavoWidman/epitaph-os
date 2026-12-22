@@ -199,13 +199,18 @@ fn run_by(by: By) -> bool {
 /// Does all of `work`, and lets others run after each piece. A thread that is
 /// killed amid it begins nothing more. The caller holds no lock.
 pub fn run_each(work: impl IntoIterator<Item = Arc<dyn Work>>, mut by: By) {
-    for one in work {
+    let mut work = work.into_iter().peekable();
+    while let Some(one) = work.next() {
         one.run(by);
         match by {
-            By::Owner if between_steps() == Err(Errno::EINTR) => by = By::Leaver,
-            By::Owner => {}
+            // The caller looks for signals after the last.
+            By::Owner if work.peek().is_some() => {
+                if between_steps() == Err(Errno::EINTR) {
+                    by = By::Leaver;
+                }
+            }
             // It waits for no memory, as others may wait for what it has.
-            By::Leaver | By::Kernel => sched::reschedule_if_needed(),
+            _ => sched::reschedule_if_needed(),
         }
     }
 }
