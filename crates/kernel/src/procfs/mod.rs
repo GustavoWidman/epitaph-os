@@ -9,6 +9,7 @@
 mod conf;
 mod cpuinfo;
 mod memory;
+mod memory_files;
 pub mod mounts;
 mod next_id;
 mod pid;
@@ -20,6 +21,7 @@ mod watch;
 
 use self::next_id::NextId;
 use self::pid::Scope;
+use self::system::NetText;
 use self::view::View;
 pub use self::{
     system::{RELEASE, VERSION},
@@ -510,8 +512,12 @@ impl Node {
                 Ok(pid::net(pid)?.netfilter.space.counters().into_bytes())
             }
             Node::File(File::Net(pid, index)) => {
-                let (net, text) = (pid::net(pid)?, system::NET[index].1);
-                Ok(text(&net).into_bytes())
+                let net = pid::net(pid)?;
+                let text = match system::NET[index].1 {
+                    NetText::Plain(text) => text(&net),
+                    NetText::Named(text) => text(&net, &opener.cred.user_ns),
+                };
+                Ok(text.into_bytes())
             }
             Node::File(File::Pid(pid, file)) => pid::read(pid, file, view, &opener.cred),
             Node::File(File::FdInfo(pid, fd)) => pid::fdinfo(pid, fd),
@@ -649,11 +655,23 @@ impl Inode for ProcInode {
                 self.live()?;
                 return recent::open(pid, number).map(Some);
             }
-            Node::File(File::Pid(pid, pid::File::Mem)) => {
-                return Ok(Some(Arc::new(pid::open_memory(pid)?)));
-            }
-            Node::File(File::Pid(pid, pid::File::PageMap)) => {
-                return Ok(Some(Arc::new(pid::open_page_map(pid)?)));
+            Node::File(File::Pid(pid, file)) => {
+                use pid::File::{Auxv, Environ, Maps, Mem, PageMap, Smaps, SmapsRollup};
+                match file {
+                    Mem => {
+                        let mm = pid::mm_for(pid, file)?;
+                        return Ok(Some(Arc::new(thread::Memory::of(&mm, pid))));
+                    }
+                    PageMap => {
+                        let mm = pid::mm_for(pid, file)?;
+                        return Ok(Some(Arc::new(thread::PageMap::of(&mm))));
+                    }
+                    Auxv | Environ | Maps | Smaps | SmapsRollup => {
+                        let opened = memory_files::Opened::of(self, pid, file, cred)?;
+                        return Ok(Some(Arc::new(opened)));
+                    }
+                    _ => {}
+                }
             }
             _ => {}
         }
@@ -942,18 +960,6 @@ impl Opener {
 }
 
 impl FileOps for Opened {
-    fn ioctl(&self, _file: &OpenFile, cmd: u32, arg: u64) -> Result<u64> {
-        /// `PROCMAP_QUERY`.
-        const QUERY: u32 = 0xc068_6611;
-        if cmd == QUERY {
-            if let Node::File(File::Pid(pid, pid::File::Maps)) = self.inode.live()? {
-                let mm = pid::mm_for(pid, pid::File::Maps)?;
-                return memory::query(&mm, arg);
-            }
-        }
-        Err(Errno::ENOTTY)
-    }
-
     fn read(&self, _file: &OpenFile, buf: &mut [u8]) -> Result<usize> {
         self.read_at(0, buf)
     }
@@ -984,16 +990,8 @@ impl FileOps for Opened {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        use pid::File::{Cmdline, Environ, Maps, Smaps};
-        if let Node::File(File::Pid(pid, file)) = self.inode.live()? {
-            match file {
-                Cmdline | Environ => return pid::read_strings(pid, file, offset, buf),
-                Maps | Smaps => {
-                    let write = pid::mappings(pid, file);
-                    return self.text.read_pieces(offset, buf, write);
-                }
-                _ => {}
-            }
+        if let Node::File(File::Pid(pid, pid::File::Cmdline)) = self.inode.live()? {
+            return Ok(pid::read_arguments(pid, offset, buf));
         }
         self.text.read_at(offset, buf, || {
             self.inode

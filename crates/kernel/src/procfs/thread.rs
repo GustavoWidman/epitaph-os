@@ -10,7 +10,7 @@ use alloc::{
 use core::fmt::Write;
 
 use abi::{Errno, Rlimit};
-use cred::Capability;
+use cred::{Capability, Cred};
 use vfs::{FileOps, OpenFile, PollEvents, Result};
 
 use super::pid::with_thread;
@@ -69,9 +69,12 @@ pub(super) fn wait_channel(process: &Process, task: &Arc<Task>) -> String {
 }
 
 /// `/proc/<pid>/stack`: the calls on the kernel stack of a thread that
-/// sleeps, as addresses in the kernel. Only for who has `CAP_SYS_ADMIN`.
-pub(super) fn stack(process: &Process, task: &Arc<Task>) -> Result<String> {
-    crate::process::require(Capability::SysAdmin).map_err(|_| Errno::EACCES)?;
+/// sleeps, as addresses in the kernel. Only if `opener`, who opened the file,
+/// has `CAP_SYS_ADMIN`.
+pub(super) fn stack(process: &Process, task: &Arc<Task>, opener: &Cred) -> Result<String> {
+    opener
+        .require(Capability::SysAdmin)
+        .map_err(|_| Errno::EACCES)?;
     let words: Vec<u64> = process.with_threads(|threads| {
         // Only a thread in the list is sure to keep its stack.
         match threads.iter().any(|thread| Arc::ptr_eq(thread, task)) {
@@ -160,9 +163,9 @@ pub(super) struct Memory {
 }
 
 impl Memory {
-    pub(super) fn of(pid: Pid, thread: &Thread) -> Memory {
-        let mm = thread.live_mm();
-        let mm = mm.as_ref().map_or_else(Weak::new, Arc::downgrade);
+    /// An opening of `mm`, which is that of process or thread `pid`.
+    pub(super) fn of(mm: &Arc<Mm>, pid: Pid) -> Memory {
+        let mm = Arc::downgrade(mm);
         Memory { mm, pid }
     }
 

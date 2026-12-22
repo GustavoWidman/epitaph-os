@@ -4,16 +4,11 @@ use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
 use core::{fmt::Write, ops::Range, sync::atomic::Ordering};
 
 use abi::{Errno, OpenFlags, Signal};
-use cred::{Capability, Cred, Extent, IdKind};
+use cred::{Capability, Cred, Extent, IdKind, UserNs};
 use vfs::{Access, FdTable, MountNs, OpenFile, Result};
 use ::{cgroup::number as numeral, coredump::Filter, sched::Scheduling};
 
-use super::{
-    memory::{self, Sizes},
-    mounts,
-    thread::{self, Memory, PageMap},
-    Dir, File as ProcFile, Link as ProcLink, Node,
-};
+use super::{memory::Sizes, mounts, thread, Dir, File as ProcFile, Link as ProcLink, Node};
 use crate::{
     cgroup,
     fs::nameless,
@@ -265,29 +260,14 @@ fn inspect<R>(pid: Pid, f: impl Fn(&Arc<Process>, &Thread) -> Result<R>) -> Resu
     })
 }
 
-/// Whether the caller may open `file` of process `pid`. One that measures
-/// the whole system may read every memory map, and who administers a user
-/// namespace says whether its members choose their groups.
+/// Whether the caller may open `file` of process `pid`: who administers a
+/// user namespace says whether its members choose their groups. The files
+/// about its memory ask as they take hold of that: see [`mm_for`].
 pub(super) fn check_open(pid: Pid, file: File, access: Access) -> Result<()> {
     match file {
         File::Setgroups if access.contains(Access::WRITE) => process::cred()
             .require_in(&process(pid)?.cred().user_ns, Capability::SysAdmin)
             .map_err(|_| Errno::EACCES),
-        File::Environ | File::Maps | File::Smaps | File::SmapsRollup
-            if capable(Capability::Perfmon) || capable(Capability::SysAdmin) =>
-        {
-            Ok(())
-        }
-        File::Auxv
-        | File::Environ
-        | File::Maps
-        | File::PageMap
-        | File::Smaps
-        | File::SmapsRollup => process(pid)?.check_inspect(),
-        File::Mem => with_thread(pid, thread::check_trace).map_err(|err| match err {
-            Errno::EPERM => Errno::EACCES,
-            err => err,
-        }),
         _ => Ok(()),
     }
 }
@@ -309,27 +289,28 @@ pub(super) fn permissions(file: File) -> u32 {
     }
 }
 
-/// An opening of the memory of `pid`.
-pub(super) fn open_memory(pid: Pid) -> Result<Memory> {
-    with_thread(pid, |process, thread| {
-        access::within_program(process, || {
-            check_open(pid, File::Mem, Access::READ)?;
-            Ok(Memory::of(pid, thread))
-        })
-    })
-}
-
-/// An opening of the page map of `pid`.
-pub(super) fn open_page_map(pid: Pid) -> Result<PageMap> {
-    mm_for(pid, File::PageMap).map(|mm| PageMap::of(&mm))
-}
-
-/// The memory of `pid`, for who may open `file`, which is about it.
+/// The memory of `pid`, for who may open `file`, which is about it. `ESRCH`
+/// if it has none. A program sees its own, and one that measures the whole
+/// system may read about that of any.
 pub(super) fn mm_for(pid: Pid, file: File) -> Result<Arc<Mm>> {
-    access::within_program(&*process(pid)?, || {
-        check_open(pid, file, Access::READ)?;
-        mm(pid)
-    })
+    let reach = |process: &Arc<Process>, thread: &Thread| {
+        let mm = thread.live_mm().ok_or(Errno::ESRCH)?;
+        if Arc::ptr_eq(&mm, &current().thread().mm()) {
+            return Ok(mm);
+        }
+        match file {
+            File::Mem => thread::check_trace(process, thread).map_err(|_| Errno::EACCES)?,
+            _ if capable(Capability::Perfmon) || capable(Capability::SysAdmin) => {}
+            _ => process.check_inspect()?,
+        }
+        Ok(mm)
+    };
+    let gone = |err| match err {
+        Errno::ENOENT => Errno::ESRCH,
+        err => err,
+    };
+    let process = process(pid).map_err(gone)?;
+    access::within_program(&process, || with_thread(pid, reach)).map_err(gone)
 }
 
 fn mm(pid: Pid) -> Result<Arc<Mm>> {
@@ -483,10 +464,6 @@ fn traceable<R>(pid: Pid, f: impl Fn(&Arc<Process>, &Arc<Task>) -> Result<R>) ->
 /// numbers them.
 pub(super) fn read(pid: Pid, file: File, view: &PidNs, opener: &Cred) -> Result<Vec<u8>> {
     match file {
-        File::Auxv => {
-            let mm = mm_for(pid, file)?;
-            Ok(mm.with(|space| space.image().auxv.clone()))
-        }
         File::Children => with_task(pid, |process, task| {
             let children = process.children_of(task, view).into_iter();
             let shown = children.filter(|&number| number != 0);
@@ -509,17 +486,22 @@ pub(super) fn read(pid: Pid, file: File, view: &PidNs, opener: &Cred) -> Result<
             };
             Ok(format!("{value}").into_bytes())
         }
-        File::Mem | File::PageMap | File::Cmdline | File::Environ | File::Maps | File::Smaps => {
-            Err(Errno::EIO)
-        }
+        // These have openings of their own.
+        File::Auxv
+        | File::Cmdline
+        | File::Environ
+        | File::Maps
+        | File::Mem
+        | File::PageMap
+        | File::Smaps
+        | File::SmapsRollup => Err(Errno::EIO),
         File::Personality => traceable(pid, |_, task| {
             let thread = task.user().ok_or(Errno::ENOENT)?;
             let persona = thread.persona.load(Ordering::Relaxed);
             Ok(format!("{persona:08x}\n").into_bytes())
         }),
-        File::Stack => {
-            with_task(pid, |process, task| thread::stack(process, task)).map(String::into_bytes)
-        }
+        File::Stack => with_task(pid, |process, task| thread::stack(process, task, opener))
+            .map(String::into_bytes),
         File::Syscall => traceable(pid, |process, task| {
             Ok(thread::syscall(process, task).into_bytes())
         }),
@@ -552,7 +534,6 @@ pub(super) fn read(pid: Pid, file: File, view: &PidNs, opener: &Cred) -> Result<
             let filter = process(pid)?.controls.core.filter();
             Ok(format!("{:08x}\n", filter.0).into_bytes())
         }
-        File::SmapsRollup => Ok(memory::smaps_rollup(&*mm_for(pid, file)?).into_bytes()),
         File::Mountinfo => Ok(mounts::info(&*mounts(pid)?, &root(pid)?).into_bytes()),
         File::Mounts => Ok(mounts::table(&*mounts(pid)?, &root(pid)?).into_bytes()),
         File::Mountstats => Ok(mounts::stats(&*mounts(pid)?, &root(pid)?).into_bytes()),
@@ -561,8 +542,8 @@ pub(super) fn read(pid: Pid, file: File, view: &PidNs, opener: &Cred) -> Result<
             Ok(format!("{score}\n").into_bytes())
         }
         File::OomScoreAdj => Ok(format!("{}\n", process(pid)?.oom.get()).into_bytes()),
-        File::UidMap => id_map(pid, IdKind::User).map(String::into_bytes),
-        File::GidMap => id_map(pid, IdKind::Group).map(String::into_bytes),
+        File::UidMap => id_map(pid, IdKind::User, &opener.user_ns).map(String::into_bytes),
+        File::GidMap => id_map(pid, IdKind::Group, &opener.user_ns).map(String::into_bytes),
         File::Setgroups => {
             let says = match process(pid)?.cred().user_ns.allows_setgroups() {
                 true => "allow\n",
@@ -576,7 +557,7 @@ pub(super) fn read(pid: Pid, file: File, view: &PidNs, opener: &Cred) -> Result<
             let sizes = mm(pid).map(|mm| Sizes::of(&mm)).unwrap_or_default();
             Ok(sizes.statm().into_bytes())
         }
-        File::Status => status(pid, view).map(String::into_bytes),
+        File::Status => status(pid, view, &opener.user_ns).map(String::into_bytes),
         File::TimensOffsets => Ok(time_for_children(pid)?.offsets().into_bytes()),
         File::Timers => Ok(process(pid)?.show_timers().into_bytes()),
     }
@@ -597,16 +578,16 @@ pub(super) fn writable(file: File) -> bool {
     )
 }
 
-/// A map between the ids of the process's user namespace and those of the
-/// caller's.
-fn id_map(pid: Pid, kind: IdKind) -> Result<String> {
+/// A map between the ids of the process's user namespace and those of
+/// `reader`.
+fn id_map(pid: Pid, kind: IdKind, reader: &UserNs) -> Result<String> {
     let ns = process(pid)?.cred().user_ns.clone();
     let mut out = String::new();
     for Extent {
         inside,
         outside,
         count,
-    } in ns.shown_map(kind, &process::user_ns())
+    } in ns.shown_map(kind, reader)
     {
         let _ = writeln!(out, "{inside:>10} {outside:>10} {count:>10}");
     }
@@ -695,19 +676,16 @@ fn loginuid(data: &[u8]) -> Result<u32> {
     u32::try_from(number).map_err(|_| Errno::ERANGE)
 }
 
-/// Reads the arguments or the environment of `pid`, whichever `file` is, at
-/// `offset` from the process's memory as it is now: as much as fits in `buf`
-/// up to the first page that is gone. Arguments that do not end in a zero have
-/// a title written over them, as `setproctitle` does: see [`title`].
-pub(super) fn read_strings(pid: Pid, file: File, offset: u64, buf: &mut [u8]) -> Result<usize> {
-    let mm = match file {
-        File::Environ => mm_for(pid, file)?,
-        // A process that ends has none.
-        _ => match mm(pid) {
-            Ok(mm) => mm,
-            Err(_) => return Ok(0),
-        },
-    };
+/// Reads the arguments of `pid` at `offset`. A process that ends has none.
+pub(super) fn read_arguments(pid: Pid, offset: u64, buf: &mut [u8]) -> usize {
+    mm(pid).map_or(0, |mm| read_strings(&mm, File::Cmdline, offset, buf))
+}
+
+/// Reads the arguments or the environment in `mm`, whichever `file` is, at
+/// `offset` from the memory as it is now: as much as fits in `buf` up to the
+/// first page that is gone. Arguments that do not end in a zero have a title
+/// written over them, as `setproctitle` does: see [`title`].
+pub(super) fn read_strings(mm: &Mm, file: File, offset: u64, buf: &mut [u8]) -> usize {
     let (args, env) = mm.with(|space| (space.image().args.clone(), space.image().env.clone()));
     // Where a title ends that goes on into the environment.
     let end = match env.start == args.end && env.end >= env.start {
@@ -720,19 +698,19 @@ pub(super) fn read_strings(pid: Pid, file: File, offset: u64, buf: &mut [u8]) ->
     };
     if matches!(file, File::Cmdline) && !strings.is_empty() {
         let mut last = [0];
-        if copy(&mm, strings.end - 1, &mut last) == 1 && last != [0] {
-            let title = title(&mm, strings.start..end);
+        if copy(mm, strings.end - 1, &mut last) == 1 && last != [0] {
+            let title = title(mm, strings.start..end);
             let rest = usize::try_from(offset).ok();
             let rest = rest.and_then(|offset| title.get(offset..));
             let rest = rest.unwrap_or_default();
             let len = rest.len().min(buf.len());
             buf[..len].copy_from_slice(&rest[..len]);
-            return Ok(len);
+            return len;
         }
     }
     let start = strings.start.saturating_add(offset);
     let len = strings.end.saturating_sub(start).min(buf.len() as u64);
-    Ok(copy(&mm, start, &mut buf[..len as usize]))
+    copy(mm, start, &mut buf[..len as usize])
 }
 
 /// The title that a program wrote to `place`, its arguments and what of the
@@ -760,18 +738,6 @@ fn copy(mm: &Mm, start: u64, buf: &mut [u8]) -> usize {
         }
         space.copy_from_user(at, &mut buf[part])
     })
-}
-
-/// A piece of `maps` or `smaps` of `pid`: see [`memory::piece`].
-pub(super) fn mappings(pid: Pid, file: File) -> impl FnMut(u64) -> Result<Option<(String, u64)>> {
-    let mut found = None;
-    move |at| {
-        let (mm, root) = match &found {
-            Some(found) => found,
-            None => found.insert((mm_for(pid, file)?, caller_root())),
-        };
-        Ok(memory::piece(mm, at, matches!(file, File::Smaps), root))
-    }
 }
 
 /// The name of `task`, or the one that the first thread of `process` left.
@@ -868,7 +834,8 @@ fn stat(pid: Pid, scope: Scope, view: &PidNs) -> Result<String> {
 }
 
 /// Like [`stat`], for a process that has ended too, without what went then.
-fn status(pid: Pid, view: &PidNs) -> Result<String> {
+/// Users and groups go by the names that `names` has for them.
+fn status(pid: Pid, view: &PidNs, names: &UserNs) -> Result<String> {
     let process = &process(pid)?;
     let own_task = process.thread(pid);
     let task = speaker(process, pid);
@@ -895,7 +862,6 @@ fn status(pid: Pid, view: &PidNs) -> Result<String> {
         let numbers: Vec<String> = numbers.map(|number| format!("{number}")).collect();
         numbers.join("\t")
     };
-    let names = process::user_ns();
     let uids = [cred.uid, cred.euid, cred.suid, cred.fsuid].map(|id| names.shown_uid(id));
     let gids = [cred.gid, cred.egid, cred.sgid, cred.fsgid].map(|id| names.shown_gid(id));
     let shown = |&gid| format!("{} ", names.shown_gid(gid));

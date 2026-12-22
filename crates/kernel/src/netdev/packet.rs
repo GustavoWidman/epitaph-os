@@ -24,7 +24,7 @@ use abi::{
     socket::{AF_PACKET, MSG_DONTWAIT, MSG_ERRQUEUE, MSG_PEEK, MSG_TRUNC, SOCK_DGRAM, SOCK_RAW},
     Errno, Ioctl,
 };
-use cred::Capability;
+use cred::{Capability, UserNs};
 use net::{
     bytes::Checksum,
     vnet,
@@ -421,8 +421,7 @@ pub fn sockets(net: &Net) -> Vec<Shown> {
 }
 
 /// `/proc/net/packet`
-pub fn proc(net: &Net) -> String {
-    let names = crate::process::user_ns();
+pub fn proc(net: &Net, names: &UserNs) -> String {
     let mut out = String::from("sk       RefCnt Type Proto  Iface R Rmem   User   Inode\n");
     for shown in sockets(net) {
         let _ = writeln!(
