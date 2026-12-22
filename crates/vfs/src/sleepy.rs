@@ -19,6 +19,10 @@ const HELD: u32 = 1;
 /// Somebody holds it, and others may sleep until it is free.
 const AWAITED: u32 = 2;
 
+/// How often a waiter looks at the lock before it sleeps. Most changes of a name
+/// take less time than a sleep and a wake-up do.
+const LOOKS: usize = 300;
+
 /// How the kernel has a task sleep for a word of memory and wakes it.
 #[derive(Clone, Copy)]
 pub struct Sleep {
@@ -95,6 +99,12 @@ impl<T: ?Sized> SleepyMutex<T> {
     /// Takes the lock once it is free.
     #[cold]
     fn wait(&self, killable: bool) -> Result<()> {
+        for _ in 0..LOOKS {
+            if self.state.load(Ordering::Relaxed) == FREE && self.take() {
+                return Ok(());
+            }
+            spin_loop();
+        }
         let mut killed = false;
         while self.state.swap(AWAITED, Ordering::Acquire) != FREE {
             if killed {
