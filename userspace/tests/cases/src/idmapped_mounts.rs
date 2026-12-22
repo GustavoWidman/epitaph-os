@@ -165,6 +165,15 @@ fn stored(dir: &str) {
         Some(EOVERFLOW),
         "a file of root's",
     );
+    isolated(|| {
+        // Who has no name there hears of that, not of missing rights.
+        become_user(5, 5, &[]);
+        let new = format!("{mnt}/new");
+        let link = std::os::unix::fs::symlink("x", &new);
+        let made = [error(fs::write(&new, "")), error(fs::create_dir(&new))];
+        expect(made, [Some(EOVERFLOW); 2], "a file and a directory");
+        expect(error(link), Some(EOVERFLOW), "a link");
+    });
     let open = fs::Permissions::from_mode(0o2777);
     must(fs::set_permissions(&mnt, open), "chmod");
     isolated(|| {
