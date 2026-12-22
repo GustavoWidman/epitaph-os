@@ -3,6 +3,7 @@
 
 mod account;
 mod bytes;
+mod protection;
 mod stock;
 #[cfg(test)]
 mod tests;
@@ -14,6 +15,7 @@ use abi::Errno;
 
 pub use self::account::{Account, Kind, SwapEvent, Tally, MOST_SWAP};
 pub use self::bytes::{Bytes, Loose};
+pub use self::protection::{Protection, Spare};
 pub use self::stock::Stock;
 use super::Result;
 
@@ -33,6 +35,10 @@ pub struct Settings {
     pub max: u64,
     /// Past this much the group is slowed down.
     pub high: u64,
+    /// So much is never taken back for others.
+    pub min: u64,
+    /// So much is taken back for others only when nothing else is left.
+    pub low: u64,
     /// Past this much in swap, no page of the group goes there.
     pub swap_max: u64,
     /// Whether the group ends as a whole when it has to give memory back.
@@ -43,12 +49,14 @@ impl Settings {
     pub const DEFAULT: Settings = Settings {
         max: NO_LIMIT,
         high: NO_LIMIT,
+        min: 0,
+        low: 0,
         swap_max: NO_LIMIT,
         whole: false,
     };
 }
 
-/// What `memory.max` and `memory.high` say for `pages`.
+/// What `memory.max` and the files like it say for `pages`.
 pub(crate) fn line(pages: u64) -> String {
     match pages {
         NO_LIMIT => "max\n".into(),
@@ -119,6 +127,8 @@ fn bytes(text: &str) -> Result<u64> {
 /// What happened to a group for its limits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
+    /// It gave up memory that `memory.low` protects.
+    Low,
     /// It was past `memory.high` and gave memory back.
     High,
     /// It would have gone past `memory.max`.
@@ -133,7 +143,7 @@ pub enum Event {
 
 /// How often each [`Event`] happened.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Events([u64; 5]);
+pub(crate) struct Events([u64; 6]);
 
 impl Events {
     pub(crate) fn kills(self) -> u64 {
@@ -145,9 +155,9 @@ impl Events {
     }
 
     pub(crate) fn text(self) -> String {
-        let [high, max, out, kill, whole] = self.0;
+        let [low, high, max, out, kill, whole] = self.0;
         format!(
-            "low 0\nhigh {high}\nmax {max}\noom {out}\noom_kill {kill}\noom_group_kill {whole}\nsock_throttled 0\n"
+            "low {low}\nhigh {high}\nmax {max}\noom {out}\noom_kill {kill}\noom_group_kill {whole}\nsock_throttled 0\n"
         )
     }
 }
@@ -165,8 +175,8 @@ impl Memory {
     pub(crate) const fn new() -> Memory {
         Memory {
             settings: Settings::DEFAULT,
-            events: Events([0; 5]),
-            local_events: Events([0; 5]),
+            events: Events([0; 6]),
+            local_events: Events([0; 6]),
         }
     }
 }
