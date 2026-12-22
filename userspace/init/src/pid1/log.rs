@@ -242,7 +242,9 @@ impl Log {
                 console.show(&line.replace('\n', "\r\n"));
             }
         };
-        if policy.is_some_and(|p| !p.store || record.entry.priority > p.level) {
+        let entry = &record.entry;
+        let muted = entry.origin == Origin::Manager && !manager.logs(entry.priority);
+        if muted || policy.is_some_and(|p| !p.store || entry.priority > p.level) {
             forward(self.journal.range().end.saturating_add(1), &record);
             return;
         }

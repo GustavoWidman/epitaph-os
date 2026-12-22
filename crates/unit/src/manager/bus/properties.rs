@@ -9,7 +9,7 @@ use dbus::Value::{Bool, Struct, I32, U16, U32, U64};
 use dbus::{Signature, Value};
 
 use super::execution;
-use super::introspect::{specific, JOB, MANAGER, UNIT};
+use super::introspect::{specific, JOB, LOG_CONTROL, MANAGER, UNIT};
 use super::path::{job_path, unit_path};
 use super::Error;
 use crate::config::exec::{Command, Exec, Privileges};
@@ -38,6 +38,7 @@ pub enum Object {
     Manager,
     Unit(UnitId),
     Job(JobId),
+    LogControl,
 }
 
 /// Measurements and settings kept by PID 1 outside the state machine.
@@ -239,10 +240,15 @@ impl<F: Files> Manager<F> {
         };
         let mut reader = Reader::new(wanted);
         match object {
+            Object::LogControl => {
+                known(&[LOG_CONTROL])?;
+                reader.read(Self::LOG_CONTROL, self, &());
+            }
             Object::Manager => {
                 known(&[MANAGER])?;
                 reader.read(Self::SUMMARY, self, &());
                 reader.read(Self::MANAGER, self, &());
+                reader.read(Self::LOG_CONTROL, self, &());
                 reader.read(BOOT, &self.boot, &());
                 reader.read(REBOOTS, &(), &());
                 if let Some(environment) = inputs.environment {
@@ -414,6 +420,8 @@ impl<F: Files> Manager<F> {
         row("ControlGroup", "s", |_, _| string("")),
         row("DefaultStandardOutput", "s", |_, _| string("journal")),
     ];
+
+    const LOG_CONTROL: Table<Self> = &[row("LogLevel", "s", |m, _| string(m.log_level_name()))];
 
     const ENVIRONMENT: Table<Self, Environment> = &[row("Environment", "as", |m, given| {
         strings(

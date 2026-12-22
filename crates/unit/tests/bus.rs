@@ -106,6 +106,7 @@ fn signature(name: &str) -> &'static str {
         | "ActiveState"
         | "SubState"
         | "FreezerState"
+        | "LogLevel"
         | "FragmentPath"
         | "UnitFileState"
         | "Unit"
@@ -1079,6 +1080,35 @@ mod calls {
             reply.header.field(field::ERROR_NAME),
             Some(&string(expected.name()))
         );
+    }
+
+    #[test]
+    fn the_log_level_is_read_and_set_where_systemctl_looks() {
+        let mut world = World::new(&[]);
+        let control = "org.freedesktop.LogControl1";
+        let call = |member: &str, body: Vec<Value>| {
+            Message::method_call(5, "/org/freedesktop/LogControl1", member)
+                .interface("org.freedesktop.DBus.Properties")
+                .body(body)
+        };
+        let level = |world: &mut World| {
+            let get = call("Get", vec![string(control), string("LogLevel")]);
+            answer(world, get).body
+        };
+        let set = |to: &str| {
+            let value = Value::Variant(Box::new(string(to)));
+            call("Set", vec![string(control), string("LogLevel"), value])
+        };
+        let shown = |to: &str| vec![Value::Variant(Box::new(string(to)))];
+        assert_eq!(level(&mut world), shown("info"));
+        assert!(world.manager.logs(6) && !world.manager.logs(7));
+        assert_eq!(answer(&mut world, set("warning")).body, []);
+        assert_eq!(level(&mut world), shown("warning"));
+        assert!(world.manager.logs(4) && !world.manager.logs(5));
+        answer(&mut world, set("7"));
+        assert_eq!(level(&mut world), shown("debug"));
+        error(&mut world, set("loud"), Error::InvalidArgs);
+        assert_eq!(level(&mut world), shown("debug"));
     }
 
     fn dict(value: &Value) -> BTreeMap<&str, &Value> {
