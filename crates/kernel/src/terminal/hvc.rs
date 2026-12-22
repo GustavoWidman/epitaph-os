@@ -12,6 +12,9 @@
 //!
 //! The terminal's state is locked before the port.
 
+#[cfg(feature = "ktest")]
+pub(crate) mod test;
+
 use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use core::time::Duration;
 

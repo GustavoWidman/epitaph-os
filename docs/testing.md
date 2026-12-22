@@ -1092,6 +1092,8 @@ nix develop -c cargo xtask bench user::console_bench
 
 `disk::host_console` has a virtio console whose other end is a socket of xtask. The test says on the serial port what the host is to do. The host pastes 64 KiB before anybody reads, sends back as much in pieces, goes away while the guest writes on, and comes back. The bytes must be the same in both directions, and a thread that polls must not wake up for a host that is gone. `console::host_console` boots Epitaph with `console=hvc0` and no serial port, and types into the shell there.
 
+QEMU takes what the guest sends even if nobody reads it, and drops what the socket has no room for. So the `ktest::hvc` tests play the device themselves, and leave its queue full: a writer waits and loses nothing, one that is not to wait gets `EAGAIN`, and `/dev/console` gives up after a second.
+
 ### A console test
 
 A console script is `tests/console/<name>.expect` and reports `console::<name>`. It types into the serial console and waits for output:
