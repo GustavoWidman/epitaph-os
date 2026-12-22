@@ -11,7 +11,7 @@ use crate::{
     process::{
         self, current,
         signal::{self, bit, Message, Restart, SIG_DFL, SIG_IGN, SI_TKILL, SI_USER, UNBLOCKABLE},
-        work, Life, Pid, Process,
+        work, Pid, Process,
     },
     sched::{self, Task},
     uaccess,
@@ -249,26 +249,14 @@ pub(super) fn find_thread(tgid: Option<Pid>, tid: Pid) -> Result<(Arc<Process>, 
         return Err(Errno::EINVAL);
     }
     let tid = process::named(tid).ok_or(Errno::ESRCH)?;
-    let search = |process: &Arc<Process>| {
-        process.with_threads(|threads| {
-            threads
-                .iter()
-                .find(|task| task.user().is_some_and(|thread| thread.tid() == tid))
-                .cloned()
-        })
+    let Some(tgid) = tgid else {
+        let task = process::find_thread(tid).ok_or(Errno::ESRCH)?;
+        let thread = task.user().expect("a thread of a process");
+        return Ok((thread.process().clone(), task));
     };
-    if let Some(tgid) = tgid {
-        let process = process::find_here(tgid).ok_or(Errno::ESRCH)?;
-        let task = search(&process).ok_or(Errno::ESRCH)?;
-        return Ok((process, task));
-    }
-    let mut found = None;
-    process::for_each(|process| {
-        if found.is_none() && !matches!(process.life(), Life::Zombie(_)) {
-            found = search(process).map(|task| (process.clone(), task));
-        }
-    });
-    found.ok_or(Errno::ESRCH)
+    let process = process::find_here(tgid).ok_or(Errno::ESRCH)?;
+    let task = process.thread(tid).ok_or(Errno::ESRCH)?;
+    Ok((process, task))
 }
 
 fn send_to_thread(tgid: Option<Pid>, tid: Pid, number: u32, info: Option<Message>) -> Result {

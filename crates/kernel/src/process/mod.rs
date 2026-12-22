@@ -209,15 +209,18 @@ pub fn find_serial(serial: u64) -> Option<(Arc<Process>, Option<Arc<ThreadEnd>>)
     found.filter(|_| serial != 0)
 }
 
-/// The living thread `tid`.
+/// The living thread `tid`. Most calls that name one mean a thread of the
+/// caller's process or the first one of another, which take no walk through
+/// every process.
 pub fn find_thread(tid: Pid) -> Option<Arc<Task>> {
-    let mut found = None;
-    for_each(|process| {
-        if found.is_none() {
-            found = process.thread(tid);
-        }
-    });
-    found
+    let own = || sched::current().user()?.process().thread(tid);
+    let first = || find(tid)?.thread(tid);
+    let any = || {
+        let processes = PROCESSES.lock();
+        let mut living = processes.values().filter_map(Weak::upgrade);
+        living.find_map(|process| process.thread(tid))
+    };
+    own().or_else(first).or_else(any)
 }
 
 /// The thread that stands for the parent of `process`: the one that forked
