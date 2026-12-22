@@ -6,7 +6,7 @@ use alloc::{sync::Arc, vec::Vec};
 use core::{
     hint::spin_loop,
     ptr,
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
 
@@ -26,7 +26,9 @@ use crate::{
     },
     percpu::{self, CpuSet},
     profile::Interrupted,
-    sched, smp,
+    psi,
+    sched::{self, pressure as source},
+    smp,
     sync::{IrqSpinLock, Own, SpinLock, SplitLock},
     time,
 };
@@ -49,6 +51,8 @@ pub(super) const TESTS: &[Test] = &[
     ("store_then_look", store_then_look),
     ("passed_lock", passed_lock),
     ("rearmed_watch", rearmed_watch),
+    ("late_task", late_task),
+    ("sampler_waits", sampler_waits),
     ("tlb_shootdown", tlb_shootdown),
     ("barrier_waits", barrier_waits),
     ("root_in_use", root_in_use),
@@ -362,6 +366,181 @@ fn rearmed_watch() -> TestResult {
         SEQ.read(|| stored.words[0].0.load(Ordering::Relaxed)) < round
     };
     never_both_miss([changes, watches])
+}
+
+/// Runs `body` with interrupts masked.
+fn masked<R>(body: impl FnOnce() -> R) -> R {
+    let interrupts = CurrentArch::cpu().disable_interrupts();
+    let result = body();
+    CurrentArch::cpu().restore_interrupts(interrupts);
+    result
+}
+
+/// Whether `done` comes to hold within `limit`.
+fn comes_within(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let end = time::now() + limit;
+    while !done() {
+        if time::now() >= end {
+            return false;
+        }
+        spin_loop();
+    }
+    true
+}
+
+/// An idle CPU does not halt beside a task that another one queued without
+/// finding it on the list of idle CPUs.
+fn late_task() -> TestResult {
+    const ROUNDS: usize = 5;
+    /// Far less than until something else wakes an idle CPU each time.
+    const SOON: Duration = Duration::from_millis(100);
+    let mut online = percpu::online().iter();
+    let (Some(one), Some(two)) = (online.next(), online.next()) else {
+        return Ok(());
+    };
+    let join = Join::new();
+    join.spawn_on(only(one), move || {
+        for _ in 0..ROUNDS {
+            let ran = Arc::new(AtomicBool::new(false));
+            let runs = ran.clone();
+            let queue = sched::unheard(two, move || runs.store(true, Ordering::Release))
+                .map_err(|_| "no memory for a thread")?;
+            // This CPU stays with the test, so only the other can run it.
+            let is_run = masked(|| {
+                queue();
+                comes_within(SOON, || ran.load(Ordering::Acquire))
+            });
+            // Lets it run here at last.
+            sched::sleep(Duration::from_millis(1));
+            check(is_run, "a CPU halted while a task waited for one")?;
+        }
+        Ok(())
+    })?;
+    join.wait(1)
+}
+
+/// Has the calling CPU hold the lock that it makes a change under, from before
+/// another one arms `watch`, which `start` may have it do, until that one had
+/// the time to go on. Returns whether `watch` was armed within `limit`, and
+/// whether whoever did went on as `went_on` tells.
+fn arms_beside_a_change(
+    watch: &pressure::Watch,
+    limit: Duration,
+    start: impl FnOnce(),
+    went_on: impl FnMut() -> bool,
+) -> (bool, bool) {
+    const TIME_TO_GO_ON: Duration = Duration::from_millis(5);
+    masked(|| {
+        let _changes = percpu::this().sched.lock();
+        // Whoever arms the watch after the look below finds the lock taken.
+        fence(Ordering::SeqCst);
+        let is_armed = || !watch.states().is_empty();
+        if is_armed() {
+            return (false, false);
+        }
+        start();
+        if !comes_within(limit, is_armed) {
+            return (false, false);
+        }
+        (true, comes_within(TIME_TO_GO_ON, went_on))
+    })
+}
+
+/// Whoever arms a watch for pressure looks at no CPU that is in the middle of
+/// a change: the sampler for its clock and for a trigger, and a program that
+/// sets the trigger.
+fn sampler_waits() -> TestResult {
+    if percpu::online().len() < 2 || !source::kept() {
+        return Ok(());
+    }
+    let first = percpu::this().id;
+    let join = Join::new();
+    // The sampler may have slept on the CPU of the test, whose timer does not
+    // come then. It wakes up late on another.
+    join.spawn_on(only(first), || {
+        clock_waits()?;
+        trigger_waits()
+    })?;
+    join.wait(1)
+}
+
+fn clock_waits() -> TestResult {
+    const ROUNDS: usize = 4;
+    const EARLY: Duration = Duration::from_millis(10);
+    let watch = source::clock_watch();
+    for _ in 0..ROUNDS {
+        let now = time::now().as_nanos();
+        let next = time::Instant::from_nanos(now + pressure::PERIOD - now % pressure::PERIOD);
+        while time::now() + EARLY < next {
+            sched::sleep(Duration::from_millis(1));
+        }
+        // This CPU is busy, so whoever looks at it lets go of the watch.
+        let done = || watch.states().is_empty();
+        let (armed, went_on) = arms_beside_a_change(watch, 5 * EARLY, || (), done);
+        check(!went_on, "the clock looked at a CPU that made a change")?;
+        if armed {
+            return Ok(());
+        }
+        comes_within(EARLY, || false);
+    }
+    Err("the clock did not arm its watch")
+}
+
+fn trigger_waits() -> TestResult {
+    const ROUNDS: usize = 100;
+    let here = percpu::this().id;
+    let watch = source::machine_watch();
+    let opened = psi::machine()
+        .open(
+            pressure::Resource::Memory,
+            &cred::Cred::root(),
+            psi::Interface::Proc,
+        )
+        .map_err(|_| "cannot open the pressure of memory")?;
+
+    let flag = || Arc::new(AtomicBool::new(false));
+    let (ready, start, set) = (flag(), flag(), flag());
+    let join = Join::new();
+    let others = CpuSet(percpu::online().0 & !only(here).0);
+    let (runs, starts, sets, file) = (ready.clone(), start.clone(), set.clone(), opened.clone());
+    join.spawn_on(others, move || {
+        runs.store(true, Ordering::Release);
+        check(
+            spin_until(|| starts.load(Ordering::Acquire)),
+            "nobody waits for the trigger",
+        )?;
+        let written = file.write_at(0, b"some 1000 10000\0");
+        sets.store(true, Ordering::Release);
+        check(written.is_ok(), "cannot set a trigger")
+    })?;
+    let is_ready = spin_until(|| ready.load(Ordering::Acquire));
+    check(is_ready, "nobody came to set the trigger")?;
+    let starts = || start.store(true, Ordering::Release);
+    let is_set = || set.load(Ordering::Acquire);
+    let (armed, went_on) = arms_beside_a_change(watch, PATIENCE, starts, is_set);
+    join.wait(1)?;
+    check(armed, "setting a trigger did not arm its watch")?;
+    check(
+        !went_on,
+        "a trigger was set beside a CPU that made a change",
+    )?;
+
+    // While a task is stalled the sampler looks again and again, and lets go
+    // of the watch as it finds the stall.
+    let done = || watch.states().is_empty();
+    sched::memory_stall(|| {
+        for _ in 0..ROUNDS {
+            comes_within(Duration::from_millis(1), done);
+            let limit = Duration::from_millis(20);
+            let (armed, went_on) = arms_beside_a_change(watch, limit, || (), done);
+            check(!went_on, "the sampler looked at a CPU that made a change")?;
+            if armed {
+                return Ok(());
+            }
+            sched::sleep(Duration::from_millis(1));
+        }
+        Err("the sampler did not arm the watch of a trigger")
+    })
 }
 
 /// A lock that is held stays so, whoever fails to take it.

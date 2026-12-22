@@ -158,3 +158,44 @@ fn find_work(cpu: &PerCpu) -> bool {
     }
     found
 }
+
+/// Makes a thread that runs `body`, and returns what queues it on the calling
+/// CPU and tells nobody, while `other`, which is idle, is about to halt. A CPU
+/// does so if it looks for idle ones before `other` is on their list, which the
+/// processor may let it do ahead of showing the thread, for nanoseconds. Here
+/// the time is long enough for `other` to miss the thread each time that it
+/// looks too early.
+#[cfg(feature = "ktest")]
+pub(crate) fn unheard(
+    other: usize,
+    body: impl FnOnce() + Send + 'static,
+) -> Result<impl FnOnce(), crate::mm::paging::MapError> {
+    use super::{exit, new_task, report, Next, State, TASK_STACK_PAGES, TICK};
+    use crate::{percpu::CpuSet, smp};
+
+    let cpus = CpuSet((1 << percpu::this().id) | (1 << other));
+    let body = move || {
+        body();
+        exit as Next
+    };
+    let task = new_task("unheard", None, cpus, TASK_STACK_PAGES, body)?;
+    report::remember(&task);
+    Ok(move || {
+        let cpu = percpu::this();
+        let mut sched = cpu.sched.lock();
+        // One that halted before looks for work again.
+        smp::kick(percpu::get(other).expect("the other CPU is up"));
+        // Its last tick may wake it once more.
+        let queued = time::now() + 3 * TICK;
+        while time::now() < queued {
+            spin_loop();
+        }
+        let now = time::now();
+        task.set_cpu(cpu.id);
+        task.set_state(State::Runnable);
+        task.queued.wait(now);
+        pressure::queued(cpu.id, &task, now);
+        sched.add(task);
+        sched.show(cpu);
+    })
+}
