@@ -23,7 +23,7 @@ use crate::{
     inet,
     namespace::Net,
     netdev::{
-        config::{Config, Origin, Path},
+        config::{scope_of, Config, Origin, Path},
         LOOPBACK,
     },
 };
@@ -228,7 +228,8 @@ struct Request {
     dst: Prefix,
     /// One at least, with nothing in it when the request names none.
     hops: Vec<Hop>,
-    several: bool,
+    /// The request has a list of hops.
+    of_hops: bool,
     prefsrc: Option<IpAddr>,
     metric: u32,
     metrics: Metrics,
@@ -334,6 +335,12 @@ impl Request {
                 let why = "Invalid nexthop configuration - extra data after nexthops";
                 return refuse(Errno::EINVAL, why);
             };
+            // What the request itself names holds for each hop of an IPv6
+            // route that names none.
+            let named = match v6 {
+                true => (parse_gateway(&attributes, v6)?, attributes.u32(rta::OIF)?),
+                false => (None, None),
+            };
             for hop in several {
                 if u32::from(hop.flags) & (DEAD | LINK_DOWN) != 0 {
                     let why = "Invalid flags for nexthop - can not contain DEAD or LINKDOWN";
@@ -341,9 +348,12 @@ impl Request {
                 }
                 unsupported(&hop.attributes, &[rta::ENCAP])?;
                 hops.push(Hop {
-                    gateway: parse_gateway(&hop.attributes, v6)?,
-                    oif: u32::try_from(hop.index).unwrap_or(0),
-                    onlink: u32::from(hop.flags) & ON_LINK != 0,
+                    gateway: parse_gateway(&hop.attributes, v6)?.or(named.0),
+                    oif: match u32::try_from(hop.index) {
+                        Ok(index) if index != 0 => index,
+                        _ => named.1.unwrap_or(0),
+                    },
+                    onlink: u32::from(hop.flags) & ON_LINK != 0 || v6 && onlink,
                     weight: u16::from(hop.hops) + 1,
                 });
             }
@@ -365,7 +375,7 @@ impl Request {
                 table => table,
             },
             dst,
-            several: hops.len() > 1,
+            of_hops: attributes.get(rta::MULTIPATH).is_some(),
             hops,
             prefsrc: prefsrc.filter(|source| !source.is_unspecified()),
             metric: attributes.u32(rta::PRIORITY)?.unwrap_or(0),
@@ -418,6 +428,10 @@ impl Request {
                 return refuse(Errno::EINVAL, why);
             }
         } else {
+            if self.v6 && self.of_hops && self.hops.iter().any(|hop| hop.gateway.is_none()) {
+                let why = "Device only routes can not be added for IPv6 using the multipath API.";
+                return refuse(Errno::EINVAL, why);
+            }
             let mut hops = self.hops.clone();
             for hop in &mut hops {
                 if self.v6 {
@@ -467,21 +481,34 @@ fn check_v4(config: &Config, table: u32, scope: u8, hop: &mut Hop) -> Result<()>
     up(config, hop.oif)
 }
 
-/// `ip6_route_check_nh`.
+/// `fib6_nh_init`.
 fn check_v6(config: &Config, table: u32, hop: &mut Hop) -> Result<()> {
     if let Some(gateway) = hop.gateway {
-        if config.is_local(gateway) {
+        // Every link may have the same link-local address, and has all of
+        // them whatever the routes say.
+        let of_link = scope_of(gateway) == scope::LINK;
+        let on = of_link.then_some(hop.oif);
+        if config.routes.local(gateway, on) == Some(Kind::Local) {
             return refuse(Errno::EINVAL, "Gateway can not be a local address");
         }
         if gateway.is_multicast() || hop.oif == LOOPBACK {
             return refuse(Errno::EINVAL, "Invalid gateway address");
         }
-        if !hop.onlink {
+        if of_link && hop.oif == 0 {
+            return refuse(Errno::EINVAL, "Egress device not specified");
+        }
+        if !hop.onlink && !of_link {
             match next_hop(config, table, gateway, hop.oif) {
                 Some(oif) => hop.oif = oif,
                 None => return refuse(Errno::EHOSTUNREACH, "Nexthop has invalid gateway"),
             }
         }
+    }
+    if config
+        .link(hop.oif)
+        .is_some_and(|link| link.conf6.disabled())
+    {
+        return refuse(Errno::EACCES, "IPv6 is disabled on nexthop device");
     }
     up(config, hop.oif)
 }
@@ -523,18 +550,24 @@ pub(super) fn add(net: &Net, message: &Message, origin: Origin) -> Result<()> {
     })
 }
 
-/// `RTM_DELROUTE`: the first route with all that the request names.
+/// `RTM_DELROUTE`: the first route with all that the request names, or each
+/// of the hops that it lists of an IPv6 route.
 pub(super) fn delete(net: &Net, message: &Message, origin: Origin) -> Result<()> {
     let request = Request::parse(message)?;
     let body = request.body;
     let mut selector = Selector::new(request.table, request.dst);
     selector.tos = body.tos;
-    if request.several {
-        selector.hops = request.hops;
-    } else {
-        let hop = request.hops[0];
+    let mut each: &[Hop] = &request.hops[1..];
+    if !request.v6 && !each.is_empty() {
+        selector.hops = request.hops.clone();
+        each = &[];
+    }
+    let name = |selector: &mut Selector, hop: &Hop| {
         selector.gateway = hop.gateway;
         selector.oif = (hop.oif != 0).then_some(hop.oif);
+    };
+    if selector.hops.is_empty() {
+        name(&mut selector, &request.hops[0]);
     }
     selector.metric = (request.metric != 0).then_some(request.metric);
     selector.protocol = (body.protocol != 0).then_some(body.protocol);
@@ -546,14 +579,23 @@ pub(super) fn delete(net: &Net, message: &Message, origin: Origin) -> Result<()>
         selector.scope = (body.scope != scope::NOWHERE).then_some(body.scope);
     }
     let table = request.table;
+    // Linux goes on after a hop that is not there, and says so in the end.
+    let mut last = Ok(());
     net.change_from(Some(origin), |draft| {
         let boot = [table::LOCAL, table::MAIN, table::DEFAULT].contains(&table);
         if !boot && !draft.config().routes.has_table(table) {
             return refuse(Errno::ESRCH, "FIB table does not exist");
         }
-        draft.delete_route(&selector)?;
+        last = draft.delete_route(&selector).map(drop);
+        for hop in each {
+            name(&mut selector, hop);
+            if let Err(error) = draft.delete_route(&selector) {
+                last = Err(error);
+            }
+        }
         Ok(())
-    })
+    })?;
+    Ok(last?)
 }
 
 /// The route a packet takes, as `ip route get` asks.
