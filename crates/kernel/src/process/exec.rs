@@ -395,11 +395,12 @@ fn file_credentials<'a>(
             program.setuid = (meta.perm & S_ISUID != 0).then_some(meta.uid);
             program.setgid = (meta.perm & runs_as_group == runs_as_group).then_some(meta.gid);
         }
-        program.caps = location
-            .inode()
-            .getxattr(FILE_CAPS_XATTR)
-            .ok()
-            .and_then(|data| FileCaps::parse(&data))
+        let caps = match location.inode().getxattr(FILE_CAPS_XATTR) {
+            Ok(data) => Some(FileCaps::of_program(&data)?),
+            Err(Errno::ENODATA | Errno::EOPNOTSUPP) => None,
+            Err(err) => return Err(err),
+        };
+        program.caps = caps
             .and_then(|caps| {
                 let root = location.shown_id(IdKind::User, caps.root)?;
                 Some(FileCaps { root, ..caps })
