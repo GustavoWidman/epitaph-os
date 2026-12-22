@@ -4,8 +4,9 @@ use std::fs::File;
 use std::os::fd::AsRawFd;
 
 use cases::identity::{become_user, expect, isolated, must};
+use cases::namespaces::turns;
 use cases::raw::{call, Sys, EBADF, EINVAL, EPERM, ESRCH};
-use cases::supervise::end_with_parent;
+use cases::supervise::{end_with_parent, pause, put_down};
 use cases::{cpu, fail, sys};
 
 const FILE: u64 = 0;
@@ -88,6 +89,39 @@ fn comparisons() {
     });
     must(call(Sys::kill, [child as u64, 9]), "kill");
     sys::wait(child);
+}
+
+/// A call that names a process goes by the caller's real ids, not by those
+/// it opens files with.
+fn real_ids() {
+    const PR_SET_DUMPABLE: u64 = 4;
+    let (mine, theirs) = turns();
+    let child = sys::spawn(|| {
+        end_with_parent();
+        become_user(1000, 1000, &[]);
+        must(call(Sys::prctl, [PR_SET_DUMPABLE, 1]), "PR_SET_DUMPABLE");
+        theirs.give();
+        pause()
+    });
+    mine.take();
+    for (real, effective, allowed) in [(1000, 1001, true), (1001, 1000, false)] {
+        isolated(|| {
+            must(call(Sys::setgroups, [0, 0]), "setgroups");
+            must(call(Sys::setresgid, [1000; 3]), "setresgid");
+            let ids = [real, effective, effective];
+            must(call(Sys::setresuid, ids), "setresuid");
+            let wanted = if allowed { Ok(0) } else { Err(EPERM) };
+            let what = format!("as {real}, with files as {effective}");
+            expect(compare([child; 2], VM, [0; 2]), wanted, &what);
+            let node = [1u64];
+            let (pid, at) = (child as u64, node.as_ptr() as u64);
+            let migrated = call(Sys::migrate_pages, [pid, 2, at, at]);
+            expect(migrated, wanted, &format!("migrate_pages {what}"));
+            let moved = call(Sys::move_pages, [pid, 0, 0, 0, 0, 0]);
+            expect(moved, wanted, &format!("move_pages {what}"));
+        });
+    }
+    put_down(child);
 }
 
 fn personalities() {
@@ -182,5 +216,6 @@ fn io_contexts() {
 fn main() {
     isolated(io_contexts);
     isolated(comparisons);
+    real_ids();
     isolated(personalities);
 }

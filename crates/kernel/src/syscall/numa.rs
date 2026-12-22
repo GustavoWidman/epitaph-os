@@ -161,7 +161,7 @@ pub fn migrate_pages(pid: Pid, bits: u64, from: u64, to: u64) -> Result {
     read_mask(from, bits)?;
     read_mask(to, bits)?;
     let process = process_or_self(pid)?;
-    process.check_inspect().map_err(|_| Errno::EPERM)?;
+    process.check_named()?;
     Ok(0)
 }
 
@@ -178,7 +178,7 @@ pub fn move_pages(pid: Pid, count: u64, pages: u64, nodes: u64, status: u64, fla
     }
     let process = process_or_self(pid)?;
     let mm = access::within_program(&process, || {
-        process.check_inspect().map_err(|_| Errno::EPERM)?;
+        process.check_named()?;
         process.memory().ok_or(Errno::EINVAL)
     })?;
     for at in 0..count {
