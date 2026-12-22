@@ -1,4 +1,8 @@
 use super::*;
+use crate::config::networks::{
+    is_interface, BindRule, BindRules, Interfaces, AF_INET, AF_INET6, IPPROTO_TCP, IPPROTO_UDP,
+};
+use crate::config::resources::{IpFilter, Resources};
 
 // None means this isn't a resource property. Some deprecated accounting
 // switches are accepted by systemd without writing a setting.
@@ -274,13 +278,117 @@ pub(super) fn format_device_allow(devices: &[DeviceRule]) -> Result<String, Fail
     Ok(text)
 }
 
-// The reset at the start of each drop-in replaces inherited prefixes.
-// Keep the whole list until the last update so repeated additions stay linear.
-pub(super) fn update_prefixes(
-    key: &str,
-    value: &Value,
-    ip: &mut crate::config::resources::IpFilter,
-) -> Result<(), Failure> {
+/// The settings that each assignment adds to. A drop-in resets one and holds
+/// the whole list, which replaces what was inherited. Keep it here until the
+/// last update, so that repeated additions stay linear.
+#[derive(Default)]
+pub(super) struct Lists {
+    ip: IpFilter,
+    binds: BindRules,
+    interfaces: Interfaces,
+}
+
+impl Lists {
+    pub(super) fn of(resources: &Resources) -> Lists {
+        Lists {
+            ip: resources.ip.clone(),
+            binds: resources.binds.clone(),
+            interfaces: resources.interfaces.clone(),
+        }
+    }
+
+    /// Whether `key` is one of them.
+    pub(super) fn has(key: &str) -> bool {
+        matches!(
+            key,
+            "IPAddressAllow"
+                | "IPAddressDeny"
+                | "SocketBindAllow"
+                | "SocketBindDeny"
+                | "RestrictNetworkInterfaces"
+        )
+    }
+
+    pub(super) fn update(&mut self, key: &str, value: &Value) -> Result<(), Failure> {
+        match key {
+            "SocketBindAllow" | "SocketBindDeny" => update_binds(key, value, &mut self.binds),
+            "RestrictNetworkInterfaces" => {
+                let [Bool(allow), names] = fields(value)? else {
+                    return Err(invalid());
+                };
+                let names = strings(names)?;
+                if names.is_empty() {
+                    self.interfaces = Interfaces::default();
+                }
+                let valid = names.iter().filter(|name| is_interface(name));
+                self.interfaces
+                    .add(*allow, valid.map(|name| name.to_string()));
+                Ok(())
+            }
+            _ => update_prefixes(key, value, &mut self.ip),
+        }
+    }
+
+    pub(super) fn text(&self, key: &str) -> String {
+        match key {
+            "SocketBindAllow" | "SocketBindDeny" => {
+                let list = match key {
+                    "SocketBindAllow" => &self.binds.allow,
+                    _ => &self.binds.deny,
+                };
+                let mut text = format!("{key}=");
+                for rule in list {
+                    text.push_str(&format!("\n{key}={rule}"));
+                }
+                text
+            }
+            "RestrictNetworkInterfaces" => {
+                let Interfaces { allow, names } = &self.interfaces;
+                if names.is_empty() {
+                    return format!("{key}=");
+                }
+                let names: Vec<_> = names.iter().map(String::as_str).collect();
+                let not = if *allow { "" } else { "~" };
+                format!("{key}=\n{key}={not}{}", names.join(" "))
+            }
+            _ => prefixes(key, &self.ip),
+        }
+    }
+}
+
+fn update_binds(key: &str, value: &Value, binds: &mut BindRules) -> Result<(), Failure> {
+    let list = binds.list(key);
+    let entries = array(value, "(iiqq)")?;
+    if entries.is_empty() {
+        list.clear();
+    }
+    for entry in entries {
+        let &[I32(family), I32(protocol), U16(ports), U16(first)] = fields(entry)? else {
+            return Err(invalid());
+        };
+        let wrong = if !matches!(family, 0 | AF_INET | AF_INET6) {
+            "INET or INET6 family, if specified"
+        } else if !matches!(protocol, 0 | IPPROTO_TCP | IPPROTO_UDP) {
+            "TCP or UDP protocol, if specified"
+        } else if u32::from(first) + u32::from(ports) > 1 << 16 {
+            "maximum port value lesser than 65536"
+        } else if first == 0 && ports != 0 {
+            "port range starting with positive value"
+        } else {
+            list.push(BindRule {
+                family,
+                protocol,
+                ports,
+                first,
+            });
+            continue;
+        };
+        return Err(bad(format!("{key}= expects {wrong}.")));
+    }
+    Ok(())
+}
+
+fn update_prefixes(key: &str, value: &Value, ip: &mut IpFilter) -> Result<(), Failure> {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     let list = if key == "IPAddressAllow" {
         &mut ip.allow
@@ -324,7 +432,7 @@ pub(super) fn update_prefixes(
     Ok(())
 }
 
-pub(super) fn prefixes(key: &str, ip: &crate::config::resources::IpFilter) -> String {
+fn prefixes(key: &str, ip: &IpFilter) -> String {
     let list = if key == "IPAddressAllow" {
         &ip.allow
     } else {

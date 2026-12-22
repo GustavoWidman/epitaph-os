@@ -5,6 +5,7 @@
 //! not apply each leave a [`Notice`], and none of them is dropped in silence.
 
 pub mod exec;
+pub mod networks;
 pub mod program;
 pub mod resources;
 pub mod sandbox;

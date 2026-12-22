@@ -1,6 +1,7 @@
 //! What a unit may use of the machine: the settings `systemd.resource-control(5)`
 //! describes, which the kernel keeps through the unit's cgroup.
 
+use super::networks::{BindRules, Interfaces};
 use super::{flag, span, Outcome, Scope};
 use crate::name::{normalize_path, Kind};
 use crate::specifier::Host;
@@ -206,6 +207,8 @@ pub struct Resources {
     /// The part of the CPUs it gets when others want them too, of 100 each.
     pub cpu_weight: Option<u64>,
     pub ip: IpFilter,
+    pub binds: BindRules,
+    pub interfaces: Interfaces,
     pub devices: DeviceFilter,
     /// The CPU time it gets per second.
     pub cpu_quota: Usec,
@@ -239,6 +242,8 @@ impl Default for Resources {
         Resources {
             cpu_weight: None,
             ip: IpFilter::default(),
+            binds: BindRules::default(),
+            interfaces: Interfaces::default(),
             devices: DeviceFilter::default(),
             cpu_quota: INFINITY,
             cpu_period: 100 * MSEC,
@@ -286,9 +291,6 @@ pub const NOT_APPLIED: &[&str] = &[
     "MemoryLow",
     "MemoryMin",
     "NFTSet",
-    "RestrictNetworkInterfaces",
-    "SocketBindAllow",
-    "SocketBindDeny",
     "StartupAllowedCPUs",
     "StartupAllowedMemoryNodes",
     "StartupCPUWeight",
@@ -343,6 +345,8 @@ impl Resources {
                 };
             }
             "DeviceAllow" => return self.set_device_allow(value, scope),
+            "SocketBindAllow" | "SocketBindDeny" => return self.binds.set(key, value),
+            "RestrictNetworkInterfaces" => return self.interfaces.set(value),
             "IPAddressDeny" | "IPAddressAllow" => {
                 let list = if key == "IPAddressDeny" {
                     &mut self.ip.deny

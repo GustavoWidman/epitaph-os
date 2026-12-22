@@ -19,6 +19,7 @@ pub mod manager;
 pub mod mount;
 pub mod mounts;
 pub mod name;
+pub mod networks;
 pub mod pattern;
 pub mod seccomp;
 pub mod specifier;

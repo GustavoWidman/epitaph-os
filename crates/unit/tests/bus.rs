@@ -5,7 +5,7 @@ mod common;
 use std::collections::BTreeMap;
 
 use common::world::World;
-use dbus::Value::{Array, Bool, Bytes, ObjectPath, Struct, I32, U32, U64};
+use dbus::Value::{Array, Bool, Bytes, ObjectPath, Struct, I32, U16, U32, U64};
 use dbus::{ByteOrder, Reader, Signature, Value, Writer};
 use unit::bus::path::{
     bus_label_escape, bus_label_unescape, job_path, parse_job_path, parse_unit_path, unit_path,
@@ -127,6 +127,8 @@ fn signature(name: &str) -> &'static str {
         | "ManagedOOMSwap"
         | "ManagedOOMMemoryPressure"
         | "ManagedOOMPreference" => "s",
+        "SocketBindAllow" | "SocketBindDeny" => "a(iiqq)",
+        "RestrictNetworkInterfaces" => "(bas)",
         "Environment"
         | "Names"
         | "Documentation"
