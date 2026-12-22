@@ -62,6 +62,14 @@ impl Cpu {
             _ => return None,
         })
     }
+
+    /// Whether `fxrstor` and `xrstor` leave the pointers to the last x87
+    /// instruction and its data as they are unless an exception waits, so that
+    /// the next program sees them. `has_pointers` is `XSaveErPtr` of leaf
+    /// `0x8000_0008`, by which later CPUs say that they load them.
+    pub fn keeps_x87_pointers(&self, has_pointers: bool) -> bool {
+        self.vendor == Vendor::Amd && self.family >= 6 && !has_pointers
+    }
 }
 
 const ALDER_LAKE: u32 = 0x97;
@@ -114,5 +122,13 @@ mod tests {
             let cpu = Cpu::new(words, signature);
             assert_eq!(cpu.microcode_for_invlpg(), wanted, "{signature:#x}");
         }
+    }
+
+    #[test]
+    fn x87_pointers() {
+        // Piledriver, then Zen, which says that it loads them.
+        assert!(Cpu::new(AMD, 0x60_0f20).keeps_x87_pointers(false));
+        assert!(!Cpu::new(AMD, 0x80_0f11).keeps_x87_pointers(true));
+        assert!(!Cpu::new(INTEL, 0x9_0672).keeps_x87_pointers(false));
     }
 }

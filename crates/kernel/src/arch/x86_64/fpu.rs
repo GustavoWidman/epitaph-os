@@ -3,14 +3,17 @@
 
 use alloc::{boxed::Box, vec};
 use core::{
-    arch::{asm, x86_64::__cpuid_count},
-    sync::atomic::{AtomicU32, AtomicU8, Ordering},
+    arch::{
+        asm,
+        x86_64::{__cpuid, __cpuid_count},
+    },
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering},
 };
 
 use ptrace::xsave::{Layout, AVX, AVX512, FCW_DEFAULT, LEAST_SIZE, SSE, X87};
 use spin::Once;
 
-use super::control;
+use super::{control, cpu};
 use crate::process::signal;
 
 /// The leaf about `XSAVE`, and in EAX of its second part `XSAVEOPT`.
@@ -32,6 +35,10 @@ const XSAVEOPT: u8 = 2;
 
 /// Not on a CPU without `XSAVE`.
 static LAYOUT: Once<Layout> = Once::new();
+
+/// The CPU loads the registers without the pointers to the last x87 instruction
+/// and its data, which stay another program's.
+static KEEPS_POINTERS: AtomicBool = AtomicBool::new(false);
 
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
@@ -140,6 +147,11 @@ pub fn reset() {
 unsafe fn load(from: *const Line) {
     // SAFETY: the caller's. The kernel does not use these registers.
     unsafe {
+        if KEEPS_POINTERS.load(Ordering::Relaxed) {
+            // A load of an integer has the pointers be the kernel's own. An
+            // exception that waits would strike there, and a full stack too.
+            asm!("fnclex", "emms", "fild dword ptr [{}]", in(reg) from, options(readonly, nostack, preserves_flags));
+        }
         match WITH.load(Ordering::Relaxed) {
             FXSAVE => {
                 asm!("fxrstor64 [{}]", in(reg) from, options(readonly, nostack, preserves_flags));
@@ -197,6 +209,13 @@ pub fn mxcsr_mask() -> u32 {
 
 /// Gives programs the registers that this CPU has.
 pub(super) fn init_cpu() {
+    const CPUID_SIZES: u32 = 0x8000_0008;
+    const CPUID_XSAVEERPTR: u32 = 1 << 2;
+    let has_pointers =
+        __cpuid(0x8000_0000).eax >= CPUID_SIZES && __cpuid(CPUID_SIZES).ebx & CPUID_XSAVEERPTR != 0;
+    if cpu::identity().keeps_x87_pointers(has_pointers) {
+        KEEPS_POINTERS.store(true, Ordering::Relaxed);
+    }
     if !control::has_xsave() {
         return;
     }
