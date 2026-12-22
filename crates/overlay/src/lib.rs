@@ -25,7 +25,8 @@
 //!    while a merged listing is made. Who holds it copies nothing up: a
 //!    change first copies up what it needs, takes the lock, and starts over
 //!    if what it found under it is not copied up.
-//! 3. The locks of the filesystems of the layers.
+//! 3. The locks of the filesystems of the layers, first those of the
+//!    directories whose names change: see [`vfs::directories`].
 //! 4. The spinlocks of a node, the map of nodes and the ring of names, under
 //!    which nothing sleeps and no node is let go.
 //!

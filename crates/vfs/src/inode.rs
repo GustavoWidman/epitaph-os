@@ -14,8 +14,8 @@ use crate::inotify::Identity;
 use crate::names::Known;
 use crate::tag::Tag;
 use crate::{
-    Access, Acl, AclKind, Acls, Cred, Errno, FileOps, MountNs, Page, Path, Result, SleepyGuard,
-    SleepyMutex, Told, Watcher, WriteErrors,
+    Access, Acl, AclKind, Acls, Cred, Errno, FileOps, MountNs, Page, Path, Result, SleepyMutex,
+    Told, Watcher, WriteErrors,
 };
 
 pub const S_ISUID: u32 = 0o4000;
@@ -1045,6 +1045,18 @@ pub trait Inode: Any + Send + Sync {
         Err(Errno::ENOTDIR)
     }
 
+    /// The lock of the names in the directory, for a filesystem whose
+    /// directories change side by side. The VFS holds it around
+    /// [`Inode::create`], [`Inode::link`], [`Inode::unlink`],
+    /// [`Inode::rmdir`] and [`Inode::rename`], of each directory whose names
+    /// change, of one that goes, and of one that gets another parent. With
+    /// `None` it holds the [`NameLock`] of the filesystem around each of them
+    /// but `create`. A filesystem that has these has that too. See
+    /// [`directories`](crate::directories).
+    fn entries(&self) -> Option<&SleepyMutex<()>> {
+        None
+    }
+
     /// Makes a regular file in the filesystem of this directory that no
     /// directory names, for `O_TMPFILE`. It goes away with its last user
     /// unless [`Inode::link`] gives it a name, which only a `linkable` one
@@ -1163,22 +1175,18 @@ pub struct TrimRange {
     pub shortest: u64,
 }
 
-/// Held while a name of a filesystem goes, moves or is added to a file, from
-/// the last look at it until the dentries follow: the directories it is in
-/// stay below each other as they are. One filesystem has one, however many
-/// times it is mounted. A holder takes no other.
+/// Held while a name of a filesystem moves to another directory, from the last
+/// look at it until the dentries follow: the directories of the filesystem
+/// stay below each other as they are. Where directories have no lock of their
+/// own, [`Inode::entries`], also while one goes or is added to a file. One
+/// filesystem has one, however many times it is mounted. A holder takes no
+/// other.
 #[derive(Default)]
-pub struct NameLock(SleepyMutex<()>);
+pub struct NameLock(pub(crate) SleepyMutex<()>);
 
 impl NameLock {
     pub const fn new() -> NameLock {
         NameLock(SleepyMutex::new(()))
-    }
-
-    /// `EINTR` once the caller is killed while it waits: the holder may be in
-    /// a filesystem that does not answer.
-    pub(crate) fn hold(&self) -> Result<SleepyGuard<'_, ()>> {
-        self.0.lock_killable()
     }
 }
 

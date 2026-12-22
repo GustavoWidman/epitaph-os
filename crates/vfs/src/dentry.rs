@@ -43,9 +43,7 @@ pub(crate) struct Dentry {
     number: u64,
     link: Mutex<Link>,
     children: Mutex<BTreeMap<Vec<u8>, Weak<Dentry>>>,
-    /// Held by who changes entries of the directory, from before the
-    /// filesystem does until the dentries follow. Only who holds the
-    /// [`NameLock`](crate::NameLock) of the filesystem takes two of them.
+    /// See [`Dentry::entries`], for a directory without a lock of its own.
     entries: SleepyMutex<()>,
     /// How many times an entry left or came from elsewhere: once when it
     /// starts to and once when it has.
@@ -66,14 +64,11 @@ pub(crate) struct Dentry {
 pub(crate) type Entries<'a> = SleepyGuard<'a, ()>;
 
 /// [`Entries`] that are moving: no lookup meanwhile makes a dentry.
-pub(crate) struct Moving<'a> {
-    directory: &'a Dentry,
-    _entries: Entries<'a>,
-}
+pub(crate) struct Moving<'a>(&'a Dentry);
 
 impl Drop for Moving<'_> {
     fn drop(&mut self) {
-        self.directory.moves.fetch_add(1, Ordering::AcqRel);
+        self.0.moves.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -241,18 +236,33 @@ impl Dentry {
         self.unlinked.load(Ordering::Relaxed)
     }
 
-    /// The dentry of entry `name`, which must not be `.` or `..`.
+    /// The dentry of entry `name`, which must not be `.` or `..`. Who holds
+    /// [`Dentry::entries`] may ask too, before it moves some: nothing else
+    /// does then, so the first look is good and the lock is not taken again.
     pub(crate) fn lookup(self: &Arc<Self>, name: &[u8]) -> Result<Arc<Dentry>> {
-        let before = self.moves.load(Ordering::Acquire);
-        let inode = self.inode.lookup(name)?;
-        if let Some(dentry) = self.child(name, inode, || {
-            before.is_multiple_of(2) && self.moves.load(Ordering::Acquire) == before
-        }) {
+        if let Some(dentry) = self.lookup_at_once(name)? {
             return Ok(dentry);
         }
         let _entries = self.keep_entries()?;
         let inode = self.inode.lookup(name)?;
         Ok(self.instantiate(name, inode))
+    }
+
+    /// [`Dentry::lookup`], but `None` where that has to wait for an entry
+    /// that moves.
+    pub(crate) fn lookup_at_once(self: &Arc<Self>, name: &[u8]) -> Result<Option<Arc<Dentry>>> {
+        let before = self.moves.load(Ordering::Acquire);
+        let inode = self.inode.lookup(name)?;
+        Ok(self.child(name, inode, || {
+            before.is_multiple_of(2) && self.moves.load(Ordering::Acquire) == before
+        }))
+    }
+
+    /// A dentry of entry `name` that no walk finds, for a look at the file
+    /// that may be old by the time the caller has it.
+    pub(crate) fn glance(self: &Arc<Self>, name: &[u8]) -> Result<Arc<Dentry>> {
+        let inode = self.inode.lookup(name)?;
+        Ok(Dentry::new(name.to_vec(), Some(self.clone()), inode, true))
     }
 
     /// The dentry for `name`, which names `inode` for as long as the caller
@@ -298,20 +308,25 @@ impl Dentry {
         Some(dentry)
     }
 
+    /// Held by who changes entries of the directory, from before the
+    /// filesystem does until the dentries follow. That of the inode, if it
+    /// has one: a directory may have two dentries where its place changed
+    /// behind the VFS.
+    pub(crate) fn entries(&self) -> &SleepyMutex<()> {
+        self.inode.entries().unwrap_or(&self.entries)
+    }
+
     /// Keeps others from changing the entries of the directory. `EINTR` once
     /// the caller is killed while it waits for one who does.
     pub(crate) fn keep_entries(&self) -> Result<Entries<'_>> {
-        self.entries.lock_killable()
+        self.entries().lock_killable()
     }
 
-    /// [`Dentry::keep_entries`] for who moves or removes some of them.
-    pub(crate) fn move_entries(&self) -> Result<Moving<'_>> {
-        let entries = self.keep_entries()?;
+    /// Says that entries of the directory move or go, for as long as the
+    /// result is there. The caller holds [`Dentry::entries`].
+    pub(crate) fn move_entries(&self) -> Moving<'_> {
         self.moves.fetch_add(1, Ordering::AcqRel);
-        Ok(Moving {
-            directory: self,
-            _entries: entries,
-        })
+        Moving(self)
     }
 
     /// Tells the watches on the file and on its directory that `event`

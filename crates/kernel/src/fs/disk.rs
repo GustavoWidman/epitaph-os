@@ -118,10 +118,12 @@ impl Links {
             let Ok(dir) = disk.lookup(kind.as_bytes()) else {
                 continue;
             };
-            if fs
-                .unlink_symlink(&dir, name.as_bytes(), path.as_bytes())
-                .is_ok()
-            {
+            // Another device may have the link by now.
+            let is_own = |link: &Arc<dyn Inode>| match link.readlink()? == path.as_bytes() {
+                true => Ok(()),
+                false => Err(Errno::ENOENT),
+            };
+            if vfs::directories::unlink(fs, &dir, name.as_bytes(), is_own).is_ok() {
                 vfs::inotify::entry(&*dir, WatchMask::IN_DELETE, name.as_bytes());
             }
         }
