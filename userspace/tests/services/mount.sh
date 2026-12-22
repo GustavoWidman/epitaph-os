@@ -12,3 +12,15 @@ grep -q ' /run/listed tmpfs ro' /proc/mounts || fail "$(cat /proc/mounts)"
 # The manager sees what others do to its mounts.
 umount /run/listed
 until_ is run-listed.mount inactive
+
+# A bind mount may be read-only where its source is not, and be of a file.
+mkdir -p /run/bind-source
+echo text > /run/bind-source/file
+printf '%s\n' '[Mount]' What=/run/bind-source Where=/run/bound Type=none Options=bind,ro \
+    > /run/systemd/system/run-bound.mount
+systemctl daemon-reload
+systemctl start run-bound.mount || fail "run-bound.mount did not start"
+same "the file through the bind mount" "$(cat /run/bound/file)" text
+touch /run/bound/another 2> /dev/null && fail "the bind mount is writable"
+touch /run/bind-source/another || fail "the source is read-only"
+systemctl stop run-bound.mount

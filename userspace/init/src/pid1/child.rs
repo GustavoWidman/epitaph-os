@@ -228,9 +228,12 @@ fn mount(
         let arguments: Vec<String> = arguments.iter().map(|text| text.to_string()).collect();
         return Err(execute(&program, &arguments, programs.environment()));
     };
-    sys::mount(what, place, kind, direct.flags as _, &direct.data).step(32, doing)?;
-    if direct.propagation != 0 {
-        sys::mount("", place, "", direct.propagation as _, "").step(32, doing)?;
+    for call in direct.calls() {
+        let (what, kind, data) = match call.full {
+            true => (what, kind, direct.data.as_str()),
+            false => ("", "", ""),
+        };
+        sys::mount(what, place, kind, call.flags as _, data).step(32, doing)?;
     }
     Ok(())
 }
