@@ -104,6 +104,8 @@ fn signature(name: &str) -> &'static str {
         | "ActiveState"
         | "SubState"
         | "FragmentPath"
+        | "UnitFileState"
+        | "UnitFilePreset"
         | "Type"
         | "BusName"
         | "Restart"
@@ -140,6 +142,7 @@ fn signature(name: &str) -> &'static str {
         | "RefuseManualStart"
         | "RefuseManualStop"
         | "CanReload"
+        | "NeedDaemonReload"
         | "CanIsolate"
         | "Transient"
         | "StopWhenUnneeded"
@@ -157,6 +160,8 @@ fn signature(name: &str) -> &'static str {
         | "MainPID"
         | "ControlPID"
         | "ExecMainPID"
+        | "UID"
+        | "GID"
         | "NRestarts"
         | "NFileDescriptorStore"
         | "NAccepted"
@@ -275,6 +280,7 @@ fn a_service_reports_its_job_then_its_invocation_and_usage() {
     let inputs = Inputs {
         usage: Some(&usage),
         stored: Some(4),
+        owner: [Some(998), None],
         ..Inputs::default()
     };
     let service = get_all(
@@ -299,6 +305,8 @@ fn a_service_reports_its_job_then_its_invocation_and_usage() {
     assert_eq!(service["MemoryCurrent"], U64(4096));
     assert_eq!(service["MemoryPeak"], U64(8192));
     assert_eq!(service["NFileDescriptorStore"], U32(4));
+    assert_eq!(service["UID"], U32(998));
+    assert_eq!(service["GID"], U32(u32::MAX));
     assert!(!service.contains_key("Id"));
     let all = get_all(&world, Object::Unit(id), "", &inputs);
     assert_eq!(all, common.into_iter().chain(service).collect());
@@ -380,7 +388,7 @@ fn socket_addresses_and_connections() {
     assert_eq!(socket["NRefused"], U32(1));
     assert_eq!(socket["Slice"], string("system.slice"));
     assert!(!socket.contains_key("OOMPolicy"));
-    assert_eq!(world.property("a.socket", "Listen"), "/run/a");
+    assert_eq!(world.property("a.socket", "Listen"), "/run/a (Stream)");
 
     let instance = world.processes[0].unit;
     world.exit_pid(world.processes[0].pid, Exit::SUCCESS);
@@ -390,6 +398,58 @@ fn socket_addresses_and_connections() {
             .get_all(Object::Unit(instance), "", &Inputs::default()),
         Err(Error::UnknownObject)
     );
+}
+
+#[test]
+fn a_unit_has_a_file_state_as_long_as_it_has_a_file() {
+    let text = "[Unit]\nDefaultDependencies=no\n[Service]\nExecStart=/daemon";
+    let mut world = World::new(&[("a.service", text), ("masked.service", "")]);
+    world.start("a.service");
+    let state = |world: &World, name: &str| unit(world, name, "Unit")["UnitFileState"].clone();
+    assert_eq!(state(&world, "a.service"), string("static"));
+    let install = format!("{text}\n[Install]\nWantedBy=x.target");
+    world.tree.unit("a.service", &install);
+    assert_eq!(state(&world, "a.service"), string("disabled"));
+    world.tree.remove("/etc/systemd/system/a.service");
+    assert_eq!(state(&world, "a.service"), string("bad"));
+    assert_eq!(state(&world, "system.slice"), string(""));
+}
+
+#[test]
+fn a_unit_needs_a_reload_when_its_files_change() {
+    let text = |delay| {
+        format!("[Unit]\nDefaultDependencies=no\n[Service]\nExecStart=/daemon\nRestartSec={delay}")
+    };
+    let mut world = World::new(&[("a.service", &text(1)), ("masked.service", "")]);
+    world.start("a.service");
+    let needed = |world: &World, name: &str| unit(world, name, "Unit")["NeedDaemonReload"].clone();
+    assert_eq!(needed(&world, "a.service"), Bool(false));
+    let drop_in = "/run/systemd/system/a.service.d/more.conf";
+    type Step<'a> = (&'a str, &'a dyn Fn(&World));
+    let steps: [Step; 5] = [
+        ("written", &|world| world.tree.unit("a.service", &text(2))),
+        ("a new drop-in", &|world| {
+            world.tree.file(drop_in, "[Service]\nRestartSec=3")
+        }),
+        ("a drop-in written", &|world| {
+            world.tree.file(drop_in, "[Service]\nRestartSec=4")
+        }),
+        ("no drop-in", &|world| world.tree.remove(drop_in)),
+        ("no file", &|world| {
+            world.tree.remove("/etc/systemd/system/a.service")
+        }),
+    ];
+    for (step, change) in steps {
+        change(&world);
+        assert_eq!(needed(&world, "a.service"), Bool(true), "{step}");
+        world.event(unit::manager::Event::DaemonReload);
+        assert_eq!(needed(&world, "a.service"), Bool(false), "{step}");
+    }
+
+    world.manager.look_up(&Name::new("masked.service"));
+    assert_eq!(needed(&world, "masked.service"), Bool(false));
+    world.tree.unit("masked.service", &text(1));
+    assert_eq!(needed(&world, "masked.service"), Bool(true));
 }
 
 #[test]
@@ -620,7 +680,7 @@ mod calls {
                 Ok(unit::manager::Process { pid, pidfd: None })
             },
             uid: Some(0),
-            unit_uid: &|_| unreachable!(),
+            owner: &|_| [None; 2],
             owns: &|_, _| unreachable!(),
             unit_of: &|m, pid| m.owner(pid).map(|id| m.name_of(id).clone()),
             environment: &Environment::new(),
@@ -1731,7 +1791,7 @@ mod calls {
                 client: 31,
                 pid: 100,
                 uid: sender,
-                unit_uid: &|_| owner,
+                owner: &|_| [owner, None],
                 owns: &|pid, uid| Ok(pid == 100 || uid == 1000),
                 stream: &|_, _| None,
                 resolve: &|id| {
@@ -1824,7 +1884,7 @@ mod calls {
             },
             resolve: &|_| unreachable!(),
             uid: Some(0),
-            unit_uid: &|_| unreachable!(),
+            owner: &|_| [None; 2],
             owns: &|_, _| unreachable!(),
             unit_of: &|_, _| None,
             environment: &Environment::new(),
@@ -2544,7 +2604,7 @@ CollectMode=inactive-or-failed
             stream: &|_, _| None,
             resolve: &|_| Err((Error::InvalidArgs, "unused".into())),
             uid: Some(0),
-            unit_uid: &|_| unreachable!(),
+            owner: &|_| [None; 2],
             owns: &|_, _| unreachable!(),
             unit_of: &|m, pid| m.owner(pid).map(|id| m.name_of(id).clone()),
             environment: &Environment::new(),

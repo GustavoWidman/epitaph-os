@@ -98,6 +98,7 @@ impl Files for Tree {
     fn stamp(&self, path: &str) -> u128 {
         let mut hasher = DefaultHasher::new();
         self.list(path).hash(&mut hasher);
+        self.read(path).hash(&mut hasher);
         hasher.finish().into()
     }
 }

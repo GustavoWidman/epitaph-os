@@ -191,6 +191,14 @@ impl Listening {
 /// go with the last such unit.
 type Claim = (u32, bool);
 
+/// The user and the group of each unit that has processes of its own.
+type Owners = HashMap<Name, [Option<Claim>; 2]>;
+
+fn owner_of(owners: &Owners, unit: &Name) -> [Option<u32>; 2] {
+    let claims = owners.get(unit).copied().unwrap_or_default();
+    claims.map(|claim| Some(claim?.0))
+}
+
 type Units = Manager<Snapshot<Disk>>;
 
 #[derive(Clone, Copy)]
@@ -255,7 +263,7 @@ struct Init {
     /// What the processes of each unit have in common.
     shared: HashMap<Name, shared::Handle>,
     /// The users and groups of the units that run.
-    owners: HashMap<Name, [Option<Claim>; 2]>,
+    owners: Owners,
     dynamic_users: DynamicUsers,
     paths: HashMap<UnitId, u64>,
     log: Log,
@@ -1464,6 +1472,7 @@ impl Init {
                     &Machine {
                         client,
                         stored: &self.stored,
+                        owners: &self.owners,
                         cgroups: &self.cgroups,
                         log: &self.log,
                     },
@@ -1629,6 +1638,7 @@ fn describe(
 struct Machine<'a> {
     client: &'a Client,
     stored: &'a HashMap<Name, Vec<(OwnedFd, String)>>,
+    owners: &'a Owners,
     cgroups: &'a Cgroups,
     log: &'a Log,
 }
@@ -1650,6 +1660,10 @@ impl systemctl::System for Machine<'_> {
 
     fn stored(&self, unit: &Name) -> usize {
         self.stored.get(unit).map_or(0, Vec::len)
+    }
+
+    fn owner(&self, unit: &Name) -> [Option<u32>; 2] {
+        owner_of(self.owners, unit)
     }
 
     fn journal(&self) -> Option<&Journal> {

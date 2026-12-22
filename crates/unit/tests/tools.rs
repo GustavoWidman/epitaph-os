@@ -852,6 +852,13 @@ impl System for Machine {
         0
     }
 
+    fn owner(&self, unit: &Name) -> [Option<u32>; 2] {
+        match unit.as_str() {
+            "web.service" => [Some(998), Some(100)],
+            _ => [None; 2],
+        }
+    }
+
     fn journal(&self) -> Option<&Journal> {
         Some(&self.journal)
     }
@@ -1123,6 +1130,8 @@ fn show_prints_properties_and_cat_the_files() {
         reply.out,
         "ControlGroup=/system.slice/bad.service\nTasksCurrent=[not set]\n"
     );
+    let reply = ask(&mut world, "show web bad -p UID,GID --value");
+    assert_eq!(reply.out, "998\n100\n\n[not set]\n[not set]\n");
     let reply = ask(&mut world, "show");
     assert!(reply.out.contains("SystemState=degraded\nNFailedUnits=1\n"));
 
@@ -1138,6 +1147,28 @@ fn show_prints_properties_and_cat_the_files() {
          # /etc/systemd/system/side.service.d/more.conf\n[Service]\nNice=3\n"
     );
     assert_eq!(ask(&mut world, "cat absent").status, 1);
+}
+
+#[test]
+fn each_address_of_a_socket_has_a_line() {
+    let mut world = world(&[
+        (
+            "two.socket",
+            "[Unit]\nDefaultDependencies=no\n\
+             [Socket]\nListenStream=/run/two\nListenDatagram=127.0.0.1:53\nListenFIFO=/run/fifo",
+        ),
+        ("two.service", "[Service]\nExecStart=/daemon"),
+    ]);
+    world.start("two.socket");
+    let show = ask(&mut world, "show two.socket -p Listen");
+    assert_eq!(
+        show.out,
+        "Listen=/run/two (Stream)\nListen=127.0.0.1:53 (Datagram)\nListen=/run/fifo (FIFO)\n"
+    );
+    let status = ask(&mut world, "status two.socket").out;
+    let lines = "     Listen: /run/two (Stream)\n             127.0.0.1:53 (Datagram)\n\
+                 \u{20}            /run/fifo (FIFO)\n";
+    assert!(status.contains(lines), "{status}");
 }
 
 #[test]

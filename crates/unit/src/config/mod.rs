@@ -378,6 +378,8 @@ pub struct Unit {
     /// Collect failed units too (CollectMode=inactive-or-failed).
     pub collect_failed: bool,
     pub drop_ins: Vec<String>,
+    /// When its files were written, as one number of the loader's.
+    pub written: u64,
     pub deps: Deps,
     pub default_dependencies: bool,
     pub systemd_barriers: bool,
@@ -480,6 +482,7 @@ impl Unit {
             transient: false,
             collect_failed: false,
             drop_ins: Vec::new(),
+            written: 0,
             deps: Deps::new(),
             systemd_barriers: false,
             // These two hold services to the very end.
