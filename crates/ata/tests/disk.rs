@@ -1,7 +1,7 @@
 use ata::{
-    fis::{Command, ErrorLog},
+    fis::{Command, ErrorLog, Status},
     sat::Query,
-    Identify,
+    Blame, Identify,
 };
 
 fn set(page: &mut [u8], i: usize, value: u16) {
@@ -241,4 +241,32 @@ fn aborted_neighbors_keep_their_retries() {
     assert_eq!(ata::retry(1, 0, 4), Some(5));
     assert_eq!(ata::retry(1, 1, 5), Some(5));
     assert_eq!(ata::retry(1, 0, 5), None);
+}
+
+#[test]
+fn data_damaged_on_the_cable_is_sent_again() {
+    // ICRC and ABRT, for the command in slot 3.
+    let mut log = [0; 512];
+    log[..4].copy_from_slice(&[3, 0, 0x41, 0x84]);
+    log[511] = 0u8.wrapping_sub(3 + 0x41 + 0x84);
+    let error = ErrorLog::parse(&log, 0b1010).unwrap();
+    assert_eq!(error.status.reason(), "interface CRC error");
+    let blamed = |status: Status| Blame {
+        failed: 1 << error.tag,
+        garbled: status.garbled(),
+    };
+    let blame = blamed(error.status);
+    assert_eq!(blame.retry(3, 0), Some(1));
+    assert_eq!(blame.retry(3, 4), Some(5));
+    assert_eq!(blame.retry(3, 5), None);
+    assert_eq!(blame.retry(1, 5), Some(5));
+
+    // Bad media, a refused command and a device fault are final.
+    for status in [(0x41, 0xc0), (0x41, 0x40), (0x41, 0x04), (0x61, 0x84)] {
+        let blame = blamed(Status(status.0, status.1));
+        assert_eq!(blame.retry(3, 0), None);
+        assert_eq!(blame.retry(1, 5), Some(5));
+    }
+    // With nobody to blame, every command uses a retry.
+    assert_eq!(Blame::default().retry(3, 0), Some(1));
 }

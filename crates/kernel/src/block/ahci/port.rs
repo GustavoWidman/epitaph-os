@@ -62,6 +62,11 @@ impl Port {
         self.registers.write(reg, value);
     }
 
+    pub fn status(&self) -> Status {
+        let tfd = self.read(TFD);
+        Status(tfd as u8, (tfd >> 8) as u8)
+    }
+
     pub fn stop(&self) -> bool {
         self.write(IE, 0);
         self.write(CMD, self.read(CMD) & !ST);
@@ -228,8 +233,7 @@ impl Port {
             self.stop();
             return Err("polled command timeout");
         }
-        let tfd = self.read(TFD);
-        let status = Status(tfd as u8, (tfd >> 8) as u8);
+        let status = self.status();
         if self.read(IS) & ERRORS != 0 || status.failed() {
             if !self.stop() {
                 return Err("command engine stuck");

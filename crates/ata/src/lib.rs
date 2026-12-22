@@ -335,3 +335,21 @@ pub fn retry(slot: usize, failed: u32, retries: u8) -> Option<u8> {
         None
     }
 }
+
+/// The commands a stopped queue's error is put down to.
+#[derive(Clone, Copy, Default)]
+pub struct Blame {
+    /// A mask of their slots, empty if none could be singled out.
+    pub failed: u32,
+    /// Their data was damaged on the cable, so another attempt can work.
+    pub garbled: bool,
+}
+
+impl Blame {
+    /// Like `retry`, but a command whose data the cable damaged uses up one
+    /// of its retries instead of failing.
+    pub fn retry(self, slot: usize, retries: u8) -> Option<u8> {
+        let again = self.garbled && slot < 32 && self.failed & (1 << slot) != 0;
+        retry(slot, if again { 0 } else { self.failed }, retries)
+    }
+}
