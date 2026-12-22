@@ -1,6 +1,6 @@
 //! Matches of iptables at the edges of what they can tell: packets that end
-//! inside of their header, which a rule about it drops, and packets of no
-//! connection.
+//! inside of their header, which a rule about it drops, packets of no
+//! connection, and the types of the addresses of IPv6.
 
 use std::net::{SocketAddr, UdpSocket};
 
@@ -11,6 +11,7 @@ use cases::networks::Machine;
 use cases::nftables::*;
 
 const IPV4: u8 = 2;
+const IPV6: u8 = 10;
 const ICMP: u8 = 1;
 const TCP: u8 = 6;
 const UDP: u8 = 17;
@@ -22,6 +23,7 @@ const RAW: i32 = -300;
 fn main() {
     ends_of_packets();
     no_connection();
+    types_of_ipv6();
 }
 
 /// A machine with a link that nobody answers on.
@@ -30,6 +32,7 @@ fn alone() -> Machine {
     expect(machine.add("dummy", "link", &[], &[]), 0, "an interface");
     machine.raise("link");
     machine.address("link", "10.5.0.1/24");
+    machine.address("link", "fd05::1/64");
     machine
 }
 
@@ -239,5 +242,40 @@ fn no_connection() {
             must(socket.send_to(b"hello", ("10.5.0.9", port)), "a datagram");
         });
         expect(found, fate, what);
+    }
+}
+
+fn types_of_ipv6() {
+    /// `XT_ADDRTYPE_*`
+    const UNICAST: u16 = 1 << 1;
+    const LOCAL: u16 = 1 << 2;
+    const MULTICAST: u16 = 1 << 5;
+    const UNREACHABLE: u16 = 1 << 7;
+    const INVERTED: u32 = 2;
+    let machine = alone();
+    let socket = machine.on(|| must(UdpSocket::bind("[fd05::1]:0"), "a socket"));
+    for (to, types, holds) in [
+        ("fd05::1", UNICAST, true),
+        ("fd05::1", LOCAL, true),
+        ("fd05::1", UNICAST | LOCAL, true),
+        ("fd05::1", MULTICAST | LOCAL, false),
+        ("fd05::9", UNICAST, true),
+        ("fd05::9", LOCAL, false),
+        ("fd05::9", UNICAST | LOCAL, false),
+        ("fd05::9", LOCAL | UNREACHABLE, false),
+        ("ff05::9", MULTICAST, true),
+        ("ff05::9", UNICAST, false),
+        ("ff05::9", MULTICAST | UNICAST, false),
+    ] {
+        for (flags, holds) in [(0, holds), (INVERTED, !holds)] {
+            // `struct xt_addrtype_info_v1`, about the destination.
+            let info = [&[0; 2], &types.to_ne_bytes()[..], &flags.to_ne_bytes()].concat();
+            let rule = extension("match", "addrtype", 1, &info);
+            let found = judge(&machine, (IPV6, UDP, 0), rule, || {
+                must(socket.send_to(b"hello", (to, 9)), "a datagram");
+            });
+            let fate = if holds { Holds } else { Not };
+            expect(found, fate, &format!("{to} of {types:#x} by {flags}"));
+        }
     }
 }
