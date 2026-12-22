@@ -4,6 +4,7 @@ use core::sync::atomic::Ordering;
 use abi::Errno;
 
 use super::{check, memory::Memory, Test, TestResult};
+use crate::cgroup::memory::Choice;
 use crate::mm::{
     frame,
     paging::{self, shortage},
@@ -531,7 +532,10 @@ fn scan_skips_holes(space: &mut AddressSpace) -> TestResult {
     }
     let mut out = Vec::new();
     let (mut from, mut looks) = (0, 1);
-    while !space.scan(&mut from, BUDGET, None, &mut out).is_over {
+    while !space
+        .scan(&mut from, BUDGET, &Choice::all(), &mut out)
+        .is_over
+    {
         looks += 1;
         check(looks < 10, "a scan went through addresses without tables")?;
     }

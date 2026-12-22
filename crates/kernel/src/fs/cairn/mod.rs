@@ -58,7 +58,7 @@ use super::{
 };
 use crate::{
     block::{pages::Pages, BlockDevice, BlockFile},
-    cgroup::memory::{Account, ForAll},
+    cgroup::memory::{Account, Choice, ForAll},
     log, sched,
     sync::{Mutex, SpinLock},
     time::{self, Instant},
@@ -657,7 +657,7 @@ impl Shared {
     /// allocates nothing; see [`reclaim`]. The lock of the volume is not for
     /// here, as it takes a spin lock to let go of it. So leaves of the tree
     /// go later, if there is not enough of the rest.
-    fn reclaim(&self, want: usize) -> usize {
+    fn reclaim(&self, choice: &Choice, want: usize) -> usize {
         let Some(nodes) = self.nodes.try_lock() else {
             return 0;
         };
@@ -666,7 +666,7 @@ impl Shared {
             if dropped >= want {
                 return dropped;
             }
-            dropped += node.reclaim(want - dropped);
+            dropped += node.reclaim(choice, want - dropped);
         }
         for node in nodes.values() {
             if dropped >= want {
@@ -815,8 +815,15 @@ impl InMemory for Node {
 }
 
 impl Clocked for Shared {
-    fn drop_mapped(&self, want: usize, visits: &mut usize, any: bool) -> (usize, bool) {
-        self.clock.drop_mapped(&self.nodes, want, visits, any)
+    fn drop_mapped(
+        &self,
+        choice: &Choice,
+        want: usize,
+        visits: &mut usize,
+        any: bool,
+    ) -> (usize, bool) {
+        self.clock
+            .drop_mapped(&self.nodes, choice, want, visits, any)
     }
 }
 
@@ -830,7 +837,7 @@ pub(super) fn clocked() -> impl Iterator<Item = Arc<dyn Clocked>> {
 /// Drops up to `want` clean pages that no one maps and that were not used
 /// since the last sweep, for as long as `visits` are left. Never waits for a
 /// lock and allocates nothing.
-pub(super) fn sweep(want: usize, visits: &mut usize) -> usize {
+pub(super) fn sweep(choice: &Choice, want: usize, visits: &mut usize) -> usize {
     let Some(mounted) = MOUNTED.try_lock() else {
         return 0;
     };
@@ -839,7 +846,9 @@ pub(super) fn sweep(want: usize, visits: &mut usize) -> usize {
         if dropped >= want || *visits == 0 {
             break;
         }
-        dropped += shared.clock.sweep(&shared.nodes, want - dropped, visits);
+        dropped += shared
+            .clock
+            .sweep(&shared.nodes, choice, want - dropped, visits);
     }
     dropped
 }
@@ -847,7 +856,7 @@ pub(super) fn sweep(want: usize, visits: &mut usize) -> usize {
 /// Drops up to about `want` clean cache pages no one maps, from every mounted
 /// volume. Never waits for a lock, so it may run where an allocation failed.
 /// Returns how many it dropped.
-pub(super) fn reclaim(want: usize) -> usize {
+pub(super) fn reclaim(choice: &Choice, want: usize) -> usize {
     let Some(mounted) = MOUNTED.try_lock() else {
         return 0;
     };
@@ -856,24 +865,25 @@ pub(super) fn reclaim(want: usize) -> usize {
         if dropped >= want {
             break;
         }
-        dropped += shared.reclaim(want - dropped);
+        dropped += shared.reclaim(choice, want - dropped);
     }
     dropped
 }
 
 /// See [`super::caches::reclaim_of`].
-pub(super) fn reclaim_of(account: Option<&Account>, want: usize) -> usize {
+pub(super) fn reclaim_of(choice: &Choice, want: usize) -> usize {
+    let account = choice.account();
     let mut dropped = 0;
     for shared in mounted() {
         for node in shared.nodes_of(account) {
             if dropped >= want {
                 return dropped;
             }
-            dropped += node.reclaim_of(account, want - dropped);
+            dropped += node.reclaim_of(choice, want - dropped);
         }
     }
     if account.is_none() && dropped < want {
-        dropped += reclaim(want - dropped);
+        dropped += reclaim(choice, want - dropped);
     }
     dropped
 }
@@ -903,14 +913,14 @@ pub(super) fn reclaimable() -> usize {
 }
 
 /// See [`super::caches::unmap_of`].
-pub(super) fn unmap_of(account: Option<&Account>, want: usize) -> usize {
+pub(super) fn unmap_of(choice: &Choice, want: usize) -> usize {
     let mut unmapped = 0;
     for shared in mounted() {
-        for node in shared.nodes_of(account) {
+        for node in shared.nodes_of(choice.account()) {
             if unmapped >= want {
                 return unmapped;
             }
-            unmapped += node.unmap_of(account, want - unmapped);
+            unmapped += node.unmap_of(choice, want - unmapped);
         }
     }
     unmapped
