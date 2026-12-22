@@ -6,7 +6,8 @@ use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use vfs::{
-    Dev, Errno, FileOps, FileSystem, FileType, Inode, Metadata, OpenFile, OwnedInode, Path, SetAttr,
+    Dev, Errno, FileOps, FileSystem, FileType, Inode, Metadata, OpenFile, OwnedInode, Path,
+    SetAttr, Tag,
 };
 
 /// The device of every pipe's inode, an anonymous one as on Linux.
@@ -39,20 +40,29 @@ pub fn location(file: &OpenFile) -> Option<Path> {
     }
     let ops = file.ops()?;
     ops.owned()?;
-    Some(super::vfs().detached(Arc::new(Nameless(ops.clone()))))
+    Some(super::vfs().detached(Arc::new(Nameless::new(ops))))
 }
 
 /// The inode of a file without a name, and a filesystem of that one file.
-#[derive(Clone)]
-pub struct Nameless(Arc<dyn FileOps>);
+pub struct Nameless {
+    ops: Arc<dyn FileOps>,
+    tag: Tag,
+}
 
 impl Nameless {
+    fn new(ops: &Arc<dyn FileOps>) -> Nameless {
+        Nameless {
+            ops: ops.clone(),
+            tag: Tag::default(),
+        }
+    }
+
     pub fn ops(&self) -> &Arc<dyn FileOps> {
-        &self.0
+        &self.ops
     }
 
     fn inode(&self) -> &OwnedInode {
-        self.0
+        self.ops
             .owned()
             .expect("a location is made of an owned inode")
     }
@@ -60,7 +70,7 @@ impl Nameless {
 
 impl FileSystem for Nameless {
     fn root(&self) -> Arc<dyn Inode> {
-        Arc::new(self.clone())
+        Arc::new(Nameless::new(&self.ops))
     }
 
     fn dev(&self) -> Dev {
@@ -76,6 +86,10 @@ impl FileSystem for Nameless {
 }
 
 impl Inode for Nameless {
+    fn tag(&self) -> Option<&Tag> {
+        Some(&self.tag)
+    }
+
     fn metadata(&self) -> Metadata {
         self.inode().metadata()
     }

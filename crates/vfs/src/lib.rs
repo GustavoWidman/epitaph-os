@@ -88,11 +88,24 @@ pub type Result<T> = core::result::Result<T, Errno>;
 /// the kernel sets it to give the CPU to another task, so the holder can
 /// run and finish. Until it is set, a waiter spins.
 static RELAX: spin::Once<fn()> = spin::Once::new();
+static PAUSE: spin::Once<fn()> = spin::Once::new();
 
 /// Sets what a task waiting for a VFS lock held across I/O does between
 /// tries.
 pub fn set_relax(relax: fn()) {
     RELAX.call_once(|| relax);
+}
+
+/// Sets what a task calls after every few steps of a long way, with no lock
+/// held, to let others run whose turn it is.
+pub fn set_pause(pause: fn()) {
+    PAUSE.call_once(|| pause);
+}
+
+fn pause() {
+    if let Some(pause) = PAUSE.get() {
+        pause();
+    }
 }
 
 /// The relax strategy of the locks a filesystem call may hold while it

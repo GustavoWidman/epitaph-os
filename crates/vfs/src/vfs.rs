@@ -1176,7 +1176,10 @@ fn tell_move(moved: &Path, from: (&Path, &[u8]), to: (&Path, &[u8]), replaced: O
             (from, WatchMask::IN_MOVED_FROM),
             (to, WatchMask::IN_MOVED_TO),
         ] {
-            inotify::tell(dir.inode().identity(), event | kind, cookie, name, false);
+            let dir = &**dir.inode();
+            if inotify::hears(dir, event) {
+                inotify::tell(dir.identity(), event | kind, cookie, name, false);
+            }
         }
     }
     if let Some(replaced) = replaced {

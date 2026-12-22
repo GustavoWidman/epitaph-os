@@ -133,6 +133,7 @@ pub fn init() -> (&'static Vfs, Option<&'static str>) {
         // SAFETY: the archive was only read by the unpacking above.
         unsafe { initrd::release() };
         vfs::set_relax(relax);
+        vfs::set_pause(crate::sched::reschedule_if_needed);
         vfs::init_cpus(
             || percpu::online().iter().max().map_or(1, |last| last + 1),
             || percpu::this().id,

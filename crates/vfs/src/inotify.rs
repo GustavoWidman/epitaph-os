@@ -8,8 +8,13 @@
 //!
 //! Nearly every operation happens where nobody watches, so telling starts
 //! with one load of [`WANTED`], the events any watch wants. Only an event
-//! among them looks at who it concerns, and takes [`REGISTRY`]'s lock only
-//! when a watch is on an inode like it.
+//! among them looks at who it concerns: the [`Tag`] of an inode has the
+//! events that the watches on it want. [`REGISTRY`]'s lock is taken for
+//! those alone, so that the watches of one user cost others nothing. An
+//! object whose inode is made anew at each lookup has no tag, and the lock is
+//! taken when a watch is on another like it.
+//!
+//! Whoever goes through many watches lets go of that lock after every few.
 //!
 //! Lock order: the registry's lock comes before an instance's. Neither is
 //! held while an inode is let go of or a reader woken.
@@ -20,12 +25,13 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::ops::Bound;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use abi::{InotifyEvent, Pod, WatchMask};
 use spin::Mutex;
 
-use crate::{Dev, Errno, FileSystem, FileType, Inode, Path, Result};
+use crate::{pause, Dev, Errno, FileSystem, FileType, Inode, Path, Result};
 
 /// The limits under `/proc/sys/fs/inotify`.
 pub struct Limits {
@@ -64,7 +70,7 @@ impl Identity {
         Identity(inode.cast::<()>() as u64, 0)
     }
 
-    /// The counter of [`NEAR`] for it.
+    /// The counter of [`NEAR`] for it, if its inode has no tag.
     fn slot(self) -> &'static AtomicU32 {
         let mixed = (self.0 ^ self.1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         &NEAR[(mixed >> 56) as usize]
@@ -80,7 +86,7 @@ const KEPT: WatchMask =
 /// there whenever there is a watch at all.
 static WANTED: AtomicU32 = AtomicU32::new(0);
 
-/// How many watches are on the inodes of each slot.
+/// How many watches are on the inodes of each slot that have no tag.
 static NEAR: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
 
 /// What the two halves of a rename share.
@@ -231,6 +237,9 @@ impl After {
     }
 }
 
+/// How many watches are gone through with the registry locked.
+const BATCH: usize = 64;
+
 fn with<R>(change: impl FnOnce(&mut Registry, &mut After) -> R) -> R {
     let mut after = After::default();
     let result = change(&mut REGISTRY.lock(), &mut after);
@@ -286,10 +295,14 @@ impl Registry {
 
     fn insert(&mut self, identity: Identity, mark: Mark) {
         self.count(mark.mask | WatchMask::IN_IGNORED, true);
-        identity.slot().fetch_add(1, Ordering::Relaxed);
+        if mark.inode.tag().is_none() {
+            identity.slot().fetch_add(1, Ordering::Relaxed);
+        }
         self.user(mark.queue.user).watches += 1;
         mark.queue.state.lock().watches.insert(mark.wd, identity);
-        self.marks.entry(identity).or_default().push(mark);
+        let marks = self.marks.entry(identity).or_default();
+        marks.push(mark);
+        note(marks);
     }
 
     /// Takes the mark at `index` of those on `identity` away. With `tell`
@@ -297,11 +310,17 @@ impl Registry {
     fn remove(&mut self, identity: Identity, index: usize, tell: bool, after: &mut After) {
         let marks = self.marks.get_mut(&identity).expect("marks to take from");
         let mark = marks.remove(index);
+        match mark.inode.tag() {
+            Some(tag) if marks.is_empty() => tag.wanted.store(0, Ordering::Relaxed),
+            Some(_) => note(marks),
+            None => {
+                identity.slot().fetch_sub(1, Ordering::Relaxed);
+            }
+        }
         if marks.is_empty() {
             self.marks.remove(&identity);
         }
         self.count(mark.mask | WatchMask::IN_IGNORED, false);
-        identity.slot().fetch_sub(1, Ordering::Relaxed);
         self.user(mark.queue.user).watches -= 1;
         self.tidy(mark.queue.user);
         mark.queue.state.lock().watches.remove(&mark.wd);
@@ -369,6 +388,17 @@ impl Mark {
     }
 }
 
+/// Notes in the inode that `marks`, all there are on it, are of what they
+/// want.
+fn note(marks: &[Mark]) {
+    let Some(tag) = marks.first().and_then(|mark| mark.inode.tag()) else {
+        return;
+    };
+    let every = |all, mark: &Mark| all | mark.mask;
+    let wanted = marks.iter().fold(WatchMask::IN_IGNORED, every);
+    tag.wanted.store(wanted.0, Ordering::Relaxed);
+}
+
 /// Whether any watch wants one of `events`: all that an event costs where
 /// nobody watches.
 #[inline]
@@ -376,9 +406,12 @@ pub(crate) fn wanted(events: WatchMask) -> bool {
     WANTED.load(Ordering::Relaxed) & events.0 != 0
 }
 
-/// Whether a watch may be on the inode: it is on one of its slot.
-pub(crate) fn near(identity: Identity) -> bool {
-    identity.slot().load(Ordering::Relaxed) != 0
+/// Whether a watch on `inode` may want one of `events`.
+pub(crate) fn hears(inode: &dyn Inode, events: WatchMask) -> bool {
+    match inode.tag() {
+        Some(tag) => tag.wanted.load(Ordering::Relaxed) & events.0 != 0,
+        None => inode.identity().slot().load(Ordering::Relaxed) != 0,
+    }
 }
 
 /// `IN_ISDIR` for a directory.
@@ -391,7 +424,7 @@ pub(crate) fn kind(file_type: FileType) -> WatchMask {
 
 /// `event` happened to `inode`, whatever name it was reached by.
 pub fn inode(inode: &dyn Inode, event: WatchMask) {
-    if wanted(event) {
+    if wanted(event) && hears(inode, event) {
         tell(inode.identity(), event, 0, &[], false);
     }
 }
@@ -399,15 +432,14 @@ pub fn inode(inode: &dyn Inode, event: WatchMask) {
 /// `event` happened to entry `name` of the directory `dir`, such as that it
 /// came or went. `event` has `IN_ISDIR` if the entry is a directory.
 pub fn entry(dir: &dyn Inode, event: WatchMask, name: &[u8]) {
-    if wanted(event & !WatchMask::IN_ISDIR) {
+    if wanted(event & !WatchMask::IN_ISDIR) && hears(dir, event) {
         tell(dir.identity(), event, 0, name, false);
     }
 }
 
+/// Tells the watches on an inode that [`hears`] what happened.
+#[cold]
 pub(crate) fn tell(identity: Identity, mask: WatchMask, cookie: u32, name: &[u8], unlinked: bool) {
-    if !near(identity) {
-        return;
-    }
     let telling = Telling {
         mask,
         cookie,
@@ -433,8 +465,8 @@ pub(crate) fn released(inode: &dyn Inode) {
 
 #[cold]
 fn end_unnamed(inode: &dyn Inode) {
-    let identity = inode.identity();
-    if near(identity) && inode.metadata().nlink == 0 {
+    if hears(inode, WatchMask::IN_IGNORED) && inode.metadata().nlink == 0 {
+        let identity = inode.identity();
         with(|registry, after| registry.end(identity, WatchMask::IN_DELETE_SELF, |_| true, after));
     }
 }
@@ -443,10 +475,10 @@ fn end_unnamed(inode: &dyn Inode) {
 /// lookup of it: ends the watches on it unless something still has it
 /// open, whose end will.
 pub fn forgotten(inode: Arc<dyn Inode>) {
-    let identity = inode.identity();
-    if !wanted(WatchMask::IN_IGNORED) || !near(identity) {
+    if !wanted(WatchMask::IN_IGNORED) || !hears(&*inode, WatchMask::IN_IGNORED) {
         return;
     }
+    let identity = inode.identity();
     with(|registry, after| {
         let marks = registry.marks.get(&identity).map_or(0, Vec::len);
         // The caller's reference, and one for each mark.
@@ -463,19 +495,31 @@ pub(crate) fn unmounted(filesystem: &Arc<dyn FileSystem>) {
         return;
     }
     let address = address(filesystem);
-    with(|registry, after| {
-        let inside = |mark: &Mark| mark.filesystem == address;
-        let ending: Vec<(Identity, FileType)> = registry
-            .marks
-            .iter()
-            .filter(|(_, marks)| marks.iter().any(inside))
-            .map(|(&identity, marks)| (identity, marks[0].inode.metadata().file_type))
-            .collect();
-        for (identity, file_type) in ending {
-            let last = WatchMask::IN_UNMOUNT | kind(file_type);
-            registry.end(identity, last, inside, after);
+    let inside = |mark: &Mark| mark.filesystem == address;
+    let mut last = Bound::Unbounded;
+    loop {
+        let is_over = with(|registry, after| {
+            let rest = registry.marks.range((last, Bound::Unbounded));
+            let mut is_over = true;
+            let mut ending = Vec::new();
+            for (&identity, marks) in rest.take(BATCH) {
+                is_over = false;
+                last = Bound::Excluded(identity);
+                if marks.iter().any(inside) {
+                    ending.push((identity, marks[0].inode.metadata().file_type));
+                }
+            }
+            for (identity, file_type) in ending {
+                let last = WatchMask::IN_UNMOUNT | kind(file_type);
+                registry.end(identity, last, inside, after);
+            }
+            is_over
+        });
+        if is_over {
+            return;
         }
-    });
+        pause();
+    }
 }
 
 fn address(filesystem: &Arc<dyn FileSystem>) -> usize {
@@ -540,6 +584,7 @@ impl Instance {
                     false => wanted,
                 };
                 let (new, wd) = (mark.mask, mark.wd);
+                note(marks);
                 registry.count(new, true);
                 registry.count(old, false);
                 return Ok(wd);
@@ -623,26 +668,34 @@ impl Instance {
     /// What `/proc/<pid>/fdinfo` shows: a line for each watch, the newest
     /// first.
     pub fn fdinfo(&self) -> String {
-        let marks: Vec<(i32, WatchMask, Dev, Arc<dyn Inode>)> = with(|registry, _| {
-            let state = self.queue.state.lock();
-            let newest_first = state.watches.iter().rev();
-            newest_first
-                .map(|(&wd, &identity)| {
-                    let mark = &registry.marks[&identity][registry.index(identity, &self.queue)];
-                    (wd, mark.mask, mark.dev, mark.inode.clone())
-                })
-                .collect()
-        });
         let mut text = String::new();
-        for (wd, mask, dev, inode) in marks {
-            let ino = inode.metadata().ino;
-            let dev = u64::from(dev.major) << 20 | u64::from(dev.minor);
-            text += &format!(
-                "inotify wd:{wd:x} ino:{ino:x} sdev:{dev:x} mask:{:x} ignored_mask:0 \n",
-                mask.0
-            );
+        let mut last = Bound::Unbounded;
+        loop {
+            let some: Vec<(i32, WatchMask, Dev, Arc<dyn Inode>)> = with(|registry, _| {
+                let state = self.queue.state.lock();
+                let rest = state.watches.range((Bound::Unbounded, last)).rev();
+                rest.take(BATCH)
+                    .map(|(&wd, &identity)| {
+                        let index = registry.index(identity, &self.queue);
+                        let mark = &registry.marks[&identity][index];
+                        (wd, mark.mask, mark.dev, mark.inode.clone())
+                    })
+                    .collect()
+            });
+            let Some(&(oldest, ..)) = some.last() else {
+                return text;
+            };
+            last = Bound::Excluded(oldest);
+            for (wd, mask, dev, inode) in some {
+                let ino = inode.metadata().ino;
+                let dev = u64::from(dev.major) << 20 | u64::from(dev.minor);
+                text += &format!(
+                    "inotify wd:{wd:x} ino:{ino:x} sdev:{dev:x} mask:{:x} ignored_mask:0 \n",
+                    mask.0
+                );
+            }
+            pause();
         }
-        text
     }
 }
 
@@ -659,14 +712,24 @@ impl Registry {
 
 impl Drop for Instance {
     fn drop(&mut self) {
-        with(|registry, after| {
-            let watches = core::mem::take(&mut self.queue.state.lock().watches);
-            for identity in watches.into_values() {
-                let index = registry.index(identity, &self.queue);
-                registry.remove(identity, index, false, after);
+        loop {
+            let is_over = with(|registry, after| {
+                for _ in 0..BATCH {
+                    let first = self.queue.state.lock().watches.values().next().copied();
+                    let Some(identity) = first else {
+                        registry.user(self.queue.user).instances -= 1;
+                        registry.tidy(self.queue.user);
+                        return true;
+                    };
+                    let index = registry.index(identity, &self.queue);
+                    registry.remove(identity, index, false, after);
+                }
+                false
+            });
+            if is_over {
+                return;
             }
-            registry.user(self.queue.user).instances -= 1;
-            registry.tidy(self.queue.user);
-        });
+            pause();
+        }
     }
 }

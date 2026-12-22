@@ -22,7 +22,7 @@ use abi::{Errno, MqAttr, OpenFlags, Siginfo, WatchMask};
 use cred::{Capability, Cred, UserNs, OVERFLOW_ID};
 use vfs::{
     inotify, Dev, DirEntry, FileOps, FileSystem, FileType, Inode, Metadata, NewNode, NodeKind,
-    OpenFile, PollEvents, PollHead, RenameMode, Result, SetAttr,
+    OpenFile, PollEvents, PollHead, RenameMode, Result, SetAttr, Tag,
 };
 
 use super::Limit;
@@ -180,6 +180,10 @@ impl Root {
 }
 
 impl Inode for Root {
+    fn tag(&self) -> Option<&Tag> {
+        Some(self.attributes.tag())
+    }
+
     fn metadata(&self) -> Metadata {
         self.attributes
             .metadata(ROOT_INO, FileType::Directory, Dev::default())
@@ -481,6 +485,10 @@ pub fn descriptor_closed(file: &OpenFile) {
 }
 
 impl Inode for Queue {
+    fn tag(&self) -> Option<&Tag> {
+        Some(self.attributes.tag())
+    }
+
     fn metadata(&self) -> Metadata {
         Metadata {
             nlink: !self.unlinked.load(Ordering::Relaxed) as u32,
