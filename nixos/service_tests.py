@@ -87,7 +87,9 @@ class Tests(Words):
         """The offset or length of a substring."""
         if writes(expr):
             raise Keep("assignment in a substring expression")
-        return self.arithmetic_span(expr, expr["Pos"]["Offset"], expr["End"]["Offset"])
+        text = self.arithmetic_span(expr, expr["Pos"]["Offset"], expr["End"]["Offset"])
+        self.evaluated(text)
+        return text
 
     def arithmetic_span(self, expr, at, stop):
         """Bash expands an expression in place and keeps its spacing."""

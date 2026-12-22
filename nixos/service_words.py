@@ -12,12 +12,25 @@ PARAMETER_OPS = ("length", ":-", "-", ":=", "=", ":+", "+", ":?", "?", "#", "##"
                  "^", "^^", ",", ",,", ":", "::")
 
 
+def constant_arithmetic(expr):
+    """Whether arithmetic has no names or expansions."""
+    if expr.get("Type") == "Word":
+        return all(part["Type"] == "Lit" and part["Value"].isdigit() for part in expr["Parts"])
+    return all(constant_arithmetic(expr[side]) for side in ("X", "Y") if side in expr)
+
+
+def evaluates(node):
+    """Whether an expansion evaluates arithmetic, which can read and write
+    any name through the values of its operands."""
+    return node.get("Type") == "ArithmExp" or not all(map(constant_arithmetic, node.get("Slice", {}).values()))
+
+
 def mutates(node):
     if isinstance(node, list):
         return any(map(mutates, node))
     if not isinstance(node, dict):
         return False
-    return (node.get("Type") == "ArithmExp" or node.get("Op") in (":=", "=") and "Type" not in node
+    return (evaluates(node) or node.get("Op") in (":=", "=") and "Type" not in node
             or any(map(mutates, node.values())))
 
 
@@ -35,7 +48,7 @@ def reads(node, names):
         return any(reads(child, names) for child in node)
     if not isinstance(node, dict):
         return False
-    return (node.get("Type") == "ArithmExp" or node.get("Param", {}).get("Value") in names
+    return (evaluates(node) or node.get("Param", {}).get("Value") in names
             or any(reads(child, names) for child in node.values()))
 
 
