@@ -24,6 +24,7 @@ pub(crate) const TESTS: &[Test] = &[
     ("hid_without_input", hid_without_input),
     ("silent_device", silent_device),
     ("stop_before_start", stop_before_start),
+    ("dropped_report", dropped_report),
     ("stuck_disk", stuck_disk),
     ("unready_slot", unready_slot),
 ];
@@ -785,6 +786,21 @@ fn unready_slot() -> TestResult {
     };
     let found = (0..5).any(|_| machine.serve(has_disk));
     check(found, "the card in the second slot is missing")
+}
+
+/// A report that nobody waits for any more does not go to the memory that
+/// was there for it.
+fn dropped_report() -> TestResult {
+    let mut machine = Machine::start([Some(Gadget::hid([1, 1], &[])), None]).map_err(reason)?;
+    machine.serve(|_| true);
+    let device = machine.bus.devices.first_mut().ok_or("no device")?;
+    let keyboard = device.hid.pop().ok_or("no keyboard")?;
+    keyboard.remove();
+    machine.report(0, &[0, 0, 4, 0, 0, 0, 0, 0]);
+    sched::sleep(Duration::from_millis(20));
+    check(!machine.bus.host.dead(), "the controller was given up")?;
+    let has_it = !Machine::is_heard(0)(&machine.controller.lock());
+    check(has_it, "the device wrote to memory that is free")
 }
 
 fn reason(error: Error) -> &'static str {
