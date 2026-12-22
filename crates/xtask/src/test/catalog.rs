@@ -113,6 +113,11 @@ pub(crate) enum Image {
     /// A disk with gdb and strace, whose `/init` runs the tests under
     /// `userspace/tests/debug`.
     Debug,
+    /// A disk with programs that use the firmware, whose `/init` runs the
+    /// tests under `userspace/tests/firmware`. Both kernels start through the
+    /// firmware, and then once more with what it remembers, for
+    /// [`RESTART_TEST`] and [`FULL_STORE_TEST`].
+    Firmware,
     /// The units of `userspace/tests/services` under Epitaph's service
     /// manager, which is the `/init` of the image. One of them runs the
     /// tests beside them.
@@ -142,7 +147,7 @@ pub(crate) enum Image {
 }
 
 impl Image {
-    const ALL: [Self; 33] = [
+    const ALL: [Self; 34] = [
         Self::Ktest,
         Self::User,
         Self::Rust,
@@ -165,6 +170,7 @@ impl Image {
         Self::Apps,
         Self::Xfstests,
         Self::Debug,
+        Self::Firmware,
         Self::Services,
         Self::Nixos,
         Self::NixosBeside,
@@ -202,6 +208,7 @@ impl Image {
             Self::Apps => "apps",
             Self::Xfstests => "xfstests",
             Self::Debug => "debug",
+            Self::Firmware => "firmware",
             Self::Services => "services",
             Self::Nixos => System::Epitaph.suite(),
             Self::NixosBeside => "nixos-beside",
@@ -242,6 +249,7 @@ impl Image {
             Self::Apps => Some("apps"),
             Self::Xfstests => Some("xfstests"),
             Self::Debug => Some("debug"),
+            Self::Firmware => Some("firmware"),
             Self::Services => Some("services"),
             Self::NixosBeside | Self::NixosFallback | Self::NixosMixed | Self::NixosMixedBash => {
                 Some(System::Epitaph.suite())
@@ -310,6 +318,7 @@ impl Image {
             | Self::Hello
             | Self::Apps
             | Self::Debug
+            | Self::Firmware
             | Self::Nixos
             | Self::NixosBeside
             | Self::NixosFallback
@@ -331,9 +340,12 @@ impl Image {
     pub(crate) fn boot_timeout(self) -> Duration {
         match self {
             Self::User => Duration::from_secs(180),
-            Self::Disk | Self::Cairn | Self::Store | Self::Nixos | Self::NixosSystemd => {
-                Duration::from_secs(120)
-            }
+            Self::Disk
+            | Self::Cairn
+            | Self::Store
+            | Self::Firmware
+            | Self::Nixos
+            | Self::NixosSystemd => Duration::from_secs(120),
             Self::Hello => Duration::from_secs(660),
             Self::Xfstests => XFSTESTS_DEADLINE + Duration::from_secs(60),
             Self::Apps | Self::Server | Self::ServerEpitaph | Self::Swap => {
@@ -352,7 +364,7 @@ impl Image {
         match self {
             Self::Store => Duration::from_secs(20),
             Self::Pressure => Duration::from_secs(30),
-            Self::Swap => Duration::from_secs(60),
+            Self::Swap | Self::Firmware => Duration::from_secs(60),
             Self::Hello => Duration::from_secs(600),
             Self::Xfstests => XFSTESTS_DEADLINE,
             Self::Apps | Self::Server | Self::ServerEpitaph => Duration::from_secs(60),
@@ -401,9 +413,12 @@ impl Image {
             | Self::UsbNet
             | Self::Bench => Some(disk_image_path(target)),
             Self::Cairn => Some(RootFs::Cairn.image_path(target)),
-            Self::Store | Self::Hello | Self::Apps | Self::Xfstests | Self::Debug => {
-                Some(store_image_path(target, self.as_str()))
-            }
+            Self::Store
+            | Self::Hello
+            | Self::Apps
+            | Self::Xfstests
+            | Self::Debug
+            | Self::Firmware => Some(store_image_path(target, self.as_str())),
             Self::Nixos | Self::NixosBeside | Self::NixosFallback => {
                 Some(nixos::disk_path(target, System::Epitaph))
             }
@@ -463,6 +478,7 @@ impl Image {
             Self::Apps => &["apps::fsck"],
             Self::Xfstests => &["xfstests::fsck"],
             Self::Debug => &["debug::fsck"],
+            Self::Firmware => &["firmware::fsck"],
             Self::Services => &[SHUTDOWN_TEST, CONSOLE_TEST],
             Self::Nixos => &["nixos::fsck"],
             Self::NixosBeside => &["nixos::beside_disk"],
@@ -994,6 +1010,12 @@ impl BootKind {
     }
 }
 
+/// This test takes all the room of the firmware's variables.
+pub(super) const FULL_STORE_TEST: &str = "firmware::full";
+
+/// This test leaves a variable for itself on the next boot.
+pub(super) const RESTART_TEST: &str = "firmware::restart";
+
 /// This test boots with the display as its only console.
 pub(super) const SCREEN_PANIC: &str = "console::screen_panic";
 
@@ -1056,6 +1078,8 @@ pub(crate) struct Boot<'a> {
 pub(crate) struct Variant {
     /// Reused across the two journal boots.
     pub(super) journal: Option<PathBuf>,
+    /// The variables of the firmware, if they are to outlive the boot.
+    pub(super) firmware_vars: Option<PathBuf>,
     /// Epitaph's image, if not the one built for the boot's kind.
     pub(crate) image: Option<PathBuf>,
     /// More for the kernel's command line.
@@ -1216,6 +1240,8 @@ pub(crate) struct Suites {
     pub(crate) xfstests: Vec<UserTest>,
     /// The scripts of `userspace/tests/debug`.
     pub(crate) debug: Vec<UserTest>,
+    /// The scripts of `userspace/tests/firmware`.
+    pub(crate) firmware: Vec<UserTest>,
     /// The scripts of `userspace/tests/nixos`.
     pub(crate) nixos: Vec<UserTest>,
     /// The scripts of `userspace/tests/server`.
@@ -1260,6 +1286,7 @@ impl Suites {
             apps: suite(None, &dir.join("apps"))?,
             xfstests: suite(None, &dir.join("xfstests"))?,
             debug: suite(None, &dir.join("debug"))?,
+            firmware: suite(None, &dir.join("firmware"))?,
             nixos: suite(None, &dir.join("nixos"))?,
             server: suite(None, &dir.join("server"))?,
             server_epitaph: suite(None, &dir.join("server-epitaph"))?,
@@ -1280,6 +1307,7 @@ impl Suites {
             Image::Apps => &self.apps,
             Image::Xfstests => &self.xfstests,
             Image::Debug => &self.debug,
+            Image::Firmware => &self.firmware,
             Image::Services => &self.services,
             Image::Nixos | Image::NixosSystemd => &self.nixos,
             Image::Server => &self.server,

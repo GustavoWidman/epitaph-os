@@ -55,6 +55,7 @@ enum Initramfs {
     Rust,
     Nix,
     Disk,
+    Firmware,
     Services,
 }
 
@@ -68,6 +69,9 @@ fn parts(kernel: Kernel, kind: BootKind) -> (KernelBuild, Initramfs) {
         BootKind::Image(Image::Rust) => (KernelBuild::Default, Initramfs::Rust),
         BootKind::Image(Image::Nix) => (KernelBuild::Default, Initramfs::Nix),
         BootKind::Image(Image::Services) => (KernelBuild::Default, Initramfs::Services),
+        BootKind::Image(Image::Firmware) if kernel == Kernel::Linux => {
+            (KernelBuild::Default, Initramfs::Firmware)
+        }
         BootKind::Image(
             Image::Disk
             | Image::Cairn
@@ -87,6 +91,7 @@ fn parts(kernel: Kernel, kind: BootKind) -> (KernelBuild, Initramfs) {
             | Image::Apps
             | Image::Xfstests
             | Image::Debug
+            | Image::Firmware
             | Image::Nixos
             | Image::NixosBeside
             | Image::NixosFallback
@@ -127,6 +132,7 @@ pub(crate) fn initramfs_path(target: Target, kernel: Kernel, kind: BootKind) -> 
         (Initramfs::Rust, _) => test_initramfs_path(target, "rust"),
         (Initramfs::Nix, _) => test_initramfs_path(target, "nix"),
         (Initramfs::Services, _) => test_initramfs_path(target, "services"),
+        (Initramfs::Firmware, _) => test_initramfs_path(target, "firmware-linux"),
         (Initramfs::Disk, Kernel::Linux) => test_initramfs_path(target, "disk-linux"),
         (Initramfs::Disk, Kernel::Epitaph) => test_initramfs_path(target, "disk"),
     })
@@ -141,6 +147,7 @@ pub(crate) fn image_path(target: Target, kind: BootKind) -> PathBuf {
         Initramfs::Rust => "rust",
         Initramfs::Nix => "nix",
         Initramfs::Disk => "disk",
+        Initramfs::Firmware => "firmware",
         Initramfs::Services => "services",
     };
     test_dir(target).join(format!("{}-{initramfs}.img", kernel.as_str()))
@@ -254,7 +261,7 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
         .into_iter()
         .filter(|&system| uses(nixos::disk_path(target, system)))
         .collect();
-    let (user, nix, disk, store, hello, apps, xfstests, debug, services) = (
+    let (user, nix, disk, store, hello, apps, xfstests, debug, firmware, services) = (
         needs(Initramfs::User, None),
         needs(Initramfs::Nix, None),
         uses(RootFs::Ext4.image_path(target)) || uses(RootFs::Cairn.image_path(target)),
@@ -263,6 +270,7 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
         uses(store_image_path(target, "apps")),
         uses(store_image_path(target, "xfstests")),
         uses(store_image_path(target, "debug")),
+        uses(store_image_path(target, "firmware")),
         needs(Initramfs::Services, None),
     );
     let rust = needs(Initramfs::Rust, None);
@@ -275,6 +283,7 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
         || apps
         || xfstests
         || debug
+        || firmware
         || services
         || !systems.is_empty()
     {
@@ -590,6 +599,20 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
                 &nix_store::fetch(target.debug_env())?,
             )?;
         }
+        if firmware {
+            build_store_disk(
+                target,
+                Image::Firmware.as_str(),
+                Image::Firmware.test_deadline(),
+                &runner,
+                &files(&suites.firmware, &binaries),
+                &[(
+                    "firmware/lib.py".to_string(),
+                    userspace_dir().join("firmware/lib/lib.py"),
+                )],
+                &nix_store::fetch(target.firmware_env())?,
+            )?;
+        }
         if store || hello {
             let lib = userspace_dir().join("store/lib");
             let mut programs = ["setup.sh", "run.nix", "bridge.sh"]
@@ -634,6 +657,11 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
     if needs(Initramfs::Disk, Some(Kernel::Linux)) {
         let modules = linux_modules::modules(target, &linux_modules::disk(target))?;
         build_disk_initramfs(target, "disk-linux", &modules)?;
+    }
+    if needs(Initramfs::Firmware, None) {
+        let wanted = [&linux_modules::disk(target)[..], &["efivarfs"]].concat();
+        let modules = linux_modules::modules(target, &wanted)?;
+        build_disk_initramfs(target, "firmware-linux", &modules)?;
     }
     if needs(Initramfs::Disk, Some(Kernel::Epitaph)) {
         build_disk_initramfs(target, "disk", &[])?;
