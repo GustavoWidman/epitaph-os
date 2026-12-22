@@ -43,6 +43,7 @@ use crate::{
     percpu::{self, MAX_CPUS},
     smp,
     sync::IrqSpinLock,
+    trial,
 };
 
 /// Pages one flush names one by one; more flush the whole TLB.
@@ -488,11 +489,12 @@ fn shoot(scope: Scope, pages: Pages, action: Action) {
     }
 }
 
-/// Serves the shootdowns other CPUs sent this one, and stops if one of them
-/// failed. The IPI handler calls it, and so does every loop that spins with
-/// interrupts masked.
+/// Serves the shootdowns other CPUs sent this one, stops if one of them
+/// failed, and resets the machine if its time is up. The IPI handler calls it,
+/// and so does every loop that spins with interrupts masked.
 pub fn poll() {
     fatal::stop_if_asked();
+    trial::look();
     let tlb = &percpu::this().tlb;
     if tlb.pending.load(Ordering::Relaxed) == 0 {
         return;

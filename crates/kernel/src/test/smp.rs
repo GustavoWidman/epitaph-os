@@ -13,7 +13,7 @@ use core::{
 use super::{check, sched::Join, Test, TestResult};
 use crate::{
     arch::{Arch, Cpu, CurrentArch, Platform},
-    irq,
+    console, irq,
     mm::{
         frame,
         paging::{self, PageFlags},
@@ -50,6 +50,38 @@ pub(super) const TESTS: &[Test] = &[
     ("work_stealing", work_stealing),
     ("interrupt_stack", interrupt_stack),
 ];
+
+/// Has every CPU wait with its interrupts masked for a lock that is taken.
+pub(super) fn hang() -> ! {
+    static LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
+    static HELD: AtomicBool = AtomicBool::new(false);
+    static WAITING: AtomicUsize = AtomicUsize::new(0);
+    let me = percpu::this().id;
+    for cpu in percpu::online().iter().filter(|&cpu| cpu != me) {
+        let spawned = sched::spawn_on("hang", only(cpu), || {
+            CurrentArch::cpu().disable_interrupts();
+            // The first to come must not find the lock free.
+            while !HELD.load(Ordering::Acquire) {
+                spin_loop();
+            }
+            WAITING.fetch_add(1, Ordering::AcqRel);
+            drop(LOCK.lock());
+        });
+        spawned.expect("no memory for a thread");
+    }
+    let _held = LOCK.lock();
+    HELD.store(true, Ordering::Release);
+    let others = percpu::online().0.count_ones() as usize - 1;
+    while WAITING.load(Ordering::Acquire) < others {
+        spin_loop();
+    }
+    {
+        let _console = console::hold();
+        console::print_unlocked(format_args!("every CPU waits for a lock\n"));
+    }
+    drop(LOCK.lock());
+    unreachable!("the lock was free")
+}
 
 fn only(cpu: usize) -> CpuSet {
     CpuSet(1 << cpu)

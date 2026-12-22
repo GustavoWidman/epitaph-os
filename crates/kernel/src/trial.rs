@@ -5,8 +5,10 @@
 //! the system it ran before.
 //!
 //! The reset comes from the timer interrupt, so it needs no task to run,
-//! PID 1 least of all. It syncs nothing. A service manager that wants a
-//! clean end restarts the machine before the time is up.
+//! PID 1 least of all. A CPU that waits for another one with its interrupts
+//! masked looks at the time itself, as all of them may hang like that. The
+//! reset syncs nothing. A service manager that wants a clean end restarts the
+//! machine before the time is up.
 
 use alloc::{format, string::String, sync::Arc};
 use core::{
@@ -15,7 +17,7 @@ use core::{
 };
 
 use crate::{
-    cmdline, console, fatal, power,
+    cmdline, console, fatal, percpu, power,
     sched::timer::{self, Expiry, TimerKey},
     time::{self, Instant},
 };
@@ -28,16 +30,44 @@ struct Deadline(Instant);
 
 impl Expiry for Deadline {
     fn expire(self: Arc<Self>, _: TimerKey) {
-        if DEADLINE.load(Ordering::Relaxed) != self.0.as_nanos() {
-            return;
-        }
-        fatal::stop_others();
-        let _console = console::hold();
-        console::print_unlocked(format_args!(
-            "Epitaph resets, as nobody confirmed this boot in time\n"
-        ));
-        power::reset()
+        end(self.0.as_nanos());
     }
+}
+
+/// How often a CPU comes to [`look`] before it reads the clock, which takes
+/// longer than a turn of the loops that do.
+const TURNS: u32 = 1024;
+
+/// Resets the machine if its time is up. Every loop calls it that spins with
+/// interrupts masked.
+#[inline]
+pub(crate) fn look() {
+    let deadline = DEADLINE.load(Ordering::Relaxed);
+    if deadline == 0 {
+        return;
+    }
+    let looks = &percpu::this().looks;
+    let turn = looks.load(Ordering::Relaxed).wrapping_add(1);
+    looks.store(turn, Ordering::Relaxed);
+    if turn.is_multiple_of(TURNS) && time::since_boot() >= deadline {
+        end(deadline);
+    }
+}
+
+/// Resets the machine if `deadline` is still the one. A single CPU gets to do
+/// that, and only once, as the end itself waits for locks.
+#[cold]
+fn end(deadline: u64) {
+    let is_mine = DEADLINE.compare_exchange(deadline, 0, Ordering::Relaxed, Ordering::Relaxed);
+    if is_mine.is_err() {
+        return;
+    }
+    fatal::stop_others();
+    let _console = console::hold();
+    console::print_unlocked(format_args!(
+        "Epitaph resets, as nobody confirmed this boot in time\n"
+    ));
+    power::reset()
 }
 
 /// Takes `epitaph.trial=` from the command line, and says whether this boot
