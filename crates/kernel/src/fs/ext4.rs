@@ -773,8 +773,8 @@ impl Shared {
     /// Writes back every file with dirty pages or times, and waits for the
     /// writebacks others have in flight.
     fn write_back_all(&self) -> Result<(), Errno> {
-        let nodes: Vec<Arc<Node>> = self.dirty.lock().values().cloned().collect();
-        self.write_back_files(&nodes)
+        let files: Vec<u32> = self.dirty.lock().keys().copied().collect();
+        self.write_back_files(&files)
     }
 
     /// Has the flusher write the file `ino` back now.
@@ -783,17 +783,24 @@ impl Shared {
         self.flusher.wake_all();
     }
 
-    /// Writes back `nodes`, which are in inode order.
+    /// Writes back those of `files`, which are in order, that are still dirty.
     ///
     /// The files go in waves, each file's data sent before the wave waits
     /// for any, so their writes reach the disk together. A wave holds its
     /// files' writeback locks, taken in inode order like every other
-    /// holder of more than one.
-    fn write_back_files(&self, nodes: &[Arc<Node>]) -> Result<(), Errno> {
+    /// holder of more than one. It holds no file of a later wave, which may
+    /// lose its last name meanwhile: a commit then frees it unwritten.
+    fn write_back_files(&self, files: &[u32]) -> Result<(), Errno> {
         let mut result = Ok(());
-        for wave in nodes.chunks(WRITEBACK_WAVE) {
+        for wave in files.chunks(WRITEBACK_WAVE) {
+            let wave: Vec<Arc<Node>> = {
+                let dirty = self.dirty.lock();
+                wave.iter()
+                    .filter_map(|ino| dirty.get(ino).cloned())
+                    .collect()
+            };
             let mut pending = Vec::with_capacity(wave.len());
-            for node in wave {
+            for node in wave.iter().filter(|node| !self.is_lost(node)) {
                 match node.start_write_back() {
                     Ok(Some(started)) => pending.push(started),
                     Ok(None) => {}
@@ -807,6 +814,15 @@ impl Shared {
             }
         }
         result
+    }
+
+    /// Whether nobody can read the file of `node` any more, which has no name
+    /// and which nothing holds but the caller. It stays listed as dirty, for
+    /// one who opens it by its handle before a commit frees it.
+    fn is_lost(&self, node: &Arc<Node>) -> bool {
+        let nodes = self.nodes.lock();
+        let listed = nodes.contains_key(&node.ino) && self.dirty.lock().contains_key(&node.ino);
+        listed && node.raw.lock().links == 0 && Arc::strong_count(node) == 3
     }
 
     /// Commits when the transaction nears what the journal holds, or has the
@@ -1158,14 +1174,8 @@ fn flusher(shared: Arc<Shared>) {
             continue;
         }
         if !commit {
-            let nodes: Vec<Arc<Node>> = {
-                let dirty = shared.dirty.lock();
-                soon.iter()
-                    .filter_map(|ino| dirty.get(ino).cloned())
-                    .collect()
-            };
             // An error is the file's next `fsync`'s to tell.
-            let _ = shared.write_back_files(&nodes);
+            let _ = shared.write_back_files(&Vec::from_iter(soon));
             continue;
         }
         if let Err(err) = shared.sync() {
@@ -1307,13 +1317,17 @@ pub fn write_back_of(account: Option<&Account>) {
         if shared.read_only.load(Ordering::Relaxed) {
             continue;
         }
-        let dirty: Vec<Arc<Node>> = {
+        let dirty: Vec<u32> = {
             let dirty = shared.dirty.lock();
-            let mine = dirty.values().filter(|node| node.pages.has_of(account));
-            mine.cloned().collect()
+            let mine = dirty.iter().filter(|(_, node)| node.pages.has_of(account));
+            mine.map(|(&ino, _)| ino).collect()
         };
         // An error is the file's next `fsync`'s to tell.
         let _ = shared.write_back_files(&dirty);
+        // It leaves out a file that a commit frees with its pages.
+        if shared.any_doomed() {
+            let _ = shared.commit();
+        }
     }
 }
 
