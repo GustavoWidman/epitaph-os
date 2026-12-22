@@ -36,7 +36,10 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
-use crate::{block, cmdline, console::print_unlocked, kprintln, power, profile, time, usb};
+use crate::{
+    block, cmdline, console::print_unlocked, kprintln, netdev::virtio_net, power, profile, time,
+    usb,
+};
 
 pub(crate) type TestResult = Result<(), &'static str>;
 pub(crate) type Test = (&'static str, fn() -> TestResult);
@@ -62,6 +65,7 @@ const SUITES: &[(&str, &[Test])] = &[
     ("disks", disks::TESTS),
     ("dma", dma::TESTS),
     ("net", net::TESTS),
+    ("virtio_net", virtio_net::test::TESTS),
     ("unix", unix::TESTS),
     ("usb", usb::TESTS),
     ("console", console::TESTS),
