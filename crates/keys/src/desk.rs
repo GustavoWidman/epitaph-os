@@ -729,6 +729,21 @@ impl Desk<'_> {
         Ok((key.kind(), data))
     }
 
+    /// What a `user` or `logon` key of this description in the thread's
+    /// keyrings holds, for the kernel to use: `ENOKEY` if there is none.
+    /// Nothing here lets the thread see it, so it need not be allowed to
+    /// read the key, only to find it.
+    pub fn payload(&mut self, kind: &[u8], description: &[u8]) -> Result<Vec<u8>> {
+        let kind = match KeyType::named(kind) {
+            Some(kind @ (KeyType::User | KeyType::Logon)) => kind,
+            _ => return Err(Errno::EINVAL),
+        };
+        let serial = self.request(kind.name().as_bytes(), description, None, false)?;
+        let key = self.find(serial, Missing::Fail, Need::Search)?.key;
+        let body = key.body.lock();
+        Ok(body.payload.clone())
+    }
+
     /// Whether the thread may change what is not its own.
     fn rules(&self) -> bool {
         self.cred.capable(Capability::SysAdmin)

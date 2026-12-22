@@ -110,6 +110,27 @@ fn keys_are_added_found_and_changed() {
     assert_eq!(child.read(key).as_deref(), Ok("other"));
 }
 
+/// The kernel gets what no program may read, but only for a thread that finds
+/// the key.
+#[test]
+fn the_kernel_uses_the_keys_that_a_thread_finds() {
+    let keys = Keys::new();
+    let mut one = Thread::new(&keys, 1000);
+    for kind in [&b"logon"[..], b"user"] {
+        let secret = b"secret".to_vec();
+        let mut at = one.at();
+        at.add(kind, Some(b"disk:x"), secret, SESSION).unwrap();
+        assert_eq!(at.payload(kind, b"disk:x").as_deref(), Ok(&b"secret"[..]));
+        assert_eq!(at.payload(kind, b"disk:y"), Err(Errno::ENOKEY));
+        drop(at);
+        let mut other = Thread::new(&keys, 1001);
+        assert_eq!(other.at().payload(kind, b"disk:x"), Err(Errno::ENOKEY));
+    }
+    for kind in [&b"keyring"[..], b"nothing"] {
+        assert_eq!(one.at().payload(kind, b"disk:x"), Err(Errno::EINVAL));
+    }
+}
+
 #[test]
 fn threads_have_the_keyrings_they_ask_for() {
     let keys = Keys::new();
