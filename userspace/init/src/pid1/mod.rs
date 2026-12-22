@@ -47,7 +47,7 @@ use std::time::SystemTime;
 use unit::config::exec::{DirectoryKind, Stream as Output};
 use unit::config::{Condition, EmergencyAction, JobMode};
 use unit::dynamic::DynamicUsers;
-use unit::journal::{Identity, Journal};
+use unit::journal::{Identity, Journal, SourceTime};
 use unit::journalctl::Reading;
 use unit::load::snapshot::Snapshot;
 use unit::load::{Loader, SEARCH_PATH};
@@ -90,6 +90,9 @@ const STREAMS: Limits = Limits {
 };
 /// How many notifications are read before the others get their turn.
 const NOTIFICATIONS: usize = 64;
+/// How many are read at most to find those from before a moment: more than
+/// the socket holds, in case the clock is set back meanwhile.
+const EARLIER_NOTIFICATIONS: usize = 1 << 16;
 /// How many ended children are taken in at a time.
 const EXITS: usize = 256;
 /// How many connections a listener takes before the others get their turn.
@@ -209,8 +212,6 @@ struct Init {
     children: HashMap<Pid, UnitId>,
     /// Whether more children may have ended than were taken in.
     unreaped: bool,
-    /// How many notifications the socket holds at most.
-    notify_queue: usize,
     utmp: HashMap<Pid, [u8; 4]>,
     cgroups: Cgroups,
     /// Where each group is in the event loop.
@@ -365,7 +366,6 @@ impl Init {
             events: VecDeque::new(),
             children: HashMap::new(),
             unreaped: false,
-            notify_queue: setup::datagram_queue(),
             utmp: HashMap::new(),
             cgroups: Cgroups::default(),
             groups: HashMap::new(),
@@ -489,6 +489,7 @@ impl Init {
         let notify = sockets::unix(NOTIFY, libc::SOCK_DGRAM)?;
         fs::set_permissions(NOTIFY, PermissionsExt::from_mode(0o777))?;
         sys::set_option(&notify, libc::SOL_SOCKET, libc::SO_PASSCRED, 1)?;
+        let _ = sys::set_option(&notify, libc::SOL_SOCKET, libc::SO_TIMESTAMP, 1);
         self.add(Source::Notify(notify))?;
         let endpoints = Endpoints::open()?;
         self.add(Source::Syslog(endpoints.syslog))?;
@@ -844,7 +845,7 @@ impl Init {
             }
             Source::Notify(fd) => {
                 for _ in 0..NOTIFICATIONS {
-                    if !self.read_notification(fd) {
+                    if self.read_notification(fd).is_none() {
                         break;
                     }
                 }
@@ -1132,8 +1133,10 @@ impl Init {
     }
 
     /// Takes in the notifications that are there by now. Those that others
-    /// go on sending meanwhile wait for their turn.
+    /// go on sending meanwhile wait for their turn. How many the socket holds
+    /// is up to the kernel, so the time at which each came tells them apart.
     fn hear_notifications(&mut self) {
+        let now = sys::clock().realtime;
         let notify = |(token, source): (&u64, &Source)| {
             matches!(source, Source::Notify(_)).then_some(*token)
         };
@@ -1144,9 +1147,11 @@ impl Init {
             return;
         };
         if let Source::Notify(fd) = &source {
-            for _ in 0..self.notify_queue {
-                if !self.read_notification(fd) {
-                    break;
+            for _ in 0..EARLIER_NOTIFICATIONS {
+                match self.read_notification(fd) {
+                    Some(SourceTime::Socket(time)) if time > now => break,
+                    Some(_) => {}
+                    None => break,
                 }
             }
         }
@@ -1185,21 +1190,21 @@ impl Init {
         }
     }
 
-    /// Takes one message of `sd_notify(3)`. Returns whether there was one.
-    fn read_notification(&mut self, fd: &OwnedFd) -> bool {
+    /// Takes one message of `sd_notify(3)`. Returns when it came, if there
+    /// was one.
+    fn read_notification(&mut self, fd: &OwnedFd) -> Option<SourceTime> {
         let mut buffer = [0; 4096];
-        let Ok(message) = sys::receive(fd, &mut buffer) else {
-            return false;
-        };
+        let message = sys::receive(fd, &mut buffer).ok()?;
+        let time = message.source;
         let text = String::from_utf8_lossy(&buffer[..message.length]).into_owned();
         let Some(sender) = message.sender else {
-            return true;
+            return Some(time);
         };
         let pid = sender.pid;
         let name = unit_behind(&self.children, &self.manager, pid);
         let unit = name.as_ref().and_then(|name| self.manager.find(name));
         let (Some(unit), Some(name)) = (unit, name) else {
-            return true;
+            return Some(time);
         };
         let descriptors = message.descriptors;
         let mut message = Notification::parse(&text);
@@ -1215,7 +1220,7 @@ impl Init {
             .filter(|main| sender.uid == 0 || cgroups::unit_of(*main).as_ref() == Some(&name));
         self.events
             .push_back(Event::Notified { unit, pid, message });
-        true
+        Some(time)
     }
 
     /// Keeps the descriptors of a message with `FDSTORE=1`, or drops those

@@ -34,13 +34,6 @@ pub fn datagram_queues() {
     }
 }
 
-/// How many datagrams a Unix socket made now holds at most.
-pub fn datagram_queue() -> usize {
-    let length = read_line("/proc/sys/net/unix/max_dgram_qlen").parse();
-    // A sender may find room just before the queue is full.
-    length.unwrap_or(512usize).saturating_add(1)
-}
-
 /// Mounts what the kernel offers, unless it is there already.
 pub fn mount_kernel_filesystems() -> Vec<String> {
     use libc::{MS_NODEV, MS_NOEXEC, MS_NOSUID, MS_STRICTATIME};
