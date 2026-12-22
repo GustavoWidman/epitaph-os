@@ -28,7 +28,7 @@ SLACK = 1 << 20
 # starts no entry with more options, and the firmware may then wait for a key.
 COMMAND_LINE_MAX = 3872
 # Boots in a row that were confirmed and then ended without a shutdown.
-CRASHES = 3
+RESTARTS = 3
 LOADER = "4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
 # Has the garbage collector keep the NixOS that the machine returns to.
 ROOT = "/nix/var/nix/gcroots/epitaph-nixos"
@@ -486,8 +486,9 @@ def booted(machine):
     return f"{names[-1]}.conf"
 
 
-def confirm(machine):
-    """The boot is good: keeps it running, and allows the next one."""
+def confirm(machine, restarts=RESTARTS):
+    """The boot is good: keeps it running, and allows the next one unless
+    `restarts` boots before this one crashed."""
     # The system stays up even if the rest fails, which costs the next boot.
     machine.path("/proc/sys/kernel/epitaph_trial").write_text("0\n")
     entry = booted(machine)
@@ -503,15 +504,13 @@ def confirm(machine):
     if machine.read("counts") is None:
         counted = all(tries(path) == 0 for path in paths)
         machine.write("counts", "yes" if counted else "no")
-        if counted:
-            # Arm it first, so that it is never the choice without a count.
-            arm(machine, entry)
-            if machine.read("chosen") == entry:
-                select(machine, preferred=entry)
+        if counted and machine.read("chosen") == entry:
+            select(machine, preferred=entry)
     if machine.read("counts") == "no":
         say("the firmware did not lower the count of this boot's entry. NixOS stays the default.")
-    elif crashes >= CRASHES:
-        say(f"the last {crashes} boots crashed. The next one starts NixOS, unless this one shuts down.")
+    elif crashes >= restarts:
+        before = f" The last {crashes} boots crashed." if crashes else ""
+        say(f"confirmed {entry}.{before} The next one starts NixOS, unless this one shuts down.")
     else:
         arm(machine, entry)
         say(f"confirmed {entry}")
@@ -578,7 +577,8 @@ def main(arguments):
         if action == "install":
             install(machine, *rest)
         else:
-            {"confirm": confirm, "stop": stop, "seen": seen, "status": status}[action](machine)
+            actions = {"confirm": confirm, "stop": stop, "seen": seen, "status": status}
+            actions[action](machine, *map(int, rest))
     except (Problem, OSError) as error:
         say(error)
         return 1

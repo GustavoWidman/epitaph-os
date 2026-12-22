@@ -204,6 +204,24 @@ rec {
     boot.loader.systemd-boot.configurationLimit = 1;
   };
 
+  # Evaluates if the service that confirms a boot gets the number of restarts.
+  restarts = map ({ expected, set }: (machine "restarts" {
+    imports = [ installed ];
+    boot.epitaph = set // {
+      configuration = { config, lib, ... }: {
+        assertions = [ {
+          assertion = lib.hasSuffix " confirm ${toString expected}\n"
+            config.systemd.services.epitaph-confirm.script;
+          message = "the service does not confirm with ${toString expected} restarts";
+        } ];
+      };
+    };
+  }).drvPath) [
+    { expected = 0; set.restarts = 0; }
+    { expected = 1; set.restarts = 1; }
+    { expected = 3; set = { }; }
+  ];
+
   # The machines of which the module says something else than it should.
   unsupported = import ./unsupported.nix {
     eval = modules: epitaph.lib.nixos {

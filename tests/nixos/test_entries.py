@@ -291,15 +291,45 @@ class Entries(unittest.TestCase):
         machine = self.machine
         self.proven()
         entry = self.epitaph()
-        for _ in range(entries.CRASHES):
+        for _ in range(entries.RESTARTS):
             self.assertEqual(machine.start(), entry)
             entries.confirm(machine)
+        self.assertNixos(machine.start(), "one")
+
+    def test_one_restart(self):
+        machine = self.machine
+        # The boot of this ends without a shutdown as well.
+        self.proven()
+        self.assertEqual(machine.start(), self.epitaph())
+        entries.confirm(machine, 1)
+        self.assertNixos(machine.start(), "one")
+
+    def test_without_restarts_the_first_crash_leads_to_nixos(self):
+        machine = self.machine
+        machine.switch(machine.generation("one"))
+        entry = machine.oneshot
+        # The boot that finds out whether the firmware counts, and another.
+        for _ in range(2):
+            self.assertEqual(machine.start(), entry)
+            entries.confirm(machine, 0)
+            entries.stop(machine)
+        self.assertEqual(machine.start(), entry)
+        entries.confirm(machine, 0)
+        for _ in range(2):
+            self.assertNixos(machine.start(), "one")
+
+    def test_without_restarts_the_first_boot_of_all_may_crash(self):
+        machine = self.machine
+        machine.switch(machine.generation("one"))
+        entry = machine.oneshot
+        self.assertEqual(machine.start(), entry)
+        entries.confirm(machine, 0)
         self.assertNixos(machine.start(), "one")
 
     def test_checks_that_fail_for_long_count_as_crashes(self):
         machine = self.machine
         self.proven()
-        for _ in range(entries.CRASHES):
+        for _ in range(entries.RESTARTS):
             machine.path("/run/epitaph-failed").touch()
             entries.stop(machine)
             self.assertEqual(machine.start(), self.epitaph())
@@ -311,7 +341,7 @@ class Entries(unittest.TestCase):
     def test_a_shutdown_forgives_crashes(self):
         machine = self.machine
         self.proven()
-        for _ in range(entries.CRASHES):
+        for _ in range(entries.RESTARTS):
             machine.start()
             entries.confirm(machine)
         entries.stop(machine)
@@ -365,7 +395,7 @@ class Entries(unittest.TestCase):
     def test_power_goes_at_the_shutdown(self):
         def prepare(machine):
             self.proven()
-            for _ in range(entries.CRASHES):
+            for _ in range(entries.RESTARTS):
                 machine.start()
                 entries.confirm(machine)
 

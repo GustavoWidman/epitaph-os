@@ -67,7 +67,7 @@ let
         until ${good}; do
           sleep 2
         done
-        ${entries} ${efi} confirm
+        ${entries} ${efi} confirm ${toString cfg.restarts}
       '';
     };
 
@@ -291,6 +291,18 @@ in
         service manager hangs, from the confirmation of the boot to the end of
         a shutdown. The machine then starts as after a crash. With `null` it
         stays as it is until somebody turns it off.
+      '';
+    };
+
+    restarts = lib.mkOption {
+      type = lib.types.ints.unsigned;
+      default = 3;
+      description = ''
+        How many times in a row the machine starts Epitaph again after a boot
+        that was confirmed and then ended in a crash, a hang or a power cut.
+        After one more it starts NixOS, so with 0 after the first. A shutdown
+        in order starts the count anew. A switch gives the new entry a try
+        whatever the count is.
       '';
     };
 
