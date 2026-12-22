@@ -158,6 +158,8 @@ rec {
     plain = machine "plain" { };
     one = machine "one" installed;
     two = machine "two" { imports = [ installed ]; boot.epitaph = { watchdog = null; patience = 15; }; };
+    # The first hang after a confirmation leads to NixOS.
+    strict = machine "strict" { imports = [ installed ]; boot.epitaph = { watchdog = 30; restarts = 0; }; };
     newer = machine "newer" { imports = [ installed other ]; };
 
     # The service manager ends as soon as it starts.

@@ -58,6 +58,8 @@ confirmed() {
 # unless the configuration of the generation says otherwise. It begins a while
 # after the confirmation.
 guarded() {
+    most=300
+    [ "$(cat /etc/test-generation)" != strict ] || most=30
     if [ "$(cat /etc/test-generation)" = two ]; then
         sleep 2
         test "$(cat /proc/sys/kernel/epitaph_watchdog)" = 0
@@ -68,8 +70,8 @@ guarded() {
         [ "$left" = 0 ] || break
         sleep 0.2
     done
-    test "$left" -gt 200
-    test "$left" -le 300
+    test "$left" -gt $((most * 2 / 3))
+    test "$left" -le $most
 }
 
 # checks: that the module's check passes, but not while sshd hangs or after
@@ -126,15 +128,57 @@ next() {
     echo "installed: $step passed"
 }
 
-# The service manager writes to the console when that has room, and a crash
-# leaves no time for it. So this line goes there directly. stty waits until
-# the port has sent it.
+# say WORD: that the step passed, or hangs. The service manager writes to the
+# console when that has room, and a crash leaves no time for it. So this line
+# goes there directly. stty waits until the port has sent it.
+say() {
+    echo "installed: $step $1" > /dev/console
+    stty -F /dev/console "$(stty -F /dev/console -g)"
+}
+
 crash() {
     journalctl --sync
-    echo "installed: $step passed" > /dev/console
-    stty -F /dev/console "$(stty -F /dev/console -g)"
+    say passed
     echo c > /proc/sysrq-trigger
     sleep infinity
+}
+
+# PID 1 gets no CPU any more, and all else goes on.
+freeze() {
+    stuck=/sys/fs/cgroup/stuck
+    mkdir $stuck
+    echo 1 > $stuck/cgroup.procs
+    echo 1 > $stuck/cgroup.freeze
+    until grep -qx 'frozen 1' $stuck/cgroup.events; do sleep 0.1; done
+    say hangs
+    sleep infinity
+}
+
+# No CPU runs a task or takes an interrupt any more. One waits for a lock, which
+# is where the kernel looks at the time. The others do nothing at all.
+lock() {
+    findmnt /sys/kernel/debug > /dev/null || mount -t debugfs none /sys/kernel/debug
+    grep -qx HARDLOCKUP /sys/kernel/debug/provoke-crash/DIRECT
+    how=SPINLOCKUP
+    for cpu in $(seq 0 $(($(nproc) - 1))); do
+        # shellcheck disable=SC2016
+        taskset -c "$cpu" "$BASH" -c '
+            until [ -e /run/lock-up ]; do :; done
+            echo "$0" > /sys/kernel/debug/provoke-crash/DIRECT
+        ' $how &
+        how=HARDLOCKUP
+    done
+    say hangs
+    : > /run/lock-up
+    sleep infinity
+}
+
+# The entry of this boot has no try left, so a boot that does not shut down is
+# the last one of Epitaph.
+last_try() {
+    chosen=$(cat /var/lib/epitaph/chosen)
+    ls "$entries/${chosen%.conf}+0-"*.conf
+    fails ls "$entries/${chosen%.conf}+1"*.conf
 }
 
 # The units that are up.
@@ -253,8 +297,10 @@ case $step in
         rm $entries/plain.conf
         ssh-keygen -q -t ed25519 -N "" -f $test/key
         install -D -m 600 $test/key.pub /root/.ssh/authorized_keys
-        to one switch
-        test "$(cat /etc/test-generation)" = one
+        with=one
+        ! grep -qx strict /etc/installed-life || with=strict
+        to $with switch
+        test "$(cat /etc/test-generation)" = $with
         # Nothing is known of the firmware yet, so NixOS stays the default.
         fails grep preferred /boot/loader/loader.conf
         ls $entries/epitaph-*+1*.conf
@@ -496,6 +542,43 @@ case $step in
         falls_back one
         grep -A 1 '^installed: ' /tmp/status | grep -q 'its boot failed'
         test "$(readlink -f $profile)" = "$(readlink $test/systems/hangs)"
+        next end
+        systemctl --no-block poweroff
+        exit 0
+        ;;
+
+    # The machine that hangs, where no crash may start Epitaph again.
+    strict)
+        started epitaph strict
+        confirmed
+        last_try
+        # A shutdown gives the entry its try back.
+        next frozen
+        ;;
+    frozen)
+        started epitaph strict
+        confirmed
+        last_try
+        next thawed
+        freeze
+        ;;
+    thawed)
+        started linux strict
+        answered
+        falls_back strict
+        to strict boot
+        next locked
+        ;;
+    locked)
+        started epitaph strict
+        confirmed
+        last_try
+        next unlocked
+        lock
+        ;;
+    unlocked)
+        started linux strict
+        answered
         next end
         systemctl --no-block poweroff
         exit 0

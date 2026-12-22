@@ -132,11 +132,34 @@ The deadline bounds only the first part, and only once the kernel has its timer.
 
 A confirmed boot has no deadline, but [a watchdog](boot.md#the-watchdog). If the kernel or the service manager hangs, the machine resets after `boot.epitaph.watchdog`, and if the end of a shutdown hangs, after twice that. The service manager runs on while a service or the network fails, so the watchdog says nothing about those.
 
+The service manager renews the watchdog five times in each period, and the kernel waits half a minute more once it is over. So by default the reset comes 270 to 330 seconds after the hang. The firmware, the menu and the boot of the next system come on top.
+
+The watchdog is a deadline in the kernel, not a device. Each CPU looks at it in its timer interrupt and in the kernel's loops that wait with interrupts masked, such as those for a lock, so one CPU that still does either is enough. **Nothing resets the machine if every CPU is stuck with interrupts masked outside those loops, or if the timers of all CPUs have stopped.** Then only a reset from outside helps, such as that of a hypervisor or a management controller. Epitaph has no driver for a hardware watchdog.
+
 For these `epitaph-watch.service` runs the commands of `boot.epitaph.confirm` again, every two minutes. When they have failed for `boot.epitaph.patience` in a row, it restarts the machine in order. The module's own commands ask nothing of another machine: they fail when the default route is gone, as after a lease that was not renewed, when a service that brings the network up has failed, or when sshd does not answer. So an outage elsewhere does not restart the machine. A command of your own that needs another machine should succeed if `EPITAPH_CONFIRMED` is set, as it is in these rounds. In rescue and emergency mode the rounds are left out, as sshd is down there on purpose, and the time starts anew.
 
 If a confirmed boot crashes, or the watchdog or failing checks end it, the machine starts Epitaph again, for `boot.epitaph.restarts` times in a row. With the default, after three boots in a row that were confirmed and ended like that, the fourth one does not get its try back, and the next start is NixOS unless that boot shuts down in order. With 0 no boot gets its try back before it shuts down in order, so any other end leads to NixOS.
 
 **A power cut counts too**, and so does a reset from outside: the machine cannot tell them from a crash. With 0 a machine that lost its power starts NixOS and stays there until the next switch. A switch on Epitaph gives the entry that it installs a try whatever the number is, so after a crash that follows it Epitaph starts once more.
+
+To see a machine come back, have it hang on purpose, as root on Epitaph. This stops the service manager and leaves the rest running:
+
+```sh
+mkdir /sys/fs/cgroup/stuck
+echo 1 > /sys/fs/cgroup/stuck/cgroup.procs
+echo 1 > /sys/fs/cgroup/stuck/cgroup.freeze
+```
+
+This has every CPU wait for a lock with interrupts masked, which stops everything:
+
+```sh
+mount -t debugfs none /sys/kernel/debug
+for cpu in $(seq 0 $(($(nproc) - 1))); do
+  taskset -c $cpu sh -c 'sleep 1; echo SPINLOCKUP > /sys/kernel/debug/provoke-crash/DIRECT' &
+done
+```
+
+[The other ways to fail](architecture.md#looking-into-a-hung-machine) are in the same file. `HARDLOCKUP` on every CPU is the hang that nothing ends.
 
 ### Removing Epitaph
 
