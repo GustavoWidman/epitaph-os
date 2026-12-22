@@ -419,6 +419,11 @@ impl Calendar {
                 return None;
             }
             let found = search.find();
+            if let Some(change) = search.zone.skipped(&search.now, &found) {
+                search.now = search.zone.reading(change);
+                search.is_over = false;
+                return Some(false);
+            }
             match found.reading.cmp(&search.now) {
                 Ordering::Equal => {}
                 Ordering::Less => {
@@ -428,7 +433,7 @@ impl Calendar {
                 // The clocks are not on the kind of time that `CEST` or `CET`
                 // asks for. As with systemd that ends the calendar.
                 Ordering::Greater if matches!(unit, Unit::Year) => return None,
-                // There is no such day in the month or no such time that day.
+                // There is no such day in the month.
                 Ordering::Greater => {
                     let above = Unit::of_difference(found.reading, search.now)?;
                     search.now = found.reading;

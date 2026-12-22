@@ -13,7 +13,7 @@ use unit::load::Loader;
 use unit::manager::{Event, Manager};
 use unit::specifier::Host;
 use unit::value::SEC;
-use unit::zone::{Zone, Zones};
+use unit::zone::{days, Reading, Zone, Zones};
 
 const BERLIN: &str = "CET-1CEST,M3.5.0,M10.5.0/3";
 
@@ -162,6 +162,146 @@ fn a_calendar_on_summer_time_ends_as_the_clocks_are_put_back() {
     ] {
         assert_eq!(next(BERLIN, text, after), expected, "{text} after {after}");
     }
+}
+
+/// On the Chatham Islands the clocks go from 02:45 to 03:45, so the hour that
+/// has the first time after that began in what they skip.
+#[test]
+fn a_calendar_goes_on_after_clocks_that_skip_to_the_middle_of_an_hour() {
+    let chatham = "<+1245>-12:45<+1345>,M9.5.0/2:45,M4.1.0/3:45";
+    let at = next(chatham, "1..3:45:30", 1_790_427_700);
+    assert_eq!(at, Some(1_790_431_230));
+}
+
+/// Dublin has the flag of summer time in winter. The hour that the clocks skip
+/// there takes nothing with it of the rest of the day.
+#[test]
+fn a_calendar_goes_on_after_clocks_that_leave_summer_time_forward() {
+    let dublin = "IST-1GMT0,M10.5.0,M3.5.0/1";
+    let at = next(dublin, "1..3:45", 1_806_186_868);
+    assert_eq!(at, Some(1_806_198_300));
+}
+
+/// What a calendar gives is later than the time it is asked about, on it, and
+/// the first such. Most of the times are close to a change of the clocks.
+#[test]
+fn calendars_find_the_first_match_around_a_change_of_the_clocks() {
+    const ROUNDS: usize = 3000;
+    /// How far each round looks for a match that was left out.
+    const MINUTES: i64 = 5 * 60;
+    /// The names are those of standard and of summer time, if both have one.
+    const ZONES: [(&str, [&str; 2]); 8] = [
+        (BERLIN, [" CET", " CEST"]),
+        ("EST5EDT,M3.2.0,M11.1.0", [" EST", " EDT"]),
+        ("EET-2EEST,M3.5.0/0,M10.5.0/0", [" EET", " EEST"]),
+        ("<+1030>-10:30<+11>-11,M10.1.0,M4.1.0", ["", ""]),
+        ("<-02>2<-01>,M3.5.0/-1,M10.5.0/0", ["", ""]),
+        ("<+1245>-12:45<+1345>,M9.5.0/2:45,M4.1.0/3:45", ["", ""]),
+        ("IST-1GMT0,M10.5.0,M3.5.0/1", ["", ""]),
+        ("<-03>3", ["", ""]),
+    ];
+    /// Parts of an expression, with what they let through.
+    type Days = (&'static str, fn(&Reading) -> bool);
+    type Times = (&'static str, fn(i64) -> bool);
+    const DAYS: [Days; 4] = [
+        ("", |_| true),
+        ("Sun ", |now| weekday(now) == 6),
+        ("Sat,Mon ", |now| [0, 5].contains(&weekday(now))),
+        ("*-*-8..31 ", |now| now.day >= 8),
+    ];
+    const HOURS: [Times; 6] = [
+        ("*", |_| true),
+        ("0", |hour| hour == 0),
+        ("2", |hour| hour == 2),
+        ("1..3", |hour| (1..=3).contains(&hour)),
+        ("0/2", |hour| hour % 2 == 0),
+        ("23", |hour| hour == 23),
+    ];
+    const MINUTE: [Times; 4] = [
+        ("*", |_| true),
+        ("0", |minute| minute == 0),
+        ("45", |minute| minute == 45),
+        ("0/20", |minute| minute % 20 == 0),
+    ];
+    thread_local!(static LOCAL: Cell<&'static str> = const { Cell::new(BERLIN) });
+
+    let mut state = 1_u64;
+    let mut below = |end: usize| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) as usize % end
+    };
+    let mut found = 0;
+    for _ in 0..ROUNDS {
+        let (rule, names) = ZONES[below(ZONES.len())];
+        LOCAL.set(rule);
+        let zones = Zones::new(|name| name.is_none().then(|| file(LOCAL.get())));
+        let zone = zones.local();
+        let (kind, name) = match below(3) {
+            0 => (None, ""),
+            summer => (Some(summer == 2), names[summer - 1]),
+        };
+        let kind = kind.filter(|_| !name.is_empty());
+        let (day, is_day) = DAYS[below(DAYS.len())];
+        let (hour, is_hour) = HOURS[below(HOURS.len())];
+        let (minute, is_minute) = MINUTE[below(MINUTE.len())];
+        let second = [0, 30][below(2)];
+        let text = format!("{day}{hour}:{minute}:{second}{name}");
+        let holds = |at: i64| {
+            let now = zone.reading(at);
+            now.second == second
+                && is_minute(now.minute)
+                && is_hour(now.hour)
+                && is_day(&now)
+                && kind.is_none_or(|summer| zone.at(at).summer == summer)
+        };
+
+        // Somewhere in 2026, or up to three hours from the next change.
+        let mut after = 1_767_225_600 + below(365 * 86400) as i64;
+        let offset = |at: i64| zone.at(at).offset;
+        let days = (after..after + 366 * 86400).step_by(86400);
+        let day = days.into_iter().find(|day| offset(*day) != offset(after));
+        if let Some(day) = day.filter(|_| below(8) != 0) {
+            let (mut low, mut high) = (day - 86400, day);
+            while high - low > 1 {
+                let middle = (low + high) / 2;
+                match offset(middle) == offset(low) {
+                    true => low = middle,
+                    false => high = middle,
+                }
+            }
+            after = high - 3 * 3600 + below(6 * 3600) as i64;
+        }
+
+        let calendar = Calendar::parse(&text, &zones).expect(&text);
+        let at = calendar.next(after, zone);
+        let what = format!("{text} after {} in {rule}", zone.timestamp(after));
+        if let Some(at) = at {
+            found += 1;
+            assert!(at > after, "{what} is {}", zone.timestamp(at));
+            assert!(holds(at), "{what} is {}", zone.timestamp(at));
+        }
+        // One that names a kind of time ends with it, and has not begun before.
+        if at.is_none() && kind.is_some_and(|summer| zone.at(after).summer != summer) {
+            continue;
+        }
+        let end = at.unwrap_or(i64::MAX);
+        let first = after - after.rem_euclid(60) + second;
+        for between in (first..).step_by(60).take(MINUTES as usize) {
+            // A time that the clocks show again does not come again.
+            let is_again = zone.reading(between) <= zone.reading(after);
+            if between > after && between < end && !is_again {
+                assert!(!holds(between), "{what} is not {between}, but {at:?}");
+            }
+        }
+    }
+    assert!(found > ROUNDS / 2, "only {found} calendars had a match");
+}
+
+/// The days from Monday on.
+fn weekday(now: &Reading) -> i64 {
+    (days(now.year, now.month as u32, now.day as u32) + 3).rem_euclid(7)
 }
 
 /// The pairs of systemd's test-calendarspec.c that use what is parsed here.
