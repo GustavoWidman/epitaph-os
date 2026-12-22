@@ -120,11 +120,12 @@ CALLERS = ['f() { local x=2; drop; echo "$x"; }', "f() { drop; echo \"$x\"; }", 
            'f() { local y=$x; for i in a b; do for j in a b; do drop; echo "$x$y$n"; done; done; }']
 # How a number arrives from a file or a command.
 COUNTS = ["5", "5\\r", "\\r5", " 5", "5 ", "\\t5\\v", "5\\f", "\\n5", "+5", "-5", "--5", "+ 5", "5 5", "5x", "0x5", "05", "008", "", " ", "5\\302\\240",
-          "9223372036854775807", "9223372036854775808", "-9223372036854775808", "\\377", "5\\0", "5\\n6"]
+          "9223372036854775807", "9223372036854775808", "-9223372036854775808", "\\377", "5\\0", "5\\n6",
+          "n=7", "n+=1", "x=3"]
 COUNTED = ['[ "$c" -eq 5 ] && echo yes || echo "$?"', 'test 5 -lt "$c" && echo yes || echo "$?"', '[[ $c -eq 5 ]] && echo yes || echo "$?"',
            '[ $c -ge -5 ] && echo yes || echo "$?"', '(exit "$c"); echo "$?"', 'g() { return "$c"; }; g; echo "$?"', 'printf "%d" "$c"; echo "$?"',
            'echo "$((c + 1))"', 'echo "$(( $c - 1 ))"', '(( c > 1 )) && echo yes || echo "$?"', 'echo "$((3-$c))"', 'echo "$((3+$c))" "$((-$c))"',
-           'echo "${HOME:0:c}"', 'echo "${HOME:$c:1}"', 'n=$c; ((n--)); echo "$n"', 'read -r u v <<<"$c"; echo "$u$v"',
+           'echo "${HOME:0:c}"', 'echo "$n${HOME:c:1}$n"', 'echo "${HOME:$c:1}"', 'n=$c; ((n--)); echo "$n"', 'read -r u v <<<"$c"; echo "$u$v"',
            'for i in $c; do echo "$i"; done', 'case $c in [0-9]) echo digit ;; [0-9]*) echo digits ;; *) echo other ;; esac', 'echo "${#c}${c%?}"']
 # What a kernel does not take as an argument.
 SIZES = ['tool "$l"', 'x=$l tool ok', 'tool "$l" >out', '(tool "$l")', 'y=$(tool "$l")', 'tool "$l" | tool copy', 'exec tool "$l"', '{ exec tool "$l"; }',
@@ -132,7 +133,7 @@ SIZES = ['tool "$l"', 'x=$l tool ok', 'tool "$l" >out', '(tool "$l")', 'y=$(tool
 # Bash needs very long for a pattern with a star that matches late or never.
 LARGE = ['echo "${#l}"', 'y=${l//z/yy}; echo "${#y}"', 'y=${l%% *}; echo "${#y}"', 'y=${l##*z}; echo "${#y}"', 'y=${l#* }; echo "${#y}"', 'y=${l% *}; echo "${#y}"',
          'case $l in *x*) echo hit ;; *) echo miss ;; esac', '[[ $l == *zz ]] && echo hit', 'echo "${l:0:3}${l: -3}"', 'tool copy <<<"$l" >out',
-         'echo "$l" >out', 'printf "%s:%d" "$l" 7 >out', 'printf %q "$l" >out', 'for i in $l; do echo "${#i}"; done', 'y=${l/$l/same}; echo "$y"',
+         'echo "$l" >out', 'printf "%s:%d" "$l" 7 >out', 'printf %q "$l" >out', 'for i in $l; do echo "${#i}"; done', 'y=${l/"$l"/same}; echo "$y"',
          'y=${l^^}; echo "${y:0:2}"', 'read -r y <<<"$l"; echo "${#y}"', '[[ $l < y ]] && echo less || echo more', 'export l; echo "${l:1:2}"; tool ok',
          '[[ $l =~ ^z ]] && echo hit', 'y=$l$l; echo "${#y}"', 'set -- "$l" b; echo "$#"', 'a=("$l" b); echo "${#a[@]}"', 'l=$(echo "$l"); echo "${#l}"']
 CONTEXTS = [
@@ -456,7 +457,7 @@ class Grammar:
     def counts(self):
         pick = self.rng.choice
         text = "".join(pick(COUNTED) + "\n" for _ in range(self.rng.randint(1, 3)))
-        return f"c=$(printf '{pick(COUNTS)}')\n" + text
+        return f"c=$(printf '{pick(COUNTS)}')\n" + text + 'echo "$n$x"'
 
     def sizes(self):
         """Values which a process cannot get as an argument, and commands
