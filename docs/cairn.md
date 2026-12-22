@@ -46,7 +46,7 @@ A volume is one B+ tree of **items** in nodes of 16 KiB, a **log** and a map of 
 | object, `PARENT`, hash | a directory that the object is in, and its name there |
 | object, `NAME`, hash | an entry of a directory: name, object, kind |
 | object, `ATTRIBUTE`, hash | an extended attribute |
-| 0, `ORPHAN`, object | an object without a name that was in use |
+| 0, `ORPHAN`, object | an object without a name that was in use, or a file on its way to a smaller size |
 | object, `INLINE` | the content of a small file, or a symlink's target |
 | object, `EXTENT`, offset | where a range of a file is, its length, its compression, its checksums, its generation |
 | object, `DIGEST`, offset | digests somebody asked for |
@@ -212,7 +212,7 @@ A leaf entry is a key, length (32, at most 4,096) and that many value bytes. Obj
 | 4 EXTENT | Logical block number in the file | First physical block (32), birth generation (64), then one checksum (32) per consecutive block, 1 through 256 checksums |
 | 5 PARENT | Hash of the value, and slot | Parent object (64), name bytes |
 | 6 ATTRIBUTE | Hash of the attribute's name, and slot | Length of the name (8), name bytes, value bytes |
-| 7 ORPHAN | Object | Empty. The key's object is 0 |
+| 7 ORPHAN | Object | Empty, or a size (64) that the object is being truncated to. The key's object is 0 |
 
 | Byte of INODE | Width | Field |
 | ---: | ---: | --- |
@@ -234,7 +234,7 @@ Times are signed nanoseconds since 1970, which reach from 1677 to 2262.
 
 The hash is SipHash-2-4 with the secret of the superblock as its key, random bits from when the volume was made. So nobody can find 128 names that share a hash with another and keep it out of a directory. An argument made of one holds its upper 55 bits in bits 7 through 61 and a slot in bits 0 through 6. Items whose hashes agree have different slots, and an item keeps its slot while it exists, though others may go. So the argument of a NAME item is the position of the name in its directory: `readdir` can go on from one after any change to the others, and it leaves two values of a file offset free for `.` and `..`.
 
-Names contain 1 through 255 bytes, exclude slash and NUL and cannot be `.` or `..`. They are unique within a directory. Names of attributes contain 1 through 255 bytes, exclude NUL and are unique for their object. Every NAME item has a PARENT item of the child that names the same directory and name, and the other way round. A directory has one link and one name. The root has one link, no name and no PARENT item. The links of any other object are its names. An object other than the root has no names exactly if it is an orphan, and then it has an ORPHAN item. The parent chain of every named object reaches the root. Only directories hold NAME items.
+Names contain 1 through 255 bytes, exclude slash and NUL and cannot be `.` or `..`. They are unique within a directory. Names of attributes contain 1 through 255 bytes, exclude NUL and are unique for their object. Every NAME item has a PARENT item of the child that names the same directory and name, and the other way round. A directory has one link and one name. The root has one link, no name and no PARENT item. The links of any other object are its names. An object other than the root has no names exactly if it is an orphan, and then it has an empty ORPHAN item. One with a size belongs to a regular file that has a name and is larger than that. The parent chain of every named object reaches the root. Only directories hold NAME items.
 
 Symlinks and files below 4,096 bytes have one INLINE item, even when empty. Larger files have only extents, without overlaps, none of which reaches past the size rounded up to blocks. What no extent covers is a hole and reads as zeros. Unused bytes in the last block are zero and covered by its checksum. All other kinds have size zero and no content items. Generations cannot exceed the containing node or record generation. Only the root inode may have generation zero. An extent keeps its birth generation when sliced.
 
@@ -257,7 +257,9 @@ NEW and LOGGED claim free blocks. FREE makes blocks reusable only after the next
 
 An object whose last name goes while a program has it open gets an ORPHAN item with the same record, and so does a file made without a name (`O_TMPFILE`). Once nothing uses it, a record frees its blocks and items. After a crash the items say what is left to free. A mount for writing frees it, one for reading leaves the volume as it is.
 
-A file whose extents are in more than 256 leaves, which is one of 4 GiB or more, becomes an orphan when it is removed, even if it is not in use. It loses the extents of up to 256 leaves with each record, from its end on, so neither memory nor the log has to take more than that at once, and others can change the volume in between. A large hole is made in the same steps. Shortening a file by more than 262,144 extents takes several records as well, and a crash may leave it with a size in between.
+A file whose extents are in more than 256 leaves, which is one of 4 GiB or more, becomes an orphan when it is removed, even if it is not in use. It loses the extents of up to 256 leaves with each record, from its end on, so neither memory nor the log has to take more than that at once, and others can change the volume in between. A large hole is made in the same steps.
+
+A file that loses as much by a truncation becomes shorter in such steps. The record of each but the last gives it an ORPHAN item with the size that it is to have, and that of the last takes the item away. After a crash a mount for writing does the rest, and leaves the times of the file as the truncation set them. One for reading shows the size in between. A file that loses its last name meanwhile gets an empty item in the place of this one. If a step fails, as when a leaf cannot be read, the item goes and the file keeps the size it has: what is written to it later is none of the truncation's business.
 
 ## What Linux asks of a filesystem
 
