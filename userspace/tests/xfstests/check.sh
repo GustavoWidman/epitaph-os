@@ -1,7 +1,9 @@
 # The tests that Linux's filesystem developers share, on ext4. The words in
 # /etc/test-xfstests, if any, go to their `check` instead of the quick group:
 # names such as generic/001, or `-g auto`. Those left out are in
-# /libexec/xfstests/exclude, unless one is named.
+# /libexec/xfstests/exclude, unless one is named. The word `short` alone stands
+# for the quick group without what /libexec/xfstests/not-short lists, and each of
+# those tests has to run.
 set -eu
 exec 2>&1
 PATH=/libexec/xfstests:/nix/profile/bin:/bin:/sbin
@@ -67,6 +69,20 @@ set -f
 set -- $(read_or_nothing /etc/test-xfstests)
 set +f
 [ $# -gt 0 ] || set -- -g quick
+short=0
+if [ "$*" = short ]; then
+    short=1
+    set -- -g quick -E /xfstests/not-short
+    : > /xfstests/not-short
+    # A test has a slash in its name, and a group has none.
+    # shellcheck disable=SC2013 # Several words a line.
+    for name in $(grep -v '^#' /libexec/xfstests/not-short); do
+        case $name in
+        */*) echo "$name" >> /xfstests/not-short ;;
+        *) set -- "$@" -x "$name" ;;
+        esac
+    done
+fi
 case $1 in
 -*) set -- -E /libexec/xfstests/exclude "$@" ;;
 esac
@@ -122,3 +138,6 @@ while sleep 1; do
 done
 umount $TEST_DIR || true
 [ "$(cat /xfstests/status)" = 0 ] || fail "$(grep '^Failures:' $log | tail -n 1)"
+if [ $short = 1 ] && grep -q '^Not run:' $log; then
+    fail "$(grep '^Not run:' $log | tail -n 1)"
+fi

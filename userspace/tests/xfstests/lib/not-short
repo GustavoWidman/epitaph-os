@@ -1,0 +1,127 @@
+# What `short`, the run of CI, leaves out of the quick group besides the tests
+# in `exclude`, with the reason: names of tests and of whole groups. Every
+# other test of the quick group has to run and pass.
+
+# They pass, but each takes more than five seconds, and all of them ten
+# minutes.
+ext4/021 ext4/046 ext4/049 ext4/052 generic/001 generic/015 generic/032
+generic/037 generic/084 generic/091 generic/094 generic/095 generic/098
+generic/103 generic/105 generic/113 generic/114 generic/120 generic/129
+generic/130 generic/225 generic/247 generic/256 generic/260 generic/286
+generic/294 generic/307 generic/317 generic/324 generic/364 generic/366
+generic/377 generic/391 generic/393 generic/404 generic/409 generic/410
+generic/451 generic/478 generic/571 generic/615 generic/626 generic/738
+
+# What follows Linux passes, and Epitaph lacks what it needs.
+
+# Disks of the device mapper that log or lose writes, take snapshots or take
+# space only when it is written.
+log generic/347 generic/348 generic/456 generic/620 generic/741
+
+# Encryption of files.
+encrypt
+
+# Quotas.
+quota
+
+# `EXT4_IOC_SHUTDOWN`.
+shutdown ext4/051
+
+# `EXT4_IOC_MOVE_EXT`, with which `e4defrag` trades the blocks of files.
+ext4/308 generic/018
+
+# Larger extra fields for an inode that exists.
+ext4/022
+
+# Writes to a filesystem without extents or with `meta_bg`.
+ext4/044 ext4/058
+
+# Filesystems with `bigalloc`, `ea_inode` or `casefold`.
+ext4/025 ext4/026 ext4/032 generic/556 generic/783
+
+# The flags `S`, `s` and `x` of `chattr`.
+ext4/271 generic/607 generic/629
+
+# Access times that `strictatime` keeps exact.
+generic/003
+
+# Files that start at the stripes of a RAID.
+generic/223
+
+# `vm.dirty_background_ratio`.
+generic/460
+
+# `mmap` of a block device.
+generic/570
+
+# `FS_IOC_GETFSMAP`, `FS_IOC_SETFSLABEL`, `FIBMAP` and `EXT4_IOC_CHECKPOINT`.
+ext4/027 ext4/028 ext4/050 generic/492 generic/519
+
+# Names that are wiped when a file is removed.
+ext4/048
+
+# File handles for NFS.
+generic/426 generic/467 generic/477 generic/756 generic/777
+
+# Huge pages for programs.
+generic/759 generic/760
+
+# The `io` controller of control groups.
+generic/563
+
+# What follows Linux leaves out or fails in this boot too.
+
+# `resize2fs` does not grow the mounted filesystem.
+ext4/306
+
+# ext4 has no blocks that files share.
+dedupe generic/110 generic/111 generic/115 generic/116 generic/118 generic/119
+generic/134 generic/138 generic/139 generic/140 generic/142 generic/143
+generic/144 generic/145 generic/146 generic/147 generic/148 generic/149
+generic/150 generic/151 generic/152 generic/153 generic/154 generic/155
+generic/156 generic/157 generic/159 generic/161 generic/171 generic/172
+generic/173 generic/174 generic/178 generic/179 generic/180 generic/181
+generic/183 generic/185 generic/188 generic/189 generic/190 generic/191
+generic/194 generic/195 generic/196 generic/197 generic/199 generic/200
+generic/201 generic/202 generic/203 generic/205 generic/206 generic/216
+generic/217 generic/218 generic/220 generic/222 generic/227 generic/229
+generic/238 generic/253 generic/254 generic/259 generic/261 generic/262
+generic/264 generic/265 generic/266 generic/267 generic/268 generic/271
+generic/272 generic/276 generic/278 generic/279 generic/281 generic/282
+generic/283 generic/284 generic/287 generic/289 generic/290 generic/291
+generic/292 generic/293 generic/295 generic/296 generic/301 generic/302
+generic/303 generic/305 generic/326 generic/327 generic/328 generic/329
+generic/330 generic/331 generic/332 generic/353 generic/356 generic/357
+generic/358 generic/359 generic/370 generic/372 generic/373 generic/407
+generic/414 generic/458 generic/463 generic/513 generic/514 generic/515
+generic/518 generic/540 generic/541 generic/542 generic/543 generic/544
+generic/578 generic/612 generic/628 generic/651 generic/652 generic/653
+generic/654 generic/655 generic/657 generic/658 generic/659 generic/660
+generic/661 generic/662 generic/663 generic/664 generic/665 generic/666
+generic/667 generic/668 generic/669 generic/673 generic/675 generic/702
+generic/734
+
+# ext4 does not trade ranges of files.
+fiexchange generic/711
+
+# A filesystem with `bigalloc` differs from what the test expects, and LVM
+# does not come up.
+ext4/003 generic/081
+
+# Its kernel has no fs-verity.
+verity
+
+# The disks are no persistent memory, which `dax` needs, and do not write
+# several blocks as a whole.
+ext4/030 ext4/031 ext4/047 generic/413 generic/462 generic/470 generic/503
+generic/605 generic/606 generic/608 generic/765 generic/768 generic/769
+generic/770 generic/775 generic/776
+
+# They need modules, programs, disks or settings that the boot does not have.
+ext4/029 ext4/060 generic/108 generic/487 generic/596 generic/678 generic/700
+generic/704 generic/730 generic/731 generic/767 generic/781 generic/793
+
+# They are for other filesystems, or for what this version of Linux or of
+# `xfs_io` lacks.
+generic/026 generic/367 generic/525 generic/565 generic/740 generic/780
+generic/786 generic/787 generic/791 generic/801
