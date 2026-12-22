@@ -42,6 +42,9 @@ pub(super) struct TimerState {
     running: bool,
     elapsed: bool,
     started: Clock,
+    /// What its calendar counts from until it elapses: when it started, or
+    /// when the clock was last set if that is earlier.
+    since: Usec,
     /// The next times, on each clock.
     pub monotonic: Option<Usec>,
     pub realtime: Option<Usec>,
@@ -82,7 +85,7 @@ impl TimerState {
     }
 
     pub fn calendar_base(&self) -> Usec {
-        self.last_trigger.unwrap_or(self.started.realtime)
+        self.last_trigger.unwrap_or(self.since)
     }
 
     /// When it is due next, on the monotonic clock.
@@ -162,6 +165,7 @@ impl<F: Files> Manager<F> {
         *self.timer_state(unit) = TimerState {
             up: true,
             started: clock,
+            since: clock.realtime,
             waiting_for_stamp: persistent,
             ..TimerState::default()
         };
@@ -206,12 +210,14 @@ impl<F: Files> Manager<F> {
     }
 
     /// Calendar timers go by the wall clock. What lies in the future since it
-    /// was set back counts as now, or the times until then would not come.
+    /// was set back counts as now, or the times until then would not come. A
+    /// timer that never elapsed has missed nothing for as long as the clock is
+    /// behind its start, however far that moves.
     pub(super) fn clock_set(&mut self) {
         let now = self.clock.realtime;
         for unit in self.units.ids() {
             if let State::Timer(state) = &mut self.units[unit].state {
-                state.started.realtime = state.started.realtime.min(now);
+                state.since = state.started.realtime.min(now);
                 state.last_trigger = state.last_trigger.map(|last| last.min(now));
             }
         }

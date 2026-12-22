@@ -958,6 +958,37 @@ fn a_calendar_timer_follows_a_clock_that_is_set() {
 }
 
 #[test]
+fn a_calendar_timer_misses_nothing_before_its_start() {
+    const HOUR: u64 = 3600 * SEC;
+    let timer = "[Unit]\nDefaultDependencies=no\n[Timer]\nOnCalendar=hourly\nAccuracySec=1us";
+    let service = DAEMON.replace("[Service]", "[Service]\nType=oneshot");
+    let service = service.replace("/daemon", "/true");
+    let mut world = World::new(&[("a.timer", timer), ("a.service", &service)]);
+    world.start("a.timer");
+    let start = world.clock.realtime;
+    // Back, forward again but not up to the start, and once more.
+    for hours in [240, 200, 100] {
+        world.clock.realtime = start - hours * HOUR;
+        world.event(Event::ClockSet);
+        world.pass(1.0);
+        assert_eq!(world.started.len(), 0, "{hours} hours before");
+    }
+    // It still elapses at the next full hour.
+    world.pass(3600.0);
+    assert_eq!(world.started.len(), 1);
+
+    let mut world = World::new(&[("a.timer", timer), ("a.service", &service)]);
+    world.start("a.timer");
+    // Past the start, a full hour that was skipped counts.
+    for hours in [-240, 2] {
+        world.clock.realtime = start.saturating_add_signed(hours * HOUR as i64);
+        world.event(Event::ClockSet);
+        world.pass(1.0);
+    }
+    assert_eq!(world.started.len(), 1);
+}
+
+#[test]
 fn a_socket_that_allows_no_connection_is_refused() {
     for accept in ["", "\nAccept=yes"] {
         let text = socket(&format!("ListenStream=/run/a\nMaxConnections=0{accept}"));
