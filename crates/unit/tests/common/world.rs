@@ -61,6 +61,8 @@ pub struct World {
     pub watched: Vec<String>,
     pub peer: unit::manager::Peer,
     pub open_connections: Vec<u64>,
+    /// Sockets whose waiting connections were turned away.
+    pub flushed: Vec<String>,
     pub path_holds: bool,
     /// Whether paths cannot be watched.
     pub path_fails: bool,
@@ -117,6 +119,7 @@ impl World {
             watched: Vec::new(),
             peer: unit::manager::Peer::User(0),
             open_connections: Vec::new(),
+            flushed: Vec::new(),
             path_holds: false,
             path_fails: false,
             stamps: BTreeMap::new(),
@@ -267,6 +270,7 @@ impl World {
                     self.watched.push(name.to_string());
                 }
             }
+            Action::FlushSocket { name } => self.flushed.push(name.to_string()),
             Action::Accept { unit, identify, .. } => {
                 let connection = self.next_connection;
                 self.next_connection += 1;

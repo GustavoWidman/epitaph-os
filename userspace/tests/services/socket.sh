@@ -34,6 +34,36 @@ systemctl stop answer.socket answer.service
 $peer ask 127.0.0.1:7001 2> /dev/null && fail "a stopped socket answers"
 [ ! -e /run/answer/socket ] || fail "a stopped socket is still there"
 
+# While a socket waits for its turn to stop, connections are turned away.
+cat > /run/systemd/system/waited.socket <<'UNIT'
+[Socket]
+ListenStream=/run/waited
+UNIT
+cat > /run/systemd/system/waited.service <<'UNIT'
+[Service]
+ExecStart=/bin/sleep 1000
+UNIT
+cat > /run/systemd/system/holder.service <<'UNIT'
+[Unit]
+Requires=waited.socket
+After=waited.socket
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/bin/sh -c "until [ -e /run/asked ]; do sleep 0.01; done"
+TimeoutStopSec=20
+UNIT
+systemctl daemon-reload
+systemctl start holder.service || fail "holder.service did not start"
+systemctl stop --no-block waited.socket
+until_ is holder.service deactivating
+$peer ask /run/waited > /dev/null 2>&1 || true
+touch /run/asked
+until_ is waited.socket inactive
+property holder.service Result success
+property waited.service ActiveState inactive
+
 # Its condition does not hold.
 systemctl start local.socket || fail "an unmet condition is an error"
 property local.socket ActiveState inactive

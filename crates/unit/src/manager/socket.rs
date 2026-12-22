@@ -370,6 +370,9 @@ impl<F: Files> Manager<F> {
             .job
             .is_some_and(|job| self.jobs[&job].kind.is_stop());
         if stopping {
+            // What waits would keep the sockets ready until they close.
+            let name = self.name(unit);
+            self.actions.push(Action::FlushSocket { name });
             return;
         }
         if !self.count_trigger(unit) {
@@ -399,6 +402,9 @@ impl<F: Files> Manager<F> {
 
     fn trigger_socket(&mut self, unit: UnitId) {
         let Some(service) = self.related(unit, &[Dep::Triggers]).first().copied() else {
+            self.log_unit(unit, 4, "there is no service to start");
+            self.socket_state(unit).failed = Some("resources");
+            self.socket_commands(unit, Phase::StopPre);
             return;
         };
         let defer = self.socket(unit).defer;

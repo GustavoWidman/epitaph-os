@@ -39,8 +39,12 @@ pub fn pidfd_open(pid: Pid) -> io::Result<OwnedFd> {
 
 /// Whether the process has ended, be it reaped or not.
 pub fn has_ended(process: &OwnedFd) -> bool {
+    is_readable(process)
+}
+
+pub fn is_readable(fd: &OwnedFd) -> bool {
     let mut poll = libc::pollfd {
-        fd: process.as_raw_fd(),
+        fd: fd.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
     };

@@ -170,6 +170,12 @@ impl Init {
                 return Some(Event::Listening { unit, result });
             }
             Action::WatchSocket { unit, name, on } => self.watch_socket(unit, &name, on),
+            Action::FlushSocket { name } => {
+                let listening = self.sockets.get(&name);
+                for listener in listening.iter().flat_map(|it| &it.open) {
+                    sockets::flush(&listener.fd);
+                }
+            }
             Action::Accept {
                 unit,
                 name,

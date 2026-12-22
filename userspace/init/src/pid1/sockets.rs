@@ -46,6 +46,27 @@ pub fn listen(unit: &str, socket: &Socket, group: Option<&str>) -> io::Result<Ve
     Ok(open)
 }
 
+/// Drops what waits at a listening socket, a FIFO or a device. Somebody may
+/// send faster than this reads, so it stops after a while.
+pub fn flush(fd: &OwnedFd) {
+    let mut data = [0u8; 4096];
+    for _ in 0..1024 {
+        if !sys::is_readable(fd) {
+            return;
+        }
+        match sys::accept(fd, 0) {
+            Ok(_) => continue,
+            Err(error) if sys::is_exhausted(&error) => return,
+            Err(_) => {}
+        }
+        // SAFETY: the kernel writes no more than the buffer holds.
+        let read = unsafe { libc::read(fd.as_raw_fd(), data.as_mut_ptr().cast(), data.len()) };
+        if read < 0 {
+            return;
+        }
+    }
+}
+
 fn one(listen: &Listen, socket: &Socket) -> io::Result<OwnedFd> {
     if let Some(path) = listen.path() {
         if let Some(parent) = Path::new(path).parent() {
