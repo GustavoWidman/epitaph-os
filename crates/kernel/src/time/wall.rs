@@ -61,8 +61,11 @@ static STATE: IrqSpinLock<State> = IrqSpinLock::new(State {
 
 /// How often the clock was set.
 static SETS: AtomicU64 = AtomicU64::new(0);
-/// The tasks that wait for a time on the clock.
-static SLEEPERS: IrqSpinLock<Vec<Arc<Task>>> = IrqSpinLock::new(Vec::new());
+/// The tasks that wait for a time on the clock, by address: there may be
+/// thousands, and each comes and goes with interrupts masked.
+static SLEEPERS: IrqSpinLock<BTreeMap<usize, Arc<Task>>> = IrqSpinLock::new(BTreeMap::new());
+/// How many of them are woken in one go.
+const WOKEN_AT_ONCE: usize = 64;
 /// What else does, by address.
 static WATCHERS: IrqSpinLock<BTreeMap<usize, Weak<dyn Watcher>>> =
     IrqSpinLock::new(BTreeMap::new());
@@ -96,9 +99,15 @@ fn announce() {
     for watcher in watchers {
         watcher.clock_set();
     }
-    let sleepers = SLEEPERS.lock();
-    for task in sleepers.iter() {
-        sched::wake(task);
+    let mut next = Some(0);
+    while let Some(first) = next {
+        let sleepers = SLEEPERS.lock();
+        let mut left = sleepers.range(first..);
+        for (_, task) in left.by_ref().take(WOKEN_AT_ONCE) {
+            sched::wake(task);
+        }
+        // Who comes meanwhile knows that the clock was set.
+        next = left.next().map(|(&address, _)| address);
     }
 }
 
@@ -292,23 +301,22 @@ impl Deadline {
     }
 }
 
-/// The calling task in the list of those that wait for a time on the clock.
-struct Sleeper(Arc<Task>);
+/// The calling task among those that wait for a time on the clock.
+struct Sleeper(usize);
 
 impl Sleeper {
     fn new() -> Sleeper {
         let task = sched::current();
-        SLEEPERS.lock().push(task.clone());
-        Sleeper(task)
+        let address = Arc::as_ptr(&task).addr();
+        SLEEPERS.lock().insert(address, task);
+        Sleeper(address)
     }
 }
 
 impl Drop for Sleeper {
     fn drop(&mut self) {
-        let mut sleepers = SLEEPERS.lock();
-        if let Some(at) = sleepers.iter().position(|it| Arc::ptr_eq(it, &self.0)) {
-            sleepers.swap_remove(at);
-        }
+        let task = SLEEPERS.lock().remove(&self.0);
+        drop(task);
     }
 }
 
