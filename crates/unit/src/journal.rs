@@ -353,6 +353,8 @@ struct Added {
     since: Usec,
     count: u32,
     refused: u64,
+    /// `rate` is of a unit that runs, and has to be known when it logs.
+    runs: bool,
 }
 
 /// How many units are counted before those that are quiet are dropped.
@@ -367,6 +369,8 @@ pub struct Journal {
     bytes: usize,
     limit: usize,
     added: HashMap<Rc<str>, Added>,
+    /// How many units there may be in `added` before it is gone through.
+    most_added: usize,
     default_rate: LogRate,
 }
 
@@ -378,6 +382,7 @@ impl Journal {
             bytes: 0,
             limit,
             added: HashMap::new(),
+            most_added: COUNTED,
             default_rate: LogRate::default(),
         }
     }
@@ -405,16 +410,30 @@ impl Journal {
         self.default_rate = rate;
     }
 
+    /// Gives a unit that starts a rate of its own.
     pub fn set_rate(&mut self, unit: &str, rate: LogRate) {
+        let runs = rate != LogRate::default();
         match self.added.get_mut(unit) {
-            Some(added) => added.rate = rate,
-            None if rate == LogRate::default() => {}
+            Some(added) => (added.rate, added.runs) = (rate, runs),
+            None if !runs => {}
             None => {
                 let added = Added {
                     rate,
+                    runs,
                     ..Added::default()
                 };
                 self.added.insert(unit.into(), added);
+            }
+        }
+    }
+
+    /// Nothing of a unit runs any more. What it logged still counts if it
+    /// starts again at once.
+    pub fn stopped(&mut self, unit: &str) {
+        if let Some(added) = self.added.get_mut(unit) {
+            added.runs = false;
+            if added.count == 0 {
+                self.added.remove(unit);
             }
         }
     }
@@ -442,11 +461,16 @@ impl Journal {
             return Admission::Accepted;
         };
         let now = entry.clock.monotonic;
-        if self.added.len() >= COUNTED && !self.added.contains_key(unit) {
+        if self.added.len() >= self.most_added {
             self.added.retain(|_, added| {
-                added.rate != LogRate::default()
-                    || now.saturating_sub(added.since) < self.default_rate.interval
+                let interval = match added.rate == LogRate::default() {
+                    true => self.default_rate.interval,
+                    false => added.rate.interval,
+                };
+                added.runs || now.saturating_sub(added.since) < interval
             });
+            // Those that are left are not gone through for every new unit.
+            self.most_added = COUNTED.max(2 * self.added.len());
         }
         let added = self.added.entry(unit.clone()).or_default();
         let LogRate { interval, burst } = if added.rate == LogRate::default() {

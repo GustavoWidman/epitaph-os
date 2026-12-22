@@ -405,6 +405,7 @@ impl Init {
 
     fn release(&mut self, name: &Name, directories: &[(DirectoryKind, String)]) {
         self.log.attribution.stopped(name);
+        self.log.journal.stopped(name.as_str());
         if let Some(token) = self.groups.remove(name) {
             self.sources.remove(&token);
             self.account(name);
