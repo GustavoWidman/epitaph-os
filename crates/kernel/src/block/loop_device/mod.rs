@@ -9,6 +9,9 @@
 //! Neither waits for writeback on the filesystem above. A flush follows the
 //! same path down through fsync, including both barriers of a journal commit.
 
+#[cfg(feature = "ktest")]
+pub(crate) use io::carry_out;
+
 mod io;
 
 #[cfg(target_arch = "aarch64")]
