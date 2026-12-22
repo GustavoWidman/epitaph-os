@@ -17,25 +17,39 @@ const PERM: u16 = 0o755;
 /// without. Directories that the archive does not name are the superuser's.
 pub fn fill(volume: &mut Volume<impl Device>, archive: &[u8]) -> Result<(), String> {
     let mut linked: HashMap<(u32, u32, u32), u64> = HashMap::new();
+    let mut directories = Vec::new();
     for entry in Reader::new(archive) {
         let entry = entry.map_err(|err| format!("the archive is damaged: {err}"))?;
         let path = String::from_utf8_lossy(entry.name).into_owned();
-        put(volume, &entry, &mut linked)
+        let id = put(volume, &entry, &mut linked)
             .map_err(|err| format!("{path}: {}", super::explain(err)))?;
+        if entry.file_type == FileType::Directory {
+            directories.push((id, volume.now));
+        }
         if volume.held() > HELD {
             volume
                 .checkpoint()
                 .map_err(|err| format!("{path}: {}", super::explain(err)))?;
         }
     }
+    // Each file that came into a directory has set its times.
+    for (id, time) in directories {
+        volume
+            .update(id, |inode| {
+                inode.mtime = time;
+                inode.ctime = time;
+            })
+            .map_err(super::explain)?;
+    }
     Ok(())
 }
 
+/// Puts one file on the volume and says which number it has there.
 fn put(
     volume: &mut Volume<impl Device>,
     entry: &Entry<'_>,
     linked: &mut HashMap<(u32, u32, u32), u64>,
-) -> cairn::Result<()> {
+) -> cairn::Result<u64> {
     volume.now = i64::from(entry.mtime) * 1_000_000_000;
     let mut parts: Vec<&[u8]> = entry
         .name
@@ -100,7 +114,7 @@ fn put(
     if has_links {
         linked.insert(key, id);
     }
-    Ok(())
+    Ok(id)
 }
 
 /// Writes `data` to the empty file `id`, with holes for its long runs of
@@ -129,8 +143,9 @@ fn write(volume: &mut Volume<impl Device>, id: u64, data: &[u8]) -> cairn::Resul
     }
 }
 
-/// Gives the object `id` the owner, mode and times of `entry`.
-fn own(volume: &mut Volume<impl Device>, id: u64, entry: &Entry<'_>) -> cairn::Result<()> {
+/// Gives the object `id` the owner, mode and times of `entry`, and returns
+/// it.
+fn own(volume: &mut Volume<impl Device>, id: u64, entry: &Entry<'_>) -> cairn::Result<u64> {
     let time = volume.now;
     volume.update(id, |inode| {
         inode.perm = entry.permissions as u16;
@@ -139,7 +154,8 @@ fn own(volume: &mut Volume<impl Device>, id: u64, entry: &Entry<'_>) -> cairn::R
         inode.atime = time;
         inode.mtime = time;
         inode.ctime = time;
-    })
+    })?;
+    Ok(id)
 }
 
 /// `device` as `mknod` takes it, which is how a volume has it.
