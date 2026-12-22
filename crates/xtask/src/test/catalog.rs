@@ -762,6 +762,8 @@ pub(crate) enum Workload {
     CopyUp,
     /// An ext4 filesystem in a file on the root disk.
     Loop,
+    /// `Mixed` with a thread that discards the free blocks over and over.
+    Trim,
 }
 
 impl Workload {
@@ -772,6 +774,7 @@ impl Workload {
             Self::Datasync => "datasync",
             Self::CopyUp => "copy_up",
             Self::Loop => "loop",
+            Self::Trim => "trim",
         }
     }
 }
@@ -779,10 +782,10 @@ impl Workload {
 /// The crash tests of each kernel pair, workload and disk, by seed: each
 /// kernel's own crashes, each replaying the other's, and Linux's own as a
 /// baseline.
-const CRASHES: [(Kernel, Kernel, Workload, DiskDevice, u64); 15] = {
+const CRASHES: [(Kernel, Kernel, Workload, DiskDevice, u64); 18] = {
     use DiskDevice::{Nvme, VirtioBlk, VirtioScsi};
     use Kernel::{Epitaph, Linux};
-    use Workload::{CopyUp, Datasync, Journal, Loop, Mixed};
+    use Workload::{CopyUp, Datasync, Journal, Loop, Mixed, Trim};
     [
         (Epitaph, Epitaph, Mixed, VirtioBlk, 3),
         (Epitaph, Epitaph, Mixed, VirtioScsi, 1),
@@ -799,6 +802,9 @@ const CRASHES: [(Kernel, Kernel, Workload, DiskDevice, u64); 15] = {
         (Linux, Linux, Loop, VirtioBlk, 1),
         (Epitaph, Linux, Loop, VirtioBlk, 1),
         (Epitaph, Epitaph, Loop, VirtioBlk, 1),
+        (Epitaph, Epitaph, Trim, VirtioBlk, 3),
+        (Epitaph, Epitaph, Trim, Nvme, 1),
+        (Linux, Linux, Trim, VirtioBlk, 1),
     ]
 };
 
