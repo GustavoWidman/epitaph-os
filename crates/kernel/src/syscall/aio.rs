@@ -30,7 +30,7 @@ use crate::{
         signal::Restart,
         slack,
         work::{self, By, Expected, Work},
-        workers::{Class, Identity, Job},
+        workers::{Class, Identity, Job, WAITING_BYTES},
     },
     sched,
     sync::IrqSpinLock,
@@ -225,6 +225,14 @@ impl Drop for Reply {
     }
 }
 
+/// Sets memory aside for a request that waits: a `T` and what others keep to
+/// find it. `EAGAIN` if there is none left, as Linux says of a request that it
+/// has no memory for.
+fn waiting<T>(reply: &Reply) -> Result<Room> {
+    let bytes = size_of::<T>() as u64 + WAITING_BYTES;
+    reply.context.room(bytes).map_err(|_| Errno::EAGAIN)
+}
+
 /// Starts the request at `address`. An error is the call's, not an event.
 fn submit(context: &Arc<Context>, address: u64) -> Result<()> {
     let iocb: Iocb = uaccess::read(address)?;
@@ -267,6 +275,8 @@ struct Transfer {
     is_write: bool,
     /// For the vectors.
     _room: Option<Room>,
+    /// For itself, if the disk may take it.
+    _waits: Option<Room>,
 }
 
 impl Transfer {
@@ -318,11 +328,14 @@ fn transfer(reply: Reply, file: Arc<OpenFile>, iocb: &Iocb, is_write: bool) -> R
         IOCB_CMD_PREADV | IOCB_CMD_PWRITEV => Vectors::read(iocb.aio_buf, iocb.aio_nbytes)?,
         _ => Vectors::one(iocb.aio_buf, iocb.aio_nbytes),
     };
-    let room = Room::take_some(vectors.held())?;
+    let held = vectors.held();
+    let room = (held > 0).then(|| reply.context.room(held)).transpose()?;
     let offset = file.has_offsets().then_some(iocb.aio_offset);
     if offset.is_some_and(|offset| offset < 0) {
         return Err(Errno::EINVAL);
     }
+    let is_direct = file.direct_alignment().is_some();
+    let waits = is_direct.then(|| waiting::<Started>(&reply)).transpose()?;
     let transfer = Transfer {
         file,
         vectors,
@@ -330,12 +343,13 @@ fn transfer(reply: Reply, file: Arc<OpenFile>, iocb: &Iocb, is_write: bool) -> R
         manner,
         is_write,
         _room: room,
+        _waits: waits,
     };
     match sched::attempt(|| transfer.start()) {
         Ok(Some(direct)) => Started::watch(reply, transfer, direct, Expected::new()),
         // The disk alone cannot do it, and the caller is not to wait.
-        Ok(None) if transfer.file.direct_alignment().is_some() && !manner.nowait => {
-            Handed::hand_in(reply, Task::Transfer(transfer));
+        Ok(None) if is_direct && !manner.nowait => {
+            Handed::hand_in(reply, Task::Transfer(transfer))?;
         }
         Ok(None) => reply.send(work::through(|| transfer.run())),
         Err(err) => reply.send(Err(err)),
@@ -396,24 +410,27 @@ enum Task {
     Sync { file: Arc<OpenFile>, data: bool },
 }
 
-struct Handed(IrqSpinLock<Option<(Task, Reply, Expected)>>);
+struct Handed {
+    rest: IrqSpinLock<Option<(Task, Reply, Expected)>>,
+    _room: Room,
+}
 
 impl Handed {
-    fn hand_in(reply: Reply, task: Task) {
-        let job = Arc::new(Handed(IrqSpinLock::new(Some((
-            task,
-            reply,
-            Expected::new(),
-        )))));
+    fn hand_in(reply: Reply, task: Task) -> Result<()> {
+        let job = Arc::new(Handed {
+            _room: waiting::<Handed>(&reply)?,
+            rest: IrqSpinLock::new(Some((task, reply, Expected::new()))),
+        });
         let current = current();
         let workers = current.process().workers();
         workers.hand_in(Class::Awaited, Identity::own(), job);
+        Ok(())
     }
 }
 
 impl Job for Handed {
     fn perform(self: Arc<Self>) {
-        let Some((task, reply, expected)) = self.0.lock().take() else {
+        let Some((task, reply, expected)) = self.rest.lock().take() else {
             return;
         };
         let result = match task {
@@ -428,7 +445,7 @@ impl Job for Handed {
     }
 
     fn withdrawn(self: Arc<Self>) {
-        if let Some((_, reply, _expected)) = self.0.lock().take() {
+        if let Some((_, reply, _expected)) = self.rest.lock().take() {
             reply.send(Err(Errno::ENOMEM));
         }
     }
@@ -441,8 +458,7 @@ fn sync(reply: Reply, file: Arc<OpenFile>, iocb: &Iocb, data: bool) -> Result<()
     if !file.has_offsets() {
         return Err(Errno::EINVAL);
     }
-    Handed::hand_in(reply, Task::Sync { file, data });
-    Ok(())
+    Handed::hand_in(reply, Task::Sync { file, data })
 }
 
 /// Waits for a file to be ready, with no thread.
@@ -456,6 +472,7 @@ struct Poll {
     /// What the file announced when that set `claimed`.
     announced: AtomicU32,
     reply: IrqSpinLock<Option<Reply>>,
+    _room: Room,
 }
 
 fn poll(reply: Reply, file: Arc<OpenFile>, iocb: &Iocb) -> Result<()> {
@@ -474,6 +491,7 @@ fn poll(reply: Reply, file: Arc<OpenFile>, iocb: &Iocb) -> Result<()> {
         };
     };
     let context = reply.context.clone();
+    let room = waiting::<Poll>(&reply)?;
     let poll = Arc::new(Poll {
         iocb: reply.iocb,
         file,
@@ -482,6 +500,7 @@ fn poll(reply: Reply, file: Arc<OpenFile>, iocb: &Iocb) -> Result<()> {
         claimed: AtomicBool::new(false),
         announced: AtomicU32::new(0),
         reply: IrqSpinLock::new(Some(reply)),
+        _room: room,
     });
     if !context.allow_cancel(poll.clone()) {
         return Err(Errno::EINVAL);
