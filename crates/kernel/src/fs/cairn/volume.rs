@@ -392,10 +392,12 @@ impl Shelf {
         }
     }
 
-    /// Has this volume let go of leaves once all have more than `bytes`.
+    /// Has this volume let go of leaves once all have more than `bytes`, and
+    /// free large files in parts of an eighth of that.
     #[cfg(feature = "ktest")]
     pub(super) fn limit_leaves(&self, bytes: usize) {
         self.most_leaves.store(bytes, Ordering::Relaxed);
+        self.write_anyway().at_once = (bytes / 8 / Wanted::BYTES).max(2);
     }
 
     /// Bytes of its leaves that are in memory, and of those that could go.

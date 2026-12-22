@@ -511,8 +511,8 @@ impl Node {
 
     /// Has `change` take a name from the inode `id`, which is `raw`. If it is
     /// the last, the inode goes with it, or becomes an orphan if somebody uses
-    /// it, which `change` is told. A directory without a name has nothing in
-    /// it, so it always goes.
+    /// it or it is large, which `change` is told. A directory without a name
+    /// has nothing in it, so it always goes.
     fn losing_a_name(
         &self,
         volume: &mut Volume<Disk>,
@@ -526,7 +526,17 @@ impl Node {
             return Ok(());
         }
         let is_directory = raw.kind == Kind::Directory;
-        let (in_use, unused) = self.shared.take_unused(id);
+        let is_large = volume.is_large(id);
+        let (in_use, unused) = match is_large {
+            // It stays like one in use, and goes in parts.
+            true => {
+                volume
+                    .look(|volume| Node::insert(&self.shared, volume, id))
+                    .map_err(report)?;
+                (true, None)
+            }
+            false => self.shared.take_unused(id),
+        };
         let changed = change(volume, in_use && !is_directory);
         self.shared.taken(unused, changed.is_err());
         changed.map_err(report)?;

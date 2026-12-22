@@ -34,6 +34,7 @@ pub(super) const TESTS: &[Test] = &[
     ("unlinked_while_open", unlinked_while_open),
     ("gone_beside_a_writeback", gone_beside_a_writeback),
     ("synced_beside_removals", synced_beside_removals),
+    ("large_files_go", large_files_go),
     ("synced_survives", synced_survives),
     ("found_in_the_log", found_in_the_log),
     ("mapped_pages", mapped_pages),
@@ -570,6 +571,93 @@ fn synced_beside_removals() -> TestResult {
     removed?;
     fs.remount(true)
         .map_err(|_| "the volume did not become read-only")
+}
+
+/// A large file is freed in parts, whichever way it lost its last name, by the
+/// next sync after nobody has it open. Others change the volume meanwhile.
+fn large_files_go() -> TestResult {
+    const EXTENTS: usize = 1200;
+    let (fs, disk) = mount(empty()?)?;
+    let root = fs.root();
+    fs.limit_leaves(256 << 10);
+    let free = |fs: &cairnfs::CairnFs| {
+        fs.stats()
+            .map(|stats| stats.free_blocks as usize)
+            .ok_or("no statfs counts")
+    };
+    // Every other page, so that no two are in one extent.
+    let scattered = |name: &[u8]| {
+        let file = file(&root, name, b"x")?;
+        for i in 1..EXTENTS {
+            file.write_at(WriteAt::Offset((2 * i * PAGE_SIZE) as u64), b"x")
+                .map_err(|_| "a write failed")?;
+            sched::yield_now();
+        }
+        fs.sync().map_err(|_| "sync failed")?;
+        fs.drop_caches();
+        Ok::<_, &'static str>(file)
+    };
+
+    let is_over = Arc::new(AtomicBool::new(false));
+    let join = Join::new();
+    let (others, over) = (root.clone(), is_over.clone());
+    join.spawn(move || {
+        while !over.load(Ordering::Acquire) {
+            file(&others, b"beside", b"beside")?;
+            others.unlink(b"beside").map_err(|_| "unlink failed")?;
+            sched::yield_now();
+        }
+        Ok(())
+    })?;
+    let gone = || -> TestResult {
+        drop(scattered(b"large")?);
+        let mut volume = open(disk.durable.lock().clone())?;
+        let id = named(&mut volume, b"large").map_err(|_| "a name is missing")?;
+        volume.at_once = 2;
+        check(volume.is_large(id), "the file is not large")?;
+        drop(volume);
+        let before = free(&fs)?;
+        root.unlink(b"large").map_err(|_| "unlink failed")?;
+        fs.sync().map_err(|_| "sync failed")?;
+        let is_free = free(&fs)? > before + EXTENTS / 2;
+        check(is_free, "an unlinked file keeps its blocks")?;
+
+        drop(scattered(b"large")?);
+        file(&root, b"new", b"new")?;
+        let before = free(&fs)?;
+        root.rename(b"new", &root, b"large", RenameMode::Replace)
+            .map_err(|_| "rename failed")?;
+        fs.sync().map_err(|_| "sync failed")?;
+        let is_free = free(&fs)? > before + EXTENTS / 2;
+        check(is_free, "a replaced file keeps its blocks")?;
+
+        let held = scattered(b"held")?;
+        let before = free(&fs)?;
+        root.unlink(b"held").map_err(|_| "unlink failed")?;
+        fs.sync().map_err(|_| "sync failed")?;
+        let mut byte = [0];
+        let read = held.read_at((2 * (EXTENTS - 1) * PAGE_SIZE) as u64, &mut byte);
+        check(read == Ok(1) && byte == *b"x", "an open file lost its data")?;
+        drop(held);
+        fs.sync().map_err(|_| "sync failed")?;
+        let is_free = free(&fs)? > before + EXTENTS / 2;
+        check(is_free, "a closed file keeps its blocks")
+    };
+    let gone = gone();
+    is_over.store(true, Ordering::Release);
+    join.wait(1)?;
+    gone?;
+
+    fs.sync().map_err(|_| "sync failed")?;
+    let mut volume = open(disk.durable.lock().clone())?;
+    check(
+        contents(&mut volume, &[b"large"])? == b"new",
+        "the new file is not in the place of the large one",
+    )?;
+    check(
+        volume.release_orphans() == Ok(0),
+        "a large file was left for the next mount",
+    )
 }
 
 /// What `fsync` returned for is there after a power cut, with the names of

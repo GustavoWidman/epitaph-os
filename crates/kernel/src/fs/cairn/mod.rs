@@ -245,6 +245,7 @@ impl Shared {
         if is_old() || self.volume.holds_much() {
             self.send_unsent()?;
         }
+        self.shrink_orphans();
         let _one = self.committing.lock();
         if is_done() {
             return Ok(());
@@ -328,6 +329,7 @@ impl Shared {
         loop {
             written = written.and(self.write_back_all());
             self.send_unsent()?;
+            self.shrink_orphans();
             {
                 let _one = self.committing.lock();
                 self.reap();
@@ -500,6 +502,33 @@ impl Shared {
         last.map_err(|_| Errno::ENOSPC)
     }
 
+    /// Frees the large ones among the orphans that nothing holds any more,
+    /// but for what [`reap`](Self::reap) frees at once. Others can have the
+    /// volume between two parts and while the disk reads the leaves for one.
+    fn shrink_orphans(&self) {
+        if self.orphans.lock().is_empty() {
+            return;
+        }
+        let unused = {
+            let orphans = self.orphans.lock();
+            let nodes = self.nodes.lock();
+            unused_orphans(&orphans, &nodes, &self.dirty.lock())
+        };
+        for id in unused {
+            // Whoever else frees it at the same time may be done with it. An
+            // error comes again when `reap` frees the rest.
+            while self.volume.read().is_large(id) {
+                let shrunk = self
+                    .volume
+                    .look(|volume| volume.need_to_shrink(id))
+                    .and_then(|()| self.volume.write_anyway().shrink(id).map_err(report));
+                if !matches!(shrunk, Ok(true)) {
+                    break;
+                }
+            }
+        }
+    }
+
     /// Frees the orphans that nothing holds any more. One that the volume has
     /// no room to free stays for the next time.
     fn reap(&self) {
@@ -513,16 +542,7 @@ impl Shared {
             let mut orphans = self.orphans.lock();
             let mut nodes = self.nodes.lock();
             let mut dirty = self.dirty.lock();
-            let doomed: Vec<u64> = orphans
-                .iter()
-                .copied()
-                .filter(|id| {
-                    nodes.get(id).is_some_and(|node| {
-                        let holders = 1 + usize::from(dirty.contains_key(id));
-                        !node.is_named() && Arc::strong_count(node) == holders
-                    })
-                })
-                .collect();
+            let doomed = unused_orphans(&orphans, &nodes, &dirty);
             for id in &doomed {
                 orphans.remove(id);
             }
@@ -885,6 +905,21 @@ pub(super) fn identify(device: &BlockDevice) -> Option<([u8; 16], Vec<u8>)> {
         let (uuid, label) = cairn::identify(&block)?;
         Some((uuid, label.to_vec()))
     })
+}
+
+/// Those of the `orphans` that nothing holds any more.
+fn unused_orphans(
+    orphans: &BTreeSet<u64>,
+    nodes: &BTreeMap<u64, Arc<Node>>,
+    dirty: &BTreeMap<u64, Arc<Node>>,
+) -> Vec<u64> {
+    let is_unused = |id: &u64| {
+        nodes.get(id).is_some_and(|node| {
+            let holders = 1 + usize::from(dirty.contains_key(id));
+            !node.is_named() && Arc::strong_count(node) == holders
+        })
+    };
+    orphans.iter().copied().filter(is_unused).collect()
 }
 
 /// Mounts the volume on `device`. A read-write mount needs a writable disk
