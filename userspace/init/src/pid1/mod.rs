@@ -37,7 +37,7 @@ mod utmp;
 mod varlink;
 mod writer;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -218,6 +218,11 @@ struct Init {
     stream_places: Quota,
     /// Listeners that nothing waits for until then.
     resting: Vec<(u64, Usec)>,
+    /// What programs log to and nothing is read from while the journal's
+    /// writer is behind.
+    held: BTreeSet<u64>,
+    /// The one of them that took the last room there was.
+    last_heard: u64,
     /// When the log last heard of one.
     rest_told: Option<Usec>,
     bus: bus::Bus,
@@ -390,6 +395,8 @@ impl Init {
             client_places: Quota::new(CLIENTS),
             stream_places: Quota::new(STREAMS),
             resting: Vec::new(),
+            held: BTreeSet::new(),
+            last_heard: 0,
             rest_told: None,
             bus: bus::Bus::default(),
             varlink: varlink::Varlink::default(),
@@ -690,6 +697,7 @@ impl Init {
     fn turn(&mut self) {
         self.check_trial();
         self.renew_watchdog();
+        self.read_held();
         let due = self.manager.deadline();
         // It rests until the end of a trial, as `renew_watchdog` does.
         let watchdog = self
@@ -709,7 +717,10 @@ impl Init {
                     .and_then(writer::Supervisor::deadline),
             )
             .min();
-        let idle = self.events.is_empty() && !self.log.pending() && !self.unreaped;
+        // A native packet may still have records after its fd goes quiet.
+        let native = self.log.native_token;
+        let pending = self.log.pending() && !self.held.contains(&native);
+        let idle = self.events.is_empty() && !pending && !self.unreaped;
         let timeout = match self.turns.wait(deadline, sys::clock().monotonic) {
             _ if !idle => 0,
             None => -1,
@@ -719,9 +730,7 @@ impl Init {
         if !idle || !ready.is_empty() {
             self.turns.heard();
         }
-        // A native packet may still have records after its fd goes quiet.
-        let native = self.log.native_token;
-        if self.log.pending() && !ready.iter().any(|&(token, _)| token == native) {
+        if pending && !ready.iter().any(|&(token, _)| token == native) {
             ready.push((native, libc::EPOLLIN as u32));
         }
         self.expire_bus();
@@ -893,6 +902,10 @@ impl Init {
         let Some(mut source) = self.sources.remove(&token) else {
             return;
         };
+        if self.hold(token, &source) {
+            self.sources.insert(token, source);
+            return;
+        }
         let mut keep = true;
         let journal_link = matches!(source, Source::JournalListener(_));
         match &mut source {
@@ -933,7 +946,7 @@ impl Init {
                     };
                     let Some(length) = read else { break };
                     bytes += length;
-                    if bytes >= 256 << 10 {
+                    if bytes >= 256 << 10 || log.is_full() {
                         break;
                     }
                 }
@@ -949,7 +962,7 @@ impl Init {
             }
             Source::Kernel(file) => {
                 let mut left = 64;
-                while left > 0 && self.log.read_kernel(&self.manager, file) {
+                while left > 0 && !self.log.is_full() && self.log.read_kernel(&self.manager, file) {
                     left -= 1;
                 }
             }
@@ -1069,6 +1082,9 @@ impl Init {
             Source::Swaps(_) => self.read_swaps(),
         }
         if keep {
+            if self.hold(token, &source) {
+                self.last_heard = token;
+            }
             self.sources.insert(token, source);
         }
     }

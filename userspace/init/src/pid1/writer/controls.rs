@@ -88,13 +88,13 @@ impl Snapshot {
                         let rc = unsafe {
                             libc::ioctl(s.socket.as_raw_fd(), libc::FIONREAD, &mut bytes)
                         };
-                        if rc < 0 || bytes > 0 {
+                        if rc < 0 || bytes > 0 || s.unhandled() > 0 {
                             self.streams.insert(
                                 token,
                                 if rc < 0 {
                                     u64::MAX
                                 } else {
-                                    s.received.saturating_add(bytes as u64)
+                                    s.handled + s.unhandled() + bytes as u64
                                 },
                             );
                         }
@@ -108,7 +108,7 @@ impl Snapshot {
         }
         self.streams.retain(|token, limit| {
             matches!(sources.get(token), Some(Source::Stream(s))
-                if s.received < *limit && readable(&s.socket))
+                if s.handled < *limit && (s.unhandled() > 0 || readable(&s.socket)))
         });
         self.sources.retain(|token| match sources.get(token) {
             Some(Source::Kernel(fd)) => log.boot_time <= self.at.monotonic && readable(fd),

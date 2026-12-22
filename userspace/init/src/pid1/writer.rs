@@ -3,13 +3,14 @@
 mod controls;
 mod input;
 mod process;
+mod room;
 mod storage;
 
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
-use journal::handoff::{stop, Admission, Passed, Queue, Response, FRAME};
+use journal::handoff::{stop, Admission, Gate, Notice, Passed, Queue, Response, FRAME};
 use unit::journal::{Identity, Record};
 use unit::manager::Pid;
 use unit::value::{Exit, MSEC, SEC};
@@ -88,6 +89,7 @@ struct Updates {
 
 pub(super) struct Supervisor {
     queue: Queue,
+    gate: Gate,
     pub enabled: bool,
     inputs: input::Inputs,
     controls: controls::Requests,
@@ -102,14 +104,14 @@ pub(super) struct Supervisor {
     delay: u64,
     starts: u64,
     last_exit: i32,
-    reported: u64,
-    notice_at: u64,
+    notice: Notice,
 }
 
 impl Supervisor {
     pub fn new(enabled: bool) -> Self {
         Self {
             queue: Queue::default(),
+            gate: Gate::default(),
             enabled,
             inputs: Default::default(),
             controls: Default::default(),
@@ -124,8 +126,7 @@ impl Supervisor {
             delay: FIRST_DELAY,
             starts: 0,
             last_exit: 0,
-            reported: 0,
-            notice_at: 0,
+            notice: Notice::default(),
         }
     }
 
@@ -139,8 +140,8 @@ impl Supervisor {
         }
     }
 
-    fn recovering(&self) -> bool {
-        self.ready && self.queue.loss.records > self.reported && self.queue.charged() < 1 << 20
+    fn notice_due(&self) -> Option<u64> {
+        self.notice.due(&self.queue).filter(|_| self.ready)
     }
 
     fn pending(&self) -> bool {
@@ -153,6 +154,7 @@ impl Supervisor {
             .into_iter()
             .chain(self.input_deadline())
             .chain(self.control_deadline())
+            .chain(self.gate.deadline())
             .min()
     }
     fn wakeup(&self) -> Option<u64> {
@@ -161,7 +163,7 @@ impl Supervisor {
         } else if self.ready && self.pending() && !self.watching {
             Some(0)
         } else {
-            self.recovering().then_some(self.notice_at)
+            self.notice_due()
         }
     }
 
@@ -368,14 +370,9 @@ impl Init {
             writer.lost_link(e);
             return;
         }
-        if writer.recovering() && now >= writer.notice_at {
-            let delta = writer.queue.loss.records - writer.reported;
-            writer.reported = writer.queue.loss.records;
-            writer.notice_at = now.saturating_add(SEC);
-            self.log.writer_notice(
-                &self.manager,
-                format!("journal writer lost or could not confirm {delta} records"),
-            );
+        if writer.notice_due().is_some_and(|due| now >= due) {
+            let text = writer.notice.tell(&writer.queue, now);
+            self.log.say(&self.manager, None, 4, text);
         }
     }
 
@@ -469,11 +466,12 @@ impl Init {
             if let Some(passed) = updates.passed {
                 self.log.projected(&self.manager, passed)?;
             }
+            self.read_held();
             let writer = self.log.writer.as_mut().unwrap();
             let mut events = libc::POLLIN;
             if writer.ready && !sent {
                 writer.flush(fd)?;
-                if !writer.queue.pending() && !writer.has_inputs() {
+                if !writer.queue.pending() && !writer.has_inputs() && self.held.is_empty() {
                     match send(fd, &stop()) {
                         Ok(()) => sent = true,
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}

@@ -6,7 +6,7 @@ use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type State = BTreeMap<String, i64>;
 
@@ -34,6 +34,11 @@ fn until(mut accept: impl FnMut(&State) -> bool) -> io::Result<State> {
         }
         sleep(Duration::from_millis(20));
     }
+}
+
+/// Another writer that has caught up, or programs may have to wait for it.
+fn recovered(pid: i64) -> io::Result<State> {
+    until(|s| s["ready"] == 1 && s["pid"] != pid && s["queued"] == 0)
 }
 
 fn signal(pid: i64, sig: i32) {
@@ -86,7 +91,8 @@ impl Inputs {
     }
 
     // A large extra field goes to the writer but does not inflate the
-    // recent display ring. Even a stopped writer must not back up send().
+    // recent display ring. A stopped writer backs up send() for a while,
+    // but not for good.
     fn flood(&self, priority: u8, count: usize) -> io::Result<()> {
         let data = format!(
             "PRIORITY={priority}\nMESSAGE=flood\nEXTRA={}\n",
@@ -143,10 +149,12 @@ pub fn run() -> io::Result<()> {
     inputs.flood(2, 16)?;
     let urgent = until(|s| s["urgent"] > held["urgent"])?;
     assert!(urgent["bytes"] > held["bytes"] && urgent["bytes"] <= 2 << 20);
+    // This one dies with a full queue, those after it with an empty one.
+    assert!(urgent["queued"] > 0 && urgent["flight"] > 0, "{urgent:?}");
 
     signal(pid, 9);
     inputs.exercise("killed")?;
-    let mut next = until(|s| s["ready"] == 1 && s["pid"] != pid)?;
+    let mut next = recovered(pid)?;
     assert!(next["uncertain"] >= initial["uncertain"] + urgent["flight"]);
     for mark in ["first", "second", "third", "fourth", "fifth"] {
         let pid = next["pid"];
@@ -158,7 +166,7 @@ pub fn run() -> io::Result<()> {
             let down = state()?;
             assert_eq!((down["pid"], down["ready"]), (0, 0), "{down:?}");
         }
-        next = until(|s| s["ready"] == 1 && s["pid"] != pid)?;
+        next = recovered(pid)?;
     }
     assert_eq!(next["starts"], initial["starts"] + 6);
     inputs.exercise("restarted")?;
@@ -334,18 +342,29 @@ fn stored() -> io::Result<BTreeSet<u32>> {
     Ok(found)
 }
 
+/// Writes as many lines, each by itself, and leaves in `longest` for how
+/// many milliseconds one of them was held at most.
+pub fn lines(count: u32, longest: &str) -> io::Result<()> {
+    let mut held = Duration::ZERO;
+    for number in 0..count {
+        let start = Instant::now();
+        io::stdout().write_all(format!("line-{number}\n").as_bytes())?;
+        held = held.max(start.elapsed());
+    }
+    fs::write(longest, held.as_millis().to_string())
+}
+
 /// Writes a burst to the unit's own output and to both sockets, asks for a
 /// sync right away and looks for every line in the files. The manager takes
 /// 64 datagrams of a socket at a time, so it can be behind when the call comes.
-pub fn sync() -> io::Result<()> {
-    const BURST: u32 = 256;
+pub fn sync(rounds: u32, burst: u32) -> io::Result<()> {
     let native = UnixDatagram::unbound()?;
     native.connect("/run/systemd/journal/socket")?;
     let syslog = UnixDatagram::unbound()?;
     syslog.connect("/dev/log")?;
-    for round in 0..8 {
-        let first = round * 3 * BURST;
-        let written = first + 3 * BURST;
+    for round in 0..rounds {
+        let first = round * 3 * burst;
+        let written = first + 3 * burst;
         let packets = |number: u32, start: &str| -> Vec<String> {
             let numbers = (first + number..written).step_by(3);
             numbers.map(|n| format!("{start}sync-{n};\n")).collect()
@@ -369,7 +388,10 @@ pub fn sync() -> io::Result<()> {
         )?;
         let mut reply = String::new();
         link.read_to_string(&mut reply)?;
-        assert!(reply.contains("\"parameters\":{}"), "round {round}: {reply}");
+        assert!(
+            reply.contains("\"parameters\":{}"),
+            "round {round}: {reply}"
+        );
         let stored = stored()?;
         let missing: Vec<u32> = (0..written).filter(|n| !stored.contains(n)).collect();
         assert!(missing.is_empty(), "round {round} lacks {missing:?}");

@@ -1,4 +1,4 @@
-use journal::handoff::{stop, Ack, Admission, Decoder, Queue, Response, FRAME};
+use journal::handoff::{stop, Ack, Admission, Decoder, Gate, Notice, Queue, Response, FRAME};
 use std::io;
 use unit::journal::{Entry, Id, Identity, Origin, Sender};
 use unit::manager::Clock;
@@ -415,4 +415,139 @@ fn dropped_records_account_for_all_payload_and_frame_bytes() {
     assert_eq!(q.loss.records, 1);
     assert_eq!(q.loss.bytes, charge as u64);
     assert_eq!(q.charged(), charge + 1700000);
+}
+
+/// Has the writer deal with `count` records.
+fn work(q: &mut Queue, count: usize) {
+    for _ in 0..count {
+        let mut sequence = q.published + 1;
+        if q.in_flight() == 0 {
+            // A writer that died leaves a gap before this one.
+            sequence = u64::from_le_bytes(packet(q)[8..16].try_into().unwrap());
+        }
+        q.acknowledge(ack(sequence)).unwrap();
+    }
+}
+
+#[test]
+fn programs_wait_for_a_writer_that_is_behind() {
+    let mut q = Queue::default();
+    let mut gate = Gate::default();
+    let mut next = 0;
+    // One with an old acknowledgement gets the whole time.
+    let mut now = 100 * Gate::PATIENCE;
+    let mut waits = 0;
+    while next < 100_000 {
+        gate.look(&q, now);
+        while next < 100_000 && !gate.full(&q) {
+            next += 1;
+            push(&mut q, next, 20, 6);
+        }
+        if gate.full(&q) {
+            waits += 1;
+            // Whatever the manager has to say still fits.
+            assert!(q.count() < 3200);
+        }
+        now += Gate::PATIENCE - 1;
+        let some = q.count().min(1000);
+        work(&mut q, some);
+    }
+    assert!(waits > 10);
+    let rest = q.count();
+    work(&mut q, rest);
+    assert_eq!((q.published, q.loss.records), (100_000, 0));
+}
+
+#[test]
+fn the_largest_packet_fits_beside_what_shuts_the_gate() {
+    let mut q = Queue::default();
+    let mut gate = Gate::default();
+    let mut next = 0;
+    while !gate.full(&q) {
+        next += 1;
+        push(&mut q, next, 256 << 10, 6);
+    }
+    assert_eq!(q.loss.records, 0);
+}
+
+#[test]
+fn a_stalled_writer_frees_the_programs_until_it_goes_on() {
+    let mut q = Queue::default();
+    let mut gate = Gate::default();
+    let mut next = 0;
+    let mut fill = |q: &mut Queue, gate: &mut Gate| {
+        for _ in 0..5000 {
+            if gate.full(q) {
+                return;
+            }
+            next += 1;
+            push(q, next, 20, 6);
+        }
+    };
+    fill(&mut q, &mut gate);
+    let start = 7;
+    gate.look(&q, start);
+    assert_eq!(gate.deadline(), Some(start + Gate::PATIENCE));
+    // Any progress counts.
+    work(&mut q, 1);
+    let start = start + Gate::PATIENCE - 1;
+    gate.look(&q, start);
+    gate.look(&q, start + Gate::PATIENCE - 1);
+    assert!(gate.full(&q));
+    gate.look(&q, start + Gate::PATIENCE);
+    assert!(!gate.full(&q));
+    assert_eq!(gate.deadline(), None);
+    // A writer that died has not gone on either.
+    q.disconnect();
+    fill(&mut q, &mut gate);
+    gate.look(&q, start + 9 * Gate::PATIENCE);
+    assert!(!gate.full(&q) && q.loss.records > 0);
+    work(&mut q, 1);
+    gate.look(&q, start + 9 * Gate::PATIENCE);
+    assert!(gate.full(&q));
+    let rest = q.count();
+    work(&mut q, rest);
+    gate.look(&q, start + 9 * Gate::PATIENCE);
+    assert!(!gate.full(&q));
+}
+
+#[test]
+fn a_notice_of_lost_records_waits_for_a_store_that_works() {
+    let mut q = Queue::default();
+    let mut notice = Notice::default();
+    let mut sequence = 0;
+    let mut record = |q: &mut Queue, published| {
+        sequence += 1;
+        push(q, sequence, 20, 6);
+        packet(q);
+        let ack = Ack {
+            published,
+            ..ack(sequence)
+        };
+        q.acknowledge(ack).unwrap();
+    };
+    assert_eq!(notice.due(&q), None);
+    record(&mut q, false);
+    assert_eq!(notice.due(&q), Some(0));
+    let text = notice.tell(&q, 50);
+    assert!(text.contains(" 1 records, 1 since boot"), "{text}");
+    assert_eq!(notice.due(&q), None);
+    // The store takes none of them: each is another loss.
+    let mut now = 50;
+    let mut waits = Vec::new();
+    for _ in 0..4 {
+        record(&mut q, false);
+        let due = notice.due(&q).unwrap();
+        waits.push((due - now) / 1_000_000);
+        now = due;
+        notice.tell(&q, now);
+    }
+    assert_eq!(waits, [1, 2, 4, 8]);
+    record(&mut q, false);
+    record(&mut q, true);
+    assert_eq!(notice.due(&q), Some(now + 1_000_000));
+    let text = notice.tell(&q, now + 1_000_000);
+    assert!(text.contains(" 1 records, 6 since boot"), "{text}");
+    record(&mut q, true);
+    assert_eq!(notice.due(&q), None);
 }
