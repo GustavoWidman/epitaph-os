@@ -122,6 +122,13 @@ impl SpecialFiles for SpecialHandle {
     }
 }
 
+/// Runs `body` with far less stack than a frame for each level of a deep tree
+/// takes.
+pub fn on_a_small_stack(body: fn()) {
+    let thread = std::thread::Builder::new().stack_size(256 * 1024);
+    thread.spawn(body).unwrap().join().unwrap();
+}
+
 /// A tmpfs root, the VFS over it, and one task's context, descriptors, and
 /// credentials.
 pub struct World {

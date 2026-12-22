@@ -824,6 +824,34 @@ impl Drop for Node {
         if *self.handed_out.get_mut() {
             self.fs.handed_out.lock().remove(&self.ino);
         }
+        // What is in a directory goes one file after the other, not one
+        // within the other: a tree has no greatest depth.
+        let mut entries = self.take_entries();
+        let mut open = Vec::new();
+        while let Some((_, entry)) = entries.pop_first() {
+            let node = Arc::into_inner(entry.node);
+            let below = node.map_or(BTreeMap::new(), |mut node| node.take_entries());
+            if !below.is_empty() {
+                let beside = core::mem::replace(&mut entries, below);
+                if !beside.is_empty() {
+                    open.push(beside);
+                }
+            }
+            if entries.is_empty() {
+                let Some(above) = open.pop() else { return };
+                entries = above;
+            }
+        }
+    }
+}
+
+impl Node {
+    /// The files in a directory that goes away, which has none then.
+    fn take_entries(&mut self) -> BTreeMap<u64, Entry> {
+        match &mut self.state.get_mut().body {
+            Body::Directory(dir) => core::mem::take(&mut dir.entries),
+            _ => BTreeMap::new(),
+        }
     }
 }
 

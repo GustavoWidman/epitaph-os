@@ -252,17 +252,27 @@ pub(crate) fn echoes(
     dentry: &Arc<Dentry>,
 ) -> Vec<Echo> {
     let mut all = Vec::new();
-    spread(source, Some(on), group, dentry, &mut all);
+    // Groups hear from each other in lines as long as anyone likes, so
+    // nothing recurses.
+    let mut left = alloc::vec![(source.clone(), Some(on), group.clone())];
+    while let Some((source, on, group)) = left.pop() {
+        let (source, groups) = echoes_in(&source, on, &group, dentry, &mut all);
+        let groups = groups.into_iter().rev();
+        left.extend(groups.map(|group| (source.clone(), None, group)));
+    }
     all
 }
 
-fn spread(
+/// The echoes on the members of `group` and on those of its slaves that tell
+/// nobody. Returns the groups of the other slaves, and which copy theirs
+/// hear from.
+fn echoes_in(
     source: &Arc<Mount>,
     on: Option<&Arc<Mount>>,
     group: &Arc<Group>,
     dentry: &Arc<Dentry>,
     all: &mut Vec<Echo>,
-) {
+) -> (Arc<Mount>, Vec<Arc<Group>>) {
     let mut echo = |source: &Arc<Mount>, mount: Arc<Mount>, how| {
         let attached = mount.ns().is_some_and(|ns| !ns.anonymous);
         if !attached || !dentry.is_within(&mount.root) {
@@ -304,9 +314,7 @@ fn spread(
             Some(own) => groups.push(own),
         }
     }
-    for own in groups {
-        spread(source, None, &own, dentry, all);
-    }
+    (source.clone(), groups)
 }
 
 /// What a copy of a tree does with the unbindable mounts in it.
