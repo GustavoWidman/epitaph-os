@@ -36,11 +36,11 @@ pub mod stats;
 pub mod tcp;
 pub mod udp;
 
-use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
 use core::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::NonZeroU32,
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
 
@@ -296,6 +296,12 @@ impl Discover {
         let all = [Dont, Want, Do, Probe, Interface, Omit];
         all.get(usize::try_from(raw).ok()?).copied()
     }
+
+    /// Whether this machine cuts what is too long for the path.
+    fn cuts(self) -> bool {
+        use Discover::*;
+        matches!(self, Dont | Want | Omit)
+    }
 }
 
 /// A set of the things a receive can tell of a datagram besides its bytes.
@@ -515,6 +521,7 @@ impl Common {
             suppress_loop: !self.multicast.looping,
             suppress_loop6: !self.multicast6.looping,
             own_mtu: self.discover >= Discover::Probe,
+            cuts6: if self.discover.cuts() { usize::MAX } else { 0 },
             socket: None,
         }
     }
@@ -551,13 +558,12 @@ impl Common {
         }
     }
 
-    /// Whether routers must not cut a packet of `size` bytes to `dst`: an
-    /// error if it would have to be cut here and may not be.
-    pub fn forbids_cutting(&self, path: &Path, dst: IpAddr, size: usize) -> Result<bool, Errno> {
+    /// Whether routers must not cut a packet of `size` bytes: an error if it
+    /// would have to be cut here and may not be.
+    pub fn forbids_cutting(&self, path: &Path, size: usize) -> Result<bool, Errno> {
         use Discover::*;
         let whole = path.local.is_some() || size <= self.mtu(path);
-        let cuts = dst.is_ipv4() && matches!(self.discover, Dont | Want | Omit);
-        if !whole && !cuts {
+        if !whole && !self.discover.cuts() {
             return Err(Errno::EMSGSIZE);
         }
         Ok(match self.discover {
@@ -650,10 +656,17 @@ pub struct Tables {
     pub unprivileged: ports::Unprivileged,
     pub settings: settings::Settings,
     pub stats: stats::Stats,
-    reassembler: IrqSpinLock<Reassembler>,
+    /// One for each family, so that neither takes the room of the other.
+    reassemblers: [IrqSpinLock<Reassembler>; 2],
     /// What holds back the errors to senders.
     limiter: IrqSpinLock<Limiter>,
     learned: Learned,
+}
+
+impl Tables {
+    fn reassembler(&self, v6: bool) -> &IrqSpinLock<Reassembler> {
+        &self.reassemblers[usize::from(v6)]
+    }
 }
 
 /// What routers said of single destinations, and how many those are, so that
@@ -926,6 +939,10 @@ pub struct Sender {
     pub local: Option<u64>,
     /// What routers said of the path's MTU does not count.
     pub own_mtu: bool,
+    /// The longest fragments to cut an IPv6 packet into that is too long for
+    /// its path, zero if that is not to be: routers never cut one, and TCP
+    /// sends shorter segments instead.
+    pub cuts6: usize,
     /// Sockets of this machine do not hear its multicast packets of each
     /// family.
     pub suppress_loop: bool,
@@ -946,6 +963,7 @@ impl Sender {
                 whole: Some(whole),
             }),
             origin: Origin::Kernel,
+            cuts6: usize::MAX,
             ..Sender::default()
         }
     }
@@ -1323,7 +1341,7 @@ fn leave_whole(
             return;
         }
     }
-    if let Some(packet) = leave(config, path, dst, packet, meta, out) {
+    if let Some(packet) = leave(config, path, dst, packet, sender.cuts6, meta, out) {
         let quoted = net::icmp::Quoted::parse(packet.front());
         if let Some(quoted) = quoted {
             icmp::too_big(&quoted, path.mtu, out);
@@ -1332,13 +1350,16 @@ fn leave_whole(
 }
 
 /// Sends `packet`, of this machine or forwarded, over the interface of
-/// `path`; gives it back when it is too big and may not be cut.
+/// `path`; gives it back when it is too big and cannot be cut. One of IPv6
+/// may be only if `cuts6` says how short its fragments have to be, which it
+/// then is for a wider path too.
 #[inline]
 fn leave(
     config: &Config,
     path: &config::Path,
     dst: IpAddr,
     packet: Packet,
+    cuts6: usize,
     meta: &mut Meta,
     out: &mut Queue,
 ) -> Option<Packet> {
@@ -1353,18 +1374,34 @@ fn leave(
         loopback(config, packet, path.is_local(), false, meta, out);
         return None;
     }
-    if ip::packet_size(&packet) <= path.mtu {
+    let v6 = dst.is_ipv6();
+    let mtu = match cuts6 {
+        1.. if v6 => path.mtu.min(cuts6),
+        _ => path.mtu,
+    };
+    if ip::packet_size(&packet) <= mtu {
         let mut packet = packet;
         packet.tx_queue = meta.queue;
         netdev::ethernet::output(link, path, dst, packet);
         return None;
     }
-    let (stats, v6) = (&out.net.inet.stats, dst.is_ipv6());
-    if !ip::may_fragment(&packet) {
-        stats.count(v6, Stat::FragmentationFailed);
-        return Some(packet);
-    }
-    let fragments = fragments(packet, path.mtu);
+    let stats = &out.net.inet.stats;
+    let cuts = if v6 {
+        cuts6 != 0
+    } else {
+        ip::may_fragment(&packet)
+    };
+    let fragments = match cuts {
+        true => fragments(packet, mtu),
+        false => Err(Box::new(packet)),
+    };
+    let fragments = match fragments {
+        Ok(fragments) => fragments,
+        Err(packet) => {
+            stats.count(v6, Stat::FragmentationFailed);
+            return Some(*packet);
+        }
+    };
     stats.count(v6, Stat::Fragmented);
     stats.add(v6, Stat::FragmentsMade, fragments.len());
     for mut fragment in fragments {
@@ -1374,22 +1411,41 @@ fn leave(
     None
 }
 
-/// The fragments of `packet` for a path of `mtu`, none if it is broken. A
-/// super-segment is cut into its segments first.
+/// The fragments of `packet` for a path of `mtu`, or the packet if its
+/// headers leave no room for data or it is broken. A super-segment is cut
+/// into its segments first.
 #[cold]
-fn fragments(mut packet: Packet, mtu: usize) -> Vec<Packet> {
+fn fragments(mut packet: Packet, mtu: usize) -> Result<Vec<Packet>, Box<Packet>> {
     if let Some(mss) = packet.gso {
-        let segments = net::gso::segment(&packet, usize::from(mss)).unwrap_or_default();
-        let cut = |segment| fragments(segment, mtu);
-        return segments.into_iter().flat_map(cut).collect();
+        let Ok(segments) = net::gso::segment(&packet, usize::from(mss)) else {
+            return Err(Box::new(packet));
+        };
+        let cut = segments.into_iter().map(|segment| fragments(segment, mtu));
+        let cut = cut.collect::<Result<Vec<_>, _>>();
+        return cut.map(|cut| cut.concat()).map_err(|_| Box::new(packet));
     }
     if packet.checksum == Checksum::Missing && net::gso::finish_checksum(&mut packet).is_err() {
-        return Vec::new();
+        return Err(Box::new(packet));
     }
-    // Ids that no other machine can guess.
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let id = secret().wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed)) as u16;
-    frag::fragment(&packet, mtu, id).unwrap_or_default()
+    frag::fragment(&packet, mtu, fragment_id(&packet)).map_err(|_| Box::new(packet))
+}
+
+/// An id for the fragments of `packet`, which no other machine can guess:
+/// a random one for IPv6, and for IPv4, which has few, one that was not used
+/// for long.
+pub fn fragment_id(packet: &Packet) -> u32 {
+    static IDS: Once<frag::Ids> = Once::new();
+    if packet.front().first().is_some_and(|first| first >> 4 == 4) {
+        let ids = IDS.call_once(|| {
+            let mut seed = alloc::vec![0; frag::Ids::SEED];
+            random::fill(&mut seed);
+            frag::Ids::new(seed.into())
+        });
+        return ids.next().into();
+    }
+    let mut id = [0; 4];
+    random::fill(&mut id);
+    u32::from_ne_bytes(id).max(1)
 }
 
 /// Hands `packet` back to the input path through `lo`, which counts it as
@@ -1555,6 +1611,8 @@ fn input(config: &Config, packet: Packet, entrance: Entrance, meta: &mut Meta, o
             return dropped();
         }
     };
+    // A bridge may have put it together already.
+    datagram.longest = meta.longest;
     let ecn = [
         Stat::InNoECTPkts,
         Stat::InECT1Pkts,
@@ -1655,7 +1713,7 @@ fn arrive(
     meta: &mut Meta,
     out: &mut Queue,
 ) -> Option<Datagram> {
-    if datagram.fragment && datagram.dst.is_ipv4() && out.is_tracked() {
+    if datagram.fragment && out.is_tracked() {
         datagram = reassemble(datagram, entrance.link, out)?;
     }
     let crossing = Crossing::arriving(Hook::Prerouting, entrance.link, entrance.ethernet);
@@ -1677,17 +1735,25 @@ fn reassemble(fragment: Datagram, link: &Link, out: &mut Queue) -> Option<Datagr
         link.interface.count(Count::ReceiveDropped);
         None
     };
-    if v6 {
+    let whole = out
+        .net
+        .inet
+        .reassembler(v6)
+        .lock()
+        .insert(now(), &fragment, link.index());
+    let Ok(whole) = whole else {
         return failed();
-    }
-    let whole = out.net.inet.reassembler.lock().insert(now(), &fragment);
-    match whole.map(|whole| whole.map(ip::parse)) {
-        Ok(Some(Ok(whole))) => {
+    };
+    let whole = whole?;
+    match ip::parse(whole.packet) {
+        Ok(datagram) => {
             stats.count(v6, Stat::Reassembled);
-            Some(whole)
+            Some(Datagram {
+                longest: whole.longest,
+                ..datagram
+            })
         }
-        Ok(None) => None,
-        Ok(Some(Err(_))) | Err(_) => failed(),
+        Err(_) => failed(),
     }
 }
 

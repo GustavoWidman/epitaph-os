@@ -29,6 +29,9 @@ pub struct Datagram {
     /// The packet holds only a part of the datagram, and its upper-layer
     /// header only when that part is the first.
     pub fragment: bool,
+    /// The length of the longest packet that brought a part of it, zero for a
+    /// datagram that came whole.
+    pub longest: usize,
     /// Whether a router has to drop the packet and tell its sender when it
     /// is too big for a link. IPv6 routers always do.
     pub dont_fragment: bool,
@@ -52,6 +55,7 @@ pub fn parse(packet: Packet) -> Result<Datagram> {
                 upper: header.header_len,
                 end: header.total_len,
                 fragment: header.is_fragment(),
+                longest: 0,
                 dont_fragment: header.dont_fragment,
                 packet,
             })
@@ -67,6 +71,7 @@ pub fn parse(packet: Packet) -> Result<Datagram> {
                 upper: header.upper_offset,
                 end: ipv6::HEADER + header.payload_len,
                 fragment: header.fragmented,
+                longest: 0,
                 dont_fragment: true,
                 packet,
             })

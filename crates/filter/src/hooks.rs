@@ -377,14 +377,14 @@ impl Hooks {
         for step in steps {
             let verdict = match step {
                 Step::Reassemble => {
-                    if context.is_v4() && context.datagram.fragment {
+                    if context.is_ip() && context.datagram.fragment {
                         let Some(whole) = context.iif.and_then(|input| {
                             context.host.reassemble(input.index(), context.datagram)
                         }) else {
                             return Outcome::Drop;
                         };
                         *context.datagram = whole;
-                        context.meta.reassembled = true;
+                        context.meta.longest = context.datagram.longest;
                     }
                     Verdict::Accept
                 }

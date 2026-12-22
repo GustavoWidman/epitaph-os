@@ -108,7 +108,7 @@ fn quote_limit(to_v6: bool) -> usize {
 }
 
 /// Whether an error may answer `datagram`: none answers an error, a group or
-/// a fragment that is not the first. That the destination is no broadcast
+/// a fragment of IPv4 that is not the first. That the destination is no broadcast
 /// address is for the caller to know.
 pub fn may_answer(datagram: &Datagram) -> bool {
     let group = |addr: IpAddr| match addr {
@@ -119,11 +119,16 @@ pub fn may_answer(datagram: &Datagram) -> bool {
         return false;
     }
     let front = datagram.packet.front();
-    if datagram.dst.is_ipv4() && datagram.fragment {
-        let later = ipv4::Header::parse_unchecked(front, datagram.packet.len())
-            .map_or(true, |header| header.fragment_offset != 0);
+    if datagram.fragment {
+        let later = match datagram.dst {
+            IpAddr::V4(_) => ipv4::Header::parse_unchecked(front, datagram.packet.len())
+                .map_or(true, |header| header.fragment_offset != 0),
+            IpAddr::V6(_) => {
+                matches!(ipv6::Fragment::find(front), Ok(Some(part)) if part.offset != 0)
+            }
+        };
         if later {
-            return false;
+            return datagram.dst.is_ipv6();
         }
     }
     if matches!(datagram.protocol, ip::ICMP | ip::ICMPV6) {

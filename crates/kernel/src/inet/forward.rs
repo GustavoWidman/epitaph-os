@@ -216,12 +216,22 @@ pub fn forward(
         dropped();
         return icmp::error(&datagram, Error::HopLimit, index, out);
     }
-    // What is bigger than a link takes is cut if it may be.
-    let size = ip::packet_size(&datagram.packet);
-    let mtu = if v6 {
-        path.mtu.max(ipv6::MIN_MTU)
-    } else {
-        path.mtu
+    // What is bigger than a link takes is cut if it may be. One of IPv6 that
+    // was put together for the rules goes on in fragments as long as those
+    // it came in, and the link has to take these.
+    let (size, mtu, cuts6) = match (v6, datagram.longest) {
+        (false, _) => (ip::packet_size(&datagram.packet), path.mtu, 0),
+        (true, longest) => (
+            match longest {
+                0 => ip::packet_size(&datagram.packet),
+                _ => longest,
+            },
+            path.mtu.max(ipv6::MIN_MTU),
+            match longest {
+                0 => 0,
+                _ => longest.max(ipv6::MIN_MTU),
+            },
+        ),
     };
     if size > mtu && datagram.dont_fragment {
         stats.count(v6, Stat::InTooBig);
@@ -252,7 +262,12 @@ pub fn forward(
     datagram.packet.transmit.priority = meta.priority;
     let Datagram { dst, packet, .. } = datagram;
     stats.count(v6, Stat::OutForwarded);
-    let _ = leave(config, &path, dst, packet, meta, out);
+    if let Some(packet) = leave(config, &path, dst, packet, cuts6, meta, out) {
+        // The rules made it longer, or its headers leave no room for data.
+        if let Ok(datagram) = ip::parse(packet) {
+            icmp::error(&datagram, Error::TooBig(mtu), index, out);
+        }
+    }
 }
 
 /// Whether an IPv4 packet says which routers it is to pass, which none here

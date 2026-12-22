@@ -149,12 +149,12 @@ pub(super) fn pass(
         meta.bridge_input = vlan.unwrap_or(own).index();
         meta.physical_in = input.map_or(0, Link::index);
         meta.physical_out = 0;
-        if datagram.fragment && datagram.dst.is_ipv4() && out.is_tracked() {
+        if datagram.fragment && out.is_tracked() {
             let Some(whole) = super::super::reassemble(datagram, own, &mut out) else {
                 return false;
             };
             datagram = whole;
-            meta.reassembled = true;
+            meta.longest = datagram.longest;
         }
     } else {
         meta.physical_out = output.map_or(0, Link::index);

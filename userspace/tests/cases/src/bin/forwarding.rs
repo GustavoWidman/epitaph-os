@@ -377,12 +377,32 @@ fn sizes() {
         expect(received(&far), Some(length), "a packet the router cuts");
     }
 
+    // A router never cuts a packet of IPv6. The sender does, once it was told.
     let near = datagrams(&net.client, "fd01::2", 0);
+    let far = datagrams(&net.server, "fd02::2", PORT);
     let heard = listener(&net.client, true);
     set(&near, true, 0, IPV6_MTU_DISCOVER, PMTUDISC_PROBE);
     send(&near, "fd02::2", 1400);
     let want = Some(error(2, 0, 1300, "fd01::1"));
     expect(hear(&heard, "fd02::2"), want, "a packet of IPv6");
+    set(&near, true, 0, IPV6_MTU_DISCOVER, PMTUDISC_DO);
+    let sent = near.send_to(&[0; 1400], ("fd02::2", PORT));
+    expect(
+        sent.err().and_then(|error| error.raw_os_error()),
+        Some(EMSGSIZE),
+        "a send past what the path takes over IPv6",
+    );
+    for mode in [PMTUDISC_DONT, PMTUDISC_WANT] {
+        set(&near, true, 0, IPV6_MTU_DISCOVER, mode);
+        for length in [1252, 1253, 1400, 4000, 60000] {
+            send(&near, "fd02::2", length);
+            expect(
+                received(&far),
+                Some(length),
+                "a packet of IPv6 in fragments",
+            );
+        }
+    }
 }
 
 /// Sends `total` bytes from the client to `server` and checks what arrives.
