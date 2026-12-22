@@ -693,6 +693,7 @@ pub struct Filter {
     /// Only what came from the kernel's log.
     pub kernel: bool,
     pub since: Option<Usec>,
+    pub until: Option<Usec>,
 }
 
 impl Filter {
@@ -706,6 +707,7 @@ impl Filter {
                     .as_deref()
                     .is_some_and(|name| self.identifiers.iter().any(|want| want == name)))
             && self.since.is_none_or(|since| entry.clock.realtime >= since)
+            && self.until.is_none_or(|until| entry.clock.realtime <= until)
             && (!self.kernel || entry.transport == Transport::Kernel)
             && self
                 .priorities

@@ -62,7 +62,7 @@ impl Reading {
             } else if let Some(short) = argument.strip_prefix('-') {
                 for (at, flag) in short.char_indices() {
                     let after = &short[at + flag.len_utf8()..];
-                    if "upotnbS".contains(flag) && !after.is_empty() {
+                    if "upotnbSU".contains(flag) && !after.is_empty() {
                         flags.push((format!("-{flag}"), Some(after.to_string())));
                         break;
                     }
@@ -142,12 +142,14 @@ impl Reading {
                             "Failed to seek to cursor: Invalid argument".to_string()
                         })?);
                     }
-                    "-S" | "--since" => {
+                    "-S" | "--since" | "-U" | "--until" => {
                         let time = value()?;
-                        reading.filter.since = Some(
-                            timestamp(&time, now, zones)
-                                .ok_or_else(|| format!("Failed to parse timestamp: {time}"))?,
-                        );
+                        let at = timestamp(&time, now, zones)
+                            .ok_or_else(|| format!("Failed to parse timestamp: {time}"))?;
+                        match flag.as_str() {
+                            "-S" | "--since" => reading.filter.since = Some(at),
+                            _ => reading.filter.until = Some(at),
+                        }
                     }
                     "--namespace" => {
                         let ns = value()?;
@@ -172,6 +174,11 @@ impl Reading {
             return Err(
                 "--lines=+N is unsupported when --reverse or --follow is specified.".into(),
             );
+        }
+        if let (Some(since), Some(until)) = (reading.filter.since, reading.filter.until) {
+            if since > until {
+                return Err("--since= must be before --until=.".into());
+            }
         }
         if reading.after.is_some() && reading.filter.since.is_some() {
             return Err("Please specify only one of --since= and --after-cursor=.".into());
