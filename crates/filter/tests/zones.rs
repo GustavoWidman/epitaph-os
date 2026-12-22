@@ -6,14 +6,14 @@ use std::net::IpAddr;
 
 use abi::Errno;
 use common::{
-    datagram, ends, expression, extension, hook, masquerading, packet, udp, Batch, World, ACCEPT,
-    INSIDE, OUTSIDE, ROUTER,
+    datagram, ends, expression, extension, hook, load, masquerading, packet, udp, Batch, World,
+    ACCEPT, INSIDE, OUTSIDE, ROUTER,
 };
 use filter::{
-    conntrack::{netlink, Event},
+    conntrack::{netlink, zone::Zone, Event},
     context::{family, Hook, Host, Meta, State},
     hooks::Outcome,
-    wire::Answer,
+    wire::{Answer, Put},
 };
 use net::ip::Datagram;
 
@@ -232,5 +232,46 @@ fn the_first_rule_that_speaks_of_a_packet_decides() {
             None => State::Untracked,
         };
         assert_eq!(track.state, state);
+    }
+}
+
+/// `ct zone set`, for the packets of one direction if one is given.
+fn set_zone(id: u16, direction: Option<u8>) -> Vec<Vec<u8>> {
+    const ZONE: u32 = 17;
+    let set = expression("ct", |out| {
+        out.be32(2, ZONE);
+        out.be32(4, 1);
+        if let Some(direction) = direction {
+            out.u8(3, direction);
+        }
+    });
+    vec![load(1, &id.to_ne_bytes()), set]
+}
+
+#[test]
+fn rules_of_nftables_set_a_zone() {
+    let native = |id, direction| set_zone(id, direction);
+    let none = || vec![expression("notrack", |_| {})];
+    let zone = |id, only| Some(Zone { id, only });
+    for (first, second, found) in [
+        (native(7, None), native(8, None), zone(7, None)),
+        (native(7, Some(0)), vec![], zone(7, Some(false))),
+        (native(7, Some(1)), vec![], zone(7, Some(true))),
+        (native(7, None), none(), zone(7, None)),
+        // Linux looks for a connection alone, which such a packet has none of.
+        (none(), native(7, None), zone(7, None)),
+    ] {
+        let mut world = masquerading(family::IPV4);
+        world.load(
+            &Batch::named(family::IPV4, "raw")
+                .table()
+                .base("raw", "filter", (hook::PREROUTING, RAW), ACCEPT)
+                .rule("raw", &first)
+                .rule("raw", &second)
+                .end(),
+        );
+        let track = ask(&world, 0).2.track;
+        assert_eq!(track.conn.map(|conn| conn.zone), found);
+        assert_eq!(track.state, State::New);
     }
 }

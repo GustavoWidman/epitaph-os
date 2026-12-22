@@ -7,6 +7,7 @@ use net::netlink::AttributeWriter;
 
 use super::{need, Build, Expression};
 use crate::{
+    conntrack::zone::{Template, Zone},
     context::{family, Context, State, Track},
     data::{Reg, Registers, Verdict},
     ruleset::Table,
@@ -126,7 +127,7 @@ impl Ct {
         if sets && attrs.has(Self::DESTINATION) {
             return Err(Errno::EINVAL.into());
         }
-        if sets && key != Key::Mark {
+        if sets && !matches!(key, Key::Mark | Key::Zone) {
             return blame(Errno::EOPNOTSUPP, attrs.get(Self::KEY));
         }
         let reg = match sets {
@@ -140,6 +141,24 @@ impl Ct {
             sets,
             length,
         })
+    }
+
+    /// Puts a packet that nobody has tracked yet in a zone. Unlike `CT` it
+    /// takes one that a rule before it said to leave alone.
+    fn set_zone(&self, id: u16, track: &mut Track) {
+        if track.state == State::Untracked {
+            track.state = State::Unknown;
+        }
+        if track.is_open() {
+            track.template = Some(Template {
+                zone: Zone {
+                    id,
+                    only: self.reply,
+                },
+                by_mark: false,
+                events: None,
+            });
+        }
     }
 
     fn load(&self, registers: &mut Registers, context: &Context) -> Option<()> {
@@ -211,6 +230,16 @@ impl Ct {
     }
 }
 
+fn set_mark(mark: u32, context: &Context) {
+    let Some(conn) = &context.meta.track.conn else {
+        return;
+    };
+    if conn.mark.load(Relaxed) != mark {
+        conn.mark.store(mark, Relaxed);
+        context.space.changed(conn, context.host.now());
+    }
+}
+
 impl Expression for Ct {
     fn name(&self) -> &'static str {
         "ct"
@@ -221,11 +250,6 @@ impl Expression for Ct {
             true => Self::SOURCE,
             false => Self::DESTINATION,
         };
-        if self.sets {
-            out.be32(register, self.reg.raw());
-            out.be32(Self::KEY, self.key as u32);
-            return;
-        }
         out.be32(register, self.reg.raw());
         out.be32(Self::KEY, self.key as u32);
         if let Some(reply) = self.reply {
@@ -235,12 +259,9 @@ impl Expression for Ct {
 
     fn run(&self, registers: &mut Registers, context: &mut Context, _: &Table) -> Verdict {
         if self.sets {
-            if let Some(conn) = &context.meta.track.conn {
-                let mark = registers.word(self.reg);
-                if conn.mark.load(Relaxed) != mark {
-                    conn.mark.store(mark, Relaxed);
-                    context.space.changed(conn, context.host.now());
-                }
+            match self.key {
+                Key::Zone => self.set_zone(registers.word16(self.reg), &mut context.meta.track),
+                _ => set_mark(registers.word(self.reg), context),
             }
             return Verdict::Continue;
         }

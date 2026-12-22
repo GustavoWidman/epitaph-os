@@ -92,3 +92,20 @@ for i in $(seq 50); do
 done
 grep -q "DESTROY.* dport=11 " heard || fail "nothing tells of the end: $(cat heard)"
 ! grep "NEW.* dport=11 " heard || fail "a beginning that no one was to hear of"
+
+# The same by nft, for both directions and for one.
+rules="table inet zones {
+	chain out {
+		type filter hook output priority raw; policy accept;
+		udp dport 13 ct zone set 8
+		udp dport 14 ct original zone set 9
+		udp dport 15 notrack ct zone set 10
+	}
+}"
+echo "$rules" | $in nft -f - || fail "nft does not set zones"
+is "the rules" "$($in nft list table inet zones)" "$rules"
+for port in 13 14 15; do send $port; done
+for pair in "13 .* zone=8" "14 zone-orig=9" "15 .* zone=10"; do
+    found=$($in grep -c "sport=[0-9]* dport=$pair " /proc/net/nf_conntrack || true)
+    is "connections to port $pair" "$found" 1
+done
