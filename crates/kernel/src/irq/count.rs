@@ -46,6 +46,13 @@ pub fn console() {
 pub fn nmi() {
     COUNTS[percpu::this().id].nmi.fetch_add(1, Relaxed);
 }
+
+/// How many reschedule IPIs `cpu` took.
+#[cfg(feature = "ktest")]
+pub fn kicks(cpu: usize) -> u64 {
+    COUNTS[cpu].hard(1)
+}
+
 pub(super) fn of_device(slot: usize) {
     hard(LOCAL.len() + slot);
 }

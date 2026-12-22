@@ -11,6 +11,7 @@ use core::{
 };
 
 use order::store_first;
+use vfs::PollEvents;
 
 use super::{check, sched::Join, Test, TestResult};
 use crate::{
@@ -25,9 +26,14 @@ use crate::{
         VirtAddr, PAGE_SIZE,
     },
     percpu::{self, CpuSet},
+    poll::Head,
     profile::Interrupted,
     psi,
-    sched::{self, pressure as source, WaitQueue},
+    sched::{
+        self, pressure as source,
+        timer::{self, Expiry, TimerKey},
+        WaitQueue,
+    },
     smp,
     sync::{IrqSpinLock, Own, SpinLock, SplitLock},
     time, uaccess,
@@ -54,6 +60,8 @@ pub(super) const TESTS: &[Test] = &[
     ("late_task", late_task),
     ("idle_watch", idle_watch),
     ("sampler_waits", sampler_waits),
+    ("held_kicks", held_kicks),
+    ("wakes_with_held_kicks", wakes_with_held_kicks),
     ("tlb_shootdown", tlb_shootdown),
     ("barrier_waits", barrier_waits),
     ("root_in_use", root_in_use),
@@ -626,6 +634,123 @@ fn failed_try() -> TestResult {
     drop(held);
     let taken = plain.try_lock().is_some() && masking.try_lock().is_some();
     check(taken, "a free lock could not be taken")
+}
+
+/// IPIs go out once the last of those that hold them back is gone, and those
+/// whose sender waits for the answer at once.
+fn held_kicks() -> TestResult {
+    const TRIES: usize = 20;
+    let mut online = percpu::online().iter();
+    let (Some(one), Some(two)) = (online.next(), online.next()) else {
+        return Ok(());
+    };
+    let over = Arc::new(AtomicBool::new(false));
+    let join = Join::new();
+    // A CPU that is idle may watch for word, and takes no interrupt then.
+    let ends = over.clone();
+    let runs = Arc::new(AtomicBool::new(false));
+    let is_up = runs.clone();
+    join.spawn_on(only(two), move || {
+        is_up.store(true, Ordering::Release);
+        while !ends.load(Ordering::Acquire) {
+            spin_loop();
+        }
+        Ok(())
+    })?;
+    join.spawn_on(only(one), move || {
+        let result = (|| {
+            check(
+                spin_until(|| runs.load(Ordering::Acquire)),
+                "the other thread does not run",
+            )?;
+            let cpu = percpu::get(two).ok_or("a CPU that is up has no block")?;
+            let taken = || irq::count::kicks(two);
+            let mut waits = false;
+            // Something else may send that CPU one meanwhile.
+            for _ in 0..TRIES {
+                let before = taken();
+                let outer = smp::hold_kicks();
+                let inner = smp::hold_kicks();
+                smp::kick(cpu);
+                drop(inner);
+                let end = time::now() + Duration::from_millis(2);
+                while time::now() < end {
+                    spin_loop();
+                }
+                let early = taken();
+                drop(outer);
+                check(spin_until(|| taken() > early), "a held IPI never came")?;
+                waits |= early == before;
+                let _held = smp::hold_kicks();
+                let before = taken();
+                smp::kick_now(cpu);
+                check(spin_until(|| taken() > before), "an urgent IPI was held")?;
+            }
+            check(waits, "an IPI went out while it was held back")
+        })();
+        over.store(true, Ordering::Release);
+        result
+    })?;
+    join.wait(2)
+}
+
+/// Two CPUs wake each other through a list of watchers, from a thread and from
+/// a timer interrupt. The other one runs, watches for word or halts by then,
+/// and always hears of it.
+fn wakes_with_held_kicks() -> TestResult {
+    const ROUNDS: u32 = 10_000;
+    /// A CPU that hears of nothing would look again only then.
+    const LATE: Duration = Duration::from_secs(5);
+    #[derive(Default)]
+    struct Game {
+        turn: AtomicU32,
+        heads: [Head; 2],
+    }
+    impl Game {
+        fn pass(&self, turn: u32) {
+            self.turn.store(turn, Ordering::Release);
+            self.heads[turn as usize % 2].notify(PollEvents::IN);
+        }
+    }
+    struct Pass(Arc<Game>, u32);
+    impl Expiry for Pass {
+        fn expire(self: Arc<Self>, _: TimerKey) {
+            self.0.pass(self.1);
+        }
+    }
+    let mut online = percpu::online().iter();
+    let (Some(one), Some(two)) = (online.next(), online.next()) else {
+        return Ok(());
+    };
+    let game = Arc::new(Game::default());
+    let join = Join::new();
+    for (side, cpu) in [one, two].into_iter().enumerate() {
+        let game = game.clone();
+        join.spawn_on(only(cpu), move || {
+            for turn in (side as u32..ROUNDS).step_by(2) {
+                let is_mine = || (game.turn.load(Ordering::Acquire) >= turn).then_some(());
+                let began = time::now();
+                game.heads[side].wait_kernel(PollEvents::IN, Some(began + LATE), is_mine);
+                let is_late = time::now().saturating_duration_since(began) >= LATE;
+                check(is_mine().is_some() && !is_late, "a wakeup was lost")?;
+                // From none to longer than an idle CPU watches.
+                let delay = Duration::from_nanos(u64::from(turn) * 7919 % 256_000);
+                let next = time::now() + delay;
+                if turn % 4 < 2 {
+                    while time::now() < next {
+                        spin_loop();
+                    }
+                    game.pass(turn + 1);
+                    continue;
+                }
+                timer::arm(next, Arc::new(Pass(game.clone(), turn + 1)));
+                let is_passed = || game.turn.load(Ordering::Acquire) > turn;
+                check(spin_until(is_passed), "a timer did not run")?;
+            }
+            Ok(())
+        })?;
+    }
+    join.wait(2)
 }
 
 /// A kernel page that every other CPU reads, then points at another

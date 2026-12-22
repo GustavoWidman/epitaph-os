@@ -17,6 +17,7 @@ use crate::{
     percpu,
     process::signal::{self, Restart},
     sched::{self, Task},
+    smp,
     sync::IrqSpinLock,
     time::{
         self,
@@ -90,6 +91,8 @@ impl Head {
     #[inline]
     fn call<R>(&self, wake: impl FnOnce(&Watchers) -> R) -> R {
         let result = {
+            // Who wakes up takes itself off the list first of all.
+            let _kicks = smp::hold_kicks();
             let watchers = self.watchers.lock();
             // Interrupts stay masked while the lock is held, so the CPU and
             // the depth are the caller's.

@@ -13,14 +13,15 @@
 
 use core::{
     hint::spin_loop,
+    marker::PhantomData,
     mem,
-    sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
 
 use crate::{
     acpi::Madt,
-    arch::{Arch, CpuStart, CurrentArch, Platform},
+    arch::{Arch, Cpu, CpuStart, CurrentArch, Platform},
     kprintln, log,
     mm::stack::{KernelStack, TASK_STACK_PAGES},
     percpu::{self, PerCpu, MAX_CPUS},
@@ -51,9 +52,104 @@ static CLOCK_LAST: AtomicU64 = AtomicU64::new(0);
 static BEHIND: AtomicI64 = AtomicI64::new(0);
 static AHEAD: AtomicI64 = AtomicI64::new(0);
 
+/// The IPIs that a CPU puts off. Only the CPU itself touches them, with
+/// interrupts masked.
+pub(crate) struct Kicks {
+    /// How many [`HeldKicks`] there are, one inside another.
+    held: AtomicU32,
+    /// A bit for each CPU that is to get one.
+    waiting: AtomicU64,
+}
+
+impl Kicks {
+    pub(crate) const fn new() -> Kicks {
+        Kicks {
+            held: AtomicU32::new(0),
+            waiting: AtomicU64::new(0),
+        }
+    }
+}
+
+/// While one lives, the calling CPU puts off the IPIs of [`kick`], and sends
+/// them once the last is dropped. Who wakes tasks with a lock held makes one
+/// before it takes the lock, so that it lets go of the lock first.
+///
+/// Interrupts are masked from the first to the last of them, so no IPI waits
+/// when the CPU takes an interrupt, switches tasks, halts or returns to a
+/// program.
+///
+/// To send an IPI makes a virtual CPU leave the guest, and a busy host may run
+/// something else before it comes back. Whoever wants a lock that it holds
+/// waits for as long, the task that it woke above all.
+///
+/// No wakeup is lost in between. The task is in the queue of its CPU before
+/// [`kick`] is called, and stays there. If that CPU
+/// - watches for word, `kick` tells it at once.
+/// - halts, the IPI comes late, but it comes, as the calling CPU does nothing
+///   else before it sends it.
+/// - comes to be idle only now, it takes the lock of its queue before it
+///   halts. The task was put there under that lock, so it finds it.
+#[must_use]
+pub struct HeldKicks {
+    interrupts_enabled: bool,
+    /// It belongs to the CPU it was made on.
+    _of_this_cpu: PhantomData<*const ()>,
+}
+
+#[inline]
+pub fn hold_kicks() -> HeldKicks {
+    let interrupts_enabled = CurrentArch::cpu().disable_interrupts();
+    let held = &percpu::this().kicks.held;
+    held.store(held.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+    HeldKicks {
+        interrupts_enabled,
+        _of_this_cpu: PhantomData,
+    }
+}
+
+impl Drop for HeldKicks {
+    #[inline]
+    fn drop(&mut self) {
+        let Kicks { held, waiting } = &percpu::this().kicks;
+        let others = held.load(Ordering::Relaxed) - 1;
+        held.store(others, Ordering::Relaxed);
+        let cpus = waiting.load(Ordering::Relaxed);
+        if others == 0 && cpus != 0 {
+            waiting.store(0, Ordering::Relaxed);
+            send_kicks(cpus);
+        }
+        CurrentArch::cpu().restore_interrupts(self.interrupts_enabled);
+    }
+}
+
+/// Sends the reschedule IPI to the CPUs whose bits are set.
+fn send_kicks(mut cpus: u64) {
+    while cpus != 0 {
+        let cpu = percpu::get(cpus.trailing_zeros() as usize);
+        CurrentArch::send_kick(cpu.expect("a CPU to kick is up").hardware_id);
+        cpus &= cpus - 1;
+    }
+}
+
 /// Sends `cpu` the reschedule IPI, unless it is the calling CPU or idle and
-/// on the watch for word from others.
+/// on the watch for word from others. With [`HeldKicks`] it goes out later.
 pub fn kick(cpu: &PerCpu) {
+    let me = percpu::this();
+    if cpu.id == me.id || cpu.idle.tell() {
+        return;
+    }
+    let Kicks { held, waiting } = &me.kicks;
+    if held.load(Ordering::Relaxed) == 0 {
+        CurrentArch::send_kick(cpu.hardware_id);
+    } else {
+        let others = waiting.load(Ordering::Relaxed);
+        waiting.store(others | 1 << cpu.id, Ordering::Relaxed);
+    }
+}
+
+/// [`kick`] for a caller that waits until `cpu` has answered, for which the
+/// IPI has to go out at once.
+pub fn kick_now(cpu: &PerCpu) {
     if cpu.id != percpu::this().id && !cpu.idle.tell() {
         CurrentArch::send_kick(cpu.hardware_id);
     }

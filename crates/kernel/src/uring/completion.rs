@@ -18,6 +18,7 @@ use crate::{
     poll,
     process::{signal::Restart, work},
     sched::{self, Task},
+    smp,
     sync::IrqSpinLock,
     time::Instant,
 };
@@ -257,6 +258,7 @@ impl Ring {
     }
 
     fn rouse(&self, which: impl Fn(&Waiter) -> bool) {
+        let _kicks = smp::hold_kicks();
         for waiter in self.completions.waiters.lock().iter() {
             if which(waiter) {
                 waiter.task.set_woken();

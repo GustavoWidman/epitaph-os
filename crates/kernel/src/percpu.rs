@@ -28,6 +28,7 @@ use crate::{
     profile::CpuProfile,
     random,
     sched::{CpuSched, Idle, Task},
+    smp::Kicks,
     sync::IrqSpinLock,
 };
 
@@ -69,6 +70,7 @@ pub struct PerCpu {
     /// that look for work. It changes under that lock.
     pub(crate) waiting: AtomicU32,
     pub(crate) idle: Idle,
+    pub(crate) kicks: Kicks,
     /// TLB shootdown requests from other CPUs, and the user root this CPU
     /// translates through.
     pub(crate) tlb: tlb::CpuTlb,
@@ -160,6 +162,7 @@ pub fn create(id: usize, hardware_id: u64) -> &'static PerCpu {
         sched: IrqSpinLock::new(CpuSched::new(id)),
         waiting: AtomicU32::new(0),
         idle: Idle::new(),
+        kicks: Kicks::new(),
         tlb: tlb::CpuTlb::new(),
         looks: AtomicU32::new(0),
         caches: mm::CpuCaches::new(),
