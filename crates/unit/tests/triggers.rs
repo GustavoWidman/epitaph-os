@@ -287,6 +287,58 @@ fn a_mount_and_what_needs_it() {
 }
 
 #[test]
+fn a_reload_mounts_again_with_the_options_of_the_file() {
+    // The world runs the options as a command.
+    let mount = |options: &str| {
+        let text = format!(
+            "[Unit]\nDefaultDependencies=no\n\
+             [Mount]\nWhat=tmpfs\nWhere=/srv\nType=tmpfs\nTimeoutSec=3\nOptions={options}"
+        );
+        let mut world = World::new(&[("srv.mount", &text)]);
+        world.start("srv.mount");
+        world.set_mounts(&["/srv", "/mnt"]);
+        world.request(Request::Reload, "srv.mount", JobMode::Replace);
+        world
+    };
+    for (command, result) in [
+        ("/true", JobResult::Done),
+        ("/false", JobResult::Failed),
+        ("/absent", JobResult::Failed),
+        ("/daemon", JobResult::Failed),
+    ] {
+        let mut world = mount(command);
+        if command == "/daemon" {
+            assert_eq!(world.state("srv.mount"), "reloading (remounting)");
+            world.pass(4.0);
+        }
+        assert_eq!(world.last_result(), Some(result), "{command}");
+        assert_eq!(world.state("srv.mount"), "active (mounted)", "{command}");
+        assert_eq!(world.result("srv.mount"), "success", "{command}");
+        world.assert_idle();
+    }
+    // Nothing says how a mount without a file is to be.
+    let world = mount("/true");
+    assert_eq!(world.property("srv.mount", "CanReload"), "yes");
+    assert_eq!(world.property("mnt.mount", "CanReload"), "no");
+}
+
+#[test]
+fn a_failed_unmount_is_forgotten_once_somebody_else_unmounts() {
+    let mut world = World::new(&[(
+        "srv.mount",
+        "[Unit]\nDefaultDependencies=no\n[Mount]\nWhat=tmpfs\nWhere=/srv\nType=tmpfs",
+    )]);
+    world.start("srv.mount");
+    world.set_mounts(&["/srv"]);
+    world.unmount_fails = true;
+    world.stop("srv.mount");
+    assert_eq!(world.state("srv.mount"), "active (mounted)");
+    world.set_mounts(&[]);
+    assert_eq!(world.state("srv.mount"), "inactive (dead)");
+    assert_eq!(world.result("srv.mount"), "success");
+}
+
+#[test]
 fn the_target_starts_required_mounts_after_mount_discovery() {
     let mut world = World::new(&[
         (

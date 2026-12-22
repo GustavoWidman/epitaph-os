@@ -111,6 +111,8 @@ pub enum Task {
         kind: String,
         options: String,
         directory_mode: u32,
+        /// Whether to change the mount that is there.
+        remount: bool,
     },
     Unmount {
         place: String,

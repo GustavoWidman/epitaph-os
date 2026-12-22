@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use super::service::Outcome;
-use super::{Active, Manager, Mounted, Pid, Role, SpawnWith, State, Task, UnitId, Whom};
+use super::{Active, JobResult, Manager, Mounted, Pid, Role, SpawnWith, State, Task, UnitId, Whom};
 use crate::config::exec::Exec;
 use crate::config::service::DEFAULT_TIMEOUT;
 use crate::config::{Body, Load, Unit};
@@ -18,6 +18,9 @@ enum Phase {
     Dead,
     Mounting,
     Mounted,
+    Remounting,
+    /// The process that remounts is being killed.
+    RemountKilling,
     Unmounting,
     /// The process that mounts or unmounts is being killed.
     Killing,
@@ -42,6 +45,7 @@ impl MountState {
             Phase::Dead => Active::Inactive,
             Phase::Mounting => Active::Activating,
             Phase::Mounted => Active::Active,
+            Phase::Remounting | Phase::RemountKilling => Active::Reloading,
             Phase::Unmounting | Phase::Killing => Active::Deactivating,
             Phase::Failed => Active::Failed,
         }
@@ -56,6 +60,8 @@ impl MountState {
             Phase::Killing if kind == Kind::Swap => "deactivating-sigkill",
             Phase::Mounting => "mounting",
             Phase::Mounted => "mounted",
+            Phase::Remounting => "remounting",
+            Phase::RemountKilling => "remounting-sigkill",
             Phase::Unmounting => "unmounting",
             Phase::Killing => "unmounting-sigkill",
             Phase::Failed => "failed",
@@ -79,6 +85,11 @@ impl<F: Files> Manager<F> {
     }
 
     fn set_mount_phase(&mut self, unit: UnitId, phase: Phase) {
+        self.end_mount_phase(unit, phase, true);
+    }
+
+    /// `reloaded` says whether a remount that ended went well.
+    fn end_mount_phase(&mut self, unit: UnitId, phase: Phase, reloaded: bool) {
         let before = self.active(unit);
         let timeout = match &self.units[unit].unit.body {
             Body::Mount(mount) => mount.timeout,
@@ -86,12 +97,12 @@ impl<F: Files> Manager<F> {
             _ => unreachable!(),
         }
         .unwrap_or(DEFAULT_TIMEOUT);
-        let timed = matches!(phase, Phase::Mounting | Phase::Unmounting | Phase::Killing);
+        let timed = !matches!(phase, Phase::Dead | Phase::Mounted | Phase::Failed);
         let now = self.clock.monotonic;
         let state = self.mount_state(unit);
         state.phase = phase;
         state.deadline = (timed && timeout != INFINITY).then(|| now.saturating_add(timeout));
-        self.changed(unit, before, true);
+        self.changed(unit, before, reloaded);
     }
 
     pub(super) fn mount_start(&mut self, unit: UnitId) {
@@ -102,6 +113,7 @@ impl<F: Files> Manager<F> {
                 kind: mount.kind.clone(),
                 options: mount.options.clone(),
                 directory_mode: mount.directory_mode.unwrap_or(0o755),
+                remount: false,
             },
             Body::Swap(swap) => Task::Swapon {
                 what: swap.what.clone(),
@@ -112,6 +124,29 @@ impl<F: Files> Manager<F> {
         self.mount_state(unit).outcome = Outcome::Success;
         self.set_mount_phase(unit, Phase::Mounting);
         self.run_mount(unit, task);
+    }
+
+    /// Mounts it again with the options its file has by now.
+    pub(super) fn mount_reload(&mut self, unit: UnitId) -> Result<(), JobResult> {
+        match self.mount_state(unit).phase {
+            Phase::Mounted => {}
+            Phase::Remounting | Phase::RemountKilling => return Err(JobResult::Again),
+            _ => return Err(JobResult::Invalid),
+        }
+        let Body::Mount(mount) = &self.units[unit].unit.body else {
+            return Err(JobResult::Skipped);
+        };
+        let task = Task::Mount {
+            what: mount.what.clone(),
+            place: mount.place.clone(),
+            kind: mount.kind.clone(),
+            options: mount.options.clone(),
+            directory_mode: mount.directory_mode.unwrap_or(0o755),
+            remount: true,
+        };
+        self.set_mount_phase(unit, Phase::Remounting);
+        self.run_mount(unit, task);
+        Ok(())
     }
 
     pub(super) fn mount_limited(&mut self, unit: UnitId) {
@@ -152,6 +187,10 @@ impl<F: Files> Manager<F> {
         let state = self.mount_state(unit);
         state.control = pid;
         if pid.is_none() {
+            if state.phase == Phase::Remounting {
+                self.remounted(unit, false);
+                return;
+            }
             state.outcome = Outcome::Resources;
             self.mount_settled(unit);
         }
@@ -165,6 +204,13 @@ impl<F: Files> Manager<F> {
         state.control = None;
         let good = exit == Exit::SUCCESS;
         match state.phase {
+            phase @ (Phase::Remounting | Phase::RemountKilling) => {
+                if !good {
+                    self.log_unit(unit, 3, format!("remount process exited, {exit}"));
+                }
+                self.remounted(unit, good && phase == Phase::Remounting);
+                return;
+            }
             // The kernel's table may take its time to show up here.
             Phase::Mounting if good => state.present = true,
             Phase::Unmounting if good => state.present = false,
@@ -182,6 +228,15 @@ impl<F: Files> Manager<F> {
             self.log_unit(unit, 3, format!("{kind} process exited, {exit}"));
         }
         self.mount_settled(unit);
+    }
+
+    /// A remount ended, whatever became of the mount meanwhile.
+    fn remounted(&mut self, unit: UnitId, good: bool) {
+        let phase = match self.mount_state(unit).present {
+            true => Phase::Mounted,
+            false => Phase::Dead,
+        };
+        self.end_mount_phase(unit, phase, good);
     }
 
     /// Takes the state that the kernel's table gives it.
@@ -212,7 +267,19 @@ impl<F: Files> Manager<F> {
         let kind = self.name_of(unit).kind().suffix();
         self.log_unit(unit, 4, format!("{kind} operation took too long"));
         let state = self.mount_state(unit);
-        state.outcome = Outcome::Timeout;
+        match (state.phase, state.control) {
+            (Phase::Remounting, Some(pid)) => {
+                self.set_mount_phase(unit, Phase::RemountKilling);
+                self.signal(unit, Whom::Process(pid), SIGKILL, Vec::new());
+                return;
+            }
+            (Phase::Remounting | Phase::RemountKilling, _) => {
+                state.control = None;
+                self.remounted(unit, false);
+                return;
+            }
+            _ => state.outcome = Outcome::Timeout,
+        }
         match (state.phase, state.control) {
             (Phase::Mounting | Phase::Unmounting, Some(pid)) => {
                 self.set_mount_phase(unit, Phase::Killing);

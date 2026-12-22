@@ -38,3 +38,18 @@ mount -t tmpfs none /run/extra
 systemctl stop run-extra.mount || fail "run-extra.mount did not stop"
 grep -q ' /run/extra ' /proc/mounts && fail "a mount is left"
 property run-extra.mount ActiveState inactive
+
+# A reload gives a mount the options its file has by then.
+systemctl start run-extra.mount
+touch /run/extra/kept
+mkdir -p /run/systemd/system/run-extra.mount.d
+printf '%s\n' '[Mount]' Options=mode=0700,size=2m,ro \
+    > /run/systemd/system/run-extra.mount.d/options.conf
+systemctl daemon-reload
+systemctl reload run-extra.mount || fail "run-extra.mount did not reload"
+property run-extra.mount SubState mounted
+grep -q ' /run/extra tmpfs ro.*size=2048k' /proc/mounts || fail "$(cat /proc/mounts)"
+[ -e /run/extra/kept ] || fail "it is another filesystem"
+systemctl stop run-extra.mount
+rm -r /run/systemd/system/run-extra.mount.d
+systemctl daemon-reload

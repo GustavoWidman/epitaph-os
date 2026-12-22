@@ -66,6 +66,7 @@ pub struct World {
     pub path_holds: bool,
     /// Whether paths cannot be watched.
     pub path_fails: bool,
+    pub unmount_fails: bool,
     pub stamps: BTreeMap<String, Usec>,
     pub system: Vec<String>,
     /// Units whose limits were set apart from starting a process.
@@ -122,6 +123,7 @@ impl World {
             flushed: Vec::new(),
             path_holds: false,
             path_fails: false,
+            unmount_fails: false,
             stamps: BTreeMap::new(),
             system: Vec::new(),
             limited: Vec::new(),
@@ -391,10 +393,16 @@ impl World {
             Task::Run(command) => command.arguments.join(" "),
             Task::Swapon { what, flags } => format!("swapon {what} {flags:#x}"),
             Task::Swapoff { what } => format!("swapoff {what}"),
+            Task::Mount {
+                options,
+                remount: true,
+                ..
+            } => format!("{} remount", options),
             Task::Mount { place, .. } => {
                 self.mounts.push(place.clone());
                 "/true".to_string()
             }
+            Task::Unmount { .. } if self.unmount_fails => "/false".to_string(),
             Task::Unmount { place } => {
                 self.mounts.retain(|mount| mount != place);
                 "/true".to_string()

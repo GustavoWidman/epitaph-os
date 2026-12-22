@@ -87,7 +87,17 @@ pub fn run(
             kind,
             options,
             directory_mode,
-        } => mount(what, place, kind, options, *directory_mode, programs),
+            remount,
+        } => {
+            let options = match remount {
+                true => format!("{options},remount"),
+                false => {
+                    make_place(what, place, options, *directory_mode);
+                    options.clone()
+                }
+            };
+            mount(what, place, kind, &options, programs)
+        }
         Task::Swapon { what, flags } => {
             sys::swapon(what, *flags).step(1, || format!("swapon {what}"))
         }
@@ -207,10 +217,8 @@ fn mount(
     place: &str,
     kind: &str,
     options: &str,
-    mode: u32,
     programs: &Programs,
 ) -> Result<(), Failure> {
-    make_place(what, place, options, mode);
     let doing = || format!("mount {what} on {place}");
     let direct = unit::mount::options(options).filter(|_| !kind.is_empty() && kind != "auto");
     let Some(direct) = direct else {
