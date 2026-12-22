@@ -206,6 +206,7 @@ impl Pressure {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Startup {
     pub cpu_weight: Option<u64>,
+    pub memory_low: Option<u64>,
     pub memory_high: Option<u64>,
     pub memory_max: Option<u64>,
     pub memory_swap_max: Option<u64>,
@@ -224,6 +225,10 @@ pub struct Resources {
     pub cpu_quota: Usec,
     /// How often it gets its part of that.
     pub cpu_period: Usec,
+    /// How much of its memory is never reclaimed for others, and how much
+    /// only when nothing else is left.
+    pub memory_min: u64,
+    pub memory_low: u64,
     /// Where its memory is reclaimed and its processes slowed down.
     pub memory_high: u64,
     /// Where its processes end.
@@ -260,6 +265,8 @@ impl Default for Resources {
             devices: DeviceFilter::default(),
             cpu_quota: INFINITY,
             cpu_period: 100 * MSEC,
+            memory_min: 0,
+            memory_low: 0,
             memory_high: INFINITY,
             memory_max: INFINITY,
             memory_swap_max: INFINITY,
@@ -290,6 +297,7 @@ pub const NOT_APPLIED: &[&str] = &[
     "CoredumpReceive",
     "DefaultMemoryLow",
     "DefaultMemoryMin",
+    "DefaultStartupMemoryLow",
     "DelegateNamespaces",
     "DisableControllers",
     "IOAccounting",
@@ -303,13 +311,10 @@ pub const NOT_APPLIED: &[&str] = &[
     "IPAccounting",
     "IPEgressFilterPath",
     "IPIngressFilterPath",
-    "MemoryLow",
-    "MemoryMin",
     "NFTSet",
     "StartupAllowedCPUs",
     "StartupAllowedMemoryNodes",
     "StartupIOWeight",
-    "StartupMemoryLow",
 ];
 
 impl Resources {
@@ -342,11 +347,15 @@ impl Resources {
             Some(_) => Err("less than a page".to_string()),
             None => Err("not an amount of memory".to_string()),
         };
-        // None at all is a limit too.
-        let swap = |value: &str| match amount(value, host.memory) {
+        // No protection, or nothing in swap, is a setting too.
+        let any_memory = |value: &str| match amount(value, host.memory) {
             Some(INFINITY) => Ok(INFINITY),
             Some(bytes) => Ok(bytes / PAGE * PAGE),
             None => Err("not an amount of memory".to_string()),
+        };
+        let protection = |value: &str| match value {
+            "" => Ok(0),
+            value => any_memory(value),
         };
         match key {
             "MemoryPressureWatch" | "MemoryPressureThresholdSec" => {
@@ -440,13 +449,16 @@ impl Resources {
             }
             // The scheduler counts it for every group.
             "CPUAccounting" => drop(flag(value)?),
+            "MemoryMin" => self.memory_min = protection(value)?,
+            "MemoryLow" => self.memory_low = protection(value)?,
             "MemoryHigh" => self.memory_high = memory(value)?,
             "MemoryMax" => self.memory_max = memory(value)?,
             "MemoryAccounting" => self.memory_accounting = flag(value)?,
-            "MemorySwapMax" => self.memory_swap_max = swap(value)?,
+            "MemorySwapMax" => self.memory_swap_max = any_memory(value)?,
+            "StartupMemoryLow" => self.startup.memory_low = Some(protection(value)?),
             "StartupMemoryHigh" => self.startup.memory_high = Some(memory(value)?),
             "StartupMemoryMax" => self.startup.memory_max = Some(memory(value)?),
-            "StartupMemorySwapMax" => self.startup.memory_swap_max = Some(swap(value)?),
+            "StartupMemorySwapMax" => self.startup.memory_swap_max = Some(any_memory(value)?),
             // The kernel does not compress what goes to swap.
             "MemoryZSwapMax" | "MemoryZSwapWriteback" | "StartupMemoryZSwapMax" => {}
             "TasksMax" => {
@@ -697,6 +709,7 @@ impl Resources {
     pub fn use_startup(&mut self) {
         let startup = &self.startup;
         self.cpu_weight = startup.cpu_weight.or(self.cpu_weight);
+        self.memory_low = startup.memory_low.unwrap_or(self.memory_low);
         self.memory_high = startup.memory_high.unwrap_or(self.memory_high);
         self.memory_max = startup.memory_max.unwrap_or(self.memory_max);
         self.memory_swap_max = startup.memory_swap_max.unwrap_or(self.memory_swap_max);
@@ -718,6 +731,8 @@ impl Resources {
             }
             Controller::Memory => {
                 let files = [
+                    "memory.min",
+                    "memory.low",
                     "memory.high",
                     "memory.max",
                     "memory.swap.max",
@@ -725,6 +740,7 @@ impl Resources {
                 ];
                 let startup = &self.startup;
                 self.memory_accounting
+                    || startup.memory_low.is_some()
                     || startup.memory_high.is_some()
                     || startup.memory_max.is_some()
                     || startup.memory_swap_max.is_some()
@@ -739,7 +755,7 @@ impl Resources {
 
     /// What the files of the unit's group have to say. Without any setting
     /// that is what those of a new group do.
-    pub fn files(&self) -> [(&'static str, String); 7] {
+    pub fn files(&self) -> [(&'static str, String); 9] {
         let limit = |limit: u64| match limit {
             INFINITY => "max".to_string(),
             limit => limit.to_string(),
@@ -761,6 +777,8 @@ impl Resources {
         [
             ("cpu.weight", self.cpu_weight.unwrap_or(100).to_string()),
             ("cpu.max", quota),
+            ("memory.min", limit(self.memory_min)),
+            ("memory.low", limit(self.memory_low)),
             ("memory.high", limit(self.memory_high)),
             ("memory.max", limit(self.memory_max)),
             ("memory.swap.max", limit(self.memory_swap_max)),

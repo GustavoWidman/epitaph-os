@@ -254,6 +254,9 @@ fn signature(name: &str) -> &'static str {
         "KillSignal" | "ExecMainCode" | "ExecMainStatus" | "Priority" => "i",
         "CPUWeight"
         | "StartupCPUWeight"
+        | "MemoryMin"
+        | "MemoryLow"
+        | "StartupMemoryLow"
         | "MemoryHigh"
         | "MemoryMax"
         | "MemorySwapMax"
@@ -887,7 +890,7 @@ fn a_timer_lists_its_settings_with_the_next_time_of_each() {
 fn mount_and_slice() {
     let mut world = World::new(&[
         ("srv.mount", "[Unit]\nDefaultDependencies=no\n[Mount]\nWhat=tmpfs\nWhere=/srv\nType=tmpfs\nOptions=nosuid"),
-        ("app-web.slice", "[Unit]\nDefaultDependencies=no\n[Slice]\nCPUWeight=250\nMemoryHigh=4M"),
+        ("app-web.slice", "[Unit]\nDefaultDependencies=no\n[Slice]\nCPUWeight=250\nMemoryHigh=4M\nMemoryLow=2M\nStartupMemoryLow=3M"),
     ]);
     world.start("srv.mount");
     world.start("app-web.slice");
@@ -904,6 +907,9 @@ fn mount_and_slice() {
     assert_eq!(slice["Slice"], string("app.slice"));
     assert_eq!(slice["MemoryHigh"], U64(4 << 20));
     assert_eq!(slice["MemoryMax"], U64(INFINITY));
+    assert_eq!(slice["MemoryMin"], U64(0));
+    assert_eq!(slice["MemoryLow"], U64(2 << 20));
+    assert_eq!(slice["StartupMemoryLow"], U64(3 << 20));
     assert_eq!(slice["MemorySwapMax"], U64(INFINITY));
     assert_eq!(slice["CPUWeight"], U64(250));
     assert_eq!(slice["TasksMax"], U64(INFINITY));

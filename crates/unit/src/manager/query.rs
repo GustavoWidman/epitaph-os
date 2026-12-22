@@ -341,9 +341,12 @@ impl Property {
                 _ if is_date(name) => timestamp(*n, zone),
                 _ if name.contains("USec") => precise_span(*n),
                 "CPUWeight" | "StartupCPUWeight" if *n == INFINITY => "[not set]".into(),
-                "MemoryHigh"
+                "MemoryMin"
+                | "MemoryLow"
+                | "MemoryHigh"
                 | "MemoryMax"
                 | "MemorySwapMax"
+                | "StartupMemoryLow"
                 | "StartupMemoryHigh"
                 | "StartupMemoryMax"
                 | "StartupMemorySwapMax"

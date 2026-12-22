@@ -127,7 +127,7 @@ struct Group {
     /// How many processes the kernel has ended for lack of memory.
     starved: u64,
     /// What the files with its limits say.
-    limits: [(&'static str, String); 7],
+    limits: [(&'static str, String); 9],
     /// Applied `ManagedOOMPreference=` extended attribute state.
     oom_preference: ManagedOomPreference,
 }

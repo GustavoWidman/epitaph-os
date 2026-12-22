@@ -35,11 +35,11 @@ same "the processes nginx sees" "$(inside setpriv --reuid nginx --regid nginx --
     ls /proc | grep -c '^1$')" 0
 
 # What the manager names as `Not applied` is no more than what needs BPF
-# programs, memory protection floors, login records and virtual terminals, and
+# programs, login records and virtual terminals, and
 # a few options of sockets. `-.mount` would be taken for an option.
 units=$(systemctl list-units --all --plain --no-legend | sed 's/ .*//' | grep -v '^-')
 systemctl status --no-pager $units > /tmp/said 2>&1
 grep -q '● nginx.service' /tmp/said || { echo "no status of nginx"; exit 1; }
 missing=$(sed -n 's/^ *Not applied: //p' /tmp/said | tr -s ', ' '\n' | sort -u | grep -vxE \
-    'DeviceAllow|DevicePolicy|IPAddressDeny|MemoryLow|MemoryMin|TTYVTDisallocate|UtmpIdentifier|DeferTrigger|MaxConnectionsPerSource|XAttr(Accept|EntryPoint|Listen)')
+    'DeviceAllow|DevicePolicy|IPAddressDeny|TTYVTDisallocate|UtmpIdentifier|DeferTrigger|MaxConnectionsPerSource|XAttr(Accept|EntryPoint|Listen)')
 same "what else is not applied" "$(echo $missing)" ""
