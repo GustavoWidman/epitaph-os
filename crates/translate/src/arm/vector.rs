@@ -32,8 +32,9 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
         || advanced
             && (super::saturating::narrowing(b, i, dst, x).is_some()
                 || super::halving::decode(b, i, dst, x, y).is_some()
-                || super::long::decode(b, i, dst, x, y).is_some())
-        || super::lanes::integer(b, i, dst, x, y).is_some()
+                || super::long::decode(b, i, dst, x, y).is_some()
+                || super::saturating::decode(b, i, dst, x, y).is_some())
+        || super::lanes::integer(b, i, dst, x).is_some()
         || super::lanes::floating(b, i, dst, x, y).is_some()
     {
         return Some(());
@@ -178,18 +179,6 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
                     b.shift_lanes(if left { Shl } else { Shr }, width, Reg(x + half), count);
                 b.alu(Or, shifted, b.alu(And, Reg(dst + half), keep))
             });
-        }
-        _ if w & 0xff20fc00 == 0x7e202c00 => {
-            let width = 8 << i.field(22, 2);
-            let a = b.low(Reg(x), width);
-            let c = b.low(Reg(y), width);
-            let borrow = b.alu(Less, a, c);
-            b.write(dst, b.select(borrow, Imm(0), b.alu(Sub, a, c)));
-            b.write(dst + 1, Imm(0));
-            b.write(
-                crate::FPSR,
-                b.alu(Or, Reg(crate::FPSR), b.alu(Shl, borrow, Imm(27))),
-            );
         }
         _ => return conversions_and_comparisons(b, i, [dst, x, y], bits, [a, c]),
     }

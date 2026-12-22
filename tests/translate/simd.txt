@@ -116,6 +116,7 @@ smlsl 3b715262f4c6e693
 smov 56eaf7ef4418e7bd
 smull 585430ebc9a4ba66
 sqadd c872de57e3767d7c
+sqsub d1a44c2fbf03808d
 sqxtn dd83ff92d4281363
 sqxtun 68fe13433ee60f10
 srhadd 3d4bdfad5f2f273e
@@ -155,7 +156,7 @@ umlsl 5a9a277d73ba41a3
 umov 91ae06077cbc5a9f
 umull c24be8cc503b6815
 uqadd 98c9495a0b5eb274
-uqsub bc726e76aea52366
+uqsub ecf4e285943df1c6
 uqxtn 3fd128d551fc8740
 urhadd 03555c3e6fdffce1
 ushl 9c26e3948a83d166

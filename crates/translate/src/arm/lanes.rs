@@ -37,7 +37,7 @@ pub(super) fn count(i: &Word, width: u8) -> Option<u8> {
     }
 }
 
-pub(super) fn integer(b: &Builder, i: &Word, dst: u8, x: u8, y: u8) -> Option<()> {
+pub(super) fn integer(b: &Builder, i: &Word, dst: u8, x: u8) -> Option<()> {
     let width = 8 << i.field(22, 2);
     let n = count(i, width)?;
     let sign = width - 1;
@@ -55,24 +55,6 @@ pub(super) fn integer(b: &Builder, i: &Word, dst: u8, x: u8, y: u8) -> Option<()
                 let a = read(x, k);
                 let v = b.select(b.bit(a, sign), b.alu(Xor, a, Imm(mask(width))), a);
                 b.alu(Sub, b.alu(Clz, v, Imm(0)), Imm(u64::from(65 - width)))
-            });
-        }
-        w if w & 0x8f20fc00 == 0x0e200c00 => {
-            // SQADD/UQADD. Test overflow at the lane width even for 64-bit sums.
-            write(b, dst, width, n, |k| {
-                let (a, c) = (read(x, k), read(y, k));
-                let sum = b.low(b.alu(Add, a, c), width);
-                let (overflow, limit) = if i.bit(29) {
-                    (b.alu(Less, sum, a), Imm(mask(width)))
-                } else {
-                    let changed = |v| b.alu(Xor, v, sum);
-                    (
-                        b.bit(b.alu(And, changed(a), changed(c)), sign),
-                        b.alu(Add, Imm(mask(sign)), b.bit(a, sign)),
-                    )
-                };
-                b.raise(b.alu(Shl, overflow, Imm(27)));
-                b.select(overflow, limit, sum)
             });
         }
         _ => return None,
