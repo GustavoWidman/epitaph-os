@@ -357,8 +357,13 @@ impl Calendar {
             if !self.step(&mut search)? {
                 continue;
             }
-            if search.now > start {
-                return Some(search.find().instant);
+            let at = search.find().instant;
+            if search.now > start && at > after {
+                return Some(at);
+            }
+            if wanted.is_some() {
+                // The kind of time that the calendar asks for is over.
+                return None;
             }
             // The match is on clocks that were put back since. From here on
             // the search stays on the new ones.
