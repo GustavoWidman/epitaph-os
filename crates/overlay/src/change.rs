@@ -26,7 +26,7 @@ impl Shared {
     /// where the upper one has nothing.
     fn covers(&self, dir: &Body, name: &[u8]) -> Result<bool> {
         for real in &*dir.lower {
-            if let Some(found) = real.child(name, self.mounter())? {
+            if let Some(found) = real.child(name, self.reader())? {
                 return Ok(!self.whiteout(&found, &found.metadata()));
             }
         }
@@ -41,7 +41,7 @@ impl Shared {
             true => RenameMode::Exchange,
             false => RenameMode::Replace,
         };
-        let put = work.inode.rename(temporary, &dir.inode, name, mode);
+        let put = self.mounter.rename(work, temporary, dir, name, mode);
         if put.is_err() || is_dir {
             self.clean(temporary);
         }
@@ -74,13 +74,12 @@ impl Node {
         self.takes(name)?;
         let is_dir = node.kind == NodeKind::Directory;
         let mut opaque = false;
-        let real = match dir.inode.create(name, node.clone()) {
-            Ok(inode) => {
-                let real = dir.at(inode);
+        let real = match shared.mounter.create(&dir, name, node.clone()) {
+            Ok(real) => {
                 if is_dir && !self.body().lower.is_empty() && !shared.config.lower_may_change() {
                     // Spares lookups below, which would find nothing.
                     opaque =
-                        shared.marks && shared.set_mark(&real, Mark::Opaque, b"y", Ok(())).is_ok();
+                        shared.marks && shared.mark_new(&real, Mark::Opaque, b"y", Ok(())).is_ok();
                 }
                 real
             }
@@ -88,7 +87,7 @@ impl Node {
             Err(Errno::EEXIST) => {
                 let (temporary, real) = shared.make(node)?;
                 if is_dir {
-                    let marked = shared.set_mark(&real, Mark::Opaque, b"y", Err(Errno::EIO));
+                    let marked = shared.mark_new(&real, Mark::Opaque, b"y", Err(Errno::EIO));
                     if marked.is_err() {
                         shared.clean(&temporary);
                     }
@@ -110,9 +109,11 @@ impl Node {
     /// A file that is in no directory, in the filesystem of the upper layer.
     pub fn unnamed_child(&self, node: NewNode<'_>, linkable: bool) -> Result<Arc<Node>> {
         let dir = self.raise(Want::Attributes)?;
-        self.shared.writable()?;
-        let inode = dir.inode.unnamed(dir.owned(node)?, linkable)?;
-        Ok(self.shared.node(Body::of_upper(dir.at(inode))))
+        let shared = &self.shared;
+        shared.writable()?;
+        let node = dir.owned(node)?;
+        let real = shared.mounter.create_unnamed(&dir, node, linkable)?;
+        Ok(shared.node(Body::of_upper(real)))
     }
 
     pub fn link_child(&self, name: &[u8], node: &Arc<Node>) -> Result<()> {
@@ -130,11 +131,12 @@ impl Node {
         if body.came.is_some() {
             self.mark_impure(&dir)?;
         }
-        match dir.inode.link(name, &real.inode) {
+        match shared.mounter.link(&real, &dir, name) {
             Ok(()) => {}
             Err(Errno::EEXIST) => {
                 let temporary = shared.temporary();
-                shared.writable()?.inode.link(&temporary, &real.inode)?;
+                let work = shared.writable()?;
+                shared.mounter.link(&real, work, &temporary)?;
                 shared.put_over(&temporary, false, &dir, name)?;
             }
             Err(err) => return Err(err),
@@ -197,17 +199,17 @@ impl Node {
         match (dir.child(name, None)?, covers) {
             (None, true) => shared.white_out(dir, name, None)?,
             (Some(_), true) => shared.white_out(dir, name, Some(is_dir))?,
-            (Some(_), false) if is_dir => match dir.inode.rmdir(name) {
+            (Some(_), false) if is_dir => match shared.mounter.rmdir(dir, name) {
                 // Nothing but whiteouts is left in it.
                 Err(Errno::ENOTEMPTY) => {
                     let temporary = shared.temporary();
                     let mode = RenameMode::NoReplace;
-                    dir.inode.rename(name, &work.inode, &temporary, mode)?;
+                    shared.mounter.rename(dir, name, work, &temporary, mode)?;
                     shared.clean(&temporary);
                 }
                 removed => removed?,
             },
-            (Some(_), false) => dir.inode.unlink(name)?,
+            (Some(_), false) => shared.mounter.unlink(dir, name)?,
             (None, false) => return Err(Errno::ESTALE),
         }
         self.set_child(name, None);
@@ -230,7 +232,7 @@ impl Node {
         let body = self.body();
         if let (0, Some(index), Some(lower)) = (links, &self.shared.index, body.lower.first()) {
             if let Some(origin) = self.shared.origin_of(lower) {
-                let _ = index.inode.unlink(&origin.index_name());
+                let _ = self.shared.mounter.unlink(index, &origin.index_name());
             }
         }
     }
@@ -357,11 +359,11 @@ impl Node {
         if let Some(new) = to.node.filter(|_| exchange) {
             new.ready_to_move(self, &from_dir, same_dir)?;
         }
-        from_dir
-            .inode
-            .rename(old_name, &to_dir.inode, to.name, mode)?;
+        shared
+            .mounter
+            .rename(&from_dir, old_name, &to_dir, to.name, mode)?;
         if leaves_whiteout {
-            let _ = from_dir.inode.unlink(old_name);
+            let _ = shared.mounter.unlink(&from_dir, old_name);
         }
         match to.node {
             Some(new) if exchange => {
@@ -398,7 +400,7 @@ impl Node {
             gid: meta.gid,
             acls: Acls::default(),
         })?;
-        let marked = shared.set_mark(&empty, Mark::Opaque, b"y", Err(Errno::EIO));
+        let marked = shared.mark_new(&empty, Mark::Opaque, b"y", Err(Errno::EIO));
         if marked.is_err() {
             shared.clean(&temporary);
         }

@@ -1,7 +1,7 @@
 //! The flags of an inode that `chattr` changes, as `FS_IOC_GETFLAGS` numbers
 //! them, and what `statx` tells of them.
 
-use crate::{Cred, Errno, Path, Result};
+use crate::{Cred, Errno, Inode, Path, Result};
 use abi::WatchMask;
 use cred::Capability;
 
@@ -25,12 +25,15 @@ pub const STATX_ATTR_FLAGS: u32 = PROTECTED | NODUMP;
 pub const STATX_ATTR_ENCRYPTED: u32 = 0x800;
 pub const STATX_ATTR_VERITY: u32 = 0x10_0000;
 
+/// Whether `inode` has any of the flags of `mask`.
+pub fn has(inode: &dyn Inode, mask: u32) -> bool {
+    inode.file_flags().is_some_and(|flags| flags & mask != 0)
+}
+
 impl Path {
     /// Whether the inode has any of the flags of `mask`.
     pub fn has_flag(&self, mask: u32) -> bool {
-        self.inode()
-            .file_flags()
-            .is_some_and(|flags| flags & mask != 0)
+        has(&**self.inode(), mask)
     }
 
     /// Gives the inode `flags`, for its owner. A change of those that protect

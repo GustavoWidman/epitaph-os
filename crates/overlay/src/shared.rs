@@ -22,6 +22,7 @@ use crate::{
     marks::{Extra, Mark, Origin, Prefix},
     node::{Body, Came, Node},
     options::{Config, Durable},
+    rights::Mounter,
 };
 
 /// One of the filesystems the layers are on.
@@ -65,9 +66,8 @@ pub struct Shared {
     pub roots: Vec<usize>,
     pub sources: Vec<Source>,
     pub numbers: Numbers,
-    /// Whose rights the files of the layers are used with. `None` for a
-    /// mounter who may read and search everything, which takes no check.
-    pub mounter: Option<Arc<Cred>>,
+    /// Whose rights the files of the layers are used with.
+    pub mounter: Mounter,
     /// Who owns what the overlay makes for itself.
     pub owner: (u32, u32),
     /// The user namespace it was mounted from, which names the owners of what
@@ -100,8 +100,9 @@ pub struct Shared {
 }
 
 impl Shared {
-    pub fn mounter(&self) -> Option<&Cred> {
-        self.mounter.as_deref()
+    /// Whose rights the layers are read with, as [`Mounter::reader`] says.
+    pub fn reader(&self) -> Option<&Cred> {
+        self.mounter.reader()
     }
 
     pub fn syncs(&self) -> bool {
@@ -128,7 +129,7 @@ impl Shared {
             return None;
         }
         if self.prefix == Prefix::User {
-            if let Some(mounter) = self.mounter() {
+            if let Some(mounter) = self.reader() {
                 real.permits(mounter, Access::READ).ok()?;
             }
         }
@@ -147,10 +148,26 @@ impl Shared {
         if !self.marks {
             return otherwise;
         }
+        self.mounter.may_mark(real, self.prefix)?;
+        self.mark_new(real, mark, value, otherwise)
+    }
+
+    /// As [`Shared::set_mark`], for a file that the overlay has just made.
+    pub fn mark_new(
+        &self,
+        real: &Real,
+        mark: Mark,
+        value: &[u8],
+        otherwise: Result<()>,
+    ) -> Result<()> {
+        if !self.marks {
+            return otherwise;
+        }
         real.inode.setxattr(&mark.name(self.prefix), value, 0)
     }
 
     pub fn drop_mark(&self, real: &Real, mark: Mark) -> Result<()> {
+        self.mounter.may_mark(real, self.prefix)?;
         match real.inode.removexattr(&mark.name(self.prefix)) {
             Ok(()) | Err(Errno::ENODATA | Errno::EOPNOTSUPP) => Ok(()),
             Err(err) => Err(err),
@@ -174,11 +191,11 @@ impl Shared {
         })
     }
 
-    /// Writes the origin of `real`, a file of the upper layer, down. A file
-    /// that came from one without a handle has an empty one.
+    /// Writes the origin of `real`, a new copy, down. A file that came from
+    /// one without a handle has an empty one.
     pub fn set_origin(&self, real: &Real, origin: Option<&Origin>) -> Result<()> {
         let value = origin.map_or(Vec::new(), Origin::encode);
-        match self.set_mark(real, Mark::Origin, &value, Ok(())) {
+        match self.mark_new(real, Mark::Origin, &value, Ok(())) {
             // Links and devices take no attributes of users.
             Err(Errno::EPERM) => Ok(()),
             set => set,
@@ -240,8 +257,8 @@ impl Shared {
         let work = self.writable()?;
         loop {
             let name = self.temporary();
-            match work.inode.create(&name, node.clone()) {
-                Ok(inode) => return Ok((name, work.at(inode))),
+            match self.mounter.create(work, &name, node.clone()) {
+                Ok(real) => return Ok((name, real)),
                 // Left by an overlay that did not get to clean up.
                 Err(Errno::EEXIST) => {}
                 Err(err) => return Err(err),
@@ -261,7 +278,7 @@ impl Shared {
             acls: Acls::default(),
         };
         let Some(is_dir) = replaced else {
-            return dir.inode.create(name, whiteout).map(drop);
+            return self.mounter.create(dir, name, whiteout).map(drop);
         };
         let (temporary, _) = self.make(whiteout)?;
         let work = self.writable()?;
@@ -269,7 +286,7 @@ impl Shared {
             true => RenameMode::Exchange,
             false => RenameMode::Replace,
         };
-        let moved = work.inode.rename(&temporary, &dir.inode, name, mode);
+        let moved = self.mounter.rename(work, &temporary, dir, name, mode);
         if moved.is_err() || is_dir {
             self.clean(&temporary);
         }
@@ -280,7 +297,7 @@ impl Shared {
     /// is left there goes at the next mount.
     pub fn clean(&self, name: &[u8]) {
         if let Some(work) = &self.work {
-            let _ = clean(work, name);
+            let _ = self.mounter.clean(work, name);
         }
     }
 
@@ -334,37 +351,6 @@ impl Shared {
         }
         drop(nodes);
     }
-}
-
-/// Removes entry `name` of `dir`, with what is in it.
-pub fn clean(dir: &Real, name: &[u8]) -> Result<()> {
-    // The path to the directory that is being emptied: nothing recurses, as
-    // a tree has no greatest depth.
-    let mut open: Vec<(Real, Vec<u8>)> = alloc::vec![(dir.clone(), name.to_vec())];
-    while let Some((parent, name)) = open.last() {
-        let Some(child) = parent.child(name, None)? else {
-            open.pop();
-            continue;
-        };
-        if child.metadata().file_type != FileType::Directory {
-            parent.inode.unlink(name)?;
-            open.pop();
-            continue;
-        }
-        match parent.inode.rmdir(name) {
-            Ok(()) => drop(open.pop()),
-            Err(Errno::ENOTEMPTY) => {
-                let mut first = None;
-                child.inode.readdir(0, &mut |entry| {
-                    first = Some(entry.name.to_vec());
-                    false
-                })?;
-                open.push((child, first.ok_or(Errno::EIO)?));
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(())
 }
 
 /// The most names that all overlays together remember.

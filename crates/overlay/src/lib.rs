@@ -44,6 +44,7 @@ mod mount;
 pub mod node;
 pub mod options;
 mod raise;
+mod rights;
 mod search;
 mod shared;
 

@@ -6,7 +6,7 @@ use core::ops::BitOr;
 use cred::{Capability, Cred, FILE_CAPS_XATTR};
 
 use crate::path::Path;
-use crate::{AclKind, Errno, FileType, Inode, Metadata, Result, SetAttr};
+use crate::{flags, AclKind, Errno, FileType, Inode, Metadata, Result, SetAttr};
 use crate::{S_ISGID, S_ISUID, S_ISVTX};
 
 /// The `MAY_*` permission bits, laid out as in a mode's permission class.
@@ -161,6 +161,19 @@ impl Path {
     /// As [`Path::access`], using the same view of the file as the other
     /// checks in this call, with ownership as shown through this mount.
     pub(crate) fn access_with(&self, meta: &Metadata, cred: &Cred, access: Access) -> Result<()> {
+        self.may_use(&**self.inode(), meta, cred, access)
+    }
+
+    /// As [`Path::access`], for `inode`, a file of this mount's filesystem.
+    /// `meta` is what [`Path::shown`] makes of its metadata.
+    #[inline]
+    pub fn may_use(
+        &self,
+        inode: &dyn Inode,
+        meta: &Metadata,
+        cred: &Cred,
+        access: Access,
+    ) -> Result<()> {
         let stored = matches!(
             meta.file_type,
             FileType::Regular | FileType::Directory | FileType::Symlink
@@ -168,18 +181,35 @@ impl Path {
         if stored && access.contains(Access::WRITE) && self.read_only() {
             return Err(Errno::EROFS);
         }
-        if access.contains(Access::WRITE) && self.has_flag(crate::flags::IMMUTABLE) {
+        if access.contains(Access::WRITE) && flags::has(inode, flags::IMMUTABLE) {
             return Err(Errno::EPERM);
         }
-        if access.contains(Access::WRITE) && (meta.lacks_owner() || self.inode().withholds(access))
-        {
+        if access.contains(Access::WRITE) && (meta.lacks_owner() || inode.withholds(access)) {
             return Err(Errno::EACCES);
         }
-        match self.permits(&**self.inode(), meta, cred, access) {
-            Err(Errno::EACCES) if self.inode().grants(access) => {}
+        match self.permits(inode, meta, cred, access) {
+            Err(Errno::EACCES) if inode.grants(access) => {}
             checked => checked?,
         }
-        self.inode().lends(access)
+        inode.lends(access)
+    }
+
+    /// Whether `cred`, who may write to the directory `dir`, may take the
+    /// name of `entry` in it away: `EPERM` for a file that is protected and
+    /// by the sticky-bit rule. Both are files of this mount's filesystem,
+    /// with their metadata as [`Path::shown`] has it.
+    pub fn may_take_name(
+        dir: (&dyn Inode, &Metadata),
+        entry: (&dyn Inode, &Metadata),
+        cred: &Cred,
+    ) -> Result<()> {
+        if flags::has(dir.0, flags::APPEND)
+            || flags::has(entry.0, flags::PROTECTED)
+            || dir.1.spares(cred, entry.1)
+        {
+            return Err(Errno::EPERM);
+        }
+        Ok(())
     }
 
     /// Takes the set-user-ID and set-group-ID bits and the file

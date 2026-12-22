@@ -558,7 +558,7 @@ impl Inode for Node {
     }
 
     fn lends(&self, access: Access) -> Result<()> {
-        let Some(mounter) = self.shared.mounter() else {
+        let Some(mounter) = self.shared.reader() else {
             return Ok(());
         };
         let body = self.body();
