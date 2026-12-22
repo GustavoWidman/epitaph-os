@@ -27,7 +27,7 @@ use cgroup::{
 
 use super::{
     cputime::Counter,
-    current, pressure, schedule,
+    current, let_go, pressure, schedule,
     timer::{self, Expiry, TimerKey},
     CpuSched, Sample, Split, State, Task, WaitQueue, SLICE,
 };
@@ -356,17 +356,20 @@ fn weighed(place: Option<&Place>) -> Option<&Arc<Group>> {
 pub(super) struct Starving(Vec<Arc<Group>>);
 
 impl Starving {
-    /// Has the calling CPU, whose scheduler `sched` is, see to them at once.
+    /// Has the calling CPU, whose scheduler `sched` is, see to them once the
+    /// caller has set the timer.
     pub(super) fn tell(self, sched: &mut CpuSched, now: Instant) {
         for group in self.0 {
-            sched.add_timer(now, group);
+            sched.insert_timer(now, group);
         }
     }
 
     /// [`Starving::tell`] for a caller that has no scheduler's lock.
     pub(super) fn tell_here(self) {
         if !self.0.is_empty() {
-            self.tell(&mut percpu::this().sched.lock(), time::now());
+            let mut sched = percpu::this().sched.lock();
+            self.tell(&mut sched, time::now());
+            let_go(sched);
         }
     }
 }
@@ -598,5 +601,5 @@ pub(super) fn stop_if_starved() {
     let cpu = percpu::this();
     let mut sched = cpu.sched.lock();
     sched.ration(cpu, &task, time::now());
-    sched.arm();
+    let_go(sched);
 }

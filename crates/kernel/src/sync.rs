@@ -2,6 +2,7 @@ use alloc::{boxed::Box, sync::Arc};
 use core::{
     cell::UnsafeCell,
     hint::spin_loop,
+    mem::ManuallyDrop,
     ops::{Deref, DerefMut},
     sync::atomic::{fence, AtomicBool, AtomicU32, Ordering},
     time::Duration,
@@ -143,6 +144,18 @@ impl<T> IrqSpinLock<T> {
 pub struct IrqSpinLockGuard<'a, T> {
     lock: &'a IrqSpinLock<T>,
     interrupts_enabled: bool,
+}
+
+impl<T> IrqSpinLockGuard<'_, T> {
+    /// Lets go of the lock, and calls `then` before the calling CPU takes
+    /// interrupts again.
+    #[inline(always)]
+    pub fn release_then(self, then: impl FnOnce()) {
+        let guard = ManuallyDrop::new(self);
+        guard.lock.locked.store(false, Ordering::Release);
+        then();
+        CurrentArch::cpu().restore_interrupts(guard.interrupts_enabled);
+    }
 }
 
 impl<T> Deref for IrqSpinLockGuard<'_, T> {

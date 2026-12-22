@@ -64,7 +64,8 @@ use crate::{
     },
     percpu::{self, CpuSet, PerCpu, MAX_CPUS},
     process::Thread,
-    profile, smp, sync,
+    profile, smp,
+    sync::{self, IrqSpinLockGuard},
     time::{self, Instant},
 };
 
@@ -195,13 +196,41 @@ impl CpuSched {
     /// is, comes by the next deadline. One that comes earlier stays armed:
     /// it finds nothing due and arms the next, which is cheaper than
     /// setting the timer at each switch.
-    fn arm(&mut self) {
+    fn arm(&mut self) -> Timer {
         let next = self.next_deadline();
-        if self.armed > next {
+        let comes_late = self.armed > next;
+        if comes_late {
             self.armed = next;
-            CurrentArch::arm_timer(next);
+        }
+        Timer(comes_late.then_some(next))
+    }
+}
+
+/// When the timer of the calling CPU is to come, which it sets once it has let
+/// go of its scheduler's lock and before it takes interrupts again. An
+/// interrupt handler might set it to come earlier, and this would undo that.
+/// Another CPU that reads `armed` meanwhile can rely on it, as nothing keeps
+/// this one from setting the timer.
+///
+/// To set it makes a virtual CPU leave the guest, and a busy host may run
+/// something else before it comes back. Everyone would wait who wants the lock.
+#[must_use]
+struct Timer(Option<Instant>);
+
+impl Timer {
+    #[inline]
+    fn set(self) {
+        if let Some(at) = self.0 {
+            CurrentArch::arm_timer(at);
         }
     }
+}
+
+/// Lets go of the scheduler of the calling CPU, whose timer comes by its next
+/// deadline.
+fn let_go(mut sched: IrqSpinLockGuard<CpuSched>) {
+    let timer = sched.arm();
+    sched.release_then(|| timer.set());
 }
 
 /// Makes the thread running this the CPU's idle task. `idle` continues it.
@@ -512,9 +541,8 @@ fn enqueue(cpu: &PerCpu, task: Arc<Task>) {
     };
     sched.show(cpu);
     if ptr::eq(cpu, percpu::this()) {
-        sched.arm();
         cpu.idle.tell();
-        drop(sched);
+        let_go(sched);
     } else {
         drop(sched);
         if tell {
@@ -585,7 +613,7 @@ impl Sleeper {
         let key = (deadline + slack, task.id());
         let mut sched = cpu.sched.lock();
         sched.sleepers.insert(key, (deadline, task.clone()));
-        sched.arm();
+        let_go(sched);
         Sleeper { cpu: cpu.id, key }
     }
 
@@ -683,9 +711,8 @@ pub(crate) fn on_timer_interrupt(user: bool) {
         cpu.need_resched.store(true, Ordering::Relaxed);
     }
     sched.armed = Instant::NEVER;
-    sched.arm();
     let balances = ticked && sched.ticks.is_multiple_of(BALANCE_TICKS);
-    drop(sched);
+    let_go(sched);
     if balances {
         balance(cpu);
     }
@@ -710,14 +737,13 @@ pub(crate) fn on_kick() {
 /// when.
 pub(crate) fn rearm() {
     let cpu = percpu::this();
-    let mut sched = cpu.sched.lock();
+    let sched = cpu.sched.lock();
     let current = cpu.current.load(Ordering::Relaxed);
     profile::follow(sched.is_idle(current));
     if !sched.is_idle(current) && !unsafe { (*current).affinity() }.contains(cpu.id) {
         cpu.need_resched.store(true, Ordering::Relaxed);
     }
-    sched.arm();
-    drop(sched);
+    let_go(sched);
     // The task this CPU runs may have got a lower rank.
     policy::pull(cpu);
 }
@@ -729,10 +755,11 @@ pub fn rearm_timers() {
         let mut sched = cpu.sched.lock();
         sched.armed = Instant::NEVER;
         if ptr::eq(cpu, percpu::this()) {
-            sched.arm();
+            let_go(sched);
+        } else {
+            drop(sched);
+            smp::kick(cpu);
         }
-        drop(sched);
-        smp::kick(cpu);
     }
 }
 
@@ -855,7 +882,7 @@ fn switch(yields: bool) {
     #[cfg(all(feature = "kcov", target_arch = "x86_64"))]
     crate::kcov::follow(cpu, &next);
     profile::follow(next_idle);
-    sched.arm();
+    let timer = sched.arm();
     sched.show(cpu);
     let waiting = sched.waits();
 
@@ -887,6 +914,7 @@ fn switch(yields: bool) {
     if goes_on {
         // It is still the one furthest behind.
         drop(sched);
+        timer.set();
         drop(prev);
         CurrentArch::cpu().restore_interrupts(interrupts);
         return;
@@ -895,6 +923,7 @@ fn switch(yields: bool) {
     prev.count_switch(prev_state != State::Running);
     sched.previous = Some(prev.clone());
     drop(sched);
+    timer.set();
     if waiting {
         kick_idle_cpu(CpuSet::ALL);
     }
@@ -1072,7 +1101,7 @@ fn balance(cpu: &PerCpu) {
             pressure::queued(cpu.id, &task, time::now());
             sched.add(task);
             sched.show(cpu);
-            sched.arm();
+            let_go(sched);
             return;
         }
         loads[busiest] = 0;
