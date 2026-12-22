@@ -39,6 +39,7 @@ mod names;
 mod page;
 mod page_index;
 mod path;
+mod position;
 mod propagation;
 mod shared_dirs;
 mod sleepy;
@@ -75,6 +76,7 @@ pub use self::names::{init as init_names, Known};
 pub use self::page::{Page, PAGE_SIZE};
 pub use self::page_index::{PageMap, PageSet};
 pub use self::path::{Changing, FsContext, Path, PeerGroups, Running, Swapping};
+pub use self::position::ForCall;
 pub use self::propagation::Propagation;
 pub use self::shared_dirs::{
     PROTECTED_FIFOS, PROTECTED_HARDLINKS, PROTECTED_REGULAR, PROTECTED_SYMLINKS,

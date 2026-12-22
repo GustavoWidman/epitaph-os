@@ -1,13 +1,13 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{fence, AtomicU32, Ordering};
 
 use abi::OpenFlags;
 use spin::{Mutex, MutexGuard, Once};
 
 use crate::cpus::Apart;
-use crate::{Errno, OpenFile, Result};
+use crate::{Errno, ForCall, OpenFile, Result};
 
 /// The `RLIMIT_NOFILE` soft limit a new table starts with.
 pub const DEFAULT_NOFILE: u32 = 1024;
@@ -364,6 +364,23 @@ impl FdTable {
     #[inline]
     pub fn get(&self, fd: i32) -> Result<Arc<OpenFile>> {
         self.look(fd, |held| held.file.clone())
+    }
+
+    /// The file open as `fd`, for a call of the thread that `self` is the
+    /// table of.
+    #[inline]
+    pub fn for_call(self: &Arc<FdTable>, fd: i32) -> Result<ForCall> {
+        let file = self.get(fd)?;
+        let alone = Arc::strong_count(self) == 1 && {
+            // The table's count comes first. A thread that stops sharing the
+            // table takes its references to the files, for a table of its
+            // own, and then lets go of this one. Who sees it gone must see
+            // those references too.
+            fence(Ordering::Acquire);
+            // One is in the table, and one is here.
+            Arc::strong_count(&file) == 2
+        };
+        Ok(ForCall::new(file, alone))
     }
 
     /// What `f` finds at the place of `fd`. `EBADF` if it finds nothing.
