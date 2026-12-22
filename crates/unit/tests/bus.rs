@@ -12,6 +12,7 @@ use unit::bus::path::{
 };
 use unit::bus::{Error, Inputs, Object};
 use unit::config::Dep;
+use unit::manager::{Boot, Clock};
 use unit::name::Name;
 use unit::systemctl::Usage;
 use unit::value::{Exit, INFINITY, SEC};
@@ -191,6 +192,7 @@ fn signature(name: &str) -> &'static str {
         | "NextElapseUSecMonotonic" => "t",
         "InvocationID" => "ay",
         "Job" => "(uo)",
+        "SoftRebootsCount" => "u",
         "LoadError" => "(ss)",
         "Listen" => "a(ss)",
         "TimersMonotonic" => "a(stt)",
@@ -408,6 +410,64 @@ fn socket_addresses_and_connections() {
             .get_all(Object::Unit(instance), "", &Inputs::default()),
         Err(Error::UnknownObject)
     );
+}
+
+#[test]
+fn the_manager_knows_when_the_boot_ended() {
+    let mut world = World::new(&[(
+        "a.service",
+        "[Unit]\nDefaultDependencies=no\n[Service]\nType=oneshot\nExecStart=/a",
+    )]);
+    let at = |seconds: u64| Clock {
+        monotonic: seconds * 1_000_000,
+        realtime: (1000 + seconds) * 1_000_000,
+    };
+    world.manager.set_boot(Boot {
+        initrd: at(1),
+        userspace: at(3),
+        generators: [at(4), at(5)],
+        ..Boot::default()
+    });
+    let times = |world: &World, name: &str| {
+        let manager = get_all(world, Object::Manager, "", &Inputs::default());
+        let monotonic = manager[format!("{name}TimestampMonotonic").as_str()].clone();
+        (
+            manager[format!("{name}Timestamp").as_str()].clone(),
+            monotonic,
+        )
+    };
+    let known = |clock: Clock| (U64(clock.realtime), U64(clock.monotonic));
+    // Events before the first job do not end the boot.
+    world.pass(1.);
+    assert_eq!(times(&world, "Finish"), known(Clock::default()));
+    world.start("a.service");
+    world.pass(2.);
+    assert_eq!(times(&world, "Finish"), known(Clock::default()));
+    world.exit("a.service", Exit::SUCCESS);
+    let finish = world.clock;
+    world.start("a.service");
+    world.pass(1.);
+    world.exit("a.service", Exit::SUCCESS);
+    for (name, clock) in [
+        (
+            "Kernel",
+            Clock {
+                monotonic: 0,
+                ..at(0)
+            },
+        ),
+        ("InitRD", at(1)),
+        ("Userspace", at(3)),
+        ("SecurityStart", at(3)),
+        ("SecurityFinish", at(3)),
+        ("GeneratorsStart", at(4)),
+        ("GeneratorsFinish", at(5)),
+        ("Finish", finish),
+        ("Loader", Clock::default()),
+        ("UnitsLoadStart", Clock::default()),
+    ] {
+        assert_eq!(times(&world, name), known(clock), "{name}");
+    }
 }
 
 #[test]

@@ -63,6 +63,21 @@ pub struct Clock {
     pub realtime: Usec,
 }
 
+/// When the parts of this boot began and ended. A part that the machine does
+/// not have, or that nobody timed, is at zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Boot {
+    /// The first program of the initramfs.
+    pub initrd: Clock,
+    /// The service manager.
+    pub userspace: Clock,
+    /// The manager's work on `/etc/fstab` and the consoles, which is what
+    /// generators do elsewhere.
+    pub generators: [Clock; 2],
+    /// The first moment without a job, once there was one.
+    pub finish: Clock,
+}
+
 /// The state every unit has, whatever its type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Active {
@@ -782,7 +797,7 @@ pub struct Manager<F> {
     retired: Vec<UnitId>,
     last_job: JobId,
     clock: Clock,
-    startup: Clock,
+    boot: Boot,
     actions: Vec<Action>,
     /// Units whose jobs may have become runnable.
     queue: VecDeque<JobId>,
@@ -818,7 +833,10 @@ impl<F: Files> Manager<F> {
             retired: Vec::new(),
             last_job: 0,
             clock,
-            startup: clock,
+            boot: Boot {
+                userspace: clock,
+                ..Boot::default()
+            },
             actions: Vec::new(),
             queue: VecDeque::new(),
             doubts: VecDeque::new(),
@@ -834,6 +852,11 @@ impl<F: Files> Manager<F> {
     /// already in the graph keep their edges until they are read again.
     pub fn set_barriers(&mut self, barriers: Barriers) {
         self.barriers = barriers;
+    }
+
+    /// Takes over what was timed before the manager was there.
+    pub fn set_boot(&mut self, boot: Boot) {
+        self.boot = boot;
     }
 
     /// Keep the control plane alive after a failed boot prerequisite. This
@@ -874,6 +897,9 @@ impl<F: Files> Manager<F> {
             }
         }
         self.collect();
+        if self.boot.finish == Clock::default() && self.last_job != 0 && self.jobs.is_empty() {
+            self.boot.finish = clock;
+        }
         let actions = std::mem::take(&mut self.actions);
         for action in &actions {
             if let Action::UnitChanged(unit) = action {

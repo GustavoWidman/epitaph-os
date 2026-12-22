@@ -249,7 +249,7 @@ impl<F: Files> Manager<F> {
         let times = triggered.map_or(Default::default(), |unit| self.units[unit].times);
         let from = match base {
             Base::Boot => 0,
-            Base::Startup => self.startup.monotonic,
+            Base::Startup => self.boot.userspace.monotonic,
             Base::Active => state.started.monotonic,
             Base::UnitActive => times.inactive_exit.monotonic,
             Base::UnitInactive => times.inactive_enter.monotonic,
@@ -274,8 +274,8 @@ impl<F: Files> Manager<F> {
         let at = calendar.next(after, self.zone())? as Usec * SEC;
         // A persistent timer catching up on a missed event spreads the
         // starts from manager startup, even if the event is days overdue.
-        if state.last_monotonic < self.startup.monotonic {
-            let up = self.clock.monotonic - self.startup.monotonic;
+        if state.last_monotonic < self.boot.userspace.monotonic {
+            let up = self.clock.monotonic - self.boot.userspace.monotonic;
             return Some(at.max(self.clock.realtime.saturating_sub(up)));
         }
         Some(at)

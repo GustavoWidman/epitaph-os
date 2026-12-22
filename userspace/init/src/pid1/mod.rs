@@ -53,7 +53,8 @@ use unit::journalctl::{refusal, Reading};
 use unit::load::snapshot::Snapshot;
 use unit::load::{Loader, SEARCH_PATH};
 use unit::manager::{
-    Action, Event, Group, Manager, Notification, Pid, Request, Spawn, Store, Task, UnitId, Whom,
+    Action, Boot, Clock, Event, Group, Manager, Notification, Pid, Request, Spawn, Store, Task,
+    UnitId, Whom,
 };
 use unit::mount_table;
 use unit::name::{Kind, Name};
@@ -74,6 +75,7 @@ use self::paths::Paths;
 use self::processes::{command_line, program};
 use self::programs::Programs;
 use self::setup::Disk;
+use crate::root;
 use crate::sys::{self, Epoll, Sender};
 use crate::wire;
 
@@ -308,6 +310,20 @@ pub fn run() -> ! {
     }
 }
 
+/// When the first program of the initramfs began, if it said so.
+fn initrd_began() -> Clock {
+    let said = std::env::var(root::BEGAN).unwrap_or_default();
+    std::env::remove_var(root::BEGAN);
+    let mut times = said.split(' ').map_while(|word| word.parse().ok());
+    match (times.next(), times.next()) {
+        (Some(monotonic), Some(realtime)) => Clock {
+            monotonic,
+            realtime,
+        },
+        _ => Clock::default(),
+    }
+}
+
 /// Has the kernel reset the machine in `seconds`, unless it hears of this
 /// again before.
 fn set_watchdog(seconds: u32) -> io::Result<()> {
@@ -316,6 +332,7 @@ fn set_watchdog(seconds: u32) -> io::Result<()> {
 
 impl Init {
     fn start() -> io::Result<Init> {
+        let userspace = sys::clock();
         // SAFETY: no pointers.
         unsafe {
             libc::setsid();
@@ -365,7 +382,9 @@ impl Init {
         let command_line = fs::read_to_string("/proc/cmdline").unwrap_or_default();
         let log = Log::new(identity, &command_line, &mut problems);
         let writer = log.writer.is_some();
+        let generating = sys::clock();
         problems.extend(setup::generate(writer));
+        let generated = sys::clock();
         let environments = setup::environments();
         for (name, value) in &environments.manager {
             std::env::set_var(name, value);
@@ -376,12 +395,19 @@ impl Init {
             Loader::new(setup::units(), host.clone(), paths).providing(setup::provided(writer));
         let seed = u64::from_str_radix(host.boot_id.get(..16).unwrap_or("0"), 16).unwrap_or(0);
         let (complaints, complain) = sys::socket_pair(libc::SOCK_DGRAM)?;
+        let mut manager = Manager::new(loader, generated, seed);
+        manager.set_boot(Boot {
+            initrd: initrd_began(),
+            userspace,
+            generators: [generating, generated],
+            finish: Clock::default(),
+        });
         let mut init = Init {
             homes,
             sysctl,
             devices: udev::Database::default(),
             mounts: mount_table::Table::default(),
-            manager: Manager::new(loader, sys::clock(), seed),
+            manager,
             warned_settings: false,
             log,
             host,
