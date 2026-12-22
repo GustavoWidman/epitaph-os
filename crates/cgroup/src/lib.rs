@@ -39,6 +39,11 @@ pub const ROOT: Id = 1;
 /// of processes and threads there can be.
 const PIDS_MAX: i64 = (1 << 22) + 1;
 
+/// How many groups may be below each other under the root. The kernel goes
+/// through a line of groups at a switch between tasks and at a fork, with
+/// interrupts masked, so the time that takes grows with the depth.
+const MAX_LEVELS: i64 = 1024;
+
 /// Members of a group: processes that have a thread, their threads, and
 /// those of the threads that rest because a freeze or a stop holds them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -329,7 +334,7 @@ impl<T: Clone> Tree<T> {
 
     /// Makes group `name` in `parent`. `make` gives its handle, from its
     /// number. `EAGAIN` when a group above allows no more groups, or none
-    /// as deep.
+    /// as deep, and below [`MAX_LEVELS`] groups.
     pub fn create(&mut self, parent: Id, name: &[u8], make: impl FnOnce(Id) -> T) -> Result<T> {
         let group = self.live(parent)?;
         if name.contains(&b'\n') {
@@ -342,7 +347,7 @@ impl<T: Clone> Tree<T> {
         for (depth, above) in (1i64..).zip(self.upward(parent)) {
             let above = self.group(above);
             let full = i64::from(above.descendants) >= i64::from(above.max_descendants);
-            if full || depth > i64::from(above.max_depth) {
+            if full || depth > i64::from(above.max_depth).min(MAX_LEVELS) {
                 return Err(Errno::EAGAIN);
             }
         }
