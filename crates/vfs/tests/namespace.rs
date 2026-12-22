@@ -58,6 +58,36 @@ fn a_directory_cannot_move_into_its_own_subtree() {
     assert!(world.stat("/a/b/c").is_ok());
 }
 
+/// A directory that moved through another mount of the filesystem is known
+/// where it was in this one.
+#[test]
+fn a_directory_moved_through_another_mount_takes_none_above_it() {
+    let world = World::new();
+    let fs = world.tmpfs(5);
+    for place in ["/one", "/two"] {
+        world.mkdir(place).unwrap();
+        let place = world.lookup(place).unwrap();
+        let flags = vfs::MountFlags::default();
+        world.mounts.mount(&place, fs.clone(), flags).unwrap();
+    }
+    for name in ["/one/a", "/one/a/deep", "/one/dir"] {
+        world.mkdir(name).unwrap();
+    }
+    world.write_file("/one/dir/file", b"");
+    world.chdir("/one/dir").unwrap();
+    world.rename("/two/dir", "/two/a/deep/dir", 0).unwrap();
+    for (old, new, flags) in [
+        ("/one/a", "a", 0),
+        ("/one/a", "a", vfs::RENAME_NOREPLACE),
+        ("/one/a", "file", vfs::RENAME_EXCHANGE),
+        ("file", "/one/a", vfs::RENAME_EXCHANGE),
+    ] {
+        let moved = world.rename(old, new, flags);
+        assert_eq!(moved, Err(Errno::EINVAL), "{old} to {new}, {flags}");
+    }
+    assert!(world.stat("/one/a/deep/dir/file").is_ok());
+}
+
 #[test]
 fn rename_noreplace_and_exchange() {
     let world = World::new();

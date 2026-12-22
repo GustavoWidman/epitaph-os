@@ -766,6 +766,25 @@ impl Node {
         }
     }
 
+    /// Whether the directory is `other` or lies below it. The caller holds
+    /// `namespace`.
+    fn is_within(&self, other: &Arc<Node>) -> bool {
+        // A directory has a link for each directory in it, after its own two.
+        if other.state.lock().nlink <= 2 {
+            return core::ptr::eq(self, Arc::as_ptr(other));
+        }
+        let mut current = self.this.upgrade();
+        while let Some(node) = current {
+            if Arc::ptr_eq(&node, other) {
+                return true;
+            }
+            let above = node.state.lock().above.upgrade();
+            // The root is in itself.
+            current = above.filter(|above| !Arc::ptr_eq(above, &node));
+        }
+        false
+    }
+
     /// The `relatime` rule: update `atime` only when it is not newer than
     /// `mtime` or `ctime`, or is a day old.
     fn touch_atime(state: &mut State, now: Timespec) {
@@ -1415,11 +1434,11 @@ impl Inode for Node {
             (Some(target), _) if Arc::ptr_eq(target, &source) => return Ok(()),
             _ => {}
         }
-        if Arc::ptr_eq(&source, &new_dir) {
-            return Err(Errno::EINVAL);
-        }
         let same_dir = core::ptr::eq(self, Arc::as_ptr(&new_dir));
         let source_dir = source.file_type == FileType::Directory;
+        if source_dir && !same_dir && new_dir.is_within(&source) {
+            return Err(Errno::EINVAL);
+        }
         let target_dir = target
             .as_ref()
             .is_some_and(|target| target.file_type == FileType::Directory);
@@ -1427,7 +1446,7 @@ impl Inode for Node {
 
         if mode == RenameMode::Exchange {
             let target = target.expect("exchange checked the target exists");
-            if core::ptr::eq(Arc::as_ptr(&target), self) {
+            if target_dir && !same_dir && self.is_within(&target) {
                 return Err(Errno::EINVAL);
             }
             new_dir.with_dir(|dir| dir.insert(new_name, source.clone()))?;

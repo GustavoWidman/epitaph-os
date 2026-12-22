@@ -1,4 +1,4 @@
-use alloc::{string::String, vec, vec::Vec};
+use alloc::{collections::BTreeSet, string::String, vec, vec::Vec};
 
 use crate::{long, names, put, time, word, BlockDevice, Error, Filesystem, Result};
 
@@ -321,6 +321,31 @@ impl<D: BlockDevice> Filesystem<D> {
         }
         Ok(())
     }
+
+    /// Whether directory `dir` is directory `other` or lies below it, as the
+    /// `..` of each says.
+    fn is_within(&self, mut dir: u32, other: u32) -> Result<bool> {
+        let mut seen = BTreeSet::new();
+        while dir != self.root {
+            if dir == other {
+                return Ok(true);
+            }
+            // The entries of a damaged volume may go round.
+            if !seen.insert(dir) {
+                return Err(Error::Corrupt);
+            }
+            let above = self.directory(dir)?;
+            if above.bytes[32..43] != *b"..         " {
+                return Err(Error::Corrupt);
+            }
+            dir = match self.first(&above.bytes[32..64]) {
+                0 => self.root,
+                above => above,
+            };
+        }
+        Ok(false)
+    }
+
     /// The caller releases the removed entry once no open file uses it.
     pub fn remove(&mut self, parent: u32, name: &str, is_dir: bool) -> Result<Entry> {
         self.check_write()?;
@@ -344,8 +369,9 @@ impl<D: BlockDevice> Filesystem<D> {
         self.persist()
     }
 
-    /// The VFS checks ancestry. Return the old and new short slots, and a
-    /// displaced entry whose storage is now the caller's to release.
+    /// Return the old and new short slots, and a displaced entry whose
+    /// storage is now the caller's to release. `Invalid` for a directory
+    /// that would come to lie below itself.
     pub fn rename(
         &mut self,
         parent: u32,
@@ -362,6 +388,9 @@ impl<D: BlockDevice> Filesystem<D> {
         } else {
             Some(self.directory(target)?)
         };
+        if from.is_dir() && parent != target && self.is_within(target, self.first(&from.slot))? {
+            return Err(Error::Invalid);
+        }
         let dest = other.as_mut().unwrap_or(&mut source);
         let victim = self.find(dest, new);
         if victim.is_some() && !replace {

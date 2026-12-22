@@ -4,6 +4,7 @@
 //! directory or a file is said to hold is what it holds, and what it does
 //! not hold takes no memory.
 
+use std::env::set_current_dir;
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -13,12 +14,15 @@ use std::time::{Duration, Instant};
 use cases::fail;
 use cases::handles::{path_of, Handle};
 use cases::identity::{expect, must};
-use cases::raw::{at, call, text, Sys};
+use cases::namespaces::{mount, umount, MS_BIND};
+use cases::raw::{at, call, text, Sys, CWD};
 
 const DIR: &str = "/name-races";
 /// How often each race is run, and how long at most.
 const ROUNDS: u32 = 4000;
 const LONGEST: Duration = Duration::from_millis(400);
+const RENAME_EXCHANGE: u64 = 2;
+const EINVAL: i32 = 22;
 const ENODATA: i32 = 61;
 
 /// Runs all of `jobs` for each round, at the same moment, then `check`.
@@ -203,6 +207,73 @@ fn missing() {
     }
 }
 
+/// A directory that moved through another mount of the disk takes none that
+/// is above it now, though the caller got to it by its old name.
+fn moved_elsewhere() {
+    const OTHER: &str = "/tmp/name-races";
+    must(fs::create_dir(OTHER), "a mount point");
+    let (disk, kind) = disk::root();
+    must(mount(&disk, OTHER, &kind, 0), "the disk again");
+    for dir in ["top", "top/deep", "dir"] {
+        must(fs::create_dir(format!("{DIR}/{dir}")), dir);
+    }
+    must(set_current_dir(format!("{DIR}/dir")), "chdir");
+    let there = |name: &str| format!("{OTHER}{DIR}/{name}");
+    must(
+        fs::rename(there("dir"), there("top/deep/dir")),
+        "a move in the other mount",
+    );
+    let moved = fs::rename(format!("{DIR}/top"), "top").map_err(|err| err.raw_os_error());
+    expect(moved, Err(Some(EINVAL)), "a directory below itself");
+    must(fs::metadata(format!("{DIR}/top/deep/dir")), "where it is");
+    must(set_current_dir("/"), "chdir to the root");
+    must(umount(OTHER, 0), "umount");
+    must(fs::remove_dir(OTHER), "remove the mount point");
+}
+
+/// Directories trade places, one above moves, and one leaves the part of the
+/// disk that another mount shows: none takes what is above it after that.
+fn moved_with_others() {
+    const PART: &str = "/tmp/name-races";
+    let here = |name: &str| format!("{DIR}/{name}");
+    let below_itself = |from: &str, to: &str| {
+        let moved = fs::rename(here(from), here(to)).map_err(|err| err.raw_os_error());
+        expect(moved, Err(Some(EINVAL)), "a directory below itself");
+    };
+    let moves = |from: &str, to: &str| must(fs::rename(here(from), here(to)), from);
+    for dir in ["one/in/low", "two/in/low", "far"] {
+        must(fs::create_dir_all(here(dir)), dir);
+    }
+    // Where each directory is has been looked at once.
+    for dir in ["one/in/low", "two/in/low"] {
+        moves("far", &format!("{dir}/far"));
+        moves(&format!("{dir}/far"), "far");
+    }
+
+    // `two/in` is the old `one`, with `in/low` in it.
+    let (one, two) = (text(&here("one")), text(&here("two/in")));
+    let args = [CWD, at(&one), CWD, at(&two), RENAME_EXCHANGE];
+    must(call(Sys::renameat2, args), "an exchange");
+    below_itself("two", "two/in/in/low/new");
+    moves("two", "one/low/two");
+    below_itself("one", "one/low/two/in/in/low/new");
+
+    // All of it goes along with the one at the top.
+    moves("one", "far/one");
+    below_itself("far", "far/one/low/two/in/in/low/new");
+
+    must(fs::create_dir(PART), "a mount point");
+    must(mount(&here("far/one/low"), PART, "", MS_BIND), "a part");
+    must(set_current_dir(format!("{PART}/two/in/in")), "chdir");
+    moves("far/one/low/two/in", "out");
+    moves("far", "out/in/low/far");
+    below_itself("out", "out/in/low/far/one/low/two/new");
+    must(set_current_dir("/"), "chdir to the root");
+    must(umount(PART, 0), "umount");
+    must(fs::remove_dir(PART), "remove the mount point");
+    must(fs::remove_dir_all(here("out")), "remove the directories");
+}
+
 fn main() {
     must(fs::create_dir(DIR), "mkdir");
     moved();
@@ -211,5 +282,7 @@ fn main() {
     removed_while_made();
     into_what_goes();
     attributes();
+    moved_elsewhere();
+    moved_with_others();
     must(fs::remove_dir_all(DIR), "remove the directory");
 }
