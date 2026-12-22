@@ -52,6 +52,12 @@ impl Opened {
             text: Text::new(cred),
         })
     }
+
+    /// The memory, until the last thread has left it. Its mappings go then,
+    /// while someone may still hold it for a moment.
+    fn memory(&self) -> Option<Arc<Mm>> {
+        self.mm.upgrade().filter(|mm| mm.has_threads())
+    }
 }
 
 impl FileOps for Opened {
@@ -59,7 +65,14 @@ impl FileOps for Opened {
         /// `PROCMAP_QUERY`.
         const QUERY: u32 = 0xc068_6611;
         match (self.file, cmd) {
-            (File::Maps, QUERY) => memory::query(&*self.mm.upgrade().ok_or(Errno::ESRCH)?, arg),
+            (File::Maps, QUERY) => {
+                let mm = self.memory().ok_or(Errno::ESRCH)?;
+                match memory::query(&mm, arg) {
+                    // The last thread may have left meanwhile.
+                    Err(Errno::ENOENT) if !mm.has_threads() => Err(Errno::ESRCH),
+                    answer => answer,
+                }
+            }
             _ => Err(Errno::ENOTTY),
         }
     }
@@ -77,7 +90,7 @@ impl FileOps for Opened {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        let mm = self.mm.upgrade();
+        let mm = self.memory();
         match (self.file, mm) {
             (File::Auxv, _) => {
                 let start = usize::try_from(offset).ok();
@@ -92,7 +105,12 @@ impl FileOps for Opened {
             (File::SmapsRollup, mm) => self.text.read_at(offset, buf, || {
                 self.inode.live()?;
                 let mm = mm.ok_or(Errno::ESRCH)?;
-                Ok(memory::smaps_rollup(&mm).into_bytes())
+                let sum = memory::smaps_rollup(&mm);
+                // The last thread may have left while this added up.
+                match mm.has_threads() {
+                    true => Ok(sum.into_bytes()),
+                    false => Err(Errno::ESRCH),
+                }
             }),
             (_, mm) => {
                 self.inode.live()?;
