@@ -183,30 +183,66 @@ static int during_read(void) {
 }
 
 // Code with its data on the same page stores to it each time it runs.
+enum { SLOT=256 };
+static void store_to_own_page(uint *p,uint value) {
+#ifdef __x86_64__
+    p[0]=0xb8909090; // NOP / MOV EAX,imm32
+    p[1]=value;
+    p[2]=0x05899090; // NOP / MOV [RIP+disp32],EAX
+    p[3]=SLOT*4-16;
+    p[4]=0xc3;
+#else
+    p[0]=instruction(value);
+    p[1]=0x10000001 | (SLOT-1)<<5; // ADR X1,slot
+    p[2]=0xb9000020; // STR W0,[X1]
+    p[3]=0xd65f03c0; // RET
+#endif
+    for (uint i=0;i<4;i++) publish(p+i);
+}
 static int own_page(void) {
-    enum { SLOT=256 };
     uint *p=mmap(0,PAGE,RWX,PRIVATE_ANON,-1,0);
     if (p==(void *)-1) return 60;
     for (uint value=1;value<4;value++) {
-#ifdef __x86_64__
-        p[0]=0xb8909090; // NOP / MOV EAX,imm32
-        p[1]=value;
-        p[2]=0x05899090; // NOP / MOV [RIP+disp32],EAX
-        p[3]=SLOT*4-16;
-        p[4]=0xc3;
-#else
-        p[0]=instruction(value);
-        p[1]=0x10000001 | (SLOT-1)<<5; // ADR X1,slot
-        p[2]=0xb9000020; // STR W0,[X1]
-        p[3]=0xd65f03c0; // RET
-#endif
-        for (uint i=0;i<4;i++) publish(p+i);
+        store_to_own_page(p,value);
         for (uint i=0;i<CALLS;i++) {
             p[SLOT]=0;
             if (((function)p)()!=value || p[SLOT]!=value) return 61;
         }
     }
     return munmap(p,PAGE)!=0;
+}
+
+// Code that ends with its page runs whatever the next one holds: memory
+// that is shared, or code that stores to its own page.
+static int last_page(void) {
+    enum { START=PAGE/4-32, SHARED_ANON=0x21 };
+    for (int own=0;own<2;own++) {
+        uint *p=mmap(0,2*PAGE,RWX,PRIVATE_ANON,-1,0);
+        if (p==(void *)-1) return 70;
+        uint *next=p+PAGE/4;
+        if (own) {
+            store_to_own_page(next,1);
+            next[SLOT]=0;
+            if (((function)next)()!=1 || next[SLOT]!=1) return 71;
+        } else if (mmap(next,PAGE,RWX,SHARED_ANON|FIXED,-1,0)!=next) return 72;
+        for (uint value=1;value<4;value++) {
+            uint *last=p+PAGE/4;
+#ifdef __x86_64__
+            for (uint *i=p+START;i<last;i++) *i=0x90909090;
+            last[-3]=0xb8909090; // NOP / MOV EAX,imm32
+            last[-2]=value;
+            last[-1]=0xc3909090; // NOP / RET
+#else
+            for (uint *i=p+START;i<last;i++) *i=0xd503201f;
+            last[-2]=instruction(value);
+            last[-1]=0xd65f03c0;
+#endif
+            for (uint *i=p+START;i<last;i++) publish(i);
+            for (uint i=0;i<CALLS;i++) if (((function)(p+START))()!=value) return 73;
+        }
+        if (munmap(p,2*PAGE)) return 74;
+    }
+    return 0;
 }
 
 // A call that waits for a ring can write to any page, and here does so to
@@ -324,6 +360,8 @@ int main(void){
     alarm(30);
     int own=own_page();
     if (own) return own;
+    int last=last_page();
+    if (last) return last;
     int entered=during_enter(run);
     if (entered) return entered;
     if (run()!=19) return 58;
