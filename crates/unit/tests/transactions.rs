@@ -1126,3 +1126,27 @@ fn isolating_a_target_leaves_mounts_and_swaps() {
         assert_eq!(kept, name != "a.service", "{name}");
     }
 }
+
+#[test]
+fn requisite_holds_for_a_unit_that_another_one_wants() {
+    for (x, condition) in [
+        (None, ""),
+        (Some("ConditionPathExists=/x"), "\nAfter=x.service"),
+    ] {
+        let a = service(&format!("Requisite=x.service{condition}"), "/daemon");
+        let mut units = vec![("a.service", a)];
+        if let Some(x) = x {
+            units.push(("x.service", service(x, "/daemon")));
+        }
+        let all = format!("{TARGET}Wants=x.service a.service\n");
+        units.push(("all.target", all));
+        let units: Vec<_> = units.iter().map(|(name, text)| (*name, &**text)).collect();
+        let mut world = World::new(&units);
+        world.holds = false;
+        world.start("all.target");
+        assert_eq!(world.state("all.target"), "active (active)", "{x:?}");
+        assert_eq!(world.state("a.service"), "inactive (dead)", "{x:?}");
+        assert!(world.started.is_empty(), "{x:?}");
+        world.assert_idle();
+    }
+}
