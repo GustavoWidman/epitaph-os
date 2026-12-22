@@ -5,6 +5,7 @@
 //! on their slaves as well, and what goes from one goes from all. Everything
 //! here runs under [`TREE`](crate::mount::TREE).
 
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -40,10 +41,14 @@ pub(crate) struct Sharing {
 /// Mounts that hear of each other's changes.
 pub(crate) struct Group {
     pub(crate) id: u32,
-    members: Mutex<Vec<Weak<Mount>>>,
+    members: Mutex<ById>,
     /// The mounts that have it as master.
-    slaves: Mutex<Vec<Weak<Mount>>>,
+    slaves: Mutex<ById>,
 }
+
+/// Mounts by their ids: a group may have a hundred thousand, which leave it
+/// one by one.
+type ById = BTreeMap<u64, Weak<Mount>>;
 
 /// How a copy of a mount takes part in what the mount does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,39 +75,41 @@ impl Group {
     }
 
     pub(crate) fn members(&self) -> Vec<Arc<Mount>> {
-        self.members
-            .lock()
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect()
+        let members = self.members.lock();
+        members.values().filter_map(Weak::upgrade).collect()
+    }
+
+    /// One of the members.
+    fn member(&self) -> Option<Arc<Mount>> {
+        let mut members = self.members.lock();
+        while let Some(first) = members.first_entry() {
+            if let Some(member) = first.get().upgrade() {
+                return Some(member);
+            }
+            first.remove();
+        }
+        None
     }
 
     fn slaves(&self) -> Vec<Arc<Mount>> {
-        self.slaves
-            .lock()
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect()
+        let slaves = self.slaves.lock();
+        slaves.values().filter_map(Weak::upgrade).collect()
     }
 }
 
-fn remove(list: &Mutex<Vec<Weak<Mount>>>, mount: &Arc<Mount>) {
-    list.lock()
-        .retain(|one| !core::ptr::eq(one.as_ptr(), Arc::as_ptr(mount)));
-}
-
 fn set_peers(mount: &Arc<Mount>, group: Arc<Group>) {
-    group.members.lock().push(Arc::downgrade(mount));
+    let member = Arc::downgrade(mount);
+    group.members.lock().insert(mount.id, member);
     mount.sharing.lock().peers = Some(group);
 }
 
 fn set_master(mount: &Arc<Mount>, master: Option<Arc<Group>>) {
-    if let Some(master) = &master {
-        master.slaves.lock().push(Arc::downgrade(mount));
-    }
-    let old = core::mem::replace(&mut mount.sharing.lock().master, master);
+    let old = core::mem::replace(&mut mount.sharing.lock().master, master.clone());
     if let Some(old) = old {
-        remove(&old.slaves, mount);
+        old.slaves.lock().remove(&mount.id);
+    }
+    if let Some(master) = master {
+        master.slaves.lock().insert(mount.id, Arc::downgrade(mount));
     }
 }
 
@@ -167,8 +174,8 @@ fn make_slave(mount: &Arc<Mount>) {
     let Some(group) = mount.sharing.lock().peers.take() else {
         return;
     };
-    remove(&group.members, mount);
-    if !group.members().is_empty() {
+    group.members.lock().remove(&mount.id);
+    if group.member().is_some() {
         set_master(mount, Some(group));
         return;
     }
@@ -190,6 +197,17 @@ pub(crate) fn change(mount: &Arc<Mount>, to: Propagation) {
     }
 }
 
+/// Makes `mounts`, which go away together, private. A group comes before
+/// those that hear from it, which have greater numbers. So when it ends, its
+/// slaves go to a group that stays, and each of them moves once.
+pub(crate) fn end(mounts: &[Arc<Mount>]) {
+    let mut order: Vec<_> = mounts.iter().collect();
+    order.sort_by_key(|mount| peers(mount).map(|group| group.id));
+    for mount in order {
+        change(mount, Propagation::Private);
+    }
+}
+
 /// Whether `to` hears of what happens on `from`.
 pub(crate) fn reaches(from: &Mount, to: &Mount) -> bool {
     let Some(group) = peers(from) else {
@@ -200,7 +218,7 @@ pub(crate) fn reaches(from: &Mount, to: &Mount) -> bool {
         if Arc::ptr_eq(&one, &group) {
             return true;
         }
-        heard = one.members().first().and_then(|member| master(member));
+        heard = one.member().and_then(|member| master(&member));
     }
     false
 }
@@ -211,6 +229,7 @@ pub(crate) fn reaches(from: &Mount, to: &Mount) -> bool {
 fn hearers(group: &Arc<Group>, except: &Arc<Mount>) -> Vec<Arc<Mount>> {
     let mut all = Vec::new();
     let mut groups = alloc::vec![group.clone()];
+    let mut known = BTreeSet::new();
     while let Some(group) = groups.pop() {
         all.extend(
             group
@@ -221,8 +240,8 @@ fn hearers(group: &Arc<Group>, except: &Arc<Mount>) -> Vec<Arc<Mount>> {
         for slave in group.slaves() {
             match peers(&slave) {
                 None => all.push(slave),
-                Some(own) if groups.iter().any(|known| Arc::ptr_eq(known, &own)) => {}
-                Some(own) => groups.push(own),
+                Some(own) if known.insert(own.id) => groups.push(own),
+                Some(_) => {}
             }
         }
     }
@@ -244,77 +263,105 @@ pub(crate) struct Echo {
 /// on `dentry` of the mounts that hear of it when `source` goes on `dentry`
 /// of `on`, a member of `group`. A mount that does not show `dentry` gets
 /// none, and neither does one in no namespace, such as those on `source`,
-/// or in a tree that only a descriptor holds.
+/// or in a tree that only a descriptor holds. `may` is asked before each
+/// copy whether the mount may get one, and with its error come the copies
+/// made until then.
 pub(crate) fn echoes(
     source: &Arc<Mount>,
     on: &Arc<Mount>,
     group: &Arc<Group>,
     dentry: &Arc<Dentry>,
-) -> Vec<Echo> {
-    let mut all = Vec::new();
-    // Groups hear from each other in lines as long as anyone likes, so
-    // nothing recurses.
-    let mut left = alloc::vec![(source.clone(), Some(on), group.clone())];
-    while let Some((source, on, group)) = left.pop() {
-        let (source, groups) = echoes_in(&source, on, &group, dentry, &mut all);
-        let groups = groups.into_iter().rev();
-        left.extend(groups.map(|group| (source.clone(), None, group)));
-    }
-    all
+    may: &mut dyn FnMut(&Arc<Mount>) -> Result<()>,
+) -> (Vec<Echo>, Result<()>) {
+    let mut spread = Spread {
+        dentry,
+        may,
+        all: Vec::new(),
+    };
+    let done = spread.from(source, on, group);
+    (spread.all, done)
 }
 
-/// The echoes on the members of `group` and on those of its slaves that tell
-/// nobody. Returns the groups of the other slaves, and which copy theirs
-/// hear from.
-fn echoes_in(
-    source: &Arc<Mount>,
-    on: Option<&Arc<Mount>>,
-    group: &Arc<Group>,
-    dentry: &Arc<Dentry>,
-    all: &mut Vec<Echo>,
-) -> (Arc<Mount>, Vec<Arc<Group>>) {
-    let mut echo = |source: &Arc<Mount>, mount: Arc<Mount>, how| {
+/// The echoes of one mount in the making.
+struct Spread<'a> {
+    dentry: &'a Arc<Dentry>,
+    may: &'a mut dyn FnMut(&Arc<Mount>) -> Result<()>,
+    all: Vec<Echo>,
+}
+
+impl Spread<'_> {
+    fn from(&mut self, source: &Arc<Mount>, on: &Arc<Mount>, group: &Arc<Group>) -> Result<()> {
+        // Groups hear from each other in lines as long as anyone likes, so
+        // nothing recurses.
+        let mut left = alloc::vec![(source.clone(), Some(on), group.clone())];
+        while let Some((source, on, group)) = left.pop() {
+            let (source, groups) = self.within(&source, on, &group)?;
+            let groups = groups.into_iter().rev();
+            left.extend(groups.map(|group| (source.clone(), None, group)));
+        }
+        Ok(())
+    }
+
+    /// Makes the echoes on the members of `group` and on those of its slaves
+    /// that tell nobody. Returns the groups of the other slaves, and which
+    /// copy theirs hear from.
+    fn within(
+        &mut self,
+        source: &Arc<Mount>,
+        on: Option<&Arc<Mount>>,
+        group: &Arc<Group>,
+    ) -> Result<(Arc<Mount>, Vec<Arc<Group>>)> {
+        // With `on` the members are peers of the one the source is on.
+        // Without, `group` has the group of `source` as master in what
+        // `source` is on.
+        let mut first = on.map(|_| source.clone());
+        for member in group.members() {
+            if on.is_some_and(|on| Arc::ptr_eq(on, &member)) {
+                continue;
+            }
+            match &first {
+                Some(first) => {
+                    self.echo(first, member, Copied::Alike)?;
+                }
+                None => first = self.echo(source, member, Copied::SharedSlave)?,
+            }
+        }
+        let source = first.as_ref().unwrap_or(source);
+        let mut groups: Vec<Arc<Group>> = Vec::new();
+        let mut known = BTreeSet::new();
+        for slave in group.slaves() {
+            match peers(&slave) {
+                None => {
+                    self.echo(source, slave, Copied::Slave)?;
+                }
+                Some(own) if known.insert(own.id) => groups.push(own),
+                Some(_) => {}
+            }
+        }
+        Ok((source.clone(), groups))
+    }
+
+    /// The copy of `source` that goes on `mount`, if one does.
+    fn echo(
+        &mut self,
+        source: &Arc<Mount>,
+        mount: Arc<Mount>,
+        how: Copied,
+    ) -> Result<Option<Arc<Mount>>> {
         let attached = mount.ns().is_some_and(|ns| !ns.anonymous);
-        if !attached || !dentry.is_within(&mount.root) {
-            return None;
+        if !attached || !self.dentry.is_within(&mount.root) {
+            return Ok(None);
         }
-        let copy = copy_tree(source, &source.root, how, Unbindable::Skip);
-        let root = copy[0].clone();
-        all.push(Echo {
-            tree: copy,
-            at: Path {
-                mount: Hold::from(&mount),
-                dentry: dentry.clone(),
-            },
-        });
-        Some(root)
-    };
-    // With `on` the members are peers of the one the source is on. Without,
-    // `group` has the group of `source` as master in what `source` is on.
-    let mut first = on.map(|_| source.clone());
-    for member in group.members() {
-        if on.is_some_and(|on| Arc::ptr_eq(on, &member)) {
-            continue;
-        }
-        match &first {
-            Some(first) => {
-                echo(first, member, Copied::Alike);
-            }
-            None => first = echo(source, member, Copied::SharedSlave),
-        }
+        (self.may)(&mount)?;
+        let tree = copy_tree(source, &source.root, how, Unbindable::Skip);
+        let root = tree[0].clone();
+        let at = Path {
+            mount: Hold::from(&mount),
+            dentry: self.dentry.clone(),
+        };
+        self.all.push(Echo { tree, at });
+        Ok(Some(root))
     }
-    let source = first.as_ref().unwrap_or(source);
-    let mut groups: Vec<Arc<Group>> = Vec::new();
-    for slave in group.slaves() {
-        match peers(&slave) {
-            None => {
-                echo(source, slave, Copied::Slave);
-            }
-            Some(own) if groups.iter().any(|known| Arc::ptr_eq(known, &own)) => {}
-            Some(own) => groups.push(own),
-        }
-    }
-    (source.clone(), groups)
 }
 
 /// What a copy of a tree does with the unbindable mounts in it.
@@ -381,34 +428,90 @@ pub(crate) fn may_skip_unbindable(mount: &Arc<Mount>, root: &Arc<Dentry>) -> Res
     Ok(())
 }
 
+/// The ids of `mounts`, to look many up in.
+pub(crate) fn ids(mounts: &[Arc<Mount>]) -> BTreeSet<u64> {
+    mounts.iter().map(|mount| mount.id).collect()
+}
+
 /// The mounts that go with `doomed`, the tree an unmount takes away: what
 /// sits at the same places on the mounts that hear of it. One with another
 /// mount on it stays, unless that goes too or covers it whole, and so does
 /// a locked one that would show what it covers.
 pub(crate) fn echoes_of_unmount(doomed: &[Arc<Mount>]) -> Vec<Arc<Mount>> {
-    let mut found: Vec<Arc<Mount>> = Vec::new();
-    for mount in doomed {
-        for child in echoes_at(mount) {
-            if !holds(doomed, &child) && !holds(&found, &child) {
-                found.push(child);
+    let mut leaving = Leaving {
+        doomed: ids(doomed),
+        found: BTreeMap::new(),
+        staying: Vec::new(),
+    };
+    for echo in doomed.iter().flat_map(echoes_at) {
+        if !leaving.doomed.contains(&echo.id) {
+            leaving.found.insert(echo.id, echo);
+        }
+    }
+    leaving.settle();
+    leaving.found.into_values().collect()
+}
+
+/// Which mounts an unmount takes along, while that is worked out.
+struct Leaving {
+    doomed: BTreeSet<u64>,
+    /// The echoes that nothing keeps as far as is known.
+    found: BTreeMap<u64, Arc<Mount>>,
+    /// Those that stay, and may keep others.
+    staying: Vec<Arc<Mount>>,
+}
+
+impl Leaving {
+    fn goes(&self, mount: &Arc<Mount>) -> bool {
+        self.doomed.contains(&mount.id) || self.found.contains_key(&mount.id)
+    }
+
+    fn keep(&mut self, mount: &Arc<Mount>) {
+        self.staying.extend(self.found.remove(&mount.id));
+    }
+
+    /// Looks at each mount once and then only at those next to one that
+    /// stays.
+    fn settle(&mut self) {
+        let kept = self.found.values().filter(|mount| self.is_kept(mount));
+        let kept: Vec<Arc<Mount>> = kept.cloned().collect();
+        kept.iter().for_each(|mount| self.keep(mount));
+        let mut under_cover = BTreeSet::new();
+        while let Some(mount) = self.staying.pop() {
+            self.keep_below(&mount, &mut under_cover);
+            for child in mount.children() {
+                if child.is_locked() {
+                    self.keep(&child);
+                }
             }
         }
     }
-    loop {
-        let stays = found.iter().position(|mount| {
-            let goes = |it: &Arc<Mount>| holds(doomed, it) || holds(&found, it);
-            let below = mount.mountpoint().expect("an echo has a place").mount;
-            let shows = mount.is_locked() && !goes(&below);
-            shows
-                || mount.children().iter().any(|child| {
-                    let at = child.mountpoint().expect("a child has a place");
-                    let stays = !goes(child) || cover_left(child, &goes).is_some();
-                    stays && !Arc::ptr_eq(&at.dentry, &mount.root)
-                })
-        });
-        match stays {
-            Some(index) => drop(found.swap_remove(index)),
-            None => return found,
+
+    /// Whether `mount` stays because of one that does not go.
+    fn is_kept(&self, mount: &Arc<Mount>) -> bool {
+        let goes = |it: &Arc<Mount>| self.goes(it);
+        let below = mount.mountpoint().expect("an echo has a place").mount;
+        mount.is_locked() && !goes(&below)
+            || mount.children().iter().any(|child| {
+                let at = child.mountpoint().expect("a child has a place");
+                !Arc::ptr_eq(&at.dentry, &mount.root)
+                    && (!goes(child) || cover_left(child, &goes).is_some())
+            })
+    }
+
+    /// Keeps the mount that has `mount`, which stays, at a place in it,
+    /// itself or on top of others that go. `under_cover` has those of them
+    /// that this was found out from before.
+    fn keep_below(&mut self, mount: &Arc<Mount>, under_cover: &mut BTreeSet<u64>) {
+        let mut at = mount.mountpoint();
+        while let Some(Path { mount, dentry }) = at {
+            if !Arc::ptr_eq(&dentry, &mount.root) {
+                return self.keep(&mount);
+            }
+            if !self.goes(&mount) || !under_cover.insert(mount.id) {
+                return;
+            }
+            at = mount.mountpoint();
         }
     }
 }
@@ -425,10 +528,6 @@ pub(crate) fn echoes_at(mount: &Arc<Mount>) -> Vec<Arc<Mount>> {
         .iter()
         .filter_map(|hearer| hearer.on(&at.dentry))
         .collect()
-}
-
-fn holds(list: &[Arc<Mount>], mount: &Arc<Mount>) -> bool {
-    list.iter().any(|one| Arc::ptr_eq(one, mount))
 }
 
 /// What covers `mount` whole and does not go with it.
