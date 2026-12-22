@@ -13,7 +13,8 @@ pub(super) const INLINE_LIMIT: usize = BLOCK - 1;
 /// Writes from this size on go to new blocks instead of the log.
 pub(super) const DIRECT: usize = 64 * 1024;
 const RUN: usize = 256 * BLOCK;
-/// How many extents one record sets free. Each takes up to 67 bytes of it.
+/// How many extents one record sets free that shortens a file. Each takes up
+/// to 67 bytes of it.
 const STEP: usize = if cfg!(test) { 64 } else { 1 << 18 };
 
 // One CRC per block. The birth generation tells whether replay still needs
@@ -568,7 +569,7 @@ impl<D: Device> Volume<D> {
         self.attempt(|fs| fs.resize(id, size))
     }
 
-    fn resize(&mut self, id: u64, size: usize) -> Result<()> {
+    pub(super) fn resize(&mut self, id: u64, size: usize) -> Result<()> {
         let mut inode = self.inode(id)?;
         let old = inode.size;
         let mut changes = Vec::new();
@@ -627,8 +628,8 @@ impl<D: Device> Volume<D> {
     }
 
     /// Makes `len` bytes of a file from `offset` on read as zeros, and frees
-    /// the whole blocks among them. The size stays. More extents than a
-    /// record can set free go in several.
+    /// the whole blocks among them. The size stays. Extents in more than
+    /// [`at_once`](Self::at_once) leaves go in several records.
     pub fn punch(&mut self, id: u64, offset: usize, len: usize) -> Result<()> {
         self.writable()?;
         let inode = self.look(|fs| fs.inode(id))?;
@@ -695,9 +696,21 @@ impl<D: Device> Volume<D> {
         })?;
         let mut stop = last;
         if start < last {
-            let (low, high) = (Key(id, EXTENT, start as u64), Key(id, EXTENT, last as u64));
-            let next = self.tree.range(low, high).nth(STEP).transpose()?;
-            stop = next.map_or(last, |(key, _)| last.min(key.2 as usize));
+            let range = (
+                Key(id, EXTENT, start as u64),
+                Key(id, EXTENT, last as u64 - 1),
+            );
+            let next = self.tree.first_of(range, self.at_once);
+            if let Some(key) = next {
+                stop = key.2 as usize;
+                // An extent that begins before that leaf and ends after goes
+                // as a whole, so that no item moves to the next leaf.
+                if let Some((key, e, _)) = self.extent(id, stop)? {
+                    if (key.2 as usize) < stop {
+                        stop = last.min(key.2 as usize + e.count());
+                    }
+                }
+            }
         }
         let mut changes = Vec::new();
         self.unmap(id, start, stop, &mut changes)?;
