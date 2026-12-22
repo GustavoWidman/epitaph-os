@@ -439,6 +439,23 @@ fn a_file_without_a_name_takes_one_later() {
     let own = world.vfs.openat(&alice, AT_FDCWD, b"/d", unnamed, 0o600);
     link(&alice, own.unwrap(), "/d/own").unwrap();
     assert_eq!(world.stat("/d/own").unwrap().uid, 1000);
+
+    // The root of a user namespace may link what was opened in there.
+    let inside = || Cred::root().enter_new_user_ns(9).unwrap();
+    let member = inside();
+    let mapped = member.user_ns.clone();
+    let map = b"0 0 4294967295\n";
+    for kind in [cred::IdKind::User, cred::IdKind::Group] {
+        mapped
+            .set_map(kind, map, &Cred::root(), &Cred::root())
+            .unwrap();
+    }
+    let member = world.as_user(&member);
+    let theirs = world.vfs.openat(&member, AT_FDCWD, b"/d", unnamed, 0o600);
+    let other = Cred::clone(member.cred);
+    let other = world.as_user(&other);
+    link(&other, theirs.unwrap(), "/d/theirs").unwrap();
+    assert_eq!(link(&other, others, "/d/others"), Err(Errno::ENOENT));
 }
 
 #[test]

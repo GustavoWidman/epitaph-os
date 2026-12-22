@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 
 use abi::resolve::{RESOLVE_IN_ROOT, RESOLVE_NO_MAGICLINKS, RESOLVE_NO_SYMLINKS};
 use abi::{AtFlags, OpenFlags, WatchMask, AT_FDCWD};
-use cred::{Capability, Cred};
+use cred::{Capability, Cred, UserNs};
 use landlock::Fs;
 
 use crate::confine::{making, removing, Move};
@@ -794,14 +794,14 @@ impl Vfs {
             AtFlags::AT_SYMLINK_NOFOLLOW
         };
         // A descriptor may name a file its holder could not reach, unless the
-        // holder opened it.
-        if old_path.is_empty()
-            && flags.contains(AtFlags::AT_EMPTY_PATH)
-            && !caller.cred.capable(Capability::DacReadSearch)
-        {
+        // holder opened it or may read everything where that was.
+        if old_path.is_empty() && flags.contains(AtFlags::AT_EMPTY_PATH) {
             let file = caller.files.get(old_dirfd).ok();
             let opener = file.as_ref().and_then(|file| file.opener.as_ref());
-            if !opener.is_some_and(|opener| Arc::ptr_eq(opener, caller.cred)) {
+            let own = opener.is_some_and(|opener| Arc::ptr_eq(opener, caller.cred));
+            let opened_in = opener.map_or(&UserNs::INITIAL, |opener| &opener.user_ns);
+            let reads_all = Capability::DacReadSearch;
+            if !own && caller.cred.require_in(opened_in, reads_all).is_err() {
                 return Err(Errno::ENOENT);
             }
         }
