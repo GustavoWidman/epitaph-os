@@ -11,6 +11,7 @@ use super::{
     X86_64,
 };
 use abi::Errno;
+use errata::leaks::Leak;
 use ptrace::{
     xsave::{Layout, SSE, X87},
     CallSide, RestartCode,
@@ -275,7 +276,10 @@ impl user::User for X86_64 {
     }
 
     fn store_bypass() -> StoreBypass {
-        StoreBypass::Always
+        match super::leaks::has(Leak::StoreBypass) {
+            true => StoreBypass::Always,
+            false => StoreBypass::Never,
+        }
     }
 
     fn least_signal_stack() -> u64 {

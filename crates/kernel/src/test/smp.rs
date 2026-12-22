@@ -156,12 +156,12 @@ fn every_cpu_up() -> TestResult {
 }
 
 /// No CPU has a bit from its reset, or from the firmware, in the registers
-/// that say what programs may do.
+/// that say what programs may do, and each has those that keep it from leaks.
 fn control_registers() -> TestResult {
     #[cfg(target_arch = "aarch64")]
     use crate::arch::aarch64::control::unlike_written;
     #[cfg(target_arch = "x86_64")]
-    use crate::arch::x86_64::control::unlike_written;
+    use crate::arch::x86_64::leaks::unlike_written;
 
     let online = percpu::online();
     let join = Join::new();

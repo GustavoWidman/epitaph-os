@@ -80,6 +80,7 @@ pub mod virtio_pci;
 use core::panic::PanicInfo;
 
 use epitaph_boot::{BootInfo, BOOT_INFO_VERSION, RAM_END};
+use errata::leaks::{Leak, NOT_AFFECTED};
 
 use crate::arch::{Arch, Cpu, CurrentArch, Paging, Platform, Serial};
 
@@ -162,6 +163,13 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
     });
     random::init(boot_info);
     smp::start_secondary_cpus(&madt);
+    if arch::leak(Leak::Meltdown) != NOT_AFFECTED {
+        log!(
+            Warning,
+            "Epitaph cpu leaks: any program can read all memory (Meltdown), see \
+             /sys/devices/system/cpu/vulnerabilities",
+        );
+    }
     interruptibly(|| {
         inet::netfilter::init();
         netdev::init();

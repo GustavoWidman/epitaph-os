@@ -40,7 +40,7 @@ const CR4_SMAP: u64 = 1 << 21;
 #[cfg(feature = "ktest")]
 const CR4_FSGSBASE: u64 = 1 << 16;
 
-const IA32_EFER: u32 = 0xc000_0080;
+pub(super) const IA32_EFER: u32 = 0xc000_0080;
 /// `syscall`, long mode and pages that do not run. `LMA` says that long mode is
 /// on, and an AMD CPU wants it written as it is.
 ///
@@ -130,13 +130,13 @@ fn leave_on() {
 }
 
 /// The name of a register of this CPU that has another value than
-/// [`init_cpu`] wrote.
+/// [`init_cpu`] wrote. `leaks` has set the bits `efer` since.
 #[cfg(feature = "ktest")]
-pub(crate) fn unlike_written() -> Option<&'static str> {
+pub(super) fn unlike_written(efer: u64) -> Option<&'static str> {
     [
         ("cr0", read_cr0(), CR0),
         ("cr4", read_cr4() & !CR4_MCE, cr4()),
-        ("efer", read_msr(IA32_EFER), EFER),
+        ("efer", read_msr(IA32_EFER), EFER | efer),
     ]
     .into_iter()
     .find(|(_, value, written)| value != written)

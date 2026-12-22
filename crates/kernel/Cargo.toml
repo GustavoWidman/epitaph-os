@@ -35,6 +35,7 @@ cgroup.workspace = true
 checksum = { path = "../checksum" }
 clock.workspace = true
 coredump.workspace = true
+errata.workspace = true
 ipc.workspace = true
 keys.workspace = true
 klog.workspace = true
@@ -71,6 +72,3 @@ uring = { path = "../uring" }
 usb = { path = "../usb" }
 vfs = { path = "../vfs" }
 virtio = { path = "../virtio" }
-
-[target.'cfg(target_arch = "x86_64")'.dependencies]
-errata.workspace = true

@@ -116,7 +116,7 @@ nix develop -c cargo xtask bench user::call_bench --against old=/tmp/kernel.elf 
 
 It boots Linux, Epitaph and each kernel named with `--against` in turn for `--rounds` rounds, five by default, with another one first in each round. Then it prints the median and the range of every timing, how many times as good each kernel did as the first one, whichever way the unit goes, and the geometric mean of that. `--against` runs another Epitaph kernel under the same programs; a run of `cargo xtask test --release` leaves the one of its checkout as `build/<arch>/test/kernel-default.elf`, which the next build replaces. The host allocates all of a machine's memory before it starts, so that no timing holds what that takes. `--cpus` says how many CPUs the machines have, and `--json` keeps every value. The run fails if a test does, and leaves its logs in `build/bench-logs`.
 
-A range that overlaps that of the other side is no difference. Linux guards system calls and switches against the side channels of CPUs, which costs it time and which Epitaph does not do: `--linux-options mitigations=off` compares like with like.
+A range that overlaps that of the other side is no difference. Linux guards system calls and switches against the side channels of CPUs, which costs it time, and Epitaph has only [those that cost little](architecture.md#leaks-of-the-cpu): `--linux-options mitigations=off` compares like with like.
 
 ### File operations on ext4
 

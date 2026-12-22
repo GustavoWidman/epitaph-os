@@ -8,6 +8,7 @@ use alloc::{
 };
 
 use ::uevent::{Event, Request};
+use errata::leaks::Leak;
 use vfs::Result;
 
 use super::{
@@ -15,6 +16,7 @@ use super::{
     file::{count, File, Files, Read, Table, PAGE},
 };
 use crate::{
+    arch,
     device::{self, Subsystem, What},
     dmi,
     inet::netfilter,
@@ -193,6 +195,37 @@ const PROCESSORS: &[File<()>] = &[
     File::text("present", |_| Ok(list(percpu::online()))),
 ];
 
+/// What programs can find out through the CPU that they may not read. Linux has
+/// `old_microcode` too, by a list of the latest that changes every few months.
+const LEAKS: &[File<()>] = &[
+    File::text("gather_data_sampling", |_| told(Leak::GatherDataSampling)),
+    File::text("ghostwrite", |_| told(Leak::GhostWrite)),
+    File::text("indirect_target_selection", |_| {
+        told(Leak::IndirectTargetSelection)
+    }),
+    File::text("itlb_multihit", |_| told(Leak::ItlbMultihit)),
+    File::text("l1tf", |_| told(Leak::L1tf)),
+    File::text("mds", |_| told(Leak::Mds)),
+    File::text("meltdown", |_| told(Leak::Meltdown)),
+    File::text("mmio_stale_data", |_| told(Leak::MmioStaleData)),
+    File::text("reg_file_data_sampling", |_| {
+        told(Leak::RegisterFileDataSampling)
+    }),
+    File::text("retbleed", |_| told(Leak::Retbleed)),
+    File::text("spec_rstack_overflow", |_| told(Leak::ReturnStackOverflow)),
+    File::text("spec_store_bypass", |_| told(Leak::StoreBypass)),
+    File::text("spectre_v1", |_| told(Leak::SpectreV1)),
+    File::text("spectre_v2", |_| told(Leak::SpectreV2)),
+    File::text("srbds", |_| told(Leak::Srbds)),
+    File::text("tsa", |_| told(Leak::Tsa)),
+    File::text("tsx_async_abort", |_| told(Leak::TsxAsyncAbort)),
+    File::text("vmscape", |_| told(Leak::VmScape)),
+];
+
+fn told(leak: Leak) -> Result<String> {
+    Ok(format!("{}\n", arch::leak(leak)))
+}
+
 /// `smt`: no two processors share a core, as far as the kernel knows.
 const THREADS: &[File<()>] = &[
     File::fixed("active", "0\n"),
@@ -246,6 +279,7 @@ const TABLES: &[Table<()>] = &[
     table("devices/system/clocksource/clocksource0", CLOCKSOURCE),
     table("devices/system/cpu", PROCESSORS),
     table("devices/system/cpu/smt", THREADS),
+    table("devices/system/cpu/vulnerabilities", LEAKS),
     table("devices/system/node", NODES),
     table("kernel", KERNEL),
     table("module/configfs", &[File::fixed("version", "0.0.2\n")]),
