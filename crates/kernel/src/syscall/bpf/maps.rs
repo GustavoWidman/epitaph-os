@@ -1,4 +1,4 @@
-//! Array and longest-prefix maps held by descriptors and loaded programs.
+//! Array, hash and longest-prefix maps held by descriptors and loaded programs.
 
 use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
 use core::{
@@ -15,9 +15,14 @@ use vfs::{FileOps, OpenFile, PollEvents};
 use super::{capable, file, name, Attributes, Fields, Result};
 use crate::{process, sync::IrqSpinLock, uaccess};
 
+const HASH: u32 = 1;
 const ARRAY: u32 = 2;
 const LPM_TRIE: u32 = 11;
 const NO_PREALLOC: u32 = 1;
+/// `BPF_F_RDONLY_PROG`: programs do not write to the entries.
+const READ_ONLY: u32 = 1 << 7;
+/// `MAX_BPF_STACK`, the longest key: a program has one on its stack.
+const LONGEST_KEY: usize = 512;
 const NOEXIST: u64 = 1;
 const EXIST: u64 = 2;
 
@@ -29,13 +34,20 @@ pub(super) struct Table {
     key: usize,
     value: usize,
     limit: u32,
+    flags: u32,
+    /// `BPF_MAP_FREEZE`: processes do not write to the entries any more.
+    /// Held during each write of theirs.
+    frozen: IrqSpinLock<bool>,
     data: Data,
 }
 
 enum Data {
     Array(Arc<Vec<AtomicU64>>),
+    Hash(IrqSpinLock<Entries>, Arc<AtomicU64>),
     Trie(IrqSpinLock<Trie>, Arc<AtomicU64>),
 }
+
+type Entries = BTreeMap<Vec<u8>, Arc<[AtomicU64]>>;
 
 /// The last address in a prefix sorts after every address in its left
 /// subtree. Among equal ends, longer prefixes come first. This gives
@@ -85,7 +97,7 @@ impl Map for Table {
     fn revision(&self) -> Option<&Arc<AtomicU64>> {
         match &self.data {
             Data::Array(_) => None,
-            Data::Trie(_, revision) => Some(revision),
+            Data::Hash(_, revision) | Data::Trie(_, revision) => Some(revision),
         }
     }
 
@@ -97,6 +109,7 @@ impl Map for Table {
                 (start + stride <= words.len())
                     .then_some(Value::Array(words, start..start + stride))
             }
+            Data::Hash(entries, _) => entries.lock().get(key).cloned().map(Value::Entry),
             Data::Trie(trie, _) => {
                 let (ip, bits) = address(key)?;
                 let trie = trie.lock();
@@ -116,6 +129,19 @@ impl Map for Table {
             }
         }
     }
+
+    fn only(&self) -> Option<Value<'_>> {
+        let is_one = matches!(self.data, Data::Array(_)) && self.limit == 1;
+        is_one.then(|| self.lookup(&[0; 4])).flatten()
+    }
+
+    fn writable(&self) -> bool {
+        self.flags & READ_ONLY == 0
+    }
+
+    fn constant(&self) -> bool {
+        !self.writable() && *self.frozen.lock()
+    }
 }
 
 impl Table {
@@ -128,6 +154,10 @@ impl Table {
             bytes[..chunk.len()].copy_from_slice(chunk);
             u64::from_ne_bytes(bytes)
         });
+        let frozen = self.frozen.lock();
+        if *frozen {
+            return Err(Errno::EPERM);
+        }
         match &self.data {
             Data::Array(_) => {
                 let entry = self.lookup(key).ok_or(Errno::E2BIG)?;
@@ -137,6 +167,18 @@ impl Table {
                 for (word, new) in entry.words().iter().zip(words) {
                     word.store(new, Ordering::Relaxed);
                 }
+            }
+            Data::Hash(entries, revision) => {
+                let value = words.map(AtomicU64::new).collect();
+                let mut entries = entries.lock();
+                match entries.contains_key(key) {
+                    true if flags == NOEXIST => return Err(Errno::EEXIST),
+                    false if flags == EXIST => return Err(Errno::ENOENT),
+                    false if entries.len() >= self.limit as usize => return Err(Errno::E2BIG),
+                    _ => {}
+                }
+                entries.insert(key.to_vec(), value);
+                revision.fetch_add(1, Ordering::Release);
             }
             Data::Trie(trie, revision) => {
                 let (ip, bits) = address(key).ok_or(Errno::EINVAL)?;
@@ -164,8 +206,18 @@ impl Table {
     }
 
     fn delete(&self, key: &[u8]) -> Result {
-        let Data::Trie(trie, revision) = &self.data else {
-            return Err(Errno::EINVAL);
+        let frozen = self.frozen.lock();
+        if *frozen {
+            return Err(Errno::EPERM);
+        }
+        let (trie, revision) = match &self.data {
+            Data::Array(_) => return Err(Errno::EINVAL),
+            Data::Hash(entries, revision) => {
+                entries.lock().remove(key).ok_or(Errno::ENOENT)?;
+                revision.fetch_add(1, Ordering::Release);
+                return Ok(0);
+            }
+            Data::Trie(trie, revision) => (trie, revision),
         };
         let (ip, bits) = address(key).ok_or(Errno::EINVAL)?;
         let p = prefix(ip, bits);
@@ -193,6 +245,13 @@ impl Table {
                 }
                 Ok(next.to_ne_bytes().to_vec())
             }
+            Data::Hash(entries, _) => {
+                let entries = entries.lock();
+                let after = key.filter(|&key| entries.contains_key(key));
+                let after = after.map_or(Bound::Unbounded, Bound::Excluded);
+                let mut rest = entries.range::<[u8], _>((after, Bound::Unbounded));
+                Ok(rest.next().ok_or(Errno::ENOENT)?.0.clone())
+            }
             Data::Trie(trie, _) => {
                 let trie = trie.lock();
                 let after = key
@@ -215,6 +274,7 @@ impl Table {
     fn kind(&self) -> u32 {
         match self.data {
             Data::Array(_) => ARRAY,
+            Data::Hash(..) => HASH,
             Data::Trie(..) => LPM_TRIE,
         }
     }
@@ -228,7 +288,7 @@ impl Table {
             self.key as u32,
             self.value as u32,
             self.limit,
-            u32::from(self.kind() == LPM_TRIE),
+            self.flags,
         ]);
         for (word, bytes) in info.words[6..10].iter_mut().zip(self.name.as_chunks().0) {
             *word = u32::from_ne_bytes(*bytes);
@@ -258,7 +318,7 @@ impl FileOps for Table {
         b"anon_inode:bpf-map".to_vec()
     }
     fn fdinfo(&self) -> String {
-        format!("map_type:\t{}\nkey_size:\t{}\nvalue_size:\t{}\nmax_entries:\t{}\nmap_flags:\t{:#x}\nmap_id:\t{}\n", self.kind(), self.key, self.value, self.limit, u32::from(self.kind()==LPM_TRIE), self.id)
+        format!("map_type:\t{}\nkey_size:\t{}\nvalue_size:\t{}\nmax_entries:\t{}\nmap_flags:\t{:#x}\nmap_id:\t{}\nfrozen:\t{}\n", self.kind(), self.key, self.value, self.limit, self.flags, self.id, u32::from(*self.frozen.lock()))
     }
 }
 
@@ -275,11 +335,16 @@ pub(super) fn create(attr: &Attributes) -> Result {
         return Err(Errno::EINVAL);
     }
     match (kind, flags) {
-        (ARRAY, 0) if key == 4 => {}
+        (ARRAY, _) if key == 4 && flags & !READ_ONLY == 0 => {}
+        (HASH, _) if key != 0 && flags & !(NO_PREALLOC | READ_ONLY) == 0 => {
+            if key > LONGEST_KEY || value > 65536 {
+                return Err(Errno::E2BIG);
+            }
+        }
         (LPM_TRIE, NO_PREALLOC) if (5..=20).contains(&key) && value <= 65536 => {}
         _ => return Err(Errno::EINVAL),
     }
-    if !capable(Capability::Bpf) && (super::unprivileged_disabled() != 0 || kind != ARRAY) {
+    if !capable(Capability::Bpf) && (super::unprivileged_disabled() != 0 || kind == LPM_TRIE) {
         return Err(Errno::EPERM);
     }
     let name = name(attr, 28)?;
@@ -294,6 +359,7 @@ pub(super) fn create(attr: &Attributes) -> Result {
             words.resize_with(count, AtomicU64::default);
             Data::Array(Arc::new(words))
         }
+        HASH => Data::Hash(IrqSpinLock::default(), Arc::default()),
         _ => Data::Trie(IrqSpinLock::default(), Arc::default()),
     };
     let id = LAST.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
@@ -303,6 +369,8 @@ pub(super) fn create(attr: &Attributes) -> Result {
         key,
         value,
         limit,
+        flags,
+        frozen: IrqSpinLock::new(false),
         data,
     });
     let file = OpenFile::anonymous(table, OpenFlags::O_RDWR)?;
@@ -311,6 +379,18 @@ pub(super) fn create(attr: &Attributes) -> Result {
 
 pub(super) fn table(fd: u32) -> Result<Arc<Table>> {
     file(fd)?.ops_as::<Table>().ok_or(Errno::EINVAL)
+}
+
+/// `BPF_MAP_FREEZE`
+pub(super) fn freeze(attr: &Attributes) -> Result {
+    attr.end_at(4)?;
+    let table = table(attr.word(0))?;
+    let mut frozen = table.frozen.lock();
+    match core::mem::replace(&mut *frozen, true) {
+        // Its descriptors do not count as writable any more.
+        true => Err(Errno::EPERM),
+        false => Ok(0),
+    }
 }
 
 pub(super) fn element(command: u32, attr: &Attributes) -> Result {

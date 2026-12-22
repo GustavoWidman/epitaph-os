@@ -319,6 +319,20 @@ enum Phase {
     Connected(Connection),
 }
 
+impl Phase {
+    fn may_connect(&self) -> Result<(), Errno> {
+        match self {
+            Phase::Listening(_) => Err(Errno::EISCONN),
+            Phase::Connected(connection) => match connection.state() {
+                TcpState::SynSent | TcpState::SynReceived => Err(Errno::EALREADY),
+                TcpState::Closed => Ok(()),
+                _ => Err(Errno::EISCONN),
+            },
+            Phase::Idle => Ok(()),
+        }
+    }
+}
+
 struct State {
     group: Arc<crate::cgroup::PacketFilters>,
     /// The supplementary groups of whoever made the socket or the one that
@@ -827,6 +841,12 @@ impl TcpSocket {
         self.wait_connected()
     }
 
+    /// Whether the socket is free to connect. If not, that is the error of
+    /// `connect`.
+    pub fn may_connect(&self) -> Result<(), Errno> {
+        self.state.lock().phase.may_connect()
+    }
+
     /// Sends the SYN. A connection in `TIME_WAIT` whose addresses the new
     /// one takes goes in `recycled`.
     fn start_connect(
@@ -836,15 +856,7 @@ impl TcpSocket {
         out: &mut Queue,
     ) -> Result<(), Errno> {
         let mut state = self.state.lock();
-        match &state.phase {
-            Phase::Listening(_) => return Err(Errno::EISCONN),
-            Phase::Connected(connection) => match connection.state() {
-                TcpState::SynSent | TcpState::SynReceived => return Err(Errno::EALREADY),
-                TcpState::Closed => {}
-                _ => return Err(Errno::EISCONN),
-            },
-            Phase::Idle => {}
-        }
+        state.phase.may_connect()?;
         let bound = state.local.unwrap_or(SocketAddr::new(self.family.any(), 0));
         let flow = state.options.common.flow(ip::TCP, bound, remote);
         let path = state.options.common.path(&self.net, flow)?;
@@ -1605,6 +1617,28 @@ impl TcpSocket {
         state
             .local
             .unwrap_or_else(|| SocketAddr::new(self.family.any(), 0))
+    }
+
+    pub fn group(&self) -> Arc<crate::cgroup::PacketFilters> {
+        self.state.lock().group.clone()
+    }
+
+    /// What programs see of the socket.
+    pub fn seen(&self) -> bpf::socket::Socket {
+        let local = self.local_address();
+        let state = self.look();
+        let (remote, number) = match &state.phase {
+            // `TCP_CLOSE` and `TCP_LISTEN`
+            Phase::Idle => (None, 7),
+            Phase::Listening(_) => (None, 10),
+            Phase::Connected(connection) => (Some(connection.remote()), connection.state().linux()),
+        };
+        let common = &state.options.common;
+        bpf::socket::Socket {
+            kind: abi::socket::SOCK_STREAM,
+            state: number.into(),
+            ..super::seen(self.family, ip::TCP, common, local, remote)
+        }
     }
 
     /// The address `getpeername` reports.
@@ -2922,6 +2956,9 @@ impl FileOps for TcpSocket {
     }
 
     fn release(&self, _file: &OpenFile) {
+        if crate::cgroup::watches_sockets() {
+            super::close_seen(&self.group(), || self.seen());
+        }
         TcpSocket::release(self);
     }
 

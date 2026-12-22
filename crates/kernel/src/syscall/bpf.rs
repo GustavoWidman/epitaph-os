@@ -1,5 +1,6 @@
 //! The BPF programs of control groups and their maps.
 
+mod links;
 mod maps;
 
 use alloc::{collections::BTreeMap, format, string::String, sync::Arc, sync::Weak, vec::Vec};
@@ -8,7 +9,8 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use ::bpf::socket::Kind;
 use ::bpf::{
     device::{self, Instruction, Refused, MAX_INSTRUCTIONS},
-    skb,
+    map::Map,
+    skb, socket,
 };
 use ::cgroup::devices::{Hook, Program, Sharing};
 use abi::{Errno, OpenFlags};
@@ -30,6 +32,12 @@ const PROG_GET_NEXT_ID: u32 = 11;
 const PROG_GET_FD_BY_ID: u32 = 13;
 const OBJ_GET_INFO_BY_FD: u32 = 15;
 const PROG_QUERY: u32 = 16;
+const MAP_FREEZE: u32 = 22;
+const LINK_CREATE: u32 = 28;
+const LINK_UPDATE: u32 = 29;
+const LINK_GET_FD_BY_ID: u32 = 30;
+const LINK_GET_NEXT_ID: u32 = 31;
+const LINK_DETACH: u32 = 34;
 
 /// `BPF_PROG_TYPE_CGROUP_DEVICE` and what attaches one, `BPF_CGROUP_DEVICE`.
 const DEVICE_PROGRAM: u32 = 15;
@@ -41,12 +49,48 @@ const FILTER_PROGRAM: u32 = 1;
 const SOCKET_PROGRAM: u32 = 9;
 const ADDRESS_PROGRAM: u32 = 18;
 
-fn hook(kind: u32) -> Result<Hook> {
-    match kind {
+/// What attaches a program that runs when something happens to a socket.
+const SOCKET_HOOKS: [(u32, Kind); 8] = [
+    (2, Kind::Create),
+    (34, Kind::Release),
+    (8, Kind::Bind4),
+    (9, Kind::Bind6),
+    (10, Kind::Connect4),
+    (11, Kind::Connect6),
+    (14, Kind::Send4),
+    (15, Kind::Send6),
+];
+
+fn hook(attach_type: u32) -> Result<Hook> {
+    match attach_type {
         0 => Ok(Hook::Ingress),
         1 => Ok(Hook::Egress),
         TO_DEVICES => Ok(Hook::Device),
-        _ => Err(Errno::EINVAL),
+        _ => {
+            let known = SOCKET_HOOKS.iter().find(|(known, _)| *known == attach_type);
+            known
+                .map(|&(_, kind)| Hook::Socket(kind))
+                .ok_or(Errno::EINVAL)
+        }
+    }
+}
+
+/// What a program of `program_type` is for when it was loaded for
+/// `attach_type`.
+fn socket_kind(program_type: u32, attach_type: u32) -> Result<Kind> {
+    let kind = match (program_type, attach_type) {
+        (FILTER_PROGRAM, _) => return Ok(Kind::Filter),
+        // Loaders from before there was a choice leave it out.
+        (SOCKET_PROGRAM, 0) => return Ok(Kind::Create),
+        _ => match hook(attach_type)? {
+            Hook::Socket(kind) => kind,
+            _ => return Err(Errno::EINVAL),
+        },
+    };
+    let is_event = matches!(kind, Kind::Create | Kind::Release);
+    match is_event == (program_type == SOCKET_PROGRAM) {
+        true => Ok(kind),
+        false => Err(Errno::EINVAL),
     }
 }
 
@@ -220,6 +264,12 @@ pub fn bpf(command: u32, attributes: u64, size: u32) -> Result {
         PROG_GET_NEXT_ID => next_id(&attributes),
         PROG_GET_FD_BY_ID => by_id(&attributes),
         OBJ_GET_INFO_BY_FD => info(&attributes),
+        MAP_FREEZE => maps::freeze(&attributes),
+        LINK_CREATE => links::create(&attributes),
+        LINK_UPDATE => links::update(&attributes),
+        LINK_GET_FD_BY_ID => links::by_id(&attributes),
+        LINK_GET_NEXT_ID => links::next_id(&attributes),
+        LINK_DETACH => links::detach(&attributes),
         _ => Err(Errno::EINVAL),
     }
 }
@@ -247,17 +297,22 @@ fn load(attributes: &Attributes) -> Result {
     if count == 0 || count > limit {
         return Err(Errno::E2BIG);
     }
-    if kind != SKB_PROGRAM && !bpf_cap {
+    if !matches!(kind, FILTER_PROGRAM | SKB_PROGRAM) && !bpf_cap {
         return Err(Errno::EPERM);
     }
-    if kind == DEVICE_PROGRAM && !capable(Capability::NetAdmin) {
+    let for_groups = matches!(kind, DEVICE_PROGRAM | SOCKET_PROGRAM | ADDRESS_PROGRAM);
+    if for_groups && !capable(Capability::NetAdmin) {
         return Err(Errno::EPERM);
     }
     // The legacy skb programs may be attached in either direction.
-    if !matches!(kind, DEVICE_PROGRAM | SKB_PROGRAM)
-        || attributes.word(64) != 0
-        || (kind == SKB_PROGRAM && attributes.word(68) > 1)
-    {
+    let socket_kind = match kind {
+        DEVICE_PROGRAM | SKB_PROGRAM => None,
+        FILTER_PROGRAM | SOCKET_PROGRAM | ADDRESS_PROGRAM => {
+            Some(socket_kind(kind, attributes.word(68))?)
+        }
+        _ => return Err(Errno::EINVAL),
+    };
+    if attributes.word(64) != 0 || (kind == SKB_PROGRAM && attributes.word(68) > 1) {
         return Err(Errno::EINVAL);
     }
     let bytes = uaccess::read_vec(attributes.long(8), count * Instruction::SIZE)?;
@@ -265,16 +320,28 @@ fn load(attributes: &Attributes) -> Result {
     let instructions = chunks.iter().copied().map(Instruction::decode).collect();
     uaccess::read::<u8>(attributes.long(16))?;
     let name = name(attributes, 48)?;
-    let program = if kind == SKB_PROGRAM {
-        let mut error = Errno::EBADF;
-        let checked = skb::Program::check(instructions, |fd| match maps::table(fd as u32) {
-            Ok(map) => Some(map),
-            Err(e) => {
-                error = e;
-                None
-            }
-        })
-        .map_err(|refused| {
+    let mut error = Errno::EBADF;
+    let find = |fd| match maps::table(fd as u32) {
+        Ok(map) => Some(map as Arc<dyn Map>),
+        Err(e) => {
+            error = e;
+            None
+        }
+    };
+    let program = if let Some(kind) = socket_kind {
+        use socket::Refused::*;
+        let checked = socket::Program::check(instructions, kind, find).map_err(|refused| {
+            let told = tell(attributes, &format!("{refused:?}\n"));
+            told.err().unwrap_or(match refused {
+                Descriptor(_) => error,
+                Access(_) => Errno::EACCES,
+                Length | Complex => Errno::E2BIG,
+                Operation(_) | Result(_) | Loop(_) => Errno::EINVAL,
+            })
+        })?;
+        Program::Socket(checked)
+    } else if kind == SKB_PROGRAM {
+        let checked = skb::Program::check(instructions, find).map_err(|refused| {
             let told = tell(attributes, &format!("{refused:?}\n"));
             told.err().unwrap_or(match refused {
                 skb::Refused::Descriptor(_) => error,
@@ -375,9 +442,7 @@ fn attach(attributes: &Attributes) -> Result {
     }
     let sharing = Sharing::from_flags(flags & !REPLACE)?;
     let filter = program(attributes.word(4))?;
-    if !capable(Capability::NetAdmin)
-        || (hook == Hook::Device) != matches!(filter.program, Program::Device(_))
-    {
+    if !capable(Capability::NetAdmin) || !filter.program.fits(hook) {
         return Err(Errno::EINVAL);
     }
     let group = file(attributes.word(0))?;
@@ -483,6 +548,9 @@ fn info(attributes: &Attributes) -> Result {
     if let Some(map) = file(attributes.word(0))?.ops_as::<maps::Table>() {
         return map.info(attributes);
     }
+    if let Some(link) = file(attributes.word(0))?.ops_as::<links::Link>() {
+        return link.info(attributes);
+    }
     let filter = program(attributes.word(0))?;
     let asked = Fields::<INFO_WORDS>::read(attributes.long(8), attributes.word(4))?;
     let mut words = asked.words;
@@ -493,11 +561,10 @@ fn info(attributes: &Attributes) -> Result {
         set(count, 0);
     }
     set(0, program_type(&filter.program));
-    if let Program::Packet(p) = &filter.program {
-        set(52, p.maps().len() as u32);
-        for (i, map) in p.maps().iter().take(asked.word(52) as usize).enumerate() {
-            uaccess::write(asked.long(56) + i as u64 * 4, &map.id())?;
-        }
+    let maps = filter.program.maps();
+    set(52, maps.len() as u32);
+    for (i, map) in maps.iter().take(asked.word(52) as usize).enumerate() {
+        uaccess::write(asked.long(56) + i as u64 * 4, &map.id())?;
     }
     set(4, filter.id);
     set(40, filter.loaded as u32);
