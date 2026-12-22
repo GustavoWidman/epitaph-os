@@ -54,6 +54,76 @@ pub fn until_asleep(pid: sys::Pid) {
     });
 }
 
+/// How often the only thread of `pid` went to sleep.
+pub fn naps(pid: sys::Pid) -> u64 {
+    let path = format!("/proc/{pid}/status");
+    let status = must(fs::read_to_string(&path), &path);
+    let mut lines = status.lines();
+    let count = lines.find_map(|line| line.strip_prefix("voluntary_ctxt_switches:"));
+    let count = count.and_then(|count| count.trim().parse().ok());
+    count.unwrap_or_else(|| fail(format!("{path} has no count of switches:\n{status}")))
+}
+
+/// Children that wait for the same thing.
+pub struct Waiting {
+    /// Each with how often it had gone to sleep.
+    children: Vec<(sys::Pid, u64)>,
+}
+
+impl Waiting {
+    /// Once all of `children` sleep.
+    pub fn new(children: impl IntoIterator<Item = sys::Pid>) -> Waiting {
+        let children = children.into_iter().map(|pid| {
+            until_asleep(pid);
+            (pid, naps(pid))
+        });
+        let children = children.collect();
+        Waiting { children }
+    }
+
+    /// Waits until `count` of them have ended, with success, and nobody else
+    /// woke.
+    pub fn expect_ends(&mut self, count: usize, what: &str) {
+        let is_over = |pid| {
+            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            stat.contains(") Z")
+        };
+        let mut ended = Vec::new();
+        until(what, || {
+            ended.extend(self.children.extract_if(.., |(pid, _)| is_over(*pid)));
+            ended.len() >= count
+        });
+        if ended.len() != count {
+            fail(format!("{what}: {} went on, not {count}", ended.len()));
+        }
+        for (pid, _) in ended {
+            expect_success(pid, what);
+        }
+        self.expect_asleep(what);
+    }
+
+    /// Fails if one of them woke.
+    pub fn expect_asleep(&self, what: &str) {
+        for &(pid, before) in &self.children {
+            until_asleep(pid);
+            let more = naps(pid) - before;
+            if more != 0 {
+                fail(format!("{what}: one woke {more} times for nothing"));
+            }
+        }
+    }
+
+    /// Leaves out the one that came first.
+    pub fn take_first(&mut self) -> sys::Pid {
+        self.children.remove(0).0
+    }
+
+    /// Leaves out `pid`.
+    pub fn take(&mut self, pid: sys::Pid) {
+        self.children.retain(|(child, _)| *child != pid);
+    }
+}
+
 /// Fails unless `pid` exited with 0.
 pub fn expect_success(pid: sys::Pid, what: &str) {
     let status = sys::wait(pid);

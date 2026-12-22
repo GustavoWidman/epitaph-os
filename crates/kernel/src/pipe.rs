@@ -401,7 +401,7 @@ pub fn open_fifo(fifo: &Path, flags: OpenFlags) -> Result<Arc<dyn FileOps>, Errn
 
 impl End {
     fn close(&self) {
-        {
+        let was_last = {
             let mut ring = self.pipe.ring.lock();
             if self.access.readable() {
                 ring.readers -= 1;
@@ -409,9 +409,12 @@ impl End {
             if self.access.writable() {
                 ring.writers -= 1;
             }
+            ring.readers == 0 || ring.writers == 0
+        };
+        if was_last {
+            // The other ends see `HUP` or `ERR`, which every watcher hears.
+            self.pipe.head.notify_all(poll::ALWAYS);
         }
-        // The other ends see `HUP` or `ERR`, which every watcher hears.
-        self.pipe.head.notify(poll::ALWAYS);
     }
 }
 
@@ -425,27 +428,12 @@ impl FileOps for End {
     }
 
     fn read(&self, file: &OpenFile, buf: &mut [u8]) -> vfs::Result<usize> {
-        loop {
-            {
-                let mut ring = self.pipe.ring.lock();
-                if ring.len > 0 {
-                    let count = ring.pop(buf);
-                    drop(ring);
-                    self.pipe.head.notify(DRAINED);
-                    return Ok(count);
-                }
-                if ring.ended() || buf.is_empty() {
-                    return Ok(0);
-                }
-            }
-            if file.nonblocking() {
-                return Err(Errno::EAGAIN);
-            }
-            self.pipe.head.wait(FILLED, None, Restart::Sys, || {
-                let ring = self.pipe.ring.lock();
-                (ring.len > 0 || ring.ended()).then_some(())
-            })?;
+        let wants = buf.len();
+        let count = when_filled(self, wants, || file.nonblocking(), |ring| ring.pop(buf))?;
+        if count > 0 {
+            self.pipe.head.notify(DRAINED);
         }
+        Ok(count)
     }
 
     fn write(&self, file: &OpenFile, buf: &[u8]) -> vfs::Result<usize> {
@@ -455,6 +443,8 @@ impl FileOps for End {
         // A short write goes in whole, so it waits for room for all of it.
         let room_needed = if buf.len() <= PIPE_BUF { buf.len() } else { 1 };
         let mut written = 0;
+        let mut waited = false;
+        let head = &self.pipe.head;
         loop {
             {
                 let mut ring = self.pipe.ring.lock();
@@ -469,13 +459,17 @@ impl FileOps for End {
                 }
                 if ring.free() >= room_needed {
                     let pushed = ring.push(&buf[written..]);
+                    let leaves_some = ring.free() > 0;
                     drop(ring);
+                    if waited && leaves_some {
+                        head.pass_on(DRAINED, false);
+                    }
                     match pushed {
                         Ok(count) => written += count,
                         Err(_) if written > 0 => return Ok(written),
                         Err(err) => return Err(err),
                     }
-                    self.pipe.head.notify(FILLED);
+                    head.notify(FILLED);
                     if written == buf.len() {
                         return Ok(written);
                     }
@@ -489,13 +483,23 @@ impl FileOps for End {
                     Err(Errno::EAGAIN)
                 };
             }
-            let waited = self.pipe.head.wait(DRAINED, None, Restart::Sys, || {
+            let room = head.wait(DRAINED | PollEvents::SHARED, None, Restart::Sys, || {
                 let ring = self.pipe.ring.lock();
-                (ring.readers == 0 || ring.free() >= room_needed).then_some(())
+                if ring.readers == 0 || ring.free() >= room_needed {
+                    return Some(());
+                }
+                let is_some = ring.free() > 0;
+                drop(ring);
+                if is_some {
+                    // Enough for one with less to write, perhaps.
+                    head.pass_on(DRAINED, true);
+                }
+                None
             });
-            if let Err(err) = waited {
+            if let Err(err) = room {
                 return if written > 0 { Ok(written) } else { Err(err) };
             }
+            waited = true;
         }
     }
 
@@ -623,27 +627,37 @@ pub fn is_pipe(file: &OpenFile) -> bool {
 
 /// Waits until the pipe of the read end `end` holds bytes, and returns
 /// what `take` makes of its ring. It gets one without bytes once no writer is
-/// left, or if `wants` nothing.
+/// left, or if `wants` nothing. Bytes wake one of those that wait, which wakes
+/// the next if it leaves some.
 fn when_filled(
     end: &End,
     wants: usize,
-    nonblocking: bool,
-    mut take: impl FnMut(&mut Ring) -> usize,
+    nonblocking: impl Fn() -> bool,
+    take: impl FnOnce(&mut Ring) -> usize,
 ) -> Result<usize, Errno> {
+    let head = &end.pipe.head;
+    let mut waited = false;
     loop {
         {
             let mut ring = end.pipe.ring.lock();
             if ring.len > 0 || ring.ended() || wants == 0 {
-                return Ok(take(&mut ring));
+                let count = take(&mut ring);
+                let leaves_some = ring.len > 0;
+                drop(ring);
+                if waited && leaves_some {
+                    head.pass_on(FILLED, false);
+                }
+                return Ok(count);
             }
         }
-        if nonblocking {
+        if nonblocking() {
             return Err(Errno::EAGAIN);
         }
-        end.pipe.head.wait(FILLED, None, Restart::Sys, || {
+        head.wait(FILLED | PollEvents::SHARED, None, Restart::Sys, || {
             let ring = end.pipe.ring.lock();
             (ring.len > 0 || ring.ended()).then_some(())
         })?;
+        waited = true;
     }
 }
 
@@ -653,7 +667,7 @@ fn when_filled(
 pub fn peek(file: &OpenFile, buf: &mut [u8], nonblocking: bool) -> Result<usize, Errno> {
     let end = end(file).ok_or(Errno::EINVAL)?;
     let len = buf.len();
-    when_filled(&end, len, nonblocking, |ring| ring.peek(buf))
+    when_filled(&end, len, || nonblocking, |ring| ring.peek(buf))
 }
 
 /// Bytes on their way from a pipe to somewhere that may not take them all.
@@ -671,7 +685,7 @@ impl<'a> Claim<'a> {
     pub fn new(file: &OpenFile, buf: &'a mut [u8], nonblocking: bool) -> Result<Claim<'a>, Errno> {
         let end = end(file).ok_or(Errno::EINVAL)?;
         let len = buf.len();
-        let count = when_filled(&end, len, nonblocking, |ring| ring.claim(buf))?;
+        let count = when_filled(&end, len, || nonblocking, |ring| ring.claim(buf))?;
         Ok(Claim {
             end,
             bytes: &buf[..count],
@@ -702,7 +716,7 @@ impl Drop for Claim<'_> {
         }
         if ended {
             // Readers that waited for these bytes see `HUP`.
-            head.notify(poll::ALWAYS);
+            head.notify_all(poll::ALWAYS);
         } else if !rest.is_empty() {
             head.notify(FILLED);
         }

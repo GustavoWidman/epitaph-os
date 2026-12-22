@@ -64,6 +64,23 @@ impl Head {
         self.call(|watchers| watchers.wake(events));
     }
 
+    /// [`Head::notify`] for what everyone has to hear who asked, those that
+    /// share their work too: that nothing more comes, for one.
+    pub fn notify_all(&self, events: PollEvents) {
+        self.call(|watchers| watchers.wake_all(events));
+    }
+
+    /// Wakes one more of those that wait with [`PollEvents::SHARED`], as the
+    /// caller did and was woken for `events`, which are not used up. It either
+    /// no longer watches, or `stays` as it can do nothing with what there is.
+    pub fn pass_on(&self, events: PollEvents, stays: bool) {
+        if !self.is_watched() {
+            return;
+        }
+        let caller = stays.then(|| sched::current() as Arc<dyn Watcher>);
+        self.call(|watchers| watchers.pass_on(caller.as_ref(), events));
+    }
+
     /// [`Head::notify`] for work that another may do: returns whether one of
     /// those that watch goes on to see to it.
     pub fn share(&self, events: PollEvents) -> bool {
