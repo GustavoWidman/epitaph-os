@@ -2935,11 +2935,12 @@ impl Node {
             if let Some(blocks) = &mut unsaved.blocks {
                 blocks.dirty.insert(range.clone());
             }
-            unsaved
-                .dirty
-                .insert(range.start / per_page..range.end.div_ceil(per_page))
+            let pages = range.start / per_page..range.end.div_ceil(per_page);
+            let added = unsaved.dirty.insert(pages);
+            // Before a writeback can find them and take them off again.
+            DIRTY.fetch_add(added, Ordering::Relaxed);
+            added
         };
-        DIRTY.fetch_add(added, Ordering::Relaxed);
         crate::process::count_disk_write(added as u64 * PAGE, false);
         self.listed();
     }
