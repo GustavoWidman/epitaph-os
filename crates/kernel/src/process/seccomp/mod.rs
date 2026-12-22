@@ -304,14 +304,16 @@ impl Thread {
     /// caller holds the list of threads this one joins, so that limits
     /// that go to every thread of the list miss none.
     pub(super) fn inherit_limits(&self, parent: &Thread) {
-        if parent.no_new_privs() {
-            self.set_no_new_privs();
-        }
         let mode = parent.seccomp.mode();
         if mode != Mode::Disabled {
             self.limit(mode, parent.seccomp.filters());
         }
         drop(self.limit_to(parent.cred().domain.clone()));
+        // Comes last: another thread may be giving `parent` its limits, and
+        // gives it this before those that stand on it.
+        if parent.no_new_privs() {
+            self.set_no_new_privs();
+        }
     }
 
     fn limit(&self, mode: Mode, filters: Filters) {
