@@ -5,17 +5,20 @@ mod common;
 
 use std::net::IpAddr;
 
+use abi::Errno;
 use common::{
     datagram, expression, extension, hook, load, packet, udp, Batch, World, ACCEPT, INSIDE, SYN,
 };
 use filter::{
+    compat,
     context::{
-        family::{IPV4, IPV6},
+        family::{ARP, BRIDGE, INET, IPV4, IPV6},
         Hook, Meta,
     },
     hooks::Outcome,
-    wire::Put,
+    wire::{Answer, Generic, Put},
 };
+use net::netlink::{attributes, flags, messages, Header, Writer};
 
 const ICMP: u8 = 1;
 const TCP: u8 = 6;
@@ -291,4 +294,66 @@ fn an_address_of_ipv6_is_of_all_the_types_that_it_tells() {
     }
     assert!(is("::", UNSPECIFIED));
     assert!(!is("::", UNICAST));
+}
+
+/// The revision that answers whether there is one of an extension.
+fn revision(family: u8, name: &str, revision: u32, target: u32) -> Result<u32, Errno> {
+    const GET: u16 = 11 << 8;
+    const REQUEST: u16 = 1;
+    let asked = Header {
+        kind: GET,
+        flags: REQUEST,
+        seq: 7,
+        port: 0,
+    };
+    let body = Generic {
+        family,
+        ..Generic::default()
+    };
+    let mut writer = Writer::new(usize::MAX);
+    writer.message(asked, &body, |out| {
+        out.string(1, name.as_bytes());
+        out.be32(2, revision);
+        out.be32(3, target);
+    });
+    let bytes = writer.into_bytes();
+    let request = messages(&bytes).next().unwrap();
+    let answer = match compat::request(&common::ASKER, &request) {
+        Ok(Answer::Reply(answer)) => answer,
+        Ok(_) => panic!("no answer"),
+        Err(refused) => return Err(refused.errno),
+    };
+    let message = messages(&answer).next().expect("an answer");
+    assert_eq!(message.header.flags, flags::MULTI);
+    let (_, rest) = message.parse::<Generic>().unwrap();
+    let (_, value) = attributes(rest).find(|&(kind, _)| kind == 2).unwrap();
+    Ok(u32::from_be_bytes(value.try_into().unwrap()))
+}
+
+#[test]
+fn the_last_revision_answers_for_each_that_there_is() {
+    const MATCH: u32 = 0;
+    const TARGET: u32 = 1;
+    for (family, name, asked, target, wanted) in [
+        (IPV4, "conntrack", 1, MATCH, Ok(3)),
+        (IPV4, "conntrack", 3, MATCH, Ok(3)),
+        (IPV4, "conntrack", 0, MATCH, Err(Errno::EPROTONOSUPPORT)),
+        (IPV4, "nothing", 0, MATCH, Err(Errno::ENOENT)),
+        (IPV4, "conntrack", 1, TARGET, Err(Errno::ENOENT)),
+        // Only 1 stands for a target.
+        (IPV4, "conntrack", 1, 2, Ok(3)),
+        (IPV4, "addrtype", 0, MATCH, Ok(1)),
+        (IPV6, "addrtype", 0, MATCH, Err(Errno::EPROTONOSUPPORT)),
+        // The others are for any family.
+        (IPV4, "DNAT", 0, TARGET, Ok(0)),
+        (IPV4, "DNAT", 1, TARGET, Ok(2)),
+        (BRIDGE, "mark", 1, MATCH, Ok(1)),
+        (ARP, "mangle", 0, TARGET, Ok(0)),
+        (IPV4, "mangle", 0, TARGET, Err(Errno::ENOENT)),
+        (INET, "conntrack", 1, MATCH, Err(Errno::EINVAL)),
+        (200, "conntrack", 1, MATCH, Err(Errno::EINVAL)),
+    ] {
+        let found = revision(family, name, asked, target);
+        assert_eq!(found, wanted, "{name} {asked} of {family}");
+    }
 }

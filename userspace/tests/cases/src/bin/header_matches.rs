@@ -1,15 +1,21 @@
 //! Matches of iptables at the edges of what they can tell: packets that end
 //! inside of their header, which a rule about it drops, packets of no
-//! connection, and the types of the addresses of IPv6.
+//! connection, the types of the addresses of IPv6, and the revisions that the
+//! kernel says it has.
 
 use std::net::{SocketAddr, UdpSocket};
 
 use cases::identity::expect;
 use cases::namespaces::must;
 use cases::net::{connect, send, socket_of, AF_INET, SOCK_RAW};
-use cases::networks::Machine;
+use cases::netlink::{self, Request, NLMSG_ERROR, NLM_F_MULTI};
+use cases::networks::{with, Machine};
 use cases::nftables::*;
+use cases::raw::{EINVAL, ENOENT};
 
+const EPROTONOSUPPORT: i32 = 93;
+
+const ARP: u8 = 3;
 const IPV4: u8 = 2;
 const IPV6: u8 = 10;
 const ICMP: u8 = 1;
@@ -24,6 +30,7 @@ fn main() {
     ends_of_packets();
     no_connection();
     types_of_ipv6();
+    revisions();
 }
 
 /// A machine with a link that nobody answers on.
@@ -277,5 +284,51 @@ fn types_of_ipv6() {
             let fate = if holds { Holds } else { Not };
             expect(found, fate, &format!("{to} of {types:#x} by {flags}"));
         }
+    }
+}
+
+/// The last revision of an extension, as the answer says to whoever asks for
+/// one, or the error.
+fn last(machine: &Machine, family: u8, name: &str, revision: u32, target: u32) -> Result<u32, i32> {
+    /// `NFNL_SUBSYS_NFT_COMPAT`, and its only message.
+    const GET: u16 = 11 << 8;
+    let socket = open(machine);
+    let name = [name.as_bytes(), b"\0"].concat();
+    let attributes = [
+        (1, &name[..]),
+        (2, &revision.to_be_bytes()),
+        (3, &target.to_be_bytes()),
+    ];
+    let request = Request::new(GET, 0, 5, &[family, 0, 0, 0]);
+    with(request, &attributes).send(&socket);
+    let answer = netlink::receive(&socket).remove(0);
+    if answer.kind == NLMSG_ERROR {
+        return Err(-answer.error().0);
+    }
+    expect(answer.kind, GET, "the type of an answer");
+    expect(answer.flags, NLM_F_MULTI, "the flags of an answer");
+    expect(answer.attr(4, 1), Some(name), "the name in an answer");
+    let last = answer.attr(4, 2).expect("a revision");
+    Ok(u32::from_be_bytes(last.try_into().unwrap()))
+}
+
+fn revisions() {
+    let machine = Machine::new();
+    for (family, name, revision, target, wanted) in [
+        (IPV4, "conntrack", 1, 0, Ok(3)),
+        (IPV4, "conntrack", 3, 0, Ok(3)),
+        (IPV4, "conntrack", 0, 0, Err(EPROTONOSUPPORT)),
+        // Only 1 stands for a target.
+        (IPV4, "conntrack", 1, 2, Ok(3)),
+        (IPV4, "conntrack", 1, 1, Err(ENOENT)),
+        (IPV4, "nothing", 0, 0, Err(ENOENT)),
+        (IPV4, "addrtype", 0, 0, Ok(1)),
+        (IPV6, "addrtype", 0, 0, Err(EPROTONOSUPPORT)),
+        (IPV6, "addrtype", 1, 0, Ok(1)),
+        (ARP, "MARK", 2, 1, Ok(2)),
+        (INET, "conntrack", 1, 0, Err(EINVAL)),
+    ] {
+        let found = last(&machine, family, name, revision, target);
+        expect(found, wanted, &format!("{name} {revision} of {family}"));
     }
 }
