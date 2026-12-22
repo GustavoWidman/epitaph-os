@@ -51,7 +51,23 @@ pub fn fstab(text: &str, has_program: &dyn Fn(&str) -> bool) -> (Vec<Generated>,
         let check = (pass > 0)
             .then(|| check(&what, &path, kind, options, has_program))
             .flatten();
-        generated.extend(entry(&name, &what, &path, kind, options, check.as_deref()));
+        let automounts =
+            |option| matches!(option, "x-systemd.automount" | "comment=systemd.automount");
+        let automount = unit_kind == Kind::Mount && options.split(',').any(automounts);
+        if automount {
+            problems.push(format!(
+                "{path} is mounted at boot if it can be: there are no automounts"
+            ));
+        }
+        generated.extend(entry(&Entry {
+            name: &name,
+            what: &what,
+            place: &path,
+            kind,
+            options,
+            automount,
+            check: check.as_deref(),
+        }));
     }
     (generated, problems)
 }
@@ -89,18 +105,33 @@ fn check(
     Some(format!("{dependency}={unit}\nAfter={unit}\n"))
 }
 
-fn entry(
-    name: &Name,
-    what: &str,
-    place: &str,
-    kind: &str,
-    options: &str,
-    check: Option<&str>,
-) -> Vec<Generated> {
+struct Entry<'a> {
+    name: &'a Name,
+    what: &'a str,
+    place: &'a str,
+    kind: &'a str,
+    options: &'a str,
+    /// To be mounted at its first use, which nothing here does. It is mounted
+    /// at boot instead, `noauto` or not, and may fail.
+    automount: bool,
+    check: Option<&'a str>,
+}
+
+fn entry(entry: &Entry<'_>) -> Vec<Generated> {
+    let &Entry {
+        name,
+        what,
+        place,
+        kind,
+        options,
+        automount,
+        check,
+    } = entry;
     let swap = name.kind() == Kind::Swap;
     let mut generated = Vec::new();
     let mut kept = Vec::new();
     let mut unit = String::from("[Unit]\nSourcePath=/etc/fstab\n");
+    let mut timeout = None;
     let (mut automatic, mut required) = (true, true);
     let network = is_network(kind, options);
     for option in options.split(',') {
@@ -125,7 +156,7 @@ fn entry(
                 kept.retain(|s| *s != "nofail");
                 continue;
             }
-            "x-systemd.device-timeout" if swap && what.starts_with("/dev/") => {
+            "x-systemd.device-timeout" if what.starts_with("/dev/") => {
                 if let Some(device) = Name::from_path(what, Kind::Device) {
                     generated.push(Generated::File {
                         path: format!("{device}.d/50-device-timeout.conf"),
@@ -137,6 +168,10 @@ fn entry(
             "x-systemd.makefs" if swap && what.starts_with("/dev/") => {
                 let helper = format!("systemd-mkswap@{}.service", name.stem());
                 unit.push_str(&format!("Requires={helper}\nAfter={helper}\n"));
+                continue;
+            }
+            "x-systemd.mount-timeout" if !swap => {
+                timeout = Some(value);
                 continue;
             }
             "x-systemd.requires" => "Requires",
@@ -170,6 +205,12 @@ fn entry(
             unit.push_str(&format!("After={other}\n"));
         }
     }
+    if automount {
+        (automatic, required) = (true, false);
+        if !kept.contains(&"nofail") {
+            kept.push("nofail");
+        }
+    }
     let target = if network {
         "remote-fs.target"
     } else if swap {
@@ -192,6 +233,9 @@ fn entry(
         ));
         if kind != "auto" {
             unit.push_str(&format!("Type={kind}\n"));
+        }
+        if let Some(timeout) = timeout {
+            unit.push_str(&format!("TimeoutSec={timeout}\n"));
         }
     }
     if !kept.is_empty() {
