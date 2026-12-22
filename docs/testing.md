@@ -771,6 +771,8 @@ A shell script `userspace/tests/services/<name>.sh` is the test `services::<name
 
 `services::tmpfiles_race` runs six `systemd-tmpfiles --create` on one configuration of 1200 directories, FIFOs, links and files at once and checks that all succeed.
 
+`services::directories` starts a service with a `RuntimeDirectory=` 200 times while another program of the same user looks for a file in that directory. The program may find nothing there, but must never be refused.
+
 `services::disk_links` checks all four persistent names of a GPT test ESP and their exact relative targets in the initramfs, before any udev runs. It skips on Linux, where udev names disks. `ktest::storage::disk_links` uses memory disks to check escaping, ext, FAT and swap metadata, GPT and DOS identifiers, duplicate names and removal after reassignment. `disk::disk_links` detaches and reattaches loop disks with GPT and DOS tables and checks the links across a rescan. `usb::hotplug` checks the label of a removable ext4 disk as it appears and disappears.
 
 The simulated manager in `crates/unit/tests/transactions.rs` checks that a missing node waits for a path event with only its job timeout, that cancellation and timeout release the watch, and that udev readiness and wants apply even when the path and the database record arrive in different orders.

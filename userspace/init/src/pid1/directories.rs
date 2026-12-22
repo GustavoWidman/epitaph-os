@@ -8,6 +8,7 @@ use std::os::unix::fs::{
     chown, DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
 };
 use std::path::Path;
+use std::process;
 
 use unit::config::exec::{Credential, DirectoryKind, Exec};
 use unit::mounts;
@@ -15,7 +16,7 @@ use unit::words::Environment;
 
 use super::failure::{Failure, Step, CREDENTIALS};
 use super::stage::make_link;
-use crate::held;
+use crate::{held, sys};
 
 /// Where the credentials of a unit are.
 pub fn credentials_directory(unit: &str) -> String {
@@ -122,13 +123,47 @@ fn unsettle(public: &str, private: &str) -> io::Result<()> {
 }
 
 fn one(path: &str, mode: u32, kind: DirectoryKind, (uid, gid): (u32, u32)) -> io::Result<()> {
+    // `/etc` stays root's.
+    let is_given = kind != DirectoryKind::Configuration;
+    if is_given && (uid, gid) != (0, 0) {
+        // Whatever keeps this from working fails below too, or does not matter.
+        let _ = appear(Path::new(path), mode, (uid, gid));
+    }
     let directory = held::reach(Path::new(path), Some(mode))?;
     let found = directory.metadata()?;
-    // `/etc` stays root's.
-    if kind != DirectoryKind::Configuration && (found.uid(), found.gid()) != (uid, gid) {
+    if is_given && (found.uid(), found.gid()) != (uid, gid) {
         directory.give(uid, gid)?;
     }
     fs::set_permissions(directory.path(), Permissions::from_mode(mode))
+}
+
+/// Makes the directory `path`, if nothing is there, under another name and
+/// gives it its name once it is the owner's. A program of that user that looks
+/// for a file in it finds no directory or its own, never one of root's that
+/// it may not search: `logrotate` fails at that, but not at a missing file.
+fn appear(path: &Path, mode: u32, (uid, gid): (u32, u32)) -> io::Result<()> {
+    let (Some(above), Some(name)) = (path.parent(), path.file_name()) else {
+        return Ok(());
+    };
+    let above = held::reach(above, Some(0o755))?;
+    let place = above.path().join(name);
+    // Where others can rename files the other name would not be safe.
+    let found = above.metadata()?;
+    let is_roots = found.uid() == 0 && found.mode() & 0o022 == 0;
+    if !is_roots || fs::symlink_metadata(&place).is_ok() {
+        return Ok(());
+    }
+    let name = name.to_string_lossy();
+    let hidden = above.path().join(format!(".{name}.{}", process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&hidden)?;
+    let finish = || {
+        chown(&hidden, Some(uid), Some(gid))?;
+        fs::set_permissions(&hidden, Permissions::from_mode(mode))?;
+        sys::rename_new(&hidden, &place)
+    };
+    finish().inspect_err(|_| {
+        let _ = fs::remove_dir(&hidden);
+    })
 }
 
 /// Removes a directory of the unit's that does not outlive it.

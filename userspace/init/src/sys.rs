@@ -4,10 +4,12 @@ pub use service_script::sys::{
     c_string, check, dup_above, execve, exit, exit_of, kill, owned, pipe, retry, set_cloexec,
     write_all,
 };
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 use std::io;
 use std::mem::{self, MaybeUninit};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::sync::OnceLock;
 
 use unit::journal::SourceTime;
@@ -29,6 +31,28 @@ pub fn namespace_owner(namespace: &impl AsRawFd) -> io::Result<u32> {
 pub fn parent_user_namespace(namespace: &impl AsRawFd) -> io::Result<OwnedFd> {
     // SAFETY: NS_GET_USERNS takes no pointer and returns a new descriptor.
     owned(unsafe { libc::ioctl(namespace.as_raw_fd(), libc::NS_GET_USERNS) })
+}
+
+/// Renames a file, unless there is one with the new name.
+pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    let [from, to] = [from, to].map(|path| CString::new(path.as_os_str().as_bytes()));
+    let (from, to) = (from?, to?);
+    // The system call itself: older musl has no wrapper for it.
+    // SAFETY: both strings live through the call.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    match result {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
 }
 
 /// Hold a process identity while the manager starts its dependencies.
