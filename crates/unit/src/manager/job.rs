@@ -214,6 +214,10 @@ impl<F: Files> Manager<F> {
         if mode == JobMode::Isolate && request != Request::Start {
             return Err(Refusal::InvalidArgs("Isolate is only valid for start."));
         }
+        if mode == JobMode::RestartDependencies && request != Request::Start {
+            let text = "--job-mode=restart-dependencies is only valid for start.";
+            return Err(Refusal::InvalidArgs(text));
+        }
         let kind = self.kind_for(unit, request);
         // Reload-or-restart on a reloadable unit never stops it. Only
         // the start half of reload-or-start needs manual start permission.
@@ -343,6 +347,7 @@ impl<F: Files> Manager<F> {
                         job.state = JobState::Waiting;
                     }
                     job.irreversible |= irreversible;
+                    job.ignore_order |= ignore_order;
                     if changed {
                         // What waited for a start need not wait for a restart.
                         self.queue_neighbours(unit);

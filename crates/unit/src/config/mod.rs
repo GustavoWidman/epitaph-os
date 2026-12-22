@@ -278,15 +278,22 @@ pub enum JobMode {
     ReplaceIrreversibly,
     Fail,
     Isolate,
+    /// Withdraws the jobs of all units that the new one does not involve.
+    Flush,
     IgnoreDependencies,
+    /// Pulls nothing in, but keeps to the order.
+    IgnoreRequirements,
+    /// Restarts what requires the unit that starts.
+    RestartDependencies,
 }
 
 impl JobMode {
     pub fn parse(value: &str) -> Option<JobMode> {
         Some(match value {
-            "replace" | "flush" | "ignore-requirements" | "restart-dependencies" => {
-                JobMode::Replace
-            }
+            "replace" => JobMode::Replace,
+            "flush" => JobMode::Flush,
+            "ignore-requirements" => JobMode::IgnoreRequirements,
+            "restart-dependencies" => JobMode::RestartDependencies,
             "replace-irreversibly" => JobMode::ReplaceIrreversibly,
             "fail" => JobMode::Fail,
             "isolate" => JobMode::Isolate,
