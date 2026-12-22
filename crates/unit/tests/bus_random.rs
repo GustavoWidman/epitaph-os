@@ -852,6 +852,14 @@ fn gen_member(rng: &mut Rng) -> String {
         "SetDefaultTarget",
         "GetDefaultTarget",
         "GetUnitFileState",
+        "GetUnitFileLinks",
+        "ReenableUnitFiles",
+        "LinkUnitFiles",
+        "PresetUnitFiles",
+        "PresetUnitFilesWithMode",
+        "PresetAllUnitFiles",
+        "RevertUnitFiles",
+        "AddDependencyUnitFiles",
         "ListUnitFiles",
         "ListUnitFilesByPatterns",
         "Subscribe",
@@ -893,7 +901,8 @@ fn gen_args_for_member(rng: &mut Rng, member: &str, world: &World) -> Vec<Value>
         return (0..n).map(|_| gen_random_value(rng, 0)).collect();
     }
     match member {
-        "EnableUnitFiles" | "MaskUnitFiles" => {
+        "EnableUnitFiles" | "ReenableUnitFiles" | "LinkUnitFiles" | "PresetUnitFiles"
+        | "MaskUnitFiles" => {
             vec![gen_unit_names(rng), Bool(rng.bool()), Bool(rng.bool())]
         }
         "DisableUnitFiles" | "UnmaskUnitFiles" => vec![gen_unit_names(rng), Bool(rng.bool())],
@@ -902,7 +911,22 @@ fn gen_args_for_member(rng: &mut Rng, member: &str, world: &World) -> Vec<Value>
         | "DisableUnitFilesWithFlagsAndInstallInfo" => {
             vec![gen_unit_names(rng), U64(rng.below(9) as u64)]
         }
-        "SetDefaultTarget" => vec![s(gen_unit_name(rng)), Bool(rng.bool())],
+        "SetDefaultTarget" | "GetUnitFileLinks" => vec![s(gen_unit_name(rng)), Bool(rng.bool())],
+        "PresetUnitFilesWithMode" => vec![
+            gen_unit_names(rng),
+            s(*rng.pick(&["", "full", "enable-only", "disable-only", "x"])),
+            Bool(rng.bool()),
+            Bool(rng.bool()),
+        ],
+        "PresetAllUnitFiles" => vec![s("full"), Bool(rng.bool()), Bool(rng.bool())],
+        "RevertUnitFiles" => vec![gen_unit_names(rng)],
+        "AddDependencyUnitFiles" => vec![
+            gen_unit_names(rng),
+            s(gen_unit_name(rng)),
+            s(*rng.pick(&["Wants", "Requires", "After"])),
+            Bool(rng.bool()),
+            Bool(rng.bool()),
+        ],
         "ListUnitFilesByPatterns" => {
             let states = [s(*rng.pick(&["enabled", "static", ""]))];
             vec![Array("s".into(), states.into()), gen_unit_names(rng)]

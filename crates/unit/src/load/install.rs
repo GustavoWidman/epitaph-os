@@ -7,7 +7,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use super::{Files, Loader, PERSISTENT_CONTROL, RUNTIME_CONTROL, TRANSIENT};
 use crate::config::{Load, Unit};
-use crate::devices::fnmatch;
+use crate::install::presets;
 use crate::name::{normalize_path, Kind, Name};
 
 /// Where `systemctl enable` makes its links.
@@ -17,14 +17,6 @@ const GENERATED: [&str; 3] = [
     "/run/systemd/generator.early",
     "/run/systemd/generator",
     "/run/systemd/generator.late",
-];
-
-/// Where presets are, the first directory with a file of a name winning.
-const PRESETS: [&str; 4] = [
-    "/etc/systemd/system-preset",
-    "/run/systemd/system-preset",
-    "/usr/local/lib/systemd/system-preset",
-    "/usr/lib/systemd/system-preset",
 ];
 
 /// More links in a row than a unit file is behind.
@@ -255,33 +247,23 @@ impl<F: Files> Loader<F> {
             return "";
         };
         let name = split(&path).1;
-        let mut presets = BTreeMap::new();
-        for directory in PRESETS {
+        let mut files = BTreeMap::new();
+        for directory in presets::DIRECTORIES {
             for file in self.files.list(directory) {
                 if file.ends_with(".preset") {
                     let path = format!("{directory}/{file}");
-                    presets.entry(file).or_insert(path);
+                    files.entry(file).or_insert(path);
                 }
             }
         }
-        for path in presets.values() {
-            let text = self.files.read(path).unwrap_or_default();
-            for line in text.lines().map(str::trim) {
-                let (action, pattern) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-                let pattern = pattern.trim_start();
-                let (answer, pattern) = match action {
-                    // The instances that follow a template are for `preset`.
-                    "enable" => ("enabled", pattern.split_whitespace().next().unwrap_or("")),
-                    "disable" => ("disabled", pattern),
-                    "ignore" => ("ignored", pattern),
-                    _ => continue,
-                };
-                if fnmatch(&pattern.replace('\\', "\\\\"), name) {
-                    return answer;
-                }
-            }
+        let texts = files.values().filter_map(|path| self.files.read(path));
+        let texts: Vec<String> = texts.collect();
+        let rules = texts.iter().flat_map(|text| presets::parse(text));
+        match presets::decide(rules, name).0 {
+            presets::Action::Enable => "enabled",
+            presets::Action::Disable => "disabled",
+            presets::Action::Ignore => "ignored",
         }
-        "enabled"
     }
 
     /// One number for when the files of a unit were last written.

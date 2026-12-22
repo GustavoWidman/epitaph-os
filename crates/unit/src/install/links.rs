@@ -168,7 +168,7 @@ impl<D: Disk> Installer<'_, D> {
     /// marked, and then those that led to them. `marked` has names and paths.
     pub(super) fn remove_links(
         &mut self,
-        mut marked: Vec<String>,
+        marked: &mut Vec<String>,
         config: &str,
         dry_run: bool,
     ) -> Result<(), Errno> {
@@ -183,7 +183,7 @@ impl<D: Disk> Installer<'_, D> {
                 Err(Errno::ENOENT) => return result,
                 entries => entries?,
             };
-            let removed = self.remove_links_in(entries, &mut marked, config, config, dry_run);
+            let removed = self.remove_links_in(entries, marked, config, config, dry_run);
             match removed {
                 Ok(more) => again = more,
                 Err(error) => result = result.and(Err(error)),
@@ -300,8 +300,10 @@ impl<D: Disk> Installer<'_, D> {
             Err(Errno::ENOENT) => true,
             Err(error) => return Err(error),
         };
-        self.create_link(target, &path, flags.force || !there)?;
-        Ok(true)
+        match self.create_link(target, &path, flags.force || !there) {
+            Err(Errno::EEXIST) if self.lenient => Ok(false),
+            made => made.map(|()| true),
+        }
     }
 
     /// The name of the link for an alias of the unit, or none for its own
@@ -369,12 +371,17 @@ impl<D: Disk> Installer<'_, D> {
                     continue;
                 }
             };
-            let Some(name) = Name::parse(&owner) else {
+            let name = Name::parse(&owner);
+            let suits = |name: &Name| !only_templates || name.stem().contains('@');
+            if self.lenient && !name.as_ref().is_some_and(suits) {
+                continue;
+            }
+            let Some(name) = name else {
                 let error = self.failed(Errno::EUCLEAN, owner, None);
                 gather(&mut outcome, Err(error));
                 continue;
             };
-            if only_templates && !name.stem().contains('@') {
+            if !suits(&name) {
                 let error = self.failed(Errno::EIDRM, owner, Some(link.as_str()));
                 gather(&mut outcome, Err(error));
                 continue;

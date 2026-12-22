@@ -387,7 +387,8 @@ impl Memory {
         let (reply, changed) = match world.manager.dispatch(&call, &caller) {
             Dispatch::Reply(reply) => (reply, false),
             Dispatch::Files(call) => {
-                assert_eq!(call.privileged(), member != "GetDefaultTarget");
+                let asks = ["GetDefaultTarget", "GetUnitFileLinks"].contains(&member);
+                assert_eq!(call.privileged(), !asks);
                 let answer = world.manager.work(&call, self);
                 (answer.message, answer.changed)
             }
@@ -496,4 +497,144 @@ fn calls_that_fail_tell_why() {
     let text = format!("File {ALIAS}: Read-only file system");
     assert_eq!(answer.unwrap_err(), ["System.Error.EROFS", &text]);
     assert!(!changed);
+}
+
+#[test]
+fn a_linked_file_is_enabled_anew_from_its_path() {
+    let disk = Memory::new(&[]);
+    disk.file("/srv/app.service", APP);
+    let here = "/etc/systemd/system/app.service";
+    let answer = disk.call(
+        "LinkUnitFiles",
+        vec![list(&["/srv/app.service"]), Bool(false), Bool(false)],
+    );
+    let made = steps(&[("symlink", here, "/srv/app.service")]);
+    assert_eq!(answer, (Ok(vec![made]), true));
+    let body = vec![list(&["/srv/app.service"]), Bool(false), Bool(false)];
+    let (answer, changed) = disk.call("ReenableUnitFiles", body);
+    let made = steps(&[
+        ("unlink", here, ""),
+        ("symlink", here, "/srv/app.service"),
+        ("symlink", ALIAS, here),
+        ("symlink", WANTS, "/srv/app.service"),
+    ]);
+    assert_eq!((answer, changed), (Ok(vec![Bool(true), made]), true));
+}
+
+#[test]
+fn only_a_unit_file_elsewhere_can_be_linked() {
+    let disk = Memory::new(&[("app.service", APP)]);
+    disk.file("/srv/notes", "");
+    disk.file("/usr/lib/systemd/system/more/deep.service", "");
+    disk.link_to("/srv/link.service", APP_FILE);
+    let link = |path: &str| vec![list(&[path]), Bool(false), Bool(false)];
+    let setting = "org.freedesktop.systemd1.BadUnitSetting";
+    let bad = disk.error("LinkUnitFiles", link("/srv/notes"));
+    assert_eq!(bad, [setting, "Invalid unit name /srv/notes"]);
+    let bad = disk.error("LinkUnitFiles", link("app.service"));
+    let invalid = "org.freedesktop.DBus.Error.InvalidArgs";
+    assert_eq!(bad, [invalid, "File app.service: Invalid argument"]);
+    let text = "Refusing to operate on linked unit file /srv/link.service";
+    let bad = disk.error("LinkUnitFiles", link("/srv/link.service"));
+    assert_eq!(bad, ["org.freedesktop.systemd1.UnitLinked", text]);
+    let deep = "/usr/lib/systemd/system/more/deep.service";
+    let text = format!("File '{deep}' is under the systemd unit hierarchy already");
+    let bad = disk.error("LinkUnitFiles", link(deep));
+    assert_eq!(bad, ["org.freedesktop.systemd1.UnitBadPath", &text]);
+    assert_eq!(
+        disk.call("LinkUnitFiles", link(APP_FILE)).0,
+        Ok(vec![steps(&[])])
+    );
+}
+
+#[test]
+fn a_dependency_is_added_without_an_install_section() {
+    let disk = Memory::new(&[("plain.service", "")]);
+    let call = |kind: &str| {
+        let names = list(&["plain.service"]);
+        let target = text("multi-user.target");
+        let body = vec![names, target, text(kind), Bool(false), Bool(false)];
+        disk.call("AddDependencyUnitFiles", body)
+    };
+    let file = "/usr/lib/systemd/system/plain.service";
+    for (kind, dir) in [("Wants", "wants"), ("Requires", "requires")] {
+        let place = format!("/etc/systemd/system/multi-user.target.{dir}/plain.service");
+        let made = steps(&[("symlink", &place, file)]);
+        assert_eq!(call(kind), (Ok(vec![made]), true));
+    }
+    assert!(call("After").0.is_err());
+}
+
+#[test]
+fn presets_enable_and_disable() {
+    let disk = Memory::new(&[
+        ("app.service", APP),
+        ("off.service", APP),
+        ("own.service", APP),
+    ]);
+    let template = "[Install]\nWantedBy=multi-user.target\n";
+    disk.unit("many@.service", template);
+    disk.unit("loose@.service", template);
+    disk.file(
+        "/usr/lib/systemd/system-preset/50-a.preset",
+        "enable app.service\ndisable app.*\nenable many@.service one two\nenable loose@.service\n\
+         enable off.service extra\nignore own.*\ndisable *\n",
+    );
+    let wants = |name: &str| format!("/etc/systemd/system/multi-user.target.wants/{name}");
+    disk.link_to(&wants("off.service"), "/usr/lib/systemd/system/off.service");
+    let all = |mode: &str| {
+        let body = vec![text(mode), Bool(false), Bool(false)];
+        disk.call("PresetAllUnitFiles", body)
+    };
+    assert!(all("some").0.is_err());
+    let gone = steps(&[("unlink", &wants("off.service"), "")]);
+    assert_eq!(all("disable-only"), (Ok(vec![gone]), true));
+    let many = "/usr/lib/systemd/system/many@.service";
+    let made = steps(&[
+        ("symlink", ALIAS, APP_FILE),
+        ("symlink", WANTS, APP_FILE),
+        ("symlink", &wants("many@one.service"), many),
+        ("symlink", &wants("many@two.service"), many),
+    ]);
+    // A template without an instance is left out.
+    assert_eq!(all("full"), (Ok(vec![made]), true));
+    assert_eq!(all("").0, Ok(vec![steps(&[])]));
+    let body = vec![list(&["app.service"]), Bool(false), Bool(false)];
+    let answer = disk.call("PresetUnitFiles", body);
+    assert_eq!(answer, (Ok(vec![Bool(true), steps(&[])]), false));
+}
+
+#[test]
+fn a_reverted_unit_is_that_of_its_vendor() {
+    let disk = Memory::new(&[("app.service", APP)]);
+    let own = "/etc/systemd/system/app.service";
+    disk.file(own, "");
+    disk.file("/run/systemd/system/app.service.d/more.conf", "");
+    disk.file("/usr/lib/systemd/system/app.service.d/vendor.conf", "");
+    disk.link_to("/etc/systemd/system/other.service", "app.service");
+    let answer = disk.call("RevertUnitFiles", vec![list(&["app.service"])]);
+    let drop_ins = "/run/systemd/system/app.service.d";
+    let gone = steps(&[
+        ("unlink", &format!("{drop_ins}/more.conf"), ""),
+        ("unlink", drop_ins, ""),
+        ("unlink", own, ""),
+        ("unlink", "/etc/systemd/system/other.service", ""),
+    ]);
+    assert_eq!(answer, (Ok(vec![gone]), true));
+    assert!(disk
+        .stat("/usr/lib/systemd/system/app.service.d/vendor.conf")
+        .is_ok());
+    // One that only people have stays.
+    disk.file("/etc/systemd/system/mine.service", "");
+    let answer = disk.call("RevertUnitFiles", vec![list(&["mine.service"])]);
+    assert_eq!(answer, (Ok(vec![steps(&[])]), false));
+}
+
+#[test]
+fn the_links_of_a_unit_are_told_and_stay() {
+    let disk = Memory::new(&[("app.service", APP)]);
+    assert_eq!(disk.enable(&["app.service"]).0, Ok(true));
+    let answer = disk.call("GetUnitFileLinks", vec![text("app.service"), Bool(false)]);
+    assert_eq!(answer, (Ok(vec![list(&[ALIAS, WANTS])]), false));
+    assert_eq!(disk.links().len(), 2);
 }
