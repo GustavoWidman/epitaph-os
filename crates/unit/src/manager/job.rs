@@ -595,6 +595,7 @@ impl<F: Files> Manager<F> {
             self.unwatch_device(unit);
         }
         self.unit_changed(unit);
+        self.suspect(unit);
         self.actions.push(Action::JobRemoved {
             id,
             unit,

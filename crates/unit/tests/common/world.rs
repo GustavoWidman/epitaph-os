@@ -640,7 +640,11 @@ impl World {
     }
 
     /// The unit's state as `systemctl` shows it, such as `active (running)`.
+    /// That of a unit the manager let go of is what it would be loaded with.
     pub fn state(&self, name: &str) -> String {
+        if self.manager.find(&Name::new(name)).is_none() {
+            return "inactive (dead)".to_string();
+        }
         let info = self.manager.info(self.id(name));
         format!("{} ({})", info.active.as_str(), info.sub)
     }

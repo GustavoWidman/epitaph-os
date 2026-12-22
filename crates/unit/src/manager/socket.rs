@@ -522,6 +522,7 @@ impl<F: Files> Manager<F> {
             if let (true, Some(peer)) = (started, peer) {
                 self.socket_state(unit).peers.insert(service, peer);
             }
+            self.suspect(service);
             started
         });
         if !started {

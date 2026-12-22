@@ -1,8 +1,9 @@
 //! Which units the manager stops knowing. systemd keeps a unit that runs,
 //! that has a job or a client's reference, or that another it keeps depends
-//! on. Here that goes for transient units, for those that were loaded only
-//! because somebody asked about them, and for what these depend on. Others
-//! stay once they are loaded, with what there is to say about how they ended.
+//! on. Here that goes for transient units, for instances and units without a
+//! file, for those that were loaded only because somebody asked about them, and
+//! for what these depend on. Others stay once they are loaded, with what there
+//! is to say about how they ended.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -28,6 +29,22 @@ impl<F: Files> Manager<F> {
             if let Action::UnitNew(name) = action {
                 self.suspects.extend(self.names.get(name));
             }
+        }
+    }
+
+    /// Whether units like this one get new names for as long as the machine
+    /// runs, as mounts, devices and instances do. Of units with a file of their
+    /// own there are only so many.
+    pub(super) fn is_passing(&self, unit: UnitId) -> bool {
+        let config = &self.units[unit].unit;
+        config.source.is_none() || config.name.instance().is_some()
+    }
+
+    /// Has a unit looked at that went down or was not to run at all.
+    pub(super) fn suspect(&mut self, unit: UnitId) {
+        let known = self.find(self.name_of(unit)) == Some(unit);
+        if known && self.active(unit).is_down() && self.is_passing(unit) {
+            self.suspects.insert(unit);
         }
     }
 

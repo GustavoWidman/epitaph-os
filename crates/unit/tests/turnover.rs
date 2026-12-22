@@ -6,7 +6,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use common::world::World;
-use unit::manager::{Action, Event};
+use unit::config::JobMode;
+use unit::manager::{Action, Device, Event, Request};
 use unit::name::Name;
 use unit::value::{Exit, SEC};
 
@@ -50,6 +51,92 @@ fn forget_records(world: &mut World) {
     world.journal = unit::journal::Journal::new(1 << 20);
 }
 
+/// Runs `round` with a number of its own again and again. The units there are
+/// must stay as many, and so must the bytes that the manager holds.
+fn leaves_nothing(world: &mut World, mut round: impl FnMut(&mut World, usize)) {
+    let mut run = |rounds: std::ops::Range<usize>| {
+        for number in rounds {
+            world.pass(0.02);
+            round(world, number);
+            forget_records(world);
+        }
+        (world.manager.list().len(), HELD.get())
+    };
+    let (units, held) = run(0..100);
+    let (units_after, held_after) = run(100..3000);
+    assert_eq!(units_after, units);
+    let grown = held_after - held;
+    assert!(grown < 64 << 10, "{grown} bytes more");
+}
+
+#[test]
+fn mounts_of_others_leave_nothing_behind() {
+    let mut world = World::new(&[]);
+    leaves_nothing(&mut world, |world, number| {
+        let layer = format!("/var/lib/layers/{number}/merged");
+        world.set_mounts(&["/", &layer, &format!("{layer}/proc")]);
+        world.set_mounts(&["/"]);
+    });
+}
+
+#[test]
+fn devices_leave_nothing_behind() {
+    let mut world = World::new(&[(
+        "seen@.service",
+        "[Unit]\nDefaultDependencies=no\n[Service]\nType=oneshot\nExecStart=/true",
+    )]);
+    leaves_nothing(&mut world, |world, number| {
+        let name = Name::new(&format!("sys-devices-virtual-net-veth{number}.device"));
+        // Some go before udev is done with them.
+        for ready in [false, number % 2 == 0] {
+            let device = Device {
+                ready,
+                wants: vec![Name::new(&format!("seen@veth{number}.service"))],
+            };
+            world.event(Event::Udev([(name.clone(), device)].into()));
+        }
+        world.pass(0.02);
+        world.event(Event::Udev(Default::default()));
+    });
+}
+
+#[test]
+fn instances_leave_nothing_behind() {
+    let mut world = World::new(&[
+        (
+            "job@.service",
+            "[Unit]\nDefaultDependencies=no\nWants=before@%i.service\nAfter=before@%i.service\n[Service]\nExecStart=/daemon",
+        ),
+        (
+            "before@.service",
+            "[Unit]\nDefaultDependencies=no\nConditionPathExists=/before\n[Service]\nType=oneshot\nExecStart=/true",
+        ),
+    ]);
+    leaves_nothing(&mut world, |world, number| {
+        let name = format!("job@{number}.service");
+        world.start(&name);
+        assert_eq!(world.state(&name), "active (running)");
+        world.exit(&name, Exit::SUCCESS);
+        // Its condition does not hold, so it never runs.
+        world.holds = false;
+        world.start(&format!("before@late{number}.service"));
+        world.holds = true;
+    });
+}
+
+#[test]
+fn requests_for_what_is_not_there_leave_nothing_behind() {
+    let mut world = World::new(&[]);
+    leaves_nothing(&mut world, |world, number| {
+        let name = format!("nobody{number}.service");
+        for request in [Request::Start, Request::Stop, Request::TryRestart] {
+            world.request(request, &name, JobMode::Replace);
+        }
+        world.event(Event::ResetFailed(vec![Name::new(&name)]));
+        world.event(Event::Tick);
+    });
+}
+
 /// The answer to what a unit asked for can come when it is gone.
 #[test]
 fn a_late_answer_for_a_unit_that_is_gone_does_nothing() {
@@ -90,6 +177,36 @@ fn a_late_answer_for_a_unit_that_is_gone_does_nothing() {
         let closed = |action: &Action| matches!(action, Action::CloseConnection(7));
         assert_eq!(actions.iter().any(closed), name == "a.socket");
     }
+}
+
+/// A failed unit is there to look at until somebody resets it.
+#[test]
+fn failed_instances_stay_until_they_are_reset() {
+    let mut world = World::new(&[(
+        "job@.service",
+        "[Unit]\nDefaultDependencies=no\n[Service]\nExecStart=/false",
+    )]);
+    world.start("job@1.service");
+    world.pass(1.0);
+    assert_eq!(world.state("job@1.service"), "failed (failed)");
+    world.event(Event::ResetFailed(Vec::new()));
+    assert_eq!(world.manager.find(&Name::new("job@1.service")), None);
+}
+
+#[test]
+fn connections_without_a_service_leave_nothing_behind() {
+    let mut world = World::new(&[
+        (
+            "echo.socket",
+            "[Unit]\nDefaultDependencies=no\n[Socket]\nListenStream=7\nAccept=yes\nTriggerLimitBurst=0",
+        ),
+        ("echo@.service", "[Unit]\nDefaultDependencies=no\nRequires=missing.service\n[Service]\nExecStart=/daemon"),
+    ]);
+    world.start("echo.socket");
+    leaves_nothing(&mut world, |world, _| {
+        world.connect("echo.socket");
+        assert!(world.open_connections.is_empty());
+    });
 }
 
 #[test]
