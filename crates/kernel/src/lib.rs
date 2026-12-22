@@ -94,6 +94,8 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
         Some(boot_info) if boot_info.version == BOOT_INFO_VERSION => boot_info,
         _ => fail("boot info missing or from another loader version"),
     };
+    cmdline::init(boot_info);
+    fatal::init();
     if let Err(err) = mm::init(boot_info) {
         fail(match err {
             mm::InitError::BadBootInfo => "boot info does not describe this kernel's layout",
@@ -101,10 +103,10 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
         });
     }
     initrd::init(boot_info);
-    cmdline::init(boot_info);
     log::init();
-    fatal::init();
     CurrentArch::serial().init();
+    // A failure of what follows needs the way to reset the machine.
+    power::init(boot_info.rsdp_addr);
     CurrentArch::init_kernel_address_space();
     display::init(boot_info);
 
@@ -125,8 +127,9 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
         Ok(madt) => madt,
         Err(err) => fail(format_args!("cannot read the ACPI MADT: {err:?}")),
     };
-    power::init(boot_info.rsdp_addr);
     pci::init(boot_info.rsdp_addr);
+    #[cfg(feature = "ktest")]
+    test::reach("platform");
     CurrentArch::init_platform(&madt);
     time::init();
     vdso::init();
@@ -215,6 +218,11 @@ impl core::fmt::Display for Panic<'_> {
 
 fn fail(reason: impl core::fmt::Display) -> ! {
     fatal::stop_others();
-    log!(Emergency, "Epitaph boot failed: {reason}");
+    {
+        // The serial port shows it whatever the command line says of
+        // consoles, as it does a panic.
+        let _console = console::hold();
+        console::print_unlocked(format_args!("Epitaph boot failed: {reason}\n"));
+    }
     fatal::end()
 }

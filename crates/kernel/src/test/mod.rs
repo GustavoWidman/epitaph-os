@@ -78,6 +78,13 @@ pub(crate) fn probes() -> bool {
     cmdline::options().any(|option| option == "probe")
 }
 
+/// Has the boot fail once it comes to `stage` if `fail_at=` names it.
+pub(crate) fn reach(stage: &str) {
+    if cmdline::value("fail_at") == Some(stage) {
+        crate::fail(format_args!("the command line asks for it at {stage}"));
+    }
+}
+
 pub(crate) fn run() -> ! {
     block::watchdog::settle();
     let start = time::now().as_nanos();

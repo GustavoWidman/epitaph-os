@@ -966,6 +966,8 @@ The `ktest::usb` tests run the xHCI driver on a controller and devices that a th
 
 `cargo test -p tty` checks the order in which a serial line's queue gives output and messages, and what a terminal does whose line has such a queue. The `ktest::console` tests record what goes to the port. They have the driver lose transmit interrupts, fill the queue, and report with interrupts off, on a CPU that holds the port and while another CPU never lets go of it. `user::serial_output` stops the output and checks on both kernels what `write`, `poll`, `epoll`, `TIOCOUTQ`, `tcflush` and `tcdrain` make of it, and which waits a signal ends. `console::kernel_lines`, `console::panic_output` and `console::reset_output` check that lines of programs and the kernel come out whole and in order, and all of them before a panic and a reset.
 
+A kernel with the `ktest` feature fails on purpose at the stage of the boot that `fail_at=` on its command line names, `platform`. `console::fail_early` has it do so before the clock runs and waits for the reset.
+
 `user::console_bench` prints how long a `write` of 64 bytes and of 4 KiB to `/dev/console` takes, how long until `tcdrain` returns after 256 KiB, and how late a real-time thread on any CPU wakes with and without that output, which is about how long the kernel keeps interrupts or the CPU from it. It runs only when a filter names it:
 
 ```sh

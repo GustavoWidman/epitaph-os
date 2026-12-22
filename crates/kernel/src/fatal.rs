@@ -27,8 +27,13 @@ static STOPPED: AtomicUsize = AtomicUsize::new(0);
 /// sees the request when it is done, or spins for a lock.
 const PATIENCE: Duration = Duration::from_millis(100);
 
+/// How often [`wait`] spins for a second without a clock. How long that takes
+/// differs a lot between CPUs.
+const SPINS: u32 = 4_000_000;
+
 /// Takes `panic=` from the command line. Without it a boot on trial resets
-/// after a few seconds, as a machine that stands still never goes back.
+/// after a few seconds, as a machine that stands still never goes back. This
+/// comes before anything that can fail.
 pub(crate) fn init() {
     let on_trial = trial::init();
     let seconds = cmdline::value("panic").and_then(|text| text.parse().ok());
@@ -88,14 +93,26 @@ pub(crate) fn end() -> ! {
     console::port::finish();
     display::show_log();
     let seconds = RESET_AFTER.load(Ordering::Relaxed);
-    if seconds == 0 || !time::runs() {
+    if seconds == 0 {
         CurrentArch::cpu().halt()
     }
-    let seconds = u64::try_from(seconds).unwrap_or(0);
+    let seconds = u32::try_from(seconds).unwrap_or(0);
     console::print_unlocked(format_args!("Epitaph resets in {seconds} s\n"));
-    let deadline = time::now() + Duration::from_secs(seconds);
+    wait(seconds);
+    power::reset()
+}
+
+/// Leaves the report on the screen for `seconds`, or for as many turns of a
+/// loop if the machine failed before its clock ran.
+fn wait(seconds: u32) {
+    if !time::runs() {
+        for _ in 0..u64::from(seconds) * u64::from(SPINS) {
+            spin_loop();
+        }
+        return;
+    }
+    let deadline = time::now() + Duration::from_secs(seconds.into());
     while time::now() < deadline {
         spin_loop();
     }
-    power::reset()
 }
