@@ -101,6 +101,29 @@ impl Options {
     }
 }
 
+/// Whether only the `mount` program can make a mount: it sets up loop disks,
+/// finds the type that a disk has, and starts the program that serves the
+/// files of the types `fuse` and `fuse.NAME`. Such a mount has its server
+/// already when its options change.
+pub fn needs_program(kind: &str, text: &str) -> bool {
+    let is_served = kind == "fuse" || kind.starts_with("fuse.");
+    match options(text) {
+        Some(options) => matches!(kind, "" | "auto") || is_served && options.flags & REMOUNT == 0,
+        None => true,
+    }
+}
+
+/// The arguments of the `mount` program for a mount.
+pub fn arguments(what: &str, place: &str, kind: &str, options: &str) -> Vec<String> {
+    let mut arguments = vec!["mount", what, place];
+    for (flag, value) in [("-t", kind), ("-o", options)] {
+        if !value.is_empty() {
+            arguments.extend([flag, value]);
+        }
+    }
+    arguments.into_iter().map(String::from).collect()
+}
+
 /// Sorts comma-separated options. `None` if one of them needs the `mount`
 /// program, as `loop` does.
 pub fn options(text: &str) -> Option<Options> {

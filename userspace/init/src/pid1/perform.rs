@@ -705,7 +705,12 @@ impl Init {
 
     /// Starts a process for a unit.
     fn spawn(&mut self, spawn: &Spawn) -> io::Result<Pid> {
-        let is_program = matches!(spawn.task, Task::Run(_));
+        let mounts = child::mount_command(&spawn.task, &self.programs);
+        let command = match &spawn.task {
+            Task::Run(command) => Some(command),
+            _ => mounts.as_ref(),
+        };
+        let is_program = command.is_some();
         let cgroup = match is_program {
             true => Some(self.join(spawn)?),
             false => None,
@@ -815,6 +820,7 @@ impl Init {
             let report_fd = report.as_ref().map(AsRawFd::as_raw_fd);
             let failure = child::run(
                 spawn,
+                command,
                 handed,
                 &self.programs,
                 self.complain.as_raw_fd(),
@@ -841,7 +847,7 @@ impl Init {
             let unit = spawn.unit;
             self.add_or_say(Source::Executed { unit, pid, pipe });
         }
-        if let (Some(ours), Task::Run(command)) = (ours, &spawn.task) {
+        if let (Some(ours), Some(command)) = (ours, command) {
             let rate = spawn.exec.log_rate;
             self.log.journal.set_rate(spawn.group.name.as_str(), rate);
             let program = command.program.rsplit('/').next().unwrap_or_default();

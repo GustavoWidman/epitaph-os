@@ -68,42 +68,52 @@ pub struct Membership {
     pub delegated: Vec<String>,
 }
 
-/// Runs the task of `spawn` in this process. Returns only if it fails.
+/// Runs the task of `spawn` in this process, with the program of `command` if
+/// it takes one. Returns only if it fails.
 pub fn run(
     spawn: &Spawn,
+    command: Option<&Command>,
     mut handed: Handed,
     programs: &Programs,
     complain_fd: RawFd,
     report_fd: Option<RawFd>,
 ) -> Failure {
     let owned = own_descriptors(spawn, &handed, complain_fd, report_fd);
-    let result = owned.and_then(|()| match &spawn.task {
-        Task::Run(command) => join(&mut handed)
-            .and_then(|()| command_line(spawn, command, handed, programs, complain_fd, report_fd))
-            .map(|never| match never {}),
-        Task::Mount {
+    let result = owned.and_then(|()| {
+        if command.is_some() {
+            join(&mut handed)?;
+        }
+        if let Task::Mount {
             what,
             place,
-            kind,
             options,
             directory_mode,
-            remount,
-        } => {
-            let options = match remount {
-                true => format!("{options},remount"),
-                false => {
-                    make_place(what, place, options, *directory_mode);
-                    options.clone()
-                }
-            };
-            mount(what, place, kind, &options, programs)
+            remount: false,
+            ..
+        } = &spawn.task
+        {
+            make_place(what, place, options, *directory_mode);
         }
-        Task::Swapon { what, flags } => {
-            sys::swapon(what, *flags).step(1, || format!("swapon {what}"))
+        if let Some(command) = command {
+            match command_line(spawn, command, handed, programs, complain_fd, report_fd)? {}
         }
-        Task::Swapoff { what } => sys::swapoff(what).step(1, || format!("swapoff {what}")),
-        Task::Unmount { place } => unmount(place).step(32, || format!("unmount {place}")),
-        Task::Remove { paths } => clean(paths),
+        match &spawn.task {
+            Task::Run(_) => unreachable!("a program has a command"),
+            Task::Mount {
+                what,
+                place,
+                kind,
+                options,
+                remount,
+                ..
+            } => mount(what, place, kind, &with_remount(options, *remount)),
+            Task::Swapon { what, flags } => {
+                sys::swapon(what, *flags).step(1, || format!("swapon {what}"))
+            }
+            Task::Swapoff { what } => sys::swapoff(what).step(1, || format!("swapoff {what}")),
+            Task::Unmount { place } => unmount(place).step(32, || format!("unmount {place}")),
+            Task::Remove { paths } => clean(paths),
+        }
     });
     result.err().unwrap_or(Failure {
         status: 0,
@@ -239,33 +249,76 @@ fn delegate(delegated: &[String], (uid, gid): (u32, u32)) -> Result<(), Failure>
     Ok(())
 }
 
-fn mount(
-    what: &str,
-    place: &str,
-    kind: &str,
-    options: &str,
-    programs: &Programs,
-) -> Result<(), Failure> {
-    let doing = || format!("mount {what} on {place}");
-    let direct = unit::mount::options(options).filter(|_| !kind.is_empty() && kind != "auto");
-    let Some(direct) = direct else {
-        // Only the `mount` program knows what to make of these.
-        let program = programs.find_helper("mount", &[]).step(EXEC, doing)?;
-        let mut arguments = vec!["mount", what, place];
-        for (flag, value) in [("-t", kind), ("-o", options)] {
-            if !value.is_empty() {
-                arguments.extend([flag, value]);
-            }
-        }
-        let arguments: Vec<String> = arguments.iter().map(|text| text.to_string()).collect();
-        return Err(execute(&program, &arguments, programs.environment()));
+/// What starts the `mount` program for `task`, if a system call cannot make
+/// that mount, or if its type is one that the kernel does not know and there
+/// is a program for, as for `sshfs`.
+pub fn mount_command(task: &Task, programs: &Programs) -> Option<Command> {
+    let Task::Mount {
+        what,
+        place,
+        kind,
+        options,
+        remount,
+        ..
+    } = task
+    else {
+        return None;
     };
-    for call in direct.calls() {
+    let options = with_remount(options, *remount);
+    // Most types are known, which spares a search for their program.
+    let has_program = || {
+        let find = || programs.find_helper(&format!("mount.{kind}"), &[]);
+        !remount && !is_known(kind) && find().is_ok()
+    };
+    if !unit::mount::needs_program(kind, &options) && !has_program() {
+        return None;
+    }
+    let program = programs.find_helper("mount", &[]);
+    Some(Command {
+        program: program.unwrap_or_else(|_| "mount".to_string()),
+        script: None,
+        standalone: None,
+        arguments: unit::mount::arguments(what, place, kind, &options),
+        ignore_failure: false,
+        shell: false,
+        literal: true,
+        privileges: Privileges::Unit,
+    })
+}
+
+/// Whether the kernel lists the filesystem type `kind`.
+fn is_known(kind: &str) -> bool {
+    fs::read_to_string("/proc/filesystems").is_ok_and(|types| {
+        types
+            .lines()
+            .any(|line| line.split('\t').nth(1) == Some(kind))
+    })
+}
+
+fn with_remount(options: &str, remount: bool) -> Cow<'_, str> {
+    match remount {
+        true => Cow::Owned(format!("{options},remount")),
+        false => Cow::Borrowed(options),
+    }
+}
+
+/// Mounts with the system call.
+fn mount(what: &str, place: &str, kind: &str, options: &str) -> Result<(), Failure> {
+    let options = unit::mount::options(options).unwrap_or_default();
+    for call in options.calls() {
         let (what, kind, data) = match call.full {
-            true => (what, kind, direct.data.as_str()),
+            true => (what, kind, options.data.as_str()),
             false => ("", "", ""),
         };
-        sys::mount(what, place, kind, call.flags as _, data).step(32, doing)?;
+        sys::mount(what, place, kind, call.flags as _, data).map_err(|error| Failure {
+            status: 32,
+            problem: match error.raw_os_error() {
+                Some(libc::ENODEV) => {
+                    format!("mount {place}: there is no filesystem type {kind}")
+                }
+                _ => format!("mount {what} on {place}: {error}"),
+            },
+        })?;
     }
     Ok(())
 }
@@ -395,9 +448,14 @@ fn command_line(
         complaints.without(Namespace::Cgroup, &error);
     }
     let exec = &*exec;
-    // SAFETY: no pointers. It fails only for a group's leader, which a new
-    // process is not.
-    unsafe { libc::setsid() };
+    // An automount point asks for a mount whoever comes to it, but for the
+    // process group of the manager that serves it. `mount` stays in that one,
+    // or it would wait for the mount that it is to make.
+    if !matches!(spawn.task, Task::Mount { .. }) {
+        // SAFETY: no pointers. It fails only for a group's leader, which a new
+        // process is not.
+        unsafe { libc::setsid() };
+    }
 
     let identity = handed.identity.take().unwrap_or_else(|| {
         Err(Failure {

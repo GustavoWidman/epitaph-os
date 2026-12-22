@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use super::service::Outcome;
 use super::{Active, JobResult, Manager, Pid, Role, SpawnWith, State, Task, UnitId, Whom};
-use crate::config::exec::Exec;
+use crate::config::exec::{Exec, Stream};
 use crate::config::service::DEFAULT_TIMEOUT;
 use crate::config::{Body, Load, Unit};
 use crate::load::Files;
@@ -38,6 +38,8 @@ pub(super) struct MountState {
     /// Priority reported by the kernel while a swap area is active.
     pub priority: Option<i32>,
     pub control: Option<Pid>,
+    /// Whether a process ran since the unit's group was given back.
+    ran: bool,
     pub deadline: Option<Usec>,
 }
 
@@ -104,6 +106,11 @@ impl<F: Files> Manager<F> {
         let state = self.mount_state(unit);
         state.phase = phase;
         state.deadline = (timed && timeout != INFINITY).then(|| now.saturating_add(timeout));
+        // The group of a mount may hold the program that serves its files.
+        let is_over = matches!(phase, Phase::Dead | Phase::Failed);
+        if is_over && std::mem::take(&mut state.ran) {
+            self.release_group(unit, Vec::new());
+        }
         self.changed(unit, before, reloaded);
     }
 
@@ -160,10 +167,10 @@ impl<F: Files> Manager<F> {
         if self.active(unit) == Active::Deactivating {
             return;
         }
-        if let Some(pid) = self.mount_state(unit).control {
+        if self.mount_state(unit).control.is_some() {
             // It is still being mounted.
             self.set_mount_phase(unit, Phase::Killing);
-            self.signal(unit, Whom::Process(pid), SIGKILL, Vec::new());
+            self.signal(unit, Whom::All, SIGKILL, Vec::new());
             return;
         }
         let task = match &self.units[unit].unit.body {
@@ -181,7 +188,12 @@ impl<F: Files> Manager<F> {
     }
 
     fn run_mount(&mut self, unit: UnitId, task: Task) {
-        let exec = Rc::new(Exec::default());
+        self.mount_state(unit).ran = true;
+        // What the `mount` program says, or one that it starts.
+        let exec = Rc::new(Exec {
+            stdout: Stream::Journal,
+            ..Exec::default()
+        });
         self.spawn(unit, Role::Control, task, exec, SpawnWith::default());
     }
 
@@ -257,7 +269,6 @@ impl<F: Files> Manager<F> {
     /// Takes the state that the kernel's table gives it.
     fn mount_settled(&mut self, unit: UnitId) {
         self.mount_state(unit).control = None;
-        self.release_group(unit, Vec::new());
         let state = self.mount_state(unit);
         let phase = match (state.present, state.outcome != Outcome::Success) {
             (true, _) => Phase::Mounted,
@@ -300,9 +311,9 @@ impl<F: Files> Manager<F> {
             _ => state.outcome = Outcome::Timeout,
         }
         match (state.phase, state.control) {
-            (Phase::Mounting | Phase::Unmounting, Some(pid)) => {
+            (Phase::Mounting | Phase::Unmounting, Some(_)) => {
                 self.set_mount_phase(unit, Phase::Killing);
-                self.signal(unit, Whom::Process(pid), SIGKILL, Vec::new());
+                self.signal(unit, Whom::All, SIGKILL, Vec::new());
             }
             _ => self.mount_settled(unit),
         }

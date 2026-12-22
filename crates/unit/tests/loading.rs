@@ -925,6 +925,35 @@ fn mount_options_are_flags_or_for_the_filesystem() {
 }
 
 #[test]
+fn some_mounts_need_the_mount_program() {
+    use unit::mount::{arguments, needs_program};
+    for (kind, options) in [
+        ("", ""),
+        ("auto", "ro"),
+        ("ext4", "ro,loop"),
+        ("fuse", "allow_other"),
+        ("fuse.sshfs", ""),
+    ] {
+        assert!(needs_program(kind, options), "{kind} {options}");
+    }
+    // Who mounts a `fuseblk` serves it already, as does who made a mount
+    // whose options change.
+    for (kind, options) in [
+        ("ext4", "ro"),
+        ("none", "bind"),
+        ("fuseblk", ""),
+        ("fuse.sshfs", "ro,remount"),
+    ] {
+        assert!(!needs_program(kind, options), "{kind} {options}");
+    }
+    assert_eq!(
+        arguments("host:", "/net", "fuse.sshfs", "ro"),
+        ["mount", "host:", "/net", "-t", "fuse.sshfs", "-o", "ro"]
+    );
+    assert_eq!(arguments("/a", "/b", "", ""), ["mount", "/a", "/b"]);
+}
+
+#[test]
 fn consoles_get_a_login() {
     let links = generate::getty("tty0 ttyS0\n");
     assert_eq!(links.len(), 1);
