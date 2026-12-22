@@ -4,6 +4,12 @@
 //! them in a virtual machine, where both leave it. So a CPU that was idle
 //! only for moments before watches for word from others for a while, and one
 //! that has something for it then sends no interrupt.
+//!
+//! That takes time of the host's CPU, which a host with more to run than CPUs
+//! gives to others and takes from what the machine does itself. A CPU that
+//! watches sees as much: it stands still for a while. Then all of them halt at
+//! once for a spell. Nor does a CPU watch while its own timer comes first,
+//! which nobody has to send.
 
 use core::{
     hint::spin_loop,
@@ -11,18 +17,29 @@ use core::{
     time::Duration,
 };
 
+use ::sched::Spell;
+
 use super::{on_kick, policy, pressure, schedule, steal, IDLE};
 use crate::{
     arch::{Arch, Cpu, CurrentArch},
     mm::tlb,
     percpu::{self, PerCpu},
-    time,
+    time::{self, Instant},
 };
 
 /// The longest that a CPU watches before it halts.
 const MOST: Duration = Duration::from_micros(200);
 /// How long it watches after the first halt that was shorter than [`MOST`].
 const FIRST: Duration = Duration::from_micros(50);
+
+/// How often a CPU that watches pauses between two looks at the clock.
+const LOOKS_APART: usize = 8;
+/// Between two looks at the clock with interrupts masked. A CPU of its own gets
+/// there in less than a microsecond.
+const STOOD_STILL: Duration = Duration::from_micros(100);
+
+/// When no CPU watches, as the host has other work for its CPUs.
+static HOST_IS_BUSY: Spell = Spell::new();
 
 /// The CPU waits for an interrupt, or is not idle.
 const AWAY: u8 = 0;
@@ -56,7 +73,7 @@ impl Idle {
 
     /// Whether the CPU would hear of something to do at once.
     #[inline]
-    pub(super) fn watches(&self) -> bool {
+    pub(crate) fn watches(&self) -> bool {
         self.state.load(Ordering::Relaxed) & WATCHES != 0
     }
 
@@ -64,30 +81,47 @@ impl Idle {
         Duration::from_nanos(self.patience.load(Ordering::Relaxed).into())
     }
 
-    /// Watches for a while, with interrupts enabled in between. Reports
-    /// whether there is something to do.
-    fn watch(&self) -> bool {
+    /// Watches for a while, with interrupts enabled in between, unless `timer`
+    /// comes by then. Reports whether there is something to do.
+    fn watch(&self, timer: Instant) -> bool {
         let patience = self.patience();
         if patience.is_zero() {
             return false;
         }
-        let end = time::now() + patience;
-        self.state.store(WATCHES, Ordering::Release);
-        CurrentArch::cpu().enable_interrupts();
-        while self.state.load(Ordering::Relaxed) & TOLD == 0 && time::now() < end {
-            spin_loop();
+        let mut now = time::now();
+        let end = now + patience;
+        if timer <= end || HOST_IS_BUSY.is_on(now.as_nanos()) {
+            return false;
         }
-        CurrentArch::cpu().disable_interrupts();
+        self.state.store(WATCHES, Ordering::Release);
+        while self.state.load(Ordering::Relaxed) & TOLD == 0 && now < end {
+            CurrentArch::cpu().enable_interrupts();
+            spin_loop();
+            CurrentArch::cpu().disable_interrupts();
+            // Most of the time passes here, where no handler can take it.
+            let before = time::now();
+            for _ in 0..LOOKS_APART {
+                spin_loop();
+            }
+            now = time::now();
+            if now.saturating_duration_since(before) >= STOOD_STILL {
+                HOST_IS_BUSY.begin(now.as_nanos());
+            }
+        }
         self.state.swap(AWAY, Ordering::AcqRel) & TOLD != 0
     }
 
     /// Halts until an interrupt comes, and learns from how long that took:
     /// a CPU that would have seen the end of it watches longer, and another
-    /// one less.
-    fn halt(&self) {
+    /// one less. One that `timer` ended says nothing about the others.
+    fn halt(&self, timer: Instant) {
         let began = time::now();
         CurrentArch::cpu().wait_for_interrupt();
-        let halted = time::now().saturating_duration_since(began);
+        let now = time::now();
+        if now >= timer {
+            return;
+        }
+        let halted = now.saturating_duration_since(began);
         let patience = self.patience();
         let next = if patience + halted <= MOST {
             (patience * 2).clamp(FIRST, MOST)
@@ -129,7 +163,8 @@ pub fn idle() -> ! {
             continue;
         }
         unclaim(cpu);
-        if cpu.idle.watch() {
+        let timer = cpu.sched.lock().armed;
+        if cpu.idle.watch(timer) {
             on_kick();
             continue;
         }
@@ -142,7 +177,8 @@ pub fn idle() -> ! {
             // Only now, as a short wait for work is no reason to load a root
             // twice. An interrupt that came since is taken by the halt.
             tlb::rest();
-            cpu.idle.halt();
+            let timer = cpu.sched.lock().armed;
+            cpu.idle.halt(timer);
         }
     }
 }
@@ -161,6 +197,18 @@ fn find_work(cpu: &PerCpu) -> bool {
         sched.add(task);
     }
     found
+}
+
+/// Does what a CPU does that the host took while it watched.
+#[cfg(feature = "ktest")]
+pub(crate) fn find_host_busy() {
+    HOST_IS_BUSY.begin(time::now().as_nanos());
+}
+
+/// Whether idle CPUs leave those of the host to others.
+#[cfg(feature = "ktest")]
+pub(crate) fn is_host_busy() -> bool {
+    HOST_IS_BUSY.is_on(time::now().as_nanos())
 }
 
 /// Makes a thread that runs `body`, and returns what queues it on the calling

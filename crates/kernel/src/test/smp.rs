@@ -27,7 +27,7 @@ use crate::{
     percpu::{self, CpuSet},
     profile::Interrupted,
     psi,
-    sched::{self, pressure as source},
+    sched::{self, pressure as source, WaitQueue},
     smp,
     sync::{IrqSpinLock, Own, SpinLock, SplitLock},
     time, uaccess,
@@ -52,6 +52,7 @@ pub(super) const TESTS: &[Test] = &[
     ("passed_lock", passed_lock),
     ("rearmed_watch", rearmed_watch),
     ("late_task", late_task),
+    ("idle_watch", idle_watch),
     ("sampler_waits", sampler_waits),
     ("tlb_shootdown", tlb_shootdown),
     ("barrier_waits", barrier_waits),
@@ -418,6 +419,78 @@ fn late_task() -> TestResult {
         Ok(())
     })?;
     join.wait(1)
+}
+
+/// An idle CPU does not watch for word from others if its own timer comes
+/// first, nor while the host has other work for its CPUs.
+fn idle_watch() -> TestResult {
+    const LONG: Duration = Duration::from_millis(20);
+    /// Less than a CPU watches at least.
+    const NAP: Duration = Duration::from_micros(20);
+    const WAKES: u32 = 0;
+    const NAPS: u32 = 1;
+    const ENDS: u32 = 2;
+
+    let mut online = percpu::online().iter();
+    let (Some(one), Some(two)) = (online.next(), online.next()) else {
+        return Ok(());
+    };
+    let join = Join::new();
+    let shared = Arc::new((AtomicU32::new(WAKES), AtomicU32::new(0), WaitQueue::new()));
+    let sleeper = shared.clone();
+    join.spawn_on(only(two), move || {
+        let (phase, turn, queue) = &*sleeper;
+        let mut last = 0;
+        loop {
+            match phase.load(Ordering::Acquire) {
+                WAKES => {
+                    let next = || Some(turn.load(Ordering::Acquire)).filter(|&turn| turn != last);
+                    last = queue.wait_until(next);
+                }
+                NAPS => {
+                    sched::sleep(NAP);
+                    turn.fetch_add(1, Ordering::Release);
+                }
+                _ => return Ok(()),
+            }
+        }
+    })?;
+    join.spawn_on(only(one), move || {
+        let (phase, turn, queue) = &*shared;
+        let watches = || percpu::get(two).is_some_and(|cpu| cpu.idle.watches());
+        // Wakes the other CPU often enough for it to watch, and reports
+        // whether `is_wrong` held once.
+        let wakes = |is_wrong: &dyn Fn() -> bool| {
+            let end = time::now() + LONG;
+            let mut was_wrong = false;
+            while time::now() < end {
+                turn.fetch_add(1, Ordering::Release);
+                queue.wake_one();
+                was_wrong |= comes_within(2 * NAP, is_wrong);
+            }
+            was_wrong
+        };
+        wakes(&|| false);
+        phase.store(NAPS, Ordering::Release);
+        let start = turn.fetch_add(1, Ordering::Release) + 1;
+        queue.wake_one();
+        let naps = || turn.load(Ordering::Acquire) != start;
+        let naps = comes_within(PATIENCE, naps);
+        let watched = comes_within(LONG, watches);
+        phase.store(WAKES, Ordering::Release);
+        wakes(&|| false);
+        sched::find_host_busy();
+        // One that watches already goes on.
+        sched::sleep(Duration::from_millis(1));
+        let yielded = !wakes(&|| watches() && sched::is_host_busy());
+        phase.store(ENDS, Ordering::Release);
+        turn.fetch_add(1, Ordering::Release);
+        queue.wake_one();
+        check(naps, "the other CPU does not nap")?;
+        check(!watched, "a CPU watched until its own timer came")?;
+        check(yielded, "a CPU watched on a busy host")
+    })?;
+    join.wait(2)
 }
 
 /// Has the calling CPU hold the lock that it makes a change under, from before
