@@ -1,5 +1,5 @@
-//! Absolute differences. Every intermediate fits the 64 bits of a
-//! temporary.
+//! Halving additions and subtractions, and absolute differences. Every
+//! intermediate fits the 64 bits of a temporary.
 
 use super::lanes::{count, get, write};
 use super::*;
@@ -36,6 +36,16 @@ pub(super) fn decode(b: &Builder, i: &Word, dst: u8, x: u8, y: u8) -> Option<()>
     let (width, n) = lanes(i)?;
     let read = |r, k| extended(b, get(b, r, k, width), width, unsigned);
     match opcode {
+        // SHADD, SRHADD, SHSUB and the unsigned forms.
+        0x00 | 0x02 | 0x04 => write(b, dst, width, n, |k| {
+            let (a, c) = (read(x, k), read(y, k));
+            let v = match opcode {
+                0x00 => b.alu(Add, a, c),
+                0x02 => b.alu(Add, b.alu(Add, a, c), Imm(1)),
+                _ => b.alu(Sub, a, c),
+            };
+            b.alu(Sar, v, Imm(1))
+        }),
         // SABD and SABA.
         0x0e | 0x0f => write(b, dst, width, n, |k| {
             let v = difference(b, read(x, k), read(y, k));

@@ -13,12 +13,12 @@ const MISSING: &[&str] = &[
     "cmeq", "cmgt", "cmle", "cmlt", "cmtst", "fabd", "facge", "facgt", "fcvt", "fcvtas", "fcvtau",
     "fcvtl", "fcvtms", "fcvtmu", "fcvtn", "fcvtns", "fcvtnu", "fcvtps", "fcvtpu", "fcvtxn",
     "fmaxnmp", "fmaxnmv", "fmaxp", "fmaxv", "fminnmp", "fminnmv", "fminp", "fminv", "fmulx",
-    "frecpe", "frecps", "frecpx", "frsqrte", "frsqrts", "pmul", "pmull", "rbit", "scvtf", "shadd",
-    "shsub", "sli", "smlal", "smlsl", "smull", "sqabs", "sqdmlal", "sqdmlsl", "sqdmulh", "sqdmull",
-    "sqneg", "sqrdmulh", "sqrshl", "sqrshrn", "sqrshrun", "sqshl", "sqshlu", "sqshrn", "sqshrun",
-    "sqsub", "srhadd", "sri", "srshl", "srshr", "srsra", "sshl", "suqadd", "ucvtf", "uhadd",
-    "uhsub", "umlal", "umlsl", "umull", "uqrshl", "uqrshrn", "uqshl", "uqshrn", "uqsub", "urecpe",
-    "urhadd", "urshl", "urshr", "ursqrte", "ursra", "ushl", "usqadd",
+    "frecpe", "frecps", "frecpx", "frsqrte", "frsqrts", "pmul", "pmull", "rbit", "scvtf", "sli",
+    "smlal", "smlsl", "smull", "sqabs", "sqdmlal", "sqdmlsl", "sqdmulh", "sqdmull", "sqneg",
+    "sqrdmulh", "sqrshl", "sqrshrn", "sqrshrun", "sqshl", "sqshlu", "sqshrn", "sqshrun", "sqsub",
+    "sri", "srshl", "srshr", "srsra", "sshl", "suqadd", "ucvtf", "umlal", "umlsl", "umull",
+    "uqrshl", "uqrshrn", "uqshl", "uqshrn", "uqsub", "urecpe", "urshl", "urshr", "ursqrte",
+    "ursra", "ushl", "usqadd",
 ];
 
 #[test]
