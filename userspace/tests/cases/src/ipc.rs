@@ -54,8 +54,14 @@ pub fn until_asleep(pid: sys::Pid) {
     });
 }
 
-/// How often the only thread of `pid` went to sleep.
+/// How often the only thread of `pid`, which sleeps, went to sleep.
 pub fn naps(pid: sys::Pid) -> u64 {
+    // A thread is shown asleep a moment before it leaves its CPU, and the
+    // kernel counts it only then. Until then `syscall` says that it runs.
+    let call = format!("/proc/{pid}/syscall");
+    until("a child leaving its CPU", || {
+        !fs::read_to_string(&call).is_ok_and(|call| call.starts_with("running"))
+    });
     let path = format!("/proc/{pid}/status");
     let status = must(fs::read_to_string(&path), &path);
     let mut lines = status.lines();
