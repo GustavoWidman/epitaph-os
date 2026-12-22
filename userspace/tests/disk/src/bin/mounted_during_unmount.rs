@@ -7,7 +7,7 @@
 
 use std::fs::{self, File};
 use std::io::Write;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -23,6 +23,7 @@ const DISK: &str = "during-unmount";
 const MAPPED: &str = "/dev/mapper/during-unmount";
 const OTHER_IMAGE: &str = "/during-unmount-other.img";
 const OTHER_ROOT: &str = "/during-unmount-other";
+const SECTOR: usize = 512;
 const SECTORS: u64 = 40 * 2048;
 /// More than a program needs that does not wait.
 const WAITS: Duration = Duration::from_secs(1);
@@ -115,8 +116,53 @@ fn is_mounted() -> bool {
 
 fn make(kind: &str, image: &str) {
     let file = must(File::create(image), "make the image");
-    must(file.set_len(SECTORS * 512), "size the image");
-    run(&format!("mkfs.{kind}"), &["-q", "-F", image]);
+    must(file.set_len(SECTORS * SECTOR as u64), "size the image");
+    match kind {
+        "ext4" => drop(run("mkfs.ext4", &["-q", "-F", image])),
+        _ => must(make_fat(&file), "write the FAT filesystem"),
+    }
+}
+
+/// An empty FAT32 filesystem of `SECTORS`, with a cluster for each sector.
+fn make_fat(image: &File) -> std::io::Result<()> {
+    const RESERVED: u16 = 32;
+    const FAT_SECTORS: u32 = 640;
+    let mut start = [0; 2 * SECTOR];
+    let mut put = |at: usize, bytes: &[u8]| start[at..at + bytes.len()].copy_from_slice(bytes);
+    put(0, b"\xeb\x58\x90EPITAPH ");
+    put(11, &(SECTOR as u16).to_le_bytes());
+    put(13, &[1]);
+    put(14, &RESERVED.to_le_bytes());
+    put(16, &[2]);
+    put(21, &[0xf8]);
+    put(24, &63u16.to_le_bytes());
+    put(26, &255u16.to_le_bytes());
+    put(32, &(SECTORS as u32).to_le_bytes());
+    put(36, &FAT_SECTORS.to_le_bytes());
+    // The root directory, the sector of the free count and the copy of both
+    // sectors.
+    put(44, &2u32.to_le_bytes());
+    put(48, &1u16.to_le_bytes());
+    put(50, &6u16.to_le_bytes());
+    put(64, &[0x80, 0, 0x29]);
+    put(67, b"\x34\x12\x34\x12UNMOUNTED  FAT32   ");
+    put(510, b"\x55\xaa");
+    put(SECTOR, b"RRaA");
+    put(SECTOR + 484, b"rrAa");
+    put(SECTOR + 488, &[0xff; 8]);
+    put(SECTOR + 510, b"\x55\xaa");
+    for sector in [0, 6] {
+        image.write_all_at(&start, sector * SECTOR as u64)?;
+    }
+    let mut entries = Vec::new();
+    for entry in [0x0fff_fff8u32, 0x0fff_ffff, 0x0fff_ffff] {
+        entries.extend(entry.to_le_bytes());
+    }
+    for fat in 0..2 {
+        let at = u64::from(RESERVED) + fat * u64::from(FAT_SECTORS);
+        image.write_all_at(&entries, at * SECTOR as u64)?;
+    }
+    Ok(())
 }
 
 fn contents(byte: u8) -> Vec<u8> {
@@ -249,7 +295,9 @@ fn test(kind: &str) {
     killed(kind);
     refused(kind);
     expect(umount(ROOT, 0), Ok(0), "umount");
-    run("e2fsck", &["-fn", MAPPED]);
+    if kind == "ext4" {
+        run("e2fsck", &["-fn", MAPPED]);
+    }
     mount_it(kind);
     failed(kind, &device);
     expect(umount(ROOT, 0), Ok(0), "umount");
@@ -268,7 +316,9 @@ fn main() {
             for root in [ROOT, OTHER_ROOT] {
                 must(fs::create_dir(root), "mkdir");
             }
-            test("ext4");
+            for kind in ["ext4", "vfat"] {
+                test(kind);
+            }
             for root in [ROOT, OTHER_ROOT] {
                 must(fs::remove_dir(root), "rmdir");
             }
