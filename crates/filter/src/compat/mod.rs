@@ -152,6 +152,17 @@ const FORWARD: u32 = Hook::Forward.bit();
 const OUTPUT: u32 = Hook::Output.bit();
 const POSTROUTING: u32 = Hook::Postrouting.bit();
 
+/// The extensions that only bridges or ARP have, which come before those of the
+/// same name for any family.
+fn particular(family: u8, target: bool) -> &'static [Known] {
+    match (family, target) {
+        (family::BRIDGE, false) => bridge::MATCHES,
+        (family::BRIDGE, true) => bridge::TARGETS,
+        (family::ARP, true) => bridge::ARP,
+        _ => &[],
+    }
+}
+
 fn find(list: &'static [Known], attrs: &Attrs, family: u8) -> Result<(&'static Known, u32, usize)> {
     let name = attrs.string(NAME, LONGEST + 1)?.ok_or(Errno::EINVAL)?;
     let revision = attrs.need32(REVISION)? & 0xff;
@@ -192,7 +203,7 @@ impl Info {
             .protocol
             .is_some_and(|protocol| build.compat != Some((protocol.into(), false)));
         // Only what is registered for ARP works there.
-        let not_of_arp = build.family == family::ARP && known.families != families::ARP;
+        let not_of_arp = build.family == family::ARP && known.families == families::ANY;
         if wrong_table || wrong_protocol || not_of_arp {
             return Err(Errno::EINVAL.into());
         }
@@ -279,8 +290,9 @@ impl Info {
 }
 
 pub fn parse_match(attrs: &Attrs, build: &mut Build) -> Result<Arc<dyn Expression>> {
-    if build.family == family::BRIDGE {
-        return bridge::parse(attrs, build, bridge::MATCHES, false);
+    let particular = particular(build.family, false);
+    if find(particular, attrs, build.family).is_ok() {
+        return bridge::parse(attrs, build, particular, false);
     }
     if attrs.string(NAME, LONGEST + 1)? == Some(b"set") {
         return Ok(Arc::new(set::Rule::parse(
@@ -292,11 +304,9 @@ pub fn parse_match(attrs: &Attrs, build: &mut Build) -> Result<Arc<dyn Expressio
 }
 
 pub fn parse_target(attrs: &Attrs, build: &mut Build) -> Result<Arc<dyn Expression>> {
-    if build.family == family::BRIDGE {
-        return bridge::parse(attrs, build, bridge::TARGETS, true);
-    }
-    if build.family == family::ARP {
-        return bridge::parse(attrs, build, bridge::ARP, true);
+    let particular = particular(build.family, true);
+    if find(particular, attrs, build.family).is_ok() {
+        return bridge::parse(attrs, build, particular, true);
     }
     if attrs.string(NAME, LONGEST + 1)? == Some(b"SET") {
         return Ok(Arc::new(set::Rule::parse(
@@ -304,7 +314,12 @@ pub fn parse_target(attrs: &Attrs, build: &mut Build) -> Result<Arc<dyn Expressi
             build,
         )?));
     }
-    Ok(Arc::new(targets::Target::parse(attrs, build)?))
+    let target = targets::Target::parse(attrs, build)?;
+    // The verdicts of a target for any family are not those of a bridge's.
+    if build.family == family::BRIDGE {
+        return Err(Errno::ENOENT.into());
+    }
+    Ok(Arc::new(target))
 }
 
 /// Answers whether there is an extension with a revision.
@@ -316,14 +331,12 @@ pub fn request(asker: &Asker, message: &Message) -> Result<Answer> {
     }
     let attrs = Attrs::new(rest);
     let target = attrs.need32(IS_TARGET)?;
-    let list = match (body.family, target) {
-        (family::BRIDGE, 0) => bridge::MATCHES,
-        (family::BRIDGE, _) => bridge::TARGETS,
-        (family::ARP, 1) => bridge::ARP,
-        (_, 0) => matches::KNOWN,
+    let list = match target {
+        0 => matches::KNOWN,
         _ => targets::KNOWN,
     };
-    let (known, revision, _) = find(list, &attrs, body.family)?;
+    let (known, revision, _) = find(particular(body.family, target != 0), &attrs, body.family)
+        .or_else(|_| find(list, &attrs, body.family))?;
     let header = Header {
         kind: message_type(SUBSYSTEM, GET),
         flags: 0,

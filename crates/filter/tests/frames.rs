@@ -495,3 +495,89 @@ fn bridge_can_skip_only_when_every_rule_misses_before_any_effect() {
         }
     }
 }
+
+/// What Linux registers for any family is there for bridges as well, behind
+/// what they have of that name.
+#[test]
+fn bridges_have_the_matches_of_any_family() {
+    let mark = |value: u32| [value.to_ne_bytes(), u32::MAX.to_ne_bytes(), [0; 4]].concat();
+    // `ebt_pkttype` has a byte for the type, and `xt_pkttype` a word.
+    let other_host = [3, 0, 0, 0, 0, 0, 0, 0];
+    for (name, revision, info, matches) in [
+        ("mark", 1, mark(0), true),
+        ("mark", 1, mark(7), false),
+        ("comment", 0, vec![0; 256], true),
+        ("pkttype", 0, other_host.to_vec(), true),
+    ] {
+        let mut world = World::new();
+        world.load(
+            &Batch::new(family::BRIDGE)
+                .table()
+                .base("f", "filter", (2, 0), ACCEPT)
+                .rule(
+                    "f",
+                    &[
+                        common::extension("match", name, revision, &info),
+                        verdict(DROP, None),
+                    ],
+                )
+                .end(),
+        );
+        let outcome = frame(&world, family::BRIDGE, Hook::Forward, &Link(2, "in"));
+        assert_eq!(outcome == Outcome::Drop, matches, "{name}");
+    }
+}
+
+#[test]
+fn arp_and_bridges_take_what_works_there() {
+    let mark = [7u32.to_ne_bytes(), u32::MAX.to_ne_bytes()].concat();
+    let zero = [0; 12];
+    for (of, kind, name, revision, info, error) in [
+        (family::ARP, "target", "MARK", 2, &mark[..], None),
+        (family::ARP, "match", "mark", 1, &zero, Some(Errno::EINVAL)),
+        (
+            family::BRIDGE,
+            "target",
+            "MARK",
+            2,
+            &mark,
+            Some(Errno::ENOENT),
+        ),
+        (
+            family::BRIDGE,
+            "match",
+            "length",
+            0,
+            &zero,
+            Some(Errno::ENOENT),
+        ),
+    ] {
+        let batch = Batch::new(of)
+            .table()
+            .base("o", "filter", (1, 0), ACCEPT)
+            .rule("o", &[common::extension(kind, name, revision, info)])
+            .end();
+        let errors = World::new().run(&batch);
+        let found = errors.iter().find_map(|ack| ack.error);
+        assert_eq!(found, error, "{name} in {of}");
+    }
+}
+
+#[test]
+fn arp_packets_take_a_mark() {
+    let mut world = World::new();
+    let mark = [7u32.to_ne_bytes(), u32::MAX.to_ne_bytes()].concat();
+    world.load(
+        &Batch::new(family::ARP)
+            .table()
+            .base("o", "filter", (1, 0), ACCEPT)
+            .rule("o", &[common::extension("target", "MARK", 2, &mark)])
+            .rule(
+                "o",
+                &[meta(3), equals(&7u32.to_ne_bytes()), verdict(DROP, None)],
+            )
+            .end(),
+    );
+    let outcome = frame(&world, family::ARP, Hook::Output, &Link(2, "in"));
+    assert_eq!(outcome, Outcome::Drop);
+}

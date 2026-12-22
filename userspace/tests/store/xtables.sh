@@ -117,6 +117,7 @@ forbids -t nat -A OUTPUT -j redirect
 forbids -t nat -A PREROUTING -j snat --to-source 02:00:00:00:00:01
 forbids -t nat -A PREROUTING -j arpreply --arpreply-mac 02:00:00:00:00:01
 takes arptables-nft -A OUTPUT -j mangle --mangle-ip-s 192.0.2.1
+takes arptables-nft -A OUTPUT -j MARK --set-mark 7
 
 # A mark saved to a connection comes back from it.
 ip netns add marks

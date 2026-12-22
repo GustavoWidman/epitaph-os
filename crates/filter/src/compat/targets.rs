@@ -52,7 +52,7 @@ pub static KNOWN: &[Known] = &[
         .hooks(DESTINATION_HOOKS),
     known("LOG", &[(0, 32)]).of(families::IP),
     known("NFLOG", &[(0, 76)]).of(families::IP),
-    known("MARK", &[(2, 8)]).of(families::IP),
+    known("MARK", &[(2, 8)]).of(families::IP | families::ARP),
     // Those of IPv6 have the longer struct under the same revision.
     known("MASQUERADE", &[(0, V4_RANGE)])
         .of(families::IPV4)
