@@ -34,6 +34,9 @@ pub fn datagram_queues() {
     }
 }
 
+/// Where a kernel that started through UEFI has the firmware's variables.
+const VARIABLES: &str = "/sys/firmware/efi/efivars";
+
 /// Mounts what the kernel offers, unless it is there already.
 pub fn mount_kernel_filesystems() -> Vec<String> {
     use libc::{MS_NODEV, MS_NOEXEC, MS_NOSUID, MS_STRICTATIME};
@@ -79,6 +82,10 @@ pub fn mount_kernel_filesystems() -> Vec<String> {
         if let Err(error) = mounted {
             problems.push(format!("cannot mount {kind} on {place}: {error}"));
         }
+    }
+    // The firmware may have no variables that a system can read.
+    if Path::new(VARIABLES).is_dir() && !is_mount_point(VARIABLES) {
+        let _ = sys::mount("efivarfs", VARIABLES, "efivarfs", safe, "");
     }
     problems
 }
