@@ -1,6 +1,7 @@
 //! `RWF_NOWAIT` on the ext4 root: a read of what the page cache has gets it,
 //! one of what it does not have fails with `EAGAIN` but has the disk read
-//! it, so that it can be had soon after, and `O_DIRECT` goes to the disk.
+//! it, so that it can be had soon after. One with `O_DIRECT` goes to the disk
+//! and waits for it.
 
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
@@ -34,14 +35,16 @@ fn check(buf: &[u8], offset: u64) {
     expect(right, true, "the bytes it read are the file's");
 }
 
+fn forget_all() {
+    let dropped = std::fs::write("/proc/sys/vm/drop_caches", "3");
+    must(dropped, "drop_caches");
+}
+
 fn main() {
     let file = must(File::open(RANDOM_PATH), "open");
     let random = [file.as_raw_fd() as u64, 0, 0, POSIX_FADV_RANDOM];
     must(call(Sys::fadvise64, random), "fadvise64");
-    must(
-        std::fs::write("/proc/sys/vm/drop_caches", "3"),
-        "drop_caches",
-    );
+    forget_all();
     let mut buf = Aligned::new(BLOCK);
     let mut cold = 0;
     while_busy(|| {
@@ -73,12 +76,13 @@ fn main() {
         options.read(true).custom_flags(O_DIRECT).open(RANDOM_PATH),
         "open with O_DIRECT",
     );
-    buf.fill(0);
-    let offset = STRIDE + BLOCK as u64;
-    expect(
-        read(&direct, &mut buf, offset),
-        Ok(BLOCK as u64),
-        "O_DIRECT",
-    );
-    check(&buf, offset);
+    forget_all();
+    while_busy(|| {
+        for offset in (0..BLOCKS).map(|block| block * STRIDE + STRIDE / 2) {
+            buf.fill(0);
+            let got = read(&direct, &mut buf, offset);
+            expect(got, Ok(BLOCK as u64), "O_DIRECT");
+            check(&buf, offset);
+        }
+    });
 }
