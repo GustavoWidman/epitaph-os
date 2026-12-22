@@ -137,8 +137,14 @@ impl<F: Files> Manager<F> {
         lenient: bool,
     ) -> Result<JobId, Refusal> {
         let mut plan = Plan::default();
-        let alone = mode == JobMode::IgnoreDependencies;
+        let alone = matches!(
+            mode,
+            JobMode::IgnoreDependencies | JobMode::IgnoreRequirements
+        );
         self.pull(&mut plan, unit, kind, None, alone)?;
+        if mode == JobMode::RestartDependencies && kind == JobKind::Start {
+            self.stop_dependents(&mut plan, 0)?;
+        }
         if !alone {
             self.pass_on_stops(&mut plan)?;
         }
@@ -178,7 +184,7 @@ impl<F: Files> Manager<F> {
         }
         self.check_installed(&plan, mode)?;
 
-        if mode == JobMode::Isolate {
+        if matches!(mode, JobMode::Isolate | JobMode::Flush) {
             let stale: Vec<JobId> = self
                 .jobs
                 .iter()
@@ -191,11 +197,12 @@ impl<F: Files> Manager<F> {
             }
         }
         let irreversible = mode == JobMode::ReplaceIrreversibly;
+        let ignore_order = mode == JobMode::IgnoreDependencies;
         // The first job is the anchor. It survives both redundancy
         // passes and takes precedence when several jobs merge.
         let mut install = |index: usize| {
             let job = &plan.jobs[index];
-            self.install(job.id, job.unit, job.kind, irreversible, alone)
+            self.install(job.id, job.unit, job.kind, irreversible, ignore_order)
         };
         let anchor = install(0);
         for job in plan.live().skip(1) {
@@ -277,24 +284,8 @@ impl<F: Files> Manager<F> {
                 self.pull(plan, other, JobKind::Stop, link(false, false), false)?;
             }
         }
-        if matches!(kind, JobKind::Stop | JobKind::Restart) {
-            let deps = [
-                Dep::RequiredBy,
-                Dep::RequisiteOf,
-                Dep::BoundBy,
-                Dep::ConsistsOf,
-            ];
-            for other in self.related(unit, &deps) {
-                let active = self.active(other);
-                let ends = active.is_down() || active == super::Active::Deactivating;
-                // Restarting leaves alone what is down or on its way there.
-                let kind = match kind {
-                    JobKind::Restart if ends => continue,
-                    JobKind::Restart => JobKind::Restart,
-                    _ => JobKind::Stop,
-                };
-                self.pull(plan, other, kind, link(true, false), false)?;
-            }
+        if kind.is_stop() {
+            self.stop_dependents(plan, job)?;
         }
         if kind == JobKind::Reload {
             for other in self.related(unit, &[Dep::PropagatesReloadTo]) {
@@ -305,6 +296,35 @@ impl<F: Files> Manager<F> {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Stops what cannot be without the unit of `job`, or restarts it unless
+    /// the unit stops for good.
+    fn stop_dependents(&mut self, plan: &mut Plan, job: usize) -> Result<(), Refusal> {
+        let deps = [
+            Dep::RequiredBy,
+            Dep::RequisiteOf,
+            Dep::BoundBy,
+            Dep::ConsistsOf,
+        ];
+        let Planned { unit, kind, .. } = plan.jobs[job];
+        for other in self.related(unit, &deps) {
+            let active = self.active(other);
+            let ends = active.is_down() || active == super::Active::Deactivating;
+            // Restarting leaves alone what is down or on its way there.
+            let kind = match kind {
+                JobKind::Stop => JobKind::Stop,
+                _ if ends => continue,
+                _ => JobKind::Restart,
+            };
+            let link = Link {
+                from: job,
+                matters: true,
+                conflict: false,
+            };
+            self.pull(plan, other, kind, Some(link), false)?;
         }
         Ok(())
     }

@@ -1198,3 +1198,49 @@ fn a_stop_is_passed_on_from_a_unit_that_ends_or_restarts() {
         world.assert_idle();
     }
 }
+
+#[test]
+fn a_job_mode_says_what_becomes_of_the_rest() {
+    let units = [
+        (
+            "a.service",
+            &*service("Requires=b.service\nAfter=b.service", "/daemon a"),
+        ),
+        ("b.service", &service("", "/daemon b")),
+        ("c.service", &service("After=d.service", "/daemon c")),
+        ("d.service", &slow("", "d")),
+    ];
+    let mut world = World::new(&units);
+    world.start("d.service");
+    world.start("c.service");
+    world.request(Request::Start, "a.service", JobMode::Flush);
+    assert_eq!(world.state("a.service"), "active (running)");
+    world.pass(2.0);
+    assert_eq!(
+        world.state("c.service"),
+        "inactive (dead)",
+        "it was flushed"
+    );
+
+    let mut world = World::new(&units);
+    world.request(Request::Start, "a.service", JobMode::IgnoreRequirements);
+    assert_eq!(world.started, ["a.service: /daemon a"]);
+    world.start("d.service");
+    world.request(Request::Start, "c.service", JobMode::IgnoreRequirements);
+    assert_eq!(
+        world.state("c.service"),
+        "inactive (dead)",
+        "the order holds"
+    );
+    // The same job once more, without the order.
+    world.request(Request::Start, "c.service", JobMode::IgnoreDependencies);
+    assert_eq!(world.state("c.service"), "active (running)");
+
+    let mut world = World::new(&units);
+    world.start("a.service");
+    world.exit("b.service", Exit::SUCCESS);
+    world.started.clear();
+    world.request(Request::Start, "b.service", JobMode::RestartDependencies);
+    world.assert_order(&["b.service: /daemon b", "a.service: /daemon a"]);
+    world.assert_idle();
+}
