@@ -75,3 +75,50 @@ systemctl stop upper.service
 rm -rf /run/kept /run/elsewhere /run/roots
 (cd /run/systemd/system && rm upper.service lower.service linked.service)
 systemctl daemon-reload
+
+# A service does not start with a directory behind a user's link, or behind
+# any link in a user's directory. What the link leads to is not moved, given
+# away or written to on the way there, whichever setting asks for it.
+scene() {
+    rm -rf /var/lib/kept /var/lib/shared /var/lib/mine /var/lib/private/shared
+    mkdir -p /var/lib/kept/old /var/lib/shared /var/lib/private/shared/way/link
+    chmod 700 /var/lib/private
+    echo it > /var/lib/kept/old/file
+    ln -s /var/lib/private/shared/way/link /var/lib/kept/link
+    ln -s /var/lib/kept /var/lib/shared/way
+    chown user /var/lib/shared
+    chown -h "$1" /var/lib/shared/way
+}
+kept() {
+    find /var/lib/kept -exec stat -c '%n %F %U %a' {} + | sort
+}
+problems=
+attempt() {
+    scene "$1"
+    before=$(kept)
+    said=$(as_service "$2" :)
+    case $said in
+    "status "*) ;;
+    *) problems="$problems
+started by way of $1's link with $2: $said" ;;
+    esac
+    [ "$(kept)" = "$before" ] || problems="$problems
+changed by way of $1's link with $2: $(kept)"
+}
+for owner in user root; do
+    attempt $owner 'User=user
+StateDirectory=shared/way/old'
+    attempt $owner 'DynamicUser=yes
+StateDirectory=shared/way/old'
+    attempt $owner 'DynamicUser=yes
+StateDirectory=shared/way/new'
+    attempt $owner 'User=user
+StateDirectory=shared/way/link'
+    attempt $owner 'User=user
+StateDirectory=mine:shared/way/new'
+    attempt $owner 'User=user
+PrivateTmp=yes
+StateDirectory=mine:shared/way/new'
+done
+[ -z "$problems" ] || fail "$problems"
+rm -rf /var/lib/kept /var/lib/shared /var/lib/mine /var/lib/private/shared

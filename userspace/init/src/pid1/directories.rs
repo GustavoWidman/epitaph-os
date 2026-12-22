@@ -16,7 +16,7 @@ use unit::words::Environment;
 
 use super::failure::{Failure, Step, CREDENTIALS};
 use super::stage::make_link;
-use crate::held::{self, Trust};
+use crate::held::{self, Place, Trust};
 use crate::sys;
 
 /// Where the credentials of a unit are.
@@ -99,27 +99,45 @@ fn hide(path: &str) -> io::Result<()> {
 /// Moves a directory that a service has from a time without `DynamicUser=` to
 /// where it belongs with it.
 fn settle(public: &str, private: &str) -> io::Result<()> {
-    let is_directory = fs::symlink_metadata(public).is_ok_and(|found| found.is_dir());
-    if !is_directory || fs::symlink_metadata(private).is_ok() {
+    let Some(public) = place(public)? else {
+        return Ok(());
+    };
+    if !fs::symlink_metadata(&public.path).is_ok_and(|found| found.is_dir()) {
         return Ok(());
     }
-    if let Some((parent, _)) = private.rsplit_once('/') {
-        make_directories(parent)?;
+    let private = Place::find(Path::new(private), Some(0o755), Trust::Root)?;
+    if fs::symlink_metadata(&private.path).is_ok() {
+        return Ok(());
     }
-    fs::rename(public, private)
+    fs::rename(&public.path, &private.path)
 }
 
 /// The other way round.
 fn unsettle(public: &str, private: &str) -> io::Result<()> {
-    if fs::read_link(public).is_err() {
+    let Some(public) = place(public)? else {
+        return Ok(());
+    };
+    if fs::read_link(&public.path).is_err() {
         return Ok(());
     }
-    match (fs::canonicalize(public), fs::canonicalize(private)) {
-        (Ok(target), Ok(private)) if target == private => {
-            fs::remove_file(public)?;
-            fs::rename(private, public)
+    let Some(private) = place(private)? else {
+        return Ok(());
+    };
+    let target = fs::metadata(&public.path);
+    match (target, fs::symlink_metadata(&private.path)) {
+        (Ok(target), Ok(found)) if (target.dev(), target.ino()) == (found.dev(), found.ino()) => {
+            fs::remove_file(&public.path)?;
+            fs::rename(&private.path, &public.path)
         }
         _ => Ok(()),
+    }
+}
+
+/// Finds the directory `path` is in, if it is there.
+fn place(path: &str) -> io::Result<Option<Place>> {
+    match Place::find(Path::new(path), None, Trust::Root) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        found => found.map(Some),
     }
 }
 
