@@ -6,9 +6,11 @@ use alloc::{sync::Arc, vec::Vec};
 use core::{
     hint::spin_loop,
     ptr,
-    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
+
+use order::store_first;
 
 use super::{check, sched::Join, Test, TestResult};
 use crate::{
@@ -43,6 +45,7 @@ pub(super) const TESTS: &[Test] = &[
     ("failed_try", failed_try),
     ("locked_counter", locked_counter),
     ("split_lock", split_lock),
+    ("store_then_look", store_then_look),
     ("tlb_shootdown", tlb_shootdown),
     ("barrier_waits", barrier_waits),
     ("root_in_use", root_in_use),
@@ -207,6 +210,67 @@ fn split_lock() -> TestResult {
         alone.0 + left == online.len() as u64 * INCREMENTS,
         "what CPUs noted or counted was lost",
     )
+}
+
+/// What the two CPUs of [`never_both_miss`] store, each in a cache line of
+/// its own.
+#[derive(Default)]
+struct Stored {
+    words: [Apart; 2],
+}
+
+#[derive(Default)]
+#[repr(align(128))]
+struct Apart(AtomicU32);
+
+/// Two CPUs do `looks` at the same time, again and again. Each stores the
+/// number of the round and reports whether it missed what the other stored.
+/// Never may both.
+fn never_both_miss(looks: [fn(&Stored, u32) -> bool; 2]) -> TestResult {
+    const ROUNDS: u32 = 100_000;
+    #[derive(Default)]
+    struct Side {
+        ready: Apart,
+        missed: Apart,
+        done: Apart,
+    }
+    let mut online = percpu::online().iter();
+    let (Some(one), Some(two)) = (online.next(), online.next()) else {
+        return Ok(());
+    };
+    let shared = Arc::new(([Side::default(), Side::default()], Stored::default()));
+    let join = Join::new();
+    for (own, cpu) in [one, two].into_iter().enumerate() {
+        let shared = shared.clone();
+        join.spawn_on(only(cpu), move || {
+            let (sides, stored) = &*shared;
+            let (look, own, other) = (looks[own], &sides[own], &sides[1 - own]);
+            let comes_to = |word: &Apart, round| {
+                let is_there = spin_until(|| word.0.load(Ordering::Acquire) >= round);
+                check(is_there, "the other CPU does not go on")
+            };
+            for round in 1..=ROUNDS {
+                own.ready.0.store(round, Ordering::Release);
+                comes_to(&other.ready, round)?;
+                let missed = look(stored, round);
+                own.missed.0.store(missed.into(), Ordering::Relaxed);
+                own.done.0.store(round, Ordering::Release);
+                comes_to(&other.done, round)?;
+                let both = missed && other.missed.0.load(Ordering::Relaxed) == 1;
+                check(!both, "two CPUs missed what the other stored")?;
+            }
+            Ok(())
+        })?;
+    }
+    join.wait(2)
+}
+
+fn store_then_look() -> TestResult {
+    fn look<const OWN: usize>(stored: &Stored, round: u32) -> bool {
+        store_first(&stored.words[OWN].0, round);
+        stored.words[1 - OWN].0.load(Ordering::Acquire) < round
+    }
+    never_both_miss([look::<0>, look::<1>])
 }
 
 /// A lock that is held stays so, whoever fails to take it.
