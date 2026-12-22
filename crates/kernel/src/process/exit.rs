@@ -14,7 +14,7 @@ use super::{
     alarm::Setting,
     coredump, current, release,
     signal::{self, CLD_DUMPED, CLD_EXITED, CLD_KILLED, SIG_IGN},
-    trace, work, ExitStatus, Life, Pid, Process,
+    trace, work, ExitStatus, Family, Life, Pid, Process,
 };
 use crate::{fatal, futex, log, mm::user, sched, terminal::job, uring};
 
@@ -199,6 +199,16 @@ impl Process {
         let place = family.children.iter().position(ended)?;
         Some(family.children.remove(place))
     }
+
+    /// What `parent` hears when the process, whose `family` that is in, ends.
+    /// A parent that runs another program since it chose a signal may have
+    /// privileges that whoever chose it has not, and hears the usual one.
+    fn exit_signal(&self, family: &Family, parent: &Process) -> Option<Signal> {
+        match parent.execs.load(Ordering::Acquire) == family.parent_execs {
+            true => family.exit_signal,
+            false => (!self.autoreap).then_some(Signal::SIGCHLD),
+        }
+    }
 }
 
 /// The last thread of `process` has gone: hands its children on, gives its
@@ -274,13 +284,14 @@ fn become_zombie(process: &Arc<Process>, status: ExitStatus) {
         // sees that the process has ended.
         let family = process.family.lock();
         let parent = family.parent.upgrade();
+        let exit_signal = (parent.as_ref()).and_then(|parent| process.exit_signal(&family, parent));
         let mut state = process.state.lock();
         let tracer = state.tracer.as_ref().and_then(|tracer| tracer.upgrade());
         state.alone = tracer.is_none()
             && (process.autoreap
-                || (parent.as_ref()).is_some_and(|parent| ends_alone(parent, family.exit_signal)));
+                || (parent.as_ref()).is_some_and(|parent| ends_alone(parent, exit_signal)));
         state.life = Life::Zombie(status);
-        (parent, family.exit_signal, tracer)
+        (parent, exit_signal, tracer)
     };
     process.ended.notify(PollEvents::IN | PollEvents::RDNORM);
     match (tracer, parent) {
@@ -306,10 +317,11 @@ pub(super) fn tell_parent(process: &Arc<Process>) {
     let (parent, exit_signal) = {
         let family = process.family.lock();
         let parent = family.parent.upgrade();
+        let exit_signal = (parent.as_ref()).and_then(|parent| process.exit_signal(&family, parent));
         let alone = process.autoreap
-            || (parent.as_ref()).is_some_and(|parent| ends_alone(parent, family.exit_signal));
+            || (parent.as_ref()).is_some_and(|parent| ends_alone(parent, exit_signal));
         process.state.lock().alone = alone;
-        (parent, family.exit_signal)
+        (parent, exit_signal)
     };
     match parent {
         Some(parent) => tell(&parent, process, exit_signal, status),

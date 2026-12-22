@@ -488,6 +488,8 @@ struct Family {
     /// What the parent hears when the process ends: the low byte of the
     /// `clone` flags, usually `SIGCHLD`.
     exit_signal: Option<Signal>,
+    /// How many programs the parent had run when it chose that.
+    parent_execs: u64,
     /// Living children and zombies nobody has reaped. Whoever takes a zombie
     /// out reaps it, which makes it one alone.
     children: Vec<Arc<Process>>,
@@ -581,9 +583,9 @@ pub struct Process {
     serial: AtomicU64,
     /// What `prctl` sets.
     pub controls: Controls,
-    /// Whether it runs a program of its own rather than that of who made
-    /// it, who may then move it to another process group no more.
-    pub did_exec: AtomicBool,
+    /// How many programs it has run since it was made. After the first, who
+    /// made it may move it to another process group no more.
+    execs: AtomicU64,
     /// Whether it ends before others when memory runs out.
     pub oom: Preference,
     alarm: Alarm,
@@ -602,6 +604,7 @@ struct Birth {
     parent: Weak<Process>,
     mother: Weak<Task>,
     exit_signal: Option<Signal>,
+    parent_execs: u64,
     group: Group,
     cred: Arc<Cred>,
     program_ns: UserNs,
@@ -650,6 +653,7 @@ impl Process {
             parent,
             mother,
             exit_signal,
+            parent_execs,
             group,
             cred,
             program_ns,
@@ -670,6 +674,7 @@ impl Process {
             family: IrqSpinLock::new(Family {
                 parent,
                 exit_signal,
+                parent_execs,
                 children: Vec::new(),
                 tracees: Vec::new(),
                 closed: false,
@@ -711,7 +716,7 @@ impl Process {
             ended: Head::new(),
             serial: AtomicU64::new(0),
             controls: Controls::default(),
-            did_exec: AtomicBool::new(false),
+            execs: AtomicU64::new(0),
             oom: Preference::default(),
             alarm: Alarm::default(),
             timers: Timers::default(),
@@ -888,6 +893,11 @@ impl Process {
         !self.state.lock().lingering.is_empty()
     }
 
+    /// Whether it runs a program of its own rather than that of who made it.
+    pub fn did_exec(&self) -> bool {
+        self.execs.load(Ordering::Relaxed) != 0
+    }
+
     /// Whether the parent hears of the end with the usual `SIGCHLD`.
     fn has_usual_signal(&self) -> bool {
         self.family.lock().exit_signal == Some(Signal::SIGCHLD)
@@ -915,7 +925,7 @@ impl Process {
 
         let state = self.state.lock();
         let mut flags = 0;
-        if tid != self.pid() || !self.did_exec.load(Ordering::Relaxed) {
+        if tid != self.pid() || !self.did_exec() {
             flags |= PF_FORKNOEXEC;
         }
         if state.dump_writer == Some(tid) {

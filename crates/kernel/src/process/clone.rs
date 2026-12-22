@@ -222,12 +222,13 @@ pub fn clone(frame: &mut TrapFrame, mut args: CloneArgs) -> Result<Pid, Errno> {
         if args.has(CloneFlags::CLONE_CLEAR_SIGHAND) {
             handlers.reset_caught();
         }
-        let (family_parent, exit_signal) = if args.has(CloneFlags::CLONE_PARENT) {
-            let grandparent = parent.parent().ok_or(Errno::EINVAL)?;
-            (grandparent, parent.family.lock().exit_signal)
+        let (family_parent, exit_signal, parent_execs) = if args.has(CloneFlags::CLONE_PARENT) {
+            let family = parent.family.lock();
+            let grandparent = family.parent.upgrade().ok_or(Errno::EINVAL)?;
+            (grandparent, family.exit_signal, family.parent_execs)
         } else {
             let signal = (args.exit_signal != 0).then_some(Signal(args.exit_signal as u32));
-            (parent.clone(), signal)
+            (parent.clone(), signal, parent.execs.load(Ordering::Relaxed))
         };
         let mother = if args.has(CloneFlags::CLONE_PARENT) {
             parent.mother.lock().clone()
@@ -239,6 +240,7 @@ pub fn clone(frame: &mut TrapFrame, mut args: CloneArgs) -> Result<Pid, Errno> {
             parent: Arc::downgrade(&family_parent),
             mother,
             exit_signal,
+            parent_execs,
             group: parent.group(),
             cred: cred.clone(),
             program_ns: parent.program_ns.lock().clone(),
@@ -437,7 +439,11 @@ fn join_family(child: &Arc<Process>, mut parent: Arc<Process>, caller: &Arc<Proc
         }
         core::hint::spin_loop();
         if let Some(next) = caller.parent() {
-            child.set_parent(&mut child.family.lock(), &next);
+            let mut family = child.family.lock();
+            child.set_parent(&mut family, &next);
+            // The caller has that from its new parent, too.
+            family.exit_signal = (!child.autoreap).then_some(Signal::SIGCHLD);
+            drop(family);
             parent = next;
         }
     }

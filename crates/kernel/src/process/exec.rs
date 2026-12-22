@@ -62,6 +62,9 @@ pub fn execve(
 
     process.delete_timers();
 
+    // Before the program has its privileges, as its children may have been
+    // made to end with any signal.
+    process.execs.fetch_add(1, Ordering::Release);
     let old = thread.cred();
     let gained = old.changes_identity(&cred);
     // Another thread may have spread its filter to this one, and
@@ -117,7 +120,6 @@ pub fn execve(
         .own_files(|files| Ok(files.fork()))
         .expect("no descriptor ceiling");
     process.state.lock().randomized = randomized;
-    process.did_exec.store(true, Ordering::Relaxed);
     thread.files().close_on_exec();
     // Not before what the old program kept to itself is gone.
     if readable {
