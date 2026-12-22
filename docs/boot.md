@@ -22,7 +22,7 @@ An `options` line in `epitaph.conf` is the kernel's command line, which `/proc/c
 
 With `epitaph.trial=SECONDS` the machine resets that long after the kernel started, unless someone confirms the boot. Use it with an entry that the boot loader takes for one boot only, as `bootctl set-oneshot` arranges. If the machine cannot be reached, it goes back by itself to the system it ran before.
 
-`/proc/sys/kernel/epitaph_trial` holds the seconds that are left, rounded up, and 0 on a boot without a limit. Write 0 to it to keep the system running, or a number of seconds to start over from there.
+`/proc/sys/kernel/epitaph_trial` holds the seconds that are left, rounded up, and 0 on a boot without a limit. Write 0 to it to keep the system running, or a number of seconds to start over from there. That takes `CAP_SYS_ADMIN` outside every user namespace.
 
 The timer interrupt resets the machine, so a hung PID 1 or a CPU that never leaves a program does not prevent it. Every CPU sets its timer as soon as it has one, before the kernel looks for devices or starts a task, so a driver that hangs at boot does not prevent it either, nor does one CPU that hangs with interrupts masked. A CPU that waits for a lock or for another CPU with its interrupts masked looks at the time itself, so the reset comes even if all of them wait like that. Only another kind of endless loop with interrupts masked, on every CPU at once, is out of reach. The reset syncs no file system, like a power cut. To stop services cleanly, reboot before the time is up.
 
