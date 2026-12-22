@@ -1322,6 +1322,8 @@ impl Init {
                     },
                 );
                 client.answer(&reply);
+                // What it loaded to look at goes again.
+                self.events.push_back(Event::Tick);
             }
             Call::Jobs {
                 request,

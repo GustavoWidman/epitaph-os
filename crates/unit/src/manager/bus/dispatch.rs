@@ -201,7 +201,13 @@ impl<F: Files> Manager<F> {
     /// Release the peer's unit references and interest in jobs. The next
     /// event collects units whose last reference disappeared.
     pub fn disconnect(&mut self, client: u64) {
-        self.references.retain(|&(_, owner), _| owner != client);
+        let suspects = &mut self.suspects;
+        self.references.retain(|&(unit, owner), _| {
+            if owner == client {
+                suspects.insert(unit);
+            }
+            owner != client
+        });
         for job in self.jobs.values_mut() {
             job.requesters.retain(|id| *id != client);
         }
@@ -237,7 +243,7 @@ impl<F: Files> Manager<F> {
         } else if let Some(id) = parse_job_path(path) {
             self.jobs.contains_key(&id).then_some(Object::Job(id))
         } else {
-            parse_unit_path(path).map(|name| Object::Unit(self.look_up(&name)))
+            parse_unit_path(path).map(|name| Object::Unit(self.ask(&name)))
         };
         let Some(object) = object else {
             if text == "/org/freedesktop/DBus" {
@@ -385,7 +391,7 @@ impl<F: Files> Manager<F> {
                 let name = self.bus_name(caller, name, method)?;
                 let id = match method {
                     "GetUnit" => self.loaded(&name)?,
-                    "LoadUnit" => self.look_up(&name),
+                    "LoadUnit" => self.ask(&name),
                     _ => {
                         // Scopes can only be created with StartTransientUnit.
                         // A runtime may stop one after its last process left.
@@ -553,7 +559,7 @@ impl<F: Files> Manager<F> {
                 return Err(invalid());
             };
             if let Some(name) = Name::parse(name) {
-                let id = self.look_up(&name);
+                let id = self.ask(&name);
                 units.push(self.unit_row(id));
             }
         }

@@ -411,7 +411,7 @@ impl Query {
                 continue;
             }
             match unit_name(pattern) {
-                Ok(name) => units.push(manager.look_up(&name)),
+                Ok(name) => units.push(manager.ask(&name)),
                 Err(problem) => {
                     let _ = writeln!(reply.err, "{problem}");
                     reply.status = 1;
@@ -623,7 +623,7 @@ impl Query {
     fn list_dependencies<F: Files>(&self, manager: &mut Manager<F>) -> Reply {
         let mut reply = Reply::default();
         let units = match self.patterns.is_empty() {
-            true => vec![manager.look_up(&Name::new("default.target"))],
+            true => vec![manager.ask(&Name::new("default.target"))],
             false => self.units(manager, &mut reply),
         };
         for unit in units {

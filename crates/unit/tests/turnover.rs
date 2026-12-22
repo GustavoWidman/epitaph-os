@@ -63,7 +63,10 @@ fn accepted_connections_leave_nothing_behind() {
         for _ in 0..connections {
             world.pass(0.02);
             world.connect("echo.socket");
-            let daemon = world.processes.last().expect("the instance runs").pid;
+            let daemon = (world.processes.iter())
+                .find(|process| process.name.starts_with("echo"))
+                .expect("the instance runs")
+                .pid;
             world.exit_pid(daemon, Exit::SUCCESS);
             forget_records(&mut world);
         }
@@ -85,7 +88,11 @@ fn an_exit_after_its_unit_is_gone_does_not_reach_the_next_one() {
         ),
         (
             "echo@.service",
-            "[Unit]\nDefaultDependencies=no\n[Service]\nExecStart=/daemon",
+            "[Unit]\nDefaultDependencies=no\nWants=helper@%i.service\n[Service]\nExecStart=/daemon",
+        ),
+        (
+            "helper@.service",
+            "[Unit]\nDefaultDependencies=no\n[Service]\nType=oneshot\nExecStart=/true",
         ),
     ]);
     world.start("echo.socket");

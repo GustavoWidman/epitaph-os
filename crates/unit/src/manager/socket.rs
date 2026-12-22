@@ -502,7 +502,7 @@ impl<F: Files> Manager<F> {
         if accept {
             let ended = down && self.units[service].job.is_none();
             if ended {
-                self.forget(service);
+                self.forget(&[service].into());
                 let state = self.socket_state(unit);
                 state.connections = state.connections.saturating_sub(1);
                 state.peers.remove(&service);

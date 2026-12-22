@@ -1,7 +1,7 @@
 //! Loading pending unit files, client references and the lifetime of
 //! transient units. The supervisor owns the files after each event.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 
 use super::bus::{Settings, Transient};
 use super::{Action, Active, Event, JobId, Manager, Refusal, Request, State};
@@ -136,61 +136,10 @@ impl<F: Files> Manager<F> {
             *count -= 1;
             if *count == 0 {
                 self.references.remove(&key);
+                self.suspects.insert(id);
             }
         }
         Ok(())
-    }
-
-    pub(super) fn collect_transient(&mut self) {
-        if self.transient.is_empty() {
-            return;
-        }
-        let mut dead = BTreeSet::new();
-        for &id in &self.transient {
-            let active = self.active(id);
-            let entry = &mut self.units[id];
-            if entry.job.is_some() || entry.nop_job.is_some() || !active.is_down() {
-                continue;
-            }
-            // An automatic restart is still activating, and an explicit
-            // restart still has a job. A reference can keep the final
-            // status readable without keeping the client's pipes open.
-            if let State::Service(service) = &mut entry.state {
-                service.streams = Default::default();
-            }
-            if active == Active::Inactive || entry.unit.collect_failed {
-                dead.insert(id);
-            }
-        }
-        for &(id, _) in self.references.keys() {
-            dead.remove(&id);
-        }
-        if dead.is_empty() {
-            return;
-        }
-
-        // Follow the dependencies that were declared, not their inverse
-        // edges. A cycle of dead auxiliary units cannot keep itself alive.
-        let mut live: Vec<_> = self
-            .names
-            .values()
-            .copied()
-            .filter(|id| !dead.contains(id))
-            .collect();
-        while let Some(id) = live.pop() {
-            for dep in self.config(id).deps.values().flatten() {
-                if let Some(other) = self.find(dep) {
-                    if dead.remove(&other) {
-                        live.push(other);
-                    }
-                }
-            }
-        }
-        for id in dead {
-            self.transient.remove(&id);
-            self.actions.push(Action::RemoveTransient(self.name(id)));
-            self.forget(id);
-        }
     }
 
     /// Keep the final state through delivery of this turn's signals. A late
