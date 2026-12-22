@@ -183,16 +183,12 @@ impl Client {
         let mut done = !reading.follow;
         let reverse = reading.reverse;
         let backwards = *next..reading.reverse_end(journal);
+        let style = reading.style();
         let mut print = |number: u64| {
             if let Some(entry) = journal.get(number).filter(|entry| reading.takes(entry)) {
-                reading.output.print_on(
-                    &reading.local,
-                    entry,
-                    &log.identity,
-                    number,
-                    reading.all,
-                    &mut text,
-                );
+                reading
+                    .output
+                    .print_on(&style, entry, &log.identity, number, &mut text);
                 *last = Some((number, entry.clock));
             }
             (text.len(), reading.is_spent())

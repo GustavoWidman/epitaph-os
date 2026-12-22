@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use crate::calendar::{clocks, Clocks};
 use crate::config::exec::priority;
-use crate::journal::{Entry, Filter, Journal, Output};
+use crate::journal::{Entry, Filter, Journal, Output, Style};
 use crate::name::Name;
 use crate::value::{Usec, SEC};
 use crate::zone::{self, Zone, Zones, WEEKDAYS};
@@ -21,6 +21,7 @@ pub struct Reading {
     pub follow: bool,
     pub reverse: bool,
     pub all: bool,
+    no_hostname: bool,
     pub show_cursor: bool,
     /// The clocks of the times given and printed.
     pub local: Rc<Zone>,
@@ -158,7 +159,8 @@ impl Reading {
                     "--flush" | "--sync" | "--rotate" | "--relinquish-var" => return Ok(None),
                     // These ask for what is done anyway.
                     "-x" | "--catalog" | "-q" | "--quiet" | "-l" | "--full" | "-m" | "--merge"
-                    | "--no-pager" | "--system" | "--no-hostname" => {}
+                    | "--no-pager" | "--system" => {}
+                    "-W" | "--no-hostname" => reading.no_hostname = true,
                     _ => return Err(format!("unrecognized option '{flag}'")),
                 }
             }
@@ -186,6 +188,14 @@ impl Reading {
             }
         }
         Ok(Some(reading))
+    }
+
+    pub fn style(&self) -> Style {
+        Style {
+            local: self.local.clone(),
+            all: self.all,
+            no_hostname: self.no_hostname,
+        }
     }
 
     /// Whether `entry` is one to print, which counts it if only the oldest

@@ -10,8 +10,8 @@ use unit::config::exec::LogRate;
 use unit::config::{EmergencyAction, JobMode};
 use unit::journal::{
     kernel, matches, native, prefixed, syslog, Attribution, Entry, Fields, Filter, Id, Identity,
-    Journal, Lines, Origin, Output, Process, Record, Sender, SourceTime, StreamHeader, Transport,
-    LINE_MAX,
+    Journal, Lines, Origin, Output, Process, Record, Sender, SourceTime, StreamHeader, Style,
+    Transport, LINE_MAX,
 };
 use unit::journalctl::{refusal, Reading};
 use unit::manager::{Action, Clock, Event, JobResult, Pid, Request};
@@ -1815,7 +1815,11 @@ fn the_log_is_read_on_the_machines_clocks() {
         entry.clock.realtime = second * SEC;
         let mut out = String::new();
         let output = Output::parse(output).unwrap();
-        output.print_on(local, &entry, &identity(), 9, false, &mut out);
+        let style = Style {
+            local: local.clone(),
+            ..Style::default()
+        };
+        output.print_on(&style, &entry, &identity(), 9, &mut out);
         out.split(" box ").next().unwrap().to_string()
     };
     // The clocks go from 02:00 to 03:00 on 2027-03-28, and from 03:00 back
@@ -1930,4 +1934,22 @@ fn the_end_of_the_log_is_its_last_thousand_lines() {
         let reading = read_arguments(&arguments, &"0".repeat(32), 0);
         assert_eq!(reading.unwrap().unwrap().lines, lines, "{line}");
     }
+}
+
+#[test]
+fn the_log_can_be_read_without_the_host() {
+    let arguments = ["--no-hostname".to_string()];
+    let reading = read_arguments(&arguments, &"0".repeat(32), 0);
+    let reading = reading.unwrap().unwrap();
+    let entry = entry("web.service", 6, "first\nsecond");
+    let mut out = String::new();
+    let style = reading.style();
+    reading
+        .output
+        .print_on(&style, &entry, &identity(), 9, &mut out);
+    let indent = " ".repeat(" prog[42]: ".len());
+    assert_eq!(
+        out,
+        format!("Dec 15 04:55:28 prog[42]: first\n{indent}second\n")
+    );
 }
