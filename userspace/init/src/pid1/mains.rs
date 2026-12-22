@@ -145,4 +145,19 @@ impl Init {
             _ => sys::kill(pid, signal),
         }
     }
+
+    /// Queues `signal` with `value` for a process of the unit.
+    pub(super) fn queue_signal(
+        &self,
+        unit: UnitId,
+        pid: Pid,
+        signal: i32,
+        value: i32,
+    ) -> io::Result<()> {
+        let main = self.watched.get(&unit).filter(|main| main.pid == pid);
+        match main.and_then(|main| self.sources.get(&main.token)) {
+            Some(Source::Main { process, .. }) => sys::queue_to_process(process, signal, value),
+            _ => sys::queue(pid, signal, value),
+        }
+    }
 }

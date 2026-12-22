@@ -39,6 +39,7 @@ pub enum Refusal {
     FrozenByParent,
     FreezeCancelled,
     FreezeFailed(String),
+    NotRealtime(i32),
 }
 
 impl Refusal {
@@ -60,7 +61,7 @@ impl Refusal {
             Self::Exists(_) => Error::UnitExists,
             Self::ShuttingDown => Error::ShuttingDown,
             Self::NoSuchJob(_) => Error::NoSuchJob,
-            Self::InvalidArgs(_) => Error::InvalidArgs,
+            Self::InvalidArgs(_) | Self::NotRealtime(_) => Error::InvalidArgs,
             Self::NoSuchProcess(_) => Error::NoSuchProcess,
             Self::NotSupported | Self::CannotClean(_) => Error::NotSupported,
             Self::NothingToClean => Error::NothingToClean,
@@ -116,6 +117,12 @@ impl fmt::Display for Refusal {
             Self::FrozenByParent => f.write_str("Unit is frozen by a parent slice"),
             Self::FreezeCancelled => f.write_str("Freeze operation aborted"),
             Self::FreezeFailed(problem) => write!(f, "cannot set its freezer: {problem}"),
+            Self::NotRealtime(signal) => write!(
+                f,
+                "Value parameter only accepted for realtime signals (SIGRTMIN…SIGRTMAX), \
+                 refusing for signal {}.",
+                crate::value::signal_name(*signal)
+            ),
         }
     }
 }

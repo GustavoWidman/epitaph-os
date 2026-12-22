@@ -1,10 +1,10 @@
 //! Explicit signals to a unit's processes. Delivery answers the caller even
 //! when a stop job is waiting for processes of the same unit to go away.
 
-use super::{Action, Manager, Pid, Refusal, State, Whom};
+use super::{Action, Manager, Pid, Refusal, State, UnitId, Whom};
 use crate::load::Files;
 use crate::name::{Kind, Name};
-use crate::value::SIGRTMAX;
+use crate::value::{SIGRTMAX, SIGRTMIN};
 
 /// Which processes KillUnit should signal. The fail forms also report a
 /// process that disappeared between finding its PID and sending the signal.
@@ -54,6 +54,56 @@ impl KillRequest {
 }
 
 impl<F: Files> Manager<F> {
+    /// The main and the control process of a unit, if it has them.
+    fn leading(&self, unit: UnitId) -> (Option<Pid>, Option<Pid>) {
+        match &self.units[unit].state {
+            State::Service(state) => (state.main, state.control),
+            State::Socket(state) => (None, state.control),
+            State::Mount(state) => (None, state.control),
+            _ => (None, None),
+        }
+    }
+
+    /// `QueueSignalUnit`: a realtime signal with a value, for the main and
+    /// the control process. The rest of the group is left out, as the kernel
+    /// has only so much room for what is queued.
+    pub(super) fn queue_signal(
+        &self,
+        client: u64,
+        name: &Name,
+        whom: KillWhom,
+        signal: i32,
+        value: i32,
+    ) -> Result<Action, Refusal> {
+        let Action::Signal {
+            unit,
+            whom,
+            request: Some(request),
+            ..
+        } = self.kill_unit(client, name, whom, signal)?
+        else {
+            unreachable!("KillUnit asks for a signal");
+        };
+        if !(SIGRTMIN..=SIGRTMAX).contains(&signal) {
+            return Err(Refusal::NotRealtime(signal));
+        }
+        let processes = match whom {
+            Whom::Process(pid) => vec![pid],
+            _ => {
+                let (main, control) = self.leading(unit);
+                let leading = control.into_iter().chain(main);
+                leading.filter(|pid| *pid > 1).collect()
+            }
+        };
+        Ok(Action::Queue {
+            unit,
+            processes,
+            signal,
+            value,
+            request,
+        })
+    }
+
     pub(super) fn kill_unit(
         &self,
         client: u64,
@@ -69,14 +119,12 @@ impl<F: Files> Manager<F> {
         if !(1..=SIGRTMAX).contains(&signal) {
             return Err(Refusal::InvalidArgs("Signal number out of range."));
         }
-        let (main, control) = match &self.units[unit].state {
-            State::Service(state) => (state.main, state.control),
-            State::Socket(state) => (None, state.control),
-            State::Mount(state) => (None, state.control),
-            State::Scope(_) => (None, None),
-            State::Plain { .. } if self.name_of(unit).kind() == Kind::Slice => (None, None),
+        match &self.units[unit].state {
+            State::Service(_) | State::Socket(_) | State::Mount(_) | State::Scope(_) => {}
+            State::Plain { .. } if self.name_of(unit).kind() == Kind::Slice => {}
             _ => return Err(Refusal::NotSupported),
-        };
+        }
+        let (main, control) = self.leading(unit);
         let request = KillRequest {
             client,
             fail: matches!(

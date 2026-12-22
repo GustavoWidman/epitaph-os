@@ -84,6 +84,8 @@ pub struct World {
     /// Encoded `io.systemd.ManagedOOM` update frames emitted by the manager.
     pub managed_oom_updates: Vec<Vec<u8>>,
     pub signals: Vec<(String, i32)>,
+    /// The signals queued for a process, with their values.
+    pub queued: Vec<(Pid, i32, i32)>,
     /// Groups that were written to freeze or thaw.
     pub frozen: Vec<(String, bool)>,
     /// Whether the kernel takes its time over that, so that the test says
@@ -144,6 +146,7 @@ impl World {
             forgotten: Vec::new(),
             managed_oom_updates: Vec::new(),
             signals: Vec::new(),
+            queued: Vec::new(),
             frozen: Vec::new(),
             freezes_wait: false,
             pidfds: Vec::new(),
@@ -257,6 +260,19 @@ impl World {
                     Some(request) => Event::KillResult { request, any },
                     None => Event::Signalled { unit, any },
                 });
+            }
+            Action::Queue {
+                processes,
+                signal,
+                value,
+                request,
+                ..
+            } => {
+                let alive = |pid: &Pid| self.processes.iter().any(|it| it.pid == *pid);
+                let any = processes.iter().any(alive);
+                let queued = processes.into_iter().map(|pid| (pid, signal, value));
+                self.queued.extend(queued);
+                return Some(Event::KillResult { request, any });
             }
             Action::Check {
                 unit,
