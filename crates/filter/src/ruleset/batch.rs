@@ -382,6 +382,21 @@ fn staged_in(
     staged.range(first(set)..first(set + 1))
 }
 
+/// The elements that a set has once the batch is whole.
+fn left_in<'a>(
+    staged: &'a Staged,
+    table: u32,
+    place: u32,
+    set: &Set,
+) -> impl Iterator<Item = Arc<Element>> + 'a {
+    let is_staged = move |element: &Arc<Element>| {
+        staged.contains_key(&(table, place, element.key, element.is_catch_all()))
+    };
+    let kept = set.list().into_iter();
+    let kept = kept.filter(move |element| !is_staged(element));
+    kept.chain(staged_in(staged, table, place).filter_map(|(_, element)| element.clone()))
+}
+
 pub(super) fn userdata(attrs: &Attrs, kind: u16) -> Result<Blob> {
     let Some(data) = attrs.get(kind) else {
         return Ok(Blob::default());
@@ -928,19 +943,18 @@ impl<'a> Batch<'a> {
         Ok(())
     }
 
-    /// Whether an element of a live set names something.
+    /// Whether an element of a live set names something once the batch is
+    /// whole.
     fn is_in_live(&self, table: u32, what: Use) -> bool {
-        self.table(table).sets.iter().any(|(_, set)| {
-            let Elements::Live(live) = &set.elements else {
-                return false;
-            };
-            let names = |element: &Arc<Element>| match what {
+        self.table(table).sets.iter().any(|(place, set)| {
+            let is_live = matches!(set.elements, Elements::Live(_));
+            let names = |element: Arc<Element>| match what {
                 Use::Chain(chain) => element.chain() == Some(chain),
                 Use::Object(object) => element.object == Some(object),
                 Use::Set(_) => false,
             };
             let may = set.is(flag::OBJECT) || set.data_type == expr::VERDICT;
-            may && live.list().iter().any(names)
+            is_live && may && left_in(&self.staged, table, place, set).any(names)
         })
     }
 
@@ -2048,13 +2062,8 @@ impl Walk<'_> {
             return Ok(());
         }
         self.sets.insert(place, depth);
-        let staged = staged_in(self.staged, self.of, place)
-            .filter_map(|(_, element)| element.as_ref()?.chain());
-        let chains: BTreeSet<u32> = set
-            .list()
-            .iter()
+        let chains: BTreeSet<u32> = left_in(self.staged, self.of, place, set)
             .filter_map(|element| element.chain())
-            .chain(staged)
             .collect();
         chains
             .into_iter()
