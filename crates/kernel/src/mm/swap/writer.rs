@@ -215,6 +215,7 @@ fn make_room() -> bool {
             return true;
         }
         let want = ((goal - free) as u64).min(AT_ONCE);
+        sched::reschedule_if_needed();
         let mut is_full = false;
         let take = |choice: &Choice| {
             let files = memory::reclaim_files(choice, want);
