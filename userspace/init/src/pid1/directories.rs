@@ -168,11 +168,12 @@ fn appear(path: &Path, mode: u32, (uid, gid): (u32, u32)) -> io::Result<()> {
 
 /// Removes a directory of the unit's that does not outlive it.
 pub fn remove(kind: DirectoryKind, path: &str) {
-    let public = format!("{}/{path}", kind.root());
-    if fs::remove_file(&public).is_err() {
-        let _ = held::remove(Path::new(&public));
+    for path in [
+        format!("{}/{path}", kind.root()),
+        format!("{}/private/{path}", kind.root()),
+    ] {
+        let _ = held::remove(Path::new(&path));
     }
-    let _ = held::remove(Path::new(&format!("{}/private/{path}", kind.root())));
 }
 
 /// Removes what there is at `paths`, going on after one that stays.

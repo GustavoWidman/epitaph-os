@@ -21,6 +21,7 @@ refused() {
     grep -Fq "$text" /tmp/clean-said || fail "clean $*: $(cat /tmp/clean-said)"
 }
 trap 'systemctl stop cleaned.service cleaned-after.target || true
+    rm -rf /run/cleaned-kept
     rm -rf $units/cleaned* /etc/cleaned /var/lib/cleaned* /var/lib/private/cleaned \
         /var/cache/cleaned* /var/cache/private/cleaned /var/log/cleaned /var/log/private/cleaned
     systemctl daemon-reload' EXIT
@@ -110,3 +111,23 @@ refused "Unit is not inactive or has pending job." cleaned.service
 systemctl reset-failed cleaned.service
 systemctl clean --what=all cleaned.service
 gone /var/lib/cleaned /var/lib/private/cleaned
+
+# Epitaph follows no link that a user put on the way. systemd does.
+[ "$(cat /etc/test-suite)" = nixos ] || exit 0
+rm -rf $units/cleaned.service.d
+printf '[Service]\nType=oneshot\nStateDirectory=cleaned/way/last\nExecStart=/run/current-system/sw/bin/true\n' \
+    > $units/cleaned.service
+systemctl daemon-reload
+systemctl start cleaned.service
+mv /var/lib/cleaned/way /var/lib/cleaned/aside
+mkdir -p /run/cleaned-kept/last
+ln -s /run/cleaned-kept /var/lib/cleaned/way
+chown -hR nobody /var/lib/cleaned
+systemctl clean --what=state cleaned.service || true
+same "one by way of a link" "$(show CleanResult cleaned.service)" exit-code
+[ -d /run/cleaned-kept/last ] || fail "what the link leads to is gone"
+rm /var/lib/cleaned/way
+mv /var/lib/cleaned/aside /var/lib/cleaned/way
+systemctl reset-failed cleaned.service
+systemctl clean --what=state cleaned.service
+gone /var/lib/cleaned/way/last

@@ -32,3 +32,46 @@ same "what the user was told" "$(sort /run/looked | uniq -c | sed 's/^ *//')" "1
 same "what is left" "$(ls -A /run | grep '^\.fresh')" ""
 rm /run/looked /run/fresh-said /run/systemd/system/look.service /run/systemd/system/fresh.service
 systemctl daemon-reload
+
+# Two services share a directory that is the user's of one of them. A link
+# that this user puts on the way to the directory of the other keeps what it
+# leads to when the other stops.
+service() {
+    printf '[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/true\n%s\n' "$2" \
+        > "/run/systemd/system/$1.service"
+}
+service upper 'User=user
+RuntimeDirectory=both'
+service lower 'RuntimeDirectory=both/way/last'
+service linked 'RuntimeDirectory=roots/last'
+systemctl daemon-reload
+systemctl start lower.service
+systemctl start upper.service
+rm -rf /run/kept
+mkdir -p /run/kept/last
+echo it > /run/kept/last/file
+same "the owner" "$(stat -c %U /run/both)" user
+same "a link on the way" "$(as_service User=user \
+    "mv /run/both/way /run/both/aside && ln -s /run/kept /run/both/way")" ""
+systemctl stop lower.service
+same "what the user's link leads to" "$(cat /run/kept/last/file)" it
+
+# Without the link it goes, also if a directory on the way is root's.
+same "the way back" "$(as_service User=user \
+    "rm /run/both/way && mv /run/both/aside /run/both/way")" ""
+systemctl start lower.service || fail "lower.service did not start"
+chown root:root /run/both/way
+systemctl stop lower.service
+[ ! -e /run/both/way/last ] || fail "the directory below the user's is still there"
+
+# A link that root made is followed.
+mkdir /run/elsewhere
+ln -s elsewhere /run/roots
+systemctl start linked.service
+[ -d /run/elsewhere/last ] || fail "no directory by way of root's link"
+systemctl stop linked.service
+[ ! -e /run/elsewhere/last ] || fail "the directory behind root's link is still there"
+systemctl stop upper.service
+rm -rf /run/kept /run/elsewhere /run/roots
+(cd /run/systemd/system && rm upper.service lower.service linked.service)
+systemctl daemon-reload
