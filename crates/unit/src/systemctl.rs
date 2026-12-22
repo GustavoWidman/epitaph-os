@@ -272,6 +272,24 @@ pub fn now(arguments: &[String]) -> Option<(Vec<String>, Vec<String>)> {
     Some((files, job))
 }
 
+/// What `--force` given twice asks for: the end of the system by the tool's
+/// own system call, without the manager, which may be what does not answer.
+pub fn immediate(arguments: &[String]) -> Option<EmergencyAction> {
+    if other_manager(arguments) {
+        return None;
+    }
+    let (options, words) = options(arguments).ok()?;
+    match words.as_slice() {
+        [verb] if options.force >= 2 => match verb.as_str() {
+            "poweroff" => Some(EmergencyAction::PoweroffForce),
+            "reboot" => Some(EmergencyAction::RebootForce),
+            "halt" => Some(EmergencyAction::HaltForce),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Reads the arguments of `systemctl`, without its own name.
 pub fn parse(arguments: &[String]) -> Result<Call, String> {
     let (options, words) = options(arguments)?;
