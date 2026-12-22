@@ -189,6 +189,39 @@ pub(super) fn describe(
     Description { summary, report }
 }
 
+/// How the runner begins the lines on the threads of a test that took too long.
+const SEEN: &str = "    ? ";
+
+/// What `console` says of tests that took too long, with addresses named from
+/// the symbols of `kernel`: what each CPU and thread was doing. Nothing if there
+/// was no such test.
+pub(super) fn describe_tests(console: &str, kernel: &Path) -> Option<String> {
+    let seen = seen(console)?;
+    let addresses = seen.iter().flat_map(|(_, places)| places).copied();
+    let names = Names::find(kernel, addresses.collect());
+    let mut report = String::new();
+    for (task, places) in &seen {
+        let _ = writeln!(report, "{task}");
+        names.write(&mut report, places);
+    }
+    Some(report)
+}
+
+/// The lines on `console` about tests that took too long, without their calls,
+/// and an address in each of those.
+fn seen(console: &str) -> Option<Vec<(String, Vec<u64>)>> {
+    let threads = console.lines().filter_map(|line| line.strip_prefix(SEEN));
+    let threads = threads.map(|line| {
+        let (thread, calls) = line.split_at(line.find(" < 0x").unwrap_or(line.len()));
+        (thread.trim_end().to_string(), places(calls).collect())
+    });
+    let threads: Vec<(String, Vec<u64>)> = threads.collect();
+    // A task that is blocked is of no test, or among the threads.
+    let runs = |(task, _): &(String, _)| !task.contains(" blocked on cpu ");
+    let kernels = console.split_inclusive(TASKS_END).flat_map(tasks);
+    (!threads.is_empty()).then(|| kernels.filter(runs).chain(threads).collect())
+}
+
 /// Each line of the last list of tasks on `console`, without its calls, and
 /// an address in each of those.
 fn tasks(console: &str) -> Vec<(String, Vec<u64>)> {
@@ -209,6 +242,26 @@ fn tasks(console: &str) -> Vec<(String, Vec<u64>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn describes_the_threads_of_a_test_that_took_too_long() {
+        let console = "Epitaph tasks at 2.000 s:\nEpitaph cpu 0 runs task 1, 3 queued, 2 sleeping\n\
+            Epitaph task 4 \"psi\" blocked on cpu 0 in 0xffffffff80001234\nEpitaph tasks end\n    | text\n\
+            \u{20}   ? /proc/9/task/9: Name a, in futex: 202 0x1 < 0xffffffff80001234 < 0xffffffff80005678\r\n";
+        let line = |text: &str| (text.to_string(), vec![]);
+        assert_eq!(
+            seen(console).unwrap(),
+            [
+                line("tasks at 2.000 s:"),
+                line("cpu 0 runs task 1, 3 queued, 2 sleeping"),
+                (
+                    "/proc/9/task/9: Name a, in futex: 202 0x1".to_string(),
+                    vec![0xffff_ffff_8000_1233, 0xffff_ffff_8000_5677]
+                ),
+            ]
+        );
+        assert!(seen("    | text\n").is_none());
+    }
 
     #[test]
     fn reads_the_last_list_of_tasks() {

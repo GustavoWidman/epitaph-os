@@ -11,6 +11,8 @@
 //! leaves all of that to the service manager, and gives the tests the `PATH`
 //! it has itself.
 
+mod hang;
+
 use std::env;
 use std::ffi::{c_char, c_int, c_ulong, c_void, CStr, OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
@@ -134,7 +136,7 @@ fn main() {
         if name == "psi_cpu" {
             limit += Duration::from_secs(10);
         }
-        let end = run(command, &path, limit);
+        let (end, seen) = run(command, &path, limit);
         let ms = start.elapsed().as_millis();
         profile("stop");
         let output = fs::read(OUTPUT_PATH).unwrap_or_default();
@@ -143,6 +145,9 @@ fn main() {
         if !matches!(outcome, Outcome::Pass) {
             for line in output.lines() {
                 line_out(&mut console, &format!("    | {line}"));
+            }
+            for line in seen.lines() {
+                line_out(&mut console, &format!("    ? {line}"));
             }
         }
         let result = match outcome {
@@ -380,14 +385,16 @@ fn discover() -> Vec<(String, Command)> {
         .collect()
 }
 
-fn run(mut command: Command, path: &OsStr, limit: Duration) -> End {
+/// Runs `command`, and returns how it ended and what its threads did when it was
+/// about to run out of time.
+fn run(mut command: Command, path: &OsStr, limit: Duration) -> (End, String) {
     let output = match File::create(OUTPUT_PATH) {
         Ok(file) => file,
-        Err(err) => return End::SpawnFailed(err),
+        Err(err) => return (End::SpawnFailed(err), String::new()),
     };
     let stderr = match output.try_clone() {
         Ok(file) => file,
-        Err(err) => return End::SpawnFailed(err),
+        Err(err) => return (End::SpawnFailed(err), String::new()),
     };
     let stdin = File::open("/dev/null").map_or_else(|_| Stdio::inherit(), Stdio::from);
     let child = command
@@ -402,7 +409,7 @@ fn run(mut command: Command, path: &OsStr, limit: Duration) -> End {
         .spawn();
     match child {
         Ok(child) => wait(child, limit),
-        Err(err) => End::SpawnFailed(err),
+        Err(err) => (End::SpawnFailed(err), String::new()),
     }
 }
 
@@ -415,25 +422,48 @@ fn deadline() -> Duration {
         .map_or(DEFAULT_DEADLINE, Duration::from_millis)
 }
 
-fn wait(mut child: Child, limit: Duration) -> End {
-    let deadline = Instant::now() + limit;
-    loop {
+fn wait(mut child: Child, limit: Duration) -> (End, String) {
+    let start = Instant::now();
+    let mut seen = String::new();
+    // A host that stands still for a while keeps the runner from looking.
+    let (mut looked, mut away) = (start, Duration::ZERO);
+    let end = loop {
+        away = away.max(looked.elapsed());
+        looked = Instant::now();
         reap_orphans(child.id());
         match child.try_wait() {
-            Ok(Some(status)) => return End::Exited(status),
-            Ok(None) if Instant::now() >= deadline => {
+            Ok(Some(status)) => break End::Exited(status),
+            Ok(None) if start.elapsed() >= limit => {
+                hang::ask_kernel();
+                note(&mut seen, start, away, child.id());
                 let _ = child.kill();
                 let _ = child.wait();
-                return End::TimedOut(limit);
+                break End::TimedOut(limit);
             }
-            Ok(None) => thread::sleep(POLL_INTERVAL),
+            Ok(None) => {
+                // A test may have an alarm of its own that comes before.
+                if seen.is_empty() && start.elapsed() >= limit / 2 {
+                    note(&mut seen, start, away, child.id());
+                    looked = Instant::now();
+                }
+                thread::sleep(POLL_INTERVAL);
+            }
             Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return End::SpawnFailed(err);
+                break End::SpawnFailed(err);
             }
         }
-    }
+    };
+    (end, seen)
+}
+
+/// Adds to `seen` what the threads of `test` are doing, and for how long at
+/// most the runner did not get to look.
+fn note(seen: &mut String, start: Instant, away: Duration, test: u32) {
+    let (at, away) = (start.elapsed().as_millis(), away.as_millis());
+    *seen += &format!("after {at} ms, with {away} ms between two looks at the most:\n");
+    *seen += &hang::look(test);
 }
 
 /// Takes in the processes that ended after their parents, which are children
