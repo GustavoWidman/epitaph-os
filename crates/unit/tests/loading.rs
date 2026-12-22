@@ -663,7 +663,7 @@ fn fstab_becomes_mounts() {
                 tmpfs /srv/my\\040files tmpfs nofail,x-systemd.device-timeout=5,size=1m\n\
                 /dev/vdb1 /data ext4 noauto,x-systemd.requires=a.service\n\
                 host:/x /net nfs defaults\n/swapfile none swap sw\nbroken\n";
-    let (generated, problems) = generate::fstab(text);
+    let (generated, problems) = generate::fstab(text, &|_| true);
     let find = |wanted: &str| {
         generated.iter().find_map(|it| match it {
             Generated::File { path, text } if path == wanted => Some(text.as_str()),
@@ -701,6 +701,67 @@ fn fstab_becomes_mounts() {
     assert_eq!(unit.load, Load::Loaded);
     assert!(unit.notices.is_empty(), "{:?}", unit.notices);
     assert!(matches!(&unit.body, Body::Mount(mount) if mount.place == "/srv/my files"));
+}
+
+#[test]
+fn fstab_checks_filesystems_with_a_pass_number() {
+    let text = "LABEL=ESP /boot vfat umask=0077 0 2\n\
+                /dev/vda1 / ext4 defaults 0 1\n\
+                /dev/vdb1 /usr ext4 defaults 0 2\n\
+                /dev/vdb2 /zero ext4 defaults 0 0\n\
+                /dev/vdb3 /short ext4\n\
+                /dev/vdb4 /any auto defaults 0 2\n\
+                /dev/vdb5 /image squashfs defaults 0 2\n\
+                /dev/vdb6 /unknown xfs defaults 0 2\n\
+                /dev/vdb7 /bound none bind 0 2\n\
+                /srv/image /file ext4 loop 0 2\n\
+                host:/x /net nfs defaults 0 2\n\
+                tmpfs /memory tmpfs defaults 0 2\n\
+                /dev/vdb8 /bad ext4 defaults 0 two\n";
+    let has = |program: &str| program != "fsck.xfs";
+    let (generated, problems) = generate::fstab(text, &has);
+    assert_eq!(
+        problems,
+        ["not a pass number: /dev/vdb8 /bad ext4 defaults 0 two"]
+    );
+    let tree = Tree::default();
+    for it in &generated {
+        if let Generated::File { path, text } = it {
+            tree.file(&format!("/run/systemd/generator/{path}"), text);
+        }
+    }
+    let checks = |name: &str, dep: Dep| -> Vec<String> {
+        let unit = tree.load(name);
+        let names = names(&unit, dep);
+        let checks = names
+            .iter()
+            .filter(|name| name.starts_with("systemd-fsck@"));
+        checks.map(|name| name.to_string()).collect()
+    };
+    let esp = r"systemd-fsck@dev-disk-by\x2dlabel-ESP.service";
+    assert_eq!(checks("boot.mount", Dep::Requires), [esp]);
+    assert_eq!(checks("boot.mount", Dep::After), [esp]);
+    let usr = "systemd-fsck@dev-vdb1.service";
+    assert_eq!(checks("usr.mount", Dep::Wants), [usr]);
+    assert_eq!(checks("usr.mount", Dep::After), [usr]);
+    assert!(checks("usr.mount", Dep::Requires).is_empty());
+    let any = "systemd-fsck@dev-vdb4.service";
+    assert_eq!(checks("any.mount", Dep::Requires), [any]);
+    for name in [
+        "-.mount",
+        "zero.mount",
+        "short.mount",
+        "image.mount",
+        "unknown.mount",
+        "bound.mount",
+        "file.mount",
+        "net.mount",
+        "memory.mount",
+    ] {
+        for dep in [Dep::Requires, Dep::Wants, Dep::After] {
+            assert!(checks(name, dep).is_empty(), "{name}");
+        }
+    }
 }
 
 #[test]
@@ -918,6 +979,7 @@ fn single_unit_names_keep_their_escapes() {
 fn fstab_dependencies_distinguish_devices_from_mounts() {
     let (files, problems) = generate::fstab(
         "tmpfs /data tmpfs x-systemd.requires=/dev/disk/by-label/x,x-systemd.wants=/sys/devices/a-b,x-systemd.after=/var/my-data",
+        &|_| true,
     );
     assert!(problems.is_empty());
     let tree = Tree::default();

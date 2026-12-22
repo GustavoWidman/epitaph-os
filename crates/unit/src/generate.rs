@@ -11,8 +11,13 @@ pub enum Generated {
     Link { path: String, target: String },
 }
 
+/// Filesystems nobody writes to, which need no check.
+const READ_ONLY: [&str; 5] = ["DM_verity_hash", "cramfs", "erofs", "iso9660", "squashfs"];
+
 /// The mount and swap units of an fstab, and any malformed lines.
-pub fn fstab(text: &str) -> (Vec<Generated>, Vec<String>) {
+/// `has_program` finds a program such as `fsck.ext4`: a filesystem whose
+/// line has a pass number is mounted after its check if there is one.
+pub fn fstab(text: &str, has_program: &dyn Fn(&str) -> bool) -> (Vec<Generated>, Vec<String>) {
     let mut generated = Vec::new();
     let mut problems = Vec::new();
     for line in text.lines() {
@@ -38,12 +43,60 @@ pub fn fstab(text: &str) -> (Vec<Generated>, Vec<String>) {
             continue;
         };
         let options = rest.first().map_or("defaults", String::as_str);
-        generated.extend(entry(&name, &what, &path, kind, options));
+        let pass = rest.get(2).map_or(Ok(0), |pass| pass.parse::<i32>());
+        let Ok(pass) = pass else {
+            problems.push(format!("not a pass number: {line}"));
+            continue;
+        };
+        let check = (pass > 0)
+            .then(|| check(&what, &path, kind, options, has_program))
+            .flatten();
+        generated.extend(entry(&name, &what, &path, kind, options, check.as_deref()));
     }
     (generated, problems)
 }
 
-fn entry(name: &Name, what: &str, place: &str, kind: &str, options: &str) -> Vec<Generated> {
+/// The dependencies on the check of the filesystem on `what`, under the
+/// conditions of systemd's `generator_write_fsck_deps`. The root has one of
+/// its own, as it is mounted before.
+fn check(
+    what: &str,
+    place: &str,
+    kind: &str,
+    options: &str,
+    has_program: &dyn Fn(&str) -> bool,
+) -> Option<String> {
+    let bound = options.split(',').any(|it| it == "bind" || it == "rbind");
+    let on_device = what.starts_with("/dev/") || what.starts_with("/sys/");
+    let program = match kind {
+        "auto" => "fsck".to_string(),
+        kind => format!("fsck.{kind}"),
+    };
+    if place == "/"
+        || kind == "swap"
+        || bound
+        || !on_device
+        || is_network(kind, "")
+        || READ_ONLY.contains(&kind)
+        || !has_program(&program)
+    {
+        return None;
+    }
+    // The stop of a check that is over must not take `/usr` with it.
+    let dependency = if place == "/usr" { "Wants" } else { "Requires" };
+    let device = Name::from_path(what, Kind::Device)?;
+    let unit = format!("systemd-fsck@{}.service", device.stem());
+    Some(format!("{dependency}={unit}\nAfter={unit}\n"))
+}
+
+fn entry(
+    name: &Name,
+    what: &str,
+    place: &str,
+    kind: &str,
+    options: &str,
+    check: Option<&str>,
+) -> Vec<Generated> {
     let swap = name.kind() == Kind::Swap;
     let mut generated = Vec::new();
     let mut kept = Vec::new();
@@ -131,6 +184,7 @@ fn entry(name: &Name, what: &str, place: &str, kind: &str, options: &str) -> Vec
         if required && place != "/" {
             unit.push_str(&format!("Before={target}\n"));
         }
+        unit.push_str(check.unwrap_or_default());
         unit.push_str(&format!(
             "\n[Mount]\nWhat={}\nWhere={}\n",
             what.replace('%', "%%"),

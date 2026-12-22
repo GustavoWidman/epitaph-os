@@ -240,10 +240,7 @@ pub fn environments() -> Environments {
             .collect()
     };
     let mut services: Environment = BTreeMap::new();
-    services.insert(
-        "PATH".to_string(),
-        "/run/current-system/sw/bin:/usr/bin:/usr/sbin:/bin:/sbin".to_string(),
-    );
+    services.insert("PATH".to_string(), PROGRAMS.to_string());
     services.extend(
         variables("/etc/locale.conf")
             .into_iter()
@@ -256,6 +253,8 @@ pub fn environments() -> Environments {
     }
 }
 
+/// Where programs are if nobody says otherwise.
+const PROGRAMS: &str = "/run/current-system/sw/bin:/usr/bin:/usr/sbin:/bin:/sbin";
 const EARLY: &str = "/run/systemd/generator.early";
 const GENERATED: &str = "/run/systemd/generator";
 
@@ -308,7 +307,14 @@ pub fn generate(writer: bool) -> Vec<String> {
     }
     let fstab = fs::read_to_string("/etc/fstab").unwrap_or_default();
     let consoles = fs::read_to_string("/sys/class/tty/console/active").unwrap_or_default();
-    let (mut units, mut problems) = generate::fstab(&fstab);
+    // The programs that check filesystems are in the manager's own path.
+    let environment = environments().manager;
+    let path = environment.get("PATH").map_or(PROGRAMS, String::as_str);
+    let has_program = |name: &str| {
+        path.split(':')
+            .any(|directory| Path::new(directory).join(name).is_file())
+    };
+    let (mut units, mut problems) = generate::fstab(&fstab, &has_program);
     units.extend(generate::getty(&consoles));
     if writer {
         // Prefer the installed unit, respecting administrative masks.

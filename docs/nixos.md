@@ -102,6 +102,10 @@ Set `swapDevices` as usual, for example `swapDevices = [ { device = "/var/lib/sw
 
 At boot and on `daemon-reload` the manager reads the swap entries in `/etc/fstab` in both activation modes. `swap.target` requires each local area unless it has `nofail`, which makes it wanted, or `noauto`, which leaves it out. Check the example with `systemctl status var-lib-swapfile.swap` and `swapon --show`. Both kernels accept priority and discard flags. Epitaph does not yet issue discards for swap.
 
+### File system checks
+
+A file system in `/etc/fstab` with a pass number above 0, as NixOS writes unless `noCheck` is set, is checked before it is mounted, the ESP too. As with systemd's generator, its mount unit requires `systemd-fsck@.service` for the device and starts after it. Entries for the root, network and read-only file systems, bind mounts and image files get no check, nor do types without a `fsck.<type>` in the `PATH` of `ManagerEnvironment=`. A check that leaves errors fails its unit and the mount. See `systemctl status 'systemd-fsck@*'` for the results.
+
 ### Default boot ordering
 
 `boot.epitaph.barriers` defaults to `"narrow"` on direct nftables boots and to `"systemd"` on direct iptables and stage 2 boots. Set it explicitly to override that choice for a generation. PID 1 reads `/run/current-system/epitaph-manager` at boot and on `systemctl daemon-reload`. If the file is missing or unreadable, it warns once and uses `"systemd"`.
