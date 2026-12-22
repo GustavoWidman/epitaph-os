@@ -7,7 +7,7 @@ use core::ops::Range;
 
 use crate::crc::crc32c;
 use crate::superblock::{desc_checksum, Group, BG_BLOCK_UNINIT, BG_INODE_UNINIT, DESC_CHECKSUM_AT};
-use crate::{set16, BlockSource, Error, Filesystem};
+use crate::{le16, set16, BlockSource, Error, Filesystem};
 
 /// The bit `index` of `bitmap`.
 fn bit(bitmap: &[u8], index: usize) -> bool {
@@ -63,7 +63,7 @@ pub(crate) struct Runs {
 }
 
 impl Runs {
-    fn insert(&mut self, start: u64, len: u64) {
+    pub(super) fn insert(&mut self, start: u64, len: u64) {
         self.blocks += len;
         let mut new_start = start;
         let mut new_end = start + len;
@@ -222,13 +222,13 @@ impl<S: BlockSource> Filesystem<S> {
         self.seal_group(group)
     }
 
-    fn group_first_block(&self, group: u32) -> u64 {
+    pub(super) fn group_first_block(&self, group: u32) -> u64 {
         self.sb.first_data_block as u64 + group as u64 * self.sb.blocks_per_group as u64
     }
 
     /// The blocks group `group` has: all but the last have
     /// `blocks_per_group`.
-    fn group_blocks(&self, group: u32) -> u32 {
+    pub(super) fn group_blocks(&self, group: u32) -> u32 {
         let first = self.group_first_block(group);
         (self.sb.blocks_count - first).min(self.sb.blocks_per_group as u64) as u32
     }
@@ -302,18 +302,20 @@ impl<S: BlockSource> Filesystem<S> {
         Ok(g)
     }
 
-    /// The blocks freed by transactions that have not committed.
+    /// The blocks freed by transactions that have not committed, and those
+    /// that a trim holds.
     pub(crate) fn uncommitted_blocks(&self) -> u64 {
         self.uncommitted_frees().map(|runs| runs.blocks).sum()
     }
 
-    /// The runs of blocks freed by transactions that have not committed:
-    /// the running one, and the one being committed, if any.
+    /// The runs of free blocks that nobody may take yet: those freed by the
+    /// running transaction, and by the one being committed or held by a
+    /// trim, if one is out.
     fn uncommitted_frees(&self) -> impl Iterator<Item = &Runs> {
         let state = self.state.as_ref();
         let running = state.map(|state| &state.freed);
-        let committing = state.and_then(|state| state.committing_freed());
-        running.into_iter().chain(committing)
+        let in_flight = state.and_then(|state| state.held_in_flight());
+        running.into_iter().chain(in_flight)
     }
 
     /// Whether `block` was freed by a transaction that has not committed,
@@ -331,6 +333,69 @@ impl<S: BlockSource> Filesystem<S> {
             .unwrap_or(u64::MAX)
     }
 
+    /// The first run of up to `want` free blocks in the bits `range` of
+    /// `bitmap`, whose first bit is block `first`, that no transaction which
+    /// has not committed freed and no trim holds.
+    pub(super) fn free_run(
+        &self,
+        bitmap: &[u8],
+        first: u64,
+        range: Range<usize>,
+        want: u64,
+    ) -> Option<(u64, u64)> {
+        let mut index = range.start;
+        while index < range.end {
+            if index.is_multiple_of(8) && bitmap[index / 8] == 0xFF {
+                index += 8;
+                continue;
+            }
+            if bit(bitmap, index) {
+                index += 1;
+                continue;
+            }
+            let block = first + index as u64;
+            if let Some(end) = self.freed_until(block) {
+                index = (end - first) as usize;
+                continue;
+            }
+            let limit = self.next_freed(block).min(first + range.end as u64);
+            let mut len = 1;
+            while len < want && block + len < limit && !bit(bitmap, index + len as usize) {
+                len += 1;
+            }
+            return Some((block, len));
+        }
+        None
+    }
+
+    /// The block bitmap of group `group`, checked against its checksum and
+    /// the blocks of the group's own tables, for a caller that destroys what
+    /// it says is free.
+    pub(super) fn checked_block_bitmap(&self, group: u32, g: &Group) -> Result<Vec<u8>, Error> {
+        let initial = self.initial_block_bitmap(group, g);
+        if g.flags & BG_BLOCK_UNINIT != 0 {
+            return Ok(initial);
+        }
+        let bitmap = self.read_block(g.block_bitmap)?;
+        if let Some(seed) = self.sb.csum_seed {
+            let (block, at) = self.sb.desc_location(group)?;
+            let desc = self.read_block(block)?;
+            let wide = self.sb.desc_size >= 64;
+            let low = u32::from(le16(&desc, at + 0x18));
+            let high = u32::from(if wide { le16(&desc, at + 0x38) } else { 0 });
+            let bytes = self.sb.blocks_per_group as usize / 8;
+            self.verify(&bitmap, "block bitmap", |bitmap| {
+                let sum = crc32c(seed, &bitmap[..bytes]);
+                sum & if wide { !0 } else { 0xFFFF } == low | high << 16
+            })?;
+        }
+        let taken = initial.iter().zip(bitmap.iter());
+        if taken.into_iter().any(|(own, set)| own & !set != 0) {
+            return Err(Error::Corrupt("block bitmap"));
+        }
+        Ok(bitmap.to_vec())
+    }
+
     /// Takes the first free run in group `group` at or after index `from`,
     /// up to `want` blocks, skipping blocks freed by transactions that have
     /// not committed.
@@ -340,31 +405,7 @@ impl<S: BlockSource> Filesystem<S> {
         let blocks = self.group_blocks(group) as usize;
         let found = {
             let bitmap = self.read_block(g.block_bitmap)?;
-            let mut index = from as usize;
-            let mut found = None;
-            while index < blocks {
-                if index.is_multiple_of(8) && bitmap[index / 8] == 0xFF {
-                    index += 8;
-                    continue;
-                }
-                if bit(&bitmap, index) {
-                    index += 1;
-                    continue;
-                }
-                let block = first + index as u64;
-                if let Some(end) = self.freed_until(block) {
-                    index = (end - first) as usize;
-                    continue;
-                }
-                let limit = self.next_freed(block).min(first + blocks as u64);
-                let mut len = 1;
-                while len < want && block + len < limit && !bit(&bitmap, index + len as usize) {
-                    len += 1;
-                }
-                found = Some((block, len));
-                break;
-            }
-            found
+            self.free_run(&bitmap, first, from as usize..blocks, want)
         };
         let Some((start, len)) = found else {
             return Ok(None);
@@ -420,7 +461,11 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// The parts of blocks `start..start + len` in each group they lie in:
     /// the group and the bits of its bitmap.
-    fn by_group(&self, start: u64, len: u64) -> impl Iterator<Item = (u32, Range<usize>)> {
+    pub(super) fn by_group(
+        &self,
+        start: u64,
+        len: u64,
+    ) -> impl Iterator<Item = (u32, Range<usize>)> {
         let end = start + len;
         let per_group = self.sb.blocks_per_group as u64;
         let base = self.sb.first_data_block as u64;

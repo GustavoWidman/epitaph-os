@@ -29,6 +29,7 @@ mod dir;
 mod extent;
 mod inode;
 mod ops;
+mod trim;
 mod xattr;
 
 use alloc::collections::BTreeMap;
@@ -41,6 +42,8 @@ use crate::{le16, le32, set16, set32, BlockDevice, BlockSource, Error, Filesyste
 use crate::{Time, Xattr};
 use bitmap::Runs;
 pub use commit::{Checkpoint, Commit};
+use trim::Trims;
+pub use trim::{Trim, Trimming};
 
 /// What a new inode is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,8 +136,8 @@ pub(crate) struct Txn {
     leaves: BTreeMap<u64, u32>,
 }
 
-/// A commit or checkpoint taken out of the filesystem and not yet handed
-/// back.
+/// A commit, checkpoint or trim taken out of the filesystem and not yet
+/// handed back.
 enum InFlight {
     /// The commit of the transaction with this sequence (`None` without a
     /// journal), and the blocks it freed, which stay out of the allocator's
@@ -144,6 +147,9 @@ enum InFlight {
         freed: Runs,
     },
     Checkpoint,
+    /// The free blocks that a trim discards, out of the allocator's reach
+    /// until it has finished.
+    Trim(Runs),
 }
 
 /// The superblock names the first orphan and each inode names the next
@@ -166,6 +172,7 @@ pub(crate) struct State {
     /// Blocks the running transaction freed.
     freed: Runs,
     in_flight: Option<InFlight>,
+    trims: Trims,
     /// Descriptors written in this transaction, until their bitmap
     /// checksums are finalized. Inode lookups reuse the parsed fields.
     pub(crate) dirty_groups: BTreeMap<u32, Group>,
@@ -200,10 +207,11 @@ impl State {
             .map(|bytes| &bytes[..])
     }
 
-    /// The blocks freed by the commit in flight, if one is.
-    fn committing_freed(&self) -> Option<&Runs> {
+    /// The free blocks that the commit or trim in flight keeps, if one is.
+    fn held_in_flight(&self) -> Option<&Runs> {
         match &self.in_flight {
             Some(InFlight::Commit { freed, .. }) => Some(freed),
+            Some(InFlight::Trim(held)) => Some(held),
             _ => None,
         }
     }
@@ -420,6 +428,7 @@ impl<S: BlockDevice> Filesystem<S> {
             committed: BTreeMap::new(),
             freed: Runs::default(),
             in_flight: None,
+            trims: Trims::default(),
             dirty_groups: BTreeMap::new(),
             journal,
             orphans,

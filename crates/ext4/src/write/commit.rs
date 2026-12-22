@@ -20,7 +20,7 @@ use crate::{le32, set32, BlockDevice, BlockSource, Error, Filesystem};
 /// [`Filesystem::prepare_commit`]: [`Commit::write`] writes it, then
 /// [`Filesystem::finish_commit`] takes it back.
 ///
-/// At most one commit or checkpoint is out at a time, and the caller
+/// At most one commit, checkpoint or [`Trim`] is out at a time, and the caller
 /// finishes it before it prepares the next: a `prepare_` call fails with
 /// `Invalid` while one is out, and so do [`Filesystem::commit`],
 /// [`Filesystem::checkpoint`] and [`Filesystem::unmount`]. Changes go on
@@ -82,7 +82,8 @@ impl Commit {
     pub fn write<D: BlockDevice>(&self, device: &D) -> Result<(), Error> {
         self.writes.write(device)?;
         if !self.freed.is_empty() {
-            device.discard(&self.freed);
+            // A hint: the blocks are free whether it knows or not.
+            let _ = device.discard(&self.freed);
         }
         Ok(())
     }
@@ -308,6 +309,7 @@ impl<S: BlockDevice> Filesystem<S> {
                 state.committed.remove(&block);
             }
         }
+        self.worth_trimming(&freed);
         Ok(())
     }
 
