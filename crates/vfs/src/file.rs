@@ -15,7 +15,7 @@ use landlock::Fs;
 use spin::{Mutex, Once};
 
 use crate::cpus::{self, Apart};
-use crate::inode::holder_of;
+use crate::inode::{holder_of, same_object};
 use crate::inotify;
 use crate::line::address_of;
 use crate::path::{Path, STATX_ATTRS_KNOWN, STATX_BASIC_STATS};
@@ -903,6 +903,13 @@ impl OpenFile {
             .as_ref()
             .or(self.path.as_ref().map(Path::inode));
         inode.map(holder_of)
+    }
+
+    /// Whether the data of both is that of one file: they are open files of
+    /// the same one, or of an overlay's and the one that holds its data.
+    pub fn shares_data_with(&self, other: &OpenFile) -> bool {
+        let holders = self.holder().zip(other.holder());
+        holders.is_some_and(|(mine, theirs)| same_object(&mine, &theirs))
     }
 
     /// What `/proc/<pid>/fdinfo/<fd>` shows, with the status flags in the

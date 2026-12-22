@@ -7,7 +7,7 @@
 //! write; a pipe on the writing side is offered no more than it has room
 //! for.
 
-use alloc::{sync::Arc, vec};
+use alloc::{sync::Arc, vec, vec::Vec};
 
 use abi::{Errno, OpenFlags};
 use vfs::{FileType, OpenFile, Whence};
@@ -181,19 +181,31 @@ fn copy_from_position(
 
 /// Copies from a file that is not a pipe: the output writes each piece
 /// straight from the file's pages, with no buffer between them, and
-/// `/dev/null` takes them without a copy at all.
+/// `/dev/null` takes them without a copy at all. Only a file that is copied to
+/// itself has them go through a buffer, as a page cannot be copied onto itself.
 fn copy_from_file(
     input: &mut End,
     output: &mut End,
     len: usize,
     nonblocking: bool,
 ) -> Result<usize> {
+    let to_itself = !output.pipe && input.file.shares_data_with(output.file);
+    let mut buffer = Vec::new();
     let mut done = 0;
     while done < len {
         let blocking_ends = nonblocking || done > 0;
         let want = (len - done).min(FILE_CHUNK);
         let step = output.room(want, blocking_ends).and_then(|want| {
-            let mut sink = |bytes: &[u8]| output.write(bytes);
+            let mut sink = |bytes: &[u8]| {
+                if !to_itself {
+                    return output.write(bytes);
+                }
+                buffer.clear();
+                let room = buffer.try_reserve(bytes.len());
+                room.map_err(|_| Errno::ENOMEM)?;
+                buffer.extend_from_slice(bytes);
+                output.write(&buffer)
+            };
             let taken = match &input.offset {
                 Some(offset) => input.file.pread_to(want, **offset, &mut sink)?,
                 None => input.file.read_to(want, &mut sink)?,

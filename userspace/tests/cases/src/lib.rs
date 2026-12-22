@@ -35,6 +35,7 @@ pub mod pty;
 pub mod raw;
 pub mod running;
 pub mod sched;
+pub mod sent_to_itself;
 pub mod signals;
 pub mod socket_xattrs;
 pub mod supervise;
