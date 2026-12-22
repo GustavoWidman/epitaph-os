@@ -143,6 +143,7 @@ fn run(case: &str, disk: &str, seed: u64, steps: Option<usize>) {
         "timings" => timings(disk),
         "crypt_timings" => crypt_timings(disk),
         "hog" => hog(disk),
+        "crowd" => crowd(disk),
         _ => fail(format!("no case {case}")),
     }
 }
@@ -816,6 +817,231 @@ fn hog(disk: &str) {
     if own < 1024 {
         fail(format!("the hog had {own} kB in memory"));
     }
+    area.off();
+}
+
+/// The processes of [`crowd`], the files they run, how many of those each
+/// does, and how many answers of each are kept.
+const CROWD: usize = 200;
+const CROWD_FILES: usize = 400;
+const FILES_OF_ONE: usize = 40;
+const CROWD_ANSWERS: usize = 600;
+
+/// What the processes of [`crowd`] say of themselves.
+#[repr(C)]
+struct CrowdTold {
+    held: AtomicU64,
+    is_over: AtomicU32,
+    ready: AtomicU32,
+    /// As in [`Told`].
+    answers: [AtomicU32; CROWD],
+    took: [[AtomicU32; CROWD_ANSWERS]; CROWD],
+}
+
+/// Maps `len` bytes, as a program does, and returns where.
+fn mapped(len: usize, protection: u64, flags: u64, file: Option<&File>) -> usize {
+    let file = file.map_or(u64::MAX, |file| file.as_raw_fd() as u64);
+    let args = [0, len as u64, protection, flags, file, 0];
+    call(Sys::mmap, args).unwrap_or_else(|errno| fail(format!("mmap: {errno}"))) as usize
+}
+
+/// Answers twice a second as the process `me` of the crowd. Its memory is
+/// like that of a program with a large heap and little in it: `tables`
+/// mappings of four pages, each under a page table of its own, two pages of
+/// each in use at some time, and an eighth of the mappings in each answer. It
+/// runs [`FILES_OF_ONE`] files of `pages` pages, each of which others run as
+/// well, and uses some pages of each for an answer.
+fn stand_by(told: &CrowdTold, me: usize, files: &[File], pages: usize, tables: usize) {
+    const TABLE: usize = 512 * PAGE;
+    const PERIOD: Duration = Duration::from_millis(500);
+    const OF_FILE: usize = 8;
+    // Nobody may use the addresses in between.
+    let (none, reserve) = (0, 0x4022);
+    let heap = mapped((tables + 1) * TABLE, none, reserve, None).next_multiple_of(TABLE);
+    let place = |table: usize| heap + table * TABLE + (table * 37 % 500) * PAGE;
+    for table in 0..tables {
+        let args = [place(table) as u64, 4 * PAGE as u64, 3, 0, 0, 0];
+        call(Sys::mprotect, args).unwrap_or_else(|errno| fail(format!("mprotect: {errno}")));
+    }
+    let use_table = |table: usize, value: u8| {
+        for page in [0, 2] {
+            // SAFETY: the page is this mapping's, which only this uses.
+            unsafe { ((place(table) + page * PAGE) as *mut u8).write_volatile(value) };
+        }
+    };
+    (0..tables).for_each(|table| use_table(table, 1));
+    let (run, private) = (5, 2);
+    let files: [usize; FILES_OF_ONE] = std::array::from_fn(|at| {
+        let file = &files[(me * 7 + at * 11) % CROWD_FILES];
+        mapped(pages * PAGE, run, private, Some(file))
+    });
+    let own = me * OF_FILE % (pages - OF_FILE);
+    let use_files = || {
+        for page in files
+            .iter()
+            .flat_map(|file| (own..own + OF_FILE).map(move |at| file + at * PAGE))
+        {
+            // SAFETY: the file is mapped there, and nobody shortens it.
+            unsafe { (page as *const u8).read_volatile() };
+        }
+    };
+    use_files();
+    told.ready.fetch_add(1, Ordering::SeqCst);
+    let mut due = Instant::now() + PERIOD * me as u32 / CROWD as u32;
+    for round in 0..CROWD_ANSWERS {
+        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        if told.is_over.load(Ordering::SeqCst) != 0 {
+            break;
+        }
+        (0..tables / 8).for_each(|table| use_table(table, round as u8));
+        use_files();
+        let took = due.elapsed().as_micros() as u32;
+        told.took[me][round].store(took, Ordering::SeqCst);
+        told.answers[me].store(round as u32 + 1, Ordering::SeqCst);
+        due = (due + PERIOD).max(Instant::now());
+    }
+}
+
+/// Writes `pages` pages of a file over and over, at a pace of a turn in two
+/// seconds.
+fn keep_writing(told: &CrowdTold, file: &File, pages: usize) {
+    let data = vec![7; pages * PAGE / 16];
+    for part in (0..16).cycle() {
+        if told.is_over.load(Ordering::SeqCst) != 0 {
+            break;
+        }
+        file.write_all_at(&data, (part * data.len()) as u64)
+            .unwrap_or_else(|err| fail(format!("writing beside the hog: {err}")));
+        std::thread::sleep(Duration::from_millis(125));
+    }
+}
+
+/// A program takes all memory and swap as fast as it can on a machine with
+/// [`CROWD`] others, whose many page tables have little in them. The kernel
+/// must end it, soon and without most of the CPUs' time.
+fn crowd(disk: &str) {
+    const LOOK: Duration = Duration::from_millis(500);
+    const LONGEST: Duration = Duration::from_secs(50);
+    let area = Area::on(disk, 0);
+    must_lock();
+    let shared = Region::anonymous(size_of::<CrowdTold>().div_ceil(PAGE), memory::MAP_SHARED);
+    // SAFETY: the pages are there until the case ends, and only used as this.
+    let told = unsafe { &*shared.at.cast::<CrowdTold>() };
+    let all = pages_of(memory());
+    // A sixteenth of the memory is page tables, and a quarter the files.
+    let (tables, pages) = (all / 16 / CROWD, all / 4 / CROWD_FILES);
+    const DIR: &str = "/crowd";
+    const WRITTEN: &str = "/crowd-written";
+    fs::create_dir_all(DIR).unwrap_or_else(|err| fail(format!("{DIR}: {err}")));
+    let files: Vec<File> = (0..CROWD_FILES)
+        .map(|file| {
+            let path = format!("{DIR}/{file}");
+            let file = fs::write(&path, vec![5; pages * PAGE]).and_then(|()| File::open(&path));
+            file.unwrap_or_else(|err| fail(format!("{path}: {err}")))
+        })
+        .collect();
+    call(Sys::sync, [0; 6]).unwrap_or_else(|errno| fail(format!("sync: {errno}")));
+    let mut me = 0;
+    let crowd = [(); CROWD].map(|()| {
+        let one = sys::spawn(|| {
+            end_with_parent();
+            unlock();
+            stand_by(told, me, &files, pages, tables);
+            0
+        });
+        me += 1;
+        one
+    });
+    let written = File::create(WRITTEN).unwrap_or_else(|err| fail(format!("{WRITTEN}: {err}")));
+    let writer = sys::spawn(|| {
+        end_with_parent();
+        unlock();
+        keep_writing(told, &written, all / 64);
+        0
+    });
+    until("the crowd is ready", || {
+        told.ready.load(Ordering::SeqCst) == CROWD as u32
+    });
+    let answers = || {
+        let given = told.answers.each_ref();
+        given.map(|it| it.load(Ordering::SeqCst) as usize)
+    };
+    let mut log = KernelLog::from_now();
+    std::thread::sleep(Duration::from_secs(1));
+
+    let quiet = answers();
+    let (cpu_before, start) = (cpu_times(), Instant::now());
+    let before = [vmstat("pswpin"), vmstat("pswpout")];
+    let taker = sys::spawn(|| {
+        end_with_parent();
+        unlock();
+        loop {
+            let more = private(256);
+            fill(&more, 0..256, 9);
+            std::mem::forget(more);
+            told.held.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let moved = || [vmstat("pswpin") - before[0], vmstat("pswpout") - before[1]];
+    let mut looked = start;
+    let mut has_gone = false;
+    let mut full = None;
+    while start.elapsed() < LONGEST && !has_gone {
+        std::thread::sleep(Duration::from_millis(10));
+        has_gone = has_ended(taker);
+        if full.is_none() && meminfo("SwapFree") < 1024 {
+            full = Some(start.elapsed().as_secs_f64());
+        }
+        if has_gone || looked.elapsed() >= LOOK {
+            looked = Instant::now();
+            eprintln!(
+                "{:.2} s: {} MiB taken, {:?} pages in and out, {} kB free, {} kB of files, {} kB of swap free",
+                start.elapsed().as_secs_f64(),
+                told.held.load(Ordering::SeqCst),
+                moved(),
+                meminfo("MemFree"),
+                meminfo("Cached"),
+                meminfo("SwapFree"),
+            );
+        }
+    }
+    let ended = start.elapsed().as_secs_f64();
+    let (cpu, [pages_in, pages_out]) = (cpu_times(), moved());
+    if !has_gone {
+        // SAFETY: a signal to a child that nobody has reaped.
+        unsafe { sys::kill(taker, SIGKILL) };
+        sys::wait(taker);
+    }
+    told.is_over.store(1, Ordering::SeqCst);
+    let killed = crowd.map(sys::wait).iter().filter(|&&it| it != 0).count();
+    let writer = sys::wait(writer);
+
+    let mut took: Vec<f64> = Vec::new();
+    for ((of_me, answers), quiet) in told.took.iter().zip(answers()).zip(quiet) {
+        let of_me = of_me[quiet.min(answers)..answers].iter();
+        took.extend(of_me.map(|it| f64::from(it.load(Ordering::SeqCst)) / 1000.0));
+    }
+    took.sort_by(f64::total_cmp);
+    let system = 100.0 * (cpu[0] - cpu_before[0]) / (cpu[1] - cpu_before[1]);
+    let mut bench = report();
+    for (name, value, unit) in [
+        ("ended", ended, "s"),
+        ("ended_after_full", ended - full.unwrap_or(ended), "s"),
+        ("answer_median", took[took.len() / 2], "ms"),
+        ("answer_longest", took[took.len() - 1], "ms"),
+        ("pages_in", pages_in as f64, "pages"),
+        ("pages_out", pages_out as f64, "pages"),
+        ("pages_out_a_second", pages_out as f64 / ended, "pages"),
+        ("system", system, "%"),
+    ] {
+        bench(&format!("swap_crowd_{name}"), value, unit);
+    }
+    let _ = fs::remove_dir_all(DIR);
+    let _ = fs::remove_file(WRITTEN);
+    check("whether the hog ended by itself", has_gone, true);
+    check("the crowd that ended with it", killed, 0);
+    check("the writer", writer, 0);
+    log.killed("Out of memory", taker, "swap");
     area.off();
 }
 

@@ -37,7 +37,7 @@ use self::catalog::{Boot, BootKind, Kernel};
 use self::report::{Entry, ExpectedFailures, Outcome};
 use crate::commands::build::Flavor;
 use crate::commands::DiskDevice;
-use crate::platform::{AccelChoice, Target};
+use crate::platform::{Accel, AccelChoice, Target};
 use crate::utils::workspace_root;
 
 #[derive(Args)]
@@ -608,13 +608,17 @@ const OPT_IN: [&str; 11] = [
     "swap::crypt_timings",
 ];
 
+/// Tests that take too long where the CPUs are emulated. There they run only
+/// when a filter names them.
+const OPT_IN_EMULATED: [&str; 1] = ["swap::crowd"];
+
 /// Exercise both DMA directions, carrier and the driver's public settings.
 /// Other network scripts still run on these cards when named explicitly.
 const CARD_TESTS: [&str; 5] = ["dhcp", "bql", "curl", "ethtool", "link"];
 
 /// Has `boot` run only the tests the filters name. It runs all of them but the
-/// [`OPT_IN`] when a filter names the boot itself, or nothing but the
-/// host's checks of what the tests leave.
+/// [`OPT_IN`] and the [`OPT_IN_EMULATED`] when a filter names the boot itself,
+/// or nothing but the host's checks of what the tests leave.
 fn narrow(boot: &mut Boot, filters: &[String]) {
     let BootKind::Image(image) = boot.kind else {
         return;
@@ -640,7 +644,9 @@ fn narrow(boot: &mut Boot, filters: &[String]) {
         || matches_any(&boot.name(), filters)
         || !(names_test || boot.reports_unknown())
     {
-        let is_opt_in = |name: &str| OPT_IN.iter().any(|it| matches(name, it));
+        let emulated = OPT_IN_EMULATED.iter().filter(|_| boot.accel == Accel::Tcg);
+        let opt_in: Vec<&&str> = OPT_IN.iter().chain(emulated).collect();
+        let is_opt_in = |name: &str| opt_in.iter().any(|it| matches(name, it));
         boot.scripts.retain(|script| !is_opt_in(&script.name));
         let left_out = boot.expected.extract_if(.., |name| is_opt_in(name));
         boot.without = left_out.collect();
@@ -677,7 +683,6 @@ fn matches(name: &str, filter: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::Accel;
 
     fn disk_boot(image: catalog::Image, names: &[&str]) -> Boot<'static> {
         Boot {
@@ -757,6 +762,20 @@ mod tests {
                 "epitaph-aarch64-smp4-console-late_cpu"
             ]
         );
+    }
+
+    #[test]
+    fn an_emulated_boot_leaves_out_what_takes_too_long_there() {
+        let narrowed = |accel, filter: &str| {
+            let mut boot = disk_boot(catalog::Image::Swap, &["swap::crowd", "swap::hog"]);
+            boot.accel = accel;
+            narrow(&mut boot, &[filter.to_string()]);
+            boot.expected
+        };
+        assert_eq!(narrowed(Accel::Tcg, "swap"), ["swap::hog"]);
+        assert_eq!(narrowed(Accel::Tcg, "swap::crowd"), ["swap::crowd"]);
+        let native = narrowed(Accel::Kvm, "swap");
+        assert_eq!(native, ["swap::crowd", "swap::hog"]);
     }
 
     #[test]
