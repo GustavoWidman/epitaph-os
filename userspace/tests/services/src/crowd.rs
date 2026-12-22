@@ -4,6 +4,7 @@
 
 use std::fs;
 use std::io::{self, Read, Write};
+use std::ops::RangeInclusive;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::os::unix::process::CommandExt;
@@ -196,18 +197,31 @@ pub fn asks() -> io::Result<()> {
         ensure(found == 1000, || format!("{found} answers"))?;
         Ok(start.elapsed())
     };
-    ask(0)?;
-    let units = systemctl(LIST)?.lines().count();
-    let before = memory()?;
+    // The manager lets go of what a question took after it has answered it and
+    // when it takes the next one, so it holds several MiB until it has answered
+    // two that take little.
+    let at_rest = || -> io::Result<(usize, u64)> {
+        systemctl(LIST)?;
+        Ok((systemctl(LIST)?.lines().count(), memory()?))
+    };
     let mut slowest = Duration::ZERO;
-    for round in 1..=30 {
-        slowest = slowest.max(ask(round * 1000)?);
-    }
-    let left = systemctl(LIST)?.lines().count();
-    let grown = memory()?.saturating_sub(before);
-    println!("slowest answer {slowest:?}, {grown} KiB more");
+    let mut ask_all = |rounds: RangeInclusive<usize>| -> io::Result<()> {
+        for round in rounds {
+            slowest = slowest.max(ask(round * 1000)?);
+        }
+        Ok(())
+    };
+    // Its tables grow with the first rounds, and its allocator keeps some of
+    // what it got.
+    ask_all(0..=10)?;
+    let (units, before) = at_rest()?;
+    // 27 bytes left of each name would be more than the limit.
+    ask_all(11..=30)?;
+    let (left, after) = at_rest()?;
+    let grown = after.saturating_sub(before);
+    println!("slowest answer {slowest:?}, {before} KiB, then {grown} KiB more");
     ensure(left == units, || format!("{units} units became {left}"))?;
-    ensure(grown < 4 << 10, || format!("{grown} KiB more"))
+    ensure(grown < 512, || format!("{grown} KiB more"))
 }
 
 /// A service whose child stores a descriptor before it does so itself. Both
