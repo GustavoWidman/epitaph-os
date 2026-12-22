@@ -1335,6 +1335,50 @@ pub fn settle_later() -> bool {
     })
 }
 
+/// Has the calling thread, which may hold something that a process needs to
+/// end, make room for what it took of the machine's last pages or past the
+/// limits of its groups, before it sleeps for as long as some program likes.
+/// It waits for no more than [`PATIENCE`] in all, as the one that is to end
+/// may wait for what it holds. `ENOMEM` if there is too little memory after
+/// that, or nothing is left that could go, and `EINTR` if nobody needs the
+/// thread any more. A thread of the kernel has nothing to settle.
+#[inline]
+pub fn settle_holding() -> Result<(), Errno> {
+    sched::with_current(|task| match task.user() {
+        Some(thread) if thread.owes_memory() => settle_in_time(thread),
+        _ => Ok(()),
+    })
+}
+
+/// The thread still counts as one that owes afterwards: on its way to user
+/// mode it is slowed down for what its groups have past `memory.high`.
+#[cold]
+fn settle_in_time(thread: &Thread) -> Result<(), Errno> {
+    let until = time::now() + PATIENCE;
+    let account = thread.process().membership().payer().account();
+    let groups = account.iter().flat_map(|account| account.upward());
+    let mut all = [Short::Machine].into_iter().chain(groups.map(Short::Group));
+    all.try_for_each(|short| {
+        while short.excess(0) > 0 {
+            if signal::is_killed(thread) {
+                return Err(Errno::EINTR);
+            }
+            if time::now() >= until {
+                return Err(Errno::ENOMEM);
+            }
+            match make_room(short, 0, true) {
+                Room::Made => {}
+                Room::Never => return Err(Errno::ENOMEM),
+                Room::Soon => {
+                    let soon = time::now() + SOON;
+                    sched::sleep_until_woken(Some(soon), || signal::is_killed(thread));
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
 /// `ENOMEM` if the calling process may not use more memory, because its
 /// group is past its limit and has nothing that could go.
 #[inline]
