@@ -28,6 +28,7 @@ Then run `nixos-rebuild switch` or `boot`, and restart. The first boot of Epitap
 - `boot.epitaph.deadline` is after how many seconds the kernel resets a machine that did not get there, 300 by default. The service manager restarts it in order before that, by a third of the time and at most 90 seconds, so by default a boot has 210 seconds to be confirmed.
 - `boot.epitaph.patience` is how many seconds those checks may fail in a row on a confirmed machine before it restarts, 1800 by default. `null` turns that off.
 - `boot.epitaph.watchdog` is how many seconds after a hang of the kernel or of the service manager a confirmed machine resets, 300 by default. `null` turns that off. A change takes effect at the next start of Epitaph.
+- `boot.epitaph.restarts` is how many times in a row the machine starts Epitaph again after a boot that was confirmed and then ended in a crash, a hang or a power cut, 3 by default. After one more it starts NixOS. With 0 [the first such end](#a-confirmed-boot-that-ends-badly) leads to NixOS.
 
 ## Requirements
 
@@ -127,11 +128,15 @@ How long the machine is away after a failed boot is a sum:
 
 The deadline bounds only the first part, and only once the kernel has its timer. Before the loader takes over from the firmware, the firmware's own watchdog of five minutes applies. Between the two nothing resets the machine, and somebody has to turn it off and on. NixOS starts then, because the try is spent.
 
+### A confirmed boot that ends badly
+
 A confirmed boot has no deadline, but [a watchdog](boot.md#the-watchdog). If the kernel or the service manager hangs, the machine resets after `boot.epitaph.watchdog`, and if the end of a shutdown hangs, after twice that. The service manager runs on while a service or the network fails, so the watchdog says nothing about those.
 
 For these `epitaph-watch.service` runs the commands of `boot.epitaph.confirm` again, every two minutes. When they have failed for `boot.epitaph.patience` in a row, it restarts the machine in order. The module's own commands ask nothing of another machine: they fail when the default route is gone, as after a lease that was not renewed, when a service that brings the network up has failed, or when sshd does not answer. So an outage elsewhere does not restart the machine. A command of your own that needs another machine should succeed if `EPITAPH_CONFIRMED` is set, as it is in these rounds. In rescue and emergency mode the rounds are left out, as sshd is down there on purpose, and the time starts anew.
 
-If a confirmed boot crashes, or the watchdog or failing checks end it, the machine starts Epitaph again. After three boots in a row that were confirmed and ended like that, the fourth one does not get its try back, and the next start is NixOS unless that boot shuts down in order.
+If a confirmed boot crashes, or the watchdog or failing checks end it, the machine starts Epitaph again, for `boot.epitaph.restarts` times in a row. With the default, after three boots in a row that were confirmed and ended like that, the fourth one does not get its try back, and the next start is NixOS unless that boot shuts down in order. With 0 no boot gets its try back before it shuts down in order, so any other end leads to NixOS.
+
+**A power cut counts too**, and so does a reset from outside: the machine cannot tell them from a crash. With 0 a machine that lost its power starts NixOS and stays there until the next switch. A switch on Epitaph gives the entry that it installs a try whatever the number is, so after a crash that follows it Epitaph starts once more.
 
 ### Removing Epitaph
 

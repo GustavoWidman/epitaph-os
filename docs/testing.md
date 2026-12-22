@@ -973,7 +973,7 @@ nix develop -c cargo xtask test nixos-installed nixos-installed-leave --kernel e
 
 In both boots the host asks the machine's sshd for its greeting several times a second. It prints when the first answer came and the longest silence, which has a limit. After a boot that fails it also prints and limits the time to the reset and until NixOS answers.
 
-`tests/nixos/installed.nix` has the generations and `tests/nixos/installed.sh` the steps, which run on both systems and check what started, what the other system left and what a switch changed. `crates/xtask/src/test/installed.rs` has the order of the boots. After each one the host checks the root with `e2fsck -fn`, on a copy whose journal was replayed if the boot crashed. The build also checks that a generation does not evaluate if its half for Epitaph does not. `EPITAPH_PACKAGE=DIR` has the machine run a package that is there already, as `cargo xtask package ARCH DIR` makes it, instead of one built for the test.
+`tests/nixos/installed.nix` has the generations and `tests/nixos/installed.sh` the steps, which run on both systems and check what started, what the other system left and what a switch changed. `crates/xtask/src/test/installed.rs` has the order of the boots. After each one the host checks the root with `e2fsck -fn`, on a copy whose journal was replayed if the boot crashed. The build also checks that a generation does not evaluate if its half for Epitaph does not, and that the service that confirms a boot gets the number of `boot.epitaph.restarts` for 0, 1 and the default. `EPITAPH_PACKAGE=DIR` has the machine run a package that is there already, as `cargo xtask package ARCH DIR` makes it, instead of one built for the test.
 
 ### A server test
 
