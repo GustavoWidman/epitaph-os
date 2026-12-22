@@ -88,6 +88,11 @@ pub(crate) struct Options {
     /// time went.
     #[arg(long, conflicts_with = "soak")]
     profile: bool,
+    /// Boot Epitaph kernels in which a program can have one of its requests
+    /// for memory fail, through `/proc/thread-self/fail-nth`. The tests that
+    /// do so skip on any other kernel.
+    #[arg(long, conflicts_with_all = ["profile", "release"])]
+    faults: bool,
     /// Leave the disks of the boots in `build/test-runs`, for a look at what
     /// the machines wrote.
     #[arg(long)]
@@ -174,6 +179,7 @@ pub(crate) fn run(mut options: Options) -> Result<(), String> {
     let flavor = match (options.profile, options.release) {
         (true, _) => Flavor::Profile,
         (false, true) => Flavor::Release,
+        (false, false) if options.faults => Flavor::Faults,
         (false, false) => Flavor::Debug,
     };
     let kernels = match options.kernel {

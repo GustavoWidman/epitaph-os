@@ -604,6 +604,28 @@ The pass puts a call of `__sanitizer_cov_trace_pc` on every edge of the kernel's
 
 Epitaph has no `/proc/kallsyms`, from which syzkaller takes the range of the kernel's code. It lies between the symbols `__text_start` and `__text_end`.
 
+## Requests for memory that fail
+
+What the kernel does when there is no memory seldom runs, as there nearly always is some. `cargo xtask test --faults` boots a kernel with the `kcov` feature, in which a program chooses a request for memory of its own that fails, with Linux's interface for that:
+
+- `/proc/<pid>/fail-nth` and `/proc/<pid>/task/<tid>/fail-nth` take a number `n`. The request number `n` that the thread makes from then on fails, and those after it do not. A read says how many are left, that one among them: 0 means that it failed, or that none is to. A new thread starts with none.
+- `/proc/<pid>/make-it-fail` and `/sys/kernel/debug/failslab/ignore-gfp-wait` are what syzkaller looks for before it uses the first. The kernel has no failures by chance, so they take no other value than the one they show.
+
+A test writes 1, makes a system call and reads the file, then writes 2, and so on until a call makes fewer requests than that. `cases::failing` does that, `user::fail_nth` checks what a program sees, and `user::fail_nth_leaks` that a call that fails halfway gives back what it took. On kernels without the feature they skip.
+
+```sh
+nix develop -c cargo xtask test --faults user::fail_nth user::fail_nth_leaks
+```
+
+Only a place that has a way to go on without the memory can fail. It says so with `failing::may_fail`, with what it does then:
+
+```rust
+failing::may_fail!(return Err(Errno::ENOMEM));
+let slots = Slots::new(header.pages, &header.bad).map_err(|_| Errno::ENOMEM)?;
+```
+
+The macro is of the `failing` crate, whose feature `on` comes with `kcov`. In every other kernel it is nothing. The allocator itself never fails on purpose, as it also serves requests that the kernel cannot go on without, nor does the page that is kept for writes to a disk. What an interrupt handler asks for does not count as the thread's.
+
 ## Memory
 
 `console::memory_idle` and `nixos::memory_idle` print what a machine uses that does nothing: a shell and no more, and a NixOS system five seconds after it settled. They print fields of `/proc/meminfo` as `bench idle_<boot>_<field>`, and two numbers that the guest has no say in: `_memory`, what QEMU gave the machine, and `_touched`, how much of it holds anything but zeros. `user::memory_bench` makes many of each thing that a program can have, such as processes, pipes, sockets and mounts, and prints how many KiB one takes of `MemFree`, and as `<name>_left` how much is still missing once all of them are gone. These and `disk::bench_memory`, which prints what stays in use after a walk through a file tree, judge nothing and wait for seconds, so they run only when a filter names them, on both kernels:

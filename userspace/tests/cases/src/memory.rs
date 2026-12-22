@@ -234,7 +234,12 @@ pub fn check<T: PartialEq + std::fmt::Debug>(what: &str, got: T, wanted: T) {
 
 /// The memory in kB that programs can still have.
 pub fn available() -> u64 {
-    kib_in("/proc/meminfo", "MemAvailable")
+    kib_of_machine("MemAvailable")
+}
+
+/// The value of `name` in `/proc/meminfo`, in kB.
+pub fn kib_of_machine(name: &str) -> u64 {
+    kib_in("/proc/meminfo", name)
 }
 
 /// The value of `name` in `/proc/self/<file>`, in kB.
