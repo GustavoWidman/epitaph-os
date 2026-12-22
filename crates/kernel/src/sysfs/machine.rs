@@ -12,10 +12,11 @@ use vfs::Result;
 
 use super::{
     device::list,
-    file::{File, Files, Table, PAGE},
+    file::{count, File, Files, Read, Table, PAGE},
 };
 use crate::{
     device::{self, Subsystem, What},
+    inet::netfilter,
     namespace::Net,
     netdev::netlink::uevent,
     percpu::{self, MAX_CPUS},
@@ -172,7 +173,11 @@ const BUILTINS: &[&str] = &[
     "xt_tcpudp",
 ];
 
-const CONFIGFS: Table<()> = table("module/configfs", &[File::fixed("version", "0.0.2\n")]);
+const CONNTRACK: &[File<()>] = &[File {
+    name: "hashsize",
+    read: Read::Private(|_| Ok(netfilter::proc_buckets(&Net::INITIAL))),
+    write: Some(|_, text| netfilter::set_buckets(&Net::current(), count(text)?)),
+}];
 
 const PROCESSORS: &[File<()>] = &[
     File::fixed("isolated", "\n"),
@@ -238,6 +243,8 @@ const TABLES: &[Table<()>] = &[
     table("devices/system/cpu/smt", THREADS),
     table("devices/system/node", NODES),
     table("kernel", KERNEL),
+    table("module/configfs", &[File::fixed("version", "0.0.2\n")]),
+    table("module/nf_conntrack/parameters", CONNTRACK),
 ];
 
 const fn table(directory: &'static str, files: &'static [File<()>]) -> Table<'static, ()> {
@@ -287,25 +294,20 @@ impl Files for Uevent<'_> {
 /// Calls `then` with the files there are in the directory `at`, and in any
 /// that has only those known beforehand.
 pub fn with_files<R>(at: &str, then: impl FnOnce(&[&dyn Files]) -> R) -> R {
+    let mut files: Vec<&dyn Files> = TABLES.iter().map(|table| table as _).collect();
     let mut parts = at.split('/');
     let subsystem = match (parts.next(), parts.next(), parts.next(), parts.next()) {
         (Some("module"), Some(_), None, None) => "module",
         (Some("bus"), Some(_), None, None) => "bus",
         (Some("bus"), Some(_), Some("drivers"), Some(_)) => "drivers",
-        _ => {
-            let tables: Vec<&dyn Files> = TABLES.iter().map(|table| table as _).collect();
-            return then(&tables);
-        }
+        _ => return then(&files),
     };
     let event = Uevent {
         directory: at,
         subsystem,
     };
-    if at == CONFIGFS.directory {
-        then(&[&event, &CONFIGFS])
-    } else {
-        then(&[&event])
-    }
+    files.push(&event);
+    then(&files)
 }
 
 /// The directories in the directory `at` that are there whatever is in them.

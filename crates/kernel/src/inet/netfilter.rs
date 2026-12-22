@@ -296,6 +296,19 @@ pub fn proc_buckets(net: &Net) -> String {
     format!("{}\n", net.netfilter.space.buckets())
 }
 
+/// Takes any number of lists for the table that Linux would take. How many
+/// there are follows from how many connections there may be, so it changes
+/// nothing.
+pub fn set_buckets(net: &Net, count: u32) -> Result<(), Errno> {
+    if *net != Net::INITIAL {
+        return Err(Errno::EOPNOTSUPP);
+    }
+    match count {
+        0 => Err(Errno::EINVAL),
+        _ => Ok(()),
+    }
+}
+
 /// Refuses to change what is only for reading.
 pub fn set_fixed(_: &Net, _: &[u8]) -> Result<(), Errno> {
     Err(Errno::EPERM)

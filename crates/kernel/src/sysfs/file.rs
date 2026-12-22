@@ -30,6 +30,8 @@ pub enum Read<T: 'static> {
     /// The same of each.
     Fixed(&'static str),
     Text(fn(&T) -> Result<String>),
+    /// Text for root alone.
+    Private(fn(&T) -> Result<String>),
     /// Bytes that are no text, and how many there are.
     Bytes(fn(&T) -> Vec<u8>, fn(&T) -> u64),
     /// Nothing: it only takes writes.
@@ -78,6 +80,7 @@ impl<T> File<T> {
     fn perm(&self) -> u32 {
         match (&self.read, self.write) {
             (Read::Never, _) => 0o200,
+            (Read::Private(_), _) => 0o600,
             (_, Some(_)) => 0o644,
             (_, None) => 0o444,
         }
@@ -115,7 +118,7 @@ impl<T> Files for Table<'_, T> {
     fn read(&self, name: &str) -> Option<Result<Vec<u8>>> {
         Some(match self.find(name)?.read {
             Read::Fixed(text) => Ok(text.into()),
-            Read::Text(read) => read(self.of).map(String::into_bytes),
+            Read::Text(read) | Read::Private(read) => read(self.of).map(String::into_bytes),
             Read::Bytes(read, _) => Ok(read(self.of)),
             Read::Never => Err(Errno::EIO),
         })

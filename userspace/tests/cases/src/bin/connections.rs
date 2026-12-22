@@ -1,17 +1,20 @@
 //! Connections that a router tracks and whose addresses it translates:
 //! clients behind one address, ports that lead inside, errors and fragments
-//! of a connection, and what is left of one that timed out.
+//! of a connection, and what is left of one that timed out. Also what
+//! kube-proxy sets for them at its start, which any error ends.
 
+use std::fs;
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::os::unix::fs::MetadataExt;
 use std::time::Duration;
 
 use cases::identity::expect;
-use cases::namespaces::must;
+use cases::namespaces::{must, unshare, with_sys, CLONE_NEWNET};
 use cases::net::{get_opt, socket, AF_INET, IPPROTO_IP, SOCK_STREAM};
 use cases::networks::Machine;
 use cases::nftables::*;
-use cases::raw::ENOENT;
+use cases::raw::{EINVAL, ENOENT, EOPNOTSUPP};
 
 const SO_ORIGINAL_DST: i32 = 80;
 const PORT: u16 = 7000;
@@ -234,8 +237,65 @@ fn ends(net: &Network) {
     expect(late, Err(ErrorKind::WouldBlock), "a late answer");
 }
 
+/// How many connections there may be, and how many lists they are in.
+fn sizes() {
+    let hashsize = "/sys/module/nf_conntrack/parameters/hashsize";
+    let setting = |name: &str| format!("/proc/sys/net/netfilter/nf_conntrack_{name}");
+    let number = |path: &str| -> u32 {
+        let text = must(fs::read_to_string(path), path);
+        must(text.trim().parse(), path)
+    };
+    let write = |path: &str, text: &str| {
+        let written = fs::write(path, text);
+        written.map_err(|error| error.raw_os_error().unwrap())
+    };
+    let mode = must(fs::metadata(hashsize), hashsize).mode() & 0o777;
+    expect(mode, 0o600, "the mode of hashsize");
+    let (lists, most) = (number(hashsize), number(&setting("max")));
+    expect(number(&setting("buckets")), lists, "nf_conntrack_buckets");
+    expect(lists >= most / 4, true, "enough lists");
+    let raised = most.max(131_072);
+    expect(write(&setting("max"), &raised.to_string()), Ok(()), "a max");
+    expect(number(&setting("max")), raised, "the max");
+    for path in [hashsize, &setting("buckets")] {
+        let quarter = (raised / 4).to_string();
+        expect(write(path, &quarter), Ok(()), "a number of lists");
+        expect(number(path) >= raised / 4, true, "the lists");
+        for bad in ["0", "many"] {
+            expect(write(path, bad), Err(EINVAL), bad);
+        }
+        expect(
+            write(path, &lists.to_string()),
+            Ok(()),
+            "the lists as before",
+        );
+    }
+    let times = [
+        ("tcp_timeout_established", 86400),
+        ("tcp_timeout_close_wait", 3600),
+        ("tcp_be_liberal", 1),
+        ("udp_timeout", 30),
+        ("udp_timeout_stream", 120),
+    ];
+    for (name, value) in times {
+        let old = number(&setting(name));
+        expect(write(&setting(name), &value.to_string()), Ok(()), name);
+        expect(number(&setting(name)), value, name);
+        expect(write(&setting(name), &old.to_string()), Ok(()), name);
+    }
+    expect(
+        write(&setting("max"), &most.to_string()),
+        Ok(()),
+        "the old max",
+    );
+    must(unshare(CLONE_NEWNET), "a namespace");
+    let refused = write(hashsize, &lists.to_string());
+    expect(refused, Err(EOPNOTSUPP), "hashsize from another namespace");
+}
+
 fn main() {
     let net = Network::new();
+    with_sys(sizes);
     let parts: [(&str, &dyn Fn()); 7] = [
         ("clients", &|| {
             clients(&net, "10.2.0.2", ["10.1.0.2", "10.1.1.2"], "10.2.0.1")
