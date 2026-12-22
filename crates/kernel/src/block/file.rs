@@ -13,7 +13,7 @@ use cred::Capability;
 use vfs::{Dev, DirectIo, FileOps, OpenFile, PollEvents, Watcher, PAGE_SIZE};
 
 use super::{Batch, BlockDevice, Bounce, Completion, Op, Submitted, SECTOR_SIZE};
-use crate::{process, uaccess};
+use crate::{process, sched, uaccess};
 
 const BLKPG: u32 = 0x1269;
 const BLKPG_ADD_PARTITION: i32 = 1;
@@ -96,7 +96,7 @@ impl Drop for BlockFile {
             if let Some(driver) = self.device.disk.loop_device() {
                 let backing = driver.last_close(&users);
                 drop(users);
-                drop(backing);
+                sched::current().close_all(backing.into_iter().collect());
             } else if let Some(disk) = self.device.disk.mapped() {
                 disk.last_close();
             }

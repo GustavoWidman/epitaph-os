@@ -129,9 +129,9 @@ pub struct Task {
     /// What the task counts as in the pressure of its groups.
     pub(super) stalls: Stalls,
     pub(crate) work: TaskWork,
-    /// Files that the task still has to close, while it closes one that had
-    /// them in flight.
-    pub(crate) closing: IrqSpinLock<Option<VecDeque<Arc<OpenFile>>>>,
+    /// Files that the task still has to close, while it closes one that kept
+    /// them.
+    closing: IrqSpinLock<Option<VecDeque<Arc<OpenFile>>>>,
     #[cfg(all(feature = "kcov", target_arch = "x86_64"))]
     pub(crate) traced: crate::kcov::Traced,
     user: Option<Thread>,
@@ -327,6 +327,34 @@ impl Task {
 
     pub(super) fn set_state(&self, state: State) {
         self.state.store(state as u8, Ordering::Release);
+    }
+
+    /// Closes `files` for the calling task, outside every lock. One may keep
+    /// others that go with it, and so on: a socket the files in flight to
+    /// it, a filesystem the file that its disk is in. Those are closed after
+    /// it, as the stack would not hold a long line of them.
+    pub(crate) fn close_all(&self, files: VecDeque<Arc<OpenFile>>) {
+        if files.is_empty() {
+            return;
+        }
+        match &mut *self.closing.lock() {
+            Some(waiting) => return waiting.extend(files),
+            none => *none = Some(files),
+        }
+        loop {
+            let next = {
+                let mut waiting = self.closing.lock();
+                let next = waiting.as_mut().and_then(VecDeque::pop_front);
+                if next.is_none() {
+                    *waiting = None;
+                }
+                next
+            };
+            match next {
+                Some(file) => drop(file),
+                None => return,
+            }
+        }
     }
 
     /// Sets the state before the loads that come after it.
