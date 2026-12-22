@@ -164,7 +164,14 @@ fn netlink(family: &str, groups: u32, socket: &Socket) -> io::Result<OwnedFd> {
         let mut address: libc::sockaddr_nl = mem::zeroed();
         address.nl_family = libc::AF_NETLINK as _;
         address.nl_groups = groups;
-        set_option(&fd, libc::SOL_SOCKET, libc::SO_PASSCRED, 1)?;
+        // A program makes room for what its unit asks for and nothing else, and
+        // takes a message whose control data did not fit for a broken one.
+        if socket.pass_credentials {
+            set_option(&fd, libc::SOL_SOCKET, libc::SO_PASSCRED, 1)?;
+        }
+        if socket.pass_packet_info {
+            set_option(&fd, libc::SOL_NETLINK, libc::NETLINK_PKTINFO, 1)?;
+        }
         set_buffers(&fd, socket)?;
         let size = mem::size_of_val(&address) as libc::socklen_t;
         check(libc::bind(
@@ -212,6 +219,13 @@ fn bind_ip(address: SocketAddr, kind: i32, socket: &Socket) -> io::Result<OwnedF
         if wanted {
             set_option(&fd, level, option, 1)?;
         }
+    }
+    if socket.pass_packet_info {
+        let (level, option) = match address {
+            SocketAddr::V4(_) => (libc::IPPROTO_IP, libc::IP_PKTINFO),
+            SocketAddr::V6(_) => (libc::IPPROTO_IPV6, libc::IPV6_RECVPKTINFO),
+        };
+        set_option(&fd, level, option, 1)?;
     }
     if let Some(interface) = &socket.interface {
         sys::bind_to_interface(&fd, interface)?;

@@ -103,6 +103,9 @@ pub struct Socket {
     pub max_connections: u32,
     pub max_connections_per_source: u32,
     pub pass_credentials: bool,
+    /// Whether a message comes with the address and the interface, or the
+    /// netlink group, that it was sent to.
+    pub pass_packet_info: bool,
     pub receive_buffer: Option<u64>,
     pub send_buffer: Option<u64>,
     pub keep_alive: bool,
@@ -147,6 +150,7 @@ impl Default for Socket {
             max_connections: 64,
             max_connections_per_source: 0,
             pass_credentials: false,
+            pass_packet_info: false,
             receive_buffer: None,
             send_buffer: None,
             keep_alive: false,
@@ -235,6 +239,7 @@ impl Socket {
                     value.parse().map_err(|_| "not an unsigned limit")?;
             }
             "PassCredentials" => self.pass_credentials = flag(value)?,
+            "PassPacketInfo" => self.pass_packet_info = flag(value)?,
             "ReceiveBuffer" => self.receive_buffer = Some(buffer(value)?),
             "SendBuffer" => self.send_buffer = Some(buffer(value)?),
             "KeepAlive" => self.keep_alive = flag(value)?,
@@ -299,7 +304,6 @@ impl Socket {
             | "MessageQueueMessageSize"
             | "PassFileDescriptorsToExec"
             | "PassPIDFD"
-            | "PassPacketInfo"
             | "PassSecurity"
             | "PipeSize"
             | "PollLimitBurst"

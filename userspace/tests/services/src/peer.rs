@@ -5,6 +5,9 @@
 //!   it says how many there are and what they are called.
 //! - `peer room` tells one connection to the first of its sockets how large
 //!   the receive and the send buffer of each are.
+//! - `peer told` tells one connection to the first of its sockets, for each of
+//!   them, whether a message comes with the credentials of its sender and
+//!   whether it comes with where it was sent.
 //! - `peer ask <address> [text]` connects to a TCP address or, for one that
 //!   starts with `/`, a Unix socket, sends the text, and prints the answer.
 //! - `peer keep` counts its starts in a file that the manager holds for it
@@ -56,6 +59,7 @@ fn main() -> ExitCode {
         ["cap"] => cap(),
         ["answer"] => answer(),
         ["room"] => room(),
+        ["told"] => told(),
         ["ask", address] => ask(address, ""),
         ["ask", address, text] => ask(address, text),
         ["journal"] => journal(),
@@ -195,23 +199,40 @@ fn next(fd: RawFd) -> io::Result<File> {
     }
 }
 
+fn option(fd: RawFd, level: i32, option: i32) -> io::Result<i32> {
+    let (mut value, mut length) = (0_i32, size_of::<i32>() as u32);
+    // SAFETY: the kernel writes at most `length` bytes to `value`.
+    match unsafe { getsockopt(fd, level, option, &mut value, &mut length) } {
+        ..0 => Err(io::Error::last_os_error()),
+        _ => Ok(value),
+    }
+}
+
+fn told() -> io::Result<()> {
+    let sockets = FIRST..FIRST + passed()?.len() as RawFd;
+    let mut connection = next(FIRST)?;
+    for fd in sockets {
+        let sender = || option(fd, SOL_SOCKET, SO_PASSCRED);
+        let (sender, place) = match option(fd, SOL_SOCKET, SO_DOMAIN)? {
+            AF_INET => (0, option(fd, IPPROTO_IP, IP_PKTINFO)?),
+            AF_INET6 => (0, option(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO)?),
+            AF_NETLINK => (sender()?, option(fd, SOL_NETLINK, NETLINK_PKTINFO)?),
+            _ => (sender()?, 0),
+        };
+        writeln!(connection, "{sender}{place}")?;
+    }
+    Ok(())
+}
+
 fn room() -> io::Result<()> {
-    let size = |fd, option| {
-        let (mut value, mut length) = (0_i32, size_of::<i32>() as u32);
-        // SAFETY: the kernel writes at most `length` bytes to `value`.
-        match unsafe { getsockopt(fd, SOL_SOCKET, option, &mut value, &mut length) } {
-            ..0 => Err(io::Error::last_os_error()),
-            _ => Ok(value),
-        }
-    };
     let sockets = FIRST..FIRST + passed()?.len() as RawFd;
     let mut connection = next(FIRST)?;
     for fd in sockets {
         writeln!(
             connection,
             "{} {}",
-            size(fd, SO_RCVBUF)?,
-            size(fd, SO_SNDBUF)?
+            option(fd, SOL_SOCKET, SO_RCVBUF)?,
+            option(fd, SOL_SOCKET, SO_SNDBUF)?
         )?;
     }
     Ok(())
@@ -270,6 +291,17 @@ struct Control {
 const SOL_SOCKET: i32 = 1;
 const SO_SNDBUF: i32 = 7;
 const SO_RCVBUF: i32 = 8;
+const SO_PASSCRED: i32 = 16;
+const SO_DOMAIN: i32 = 39;
+const AF_INET: i32 = 2;
+const AF_INET6: i32 = 10;
+const AF_NETLINK: i32 = 16;
+const IPPROTO_IP: i32 = 0;
+const IPPROTO_IPV6: i32 = 41;
+const SOL_NETLINK: i32 = 270;
+const IP_PKTINFO: i32 = 8;
+const IPV6_RECVPKTINFO: i32 = 49;
+const NETLINK_PKTINFO: i32 = 3;
 const SCM_RIGHTS: i32 = 1;
 
 /// Sends `text` to the manager, with the descriptor `fd`.

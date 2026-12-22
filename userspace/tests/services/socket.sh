@@ -27,6 +27,26 @@ done
 same "the buffers" "$($peer ask /run/roomy | uniq -c | xargs)" "2 33554432 50331648"
 systemctl stop roomy.socket
 
+# A message brings its sender's credentials and where it was sent only if the
+# unit asks for them: they need room that the program has to make.
+printf '[Service]\nExecStart=%s told\n' $peer > /run/systemd/system/told.service
+for passes in no yes; do
+    cat > /run/systemd/system/told.socket <<UNIT
+[Socket]
+ListenStream=/run/told
+ListenNetlink=route 1
+ListenDatagram=127.0.0.1:7005
+ListenDatagram=[::1]:7005
+PassCredentials=$passes
+PassPacketInfo=$passes
+UNIT
+    systemctl daemon-reload
+    systemctl start told.socket || fail "told.socket did not start"
+    if [ $passes = yes ]; then want="10 11 01 01"; else want="00 00 00 00"; fi
+    same "what comes with a message ($passes)" "$($peer ask /run/told | xargs)" "$want"
+    systemctl stop told.socket told.service
+done
+
 # Stopped, it starts again with the next connection.
 systemctl stop answer.service
 same "the answer of another" "$($peer ask 127.0.0.1:7001)" "2 door door"
