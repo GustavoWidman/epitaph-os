@@ -160,6 +160,7 @@ fn finish_boot() {
     console::port::start_queue();
     checksum_with_instructions();
     device::probe();
+    netdev::backlog::start();
     psi::start();
     sched::load::start();
     test::run()
@@ -170,6 +171,7 @@ fn finish_boot() {
     console::port::start_queue();
     checksum_with_instructions();
     device::probe();
+    netdev::backlog::start();
     psi::start();
     sched::load::start();
     process::start_init()

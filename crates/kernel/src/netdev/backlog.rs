@@ -8,16 +8,29 @@
 //! while there is plenty of that stack left. From there on it queues the
 //! frame on its CPU, and who began to send empties the queue, a hop at a
 //! time, so any number of interfaces may stand on each other.
+//!
+//! Interfaces may also form a loop, a bridge with both ends of a `veth` for
+//! one, in which a frame goes round for ever. After [`BUDGET`] hops a thread
+//! of the CPU goes on with the queue, and shares the CPU with others.
 
 use alloc::{collections::VecDeque, sync::Arc};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use super::{above, ethernet, Count, Frame, Port};
-use crate::{irq, percpu, sync::IrqSpinLock};
+use crate::{
+    irq, log,
+    percpu::{self, CpuSet},
+    sched::{self, WaitQueue},
+    sync::IrqSpinLock,
+};
 
 /// The part of the interrupt stack that a frame has to find free to go on at
 /// once: twice what the last hop and the socket after it take.
 const ROOM: usize = 20 << 10;
+
+/// How many hops in a row one makes that began to send, or the thread before
+/// it lets others run. Linux's `netdev_budget`.
+const BUDGET: usize = 300;
 
 #[derive(Clone, Copy)]
 enum Way {
@@ -46,6 +59,11 @@ pub(crate) struct Backlog {
     /// A hop is under way, and who began it empties `hops` after it. It is
     /// cleared with interrupts masked, when none wait.
     emptied: AtomicBool,
+    /// The CPU's thread runs, and waits in `work` until it is to empty `hops`
+    /// in place of who began.
+    has_thread: AtomicBool,
+    is_handed_over: AtomicBool,
+    work: WaitQueue,
 }
 
 impl Backlog {
@@ -57,6 +75,9 @@ impl Backlog {
             hops: IrqSpinLock::new(VecDeque::new()),
             waiting: AtomicBool::new(false),
             emptied: AtomicBool::new(false),
+            has_thread: AtomicBool::new(false),
+            is_handed_over: AtomicBool::new(false),
+            work: WaitQueue::new(),
         }
     }
 
@@ -120,6 +141,40 @@ impl Backlog {
         });
         waiting
     }
+
+    /// Does up to [`BUDGET`] of the hops that wait, for who set `emptied`, and
+    /// says whether others still do.
+    fn go_on(&self) -> bool {
+        (0..BUDGET).all(|_| {
+            self.step(|| {
+                if let Some(Hop { port, frame, way }) = self.pop() {
+                    go(&port, frame, way);
+                }
+            })
+        })
+    }
+
+    /// The thread of the CPU, which is the only one it runs on.
+    fn run(&self) {
+        self.has_thread.store(true, Ordering::Release);
+        loop {
+            let is_mine = || self.is_handed_over.swap(false, Ordering::Acquire);
+            self.work.wait_until(|| is_mine().then_some(()));
+            while self.go_on() {
+                sched::yield_now();
+            }
+        }
+    }
+}
+
+/// Starts the thread of each CPU.
+pub fn start() {
+    for cpu in percpu::online().iter() {
+        let run = || percpu::this().backlog.run();
+        if let Err(err) = sched::spawn_on("backlog", CpuSet(1 << cpu), run) {
+            log!(Error, "Epitaph cannot start a network thread: {err:?}");
+        }
+    }
 }
 
 /// Has `port` receive `frame`.
@@ -151,11 +206,12 @@ fn take(port: &Arc<Port>, frame: Frame, way: Way) {
     backlog.emptied.store(true, Ordering::Relaxed);
     let mut waiting = backlog.step(|| go(port, frame, way));
     while waiting {
-        waiting = backlog.step(|| {
-            if let Some(Hop { port, frame, way }) = backlog.pop() {
-                go(&port, frame, way);
-            }
-        });
+        waiting = backlog.go_on();
+        if waiting && backlog.has_thread.load(Ordering::Acquire) {
+            backlog.is_handed_over.store(true, Ordering::Release);
+            backlog.work.wake_one();
+            return;
+        }
     }
 }
 
