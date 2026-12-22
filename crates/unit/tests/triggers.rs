@@ -210,6 +210,45 @@ fn a_socket_whose_commands_fail_or_hang_does_not_come_up() {
 }
 
 #[test]
+fn the_commands_that_stop_a_socket_follow_how_far_it_came() {
+    let stop = "ExecStopPre=/true pre\nExecStopPost=/true post";
+    let world = |settings: &str| {
+        let text = socket(&format!(
+            "ListenStream=/run/a\nTimeoutSec=3\n{settings}\n{stop}"
+        ));
+        let mut world = World::new(&[("a.socket", &text), ("a.service", DAEMON)]);
+        world.request(Request::Start, "a.socket", JobMode::Replace);
+        world
+    };
+    let ran = |world: &World| {
+        let stops = |line: &&String| line.contains("/true ");
+        let lines = world.started.iter().filter(stops);
+        lines
+            .map(|line| line["a.socket: /true ".len()..].to_string())
+            .collect::<Vec<_>>()
+    };
+    let failed = world("ExecStartPre=/false");
+    assert_eq!(ran(&failed), [""; 0]);
+    assert_eq!(failed.result("a.socket"), "exit-code");
+    let mut late = world("ExecStartPre=/daemon");
+    late.pass(4.0);
+    assert_eq!(ran(&late), [""; 0]);
+    assert_eq!(late.result("a.socket"), "timeout");
+    let failed = world("ExecStartPost=/false");
+    assert_eq!(ran(&failed), ["pre", "post"]);
+    let mut late = world("ExecStartPost=/daemon");
+    late.pass(4.0);
+    assert_eq!(ran(&late), ["pre", "post"]);
+    let mut stopped = world("ExecStartPost=/daemon");
+    stopped.stop("a.socket");
+    assert_eq!(ran(&stopped), ["post"]);
+    assert_eq!(stopped.state("a.socket"), "inactive (dead)");
+    let mut up = world("");
+    up.stop("a.socket");
+    assert_eq!(ran(&up), ["pre", "post"]);
+}
+
+#[test]
 fn a_mount_and_what_needs_it() {
     let mut world = World::new(&[
         (

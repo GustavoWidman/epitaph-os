@@ -257,12 +257,17 @@ impl<F: Files> Manager<F> {
             (state.phase, state.command)
         };
         let command = self.commands_of(unit, phase).get(index);
+        let failure = match exit {
+            Exit::Status(_) => "exit-code",
+            Exit::Signal { core: true, .. } => "core-dump",
+            Exit::Signal { .. } => "signal",
+        };
         let good = exit.is_clean(&ExitSet::default(), false)
             || command.is_none_or(|command| command.ignore_failure);
         let next = self.commands_of(unit, phase).get(index + 1).cloned();
         if !good {
             self.log_unit(unit, 5, format!("control process exited, {exit}"));
-            self.socket_command_ended(unit, Some("exit-code"));
+            self.socket_command_ended(unit, Some(failure));
         } else if let Some(next) = next {
             self.socket_state(unit).command += 1;
             self.run_socket(unit, next);
@@ -280,9 +285,9 @@ impl<F: Files> Manager<F> {
             (Phase::FinalSigterm | Phase::FinalSigkill, _) => {
                 self.signal(unit, Whom::All, SIGKILL, Vec::new());
             }
-            (Phase::StartPre | Phase::StartPost, Some(_)) => {
-                self.after_socket_commands(unit, Phase::StopPre);
-            }
+            // Nothing is open that ExecStopPre= and ExecStopPost= are for.
+            (Phase::StartPre, Some(_)) => self.after_socket_commands(unit, Phase::StopPost),
+            (Phase::StartPost, Some(_)) => self.socket_commands(unit, Phase::StopPre),
             _ => self.after_socket_commands(unit, phase),
         }
     }
@@ -296,7 +301,7 @@ impl<F: Files> Manager<F> {
             Err(problem) => {
                 self.log_unit(unit, 3, format!("cannot listen: {problem}"));
                 self.socket_state(unit).failed = Some("resources");
-                self.after_socket_commands(unit, Phase::StopPre);
+                self.socket_commands(unit, Phase::StopPre);
             }
         }
     }
@@ -305,8 +310,11 @@ impl<F: Files> Manager<F> {
         if let Some(pid) = self.socket_state(unit).control.take() {
             self.signal(unit, Whom::Process(pid), SIGKILL, Vec::new());
         }
-        if self.active(unit) != Active::Deactivating {
-            self.socket_commands(unit, Phase::StopPre);
+        match self.active(unit) {
+            Active::Deactivating => {}
+            // ExecStopPre= is for a socket that was up.
+            Active::Activating => self.after_socket_commands(unit, Phase::StopPre),
+            _ => self.socket_commands(unit, Phase::StopPre),
         }
     }
 
@@ -352,11 +360,13 @@ impl<F: Files> Manager<F> {
                 if let Some(pid) = control {
                     self.signal(unit, Whom::Process(pid), SIGKILL, Vec::new());
                 }
-                let next = match phase {
-                    Phase::StopPost => Phase::StopPost,
-                    _ => Phase::StopPre,
-                };
-                self.after_socket_commands(unit, next);
+                match phase {
+                    Phase::StartPre | Phase::StopPost => {
+                        self.after_socket_commands(unit, Phase::StopPost);
+                    }
+                    Phase::StopPre => self.after_socket_commands(unit, Phase::StopPre),
+                    _ => self.socket_commands(unit, Phase::StopPre),
+                }
             }
         }
     }
