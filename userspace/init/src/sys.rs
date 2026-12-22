@@ -95,6 +95,30 @@ pub fn clock() -> Clock {
     }
 }
 
+/// A descriptor that can be read whenever somebody sets the wall clock.
+pub fn clock_watch() -> io::Result<OwnedFd> {
+    let flags = libc::TFD_NONBLOCK | libc::TFD_CLOEXEC;
+    // SAFETY: no pointers.
+    let timer = owned(unsafe { libc::timerfd_create(libc::CLOCK_REALTIME, flags) })?;
+    // SAFETY: zeroes are a valid one.
+    let mut far: libc::itimerspec = unsafe { mem::zeroed() };
+    // Some time in the 23rd century.
+    far.it_value.tv_sec = 1 << 33;
+    let flags = libc::TFD_TIMER_ABSTIME | libc::TFD_TIMER_CANCEL_ON_SET;
+    let fd = timer.as_raw_fd();
+    // SAFETY: `far` outlives the call.
+    check(unsafe { libc::timerfd_settime(fd, flags, &far, std::ptr::null_mut()) })?;
+    Ok(timer)
+}
+
+/// Whether the clock was set since the last call.
+pub fn clock_was_set(watch: &OwnedFd) -> bool {
+    let mut count = 0u64;
+    // SAFETY: the kernel writes at most eight bytes.
+    let read = unsafe { libc::read(watch.as_raw_fd(), (&raw mut count).cast(), 8) };
+    read < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ECANCELED)
+}
+
 pub struct Epoll(OwnedFd);
 
 impl Epoll {

@@ -200,9 +200,25 @@ impl<F: Files> Manager<F> {
 
     /// Calendar timers go by the clocks of the machine's zone.
     pub(super) fn zone_changed(&mut self) {
-        if !self.loader.refresh_zone() {
-            return;
+        if self.loader.refresh_zone() {
+            self.set_calendar_timers();
         }
+    }
+
+    /// Calendar timers go by the wall clock. What lies in the future since it
+    /// was set back counts as now, or the times until then would not come.
+    pub(super) fn clock_set(&mut self) {
+        let now = self.clock.realtime;
+        for unit in self.units.ids() {
+            if let State::Timer(state) = &mut self.units[unit].state {
+                state.started.realtime = state.started.realtime.min(now);
+                state.last_trigger = state.last_trigger.map(|last| last.min(now));
+            }
+        }
+        self.set_calendar_timers();
+    }
+
+    fn set_calendar_timers(&mut self) {
         for unit in self.units.ids() {
             let is_waiting = |state: &TimerState| {
                 state.up && !state.running && !state.waiting_for_stamp && state.realtime.is_some()

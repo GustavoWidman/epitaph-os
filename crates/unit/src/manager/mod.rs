@@ -443,6 +443,8 @@ pub enum Event {
     Tick,
     /// `/etc/localtime` may be another zone.
     Zone,
+    /// The wall clock was set.
+    ClockSet,
     /// A request for jobs. [`Action::Finished`] with the same `client`
     /// follows unless it could not be planned.
     Request {
@@ -1035,6 +1037,7 @@ impl<F: Files> Manager<F> {
             Event::BusNamePid { unit, pid } => self.service_bus_pid(unit, pid),
             Event::PidFile { unit, pid } => self.service_pid_file(unit, pid),
             Event::Zone => self.zone_changed(),
+            Event::ClockSet => self.clock_set(),
             Event::Mounts(mounts) => self.mounts_changed(&mounts),
             Event::Swaps(swaps) => self.swaps_changed(swaps),
         }

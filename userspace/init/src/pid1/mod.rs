@@ -146,6 +146,8 @@ enum Source {
     Udev(Box<Paths>),
     /// The machine's time zone.
     Zone(Box<Paths>),
+    /// Tells when the wall clock is set.
+    Clock(OwnedFd),
 }
 
 impl Source {
@@ -565,6 +567,14 @@ impl Init {
                 self.say(None, 4, format!("cannot watch the time zone: {error}"));
             }
         }
+        match sys::clock_watch() {
+            Ok(watch) => {
+                self.add_or_say(Source::Clock(watch));
+            }
+            Err(error) => {
+                self.say(None, 4, format!("cannot watch the clock: {error}"));
+            }
+        }
         if let Ok(mounts) = File::open("/proc/self/mountinfo") {
             // Where the table cannot be waited on it is read when asked for.
             let _ = self.add(Source::Mounts(mounts));
@@ -591,6 +601,7 @@ impl Init {
             | Source::VarlinkListener(fd)
             | Source::JournalListener(fd)
             | Source::Control(fd)
+            | Source::Clock(fd)
             | Source::Main { process: fd, .. }
             | Source::Executed { pipe: fd, .. } => (fd, libc::EPOLLIN),
             Source::Stream(stream) => (&stream.socket, libc::EPOLLIN),
@@ -998,6 +1009,11 @@ impl Init {
                 // The link can point elsewhere without a change to any zone.
                 paths.read();
                 self.events.push_back(Event::Zone);
+            }
+            Source::Clock(watch) => {
+                if sys::clock_was_set(watch) {
+                    self.events.push_back(Event::ClockSet);
+                }
             }
             Source::Mounts(_) => self.events.push_back(Event::Mounts(mounts())),
             Source::Swaps(_) => self.read_swaps(),
