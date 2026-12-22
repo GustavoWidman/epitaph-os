@@ -5,14 +5,17 @@
 //! and never a panic.
 
 use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
-use core::ptr::NonNull;
+use core::{
+    ptr::NonNull,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 
 use abi::Errno;
 use ext4::craft::{Builder, DirFormat, Options, Piece, ROOT};
 use vfs::{ahead::Nearby, Dev, FileSystem, FileType, Page, PAGE_SIZE};
 use virtio::{Descriptor, Layout, Segment as Buffer, SplitQueue, DESC_F_NEXT, DESC_F_WRITE};
 
-use super::{check, Test, TestResult};
+use super::{check, sched::Join, Test, TestResult};
 use crate::{
     block::{
         cache::{page_address, Cache},
@@ -35,6 +38,7 @@ pub(super) const TESTS: &[Test] = &[
     ("ext4_htree_lookups", ext4_htree_lookups),
     ("ext4_extents_and_holes", ext4_extents_and_holes),
     ("ext4_mapped_pages", ext4_mapped_pages),
+    ("ext4_failing_disk", ext4_failing_disk),
     ("ext4_read_only", ext4_read_only),
     ("ext4_read_write", ext4_read_write),
     ("ext4_unlinked_while_open", ext4_unlinked_while_open),
@@ -89,7 +93,7 @@ impl Device {
         unsafe {
             (element as *mut u32).write_volatile(u32::from(head));
             ((element + 4) as *mut u32).write_volatile(len);
-            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            core::sync::atomic::fence(Ordering::SeqCst);
             ((self.base as usize + self.used_at + 2) as *mut u16).write_volatile(self.used);
         }
     }
@@ -440,7 +444,10 @@ fn pages_outlive_reads() -> TestResult {
     let mut frames = Vec::new();
     for index in 0..2 {
         let page = Arc::new(Page::new().map_err(|_| "no page")?);
-        check(pages.begin(index, &page, &done), "an empty slot was taken")?;
+        check(
+            pages.begin(index, &page, &done).is_ok(),
+            "an empty slot was taken",
+        )?;
         let segment = Segment {
             phys: page_address(&page, 0),
             len: PAGE as u32,
@@ -652,6 +659,84 @@ fn ext4_mapped_pages() -> TestResult {
     check(
         file.with_page(pages, false, &mut |_| {}) == Err(Errno::ENXIO),
         "a page past the end was handed out",
+    )
+}
+
+/// A page of a file that the disk fails to read, at once and every time,
+/// fails its readers with `EIO` after a few tries, also when several want it
+/// together, and reads again once the disk does.
+fn ext4_failing_disk() -> TestResult {
+    const READERS: usize = 8;
+    const ROUNDS: usize = 50;
+    /// Serves requests from memory, but for reads while it is told to fail
+    /// them, up to a number that no reader has a use for.
+    struct Failing {
+        ram: Arc<RamDisk>,
+        fails: AtomicBool,
+        failed: AtomicUsize,
+    }
+    impl Driver for Failing {
+        fn submit(&self, requests: Vec<Request>) {
+            for request in requests {
+                let fails = request.op == Op::Read
+                    && self.fails.load(Ordering::Relaxed)
+                    && self.failed.fetch_add(1, Ordering::Relaxed) < 100 * READERS * ROUNDS;
+                match fails {
+                    true => request.done.complete(false),
+                    false => self.ram.submit(vec![request]),
+                }
+            }
+        }
+    }
+    let image = image();
+    let ram = Arc::new(RamDisk {
+        bytes: IrqSpinLock::new(image.clone()),
+        served: IrqSpinLock::new(Vec::new()),
+    });
+    let driver = Arc::new(Failing {
+        ram,
+        fails: AtomicBool::new(false),
+        failed: AtomicUsize::new(0),
+    });
+    let (device, _) = ram_device_with(image, |disk| {
+        disk.driver = crate::block::Backend::Hardware(driver.clone());
+    });
+    let fs = ext4fs::mount(device, String::from("ram"), true)
+        .map_err(|_| "the crafted image did not mount")?;
+    let file = fs.root().lookup(b"sparse").map_err(|_| "no sparse file")?;
+    driver.fails.store(true, Ordering::Relaxed);
+    let mut buf = [0u8; 64];
+    check(
+        file.read_at(0, &mut buf) == Err(Errno::EIO),
+        "a read of a failing disk did not report EIO",
+    )?;
+    check(
+        file.load_page(0, Nearby::Unknown) == Err(Errno::EIO),
+        "a fault on a failing disk did not report EIO",
+    )?;
+    let readers = Join::new();
+    for _ in 0..READERS {
+        let file = file.clone();
+        readers.spawn(move || {
+            let mut buf = [0u8; 64];
+            let mut reads = (0..ROUNDS).map(|_| file.read_at(0, &mut buf));
+            check(
+                reads.all(|read| read == Err(Errno::EIO)),
+                "one of several readers did not get EIO",
+            )
+        })?;
+    }
+    readers.wait(READERS)?;
+    // Each reads the page with its neighbours, and then alone.
+    let most = 8 * (READERS * ROUNDS + 2);
+    check(
+        driver.failed.load(Ordering::Relaxed) <= most,
+        "a page was read again and again",
+    )?;
+    driver.fails.store(false, Ordering::Relaxed);
+    check(
+        file.read_at(0, &mut buf) == Ok(buf.len()) && buf[..] == pattern(1, 64)[..],
+        "a disk that works again reads something else",
     )
 }
 

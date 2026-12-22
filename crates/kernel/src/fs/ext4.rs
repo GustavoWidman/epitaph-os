@@ -2705,11 +2705,14 @@ impl Node {
     /// first page. Holes stay zero, and the part of a page past the end of
     /// the file too. A page whose blocks cannot be found, that there is no
     /// memory for or that a direct write is on its way to ends the range
-    /// there; that is an error only for the first page.
-    fn load(&self, range: Range<u64>) -> Result<(), Errno> {
+    /// there; that is an error only for the first page. Returns what the
+    /// slot of the first page holds then, which a lookup after the read could
+    /// find empty, as a read that failed leaves it.
+    fn load(&self, range: Range<u64>) -> Result<Lookup, Errno> {
         let range = range.start..range.end.min(self.file_pages());
+        let mut slot = Lookup::Absent;
         if range.is_empty() {
-            return Ok(());
+            return Ok(slot);
         }
         make_room();
         let device = &self.shared.device;
@@ -2726,7 +2729,11 @@ impl Node {
         let mut run: Option<(u64, Option<u64>, u64)> = None;
         let mut row = Row::default();
         for index in range.clone() {
-            if !matches!(self.pages.get(index), Lookup::Absent) {
+            let held = self.pages.get(index);
+            if !matches!(held, Lookup::Absent) {
+                if index == range.start {
+                    slot = held;
+                }
                 continue;
             }
             if raw.is_inline() {
@@ -2737,6 +2744,9 @@ impl Node {
                 let bytes = unsafe { core::slice::from_raw_parts_mut(page.as_ptr(), len) };
                 fs.read_inline(&raw, 0, bytes).map_err(report)?;
                 self.pages.insert(index, page);
+                if index == range.start {
+                    slot = self.pages.get(index);
+                }
                 continue;
             }
             // The disk fills the page but for holes, zeroed below.
@@ -2745,7 +2755,13 @@ impl Node {
                 Err(err) if index == range.start => return Err(err),
                 Err(_) => break,
             };
-            if !self.pages.begin(index, &page, &done) {
+            let begun = self.pages.begin(index, &page, &done);
+            let is_ours = begun.is_ok();
+            if index == range.start {
+                let ours = || Lookup::Loading(page.clone(), done.clone());
+                slot = begun.err().unwrap_or_else(ours);
+            }
+            if !is_ours {
                 continue;
             }
             let current = match index == range.start {
@@ -2758,7 +2774,7 @@ impl Node {
                 batch.submit();
                 return match index == range.start {
                     true => Err(err),
-                    false => Ok(()),
+                    false => Ok(slot),
                 };
             }
             let first = index * blocks_per_page;
@@ -2793,7 +2809,7 @@ impl Node {
                             batch.submit();
                             return match index == range.start {
                                 true => Err(report(err)),
-                                false => Ok(()),
+                                false => Ok(slot),
                             };
                         }
                     },
@@ -2819,13 +2835,13 @@ impl Node {
                     batch.submit();
                     return match index == range.start {
                         true => Err(err),
-                        false => Ok(()),
+                        false => Ok(slot),
                     };
                 }
             }
         }
         batch.submit();
-        Ok(())
+        Ok(slot)
     }
 
     /// The page at `index`, read with the pages of `ahead` the cache does
@@ -2835,11 +2851,15 @@ impl Node {
     fn page(&self, index: u64, ahead: Range<u64>) -> Result<Arc<Page>, Errno> {
         let mut end = ahead.end.max(index + 1);
         let mut alone = false;
+        let mut held = self.pages.get(index);
         loop {
-            match self.pages.get(index) {
+            held = match held {
                 Lookup::Ready(page) => return Ok(page),
                 Lookup::Loading(page, done) => match self.pages.wait(index, page, &done) {
-                    Err(Errno::EIO) if !alone => (end, alone) = (index + 1, true),
+                    Err(Errno::EIO) if !alone => {
+                        (end, alone) = (index + 1, true);
+                        self.pages.get(index)
+                    }
                     result => return result,
                 },
                 Lookup::Absent if index >= self.file_pages() => return Err(Errno::ENXIO),

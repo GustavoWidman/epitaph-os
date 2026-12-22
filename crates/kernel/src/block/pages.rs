@@ -91,15 +91,7 @@ impl Pages {
 
     /// What the slot at `index` holds. A finished read settles first.
     pub fn get(&self, index: u64) -> Lookup {
-        let mut slots = self.slots.lock();
-        match settled(&mut slots, index) {
-            Some(Slot::Ready(page, used)) => {
-                *used = true;
-                Lookup::Ready(page.clone())
-            }
-            Some(Slot::Loading(load)) => Lookup::Loading(load.page.clone(), load.done.clone()),
-            None => Lookup::Absent,
-        }
+        found(settled(&mut self.slots.lock(), index))
     }
 
     /// Hands `visit` the ready page at `index`, or `None`, under the lock:
@@ -127,16 +119,27 @@ impl Pages {
         }
     }
 
-    /// Claims the empty slot at `index` for `page`, which `done` reads;
-    /// `false` if the slot is taken.
-    pub fn begin(&self, index: u64, page: &Arc<Page>, done: &Arc<Completion>) -> bool {
+    /// Claims the empty slot at `index` for `page`, which `done` reads, or
+    /// fails with what the slot holds. A reader that waits for the one or
+    /// the other hears of a read that fails, even one that fails at once.
+    pub fn begin(
+        &self,
+        index: u64,
+        page: &Arc<Page>,
+        done: &Arc<Completion>,
+    ) -> Result<(), Lookup> {
         self.charge(page);
-        let load = Load {
+        let load = Box::new(Load {
             page: page.clone(),
             done: done.clone(),
-        };
-        let slot = Slot::Loading(Box::new(load));
-        self.slots.lock().insert(index, slot)
+        });
+        let mut slots = self.slots.lock();
+        let slot = settled(&mut slots, index);
+        if slot.is_some() {
+            return Err(found(slot));
+        }
+        slots.insert(index, Slot::Loading(load));
+        Ok(())
     }
 
     /// Puts `page`, which is new and needs no read, in the empty slot at
@@ -391,6 +394,18 @@ fn settled(slots: &mut PageMap<Slot>, index: u64) -> Option<&mut Slot> {
     };
     *slot = Slot::Ready(page, true);
     slots.get_mut(index)
+}
+
+/// What a reader finds in a settled `slot`, which it uses.
+fn found(slot: Option<&mut Slot>) -> Lookup {
+    match slot {
+        Some(Slot::Ready(page, used)) => {
+            *used = true;
+            Lookup::Ready(page.clone())
+        }
+        Some(Slot::Loading(load)) => Lookup::Loading(load.page.clone(), load.done.clone()),
+        None => Lookup::Absent,
+    }
 }
 
 fn frame_of(page: &Page) -> PhysAddr {
