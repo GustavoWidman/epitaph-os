@@ -7,7 +7,7 @@ use std::fs::{self, File};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
-use cairn::{Kind, New, Volume, ROOT};
+use cairn::{Format, Kind, New, Volume, ROOT};
 use cairn_tools::{explain, fill, Image};
 
 use super::{
@@ -48,13 +48,15 @@ pub(super) fn write_disk(image: &Path, tree: &Tree, size: &Size) -> Result<(), S
     write_table(image, 512)?;
     let uuid = u128::from_str_radix(&ROOT_UUID.replace('-', ""), 16).expect("a UUID");
     let archive = write_archive(tree, Vec::new()).map_err(failed)?;
-    let mut volume = Volume::format(
-        open(image, true)?,
-        uuid.to_be_bytes(),
-        ROOT_LABEL.as_bytes(),
-        0,
-    )
-    .map_err(|err| format!("{}: {}", image.display(), explain(err)))?;
+    let format = Format {
+        uuid: uuid.to_be_bytes(),
+        label: ROOT_LABEL.as_bytes(),
+        // An image is the same each time.
+        secret: [0; 16],
+        now: 0,
+    };
+    let mut volume = Volume::format(open(image, true)?, &format)
+        .map_err(|err| format!("{}: {}", image.display(), explain(err)))?;
     fill(&mut volume, &archive)?;
     let finish = |volume: &mut Volume<Image>| {
         let known = find(volume, "/fixtures/stat/known")?;

@@ -4,6 +4,8 @@ use cairn_check::check;
 use cairn_device::{Device, Result};
 use crc32c::crc32c;
 use std::collections::BTreeMap;
+#[allow(deprecated)]
+use std::hash::{Hasher, SipHasher};
 use std::io::{Seek, SeekFrom, Write};
 
 const BASE: u32 = 65538;
@@ -72,11 +74,14 @@ fn extent(block: u32) -> Vec<u8> {
     b
 }
 
+/// The secret of the volumes here, which their hashes have as the key.
+const SECRET: [u64; 2] = [3, 5];
+
+#[allow(deprecated)]
 fn hash(bytes: &[u8]) -> u64 {
-    let h = bytes.iter().fold(0xcbf29ce484222325u64, |h, b| {
-        (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
-    });
-    h >> 9 << 7
+    let mut hasher = SipHasher::new_with_keys(SECRET[0], SECRET[1]);
+    hasher.write(bytes);
+    hasher.finish() >> 9 << 7
 }
 
 fn name(byte: u8) -> Item {
@@ -133,7 +138,7 @@ fn image(items: Vec<Item>, free: u32) -> Image {
         disk.insert(home, map);
     }
     index.resize(B, 0);
-    let mut header = b"CAIRN004".to_vec();
+    let mut header = b"CAIRN005".to_vec();
     header.extend(1u64.to_le_bytes());
     header.extend(3u64.to_le_bytes());
     header.extend(0u32.to_le_bytes());
@@ -145,6 +150,7 @@ fn image(items: Vec<Item>, free: u32) -> Image {
     header.extend(crc32c(&index).to_le_bytes());
     header.extend([7; 16]);
     header.extend([0; 64]);
+    header.extend(SECRET.map(u64::to_le_bytes).as_flattened());
     header.extend(crc32c(&header).to_le_bytes());
     header.resize(B, 0);
     disk.insert(0, header);
@@ -172,7 +178,7 @@ fn checksums() {
     let mut good = image(tree(), FREE);
     assert!(check(&mut good).is_clean());
     for (block, byte, location) in [
-        (0, 136, "superblock 0"),
+        (0, 152, "superblock 0"),
         (BASE + 16, 4, "map block 65554"),
         (BASE, 0, "map block 65538"),
         (LEAF, 30, "node 65558"),
@@ -422,8 +428,8 @@ fn cli_is_read_only_and_reports_multiple_faults() {
 }
 
 fn seal(header: &mut [u8]) {
-    let sum = crc32c(&header[..136]);
-    header[136..140].copy_from_slice(&sum.to_le_bytes());
+    let sum = crc32c(&header[..152]);
+    header[152..156].copy_from_slice(&sum.to_le_bytes());
 }
 
 #[test]

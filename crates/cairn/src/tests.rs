@@ -74,8 +74,15 @@ fn clean(disk: &mut impl Device) {
     assert!(report.is_clean(), "{report:?}");
 }
 
+const FORMAT: Format<'static> = Format {
+    uuid: [7; 16],
+    label: b"test",
+    secret: *b"0123456789abcdef",
+    now: 1,
+};
+
 fn format_disk<D: Device>(disk: D) -> Result<Volume<D>> {
-    let mut fs = Volume::format(disk, [7; 16], b"test", 1)?;
+    let mut fs = Volume::format(disk, &FORMAT)?;
     clean(&mut fs.disk);
     Ok(fs)
 }
@@ -609,10 +616,13 @@ fn sync_after_unlink() -> Result<()> {
 
 #[test]
 fn colliding_names_survive_replay_and_removal() -> Result<()> {
-    let a = b"u\nz\xeez,\x10\nh\xc4(\xb2F\x84Z\x8c\xfa";
-    let b = b"\x85^\x08\xe4\x8e\x18p<j\x9c:\xd2^\x8e^\xb2\xe0";
-    assert_ne!(a, b);
-    assert_eq!(names::hash(&[a]), names::hash(&[b]));
+    let (a, b) = (b"7118bffd47edf5", b"f49e843c621a84");
+    assert_eq!(
+        names::hash(&FORMAT.secret, a),
+        names::hash(&FORMAT.secret, b)
+    );
+    // Nobody finds such a pair without the secret.
+    assert_ne!(names::hash(&[1; 16], a), names::hash(&[1; 16], b));
     let mut fs = format_disk(Disk::default())?;
     let first = fs.file(ROOT, a, b"first")?;
     let second = fs.mkdir(ROOT, b)?;

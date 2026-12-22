@@ -1,4 +1,4 @@
-//! Read-only check of CAIRN004, specified in docs/cairn.md.
+//! Read-only check of CAIRN005, specified in docs/cairn.md.
 #![forbid(unsafe_code)]
 
 use cairn_device::Device;
@@ -105,6 +105,8 @@ impl Scan<'_> {
 struct State {
     end: u32,
     next: u64,
+    /// The key of the hashes.
+    secret: [u64; 2],
     nodes: HashSet<u32>,
     items: BTreeMap<Key, Vec<u8>>,
     incoming: HashMap<u64, Vec<items::Link>>,

@@ -1,6 +1,6 @@
 //! The host half of cargo xtask bench cairn.
 #![forbid(unsafe_code)]
-use cairn::{Device, Error, Kind, New, Result, Volume, BLOCK, ROOT, SECTOR};
+use cairn::{Device, Error, Format, Kind, New, Result, Volume, BLOCK, ROOT, SECTOR};
 use cairn_loads::{offsets, pattern, Archive, Files, Node, Stage, Stats, COUNT, MIB, PAGE, SIZE};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -263,7 +263,16 @@ fn main() {
         backing,
         counts: Stats::default(),
     };
-    let fs = Volume::format(disk, [0; 16], b"", 0).unwrap();
+    let fs = Volume::format(
+        disk,
+        &Format {
+            uuid: [0; 16],
+            label: b"",
+            secret: [0; 16],
+            now: 0,
+        },
+    )
+    .unwrap();
     let mut host = Host { fs };
     for line in cairn_loads::run(&mut host, &archive) {
         println!("{line}");

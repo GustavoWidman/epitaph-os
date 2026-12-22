@@ -6,6 +6,9 @@
 //! good whatever comes and goes around it.
 
 use super::*;
+// The format needs exactly SipHash 2-4, which only this hasher promises.
+#[allow(deprecated)]
+use core::hash::{Hasher, SipHasher};
 
 /// Slots of one hash.
 const SLOTS: u64 = 128;
@@ -15,17 +18,16 @@ pub(super) const SMALL: usize = 512;
 /// A device node of this kind and number covers a name of a lower layer.
 const WHITEOUT: Kind = Kind::CharDevice;
 
-/// The first key argument for what `parts` hash to. It keeps to 62 bits,
-/// so a position fits a file offset with room for `.` and `..`.
-pub(super) fn hash(parts: &[&[u8]]) -> u64 {
-    let hash = parts
-        .iter()
-        .copied()
-        .flatten()
-        .fold(0xcbf29ce484222325u64, |h, b| {
-            (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
-        });
-    (hash >> 2) & !(SLOTS - 1)
+/// The first key argument for what `bytes` hash to with the `secret` of a
+/// volume. It keeps to 62 bits, so a position fits a file offset with room
+/// for `.` and `..`.
+#[allow(deprecated)]
+pub(super) fn hash(secret: &[u8; 16], bytes: &[u8]) -> u64 {
+    let [first, second] =
+        [0, 8].map(|at| u64::from_le_bytes(secret[at..][..8].try_into().unwrap()));
+    let mut hasher = SipHasher::new_with_keys(first, second);
+    hasher.write(bytes);
+    (hasher.finish() >> 2) & !(SLOTS - 1)
 }
 
 /// One name in a directory.
@@ -94,7 +96,7 @@ impl<D: Device> Volume<D> {
         parent: u64,
         name: &[u8],
     ) -> core::result::Result<Key, Option<Key>> {
-        self.slot(Key(parent, NAME, hash(&[name])), |v| {
+        self.slot(Key(parent, NAME, hash(&self.secret, name)), |v| {
             v.get(9..) == Some(name)
         })
     }
@@ -106,7 +108,7 @@ impl<D: Device> Volume<D> {
         name: &[u8],
     ) -> core::result::Result<Key, Option<Key>> {
         let value = parent_value(parent, name);
-        self.slot(Key(id, PARENT, hash(&[&value])), |v| v == value)
+        self.slot(Key(id, PARENT, hash(&self.secret, &value)), |v| v == value)
     }
 
     fn entry(&self, parent: u64, name: &[u8]) -> Result<Entry<'_>> {
@@ -186,7 +188,7 @@ impl<D: Device> Volume<D> {
             data.len().div_ceil(BLOCK)
         };
         let mut items = SMALL + if blocks == 0 { data.len() } else { 0 };
-        let attributes = attributes::items(self.next, new.attributes)?;
+        let attributes = attributes::items(&self.secret, self.next, new.attributes)?;
         items += attributes
             .iter()
             .map(|(_, v)| tree::ITEM_HEADER + v.len())
@@ -412,7 +414,7 @@ impl<D: Device> Volume<D> {
             changes.push(self.inode_change(id, new.inode(1, 0, self.now))?);
             changes.push((key, Some(name_value(id, WHITEOUT, name))));
             let value = parent_value(from, name);
-            changes.push((Key(id, PARENT, hash(&[&value])), Some(value)));
+            changes.push((Key(id, PARENT, hash(&self.secret, &value)), Some(value)));
         }
         changes.push(self.touch(from)?);
         if from != to {

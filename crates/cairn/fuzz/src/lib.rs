@@ -1,7 +1,7 @@
 //! Shared sparse device, encoding and validation helpers for Cairn fuzz targets.
 #![forbid(unsafe_code)]
 
-use cairn::{Device, Error, Inode, Kind, Result, Volume, BLOCK, ROOT, SECTOR};
+use cairn::{Device, Error, Format, Inode, Kind, Result, Volume, BLOCK, ROOT, SECTOR};
 use crc32c::crc32c;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,9 +11,9 @@ pub const LOG: u32 = 65536 * SECTORS;
 pub const BASE: u32 = 65538;
 pub const GROUP: u32 = 1 << 18;
 pub const NODE: usize = 4 * BLOCK;
-pub const MAGIC: &[u8; 8] = b"CAIRN004";
+pub const MAGIC: &[u8; 8] = b"CAIRN005";
 /// Bytes of a superblock before its checksum.
-pub const SUPER: usize = 136;
+pub const SUPER: usize = 152;
 
 #[derive(Clone)]
 pub struct SparseDisk {
@@ -183,7 +183,15 @@ impl Device for SparseDisk {
 }
 
 pub fn format(disk: SparseDisk) -> Result<Volume<SparseDisk>> {
-    Volume::format(disk, [7; 16], b"fuzz", 1)
+    Volume::format(
+        disk,
+        &Format {
+            uuid: [7; 16],
+            label: b"fuzz",
+            secret: [3; 16],
+            now: 1,
+        },
+    )
 }
 
 /// Walk and read every entry of a mounted volume, bounding work against hostile metadata.

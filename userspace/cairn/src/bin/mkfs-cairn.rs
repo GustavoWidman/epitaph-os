@@ -1,7 +1,7 @@
 //! `mkfs.cairn`: makes an empty volume, or one with the files of an archive.
 #![forbid(unsafe_code)]
 
-use cairn::Volume;
+use cairn::{Format, Volume};
 use cairn_tools::{explain, fill, Image};
 use std::{
     fs::{self, File},
@@ -74,12 +74,17 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     Ok(options)
 }
 
+fn random() -> Result<[u8; 16], String> {
+    let mut bits = [0; 16];
+    File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bits))
+        .map_err(|err| format!("/dev/urandom: {err}"))?;
+    Ok(bits)
+}
+
 /// A UUID of random bits, as RFC 9562 has version 4.
 fn random_uuid() -> Result<[u8; 16], String> {
-    let mut uuid = [0; 16];
-    File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(&mut uuid))
-        .map_err(|err| format!("/dev/urandom: {err}"))?;
+    let mut uuid = random()?;
     uuid[6] = uuid[6] & 0x0f | 0x40;
     uuid[8] = uuid[8] & 0x3f | 0x80;
     Ok(uuid)
@@ -112,14 +117,19 @@ fn make(options: &Options) -> Result<(), String> {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |time| time.as_nanos() as i64);
     let bytes = image.bytes();
-    let mut volume =
-        Volume::format(image, uuid, options.label.as_bytes(), now).map_err(|err| match err {
-            cairn::Error::Corrupt | cairn::Error::Full => {
-                format!("{device} is too small for a volume: it has {bytes} bytes")
-            }
-            cairn::Error::Invalid => format!("a label has at most {} bytes", cairn::LABEL),
-            err => format!("{device}: {}", explain(err)),
-        })?;
+    let format = Format {
+        uuid,
+        label: options.label.as_bytes(),
+        secret: random()?,
+        now,
+    };
+    let mut volume = Volume::format(image, &format).map_err(|err| match err {
+        cairn::Error::Corrupt | cairn::Error::Full => {
+            format!("{device} is too small for a volume: it has {bytes} bytes")
+        }
+        cairn::Error::Invalid => format!("a label has at most {} bytes", cairn::LABEL),
+        err => format!("{device}: {}", explain(err)),
+    })?;
     if let Some(archive) = archive {
         fill(&mut volume, &archive)?;
     }

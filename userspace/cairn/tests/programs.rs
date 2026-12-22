@@ -138,6 +138,23 @@ fn an_archive_is_what_the_volume_has() {
     assert_eq!((inode.links, inode.size), (2, 6));
 }
 
+/// Names have other places in each volume, so that nobody can prepare some
+/// that collide.
+#[test]
+fn volumes_hash_names_apart() {
+    let place = |name: &str| {
+        let path = file(name, SIZE);
+        let uuid = "00112233-4455-6677-8899-aabbccddeeff";
+        assert!(mkfs(&["-q", "-U", uuid], &path).status.success());
+        let image = Image::open(&path, 0, None, true).unwrap();
+        let mut volume = Volume::mount(image).unwrap();
+        volume.file(ROOT, b"name", b"").unwrap();
+        let entry = volume.list(ROOT, 0).unwrap().next().unwrap().unwrap();
+        entry.position
+    };
+    assert_ne!(place("one.img"), place("other.img"));
+}
+
 #[test]
 fn what_a_device_has_stays_without_force() {
     let path = file("used.img", SIZE);

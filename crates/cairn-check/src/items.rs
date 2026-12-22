@@ -1,4 +1,6 @@
 use super::*;
+#[allow(deprecated)]
+use std::hash::{Hasher, SipHasher};
 
 #[derive(PartialEq)]
 pub(super) struct Link {
@@ -26,17 +28,16 @@ fn valid_name(name: &[u8]) -> bool {
 }
 
 // What has a hash in its key: 55 bits of it, then seven for a slot.
-fn hashes_to(key: u64, parts: &[&[u8]]) -> bool {
-    let mut h = 0xcbf29ce484222325u64;
-    for v in parts.concat() {
-        h = (h ^ u64::from(v)).wrapping_mul(0x100000001b3);
-    }
-    key < 1 << 62 && key >> 7 == h >> 9
+#[allow(deprecated)]
+fn hashes_to(secret: [u64; 2], key: u64, bytes: &[u8]) -> bool {
+    let mut hasher = SipHasher::new_with_keys(secret[0], secret[1]);
+    hasher.write(bytes);
+    key < 1 << 62 && key >> 7 == hasher.finish() >> 9
 }
 
-fn link(parent: u64, position: u64, b: &[u8]) -> Option<Link> {
+fn link(secret: [u64; 2], parent: u64, position: u64, b: &[u8]) -> Option<Link> {
     let name = b.get(9..)?;
-    if b[8] > 6 || !valid_name(name) || !hashes_to(position, &[name]) {
+    if b[8] > 6 || !valid_name(name) || !hashes_to(secret, position, name) {
         return None;
     }
     Some(Link {
@@ -47,8 +48,8 @@ fn link(parent: u64, position: u64, b: &[u8]) -> Option<Link> {
     })
 }
 
-fn valid_parent(position: u64, b: &[u8]) -> bool {
-    b.len() > 8 && valid_name(&b[8..]) && hashes_to(position, &[b])
+fn valid_parent(secret: [u64; 2], position: u64, b: &[u8]) -> bool {
+    b.len() > 8 && valid_name(&b[8..]) && hashes_to(secret, position, b)
 }
 
 fn attribute_name(b: &[u8]) -> Option<&[u8]> {
@@ -90,7 +91,7 @@ pub(super) fn last_byte(bytes: &[u8]) -> usize {
 
 impl State {
     fn update_name(&mut self, k: Key, value: &[u8], insert: bool) -> bool {
-        let Some(link) = link(k.0, k.2, value) else {
+        let Some(link) = link(self.secret, k.0, k.2, value) else {
             return false;
         };
         self.changed.insert(link.child);
@@ -270,9 +271,10 @@ impl State {
                     }
                     true
                 }
-                PARENT => valid_parent(arg, b) && !self.repeats(k, |v| v == b),
+                PARENT => valid_parent(self.secret, arg, b) && !self.repeats(k, |v| v == b),
                 ATTRIBUTE => attribute_name(b).is_some_and(|name| {
-                    hashes_to(arg, &[name]) && !self.repeats(k, |v| attribute_name(v) == Some(name))
+                    hashes_to(self.secret, arg, name)
+                        && !self.repeats(k, |v| attribute_name(v) == Some(name))
                 }),
                 _ => {
                     self.changed.insert(arg);

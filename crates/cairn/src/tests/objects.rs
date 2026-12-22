@@ -871,10 +871,22 @@ fn a_log_cannot_free_more_than_the_volume_has() -> Result<()> {
 fn a_superblock_says_which_volume_it_is() -> Result<()> {
     let label = [b'x'; LABEL];
     assert!(matches!(
-        Volume::format(Disk::default(), [1; 16], &[b'x'; LABEL + 1], 0),
+        Volume::format(
+            Disk::default(),
+            &Format {
+                label: &[b'x'; LABEL + 1],
+                ..FORMAT
+            }
+        ),
         Err(Error::Invalid)
     ));
-    let fs = Volume::format(Disk::default(), [9; 16], &label, 5)?;
+    let format = Format {
+        uuid: [9; 16],
+        label: &label,
+        now: 5,
+        ..FORMAT
+    };
+    let fs = Volume::format(Disk::default(), &format)?;
     let mut fs = mount(fs.disk)?;
     assert_eq!((fs.uuid(), fs.label()), ([9; 16], &label[..]));
     assert_eq!(fs.inode(ROOT)?.birth, 5);
