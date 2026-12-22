@@ -16,6 +16,7 @@ pub mod aio;
 mod consts;
 pub mod coredump;
 mod crossing;
+pub mod device_mapper;
 pub mod futex;
 mod generated;
 pub mod ipc;
