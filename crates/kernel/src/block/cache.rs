@@ -18,6 +18,7 @@ use super::{
 use crate::{
     cgroup::memory::Choice,
     mm::{self, PhysAddr, Row},
+    sched,
 };
 
 const SHARDS: usize = 32;
@@ -280,6 +281,8 @@ impl Cache {
         let mut writing = batch();
         let mut kept = 0;
         for &(offset, data) in writes {
+            // A checkpoint may bring a whole journal.
+            sched::reschedule_if_needed();
             let (index, within) = (offset / PAGE, (offset % PAGE) as usize);
             if within + data.len() > PAGE_SIZE
                 || !(offset | data.len() as u64).is_multiple_of(block)
