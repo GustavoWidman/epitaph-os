@@ -41,6 +41,7 @@ pub(super) fn programs(
             "stack",
             "trampoline",
             "float",
+            "simd",
             "files",
             "sandboxed",
             "fault",
