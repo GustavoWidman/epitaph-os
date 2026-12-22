@@ -14,6 +14,10 @@
 //! theirs together. One that then does not, as a signal came or somebody else
 //! was faster, has the next try.
 //!
+//! A filesystem may keep the locks on its files itself, as one that a program
+//! serves does for all who use the files over a network. Then they are not
+//! here, and it lets go of them as it hears of closes.
+//!
 //! A file has an entry here while something holds or awaits a lock on it.
 //! Whoever does keeps the file open, so its inode's address names it.
 
@@ -24,7 +28,8 @@ use core::{cmp::Ordering, fmt::Write};
 
 use abi::{Errno, FcntlCmd, Flock, FlockOp, LockType};
 use vfs::{
-    Dev, FdTable, HeldLocks, Lock, LockKind, LockWaiters, Locks, OpenFile, Span, Whence, LAST_BYTE,
+    Dev, FdTable, HeldLocks, Inode, Lock, LockKind, LockRequest, LockWaiters, Locks, OpenFile,
+    Span, Whence, LAST_BYTE,
 };
 
 use crate::{
@@ -378,22 +383,46 @@ fn record(waiter: &Waiter, lock: &Lock<Owner>, holder: Owner) -> bool {
     true
 }
 
+/// The open file behind `file`, if its filesystem keeps the locks on it itself:
+/// those of `flock` for the `whole` file, or else those of `fcntl`.
+fn keeper(file: &OpenFile, whole: bool) -> Option<&Arc<dyn Inode>> {
+    file.inode().filter(|inode| inode.keeps_locks(whole))
+}
+
+/// Asks `keeper` to take a lock or to let go of one.
+fn ask(keeper: &Arc<dyn Inode>, lock: &LockRequest, waits: bool) -> Result<(), Errno> {
+    keeper.set_lock(lock, waits).map_err(|err| match err {
+        Errno::EINTR => signal::interrupted(Restart::Sys),
+        err => err,
+    })
+}
+
 /// `flock`. A lock of the other kind is given up before the new one is
 /// taken, as on Linux, so a conversion that fails loses it.
 pub fn flock(file: &OpenFile, operation: u32) -> Result<u64, Errno> {
     let owner = Owner::description(file);
     let wait = operation & FlockOp::LOCK_NB.0 == 0;
     let kind = match FlockOp(operation & !FlockOp::LOCK_NB.0) {
-        FlockOp::LOCK_SH => LockKind::Shared,
-        FlockOp::LOCK_EX => LockKind::Exclusive,
-        FlockOp::LOCK_UN => {
-            key(file)?;
-            if let Some(entry) = Entry::existing(file) {
-                entry.unlock(Space::Whole, owner, Span::FILE);
-            }
-            return Ok(0);
-        }
+        FlockOp::LOCK_SH => Some(LockKind::Shared),
+        FlockOp::LOCK_EX => Some(LockKind::Exclusive),
+        FlockOp::LOCK_UN => None,
         _ => return Err(Errno::EINVAL),
+    };
+    key(file)?;
+    if let Some(keeper) = keeper(file, true) {
+        let lock = LockRequest {
+            owner: owner.address as u64,
+            kind,
+            span: Span::FILE,
+            is_whole: true,
+        };
+        return ask(keeper, &lock, wait).map(|()| 0);
+    }
+    let Some(kind) = kind else {
+        if let Some(entry) = Entry::existing(file) {
+            entry.unlock(Space::Whole, owner, Span::FILE);
+        }
+        return Ok(0);
     };
     let entry = Entry::of(file)?;
     {
@@ -442,12 +471,29 @@ pub fn fcntl(
         _ => return Err(Errno::EINVAL),
     };
     let span = span(&file, flock)?;
+    let keeper = keeper(&file, false);
+    let request = LockRequest {
+        owner: owner.address as u64,
+        kind,
+        span,
+        is_whole: false,
+    };
 
     if matches!(command, FcntlCmd::F_GETLK | FcntlCmd::F_OFD_GETLK) {
         let kind = kind.ok_or(Errno::EINVAL)?;
         let wanted = Lock { owner, kind, span };
-        let conflict = Entry::existing(&file)
-            .and_then(|entry| entry.locks().state.lock().records.held.conflict(&wanted));
+        let conflict = match keeper {
+            Some(keeper) => keeper.lock_conflict(&request)?.map(|held| Lock {
+                owner: Owner {
+                    address: 0,
+                    pid: if of_description { -1 } else { held.owner },
+                },
+                kind: held.kind,
+                span: held.span,
+            }),
+            None => Entry::existing(&file)
+                .and_then(|entry| entry.locks().state.lock().records.held.conflict(&wanted)),
+        };
         return Ok(Some(match conflict {
             Some(held) => describe(&held),
             None => Flock {
@@ -457,7 +503,9 @@ pub fn fcntl(
         }));
     }
     let Some(kind) = kind else {
-        if let Some(entry) = Entry::existing(&file) {
+        if let Some(keeper) = keeper {
+            ask(keeper, &request, false)?;
+        } else if let Some(entry) = Entry::existing(&file) {
             entry.unlock(Space::Records, owner, span);
         }
         return Ok(None);
@@ -469,16 +517,29 @@ pub fn fcntl(
     if !allowed {
         return Err(Errno::EBADF);
     }
+    let wait = matches!(command, FcntlCmd::F_SETLKW | FcntlCmd::F_OFD_SETLKW);
+    // Another thread may have closed the descriptor meanwhile, before there
+    // was a lock to give up with it.
+    let still_open = || files.get(fd).is_ok_and(|now| Arc::ptr_eq(&now, &file));
+    if let Some(keeper) = keeper {
+        crate::fs::watch_closes(files);
+        ask(keeper, &request, wait)?;
+        if !of_description && !still_open() {
+            let undo = LockRequest {
+                kind: None,
+                ..request
+            };
+            let _ = keeper.set_lock(&undo, false);
+            return Err(Errno::EBADF);
+        }
+        return Ok(None);
+    }
     match of_description {
         true => file.unlock_on_release(description_released),
         false => crate::fs::watch_closes(files),
     }
-    let wait = matches!(command, FcntlCmd::F_SETLKW | FcntlCmd::F_OFD_SETLKW);
     let entry = Entry::of(&file)?;
     entry.lock(Space::Records, Lock { owner, kind, span }, wait)?;
-    // Another thread may have closed the descriptor meanwhile, before there
-    // was a lock to give up with it.
-    let still_open = || files.get(fd).is_ok_and(|now| Arc::ptr_eq(&now, &file));
     if !of_description && !still_open() {
         entry.unlock(Space::Records, owner, span);
         return Err(Errno::EBADF);

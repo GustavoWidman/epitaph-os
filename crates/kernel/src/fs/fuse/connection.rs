@@ -398,6 +398,20 @@ impl Connection {
         }
     }
 
+    /// The number of the calling process where the server is.
+    pub fn own_pid(&self) -> u32 {
+        let task = sched::current();
+        let thread = task.user();
+        thread.map_or(0, |thread| self.pids.shown(thread.process().pid()) as u32)
+    }
+
+    /// The process that has the number `pid` where the server is; 0 if there
+    /// is none.
+    pub fn process_of(&self, pid: u32) -> i32 {
+        let pid = i32::try_from(pid).ok().filter(|&pid| pid > 0);
+        pid.and_then(|pid| self.pids.id(pid)).unwrap_or(0)
+    }
+
     /// The number that stands for the owner `owner` of locks.
     pub fn lock_owner(&self, owner: u64) -> u64 {
         ::fuse::scramble(self.key, owner)

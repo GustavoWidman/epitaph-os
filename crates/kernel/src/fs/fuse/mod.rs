@@ -8,6 +8,7 @@
 mod connection;
 mod data;
 mod device;
+mod lock;
 mod names;
 mod node;
 mod open;
