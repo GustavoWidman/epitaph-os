@@ -5,7 +5,7 @@ use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::CpuSched;
-use crate::{percpu, time::Instant};
+use crate::{irq, percpu, time::Instant};
 
 /// What runs when a timer is due. It runs in the timer interrupt, so it
 /// must not block.
@@ -153,8 +153,9 @@ pub(super) fn run_due(now: Instant) {
     loop {
         let due = cpu.sched.lock().timers.pop_due(now);
         let Some((key, expiry)) = due else {
-            return;
+            return irq::time::resume();
         };
+        irq::time::defer();
         expiry.expire(key);
     }
 }

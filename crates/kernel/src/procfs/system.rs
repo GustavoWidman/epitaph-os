@@ -4,6 +4,7 @@
 
 use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::{
+    array,
     fmt::Write,
     ops::RangeInclusive,
     sync::atomic::{AtomicI32, AtomicU32, Ordering},
@@ -1413,6 +1414,14 @@ fn schedstat() -> String {
     out
 }
 
+/// Ticks in user mode, of nice tasks, in the kernel, idle, waiting for a
+/// disk, of interrupts and of their deferred work, then the three about
+/// virtual machines, which are zero.
+fn cpu_line(ticks: [u64; 7]) -> String {
+    let [user, nice, system, idle, iowait, irq, softirq] = ticks;
+    format!("{user} {nice} {system} {idle} {iowait} {irq} {softirq} 0 0 0")
+}
+
 /// CPU time in the clock ticks of `/proc/stat`, 100 a second.
 fn stat() -> String {
     let boot = (time::realtime().as_secs()).saturating_sub(Clock::Boottime.now().as_secs());
@@ -1425,17 +1434,23 @@ fn stat() -> String {
             let times = sched::cpu_times(cpu);
             (
                 cpu.id,
-                [times.user, times.system, times.idle].map(user_hz_ticks),
+                [
+                    times.user,
+                    0,
+                    times.system,
+                    times.idle,
+                    times.iowait,
+                    times.irq,
+                    times.softirq,
+                ]
+                .map(user_hz_ticks),
             )
         })
         .collect();
-    let [user, system, idle] = [0, 1, 2].map(|kind| -> u64 {
-        let of_kind = times.iter().map(|(_, ticks)| ticks[kind]);
-        of_kind.sum()
-    });
-    let mut out = format!("cpu  {user} 0 {system} {idle} 0 0 0 0 0 0\n");
-    for (id, [user, system, idle]) in times {
-        let _ = writeln!(out, "cpu{id} {user} 0 {system} {idle} 0 0 0 0 0 0");
+    let all = array::from_fn(|kind| times.iter().map(|(_, ticks)| ticks[kind]).sum());
+    let mut out = format!("cpu  {}\n", cpu_line(all));
+    for (id, ticks) in times {
+        let _ = writeln!(out, "cpu{id} {}", cpu_line(ticks));
     }
     crate::irq::count::stat(&mut out, false);
     let switches: u64 = online

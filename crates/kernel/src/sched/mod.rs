@@ -107,6 +107,10 @@ pub(crate) struct CpuSched {
     /// When this CPU last switched tasks, or last charged the one it runs.
     switched_at: Instant,
     times: cputime::CpuTimes,
+    /// Nanoseconds of interrupts that `times` leaves out.
+    served: u64,
+    /// The tasks asleep that wait for a disk and went to sleep here.
+    disk_waits: u32,
     /// The waits that ended on this CPU: nanoseconds and number.
     waited: u64,
     arrivals: u64,
@@ -138,6 +142,8 @@ impl CpuSched {
             leaving: None,
             switched_at: Instant::from_nanos(0),
             times: cputime::CpuTimes::ZERO,
+            served: 0,
+            disk_waits: 0,
             waited: 0,
             arrivals: 0,
             switches: 0,
@@ -411,14 +417,22 @@ fn rouse_locked(task: &Arc<Task>) -> bool {
     let home = task.cpu();
     {
         let cpu = percpu::get(home).expect("task belongs to a CPU that is not up");
-        let _sched = cpu.sched.lock();
-        if ptr::eq(cpu.current.load(Ordering::Relaxed), Arc::as_ptr(task)) {
+        let mut sched = cpu.sched.lock();
+        let current = cpu.current.load(Ordering::Relaxed);
+        if ptr::eq(current, Arc::as_ptr(task)) {
             // It has not switched away yet, and will not now.
             task.set_state(State::Running);
             return true;
         }
-        if pressure::counts_asleep(task) {
-            pressure::dequeued(home, task, time::now());
+        let waited = task.waits_for_io();
+        if waited || pressure::counts_asleep(task) {
+            let now = time::now();
+            if waited {
+                // SAFETY: the current task stays the CPU's until it switches,
+                // for which it needs the lock of this.
+                sched.disk_answered(unsafe { &*current }, now);
+            }
+            pressure::dequeued(home, task, now);
         }
     }
     let target = percpu::get(choose_cpu(task, home)).expect("chose a CPU that is not up");
@@ -780,6 +794,9 @@ fn switch(yields: bool) {
     } else if !prev_idle {
         sched.leave(&prev).tell(&mut sched, now);
         prev.busy.store(false, Ordering::Relaxed);
+        if prev_state == State::Blocked && prev.waits_for_io() {
+            sched.wait_for_disk();
+        }
     }
     let next = match sched.realtime.is_empty() {
         true => sched.queue.pop(now.as_nanos()),

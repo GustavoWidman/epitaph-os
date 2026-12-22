@@ -26,7 +26,7 @@ left_out() {
     socket) ;;
     # Fails on Linux too, and Epitaph does not resize rings.
     resize-rings) ;;
-    # Wants /proc/stat to count the time processors wait for a disk.
+    # Wants a wait for any request of a ring to count as one for a disk.
     iowait) ;;
     # Wants a Unix socket to count what is sent as Linux does.
     poll) ;;

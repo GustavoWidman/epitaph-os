@@ -46,8 +46,10 @@ fn hard(number: usize) {
     COUNTS[percpu::this().id].hard[number].fetch_add(1, Relaxed);
 }
 
-/// A pass over a receive queue or a delivery on the loopback interface.
+/// A pass over a receive queue or a delivery on the loopback interface. The
+/// rest of an interrupt that makes one counts as deferred work.
 pub fn receive() {
+    super::time::defer();
     COUNTS[percpu::this().id].receive.fetch_add(1, Relaxed);
 }
 

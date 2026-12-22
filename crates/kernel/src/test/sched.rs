@@ -91,6 +91,8 @@ pub(super) const TESTS: &[Test] = &[
     ("pressure_states", pressure_states),
     ("pressure_idle_wakes", pressure_idle_wakes),
     ("io_waits_count", io_waits_count),
+    ("disk_wait_time", disk_wait_time),
+    ("interrupt_time", interrupt_time),
 ];
 
 /// User and system time share what a task ran as its ticks do, add up to it,
@@ -790,4 +792,71 @@ fn io_waits_count() -> TestResult {
         !pressure::kept() || counted >= 1,
         "a thread asleep waiting for I/O is not counted as blocked",
     )
+}
+
+/// The time a CPU has nothing to run while a thread that went to sleep there
+/// waits for I/O is its own, and stops with that thread's wait.
+fn disk_wait_time() -> TestResult {
+    let last = percpu::online().iter().last().unwrap_or(0);
+    let cpu = percpu::get(last).ok_or("no such CPU")?;
+    let waited = |io: bool| {
+        let before = sched::cpu_times(cpu).iowait;
+        let join = Join::new();
+        join.spawn_on(CpuSet(1 << last), move || {
+            match io {
+                true => sched::io_wait(|| sched::sleep(SLEEP_LIMIT)),
+                false => sched::sleep(SLEEP_LIMIT),
+            }
+            Ok(())
+        })?;
+        join.wait(1)?;
+        Ok(sched::cpu_times(cpu).iowait - before)
+    };
+    let half = SLEEP_LIMIT.as_nanos() as u64 / 2;
+    check(waited(true)? > half, "a wait for I/O is not the CPU's too")?;
+    check(waited(false)? < half, "a sleep counts as a wait for I/O")
+}
+
+/// What a kernel timer does counts as deferred work of its interrupt, and
+/// not as time of the CPU with a task or without one.
+fn interrupt_time() -> TestResult {
+    const WORK: Duration = Duration::from_millis(20);
+    struct Spin;
+    impl Expiry for Spin {
+        fn expire(self: Arc<Self>, _: TimerKey) {
+            let end = time::now() + WORK;
+            while time::now() < end {
+                core::hint::spin_loop();
+            }
+        }
+    }
+    let join = Join::new();
+    // On one CPU, as it asks for that one's times.
+    join.spawn_on(CpuSet(1), || {
+        let cpu = percpu::this();
+        let work = WORK.as_nanos() as u64;
+        let (before, start) = (sched::cpu_times(cpu), time::now());
+        timer::arm(start + Duration::from_millis(10), Arc::new(Spin));
+        sched::sleep(SLEEP);
+        // The clock counts until the thread gives the CPU away.
+        sched::sleep(Duration::from_millis(1));
+        let after = sched::cpu_times(cpu);
+        let passed = time::now().saturating_duration_since(start).as_nanos() as u64;
+        let deferred = after.softirq - before.softirq;
+        check(
+            deferred >= work * 9 / 10,
+            "the work of a timer does not count as deferred",
+        )?;
+        check(
+            after.irq - before.irq < work,
+            "the work of a timer counts as its handler's",
+        )?;
+        let rest = after.idle + after.iowait + after.busy().total()
+            - (before.idle + before.iowait + before.busy().total());
+        check(
+            rest <= passed + work / 2,
+            "the time of an interrupt counts twice",
+        )
+    })?;
+    join.wait(1)
 }

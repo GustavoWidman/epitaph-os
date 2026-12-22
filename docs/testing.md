@@ -664,6 +664,8 @@ The IPv6 interface tests use private network namespaces. `user::ipv6_anycast` ch
 
 `user::loadavg` checks the format of `/proc/loadavg`, that `sysinfo` gives the same averages and about as many threads, and that `ctxt` in `/proc/stat` grows across a sleep. Then three threads spin until the averages take a sample, and each average has to move at least as far toward three as Linux's arithmetic takes it in one. `sched::io_waits_count` puts a kernel thread to sleep waiting for I/O and checks that it is in the `D` state and counted among the tasks blocked on I/O until it wakes.
 
+`disk::cpu_waits` reads from the disk past the page cache and sleeps for moments, on one processor, until `/proc/stat` has ticks of `iowait` and of `irq` or `softirq` for it, and checks that all its columns together grow as fast as the clock. `sched::disk_wait_time` checks that a CPU's wait for I/O starts and ends with that of a thread, and `sched::interrupt_time` that a kernel timer's work counts as deferred and only once.
+
 `user::psi_cpu` pins two busy tasks in one cgroup to the same CPU for ten seconds. It checks the pressure averages and totals, watches thresholds with poll and epoll, and disables and resumes accounting. `disk::psi_stalls` checks the I/O and memory stall totals after direct reads and throttling at `memory.high`.
 
 `user::wake_bench` prints how late a timer fires and how long a request through a pipe takes to be answered, as the median, the 99th percentile and the worst, on a machine that has nothing else to do, one busy thread for each CPU, and two, and how much the busy threads get done meanwhile. Its last line, `wake_messages`, is the time many senders and receivers take to pass their messages.
