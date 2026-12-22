@@ -428,6 +428,21 @@ fn removed_timeouts() {
     expect(ring.run(remove.op_flags(1 << 9)), -EINVAL, "its flags");
 }
 
+/// The nanoseconds of a time may be more than a second, but not less than
+/// nothing.
+fn odd_times() {
+    let ring = &Ring::new(8);
+    let time = |sec: i64, nsec: i64| Time { sec, nsec };
+    let long = time(0, 1_050_000_000);
+    let start = Instant::now();
+    expect(ring.run(timeout(1, &long, 0, 0)), -ETIME, "1050 ms");
+    since(start, 1050, "1050 ms in nanoseconds");
+    for wrong in [time(-1, 0), time(1, -1)] {
+        let end = ring.run(timeout(1, &wrong, 0, 0));
+        expect(end, -EINVAL, "a time before now");
+    }
+}
+
 /// A timeout that gets another time goes by the clock it had.
 fn updated_clocks() {
     let ring = &Ring::new(8);
@@ -568,6 +583,7 @@ fn main() {
     deferred_timeouts();
     multishot_timeouts();
     removed_timeouts();
+    odd_times();
     updated_clocks();
     linked_timeouts();
     timeouts_in_chains();
