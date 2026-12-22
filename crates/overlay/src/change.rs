@@ -196,10 +196,12 @@ impl Node {
         }
         child.link_up(self, name)?;
         let covers = shared.covers(&self.body(), name)?;
-        match (dir.child(name, None)?, covers) {
-            (None, true) => shared.white_out(dir, name, None)?,
-            (Some(_), true) => shared.white_out(dir, name, Some(is_dir))?,
-            (Some(_), false) if is_dir => match shared.mounter.rmdir(dir, name) {
+        let is_upper = dir.child(name, None)?.is_some();
+        let _leaving = child.leaving_upper(self, name);
+        match (is_upper, covers) {
+            (false, true) => shared.white_out(dir, name, None)?,
+            (true, true) => shared.white_out(dir, name, Some(is_dir))?,
+            (true, false) if is_dir => match shared.mounter.rmdir(dir, name) {
                 // Nothing but whiteouts is left in it.
                 Err(Errno::ENOTEMPTY) => {
                     let temporary = shared.temporary();
@@ -209,8 +211,8 @@ impl Node {
                 }
                 removed => removed?,
             },
-            (Some(_), false) => shared.mounter.unlink(dir, name)?,
-            (None, false) => return Err(Errno::ESTALE),
+            (true, false) => shared.mounter.unlink(dir, name)?,
+            (false, false) => return Err(Errno::ESTALE),
         }
         self.set_child(name, None);
         child.lost_name(self, name);
@@ -333,9 +335,10 @@ impl Node {
                 to.dir.clear(&to_dir, to.name, new)?;
             }
         }
-        let there = to_dir.child(to.name, None)?;
         let over_whiteout = to.node.is_none()
-            && there.is_some_and(|there| shared.whiteout(&there, &there.metadata()));
+            && to_dir
+                .child(to.name, None)?
+                .is_some_and(|there| shared.whiteout(&there, &there.metadata()));
         let mut leaves_whiteout = false;
         let mode = if exchange {
             RenameMode::Exchange
@@ -359,6 +362,8 @@ impl Node {
         if let Some(new) = to.node.filter(|_| exchange) {
             new.ready_to_move(self, &from_dir, same_dir)?;
         }
+        let replaced = to.node.filter(|_| !exchange);
+        let _leaving = replaced.and_then(|replaced| replaced.leaving_upper(to.dir, to.name));
         shared
             .mounter
             .rename(&from_dir, old_name, &to_dir, to.name, mode)?;
