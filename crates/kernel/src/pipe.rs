@@ -84,6 +84,9 @@ struct Ring {
     /// Where the oldest byte is.
     head: usize,
     len: usize,
+    /// How many bytes before `head` a [`Claim`] took and may put back. Their
+    /// room is not free.
+    claimed: usize,
     /// How many of the pages have had a byte since the ring last ran empty.
     reached: usize,
     readers: usize,
@@ -97,7 +100,12 @@ struct Ring {
 
 impl Ring {
     fn free(&self) -> usize {
-        self.size - self.len
+        self.size - self.len - self.claimed
+    }
+
+    /// Whether no byte comes any more.
+    fn ended(&self) -> bool {
+        self.writers == 0 && self.claimed == 0
     }
 
     fn pop(&mut self, out: &mut [u8]) -> usize {
@@ -106,12 +114,13 @@ impl Ring {
         count
     }
 
-    /// Moves the contents into a ring of `size` bytes, which holds them.
+    /// Moves the contents into a ring of `size` bytes, which holds them and
+    /// what is claimed.
     fn resize(&mut self, size: usize) -> Result<(), Errno> {
         let mut pages = Vec::new();
-        add_pages(&mut pages, self.len.div_ceil(PAGE_SIZE))?;
-        let mut at = self.head;
-        let mut left = self.len;
+        let mut left = self.claimed + self.len;
+        add_pages(&mut pages, left.div_ceil(PAGE_SIZE))?;
+        let mut at = self.before_head(self.claimed);
         for page in &mut pages {
             let count = left.min(PAGE_SIZE);
             self.copy_from(at, &mut page[..count]);
@@ -121,8 +130,13 @@ impl Ring {
         self.reached = pages.len();
         self.pages = pages;
         self.size = size;
-        self.head = 0;
+        self.head = self.claimed % size;
         Ok(())
+    }
+
+    /// Where the byte is that comes `count` before the oldest.
+    fn before_head(&self, count: usize) -> usize {
+        (self.head + self.size - count) % self.size
     }
 
     /// Copies up to `out.len()` of the oldest bytes without taking them.
@@ -150,11 +164,36 @@ impl Ring {
         let count = count.min(self.len);
         self.head = (self.head + count) % self.size;
         self.len -= count;
-        if self.len == 0 {
+        self.start_over();
+    }
+
+    /// Begins at the first page again, if the ring is empty.
+    fn start_over(&mut self) {
+        if self.len == 0 && self.claimed == 0 {
             self.pages.truncate(self.reached);
             self.head = 0;
             self.reached = 0;
         }
+    }
+
+    /// Takes as many of the oldest bytes as go into `out`, and keeps their
+    /// room.
+    fn claim(&mut self, out: &mut [u8]) -> usize {
+        let count = self.peek(out);
+        self.claimed += count;
+        self.discard(count);
+        count
+    }
+
+    /// Ends the claim of `count` bytes, of which `rest` are the oldest of the
+    /// pipe again. The ring had its bytes there since it was last empty, so
+    /// the pages are there.
+    fn settle(&mut self, count: usize, rest: &[u8]) {
+        self.claimed -= count;
+        self.head = self.before_head(rest.len());
+        self.len += rest.len();
+        self.copy_to(self.head, rest);
+        self.start_over();
     }
 
     /// Adds as much of `data` as there is room for. `ENOMEM`, and nothing
@@ -167,18 +206,22 @@ impl Ring {
             add_pages(&mut self.pages, needed)?;
         }
         self.reached = self.reached.max(needed);
-        let mut at = (self.head + self.len) % self.size;
+        self.copy_to((self.head + self.len) % self.size, &data[..count]);
+        self.len += count;
+        Ok(count)
+    }
+
+    /// Writes `data` over the bytes from `at` on.
+    fn copy_to(&mut self, mut at: usize, data: &[u8]) {
         let mut done = 0;
-        while done < count {
+        while done < data.len() {
             let within = at % PAGE_SIZE;
-            let piece = (count - done).min(PAGE_SIZE - within);
+            let piece = (data.len() - done).min(PAGE_SIZE - within);
             let page = &mut self.pages[at / PAGE_SIZE];
             page[within..within + piece].copy_from_slice(&data[done..done + piece]);
             done += piece;
             at = (at + piece) % self.size;
         }
-        self.len += count;
-        Ok(count)
     }
 }
 
@@ -234,6 +277,7 @@ impl Pipe {
                 size: capacity,
                 head: 0,
                 len: 0,
+                claimed: 0,
                 reached: 0,
                 readers: 0,
                 writers: 0,
@@ -390,7 +434,7 @@ impl FileOps for End {
                     self.pipe.head.notify(DRAINED);
                     return Ok(count);
                 }
-                if ring.writers == 0 || buf.is_empty() {
+                if ring.ended() || buf.is_empty() {
                     return Ok(0);
                 }
             }
@@ -399,7 +443,7 @@ impl FileOps for End {
             }
             self.pipe.head.wait(FILLED, None, Restart::Sys, || {
                 let ring = self.pipe.ring.lock();
-                (ring.len > 0 || ring.writers == 0).then_some(())
+                (ring.len > 0 || ring.ended()).then_some(())
             })?;
         }
     }
@@ -466,7 +510,7 @@ impl FileOps for End {
             if ring.len > 0 {
                 events = events | PollEvents::IN | PollEvents::RDNORM;
             }
-            if ring.writers == 0 && self.alone_since != Some(ring.writers_ever) {
+            if ring.ended() && self.alone_since != Some(ring.writers_ever) {
                 events = events | PollEvents::HUP;
             }
         }
@@ -559,7 +603,7 @@ pub fn set_size(file: &OpenFile, size: u32, privileged: bool) -> Result<usize, E
     }
     let resized = match ring.size == size {
         true => Ok(()),
-        false if ring.len > size => Err(Errno::EBUSY),
+        false if ring.claimed + ring.len > size => Err(Errno::EBUSY),
         false => ring.resize(size),
     };
     if resized.is_err() {
@@ -577,16 +621,20 @@ pub fn is_pipe(file: &OpenFile) -> bool {
     end(file).is_some()
 }
 
-/// Waits until the pipe behind the read end `file` holds bytes, then
-/// copies up to `buf.len()` of them without taking them. `Ok(0)` once no
-/// writer is left.
-pub fn peek(file: &OpenFile, buf: &mut [u8], nonblocking: bool) -> Result<usize, Errno> {
-    let end = end(file).ok_or(Errno::EINVAL)?;
+/// Waits until the pipe of the read end `end` holds bytes, and returns
+/// what `take` makes of its ring. It gets one without bytes once no writer is
+/// left, or if `wants` nothing.
+fn when_filled(
+    end: &End,
+    wants: usize,
+    nonblocking: bool,
+    mut take: impl FnMut(&mut Ring) -> usize,
+) -> Result<usize, Errno> {
     loop {
         {
-            let ring = end.pipe.ring.lock();
-            if ring.len > 0 || ring.writers == 0 || buf.is_empty() {
-                return Ok(ring.peek(buf));
+            let mut ring = end.pipe.ring.lock();
+            if ring.len > 0 || ring.ended() || wants == 0 {
+                return Ok(take(&mut ring));
             }
         }
         if nonblocking {
@@ -594,16 +642,70 @@ pub fn peek(file: &OpenFile, buf: &mut [u8], nonblocking: bool) -> Result<usize,
         }
         end.pipe.head.wait(FILLED, None, Restart::Sys, || {
             let ring = end.pipe.ring.lock();
-            (ring.len > 0 || ring.writers == 0).then_some(())
+            (ring.len > 0 || ring.ended()).then_some(())
         })?;
     }
 }
 
-/// Takes the `count` oldest bytes that [`peek`] showed.
-pub fn consume(file: &OpenFile, count: usize) {
-    if let Some(end) = end(file) {
-        end.pipe.ring.lock().discard(count);
-        end.pipe.head.notify(DRAINED);
+/// Waits until the pipe behind the read end `file` holds bytes, then
+/// copies up to `buf.len()` of them without taking them. `Ok(0)` once no
+/// writer is left.
+pub fn peek(file: &OpenFile, buf: &mut [u8], nonblocking: bool) -> Result<usize, Errno> {
+    let end = end(file).ok_or(Errno::EINVAL)?;
+    let len = buf.len();
+    when_filled(&end, len, nonblocking, |ring| ring.peek(buf))
+}
+
+/// Bytes on their way from a pipe to somewhere that may not take them all.
+/// Those it does not take go back to the front of the pipe when this is
+/// dropped. Other readers go on with the bytes behind them meanwhile, but
+/// for the end of the pipe, which comes after these.
+pub struct Claim<'a> {
+    end: Arc<End>,
+    bytes: &'a [u8],
+    taken: usize,
+}
+
+impl<'a> Claim<'a> {
+    /// Waits as [`peek`] does, and takes the bytes from the pipe into `buf`.
+    pub fn new(file: &OpenFile, buf: &'a mut [u8], nonblocking: bool) -> Result<Claim<'a>, Errno> {
+        let end = end(file).ok_or(Errno::EINVAL)?;
+        let len = buf.len();
+        let count = when_filled(&end, len, nonblocking, |ring| ring.claim(buf))?;
+        Ok(Claim {
+            end,
+            bytes: &buf[..count],
+            taken: 0,
+        })
+    }
+
+    pub fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    /// The first `count` bytes arrived, and the others go back.
+    pub fn pass(mut self, count: usize) {
+        self.taken = count;
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        let rest = &self.bytes[self.taken..];
+        let mut ring = self.end.pipe.ring.lock();
+        ring.settle(self.bytes.len(), rest);
+        let ended = ring.ended();
+        drop(ring);
+        let head = &self.end.pipe.head;
+        if self.taken > 0 {
+            head.notify(DRAINED);
+        }
+        if ended {
+            // Readers that waited for these bytes see `HUP`.
+            head.notify(poll::ALWAYS);
+        } else if !rest.is_empty() {
+            head.notify(FILLED);
+        }
     }
 }
 

@@ -2,8 +2,8 @@
 //!
 //! A file on the reading side hands its pages' bytes straight to the
 //! writing side, which copies them once, or not at all for `/dev/null`. A
-//! pipe on the reading side is only peeked into a kernel buffer, and gives
-//! up exactly the bytes the other side took, so nothing is lost to a short
+//! pipe on the reading side has its bytes taken into a kernel buffer, and gets
+//! those back that the other side did not take, so nothing is lost to a short
 //! write; a pipe on the writing side is offered no more than it has room
 //! for.
 
@@ -16,7 +16,12 @@ use super::{
     rw::{iovecs, to_vectors, total, write_room, writing, Cursor, MAX_COUNT},
     Result,
 };
-use crate::{cgroup::memory, pipe, process::file, uaccess};
+use crate::{
+    cgroup::memory,
+    pipe::{self, Claim},
+    process::file,
+    uaccess,
+};
 
 /// The kernel buffer one call copies through.
 const CHUNK: usize = 64 * 1024;
@@ -65,34 +70,11 @@ struct End<'a> {
 }
 
 impl End<'_> {
-    fn read(&mut self, buf: &mut [u8], nonblocking: bool) -> Result<usize> {
-        if self.pipe {
-            return pipe::peek(self.file, buf, nonblocking);
+    /// A file that passed on `count` bytes moves its offset past them.
+    fn taken(&mut self, count: usize) {
+        if let Some(offset) = &mut self.offset {
+            **offset += count as i64;
         }
-        match &mut self.offset {
-            Some(offset) => self.file.pread(buf, **offset),
-            None => self.file.read(buf),
-        }
-    }
-
-    /// Gives up the bytes the other side took: a pipe drops them, a file
-    /// moves its offset past them and back over any it read but could not
-    /// pass on.
-    fn taken(&mut self, read: usize, taken: usize) -> Result<()> {
-        if self.pipe {
-            pipe::consume(self.file, taken);
-            return Ok(());
-        }
-        match &mut self.offset {
-            Some(offset) => **offset += taken as i64,
-            None if taken < read => {
-                self.file
-                    .seek(-((read - taken) as i64), Whence::Cur)
-                    .map(|_| ())?;
-            }
-            None => {}
-        }
-        Ok(())
     }
 
     /// How much the writing side takes now: what a pipe has room for.
@@ -130,12 +112,13 @@ fn copy(input: &mut End, output: &mut End, len: usize, nonblocking: bool) -> Res
         let blocking_ends = nonblocking || done > 0;
         let step = (|| {
             let want = output.room((len - done).min(buf.len()), blocking_ends)?;
-            let read = input.read(&mut buf[..want], blocking_ends)?;
+            let claim = Claim::new(input.file, &mut buf[..want], blocking_ends)?;
+            let read = claim.bytes().len();
             if read == 0 {
                 return Ok((0, 0));
             }
-            let written = output.write(&buf[..read])?;
-            input.taken(read, written)?;
+            let written = output.write(claim.bytes())?;
+            claim.pass(written);
             Ok((read, written))
         })();
         match step {
@@ -187,7 +170,7 @@ fn copy_from_file(
                 Some(offset) => input.file.pread_to(want, **offset, &mut sink)?,
                 None => input.file.read_to(want, &mut sink)?,
             };
-            input.taken(taken, taken)?;
+            input.taken(taken);
             Ok((want, taken))
         });
         match step {
@@ -398,9 +381,9 @@ pub fn vmsplice(fd: i32, iov: u64, count: u64, flags: u32) -> Result {
                 read => file.write(&buf[..read]),
             };
         }
-        let read = pipe::peek(&file, &mut buf[..want], nonblocking)?;
-        let taken = sink(&buf[..read])?;
-        pipe::consume(&file, taken);
+        let claim = Claim::new(&file, &mut buf[..want], nonblocking)?;
+        let taken = sink(claim.bytes())?;
+        claim.pass(taken);
         Ok(taken)
     };
     while done < len {
