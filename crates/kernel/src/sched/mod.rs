@@ -964,17 +964,22 @@ fn finish_switch() {
     pressure::tell();
 }
 
+/// The other CPUs that are up. Each CPU begins with the one after it, so that
+/// those that look at the same time do not meet.
+fn others(cpu: &PerCpu) -> impl Iterator<Item = &'static PerCpu> {
+    let online = percpu::online();
+    let next = cpu.id + 1;
+    let ids = (next..next + MAX_CPUS - 1).map(|id| id % MAX_CPUS);
+    ids.filter(move |&id| online.contains(id))
+        .filter_map(percpu::get)
+}
+
 /// Takes a runnable task that may run on `cpu` from the back of another
 /// CPU's queue. A task stays that waits for an idle CPU on the watch, which
 /// is about to run it. One that halted takes longer to wake up than this CPU
 /// does to run the task.
 fn steal(cpu: &PerCpu) -> Option<Arc<Task>> {
-    let online = percpu::online();
-    let others = (1..MAX_CPUS).map(|step| (cpu.id + step) % MAX_CPUS);
-    for other in others.filter(|&id| online.contains(id)) {
-        let Some(other) = percpu::get(other) else {
-            continue;
-        };
+    for other in others(cpu) {
         let own = u32::from(other.idle.watches());
         if other.waiting.load(Ordering::Relaxed) <= own {
             continue;
@@ -1000,6 +1005,10 @@ fn steal(cpu: &PerCpu) -> Option<Arc<Task>> {
 /// spread. Runs every few ticks, so that tasks that never sleep spread over the CPUs and the
 /// weights of groups hold among those that compete on different ones.
 ///
+/// A CPU whose lock is taken is left out until the next time. A hypervisor
+/// may have stopped it with the lock held, and this one, whose interrupts are
+/// masked, would stand still for as long.
+///
 /// A CPU that runs a real-time task has nothing to give to others: it takes
 /// none, and any that waits there is better off here.
 fn balance(cpu: &PerCpu) {
@@ -1012,8 +1021,10 @@ fn balance(cpu: &PerCpu) {
     };
     let own = cpu.sched.lock().queue.load();
     let mut loads = [0; MAX_CPUS];
-    for other in percpu::all().filter(|other| other.id != cpu.id) {
-        loads[other.id] = load(other, &mut other.sched.lock());
+    for other in others(cpu) {
+        if let Some(mut sched) = other.sched.try_lock() {
+            loads[other.id] = load(other, &mut sched);
+        }
     }
     loop {
         let busiest = (0..MAX_CPUS).max_by_key(|&id| loads[id]).unwrap_or(0);
@@ -1021,7 +1032,10 @@ fn balance(cpu: &PerCpu) {
             return;
         };
         let (taken, starving) = {
-            let mut sched = other.sched.lock();
+            let Some(mut sched) = other.sched.try_lock() else {
+                loads[busiest] = 0;
+                continue;
+            };
             let room = load(other, &mut sched).saturating_sub(own);
             let fits = |task: &Task| task.affinity().contains(cpu.id);
             let taken = sched.queue.take_lighter(room, fits);
