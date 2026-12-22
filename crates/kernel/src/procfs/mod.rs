@@ -249,6 +249,8 @@ enum Entry {
     Names(fn() -> Vec<u8>),
     /// A file that also takes writes, such as `/proc/sys/vm/drop_caches`.
     Control(fn() -> String, Control),
+    /// One with names in it.
+    NamesControl(fn() -> Vec<u8>, Control),
     /// A mode 0600 sysctl that can check the reader's capabilities.
     Private(fn() -> Result<String>, Control),
     /// A command line with Linux's proc_dostring write semantics.
@@ -290,6 +292,11 @@ impl Table {
             }),
             Entry::Control(text, write) => Node::File(File::System {
                 text: Writer::Text(text),
+                write: Some(write),
+                ino: (self.id << 8) | (index as u64 + 1),
+            }),
+            Entry::NamesControl(text, write) => Node::File(File::System {
+                text: Writer::Bytes(text),
                 write: Some(write),
                 ino: (self.id << 8) | (index as u64 + 1),
             }),
@@ -585,9 +592,7 @@ impl Node {
                 let limit = process::user_ns().limit(kind);
                 Ok(format!("{limit}\n").into_bytes())
             }
-            Node::File(File::Name { which, .. }) => {
-                Ok(which(&UtsNs::current()).line().into_bytes())
-            }
+            Node::File(File::Name { which, .. }) => Ok(which(&UtsNs::current()).line()),
             Node::File(File::NetSetting { text, .. }) => Ok(text(opener.net()?).into_bytes()),
             Node::File(File::Conf(family, whose, at)) => {
                 conf::read(opener.net()?, family, whose, at)
