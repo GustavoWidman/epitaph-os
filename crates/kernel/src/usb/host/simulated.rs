@@ -21,6 +21,7 @@ use alloc::{collections::VecDeque, vec};
 pub(crate) const TESTS: &[Test] = &[
     ("keyboard", keyboard),
     ("hid_without_input", hid_without_input),
+    ("silent_device", silent_device),
 ];
 
 const OPERATIONAL: usize = 0x40;
@@ -105,6 +106,8 @@ struct Gadget {
     format: Vec<u8>,
     /// What its interrupt endpoint has to say.
     reports: VecDeque<Vec<u8>>,
+    /// Whether it never answers the controller that gives it an address.
+    is_silent: bool,
 }
 impl Gadget {
     /// A HID device of the class `[subclass, protocol]` at high speed.
@@ -164,6 +167,8 @@ struct Controller {
     registers: Registers,
     function: Function,
     commands: Option<Reader>,
+    /// The address of a command that does not end by itself, and its slot.
+    stuck: Option<(u64, u8)>,
     /// How many events it has sent.
     events: usize,
     interrupt: bool,
@@ -234,16 +239,39 @@ impl Controller {
         if self.commands.is_none() {
             ring.at |= u64::from(op.read::<u32>(CRCR + 4)) << 32;
         }
-        while let Some((at, trb)) = ring.next() {
-            let (code, slot) = self.command(op, trb);
-            self.event(Trb::new(
-                trb::COMMAND_COMPLETION,
-                at,
-                u32::from(code) << 24,
-                (slot as u32) << 24,
-            ));
+        if self.commands.is_some() && op.read::<u32>(CRCR) & COMMAND_ABORT as u32 != 0 {
+            if let Some((at, slot)) = self.stuck.take() {
+                self.command_ends(at, completion::COMMAND_ABORTED, slot.into());
+            }
+            self.command_ends(ring.at, completion::COMMAND_RING_STOPPED, 0);
+            op.write(CRCR, 0u32);
+        }
+        while self.stuck.is_none() {
+            let Some((at, trb)) = ring.next() else {
+                break;
+            };
+            op.write(CRCR, COMMAND_RING_RUNNING);
+            if trb.kind() == trb::ADDRESS_DEVICE && self.is_silent(trb) {
+                self.stuck = Some((at, trb.slot()));
+            } else {
+                let (code, slot) = self.command(op, trb);
+                self.command_ends(at, code, slot);
+            }
         }
         self.commands = Some(ring);
+    }
+    fn command_ends(&mut self, at: u64, code: u8, slot: usize) {
+        self.event(Trb::new(
+            trb::COMMAND_COMPLETION,
+            at,
+            u32::from(code) << 24,
+            (slot as u32) << 24,
+        ));
+    }
+    /// Whether the device that an Address Device is for never answers.
+    fn is_silent(&self, address: Trb) -> bool {
+        let gadget = &self.gadgets[root_port(address)];
+        gadget.as_ref().is_some_and(|gadget| gadget.is_silent)
     }
 
     fn command(&mut self, op: &Registers, trb: Trb) -> (u8, usize) {
@@ -276,7 +304,7 @@ impl Controller {
                 let Some(slot) = &mut self.slots[number] else {
                     return (completion::CONTEXT_STATE_ERROR, number);
                 };
-                slot.port = (input(1, 1) >> 16 & 255) as usize - 1;
+                slot.port = root_port(trb);
                 let added = input(0, 1);
                 for dci in (EP0..32).filter(|dci| added & 1 << dci != 0) {
                     let index = u64::from(dci) + 1;
@@ -384,6 +412,11 @@ impl Controller {
     }
 }
 
+/// The port in the slot context of a command, counted from 0.
+fn root_port(command: Trb) -> usize {
+    (dma::device_load::<u32>(command.pointer + CONTEXT + 4) >> 16 & 255) as usize - 1
+}
+
 fn write(at: u64, bytes: &[u8]) {
     for (at, &byte) in (at..).zip(bytes) {
         dma::device_store(at, byte);
@@ -418,6 +451,7 @@ impl Machine {
             registers: registers.clone(),
             function: function.clone(),
             commands: None,
+            stuck: None,
             events: 0,
             interrupt: false,
             slots: [const { None }; SLOTS + 1],
@@ -449,7 +483,7 @@ impl Machine {
             })
             .map_err(|_| "no thread for the controller")?;
         }
-        let running = Host::run(function, registers)?;
+        let running = Host::run(function, registers, SECOND)?;
         host.call_once(|| running.clone());
         let on = device::add(None, "simulated-xhci", What::Platform { modalias: "" });
         Ok(Self {
@@ -533,6 +567,22 @@ fn hid_without_input() -> TestResult {
     sched::sleep(Duration::from_millis(20));
     let has_it = !Machine::is_heard(0)(&machine.controller.lock());
     check(has_it, "the device wrote to memory that is free")
+}
+
+/// A device that never answers costs its own port alone. The controller
+/// goes on with the other devices once the driver ends the command.
+fn silent_device() -> TestResult {
+    let silent = Gadget {
+        is_silent: true,
+        ..Gadget::hid([1, 1], &[])
+    };
+    let keyboard = Gadget::hid([1, 1], &[]);
+    let mut machine = Machine::start([Some(silent), Some(keyboard)]).map_err(reason)?;
+    machine.serve(|_| true);
+    check(!machine.bus.host.dead(), "the controller was given up")?;
+    check(machine.bus.devices.len() == 1, "not one device")?;
+    machine.report(1, &[0, 0, 4, 0, 0, 0, 0, 0]);
+    check(machine.serve(Machine::is_heard(1)), "a report that stays")
 }
 
 fn reason(error: Error) -> &'static str {

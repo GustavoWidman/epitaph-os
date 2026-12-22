@@ -19,6 +19,7 @@ pub mod trb {
     pub const RESET_ENDPOINT: u8 = 14;
     pub const STOP_ENDPOINT: u8 = 15;
     pub const SET_DEQUEUE: u8 = 16;
+    pub const NO_OP_COMMAND: u8 = 23;
     pub const TRANSFER_EVENT: u8 = 32;
     pub const COMMAND_COMPLETION: u8 = 33;
     pub const PORT_CHANGE: u8 = 34;
@@ -32,6 +33,8 @@ pub mod completion {
     pub const STALL: u8 = 6;
     pub const SHORT_PACKET: u8 = 13;
     pub const CONTEXT_STATE_ERROR: u8 = 19;
+    pub const COMMAND_RING_STOPPED: u8 = 24;
+    pub const COMMAND_ABORTED: u8 = 25;
     pub const RESERVED: u8 = 30;
     pub const SPLIT_TRANSACTION_ERROR: u8 = 36;
 }
@@ -302,6 +305,13 @@ impl Pending {
         }
         let index = (offset as usize / 16 + self.slots - self.start) % self.slots;
         (index < self.len).then_some(index)
+    }
+
+    /// Makes a command one that does nothing, for a controller that stopped
+    /// before it and starts there again.
+    pub fn cancel(self, memory: &impl Memory) {
+        let cycle = memory.load(self.start * 16 + 12) & 1 != 0;
+        Trb::new(trb::NO_OP_COMMAND, 0, 0, 0).publish(memory, self.start, cycle);
     }
 }
 impl Producer {

@@ -65,6 +65,8 @@ mod register {
     pub const PENDING: u32 = 1;
     pub const ENABLE: u32 = 2;
     pub const EVENT_HANDLER_BUSY: u64 = 8;
+    pub const COMMAND_ABORT: u64 = 1 << 2;
+    pub const COMMAND_RING_RUNNING: u32 = 1 << 3;
 }
 use register::*;
 #[cfg(feature = "ktest")]
@@ -72,6 +74,8 @@ pub(super) mod simulated;
 
 const SECOND: Duration = Duration::from_secs(1);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long the command ring may take to stop.
+const ABORT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Some controllers load their firmware in a reset.
 const RESET_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -146,7 +150,11 @@ impl Transfer {
     }
     fn accepts(&self, event: Trb) -> bool {
         if self.slot == 0 {
-            if event.kind() != trb::COMMAND_COMPLETION {
+            // That the ring stopped is an event of the ring. It has the
+            // address of the next command, which may be there already.
+            if event.kind() != trb::COMMAND_COMPLETION
+                || event.code() == completion::COMMAND_RING_STOPPED
+            {
                 return false;
             }
         } else if event.kind() != trb::TRANSFER_EVENT
@@ -185,6 +193,8 @@ pub struct Host {
     _scratch: Vec<Shared>,
     _table: Shared,
     commands: Mutex<Ring>,
+    /// How long a command may take before the driver aborts it.
+    command_timeout: Duration,
     event_ring: Shared,
     events: IrqSpinLock<Events>,
     dead: AtomicBool,
@@ -221,10 +231,11 @@ impl Host {
         function.enable();
         take_ports(&function);
         let regs = function.registers(0, 0, function.regions[0].len as usize)?;
-        Self::run(function, regs)
+        Self::run(function, regs, COMMAND_TIMEOUT)
     }
 
-    fn run(function: Function, regs: Registers) -> Result<Arc<Self>> {
+    /// Starts a controller that gets `command_timeout` for each command.
+    fn run(function: Function, regs: Registers, command_timeout: Duration) -> Result<Arc<Self>> {
         if regs.len() < 32 || function.vectors() == 0 {
             return Err(Error::Invalid("missing xHCI registers or vector"));
         }
@@ -319,6 +330,7 @@ impl Host {
             _scratch: scratch,
             _table: table,
             commands: Mutex::new(commands),
+            command_timeout,
             event_ring,
             events: IrqSpinLock::new(Events {
                 cursor: Cursor::new(ENTRIES).unwrap(),
@@ -479,14 +491,37 @@ impl Host {
     pub fn command(&self, trb: Trb) -> Result<u8> {
         let mut ring = self.commands.lock();
         let transfer = self.submit(&mut ring, 0, 0, &[trb], Notify::Wait)?;
-        let Some(event) = self.wait(&transfer, COMMAND_TIMEOUT) else {
-            self.stop();
-            return Err(Error::Invalid("xHCI command timed out"));
+        let event = match self.wait(&transfer, self.command_timeout) {
+            Some(event) => event,
+            None => self.abort(&ring, &transfer)?,
         };
         if event.code() != completion::SUCCESS {
             return Err(Error::Command(event.code()));
         }
         Ok(event.slot())
+    }
+    /// Ends the command that runs, such as an Address Device whose device
+    /// never answers, and gives how it ended. The other devices go on. A
+    /// controller that does not even stop its command ring is given up.
+    fn abort(&self, ring: &Ring, transfer: &Arc<Transfer>) -> Result<Trb> {
+        // A ring that stops between the two halves of the write takes the
+        // address, so it has to be where the next command goes.
+        write64(&self.op, CRCR, ring.dequeue() | COMMAND_ABORT);
+        let is_running = || self.op.read::<u32>(CRCR) & COMMAND_RING_RUNNING != 0;
+        if !poll(ABORT_TIMEOUT, || !is_running()) {
+            self.stop();
+            return Err(Error::Invalid("xHCI command timed out"));
+        }
+        if let Some(event) = self.wait(transfer, SECOND) {
+            return Ok(event);
+        }
+        // The ring stopped before the command, and goes on there.
+        self.events
+            .lock()
+            .active
+            .retain(|other| !Arc::ptr_eq(other, transfer));
+        transfer.pending.cancel(&ring.memory);
+        Err(Error::Command(completion::COMMAND_ABORTED))
     }
     pub fn disable(&self, slot: u8) {
         if self
@@ -506,11 +541,20 @@ impl Host {
         dequeue: u64,
         output: &Shared,
     ) -> Result<()> {
-        let reset = || self.command(Trb::command(trb::RESET_ENDPOINT, slot, ep, 0));
+        // The caller gives back the memory of the transfer. An endpoint that
+        // did not take the command could still go through it.
+        let command = |kind, pointer| {
+            let result = self.command(Trb::command(kind, slot, ep, pointer));
+            if let Err(Error::Command(completion::COMMAND_ABORTED)) = result {
+                self.stop();
+            }
+            result
+        };
+        let reset = || command(trb::RESET_ENDPOINT, 0);
         if timeout {
             // A late transfer error can halt the endpoint before Stop
             // reaches the controller. Its output context settles the race.
-            match self.command(Trb::command(trb::STOP_ENDPOINT, slot, ep, 0)) {
+            match command(trb::STOP_ENDPOINT, 0) {
                 Ok(_) => {}
                 Err(Error::Command(completion::CONTEXT_STATE_ERROR))
                     if self.layout.halted(output, ep) =>
@@ -529,7 +573,7 @@ impl Host {
             .lock()
             .active
             .retain(|transfer| transfer.slot != slot || transfer.ep != ep);
-        self.command(Trb::command(trb::SET_DEQUEUE, slot, ep, dequeue))?;
+        command(trb::SET_DEQUEUE, dequeue)?;
         Ok(())
     }
 }
