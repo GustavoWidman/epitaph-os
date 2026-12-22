@@ -283,9 +283,11 @@ impl<F: Files> Manager<F> {
                 Dep::PropagatesStopTo,
             ];
             for other in self.related(unit, &deps) {
-                // Restarting leaves alone what is down.
+                let active = self.active(other);
+                let ends = active.is_down() || active == super::Active::Deactivating;
+                // Restarting leaves alone what is down or on its way there.
                 let kind = match kind {
-                    JobKind::Restart if self.active(other).is_down() => continue,
+                    JobKind::Restart if ends => continue,
                     JobKind::Restart => JobKind::Restart,
                     _ => JobKind::Stop,
                 };
