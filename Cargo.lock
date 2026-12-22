@@ -1250,6 +1250,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
 
 [[package]]
+name = "mapper"
+version = "0.0.0"
+dependencies = [
+ "abi",
+ "aes",
+]
+
+[[package]]
 name = "mcf"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
