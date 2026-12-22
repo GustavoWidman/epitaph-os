@@ -37,6 +37,8 @@ pub(super) const TESTS: &[Test] = &[
     ("holes", holes),
     ("unwritten_ends", unwritten_ends),
     ("full", full),
+    ("full_of_small_files", full_of_small_files),
+    ("promises_hold", promises_hold),
     ("trims", trims),
     ("trims_among_writers", trims_among_writers),
     ("failed_write", failed_write),
@@ -820,6 +822,89 @@ fn trims_among_writers() -> TestResult {
     check(
         left.len() as u64 == filler.metadata().size && left.iter().all(|&byte| byte == 0x3e),
         "a trim took what a file has",
+    )
+}
+
+/// Files with less than a block go into the tree, where the last of them
+/// find room as well.
+fn full_of_small_files() -> TestResult {
+    let (fs, disk) = mount(empty()?)?;
+    let root = fs.root();
+    let mut names = Vec::new();
+    loop {
+        let name = format!("small-{}", names.len());
+        let Ok(small) = root.create(name.as_bytes(), new_node(NodeKind::Regular)) else {
+            break;
+        };
+        match small.write_at(WriteAt::End, &pattern(names.len() as u32, 4000)) {
+            Ok((4000, _)) => names.push(name),
+            Err(Errno::ENOSPC) => break,
+            _ => return Err("a write to a full volume gave another error"),
+        }
+    }
+    check(
+        names.len() > DATA_BLOCKS as usize / 3,
+        "a volume was full too early",
+    )?;
+    fs.sync().map_err(|_| "a promised place was not there")?;
+    let mut volume = open(disk.durable.lock().clone())?;
+    for (index, name) in names.iter().enumerate() {
+        check(
+            contents(&mut volume, &[name.as_bytes()])? == pattern(index as u32, 4000),
+            "a small file differs after the volume was full",
+        )?;
+    }
+    for name in &names {
+        root.unlink(name.as_bytes())
+            .map_err(|_| "a volume full of small files lets nothing go")?;
+    }
+    Ok(())
+}
+
+/// Attributes, holes and names take nothing of the room that dirty pages
+/// were promised.
+fn promises_hold() -> TestResult {
+    let (fs, disk) = mount(empty()?)?;
+    let root = fs.root();
+    let holed = file(&root, b"holed", &pattern(1, 200 * PAGE_SIZE))?;
+    fs.sync().map_err(|_| "sync failed")?;
+    let filler = file(&root, b"filler", b"")?;
+    let mut data = Vec::new();
+    let piece = pattern(2, 16 * PAGE_SIZE);
+    while filler.write_at(WriteAt::End, &piece).is_ok() {
+        data.extend_from_slice(&piece);
+    }
+    let mut refused = [false; 3];
+    for i in 0..2000 {
+        let name = format!("user.{i}");
+        let hole = (2 * (i % 100)) as u64 * PAGE_SIZE as u64;
+        let changes = [
+            root.setxattr(name.as_bytes(), &[1; 3000], 0),
+            holed.fallocate(
+                FallocFlags::FALLOC_FL_PUNCH_HOLE | FallocFlags::FALLOC_FL_KEEP_SIZE,
+                hole,
+                PAGE_SIZE as u64,
+            ),
+            root.create(name.as_bytes(), new_node(NodeKind::Regular))
+                .map(drop),
+        ];
+        for (change, refused) in changes.into_iter().zip(&mut refused) {
+            match change {
+                Ok(()) => {}
+                Err(Errno::ENOSPC) => *refused = true,
+                Err(_) => return Err("a full volume gave another error"),
+            }
+        }
+        if filler.write_at(WriteAt::End, &piece[..PAGE_SIZE]).is_ok() {
+            data.extend_from_slice(&piece[..PAGE_SIZE]);
+        }
+    }
+    check(refused[0], "a full volume takes any number of attributes")?;
+    fs.sync().map_err(|_| "a promised block was not there")?;
+    let mut volume = open(disk.durable.lock().clone())?;
+    check(
+        contents(&mut volume, &[b"filler"])? == data,
+        "a file differs after the volume was full",
     )
 }
 

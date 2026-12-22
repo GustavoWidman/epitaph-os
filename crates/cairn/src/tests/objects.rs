@@ -1,5 +1,5 @@
 //! What objects have besides a name and dense content, and full volumes.
-use super::*;
+use super::{power::Rng, *};
 
 fn small(blocks: u32) -> Disk {
     Disk {
@@ -573,6 +573,134 @@ fn a_volume_full_of_cut_files_can_be_emptied() -> Result<()> {
     Ok(())
 }
 
+/// Data in memory for one file, as a page cache would have it.
+#[derive(Default)]
+struct Held {
+    id: u64,
+    /// The file has this size once all is stored, below a block for one
+    /// that stays an item.
+    size: usize,
+    pages: alloc::collections::BTreeSet<usize>,
+}
+
+impl Held {
+    /// The rows of pages as ranges.
+    fn rows(&self) -> Vec<(usize, usize)> {
+        let mut rows: Vec<(usize, usize)> = Vec::new();
+        for &page in &self.pages {
+            match rows.last_mut() {
+                Some((_, end)) if *end == page => *end += 1,
+                _ => rows.push((page, page + 1)),
+            }
+        }
+        rows
+    }
+}
+
+fn promise(held: &[Held]) -> Promise {
+    Promise {
+        blocks: held.iter().map(|held| held.pages.len()).sum(),
+        rows: held.iter().map(|held| held.rows().len()).sum(),
+    }
+}
+
+/// What fits when it is promised finds room when it is stored, whatever
+/// names, attributes, holes and overwrites come before.
+#[test]
+fn promised_data_finds_room() -> Result<()> {
+    for seed in 0..40 {
+        let mut rng = Rng(seed + 1);
+        let mut fs = format_disk(small([600, 1500, 4000][seed as usize % 3]))?;
+        let large = fs.file(ROOT, b"large", b"")?;
+        let mut held: Vec<Held> = Vec::new();
+        let (mut stored, mut refused, mut made) = (0, 0, 0);
+        for step in 0..3000 {
+            fs.promised = promise(&held);
+            match rng.below(12) {
+                0..=3 => {
+                    let name = format!("{step:0>len$}", len = 5 + rng.below(200));
+                    let old = [&b""[..], b"old"][rng.below(2)];
+                    let id = match fs.file(ROOT, name.as_bytes(), old) {
+                        Err(Error::Full) => {
+                            refused += 1;
+                            continue;
+                        }
+                        id => id?,
+                    };
+                    let mut new = Held {
+                        id,
+                        ..Held::default()
+                    };
+                    if rng.below(2) == 0 {
+                        new.size = 1 + rng.below(BLOCK - 1);
+                        new.pages.insert(0);
+                    } else {
+                        for _ in 0..1 + rng.below(6) {
+                            let start = 1 + rng.below(200);
+                            new.pages.extend(start..start + 1 + rng.below(40));
+                        }
+                        new.size = (new.pages.last().unwrap() + 1) * BLOCK;
+                    }
+                    held.push(new);
+                    if !fs.make_room(promise(&held))? {
+                        refused += 1;
+                        held.pop();
+                    }
+                }
+                4..=5 if !held.is_empty() => {
+                    let at = rng.below(held.len());
+                    let Held { id, size, .. } = held[at];
+                    let (start, end) = held[at].rows()[0];
+                    // A row goes in parts of 16 blocks or more.
+                    let end = match end - start {
+                        ..=16 => end,
+                        count => start + 16 + rng.below(count - 15),
+                    };
+                    let len = size.min(end * BLOCK) - start * BLOCK;
+                    fs.store(id, start * BLOCK, &vec![3; len], None, true)?;
+                    stored += 1;
+                    for page in start..end {
+                        held[at].pages.remove(&page);
+                    }
+                    if held[at].pages.is_empty() {
+                        held.swap_remove(at);
+                    }
+                }
+                change => {
+                    made += 1;
+                    let name = format!("user.{}", rng.below(1000));
+                    let blocks = fs.inode(large)?.size / BLOCK;
+                    let changed = match change {
+                        6 => {
+                            let len = 1 + rng.below(3800);
+                            fs.set_attribute(large, name.as_bytes(), Some(&vec![1; len]))
+                        }
+                        7 => fs.punch(large, rng.below(blocks + 1) * BLOCK, BLOCK),
+                        8 => fs.append(large, &vec![2; (1 + rng.below(40)) * BLOCK]),
+                        9 => {
+                            let len = (1 + rng.below(40)).min(blocks) * BLOCK;
+                            let at = rng.below(blocks + 1) * BLOCK;
+                            fs.write(large, at.min(blocks * BLOCK - len), &vec![4; len])
+                        }
+                        10 => fs.link(large, ROOT, format!("l{step:0>200}").as_bytes()),
+                        _ => fs.checkpoint(),
+                    };
+                    match changed {
+                        Ok(()) => {}
+                        Err(Error::Full) => refused += 1,
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+        }
+        assert!(stored > 20 && refused > 200 && made > 200);
+        fs.promised = Promise::default();
+        fs.checkpoint()?;
+        clean(&mut fs.disk);
+    }
+    Ok(())
+}
+
 #[test]
 fn filling_a_hole_ends_in_a_full_disk() -> Result<()> {
     // Writes to the log, and past it to new blocks.
@@ -720,14 +848,14 @@ fn stored_data_brings_its_time() -> Result<()> {
     fs.now = 10;
     let id = fs.file(ROOT, b"f", b"")?;
     fs.now = 50;
-    fs.store(id, 0, &[1; 100], Some(20))?;
+    fs.store(id, 0, &[1; 100], Some(20), false)?;
     let inode = fs.inode(id)?;
     assert_eq!((inode.mtime, inode.ctime), (20, 20));
     fs.update(id, |inode| (inode.mtime, inode.ctime) = (5, 50))?;
-    fs.store(id, 0, &[2; 9000], None)?;
+    fs.store(id, 0, &[2; 9000], None, false)?;
     let inode = fs.inode(id)?;
     assert_eq!((inode.mtime, inode.ctime, inode.size), (5, 50, 9000));
-    fs.store(id, 0, &[2; 9000], Some(30))?;
+    fs.store(id, 0, &[2; 9000], Some(30), false)?;
     assert_eq!(fs.inode(id)?.ctime, 50);
     Ok(())
 }

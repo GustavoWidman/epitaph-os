@@ -324,15 +324,25 @@ impl<D: Device> Volume<D> {
 
     /// Writes to a file. A write past its end leaves a hole.
     pub fn write(&mut self, id: u64, offset: usize, data: &[u8]) -> Result<()> {
-        self.store(id, offset, data, Some(self.now))
+        self.store(id, offset, data, Some(self.now), false)
     }
 
     /// Writes to a file what somebody put in it at an earlier time, or
-    /// leaves its times as they are if they are right already.
+    /// leaves its times as they are if they are right already. All of the
+    /// data or none of it `is_promised`: then it is a part of what
+    /// [`promised`](Self::promised) says, and the caller takes it from there
+    /// once it is stored.
     ///
     /// Blocks that the file has can always be written again, up to
     /// [`MOST_STORED`] in one call. A full volume keeps them in their place.
-    pub fn store(&mut self, id: u64, offset: usize, data: &[u8], time: Option<i64>) -> Result<()> {
+    pub fn store(
+        &mut self,
+        id: u64,
+        offset: usize,
+        data: &[u8],
+        time: Option<i64>,
+        is_promised: bool,
+    ) -> Result<()> {
         self.writable()?;
         let mut inode = self.inode(id)?;
         let size = inode.size;
@@ -367,6 +377,7 @@ impl<D: Device> Volume<D> {
         if let Some(mut v) = old.clone().filter(|_| inode.size <= INLINE_LIMIT) {
             match end > size {
                 false => self.reserve(Needs::IN_PLACE)?,
+                true if is_promised => self.reserve_promised(id, 0, 1)?,
                 true => self.reserve(Needs::ITEM)?,
             }
             v.truncate(inode.size);
@@ -389,7 +400,11 @@ impl<D: Device> Volume<D> {
         self.settle(id, start, last, &write)?;
         let first = if head { 0 } else { start };
         let blocks = last - start + usize::from(head);
-        match self.reserve(Needs::data(id, first, last, blocks)) {
+        let found = match is_promised {
+            true => self.reserve_promised(id, first, last),
+            false => self.reserve(Needs::data(id, first, last, blocks)),
+        };
+        match found {
             Err(Error::Full) if old.is_none() => {
                 write.stay = true;
                 self.settle(id, start, last, &write)?;

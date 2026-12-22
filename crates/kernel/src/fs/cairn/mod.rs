@@ -44,7 +44,7 @@ use core::{
 };
 
 use abi::Errno;
-use cairn::{Error, Volume};
+use cairn::{Error, Promise, Volume};
 use vfs::{Dev, FileSystem, FsStats, Handle, Inode, TrimRange, PAGE_SIZE};
 
 use super::{
@@ -83,9 +83,9 @@ const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(30);
 /// inode to let go of it: the kernel holds one for a moment while it writes
 /// files back or reclaims memory, a program for as long as it likes.
 const ORPHAN_WAIT: Duration = Duration::from_secs(1);
-/// Blocks that are left alone by promises to pages, for a change of names
-/// and what it adds to the tree.
-const NAME_CHANGE_BLOCKS: u64 = 64;
+/// With this many blocks free and nothing promised, a change of names need
+/// not ask for room first.
+const PLENTY: u64 = 4096;
 /// `FILEID_INO64_GEN`: a handle of an inode number of 64 bits and its
 /// generation. Cairn gives no number twice, so the generation is zero.
 const INO64_GENERATION: i32 = 0x81;
@@ -149,10 +149,6 @@ struct Shared {
     /// The files with dirty pages, writeback in flight, or times that the
     /// volume does not have yet.
     dirty: SpinLock<BTreeMap<u64, Arc<Node>>>,
-    /// Blocks promised to dirty pages that have none yet; they count as
-    /// used, so a write that would not find room at writeback fails at
-    /// once with `ENOSPC`.
-    promised: AtomicU64,
     /// The orphans that something held when they lost their last name, or
     /// that have no name yet.
     orphans: SpinLock<BTreeSet<u64>>,
@@ -350,55 +346,61 @@ impl Shared {
         dirty > dirtyable / 5
     }
 
-    /// Promises `blocks` blocks to pages that have none yet, if the volume
-    /// has them beside its other promises and what the tree may need to
-    /// describe them. Returns whether it did.
-    fn promise(&self, volume: &Volume<Disk>, blocks: u64) -> bool {
-        if blocks == 0 {
-            return true;
-        }
-        let available = volume.usage().available as u64;
-        // Every other page of a file takes an item of its own for each.
-        let fits = |promised: u64| promised + promised / 16 + NAME_CHANGE_BLOCKS <= available;
-        self.promised
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |promised| {
-                Some(promised + blocks).filter(|&all| fits(all))
-            })
-            .is_ok()
-    }
-
-    fn take_back(&self, blocks: u64) {
-        if blocks != 0 {
-            self.promised.fetch_sub(blocks, Ordering::Relaxed);
-        }
-    }
-
-    /// Makes sure a change of names does not take the blocks that pages were
-    /// promised, or fails with `ENOSPC`. Without promises the crate says
-    /// itself what fits.
+    /// Makes sure that there is room for a change of names or attributes
+    /// besides what pages were promised, or fails with `ENOSPC`. The volume
+    /// looks once more when the change is made.
     fn room_for_names(&self) -> Result<(), Errno> {
-        let fits = || {
-            let promised = self.promised.load(Ordering::Relaxed);
-            promised == 0 || promised + NAME_CHANGE_BLOCKS <= self.volume.available()
-        };
-        self.with_room(|| Ok(fits().then_some(())))
+        if self.volume.promised() == Promise::default() && self.volume.available() >= PLENTY {
+            return Ok(());
+        }
+        self.hold_room(Promise::default())
     }
 
-    /// What `attempt` makes, tried again once the orphans that nothing holds
-    /// any more are gone if it says with `None` that it needs more blocks.
-    /// The caller holds none of the locks a commit takes.
-    fn with_room<T>(&self, attempt: impl Fn() -> Result<Option<T>, Errno>) -> Result<T, Errno> {
-        if let Some(done) = attempt()? {
+    /// Promises room for `more`, or fails with `ENOSPC`.
+    fn hold_room(&self, more: Promise) -> Result<(), Errno> {
+        self.with_room(|volume| {
+            Ok(match self.volume.promise(volume, more) {
+                true => Ok(()),
+                false => Err(more),
+            })
+        })
+    }
+
+    /// What `attempt` makes, or tells the room that it lacks. Promises are for
+    /// the worst case, and what is stored takes much less. So when room runs
+    /// out, everything is written back, the orphans that nothing holds go, and
+    /// the volume takes a checkpoint if that frees more, before this fails
+    /// with `ENOSPC`. The last attempt has the volume that made the room, as
+    /// others would take it in between, a trim among them. The caller may hold
+    /// the `io` lock of a file and nothing that comes after it.
+    fn with_room<T>(
+        &self,
+        attempt: impl Fn(&Volume<Disk>) -> Result<Result<T, Promise>, Errno>,
+    ) -> Result<T, Errno> {
+        let first = attempt(&self.volume.read())?;
+        if let Ok(done) = first {
             return Ok(done);
-        }
-        if self.orphans.lock().is_empty() {
-            return Err(Errno::ENOSPC);
         }
         if !sched::may_wait() {
             return Err(Errno::EAGAIN);
         }
-        self.commit()?;
-        attempt()?.ok_or(Errno::ENOSPC)
+        // An error is the file's next `fsync`'s to tell.
+        let _ = self.write_back_all();
+        {
+            let _one = self.committing.lock();
+            self.reap();
+        }
+        let second = attempt(&self.volume.read())?;
+        let more = match second {
+            Ok(done) => return Ok(done),
+            Err(more) => more,
+        };
+        let mut volume = self.volume.write();
+        let all = volume.promised.and(more);
+        if !volume.make_room(all).map_err(report)? {
+            return Err(Errno::ENOSPC);
+        }
+        attempt(&volume)?.map_err(|_| Errno::ENOSPC)
     }
 
     /// Frees the orphans that nothing holds any more. One that the volume has
@@ -859,7 +861,6 @@ fn start(
         trimming: Mutex::new(()),
         saved: SpinLock::new(time::now()),
         dirty: SpinLock::new(BTreeMap::new()),
-        promised: AtomicU64::new(0),
         orphans: SpinLock::new(BTreeSet::new()),
         kick: AtomicBool::new(false),
         soon: SpinLock::new(BTreeSet::new()),
@@ -956,7 +957,7 @@ impl FileSystem for CairnFs {
 
     fn stats(&self) -> Option<FsStats> {
         let usage = self.shared.volume.read().usage();
-        let promised = self.shared.promised.load(Ordering::Relaxed);
+        let promised = self.shared.volume.promised().blocks as u64;
         let half = |at: usize| u64::from_le_bytes(self.shared.uuid[at..at + 8].try_into().unwrap());
         let fsid = half(0) ^ half(8);
         Some(FsStats {

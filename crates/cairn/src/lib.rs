@@ -282,6 +282,57 @@ fn changes(mut body: &[u8]) -> Result<Vec<Change>> {
     Ok(changes)
 }
 
+/// Data that somebody holds in memory for files and stores later, all of it
+/// in blocks that the files do not have yet. [`Volume::fits`] says whether
+/// there is room for it, and [`Volume::promised`] keeps that room from other
+/// changes. A new file with little data counts as well, though its data
+/// becomes an item.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Promise {
+    /// Blocks of files.
+    pub blocks: usize,
+    /// Rows of blocks that follow each other in a file. What comes to a row
+    /// while a part of it is being stored makes a row of its own.
+    pub rows: usize,
+}
+
+/// The least blocks of a row that go to [`Volume::store`] in one call, unless
+/// it is the end of the row.
+pub const LEAST_STORED: usize = 16;
+
+impl Promise {
+    /// Besides its own blocks, a row may need one for data that the file has
+    /// as an item. That moves to a block when the file grows.
+    fn blocks(self) -> usize {
+        self.blocks.saturating_add(self.rows)
+    }
+
+    /// How many leaves storing all of it adds at most.
+    ///
+    /// Storing data that stays an item changes one item, which makes one
+    /// leaf at most. The extents of a call for `n` blocks are `n` items at
+    /// most of [`EXTENT_ITEM`](data::EXTENT_ITEM) bytes and follow each
+    /// other in the order of keys. The leaves in between two others have
+    /// nothing but these, so no more than the two at the ends can be full
+    /// before, and `2 + n * EXTENT_ITEM / SPLIT` leaves come at most. That is
+    /// one for each 8 blocks of a call for [`LEAST_STORED`] or more. The last
+    /// call of a row can have fewer, for which the row counts one.
+    fn leaves(self) -> usize {
+        let blocks = self.blocks.div_ceil(LEAST_STORED / 2);
+        self.rows.saturating_add(blocks)
+    }
+
+    /// Both together.
+    pub fn and(self, other: Self) -> Self {
+        Self {
+            blocks: self.blocks.saturating_add(other.blocks),
+            rows: self.rows.saturating_add(other.rows),
+        }
+    }
+}
+
+const _: () = assert!(LEAST_STORED * data::EXTENT_ITEM <= tree::SPLIT);
+
 /// The most blocks of a file that find room in their place, whatever else the
 /// volume has, when one call of [`Volume::store`] overwrites them.
 pub const MOST_STORED: usize = 256;
@@ -313,9 +364,13 @@ struct Needs {
     /// them.
     range: Option<(Key, Key)>,
     bytes: usize,
-    /// Whether it leaves [`SPARE`] places. One that only takes items away or
-    /// changes them in place does not, and always finds room.
+    /// Whether it leaves [`SPARE`] places, and what others were promised. One
+    /// that only takes items away or changes them in place does not, and
+    /// always finds room.
     grows: bool,
+    /// What others were promised, or all that was promised for a change that
+    /// stores a part of it.
+    promised: Promise,
 }
 
 impl Needs {
@@ -327,6 +382,7 @@ impl Needs {
         range: None,
         bytes: 0,
         grows: false,
+        promised: Promise { blocks: 0, rows: 0 },
     };
 
     /// A change that takes items away. An unlink has two names, the inode of
@@ -370,6 +426,7 @@ impl Needs {
             range: Some((Key(id, 0, 0), Key(id, u8::MAX, u64::MAX))),
             bytes: bytes.saturating_add(blocks.saturating_mul(data::EXTENT_ITEM)),
             grows: true,
+            ..Self::IN_PLACE
         }
     }
 
@@ -420,6 +477,9 @@ pub struct Volume<D> {
     given: u64,
     uuid: [u8; 16],
     label: [u8; LABEL],
+    /// What the caller has promised to store and has not yet. Changes that
+    /// need its room fail with [`Error::Full`].
+    pub promised: Promise,
     /// The time of the changes to come, in nanoseconds since 1970.
     pub now: i64,
 }
@@ -446,6 +506,7 @@ impl<D: Device> Volume<D> {
             given: 0,
             uuid: [0; 16],
             label: [0; LABEL],
+            promised: Promise::default(),
             now: 0,
         })
     }
@@ -594,7 +655,7 @@ impl<D: Device> Volume<D> {
     /// that.
     fn nodes(&self, needs: &Needs) -> u32 {
         let mut touched = needs.touched;
-        let mut added = needs.items;
+        let mut added = needs.items + needs.promised.leaves();
         if let Some(range) = needs.range {
             touched += self.tree.leaves_of(range);
             added += self.tree.splits(range, needs.bytes);
@@ -606,29 +667,80 @@ impl<D: Device> Volume<D> {
         u32::try_from(nodes).unwrap_or(u32::MAX)
     }
 
+    /// Whether the volume has room for `promise` besides a change of names or
+    /// attributes. What it stores of `promise` later finds room whatever
+    /// else changes, if [`promised`](Self::promised) says so to the volume.
+    /// `false` may become `true` with [`make_room`](Self::make_room).
+    pub fn fits(&self, promise: Promise) -> bool {
+        self.finds(&Needs {
+            promised: promise,
+            ..Needs::NAMES
+        })
+        .is_some()
+    }
+
+    /// Has the volume give back what a checkpoint or a trim under way can
+    /// set free, if `promise` does not fit. Returns whether it does then.
+    pub fn make_room(&mut self, promise: Promise) -> Result<bool> {
+        self.writable()?;
+        let needs = Needs {
+            promised: promise,
+            ..Needs::NAMES
+        };
+        match self.find(needs) {
+            Ok(_) => Ok(true),
+            Err(Error::Full) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
     /// The places for nodes that a change with these `needs` keeps, if there
     /// is room for it.
     fn finds(&self, needs: &Needs) -> Option<u32> {
+        let blocks = needs.blocks.saturating_add(needs.promised.blocks());
         let keep = self.nodes(needs);
-        let is_room = self.space.places() >= keep && self.space.room(keep) as usize >= needs.blocks;
+        let is_room = self.space.places() >= keep && self.space.room(keep) as usize >= blocks;
         is_room.then_some(keep)
     }
 
-    /// Finds room for a change ahead of it. Takes a checkpoint if what it
-    /// sets free is needed, and waits for a trim that has too much.
-    fn reserve(&mut self, needs: Needs) -> Result<()> {
+    /// Finds room for a change ahead of it, besides what was promised if it
+    /// grows.
+    fn reserve(&mut self, mut needs: Needs) -> Result<()> {
+        if needs.grows {
+            needs.promised = self.promised;
+        }
+        self.keep = self.find(needs)?;
+        Ok(())
+    }
+
+    /// Finds room for a part of what was promised, the blocks `start..end` of
+    /// a file. It has the leaves it adds from the promise and those it
+    /// changes from the [`SPARE`] ones, which also do for the items of a few
+    /// thousand orphans that came since the promise.
+    fn reserve_promised(&mut self, id: u64, start: usize, end: usize) -> Result<()> {
+        self.keep = self.find(Needs {
+            touched: 2,
+            promised: self.promised,
+            ..Needs::data(id, start, end, 0)
+        })?;
+        Ok(())
+    }
+
+    /// Finds room for a change. Takes a checkpoint if what it sets free is
+    /// needed, and waits for a trim that has too much.
+    fn find(&mut self, needs: Needs) -> Result<u32> {
+        let blocks = needs.blocks.saturating_add(needs.promised.blocks());
         let mut saved = false;
         loop {
             if let Some(keep) = self.finds(&needs) {
-                self.keep = keep;
-                return Ok(());
+                return Ok(keep);
             }
             if self.space.is_holding() {
                 self.settle_discards();
                 continue;
             }
             let better = self.space.unused() - self.space.free() != 0 || self.tree.is_changed();
-            if saved || !better || (self.space.unused() as usize) < needs.blocks {
+            if saved || !better || (self.space.unused() as usize) < blocks {
                 return Err(Error::Full);
             }
             self.checkpoint()?;

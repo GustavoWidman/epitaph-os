@@ -8,12 +8,12 @@ use core::{
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
-use cairn::Volume;
+use cairn::{Promise, Volume};
 
 use super::{disk::Disk, PAGE};
 use crate::{
     mm,
-    sync::{ReadGuard, RwLock, WriteGuard},
+    sync::{ReadGuard, RwLock, SpinLock, WriteGuard},
 };
 
 /// The least and the most bytes of changes that a volume holds in memory
@@ -25,6 +25,10 @@ pub(super) struct Shelf {
     volume: RwLock<Volume<Disk>>,
     available: AtomicU64,
     held: AtomicUsize,
+    /// The room promised to dirty pages that have no blocks yet, so that a
+    /// write that would not find it at writeback fails at once with `ENOSPC`.
+    /// It grows only while somebody has the volume to read.
+    promised: SpinLock<Promise>,
 }
 
 impl Shelf {
@@ -33,6 +37,7 @@ impl Shelf {
             available: AtomicU64::new(volume.usage().available as u64),
             held: AtomicUsize::new(volume.held()),
             volume: RwLock::new(volume),
+            promised: SpinLock::new(Promise::default()),
         }
     }
 
@@ -44,10 +49,34 @@ impl Shelf {
     pub(super) fn write(&self) -> Writer<'_> {
         let mut volume = self.volume.write();
         volume.now = super::now();
+        volume.promised = self.promised();
         Writer {
             shelf: self,
             volume,
         }
+    }
+
+    pub(super) fn promised(&self) -> Promise {
+        *self.promised.lock()
+    }
+
+    /// Promises room for `more`, if `volume` has it beside everything that
+    /// was promised before and a change of names. Returns whether it did.
+    pub(super) fn promise(&self, volume: &Volume<Disk>, more: Promise) -> bool {
+        let mut promised = self.promised.lock();
+        let all = promised.and(more);
+        let fits = volume.fits(all);
+        if fits {
+            *promised = all;
+        }
+        fits
+    }
+
+    /// Replaces a part of what was promised by another.
+    pub(super) fn promise_instead(&self, old: Promise, new: Promise) {
+        let mut promised = self.promised.lock();
+        promised.blocks = promised.blocks + new.blocks - old.blocks;
+        promised.rows = promised.rows + new.rows - old.rows;
     }
 
     /// Blocks that data can have, as the last change left it.
