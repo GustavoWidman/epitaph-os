@@ -4,6 +4,7 @@
 //! log on any kernel. The numbers are not judged: the test passes whenever it
 //! runs to the end.
 
+use std::fs::File;
 use std::time::Instant;
 
 use cases::bench::{self, least_micros_per, mib_per_second};
@@ -21,6 +22,8 @@ fn main() {
 
     report("null_syscall", null_syscall(), "ns");
     report("open_close", least_micros_per(OPENS, open_close), "us");
+    let file = must(File::create("/tmp/call_bench"), "create");
+    report("fstat", fstat(&file), "ns");
     bench::walks("/tmp", "", &mut report);
     if let Ok(master) = pty::open("/dev/ptmx", pty::O_RDWR | pty::O_NOCTTY) {
         pty::close(master);
@@ -33,6 +36,13 @@ fn null_syscall() -> f64 {
     let none = [0u64; 0];
     least_micros_per(NULL_CALLS, || {
         let _ = call(Sys::getppid, none);
+    }) * 1e3
+}
+
+/// Nanoseconds for the attributes of a file on a tmpfs that is open.
+fn fstat(file: &File) -> f64 {
+    least_micros_per(NULL_CALLS, || {
+        must(file.metadata(), "fstat");
     }) * 1e3
 }
 
