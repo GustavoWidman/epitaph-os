@@ -5,7 +5,7 @@ mod common;
 use common::world::World;
 use unit::config::JobMode;
 use unit::manager::{Event, JobResult, Request};
-use unit::value::Exit;
+use unit::value::{Exit, SEC};
 
 const DAEMON: &str = "[Unit]\nDefaultDependencies=no\n[Service]\nExecStart=/daemon\n";
 
@@ -689,4 +689,28 @@ fn a_connection_whose_instance_does_not_start_is_closed() {
         assert_eq!(world.property("a.socket", "NConnections"), "0");
         assert_eq!(world.state("a.socket"), "active (listening)");
     }
+}
+
+#[test]
+fn a_calendar_timer_follows_a_clock_that_is_set() {
+    const HOUR: u64 = 3600 * SEC;
+    let timer = "[Unit]\nDefaultDependencies=no\n[Timer]\nOnCalendar=hourly\nAccuracySec=1us";
+    let service = DAEMON.replace("[Service]", "[Service]\nType=oneshot");
+    let service = service.replace("/daemon", "/true");
+    let mut world = World::new(&[("a.timer", timer), ("a.service", &service)]);
+    world.start("a.timer");
+    world.pass(3600.0);
+    assert_eq!(world.started.len(), 1);
+    // Ten days back, where an hour has as many seconds.
+    world.clock.realtime -= 240 * HOUR;
+    world.event(Event::ClockSet);
+    world.settle();
+    assert_eq!(world.started.len(), 1);
+    world.pass(3600.0);
+    assert_eq!(world.started.len(), 2);
+    // Forward past several of its times, which count as one.
+    world.clock.realtime += 5 * HOUR;
+    world.event(Event::ClockSet);
+    world.pass(1.0);
+    assert_eq!(world.started.len(), 3);
 }
