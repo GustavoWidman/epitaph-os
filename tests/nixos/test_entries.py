@@ -104,7 +104,9 @@ class Machine(entries.Machine):
 
     def start(self):
         """Starts the machine, and returns what runs then."""
-        conf = entries.settings(self)
+        conf = entries.settings(self) if self.config.exists() else {}
+        if "default" not in conf:
+            conf["default"] = self.top()
         chosen, self.oneshot = self.oneshot, None
         path = chosen and self.first(chosen)
         if not path and "preferred" in conf:
@@ -270,6 +272,18 @@ class Entries(unittest.TestCase):
             self.assertNixos(machine.start(), "one")
         machine.switch(two)
         self.assertEqual(machine.start(), entry)
+
+    def test_nixos_starts_without_a_configuration(self):
+        machine = self.machine
+        self.proven()
+        machine.switch(machine.generation("two"))
+        entries.stop(machine)
+        for text in [None, "timeout 5\n"]:
+            with self.subTest(text=text):
+                machine.config.unlink(missing_ok=True)
+                if text:
+                    machine.config.write_text(text)
+                self.assertNixos(machine.start(), "two")
 
     def test_crashes_in_a_row(self):
         machine = self.machine

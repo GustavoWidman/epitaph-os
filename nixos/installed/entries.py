@@ -210,7 +210,7 @@ def select(machine, **entries):
 class Generation:
     """A system with an Epitaph half, by the entry that NixOS gave it."""
 
-    def __init__(self, machine, system, title, version):
+    def __init__(self, machine, system, fields):
         self.system = system
         spec = json.loads(machine.path(f"{system}/epitaph-boot.json").read_text())
         self.sources, names = {}, {}
@@ -220,7 +220,13 @@ class Generation:
             self.sources[name] = source
             names[kind] = f"/EFI/epitaph/{name}"
         options = f"epitaph.kernel={names['kernel']} epitaph.initramfs={names['initramfs']}"
-        head = [f"title Epitaph ({title})", f"version {version}", "sort-key epitaph"]
+        head = [
+            f"title Epitaph ({fields.get('title', '')})",
+            f"version {fields.get('version', '0')}",
+            # Behind the entry of NixOS. systemd-boot starts the first of all
+            # if loader.conf is lost, or if its default is.
+            f"sort-key {fields.get('sort-key', 'nixos')}-epitaph",
+        ]
         # Not `efi`, as systemd-boot counts the tries of `linux` and `uki` only.
         head.append(f"linux {names['loader']}")
         # The running system finds its own entry by this.
@@ -277,7 +283,7 @@ def installed(machine):
 def generations(machine, own):
     """Those of the systems that have an Epitaph half."""
     return {
-        system: Generation(machine, system, fields.get("title", ""), fields.get("version", "0"))
+        system: Generation(machine, system, fields)
         for system, fields in own.items()
         if machine.path(f"{system}/epitaph-boot.json").exists()
     }
