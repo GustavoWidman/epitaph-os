@@ -24,6 +24,10 @@ use crate::{
 /// 1 past it.
 const LINK_MAX: u16 = 65_000;
 const RO_COMPAT_DIR_NLINK: u32 = 0x20;
+/// How many blocks a run has room for where a file that grows at its end goes
+/// on. With less, a file that grows by a block at a time ends up in many
+/// pieces, and with more, small files use up the runs that large ones need.
+const GROWTH: u64 = 16;
 
 impl<S: BlockSource> Filesystem<S> {
     /// An inode to change: in use, links or not.
@@ -917,7 +921,10 @@ impl<S: BlockSource> Filesystem<S> {
                 })
                 .min(self.sb.blocks_count - 1);
             let next_end = range.end.saturating_add(ahead);
-            let ahead = next.map_or(next_end, |e| e.logical.min(next_end)) - hole_end;
+            let mut ahead = next.map_or(next_end, |e| e.logical.min(next_end)) - hole_end;
+            if joins && next.is_none() {
+                ahead = ahead.max(GROWTH.saturating_sub(hole_end - block));
+            }
             while block < hole_end {
                 let (physical, len) = self.alloc_run(Request {
                     goal,

@@ -99,6 +99,26 @@ fn blocks_ahead_count_but_stay_free() {
     assert_eq!(first[0].physical + 16, next[0].physical);
 }
 
+/// A file that grows by a block at a time goes on where it has room to.
+#[test]
+fn a_growing_file_goes_on_where_there_is_room() {
+    let mut rig = Rig::mount(ext4_image(300 * MIB, &[]));
+    in_pieces(&mut rig, 40);
+    let ino = file(&mut rig, "file");
+    let mut runs = Vec::new();
+    for at in 0..17 {
+        let free = rig.fs.stats().free_blocks;
+        runs.extend(rig.fs.allocate_unwritten(ino, at, 1).unwrap());
+        // The block, and at most one for the file's extent tree.
+        assert!(free - rig.fs.stats().free_blocks <= 2, "block {at}");
+        rig.commit();
+    }
+    assert_eq!(pieces(&runs), 2, "{runs:?}");
+    // The first block of a file fills a gap.
+    assert_ne!(runs[0].physical + 1, runs[1].physical);
+    rw::assert_clean(&rig.dev.bytes());
+}
+
 /// Where the blocks of files are, and those freed that no file may get
 /// before a commit has finished.
 #[derive(Default)]
