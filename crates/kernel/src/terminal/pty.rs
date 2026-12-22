@@ -15,7 +15,8 @@ use crate::{
         devpts::{DevPts, Number},
         vfs,
     },
-    process, uaccess,
+    process::{self, signal},
+    sched, uaccess,
 };
 
 pub const PTMX: Dev = Dev::new(5, 2);
@@ -177,13 +178,18 @@ impl FileOps for MasterFile {
         let mut written = 0;
         loop {
             let seen = side.changes();
-            self.terminal.receive(|tty| {
+            while self.terminal.receive_some(&mut |tty| {
                 let byte = *buf.get(written)?;
                 (tty.input_room() > 0).then(|| {
                     written += 1;
                     byte
                 })
-            });
+            }) {
+                sched::reschedule_if_needed();
+                if signal::pending() {
+                    return Ok(written);
+                }
+            }
             let stuck = match written == buf.len() {
                 true => return Ok(written),
                 false if file.nonblocking() => Err(Errno::EAGAIN),

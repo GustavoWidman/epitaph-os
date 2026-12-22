@@ -232,20 +232,35 @@ impl Terminal {
     /// Feeds the bytes `next` gives to the line discipline, as typed, and
     /// signals the foreground process group for those that ask it.
     fn receive(&self, mut next: impl FnMut(&Tty) -> Option<u8>) {
+        while self.receive_some(&mut next) {}
+    }
+
+    /// Does as much of [`Terminal::receive`] as fits in the time for which
+    /// interrupts can wait. Returns whether there may be more.
+    fn receive_some(&self, next: &mut impl FnMut(&Tty) -> Option<u8>) -> bool {
+        /// In characters. Each byte is one, and those that it has the line
+        /// discipline go through again.
+        const AT_ONCE: usize = 4096;
         let mut signals = [None; 3];
-        let foreground = self.change(|state, news| {
-            while let Some(byte) = next(&state.tty) {
+        let mut done = 0;
+        let (foreground, is_over) = self.change(|state, news| {
+            while done < AT_ONCE {
+                let Some(byte) = next(&state.tty) else {
+                    return (state.foreground(), true);
+                };
                 let received = state.tty.receive(byte);
+                done += 1 + received.edited;
                 news.readers |= received.wake_readers;
                 if let Some(slot) = signals.iter_mut().find(|slot| slot.is_none()) {
                     *slot = received.signal;
                 }
             }
-            state.foreground()
+            (state.foreground(), false)
         });
         for signal in signals.into_iter().flatten() {
             signal_group(foreground, signal);
         }
+        !is_over
     }
 
     /// The read loop: `wait(seen, deadline)` blocks until something happens

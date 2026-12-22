@@ -63,6 +63,8 @@ pub struct Received {
     pub wake_readers: bool,
     /// The transmit queue holds bytes, such as the echo of this one.
     pub transmit: bool,
+    /// How long the line was that it erased from or printed again.
+    pub edited: usize,
 }
 
 /// The outcome of [`Tty::read`].
@@ -258,7 +260,7 @@ impl Tty {
                 }
                 received.wake_readers = true;
             }
-            Input::Canonical { .. } => received.wake_readers = self.receive_canonical(c),
+            Input::Canonical { .. } => self.receive_canonical(c, &mut received),
         }
         self.finish(received)
     }
@@ -268,17 +270,17 @@ impl Tty {
         received
     }
 
-    /// Edits the current line with `c`. Returns whether a line was released.
-    fn receive_canonical(&mut self, c: u8) -> bool {
+    /// Edits the current line with `c`, or releases it.
+    fn receive_canonical(&mut self, c: u8, received: &mut Received) {
         let t = self.termios;
         let iexten = t.lflag(LocalFlags::IEXTEN);
         let echo = t.lflag(LocalFlags::ECHO);
         if t.is(ControlChar::VERASE, c) {
-            self.erase(Erase::Char);
+            received.edited = self.erase(Erase::Char);
         } else if t.is(ControlChar::VKILL, c) {
-            self.erase(Erase::Line);
+            received.edited = self.erase(Erase::Line);
         } else if iexten && t.is(ControlChar::VWERASE, c) {
-            self.erase(Erase::Word);
+            received.edited = self.erase(Erase::Word);
         } else if iexten && t.is(ControlChar::VLNEXT, c) {
             if let Input::Canonical { literal_next, .. } = &mut self.input {
                 *literal_next = true;
@@ -288,23 +290,22 @@ impl Tty {
                 self.output.put(&t, 0x08);
             }
         } else if iexten && echo && t.is(ControlChar::VREPRINT, c) {
-            self.reprint(c);
+            received.edited = self.reprint(c);
         } else if c == b'\n' {
             if echo || t.lflag(LocalFlags::ECHONL) {
                 self.output.put(&t, c);
             }
-            return self.release(Some(c));
+            received.wake_readers = self.release(Some(c));
         } else if t.is(ControlChar::VEOL, c) || (iexten && t.is(ControlChar::VEOL2, c)) {
             if echo {
                 self.output.echo(&t, c);
             }
-            return self.release(Some(c));
+            received.wake_readers = self.release(Some(c));
         } else if t.is(ControlChar::VEOF, c) {
-            return self.release(None);
+            received.wake_readers = self.release(None);
         } else {
             self.store(c);
         }
-        false
     }
 
     /// Appends `c` to the line being edited, with its echo.
@@ -344,7 +345,8 @@ impl Tty {
         true
     }
 
-    fn erase(&mut self, kind: Erase) {
+    /// Erases from the end of the line and returns how long it was.
+    fn erase(&mut self, kind: Erase) -> usize {
         let t = self.termios;
         let Input::Canonical {
             editing,
@@ -352,11 +354,12 @@ impl Tty {
             ..
         } = &mut self.input
         else {
-            return;
+            return 0;
         };
         if editing.is_empty() {
-            return;
+            return 0;
         }
+        let length = editing.len();
         let echo = t.lflag(LocalFlags::ECHO);
         let visual_kill =
             t.lflag(LocalFlags::ECHOK) && t.lflag(LocalFlags::ECHOKE) && t.lflag(LocalFlags::ECHOE);
@@ -370,7 +373,7 @@ impl Tty {
                     self.output.put(&t, b'\n');
                 }
             }
-            return;
+            return length;
         }
 
         let utf8 = t.iflag(InputFlags::IUTF8);
@@ -419,24 +422,28 @@ impl Tty {
                 break;
             }
         }
+        length
     }
 
     /// `VREPRINT`: echoes the character, a newline, and the line so far.
-    fn reprint(&mut self, c: u8) {
+    /// Returns how long that is.
+    fn reprint(&mut self, c: u8) -> usize {
         let t = self.termios;
         self.output.echo(&t, c);
         self.output.put(&t, b'\n');
-        if let Input::Canonical {
+        let Input::Canonical {
             editing,
             start_column,
             ..
         } = &mut self.input
-        {
-            *start_column = self.output.column;
-            for &byte in editing.iter() {
-                self.output.echo(&t, byte);
-            }
+        else {
+            return 0;
+        };
+        *start_column = self.output.column;
+        for &byte in editing.iter() {
+            self.output.echo(&t, byte);
         }
+        editing.len()
     }
 
     /// Reads into `buf`. Canonical mode returns at most one line.
