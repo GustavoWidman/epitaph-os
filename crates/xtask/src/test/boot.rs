@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 
 use super::build::{image_path, initramfs_path, kernel_path};
 use super::catalog::{
-    Boot, BootKind, Image, Kernel, CONSOLE_TEST, SCREEN_PANIC, SHUTDOWN_TEST, SWAP_DISK_MIB,
-    SWAP_FAILED_READS, SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND,
-    XFSTESTS_DISKS,
+    Boot, BootKind, Image, Kernel, CONSOLE_TEST, FULL_STORE_TEST, RESTART_TEST, SCREEN_PANIC,
+    SHUTDOWN_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS, SWAP_FAILED_WRITES, SWAP_FAULTY_MIB,
+    SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, XFSTESTS_DISKS,
 };
 use super::expect::{Script, Step};
 use super::hang;
@@ -24,7 +24,7 @@ use super::report::{Raw, Status};
 use super::touched;
 use super::usb;
 use crate::commands::{
-    behind_bridges, boot_disk_args, drive_args, linux_command, null_drive_args,
+    behind_bridges, boot_disk_args, drive_args, firmware_args, linux_command, null_drive_args,
     prepare_firmware_vars, prepare_runtime_image, qemu_command, run_exception_test, scaled,
     spawn_stderr_reader, spawn_stdout_reader, DiskDevice, Drive, QemuOutput, DEFAULT_MEMORY,
     HEADLESS, HOST_CONSOLE, RNG_ARGS,
@@ -113,6 +113,9 @@ fn run_once(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
             &kernel_path(boot.target, boot.kind),
             work_dir,
         ),
+        BootKind::Image(Image::Firmware) if boot.variant.firmware_vars.is_none() => {
+            return run_with_firmware(boot, work_dir, log);
+        }
         BootKind::Image(Image::Default) if boot.console().panic => {
             let mut ordinary = boot.clone();
             ordinary.expected.retain(|name| name != SCREEN_PANIC);
@@ -183,6 +186,57 @@ fn run_once(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
             interrupted: false,
         },
     }
+}
+
+/// Boots twice with variables that the firmware keeps. [`RESTART_TEST`]
+/// looks in the second boot for what it left in the first, and
+/// [`FULL_STORE_TEST`] runs in the second alone: the firmware would clear the
+/// store that it leaves as the machine starts again, which takes minutes.
+fn run_with_firmware(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
+    let kept = work_dir.join("kept");
+    let vars = prepare_firmware_vars(boot.target, &kept)
+        .and_then(|vars| super::firmware::fill(&vars).map(|()| vars));
+    let vars = match vars {
+        Ok(vars) => vars,
+        Err(reason) => {
+            return Report {
+                results: vec![Raw::fail(boot.name(), None, reason)],
+                tail: None,
+                interrupted: false,
+            }
+        }
+    };
+    let mut first = boot.clone();
+    first.variant.firmware_vars = Some(vars);
+    let mut second = first.clone();
+    first.expected.retain(|name| name != FULL_STORE_TEST);
+    first.without.push(FULL_STORE_TEST.to_string());
+    second
+        .expected
+        .retain(|name| name == RESTART_TEST || name == FULL_STORE_TEST);
+    second.only = second.expected.clone();
+
+    let mut report = run_once(&first, &work_dir.join("first"), log);
+    if report.interrupted || second.expected.is_empty() {
+        return report;
+    }
+    let again = run_once(
+        &second,
+        &work_dir.join("again"),
+        &log.with_extension("again.log"),
+    );
+    for raw in again.results {
+        // A test that ran in both boots has to pass in both.
+        let before = report.results.iter().position(|old| old.name == raw.name);
+        match before {
+            Some(at) if raw.status == Status::Fail => report.results[at] = raw,
+            Some(_) => {}
+            None => report.results.push(raw),
+        }
+    }
+    report.tail = report.tail.or(again.tail);
+    report.interrupted = again.interrupted;
+    report
 }
 
 /// A running QEMU, its console and stderr arriving on `rx`.
@@ -507,7 +561,10 @@ impl Session {
         let has_serial_port = !options.split_whitespace().any(|o| o == "console=hvc0");
         let mut command = match kernel {
             Kernel::Epitaph => {
-                let vars = prepare_firmware_vars(boot.target, work_dir)?;
+                let vars = match &boot.variant.firmware_vars {
+                    Some(vars) => vars.clone(),
+                    None => prepare_firmware_vars(boot.target, work_dir)?,
+                };
                 let built = boot.variant.image.clone();
                 let built = built.unwrap_or_else(|| image_path(boot.target, boot.kind));
                 let image = prepare_runtime_image(work_dir, &built)?;
@@ -530,6 +587,9 @@ impl Session {
                 &disks,
             )?,
         };
+        if let (Kernel::Linux, Some(vars)) = (kernel, &boot.variant.firmware_vars) {
+            command.args(firmware_args(boot.target, vars)?);
+        }
         let console = boot.console();
         if boot.target == crate::platform::Target::Aarch64 {
             if console.screen {

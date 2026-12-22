@@ -389,6 +389,7 @@ Every machine has 4 CPUs, passed to QEMU as `-smp 4`. Epitaph also boots `ktest`
 | `apps` | Epitaph, Linux | 4 | An ext4 root with git, node, a JDK, podman, PostgreSQL, Valkey, fio and QEMU's disk tools from nixpkgs, and the scripts of `userspace/tests/apps`, which put each to work. The machine has 2 GiB. Only on request. |
 | `debug` | Epitaph, Linux | 4 | An ext4 root with gdb and strace from nixpkgs, and the scripts of `userspace/tests/debug`, which debug and trace programs with them. The machine has 2 GiB. |
 | `xfstests` | Epitaph, Linux | 4 | A small ext4 root with [xfstests](#xfstests) and three blank disks for its filesystems. The machine has 3 GiB. Only on request. |
+| `firmware` | Epitaph, Linux | 4 | An ext4 root with systemd, efibootmgr and util-linux from nixpkgs, and the scripts of `userspace/tests/firmware`, which use the firmware's variables and clock. Both kernels start through the firmware, twice; see [a firmware test](#a-firmware-test). The machine has 2 GiB. |
 | `fsbench` | Epitaph, Linux | 4 | The disk boot running the timings of `userspace/tests/fsbench`. Only on request. |
 | `services` | Epitaph, Linux | 4 | An initramfs whose `/init` is Epitaph's service manager, with the targets of `userspace/init/units` and the units of `userspace/tests/services/units`. One of them runs the scripts of `userspace/tests/services`, then the manager stops everything and powers off. |
 | `nixos` | Epitaph, Linux | 4 | The NixOS system of `nixos/` on an ext4 disk, under Epitaph's service manager; see [nixos.md](nixos.md). A service of it runs the scripts of `userspace/tests/nixos` once the system is up. The machine has 2 GiB and a virtio network card, which gets an address from QEMU and reaches neither the host nor the internet. |
@@ -399,7 +400,7 @@ Every machine has 4 CPUs, passed to QEMU as `-smp 4`. Epitaph also boots `ktest`
 | `default` | Epitaph, Linux | 4 | The image a user boots, with the normal initramfs. Console scripts drive it, then xtask stops QEMU. |
 | `exception::<kind>` | Epitaph | 4 | The `ktest` kernel, which `probe` on its command line has wait. xtask patches a faulting instruction in through the QEMU gdbstub, with the machine stopped, then sets the byte that lets the kernel's loop call it: until then no CPU runs the instructions the patch replaces, so none can resume in the middle of the new one. It checks the exception report on the console. The kernel stands still after any report of a panic or an exception, so another one fails the test as soon as its line is complete, with the calls behind it in the log. The machine has a screen, which must show the report too: xtask has QEMU take a picture and reads the text off it by the glyphs of the kernel's font. |
 
-Linux is the `linuxPackages_latest` kernel from nixpkgs, booted directly with `-kernel` and `-initrd`. A userspace test that fails on Linux is a broken test. Both kernels' emulated `x86_64` machines have a `qemu64` CPU with RDRAND, so Linux seeds its random pool at boot and `getrandom` does not block, with RDTSCP, which Epitaph's clock reads, with SMEP and SMAP, and with the rest of x86-64-v3, which programs are built for; the emulated `aarch64` machines have a `neoverse-n1`, which has PAN. Each kernel turns these on, so neither runs or touches user pages outside its user-access routines.
+Linux is the `linuxPackages_latest` kernel from nixpkgs, booted directly with `-kernel` and `-initrd`, without firmware but in the `firmware` boot. A userspace test that fails on Linux is a broken test. Both kernels' emulated `x86_64` machines have a `qemu64` CPU with RDRAND, so Linux seeds its random pool at boot and `getrandom` does not block, with RDTSCP, which Epitaph's clock reads, with SMEP and SMAP, and with the rest of x86-64-v3, which programs are built for; the emulated `aarch64` machines have a `neoverse-n1`, which has PAN. Each kernel turns these on, so neither runs or touches user pages outside its user-access routines.
 
 ### The disk boot
 
@@ -834,6 +835,18 @@ A shell script `userspace/tests/debug/<name>.sh` is the test `debug::<name>`: a 
 The dev shell names the store paths in `EPITAPH_DEBUG_X86_64` and `EPITAPH_DEBUG_AARCH64`, and the disk is `build/<arch>/debug.img`.
 
 QEMU hangs when an emulated CPU runs into a data watchpoint, whichever kernel the guest runs. xtask adds the word `emulated` to the kernel command line of every emulated machine, and `cases::trace::watchpoints_hang` and `debug::gdb` read it in `/proc/cmdline` and leave those parts out.
+
+### A firmware test
+
+A shell script `userspace/tests/firmware/<name>.sh` is the test `firmware::<name>`, a Python program that takes `userspace/tests/firmware/lib/lib.py` from `/libexec/firmware`. That mounts efivarfs and has helpers to read, write and remove a variable. Each machine has a copy of OVMF's or AAVMF's variable store, most of which xtask fills beforehand, as the firmware writes only some KiB in a second under a hypervisor. QEMU gives Linux's `-kernel` to the firmware there, which starts it as it does any other.
+
+`firmware::files` checks the contents, attributes, flags and errors of efivarfs, `firmware::threads` writes and reads from four threads beside programs that keep vector registers and memory busy, `firmware::programs` has `bootctl` and `efibootmgr` change what the firmware starts, `firmware::sysfs` reads `/sys/firmware/efi`, and `firmware::clock` reads and sets `/dev/rtc0` on `aarch64`, where only the firmware has a clock. `firmware::restart` leaves a variable. xtask then boots the machine once more with the same store, where that test looks for it. In this second boot `firmware::full` fills the store until it refuses more. The firmware takes minutes to clear a store as full as that when the machine starts, so there is no boot after it. The console of that boot is in the log that ends in `again.log`.
+
+The kernel tests under `ktest::firmware` make the calls themselves. One points a call at an address that nothing is mapped at, and checks that the kernel survives and makes no other.
+
+`console::noruntime` boots with `efi=noruntime`, where there are no variables and no `/dev/rtc0`, and the time is still right.
+
+The dev shell names the store paths in `EPITAPH_FIRMWARE_X86_64` and `EPITAPH_FIRMWARE_AARCH64`, and the disk is `build/<arch>/firmware.img`.
 
 ### A service manager test
 

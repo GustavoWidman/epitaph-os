@@ -1,0 +1,10 @@
+# A kernel that may not call the firmware goes without its variables, and
+# reads the time where it can.
+boot default
+kernel epitaph
+options efi=noruntime
+expect # $
+send mkdir -p /sys; mount -t sysfs none /sys; mount -t efivarfs efivarfs /sys/firmware/efi/efivars; cat /sys/firmware/efi/fw_platform_size; ls /dev/rtc0
+expect ^mount: .*$\n^64$\n^ls: /dev/rtc0: No such file or directory$
+send test $(date +%Y) -ge 2025 && echo "the year is $((40 + 2))"
+expect ^the year is 42$

@@ -9,6 +9,7 @@ mod cairn;
 mod catalog;
 mod crash;
 mod expect;
+mod firmware;
 mod hang;
 mod host_console;
 mod installed;

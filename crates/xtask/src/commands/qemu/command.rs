@@ -444,6 +444,20 @@ pub(crate) fn prepare_firmware_vars(target: Target, dir: &Path) -> Result<PathBu
     Ok(destination)
 }
 
+/// The firmware of a machine, which keeps its variables in `vars`.
+pub(crate) fn firmware_args(target: Target, vars: &Path) -> Result<Vec<String>, String> {
+    let code = required_env(target.firmware_code_env())?;
+    Ok(vec![
+        "-drive".into(),
+        format!(
+            "if=pflash,format=raw,readonly=on,file={}",
+            path_as_str(&code)?
+        ),
+        "-drive".into(),
+        format!("if=pflash,format=raw,file={}", path_as_str(vars)?),
+    ])
+}
+
 /// QEMU booting `machine` through the firmware from one of the disks that
 /// `disks` attaches.
 pub(crate) fn qemu_command(
@@ -451,17 +465,8 @@ pub(crate) fn qemu_command(
     firmware_vars: &Path,
     disks: &[String],
 ) -> Result<Command, String> {
-    let firmware_code = required_env(machine.target.firmware_code_env())?;
     let mut command = machine.command();
-    command.args([
-        "-drive",
-        &format!(
-            "if=pflash,format=raw,readonly=on,file={}",
-            path_as_str(&firmware_code)?
-        ),
-        "-drive",
-        &format!("if=pflash,format=raw,file={}", path_as_str(firmware_vars)?),
-    ]);
+    command.args(firmware_args(machine.target, firmware_vars)?);
     command.args(disks);
     command.args(NO_BOOT_MENU);
     Ok(command)
