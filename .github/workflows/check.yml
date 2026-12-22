@@ -297,6 +297,58 @@ jobs:
         with:
           cache: rust
 
+  # What a pull request touches. Its commit is the merge into its base, which is
+  # the first parent.
+  changes:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      xfstests: ${{ steps.paths.outputs.xfstests }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      - name: Look for changes to filesystems and disks
+        id: paths
+        shell: bash
+        run: |
+          xfstests=true
+          if [ '${{ github.event_name }}' = pull_request ]; then
+            git diff --name-only HEAD^1 HEAD > /tmp/changed
+            grep -E '^(crates/(ext4|vfs|kernel/src/(fs|block))/|userspace/tests/xfstests/|\.github/workflows/check\.yml$)' /tmp/changed || xfstests=false
+          fi
+          echo "xfstests=$xfstests" >> "$GITHUB_OUTPUT"
+
+  xfstests:
+    name: xfstests on x86_64
+    needs: changes
+    if: ${{ needs.changes.outputs.xfstests == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with:
+          cache: xfstests
+      - name: Run the short tests of xfstests on ext4
+        timeout-minutes: 11
+        env:
+          EPITAPH_XFSTESTS: short
+          EPITAPH_TIMEOUT_SCALE: "2"
+          EPITAPH_SHARED_HOST: "1"
+        run: cargo xtask test xfstests --arch x86_64 --kernel epitaph
+      - name: Keep the boot logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-logs-xfstests
+          path: build/test-logs/
+          if-no-files-found: ignore
+      - uses: ./.github/actions/save
+        with:
+          cache: xfstests
+
   # The checks the branch rules ask for, whatever jobs there are. Without
   # `always()` a failed job would skip them, and a skipped check counts as
   # passed.
@@ -312,10 +364,16 @@ jobs:
 
   qemu:
     name: qemu tests
-    needs: [boot, rust, translated-commands]
+    needs: [boot, rust, translated-commands, changes, xfstests]
     if: ${{ always() && !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - shell: bash
-        run: test '${{ needs.boot.result }} ${{ needs.rust.result }} ${{ needs.translated-commands.result }}' = 'success success success'
+        run: |
+          test '${{ needs.boot.result }} ${{ needs.rust.result }} ${{ needs.translated-commands.result }} ${{ needs.changes.result }}' = 'success success success success'
+          # It may be skipped only where nothing asks for it.
+          case '${{ needs.changes.outputs.xfstests }} ${{ needs.xfstests.result }}' in
+          'true success' | 'false skipped') ;;
+          *) exit 1 ;;
+          esac

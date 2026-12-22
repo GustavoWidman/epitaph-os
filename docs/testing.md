@@ -820,7 +820,7 @@ can be checked on its own. Unknown names fail the run.
 
 `xfstests::check` runs [xfstests](https://git.kernel.org/pub/scm/fs/xfs/xfstests-dev.git),
 the tests that Linux's filesystem developers share, on ext4. It has a boot of
-its own, `xfstests`, which runs only on request: a machine with 3 GiB of
+its own, `xfstests`, which runs only when it is named: a machine with 3 GiB of
 memory, a small ext4 root with the suite and its tools from nixpkgs, and three
 blank virtio disks that sparse files on the host hold. The suite keeps one
 filesystem on the first (`TEST_DEV`, 6 GiB), makes a new one on the second for
@@ -840,6 +840,14 @@ test that needs a feature the kernel does not have says `[not run]` and why,
 which is no failure. `userspace/tests/xfstests/lib/exclude` lists the tests that
 a run of a group leaves out, each with the reason. A test that is named runs
 even so.
+
+`EPITAPH_XFSTESTS=short` is what CI runs on Epitaph: the quick group without the
+tests and groups in `userspace/tests/xfstests/lib/not-short`, which gives the
+reason for each. They take long, need what Epitaph lacks, or do not run on Linux
+in this boot either. The others all have to run, so in `short` a test that says
+`[not run]` fails the boot: a feature that no longer shows would otherwise take
+its tests along unseen. A new version of the suite brings tests that have to
+pass or go on the list, and a feature that Epitaph gains takes its tests off it.
 
 Every line of `check` is in the boot's log after `xfstests:`, with the first
 lines of the difference for a test that fails. After most tests `check` has
@@ -1232,6 +1240,7 @@ nix develop -c cargo xtask lint    # the format, clippy on every target and feat
 | `aarch64 on disk (server)` | The `server-epitaph` boot alone on emulated aarch64, including Docker, Podman, the scope checks and Prometheus. |
 | `Translated shell commands on x86_64` | The host tests of the translator, `cargo test --example vectors` in `userspace/translator`, and `apps::commands` with foreign bash and coreutils |
 | `Rust targets` | The `rust` boot on Epitaph for both architectures. The job builds the toolchain once and runs alongside the other QEMU jobs. |
+| `xfstests on x86_64` | The `short` tests of [xfstests](#xfstests) on Epitaph. In a pull request only if it touches `crates/ext4`, `crates/vfs`, `fs` or `block` in `crates/kernel/src`, `userspace/tests/xfstests` or the workflow, which the job `changes` finds out. |
 | `host tests`, `qemu tests` | Nothing: they pass when the jobs above did, and are what the branch rules ask for |
 
 No job may take more than 15 minutes, which its `timeout-minutes` enforces, and the whole should take about five. `.github/workflows/reference.yml` runs the `aarch64` suite on Linux after a merge that touches the tests, and builds the flake's package `epitaph` from source. `.github/workflows/release-kernel.yml` boots the `user` and `disk` tests on `x86_64` with the kernel of a release after a merge that touches code.
