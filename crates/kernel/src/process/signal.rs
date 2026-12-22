@@ -177,8 +177,11 @@ impl Restart {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fate {
     Queued,
-    /// Nobody will take it: it is ignored, or the process ends.
+    /// The receiver ignores it, until it says otherwise.
     Ignored,
+    /// Nobody will take it, whatever the receiver says: it ends or is spared,
+    /// or the signal has ended it.
+    Lost,
 }
 
 /// The signals sent to a thread or a process that it has not taken yet.
@@ -260,7 +263,7 @@ impl Pending {
     /// Checks that the queue is still open before charging the receiver.
     fn send(&mut self, message: Message, receiver: &Process) -> Result<Fate, Errno> {
         if self.closed {
-            return Ok(Fate::Ignored);
+            return Ok(Fate::Lost);
         }
         self.add(Queued::new(message, receiver))?;
         self.relay(&message);
@@ -640,7 +643,7 @@ pub(super) fn send_shot(
         ..info.into()
     };
     let sent = generate(process, thread, message);
-    sent.unwrap_or(Fate::Ignored)
+    sent.unwrap_or(Fate::Lost)
 }
 
 /// Takes back the signal `shot` of a timer of `process`, if it is pending.
@@ -792,7 +795,7 @@ fn generate(
     // The system ends with process 1, which a tracer still gets to stop.
     let passes = forced && (process.pid != 1 || signal == Signal::SIGSTOP);
     if UNBLOCKABLE & bit(signal) != 0 && process.spared() && !passes {
-        return Ok(Fate::Ignored);
+        return Ok(Fate::Lost);
     }
     let mut continued = false;
     if signal == Signal::SIGCONT {
@@ -810,7 +813,7 @@ fn generate(
                 wake_all(process);
             }
             process.pending.lock().relay(&message);
-            return Ok(Fate::Ignored);
+            return Ok(Fate::Lost);
         }
         if signal == Signal::SIGKILL {
             state.life = Life::Exiting(super::ExitStatus::Killed {
@@ -821,7 +824,7 @@ fn generate(
             process.resumed.wake_all();
             wake_all(process);
             process.pending.lock().relay(&message);
-            return Ok(Fate::Ignored);
+            return Ok(Fate::Lost);
         }
         if signal == Signal::SIGCONT {
             process.continues.fetch_add(1, Ordering::Release);
@@ -861,7 +864,7 @@ fn generate(
                 return Ok(Fate::Ignored);
             }
             let sent = user.with_signals(|signals| signals.pending.send(message, process))?;
-            if sent == Fate::Ignored {
+            if sent != Fate::Queued {
                 return Ok(sent);
             }
             process.signal_head().notify(QUEUED);
@@ -883,8 +886,9 @@ fn generate(
             if !keeps && !traced && ignores(process, signal) {
                 return Ok(Fate::Ignored);
             }
-            if process.pending.lock().send(message, process)? == Fate::Ignored {
-                return Ok(Fate::Ignored);
+            let sent = process.pending.lock().send(message, process)?;
+            if sent != Fate::Queued {
+                return Ok(sent);
             }
             process.signal_head().notify(QUEUED);
             // As above, for any of the threads.

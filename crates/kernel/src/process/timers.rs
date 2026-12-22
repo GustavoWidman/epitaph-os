@@ -262,9 +262,22 @@ impl PosixTimer {
         self.send(shot);
     }
 
+    /// Sends the signal `shot`, and again for as long as it is ignored when it
+    /// is sent and no longer is once the timer stands still.
     fn send(&self, shot: Shot) {
+        let mut next = Some(shot);
+        while let Some(shot) = next {
+            next = match self.send_once(shot) {
+                true => self.unignored(),
+                false => None,
+            };
+        }
+    }
+
+    /// Reports whether the signal was ignored and has got a handler since.
+    fn send_once(&self, shot: Shot) -> bool {
         let (Some(owner), Some(signal)) = (self.owner.upgrade(), self.notify.signal) else {
-            return;
+            return false;
         };
         let mut info = signal::info(signal, SI_TIMER);
         info._sifields[0] = u64::from(self.id as u32);
@@ -272,7 +285,7 @@ impl PosixTimer {
         let fate = match &self.notify.thread {
             Some((_, thread)) => match thread.upgrade() {
                 Some(task) => signal::send_shot(&owner, Some(&task), info, shot),
-                None => return,
+                None => return false,
             },
             None => signal::send_shot(&owner, None, info, shot),
         };
@@ -283,32 +296,32 @@ impl PosixTimer {
                 // signal was there to forget.
                 drop(state);
                 signal::forget_shot(&owner, shot);
-                return;
+                return false;
             }
             if fate == Fate::Queued {
-                return;
+                return false;
             }
             state.shot = None;
-            state.ignored = state.timer.repeats();
+            state.ignored = fate == Fate::Ignored && state.timer.repeats();
         }
-        // It may have got a handler before the timer stood still.
-        if !signal::ignores(&owner, signal) {
-            self.resume();
-        }
+        fate == Fate::Ignored && !signal::ignores(&owner, signal)
     }
 
     /// The signal is no longer ignored: sends the one that was.
     fn resume(&self) {
-        let shot = {
-            let mut state = self.state.lock();
-            if !core::mem::take(&mut state.ignored) {
-                return;
-            }
+        if let Some(shot) = self.unignored() {
+            self.send(shot);
+        }
+    }
+
+    /// The signal to send in place of the one that was ignored, if one was.
+    fn unignored(&self) -> Option<Shot> {
+        let mut state = self.state.lock();
+        core::mem::take(&mut state.ignored).then(|| {
             let shot = next_shot();
             state.shot = Some(shot);
             shot
-        };
-        self.send(shot);
+        })
     }
 
     /// Somebody takes the signal `shot`, whose `info` gets the overruns.
