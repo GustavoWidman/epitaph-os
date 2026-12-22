@@ -141,6 +141,37 @@ fn stopping_a_socket_closes_it_and_leaves_its_service() {
 }
 
 #[test]
+fn a_socket_that_waits_to_be_stopped_turns_connections_away() {
+    for accept in ["no", "yes"] {
+        let mut world = World::new(&[
+            (
+                "a.socket",
+                &socket(&format!("ListenStream=/run/a\nAccept={accept}")),
+            ),
+            ("a.service", DAEMON),
+            ("a@.service", DAEMON),
+            (
+                "b.service",
+                "[Unit]\nDefaultDependencies=no\nRequires=a.socket\nAfter=a.socket\n\
+                 [Service]\nExecStart=/daemon\nExecStop=/sleep 5",
+            ),
+        ]);
+        world.start("b.service");
+        world.request(Request::Stop, "a.socket", JobMode::Replace);
+        assert_eq!(world.state("a.socket"), "active (listening)");
+        world.connect("a.socket");
+        assert_eq!(world.flushed, ["a.socket"], "Accept={accept}");
+        world.pass(5.0);
+        assert_eq!(world.state("a.socket"), "inactive (dead)");
+        assert_eq!(
+            world.started,
+            ["b.service: /daemon", "b.service: /sleep 5"],
+            "Accept={accept}"
+        );
+    }
+}
+
+#[test]
 fn a_socket_whose_commands_fail_or_hang_does_not_come_up() {
     let mut world = World::new(&[
         (

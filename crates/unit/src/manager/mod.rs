@@ -263,6 +263,11 @@ pub enum Action {
         name: Name,
         on: bool,
     },
+    /// Turns away every connection and drops all data that waits at the
+    /// listening sockets of a unit.
+    FlushSocket {
+        name: Name,
+    },
     /// Accepts one connection. Answered by [`Event::Accepted`] if there is
     /// one.
     Accept {
