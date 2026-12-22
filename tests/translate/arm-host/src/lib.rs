@@ -2,6 +2,8 @@
 //! The recorder can execute only the fixed instructions listed below.
 #![no_std]
 
+pub mod baseline;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Registers {
     pub r: [u64; 32],
