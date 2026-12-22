@@ -35,17 +35,20 @@ pub enum Kind {
     Table,
     /// Large buffers of the kernel, and what it shares with a program.
     Buffer,
+    /// Small objects of the kernel.
+    Object,
 }
 
 impl Kind {
     /// Every kind, in the order of their numbers.
-    pub const ALL: [Kind; 6] = [
+    pub const ALL: [Kind; 7] = [
         Kind::Private,
         Kind::File,
         Kind::Shared,
         Kind::Stack,
         Kind::Table,
         Kind::Buffer,
+        Kind::Object,
     ];
 }
 
@@ -59,6 +62,7 @@ pub struct Tally {
     pub stacks: u64,
     pub tables: u64,
     pub buffers: u64,
+    pub objects: u64,
     pub reclaimed: u64,
     pub faults: u64,
     pub major_faults: u64,
@@ -352,6 +356,7 @@ impl<T> Account<T> {
             stacks: pages(Kind::Stack),
             tables: pages(Kind::Table),
             buffers: pages(Kind::Buffer),
+            objects: pages(Kind::Object),
             reclaimed: sum(|cpu| &cpu.reclaimed),
             faults: sum(|cpu| &cpu.faults),
             major_faults: sum(|cpu| &cpu.major_faults),
