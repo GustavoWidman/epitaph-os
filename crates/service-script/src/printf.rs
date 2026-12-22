@@ -75,7 +75,7 @@ pub(super) fn print(
     } else {
         let mut values = vec![OsStr::new(fmt)];
         values.extend(args.iter().map(OsString::as_os_str));
-        expand::ask(env, shell, r#"printf -- "$@""#, &values)?
+        expand::ask(env, shell, r#"printf -- "$@""#, 1, &values)?
     };
     Ok(if super::sys::write_all(1, &bytes).is_err() {
         1

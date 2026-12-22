@@ -1,7 +1,8 @@
 //! Only unquoted expansion bytes participate in splitting. Represent a
 //! quoted empty part separately so that it can keep an empty argument.
-use super::{process::child, Failure, Variables};
+use super::{process::child, sys, Failure, Step as _, Variables, EXEC};
 use std::ffi::{OsStr, OsString};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use unit::config::program::Field;
 
@@ -20,21 +21,65 @@ pub(super) fn c_like(env: &Variables, key: &str) -> bool {
     )
 }
 
+/// The most bytes that a question has as arguments. The kernel takes 128 KiB
+/// for one of them, and for all of them together with a small stack.
+const ARGUMENTS: usize = 32 << 10;
+
+/// Ask Bash about values, which are `$1` and so on in the script. Returns its
+/// status, up to `highest`, and what it printed. Any higher status means that
+/// there is no answer.
 pub(super) fn ask(
     env: &Variables,
     shell: &str,
     script: &str,
+    highest: i32,
     values: &[&OsStr],
 ) -> Result<(i32, Vec<u8>), Failure> {
-    // All run-time strings are positional arguments, never shell source.
+    let size: usize = values.iter().map(|value| value.len() + 1).sum();
     let mut args = vec![
         OsString::from(shell),
         "-c".into(),
         script.into(),
         "expansion".into(),
     ];
-    args.extend(values.iter().map(|s| s.to_os_string()));
-    child(true, || Err(super::execute(shell, &args, env)))
+    // Run-time strings are never shell source.
+    let input = if size <= ARGUMENTS {
+        args.extend(values.iter().map(|s| s.to_os_string()));
+        None
+    } else {
+        args[2] =
+            format!(r#"mapfile -d "" -t v && set -- "${{v[@]}}" || exit 125; {script}"#).into();
+        let mut text = Vec::with_capacity(size);
+        for value in values {
+            text.extend_from_slice(value.as_bytes());
+            text.push(0);
+        }
+        Some(sys::memory_file(&text).step(EXEC, || "hand a value to Bash".into())?)
+    };
+    // An exported variable can be longer than what a program takes.
+    let env = env
+        .iter()
+        .filter(|(name, _)| {
+            [&b"LANG"[..], b"LC_", b"LOC", b"LD_", b"GLIBC_"]
+                .iter()
+                .any(|start| name.as_bytes().starts_with(start))
+        })
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    let (status, output) = child(true, || {
+        if let Some(input) = input {
+            super::redirect::duplicate(input.as_raw_fd(), 0)
+                .step(EXEC, || "hand a value to Bash".into())?;
+        }
+        Err(super::execute(shell, &args, &env))
+    })?;
+    if status > highest {
+        return Err(Failure {
+            status: EXEC,
+            problem: format!("Bash did not expand a value: status {status}"),
+        });
+    }
+    Ok((status, output))
 }
 
 #[derive(Default)]
@@ -241,13 +286,7 @@ fn paths(
             r#"shopt {} dotglob; shopt -s nullglob; IFS=; for name in $1; do printf '%s\0' "$name"; done"#,
             if dot { "-s" } else { "-u" }
         );
-        let (status, bytes) = ask(env, shell, &script, &[OsStr::from_bytes(pattern)])?;
-        if status != 0 {
-            return Err(Failure {
-                status,
-                problem: "expand filename pattern".into(),
-            });
-        }
+        let (_, bytes) = ask(env, shell, &script, 0, &[OsStr::from_bytes(pattern)])?;
         prefixes = bytes
             .split(|b| *b == 0)
             .filter(|p| !p.is_empty())
@@ -314,7 +353,7 @@ pub(super) fn matches(
         } else {
             "case $1 in $2) ;; *) exit 1;; esac"
         };
-        return Ok(ask(env, shell, script, &[value, pattern])?.0 == 0);
+        return Ok(ask(env, shell, script, 1, &[value, pattern])?.0 == 0);
     }
     Ok(unit::pattern::matches_bytes(
         pattern.as_bytes(),
@@ -353,7 +392,7 @@ pub(super) fn modify(
             _ => r#"printf %s "${1//$2/$3}""#,
         };
         return Ok(OsString::from_vec(
-            ask(env, shell, script, &[value, pattern, replacement])?.1,
+            ask(env, shell, script, 0, &[value, pattern, replacement])?.1,
         ));
     }
     if op == "length" {
@@ -450,6 +489,6 @@ pub(super) fn substring(
     }
     let (first, count) = (start.to_string(), (end - start).to_string());
     let args = [value, OsStr::new(&first), OsStr::new(&count)];
-    let (_, bytes) = ask(env, shell, r#"printf %s "${1:$2:$3}""#, &args)?;
+    let (_, bytes) = ask(env, shell, r#"printf %s "${1:$2:$3}""#, 0, &args)?;
     Ok(OsString::from_vec(bytes))
 }

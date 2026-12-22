@@ -99,6 +99,28 @@ pub fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     }
 }
 
+/// A file without a name that has these contents, to read from the start.
+pub(crate) fn memory_file(contents: &[u8]) -> io::Result<OwnedFd> {
+    #[cfg(target_os = "linux")]
+    let file = {
+        // Kernels before 6.3 do not know the flag to refuse execution, and
+        // the others can insist on it.
+        // SAFETY: the name is a NUL-terminated string.
+        let make = |flags| {
+            owned(unsafe { libc::memfd_create(c"value".as_ptr(), libc::MFD_CLOEXEC | flags) })
+        };
+        make(libc::MFD_NOEXEC_SEAL).or_else(|_| make(0))?
+    };
+    #[cfg(not(target_os = "linux"))]
+    let file = crate::redirect::unnamed(OsStr::new("/tmp"))?;
+    write_all(file.as_raw_fd(), contents)?;
+    // SAFETY: the call takes no pointers.
+    match unsafe { libc::lseek(file.as_raw_fd(), 0, libc::SEEK_SET) } {
+        0 => Ok(file),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 /// Writes all of `text` to a descriptor, or as much as it takes.
 pub fn write_all(fd: RawFd, mut bytes: &[u8]) -> io::Result<()> {
     while !bytes.is_empty() {

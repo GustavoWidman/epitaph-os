@@ -51,7 +51,7 @@ pub(super) fn ordered(
     if c_like(env, "LC_COLLATE") {
         return Ok(first < second);
     }
-    Ok(ask(env, shell, "[[ $1 < $2 ]]", &[first, second])?.0 == 0)
+    Ok(ask(env, shell, "[[ $1 < $2 ]]", 1, &[first, second])?.0 == 0)
 }
 
 pub(super) fn regex(
@@ -62,7 +62,7 @@ pub(super) fn regex(
 ) -> Result<bool, Failure> {
     if !value.as_bytes().is_ascii() || !c_like(env, "LC_CTYPE") || !c_like(env, "LC_COLLATE") {
         let words = [value, OsStr::new(&regex.text)];
-        return Ok(ask(env, shell, "[[ $1 =~ $2 ]]", &words)?.0 == 0);
+        return Ok(ask(env, shell, "[[ $1 =~ $2 ]]", 1, &words)?.0 == 0);
     }
     Ok(finds(regex, value.as_bytes()))
 }
