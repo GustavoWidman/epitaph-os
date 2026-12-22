@@ -835,7 +835,7 @@ The generation builder runs `tests/nixos/test_snippets.py` with the build platfo
 
 `python3 nixos/test_restarts.py` evaluates the units of three machines twice, with the modules as they are and with a copy that has a comment more in every script and builder. It fails if a unit that a switch would restart has another store path. It builds nothing. It also pins the builder of the systemd package, which most units name.
 
-The activation crate tests that deferred entries run in plan order after changed hooks and run again with the same generation even when no hook runs. The NixOS build checks the diagnostics for unknown and modified entries, the regular service fallback, invalid deferrals and ordering conflicts. It also checks that a late mount cannot hide the home, current-generation link, profile or bat cache.
+The activation crate tests the limits with helpers that never end, write without end or leave a process behind, and that the homes of other users are still installed. It also tests that deferred entries run in plan order after changed hooks and run again with the same generation even when no hook runs. The NixOS build checks the diagnostics for unknown and modified entries, the regular service fallback, invalid deferrals and ordering conflicts. It also checks that a late mount cannot hide the home, current-generation link, profile or bat cache.
 
 ```sh
 nix develop -c cargo xtask test nixos::home_manager nixos-systemd::home_manager nixos::switch_home nixos-systemd::switch_home nixos::switch_home_back nixos-systemd::switch_home_back --release
