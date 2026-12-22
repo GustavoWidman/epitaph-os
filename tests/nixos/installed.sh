@@ -72,7 +72,8 @@ guarded() {
     test "$left" -le 300
 }
 
-# checks: that the module's check passes, and not while sshd hangs.
+# checks: that the module's check passes, but not while sshd hangs or after
+# the way out is gone.
 checks() {
     unit=$(systemctl cat epitaph-confirm | sed -n 's|^ExecStart=\(/nix/store/[^ ]*\).*|\1|p')
     check=$(grep -o '/nix/store/[^ ;]*-epitaph-good' "$unit")
@@ -83,6 +84,15 @@ checks() {
     ss -Hltn 'sport = :22' | grep -q .
     fails timeout 5 "$check"
     systemctl kill --kill-whom=main -s CONT sshd
+    "$check"
+    # The lease is gone. QEMU names no router in that of an isolated network.
+    test -z "$(ip route show default)"
+    ip route add default via 10.0.2.2
+    "$check"
+    ip route del default
+    [ -z "$(ip -6 route show default)" ] || ip -6 route del default
+    fails "$check"
+    ip route add default via 10.0.2.2
     "$check"
 }
 
@@ -153,7 +163,7 @@ runs() {
     admin cat /etc/test-generation | grep -qx "$1"
     # All that was up before still is, but for what only Epitaph has.
     only='^$'
-    [ "$1" != plain ] || only='^(epitaph-confirm|nftables|register-nix-paths|systemd-tmpfiles-setup.*)\.service$'
+    [ "$1" != plain ] || only='^(epitaph-confirm|epitaph-watch|nftables|register-nix-paths|systemd-tmpfiles-setup.*)\.service$'
     up | comm -13 - /run/up | { grep -Ev -e "$only" || :; } | tee /tmp/missing
     test ! -s /tmp/missing
     # The firewall is that of the generation, and no other is left.
@@ -266,6 +276,24 @@ case $step in
         test "$(cat /var/lib/epitaph/crashes)" = 2
         journalctl --no-pager -b -1 -o cat | tail -n 20 | tee /tmp/last
         grep -q "^installed: the last words before the crash" /tmp/last
+        next deaf
+        ;;
+    deaf)
+        # A shutdown forgave the crash.
+        started epitaph two
+        confirmed
+        test "$(cat /var/lib/epitaph/crashes)" = 1
+        systemctl stop sshd
+        next unheard
+        # The machine restarts without this.
+        exit 0
+        ;;
+    unheard)
+        started epitaph two
+        confirmed
+        test "$(cat /var/lib/epitaph/crashes)" = 2
+        journalctl --no-pager -b -1 -u epitaph-watch -o cat | tee /tmp/watch
+        grep -q '^this restarts the machine' /tmp/watch
         # The host picks the newest NixOS from the menu of the next boot.
         sed -i 's/^timeout .*/timeout menu-force/' /boot/loader/loader.conf
         grep -q '^timeout menu-force' /boot/loader/loader.conf

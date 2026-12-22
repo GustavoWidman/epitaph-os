@@ -143,7 +143,7 @@ rec {
   systems = host.linkFarm "nixos-installed" {
     plain = machine "plain" { };
     one = machine "one" installed;
-    two = machine "two" { imports = [ installed ]; boot.epitaph.watchdog = null; };
+    two = machine "two" { imports = [ installed ]; boot.epitaph = { watchdog = null; patience = 15; }; };
     newer = machine "newer" { imports = [ installed other ]; };
 
     # The service manager ends as soon as it starts.

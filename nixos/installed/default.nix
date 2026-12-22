@@ -68,6 +68,47 @@ let
         ${entries} ${efi} confirm
       '';
     };
+
+    systemd.services.epitaph-watch = lib.mkIf (cfg.patience != null) {
+      description = "Restart the machine when its checks fail for long";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "epitaph-confirm.service" ];
+      unitConfig = {
+        DefaultDependencies = false;
+        ConditionKernelCommandLine = "epitaph.entry";
+      };
+      conflicts = [ "shutdown.target" ];
+      before = [ "shutdown.target" ];
+      path = [ config.systemd.package pkgs.coreutils pkgs.gnugrep pkgs.iproute2 ];
+      environment.EPITAPH_CONFIRMED = "1";
+      serviceConfig = {
+        Restart = "on-failure";
+        RestartSec = 60;
+      };
+      script = ''
+        # The seconds since the start of the kernel, as the date may jump.
+        now() { cut -d . -f 1 /proc/uptime; }
+        failing=
+        while sleep ${toString (lib.min 120 (cfg.patience / 5))}; do
+          start=$(now)
+          # Services are down there on purpose.
+          if systemctl is-active --quiet rescue.target ||
+            systemctl is-active --quiet emergency.target ||
+            timeout ${toString cfg.patience} ${check}; then
+            failing=
+            continue
+          fi
+          failing=''${failing:-$start}
+          failed=$(($(now) - failing))
+          echo "the checks have failed for $failed s"
+          if [ "$failed" -ge ${toString cfg.patience} ]; then
+            echo "this restarts the machine"
+            : > /run/epitaph-failed
+            systemctl reboot
+          fi
+        done
+      '';
+    };
   };
   check = pkgs.writeShellScript "epitaph-check" "set -eu\n${cfg.confirm}";
   # Whether a boot is good. In emergency mode multi-user.target is gone, and
@@ -250,6 +291,16 @@ in
       '';
     };
 
+    patience = lib.mkOption {
+      type = lib.types.nullOr (lib.types.ints.between 10 604800);
+      default = 1800;
+      description = ''
+        The seconds that the commands of `boot.epitaph.confirm` may fail in a
+        row after the boot was confirmed. Then the machine restarts, which
+        counts like a crash. With `null` they do not run again.
+      '';
+    };
+
     confirm = lib.mkOption {
       type = lib.types.lines;
       description = ''
@@ -259,6 +310,11 @@ in
         the network and for the greeting of OpenSSH, if the configuration has
         them. A definition adds commands after those, and one with
         `lib.mkForce` replaces them.
+
+        They go on every two minutes, or more often if `boot.epitaph.patience`
+        is short, with `EPITAPH_CONFIRMED=1` in the environment. A command that
+        needs another machine should succeed then, or an outage elsewhere
+        restarts this one.
       '';
     };
   };
@@ -301,6 +357,12 @@ in
 
     boot.epitaph.confirm = lib.mkBefore (''
       systemctl start network-online.target
+      # A lease that ran out takes the default route along.
+      if [ -n "$(ip route show default)$(ip -6 route show default)" ]; then
+        : > /run/epitaph-routed
+      elif [ -e /run/epitaph-routed ]; then
+        exit 1
+      fi
     '' + lib.concatMapStrings (name: ''
       if systemctl is-failed --quiet ${name}.service; then exit 1; fi
     '') waiters + lib.optionalString sshd.enable (
