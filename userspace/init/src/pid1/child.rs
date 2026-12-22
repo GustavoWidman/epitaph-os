@@ -92,7 +92,7 @@ pub fn run(
             sys::swapon(what, *flags).step(1, || format!("swapon {what}"))
         }
         Task::Swapoff { what } => sys::swapoff(what).step(1, || format!("swapoff {what}")),
-        Task::Unmount { place } => sys::unmount(place, 0).step(32, || format!("unmount {place}")),
+        Task::Unmount { place } => unmount(place).step(32, || format!("unmount {place}")),
     });
     result.err().unwrap_or(Failure {
         status: 0,
@@ -231,6 +231,19 @@ fn mount(
             false => ("", "", ""),
         };
         sys::mount(what, place, kind, call.flags as _, data).step(32, doing)?;
+    }
+    Ok(())
+}
+
+/// Takes away every mount at `place`, of which there may be several on top of
+/// each other, or none if somebody else was faster.
+fn unmount(place: &str) -> io::Result<()> {
+    for _ in 0..32 {
+        match sys::unmount(place, 0) {
+            Ok(()) => {}
+            Err(error) if error.raw_os_error() == Some(libc::EINVAL) => break,
+            Err(error) => return Err(error),
+        }
     }
     Ok(())
 }
