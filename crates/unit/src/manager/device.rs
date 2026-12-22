@@ -119,8 +119,26 @@ impl<F: Files> Manager<F> {
         }
     }
 
+    /// Whether only udev can say that a device is there. It holds back a disk
+    /// of the device mapper until its table is in place and, if it is
+    /// encrypted, until something is on it. The node comes before the record
+    /// that says so. Where udev has recorded nothing, the node has to do.
+    fn is_udevs(&self, unit: UnitId) -> bool {
+        const MAPPED: [&str; 3] = ["/dev/mapper/", "/dev/dm-", "/dev/disk/by-id/dm-"];
+        let path = self.name_of(unit).path();
+        let is_mapped = path.is_some_and(|path| MAPPED.iter().any(|at| path.starts_with(at)));
+        is_mapped && !self.devices.is_empty()
+    }
+
+    /// The node of a device that a job waits for appeared.
+    pub(super) fn device_appeared(&mut self, unit: UnitId) {
+        if !self.is_udevs(unit) {
+            self.device_found(unit, true);
+        }
+    }
+
     pub(super) fn device_node(&mut self, unit: UnitId, present: bool) {
-        if self.devices.contains_key(self.name_of(unit)) {
+        if self.devices.contains_key(self.name_of(unit)) || self.is_udevs(unit) {
             return;
         }
         self.device_found(unit, present);

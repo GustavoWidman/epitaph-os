@@ -1051,7 +1051,7 @@ impl<F: Files> Manager<F> {
                 holds,
                 changed,
             } => match self.units[unit].state {
-                State::Device { watching: true, .. } if holds => self.device_found(unit, true),
+                State::Device { watching: true, .. } if holds => self.device_appeared(unit),
                 // A job may have ended or udev taken over since the event was queued.
                 State::Device { .. } => {}
                 _ => self.path_changed(unit, holds, changed),
