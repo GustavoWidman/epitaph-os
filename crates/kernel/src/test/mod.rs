@@ -6,6 +6,7 @@
 //! powers off too. The console test waits for input and comes last. `tests=` on
 //! the command line picks some of them.
 
+mod cairn;
 mod cgroup;
 mod console;
 mod disks;
@@ -52,6 +53,7 @@ const SUITES: &[(&str, &[Test])] = &[
     ("smp", smp::TESTS),
     ("storage", storage::TESTS),
     ("mapper", mapper::TESTS),
+    ("cairn", cairn::TESTS),
     ("disks", disks::TESTS),
     ("dma", dma::TESTS),
     ("net", net::TESTS),

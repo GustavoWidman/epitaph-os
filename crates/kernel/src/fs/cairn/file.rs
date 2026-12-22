@@ -1,0 +1,861 @@
+//! The content of files: the pages in memory, and their way from the disk
+//! and back.
+
+use alloc::{sync::Arc, vec::Vec};
+use core::{ops::Range, sync::atomic::Ordering};
+
+use abi::Errno;
+use cairn::{Kind, Place, Volume, SECTOR};
+use vfs::{Inode, Page, PageSet, Told, WriteAt, PAGE_SIZE};
+
+use super::{
+    super::caches::{make_room, DIRTY, WRITING},
+    disk::Disk,
+    node::Node,
+    report, PAGE,
+};
+use crate::{
+    block::{cache, pages::Lookup, Batch, Op},
+    cgroup::memory::{self, Account},
+    mm::{contents, Row},
+    process,
+    sync::MutexGuard,
+};
+
+const SECTORS_PER_PAGE: u64 = (PAGE_SIZE / SECTOR) as u64;
+/// The most pages of a file that go to the volume together, an extent.
+const RUN: u64 = 256;
+/// The most when memory is short. Still no part of the log.
+const SHORT_RUN: u64 = 16;
+
+/// The cached pages of a file that differ from the disk.
+#[derive(Default)]
+pub(super) struct Unsaved {
+    /// Changed since a writeback last took them.
+    pub(super) dirty: PageSet,
+    /// On their way to the disk, in the writeback that holds the file's
+    /// writeback lock. They stay in the cache until the disk has them.
+    pub(super) writing: PageSet,
+}
+
+impl Unsaved {
+    pub(super) fn contains(&self, index: u64) -> bool {
+        self.dirty.contains(index) || self.writing.contains(index)
+    }
+}
+
+/// A file's writeback on its way to the disk, from
+/// [`Node::start_write_back`]; [`Writeback::finish`] waits for it.
+pub(super) struct Writeback<'a> {
+    node: &'a Node,
+    /// The file's writeback lock, held until the disk has the data.
+    _one: MutexGuard<'a, ()>,
+    /// The number of the last write of its data, if any goes out by itself.
+    sent: Option<u64>,
+    /// What handing the pages to the volume came to.
+    result: Result<(), Errno>,
+}
+
+impl Writeback<'_> {
+    /// Waits for the data. The pages of a write the disk failed count as
+    /// clean, as on Linux: the file's next `fsync` says so.
+    pub(super) fn finish(self) -> Result<(), Errno> {
+        let written = match self.sent {
+            Some(sent) => self.node.shared.writes.wait_for(sent),
+            None => Ok(()),
+        };
+        self.node.settle(self.result.and(written))
+    }
+}
+
+impl Node {
+    pub(super) fn file_pages(&self) -> u64 {
+        self.size().div_ceil(PAGE)
+    }
+
+    /// Marks pages dirty.
+    fn mark_dirty(&self, pages: Range<u64>) {
+        let added = self.unsaved.lock().dirty.insert(pages);
+        DIRTY.fetch_add(added, Ordering::Relaxed);
+        process::count_disk_write(added as u64 * PAGE, false);
+        self.listed();
+    }
+
+    /// Puts the file on the filesystem's list of files to write back.
+    fn listed(&self) {
+        if let Some(me) = self.me.upgrade() {
+            self.shared.dirty.lock().entry(self.id).or_insert(me);
+        }
+    }
+
+    /// Takes the file off the list of files to write back, unless it
+    /// changed meanwhile.
+    fn unlisted(&self) {
+        let mut listed = self.shared.dirty.lock();
+        if self.unsaved.lock().dirty.is_empty() && self.mtime.lock().is_none() {
+            listed.remove(&self.id);
+        }
+    }
+
+    /// Drops the dirty marks and promises of pages cut by a truncate or hole.
+    pub(super) fn forget_dirty(&self, pages: Range<u64>) {
+        let gone = self.unsaved.lock().dirty.remove(pages.clone());
+        DIRTY.fetch_sub(gone, Ordering::Relaxed);
+        process::count_disk_write(gone as u64 * PAGE, true);
+        self.forget_promised(pages);
+    }
+
+    /// Gives back the blocks promised to the pages in `range`.
+    fn forget_promised(&self, range: Range<u64>) {
+        let gone = self.promised.lock().remove(range);
+        self.shared.take_back(gone as u64);
+    }
+
+    /// Writes the file's dirty pages and its time to the volume, and waits
+    /// for a writeback another caller has in flight.
+    pub(super) fn write_back(&self) -> Result<(), Errno> {
+        self.start_write_back().map_or(Ok(()), Writeback::finish)
+    }
+
+    /// Starts writing the file back as [`Node::write_back`] does: hands the
+    /// dirty pages to the volume, without waiting for the disk. `None` when
+    /// the file had nothing to write.
+    pub(super) fn start_write_back(&self) -> Option<Writeback<'_>> {
+        let one = self.writeback.lock();
+        let pages = {
+            let mut unsaved = self.unsaved.lock();
+            unsaved.writing = core::mem::take(&mut unsaved.dirty);
+            unsaved.writing.clone()
+        };
+        if pages.is_empty() && self.mtime.lock().is_none() {
+            self.unlisted();
+            return None;
+        }
+        DIRTY.fetch_sub(pages.len(), Ordering::Relaxed);
+        WRITING.fetch_add(pages.len(), Ordering::Relaxed);
+        self.write_protect(&pages);
+        let mut sent = None;
+        let result = self.store(&pages, &mut sent);
+        Some(Writeback {
+            node: self,
+            _one: one,
+            sent,
+            result,
+        })
+    }
+
+    /// Hands `pages` to the volume, whose file has the size of this one and
+    /// its modification time then. Says in `sent` which write to the disk is
+    /// the last with data of them.
+    fn store(&self, pages: &PageSet, sent: &mut Option<u64>) -> Result<(), Errno> {
+        // What a write adds from here on is dirty again.
+        let size = self.size();
+        let mut buffer = Vec::new();
+        // The copies come from what is kept for the kernel when memory is
+        // short. A few pages at a time get out with little of it, and then
+        // the cache can let go of them.
+        let mut most = match Page::uninit() {
+            Ok(_) => RUN,
+            Err(_) => SHORT_RUN,
+        };
+        for all in pages.runs(0..size.div_ceil(PAGE)) {
+            let mut start = all.start;
+            while start < all.end {
+                // The volume takes the checksums of this copy, as programs
+                // may store to the pages meanwhile.
+                buffer.clear();
+                let run = loop {
+                    let mut run = start..all.end.min(start + most);
+                    // The volume copies what does not end on a page.
+                    if run.end * PAGE > size && run.end - run.start > SHORT_RUN {
+                        run.end -= 1;
+                    }
+                    let len = (run.end - run.start) * PAGE;
+                    match buffer.try_reserve_exact(len as usize) {
+                        Ok(()) => break run,
+                        Err(_) if most == 1 => return Err(Errno::ENOMEM),
+                        Err(_) => most /= 2,
+                    }
+                };
+                start = run.end;
+                for index in run.clone() {
+                    let Lookup::Ready(page) = self.pages.get(index) else {
+                        return Err(Errno::EIO);
+                    };
+                    buffer.extend_from_slice(contents::bytes(&page, 0..PAGE_SIZE));
+                }
+                buffer.truncate((size.min(run.end * PAGE) - run.start * PAGE) as usize);
+                self.shared.writes.throttle();
+                let mut volume = self.shared.volume.write();
+                // Whoever sets another time holds the volume too.
+                let mtime = *self.mtime.lock();
+                let before = self.shared.writes.sent();
+                self.change_data(&mut volume, |volume| {
+                    volume.store(self.id, (run.start * PAGE) as usize, &buffer, mtime)
+                })?;
+                let after = self.shared.writes.sent();
+                if after != before {
+                    *sent = Some(after);
+                }
+                drop(volume);
+                self.forget_promised(run);
+            }
+        }
+        let mut volume = self.shared.volume.write();
+        let old = volume.inode(self.id).map_err(report)?;
+        let mtime = *self.mtime.lock();
+        let is_other = old.size as u64 != size;
+        if is_other || mtime.is_some_and(|mtime| old.mtime != mtime) {
+            // Whole pages at the end may have left the file for a hole, or a
+            // truncate failed.
+            self.change_data(&mut volume, |volume| {
+                if is_other {
+                    volume.truncate(self.id, size as usize)?;
+                }
+                volume.update(self.id, |inode| {
+                    inode.mtime = mtime.unwrap_or(old.mtime);
+                    inode.ctime = old.ctime.max(inode.mtime);
+                })
+            })?;
+        }
+        // A write may have set a later one meanwhile.
+        let mut left = self.mtime.lock();
+        if *left == mtime {
+            *left = None;
+        }
+        Ok(())
+    }
+
+    /// Makes a `change` to the content that the volume has of the file.
+    pub(super) fn change_data(
+        &self,
+        volume: &mut Volume<Disk>,
+        change: impl FnOnce(&mut Volume<Disk>) -> cairn::Result<()>,
+    ) -> Result<(), Errno> {
+        let before = volume.given();
+        let changed = change(volume);
+        let more = volume.given().wrapping_sub(before);
+        self.blocks.fetch_add(more, Ordering::Relaxed);
+        self.changed(volume, true);
+        changed.map_err(report)
+    }
+
+    /// Ends a writeback that came to `result`, and returns it. What it took
+    /// is clean, or, when there was no room or no memory for it, dirty again
+    /// for a later try. Any other failure is the next `fsync`'s to tell too.
+    fn settle(&self, result: Result<(), Errno>) -> Result<(), Errno> {
+        let again = matches!(result, Err(Errno::ENOSPC | Errno::ENOMEM));
+        {
+            let mut unsaved = self.unsaved.lock();
+            let taken = core::mem::take(&mut unsaved.writing);
+            WRITING.fetch_sub(taken.len(), Ordering::Relaxed);
+            if again {
+                let before = unsaved.dirty.len();
+                unsaved.dirty.union(&taken);
+                DIRTY.fetch_add(unsaved.dirty.len() - before, Ordering::Relaxed);
+            }
+        }
+        if result.is_err() && !again {
+            *self.mtime.lock() = None;
+            self.lost.record();
+        }
+        self.unlisted();
+        result
+    }
+
+    /// Writes the file back and makes durable what `fsync`, or `fdatasync`
+    /// with `datasync`, needs of it, for [`Inode::fsync_told`].
+    pub(super) fn sync_to_disk(&self, datasync: bool, told: &Told) -> Result<(), Errno> {
+        if self.kind != Kind::File {
+            return self.shared.commit();
+        }
+        let written = self.write_back();
+        if self.lost.tell(told) {
+            return Err(Errno::EIO);
+        }
+        written?;
+        let changed = match datasync {
+            true => &self.data_changed,
+            false => &self.changed,
+        };
+        self.shared
+            .commit_through(Some(changed.load(Ordering::Acquire)))
+    }
+
+    /// Maps the pages of `indexes` read-only in every shared mapping, so
+    /// a store after writeback cleaned them faults and marks them dirty
+    /// again.
+    fn write_protect(&self, indexes: &PageSet) {
+        if self.writable_maps.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let Some(me) = self.me.upgrade() else {
+            return;
+        };
+        let inode: Arc<dyn Inode> = me;
+        process::for_each_mm(|mm| mm.with(|space| space.write_protect_file(&inode, indexes)));
+    }
+
+    /// Drops up to `want` clean pages no one holds or maps. Takes no lock it
+    /// would wait for.
+    pub(super) fn reclaim(&self, want: usize) -> usize {
+        self.pages.reclaim(want, &|index| {
+            self.unsaved
+                .try_lock()
+                .is_none_or(|unsaved| unsaved.contains(index))
+        })
+    }
+
+    /// Drops up to `want` clean pages that are charged to `account` or below
+    /// it, or any, and that no one holds or maps.
+    pub(super) fn reclaim_of(&self, account: Option<&Account>, want: usize) -> usize {
+        let keep = |index| self.unsaved.lock().contains(index);
+        self.pages.reclaim_of(account, want, &keep)
+    }
+
+    /// Unmaps up to `want` clean pages that are charged to `account` or
+    /// below it wherever they are mapped, and returns how many.
+    pub(super) fn unmap_of(&self, account: Option<&Account>, want: usize) -> usize {
+        let Some(me) = self.me.upgrade() else {
+            return 0;
+        };
+        let unsaved = |index| self.unsaved.lock().contains(index);
+        if self.pages.mapped_of(account, 1, &unsaved).is_empty() {
+            return 0;
+        }
+        let inode: Arc<dyn Inode> = me;
+        let mut locked = PageSet::new();
+        process::for_each_mm(|mm| mm.with(|space| space.locked_of(&inode, &mut locked)));
+        let keep = |index| locked.contains(index) || unsaved(index);
+        // Holding them, no other page comes to be at their addresses.
+        let pages = self.pages.mapped_of(account, want, &keep);
+        if pages.is_empty() {
+            return 0;
+        }
+        process::for_each_mm(|mm| mm.with(|space| space.unmap_file(&inode, &pages)));
+        pages.len()
+    }
+
+    /// Starts reading the pages of `range` the cache does not hold, and
+    /// returns without waiting. Holes stay zero. A page whose blocks cannot
+    /// be found or that there is no memory for ends the range there; that is
+    /// an error only for the first page. Returns what the slot of the first
+    /// page holds then, which a lookup after the read could find empty: the
+    /// cache forgets a page that is not good.
+    pub(super) fn load(&self, range: Range<u64>) -> Result<Lookup, Errno> {
+        let range = range.start..range.end.min(self.file_pages());
+        if range.is_empty() {
+            return Ok(Lookup::Absent);
+        }
+        make_room();
+        let mut first = Lookup::Absent;
+        let mut batch = Batch::new(&self.shared.device);
+        let loaded = {
+            // The blocks a file loses are not used again before a checkpoint,
+            // and a page that is read from one that is does not have its
+            // checksum. So the lock is not held while the disk reads.
+            let volume = self.shared.volume.read();
+            self.load_with(&volume, &mut batch, range.clone(), &mut first)
+        };
+        batch.submit();
+        match loaded {
+            Err((index, err)) if index == range.start => Err(err),
+            // No read stands behind a page that came from memory.
+            _ if matches!(first, Lookup::Absent) => Ok(self.pages.get(range.start)),
+            _ => Ok(first),
+        }
+    }
+
+    /// Adds the reads for [`Node::load`] to `batch`, and puts what the slot
+    /// of the first page holds in `first`. An error comes with the page it is
+    /// about.
+    fn load_with(
+        &self,
+        volume: &Volume<Disk>,
+        batch: &mut Batch<'_>,
+        range: Range<u64>,
+        first: &mut Lookup,
+    ) -> Result<(), (u64, Errno)> {
+        let done = batch.completion();
+        let mut row = Row::default();
+        let mut index = range.start;
+        while index < range.end {
+            let held = self.pages.get(index);
+            if !matches!(held, Lookup::Absent) {
+                if index == range.start {
+                    *first = held;
+                }
+                index += 1;
+                continue;
+            }
+            let place = volume.place(self.id, index as usize);
+            let place = place.map_err(|err| (index, report(err)))?;
+            let (block, sums) = match place {
+                Place::Disk(block, sums) => (block, sums),
+                Place::Memory(bytes) => {
+                    self.put(index, bytes, &mut row, range.end)?;
+                    index += 1;
+                    continue;
+                }
+                Place::Inline(bytes) => {
+                    let bytes = if index == 0 { bytes } else { &[] };
+                    self.put(index, bytes, &mut row, range.end)?;
+                    index += 1;
+                    continue;
+                }
+                Place::Hole(count) => {
+                    let end = range.end.min(index.saturating_add(count as u64));
+                    for index in index..end {
+                        self.put(index, &[], &mut row, range.end)?;
+                    }
+                    index = end;
+                    continue;
+                }
+            };
+            for (at, sum) in sums.iter().enumerate() {
+                if index == range.end {
+                    break;
+                }
+                let page = row.page(index, range.end).map_err(|err| (index, err))?;
+                let page = Arc::new(page);
+                let sum = u32::from_le_bytes(*sum);
+                let begun = self.pages.begin_checked(index, &page, &done, sum);
+                let is_ours = begun.is_ok();
+                if index == range.start {
+                    let ours = || Lookup::Loading(page.clone(), done.clone());
+                    *first = begun.err().unwrap_or_else(ours);
+                }
+                if is_ours {
+                    let sector = (u64::from(block) + at as u64) * SECTORS_PER_PAGE;
+                    let added = batch.page(Op::Read, sector, &page, 0, PAGE_SIZE);
+                    if let Err(err) = added {
+                        self.pages.abandon(index, &done);
+                        return Err((index, err));
+                    }
+                }
+                index += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Puts a page with `bytes`, and zeros after them, in the empty slot at
+    /// `index`. A page that is there stays.
+    fn put(&self, index: u64, bytes: &[u8], row: &mut Row, end: u64) -> Result<(), (u64, Errno)> {
+        let page = row.page(index, end).map_err(|err| (index, err))?;
+        contents::fill(&page, 0..PAGE_SIZE, |page| {
+            page[..bytes.len()].copy_from_slice(bytes);
+            page[bytes.len()..].fill(0);
+        });
+        self.pages.insert(index, Arc::new(page));
+        Ok(())
+    }
+
+    /// The page at `index`, read with the pages of `ahead` the cache does
+    /// not hold if it is missing. `ENXIO` past the end of the file. A page
+    /// whose read failed together with others', or that did not have its
+    /// checksum, is read again on its own, so a bad sector costs only the
+    /// page it is in.
+    pub(super) fn page(&self, index: u64, ahead: Range<u64>) -> Result<Arc<Page>, Errno> {
+        /// The page may leave the file for a hole while it is read.
+        const TRIES: usize = 4;
+        let mut end = ahead.end.max(index + 1);
+        let mut failed = 0;
+        let mut held = self.pages.get(index);
+        loop {
+            held = match held {
+                Lookup::Ready(page) => return Ok(page),
+                Lookup::Loading(page, done) => match self.pages.wait(index, page, &done) {
+                    Err(Errno::EIO) if failed < TRIES => {
+                        (end, failed) = (index + 1, failed + 1);
+                        self.pages.get(index)
+                    }
+                    Err(Errno::EIO) => {
+                        log_bad_page(self, index);
+                        return Err(Errno::EIO);
+                    }
+                    result => return result,
+                },
+                Lookup::Absent if index >= self.file_pages() => return Err(Errno::ENXIO),
+                Lookup::Absent => memory::patiently(|| self.load(index..end))?,
+            };
+        }
+    }
+
+    /// Reads up to `len` bytes at `offset`, handing `sink` each page's
+    /// piece straight from the page, with no lock held.
+    pub(super) fn read_pieces(
+        &self,
+        offset: u64,
+        len: usize,
+        sink: &mut dyn FnMut(&[u8]) -> Result<usize, Errno>,
+    ) -> Result<usize, Errno> {
+        self.data()?;
+        let size = self.size();
+        if offset >= size || len == 0 {
+            return Ok(0);
+        }
+        let len = (len as u64).min(size - offset) as usize;
+        let (first, last) = (offset / PAGE, (offset + len as u64 - 1) / PAGE);
+        let (wanted, ahead) = self.reads.lock().plan(first, last);
+        if let Some(ahead) = ahead {
+            // A page read ahead that fails fails its own reader later.
+            let _ = self.load(ahead);
+        }
+        let mut done = 0;
+        while done < len {
+            let at = offset + done as u64;
+            let (index, within) = (at / PAGE, (at % PAGE) as usize);
+            let chunk = (PAGE_SIZE - within).min(len - done);
+            let piece = self
+                .page(index, wanted.clone())
+                .and_then(|page| sink(contents::bytes(&page, within..within + chunk)));
+            match piece {
+                Ok(taken) => {
+                    done += taken;
+                    if taken < chunk {
+                        break;
+                    }
+                }
+                Err(Errno::ENXIO) if done > 0 => break,
+                Err(err) if done == 0 => return Err(err),
+                Err(_) => break,
+            }
+        }
+        Ok(done)
+    }
+
+    /// Promises a block to each page of `range` that has none and no promise
+    /// yet, or fails with `ENOSPC`; writeback gives them blocks. Returns the
+    /// pages it promised one.
+    pub(super) fn promise(&self, range: Range<u64>) -> Result<PageSet, Errno> {
+        // A dirty page has a block or the promise of one.
+        let is_dirty = |index| self.unsaved.lock().dirty.contains(index);
+        if range.end - range.start == 1 && is_dirty(range.start) {
+            return Ok(PageSet::new());
+        }
+        self.shared.with_room(|| {
+            let volume = self.shared.volume.read();
+            let mut pages = self.holes(&volume, range.clone())?;
+            if pages.is_empty() {
+                return Ok(Some(pages));
+            }
+            let mut promised = self.promised.lock();
+            for run in promised.runs(range.clone()) {
+                pages.remove(run);
+            }
+            if !self.shared.promise(&volume, pages.len() as u64) {
+                return Ok(None);
+            }
+            promised.union(&pages);
+            Ok(Some(pages))
+        })
+    }
+
+    /// The pages of `range` that have no blocks in the volume.
+    fn holes(&self, volume: &Volume<Disk>, range: Range<u64>) -> Result<PageSet, Errno> {
+        let mut holes = PageSet::new();
+        let mut index = range.start;
+        while index < range.end {
+            let place = volume.place(self.id, index as usize).map_err(report)?;
+            let (is_hole, count) = match place {
+                Place::Inline(_) => (true, u64::MAX),
+                Place::Hole(count) => (true, count as u64),
+                Place::Memory(_) => (false, 1),
+                Place::Disk(_, sums) => (false, sums.len() as u64),
+            };
+            let end = range.end.min(index.saturating_add(count));
+            if is_hole {
+                holes.insert(index..end);
+            }
+            index = end;
+        }
+        Ok(holes)
+    }
+
+    /// The first bytes of the file from `from` on that no hole has. More may
+    /// follow them without a hole: the search looks at a limited number of
+    /// places in data, so that writers get the volume in between.
+    pub(super) fn data_from(&self, from: u64) -> Result<Option<Range<u64>>, Errno> {
+        const PLACES: usize = 256;
+
+        let size = self.size();
+        if from >= size {
+            return Ok(None);
+        }
+        let pages = size.div_ceil(PAGE);
+        let volume = self.shared.volume.read();
+        let mut index = from / PAGE;
+        let mut found: Option<Range<u64>> = None;
+        let mut places = 0;
+        while index < pages && places < PLACES {
+            let place = volume.place(self.id, index as usize).map_err(report)?;
+            let (is_data, count) = match place {
+                Place::Inline(bytes) => (index == 0 && !bytes.is_empty(), 1),
+                Place::Hole(count) => (false, count as u64),
+                Place::Memory(_) => (true, 1),
+                Place::Disk(_, sums) => (true, sums.len() as u64),
+            };
+            let run = index..pages.min(index.saturating_add(count));
+            index = run.end;
+            let data = match is_data {
+                true => Some(run),
+                // Dirty pages count as data in holes.
+                false => {
+                    let unsaved = self.unsaved.lock();
+                    let sets = [&unsaved.dirty, &unsaved.writing];
+                    let first = |set: &PageSet| set.runs(run.clone()).next();
+                    sets.into_iter()
+                        .filter_map(first)
+                        .min_by_key(|range| range.start)
+                }
+            };
+            let Some(data) = data else {
+                match found {
+                    Some(_) => break,
+                    None => continue,
+                }
+            };
+            let start = match &found {
+                Some(found) if found.end != data.start => break,
+                Some(found) => found.start,
+                None => data.start,
+            };
+            found = Some(start..data.end);
+            places += 1;
+            if data.end < index {
+                break;
+            }
+        }
+        Ok(found.map(|found| from.max(found.start * PAGE)..size.min(found.end * PAGE)))
+    }
+
+    /// The page at `index` for a writer that overwrites it, or past the end:
+    /// the one that is there or a new one of zeros. It does not matter
+    /// whether the disk still has the old one.
+    fn blank(&self, index: u64) -> Result<Arc<Page>, Errno> {
+        match self.pages.get_or_zero(index) {
+            Err(Errno::EIO) => self.pages.get_or_zero(index),
+            page => page,
+        }
+    }
+
+    /// Zeroes file bytes `start..end`, which lie in one page, in the page
+    /// cache, reading the page first, so that nobody reads what the volume
+    /// has there before it is zeroed too. The caller keeps the page until
+    /// then.
+    fn zero_in_page(&self, start: u64, end: u64) -> Result<Option<Arc<Page>>, Errno> {
+        let index = start / PAGE;
+        if start >= end || index >= self.file_pages() {
+            return Ok(None);
+        }
+        let page = self.page(index, index..index + 1)?;
+        let within = (start % PAGE) as usize;
+        let len = (end - start) as usize;
+        contents::fill(&page, within..within + len, |bytes| bytes.fill(0));
+        Ok(Some(page))
+    }
+
+    /// Zeroes what a mapping stored past the end of the file, at `size`, in
+    /// its last page, before the file grows over it. The volume has zeros
+    /// there.
+    fn zero_tail(&self, size: u64) -> Result<(), Errno> {
+        let end = size.next_multiple_of(PAGE);
+        match size == end || !self.pages.holds_any(size / PAGE..end / PAGE) {
+            true => Ok(()),
+            false => self.zero_in_page(size, end).map(drop),
+        }
+    }
+
+    /// Changes the size: the pages past a smaller one leave the cache and
+    /// their blocks are freed, and the bytes of the last page past the
+    /// size are zeroed, so they read as zeros if the file grows again. The
+    /// caller holds `io`.
+    pub(super) fn truncate(&self, size: u64) -> Result<(), Errno> {
+        if size > cairn::MAX_SIZE as u64 {
+            return Err(Errno::EFBIG);
+        }
+        let old = self.size();
+        if size > old {
+            self.zero_tail(old)?;
+        }
+        // One in flight may have the pages this cuts.
+        let _writeback = self.writeback.lock();
+        let cut = size.div_ceil(PAGE)..u64::MAX;
+        let mut last = None;
+        if size < old {
+            last = self.zero_in_page(size, size.next_multiple_of(PAGE))?;
+            self.size.store(size, Ordering::Release);
+            self.pages.remove(cut.clone());
+            self.forget_dirty(cut.clone());
+        }
+        let truncated = {
+            let mut volume = self.shared.volume.write();
+            let now = volume.now;
+            self.change_data(&mut volume, |volume| {
+                volume.truncate(self.id, size as usize)?;
+                volume.update(self.id, |inode| (inode.mtime, inode.ctime) = (now, now))
+            })
+        };
+        drop(last);
+        if size < old {
+            // A reader that saw the old size may have read more since.
+            self.pages.remove(cut);
+        }
+        truncated?;
+        self.size.store(size, Ordering::Release);
+        *self.mtime.lock() = None;
+        Ok(())
+    }
+
+    /// Makes file bytes `offset..end` a hole. The caller holds `io`.
+    pub(super) fn punch(&self, offset: u64, end: u64) -> Result<(), Errno> {
+        let end = end.min(self.size());
+        if offset >= end {
+            return Ok(());
+        }
+        // One in flight may have the pages this cuts.
+        let _writeback = self.writeback.lock();
+        let first = offset.next_multiple_of(PAGE);
+        let head = self.zero_in_page(offset, first.min(end))?;
+        let tail = match end - end % PAGE {
+            start if start >= first => self.zero_in_page(start, end)?,
+            _ => None,
+        };
+        let whole = first / PAGE..end / PAGE;
+        let whole = whole.start..whole.end.max(whole.start);
+        self.pages.remove(whole.clone());
+        self.forget_dirty(whole.clone());
+        let punched = {
+            let mut volume = self.shared.volume.write();
+            self.change_data(&mut volume, |volume| {
+                volume.punch(self.id, offset as usize, (end - offset) as usize)
+            })
+        };
+        drop((head, tail));
+        // A reader may have read what was there before.
+        self.pages.remove(whole);
+        self.modified();
+        self.listed();
+        punched
+    }
+
+    /// Writes `len` bytes that `fill` copies in; see [`Inode::write_from`].
+    /// The caller holds `io`.
+    pub(super) fn write_pages(
+        &self,
+        at: WriteAt,
+        len: usize,
+        fill: &mut dyn FnMut(usize, &mut [u8]) -> vfs::Result<usize>,
+    ) -> Result<(usize, u64), Errno> {
+        let offset = match at {
+            WriteAt::Offset(offset) => offset,
+            WriteAt::End => self.size(),
+        };
+        if len == 0 {
+            return Ok((0, offset));
+        }
+        let end = offset
+            .checked_add(len as u64)
+            .filter(|&end| end <= cairn::MAX_SIZE as u64)
+            .ok_or(Errno::EFBIG)?;
+        let old_size = self.size();
+        if offset > old_size {
+            self.zero_tail(old_size)?;
+        }
+        let (first, last) = (offset / PAGE, (end - 1) / PAGE);
+        let promised = self.promise(first..last + 1)?;
+        // The pages are held until they are dirty, so reclaim cannot drop
+        // them in between, and filled before the size covers them, so a
+        // reader never sees a page this write has not reached.
+        let mut pages = Vec::with_capacity((last + 1 - first) as usize);
+        let mut written = 0;
+        let mut row = Row::default();
+        let result = (|| {
+            for index in first..=last {
+                let start = index * PAGE;
+                let from = offset.max(start);
+                let to = end.min(start + PAGE);
+                let (at, want) = ((from - offset) as usize, (to - from) as usize);
+                let within = (from - start) as usize;
+                let is_whole = want == PAGE_SIZE;
+                if is_whole && matches!(self.pages.get(index), Lookup::Absent) {
+                    // A page the write covers whole is filled before it
+                    // enters the cache, with no zeroes first.
+                    let fresh = memory::patiently(|| row.page(index, last + 1))?;
+                    let fresh = Arc::new(fresh);
+                    let filled = contents::fill(&fresh, 0..PAGE_SIZE, |bytes| fill(at, bytes))?;
+                    if filled < PAGE_SIZE {
+                        return Ok(());
+                    }
+                    let page = if self.pages.insert(index, fresh.clone()) {
+                        fresh
+                    } else {
+                        let cached = self.blank(index)?;
+                        cache::store(&cached, 0, contents::bytes(&fresh, 0..PAGE_SIZE));
+                        cached
+                    };
+                    pages.push(page);
+                    written = at + want;
+                    continue;
+                }
+                let page = if is_whole || start >= old_size {
+                    memory::patiently(|| self.blank(index))?
+                } else {
+                    self.page(index, index..last + 1)?
+                };
+                let range = within..within + want;
+                let filled = contents::fill(&page, range, |bytes| fill(at, bytes))?.min(want);
+                pages.push(page);
+                written = at + filled;
+                if filled < want {
+                    return Ok(());
+                }
+            }
+            Ok(())
+        })();
+        let end = offset + written as u64;
+        // Pages past what the write reached keep no promise it made.
+        let reached = if written == 0 {
+            first
+        } else {
+            end.div_ceil(PAGE)
+        };
+        for run in promised.runs(reached..u64::MAX) {
+            self.forget_promised(run);
+        }
+        if written == 0 {
+            result?;
+            return Err(Errno::EFAULT);
+        }
+        // The size first: a writeback leaves out dirty pages past it.
+        self.size.fetch_max(end, Ordering::AcqRel);
+        self.modified();
+        self.mark_dirty(first..reached);
+        Ok((written, end))
+    }
+
+    /// Readies the page `index` for stores of a mapping.
+    pub(super) fn dirty_mapped(&self, index: u64) -> Result<(), Errno> {
+        let _io = self.io.write();
+        if index >= self.file_pages() {
+            return Err(Errno::ENXIO);
+        }
+        let page = self.page(index, index..index + 1)?;
+        self.promise(index..index + 1)?;
+        self.modified();
+        self.mark_dirty(index..index + 1);
+        drop(page);
+        Ok(())
+    }
+}
+
+/// Says which page of which file the disk does not have as it was written.
+fn log_bad_page(node: &Node, index: u64) {
+    crate::log!(
+        Error,
+        "Epitaph cairn: cannot read page {index} of inode {} on {}",
+        node.id,
+        node.shared.device.name
+    );
+}
