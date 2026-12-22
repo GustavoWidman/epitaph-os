@@ -37,10 +37,12 @@ pub fn handle(s: &mut State) {
             0x1001 | 0x1002 if args[1] >= epitaph::translation::START => Err(Error(1)),
             0x1001 => {
                 s.r[translate::X86_GS as usize] = args[1];
+                clear_selector(s, translate::X86_GS_SELECTOR);
                 Ok(0)
             }
             0x1002 => {
                 s.tls = args[1];
+                clear_selector(s, translate::X86_FS_SELECTOR);
                 Ok(0)
             }
             0x1003 if crate::access::write(args[1], &s.tls) => Ok(0),
@@ -122,6 +124,11 @@ pub fn handle(s: &mut State) {
         return crate::signal::deliver(s, None);
     }
     s.r[0] = result.unwrap_or_else(|e| (-i64::from(e.0)) as u64);
+}
+
+/// A base that a call sets belongs to no descriptor.
+fn clear_selector(s: &mut State, shift: u32) {
+    s.r[translate::X86_EXTRA_FLAGS as usize] &= !(0xff << shift);
 }
 
 fn vectors(out: &mut Outputs, base: u64, count: u64) {

@@ -485,6 +485,10 @@ pub const X86_EXTRA_FLAGS: u8 = 16;
 pub const X86_GS: u8 = 17;
 /// Processor probes toggle AC to identify a 486 or newer and ID for CPUID.
 pub const X86_AC_ID: u64 = (1 << 18) | (1 << 21);
+/// The slot of the flags holds the selectors of ES, DS, FS and GS in its
+/// upper half, a byte each. This is the first bit of that of FS and of GS.
+pub const X86_FS_SELECTOR: u32 = 48;
+pub const X86_GS_SELECTOR: u32 = 56;
 
 /// CPUID leaf one EDX and AT_HWCAP. FPU, TSC, CX8, CMOV, CLFSH, MMX, FXSR, SSE and SSE2.
 pub const X86_HWCAP: u64 =

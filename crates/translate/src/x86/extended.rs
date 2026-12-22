@@ -131,6 +131,16 @@ impl Reader<'_> {
             0xa2 => self.cpuid(),
             0x00 => self.descriptor()?,
             0x01 => self.descriptor_table()?,
+            0x02 | 0x03 => self.selector_rights(op)?,
+            0xa0 | 0xa8 => {
+                let register = segments::pushed(op);
+                self.push_sized(self.selector(register), self.stack_bits())
+            }
+            0xa1 | 0xa9 => {
+                let bits = self.stack_bits();
+                self.set_selector(segments::pushed(op), b.load(Reg(RSP), bits))?;
+                b.write(RSP, b.alu(Add, Reg(RSP), Imm(u64::from(bits / 8))))
+            }
             // CLTS, SYSRET, INVD, WBINVD, WRMSR, RDMSR, RDPMC and SYSEXIT.
             0x06..=0x09 | 0x30 | 0x32 | 0x33 | 0x35 => self.protection_fault(0),
             0x20..=0x23 => self.control_register(op)?,
@@ -196,18 +206,12 @@ impl Reader<'_> {
                 b.write(RCX, b.address(self.next()));
                 b.exit.set(Some(Exit::Trap))
             }
-            // Reserved hint NOPs and disabled CET instructions consume
-            // the entire addressing form without touching its memory.
-            0x18..=0x1e => {
-                let (hint, rm) = self.modrm(bits)?;
-                if op == 0x18 && hint & 7 < 4 && !matches!(rm, Operand::Memory(..)) {
-                    return None;
-                }
-            }
-            0x1f => {
-                if self.modrm(bits)?.0 & 7 != 0 {
-                    return None;
-                }
+            // PREFETCHW and its kin, reserved hint NOPs and disabled CET
+            // instructions consume the entire addressing form without
+            // touching its memory. Intel's CPUs take 0F 0D without a bit
+            // in CPUID.
+            0x0d | 0x18..=0x1f => {
+                self.modrm(bits)?;
             }
             0x70 | 0xc4 | 0xc5 | 0xd7 if self.repeat == 0 && !self.word => self.mmx_lanes(op)?,
             0xd6 if self.repeat != 0 && !self.word => self.mmx_lanes(op)?,
@@ -298,7 +302,7 @@ impl Reader<'_> {
                 self.multiply(bits, Reg(r), self.get(rm, bits), true, Some(r))
             }
             // Without BMI1 or ABM, REP is an ignored prefix on BSF/BSR.
-            0xbc | 0xbd if matches!(self.repeat, 0 | 0xf3) => {
+            0xbc | 0xbd => {
                 let (r, rm) = self.modrm(bits)?;
                 let x = self.get(rm, bits);
                 let zero = b.alu(Eq, x, Imm(0));
@@ -466,7 +470,7 @@ impl Reader<'_> {
         }
         let addr = self.addr(rm, true)?;
         if op == 0xc7 {
-            if r & 7 != 1 || self.repeat != 0 {
+            if r & 7 != 1 {
                 return None;
             }
             if bits != 64 {

@@ -11,6 +11,7 @@ mod lanes;
 mod memory;
 mod packed_strings;
 mod repeat;
+mod segments;
 mod sha;
 mod sse4;
 mod ssse3;
@@ -239,6 +240,23 @@ impl Reader<'_> {
                 .write(a, self.b.alu(Insert { at: hi, bits }, partial, y));
         }
     }
+    /// PUSH, POP and their like move 64 bits, or 16 with an operand size
+    /// prefix that REX.W does not override.
+    fn stack_bits(&self) -> u8 {
+        if self.bits() == 16 {
+            16
+        } else {
+            64
+        }
+    }
+    fn push_sized(&self, value: Value, bits: u8) {
+        if bits == 64 {
+            return self.push(value);
+        }
+        let sp = self.b.alu(Sub, Reg(RSP), Imm(u64::from(bits / 8)));
+        self.b.store(sp, bits, self.b.low(value, bits));
+        self.b.write(RSP, sp)
+    }
     fn push(&self, value: Value) {
         if let Reg(r) = value {
             self.b.forms.borrow_mut().stack = Some(crate::ir::Stack::Push(r));
@@ -344,11 +362,11 @@ impl Reader<'_> {
                 };
                 self.arithmetic(op >> 3, dest, y, bits)?
             }
-            0x50..=0x57 if !self.word => self.push(Reg(self.ext(op))),
+            0x50..=0x57 => self.push_sized(Reg(self.ext(op)), self.stack_bits()),
             0x58..=0x5f | 0x8f => {
                 // POP addresses its memory destination after advancing
                 // RSP. A faulting store must leave RSP unchanged.
-                let bits = if self.word { 16 } else { 64 };
+                let bits = self.stack_bits();
                 let next = b.alu(Add, Reg(RSP), Imm(u64::from(bits / 8)));
                 let rm = if op == 0x8f {
                     let (group, rm) = self.address_operand(bits, None, next)?;
@@ -384,9 +402,10 @@ impl Reader<'_> {
                 let (r, rm) = self.modrm(bits)?;
                 self.put(Register(r), width, b.signed(self.get(rm, bits), bits))
             }
-            0x68 | 0x6a if !self.word => {
-                let value = self.signed(if op == 0x68 { 32 } else { 8 })?;
-                self.push(Imm(value))
+            0x68 | 0x6a => {
+                let bits = self.stack_bits();
+                let value = self.signed(if op == 0x68 { bits.min(32) } else { 8 })?;
+                self.push_sized(Imm(value), bits)
             }
             0x69 | 0x6b => {
                 let (r, rm) = self.modrm(width)?;
@@ -420,6 +439,8 @@ impl Reader<'_> {
                     _ => self.put(reg, bits, self.get(rm, bits)),
                 }
             }
+            0x8c => self.store_selector()?,
+            0x8e => self.load_selector()?,
             0x8d => {
                 let (r, rm) = self.modrm(width)?;
                 self.put(Register(r), width, self.addr(rm, false)?)
@@ -442,18 +463,17 @@ impl Reader<'_> {
                 self.protection_fault(0)
             }
             0x9b => {} // FWAIT, exceptions are masked.
-            0x9c if !self.word => self.push(self.packed_flags()),
+            0x9c => self.push_sized(self.packed_flags(), self.stack_bits()),
             0x9d => {
-                let bits = if self.word { 16 } else { 64 };
+                let bits = self.stack_bits();
                 let flags = b.load(Reg(RSP), bits);
                 for (slot, bit) in STATUS.into_iter().chain([(D, 10), (V, 11)]) {
                     b.write(slot, b.bit(flags, bit));
                 }
-                if !self.word {
-                    b.write(
-                        crate::X86_EXTRA_FLAGS,
-                        b.alu(And, flags, Imm(crate::X86_AC_ID)),
-                    );
+                if bits == 64 {
+                    let kept = b.alu(And, Reg(crate::X86_EXTRA_FLAGS), Imm(!crate::X86_AC_ID));
+                    let new = b.alu(And, flags, Imm(crate::X86_AC_ID));
+                    b.write(crate::X86_EXTRA_FLAGS, b.alu(Or, kept, new));
                 }
                 b.write(RSP, b.alu(Add, Reg(RSP), Imm(u64::from(bits / 8))));
             }
@@ -489,7 +509,8 @@ impl Reader<'_> {
                 let imm = self.imm(size)?;
                 self.put(self.register(self.ext(op), size), size, Imm(imm))
             }
-            0xc2 | 0xc3 if !self.word => {
+            // Intel's CPUs ignore the operand size prefix, as for CALL.
+            0xc2 | 0xc3 => {
                 let pop = if op == 0xc2 { self.imm(16)? } else { 0 };
                 if pop + 8 < 4096 {
                     b.forms.borrow_mut().stack = Some(crate::ir::Stack::Return(8 + pop as u32));
@@ -508,7 +529,7 @@ impl Reader<'_> {
             0xc8 => {
                 let size = self.imm(16)?;
                 let level = self.byte()? & 31;
-                let bits = if self.word { 16 } else { 64 };
+                let bits = self.stack_bits();
                 let stride = Imm(u64::from(bits / 8));
                 let frame = b.alu(Sub, Reg(RSP), stride);
                 b.store(frame, bits, Reg(RBP));
@@ -526,9 +547,14 @@ impl Reader<'_> {
                 self.put(Register(RBP), bits, frame);
                 b.write(RSP, b.alu(Sub, sp, Imm(size)));
             }
-            0xc9 if !self.word => {
-                b.write(RBP, b.load(Reg(RBP), 64));
-                b.write(RSP, b.alu(Add, Reg(RBP), Imm(8)))
+            0xc9 => {
+                let bits = self.stack_bits();
+                self.put(Register(RBP), bits, b.load(Reg(RBP), bits));
+                b.write(RSP, b.alu(Add, Reg(RBP), Imm(u64::from(bits / 8))))
+            }
+            0xd7 => {
+                let entry = b.alu(Add, Reg(RBX), b.low(Reg(RAX), 8));
+                self.put(Register(RAX), 8, self.get(Operand::Memory(entry, false), 8));
             }
             0xe0..=0xe3 => {
                 let disp = self.signed(8)?;
@@ -596,7 +622,10 @@ impl Reader<'_> {
                     }
                     _ if op == 0xfe => return None,
                     2 | 4 => self.jump(self.get(rm, 64), g & 7 == 2),
-                    6 if !self.word => self.push(self.get(rm, 64)),
+                    6 => {
+                        let bits = self.stack_bits();
+                        self.push_sized(self.get(rm, bits), bits)
+                    }
                     _ => return None,
                 }
             }

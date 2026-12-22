@@ -33,10 +33,15 @@ impl Reader<'_> {
         known.then(|| self.protection_fault(0))
     }
 
-    /// LLDT and LTR.
+    /// LLDT and LTR, and VERR and VERW for programs.
     pub(super) fn descriptor(&mut self) -> Option<()> {
-        let (group, _) = self.modrm(16)?;
-        matches!(group & 7, 2 | 3).then(|| self.protection_fault(0))
+        let (group, rm) = self.modrm(16)?;
+        match group & 7 {
+            2 | 3 => self.protection_fault(0),
+            4 | 5 => self.verify_selector(rm, group & 7 == 5),
+            _ => return None,
+        }
+        Some(())
     }
 
     /// LGDT, LIDT, LMSW, INVLPG and SWAPGS.
