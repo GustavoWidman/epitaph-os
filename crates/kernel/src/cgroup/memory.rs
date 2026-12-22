@@ -925,18 +925,22 @@ fn room_for(short: Short, pages: u64, busy: bool) -> Room {
     }
     // Then pages of programs go to swap, if there is room for them. A caller
     // that may hold what the writer needs leaves the work to it.
-    if busy && swap::may_take(short.account()) {
+    let is_machine = matches!(short, Short::Machine);
+    let swaps = swap::may_take(short.account());
+    if busy && swaps {
         swap::wake_writer();
         return Room::Soon;
     }
-    if !busy && swap::reclaim(short.account(), short.excess(pages) + ahead) > 0 {
-        if let Some(account) = short.account() {
-            empty_stocks(account);
-        }
+    let to_swap = || {
+        let gone = swap::reclaim(short.account(), short.excess(pages) + ahead);
+        short.empty_stocks();
+        gone > 0
+    };
+    if !busy && (swaps || !is_machine) && to_swap() {
         return Room::Made;
     }
     // Then even the files that programs use, down to what they run.
-    if matches!(short, Short::Machine) && short.files() > spared {
+    if is_machine && short.files() > spared {
         let want = usize::try_from(short.excess(pages) + ahead).unwrap_or(usize::MAX);
         if caches::drop_used(want) > 0 {
             return Room::Made;
@@ -946,6 +950,11 @@ fn room_for(short: Short, pages: u64, busy: bool) -> Room {
     if busy && short.files() > spared {
         return Room::Soon;
     }
+    // With swap full a look at all of memory finds next to nothing, so only
+    // who is about to end a process takes one.
+    if !busy && !swaps && is_machine && to_swap() {
+        return Room::Made;
+    }
     static ENDING: Mutex<()> = Mutex::new(());
     let _ending = ENDING.lock();
     short.empty_stocks();
@@ -953,7 +962,7 @@ fn room_for(short: Short, pages: u64, busy: bool) -> Room {
         return Room::Made;
     }
     // What `swapoff` brings back is not worth a process.
-    if matches!(short, Short::Machine) && swap::reopens(areas) {
+    if is_machine && swap::reopens(areas) {
         return Room::Soon;
     }
     end_one(short, pages)
