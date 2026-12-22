@@ -1063,8 +1063,9 @@ nix develop -c cargo xtask lint    # the format, clippy on every target and feat
 | --- | --- |
 | `lint` | `cargo xtask lint`, and whether the lockfiles match the manifests |
 | `unit tests` | `cargo test` of the crates that run on the host |
-| `x86_64 on initramfs`, `x86_64 on disk` | One half each of `cargo xtask test --arch x86_64`, on the runner's CPUs through KVM |
-| `aarch64 on initramfs (1/2)`, `aarch64 on initramfs (2/2)`, `aarch64 on disk` | Epitaph on emulated `aarch64`. Two runners split the initramfs tests and a third runs the disk tests. |
+| `x86_64 on initramfs (1/2)` and `(2/2)`, `x86_64 on disk` | `cargo xtask test --arch x86_64`, on the runner's CPUs through KVM. Two runners split the initramfs tests. |
+| `aarch64 on initramfs (1/3)` to `(3/3)`, `aarch64 on disk` | Epitaph on emulated `aarch64`. Three runners split the initramfs tests. |
+| `x86_64 on disk (nixos)`, `aarch64 on disk (nixos)`, `aarch64 on disk (nixos-mixed)` | The boots of whole NixOS systems. On aarch64 the plain one has a runner of its own. |
 | `aarch64 on disk (server)` | The `server-epitaph` boot alone on emulated aarch64, including Docker, Podman, the scope checks and Prometheus. |
 | `Rust targets` | The `rust` boot on Epitaph for both architectures. The job builds the toolchain once and runs alongside the other QEMU jobs. |
 | `host tests`, `qemu tests` | Nothing: they pass when the jobs above did, and are what the branch rules ask for |
@@ -1073,4 +1074,4 @@ No job may take more than 15 minutes, which its `timeout-minutes` enforces, and 
 
 `.github/workflows/release.yml` starts with a tag `v*` that names the version in `Cargo.toml`. It refuses a commit that is not on `main` or for which `check` has not passed there. It then builds the package for both architectures, has the machine of `boot::nixos-installed` run each of them, and publishes them if both get through. `EPITAPH_PACKAGE` below [the installed machine](#the-installed-machine) does the same by hand.
 
-`.github/actions/setup` installs Nix, enters `devShells.ci` or, for the unit tests, `devShells.ci-unit`, which hold less than the shell for work, and restores two caches. One holds what cache.nixos.org has not of the shell, of the NixOS systems and of liburing's tests, as a binary cache in a directory, keyed by the files they are built from. The other holds the crates each job built in its last run on `main`, where every run builds them from nothing. cargo takes a file that is newer than a build for a changed one, and a checkout makes every file new, so `sources` dates the files that are what they were for that build back to before it. `.github/actions/save` keeps both. `workflow_dispatch` keeps builds for the branch it runs on too.
+`.github/actions/setup` installs Nix, enters `devShells.ci` or, for the unit tests, `devShells.ci-unit`, which hold less than the shell for work, and restores two caches. One holds what cache.nixos.org has not of the shell, of the NixOS systems and of liburing's tests, as a binary cache in a directory, keyed by the files they are built from. The other holds the crates each job built in its last run on `main`, where every run builds them from nothing. cargo takes a file that is newer than a build for a changed one, and a checkout makes every file new, so `sources` dates the files that are what they were for that build back to before it. `.github/actions/save` keeps both. Only `main` keeps builds of crates: GitHub holds 10 GB for a repository, and those of a branch would push them out.

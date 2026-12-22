@@ -1,8 +1,9 @@
 name: Save
 description: >-
   Keeps what the job built for the jobs of the same name after it, which
-  .github/actions/setup gives it to. A pull request keeps no builds of crates:
-  those `main` keeps are as good for its next run.
+  .github/actions/setup gives it to. Only `main` keeps builds of crates, which
+  are as good for the next run of a branch. All that a repository keeps shares
+  10 GB, and what others keep pushes out those of `main`.
 inputs:
   cache:
     description: The name of the job's builds
@@ -15,10 +16,10 @@ inputs:
 runs:
   using: composite
   steps:
-    - if: github.event_name != 'pull_request'
+    - if: github.ref == 'refs/heads/main'
       shell: bash
       run: '"$GITHUB_ACTION_PATH/../setup/sources" save'
-    - if: github.event_name != 'pull_request'
+    - if: github.ref == 'refs/heads/main'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |

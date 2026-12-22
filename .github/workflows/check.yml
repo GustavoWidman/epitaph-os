@@ -88,6 +88,16 @@ jobs:
             root: initramfs
             kernel: both
             scale: 2
+            suffix: " (1/2)"
+            filters: --shard 1/2
+            key: "-1"
+          - arch: x86_64
+            root: initramfs
+            kernel: both
+            scale: 2
+            suffix: " (2/2)"
+            filters: --shard 2/2
+            key: "-2"
           - arch: x86_64
             root: disk
             kernel: both
@@ -123,16 +133,23 @@ jobs:
             root: initramfs
             kernel: epitaph
             scale: 4
-            suffix: " (1/2)"
-            filters: --shard 1/2
+            suffix: " (1/3)"
+            filters: --shard 1/3
             key: "-1"
           - arch: aarch64
             root: initramfs
             kernel: epitaph
             scale: 4
-            suffix: " (2/2)"
-            filters: --shard 2/2
+            suffix: " (2/3)"
+            filters: --shard 2/3
             key: "-2"
+          - arch: aarch64
+            root: initramfs
+            kernel: epitaph
+            scale: 4
+            suffix: " (3/3)"
+            filters: --shard 3/3
+            key: "-3"
           - arch: aarch64
             root: disk
             kernel: epitaph
@@ -147,8 +164,17 @@ jobs:
             kernel: epitaph
             scale: 4
             suffix: " (nixos)"
-            filters: nixos nixos-mixed nixos-mixed-bash nixos-fallback nixos-beside
+            filters: >-
+              nixos --skip boot::nixos-mixed --skip boot::nixos-mixed-bash
+              --skip boot::nixos-fallback --skip boot::nixos-beside
             key: "-nixos"
+          - arch: aarch64
+            root: disk
+            kernel: epitaph
+            scale: 4
+            suffix: " (nixos-mixed)"
+            filters: nixos-mixed nixos-mixed-bash nixos-fallback nixos-beside
+            key: "-nixos-mixed"
           - arch: aarch64
             root: disk
             kernel: epitaph
