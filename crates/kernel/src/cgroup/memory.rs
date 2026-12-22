@@ -920,7 +920,8 @@ fn room_for(short: Short, pages: u64, busy: bool) -> Room {
     // A good part of them at a time, as each time looks at all of them.
     let (files, spared) = (short.files(), short.spared());
     let ahead = (files / 16).clamp(BATCH.into(), 1024);
-    if reclaim(short, short.excess(pages) + ahead, spared, busy) > 0 {
+    let swap_first = swap_first(short);
+    if reclaim(short, short.excess(pages) + ahead, spared, busy, swap_first) > 0 {
         return Room::Made;
     }
     // Then pages of programs go to swap, if there is room for them. A caller
@@ -937,6 +938,9 @@ fn room_for(short: Short, pages: u64, busy: bool) -> Room {
         gone > 0
     };
     if !busy && (swaps || !is_machine) && to_swap() {
+        return Room::Made;
+    }
+    if swap_first && reclaim(short, short.excess(pages) + ahead, spared, busy, false) > 0 {
         return Room::Made;
     }
     // Then even the files that programs use, down to what they run.
@@ -968,6 +972,13 @@ fn room_for(short: Short, pages: u64, busy: bool) -> Room {
     end_one(short, pages)
 }
 
+/// Whether pages of programs go to swap before the pages of files that
+/// programs map do: for the machine, for as long as swap has room. A program
+/// comes back to what it runs at once, and to much of its memory never.
+fn swap_first(short: Short) -> bool {
+    matches!(short, Short::Machine) && swap::may_take(None)
+}
+
 /// The most pages of files that a group at its limit keeps mapped.
 const RUNNING: u64 = 128;
 /// The most that a machine short of memory does: 64 MiB.
@@ -990,12 +1001,13 @@ fn count_in(group: Id, event: Event) {
 /// that nobody uses. Then, if there are more than `spared` pages of files,
 /// so do those that are mapped and, unless `busy`, those that a disk must
 /// have first. For the machine, a page that is mapped goes only if no program
-/// used it for a while; [`caches::drop_used`] takes the others.
-fn reclaim(short: Short, pages: u64, spared: u64, busy: bool) -> u64 {
+/// used it for a while; [`caches::drop_used`] takes the others. With
+/// `swap_first`, only those that nobody uses go.
+fn reclaim(short: Short, pages: u64, spared: u64, busy: bool, swap_first: bool) -> u64 {
     let want = usize::try_from(pages).unwrap_or(usize::MAX);
     let account = short.account();
     let unused = || caches::reclaim_of(account, want) as u64;
-    let more = || short.files() > spared;
+    let more = || !swap_first && short.files() > spared;
     let mut taken = unused();
     if taken == 0 && account.is_none() {
         crate::fs::forget_names();
@@ -1023,11 +1035,12 @@ fn reclaim(short: Short, pages: u64, spared: u64, busy: bool) -> u64 {
     taken
 }
 
-/// Takes up to `pages` of files back for the machine, down to those that the
-/// processes run, and returns how many went: what the swap writer frees
-/// first.
+/// Takes up to `pages` of files back for the machine, and returns how many
+/// went: what the swap writer frees first. Those that programs map only go
+/// while swap has no room, down to what the processes run.
 pub fn reclaim_files(pages: u64) -> u64 {
-    reclaim(Short::Machine, pages, Short::Machine.spared(), false)
+    let short = Short::Machine;
+    reclaim(short, pages, short.spared(), false, swap_first(short))
 }
 
 /// Takes `pages` back for `memory.reclaim`, of files and then to swap:
@@ -1035,7 +1048,7 @@ pub fn reclaim_files(pages: u64) -> u64 {
 pub fn reclaim_asked(account: &Account, pages: u64) -> Result<(), Errno> {
     let mut taken = 0;
     while taken < pages {
-        let files = reclaim(Short::Group(account), pages - taken, 0, false);
+        let files = reclaim(Short::Group(account), pages - taken, 0, false, false);
         let taken_now = match files {
             0 => swap::reclaim(Some(account), pages - taken),
             some => some,
@@ -1054,7 +1067,7 @@ pub fn enforce(account: &Account) {
     empty_stocks(account);
     let excess = account.pages().saturating_sub(account.high());
     if excess > 0 {
-        sched::memory_stall(|| reclaim(Short::Group(account), excess, 0, false));
+        sched::memory_stall(|| reclaim(Short::Group(account), excess, 0, false, false));
     }
     let _ = relieve(process::current().thread(), Short::Group(account));
 }
@@ -1084,7 +1097,7 @@ fn slow_down_now(thread: &Thread, account: &Account) {
             continue;
         }
         count(above, Event::High);
-        reclaim(Short::Group(above), excess, 0, false);
+        reclaim(Short::Group(above), excess, 0, false, false);
         let excess = above.pages().saturating_sub(high);
         furthest = furthest.max((excess << 20) / high.max(1));
     }
