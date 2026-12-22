@@ -562,13 +562,11 @@ impl Data {
         }
     }
 
-    /// Zeroes the bytes of `range`. Whole pages leave the file for it.
-    fn punch(&mut self, range: Range<u64>) {
+    /// Zeroes the bytes of `range` in pages that have others too. Returns
+    /// the pages that have none, which are to leave the file.
+    fn punch(&mut self, range: Range<u64>) -> Range<u64> {
         let page_size = PAGE_SIZE as u64;
         let whole = range.start.div_ceil(page_size)..range.end / page_size;
-        if whole.start < whole.end {
-            self.pages.remove(whole.clone());
-        }
         // Within one page.
         let zero = |from: u64, to: u64| {
             let start = (from % page_size) as usize;
@@ -581,18 +579,23 @@ impl Data {
             zero(range.start, whole.start * page_size);
             zero(whole.end * page_size, range.end);
         }
+        whole.start..whole.end.max(whole.start)
     }
 
-    fn truncate(&mut self, size: u64) {
-        if size < self.size {
-            let page_size = PAGE_SIZE as u64;
-            self.pages.remove(size.div_ceil(page_size)..u64::MAX);
-            if !size.is_multiple_of(page_size) {
-                let range = (size % page_size) as usize..PAGE_SIZE;
-                self.pages.zero(size / page_size, range);
-            }
-        }
+    /// Sets the size. Returns the pages that are to leave the file, which
+    /// nobody finds there any more.
+    fn resize(&mut self, size: u64) -> Range<u64> {
+        let page_size = PAGE_SIZE as u64;
+        let shrinks = size < self.size;
         self.size = size;
+        if !shrinks {
+            return 0..0;
+        }
+        if !size.is_multiple_of(page_size) {
+            let range = (size % page_size) as usize..PAGE_SIZE;
+            self.pages.zero(size / page_size, range);
+        }
+        size.div_ceil(page_size)..u64::MAX
     }
 }
 
@@ -709,6 +712,51 @@ impl Node {
             at = part.end;
         }
         Ok(())
+    }
+
+    /// Sets the size of the file, whose `writer` lock the caller holds.
+    fn resize(&self, size: u64, now: Timespec) -> Result<()> {
+        if self.fs.name == "hugetlbfs" && !size.is_multiple_of(HUGE_PAGE_SIZE) {
+            return Err(Errno::EINVAL);
+        }
+        if size > MAX_FILE_SIZE {
+            return Err(Errno::EFBIG);
+        }
+        let mut state = self.state.lock();
+        let leaving = match &mut state.body {
+            Body::Regular(data) => {
+                if (size < data.size && data.seals.contains(Seals::F_SEAL_SHRINK))
+                    || (size > data.size && data.seals.contains(Seals::F_SEAL_GROW))
+                {
+                    return Err(Errno::EPERM);
+                }
+                if data.size == size {
+                    return Ok(());
+                }
+                data.resize(size)
+            }
+            Body::Directory(_) => return Err(Errno::EISDIR),
+            _ => return Err(Errno::EINVAL),
+        };
+        state.mtime = now;
+        drop(state);
+        self.remove_pages(leaving);
+        Ok(())
+    }
+
+    /// Takes the pages of `range` out of the file, whose `writer` lock the
+    /// caller holds. A file may have millions, so others get at the file and
+    /// at the CPU in between.
+    fn remove_pages(&self, mut range: Range<u64>) {
+        loop {
+            let left = match &mut self.state.lock().body {
+                Body::Regular(data) => data.pages.remove_some(range.clone()),
+                _ => None,
+            };
+            let Some(left) = left else { return };
+            range.start = left;
+            crate::pause();
+        }
     }
 
     fn is_empty_dir(&self) -> bool {
@@ -964,34 +1012,14 @@ impl Inode for Node {
     }
 
     fn setattr(&self, attr: &SetAttr) -> Result<()> {
-        let rights = self.known().filter(|_| attr.changes_rights());
-        let _rights = rights.map(Known::changing_rights);
         let _writer = attr.size.map(|_| self.writer.lock());
         let now = self.now();
-        let mut state = self.state.lock();
         if let Some(size) = attr.size {
-            if self.fs.name == "hugetlbfs" && !size.is_multiple_of(HUGE_PAGE_SIZE) {
-                return Err(Errno::EINVAL);
-            }
-            if size > MAX_FILE_SIZE {
-                return Err(Errno::EFBIG);
-            }
-            match &mut state.body {
-                Body::Regular(data) => {
-                    if (size < data.size && data.seals.contains(Seals::F_SEAL_SHRINK))
-                        || (size > data.size && data.seals.contains(Seals::F_SEAL_GROW))
-                    {
-                        return Err(Errno::EPERM);
-                    }
-                    if data.size != size {
-                        data.truncate(size);
-                        state.mtime = now;
-                    }
-                }
-                Body::Directory(_) => return Err(Errno::EISDIR),
-                _ => return Err(Errno::EINVAL),
-            }
+            self.resize(size, now)?;
         }
+        let rights = self.known().filter(|_| attr.changes_rights());
+        let _rights = rights.map(Known::changing_rights);
+        let mut state = self.state.lock();
         if let Some(perm) = attr.perm {
             let exec_sealed = matches!(&state.body, Body::Regular(data)
                 if data.seals.contains(Seals::F_SEAL_EXEC));
@@ -1160,8 +1188,10 @@ impl Inode for Node {
             {
                 return Err(Errno::EPERM);
             }
-            data.punch(offset..end);
+            let leaving = data.punch(offset..end);
             (state.mtime, state.ctime) = (now, now);
+            drop(state);
+            self.remove_pages(leaving);
             return Ok(());
         }
         let page_size = PAGE_SIZE as u64;

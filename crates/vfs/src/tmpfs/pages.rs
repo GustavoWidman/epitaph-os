@@ -6,6 +6,9 @@ use core::ops::Range;
 use super::Shared;
 use crate::{page_index::PageMap, Errno, Page, Result};
 
+/// How many pages leave a file while it is held.
+const LEAVING: usize = 1024;
+
 /// The pages of one file by index. Each takes room in the filesystem for as
 /// long as the file has it.
 pub struct Pages {
@@ -69,6 +72,15 @@ impl Pages {
             page.zero(range.clone());
             self.fs.host.page_written(page, range);
         }
+    }
+
+    /// Takes the first [`LEAVING`] pages of `range` out of the file. Returns
+    /// where the ones that are left start.
+    pub fn remove_some(&mut self, range: Range<u64>) -> Option<u64> {
+        let left = self.range(range.clone()).nth(LEAVING);
+        let left = left.map(|(index, _)| index);
+        self.remove(range.start..left.unwrap_or(range.end));
+        left
     }
 
     /// Takes the pages of `range` out of the file.
