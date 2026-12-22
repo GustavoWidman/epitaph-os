@@ -1261,7 +1261,10 @@ impl<F: Files> Manager<F> {
         if let Some(watchdog) = message.watchdog_usec {
             state.watchdog = watchdog;
         }
-        if message.watchdog || message.watchdog_usec.is_some() {
+        // A service that stops has a timeout, which its watchdog must not put
+        // off.
+        let watched = state.phase.has_main_program();
+        if watched && (message.watchdog || message.watchdog_usec.is_some()) {
             self.arm_watchdog(unit);
         }
         if message.stopping && self.service_state(unit).phase == Phase::Running {
@@ -1295,7 +1298,7 @@ impl<F: Files> Manager<F> {
                 _ => {}
             }
         }
-        if message.watchdog_trigger {
+        if message.watchdog_trigger && watched {
             self.watchdog_failed(unit);
         }
     }
