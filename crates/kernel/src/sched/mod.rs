@@ -323,7 +323,9 @@ pub fn user_stack() -> Result<KernelStack, MapError> {
 }
 
 /// Makes a task with a user side, which starts once it is passed to
-/// `wake`. `body` runs in the kernel on the new task, on `stack`.
+/// `wake`. `body` runs in the kernel on the new task, on `stack`. Of `cpus`,
+/// it gets those that the calling task may ask for, until [`grant`] says
+/// otherwise.
 pub fn new_user_task(
     name: &'static str,
     stack: KernelStack,
@@ -372,10 +374,15 @@ fn new_task(
         Box::into_raw(body) as usize,
         thread,
     ));
-    task.store_affinity(cpus);
-    if task.user().is_some() {
-        task.inherit(&current());
-    }
+    let granted = match task.user() {
+        Some(_) => {
+            let parent = current();
+            task.inherit(&parent);
+            parent.granted()
+        }
+        None => CpuSet::ALL,
+    };
+    task.store_cpus(cpus, granted);
     task
 }
 
@@ -894,23 +901,54 @@ pub fn rearm_timers() {
     }
 }
 
-/// Lets `task` run only on `cpus`, which hold a CPU that is up. A task
-/// running elsewhere moves at its next switch, which its CPU is told to
-/// make soon; a queued one may be stolen by a CPU it was not allowed on.
-pub fn set_affinity(task: &Task, cpus: CpuSet) {
+/// Has `task` run on those of `cpus` that its control group has, also when
+/// that comes to have others. Reports whether it has one that is up; if not,
+/// nothing changes.
+pub fn set_affinity(task: &Task, cpus: CpuSet) -> bool {
     let _kicks = smp::hold_kicks();
-    // Who wakes the task sees `cpus` or is done, with the task in a queue.
+    // Who wakes the task sees the new CPUs or is done, with the task in a
+    // queue.
     let _waking = task.wake_lock.lock();
-    task.store_affinity(cpus);
+    let granted = task.granted();
+    let some = cpus.intersect(granted).intersect(percpu::online());
+    if some.is_empty() {
+        return false;
+    }
+    if task.store_cpus(cpus, granted) {
+        relocate(task);
+    }
+    true
+}
+
+/// Has `task` run only on `cpus`, which its control group has and which hold
+/// a CPU that is up: on those it asked for, if there are any. Only one caller
+/// at a time does this for a task.
+pub fn grant(task: &Task, cpus: CpuSet) {
+    if task.granted() == cpus {
+        return;
+    }
+    let _kicks = smp::hold_kicks();
+    let _waking = task.wake_lock.lock();
+    if task.store_cpus(task.wish(), cpus) {
+        relocate(task);
+    }
+}
+
+/// Has `task`, whose affinity changed under its `wake_lock`, leave a CPU that
+/// it may not run on. If it runs there, that is at its next switch, which the
+/// CPU is told to make before it goes back to user mode. A queued one may be
+/// stolen by a CPU it was not allowed on.
+fn relocate(task: &Task) {
+    let cpus = task.affinity();
     let cpu = percpu::get(task.cpu()).expect("task belongs to a CPU that is not up");
+    // A CPU that switches from the task looks at its CPUs once it let go of its
+    // lock. If it missed the new ones, the task waits there by now.
+    cpu.sched.pass();
+    if task.state() == State::Runnable {
+        // An idle CPU it may run on takes it from the queue.
+        kick_idle_cpu(cpus);
+    }
     if cpus.contains(cpu.id) {
-        // A CPU that switches from the task looks at `cpus` once it let go of
-        // its lock. If it missed them, the task waits there by now.
-        cpu.sched.pass();
-        if task.state() == State::Runnable {
-            // An idle CPU it may now run on takes it from the queue.
-            kick_idle_cpu(cpus);
-        }
         return;
     }
     if ptr::eq(cpu, percpu::this()) {
