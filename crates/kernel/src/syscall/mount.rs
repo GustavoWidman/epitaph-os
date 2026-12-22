@@ -264,8 +264,7 @@ fn filesystem(
     let cred = process::cred();
     cred.require_in(&owner_of(kind, &cred), Capability::SysAdmin)?;
     match kind {
-        b"ext4" => fs::ext4::check_options(options)?,
-        b"vfat" => (),
+        b"ext4" | b"vfat" => (),
         b"overlay" => return fs::overlay(Asked::parse(options, &layer)?, &cred),
         _ => return fs::filesystem(kind, options),
     }
@@ -273,6 +272,9 @@ fn filesystem(
         .then(|| fs::vfat::Options::parse(options))
         .transpose()?;
     let read_only = read_only || fat.as_ref().is_some_and(|options| options.read_only);
+    let ext4 = (kind == b"ext4")
+        .then(|| fs::ext4::MountOptions::parse(options))
+        .transpose()?;
     let source = source.ok_or(Errno::EINVAL)?;
     let device = named(AT_FDCWD, source, AtFlags::empty())?;
     let meta = device.metadata();
@@ -289,7 +291,12 @@ fn filesystem(
     if let Some(options) = fat {
         return fs::vfat::mount(device, name, read_only, options);
     }
-    Ok(fs::ext4::mount(device, name, read_only)?)
+    Ok(fs::ext4::mount_with(
+        device,
+        name,
+        read_only,
+        ext4.unwrap_or_default(),
+    )?)
 }
 
 /// The file a layer of an overlay is named by.

@@ -340,7 +340,7 @@ pub fn check_option(kind: &[u8], text: &[u8]) -> vfs::Result<()> {
         b"debugfs" | b"configfs" | b"tracefs" | b"hugetlbfs" => {
             pseudo::check(kind, text, &process::cred())
         }
-        b"ext4" => ext4::check_options(text),
+        b"ext4" => ext4::MountOptions::parse(text).map(drop),
         b"vfat" => vfat::Options::parse(text).map(drop),
         b"tmpfs" | b"devtmpfs" => Tmpfs::check_options(text, &process::cred(), &Kernel),
         b"proc" => procfs::check_options(text),

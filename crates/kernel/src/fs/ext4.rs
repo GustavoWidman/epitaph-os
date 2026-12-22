@@ -469,9 +469,18 @@ struct Shared {
     stop: AtomicBool,
     /// The mounts of it in the tree.
     mounts: AtomicUsize,
+    /// Whether a new file gets the group of its directory in any case.
+    grpid: AtomicBool,
 }
 
 impl Shared {
+    /// Sets what `options` says and a mounted filesystem can change.
+    fn configure(&self, options: &MountOptions) {
+        if let Some(grpid) = options.grpid {
+            self.grpid.store(grpid, Ordering::Relaxed);
+        }
+    }
+
     fn writable(&self) -> Result<(), Errno> {
         match self.read_only.load(Ordering::Relaxed) {
             true => Err(Errno::EROFS),
@@ -1133,6 +1142,17 @@ pub fn mount(
     source: String,
     read_only: bool,
 ) -> Result<Arc<Ext4Fs>, Errno> {
+    mount_with(device, source, read_only, MountOptions::default())
+}
+
+/// [`mount`] with `options`. With `noload` nothing is replayed, and a
+/// filesystem that needs it can only be read.
+pub fn mount_with(
+    device: Arc<BlockDevice>,
+    source: String,
+    read_only: bool,
+    options: MountOptions,
+) -> Result<Arc<Ext4Fs>, Errno> {
     let _one = MOUNTING.lock();
     let existing = {
         let mut mounted = MOUNTED.lock();
@@ -1156,14 +1176,18 @@ pub fn mount(
     // stays on the stack under the other: mounting runs on a task's small
     // kernel stack, and replaying the journal and freeing orphans go deep.
     let claim = BlockFile::open(device, true)?;
-    let fs = open(&claim.device, read_only)?;
-    start(fs, claim, source, read_only)
+    let fs = open(&claim.device, read_only, options.noload)?;
+    start(fs, claim, source, read_only, options)
 }
 
 /// Opens the filesystem on `device` for [`mount`]: replays the journal
 /// and frees orphans if it is to be written or needs recovery.
 #[inline(never)]
-fn open(device: &Arc<BlockDevice>, read_only: bool) -> Result<Filesystem<Source>, Errno> {
+fn open(
+    device: &Arc<BlockDevice>,
+    read_only: bool,
+    noload: bool,
+) -> Result<Filesystem<Source>, Errno> {
     let source_of = || Source {
         device: device.clone(),
     };
@@ -1190,7 +1214,17 @@ fn open(device: &Arc<BlockDevice>, read_only: bool) -> Result<Filesystem<Source>
         );
         return Err(Errno::EINVAL);
     }
-    let fs = if !read_only || (opened.needs_recovery() && !device.read_only()) {
+    if noload && !read_only && opened.needs_recovery() {
+        log!(
+            Error,
+            "Epitaph ext4: {} needs journal recovery, which noload leaves out; \
+             it can only be mounted read-only",
+            device.name
+        );
+        return Err(Errno::EINVAL);
+    }
+    let replays = opened.needs_recovery() && !device.read_only() && !noload;
+    let fs = if !read_only || replays {
         drop(opened);
         let mut fs = mount_to_write(device)?;
         if read_only {
@@ -1242,6 +1276,7 @@ fn start(
     claim: BlockFile,
     source: String,
     read_only: bool,
+    options: MountOptions,
 ) -> Result<Arc<Ext4Fs>, Errno> {
     let shared = Arc::new(Shared {
         block_size: u64::from(fs.block_size()),
@@ -1263,7 +1298,9 @@ fn start(
         flusher: sched::WaitQueue::new(),
         stop: AtomicBool::new(false),
         mounts: AtomicUsize::new(1),
+        grpid: AtomicBool::new(false),
     });
+    shared.configure(&options);
     match run(&shared) {
         Ok(root) => {
             MOUNTED.lock().push(Arc::downgrade(&shared));
@@ -1290,95 +1327,134 @@ fn run(shared: &Arc<Shared>) -> Result<Arc<Node>, Errno> {
     Ok(root)
 }
 
-/// Checks the syntax of ext4 mount options. The journal and allocation
-/// policies are fixed for the lifetime of the filesystem.
-pub fn check_options(options: &[u8]) -> vfs::Result<()> {
-    let text = core::str::from_utf8(options).map_err(|_| Errno::EINVAL)?;
-    for option in text.split(',').filter(|one| !one.is_empty()) {
-        let valid = match option.split_once('=') {
-            None => matches!(
-                option,
-                "acl"
-                    | "user_xattr"
-                    | "grpid"
-                    | "nogrpid"
-                    | "bsdgroups"
-                    | "sysvgroups"
-                    | "bsddf"
-                    | "minixdf"
-                    | "debug"
-                    | "nouid32"
-                    | "noload"
-                    | "norecovery"
-                    | "journal_checksum"
-                    | "nojournal_checksum"
-                    | "journal_async_commit"
-                    | "barrier"
-                    | "nobarrier"
-                    | "delalloc"
-                    | "nodelalloc"
-                    | "discard"
-                    | "nodiscard"
-                    | "dioread_lock"
-                    | "dioread_nolock"
-                    | "nodioread_nolock"
-                    | "block_validity"
-                    | "noblock_validity"
-                    | "init_itable"
-                    | "noinit_itable"
-                    | "auto_da_alloc"
-                    | "noauto_da_alloc"
-                    | "warn_on_error"
-                    | "nowarn_on_error"
-                    | "i_version"
-                    | "nombcache"
-                    | "no_mbcache"
-                    | "prefetch_block_bitmaps"
-                    | "no_prefetch_block_bitmaps"
-                    | "quota"
-                    | "noquota"
-                    | "usrquota"
-                    | "grpquota"
-                    | "prjquota"
-            ),
-            Some(("errors", value)) => matches!(value, "continue" | "remount-ro" | "panic"),
-            Some(("data", value)) => matches!(value, "ordered" | "writeback" | "journal"),
-            Some(("data_err", value)) => matches!(value, "ignore" | "abort"),
-            Some(("jqfmt", value)) => matches!(value, "vfsold" | "vfsv0" | "vfsv1"),
-            Some((key, value)) => {
-                let value = value.strip_suffix('\n').unwrap_or(value);
-                let digits = value.strip_prefix('+').unwrap_or(value);
-                let (digits, base) = match digits.as_bytes() {
-                    [b'0', b'x' | b'X', ..] => (&digits[2..], 16),
-                    [b'0', ..] => (digits, 8),
-                    _ => (digits, 10),
-                };
-                if digits.starts_with('+') {
-                    return Err(Errno::EINVAL);
-                }
-                let n = u32::from_str_radix(digits, base).map_err(|_| Errno::EINVAL)?;
-                match key {
-                    "commit" => n <= i32::MAX as u32 / 1000,
-                    "inode_readahead_blks" => n == 0 || n.is_power_of_two() && n <= 1 << 30,
-                    "journal_ioprio" => n <= 7,
-                    "mb_optimize_scan" => n <= 1,
-                    "resuid" | "resgid" => n != u32::MAX,
-                    "sb" | "min_batch_time" | "max_batch_time" | "barrier" | "stripe"
-                    | "auto_da_alloc" | "init_itable" | "max_dir_size_kb" => true,
-                    _ => false,
-                }
+/// What the options of a mount ask for, `None` where they say nothing.
+#[derive(Clone, Copy, Default)]
+pub struct MountOptions {
+    /// `noload`: the journal is left as it is, for a read-only look at what
+    /// is on the disk.
+    noload: bool,
+    /// `grpid`: a new file gets the group of its directory.
+    grpid: Option<bool>,
+}
+
+impl MountOptions {
+    /// Reads the options that Linux's ext4 has. Most of them are policies
+    /// of its journal and its allocator, which are fixed here: they are
+    /// accepted and change nothing.
+    pub fn parse(options: &[u8]) -> vfs::Result<MountOptions> {
+        let mut parsed = MountOptions::default();
+        let text = core::str::from_utf8(options).map_err(|_| Errno::EINVAL)?;
+        for option in text.split(',').filter(|one| !one.is_empty()) {
+            if !parsed.take(option)? {
+                return Err(Errno::EINVAL);
             }
-        };
-        if !valid {
-            return Err(Errno::EINVAL);
         }
+        Ok(parsed)
     }
-    Ok(())
+
+    /// Takes one option in. Returns whether it is one.
+    fn take(&mut self, option: &str) -> vfs::Result<bool> {
+        let Some((key, value)) = option.split_once('=') else {
+            match option {
+                "noload" | "norecovery" => self.noload = true,
+                "grpid" | "bsdgroups" => self.grpid = Some(true),
+                "nogrpid" | "sysvgroups" => self.grpid = Some(false),
+                _ => return Ok(is_flag(option)),
+            }
+            return Ok(true);
+        };
+        match key {
+            "errors" => return Ok(matches!(value, "continue" | "remount-ro" | "panic")),
+            "data" => return Ok(matches!(value, "ordered" | "writeback" | "journal")),
+            "data_err" => return Ok(matches!(value, "ignore" | "abort")),
+            "jqfmt" => return Ok(matches!(value, "vfsold" | "vfsv0" | "vfsv1")),
+            _ => {}
+        }
+        let n = number(value)?;
+        Ok(match key {
+            "commit" => n <= i32::MAX as u32 / 1000,
+            "inode_readahead_blks" => n == 0 || n.is_power_of_two() && n <= 1 << 30,
+            "journal_ioprio" => n <= 7,
+            "mb_optimize_scan" => n <= 1,
+            "resuid" | "resgid" => n != u32::MAX,
+            "sb" if n != 1 => {
+                log!(
+                    Error,
+                    "Epitaph ext4: sb={n}: only the first superblock can be used; \
+                     e2fsck -b restores it from another"
+                );
+                false
+            }
+            "sb" | "min_batch_time" | "max_batch_time" | "barrier" | "stripe" | "auto_da_alloc"
+            | "init_itable" | "max_dir_size_kb" => true,
+            _ => false,
+        })
+    }
+}
+
+/// The value of a numeric option: decimal, or octal or hexadecimal with the
+/// prefixes of C.
+fn number(value: &str) -> vfs::Result<u32> {
+    let value = value.strip_suffix('\n').unwrap_or(value);
+    let digits = value.strip_prefix('+').unwrap_or(value);
+    let (digits, base) = match digits.as_bytes() {
+        [b'0', b'x' | b'X', ..] => (&digits[2..], 16),
+        [b'0', ..] => (digits, 8),
+        _ => (digits, 10),
+    };
+    if digits.starts_with('+') {
+        return Err(Errno::EINVAL);
+    }
+    u32::from_str_radix(digits, base).map_err(|_| Errno::EINVAL)
+}
+
+/// Whether `option` is one without a value that changes nothing.
+fn is_flag(option: &str) -> bool {
+    matches!(
+        option,
+        "acl"
+            | "user_xattr"
+            | "bsddf"
+            | "minixdf"
+            | "debug"
+            | "nouid32"
+            | "journal_checksum"
+            | "nojournal_checksum"
+            | "journal_async_commit"
+            | "barrier"
+            | "nobarrier"
+            | "delalloc"
+            | "nodelalloc"
+            | "discard"
+            | "nodiscard"
+            | "dioread_lock"
+            | "dioread_nolock"
+            | "nodioread_nolock"
+            | "block_validity"
+            | "noblock_validity"
+            | "init_itable"
+            | "noinit_itable"
+            | "auto_da_alloc"
+            | "noauto_da_alloc"
+            | "warn_on_error"
+            | "nowarn_on_error"
+            | "i_version"
+            | "nombcache"
+            | "no_mbcache"
+            | "prefetch_block_bitmaps"
+            | "no_prefetch_block_bitmaps"
+            | "quota"
+            | "noquota"
+            | "usrquota"
+            | "grpquota"
+            | "prjquota"
+    )
 }
 
 impl FileSystem for Ext4Fs {
     fn reconfigure(&self, options: &[u8], _cred: &vfs::Cred) -> vfs::Result<()> {
-        check_options(options)
+        self.shared.configure(&MountOptions::parse(options)?);
+        Ok(())
     }
 
     fn finds_by_handle(&self, _connectable: bool) -> bool {
@@ -1498,6 +1574,15 @@ impl FileSystem for Ext4Fs {
             return Err(Errno::EROFS);
         }
         let mut fs = shared.fs.write();
+        if fs.needs_recovery() {
+            log!(
+                Error,
+                "Epitaph ext4: {} was mounted without journal recovery; \
+                 unmount it and mount it again to write",
+                shared.device.name
+            );
+            return Err(Errno::EINVAL);
+        }
         if !fs.writable() {
             fs.replace(mount_to_write(&shared.device)?);
         }
@@ -2656,6 +2741,20 @@ impl Node {
             ext4::FileType::Directory => Err(Errno::EISDIR),
             _ => Err(Errno::EINVAL),
         }
+    }
+
+    /// The permissions and the group of a new `node` in this directory. With
+    /// `grpid` the group is the directory's, set-group-ID or not, so a new
+    /// directory need not pass that bit on.
+    fn group_for(&self, node: &NewNode<'_>) -> (u16, u32) {
+        if !self.shared.grpid.load(Ordering::Relaxed) {
+            return (node.perm as u16, node.gid);
+        }
+        let inherited = match node.kind {
+            vfs::NodeKind::Directory => S_ISGID,
+            _ => 0,
+        };
+        ((node.perm & !inherited) as u16, self.raw.lock().gid)
     }
 
     /// Moves inline data out of the inode into a block of its own, so the
@@ -3980,11 +4079,12 @@ impl Inode for Node {
             vfs::NodeKind::Fifo => ext4::NodeKind::Fifo,
             vfs::NodeKind::Socket => ext4::NodeKind::Socket,
         };
+        let (perm, gid) = self.group_for(&node);
         let new = ext4::NewNode {
             kind,
-            perm: node.perm as u16,
+            perm,
             uid: node.uid,
-            gid: node.gid,
+            gid,
             xattrs: &stored_acls(&node.acls),
         };
         self.shared.room_for_names()?;
@@ -4005,11 +4105,12 @@ impl Inode for Node {
         self.dir()?;
         self.shared.writable()?;
         self.shared.room_for_names()?;
+        let (perm, gid) = self.group_for(&node);
         let new = ext4::NewNode {
             kind: ext4::NodeKind::Regular,
-            perm: node.perm as u16,
+            perm,
             uid: node.uid,
-            gid: node.gid,
+            gid,
             xattrs: &stored_acls(&node.acls),
         };
         let file = {
