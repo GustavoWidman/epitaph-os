@@ -268,6 +268,16 @@ impl<D: Device> Volume<D> {
         Ok(n)
     }
 
+    /// How many blocks a file has.
+    pub fn blocks(&self, id: u64) -> Result<usize> {
+        let extents = self
+            .tree
+            .range(Key(id, EXTENT, 0), Key(id, EXTENT, u64::MAX));
+        extents
+            .map(|(_, value)| Ok(Extent::parse(value)?.count()))
+            .sum()
+    }
+
     pub fn append(&mut self, id: u64, data: &[u8]) -> Result<()> {
         self.write(id, self.inode(id)?.size, data)
     }
@@ -310,6 +320,12 @@ impl<D: Device> Volume<D> {
 
     /// Writes to a file. A write past its end leaves a hole.
     pub fn write(&mut self, id: u64, offset: usize, data: &[u8]) -> Result<()> {
+        self.store(id, offset, data, Some(self.now))
+    }
+
+    /// Writes to a file what somebody put in it at an earlier time, or
+    /// leaves its times as they are if they are right already.
+    pub fn store(&mut self, id: u64, offset: usize, data: &[u8], time: Option<i64>) -> Result<()> {
         self.writable()?;
         let mut inode = self.inode(id)?;
         let size = inode.size;
@@ -324,8 +340,10 @@ impl<D: Device> Volume<D> {
             .filter(|&end| end <= MAX_SIZE)
             .ok_or(Error::TooLarge)?;
         inode.size = size.max(end);
-        inode.mtime = self.now;
-        inode.ctime = self.now;
+        if let Some(time) = time {
+            inode.mtime = time;
+            inode.ctime = inode.ctime.max(time);
+        }
         let mut changes = Vec::new();
         let inline = Key(id, INLINE, 0);
         let old = if size <= INLINE_LIMIT {
@@ -649,6 +667,7 @@ impl<D: Device> Volume<D> {
                         return Err(Error::Corrupt);
                     }
                     let count = bytes.len().div_ceil(BLOCK);
+                    self.given = self.given.wrapping_add(count as u64);
                     if replay {
                         self.space.claim(block, count as u32)?;
                     }
@@ -660,6 +679,7 @@ impl<D: Device> Volume<D> {
                 }
                 NEW => {
                     let e = Extent::parse(value.as_deref().ok_or(Error::Corrupt)?)?;
+                    self.given = self.given.wrapping_add(e.count() as u64);
                     if replay {
                         self.space.claim(e.block, e.count() as u32)?;
                     }
@@ -669,6 +689,7 @@ impl<D: Device> Volume<D> {
                     let count = u32le(&mut value.as_deref().ok_or(Error::Corrupt)?)?;
                     let block = u32::try_from(key.2).map_err(|_| Error::Corrupt)?;
                     self.space.retire(block, count)?;
+                    self.given = self.given.wrapping_sub(u64::from(count));
                     for b in block..block + count {
                         self.pages.remove(&b);
                     }

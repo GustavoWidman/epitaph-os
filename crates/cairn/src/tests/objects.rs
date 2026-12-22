@@ -36,6 +36,7 @@ fn inodes_keep_every_field() -> Result<()> {
             } else {
                 0
             },
+            attributes: &[],
         };
         let name = format!("{i}");
         let id = fs.create(ROOT, name.as_bytes(), &new, &[])?;
@@ -509,5 +510,105 @@ fn a_superblock_says_which_volume_it_is() -> Result<()> {
     assert_eq!(identify(&block), Some(([9; 16], &label[..])));
     block[60] ^= 1;
     assert_eq!(identify(&block), None);
+    Ok(())
+}
+
+#[test]
+fn new_objects_have_attributes() -> Result<()> {
+    let mut fs = format_disk(Disk::default())?;
+    let new = New {
+        attributes: &[(b"user.a", b"one"), (b"user.b", b"")],
+        ..New::of(Kind::Directory, 0o700)
+    };
+    let id = fs.create(ROOT, b"d", &new, &[])?;
+    let twice = New {
+        attributes: &[(b"", b"")],
+        ..new
+    };
+    assert_eq!(fs.create(ROOT, b"e", &twice, &[]), Err(Error::Invalid));
+    fs.log()?;
+    fs = mount(fs.disk)?;
+    assert_eq!(fs.attribute(id, b"user.a")?, b"one");
+    assert_eq!(fs.attributes(id).count(), 2);
+    Ok(())
+}
+
+/// Data that a program changed earlier brings its time, or none.
+#[test]
+fn stored_data_brings_its_time() -> Result<()> {
+    let mut fs = format_disk(Disk::default())?;
+    fs.now = 10;
+    let id = fs.file(ROOT, b"f", b"")?;
+    fs.now = 50;
+    fs.store(id, 0, &[1; 100], Some(20))?;
+    let inode = fs.inode(id)?;
+    assert_eq!((inode.mtime, inode.ctime), (20, 20));
+    fs.update(id, |inode| (inode.mtime, inode.ctime) = (5, 50))?;
+    fs.store(id, 0, &[2; 9000], None)?;
+    let inode = fs.inode(id)?;
+    assert_eq!((inode.mtime, inode.ctime, inode.size), (5, 50, 9000));
+    fs.store(id, 0, &[2; 9000], Some(30))?;
+    assert_eq!(fs.inode(id)?.ctime, 50);
+    Ok(())
+}
+
+#[test]
+fn blocks_of_files_are_counted() -> Result<()> {
+    let mut fs = format_disk(Disk::default())?;
+    let id = fs.file(ROOT, b"f", b"small")?;
+    let start = fs.given();
+    let count = |fs: &Volume<_>| -> Result<usize> {
+        let blocks = fs.blocks(id)?;
+        assert_eq!(fs.given().wrapping_sub(start), blocks as u64);
+        Ok(blocks)
+    };
+    assert_eq!(count(&fs)?, 0);
+    fs.write(id, 0, &[1; 5000])?;
+    assert_eq!(count(&fs)?, 2);
+    fs.write(id, 40 * BLOCK, &[2; 20 * BLOCK])?;
+    assert_eq!(count(&fs)?, 22);
+    fs.write(id, 45 * BLOCK, &[3; 10 * BLOCK])?;
+    fs.write(id, 0, &[4; 17 * BLOCK])?;
+    assert_eq!(count(&fs)?, 37);
+    fs.punch(id, 44 * BLOCK, 4 * BLOCK)?;
+    assert_eq!(count(&fs)?, 33);
+    fs.checkpoint()?;
+    fs.truncate(id, 41 * BLOCK)?;
+    assert_eq!(count(&fs)?, 18);
+    fs.truncate(id, 3)?;
+    assert_eq!(count(&fs)?, 0);
+    Ok(())
+}
+
+/// A record larger than one write to the log, at the end of the ring too.
+#[test]
+fn large_records_go_in_pieces() -> Result<()> {
+    let mut fs = format_disk(Disk::default())?;
+    let data: Vec<u8> = (0..60_000u32).flat_map(|i| i.to_le_bytes()).collect();
+    for head in [0, LOG - 3000] {
+        fs.checkpoint()?;
+        fs.head = head;
+        fs.checkpoint()?;
+        let mut files = Vec::new();
+        for i in 0..12 {
+            let id = fs.file(ROOT, format!("{head}-{i}").as_bytes(), &data[i..50_000 + i])?;
+            files.push((id, i));
+        }
+        assert!(fs.held() > PIECE / 2);
+        for (id, i) in &files {
+            fs.write(*id, 60_000, &data[*i..60_000 + i])?;
+        }
+        assert!(!fs.is_saved());
+        let generation = fs.generation();
+        fs.log()?;
+        assert_eq!(fs.generation(), generation + 1);
+        assert!(fs.used > 2 * (PIECE / SECTOR) as u32 / 2);
+        fs = mount(fs.disk)?;
+        for (id, i) in files {
+            let mut out = vec![0; 60_000];
+            assert_eq!(fs.read(id, 60_000, &mut out)?, 60_000);
+            assert_eq!(out, &data[i..60_000 + i]);
+        }
+    }
     Ok(())
 }

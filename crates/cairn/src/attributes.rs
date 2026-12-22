@@ -11,6 +11,33 @@ fn parse(mut v: &[u8]) -> Result<(&[u8], &[u8])> {
     Ok((name, v))
 }
 
+fn item(name: &[u8], value: &[u8]) -> Result<Vec<u8>> {
+    if name.is_empty() || name.len() > NAME_LIMIT || name.contains(&0) {
+        return Err(Error::Invalid);
+    }
+    let mut v = Vec::with_capacity(1 + name.len() + value.len());
+    v.push(name.len() as u8);
+    v.extend(name);
+    v.extend(value);
+    if v.len() > tree::MAX_VALUE {
+        return Err(Error::Full);
+    }
+    Ok(v)
+}
+
+/// The items of all the attributes that a new object has.
+pub(super) fn items(id: u64, attributes: &[(&[u8], &[u8])]) -> Result<Vec<(Key, Vec<u8>)>> {
+    let mut items: Vec<(Key, Vec<u8>)> = Vec::with_capacity(attributes.len());
+    for (name, value) in attributes {
+        let mut key = Key(id, ATTRIBUTE, names::hash(&[name]));
+        while items.iter().any(|(other, _)| *other == key) {
+            key.2 += 1;
+        }
+        items.push((key, item(name, value)?));
+    }
+    Ok(items)
+}
+
 impl<D: Device> Volume<D> {
     fn attribute_slot(&self, id: u64, name: &[u8]) -> core::result::Result<Key, Option<Key>> {
         self.slot(Key(id, ATTRIBUTE, names::hash(&[name])), |v| {
@@ -34,23 +61,8 @@ impl<D: Device> Volume<D> {
     pub fn set_attribute(&mut self, id: u64, name: &[u8], value: Option<&[u8]>) -> Result<()> {
         self.writable()?;
         let mut inode = self.inode(id)?;
-        if name.is_empty() || name.len() > NAME_LIMIT || name.contains(&0) {
-            return Err(Error::Invalid);
-        }
         let slot = self.attribute_slot(id, name);
-        let item = match value {
-            Some(value) => {
-                let mut v = Vec::with_capacity(1 + name.len() + value.len());
-                v.push(name.len() as u8);
-                v.extend(name);
-                v.extend(value);
-                if v.len() > tree::MAX_VALUE {
-                    return Err(Error::Full);
-                }
-                Some(v)
-            }
-            None => None,
-        };
+        let item = value.map(|value| item(name, value)).transpose()?;
         let key = match (slot, &item) {
             (Ok(key), _) => key,
             (Err(free), Some(_)) => free.ok_or(Error::Full)?,
