@@ -11,7 +11,7 @@ use abi::Errno;
 use cred::{Capability, Cred, UserNs};
 use landlock::Domain;
 
-use super::{coredump::Dumpable, current, with_thread, Current, Pid, Process, Thread};
+use super::{current, with_thread, Current, Mm, Pid, Process, Thread};
 use crate::sync::{IrqSpinLock, Own, SpinLock};
 
 /// The login a thread belongs to, independent of later changes of user
@@ -194,9 +194,9 @@ pub fn change_cred<T>(change: impl FnOnce(&mut Cred) -> Result<T, Errno>) -> Res
     if old.changes_identity(&new) {
         // Others who were the process's user may no longer look into it,
         // and its parent may no longer have a signal sent to it.
-        let controls = &thread.process().controls;
-        controls.core.guard();
-        controls.death_signal.store(0, Ordering::Relaxed);
+        thread.mm().core.guard();
+        let death_signal = &thread.process().controls.death_signal;
+        death_signal.store(0, Ordering::Relaxed);
     }
     thread.set_cred(new);
     Ok(value)
@@ -385,17 +385,14 @@ impl Process {
         read(&self.cred.held.lock().acting)
     }
 
-    /// Whether others of the process's user may look into it.
-    pub fn dumpable(&self) -> bool {
-        self.controls.core.dumpable() == Dumpable::ToUser
-    }
-
-    /// The user and group that own what may not be dumped of the process:
-    /// the root of the user namespace its program was started in, if that
-    /// has one.
-    pub fn program_root(&self) -> Option<(u32, u32)> {
-        let ns = self.program_ns.lock();
-        Some((ns.global_uid(0)?, ns.global_gid(0)?))
+    /// The user and group that own what `/proc` shows of the process's
+    /// memory: its own, or if that may not be dumped the root of the
+    /// namespace that guards it, or the host's if that has none.
+    pub fn owners(&self) -> (u32, u32) {
+        match self.guard() {
+            None => self.with_cred(|cred| (cred.euid, cred.egid)),
+            Some(ns) => ns.global_uid(0).zip(ns.global_gid(0)).unwrap_or_default(),
+        }
     }
 
     /// Whether a caller with `cred` may look into the process.
@@ -404,9 +401,20 @@ impl Process {
     }
 
     /// The user namespace that guards the process's memory, if that may not
-    /// be dumped.
+    /// be dumped. It goes on guarding what is left of the process once the
+    /// memory is gone.
     pub(super) fn guard(&self) -> Option<UserNs> {
-        (!self.dumpable()).then(|| self.program_ns.lock().clone())
+        match self.memory() {
+            Some(mm) => mm.guard(),
+            None => self.last_guard.lock().clone(),
+        }
+    }
+
+    /// Keeps the guard of `mm`, which a thread is about to let go of.
+    pub(super) fn keep_guard(&self, mm: &Mm) {
+        let guard = mm.guard();
+        let old = core::mem::replace(&mut *self.last_guard.lock(), guard);
+        drop(old);
     }
 
     /// Whether the calling thread may look into the process: its memory

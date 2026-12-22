@@ -247,7 +247,6 @@ pub fn clone(frame: &mut TrapFrame, mut args: CloneArgs) -> Result<Pid, Errno> {
             parent_execs,
             group: parent.group(),
             cred: cred.clone(),
-            program_ns: parent.program_ns.lock().clone(),
             personality: parent.personality(),
             is_native: parent.is_native(),
             rlimits: parent.rlimits.all(),
@@ -258,8 +257,6 @@ pub fn clone(frame: &mut TrapFrame, mut args: CloneArgs) -> Result<Pid, Errno> {
         child.state.lock().randomized = randomized;
         job::inherit(parent, &child);
         child.oom.inherit(&parent.oom);
-        // The death signal starts afresh.
-        child.controls.core.inherit(&parent.controls.core);
         (child, Some(family_parent))
     };
 

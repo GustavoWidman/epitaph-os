@@ -536,8 +536,10 @@ pub(super) fn read(pid: Pid, file: File, view: &PidNs, opener: &Cred) -> Result<
             Ok(comm)
         }
         File::CoreFilter => {
-            let filter = process(pid)?.controls.core.filter();
-            Ok(format!("{:08x}\n", filter.0).into_bytes())
+            let Some(mm) = process(pid)?.memory() else {
+                return Ok(Vec::new());
+            };
+            Ok(format!("{:08x}\n", mm.core.filter().0).into_bytes())
         }
         File::Mountinfo => Ok(mounts::info(&*mounts(pid)?, &root(pid)?).into_bytes()),
         File::Mounts => Ok(mounts::table(&*mounts(pid)?, &root(pid)?).into_bytes()),
@@ -654,7 +656,8 @@ pub(super) fn write(pid: Pid, file: File, data: &[u8], writing: Writing) -> Resu
         }),
         File::CoreFilter => {
             let filter = Filter::parse(data).ok_or(Errno::EINVAL)?;
-            process(pid)?.controls.core.set_filter(filter);
+            let mm = process(pid)?.memory().ok_or(Errno::ESRCH)?;
+            mm.core.set_filter(filter);
             Ok(())
         }
         File::OomScoreAdj => {

@@ -791,9 +791,9 @@ pub fn prctl(option: u32, [arg2, arg3, arg4, arg5]: [u64; 4]) -> Result {
             uaccess::write(arg2, &(signal as i32))?;
             Ok(0)
         }
-        PR_GET_DUMPABLE => Ok(controls.core.dumpable() as u64),
+        PR_GET_DUMPABLE => Ok(thread.thread().mm().core.dumpable() as u64),
         PR_SET_DUMPABLE => {
-            controls.core.set_dumpable(match arg2 {
+            thread.thread().mm().core.set_dumpable(match arg2 {
                 0 => Dumpable::No,
                 1 => Dumpable::ToUser,
                 _ => return Err(Errno::EINVAL),

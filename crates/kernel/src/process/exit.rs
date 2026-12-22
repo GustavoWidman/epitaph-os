@@ -75,6 +75,9 @@ pub fn exit_thread(status: ExitStatus) -> ! {
         }
         thread.seccomp.end();
         thread.finish_vfork();
+        if let Some(mm) = &mm {
+            process.keep_guard(mm);
+        }
         let released = thread.change_resources(|resources| {
             (
                 resources.mm.take(),

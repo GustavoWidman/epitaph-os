@@ -76,10 +76,6 @@ pub fn execve(
         let _ = signal::send_process(process, signal::info(Signal::SIGKILL, SI_KERNEL));
         return Err(Errno::EPERM);
     }
-    let dumpable = readable && !gained && old.euid == old.uid && old.egid == old.gid;
-    if !dumpable {
-        process.controls.core.guard();
-    }
     if gained || secure {
         process.controls.death_signal.store(0, Ordering::Relaxed);
         thread
@@ -90,12 +86,6 @@ pub fn execve(
         let own = Arc::new(thread.fs().fork());
         drop(thread.change_resources(|resources| resources.fs.replace(own)));
     }
-    if !readable {
-        *process.program_ns.lock() = UserNs::INITIAL;
-    }
-    thread.set_cred(cred);
-    thread.keyrings.lock().exec();
-    drop(seal);
     if secure {
         process.cap_stack_limit();
     }
@@ -112,23 +102,39 @@ pub fn execve(
     if robust_list != 0 {
         futex::leave_robust(&thread.mm(), thread.shown_tid() as u32, robust_list);
     }
-    let mm = Mm::new(image.address_space);
+    // Who may not read the program may not either through a namespace of
+    // their own.
+    let owner = match readable {
+        true => old.user_ns.clone(),
+        false => UserNs::INITIAL,
+    };
+    let mm = Mm::new(image.address_space, owner);
+    if let Some(old) = thread.live_mm() {
+        mm.core.inherit(&old.core);
+    }
+    // The old memory may be another process's too, for which nothing
+    // changes. So the new one is guarded before it is there to be seen, and
+    // the privileges come after it.
+    let dumpable = readable && !gained && old.euid == old.uid && old.egid == old.gid;
+    if !dumpable {
+        mm.core.guard();
+    }
     mm.activate();
-    if let Some(old) = thread.change_resources(|resources| resources.mm.replace(ThreadMm::new(mm)))
-    {
+    let new = ThreadMm::new(mm.clone());
+    if let Some(old) = thread.change_resources(|resources| resources.mm.replace(new)) {
         process.leave_memory(&old);
     }
+    thread.set_cred(cred);
+    thread.keyrings.lock().exec();
+    drop(seal);
     thread
         .own_files(|files| Ok(files.fork()))
         .expect("no descriptor ceiling");
     process.state.lock().randomized = randomized;
     thread.files().close_on_exec();
     // Not before what the old program kept to itself is gone.
-    if readable {
-        *process.program_ns.lock() = thread.cred().user_ns.clone();
-    }
     if dumpable {
-        process.controls.core.set_dumpable(Dumpable::ToUser);
+        mm.core.set_dumpable(Dumpable::ToUser);
     }
     let personality = image.personality as u8;
     process.personality.store(personality, Ordering::Relaxed);

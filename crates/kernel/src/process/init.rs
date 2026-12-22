@@ -6,7 +6,7 @@ use alloc::{
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use abi::{Errno, OpenFlags, AT_FDCWD};
-use cred::{Cred, UserNs};
+use cred::Cred;
 use vfs::{Caller, FdTable, FsContext};
 
 use super::{
@@ -87,7 +87,6 @@ pub(crate) fn orphan(
             sid: pid,
         },
         cred: Arc::new(Cred::root()),
-        program_ns: UserNs::INITIAL,
         personality: exec::HOST_PERSONALITY,
         is_native: false,
         rlimits: limits::default_limits(),

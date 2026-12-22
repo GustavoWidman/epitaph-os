@@ -119,16 +119,21 @@ impl Target {
         }
         if request & CORE != 0 {
             use crate::process::coredump::Dumpable;
-            let core = &process.controls.core;
-            let cause = matches!(self, Target::Process(_))
-                .then(|| core.cause())
-                .flatten();
+            let told = &process.controls.dumped;
+            let is_process = matches!(self, Target::Process(_));
+            let cause = is_process.then(|| told.cause()).flatten();
+            // The dump goes on being what it was once the memory is gone.
+            let dumpable = match cause {
+                Some(_) => told.dumpable(),
+                None => process.memory().map(|mm| mm.core.dumpable()),
+            };
             if info.mask & PID != 0 || cause.is_some() {
                 info.mask |= CORE;
-                info.coredump_mask = match core.dumpable() {
-                    Dumpable::No => 2,
-                    Dumpable::ToUser => 4,
-                    Dumpable::ToRoot => 8,
+                info.coredump_mask = match dumpable {
+                    Some(Dumpable::No) => 2,
+                    Some(Dumpable::ToUser) => 4,
+                    Some(Dumpable::ToRoot) => 8,
+                    None => 0,
                 };
                 if let Some((signal, code)) = cause {
                     info.mask |= SIGNAL | CODE;
