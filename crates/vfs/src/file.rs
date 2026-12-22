@@ -22,7 +22,7 @@ use crate::path::{Path, STATX_ATTRS_KNOWN, STATX_BASIC_STATS};
 use crate::xattr::SocketXattrs;
 use crate::{
     Access, Cred, Dev, DirectIo, Errno, FileType, Inode, Metadata, Result, SetAttr, SleepyMutex,
-    TimeSet, Told, WriteAt, PAGE_SIZE,
+    TimeSet, Told, WriteAt, WriteErrors, PAGE_SIZE,
 };
 
 /// Appends the next bytes that a program writes to a buffer, which has room
@@ -557,6 +557,8 @@ pub struct OpenFile {
     backing: Option<Arc<dyn Inode>>,
     /// What it was told of data the file lost.
     told: Told,
+    /// What it was told of data that any file of the filesystem lost.
+    filesystem_told: Told,
 }
 
 /// What a write as `flags` say makes durable before it returns: with
@@ -755,6 +757,11 @@ impl OpenFile {
             told: path
                 .as_ref()
                 .map(|path| path.inode().told())
+                .unwrap_or_default(),
+            filesystem_told: path
+                .as_ref()
+                .and_then(|path| path.filesystem().lost())
+                .map(WriteErrors::told)
                 .unwrap_or_default(),
             path,
             io,
@@ -1323,6 +1330,22 @@ impl OpenFile {
     pub fn fsync(&self, datasync: bool) -> Result<()> {
         let path = self.path.as_ref().ok_or(Errno::EINVAL)?;
         path.inode().fsync_told(datasync, &self.told)
+    }
+
+    /// Makes the filesystem that the file is in durable. Data that any of its
+    /// files lost fails this once for each description that was open. A file
+    /// of no filesystem has nothing to do.
+    pub fn sync_filesystem(&self) -> Result<()> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let filesystem = path.filesystem();
+        let synced = filesystem.sync();
+        let lost = filesystem.lost();
+        match lost.is_some_and(|lost| lost.tell(&self.filesystem_told)) {
+            true => synced.and(Err(Errno::EIO)),
+            false => synced,
+        }
     }
 
     /// Makes a write durable before it returns when its flags ask.

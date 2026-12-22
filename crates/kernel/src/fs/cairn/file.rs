@@ -431,6 +431,7 @@ impl Node {
         if result.is_err() && !again {
             *self.mtime.lock() = None;
             self.lost.record();
+            self.shared.lost.record();
         }
         self.unlisted();
         result

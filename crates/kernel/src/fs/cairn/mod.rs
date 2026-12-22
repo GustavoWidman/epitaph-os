@@ -46,7 +46,7 @@ use core::{
 
 use abi::Errno;
 use cairn::{Error, Promise, Volume};
-use vfs::{Dev, FileSystem, FsStats, Handle, Inode, TrimRange, PAGE_SIZE};
+use vfs::{Dev, FileSystem, FsStats, Handle, Inode, TrimRange, WriteErrors, PAGE_SIZE};
 
 use super::{
     caches::{dirty_and_dirtyable, make_room},
@@ -145,6 +145,8 @@ struct Shared {
     /// The device name `mount` was given, for `/proc/mounts`.
     source: String,
     read_only: AtomicBool,
+    /// The writebacks of any file that lost data, for `syncfs`.
+    lost: WriteErrors,
     /// Whether it is about to become read-only. It takes no change any more,
     /// but commits and writebacks go on until the last checkpoint is done.
     closing: AtomicBool,
@@ -988,6 +990,7 @@ fn start(
         clock: Clock::new(),
         source,
         read_only: AtomicBool::new(read_only),
+        lost: WriteErrors::default(),
         closing: AtomicBool::new(false),
         walking: Mutex::new(()),
         committing: Mutex::new(()),
@@ -1127,6 +1130,10 @@ impl FileSystem for CairnFs {
 
     fn sync(&self) -> vfs::Result<()> {
         self.shared.sync()
+    }
+
+    fn lost(&self) -> Option<&WriteErrors> {
+        Some(&self.shared.lost)
     }
 
     fn may_trim(&self) -> vfs::Result<()> {

@@ -15,6 +15,7 @@ use crate::names::Known;
 use crate::tag::Tag;
 use crate::{
     Access, Acl, AclKind, Acls, Cred, Errno, FileOps, MountNs, Page, Path, Result, Told, Watcher,
+    WriteErrors,
 };
 
 pub const S_ISUID: u32 = 0o4000;
@@ -1257,6 +1258,12 @@ pub trait FileSystem: Send + Sync {
     /// and makes it durable, as `sync` and `syncfs` ask.
     fn sync(&self) -> Result<()> {
         Ok(())
+    }
+
+    /// The writes of the data of any of its files that failed, if it counts
+    /// them, for `syncfs` to tell.
+    fn lost(&self) -> Option<&WriteErrors> {
+        None
     }
 
     /// Whether [`FileSystem::trim`] can do anything: `ENOTTY` for a

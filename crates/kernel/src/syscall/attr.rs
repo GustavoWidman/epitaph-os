@@ -316,9 +316,11 @@ pub(crate) fn sync_file(file: &OpenFile, datasync: bool) -> Result {
 
 /// `syncfs`: makes everything the filesystem of `fd` holds durable.
 pub fn syncfs(fd: i32) -> Result {
-    if let Some(location) = file(fd)?.path() {
-        location.filesystem().sync()?;
+    let file = file(fd)?;
+    if file.is_path_only() {
+        return Err(Errno::EBADF);
     }
+    file.sync_filesystem()?;
     Ok(0)
 }
 
