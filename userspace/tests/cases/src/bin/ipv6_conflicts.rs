@@ -84,5 +84,6 @@ fn main() {
     eventually("IPv6 disabled", || {
         m.get("ipv6/conf/lan/disable_ipv6") == "1"
     });
-    assert!(ipv6_addresses(&m, "lan").is_empty());
+    // Linux has the setting first and takes the addresses away after it.
+    eventually("no addresses", || ipv6_addresses(&m, "lan").is_empty());
 }

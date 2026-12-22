@@ -21,6 +21,8 @@ use crate::raw::{call, Sys};
 const IFA_FLAGS: u16 = 8;
 /// An address that is usable at once.
 const IFA_F_NODAD: u32 = 0x2;
+/// An address that may be another machine's as well.
+const IFA_F_TENTATIVE: u32 = 0x40;
 pub const IFLA_LINK: u16 = 5;
 pub const IFLA_MASTER: u16 = 10;
 pub const IFLA_LINKINFO: u16 = 18;
@@ -399,6 +401,28 @@ pub fn ipv6_addresses(machine: &Machine, name: &str) -> Vec<(Ipv6Addr, u32)> {
             (bytes.into(), flags)
         })
         .collect()
+}
+
+/// Whether interface `name` has `count` IPv6 addresses or more, each with all
+/// that comes with it. A worker of Linux finishes an address after the call that adds it,
+/// also one that is not probed for: it takes the tentative flag away, tells the
+/// listeners, adds the local route and joins the anycast group of a router.
+/// A setting that changes meanwhile finds the address half done.
+pub fn ipv6_ready(machine: &Machine, name: &str, count: usize) -> bool {
+    let addresses = ipv6_addresses(machine, name);
+    let mut body = route_dump();
+    body[0] = AF_INET6 as u8;
+    let request = Request::new(RTM_GETROUTE, NLM_F_DUMP, 34, &body);
+    let routes = dump(&machine.netlink, request, RTM_NEWROUTE, 34);
+    let local: Vec<_> = routes
+        .iter()
+        .filter(|route| route.body[7] == RTN_LOCAL)
+        .filter_map(|route| route.attr(12, RTA_DST))
+        .collect();
+    let ready = |(address, flags): &(Ipv6Addr, u32)| {
+        flags & IFA_F_TENTATIVE == 0 && local.contains(&address.octets().to_vec())
+    };
+    addresses.len() >= count && addresses.iter().all(ready)
 }
 
 /// Waits until `done`, for a few seconds at most.
