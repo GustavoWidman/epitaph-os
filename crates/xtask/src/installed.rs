@@ -31,6 +31,12 @@ const BROKEN: &str = r#"derivation {
 }
 "#;
 
+/// The generations that do not evaluate, with what the message has.
+const REFUSED: [(&str, &str); 2] = [
+    ("unusable", "Epitaph's half is unusable"),
+    ("limited", "configurationLimit"),
+];
+
 pub(crate) fn disk_path(target: Target) -> PathBuf {
     build_dir(target).join("nixos-installed.img")
 }
@@ -81,7 +87,9 @@ pub(crate) fn build(target: Target, flavor: Flavor) -> Result<(), String> {
         &initrd,
     ];
     let systems = nix_store::build_with(&[&arguments[..], &["systems"]].concat())?;
-    refuses(&arguments)?;
+    for (generation, reason) in REFUSED {
+        refuses(&arguments, generation, reason)?;
+    }
     names_the_unsupported(&arguments)?;
 
     let mut tree = Tree::new();
@@ -183,14 +191,14 @@ fn add(dir: &Path) -> Result<String, String> {
     }
 }
 
-/// A generation whose half for Epitaph does not evaluate is none at all:
-/// nixos-rebuild ends before it changes the machine.
-fn refuses(arguments: &[&str]) -> Result<(), String> {
-    let output = eval(arguments, &["unusable.drvPath"])?;
+/// A generation that does not evaluate is none at all: nixos-rebuild ends
+/// before it changes the machine.
+fn refuses(arguments: &[&str], generation: &str, reason: &str) -> Result<(), String> {
+    let output = eval(arguments, &[&format!("{generation}.drvPath")])?;
     let said = String::from_utf8_lossy(&output.stderr);
-    if output.status.success() || !said.contains("Epitaph's half is unusable") {
+    if output.status.success() || !said.contains(reason) {
         return Err(format!(
-            "a generation with an unusable half for Epitaph evaluated: {said}"
+            "the generation {generation} was not refused with `{reason}`: {said}"
         ));
     }
     Ok(())

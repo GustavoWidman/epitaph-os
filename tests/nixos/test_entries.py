@@ -28,6 +28,7 @@ class Machine(entries.Machine):
         self.oneshot = None
         self.room = 1 << 30
         (root / "boot/l").write_bytes(bytes(300))
+        (root / "boot/i").write_bytes(bytes(200))
         self.generations = []
 
     def set_oneshot(self, entry):
@@ -57,7 +58,7 @@ class Machine(entries.Machine):
         number = len(self.generations)
         (self.entries / f"nixos-{name}.conf").write_text(
             f"title NixOS (Generation {number})\nversion {number}\n"
-            f"linux /l\noptions init={system}/init quiet\nsort-key nixos\n"
+            f"linux /l\ninitrd /i\noptions init={system}/init quiet\nsort-key nixos\n"
         )
         return system
 
@@ -548,12 +549,18 @@ class Entries(unittest.TestCase):
     def test_no_room(self):
         machine = self.machine
         self.proven()
-        machine.room = entries.SLACK
         two = machine.generation("two", kernel="other")
         machine.nixos(two)
+        # The next kernel and initrd of NixOS have to fit as well.
+        machine.room = entries.SLACK + len("other") + 499
         with self.assertRaises(entries.Problem):
             entries.install(machine, two)
         self.assertNixos(machine.start(), "one")
+        machine.start()
+        machine.room += 1
+        machine.switch(two)
+        self.assertEqual(machine.start(), self.epitaph())
+        machine.room = 0
         # An older generation without room does not stop the switch.
         machine.switch("/nix/store/one")
         self.assertEqual(machine.start(), self.epitaph())

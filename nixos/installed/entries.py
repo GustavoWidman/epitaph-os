@@ -210,8 +210,10 @@ def select(machine, **entries):
 class Generation:
     """A system with an Epitaph half, by the entry that NixOS gave it."""
 
-    def __init__(self, machine, system, fields):
+    def __init__(self, machine, system, fields, room):
         self.system = system
+        # What the kernel and the initrds of its NixOS half take on the ESP.
+        self.room = room
         spec = json.loads(machine.path(f"{system}/epitaph-boot.json").read_text())
         self.sources, names = {}, {}
         for kind, suffix in [("loader", "efi"), ("kernel", "elf"), ("initramfs", "cpio")]:
@@ -276,14 +278,17 @@ def installed(machine):
         fields = {k: v for k, _, v in (line.partition(" ") for line in lines)}
         init = re.search(r"(?:^| )init=(\S+)/init(?: |$)", fields.get("options", ""))
         if init:
-            found[init[1]] = fields | {"id": path.name}
+            files = [l.split(" ", 1)[1] for l in lines if l.startswith(("linux ", "initrd "))]
+            files = [machine.esp / name.lstrip("/") for name in files]
+            room = sum(file.stat().st_size for file in files if file.exists())
+            found[init[1]] = fields | {"id": path.name, "room": room}
     return found
 
 
 def generations(machine, own):
     """Those of the systems that have an Epitaph half."""
     return {
-        system: Generation(machine, system, fields)
+        system: Generation(machine, system, fields, fields["room"])
         for system, fields in own.items()
         if machine.path(f"{system}/epitaph-boot.json").exists()
     }
@@ -362,7 +367,7 @@ def install(machine, system):
     present = {path.name for path in machine.files.iterdir()}
     if last and last.text:
         try:
-            fill(machine, last.title, last.sources, present)
+            fill(machine, last.title, last.sources, present, 0)
             path = machine.entries / last.entry
             if not path.exists() or path.read_bytes() != last.text:
                 path.unlink(missing_ok=True)
@@ -377,7 +382,8 @@ def install(machine, system):
     others = [generation for generation in found.values() if generation is not chosen]
     for generation in [chosen, *others]:
         try:
-            fill(machine, generation.system, generation.sources, present)
+            # A next generation of NixOS has to fit as well.
+            fill(machine, generation.system, generation.sources, present, chosen.room)
         except Problem as problem:
             if generation is chosen:
                 raise Problem(f"{problem}; the machine starts NixOS") from None
@@ -394,13 +400,14 @@ def install(machine, system):
     start(machine, chosen.entry)
 
 
-def fill(machine, what, sources, present):
-    """Copies the files that are not `present`, if there is room for all."""
+def fill(machine, what, sources, present, spare):
+    """Copies the files that are not `present`, and leaves `spare` bytes."""
     missing = {name: source for name, source in sources.items() if name not in present}
-    need = sum(source.stat().st_size for source in missing.values()) + SLACK
+    need = sum(source.stat().st_size for source in missing.values()) + SLACK + spare
     if missing and need > machine.free():
+        beside = " beside a next kernel of NixOS" if spare else ""
         raise Problem(
-            f"{machine.esp} has no room for the {need} bytes of {what}"
+            f"{machine.esp} has no room for {what}{beside}, {need} bytes with {machine.free()} free"
         )
     for name, source in missing.items():
         copy(source, machine.files / name)

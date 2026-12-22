@@ -184,6 +184,12 @@ rec {
     });
   };
 
+  # A switch would have no entry of NixOS for a moment.
+  limited = machine "limited" {
+    imports = [ installed ];
+    boot.loader.systemd-boot.configurationLimit = 1;
+  };
+
   # The machines of which the module says something else than it should.
   unsupported = import ./unsupported.nix {
     eval = modules: epitaph.lib.nixos {
