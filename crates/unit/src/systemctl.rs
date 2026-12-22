@@ -268,8 +268,8 @@ fn absent(arguments: &[String]) -> Option<&'static str> {
     Some(match words(arguments).next()? {
         "freeze" | "thaw" => "freeze",
         "bind" | "mount-image" => "mounts into a running unit",
-        "log-level" | "service-log-level" => "log level to read or set",
-        "log-target" | "service-log-target" => "log target to read or set",
+        "log-level" => "log level to read or set",
+        "log-target" => "log target to read or set",
         "service-watchdogs" => "switch for the watchdogs of services",
         "enqueue-marked" => "units marked for a restart",
         "kill" if given("--kill-value") => "value to send with a signal",
