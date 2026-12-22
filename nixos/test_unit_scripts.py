@@ -572,7 +572,7 @@ esac
                 else:
                     errors = bytearray()
                     out, status = run_program(program, env, errors, cwd, STDIN)
-                markers = (b"ignored null byte", b"integer expected", b"missing/file:", b"division by 0",
+                markers = (b"Argument list too long", b"ignored null byte", b"integer expected", b"missing/file:", b"division by 0",
                            b"numeric argument required")
                 if expanded or generated:
                     markers += (b"unbound variable", b"ambiguous redirect", b"binary operator expected",
@@ -765,6 +765,20 @@ esac
               for op in ("=", "!=", "-eq", "-ne", "-ge", "-gt", "-lt", "-le")
               for operand in (["$x"] if op in ("=", "!=") else ["7", "-3"])],
             'x=$(echo); [ -z "$x" ] && echo empty; [[ -n $x ]] || echo empty',
+        ])
+
+    def test_commands_that_do_not_run(self):
+        # An argument longer than the kernel accepts.
+        long = 'l=$(tool long); '
+        self.differential(long + body for body in [
+            'tool "$l" || echo "caught $?"; echo next', 'tool "$l"; echo no', 'set +e; tool "$l"; echo "next $?"',
+            'if tool "$l"; then echo no; else echo "else $?"; fi', '! tool "$l"; echo next', 'tool "$l" && echo no; echo "next $?"',
+            'l=$l tool ok || echo "caught $?"', 'y=$(tool "$l") || echo "caught $?"', '(tool "$l"; echo no) || echo "caught $?"',
+            'tool "$l" | tool copy; echo "next $?"', 'set -o pipefail; tool "$l" | tool copy || echo "caught $?"',
+            'tool "$l" 2>out || echo "caught $?"', 'exec tool "$l"', 'exec tool "$l" || echo no',
+            '(exec tool "$l") || echo "caught $?"', 'trap \'echo "trap $?"\' EXIT; tool "$l"',
+            'trap \'echo "trap $?"\' EXIT; exec tool "$l"', 'set +e; trap \'echo "error $?"\' ERR; tool "$l"; echo next',
+            'f() { tool "$l"; return 3; }; f || echo "caught $?"', 'while tool "$l"; do echo no; done; echo next',
         ])
 
     def test_byte_paths(self):
