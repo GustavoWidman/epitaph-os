@@ -333,6 +333,8 @@ impl Workers {
     fn serve(&self, class: Class) {
         let me = current();
         while let Some(item) = self.next(class, me.task()) {
+            // Nothing is held here, and what stops the job ends the wait.
+            sched::stop_if_starved(|| false);
             me.thread().adopt(&item.identity);
             item.job.clone().perform();
             me.thread().shed();

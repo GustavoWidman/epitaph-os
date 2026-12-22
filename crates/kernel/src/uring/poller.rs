@@ -140,6 +140,8 @@ impl Poller {
     fn serve(&self) {
         let mut last = time::now();
         while !self.is_gone() {
+            // Nothing is in hand here. `stop` wakes the thread.
+            sched::stop_if_starved(|| self.is_gone());
             // Before the look at what there is to do.
             store_first(&self.is_called, false);
             if self.work() {

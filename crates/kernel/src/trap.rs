@@ -2,8 +2,6 @@
 //! calls, page faults, fatal exceptions, and the work on the way back:
 //! rescheduling and signals.
 
-use core::sync::atomic::Ordering;
-
 use abi::Signal;
 
 use crate::{
@@ -13,7 +11,6 @@ use crate::{
         user::{Access, Fault},
         VirtAddr, USER_END,
     },
-    percpu,
     process::{
         self, rseq,
         signal::{self, Restart, BUS_ADRERR, SEGV_ACCERR, SEGV_MAPERR},
@@ -80,17 +77,18 @@ pub(crate) fn return_to_user(frame: &mut TrapFrame) {
 }
 
 /// The last steps before user mode: switches away while the time slice is
-/// over, takes signals and restarts an interrupted system call, and
-/// returns with interrupts masked so nothing new can come up before the
-/// return. `from_call` says that the thread leaves a system call.
+/// over, stops while the task's groups have no time left, takes signals and
+/// restarts an interrupted system call, and returns with interrupts masked so
+/// nothing new can come up before the return. `from_call` says that the thread
+/// leaves a system call.
 fn exit_to_user(frame: &mut TrapFrame, mut restart: Option<Restart>, mut from_call: bool) {
     // A restartable section of code makes no system calls.
     let from_code = !from_call;
     loop {
         CurrentArch::cpu().disable_interrupts();
-        if percpu::this().need_resched.load(Ordering::Relaxed) {
+        if sched::is_wanted_back() {
             CurrentArch::cpu().enable_interrupts();
-            sched::reschedule_if_needed();
+            sched::before_user_mode();
             continue;
         }
         let notified = sched::with_current(|task| {
