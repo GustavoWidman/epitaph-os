@@ -161,10 +161,15 @@ runs() {
     test ! -s /tmp/failed
     systemctl is-active sshd nginx dhcpcd nscd dbus systemd-logind systemd-udevd multi-user.target
     admin cat /etc/test-generation | grep -qx "$1"
-    # All that was up before still is, but for what only Epitaph has.
+    # All that was up before is up again, but for what only Epitaph has. The
+    # switch does not wait until epitaph-confirm has passed its checks.
     only='^$'
     [ "$1" != plain ] || only='^(epitaph-confirm|epitaph-watch|nftables|register-nix-paths|systemd-tmpfiles-setup.*)\.service$'
-    up | comm -13 - /run/up | { grep -Ev -e "$only" || :; } | tee /tmp/missing
+    for _ in $(seq 100); do
+        up | comm -13 - /run/up | { grep -Ev -e "$only" || :; } | tee /tmp/missing
+        [ -s /tmp/missing ] || break
+        sleep 0.2
+    done
     test ! -s /tmp/missing
     # The firewall is that of the generation, and no other is left.
     nft list tables
