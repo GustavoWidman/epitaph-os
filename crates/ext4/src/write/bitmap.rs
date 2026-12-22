@@ -175,14 +175,18 @@ impl<S: BlockSource> Filesystem<S> {
         Ok(())
     }
 
-    /// Recomputes the bitmap checksums group `group`'s descriptor holds,
-    /// then its own checksum.
+    /// Recomputes the checksums that group `group`'s descriptor holds of
+    /// the bitmaps the running transaction has, then its own. The checksum
+    /// of any other bitmap still holds, so nothing is read from the disk.
     pub(crate) fn update_bitmap_checksums(&mut self, group: u32) -> Result<(), Error> {
         let Some(seed) = self.sb.csum_seed else {
             return Ok(());
         };
         let g = self.group(group)?;
-        let block_sum = if g.flags & BG_BLOCK_UNINIT == 0 {
+        let blocks = &self.state()?.txn.blocks;
+        let has_blocks = blocks.contains_key(&g.block_bitmap);
+        let has_inodes = blocks.contains_key(&g.inode_bitmap);
+        let block_sum = if has_blocks && g.flags & BG_BLOCK_UNINIT == 0 {
             let bitmap = self.read_block(g.block_bitmap)?;
             Some(crc32c(
                 seed,
@@ -191,7 +195,7 @@ impl<S: BlockSource> Filesystem<S> {
         } else {
             None
         };
-        let inode_sum = if g.flags & BG_INODE_UNINIT == 0 {
+        let inode_sum = if has_inodes && g.flags & BG_INODE_UNINIT == 0 {
             let bitmap = self.read_block(g.inode_bitmap)?;
             Some(crc32c(
                 seed,
