@@ -1022,6 +1022,44 @@ fn restarts_stop_at_the_start_limit() {
 }
 
 #[test]
+fn only_restarts_of_its_own_count() {
+    let mut world = started("ExecStart=/daemon\nRestart=always\nRestartSec=5");
+    world.request(Request::Restart, "a.service", JobMode::Replace);
+    assert_eq!(world.state("a.service"), "active (running)");
+    assert_eq!(world.last_result(), Some(JobResult::Done));
+    assert_eq!(world.property("a.service", "NRestarts"), "0");
+
+    world.exit("a.service", Exit::SUCCESS);
+    assert_eq!(world.state("a.service"), "activating (auto-restart)");
+    assert_eq!(world.property("a.service", "NRestarts"), "0");
+    world.pass(5.0);
+    assert_eq!(world.state("a.service"), "active (running)");
+    assert_eq!(world.property("a.service", "NRestarts"), "1");
+
+    // A start only hurries it up, a restart begins anew.
+    world.exit("a.service", Exit::SUCCESS);
+    world.start("a.service");
+    assert_eq!(world.state("a.service"), "active (running)");
+    assert_eq!(world.property("a.service", "NRestarts"), "2");
+    world.exit("a.service", Exit::SUCCESS);
+    world.request(Request::Restart, "a.service", JobMode::Replace);
+    assert_eq!(world.state("a.service"), "active (running)");
+    assert_eq!(world.property("a.service", "NRestarts"), "0");
+    world.assert_idle();
+}
+
+#[test]
+fn a_restart_keeps_the_runtime_directory_if_told_to() {
+    let settings = "ExecStart=/daemon\nRuntimeDirectory=a\nRuntimeDirectoryPreserve=restart";
+    let mut world = started(settings);
+    world.request(Request::Restart, "a.service", JobMode::Replace);
+    assert_eq!(world.state("a.service"), "active (running)");
+    assert_eq!(world.removed, [""; 0]);
+    world.stop("a.service");
+    assert_eq!(world.removed, ["a"]);
+}
+
+#[test]
 fn the_start_limit_forgets() {
     let mut world = started("ExecStart=/false\nRestart=on-failure\nRestartSec=4");
     world.pass(100.0);

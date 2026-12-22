@@ -102,10 +102,13 @@ pub(super) struct ServiceState {
     bus_owned: bool,
     bus_grace: Option<Usec>,
     pub restarts: u32,
-    /// A `systemctl stop` is not undone by `Restart=`.
+    /// A `systemctl stop` is not undone by `Restart=`, and a `systemctl
+    /// restart` not done twice.
     stopped_on_purpose: bool,
     /// A restart is due, so this failure is not the last word.
     restart_due: bool,
+    /// The job for that restart is there.
+    restart_queued: bool,
     ready: bool,
     pub status: Option<String>,
     /// The connection an `Accept=yes` instance serves.
@@ -393,10 +396,11 @@ impl<F: Files> Manager<F> {
     pub(super) fn service_start(&mut self, unit: UnitId) {
         let watchdog = self.service(unit).watchdog;
         let state = self.service_state_mut(unit);
-        let restarts = if state.restart_due || state.phase == Phase::AutoRestart {
-            state.restarts
-        } else {
-            0
+        let restarts = match state.phase {
+            _ if state.restart_queued && state.restart_due => state.restarts,
+            // Somebody would not wait for it.
+            Phase::AutoRestart => state.restarts + 1,
+            _ => 0,
         };
         let connection = state.connection.take();
         *state = ServiceState {
@@ -694,13 +698,11 @@ impl<F: Files> Manager<F> {
     pub(super) fn service_stop(&mut self, unit: UnitId) {
         let restarting = self.is_restarting(unit);
         let state = self.service_state_mut(unit);
-        if !restarting {
-            state.stopped_on_purpose = true;
-        }
+        state.stopped_on_purpose = true;
         match state.phase {
             Phase::AutoRestart => {
                 let outcome = state.outcome;
-                state.restart_due = restarting;
+                state.restart_due = restarting && state.restart_queued;
                 let phase = if outcome == Outcome::Success || restarting {
                     Phase::Dead
                 } else {
@@ -869,7 +871,7 @@ impl<F: Files> Manager<F> {
         let service = self.service(unit);
         let exec = service.exec.clone();
         let keeps_descriptors = service.fd_store_preserve || service.fd_store_max == 0;
-        self.release(unit, &exec, restart);
+        self.release(unit, &exec, restart || self.is_restarting(unit));
         if !restart && !self.is_restarting(unit) && !keeps_descriptors {
             let name = self.name(unit);
             self.actions.push(Action::ForgetDescriptors { name });
@@ -879,7 +881,6 @@ impl<F: Files> Manager<F> {
             return;
         }
         let delay = self.service(unit).delay(self.service_state(unit).restarts);
-        self.service_state_mut(unit).restarts += 1;
         self.set_phase(unit, Phase::AutoRestart, INFINITY);
         self.service_state_mut(unit).deadline = Some(now.saturating_add(delay));
     }
@@ -1468,7 +1469,10 @@ impl<F: Files> Manager<F> {
                     .job
                     .is_some_and(|job| self.jobs[&job].kind == JobKind::Stop);
                 if !stopping {
-                    let count = self.service_state(unit).restarts;
+                    let state = self.service_state_mut(unit);
+                    state.restarts += 1;
+                    state.restart_queued = true;
+                    let count = state.restarts;
                     self.log_unit(
                         unit,
                         5,

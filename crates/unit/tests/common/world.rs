@@ -69,6 +69,8 @@ pub struct World {
     /// Units whose limits were set apart from starting a process.
     pub limited: Vec<(String, Resources)>,
     pub released: Vec<String>,
+    /// Directories removed with them.
+    pub removed: Vec<String>,
     /// Units whose stored descriptors were closed.
     pub forgotten: Vec<String>,
     /// Encoded `io.systemd.ManagedOOM` update frames emitted by the manager.
@@ -121,6 +123,7 @@ impl World {
             system: Vec::new(),
             limited: Vec::new(),
             released: Vec::new(),
+            removed: Vec::new(),
             forgotten: Vec::new(),
             managed_oom_updates: Vec::new(),
             signals: Vec::new(),
@@ -246,7 +249,11 @@ impl World {
                 })
             }
             Action::Limit(group) => self.limited.push((group.name.to_string(), group.resources)),
-            Action::Release { name, .. } => self.released.push(name.to_string()),
+            Action::Release { name, directories } => {
+                self.released.push(name.to_string());
+                let paths = directories.into_iter().map(|(_, path)| path.to_string());
+                self.removed.extend(paths);
+            }
             Action::Listen { unit, name, .. } => {
                 self.listening.push(name.to_string());
                 return Some(Event::Listening {
