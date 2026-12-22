@@ -9,6 +9,7 @@ mod lanes;
 mod long;
 mod memory;
 mod saturating;
+mod shifts;
 mod vector;
 use elements::structures;
 use integer::{add_sub, bitfield, extend, logical, shifted};
