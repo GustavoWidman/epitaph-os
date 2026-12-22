@@ -124,7 +124,7 @@ impl<F: Files> Manager<F> {
     pub(super) fn abandon(&mut self, name: &Name) -> Result<(), Refusal> {
         let unit = self
             .find(name)
-            .ok_or_else(|| Refusal::NoSuchUnit(name.clone()))?;
+            .ok_or_else(|| Refusal::NotLoaded(name.clone()))?;
         let State::Scope(state) = &self.units[unit].state else {
             return Err(Refusal::InvalidArgs("Unit is not a scope."));
         };

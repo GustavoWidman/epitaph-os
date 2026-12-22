@@ -7,7 +7,10 @@ use crate::name::Name;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refusal {
+    /// It has no file.
     NoSuchUnit(Name),
+    /// The manager does not know it, or it has no file and does not run.
+    NotLoaded(Name),
     ScopeNotRunning(Name),
     AttachFailed(String),
     LoadFailed(String),
@@ -31,7 +34,7 @@ pub enum Refusal {
 impl Refusal {
     pub fn error(&self) -> Error {
         match self {
-            Self::NoSuchUnit(_) => Error::NoSuchUnit,
+            Self::NoSuchUnit(_) | Self::NotLoaded(_) => Error::NoSuchUnit,
             Self::ScopeNotRunning(_) => Error::ScopeNotRunning,
             Self::AttachFailed(_) => Error::Failed,
             Self::LoadFailed(_) => Error::LoadFailed,
@@ -57,7 +60,9 @@ impl Refusal {
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoSuchUnit(name) => write!(f, "{name} not found"),
+            // Programs such as podman look for these texts of systemd's.
+            Self::NoSuchUnit(name) => write!(f, "Unit {name} not found."),
+            Self::NotLoaded(name) => write!(f, "Unit {name} not loaded."),
             Self::ScopeNotRunning(name) => {
                 write!(f, "Scope {name} is not running, cannot abandon.")
             }
@@ -65,7 +70,7 @@ impl fmt::Display for Refusal {
                 write!(f, "Failed to attach processes to control group: {text}")
             }
             Self::BadUnitSetting(name, problem) => write!(f, "{name} cannot be used: {problem}"),
-            Self::Masked(name) => write!(f, "{name} is masked"),
+            Self::Masked(name) => write!(f, "Unit {name} is masked."),
             Self::OnlyByDependency => f.write_str("it may be requested by dependency only"),
             Self::NoIsolation => f.write_str("it may not be isolated"),
             Self::Destructive(name, kind) => {

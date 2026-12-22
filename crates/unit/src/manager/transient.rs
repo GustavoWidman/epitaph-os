@@ -120,8 +120,10 @@ impl<F: Files> Manager<F> {
     }
 
     pub(super) fn reference(&mut self, client: u64, name: &Name, add: bool) -> Result<(), Refusal> {
-        let id = self.unit(name);
-        self.validate_load(id, true)?;
+        let id = self.ask(name);
+        if add {
+            self.validate_load(id, true)?;
+        }
         let key = (id, client);
         if add {
             let count = self.references.entry(key).or_default();

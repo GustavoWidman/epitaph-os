@@ -17,13 +17,18 @@ impl<F: Files> Manager<F> {
     pub fn ask(&mut self, name: &Name) -> UnitId {
         let before = self.actions.len();
         let unit = self.look_up(name);
-        // What it depends on was loaded with it.
+        self.suspect_new(before);
+        unit
+    }
+
+    /// Has the units looked at that were loaded since there were `before`
+    /// actions: the one asked for and what it depends on.
+    pub(super) fn suspect_new(&mut self, before: usize) {
         for action in &self.actions[before..] {
             if let Action::UnitNew(name) = action {
                 self.suspects.extend(self.names.get(name));
             }
         }
-        unit
     }
 
     /// Whether nothing happens with a unit and nobody holds on to it.

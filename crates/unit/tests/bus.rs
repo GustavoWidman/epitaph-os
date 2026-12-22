@@ -1321,6 +1321,52 @@ mod calls {
     }
 
     #[test]
+    fn calls_about_units_that_are_not_there_say_so_as_systemd_does() {
+        let mut world = World::new(&[]);
+        world
+            .tree
+            .link("/etc/systemd/system/masked.service", "/dev/null");
+        let mode = || string("replace");
+        for (method, rest, text) in [
+            ("GetUnit", vec![], "Unit gone.service not loaded."),
+            ("StopUnit", vec![mode()], "Unit gone.service not loaded."),
+            (
+                "KillUnit",
+                vec![string("all"), I32(15)],
+                "Unit gone.service not loaded.",
+            ),
+            ("ResetFailedUnit", vec![], "Unit gone.service not loaded."),
+            ("UnrefUnit", vec![], "Unit gone.service not loaded."),
+            ("RefUnit", vec![], "Unit gone.service not found."),
+            ("StartUnit", vec![mode()], "Unit gone.service not found."),
+            ("ReloadUnit", vec![mode()], "Unit gone.service not found."),
+            ("RestartUnit", vec![mode()], "Unit gone.service not found."),
+            (
+                "TryRestartUnit",
+                vec![mode()],
+                "Unit gone.service not found.",
+            ),
+        ] {
+            let mut arguments = vec![string("gone.service")];
+            arguments.extend(rest);
+            let reply = answer(&mut world, manager(method, arguments));
+            assert_eq!(
+                reply.header.field(field::ERROR_NAME),
+                Some(&string(Error::NoSuchUnit.name())),
+                "{method}"
+            );
+            assert_eq!(reply.body, [string(text)], "{method}");
+            let left = world.manager.find(&Name::new("gone.service"));
+            assert_eq!(left, None, "{method}");
+        }
+        let start = manager("StartUnit", vec![string("masked.service"), mode()]);
+        assert_eq!(
+            answer(&mut world, start).body,
+            [string("Unit masked.service is masked.")]
+        );
+    }
+
+    #[test]
     fn late_stop_does_not_load_a_collected_scope_again() {
         let mut world = scope(vec![("Delegate", Bool(true))]);
         world.exit_pid(100, Exit::Status(0));
