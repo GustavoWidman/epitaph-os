@@ -402,6 +402,7 @@ impl<F: Files> Manager<F> {
     }
 
     pub(super) fn run_jobs(&mut self) {
+        self.thaw_for_shutdown();
         while let Some(id) = self.queue.pop_front() {
             self.run_job(id);
         }
@@ -429,7 +430,9 @@ impl<F: Files> Manager<F> {
             let job = self.jobs.get_mut(&id).expect("looked up above");
             job.kind = if up { JobKind::Reload } else { JobKind::Start };
         }
-        let result = match self.jobs[&id].kind {
+        let kind = self.jobs[&id].kind;
+        let result = match kind {
+            _ if self.held_by_freezer(unit, kind) => Err(JobResult::Frozen),
             JobKind::Start => self.start(unit),
             JobKind::VerifyActive => match self.active(unit) {
                 active if active.is_up() => Err(JobResult::Done),
@@ -450,6 +453,19 @@ impl<F: Files> Manager<F> {
             }
             Err(result) => self.finish_job(id, result),
         }
+    }
+
+    /// Whether the job would have to run or end processes of a frozen unit,
+    /// or start some where a slice keeps them from running.
+    fn held_by_freezer(&self, unit: UnitId, kind: JobKind) -> bool {
+        let active = self.active(unit);
+        let acts = match kind {
+            JobKind::Start => !active.is_up(),
+            JobKind::Stop | JobKind::Restart => !active.is_down(),
+            JobKind::Reload => active.is_up(),
+            _ => false,
+        };
+        acts && self.is_frozen(unit)
     }
 
     /// The jobs this one is ordered after.
