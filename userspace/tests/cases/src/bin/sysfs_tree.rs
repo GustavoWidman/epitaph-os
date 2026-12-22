@@ -172,9 +172,12 @@ fn processors() {
         name.strip_prefix("cpu")
             .is_some_and(|id| id.parse::<usize>().is_ok())
     }) {
-        // Some architectures cannot take the boot processor offline.
-        if cpu != "cpu0" || cfg!(target_arch = "aarch64") {
-            expect(read(&cpus.join(&cpu).join("online")), "1\n".into(), &cpu);
+        let online = cpus.join(&cpu).join("online");
+        // Nothing turns the first processor of x86 off.
+        if cpu == "cpu0" && cfg!(target_arch = "x86_64") {
+            expect(online.exists(), false, "cpu0/online");
+        } else {
+            expect(read(&online), "1\n".into(), &cpu);
         }
     }
     let first = cpus.join("cpu0");

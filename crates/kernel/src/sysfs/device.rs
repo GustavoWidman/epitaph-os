@@ -288,7 +288,11 @@ pub fn with_files<R>(device: &Device, then: impl FnOnce(&[&dyn Files]) -> R) -> 
         What::Node(node) if node.name == b"console" => with(&own(CONSOLE), &none),
         What::Processor(cpu) => {
             const ONLINE: &[File<()>] = &[File::fixed("online", "1\n")];
-            with(&of("topology", TOPOLOGY, cpu), &of("", ONLINE, &()))
+            // Only of a processor that Linux could turn off, and the first
+            // one of x86 is none. Programs take a missing file for that.
+            let stays_on = cfg!(target_arch = "x86_64") && *cpu == 0;
+            let online = if stays_on { &[] } else { ONLINE };
+            with(&of("topology", TOPOLOGY, cpu), &of("", online, &()))
         }
         What::Memory => with(&of("", MEMORY, &()), &none),
         _ => with(&none, &none),
