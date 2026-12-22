@@ -495,6 +495,8 @@ struct State {
     lingering: Vec<Pid>,
     /// Every thread has ended.
     over: bool,
+    /// `SIGKILL` came while it was ending already.
+    hurried: bool,
     /// Whether the program started with address randomization.
     randomized: bool,
     /// The thread that began a core dump. Its flag outlives the dump.
@@ -749,6 +751,7 @@ impl Process {
                 tracer: None,
                 lingering: Vec::new(),
                 over: false,
+                hurried: false,
                 randomized: false,
                 dump_writer: None,
                 dump: None,

@@ -841,11 +841,15 @@ fn generate(
     let traced = {
         let mut state = process.state.lock();
         if matches!(state.life, Life::Exiting(_) | Life::Zombie(_)) {
-            let dump = state.dump.as_mut().filter(|_| signal == Signal::SIGKILL);
-            let cut_short = dump.map(|dump| dump.kill()).is_some();
-            drop(state);
-            if cut_short {
+            if signal == Signal::SIGKILL {
+                if let Some(dump) = &mut state.dump {
+                    dump.kill();
+                }
+                state.hurried = true;
+                drop(state);
                 wake_all(process);
+            } else {
+                drop(state);
             }
             process.pending.lock().relay(&message);
             return Ok(Fate::Lost);
@@ -1195,6 +1199,20 @@ fn has_come_to(thread: &Thread) -> bool {
 pub(crate) fn is_killed(thread: &Thread) -> bool {
     thread.exit_requested.load(Ordering::Acquire)
         || is_ending(thread.process()) && !coredump::goes_on(thread)
+}
+
+/// Whether `thread`, which is the caller, stops waiting for a program that
+/// may never answer. That is [`is_killed`], but a thread that closes its files
+/// at the end of a process that ends by itself waits as `close` does, until
+/// `SIGKILL` comes.
+pub(crate) fn gives_up(thread: &Thread) -> bool {
+    if !thread.is_leaving.load(Ordering::Relaxed) {
+        return is_killed(thread);
+    }
+    let process = thread.process();
+    let state = process.state.lock();
+    let by_signal = matches!(state.life, Life::Exiting(super::ExitStatus::Killed { .. }));
+    by_signal || state.hurried
 }
 
 /// Whether a signal is pending that `thread`, which is the caller, does not

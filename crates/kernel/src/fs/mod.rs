@@ -9,6 +9,7 @@ pub mod devpts;
 pub(crate) mod disk;
 mod efivars;
 pub mod ext4;
+pub mod fuse;
 mod mounts;
 pub mod nameless;
 pub mod nsfs;
@@ -359,6 +360,7 @@ pub fn check_option(kind: &[u8], text: &[u8]) -> vfs::Result<()> {
         b"devpts" => devpts::DevPts::check_options(text),
         b"cgroup2" => cgroup::files::parse(text).map(drop),
         b"ramfs" => vfs::tmpfs::ramfs_mode(text).map(drop),
+        b"fuse" | b"fuseblk" => fuse::check_options(text, kind == b"fuseblk"),
         _ => Err(abi::Errno::EINVAL),
     }
 }
@@ -390,7 +392,7 @@ pub fn watch_closes(files: &FdTable) {
 }
 
 /// The types of filesystems without a disk.
-pub const TYPES: [&str; 14] = [
+pub const TYPES: [&str; 15] = [
     "configfs",
     "debugfs",
     "tracefs",
@@ -405,11 +407,23 @@ pub const TYPES: [&str; 14] = [
     "efivarfs",
     "devtmpfs",
     "overlay",
+    "fuse",
 ];
+
+/// What `name`, the type of a filesystem, names after a dot, for the types
+/// that say with it whose files they are.
+pub fn split_type(name: &[u8]) -> (&[u8], Option<&[u8]>) {
+    let dot = name.iter().position(|&byte| byte == b'.');
+    match dot.map(|dot| (&name[..dot], &name[dot + 1..])) {
+        Some((base @ (b"fuse" | b"fuseblk"), subtype)) => (base, Some(subtype)),
+        _ => (name, None),
+    }
+}
 
 /// Whether there are filesystems of the type `name`, on a disk or without.
 pub fn has_type(name: &[u8]) -> bool {
-    matches!(name, b"cairn" | b"ext4" | b"vfat")
+    let (name, _) = split_type(name);
+    matches!(name, b"cairn" | b"ext4" | b"vfat" | b"fuseblk")
         || TYPES.iter().any(|known| known.as_bytes() == name)
 }
 
@@ -418,6 +432,7 @@ pub fn has_type(name: &[u8]) -> bool {
 pub fn forget_names() {
     vfs().forget_dentries();
     overlay::forget_names();
+    fuse::forget_names();
 }
 
 /// Drops the cached pages no one maps or reads, of every mounted

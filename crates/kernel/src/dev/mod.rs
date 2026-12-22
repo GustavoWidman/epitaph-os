@@ -12,6 +12,7 @@ use vfs::{AccessMode, Dev, DeviceUse, Errno, FileOps, FileType, Path, SpecialFil
 
 use crate::{
     cgroup,
+    fs::fuse,
     log::kmsg::Kmsg,
     mm::PAGE_SIZE,
     netdev::tun::TunFile,
@@ -59,7 +60,7 @@ pub fn is_zero(file: &Path) -> bool {
     file.file_type() == FileType::CharDevice && file.metadata().rdev == ZERO
 }
 
-static NODES: [Node; 12] = [
+static NODES: [Node; 13] = [
     Node {
         name: b"loop-control",
         dev: crate::block::loop_device::CONTROL,
@@ -129,6 +130,12 @@ static NODES: [Node; 12] = [
     Node {
         name: b"net/tun",
         dev: TUN,
+        perm: 0o666,
+        class: "misc",
+    },
+    Node {
+        name: b"fuse",
+        dev: fuse::DEV,
         perm: 0o666,
         class: "misc",
     },
@@ -204,6 +211,7 @@ impl SpecialFiles for Devices {
                 Arc::new(TerminalFile::open(terminal, flags, true)?)
             }
             TUN => Arc::new(TunFile::open()),
+            fuse::DEV => Arc::new(fuse::Device::open()),
             #[cfg(all(feature = "kcov", target_arch = "x86_64"))]
             crate::kcov::DEV => Arc::new(crate::kcov::Kcov::default()),
             rtc::DEV => Arc::new(rtc::open()?),

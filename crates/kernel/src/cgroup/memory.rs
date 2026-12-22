@@ -1360,7 +1360,7 @@ fn settle_in_time(thread: &Thread) -> Result<(), Errno> {
     let mut all = [Short::Machine].into_iter().chain(groups.map(Short::Group));
     all.try_for_each(|short| {
         while short.excess(0) > 0 {
-            if signal::is_killed(thread) {
+            if signal::gives_up(thread) {
                 return Err(Errno::EINTR);
             }
             if time::now() >= until {
@@ -1371,7 +1371,7 @@ fn settle_in_time(thread: &Thread) -> Result<(), Errno> {
                 Room::Never => return Err(Errno::ENOMEM),
                 Room::Soon => {
                     let soon = time::now() + SOON;
-                    sched::sleep_until_woken(Some(soon), || signal::is_killed(thread));
+                    sched::sleep_until_woken(Some(soon), || signal::gives_up(thread));
                 }
             }
         }

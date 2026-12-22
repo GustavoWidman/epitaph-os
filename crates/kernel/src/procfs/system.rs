@@ -1555,7 +1555,7 @@ fn cmdline() -> String {
 fn filesystems() -> String {
     let names = crate::fs::TYPES.iter();
     let mut out: String = names.map(|name| format!("nodev\t{name}\n")).collect();
-    out.push_str("\tcairn\n\text4\n\tvfat\n");
+    out.push_str("\tcairn\n\text4\n\tvfat\n\tfuseblk\n");
     out
 }
 
