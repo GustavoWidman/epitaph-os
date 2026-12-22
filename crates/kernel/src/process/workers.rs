@@ -332,14 +332,17 @@ impl Workers {
     /// What a worker does with its life.
     fn serve(&self, class: Class) {
         let me = current();
-        while let Some(item) = self.next(class, me.task()) {
-            // Nothing is held here, and what stops the job ends the wait.
-            sched::stop_if_starved(|| false);
-            me.thread().adopt(&item.identity);
-            item.job.clone().perform();
-            me.thread().shed();
-            self.done(item, me.task());
-        }
+        sched::serve(
+            || self.next(class, me.task()),
+            |item| {
+                // Nothing is held here, and what stops the job ends the wait.
+                sched::stop_if_starved(|| false);
+                me.thread().adopt(&item.identity);
+                item.job.clone().perform();
+                me.thread().shed();
+                self.done(item, me.task());
+            },
+        );
     }
 
     /// The next job, which `worker` is at from here on; `None` once none
