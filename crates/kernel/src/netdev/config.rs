@@ -372,6 +372,8 @@ pub enum Change {
     Appeared(u32),
     /// A link had this name until now.
     Renamed(u32, Name),
+    /// A link went down before it went, as it was then.
+    Closed(Link),
     /// A link went, as it was at last.
     DelLink(Link),
     NewAddress(Address),
@@ -394,14 +396,26 @@ pub struct Origin {
 }
 
 /// The changes that made `config`, and every change of a link's carrier,
-/// pass here once readers can see them, for packet sockets to leave a link
-/// that went down and come back when it is up, and for netlink sockets to
-/// tell their groups. It runs under the lock writers take, which keeps
-/// announcements in the order of the changes, and may run in interrupt
-/// context: it must not block nor change the configuration.
+/// pass here once readers can see them, for netlink sockets to tell their
+/// groups, and for packet sockets to leave a link that went down and come
+/// back when it is up. A program that finds the error of a packet socket can
+/// read already that the link is down, one that reads that a link is gone
+/// finds the error, and the device's event comes last, as on Linux. It runs
+/// under the lock writers take, which keeps announcements in the order of
+/// the changes, and may run in interrupt context: it must not block nor
+/// change the configuration.
 fn announce(net: &Net, config: &Config, changes: &[Change], origin: Option<Origin>) {
+    use super::netlink::{announce, uevent::link_changed};
+    let is_gone = |change: &&Change| matches!(change, Change::DelLink(_));
+    let changed = changes.iter().filter(|change| !is_gone(change));
+    let gone = changes.iter().filter(is_gone);
+    changed.clone().for_each(|it| link_changed(config, it));
+    announce(net, config, changed, origin);
     super::packet::links_changed(net, config, changes);
-    super::netlink::announce(net, config, changes, origin);
+    if gone.clone().next().is_some() {
+        announce(net, config, gone.clone(), origin);
+        gone.for_each(|it| link_changed(config, it));
+    }
 }
 
 /// The configuration of every interface.
@@ -833,7 +847,12 @@ impl Draft {
         let last = self.config.links.remove(at.ok_or(Errno::ENODEV)?);
         self.config.proxies.retain(|&(on, _)| on != index);
         self.resolve_rules();
-        self.changes.retain(|change| *change != Change::Link(index));
+        let is_of = |change: &Change| *change == Change::Link(index);
+        if link.is_up() {
+            let closed = self.changes.iter_mut().find(|change| is_of(change));
+            *closed.expect("a link that goes down changes") = Change::Closed(last.clone());
+        }
+        self.changes.retain(|change| !is_of(change));
         self.changes.push(Change::DelLink(last));
         self.effects.push(Effect::ForgetNeighbors(index));
         Ok(link)
