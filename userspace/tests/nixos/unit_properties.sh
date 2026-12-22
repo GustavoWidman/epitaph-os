@@ -10,7 +10,7 @@ fail() {
 }
 same() { [ "$2" = "$3" ] || fail "$1: '$2' is not '$3'"; }
 show() { systemctl show -P "$1" "$2"; }
-trap 'systemctl stop props.socket props.service props-user.service || true
+trap 'systemctl stop props.timer props.socket props.service props-user.service || true
     rm -rf $units/props* /run/systemd/system-preset/00-a-props.preset
     systemctl daemon-reload' EXIT
 
@@ -18,6 +18,18 @@ mkdir -p $units /run/systemd/system-preset
 printf '[Service]\nExecStart=%s 600\n[Install]\nWantedBy=multi-user.target\n' $sleep > $units/props.service
 printf '[Service]\nExecStart=%s 600\nUser=nobody\n' $sleep > $units/props-user.service
 printf '[Socket]\nListenStream=/run/props.sock\nListenDatagram=127.0.0.1:4711\n' > $units/props.socket
+printf '[Service]\nExecStart=%s 600\n' $sleep > $units/props-idle.service
+cat > $units/props.timer <<'UNIT'
+[Timer]
+Unit=props-idle.service
+OnBootSec=1h
+OnUnitActiveSec=2h
+OnCalendar=Sat,Sun,Mon 2099-1/3-3..7 5:*
+OnCalendar=2099-01-02 03:04:05 UTC
+RandomizedDelaySec=90s
+FixedRandomDelay=yes
+AccuracySec=1s
+UNIT
 echo 'disable props.service' > /run/systemd/system-preset/00-a-props.preset
 systemctl daemon-reload
 systemctl start props.service props-user.service
@@ -78,3 +90,25 @@ systemctl stop props.service
 systemctl start props.socket
 same "the addresses" "$(show Listen props.socket)" "/run/props.sock (Stream)
 127.0.0.1:4711 (Datagram)"
+
+systemctl start props.timer
+timer() {
+    busctl get-property org.freedesktop.systemd1 /org/freedesktop/systemd1/unit/props_2etimer \
+        org.freedesktop.systemd1.Timer "$1"
+}
+same "the monotonic timers" "$(timer TimersMonotonic)" \
+    'a(stt) 2 "OnUnitActiveUSec" 7200000000 0 "OnBootUSec" 3600000000 3600000000'
+same "the monotonic timers in words" "$(show TimersMonotonic props.timer)" \
+    "{ OnUnitActiveUSec=2h ; next_elapse=0 }
+{ OnBootUSec=1h ; next_elapse=1h }"
+case $(timer TimersCalendar) in
+'a(sst) 2 "OnCalendar" "2099-01-02 03:04:05 UTC" 4071006245000000 "OnCalendar" "Mon,Sat,Sun 2099-01/3-03..07 05:*:00" 4071099600000000') ;;
+*) fail "the calendars: $(timer TimersCalendar)" ;;
+esac
+same "what it starts" "$(show Unit props.timer)" props-idle.service
+same "its result" "$(show Result props.timer)" success
+for setting in OnClockChange=no OnTimezoneChange=no AccuracyUSec=1s RandomizedDelayUSec="1min 30s" \
+    RandomizedOffsetUSec=0 FixedRandomDelay=yes Persistent=no WakeSystem=no RemainAfterElapse=yes \
+    DeferReactivation=no; do
+    same "${setting%%=*}" "$(show "${setting%%=*}" props.timer)" "${setting#*=}"
+done

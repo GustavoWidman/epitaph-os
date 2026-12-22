@@ -50,6 +50,24 @@ pub enum Base {
     UnitInactive,
 }
 
+impl Base {
+    /// Whether it is due again after it elapsed.
+    pub fn repeats(self) -> bool {
+        matches!(self, Base::UnitActive | Base::UnitInactive)
+    }
+
+    /// What systemd's bus calls the setting.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Base::Active => "OnActiveUSec",
+            Base::Boot => "OnBootUSec",
+            Base::Startup => "OnStartupUSec",
+            Base::UnitActive => "OnUnitActiveUSec",
+            Base::UnitInactive => "OnUnitInactiveUSec",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Timer {
     pub monotonic: Vec<(Base, Usec)>,

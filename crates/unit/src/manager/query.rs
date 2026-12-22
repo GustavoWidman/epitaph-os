@@ -220,15 +220,34 @@ impl Property {
                 ("Listen", [Value::String(kind), Value::String(address)]) => {
                     Some(format!("{address} ({kind})"))
                 }
+                ("TimersMonotonic", [Value::String(base), Value::U64(span), Value::U64(next)]) => {
+                    Some(format!(
+                        "{{ {base}={} ; next_elapse={} }}",
+                        format_span(*span),
+                        format_span(*next)
+                    ))
+                }
+                (
+                    "TimersCalendar",
+                    [Value::String(base), Value::String(text), Value::U64(next)],
+                ) => {
+                    let next = Some(timestamp(*next, zone)).filter(|next| !next.is_empty());
+                    let next = next.as_deref().unwrap_or("n/a");
+                    Some(format!("{{ {base}={text} ; next_elapse={next} }}"))
+                }
                 _ => None,
             },
             _ => None,
         };
         match &self.value {
-            Value::Array(_, items) if matches!(self.name, "Listen") => items
+            Value::Array(kind, items) if kind.starts_with('(') => items
                 .iter()
-                .filter_map(entry)
-                .map(|text| (self.name, text))
+                .map(|item| {
+                    (
+                        self.name,
+                        entry(item).unwrap_or_else(|| format!("{item:?}")),
+                    )
+                })
                 .collect(),
             _ => vec![self.text(zone)],
         }
@@ -256,6 +275,9 @@ impl Property {
                 | "RuntimeMaxUSec"
                 | "WatchdogUSec"
                 | "JobTimeoutUSec"
+                | "AccuracyUSec"
+                | "RandomizedDelayUSec"
+                | "RandomizedOffsetUSec"
                 | "CPUQuotaPerSecUSec"
                 | "CPUQuotaPeriodUSec"
                 | "ManagedOOMMemoryPressureDurationUSec" => format_span(*n),

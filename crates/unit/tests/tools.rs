@@ -1172,6 +1172,27 @@ fn each_address_of_a_socket_has_a_line() {
 }
 
 #[test]
+fn each_setting_of_a_timer_has_a_line() {
+    let mut world = world(&[
+        (
+            "two.timer",
+            "[Timer]\nOnBootSec=1h 30min\nOnUnitActiveSec=2h\nOnCalendar=daily\n\
+             OnCalendar=2001-01-01\nRandomizedDelaySec=90",
+        ),
+        ("two.service", "[Service]\nExecStart=/daemon"),
+    ]);
+    let show = "show two.timer -p TimersMonotonic,TimersCalendar,RandomizedDelayUSec";
+    assert_eq!(
+        ask(&mut world, show).out,
+        "RandomizedDelayUSec=1min 30s\n\
+         TimersCalendar={ OnCalendar=2001-01-01 00:00:00 ; next_elapse=n/a }\n\
+         TimersCalendar={ OnCalendar=*-*-* 00:00:00 ; next_elapse=n/a }\n\
+         TimersMonotonic={ OnUnitActiveUSec=2h ; next_elapse=0 }\n\
+         TimersMonotonic={ OnBootUSec=1h 30min ; next_elapse=0 }\n"
+    );
+}
+
+#[test]
 fn units_and_their_dependencies_are_listed() {
     let mut world = system();
     world.manager.look_up(&Name::new("idle.service"));
