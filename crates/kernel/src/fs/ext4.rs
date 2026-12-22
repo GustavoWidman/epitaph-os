@@ -1192,7 +1192,7 @@ fn open(device: &Arc<BlockDevice>, read_only: bool) -> Result<Filesystem<Source>
     }
     let fs = if !read_only || (opened.needs_recovery() && !device.read_only()) {
         drop(opened);
-        let mut fs = Filesystem::mount(source_of(), now()).map_err(report)?;
+        let mut fs = mount_to_write(device)?;
         if read_only {
             fs.unmount().map_err(report)?;
         }
@@ -1208,6 +1208,31 @@ fn open(device: &Arc<BlockDevice>, read_only: bool) -> Result<Filesystem<Source>
         opened
     };
     Ok(fs)
+}
+
+/// Mounts the filesystem on `device` in the crate, which replays the
+/// journal. A journal that cannot be trusted says where and what to do, as
+/// the machine may have no other way to its root.
+fn mount_to_write(device: &Arc<BlockDevice>) -> Result<Filesystem<Source>, Errno> {
+    let source_of = || Source {
+        device: device.clone(),
+    };
+    Filesystem::mount(source_of(), now()).map_err(|err| {
+        let damaged = matches!(err, Error::Checksum(_))
+            .then(|| Filesystem::open(source_of(), Options { read_only: true }).ok())
+            .flatten()
+            .and_then(|fs| fs.damaged_journal_block().ok().flatten());
+        let Some(block) = damaged else {
+            return report(err);
+        };
+        log!(
+            Error,
+            "Epitaph ext4: {}: block {block} of the journal has a wrong checksum, so the \
+             changes it holds are not replayed; run e2fsck on the filesystem to mount it again",
+            device.name
+        );
+        errno(err)
+    })
 }
 
 /// Wraps the opened `fs` for [`mount`] and starts its flusher.
@@ -1461,7 +1486,7 @@ impl FileSystem for Ext4Fs {
         }
         let mut fs = shared.fs.write();
         if !fs.writable() {
-            fs.replace(Filesystem::mount(shared.source(), now()).map_err(report)?);
+            fs.replace(mount_to_write(&shared.device)?);
         }
         shared.read_only.store(false, Ordering::Relaxed);
         Ok(())
