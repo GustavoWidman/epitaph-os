@@ -280,6 +280,9 @@ struct State {
 /// Who `mq_notify` has told of the next message in the empty queue.
 pub struct Told {
     process: Weak<Process>,
+    /// [`Process::execs`] when it asked. A signal is for the program that
+    /// asked, and not for one that the process runs later.
+    execs: u64,
     how: How,
 }
 
@@ -296,8 +299,11 @@ pub enum How {
 
 impl Told {
     pub fn new(how: How) -> Told {
+        let current = current();
+        let process = current.process();
         Told {
-            process: Arc::downgrade(current().process()),
+            process: Arc::downgrade(process),
+            execs: process.execs(),
             how,
         }
     }
@@ -311,7 +317,8 @@ impl Told {
         match self.how {
             How::Nothing => {}
             How::Signal(mut info) => {
-                let Some(process) = self.process.upgrade() else {
+                let process = self.process.upgrade();
+                let Some(process) = process.filter(|it| it.execs() == self.execs) else {
                     return;
                 };
                 let (pid, uid) = (current().process().pid(), crate::process::cred().uid);

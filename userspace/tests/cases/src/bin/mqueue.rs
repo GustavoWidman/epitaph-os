@@ -1,3 +1,4 @@
+// standalone: Executes a copy of itself.
 //! POSIX message queues: names, rooms and permissions, the order of the
 //! messages, what ends a wait, readiness, notification, the `mqueue`
 //! filesystem, and limits.
@@ -18,7 +19,7 @@ use cases::raw::{
     EMSGSIZE, ENOENT, ENOSPC, ENOSYS, ETIMEDOUT,
 };
 use cases::signals::{self, SI_MESGQ};
-use cases::sys::{self, SA_RESTART, SIGUSR1};
+use cases::sys::{self, SA_RESTART, SIGTERM, SIGUSR1};
 use cases::{fail, skip};
 
 const RDONLY: u64 = 0;
@@ -29,6 +30,9 @@ const EXCL: u64 = 0o200;
 const NONBLOCK: u64 = 0o4000;
 
 const NAME: &str = "epitaph-test";
+
+/// The argument that has this program wait for a signal.
+const WAIT: &str = "wait";
 
 /// `struct mq_attr`.
 #[repr(C)]
@@ -403,6 +407,33 @@ fn notification() {
     remove(queue);
 }
 
+/// The program that asked is told, and not another one that its process runs.
+fn notification_after_exec() {
+    const F_SETFD: u64 = 2;
+    let queue = create(1);
+    let child = sys::spawn(|| {
+        must(notify(queue, Some(event(SIGNAL, SIGUSR1))), "mq_notify");
+        // Closing the queue would take it back.
+        must(call(Sys::fcntl, [queue as u64, F_SETFD, 0]), "F_SETFD");
+        let (program, argument) = (text("/proc/self/exe"), text(WAIT));
+        let argv = [at(&program), at(&argument), 0];
+        let envp = [0u64];
+        let args = [at(&program), argv.as_ptr() as u64, envp.as_ptr() as u64];
+        call(Sys::execve, args).unwrap_err()
+    });
+    until("the program running", || {
+        fs::read_to_string(format!("/proc/{child}/cmdline"))
+            .is_ok_and(|line| line.ends_with(&format!("{WAIT}\0")))
+    });
+    send(queue, "x", 0);
+    // Of two signals that wait, the one with the lower number comes first.
+    // SAFETY: a plain system call.
+    unsafe { sys::kill(child, SIGTERM) };
+    let ended_by = sys::term_signal(sys::wait(child));
+    expect(ended_by, Some(SIGTERM), "what ended the program");
+    remove(queue);
+}
+
 static CALLED_WITH: AtomicU64 = AtomicU64::new(0);
 
 /// The C library starts a thread for each message it is told of.
@@ -591,6 +622,12 @@ fn limits() {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some(WAIT) {
+        loop {
+            // SAFETY: a plain system call.
+            unsafe { sys::pause() };
+        }
+    }
     if open(RDWR) == Err(ENOSYS) {
         skip("the kernel has no POSIX message queues");
     }
@@ -599,6 +636,7 @@ fn main() {
     isolated(waiting);
     readiness();
     isolated(notification);
+    notification_after_exec();
     notification_by_thread();
     filesystem();
     permissions();
