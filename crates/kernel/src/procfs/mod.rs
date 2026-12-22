@@ -26,6 +26,7 @@ use self::system::NetText;
 use self::view::View;
 pub use self::{
     system::{RELEASE, VERSION},
+    text::Lines,
     view::check_options,
     watch::{mounts_changed, names_changed, swaps_changed},
 };
@@ -554,11 +555,11 @@ impl Node {
             }
             Node::File(File::Net(pid, index)) => {
                 let net = pid::net(pid)?;
-                let text = match system::NET[index].1 {
-                    NetText::Plain(text) => text(&net),
-                    NetText::Named(text) => text(&net, &opener.cred.user_ns),
-                };
-                Ok(text.into_bytes())
+                Ok(match system::NET[index].1 {
+                    NetText::Plain(text) => text(&net).into_bytes(),
+                    NetText::Named(text) => text(&net, &opener.cred.user_ns).into_bytes(),
+                    NetText::Bytes(text) => text(&net),
+                })
             }
             Node::File(File::Pid(pid, file)) => pid::read(pid, file, view, &opener.cred),
             Node::File(File::FdInfo(pid, fd)) => pid::fdinfo(pid, fd),
