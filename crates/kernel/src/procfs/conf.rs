@@ -6,6 +6,7 @@ use alloc::{format, string::String, vec::Vec};
 
 use ::cgroup::number;
 use abi::Errno;
+use cred::Capability;
 use net::conf::{Whose, V4, V6};
 use vfs::Result;
 
@@ -126,11 +127,21 @@ pub(super) fn write(net: &Net, family: Family, whose: Whose, at: usize, text: &[
             .ok_or(Errno::EIO)?;
         return net.change(|draft| draft.set_secret(whose, secret));
     }
+    if family == Family::V4 && V4::ALL[at] == V4::Forwarding {
+        check_forwarder(net)?;
+    }
     let value = parse(text)?;
     net.change(|draft| match family {
         Family::V4 => draft.configure_v4(whose, V4::ALL[at], value),
         Family::V6 => draft.configure_v6(whose, V6::ALL[at], value),
     })
+}
+
+/// Whether the caller may have IPv4 forwarded. Unlike for other settings, it
+/// does not do to be the host's root. `EPERM` if not.
+fn check_forwarder(net: &Net) -> Result<()> {
+    let is_allowed = net.allows(Capability::NetAdmin);
+    is_allowed.then_some(()).ok_or(Errno::EPERM)
 }
 
 fn text(value: i32) -> String {
@@ -148,6 +159,7 @@ pub(super) fn ip_forward(net: &Net) -> String {
 }
 
 pub(super) fn set_ip_forward(net: &Net, text: &[u8]) -> Result<()> {
+    check_forwarder(net)?;
     let value = parse(text)?;
     net.change(|draft| draft.configure_v4(Whose::All, V4::Forwarding, value))
 }

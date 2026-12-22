@@ -826,9 +826,6 @@ static SYS_KERNEL: Table = Table {
             Entry::Control(
                 || format!("{}\n", PERF_PARANOID.load(Ordering::Relaxed)),
                 |text| {
-                    if process::cred().euid != 0 {
-                        return Err(abi::Errno::EPERM);
-                    }
                     PERF_PARANOID.store(policy_value(text)?, Ordering::Relaxed);
                     Ok(())
                 },
@@ -969,9 +966,6 @@ static SYS_KERNEL_RANDOM: Table = Table {
 /// Linux parses an unsigned long before trying to grow the pool. There
 /// are no huge pages to allocate, so a valid request leaves it empty.
 fn set_huge_pages(text: &[u8]) -> vfs::Result<()> {
-    if process::cred().euid != 0 {
-        return Err(abi::Errno::EPERM);
-    }
     let value = ::cgroup::number::trimmed(text)?;
     let (digits, radix) = match value.as_bytes() {
         [b'0', b'x' | b'X', ..] => (&value[2..], 16),
