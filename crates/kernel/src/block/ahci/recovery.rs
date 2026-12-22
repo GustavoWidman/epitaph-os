@@ -9,7 +9,8 @@ use super::{
     Controller, Drive, State, ENABLE, GHC, IRQ,
 };
 use alloc::vec::Vec;
-use ata::fis::{Command, ErrorLog};
+use ata::fis::{Command, ErrorLog, Status};
+use ata::Blame;
 use core::time::Duration;
 
 const NCQ_ERROR_LOG: u8 = 0x10;
@@ -42,7 +43,14 @@ impl Controller {
         if !port.stop() {
             return self.reset_all();
         }
-        let mut failed = 0;
+        // READ LOG EXT and COMRESET both replace the task file.
+        let task = port.status();
+        let disk = port.disk.get().is_some_and(|disk| !disk.packet);
+        let blame = |failed, status: Status| Blame {
+            failed,
+            garbled: disk && status.garbled(),
+        };
+        let mut blamed = Blame::default();
         if flags & TFES != 0 && flags & LINK == 0 {
             if queued {
                 // READ LOG EXT page 10h must precede COMRESET, which
@@ -61,18 +69,16 @@ impl Controller {
                         error.lba,
                         error.status.reason()
                     );
-                    failed = 1 << error.tag;
+                    blamed = blame(1 << error.tag, error.status);
                 } else if active.count_ones() == 1 {
-                    failed = active;
+                    blamed = blame(active, task);
                 }
             } else {
-                failed = active;
+                blamed = blame(active, task);
             }
         }
-        if self
-            .revalidate(port, failed, queued && failed == 0 && flags & TFES != 0)
-            .is_err()
-        {
+        let isolate = queued && blamed.failed == 0 && flags & TFES != 0;
+        if self.revalidate(port, blamed, isolate).is_err() {
             self.reset_all();
         }
     }
@@ -90,7 +96,7 @@ impl Controller {
         if !reset(&self.regs) {
             self.function.disable_bus_master();
             for port in &self.ports {
-                port.finish(State::Dead, 0, false);
+                port.finish(State::Dead, Blame::default(), false);
             }
             return;
         }
@@ -100,17 +106,17 @@ impl Controller {
             if port.disk.get().is_none() || port.queue.lock().state == State::Dead {
                 continue;
             }
-            if self.revalidate(port, 0, false).is_err() {
+            if self.revalidate(port, Blame::default(), false).is_err() {
                 self.function.disable_bus_master();
                 for port in &self.ports {
-                    port.finish(State::Dead, 0, false);
+                    port.finish(State::Dead, Blame::default(), false);
                 }
                 return;
             }
         }
     }
 
-    fn revalidate(&self, port: &Port, failed: u32, isolate: bool) -> Result<(), ()> {
+    fn revalidate(&self, port: &Port, blamed: Blame, isolate: bool) -> Result<(), ()> {
         let state = match reset_ports(core::slice::from_ref(port), 1 << port.number)
             .pop()
             .unwrap()
@@ -134,7 +140,7 @@ impl Controller {
         if state == State::Offline && !port.stop() {
             return Err(());
         }
-        port.finish(state, failed, isolate);
+        port.finish(state, blamed, isolate);
         Ok(())
     }
 }
@@ -142,7 +148,7 @@ impl Controller {
 impl Port {
     /// Only after the engine has stopped or PCI bus mastering is off
     /// may the caller reuse memory belonging to failed transfers.
-    fn finish(&self, state: State, failed: u32, isolate: bool) {
+    fn finish(&self, state: State, blamed: Blame, isolate: bool) {
         let mut finished = Vec::new();
         let mut queue = self.queue.lock();
         queue.state = state;
@@ -152,9 +158,8 @@ impl Port {
             let Some(mut io) = queue.slots[i].take() else {
                 continue;
             };
-            if let Some(retries) =
-                ata::retry(i, failed, io.retries).filter(|_| state == State::Live)
-            {
+            let retries = blamed.retry(i, io.retries);
+            if let Some(retries) = retries.filter(|_| state == State::Live) {
                 io.retries = retries;
                 io.single |= isolate;
                 queue.waiting.push_front(io);
@@ -196,7 +201,7 @@ impl Watched for Controller {
                 if let Some(retries) = late {
                     queue.state = State::Frozen;
                     drop(queue);
-                    if retries > 0 || self.revalidate(port, 0, false).is_err() {
+                    if retries > 0 || self.revalidate(port, Blame::default(), false).is_err() {
                         self.reset_all();
                     }
                     queue = port.queue.lock();
@@ -242,11 +247,11 @@ impl Drive {
         }
         let result = run(port);
         if result.is_err() {
-            if self.hba.revalidate(port, 0, false).is_err() {
+            if self.hba.revalidate(port, Blame::default(), false).is_err() {
                 self.hba.reset_all();
             }
         } else {
-            port.finish(State::Live, 0, false);
+            port.finish(State::Live, Blame::default(), false);
         }
         result
     }

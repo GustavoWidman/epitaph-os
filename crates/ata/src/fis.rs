@@ -121,6 +121,13 @@ impl Status {
     pub fn failed(self) -> bool {
         self.0 & (DEVICE_FAULT | ERROR) != 0
     }
+    /// Whether a disk refused the data because the cable changed it on
+    /// the way: worth sending again, unless the medium failed as well. A
+    /// packet device keeps a sense key where a disk has this bit.
+    pub fn garbled(self) -> bool {
+        self.0 & (DEVICE_FAULT | ERROR) == ERROR
+            && self.1 & (INTERFACE_CRC | UNCORRECTABLE) == INTERFACE_CRC
+    }
     /// Describes the first error indicated by the task file.
     pub fn reason(self) -> &'static str {
         match (self.0, self.1) {
