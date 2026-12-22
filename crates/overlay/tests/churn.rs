@@ -332,7 +332,13 @@ fn an_index_keeps_links_together() {
 /// all at once: none waits forever, and what is there can be told.
 #[test]
 fn threads_at_once() {
-    vfs::set_relax(std::thread::yield_now);
+    vfs::set_sleep(vfs::Sleep {
+        wait: |_, _, _| {
+            std::thread::yield_now();
+            false
+        },
+        wake: |_| {},
+    });
     let world = World::new();
     mkdirs(
         &world,
