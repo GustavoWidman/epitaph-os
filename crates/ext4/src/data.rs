@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 
 use crate::crc::crc32c;
 use crate::inode::{Inode, BLOCK_LEN};
-use crate::{le16, le32, xattr, BlockSource, Error, FileType, Filesystem};
+use crate::{le16, le32, xattr, BlockSource, Error, FileType, Filesystem, Run};
 
 pub(crate) const EXTENT_MAGIC: u16 = 0xF30A;
 pub(crate) const EXTENT_LEN: usize = 12;
@@ -29,6 +29,19 @@ pub struct Mapping {
     pub len: u64,
 }
 
+/// The extent that `entry` of a leaf describes.
+fn extent(entry: &[u8]) -> Run {
+    let len = le16(entry, 4) as u32;
+    let unwritten = len > INIT_MAX_LEN;
+    Run {
+        logical: le32(entry, 0).into(),
+        physical: (le16(entry, 6) as u64) << 32 | le32(entry, 8) as u64,
+        len: if unwritten { len - INIT_MAX_LEN } else { len }.into(),
+        unwritten,
+        fresh: false,
+    }
+}
+
 /// What one extent tree node says about the logical block sought.
 enum Step {
     Found(Mapping, bool),
@@ -47,6 +60,22 @@ enum Step {
 }
 
 impl Inode {
+    /// The extent that holds logical block `block`, if the inode itself has
+    /// it, which takes no look at the filesystem. `None` says nothing of the
+    /// block: it may be in a hole, or its extent in a block of the tree or
+    /// not in order. Whether the disk has the blocks is not checked.
+    pub fn extent_at(&self, block: u64) -> Option<Run> {
+        let root = &self.block;
+        let is_leaf = self.has_extents() && !self.is_inline() && le16(root, 6) == 0;
+        if !is_leaf || le16(root, 0) != EXTENT_MAGIC {
+            return None;
+        }
+        let (entries, _) = root[EXTENT_LEN..].as_chunks::<EXTENT_LEN>();
+        let runs = entries.iter().take(le16(root, 2).into());
+        runs.map(|entry| extent(entry))
+            .find(|run| (run.logical..run.logical + run.len).contains(&block))
+    }
+
     /// A symlink whose target fills `i_block`: no blocks besides an
     /// extended attribute block.
     fn is_fast_symlink(&self, block_size: u64) -> bool {
@@ -344,19 +373,18 @@ impl<S: BlockSource> Filesystem<S> {
         let mut next = high;
         let mut previous_end = low;
         for i in 0..entries {
-            let e = entry(i);
-            let start = le32(e, 0) as u64;
-            let raw_len = le16(e, 4) as u32;
-            let (len, unwritten) = if raw_len > INIT_MAX_LEN {
-                ((raw_len - INIT_MAX_LEN) as u64, true)
-            } else {
-                (raw_len as u64, false)
-            };
+            let Run {
+                logical: start,
+                physical,
+                len,
+                unwritten,
+                ..
+            } = extent(entry(i));
             if len == 0 || start < previous_end || start + len > high {
                 return Err(Error::Corrupt("extent order"));
             }
             previous_end = start + len;
-            let physical = self.data_block((le16(e, 6) as u64) << 32 | le32(e, 8) as u64, len)?;
+            let physical = self.data_block(physical, len)?;
             if found.is_none() && next == high {
                 if (start..start + len).contains(&block) {
                     found = Some((
