@@ -1,6 +1,6 @@
 //! One interrupter per host. The interrupt handler consumes events and
 //! leaves the next step (including halt recovery) to the submitting task.
-use super::{Error, Result};
+use super::{delay, Error, Result};
 use crate::{
     device::{self, poll, What},
     dma::Shared,
@@ -12,7 +12,7 @@ use crate::{
     time,
 };
 use ::usb::xhci::{
-    self, completion, trb, Capability, Cursor, Layout, Memory, Pending, Producer, Trb,
+    self, completion, state, trb, Capability, Cursor, Layout, Memory, Pending, Producer, Trb,
 };
 use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use core::{
@@ -76,6 +76,8 @@ const SECOND: Duration = Duration::from_secs(1);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long the command ring may take to stop.
 const ABORT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long an endpoint may take to start after its doorbell.
+const START_LIMIT: Duration = Duration::from_millis(100);
 /// Some controllers load their firmware in a reset.
 const RESET_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -550,24 +552,34 @@ impl Host {
             }
             result
         };
-        let reset = || command(trb::RESET_ENDPOINT, 0);
-        if timeout {
-            // A late transfer error can halt the endpoint before Stop
-            // reaches the controller. Its output context settles the race.
-            match command(trb::STOP_ENDPOINT, 0) {
-                Ok(_) => {}
-                Err(Error::Command(completion::CONTEXT_STATE_ERROR))
-                    if self.layout.halted(output, ep) =>
-                {
-                    reset()?;
+        let mut is_halted = !timeout;
+        let start = time::now();
+        while !is_halted {
+            let Err(error) = command(trb::STOP_ENDPOINT, 0) else {
+                break;
+            };
+            // The command can come before the endpoint starts, which some
+            // controllers take a few ms for, or after a late transfer error
+            // halts it. Its output context settles the race.
+            let is_early = time::now().saturating_duration_since(start) < START_LIMIT;
+            match (&error, self.layout.state(output, ep)) {
+                (Error::Command(completion::CONTEXT_STATE_ERROR), state::HALTED) => {
+                    is_halted = true;
                 }
-                Err(error) => {
+                (
+                    Error::Command(completion::CONTEXT_STATE_ERROR),
+                    state::STOPPED | state::RUNNING,
+                ) if is_early => delay(1),
+                // It never started.
+                (Error::Command(completion::CONTEXT_STATE_ERROR), state::STOPPED) => break,
+                _ => {
                     self.stop();
                     return Err(error);
                 }
             }
-        } else {
-            reset()?;
+        }
+        if is_halted {
+            command(trb::RESET_ENDPOINT, 0)?;
         }
         self.events
             .lock()

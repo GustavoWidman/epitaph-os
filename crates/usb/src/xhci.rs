@@ -39,6 +39,13 @@ pub mod completion {
     pub const SPLIT_TRANSACTION_ERROR: u8 = 36;
 }
 
+/// What an endpoint does, in its output context.
+pub mod state {
+    pub const RUNNING: u32 = 1;
+    pub const HALTED: u32 = 2;
+    pub const STOPPED: u32 = 3;
+}
+
 /// A 1 MiB request can span 257 pages with an unaligned first byte.
 /// Two pages of TRBs also leave room for the link and an empty slot.
 pub const BULK_ENTRIES: usize = 512;
@@ -55,7 +62,6 @@ const TOGGLE_CYCLE: u32 = 1 << 1;
 const IMMEDIATE: u32 = 1 << 6;
 const DIRECTION_IN: u32 = 1 << 16;
 const STATE_MASK: u32 = 7;
-const HALTED: u32 = 2;
 
 /// The aligned words of a DMA ring or context.
 pub trait Memory {
@@ -368,8 +374,8 @@ pub struct Layout(
 );
 impl Layout {
     /// Reads the controller-owned state in the output endpoint context.
-    pub fn halted(self, output: &impl Memory, dci: u8) -> bool {
-        output.load(self.offset(dci.into())) & STATE_MASK == HALTED
+    pub fn state(self, output: &impl Memory, dci: u8) -> u32 {
+        output.load(self.offset(dci.into())) & STATE_MASK
     }
 
     /// Reinstalls a running bulk endpoint after CLEAR_FEATURE reset the

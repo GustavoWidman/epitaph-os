@@ -22,6 +22,7 @@ pub(crate) const TESTS: &[Test] = &[
     ("keyboard", keyboard),
     ("hid_without_input", hid_without_input),
     ("silent_device", silent_device),
+    ("stop_before_start", stop_before_start),
 ];
 
 const OPERATIONAL: usize = 0x40;
@@ -35,10 +36,6 @@ const PORT_CHANGES: u32 = 0xfe_0000;
 const CONNECT_CHANGE: u32 = 1 << 17;
 /// The bytes of a context, as the controller has short ones.
 const CONTEXT: u64 = 32;
-
-const RUNNING: u32 = 1;
-const HALTED_ENDPOINT: u32 = 2;
-const STOPPED: u32 = 3;
 
 /// Where the controller reads next in a ring that a driver fills.
 #[derive(Clone, Copy)]
@@ -81,6 +78,8 @@ struct Endpoint {
     ring: Reader,
     /// Its context, which the driver reads.
     context: u64,
+    /// It was stopped, and rests until the driver says where to go on.
+    rests: bool,
 }
 impl Endpoint {
     fn state(&self) -> u32 {
@@ -172,6 +171,8 @@ struct Controller {
     /// How many events it has sent.
     events: usize,
     interrupt: bool,
+    /// How many commands to stop an endpoint come before it has started.
+    late_starts: usize,
     slots: [Option<Slot>; SLOTS + 1],
     /// What each port's register said when the driver last wrote to it.
     ports: [u32; PORTS],
@@ -312,8 +313,9 @@ impl Controller {
                     let endpoint = Endpoint {
                         ring: Reader::new(dequeue),
                         context: output + u64::from(dci) * CONTEXT,
+                        rests: false,
                     };
-                    endpoint.set_state(RUNNING);
+                    endpoint.set_state(state::RUNNING);
                     slot.endpoints[usize::from(dci)] = Some(endpoint);
                 }
             }
@@ -324,15 +326,20 @@ impl Controller {
                     return (completion::CONTEXT_STATE_ERROR, number);
                 };
                 let needed = match trb.kind() {
-                    trb::STOP_ENDPOINT => RUNNING,
-                    trb::RESET_ENDPOINT => HALTED_ENDPOINT,
-                    _ => STOPPED,
+                    trb::STOP_ENDPOINT => state::RUNNING,
+                    trb::RESET_ENDPOINT => state::HALTED,
+                    _ => state::STOPPED,
                 };
+                if trb.kind() == trb::STOP_ENDPOINT && self.late_starts > 0 {
+                    self.late_starts -= 1;
+                    endpoint.set_state(state::STOPPED);
+                }
                 if endpoint.state() != needed {
                     return (completion::CONTEXT_STATE_ERROR, number);
                 }
-                endpoint.set_state(STOPPED);
-                if trb.kind() == trb::SET_DEQUEUE {
+                endpoint.set_state(state::STOPPED);
+                endpoint.rests = trb.kind() != trb::SET_DEQUEUE;
+                if !endpoint.rests {
                     endpoint.ring = Reader::new(trb.pointer);
                 }
             }
@@ -342,6 +349,9 @@ impl Controller {
     }
 
     fn serve_endpoint(&mut self, number: usize, dci: u8) {
+        if self.late_starts > 0 {
+            return;
+        }
         loop {
             let Some(slot) = &mut self.slots[number] else {
                 return;
@@ -355,11 +365,11 @@ impl Controller {
             let mut ring = endpoint.ring;
             let Some((mut at, mut trb)) = ring
                 .next()
-                .filter(|_| matches!(endpoint.state(), RUNNING | STOPPED))
+                .filter(|_| !endpoint.rests && endpoint.state() != state::HALTED)
             else {
                 return;
             };
-            endpoint.set_state(RUNNING);
+            endpoint.set_state(state::RUNNING);
             let code = if dci == EP0 {
                 let setup = Setup(trb.pointer.to_le_bytes());
                 let answer = gadget.control(setup);
@@ -386,7 +396,7 @@ impl Controller {
                 }
             };
             if code == completion::STALL {
-                endpoint.set_state(HALTED_ENDPOINT);
+                endpoint.set_state(state::HALTED);
             }
             endpoint.ring = ring;
             self.event(Trb::new(
@@ -454,6 +464,7 @@ impl Machine {
             stuck: None,
             events: 0,
             interrupt: false,
+            late_starts: 0,
             slots: [const { None }; SLOTS + 1],
             ports: [0; PORTS],
             gadgets: [const { None }; PORTS],
@@ -583,6 +594,30 @@ fn silent_device() -> TestResult {
     check(machine.bus.devices.len() == 1, "not one device")?;
     machine.report(1, &[0, 0, 4, 0, 0, 0, 0, 0]);
     check(machine.serve(Machine::is_heard(1)), "a report that stays")
+}
+
+/// An endpoint that has not started when the command to stop it comes is
+/// stopped a moment later, and nothing of the transfer is left.
+fn stop_before_start() -> TestResult {
+    let mut machine = Machine::start([Some(Gadget::hid([1, 1], &[])), None]).map_err(reason)?;
+    machine.serve(|_| true);
+    let device = machine.bus.devices.first().ok_or("no device")?;
+    let dev = device.dev.clone();
+    let host = dev.host.clone();
+    // The input side of endpoint 1.
+    let report = 3;
+    for late_starts in [3, usize::MAX] {
+        machine.controller.lock().late_starts = late_starts;
+        let dequeue = dev.pipe(report).map_err(reason)?.lock().ring.dequeue();
+        let result = host.recover(dev.slot, report, true, dequeue, &dev.output);
+        machine.controller.lock().late_starts = 0;
+        check(result.is_ok(), "the endpoint was not stopped")?;
+        check(!host.dead(), "the controller was given up")?;
+    }
+    machine.report(0, &[0, 0, 4, 0, 0, 0, 0, 0]);
+    sched::sleep(Duration::from_millis(20));
+    let has_it = !Machine::is_heard(0)(&machine.controller.lock());
+    check(has_it, "the transfer went on")
 }
 
 fn reason(error: Error) -> &'static str {
