@@ -12,7 +12,6 @@ use core::{
 use abi::Errno;
 use cred::UserNs;
 use net::{
-    conf::V6,
     neighbor::State,
     route::{protocol, scope, table, Kind as RouteKind, Prefix, Route, Spot},
     wire::{ethernet::Mac, ndp},
@@ -490,7 +489,7 @@ pub(super) fn groups(
     }
     if link.is_up() && !link.conf6.disabled() {
         add(&mut all, ndp::ALL_NODES.into(), 1)?;
-        if link.conf6.get(V6::Forwarding) != 0 {
+        if link.is_among_routers() {
             add(&mut all, ndp::ALL_ROUTERS.into(), 1)?;
         }
         for address in config.addresses_of(link.index()) {

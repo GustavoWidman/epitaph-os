@@ -117,7 +117,7 @@ fn interface() -> &'static (Arc<Interface>, Arc<Wire>) {
         let index = interface.index;
         Net::INITIAL
             .change(|draft| {
-                draft.set_flags(index, flags::UP)?;
+                draft.set_flags(index, flags::UP | flags::MULTICAST)?;
                 let mut address =
                     Address::permanent(index, interface.name, IpAddr::V4(ADDRESS), 16);
                 address.broadcast = Some(Ipv4Addr::new(10, 9, 255, 255));
@@ -405,7 +405,7 @@ fn learned() -> (usize, usize) {
 /// Takes the interface down and up, which forgets what it learned.
 fn forget_adverts() -> TestResult {
     let index = interface().0.index;
-    for wanted in [0, flags::UP] {
+    for wanted in [flags::MULTICAST, flags::MULTICAST | flags::UP] {
         Net::INITIAL
             .change(|draft| draft.set_flags(index, wanted))
             .map_err(|_| "the test interface does not change state")?;

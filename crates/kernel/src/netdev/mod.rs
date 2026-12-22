@@ -104,7 +104,7 @@ pub mod flags {
     pub const MULTICAST: u32 = 0x1000;
     pub const LOWER_UP: u32 = 0x10000;
     /// The flags an administrator sets; the others describe the link.
-    pub const SETTABLE: u32 = UP | NOARP | PROMISC | ALLMULTI;
+    pub const SETTABLE: u32 = UP | NOARP | PROMISC | ALLMULTI | MULTICAST;
 }
 
 /// The link layer an interface speaks.
