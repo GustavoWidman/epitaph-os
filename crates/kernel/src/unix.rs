@@ -117,6 +117,8 @@ impl Drop for InFlight {
 }
 /// The most bytes one stream message carries.
 const STREAM_CHUNK: usize = 64 * 1024;
+/// The most bytes a receive moves through a kernel buffer at a time.
+const RECEIVE_CHUNK: usize = 1 << 20;
 
 const READABLE: PollEvents = PollEvents(PollEvents::IN.0 | PollEvents::RDNORM.0);
 const WRITABLE: PollEvents = PollEvents(PollEvents::OUT.0 | PollEvents::WRNORM.0);
@@ -401,6 +403,14 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// How many bytes a receive of up to `limit` waits for on a stream.
+    fn enough(&self, limit: usize, flags: Flags) -> usize {
+        match flags.wait_all {
+            true => limit,
+            false => limit.min(self.low_water as usize),
+        }
+    }
+
     /// Where a peek starts.
     fn peek_start(&self) -> usize {
         self.peek_offset.max(0) as usize
@@ -548,7 +558,7 @@ impl State {
                 let message = self.pop().expect("the message is at the front");
                 received.spent.extend(message.sender);
             }
-            if received.copied == buf.len() || !received.rights.is_empty() {
+            if received.fills(buf) || !received.rights.is_empty() {
                 break;
             }
         }
@@ -571,7 +581,7 @@ impl State {
             }
             received.copy(left, buf);
             received.rights = message.rights.clone();
-            if received.copied == buf.len() || !received.rights.is_empty() {
+            if received.fills(buf) || !received.rights.is_empty() {
                 break;
             }
         }
@@ -660,6 +670,8 @@ pub struct Ancillary {
 pub struct Received {
     /// Bytes copied to the buffer.
     pub copied: usize,
+    /// Those of them that were in the buffer before and left it.
+    gone: usize,
     /// The whole message's length, larger than `copied` when it was cut.
     pub length: usize,
     pub rights: Vec<Arc<OpenFile>>,
@@ -688,10 +700,15 @@ impl Received {
             .chain(self.stamps.software(self.at))
     }
 
+    /// Whether `buf` has no room left.
+    fn fills(&self, buf: &[u8]) -> bool {
+        self.copied - self.gone == buf.len()
+    }
+
     /// Copies what `buf` has room for after what it has, and returns how
     /// much.
     fn copy(&mut self, bytes: &[u8], buf: &mut [u8]) -> usize {
-        let room = &mut buf[self.copied..];
+        let room = &mut buf[self.copied - self.gone..];
         let count = bytes.len().min(room.len());
         room[..count].copy_from_slice(&bytes[..count]);
         self.copied += count;
@@ -713,6 +730,14 @@ impl Received {
         }
         !passes.sender() || self.sender == message.sender
     }
+}
+
+/// What became of a look at the queue.
+enum Taken {
+    /// What there was went to the buffer, or nothing more comes.
+    All,
+    /// The buffer should have room for `wanted` bytes.
+    Nothing { wanted: usize },
 }
 
 /// `send` and `recv` flags the sockets act on.
@@ -1347,25 +1372,72 @@ impl Socket {
         self.receive(buf, flags, nonblocking, None)
     }
 
-    /// Copy out after releasing the queue lock. A consumed packet can
-    /// supply its own storage even for a large receive limit.
+    /// [`Socket::recv`] of up to `limit` bytes, which go to `copy` with where
+    /// they belong once the queue's lock is released. A consumed packet can
+    /// supply its own storage even for a large limit. The rest goes through a
+    /// buffer that is no larger than what is there to read.
     pub fn recv_to(
         &self,
         limit: usize,
         flags: Flags,
         nonblocking: bool,
-        copy: impl FnOnce(&[u8]) -> Result<(), Errno>,
+        mut copy: impl FnMut(usize, &[u8]) -> Result<(), Errno>,
     ) -> Result<Received, Errno> {
-        if self.kind == Kind::Stream || flags.peek {
-            let mut data = alloc::vec![0; limit];
-            let received = self.recv(&mut data, flags, nonblocking)?;
-            copy(&data[..received.copied])?;
+        if self.kind != Kind::Stream && !flags.peek {
+            let mut data = Bytes::default();
+            let mut received = self.receive(&mut [], flags, nonblocking, Some(&mut data))?;
+            received.copied = limit.min(received.length);
+            copy(0, &data[..received.copied])?;
             return Ok(received);
         }
-        let mut data = Bytes::default();
-        let mut received = self.receive(&mut [], flags, nonblocking, Some(&mut data))?;
-        received.copied = limit.min(received.length);
-        copy(&data[..received.copied])?;
+        let nonblocking = nonblocking || flags.dont_wait;
+        let settings = self.settings();
+        let patience = Patience::new(nonblocking, settings.receive_timeout);
+        let enough = settings.enough(limit, flags);
+        let mut buf = Vec::new();
+        let mut received = Received::default();
+        loop {
+            let before = received.copied;
+            received.gone = before;
+            let most = (limit - before).min(RECEIVE_CHUNK);
+            let taken = loop {
+                let room = buf.len().min(most);
+                let take = || {
+                    self.take(
+                        &mut buf[..room],
+                        most,
+                        flags,
+                        nonblocking,
+                        &mut received,
+                        None,
+                    )
+                };
+                match patience.wait(&self.head, READABLE, take) {
+                    Ok(Taken::Nothing { wanted }) => buf.resize(wanted, 0),
+                    taken => break taken,
+                }
+            };
+            let taken = taken.and_then(|_| {
+                if !flags.peek {
+                    self.drained();
+                }
+                copy(before, &buf[..received.copied - before])
+            });
+            if let Err(err) = taken {
+                if before == 0 {
+                    return Err(err);
+                }
+                received.copied = before;
+                break;
+            }
+            let goes_on = self.kind == Kind::Stream && !flags.peek && received.rights.is_empty();
+            if !goes_on || received.copied == before || received.copied >= enough {
+                break;
+            }
+        }
+        if self.kind == Kind::Stream {
+            received.length = received.copied;
+        }
         Ok(received)
     }
 
@@ -1380,16 +1452,14 @@ impl Socket {
         let is_stream = self.kind == Kind::Stream;
         let settings = self.settings();
         let patience = Patience::new(nonblocking, settings.receive_timeout);
-        let enough = match flags.wait_all {
-            true => buf.len(),
-            false => buf.len().min(settings.low_water as usize),
-        };
+        let enough = settings.enough(buf.len(), flags);
         let mut received = Received::default();
         loop {
             let before = received.copied;
             let take = || {
                 self.take(
                     buf,
+                    0,
                     flags,
                     nonblocking,
                     &mut received,
@@ -1399,8 +1469,8 @@ impl Socket {
             match patience.wait(&self.head, READABLE, take) {
                 Err(err) if received.copied == 0 => return Err(err),
                 Err(_) => break,
-                Ok(()) if flags.peek => break,
-                Ok(()) => self.drained(),
+                Ok(_) if flags.peek => break,
+                Ok(_) => self.drained(),
             }
             let goes_on = is_stream && received.rights.is_empty();
             if !goes_on || received.copied == before || received.copied >= enough {
@@ -1414,16 +1484,22 @@ impl Socket {
     }
 
     /// Receives what there is into `buf`, after what `received` has. `None`
-    /// if there is nothing but may be later.
+    /// if there is nothing but may be later. Takes nothing if there may be more
+    /// than `buf` has room for, up to `most` bytes.
     fn take(
         &self,
         buf: &mut [u8],
+        most: usize,
         flags: Flags,
         nonblocking: bool,
         received: &mut Received,
         packet: Option<&mut Bytes>,
-    ) -> Result<Option<()>, Errno> {
+    ) -> Result<Option<Taken>, Errno> {
         let mut state = self.state.lock();
+        let wanted = most.min(state.queued);
+        if wanted > buf.len() {
+            return Ok(Some(Taken::Nothing { wanted }));
+        }
         if matches!(state.role, Role::Unconnected | Role::Listening { .. }) {
             match self.kind {
                 Kind::Stream => return Err(Errno::EINVAL),
@@ -1442,13 +1518,13 @@ impl Socket {
             (_, true) => state.peek_message(buf, received),
         };
         if found {
-            return Ok(Some(()));
+            return Ok(Some(Taken::All));
         }
         if let Some(err) = state.error.take() {
             return Err(err);
         }
         let ended = state.read_shut && (self.kind.connected() || !nonblocking);
-        Ok(ended.then_some(()))
+        Ok(ended.then_some(Taken::All))
     }
 
     /// The name of who sent what was received.

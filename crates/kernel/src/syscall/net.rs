@@ -523,10 +523,10 @@ impl AnySocket {
             AnySocket::Unix(socket) => socket,
         };
         let received = socket.recv_to(
-            (length as usize).min(CHUNK),
+            (length as usize).min(super::rw::MAX_COUNT),
             flags(raw_flags)?,
             file.nonblocking(),
-            |data| uaccess::copy_to_user(buf, data),
+            |at, data| uaccess::copy_to_user(buf + at as u64, data),
         )?;
         if address != 0 {
             match socket.sender_name(&received) {
@@ -1260,17 +1260,22 @@ fn receive_message(
 ) -> Result {
     let flags = flags(raw_flags)?;
     let total = vectors.iter().map(|v| v.iov_len).sum::<u64>() as usize;
-    let received = socket.recv_to(total.min(CHUNK), flags, file.nonblocking(), |mut rest| {
+    let copy = |mut at: usize, mut rest: &[u8]| {
         for vector in vectors {
             if rest.is_empty() {
                 break;
             }
-            let take = rest.len().min(vector.iov_len as usize);
-            uaccess::copy_to_user(vector.iov_base, &rest[..take])?;
+            let length = vector.iov_len as usize;
+            let skip = at.min(length);
+            let take = rest.len().min(length - skip);
+            uaccess::copy_to_user(vector.iov_base + skip as u64, &rest[..take])?;
             rest = &rest[take..];
+            at -= skip;
         }
         Ok(())
-    })?;
+    };
+    let most = total.min(super::rw::MAX_COUNT);
+    let received = socket.recv_to(most, flags, file.nonblocking(), copy)?;
     let length = reported_length(&received, raw_flags);
     let mut out_flags = 0;
     if received.length > received.copied {
