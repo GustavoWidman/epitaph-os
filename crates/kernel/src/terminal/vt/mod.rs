@@ -138,18 +138,29 @@ fn create(display: Display, number: u32) -> Arc<Terminal> {
 }
 
 /// Take output after OPOST. The echo of a reply also travels through OPOST.
+/// What such an echo asks for gets no reply: a line that a program had its
+/// replies edit could ask for ever, and the caller holds the lock.
 pub(super) fn transmit(state: &mut State, news: &mut News) {
     let screen = state.screen.as_mut().unwrap();
     let mut chunk = [0; 1024];
+    let mut unanswered = state.tty.pending_output();
     loop {
-        let count = state.tty.transmit(&mut chunk);
+        let most = match unanswered {
+            0 => chunk.len(),
+            _ => unanswered.min(chunk.len()),
+        };
+        let count = state.tty.transmit(&mut chunk[..most]);
         if count == 0 {
             break;
         }
         screen.cells.write(&chunk[..count]);
         news.redraw = true;
-        for byte in screen.cells.take_replies() {
-            news.readers |= state.tty.receive(byte).wake_readers;
+        let replies = screen.cells.take_replies();
+        if unanswered > 0 {
+            unanswered -= count;
+            for byte in replies {
+                news.readers |= state.tty.receive(byte).wake_readers;
+            }
         }
     }
 }
