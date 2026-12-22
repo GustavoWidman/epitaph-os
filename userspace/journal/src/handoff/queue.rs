@@ -270,6 +270,13 @@ impl Queue {
         Ok(())
     }
 
+    /// The writer ends and stored none of what it has not acknowledged, so
+    /// the next one gets those records again.
+    pub fn rewind(&mut self) {
+        self.sent = 0;
+        self.disconnect();
+    }
+
     pub fn disconnect(&mut self) {
         // Only complete records could have been published. The next
         // decoder needs the entire partial record, starting at offset zero.

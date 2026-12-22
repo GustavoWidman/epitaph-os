@@ -218,6 +218,10 @@ impl Supervisor {
                     updates.closed = true;
                     break;
                 }
+                Response::Unstored(errno) if errno > 0 => {
+                    self.queue.rewind();
+                    return Err(io::Error::from_raw_os_error(errno));
+                }
                 Response::Closed(errno) if errno > 0 => {
                     return Err(io::Error::from_raw_os_error(errno))
                 }

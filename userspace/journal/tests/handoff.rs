@@ -144,6 +144,24 @@ fn reconnect_restarts_a_partial_record_before_unsent_records() {
 }
 
 #[test]
+fn records_that_no_file_took_go_to_the_next_writer() {
+    let mut q = Queue::default();
+    for seq in 1..=3 {
+        push(&mut q, seq, 1, 5);
+    }
+    packet(&mut q);
+    q.acknowledge(ack(1)).unwrap();
+    q.rewind();
+    assert_eq!((q.count(), q.in_flight(), q.loss.records), (2, 0, 0));
+    let mut sequences = Vec::new();
+    let mut decoder = Decoder::default();
+    decoder
+        .receive(&packet(&mut q), |m| sequences.push(m.sequence))
+        .unwrap();
+    assert_eq!(sequences, [2, 3]);
+}
+
+#[test]
 fn both_queue_limits_keep_an_urgent_reserve() {
     for size in [1, 16384] {
         let mut q = Queue::default();
@@ -186,6 +204,7 @@ fn only_complete_ordered_messages_cross_the_link() {
             sync: None,
         },
         Response::Closed(0),
+        Response::Unstored(24),
         Response::Warning("/etc/systemd/journald.conf:10: bad setting".into()),
         Response::Ready(Admission {
             store: true,

@@ -25,6 +25,7 @@ const READY: u16 = 4;
 const CLOSED: u16 = 5;
 const WARNING: u16 = 6;
 const SYNC_RESULT: u16 = 12;
+const UNSTORED: u16 = 13;
 
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
@@ -239,6 +240,9 @@ pub enum Response {
         sync: Option<Control>,
     },
     Closed(i32),
+    /// No file takes records, and the writer ends. What it has not
+    /// acknowledged is in none of them.
+    Unstored(i32),
     Warning(String),
 }
 
@@ -248,6 +252,7 @@ impl Response {
             Self::Ready(_) => start(READY),
             Self::Batch { sync, .. } => start(if sync.is_some() { SYNC_RESULT } else { RESULT }),
             Self::Closed(_) => start(CLOSED),
+            Self::Unstored(_) => start(UNSTORED),
             Self::Warning(_) => start(WARNING),
         };
         match self {
@@ -273,7 +278,7 @@ impl Response {
                     bytes.extend(ack.errno.to_le_bytes());
                 }
             }
-            Self::Closed(errno) => bytes.extend(errno.to_le_bytes()),
+            Self::Closed(errno) | Self::Unstored(errno) => bytes.extend(errno.to_le_bytes()),
             Self::Warning(text) => {
                 let n = text.floor_char_boundary(2000);
                 bytes.extend(&text.as_bytes()[..n]);
@@ -343,6 +348,7 @@ impl Response {
                 Self::Warning(text.to_owned())
             }
             CLOSED => Self::Closed(i32::from_le_bytes(array(&mut bytes)?)),
+            UNSTORED => Self::Unstored(i32::from_le_bytes(array(&mut bytes)?)),
             _ => return Err(invalid()),
         };
         if !bytes.is_empty() {

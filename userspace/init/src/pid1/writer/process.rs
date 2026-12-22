@@ -1,5 +1,6 @@
 //! The only process that opens the stores. It inherits the two IDs and
 //! the private socket, and no descriptors belonging to a service.
+use std::cell::Cell;
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -340,8 +341,14 @@ fn run(fd: &OwnedFd, identity: &Identity, enabled: bool, transition: u64) -> io:
         let mut acks = Vec::new();
         let mut urgent = false;
         let persistent = stores.persistent;
+        // The error for which no file took a record. Those after it wait for
+        // the next writer too, to stay in order.
+        let unstored = Cell::new(0);
         let mut append =
             |record: journal::handoff::Message<'_>, urgent: &mut bool, acks: &mut Vec<Ack>| {
+                if unstored.get() != 0 {
+                    return;
+                }
                 let mut ack = Ack {
                     sequence: record.sequence,
                     published: false,
@@ -371,8 +378,9 @@ fn run(fd: &OwnedFd, identity: &Identity, enabled: bool, transition: u64) -> io:
                             if stores.fallback().is_ok() {
                                 continue;
                             }
+                            return unstored.set(ack.errno);
                         }
-                        Err(WriteError::Io(e)) => ack.errno = errno(e),
+                        Err(WriteError::Io(e)) => return unstored.set(errno(e)),
                     }
                     break;
                 }
@@ -406,7 +414,11 @@ fn run(fd: &OwnedFd, identity: &Identity, enabled: bool, transition: u64) -> io:
         // fragments and descriptors retain their place on the next turn.
         let mut sync = None;
         let mut bytes = packet.len();
-        while (data || urgent) && !acks.is_empty() && acks.iter().all(|a| a.errno == 0) {
+        while (data || urgent)
+            && unstored.get() == 0
+            && !acks.is_empty()
+            && acks.iter().all(|a| a.errno == 0)
+        {
             let next = match sys::receive(fd, &mut buf) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 other => other?,
@@ -470,6 +482,21 @@ fn run(fd: &OwnedFd, identity: &Identity, enabled: bool, transition: u64) -> io:
             }
             let sync = sync.map(|request| stores.control(request)).transpose()?;
             respond(fd, Response::Batch { acks, sync })?;
+        }
+        if unstored.get() != 0 {
+            respond(fd, Response::Unstored(unstored.get()))?;
+            // PID 1 kills this process once it has read that. The link has to
+            // last until then: with anything unread in it as it closes, Linux
+            // gives the other end ECONNRESET before what is in its queue.
+            loop {
+                match sys::receive(fd, &mut buf) {
+                    Ok(message) if message.length == 0 => {
+                        return Err(io::Error::from_raw_os_error(unstored.get()))
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => wait(fd, libc::POLLIN, -1)?,
+                    other => drop(other?),
+                }
+            }
         }
     }
 }

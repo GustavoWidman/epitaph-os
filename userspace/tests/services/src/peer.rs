@@ -62,6 +62,9 @@ fn main() -> ExitCode {
         ["writer"] => writer::run(),
         ["passed"] => writer::passed(),
         ["barrier"] => writer::barrier(),
+        ["open-files", pid, count] => {
+            writer::open_files(pid.parse().unwrap(), count.parse().unwrap())
+        }
         ["journal-permissions"] => writer::journal_parameters(false),
         ["journal-slots"] => writer::user_slots(),
         ["udev"] => udev(),
