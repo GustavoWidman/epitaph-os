@@ -80,6 +80,7 @@ pub(crate) fn orphan(
         parent: Weak::new(),
         mother: Weak::new(),
         exit_signal: None,
+        parent_execs: 0,
         group: Group {
             pgid: pid,
             sid: pid,

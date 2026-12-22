@@ -673,7 +673,7 @@ pub fn setpgid(pid: Pid, pgid: Pid) -> Result {
         if group.sid != session {
             return Err(Errno::EPERM);
         }
-        if target.did_exec.load(Ordering::Relaxed) {
+        if target.did_exec() {
             return Err(Errno::EACCES);
         }
     }
