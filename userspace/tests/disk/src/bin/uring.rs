@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use cases::identity::{expect, must};
 use cases::raw::{call, Sys, EAGAIN, EINVAL};
 use cases::sys;
-use cases::uring::{enter, register, setup, sqe, Op, Ring, Sqe, Vector};
+use cases::uring::{enter, register, setup, sqe, Arg, Op, Ring, Sqe, Time, Vector};
 use disk::device::{while_busy, Aligned, O_DIRECT};
 use disk::{random_byte, RANDOM_BYTES, RANDOM_PATH};
 
@@ -367,6 +367,23 @@ fn ends_unasked() {
     }
 }
 
+/// A wait for more than there will be ends with what there is by then.
+fn waits_for_more() {
+    let file = random(O_DIRECT);
+    let mut buf = Aligned::new(BLOCK);
+    let ring = Ring::with(4, setup::SINGLE_ISSUER | setup::DEFER_TASKRUN);
+    ring.start(&[Sqe::new(Op::READ, 1).on(&file).into(&mut buf)]);
+    let patience = Time::millis(500);
+    let arg = Arg {
+        ts: patience.address(),
+        ..Arg::default()
+    };
+    let waited = ring.enter_arg(0, 2, enter::GETEVENTS, arg);
+    expect(waited, Ok(0), "a wait for two results of one read");
+    let end = ring.peek().map(|cqe| cqe.res);
+    expect(end, Some(BLOCK as i32), "the read");
+}
+
 /// The wait status of `child`, which has to end within a few seconds.
 fn ends_soon(child: sys::Pid) -> i32 {
     let until = Instant::now() + Duration::from_secs(10);
@@ -392,4 +409,5 @@ fn main() {
     unwaited_syncs();
     ends();
     ends_unasked();
+    waits_for_more();
 }
