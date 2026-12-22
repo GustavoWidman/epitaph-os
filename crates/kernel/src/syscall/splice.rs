@@ -202,7 +202,7 @@ fn copy_from_position(
     };
     let copied = copy_from_file(&mut input, output, len, nonblocking)?;
     if copied > 0 {
-        file.set_position(position as u64);
+        file.set_position(position as u64)?;
     }
     Ok(copied)
 }

@@ -4,10 +4,11 @@ use alloc::sync::Arc;
 use core::ops::Deref;
 use core::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
 
-use crate::{OpenFile, SleepyGuard, SleepyMutex};
+use crate::{OpenFile, Result, SleepyGuard, SleepyMutex};
 
 /// The offset of an open file. A call holds it from where it reads it to
-/// where it moves it, so that no two calls get the same bytes.
+/// where it moves it, so that no two calls get the same bytes. That may take as
+/// long as a disk or a server likes, so who only looks does not wait for it.
 #[derive(Default)]
 pub(crate) struct Position {
     at: AtomicU64,
@@ -18,18 +19,23 @@ pub(crate) struct Position {
 }
 
 impl Position {
+    /// `EINTR` once the caller is killed while it waits.
     #[inline]
-    pub fn hold(&self) -> Held<'_> {
+    pub fn hold(&self) -> Result<Held<'_>> {
         // Acquire: with `false` comes the offset that the lone call left.
-        let alone = self.alone.load(Ordering::Acquire);
-        Held {
+        let turn = match self.alone.load(Ordering::Acquire) {
+            true => None,
+            false => Some(self.turn.lock_killable()?),
+        };
+        Ok(Held {
             at: &self.at,
-            _turn: (!alone).then(|| self.turn.lock()),
-        }
+            _turn: turn,
+        })
     }
 
+    #[inline]
     pub fn get(&self) -> u64 {
-        self.hold().get()
+        self.at.load(Ordering::Relaxed)
     }
 }
 
