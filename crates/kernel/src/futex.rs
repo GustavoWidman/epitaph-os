@@ -146,15 +146,15 @@ fn bring_word(address: u64) -> Result<(), Errno> {
 }
 
 /// `FUTEX_WAIT`: sleeps while the word at `address` holds `expected`,
-/// until a wake that matches `bitset`, `deadline`, or a signal. A signal
-/// restarts an untimed wait under `SA_RESTART`, and a timed one only when
-/// no handler runs.
+/// until a wake that matches `bitset`, `deadline`, or a signal, which has the
+/// call restart as `restart` says.
 pub fn wait(
     address: u64,
     key: Key,
     expected: u32,
     bitset: u32,
     deadline: Deadline,
+    restart: Restart,
 ) -> Result<u64, Errno> {
     let ticket = enqueue(
         address,
@@ -167,10 +167,6 @@ pub fn wait(
     if !dequeue(&ticket) {
         Ok(0)
     } else if signal::pending() {
-        let restart = match deadline {
-            Deadline::Never => Restart::Sys,
-            _ => Restart::NoHandler,
-        };
         Err(signal::interrupted(restart))
     } else {
         Err(Errno::ETIMEDOUT)

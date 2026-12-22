@@ -12,8 +12,8 @@ use crate::{
     futex::{self, Key, Wanted, MATCH_ANY},
     mm::VirtAddr,
     namespace::Clock,
-    process::{with_mm, work},
-    time::wall::Deadline,
+    process::{with_mm, work, Restart, Resume},
+    time::{wall::Deadline, Instant},
     uaccess,
 };
 
@@ -47,14 +47,15 @@ pub fn futex(address: u64, op: u32, val: u32, timeout: u64, address2: u64, val3:
             } else {
                 val3
             };
-            let deadline = match timeout {
-                0 => Deadline::Never,
+            let (deadline, restart) = match timeout {
+                0 => (Deadline::Never, Restart::Sys),
                 timeout if command == FUTEX_WAIT => {
-                    Deadline::At(deadline_after(read_duration(timeout)?))
+                    let until = deadline_after(read_duration(timeout)?);
+                    return wait_until(address, private, val, until);
                 }
-                timeout => absolute_deadline(timeout, realtime)?,
+                timeout => (absolute_deadline(timeout, realtime)?, Restart::NoHandler),
             };
-            work::through(|| futex::wait(address, key, val, bitset, deadline))
+            work::through(|| futex::wait(address, key, val, bitset, deadline, restart))
         }
         FUTEX_WAKE => futex::wake(key, val, MATCH_ANY),
         FUTEX_WAKE_BITSET => futex::wake(key, val, val3),
@@ -123,6 +124,19 @@ fn change_word(address: u64, encoded: u32) -> Result<bool> {
     }
 }
 
+/// `FUTEX_WAIT` until `until`, which it keeps if a stop interrupts it.
+pub(super) fn wait_until(address: u64, is_private: bool, expected: u32, until: Instant) -> Result {
+    let key = with_mm(|mm| futex::key(mm, address, is_private))?;
+    let restart = Restart::Resume(Resume::Futex {
+        address,
+        is_private,
+        expected,
+        until,
+    });
+    let deadline = Deadline::At(until);
+    work::through(|| futex::wait(address, key, expected, MATCH_ANY, deadline, restart))
+}
+
 /// The absolute `timespec` at `timeout` on the chosen clock.
 fn absolute_deadline(timeout: u64, realtime: bool) -> Result<Deadline> {
     let end = read_duration(timeout)?;
@@ -178,7 +192,8 @@ pub fn futex_wait(
     check_flags(flags)?;
     let (expected, bitset) = (word(expected)?, word(bitset)?);
     let deadline = deadline(timeout, clock)?;
-    futex::wait(address, key(address, flags)?, expected, bitset, deadline)
+    let key = key(address, flags)?;
+    futex::wait(address, key, expected, bitset, deadline, Restart::Sys)
 }
 
 pub fn futex_wake(address: u64, bitset: u64, count: i32, flags: u32) -> Result {

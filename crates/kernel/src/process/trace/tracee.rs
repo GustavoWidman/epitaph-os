@@ -235,8 +235,8 @@ fn code_of(thread: &Thread, restart: Restart) -> Option<RestartCode> {
         Restart::Sys => Some(RestartCode::Sys),
         Restart::Always => Some(RestartCode::NoInterrupt),
         Restart::NoHandler => Some(RestartCode::NoHandler),
-        Restart::Sleep(deadline) => {
-            *thread.restart_deadline.lock() = Some(deadline);
+        Restart::Resume(call) => {
+            *thread.resume.lock() = Some(call);
             Some(RestartCode::Block)
         }
         Restart::Never => None,
@@ -249,8 +249,8 @@ fn restart_of(thread: &Thread, code: RestartCode) -> Restart {
         RestartCode::NoInterrupt => Restart::Always,
         RestartCode::NoHandler => Restart::NoHandler,
         RestartCode::Block => {
-            let deadline = *thread.restart_deadline.lock();
-            deadline.map_or(Restart::Never, Restart::Sleep)
+            let call = *thread.resume.lock();
+            call.map_or(Restart::Never, Restart::Resume)
         }
     }
 }
