@@ -479,7 +479,11 @@ impl Mount {
     }
 
     pub(crate) fn mountpoint(&self) -> Option<Path> {
-        self.place.read().at.clone()
+        self.with_mountpoint(Path::clone)
+    }
+
+    pub(crate) fn with_mountpoint<R>(&self, look: impl FnOnce(&Path) -> R) -> Option<R> {
+        self.place.read().at.as_ref().map(look)
     }
 
     pub(crate) fn ns(&self) -> Option<NsRef> {
