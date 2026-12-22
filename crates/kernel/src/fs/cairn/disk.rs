@@ -279,7 +279,9 @@ impl Disk {
             .iter()
             .map(|(sector, data)| *sector..sector + data.len().div_ceil(SECTOR) as u64)
             .collect();
-        self.0.wait_for_sectors(&sectors)?;
+        // If a write went wrong, so does the checksum of what is read here,
+        // and one elsewhere is no reason to read nothing any more.
+        let _ = self.0.wait_for_sectors(&sectors);
         let pages_of = |data: &[u8]| data.len().div_ceil(PAGE_SIZE);
         let count = places.iter().map(|(_, data)| pages_of(data)).sum();
         let mut row = Row::default();

@@ -12,7 +12,9 @@ use super::{
     super::caches::{make_room, DIRTY, WRITING},
     disk::Disk,
     node::Node,
-    report, PAGE,
+    report,
+    volume::ROUNDS,
+    PAGE,
 };
 use crate::{
     block::{cache, pages::Lookup, Batch, Op},
@@ -329,6 +331,12 @@ impl Node {
                 }
                 buffer.truncate((size.min(run.end * PAGE) - run.start * PAGE) as usize);
                 self.shared.writes.throttle();
+                // The leaves that the volume needs for it come before the
+                // lock. If one does not, the volume says so.
+                let _ = self.shared.volume.look(|volume| {
+                    volume.place(self.id, run.start as usize)?;
+                    volume.place(self.id, run.end as usize - 1).map(drop)
+                });
                 let mut volume = self.shared.volume.write_anyway();
                 if self.is_gone() {
                     return Ok(());
@@ -530,9 +538,21 @@ impl Node {
         }
         make_room((range.end - range.start) as usize);
         let mut first = Lookup::Absent;
+        let mut rounds = 0;
         let loaded = loop {
             let mut batch = Batch::new(&self.shared.device);
-            let loaded = {
+            let loaded = if rounds == ROUNDS {
+                let mut volume = self.shared.volume.write_at_last();
+                loop {
+                    let loaded = self.load_with(&volume, &mut batch, range.clone(), &mut first);
+                    let Ok(Some((index, absent))) = loaded else {
+                        break loaded;
+                    };
+                    if let Err(err) = volume.fetch(&absent) {
+                        break Err((index, report(err)));
+                    }
+                }
+            } else {
                 // The blocks a file loses are not used again before a
                 // checkpoint, and a page that is read from one that is does
                 // not have its checksum. So the lock is not held while the
@@ -546,6 +566,7 @@ impl Node {
                 Ok(None) => break Ok(()),
                 Err(err) => break Err(err),
             };
+            rounds += 1;
             // The pages before it are there or on their way.
             if let Err(err) = self.shared.volume.fetch(&absent) {
                 break Err((index, err));

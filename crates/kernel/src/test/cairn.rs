@@ -46,6 +46,7 @@ pub(super) const TESTS: &[Test] = &[
     ("trims", trims),
     ("trims_among_writers", trims_among_writers),
     ("reads_beside_a_checkpoint", reads_beside_a_checkpoint),
+    ("leaves_beside_others", leaves_beside_others),
     ("failed_write", failed_write),
     ("lost_growth", lost_growth),
     ("refused_cuts", refused_cuts),
@@ -1030,6 +1031,61 @@ fn reads_beside_a_checkpoint() -> TestResult {
         contents(&mut volume, &[b"db"])? == data,
         "a file differs after a checkpoint in parts",
     )
+}
+
+/// Who waits for the disk to read a part of the tree keeps nobody else from
+/// the volume, and two who need the same part read it once.
+fn leaves_beside_others() -> TestResult {
+    let (fs, disk) = mount(empty()?)?;
+    let root = fs.root();
+    for i in 0..1000 {
+        file(&root, format!("{i}").as_bytes(), &[7; 100])?;
+    }
+    drop(root);
+    fs.unmounted();
+    let left = core::mem::take(&mut *disk.durable.lock());
+    let (fs, disk) = mount(left)?;
+    let root = fs.root();
+
+    disk.holds_reads.store(true, Ordering::Relaxed);
+    let join = Join::new();
+    let found = Arc::new(IrqSpinLock::new(Vec::new()));
+    for _ in 0..2 {
+        let (root, found) = (root.clone(), found.clone());
+        join.spawn(move || {
+            let file = root.lookup(b"500").map_err(|_| "a name is missing")?;
+            found.lock().push(file.metadata().ino);
+            Ok(())
+        })?;
+        // The second one gets as far as it can.
+        sched::sleep(Duration::from_millis(20));
+    }
+    let is_reading = waits_for(|| !disk.held.lock().is_empty());
+    let has_changed = Arc::new(AtomicBool::new(false));
+    let (dir, done) = (root.clone(), has_changed.clone());
+    join.spawn(move || {
+        let mode = SetAttr {
+            perm: Some(0o700),
+            ..SetAttr::default()
+        };
+        dir.setattr(&mode).map_err(|_| "a mode was not set")?;
+        done.store(true, Ordering::Release);
+        Ok(())
+    })?;
+    let has_changed = waits_for(|| has_changed.load(Ordering::Acquire));
+    let reads = disk.held.lock().len();
+    disk.holds_reads.store(false, Ordering::Relaxed);
+    // One that came to the disk just before may be held only now.
+    let are_over = waits_for(|| {
+        disk.release();
+        found.lock().len() == 2
+    });
+    join.wait(3)?;
+    check(is_reading, "no name had to be read")?;
+    check(has_changed, "a change waited for a read of others")?;
+    check(reads == 1, "two who need the same part read it twice")?;
+    let found = found.lock();
+    check(are_over && found[0] == found[1], "a name has two files")
 }
 
 /// Files with less than a block go into the tree, where the last of them
