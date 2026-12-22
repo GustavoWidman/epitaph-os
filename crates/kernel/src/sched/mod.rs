@@ -45,7 +45,7 @@ pub use group::{set_place, Group, Place, Throttling};
 pub use idle::idle;
 pub(crate) use idle::Idle;
 #[cfg(feature = "ktest")]
-pub(crate) use idle::{find_host_busy, is_host_busy, unheard};
+pub(crate) use idle::{find_host_busy, is_host_busy, quiet, unheard, KICKS};
 pub use policy::{lend, set_scheduling, ROUND};
 pub use pressure::{io_wait, memory_stall};
 pub use task::{State, Switches, Task, TaskId};
@@ -168,6 +168,11 @@ impl CpuSched {
         if cpu.waiting.load(Ordering::Relaxed) != waiting {
             cpu.waiting.store(waiting, Ordering::Relaxed);
         }
+    }
+
+    /// Whether exactly one task waits, which is an ordinary one.
+    fn waits_for_one(&self) -> bool {
+        self.queue.len() == 1 && self.realtime.is_empty()
     }
 
     fn is_idle(&self, task: *const Task) -> bool {
@@ -875,6 +880,9 @@ pub fn set_affinity(task: &Task, cpus: CpuSet) {
     task.store_affinity(cpus);
     let cpu = percpu::get(task.cpu()).expect("task belongs to a CPU that is not up");
     if cpus.contains(cpu.id) {
+        // A CPU that switches from the task looks at `cpus` once it let go of
+        // its lock. If it missed them, the task waits there by now.
+        cpu.sched.pass();
         if task.state() == State::Runnable {
             // An idle CPU it may now run on takes it from the queue.
             kick_idle_cpu(cpus);
@@ -987,6 +995,8 @@ fn switch(yields: bool) {
     let timer = sched.arm();
     sched.show(cpu);
     let waiting = sched.waits();
+    // The current task is all that waits here from now on.
+    let alone = prev_state == State::Running && stays && !prev_idle && sched.waits_for_one();
 
     let goes_on = Arc::ptr_eq(&prev, &next);
     if !goes_on {
@@ -1027,7 +1037,12 @@ fn switch(yields: bool) {
     drop(sched);
     timer.set();
     if waiting {
-        kick_idle_cpu(CpuSet::ALL);
+        // Two that share a CPU no other may take them from wake none for it.
+        // `set_affinity` counts on the look at the CPUs after the lock.
+        kick_idle_cpu(match alone {
+            true => prev.affinity(),
+            false => CpuSet::ALL,
+        });
     }
     if spreads {
         policy::spread(cpu);
@@ -1057,6 +1072,8 @@ fn kick_idle_cpu(cpus: CpuSet) {
     let idle = IDLE.load(Ordering::Acquire) & cpus.0 & !(1 << me);
     if idle != 0 {
         if let Some(cpu) = percpu::get(idle.trailing_zeros() as usize) {
+            #[cfg(feature = "ktest")]
+            idle::KICKS[me].fetch_add(1, Ordering::Relaxed);
             idle::claim(cpu);
             smp::kick(cpu);
         }

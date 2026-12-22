@@ -11,13 +11,14 @@ use spin::Once;
 
 use super::{check, Test, TestResult};
 use crate::{
+    arch::{Arch, Cpu, CurrentArch},
     device,
     mm::{self, PAGE_SIZE},
     percpu::{self, CpuSet},
     sched::{
-        self, pressure,
+        self, pressure, quiet,
         timer::{self, Expiry, TimerKey},
-        Group, Place, Sample, Split, Task, WaitQueue,
+        Group, Place, Sample, Split, Task, WaitQueue, KICKS,
     },
     sync::IrqSpinLock,
     time::{self, Instant},
@@ -142,6 +143,7 @@ pub(super) const TESTS: &[Test] = &[
     ("sleep", sleep),
     ("late_look", late_look),
     ("yield_order", yield_order),
+    ("idle_cpu_hears_of_work", idle_cpu_hears_of_work),
     ("exits_free_stacks", exits_free_stacks),
     ("task_report", task_report),
     ("cpu_time_split", cpu_time_split),
@@ -469,6 +471,75 @@ fn late_look() -> TestResult {
         last.saturating_duration_since(start) > limit,
         "no look after the limit",
     )
+}
+
+/// How often a thread switches to another while CPUs are idle.
+const SWITCHES: usize = 100;
+
+/// A CPU that switches between threads wakes an idle one if that can take one
+/// that waits, be it the last to run or another, and none if it cannot.
+fn idle_cpu_hears_of_work() -> TestResult {
+    if percpu::online().iter().nth(1).is_none() {
+        return Ok(());
+    }
+    let here = CpuSet(1 << percpu::this().id);
+    sched::set_affinity(&sched::current(), here);
+    let bound = kicks_for(here, &[here]);
+    let bound_of_three = kicks_for(here, &[here, CpuSet::ALL, CpuSet::ALL]);
+    sched::set_affinity(&sched::current(), CpuSet::ALL);
+    let free = kicks_for(CpuSet::ALL, &[here]);
+    // An interrupt may wake a thread at any time, and CPUs that others keep
+    // busy are not idle.
+    check(
+        bound? <= SWITCHES / 10,
+        "a CPU was woken for a thread that it may not run",
+    )?;
+    check(
+        bound_of_three? >= SWITCHES / 10,
+        "no CPU was woken for a thread that waited behind another",
+    )?;
+    check(
+        free? >= SWITCHES / 10,
+        "no CPU was woken for the thread that ran last",
+    )
+}
+
+/// How many of [`SWITCHES`] from the caller, which may run on `own`, wake an
+/// idle CPU, each with new threads for `others` in the queue.
+fn kicks_for(own: CpuSet, others: &[CpuSet]) -> Result<usize, &'static str> {
+    let mut kicked = 0;
+    for _ in 0..SWITCHES {
+        // The other CPUs are idle again by then.
+        sched::sleep(Duration::from_millis(1));
+        let first = Arc::new(Once::new());
+        let done = Arc::new(AtomicUsize::new(0));
+        let start = Arc::new((AtomicUsize::new(0), AtomicU64::new(0)));
+        let kicks = |cpu: usize| KICKS[cpu].load(Ordering::Relaxed);
+        let mut queue = Vec::new();
+        for &cpus in others {
+            let (first, done, start) = (first.clone(), done.clone(), start.clone());
+            let queues = quiet(cpus, move || {
+                let (cpu, before) = &*start;
+                let now = kicks(cpu.load(Ordering::Relaxed));
+                first.call_once(|| now != before.load(Ordering::Relaxed));
+                done.fetch_add(1, Ordering::Release);
+            });
+            queue.push(queues.map_err(|_| "cannot make a thread")?);
+        }
+        let interrupts = CurrentArch::cpu().disable_interrupts();
+        let cpu = percpu::this().id;
+        start.0.store(cpu, Ordering::Relaxed);
+        start.1.store(kicks(cpu), Ordering::Relaxed);
+        queue.into_iter().for_each(|queues| queues());
+        sched::yield_now();
+        CurrentArch::cpu().restore_interrupts(interrupts);
+        while done.load(Ordering::Acquire) < others.len() {
+            sched::yield_now();
+        }
+        kicked += usize::from(first.get() == Some(&true));
+    }
+    check(own.contains(percpu::this().id), "a thread left its CPUs")?;
+    Ok(kicked)
 }
 
 fn yield_order() -> TestResult {
