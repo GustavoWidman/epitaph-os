@@ -710,6 +710,8 @@ pub struct Timestamps {
 
 struct Entry {
     unit: Unit,
+    /// The names that lead to it.
+    names: Vec<Name>,
     edges: BTreeMap<Dep, Vec<UnitId>>,
     state: State,
     job: Option<JobId>,
@@ -741,6 +743,7 @@ impl Entry {
         Entry {
             state: State::initial(&unit),
             unit,
+            names: Vec::new(),
             edges: BTreeMap::new(),
             job: None,
             nop_job: None,
@@ -1161,7 +1164,7 @@ impl<F: Files> Manager<F> {
         }
         let canonical = self.loader.canonical(name);
         if let Some(&unit) = self.names.get(&canonical) {
-            self.names.insert(name.clone(), unit);
+            self.call(unit, name.clone());
             return unit;
         }
         let unit = self.read(&canonical);
@@ -1169,11 +1172,18 @@ impl<F: Files> Manager<F> {
         let id = self.units.insert(Entry::new(unit));
         self.fresh.push(id);
         for name in aliases.into_iter().chain([name.clone(), canonical]) {
-            self.names.insert(name, id);
+            self.call(id, name);
         }
         self.actions.push(Action::UnitNew(self.name(id)));
         self.report_load(id);
         id
+    }
+
+    /// Has `name` lead to `unit`.
+    fn call(&mut self, unit: UnitId, name: Name) {
+        if self.names.insert(name.clone(), unit) != Some(unit) {
+            self.units[unit].names.push(name);
+        }
     }
 
     fn read(&self, name: &Name) -> Unit {
@@ -1310,7 +1320,9 @@ impl<F: Files> Manager<F> {
             let running = !self.active(unit).is_down();
             if fresh.load == Load::Loaded || !running {
                 for alias in &fresh.aliases {
-                    self.names.entry(alias.clone()).or_insert(unit);
+                    if !self.names.contains_key(alias) {
+                        self.call(unit, alias.clone());
+                    }
                 }
                 let limited = running && self.units[unit].unit.resources != fresh.resources;
                 let notify_oom = running && fresh.can_set_managed_oom();
