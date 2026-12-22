@@ -584,6 +584,10 @@ pub struct Process {
     /// Announces `IN` whenever a signal is queued for the process or one
     /// of its threads; signalfd readers and pollers watch it.
     signal_head: Arc<Head>,
+    /// How many are about to tell a parent or tracer of an end that a wait
+    /// can already see: that of the process or of a thread of it. Goes up
+    /// under the lock that shows the end.
+    tellers: AtomicU32,
     /// The parent has taken the zombie.
     reaped: AtomicBool,
     /// Announces `IN` when the process becomes a zombie and `HUP` when it
@@ -721,6 +725,7 @@ impl Process {
             resumed: WaitQueue::new(),
             thread_exited: WaitQueue::new(),
             signal_head: Arc::new(Head::new()),
+            tellers: AtomicU32::new(0),
             reaped: AtomicBool::new(false),
             ended: Head::new(),
             serial: AtomicU64::new(0),
@@ -874,6 +879,22 @@ impl Process {
     fn tell_of_child(&self) {
         self.child_events.wake_all();
         self.child_head.notify(PollEvents::IN);
+    }
+
+    /// The caller shows an end and has yet to send the signal for it. It must
+    /// not sleep before [`Process::has_told`], for which waits spin.
+    fn will_tell(&self) {
+        self.tellers.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn has_told(&self) {
+        self.tellers.fetch_sub(1, Ordering::Release);
+    }
+
+    /// Whether the signal for an end that the caller has seen is yet to be
+    /// sent.
+    fn is_untold(&self) -> bool {
+        self.tellers.load(Ordering::Acquire) != 0
     }
 
     pub fn signal_head(&self) -> &Arc<Head> {

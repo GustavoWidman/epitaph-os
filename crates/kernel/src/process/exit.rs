@@ -203,6 +203,25 @@ impl Process {
         Some(family.children.remove(place))
     }
 
+    /// Makes `reaper` the parent, whose children end `alone` or do not. How the
+    /// process ended if the caller has to tell `reaper` of that.
+    fn pass_on(&self, reaper: &Arc<Process>, alone: bool) -> Option<ExitStatus> {
+        let mut family = self.family.lock();
+        self.set_parent(&mut family, reaper);
+        family.exit_signal = (!self.autoreap).then_some(Signal::SIGCHLD);
+        *self.mother.lock() = Weak::new();
+        let mut state = self.state.lock();
+        let Life::Zombie(status) = state.life else {
+            return None;
+        };
+        if state.tracer.is_some() {
+            return None;
+        }
+        state.alone = alone || self.autoreap;
+        self.will_tell();
+        Some(status)
+    }
+
     /// What `parent` hears when the process, whose `family` that is in, ends.
     /// A parent that runs another program since it chose a signal may have
     /// privileges that whoever chose it has not, and hears the usual one.
@@ -294,6 +313,7 @@ fn become_zombie(process: &Arc<Process>, status: ExitStatus) {
             && (process.autoreap
                 || (parent.as_ref()).is_some_and(|parent| ends_alone(parent, exit_signal)));
         state.life = Life::Zombie(status);
+        process.will_tell();
         (parent, exit_signal, tracer)
     };
     process.ended.notify(PollEvents::IN | PollEvents::RDNORM);
@@ -312,7 +332,8 @@ fn become_zombie(process: &Arc<Process>, status: ExitStatus) {
     }
 }
 
-/// Tells the parent of `process`, a zombie that a tracer has let go of.
+/// Tells the parent of `process`, a zombie that a tracer has let go of, which
+/// counts the caller among its tellers.
 pub(super) fn tell_parent(process: &Arc<Process>) {
     let Life::Zombie(status) = process.life() else {
         return;
@@ -347,8 +368,8 @@ fn ends_alone(parent: &Process, exit_signal: Option<Signal>) -> bool {
         && (action.sa_handler == SIG_IGN || action.sa_flags & SigactionFlags::SA_NOCLDWAIT.0 != 0)
 }
 
-/// Tells `parent` that its child `process` has ended, and reaps one that
-/// ended alone.
+/// Tells `parent` that its child `process`, which counts the caller among its
+/// tellers, has ended, and reaps one that ended alone.
 fn tell(
     parent: &Arc<Process>,
     process: &Arc<Process>,
@@ -363,6 +384,7 @@ fn tell(
             let _ = signal::send_process(parent, end_info(ids, exit_signal, status));
         }
     }
+    process.has_told();
     let alone = process.state.lock().alone;
     if alone && parent.family.lock().remove(process) {
         release(process);
@@ -391,43 +413,29 @@ fn adopt(process: &Process, orphans: Vec<Arc<Process>>) {
         return;
     };
     let mut above = process.parent();
-    let reaper = loop {
+    let (reaper, ended) = loop {
         let reaper = above
             .filter(|above| above.pid != init.pid && above.pid_ns().level() == ns.level())
             .unwrap_or_else(|| init.clone());
         let takes = reaper.pid == init.pid || reaper.controls.subreaper.load(Ordering::Relaxed);
         if takes {
             let alone = ends_alone(&reaper, Some(Signal::SIGCHLD));
-            for orphan in &orphans {
-                let mut family = orphan.family.lock();
-                orphan.set_parent(&mut family, &reaper);
-                family.exit_signal = (!orphan.autoreap).then_some(Signal::SIGCHLD);
-                *orphan.mother.lock() = Weak::new();
-                let mut state = orphan.state.lock();
-                if matches!(state.life, Life::Zombie(_)) && state.tracer.is_none() {
-                    state.alone = alone || orphan.autoreap;
-                }
-            }
+            // One that ends later sees its new parent and tells it, and so
+            // does a tracer that lets go of one.
+            let ended: Vec<_> = orphans
+                .iter()
+                .filter_map(|orphan| Some((orphan, orphan.pass_on(&reaper, alone)?)))
+                .collect();
             let mut family = reaper.family.lock();
             if !family.closed || reaper.pid == init.pid {
                 family.children.extend(orphans.iter().cloned());
-                break reaper.clone();
+                break (reaper.clone(), ended);
             }
+            ended.iter().for_each(|(orphan, _)| orphan.has_told());
         }
         above = reaper.parent();
     };
-    for orphan in &orphans {
-        // One that ends from here on sees its new parent and tells it, and
-        // so does a tracer that lets go of one.
-        let ended = {
-            let state = orphan.state.lock();
-            match state.life {
-                Life::Zombie(status) if state.tracer.is_none() => Some(status),
-                _ => None,
-            }
-        };
-        if let Some(status) = ended {
-            tell(&reaper, orphan, Some(Signal::SIGCHLD), status);
-        }
+    for (orphan, status) in ended {
+        tell(&reaper, orphan, Some(Signal::SIGCHLD), status);
     }
 }

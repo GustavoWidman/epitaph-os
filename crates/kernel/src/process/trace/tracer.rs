@@ -298,7 +298,8 @@ pub fn detach(task: &Arc<Task>, signal: u64) -> Result<(), Errno> {
 }
 
 /// Takes the link off `task`, which its tracer no longer lists, and ends the
-/// stop it is at. Reports whether it stands for a process that is a zombie.
+/// stop it is at. Reports whether it stands for a process that is a zombie,
+/// which the parent can see from here on and the caller has to tell it of.
 fn unlink_locked(task: &Arc<Task>, state: &mut State, signal: u32) -> bool {
     let thread = thread_of(task);
     let trace = thread.trace();
@@ -314,7 +315,11 @@ fn unlink_locked(task: &Arc<Task>, state: &mut State, signal: u32) -> bool {
     }
     let mut state = process.state.lock();
     state.tracer = None;
-    matches!(state.life, Life::Zombie(_))
+    let zombie = matches!(state.life, Life::Zombie(_));
+    if zombie {
+        process.will_tell();
+    }
+    zombie
 }
 
 /// Takes the link off `task`, which has ended.
@@ -437,10 +442,12 @@ pub(in crate::process) fn tell_of_end(task: &Arc<Task>) {
             unreachable!("the thread has not begun to end");
         };
         state.end = End::Gone(status);
+        process.will_tell();
         (state.link.as_ref().map(|link| link.tracer.clone()), status)
     };
     let Some(tracer) = tracer else {
         // It let go of the thread meanwhile.
+        process.has_told();
         exit::forget_thread(process, thread.tid());
         return;
     };
@@ -449,6 +456,7 @@ pub(in crate::process) fn tell_of_end(task: &Arc<Task>) {
     let (tid, uid) = (thread.tid(), thread.own_cred().uid);
     let info = exit::end_info((tid, uid), Signal::SIGCHLD, status);
     let _ = signal::send_process(tracer, info);
+    process.has_told();
     tracer.tell_of_child();
 }
 
