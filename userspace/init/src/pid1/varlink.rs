@@ -1,9 +1,10 @@
-//! The `io.systemd.ManagedOOM` Varlink socket server in PID 1.
+//! The Varlink server in PID 1.
 //!
-//! Accepts non-blocking connections on `/run/systemd/io.systemd.ManagedOOM`
-//! on the main `epoll` loop with bounded per-connection buffers and a cap on
-//! simultaneous peers. Only `systemd-oomd.service` may subscribe to cgroup
-//! updates.
+//! Accepts non-blocking connections on the main `epoll` loop with bounded
+//! per-connection buffers and a cap on simultaneous peers. The interfaces are
+//! the same on both of its sockets, each of which is where the callers of one
+//! look for it: `io.systemd.ManagedOOM`, to whose cgroup updates only
+//! `systemd-oomd.service` may subscribe, and `io.systemd.UserDatabase`.
 
 use std::collections::{HashSet, VecDeque};
 use std::fs;
@@ -11,10 +12,11 @@ use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 
 use unit::manager::{Pid, UnitId};
 use unit::quota::{Limits, Place, Quota};
-use unit::varlink::{Decoder, Dispatch, Request, INPUT_MAX, OUTPUT_MAX, SOCKET};
+use unit::varlink::{users, Decoder, Dispatch, Request, INPUT_MAX, OUTPUT_MAX, SOCKET};
 
 use super::{sockets, unit_behind, Init, Source, ACCEPTS};
 use crate::sys;
@@ -25,9 +27,14 @@ const CONNECTIONS: Limits = Limits {
     each: 32,
 };
 
-pub(super) fn listen() -> io::Result<OwnedFd> {
-    let listener = sys::public_listener(|| sockets::unix(SOCKET, libc::SOCK_STREAM))?;
-    fs::set_permissions(SOCKET, PermissionsExt::from_mode(0o666))?;
+pub(super) const SOCKETS: [&str; 2] = [SOCKET, users::SOCKET];
+
+pub(super) fn listen(path: &str) -> io::Result<OwnedFd> {
+    if let Some(parent) = Path::new(path).parent() {
+        super::directories::make_directories(&parent.to_string_lossy())?;
+    }
+    let listener = sys::public_listener(|| sockets::unix(path, libc::SOCK_STREAM))?;
+    fs::set_permissions(path, PermissionsExt::from_mode(0o666))?;
     Ok(listener)
 }
 
@@ -209,10 +216,11 @@ impl Init {
             }
             let caller = unit_behind(&self.children, &self.manager, pid);
             let has_subscriber = self.varlink.subscriber.is_some();
-            match self
-                .manager
-                .dispatch_varlink(&request, caller.as_ref(), has_subscriber)
-            {
+            let answer = users::dispatch(&request, &self.dynamic_users).unwrap_or_else(|| {
+                self.manager
+                    .dispatch_varlink(&request, caller.as_ref(), has_subscriber)
+            });
+            match answer {
                 Dispatch::Reply(reply) => {
                     if reply.subscribe {
                         let extra_input = iter.next().is_some()
