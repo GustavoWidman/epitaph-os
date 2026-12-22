@@ -95,6 +95,8 @@ impl Tags {
 /// A table root and what the TLBs hold of it.
 pub struct Root {
     table: PhysAddr,
+    /// No other root has it, even one whose table is in the same page later.
+    number: u64,
     /// What its entries carry in the TLBs, for a user root.
     tag: u16,
     /// Bit `n` is set while whatever CPU `n` holds under the tag is true.
@@ -107,12 +109,18 @@ impl Root {
     /// The root whose top table is `table`, which must stay until
     /// [`Root::release`] returns.
     pub fn new(table: PhysAddr) -> Self {
+        static NUMBERS: AtomicU64 = AtomicU64::new(1);
         Self {
             table,
+            number: NUMBERS.fetch_add(1, Ordering::Relaxed),
             tag: TAGS.lock().take(),
             current: AtomicU64::new(0),
             tables: AtomicU64::new(0),
         }
+    }
+
+    pub fn number(&self) -> u64 {
+        self.number
     }
 
     /// Counts a table that came under the root.

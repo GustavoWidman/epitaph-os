@@ -13,6 +13,7 @@
 //! process.
 
 pub mod alarm;
+pub mod branches;
 pub mod bypass;
 mod clone;
 mod compare;
@@ -29,6 +30,7 @@ pub mod rseq;
 pub mod seccomp;
 pub mod signal;
 pub mod slack;
+mod speculation;
 pub mod timers;
 pub mod trace;
 pub mod translation;
@@ -1716,6 +1718,7 @@ pub struct Thread {
     pub policy: AtomicU64,
     pub timer_slack: TimerSlack,
     pub store_bypass: bypass::Choice,
+    pub branches: branches::Choice,
     /// Made when a pidfd first names the thread.
     end: IrqSpinLock<Option<Arc<ThreadEnd>>>,
     /// The CPU time the thread was last said to have spent.
@@ -1797,6 +1800,7 @@ impl Thread {
             policy: AtomicU64::new(0),
             timer_slack: TimerSlack::new(),
             store_bypass: bypass::Choice::default(),
+            branches: branches::Choice::default(),
             end: IrqSpinLock::new(None),
             shown_time: IrqSpinLock::new(Split::default()),
             faults: FaultCounter::new(),
@@ -2081,6 +2085,7 @@ impl Thread {
             Some(mm) => mm.activate(),
             None => user::deactivate(),
         }
+        self.take_branches();
     }
 }
 

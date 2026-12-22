@@ -303,6 +303,7 @@ pub fn clone(frame: &mut TrapFrame, mut args: CloneArgs) -> Result<Pid, Errno> {
     child.policy.store(policy, Ordering::Relaxed);
     child.timer_slack.inherit(&thread.timer_slack);
     child.store_bypass.inherit(&thread.store_bypass);
+    child.branches.inherit(&thread.branches);
     if args.has(CloneFlags::CLONE_NNP) {
         child.set_no_new_privs();
     }

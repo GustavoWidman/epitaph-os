@@ -169,7 +169,8 @@ A CPU runs ahead of the checks of a program and of the kernel, and what it reads
 The kernel has the guards that cost little:
 
 - The number of a system call and the user address of a copy go through instructions that bound them without a branch, so a CPU that guesses the check wrong reads the first entry of the table or no memory of the kernel. On `x86_64` an `lfence` follows the `swapgs` of each exception. Other indexes that a program chooses, such as descriptors, have only their checks.
-- On `x86_64` a program chooses no targets for the kernel's branches where a register sees to that for good: `IA32_SPEC_CTRL.IBRS` on Intel CPUs since Cascade Lake, `EFER.AIBRSE` on AMD ones since Zen 4, and `BHI_DIS_S` for the history of branches. With the last one, the CPU guesses wrong wherever an indirect branch goes elsewhere than the time before, so the kernel is compiled without jump tables, which made opening a file about 10% slower on a Xeon 6. Neither `IBRS` nor `BHI_DIS_S` makes a measurable difference there. `mitigations=off` on the command line leaves these three off.
+- On `x86_64` a program chooses no targets for the kernel's branches where a register sees to that for good: `IA32_SPEC_CTRL.IBRS` on Intel CPUs since Cascade Lake, `EFER.AIBRSE` on AMD ones since Zen 4, and `BHI_DIS_S` for the history of branches. With the last one, the CPU guesses wrong wherever an indirect branch goes elsewhere than the time before, so the kernel is compiled without jump tables, which made opening a file about 10% slower on a Xeon 6. Neither `IBRS` nor `BHI_DIS_S` makes a measurable difference there. `mitigations=off` on the command line leaves these three off, and the next one.
+- On `x86_64` a program that asks with `prctl(PR_SET_SPECULATION_CTRL, PR_SPEC_INDIRECT_BRANCH, PR_SPEC_DISABLE)` is kept apart from others in what the CPU guesses of their branches. The CPU forgets the targets (`IBPB`) whenever the address space changes and the thread before or after asked, and where the threads of a core would share guesses, `STIBP` stops that while the program runs. Nobody is guarded without asking, as on Linux, and `/proc/PID/status` says who is. A process that did not ask costs a comparison at a switch.
 - On Zen 2 with old microcode, outside a virtual machine, a bit of `DE_CFG` keeps `vzeroupper` from showing a program the vector registers of another.
 
 It has none of the guards that cost time at each system call or switch, so a machine that runs programs which do not trust each other needs a CPU without these leaks:
@@ -179,7 +180,7 @@ It has none of the guards that cost time at each system call or switch, so a mac
 | Meltdown | Intel before Cascade Lake, Cortex-A75 | All memory, without help from the kernel. A line at boot says so |
 | MDS, TAA, MMIO, RFDS, TSA | Intel up to about Ice Lake and small cores, Zen 3 and 4 | What the same core handled a moment ago |
 | Spectre v2 | Those without the registers above, and Arm CPUs without `CSV2` | Memory of the kernel, with fitting code in it |
-| Spectre v2 between programs | Most | Memory of another program on the same core: nothing clears the predictors on a switch |
+| Spectre v2 between programs | Most | Memory of another program on the same core, unless one of them asked to be kept apart |
 | Branch history | Arm CPUs from Cortex-A72 to Neoverse V2, Intel without `BHI_DIS_S` | Memory of the kernel, with fitting code in it |
 | Retbleed, SRSO, ITS | Zen 1 to 5, Intel from Skylake to Rocket Lake | Memory of the kernel, with fitting code in it |
 
@@ -189,7 +190,7 @@ Arm CPUs without `CSV2` need a call to the firmware against Spectre v2 (`ARCH_WO
 
 A hypervisor guards itself and its guests from each other, and not the programs of one guest. The kernel loads no microcode: the firmware or the hypervisor has to.
 
-`cargo test -p errata` checks the lists and the words, `ktest::smp::control_registers` reads the registers back on each CPU, and `user::cpu_leaks` reads the files on both kernels.
+`cargo test -p errata` checks the lists and the words, `ktest::smp::control_registers` reads the registers back on each CPU, and `user::cpu_leaks` reads the files on both kernels. `user::branch_guesses` asks for what the `prctl` has, and `ktest::smp::guarded_branches` counts how often a CPU forgets.
 
 ## What an AArch64 program can use
 

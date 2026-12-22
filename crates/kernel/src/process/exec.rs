@@ -124,6 +124,7 @@ pub fn execve(
     if let Some(old) = thread.change_resources(|resources| resources.mm.replace(new)) {
         process.leave_memory(&old);
     }
+    thread.guard_branches();
     thread.set_cred(cred);
     thread.keyrings.lock().exec();
     drop(seal);

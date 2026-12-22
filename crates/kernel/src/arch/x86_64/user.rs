@@ -11,14 +11,14 @@ use super::{
     X86_64,
 };
 use abi::Errno;
-use errata::leaks::Leak;
+use errata::{branches::Step, leaks::Leak};
 use ptrace::{
     xsave::{Layout, SSE, X87},
     CallSide, RestartCode,
 };
 
 use crate::{
-    arch::{contract::user, SignalDelivery, SignalReturn, StoreBypass},
+    arch::{contract::user, BranchGuesses, SignalDelivery, SignalReturn, StoreBypass},
     mm::USER_END,
 };
 
@@ -280,6 +280,14 @@ impl user::User for X86_64 {
             true => StoreBypass::Always,
             false => StoreBypass::Never,
         }
+    }
+
+    fn branch_guesses() -> BranchGuesses {
+        super::leaks::branch_guesses()
+    }
+
+    fn guard_branches(step: Step, is_guarded: bool) {
+        super::leaks::guard_branches(step, is_guarded);
     }
 
     fn least_signal_stack() -> u64 {

@@ -75,6 +75,8 @@ pub struct PerCpu {
     /// TLB shootdown requests from other CPUs, and the user root this CPU
     /// translates through.
     pub(crate) tlb: tlb::CpuTlb,
+    /// Whose branches the CPU guesses, as `errata::branches::Owner` packs it.
+    pub(crate) branches: AtomicU64,
     /// How often the CPU came by `trial::look`.
     pub(crate) looks: AtomicU32,
     /// Frames and small heap objects this CPU keeps for itself; touched
@@ -172,6 +174,7 @@ pub fn create(id: usize, hardware_id: u64) -> &'static PerCpu {
         idle: Idle::new(),
         kicks: Kicks::new(),
         tlb: tlb::CpuTlb::new(),
+        branches: AtomicU64::new(0),
         looks: AtomicU32::new(0),
         caches: mm::CpuCaches::new(),
         stock: Stock::new(),

@@ -50,6 +50,8 @@ const NEW: u64 = 0x9e3_f4a3e;
 pub(super) const TESTS: &[Test] = &[
     ("every_cpu_up", every_cpu_up),
     ("control_registers", control_registers),
+    #[cfg(target_arch = "x86_64")]
+    ("guarded_branches", guarded_branches),
     ("late_cpu", late_cpu),
     ("failed_try", failed_try),
     ("locked_counter", locked_counter),
@@ -186,6 +188,44 @@ fn control_registers() -> TestResult {
         })?;
     }
     join.wait(online.len())
+}
+
+/// A CPU that can forget the targets of branches does so between two address
+/// spaces if one asked, and never if neither did.
+#[cfg(target_arch = "x86_64")]
+fn guarded_branches() -> TestResult {
+    use errata::branches::Owner;
+
+    use crate::{
+        arch::x86_64::leaks::{has_barrier, BARRIERS},
+        process::branches::take,
+    };
+
+    // No address space has such numbers.
+    let owner = |space, is_guarded| Owner::new(u64::MAX / 2 - space, is_guarded);
+    let steps = [
+        (owner(0, false), None),
+        (owner(1, false), Some(false)),
+        (owner(2, true), Some(true)),
+        (owner(2, true), Some(false)),
+        (owner(3, true), Some(true)),
+        (owner(4, false), Some(true)),
+        (owner(4, true), Some(true)),
+        (owner(4, false), Some(true)),
+        (owner(5, false), Some(false)),
+    ];
+    let interrupts = CurrentArch::cpu().disable_interrupts();
+    let is_right = steps.into_iter().all(|(next, forgets)| {
+        let before = BARRIERS.load(Ordering::Relaxed);
+        take(next);
+        let count = BARRIERS.load(Ordering::Relaxed) - before;
+        forgets.is_none_or(|forgets| count == u64::from(forgets && has_barrier()))
+    });
+    CurrentArch::cpu().restore_interrupts(interrupts);
+    check(
+        is_right,
+        "a CPU kept what it guessed, or forgot it for nobody",
+    )
 }
 
 fn locked_counter() -> TestResult {
