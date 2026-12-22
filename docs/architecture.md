@@ -967,6 +967,8 @@ The writer starts under `/run/log/journal`. The flush unit asks it to move to `/
 
 The tools speak to the manager over the socket `/run/systemd/manager`, where `SO_PEERCRED` says who asks: anybody may look, only root may change anything. At shutdown the manager stops units in the reverse of the order they started in, ends what processes are left, unmounts what can be, makes the root read-only and powers off. [nixos.md](nixos.md) describes how it boots a NixOS system.
 
+`systemctl` sends its command line to the manager, which acts on it or answers from its own tables. A verb or an option the manager does not have, such as `list-unit-files`, `enable` or `list-timers`, goes to systemd's `systemctl` instead where the system has one, on NixOS at `/etc/epitaph/systemctl`. That client works on the unit files itself and asks about the rest over the private D-Bus socket. After a change to the files the manager reads them again, as after a change that systemd's client asks a manager for. With `--now` the job comes after that.
+
 ### The private D-Bus socket
 
 Before starting any unit PID 1 listens on `/run/systemd/private`, a Unix stream socket with mode 0600. It checks for uid 0 with `SO_PEERCRED` and authenticates each connection with EXTERNAL. The peer talks directly to `org.freedesktop.systemd1` without a bus daemon, a name or a `Hello` exchange. The credentials also identify the caller for the object `/org/freedesktop/systemd1/unit/self`.

@@ -63,23 +63,75 @@ fn ask(name: &str, arguments: &[String]) -> i32 {
             return 1;
         }
     }
-    if name == "systemctl" && unit::systemctl::other_manager(arguments) {
-        let error = Command::new("/etc/epitaph/systemctl")
-            .args(arguments)
-            .exec();
-        eprintln!("systemctl: cannot run systemd's systemctl: {error}");
-        return 1;
+    if name == "systemctl" {
+        if let Some(status) = systemd(arguments) {
+            return status;
+        }
     }
     let request: Vec<String> = std::iter::once(name.to_string())
         .chain(arguments.iter().cloned())
         .collect();
-    match wire::ask(&request) {
+    send(name, &request)
+}
+
+fn send(name: &str, request: &[String]) -> i32 {
+    match wire::ask(request) {
         Ok(status) => status,
         Err(error) => {
             eprintln!("{name}: cannot ask the service manager: {error}");
             1
         }
     }
+}
+
+/// Lets systemd's `systemctl` do what the manager does not: it works on the
+/// unit files itself, and asks about the rest over the manager's D-Bus socket.
+/// `None` if the manager is to be asked.
+fn systemd(arguments: &[String]) -> Option<i32> {
+    const SYSTEMD: &str = "/etc/epitaph/systemctl";
+    let elsewhere = unit::systemctl::other_manager(arguments);
+    if !elsewhere && !(unit::systemctl::lacks(arguments) && std::path::Path::new(SYSTEMD).exists())
+    {
+        return None;
+    }
+    let mut command = Command::new(SYSTEMD);
+    // The unit files are this machine's to read: there is no systemd to ask
+    // about them. A user's manager and a container's have one.
+    if !elsewhere {
+        command.env("SYSTEMCTL_INSTALL_CLIENT_SIDE", "1");
+    }
+    let now = unit::systemctl::now(arguments).filter(|_| !elsewhere);
+    let reloads = !elsewhere && unit::systemctl::reloads(arguments);
+    if now.is_none() && !reloads {
+        let error = command.args(arguments).exec();
+        eprintln!("systemctl: cannot run systemd's systemctl: {error}");
+        return Some(1);
+    }
+    let (files, job) = match now {
+        Some((files, job)) => (files, Some(job)),
+        None => (arguments.to_vec(), None),
+    };
+    match command.args(files).status() {
+        Ok(status) if status.success() => {}
+        Ok(status) => return Some(status.code().unwrap_or(1)),
+        Err(error) => {
+            eprintln!("systemctl: cannot run systemd's systemctl: {error}");
+            return Some(1);
+        }
+    }
+    let ask = |words: Vec<String>| {
+        let request: Vec<String> = std::iter::once("systemctl".into()).chain(words).collect();
+        send("systemctl", &request)
+    };
+    // A client that asks a manager has it read the changed files. This one
+    // asks nobody, so it is done here, before the job of `--now`.
+    if reloads {
+        let status = ask(vec!["daemon-reload".into()]);
+        if status != 0 {
+            return Some(status);
+        }
+    }
+    Some(job.map_or(0, ask))
 }
 
 /// `poweroff` is `systemctl poweroff`.
