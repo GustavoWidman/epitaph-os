@@ -203,7 +203,7 @@ impl<F: Files> Manager<F> {
         if !self.loader.refresh_zone() {
             return;
         }
-        for unit in 0..self.units.len() {
+        for unit in self.units.ids() {
             let is_waiting = |state: &TimerState| {
                 state.up && !state.running && !state.waiting_for_stamp && state.realtime.is_some()
             };

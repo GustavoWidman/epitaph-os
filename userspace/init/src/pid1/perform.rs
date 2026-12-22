@@ -33,10 +33,13 @@ impl Init {
                 }
                 self.broadcast(&action, None);
             }
-            Action::UnitNew(_)
-            | Action::UnitRemoved(_)
-            | Action::UnitChanged(_)
-            | Action::Reloading(_) => self.broadcast(&action, None),
+            Action::UnitRemoved(ref name) => {
+                self.stored.remove(name);
+                self.broadcast(&action, None);
+            }
+            Action::UnitNew(_) | Action::UnitChanged(_) | Action::Reloading(_) => {
+                self.broadcast(&action, None)
+            }
             Action::ManagedOomUpdate(unit) => self.notify_managed_oom(unit),
             Action::WriteUnit(file) => {
                 if let Err(error) = unit_files::write(&file) {

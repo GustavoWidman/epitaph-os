@@ -304,7 +304,7 @@ impl<F: Files> Manager<F> {
 
     /// The connection may come up long after the service started.
     pub fn bus_names(&self) -> impl Iterator<Item = (UnitId, &str)> {
-        self.units.iter().enumerate().filter_map(|(unit, entry)| {
+        self.units.iter().filter_map(|(unit, entry)| {
             let State::Service(state) = &entry.state else {
                 return None;
             };

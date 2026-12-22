@@ -814,12 +814,14 @@ impl Init {
                 let unit = *unit;
                 // The last process may have ended just now.
                 self.reap();
-                if self.cgroups.has_starved(self.manager.name_of(unit)) {
-                    self.events.push_back(Event::Starved { unit });
-                }
-                if self.cgroups.is_empty(self.manager.name_of(unit)) {
-                    self.log.attribution.stopped(self.manager.name_of(unit));
-                    self.events.push_back(Event::Empty { unit });
+                if let Some(name) = self.manager.known_name(unit) {
+                    if self.cgroups.has_starved(name) {
+                        self.events.push_back(Event::Starved { unit });
+                    }
+                    if self.cgroups.is_empty(name) {
+                        self.log.attribution.stopped(name);
+                        self.events.push_back(Event::Empty { unit });
+                    }
                 }
             }
             Source::Paths(unit, paths) => {
@@ -944,11 +946,13 @@ impl Init {
             // Draining the last stream data can sample the child again.
             self.log.attribution.forget(pid);
             self.children.remove(&pid);
+            // It may outlive its unit.
+            let name = self.manager.known_name(unit);
             if let Some(id) = self.utmp.remove(&pid) {
                 if let Err(error) = utmp::dead(id, pid, exit) {
                     self.log.say(
                         &self.manager,
-                        Some(self.manager.name_of(unit)),
+                        name,
                         4,
                         format!("cannot update utmp: {error}"),
                     );
@@ -961,7 +965,7 @@ impl Init {
                     ..
                 }
             );
-            let starved = killed && self.cgroups.has_starved(self.manager.name_of(unit));
+            let starved = killed && name.is_some_and(|name| self.cgroups.has_starved(name));
             self.events.push_back(Event::Exited {
                 unit,
                 pid,
@@ -1266,8 +1270,8 @@ impl Init {
 /// The unit a process belongs to: that of its group, or the one that started
 /// it if the group is gone.
 fn unit_behind(children: &HashMap<Pid, UnitId>, manager: &Units, pid: Pid) -> Option<Name> {
-    let known = || Some(manager.name_of(*children.get(&pid)?).clone());
-    let owned = || Some(manager.name_of(manager.owner(pid)?).clone());
+    let known = || manager.known_name(*children.get(&pid)?).cloned();
+    let owned = || manager.known_name(manager.owner(pid)?).cloned();
     cgroups::unit_of(pid).or_else(known).or_else(owned)
 }
 

@@ -512,14 +512,14 @@ impl<F: Files> Manager<F> {
     /// including only active units that enabled `ManagedOOMSwap=kill` or
     /// `ManagedOOMMemoryPressure=kill`.
     pub fn managed_oom_cgroups_json(&self) -> Value {
-        let mut units: Vec<UnitId> = (0..self.units.len())
-            .filter(|&id| {
-                let entry = &self.units[id];
+        let mut units: Vec<UnitId> = (self.units.iter())
+            .filter(|&(id, entry)| {
                 self.find(&entry.unit.name) == Some(id)
                     && entry.unit.load == Load::Loaded
                     && entry.unit.can_set_managed_oom()
                     && !self.active(id).is_down()
             })
+            .map(|(id, _)| id)
             .collect();
         units.sort_by(|&a, &b| self.name_of(a).cmp(self.name_of(b)));
 

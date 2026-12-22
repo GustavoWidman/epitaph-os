@@ -231,13 +231,13 @@ impl<F: Files> Manager<F> {
     pub(crate) fn summary(&self, view: View) -> [Property; 4] {
         // Count canonical entries without copying and sorting the unit list.
         let loaded = |&id: &UnitId| self.find(self.name_of(id)) == Some(id);
-        let units = 0..self.units.len();
+        let units = || self.units.iter().map(|(id, _)| id);
         // systemctl counts loaded units. The bus counts aliases too.
         let names = match view {
             View::Bus => self.names.len(),
-            View::Show => units.clone().filter(loaded).count(),
+            View::Show => units().filter(loaded).count(),
         };
-        let failed = units
+        let failed = units()
             .filter(|&id| self.active(id) == Active::Failed)
             .filter(loaded)
             .count();

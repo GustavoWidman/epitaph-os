@@ -15,7 +15,6 @@ impl<F: Files> Manager<F> {
         let previous = std::mem::replace(&mut self.devices, devices);
         let mut changes = Vec::new();
         self.loader.refresh();
-        let first = self.units.len();
         for (name, old) in &previous {
             if self.devices.get(name) == Some(old) {
                 continue;
@@ -33,14 +32,15 @@ impl<F: Files> Manager<F> {
             .map(|(name, device)| (name.clone(), device.ready))
             .collect();
         for (name, ready) in changed {
+            let new = self.fresh.len();
             let unit = self.add(&name);
-            if unit < first {
+            if self.fresh.len() == new {
                 self.link_device(unit);
             }
             self.unwatch_device(unit);
             changes.push((unit, ready));
         }
-        self.link_new(first);
+        self.link_new();
         for (unit, ready) in changes {
             let waiting = self.units[unit].job.is_some() && self.active(unit).is_down();
             // A device can already be up through its node when udev

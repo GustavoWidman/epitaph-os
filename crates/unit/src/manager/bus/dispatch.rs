@@ -596,7 +596,7 @@ impl<F: Files> Manager<F> {
             })
             .collect::<Result<_, _>>()?;
         let mut rows = Vec::new();
-        for (id, entry) in self.units.iter().enumerate() {
+        for (id, entry) in self.units.iter() {
             let name = &entry.unit.name;
             if self.find(name) != Some(id) {
                 continue;
