@@ -45,7 +45,7 @@ pub fn exit_group(status: ExitStatus) -> ! {
 /// process, with the group's exit status if it has one and `status`
 /// otherwise, leaving a zombie for the parent.
 pub fn exit_thread(status: ExitStatus) -> ! {
-    uring::leave(false);
+    uring::leave();
     work::finish();
     end_helpers();
     {
@@ -145,11 +145,9 @@ fn end_helpers() {
         let mut threads = threads.iter().filter_map(|task| task.user());
         threads.all(|thread| thread.is_leaving.load(Ordering::Relaxed))
     });
-    if let Some(workers) = process.workers.get() {
-        workers.abandon(current.task());
-        if is_last {
-            workers.close();
-        }
+    process.abandon_jobs(current.task());
+    if let (Some(workers), true) = (process.workers.get(), is_last) {
+        workers.close();
     }
     if is_last {
         uring::stop_pollers(process);

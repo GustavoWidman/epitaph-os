@@ -120,6 +120,9 @@ pub(super) struct Drain {
     has_barrier: bool,
     /// Somebody is making them.
     is_under_way: bool,
+    /// The address of the thread whose requests they took from the queue
+    /// last, and may not have made or handed over yet.
+    in_hand: Option<usize>,
     /// The next chain is to wait as well.
     next: bool,
     /// Requests whose success nobody is told of cannot be waited for.
@@ -740,6 +743,8 @@ impl Ring {
             true => drain.queue.pop_front(),
             false => None,
         };
+        // Whoever asks has made the last one, or left it to its thread.
+        drain.in_hand = next.as_ref().map(|next| address(&next.owner));
         match &next {
             Some(next) => {
                 drain.has_barrier = next.drains;
@@ -754,6 +759,14 @@ impl Ring {
             }
         }
         next
+    }
+
+    /// Whether requests of `owner` wait for others, or are on their way to it
+    /// after they did.
+    pub(super) fn has_deferred_of(&self, owner: &Arc<Task>) -> bool {
+        let drain = self.drain.lock();
+        let mut waiting = drain.queue.iter();
+        drain.in_hand == Some(address(owner)) || waiting.any(|one| Arc::ptr_eq(&one.owner, owner))
     }
 
     /// Ends the deferred requests whose thread `is_meant`.
@@ -789,6 +802,11 @@ impl Ring {
         });
         self.leave(owner, next, false, None);
     }
+}
+
+/// Where `task` lies, which tells it from every other while it is there.
+fn address(task: &Arc<Task>) -> usize {
+    Arc::as_ptr(task) as usize
 }
 
 /// Requests whose turn came on another thread than theirs.

@@ -77,7 +77,7 @@ use crate::{
         current,
         work::{self, Work},
     },
-    sched::Task,
+    sched::{self, Task},
     sync::IrqSpinLock,
 };
 
@@ -409,31 +409,69 @@ impl Attached {
             rings.push(Arc::downgrade(ring));
         }
     }
+
+    /// Takes the rings that are still there from the thread, which is done
+    /// with all of them.
+    fn detach(&self) -> Vec<Arc<Ring>> {
+        let registered = core::mem::take(&mut *self.registered.lock());
+        drop(registered);
+        let rings = core::mem::take(&mut *self.rings.lock());
+        rings.iter().filter_map(Weak::upgrade).collect()
+    }
 }
 
-/// The calling thread ends, or with `execs` runs another program: its
-/// requests that could hold a ring open for good end, and all of them in the
-/// second case. Nobody is left to ask a ring that only it submitted to for
-/// the results of the others.
-pub fn leave(execs: bool) {
+/// The calling thread ends: its requests that could hold a ring open for good
+/// end. Nobody is left to ask a ring that only it submitted to for the results
+/// of the others.
+pub fn leave() {
     let current = current();
-    let attached = &current.thread().rings;
-    let registered = core::mem::take(&mut *attached.registered.lock());
-    drop(registered);
-    let rings = core::mem::take(&mut *attached.rings.lock());
-    for ring in rings.iter().filter_map(Weak::upgrade) {
-        let is_own = |owner: &Arc<Task>| Arc::ptr_eq(owner, current.task());
-        if execs {
-            ring.fail_deferred(is_own);
-        }
+    for ring in current.thread().rings.detach() {
         let ends_some = ring.cancel_everything(|request| {
-            is_own(request.owner()) && (execs || request.is_on_ring())
+            Arc::ptr_eq(request.owner(), current.task()) && request.is_on_ring()
         });
-        if ring.is_issuer() && (execs || ends_some) {
+        if ring.is_issuer() && ends_some {
             ring.stop_deferring();
         }
     }
-    if execs {
-        poller::stop_all(current.process());
+}
+
+/// The calling thread runs another program: ends everything it asked for, on
+/// any ring, and waits until nothing is left of it. A request is made with
+/// the credentials that its thread has at the time, so one that outlived this
+/// would be the old program's with the privileges of the new one.
+///
+/// What is linked to a request, or waits for others to be over, is not made
+/// any more, and no timeout begins again. So this takes as long as the
+/// transfers that the disk has begun and the calls that workers are amid, and
+/// no signal cuts that short.
+pub fn end_all() {
+    let current = current();
+    let (task, process) = (current.task(), current.process());
+    poller::stop_all(process);
+    let rings = current.thread().rings.detach();
+    // What is over by now says so before the rest is called off.
+    rings.iter().for_each(|ring| ring.do_work());
+    for ring in &rings {
+        if ring.is_issuer() {
+            ring.stop_deferring();
+        }
+    }
+    loop {
+        for ring in &rings {
+            ring.fail_deferred(|owner| Arc::ptr_eq(owner, task));
+            ring.abandon_everything(task);
+        }
+        work::settle();
+        // Only jobs of rings are left: those of AIO were waited for.
+        process.abandon_jobs(task);
+        work::settle();
+        let has_some = rings.iter().any(|ring| ring.has_some_of(task));
+        // In this order: what another process had in hand is left before the
+        // ring has it no more.
+        if !has_some && !work::is_left() {
+            return;
+        }
+        // Another process that shares the ring is amid handing it over.
+        sched::yield_now();
     }
 }

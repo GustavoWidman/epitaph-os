@@ -212,7 +212,7 @@ impl Workers {
     }
 
     /// Ends every job for `owner`, and waits for those under way.
-    pub(super) fn abandon(&self, owner: &Arc<Task>) {
+    fn abandon(&self, owner: &Arc<Task>) {
         let is = |task: &Arc<Task>| Arc::ptr_eq(task, owner);
         self.give_up(
             |item| is(&item.identity.owner),
@@ -466,5 +466,13 @@ impl Process {
     /// The workers of the process, none until there is a job.
     pub fn workers(&self) -> &Workers {
         self.workers.call_once(Workers::new)
+    }
+
+    /// Ends every job for `owner`, the calling thread, and waits for those
+    /// that a worker is amid.
+    pub fn abandon_jobs(&self, owner: &Arc<Task>) {
+        if let Some(workers) = self.workers.get() {
+            workers.abandon(owner);
+        }
     }
 }

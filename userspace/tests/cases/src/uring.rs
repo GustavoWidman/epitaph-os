@@ -498,6 +498,12 @@ impl Ring {
         self.word(offsets.tail).store(tail, Ordering::Release);
     }
 
+    /// Goes on after what another process that shares the ring pushed.
+    pub fn catch_up(&self) {
+        let tail = self.word(self.params.sq_off.tail).load(Ordering::Acquire);
+        self.tail.store(tail, Ordering::Relaxed);
+    }
+
     pub fn push_all(&self, sqes: &[Sqe]) {
         for &sqe in sqes {
             self.push(sqe);

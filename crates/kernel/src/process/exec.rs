@@ -10,7 +10,7 @@ use super::{
     current, persona,
     signal::{self, SI_KERNEL, SI_USER},
     trace::{self, Seal},
-    work, Current, Life, Mm, Pid, Process, Thread, ThreadMm,
+    Current, Life, Mm, Pid, Process, Thread, ThreadMm,
 };
 use crate::{
     arch::{CurrentArch, TrapFrame, User, UserFrame},
@@ -94,9 +94,9 @@ pub fn execve(
         thread.set_places(thread.fs(), namespaces.with_new_time());
     }
 
-    // What is under way for the old address space ends in it.
-    uring::leave(true);
-    work::settle();
+    // What is under way for the old program ends with its memory and its
+    // credentials. Nothing it asked for may be made with those of the new one.
+    uring::end_all();
     thread.leave_translator();
     let robust_list = thread.robust_list.swap(0, Ordering::Relaxed);
     if robust_list != 0 {

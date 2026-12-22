@@ -1,23 +1,32 @@
-// standalone: Executes itself through /proc/self/exe.
+// standalone: Executes itself through /proc/self/exe, and as a copy that is set-user-ID.
 //! What becomes of requests when their ring is closed, their thread or
 //! process ends, the program is replaced or forks, on every CPU at once.
 
-use std::ffi::CString;
+use std::ffi::{c_int, CString};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use cases::aio::{Context, Iocb, FSYNC};
-use cases::identity::{expect, must};
+use cases::identity::{become_user, expect, install, must, Identity};
 use cases::net::{PollFd, POLLERR};
 use cases::raw::{self, call, Sys, EEXIST, EINTR};
 use cases::sys;
-use cases::uring::{enter, register, setup, sqe, Op, Ring, Sqe, Time};
+use cases::uring::{enter, register, setup, sqe, Op, Params, Ring, Sqe, Time};
 
 const ECANCELED: i32 = 125;
+/// A set-user-ID copy of this program.
+const PROGRAM: &str = "/tmp/uring-ends-program";
+const POLL_IN: u32 = 1;
+const TIMEOUT_MULTISHOT: u32 = 1 << 6;
+
+extern "C" {
+    fn dup2(old: c_int, new: c_int) -> c_int;
+}
 
 fn pipe() -> (File, File) {
     let (read, write) = sys::pipe_pair();
@@ -183,6 +192,129 @@ fn execs() {
     expect(sys::exit_code(sys::wait(child)), Some(6), "it runs");
 }
 
+/// Runs `submit` as another user in a child that then becomes the set-user-ID
+/// program [`PROGRAM`]. Returns once that runs, with what it waits for the end
+/// of before it ends.
+fn leaves_behind(submit: impl FnOnce()) -> (sys::Pid, File) {
+    let (waits, ends) = pipe();
+    let (mut begun, begins) = pipe();
+    let child = sys::spawn(|| {
+        become_user(1000, 1000, &[]);
+        submit();
+        // SAFETY: all are descriptors of this process, two of which become the
+        // standard ones of the program.
+        unsafe {
+            dup2(waits.as_raw_fd(), 0);
+            dup2(begins.as_raw_fd(), 1);
+            sys::close(ends.as_raw_fd());
+        }
+        let error = Command::new(PROGRAM).arg("hold").exec();
+        eprintln!("exec: {error}");
+        1
+    });
+    drop((waits, begins));
+    let mut user = [0; 1];
+    must(begun.read_exact(&mut user), "wait for the program");
+    expect(user, *b"0", "whose privileges the program has");
+    (child, ends)
+}
+
+/// A wait for something to read in `file`.
+fn poll(file: &File) -> Sqe {
+    Sqe::new(Op::POLL_ADD, 1).on(file).op_flags(POLL_IN)
+}
+
+/// What is linked to a request that ends as the thread runs another program,
+/// or waits for others to be over, is not made by the new program.
+fn execs_in_a_chain() {
+    let kinds = [
+        0,
+        setup::COOP_TASKRUN,
+        setup::SINGLE_ISSUER | setup::DEFER_TASKRUN,
+    ];
+    for flags in kinds {
+        let params = Params {
+            cq_entries: 4096,
+            ..Params::flags(flags | setup::R_DISABLED | setup::CQSIZE)
+        };
+        let ring = must(Ring::create(16, params), "make a ring");
+        let (first, _kept) = pipe();
+        let (second, mut opens) = pipe();
+        let (mut said, says) = pipe();
+        let period = Time {
+            sec: 0,
+            nsec: 20_000,
+        };
+        let (child, ends) = leaves_behind(|| {
+            must(ring.register(register::ENABLE_RINGS, 0, 0), "enable");
+            let say = Sqe::new(Op::WRITE, 2).on(&says).from(b"x");
+            let again = Sqe::new(Op::TIMEOUT, 3).at(period.address(), 1);
+            // The first ends as the program does, and only then does the
+            // second begin to wait.
+            ring.start(&[
+                poll(&first).with(sqe::IO_HARDLINK),
+                poll(&second).with(sqe::IO_LINK),
+                say,
+                again.op_flags(TIMEOUT_MULTISHOT),
+                say.with(sqe::IO_DRAIN),
+            ]);
+        });
+        drop(says);
+        must(opens.write_all(b"now"), "let the second go on");
+        std::thread::sleep(Duration::from_millis(20));
+        let ready = ring.ready();
+        std::thread::sleep(Duration::from_millis(20));
+        expect(ring.ready(), ready, "results after the program began");
+        drop(ends);
+        expect(sys::exit_code(sys::wait(child)), Some(7), "the program");
+        let mut bytes = Vec::new();
+        must(said.read_to_end(&mut bytes), "read");
+        expect(bytes, vec![], "what the new program wrote");
+    }
+}
+
+/// And so nobody who shares the ring has a program with more privileges open a
+/// file for them.
+fn execs_with_privileges() {
+    let secret = "/tmp/uring-ends-secret";
+    must(std::fs::write(secret, b"secret"), "write the file");
+    let mode = std::fs::Permissions::from_mode(0o600);
+    must(std::fs::set_permissions(secret, mode), "chmod");
+    let name = raw::text(secret);
+    let ring = Ring::new(8);
+    let empty = [-1i32; 1];
+    must(ring.register_all(register::FILES, &empty), "make a table");
+    let (first, _kept) = pipe();
+    let (second, mut opens) = pipe();
+    let (child, ends) = leaves_behind(|| {
+        // It may not open the file itself.
+        let refused = File::open(secret).err().and_then(|err| err.raw_os_error());
+        expect(refused, Some(raw::EACCES), "open");
+        let open = Sqe::new(Op::OPENAT, 2).fd(-100).at(raw::at(&name), 0);
+        ring.start(&[
+            poll(&first).with(sqe::IO_HARDLINK),
+            poll(&second).with(sqe::IO_HARDLINK),
+            open.file_index(1),
+        ]);
+    });
+    must(opens.write_all(b"now"), "let the second go on");
+    std::thread::sleep(Duration::from_millis(20));
+    let mut bytes = [0u8; 8];
+    let read = Sqe::new(Op::READ, 3).slot(0).into(&mut bytes);
+    ring.catch_up();
+    ring.start(&[read]);
+    let ended = loop {
+        let end = ring.wait();
+        if end.user_data == 3 {
+            break end.res;
+        }
+    };
+    expect(ended, -raw::EBADF, "a read of the file");
+    drop(ends);
+    expect(sys::exit_code(sys::wait(child)), Some(7), "the program");
+    must(std::fs::remove_file(secret), "remove");
+}
+
 /// The requests of a ring stay with the process that made them after a fork,
 /// and the child may use the ring by itself.
 fn forks() {
@@ -290,7 +422,20 @@ fn race(random: u64) {
     );
 }
 
+/// The set-user-ID program: says whose privileges it has, and makes calls,
+/// with which the work left for it gets done, until its input ends.
+fn hold() -> ! {
+    let user = Identity::own().uids[1];
+    must(sys::write_all(1, user.to_string().as_bytes()), "say");
+    let mut input = Vec::new();
+    must(std::io::stdin().read_to_end(&mut input), "wait");
+    std::process::exit(7);
+}
+
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("hold") {
+        hold();
+    }
     if std::env::args().nth(1).is_some() {
         let mut none = [0; 1];
         let _ = File::open("/dev/null").and_then(|mut f| f.read(&mut none));
@@ -303,6 +448,10 @@ fn main() {
     exits();
     behind_workers();
     execs();
+    install(PROGRAM, 0, 0, 0o4755);
+    execs_in_a_chain();
+    execs_with_privileges();
+    must(std::fs::remove_file(PROGRAM), "remove");
     forks();
     closed_while_waiting();
     races();
