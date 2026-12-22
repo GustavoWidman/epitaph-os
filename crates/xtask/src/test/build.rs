@@ -622,10 +622,11 @@ fn liburing_tests(target: Target) -> Result<PathBuf, String> {
 /// giving one to the service manager, whose release build has one codegen unit.
 const PARALLEL_JOBS: usize = 4;
 
-const DISK_PROGRAMS: [&str; 6] = [
+const DISK_PROGRAMS: [&str; 7] = [
     "crash",
     "pressure",
     "out_of_memory",
+    "cached_first",
     "fsync_append",
     "direct_reads",
     "swap",

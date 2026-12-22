@@ -586,7 +586,8 @@ impl Image {
                     format!(
                         "{PRESSURE_TEST} /libexec/pressure {PRESSURE_FILE_MIB} {PRESSURE_FREE_MIB}\n\
                          {LOOP_TEST} /bin/sh /tests/loop_mount.sh pressure\n\
-                         {OUT_OF_MEMORY_TEST} /libexec/out_of_memory\n"
+                         {OUT_OF_MEMORY_TEST} /libexec/out_of_memory\n\
+                         {CACHED_FIRST_TEST} /libexec/cached_first\n"
                     ),
                 ),
             ],
@@ -671,10 +672,15 @@ impl Image {
                 "nixos::home_fallback".into(),
             ],
             Self::UsbNet => vec!["usbnet::traffic".into(), "usbnet::unplug".into()],
-            Self::Pressure => [PRESSURE_TEST, LOOP_TEST, OUT_OF_MEMORY_TEST]
-                .iter()
-                .map(|test| format!("pressure::{test}"))
-                .collect(),
+            Self::Pressure => [
+                PRESSURE_TEST,
+                LOOP_TEST,
+                OUT_OF_MEMORY_TEST,
+                CACHED_FIRST_TEST,
+            ]
+            .iter()
+            .map(|test| format!("pressure::{test}"))
+            .collect(),
             Self::Swap => SWAP_TESTS
                 .iter()
                 .map(|case| format!("swap::{case}"))
@@ -766,8 +772,9 @@ const PRESSURE_FILE_MIB: u32 = 48;
 const PRESSURE_FREE_MIB: u32 = 24;
 const LOOP_TEST: &str = "loop";
 const PRESSURE_TEST: &str = "write_beyond_memory";
-/// The boot's other test, which runs the machine out of memory.
+/// The boot's tests that run the machine out of memory.
 const OUT_OF_MEMORY_TEST: &str = "out_of_memory";
+const CACHED_FIRST_TEST: &str = "cached_first";
 
 /// The swap boot's memory and the size of its blank disk, in MiB: the
 /// disk holds what `swap::timings` writes beyond three times the memory.

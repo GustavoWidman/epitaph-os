@@ -23,6 +23,10 @@ name = "out_of_memory"
 path = "src/out_of_memory.rs"
 
 [[bin]]
+name = "cached_first"
+path = "src/cached_first.rs"
+
+[[bin]]
 name = "fsync_append"
 path = "src/fsync_append.rs"
 
