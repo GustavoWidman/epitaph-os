@@ -1,0 +1,64 @@
+//! Extended attributes. A name and its value fit one item.
+
+use super::*;
+
+/// The longest name of an attribute.
+const NAME_LIMIT: usize = 255;
+
+fn parse(mut v: &[u8]) -> Result<(&[u8], &[u8])> {
+    let len = usize::from(take(&mut v, 1)?[0]);
+    let name = take(&mut v, len)?;
+    Ok((name, v))
+}
+
+impl<D: Device> Volume<D> {
+    fn attribute_slot(&self, id: u64, name: &[u8]) -> core::result::Result<Key, Option<Key>> {
+        self.slot(Key(id, ATTRIBUTE, names::hash(&[name])), |v| {
+            parse(v).is_ok_and(|(other, _)| other == name)
+        })
+    }
+
+    pub fn attribute(&self, id: u64, name: &[u8]) -> Result<&[u8]> {
+        let key = self.attribute_slot(id, name).map_err(|_| Error::Missing)?;
+        Ok(parse(self.tree.get(key).ok_or(Error::Missing)?)?.1)
+    }
+
+    /// The names and values of an object's attributes.
+    pub fn attributes(&self, id: u64) -> impl Iterator<Item = Result<(&[u8], &[u8])>> {
+        self.tree
+            .range(Key(id, ATTRIBUTE, 0), Key(id, ATTRIBUTE, u64::MAX))
+            .map(|(_, v)| parse(v))
+    }
+
+    /// Sets an attribute, or removes it if there is no value.
+    pub fn set_attribute(&mut self, id: u64, name: &[u8], value: Option<&[u8]>) -> Result<()> {
+        self.writable()?;
+        let mut inode = self.inode(id)?;
+        if name.is_empty() || name.len() > NAME_LIMIT || name.contains(&0) {
+            return Err(Error::Invalid);
+        }
+        let slot = self.attribute_slot(id, name);
+        let item = match value {
+            Some(value) => {
+                let mut v = Vec::with_capacity(1 + name.len() + value.len());
+                v.push(name.len() as u8);
+                v.extend(name);
+                v.extend(value);
+                if v.len() > tree::MAX_VALUE {
+                    return Err(Error::Full);
+                }
+                Some(v)
+            }
+            None => None,
+        };
+        let key = match (slot, &item) {
+            (Ok(key), _) => key,
+            (Err(free), Some(_)) => free.ok_or(Error::Full)?,
+            (Err(_), None) => return Err(Error::Missing),
+        };
+        let bytes = item.as_ref().map_or(0, Vec::len);
+        self.reserve(0, bytes, item.is_some())?;
+        inode.ctime = self.now;
+        self.record(vec![(key, item), self.inode_change(id, inode)?])
+    }
+}

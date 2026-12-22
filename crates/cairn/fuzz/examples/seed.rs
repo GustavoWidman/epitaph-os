@@ -1,8 +1,8 @@
 //! Generate seed corpora from real Cairn test volumes for all five fuzz targets.
 #![forbid(unsafe_code)]
 
-use cairn::{Volume, BLOCK, RENAME_EXCHANGE, ROOT, SECTOR};
-use cairn_fuzz::{SparseDisk, BASE, GROUP, LOG, LOG_START, NODE};
+use cairn::{Kind, New, Volume, BLOCK, RENAME_EXCHANGE, ROOT, SECTOR};
+use cairn_fuzz::{format, SparseDisk, BASE, GROUP, LOG, LOG_START, MAGIC, NODE, SUPER};
 use crc32c::crc32c;
 use std::collections::BTreeSet;
 use std::fs;
@@ -13,22 +13,32 @@ fn write_seed(dir: &Path, name: &str, bytes: &[u8]) {
     fs::write(dir.join(name), bytes).unwrap();
 }
 
+fn clean(disk: &SparseDisk) {
+    let report = cairn_check::check(&mut disk.read_only_clone());
+    assert!(report.is_clean(), "{report:?}");
+}
+
 fn build_empty() -> SparseDisk {
-    Volume::format(SparseDisk::new(BASE + 24))
-        .unwrap()
-        .into_device()
+    format(SparseDisk::new(BASE + 24)).unwrap().into_device()
 }
 
 fn build_rich(capacity: u32, with_log: bool, wrapped: bool) -> SparseDisk {
-    let mut fs = Volume::format(SparseDisk::new(capacity)).unwrap();
+    let mut fs = format(SparseDisk::new(capacity)).unwrap();
     let dir = fs.mkdir(ROOT, b"store").unwrap();
     for i in 0..8u8 {
         let name = format!("f{i}");
-        fs.file_with_mode(dir, name.as_bytes(), &[i; 1024], i % 2 == 0)
+        let perm = if i % 2 == 0 { 0o755 } else { 0o644 };
+        let id = fs
+            .create(dir, name.as_bytes(), &New::of(Kind::File, perm), &[i; 1024])
             .unwrap();
+        fs.set_attribute(id, b"user.seed", Some(&[i; 20])).unwrap();
     }
     fs.symlink(dir, b"sym", b"f0").unwrap();
     let db = fs.file(ROOT, b"db", &[0x22; 8 * BLOCK]).unwrap();
+    fs.create(dir, b"pipe", &New::of(Kind::Fifo, 0o600), &[])
+        .unwrap();
+    fs.link(db, dir, b"again").unwrap();
+    fs.write(db, 12 * BLOCK, &[0x23; 100]).unwrap();
     fs.checkpoint().unwrap();
 
     fs.write(db, BLOCK, &[0x44; 2 * BLOCK]).unwrap();
@@ -43,10 +53,10 @@ fn build_rich(capacity: u32, with_log: bool, wrapped: bool) -> SparseDisk {
         let mut disk = fs.into_device();
         for slot in 0..2u32 {
             let mut b = disk.get_block(slot);
-            if &b[..8] == b"CAIRN003" {
+            if &b[..8] == MAGIC {
                 b[24..28].copy_from_slice(&(LOG - 2).to_le_bytes());
-                let sum = crc32c(&b[..56]);
-                b[56..60].copy_from_slice(&sum.to_le_bytes());
+                let sum = crc32c(&b[..SUPER]);
+                b[SUPER..SUPER + 4].copy_from_slice(&sum.to_le_bytes());
                 disk.set_block(slot, &b);
             }
         }
@@ -61,15 +71,16 @@ fn build_rich(capacity: u32, with_log: bool, wrapped: bool) -> SparseDisk {
         let big = fs.file(ROOT, b"direct", &[0x99; 65536]).unwrap();
         fs.fsync(big).unwrap();
         fs.remove(dir, b"f2").unwrap();
+        fs.unlink(dir, b"f3", true).unwrap();
         fs.fsync(ROOT).unwrap();
     }
     let disk = fs.into_device();
-    assert!(cairn_check::check(&mut disk.read_only_clone()).is_clean());
+    clean(&disk);
     disk
 }
 
 fn build_multilevel() -> SparseDisk {
-    let mut fs = Volume::format(SparseDisk::new(BASE + 160)).unwrap();
+    let mut fs = format(SparseDisk::new(BASE + 160)).unwrap();
     let dir = fs.mkdir(ROOT, b"many").unwrap();
     // Enough inline files to split leaves and create an internal root node.
     for i in 0..32u16 {
@@ -78,14 +89,14 @@ fn build_multilevel() -> SparseDisk {
     }
     fs.checkpoint().unwrap();
     let disk = fs.into_device();
-    assert!(cairn_check::check(&mut disk.read_only_clone()).is_clean());
+    clean(&disk);
     disk
 }
 
 fn build_65_groups() -> SparseDisk {
-    let fs = Volume::format(SparseDisk::new(BASE + 65 * GROUP + 32)).unwrap();
+    let fs = format(SparseDisk::new(BASE + 65 * GROUP + 32)).unwrap();
     let disk = fs.into_device();
-    assert!(cairn_check::check(&mut disk.read_only_clone()).is_clean());
+    clean(&disk);
     disk
 }
 
@@ -94,7 +105,7 @@ fn best_super(disk: &SparseDisk) -> [u8; BLOCK] {
     let mut best_gen = 0u64;
     for slot in 0..2u32 {
         let b = disk.get_block(slot);
-        if &b[..8] == b"CAIRN003" {
+        if &b[..8] == MAGIC {
             let g = u64::from_le_bytes(b[8..16].try_into().unwrap());
             if g > best_gen {
                 best_gen = g;
@@ -144,8 +155,8 @@ fn seed_superblock(out_dir: &Path, name: &str, disk: &SparseDisk) {
         let mut buf = Vec::new();
         buf.push(flags);
         buf.extend_from_slice(&disk.capacity.to_le_bytes());
-        buf.extend_from_slice(&s0[..64]);
-        buf.extend_from_slice(&s1[..64]);
+        buf.extend_from_slice(&s0[..SUPER + 4]);
+        buf.extend_from_slice(&s1[..SUPER + 4]);
         write_seed(out_dir, &format!("{name}_{suffix}"), &buf);
     }
 }

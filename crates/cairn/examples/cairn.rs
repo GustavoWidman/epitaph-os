@@ -1,6 +1,6 @@
 //! The host half of cargo xtask bench cairn.
 #![forbid(unsafe_code)]
-use cairn::{Device, Error, Kind, Result, Volume, BLOCK, ROOT, SECTOR};
+use cairn::{Device, Error, Kind, New, Result, Volume, BLOCK, ROOT, SECTOR};
 use cairn_loads::{offsets, pattern, Archive, Files, Node, Stage, Stats, COUNT, MIB, PAGE, SIZE};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -94,9 +94,10 @@ impl Host<'_> {
     }
 
     fn walk(&self, dir: u64, prefix: &str, all: &mut BTreeMap<String, (Kind, u64)>) {
-        for e in self.fs.list(dir).unwrap() {
-            let path = format!("{prefix}{}", String::from_utf8(e.name).unwrap());
-            assert_eq!(self.fs.stat(e.id).unwrap().0, e.kind);
+        for e in self.fs.list(dir, 0).unwrap() {
+            let e = e.unwrap();
+            let path = format!("{prefix}{}", std::str::from_utf8(e.name).unwrap());
+            assert_eq!(self.fs.inode(e.id).unwrap().kind, e.kind);
             if e.kind == Kind::Directory {
                 self.walk(e.id, &format!("{path}/"), all);
             }
@@ -110,8 +111,13 @@ impl Host<'_> {
         assert!(buf == data, "object {id}, offset {offset}");
     }
 
+    fn stat(&self, id: u64) -> (Kind, usize) {
+        let inode = self.fs.inode(id).unwrap();
+        (inode.kind, inode.size)
+    }
+
     fn database(&mut self, id: u64) {
-        assert_eq!(self.fs.stat(id).unwrap(), (Kind::File, SIZE));
+        assert_eq!(self.stat(id), (Kind::File, SIZE));
         let mut last = vec![None; SIZE / PAGE];
         for (i, offset) in offsets().enumerate() {
             last[offset / PAGE] = Some(i);
@@ -141,7 +147,8 @@ impl Files for Host<'_> {
     }
     fn file(&mut self, path: &str, data: &[u8], exec: bool) -> u64 {
         let (p, name) = self.parent(path);
-        self.fs.file_with_mode(p, name, data, exec).unwrap()
+        let new = New::of(Kind::File, if exec { 0o755 } else { 0o644 });
+        self.fs.create(p, name, &new, data).unwrap()
     }
     fn symlink(&mut self, path: &str, target: &str) {
         let (p, name) = self.parent(path);
@@ -199,7 +206,7 @@ impl Files for Host<'_> {
                 }
                 Node::File(bytes, exec) => {
                     assert_eq!(kind, Kind::File);
-                    assert_eq!(self.fs.executable(id).unwrap(), *exec);
+                    assert_eq!((self.fs.inode(id).unwrap().perm & 0o111 != 0), *exec);
                     *bytes
                 }
                 Node::Link(target) => {
@@ -207,20 +214,20 @@ impl Files for Host<'_> {
                     target.as_bytes()
                 }
             };
-            assert_eq!(self.fs.stat(id).unwrap().1, bytes.len());
+            assert_eq!(self.fs.inode(id).unwrap().size, bytes.len());
             self.check(id, 0, bytes);
         }
         if stage >= Stage::Small {
             assert_eq!(all.remove("small").unwrap().0, Kind::Directory);
             for i in 0..COUNT {
                 let (_, id) = all.remove(&format!("small/{i}")).unwrap();
-                assert_eq!(self.fs.stat(id).unwrap(), (Kind::File, 1024));
+                assert_eq!(self.stat(id), (Kind::File, 1024));
                 self.check(id, 0, &pattern::<1024>(i));
             }
         }
         if stage >= Stage::Append {
             let (_, id) = all.remove("append").unwrap();
-            assert_eq!(self.fs.stat(id).unwrap(), (Kind::File, COUNT * BLOCK));
+            assert_eq!(self.stat(id), (Kind::File, COUNT * BLOCK));
             for i in 0..COUNT {
                 self.check(id, i * BLOCK, &pattern::<BLOCK>(i));
             }
@@ -252,11 +259,11 @@ fn main() {
         memory = RefCell::new(vec![0xff; CAPACITY]);
         Backing::Memory(&memory)
     };
-    let fs = Volume::format(Disk {
+    let disk = Disk {
         backing,
         counts: Stats::default(),
-    })
-    .unwrap();
+    };
+    let fs = Volume::format(disk, [0; 16], b"", 0).unwrap();
     let mut host = Host { fs };
     for line in cairn_loads::run(&mut host, &archive) {
         println!("{line}");

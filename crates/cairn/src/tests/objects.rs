@@ -1,0 +1,513 @@
+//! What objects have besides a name and dense content, and full volumes.
+use super::*;
+
+fn small(blocks: u32) -> Disk {
+    Disk {
+        capacity: Some(BASE + blocks),
+        ..Disk::default()
+    }
+}
+
+#[test]
+fn inodes_keep_every_field() -> Result<()> {
+    let mut fs = format_disk(Disk::default())?;
+    let mut ids = Vec::new();
+    for (i, kind) in [
+        Kind::Directory,
+        Kind::File,
+        Kind::Symlink,
+        Kind::CharDevice,
+        Kind::BlockDevice,
+        Kind::Fifo,
+        Kind::Socket,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fs.now = -5 + i as i64;
+        let new = New {
+            kind,
+            perm: 0o7000 | i as u16,
+            flags: 0x10 + i as u32,
+            uid: u32::MAX - i as u32,
+            gid: 100 + i as u32,
+            rdev: if matches!(kind, Kind::CharDevice | Kind::BlockDevice) {
+                0x0010_0801
+            } else {
+                0
+            },
+        };
+        let name = format!("{i}");
+        let id = fs.create(ROOT, name.as_bytes(), &new, &[])?;
+        ids.push((id, new, fs.now));
+    }
+    assert_eq!(fs.inode(ROOT)?.mtime, fs.now);
+    fs.fsync(ROOT)?;
+    for _ in 0..2 {
+        fs = mount(fs.disk)?;
+        for &(id, new, time) in &ids {
+            let inode = fs.inode(id)?;
+            let expected = Inode {
+                generation: inode.generation,
+                ..new.inode(1, 0, time)
+            };
+            assert_eq!(inode, expected);
+        }
+        fs.checkpoint()?;
+    }
+    let (id, ..) = ids[1];
+    fs.now = 1 << 61;
+    fs.update(id, |inode| {
+        inode.perm = 0o640;
+        inode.uid = 7;
+        inode.atime = i64::MIN;
+        // What a caller must not reach.
+        inode.size = 99;
+        inode.links = 0;
+        inode.kind = Kind::Fifo;
+    })?;
+    fs.fsync(id)?;
+    let fs = mount(fs.disk)?;
+    let inode = fs.inode(id)?;
+    assert_eq!((inode.perm, inode.uid, inode.atime), (0o640, 7, i64::MIN));
+    assert_eq!((inode.kind, inode.size, inode.links), (Kind::File, 0, 1));
+    Ok(())
+}
+
+#[test]
+fn only_files_and_links_have_content() -> Result<()> {
+    let mut fs = format_disk(Disk::default())?;
+    for kind in [Kind::Directory, Kind::Fifo, Kind::CharDevice] {
+        let new = New::of(kind, 0o600);
+        assert_eq!(fs.create(ROOT, b"x", &new, b"data"), Err(Error::Invalid));
+        let id = fs.create(ROOT, b"x", &new, &[])?;
+        assert_eq!(fs.write(id, 0, b"data"), Err(Error::Invalid));
+        assert_eq!(fs.truncate(id, 5), Err(Error::Invalid));
+        assert_eq!(fs.punch(id, 0, 5), Err(Error::Invalid));
+        assert_eq!(fs.read(id, 0, &mut [0]), Err(Error::Invalid));
+        fs.remove(ROOT, b"x")?;
+    }
+    assert_eq!(fs.symlink(ROOT, b"x", &[b'a'; BLOCK]), Err(Error::Invalid));
+    Ok(())
+}
+
+#[test]
+fn hard_links_share_an_object() -> Result<()> {
+    let mut fs = format_disk(Disk::default())?;
+    let dir = fs.mkdir(ROOT, b"dir")?;
+    let id = fs.file(ROOT, b"first", &[1; 3 * BLOCK])?;
+    // More names in one directory than one item could hold.
+    let long = |i: usize| format!("{i:0>200}");
+    for i in 0..100 {
+        fs.link(id, dir, long(i).as_bytes())?;
+    }
+    assert_eq!(fs.link(id, dir, long(3).as_bytes()), Err(Error::Exists));
+    assert_eq!(fs.link(dir, ROOT, b"again"), Err(Error::Invalid));
+    fs.fsync(id)?;
+    fs = mount(fs.disk)?;
+    assert_eq!(fs.inode(id)?.links, 101);
+    assert_eq!(
+        fs.names(id)
+            .filter(|n| matches!(n, Ok((d, _)) if *d == dir))
+            .count(),
+        100
+    );
+    // Renaming one name over another of the same object does nothing.
+    fs.rename(ROOT, b"first", dir, long(0).as_bytes(), 0)?;
+    assert_eq!(fs.lookup(ROOT, b"first")?, id);
+    fs.rename(ROOT, b"first", ROOT, b"second", 0)?;
+    // Replacing a name leaves the others.
+    fs.file(ROOT, b"other", b"other")?;
+    fs.rename(ROOT, b"other", dir, long(0).as_bytes(), 0)?;
+    assert_eq!(fs.inode(id)?.links, 100);
+    for i in 1..100 {
+        fs.remove(dir, long(i).as_bytes())?;
+    }
+    fs.checkpoint()?;
+    fs = mount(fs.disk)?;
+    assert_eq!(fs.inode(id)?.links, 1);
+    check(&mut fs, id, &[1; 3 * BLOCK]);
+    fs.remove(ROOT, b"second")?;
+    assert_eq!(fs.inode(id), Err(Error::Missing));
+    fs.checkpoint()?;
+    mount(fs.disk)?;
+    Ok(())
+}
+
+#[test]
+fn files_in_use_outlive_their_names_until_a_crash() -> Result<()> {
+    let mut fs = format_disk(Disk::default())?;
+    fs.checkpoint()?;
+    let free = fs.usage().free;
+    let id = fs.file(ROOT, b"x", &[1; 100 * 1024])?;
+    let other = fs.file(ROOT, b"y", b"y")?;
+    fs.unlink(ROOT, b"x", true)?;
+    fs.append(id, b"more")?;
+    fs.rename(ROOT, b"y", ROOT, b"z", RENAME_KEEP)?;
+    let temporary = fs.unnamed(&New::of(Kind::File, 0o600))?;
+    fs.write(temporary, 0, b"temporary")?;
+    let replaced = fs.file(ROOT, b"w", b"w")?;
+    fs.rename(ROOT, b"z", ROOT, b"w", RENAME_KEEP)?;
+    assert_eq!(fs.lookup(ROOT, b"w")?, other);
+    assert_eq!(fs.inode(replaced)?.links, 0);
+    let lasting = fs.unnamed(&New::of(Kind::File, 0o600))?;
+    fs.write(lasting, 0, b"lasting")?;
+    fs.link(lasting, ROOT, b"lasting")?;
+    assert_eq!(fs.release(lasting), Err(Error::Invalid));
+    fs.fsync(id)?;
+
+    let mut fs = mount(fs.disk)?;
+    let mut end = [0; 4];
+    assert_eq!(fs.read(id, 100 * 1024, &mut end)?, 4);
+    assert_eq!(&end, b"more");
+    fs.disk.writes.clear();
+    assert_eq!(fs.release_orphans()?, 3);
+    for id in [id, temporary, replaced] {
+        assert_eq!(fs.inode(id), Err(Error::Missing));
+    }
+    check(&mut fs, lasting, b"lasting");
+    fs.remove(ROOT, b"lasting")?;
+    fs.remove(ROOT, b"w")?;
+    fs.checkpoint()?;
+    let fs = mount(fs.disk)?;
+    assert_eq!(fs.usage().free, free);
+    Ok(())
+}
+
+#[test]
+fn holes_read_as_zeros_and_take_no_blocks() -> Result<()> {
+    let mut fs = format_disk(Disk::default())?;
+    let id = fs.file(ROOT, b"x", b"head")?;
+    fs.checkpoint()?;
+    let free = fs.usage().free;
+    // Past the end of a file that is an item, then of one with extents.
+    fs.write(id, 10 * BLOCK + 5, b"middle")?;
+    fs.write(id, 1 << 40, b"tail")?;
+    fs.truncate(id, 1 << 41)?;
+    fs.fsync(id)?;
+    for _ in 0..2 {
+        fs = mount(fs.disk)?;
+        assert_eq!(fs.inode(id)?.size, 1 << 41);
+        let mut data = vec![9; 12 * BLOCK];
+        assert_eq!(fs.read(id, 0, &mut data)?, data.len());
+        let mut expected = vec![0; 12 * BLOCK];
+        expected[..4].copy_from_slice(b"head");
+        expected[10 * BLOCK + 5..][..6].copy_from_slice(b"middle");
+        assert_eq!(data, expected);
+        let mut tail = [9; 6];
+        assert_eq!(fs.read(id, (1 << 40) - 1, &mut tail)?, 6);
+        assert_eq!(&tail, b"\0tail\0");
+        assert_eq!(fs.place(id, 1)?, Place::Hole(9));
+        fs.checkpoint()?;
+    }
+    assert_eq!(free - fs.usage().free, 3);
+    fs.truncate(id, 11)?;
+    check(&mut fs, id, b"head\0\0\0\0\0\0\0");
+    assert_eq!(fs.write(id, MAX_SIZE, b"x"), Err(Error::TooLarge));
+    assert_eq!(fs.truncate(id, MAX_SIZE + 1), Err(Error::TooLarge));
+    fs.checkpoint()?;
+    mount(fs.disk)?;
+    Ok(())
+}
+
+#[test]
+fn punched_ranges_free_whole_blocks() -> Result<()> {
+    let mut fs = format_disk(Disk::default())?;
+    let mut data: Vec<u8> = (0..300 * BLOCK).map(|i| (i / 700) as u8 | 1).collect();
+    let id = fs.file(ROOT, b"x", &data)?;
+    let inline = fs.file(ROOT, b"small", &[5; 100])?;
+    fs.checkpoint()?;
+    let before = fs.usage().free;
+    for (offset, len) in [
+        (100, 50),
+        (BLOCK - 1, 2),
+        (2 * BLOCK, 3 * BLOCK),
+        (10 * BLOCK + 7, 5 * BLOCK),
+        (250 * BLOCK, 20 * BLOCK),
+        (299 * BLOCK + 1, usize::MAX),
+    ] {
+        fs.punch(id, offset, len)?;
+        let end = offset.saturating_add(len).min(data.len());
+        data[offset..end].fill(0);
+        check(&mut fs, id, &data);
+        fs.fsync(id)?;
+        fs = mount(fs.disk)?;
+        check(&mut fs, id, &data);
+    }
+    fs.checkpoint()?;
+    assert_eq!(fs.usage().free - before, 3 + 4 + 20);
+    fs.punch(inline, 10, 20)?;
+    let mut small = [5; 100];
+    small[10..30].fill(0);
+    check(&mut fs, inline, &small);
+    fs.punch(id, 0, usize::MAX)?;
+    fs.checkpoint()?;
+    let mut fs = mount(fs.disk)?;
+    check(&mut fs, id, &vec![0; data.len()]);
+    assert_eq!(fs.usage().free - before, 300);
+    Ok(())
+}
+
+#[test]
+fn attributes_replace_and_go_with_their_object() -> Result<()> {
+    let mut fs = format_disk(Disk::default())?;
+    let id = fs.file(ROOT, b"x", b"")?;
+    assert_eq!(fs.attribute(id, b"user.a"), Err(Error::Missing));
+    assert_eq!(fs.set_attribute(id, b"user.a", None), Err(Error::Missing));
+    fs.now = 9;
+    fs.set_attribute(id, b"user.a", Some(b"one"))?;
+    assert_eq!(fs.inode(id)?.ctime, 9);
+    fs.set_attribute(id, b"user.a", Some(b"longer"))?;
+    fs.set_attribute(id, b"user.empty", Some(b""))?;
+    let most = vec![3; BLOCK - 1 - 6];
+    fs.set_attribute(id, b"user.b", Some(&most))?;
+    assert_eq!(
+        fs.set_attribute(id, b"user.bb", Some(&most)),
+        Err(Error::Full)
+    );
+    for name in [&b""[..], &[b'a'; 256], b"user.\0"] {
+        assert_eq!(fs.set_attribute(id, name, Some(b"")), Err(Error::Invalid));
+    }
+    fs.fsync(id)?;
+    let mut fs = mount(fs.disk)?;
+    let mut all = fs.attributes(id).collect::<Result<Vec<_>>>()?;
+    all.sort();
+    assert_eq!(
+        all,
+        [
+            (&b"user.a"[..], &b"longer"[..]),
+            (b"user.b", &most),
+            (b"user.empty", b"")
+        ]
+    );
+    fs.set_attribute(id, b"user.a", None)?;
+    fs.remove(ROOT, b"x")?;
+    fs.checkpoint()?;
+    assert_eq!(mount(fs.disk)?.attributes(id).count(), 0);
+    Ok(())
+}
+
+#[test]
+fn positions_hold_while_a_directory_changes() -> Result<()> {
+    let mut fs = format_disk(Disk::default())?;
+    let dir = fs.mkdir(ROOT, b"dir")?;
+    for i in 0..500 {
+        fs.file(dir, format!("stay-{i}").as_bytes(), b"")?;
+        fs.file(dir, format!("go-{i}").as_bytes(), b"")?;
+    }
+    let mut seen = alloc::collections::BTreeSet::new();
+    let mut from = 0;
+    let mut round = 0;
+    loop {
+        // A few names at a time, with names that come and go in between.
+        let mut next = None;
+        for entry in fs.list(dir, from)?.take(7) {
+            let entry = entry?;
+            assert!(entry.position >= from);
+            assert!(entry.position < 1 << 62);
+            next = Some(entry.position + 1);
+            if entry.name.starts_with(b"stay") {
+                assert!(seen.insert(entry.name.to_vec()));
+            }
+        }
+        let Some(next) = next else { break };
+        from = next;
+        if round < 500 {
+            fs.remove(dir, format!("go-{round}").as_bytes())?;
+            fs.file(dir, format!("new-{round}").as_bytes(), b"")?;
+        }
+        round += 1;
+        if round % 50 == 0 {
+            fs.checkpoint()?;
+            fs = mount(fs.disk)?;
+        }
+    }
+    assert_eq!(seen.len(), 500);
+    Ok(())
+}
+
+#[test]
+fn a_rename_can_leave_a_whiteout() -> Result<()> {
+    let mut fs = format_disk(Disk::default())?;
+    let dir = fs.mkdir(ROOT, b"dir")?;
+    let id = fs.file(ROOT, b"x", b"x")?;
+    fs.file(dir, b"y", b"y")?;
+    fs.rename_over(ROOT, b"x", dir, b"y", 0, Some((3, 4)))?;
+    fs.fsync(ROOT)?;
+    let mut fs = mount(fs.disk)?;
+    assert_eq!(fs.lookup(dir, b"y")?, id);
+    let left = fs.inode(fs.lookup(ROOT, b"x")?)?;
+    assert_eq!((left.kind, left.rdev), (Kind::CharDevice, 0));
+    assert_eq!((left.uid, left.gid, left.links), (3, 4, 1));
+    fs.rename_over(dir, b"y", dir, b"z", RENAME_NOREPLACE, Some((3, 4)))?;
+    assert_eq!(list(&fs, dir)?.len(), 2);
+    fs.checkpoint()?;
+    mount(fs.disk)?;
+    Ok(())
+}
+
+#[test]
+fn a_full_volume_can_be_emptied() -> Result<()> {
+    for blocks in [400, 3000] {
+        let mut fs = format_disk(small(blocks))?;
+        let free = fs.usage().free;
+        let mut files = Vec::new();
+        // Files of a block each leave no two free blocks together, with
+        // names enough for many nodes.
+        for i in 0.. {
+            let name = format!("{i:0>150}");
+            match fs.file(ROOT, name.as_bytes(), &[i as u8; 4096]) {
+                Ok(id) => files.push((name, id)),
+                Err(err) => {
+                    assert_eq!(err, Error::Full);
+                    break;
+                }
+            }
+        }
+        assert!(files.len() > blocks as usize / 2, "{}", files.len());
+        assert_eq!(fs.usage().available, 0);
+        fs.checkpoint()?;
+        let mut fs = mount(fs.disk)?;
+        // What is there can still change in its place.
+        let (_, id) = &files[files.len() / 2];
+        fs.write(*id, 0, &[0xee; 4096])?;
+        fs.fsync(*id)?;
+        for (name, _) in files.iter().step_by(2) {
+            fs.remove(ROOT, name.as_bytes())?;
+        }
+        // The room is in single blocks.
+        let id = fs.file(ROOT, b"pieces", &vec![7; blocks as usize / 5 * BLOCK])?;
+        check(&mut fs, id, &vec![7; blocks as usize / 5 * BLOCK]);
+        fs.checkpoint()?;
+        let mut fs = mount(fs.disk)?;
+        check(&mut fs, id, &vec![7; blocks as usize / 5 * BLOCK]);
+        for (name, _) in files.iter().skip(1).step_by(2) {
+            fs.remove(ROOT, name.as_bytes())?;
+        }
+        fs.remove(ROOT, b"pieces")?;
+        fs.checkpoint()?;
+        let fs = mount(fs.disk)?;
+        assert_eq!(fs.usage().free, free);
+    }
+    Ok(())
+}
+
+#[test]
+fn filling_a_hole_ends_in_a_full_disk() -> Result<()> {
+    // Writes to the log, and past it to new blocks.
+    for len in [3 * BLOCK, 80 * 1024] {
+        let mut fs = format_disk(small(1000))?;
+        let id = fs.file(ROOT, b"x", b"")?;
+        // Far more than the disk has, and nothing of it is taken yet.
+        fs.truncate(id, MAX_SIZE)?;
+        fs.truncate(id, 1 << 40)?;
+        fs.checkpoint()?;
+        let empty = fs.usage();
+        let mut written = 0;
+        let err = loop {
+            let data = vec![(written / len) as u8 | 1; len];
+            match fs.write(id, written, &data) {
+                Ok(()) => written += len,
+                Err(err) => break err,
+            }
+        };
+        assert_eq!(err, Error::Full);
+        assert!(written > empty.available / 2 * BLOCK, "{written}");
+        assert!(fs.usage().available < len.div_ceil(BLOCK));
+        // Nothing of the write that failed is there, and the rest is.
+        for _ in 0..2 {
+            let mut data = vec![0; len];
+            for at in (0..written).step_by(len) {
+                assert_eq!(fs.read(id, at, &mut data)?, len);
+                assert!(data.iter().all(|&b| b == (at / len) as u8 | 1));
+            }
+            assert_eq!(fs.read(id, written, &mut data)?, len);
+            assert!(data.iter().all(|&b| b == 0));
+            fs.fsync(id)?;
+            fs = mount(fs.disk)?;
+            fs.checkpoint()?;
+            clean(&mut fs.disk);
+        }
+        fs.truncate(id, 0)?;
+        fs.checkpoint()?;
+        assert_eq!(mount(fs.disk)?.usage().free, empty.free);
+    }
+    Ok(())
+}
+
+#[test]
+fn large_overwrites_of_a_full_volume_stay_in_place() -> Result<()> {
+    let mut fs = format_disk(small(400))?;
+    let mut size = 300;
+    let id = loop {
+        match fs.file(ROOT, b"x", &vec![1; size * BLOCK]) {
+            Ok(id) => break id,
+            Err(_) => size -= 1,
+        }
+    };
+    fs.checkpoint()?;
+    let block = block_of(&fs, id, 0);
+    fs.write(id, 0, &vec![2; size * BLOCK])?;
+    fs.fsync(id)?;
+    let mut fs = mount(fs.disk)?;
+    check(&mut fs, id, &vec![2; size * BLOCK]);
+    fs.checkpoint()?;
+    assert_eq!(block_of(&fs, id, 0), block);
+    let mut fs = mount(fs.disk)?;
+    check(&mut fs, id, &vec![2; size * BLOCK]);
+    Ok(())
+}
+
+#[test]
+fn files_of_many_extents_go_in_steps() -> Result<()> {
+    let mut fs = format_disk(Disk::default())?;
+    let sparse = |fs: &mut Volume<Disk>, name: &[u8]| -> Result<u64> {
+        let id = fs.file(ROOT, name, b"")?;
+        for i in 0..200 {
+            fs.write(id, 2 * i * BLOCK, &[1])?;
+        }
+        Ok(id)
+    };
+    fs.checkpoint()?;
+    let free = fs.usage().free;
+    let id = sparse(&mut fs, b"cut")?;
+    fs.truncate(id, 20 * BLOCK + 1)?;
+    fs.fsync(id)?;
+    let mut fs = mount(fs.disk)?;
+    assert_eq!(fs.inode(id)?.size, 20 * BLOCK + 1);
+    fs.checkpoint()?;
+    assert_eq!(free - fs.usage().free, 11);
+    fs.remove(ROOT, b"cut")?;
+    let removed = sparse(&mut fs, b"removed")?;
+    let replaced = sparse(&mut fs, b"replaced")?;
+    let punched = sparse(&mut fs, b"punched")?;
+    fs.punch(punched, 0, usize::MAX)?;
+    fs.remove(ROOT, b"removed")?;
+    fs.rename(ROOT, b"punched", ROOT, b"replaced", 0)?;
+    fs.checkpoint()?;
+    let fs = mount(fs.disk)?;
+    assert_eq!(fs.usage().free, free);
+    assert_eq!(fs.inode(removed), Err(Error::Missing));
+    assert_eq!(fs.inode(replaced), Err(Error::Missing));
+    Ok(())
+}
+
+#[test]
+fn a_superblock_says_which_volume_it_is() -> Result<()> {
+    let label = [b'x'; LABEL];
+    assert!(matches!(
+        Volume::format(Disk::default(), [1; 16], &[b'x'; LABEL + 1], 0),
+        Err(Error::Invalid)
+    ));
+    let fs = Volume::format(Disk::default(), [9; 16], &label, 5)?;
+    let mut fs = mount(fs.disk)?;
+    assert_eq!((fs.uuid(), fs.label()), ([9; 16], &label[..]));
+    assert_eq!(fs.inode(ROOT)?.birth, 5);
+    fs.checkpoint()?;
+    let mut block = [0; BLOCK];
+    fs.disk.read(0, &mut block)?;
+    assert_eq!(identify(&block), Some(([9; 16], &label[..])));
+    block[60] ^= 1;
+    assert_eq!(identify(&block), None);
+    Ok(())
+}

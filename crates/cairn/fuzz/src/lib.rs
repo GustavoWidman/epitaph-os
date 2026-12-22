@@ -1,7 +1,7 @@
 //! Shared sparse device, encoding and validation helpers for Cairn fuzz targets.
 #![forbid(unsafe_code)]
 
-use cairn::{Device, Error, Kind, Result, Volume, BLOCK, ROOT, SECTOR};
+use cairn::{Device, Error, Inode, Kind, Result, Volume, BLOCK, ROOT, SECTOR};
 use crc32c::crc32c;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,6 +11,9 @@ pub const LOG: u32 = 65536 * SECTORS;
 pub const BASE: u32 = 65538;
 pub const GROUP: u32 = 1 << 18;
 pub const NODE: usize = 4 * BLOCK;
+pub const MAGIC: &[u8; 8] = b"CAIRN004";
+/// Bytes of a superblock before its checksum.
+pub const SUPER: usize = 136;
 
 #[derive(Clone)]
 pub struct SparseDisk {
@@ -80,9 +83,9 @@ impl SparseDisk {
         if b == [0u8; BLOCK] {
             return;
         }
-        let sum = crc32c(&b[..56]);
-        b[56..60].copy_from_slice(&sum.to_le_bytes());
-        b[60..].fill(0);
+        let sum = crc32c(&b[..SUPER]);
+        b[SUPER..SUPER + 4].copy_from_slice(&sum.to_le_bytes());
+        b[SUPER + 4..].fill(0);
         self.set_block(slot, &b);
     }
 
@@ -179,6 +182,10 @@ impl Device for SparseDisk {
     }
 }
 
+pub fn format(disk: SparseDisk) -> Result<Volume<SparseDisk>> {
+    Volume::format(disk, [7; 16], b"fuzz", 1)
+}
+
 /// Walk and read every entry of a mounted volume, bounding work against hostile metadata.
 pub fn walk_and_read(fs: &mut Volume<SparseDisk>) -> Result<()> {
     let mut visited = BTreeSet::new();
@@ -187,34 +194,43 @@ pub fn walk_and_read(fs: &mut Volume<SparseDisk>) -> Result<()> {
     let mut steps = 0usize;
     visited.insert(ROOT);
     while let Some(dir) = stack.pop() {
-        for e in fs.list(dir)? {
+        let entries: Vec<_> = fs
+            .list(dir, 0)?
+            .map(|e| e.map(|e| (e.name.to_vec(), e.id, e.kind)))
+            .collect::<Result<_>>()?;
+        for (name, id, listed) in entries {
             steps += 1;
             if steps > 16_384 {
                 return Err(Error::Corrupt);
             }
-            if fs.lookup(dir, &e.name)? != e.id {
+            if fs.lookup(dir, &name)? != id {
                 return Err(Error::Corrupt);
             }
-            let (kind, size) = fs.stat(e.id)?;
-            if kind != e.kind {
+            let Inode { kind, size, .. } = fs.inode(id)?;
+            if kind != listed {
                 return Err(Error::Corrupt);
+            }
+            for name in fs.names(id) {
+                name?;
+            }
+            for attribute in fs.attributes(id) {
+                attribute?;
             }
             match kind {
                 Kind::Directory => {
-                    if size != 0 || !visited.insert(e.id) {
+                    if size != 0 || !visited.insert(id) {
                         return Err(Error::Corrupt);
                     }
-                    stack.push(e.id);
+                    stack.push(id);
                 }
                 Kind::File => {
-                    let _ = fs.executable(e.id)?;
                     if size > 16 * 1024 * 1024 {
                         return Err(Error::Corrupt);
                     }
                     let mut off = 0;
                     while off < size {
                         let want = (size - off).min(buf.len());
-                        let got = fs.read(e.id, off, &mut buf[..want])?;
+                        let got = fs.read(id, off, &mut buf[..want])?;
                         if got == 0 {
                             return Err(Error::Corrupt);
                         }
@@ -225,8 +241,13 @@ pub fn walk_and_read(fs: &mut Volume<SparseDisk>) -> Result<()> {
                     if size >= BLOCK {
                         return Err(Error::Corrupt);
                     }
-                    let got = fs.read(e.id, 0, &mut buf[..size])?;
+                    let got = fs.read(id, 0, &mut buf[..size])?;
                     if got != size {
+                        return Err(Error::Corrupt);
+                    }
+                }
+                Kind::CharDevice | Kind::BlockDevice | Kind::Fifo | Kind::Socket => {
+                    if size != 0 {
                         return Err(Error::Corrupt);
                     }
                 }

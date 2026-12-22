@@ -50,9 +50,13 @@ impl Prefix {
             let root = Pointer::decode(&b[32..]);
             let mut valid = true;
             for (ok, reason) in [
-                (&b[..8] == b"CAIRN003", "magic"),
-                (checksum(&b[..56]) == word(&b[56..]), "checksum"),
-                (b[60..].iter().all(|&v| v == 0), "padding"),
+                (&b[..8] == b"CAIRN004", "magic"),
+                (checksum(&b[..136]) == word(&b[136..]), "checksum"),
+                (
+                    !b[72..136].iter().skip_while(|&&v| v != 0).any(|&v| v != 0),
+                    "label",
+                ),
+                (b[140..].iter().all(|&v| v == 0), "padding"),
                 (generation > 0, "generation"),
                 (long(&b[16..]) >= 2, "object counter"),
                 (word(&b[24..]) < RING, "log head"),
@@ -110,7 +114,8 @@ impl Prefix {
             && root.generation <= generation
             && root.block >= FIRST
             && root.block <= blocks - 4
-            && (18..=GROUP - 4).contains(&((root.block - FIRST) % GROUP))
+            && (20..=GROUP - 4).contains(&((root.block - FIRST) % GROUP))
+            && (root.block - FIRST).is_multiple_of(4)
     }
 }
 
@@ -129,6 +134,11 @@ impl State {
                 .errors
                 .push(format!("node {block}: outside data area"));
             return;
+        }
+        if !(block - FIRST).is_multiple_of(4) {
+            scan.report
+                .errors
+                .push(format!("node {block}: not at a multiple of four blocks"));
         }
         for n in block..block + 4 {
             if !self.nodes.insert(n) || self.blocks.contains_key(&n) {

@@ -2,7 +2,7 @@
 
 use cairn::fuzz::parse_log_changes;
 use cairn::{Volume, BLOCK, ROOT, SECTOR};
-use cairn_fuzz::{walk_and_read, SparseDisk, BASE, LOG, LOG_START};
+use cairn_fuzz::{format, walk_and_read, SparseDisk, BASE, LOG, LOG_START, MAGIC, SUPER};
 use crc32c::crc32c;
 use libfuzzer_sys::fuzz_target;
 use std::sync::OnceLock;
@@ -15,7 +15,7 @@ fn base_disk(populated: bool, wrapped: bool) -> SparseDisk {
     static WRAP: OnceLock<SparseDisk> = OnceLock::new();
 
     let build = |pop: bool, wrap: bool| {
-        let mut fs = Volume::format(SparseDisk::new(CAP)).unwrap();
+        let mut fs = format(SparseDisk::new(CAP)).unwrap();
         if pop {
             let dir = fs.mkdir(ROOT, b"d").unwrap();
             fs.file(dir, b"small", b"hello").unwrap();
@@ -32,8 +32,8 @@ fn base_disk(populated: bool, wrapped: bool) -> SparseDisk {
                 let mut b = disk.get_block(slot);
                 if b != [0u8; BLOCK] {
                     b[24..28].copy_from_slice(&(LOG - 2).to_le_bytes());
-                    let sum = crc32c(&b[..56]);
-                    b[56..60].copy_from_slice(&sum.to_le_bytes());
+                    let sum = crc32c(&b[..SUPER]);
+                    b[SUPER..SUPER + 4].copy_from_slice(&sum.to_le_bytes());
                     disk.set_block(slot, &b);
                 }
             }
@@ -54,7 +54,7 @@ fn latest_super_info(disk: &SparseDisk) -> (u64, u32) {
     let mut best_head = 0u32;
     for slot in 0..2u32 {
         let b = disk.get_block(slot);
-        if &b[..8] == b"CAIRN003" {
+        if &b[..8] == MAGIC {
             let g = u64::from_le_bytes(b[8..16].try_into().unwrap());
             let h = u32::from_le_bytes(b[24..28].try_into().unwrap());
             if g > best_gen {

@@ -25,33 +25,56 @@ fn valid_name(name: &[u8]) -> bool {
         && !name.contains(&b'/')
 }
 
-fn names(parent: u64, hash: u64, mut b: &[u8]) -> Option<Vec<Link>> {
-    let mut names = Vec::new();
-    while !b.is_empty() {
-        if b.len() < 10 || b[8] > 2 {
-            return None;
-        }
-        let end = 9 + b[9..].iter().position(|&v| v == 0).unwrap_or(b.len() - 9);
-        let name = &b[9..end];
-        let actual = name.iter().fold(0xcbf29ce484222325u64, |h, v| {
-            (h ^ u64::from(*v)).wrapping_mul(0x100000001b3)
-        });
-        if !valid_name(name)
-            || actual != hash
-            || names.iter().any(|n: &Link| n.name == name)
-            || end + 1 == b.len()
-        {
-            return None;
-        }
-        names.push(Link {
-            child: long(b),
-            parent,
-            kind: b[8],
-            name: name.to_vec(),
-        });
-        b = b.get(end + 1..).unwrap_or_default();
+// What has a hash in its key: 55 bits of it, then seven for a slot.
+fn hashes_to(key: u64, parts: &[&[u8]]) -> bool {
+    let mut h = 0xcbf29ce484222325u64;
+    for v in parts.concat() {
+        h = (h ^ u64::from(v)).wrapping_mul(0x100000001b3);
     }
-    (!names.is_empty()).then_some(names)
+    key < 1 << 62 && key >> 7 == h >> 9
+}
+
+fn link(parent: u64, position: u64, b: &[u8]) -> Option<Link> {
+    let name = b.get(9..)?;
+    if b[8] > 6 || !valid_name(name) || !hashes_to(position, &[name]) {
+        return None;
+    }
+    Some(Link {
+        child: long(b),
+        parent,
+        kind: b[8],
+        name: name.to_vec(),
+    })
+}
+
+fn valid_parent(position: u64, b: &[u8]) -> bool {
+    b.len() > 8 && valid_name(&b[8..]) && hashes_to(position, &[b])
+}
+
+fn attribute_name(b: &[u8]) -> Option<&[u8]> {
+    let name = b.get(1..1 + usize::from(*b.first()?))?;
+    (!name.is_empty() && !name.contains(&0)).then_some(name)
+}
+
+/// The fields of an inode that the rest of the volume has to agree with.
+struct Inode {
+    kind: u8,
+    links: u32,
+    size: u64,
+}
+
+fn valid_inode(id: u64, generation: u64, b: &[u8]) -> bool {
+    if b.len() != 71 {
+        return false;
+    }
+    let perm = u16::from_le_bytes([b[1], b[2]]);
+    let changed = long(&b[31..]);
+    b[0] <= 6
+        && perm <= 0o7777
+        && (matches!(b[0], 3 | 4) || word(&b[15..]) == 0)
+        && long(&b[23..]) < 1 << 63
+        && changed <= generation
+        && (id == 1 || changed > 0)
 }
 
 pub(super) fn extent(b: &[u8]) -> Option<(u32, u32)> {
@@ -66,21 +89,26 @@ pub(super) fn last_byte(bytes: &[u8]) -> usize {
 }
 
 impl State {
-    fn update_names(&mut self, k: Key, value: &[u8], insert: bool) -> bool {
-        let Some(entries) = names(k.0, k.2, value) else {
+    fn update_name(&mut self, k: Key, value: &[u8], insert: bool) -> bool {
+        let Some(link) = link(k.0, k.2, value) else {
             return false;
         };
-        for entry in entries {
-            let id = entry.child;
-            self.changed.insert(id);
-            let links = self.incoming.entry(id).or_default();
-            if insert {
-                links.push(entry);
-            } else {
-                links.retain(|v| *v != entry);
-            }
+        self.changed.insert(link.child);
+        let links = self.incoming.entry(link.child).or_default();
+        if insert {
+            links.push(link);
+        } else {
+            links.retain(|v| *v != link);
         }
         true
+    }
+
+    // Two items in the slots of one hash must not say the same.
+    fn repeats(&self, k: Key, same: impl Fn(&[u8]) -> bool) -> bool {
+        let first = k.2 & !127;
+        self.items
+            .range((k.0, k.1, first)..=(k.0, k.1, first | 127))
+            .any(|(other, v)| *other != k && same(v))
     }
 
     pub(super) fn claim(
@@ -115,9 +143,11 @@ impl State {
     }
 
     fn detach(&mut self, k: Key, old: &[u8]) {
-        if k.1 == 2 {
-            self.update_names(k, old, false);
-        } else if k.1 == 4 {
+        if k.1 == NAME {
+            self.update_name(k, old, false);
+        } else if k.1 == ORPHAN {
+            self.changed.insert(k.2);
+        } else if k.1 == EXTENT {
             let (start, n) = extent(old).unwrap();
             *self.counts.entry(k.0).or_default() -= u64::from(n);
             for i in 0..n {
@@ -143,16 +173,18 @@ impl State {
     ) {
         let (id, tag, arg) = k;
         self.changed.insert(id);
-        if id == 0
-            || id == u64::MAX
-            || (checkpoint && id >= self.next)
-            || !(1..=5).contains(&tag)
-            || (matches!(tag, 1 | 3) && arg != 0)
+        let object = if tag == ORPHAN { arg } else { id };
+        if (id == 0) != (tag == ORPHAN)
+            || object == 0
+            || object == u64::MAX
+            || (checkpoint && object >= self.next)
+            || !(INODE..=ORPHAN).contains(&tag)
+            || (matches!(tag, INODE | INLINE) && arg != 0)
         {
             report.errors.push(format!("{at}: invalid item key {k:?}"));
             return;
         }
-        if !checkpoint && tag == 1 {
+        if !checkpoint && tag == INODE {
             self.next = self.next.max(id + 1);
         }
         if let Some(old) = self.items.remove(&k) {
@@ -168,17 +200,12 @@ impl State {
         let Some(b) = value else { return };
         let valid = b.len() <= BLOCK
             && match tag {
-                1 => {
-                    b.len() == 18
-                        && b[0] <= 2
-                        && b[17] <= 1
-                        && (b[0] == 1 || b[17] == 0)
-                        && long(&b[9..]) <= generation
-                        && (id == 1 || long(&b[9..]) > 0)
+                INODE => valid_inode(id, generation, b),
+                NAME => {
+                    !self.repeats(k, |v| v.get(9..) == b.get(9..)) && self.update_name(k, b, true)
                 }
-                2 => self.update_names(k, b, true),
-                3 => b.len() < BLOCK,
-                4 => {
+                INLINE => b.len() < BLOCK,
+                EXTENT => {
                     let Some((start, n)) = extent(b) else {
                         report.errors.push(format!("{at}: malformed extent {k:?}"));
                         return;
@@ -197,7 +224,7 @@ impl State {
                     }
                     if let Some((&(other, t, offset), prev)) = self.items.range(..k).next_back() {
                         if other == id
-                            && t == 4
+                            && t == EXTENT
                             && offset + u64::from(extent(prev).unwrap().1) > arg
                         {
                             report
@@ -207,7 +234,7 @@ impl State {
                     }
                     if self
                         .items
-                        .range(k..(id, 4, arg + u64::from(n)))
+                        .range(k..(id, EXTENT, arg + u64::from(n)))
                         .next()
                         .is_some()
                     {
@@ -243,8 +270,14 @@ impl State {
                     }
                     true
                 }
-                5 => valid_name(b),
-                _ => false,
+                PARENT => valid_parent(arg, b) && !self.repeats(k, |v| v == b),
+                ATTRIBUTE => attribute_name(b).is_some_and(|name| {
+                    hashes_to(arg, &[name]) && !self.repeats(k, |v| attribute_name(v) == Some(name))
+                }),
+                _ => {
+                    self.changed.insert(arg);
+                    b.is_empty()
+                }
             };
         if valid {
             self.items.insert(k, b.to_vec());
@@ -255,8 +288,12 @@ impl State {
         }
     }
 
-    fn inode(&self, id: u64) -> Option<(u8, u64)> {
-        self.items.get(&(id, 1, 0)).map(|v| (v[0], long(&v[1..])))
+    fn inode(&self, id: u64) -> Option<Inode> {
+        self.items.get(&(id, INODE, 0)).map(|v| Inode {
+            kind: v[0],
+            links: word(&v[19..]),
+            size: long(&v[23..]),
+        })
     }
 
     fn reaches_root(&self, mut id: u64) -> bool {
@@ -269,7 +306,7 @@ impl State {
                 return false;
             };
             id = link.parent;
-            if !matches!(self.inode(id), Some((0, _))) {
+            if self.inode(id).is_none_or(|v| v.kind != 0) {
                 return false;
             }
         }
@@ -289,14 +326,25 @@ impl State {
             }
         }
         for id in std::mem::take(&mut self.changed) {
+            // The object that orphans are listed under is none.
+            if id == 0 {
+                continue;
+            }
             let links = self.incoming.get(&id).map_or(&[][..], Vec::as_slice);
-            let Some((kind, size)) = self.inode(id) else {
+            let orphan = self.items.contains_key(&(0, ORPHAN, id));
+            let Some(Inode {
+                kind,
+                links: count,
+                size,
+            }) = self.inode(id)
+            else {
                 if !links.is_empty() {
                     report
                         .errors
                         .push(format!("{at}: directory entry without inode {id}"));
                 }
                 if id == 1
+                    || orphan
                     || self
                         .items
                         .range((id, 0, 0)..=(id, 255, u64::MAX))
@@ -307,24 +355,35 @@ impl State {
                 }
                 continue;
             };
-            let parents = self.items.range((id, 5, 0)..=(id, 5, u64::MAX)).count();
-            if links.len() != usize::from(id != 1) {
+            // The root has one link and no name.
+            let names = count.checked_sub(u32::from(id == 1));
+            if names != Some(links.len() as u32) || (kind == 0 && count != 1) {
                 report.errors.push(format!(
-                    "{at}: inode {id} wrong link count {}, expected {}",
-                    links.len(),
-                    usize::from(id != 1)
+                    "{at}: inode {id} wrong link count {count} with {} names",
+                    links.len()
                 ));
             }
-            if parents != links.len()
-                || links
-                    .iter()
-                    .any(|l| l.kind != kind || self.items.get(&(id, 5, l.parent)) != Some(&l.name))
-            {
+            if orphan != (count == 0) {
+                report.errors.push(format!(
+                    "{at}: inode {id} with {count} links disagrees with the orphans"
+                ));
+            }
+            let mut parents: Vec<_> = self
+                .items
+                .range((id, PARENT, 0)..=(id, PARENT, u64::MAX))
+                .map(|(_, v)| (long(v), &v[8..]))
+                .collect();
+            let mut named: Vec<_> = links.iter().map(|l| (l.parent, &l.name[..])).collect();
+            parents.sort_unstable();
+            named.sort_unstable();
+            if parents != named || links.iter().any(|l| l.kind != kind) {
                 report.errors.push(format!(
                     "{at}: inode {id} directory entry and parent disagree"
                 ));
             }
-            if (id == 1 && kind != 0) || !self.reaches_root(id) {
+            // Of an object with several names, only one path is followed. The
+            // others end in directories, which are checked on their own.
+            if (id == 1 && kind != 0) || (count != 0 && !self.reaches_root(id)) {
                 report
                     .errors
                     .push(format!("{at}: inode {id} unreachable or directory cycle"));
@@ -332,7 +391,7 @@ impl State {
             if kind != 0
                 && self
                     .items
-                    .range((id, 2, 0)..=(id, 2, u64::MAX))
+                    .range((id, NAME, 0)..=(id, NAME, u64::MAX))
                     .next()
                     .is_some()
             {
@@ -343,18 +402,23 @@ impl State {
             if kind == 1 && size >= BLOCK as u64 && !size.is_multiple_of(BLOCK as u64) {
                 self.tails.insert(id);
             }
-            let inline = self.items.get(&(id, 3, 0));
+            let inline = self.items.get(&(id, INLINE, 0));
             let count = self.counts.get(&id).copied().unwrap_or(0);
-            let valid = if kind == 0 {
+            let valid = if !matches!(kind, 1 | 2) {
                 size == 0 && inline.is_none() && count == 0
             } else if size < BLOCK as u64 {
                 inline.is_some_and(|v| v.len() as u64 == size) && count == 0
             } else {
-                let last = self.items.range((id, 4, 0)..=(id, 4, u64::MAX)).next_back();
+                // What no extent covers is a hole.
+                let last = self
+                    .items
+                    .range((id, EXTENT, 0)..=(id, EXTENT, u64::MAX))
+                    .next_back();
                 kind == 1
                     && inline.is_none()
-                    && count == size.div_ceil(BLOCK as u64)
-                    && last.is_some_and(|(k, v)| k.2 + u64::from(extent(v).unwrap().1) == count)
+                    && last.is_none_or(|(k, v)| {
+                        k.2 + u64::from(extent(v).unwrap().1) <= size.div_ceil(BLOCK as u64)
+                    })
             };
             if !valid {
                 report.errors.push(format!(
@@ -382,15 +446,20 @@ impl State {
             a.last_byte = Some(last_byte(&data));
         }
         for id in std::mem::take(&mut self.tails) {
-            let Some((1, size)) = self.inode(id) else {
+            let Some(Inode { kind: 1, size, .. }) = self.inode(id) else {
                 continue;
             };
             let tail = (size % BLOCK as u64) as usize;
             if tail == 0 {
                 continue;
             }
-            if let Some((_, desc)) = self.items.range((id, 4, 0)..=(id, 4, u64::MAX)).next_back() {
+            let end = size.div_ceil(BLOCK as u64);
+            let extents = (id, EXTENT, 0)..(id, EXTENT, end);
+            if let Some((k, desc)) = self.items.range(extents).next_back() {
                 let (start, n) = extent(desc).unwrap();
+                if k.2 + u64::from(n) != end {
+                    continue;
+                }
                 let block = start + n - 1;
                 if self
                     .blocks

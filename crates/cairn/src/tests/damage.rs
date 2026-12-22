@@ -41,7 +41,7 @@ impl Rng {
 #[derive(Clone)]
 struct Image {
     capacity: u32,
-    blocks: BTreeMap<u32, Rc<[u8; BLOCK]>>,
+    blocks: BTreeMap<u32, Arc<[u8; BLOCK]>>,
     read_only: bool,
 }
 
@@ -59,8 +59,8 @@ impl Image {
         let entry = self
             .blocks
             .entry(block)
-            .or_insert_with(|| Rc::new([0; BLOCK]));
-        Rc::make_mut(entry)
+            .or_insert_with(|| Arc::new([0; BLOCK]));
+        Arc::make_mut(entry)
     }
 
     fn block_copy(&self, block: u32) -> [u8; BLOCK] {
@@ -72,7 +72,7 @@ impl Image {
         if data == [0; BLOCK] {
             self.blocks.remove(&block);
         } else {
-            self.blocks.insert(block, Rc::new(data));
+            self.blocks.insert(block, Arc::new(data));
         }
     }
 
@@ -161,11 +161,13 @@ fn read_volume(fs: &mut Volume<Image>, max_file_size: usize) -> Result<Model> {
     let mut chunk = [0u8; 64 * 1024];
     visited.insert(ROOT);
     while let Some((dir, prefix)) = stack.pop() {
-        for e in fs.list(dir)? {
+        for e in list(fs, dir)? {
             if fs.lookup(dir, &e.name)? != e.id {
                 return Err(Error::Corrupt);
             }
-            let (kind, size) = fs.stat(e.id)?;
+            let Inode {
+                kind, size, perm, ..
+            } = fs.inode(e.id)?;
             if kind != e.kind {
                 return Err(Error::Corrupt);
             }
@@ -186,7 +188,7 @@ fn read_volume(fs: &mut Volume<Image>, max_file_size: usize) -> Result<Model> {
                     if size > max_file_size {
                         return Err(Error::Corrupt);
                     }
-                    let exec = fs.executable(e.id)?;
+                    let exec = perm & 0o111 != 0;
                     let mut data = Vec::with_capacity(size);
                     while data.len() < size {
                         let want = (size - data.len()).min(chunk.len());
@@ -209,6 +211,7 @@ fn read_volume(fs: &mut Volume<Image>, max_file_size: usize) -> Result<Model> {
                     }
                     ModelNode::Symlink(target)
                 }
+                _ => return Err(Error::Corrupt),
             };
             if model.insert(path, node).is_some() {
                 return Err(Error::Corrupt);
@@ -360,7 +363,8 @@ impl Builder {
         data: &[u8],
         exec: bool,
     ) -> Result<u64> {
-        let id = self.fs.file_with_mode(parent, name, data, exec)?;
+        let new = New::of(Kind::File, if exec { 0o755 } else { 0o644 });
+        let id = self.fs.create(parent, name, &new, data)?;
         if data.len() >= 64 * 1024 {
             self.note_extents(id);
         }
@@ -633,7 +637,7 @@ fn apply_damage(fixture: &Fixture, kind: Damage, rng: &mut Rng) -> (Image, Vec<u
                 let at = (cur % u64::from(SECTORS)) as usize * SECTOR;
                 if img.blocks.contains_key(&block) {
                     img.block_mut(block)[at..at + SECTOR].fill(0);
-                    if *img.blocks.get(&block).unwrap() == Rc::new([0; BLOCK]) {
+                    if *img.blocks.get(&block).unwrap() == Arc::new([0; BLOCK]) {
                         img.blocks.remove(&block);
                     }
                 }
@@ -704,8 +708,8 @@ struct Stats {
 
 fn run_damage_suite(seed: u64, total_cases: usize) -> Stats {
     let fixtures = [
-        build_fixture("tight", BASE + 128, LogState::Empty).unwrap(),
-        build_fixture("tight", BASE + 128, LogState::PartlyFull).unwrap(),
+        build_fixture("tight", BASE + 176, LogState::Empty).unwrap(),
+        build_fixture("tight", BASE + 176, LogState::PartlyFull).unwrap(),
         build_fixture("small", BASE + 320, LogState::Empty).unwrap(),
         build_fixture("small", BASE + 320, LogState::PartlyFull).unwrap(),
         build_fixture("small", BASE + 320, LogState::Wrapped).unwrap(),

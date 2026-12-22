@@ -49,7 +49,7 @@ fn clean(disk: &mut impl Device) {
 }
 
 fn format_disk<D: Device>(disk: D) -> Result<Volume<D>> {
-    let mut fs = Volume::format(disk)?;
+    let mut fs = Volume::format(disk, [7; 16], b"test", 1)?;
     clean(&mut fs.disk);
     Ok(fs)
 }
@@ -63,6 +63,25 @@ fn recover<D: Device>(mut disk: D) -> Result<Volume<D>> {
     let report = cairn_check::check(&mut disk);
     assert!(report.errors.is_empty(), "{report:?}");
     Volume::mount(disk)
+}
+
+struct Named {
+    name: Vec<u8>,
+    id: u64,
+    kind: Kind,
+}
+
+fn list(fs: &Volume<impl Device>, dir: u64) -> Result<Vec<Named>> {
+    let own = |e: Entry<'_>| Named {
+        name: e.name.to_vec(),
+        id: e.id,
+        kind: e.kind,
+    };
+    fs.list(dir, 0)?.map(|e| e.map(own)).collect()
+}
+
+fn executable(fs: &mut Volume<impl Device>, parent: u64, name: &[u8], data: &[u8]) -> Result<u64> {
+    fs.create(parent, name, &New::of(Kind::File, 0o755), data)
 }
 
 fn check(fs: &mut Volume<Disk>, id: u64, expected: &[u8]) {
@@ -115,7 +134,7 @@ fn directories_splits_and_removal() -> Result<()> {
     let mut fs = mount(fs.disk)?;
     assert_eq!(fs.remove(ROOT, b"dir"), Err(Error::NotEmpty));
     check(&mut fs, link, b"../dir");
-    assert_eq!(fs.list(dir)?.len(), 2001);
+    assert_eq!(list(&fs, dir)?.len(), 2001);
     for i in 0..2000 {
         let name = format!("{i}");
         let id = fs.lookup(dir, name.as_bytes())?;
@@ -126,9 +145,9 @@ fn directories_splits_and_removal() -> Result<()> {
     fs.remove(ROOT, b"dir")?;
     fs.fsync(ROOT)?;
     let mut fs = mount(fs.disk)?;
-    assert!(fs.list(ROOT)?.is_empty());
+    assert!(list(&fs, ROOT)?.is_empty());
     fs.checkpoint()?;
-    assert!(mount(fs.disk)?.list(ROOT)?.is_empty());
+    assert!(list(&mount(fs.disk)?, ROOT)?.is_empty());
     Ok(())
 }
 
@@ -152,7 +171,7 @@ fn broken_tail_and_alternate_root() -> Result<()> {
     fs.checkpoint()?;
     clean(&mut fs.disk);
     fs.disk.sectors.remove(&first_sector(fs.slot));
-    assert_eq!(mount(fs.disk)?.stat(id)?.1, BLOCK + 2);
+    assert_eq!(mount(fs.disk)?.inode(id)?.size, BLOCK + 2);
     Ok(())
 }
 
@@ -164,7 +183,29 @@ fn record_wraps() -> Result<()> {
     fs.file(ROOT, b"x", &[4; 3500])?;
     fs.file(ROOT, b"y", &[5; 3500])?;
     fs.fsync(ROOT)?;
-    assert_eq!(mount(fs.disk)?.list(ROOT)?.len(), 2);
+    assert_eq!(list(&mount(fs.disk)?, ROOT)?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn log_ends_inside_an_old_record() -> Result<()> {
+    let mut fs = format_disk(Disk::default())?;
+    // Read as a header, this data has a great generation.
+    let id = fs.file(ROOT, b"x", &[0xff; 12 * BLOCK])?;
+    fs.fsync(id)?;
+    let end = fs.used;
+    fs.checkpoint()?;
+    // The log comes round to the middle of that record.
+    fs.head = LOG - 1;
+    fs.checkpoint()?;
+    for i in 0..end / 2 {
+        fs.now = i.into();
+        fs.write(id, 0, b"now")?;
+        fs.fsync(id)?;
+        clean(&mut fs.disk);
+    }
+    let fs = mount(fs.disk)?;
+    assert_eq!(fs.inode(id)?.mtime, i64::from(end / 2 - 1));
     Ok(())
 }
 
@@ -216,13 +257,16 @@ impl Power {
             }
         }
         // Induction over the durable prefix. No checked item can be
-        // replaced or deleted, except for the growing file's size and
-        // the empty inline value removed by its first append.
+        // replaced or deleted, except for the growing file's size, the
+        // empty inline value removed by its first append and the times of
+        // the two directories, which a new name changes.
+        let is_directory = |key| [ROOT, ROOT + 1].map(|id| Key(id, INODE, 0)).contains(&key);
         if self.appends > 0 {
             let id = fs.lookup(ROOT, b"append")?;
-            assert_eq!(fs.stat(id)?, (Kind::File, self.appends * BLOCK));
+            let inode = fs.inode(id)?;
+            assert_eq!((inode.kind, inode.size), (Kind::File, self.appends * BLOCK));
             for key in fs.tree.replaced.drain(..) {
-                assert!(key == Key(id, INODE, 0) || key == Key(id, INLINE, 0));
+                assert!(key == Key(id, INODE, 0) || key == Key(id, INLINE, 0) || is_directory(key));
             }
             for i in start_appends..self.appends {
                 let mut page = [0; BLOCK];
@@ -230,7 +274,7 @@ impl Power {
                 assert_eq!(page, pattern(i));
             }
         } else {
-            assert!(fs.tree.replaced.is_empty());
+            assert!(fs.tree.replaced.drain(..).all(is_directory));
         }
         Ok(())
     }
@@ -310,7 +354,7 @@ fn group_tail_has_room_for_both_maps() -> Result<()> {
     })?;
     fs.file(ROOT, b"x", b"data")?;
     fs.checkpoint()?;
-    assert_eq!(mount(fs.disk)?.list(ROOT)?.len(), 1);
+    assert_eq!(list(&mount(fs.disk)?, ROOT)?.len(), 1);
     Ok(())
 }
 
@@ -490,7 +534,7 @@ fn failed_commit_requires_remount() -> Result<()> {
 #[test]
 fn full_during_allocation_returns_every_run() -> Result<()> {
     let mut fs = format_disk(Disk {
-        capacity: Some(BASE + 300),
+        capacity: Some(BASE + 330),
         ..Disk::default()
     })?;
     assert_eq!(
@@ -523,7 +567,7 @@ fn colliding_names_survive_replay_and_removal() -> Result<()> {
     let a = b"u\nz\xeez,\x10\nh\xc4(\xb2F\x84Z\x8c\xfa";
     let b = b"\x85^\x08\xe4\x8e\x18p<j\x9c:\xd2^\x8e^\xb2\xe0";
     assert_ne!(a, b);
-    assert_eq!(files::name_key(ROOT, a), files::name_key(ROOT, b));
+    assert_eq!(names::hash(&[a]), names::hash(&[b]));
     let mut fs = format_disk(Disk::default())?;
     let first = fs.file(ROOT, a, b"first")?;
     let second = fs.mkdir(ROOT, b)?;
@@ -531,7 +575,7 @@ fn colliding_names_survive_replay_and_removal() -> Result<()> {
     assert_eq!(fs.mkdir(ROOT, b), Err(Error::Exists));
     fs.fsync(ROOT)?;
     let mut fs = mount(fs.disk)?;
-    assert_eq!(fs.list(ROOT)?.len(), 2);
+    assert_eq!(list(&fs, ROOT)?.len(), 2);
     assert_eq!(fs.lookup(ROOT, a)?, first);
     assert_eq!(fs.lookup(ROOT, b)?, second);
     fs.rename(ROOT, a, ROOT, b, RENAME_EXCHANGE)?;
@@ -550,11 +594,12 @@ fn colliding_names_survive_replay_and_removal() -> Result<()> {
     fs.file(ROOT, a, b"again")?;
     fs.remove(ROOT, a)?;
     fs.remove(ROOT, b)?;
-    assert!(fs.list(ROOT)?.is_empty());
+    assert!(list(&fs, ROOT)?.is_empty());
     Ok(())
 }
 
 mod damage;
+mod objects;
 mod power;
 
 #[test]
@@ -637,7 +682,7 @@ fn rename_and_exchange() -> Result<()> {
     let dir = fs.mkdir(ROOT, b"dir")?;
     let sub = fs.mkdir(dir, b"sub")?;
     let old = fs.file(ROOT, b"out", &[3; 65536])?;
-    let id = fs.file_with_mode(dir, b"tmp", &[7; BLOCK], true)?;
+    let id = executable(&mut fs, dir, b"tmp", &[7; BLOCK])?;
     fs.checkpoint()?;
     clean(&mut fs.disk);
     assert_eq!(
@@ -663,9 +708,9 @@ fn rename_and_exchange() -> Result<()> {
     fs.fsync(id)?;
     let mut fs = mount(fs.disk)?;
     assert_eq!(fs.lookup(ROOT, b"out")?, id);
-    assert_eq!(fs.stat(old), Err(Error::Missing));
+    assert_eq!(fs.inode(old), Err(Error::Missing));
     assert_eq!(fs.lookup(dir, b"built"), Err(Error::Missing));
-    assert!(fs.executable(id)?);
+    assert_eq!(fs.inode(id)?.perm, 0o755);
     check(&mut fs, id, &[7; BLOCK]);
     fs.rename(ROOT, b"out", dir, b"sub", RENAME_EXCHANGE)?;
     fs.checkpoint()?;
@@ -679,9 +724,9 @@ fn rename_and_exchange() -> Result<()> {
 fn truncate_preserves_prefix_and_clears_tail() -> Result<()> {
     let mut fs = format_disk(Disk::default())?;
     let mut data = vec![5; 65537];
-    let id = fs.file_with_mode(ROOT, b"x", &data, true)?;
+    let id = executable(&mut fs, ROOT, b"x", &data)?;
     assert_eq!(fs.truncate(ROOT, 0), Err(Error::Invalid));
-    assert_eq!(fs.truncate(id, usize::MAX), Err(Error::Full));
+    assert_eq!(fs.truncate(id, usize::MAX), Err(Error::TooLarge));
     for size in [
         8193,
         9500,
@@ -701,7 +746,7 @@ fn truncate_preserves_prefix_and_clears_tail() -> Result<()> {
         check(&mut fs, id, &data);
         fs.fsync(id)?;
         fs = mount(fs.disk)?;
-        assert!(fs.executable(id)?);
+        assert_eq!(fs.inode(id)?.perm, 0o755);
         check(&mut fs, id, &data);
         fs.checkpoint()?;
         fs = mount(fs.disk)?;
@@ -717,15 +762,16 @@ fn truncate_preserves_prefix_and_clears_tail() -> Result<()> {
 #[test]
 fn failed_growth_keeps_contents_and_returns_reservations() -> Result<()> {
     let mut fs = format_disk(Disk {
-        capacity: Some(BASE + 300),
+        capacity: Some(BASE + 330),
         ..Disk::default()
     })?;
     let id = fs.file(ROOT, b"x", b"prefix")?;
     fs.fsync(id)?;
     clean(&mut fs.disk);
-    assert_eq!(fs.truncate(id, 512 * BLOCK), Err(Error::Full));
+    let zeros = vec![0; 512 * BLOCK];
+    assert_eq!(fs.append(id, &zeros), Err(Error::Full));
     check(&mut fs, id, b"prefix");
-    fs.truncate(id, 256 * BLOCK)?;
+    fs.append(id, &zeros[..256 * BLOCK - 6])?;
     fs.checkpoint()?;
     let mut fs = mount(fs.disk)?;
     let mut expected = vec![0; 256 * BLOCK];
@@ -825,7 +871,7 @@ fn bitmap_reserved_and_out_of_range_bits_rejected() -> Result<()> {
         disk.read(0, &mut sb)?;
         sb[52..56].copy_from_slice(&crc(&index).to_le_bytes());
         let sum = crc(&sb[..SUPER_SIZE]);
-        sb[56..60].copy_from_slice(&sum.to_le_bytes());
+        sb[SUPER_SIZE..SUPER_SIZE + 4].copy_from_slice(&sum.to_le_bytes());
         disk.write(0, &sb)?;
 
         assert!(!cairn_check::check(&mut disk).is_clean());
