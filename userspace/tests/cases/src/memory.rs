@@ -232,10 +232,18 @@ pub fn check<T: PartialEq + std::fmt::Debug>(what: &str, got: T, wanted: T) {
     }
 }
 
+/// The memory in kB that programs can still have.
+pub fn available() -> u64 {
+    kib_in("/proc/meminfo", "MemAvailable")
+}
+
 /// The value of `name` in `/proc/self/<file>`, in kB.
 pub fn kib(file: &str, name: &str) -> u64 {
-    let path = format!("/proc/self/{file}");
-    let text = std::fs::read_to_string(&path)
+    kib_in(&format!("/proc/self/{file}"), name)
+}
+
+fn kib_in(path: &str, name: &str) -> u64 {
+    let text = std::fs::read_to_string(path)
         .unwrap_or_else(|err: io::Error| fail(format!("{path}: {err}")));
     text.lines()
         .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))

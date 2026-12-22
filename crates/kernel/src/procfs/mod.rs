@@ -984,9 +984,16 @@ impl FileOps for Opened {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        use pid::File::{Cmdline, Environ};
-        if let Node::File(File::Pid(pid, file @ (Cmdline | Environ))) = self.inode.live()? {
-            return pid::read_strings(pid, file, offset, buf);
+        use pid::File::{Cmdline, Environ, Maps, Smaps};
+        if let Node::File(File::Pid(pid, file)) = self.inode.live()? {
+            match file {
+                Cmdline | Environ => return pid::read_strings(pid, file, offset, buf),
+                Maps | Smaps => {
+                    let write = pid::mappings(pid, file);
+                    return self.text.read_pieces(offset, buf, write);
+                }
+                _ => {}
+            }
         }
         self.text.read_at(offset, buf, || {
             self.inode
