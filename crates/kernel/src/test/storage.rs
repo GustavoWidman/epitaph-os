@@ -12,15 +12,16 @@ use core::{
 
 use abi::Errno;
 use ext4::craft::{Builder, DirFormat, Options, Piece, ROOT};
-use vfs::{ahead::Nearby, Dev, FileSystem, FileType, Page, PAGE_SIZE};
+use vfs::{ahead::Nearby, Dev, FileOps, FileSystem, FileType, Page, PAGE_SIZE};
 use virtio::{Descriptor, Layout, Segment as Buffer, SplitQueue, DESC_F_NEXT, DESC_F_WRITE};
 
-use super::{check, sched::Join, Test, TestResult};
+use super::{check, mm::in_single_frames, sched::Join, Test, TestResult};
 use crate::{
     block::{
         cache::{page_address, Cache},
         pages::Pages,
-        Batch, BlockDevice, Disk, Driver, Features, Limits, Op, Request, Segment, SECTOR_SIZE,
+        Batch, BlockDevice, BlockFile, Disk, Driver, Features, Limits, Op, Request, Segment,
+        SECTOR_SIZE,
     },
     dma::Shared,
     fs::ext4 as ext4fs,
@@ -39,6 +40,7 @@ pub(super) const TESTS: &[Test] = &[
     ("pages_outlive_reads", pages_outlive_reads),
     ("immediate_read_error", immediate_read_error),
     ("device_short_of_memory", device_short_of_memory),
+    ("direct_in_single_frames", direct_in_single_frames),
     ("ext4_htree_lookups", ext4_htree_lookups),
     ("ext4_extents_and_holes", ext4_extents_and_holes),
     ("ext4_mapped_pages", ext4_mapped_pages),
@@ -821,6 +823,65 @@ pub(super) fn new_node(kind: vfs::NodeKind<'_>) -> vfs::NewNode<'_> {
         gid: 0,
         acls: vfs::Acls::default(),
     }
+}
+
+/// Direct transfers of a disk and of a file find their data in a large
+/// buffer that the heap made of single frames.
+fn direct_in_single_frames() -> TestResult {
+    const LEN: usize = 36 * PAGE_SIZE;
+    let (old, new) = (pattern(5, LEN), pattern(6, LEN));
+    let into = |back: &mut Vec<u8>, piece: &[u8]| {
+        back.extend_from_slice(piece);
+        Ok(piece.len())
+    };
+
+    let (device, ram) = ram_device(old.clone(), 128);
+    let disk = BlockFile::open(device, false).map_err(|_| "the disk did not open")?;
+    let mut back = Vec::with_capacity(LEN);
+    in_single_frames(|| {
+        let buffer = vec![0u8; LEN];
+        check(mm::is_scattered(&buffer), "a buffer is a block")?;
+        disk.start_direct_read(0, LEN)
+            .and_then(|read| read.finish(&mut |piece| into(&mut back, piece)))
+            .map_err(|_| "a direct read of the disk failed")?;
+        disk.start_direct_write(0, LEN, &mut |buffer| {
+            buffer.copy_from_slice(&new);
+            Ok(())
+        })
+        .and_then(|write| write.finish(&mut |_| Ok(0)))
+        .map_err(|_| "a direct write of the disk failed")
+    })?;
+    check(back == old, "the disk read otherwise than it is")?;
+    check(
+        *ram.bytes.lock() == new,
+        "the disk has something else than was written",
+    )?;
+
+    let (device, _) = ram_device(writable_image(), 128);
+    let fs = ext4fs::mount(device, String::from("ram"), false)
+        .map_err(|_| "the image did not mount read-write")?;
+    let file = fs
+        .root()
+        .create(b"data", new_node(vfs::NodeKind::Regular))
+        .map_err(|_| "creating a file failed")?;
+    file.write_at(vfs::WriteAt::Offset(0), &old)
+        .map_err(|_| "writing failed")?;
+    file.fsync(false).map_err(|_| "fsync failed")?;
+    // Pages in the cache would take the write.
+    ext4fs::reclaim(usize::MAX);
+    back.clear();
+    in_single_frames(|| {
+        file.read_direct(0, LEN, &mut |piece| into(&mut back, piece))
+            .map_err(|_| "a direct read of the file failed")?;
+        file.write_direct(vfs::WriteAt::Offset(0), &new)
+            .map_err(|_| "a direct write of the file failed")
+    })?;
+    check(back == old, "the file read otherwise than written")?;
+    back.resize(LEN, 0);
+    check(
+        file.read_at(0, &mut back) == Ok(LEN) && back == new,
+        "the file has something else than was written",
+    )
 }
 
 /// Files written, renamed, linked, truncated and removed on a read-write
