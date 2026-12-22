@@ -7,6 +7,7 @@ use core::{
     time::Duration,
 };
 
+use order::store_first;
 use spin::Once;
 
 use crate::{
@@ -243,7 +244,7 @@ impl<T, P: Default> SplitLock<T, P> {
             return None;
         };
         loop {
-            part.held.store(true, Ordering::SeqCst);
+            store_first(&part.held, true);
             if !self.locked.load(Ordering::SeqCst) {
                 return Some(SharedGuard {
                     lock: self,
