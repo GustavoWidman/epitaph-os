@@ -4,7 +4,7 @@
 use alloc::{boxed::Box, sync::Arc};
 
 use abi::Errno;
-use net::netlink::{AttributeWriter, Header, Message, Writer};
+use net::netlink::{flags, AttributeWriter, Header, Message, Writer};
 
 use crate::{
     context::{family, Hook},
@@ -326,31 +326,65 @@ pub fn parse_target(attrs: &Attrs, build: &mut Build) -> Result<Arc<dyn Expressi
     Ok(Arc::new(target))
 }
 
-/// Answers whether there is an extension with a revision.
+/// The last revision there is of an extension, if there is the one asked for.
+/// As in Linux, those for any family count only when the family itself has not
+/// got that one.
+fn last_revision(name: &[u8], revision: u32, family: u8, target: bool) -> Result<u32> {
+    let list = match target {
+        true => targets::KNOWN,
+        false => matches::KNOWN,
+    };
+    let of_family =
+        |known: &&Known| known.families != families::ANY && known.families & 1 << family != 0;
+    let own = particular(family, target).iter();
+    let mut own = own.chain(list.iter().filter(of_family));
+    let mut any = list.iter().filter(|known| known.families == families::ANY);
+    let mut last = None;
+    let mut look = |found: &mut dyn Iterator<Item = &'static Known>| {
+        let mut is_there = false;
+        for known in found.filter(|known| known.name.as_bytes() == name) {
+            for &(one, _) in known.revisions {
+                last = last.max(Some(one));
+                is_there |= one == revision;
+            }
+        }
+        is_there
+    };
+    let is_there = look(&mut own) || look(&mut any);
+    match last {
+        Some(last) if is_there => Ok(last),
+        Some(_) => Err(Errno::EPROTONOSUPPORT.into()),
+        None => Err(Errno::ENOENT.into()),
+    }
+}
+
+/// Answers whether there is an extension with a revision, and which is its
+/// last.
 pub fn request(asker: &Asker, message: &Message) -> Result<Answer> {
     const GET: u8 = 0;
+    const FAMILIES: u32 = families::IP | families::ARP | 1 << family::BRIDGE;
     let (body, rest) = message.parse::<Generic>().map_err(|_| Errno::EINVAL)?;
     if message.header.kind as u8 != GET {
         return Err(Errno::EINVAL.into());
     }
     let attrs = Attrs::new(rest);
+    let name = attrs.string(NAME, LONGEST + 1)?.ok_or(Errno::EINVAL)?;
+    let revision = attrs.need32(REVISION)? & 0xff;
     let target = attrs.need32(IS_TARGET)?;
-    let list = match target {
-        0 => matches::KNOWN,
-        _ => targets::KNOWN,
-    };
-    let (known, revision, _) = find(particular(body.family, target != 0), &attrs, body.family)
-        .or_else(|_| find(list, &attrs, body.family))?;
+    if 1_u32.checked_shl(body.family.into()).unwrap_or(0) & FAMILIES == 0 {
+        return Err(Errno::EINVAL.into());
+    }
+    let last = last_revision(name, revision, body.family, target == 1)?;
     let header = Header {
         kind: message_type(SUBSYSTEM, GET),
-        flags: 0,
+        flags: flags::MULTI,
         seq: message.header.seq,
         port: asker.port,
     };
     let mut writer = Writer::new(usize::MAX);
     writer.message(header, &body, |out| {
-        out.string(NAME, known.name.as_bytes());
-        out.be32(REVISION, revision);
+        out.string(NAME, name);
+        out.be32(REVISION, last);
         out.be32(IS_TARGET, target);
     });
     Ok(Answer::Reply(writer.into_bytes()))
