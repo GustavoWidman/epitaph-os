@@ -20,7 +20,7 @@ use landlock::{Domain, Net as Ports};
 use vfs::OpenFile;
 
 use super::{
-    control,
+    between_steps, control,
     event::open,
     filter,
     net::{Name, OptionRoom},
@@ -1782,7 +1782,7 @@ pub fn send(
                 match tcp.send_with(take, gather, send_flags, nonblocking) {
                     Ok(sent) => {
                         done += sent;
-                        if done == total || sent < take {
+                        if done == total || sent < take || between_steps().is_err() {
                             break Ok(done);
                         }
                     }

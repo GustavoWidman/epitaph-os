@@ -15,7 +15,7 @@ use cred::{Capability, OVERFLOW_ID};
 use vfs::{Access, Dev, FileOps, OpenFile, OwnedInode};
 
 use super::{
-    event,
+    between_steps, event,
     inet::{self, Source, RECEIVE_BUFFER, SEND_BUFFER},
     link,
     rw::CallVectors,
@@ -1123,7 +1123,7 @@ pub fn sendmmsg(fd: i32, messages: u64, count: u32, raw_flags: u32) -> Result {
                 // As on Linux, nothing follows a message a stream took only
                 // part of. The caller sends the rest of it first, so that
                 // the next message does not land in its middle.
-                if cut {
+                if cut || between_steps().is_err() {
                     break;
                 }
             }

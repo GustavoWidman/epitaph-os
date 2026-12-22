@@ -26,6 +26,7 @@ use crate::{
     process::{self, capable, cred, current},
     sched,
     sync::IrqSpinLock,
+    syscall::between_steps,
     uaccess,
 };
 
@@ -83,6 +84,7 @@ impl Ring {
             ),
             false => (Area::new(ring_pages)?, Area::new(sqe_pages)?),
         };
+        between_steps()?;
         for (word, value) in [
             (at::SQ_HEAD, 0),
             (at::SQ_TAIL, 0),
