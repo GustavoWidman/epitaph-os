@@ -144,7 +144,7 @@ pub fn init() -> (&'static Vfs, Option<&'static str>) {
         );
         let names = mm::stats().total_bytes as usize / NAMES_SHARE;
         vfs::init_names(names.min(MOST_NAMES));
-        crate::mm::frame::set_reclaim(caches::reclaim);
+        crate::mm::frame::set_reclaim(caches::reclaim_at_once);
         let (vfs, rdinit) = root
             .and_then(archive_root)
             .unwrap_or_else(|| (root::mount(), None));

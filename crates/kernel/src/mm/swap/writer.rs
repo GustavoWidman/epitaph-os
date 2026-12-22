@@ -203,21 +203,24 @@ fn run() {
 
 /// Frees memory until there is room again, or nothing more can go.
 fn make_room() {
+    /// The pages it looks for at a time, among files first.
+    const AT_ONCE: u64 = 1024;
     let goal = 4 * frame::kept();
     loop {
         let free = frame::free_pages();
         if free >= goal {
             break;
         }
-        let want = (goal - free) as u64;
-        if memory::reclaim_files(want) > 0 {
+        let want = ((goal - free) as u64).min(AT_ONCE);
+        let files = memory::reclaim_files(want);
+        if files >= want {
             continue;
         }
         if !may_take(None) {
             HOPELESS.store(true, Ordering::Relaxed);
             break;
         }
-        if reclaim(None, want.min(WRITE_AT_ONCE as u64)) == 0 {
+        if files + reclaim(None, want - files) == 0 {
             break;
         }
     }

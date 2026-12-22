@@ -984,16 +984,25 @@ fn room_for(short: Short, pages: u64, busy: bool) -> Room {
     let swap_first = swap_first(short);
     let is_machine = matches!(short, Short::Machine);
     let want = short.excess(pages) + ahead;
+    // Pages of programs go to swap, if there is room for them. A caller that
+    // may hold what the writer needs leaves the work to it, and all of it
+    // for as long as the writer needs no lock of a file.
+    let swaps = swap::may_take(short.account());
+    if busy && swap_first {
+        swap::wake_writer();
+        return Room::Soon;
+    }
     let gone = reclaim(short, want, spared, busy, swap_first);
     if is_machine && gone >= want {
         NEED.end();
     }
-    if gone > 0 {
+    // With swap, a few pages are no reason to look for a few more: what is
+    // missing comes from the programs, or it shows that nothing is left.
+    let has_swap = is_machine && swap::stats().total > 0;
+    let is_enough = || !has_swap || !swaps && short.excess(pages) == 0;
+    if gone >= want || gone > 0 && is_enough() {
         return Room::Made;
     }
-    // Then pages of programs go to swap, if there is room for them. A caller
-    // that may hold what the writer needs leaves the work to it.
-    let swaps = swap::may_take(short.account());
     if busy && swaps {
         swap::wake_writer();
         return Room::Soon;
@@ -1016,17 +1025,22 @@ fn room_for(short: Short, pages: u64, busy: bool) -> Room {
     // Then even the files that programs use. A machine with swap keeps a part
     // of them for as long as another process could end instead.
     if is_machine && short.files() > spared {
-        let (kept, is_over) = match swap::stats().total {
-            0 => (0, true),
-            _ => NEED.go_on(short.files()),
+        let (kept, is_over) = match has_swap {
+            false => (0, true),
+            true => NEED.go_on(short.files()),
         };
         if short.files() > kept.max(spared) {
             let want = usize::try_from(short.excess(pages) + ahead).unwrap_or(usize::MAX);
-            if caches::drop_used(want) > 0 {
+            let mut dropped = caches::drop_all_unused(want);
+            if dropped < want {
+                dropped += caches::drop_used(want - dropped);
+            }
+            if dropped > 0 {
                 return Room::Made;
             }
-        } else if !is_over {
-            return Room::Soon;
+        }
+        if !is_over {
+            return if gone > 0 { Room::Made } else { Room::Soon };
         }
     }
     // What a disk must have first may still go.
@@ -1037,6 +1051,20 @@ fn room_for(short: Short, pages: u64, busy: bool) -> Room {
     // who is about to end a process takes one.
     if !busy && !swaps && is_machine && to_swap() {
         return Room::Made;
+    }
+    // The looks at files so far may have been at a part of them, and what a
+    // disk did not have yet is there now.
+    if is_machine {
+        let want = usize::try_from(short.excess(pages) + ahead).unwrap_or(usize::MAX);
+        let mut gone = caches::drop_all_unused(want);
+        if gone < want && !busy {
+            caches::write_back_of(None);
+            gone += caches::drop_all_unused(want - gone);
+        }
+        if gone >= want || gone > 0 && !has_swap {
+            NEED.end();
+            return Room::Made;
+        }
     }
     static ENDING: Mutex<()> = Mutex::new(());
     let _ending = ENDING.lock();
@@ -1144,36 +1172,50 @@ fn count_in(group: Id, event: Event) {
 /// Takes `pages` back of the files that `short` has cached, and returns how
 /// many went. Pages that nobody uses go first, then what is known of files
 /// that nobody uses. Then, if there are more than `spared` pages of files,
-/// so do those that are mapped and, unless `busy`, those that a disk must
-/// have first. For the machine, a page that is mapped goes only if no program
-/// used it for a while; [`caches::drop_used`] takes the others. With
-/// `swap_first`, only those that nobody uses go.
+/// so do those that are mapped and those that a disk must have first. `busy`
+/// leaves out the latter, and for the machine the look at all of the cache.
+/// There a page that is mapped goes only if no program used it for a while;
+/// [`caches::drop_used`] takes the others. With `swap_first`, only those that
+/// nobody uses go.
 fn reclaim(short: Short, pages: u64, spared: u64, busy: bool, swap_first: bool) -> u64 {
     let want = usize::try_from(pages).unwrap_or(usize::MAX);
-    let account = short.account();
-    let unused = || caches::reclaim_of(account, want) as u64;
     let more = || !swap_first && short.files() > spared;
-    let mut taken = unused();
-    if taken == 0 && account.is_none() {
-        crate::fs::forget_names();
-        taken = caches::forget_unused(want) as u64;
-    }
-    let mapped = || match account {
-        Some(_) if caches::unmap_of(account, want) == 0 => 0,
-        Some(_) => unused(),
-        None => caches::drop_mapped(want) as u64,
+    let Some(account) = short.account() else {
+        let mut taken = caches::drop_unused(want);
+        if taken < want && more() {
+            taken += caches::drop_mapped(want - taken);
+        }
+        // The rest takes long, so it waits until swap has no room.
+        if taken > 0 || busy || !more() || swap::may_take(None) {
+            return taken as u64;
+        }
+        taken = caches::drop_all_unused(want);
+        if taken == 0 {
+            caches::write_back_of(None);
+            taken = caches::drop_mapped(want);
+        }
+        if taken == 0 {
+            taken = caches::drop_all_unused(want);
+        }
+        return taken as u64;
     };
+    let unused = || caches::reclaim_of(Some(account), want) as u64;
+    let mapped = || match caches::unmap_of(Some(account), want) {
+        0 => 0,
+        _ => unused(),
+    };
+    let mut taken = unused();
     if taken == 0 && more() {
         taken = mapped();
     }
     if taken == 0 && more() && !busy {
-        caches::write_back_of(account);
+        caches::write_back_of(Some(account));
         taken = mapped();
         if taken == 0 {
             taken = unused();
         }
     }
-    if let Some(account) = account.filter(|_| taken > 0) {
+    if taken > 0 {
         account.reclaimed(percpu::this().id, taken);
         empty_stocks(account);
     }
@@ -1181,11 +1223,12 @@ fn reclaim(short: Short, pages: u64, spared: u64, busy: bool, swap_first: bool) 
 }
 
 /// Takes up to `pages` of files back for the machine, and returns how many
-/// went: what the swap writer frees first. Those that programs map only go
-/// while swap has no room, down to what the processes run.
+/// went: what the swap writer frees first, for a bounded cost. Those that
+/// programs map only go while swap has no room, down to what the processes
+/// run.
 pub fn reclaim_files(pages: u64) -> u64 {
     let short = Short::Machine;
-    reclaim(short, pages, short.spared(), false, swap_first(short))
+    reclaim(short, pages, short.spared(), true, swap_first(short))
 }
 
 /// Takes `pages` back for `memory.reclaim`, of files and then to swap:

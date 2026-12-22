@@ -1032,7 +1032,12 @@ impl Shared {
                     .is_none_or(|unsaved| unsaved.contains(index))
             });
         }
-        dropped += self.device.cache.reclaim(want.saturating_sub(dropped));
+        dropped + self.reclaim_rest(&nodes, want.saturating_sub(dropped))
+    }
+
+    /// [`reclaim`](Self::reclaim) without the pages of files.
+    fn reclaim_rest(&self, nodes: &BTreeMap<u32, Arc<Node>>, want: usize) -> usize {
+        let mut dropped = self.device.cache.reclaim(want);
         for node in nodes.values() {
             if dropped >= want {
                 break;
@@ -1232,18 +1237,31 @@ pub(super) fn sweep(want: usize, visits: &mut usize) -> usize {
 pub fn reclaim_of(account: Option<&Account>, want: usize) -> usize {
     let mut dropped = 0;
     for shared in mounted() {
-        for node in shared.nodes.lock().values() {
+        let mut from = Some(0);
+        while let Some(first) = from {
             if dropped >= want {
                 return dropped;
             }
-            if node.pages.has_of(account) {
-                let keep = |index| node.unsaved.lock().contains(index);
-                dropped += node.pages.reclaim_of(account, want - dropped, &keep);
+            // Others may have the table in between, as a large file takes long.
+            let next = {
+                let nodes = shared.nodes.lock();
+                let next = nodes
+                    .range(first..)
+                    .find(|(_, node)| node.pages.has_of(account));
+                next.map(|(&ino, node)| (ino, node.clone()))
+            };
+            let Some((ino, node)) = next else {
+                break;
+            };
+            let keep = |index| node.unsaved.lock().contains(index);
+            dropped += node.pages.reclaim_of(account, want - dropped, &keep);
+            from = ino.checked_add(1);
+        }
+        if account.is_none() && dropped < want {
+            if let Some(nodes) = shared.nodes.try_lock() {
+                dropped += shared.reclaim_rest(&nodes, want - dropped);
             }
         }
-    }
-    if account.is_none() && dropped < want {
-        dropped += reclaim(want - dropped);
     }
     dropped
 }
