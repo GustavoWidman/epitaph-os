@@ -180,7 +180,7 @@ impl Process {
         tree.charge_moved(id, charges);
         self.membership.group.store(id, Ordering::Release);
         self.membership.freeze(tree);
-        place_all(&threads, tree, id);
+        self.place_all(&threads, tree, id);
         self.membership.payer.set(cgroup::account(tree, id));
         tree.leave(from, members);
         tree.uncharge(from, charges);
@@ -189,7 +189,36 @@ impl Process {
     /// Has the scheduler run the threads as the hierarchy says now.
     pub fn place(&self, tree: &Tree) {
         let threads = self.threads.lock();
-        place_all(&threads, tree, self.membership.group());
+        self.place_all(&threads, tree, self.membership.group());
+    }
+
+    /// Has the scheduler run `threads`, all of the process, and its helpers
+    /// as ones of group `id`.
+    fn place_all(&self, threads: &[Arc<Task>], tree: &Tree, id: Id) {
+        let place = cgroup::place(tree, id);
+        let helpers = self.helpers.lock();
+        for task in threads.iter().chain(&*helpers) {
+            sched::set_place(task, place.clone());
+        }
+    }
+
+    /// Has the scheduler run `task`, which works for the threads, in their
+    /// group. The group does not count it, so the task has to
+    /// [leave](Process::remove_helper) before the last thread does.
+    pub(super) fn add_helper(&self, task: &Arc<Task>) {
+        cgroup::with_tree(|tree| {
+            let mut helpers = self.helpers.lock();
+            helpers.push(task.clone());
+            sched::set_place(task, cgroup::place(tree, self.membership.group()));
+        });
+    }
+
+    /// What is left of `task` runs outside, so that the group can go once
+    /// the threads are gone.
+    pub(super) fn remove_helper(&self, task: &Arc<Task>) {
+        let mut helpers = self.helpers.lock();
+        helpers.retain(|other| !Arc::ptr_eq(other, task));
+        sched::set_place(task, None);
     }
 
     /// Has the memory of the process charged as the hierarchy says now.
@@ -357,14 +386,6 @@ fn enter(threads: &mut Vec<Arc<Task>>, thread: &Thread, task: &Arc<Task>) {
     user.inherit_limits(thread);
     threads.push(task.clone());
     user.process().follow_time(task);
-}
-
-/// Has the scheduler run `threads` as ones of group `id`.
-fn place_all(threads: &[Arc<Task>], tree: &Tree, id: Id) {
-    let place = cgroup::place(tree, id);
-    for task in threads {
-        sched::set_place(task, place.clone());
-    }
 }
 
 impl Drop for Birthplace {

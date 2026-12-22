@@ -561,6 +561,8 @@ pub struct Process {
     /// `CLONE_THREAD`.
     signal_handlers: IrqSpinLock<Arc<SignalHandlers>>,
     threads: IrqSpinLock<Vec<Arc<Task>>>,
+    /// Kernel threads that work for those: workers and the pollers of rings.
+    helpers: IrqSpinLock<Vec<Arc<Task>>>,
     membership: Membership,
     /// The last thread in its user's count, from its end until the parent
     /// reaps the process.
@@ -714,6 +716,7 @@ impl Process {
             rlimits: Limits::new(rlimits),
             signal_handlers: IrqSpinLock::new(signal_handlers),
             threads: IrqSpinLock::new(Vec::new()),
+            helpers: IrqSpinLock::new(Vec::new()),
             membership: Membership::new(),
             counted: IrqSpinLock::new(None),
             last_comm: IrqSpinLock::new([0; COMM_LEN]),

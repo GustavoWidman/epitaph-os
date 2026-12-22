@@ -20,7 +20,6 @@ use vfs::{FdTable, FsContext};
 use super::{current, work, Mm, Process, Resources, Thread, ThreadSignals, NO_ALTSTACK};
 use crate::{
     arch::{CurrentArch, User},
-    cgroup,
     mm::user,
     namespace::Namespaces,
     percpu::{self, CpuSet, MAX_CPUS},
@@ -324,6 +323,8 @@ impl Workers {
                 return Some(item);
             }
             state.idle[at] -= 1;
+            // First, as the process may end once no worker is counted.
+            current().process().remove_helper(worker);
             state.workers[at] -= 1;
         }
         self.gone.wake_all();
@@ -376,8 +377,7 @@ fn start_thread(
         sched::exit as sched::Next
     };
     let task = sched::new_user_task("worker", thread, cpus, body).ok()?;
-    let group = process.membership().group();
-    cgroup::with_tree(|tree| sched::set_place(&task, cgroup::place(tree, group)));
+    process.add_helper(&task);
     sched::wake(&task);
     Some(task)
 }
@@ -413,6 +413,7 @@ impl Helper {
                 body();
                 work::finish();
                 me.thread().shed();
+                me.process().remove_helper(me.task());
                 helper.is_gone.store(true, Ordering::Release);
                 helper.gone.wake_all();
             }
