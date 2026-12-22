@@ -295,7 +295,8 @@ impl<F: Files> Manager<F> {
             Request::Reload => JobKind::Reload,
             Request::VerifyActive => JobKind::VerifyActive,
             Request::TryRestart | Request::ReloadOrTryRestart
-                if active.is_down() || active == Active::Deactivating =>
+                if active.is_down()
+                    || matches!(active, Active::Deactivating | Active::Maintenance) =>
             {
                 JobKind::Nothing
             }

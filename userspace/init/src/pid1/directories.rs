@@ -175,6 +175,26 @@ pub fn remove(kind: DirectoryKind, path: &str) {
     let _ = held::remove(Path::new(&format!("{}/private/{path}", kind.root())));
 }
 
+/// Removes what there is at `paths`, going on after one that stays.
+pub fn clean(paths: &[String]) -> Result<(), Failure> {
+    let mut problems = Vec::new();
+    for path in paths {
+        match held::remove(Path::new(path)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                problems.push(format!("{path}: {error}"));
+            }
+            _ => {}
+        }
+    }
+    match problems.is_empty() {
+        true => Ok(()),
+        false => Err(Failure {
+            status: 1,
+            problem: format!("cannot remove {}", problems.join(", ")),
+        }),
+    }
+}
+
 pub fn credentials(
     unit: &str,
     fresh: bool,

@@ -22,7 +22,7 @@ impl Context {
                 return Ok(format!("{key}={}", literal(string(value)?)?))
             }
             "TTYPath" => return path_setting(key, value),
-            "LogRateLimitIntervalUSec" => return duration(key, value),
+            "LogRateLimitIntervalUSec" | "TimeoutCleanUSec" => return duration(key, value),
             "LogRateLimitBurst" => return unsigned(key, value),
             "UMask"
             | "RuntimeDirectoryMode"

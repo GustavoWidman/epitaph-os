@@ -29,6 +29,9 @@ pub enum Refusal {
     InvalidArgs(&'static str),
     NoSuchProcess(&'static str),
     NotSupported,
+    CannotClean(Name),
+    NothingToClean,
+    UnitBusy,
 }
 
 impl Refusal {
@@ -52,7 +55,9 @@ impl Refusal {
             Self::NoSuchJob(_) => Error::NoSuchJob,
             Self::InvalidArgs(_) => Error::InvalidArgs,
             Self::NoSuchProcess(_) => Error::NoSuchProcess,
-            Self::NotSupported => Error::NotSupported,
+            Self::NotSupported | Self::CannotClean(_) => Error::NotSupported,
+            Self::NothingToClean => Error::NothingToClean,
+            Self::UnitBusy => Error::UnitBusy,
         }
     }
 }
@@ -87,6 +92,9 @@ impl fmt::Display for Refusal {
             Self::NoSuchJob(id) => write!(f, "Job {id} does not exist."),
             Self::InvalidArgs(text) | Self::NoSuchProcess(text) => f.write_str(text),
             Self::NotSupported => f.write_str("Unit type does not support process killing."),
+            Self::CannotClean(name) => write!(f, "Unit '{name}' does not support cleaning."),
+            Self::NothingToClean => f.write_str("No matching resources found."),
+            Self::UnitBusy => f.write_str("Unit is not inactive or has pending job."),
         }
     }
 }

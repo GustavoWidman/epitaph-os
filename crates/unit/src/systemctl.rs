@@ -944,7 +944,7 @@ impl Query {
         let since = match info.active {
             Active::Active | Active::Reloading => "ActiveEnterTimestamp",
             Active::Inactive | Active::Failed => "InactiveEnterTimestamp",
-            Active::Activating => "InactiveExitTimestamp",
+            Active::Activating | Active::Maintenance => "InactiveExitTimestamp",
             Active::Deactivating => "ActiveExitTimestamp",
         };
         let timestamp = property(since);
@@ -1090,7 +1090,7 @@ fn print_usage(resources: &Resources, usage: &Usage, line: &mut dyn FnMut(&str, 
 
 fn dot(active: Active) -> &'static str {
     match active {
-        Active::Inactive => "○",
+        Active::Inactive | Active::Maintenance => "○",
         Active::Failed => "×",
         _ => "●",
     }

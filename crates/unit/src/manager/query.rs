@@ -323,6 +323,7 @@ impl Property {
                 "RestartUSec"
                 | "TimeoutStartUSec"
                 | "TimeoutStopUSec"
+                | "TimeoutCleanUSec"
                 | "RuntimeMaxUSec"
                 | "WatchdogUSec"
                 | "JobTimeoutUSec"

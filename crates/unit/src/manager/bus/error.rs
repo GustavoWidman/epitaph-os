@@ -29,6 +29,8 @@ pub enum Error {
     InvalidArgs,
     AccessDenied,
     NotSupported,
+    NothingToClean,
+    UnitBusy,
 }
 
 impl Error {
@@ -64,6 +66,8 @@ impl Error {
             Self::InvalidArgs => "org.freedesktop.DBus.Error.InvalidArgs",
             Self::AccessDenied => "org.freedesktop.DBus.Error.AccessDenied",
             Self::NotSupported => "org.freedesktop.DBus.Error.NotSupported",
+            Self::NothingToClean => "org.freedesktop.systemd1.NothingToClean",
+            Self::UnitBusy => "org.freedesktop.systemd1.UnitBusy",
         }
     }
 }

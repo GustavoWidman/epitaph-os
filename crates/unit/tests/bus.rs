@@ -134,6 +134,7 @@ fn signature(name: &str) -> &'static str {
         | "RuntimeDirectoryPreserve"
         | "StatusText"
         | "Result"
+        | "CleanResult"
         | "What"
         | "Where"
         | "Options"
@@ -184,6 +185,7 @@ fn signature(name: &str) -> &'static str {
         | "Documentation"
         | "DropInPaths"
         | "DelegateControllers"
+        | "CanClean"
         | "OOMRules" => "as",
         "CanStart"
         | "CanStop"
@@ -1794,6 +1796,11 @@ mod calls {
                 "Unit gone.service not loaded.",
             ),
             ("ResetFailedUnit", vec![], "Unit gone.service not loaded."),
+            (
+                "CleanUnit",
+                vec![strings(&["all"])],
+                "Unit gone.service not found.",
+            ),
             ("UnrefUnit", vec![], "Unit gone.service not loaded."),
             ("RefUnit", vec![], "Unit gone.service not found."),
             ("StartUnit", vec![mode()], "Unit gone.service not found."),
@@ -1821,6 +1828,57 @@ mod calls {
         assert_eq!(
             answer(&mut world, start).body,
             [string("Unit masked.service is masked.")]
+        );
+    }
+
+    #[test]
+    fn a_unit_is_cleaned_by_either_object() {
+        let files =
+            "[Unit]\nDefaultDependencies=no\n[Service]\nExecStart=/daemon\nStateDirectory=a";
+        let mut world = World::new(&[("a.service", files), ("a.target", "[Unit]\n")]);
+        let unit = |words: &[&str]| {
+            Message::method_call(5, "/org/freedesktop/systemd1/unit/a_2eservice", "Clean")
+                .interface(UNIT)
+                .body(vec![strings(words)])
+        };
+        let by_name =
+            |name: &str, words: &[&str]| manager("CleanUnit", vec![string(name), strings(words)]);
+        for (call, name, text) in [
+            (
+                by_name("a.service", &["state", "homes"]),
+                "org.freedesktop.DBus.Error.InvalidArgs",
+                "Invalid resource type: homes",
+            ),
+            (
+                by_name("a.service", &["cache", "fdstore"]),
+                "org.freedesktop.systemd1.NothingToClean",
+                "No matching resources found.",
+            ),
+            (
+                by_name("a.target", &["all"]),
+                "org.freedesktop.DBus.Error.NotSupported",
+                "Unit 'a.target' does not support cleaning.",
+            ),
+        ] {
+            let reply = answer(&mut world, call);
+            assert_eq!(
+                reply.header.field(field::ERROR_NAME),
+                Some(&string(name)),
+                "{text}"
+            );
+            assert_eq!(reply.body, [string(text)]);
+        }
+        let reply = answer(&mut world, unit(&["state"]));
+        assert_eq!(reply.header.kind, Kind::MethodReturn);
+        assert!(reply.body.is_empty());
+        let reply = answer(&mut world, by_name("a.service", &["state"]));
+        assert_eq!(
+            reply.header.field(field::ERROR_NAME),
+            Some(&string("org.freedesktop.systemd1.UnitBusy"))
+        );
+        assert_eq!(
+            reply.body,
+            [string("Unit is not inactive or has pending job.")]
         );
     }
 
