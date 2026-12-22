@@ -1195,3 +1195,27 @@ fn a_job_mode_says_what_becomes_of_the_rest() {
     world.assert_order(&["b.service: /daemon b", "a.service: /daemon a"]);
     world.assert_idle();
 }
+
+#[test]
+fn a_unit_that_comes_up_by_itself_asks_for_what_it_wants_politely() {
+    for (dep, expected) in [
+        ("Wants", "failed (failed)"),
+        ("Requires", "active (running)"),
+    ] {
+        let mount = format!(
+            "[Unit]\nDefaultDependencies=no\n{dep}=b.service\n[Mount]\nWhat=/dev/x\nWhere=/data\n"
+        );
+        let mut world = World::new(&[
+            ("data.mount", &mount),
+            ("b.service", &service("", "/stubborn")),
+        ]);
+        world.manager.look_up(&Name::new("data.mount"));
+        world.start("b.service");
+        world.stop("b.service");
+        assert_eq!(world.state("b.service"), "deactivating (stop-sigterm)");
+        world.set_mounts(&["/data"]);
+        assert_eq!(world.state("data.mount"), "active (mounted)");
+        world.pass(100.0);
+        assert_eq!(world.state("b.service"), expected, "{dep}");
+    }
+}
