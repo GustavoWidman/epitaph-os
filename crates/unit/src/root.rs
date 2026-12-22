@@ -1,7 +1,13 @@
 //! What the kernel's command line and e2fsck decide about the root
 //! filesystem of an installed machine, for the program that mounts it.
 
+use std::time::Duration;
+
 use crate::mount::{self, READ_ONLY};
+
+/// How long the deadline of a boot waits for e2fsck at most. One that turns in
+/// a circle also looks as if it got on.
+const LONGEST_CHECK: Duration = Duration::from_secs(3600);
 
 /// The device, the options and the system of a boot.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,6 +76,31 @@ fn device(name: &str) -> Option<String> {
         Some(_) => return None,
     };
     (!id.is_empty()).then(|| format!("/dev/disk/{directory}/{id}"))
+}
+
+/// Keeps away the deadline of a boot on trial while e2fsck works, as a large
+/// disk may take it longer than the whole boot has.
+pub struct Extension {
+    /// What was left of the trial before e2fsck started.
+    left: u32,
+    work: Option<String>,
+}
+
+impl Extension {
+    /// `None` if the boot has no deadline.
+    pub fn new(left: u32) -> Option<Extension> {
+        (left > 0).then_some(Extension { left, work: None })
+    }
+
+    /// The seconds from here to the deadline, or `None` to leave it as it is.
+    /// `work` is what the kernel counts for the process, which stays the same
+    /// if the process waits for a disk that does not answer. `since` is how
+    /// long it runs already.
+    pub fn renew(&mut self, work: String, since: Duration) -> Option<u32> {
+        let works = self.work.as_ref() != Some(&work);
+        self.work = Some(work);
+        (works && since < LONGEST_CHECK).then_some(self.left)
+    }
 }
 
 /// What to do after e2fsck.
