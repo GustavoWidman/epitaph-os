@@ -1914,3 +1914,20 @@ fn short_full_names_the_day_and_the_zone() {
     output.print(&entry, &identity(), 9, false, &mut out);
     assert_eq!(out, "Tue 2026-12-15 04:55:28 UTC box prog[42]: hello\n");
 }
+
+#[test]
+fn the_end_of_the_log_is_its_last_thousand_lines() {
+    for (line, lines) in [
+        ("-e", Some(1000)),
+        ("--pager-end --since=@1", Some(1000)),
+        ("-e -n 5", Some(5)),
+        ("-e -n all", None),
+        ("-e -f", Some(10)),
+        ("-e --no-tail", None),
+        ("-e -n +2", None),
+    ] {
+        let arguments: Vec<String> = line.split_whitespace().map(str::to_string).collect();
+        let reading = read_arguments(&arguments, &"0".repeat(32), 0);
+        assert_eq!(reading.unwrap().unwrap().lines, lines, "{line}");
+    }
+}

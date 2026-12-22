@@ -30,6 +30,8 @@ pub struct Reading {
 
 /// Lines shown when only the last ones are asked for.
 const LAST: usize = 10;
+/// Lines shown of the end of the log, which `-e` asks a pager to open at.
+const PAGE_END: usize = 1000;
 
 impl Reading {
     /// Reads the arguments, without the program's name. `Ok(None)` is a
@@ -46,6 +48,7 @@ impl Reading {
         };
         let mut explicit_lines = false;
         let mut no_tail = false;
+        let mut pager_end = false;
         let mut rest = arguments.iter().peekable();
         while let Some(argument) = rest.next() {
             // `-ufoo` is `-u foo`, and `-fu foo` is `-f -u foo`.
@@ -129,6 +132,7 @@ impl Reading {
                     "-k" | "--dmesg" => reading.filter.kernel = true,
                     "-f" | "--follow" => reading.follow = true,
                     "--no-tail" => no_tail = true,
+                    "-e" | "--pager-end" => pager_end = true,
                     "-a" | "--all" => reading.all = true,
                     "--show-cursor" => reading.show_cursor = true,
                     "--after-cursor" => {
@@ -153,9 +157,8 @@ impl Reading {
                     "-r" | "--reverse" => reading.reverse = true,
                     "--flush" | "--sync" | "--rotate" | "--relinquish-var" => return Ok(None),
                     // These ask for what is done anyway.
-                    "-e" | "--pager-end" | "-x" | "--catalog" | "-q" | "--quiet" | "-l"
-                    | "--full" | "-m" | "--merge" | "--no-pager" | "--system" | "--no-hostname" => {
-                    }
+                    "-x" | "--catalog" | "-q" | "--quiet" | "-l" | "--full" | "-m" | "--merge"
+                    | "--no-pager" | "--system" | "--no-hostname" => {}
                     _ => return Err(format!("unrecognized option '{flag}'")),
                 }
             }
@@ -175,12 +178,12 @@ impl Reading {
         // regardless of the order in which the options were given.
         if no_tail {
             (reading.lines, reading.oldest) = (None, None);
-        } else if reading.follow
-            && !explicit_lines
-            && reading.filter.since.is_none()
-            && reading.after.is_none()
-        {
-            reading.lines = Some(LAST);
+        } else if !explicit_lines {
+            if reading.follow && reading.filter.since.is_none() && reading.after.is_none() {
+                reading.lines = Some(LAST);
+            } else if pager_end {
+                reading.lines = Some(PAGE_END);
+            }
         }
         Ok(Some(reading))
     }
