@@ -126,6 +126,15 @@ impl Path {
         self.mount.id
     }
 
+    /// The same location. One from a listing of the mounts stays part of it
+    /// and does not keep its mount busy, as a clone would.
+    pub fn for_look(&self) -> Path {
+        Path {
+            mount: self.mount.for_walk(),
+            dentry: self.dentry.clone(),
+        }
+    }
+
     /// The filesystem the location is in.
     pub fn filesystem(&self) -> &Arc<dyn FileSystem> {
         &self.mount.fs
@@ -259,10 +268,7 @@ impl Path {
 
     /// Whether `..` from here comes to `root`.
     pub fn is_under(&self, root: &Path) -> bool {
-        let mut at = Path {
-            mount: self.mount.for_walk(),
-            dentry: self.dentry.clone(),
-        };
+        let mut at = self.for_look();
         while !Arc::ptr_eq(&at.mount, &root.mount) {
             match at.mount.mountpoint() {
                 Some(below) => at = below,
@@ -351,10 +357,7 @@ impl Path {
             }
         }
         let mut components = Vec::new();
-        let mut at = Path {
-            mount: self.mount.for_walk(),
-            dentry: self.dentry.clone(),
-        };
+        let mut at = self.for_look();
         let mut reachable = true;
         loop {
             if at.same(root) {

@@ -5,7 +5,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::ops::Deref;
 
-use spin::Once;
+use spin::{Mutex, Once};
 
 use crate::cpus::{self, Heat};
 use crate::mount::Mount;
@@ -123,6 +123,24 @@ pub(crate) struct Entry {
     mount: Arc<Mount>,
 }
 
+/// The entry of a mount while a list or a reader of one has it. A mount that
+/// moves goes back into the list with the same one, as a reader that came
+/// before may still have it.
+#[derive(Default)]
+pub(crate) struct Listed(Mutex<Weak<Entry>>);
+
+impl Listed {
+    fn entry(&self, mount: &Arc<Mount>) -> Arc<Entry> {
+        let mut known = self.0.lock();
+        known.upgrade().unwrap_or_else(|| {
+            let mount = mount.clone();
+            let entry = Arc::new(Entry { mount });
+            *known = Arc::downgrade(&entry);
+            entry
+        })
+    }
+}
+
 /// A mount in the list of those of a namespace, with the shares it has.
 pub(crate) struct Member {
     entry: Arc<Entry>,
@@ -153,7 +171,7 @@ impl From<Arc<Mount>> for Member {
     fn from(mount: Arc<Mount>) -> Member {
         Member {
             shares: mount.shares.living(),
-            entry: Arc::new(Entry { mount }),
+            entry: mount.listed.entry(&mount),
         }
     }
 }

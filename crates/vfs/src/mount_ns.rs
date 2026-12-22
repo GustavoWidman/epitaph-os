@@ -254,7 +254,8 @@ impl MountNs {
     }
 
     /// Shows the roots without making a concurrent unmount fail. The
-    /// visitor can keep a path by cloning it, which does hold the mount.
+    /// visitor can keep a path by cloning it, which does hold the mount, or
+    /// with [`Path::for_look`], which does not.
     pub fn visit_roots(&self, mut visit: impl FnMut(&Path)) {
         let roots: Vec<_> = self.mounts.lock().iter().map(Member::listed).collect();
         for mount in roots {

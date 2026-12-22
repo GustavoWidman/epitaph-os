@@ -114,6 +114,31 @@ fn only_a_path_kept_from_the_mount_table_keeps_a_mount_busy() {
 }
 
 #[test]
+fn a_reader_of_the_mount_table_does_not_keep_a_mount_that_moves() {
+    for hot in [false, true] {
+        let world = world();
+        let fs = mount(&world);
+        if hot {
+            use_a_lot(&world, "/mnt/dir/file");
+        }
+        let id = world.lookup("/mnt").unwrap().mount_id();
+        let mut kept = None;
+        world.mounts.visit_roots(|at| {
+            if at.mount_id() == id {
+                kept = Some(at.for_look());
+                for (from, to) in [("/mnt", "/other"), ("/other", "/mnt")] {
+                    let (at, place) = (world.lookup(from).unwrap(), world.lookup(to).unwrap());
+                    world.mounts.move_mount(&at, &place).unwrap();
+                }
+                on(1, || unmount(&world, "/mnt")).unwrap();
+            }
+        });
+        assert_eq!(kept.take().map(|at| at.mount_id()), Some(id));
+        assert!(is_gone(&world, &fs));
+    }
+}
+
+#[test]
 fn a_mount_out_of_the_tree_lasts_as_long_as_its_files() {
     let world = world();
     let fs = mount(&world);
