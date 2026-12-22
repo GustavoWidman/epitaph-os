@@ -35,7 +35,7 @@ use cgroup::{
 
 use super::with_tree;
 use crate::{
-    fs::ext4,
+    fs::caches,
     log,
     mm::{frame, swap, user::AddressSpace, PhysAddr, PAGE_SIZE},
     percpu,
@@ -890,19 +890,19 @@ fn count_in(group: Id, event: Event) {
 fn reclaim(short: Short, pages: u64, spared: u64, busy: bool) -> u64 {
     let want = usize::try_from(pages).unwrap_or(usize::MAX);
     let account = short.account();
-    let unused = || ext4::reclaim_of(account, want) as u64;
+    let unused = || caches::reclaim_of(account, want) as u64;
     let more = || short.files() > spared;
     let mut taken = unused();
     if taken == 0 && account.is_none() {
         crate::fs::forget_names();
-        taken = ext4::forget_unused(want) as u64;
+        taken = caches::forget_unused(want) as u64;
     }
-    if taken == 0 && more() && ext4::unmap_of(account, want) > 0 {
+    if taken == 0 && more() && caches::unmap_of(account, want) > 0 {
         taken = unused();
     }
     if taken == 0 && more() && !busy {
-        ext4::write_back_of(account);
-        ext4::unmap_of(account, want);
+        caches::write_back_of(account);
+        caches::unmap_of(account, want);
         taken = unused();
     }
     if let Some(account) = account.filter(|_| taken > 0) {

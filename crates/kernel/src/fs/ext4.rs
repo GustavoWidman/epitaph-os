@@ -86,6 +86,8 @@ use crate::{
     time,
 };
 
+use super::caches::{dirty_and_dirtyable, make_room, DIRTY, WRITING};
+
 mod fiemap;
 mod trim;
 pub use fiemap::{fiemap, swap_runs};
@@ -119,20 +121,6 @@ const ACLS_ACCESS: u8 = 3;
 
 /// The inode of the root directory.
 const ROOT_INO: u32 = 2;
-
-/// File pages changed since the disk had them, across every mount.
-static DIRTY: AtomicUsize = AtomicUsize::new(0);
-static WRITING: AtomicUsize = AtomicUsize::new(0);
-
-/// Pages taken off the dirty list until the writeback settles.
-pub fn writeback_pages() -> usize {
-    WRITING.load(Ordering::Relaxed)
-}
-
-/// How many pages of files changed since the disk had them.
-pub fn dirty_pages() -> usize {
-    DIRTY.load(Ordering::Relaxed)
-}
 
 /// Every mounted filesystem, for `sync` and reclaim.
 static MOUNTED: SpinLock<Vec<Weak<Shared>>> = SpinLock::new(Vec::new());
@@ -262,14 +250,6 @@ fn report(err: Error) -> Errno {
         log!(Error, "Epitaph {err}");
     }
     errno(err)
-}
-
-/// The dirty pages of every file, and how many there could be: those and
-/// free memory.
-fn dirty_and_dirtyable() -> (usize, usize) {
-    let free = (crate::mm::stats().free_bytes / PAGE) as usize;
-    let dirty = dirty_pages();
-    (dirty, free + dirty)
 }
 
 fn now() -> ext4::Time {
@@ -1111,17 +1091,6 @@ fn flusher(shared: Arc<Shared>) {
             );
         }
     }
-}
-
-/// Frees memory when it runs low, so a cache page can be had: drops
-/// clean pages no one maps until a sixteenth of memory is free.
-fn make_room() {
-    let stats = crate::mm::stats();
-    if stats.free_bytes > stats.total_bytes / 32 {
-        return;
-    }
-    let want = ((stats.total_bytes / 16).saturating_sub(stats.free_bytes) / PAGE) as usize;
-    reclaim(want.max(256));
 }
 
 /// Drops up to about `want` clean cache pages no one maps, from every
