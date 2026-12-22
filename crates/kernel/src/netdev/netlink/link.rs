@@ -137,11 +137,7 @@ fn find<'a>(
 fn destination(rights: &Rights, attributes: &Attributes) -> Result<Option<NetNs>> {
     let net = if let Some(pid) = attributes.u32(ifla::NET_NS_PID)? {
         let process = process::find_here(pid as Pid).ok_or(Errno::ESRCH)?;
-        let net = process.with_threads(|threads| {
-            let namespaces = threads.first()?.user()?.live_namespaces()?;
-            Some(namespaces.net.clone())
-        });
-        net.ok_or(Errno::ESRCH)?
+        process.net().ok_or(Errno::ESRCH)?
     } else if let Some(fd) = attributes.u32(ifla::NET_NS_FD)? {
         let file = process::file(fd as i32)?;
         let file = file.ops_as::<NsFile>().ok_or(Errno::EINVAL)?;

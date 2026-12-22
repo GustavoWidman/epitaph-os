@@ -1,23 +1,32 @@
 use alloc::sync::{Arc, Weak};
 use core::{
     hint::spin_loop,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::Duration,
 };
 
+use abi::Timespec;
 use cred::UserNs;
+use vfs::{tmpfs::Tmpfs, Dev, FdTable, FsContext, Host, Vfs};
 
 use super::{check, sched::Join, Test, TestResult};
 use crate::{
+    arch::{Arch, Cpu, CurrentArch},
+    dev,
     mm::{
         user::{Access, AddressSpace, Advice, Backing, Placement, Protection, Sharing, VmaName},
         VirtAddr, PAGE_SIZE,
     },
+    namespace::Namespaces,
     percpu::{self, CpuSet},
     process::{
+        self, current,
+        init::orphan,
+        membership::Birthplace,
         pid::{self, FIRST_REUSED, PID_MAX},
-        Mm,
+        Mm, Process,
     },
+    sched::{self, Task},
     time,
 };
 
@@ -25,6 +34,7 @@ pub(super) const TESTS: &[Test] = &[
     ("pid_reuse", pid_reuse),
     ("shared_counts_go_with_mm", shared_counts_go_with_mm),
     ("walk_keeps_no_space_alive", walk_keeps_no_space_alive),
+    ("namespaces_go_unlocked", namespaces_go_unlocked),
 ];
 
 /// Ids start over past the highest and skip every one still in use, given
@@ -159,4 +169,150 @@ fn walk_keeps_no_space_alive() -> TestResult {
         weak.iter().all(|w| w.strong_count() == 0),
         "an address space outlived its users",
     )
+}
+
+/// How long a thread changes its places while another looks at them.
+const CHANGING_PLACES: Duration = Duration::from_millis(300);
+
+/// How many mounts went, and how many of them with interrupts masked.
+#[derive(Default)]
+struct Gone {
+    all: AtomicUsize,
+    masked: AtomicUsize,
+}
+
+/// The host of a filesystem that goes with its last mount, which it counts.
+struct Counting(Arc<Gone>);
+
+impl Host for Counting {
+    fn now(&self) -> Timespec {
+        Timespec::default()
+    }
+}
+
+impl Drop for Counting {
+    fn drop(&mut self) {
+        let enabled = CurrentArch::cpu().disable_interrupts();
+        CurrentArch::cpu().restore_interrupts(enabled);
+        self.0.all.fetch_add(1, Ordering::Relaxed);
+        if !enabled {
+            self.0.masked.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// A tree of one filesystem, which `gone` counts as it goes.
+fn tree(gone: &Arc<Gone>) -> Vfs {
+    let host = Arc::new(Counting(gone.clone()));
+    let fs = Tmpfs::unlimited(Dev::new(0, 97), host, 0o755);
+    Vfs::new(fs, Arc::new(dev::Devices))
+}
+
+/// Has a thread of a process of its own `change` its places over and over on
+/// one CPU, each the only one to keep a mount, while another CPU has a
+/// `look` at the process. Either may be the last to let go of a mount, which
+/// must go with interrupts enabled.
+fn places_go_unlocked(change: fn(&Arc<Gone>), look: fn(&Process)) -> TestResult {
+    let mut cpus = percpu::online().iter();
+    let (Some(first), Some(second)) = (cpus.next(), cpus.next()) else {
+        return Ok(());
+    };
+    let gone = Arc::new(Gone::default());
+    let over = Arc::new(AtomicBool::new(false));
+    let ended = Arc::new(AtomicBool::new(false));
+
+    // Nobody wakes the parent.
+    let parent = Lone::new(&gone, || {})?;
+    let child = {
+        let (gone, over, ended) = (gone.clone(), over.clone(), ended.clone());
+        Lone::new(&gone.clone(), move || {
+            while !over.load(Ordering::Relaxed) {
+                change(&gone);
+                sched::reschedule_if_needed();
+            }
+            ended.store(true, Ordering::Release);
+        })?
+    };
+    Birthplace::reserve(parent.thread(), None, false)
+        .map_err(|_| "the fork was refused")?
+        .add_process(parent.thread(), &child.process, &child.task);
+    sched::set_affinity(&child.task, CpuSet(1 << second));
+    sched::wake(&child.task);
+
+    let join = Join::new();
+    let (process, looks) = (child.process.clone(), gone.clone());
+    join.spawn_on(CpuSet(1 << first), move || {
+        let end = time::now() + CHANGING_PLACES;
+        while time::now() < end && looks.masked.load(Ordering::Relaxed) == 0 {
+            look(&process);
+            sched::reschedule_if_needed();
+        }
+        Ok(())
+    })?;
+    join.wait(1)?;
+    over.store(true, Ordering::Relaxed);
+    while !ended.load(Ordering::Acquire) {
+        sched::yield_now();
+    }
+    child.end();
+    parent.end();
+    check(gone.all.load(Ordering::Relaxed) > 0, "no mount went")?;
+    let masked = gone.masked.load(Ordering::Relaxed);
+    check(masked == 0, "a mount went with interrupts masked")
+}
+
+/// A process of one thread, which runs only in the kernel.
+struct Lone {
+    process: Arc<Process>,
+    task: Arc<Task>,
+    number: pid::NewPid,
+}
+
+impl Lone {
+    /// One in a tree that `gone` counts, whose thread runs `body` once it is
+    /// woken.
+    fn new(gone: &Arc<Gone>, body: impl FnOnce() + Send + 'static) -> Result<Lone, &'static str> {
+        let number = pid::allocate().map_err(|_| "no id is free")?;
+        let files = Arc::new(FdTable::new(0));
+        let tree = tree(gone);
+        let fs = Arc::new(FsContext::new(tree.root()));
+        let namespaces = Namespaces::initial(tree.mounts().clone());
+        let made = orphan(&number, files, fs, namespaces, move || {
+            body();
+            sched::exit
+        });
+        let (process, task) = made.map_err(|_| "no kernel stack")?;
+        Ok(Lone {
+            process,
+            task,
+            number,
+        })
+    }
+
+    fn thread(&self) -> &process::Thread {
+        self.task.user().expect("a user task")
+    }
+
+    /// Exits, and is reaped. The scheduler lets go of a dead task with
+    /// interrupts masked, so the last places of the thread wait for that.
+    fn end(self) {
+        self.process.remove_thread(&self.task, self.thread(), false);
+        while Arc::strong_count(&self.task) > 1 {
+            sched::yield_now();
+        }
+        process::release(&self.process);
+        drop(self.number);
+    }
+}
+
+/// The namespaces of a thread that another looks up go without the lock of
+/// the threads of its process.
+fn namespaces_go_unlocked() -> TestResult {
+    let change = |gone: &Arc<Gone>| {
+        let task = current();
+        let thread = task.thread();
+        let namespaces = Namespaces::initial(tree(gone).mounts().clone());
+        thread.set_places(thread.fs(), namespaces);
+    };
+    places_go_unlocked(change, |process| drop(process.net()))
 }
