@@ -281,6 +281,17 @@ fn may_autobind() -> Result<(), Errno> {
 }
 
 impl UdpSocket {
+    /// How much is in `queue`: of the next datagram, or of the one that is
+    /// held back.
+    pub fn queued(&self, queue: super::Held) -> i32 {
+        let state = self.state.lock();
+        let bytes = match queue {
+            super::Held::Received => state.inbox.next_len(),
+            super::Held::Sent => state.pending.as_ref().map_or(0, |packet| packet.data.len()),
+        };
+        bytes as i32
+    }
+
     pub fn new(family: Family, owner: Owner, net: NetNs) -> Arc<UdpSocket> {
         Arc::new_cyclic(|me| UdpSocket {
             me: me.clone(),
@@ -1124,18 +1135,11 @@ impl FileOps for UdpSocket {
         }
         match Ioctl(cmd) {
             Ioctl::TIOCOUTQ => {
-                let pending = self
-                    .state
-                    .lock()
-                    .pending
-                    .as_ref()
-                    .map_or(0, |packet| packet.data.len());
-                uaccess::write(arg, &(pending as i32))?;
+                uaccess::write(arg, &self.queued(super::Held::Sent))?;
                 Ok(0)
             }
             Ioctl::FIONREAD => {
-                let next = self.state.lock().inbox.next_len();
-                uaccess::write(arg, &(next as i32))?;
+                uaccess::write(arg, &self.queued(super::Held::Received))?;
                 Ok(0)
             }
             _ => ioctl::ioctl(&self.net, cmd, arg, ioctl::Scope::Inet),
