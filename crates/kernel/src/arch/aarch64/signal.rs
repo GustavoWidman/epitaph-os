@@ -21,7 +21,10 @@ use abi::{
     Errno, SigactionFlags, SigaltStack, Siginfo, Signal,
 };
 
-use super::{user::TrapFrame, Aarch64};
+use super::{
+    user::{without_tag, TrapFrame},
+    Aarch64,
+};
 use crate::{
     arch::{contract::user::User, SignalDelivery, SignalReturn},
     process::signal::SI_KERNEL,
@@ -88,7 +91,13 @@ pub(super) fn push(frame: &mut TrapFrame, delivery: &SignalDelivery) -> Result<(
     // 1024-bit mask after the 64 signals.
     let mask_end = UC_SIGMASK + 8;
 
-    write(base, &delivery.info)?;
+    // The program sees the top byte of an address only if it asks for it.
+    let mut info = delivery.info;
+    let wants_tag = action.sa_flags & SigactionFlags::SA_EXPOSE_TAGBITS.0 != 0;
+    if wants_tag && fault == Some(without_tag(frame.fault_address)) {
+        info._sifields[0] = frame.fault_address;
+    }
+    write(base, &info)?;
     write(base + UCONTEXT, &[0u64; 2])?;
     write(base + UC_STACK, &delivery.altstack)?;
     write(base + UC_SIGMASK, &delivery.mask)?;

@@ -69,7 +69,8 @@ pub struct TrapFrame {
     pub number: u64,
     /// What the CPU said of the last fault of the thread. An entry leaves it.
     pub syndrome: u64,
-    _pad: u64,
+    /// The address of that fault, with what the program had in the top byte.
+    pub fault_address: u64,
 }
 
 const _: () = assert!(size_of::<TrapFrame>() == 304);
@@ -309,6 +310,7 @@ extern "C" fn aarch64_el0_sync_entry(frame: &mut TrapFrame) {
             options(nomem, nostack, preserves_flags)
         )
     };
+    let (tagged, far) = (far, without_tag(far));
     let class = esr >> ESR_EC_SHIFT;
     if class != EC_SVC64 {
         frame.number = u64::MAX;
@@ -342,6 +344,7 @@ extern "C" fn aarch64_el0_sync_entry(frame: &mut TrapFrame) {
                 Access::Read
             };
             frame.syndrome = shown_syndrome(esr, far);
+            frame.fault_address = tagged;
             crate::trap::user_page_fault(frame, far, access)
         }
         EC_DATA_ABORT_LOWER | EC_INSTRUCTION_ABORT_LOWER | EC_PC_ALIGNMENT | EC_SP_ALIGNMENT => {
@@ -350,6 +353,10 @@ extern "C" fn aarch64_el0_sync_entry(frame: &mut TrapFrame) {
             let address = match class {
                 EC_SP_ALIGNMENT => frame.sp,
                 _ => far,
+            };
+            frame.fault_address = match class {
+                EC_SP_ALIGNMENT => address,
+                _ => tagged,
             };
             crate::trap::user_exception(frame, Signal::SIGBUS, signal::BUS_ADRALN, address)
         }
@@ -367,6 +374,12 @@ extern "C" fn aarch64_el0_sync_entry(frame: &mut TrapFrame) {
         }
         _ => crate::trap::user_exception(frame, Signal::SIGILL, signal::ILL_ILLOPC, frame.pc),
     }
+}
+
+/// An address of a program without what it keeps in the top byte, which the CPU
+/// ignores. One in the upper half stays there.
+pub(super) fn without_tag(address: u64) -> u64 {
+    ((address << 8) as i64 >> 8) as u64
 }
 
 /// The syndrome of a page fault as a signal frame shows it. What the kernel has
