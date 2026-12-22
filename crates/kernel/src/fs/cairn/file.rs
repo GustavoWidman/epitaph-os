@@ -88,11 +88,18 @@ impl Node {
         }
     }
 
+    /// Whether the volume has the length of the file, and the time of its last
+    /// write. What a write added at the end may have become a hole before a
+    /// writeback, and a program may have set the time since.
+    fn is_stored(&self) -> bool {
+        self.mtime.lock().is_none() && self.raw.lock().size as u64 == self.size()
+    }
+
     /// Takes the file off the list of files to write back, unless it
     /// changed meanwhile.
     fn unlisted(&self) {
         let mut listed = self.shared.dirty.lock();
-        if self.unsaved.lock().dirty.is_empty() && self.mtime.lock().is_none() {
+        if self.unsaved.lock().dirty.is_empty() && self.is_stored() {
             listed.remove(&self.id);
         }
     }
@@ -127,7 +134,7 @@ impl Node {
             unsaved.writing = core::mem::take(&mut unsaved.dirty);
             unsaved.writing.clone()
         };
-        if pages.is_empty() && self.mtime.lock().is_none() {
+        if pages.is_empty() && self.is_stored() {
             self.unlisted();
             return None;
         }
