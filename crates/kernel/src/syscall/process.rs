@@ -202,10 +202,11 @@ pub fn clone3(frame: &mut TrapFrame, address: u64, size: u64) -> Result {
     if (args.stack == 0) != (args.stack_size == 0) {
         return Err(Errno::EINVAL);
     }
+    let stack = args.stack.checked_add(args.stack_size);
     let clone_args = CloneArgs {
         flags: args.flags,
         exit_signal: args.exit_signal,
-        stack: args.stack + args.stack_size,
+        stack: stack.ok_or(Errno::EINVAL)?,
         parent_tid: args.parent_tid,
         child_tid: args.child_tid,
         tls: args.tls,
