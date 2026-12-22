@@ -23,7 +23,7 @@
 //! such cycles can pin.
 
 use alloc::{
-    collections::{BTreeMap, VecDeque},
+    collections::{btree_map::Entry, BTreeMap, VecDeque},
     format,
     string::String,
     sync::{Arc, Weak},
@@ -197,6 +197,25 @@ enum Key {
 pub type Sockets = IrqSpinLock<BTreeMap<u64, Weak<Socket>>>;
 
 static NAMES: IrqSpinLock<BTreeMap<Key, Weak<Socket>>> = IrqSpinLock::new(BTreeMap::new());
+
+/// How many names there are for sockets bound without one: five hex digits,
+/// as Linux picks.
+const UNUSED_NAMES: u64 = 1 << 20;
+
+/// The first of `count` such names that `claim` gets, starting where the last
+/// search ended. `ENOSPC` if it gets none.
+pub(crate) fn unused_name(count: u64, claim: impl Fn(&[u8]) -> bool) -> Result<Vec<u8>, Errno> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..count {
+        let number = NEXT.fetch_add(1, Ordering::Relaxed) % count;
+        let name = format!("{number:05x}").into_bytes();
+        if claim(&name) {
+            return Ok(name);
+        }
+        sched::reschedule_if_needed();
+    }
+    Err(Errno::ENOSPC)
+}
 
 fn inode_key(path: &Path) -> Key {
     Key::Inode(Arc::as_ptr(path.inode()) as *const () as usize)
@@ -848,6 +867,15 @@ impl Socket {
         Key::Abstract(self.net.origin.inode, self.kind, name.to_vec())
     }
 
+    /// What it is found by at `address`, whose socket inode is `bound`.
+    fn key(&self, address: &Address, bound: Option<&Path>) -> Option<Key> {
+        match (address, bound) {
+            (_, Some(path)) => Some(inode_key(path)),
+            (Address::Abstract(name), None) => Some(self.abstract_key(name)),
+            _ => None,
+        }
+    }
+
     /// `EPERM` if the Landlock domain of the caller keeps it from `other` for
     /// its abstract name, which no rule on files could allow. One that is the
     /// peer already was in reach when it became that.
@@ -870,15 +898,13 @@ impl Socket {
         self.me.upgrade().expect("a socket is alive while in use")
     }
 
-    /// An abstract name for a socket bound without one: five hex digits,
-    /// as Linux picks.
-    fn autobind_name(&self) -> Vec<u8> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        loop {
-            let number = NEXT.fetch_add(1, Ordering::Relaxed) & 0xfffff;
-            let name = format!("{number:05x}").into_bytes();
-            if !NAMES.lock().contains_key(&self.abstract_key(&name)) {
-                return name;
+    /// Has `key` stand for this socket, unless it stands for another.
+    fn claim(&self, key: Key) -> bool {
+        match NAMES.lock().entry(key) {
+            Entry::Occupied(taken) if taken.get().strong_count() > 0 => false,
+            entry => {
+                entry.insert_entry(self.me.clone());
+                true
             }
         }
     }
@@ -909,58 +935,56 @@ impl Socket {
         if !matches!(self.state.lock().address, Address::Unnamed) {
             return Err(Errno::EINVAL);
         }
-        let address = match address {
-            Address::Unnamed => Address::Abstract(self.autobind_name()),
-            named => named,
-        };
-        let (key, bound) = match &address {
+        let (address, bound) = match address {
+            Address::Unnamed => {
+                let claim = |name: &[u8]| self.claim(self.abstract_key(name));
+                (Address::Abstract(unused_name(UNUSED_NAMES, claim)?), None)
+            }
             Address::Path(path) => {
-                let node = make_node(path).map_err(|err| match err {
+                let node = make_node(&path).map_err(|err| match err {
                     Errno::EEXIST => Errno::EADDRINUSE,
                     other => other,
                 })?;
-                (inode_key(&node), Some(node))
+                if !self.claim(inode_key(&node)) {
+                    return Err(Errno::EADDRINUSE);
+                }
+                (Address::Path(path), Some(node))
             }
-            Address::Abstract(name) => (self.abstract_key(name), None),
-            Address::Unnamed => unreachable!("an unnamed bind picks a name"),
+            Address::Abstract(name) => {
+                if !self.claim(self.abstract_key(&name)) {
+                    return Err(Errno::EADDRINUSE);
+                }
+                (Address::Abstract(name), None)
+            }
         };
-        {
-            let mut names = NAMES.lock();
-            if names
-                .get(&key)
-                .is_some_and(|other| other.strong_count() > 0)
-            {
-                return Err(Errno::EADDRINUSE);
-            }
-            names.insert(key.clone(), self.me.clone());
-        }
-        let is_first = {
-            let mut state = self.state.lock();
-            let is_first = matches!(state.address, Address::Unnamed);
-            if is_first {
-                state.address = address;
-                state.bound = bound;
-            }
-            is_first
-        };
-        if !is_first {
+        let mut state = self.state.lock();
+        if !matches!(state.address, Address::Unnamed) {
             // Another thread has bound it meanwhile.
-            NAMES.lock().remove(&key);
+            drop(state);
+            if let Some(key) = self.key(&address, bound.as_ref()) {
+                NAMES.lock().remove(&key);
+            }
             return Err(Errno::EINVAL);
         }
+        state.address = address;
+        state.bound = bound;
         Ok(())
     }
 
     /// Gives a socket without a name one if it is to be told who sends to
     /// it: such a socket expects answers.
-    fn autobind(&self) {
+    fn autobind(&self) -> Result<(), Errno> {
         let is_due = {
             let state = self.state.lock();
             matches!(state.address, Address::Unnamed) && state.settings.passes.sender()
         };
-        if is_due {
-            // It fails only if another thread gives it a name.
-            let _ = self.bind(Address::Unnamed, |_| Err(Errno::EINVAL));
+        if !is_due {
+            return Ok(());
+        }
+        match self.bind(Address::Unnamed, |_| Err(Errno::EINVAL)) {
+            // Another thread has given it a name.
+            Err(Errno::EINVAL) => Ok(()),
+            bound => bound,
         }
     }
 
@@ -1002,7 +1026,7 @@ impl Socket {
 
     /// `connect`: to the socket bound at `target`, found by `find`.
     pub fn connect(&self, target: Arc<Socket>, nonblocking: bool) -> Result<(), Errno> {
-        self.autobind();
+        self.autobind()?;
         if !self.kind.connected() {
             {
                 let state = target.state.lock();
@@ -1186,7 +1210,7 @@ impl Socket {
         nonblocking: bool,
     ) -> Result<usize, Errno> {
         if self.kind != Kind::Stream {
-            self.autobind();
+            self.autobind()?;
         }
         let nonblocking = nonblocking || flags.dont_wait;
         let mut ancillary = ancillary;
@@ -1680,11 +1704,7 @@ impl Socket {
             state.closed = true;
             state.read_shut = true;
             state.write_shut = true;
-            let key = match (&state.address, &state.bound) {
-                (_, Some(path)) => Some(inode_key(path)),
-                (Address::Abstract(name), None) => Some(self.abstract_key(name)),
-                _ => None,
-            };
+            let key = self.key(&state.address, state.bound.as_ref());
             state.queued = 0;
             (
                 core::mem::replace(&mut state.role, Role::Unconnected),
