@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashSet};
 
 use super::bus::{Settings, Transient};
-use super::{Action, Active, JobId, Manager, Refusal, Request, State};
+use super::{Action, Active, Event, JobId, Manager, Refusal, Request, State};
 use crate::config::{Body, JobMode, Load, Unit};
 use crate::load::Files;
 use crate::name::Name;
@@ -51,13 +51,13 @@ impl<F: Files> Manager<F> {
         self.loader.stage(files);
         // Register all the auxiliaries before following edges. An earlier
         // auxiliary can itself depend on a later one or on the main unit.
-        let first = self.units.len();
         let mut existing = Vec::new();
         let mut pending = Vec::new();
         for (name, add_ref, processes, streams) in load {
+            let new = self.fresh.len();
             let id = self.add(&name);
             pending.push((id, processes, streams));
-            if id < first {
+            if self.fresh.len() == new {
                 existing.push(id);
             }
             if add_ref {
@@ -75,7 +75,7 @@ impl<F: Files> Manager<F> {
                 _ => {}
             }
         }
-        self.link_new(first);
+        self.link_new();
         self.write_staged();
         self.queue_job(client, Request::Start, &main, mode)
     }
@@ -190,14 +190,20 @@ impl<F: Files> Manager<F> {
             self.transient.remove(&id);
             self.actions.push(Action::RemoveTransient(self.name(id)));
             self.forget(id);
-            self.retired.push(id);
         }
     }
 
     /// Keep the final state through delivery of this turn's signals. A late
     /// process or cgroup event must never address a new unit of the same name.
-    pub(super) fn clear_retired(&mut self) {
-        for id in self.retired.drain(..) {
+    pub(super) fn clear_retired(&mut self, event: &Event) {
+        // An event from outside comes after all that the last one asked for
+        // is done, so nothing needs even the name any more.
+        if !event.is_answer() {
+            for id in self.retired.drain(..) {
+                self.units.remove(id);
+            }
+        }
+        for &id in &self.retired {
             let entry = &mut self.units[id];
             entry.unit = Unit::failed(entry.unit.name.clone(), Load::NotFound);
             entry.unit.body = Body::Plain;

@@ -334,7 +334,7 @@ impl<F: Files> Manager<F> {
 
     /// Adds a stop for every unit the plan does not mention.
     fn isolate(&mut self, plan: &mut Plan) {
-        for unit in 0..self.units.len() {
+        for unit in self.units.ids() {
             let idle = self.active(unit).is_down() && self.units[unit].job.is_none();
             if self.units[unit].unit.ignore_on_isolate
                 || plan.jobs_of(unit).next().is_some()

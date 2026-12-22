@@ -17,6 +17,7 @@ mod refusal;
 mod scope;
 mod service;
 mod socket;
+mod table;
 mod transaction;
 mod transient;
 mod trigger;
@@ -47,9 +48,10 @@ use self::scope::ScopeState;
 use self::service::ServiceState;
 pub use self::socket::Peer;
 use self::socket::SocketState;
+use self::table::Table;
+pub use self::table::UnitId;
 use self::trigger::{PathState, TimerState};
 
-pub type UnitId = usize;
 pub type Pid = i32;
 
 /// The time, as microseconds since boot and since the epoch.
@@ -564,6 +566,57 @@ pub enum Event {
     Swaps(Vec<(String, i32)>),
 }
 
+impl Event {
+    /// The unit it is about, if whoever sends it has kept the ID.
+    fn unit(&self) -> Option<UnitId> {
+        match self {
+            Event::Adopted { unit, .. }
+            | Event::OneshotFinished { unit, .. }
+            | Event::Spawned { unit, .. }
+            | Event::Executed { unit, .. }
+            | Event::Exited { unit, .. }
+            | Event::Starved { unit }
+            | Event::Empty { unit }
+            | Event::Signalled { unit, .. }
+            | Event::Checked { unit, .. }
+            | Event::Notified { unit, .. }
+            | Event::Listening { unit, .. }
+            | Event::Ready { unit }
+            | Event::Accepted { unit, .. }
+            | Event::PathChanged { unit, .. }
+            | Event::Unwatched { unit, .. }
+            | Event::Device { unit, .. }
+            | Event::Stamp { unit, .. }
+            | Event::BusName { unit, .. }
+            | Event::BusNamePid { unit, .. }
+            | Event::PidFile { unit, .. } => Some(*unit),
+            _ => None,
+        }
+    }
+
+    /// Whether it may answer an action. Those of the event before it are
+    /// then not all done yet.
+    fn is_answer(&self) -> bool {
+        matches!(
+            self,
+            Event::Adopted { .. }
+                | Event::KillResult { .. }
+                | Event::OneshotFinished { .. }
+                | Event::Spawned { .. }
+                | Event::Signalled { .. }
+                | Event::Checked { .. }
+                | Event::Listening { .. }
+                | Event::Accepted { .. }
+                | Event::PathChanged { .. }
+                | Event::Unwatched { .. }
+                | Event::Device { .. }
+                | Event::Stamp { .. }
+                | Event::BusNamePid { .. }
+                | Event::PidFile { .. }
+        )
+    }
+}
+
 /// What is special to a unit's type about where it stands.
 enum State {
     /// Targets and slices.
@@ -618,17 +671,42 @@ struct Entry {
     refused: Vec<&'static str>,
 }
 
+impl Entry {
+    fn new(unit: Unit) -> Entry {
+        Entry {
+            state: State::initial(&unit),
+            unit,
+            edges: BTreeMap::new(),
+            job: None,
+            nop_job: None,
+            change_queued: false,
+            times: Timestamps::default(),
+            starts: VecDeque::new(),
+            limited: false,
+            favours: VecDeque::new(),
+            doubt_at: None,
+            checking: false,
+            conditions: None,
+            invocation: String::new(),
+            refused: Vec::new(),
+        }
+    }
+}
+
 pub struct Manager<F> {
     loader: Loader<F>,
     barriers: Barriers,
     starts_inhibited: bool,
     client_environment: crate::words::Environment,
-    units: Vec<Entry>,
+    units: Table,
+    /// Units that were just added, whose dependencies are still to be linked.
+    fresh: Vec<UnitId>,
     names: HashMap<Name, UnitId>,
     devices: BTreeMap<Name, Device>,
     jobs: BTreeMap<JobId, Job>,
     references: HashMap<(UnitId, u64), u32>,
     transient: BTreeSet<UnitId>,
+    /// Units taken out of the graph whose slots are not free yet.
     retired: Vec<UnitId>,
     last_job: JobId,
     clock: Clock,
@@ -653,7 +731,8 @@ impl<F: Files> Manager<F> {
             barriers: Barriers::Systemd,
             starts_inhibited: false,
             client_environment: BTreeMap::new(),
-            units: Vec::new(),
+            units: Table::new(),
+            fresh: Vec::new(),
             names: HashMap::new(),
             devices: BTreeMap::new(),
             jobs: BTreeMap::new(),
@@ -686,9 +765,13 @@ impl<F: Files> Manager<F> {
     }
 
     pub fn handle(&mut self, clock: Clock, event: Event) -> Vec<Action> {
-        self.clear_retired();
+        self.clear_retired(&event);
         self.clock = clock;
-        self.on_event(event);
+        // What it is about may be gone.
+        let known = |unit| self.units.get(unit).is_some();
+        if event.unit().is_none_or(known) {
+            self.on_event(event);
+        }
         self.expire();
         loop {
             self.run_jobs();
@@ -720,7 +803,7 @@ impl<F: Files> Manager<F> {
 
     /// When something is due though no event comes, on the monotonic clock.
     pub fn deadline(&self) -> Option<Usec> {
-        let units = self.units.iter().filter_map(|entry| match &entry.state {
+        let units = self.units.values().filter_map(|entry| match &entry.state {
             State::Service(service) => service.deadline(),
             State::Scope(scope) => scope.deadline,
             State::Socket(socket) => socket.deadline,
@@ -729,7 +812,7 @@ impl<F: Files> Manager<F> {
             _ => None,
         });
         let jobs = self.jobs.values().filter_map(|job| job.deadline);
-        let doubts = self.units.iter().filter_map(|entry| entry.doubt_at);
+        let doubts = self.units.values().filter_map(|entry| entry.doubt_at);
         units
             .chain(doubts)
             .chain(jobs)
@@ -917,7 +1000,7 @@ impl<F: Files> Manager<F> {
     /// Lets every deadline that has passed take effect.
     fn expire(&mut self) {
         let now = self.clock.monotonic;
-        for unit in 0..self.units.len() {
+        for unit in self.units.ids() {
             let due = |deadline: Option<Usec>| deadline.is_some_and(|at| at <= now);
             if due(self.units[unit].doubt_at) {
                 self.units[unit].doubt_at = None;
@@ -952,30 +1035,29 @@ impl<F: Files> Manager<F> {
             return unit;
         }
         self.loader.refresh();
-        let first = self.units.len();
         let unit = self.add(name);
-        self.link_new(first);
+        self.link_new();
         unit
     }
 
     /// A missing unit now has a configuration. Follow any new dependencies
     /// and order targets that already referred to it while it was missing.
     fn link_existing(&mut self, unit: UnitId) {
-        let first = self.units.len();
         self.link_one(unit);
-        self.link_new(first);
+        self.link_new();
         self.order_target(unit);
     }
 
-    fn link_new(&mut self, first: UnitId) {
+    /// Links the units that were added since the last call.
+    fn link_new(&mut self) {
         // Every dependency needs an entry, for its ordering if nothing else,
         // and those entries have dependencies.
-        let mut next = first;
-        while next < self.units.len() {
-            self.link_one(next);
+        let mut next = 0;
+        while let Some(&unit) = self.fresh.get(next) {
+            self.link_one(unit);
             next += 1;
         }
-        for unit in first..self.units.len() {
+        for unit in std::mem::take(&mut self.fresh) {
             self.order_target(unit);
         }
     }
@@ -991,25 +1073,9 @@ impl<F: Files> Manager<F> {
             return unit;
         }
         let unit = self.read(&canonical);
-        let id = self.units.len();
         let aliases = unit.aliases.clone();
-        self.units.push(Entry {
-            state: State::initial(&unit),
-            unit,
-            edges: BTreeMap::new(),
-            job: None,
-            nop_job: None,
-            change_queued: false,
-            times: Timestamps::default(),
-            starts: VecDeque::new(),
-            limited: false,
-            favours: VecDeque::new(),
-            doubt_at: None,
-            checking: false,
-            conditions: None,
-            invocation: String::new(),
-            refused: Vec::new(),
-        });
+        let id = self.units.insert(Entry::new(unit));
+        self.fresh.push(id);
         for name in aliases.into_iter().chain([name.clone(), canonical]) {
             self.names.insert(name, id);
         }
@@ -1018,7 +1084,8 @@ impl<F: Files> Manager<F> {
         id
     }
 
-    /// Takes a finished instance out of the graph. Its slot stays.
+    /// Takes a finished instance out of the graph. Its slot stays until
+    /// everything that this event asks for is done.
     fn forget(&mut self, unit: UnitId) {
         self.references.retain(|&(id, _), _| id != unit);
         for (dep, others) in std::mem::take(&mut self.units[unit].edges) {
@@ -1031,6 +1098,7 @@ impl<F: Files> Manager<F> {
         }
         self.actions.push(Action::UnitRemoved(self.name(unit)));
         self.names.retain(|_, known| *known != unit);
+        self.retired.push(unit);
     }
 
     fn read(&self, name: &Name) -> Unit {
@@ -1151,7 +1219,8 @@ impl<F: Files> Manager<F> {
         let mut limits = Vec::new();
         let mut managed_oom = Vec::new();
         let mut slice_filter_changed = false;
-        for unit in 0..self.units.len() {
+        let units = self.units.ids();
+        for &unit in &units {
             if self.find(self.name_of(unit)) != Some(unit) {
                 continue;
             }
@@ -1184,18 +1253,17 @@ impl<F: Files> Manager<F> {
                 self.units[unit].unit.load = fresh.load;
             }
         }
-        let mut next = 0;
-        while next < self.units.len() {
-            if self.find(self.name_of(next)) == Some(next) {
-                self.link_one(next);
+        for &unit in &units {
+            if self.find(self.name_of(unit)) == Some(unit) {
+                self.link_one(unit);
             }
-            next += 1;
         }
-        for unit in 0..self.units.len() {
+        self.link_new();
+        for unit in units {
             self.order_target(unit);
         }
         if slice_filter_changed {
-            limits.extend((0..self.units.len()).filter(|&id| {
+            limits.extend(self.units.ids().into_iter().filter(|&id| {
                 matches!(
                     self.name_of(id).kind(),
                     Kind::Service | Kind::Scope | Kind::Socket
@@ -1491,7 +1559,7 @@ impl<F: Files> Manager<F> {
 
     fn reset_failed(&mut self, names: &[Name]) {
         let units: Vec<UnitId> = match names {
-            [] => (0..self.units.len())
+            [] => (self.units.ids().into_iter())
                 .filter(|&id| self.find(self.name_of(id)) == Some(id))
                 .collect(),
             names => names.iter().map(|name| self.unit(name)).collect(),

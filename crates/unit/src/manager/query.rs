@@ -43,6 +43,11 @@ impl<F: Files> Manager<F> {
         &self.units[unit].unit.name
     }
 
+    /// The name of a unit that may be gone.
+    pub fn known_name(&self, unit: UnitId) -> Option<&Name> {
+        Some(&self.units.get(unit)?.unit.name)
+    }
+
     /// The unit called `name`, if it is loaded.
     pub fn find(&self, name: &Name) -> Option<UnitId> {
         self.names.get(name).copied()
@@ -68,10 +73,11 @@ impl<F: Files> Manager<F> {
 
     /// The unit whose main or control process `pid` is.
     pub fn owner(&self, pid: Pid) -> Option<UnitId> {
-        self.units.iter().position(|entry| match &entry.state {
+        let (unit, _) = self.units.iter().find(|(_, entry)| match &entry.state {
             State::Service(service) => service.main == Some(pid) || service.control == Some(pid),
             _ => false,
-        })
+        })?;
+        Some(unit)
     }
 
     pub fn invocation(&self, unit: UnitId) -> &str {
@@ -81,7 +87,7 @@ impl<F: Files> Manager<F> {
     /// Whether a running unit may take the console. An unknown console
     /// can be any terminal, and tty0 can be any virtual console.
     pub fn uses_console(&self, console: Option<&str>) -> bool {
-        self.units.iter().any(|entry| {
+        self.units.values().any(|entry| {
             let exec = match (&entry.state, &entry.unit.body) {
                 (State::Service(state), Body::Service(service))
                     if !matches!(
@@ -147,9 +153,9 @@ impl<F: Files> Manager<F> {
 
     /// Every loaded unit, in name order.
     pub fn list(&self) -> Vec<UnitInfo> {
-        let mut units: Vec<UnitInfo> = (0..self.units.len())
-            .filter(|unit| self.find(self.name_of(*unit)) == Some(*unit))
-            .map(|unit| self.info(unit))
+        let mut units: Vec<UnitInfo> = (self.units.iter())
+            .filter(|(unit, entry)| self.find(&entry.unit.name) == Some(*unit))
+            .map(|(unit, _)| self.info(unit))
             .collect();
         units.sort_by(|a, b| a.name.cmp(&b.name));
         units

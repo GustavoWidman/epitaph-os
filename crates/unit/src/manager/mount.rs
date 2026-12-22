@@ -291,7 +291,7 @@ impl<F: Files> Manager<F> {
     }
 
     fn update_table(&mut self, kind: Kind, present: &[UnitId]) {
-        for unit in 0..self.units.len() {
+        for unit in self.units.ids() {
             let entry = &mut self.units[unit];
             let State::Mount(state) = &mut entry.state else {
                 continue;
