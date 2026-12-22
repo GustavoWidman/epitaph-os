@@ -191,6 +191,45 @@ fn a_unit_that_talks_too_much_is_cut_short() {
 }
 
 #[test]
+fn a_flood_of_one_priority_leaves_room_for_the_others() {
+    let mut journal = Journal::new(1 << 20);
+    let (interval, burst) = (30 * SEC, 2);
+    journal.set_rate("a.service", LogRate { interval, burst });
+    let mut say = |priority: u8, at: u64| {
+        let mut entry = entry("a.service", priority, &format!("p{priority}"));
+        entry.clock = Clock {
+            monotonic: at * SEC,
+            realtime: (at + 1000) * SEC,
+        };
+        journal.submit(entry.into(), |_, _| {});
+    };
+    for priority in [7, 6, 5, 4, 3, 2, 1, 0] {
+        for _ in 0..5 {
+            say(priority, 10);
+        }
+    }
+    // Each group tells of its own.
+    say(3, 41);
+    assert_eq!(
+        messages(&journal, &Filter::default(), 0),
+        [
+            "p7",
+            "p7",
+            "p6",
+            "p6",
+            "p4",
+            "p4",
+            "p3",
+            "p3",
+            "p2",
+            "p2",
+            "Suppressed 3 messages from a.service",
+            "p3"
+        ]
+    );
+}
+
+#[test]
 fn filters_pick_units_priorities_and_the_last_lines() {
     let mut journal = Journal::new(1 << 20);
     for (unit, priority, message) in [

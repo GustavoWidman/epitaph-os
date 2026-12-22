@@ -373,15 +373,36 @@ enum Admission {
     WithNotice(Entry),
 }
 
-/// What a unit added since `since`.
+/// What a unit added of each group of priorities, so that a flood of one
+/// does not cost the others.
 #[derive(Default)]
 struct Added {
     rate: LogRate,
+    /// `rate` is of a unit that runs, and has to be known when it logs.
+    runs: bool,
+    groups: [Group; 5],
+}
+
+/// What was added since `since`.
+#[derive(Default)]
+struct Group {
     since: Usec,
     count: u32,
     refused: u64,
-    /// `rate` is of a unit that runs, and has to be known when it logs.
-    runs: bool,
+}
+
+impl Added {
+    /// The groups are those of journald: critical and worse, errors,
+    /// warnings, notices with information, and debugging.
+    fn group(&mut self, priority: u8) -> &mut Group {
+        &mut self.groups[match priority {
+            0..=2 => 0,
+            3 => 1,
+            4 => 2,
+            5 | 6 => 3,
+            _ => 4,
+        }]
+    }
 }
 
 /// How many units are counted before those that are quiet are dropped.
@@ -459,7 +480,7 @@ impl Journal {
     pub fn stopped(&mut self, unit: &str) {
         if let Some(added) = self.added.get_mut(unit) {
             added.runs = false;
-            if added.count == 0 {
+            if added.groups.iter().all(|group| group.count == 0) {
                 self.added.remove(unit);
             }
         }
@@ -494,7 +515,9 @@ impl Journal {
                     true => self.default_rate.interval,
                     false => added.rate.interval,
                 };
-                added.runs || now.saturating_sub(added.since) < interval
+                let recent =
+                    |group: &Group| group.count > 0 && now.saturating_sub(group.since) < interval;
+                added.runs || added.groups.iter().any(recent)
             });
             // Those that are left are not gone through for every new unit.
             self.most_added = COUNTED.max(2 * self.added.len());
@@ -508,6 +531,7 @@ impl Journal {
         if interval == 0 || burst == 0 {
             return Admission::Accepted;
         }
+        let added = added.group(entry.priority);
         let mut admission = Admission::Accepted;
         if added.count == 0 || now.saturating_sub(added.since) >= interval {
             added.since = now;
