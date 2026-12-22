@@ -3,7 +3,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
-use super::{Action, Active, Manager, Pid, Request, Role, SpawnWith, State, Task, UnitId, Whom};
+use super::{
+    Action, Active, JobResult, Manager, Pid, Request, Role, SpawnWith, State, Task, UnitId, Whom,
+};
 use crate::config::exec::Command;
 use crate::config::socket::{Defer, Listen, Socket};
 use crate::config::{Body, Dep, JobMode};
@@ -145,9 +147,22 @@ impl<F: Files> Manager<F> {
         self.changed(unit, before, true);
     }
 
-    pub(super) fn socket_start(&mut self, unit: UnitId) {
+    pub(super) fn socket_start(&mut self, unit: UnitId) -> Result<(), JobResult> {
+        let is_up = |service: &UnitId| match &self.units[*service].state {
+            State::Service(state) if state.awaits_restart() => false,
+            _ => !self.active(*service).is_down(),
+        };
+        let services = self.related(unit, &[Dep::Triggers]);
+        let up = services.into_iter().find(is_up);
+        if let Some(service) = up.filter(|_| !self.socket(unit).accept) {
+            // It may well listen there itself.
+            let text = format!("{} is up already, not listening", self.name(service));
+            self.log_unit(unit, 3, text);
+            return Err(JobResult::Failed);
+        }
         self.socket_state(unit).failed = None;
         self.socket_commands(unit, Phase::StartPre);
+        Ok(())
     }
 
     fn commands_of(&self, unit: UnitId, phase: Phase) -> &[Command] {

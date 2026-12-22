@@ -249,6 +249,22 @@ fn the_commands_that_stop_a_socket_follow_how_far_it_came() {
 }
 
 #[test]
+fn a_socket_does_not_start_beside_its_running_service() {
+    let mut world = World::new(&[
+        ("a.socket", &socket("ListenStream=/run/a")),
+        ("a.service", DAEMON),
+    ]);
+    world.start("a.service");
+    world.request(Request::Start, "a.socket", JobMode::Replace);
+    assert_eq!(world.last_result(), Some(JobResult::Failed));
+    assert_eq!(world.state("a.socket"), "inactive (dead)");
+    assert!(world.listening.is_empty());
+    world.stop("a.service");
+    world.start("a.socket");
+    assert_eq!(world.state("a.socket"), "active (listening)");
+}
+
+#[test]
 fn a_mount_and_what_needs_it() {
     let mut world = World::new(&[
         (

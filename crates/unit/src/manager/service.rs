@@ -184,6 +184,10 @@ impl ServiceState {
         self.restart_due
     }
 
+    pub fn awaits_restart(&self) -> bool {
+        self.phase == Phase::AutoRestart
+    }
+
     pub fn reset_failed(&mut self) {
         if self.phase == Phase::Failed {
             self.phase = Phase::Dead;

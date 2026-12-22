@@ -1766,7 +1766,7 @@ impl<F: Files> Manager<F> {
             State::Device { .. } => self.find_device(unit),
             State::Service(_) => self.service_start(unit),
             State::Scope(_) => self.scope_start(unit)?,
-            State::Socket(_) => self.socket_start(unit),
+            State::Socket(_) => self.socket_start(unit)?,
             State::Mount(_) => self.mount_start(unit),
             State::Timer(_) => self.timer_start(unit),
             State::Path(_) => self.path_start(unit),
