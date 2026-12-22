@@ -24,6 +24,7 @@ mod pages;
 pub use names::Entry;
 mod space;
 mod tree;
+pub use tree::{Fetched, Wanted};
 mod trim;
 pub use trim::Trimming;
 
@@ -694,9 +695,31 @@ impl<D: Device> Volume<D> {
     /// many. If that one cannot be read or is damaged, this fails, and with
     /// it whatever needs the leaf. The volume goes on.
     pub fn fetch(&mut self, absent: &Absent) -> Result<()> {
-        let keys = self.tree.missing(absent);
-        let results = self.tree.read(&mut self.disk, &keys);
+        let wanted = self.tree.wanted(absent, 0);
+        let results = self.tree.read(&mut self.disk, &wanted);
         results.into_iter().next().unwrap_or(Ok(()))
+    }
+
+    /// The leaves that [`fetch`](Self::fetch) would read, for who has the
+    /// volume together with others and does not want to keep them from it
+    /// while the disk reads. With `ahead` there are so many at least, from
+    /// the first on, as far as they are not in memory.
+    ///
+    /// Who has read one gives it to [`put`](Self::put). One that is not
+    /// [good](Wanted::check) is damaged if the volume still
+    /// [wants](Self::wants) it. If not, a checkpoint has written it anew, and
+    /// its blocks may be in use for something else.
+    pub fn wanted(&self, absent: &Absent, ahead: usize) -> Vec<Wanted> {
+        self.tree.wanted(absent, ahead)
+    }
+
+    pub fn wants(&self, wanted: &Wanted) -> bool {
+        self.tree.wants(wanted)
+    }
+
+    /// Takes a leaf that was read, unless it is there or not wanted any more.
+    pub fn put(&mut self, fetched: Fetched) {
+        self.tree.put(fetched);
     }
 
     /// Tries a change, or a part of one, until all leaves that it needs are
@@ -1040,8 +1063,8 @@ impl<D: Device> Volume<D> {
         // needs it hears of that. The second round has the leaves behind
         // those whose neighbour before them has no room.
         for _ in 0..2 {
-            for keys in self.tree.neighbours().chunks(tree::READ) {
-                self.tree.read(&mut self.disk, keys);
+            for wanted in self.tree.neighbours().chunks(tree::READ) {
+                self.tree.read(&mut self.disk, wanted);
             }
         }
         self.commit(Self::save)
@@ -1145,11 +1168,13 @@ pub mod fuzz {
             high: (u64::MAX, u8::MAX, u64::MAX),
         };
         loop {
-            let keys = tree.missing(&all);
-            if keys.is_empty() {
+            let wanted = tree.wanted(&all, 0);
+            if wanted.is_empty() {
                 return Ok(());
             }
-            tree.read(disk, &keys).into_iter().collect::<Result<()>>()?;
+            tree.read(disk, &wanted)
+                .into_iter()
+                .collect::<Result<()>>()?;
         }
     }
 

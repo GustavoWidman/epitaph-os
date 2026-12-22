@@ -131,7 +131,7 @@ fn drops() -> bool {
 
 impl<D: Device> Volume<D> {
     fn load_all(&mut self) -> Result<()> {
-        while !self.tree.missing(&ALL).is_empty() {
+        while !self.tree.wanted(&ALL, 0).is_empty() {
             self.fetch(&ALL)?;
         }
         Ok(())
