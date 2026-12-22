@@ -33,6 +33,7 @@ fn main() {
     assert!(rows > 0 && cols > 0);
     assert_eq!(size(other), (rows, cols));
     shared_keys();
+    state_of_the_console();
     let saved = termios(other);
     make_raw(other);
     write(other, b"\x1b[2;3H\x1b[6n").unwrap();
@@ -80,6 +81,40 @@ fn shared_keys() {
         assert_eq!(try_all(tty), [None; 4], "as root");
         identity::become_user(1000, 1000, &[]);
         assert_eq!(try_all(tty), [None, EPERM, EPERM, EPERM], "as a user");
+        0
+    });
+    assert_eq!(sys::wait(child), 0);
+}
+
+/// `TIOCLINUX` tells of the console in front, whoever uses it. It answers the
+/// session of the terminal, and who administers the machine.
+fn state_of_the_console() {
+    use cases::{identity, raw, sys};
+    const TIOCLINUX: u64 = 0x541c;
+    const GETSHIFTSTATE: u8 = 6;
+    const GETMOUSEREPORTING: u8 = 7;
+    const GETFGCONSOLE: u8 = 12;
+    const BLANKEDSCREEN: u8 = 15;
+    let ask_all = |tty: i32| {
+        [
+            GETSHIFTSTATE,
+            GETMOUSEREPORTING,
+            GETFGCONSOLE,
+            BLANKEDSCREEN,
+        ]
+        .map(|command| {
+            let mut request = [command, 0, 0, 0];
+            control(tty, TIOCLINUX, request.as_mut_ptr() as u64).err()
+        })
+    };
+    let child = sys::spawn(|| {
+        raw::call(raw::Sys::setsid, [0; 1]).unwrap();
+        let other = open("/dev/tty61", O_RDWR | O_NOCTTY).unwrap();
+        assert_eq!(ask_all(other), [None; 4], "as root");
+        let own = open("/dev/tty62", O_RDWR).unwrap();
+        identity::become_user(1000, 1000, &[]);
+        assert_eq!(ask_all(own), [None; 4], "of the own terminal");
+        assert_eq!(ask_all(other), [Some(raw::EPERM); 4], "of another");
         0
     });
     assert_eq!(sys::wait(child), 0);

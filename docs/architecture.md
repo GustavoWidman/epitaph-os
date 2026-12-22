@@ -535,7 +535,7 @@ In process mode a switch first signals the owner to release the old terminal. A 
 
 After output processing, the writer feeds bytes to `screen` under that terminal's lock and returns answers to the input side. A single worker snapshots the foreground cells, drops the lock and paints changed runs of pixels at most 60 times a second. It also reads the kernel log by record when `tty0` is a console. Logging wakes the worker through the log interrupt and takes no terminal lock. A panic writes the end of the log directly to the display with the built-in font and waits for no frame.
 
-The firmware fixes the pixel dimensions. A change of font can change the grid and send `SIGWINCH`. Graphics mode suspends text drawing. It supplies no graphics driver, mode setting or hardware acceleration. Console fonts loaded through `KDFONTOP` have 256 or 512 glyphs up to 32 by 32 pixels. Selection and paste through `TIOCLINUX`, speaker output and monitor power saving are absent.
+The firmware fixes the pixel dimensions. A change of font can change the grid and send `SIGWINCH`. Graphics mode suspends text drawing. It supplies no graphics driver, mode setting or hardware acceleration. Console fonts loaded through `KDFONTOP` have 256 or 512 glyphs up to 32 by 32 pixels. `TIOCLINUX` tells of the console in front, so it answers only a process that has the terminal as its controlling one, or `CAP_SYS_ADMIN`. Selection and paste through it, speaker output and monitor power saving are absent.
 
 ## Futexes and pipes
 
