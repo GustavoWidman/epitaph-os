@@ -29,6 +29,7 @@ use crate::manager::socket::{self, SocketState};
 use crate::manager::trigger::TimerState;
 use crate::manager::{Active, Boot, Clock, JobId, JobState, Manager, State, UnitId};
 use crate::name::Kind;
+use crate::specifier::Host;
 use crate::systemctl::Usage;
 use crate::value::{Exit, INFINITY};
 use crate::words::Environment;
@@ -197,7 +198,8 @@ pub(super) fn bind_rules(rules: &[BindRule]) -> Value {
 /// `UID` and `GID` of a unit whose processes run as nobody in particular.
 pub(in crate::manager) const NOBODY: u32 = u32::MAX;
 
-fn read_exec(exec: &Exec, reader: &mut Reader<'_>) {
+fn read_exec(exec: &Exec, host: &Host, reader: &mut Reader<'_>) {
+    reader.read(execution::CORE_DUMPS, exec, &host.coredump_filter);
     for table in [
         execution::EXEC,
         execution::SWITCHES,
@@ -318,7 +320,7 @@ impl<F: Files> Manager<F> {
             (Body::Service(service), State::Service(state)) => {
                 reader.read(SERVICE, service, state);
                 reader.read(SERVICE_COMMANDS, service, state);
-                read_exec(&service.exec, reader);
+                read_exec(&service.exec, self.loader.host(), reader);
                 reader.read(KILL, &service.kill, &());
             }
             (Body::Scope(scope), State::Scope(state)) => {
@@ -329,7 +331,7 @@ impl<F: Files> Manager<F> {
                 reader.read(ADDRESSES, &socket.listen, &());
                 reader.read(SOCKET, socket, state);
                 reader.read(SOCKET_COMMANDS, socket, state);
-                read_exec(&socket.exec, reader);
+                read_exec(&socket.exec, self.loader.host(), reader);
             }
             // One the manager provides has no addresses of its own, and
             // `list-sockets` asks for them of every socket.

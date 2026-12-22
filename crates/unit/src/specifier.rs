@@ -59,6 +59,9 @@ pub struct Host {
     pub zones: Zones,
     /// The name of the hypervisor or the container manager, or nothing.
     pub virtualization: &'static str,
+    /// `/proc/self/coredump_filter` of the manager, which every process has
+    /// that no setting gives another.
+    pub coredump_filter: u64,
 }
 
 impl Host {
