@@ -239,6 +239,103 @@ fn an_update_moves_the_end_of_an_element() {
     assert!(contains(&world, 1) && !contains(&world, 2));
 }
 
+/// Puts byte 1 in the live map `s` or takes it out: a jump to chain `to`, or
+/// the counter `to` if `object`.
+fn lead(batch: &mut Batch, kind: u16, to: &str, object: bool) {
+    elements(batch, kind, flags::CREATE, |out| {
+        out.nested(1, |out| {
+            key(out, 1);
+            if object {
+                out.string(9, to.as_bytes());
+            } else {
+                out.nested(2, |out| {
+                    out.nested(2, |out| {
+                        const JUMP: i32 = -3;
+                        out.be32(1, JUMP as u32);
+                        out.string(2, to.as_bytes());
+                    })
+                });
+            }
+        })
+    });
+}
+
+fn delete(batch: &mut Batch, name: &str, object: bool) {
+    batch.message(if object { 20 } else { 5 }, 0, |out| {
+        out.string(1, b"t");
+        if object {
+            out.string(2, name.as_bytes());
+            out.be32(3, 1);
+        } else {
+            out.string(3, name.as_bytes());
+        }
+    });
+}
+
+/// A table with chains or counters `a` and `b`, and a map with timeouts that
+/// leads to them.
+fn led(object: bool) -> World {
+    let mut world = World::new();
+    let mut batch = Batch::new(family::IPV4);
+    batch.table();
+    for name in ["a", "b"] {
+        if object {
+            batch.message(18, flags::CREATE, |out| {
+                out.string(1, b"t");
+                out.string(2, name.as_bytes());
+                out.be32(3, 1);
+                out.nested(4, |_| {});
+            });
+        } else {
+            batch.chain(name);
+        }
+    }
+    let of = if object { flag::OBJECT } else { flag::MAP };
+    set(&mut batch, of | flag::TIMEOUT, |out| {
+        if object {
+            out.be32(15, 1);
+        } else {
+            out.be32(6, 0xffff_ff00);
+            out.be32(7, 16);
+        }
+    });
+    world.load(&batch.end());
+    world
+}
+
+#[test]
+fn what_a_new_element_names_is_in_use() {
+    for object in [false, true] {
+        let mut world = led(object);
+        let mut batch = Batch::new(family::IPV4);
+        lead(&mut batch, 12, "a", object);
+        delete(&mut batch, "a", object);
+        let acks = world.run(&batch.end());
+        let errors: Vec<_> = acks.iter().filter_map(|ack| ack.error).collect();
+        assert_eq!(errors, [Errno::EBUSY], "of an object: {object}");
+        assert!(current(&world).is_empty());
+    }
+}
+
+#[test]
+fn what_only_a_deleted_element_names_is_free() {
+    for object in [false, true] {
+        let mut world = led(object);
+        let mut batch = Batch::new(family::IPV4);
+        lead(&mut batch, 12, "a", object);
+        world.load(&batch.end());
+        let mut batch = Batch::new(family::IPV4);
+        delete(&mut batch, "a", object);
+        let acks = world.run(&batch.end());
+        assert_eq!(acks[0].error, Some(Errno::EBUSY), "of an object: {object}");
+        let mut batch = Batch::new(family::IPV4);
+        lead(&mut batch, 14, "a", object);
+        delete(&mut batch, "a", object);
+        world.load(&batch.end());
+        assert!(current(&world).is_empty());
+    }
+}
+
 #[test]
 fn only_one_rule_can_bind_an_anonymous_object_map() {
     let mut world = World::new();
