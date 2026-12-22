@@ -1,11 +1,11 @@
 //! What counts connections: the expression `ct count` of nftables.
 mod common;
 
-use std::net::IpAddr;
+use std::{net::IpAddr, time::Duration};
 
 use common::{
     datagram, expression, hook, tcp, udp, verdict, Batch, World, ACCEPT, ACK, DROP, INSIDE,
-    OUTSIDE, SYN,
+    OUTSIDE, RST, SYN,
 };
 use filter::{
     context::{family, Hook, Meta},
@@ -80,4 +80,38 @@ fn connections_from_before_the_rule_do_not_count_beside_others() {
     let old = tcp((client(0).into(), 1000), (SERVER.into(), 80), ACK, 2, 2);
     assert!(passes(&world, old), "it was there before");
     assert!(!asks(&world, client(0), 1001, SERVER), "the second");
+}
+
+#[test]
+fn a_long_list_is_looked_at_once_in_a_while() {
+    const TICK: Duration = Duration::from_millis(4);
+    // Below this many each packet has the whole list looked at.
+    const SHORT: u16 = 60;
+    const LONG_LIST: u16 = 300;
+    for of in [SHORT, LONG_LIST] {
+        let world = world(family::IPV4, over(of.into()));
+        let (client, server) = (client(0).into(), SERVER.into());
+        for port in 0..of {
+            let bytes = tcp((client, port), (server, 80), SYN, 1, 0);
+            assert!(passes(&world, bytes), "{port} of {of}");
+        }
+        world.machine.wait(TICK);
+        assert!(!asks(&world, client, 1000, SERVER), "they are all open");
+        for port in 0..of {
+            let bytes = tcp((server, 80), (client, port), RST | ACK, 0, 2);
+            world.hook(
+                Hook::Prerouting,
+                &mut datagram(bytes),
+                &mut Meta::default(),
+                Some(&OUTSIDE),
+                None,
+            );
+        }
+        let sees_it = asks(&world, client, 1001, SERVER);
+        assert_eq!(sees_it, of == SHORT, "right after {of} of them closed");
+        world.machine.wait(TICK);
+        for port in 1..of {
+            assert!(asks(&world, client, 2000 + port, SERVER), "{port} of {of}");
+        }
+    }
 }
