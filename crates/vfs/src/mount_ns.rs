@@ -1,6 +1,7 @@
 //! Mount namespaces, each with a tree of mounts of its own, and what
 //! changes the trees.
 
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::ops::Deref;
@@ -119,6 +120,26 @@ impl From<MountFlags> for NewMount {
 struct Gone {
     mounts: Vec<Arc<Mount>>,
     places: Vec<Path>,
+}
+
+/// How many mounts each namespace has once it has those that room was taken
+/// for. None of them ends meanwhile.
+#[derive(Default)]
+struct Room(BTreeMap<u64, (usize, NsRef)>);
+
+impl Room {
+    /// Takes room for `more` mounts in the namespace `on` is in. `ENOSPC` if
+    /// that is more than it may have.
+    fn take(&mut self, on: &Arc<Mount>, more: usize) -> Result<()> {
+        let ns = on.ns().ok_or(Errno::EINVAL)?;
+        let has = ns.mounts.lock().len();
+        let (count, _) = self.0.entry(ns.serial).or_insert((has, ns));
+        *count += more;
+        match *count > MOUNTS_MAX {
+            true => Err(Errno::ENOSPC),
+            false => Ok(()),
+        }
+    }
 }
 
 impl MountNs {
@@ -337,11 +358,21 @@ impl MountNs {
     /// than a namespace may have.
     fn attach(&self, tree: &Tree, to: Path, gone: &mut Gone) -> Result<()> {
         let mut echoes = Vec::new();
+        let mut room = Room::default();
+        room.take(&to.mount, tree.len())?;
         if let Some(group) = propagation::peers(&to.mount) {
             for mount in tree {
                 propagation::make_shared(mount);
             }
-            echoes = propagation::echoes(&tree[0], &to.mount, &group, &to.dentry);
+            let may = &mut |on: &Arc<Mount>| room.take(on, tree.len());
+            let (made, done) = propagation::echoes(&tree[0], &to.mount, &group, &to.dentry, may);
+            echoes = made;
+            if let Err(err) = done {
+                for echo in echoes {
+                    gone.dissolve(echo.tree);
+                }
+                return Err(err);
+            }
             // One of these could be the namespace's own.
             if !echoes.is_empty() && tree[0].root.inode().pins_mounts().is_some() {
                 for echo in echoes {
@@ -350,30 +381,12 @@ impl MountNs {
                 return Err(Errno::EINVAL);
             }
         }
-        let room = |at: &Path, more: usize| {
-            let ns = at.mount.ns().ok_or(Errno::EINVAL)?;
-            let has = ns.mounts.lock().len();
-            match has + more * (1 + echoes.len()) > MOUNTS_MAX {
-                true => Err(Errno::ENOSPC),
-                false => Ok(ns),
-            }
-        };
-        let places = core::iter::once(&to).chain(echoes.iter().map(|echo| &echo.at));
-        let spaces: Result<Vec<NsRef>> = places.map(|at| room(at, tree.len())).collect();
-        let spaces = match spaces {
-            Ok(spaces) => spaces,
-            Err(err) => {
-                for echo in echoes {
-                    gone.dissolve(echo.tree);
-                }
-                return Err(err);
-            }
-        };
         let here = Echo {
             tree: tree.clone(),
             at: to,
         };
-        for (Echo { tree, at }, ns) in core::iter::once(here).chain(echoes).zip(spaces) {
+        for Echo { tree, at } in core::iter::once(here).chain(echoes) {
+            let ns = at.mount.ns().expect("room was taken in it");
             if ns.owner != self.owner {
                 lock_tree(&tree);
             }
@@ -543,7 +556,7 @@ impl MountNs {
         }
         gone.places.extend(mount.take_off());
         // Its shares go along.
-        let _members = ns.let_go(&tree);
+        let _members = ns.let_go(&propagation::ids(&tree));
         let attached = self.attach(&tree, to, gone);
         if attached.is_err() {
             if let Some(below) = below {
@@ -556,8 +569,8 @@ impl MountNs {
 
     /// Takes `gone` out of the list of the tree's mounts, and returns what
     /// the list had of them.
-    fn let_go(&self, gone: &[Arc<Mount>]) -> Vec<Member> {
-        let goes = |mount: &mut Member| gone.iter().any(|one| Arc::ptr_eq(one, mount));
+    fn let_go(&self, gone: &BTreeSet<u64>) -> Vec<Member> {
+        let goes = |mount: &mut Member| gone.contains(&mount.id);
         let members: Vec<_> = self.mounts.lock().extract_if(.., goes).collect();
         if !members.is_empty() {
             self.changed();
@@ -1054,13 +1067,12 @@ impl Gone {
     /// Takes `doomed` out of their trees. What covers one whole and stays
     /// moves down to its place.
     fn take_out(&mut self, doomed: Vec<Arc<Mount>>) {
-        let goes = |mount: &Arc<Mount>| doomed.iter().any(|one| Arc::ptr_eq(one, mount));
-        let mut spaces: Vec<NsRef> = Vec::new();
+        let ids = propagation::ids(&doomed);
+        let goes = |mount: &Arc<Mount>| ids.contains(&mount.id);
+        let mut spaces: BTreeMap<u64, NsRef> = BTreeMap::new();
         for mount in &doomed {
             if let Some(ns) = mount.ns() {
-                if !spaces.iter().any(|known| Arc::ptr_eq(known, &ns)) {
-                    spaces.push(ns);
-                }
+                spaces.entry(ns.serial).or_insert(ns);
             }
             let Some(at) = mount.mountpoint().filter(|at| !goes(&at.mount)) else {
                 continue;
@@ -1073,8 +1085,8 @@ impl Gone {
             }
             self.places.push(at);
         }
-        for ns in &spaces {
-            drop(ns.let_go(&doomed));
+        for ns in spaces.values() {
+            drop(ns.let_go(&ids));
         }
         self.dissolve(doomed);
     }
@@ -1083,8 +1095,8 @@ impl Gone {
     /// hear of them. A locked mount goes on covering what it covers, for who
     /// still holds a place in the mount below.
     fn dissolve(&mut self, mounts: Vec<Arc<Mount>>) {
+        propagation::end(&mounts);
         for mount in &mounts {
-            propagation::change(mount, Propagation::Private);
             mount.set_ns(Weak::new());
             self.places.extend(match mount.is_locked() {
                 true => mount.leave_on(),

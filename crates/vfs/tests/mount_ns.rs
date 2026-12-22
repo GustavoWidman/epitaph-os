@@ -636,10 +636,10 @@ impl Seat<'_> {
         self.fs.chdir(&self.world.cred, self.at(path)).unwrap();
     }
 
-    /// Mounts `MANY` filesystems, each on a directory of the one before,
+    /// Mounts `many` filesystems, each on a directory of the one before,
     /// starting at `/sub`.
-    fn nest(&self) {
-        for _ in 0..MANY {
+    fn nest(&self, many: usize) {
+        for _ in 0..many {
             self.mount("sub", 2).unwrap();
             self.chdir("sub");
         }
@@ -670,11 +670,78 @@ fn a_change_goes_down_a_long_line_of_groups() {
 }
 
 #[test]
+fn what_a_change_makes_everywhere_fits_or_nothing_changes() {
+    let world = world();
+    let first = Seat::first(&world);
+    first.mount("/a", 2).unwrap();
+    first.set("/a", Propagation::Shared);
+    first.nest(400);
+    for peer in 0..400 {
+        let place = format!("/peer{peer}");
+        world.mkdir(&place).unwrap();
+        first.bind("/a", &place).unwrap();
+    }
+    let count = || first.mounts.mount_roots().len();
+    let before = count();
+    // 400 mounts on each of 401 are more than a namespace may have.
+    assert_eq!(first.bind("/sub", "/a/a"), Err(Errno::ENOSPC));
+    assert_eq!((count(), first.shows("/peer9/a")), (before, 2));
+    first.mount("/a/a", 3).unwrap();
+    assert_eq!((count(), first.shows("/peer9/a")), (before + 401, 3));
+    first.unmount("/a/a").unwrap();
+    assert_eq!(count(), before);
+}
+
+/// All of it happens under the lock that every mount of the machine takes.
+#[test]
+fn the_time_to_unmount_grows_with_the_mounts_and_not_their_square() {
+    let time = |peers: usize| {
+        let world = world();
+        let first = Seat::first(&world);
+        first.mount("/a", 2).unwrap();
+        first.set("/a", Propagation::Shared);
+        first.mount("/sub", 3).unwrap();
+        for peer in 0..peers {
+            let place = format!("/sub/peer{peer}");
+            world.mkdir(&place).unwrap();
+            first.bind("/a", &place).unwrap();
+        }
+        let start = std::time::Instant::now();
+        first.unmount("/sub").unwrap();
+        start.elapsed()
+    };
+    let shortest = |peers| (0..3).map(|_| time(peers)).min().unwrap();
+    let (few, many) = (shortest(2_000), shortest(32_000));
+    // 16 times the mounts would take 256 times as long by their square.
+    assert!(many < few * 64, "{few:?} became {many:?}");
+}
+
+#[test]
+fn an_unmount_spares_all_that_leads_to_a_mount_that_stays() {
+    let world = world();
+    let first = Seat::first(&world);
+    first.set("/", Propagation::Shared);
+    let slave = first.unshare(UserNs::INITIAL);
+    slave.set("/", Propagation::Slave);
+    let last = "/a/sub/sub";
+    for (path, minor) in [("/a", 2), ("/a/sub", 3), (last, 4), ("/a/b", 5)] {
+        first.mount(path, minor).unwrap();
+    }
+    slave.mount(last, 9).unwrap();
+    first.unmount("/a").unwrap();
+    let shown = ["/a", "/a/sub", last, "/a/b"].map(|path| slave.shows(path));
+    assert_eq!(shown, [2, 3, 9, 2]);
+    // What it covered whole went from below it.
+    slave.unmount(last).unwrap();
+    assert_eq!(slave.shows(last), 3);
+}
+
+#[test]
 fn a_long_line_of_mounts_goes() {
     on_a_small_stack(|| {
         let world = world();
         let first = Seat::first(&world);
-        first.nest();
+        first.nest(MANY);
         // A copy that is refused was in no namespace.
         let user = cred::Cred::user(1000, 1000);
         let copy = first.mounts.copy_unmapped(&first.at("/sub"), true, &user);

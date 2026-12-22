@@ -8,6 +8,7 @@
 //! [`TREE`] is held by whoever changes a tree. A walk takes only the lock of
 //! the mount it is at.
 
+use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::ops::{BitAnd, BitOr, Deref, Not};
@@ -318,7 +319,7 @@ pub(crate) struct Mount {
     /// mount. It stays once it is there.
     owners: Once<UserNs>,
     place: RwLock<Place>,
-    above: RwLock<Vec<Above>>,
+    above: RwLock<BTreeMap<Spot, Above>>,
     /// Mounts on this one that went out of the tree with it, and go on
     /// covering what they cover.
     covers: Mutex<Vec<Arc<Mount>>>,
@@ -335,11 +336,24 @@ struct Place {
     ns: Weak<MountNs>,
 }
 
+/// Where a mount sits on another: the number of the dentry, which only a
+/// directory has, and its address.
+type Spot = (u64, usize);
+
+fn spot(dentry: &Arc<Dentry>) -> Spot {
+    (dentry.number(), Arc::as_ptr(dentry) as usize)
+}
+
 /// A mount as the one below it knows it.
 struct Above {
     on: Arc<Dentry>,
     mount: Weak<Mount>,
+    /// Grows with each that comes to sit on another.
+    turn: u64,
 }
+
+/// The last [`Above::turn`].
+static TURNS: AtomicU64 = AtomicU64::new(0);
 
 impl Mount {
     pub(crate) fn new(
@@ -507,11 +521,7 @@ impl Mount {
 
     /// The mount that sits on `dentry` of this one.
     pub(crate) fn on(&self, dentry: &Arc<Dentry>) -> Option<Arc<Mount>> {
-        self.above
-            .read()
-            .iter()
-            .find(|above| Arc::ptr_eq(&above.on, dentry))
-            .and_then(|above| above.mount.upgrade())
+        self.above.read().get(&spot(dentry))?.mount.upgrade()
     }
 
     /// Like [`Mount::on`] for a directory from the name table. Its
@@ -527,38 +537,45 @@ impl Mount {
             return None;
         }
         let above = self.above.read();
-        let found = above.iter().find(|above| above.on.number() == number)?;
+        let (_, found) = above.range((number, 0)..=(number, usize::MAX)).next()?;
         if !current() {
             return None;
         }
         found.mount.upgrade()
     }
 
-    /// The mounts that sit on this one.
+    /// The mounts that sit on this one, in the order they came.
     pub(crate) fn children(&self) -> Vec<Arc<Mount>> {
-        self.above
-            .read()
-            .iter()
-            .filter_map(|above| above.mount.upgrade())
-            .collect()
+        let above = self.above.read();
+        let mut all: Vec<_> = above
+            .values()
+            .filter_map(|above| Some((above.turn, above.mount.upgrade()?)))
+            .collect();
+        drop(above);
+        all.sort_unstable_by_key(|(turn, _)| *turn);
+        all.into_iter().map(|(_, mount)| mount).collect()
     }
 
     /// Puts the mount at `at`, where no other is.
     pub(crate) fn put(self: &Arc<Self>, at: Path) {
-        at.mount.above.write().push(Above {
+        let above = Above {
             on: at.dentry.clone(),
             mount: Arc::downgrade(self),
-        });
-        at.dentry.count_mount(true);
+            turn: TURNS.fetch_add(1, Ordering::Relaxed),
+        };
+        let before = at.mount.above.write().insert(spot(&at.dentry), above);
+        // One that went without being taken off.
+        if before.is_none() {
+            at.dentry.count_mount(true);
+        }
         self.place.write().at = Some(at);
     }
 
     /// Takes the mount off its place, which is returned.
     pub(crate) fn take_off(&self) -> Option<Path> {
         let at = self.place.write().at.take()?;
-        let mut above = at.mount.above.write();
-        above.retain(|above| !core::ptr::eq(above.mount.as_ptr(), self));
-        drop(above);
+        let gone = at.mount.above.write().remove(&spot(&at.dentry));
+        debug_assert!(gone.is_some_and(|gone| core::ptr::eq(gone.mount.as_ptr(), self)));
         at.dentry.count_mount(false);
         Some(at)
     }
@@ -610,7 +627,7 @@ impl Mount {
 
 impl Drop for Mount {
     fn drop(&mut self) {
-        for above in self.above.get_mut() {
+        for above in self.above.get_mut().values() {
             above.on.count_mount(false);
         }
         // The others go one after the other, not one within the other: there
