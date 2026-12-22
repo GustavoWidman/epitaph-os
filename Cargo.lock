@@ -2623,6 +2623,9 @@ name = "xtask"
 version = "0.0.0"
 dependencies = [
  "backtrace",
+ "cairn",
+ "cairn-check",
+ "cairn-tools",
  "clap",
  "cpio",
  "gpt 4.1.0",

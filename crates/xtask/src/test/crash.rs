@@ -1,11 +1,12 @@
 //! Crash tests: one kernel writes to a copy of the disk with
 //! `/libexec/crash` until the host kills QEMU at a point the seed picks;
-//! the host recovers a copy of the crashed disk with `e2fsck`, which must
-//! find nothing to fix past the journal and the orphans, and checks it;
-//! then a kernel boots the crashed disk, which replays the journal at
-//! mount, and lists what is there. Every file the writer said it made
-//! durable must be there with its contents, and once the second boot
-//! powers off, `e2fsck -fn` must find the disk clean.
+//! the host recovers a copy of the crashed disk, with `e2fsck`, which must
+//! find nothing to fix past the journal and the orphans, or as a mount of
+//! Cairn does, before and after which `cairn-check` must find no fault;
+//! then a kernel boots the crashed disk, which replays the journal or the
+//! log at mount, and lists what is there. Every file the writer said it
+//! made durable must be there with its contents, and once the second boot
+//! powers off, the disk must be clean.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -17,7 +18,7 @@ use super::boot::{copy_disk, data_drive, Report, Session};
 use super::catalog::{Boot, Crash, Kernel, Workload};
 use super::report::Raw;
 use crate::commands::{drive_args, scaled, QemuOutput};
-use crate::disk;
+use crate::disk::{self, RootFs};
 
 const BOOT_TIMEOUT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(20);
@@ -66,15 +67,16 @@ fn crash_and_check(
 ) -> Result<(), String> {
     fs::create_dir_all(work_dir)
         .map_err(|err| format!("failed to create {}: {err}", work_dir.display()))?;
-    let image = copy_disk(boot, &disk::disk_image_path(boot.target), work_dir)?;
+    let image = copy_disk(boot, &crash.root.image_path(boot.target), work_dir)?;
     let run = format!(
         "crash /libexec/crash {} {} {}\n",
         crash.seed,
         crash.workload.as_str(),
         crash.writer.as_str()
     );
-    disk::set_etc(&image, work_dir, &[("test-run", run.as_bytes())])?;
-    if crash.workload == Workload::Journal {
+    let root = crash.root;
+    root.set_etc(&image, work_dir, &[("test-run", run.as_bytes())])?;
+    if crash.workload == Workload::Journal && root == RootFs::Ext4 {
         // The smallest log mke2fs makes, which the workload fills several
         // times a second, so kills land while it is checkpointed too.
         disk::set_journal_size(&image, JOURNAL_MIB)?;
@@ -91,8 +93,8 @@ fn crash_and_check(
     ));
     let synced = write_until_killed(boot, crash.writer, &image, work_dir, delay, output)?;
 
-    disk::recover_copy(&image, work_dir)
-        .map_err(|err| format!("e2fsck could not recover a copy of the crashed disk: {err}"))?;
+    root.recover_copy(&image, work_dir)
+        .map_err(|err| format!("a copy of the crashed disk could not be recovered: {err}"))?;
 
     output.push_str(&format!(
         "== {} replays the crashed disk and lists it\n",
@@ -110,10 +112,10 @@ fn crash_and_check(
             None => return Err(format!("{path} was synced and is gone after the crash")),
         }
     }
-    disk::fsck(&image)
-        .map_err(|err| format!("e2fsck found the disk damaged after the second boot: {err}"))?;
+    root.fsck(&image)
+        .map_err(|err| format!("the disk is damaged after the second boot: {err}"))?;
     output.push_str(&format!(
-        "== {} synced files survived; e2fsck finds the disk clean\n",
+        "== {} synced files survived on a clean disk\n",
         synced.len()
     ));
     Ok(())

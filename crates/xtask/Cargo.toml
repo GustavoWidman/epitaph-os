@@ -6,6 +6,9 @@ license.workspace = true
 
 [dependencies]
 backtrace.workspace = true
+cairn = { path = "../cairn" }
+cairn-check = { path = "../cairn-check" }
+cairn-tools = { path = "../../userspace/cairn" }
 cpio = { path = "../cpio", features = ["std"] }
 clap = { version = "4", features = ["derive"] }
 gpt = "4.1.0"

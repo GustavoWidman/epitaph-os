@@ -14,6 +14,8 @@
 //! archive does not hold (an owner, an mtime with nanoseconds, `user.*`
 //! extended attributes) and `e2fsck -D` indexes the large directory.
 
+mod cairn;
+
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write as _};
@@ -117,7 +119,69 @@ const STATTED: [&str; 7] = [
 ];
 
 pub(crate) fn disk_image_path(target: Target) -> PathBuf {
-    build_dir(target).join("disk.img")
+    RootFs::Ext4.image_path(target)
+}
+
+/// What the partition of a data disk holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RootFs {
+    Ext4,
+    Cairn,
+}
+
+impl RootFs {
+    /// The disk that [`build_disk`] makes with it.
+    pub(crate) fn image_path(self, target: Target) -> PathBuf {
+        match self {
+            Self::Ext4 => build_dir(target).join("disk.img"),
+            Self::Cairn => cairn::image_path(target),
+        }
+    }
+
+    /// See [`set_etc`].
+    pub(crate) fn set_etc(
+        self,
+        image: &Path,
+        scratch: &Path,
+        files: &[(&str, &[u8])],
+    ) -> Result<(), String> {
+        match self {
+            Self::Ext4 => set_etc(image, scratch, files),
+            Self::Cairn => cairn::set_etc(image, files),
+        }
+    }
+
+    /// Checks the filesystem that a machine left as it powered off.
+    pub(crate) fn fsck(self, image: &Path) -> Result<(), String> {
+        match self {
+            Self::Ext4 => fsck(image),
+            Self::Cairn => cairn::fsck(image),
+        }
+    }
+
+    /// Checks the filesystem that a killed machine left, and what recovery
+    /// makes of a copy of it in `scratch`.
+    pub(crate) fn recover_copy(self, image: &Path, scratch: &Path) -> Result<(), String> {
+        match self {
+            Self::Ext4 => recover_copy(image, scratch),
+            Self::Cairn => cairn::recover_copy(image, scratch),
+        }
+    }
+
+    /// Copies the files under `dir` to `scratch`.
+    fn extract(self, image: &Path, dir: &str, scratch: &Path) -> Result<(), String> {
+        fs::create_dir_all(scratch)
+            .map_err(|err| format!("failed to create {}: {err}", scratch.display()))?;
+        match self {
+            Self::Ext4 => debugfs(
+                &filesystem(image)?,
+                false,
+                &format!("rdump {dir} {}\n", path_as_str(scratch)?),
+            )
+            .map(drop),
+            Self::Cairn => cairn::extract(image, dir, scratch),
+        }
+    }
 }
 
 /// Builds the disk of `target`: `runner` is its `/init`, each `(name, file)`
@@ -125,13 +189,14 @@ pub(crate) fn disk_image_path(target: Target) -> PathBuf {
 /// `/libexec/<name>`, and `store` is under `/nix/store`.
 pub(crate) fn build_disk(
     target: Target,
+    root: RootFs,
     deadline: Duration,
     runner: &Path,
     tests: &[TestFile],
     programs: &[(String, PathBuf)],
     store: &Store,
 ) -> Result<PathBuf, String> {
-    let image = disk_image_path(target);
+    let image = root.image_path(target);
     let mut tree = test_root(target, "disk", deadline, runner, tests, store)?;
     // Only tests that choose util-linux should get its mount and umount.
     let tools = crate::nix_store::fetch(target.disk_env())?;
@@ -148,6 +213,10 @@ pub(crate) fn build_disk(
     tree.insert("etc/fixtures/disk".into(), Node::file(0o644, disk));
     let hashes = hashes(&tree)?;
     tree.insert("etc/fixtures/md5".into(), Node::file(0o644, hashes));
+    if root == RootFs::Cairn {
+        cairn::write_disk(&image, &tree, &size)?;
+        return Ok(image);
+    }
     let fs = write_disk(&image, &tree, &size)?;
     drop(tree);
 
@@ -662,14 +731,13 @@ pub(crate) fn fnv64(data: &[u8]) -> u64 {
 /// the `MANIFEST` there, one `hash size path` line a file: each holds the
 /// bytes it hashes to, and no other file is there. `scratch` is an empty
 /// directory to copy them out to.
-pub(crate) fn check_written(image: &Path, dir: &str, scratch: &Path) -> Result<(), String> {
-    fs::create_dir_all(scratch)
-        .map_err(|err| format!("failed to create {}: {err}", scratch.display()))?;
-    debugfs(
-        &filesystem(image)?,
-        false,
-        &format!("rdump {dir} {}\n", path_as_str(scratch)?),
-    )?;
+pub(crate) fn check_written(
+    root: RootFs,
+    image: &Path,
+    dir: &str,
+    scratch: &Path,
+) -> Result<(), String> {
+    root.extract(image, dir, scratch)?;
     let local = |path: &str| scratch.join(path.trim_start_matches('/'));
     let top = local(dir);
     let mut tests = fs::read_dir(&top)

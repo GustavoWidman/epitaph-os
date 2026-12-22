@@ -8,7 +8,7 @@ use clap::ValueEnum;
 
 use super::expect::{self, Script};
 use crate::commands::{scaled, DiskDevice, Machine, DEFAULT_CPUS, DEFAULT_MEMORY};
-use crate::disk::{disk_image_path, store_image_path};
+use crate::disk::{disk_image_path, store_image_path, RootFs};
 use crate::nixos::{self, System};
 use crate::platform::{Accel, ExceptionKind, Target};
 use crate::utils::workspace_root;
@@ -57,6 +57,10 @@ pub(crate) enum Image {
     /// writes a copy of its own, which the host checks with `e2fsck` and
     /// against what the tests say they wrote once the machine is off.
     Disk,
+    /// The same files in a Cairn volume, which Epitaph mounts as its root
+    /// itself, running [`CAIRN_TESTS`]. The host checks the volume with
+    /// `cairn-check`.
+    Cairn,
     /// The disk image on a virtio-scsi disk, running the tests of
     /// [`DEVICE_TESTS`].
     Scsi,
@@ -132,12 +136,13 @@ pub(crate) enum Image {
 }
 
 impl Image {
-    const ALL: [Self; 31] = [
+    const ALL: [Self; 32] = [
         Self::Ktest,
         Self::User,
         Self::Rust,
         Self::Nix,
         Self::Disk,
+        Self::Cairn,
         Self::Scsi,
         Self::Nvme,
         Self::Sata,
@@ -173,6 +178,7 @@ impl Image {
             Self::Rust => "rust",
             Self::Nix => "nix",
             Self::Disk => "disk",
+            Self::Cairn => "cairn",
             Self::Scsi => "scsi",
             Self::Nvme => "nvme",
             Self::Sata => "sata",
@@ -214,6 +220,7 @@ impl Image {
             Self::Rust => Some("rust"),
             Self::Nix => Some("nix"),
             Self::Disk => Some("disk"),
+            Self::Cairn => Some("cairn"),
             Self::Scsi => Some("scsi"),
             Self::Nvme => Some("nvme"),
             Self::Sata => Some("sata"),
@@ -254,7 +261,9 @@ impl Image {
 
     fn runs_on(self, kernel: Kernel) -> bool {
         match self {
-            Self::Ktest | Self::NixosLogin | Self::NixosBeside => kernel == Kernel::Epitaph,
+            Self::Ktest | Self::Cairn | Self::NixosLogin | Self::NixosBeside => {
+                kernel == Kernel::Epitaph
+            }
             _ => true,
         }
     }
@@ -277,6 +286,7 @@ impl Image {
         match self {
             Self::Nix
             | Self::Disk
+            | Self::Cairn
             | Self::Scsi
             | Self::Nvme
             | Self::Sata
@@ -311,7 +321,9 @@ impl Image {
     pub(crate) fn boot_timeout(self) -> Duration {
         match self {
             Self::User => Duration::from_secs(180),
-            Self::Disk | Self::Store | Self::Nixos | Self::NixosSystemd => Duration::from_secs(120),
+            Self::Disk | Self::Cairn | Self::Store | Self::Nixos | Self::NixosSystemd => {
+                Duration::from_secs(120)
+            }
             Self::Hello => Duration::from_secs(660),
             Self::Apps | Self::Server | Self::ServerEpitaph | Self::Swap => {
                 Duration::from_secs(300)
@@ -374,6 +386,7 @@ impl Image {
             | Self::Igb
             | Self::UsbNet
             | Self::Bench => Some(disk_image_path(target)),
+            Self::Cairn => Some(RootFs::Cairn.image_path(target)),
             Self::Store | Self::Hello | Self::Apps | Self::Debug => {
                 Some(store_image_path(target, self.as_str()))
             }
@@ -423,6 +436,7 @@ impl Image {
                 "disk::metadata",
                 "disk::vfat_host",
             ],
+            Self::Cairn => &["cairn::fsck", "cairn::written"],
             Self::Scsi => &["scsi::fsck", "scsi::written"],
             Self::Nvme => &["nvme::fsck", "nvme::written"],
             Self::Sata => &["sata::fsck", "sata::written"],
@@ -527,8 +541,9 @@ impl Image {
                 }
                 etc
             }
-            Self::Scsi | Self::Nvme | Self::Sata | Self::Usb => {
-                let mut run: String = DEVICE_TESTS
+            Self::Cairn | Self::Scsi | Self::Nvme | Self::Sata | Self::Usb => {
+                let mut run: String = self
+                    .shared_tests()
                     .iter()
                     .map(|file| match file.strip_suffix(".sh") {
                         Some(name) => format!("{name} /bin/sh /tests/{file}\n"),
@@ -617,6 +632,14 @@ impl Image {
         }
     }
 
+    /// The files of the disk suite that it runs too.
+    fn shared_tests(self) -> &'static [&'static str] {
+        match self {
+            Self::Cairn => &CAIRN_TESTS,
+            _ => &DEVICE_TESTS,
+        }
+    }
+
     /// The protocol tests it runs that no suite of `userspace/tests` lists.
     fn own_tests(self) -> Vec<String> {
         match self {
@@ -643,7 +666,8 @@ impl Image {
                 .iter()
                 .map(|case| format!("swap::{case}"))
                 .collect(),
-            Self::Scsi | Self::Nvme | Self::Sata | Self::Usb => DEVICE_TESTS
+            Self::Cairn | Self::Scsi | Self::Nvme | Self::Sata | Self::Usb => self
+                .shared_tests()
                 .iter()
                 .map(|file| format!("{}::{}", self.as_str(), file.trim_end_matches(".sh")))
                 .chain((self == Self::Usb).then(|| "usb::hotplug".to_string()))
@@ -672,6 +696,54 @@ const DEVICE_TESTS: [&str; 11] = [
     "sync_scope",
     "write_data",
     "write_sync",
+];
+
+/// The files of the disk suite that ask nothing of ext4 in particular. The
+/// rest look at its image, its journal, its preallocated blocks, how it
+/// counts the links of directories, or its devices.
+const CAIRN_TESTS: [&str; 42] = [
+    "access_lists_on_ext4",
+    "access_times",
+    "big_dir.sh",
+    "cachestat",
+    "cgroup_cache",
+    "direct_aio",
+    "direct_cached",
+    "direct_io",
+    "fault_ahead",
+    "file_ends",
+    "fresh_code_on_ext4",
+    "full_disk",
+    "futex_file",
+    "hashes.sh",
+    "idmapped_on_ext4",
+    "inline_grow.sh",
+    "inode_flags",
+    "loop.sh",
+    "meminfo.sh",
+    "mmap_file",
+    "name_races",
+    "nowait",
+    "overlays_on_ext4",
+    "programs.sh",
+    "protected_writes",
+    "random_reads",
+    "read_bytes",
+    "running_from_disk",
+    "socket_xattrs_on_ext4",
+    "sparse.sh",
+    "symlinks.sh",
+    "sync_scope",
+    "unnamed_on_ext4",
+    "uring",
+    "uring_stress",
+    "watches",
+    "write_bytes",
+    "write_data",
+    "write_meta",
+    "write_sync",
+    "write_tree",
+    "xattrs",
 ];
 
 /// The pressure boot's memory, the file it writes and the memory its
@@ -744,6 +816,7 @@ pub(crate) struct Crash {
     pub(crate) writer: Kernel,
     pub(crate) checker: Kernel,
     pub(crate) workload: Workload,
+    pub(crate) root: RootFs,
     pub(crate) seed: u64,
     pub(crate) disk: DiskDevice,
 }
@@ -783,6 +856,14 @@ impl Workload {
         }
     }
 }
+
+/// The crash tests on Cairn, workload and seeds, with Epitaph on both sides.
+const CAIRN_CRASHES: [(Workload, u64); 4] = [
+    (Workload::Mixed, 3),
+    (Workload::Journal, 2),
+    (Workload::Datasync, 2),
+    (Workload::CopyUp, 1),
+];
 
 /// The crash tests of each kernel pair, workload and disk, by seed: each
 /// kernel's own crashes, each replaying the other's, and Linux's own as a
@@ -828,6 +909,15 @@ pub(crate) enum BootKind {
 }
 
 impl BootKind {
+    /// What the partition of its data disk holds.
+    pub(super) fn root_fs(self) -> RootFs {
+        match self {
+            Self::Image(Image::Cairn) => RootFs::Cairn,
+            Self::Crash(crash) => crash.root,
+            _ => RootFs::Ext4,
+        }
+    }
+
     /// The compiled systems have a known root driver and activation manifest.
     pub(super) fn direct_root(self, kernel: Kernel) -> bool {
         kernel == Kernel::Epitaph
@@ -952,6 +1042,10 @@ impl Boot<'_> {
                 let disk = match crash.disk {
                     DiskDevice::VirtioBlk => String::new(),
                     other => format!("{}::", other.as_str()),
+                };
+                let disk = match crash.root {
+                    RootFs::Ext4 => disk,
+                    RootFs::Cairn => format!("cairn::{disk}"),
                 };
                 format!(
                     "crash::{}-{}::{disk}{}-{}",
@@ -1114,6 +1208,7 @@ impl Suites {
             Image::Server => &self.server,
             Image::ServerEpitaph => &self.server_epitaph,
             Image::Ktest
+            | Image::Cairn
             | Image::Scsi
             | Image::Nvme
             | Image::Sata
@@ -1232,7 +1327,23 @@ pub(crate) fn boots<'a>(
                     }));
                 }
             }
-            for (writer, checker, workload, disk, seeds) in CRASHES {
+            let on_ext4 = CRASHES
+                .into_iter()
+                .map(|(writer, checker, workload, disk, seeds)| {
+                    (writer, checker, workload, RootFs::Ext4, disk, seeds)
+                });
+            let on_cairn = CAIRN_CRASHES.into_iter().map(|(workload, seeds)| {
+                let kernel = Kernel::Epitaph;
+                (
+                    kernel,
+                    kernel,
+                    workload,
+                    RootFs::Cairn,
+                    DiskDevice::VirtioBlk,
+                    seeds,
+                )
+            });
+            for (writer, checker, workload, root, disk, seeds) in on_ext4.chain(on_cairn) {
                 // A pair runs once, under Epitaph's name if it boots Epitaph.
                 let owner = if writer == Kernel::Epitaph || checker == Kernel::Epitaph {
                     Kernel::Epitaph
@@ -1252,6 +1363,7 @@ pub(crate) fn boots<'a>(
                         writer,
                         checker,
                         workload,
+                        root,
                         seed,
                         disk,
                     }),
