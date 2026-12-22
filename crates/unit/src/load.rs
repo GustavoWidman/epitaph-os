@@ -19,13 +19,16 @@ pub const TRANSIENT: &str = "/run/systemd/transient";
 
 /// The directories unit files are in, the first winning. What generators
 /// write comes before, between and after the units people and packages wrote.
-pub const SEARCH_PATH: [&str; 11] = [
+pub const SEARCH_PATH: [&str; 13] = [
     PERSISTENT_CONTROL,
     RUNTIME_CONTROL,
     TRANSIENT,
     "/run/systemd/generator.early",
     "/etc/systemd/system",
+    // The units of images that `portablectl` attached.
+    "/etc/systemd/system.attached",
     "/run/systemd/system",
+    "/run/systemd/system.attached",
     "/run/systemd/generator",
     "/usr/local/lib/systemd/system",
     "/usr/lib/systemd/system",
@@ -118,6 +121,11 @@ impl<F: Files> Loader<F> {
 
     pub fn host(&self) -> &Host {
         &self.host
+    }
+
+    /// The directories unit files are in, the first winning.
+    pub fn paths(&self) -> &[String] {
+        &self.paths
     }
 
     /// Reads the machine's zone again. Returns whether it is another one.
