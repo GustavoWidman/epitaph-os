@@ -9,7 +9,7 @@ use super::{
     Result,
 };
 use crate::{
-    futex::{self, Key, Wanted, MATCH_ANY},
+    futex::{self, pi, Key, Wanted, MATCH_ANY},
     mm::VirtAddr,
     namespace::Clock,
     process::{with_mm, work, Restart, Resume},
@@ -22,8 +22,12 @@ const FUTEX_WAKE: u32 = 1;
 const FUTEX_REQUEUE: u32 = 3;
 const FUTEX_CMP_REQUEUE: u32 = 4;
 const FUTEX_WAKE_OP: u32 = 5;
+const FUTEX_LOCK_PI: u32 = 6;
+const FUTEX_UNLOCK_PI: u32 = 7;
+const FUTEX_TRYLOCK_PI: u32 = 8;
 const FUTEX_WAIT_BITSET: u32 = 9;
 const FUTEX_WAKE_BITSET: u32 = 10;
+const FUTEX_LOCK_PI2: u32 = 13;
 /// In the operation of `FUTEX_WAKE_OP`: the operand is the number of a bit.
 const FUTEX_OP_OPARG_SHIFT: u32 = 8;
 const FUTEX_PRIVATE_FLAG: u32 = 128;
@@ -36,8 +40,11 @@ pub fn futex(address: u64, op: u32, val: u32, timeout: u64, address2: u64, val3:
     let private = op & FUTEX_PRIVATE_FLAG != 0;
     let realtime = op & FUTEX_CLOCK_REALTIME != 0;
     let command = op & FUTEX_CMD_MASK;
-    if realtime && !matches!(command, FUTEX_WAIT | FUTEX_WAIT_BITSET) {
+    if realtime && !matches!(command, FUTEX_WAIT | FUTEX_WAIT_BITSET | FUTEX_LOCK_PI2) {
         return Err(Errno::ENOSYS);
+    }
+    if command == FUTEX_UNLOCK_PI {
+        return pi::unlock(address, private);
     }
     let key = futex::key(address, private)?;
     match command {
@@ -82,6 +89,14 @@ pub fn futex(address: u64, op: u32, val: u32, timeout: u64, address2: u64, val3:
             }
             Ok(woken)
         }
+        FUTEX_LOCK_PI | FUTEX_LOCK_PI2 => {
+            let deadline = match timeout {
+                0 => Deadline::Never,
+                _ => absolute_deadline(timeout, realtime || command == FUTEX_LOCK_PI)?,
+            };
+            work::through(|| pi::lock(address, key, deadline, false))
+        }
+        FUTEX_TRYLOCK_PI => pi::lock(address, key, Deadline::Never, true),
         _ => Err(Errno::ENOSYS),
     }
 }

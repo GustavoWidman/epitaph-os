@@ -1196,6 +1196,7 @@ dependencies = [
  "nvme",
  "order",
  "overlay",
+ "pi",
  "pids",
  "pressure",
  "ptrace",
