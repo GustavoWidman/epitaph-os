@@ -14,6 +14,7 @@ use order::store_first;
 use vfs::{OpenFile, PollEvents, Watcher};
 
 use super::{
+    between_steps,
     direct::Direct,
     poll::with_sigmask,
     rw::{self, Manner, Vectors},
@@ -70,6 +71,9 @@ pub fn io_submit(id: u64, count: i64, iocbs: u64) -> Result {
             Ok(()) => {}
             Err(err) if at == 0 => return Err(err),
             Err(_) => return Ok(at),
+        }
+        if between_steps().is_err() {
+            return Ok(at + 1);
         }
     }
     Ok(count)
@@ -139,7 +143,7 @@ fn get_events(
         work::run();
         got += copy_events(&context, most as u64 - got, events.wrapping_add(got * 32))
             .or_else(|err| if got > 0 { Ok(0) } else { Err(err) })?;
-        if got >= least as u64 {
+        if got >= least as u64 || got > 0 && between_steps().is_err() {
             return Ok(got);
         }
         let more = work::through(|| {
@@ -158,9 +162,11 @@ fn get_events(
 }
 
 /// Copies the events there are, up to `most`, to user memory at `to`, and
-/// returns how many.
+/// returns how many: no more than the ring has slots, as the program may set
+/// its head back at any time.
 fn copy_events(context: &Context, most: u64, to: u64) -> Result {
     const BATCH: usize = 16;
+    let most = most.min(context.slots().into());
     let mut copied = 0;
     while copied < most {
         let mut batch = [IoEvent::zeroed(); BATCH];
@@ -178,7 +184,7 @@ fn copy_events(context: &Context, most: u64, to: u64) -> Result {
             return if copied > 0 { Ok(copied) } else { Err(err) };
         }
         copied += count as u64;
-        if count < wanted {
+        if count < wanted || between_steps().is_err() {
             break;
         }
     }
