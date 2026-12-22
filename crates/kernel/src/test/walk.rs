@@ -44,7 +44,7 @@ impl Host for Zero {
 /// thread of the size every task has: the part of it that `f` found
 /// painted and left otherwise.
 #[inline(never)]
-fn stack_used<R>(f: impl FnOnce() -> R) -> (usize, R) {
+pub(super) fn stack_used<R>(f: impl FnOnce() -> R) -> (usize, R) {
     let top = sched::current().kernel_stack_top();
     let bottom = top - TASK_STACK_PAGES * PAGE_SIZE;
     let here = 0u8;

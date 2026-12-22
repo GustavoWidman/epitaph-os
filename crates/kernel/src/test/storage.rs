@@ -950,7 +950,7 @@ fn ext4_unlinked_while_open() -> TestResult {
 }
 
 /// Runs `work` while no memory is left for the contents of files.
-fn short_of_memory<T>(work: impl FnOnce() -> T) -> Result<T, &'static str> {
+pub(super) fn short_of_memory<T>(work: impl FnOnce() -> T) -> Result<T, &'static str> {
     let mut held = Vec::with_capacity(mm::stats().total_bytes as usize / PAGE_SIZE);
     while let Some(frame) = frame::alloc_frame(frame::Purpose::Contents) {
         held.push(frame);
