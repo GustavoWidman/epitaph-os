@@ -405,20 +405,34 @@ impl<S: BlockSource> Filesystem<S> {
     /// The caller counts the data blocks in `i_blocks`. Changes nothing when
     /// the tree needs a block and there is none.
     pub(crate) fn insert_extent(&mut self, inode: &mut Inode, extent: Extent) -> Result<(), Error> {
-        if extent.len <= extent.max_len() && self.append_extent(inode, extent)? {
+        self.insert_extents(inode, &[extent])
+    }
+
+    /// [`Filesystem::insert_extent`] for a hole that `new`, which are in
+    /// order and follow each other in the file, cover together.
+    pub(crate) fn insert_extents(
+        &mut self,
+        inode: &mut Inode,
+        new: &[Extent],
+    ) -> Result<(), Error> {
+        let (Some(first), Some(last)) = (new.first(), new.last()) else {
             return Ok(());
+        };
+        if let &[extent] = new {
+            if extent.len <= extent.max_len() && self.append_extent(inode, extent)? {
+                return Ok(());
+            }
         }
         let (mut extents, nodes) = self.load_extents(inode)?;
-        let at = extents.partition_point(|e| e.logical < extent.logical);
+        let at = extents.partition_point(|e| e.logical < first.logical);
         if extents
             .get(at)
-            .is_some_and(|next| next.logical < extent.end())
-            || at > 0 && extents[at - 1].end() > extent.logical
+            .is_some_and(|next| next.logical < last.end())
+            || at > 0 && extents[at - 1].end() > first.logical
         {
             return Err(Error::Corrupt("extent overlap"));
         }
-        let new: Vec<Extent> = pieces(extent).collect();
-        extents.splice(at..at, new);
+        extents.splice(at..at, new.iter().copied().flat_map(pieces));
         coalesce(&mut extents);
         self.store_extents(inode, &extents, nodes)
     }

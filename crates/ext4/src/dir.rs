@@ -18,8 +18,8 @@ pub(crate) const TAIL_FILE_TYPE: u8 = 0xDE;
 pub(crate) const ROOT_ENTRIES_AT: usize = 32;
 pub(crate) const NODE_ENTRIES_AT: usize = 8;
 pub(crate) const DX_ENTRY_LEN: usize = 8;
-/// The deepest htree, counted in index levels below the root, plus one.
-pub(crate) const MAX_LEVELS: usize = 3;
+/// The most index levels an htree has, the root's included.
+const MAX_LEVELS: usize = 3;
 
 /// What a lookup finds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -419,6 +419,12 @@ impl<S: BlockSource> Filesystem<S> {
         Ok(count)
     }
 
+    /// The most index levels an htree of this filesystem has, the root's
+    /// included.
+    pub(crate) fn max_levels(&self) -> usize {
+        MAX_LEVELS - usize::from(!self.sb.largedir)
+    }
+
     /// Checks a `dx_root` and returns its hash kind, depth below the root
     /// and entry count.
     pub(crate) fn dx_root(
@@ -438,13 +444,7 @@ impl<S: BlockSource> Filesystem<S> {
         }
         let kind = HashKind::from_version(info[4]).ok_or(Error::Corrupt("htree hash version"))?;
         let levels = info[6] as usize;
-        if levels
-            >= if self.sb.largedir {
-                MAX_LEVELS
-            } else {
-                MAX_LEVELS - 1
-            }
-        {
+        if levels >= self.max_levels() {
             return Err(Error::Corrupt("htree depth"));
         }
         Ok((kind, levels, self.dx_entries(dir, bytes, ROOT_ENTRIES_AT)?))

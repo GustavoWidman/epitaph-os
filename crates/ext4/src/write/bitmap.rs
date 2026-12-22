@@ -70,6 +70,35 @@ impl Runs {
     }
 }
 
+/// Allocations that fail on demand, for tests.
+#[cfg(feature = "craft")]
+impl<S: BlockSource> Filesystem<S> {
+    /// Lets `after` more allocations of blocks or an inode through, then
+    /// fails one with `NoSpace`. `None` calls that off. Returns whether the
+    /// failure asked for before is yet to come.
+    pub fn fail_allocation(&mut self, after: Option<u32>) -> bool {
+        let state = self.state.as_mut().expect("a mounted filesystem");
+        core::mem::replace(&mut state.allocations_left, after).is_some()
+    }
+
+    fn may_allocate(&mut self) -> Result<(), Error> {
+        let left = &mut self.state()?.allocations_left;
+        match left.take() {
+            Some(0) => return Err(Error::NoSpace),
+            Some(more) => *left = Some(more - 1),
+            None => {}
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(feature = "craft"))]
+impl<S: BlockSource> Filesystem<S> {
+    fn may_allocate(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
 impl<S: BlockSource> Filesystem<S> {
     /// Writes `g`'s counts, flags and unused count into group `group`'s
     /// descriptor and its checksum, and marks the group's bitmaps for their
@@ -320,6 +349,7 @@ impl<S: BlockSource> Filesystem<S> {
     /// free one at or after `goal` in its group, else the first free one of
     /// the next groups with any. `NoSpace` when there is none.
     pub(crate) fn alloc_blocks(&mut self, goal: u64, want: u64) -> Result<(u64, u64), Error> {
+        self.may_allocate()?;
         let want = want.max(1);
         let goal = goal.clamp(self.sb.first_data_block as u64, self.sb.blocks_count - 1);
         let goal_group = self.group_of(goal);
@@ -419,6 +449,7 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// Allocates an inode for a child of `parent`, a directory if `dir`.
     pub(crate) fn alloc_inode(&mut self, parent: u32, dir: bool) -> Result<u32, Error> {
+        self.may_allocate()?;
         if self.free_inodes == 0 {
             return Err(Error::NoSpace);
         }
