@@ -396,6 +396,21 @@ impl Machine {
     }
 }
 
+/// `name` of the TCP counters of `machine`.
+pub fn tcp_count(machine: &Machine, name: &str) -> u64 {
+    let read = |file: &str| must(fs::read_to_string(file), file);
+    let counters = machine.on(|| {
+        let own = "/proc/thread-self/net";
+        [format!("{own}/snmp"), format!("{own}/netstat")].map(|file| read(&file))
+    });
+    let lines: Vec<&str> = counters.iter().flat_map(|text| text.lines()).collect();
+    let value = lines.as_chunks::<2>().0.iter().find_map(|pair| {
+        let mut all = pair[0].split(' ').zip(pair[1].split(' '));
+        all.find(|(counter, _)| *counter == name)?.1.parse().ok()
+    });
+    value.unwrap_or_else(|| fail(format!("no counter {name}")))
+}
+
 /// The IPv6 addresses of one link and their full IFA_FLAGS.
 pub fn ipv6_addresses(machine: &Machine, name: &str) -> Vec<(Ipv6Addr, u32)> {
     let index = machine.index(name).to_ne_bytes();
