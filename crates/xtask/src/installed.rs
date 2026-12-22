@@ -2,9 +2,9 @@
 //! ESP and NixOS on ext4, whose store also has the generations that
 //! `tests/nixos/installed.nix` describes. See docs/installed.md.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::{env, fs};
 
 use crate::commands::{package, Flavor};
 use crate::disk::{add_esp, write_disk, write_file, Size, MIB};
@@ -38,8 +38,12 @@ pub(crate) fn disk_path(target: Target) -> PathBuf {
 pub(crate) fn build(target: Target, flavor: Flavor) -> Result<(), String> {
     let dir = build_dir(target).join("installed");
     let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).map_err(|err| format!("failed to make {}: {err}", dir.display()))?;
     let programs = dir.join("epitaph");
-    package(target, &[], flavor, &programs)?;
+    match env::var_os("EPITAPH_PACKAGE") {
+        Some(given) => copy(Path::new(&given), &programs)?,
+        None => package(target, &[], flavor, &programs)?,
+    }
     let mut modules = linux_modules::disk(target);
     modules.push("efivarfs");
     let modules = linux_modules::modules(target, &modules)?;
@@ -50,7 +54,7 @@ pub(crate) fn build(target: Target, flavor: Flavor) -> Result<(), String> {
         .map_err(|err| format!("failed to make {}: {err}", initrd.display()))?;
     // Another release, which works the same: nothing reads the last byte.
     let release = dir.join("release");
-    package(target, &[], flavor, &release)?;
+    copy(&programs, &release)?;
     for name in ["kernel.elf", "loader.efi", "lib/epitaph/init"] {
         let file = release.join(name);
         fs::read(&file)
@@ -149,6 +153,18 @@ pub(crate) fn build(target: Target, flavor: Flavor) -> Result<(), String> {
             (&loader, "/loader/loader.conf"),
         ],
     )
+}
+
+fn copy(from: &Path, to: &Path) -> Result<(), String> {
+    let status = Command::new("cp")
+        .arg("-R")
+        .args([from, to])
+        .status()
+        .map_err(|err| format!("failed to start cp: {err}"))?;
+    match status.success() {
+        true => Ok(()),
+        false => Err(format!("failed to copy {}", from.display())),
+    }
 }
 
 /// The store path of a copy of `dir`.
