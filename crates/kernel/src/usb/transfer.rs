@@ -181,6 +181,9 @@ impl Peripheral {
 
         self.host.disable(self.slot);
     }
+    /// Asks for the next report of `ep`. The caller keeps what it gets until
+    /// the report is there or the device is gone: the controller has the
+    /// address of its memory.
     pub(super) fn interrupt(&self, ep: Endpoint) -> Result<Report> {
         let mut pipe = self.pipe(ep.dci())?.lock();
         let memory = Shared::new(usize::from(pipe.packet))?;

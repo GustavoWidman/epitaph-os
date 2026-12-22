@@ -18,7 +18,10 @@ use ::usb::{
 };
 use alloc::{collections::VecDeque, vec};
 
-pub(crate) const TESTS: &[Test] = &[("keyboard", keyboard)];
+pub(crate) const TESTS: &[Test] = &[
+    ("keyboard", keyboard),
+    ("hid_without_input", hid_without_input),
+];
 
 const OPERATIONAL: usize = 0x40;
 const PROTOCOL: usize = 0x600;
@@ -512,6 +515,24 @@ fn keyboard() -> TestResult {
         check(machine.serve(Machine::is_heard(0)), "a report that stays")?;
     }
     Ok(())
+}
+
+/// The media keys of a keyboard, whose usages give no input device. The
+/// driver leaves the endpoint alone, as nobody would keep the memory for its
+/// reports.
+fn hid_without_input() -> TestResult {
+    const MEDIA_KEYS: &[u8] = &[
+        5, 12, 9, 1, 161, 1, 21, 0, 38, 255, 3, 25, 0, 42, 255, 3, 117, 16, 149, 1, 129, 0, 192,
+    ];
+    let gadget = Gadget::hid([0, 0], MEDIA_KEYS);
+    let mut machine = Machine::start([Some(gadget), None]).map_err(reason)?;
+    machine.serve(|_| true);
+    check(machine.bus.devices.len() == 1, "no device")?;
+    check(machine.bus.devices[0].hid.is_empty(), "an input device")?;
+    machine.report(0, &[0xe9, 0]);
+    sched::sleep(Duration::from_millis(20));
+    let has_it = !Machine::is_heard(0)(&machine.controller.lock());
+    check(has_it, "the device wrote to memory that is free")
 }
 
 fn reason(error: Error) -> &'static str {
