@@ -8,7 +8,9 @@ use cred::{Capability, Cred, Extent, IdKind, UserNs};
 use vfs::{Access, FdTable, MountNs, OpenFile, Result};
 use ::{cgroup::number as numeral, coredump::Filter, sched::Scheduling};
 
-use super::{memory::Sizes, mounts, thread, Dir, File as ProcFile, Link as ProcLink, Node};
+use super::{
+    memory::Sizes, mounts, text::Lines, thread, Dir, File as ProcFile, Link as ProcLink, Node,
+};
 use crate::{
     cgroup,
     fs::nameless,
@@ -564,7 +566,7 @@ pub(super) fn read(pid: Pid, file: File, view: &PidNs, opener: &Cred) -> Result<
             let sizes = mm(pid).map(|mm| Sizes::of(&mm)).unwrap_or_default();
             Ok(sizes.statm().into_bytes())
         }
-        File::Status => status(pid, view, &opener.user_ns).map(String::into_bytes),
+        File::Status => status(pid, view, &opener.user_ns),
         File::TimensOffsets => Ok(time_for_children(pid)?.offsets().into_bytes()),
         File::Timers => Ok(process(pid)?.show_timers().into_bytes()),
     }
@@ -843,7 +845,7 @@ fn stat(pid: Pid, scope: Scope, view: &PidNs) -> Result<String> {
 
 /// Like [`stat`], for a process that has ended too, without what went then.
 /// Users and groups go by the names that `names` has for them.
-fn status(pid: Pid, view: &PidNs, names: &UserNs) -> Result<String> {
+fn status(pid: Pid, view: &PidNs, names: &UserNs) -> Result<Vec<u8>> {
     let process = &process(pid)?;
     let own_task = process.thread(pid);
     let task = speaker(process, pid);
@@ -882,8 +884,19 @@ fn status(pid: Pid, view: &PidNs, names: &UserNs) -> Result<String> {
         let last = files.open_files().last().map_or(0, |(fd, _)| fd + 1);
         last.max(64)
     });
-    Ok(format!(
-        "Name:\t{}\n\
+    let mut out = Lines::default();
+    out.push("Name:\t");
+    // No name of a process makes a line of its own here.
+    for &byte in &comm(process, own_task.as_ref()) {
+        match byte {
+            b'\n' => out.push("\\n"),
+            b'\\' => out.push("\\\\"),
+            byte => out.push_bytes(&[byte]),
+        }
+    }
+    let _ = write!(
+        out,
+        "\n\
          {umask}\
          State:\t{}\n\
          Tgid:\t{}\n\
@@ -922,7 +935,6 @@ fn status(pid: Pid, view: &PidNs, names: &UserNs) -> Result<String> {
          Mems_allowed_list:\t0\n\
          voluntary_ctxt_switches:\t{}\n\
          nonvoluntary_ctxt_switches:\t{}\n",
-        String::from_utf8_lossy(&comm(process, own_task.as_ref())),
         thread::state(process, own_task.as_ref()).1,
         number(process, process.pid(), view),
         number(process, pid, view),
@@ -950,5 +962,6 @@ fn status(pid: Pid, view: &PidNs, names: &UserNs) -> Result<String> {
         thread.map_or(0, Thread::seccomp_filter_count),
         switches.voluntary,
         switches.involuntary,
-    ))
+    );
+    Ok(out.into_bytes())
 }
