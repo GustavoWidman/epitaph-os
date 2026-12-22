@@ -145,6 +145,7 @@ fn run(case: &str, disk: &str, seed: u64, steps: Option<usize>) {
         "hog" => hog(disk),
         "crowd" => crowd(disk),
         "streamed" => streamed(disk),
+        "killed" => killed(disk),
         _ => fail(format!("no case {case}")),
     }
 }
@@ -1116,6 +1117,97 @@ fn streamed(disk: &str) {
     is_over.store(1, Ordering::SeqCst);
     check("the other one", sys::wait(holder), 0);
     let _ = fs::remove_file(FILE);
+    area.off();
+}
+
+/// Processes are killed whose robust lists are in swap, while another takes
+/// all memory and most of the swap. The kernel reads the lists on their way
+/// out, for which it must find a page, and marks the futexes that they held.
+fn killed(disk: &str) {
+    const HOLDERS: usize = 256;
+    const AT_ONCE: usize = 32;
+    const OWNER_DIED: u32 = 0x4000_0000;
+    /// The head of a robust list, and its one entry.
+    #[repr(C)]
+    struct List {
+        first: u64,
+        futex_offset: i64,
+        pending: u64,
+        next: u64,
+    }
+    let area = Area::on(disk, 0);
+    must_lock();
+    let shared = Region::anonymous(1, memory::MAP_SHARED);
+    // SAFETY: the page is there until the case ends, and only used as this.
+    let futexes = unsafe { &*shared.at.cast::<[AtomicU32; HOLDERS]>() };
+    let mut me = 0;
+    let holders = [(); HOLDERS].map(|()| {
+        let holder = sys::spawn(|| {
+            end_with_parent();
+            unlock();
+            let region = private(1);
+            let list = region.at.cast::<List>();
+            let entry = list as u64 + std::mem::offset_of!(List, next) as u64;
+            // SAFETY: the page is this process's, and nothing else is in it.
+            unsafe {
+                list.write(List {
+                    first: entry,
+                    futex_offset: futexes[me].as_ptr() as i64 - entry as i64,
+                    pending: 0,
+                    next: list as u64,
+                });
+            }
+            let size = 24;
+            call(Sys::set_robust_list, [list as u64, size])
+                .unwrap_or_else(|errno| fail(format!("set_robust_list: {errno}")));
+            page_out(&region, 0..1);
+            let tid = call(Sys::gettid, [0; 6]).unwrap_or_default() as u32;
+            futexes[me].store(tid, Ordering::SeqCst);
+            loop {
+                std::thread::sleep(Duration::from_secs(60));
+            }
+        });
+        me += 1;
+        holder
+    });
+    while futexes.iter().any(|it| it.load(Ordering::SeqCst) == 0) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // It kills some for each tenth of the swap that it takes, so that they end
+    // while there is too little memory, however few CPUs there are.
+    let (all, tenth) = (
+        pages_of(memory()),
+        pages_of(meminfo("SwapTotal") * 1024 / 10),
+    );
+    let taker = sys::spawn(|| {
+        end_with_parent();
+        unlock();
+        let take = |pages| {
+            let more = private(pages);
+            fill(&more, 0..pages, 9);
+            std::mem::forget(more);
+        };
+        take(all / 4 * 3);
+        for some in holders.chunks(AT_ONCE) {
+            for &holder in some {
+                // SAFETY: a signal to a child of the parent, which has not
+                // reaped it.
+                unsafe { sys::kill(holder, SIGKILL) };
+            }
+            take(tenth);
+        }
+        loop {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    });
+    for holder in holders {
+        check("how a holder ended", sys::wait(holder), SIGKILL);
+    }
+    let left = futexes.each_ref().map(|it| it.load(Ordering::SeqCst));
+    check("the futexes", left, [OWNER_DIED; HOLDERS]);
+    // SAFETY: as above.
+    unsafe { sys::kill(taker, SIGKILL) };
+    sys::wait(taker);
     area.off();
 }
 
