@@ -153,13 +153,17 @@ impl<F: Files> Manager<F> {
     pub(super) fn forget(&mut self, gone: &BTreeSet<UnitId>) {
         self.references.retain(|(unit, _), _| !gone.contains(unit));
         let mut others = BTreeSet::new();
+        let mut called = Vec::new();
         for &unit in gone {
             // What only they needed goes with them.
             for name in self.units[unit].unit.deps.values().flatten() {
                 self.suspects.extend(self.names.get(name));
             }
-            let edges = std::mem::take(&mut self.units[unit].edges);
+            let entry = &mut self.units[unit];
+            let edges = std::mem::take(&mut entry.edges);
+            let names = std::mem::take(&mut entry.names);
             others.extend(edges.into_values().flatten());
+            called.extend(names.into_iter().map(|name| (name, unit)));
         }
         for &unit in gone {
             others.remove(&unit);
@@ -172,7 +176,12 @@ impl<F: Files> Manager<F> {
             }
             self.unit_changed(unit);
         }
-        self.names.retain(|_, known| !gone.contains(known));
+        for (name, unit) in called {
+            // Another may have the name by now.
+            if self.names.get(&name) == Some(&unit) {
+                self.names.remove(&name);
+            }
+        }
         self.retired.extend(gone);
         self.hush(gone);
     }
