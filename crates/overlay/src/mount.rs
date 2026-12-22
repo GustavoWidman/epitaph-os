@@ -190,7 +190,7 @@ impl Overlay {
             sources,
             numbers,
             // Who may read and search everything needs no check.
-            mounter: match asked.own_rights || cred.capable(Capability::DacOverride) {
+            mounter: match cred.capable(Capability::DacOverride) {
                 true => None,
                 false => Some(cred.clone()),
             },
