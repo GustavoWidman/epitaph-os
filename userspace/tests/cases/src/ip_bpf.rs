@@ -33,9 +33,15 @@ pub fn instruction(code: u8, to: u8, from: u8, offset: i16, value: i32) -> [u8; 
 }
 
 pub fn load(program: &[[u8; 8]]) -> Result<i32, i32> {
+    load_for(8, 0, program)
+}
+
+/// Loads a program of `kind` that is meant for `hook`.
+pub fn load_for(kind: u32, hook: u32, program: &[[u8; 8]]) -> Result<i32, i32> {
     let license = text("GPL");
     let mut attributes = [0; 36];
-    attributes[0] = 8;
+    attributes[0] = kind;
+    attributes[17] = hook;
     attributes[1] = program.len() as u32;
     put(&mut attributes, 8, program.as_ptr() as u64);
     put(&mut attributes, 16, at(&license));
@@ -45,8 +51,12 @@ pub fn load(program: &[[u8; 8]]) -> Result<i32, i32> {
 }
 
 pub fn map(kind: u32, key: u32, limit: u32) -> Result<i32, i32> {
+    map_with(kind, key, limit, u32::from(kind == TRIE))
+}
+
+pub fn map_with(kind: u32, key: u32, limit: u32, flags: u32) -> Result<i32, i32> {
     let mut a = [0; 36];
-    a[..5].copy_from_slice(&[kind, key, 8, limit, u32::from(kind == TRIE)]);
+    a[..5].copy_from_slice(&[kind, key, 8, limit, flags]);
     a[7] = u32::from_ne_bytes(*b"test");
     bpf(0, &mut a).map(|n| n as i32)
 }
