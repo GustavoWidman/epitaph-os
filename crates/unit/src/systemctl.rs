@@ -988,7 +988,12 @@ impl Query {
     }
 
     fn list_jobs<F: Files>(&self, manager: &mut Manager<F>) -> Reply {
-        let jobs = manager.jobs();
+        let mut jobs = manager.jobs();
+        let queued = jobs.len();
+        jobs.retain(|job| {
+            let mut globs = self.patterns.iter();
+            self.patterns.is_empty() || globs.any(|glob| matches(glob, job.unit.as_str()))
+        });
         let legend = self.options.legend();
         let mut out = String::new();
         if !jobs.is_empty() {
@@ -1009,7 +1014,10 @@ impl Query {
                 let _ = writeln!(out, "\n{} jobs listed.", jobs.len());
             }
         } else if legend {
-            out.push_str("No jobs running.\n");
+            out.push_str(match queued {
+                0 => "No jobs running.\n",
+                _ => "No jobs listed.\n",
+            });
         }
         Reply {
             out,
