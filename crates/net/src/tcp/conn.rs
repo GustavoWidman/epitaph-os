@@ -46,6 +46,49 @@ const DEFAULT_MSS_V6: usize = 1220;
 /// The timestamp option's length on every segment.
 const TIMESTAMP_LEN: usize = 12;
 
+/// What the last recovery took from the congestion window, for when the peer
+/// says that nothing was lost.
+#[derive(Clone, Copy)]
+struct Undo {
+    /// The window before it, or zero if there is nothing to take back.
+    cwnd: u32,
+    ssthresh: u32,
+    una: Seq,
+    /// Bytes that went out again of which the peer did not say yet that it had
+    /// them already. Repeats of an earlier recovery that lie past `una` count
+    /// too, as what the peer says of them looks the same.
+    repeated: u32,
+}
+
+impl Undo {
+    const NOTHING: Undo = Undo {
+        cwnd: 0,
+        ssthresh: 0,
+        una: Seq(0),
+        repeated: 0,
+    };
+
+    /// A FIN alone counts as a byte, of which the peer never says that it had
+    /// it, so what was sent again with it stays.
+    fn sent_again(&mut self, length: usize) {
+        self.repeated = self.repeated.saturating_add(length.max(1) as u32);
+    }
+
+    /// The peer had `start..end` already.
+    fn was_needless(&mut self, start: Seq, end: Seq) {
+        let length = end.since(start) as u32;
+        // Of a recovery before the last one it says nothing about that.
+        if end > self.una && length <= self.repeated {
+            self.repeated -= length;
+        }
+    }
+
+    /// Whether the peer had all that was sent again, which may be nothing.
+    fn is_due(&self) -> bool {
+        self.cwnd > 0 && self.repeated == 0
+    }
+}
+
 pub struct Connection {
     pub config: Config,
     local: SocketAddr,
@@ -112,6 +155,7 @@ pub struct Connection {
     recovery: Option<Seq>,
     /// A timeout found that loss.
     loss: bool,
+    undo: Undo,
     /// What is lost goes out once even if the congestion window has no room.
     repeats_now: bool,
     /// Without SACK, how many segments arrived past a gap.
@@ -230,6 +274,7 @@ impl Connection {
             cwnd: INITIAL_WINDOW * default_mss(remote),
             ssthresh: usize::MAX,
             recovery: None,
+            undo: Undo::NOTHING,
             loss: false,
             repeats_now: false,
             dupacks: 0,
@@ -1237,6 +1282,9 @@ impl Connection {
             }
         }
         if self.sack {
+            if self.undo.is_due() && !self.flight.has_lost() {
+                self.take_back();
+            }
             self.find_lost(now);
         }
         Some(events)
@@ -1259,14 +1307,36 @@ impl Connection {
             let is_part = |(from, to)| from <= left && right <= to;
             if left < right && (left < ack || others.next().is_some_and(is_part)) {
                 blocks.next();
-                if !self.loss {
-                    self.flight.was_needless(right.since(left));
-                }
+                self.was_needless(left, right);
             }
         }
         let (una, max) = (self.snd_una.max(ack), self.snd_max);
         let blocks = blocks.filter(|&(left, right)| left < right && right <= max);
         self.flight.acknowledged(now, una, blocks, echoed);
+    }
+
+    /// The peer had `start..end` already that came again.
+    fn was_needless(&mut self, start: Seq, end: Seq) {
+        if !self.loss {
+            self.flight.was_needless(end.since(start));
+        }
+        self.undo.was_needless(start, end);
+    }
+
+    /// Ends a recovery that was for nothing, or makes up for it if it ended
+    /// already, as Linux's `tcp_try_undo_dsack` does.
+    #[cold]
+    fn take_back(&mut self) {
+        let undo = core::mem::replace(&mut self.undo, Undo::NOTHING);
+        self.cwnd = self.cwnd.max(undo.cwnd as usize);
+        let ssthresh = match undo.ssthresh {
+            u32::MAX => usize::MAX,
+            ssthresh => ssthresh as usize,
+        };
+        self.ssthresh = self.ssthresh.max(ssthresh);
+        self.recovery = None;
+        self.loss = false;
+        self.repeats_now = false;
     }
 
     /// Whether `segment` says what window there is, rather than what there was
@@ -1356,6 +1426,14 @@ impl Connection {
     /// Begins to make good a loss, unless it is one of those that were found
     /// already.
     fn recover(&mut self) {
+        if self.recovery.is_none() {
+            self.undo = Undo {
+                cwnd: self.cwnd.try_into().unwrap_or(u32::MAX),
+                ssthresh: self.ssthresh.try_into().unwrap_or(u32::MAX),
+                una: self.snd_una,
+                repeated: self.flight.repeated_ahead() as u32,
+            };
+        }
         let flight = self.snd_max.since(self.snd_una);
         self.ssthresh = (flight / 2).max(2 * self.mss);
         self.recovery = Some(self.snd_max);
@@ -1433,6 +1511,7 @@ impl Connection {
             flags = flags | Flags::FIN;
         }
         self.transmit(now, start, flags, payload, out);
+        self.undo.sent_again(length);
         if start == self.snd_una {
             self.rto_at = Some(now + self.rto());
         }
@@ -2032,7 +2111,7 @@ fn default_mss(remote: SocketAddr) -> usize {
 mod tests {
     use super::*;
     use crate::Packet;
-    use alloc::{vec, vec::Vec};
+    use alloc::{collections::BTreeMap, vec, vec::Vec};
 
     fn segment(packet: Packet) -> Segment {
         Segment::parse(&ip::parse(packet).unwrap()).unwrap()
@@ -2540,6 +2619,220 @@ mod tests {
             tx.input(LATER, &answer, &mut wire);
         }
         assert_eq!(segment(wire.swap_remove(0)).seq(), sent[2].seq());
+    }
+
+    /// Has `rx` take `segments` and `tx` its answers, and returns what that
+    /// sends.
+    fn pass(tx: &mut Connection, rx: &mut Connection, segments: &[Segment]) -> Vec<Segment> {
+        let mut wire = Vec::new();
+        for answer in answers(rx, LATER, segments) {
+            tx.input(LATER, &answer, &mut wire);
+        }
+        wire.into_iter().map(segment).collect()
+    }
+
+    #[test]
+    fn a_needless_recovery_is_taken_back() {
+        for ends_before in [false, true] {
+            let (mut tx, mut rx) = connected(Config::default());
+            let sent = stream(&mut tx, 10);
+            let before = (tx.cwnd, tx.ssthresh);
+            let last = usize::from(ends_before);
+            let repeats = pass(&mut tx, &mut rx, &sent[1..9 + last]);
+            assert_eq!(repeats.len(), 1);
+            assert_eq!(tx.cwnd, 5 * tx.mss());
+            pass(&mut tx, &mut rx, &sent[..1]);
+            assert_eq!(tx.recovery.is_none(), ends_before);
+            assert!(tx.cwnd < before.0);
+            pass(&mut tx, &mut rx, &repeats);
+            assert!(tx.cwnd >= before.0);
+            assert_eq!((tx.ssthresh, tx.recovery), (before.1, None));
+            assert_eq!(tx.undo.cwnd, 0);
+        }
+    }
+
+    #[test]
+    fn a_recovery_that_made_good_a_loss_stays() {
+        let (mut tx, mut rx) = connected(Config::default());
+        let sent = stream(&mut tx, 10);
+        let mut arrived = vec![sent[1].clone()];
+        arrived.extend_from_slice(&sent[3..]);
+        let repeats = pass(&mut tx, &mut rx, &arrived);
+        assert_eq!(repeats.len(), 2);
+        // The first was lost, and the third came late.
+        pass(&mut tx, &mut rx, &sent[2..3]);
+        pass(&mut tx, &mut rx, &repeats);
+        assert_eq!((tx.recovery, tx.cwnd), (None, tx.ssthresh));
+        assert_eq!(tx.undo.repeated as usize, tx.mss());
+        // What is said of the last recovery is not about the next.
+        let sent = {
+            tx.write(&vec![42; 5 * tx.mss()], false);
+            let mut wire = Vec::new();
+            tx.output(LATER, &mut wire);
+            wire.into_iter().map(segment).collect::<Vec<_>>()
+        };
+        tx.recover();
+        tx.undo.sent_again(tx.mss());
+        let (start, end) = (repeats[0].seq(), repeats[0].seq() + repeats[0].len());
+        tx.was_needless(start, end);
+        assert!(!tx.undo.is_due());
+        assert_eq!(sent.len(), 5);
+    }
+
+    #[test]
+    fn a_recovery_stays_while_a_loss_waits_for_room() {
+        let (mut tx, mut rx) = connected(Config::default());
+        let sent = burst(&mut tx, 20);
+        let mut arrived = vec![sent[1].clone()];
+        arrived.extend_from_slice(&sent[3..5]);
+        let repeats = pass(&mut tx, &mut rx, &arrived);
+        assert_eq!(repeats.len(), 1);
+        // The first came late, and the third has not gone out again.
+        pass(&mut tx, &mut rx, &[sent[0].clone(), repeats[0].clone()]);
+        assert!(tx.undo.is_due());
+        assert_eq!(tx.flight.lost(), tx.mss());
+        assert!(tx.recovery.is_some());
+        assert_eq!(tx.cwnd, 10 * tx.mss());
+    }
+
+    #[test]
+    fn a_needless_timeout_is_taken_back() {
+        let (mut tx, mut rx) = connected(Config::default());
+        let sent = stream(&mut tx, 3);
+        let before = (tx.cwnd, tx.ssthresh);
+        let mut wire = Vec::new();
+        tx.on_timer(tx.rto_at.unwrap(), &mut wire);
+        assert!(tx.loss);
+        assert_eq!(tx.cwnd, tx.mss());
+        let repeats: Vec<_> = wire.drain(..).map(segment).collect();
+        assert_eq!(repeats.len(), 1);
+        // The second arrives before it goes out again, so only the first and
+        // what followed it came twice.
+        let mut more = pass(&mut tx, &mut rx, &sent);
+        more.splice(0..0, repeats);
+        pass(&mut tx, &mut rx, &more);
+        assert!(tx.cwnd >= before.0);
+        assert_eq!((tx.ssthresh, tx.recovery, tx.loss), (before.1, None, false));
+    }
+
+    #[test]
+    fn a_timeout_in_a_recovery_takes_back_both() {
+        let (mut tx, mut rx) = connected(Config::default());
+        let sent = stream(&mut tx, 10);
+        let before = (tx.cwnd, tx.ssthresh);
+        let mut repeats = pass(&mut tx, &mut rx, &sent[1..9]);
+        let mut wire = Vec::new();
+        tx.on_timer(tx.rto_at.unwrap(), &mut wire);
+        assert!(tx.loss && tx.recovery.is_some());
+        repeats.extend(wire.into_iter().map(segment));
+        assert_eq!(repeats.len(), 2);
+        // The last goes out again before it arrives.
+        repeats.extend(pass(&mut tx, &mut rx, &sent[..1]));
+        assert_eq!(repeats.len(), 3);
+        pass(&mut tx, &mut rx, &sent[9..]);
+        pass(&mut tx, &mut rx, &repeats);
+        assert!(tx.cwnd >= before.0);
+        assert_eq!((tx.ssthresh, tx.recovery, tx.loss), (before.1, None, false));
+    }
+
+    #[test]
+    fn nothing_is_left_of_a_timeout_that_is_taken_back() {
+        let (mut tx, _) = connected(Config::default());
+        stream(&mut tx, 3);
+        tx.on_timer(tx.rto_at.unwrap(), &mut Vec::new());
+        tx.take_back();
+        assert_eq!((tx.recovery, tx.loss, tx.repeats_now), (None, false, false));
+    }
+
+    /// Over a link that loses some segments and holds others back, a recovery is
+    /// only taken back when each segment that it sent again arrived twice.
+    #[test]
+    fn a_loss_is_never_taken_back() {
+        let mut random = 7u64;
+        let mut one_of = |count: u64| {
+            random = random.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+            (random >> 33).is_multiple_of(count)
+        };
+        let (mut tx, mut rx) = connected(Config::default());
+        // What is on its way to each end, with the millisecond it arrives in.
+        let (mut data, mut acks) = (Vec::new(), Vec::new());
+        // How often each segment arrived.
+        let mut copies = BTreeMap::new();
+        let mut sent = Seq(0);
+        // What the last recovery sent again, and which one that is.
+        let (mut again, mut last) = (Vec::new(), None);
+        let (mut taken_back, mut kept) = (0, 0);
+        for tick in 1..6_000u64 {
+            let now = Instant(tick * 1_000_000);
+            let arrived = acks.extract_if(.., |(due, _): &mut (u64, Segment)| *due <= tick);
+            let arrived: Vec<_> = arrived.map(|(_, answer)| Some(answer)).collect();
+            for answer in arrived.into_iter().chain([None]) {
+                let mut wire = Vec::new();
+                let had = tx.undo.cwnd > 0;
+                match answer {
+                    Some(answer) => drop(tx.input(now, &answer, &mut wire)),
+                    None => {
+                        if tx.deadline().is_some_and(|due| due <= now) {
+                            tx.on_timer(now, &mut wire);
+                        }
+                        // Whole segments, which go out again as they were.
+                        let count = (tx.send_space() / tx.mss()).min(20);
+                        tx.write(&vec![42; count * tx.mss()], false);
+                        tx.output(now, &mut wire);
+                    }
+                }
+                if had && tx.undo.cwnd == 0 {
+                    taken_back += 1;
+                    for seq in &again {
+                        let repeats = again.iter().filter(|other| *other == seq).count();
+                        assert!(copies[seq] > repeats, "{seq} was lost");
+                    }
+                }
+                let which = tx.recovery.map(|end| (tx.undo.una, end));
+                if which.is_some() && which != last {
+                    kept += usize::from(had && tx.undo.cwnd > 0);
+                    last = which;
+                    again.clear();
+                }
+                let segments = wire.into_iter().map(segment);
+                for segment in segments.filter(|segment| !segment.is_empty()) {
+                    if segment.seq() < sent {
+                        again.push(segment.seq().0);
+                    }
+                    sent = sent.max(segment.seq() + segment.len());
+                    let late = if one_of(40) { 15 } else { 0 };
+                    if !one_of(100) {
+                        data.push((tick + 5 + late, segment));
+                    }
+                }
+            }
+            let mut answers = Vec::new();
+            let arrived = data.extract_if(.., |(due, _)| *due <= tick);
+            for (_, segment) in arrived.collect::<Vec<_>>() {
+                *copies.entry(segment.seq().0).or_insert(0) += 1;
+                rx.input(now, &segment, &mut answers);
+            }
+            while rx.read(usize::MAX).is_some() {}
+            rx.output(now, &mut answers);
+            acks.extend(
+                answers
+                    .into_iter()
+                    .map(|answer| (tick + 5, segment(answer))),
+            );
+        }
+        assert!(taken_back > 10 && kept > 100, "{taken_back} {kept}");
+    }
+
+    #[test]
+    fn a_fin_that_goes_out_again_takes_nothing_back() {
+        let (mut tx, _) = connected(Config::default());
+        let mut wire = Vec::new();
+        tx.close(LATER, &mut wire);
+        assert!(segment(wire.pop().unwrap()).has(Flags::FIN));
+        tx.on_timer(tx.rto_at.unwrap(), &mut wire);
+        let fin = segment(wire.pop().unwrap());
+        assert!(fin.has(Flags::FIN) && fin.payload.is_empty());
+        assert!(tx.loss && !tx.undo.is_due());
     }
 
     #[test]

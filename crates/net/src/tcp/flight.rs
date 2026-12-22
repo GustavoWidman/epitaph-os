@@ -189,6 +189,19 @@ impl Flight {
         self.min_rtt.map(|(rtt, _)| rtt)
     }
 
+    /// Bytes past the first that is not acknowledged that were sent again.
+    pub fn repeated_ahead(&self) -> usize {
+        let mut start = self.una;
+        let mut sum = 0;
+        for record in (0..).map_while(|index| self.records.get(index)) {
+            if record.is_repeat {
+                sum += record.end.since(start);
+            }
+            start = record.end;
+        }
+        sum
+    }
+
     /// The memory that the records take.
     pub fn memory(&self) -> usize {
         self.records.len() * size_of::<Record>()
