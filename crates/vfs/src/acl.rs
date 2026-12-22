@@ -427,8 +427,11 @@ impl Path {
             .map(|entries| entries.into_acl(stored))
             .transpose()?;
         let keeps_group_id = meta.may_set_group_id(cred);
-        self.inode()
-            .set_acl(kind, acl.map(Arc::new), keeps_group_id)?;
+        {
+            let _changing = self.start_change()?;
+            self.inode()
+                .set_acl(kind, acl.map(Arc::new), keeps_group_id)?;
+        }
         self.tell(WatchMask::IN_ATTRIB);
         Ok(())
     }

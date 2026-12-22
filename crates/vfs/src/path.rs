@@ -9,7 +9,6 @@ use cred::{Capability, Cred, UserNs};
 use landlock::Fs;
 use spin::{Mutex, Once};
 
-use crate::access::remove_file_caps;
 use crate::cpus::{self, Apart, Heat};
 use crate::dentry::Dentry;
 use crate::hold::Hold;
@@ -21,6 +20,19 @@ use crate::{
     Access, Dev, Errno, FileSystem, FileType, FileUsage, Inode, Metadata, MountFlags, Result,
     SetAttr, TimeSet, PATH_MAX, S_ISGID,
 };
+
+/// A change on its way in a filesystem, which does not freeze before the end
+/// of it.
+pub struct Changing<'a> {
+    filesystem: &'a dyn FileSystem,
+    started: usize,
+}
+
+impl Drop for Changing<'_> {
+    fn drop(&mut self) {
+        self.filesystem.end_change(self.started);
+    }
+}
 
 /// A location in the tree: a dentry as seen through a mount.
 #[derive(Clone)]
@@ -150,6 +162,15 @@ impl Path {
     /// through.
     pub fn filesystem_read_only(&self) -> bool {
         self.mount.fs.read_only()
+    }
+
+    /// [`FileSystem::start_change`] for the filesystem the location is in.
+    pub fn start_change(&self) -> Result<Changing<'_>> {
+        let filesystem = &**self.filesystem();
+        Ok(Changing {
+            started: filesystem.start_change()?,
+            filesystem,
+        })
     }
 
     /// Counts the file as open for writing, until [`Path::stop_writing`]:
@@ -462,7 +483,10 @@ impl Path {
                 return Err(Errno::EPERM);
             }
         }
-        self.inode().setattr(attr)?;
+        {
+            let _changing = self.start_change()?;
+            self.inode().setattr(attr)?;
+        }
         if let Some(event) = event_of(attr) {
             self.tell(event);
         }
@@ -534,7 +558,7 @@ impl Path {
                 }
                 attr.perm = Some(meta.perm & !bits);
             }
-            remove_file_caps(&**self.inode())?;
+            self.remove_file_caps()?;
         }
         self.change(&attr)
     }

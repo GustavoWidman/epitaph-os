@@ -49,7 +49,10 @@ impl Path {
         if (old ^ flags) & PROTECTED != 0 {
             cred.require(Capability::LinuxImmutable)?;
         }
-        self.inode().set_file_flags(flags)?;
+        {
+            let _changing = self.start_change()?;
+            self.inode().set_file_flags(flags)?;
+        }
         self.tell(WatchMask::IN_ATTRIB);
         Ok(())
     }

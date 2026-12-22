@@ -72,7 +72,7 @@ pub use self::mount_ns::{MountNs, NewMount};
 pub use self::names::{init as init_names, Known};
 pub use self::page::{Page, PAGE_SIZE};
 pub use self::page_index::{PageMap, PageSet};
-pub use self::path::{FsContext, Path, PeerGroups, Running};
+pub use self::path::{Changing, FsContext, Path, PeerGroups, Running};
 pub use self::propagation::Propagation;
 pub use self::shared_dirs::{
     PROTECTED_FIFOS, PROTECTED_HARDLINKS, PROTECTED_REGULAR, PROTECTED_SYMLINKS,

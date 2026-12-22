@@ -92,6 +92,7 @@ use super::{
 };
 
 mod fiemap;
+mod freeze;
 mod shift;
 mod trim;
 pub use fiemap::{fiemap, swap_runs};
@@ -441,6 +442,8 @@ struct Shared {
     /// One commit, checkpoint or step of a trim on its way to the disk at a
     /// time.
     committing: Mutex<()>,
+    /// Whether the filesystem takes changes; see [`Shared::freeze`].
+    freezing: freeze::Freezing,
     /// How many wait to commit, which a trim lets go first.
     commits_waiting: AtomicUsize,
     /// `discard`: commits tell the disk which blocks they freed.
@@ -583,7 +586,7 @@ impl Shared {
 
     /// [`Shared::commit_through`] for a caller that holds `committing`.
     fn commit_in_turn(&self, sequence: Option<u32>) -> Result<bool, Errno> {
-        if !self.fs.read().writable() {
+        if self.freezing.is_frozen() || !self.fs.read().writable() {
             return Ok(false);
         }
         if let Some(sequence) = sequence {
@@ -1259,7 +1262,8 @@ pub fn mount_with(
         let mut mounted = MOUNTED.lock();
         mounted.retain(|shared| shared.strong_count() > 0);
         mounted.iter().filter_map(Weak::upgrade).find(|shared| {
-            Arc::ptr_eq(&shared.device, &device) && shared.mounts.load(Ordering::Relaxed) > 0
+            let in_use = shared.mounts.load(Ordering::Relaxed) > 0 || shared.freezing.is_frozen();
+            Arc::ptr_eq(&shared.device, &device) && in_use
         })
     };
     if let Some(shared) = existing {
@@ -1267,6 +1271,7 @@ pub fn mount_with(
             return Err(Errno::EBUSY);
         }
         shared.mounts.fetch_add(1, Ordering::Relaxed);
+        shared.is_mounted_again();
         let root = Node::get(&shared, ROOT_INO).map_err(report)?;
         return Ok(Arc::new(Ext4Fs { shared, root }));
     }
@@ -1393,6 +1398,7 @@ fn start(
         read_only: AtomicBool::new(read_only),
         changes: RwLock::new(()),
         committing: Mutex::new(()),
+        freezing: freeze::Freezing::new(),
         commits_waiting: AtomicUsize::new(0),
         discard: AtomicBool::new(false),
         noload: options.noload,
@@ -1693,8 +1699,29 @@ impl FileSystem for Ext4Fs {
         self.shared.trim(range)
     }
 
+    fn start_change(&self) -> vfs::Result<usize> {
+        self.shared.start_outer_change()
+    }
+
+    fn end_change(&self, started: usize) {
+        self.shared.end_outer_change(started);
+    }
+
+    fn freeze(&self) -> vfs::Result<()> {
+        self.shared.freeze()
+    }
+
+    fn thaw(&self) -> vfs::Result<()> {
+        self.shared.thaw()
+    }
+
     fn remount(&self, read_only: bool) -> vfs::Result<()> {
         let shared = &self.shared;
+        // A freeze looks at `read_only` too, and lets the disk alone after.
+        let _still = shared.freezing.hold_still();
+        if shared.freezing.is_frozen() {
+            return Err(Errno::EBUSY);
+        }
         if read_only == shared.read_only.load(Ordering::Relaxed) {
             return Ok(());
         }
@@ -1732,7 +1759,8 @@ impl FileSystem for Ext4Fs {
     }
 
     fn unmounted(&self) {
-        if self.shared.mounts.fetch_sub(1, Ordering::AcqRel) == 1 {
+        let last = self.shared.mounts.fetch_sub(1, Ordering::AcqRel) == 1;
+        if last && !self.shared.outlives_mounts() {
             self.shared.shut_down();
             self.shared.claim.lock().take();
         }
@@ -2357,7 +2385,10 @@ impl Node {
 
     /// Writes `buf` through the cache and back to the disk.
     fn write_through_cache(&self, at: WriteAt, buf: &[u8]) -> Result<(usize, u64), Errno> {
-        let written = self.write_at(at, buf)?;
+        let written = self.write_to_pages(at, buf.len(), &mut |done, dst| {
+            dst.copy_from_slice(&buf[done..done + dst.len()]);
+            Ok(dst.len())
+        })?;
         self.write_back()?;
         Ok(written)
     }
@@ -3211,6 +3242,158 @@ impl Node {
         Some(direct)
     }
 
+    /// Writes `len` bytes that `fill` makes to the file's pages.
+    fn write_to_pages(
+        &self,
+        at: WriteAt,
+        len: usize,
+        fill: &mut dyn FnMut(usize, &mut [u8]) -> vfs::Result<usize>,
+    ) -> vfs::Result<(usize, u64)> {
+        self.changeable()?;
+        if !sched::may_wait() && (self.raw.lock().is_inline() || self.shared.throttles()) {
+            return Err(Errno::EAGAIN);
+        }
+        self.shared.throttle(self, len.div_ceil(PAGE_SIZE));
+        let _io = self.changing()?;
+        let offset = match at {
+            WriteAt::Offset(offset) => offset,
+            WriteAt::End => self.size(),
+        };
+        if len == 0 {
+            return Ok((0, offset));
+        }
+        let end = offset
+            .checked_add(len as u64)
+            .filter(|&end| end <= self.max_file())
+            .ok_or(Errno::EFBIG)?;
+        self.uninline()?;
+        let old_size = self.size();
+        let _held = self.hold_stores(old_size..end);
+        if offset > old_size {
+            self.zero_in_page(old_size, offset.min(old_size.next_multiple_of(PAGE)))?;
+        }
+        let (first, last) = (offset / PAGE, (end - 1) / PAGE);
+        let bs = self.shared.block_size;
+        let reserved = self.delay(offset / bs..end.div_ceil(bs))?;
+        // The pages are held until they are dirty, so reclaim cannot drop
+        // them in between, and filled before the size covers them, so a
+        // reader never sees a page this write has not reached.
+        let mut pages = Vec::with_capacity((last + 1 - first) as usize);
+        let mut written = 0;
+        let mut row = Row::default();
+        let result = (|| {
+            for index in first..=last {
+                let start = index * PAGE;
+                let from = offset.max(start);
+                let to = end.min(start + PAGE);
+                let (at, want) = ((from - offset) as usize, (to - from) as usize);
+                if want == PAGE_SIZE && matches!(self.pages.get(index), Lookup::Absent) {
+                    // A page the write covers whole is filled before it
+                    // enters the cache, with no zeroes first.
+                    let fresh = memory::patiently(|| row.page(index, last + 1))?;
+                    let fresh = Arc::new(fresh);
+                    let whole = 0..PAGE_SIZE;
+                    if contents::fill(&fresh, whole.clone(), |bytes| fill(at, bytes))? < PAGE_SIZE {
+                        return Ok(());
+                    }
+                    let page = if self.pages.insert(index, fresh.clone()) {
+                        fresh
+                    } else {
+                        let cached = self.pages.get_or_zero(index)?;
+                        contents::fill(&cached, whole.clone(), |bytes| {
+                            bytes.copy_from_slice(contents::bytes(&fresh, whole))
+                        });
+                        cached
+                    };
+                    pages.push(page);
+                    written = at + want;
+                    continue;
+                }
+                let page = if want == PAGE_SIZE || start >= old_size {
+                    memory::patiently(|| self.pages.get_or_zero(index))?
+                } else {
+                    self.page(index, index..last + 1)?
+                };
+                let start = (from - start) as usize;
+                let filled =
+                    contents::fill(&page, start..start + want, |bytes| fill(at, bytes))?.min(want);
+                pages.push(page);
+                written = at + filled;
+                if filled < want {
+                    return Ok(());
+                }
+            }
+            Ok(())
+        })();
+        let end = offset + written as u64;
+        // Pages past what the write reached keep no reservation it made.
+        let reached = if written == 0 {
+            offset / bs
+        } else {
+            end.div_ceil(bs)
+        };
+        self.forget_reserved(&reserved, reached);
+        if written == 0 {
+            result?;
+            return Err(Errno::EFAULT);
+        }
+        // The size first: a writeback leaves out dirty pages past it.
+        self.size.fetch_max(end, Ordering::AcqRel);
+        self.modified();
+        self.mark_dirty(offset / bs..reached);
+        Ok((written, end))
+    }
+
+    /// Starts a direct write to blocks that the file has, or to whole pages
+    /// of holes. `None` for one that has to go another way.
+    fn write_to_blocks(
+        &self,
+        offset: u64,
+        len: usize,
+        fill: &mut dyn FnMut(&mut [u8]) -> vfs::Result<()>,
+    ) -> vfs::Result<Option<Box<dyn DirectIo>>> {
+        self.changeable()?;
+        let Some(end) = offset.checked_add(len as u64) else {
+            return Err(Errno::EFBIG);
+        };
+        if len == 0 || end > self.size() {
+            return Ok(None);
+        }
+        // Before the lock, as it may fault on a mapping of this very file.
+        let mut bounce = Bounce::new(len)?;
+        fill(bounce.bytes_mut())?;
+        let _io = self.steady()?;
+        let raw = self.raw();
+        let replaces = !raw.is_inline() && end <= raw.size.min(self.size());
+        let pages = offset / PAGE..end.div_ceil(PAGE);
+        if !replaces || self.pages.holds_any(pages.clone()) {
+            return Ok(None);
+        }
+        let mut batch = Batch::new(&self.shared.device);
+        let written_before = self.each_run(offset, len, |pos, sector, len| {
+            let Some(sector) = sector else {
+                return Ok(false);
+            };
+            bounce.push(&mut batch, Op::Write, sector, pos, len)?;
+            Ok(true)
+        })?;
+        if written_before {
+            return Ok(self.send_write(batch, bounce, pages, Vec::new(), len));
+        }
+        drop(batch);
+        let is_whole = offset.is_multiple_of(PAGE) && end.is_multiple_of(PAGE);
+        match is_whole && sched::may_wait() {
+            true => self.send_to_holes(bounce, offset),
+            false => Ok(None),
+        }
+    }
+
+    /// Whether direct transfers are on their way, or writes among them that
+    /// ended have blocks to be marked written.
+    fn has_direct(&self) -> bool {
+        self.direct.load(Ordering::Acquire) != 0 || !self.landings.lock().is_empty()
+    }
+
     /// Counts one direct transfer as over.
     fn direct_over(&self) {
         if self.direct.fetch_sub(1, Ordering::AcqRel) == 1 {
@@ -3440,6 +3623,7 @@ impl Inode for Node {
     }
 
     fn set_file_flags(&self, flags: u32) -> vfs::Result<()> {
+        let _changing = self.shared.start_change()?;
         self.shared.writable()?;
         let _io = self.alone();
         let mut fs = self.shared.fs.write();
@@ -3485,6 +3669,9 @@ impl Inode for Node {
                 return;
             }
         }
+        let Some(_changing) = self.shared.try_change() else {
+            return;
+        };
         {
             let mut fs = self.shared.fs.write();
             let Ok(raw) = fs.accessed(self.ino, now) else {
@@ -3555,6 +3742,7 @@ impl Inode for Node {
     }
 
     fn setattr(&self, attr: &SetAttr) -> vfs::Result<()> {
+        let _changing = self.shared.start_change()?;
         self.shared.writable()?;
         if self.raw.lock().flags & vfs::flags::IMMUTABLE != 0 {
             return Err(Errno::EPERM);
@@ -3674,99 +3862,8 @@ impl Inode for Node {
         len: usize,
         fill: &mut dyn FnMut(usize, &mut [u8]) -> vfs::Result<usize>,
     ) -> vfs::Result<(usize, u64)> {
-        self.changeable()?;
-        if !sched::may_wait() && (self.raw.lock().is_inline() || self.shared.throttles()) {
-            return Err(Errno::EAGAIN);
-        }
-        self.shared.throttle(self, len.div_ceil(PAGE_SIZE));
-        let _io = self.changing()?;
-        let offset = match at {
-            WriteAt::Offset(offset) => offset,
-            WriteAt::End => self.size(),
-        };
-        if len == 0 {
-            return Ok((0, offset));
-        }
-        let end = offset
-            .checked_add(len as u64)
-            .filter(|&end| end <= self.max_file())
-            .ok_or(Errno::EFBIG)?;
-        self.uninline()?;
-        let old_size = self.size();
-        let _held = self.hold_stores(old_size..end);
-        if offset > old_size {
-            self.zero_in_page(old_size, offset.min(old_size.next_multiple_of(PAGE)))?;
-        }
-        let (first, last) = (offset / PAGE, (end - 1) / PAGE);
-        let bs = self.shared.block_size;
-        let reserved = self.delay(offset / bs..end.div_ceil(bs))?;
-        // The pages are held until they are dirty, so reclaim cannot drop
-        // them in between, and filled before the size covers them, so a
-        // reader never sees a page this write has not reached.
-        let mut pages = Vec::with_capacity((last + 1 - first) as usize);
-        let mut written = 0;
-        let mut row = Row::default();
-        let result = (|| {
-            for index in first..=last {
-                let start = index * PAGE;
-                let from = offset.max(start);
-                let to = end.min(start + PAGE);
-                let (at, want) = ((from - offset) as usize, (to - from) as usize);
-                if want == PAGE_SIZE && matches!(self.pages.get(index), Lookup::Absent) {
-                    // A page the write covers whole is filled before it
-                    // enters the cache, with no zeroes first.
-                    let fresh = memory::patiently(|| row.page(index, last + 1))?;
-                    let fresh = Arc::new(fresh);
-                    let whole = 0..PAGE_SIZE;
-                    if contents::fill(&fresh, whole.clone(), |bytes| fill(at, bytes))? < PAGE_SIZE {
-                        return Ok(());
-                    }
-                    let page = if self.pages.insert(index, fresh.clone()) {
-                        fresh
-                    } else {
-                        let cached = self.pages.get_or_zero(index)?;
-                        contents::fill(&cached, whole.clone(), |bytes| {
-                            bytes.copy_from_slice(contents::bytes(&fresh, whole))
-                        });
-                        cached
-                    };
-                    pages.push(page);
-                    written = at + want;
-                    continue;
-                }
-                let page = if want == PAGE_SIZE || start >= old_size {
-                    memory::patiently(|| self.pages.get_or_zero(index))?
-                } else {
-                    self.page(index, index..last + 1)?
-                };
-                let start = (from - start) as usize;
-                let filled =
-                    contents::fill(&page, start..start + want, |bytes| fill(at, bytes))?.min(want);
-                pages.push(page);
-                written = at + filled;
-                if filled < want {
-                    return Ok(());
-                }
-            }
-            Ok(())
-        })();
-        let end = offset + written as u64;
-        // Pages past what the write reached keep no reservation it made.
-        let reached = if written == 0 {
-            offset / bs
-        } else {
-            end.div_ceil(bs)
-        };
-        self.forget_reserved(&reserved, reached);
-        if written == 0 {
-            result?;
-            return Err(Errno::EFAULT);
-        }
-        // The size first: a writeback leaves out dirty pages past it.
-        self.size.fetch_max(end, Ordering::AcqRel);
-        self.modified();
-        self.mark_dirty(offset / bs..reached);
-        Ok((written, end))
+        let _changing = self.shared.start_change()?;
+        self.write_to_pages(at, len, fill)
     }
 
     fn may_not_wait(&self) -> bool {
@@ -3824,40 +3921,8 @@ impl Inode for Node {
         len: usize,
         fill: &mut dyn FnMut(&mut [u8]) -> vfs::Result<()>,
     ) -> vfs::Result<Option<Box<dyn DirectIo>>> {
-        self.changeable()?;
-        let Some(end) = offset.checked_add(len as u64) else {
-            return Err(Errno::EFBIG);
-        };
-        if len == 0 || end > self.size() {
-            return Ok(None);
-        }
-        // Before the lock, as it may fault on a mapping of this very file.
-        let mut bounce = Bounce::new(len)?;
-        fill(bounce.bytes_mut())?;
-        let _io = self.steady()?;
-        let raw = self.raw();
-        let replaces = !raw.is_inline() && end <= raw.size.min(self.size());
-        let pages = offset / PAGE..end.div_ceil(PAGE);
-        if !replaces || self.pages.holds_any(pages.clone()) {
-            return Ok(None);
-        }
-        let mut batch = Batch::new(&self.shared.device);
-        let written_before = self.each_run(offset, len, |pos, sector, len| {
-            let Some(sector) = sector else {
-                return Ok(false);
-            };
-            bounce.push(&mut batch, Op::Write, sector, pos, len)?;
-            Ok(true)
-        })?;
-        if written_before {
-            return Ok(self.send_write(batch, bounce, pages, Vec::new(), len));
-        }
-        drop(batch);
-        let is_whole = offset.is_multiple_of(PAGE) && end.is_multiple_of(PAGE);
-        match is_whole && sched::may_wait() {
-            true => self.send_to_holes(bounce, offset),
-            false => Ok(None),
-        }
+        let _changing = self.shared.start_change()?;
+        self.write_to_blocks(offset, len, fill)
     }
 
     /// Writes whole pages straight to the file's blocks, unless that is
@@ -3867,13 +3932,14 @@ impl Inode for Node {
     /// whole pages, or that meets pages the cache holds, goes through the
     /// cache and is written back before it returns.
     fn write_direct(&self, at: WriteAt, buf: &[u8]) -> vfs::Result<(usize, u64)> {
+        let _changing = self.shared.start_change()?;
         self.changeable()?;
         if let WriteAt::Offset(offset) = at {
             let mut fill = |dst: &mut [u8]| {
                 dst.copy_from_slice(buf);
                 Ok(())
             };
-            if let Some(started) = self.start_direct_write(offset, buf.len(), &mut fill)? {
+            if let Some(started) = self.write_to_blocks(offset, buf.len(), &mut fill)? {
                 let written = started.finish(&mut |_| Ok(0))?;
                 return Ok((written, offset + written as u64));
             }
@@ -4053,6 +4119,7 @@ impl Inode for Node {
     }
 
     fn page_mkwrite(&self, index: u64) -> vfs::Result<()> {
+        let _changing = self.shared.start_change()?;
         self.changeable()?;
         self.shared.throttle(self, 1);
         let _io = self.io.write();
@@ -4080,6 +4147,7 @@ impl Inode for Node {
     }
 
     fn fallocate(&self, mode: FallocFlags, offset: u64, len: u64) -> vfs::Result<()> {
+        let _changing = self.shared.start_change()?;
         self.data()?;
         self.shared.writable()?;
         let end = offset
@@ -4259,6 +4327,7 @@ impl Inode for Node {
     }
 
     fn create(&self, name: &[u8], node: NewNode<'_>) -> vfs::Result<Arc<dyn Inode>> {
+        let _changing = self.shared.start_change()?;
         self.dir()?;
         self.shared.writable()?;
         let _changing = self.known.changing(name);
@@ -4294,6 +4363,7 @@ impl Inode for Node {
     }
 
     fn unnamed(&self, node: NewNode<'_>, linkable: bool) -> vfs::Result<Arc<dyn Inode>> {
+        let _changing = self.shared.start_change()?;
         self.dir()?;
         self.shared.writable()?;
         self.shared.room_for_names()?;
@@ -4319,6 +4389,7 @@ impl Inode for Node {
     }
 
     fn link(&self, name: &[u8], inode: &Arc<dyn Inode>) -> vfs::Result<()> {
+        let _changing = self.shared.start_change()?;
         self.dir()?;
         self.shared.writable()?;
         let _changing = self.known.changing(name);
@@ -4344,6 +4415,7 @@ impl Inode for Node {
     }
 
     fn unlink(&self, name: &[u8]) -> vfs::Result<()> {
+        let _changing = self.shared.start_change()?;
         self.dir()?;
         self.shared.writable()?;
         let _changing = self.known.changing(name);
@@ -4362,6 +4434,7 @@ impl Inode for Node {
     }
 
     fn rmdir(&self, name: &[u8]) -> vfs::Result<()> {
+        let _changing = self.shared.start_change()?;
         self.dir()?;
         self.shared.writable()?;
         let _changing = self.known.changing(name);
@@ -4384,6 +4457,7 @@ impl Inode for Node {
         new_name: &[u8],
         mode: RenameMode,
     ) -> vfs::Result<()> {
+        let _changing = self.shared.start_change()?;
         self.dir()?;
         self.shared.writable()?;
         let target = self.of(new_dir)?;
@@ -4497,6 +4571,7 @@ impl Inode for Node {
         acl: Option<Arc<Acl>>,
         keeps_group_id: bool,
     ) -> vfs::Result<()> {
+        let _changing = self.shared.start_change()?;
         self.shared.writable()?;
         let _rights = self.known().map(Known::changing_rights);
         // As on Linux, the bit stays when a list goes away.
@@ -4545,6 +4620,7 @@ impl Inode for Node {
     }
 
     fn setxattr(&self, name: &[u8], value: &[u8], flags: u32) -> vfs::Result<()> {
+        let _changing = self.shared.start_change()?;
         self.shared.writable()?;
         let how = match flags {
             0 => ext4::XattrSet::Any,
@@ -4568,6 +4644,7 @@ impl Inode for Node {
     }
 
     fn removexattr(&self, name: &[u8]) -> vfs::Result<()> {
+        let _changing = self.shared.start_change()?;
         self.shared.writable()?;
         {
             let mut fs = self.shared.fs.write();

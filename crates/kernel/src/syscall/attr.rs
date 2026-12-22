@@ -861,7 +861,10 @@ pub(crate) fn write_attribute(location: &Path, name: &[u8], value: &[u8], flags:
         }
         false => value,
     };
-    location.inode().setxattr(name, value, flags)?;
+    {
+        let _changing = location.start_change()?;
+        location.inode().setxattr(name, value, flags)?;
+    }
     location.tell(WatchMask::IN_ATTRIB);
     Ok(0)
 }
@@ -874,7 +877,10 @@ pub fn removexattr(target: XattrTarget, name: u64) -> Result {
         return Ok(0);
     }
     may_change_xattr(&location, &name, None)?;
-    location.inode().removexattr(&name)?;
+    {
+        let _changing = location.start_change()?;
+        location.inode().removexattr(&name)?;
+    }
     location.tell(WatchMask::IN_ATTRIB);
     Ok(0)
 }

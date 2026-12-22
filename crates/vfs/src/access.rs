@@ -225,7 +225,7 @@ impl Path {
         if meta.file_type != FileType::Regular {
             return Ok(());
         }
-        remove_file_caps(&**inode)?;
+        self.remove_file_caps()?;
         let bits = meta.set_id_bits(cred);
         if bits != 0 && !cred.capable(Capability::Fsetid) {
             self.change(&SetAttr {
@@ -235,12 +235,13 @@ impl Path {
         }
         Ok(())
     }
-}
 
-/// Removes a file's `security.capability` attribute, if it has one.
-pub(crate) fn remove_file_caps(inode: &dyn Inode) -> Result<()> {
-    match inode.removexattr(FILE_CAPS_XATTR) {
-        Ok(()) | Err(Errno::ENODATA | Errno::EOPNOTSUPP) => Ok(()),
-        Err(err) => Err(err),
+    /// Removes the file's `security.capability` attribute, if it has one.
+    pub(crate) fn remove_file_caps(&self) -> Result<()> {
+        let _changing = self.start_change()?;
+        match self.inode().removexattr(FILE_CAPS_XATTR) {
+            Ok(()) | Err(Errno::ENODATA | Errno::EOPNOTSUPP) => Ok(()),
+            Err(err) => Err(err),
+        }
     }
 }
