@@ -110,7 +110,13 @@ pub(super) struct ServiceState {
     pub status: Option<String>,
     /// The connection an `Accept=yes` instance serves.
     pub connection: Option<u64>,
+    /// How many notifications of this run the log has complaints about.
+    complaints: u8,
 }
+
+/// The most complaints about the notifications of one run. Its processes
+/// send as many as they like, and the log would keep nothing else.
+const MOST_COMPLAINTS: u8 = 10;
 
 impl ServiceState {
     pub fn active(&self) -> Active {
@@ -837,6 +843,7 @@ impl<F: Files> Manager<F> {
         state.control = None;
         state.ready = false;
         state.status = None;
+        state.complaints = 0;
         let failed = !matches!(state.outcome, Outcome::Success | Outcome::Condition);
         let connection = state.connection.take();
         let phase = if failed { Phase::Failed } else { Phase::Dead };
@@ -1222,13 +1229,24 @@ impl<F: Files> Manager<F> {
         }
     }
 
+    /// Logs what is wrong with a notification.
+    fn complain(&mut self, unit: UnitId, text: String) {
+        let State::Service(state) = &mut self.units[unit].state else {
+            return;
+        };
+        if state.complaints < MOST_COMPLAINTS {
+            state.complaints += 1;
+            self.log_unit(unit, 4, text);
+        }
+    }
+
     pub(super) fn service_notified(&mut self, unit: UnitId, pid: Pid, message: &Notification) {
         if !matches!(self.units[unit].state, State::Service(_)) {
             return;
         }
         if !self.takes_notifications(unit, pid) {
             let text = format!("ignored a notification from process {pid}, which may not send any");
-            self.log_unit(unit, 4, text);
+            self.complain(unit, text);
             return;
         }
         let now = self.clock.monotonic;
