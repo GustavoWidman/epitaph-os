@@ -4,9 +4,9 @@ use cred::{Capability, Cred};
 
 use crate::{Errno, Host, Result};
 
-/// What an inode counts for on Linux, whose count of them in bytes has to
-/// fit 64 bits.
-const INODE_SIZE: u64 = 1024;
+/// What an inode counts for, in bytes, as Linux's `BOGO_INODE_SIZE`. The count
+/// of all of them has to fit 64 bits.
+pub(super) const INODE_SIZE: u64 = 1024;
 
 pub(super) const RAMFS_MODE: u32 = 0o755;
 
