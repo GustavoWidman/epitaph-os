@@ -708,6 +708,8 @@ pub fn rearm_timers() {
 /// running elsewhere moves at its next switch, which its CPU is told to
 /// make soon; a queued one may be stolen by a CPU it was not allowed on.
 pub fn set_affinity(task: &Task, cpus: CpuSet) {
+    // Who wakes the task sees `cpus` or is done, with the task in a queue.
+    let _waking = task.wake_lock.lock();
     task.store_affinity(cpus);
     let cpu = percpu::get(task.cpu()).expect("task belongs to a CPU that is not up");
     if cpus.contains(cpu.id) {

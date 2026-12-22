@@ -9,6 +9,7 @@ use core::{
 
 use ::{
     cgroup::cpu::Standing,
+    order::store_first,
     sched::{Rank, Scheduling},
     vfs::OpenFile,
 };
@@ -267,8 +268,11 @@ impl Task {
         CpuSet(self.affinity.load(Ordering::Acquire))
     }
 
+    /// A CPU that takes the task from another notes that in [`Task::cpu`],
+    /// then looks at these when it switches to it. So either it sees the new
+    /// ones, or a look at `cpu` after this finds that CPU.
     pub(super) fn store_affinity(&self, cpus: CpuSet) {
-        self.affinity.store(cpus.0, Ordering::Release);
+        store_first(&self.affinity, cpus.0);
     }
 
     /// The rank that goes with the task's policy and priority; that of an
