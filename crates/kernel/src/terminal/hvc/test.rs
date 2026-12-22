@@ -16,13 +16,17 @@ use crate::{
     mmio::Registers,
     pci::Function,
     sched,
-    terminal::{Terminal, OUTPUT},
+    terminal::{Line, Terminal, OUTPUT},
     test::{Test, TestResult},
     time,
     virtio_pci::{Transport, QUEUE_DESC, QUEUE_DEVICE, QUEUE_DRIVER, QUEUE_SIZE},
 };
 
-pub(crate) const TESTS: &[Test] = &[("full_queue", full_queue), ("silent_host", silent_host)];
+pub(crate) const TESTS: &[Test] = &[
+    ("full_queue", full_queue),
+    ("silent_host", silent_host),
+    ("read_at_last", read_at_last),
+];
 
 type Written = Result<usize, Errno>;
 
@@ -159,4 +163,41 @@ fn silent_host() -> TestResult {
     host.read(&mut got);
     wanted.extend(b"kept");
     check(got == wanted, "the host read something else")
+}
+
+/// Who waits until the host has read everything, as `tcdrain` does, hears of
+/// it from the interrupt, though the terminal had nothing left to send.
+fn read_at_last() -> TestResult {
+    const LONG: Duration = Duration::from_secs(5);
+    let mut host = Simulated::new()?;
+    check(
+        write(&host.terminal, b"few", true, false) == Ok(3),
+        "a write fails",
+    )?;
+    let is_over = Arc::new(AtomicBool::new(false));
+    let terminal = host.terminal.clone();
+    let over = is_over.clone();
+    sched::spawn("ktest", move || {
+        let Line::Host(port) = &terminal.line else {
+            return;
+        };
+        let deadline = Some(time::now() + LONG);
+        let has_read = || port.has_read().then_some(());
+        let heard = terminal.side.head.wait_kernel(OUTPUT, deadline, has_read);
+        over.store(heard.is_some(), Ordering::Release);
+    })
+    .map_err(|_| "cannot spawn a thread")?;
+    sched::sleep(SOON);
+    check(
+        !is_over.load(Ordering::Acquire),
+        "nobody waits for the host",
+    )?;
+    let mut got = Vec::new();
+    host.read(&mut got);
+    check(got == b"few", "the host read something else")?;
+    sched::sleep(SOON);
+    check(
+        is_over.load(Ordering::Acquire),
+        "nobody heard that the host has read",
+    )
 }
