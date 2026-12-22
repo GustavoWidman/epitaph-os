@@ -229,7 +229,6 @@ fn what_this_manager_has_not_is_named() {
         ("bind a /x /y", "mounts into a running unit"),
         ("mount-image a /x /y", "mounts into a running unit"),
         ("log-level", "log level to read or set"),
-        ("service-log-level a debug", "log level to read or set"),
         ("log-target journal", "log target to read or set"),
         (
             "service-watchdogs no",
@@ -259,6 +258,8 @@ fn what_this_manager_has_not_is_named() {
     }
     for text in [
         "clean a --what=state",
+        "service-log-level a debug",
+        "service-log-target a",
         "kill -s HUP a",
         "list-dependencies --before a",
         "enable a",
