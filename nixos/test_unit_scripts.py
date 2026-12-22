@@ -610,7 +610,7 @@ esac
                         # Shell-generated diagnostics include a location and
                         # platform-specific phrasing. Tool stderr stays exact.
                         if line.startswith(os.fsencode(shell) + b":") or line.startswith(b"bash:") or line.startswith(
-                                (b"test:", b"echo:", b"read:", b"exit:", b"return:", b"cd:", b"redirection:", b"ambiguous redirect", b"arithmetic expression:")) or b"unbound variable" in line:
+                                (b"run ", b"test:", b"echo:", b"read:", b"exit:", b"return:", b"cd:", b"redirection:", b"ambiguous redirect", b"arithmetic expression:")) or b"unbound variable" in line:
                             return b"<shell error>\n"
                     for marker in markers:
                         if marker in line:
