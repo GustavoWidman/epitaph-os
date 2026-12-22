@@ -181,21 +181,15 @@ impl BlockSource for Source {
 
 impl ext4::BlockDevice for Source {
     fn write(&self, blocks: &[(u64, &[u8])]) -> Result<(), Error> {
-        self.device
-            .cache
-            .write_many(&self.device, blocks)
-            .map_err(source_error)
+        until_sent(|| self.device.cache.write_many(&self.device, blocks))
     }
 
     fn flush(&self) -> Result<(), Error> {
-        self.device.flush().map_err(source_error)
+        until_sent(|| self.device.flush())
     }
 
     fn write_durable(&self, blocks: &[(u64, &[u8])]) -> Result<(), Error> {
-        self.device
-            .cache
-            .write_durable(&self.device, blocks)
-            .map_err(source_error)
+        until_sent(|| self.device.cache.write_durable(&self.device, blocks))
     }
 
     fn discard(&self, runs: &[(u64, u64)]) {
@@ -206,6 +200,18 @@ impl ext4::BlockDevice for Source {
             let _ = self.device.erase(Op::Discard, runs);
         }
     }
+}
+
+/// Does `write`, a write of metadata or a flush, again for as long as there
+/// is no memory to send it: the filesystem cannot go on without it. The
+/// memory comes back with the writes that others have on their way.
+fn until_sent(write: impl Fn() -> Result<(), Errno>) -> Result<(), Error> {
+    sched::patiently(|| loop {
+        match write() {
+            Err(Errno::ENOMEM) => sched::sleep(Duration::from_millis(1)),
+            result => return result.map_err(source_error),
+        }
+    })
 }
 
 /// `FILEID_INO32_GEN`: a handle of an inode number and its generation.
