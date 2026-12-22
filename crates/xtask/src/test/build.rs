@@ -13,7 +13,7 @@ use crate::commands::build::{
 };
 use crate::commands::image::assemble;
 use crate::disk::{
-    build_disk, build_spare, build_store_disk, disk_image_path, store_image_path, write_file,
+    build_disk, build_spare, build_store_disk, store_image_path, write_file, RootFs,
 };
 use crate::initramfs::{
     build_disk_initramfs, build_initramfs, build_services_initramfs, build_test_initramfs,
@@ -60,7 +60,7 @@ enum Initramfs {
 }
 
 fn parts(kernel: Kernel, kind: BootKind) -> (KernelBuild, Initramfs) {
-    if kind.direct_root(kernel) {
+    if kind.direct_root(kernel) || kind.root_fs() == RootFs::Cairn {
         return (KernelBuild::Default, Initramfs::Direct);
     }
     match kind {
@@ -71,6 +71,7 @@ fn parts(kernel: Kernel, kind: BootKind) -> (KernelBuild, Initramfs) {
         BootKind::Image(Image::Services) => (KernelBuild::Default, Initramfs::Services),
         BootKind::Image(
             Image::Disk
+            | Image::Cairn
             | Image::Scsi
             | Image::Nvme
             | Image::Sata
@@ -184,7 +185,7 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
         let uses = |disk: PathBuf| {
             boots.iter().any(|boot| match boot.kind {
                 BootKind::Image(image) => image.disk_path(target).as_ref() == Some(&disk),
-                BootKind::Crash(_) => disk == disk_image_path(target),
+                BootKind::Crash(crash) => disk == crash.root.image_path(target),
                 BootKind::Exception(_) | BootKind::Installed => false,
             })
         };
@@ -203,7 +204,7 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
         let (user, nix, disk, store, hello, apps, debug, services) = (
             needs(Initramfs::User, None),
             needs(Initramfs::Nix, None),
-            uses(disk_image_path(target)),
+            uses(RootFs::Ext4.image_path(target)) || uses(RootFs::Cairn.image_path(target)),
             uses(store_image_path(target, "store")),
             uses(store_image_path(target, "hello")),
             uses(store_image_path(target, "apps")),
@@ -408,14 +409,20 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                             UserTest::Program(_) | UserTest::Applet(_) => None,
                         }));
                     }
-                    build_disk(
-                        target,
-                        Image::Disk.test_deadline(),
-                        &runner,
-                        &files(&suites.disk, &binaries),
-                        &programs,
-                        &store,
-                    )?;
+                    for root in [RootFs::Ext4, RootFs::Cairn] {
+                        if !uses(root.image_path(target)) {
+                            continue;
+                        }
+                        build_disk(
+                            target,
+                            root,
+                            Image::Disk.test_deadline(),
+                            &runner,
+                            &files(&suites.disk, &binaries),
+                            &programs,
+                            &store,
+                        )?;
+                    }
                     build_spare(target)?;
                 }
             }

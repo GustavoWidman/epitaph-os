@@ -9,7 +9,8 @@ nix develop -c cargo xtask test rust                  # Rust programs built for 
 nix develop -c cargo xtask test user --kernel linux    # prove the userspace suite on Linux
 nix develop -c cargo xtask test nix --release          # glibc programs, with timings
 nix develop -c cargo xtask test disk --kernel linux    # the ext4 disk boot on Linux
-nix develop -c cargo xtask test crash pressure         # power cuts and memory pressure on ext4
+nix develop -c cargo xtask test crash pressure         # power cuts and memory pressure
+nix develop -c cargo xtask test cairn --arch aarch64   # a system whose root is a Cairn volume
 nix develop -c cargo xtask test swap --arch aarch64    # more memory than the machine has, on a swap disk
 nix develop -c cargo xtask test net --kernel linux     # the network card boot on Linux
 nix develop -c cargo xtask test fsbench --release      # ext4 write timings, only on request
@@ -249,10 +250,19 @@ After each persistent profile's unit tests the producer sleeps for two seconds. 
 ### Cairn
 
 ```sh
-nix develop -c cargo test --locked -p cairn -p cairn-check --all-targets
+nix develop -c cargo test --locked -p cairn -p cairn-check -p cairn-tools --all-targets
+nix develop -c cargo xtask test ktest::cairn cairn crash::epitaph-epitaph::cairn --arch aarch64
 nix develop -c cargo run --locked -p cairn-check -- volume.img
 nix develop -c cargo xtask bench cairn --arch aarch64 --rounds 3
 ```
+
+In the kernel, `ktest::cairn` mounts volumes from a disk in memory that keeps
+what a flush made durable apart from what was only written, fails writes on
+request and has bits flipped under it. Each test reads the disk back with the
+crate alone. The `cairn` boot runs a system on a volume, and the crash tests
+named `crash::epitaph-epitaph::cairn::<workload>-<n>` cut its power. There
+`cairn-check` must find no fault before recovery, but for a record at the end
+of the log that is not whole, and none at all after it.
 
 The host test job runs both crates as part of the workspace. The read-only
 checker reports every fault it finds with a block, sector, item or object
@@ -360,6 +370,7 @@ Every machine has 4 CPUs, passed to QEMU as `-smp 4`. Epitaph also boots `ktest`
 | `rust` | Epitaph, Linux | 4 | An initramfs with [programs built for Epitaph](rust.md) from `userspace/tests/rust`. `rust::runtime` checks the platform, threads and thread-local destructors, clocks, files, spawning a child, its environment and a panic backtrace. `rust::echo` runs a Tokio TCP server with 32 simultaneous clients and a file containing its address. Only on request. |
 | `nix` | Epitaph, Linux | 4 | The test initramfs with a nix store of glibc programs from nixpkgs: bash, coreutils, python3, openssh and curl, the CA certificates, and their runtime closure. Its runner runs the scripts of `userspace/tests/nix`, then powers off. The machine has 2 GiB. |
 | `disk` | Epitaph, Linux | 4 | A data disk with an ext4 root that holds the test runner, the scripts and programs of `userspace/tests/disk`, the nix image's store and fixtures, and an initramfs that mounts it read-write and switches to it. The runner then runs the disk tests, remounts the root read-only and powers off, and xtask checks the disk the boot leaves. The machine has 2 GiB. |
+| `cairn` | Epitaph | 4 | The files of the disk boot in a Cairn volume, which the kernel mounts itself as its root, with `rootfstype=cairn` and no initramfs. It runs the disk tests that ask nothing of ext4 in particular. The host makes the volume with the crates behind `mkfs.cairn`. Once the machine is off, `cairn::fsck` has `cairn-check` find no fault and an empty log, and `cairn::written` checks what the tests wrote. |
 | `scsi`, `sata`, `nvme` | Epitaph, Linux | 4 | The disk boot with its disks on virtio-scsi, on SATA or on NVMe with 4 KiB logical blocks, running the disk tests that depend on the device. The virtio-scsi controller sits behind a bridge, as described below. |
 | `usb` | Epitaph, Linux | 4 | The same device tests on bulk-only storage, with the x86_64 root disk behind a hub. QMP adds a keyboard, holds A for repeat, removes the keyboard and detaches another disk during direct reads. |
 | `pressure` | Epitaph, Linux | 4 | The disk boot on a 256 MiB machine. One test takes all but 24 MiB of the free memory and writes, syncs and reads back a 48 MiB file. The other takes more memory than there is, in three ways, while programs write, sync and read files: those that offered to end do, then the one that takes the memory, and nobody else. |

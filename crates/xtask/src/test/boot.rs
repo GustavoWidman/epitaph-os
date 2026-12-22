@@ -28,7 +28,7 @@ use crate::commands::{
     HEADLESS, RNG_ARGS,
 };
 use crate::disk::{
-    self, spare_faults_path, spare_image_path, ROOT_LABEL, ROOT_PARTUUID, ROOT_UUID,
+    self, spare_faults_path, spare_image_path, RootFs, ROOT_LABEL, ROOT_PARTUUID, ROOT_UUID,
 };
 use crate::gdbstub::GdbSocket;
 use crate::image::set_kernel_options;
@@ -256,7 +256,7 @@ impl Session {
                 .iter()
                 .map(|(name, text)| (*name, text.as_bytes()))
                 .collect();
-            disk::set_etc(&disk, work_dir, &etc)?;
+            boot.kind.root_fs().set_etc(&disk, work_dir, &etc)?;
             let spare = work_dir.join("spare.img");
             let faults = spare_faults_path(boot.target);
             let mut drives = Vec::new();
@@ -469,6 +469,8 @@ impl Session {
                 " rw panic=5 epitaph.trial=270 init=/usr/lib/epitaph/sh -- \
                  /usr/lib/epitaph/boot /nix/var/nix/profiles/system",
             );
+        } else if boot.kind.root_fs() == RootFs::Cairn {
+            options.push_str(" rw rootfstype=cairn init=/init");
         } else if boot.kind.direct_root(kernel) {
             options.push_str(
                 " rw init=/usr/lib/epitaph/init -- --epitaph-activation \
@@ -937,6 +939,7 @@ fn check_disk(boot: &Boot, work_dir: &Path) -> Vec<Raw> {
         return Vec::new();
     };
     let disk = work_dir.join(DISK);
+    let root = boot.kind.root_fs();
     image
         .host_checks()
         .iter()
@@ -948,11 +951,11 @@ fn check_disk(boot: &Boot, work_dir: &Path) -> Vec<Raw> {
             } else if name == "nixos::beside_disk" {
                 disk::check_beside(&disk)
             } else if name.ends_with("::fsck") {
-                disk::fsck(&disk)
+                root.fsck(&disk)
             } else if name.ends_with("::metadata") {
                 disk::check_meta(&disk, &work_dir.join("meta"))
             } else {
-                disk::check_written(&disk, "/written", &work_dir.join("written"))
+                disk::check_written(root, &disk, "/written", &work_dir.join("written"))
             };
             match checked {
                 Ok(()) => Raw::pass(name.to_string(), start.elapsed()),
