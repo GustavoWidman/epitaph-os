@@ -54,6 +54,9 @@ pub fn inside(flags: u64, body: impl FnOnce()) {
 pub fn with_sys(body: impl FnOnce()) {
     inside(0, || {
         must(fs::create_dir_all("/sys"), "/sys");
+        // The same filesystem cannot be mounted twice on one place, and the
+        // machine may have it there already.
+        let _ = umount("/sys", MNT_DETACH);
         must(mount("sysfs", "/sys", "sysfs", 0), "a mount of sysfs");
         body();
     });
