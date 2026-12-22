@@ -7,7 +7,7 @@ use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
 
 use cases::identity::{expect, must};
-use cases::raw::{EAGAIN, EINVAL};
+use cases::raw::{call, Sys, EAGAIN, EINVAL};
 use cases::sys;
 use cases::uring::{enter, register, setup, sqe, Op, Ring, Sqe, Vector};
 use disk::device::{while_busy, Aligned, O_DIRECT};
@@ -20,6 +20,8 @@ const COLD: u64 = 32;
 const EOPNOTSUPP: i32 = 95;
 /// `RWF_NOWAIT`
 const NOWAIT: u32 = 8;
+const RWF_DSYNC: u32 = 2;
+const RWF_SYNC: u32 = 4;
 const O_DSYNC: i32 = 0o10000;
 const O_SYNC: i32 = 0o4010000;
 /// `IORING_FSYNC_DATASYNC`
@@ -201,11 +203,50 @@ fn writes(flags: u32) {
     must(fs::remove_file(WRITTEN), "remove");
 }
 
-/// Writes through the page cache that are on the disk when they end. Each is
-/// made once, and one that must not wait is not made at all.
+/// What a write through the page cache comes to that is told not to wait, by
+/// `pwritev2` and in a ring, and one in a ring that is not told: the last is
+/// made, by a worker if it has to wait.
+fn hasty_writes() {
+    let ring = Ring::new(1);
+    let data = [7u8; BLOCK];
+    let mut found = Vec::new();
+    for sync in [0, RWF_DSYNC, RWF_SYNC] {
+        let mut options = OpenOptions::new();
+        let options = options.write(true).create(true).truncate(true);
+        let file = must(options.open(WRITTEN), "open");
+        let size = || must(file.metadata(), "fstat").len();
+        let vector = Vector::of(&data);
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&file) as u64;
+        let flags = u64::from(sync | NOWAIT);
+        let args = [fd, &raw const vector as u64, 1, 0, 0, flags];
+        let plain = call(Sys::pwritev2, args).map_or_else(|err| -err, |done| done as i32);
+        found.push((sync, "pwritev2, told", plain, size()));
+        must(file.set_len(0), "ftruncate");
+        let write = Sqe::new(Op::WRITE, 1).on(&file).from(&data);
+        let told = ring.run(write.op_flags(sync | NOWAIT));
+        found.push((sync, "ring, told", told, size()));
+        must(file.set_len(0), "ftruncate");
+        let untold = ring.run(write.op_flags(sync));
+        found.push((sync, "ring, not told", untold, size()));
+    }
+    must(fs::remove_file(WRITTEN), "remove");
+    let all = BLOCK as i32;
+    let want: Vec<_> = [0, RWF_DSYNC, RWF_SYNC]
+        .into_iter()
+        .flat_map(|sync| {
+            [
+                (sync, "pwritev2, told", -EOPNOTSUPP, 0),
+                (sync, "ring, told", -EAGAIN, 0),
+                (sync, "ring, not told", all, all as u64),
+            ]
+        })
+        .collect();
+    expect(found, want, "writes that must not wait and one that may");
+}
+
+/// Writes through the page cache that are on the disk when they end, each
+/// made once.
 fn synced() {
-    /// `RWF_DSYNC` and `RWF_SYNC`
-    const SYNCS: [u32; 2] = [2, 4];
     let ring = Ring::new(DEPTH as u32);
     let open = |flags: i32| {
         let mut options = OpenOptions::new();
@@ -213,22 +254,13 @@ fn synced() {
         must(options.open(WRITTEN), "open")
     };
     let bufs: Vec<Vec<u8>> = (0..DEPTH).map(|at| vec![at as u8 + 1; BLOCK]).collect();
-    let kinds = [(O_DSYNC, 0), (O_SYNC, 0), (0, SYNCS[0]), (0, SYNCS[1])];
+    let kinds = [(O_DSYNC, 0), (O_SYNC, 0), (0, RWF_DSYNC), (0, RWF_SYNC)];
     for (flags, op_flags) in kinds {
         let file = open(flags);
         let write = |at: usize| {
             let write = Sqe::new(Op::WRITE, at as u64).on(&file).from(&bufs[at]);
             write.op_flags(op_flags)
         };
-        let hasty = write(0).op_flags(op_flags | NOWAIT);
-        expect(
-            ring.run(hasty),
-            -EAGAIN,
-            "a synced write that must not wait",
-        );
-        let written = must(fs::metadata(WRITTEN), "stat").len();
-        expect(written, 0, "what such a write left");
-
         let sqes: Vec<Sqe> = (0..DEPTH).map(write).collect();
         ring.start(&sqes);
         let results = ring.collect(DEPTH);
@@ -288,6 +320,7 @@ fn main() {
     for flags in kinds() {
         writes(flags);
     }
+    hasty_writes();
     synced();
     ends();
 }

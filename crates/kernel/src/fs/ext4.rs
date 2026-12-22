@@ -4063,8 +4063,8 @@ impl Inode for Node {
         self.lost.told()
     }
 
-    /// Waits even for a write that must not, as on Linux: its data is in
-    /// the page cache by then, and only the disk is left to wait for.
+    /// Waits even for a write that must not, as on Linux: it is made by then,
+    /// and only the disk is left to wait for.
     fn fsync_told(&self, datasync: bool, told: &Told) -> vfs::Result<()> {
         sched::patiently(|| self.sync_to_disk(datasync, told))
     }

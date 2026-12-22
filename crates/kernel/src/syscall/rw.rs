@@ -253,6 +253,12 @@ pub(super) fn writing<T>(file: &OpenFile, write: impl FnOnce() -> Result<T>) -> 
     result
 }
 
+/// Whether a write to `file` goes through the page cache, which it cannot do
+/// for a caller that must not wait.
+pub(crate) fn writes_through_cache(file: &OpenFile) -> bool {
+    is_regular(file) && file.direct_alignment().is_none()
+}
+
 fn is_regular(file: &OpenFile) -> bool {
     file.path()
         .is_some_and(|path| path.file_type() == FileType::Regular)
@@ -300,6 +306,9 @@ fn write_from(
     count: u64,
     mut source: Cursor<'_>,
 ) -> Result {
+    if manner.nowait && writes_through_cache(file) {
+        return Err(Errno::EOPNOTSUPP);
+    }
     let count = write_room(file, offset, count)?.min(MAX_COUNT as u64) as usize;
     let flags = manner.flags;
     let mut piece = |done: usize, len: usize| -> Result<usize> {
