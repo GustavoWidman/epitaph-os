@@ -272,6 +272,14 @@ in
         message = "boot.epitaph.enable does not support boot.loader.systemd-boot.xbootldrMountPoint.";
       }
       {
+        # Its installer removes the entries over the limit before it writes the
+        # new one.
+        assertion =
+          let limit = config.boot.loader.systemd-boot.configurationLimit;
+          in limit == null || limit >= 2;
+        message = "boot.epitaph.enable needs boot.loader.systemd-boot.configurationLimit to be null or at least 2, so that a switch that is cut short leaves an entry of NixOS.";
+      }
+      {
         assertion = lib.versionAtLeast config.systemd.package.version "260";
         message = "boot.epitaph.enable needs systemd-boot 260 or newer, which can prefer an entry while it has tries.";
       }

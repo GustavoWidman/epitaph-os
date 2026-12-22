@@ -30,7 +30,7 @@ Then run `nixos-rebuild switch` or `boot`, and restart. The first boot of Epitap
 
 ## Requirements
 
-The machine needs systemd-boot 260 or newer, an ext4 root under `/dev`, and an ESP with room for the kernel, about as much as for one of Linux. The module refuses LUKS devices in the initrd, `xbootldrMountPoint` and NixOS's own `bootCounting`. It also looks at Epitaph's half of the configuration for what Epitaph has not:
+The machine needs systemd-boot 260 or newer, an ext4 root under `/dev`, and an ESP with room for the kernel, about as much as for one of Linux. The module refuses LUKS devices in the initrd, `xbootldrMountPoint`, NixOS's own `bootCounting` and a `configurationLimit` of 1, with which a switch that is cut short may leave no entry of NixOS. It also looks at Epitaph's half of the configuration for what Epitaph has not:
 
 | Configuration | What the module does |
 | --- | --- |
@@ -60,7 +60,7 @@ A generation with another release of Epitaph waits for the next start. The switc
 
 ## Boot entries
 
-After NixOS writes its entries, `nixos/installed/entries.py` gives each generation that has a half for Epitaph an entry of its own. Entries and files go once no generation names them. The kernel, the loader and the initramfs are in `/EFI/epitaph`, named by their contents, so that generations share them. Each of the files is written beside its final name, synced and renamed. Before a copy the script checks that the ESP has room for it with 1 MiB to spare. If it has none for the new generation, the switch fails and the machine starts NixOS.
+After NixOS writes its entries, `nixos/installed/entries.py` gives each generation that has a half for Epitaph an entry of its own. Entries and files go once no generation names them. The kernel, the loader and the initramfs are in `/EFI/epitaph`, named by their contents, so that generations share them. Each of the files is written beside its final name, synced and renamed. Before a copy the script checks that the ESP has room for it and for a kernel and an initrd of NixOS as large as those of the generation, with 1 MiB to spare, so that the next `nixos-rebuild` does not find a full ESP. If it has none for the new generation, the switch fails and the machine starts NixOS.
 
 ### The count
 
