@@ -796,6 +796,11 @@ pub(super) fn forget_unused(want: usize) -> usize {
     freed
 }
 
+/// About how many bytes of the trees could go when memory is short.
+pub(super) fn reclaimable() -> usize {
+    volume::reclaimable()
+}
+
 /// See [`super::caches::unmap_of`].
 pub(super) fn unmap_of(account: Option<&Account>, want: usize) -> usize {
     let mut unmapped = 0;

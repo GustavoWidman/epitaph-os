@@ -30,8 +30,9 @@ const MOST_HELD: usize = 64 << 20;
 /// About how much memory the indexes of all trees take, which nothing can
 /// give back while they are mounted.
 static INDEXES: Count = Count::new();
-/// The leaves that are in memory.
+/// The leaves that are in memory, and those of them that could go.
 static LEAVES: Count = Count::new();
+static CLEAN: Count = Count::new();
 
 /// Bytes of all volumes together.
 struct Count(AtomicUsize);
@@ -60,6 +61,11 @@ impl Count {
     fn without(&self, part: &Part) -> usize {
         self.get().saturating_sub(part.0.load(Ordering::Relaxed))
     }
+}
+
+/// About how much memory reclaim can have of the trees.
+pub(super) fn reclaimable() -> usize {
+    CLEAN.get()
 }
 
 /// How much memory the indexes may take together. A volume whose files would
@@ -137,9 +143,10 @@ pub(super) struct Shelf {
     reading: SpinLock<BTreeSet<u32>>,
     read: WaitQueue,
     ahead: SpinLock<Ahead>,
-    /// What this volume has of [`INDEXES`] and [`LEAVES`].
+    /// What this volume has of [`INDEXES`], [`LEAVES`] and [`CLEAN`].
     index: Part,
     leaves: Part,
+    clean: Part,
     /// How many bytes of leaves somebody wants to go who could not have the
     /// volume. The next one who has it alone lets go of them.
     asked: AtomicUsize,
@@ -161,6 +168,7 @@ impl Shelf {
         let shelf = Self {
             index: Part::default(),
             leaves: Part::default(),
+            clean: Part::default(),
             asked: AtomicUsize::new(0),
             most_leaves: AtomicUsize::new(most_memory()),
             available: AtomicU64::new(volume.usage().available as u64),
@@ -182,6 +190,7 @@ impl Shelf {
     fn count(&self, volume: &Volume<Disk>) {
         INDEXES.set(&self.index, volume.index());
         LEAVES.set(&self.leaves, volume.memory());
+        CLEAN.set(&self.clean, volume.clean());
     }
 
     /// The volume to read. What needs the tree goes through
@@ -422,6 +431,7 @@ impl Drop for Shelf {
     fn drop(&mut self) {
         INDEXES.set(&self.index, 0);
         LEAVES.set(&self.leaves, 0);
+        CLEAN.set(&self.clean, 0);
     }
 }
 
