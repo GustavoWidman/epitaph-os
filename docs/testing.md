@@ -46,6 +46,7 @@ nix develop -c cargo xtask test --json build/results.json
 | `--list` | | Print the boots and tests that would run, then exit |
 | `--keep` | | Leave the disks of the boots in `build/test-runs/<boot>/`, to look at what the machines wrote: a journal, a core, a database |
 | `--profile` | | Report where each test's time went, one machine at a time unless `--jobs` says otherwise. See [Profiles](#profiles) |
+| `--check-heap` | | Boot Epitaph kernels whose heap checks its small objects. See [Soak testing](#soak-testing) |
 | `--repeat N` | none | Repeat the selected tests N rounds on fresh boots. See [Soak testing](#soak-testing) |
 | `--for DURATION` | none | Repeat the selected tests on fresh boots until DURATION elapses (`30s`, `30m`, `8h`, `1h30m`). See [Soak testing](#soak-testing) |
 | `--vary-smp` | | Rotate each soak round through 1, 2, 4 and 8 CPUs, capped at the host CPU count. Requires `--repeat` or `--for` and conflicts with `--cpus` |
@@ -70,6 +71,8 @@ Every failure — a kernel panic, an exception, a failed test assertion, or a ha
 - `console.log`: the full console log, including the symbolized panic backtrace or hung-machine CPU and task report
 - `kernel.elf`: a copy of the Epitaph kernel binary that ran, so symbols stay intact across later rebuilds
 - `info.txt`: the test, boot, round, kernel, architecture, build flavor, acceleration, CPU count, UTC timestamp, git revision, failure reason and panic signature
+
+`--check-heap` builds the kernel with its `check-heap` feature. The heap then fills each object of up to 3 KiB that is freed, and stops the machine when one is freed twice, when one is freed in the layout of a larger size and does not lie where that size has its objects, or when one was written to while it was free, which it sees as it hands the object out again. A mistake shows where it is made or soon after, and not as a fault in whoever has the memory next. Larger blocks are not checked. A fuzzer's kernel takes `--features kcov,check-heap`.
 
 Temporary disk copies and logs of passing rounds are removed as each boot ends so long runs do not fill the disk. At the end, and on Ctrl-C (`SIGINT`) or `SIGTERM`, xtask prints a summary table with per-test rounds, failures and skips, followed by each distinct panic or failure grouped by its panic message and first backtrace frames, with its hit count, CPU breakdown and a path to one full console log. Pressing Ctrl-C a second time exits immediately. xtask exits nonzero when any round failed.
 

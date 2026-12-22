@@ -22,7 +22,7 @@ impl Target {
             .join(flavor.target_dir())
             .join(self.kernel_target())
             .join(match flavor {
-                Flavor::Debug => "debug",
+                Flavor::Debug | Flavor::CheckHeap => "debug",
                 Flavor::Release | Flavor::Profile => "release",
             })
             .join("kernel")
