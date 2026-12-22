@@ -1145,9 +1145,11 @@ pub fn has_arrived() -> bool {
 }
 
 /// Whether `thread`, which is the caller, is on its way out, which is all
-/// that interrupts some waits.
+/// that interrupts some waits. One that writes a core dump first is not: it
+/// makes a file and may wait for others who change the directory.
 pub(crate) fn is_killed(thread: &Thread) -> bool {
-    thread.exit_requested.load(Ordering::Acquire) || is_ending(thread.process())
+    thread.exit_requested.load(Ordering::Acquire)
+        || is_ending(thread.process()) && !coredump::goes_on(thread)
 }
 
 /// Whether a signal is pending that `thread`, which is the caller, does not
