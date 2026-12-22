@@ -1,7 +1,7 @@
 //! UTS namespaces: the names the system goes by, which `uname` reports and
 //! `sethostname` and `setdomainname` change.
 
-use alloc::{string::String, sync::Arc, vec::Vec};
+use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use abi::Errno;
@@ -85,9 +85,9 @@ impl Name {
     }
 
     /// The name as its file in `/proc/sys/kernel` reads.
-    pub fn line(&self) -> String {
-        let mut line = String::from_utf8_lossy(&self.get()).into_owned();
-        line.push('\n');
+    pub fn line(&self) -> Vec<u8> {
+        let mut line = self.get();
+        line.push(b'\n');
         line
     }
 

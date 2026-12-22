@@ -30,6 +30,8 @@ pub enum Read<T: 'static> {
     /// The same of each.
     Fixed(&'static str),
     Text(fn(&T) -> Result<String>),
+    /// A line with a name in it, which need not be UTF-8.
+    Name(fn(&T) -> Result<Vec<u8>>),
     /// Text for root alone.
     Private(fn(&T) -> Result<String>),
     /// Bytes that are no text, and how many there are.
@@ -122,6 +124,7 @@ impl<T> Files for Table<'_, T> {
         Some(match self.find(name)?.read {
             Read::Fixed(text) => Ok(text.into()),
             Read::Text(read) | Read::Private(read) => read(self.of).map(String::into_bytes),
+            Read::Name(read) => read(self.of),
             Read::Bytes(read, _) | Read::PrivateBytes(read, _) => Ok(read(self.of)),
             Read::Never => Err(Errno::EIO),
         })
