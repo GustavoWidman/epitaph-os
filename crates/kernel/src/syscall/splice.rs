@@ -477,7 +477,6 @@ pub fn copy_file_range(
     }
     let mut in_offset = Offset::read(off_in)?;
     let mut out_offset = Offset::read(off_out)?;
-    let mut len = (len as usize).min(MAX_COUNT);
     let (source, destination) = input.path().zip(output.path()).ok_or(Errno::EINVAL)?;
     if !Arc::ptr_eq(source.filesystem(), destination.filesystem()) {
         return Err(Errno::EXDEV);
@@ -485,17 +484,24 @@ pub fn copy_file_range(
     if destination.has_flag(vfs::flags::IMMUTABLE) {
         return Err(Errno::EPERM);
     }
+    let start = |offset: &Option<Offset>, file: &OpenFile| {
+        offset.as_ref().map_or_else(
+            || file.seek(0, Whence::Cur).map(|at| at as i64),
+            |o| Ok(o.value),
+        )
+    };
+    let (from, to) = (start(&in_offset, &input)?, start(&out_offset, &output)?);
+    if [from, to]
+        .iter()
+        .any(|&at| (at as u64).checked_add(len).is_none())
+    {
+        return Err(Errno::EOVERFLOW);
+    }
+    let mut len = (len as usize).min(MAX_COUNT);
     if core::ptr::addr_eq(
         Arc::as_ptr(source.inode()),
         Arc::as_ptr(destination.inode()),
     ) {
-        let start = |offset: &Option<Offset>, file: &OpenFile| {
-            offset.as_ref().map_or_else(
-                || file.seek(0, Whence::Cur).map(|at| at as i64),
-                |o| Ok(o.value),
-            )
-        };
-        let (from, to) = (start(&in_offset, &input)?, start(&out_offset, &output)?);
         // The destination can extend the file as we copy.
         let available = input.stat().size.saturating_sub(from).max(0);
         len = len.min(available as usize);

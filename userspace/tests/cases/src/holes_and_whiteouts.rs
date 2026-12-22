@@ -64,6 +64,10 @@ pub fn holes(path: &str) {
     expect(refused, Err(ENXIO), "data in the last hole");
     let refused = seek(&file, 9 * CHUNK, SEEK_HOLE);
     expect(refused, Err(ENXIO), "a hole at the end");
+    for whence in [SEEK_DATA, SEEK_HOLE] {
+        let refused = seek(&file, -1i64 as u64, whence);
+        expect(refused, Err(ENXIO), "a hole or data before the start");
+    }
     // The end of a file is a hole.
     must(file.set_len(5 * CHUNK + 10).map_err(|_| 0), "shrinking");
     let end = seek(&file, 5 * CHUNK, SEEK_HOLE);

@@ -1459,14 +1459,13 @@ impl OpenFile {
             Whence::Set => Some(offset),
             Whence::Cur => (*position as i64).checked_add(offset),
             Whence::End => size.checked_add(offset),
-            Whence::Data if offset < 0 => None,
-            Whence::Data if offset >= size => return Err(Errno::ENXIO),
+            Whence::Data | Whence::Hole if !(0..size).contains(&offset) => {
+                return Err(Errno::ENXIO)
+            }
             Whence::Data => {
                 let data = self.next_data(offset as u64)?.ok_or(Errno::ENXIO)?;
                 Some(data.start as i64)
             }
-            Whence::Hole if offset < 0 => None,
-            Whence::Hole if offset >= size => return Err(Errno::ENXIO),
             Whence::Hole => {
                 let mut at = offset as u64;
                 while let Some(data) = self.next_data(at)?.filter(|data| data.start == at) {
