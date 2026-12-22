@@ -698,7 +698,7 @@ The first device to claim a name keeps it until udev applies its own priorities.
 
 `/dev/loop-control` gives out disks of major 7. `losetup` or `mount -o loop` binds one to an open file, from a byte offset and up to a size limit. A mount holds an exclusive claim on the device until the filesystem has written its last changes. Clearing a disk still in use asks its last close to detach the file. The binding appears under `/sys/block/loop0/loop`, and a partition of that disk as `/dev/loop0p1`.
 
-Each binding has a queue and a worker. The block layer passes the worker the pages of a batch so it can read or write a run of them in one call to the backing inode. A flush calls `fsync` on that inode, so both barriers of an inner journal commit reach the disk under the outer filesystem. Attaching a file checks the chain of disks under it for a cycle. Each worker waits only on the filesystem below, even under pressure, since throttling writes back the file being written and reclaim only tries locks to drop clean pages.
+Each binding has a queue and a worker. The block layer passes the worker the pages of a batch so it can read or write a run of them in one call to the backing inode. A flush calls `fsync` on that inode, so both barriers of an inner journal commit reach the disk under the outer filesystem. On a filesystem without holes, such as FAT, zeroing a range writes zeros and a discard does nothing. Attaching a file checks the chain of disks under it for a cycle. Each worker waits only on the filesystem below, even under pressure, since throttling writes back the file being written and reclaim only tries locks to drop clean pages.
 
 ## VFAT
 
