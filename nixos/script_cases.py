@@ -110,6 +110,31 @@ NAMES = ['T=tool; $T "$x"', 'export T="tool a"; $T $x', "f() { local T=tool; $T 
          "while read -r _ i; do echo \"$i\"; done <<<@", "read -r i _ <<<@; echo \"$i\"", 'HOME=$x; tool "$HOME"; echo "$HOME"',
          'export HOME="$x"; echo "${HOME:-none}"; (HOME=q; echo "$HOME"); echo "$HOME"', 'PATH=$PATH; tool "$x"',
          'f() { local HOME=/a; echo "$HOME"; }; f; echo "${#HOME}"']
+HELPERS = ["drop() { unset x; }", "drop() { x=put; }", "drop() { local x=own; }", "drop() { local x; unset x; }", "drop() { :; }",
+           "drop() { export x; }", "drop() { y=2; }", "drop() { read -r x <<<read; }", "drop() { (unset x); }", "drop() { drop2; }; drop2() { unset x; }",
+           "drop() { x=$(echo sub); }", "drop() { for x in a b; do :; done; }", "drop() { ((n += 1)); }", "drop() { : \"${x:=unset}\"; }"]
+CALLERS = ['f() { local x=2; drop; echo "$x"; }', "f() { drop; echo \"$x\"; }", "f() { local x; drop; echo \"${x-gone}\"; }",
+           'f() { for i in 1 2; do echo "$x$y$n"; drop; done; }', 'f() { local x=2; g; echo "$x"; }; g() { local x=3; drop; echo "$x"; }',
+           'f() { local x=2; g; echo "$x"; }; g() { drop; echo "$x"; }', 'f() { local x=2; (drop; echo "$x"); echo "$x"; }',
+           'f() { while [ "$n" -lt 9 ]; do n="${n}0"; drop; echo "$x$y"; done; }', 'f() { local x=2; unset x; echo "${x-gone}"; drop; echo "${x-gone}"; }',
+           'f() { local y=$x; for i in a b; do for j in a b; do drop; echo "$x$y$n"; done; done; }']
+# How a number arrives from a file or a command.
+COUNTS = ["5", "5\\r", "\\r5", " 5", "5 ", "\\t5\\v", "5\\f", "\\n5", "+5", "-5", "--5", "+ 5", "5 5", "5x", "0x5", "05", "008", "", " ", "5\\302\\240",
+          "9223372036854775807", "9223372036854775808", "-9223372036854775808", "\\377", "5\\0", "5\\n6"]
+COUNTED = ['[ "$c" -eq 5 ] && echo yes || echo "$?"', 'test 5 -lt "$c" && echo yes || echo "$?"', '[[ $c -eq 5 ]] && echo yes || echo "$?"',
+           '[ $c -ge -5 ] && echo yes || echo "$?"', '(exit "$c"); echo "$?"', 'g() { return "$c"; }; g; echo "$?"', 'printf "%d" "$c"; echo "$?"',
+           'echo "$((c + 1))"', 'echo "$(( $c - 1 ))"', '(( c > 1 )) && echo yes || echo "$?"', 'echo "$((3-$c))"', 'echo "$((3+$c))" "$((-$c))"',
+           'echo "${HOME:0:c}"', 'echo "${HOME:$c:1}"', 'n=$c; ((n--)); echo "$n"', 'read -r u v <<<"$c"; echo "$u$v"',
+           'for i in $c; do echo "$i"; done', 'case $c in [0-9]) echo digit ;; [0-9]*) echo digits ;; *) echo other ;; esac', 'echo "${#c}${c%?}"']
+# What a kernel does not take as an argument.
+SIZES = ['tool "$l"', 'x=$l tool ok', 'tool "$l" >out', '(tool "$l")', 'y=$(tool "$l")', 'tool "$l" | tool copy', 'exec tool "$l"', '{ exec tool "$l"; }',
+         'tool "$l" 2>missing/a']
+# Bash needs very long for a pattern with a star that matches late or never.
+LARGE = ['echo "${#l}"', 'y=${l//z/yy}; echo "${#y}"', 'y=${l%% *}; echo "${#y}"', 'y=${l##*z}; echo "${#y}"', 'y=${l#* }; echo "${#y}"', 'y=${l% *}; echo "${#y}"',
+         'case $l in *x*) echo hit ;; *) echo miss ;; esac', '[[ $l == *zz ]] && echo hit', 'echo "${l:0:3}${l: -3}"', 'tool copy <<<"$l" >out',
+         'echo "$l" >out', 'printf "%s:%d" "$l" 7 >out', 'printf %q "$l" >out', 'for i in $l; do echo "${#i}"; done', 'y=${l/$l/same}; echo "$y"',
+         'y=${l^^}; echo "${y:0:2}"', 'read -r y <<<"$l"; echo "${#y}"', '[[ $l < y ]] && echo less || echo more', 'export l; echo "${l:1:2}"; tool ok',
+         '[[ $l =~ ^z ]] && echo hit', 'y=$l$l; echo "${#y}"', 'set -- "$l" b; echo "$#"', 'a=("$l" b); echo "${#a[@]}"', 'l=$(echo "$l"); echo "${#l}"']
 CONTEXTS = [
     "@ #", "(@ #)\n#", "{ @ #; } || echo caught\n#", "x=$(@ #); echo \"$x$?\"\n#",
     "if @ false; then :; fi; #", "if [ -f a ]; then @ else @ fi; #",
@@ -349,7 +374,8 @@ class Grammar:
         if self.rng.randrange(4):
             group = pick([self.expansion, self.expansion, self.tests, self.arithmetic,
                           self.printing, self.reading, self.shell, self.options,
-                          self.descriptors, self.arrays, self.processes, self.traps, self.names, self.errors])
+                          self.descriptors, self.arrays, self.processes, self.traps, self.names, self.errors,
+                          self.helpers, self.counts, self.sizes, self.signs])
             header = pick(["", "", "#strict\n", "#strict\n", "set -x\n"])
             value = shlex.quote(pick(VALUES))
             setup = pick([f"x={value}", f"export x={value}", f"x=$(printf %s {value})", "unset x"])
@@ -418,6 +444,44 @@ class Grammar:
         for _ in range(self.rng.randint(1, 3)):
             bodies.append(self.failures() if self.rng.randrange(5) else self.service())
         return "#activation\n" + "\n#snippet\n".join(bodies)
+
+    def helpers(self):
+        """Functions which share or hide variables, defined once or twice."""
+        pick = self.rng.choice
+        calls = [pick(HELPERS), pick(CALLERS), "f"]
+        for _ in range(self.rng.randrange(3)):
+            calls += pick([[pick(HELPERS)], [pick(CALLERS)], ['echo "$x$y$n"']]) + ["f"]
+        return "y=0; j=\n" + "\n".join(calls) + '\necho "${x-gone}$y$n"'
+
+    def counts(self):
+        pick = self.rng.choice
+        text = "".join(pick(COUNTED) + "\n" for _ in range(self.rng.randint(1, 3)))
+        return f"c=$(printf '{pick(COUNTS)}')\n" + text
+
+    def sizes(self):
+        """Values which a process cannot get as an argument, and commands
+        which do not run for that reason."""
+        pick = self.rng.choice
+        value = pick(["l=$(tool long)", "l=x$(tool long)x", "l=é$(tool long)é", 'l="$(tool long) $x"'])
+        command = pick(SIZES) if self.rng.randrange(2) else pick(LARGE)
+        shape = pick(["@", "@", "@ || echo \"caught $?\"", "if @; then echo yes; else echo \"no $?\"; fi", "! @", "f() { @; echo in; }; f || echo out",
+                      "set +e; @", "@ && echo yes", "set +e; trap 'echo \"E$?\"' ERR; @", "trap 'echo \"T$?\"' EXIT; @"])
+        return value + "\n" + shape.replace("@", "{ " + command + "; }" if ";" in command else command) + '\necho "next $?"'
+
+    def signs(self):
+        """Arithmetic without the blanks that keep signs apart."""
+        pick = self.rng.choice
+
+        def operand():
+            return pick(["n", "$n", "k", "$k", "5", "-5", "(k)", "($k)", "-$k", "+$n", "--n", "++n", "n--", "n++", "~k", "!n", "- $k", "${k}", "0"])
+
+        text = operand()
+        for _ in range(self.rng.randint(1, 3)):
+            text += pick(["+", "-", "*", "-", "+", "<", "==", "&&", "?1:", ",", " - ", "- ", " -", "**", "%"]) + operand()
+        return f"k={pick(['-2', '-1', '$(echo -3)', '4', '+2'])}; n=$(echo {pick(['3', '-3', '0'])})\n" + pick([
+            f'echo "$(({text}))"', f"(({text})) || echo $?", f'[[ {text.replace(" ", "")} -eq 1 ]] && echo yes' if not set(text) & set("<()&!?") else f'y=$(({text})); echo "$y"',
+            f'echo "${{HOME:{text.split(",")[0]}:1}}"' if "?" not in text and "++" not in text and "--" not in text else f'echo "$(({text}))"',
+        ]) + '\necho "$n$k"'
 
     def names(self):
         pick = self.rng.choice
