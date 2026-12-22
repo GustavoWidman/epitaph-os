@@ -11,9 +11,9 @@ pub const LOG: u32 = 65536 * SECTORS;
 pub const BASE: u32 = 65538;
 pub const GROUP: u32 = 1 << 18;
 pub const NODE: usize = 4 * BLOCK;
-pub const MAGIC: &[u8; 8] = b"CAIRN005";
+pub const MAGIC: &[u8; 8] = b"CAIRN006";
 /// Bytes of a superblock before its checksum.
-pub const SUPER: usize = 152;
+pub const SUPER: usize = 508;
 
 #[derive(Clone)]
 pub struct SparseDisk {

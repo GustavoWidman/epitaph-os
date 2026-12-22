@@ -107,6 +107,7 @@ fn errno(err: Error) -> Errno {
         Error::Io => Errno::EIO,
         Error::Full => Errno::ENOSPC,
         Error::Corrupt => Errno::EUCLEAN,
+        Error::Version | Error::Features(_) => Errno::EINVAL,
         Error::Missing => Errno::ENOENT,
         Error::Exists => Errno::EEXIST,
         Error::Invalid => Errno::EINVAL,
@@ -952,10 +953,6 @@ pub fn mount(
 /// frame does not stay on the stack under that of [`start`].
 #[inline(never)]
 fn open(device: &Arc<BlockDevice>, read_only: bool) -> Result<Volume<Disk>, Errno> {
-    if identify(device).is_none() {
-        log!(Error, "Epitaph cairn: {} has no volume", device.name);
-        return Err(Errno::EINVAL);
-    }
     if device.disk.logical() as usize != cairn::SECTOR {
         log!(
             Error,
@@ -968,11 +965,22 @@ fn open(device: &Arc<BlockDevice>, read_only: bool) -> Result<Volume<Disk>, Errn
     }
     let disk = Disk(Writes::new(device.clone()));
     let mut volume = Volume::mount_within(disk, volume::memory_to_mount()).map_err(|err| {
-        log!(
-            Error,
-            "Epitaph cairn: cannot mount {}: {err:?}",
-            device.name
-        );
+        let name = &device.name;
+        match err {
+            Error::Corrupt if identify(device).is_none() => {
+                log!(Error, "Epitaph cairn: {name} has no volume");
+                return Errno::EINVAL;
+            }
+            Error::Version => log!(
+                Error,
+                "Epitaph cairn: {name} has another version of the format than CAIRN006, so make the volume again"
+            ),
+            Error::Features(bits) => log!(
+                Error,
+                "Epitaph cairn: the volume on {name} uses features that are not known: {bits:#x}"
+            ),
+            _ => log!(Error, "Epitaph cairn: cannot mount {name}: {err:?}"),
+        }
         errno(err)
     })?;
     if !read_only {

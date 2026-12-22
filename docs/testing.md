@@ -325,7 +325,7 @@ nix develop -c cargo test --locked -p cairn damaged_volume_sweep -- --ignored --
 Parser and checker fuzz targets live in the separate workspace
 `crates/cairn/fuzz` (excluded from the root workspace and CI) and cover
 `superblock`, `tree_node`, `log_record`, `map_index` and `cairn_check`. Because
-CAIRN005 permits a single log record up to the remainder of the 256 MiB log
+CAIRN006 permits a single log record up to the remainder of the 256 MiB log
 ring, both replay and `cairn-check` can allocate up to 256 MiB for one record
 while verifying its checksum; raise libFuzzer's `-malloc_limit_mb` and
 `-rss_limit_mb` limits (to account for those buffers alongside AddressSanitizer

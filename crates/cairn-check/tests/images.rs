@@ -138,7 +138,7 @@ fn image(items: Vec<Item>, free: u32) -> Image {
         disk.insert(home, map);
     }
     index.resize(B, 0);
-    let mut header = b"CAIRN005".to_vec();
+    let mut header = b"CAIRN006".to_vec();
     header.extend(1u64.to_le_bytes());
     header.extend(3u64.to_le_bytes());
     header.extend(0u32.to_le_bytes());
@@ -151,6 +151,7 @@ fn image(items: Vec<Item>, free: u32) -> Image {
     header.extend([7; 16]);
     header.extend([0; 64]);
     header.extend(SECRET.map(u64::to_le_bytes).as_flattened());
+    header.resize(508, 0);
     header.extend(crc32c(&header).to_le_bytes());
     header.resize(B, 0);
     disk.insert(0, header.clone());
@@ -179,7 +180,7 @@ fn checksums() {
     let mut good = image(tree(), FREE);
     assert!(check(&mut good).is_clean());
     for (block, byte, location) in [
-        (0, 152, "superblock 0"),
+        (0, 508, "superblock 0"),
         (BASE + 16, 4, "map block 65554"),
         (BASE, 0, "map block 65538"),
         (LEAF, 30, "node 65558"),
@@ -429,8 +430,8 @@ fn cli_is_read_only_and_reports_multiple_faults() {
 }
 
 fn seal(header: &mut [u8]) {
-    let sum = crc32c(&header[..152]);
-    header[152..156].copy_from_slice(&sum.to_le_bytes());
+    let sum = crc32c(&header[..508]);
+    header[508..512].copy_from_slice(&sum.to_le_bytes());
 }
 
 #[test]
@@ -448,6 +449,35 @@ fn both_headers_are_checked_but_only_one_owns_blocks() {
     older[48..52].copy_from_slice(&END.to_le_bytes());
     seal(older);
     expect(disk, "superblock 0", "map root pointer");
+}
+
+#[test]
+fn a_volume_that_cannot_be_read_says_why() {
+    let change = |at: usize, bytes: &[u8]| {
+        let mut disk = image(tree(), FREE);
+        for slot in 0..2 {
+            let header = disk.0.get_mut(&slot).unwrap();
+            header[at..at + bytes.len()].copy_from_slice(bytes);
+            seal(header);
+        }
+        disk
+    };
+    expect(change(0, b"CAIRN005"), "superblock 0", "CAIRN005");
+    expect(
+        change(0, b"CAIRN005"),
+        "superblock 1",
+        "make the volume again",
+    );
+    expect(change(152, &[0, 0, 2, 0]), "superblock 0", "0x20000");
+    expect(change(156, &[1]), "superblock 0", "padding");
+
+    // One of them is enough for a mount to refuse the volume.
+    let mut disk = image(tree(), FREE);
+    let header = disk.0.get_mut(&1).unwrap();
+    header[152] = 1;
+    seal(header);
+    let report = check(&mut disk);
+    assert!(report.errors[0].contains("not known: 0x1"), "{report:?}");
 }
 
 #[test]
