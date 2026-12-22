@@ -71,10 +71,14 @@ fmls a8e2fff4a414a465
 fmov 8e57005fa0fbe93f
 fmsub befde75df165b7db
 fmul 64a6b20f319abd50
+fmulx bc3f87681268efb5
 fneg 5cca61f1309fb3ce
 fnmadd 5b133628c927c665
 fnmsub 3b8c508ada52edbe
 fnmul 1cce0037afff5662
+frecpe aa3fb048e458c530
+frecps 1813632d0322fa64
+frecpx 572ec5f1ed4910d4
 frinta 780b3aad0e43d3e4
 frinti 95ca65e6aa306e94
 frintm 723d8c9c3490e0db
@@ -82,6 +86,8 @@ frintn 92abdae5be1d39fd
 frintp 4b93f8a8853bc1ed
 frintx 19e17c0e76474546
 frintz b1e6f441ea2e8df6
+frsqrte 4192d92de0cf18f5
+frsqrts 509cf9d7f9acc239
 fsqrt 577ee2d77cc0f407
 fsub 2215bbe5f6ba75f7
 ins 1d453d6f40923807
@@ -191,9 +197,11 @@ uqshl 1b6613010cb6cabd
 uqshrn 448324fa8508615f
 uqsub ecf4e285943df1c6
 uqxtn 3fd128d551fc8740
+urecpe 2fab56a94f1733f6
 urhadd 03555c3e6fdffce1
 urshl bd54cf8e48c13dad
 urshr 303eb64256db5f7d
+ursqrte e88b4fc1b8f7a936
 ursra 84cf53041b0daee4
 ushl a3414b4b30a8e740
 ushll 26f87f2161c20ff8

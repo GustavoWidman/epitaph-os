@@ -9,10 +9,7 @@ use arm_host::baseline::form;
 const REGISTERS: [(u32, u32); 4] = [(0, 1), (8, 0), (16, 1), (24, 0)];
 
 /// Instructions of the list that the decoder still refuses.
-const MISSING: &[&str] = &[
-    "fmulx", "frecpe", "frecps", "frecpx", "frsqrte", "frsqrts", "sqabs", "sqneg", "suqadd",
-    "urecpe", "ursqrte", "usqadd",
-];
+const MISSING: &[&str] = &["sqabs", "sqneg", "suqadd", "usqadd"];
 
 #[test]
 fn arm_decoder_takes_the_floating_point_and_simd_of_armv8() {

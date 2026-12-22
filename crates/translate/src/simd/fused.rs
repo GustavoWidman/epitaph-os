@@ -26,6 +26,12 @@ pub(crate) enum Operands {
         subtract: bool,
         element: Option<u8>,
     },
+    /// FRECPS, or FRSQRTS when `root`: the negated product of two
+    /// registers fused with a constant.
+    ArmStep {
+        registers: [u8; 2],
+        root: bool,
+    },
 }
 
 impl Fma {
@@ -52,6 +58,13 @@ impl Fma {
                 w.put_bool(negate);
                 w.put_bool(subtract);
                 w.put_opt(element, crate::codec::Writer::put_u8);
+            }
+            Operands::ArmStep { registers, root } => {
+                w.put_u8(2);
+                for reg in registers {
+                    w.put_u8(reg);
+                }
+                w.put_bool(root);
             }
         }
     }
@@ -91,6 +104,14 @@ impl Fma {
                     subtract,
                     element,
                 }
+            }
+            2 => {
+                let registers = r.get_array::<2>()?;
+                let root = r.get_bool()?;
+                if dst >= 32 || registers.iter().any(|&reg| reg >= 32) || width > 128 {
+                    return None;
+                }
+                Operands::ArmStep { registers, root }
             }
             _ => return None,
         };
@@ -140,6 +161,19 @@ impl Fma {
                     }
                     let value = format.arm_fused(values, state.fpcr, &mut state.fpsr);
                     let bit = lane * bits;
+                    result[usize::from(bit / 64)] |= value << (bit % 64);
+                }
+                state.v[usize::from(self.dst)] = result;
+                return;
+            }
+            Operands::ArmStep { registers, root } => {
+                let source = registers.map(|r| state.v[usize::from(r)]);
+                let mut result = [0; 2];
+                for lane in 0..self.count {
+                    let bit = lane * bits;
+                    let [a, b] =
+                        source.map(|v| (v[usize::from(bit / 64)] >> (bit % 64)) & mask(bits));
+                    let value = format.arm_step(a, b, root, state.fpcr, &mut state.fpsr);
                     result[usize::from(bit / 64)] |= value << (bit % 64);
                 }
                 state.v[usize::from(self.dst)] = result;
@@ -199,7 +233,26 @@ impl Format {
         }
     }
 
-    fn arm_fused(&self, mut inputs: [u64; 3], control: u64, flags: &mut u64) -> u64 {
+    fn arm_fused(&self, inputs: [u64; 3], control: u64, flags: &mut u64) -> u64 {
+        self.arm_sum(inputs, None, control, flags)
+    }
+
+    /// 2 - a * b, or (3 - a * b) / 2 when `root`, rounded once.
+    fn arm_step(&self, a: u64, b: u64, root: bool, control: u64, flags: &mut u64) -> u64 {
+        let two = (self.bias as u64 + 1) << self.fraction;
+        let three = two | 1 << (self.fraction - 1);
+        let addend = if root { three } else { two };
+        self.arm_sum([a ^ self.sign, b, addend], Some(root), control, flags)
+    }
+
+    /// FPMulAdd, or the sum of a reciprocal step when `step` says which.
+    fn arm_sum(
+        &self,
+        mut inputs: [u64; 3],
+        step: Option<bool>,
+        control: u64,
+        flags: &mut u64,
+    ) -> u64 {
         let quiet = 1 << (self.fraction - 1);
         let default = self.infinity | quiet;
         let flush = control & (1 << 24) != 0;
@@ -232,15 +285,24 @@ impl Format {
         if (magnitude(x) == 0 && magnitude(y) == self.infinity)
             || (magnitude(y) == 0 && magnitude(x) == self.infinity)
         {
-            *flags |= 1;
-            return default;
+            // A step gives two, or one and a half, without an exception.
+            let one = (self.bias as u64) << self.fraction;
+            return match step {
+                None => {
+                    *flags |= 1;
+                    default
+                }
+                Some(false) => (self.bias as u64 + 1) << self.fraction,
+                Some(true) => one | quiet,
+            };
         }
         if let Some(v) = ordered.into_iter().find(|&v| magnitude(v) > self.infinity) {
             return propagate(v);
         }
         let mode = control >> 22 & 3;
         let mut status = Mxcsr(((mode & 1) << 14) | ((mode & 2) << 12) | (u64::from(flush) << 15));
-        let value = self.arithmetic(inputs, false, false, &mut status, true);
+        let halve = step == Some(true);
+        let value = self.arithmetic(inputs, false, false, &mut status, true, halve);
         *flags |= (status.0 & 1) | ((status.0 >> 1) & 0x1e);
         if magnitude(value) > self.infinity {
             default
@@ -250,7 +312,7 @@ impl Format {
     }
 
     fn fused(&self, inputs: [u64; 3], negate: bool, subtract: bool, status: &mut Mxcsr) -> u64 {
-        self.arithmetic(inputs, negate, subtract, status, false)
+        self.arithmetic(inputs, negate, subtract, status, false, false)
     }
 
     fn arithmetic(
@@ -260,6 +322,7 @@ impl Format {
         subtract: bool,
         status: &mut Mxcsr,
         arm: bool,
+        halve: bool,
     ) -> u64 {
         let quiet = 1 << (self.fraction - 1);
         let magnitude = |x: u64| x & !self.sign;
@@ -349,7 +412,7 @@ impl Format {
         } else {
             return zero;
         };
-        self.round(sum, scale, sign, status, arm)
+        self.round(sum, scale - i32::from(halve), sign, status, arm)
     }
 
     fn round(&self, sum: u128, scale: i32, sign: u64, status: &mut Mxcsr, arm: bool) -> u64 {

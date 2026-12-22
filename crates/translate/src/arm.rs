@@ -5,6 +5,7 @@ mod bits;
 mod convert;
 mod doubling;
 mod elements;
+mod estimates;
 mod floating;
 mod halving;
 mod integer;
