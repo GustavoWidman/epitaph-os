@@ -2,14 +2,16 @@
 //!
 //! Whoever changes a set also does the operations that were waiting for the
 //! change, under the set's lock, and then wakes the threads they belong to,
-//! which only learn how it went.
+//! which only learn how it went. As thousands may wait, it lets go of the lock
+//! after every so many operations. Whoever takes it then goes on with that
+//! first, so that nothing comes in between.
 
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 pub use ::ipc::sem::Op;
 use ::ipc::{
-    sem::{Attempt, Caller, Finished, Owner, Set},
+    sem::{Attempt, Caller, Finished, Owner, Set, Settled},
     Ids, Perm, READ, WRITE,
 };
 use abi::Errno;
@@ -17,11 +19,15 @@ use cred::UserNs;
 
 use super::{now, Limit, Namespace};
 use crate::{
-    process::{self, current, signal, Pid, Restart},
-    sched::WaitQueue,
-    sync::IrqSpinLock,
+    process::{self, current, Pid},
+    sched,
+    sync::{IrqSpinLock, IrqSpinLockGuard},
     time::Instant,
 };
+
+/// How many operations of those who wait are tried in one go, with interrupts
+/// masked: about as many as one call may have.
+const PIECE: usize = 512;
 
 /// The sets of a namespace. The table's lock comes before that of a set.
 pub struct Sets {
@@ -57,21 +63,11 @@ struct State {
 }
 
 /// A thread that waits for its operations to be done.
-struct Waiter {
-    outcome: IrqSpinLock<Option<Result<(), Errno>>>,
-    done: WaitQueue,
-}
-
-impl PartialEq for Waiter {
-    fn eq(&self, other: &Waiter) -> bool {
-        core::ptr::eq(self, other)
-    }
-}
+type Waiter = super::Waiter<()>;
 
 fn wake(finished: Finished<Arc<Waiter>>) {
     for (waiter, outcome) in finished {
-        *waiter.outcome.lock() = Some(outcome);
-        waiter.done.wake_all();
+        waiter.finish(outcome);
     }
 }
 
@@ -84,6 +80,24 @@ pub struct Status {
 }
 
 impl Shared {
+    /// The set, once everyone went on who can after the last change.
+    fn settled(&self) -> IrqSpinLockGuard<'_, State> {
+        loop {
+            let mut finished = Vec::new();
+            let mut state = self.state.lock();
+            let settled = match &mut state.set {
+                Some(set) => set.go_on(&mut finished),
+                None => Settled::Yes,
+            };
+            if settled == Settled::Yes && finished.is_empty() {
+                return state;
+            }
+            drop(state);
+            wake(finished);
+            sched::reschedule_if_needed();
+        }
+    }
+
     /// Runs `f` on the set, and then wakes whom it let go on. `EIDRM` if the
     /// set was removed.
     fn with<R>(
@@ -91,20 +105,24 @@ impl Shared {
         f: impl FnOnce(&mut Set<Arc<Waiter>>, &mut Finished<Arc<Waiter>>) -> Result<(R, Touched), Errno>,
     ) -> Result<R, Errno> {
         let mut finished = Vec::new();
-        let outcome = {
-            let mut state = self.state.lock();
+        let (outcome, settled) = {
+            let mut state = self.settled();
             let state = &mut *state;
             let set = state.set.as_mut().ok_or(Errno::EIDRM)?;
-            f(set, &mut finished).map(|(result, touched)| {
+            let outcome = f(set, &mut finished).map(|(result, touched)| {
                 match touched {
                     Touched::No => {}
                     Touched::Operated => state.operated = now(),
                     Touched::Changed => state.changed = now(),
                 }
                 result
-            })
+            });
+            (outcome, set.is_settled())
         };
         wake(finished);
+        if !settled {
+            drop(self.settled());
+        }
         outcome
     }
 
@@ -180,7 +198,7 @@ impl Sets {
         let set = Shared {
             count,
             state: IrqSpinLock::new(State {
-                set: Some(Set::new(count)),
+                set: Some(Set::in_pieces(count, PIECE)),
                 operated: 0,
                 changed: now(),
             }),
@@ -227,10 +245,7 @@ impl Sets {
         let waiter = set.with(|set, finished| match set.operate(&ops, caller, finished)? {
             Attempt::Done => Ok((None, Touched::Operated)),
             Attempt::Blocked(blocking) => {
-                let waiter = Arc::new(Waiter {
-                    outcome: IrqSpinLock::new(None),
-                    done: WaitQueue::new(),
-                });
+                let waiter = Arc::new(Waiter::new());
                 set.wait(ops, caller, blocking, waiter.clone());
                 Ok((Some(waiter), Touched::No))
             }
@@ -238,18 +253,11 @@ impl Sets {
         let Some(waiter) = waiter else {
             return Ok(());
         };
-        let outcome = || *waiter.outcome.lock();
-        let given_up = match signal::wait(&waiter.done, deadline, Restart::Never, outcome) {
-            Ok(Some(outcome)) => return outcome,
-            Ok(None) => Errno::EAGAIN,
-            Err(err) => err,
-        };
-        let cancelled = set.with(|set, _| Ok((set.cancel(&waiter), Touched::No)));
-        match cancelled {
-            Ok(true) => Err(given_up),
-            // It was done, or the set removed, just before.
-            _ => waiter.done.wait_until(outcome),
-        }
+        waiter.wait(deadline, || {
+            let cancelled = set.with(|set, _| Ok((set.cancel(&waiter), Touched::No)));
+            // Without the set, its removal finished the waiter.
+            cancelled.unwrap_or(false)
+        })
     }
 
     /// The id of the set in the place `index`.
@@ -330,7 +338,7 @@ impl Sets {
             table.semaphores -= removed.count;
             removed
         };
-        let set = removed.state.lock().set.take();
+        let set = removed.settled().set.take();
         wake(set.map(Set::remove).unwrap_or_default());
         Ok(())
     }
