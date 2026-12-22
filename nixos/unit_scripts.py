@@ -423,7 +423,10 @@ def rewrite(text, shell, closure, noop, blocked=None, programs=None):
         line = 1
         for index, original in enumerate(lines):
             if index in pending:
-                path, _ = pending[index]
+                # Relative to the directory of the units. With its store path a
+                # change to any unit would change this one too, and a switch
+                # would restart it.
+                path = "/".join(pending[index][0].parts[-3:])
                 positions[index] = line
                 updated[index] = original.rstrip("\n") + f"\nX-Epitaph-Program={path}\n"
             line += updated[index].count("\n")

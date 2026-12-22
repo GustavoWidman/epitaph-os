@@ -320,6 +320,18 @@ pub enum Test {
     Execute,
 }
 
+/// The file that a fragment's `X-Epitaph-Program=` names. A relative path
+/// starts at the fragment's directory, so that the text of a unit does not
+/// change with the store path of all units. A generation can also give the
+/// store path itself.
+pub(super) fn locate(path: &str, fragment: &str) -> Option<String> {
+    if path.starts_with('/') {
+        return store_path(path).then(|| path.to_string());
+    }
+    let (directory, _) = fragment.rsplit_once('/')?;
+    executable(path, "").then(|| format!("{directory}/{path}"))
+}
+
 pub(super) fn store_path(path: &str) -> bool {
     executable(path, "/nix/store/")
 }
