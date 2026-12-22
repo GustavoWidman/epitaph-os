@@ -4,7 +4,7 @@ use core::arch::asm;
 use super::{gic, gicv2m, its, random, serial, smp, timer, Aarch64};
 use crate::{
     acpi::{Fadt, Madt, PsciConduit},
-    arch::contract::platform::Platform,
+    arch::contract::platform::{CpuStart, Platform},
     irq::Msi,
     time::{self, Instant},
 };
@@ -30,12 +30,17 @@ impl Platform for Aarch64 {
         gic::send_kick(hardware_id);
     }
 
-    unsafe fn start_cpu(
+    unsafe fn prepare_cpu(
         hardware_id: u64,
         stack_top: usize,
         arg: usize,
-    ) -> Result<(), &'static str> {
-        unsafe { smp::start_cpu(hardware_id, stack_top, arg) }
+    ) -> Result<CpuStart, &'static str> {
+        // SAFETY: the caller's.
+        unsafe { smp::prepare_cpu(hardware_id, stack_top, arg) }
+    }
+
+    fn start_cpu(start: CpuStart) -> Result<(), &'static str> {
+        smp::start_cpu(start)
     }
 
     fn allocate_msi(requester_id: u32, cpus: &[usize]) -> Result<Vec<(Msi, usize)>, &'static str> {

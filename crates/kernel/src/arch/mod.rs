@@ -10,7 +10,7 @@ pub use contract::{
     cpu::Cpu,
     debug::{Debug, Request as TraceRequest, Shape},
     paging::{Entries, Paging, Reach},
-    platform::Platform,
+    platform::{CpuStart, Platform},
     serial::{Input, Names as SerialNames, Serial},
     user::{SignalDelivery, SignalReturn, TrapFrame as UserFrame, User},
     Arch,

@@ -6,6 +6,16 @@ use crate::{
     time::Instant,
 };
 
+/// A start of a CPU that is prepared.
+#[derive(Clone, Copy)]
+pub struct CpuStart {
+    pub hardware_id: u64,
+    /// The physical addresses of the first code that it runs and of what
+    /// that code reads.
+    pub code: u64,
+    pub parameters: u64,
+}
+
 /// Interrupt controllers, the clock, the per-CPU timer and power.
 pub trait Platform {
     /// Brings up the boot CPU's interrupt controllers, the clock and timer,
@@ -25,17 +35,24 @@ pub trait Platform {
     /// handler calls `smp::on_kick`.
     fn send_kick(hardware_id: u64);
 
-    /// Starts the CPU named `hardware_id`, which loads the kernel's
-    /// exception vectors, address space and stack `stack_top` and calls
-    /// `smp::secondary_main(arg)` with interrupts masked. Returns once the
-    /// start is under way.
+    /// Prepares a start of the CPU named `hardware_id`: it is to load the
+    /// kernel's exception vectors, address space and stack `stack_top` and
+    /// call `smp::secondary_main(arg)` with interrupts masked. A CPU of an
+    /// earlier start that is not there yet either still finds what was
+    /// prepared for it or stops.
     ///
     /// # Safety
     ///
-    /// `stack_top` is the top of a mapped stack that nothing else uses, and
-    /// the CPU is not running.
-    unsafe fn start_cpu(hardware_id: u64, stack_top: usize, arg: usize)
-        -> Result<(), &'static str>;
+    /// `stack_top` is the top of a mapped stack that nothing else ever uses,
+    /// and the CPU is not running.
+    unsafe fn prepare_cpu(
+        hardware_id: u64,
+        stack_top: usize,
+        arg: usize,
+    ) -> Result<CpuStart, &'static str>;
+
+    /// Has the CPU go, and returns once the start is under way.
+    fn start_cpu(start: CpuStart) -> Result<(), &'static str>;
 
     /// Message-signalled interrupts for the PCI function `requester_id`,
     /// one per entry of `cpus`, each delivered to the CPU it names by its

@@ -1,0 +1,8 @@
+# A CPU that starts so late that the next one has its turn does not get in
+# its way.
+boot ktest
+kernel epitaph
+options late_cpu tests=smp::late_cpu
+expect suite ktest start
+expect test smp::late_cpu pass
+expect suite ktest end pass=1 fail=0

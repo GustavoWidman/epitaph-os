@@ -12,7 +12,7 @@ use core::{
 
 use super::{check, sched::Join, Test, TestResult};
 use crate::{
-    arch::{Arch, Cpu, CurrentArch},
+    arch::{Arch, Cpu, CurrentArch, Platform},
     irq,
     mm::{
         frame,
@@ -39,6 +39,7 @@ const NEW: u64 = 0x9e3_f4a3e;
 
 pub(super) const TESTS: &[Test] = &[
     ("every_cpu_up", every_cpu_up),
+    ("late_cpu", late_cpu),
     ("failed_try", failed_try),
     ("locked_counter", locked_counter),
     ("split_lock", split_lock),
@@ -65,6 +66,33 @@ fn spin_until(mut done: impl FnMut() -> bool) -> bool {
         spin_loop();
     }
     true
+}
+
+/// A CPU that comes only when it was given up and the next one is being
+/// started stops, and the others run as if it were not there. It takes an
+/// option on the command line, without which every CPU is on time.
+fn late_cpu() -> TestResult {
+    if !smp::late::is_there() {
+        return Ok(());
+    }
+    let online = percpu::online();
+    check(
+        online.len() == smp::listed_cpus() - 1,
+        "other than one CPU is not online",
+    )?;
+    let join = Join::new();
+    for cpu in online.iter() {
+        join.spawn_on(only(cpu), move || {
+            check(
+                percpu::this().id == cpu
+                    && percpu::this().hardware_id == CurrentArch::hardware_id(),
+                "a CPU has the number of another",
+            )
+        })?;
+    }
+    join.wait(online.len())?;
+    locked_counter()?;
+    tlb_shootdown()
 }
 
 fn every_cpu_up() -> TestResult {
