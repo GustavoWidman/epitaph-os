@@ -15,6 +15,7 @@ use unit::journal::{Id, Identity};
 use unit::load::snapshot::{Snapshot, Tree};
 use unit::load::Files;
 use unit::specifier::Host;
+use unit::virtualization::Signs;
 use unit::words::{self, Environment};
 use unit::zone::Zones;
 
@@ -201,8 +202,52 @@ pub fn host(problems: &mut Vec<String>) -> (Host, bool, Identity) {
             .unwrap_or(0),
         os_release: variables("/etc/os-release"),
         zones: Zones::new(zone_file),
+        virtualization: virtualization(),
     };
     (host, existing.is_none(), identity)
+}
+
+fn virtualization() -> &'static str {
+    let firmware = [
+        "product_name",
+        "sys_vendor",
+        "board_vendor",
+        "bios_vendor",
+        "product_version",
+    ];
+    // A property of the device tree ends with a zero byte.
+    let property = |name: &str| {
+        let text = read_line(&format!("/proc/device-tree/{name}"));
+        text.split('\0').next().unwrap_or_default().to_string()
+    };
+    let nodes = fs::read_dir("/proc/device-tree").into_iter().flatten();
+    let signs = Signs {
+        firmware: firmware.map(|name| read_line(&format!("/sys/class/dmi/id/{name}"))),
+        processor: hypervisor_letters(),
+        hypervisor: property("hypervisor/compatible"),
+        machine: property("compatible"),
+        fw_cfg: nodes
+            .flatten()
+            .any(|node| node.file_name().to_string_lossy().contains("fw-cfg")),
+        container: std::env::var("container").unwrap_or_default(),
+    };
+    signs.name()
+}
+
+#[cfg(target_arch = "x86_64")]
+fn hypervisor_letters() -> Option<[u8; 12]> {
+    use std::arch::x86_64::__cpuid;
+    const HYPERVISOR: u32 = 1 << 31;
+    let (basic, named) = (__cpuid(1), __cpuid(0x4000_0000));
+    let mut letters = [0; 12];
+    let parts = [named.ebx, named.ecx, named.edx].map(u32::to_le_bytes);
+    letters.copy_from_slice(parts.as_flattened());
+    (basic.ecx & HYPERVISOR != 0).then_some(letters)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn hypervisor_letters() -> Option<[u8; 12]> {
+    None
 }
 
 /// What a zone's clocks do, from the files that the C library reads too.

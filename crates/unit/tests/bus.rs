@@ -95,6 +95,7 @@ fn signature(name: &str) -> &'static str {
     match name {
         "Version"
         | "Architecture"
+        | "Virtualization"
         | "ControlGroup"
         | "DefaultStandardOutput"
         | "SystemState"
