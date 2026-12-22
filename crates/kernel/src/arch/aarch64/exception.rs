@@ -5,7 +5,10 @@ core::arch::global_asm!(include_str!("../../asm/aarch64_gdbstub_exception_test.S
 
 use core::{arch::asm, fmt};
 
-use super::uaccess::{self, KernelFrame};
+use super::{
+    firmware,
+    uaccess::{self, KernelFrame},
+};
 use crate::arch::contract::exception as contract;
 use crate::exception::{self, ExceptionContext, ExceptionKind};
 
@@ -96,12 +99,19 @@ pub(crate) fn run_probe_loop() -> ! {
 }
 
 /// A synchronous exception at EL1: a data abort inside a user-access
-/// routine resumes at its fixup, and anything else is fatal.
+/// routine resumes at its fixup, one of the firmware's ends the call to it,
+/// and anything else is fatal.
 #[unsafe(no_mangle)]
 extern "C" fn aarch64_kernel_sync_entry(frame: &mut KernelFrame) {
     let (metadata, far) = read_syndrome();
     let class = metadata.exception_class();
     if class == DATA_ABORT_CURRENT_EL_EXCEPTION_CLASS && uaccess::fixup(frame, far) {
+        return;
+    }
+    let kind = Exceptions.classify(class).as_str();
+    let what = format_args!("{kind} fault_addr={far:#x} {metadata}");
+    if let Some(status) = crate::firmware::fault(frame.elr, &what) {
+        firmware::end_call(frame, status);
         return;
     }
     // The frame sits right below what the stack held.

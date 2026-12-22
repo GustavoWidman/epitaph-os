@@ -1178,6 +1178,7 @@ dependencies = [
  "coredump",
  "cpio",
  "cred",
+ "efi",
  "epitaph-boot",
  "errata",
  "ext4",

@@ -12,6 +12,7 @@ mod control;
 mod cpu;
 mod debug;
 mod exception;
+pub(crate) mod firmware;
 mod fpu;
 mod gdt;
 pub(crate) mod i8042;

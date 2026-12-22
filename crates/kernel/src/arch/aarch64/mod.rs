@@ -11,6 +11,7 @@ mod cpu;
 mod debug;
 mod exception;
 pub(crate) mod features;
+pub(crate) mod firmware;
 mod gic;
 mod gicv2m;
 mod its;
