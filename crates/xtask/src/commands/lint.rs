@@ -8,7 +8,7 @@ use crate::platform::Target;
 use crate::utils::{run_command, workspace_root};
 
 /// The feature sets the kernel is built with.
-const KERNELS: [&str; 4] = ["", "ktest", "profile", "ktest,profile"];
+const KERNELS: [&str; 5] = ["", "ktest", "profile", "ktest,profile", "kcov"];
 
 /// Shell programs of the repository itself. Those of the images run in a
 /// busybox shell.
