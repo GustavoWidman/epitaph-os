@@ -15,7 +15,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -132,7 +132,9 @@ fn run(case: &str, disk: &str, seed: u64, steps: Option<usize>) {
         // What `reach` runs in a program of its own.
         "hold-args" => hold_args(),
         "tools" => tools(disk),
+        "encrypted" => encrypted(disk),
         "timings" => timings(disk),
+        "crypt_timings" => crypt_timings(disk),
         _ => fail(format!("no case {case}")),
     }
 }
@@ -1669,6 +1671,103 @@ fn model(disk: &str, seed: u64, steps: usize) {
     drop(region);
     check("VmSwap at the end", own_swapped_kib(), swapped - in_region);
     area.off();
+}
+
+/// The area is a dm-crypt disk, which must take pages when there is no memory
+/// left to encrypt them into.
+fn encrypted(disk: &str) {
+    on_crypt(disk, "512", |mapped| {
+        for case in [touch, short, off] {
+            case(mapped);
+        }
+    });
+}
+
+/// Does `work` with a dm-crypt disk on `disk` whose sectors have `sector`
+/// bytes.
+fn on_crypt(disk: &str, sector: &str, work: impl FnOnce(&str)) {
+    const TOOL: &str = "/nix/profile/disk/cryptsetup";
+    const KEY: &str = "/tmp/swap-key";
+    let run = |args: &[&str]| {
+        let output = Command::new(TOOL)
+            .args(args)
+            .output()
+            .unwrap_or_else(|err| fail(format!("{TOOL}: {err}")));
+        if !output.status.success() {
+            let said = String::from_utf8_lossy(&output.stderr);
+            fail(format!("cryptsetup {args:?}: {}: {said}", output.status));
+        }
+    };
+    fs::write(KEY, [7; 64]).unwrap_or_else(|err| fail(format!("{KEY}: {err}")));
+    let _ = fs::create_dir("/run");
+    let open = ["open", "--type", "plain", "--cipher", "aes-xts-plain64"];
+    let key = ["--key-size", "512", "--key-file", KEY];
+    let of = ["--sector-size", sector, disk, "crypt"];
+    run(&[&open[..], &key, &of].concat());
+    work("/dev/mapper/crypt");
+    run(&["close", "crypt"]);
+}
+
+/// How fast 4 KiB and 1 MiB go to and from the disk past the page cache, one
+/// at a time and 32 at once: as it is, and with dm-crypt on it.
+fn crypt_timings(disk: &str) {
+    device_timings("raw", disk);
+    for sector in ["512", "4096"] {
+        let name = format!("crypt{sector}");
+        on_crypt(disk, sector, |mapped| device_timings(&name, mapped));
+    }
+}
+
+fn device_timings(name: &str, disk: &str) {
+    const O_DIRECT: i32 = if cfg!(target_arch = "aarch64") {
+        0o200000
+    } else {
+        0o40000
+    };
+    /// What is read and written, of which the host may keep all in memory.
+    const SPAN: usize = 256 << 20;
+    const TIME: Duration = Duration::from_millis(500);
+    let mut report = cases::bench::report();
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(O_DIRECT)
+        .open(disk)
+        .unwrap_or_else(|err| fail(format!("{disk}: {err}")));
+    let fill = vec![0x5a; 1 << 20];
+    for (size, size_name) in [(1 << 20, "1m"), (4096, "4k")] {
+        for (writes, op) in [(true, "write"), (false, "read")] {
+            for depth in [1, 32] {
+                let next = AtomicU64::new(0);
+                let start = Instant::now();
+                std::thread::scope(|scope| {
+                    for _ in 0..depth {
+                        scope.spawn(|| {
+                            let mut memory = vec![0u8; size + PAGE];
+                            let from = memory.as_ptr().align_offset(PAGE);
+                            let buffer = &mut memory[from..from + size];
+                            buffer.copy_from_slice(&fill[..size]);
+                            while start.elapsed() < TIME {
+                                let turn = next.fetch_add(1, Ordering::Relaxed);
+                                let at = turn * size as u64 % SPAN as u64;
+                                let done = match writes {
+                                    true => file.write_all_at(buffer, at),
+                                    false => file.read_exact_at(buffer, at),
+                                };
+                                done.unwrap_or_else(|err| fail(format!("{op} of {disk}: {err}")));
+                            }
+                        });
+                    }
+                });
+                let bytes = next.load(Ordering::Relaxed) as f64 * size as f64;
+                report(
+                    &format!("{name}_{op}_{size_name}_qd{depth}"),
+                    bytes / start.elapsed().as_secs_f64() / (1 << 20) as f64,
+                    "MiB/s",
+                );
+            }
+        }
+    }
 }
 
 /// util-linux makes the area with a label and a UUID that blkid finds and
