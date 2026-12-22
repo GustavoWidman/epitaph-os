@@ -234,35 +234,6 @@ impl Drop for Charge {
     }
 }
 
-/// Closes `files`, which were in flight to a socket that is closed, outside
-/// every lock. One may be a socket with files in flight to it, and so on: the
-/// calling task closes those after it, as its stack would not hold a long
-/// chain of them.
-fn close_all(files: VecDeque<Arc<OpenFile>>) {
-    if files.is_empty() {
-        return;
-    }
-    let task = sched::current();
-    match &mut *task.closing.lock() {
-        Some(waiting) => return waiting.extend(files),
-        none => *none = Some(files),
-    }
-    loop {
-        let next = {
-            let mut waiting = task.closing.lock();
-            let next = waiting.as_mut().and_then(VecDeque::pop_front);
-            if next.is_none() {
-                *waiting = None;
-            }
-            next
-        };
-        match next {
-            Some(file) => drop(file),
-            None => return,
-        }
-    }
-}
-
 /// One message in a receive queue.
 struct Message {
     data: Bytes,
@@ -1726,7 +1697,7 @@ impl Socket {
         let rights = queue
             .iter_mut()
             .flat_map(|message| message.rights.drain(..));
-        close_all(rights.collect());
+        sched::current().close_all(rights.collect());
         drop(queue);
         match role {
             Role::Connected(peer) if self.kind.connected() => {
