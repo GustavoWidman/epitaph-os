@@ -74,6 +74,8 @@ jobs:
         run: TMPDIR=/dev/shm cargo test --manifest-path userspace/init/Cargo.toml --locked
       - name: Compare the units of two versions
         run: python3 nixos/test_restarts.py
+      - name: Look for packages that the binary cache does not have
+        run: python3 nixos/test_cached.py
       - uses: ./.github/actions/save
         with:
           cache: unit
