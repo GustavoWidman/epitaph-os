@@ -78,10 +78,14 @@ pub(crate) fn probes() -> bool {
     cmdline::options().any(|option| option == "probe")
 }
 
-/// Has the boot fail once it comes to `stage` if `fail_at=` names it.
+/// Has the boot fail once it comes to `stage` if `fail_at=` names it, or hang
+/// if `hang_at=` does.
 pub(crate) fn reach(stage: &str) {
     if cmdline::value("fail_at") == Some(stage) {
         crate::fail(format_args!("the command line asks for it at {stage}"));
+    }
+    while cmdline::value("hang_at") == Some(stage) {
+        core::hint::spin_loop();
     }
 }
 
