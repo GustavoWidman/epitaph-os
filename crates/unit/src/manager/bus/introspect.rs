@@ -70,6 +70,8 @@ pub(super) fn methods(interface: &str) -> &'static [Method] {
             ("ListUnitsByPatterns", &["as", "as"], "a(ssssssouso)"),
             ("ListUnitsByNames", &["as"], "a(ssssssouso)"),
             ("ListJobs", &[], "a(usssoo)"),
+            ("GetJobAfter", &["u"], "a(usssoo)"),
+            ("GetJobBefore", &["u"], "a(usssoo)"),
             ("SetEnvironment", &["as"], ""),
             ("UnsetEnvironment", &["as"], ""),
             ("UnsetAndSetEnvironment", &["as", "as"], ""),
@@ -129,7 +131,11 @@ pub(super) fn methods(interface: &str) -> &'static [Method] {
             ("ResetFailed", &[], ""),
         ],
         SCOPE => &[("Abandon", &[], "")],
-        JOB => &[("Cancel", &[], "")],
+        JOB => &[
+            ("Cancel", &[], ""),
+            ("GetAfter", &[], "a(usssoo)"),
+            ("GetBefore", &[], "a(usssoo)"),
+        ],
         PROPERTIES => &[
             ("Get", &["s", "s"], "v"),
             ("GetAll", &["s"], "a{sv}"),

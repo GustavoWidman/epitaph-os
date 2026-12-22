@@ -348,6 +348,9 @@ impl<F: Files> Manager<F> {
                 }
                 job_path(*id)
             }
+            (MANAGER, "GetJobAfter" | "GetJobBefore", [U32(id)]) => {
+                self.jobs_beside(*id, member == "GetJobAfter")?
+            }
             (MANAGER, "CancelJob", [U32(id)]) => {
                 return Ok(Dispatch::Event(Event::CancelJob { client, id: *id }))
             }
@@ -476,6 +479,12 @@ impl<F: Files> Manager<F> {
                 };
                 return operation(client, self.name_of(id).clone(), method, args)
                     .map(Dispatch::Event);
+            }
+            (JOB, "GetAfter" | "GetBefore", _) => {
+                let Object::Job(id) = object else {
+                    return Err(unknown());
+                };
+                self.jobs_beside(id, member == "GetAfter")?
             }
             (JOB, "Cancel", _) => {
                 let Object::Job(id) = object else {
@@ -615,7 +624,31 @@ impl<F: Files> Manager<F> {
     }
 
     fn list_jobs(&self) -> Value {
-        let jobs = self.jobs.iter().map(|(&id, job)| {
+        self.job_rows(self.jobs.keys().copied())
+    }
+
+    /// The jobs that wait for job `id` to end, or without `after` those that
+    /// it waits for itself.
+    fn jobs_beside(&self, id: JobId, after: bool) -> Result<Value, Failure> {
+        let job = self
+            .jobs
+            .get(&id)
+            .ok_or_else(|| refused(Refusal::NoSuchJob(id)))?;
+        let mut others: Vec<JobId> = match after {
+            true => (self.jobs.iter())
+                .filter(|(_, other)| self.blockers(other).any(|blocker| blocker == id))
+                .map(|(&other, _)| other)
+                .collect(),
+            false => self.blockers(job).collect(),
+        };
+        others.sort_unstable();
+        others.dedup();
+        Ok(self.job_rows(others.into_iter()))
+    }
+
+    fn job_rows(&self, ids: impl Iterator<Item = JobId>) -> Value {
+        let jobs = ids.map(|id| {
+            let job = &self.jobs[&id];
             let unit = self.name_of(job.unit);
             Struct(vec![
                 U32(id),

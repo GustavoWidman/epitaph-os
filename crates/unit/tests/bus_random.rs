@@ -822,6 +822,10 @@ fn gen_member(rng: &mut Rng) -> String {
         "LoadUnit",
         "GetUnitByPID",
         "GetJob",
+        "GetJobAfter",
+        "GetJobBefore",
+        "GetAfter",
+        "GetBefore",
         "StartTransientUnit",
         "AbandonScope",
         "AttachProcessesToUnit",
@@ -945,7 +949,7 @@ fn gen_args_for_member(rng: &mut Rng, member: &str, world: &World) -> Vec<Value>
             };
             vec![U32(pid)]
         }
-        "GetJob" => {
+        "GetJob" | "GetJobAfter" | "GetJobBefore" => {
             let id = world
                 .manager
                 .jobs()
