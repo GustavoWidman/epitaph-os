@@ -6,7 +6,7 @@ pub(crate) mod tmpfiles;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 
-use crate::wire;
+use crate::{sys, wire};
 
 /// Runs a tool: its name and arguments in, its exit status out.
 pub type Tool = fn(&str, &[String]) -> i32;
@@ -30,10 +30,11 @@ fn ask(name: &str, arguments: &[String]) -> i32 {
         return 0;
     }
     if name == "journalctl" && matches!(arguments, [arg] if arg == "--smart-relinquish-var") {
-        if let (Some(root), Some(journal)) = (mount_id(c"/"), mount_id(c"/var/log/journal")) {
-            if root == journal {
-                return 0;
-            }
+        // Smart relinquish is a client decision. Only a separate journal mount
+        // needs to be released before the root filesystem goes away.
+        let root = sys::mount_id(c"/");
+        if root.is_some() && root == sys::mount_id(c"/var/log/journal") {
+            return 0;
         }
         return ask(name, &["--relinquish-var".into()]);
     }
@@ -140,27 +141,4 @@ fn systemctl(name: &str, arguments: &[String]) -> i32 {
         .chain(arguments.iter().cloned())
         .collect();
     ask("systemctl", &arguments)
-}
-
-/// Smart relinquish is a client decision. Only a separate journal mount
-/// needs to be released before the root filesystem goes away.
-fn mount_id(path: &std::ffi::CStr) -> Option<u64> {
-    const MOUNT: u32 = 0x1000;
-    let mut stat = std::mem::MaybeUninit::<abi::Statx>::zeroed();
-    // SAFETY: statx writes a complete fixed-size struct on success.
-    unsafe {
-        if libc::syscall(
-            libc::SYS_statx,
-            libc::AT_FDCWD,
-            path.as_ptr(),
-            0,
-            MOUNT,
-            stat.as_mut_ptr(),
-        ) != 0
-        {
-            return None;
-        }
-        let stat = stat.assume_init();
-        (stat.stx_mask & MOUNT != 0).then_some(stat.stx_mnt_id)
-    }
 }

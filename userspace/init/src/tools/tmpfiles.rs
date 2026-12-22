@@ -5,7 +5,7 @@ mod attributes;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Write};
 use std::os::unix::fs::{
@@ -19,7 +19,7 @@ use unit::specifier::{Context, Host, User};
 use unit::tmpfiles::{self, device, path_matches, Item, Kind, Scope, DIRECTORIES};
 use unit::words;
 
-use crate::held::{self, Held};
+use crate::held::{self, gather, Held, Visitor};
 use crate::sys::{self, c_string, check};
 use crate::users;
 
@@ -433,16 +433,28 @@ impl Run<'_> {
         }
     }
 
-    /// Does something about each file that matches an item.
+    /// Does something about each file that matches an item, whatever becomes
+    /// of the others. Returns the first error.
     fn each(
         &mut self,
         item: &Item,
         mut act: impl FnMut(&mut Self, &Path) -> io::Result<()>,
     ) -> io::Result<()> {
-        for path in self.matches(item) {
-            act(self, &Place::find(&path, false)?.path)?;
+        self.each_named(item, |run, path, _| act(run, path))
+    }
+
+    /// The same, with the name that a file goes by.
+    fn each_named(
+        &mut self,
+        item: &Item,
+        mut act: impl FnMut(&mut Self, &Path, &str) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut outcome = Ok(());
+        for name in self.matches(item) {
+            let done = Place::find(&name, false).and_then(|place| act(self, &place.path, &name));
+            gather(&mut outcome, done);
         }
-        Ok(())
+        outcome
     }
 
     // Making.
@@ -562,7 +574,7 @@ impl Run<'_> {
                     if !item.force && (!item.replace || found.is_symlink()) {
                         return Ok(());
                     }
-                    remove_tree(path)?;
+                    held::remove(path)?;
                 }
                 created(symlink(target, path), path, |_| {
                     fs::read_link(path).is_ok_and(|link| link == Path::new(target))
@@ -593,7 +605,7 @@ impl Run<'_> {
             Kind::Adjust => self.each(item, |run, path| run.adjust(item, path, false, 0)),
             Kind::AdjustTree => self.each(item, |run, path| run.adjust_tree(item, path)),
             Kind::Attributes(letter) => self.each(item, |_, path| {
-                attributes::apply(item, &Held::open(path)?, letter)
+                attributes::apply(item, Held::open(path)?, letter)
             }),
             Kind::Exclude | Kind::ExcludeAlone | Kind::Remove | Kind::RemoveTree => Ok(()),
         }
@@ -620,7 +632,7 @@ impl Run<'_> {
                     false => Err(problem("something else is there".to_string())),
                 }
             }
-            Ok(_) if item.replace => remove_tree(path).map(|()| true),
+            Ok(_) if item.replace => held::remove(path).map(|()| true),
             Ok(_) => Err(problem("something else is there".to_string())),
         }
     }
@@ -670,14 +682,13 @@ impl Run<'_> {
     }
 
     fn adjust_tree(&mut self, item: &Item, path: &Path) -> io::Result<()> {
-        self.adjust(item, path, false, 0)?;
         let held = Held::open(path)?;
+        let mut outcome = self.adjust_held(item, &held, false, 0);
         if held.metadata()?.is_dir() {
-            for path in held.entries()? {
-                self.adjust_tree(item, &path)?;
-            }
+            let below = held.each_below(|file| self.adjust_held(item, file, false, 0));
+            gather(&mut outcome, below);
         }
-        Ok(())
+        outcome
     }
 
     /// C+ merges trees, retaining existing files. New entries inherit
@@ -722,30 +733,31 @@ impl Run<'_> {
     // Removing.
 
     fn remove(&mut self, item: &Item) -> io::Result<()> {
-        let gone = |error: &io::Error| {
-            error.kind() == io::ErrorKind::NotFound
-                || error.kind() == io::ErrorKind::DirectoryNotEmpty
-        };
-        let act: fn(&Path) -> io::Result<()> = match item.kind {
-            Kind::Remove => remove_one,
-            Kind::RemoveTree => remove_tree,
-            Kind::EmptiedDirectory => |path| {
-                // The child paths go through this directory's /proc/self/fd entry.
-                let directory = Held::open(path)?;
-                directory
-                    .entries()?
-                    .iter()
-                    .try_for_each(|path| remove_tree(path))
-            },
-            _ => return Ok(()),
-        };
-        for path in self.matches(item) {
-            match Place::find(&path, false).and_then(|place| act(&place.path)) {
-                Err(error) if !gone(&error) => return Err(error),
-                _ => {}
-            }
+        match item.kind {
+            Kind::Remove => self.each(item, |_, path| unless_in_use(remove_one(path))),
+            Kind::RemoveTree => self.each_named(item, |run, path, name| {
+                let held = Held::open(path)?;
+                if !held.metadata()?.is_dir() {
+                    return fs::remove_file(path);
+                }
+                let mut outcome = run.empty(held, name);
+                gather(&mut outcome, unless_in_use(fs::remove_dir(path)));
+                outcome
+            }),
+            Kind::EmptiedDirectory => self.each_named(item, |run, path, name| {
+                let held = Held::open(path)?;
+                match held.metadata()?.is_dir() {
+                    true => run.empty(held, name),
+                    false => Ok(()),
+                }
+            }),
+            _ => Ok(()),
         }
-        Ok(())
+    }
+
+    /// Removes what is in a directory, except for what other items are about.
+    fn empty(&self, directory: Held, name: &str) -> io::Result<()> {
+        Cleaner::new(self.items, &directory, None, false)?.clean(directory, name)
     }
 
     fn clean(&mut self, item: &Item) -> io::Result<()> {
@@ -768,84 +780,160 @@ impl Run<'_> {
             return Ok(());
         };
         let before = SystemTime::now() - Duration::from_micros(age);
-        for path in self.matches(item) {
-            let place = match Place::find(&path, false) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                place => place?,
-            };
-            let Ok(held) = Held::open(&place.path) else {
-                continue;
-            };
-            let found = held.metadata()?;
-            if found.is_dir() {
-                let files = !item.keep_first_level;
-                self.clean_directory(&held, &path, found.dev(), before, files)?;
+        self.each_named(item, |run, path, name| {
+            let held = Held::open(path)?;
+            if !held.metadata()?.is_dir() {
+                return Ok(());
             }
-        }
-        Ok(())
+            Cleaner::new(run.items, &held, Some(before), item.keep_first_level)?.clean(held, name)
+        })
+    }
+}
+
+/// Removes files from a directory.
+struct Cleaner<'a> {
+    items: &'a [Item],
+    /// Only what is older than that, if it is set.
+    before: Option<SystemTime>,
+    /// Not what is in the directory itself, only what is below that.
+    keep_first_level: bool,
+    device: u64,
+    mount: Option<u64>,
+    /// Whether the directory is where its filesystem is mounted.
+    is_mount_point: bool,
+    /// The paths of the sockets there are, once one was found.
+    sockets: Option<HashSet<String>>,
+}
+
+impl<'a> Cleaner<'a> {
+    fn new(
+        items: &'a [Item],
+        directory: &Held,
+        before: Option<SystemTime>,
+        keep_first_level: bool,
+    ) -> io::Result<Cleaner<'a>> {
+        let mount = directory.mount();
+        let above = Held::open(directory.path().join(".."))?;
+        Ok(Cleaner {
+            items,
+            before,
+            keep_first_level,
+            device: directory.metadata()?.dev(),
+            mount,
+            is_mount_point: above.mount() != mount,
+            sockets: None,
+        })
     }
 
-    /// Removes what is older than `before` from a directory, which goes by the
-    /// name of `name`. Returns whether nothing is left.
-    fn clean_directory(
-        &self,
-        directory: &Held,
-        name: &str,
-        device: u64,
-        before: SystemTime,
-        files: bool,
-    ) -> io::Result<bool> {
-        let mut empty = true;
-        for path in directory.entries()? {
-            // Somebody else may have removed it.
-            let Ok(held) = Held::open(&path) else {
-                continue;
-            };
-            let found = held.metadata()?;
-            let last = path.file_name().unwrap_or_default().to_string_lossy();
-            let name = format!("{}/{last}", name.trim_end_matches('/'));
-            // What another item is about is its business.
-            let claimed = self.items.iter().find(|item| {
-                path_matches(&item.path, &name)
-                    && !matches!(
-                        item.kind,
-                        Kind::Adjust | Kind::AdjustTree | Kind::Attributes(_)
-                    )
-            });
-            let keeps = found.dev() != device || found.is_dir() && is_locked(&held);
-            if keeps || claimed.is_some_and(|item| item.kind != Kind::ExcludeAlone) {
-                empty = false;
-                continue;
-            }
-            let old = |time: i64| {
-                let time = SystemTime::UNIX_EPOCH + Duration::from_secs(time.max(0) as u64);
-                time < before
-            };
-            if found.is_dir() {
-                // What cannot be looked into stays, and the rest is cleaned.
-                let cleaned = self.clean_directory(&held, &name, device, before, true);
-                let emptied = cleaned.unwrap_or(false);
-                let removable = emptied && claimed.is_none() && old(found.mtime());
-                if !(removable && fs::remove_dir(&path).is_ok()) {
-                    empty = false;
-                }
-                continue;
-            }
-            // What a program may still wait at stays, and so does root's
-            // sticky file.
-            let kind = found.file_type();
-            let special = kind.is_socket() || kind.is_char_device() || kind.is_block_device();
-            let times = [found.atime(), found.mtime(), found.ctime()];
-            let goes = files
-                && claimed.is_none()
-                && !special
-                && found.mode() & 0o1000 == 0
-                && times.into_iter().all(old);
-            if !(goes && fs::remove_file(&path).is_ok()) {
-                empty = false;
-            }
+    fn clean(mut self, directory: Held, name: &str) -> io::Result<()> {
+        held::walk(directory, PathBuf::from(name), &mut self)
+    }
+
+    /// The item that a file belongs to, as its path or its pattern.
+    fn claim(&self, name: &Path) -> Option<&Item> {
+        // No pattern is that long, and a user can nest directories for ever.
+        if name.as_os_str().len() > libc::PATH_MAX as usize {
+            return None;
         }
-        Ok(empty)
+        let name = name.to_string_lossy();
+        self.items.iter().find(|item| {
+            path_matches(&item.path, &name)
+                && !matches!(
+                    item.kind,
+                    Kind::Adjust | Kind::AdjustTree | Kind::Attributes(_)
+                )
+        })
+    }
+
+    fn is_old(&self, time: i64) -> bool {
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(time.max(0) as u64);
+        self.before.is_none_or(|before| time < before)
+    }
+
+    /// Whether a program may still wait at a socket. One that is only old
+    /// stays in any case.
+    fn is_live(&mut self, name: &Path) -> bool {
+        self.before.is_some()
+            || self
+                .sockets
+                .get_or_insert_with(bound_sockets)
+                .contains(&*name.to_string_lossy())
+    }
+
+    /// Whether a file goes, leaving aside what it belongs to.
+    fn may_go(&mut self, step: &held::Step) -> bool {
+        let found = step.found;
+        let kind = found.file_type();
+        let is_quota = self.is_mount_point
+            && step.depth == 1
+            && found.uid() == 0
+            && ["aquota.user", "aquota.group", ".journal"]
+                .iter()
+                .any(|name| step.path.ends_with(name));
+        !(self.keep_first_level && step.depth == 1)
+            && !kind.is_char_device()
+            && !kind.is_block_device()
+            // What is marked with the sticky bit stays.
+            && found.mode() & 0o1000 == 0
+            && !is_quota
+            && [found.atime(), found.mtime(), found.ctime()]
+                .into_iter()
+                .all(|time| self.is_old(time))
+            && !(kind.is_socket() && self.is_live(step.name))
+    }
+}
+
+impl Visitor for Cleaner<'_> {
+    fn meet(&mut self, file: &Held, step: &held::Step) -> io::Result<bool> {
+        let claim = self.claim(step.name).map(|item| item.kind);
+        // What another item is about is its business.
+        if step.found.dev() != self.device || claim.is_some_and(|kind| kind != Kind::ExcludeAlone) {
+            return Ok(false);
+        }
+        if step.found.is_dir() {
+            let recovers = self.is_mount_point
+                && step.depth == 1
+                && step.found.uid() == 0
+                && step.path.ends_with("lost+found");
+            return Ok(!recovers && file.mount() == self.mount && !is_locked(file));
+        }
+        if claim.is_none() && self.may_go(step) {
+            unless_in_use(fs::remove_file(step.path))?;
+        }
+        Ok(false)
+    }
+
+    fn leave(&mut self, step: &held::Step) -> io::Result<()> {
+        let stays = self.keep_first_level && step.depth == 1;
+        if stays || self.claim(step.name).is_some() || !self.is_old(step.found.mtime()) {
+            return Ok(());
+        }
+        unless_in_use(fs::remove_dir(step.path))
+    }
+}
+
+/// The paths that sockets are bound to.
+fn bound_sockets() -> HashSet<String> {
+    let table = fs::read_to_string("/proc/net/unix").unwrap_or_default();
+    let paths = table
+        .lines()
+        .filter_map(|line| line.find(" /").map(|at| &line[at + 1..]));
+    paths.map(String::from).collect()
+}
+
+/// It is no error that a directory has files left in it or that something is
+/// mounted there.
+fn unless_in_use(removed: io::Result<()>) -> io::Result<()> {
+    match removed {
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::ResourceBusy
+            ) =>
+        {
+            Ok(())
+        }
+        removed => removed,
     }
 }
 
@@ -888,13 +976,6 @@ fn links_are_protected() -> bool {
 fn remove_one(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path)?.is_dir() {
         true => fs::remove_dir(path),
-        false => fs::remove_file(path),
-    }
-}
-
-fn remove_tree(path: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path)?.is_dir() {
-        true => fs::remove_dir_all(path),
         false => fs::remove_file(path),
     }
 }

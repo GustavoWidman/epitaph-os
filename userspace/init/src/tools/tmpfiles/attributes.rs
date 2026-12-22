@@ -11,11 +11,23 @@ use std::os::unix::fs::MetadataExt;
 use unit::tmpfiles::{self, Item};
 use unit::words;
 
-use super::{links_are_protected, problem, Held};
+use super::{gather, links_are_protected, problem, Held};
 use crate::sys::check;
 use crate::users;
 
-pub(super) fn apply(item: &Item, held: &Held, letter: char) -> io::Result<()> {
+/// Applies an item to a file, and with an upper case letter to all below it.
+pub(super) fn apply(item: &Item, held: Held, letter: char) -> io::Result<()> {
+    let mut outcome = apply_one(item, &held, letter);
+    if letter.is_ascii_uppercase() && held.metadata()?.is_dir() {
+        gather(
+            &mut outcome,
+            held.each_below(|file| apply_one(item, file, letter)),
+        );
+    }
+    outcome
+}
+
+fn apply_one(item: &Item, held: &Held, letter: char) -> io::Result<()> {
     let found = held.metadata()?;
     let arg = item.argument.as_deref().unwrap_or_default();
     let path = CString::new(held.path().as_os_str().as_bytes())?;
@@ -50,11 +62,6 @@ pub(super) fn apply(item: &Item, held: &Held, letter: char) -> io::Result<()> {
                 }
             }
             _ => {}
-        }
-    }
-    if letter.is_ascii_uppercase() && found.is_dir() {
-        for path in held.entries()? {
-            apply(item, &Held::open(path)?, letter)?;
         }
     }
     Ok(())
