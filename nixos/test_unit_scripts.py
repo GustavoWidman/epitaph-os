@@ -539,6 +539,7 @@ case "$1" in
   pwd) echo "$PWD" ;;
   big) printf '%100000s' z ;;
   long) printf '%2000000s' z ;;
+  level) echo "$SHLVL" ;;
   copy) {shutil.which("cat")} ;;
   env) echo "$x" ;;
   cat) shift; {shutil.which("cat")} "$@" ;;
@@ -1598,6 +1599,7 @@ esac
             *[f"c=$(printf '{number}'); [ \"$c\" -eq 5 ] || echo \"$?\"; [[ $c -eq 5 ]] || echo \"$?\"; (exit \"$c\"); echo \"$?\""
               for number in (r"5\r", r"\r5", r"5\n5", r"5\v", r"5\302\240", r" 5\t")],
             '{ echo $((1/0)); } 2>out\necho next', 'f() { echo "$((08))"; }; f 2>out\necho next', '#strict\nunset x; { echo "$x"; } 2>out',
+            'tool level | tool copy; { :; tool level; } | tool copy; : | tool level; (tool level) | tool copy; tool level',
         ]
         self.differential(cases, generated=len(cases))
 

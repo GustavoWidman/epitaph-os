@@ -14,6 +14,8 @@ pub(super) enum Kind {
     Script,
     Substitution,
     Subshell,
+    /// A part of a pipeline, without parentheses of its own.
+    Member,
 }
 
 pub(super) struct Trap {
@@ -102,7 +104,7 @@ where
                     && !self.returning
                     && !self.ended =>
             {
-                if self.kind != Kind::Subshell {
+                if !matches!(self.kind, Kind::Subshell | Kind::Member) {
                     while !self.frames.is_empty() {
                         self.leave_function();
                     }

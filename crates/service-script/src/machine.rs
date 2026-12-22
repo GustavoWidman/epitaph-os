@@ -245,6 +245,7 @@ where
                 path: path.clone(),
                 argv: self.arguments(args)?,
                 tail,
+                counted: !tail || self.kind == Kind::Member,
             },
         };
         let tmp = self.tmp();
@@ -679,7 +680,7 @@ where
                 i32::from(self.open(redirects)?.is_none())
             }
             Step::Pipeline(fail, members) => pipeline(*fail, members, |member| {
-                self.child_shell(Kind::Subshell, member)
+                self.child_shell(Kind::Member, member)
             })?,
             Step::While(until, cond, body) => {
                 let mut last = 0;

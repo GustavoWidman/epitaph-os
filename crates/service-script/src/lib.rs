@@ -35,6 +35,8 @@ enum Expanded {
         path: String,
         argv: Vec<OsString>,
         tail: bool,
+        /// Whether Bash counts the shell that the program replaces.
+        counted: bool,
     },
     Echo(Vec<u8>),
     Noop,
@@ -162,7 +164,13 @@ pub fn run_named<S: Into<OsString>>(
         name,
         test,
         |mode, command, redirects, env, tmp| {
-            let Expanded::External { path, argv, tail } = command else {
+            let Expanded::External {
+                path,
+                argv,
+                tail,
+                counted,
+            } = command
+            else {
                 return Ok(Exit::Status(match command {
                     Expanded::Echo(text) => echo(text),
                     _ => 0,
@@ -176,7 +184,7 @@ pub fn run_named<S: Into<OsString>>(
             } else {
                 env.insert("_".into(), path.into());
             }
-            let level = outside + u32::from(!(explicit || *tail));
+            let level = outside + u32::from(!explicit && *counted);
             env.insert("SHLVL".into(), level.to_string().into());
             if explicit || *tail {
                 return Err(execute(path, argv, env));
