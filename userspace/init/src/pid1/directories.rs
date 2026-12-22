@@ -135,9 +135,9 @@ fn one(path: &str, mode: u32, kind: DirectoryKind, (uid, gid): (u32, u32)) -> io
 pub fn remove(kind: DirectoryKind, path: &str) {
     let public = format!("{}/{path}", kind.root());
     if fs::remove_file(&public).is_err() {
-        let _ = fs::remove_dir_all(&public);
+        let _ = held::remove(Path::new(&public));
     }
-    let _ = fs::remove_dir_all(format!("{}/private/{path}", kind.root()));
+    let _ = held::remove(Path::new(&format!("{}/private/{path}", kind.root())));
 }
 
 pub fn credentials(
