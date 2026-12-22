@@ -1,6 +1,6 @@
 # Testing
 
-`cargo xtask test` builds every image it needs, boots them in QEMU in parallel, and reports one result per test. The kernels, the programs with the images that hold them, and the NixOS systems build side by side, which takes some 5 GiB of memory. All the cargos together run as many compilers as the machine has CPUs, or as `CARGO_BUILD_JOBS` says. What each command prints comes in one piece when it is over, below its name. One that fails does not stop those beside it, and after it only failures are printed. The boots with the highest time limits start first, as one of them that starts last would run on alone. Host unit tests for the pure crates still run through `cargo test`.
+`cargo xtask test` builds every image it needs, boots them in QEMU in parallel, and reports one result per test. The kernels, the programs with the images that hold them, and the NixOS systems build side by side, which takes some 5 GiB of memory. All the cargos together run as many compilers as the machine has CPUs, or as `CARGO_BUILD_JOBS` says. What each command prints comes in one piece when it is over, below its name. One that fails does not stop those beside it, and after it only failures are printed. The boots with the highest time limits start first, as one of them that starts last would run on alone. Host unit tests for the pure crates still run through `cargo test`, and `cargo xtask host` runs all of them, with the initramfs that some need, the tests of the service manager and the comparison of the units of two versions beside them.
 
 ```sh
 nix develop -c cargo xtask test                        # everything, both arches, both kernels
@@ -1157,7 +1157,7 @@ nix develop -c cargo xtask lint    # the format, clippy on every target and feat
 | Job | What it runs |
 | --- | --- |
 | `lint` | `cargo xtask lint`, and whether the lockfiles match the manifests |
-| `unit tests` | `cargo test` of the crates that run on the host, and of the service manager in `userspace/init` |
+| `unit tests` | `cargo xtask host` |
 | `x86_64 on initramfs (1/2)` and `(2/2)`, `x86_64 on disk` | `cargo xtask test --arch x86_64`, on the runner's CPUs through KVM. Two runners split the initramfs tests. |
 | `aarch64 on initramfs (1/3)` to `(3/3)`, `aarch64 on disk` | Epitaph on emulated `aarch64`. Three runners split the initramfs tests. |
 | `x86_64 on disk (nixos)`, `aarch64 on disk (nixos)`, `aarch64 on disk (nixos-mixed)` | The boots of whole NixOS systems. On aarch64 the plain one has a runner of its own. |

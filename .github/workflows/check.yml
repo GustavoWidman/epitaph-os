@@ -67,19 +67,10 @@ jobs:
         with:
           cache: unit
           shell: ci-unit
-      - name: Build the initramfs the vfs tests unpack
-        run: cargo xtask initramfs x86_64
       # The images that the tests of ext4 write over and over are in memory, as
       # the disks of some machines take minutes for them.
       - name: Host tests
-        run: TMPDIR=/dev/shm cargo test --workspace --exclude kernel --exclude loader --locked
-      # A workspace of its own, which `--workspace` leaves out.
-      - name: Tests of the service manager
-        run: TMPDIR=/dev/shm cargo test --manifest-path userspace/init/Cargo.toml --locked
-      - name: Compare the units of two versions
-        run: python3 nixos/test_restarts.py
-      - name: Look for packages that the binary cache does not have
-        run: python3 nixos/test_cached.py
+        run: TMPDIR=/dev/shm cargo xtask host
       - uses: ./.github/actions/save
         with:
           cache: unit
