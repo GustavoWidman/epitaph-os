@@ -280,6 +280,8 @@ case $step in
             sleep 0.2
         done
         falls_back two
+        # The power went while NixOS wrote its configuration.
+        : > /boot/loader/loader.tmp
         to exits boot
         next exits
         ;;

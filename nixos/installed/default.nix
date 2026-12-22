@@ -130,6 +130,10 @@ let
   # On Epitaph the generation's Epitaph half takes the place of the running
   # system, and the boot loader is NixOS's as always.
   switch = pkgs.writeShellScript "switch-to-configuration" ''
+    # NixOS's installer fails while this file is there, which a cut leaves.
+    case "''${1-}" in
+      boot | switch) ${pkgs.coreutils}/bin/rm -f ${efi}/loader/loader.tmp ;;
+    esac
     if [ ! -e /proc/sys/kernel/epitaph_trial ]; then
       exec @out@/bin/switch-to-nixos "$@"
     fi

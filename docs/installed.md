@@ -52,7 +52,7 @@ Epitaph's loader is not signed, so with Secure Boot on the machine keeps startin
 
 A generation of the machine is one of NixOS as always, with a second system in it, `epitaph`. That is the same configuration with units and activation built for Epitaph's service manager. Because it is part of the generation, a half for Epitaph that does not evaluate or build fails the whole build, and `nixos-rebuild` stops before it changes the machine.
 
-On NixOS, `switch-to-configuration` does what it always did. On Epitaph, `switch` first installs the boot entries and then starts the Epitaph half in place of the running one, `test` does only the latter, and `boot` only the former.
+On NixOS, `switch-to-configuration` does what it always did. It first removes a `loader.tmp` that a power cut left on the ESP, with which the installer of NixOS would fail. On Epitaph, `switch` first installs the boot entries and then starts the Epitaph half in place of the running one, `test` does only the latter, and `boot` only the former.
 
 A generation without the module can be switched to from Epitaph as well, with `switch`, `test` or `boot`. Its `switch` starts its services under the running service manager and kernel of Epitaph, and makes NixOS the default, which the next start then gets. A switch back to a generation with the module works from there and from NixOS. The switch may run in an SSH session, as deployment tools have it. The session outlives the restart of sshd and dhcpcd, but on the way to the generation without the module new connections wait for several seconds: dhcpcd then has NixOS's settings, with which it [checks its address](nixos.md) before it uses it.
 
