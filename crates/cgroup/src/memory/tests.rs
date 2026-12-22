@@ -8,7 +8,9 @@ use std::{
 
 use abi::Errno;
 
-use super::{amount, limit, line, Account, Kind, Settings, Stock, SwapEvent, BATCH, NO_LIMIT};
+use super::{
+    amount, limit, line, Account, Bytes, Kind, Loose, Settings, Stock, SwapEvent, BATCH, NO_LIMIT,
+};
 
 fn account(
     name: &'static str,
@@ -159,6 +161,7 @@ fn tallies_add_up_over_groups_and_cpus() {
     low.add(2, Kind::Stack, 5);
     low.add(2, Kind::Table, 3);
     low.add(2, Kind::Buffer, 4);
+    low.add(3, Kind::Object, 2);
     top.add(2, Kind::File, 1);
     low.faulted(3);
     low.read(3);
@@ -170,17 +173,19 @@ fn tallies_add_up_over_groups_and_cpus() {
     assert_eq!((low.private, low.files, low.shared), (0, 1, 1));
     assert_eq!((top.private, top.files, top.shared), (0, 2, 1));
     for tally in [&low, &top] {
-        assert_eq!((tally.stacks, tally.tables, tally.buffers), (5, 3, 2));
+        assert_eq!((tally.stacks, tally.tables), (5, 3));
+        assert_eq!((tally.buffers, tally.objects), (2, 2));
     }
     assert_eq!((top.faults, top.major_faults, top.reclaimed), (1, 1, 9));
     let text = top.text();
     for line in [
         "anon 0",
         "file 12288",
-        "kernel 40960",
+        "kernel 49152",
         "kernel_stack 20480",
         "pagetables 12288",
         "vmalloc 8192",
+        "slab 8192",
         "shmem 4096",
         "inactive_file 8192",
         "pgfault 1",
@@ -291,4 +296,88 @@ fn a_line_of_accounts_goes_one_after_the_other() {
         deepest = account("below", Some(&deepest));
     }
     drop(deepest);
+}
+
+#[test]
+fn bytes_ahead_are_of_one_account() {
+    let ahead = Bytes::new();
+    assert!(!ahead.take(1, 16));
+    assert_eq!(ahead.take_of_page(1, 96), None);
+    assert!(ahead.take(1, 4000), "all there are");
+    assert!(!ahead.take(1, 16));
+    assert_eq!(ahead.put(1, 4000), Some(0));
+    assert_eq!(ahead.put(2, 16), None, "the bytes of another");
+    assert_eq!(ahead.take_of_page(1, 96), None);
+    assert!(ahead.take(1, 8000), "what was left of two pages");
+    assert_eq!(ahead.put(1, 8000), Some(0));
+    assert_eq!(ahead.take_of_page(2, 1024), Some((1, 8000)));
+    assert_eq!(ahead.account(), 2);
+    assert_eq!(ahead.empty(), Some((2, 3072)));
+    assert_eq!(ahead.empty(), None);
+    assert_eq!((ahead.account(), ahead.put(2, 16)), (0, None));
+}
+
+#[test]
+fn a_cpu_gives_back_what_it_has_too_much() {
+    let ahead = Bytes::new();
+    ahead.take_of_page(1, 2048);
+    let pages: Vec<u32> = (0..16).filter_map(|_| ahead.put(1, 1024)).collect();
+    assert_eq!(pages.iter().sum::<u32>(), 2);
+    assert_eq!(ahead.empty(), Some((1, 2048 + 16 * 1024 - 2 * 4096)));
+}
+
+/// CPUs that make objects of two accounts and free those of each other. Each
+/// page that was charged comes back once nothing has any of it.
+#[test]
+fn all_pages_come_back_from_bytes() {
+    const SIZES: [u32; 4] = [16, 112, 1280, 3072];
+    let charged = [const { AtomicUsize::new(0) }; 3];
+    let loose = [const { Loose::new() }; 3];
+    let objects = Mutex::new(Vec::new());
+    let give = |account: u32, pages: u32| {
+        charged[account as usize].fetch_sub(pages as usize, Ordering::Relaxed);
+    };
+    let loosen = |(account, bytes): (u32, u32)| {
+        give(account, loose[account as usize].add(bytes));
+    };
+    thread::scope(|scope| {
+        for cpu in 0..4usize {
+            let (charged, objects) = (&charged, &objects);
+            scope.spawn(move || {
+                let ahead = Bytes::new();
+                for turn in 0..20_000 {
+                    let account = 1 + (turn / 64 + cpu as u32) % 2;
+                    let size = SIZES[(turn as usize * 7 + cpu) % SIZES.len()];
+                    if !ahead.take(account, size) {
+                        charged[account as usize].fetch_add(1, Ordering::Relaxed);
+                        ahead.take_of_page(account, size).map(loosen);
+                    }
+                    let freed = {
+                        let mut objects = objects.lock().unwrap();
+                        objects.push((account, size));
+                        let at = turn as usize * 31 % objects.len();
+                        (objects.len() > 500).then(|| objects.swap_remove(at))
+                    };
+                    if let Some((account, size)) = freed {
+                        match ahead.put(account, size) {
+                            Some(pages) => give(account, pages),
+                            None => loosen((account, size)),
+                        }
+                    }
+                }
+                ahead.empty().map(loosen);
+            });
+        }
+    });
+    let held = |account: u32| {
+        let objects = objects.lock().unwrap();
+        let sizes = objects.iter().filter(|object| object.0 == account);
+        sizes.map(|object| object.1 as usize).sum::<usize>()
+    };
+    for account in [1, 2] {
+        let pages = charged[account as usize].load(Ordering::Relaxed);
+        assert_eq!(pages, held(account).div_ceil(4096), "and no more");
+    }
+    objects.lock().unwrap().drain(..).for_each(loosen);
+    assert_eq!(charged.map(AtomicUsize::into_inner), [0; 3]);
 }
