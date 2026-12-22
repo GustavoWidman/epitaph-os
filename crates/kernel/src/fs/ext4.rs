@@ -102,6 +102,10 @@ pub use fiemap::{fiemap, start_swap};
 const PAGE: u64 = PAGE_SIZE as u64;
 /// Files whose writeback is in flight at once.
 const WRITEBACK_WAVE: usize = 64;
+/// How many pages the flusher sends before it has the disk make them durable:
+/// 8 MiB. A flush covers everything that the disk has taken, whoever wrote it,
+/// so an `fsync` beside the flusher waits for up to this much of its data.
+const WRITEBACK_PIECE: usize = (8 << 20) / PAGE_SIZE;
 const EXT4_SUPER_MAGIC: i64 = 0xef53;
 /// How long a change waits in memory before the flusher commits it, as
 /// Linux's default `commit=` does.
@@ -863,37 +867,68 @@ impl Shared {
         self.flusher.wake_all();
     }
 
-    /// Writes back those of `files`, which are in order, that are still dirty.
+    /// Writes back those of `files`, which are in order, that are still dirty:
+    /// what is dirty in each when its turn comes, and no more, so a file that
+    /// is written without end does not keep the others waiting.
     ///
-    /// The files go in waves, each file's data sent before the wave waits
-    /// for any, so their writes reach the disk together. A wave holds its
-    /// files' writeback locks, taken in inode order like every other
-    /// holder of more than one. It leaves out a file that nobody can read any
-    /// more, which stays listed as dirty for one who opens it by its handle
-    /// before a commit frees it.
+    /// The files go together up to [`WRITEBACK_PIECE`], each file's data sent
+    /// before the wait for any, so their writes reach the disk together. A
+    /// larger file goes in pieces, with its writeback lock let go between
+    /// them. The locks are taken in inode order like every other holder of
+    /// more than one. The disk's cache is flushed before a piece that would
+    /// leave more than one in it. A wave leaves out a file that nobody can
+    /// read any more, which stays listed as dirty for one who opens it by its
+    /// handle before a commit frees it.
     fn write_back_files(&self, files: &[u32]) -> Result<(), Errno> {
         let mut result = Ok(());
+        let mut unflushed = 0;
         for files in files.chunks(WRITEBACK_WAVE) {
             let wave = Wave::new(self, files);
-            let mut pending = Vec::with_capacity(wave.files.len());
-            for node in &wave.files {
-                if self.is_left_to_waves(node) {
-                    wave.is_through_with(node);
-                    continue;
+            let mut nodes = wave.files.iter().peekable();
+            let mut due = None;
+            while nodes.peek().is_some() {
+                if unflushed >= WRITEBACK_PIECE {
+                    result = self.flush_data().and(result);
+                    unflushed = 0;
                 }
-                match node.start_write_back() {
-                    Ok(Some(started)) => pending.push((node, started)),
-                    ended => {
-                        result = ended.map(drop).and(result);
+                let mut pending = Vec::with_capacity(nodes.len());
+                let mut room = WRITEBACK_PIECE;
+                while let Some(&node) = nodes.peek().filter(|_| room > 0) {
+                    let started = match self.is_left_to_waves(node) {
+                        true => Ok(None),
+                        false => node.start_write_back(&mut due, room),
+                    };
+                    let is_last = match &started {
+                        Ok(None) => true,
+                        Err(err) if stays_dirty(*err) => true,
+                        _ => due.as_ref().is_none_or(PageSet::is_empty),
+                    };
+                    if is_last {
+                        due = None;
+                        nodes.next();
+                    }
+                    match started {
+                        Ok(Some(started)) => {
+                            room -= started.pages;
+                            pending.push((node, started, is_last));
+                        }
+                        ended => {
+                            result = ended.map(drop).and(result);
+                            if is_last {
+                                wave.is_through_with(node);
+                            }
+                        }
+                    }
+                }
+                unflushed += WRITEBACK_PIECE - room;
+                for (node, started, is_last) in pending {
+                    if let Err(err) = started.finish() {
+                        result = Err(err);
+                    }
+                    if is_last {
                         wave.is_through_with(node);
                     }
                 }
-            }
-            for (node, started) in pending {
-                if let Err(err) = started.finish() {
-                    result = Err(err);
-                }
-                wave.is_through_with(node);
             }
         }
         result
@@ -2304,7 +2339,13 @@ impl Drop for Direct {
     }
 }
 
-/// A file's writeback on its way to the disk, from
+/// Whether pages whose writeback came to `err` are dirty again, as a later
+/// try may do better, with more room on the disk or in memory.
+fn stays_dirty(err: Errno) -> bool {
+    matches!(err, Errno::ENOSPC | Errno::ENOMEM)
+}
+
+/// A piece of a file's writeback on its way to the disk, from
 /// [`Node::start_write_back`]; [`Writeback::finish`] waits for it and
 /// records what it wrote.
 struct Writeback<'a> {
@@ -2314,6 +2355,8 @@ struct Writeback<'a> {
     done: Arc<Completion>,
     /// An error sending the pages.
     result: Result<(), Errno>,
+    /// How many pages it took.
+    pages: usize,
     /// The pages being written.
     held: Vec<Arc<Page>>,
     runs: Vec<ext4::Run>,
@@ -2399,6 +2442,34 @@ impl Unsaved {
         Unsaved {
             blocks: (block_size < PAGE).then(Box::default),
             ..Unsaved::default()
+        }
+    }
+
+    /// Moves up to `room` dirty pages, the first of `due`, from `dirty` to
+    /// `writing`, and takes them out of `due`. That is all there are when it
+    /// is `None`. A page holds `per_page` blocks.
+    fn take(&mut self, due: &mut Option<PageSet>, room: usize, per_page: u64) {
+        if due.is_none() && self.dirty.len() <= room {
+            self.writing = core::mem::take(&mut self.dirty);
+            if let Some(blocks) = &mut self.blocks {
+                blocks.writing = core::mem::take(&mut blocks.dirty);
+            }
+            *due = Some(PageSet::new());
+            return;
+        }
+        let due = due.get_or_insert_with(|| self.dirty.clone());
+        self.writing = PageSet::new();
+        // Others may have written some of them back meanwhile.
+        while self.writing.len() < room && !due.is_empty() {
+            let next = due.take_first(room - self.writing.len());
+            self.writing.union(&self.dirty.take_common(&next));
+        }
+        if let Some(blocks) = &mut self.blocks {
+            let mut taken = PageSet::new();
+            for run in self.writing.runs(0..u64::MAX) {
+                taken.insert(run.start * per_page..run.end * per_page);
+            }
+            blocks.writing = blocks.dirty.take_common(&taken);
         }
     }
 
@@ -2990,23 +3061,35 @@ impl Node {
 
     /// Writes the file's dirty pages to the disk and its time to the
     /// transaction, and waits for a writeback another caller has in flight.
+    /// They go at once, and not in pieces as the flusher's do: the caller waits
+    /// for this file, or is a writer that is held back until it is written.
     /// Holes get blocks first, as unwritten extents in the running
     /// transaction, so a commit while the data is on its way exposes zeros
     /// at worst; once the data is written, the blocks are marked written
     /// and the size on disk grows to cover them, in whichever transaction
     /// runs then.
     fn write_back(&self) -> Result<(), Errno> {
-        match self.start_write_back()? {
+        match self.start_write_back(&mut None, usize::MAX)? {
             Some(pending) => pending.finish(),
             None => Ok(()),
         }
     }
 
-    /// Starts writing the file back as [`Node::write_back`] does: gives
-    /// the holes blocks and sends the dirty pages to the disk, without
+    /// Starts writing a piece of the file back as [`Node::write_back`] does:
+    /// gives the holes blocks and sends the dirty pages to the disk, without
     /// waiting for them. `None` when the file had nothing to write, and
     /// `EAGAIN` when it had for a caller that must not wait.
-    fn start_write_back(&self) -> Result<Option<Writeback<'_>>, Errno> {
+    ///
+    /// The piece is the first `room` pages of `due`, the pages that are left
+    /// to write. The first piece, for which that is `None`, makes it what is
+    /// dirty. Each piece records the size and the blocks of its own pages
+    /// only, once they are written, so pieces that follow each other in the
+    /// file never let the size on disk pass data that is not there yet.
+    fn start_write_back(
+        &self,
+        due: &mut Option<PageSet>,
+        room: usize,
+    ) -> Result<Option<Writeback<'_>>, Errno> {
         if !sched::may_wait() {
             let clean = self.unsaved.lock().is_empty() && self.mtime.lock().is_none();
             return match clean {
@@ -3015,12 +3098,10 @@ impl Node {
             };
         }
         let one = self.writeback.lock();
+        let bs = self.shared.block_size;
         let indexes = {
             let mut unsaved = self.unsaved.lock();
-            if let Some(blocks) = &mut unsaved.blocks {
-                blocks.writing = core::mem::take(&mut blocks.dirty);
-            }
-            unsaved.writing = core::mem::take(&mut unsaved.dirty);
+            unsaved.take(due, room, PAGE / bs);
             unsaved.writing.clone()
         };
         let mtime = self.mtime.lock().take();
@@ -3031,7 +3112,6 @@ impl Node {
         DIRTY.fetch_sub(indexes.len(), Ordering::Relaxed);
         WRITING.fetch_add(indexes.len(), Ordering::Relaxed);
         self.write_protect(&indexes);
-        let bs = self.shared.block_size;
         let size = self.size();
         // Runs of consecutive dirty blocks inside the file.
         let ranges: Vec<Range<u64>> = {
@@ -3085,6 +3165,7 @@ impl Node {
             _one: one,
             done: batch.submit(),
             result,
+            pages: indexes.len(),
             held,
             runs,
             end: ranges.last().map_or(0, |last| size.min(last.end * bs)),
@@ -3098,7 +3179,7 @@ impl Node {
     /// room on the disk or in memory. Any other failure is the next
     /// `fsync`'s to tell too.
     fn settle(&self, result: Result<(), Errno>, mtime: Option<ext4::Time>) -> Result<(), Errno> {
-        let again = matches!(result, Err(Errno::ENOSPC | Errno::ENOMEM));
+        let again = result.is_err_and(stays_dirty);
         {
             let mut unsaved = self.unsaved.lock();
             let taken = core::mem::take(&mut unsaved.writing);
