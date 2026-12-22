@@ -53,7 +53,7 @@ use core::{
 use ::cred::{Cred, UserNs};
 use abi::{KernelSigaction, Personality, Pod, Rlimit, SigaltStack, Signal};
 use spin::Once;
-use vfs::{FdTable, FsContext, OpenFile, PollEvents, PollHead, Serial, Watcher};
+use vfs::{FdTable, ForCall, FsContext, OpenFile, PollEvents, PollHead, Serial, Watcher};
 
 use self::alarm::Alarm;
 pub use self::clone::{clone, forks, CloneArgs};
@@ -2109,6 +2109,12 @@ pub fn with_files<R>(f: impl FnOnce(&FdTable) -> R) -> R {
 #[inline]
 pub fn file(fd: i32) -> Result<Arc<OpenFile>, abi::Errno> {
     with_files(|files| files.get(fd))
+}
+
+/// [`file`] for the length of the call that the thread makes.
+#[inline]
+pub fn file_for_call(fd: i32) -> Result<ForCall, abi::Errno> {
+    with_resources(|own| own.files.as_ref().expect("thread has exited").for_call(fd))
 }
 
 /// Opens `file` at the lowest free descriptor of the calling thread's table.
