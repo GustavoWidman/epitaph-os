@@ -1530,7 +1530,7 @@ fn devices() -> String {
     let serial_name = serial
         .terminal
         .trim_end_matches(|c: char| c.is_ascii_digit());
-    let mut character = [
+    let character = [
         (1, "mem"),
         (4, "/dev/vc/0"),
         (4, "tty"),
@@ -1544,6 +1544,10 @@ fn devices() -> String {
         (crate::dev::USB_MAJOR, "usb_device"),
         (serial.number.0, serial_name),
     ];
+    let mut character = character.to_vec();
+    if crate::terminal::hvc::get().is_some() {
+        character.push((crate::terminal::hvc::DEV.major, "hvc"));
+    }
     // Order by major and, within one major, by minor range (matching Linux's
     // chrdev_show); the serial port's minor (64) follows lower minors on major 4.
     character.sort_by_key(|&(major, _)| major);

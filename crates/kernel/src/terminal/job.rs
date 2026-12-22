@@ -243,6 +243,8 @@ pub fn hang_up(terminal: &Arc<Terminal>, session_ends: bool) {
     if matches!(terminal.line, Line::Virtual) {
         super::vt::switch::hung_up(terminal);
     }
+    // The terminal has room again for what the host sent.
+    terminal.take_from_host();
     terminal.side.announce(HUNG_UP);
     if let Some(master) = terminal.master() {
         master.side.announce(HUNG_UP);
@@ -260,9 +262,7 @@ pub fn process_ends(process: &Arc<Process>, children: &[Arc<Process>]) {
     if group.sid == process.pid() {
         let left = process.controlling.lock().left.take();
         match of(process) {
-            Some(terminal) if matches!(terminal.line, Line::Serial | Line::Virtual) => {
-                hang_up(&terminal, true)
-            }
+            Some(terminal) if terminal.master().is_none() => hang_up(&terminal, true),
             Some(terminal) => {
                 let foreground = release(&terminal);
                 signal_group(foreground, Signal::SIGHUP);

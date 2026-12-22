@@ -9,6 +9,7 @@ use crate::{
     netdev::{intel, virtio_net},
     pci::{self, Function},
     random::virtio_rng,
+    terminal::hvc,
     virtio_pci,
 };
 
@@ -43,12 +44,18 @@ impl Takes {
 }
 
 /// Each with the devices it takes, in the order the drivers start: the one
-/// that brings random numbers is first, and the disks come before the cards.
-const DRIVERS: [Driver; 10] = [
+/// that brings random numbers is first, then the console, and the disks come
+/// before the cards.
+const DRIVERS: [Driver; 11] = [
     Driver {
         name: "virtio_rng",
         takes: Takes::Virtio(virtio_pci::ENTROPY),
         probe: virtio_rng::probe,
+    },
+    Driver {
+        name: "virtio_console",
+        takes: Takes::Virtio(virtio_pci::CONSOLE),
+        probe: hvc::probe,
     },
     Driver {
         name: "virtio_blk",

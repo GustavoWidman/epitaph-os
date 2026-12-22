@@ -53,8 +53,8 @@ behind that sit the pieces a linux program expects to find:
 - **supervision**: pidfds that never name the wrong process, cgroup v2 with cpu weights and
   quotas, memory limits that kill nobody outside the group, process limits, a freezer and a kill
   file that ends a fork bomb in one write, and inotify.
-- **terminals** on the firmware display with usb and ps/2 keyboards, on the serial port or as
-  pseudo-terminals from `/dev/ptmx`, with job control.
+- **terminals** on the firmware display with usb and ps/2 keyboards, on the serial port, on
+  the virtio console of a hypervisor or as pseudo-terminals from `/dev/ptmx`, with job control.
   nixpkgs' `sshd` logs an ordinary user in over loopback, privilege separation and sandbox on.
 - **files** through a vfs with tmpfs, procfs, devtmpfs, devpts, cgroup2, overlayfs and ext4, read-write
   through a jbd2 journal that replays what linux leaves behind. file data lives in a page cache that `read`,
@@ -93,7 +93,7 @@ behind that sit the pieces a linux program expects to find:
 - **a vdso**, so glibc and musl read the clock without entering the kernel.
 - **hardware** means every cpu, with per-cpu run queues and tlb shootdown, pci with msi-x,
   virtio-blk, virtio-scsi, sata and nvme disks and network cards with a queue per cpu when the device
-  offers several, gpt partitions, and a 16550 or pl011 serial console. usb ethernet on xhci covers
+  offers several, gpt partitions, and a 16550, pl011 or virtio console. usb ethernet on xhci covers
   cdc ecm, ncm and rndis. the experimental rtl8152, rtl8153 and rtl8156 driver has only host tests.
   `/sys` lays it all out as linux does and the kernel announces each device, so
   the stock udev names disks and network cards as usual.

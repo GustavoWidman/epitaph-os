@@ -228,13 +228,13 @@ fn mount_devfs(vfs: &Vfs, host: Arc<dyn Host>) -> vfs::Result<()> {
 /// Walks the parent directories of a dynamic character node. Removal
 /// must leave missing directories alone, including during early boot.
 fn char_location(device: &crate::device::Device, create: bool) -> Option<(Arc<dyn Inode>, &str)> {
-    if !matches!(
-        device.what,
-        crate::device::What::Input(_)
-            | crate::device::What::Usb(_)
-            | crate::device::What::Virtual(_)
-            | crate::device::What::Vcs(_)
-    ) {
+    use crate::device::What;
+    let is_dynamic = match device.what {
+        What::Input(_) | What::Usb(_) | What::Virtual(_) | What::Vcs(_) => true,
+        What::Node(node) => dev::NODES.iter().all(|fixed| fixed.dev != node.dev),
+        _ => false,
+    };
+    if !is_dynamic {
         return None;
     }
     let mut dir = DEVFS.get()?.root();

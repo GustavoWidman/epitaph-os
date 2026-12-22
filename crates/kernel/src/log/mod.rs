@@ -206,6 +206,16 @@ pub(crate) fn subscribe() -> klog::Cursor {
     LOG.lock().first()
 }
 
+/// Waits for the next message that the console shows, and copies it to `text`.
+pub(crate) fn wait(cursor: &mut klog::Cursor, text: &mut [u8]) -> usize {
+    let news = PollEvents::IN | PollEvents::RDNORM;
+    loop {
+        if let Some(len) = readers().wait_kernel(news, None, || next(cursor, text)) {
+            return len;
+        }
+    }
+}
+
 /// Copy one record without holding the ring lock while displaying it.
 pub(crate) fn next(cursor: &mut klog::Cursor, text: &mut [u8]) -> Option<usize> {
     loop {

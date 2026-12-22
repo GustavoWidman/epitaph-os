@@ -3,14 +3,14 @@
 //! terminal by being opened, as on Linux: a session leader takes it with
 //! `TIOCSCTTY`.
 
-use alloc::sync::Arc;
+use alloc::{string::String, sync::Arc, vec::Vec};
 
 use abi::{Errno, OpenFlags};
 use spin::Once;
 use tty::Tty;
 use vfs::Dev;
 
-use super::{Line, Terminal, TerminalFile, INPUT, OUTPUT};
+use super::{hvc, Line, Terminal, TerminalFile, INPUT, OUTPUT};
 use crate::{
     arch::{Arch, CurrentArch, Input, Serial, SerialNames},
     sysrq,
@@ -35,11 +35,13 @@ fn terminal() -> &'static Arc<Terminal> {
 
 /// Opens `/dev/console`, which outlives every hangup.
 pub fn open() -> TerminalFile {
-    let terminal = if CHOICE.get().is_some_and(|choice| choice.foreground) {
-        super::vt::open_console()
-    } else {
-        terminal().state.lock().ends.opened();
-        terminal().clone()
+    let terminal = match preferred() {
+        Device::Screen => super::vt::open_console(),
+        _ => {
+            let terminal = selected();
+            terminal.state.lock().ends.opened();
+            terminal
+        }
     };
     TerminalFile {
         terminal,
@@ -105,81 +107,125 @@ pub fn read(buf: &mut [u8]) -> usize {
     terminal.read(buf, false, || false, wait).unwrap_or(0)
 }
 
-/// Kernel output can go to both devices. The last one is /dev/console.
-#[derive(Default)]
-struct Choice {
-    serial: bool,
-    screen: bool,
-    foreground: bool,
+/// What a `console=` can name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Device {
+    Serial,
+    Screen,
+    /// The virtio console, whose place the serial port takes until there is
+    /// one.
+    Host,
 }
 
-static CHOICE: Once<Choice> = Once::new();
+impl Device {
+    fn named(name: &str) -> Option<Device> {
+        match name {
+            "tty0" => Some(Device::Screen),
+            hvc::NAME => Some(Device::Host),
+            _ => (name == NAMES.terminal).then_some(Device::Serial),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Device::Serial => NAMES.terminal,
+            Device::Screen => "tty0",
+            Device::Host => hvc::NAME,
+        }
+    }
+}
+
+/// The devices that kernel output goes to, in the order of the command line.
+/// The last one is /dev/console.
+static CHOICE: Once<Vec<Device>> = Once::new();
+
+fn named() -> impl Iterator<Item = Device> {
+    crate::cmdline::options().filter_map(|option| {
+        let name = option.strip_prefix("console=")?.split(',').next()?;
+        Device::named(name)
+    })
+}
 
 /// Called when the firmware display becomes usable, before its first message.
 pub(crate) fn select() {
     CHOICE.call_once(|| {
-        let mut choice = Choice::default();
-        for option in crate::cmdline::options() {
-            let Some(value) = option.strip_prefix("console=") else {
+        let mut devices = Vec::new();
+        for device in named() {
+            if device == Device::Screen && crate::display::get().is_none() {
                 continue;
-            };
-            let name = value.split(',').next().unwrap_or_default();
-            if name == NAMES.terminal {
-                choice.serial = true;
-                choice.foreground = false;
-            } else if name == "tty0" {
-                choice.screen = true;
-                choice.foreground = true;
             }
+            devices.retain(|&other| other != device);
+            devices.push(device);
         }
-        if !choice.serial {
-            choice.screen = true;
-            choice.foreground = true;
+        if devices.is_empty() {
+            devices.push(Device::Screen);
         }
-        choice
+        devices
     });
 }
 
-/// Before display discovery and on headless machines the UART is the console.
+/// Called once there is a virtio console. Returns whether it gets the
+/// kernel's messages.
+pub(super) fn select_host() -> bool {
+    let is_named = named().any(|device| device == Device::Host);
+    if is_named {
+        select();
+    }
+    is_named
+}
+
+/// The devices in use. Before display discovery and on headless machines the
+/// UART is the console, unless the command line names a virtio console.
+fn devices() -> impl DoubleEndedIterator<Item = Device> + Clone {
+    let chosen = CHOICE.get().map_or(&[Device::Serial][..], Vec::as_slice);
+    chosen.iter().filter_map(|&device| match device {
+        Device::Host if hvc::get().is_none() => {
+            (!chosen.contains(&Device::Serial)).then_some(Device::Serial)
+        }
+        device => Some(device),
+    })
+}
+
 pub(crate) fn serial_output() -> bool {
-    CHOICE.get().is_none_or(|choice| choice.serial)
+    devices().any(|device| device == Device::Serial)
 }
 
 /// Whether the display worker should read kernel messages.
 pub(crate) fn screen_output() -> bool {
-    CHOICE.get().is_some_and(|choice| choice.screen)
+    devices().any(|device| device == Device::Screen)
+}
+
+/// Which device is `/dev/console`.
+fn preferred() -> Device {
+    devices().next_back().unwrap_or(Device::Serial)
 }
 
 fn selected() -> Arc<Terminal> {
-    if CHOICE.get().is_some_and(|choice| choice.foreground) {
-        if let Ok(front) = super::vt::get(0) {
-            return front;
-        }
-    }
-    terminal().clone()
+    let other = match preferred() {
+        Device::Serial => None,
+        Device::Screen => super::vt::get(0).ok(),
+        Device::Host => hvc::get().cloned(),
+    };
+    other.unwrap_or_else(|| terminal().clone())
 }
 
 /// Enabled consoles in command line order, preferred console last.
-pub(crate) fn active() -> alloc::string::String {
-    let port = NAMES.terminal;
-    match CHOICE.get() {
-        Some(c) if !c.serial => "tty0\n".into(),
-        Some(c) if c.screen && c.foreground => alloc::format!("{port} tty0\n"),
-        Some(c) if c.screen => alloc::format!("tty0 {port}\n"),
-        _ => alloc::format!("{port}\n"),
-    }
+pub(crate) fn active() -> String {
+    let names: Vec<&str> = devices().map(Device::name).collect();
+    names.join(" ") + "\n"
 }
 
 /// /proc/consoles lists the preferred console first.
-pub(crate) fn consoles() -> alloc::string::String {
+pub(crate) fn consoles() -> String {
     use core::fmt::Write;
-    let mut out = alloc::string::String::new();
-    for (index, name) in active().split_whitespace().rev().enumerate() {
-        let (ops, dev) = if name == "tty0" {
-            ("-WU", Dev::new(4, super::vt::active()))
-        } else {
-            ("-W-", SERIAL)
+    let mut out = String::new();
+    for (index, device) in devices().rev().enumerate() {
+        let (ops, dev) = match device {
+            Device::Serial => ("-W-", SERIAL),
+            Device::Screen => ("-WU", Dev::new(4, super::vt::active())),
+            Device::Host => ("-W-", hvc::DEV),
         };
+        let name = device.name();
         let preferred = if index == 0 { 'C' } else { ' ' };
         let _ = writeln!(
             out,

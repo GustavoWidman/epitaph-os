@@ -1,6 +1,6 @@
 //! Terminals: the N_TTY line discipline between the programs on a terminal
-//! and what is at its other end, the serial port or the master of a
-//! pseudo-terminal.
+//! and what is at its other end, the serial port, the host of a virtual
+//! machine or the master of a pseudo-terminal.
 //!
 //! A [`Terminal`] has one lock around its [`Tty`] and who controls it.
 //! Every change to it goes through [`Terminal::change`], which compares
@@ -12,11 +12,12 @@
 //! terminal, never before.
 
 pub mod console;
+pub(crate) mod hvc;
 pub mod job;
 pub mod pty;
 pub mod vt;
 
-use alloc::sync::Arc;
+use alloc::{boxed::Box, sync::Arc};
 use core::{
     sync::atomic::{AtomicU32, AtomicU64, Ordering},
     time::Duration,
@@ -95,6 +96,7 @@ impl Side {
 /// What is at the other end of a terminal.
 enum Line {
     Serial,
+    Host(Box<hvc::Host>),
     Virtual,
     Pty(Master),
 }
@@ -164,7 +166,7 @@ impl Terminal {
 
     fn master(&self) -> Option<&Master> {
         match &self.line {
-            Line::Serial | Line::Virtual => None,
+            Line::Serial | Line::Host(_) | Line::Virtual => None,
             Line::Pty(master) => Some(master),
         }
     }
@@ -198,8 +200,9 @@ impl Terminal {
             let status = state.tty.has_packet_status();
             result = f(&mut state, &mut news);
             let mut sent = false;
-            match self.line {
+            match &self.line {
                 Line::Serial => sent = port::transmit(&mut state.tty),
+                Line::Host(host) => sent = host.transmit(&mut state.tty),
                 Line::Virtual => vt::transmit(&mut state, &mut news),
                 Line::Pty(_) => {}
             }
@@ -218,13 +221,17 @@ impl Terminal {
         if writers {
             self.side.announce(OUTPUT);
         }
-        if let Line::Pty(master) = &self.line {
-            if master_readers {
-                master.side.announce(INPUT | PollEvents::PRI);
+        match &self.line {
+            Line::Pty(master) => {
+                if master_readers {
+                    master.side.announce(INPUT | PollEvents::PRI);
+                }
+                if master_writers {
+                    master.side.announce(OUTPUT);
+                }
             }
-            if master_writers {
-                master.side.announce(OUTPUT);
-            }
+            Line::Host(_) if master_writers => self.take_from_host(),
+            _ => {}
         }
         result
     }
@@ -233,6 +240,16 @@ impl Terminal {
     /// signals the foreground process group for those that ask it.
     fn receive(&self, mut next: impl FnMut(&Tty) -> Option<u8>) {
         while self.receive_some(&mut next) {}
+    }
+
+    /// Feeds what the host of a virtual machine sent, as far as there is room.
+    fn take_from_host(&self) {
+        if let Line::Host(host) = &self.line {
+            self.receive(|tty| match tty.input_room() {
+                0 => None,
+                _ => host.next(),
+            });
+        }
     }
 
     /// Does as much of [`Terminal::receive`] as fits in the time for which
@@ -289,6 +306,76 @@ impl Terminal {
             let deadline = timeout.map(|timeout| time::now() + timeout);
             if !wait(seen, deadline)? {
                 return Ok(self.change(|state, _| state.tty.read_timed_out(buf)));
+            }
+        }
+    }
+
+    /// Writes `buf` and says how much of it was taken. While there is no room,
+    /// `wait` waits for a change after the one it is given, until a deadline,
+    /// and returns `false` once that passed. With `gives_up` there is one for a
+    /// host that reads nothing, after which the rest is lost. `gone` says
+    /// whether the file writing has hung up.
+    fn write(
+        &self,
+        buf: &[u8],
+        nonblocking: bool,
+        gives_up: bool,
+        gone: impl Fn() -> bool,
+        wait: impl Fn(u64, Option<Instant>) -> Result<bool, Errno>,
+    ) -> Result<usize, Errno> {
+        let mut written = 0;
+        // What a write that cannot go on returns.
+        let so_far = |written: usize, err: Errno| match written {
+            0 => Err(err),
+            _ => Ok(written),
+        };
+        let take = |rest: &[u8], waits: bool| {
+            self.change(|state, _| {
+                if state.ends.master_closed || gone() {
+                    return (None, false);
+                }
+                let taken = match waits {
+                    true => state.tty.write_lines(rest),
+                    false => state.tty.write(rest),
+                };
+                (Some(taken), !state.tty.writable())
+            })
+        };
+        let host = match &self.line {
+            Line::Host(host) if gives_up => Some(host),
+            _ => None,
+        };
+        loop {
+            let seen = self.side.changes();
+            let (taken, full) = take(&buf[written..], !nonblocking);
+            match taken {
+                None => return so_far(written, Errno::EIO),
+                Some(taken) => written += taken,
+            }
+            if written == buf.len() {
+                return Ok(written);
+            }
+            // The line may have sent what filled the queue by now.
+            if full && self.current().tty.writable() {
+                continue;
+            }
+            if nonblocking {
+                return so_far(written, Errno::EAGAIN);
+            }
+            match wait(seen, host.map(|host| host.deadline())) {
+                Ok(true) => {}
+                Ok(false) => {
+                    if let Some(host) = host {
+                        host.gave_up();
+                    }
+                    return Ok(buf.len());
+                }
+                Err(err) => {
+                    // The rest does not follow, so nothing is gained from a
+                    // line that is held back.
+                    let (taken, _) = take(&buf[written..], false);
+                    return so_far(written + taken.unwrap_or(0), err);
+                }
             }
         }
     }
@@ -368,48 +455,11 @@ impl FileOps for TerminalFile {
         if terminal.state.lock().tty.termios().c_lflag & LocalFlags::TOSTOP.0 != 0 {
             job::check_foreground(terminal, Signal::SIGTTOU)?;
         }
-        let mut written = 0;
-        // What a write that cannot go on returns.
-        let so_far = |written: usize, err: Errno| match written {
-            0 => Err(err),
-            _ => Ok(written),
-        };
-        let take = |rest: &[u8], waits: bool| {
-            terminal.change(|state, _| {
-                if state.ends.master_closed || self.hung_up() {
-                    return (None, false);
-                }
-                let taken = match waits {
-                    true => state.tty.write_lines(rest),
-                    false => state.tty.write(rest),
-                };
-                (Some(taken), !state.tty.writable())
-            })
-        };
-        loop {
-            let seen = terminal.side.changes();
-            let (taken, full) = take(&buf[written..], !file.nonblocking());
-            match taken {
-                None => return so_far(written, Errno::EIO),
-                Some(taken) => written += taken,
-            }
-            if written == buf.len() {
-                return Ok(written);
-            }
-            // The line may have sent what filled the queue by now.
-            if full && terminal.current().tty.writable() {
-                continue;
-            }
-            if file.nonblocking() {
-                return so_far(written, Errno::EAGAIN);
-            }
-            if let Err(err) = terminal.side.wait(OUTPUT, seen, None) {
-                // The rest does not follow, so nothing is gained from a line
-                // that is held back.
-                let (taken, _) = take(&buf[written..], false);
-                return so_far(written + taken.unwrap_or(0), err);
-            }
-        }
+        // What `/dev/console` is given is lost if there is no host to read it,
+        // as the first process must not wait for one.
+        let gives_up = self.hangups.is_none();
+        let wait = |seen, deadline| terminal.side.wait(OUTPUT, seen, deadline);
+        terminal.write(buf, file.nonblocking(), gives_up, || self.hung_up(), wait)
     }
 
     fn ioctl(&self, file: &OpenFile, cmd: u32, arg: u64) -> vfs::Result<u64> {
@@ -577,7 +627,7 @@ impl Terminal {
                 // The others give 0 on Linux too.
                 let unsent = match self.line {
                     Line::Serial => self.current().tty.unsent(),
-                    Line::Virtual | Line::Pty(_) => 0,
+                    Line::Host(_) | Line::Virtual | Line::Pty(_) => 0,
                 };
                 uaccess::write(arg, &(unsent as i32))?;
             }
@@ -604,8 +654,17 @@ impl Terminal {
 
     /// Waits until a serial port has sent all output, or `deadline` passes. A
     /// signal ends the wait, which restarts as `restart` says. A master sees
-    /// output as it is written, and so does a screen.
+    /// output as it is written, and so does a screen. A host may read nothing
+    /// for as long as it likes and gets it all the same, so nobody waits long.
     fn drain(&self, restart: Restart, deadline: Option<Instant>) -> Result<(), Errno> {
+        if let Line::Host(host) = &self.line {
+            let deadline = Some(host.deadline());
+            self.side.head.wait(OUTPUT, deadline, restart, || {
+                let is_empty = self.state.lock().tty.pending_output() == 0;
+                (is_empty && host.has_read()).then_some(())
+            })?;
+            return Ok(());
+        }
         if !matches!(self.line, Line::Serial) {
             return Ok(());
         }
@@ -660,7 +719,7 @@ impl Terminal {
             return;
         }
         match &self.line {
-            Line::Virtual => {}
+            Line::Host(_) | Line::Virtual => {}
             Line::Serial if hung_up => {}
             Line::Serial => self.finish_output(),
             Line::Pty(master) => {
