@@ -12,7 +12,7 @@ use net::{
 };
 
 use super::{
-    families, known, Fields, Info, Known, FORWARD, INPUT, MOST_DSCP, OUTPUT, POSTROUTING,
+    families, known, mss, Fields, Info, Known, FORWARD, INPUT, MOST_DSCP, OUTPUT, POSTROUTING,
     PREROUTING,
 };
 use crate::{
@@ -21,8 +21,8 @@ use crate::{
         zone::{Template, Zone},
     },
     context::{family, Context, Reject},
-    data::{Registers, Value, Verdict},
-    expr::{need, route, target, Build, Expression, Exthdr, Notrack, Place},
+    data::{Registers, Verdict},
+    expr::{need, target, Build, Expression, Notrack, Place},
     log,
     ruleset::Table,
     wire::{Attrs, Result},
@@ -368,16 +368,7 @@ impl Expression for Target {
             "MASQUERADE" => return target::masquerade(context, self.range(context.is_v6())),
             "REDIRECT" => return target::redirect(context, self.range(context.is_v6())),
             "REJECT" => return self.reject(fields.u32(0), context),
-            "TCPMSS" => {
-                const TO_PATH: u16 = 0xffff;
-                let size = match fields.u16(0) {
-                    TO_PATH => route::segment_size(context),
-                    size => size,
-                };
-                if let Some(size) = Value::new(&size.to_be_bytes()) {
-                    Exthdr::limit_segments(context, size);
-                }
-            }
+            "TCPMSS" => return mss::limit(context, fields.u16(0)),
             _ => {}
         }
         Verdict::Continue

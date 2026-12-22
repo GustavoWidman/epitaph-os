@@ -130,21 +130,6 @@ impl Exthdr {
         }
     }
 
-    /// Makes the largest segment that a SYN asks for no larger than `size`.
-    pub fn limit_segments(context: &mut Context, size: Value) {
-        let Ok(Some(reg)) = Reg::parse(1) else {
-            return;
-        };
-        let option = Exthdr {
-            of: Of::Tcp,
-            kind: SEGMENT_SIZE,
-            offset: 2,
-            length: 2,
-            action: Action::Write(reg),
-        };
-        let _ = option.change(context, Some(size));
-    }
-
     fn change(&self, context: &mut Context, new: Option<Value>) -> Option<()> {
         let (at, size) = self.find(context)?;
         let mut start = at + self.offset;
