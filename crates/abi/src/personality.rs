@@ -42,12 +42,21 @@ impl Personality {
         }
     }
 
-    /// The call this personality numbers `nr`, without folding legacy calls.
-    pub const fn sysno(self, nr: u32) -> Option<Sysno> {
-        let table: &[Option<Sysno>] = match self {
+    const fn decoding(self) -> &'static [Option<Sysno>] {
+        match self {
             Personality::LinuxX86_64 => &x86_64::DECODE,
             Personality::LinuxAarch64 => &aarch64::DECODE,
-        };
+        }
+    }
+
+    /// Every number of this personality is below.
+    pub(crate) const fn syscall_count(self) -> u32 {
+        self.decoding().len() as u32
+    }
+
+    /// The call this personality numbers `nr`, without folding legacy calls.
+    pub const fn sysno(self, nr: u32) -> Option<Sysno> {
+        let table = self.decoding();
         if (nr as usize) < table.len() {
             table[nr as usize]
         } else {

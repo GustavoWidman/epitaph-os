@@ -9,7 +9,7 @@ use core::{
 };
 
 use super::{control, user::TrapFrame};
-use crate::uaccess::Copied;
+use crate::{mm::USER_END, uaccess::Copied};
 
 const RFLAGS_AC: u64 = 1 << 18;
 
@@ -118,6 +118,25 @@ pub(super) fn close_user_pages() {
     if X86_64_SMAP.load(Ordering::Relaxed) {
         unsafe { asm!("clac", options(nomem, nostack)) };
     }
+}
+
+/// `address`, which is below `USER_END`, or that where the CPU only guesses
+/// that it is: a copy that runs ahead of the comparison reads nothing of the
+/// kernel's. The compiler must not know what comes out.
+#[inline(always)]
+pub fn limited(address: u64) -> u64 {
+    let mut limited = address;
+    // SAFETY: this only changes a register.
+    unsafe {
+        asm!(
+            "cmp {address}, {end}",
+            "cmova {address}, {end}",
+            address = inout(reg) limited,
+            end = in(reg) USER_END,
+            options(pure, nomem, nostack),
+        );
+    }
+    limited
 }
 
 /// Copies `len` bytes, 32 at a time, from `src` to `dst`.

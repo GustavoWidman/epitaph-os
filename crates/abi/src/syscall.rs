@@ -18,6 +18,40 @@ pub struct Syscall {
 
 const FDCWD: u64 = AT_FDCWD as i64 as u64;
 
+/// `index`, which is below `size`, or 0 where the CPU only guesses that it is:
+/// it may run ahead of the comparison, and what it reads then shows in the
+/// cache. The compiler must not know what comes out.
+#[inline(always)]
+fn limited(index: u32, size: u32) -> u32 {
+    let mut limited = index;
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: this only changes registers.
+    unsafe {
+        core::arch::asm!(
+            "cmp {index:e}, {size:e}",
+            "sbb {mask:e}, {mask:e}",
+            "and {index:e}, {mask:e}",
+            index = inout(reg) limited,
+            size = in(reg) size,
+            mask = out(reg) _,
+            options(pure, nomem, nostack),
+        );
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: as above. `csdb` keeps the CPU from guessing the flags.
+    unsafe {
+        core::arch::asm!(
+            "cmp {index:w}, {size:w}",
+            "csel {index:w}, {index:w}, wzr, lo",
+            "hint #20",
+            index = inout(reg) limited,
+            size = in(reg) size,
+            options(pure, nomem, nostack),
+        );
+    }
+    limited
+}
+
 impl Personality {
     /// Decodes a raw system call into its canonical form.
     ///
@@ -29,7 +63,12 @@ impl Personality {
     /// `ENOSYS` for a number the personality does not define, and `EINVAL` for
     /// an `epoll_create` size Linux rejects.
     pub fn decode_syscall(self, nr: u64, args: [u64; 6]) -> Result<Syscall, Errno> {
-        let sysno = self.sysno(nr as u32).ok_or(Errno::ENOSYS)?;
+        let nr = nr as u32;
+        let count = self.syscall_count();
+        if nr >= count {
+            return Err(Errno::ENOSYS);
+        }
+        let sysno = self.sysno(limited(nr, count)).ok_or(Errno::ENOSYS)?;
         if sysno == Sysno::epoll_create && args[0] as i32 <= 0 {
             return Err(Errno::EINVAL);
         }
@@ -90,5 +129,17 @@ pub const fn syscall_return(result: Result<u64, Errno>) -> u64 {
     match result {
         Ok(value) => value,
         Err(errno) => (-(errno as i64)) as u64,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::limited;
+
+    #[test]
+    fn a_number_out_of_range_reads_the_first_entry() {
+        for (index, wanted) in [(0, 0), (1, 1), (9, 9), (10, 0), (11, 0), (u32::MAX, 0)] {
+            assert_eq!(limited(index, 10), wanted);
+        }
     }
 }

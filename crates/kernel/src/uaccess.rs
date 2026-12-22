@@ -12,6 +12,10 @@ use core::{ffi::CStr, slice};
 use abi::{Errno, Pod};
 use buffer::Buffer;
 
+#[cfg(target_arch = "aarch64")]
+use crate::arch::aarch64::uaccess::limited;
+#[cfg(target_arch = "x86_64")]
+use crate::arch::x86_64::uaccess::limited;
 #[cfg(feature = "ktest")]
 use crate::mm::user::AddressSpace;
 use crate::{
@@ -136,6 +140,7 @@ unsafe fn copy_from_user_to(
     if len == 0 || !user_range(src, len) {
         return 0;
     }
+    let src = limited(src);
     run(len, resolve, |done, bytewise| {
         let (to, from, left) = unsafe { (dst.add(done), (src as *const u8).add(done), len - done) };
         unsafe { raw_copy_from(to, from, left, bytewise) }
@@ -164,7 +169,7 @@ pub(crate) fn copy_to_user_with(
     if len == 0 || !user_range(dst, len) {
         return 0;
     }
-    let src = src.as_ptr();
+    let (dst, src) = (limited(dst), src.as_ptr());
     run(len, resolve, |done, bytewise| {
         let (to, from, left) = unsafe { ((dst as *mut u8).add(done), src.add(done), len - done) };
         unsafe { raw_copy_to(to, from, left, bytewise) }

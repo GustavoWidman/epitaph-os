@@ -50,6 +50,7 @@
     js 1f
     swapgs
 1:
+    lfence
 .endm
 
 // NMIs, machine checks and double faults run on their own stacks; every other
