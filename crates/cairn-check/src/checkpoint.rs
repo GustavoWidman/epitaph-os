@@ -159,7 +159,11 @@ impl State {
         }
         let level = buf[0];
         let len = word(&buf[1..]) as usize;
-        if level > 7 || expected.is_some_and(|v| level != v) || !(6..=buf.len()).contains(&len) {
+        // The first leaf of several may be empty.
+        let empty = level == 0 && low == (0, 0, 0) && high.is_some();
+        let least = if empty { 5 } else { 6 };
+        if level > 7 || expected.is_some_and(|v| level != v) || !(least..=buf.len()).contains(&len)
+        {
             scan.report
                 .errors
                 .push(format!("node {block}: invalid level or length"));
