@@ -773,6 +773,18 @@ impl Init {
         self.limit(group)
     }
 
+    /// The kernel does not do what `settings` of the unit ask for.
+    fn refused(&mut self, name: &Name, settings: Vec<&'static str>, error: &io::Error) {
+        if let Some(id) = self.manager.find(name) {
+            for setting in &settings {
+                self.manager.refused(id, setting);
+            }
+        }
+        let settings = settings.join(", ");
+        let text = format!("settings not applied: {settings} ({error})");
+        self.say(Some(name), 4, text);
+    }
+
     /// Makes a unit's group if it has none, and sets its limits.
     fn limit(&mut self, group: &Group) -> io::Result<()> {
         let made = self.cgroups.make(group)?;
@@ -808,6 +820,22 @@ impl Init {
                     format!("settings not applied: {} ({error})", refused.join(", ")),
                 );
             }
+        }
+        if let Some(error) = made.binds_error {
+            let binds = &group.resources.binds;
+            let lists = [
+                ("SocketBindAllow", &binds.allow),
+                ("SocketBindDeny", &binds.deny),
+            ];
+            let set = lists.into_iter().filter(|(_, list)| !list.is_empty());
+            self.refused(&group.name, set.map(|(key, _)| key).collect(), &error);
+        }
+        if let Some(error) = made.interfaces_error {
+            self.refused(&group.name, vec!["RestrictNetworkInterfaces"], &error);
+        }
+        for name in made.missing_interfaces {
+            let text = format!("RestrictNetworkInterfaces names no interface there is: {name}");
+            self.say(Some(&group.name), 4, text);
         }
         for problem in made.problems {
             self.say(Some(&group.name), 4, problem);
