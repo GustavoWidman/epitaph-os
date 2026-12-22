@@ -29,6 +29,10 @@ impl Lines {
         self.0.extend_from_slice(text.as_bytes());
     }
 
+    pub(super) fn push_bytes(&mut self, bytes: &[u8]) {
+        self.0.extend_from_slice(bytes);
+    }
+
     /// Adds `name`, with each byte of it that is one of `special` as a
     /// backslash and three octal digits.
     pub(super) fn push_name<const N: usize>(&mut self, name: &[u8], special: [u8; N]) {

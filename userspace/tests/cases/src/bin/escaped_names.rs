@@ -28,6 +28,7 @@ fn main() {
         must(mount("tmpfs", HERE, "tmpfs", 0), "a place for the test");
         for name in names() {
             mounts(&name);
+            process(&name);
             maps(&name);
         }
     });
@@ -123,6 +124,23 @@ fn mounts(name: &[u8]) {
     detach(&shown);
     must(fs::remove_dir(&target), "rmdir");
     must(fs::remove_dir(&shown), "rmdir");
+}
+
+/// A process called `name`, of which it keeps 15 bytes.
+fn process(name: &[u8]) {
+    const PR_SET_NAME: u64 = 15;
+    let name = &name[..name.len().min(15)];
+    let text = must(CString::new(name), "a name");
+    must(call(Sys::prctl, [PR_SET_NAME, at(&text)]), "prctl");
+    let mut shown = Vec::new();
+    for &byte in name {
+        match byte {
+            b'\n' => shown.extend(b"\\n"),
+            b'\\' => shown.extend(b"\\\\"),
+            byte => shown.push(byte),
+        }
+    }
+    has("/proc/self/status", &[b"Name:\t", &shown, b"\nUmask:"]);
 }
 
 /// A mapping of a file called `name`.
