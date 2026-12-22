@@ -729,12 +729,27 @@ fn settle_for(thread: &Thread) -> Result<(), Errno> {
     Ok(())
 }
 
-/// Waits until the machine has memory again that a program may have.
-/// `false` if nothing is left that could go. Called with nothing held.
-pub fn wait_for_some() -> bool {
-    sched::with_current(|task| match task.user() {
-        Some(thread) => relieve(thread, Short::Machine) != Err(Errno::ENOMEM),
-        None => false,
+/// What [`wait_for_some`] came to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Waited {
+    /// The machine has memory that a program may have.
+    Enough,
+    /// The thread is to end or stop, and did not wait for that.
+    Ends,
+    /// Nothing is left that could go.
+    Never,
+}
+
+/// Waits until the machine has memory again that a program may have. Called
+/// with nothing held.
+pub fn wait_for_some() -> Waited {
+    sched::with_current(|task| {
+        let relieved = task.user().map(|me| relieve(me, Short::Machine));
+        match relieved {
+            Some(Ok(())) => Waited::Enough,
+            Some(Err(Errno::EINTR)) => Waited::Ends,
+            Some(Err(_)) | None => Waited::Never,
+        }
     })
 }
 
@@ -767,6 +782,9 @@ pub fn patiently<T>(mut get: impl FnMut() -> Result<T, Errno>) -> Result<T, Errn
 /// ends, which is `EINTR`. `ENOMEM` if nothing is left that could go.
 fn relieve(thread: &Thread, short: Short) -> Result<(), Errno> {
     while short.excess(0) > 0 {
+        if signal::ends(thread) {
+            return Err(Errno::EINTR);
+        }
         match make_room(short, 0, false) {
             Room::Made => {}
             Room::Never => return Err(Errno::ENOMEM),
