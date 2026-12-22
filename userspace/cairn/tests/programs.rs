@@ -64,6 +64,10 @@ fn an_archive_is_what_the_volume_has() {
         entry("deep/down/big", FileType::Regular, &big),
         entry("sparse", FileType::Regular, &sparse),
         entry("deep/down", FileType::Directory, b""),
+        Entry {
+            mtime: 99,
+            ..entry("deep/down/later", FileType::Regular, b"")
+        },
         entry("./link", FileType::Symlink, b"deep/down"),
         Entry {
             rdev: console,
@@ -109,7 +113,10 @@ fn an_archive_is_what_the_volume_has() {
     let down = volume.lookup(deep, b"down").unwrap();
     let inode = volume.inode(down).unwrap();
     assert_eq!((inode.perm, inode.uid, inode.gid), (0o640, 5, 6));
-    assert_eq!(inode.mtime, 77_000_000_000);
+    // The file that came after it does not change that.
+    assert_eq!((inode.mtime, inode.ctime), (77_000_000_000, 77_000_000_000));
+    let later = volume.lookup(down, b"later").unwrap();
+    assert_eq!(volume.inode(later).unwrap().mtime, 99_000_000_000);
     let id = volume.lookup(down, b"big").unwrap();
     let mut back = vec![0; big.len()];
     assert_eq!(volume.read(id, 0, &mut back), Ok(big.len()));
