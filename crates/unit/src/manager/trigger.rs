@@ -28,6 +28,11 @@ fn fixed_delay_hash(machine: &str, name: &str) -> u64 {
     hash.finish()
 }
 
+/// How soon a timer tries again to start a unit that did not begin to start
+/// the last time. With `OnUnitActiveSec=0` it would be due at once, over and
+/// over, for as long as the unit is over its start limit.
+const RETRY: Usec = SEC;
+
 #[derive(Debug, Default)]
 pub(super) struct TimerState {
     up: bool,
@@ -42,6 +47,8 @@ pub(super) struct TimerState {
     /// Calendar search starts at activation until a stamp or an elapse.
     pub last_trigger: Option<Usec>,
     pub last_monotonic: Usec,
+    /// The unit has not begun to start since then.
+    unanswered: bool,
     waiting_for_stamp: bool,
 }
 
@@ -259,6 +266,10 @@ impl<F: Files> Manager<F> {
                 continue;
             }
             let at = from.saturating_add(*span);
+            let at = match repeats && state.unanswered {
+                true => at.max(state.last_monotonic.saturating_add(RETRY)),
+                false => at,
+            };
             // What elapsed before has been dealt with, unless the timer has
             // just begun and the time passed before it did.
             let dealt_with = state.last_monotonic > 0 && at <= state.last_monotonic;
@@ -315,6 +326,7 @@ impl<F: Files> Manager<F> {
         let state = self.timer_state(unit);
         state.last_trigger = Some(clock.realtime);
         state.last_monotonic = clock.monotonic;
+        state.unanswered = true;
         state.monotonic = None;
         state.realtime = None;
         state.running = true;
@@ -333,11 +345,13 @@ impl<F: Files> Manager<F> {
     }
 
     pub(super) fn timer_unit_changed(&mut self, unit: UnitId, triggered: UnitId) {
+        let down = self.active(triggered).is_down();
         let state = self.timer_state(unit);
+        state.unanswered &= down;
         if !state.up || state.waiting_for_stamp {
             return;
         }
-        if self.active(triggered).is_down() {
+        if down {
             self.set_timer(unit);
             let state = self.timer_state(unit);
             let over = state.elapsed && state.last_monotonic > 0;
