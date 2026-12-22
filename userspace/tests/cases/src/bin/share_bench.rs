@@ -43,6 +43,7 @@ const ROUNDS: &[(&str, Make)] = &[
     ("udp", udp),
     ("tcp", tcp),
     ("poll", poll),
+    ("epoll_add", epoll_add),
     ("stat", stat),
     ("open", open),
     ("duplicate", duplicate),
@@ -172,6 +173,22 @@ fn tcp(_: usize) -> Round {
     Box::new(move || {
         must(here.write_all(b"one message"), "write");
         must(there.read_exact(&mut [0; 11]), "read");
+    })
+}
+
+/// A counter that goes into an epoll and out again.
+fn epoll_add(_: usize) -> Round {
+    const EPOLL_CTL_ADD: u64 = 1;
+    const EPOLL_CTL_DEL: u64 = 2;
+    let epoll = must(call(Sys::epoll_create1, [0]), "epoll_create1");
+    let counter = must(eventfd(), "eventfd");
+    Box::new(move || {
+        let mut event = readable();
+        let fd = counter.as_raw_fd() as u64;
+        for control in [EPOLL_CTL_ADD, EPOLL_CTL_DEL] {
+            let args = [epoll, control, fd, event.as_mut_ptr() as u64];
+            must(call(Sys::epoll_ctl, args), "epoll_ctl");
+        }
     })
 }
 

@@ -660,7 +660,7 @@ The IPv6 interface tests use private network namespaces. `user::ipv6_anycast` ch
 
 `user::wake_bench` prints how late a timer fires and how long a request through a pipe takes to be answered, as the median, the 99th percentile and the worst, on a machine that has nothing else to do, one busy thread for each CPU, and two, and how much the busy threads get done meanwhile. Its last line, `wake_messages`, is the time many senders and receivers take to pass their messages.
 
-`user::share_bench` prints what twenty calls cost, from `getppid` to mapping a page and reading memory that nobody wrote to, for one thread alone, for each of four threads that make them at once (`_threads`), and for each of four processes (`_processes`). Every thread has files, sockets and memory of its own, so where the second number is above the first the threads wait for something the kernel keeps for all of them, and where the third is, for something it keeps for the whole system.
+`user::share_bench` prints what twenty-one calls cost, from `getppid` to mapping a page and reading memory that nobody wrote to, for one thread alone, for each of four threads that make them at once (`_threads`), and for each of four processes (`_processes`). Every thread has files, sockets and memory of its own, so where the second number is above the first the threads wait for something the kernel keeps for all of them, and where the third is, for something it keeps for the whole system.
 
 `user::gap_bench` prints for how long others wait while a thread frees, protects or forks 1 and 16 GiB: another process on its CPU (`same_cpu_gap`) and another thread that uses other memory (`same_memory_gap`), and how long the call takes. A filter has to name it.
 

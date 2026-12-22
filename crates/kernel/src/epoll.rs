@@ -26,6 +26,7 @@
 //! lock, which keeps interrupts off, after every few.
 
 mod list;
+mod user;
 
 use alloc::{
     collections::{btree_map::Entry, BTreeMap},
@@ -40,11 +41,13 @@ use core::{any::Any, fmt::Write, ops::Bound, ptr};
 use abi::{EpollEvent, EpollFlags, Errno};
 use vfs::{FileOps, OpenFile, PollEvents, PollHead, Watcher};
 
-use self::list::{Kind, Link, List};
+use self::{
+    list::{Kind, Link, List},
+    user::User,
+};
 use crate::{
     mm,
     poll::{Head, BY_RING},
-    process::{Counted, EPOLL_INTERESTS},
     sched,
     sync::{IrqSpinLock, IrqSpinLockGuard, Mutex},
 };
@@ -106,6 +109,9 @@ struct Gate {
     count: AtomicU32,
     /// The epoll's head.
     head: Arc<Head>,
+    /// Whom the interests count for: the real user who made the epoll. An
+    /// interest that outlives the epoll still has the gate.
+    user: Arc<User>,
 }
 
 impl Gate {
@@ -146,8 +152,6 @@ impl Kind for Ready {
 }
 
 pub struct Epoll {
-    /// The real user who made it.
-    uid: u32,
     /// Held by `epoll_ctl` from the first of its steps to the last.
     changing: Mutex<()>,
     /// The epolls that this one is in.
@@ -263,8 +267,12 @@ struct Interest {
     placed: AtomicU64,
     /// When something last happened that may have made it ready.
     stirred: AtomicU64,
-    /// Its part in what the user of the epoll has.
-    _counted: Counted,
+}
+
+impl Drop for Interest {
+    fn drop(&mut self) {
+        self.gate.user.remove();
+    }
 }
 
 /// An interest as it was when somebody began to look at its file.
@@ -402,9 +410,9 @@ impl Epoll {
             called: IrqSpinLock::new(List::new()),
             count: AtomicU32::new(0),
             head: head.clone(),
+            user: User::of(uid),
         });
         Arc::new(Epoll {
-            uid,
             changing: Mutex::new(()),
             outer: IrqSpinLock::default(),
             state: IrqSpinLock::new(State {
@@ -475,8 +483,9 @@ impl Epoll {
             return Err(Errno::EEXIST);
         }
         let limit = MAX_INTERESTS.load(Ordering::Relaxed);
-        let counted = EPOLL_INTERESTS.add(self.uid, 1, limit);
-        let counted = counted.ok_or(Errno::ENOSPC)?;
+        if !self.gate.user.add(limit) {
+            return Err(Errno::ENOSPC);
+        }
         let events = event.events | PollEvents::ERR.0 | PollEvents::HUP.0;
         let interest = Arc::new_cyclic(|me| Interest {
             me: me.clone(),
@@ -493,7 +502,6 @@ impl Epoll {
             is_called: AtomicBool::new(false),
             placed: AtomicU64::new(0),
             stirred: AtomicU64::new(0),
-            _counted: counted,
         });
         self.state.lock().interest.insert(key, interest.clone());
         if let Some(inner) = &inner {
