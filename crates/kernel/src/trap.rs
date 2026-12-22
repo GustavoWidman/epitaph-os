@@ -61,9 +61,15 @@ pub(crate) fn user_page_fault(frame: &mut TrapFrame, address: u64, access: Acces
 }
 
 /// An exception user code cannot continue from without help: raises
-/// `signal` with `code` for the fault at `address`.
+/// `signal` with `code` for the fault at `address`. `SI_KERNEL` says that
+/// there is no address.
 pub(crate) fn user_exception(frame: &mut TrapFrame, signal: Signal, code: i32, address: u64) {
     CurrentArch::cpu().enable_interrupts();
+    let address = if code == signal::SI_KERNEL {
+        0
+    } else {
+        address
+    };
     signal::fault(frame, signal::info_fault(signal, code, address));
     return_to_user(frame);
 }
