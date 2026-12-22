@@ -1,5 +1,5 @@
 //! The guest side of xtask's crash tests. On a disk without `/crash` it
-//! writes there until xtask kills the machine, one of six workloads the
+//! writes there until xtask kills the machine, one of the workloads the
 //! second argument names. `mixed` makes new files, overwrites, appends,
 //! truncates, renames and removals, some of them made durable with `fsync`
 //! of the file and its directory, or written through an `O_SYNC` or
@@ -12,6 +12,10 @@
 //! `fdatasync` after each change. `copy_up` changes files of the lower
 //! layer of overlays, each of which is copied to the upper layer first.
 //! `trim` is `mixed` while a thread discards the free blocks with `FITRIM`.
+//! `large` appends to files that are several times what the kernel writes
+//! back at once, some made durable with `fsync` or `syncfs`. Of the others,
+//! and of one that a thread appends to all along on Epitaph, the crash may
+//! leave any length, but no byte below it that was not written.
 //! After each durable change it prints
 //! `crash: synced <path> <hash> <size>` on the console, and it never
 //! touches that file again. On a disk that has `/crash`, after the crash,
@@ -55,6 +59,12 @@ const WRITING: Duration = Duration::from_secs(8);
 /// How much the `mixed` workload writes in a millisecond at most. The disk has
 /// room for 1 GiB, which a fast machine fills in two seconds.
 const PACE: usize = 96 << 10;
+/// The same of the `large` workload, whose files the checker reads whole.
+const LARGE_PACE: usize = 48 << 10;
+/// What `large` files are called, before their number.
+const LARGE: &str = "/crash/large";
+/// The number of the one that a thread appends to.
+const APPENDED: usize = 1 << 20;
 
 extern "C" {
     fn syncfs(fd: i32) -> i32;
@@ -143,6 +153,13 @@ fn write(rng: &mut Rng, console: &mut File, workload: &str, kernel: &str) {
         "journal" => journal(rng, console),
         "datasync" => datasync(rng, console),
         "copy_up" => copy_up(rng, console),
+        "large" => {
+            // Linux reads the size a moment after it sent the data.
+            if kernel == "epitaph" {
+                thread::spawn(append_forever);
+            }
+            large(rng, console);
+        }
         other => cases::fail(format!("no crash workload {other}")),
     }
     say(console, "crash: done");
@@ -263,6 +280,79 @@ fn mixed(rng: &mut Rng, console: &mut File, linux: bool) {
                 file.data.resize(len, 0);
             }
             _ => {}
+        }
+    }
+}
+
+/// The first `pages` pages of large file `n`.
+fn large_data(n: usize, pages: usize) -> Vec<u8> {
+    let mut rng = Rng((n as u64) << 32);
+    rng.bytes(pages * PAGE)
+}
+
+fn large(rng: &mut Rng, console: &mut File) {
+    let root = must(File::open(ROOT), "opening the root");
+    let start = Instant::now();
+    let mut written = 0;
+    for n in 0.. {
+        while written / LARGE_PACE > start.elapsed().as_millis() as usize {
+            thread::sleep(Duration::from_millis(1));
+        }
+        if start.elapsed() >= WRITING {
+            return;
+        }
+        let data = large_data(n, 3000 + rng.below(7000));
+        written += data.len();
+        let path = format!("{LARGE}{n}");
+        let mut file = must(File::create(&path), "creating");
+        for piece in data.chunks(1 << 20) {
+            must(file.write_all(piece), "appending");
+        }
+        match rng.below(3) {
+            0 => {
+                must(file.sync_all(), "fsync of a large file");
+                sync_dir(ROOT);
+            }
+            1 => {
+                // SAFETY: a plain call on an open descriptor.
+                if unsafe { syncfs(root.as_raw_fd()) } != 0 {
+                    cases::fail("syncfs failed");
+                }
+            }
+            _ => continue,
+        }
+        say_synced(console, &path, &data);
+    }
+}
+
+/// Appends less than a page at a time, so that the last page changes while
+/// the disk has it.
+fn append_forever() {
+    const STEP: usize = 500;
+    let path = format!("{LARGE}{APPENDED}");
+    let mut file = must(File::create(&path), "creating");
+    for piece in large_data(APPENDED, 10_000).chunks(STEP) {
+        must(file.write_all(piece), "appending");
+        thread::sleep(Duration::from_micros(50));
+    }
+}
+
+/// Every large file there is must hold what was written, as far as it goes.
+fn check_large() {
+    for entry in must(fs::read_dir(ROOT), "listing the root") {
+        let path = must(entry, "listing the root").path();
+        let path = path.to_str().expect("a plain name");
+        let Some(n) = path.strip_prefix(LARGE).and_then(|n| n.parse().ok()) else {
+            continue;
+        };
+        let found = must(fs::read(path), "reading a large file");
+        let want = large_data(n, found.len().div_ceil(PAGE));
+        let differs = found.iter().zip(&want).position(|(a, b)| a != b);
+        if let Some(at) = differs {
+            cases::fail(format!(
+                "{path} of {} bytes holds what nobody wrote at {at}",
+                found.len()
+            ));
         }
     }
 }
@@ -565,6 +655,7 @@ fn check(console: &mut File, workload: &str) {
     if fs::metadata(format!("{ROOT}/low")).is_ok() {
         check_copies();
     }
+    check_large();
     walk(ROOT, console);
     let path = format!("{ROOT}/after");
     must(
