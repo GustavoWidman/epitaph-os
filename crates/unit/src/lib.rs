@@ -23,6 +23,7 @@ pub mod name;
 pub mod networks;
 pub mod pattern;
 pub mod quota;
+pub mod root;
 pub mod seccomp;
 pub mod specifier;
 pub mod systemctl;

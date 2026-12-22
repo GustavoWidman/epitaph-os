@@ -5,6 +5,7 @@ mod held;
 mod interpreter;
 mod namespaces;
 mod pid1;
+mod root;
 mod sys;
 mod tools;
 mod users;
@@ -19,12 +20,15 @@ fn main() -> ExitCode {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(interpreter::FLAG)) {
         interpreter::run();
     }
-    if std::process::id() == 1 {
-        pid1::run();
-    }
     let mut arguments = std::env::args_os().map(|text| text.to_string_lossy().into_owned());
     let name = arguments.next().unwrap_or_default();
     let name = name.rsplit('/').next().unwrap_or_default();
+    if std::process::id() == 1 {
+        if name == root::NAME {
+            root::run();
+        }
+        pid1::run();
+    }
     let arguments: Vec<String> = arguments.collect();
     if name == pid1::PAM_RESUME {
         pid1::resume_pam(&arguments);
