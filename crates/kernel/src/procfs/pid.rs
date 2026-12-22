@@ -394,7 +394,7 @@ pub(super) fn caller_root() -> vfs::Path {
 }
 
 pub(super) fn readlink(pid: Pid, link: Link) -> Result<Vec<u8>> {
-    Ok(path_name(&link_target(pid, link)?, &caller_root()))
+    link_text(&link_target(pid, link)?)
 }
 
 /// The file that `link` of process `pid` stands for.
@@ -409,6 +409,16 @@ pub(super) fn link_target(pid: Pid, link: Link) -> Result<vfs::Path> {
         }
         .ok_or(Errno::ENOENT)
     })
+}
+
+/// What a link that leads to `path` reads. `ENAMETOOLONG` for more than a
+/// call takes as a path.
+fn link_text(path: &vfs::Path) -> Result<Vec<u8>> {
+    let name = path_name(path, &caller_root());
+    match name.len() < vfs::PATH_MAX {
+        true => Ok(name),
+        false => Err(Errno::ENAMETOOLONG),
+    }
 }
 
 pub(super) fn path_name(path: &vfs::Path, root: &vfs::Path) -> Vec<u8> {
@@ -436,10 +446,10 @@ pub(super) fn fd_file(pid: Pid, fd: i32) -> Result<vfs::Path> {
 
 pub(super) fn fd_target(pid: Pid, fd: i32) -> Result<Vec<u8>> {
     let file = open_file(pid, fd)?;
-    Ok(match file.path() {
-        Some(path) => path_name(path, &caller_root()),
-        None => file.anonymous_name(),
-    })
+    match file.path() {
+        Some(path) => link_text(path),
+        None => Ok(file.anonymous_name()),
+    }
 }
 
 pub(super) fn check_fdinfo(pid: Pid) -> Result<()> {
