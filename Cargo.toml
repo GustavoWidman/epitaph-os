@@ -19,6 +19,7 @@ members = [
   "crates/cpio",
   "crates/cred",
   "crates/dbus",
+  "crates/efi",
   "crates/errata",
   "crates/ext4",
   "crates/fat",
