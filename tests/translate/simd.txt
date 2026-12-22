@@ -99,9 +99,11 @@ saddlp ab5936ee5b055aae
 saddlv 3555fb536977b342
 saddw ef8e1ba5d2b1868a
 scvtf d16c23a264d003d9
+shadd f1b64a8ecd731c39
 shl ad941d8f0dfd4f7f
 shll 2efa267de8b3d954
 shrn 9d878af74b6761ab
+shsub 8f460823b1dbe76d
 sli 7c46aeef4c782aa9
 smax 75b26f60b58efdb3
 smaxp c17469d5c754d7b4
@@ -116,6 +118,7 @@ smull 585430ebc9a4ba66
 sqadd c872de57e3767d7c
 sqxtn dd83ff92d4281363
 sqxtun 68fe13433ee60f10
+srhadd 3d4bdfad5f2f273e
 sri 3c6cb59addff129b
 sshl ab4824f334164459
 sshll 000ff18cec0dc39f
@@ -139,6 +142,8 @@ uaddlp 129c72df2f97d81d
 uaddlv 23b3868259d408de
 uaddw e46681826ddf1079
 ucvtf 679b0e5172c3e5ce
+uhadd 0bfa78edeacfddf2
+uhsub a856e9093b5e2a93
 umax 9f4263321eceb5a5
 umaxp 48bbf0af391cfa5b
 umaxv 35f468fd03b06633
@@ -152,6 +157,7 @@ umull c24be8cc503b6815
 uqadd 98c9495a0b5eb274
 uqsub bc726e76aea52366
 uqxtn 3fd128d551fc8740
+urhadd 03555c3e6fdffce1
 ushl 9c26e3948a83d166
 ushll 26f87f2161c20ff8
 ushr 226d3a6284be2cf0
