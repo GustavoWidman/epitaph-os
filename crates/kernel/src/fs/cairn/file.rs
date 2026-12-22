@@ -448,8 +448,8 @@ impl Node {
         }
         if result.is_err() && !again {
             *self.mtime.lock() = None;
-            self.lost.record();
-            self.shared.lost.record();
+            self.lost.record(Errno::EIO);
+            self.shared.lost.record(Errno::EIO);
         }
         self.unlisted();
         result
@@ -462,9 +462,7 @@ impl Node {
             return self.shared.commit(None);
         }
         let written = self.write_back();
-        if self.lost.tell(told) {
-            return Err(Errno::EIO);
-        }
+        self.lost.tell(told)?;
         written?;
         let changed = match datasync {
             true => &self.data_changed,
