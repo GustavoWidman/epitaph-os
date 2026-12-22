@@ -2,7 +2,11 @@
 //! the producer or returns buffers. The interrupt publishes each answer
 //! and wakes the owner once for any number of endpoints and completions.
 use super::{Endpoint, Error, Peripheral, Pipe, Result, Setup, Transfer};
-use crate::{sched::WaitQueue, sync::MutexGuard, time::Instant};
+use crate::{
+    sched::{self, WaitQueue},
+    sync::MutexGuard,
+    time::Instant,
+};
 use ::usb::xhci::{self, completion, Trb};
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -23,7 +27,11 @@ impl Signal {
             self.wait.wake_one();
         }
     }
+    /// Waits for the next answer, or for `deadline`. A busy device has one
+    /// ready at every call, for which nothing sleeps. The kernel takes no CPU
+    /// from its own threads, so the owner lets others have it here.
     pub fn wait(&self, deadline: Option<Instant>) {
+        sched::reschedule_if_needed();
         self.wait.wait_until_deadline(deadline, || {
             self.ready.swap(false, Ordering::AcqRel).then_some(())
         });
