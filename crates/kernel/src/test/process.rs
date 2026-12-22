@@ -5,9 +5,9 @@ use core::{
     time::Duration,
 };
 
-use abi::Timespec;
-use cred::UserNs;
-use vfs::{tmpfs::Tmpfs, Dev, FdTable, FsContext, Host, Vfs};
+use abi::{OpenFlags, Timespec, AT_FDCWD};
+use cred::{Cred, UserNs};
+use vfs::{tmpfs::Tmpfs, Caller, Dev, FdTable, FsContext, Host, Vfs};
 
 use super::{check, sched::Join, Test, TestResult};
 use crate::{
@@ -19,6 +19,7 @@ use crate::{
     },
     namespace::Namespaces,
     percpu::{self, CpuSet},
+    pipe::pause,
     process::{
         self, current,
         init::orphan,
@@ -26,7 +27,7 @@ use crate::{
         pid::{self, FIRST_REUSED, PID_MAX},
         Mm, Process,
     },
-    sched::{self, Task},
+    sched::{self, State, Task},
     time,
 };
 
@@ -36,6 +37,7 @@ pub(super) const TESTS: &[Test] = &[
     ("walk_keeps_no_space_alive", walk_keeps_no_space_alive),
     ("namespaces_go_unlocked", namespaces_go_unlocked),
     ("directories_go_unlocked", directories_go_unlocked),
+    ("fifo_meets_who_left", fifo_meets_who_left),
 ];
 
 /// Ids start over past the highest and skip every one still in use, given
@@ -329,5 +331,80 @@ fn directories_go_unlocked() -> TestResult {
     };
     places_go_unlocked(change, |_| {
         process::for_each_fs(|_| (0..100).for_each(|_| spin_loop()));
+    })
+}
+
+/// How long an open of a FIFO may take that has met its other side.
+const MEETING: Duration = Duration::from_secs(2);
+
+/// Who opens a FIFO meets the one that waited there, even if that one is gone
+/// before it looks.
+fn fifo_meets_who_left() -> TestResult {
+    let gone = Arc::new(Gone::default());
+    let tree = Arc::new(tree(&gone));
+    as_root(&tree, |caller| {
+        tree.mknodat(caller, AT_FDCWD, b"/fifo", 0o010_600, Dev::new(0, 0))
+    })
+    .map_err(|_| "no fifo")?;
+    let (reads, writes) = (OpenFlags::O_RDONLY, OpenFlags::O_WRONLY);
+    for (waits, comes) in [(writes, reads), (reads, writes)] {
+        let opener = |flags: OpenFlags| {
+            let (tree, done) = (tree.clone(), Arc::new(AtomicBool::new(false)));
+            let ended = done.clone();
+            let lone = Lone::new(&gone, move || {
+                // Closes it at once.
+                let opened = open_fifo(&tree, flags);
+                ended.store(opened.is_ok(), Ordering::Release);
+            });
+            lone.map(|lone| (lone, done))
+        };
+        let (waiter, waiter_done) = opener(waits)?;
+        let (comer, comer_done) = opener(comes)?;
+        sched::wake(&waiter.task);
+        let end = time::now() + MEETING;
+        let until = |holds: &dyn Fn() -> bool| {
+            while !holds() && time::now() < end {
+                sched::yield_now();
+            }
+            holds()
+        };
+        let waited = until(&|| waiter.task.state() == State::Blocked);
+        pause::TASK.store(Arc::as_ptr(&comer.task).addr(), Ordering::SeqCst);
+        sched::wake(&comer.task);
+        let left = until(&|| waiter_done.load(Ordering::Acquire));
+        pause::TASK.store(0, Ordering::SeqCst);
+        let met = until(&|| comer_done.load(Ordering::Acquire));
+        if !met {
+            // Lets go of whoever still waits.
+            let _ = open_fifo(&tree, OpenFlags::O_RDWR);
+            while !(waiter_done.load(Ordering::Acquire) && comer_done.load(Ordering::Acquire)) {
+                sched::yield_now();
+            }
+        }
+        waiter.end();
+        comer.end();
+        check(waited, "an open did not wait for the other side")?;
+        check(left, "an open did not end once the other side came")?;
+        check(
+            met,
+            "an open missed the other side, which had waited for it",
+        )?;
+    }
+    Ok(())
+}
+
+fn open_fifo(tree: &Vfs, flags: OpenFlags) -> vfs::Result<()> {
+    let open = |caller: &Caller| tree.open(caller, AT_FDCWD, b"/fifo", flags, 0);
+    as_root(tree, open).map(drop)
+}
+
+/// Does `what` as root, from the root of `tree`.
+fn as_root<R>(tree: &Vfs, what: impl FnOnce(&Caller) -> R) -> R {
+    let (fs, files) = (FsContext::new(tree.root()), FdTable::new(0));
+    let cred = Arc::new(Cred::root());
+    what(&Caller {
+        fs: &fs,
+        files: &files,
+        cred: &cred,
     })
 }
