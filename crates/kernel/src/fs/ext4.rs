@@ -69,9 +69,9 @@ use ext4::{BlockSource, Error, Filesystem, Options};
 use vfs::{
     ahead::{Faults, Marks, Nearby, Reads},
     flags, Acl, AclKind, Acls, Arrival, Cached, Dev, DirEntry, DirectIo, FileSystem, FileType,
-    FileUsage, FsStats, Handle, Inode, Known, Metadata, NewNode, Page, PageSet, PollEvents,
-    RenameMode, SetAttr, Tag, TimeSet, Told, TrimRange, Watcher, WriteAt, WriteErrors, PAGE_SIZE,
-    S_ISGID, S_ISUID, XATTR_CREATE, XATTR_REPLACE,
+    FileUsage, FsStats, Handle, Inode, Known, Metadata, NameLock, NewNode, Page, PageSet,
+    PollEvents, RenameMode, SetAttr, Tag, TimeSet, Told, TrimRange, Watcher, WriteAt, WriteErrors,
+    PAGE_SIZE, S_ISGID, S_ISUID, XATTR_CREATE, XATTR_REPLACE,
 };
 
 use crate::{
@@ -466,6 +466,7 @@ struct Shared {
     nanoseconds: bool,
     fs: mounted::Mounted,
     device: Arc<BlockDevice>,
+    name_lock: NameLock,
     /// Every inode read so far, with its pages, so a second lookup hands
     /// out the same one and a file read again comes from memory. Only
     /// `drop_caches`, reclaim and the freeing of unlinked inodes let them
@@ -2028,6 +2029,7 @@ fn start(
         nanoseconds: fs.has_nanoseconds(),
         fs: mounted::Mounted::new(fs),
         device: claim.device.clone(),
+        name_lock: NameLock::new(),
         nodes: SpinLock::new(BTreeMap::new()),
         clock: Clock::new(),
         source,
@@ -2226,6 +2228,10 @@ fn is_flag(option: &str) -> bool {
 }
 
 impl FileSystem for Ext4Fs {
+    fn name_lock(&self) -> Option<&NameLock> {
+        Some(&self.shared.name_lock)
+    }
+
     fn reconfigure(&self, options: &[u8], _cred: &vfs::Cred) -> vfs::Result<()> {
         self.shared.configure(&MountOptions::parse(options)?);
         Ok(())

@@ -8,7 +8,8 @@ use abi::Errno;
 use spin::Once;
 use vfs::{
     tmpfs::{Tmpfs, HUGE_PAGE_SIZE},
-    Cred, Dev, DirEntry, FileSystem, FileType, FsStats, Inode, Metadata, NewNode, Result, SetAttr,
+    Cred, Dev, DirEntry, FileSystem, FileType, FsStats, Inode, Metadata, NameLock, NewNode, Result,
+    SetAttr,
 };
 
 use super::{attributes::Attributes, next_dev, Kernel};
@@ -194,6 +195,10 @@ impl FileSystem for Empty {
         self.root.clone()
     }
 
+    fn name_lock(&self) -> Option<&NameLock> {
+        None
+    }
+
     fn stats(&self) -> Option<FsStats> {
         Some(FsStats {
             magic: self.magic,
@@ -251,6 +256,10 @@ impl FileSystem for Huge {
     }
     fn root(&self) -> Arc<dyn Inode> {
         self.tree.root()
+    }
+
+    fn name_lock(&self) -> Option<&NameLock> {
+        self.tree.name_lock()
     }
 
     fn stats(&self) -> Option<FsStats> {

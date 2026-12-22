@@ -7,8 +7,8 @@ use std::time::Duration;
 use abi::{AtFlags, Errno, OpenFlags, AT_FDCWD};
 use common::{at, mkdirs, mount, World};
 use vfs::{
-    Caller, Dev, FdTable, FileSystem, FileType, FileUsage, Inode, Metadata, Result, SetAttr,
-    TimeSet,
+    Caller, Dev, FdTable, FileSystem, FileType, FileUsage, Inode, Metadata, NameLock, Result,
+    SetAttr, TimeSet,
 };
 
 const OPTIONS: &str = "lowerdir=/l,upperdir=/u,workdir=/w,index=off";
@@ -309,6 +309,9 @@ fn a_layer_without_open_counts_uses_the_overlay_hook() {
     impl FileSystem for Lower {
         fn root(&self) -> Arc<dyn Inode> {
             Arc::new(Lower)
+        }
+        fn name_lock(&self) -> Option<&NameLock> {
+            None
         }
         fn dev(&self) -> Dev {
             Dev::new(0, 830)

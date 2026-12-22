@@ -44,8 +44,8 @@ pub(crate) struct Dentry {
     link: Mutex<Link>,
     children: Mutex<BTreeMap<Vec<u8>, Weak<Dentry>>>,
     /// Held by who changes entries of the directory, from before the
-    /// filesystem does until the dentries follow. Only who has the lock of
-    /// the namespace takes two of them.
+    /// filesystem does until the dentries follow. Only who holds the
+    /// [`NameLock`](crate::NameLock) of the filesystem takes two of them.
     entries: SleepyMutex<()>,
     /// How many times an entry left or came from elsewhere: once when it
     /// starts to and once when it has.

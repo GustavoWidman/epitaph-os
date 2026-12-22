@@ -17,8 +17,8 @@ use crate::mount::{Mount, NsRef};
 use crate::mount_ns::MountNs;
 use crate::propagation;
 use crate::{
-    Access, Dev, Errno, FileSystem, FileType, FileUsage, Inode, Metadata, MountFlags, Result,
-    SetAttr, TimeSet, PATH_MAX, S_ISGID,
+    Access, Dev, Errno, FileSystem, FileType, FileUsage, Inode, Metadata, MountFlags, NameLock,
+    Result, SetAttr, TimeSet, PATH_MAX, S_ISGID,
 };
 
 /// A change on its way in a filesystem, which does not freeze before the end
@@ -897,6 +897,10 @@ struct FailFs;
 impl FileSystem for FailFs {
     fn root(&self) -> Arc<dyn Inode> {
         Arc::new(FailFs)
+    }
+
+    fn name_lock(&self) -> Option<&NameLock> {
+        None
     }
 
     fn dev(&self) -> Dev {
