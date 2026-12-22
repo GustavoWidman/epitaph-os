@@ -17,6 +17,7 @@ use abi::{
     Siginfo, Signal, Sysno,
 };
 use cred::{Cred, OVERFLOW_ID};
+use klog::RateLimit;
 use landlock::Scope;
 use vfs::PollEvents;
 
@@ -27,10 +28,12 @@ use super::{
 use crate::{
     arch::{CurrentArch, SignalDelivery, TrapFrame, User, UserFrame},
     exec::HOST_PERSONALITY,
-    kprintln,
+    kprintln, log,
     mm::VirtAddr,
     sched::{self, Task, WaitQueue},
+    sync::SpinLock,
     time::{
+        self,
         wall::{self, Deadline},
         Instant,
     },
@@ -1575,11 +1578,13 @@ fn run_handler(
     thread.rseq.leave_section(frame);
     let delivery = prepare_handler(thread, frame.sp(), info, action).ok_or(())?;
     if CurrentArch::push_signal_frame(frame, &delivery).is_err() {
-        kprintln!(
-            "Epitaph process killed pid={} signal=SIGSEGV ip={:#x}: no room for a signal frame",
-            thread.process().pid(),
-            frame.pc()
-        );
+        if may_report() {
+            kprintln!(
+                "Epitaph process killed pid={} signal=SIGSEGV ip={:#x}: no room for a signal frame",
+                thread.process().pid(),
+                frame.pc()
+            );
+        }
         return Err(());
     }
     begin_handler(thread, &delivery);
@@ -1805,8 +1810,20 @@ fn orphaned_but_for(pgid: Pid, ending: Option<&Arc<Process>>) -> bool {
     orphaned
 }
 
+/// Whether there may be one more line about a process that a fault kills.
+/// Anyone can make those one after the other, and what else the log has
+/// must stay in it.
+fn may_report() -> bool {
+    static LIMIT: SpinLock<RateLimit> = SpinLock::new(RateLimit::new());
+    let now = time::now().as_nanos();
+    LIMIT.lock().admits(now, log::PERIOD, log::BURST)
+}
+
 /// The console line Linux would log for a fault that kills.
 fn report_fault(frame: &TrapFrame, process: &Process, signal: Signal, info: &Siginfo) {
+    if !may_report() {
+        return;
+    }
     let name = Signal::ALL
         .iter()
         .find(|&&(_, value)| value == signal)
