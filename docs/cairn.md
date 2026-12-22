@@ -249,7 +249,7 @@ NEW and LOGGED claim free blocks. FREE makes blocks reusable only after the next
 
 An object whose last name goes while a program has it open gets an ORPHAN item with the same record, and so does a file made without a name (`O_TMPFILE`). Once nothing uses it, a record frees its blocks and items. After a crash the items say what is left to free. A mount for writing frees it, one for reading leaves the volume as it is.
 
-A file with more than 262,144 extents becomes an orphan when it is removed, even if it is not in use, and goes in several records. Shortening one by that many takes several records as well, and a crash may leave it with a size in between.
+A file whose extents are in more than 256 leaves, which is one of 4 GiB or more, becomes an orphan when it is removed, even if it is not in use. It loses the extents of up to 256 leaves with each record, from its end on, so neither memory nor the log has to take more than that at once, and others can change the volume in between. A large hole is made in the same steps. Shortening a file by more than 262,144 extents takes several records as well, and a crash may leave it with a size in between.
 
 ## What Linux asks of a filesystem
 

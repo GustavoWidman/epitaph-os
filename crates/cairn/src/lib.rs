@@ -371,6 +371,10 @@ const SPARE: usize = 8;
 
 const _: () = assert!(MOST_STORED * data::EXTENT_ITEM < tree::NODE * 3 / 4);
 
+/// What [`Volume::at_once`] is at first: 4 MiB of leaves, and a record of 10
+/// MiB if each extent in them is a single block.
+const AT_ONCE: usize = if cfg!(test) { 2 } else { 256 };
+
 /// The room a change needs.
 #[derive(Clone, Copy, Default)]
 struct Needs {
@@ -509,6 +513,10 @@ pub struct Volume<D> {
     /// fail with [`Error::Full`] beyond that. One that others were promised
     /// never does.
     pub most_memory: usize,
+    /// How many leaves of a file lose their extents in one record at most,
+    /// when a large one goes or gets a large hole. All of them are in memory
+    /// for that, and others wait for the volume meanwhile. Two at least.
+    pub at_once: usize,
     /// The time of the changes to come, in nanoseconds since 1970.
     pub now: i64,
 }
@@ -538,6 +546,7 @@ impl<D: Device> Volume<D> {
             secret: [0; 16],
             promised: Promise::default(),
             most_memory: usize::MAX,
+            at_once: AT_ONCE,
             now: 0,
         })
     }

@@ -201,13 +201,29 @@ pub(super) struct Tree {
 
 impl Tree {
     /// The leaves that have or would have the keys of `range`.
-    fn under(&self, (low, high): (Key, Key)) -> impl Iterator<Item = (Key, &Slot)> {
+    fn under(&self, (low, high): (Key, Key)) -> impl DoubleEndedIterator<Item = (Key, &Slot)> {
         let slots = self.slots.range(self.lower(low)..=high);
         slots.map(|(&key, slot)| (key, slot))
     }
 
     pub fn leaves_of(&self, range: (Key, Key)) -> usize {
         self.under(range).count()
+    }
+
+    /// Where the last `count` leaves of `range` begin, if there are more.
+    /// Those that are known to have no items do not count. Needs none of them
+    /// in memory.
+    pub fn last_of(&self, range: (Key, Key), count: usize) -> Option<Key> {
+        let mut leaves = self.under(range).rev().filter(|(_, slot)| !slot.is_empty());
+        let (key, _) = leaves.nth(count - 1)?;
+        leaves.next().map(|_| key)
+    }
+
+    /// Where the first `count` leaves of `range` end, if there are more. Like
+    /// [`last_of`](Self::last_of) otherwise.
+    pub fn first_of(&self, range: (Key, Key), count: usize) -> Option<Key> {
+        let mut leaves = self.under(range).filter(|(_, slot)| !slot.is_empty());
+        leaves.nth(count).map(|(key, _)| key)
     }
 
     /// Fails with [`Error::Absent`] unless all leaves of `low..=high` are in
