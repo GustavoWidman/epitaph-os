@@ -94,6 +94,8 @@ Every generation built with `nixos/epitaph.nix` packs the unit directory into `e
 
 The snapshot preserves the link names and targets as well as the contents of unit files and drop-ins in the store. A missing name in that tree stays missing until the generation changes. The manager still reads generators, transient units, control directories and links to mutable files from disk.
 
+A switch reloads the mount units that changed. The manager then remounts them with their new options, so what is on them stays in use.
+
 ### Swap
 
 Set `swapDevices` as usual, for example `swapDevices = [ { device = "/var/lib/swapfile"; size = 256; priority = 10; } ];` for a 256 MiB file on the ext4 root. NixOS supplies a service to create the file. A device given by `label` must already have a swap header. Epitaph puts its link under `/dev/disk/by-label` when it finds the device. On Linux, udev supplies the link.

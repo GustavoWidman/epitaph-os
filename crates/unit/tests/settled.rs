@@ -260,7 +260,11 @@ fn stuck(world: &World) -> Option<String> {
     let jobs = world.manager.jobs();
     let moves = |job: &JobInfo| {
         let active = world.active(job.unit.as_str());
-        job.running || matches!(active, Active::Activating | Active::Deactivating)
+        job.running
+            || matches!(
+                active,
+                Active::Activating | Active::Reloading | Active::Deactivating
+            )
     };
     let mut live: Vec<u32> = jobs
         .iter()

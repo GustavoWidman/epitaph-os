@@ -295,6 +295,10 @@ impl<F: Files> Manager<F> {
             Body::Service(service) => {
                 !service.reload.is_empty() || service.kind == Type::NotifyReload
             }
+            Body::Mount(_) => {
+                let config = &self.units[unit].unit;
+                config.source.is_some() || config.transient
+            }
             _ => false,
         }
     }
@@ -665,8 +669,10 @@ impl<F: Files> Manager<F> {
     // Reloading.
 
     pub(super) fn reload(&mut self, unit: UnitId) -> Result<(), JobResult> {
-        let State::Service(state) = &self.units[unit].state else {
-            return Err(JobResult::Skipped);
+        let state = match &self.units[unit].state {
+            State::Service(state) => state,
+            State::Mount(_) => return self.mount_reload(unit),
+            _ => return Err(JobResult::Skipped),
         };
         match state.phase {
             Phase::Running | Phase::Exited => {}
