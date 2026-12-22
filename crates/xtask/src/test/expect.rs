@@ -147,6 +147,7 @@ fn unescape(text: &str) -> Result<Vec<u8>, String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::catalog;
     use super::*;
 
     #[test]
@@ -169,6 +170,11 @@ mod tests {
             }
             _ => panic!("expected an expect step"),
         }
+    }
+
+    #[test]
+    fn every_script_of_the_console_parses() {
+        assert!(!catalog::scripts().unwrap().is_empty());
     }
 
     #[test]
