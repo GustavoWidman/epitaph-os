@@ -8,6 +8,7 @@ mod integer;
 mod lanes;
 mod long;
 mod memory;
+mod precision;
 mod saturating;
 mod shifts;
 mod vector;
