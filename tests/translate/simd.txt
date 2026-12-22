@@ -127,6 +127,11 @@ smlsl 216d9ab708e95564
 smov 56eaf7ef4418e7bd
 smull c8d31dbfea280184
 sqadd c872de57e3767d7c
+sqdmlal 54e941db74f41e2c
+sqdmlsl fa0e1525b52219de
+sqdmulh 8f6036b53bfaa468
+sqdmull cf4d68d1a1d8eeac
+sqrdmulh 0813d2960a57872f
 sqrshl d51d426b391e5e04
 sqrshrn 478b1082e7fc07eb
 sqrshrun dfc5740c6fea9995
