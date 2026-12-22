@@ -14,6 +14,7 @@ use super::{
     tlb::{Batch, Scope},
     PhysAddr, VirtAddr, PAGE_SIZE, SCATTERED_END, SCATTERED_START,
 };
+use crate::cgroup::memory::{self, Kind};
 
 const SLOT: u64 = 2 * (PAGE_SIZE << MAX_ORDER) as u64;
 const SLOTS: usize = ((SCATTERED_END - SCATTERED_START) / SLOT) as usize;
@@ -43,6 +44,7 @@ pub(super) fn alloc(pages: usize) -> Option<VirtAddr> {
         return None;
     }
     let start = VirtAddr::new(SCATTERED_START + take_slots(slots_of(pages))? as u64 * SLOT);
+    let mut first = None;
     for mapped in 0..pages {
         let page = page_of(start, mapped);
         let frame = frame::alloc_frames(0).filter(|&frame| {
@@ -54,7 +56,9 @@ pub(super) fn alloc(pages: usize) -> Option<VirtAddr> {
             free(start, mapped);
             return None;
         }
+        first = first.or(frame);
     }
+    memory::charge_block(first?, Kind::Buffer, pages as u32);
     Some(start)
 }
 
@@ -69,6 +73,10 @@ pub(super) fn free(start: VirtAddr, pages: usize) {
             let page = page_of(start, first + at);
             *frame = paging::unmap(kernel_root(), page).expect("a buffer's page went missing");
             batch.page(page);
+        }
+        if first == 0 && count > 0 {
+            // The first page has the note for all of them.
+            memory::uncharge_block(frames[0], pages as u32);
         }
         batch.flush();
         for &frame in &frames[..count] {

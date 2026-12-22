@@ -154,7 +154,7 @@ impl Context {
         let cpus = percpu::online().iter().count() as u32;
         let events = Events::sized(wanted, cpus)?;
         let share = Share::take(wanted)?;
-        let pages = Arc::new(KernelPages::charged(events.pages()).ok_or(Errno::ENOMEM)?);
+        let pages = Arc::new(KernelPages::new(events.pages()).ok_or(Errno::ENOMEM)?);
         let current = current();
         let mm = current.thread().mm();
         let start = mm.with(|space| {
