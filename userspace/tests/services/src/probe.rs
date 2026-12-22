@@ -13,6 +13,7 @@
 //!   `probe`, and `setuid:<path>` gives a file that bit.
 //! - `pressure` programs the CPU trigger and waits for contention.
 //!   `io-pressure` and `memory-pressure` try programming the other two.
+//! - `bind:tcp:<address>` and `bind:udp:<address>` bind a socket.
 //! - `leave` makes an object of every kind of IPC and leaves it there.
 //!
 //! These print a value: `scheduler` the policy and priority, `reset` whether
@@ -24,6 +25,7 @@
 use std::ffi::{c_char, c_int, c_long, c_ulong, c_void, CString};
 use std::fs::OpenOptions;
 use std::io;
+use std::net::{TcpListener, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::process::ExitCode;
@@ -249,6 +251,14 @@ fn attempt(what: &str) -> io::Result<i64> {
                     .write(true)
                     .custom_flags(0o400)
                     .open(value)?;
+                0
+            }
+            "bind" => {
+                let (protocol, address) = value.split_once(':').unwrap_or_default();
+                match protocol {
+                    "tcp" => drop(TcpListener::bind(address)?),
+                    _ => drop(UdpSocket::bind(address)?),
+                }
                 0
             }
             "pty" => {
