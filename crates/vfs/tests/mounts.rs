@@ -396,9 +396,35 @@ fn a_directory_moved_out_of_a_bind_mount_has_no_name_there() {
     world.chdir("/at/walker").unwrap();
     world.rename("/mnt/sub/walker", "/mnt/walker", 0).unwrap();
     assert_eq!(world.fs.getcwd().unwrap(), b"(unreachable)/walker");
-    // `..` stops at the root of the filesystem.
+    // Nothing leads on from there to what the mount does not show.
+    assert_eq!(world.stat("..").err(), Some(Errno::ENOENT));
+    assert_eq!(world.stat("../..").err(), Some(Errno::ENOENT));
+    assert_eq!(world.chdir(".."), Err(Errno::ENOENT));
+    // The mount of the whole filesystem has it all.
     assert_eq!(
-        world.stat("../..").unwrap().ino,
-        world.stat("/mnt").unwrap().ino
+        world.read_file("/mnt/walker/../sub/file").unwrap(),
+        b"in the mount"
     );
+    world.rename("/mnt/walker", "/mnt/sub/walker", 0).unwrap();
+    assert_eq!(world.read_file("../file").unwrap(), b"in the mount");
+}
+
+/// The way up from a mount on a directory that moved goes through that.
+#[test]
+fn a_mount_on_a_directory_that_moved_out_leads_nowhere_either() {
+    let world = mounted();
+    for path in ["/mnt/sub/walker", "/mnt/sub/walker/deep", "/at"] {
+        world.mkdir(path).unwrap();
+    }
+    bind(&world, "/mnt/sub", "/at", false).unwrap();
+    let place = world.lookup("/at/walker/deep").unwrap();
+    world
+        .mounts
+        .mount(&place, world.tmpfs(9), MountFlags::default())
+        .unwrap();
+    world.chdir("/at/walker/deep").unwrap();
+    assert_eq!(world.read_file("../../file").unwrap(), b"in the mount");
+    world.rename("/mnt/sub/walker", "/mnt/walker", 0).unwrap();
+    assert_eq!(world.stat("..").err(), Some(Errno::ENOENT));
+    assert_eq!(world.vfs.parent_of(&place).err(), Some(Errno::ENOENT));
 }

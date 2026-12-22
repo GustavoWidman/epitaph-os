@@ -493,23 +493,22 @@ impl Vfs {
         Ok(Arc::new(file.with_rights(rights)))
     }
 
-    /// The directory `path` is in, or the root itself. For the kernel: no
-    /// permission is asked.
-    pub fn parent_of(&self, path: &Path) -> Path {
+    /// The directory `path` is in, or the root itself. `ENOENT` if a rename
+    /// took it out of what its mount shows. For the kernel: no permission is
+    /// asked.
+    pub fn parent_of(&self, path: &Path) -> Result<Path> {
         let mut at = path.clone();
         while at.is_mount_root() {
             match at.mount.mountpoint() {
                 Some(mountpoint) => at = mountpoint,
-                None => return at,
+                None => return Ok(at),
             }
         }
-        match at.dentry.parent() {
-            Some(dentry) => cover(Path {
-                mount: at.mount,
-                dentry,
-            }),
-            None => at,
-        }
+        let dentry = at.mount.directory_above(&at.dentry)?;
+        Ok(cover(Path {
+            mount: at.mount,
+            dentry,
+        }))
     }
 
     /// Entry `name` of the directory `dir`, and what is mounted on it. For
