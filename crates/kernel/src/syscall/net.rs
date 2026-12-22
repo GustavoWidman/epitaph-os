@@ -298,7 +298,7 @@ impl AnySocket {
     fn cookie(&self, name: SocketOption) -> Option<u64> {
         match name {
             SocketOption::SO_COOKIE => self.owned().map(|inode| inode.ino),
-            SocketOption::SO_NETNS_COOKIE => Some(self.net().origin.inode.into()),
+            SocketOption::SO_NETNS_COOKIE => Some(self.net().origin.inode),
             _ => None,
         }
     }

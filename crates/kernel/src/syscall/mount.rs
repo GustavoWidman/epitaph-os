@@ -422,7 +422,7 @@ fn open_mounts(dirfd: i32, path: u64, flags: u32, attr: u64, size: u64) -> Resul
 
 /// The inode of a new mount namespace and its place in the count of who has
 /// `cred`.
-fn counted_mounts(cred: &Cred) -> Result<(u32, NsCount)> {
+fn counted_mounts(cred: &Cred) -> Result<(u64, NsCount)> {
     let counted = cred.user_ns.count(NsKind::Mount, cred.euid)?;
     let inode = crate::namespace::next_inode();
     Ok((inode, counted.named(inode)))

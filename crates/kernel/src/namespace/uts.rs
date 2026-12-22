@@ -14,7 +14,7 @@ use crate::{process::current, procfs, sync::IrqSpinLock};
 pub const NAME_MAX: usize = 64;
 
 /// The number Linux keeps for the initial one.
-const INITIAL: u32 = 0xeffffffe;
+const INITIAL: u64 = 0xeffffffe;
 
 pub struct UtsNs {
     pub origin: Origin,

@@ -14,7 +14,7 @@ mod time;
 mod uts;
 
 use alloc::{sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use abi::{CloneFlags, Errno};
 use cred::{Capability, Cred, NsKind, UserNs};
@@ -69,13 +69,21 @@ pub const KINDS: u64 = CloneFlags::CLONE_NEWNS.0
     | CloneFlags::CLONE_NEWTIME.0;
 
 /// The number Linux keeps for the initial one.
-const INITIAL_PID: u32 = 0xeffffffc;
+const INITIAL_PID: u64 = 0xeffffffc;
 
 /// The number of the next namespace, past those that Linux keeps for the
-/// initial ones.
-pub fn next_inode() -> u32 {
-    static NEXT: AtomicU32 = AtomicU32::new(0xf000_0000 + 200);
+/// initial ones. Many calls tell a namespace by its number, so none may come
+/// a second time, which it does not in the life of a machine.
+static NEXT: AtomicU64 = AtomicU64::new(0xf000_0000 + 200);
+
+pub fn next_inode() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Goes on as if there had been `count` more namespaces.
+#[cfg(feature = "ktest")]
+pub(crate) fn skip_inodes(count: u64) {
+    NEXT.fetch_add(count, Ordering::Relaxed);
 }
 
 /// The links of `/proc/<pid>/ns`, by name.
@@ -273,7 +281,7 @@ impl Namespace {
         }
     }
 
-    pub fn inode(&self) -> u32 {
+    pub fn inode(&self) -> u64 {
         match self {
             Namespace::User(ns) => ns.inode(),
             Namespace::Mount(ns) => ns.inode(),

@@ -27,7 +27,7 @@ use crate::{
 };
 
 /// The number Linux keeps for the initial one.
-const INITIAL: u32 = 0xeffffff9;
+const INITIAL: u64 = 0xeffffff9;
 
 /// What a network namespace has.
 pub struct Stack {
@@ -38,7 +38,7 @@ pub struct Stack {
     holds: AtomicUsize,
     /// The inodes of the others that programs here were shown, each at the
     /// number they know it by.
-    others: IrqSpinLock<Vec<u32>>,
+    others: IrqSpinLock<Vec<u64>>,
     pub config: config::Current,
     /// Made when the first neighbor is: `lo` has none.
     pub neighbors: Once<neighbor::Neighbors>,

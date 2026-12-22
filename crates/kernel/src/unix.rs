@@ -190,7 +190,7 @@ enum Key {
     Inode(usize),
     /// An abstract name, in the network namespace of this number. Sockets of
     /// each kind have names of their own.
-    Abstract(u32, Kind, Vec<u8>),
+    Abstract(u64, Kind, Vec<u8>),
 }
 
 /// Every socket of a network namespace by its inode number.

@@ -4,14 +4,14 @@ use cred::{Cred, NsCount, NsKind, UserNs};
 /// What a namespace of any kind has: its number, and the user namespace it
 /// belongs to, where it counts for its maker.
 pub struct Origin {
-    pub inode: u32,
+    pub inode: u64,
     pub owner: UserNs,
     _counted: Option<NsCount>,
 }
 
 impl Origin {
     /// Of an initial namespace, for which Linux keeps the number `inode`.
-    pub const fn initial(inode: u32) -> Origin {
+    pub const fn initial(inode: u64) -> Origin {
         Origin {
             inode,
             owner: UserNs::INITIAL,

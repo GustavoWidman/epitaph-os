@@ -73,7 +73,7 @@ struct NsInode(Namespace);
 
 impl Inode for NsInode {
     fn metadata(&self) -> Metadata {
-        Metadata::kept_by_kernel(self.0.inode().into(), FileType::Regular, 0o444)
+        Metadata::kept_by_kernel(self.0.inode(), FileType::Regular, 0o444)
     }
 
     fn setattr(&self, _attr: &SetAttr) -> Result<()> {

@@ -17,7 +17,7 @@ pub const OVERFLOW_ID: u32 = 65534;
 /// How deep user namespaces nest below the initial one.
 const MAX_LEVEL: u32 = 33;
 /// `PROC_USER_INIT_INO`, which names the initial namespace.
-const INITIAL_INODE: u32 = 0xefff_fffd;
+const INITIAL_INODE: u64 = 0xefff_fffd;
 
 /// A user namespace. The initial one, which all the others descend from, is
 /// no allocation and costs nothing to compare with.
@@ -25,7 +25,7 @@ const INITIAL_INODE: u32 = 0xefff_fffd;
 pub struct UserNs(Option<Arc<Nested>>);
 
 struct Nested {
-    inode: u32,
+    inode: u64,
     parent: UserNs,
     level: u32,
     /// The effective ids of who made it.
@@ -54,10 +54,10 @@ pub enum IdKind {
 /// The ID of a namespace file. Linux reserves 1 through 8 for the initial
 /// namespaces, in descending order of inode number. Other inodes increase
 /// in creation order across all kinds.
-pub fn namespace_id(inode: u32) -> u64 {
+pub fn namespace_id(inode: u64) -> u64 {
     match inode {
-        0xefff_fff8..=0xefff_ffff => u64::from(0xf000_0000 - inode),
-        _ => u64::from(inode),
+        0xefff_fff8..=0xefff_ffff => 0xf000_0000 - inode,
+        _ => inode,
     }
 }
 
@@ -77,7 +77,7 @@ impl NsCount {
     }
 
     /// Associates this charge with its nsfs inode for the life of the namespace.
-    pub fn named(mut self, inode: u32) -> Self {
+    pub fn named(mut self, inode: u64) -> Self {
         let id = namespace_id(inode);
         INITIAL_QUOTAS.record(id, self.kind, namespace_id(self.ns.inode()));
         self.id = Some(id);
@@ -177,7 +177,7 @@ impl UserNs {
     }
 
     /// The number that names it, as its file in `/proc/<pid>/ns` shows.
-    pub fn inode(&self) -> u32 {
+    pub fn inode(&self) -> u64 {
         self.0.as_ref().map_or(INITIAL_INODE, |nested| nested.inode)
     }
 
@@ -489,7 +489,7 @@ impl Cred {
     /// the thread has as its first member: the same ids, and every
     /// capability in there. `inode` names the namespace. `EPERM` for a
     /// thread whose ids have no name where it is.
-    pub fn enter_new_user_ns(&self, inode: u32) -> Result<Cred> {
+    pub fn enter_new_user_ns(&self, inode: u64) -> Result<Cred> {
         let parent = &self.user_ns;
         let level = parent.level() + 1;
         if level > MAX_LEVEL {
