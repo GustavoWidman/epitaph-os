@@ -18,7 +18,7 @@ use super::{
 use crate::{
     arch,
     device::{self, Subsystem, What},
-    dmi,
+    dmi, firmware,
     inet::netfilter,
     namespace::Net,
     netdev::netlink::uevent,
@@ -274,6 +274,29 @@ fn set_huge(_: &(), text: &[u8]) -> Result<()> {
     ::cgroup::number::integer(::cgroup::number::trimmed(text)?).map(drop)
 }
 
+/// What the firmware left, on a machine that started through UEFI.
+const FIRMWARE: &[File<()>] = &[
+    File {
+        name: "systab",
+        read: Read::Private(|_| Ok(firmware::tables())),
+        write: None,
+    },
+    File::fixed("fw_platform_size", "64\n"),
+    #[cfg(target_arch = "x86_64")]
+    File::text("fw_vendor", |_| Ok(address(|system| system.vendor))),
+    #[cfg(target_arch = "x86_64")]
+    File::text("runtime", |_| Ok(address(|system| system.runtime))),
+    #[cfg(target_arch = "x86_64")]
+    File::text("config_table", |_| {
+        Ok(address(|system| system.configuration))
+    }),
+];
+
+#[cfg(target_arch = "x86_64")]
+fn address(of: fn(&efi::table::SystemTable) -> u64) -> String {
+    format!("{:#x}\n", firmware::system().map_or(0, of))
+}
+
 const TABLES: &[Table<()>] = &[
     table("kernel/mm/hugepages/hugepages-2048kB", HUGE),
     table("devices/system/clocksource/clocksource0", CLOCKSOURCE),
@@ -334,9 +357,13 @@ impl Files for Uevent<'_> {
 /// that has only those known beforehand.
 pub fn with_files<R>(at: &str, then: impl FnOnce(&[&dyn Files]) -> R) -> R {
     let mut files: Vec<&dyn Files> = TABLES.iter().map(|table| table as _).collect();
-    const FIRMWARE: &Table<()> = &table("firmware/dmi/tables", dmi::TABLES);
+    const SMBIOS: &Table<()> = &table("firmware/dmi/tables", dmi::TABLES);
     if dmi::is_there() {
-        files.push(FIRMWARE);
+        files.push(SMBIOS);
+    }
+    const EFI: &Table<()> = &table("firmware/efi", FIRMWARE);
+    if firmware::is_there() {
+        files.push(EFI);
     }
     let mut parts = at.split('/');
     let subsystem = match (parts.next(), parts.next(), parts.next(), parts.next()) {
@@ -365,6 +392,8 @@ pub fn directories(at: &str) -> Vec<String> {
         "bus" => &Subsystem::BUSES,
         "class" => &Subsystem::CLASSES,
         "dev" => &["block", "char"],
+        // Where the firmware's variables mount.
+        "firmware/efi" if firmware::is_there() => &["efivars"],
         // Where the control groups mount.
         "fs" => &["cgroup"],
         _ => match at.strip_prefix("bus/").and_then(|bus| bus.split_once('/')) {

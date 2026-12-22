@@ -7,6 +7,7 @@ pub mod cairn;
 mod clock;
 pub mod devpts;
 pub(crate) mod disk;
+mod efivars;
 pub mod ext4;
 pub mod nameless;
 pub mod nsfs;
@@ -327,7 +328,7 @@ pub fn next_dev() -> Dev {
 }
 
 /// A filesystem of type `name` for `mount`: a new tmpfs, devpts or procfs,
-/// or the one devtmpfs, sysfs, cgroup2 or mqueue. A ramfs is a tmpfs, as nothing
+/// or the one devtmpfs, sysfs, cgroup2, mqueue or efivarfs. A ramfs is a tmpfs, as nothing
 /// swaps. `ENODEV` for a type the kernel does not have.
 pub fn filesystem(name: &[u8], options: &[u8]) -> vfs::Result<Arc<dyn FileSystem>> {
     Ok(match name {
@@ -347,6 +348,7 @@ pub fn filesystem(name: &[u8], options: &[u8]) -> vfs::Result<Arc<dyn FileSystem
         }
         b"cgroup2" => cgroup::files::filesystem(next_dev, options, &CgroupNs::current())?,
         b"mqueue" => crate::ipc::Namespace::current().mqueue.clone(),
+        b"efivarfs" => efivars::mount(options, &process::cred())?,
         b"devtmpfs" => DEVFS.get().ok_or(Errno::ENODEV)?.clone(),
         _ => return Err(Errno::ENODEV),
     })
@@ -362,6 +364,7 @@ pub fn check_option(kind: &[u8], text: &[u8]) -> vfs::Result<()> {
         b"ext4" => ext4::MountOptions::parse(text).map(drop),
         b"vfat" => vfat::Options::parse(text).map(drop),
         b"tmpfs" | b"devtmpfs" => Tmpfs::check_options(text, &process::cred(), &Kernel),
+        b"efivarfs" => efivars::check_options(text, &process::cred()),
         b"proc" => procfs::check_options(text),
         b"devpts" => devpts::DevPts::check_options(text),
         b"cgroup2" => cgroup::files::parse(text).map(drop),
@@ -397,7 +400,7 @@ pub fn watch_closes(files: &FdTable) {
 }
 
 /// The types of filesystems without a disk.
-pub const TYPES: [&str; 13] = [
+pub const TYPES: [&str; 14] = [
     "configfs",
     "debugfs",
     "tracefs",
@@ -409,6 +412,7 @@ pub const TYPES: [&str; 13] = [
     "proc",
     "cgroup2",
     "mqueue",
+    "efivarfs",
     "devtmpfs",
     "overlay",
 ];
