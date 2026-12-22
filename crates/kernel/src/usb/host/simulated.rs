@@ -424,7 +424,9 @@ impl Controller {
                 let Some(slot) = &mut self.slots[number] else {
                     return (completion::CONTEXT_STATE_ERROR, number);
                 };
-                slot.port = root_port(trb);
+                if trb.kind() == trb::ADDRESS_DEVICE {
+                    slot.port = root_port(trb);
+                }
                 let added = input(0, 1);
                 for dci in (EP0..32).filter(|dci| added & 1 << dci != 0) {
                     let index = u64::from(dci) + 1;
@@ -764,9 +766,13 @@ fn stuck_disk() -> TestResult {
         let disk = controller.gadgets[0].as_ref().unwrap();
         disk.drive.as_ref().unwrap().reads > 0
     };
+    let start = time::now();
     check(machine.serve(is_read), "nobody looks for partitions")?;
     machine.report(1, &[0, 0, 4, 0, 0, 0, 0, 0]);
-    check(machine.serve(Machine::is_heard(1)), "a report that stays")
+    check(machine.serve(Machine::is_heard(1)), "a report that stays")?;
+    let took = time::now().saturating_duration_since(start);
+    // The driver gives up on a read after 30 seconds.
+    check(took < 10 * SECOND, "the keyboard waited for the disk")
 }
 
 /// A slot of a card reader that becomes ready for ever does not hide the
