@@ -170,9 +170,11 @@ impl Node {
                 let new = promised.dirty.promise();
                 self.shared.volume.promise_instead(old, new);
             }
-            unsaved.dirty.insert(pages)
+            let added = unsaved.dirty.insert(pages);
+            // Before a writeback can find them and take them off again.
+            DIRTY.fetch_add(added, Ordering::Relaxed);
+            added
         };
-        DIRTY.fetch_add(added, Ordering::Relaxed);
         process::count_disk_write(added as u64 * PAGE, false);
         self.listed();
     }
