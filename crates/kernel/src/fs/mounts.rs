@@ -66,6 +66,14 @@ impl<T: OnDisk> Mounts<T> {
         }
     }
 
+    /// Lets go of the device, for a filesystem that nobody can mount any more.
+    pub(super) fn let_go(&self) {
+        let claim = self.claim.lock().take();
+        drop(claim);
+        self.state.lock().is_gone = true;
+        self.gone.wake_all();
+    }
+
     /// Waits until the filesystem has let go of the device. `EINTR` for a
     /// caller that is killed meanwhile.
     fn wait_until_gone(&self) -> Result<(), Errno> {
@@ -139,10 +147,7 @@ impl<T: OnDisk> Mount<T> {
             }
         }
         self.of.shut_down();
-        let claim = mounts.claim.lock().take();
-        drop(claim);
-        mounts.state.lock().is_gone = true;
-        mounts.gone.wake_all();
+        mounts.let_go();
     }
 }
 

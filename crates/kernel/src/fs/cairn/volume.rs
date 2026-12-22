@@ -10,7 +10,7 @@ use core::{
 };
 
 use abi::Errno;
-use cairn::{Absent, Device, Error, Fetched, Promise, Volume, Wanted};
+use cairn::{Absent, Device, Error, Fetched, Promise, Volume, Wanted, MOST_LOGGED};
 
 use super::{
     disk::{Disk, Writes},
@@ -23,7 +23,7 @@ use crate::{
 };
 
 /// The least and the most bytes of changes that a volume holds in memory
-/// before a checkpoint, whatever memory there is.
+/// before it needs a checkpoint, whatever memory there is.
 const LEAST_HELD: usize = 4 << 20;
 const MOST_HELD: usize = 64 << 20;
 
@@ -154,6 +154,7 @@ pub(super) struct Shelf {
     most_leaves: AtomicUsize,
     available: AtomicU64,
     held: AtomicUsize,
+    logged: AtomicUsize,
     unsent: AtomicUsize,
     /// Whether the volume takes no more changes.
     failed: AtomicBool,
@@ -173,6 +174,7 @@ impl Shelf {
             most_leaves: AtomicUsize::new(most_memory()),
             available: AtomicU64::new(volume.usage().available as u64),
             held: AtomicUsize::new(volume.held()),
+            logged: AtomicUsize::new(volume.logged()),
             unsent: AtomicUsize::new(volume.unsent()),
             failed: AtomicBool::new(volume.has_failed()),
             writes: volume.device().0.clone(),
@@ -422,10 +424,33 @@ impl Shelf {
         self.unsent.load(Ordering::Acquire)
     }
 
-    /// Whether the volume holds more in memory than a sixty-fourth of it.
+    /// Whether it is time for a checkpoint: the volume holds more in memory
+    /// than a sixty-fourth of it, or the log has three quarters of what it
+    /// may have.
     pub(super) fn holds_much(&self) -> bool {
+        self.holds(1, 12)
+    }
+
+    /// Whether data of files has to wait for that checkpoint, as it comes
+    /// faster than the disk takes it.
+    pub(super) fn holds_too_much_data(&self) -> bool {
+        self.holds(2, 14)
+    }
+
+    /// Whether every change has to wait for it. That is later than for data,
+    /// so that who writes a lot keeps nobody else waiting, and before the
+    /// volume takes a checkpoint by itself, in the middle of a change and
+    /// with everything still to send.
+    pub(super) fn holds_too_much(&self) -> bool {
+        self.holds(4, 15)
+    }
+
+    /// Whether the volume holds more in memory than so many times its share,
+    /// or in the log than so many sixteenths of the most.
+    fn holds(&self, times: usize, sixteenths: usize) -> bool {
         let share = (mm::stats().total_bytes / 64) as usize;
-        self.held.load(Ordering::Acquire) > share.clamp(LEAST_HELD, MOST_HELD)
+        self.held.load(Ordering::Acquire) > times * share.clamp(LEAST_HELD, MOST_HELD)
+            || self.logged.load(Ordering::Acquire) > MOST_LOGGED / 16 * sixteenths
     }
 }
 
@@ -462,6 +487,9 @@ impl Drop for Writer<'_> {
         let available = self.volume.usage().available as u64;
         self.shelf.available.store(available, Ordering::Release);
         self.shelf.held.store(self.volume.held(), Ordering::Release);
+        self.shelf
+            .logged
+            .store(self.volume.logged(), Ordering::Release);
         let unsent = self.volume.unsent();
         self.shelf.unsent.store(unsent, Ordering::Release);
         self.shelf.count(&self.volume);

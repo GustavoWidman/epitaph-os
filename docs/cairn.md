@@ -67,7 +67,7 @@ A change has four steps:
 
 `fsync` waits for the second step and one flush. Data and record go to the disk at the same time. The record holds the checksums of the data, so after a power cut a record whose data did not make it is recognized and is where the log ends. ext4 writes the data, waits, writes whole blocks of metadata to its journal, waits, flushes, and writes a commit block that is durable on its own (FUA) or flushed as well. Later it writes the same blocks of metadata once more to their place.
 
-A checkpoint runs when the log is a third full, after 30 seconds, or when a program asks for it with `syncfs`. A 1 KiB file synced on its own takes three 512-byte sectors of log space, so about 58,000 fit before a 256 MiB log reaches that threshold.
+A checkpoint runs when the log is a third full, when changes take much memory, or after 30 seconds. The kernel begins one before the log is that full, so that changes need not wait for it. A 1 KiB file synced on its own takes three 512-byte sectors of log space, so about 58,000 fit before a 256 MiB log reaches that threshold.
 
 ### Overwriting
 

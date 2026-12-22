@@ -331,6 +331,8 @@ impl Node {
                 }
                 buffer.truncate((size.min(run.end * PAGE) - run.start * PAGE) as usize);
                 self.shared.writes.throttle();
+                // A large file alone may fill the log.
+                self.shared.after_data();
                 // The leaves that the volume needs for it come before the
                 // lock. If one does not, the volume says so.
                 let _ = self.shared.volume.look(|volume| {
@@ -456,7 +458,7 @@ impl Node {
     /// with `datasync`, needs of it, for [`Inode::fsync_told`].
     pub(super) fn sync_to_disk(&self, datasync: bool, told: &Told) -> Result<(), Errno> {
         if self.kind != Kind::File {
-            return self.shared.commit();
+            return self.shared.commit(None);
         }
         let written = self.write_back();
         if self.lost.tell(told) {
@@ -467,8 +469,7 @@ impl Node {
             true => &self.data_changed,
             false => &self.changed,
         };
-        self.shared
-            .commit_through(Some(changed.load(Ordering::Acquire)))
+        self.shared.commit(Some(changed.load(Ordering::Acquire)))
     }
 
     /// Maps the pages of `indexes` read-only in every shared mapping, so
