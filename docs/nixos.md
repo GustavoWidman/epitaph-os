@@ -110,7 +110,7 @@ A file system in `/etc/fstab` with a pass number above 0, as NixOS writes unless
 
 ### Default boot ordering
 
-`boot.epitaph.barriers` defaults to `"narrow"` on direct nftables boots and to `"systemd"` on direct iptables and stage 2 boots. Set it explicitly to override that choice for a generation. PID 1 reads `/run/current-system/epitaph-manager` at boot and on `systemctl daemon-reload`. If the file is missing or unreadable, it warns once and uses `"systemd"`.
+`boot.epitaph.barriers` defaults to `"narrow"` on direct nftables boots and to `"systemd"` on direct iptables and stage 2 boots. Set it explicitly to override that choice for a generation. PID 1 reads `/run/current-system/epitaph-manager` at boot and on `systemctl daemon-reload`. If the file is missing or unreadable, it warns once and uses `"systemd"`. A switch has PID 1 start itself again only if its program or `system.conf` is another one, as with systemd.
 
 With `"systemd"`, services, sockets, timers and paths with default dependencies require and wait for `sysinit.target`. Services also wait for `basic.target`. With `"narrow"`, they still require `sysinit.target`, but wait only for `local-fs.target`, `systemd-tmpfiles-setup.service`, `systemd-sysctl.service` and `systemd-modules-load.service`. A unit waits for whichever of these have jobs and does not pull them in. It can start while udev is still starting or before unrelated sockets are listening.
 
