@@ -2,6 +2,7 @@
 //! child, and a tracer those of the threads it traces.
 
 use alloc::sync::Arc;
+use core::hint::spin_loop;
 
 use abi::{Errno, Signal};
 
@@ -118,7 +119,8 @@ enum Remains {
     Orphan,
 }
 
-/// Looks through the tracees and the children once.
+/// Looks through the tracees and the children until all it sees of an end is
+/// there: whoever hears of one from a wait has its signal pending.
 fn scan(
     caller: &Arc<Task>,
     selector: &Selector,
@@ -126,19 +128,19 @@ fn scan(
 ) -> Result<Option<Waited>, Errno> {
     let thread = caller.user().expect("a user task waits");
     let process = thread.process();
-    let (tracee, child) = {
-        let mut family = process.family.lock();
-        let tracee = scan_tracees(&mut family, caller, selector, options);
-        let child = match tracee {
-            Scanned::Event(..) => Scanned::Nothing,
-            _ => scan_children(&mut family, caller, selector, options),
-        };
-        (tracee, child)
-    };
-    let (found, event) = match (tracee, child) {
-        (Scanned::Event(found, event), _) | (_, Scanned::Event(found, event)) => (found, event),
-        (Scanned::Nothing, Scanned::Nothing) => return Err(Errno::ECHILD),
-        _ => return Ok(None),
+    let (found, event) = loop {
+        match scan_once(process, caller, selector, options) {
+            Scanned::Event(found, event) => break (found, event),
+            Scanned::Nothing => return Err(Errno::ECHILD),
+            Scanned::Quiet => return Ok(None),
+            // The teller runs on another CPU and does not sleep. It may need
+            // the locks of this process.
+            Scanned::Untold(ended) => {
+                while ended.is_untold() {
+                    spin_loop();
+                }
+            }
+        }
     };
     let reaps = matches!(event, Event::Exited(_)) && !options.nowait;
     let ns = process.pid_ns();
@@ -176,6 +178,24 @@ fn scan(
     }))
 }
 
+/// Looks through the tracees and then the children of `process`, the caller's.
+fn scan_once(
+    process: &Arc<Process>,
+    caller: &Arc<Task>,
+    selector: &Selector,
+    options: WaitOptions,
+) -> Scanned {
+    let mut family = process.family.lock();
+    match scan_tracees(&mut family, caller, selector, options) {
+        Scanned::Nothing => scan_children(&mut family, caller, selector, options),
+        Scanned::Quiet => match scan_children(&mut family, caller, selector, options) {
+            Scanned::Nothing => Scanned::Quiet,
+            scanned => scanned,
+        },
+        scanned => scanned,
+    }
+}
+
 fn waited(pid: Pid, uid: u32, event: Event, process: &Process) -> Waited {
     Waited {
         pid,
@@ -192,6 +212,9 @@ enum Scanned {
     /// One is meant, and nothing has happened to it.
     Quiet,
     Event(Found, Event),
+    /// This process or a thread of it has ended, and the signal that says so
+    /// is on its way.
+    Untold(Arc<Process>),
 }
 
 /// Looks through the tracees. One whose end is reported leaves them, unless
@@ -220,6 +243,9 @@ fn scan_tracees(
             continue;
         };
         let found = match event {
+            Event::Exited(_) if thread.process().is_untold() => {
+                return Scanned::Untold(thread.process().clone());
+            }
             Event::Exited(_) if !options.nowait => {
                 let task = family.tracees.remove(index);
                 let remains = take_end(family, &task);
@@ -259,6 +285,7 @@ fn scan_children(
             continue;
         };
         let child = match event {
+            Event::Exited(_) if child.is_untold() => return Scanned::Untold(child.clone()),
             Event::Exited(_) if !options.nowait => family.children.remove(index),
             _ => child.clone(),
         };
@@ -324,6 +351,8 @@ fn take_end(family: &mut Family, task: &Arc<Task>) -> Remains {
     if thread.tid() != process.pid {
         Remains::Thread
     } else if family.remove(process) {
+        // Its tracer heard of the end as its parent.
+        process.has_told();
         Remains::Child
     } else {
         Remains::Orphan
