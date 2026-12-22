@@ -116,12 +116,10 @@ pub fn set_guard(value: u32) -> Result<(), Errno> {
     Ok(())
 }
 
-/// What a process says about its core dumps.
+/// What is said about dumps of an address space, by whichever process of
+/// those that share it.
 pub struct Choice {
     dumpable: AtomicU32,
-    /// The signal and `si_code` of a core dump whose process a program or a
-    /// server got a descriptor of.
-    cause: AtomicU64,
     /// `/proc/<pid>/coredump_filter`.
     filter: AtomicU32,
 }
@@ -130,23 +128,12 @@ impl Default for Choice {
     fn default() -> Choice {
         Choice {
             dumpable: AtomicU32::new(Dumpable::ToUser as u32),
-            cause: AtomicU64::new(0),
             filter: AtomicU32::new(Filter::DEFAULT.0),
         }
     }
 }
 
 impl Choice {
-    pub fn cause(&self) -> Option<(u32, u32)> {
-        let cause = self.cause.load(Ordering::Relaxed);
-        (cause != 0).then_some((cause as u32, (cause >> 32) as u32))
-    }
-
-    fn set_cause(&self, info: &Siginfo) {
-        let cause = u64::from(info.si_signo as u32) | (u64::from(info.si_code as u32) << 32);
-        self.cause.store(cause, Ordering::Relaxed);
-    }
-
     pub fn dumpable(&self) -> Dumpable {
         let raw = self.dumpable.load(Ordering::Relaxed);
         Dumpable::from_raw(raw).expect("only known values are stored")
@@ -156,7 +143,7 @@ impl Choice {
         self.dumpable.store(dumpable as u32, Ordering::Relaxed);
     }
 
-    /// The process is not its user's alone any more.
+    /// The memory is not its user's alone any more.
     pub fn guard(&self) {
         self.dumpable.store(guard(), Ordering::Relaxed);
     }
@@ -169,10 +156,39 @@ impl Choice {
         self.filter.store(filter.0, Ordering::Relaxed);
     }
 
-    /// A child starts with what `parent` has.
-    pub(super) fn inherit(&self, parent: &Choice) {
-        self.set_dumpable(parent.dumpable());
-        self.set_filter(parent.filter());
+    /// The memory of a child, and of the next program, starts with what
+    /// `other` has.
+    pub(super) fn inherit(&self, other: &Choice) {
+        self.set_dumpable(other.dumpable());
+        self.set_filter(other.filter());
+    }
+}
+
+/// The core dump whose process a program or a server got a descriptor of.
+/// It outlives the memory.
+#[derive(Default)]
+pub struct Told {
+    /// The signal and `si_code` that it is for.
+    cause: AtomicU64,
+    dumpable: AtomicU32,
+}
+
+impl Told {
+    pub fn cause(&self) -> Option<(u32, u32)> {
+        let cause = self.cause.load(Ordering::Acquire);
+        (cause != 0).then_some((cause as u32, (cause >> 32) as u32))
+    }
+
+    /// Whom the dump was for, once there is a [`Told::cause`].
+    pub fn dumpable(&self) -> Option<Dumpable> {
+        self.cause()?;
+        Dumpable::from_raw(self.dumpable.load(Ordering::Relaxed))
+    }
+
+    fn tell(&self, info: &Siginfo, dumpable: Dumpable) {
+        let cause = u64::from(info.si_signo as u32) | (u64::from(info.si_code as u32) << 32);
+        self.dumpable.store(dumpable as u32, Ordering::Relaxed);
+        self.cause.store(cause, Ordering::Release);
     }
 }
 
@@ -305,7 +321,8 @@ pub(super) fn dump(task: &Arc<Task>, frame: &TrapFrame, info: &Siginfo) -> bool 
 /// none.
 fn destination(thread: &Thread, info: &Siginfo) -> Option<Destination> {
     let process = thread.process();
-    let dumpable = process.controls.core.dumpable();
+    let mm = thread.live_mm()?;
+    let dumpable = mm.core.dumpable();
     let limit = process.soft_limit(RLIMIT_CORE);
     let text = pattern();
     let pattern = Pattern::new(&text);
@@ -318,7 +335,7 @@ fn destination(thread: &Thread, info: &Siginfo) -> Option<Destination> {
     if dumpable == Dumpable::No || !allowed {
         return None;
     }
-    let program = (thread.live_mm()).and_then(|mm| mm.with(|space| space.image().exe.clone()));
+    let program = mm.with(|space| space.image().exe.clone());
     let program = program.map(|path| path.name_from(&thread.fs().root()));
     let cred = thread.cred();
     let target = pattern.expand(
@@ -402,6 +419,12 @@ fn gather(process: &Process, own: Standing) -> Vec<Standing> {
     threads
 }
 
+/// Keeps for descriptors of the calling `process` what it dumps core for.
+fn tell(process: &Process, info: &Siginfo) {
+    let dumpable = current().thread().mm().core.dumpable();
+    process.controls.dumped.tell(info, dumpable);
+}
+
 fn open_and_write(
     process: &Arc<Process>,
     destination: Destination,
@@ -445,7 +468,7 @@ fn open_and_write(
             dumped
         }
         Destination::Server(path, says) => {
-            process.controls.core.set_cause(info);
+            tell(process, info);
             let server = match Server::connect(&path, says) {
                 Ok(Some(server)) if !server.wants(COREDUMP_REJECT) => server,
                 Ok(_) => return false,
@@ -530,7 +553,7 @@ fn start_program(
         let pidfd = crate::pidfd::PidFd::of_process(process.clone());
         let file = OpenFile::anonymous(Arc::new(pidfd), OpenFlags::O_RDWR).ok()?;
         files.insert_at(3, file, false).ok()?;
-        process.controls.core.set_cause(info);
+        tell(process, info);
     }
     let limit = Rlimit {
         rlim_cur: 1,
@@ -639,7 +662,7 @@ fn write(
     let Some(mm) = threads[0].thread().live_mm() else {
         return false;
     };
-    let filter = process.controls.core.filter();
+    let filter = mm.core.filter();
     let root = threads[0].thread().fs().root();
     let Some(Snapshot { mappings, files }) = snapshot(&mm, filter, &root) else {
         return false;

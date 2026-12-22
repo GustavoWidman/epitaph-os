@@ -570,17 +570,13 @@ impl Inode for ProcInode {
         let process = self.process.as_ref().filter(|_| !is_recent);
         let (uid, gid) = process
             .and_then(Weak::upgrade)
-            .filter(|process| {
-                matches!(
-                    node,
-                    Node::Dir(Dir::Pid(_) | Dir::Tasks(_) | Dir::Thread(_))
-                ) || process.dumpable()
+            .map(|process| match node {
+                Node::Dir(Dir::Pid(_) | Dir::Tasks(_) | Dir::Thread(_) | Dir::FdInfos(_)) => {
+                    let cred = process.cred();
+                    (cred.euid, cred.egid)
+                }
+                _ => process.owners(),
             })
-            .map(|process| {
-                let cred = process.cred();
-                (cred.euid, cred.egid)
-            })
-            .or_else(|| process?.upgrade()?.program_root())
             .unwrap_or_default();
         let now = system::now();
         Metadata {

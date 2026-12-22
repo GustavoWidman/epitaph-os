@@ -5,6 +5,8 @@ use core::{
     time::Duration,
 };
 
+use cred::UserNs;
+
 use super::{check, sched::Join, Test, TestResult};
 use crate::{
     mm::{
@@ -71,7 +73,7 @@ const CROWDED: Duration = Duration::from_millis(20);
 /// lock is never shared.
 fn shared_counts_go_with_mm() -> TestResult {
     let space = AddressSpace::new().map_err(|_| "no memory for an address space")?;
-    let mm = Mm::new(space);
+    let mm = Mm::new(space, UserNs::INITIAL);
     let len = PAGES * PAGE_SIZE as u64;
     let start = mm
         .with(|space| {
@@ -123,7 +125,7 @@ fn shared_counts_go_with_mm() -> TestResult {
 fn walk_keeps_no_space_alive() -> TestResult {
     let new = || {
         AddressSpace::new()
-            .map(Mm::new)
+            .map(|space| Mm::new(space, UserNs::INITIAL))
             .map_err(|_| "no memory for an address space")
     };
     let (first, second) = (new()?, new()?);

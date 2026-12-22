@@ -57,6 +57,7 @@ use vfs::{FdTable, FsContext, OpenFile, PollEvents, PollHead, Serial, Watcher};
 use self::alarm::Alarm;
 pub use self::clone::{clone, forks, CloneArgs};
 pub use self::compare::Shared;
+use self::coredump::Dumpable;
 use self::cputime::Account;
 pub use self::cred::{acting_as, capable, change_cred, confine, cred, require, user_ns, with_cred};
 pub use self::exec::{execve, set_translator, shares_fs, Named};
@@ -545,9 +546,6 @@ pub struct Process {
     group: IrqSpinLock<Group>,
     /// The first thread's credentials.
     cred: work::DropInTask<cred::Slot>,
-    /// The user namespace its program was started in, which guards the
-    /// program's memory once it may not be dumped.
-    program_ns: work::DropInTask<IrqSpinLock<UserNs>>,
     /// Where its personality is in [`Personality::ALL`]. Every call of every
     /// thread looks at it.
     personality: AtomicU8,
@@ -564,6 +562,8 @@ pub struct Process {
     counted: IrqSpinLock<Option<Counted>>,
     /// What its first thread was called, once that has gone.
     last_comm: IrqSpinLock<[u8; COMM_LEN]>,
+    /// What [`Mm::guard`] said of its memory, once that has gone.
+    last_guard: work::DropInTask<IrqSpinLock<Option<UserNs>>>,
     /// The first thread's audit identity, still visible until reap.
     last_login: SpinLock<cred::Login>,
     state: IrqSpinLock<State>,
@@ -618,7 +618,6 @@ struct Birth {
     parent_execs: u64,
     group: Group,
     cred: Arc<Cred>,
-    program_ns: UserNs,
     personality: Personality,
     is_native: bool,
     rlimits: [Rlimit; RLIMIT_COUNT],
@@ -632,8 +631,8 @@ pub struct Controls {
     pub death_signal: AtomicU32,
     /// Whether the orphans below the process come to it rather than to init.
     pub subreaper: AtomicBool,
-    /// Whether the process dumps core and what goes into it.
-    pub core: coredump::Choice,
+    /// What it dumped core for.
+    pub dumped: coredump::Told,
     /// Whom the process lets trace it, `PR_SET_PTRACER`.
     pub exception: IrqSpinLock<Option<Exception>>,
 }
@@ -667,7 +666,6 @@ impl Process {
             parent_execs,
             group,
             cred,
-            program_ns,
             personality,
             is_native,
             rlimits,
@@ -693,7 +691,6 @@ impl Process {
             mother: IrqSpinLock::new(mother),
             group: IrqSpinLock::new(group),
             cred: cred::Slot::new(cred).into(),
-            program_ns: IrqSpinLock::new(program_ns).into(),
             personality: AtomicU8::new(personality as u8),
             is_native: AtomicBool::new(is_native),
             rlimits: Limits::new(rlimits),
@@ -702,6 +699,7 @@ impl Process {
             membership: Membership::new(),
             counted: IrqSpinLock::new(None),
             last_comm: IrqSpinLock::new([0; COMM_LEN]),
+            last_guard: IrqSpinLock::new(None).into(),
             last_login: SpinLock::new(cred::Login::UNSET),
             state: IrqSpinLock::new(State {
                 life: Life::Running,
@@ -1086,12 +1084,18 @@ pub struct Mm {
     /// The barriers its threads said they would ask for, as the commands of
     /// `membarrier` that say so.
     barriers: AtomicU32,
+    /// The user namespace its program was started in, which guards it once
+    /// it may not be dumped.
+    owner: work::DropInTask<UserNs>,
+    /// Whether it is dumped, who gets to see it and what of it a core dump
+    /// has.
+    pub core: coredump::Choice,
     /// The AIO contexts whose rings are mapped in it.
     pub aio: aio::Contexts,
 }
 
 impl Mm {
-    pub fn new(space: AddressSpace) -> Arc<Mm> {
+    pub fn new(space: AddressSpace, owner: UserNs) -> Arc<Mm> {
         let mm = Arc::new(Mm {
             root: space.root().clone(),
             serial: Serial::given(),
@@ -1099,6 +1103,8 @@ impl Mm {
             has_grown: AtomicBool::new(false),
             threads: AtomicU32::new(0),
             barriers: AtomicU32::new(0),
+            owner: owner.into(),
+            core: coredump::Choice::default(),
             aio: aio::Contexts::new(),
         });
         register(&mm);
@@ -1109,7 +1115,9 @@ impl Mm {
     pub fn fork(&self) -> Result<Arc<Mm>, abi::Errno> {
         // Who changes the entries of every address space, as writeback does,
         // knows of the child by the time that it gets to this one.
-        let child = self.with(|space| space.fork().map(Mm::new))?;
+        let owner = self.owner.clone();
+        let child = self.with(|space| space.fork().map(|space| Mm::new(space, owner)))?;
+        child.core.inherit(&self.core);
         let barriers = self.barriers.load(Ordering::Relaxed);
         child.barriers.store(barriers, Ordering::Relaxed);
         Ok(child)
@@ -1117,6 +1125,13 @@ impl Mm {
 
     pub fn serial(&self) -> u64 {
         self.serial.get()
+    }
+
+    /// The user namespace whose `CAP_SYS_PTRACE` it takes to look into it,
+    /// or `None` if others of the user of its processes may.
+    fn guard(&self) -> Option<UserNs> {
+        let is_open = self.core.dumpable() == Dumpable::ToUser;
+        (!is_open).then(|| self.owner.clone())
     }
 
     pub fn barriers(&self) -> &AtomicU32 {
