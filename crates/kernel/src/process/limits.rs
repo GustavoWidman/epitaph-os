@@ -2,7 +2,10 @@
 //! bound.
 
 use alloc::{collections::BTreeMap, sync::Arc};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::{
+    ops::RangeInclusive,
+    sync::atomic::{AtomicU32, AtomicU64, Ordering},
+};
 
 use abi::{Errno, Rlimit, Signal};
 use cred::{Capability, Cred};
@@ -40,6 +43,22 @@ pub(super) const MIN_CORE: u64 = 4096;
 /// The memory the kernel sets aside per thread when it works out how many
 /// may run.
 const MEMORY_PER_THREAD: u64 = 128 << 10;
+
+/// `/proc/sys/kernel/threads-max`: how many threads all users may have
+/// together, zombies included.
+pub static MOST_THREADS: AtomicU32 = AtomicU32::new(0);
+/// What it can be set to.
+pub const MOST_THREADS_RANGE: RangeInclusive<u32> = 1..=0x3fff_ffff;
+/// The least that the kernel sets it to by itself.
+const LEAST_THREADS: u32 = 20;
+
+/// Sets [`MOST_THREADS`] to what the machine has memory for.
+pub(super) fn count_most_threads() {
+    let threads = mm::stats().total_bytes / MEMORY_PER_THREAD;
+    let threads = u32::try_from(threads).unwrap_or(u32::MAX);
+    let threads = threads.clamp(LEAST_THREADS, *MOST_THREADS_RANGE.end());
+    MOST_THREADS.store(threads, Ordering::Relaxed);
+}
 
 /// The limits of a process.
 pub(super) struct Limits {
@@ -180,8 +199,12 @@ impl Drop for Counted {
 }
 
 /// Counts the thread a caller with `cred` is about to make. `EAGAIN` past
-/// its `RLIMIT_NPROC`, which does not hold root back, nor who may raise it.
+/// its `RLIMIT_NPROC`, which does not hold root back, nor who may raise it,
+/// and past [`MOST_THREADS`], which holds back everyone.
 pub(super) fn count_new_thread(process: &Process, cred: &Cred) -> Result<Counted, Errno> {
+    if THREADS.total() >= MOST_THREADS.load(Ordering::Relaxed).into() {
+        return Err(Errno::EAGAIN);
+    }
     let unlimited = cred.uid == 0
         || cred.capable(Capability::SysResource)
         || cred.capable(Capability::SysAdmin);
@@ -213,7 +236,7 @@ impl Process {
 /// The resource limits the first process starts with, as Linux sets them.
 pub(super) fn default_limits() -> [Rlimit; RLIMIT_COUNT] {
     let limit = |rlim_cur, rlim_max| Rlimit { rlim_cur, rlim_max };
-    let threads = mm::stats().total_bytes / MEMORY_PER_THREAD / 2;
+    let threads = u64::from(MOST_THREADS.load(Ordering::Relaxed) / 2);
     let mut limits = [limit(RLIM_INFINITY, RLIM_INFINITY); RLIMIT_COUNT];
     limits[RLIMIT_STACK].rlim_cur = layout::STACK_LIMIT;
     limits[RLIMIT_CORE].rlim_cur = 0;

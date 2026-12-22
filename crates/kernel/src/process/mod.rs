@@ -66,9 +66,9 @@ pub use self::exit::{exit_group, exit_thread};
 pub use self::init::start_init;
 use self::limits::Limits;
 pub use self::limits::{
-    file_size_room, limits_file_size, may_lock_more, Counted, PIPE_PAGES, QUEUE_BYTES,
-    RLIMIT_COUNT, RLIMIT_CPU, RLIMIT_MEMLOCK, RLIMIT_MSGQUEUE, RLIMIT_NICE, RLIMIT_NOFILE,
-    RLIMIT_RTPRIO, RLIM_INFINITY, TEXT_BYTES,
+    file_size_room, limits_file_size, may_lock_more, Counted, MOST_THREADS, MOST_THREADS_RANGE,
+    PIPE_PAGES, QUEUE_BYTES, RLIMIT_COUNT, RLIMIT_CPU, RLIMIT_MEMLOCK, RLIMIT_MSGQUEUE,
+    RLIMIT_NICE, RLIMIT_NOFILE, RLIMIT_RTPRIO, RLIM_INFINITY, TEXT_BYTES,
 };
 pub(crate) use self::limits::{may_grow_stack, stack_limit};
 pub use self::membership::Membership;
