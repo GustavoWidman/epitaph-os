@@ -102,7 +102,7 @@ use crate::{
     poll::Head,
     profile::{self, Work},
     sched::{self, with_current, Split, Task, WaitQueue},
-    sync::{IrqSpinLock, Own, SpinLock, SplitLock, SplitLockGuard},
+    sync::{IrqSpinLock, Own, Show, SignedLock, SpinLock, SplitLock, SplitLockGuard},
     terminal::job::{self, Controlling},
     time::{self, Instant},
     uring,
@@ -502,6 +502,20 @@ struct State {
     dump: Option<Box<coredump::Dump>>,
 }
 
+/// Whether the process is neither stopped nor on its way out.
+#[derive(Default)]
+struct Runs(AtomicBool);
+
+impl Show for State {
+    type Sign = Runs;
+
+    #[inline(always)]
+    fn show(&self, sign: &Runs) {
+        let runs = matches!(self.life, Life::Running);
+        sign.0.store(runs, Ordering::Release);
+    }
+}
+
 struct Family {
     /// Init's parent is no process.
     parent: Weak<Process>,
@@ -576,9 +590,9 @@ pub struct Process {
     last_guard: work::DropInTask<IrqSpinLock<Option<UserNs>>>,
     /// The first thread's audit identity, still visible until reap.
     last_login: SpinLock<cred::Login>,
-    state: IrqSpinLock<State>,
+    state: SignedLock<State>,
     /// Signals sent to the process rather than to one of its threads.
-    pending: IrqSpinLock<Pending>,
+    pending: SignedLock<Pending>,
     /// How often a `SIGCONT` came, which undoes a stop signal that a thread
     /// has taken and not acted on yet. Changes under the lock of `state`.
     continues: AtomicU64,
@@ -725,7 +739,7 @@ impl Process {
             last_comm: IrqSpinLock::new([0; COMM_LEN]),
             last_guard: IrqSpinLock::new(None).into(),
             last_login: SpinLock::new(cred::Login::UNSET),
-            state: IrqSpinLock::new(State {
+            state: SignedLock::new(State {
                 life: Life::Running,
                 notice: None,
                 alone: false,
@@ -738,7 +752,7 @@ impl Process {
                 dump_writer: None,
                 dump: None,
             }),
-            pending: IrqSpinLock::new(Pending::default()),
+            pending: SignedLock::new(Pending::default()),
             continues: AtomicU64::new(0),
             child_events: WaitQueue::new(),
             child_head: Head::new(),
@@ -940,6 +954,9 @@ impl Process {
     /// now or any more. One with a tracer that heard of the last stop runs
     /// all the same.
     fn detains(&self, thread: &Thread) -> bool {
+        if self.state.sign().0.load(Ordering::Acquire) {
+            return false;
+        }
         let state = self.state.lock();
         match state.life {
             Life::Running => false,
@@ -1579,6 +1596,23 @@ impl ThreadSignals {
     }
 }
 
+/// The signals sent to a thread, and those that it blocks.
+#[derive(Default)]
+pub struct Signs {
+    pending: AtomicU64,
+    mask: AtomicU64,
+}
+
+impl Show for ThreadSignals {
+    type Sign = Signs;
+
+    #[inline(always)]
+    fn show(&self, sign: &Signs) {
+        sign.pending.store(self.pending.set(), Ordering::Release);
+        sign.mask.store(self.mask, Ordering::Release);
+    }
+}
+
 /// The parts of a thread `clone` shares or copies, and `execve` and `exit`
 /// replace. `None` once the thread has exited.
 #[derive(Default)]
@@ -1672,7 +1706,7 @@ pub struct Thread {
     /// The thread took the user it changed to over `RLIMIT_NPROC`.
     over_nproc: AtomicBool,
     resources: Own<Resources>,
-    signals: IrqSpinLock<ThreadSignals>,
+    signals: SignedLock<ThreadSignals>,
     /// Set when the thread may have something to do on its way back to
     /// user mode: a signal to take, a stop, or an exit.
     notify: AtomicBool,
@@ -1781,7 +1815,7 @@ impl Thread {
             counted: IrqSpinLock::new(counted),
             over_nproc: AtomicBool::new(false),
             resources: Own::new(resources),
-            signals: IrqSpinLock::new(signals),
+            signals: SignedLock::new(signals),
             notify: AtomicBool::new(false),
             owes_memory: AtomicBool::new(false),
             lacks_room: AtomicBool::new(false),

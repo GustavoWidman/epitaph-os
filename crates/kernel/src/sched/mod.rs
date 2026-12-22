@@ -696,7 +696,11 @@ pub fn sleep_within(
         if deadline.is_some_and(|deadline| time::now() >= deadline) {
             return false;
         }
+        #[cfg(feature = "ktest")]
+        pause::come_to(pause::Point::Looked);
         prepare_to_block(&task);
+        #[cfg(feature = "ktest")]
+        pause::come_to(pause::Point::Marked);
         let sleeper = deadline.map(|deadline| Sleeper::add(&task, deadline, slack));
         if woken() {
             cancel_block(&task);
@@ -708,6 +712,55 @@ pub fn sleep_within(
         schedule();
         if let Some(sleeper) = sleeper {
             sleeper.remove();
+        }
+    }
+}
+
+/// Has something happen between the two looks of [`sleep_until_woken`], for a
+/// test.
+#[cfg(feature = "ktest")]
+pub(crate) mod pause {
+    use alloc::{boxed::Box, sync::Arc};
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{current, Task};
+    use crate::sync::IrqSpinLock;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Point {
+        /// The task has found nothing and is not marked blocked.
+        Looked,
+        /// It is marked blocked and has not looked again.
+        Marked,
+    }
+
+    type Event = Box<dyn FnOnce() + Send>;
+
+    /// The address of the task to meet, or 0.
+    static TASK: AtomicUsize = AtomicUsize::new(0);
+    static EVENT: IrqSpinLock<Option<(Point, Event)>> = IrqSpinLock::new(None);
+
+    /// Has `task` run `event` the next time that it comes to `point`.
+    pub fn at(task: &Arc<Task>, point: Point, event: impl FnOnce() + Send + 'static) {
+        *EVENT.lock() = Some((point, Box::new(event)));
+        TASK.store(Arc::as_ptr(task).addr(), Ordering::SeqCst);
+    }
+
+    /// Drops an event whose point the task never came to.
+    pub fn forget() {
+        TASK.store(0, Ordering::SeqCst);
+        let event = EVENT.lock().take();
+        drop(event);
+    }
+
+    pub(super) fn come_to(point: Point) {
+        if TASK.load(Ordering::Relaxed) != Arc::as_ptr(&current()).addr() {
+            return;
+        }
+        let event = EVENT.lock().take_if(|(at, _)| *at == point);
+        if let Some((_, event)) = event {
+            TASK.store(0, Ordering::SeqCst);
+            event();
         }
     }
 }
