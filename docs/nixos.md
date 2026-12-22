@@ -94,6 +94,8 @@ Every generation built with `nixos/epitaph.nix` packs the unit directory into `e
 
 The snapshot preserves the link names and targets as well as the contents of unit files and drop-ins in the store. A missing name in that tree stays missing until the generation changes. The manager still reads generators, transient units, control directories and links to mutable files from disk.
 
+`boot.extraSystemdUnitPaths` adds directories that come before all others, through `SYSTEMD_UNIT_PATH` in `ManagerEnvironment=`. The manager reads that at boot only. A directory that is not there yet is searched from the moment it is.
+
 A switch reloads the mount units that changed. The manager then remounts them with their new options, so what is on them stays in use.
 
 ### Swap
