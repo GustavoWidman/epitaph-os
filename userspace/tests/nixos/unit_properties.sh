@@ -10,7 +10,7 @@ fail() {
 }
 same() { [ "$2" = "$3" ] || fail "$1: '$2' is not '$3'"; }
 show() { systemctl show -P "$1" "$2"; }
-trap 'systemctl stop props.timer props.socket props.service props-user.service props-exec.service || true
+trap 'systemctl stop props.timer props-late.timer props.socket props.service props-user.service props-exec.service || true
     rm -rf $units/props* /run/systemd/system-preset/00-a-props.preset
     systemctl daemon-reload' EXIT
 
@@ -134,7 +134,7 @@ systemctl stop props-exec.service
 
 systemctl start props.timer
 timer() {
-    busctl get-property org.freedesktop.systemd1 /org/freedesktop/systemd1/unit/props_2etimer \
+    busctl get-property org.freedesktop.systemd1 "/org/freedesktop/systemd1/unit/${2:-props}_2etimer" \
         org.freedesktop.systemd1.Timer "$1"
 }
 same "the monotonic timers" "$(timer TimersMonotonic)" \
@@ -153,6 +153,33 @@ for setting in OnClockChange=no OnTimezoneChange=no AccuracyUSec=1s RandomizedDe
     DeferReactivation=no; do
     same "${setting%%=*}" "$(show "${setting%%=*}" props.timer)" "${setting#*=}"
 done
+
+# A time since the epoch is a date, one that is not set is empty, and other
+# times are spans.
+date_is() {
+    said=$(show "$1" "$2")
+    case $said in
+    *20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]\ [0-9][0-9]:[0-9][0-9]:[0-9][0-9]\ *) ;;
+    *) fail "$1 of $2 is no date: '$said'" ;;
+    esac
+    same "$1 of $2" "$(date -d "$said" +%s)" "$3"
+}
+seconds() { echo $(($(timer "$1" "${2:-props}" | cut -d' ' -f2) / 1000000)); }
+date_is NextElapseUSecRealtime props.timer "$(seconds NextElapseUSecRealtime)"
+same "a timer that never elapsed" "$(show LastTriggerUSec props.timer)" ""
+printf '[Service]\nExecStart=/run/current-system/sw/bin/true\nRestartSec=1500ms\nTimeoutStopSec=61s 500us\n' > $units/props-late.service
+printf '[Timer]\nOnActiveSec=1us\nOnBootSec=2h\nAccuracySec=1ms\n' > $units/props-late.timer
+systemctl daemon-reload
+systemctl start props-late.timer
+for _ in $(seq 100); do
+    [ "$(show NextElapseUSecMonotonic props-late.timer)" != 2h ] || break
+    sleep 0.1
+done
+same "the next time on the other clock" "$(show NextElapseUSecMonotonic props-late.timer)" 2h
+same "a timer without a calendar" "$(show NextElapseUSecRealtime props-late.timer)" ""
+date_is LastTriggerUSec props-late.timer "$(seconds LastTriggerUSec props_2dlate)"
+same "a span with a fraction" "$(show TimeoutStopUSec props-late.service)" "1min 1.000500s"
+same "a span of seconds" "$(show RestartUSec props-late.service)" 1.500000s
 
 # What a unit asks for its processes, with what one setting brings with it
 # for another. It says so without having run.

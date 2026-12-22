@@ -97,14 +97,6 @@ impl TimerState {
         });
         self.monotonic.into_iter().chain(realtime).min()
     }
-
-    /// The same, since the epoch.
-    pub fn next(&self, clock: Clock) -> Option<Usec> {
-        let at = self.deadline(clock)?;
-        clock
-            .realtime
-            .checked_add(at.saturating_sub(clock.monotonic))
-    }
 }
 
 #[derive(Debug, Default)]

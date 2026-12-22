@@ -742,9 +742,14 @@ fn timer_clocks_are_distinct() {
     );
     assert_eq!(
         world.property("a.timer", "NextElapseUSecRealtime"),
-        (world.clock.realtime + 3 * SEC).to_string()
+        "2027-01-15 08:01:00 UTC"
     );
+    assert_eq!(world.property("a.timer", "LastTriggerUSec"), "");
     world.pass(3.);
+    assert_eq!(
+        world.property("a.timer", "LastTriggerUSec"),
+        "2027-01-15 08:00:03 UTC"
+    );
     let timer = unit(&world, "a.timer", "Timer");
     assert_eq!(timer["LastTriggerUSec"], U64(world.clock.realtime));
     assert_eq!(
@@ -895,7 +900,7 @@ fn a_timer_deadline_can_fall_outside_the_realtime_clock() {
         ),
     ]);
     world.start("late.timer");
-    assert_eq!(world.property("late.timer", "NextElapseUSecRealtime"), "0");
+    assert_eq!(world.property("late.timer", "NextElapseUSecRealtime"), "");
     assert_eq!(
         unit(&world, "late.timer", "Timer")["NextElapseUSecMonotonic"],
         U64(u64::MAX - 1)

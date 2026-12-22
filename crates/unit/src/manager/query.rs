@@ -12,7 +12,7 @@ use crate::config::sandbox::{Propagation, NAMESPACES};
 use crate::config::{Body, Dep};
 use crate::load::Files;
 use crate::name::Name;
-use crate::value::{format_span, Exit, Usec, INFINITY};
+use crate::value::{precise_span, Exit, Usec, INFINITY, SEC};
 use crate::zone::Zone;
 
 /// One unit, in short.
@@ -235,8 +235,8 @@ impl Property {
                 ("TimersMonotonic", [Value::String(base), Value::U64(span), Value::U64(next)]) => {
                     Some(format!(
                         "{{ {base}={} ; next_elapse={} }}",
-                        format_span(*span),
-                        format_span(*next)
+                        precise_span(*span),
+                        precise_span(*next)
                     ))
                 }
                 (
@@ -320,19 +320,8 @@ impl Property {
                     "[not set]".into()
                 }
                 "ManagedOOMMemoryPressureDurationUSec" if *n == INFINITY => "[not set]".into(),
-                "RestartUSec"
-                | "TimeoutStartUSec"
-                | "TimeoutStopUSec"
-                | "TimeoutCleanUSec"
-                | "RuntimeMaxUSec"
-                | "WatchdogUSec"
-                | "JobTimeoutUSec"
-                | "AccuracyUSec"
-                | "RandomizedDelayUSec"
-                | "RandomizedOffsetUSec"
-                | "CPUQuotaPerSecUSec"
-                | "CPUQuotaPeriodUSec"
-                | "ManagedOOMMemoryPressureDurationUSec" => format_span(*n),
+                _ if is_date(name) => timestamp(*n, zone),
+                _ if name.contains("USec") => precise_span(*n),
                 "CPUWeight" | "StartupCPUWeight" if *n == INFINITY => "[not set]".into(),
                 "MemoryHigh"
                 | "MemoryMax"
@@ -345,7 +334,6 @@ impl Property {
                 {
                     "infinity".into()
                 }
-                _ if name.ends_with("Timestamp") => timestamp(*n, zone),
                 _ => n.to_string(),
             },
             Value::Bytes(bytes) => bytes.iter().map(|byte| format!("{byte:02x}")).collect(),
@@ -483,10 +471,18 @@ fn command(fields: &[Value], zone: &Zone) -> Option<String> {
     ))
 }
 
+/// Whether a number of microseconds is a time since the epoch.
+fn is_date(name: &str) -> bool {
+    name.ends_with("Timestamp") || matches!(name, "NextElapseUSecRealtime" | "LastTriggerUSec")
+}
+
 fn timestamp(realtime: Usec, zone: &Zone) -> String {
+    /// systemd writes no later date than `9999-12-30 23:59:59 UTC`.
+    const LAST: Usec = 253_402_214_399 * SEC;
     match realtime {
-        0 => String::new(),
-        realtime => zone.timestamp((realtime / crate::value::SEC) as i64),
+        0 | INFINITY => String::new(),
+        realtime if realtime > LAST => "--- XXXX-XX-XX XX:XX:XX".into(),
+        realtime => zone.timestamp((realtime / SEC) as i64),
     }
 }
 

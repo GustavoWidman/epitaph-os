@@ -20,7 +20,10 @@ UNIT
 systemctl daemon-reload
 systemctl start fixed.timer || fail "fixed.timer did not start"
 first=$(systemctl show -P NextElapseUSecMonotonic fixed.timer)
-[ "$first" -gt 7200000000 ] && [ "$first" -lt 10800000000 ] || fail "no delay: $first"
+case $first in
+"2h "*) ;;
+*) fail "no delay: $first" ;;
+esac
 sleep 1
 systemctl restart fixed.timer || fail "fixed.timer did not restart"
 property fixed.timer NextElapseUSecMonotonic "$first"

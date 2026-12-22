@@ -40,14 +40,6 @@ pub enum Object {
     Job(JobId),
 }
 
-/// The local tools print the bus properties and a few additional diagnostics.
-/// Both views keep the same types until printing.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum View {
-    Bus,
-    Show,
-}
-
 /// Measurements and settings kept by PID 1 outside the state machine.
 /// An absent input leaves its properties out of GetAll.
 #[derive(Default)]
@@ -275,7 +267,7 @@ impl<F: Files> Manager<F> {
                     reader.read(Self::UNIT, self, &unit);
                 }
                 if interface != UNIT {
-                    self.read_specific(unit, View::Bus, &mut reader);
+                    self.read_specific(unit, &mut reader);
                     self.read_measured(unit, inputs, &mut reader);
                 }
             }
@@ -289,7 +281,7 @@ impl<F: Files> Manager<F> {
         let mut reader = Reader::new(Wanted::Changing);
         match interface {
             UNIT => reader.read(Self::UNIT, self, &unit),
-            _ => self.read_specific(unit, View::Bus, &mut reader),
+            _ => self.read_specific(unit, &mut reader),
         }
         reader.found
     }
@@ -305,7 +297,7 @@ impl<F: Files> Manager<F> {
         let mut reader = Reader::new(wanted);
         reader.read(Self::UNIT, self, &unit);
         reader.read(Self::DIAGNOSTICS, self, &unit);
-        self.read_specific(unit, View::Show, &mut reader);
+        self.read_specific(unit, &mut reader);
         reader.found.sort_unstable_by_key(|property| property.name);
         self.read_measured(unit, inputs, &mut reader);
         reader.found
@@ -313,7 +305,7 @@ impl<F: Files> Manager<F> {
 
     /// Reads the tables of the interface that the unit's type has. It shares
     /// those of its cgroup with the other types that have one.
-    fn read_specific(&self, unit: UnitId, view: View, reader: &mut Reader<'_>) {
+    fn read_specific(&self, unit: UnitId, reader: &mut Reader<'_>) {
         let entry = &self.units[unit];
         let kind = entry.unit.name.kind();
         match (&entry.unit.body, &entry.state) {
@@ -339,10 +331,7 @@ impl<F: Files> Manager<F> {
             (Body::Timer(timer), State::Timer(state)) => {
                 reader.read(TIMER, timer, &());
                 reader.read(Self::TIMERS, self, &unit);
-                match view {
-                    View::Bus => reader.read(TIMES, state, &()),
-                    View::Show => reader.read(TIMES_SHOWN, state, &self.clock),
-                }
+                reader.read(TIMES, state, &());
             }
             (Body::Mount(mount), State::Mount(state)) => reader.read(MOUNT, mount, state),
             (Body::Swap(swap), State::Mount(state)) => reader.read(SWAP, swap, state),
@@ -909,22 +898,6 @@ const TIMES: Table<TimerState> = &[
         U64(state.realtime.unwrap_or(0))
     }),
     live("NextElapseUSecMonotonic", "t", |state, _| {
-        U64(state.monotonic.unwrap_or(0))
-    }),
-];
-
-/// `systemctl show` projects the earliest deadline on either clock onto the
-/// wall clock and prints the calendar base until the first elapse.
-const TIMES_SHOWN: Table<TimerState, Clock> = &[
-    row(
-        "LastTriggerUSec",
-        "t",
-        |state, _| U64(state.calendar_base()),
-    ),
-    row("NextElapseUSecRealtime", "t", |state, clock| {
-        U64(state.next(*clock).unwrap_or(0))
-    }),
-    row("NextElapseUSecMonotonic", "t", |state, _| {
         U64(state.monotonic.unwrap_or(0))
     }),
 ];
