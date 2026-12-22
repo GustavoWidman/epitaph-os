@@ -34,16 +34,19 @@ runs:
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/store
-        key: store-${{ hashFiles('flake.nix', 'flake.lock', 'nixos/**', 'userspace/tests/*.nix', 'userspace/tests/liburing/**', '.github/actions/save/*') }}
+        key: store-${{ hashFiles('flake.nix', 'flake.lock', 'userspace/tests/*.nix', 'userspace/tests/liburing/**', '.github/actions/save/*') }}-${{ hashFiles('nixos/**') }}
+        # The systems of a branch differ in files that take seconds to build, for
+        # which the entry of `main` will do.
+        restore-keys: ${{ github.ref != 'refs/heads/main' && format('store-{0}-', hashFiles('flake.nix', 'flake.lock', 'userspace/tests/*.nix', 'userspace/tests/liburing/**', '.github/actions/save/*')) || '' }}
         lookup-only: true
-    - if: inputs.store == 'true' && steps.store.outputs.cache-hit != 'true'
+    - if: inputs.store == 'true' && steps.store.outputs.cache-matched-key == ''
       shell: bash
       run: >-
         "$GITHUB_ACTION_PATH/store" "$RUNNER_TEMP/store"
         .#nixos-x86_64 .#nixos-aarch64
         .#liburing-tests-x86_64 .#liburing-tests-aarch64
-    - if: inputs.store == 'true' && steps.store.outputs.cache-hit != 'true'
+    - if: inputs.store == 'true' && steps.store.outputs.cache-matched-key == ''
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/store
-        key: store-${{ hashFiles('flake.nix', 'flake.lock', 'nixos/**', 'userspace/tests/*.nix', 'userspace/tests/liburing/**', '.github/actions/save/*') }}
+        key: store-${{ hashFiles('flake.nix', 'flake.lock', 'userspace/tests/*.nix', 'userspace/tests/liburing/**', '.github/actions/save/*') }}-${{ hashFiles('nixos/**') }}
