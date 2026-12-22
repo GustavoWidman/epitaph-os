@@ -197,7 +197,7 @@ const MEMORY: &[File<()>] = &[
     File::text("meminfo", |_| {
         use crate::{
             cgroup::memory,
-            fs::ext4,
+            fs::caches,
             mm::tally::{self, Use},
         };
         use ::cgroup::memory::Kind;
@@ -215,8 +215,8 @@ const MEMORY: &[File<()>] = &[
             ("MemTotal", stats.total_bytes),
             ("MemFree", stats.free_bytes),
             ("MemUsed", used),
-            ("Dirty", ext4::dirty_pages() as u64 * size),
-            ("Writeback", ext4::writeback_pages() as u64 * size),
+            ("Dirty", caches::dirty_pages() as u64 * size),
+            ("Writeback", caches::writeback_pages() as u64 * size),
             (
                 "FilePages",
                 (memory::in_use(Kind::File) + shared + buffers as u64) * size,
