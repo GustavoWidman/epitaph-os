@@ -227,3 +227,41 @@ fn named_and_busy_slots_are_counted() {
     assert_eq!(slots.in_use(second..8).count(), 1);
     assert_eq!(slots.in_use(5..20).count(), 0);
 }
+
+/// The runs and the slots of a file whose extents start at the KiB `at` of the
+/// disk and are `len` KiB long.
+fn runs(wanted: u32, extents: &[(u64, u64)]) -> Result<(vec::Vec<(u32, u64)>, u32), Errno> {
+    let mut runs = Runs::new(wanted);
+    for &(at, len) in extents {
+        runs.add(at << 10, len << 10)?;
+    }
+    runs.finish()
+}
+
+#[test]
+fn slots_of_extents_on_pages() {
+    assert_eq!(runs(8, &[(400, 32)]), Ok((vec![(0, 800)], 8)));
+    let two = [(400, 16), (40, 16)];
+    assert_eq!(runs(8, &two), Ok((vec![(0, 800), (4, 80)], 8)));
+    // The header asks for fewer.
+    assert_eq!(runs(6, &two), Ok((vec![(0, 800), (4, 80)], 6)));
+    assert_eq!(runs(3, &two), Ok((vec![(0, 800)], 3)));
+}
+
+#[test]
+fn slots_of_extents_between_pages() {
+    // 401..433 has the pages 404..432.
+    assert_eq!(runs(8, &[(401, 32)]), Ok((vec![(0, 808)], 7)));
+    // An extent that has no whole page, and what follows it.
+    let short = [(400, 16), (81, 6), (802, 10)];
+    assert_eq!(runs(8, &short), Ok((vec![(0, 800), (4, 1608)], 6)));
+    // Extents that are one on the disk.
+    assert_eq!(runs(8, &[(401, 5), (406, 27)]), Ok((vec![(0, 808)], 7)));
+}
+
+#[test]
+fn a_swap_file_needs_a_slot_beside_the_header() {
+    for extents in [&[][..], &[(401, 6)], &[(400, 4)], &[(401, 10)]] {
+        assert_eq!(runs(8, extents), Err(Errno::EINVAL), "{extents:?}");
+    }
+}

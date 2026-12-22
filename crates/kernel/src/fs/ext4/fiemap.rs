@@ -140,20 +140,15 @@ pub fn fiemap(inode: &dyn Inode, arg: u64) -> Result<()> {
     uaccess::write(arg, &header)
 }
 
-/// Runs of a swap file on its disk: each page that starts a run, with the
-/// run's first sector.
-pub type Runs = alloc::vec::Vec<(u32, u64)>;
-
 /// Makes the file a swap file: gives its first bytes and its size to
-/// `pages_of`, which says how many pages swap takes, and finds these on the
+/// `slots_of`, which says how many slots swap wants, and finds them on the
 /// device of the filesystem. Nobody changes the file meanwhile. `EINVAL` for
-/// one that is not of ext4, has holes or data in its inode, or a run that does
-/// not start on a page of the disk.
+/// one that is not of ext4 or has holes or data in its inode.
 pub fn start_swap(
     inode: &dyn Inode,
     first: &mut [u8],
-    pages_of: impl FnOnce(&[u8], u64) -> Result<u64>,
-) -> Result<(alloc::sync::Arc<crate::block::BlockDevice>, Runs)> {
+    slots_of: impl FnOnce(&[u8], u64) -> Result<u32>,
+) -> Result<(alloc::sync::Arc<crate::block::BlockDevice>, swap::Runs)> {
     const PAGE: u64 = crate::mm::PAGE_SIZE as u64;
     let any: &dyn core::any::Any = inode;
     let node = any.downcast_ref::<Node>().ok_or(Errno::EINVAL)?;
@@ -161,23 +156,17 @@ pub fn start_swap(
     if node.read_at(0, first)? < first.len() {
         return Err(Errno::EINVAL);
     }
-    let pages = pages_of(first, node.size())?;
+    let mut runs = swap::Runs::new(slots_of(first, node.size())?);
     node.write_back()?;
-    let end = pages * PAGE;
-    let mut runs = alloc::vec::Vec::new();
+    let end = node.size() / PAGE * PAGE;
     let mut at = 0;
     while at < end {
         let run = node.next_extent(at, end, false)?.ok_or(Errno::EINVAL)?;
-        let aligned = run.physical.is_multiple_of(PAGE) && run.logical == at;
-        if run.flags & (DELALLOC | DATA_INLINE | UNKNOWN) != 0 || !aligned {
+        if run.flags & (DELALLOC | DATA_INLINE | UNKNOWN) != 0 || run.logical != at {
             return Err(Errno::EINVAL);
         }
-        runs.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
-        runs.push(((at / PAGE) as u32, run.physical / crate::block::SECTOR_SIZE));
-        at = (run.logical + run.length).min(end);
-        if !at.is_multiple_of(PAGE) && at < end {
-            return Err(Errno::EINVAL);
-        }
+        runs.add(run.physical, run.length)?;
+        at += run.length;
         sched::reschedule_if_needed();
     }
     node.usage.start_swap();
