@@ -50,11 +50,13 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
 
     let mut path = [0; PATH_MAX];
     let kernel_path = options::path(options, "epitaph.kernel", &mut path)?;
-    let file = read_kernel(kernel_path.unwrap_or(arch::KERNEL_PATH))?;
+    let kernel_path = kernel_path.unwrap_or(arch::KERNEL_PATH);
+    let file = read_kernel(kernel_path)?;
     let image = KernelImage::parse(file).map_err(|_| Status::LOAD_ERROR)?;
     if image.machine() != Machine::THIS {
         return Err(Status::LOAD_ERROR);
     }
+    check_version(&image, kernel_path)?;
     let kernel = load_kernel(&image)?;
     let mut path = [0; PATH_MAX];
     let initramfs = MemoryType(MEMORY_TYPE_INITRD);
@@ -230,6 +232,21 @@ struct LoadedKernel {
     phys_base: u64,
     virt_base: u64,
     size: u64,
+}
+
+/// Refuses a kernel of another build that takes other boot information than
+/// there is. It would stop before it can say why on a screen.
+fn check_version(image: &KernelImage<'_>, path: &CStr16) -> Result<(), Status> {
+    match image.boot_version() {
+        Some(BOOT_INFO_VERSION) => return Ok(()),
+        Some(version) => println!(
+            "{path} takes boot information of version {version}, but this loader has version \
+             {BOOT_INFO_VERSION}"
+        ),
+        None => println!("{path} does not say which boot information it takes"),
+    }
+    println!("Install a loader and a kernel of the same build");
+    Err(Status::INCOMPATIBLE_VERSION)
 }
 
 fn load_kernel(image: &KernelImage<'_>) -> Result<LoadedKernel, Status> {

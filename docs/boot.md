@@ -83,7 +83,7 @@ The loader tags its own allocations with OS-loader memory types so the kernel ca
 
 `memory_map_phys` describes the memory with what was loaded into it. `firmware_map_phys` describes it without, and is what a kernel starts from when it makes the map for the next one. After the loader both are the same.
 
-The kernel's file has a `PT_NOTE` segment with the version of `BootInfo` that the kernel takes, in a note of the name `Epitaph`. A kernel starts no other one without that note.
+The kernel's file has a `PT_NOTE` segment with the version of `BootInfo` that the kernel takes, in a note of the name `Epitaph`. The loader starts only a kernel whose note has its own version, and a kernel too starts no other one. For any other file the loader says on the screen which version the kernel takes and which one it has, and returns `EFI_INCOMPATIBLE_VERSION` to the boot manager. So a loader and the kernels it starts must be updated together: a kernel from before a change of `BootInfo` needs the loader from before it, too.
 
 `framebuffer` in `BootInfo` describes the screen that the firmware set up, or is all zero.
 
