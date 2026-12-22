@@ -198,6 +198,7 @@ fn finish_boot() {
     if test::probes() {
         arch::run_probe()
     }
+    dev::rtc::set_wall_clock();
     console::port::start_queue();
     checksum_with_instructions();
     device::probe();
@@ -209,6 +210,7 @@ fn finish_boot() {
 
 #[cfg(not(feature = "ktest"))]
 fn finish_boot() {
+    dev::rtc::set_wall_clock();
     console::port::start_queue();
     checksum_with_instructions();
     device::probe();

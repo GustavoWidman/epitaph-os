@@ -1542,6 +1542,7 @@ fn devices() -> String {
         (13, "input"),
         (crate::terminal::pty::MAJOR, "pts"),
         (crate::dev::USB_MAJOR, "usb_device"),
+        (crate::dev::rtc::DEV.major, "rtc"),
         (serial.number.0, serial_name),
     ];
     let mut character = character.to_vec();

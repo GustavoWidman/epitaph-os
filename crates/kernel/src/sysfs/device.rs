@@ -16,6 +16,7 @@ use super::{
     file::{says, File, Files, Read, Table},
 };
 use crate::{
+    dev::rtc,
     device::{Device, Subsystem, What},
     dmi, mm,
     pci::Function,
@@ -176,6 +177,18 @@ const FOREGROUND: &[File<Device>] = &[File::text("active", |_| {
 })];
 const CONSOLE: &[File<Device>] = &[File::text("active", |_| Ok(console::active()))];
 
+/// The firmware's clock set the wall clock at boot, or it is not here.
+const CLOCK: &[File<Device>] = &[
+    File::text("date", |_| rtc::date()),
+    File::fixed("hctosys", "1\n"),
+    File::fixed("max_user_freq", "64\n"),
+    File::text("name", |_| {
+        Ok(format!("{} {}\n", rtc::DRIVER, rtc::PLATFORM))
+    }),
+    File::text("since_epoch", |_| rtc::since_epoch()),
+    File::text("time", |_| rtc::time_of_day()),
+];
+
 /// `topology`: every processor is a core of its own, all in one package.
 const TOPOLOGY: &[File<usize>] = &[
     File::text("core_cpus", |&cpu| Ok(mask(CpuSet(1 << cpu)))),
@@ -286,6 +299,7 @@ pub fn with_files<R>(device: &Device, then: impl FnOnce(&[&dyn Files]) -> R) -> 
         What::Nvme(identity) => with(&of("", NVME, identity), &own(ADDRESSED)),
         What::Virtual(0) => with(&own(FOREGROUND), &none),
         What::Node(node) if node.name == b"console" => with(&own(CONSOLE), &none),
+        What::Clock => with(&own(CLOCK), &none),
         What::Processor(cpu) => {
             const ONLINE: &[File<()>] = &[File::fixed("online", "1\n")];
             // Only of a processor that Linux could turn off, and the first

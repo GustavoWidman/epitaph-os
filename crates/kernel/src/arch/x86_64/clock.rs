@@ -187,8 +187,8 @@ fn cmos_time() -> [u8; 7] {
     [0x00, 0x02, 0x04, 0x07, 0x08, 0x09, 0x32].map(cmos)
 }
 
-/// The time of the CMOS clock, or 1970 without one.
-pub(super) fn rtc_unix_seconds() -> u64 {
+/// The time of the CMOS clock. Without one, every bit reads as set.
+pub(super) fn rtc_unix_seconds() -> Option<u64> {
     // Two equal reads in a row did not straddle an update.
     let mut time = cmos_time();
     loop {
@@ -220,10 +220,10 @@ pub(super) fn rtc_unix_seconds() -> u64 {
     };
     let (month, day) = (decode(month), decode(day));
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return 0;
+        return None;
     }
     let days = days_from_civil(century * 100 + decode(year), month, day);
-    days * 86_400 + hour_value * 3600 + decode(minute) * 60 + decode(second)
+    Some(days * 86_400 + hour_value * 3600 + decode(minute) * 60 + decode(second))
 }
 
 /// Days from 1970-01-01 to a proleptic Gregorian date in 1970 or later.

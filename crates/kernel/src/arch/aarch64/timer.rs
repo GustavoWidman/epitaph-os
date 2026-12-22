@@ -3,7 +3,10 @@
 
 use core::arch::asm;
 
+use efi::table::Supported;
+
 use crate::{
+    firmware,
     mm::{paging::map_mmio, PhysAddr},
     mmio,
 };
@@ -60,7 +63,13 @@ pub(super) fn disarm() {
     };
 }
 
-pub(super) fn rtc_unix_seconds() -> u64 {
+/// The time of the PL031, unless the firmware tells the time: the clock is
+/// its own then, and no table of the machine names it.
+pub(super) fn rtc_unix_seconds() -> Option<u64> {
+    if firmware::supports(Supported::GET_TIME) {
+        return None;
+    }
     let rtc = map_mmio(PhysAddr::new(RTC_PHYS), 4096).expect("cannot map the RTC");
-    u64::from(unsafe { mmio::read::<u32>(rtc.as_u64() as usize + RTC_DATA) })
+    let seconds = unsafe { mmio::read::<u32>(rtc.as_u64() as usize + RTC_DATA) };
+    Some(seconds.into())
 }

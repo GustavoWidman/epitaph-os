@@ -91,6 +91,8 @@ pub enum What {
     Block(Arc<BlockDevice>),
     /// What a node in `/dev` opens that is no disk.
     Node(&'static dev::Node),
+    /// The firmware's clock.
+    Clock,
     Processor(usize),
     Memory,
     /// The machine itself, as its firmware describes it.
@@ -108,7 +110,7 @@ pub enum Subsystem {
 impl Subsystem {
     pub const BUSES: [&'static str; 7] =
         ["cpu", "node", "pci", "platform", "scsi", "usb", "virtio"];
-    pub const CLASSES: [&'static str; 13] = [
+    pub const CLASSES: [&'static str; 14] = [
         "ata_port",
         "block",
         "dmi",
@@ -120,6 +122,7 @@ impl Subsystem {
         "nvme",
         "power_supply",
         "powercap",
+        "rtc",
         "tty",
         "watchdog",
     ];
@@ -161,6 +164,7 @@ impl What {
             What::Virtual(_) => Class("tty"),
             What::Vcs(_) => Class("vc"),
             What::Node(node) => Class(node.class),
+            What::Clock => Class("rtc"),
             What::Processor(_) => Bus("cpu"),
             What::Memory => Bus("node"),
             What::Machine => Class("dmi"),
@@ -251,6 +255,7 @@ impl Device {
             What::Vcs(n) => Some((Dev::new(7, *n), &self.name, Some(0o620))),
             What::Virtual(n) => Some((Dev::new(4, *n), &self.name, Some(0o620))),
             What::Input(input) => Some((input.dev, &input.path, None)),
+            What::Clock => Some((dev::rtc::DEV, &self.name, None)),
             What::Block(device) => Some((device.dev, &device.name, None)),
             What::Node(node) => {
                 let name = str::from_utf8(node.name).ok()?;
@@ -440,4 +445,5 @@ fn add_fixed() {
         let on = (node.dev == SERIAL).then_some(&port);
         add(on, node.device(), What::Node(node));
     }
+    dev::rtc::add();
 }

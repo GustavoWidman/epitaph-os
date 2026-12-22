@@ -5,7 +5,7 @@ pub mod wall;
 
 use core::{
     ops::Add,
-    sync::atomic::{AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -149,21 +149,30 @@ impl Current {
     }
 }
 
+static HAS_CLOCK: AtomicBool = AtomicBool::new(false);
+
 /// Starts the monotonic clock and reads the wall clock once. Runs after
 /// `Platform::init_platform` has calibrated the tick rate.
 pub fn init() {
     let hz = CurrentArch::clock_hz();
     let nominal = ((u128::from(NANOS_PER_SECOND) << 32) / u128::from(hz)) as u64;
     let boot = CurrentArch::clock_ticks();
+    let clock = CurrentArch::rtc_unix_seconds();
+    HAS_CLOCK.store(clock.is_some(), Ordering::Relaxed);
     BOOT_TICKS.store(boot, Ordering::Relaxed);
     CURRENT.write(Params {
         base_ticks: boot,
         base_nanos: 0,
         nanos_per_tick: nominal,
-        wall_offset: CurrentArch::rtc_unix_seconds() * NANOS_PER_SECOND,
+        wall_offset: clock.unwrap_or(0) * NANOS_PER_SECOND,
     });
     // From here on `runs` says so, and whoever waits for a time gets there.
     NOMINAL.store(nominal, Ordering::Release);
+}
+
+/// Whether the wall clock was set by one that the kernel reads itself.
+pub fn has_clock() -> bool {
+    HAS_CLOCK.load(Ordering::Relaxed)
 }
 
 /// The parameters in force.
