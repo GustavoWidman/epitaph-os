@@ -226,7 +226,6 @@ fn what_this_manager_has_not_is_named() {
     for (text, what) in [
         ("freeze a", "freeze"),
         ("thaw a", "freeze"),
-        ("clean a --what=state", "clean"),
         ("bind a /x /y", "mounts into a running unit"),
         ("mount-image a /x /y", "mounts into a running unit"),
         ("log-level", "log level to read or set"),
@@ -258,7 +257,12 @@ fn what_this_manager_has_not_is_named() {
         // systemd's client would only be told of an unknown method.
         assert!(!systemctl::lacks(&arguments), "{text}");
     }
-    for text in ["kill -s HUP a", "list-dependencies --before a", "enable a"] {
+    for text in [
+        "clean a --what=state",
+        "kill -s HUP a",
+        "list-dependencies --before a",
+        "enable a",
+    ] {
         assert!(systemctl::lacks(&words(text)), "{text}");
     }
 }
