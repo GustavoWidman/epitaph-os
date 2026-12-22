@@ -30,6 +30,10 @@ use crate::{
 /// for as many as it says, and returns how many it could.
 pub type Gather<'a> = &'a mut dyn FnMut(&mut Buffer, usize) -> usize;
 
+/// How many bytes a buffer on the stack takes. The count of an eventfd, and
+/// what programs send over a pipe to wake each other, are less.
+const FEW: usize = 64;
+
 /// What the kernel implements for a file whose data does not live in an
 /// inode: character devices, FIFOs, pipes, sockets, and ttys.
 ///
@@ -47,6 +51,13 @@ pub trait FileOps: Send + Sync + Any {
         self.write(file, &buf)
     }
 
+    /// Whether the file only ever copies from the buffer it is to write, and
+    /// into the one it is to read to. It then gets one on the stack for a few
+    /// bytes, for which an allocation would take longer than the copy.
+    fn copies(&self) -> bool {
+        false
+    }
+
     /// Writes `len` bytes like [`FileOps::write`], which `gather` copies to
     /// where the file wants them.
     fn write_with(&self, file: &OpenFile, len: usize, gather: Gather) -> Result<usize> {
@@ -62,6 +73,9 @@ pub trait FileOps: Send + Sync + Any {
         len: usize,
         sink: &mut dyn FnMut(&[u8]) -> Result<usize>,
     ) -> Result<usize> {
+        if len <= FEW && self.copies() {
+            return read_few(self, file, len, sink);
+        }
         let mut buf = alloc::vec![0u8; len.min(crate::BOUNCE_MAX)];
         let read = self.read(file, &mut buf)?;
         if read == 0 {
@@ -1269,6 +1283,22 @@ impl OpenFile {
         }
     }
 
+    /// Writes the `len` bytes that `fill` copies in, of which there are few, by
+    /// way of the stack.
+    #[inline(never)]
+    fn write_few(
+        &self,
+        flags: OpenFlags,
+        len: usize,
+        fill: &mut dyn FnMut(usize, &mut [u8]) -> Result<usize>,
+    ) -> Result<usize> {
+        let mut buf = [0; FEW];
+        match fill(0, &mut buf[..len])? == len {
+            true => self.write_as(flags, &buf[..len]),
+            false => Err(Errno::EFAULT),
+        }
+    }
+
     /// `pread64`: reads at `offset` without moving the file offset.
     pub fn pread(&self, buf: &mut [u8], offset: i64) -> Result<usize> {
         if let Some(ops) = self.positional_ops(offset, |access| access.readable())? {
@@ -1280,15 +1310,20 @@ impl OpenFile {
 
     /// Writes `len` bytes like [`OpenFile::write_as`], which `fill` copies in
     /// as [`Inode::write_from`] has it do: straight into a regular file's
-    /// pages. `None` for any other file, which takes a buffer.
+    /// pages, or a few bytes to the stack for one that [copies](FileOps::copies)
+    /// them. `None` for any other file, which takes a buffer.
     pub fn write_from(
         &self,
         flags: OpenFlags,
         len: usize,
         fill: &mut dyn FnMut(usize, &mut [u8]) -> Result<usize>,
     ) -> Option<Result<usize>> {
-        let Io::Inode(access) = &self.io else {
-            return None;
+        let access = match &self.io {
+            Io::Inode(access) => access,
+            Io::Ops(_, ops) if len <= FEW && ops.copies() => {
+                return Some(self.write_few(flags, len, fill));
+            }
+            _ => return None,
         };
         if self.direct_alignment().is_some() {
             return None;
@@ -1663,6 +1698,23 @@ impl Drop for OpenFile {
                 usage.close(access.writable());
             }
         }
+    }
+}
+
+/// Reads up to `len` bytes, of which there are few, by way of the stack. Not
+/// part of what calls it, which would have the buffer on the stack for any
+/// length.
+#[inline(never)]
+fn read_few<T: FileOps + ?Sized>(
+    ops: &T,
+    file: &OpenFile,
+    len: usize,
+    sink: &mut dyn FnMut(&[u8]) -> Result<usize>,
+) -> Result<usize> {
+    let mut buf = [0; FEW];
+    match ops.read(file, &mut buf[..len])? {
+        0 => Ok(0),
+        read => sink(&buf[..read]),
     }
 }
 

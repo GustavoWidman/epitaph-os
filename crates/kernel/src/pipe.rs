@@ -443,6 +443,10 @@ impl End {
 }
 
 impl FileOps for End {
+    fn copies(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> Vec<u8> {
         alloc::format!("pipe:[{}]", self.pipe.inode.ino).into_bytes()
     }
