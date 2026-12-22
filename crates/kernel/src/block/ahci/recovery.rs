@@ -246,7 +246,7 @@ impl Drive {
             port.write(IE, 0);
         }
         let result = run(port);
-        if result.is_err() {
+        if result.is_err() && !port.is_ready() {
             if self.hba.revalidate(port, Blame::default(), false).is_err() {
                 self.hba.reset_all();
             }

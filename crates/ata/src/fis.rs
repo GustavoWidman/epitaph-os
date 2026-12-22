@@ -7,7 +7,10 @@ const DSM_TRIM: u8 = 1;
 const REGISTER_H2D: u8 = 0x27;
 const COMMAND: u8 = 0x80;
 const LBA: u8 = 0x40;
+const BUSY: u8 = 0x80;
+const READY: u8 = 0x40;
 const DEVICE_FAULT: u8 = 0x20;
+const DATA_REQUEST: u8 = 8;
 const ERROR: u8 = 1;
 const INTERFACE_CRC: u8 = 0x80;
 const UNCORRECTABLE: u8 = 0x40;
@@ -127,6 +130,14 @@ impl Status {
     pub fn garbled(self) -> bool {
         self.0 & (DEVICE_FAULT | ERROR) == ERROR
             && self.1 & (INTERFACE_CRC | UNCORRECTABLE) == INTERFACE_CRC
+    }
+    /// Whether the device ended the command with an error of its own, such as
+    /// one for a command it does not know, and is ready for the next one. A
+    /// reset does not help then. `packet` says that it is a packet device.
+    pub fn refused(self, packet: bool) -> bool {
+        self.failed()
+            && self.0 & (BUSY | READY | DATA_REQUEST) == READY
+            && (packet || self.1 & INTERFACE_CRC == 0)
     }
     /// Describes the first error indicated by the task file.
     pub fn reason(self) -> &'static str {

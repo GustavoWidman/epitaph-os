@@ -205,8 +205,15 @@ impl Port {
         Some(())
     }
 
+    /// Whether an idle port takes commands. After an error that calls for a
+    /// reset it does not.
+    pub fn is_ready(&self) -> bool {
+        self.read(CI) == 0 && self.read(CMD) & ST != 0
+    }
+
     /// Runs with the queue frozen, no outstanding transfers and PxIE off.
-    /// A task-file error can leave PxCI set until ST is cleared.
+    /// A task-file error can leave PxCI set until ST is cleared. The port
+    /// starts again after a command that the device only refused.
     pub fn admin(
         &self,
         cmd: Command,
@@ -215,7 +222,7 @@ impl Port {
     ) -> Result<([u8; 512], [u8; 20]), &'static str> {
         // After a timeout even the scratch sector belongs to the HBA
         // until the engine stops. A second packet command cannot reuse it.
-        if self.read(CI) != 0 || self.read(CMD) & ST == 0 {
+        if !self.is_ready() {
             return Err("port needs reset");
         }
         self.list.clear(SCRATCH..SCRATCH + 512);
@@ -224,6 +231,7 @@ impl Port {
             self.region(0, 0, self.list.address(SCRATCH), bytes)
                 .ok_or("invalid region")?;
         }
+        let is_packet = packet.is_some();
         self.prepare(0, cmd, packet, usize::from(bytes != 0), false);
         self.write(IS, u32::MAX);
         self.write(CI, 1);
@@ -234,11 +242,14 @@ impl Port {
             return Err("polled command timeout");
         }
         let status = self.status();
-        if self.read(IS) & ERRORS != 0 || status.failed() {
+        let errors = self.read(IS) & ERRORS;
+        if errors != 0 || status.failed() {
             if !self.stop() {
                 return Err("command engine stuck");
             }
-            self.start();
+            if errors & !TFES == 0 && status.refused(is_packet) {
+                self.start();
+            }
             return Err(status.reason());
         }
         let mut data = [0; 512];
@@ -258,9 +269,11 @@ impl Port {
                     return Ok(cap.blocks * 4);
                 }
             }
-        }
-        if self.read(CMD) & ST == 0 {
-            return Err("packet command did not stop");
+            if !self.is_ready() {
+                reset_ports(core::slice::from_ref(self), 1 << self.number)
+                    .pop()
+                    .unwrap()?;
+            }
         }
         Ok(0)
     }
@@ -269,6 +282,8 @@ impl Port {
 /// Each stage has one deadline for the whole controller. A slow spindle
 /// therefore cannot add a second spin-up delay to the next port.
 pub(super) fn reset_ports(ports: &[Port], linked: u32) -> Vec<Result<Identify, &'static str>> {
+    #[cfg(feature = "ktest")]
+    super::test::RESETS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let controls: Vec<_> = ports.iter().map(Port::assert_reset).collect();
     sched::sleep(Duration::from_millis(1));
     let mut results: Vec<_> = ports

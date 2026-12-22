@@ -244,6 +244,21 @@ fn aborted_neighbors_keep_their_retries() {
 }
 
 #[test]
+fn a_refused_command_needs_no_reset() {
+    // ABRT, an address out of range, bad media, and a device fault.
+    for (status, error) in [(0x51, 0x04), (0x51, 0x10), (0x41, 0x40), (0x61, 0x04)] {
+        assert!(Status(status, error).refused(false));
+    }
+    // Damaged on the cable, but the sense key of a packet device.
+    assert!(!Status(0x51, 0x84).refused(false));
+    assert!(Status(0x51, 0xb4).refused(true));
+    // No error, still busy, with data to move, and not ready.
+    for status in [0x50, 0xd1, 0x59, 0x11] {
+        assert!(!Status(status, 0x04).refused(false));
+    }
+}
+
+#[test]
 fn data_damaged_on_the_cable_is_sent_again() {
     // ICRC and ABRT, for the command in slot 3.
     let mut log = [0; 512];
