@@ -149,6 +149,12 @@ pub(crate) enum Clocks {
     Of(Rc<str>, Rc<Zone>),
 }
 
+impl Clocks {
+    fn utc() -> Clocks {
+        Clocks::Of("UTC".into(), Rc::new(Zone::utc()))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Calendar {
     /// Bit 0 for Monday; every bit for any day.
@@ -241,6 +247,9 @@ impl Calendar {
             second: Field::only(0),
             clocks,
         };
+        if let Some(seconds) = full.strip_prefix('@') {
+            return calendar.once(seconds.parse().ok()?);
+        }
         let mut words = full.split_whitespace().peekable();
         words.peek()?;
         if words.peek()?.starts_with(|c: char| c.is_ascii_alphabetic()) {
@@ -260,6 +269,24 @@ impl Calendar {
             fields.next().is_none().then_some(())?;
         }
         words.next().is_none().then_some(calendar)
+    }
+
+    /// `@` and seconds since the epoch: that time alone, which is in UTC
+    /// whatever zone follows it.
+    fn once(mut self, seconds: u32) -> Option<Calendar> {
+        let time = Reading::new(seconds.into());
+        for (field, value) in [
+            (&mut self.year, time.year),
+            (&mut self.month, time.month),
+            (&mut self.day, time.day),
+            (&mut self.hour, time.hour),
+            (&mut self.minute, time.minute),
+            (&mut self.second, time.second),
+        ] {
+            *field = Field::only(u32::try_from(value).ok()?);
+        }
+        self.clocks = Clocks::utc();
+        Some(self)
     }
 
     fn date(&mut self, text: &str) -> Option<()> {
@@ -477,7 +504,7 @@ pub(crate) fn clocks<'a>(text: &'a str, zones: &Zones) -> (&'a str, Clocks) {
         return (text, Clocks::Local);
     };
     let clocks = if last.eq_ignore_ascii_case("UTC") {
-        Clocks::Of("UTC".into(), Rc::new(Zone::utc()))
+        Clocks::utc()
     } else {
         let is_last = |name: Option<&str>| name.is_some_and(|it| it.eq_ignore_ascii_case(last));
         match zones.local().names().map(is_last) {

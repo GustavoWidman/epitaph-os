@@ -434,6 +434,7 @@ fn calendar_expressions() {
         ("*-*~01", at(2026, 12, 31, 0)),
         ("*:0/15", at(2026, 12, 15, 37_800)),
         ("*-*-* 00:00:00 UTC", at(2026, 12, 16, 0)),
+        ("@1800000000", 1_800_000_000),
     ] {
         let next = Calendar::parse(text, &zones)
             .unwrap_or_else(|| panic!("{text}"))
@@ -441,10 +442,10 @@ fn calendar_expressions() {
         let shown = next.map(|at| zone.timestamp(at));
         assert_eq!(shown, Some(zone.timestamp(expected)), "{text}");
     }
-    assert_eq!(
-        Calendar::parse("2003-03-05", &zones).map(|it| it.next(now, &zone)),
-        Some(None)
-    );
+    for past in ["2003-03-05", "@1395716396"] {
+        let next = Calendar::parse(past, &zones).map(|it| it.next(now, &zone));
+        assert_eq!(next, Some(None), "{past}");
+    }
     for text in [
         "",
         "sometimes",
@@ -453,6 +454,9 @@ fn calendar_expressions() {
         "12:60",
         "*-*-* 1:2:3:4",
         "daily x",
+        "@",
+        "@x",
+        "@1800000000 12:00",
     ] {
         assert_eq!(Calendar::parse(text, &zones), None, "{text}");
     }
