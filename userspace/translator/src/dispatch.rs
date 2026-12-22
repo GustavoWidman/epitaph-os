@@ -593,6 +593,26 @@ pub fn divide(pc: u64) {
     }
 }
 
+/// The error code of an x86 program's #GP. Every address raises one whose
+/// upper bits differ from bit 47, among them those that units put in the
+/// place of a misaligned one. Arm may strip the top byte.
+fn protection_fault(info: &Siginfo) -> Option<u64> {
+    const UPPER: u64 = 0x1ff << 47;
+    const PAGE: u64 = system::PAGE as u64;
+    let address = info._sifields[0];
+    let upper = address & UPPER;
+    if GUEST != Arch::X86 || info.si_signo != 11 || upper == 0 || upper == UPPER {
+        return None;
+    }
+    let synthetic = (address ^ translate::GENERAL_PROTECTION) & UPPER == 0;
+    let error = address % PAGE;
+    Some(if synthetic && error & 7 == 2 {
+        error
+    } else {
+        0
+    })
+}
+
 /// A runtime fault can arrive with the cache lock held. Check the host
 /// PC against the arena before trying to acquire it on the fault stack.
 pub fn recover(host: u64, info: &Siginfo, context: &mut crate::recover::Ucontext) -> bool {
@@ -634,9 +654,6 @@ pub fn recover(host: u64, info: &Siginfo, context: &mut crate::recover::Ucontext
         crate::recover::restore(site, &text.unit, context);
         if !retry {
             let mut fault = *info;
-            // Arm may strip the top-byte tag when reporting the fault.
-            // A guest #GP carries SI_KERNEL and a null fault address.
-            let page_mask = 0x00ff_ffff_ffff_f000;
             #[cfg(target_arch = "aarch64")]
             {
                 // The host PC lies in the text of this unit.
@@ -644,14 +661,11 @@ pub fn recover(host: u64, info: &Siginfo, context: &mut crate::recover::Ucontext
                 let present = info.si_signo == 11 && info.si_code == crate::SEGV_ACCERR;
                 (*ptr).trap = Trap::access(present, write);
             }
-            if GUEST == Arch::X86
-                && info.si_signo == 11
-                && address & page_mask == translate::GENERAL_PROTECTION & page_mask
-            {
+            // A guest #GP carries SI_KERNEL and a null fault address.
+            if let Some(error) = protection_fault(info) {
                 fault.si_code = 128;
                 fault._sifields[0] = 0;
-                let error = address & !page_mask;
-                (*ptr).trap = Trap::protection(if error & 7 == 2 { error } else { 0 });
+                (*ptr).trap = Trap::protection(error);
             }
             (&raw mut (*ptr).raised).write(fault);
         }

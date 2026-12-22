@@ -180,7 +180,7 @@ int main(int argc, char **argv) {
         if (syscall(158,0x1001,&magic) || syscall(158,0x1004,&gs) || gs != (word)&magic) return 28;
         __asm__ volatile("mov %%gs:0,%0" : "=r"(readback) :: "memory");
         if (readback != magic || syscall(158,0x1001,0)) return 29;
-        for (int op = 0; op < 3; op++) {
+        for (int op = 0; op < 5; op++) {
             child = fork();
             if (child == 0) {
                 unsigned image[128] __attribute__((aligned(16))) = {0};
@@ -189,9 +189,11 @@ int main(int argc, char **argv) {
                 if (op == 0) __asm__ volatile("ldmxcsr %0" :: "m"(image[6]));
                 if (op == 1) __asm__ volatile("fxrstor %0" :: "m"(image) : "memory");
                 if (op == 2) __asm__ volatile("movdqa (%0), %%xmm0" :: "r"(image+1) : "xmm0");
+                if (op == 3) __asm__ volatile("paddd 4(%0), %%xmm0" :: "r"(image) : "xmm0");
+                if (op == 4) __asm__ volatile("movb (%0), %%al" :: "r"(1UL << 51) : "rax");
                 _exit(31);
             }
-            if (child < 0 || waitpid(child,&status,0) != child || status) return 32+op;
+            if (child < 0 || waitpid(child,&status,0) != child || status) return 70+op;
         }
     }
 #endif
