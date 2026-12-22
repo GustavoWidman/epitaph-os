@@ -60,6 +60,9 @@ done
 active > "$dir/before"
 grep -q '^nginx.service ' "$dir/before"
 secrets=$(readlink /run/agenix)
+# The manager is the one of this configuration, so it goes on.
+planned=$(/run/current-system/bin/switch-to-configuration dry-activate 2>&1)
+case $planned in *"would restart systemd"*) echo "$planned"; exit 1 ;; esac
 /run/current-system/bin/switch-to-configuration test
 # agenix's own activation snippets move on from the generation of the boot.
 test "$(readlink /run/agenix)" = "/run/agenix.d/$((${secrets##*/} + 1))"

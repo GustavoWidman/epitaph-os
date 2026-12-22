@@ -13,6 +13,14 @@ let
 
   systemd = import ./systemd-without-manager.nix { inherit pkgs manager; };
 
+  # The two programs that a switch looks for in systemd's package. It has the
+  # manager start itself again unless the first process runs this one.
+  switched = pkgs.runCommandLocal "epitaph-switched" { } ''
+    mkdir -p $out/bin $out/lib/systemd
+    ln -s ${systemd}/bin/systemctl $out/bin/systemctl
+    ln -s ${manager} $out/lib/systemd/systemd
+  '';
+
   # Dynamically linked PAM session helper for the static musl service manager.
   # Compiled with the build host's clang and lld against the target's glibc
   # and linux-pam so evaluation needs no Linux builder.
@@ -61,12 +69,19 @@ in
   config = {
     # The image builder supplies the translator beside the manager. Only
     # the choice to include it belongs to the NixOS generation.
-    system.systemBuilderCommands = ''
-      echo 'barriers=${config.boot.epitaph.barriers}' > "$out/epitaph-manager"
-      ln -s ${units} "$out/epitaph-units"
-    '' + lib.optionalString config.boot.epitaph.translator.enable ''
-      touch "$out/epitaph-translator"
-    '';
+    system.systemBuilderCommands = lib.mkMerge [
+      (''
+        echo 'barriers=${config.boot.epitaph.barriers}' > "$out/epitaph-manager"
+        ln -s ${units} "$out/epitaph-units"
+      '' + lib.optionalString config.boot.epitaph.translator.enable ''
+        touch "$out/epitaph-translator"
+      '')
+      # After the commands that install the script.
+      (lib.mkIf config.system.switch.enable (lib.mkAfter ''
+        substituteInPlace $out/bin/switch-to-configuration \
+          --replace-fail ${systemd} ${switched}
+      ''))
+    ];
 
     nix.settings = lib.mkIf config.boot.epitaph.translator.enable {
       extra-platforms = [
