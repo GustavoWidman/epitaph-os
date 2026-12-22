@@ -11,6 +11,7 @@ use std::os::unix::net::UnixStream;
 
 use cases::ev;
 use cases::identity::{expect, must};
+use cases::landlock::open_path;
 use cases::memory::{Region, MAP_PRIVATE};
 use cases::raw::{
     at, call, text, Sys, CWD, EACCES, EBADF, EBUSY, EFAULT, EINVAL, ENXIO, EOVERFLOW,
@@ -165,6 +166,30 @@ fn files() {
     let bad = ring.register_all(register::FILES, &[0, 999]);
     expect(bad, Err(EBADF), "a closed descriptor");
     expect(sparse(&ring, register::FILES2, 0), Err(EINVAL), "no slots");
+}
+
+/// A descriptor that only names a file is none to work with.
+fn only_names() {
+    let ring = Ring::new(8);
+    let named = open_path("/tmp");
+    let fds = [named.as_raw_fd()];
+    let whole = ring.register_all(register::FILES, &fds);
+    expect(whole, Err(EBADF), "register it");
+    must(sparse(&ring, register::FILES2, 2), "make a table");
+    expect(update_files(&ring, 0, &fds), Err(EBADF), "put it in a slot");
+    let add = Sqe::new(Op::FILES_UPDATE, 1).at(fds.as_ptr() as u64, 1);
+    expect(ring.run(add.off(u64::from(ALLOC))), -EBADF, "in any slot");
+    // SAFETY: a new descriptor.
+    let epoll = unsafe { File::from_raw_fd(ev::epoll_create1(0)) };
+    let event = ev::EpollEvent {
+        events: ev::EPOLLIN,
+        data: 1,
+    };
+    let control = Sqe::new(Op::EPOLL_CTL, 1)
+        .on(&epoll)
+        .at(&raw const event as u64, 1)
+        .off(named.as_raw_fd() as u64);
+    expect(ring.run(control), -EBADF, "wait for it");
 }
 
 /// Slots the kernel fills, with a file or a pipe.
@@ -589,6 +614,7 @@ fn sockets_in_slots() {
 
 fn main() {
     files();
+    only_names();
     direct();
     tags();
     buffers();

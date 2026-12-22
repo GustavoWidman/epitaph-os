@@ -26,7 +26,7 @@ use crate::{
 const LIST_MAX: usize = 1 << 20;
 
 /// A description usable for operations that require more than a path.
-pub(super) fn opened(fd: i32) -> Result<Arc<OpenFile>> {
+pub(crate) fn opened(fd: i32) -> Result<Arc<OpenFile>> {
     let file = file(fd)?;
     if file.is_path_only() {
         return Err(Errno::EBADF);
