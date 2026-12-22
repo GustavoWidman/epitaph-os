@@ -175,6 +175,61 @@ fn files_in_use_outlive_their_names_until_a_crash() -> Result<()> {
     Ok(())
 }
 
+/// Items of files without a name come before all others. When the last one
+/// goes, the leaf after theirs can be too full to join.
+#[test]
+fn a_volume_that_lost_its_first_items_mounts() -> Result<()> {
+    for names in (0..200).step_by(20) {
+        let mut fs = format_disk(Disk::default())?;
+        let orphans = (0..800)
+            .map(|_| fs.unnamed(&New::of(Kind::File, 0o600)))
+            .collect::<Result<Vec<_>>>()?;
+        for id in orphans {
+            fs.release(id)?;
+        }
+        for i in 0..names {
+            fs.file(ROOT, format!("a name that stays {i:04}").as_bytes(), b"")?;
+        }
+        fs.checkpoint()?;
+        let mut fs = mount(fs.disk)?;
+        assert_eq!(list(&fs, ROOT)?.len(), names);
+        // Both kinds of items still find their place.
+        let id = fs.unnamed(&New::of(Kind::File, 0o600))?;
+        fs.checkpoint()?;
+        let mut fs = mount(fs.disk)?;
+        fs.release(id)?;
+        fs.checkpoint()?;
+        assert_eq!(list(&mount(fs.disk)?, ROOT)?.len(), names);
+    }
+    Ok(())
+}
+
+#[test]
+fn an_empty_first_leaf_is_read() -> Result<()> {
+    let mut fs = format_disk(Disk::default())?;
+    let orphans = (0..800)
+        .map(|_| fs.unnamed(&New::of(Kind::File, 0o600)))
+        .collect::<Result<Vec<_>>>()?;
+    for id in orphans {
+        fs.release(id)?;
+    }
+    for i in 0..400 {
+        fs.file(ROOT, format!("{i}").as_bytes(), b"")?;
+    }
+    fs.tree.keep_first = true;
+    fs.checkpoint()?;
+    let mut fs = mount(fs.disk)?;
+    assert!(fs.tree.has_empty_first());
+    assert_eq!(list(&fs, ROOT)?.len(), 400);
+    // The next checkpoint has none.
+    fs.file(ROOT, b"x", b"")?;
+    fs.checkpoint()?;
+    let fs = mount(fs.disk)?;
+    assert!(!fs.tree.has_empty_first());
+    assert_eq!(list(&fs, ROOT)?.len(), 401);
+    Ok(())
+}
+
 #[test]
 fn holes_read_as_zeros_and_take_no_blocks() -> Result<()> {
     let mut fs = format_disk(Disk::default())?;

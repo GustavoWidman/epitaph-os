@@ -70,6 +70,9 @@ pub(super) struct Tree {
     changed: usize,
     #[cfg(test)]
     pub replaced: Vec<Key>,
+    /// Checkpoints join no leaves, not even a first one without items.
+    #[cfg(test)]
+    pub keep_first: bool,
 }
 
 impl Tree {
@@ -190,9 +193,37 @@ impl Tree {
         Ok(())
     }
 
+    pub(super) fn has_empty_first(&self) -> bool {
+        self.leaves
+            .first_key_value()
+            .is_some_and(|(_, leaf)| leaf.bytes == 0)
+    }
+
+    /// Gives the place of a first leaf without items to the next one. The
+    /// first leaf is the only one that stays when its last item goes, as
+    /// keys below all others need one.
+    fn fill_first(&mut self) {
+        let first = Key::default();
+        if self.leaves.len() < 2 || !self.has_empty_first() {
+            return;
+        }
+        if let Some(ptr) = self.leaves.remove(&first).and_then(|leaf| leaf.saved) {
+            self.obsolete.push(ptr.0);
+        }
+        // Its node can stay, which does not say where its range starts.
+        if let Some((_, next)) = self.leaves.pop_first() {
+            self.leaves.insert(first, next);
+        }
+    }
+
     /// Joins leaves that lost most of their items with a neighbour. It is
     /// written anyway, so one node takes the place of two.
     fn merge(&mut self) {
+        #[cfg(test)]
+        if self.keep_first {
+            return;
+        }
+        self.fill_first();
         let few = |leaf: &Leaf| leaf.saved.is_none() && leaf.bytes < NODE / 4;
         let sparse: Vec<Key> = self
             .leaves
@@ -336,7 +367,9 @@ pub(super) fn parse(
         return Err(Error::Corrupt);
     }
     let mut items = node.get(HEADER..len).ok_or(Error::Corrupt)?;
-    if items.is_empty() || node[len..].iter().any(|&b| b != 0) {
+    // The first leaf of several may be empty.
+    let empty = level == 0 && low == Key::default() && high.is_some();
+    if (items.is_empty() && !empty) || node[len..].iter().any(|&b| b != 0) {
         return Err(Error::Corrupt);
     }
     let mut leaf = Leaf {

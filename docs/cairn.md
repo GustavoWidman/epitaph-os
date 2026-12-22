@@ -181,7 +181,7 @@ Number bitmap pages in group order, including all eight for a short group. Pack 
 
 ### Tree and items
 
-A node begins with level (8, 0 for leaves through 7) and used byte count (32, including these five bytes, at most 16,384). One or more entries exactly fill the used area. The rest is zero. Keys are triples (object 64, tag 8, argument 64), strictly increasing in numeric tuple order. An internal entry is a key and tree pointer to the level below. The key is an inclusive lower bound, the next key an exclusive upper bound. The first bound equals the parent's lower bound and the last range inherits its upper bound. The root spans (0,0,0) through the end of key space. Leaf keys may start above their lower bound.
+A node begins with level (8, 0 for leaves through 7) and used byte count (32, including these five bytes, at most 16,384). One or more entries exactly fill the used area. Only the first leaf of a tree with several may have none, which a reader accepts and Cairn does not write. The rest is zero. Keys are triples (object 64, tag 8, argument 64), strictly increasing in numeric tuple order. An internal entry is a key and tree pointer to the level below. The key is an inclusive lower bound, the next key an exclusive upper bound. The first bound equals the parent's lower bound and the last range inherits its upper bound. The root spans (0,0,0) through the end of key space. Leaf keys may start above their lower bound.
 
 A leaf entry is a key, length (32, at most 4,096) and that many value bytes. Object numbers start at 1 (the root directory) and stay below the next unused number. Kinds are directory 0, regular file 1, symlink 2, character device 3, block device 4, FIFO 5 and socket 6.
 
