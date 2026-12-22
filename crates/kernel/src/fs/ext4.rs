@@ -2964,6 +2964,17 @@ impl Node {
         Some(Held(self))
     }
 
+    /// The pages that file bytes `range` begin and end inside of.
+    fn edge_pages(&self, range: &Range<u64>) -> Result<Vec<Arc<Page>>, Errno> {
+        [range.start, range.end]
+            .into_iter()
+            .filter(|at| !range.is_empty() && !at.is_multiple_of(PAGE))
+            .map(|at| at / PAGE)
+            .filter(|&index| index < self.file_pages())
+            .map(|index| self.page(index, index..index + 1))
+            .collect()
+    }
+
     /// Zeroes file bytes `start..end` in the cache: whole pages leave it,
     /// with their dirty marks, and the partial pages at the edges are
     /// zeroed where they overlap.
@@ -3827,9 +3838,13 @@ impl Inode for Node {
             }
             // A writeback in flight may be writing blocks a punch frees.
             let _writeback = self.writeback.lock();
-            if change != Change::Fill {
-                self.zero_range(offset, end.min(old_size))?;
-            }
+            // Data in the range goes from the cache only once nothing can
+            // fail any more, for want of room or of an edge that reads.
+            let zeroed = match change {
+                Change::Fill => 0..0,
+                Change::Zero | Change::Punch => offset..end.min(old_size),
+            };
+            let _edges = self.edge_pages(&zeroed)?;
             let reserved = match change {
                 Change::Punch => 0,
                 _ => self.reserve_holes(blocks.clone())?,
@@ -3852,6 +3867,7 @@ impl Inode for Node {
             });
             self.shared.unreserve(reserved);
             changed?;
+            self.zero_range(zeroed.start, zeroed.end)?;
             if change != Change::Fill && !full_blocks.is_empty() {
                 self.forget_dirty(full_blocks);
             }
