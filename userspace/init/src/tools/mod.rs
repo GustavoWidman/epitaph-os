@@ -6,6 +6,8 @@ pub(crate) mod tmpfiles;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 
+use unit::config::EmergencyAction;
+
 use crate::{sys, wire};
 
 /// Runs a tool: its name and arguments in, its exit status out.
@@ -67,6 +69,9 @@ fn ask(name: &str, arguments: &[String]) -> i32 {
         }
     }
     if name == "systemctl" {
+        if let Some(action) = unit::systemctl::immediate(arguments) {
+            return end(action);
+        }
         if let Some(status) = systemd(arguments) {
             return status;
         }
@@ -75,6 +80,31 @@ fn ask(name: &str, arguments: &[String]) -> i32 {
         .chain(arguments.iter().cloned())
         .collect();
     send(name, &request)
+}
+
+/// Ends the system at once: what is in memory is written out, and nothing is
+/// stopped or unmounted.
+fn end(action: EmergencyAction) -> i32 {
+    if sys::ids().0 != 0 {
+        eprintln!("systemctl: Need to be root.");
+        return 1;
+    }
+    let command = match action {
+        EmergencyAction::RebootForce => libc::RB_AUTOBOOT,
+        EmergencyAction::HaltForce => libc::RB_HALT_SYSTEM,
+        _ => libc::RB_POWER_OFF,
+    };
+    // SAFETY: neither call takes pointers. The kernel does not return from
+    // the last one unless it cannot do what it is asked.
+    unsafe {
+        libc::sync();
+        // Ctrl-Alt-Del is the kernel's once the manager may not hear of it.
+        libc::reboot(libc::RB_ENABLE_CAD);
+        libc::reboot(command);
+    }
+    let problem = std::io::Error::last_os_error();
+    eprintln!("systemctl: cannot end the system: {problem}");
+    1
 }
 
 fn send(name: &str, request: &[String]) -> i32 {

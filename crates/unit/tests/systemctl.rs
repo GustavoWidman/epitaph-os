@@ -1,5 +1,6 @@
 //! What `systemctl` makes of its command line.
 
+use unit::config::EmergencyAction;
 use unit::manager::Request;
 use unit::systemctl::{self, lacks, now, reloads, Call};
 
@@ -140,5 +141,26 @@ fn a_verb_that_takes_nothing_is_refused_with_an_argument() {
             "{line}"
         );
         assert!(!lacks(&words(line)), "{line}");
+    }
+}
+
+#[test]
+fn forced_twice_asks_nobody_to_end_the_system() {
+    for (line, action) in [
+        ("reboot -ff", EmergencyAction::RebootForce),
+        ("poweroff --force --force", EmergencyAction::PoweroffForce),
+        ("-f halt -f", EmergencyAction::HaltForce),
+    ] {
+        assert_eq!(systemctl::immediate(&words(line)), Some(action), "{line}");
+    }
+    for line in [
+        "reboot",
+        "reboot -f",
+        "reboot -ff now",
+        "start -ff a",
+        "reboot -ff --user",
+        "reboot -ff -M box",
+    ] {
+        assert_eq!(systemctl::immediate(&words(line)), None, "{line}");
     }
 }
