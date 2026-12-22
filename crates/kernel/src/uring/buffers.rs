@@ -7,7 +7,7 @@ use abi::{uring::*, Errno, Iovec};
 use uring::buffers::{completion_flags, Queue, TAIL};
 
 use super::{memory::Area, Result, Ring, Room};
-use crate::sync::IrqSpinLock;
+use crate::{sync::IrqSpinLock, uaccess};
 
 /// The most buffers in a group without a ring of its own.
 const MOST: usize = 1 << 16;
@@ -194,6 +194,12 @@ impl Taken {
                 }
             })
             .collect()
+    }
+
+    /// Whether all of them are where a program's memory can be.
+    pub fn are_in_reach(&self) -> bool {
+        let mut buffers = self.first.iter().chain(&self.rest);
+        buffers.all(|buffer| uaccess::user_range(buffer.address, buffer.length as usize))
     }
 
     /// The only buffer, as a vector of no more than `most` bytes.

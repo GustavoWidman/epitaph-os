@@ -3,13 +3,14 @@
 
 use std::fs::File;
 use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicU16, Ordering};
 
 use cases::identity::{expect, must};
 use cases::memory::{Region, MAP_PRIVATE, PAGE};
-use cases::raw::{EEXIST, EINVAL, ENOENT};
+use cases::raw::{EEXIST, EFAULT, EINVAL, ENOENT};
 use cases::sys;
 use cases::uring::{cqe, map, register, BufferRing, Op, Ring, Sqe, Vector};
 
@@ -23,6 +24,8 @@ const OFF_PBUF_RING: u64 = 0x8000_0000;
 
 const MULTISHOT: u16 = 1 << 1;
 const BUNDLE: u16 = 1 << 4;
+
+const MSG_TRUNC: u32 = 0x20;
 
 const SIZE: usize = 256;
 
@@ -88,17 +91,30 @@ impl Buffers<'_> {
     /// Adds these buffers and shows them all at once.
     fn add(&mut self, ids: &[u16]) {
         for &id in ids {
-            let entry = self.entries + u64::from(self.tail % 8) * 16;
-            let address = self.buffer(id).as_ptr() as u64;
-            // SAFETY: the entry is in the ring, and not the kernel's yet. Its
-            // last field is the tail, in the first entry.
-            unsafe {
-                (entry as *mut u64).write_volatile(address);
-                ((entry + 8) as *mut u32).write_volatile(self.size as u32);
-                ((entry + 12) as *mut u16).write_volatile(id);
-            }
-            self.tail = self.tail.wrapping_add(1);
+            self.fill(self.buffer(id).as_ptr() as u64, id);
         }
+        self.show();
+    }
+
+    /// Adds a buffer that lies at `address`.
+    fn add_at(&mut self, address: u64, id: u16) {
+        self.fill(address, id);
+        self.show();
+    }
+
+    fn fill(&mut self, address: u64, id: u16) {
+        let entry = self.entries + u64::from(self.tail % 8) * 16;
+        // SAFETY: the entry is in the ring, and not the kernel's yet. Its last
+        // field is the tail, in the first entry.
+        unsafe {
+            (entry as *mut u64).write_volatile(address);
+            ((entry + 8) as *mut u32).write_volatile(self.size as u32);
+            ((entry + 12) as *mut u16).write_volatile(id);
+        }
+        self.tail = self.tail.wrapping_add(1);
+    }
+
+    fn show(&self) {
         // SAFETY: the tail is an aligned half word of the ring.
         let tail = unsafe { &*((self.entries + 14) as *const AtomicU16) };
         tail.store(self.tail, Ordering::Release);
@@ -245,6 +261,25 @@ fn incremental() {
     must(near.write_all(b"next"), "write");
     let cqe = ring.wait();
     expect((cqe.res, cqe.buffer()), (4, Some(1)), "the next buffer");
+}
+
+/// A buffer beyond all memory is none, also for bytes that go nowhere.
+fn out_of_reach() {
+    let ring = Ring::new(8);
+    let mut buffers = Buffers::new(&ring, 1, INCREMENTAL, SIZE);
+    buffers.add_at(u64::MAX - 99, 0);
+    let listener = must(TcpListener::bind("127.0.0.1:0"), "bind");
+    let address = must(listener.local_addr(), "getsockname");
+    let mut near = must(TcpStream::connect(address), "connect");
+    let (far, _) = must(listener.accept(), "accept");
+    must(near.write_all(&[1; SIZE]), "write");
+    let drops = Sqe::new(Op::RECV, 1).on(&far).select(1).op_flags(MSG_TRUNC);
+    expect(ring.run(drops), -ENOBUFS, "a buffer beyond all memory");
+    let bundle = drops.ioprio(BUNDLE);
+    expect(ring.run(bundle), -EFAULT, "a bundle beyond all memory");
+    let mut buf = [0; SIZE];
+    let rest = Sqe::new(Op::RECV, 1).on(&far).into(&mut buf);
+    expect(ring.run(rest), SIZE as i32, "the bytes are still there");
 }
 
 /// A buffer with less left than the ring asks for is not used again.
@@ -402,6 +437,7 @@ fn main() {
     until_told();
     incremental();
     leftovers();
+    out_of_reach();
     bundles();
     mistakes();
     vectors();
