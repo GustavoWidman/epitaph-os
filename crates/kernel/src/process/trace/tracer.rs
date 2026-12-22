@@ -168,11 +168,27 @@ pub fn trace_me() -> Result<(), Errno> {
     join(&mut family, task, link, |_| true).map(|_| ())
 }
 
+/// Whether `thread` is to end when its tracer does.
+pub(in crate::process) fn ends_with_tracer(thread: &Thread) -> bool {
+    thread.trace().has_option(TraceOptions::PTRACE_O_EXITKILL)
+}
+
 /// Has the tracer of the calling `parent`, if it has one, trace `child` too,
-/// which `parent` is making.
-pub(in crate::process) fn inherit(parent: &Thread, child: &Arc<Task>) {
+/// which `parent` is making. `ends_with_it` is what [`ends_with_tracer`] said
+/// of `parent` before that. It stays so, as only a thread that stands gets
+/// other options or is let go of. So a tracer that is gone has ended, and
+/// `child` ends with it like `parent`.
+pub(in crate::process) fn inherit(parent: &Thread, child: &Arc<Task>, ends_with_it: bool) {
+    if !share_tracer(parent, child) && ends_with_it {
+        let kill = signal::info(Signal::SIGKILL, SI_KERNEL);
+        let _ = signal::send_process(thread_of(child).process(), kill);
+    }
+}
+
+/// Reports whether `parent` has a tracer, which traces `child` from here on.
+fn share_tracer(parent: &Thread, child: &Arc<Task>) -> bool {
     let Some(tracer) = parent.trace().tracer() else {
-        return;
+        return false;
     };
     let mut family = thread_of(&tracer).process().family.lock();
     // The tracer may have let go since, which it does under this lock. One
@@ -183,11 +199,11 @@ pub(in crate::process) fn inherit(parent: &Thread, child: &Arc<Task>) {
         Arc::ptr_eq(&link.tracer, &tracer) && !retired.load(Ordering::Acquire)
     };
     let Some(link) = link.filter(holds) else {
-        return;
+        return false;
     };
     let seized = link.seized;
     if join(&mut family, child, link, |_| true).is_err() {
-        return;
+        return false;
     }
     if seized {
         let trace = thread_of(child).trace();
@@ -198,6 +214,7 @@ pub(in crate::process) fn inherit(parent: &Thread, child: &Arc<Task>) {
         drop(family);
         let _ = signal::send_thread(child, signal::info(Signal::SIGSTOP, 0));
     }
+    true
 }
 
 /// The thread that the calling thread traces and knows as `number`. `ESRCH`

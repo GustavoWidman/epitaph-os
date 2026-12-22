@@ -32,8 +32,8 @@ pub(super) use self::tracee::{
     enter_handler, exit_event, show_restart, signal_stop, trap, trap_is_due,
 };
 pub(super) use self::tracer::{
-    adopt_thread, end, expect_trap, forget_leader, inherit, is_traced_by, report, retire,
-    tell_of_end, unlink, Report, Seal,
+    adopt_thread, end, ends_with_tracer, expect_trap, forget_leader, inherit, is_traced_by, report,
+    retire, tell_of_end, unlink, Report, Seal,
 };
 pub use self::tracer::{attach, detach, interrupt, listen, resume, trace_me, tracee, with_held};
 use super::{current, Pid, Thread};

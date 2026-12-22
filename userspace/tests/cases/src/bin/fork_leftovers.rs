@@ -10,7 +10,7 @@ use cases::identity::{expect, must};
 use cases::pty::{self, TIOCNOTTY, TIOCSCTTY};
 use cases::raw::{call, Sys};
 use cases::supervise::{clone3, pause, shared, CloneArgs, PATIENCE};
-use cases::trace::{wait_status, WALL};
+use cases::trace::{ptrace, wait_status, CONT, O_EXITKILL, O_TRACEFORK, SEIZE, WALL};
 use cases::{cpu, fail, sys};
 
 const PR_SET_CHILD_SUBREAPER: u64 = 36;
@@ -31,6 +31,7 @@ struct Round {
     is_lost: &'static AtomicU64,
     /// How many processes have it all the same.
     keepers: &'static AtomicU64,
+    is_traced: &'static AtomicU64,
 }
 
 impl Round {
@@ -174,16 +175,48 @@ fn without_a_terminal(round: &Round) {
     expect(keepers, 0, &what);
 }
 
+/// `PTRACE_O_EXITKILL` ends the tracees of a tracer that ends.
+fn without_a_tracer(round: &Round) {
+    let forker = sys::spawn(|| {
+        make_group();
+        round.has_begun.store(1, Ordering::Relaxed);
+        while round.is_traced.load(Ordering::Relaxed) == 0 {
+            std::thread::yield_now();
+        }
+        round.fork_on()
+    });
+    while round.has_begun.load(Ordering::Relaxed) == 0 {
+        std::thread::yield_now();
+    }
+    let tracer = sys::spawn(|| {
+        let seized = ptrace(SEIZE, forker, 0, O_TRACEFORK | O_EXITKILL);
+        must(seized, "PTRACE_SEIZE");
+        round.is_traced.store(1, Ordering::Relaxed);
+        for _ in 0..round.number % 3 {
+            must(wait_status(forker, WALL), "wait for a fork");
+            must(ptrace(CONT, forker, 0, 0), "PTRACE_CONT");
+        }
+        // Ends at another moment of the next fork each time.
+        let (start, delay) = (Instant::now(), u64::from(round.number % 101));
+        while start.elapsed() < Duration::from_micros(delay) {
+            std::hint::spin_loop();
+        }
+        0
+    });
+    expect(sys::wait(tracer), 0, "the tracer");
+    round.reap(forker, "the tracees of a tracer that ended");
+}
+
 fn main() {
     // The children come here once the processes that made them are gone.
     must(call(Sys::prctl, [PR_SET_CHILD_SUBREAPER, 1]), "prctl");
-    let [has_begun, made, is_lost, keepers] = shared::<4>();
+    let [has_begun, made, is_lost, keepers, is_traced] = shared::<5>();
     let rounds = |what: &str, one: &dyn Fn(&Round)| {
         println!("{what}");
         let start = Instant::now();
         let mut number = 0;
         while start.elapsed() < TIME {
-            for word in [has_begun, made, is_lost, keepers] {
+            for word in [has_begun, made, is_lost, keepers, is_traced] {
                 word.store(0, Ordering::Relaxed);
             }
             one(&Round {
@@ -193,6 +226,7 @@ fn main() {
                 made,
                 is_lost,
                 keepers,
+                is_traced,
             });
             number += 1;
         }
@@ -200,4 +234,5 @@ fn main() {
     };
     rounds("a group out of memory", &out_of_memory);
     rounds("a session without its terminal", &without_a_terminal);
+    rounds("the tracees of a tracer that ended", &without_a_tracer);
 }
