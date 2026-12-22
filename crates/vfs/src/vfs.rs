@@ -462,9 +462,14 @@ impl Vfs {
         Ok(opened(file, caller))
     }
 
-    /// The file and device checks of `faccessat`.
+    /// The file and device checks of `faccessat`. No file is a program on a
+    /// mount that runs none.
     pub fn access(&self, target: &Path, cred: &Cred, access: Access) -> Result<()> {
         let meta = target.metadata();
+        let runs = meta.file_type == FileType::Regular && access.contains(Access::EXEC);
+        if runs && target.mount_flags().contains(MountFlags::NOEXEC) {
+            return Err(Errno::EACCES);
+        }
         target.access_with(&meta, cred, access)?;
         self.permit_device(&meta, access)
     }
