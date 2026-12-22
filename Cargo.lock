@@ -290,6 +290,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-tools"
+version = "0.0.0"
+dependencies = [
+ "cairn",
+ "cairn-check",
+ "cairn-device",
+ "cpio",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

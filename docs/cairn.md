@@ -263,6 +263,20 @@ What is missing:
 - **A tree larger than memory.** Mounting reads all of the tree and it stays in memory.
 - **Quotas**, compression, clones and snapshots.
 
+## Programs
+
+`userspace/cairn` has two programs that need nothing but the system calls of a file:
+
+```sh
+cargo build --release -p cairn-tools --target aarch64-unknown-linux-musl
+mkfs-cairn -L root -d files.cpio /dev/vdb
+fsck-cairn /dev/vdb
+```
+
+`mkfs.cairn` makes an empty volume, or one with the files of a `newc` archive, with their owners, modes, times and hard links. It refuses a device that has something in its first 128 KiB, unless `-f` says to overwrite it, and one that is mounted. `fsck.cairn` is `cairn-check` with the options and the exit status that `fsck` expects: 0 for a good volume, 4 for a damaged one. It changes nothing, unless `-r` has it recover the volume from a crash first, as a mount does. A record at the end of the log that is not whole is reported and is no fault, since every crash may leave one.
+
+There is nothing that repairs a damaged volume.
+
 ## Keeping it right
 
 - The `cairn` crate has no `unsafe` code, no locks and no clock, and asks for blocks through a trait, like the `ext4` crate. The prototype uses a file or a simulated disk. A kernel implementation would use the disk's page cache.
