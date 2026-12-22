@@ -20,7 +20,7 @@ use crate::{
     block::{cache, pages::Lookup, Batch, Op},
     cgroup::memory::{self, Account},
     mm::{contents, Row},
-    process,
+    process, sched,
     sync::MutexGuard,
 };
 
@@ -548,7 +548,7 @@ impl Node {
                     let Ok(Some((index, absent))) = loaded else {
                         break loaded;
                     };
-                    if let Err(err) = volume.fetch(&absent) {
+                    if let Err(err) = sched::patiently(|| volume.fetch(&absent)) {
                         break Err((index, report(err)));
                     }
                 }
@@ -567,8 +567,10 @@ impl Node {
                 Err(err) => break Err(err),
             };
             rounds += 1;
-            // The pages before it are there or on their way.
-            if let Err(err) = self.shared.volume.fetch(&absent) {
+            // The pages before it are there or on their way. Who must not wait
+            // for a page waits for this: if it only failed, nobody would have
+            // the disk read the leaf, and it would fail each time.
+            if let Err(err) = sched::patiently(|| self.shared.volume.fetch(&absent)) {
                 break Err((index, err));
             }
         };
