@@ -39,7 +39,9 @@ pub enum File {
     MemoryEvents,
     MemoryEventsLocal,
     MemoryHigh,
+    MemoryLow,
     MemoryMax,
+    MemoryMin,
     MemoryOomGroup,
     MemoryPeak,
     MemoryPressure,
@@ -59,7 +61,7 @@ pub enum File {
 impl File {
     /// Each with its name, by which they are in order, and its permission
     /// bits.
-    const NAMED: [(File, &'static str, u32); 37] = [
+    const NAMED: [(File, &'static str, u32); 39] = [
         (File::Controllers, "cgroup.controllers", 0o444),
         (File::Events, "cgroup.events", 0o444),
         (File::Freeze, "cgroup.freeze", 0o644),
@@ -82,7 +84,9 @@ impl File {
         (File::MemoryEvents, "memory.events", 0o444),
         (File::MemoryEventsLocal, "memory.events.local", 0o444),
         (File::MemoryHigh, "memory.high", 0o644),
+        (File::MemoryLow, "memory.low", 0o644),
         (File::MemoryMax, "memory.max", 0o644),
+        (File::MemoryMin, "memory.min", 0o644),
         (File::MemoryOomGroup, "memory.oom.group", 0o644),
         (File::MemoryPeak, "memory.peak", 0o644),
         (File::MemoryPressure, "memory.pressure", 0o644),
@@ -126,7 +130,9 @@ impl File {
             | File::MemoryEvents
             | File::MemoryEventsLocal
             | File::MemoryHigh
+            | File::MemoryLow
             | File::MemoryMax
+            | File::MemoryMin
             | File::MemoryOomGroup
             | File::MemoryPeak
             | File::MemoryReclaim
@@ -238,6 +244,8 @@ impl<T: Clone> Tree<T> {
             File::MemoryEvents => group.memory.events.text(),
             File::MemoryEventsLocal => group.memory.local_events.text(),
             File::MemoryHigh => memory::line(group.memory.settings.high),
+            File::MemoryLow => memory::line(group.memory.settings.low),
+            File::MemoryMin => memory::line(group.memory.settings.min),
             File::MemoryMax => memory::line(group.memory.settings.max),
             File::MemorySwapMax => memory::line(group.memory.settings.swap_max),
             File::MemoryOomGroup => format!("{}\n", u8::from(group.memory.settings.whole)),
@@ -318,6 +326,14 @@ impl<T: Clone> Tree<T> {
             }
             File::MemoryHigh => {
                 self.group_mut(id).memory.settings.high = memory::limit(text)?;
+                return Ok(Effect::Memory);
+            }
+            File::MemoryLow => {
+                self.group_mut(id).memory.settings.low = memory::limit(text)?;
+                return Ok(Effect::Memory);
+            }
+            File::MemoryMin => {
+                self.group_mut(id).memory.settings.min = memory::limit(text)?;
                 return Ok(Effect::Memory);
             }
             File::MemoryMax => {

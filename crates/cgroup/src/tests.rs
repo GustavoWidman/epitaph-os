@@ -582,6 +582,13 @@ fn what_memory_limits_do_is_told_above() {
     );
     assert_eq!(read(&tree, b, File::MemoryMax), "8192\n");
     assert_eq!(read(&tree, b, File::MemoryHigh), "max\n");
+    for file in [File::MemoryLow, File::MemoryMin] {
+        assert_eq!(read(&tree, b, file), "0\n");
+        assert_eq!(write(&mut tree, b, file, "1M"), Ok(Effect::Memory));
+        assert_eq!(read(&tree, b, file), "1048576\n");
+        assert_eq!(write(&mut tree, b, file, "max"), Ok(Effect::Memory));
+        assert_eq!(read(&tree, b, file), "max\n");
+    }
     assert_eq!(
         write(&mut tree, b, File::MemoryReclaim, "1M"),
         Ok(Effect::Reclaim(256))
@@ -597,6 +604,8 @@ fn what_memory_limits_do_is_told_above() {
     ];
     assert_eq!(tree.take_changed(), told);
     assert!(read(&tree, a, File::MemoryEvents).contains("\nmax 1\n"));
+    tree.count_memory_event(b, Event::Low);
+    assert!(read(&tree, a, File::MemoryEvents).starts_with("low 1\nhigh 0\n"));
     assert!(read(&tree, a, File::MemoryEventsLocal).contains("\nmax 0\n"));
 
     // The settings and the counts begin again with the controller.
@@ -604,6 +613,7 @@ fn what_memory_limits_do_is_told_above() {
     give(&mut tree, a, "+memory").unwrap();
     assert_eq!(read(&tree, b, File::MemoryMax), "max\n");
     assert!(read(&tree, b, File::MemoryEvents).contains("\nmax 0\n"));
+    assert_eq!(read(&tree, b, File::MemoryLow), "0\n");
 }
 
 #[test]
