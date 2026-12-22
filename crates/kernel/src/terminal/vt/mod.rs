@@ -47,16 +47,18 @@ pub(super) struct Screen {
     keyboard: keymap::Keyboard,
 }
 
-/// Register names without allocating any of their cell buffers.
+/// Register names without allocating any of their cell buffers. A machine
+/// without a screen has them too. What is written there can be read back from
+/// the screen devices, and nothing draws it.
 pub(crate) fn start() {
-    let Some(display) = display::get() else {
-        return;
-    };
     vcs::publish(0);
     vcs::publish(1);
     for number in 0..=LAST {
         device::add(None, format!("tty{number}"), What::Virtual(number));
     }
+    let Some(display) = display::get() else {
+        return;
+    };
     if sched::spawn("display", move || draw(display)).is_err() {
         crate::log!(Error, "Epitaph cannot start display worker");
     }
@@ -71,7 +73,7 @@ pub(crate) fn open(number: u32, flags: OpenFlags) -> Result<TerminalFile, Errno>
 /// Count an opening of /dev/console before the terminal can be deallocated.
 pub(super) fn open_console() -> Arc<Terminal> {
     let _allocation = ALLOCATION.lock();
-    let tty = allocate(0).expect("screen console without a display");
+    let tty = allocate(0).expect("no foreground console");
     tty.state.lock().ends.opened();
     tty
 }
@@ -93,7 +95,6 @@ pub(super) fn get(number: u32) -> Result<Arc<Terminal>, Errno> {
 
 // The caller holds ALLOCATION through publication and any open count change.
 fn allocate(number: u32) -> Result<Arc<Terminal>, Errno> {
-    let display = display::get().ok_or(Errno::ENODEV)?;
     let number = if number == 0 { active() } else { number };
     if number > LAST {
         return Err(Errno::ENXIO);
@@ -102,7 +103,7 @@ fn allocate(number: u32) -> Result<Arc<Terminal>, Errno> {
     if let Some(Some(tty)) = TERMINALS.lock().get(index) {
         return Ok(tty.clone());
     }
-    let tty = create(display, number);
+    let tty = create(number);
     let mut terminals = TERMINALS.lock();
     if terminals.len() <= index {
         terminals.resize(index + 1, None);
@@ -115,20 +116,27 @@ fn allocate(number: u32) -> Result<Arc<Terminal>, Errno> {
     Ok(tty)
 }
 
-fn create(display: Display, number: u32) -> Arc<Terminal> {
+/// The grid of a console without a screen, which is that of Linux's.
+const NO_SCREEN: Winsize = Winsize {
+    ws_col: 80,
+    ws_row: 25,
+    ws_xpixel: 0,
+    ws_ypixel: 0,
+};
+
+fn create(number: u32) -> Arc<Terminal> {
     let face = font::Face::builtin();
-    let cols = display.width / face.width;
-    let rows = display.height / face.height;
-    let mut tty = Tty::new();
-    tty.set_window_size(Winsize {
-        ws_col: cols as u16,
-        ws_row: rows as u16,
+    let size = display::get().map_or(NO_SCREEN, |display| Winsize {
+        ws_col: (display.width / face.width) as u16,
+        ws_row: (display.height / face.height) as u16,
         ws_xpixel: display.width as u16,
         ws_ypixel: display.height as u16,
     });
+    let mut tty = Tty::new();
+    tty.set_window_size(size);
     let terminal = Terminal::new(Dev::new(4, number), Line::Virtual, tty);
     terminal.state.lock().screen = Some(Box::new(Screen {
-        cells: screen::Terminal::new(cols, rows, 256),
+        cells: screen::Terminal::new(size.ws_col.into(), size.ws_row.into(), 256),
         face,
         mode: switch::Mode::default(),
         graphics: false,
@@ -165,7 +173,7 @@ pub(super) fn transmit(state: &mut State, news: &mut News) {
     }
 }
 
-/// Coalesce writes until the next frame.
+/// Coalesce writes until the next frame, if there is a screen.
 pub(super) fn changed(number: u32) {
     vcs::update(number);
     if number != active() {

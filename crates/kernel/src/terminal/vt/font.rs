@@ -55,25 +55,35 @@ impl Face {
     }
 }
 
-/// Install a new grid and send SIGWINCH after dropping the line lock.
+/// The most cells of a console.
+const CELLS: usize = 65536;
+
+/// Install a new grid and send SIGWINCH after dropping the line lock. A count
+/// of zero is what fits on the screen, or stays as it is without one.
 pub(super) fn resize(tty: &Terminal, rows: u16, cols: u16, face: Option<Arc<Face>>) -> Result<()> {
-    let display = display::get().ok_or(Errno::ENODEV)?;
     let (signal, group) = {
         let mut state = tty.state.lock();
         let screen = state.screen.as_mut().unwrap();
         let font = face.as_ref().unwrap_or(&screen.face);
-        let width = display.width / font.width;
-        let height = display.height / font.height;
+        let display = display::get();
+        let ([width, height], [most_cols, most_rows]) = match display {
+            Some(display) => {
+                let fits = [display.width / font.width, display.height / font.height];
+                (fits, fits)
+            }
+            None => ([screen.cells.cols(), screen.cells.rows()], [CELLS; 2]),
+        };
         let cols = if cols == 0 { width } else { cols as usize };
         let rows = if rows == 0 { height } else { rows as usize };
-        if cols == 0 || rows == 0 || cols > width || rows > height || rows * cols > 65536 {
+        if cols == 0 || rows == 0 || cols > most_cols || rows > most_rows || rows * cols > CELLS {
             return Err(Errno::EINVAL);
         }
+        let pixels = |count: usize, each| display.map_or(0, |_| (count * each) as u16);
         let size = Winsize {
             ws_row: rows as u16,
             ws_col: cols as u16,
-            ws_xpixel: (cols * font.width) as u16,
-            ws_ypixel: (rows * font.height) as u16,
+            ws_xpixel: pixels(cols, font.width),
+            ws_ypixel: pixels(rows, font.height),
         };
         if let Some(face) = face {
             screen.face = face
@@ -87,6 +97,11 @@ pub(super) fn resize(tty: &Terminal, rows: u16, cols: u16, face: Option<Arc<Face
     }
     changed(tty.dev.minor);
     Ok(())
+}
+
+/// Without a screen there is no font to read or change.
+fn has_font() -> Result<()> {
+    display::get().map(|_| ()).ok_or(Errno::ENOSYS)
 }
 
 fn operation(tty: &Terminal, arg: u64, face: Arc<Face>, permit: bool) -> Result<()> {
@@ -105,6 +120,7 @@ fn operation(tty: &Terminal, arg: u64, face: Arc<Face>, permit: bool) -> Result<
             {
                 return Err(Errno::EINVAL);
             }
+            has_font()?;
             let row = width.div_ceil(8);
             let stride = row
                 * if op == KD_FONT_OP_SET_TALL {
@@ -126,6 +142,7 @@ fn operation(tty: &Terminal, arg: u64, face: Arc<Face>, permit: bool) -> Result<
             resize(tty, 0, 0, Some(font))
         }
         KD_FONT_OP_GET | KD_FONT_OP_GET_TALL => {
+            has_font()?;
             if ptr != 0 {
                 if width < face.width as u32
                     || height < face.height as u32
@@ -159,7 +176,10 @@ fn operation(tty: &Terminal, arg: u64, face: Arc<Face>, permit: bool) -> Result<
                 ],
             )
         }
-        KD_FONT_OP_SET_DEFAULT => resize(tty, 0, 0, Some(Face::builtin())),
+        KD_FONT_OP_SET_DEFAULT => {
+            has_font()?;
+            resize(tty, 0, 0, Some(Face::builtin()))
+        }
         _ => Err(Errno::EINVAL),
     }
 }
