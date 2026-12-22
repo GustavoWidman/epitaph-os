@@ -1,7 +1,7 @@
 //! `/proc/<pid>`: one directory per process.
 
-use alloc::{format, string::String, sync::Arc, vec::Vec};
-use core::{fmt::Write, sync::atomic::Ordering};
+use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
+use core::{fmt::Write, ops::Range, sync::atomic::Ordering};
 
 use abi::{Errno, OpenFlags, Signal};
 use cred::{Capability, Cred, Extent, IdKind};
@@ -697,7 +697,8 @@ fn loginuid(data: &[u8]) -> Result<u32> {
 
 /// Reads the arguments or the environment of `pid`, whichever `file` is, at
 /// `offset` from the process's memory as it is now: as much as fits in `buf`
-/// up to the first page that is gone.
+/// up to the first page that is gone. Arguments that do not end in a zero have
+/// a title written over them, as `setproctitle` does: see [`title`].
 pub(super) fn read_strings(pid: Pid, file: File, offset: u64, buf: &mut [u8]) -> Result<usize> {
     let mm = match file {
         File::Environ => mm_for(pid, file)?,
@@ -707,16 +708,53 @@ pub(super) fn read_strings(pid: Pid, file: File, offset: u64, buf: &mut [u8]) ->
             Err(_) => return Ok(0),
         },
     };
-    let strings = mm.with(|space| match file {
-        File::Environ => space.image().env.clone(),
-        _ => space.image().args.clone(),
-    });
+    let (args, env) = mm.with(|space| (space.image().args.clone(), space.image().env.clone()));
+    // Where a title ends that goes on into the environment.
+    let end = match env.start == args.end && env.end >= env.start {
+        true => env.end,
+        false => args.end,
+    };
+    let strings = match file {
+        File::Environ => env,
+        _ => args,
+    };
+    if matches!(file, File::Cmdline) && !strings.is_empty() {
+        let mut last = [0];
+        if copy(&mm, strings.end - 1, &mut last) == 1 && last != [0] {
+            let title = title(&mm, strings.start..end);
+            let rest = usize::try_from(offset).ok();
+            let rest = rest.and_then(|offset| title.get(offset..));
+            let rest = rest.unwrap_or_default();
+            let len = rest.len().min(buf.len());
+            buf[..len].copy_from_slice(&rest[..len]);
+            return Ok(len);
+        }
+    }
     let start = strings.start.saturating_add(offset);
     let len = strings.end.saturating_sub(start).min(buf.len() as u64);
-    // Pages in swap or of files come in.
-    Ok(mm.by_page(start, len as usize, |space, at, part| {
+    Ok(copy(&mm, start, &mut buf[..len as usize]))
+}
+
+/// The title that a program wrote to `place`, its arguments and what of the
+/// environment is right behind them: up to the first zero and with that, and
+/// a page at most.
+fn title(mm: &Mm, place: Range<u64>) -> Vec<u8> {
+    let len = place.end.saturating_sub(place.start);
+    let mut text = vec![0; len.min(PAGE_SIZE as u64) as usize];
+    let len = copy(mm, place.start, &mut text);
+    text.truncate(len);
+    if let Some(end) = text.iter().position(|&byte| byte == 0) {
+        text.truncate(end + 1);
+    }
+    text
+}
+
+/// Copies the memory at `start` to `buf`, up to the first page that is gone,
+/// and returns how much that is. Pages in swap or of files come in.
+fn copy(mm: &Mm, start: u64, buf: &mut [u8]) -> usize {
+    mm.by_page(start, buf.len(), |space, at, part| {
         space.copy_from_user(VirtAddr::new(at), &mut buf[part])
-    }))
+    })
 }
 
 /// A piece of `maps` or `smaps` of `pid`: see [`memory::piece`].
