@@ -66,3 +66,74 @@ grep -q ' /run/extra tmpfs ro.*size=2048k' /proc/mounts || fail "$(cat /proc/mou
 systemctl stop run-extra.mount
 rm -r /run/systemd/system/run-extra.mount.d
 systemctl daemon-reload
+
+# A program that serves a filesystem is started by `mount`, which knows it by
+# the type. It belongs to the unit, as a process of a service does.
+[ -e /dev/fuse ] || insmod /lib/modules/*-fuse.ko || fail "no /dev/fuse"
+cat > /bin/mount.fuse.epitaph <<'SH'
+#!/bin/sh
+echo "serves for $MANAGERS_OWN on $2"
+cat /proc/$$/stat > /run/helper
+[ "$1" = files ] || { sleep 1000 & echo $! > /run/hangs; wait; }
+/usr/lib/epitaph/served "$2" > /dev/null 2>&1 &
+until grep -q " $2 fuse" /proc/self/mounts; do sleep 0.05; done
+SH
+chmod +x /bin/mount.fuse.epitaph
+ln -s mount.fuse.epitaph /bin/mount.epitaph
+unit=/run/systemd/system/run-helped.mount
+# helped <what> <type>
+helped() {
+    rm -f /run/helper
+    printf '%s\n' '[Mount]' "What=$1" Where=/run/helped "Type=$2" "$3" > $unit
+    systemctl daemon-reload
+}
+# An automount point lets nobody by but the manager's process group, so `mount`
+# and what it starts are in that one.
+in_managers_group() {
+    same "the process group of $1" "$(group_in /run/helper)" "$(group_in /proc/1/stat)"
+}
+group_in() {
+    sed 's/.*) //' "$1" | cut -d ' ' -f 3
+}
+systemctl set-environment MANAGERS_OWN=them
+for type in fuse.epitaph epitaph; do
+    helped files $type
+    systemctl start run-helped.mount || fail "a mount of the type $type did not start"
+    echo text > /run/helped/file
+    same "a file on $type" "$(cat /run/helped/file)" text
+    in_managers_group "a mount of the type $type"
+    for pid in $(pidof served); do
+        grep -q '/run-helped.mount$' /proc/$pid/cgroup || fail "$(cat /proc/$pid/cgroup)"
+    done
+    systemctl stop run-helped.mount || fail "a mount of the type $type did not stop"
+    grep -q ' /run/helped ' /proc/mounts && fail "a mount of the type $type is left"
+    killall served
+done
+systemctl unset-environment MANAGERS_OWN
+until_ sh -c 'journalctl -u run-helped.mount -o cat | grep -q "serves for them on /run/helped"'
+
+# One that takes too long ends with all that it started, and so does one that
+# is stopped.
+nobody_hangs() {
+    [ ! -e "/proc/$(cat /run/hangs)" ]
+}
+helped nothing epitaph TimeoutSec=1
+systemctl start run-helped.mount 2> /dev/null && fail "a mount without a server started"
+property run-helped.mount Result timeout
+until_ nobody_hangs
+rm /run/hangs
+helped nothing epitaph
+systemctl start --no-block run-helped.mount
+until_ test -s /run/hangs
+nobody_hangs && fail "no program is left to stop"
+in_managers_group "a mount that hangs"
+systemctl stop run-helped.mount
+until_ nobody_hangs
+rm /bin/mount.epitaph /bin/mount.fuse.epitaph
+
+helped /dev/null ext5
+systemctl start run-helped.mount 2> /dev/null && fail "a type that nobody knows was mounted"
+until_ sh -c 'journalctl -o cat | grep -q "mount /run/helped: there is no filesystem type ext5"'
+systemctl reset-failed run-helped.mount
+rm $unit
+systemctl daemon-reload

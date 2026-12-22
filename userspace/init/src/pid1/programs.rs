@@ -57,10 +57,6 @@ impl Programs {
         self.environment.get("PATH").map(String::as_str)
     }
 
-    pub fn environment(&self) -> &Environment {
-        &self.environment
-    }
-
     /// The file to run for an Exec line, a path or a bare name.
     ///
     /// A tool of systemd's that this binary is too talks to the manager in
