@@ -1067,6 +1067,11 @@ impl<F: Files> Manager<F> {
             }
             Phase::Start if kind == Type::Dbus => self.enter_running(unit, outcome),
             Phase::Start if matches!(kind, Type::Notify | Type::NotifyReload) => {
+                let service = self.service(unit);
+                let others_speak = service.notify_access() != NotifyAccess::Main;
+                if outcome == Outcome::Success && service.remain_after_exit && others_speak {
+                    return;
+                }
                 // Ended before it was ready.
                 if outcome == Outcome::Success {
                     self.log_unit(unit, 4, "ended before it said it was ready");

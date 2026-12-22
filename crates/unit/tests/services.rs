@@ -540,6 +540,26 @@ fn a_service_may_stop_in_the_middle_of_a_reload() {
 }
 
 #[test]
+fn another_process_may_say_that_the_service_is_ready() {
+    let settings = "Type=notify\nRemainAfterExit=yes\nExecStart=/fork";
+    let mut world = started(&format!("{settings}\nNotifyAccess=all"));
+    assert_eq!(world.state("a.service"), "activating (start)");
+    let other = world.running("a.service")[0].pid;
+    world.notify_from("a.service", other, "READY=1");
+    assert_eq!(world.state("a.service"), "active (exited)");
+    assert_eq!(world.last_result(), Some(JobResult::Done));
+
+    // Nobody is left who could.
+    let mut world = started(&format!("{settings}\nNotifyAccess=all"));
+    let other = world.running("a.service")[0].pid;
+    world.exit_pid(other, Exit::SUCCESS);
+    assert_eq!(world.result("a.service"), "protocol");
+
+    let world = started(settings);
+    assert_eq!(world.result("a.service"), "protocol");
+}
+
+#[test]
 fn idle_starts_while_another_job_is_running() {
     for output in ["journal", "tty"] {
         let mut world = World::new(&[
