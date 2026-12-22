@@ -2,11 +2,13 @@
 
 mod common;
 
+use std::collections::BTreeMap;
+
 use common::world::World;
 use common::Tree;
 use unit::config::{Body, Dep, Load};
 use unit::generate::{fstab, Generated};
-use unit::manager::{Event, JobResult};
+use unit::manager::{Device, Event, JobResult};
 use unit::name::Name;
 use unit::value::{Exit, SEC};
 
@@ -194,6 +196,62 @@ fn a_device_must_arrive_and_unplugging_stops_the_swap() {
     assert_eq!(world.running(unit)[0].command, "swapoff /dev/vdb");
     finish(&mut world, unit, Exit::SUCCESS);
     assert_eq!(world.state(unit), "inactive (dead)");
+}
+
+/// Udev holds an encrypted disk back until something is on it, which here is
+/// what the service puts there.
+#[test]
+fn a_mapped_disk_is_there_once_udev_says_so() {
+    let unit = "dev-mapper-a.swap";
+    let make = "[Unit]\nDefaultDependencies=no\nBefore=dev-mapper-a.swap\n\
+                [Service]\nType=oneshot\nExecStart=/make\n";
+    let files = [
+        (
+            unit,
+            "[Unit]\nRequires=make.service\n[Swap]\nWhat=/dev/mapper/a",
+        ),
+        ("make.service", make),
+    ];
+    let report = |ready: Option<bool>| {
+        let device = |ready| Device {
+            ready,
+            wants: vec![],
+        };
+        let mut devices = BTreeMap::from([(Name::new("dev-vda.device"), device(true))]);
+        devices.extend(ready.map(|ready| (Name::new("dev-mapper-a.device"), device(ready))));
+        Event::Udev(devices)
+    };
+    for is_early in [false, true] {
+        let mut world = World::new(&files);
+        world.event(report(None));
+        if is_early {
+            world.devices.push("/dev/mapper/a".into());
+        }
+        world.start(unit);
+        world.devices.push("/dev/mapper/a".into());
+        world.settle();
+        assert_eq!(world.state("dev-mapper-a.device"), "inactive (dead)");
+        world.event(report(Some(false)));
+        world.exit("make.service", Exit::SUCCESS);
+        assert_eq!(world.state(unit), "inactive (dead)");
+        world.event(report(Some(true)));
+        assert_eq!(world.running(unit)[0].command, "swapon /dev/mapper/a 0x0");
+        finish(&mut world, unit, Exit::SUCCESS);
+        assert_eq!(world.state(unit), "active (active)");
+        world.event(report(Some(false)));
+        assert_eq!(world.running(unit)[0].command, "swapoff /dev/mapper/a");
+    }
+}
+
+#[test]
+fn a_mapped_disk_needs_no_udev() {
+    let unit = "dev-mapper-a.swap";
+    let mut world = World::new(&[(unit, "[Swap]\nWhat=/dev/mapper/a")]);
+    world.start(unit);
+    assert!(world.started.is_empty());
+    world.devices.push("/dev/mapper/a".into());
+    world.settle();
+    assert_eq!(world.running(unit)[0].command, "swapon /dev/mapper/a 0x0");
 }
 
 #[test]
