@@ -4,7 +4,7 @@
 //! files and symlinks, then damaged to check that bad metadata is an error
 //! and never a panic.
 
-use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
+use alloc::{boxed::Box, format, string::String, sync::Arc, vec, vec::Vec};
 use core::{
     ptr::NonNull,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -22,13 +22,17 @@ use crate::{
         pages::Pages,
         Batch, BlockDevice, Disk, Driver, Features, Limits, Op, Request, Segment, SECTOR_SIZE,
     },
+    dma::Shared,
     fs::ext4 as ext4fs,
     mm::{self, frame, PhysAddr},
+    pci::Function,
     sync::IrqSpinLock,
+    virtio_pci::{self, Transport},
 };
 
 pub(super) const TESTS: &[Test] = &[
     ("virtqueue_round_trip", virtqueue_round_trip),
+    ("unplugged_virtio", unplugged_virtio),
     ("disk_links", disk_links),
     ("batch_merges", batch_merges),
     ("batch_by_the_page", batch_by_the_page),
@@ -97,6 +101,18 @@ impl Device {
             ((self.base as usize + self.used_at + 2) as *mut u16).write_volatile(self.used);
         }
     }
+}
+
+/// A virtio device that was unplugged fails its reset in time, and reaches no
+/// memory from then on.
+fn unplugged_virtio() -> TestResult {
+    let config = &*Box::leak(Box::new(Shared::new(PAGE_SIZE)?));
+    let function = Function::simulated(config);
+    let transport = Transport::unplugged(function).ok_or("no PCI")?;
+    check(transport.function.is_bus_master(), "no bus master at first")?;
+    let result = transport.negotiate(virtio_pci::F_VERSION_1);
+    check(result.is_err(), "a device that is gone was reset")?;
+    check(!transport.function.is_bus_master(), "it reaches memory")
 }
 
 /// A queue of 8 entries over a frame: chains go out with their buffers in

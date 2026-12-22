@@ -3,11 +3,12 @@
 //! capabilities point into BARs, feature negotiation, and split queues
 //! whose areas live in frames the kernel allocates.
 
-use core::{ops::RangeInclusive, ptr::NonNull};
+use core::{ops::RangeInclusive, ptr::NonNull, time::Duration};
 
 use virtio::{Layout, SplitQueue};
 
 use crate::{
+    device::poll,
     mm::{frame, PhysAddr},
     mmio::Registers,
     pci::{Function, CAP_VENDOR},
@@ -71,6 +72,9 @@ const QUEUE_DRIVER: usize = 0x28;
 const QUEUE_DEVICE: usize = 0x30;
 const COMMON_LEN: usize = 0x38;
 
+/// How long a reset may take. One that was unplugged never says it is done.
+const RESET_LIMIT: Duration = Duration::from_secs(5);
+
 /// A device's register windows.
 pub struct Transport {
     pub function: Function,
@@ -78,6 +82,7 @@ pub struct Transport {
     notify: Registers,
     notify_multiplier: u32,
     device: Config,
+    reset_limit: Duration,
 }
 
 /// Where a vendor capability points: BAR, offset, length.
@@ -127,6 +132,21 @@ impl Transport {
             notify: map(&notify)?,
             notify_multiplier,
             device: Config(map(&device)?),
+            reset_limit: RESET_LIMIT,
+            function,
+        })
+    }
+
+    /// A device that was unplugged, whose registers read as ones, for tests.
+    #[cfg(feature = "ktest")]
+    pub fn unplugged(function: Function) -> Option<Transport> {
+        let registers = crate::pci::nowhere()?;
+        Some(Transport {
+            common: registers.clone(),
+            notify: registers.clone(),
+            notify_multiplier: 0,
+            device: Config(registers),
+            reset_limit: Duration::from_millis(500),
             function,
         })
     }
@@ -165,8 +185,11 @@ impl Transport {
     /// sides now use.
     pub fn negotiate(&self, wanted: u64) -> Result<u64, &'static str> {
         self.write8(DEVICE_STATUS, 0);
-        while self.read8(DEVICE_STATUS) != 0 {
-            core::hint::spin_loop();
+        if !poll(self.reset_limit, || self.read8(DEVICE_STATUS) == 0) {
+            // It may still write to its queues and buffers, which the caller
+            // gives to others.
+            self.function.disable_bus_master();
+            return Err("the device does not finish its reset");
         }
         self.write8(DEVICE_STATUS, STATUS_ACKNOWLEDGE);
         self.write8(DEVICE_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
