@@ -33,7 +33,7 @@ use crate::{
     poll::BY_RING,
     process::{
         acting_as, current,
-        work::{By, DropInTask, Expected, Work},
+        work::{self, By, DropInTask, Expected, Work},
         workers::{Class, Identity, Job, Withdrawal},
     },
     sched::{
@@ -153,6 +153,8 @@ pub struct Request {
     waits: AtomicU8,
     /// A ring has called it.
     is_echo: AtomicBool,
+    /// Its thread ends, so what it waits for calls the kernel's.
+    is_orphan: AtomicBool,
     body: IrqSpinLock<Option<Body>>,
     timer: IrqSpinLock<Option<TimerKey>>,
     _room: Option<Room>,
@@ -247,6 +249,7 @@ impl Request {
             state: AtomicU32::new(OWNED),
             waits: AtomicU8::new(Waits::Call as u8),
             is_echo: AtomicBool::new(false),
+            is_orphan: AtomicBool::new(false),
             body: IrqSpinLock::new(None),
             timer: IrqSpinLock::new(None),
             _room: room,
@@ -332,6 +335,9 @@ impl Request {
 
     /// Leaves the request, which the caller has, for its thread.
     fn leave(self: Arc<Self>) {
+        if self.is_orphan.load(Ordering::Relaxed) {
+            return work::orphan(self);
+        }
         let linked = IOSQE_IO_LINK | IOSQE_IO_HARDLINK | IOSQE_CQE_SKIP_SUCCESS;
         let is_transfer = self.waits_for(Waits::Disk);
         let nature = Nature {
@@ -410,8 +416,9 @@ impl Request {
             }
             // A timer that fired while we armed it set CALLED but could
             // not queue work while we owned the request. Defer it just
-            // as if it had fired after we let go.
-            if self.waits_for(Waits::Timer) && self.ring.has(IORING_SETUP_DEFER_TASKRUN) {
+            // as if it had fired after we let go: one that repeats often
+            // would keep us here for good.
+            if self.waits_for(Waits::Timer) {
                 return self.clone().leave();
             }
             body = self.take_body();
@@ -664,6 +671,11 @@ impl Expiry for Request {
 
 impl Work for Request {
     fn run(self: Arc<Self>, by: By) {
+        if by == By::Leaver && self.waits_for(Waits::Timer) && !self.is_called_off() {
+            // It may begin again, and so keep a thread that ends for good.
+            self.is_orphan.store(true, Ordering::Relaxed);
+            return work::orphan(self);
+        }
         let mut body = self.take_body();
         if let Some(outcome) = body.outcome.take() {
             return self.end(body, outcome, by != By::Kernel);

@@ -8,7 +8,8 @@
 //! through [`through`].
 //!
 //! What comes after the thread has ended goes to a kernel thread, which has
-//! none of that context and only says that the request is over.
+//! none of that context: it begins a timeout that repeats again, and only says
+//! of any other request that it is over.
 
 use alloc::{collections::VecDeque, sync::Arc};
 use core::{
@@ -27,6 +28,7 @@ use crate::{
     poll::{self, Head},
     sched::{self, Task, WaitQueue},
     sync::IrqSpinLock,
+    syscall::between_steps,
 };
 
 /// Who does a piece of work.
@@ -190,8 +192,22 @@ fn run_by(by: By) -> bool {
     }
     let work = queue.take();
     let some = !work.is_empty();
-    work.into_iter().for_each(|work| work.run(by));
+    run_each(work, by);
     some
+}
+
+/// Does all of `work`, and lets others run after each piece. A thread that is
+/// killed amid it begins nothing more. The caller holds no lock.
+pub fn run_each(work: impl IntoIterator<Item = Arc<dyn Work>>, mut by: By) {
+    for one in work {
+        one.run(by);
+        match by {
+            By::Owner if between_steps() == Err(Errno::EINTR) => by = By::Leaver,
+            By::Owner => {}
+            // It waits for no memory, as others may wait for what it has.
+            By::Leaver | By::Kernel => sched::reschedule_if_needed(),
+        }
+    }
 }
 
 /// Makes a call that waits, again each time that work interrupts it.
@@ -311,7 +327,7 @@ pub fn start_orphans() {
     STARTED.call_once(|| {
         let started = sched::spawn("orphaned_work", || loop {
             let work = ORPHANS.come.wait_until(|| ORPHANS.work.lock().pop_front());
-            work.run(By::Kernel);
+            run_each([work], By::Kernel);
         });
         if started.is_err() {
             kprintln!("Epitaph no memory for the thread of orphaned work");
