@@ -408,3 +408,26 @@ fn skips_an_orphan_file_without_entries() {
     );
     assert_clean(&dev.mem.bytes());
 }
+
+/// The journal that `craft` makes takes transactions, and e2fsck knows it.
+#[test]
+fn a_crafted_journal_works() {
+    use ext4::craft::{Builder, Options};
+    for block_size in [1024, 4096] {
+        let mut builder = Builder::new(Options {
+            block_size,
+            blocks: 4096,
+            ..Options::default()
+        });
+        builder.journal(1024);
+        let image = builder.finish();
+        rw::assert_clean(&image);
+        let mut rig = rw::Rig::mount(image);
+        let running = rig.fs.running_sequence();
+        assert!(running.is_some());
+        rig.create(2, b"new", ext4::NodeKind::Regular).unwrap();
+        rig.commit();
+        assert_eq!(rig.fs.committed_sequence(), running);
+        rw::assert_clean(&rw::e2fsck_replay(&rig.dev.bytes()));
+    }
+}
