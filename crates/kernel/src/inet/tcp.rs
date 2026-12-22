@@ -1789,6 +1789,7 @@ impl TcpSocket {
             let options = state.options;
             if let Phase::Connected(connection) = &mut state.phase {
                 let config = options.config(Path {
+                    v6: connection.remote().ip().is_ipv6(),
                     gateway: false,
                     hop_limit: connection
                         .remote()

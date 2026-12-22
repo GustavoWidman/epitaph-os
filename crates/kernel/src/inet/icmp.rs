@@ -38,7 +38,7 @@ use super::{
     settings,
     stats::Stat,
     udp::{copy_out, Inbox, Message, Received, RecvFlags, DEFAULT_BUFFER},
-    Arrival, Asked, Common, Family, Owner, Path, Queue, Seen, Sender,
+    Arrival, Asked, Common, Family, Owner, Path, Queue, Seen, Sender, TooLong,
 };
 use crate::{
     fs::nameless::socket_inode,
@@ -667,7 +667,7 @@ impl RawSocket {
         let v6 = self.family == Family::V6;
         let upper = quoted.payload_at - quoted.upper.len();
         let mut state = self.state.lock();
-        let discover = state.options.discover;
+        let discover = state.options.discovery(v6);
         let device = state.options.device;
         if state.local.is_some_and(|local| local != quoted.src) {
             return;
@@ -695,13 +695,13 @@ impl RawSocket {
         }
     }
 
-    /// The error of a datagram for `dst` that is too long for the `mtu` it has
-    /// to keep to, which goes on the error queue too.
+    /// The error of a datagram for `dst` that is `too_long`, which goes on the
+    /// error queue too.
     #[cold]
-    fn too_long(&self, dst: IpAddr, mtu: usize) -> Errno {
+    fn too_long(&self, dst: IpAddr, too_long: TooLong) -> Errno {
         let mut state = self.state.lock();
         let (errors, ear) = state.errors(self.family);
-        if errors.refuse(&ear, SocketAddr::new(dst, 0), mtu) {
+        if errors.refuse(&ear, SocketAddr::new(dst, 0), too_long) {
             let events = errors::events(&state.options);
             drop(state);
             self.head.notify(events);
@@ -866,12 +866,17 @@ impl RawSocket {
                     net::wire::ipv6::Header::parse(data, data.len()).map_err(|_| Errno::EINVAL)?;
                 let flow = self.flow(&options, Some(header.src.into()), header.dst.into());
                 let path = options.path(&self.net, flow)?;
-                if data.len() > options.mtu(&path) {
-                    return Err(self.too_long(dst, options.mtu(&path)));
+                // Nobody cuts what brings its own header.
+                let (mtu, whole) = (path.own_mtu, false);
+                if data.len() > mtu {
+                    return Err(self.too_long(dst, TooLong { mtu, whole }));
                 }
                 self.report()?;
                 let mut out = Queue::new(&self.net);
-                let sender = self.sender(&options, &path, seen);
+                let sender = Sender {
+                    cuts6: 0,
+                    ..self.sender(&options, &path, seen)
+                };
                 out.send_from(Packet::from_wire(Bytes::copy_from(data)), sender);
                 out.send()?;
                 return Ok(data.len());
@@ -891,9 +896,10 @@ impl RawSocket {
             return Err(Errno::EMSGSIZE);
         }
         let header_len = if dst.is_ipv6() { 40 } else { 20 };
+        let heeds = self.is_icmp() || self.protocol == RAW_PROTOCOL;
         let whole = options
-            .forbids_cutting(&path, header_len + data.len())
-            .map_err(|mtu| self.too_long(dst, mtu))?;
+            .forbids_cutting(&path, header_len + data.len(), heeds)
+            .map_err(|too_long| self.too_long(dst, too_long))?;
         if self.ping {
             self.report()?;
         }
@@ -964,8 +970,9 @@ impl RawSocket {
         if path.broadcast && !options.broadcast {
             return Err(Errno::EACCES);
         }
-        if path.local.is_none() && data.len() > options.mtu(&path) {
-            return Err(self.too_long(dst.into(), options.mtu(&path)));
+        let (mtu, whole) = (options.mtu(&path), false);
+        if path.local.is_none() && data.len() > mtu {
+            return Err(self.too_long(dst.into(), TooLong { mtu, whole }));
         }
         self.report()?;
         if head[12..16] == [0; 4] {
@@ -994,8 +1001,17 @@ impl RawSocket {
         nonblocking: bool,
         sink: &mut dyn FnMut(&[u8]) -> Result<usize, Errno>,
     ) -> Result<Received, Errno> {
-        let take = || -> Option<Result<Message, Errno>> {
+        let mut path_mtu = None;
+        let mut take = || -> Option<Result<Option<Message>, Errno>> {
             let mut state = self.state.lock();
+            let tells = state.options.tells;
+            path_mtu = match self.ping {
+                true => None,
+                false => state.errors.take_path(tells),
+            };
+            if path_mtu.is_some() {
+                return Some(Ok(None));
+            }
             if let Some(error) = state.errors.pending.take() {
                 return Some(Err(error));
             }
@@ -1005,7 +1021,7 @@ impl RawSocket {
                 .options
                 .stamps
                 .read(&mut state.last, message.arrival.at);
-            Some(Ok(message))
+            Some(Ok(Some(message)))
         };
         let message = match take() {
             Some(result) => result?,
@@ -1019,12 +1035,16 @@ impl RawSocket {
                     .ok_or(Errno::EAGAIN)??
             }
         };
+        let Some(message) = message else {
+            return Ok(Received::nothing(path_mtu));
+        };
         let copied = copy_out(&message.data, max, sink)?;
         Ok(Received {
             from: Some(message.from),
             arrival: Some(message.arrival),
             copied,
             length: message.data.len(),
+            path_mtu: None,
         })
     }
 
