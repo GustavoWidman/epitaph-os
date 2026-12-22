@@ -31,14 +31,15 @@ pub use probe::probe;
 static DEVICES: IrqSpinLock<Vec<Arc<Device>>> = IrqSpinLock::new(Vec::new());
 
 /// Waits until `done` holds, which its result says, but no longer than `limit`.
-/// Spins for the moment hardware usually takes, then sleeps between looks.
+/// Spins for the moment hardware usually takes, then sleeps between looks. The
+/// last look comes after the limit, however long the CPU stood still before.
 pub fn poll(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
     let start = time::now();
     loop {
+        let waited = time::now().saturating_duration_since(start);
         if done() {
             return true;
         }
-        let waited = time::now().saturating_duration_since(start);
         if waited > limit {
             return false;
         }
