@@ -11,8 +11,14 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# The branches `measure/*` have one run at a time between them, in the order they
+# came, which leaves runners free for the others. GitHub refuses `max` where it
+# also cancels, and it runs a pull request from such a branch as one.
 concurrency:
-  group: check-${{ github.event.pull_request.number || github.ref }}
+  group: >-
+    ${{ startsWith(github.ref, 'refs/heads/measure/') && 'check-measure'
+    || format('check-{0}', github.event.pull_request.number || github.ref) }}
+  queue: ${{ startsWith(github.ref, 'refs/heads/measure/') && 'max' || 'single' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:

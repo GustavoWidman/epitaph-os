@@ -1,0 +1,59 @@
+# What a branch `measure/<name>` copies to .github/workflows/measure.yml to
+# measure something on GitHub's runners. It may change the matrix, the steps,
+# their environment and `timeout-minutes`, but not `concurrency`,
+# `max-parallel` or `continue-on-error`: all such branches share them, so that
+# the checks of pull requests, `main` and releases find free runners.
+name: measure
+
+on:
+  push:
+    branches: ["measure/**"]
+
+# One run at a time, in the order they came.
+concurrency:
+  group: measure
+  queue: max
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+defaults:
+  run:
+    shell: nix develop --inputs-from . /tmp/shell --command bash -euo pipefail {0}
+
+jobs:
+  measure:
+    name: ${{ matrix.arch }} (${{ matrix.part }})
+    runs-on: ubuntu-24.04
+    # One part that fails says nothing of the others.
+    continue-on-error: true
+    # The branches behind this one wait for as long.
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        arch: [x86_64, aarch64]
+        part: [1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with:
+          # The builds of a job of check.yml.
+          cache: ${{ matrix.arch }}-initramfs-1
+      - name: Measure
+        env:
+          EPITAPH_SHARED_HOST: "1"
+          EPITAPH_TIMEOUT_SCALE: "4"
+        run: cargo xtask test user::bench --release --arch ${{ matrix.arch }} --kernel epitaph
+      - name: Keep the boot logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: measured-${{ matrix.arch }}-${{ matrix.part }}
+          path: build/test-logs/
+          if-no-files-found: ignore
