@@ -153,3 +153,43 @@ fn each_user_has_limits_of_its_own() {
     instances.pop();
     instance(6);
 }
+
+#[test]
+fn unread_events_take_a_bounded_share_of_memory() {
+    let world = World::new();
+    world.mkdir("/dir").unwrap();
+    let dir = world.lookup("/dir").unwrap();
+    let watching = |user| {
+        let instance = instance(user);
+        instance.watch(&dir, WatchMask::IN_CREATE).unwrap();
+        instance
+    };
+    // The names differ, or the events would be one.
+    let make = |events: usize| {
+        for number in 0..events {
+            let name = format!("{number:0255}");
+            let created = WatchMask::IN_CREATE;
+            vfs::inotify::entry(&**dir.inode(), created, name.as_bytes());
+        }
+    };
+    let queued = LIMITS.queued_events.load(Ordering::Relaxed) as usize;
+    let event = size_of::<InotifyEvent>() + 256;
+    let many: Vec<_> = (0..20).map(|_| watching(60)).collect();
+    let other = watching(61);
+    make(queued);
+    assert_eq!(other.pending(), queued * event, "a limit of its own");
+    let held = |instance: &Instance| instance.pending() / event;
+    let all: usize = many.iter().map(held).sum();
+    assert!(all < 20 * queued && all * 256 < 80 << 20, "{all} events");
+    let late = watching(60);
+    make(1000);
+    assert!(late.pending() > 0, "the others left it nothing");
+    let full = events(&many[0]);
+    assert_eq!(full.last().unwrap().1, WatchMask::IN_Q_OVERFLOW);
+
+    // What is read and what goes with its instance makes room.
+    drop(many);
+    events(&late);
+    make(queued);
+    assert_eq!(late.pending(), queued * event);
+}
