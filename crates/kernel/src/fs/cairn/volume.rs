@@ -25,6 +25,7 @@ pub(super) struct Shelf {
     volume: RwLock<Volume<Disk>>,
     available: AtomicU64,
     held: AtomicUsize,
+    unsent: AtomicUsize,
     /// Whether the volume takes no more changes.
     failed: AtomicBool,
     /// The room promised to dirty pages that have no blocks yet, so that a
@@ -38,6 +39,7 @@ impl Shelf {
         Self {
             available: AtomicU64::new(volume.usage().available as u64),
             held: AtomicUsize::new(volume.held()),
+            unsent: AtomicUsize::new(volume.unsent()),
             failed: AtomicBool::new(volume.has_failed()),
             volume: RwLock::new(volume),
             promised: SpinLock::new(Promise::default()),
@@ -94,6 +96,11 @@ impl Shelf {
         self.failed.load(Ordering::Acquire)
     }
 
+    /// Bytes that a checkpoint would have to send to blocks of files.
+    pub(super) fn unsent(&self) -> usize {
+        self.unsent.load(Ordering::Acquire)
+    }
+
     /// Whether the volume holds more in memory than a sixty-fourth of it.
     pub(super) fn holds_much(&self) -> bool {
         let share = (mm::stats().total_bytes / 64) as usize;
@@ -125,6 +132,8 @@ impl Drop for Writer<'_> {
         let available = self.volume.usage().available as u64;
         self.shelf.available.store(available, Ordering::Release);
         self.shelf.held.store(self.volume.held(), Ordering::Release);
+        let unsent = self.volume.unsent();
+        self.shelf.unsent.store(unsent, Ordering::Release);
         if self.volume.has_failed() {
             self.shelf.failed.store(true, Ordering::Release);
         }
