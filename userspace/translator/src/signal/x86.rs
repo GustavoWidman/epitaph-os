@@ -50,6 +50,10 @@ pub(super) fn push(s: &mut State, d: &Delivery) -> Option<()> {
     }
     m.cs = 0x33;
     m.ss = 0x2b;
+    // SAFETY: only this thread writes its last exception.
+    let trap = unsafe { (*Thread::current()).trap };
+    m.err = trap.error;
+    m.trapno = trap.number;
     m.oldmask = d.mask;
     m.cr2 = fault_address(d);
     m.fpstate = fp;

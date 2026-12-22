@@ -26,6 +26,9 @@ static unsigned char from[8192] __attribute__((aligned(4096)));
 static unsigned char to[8192] __attribute__((aligned(4096)));
 extern int mprotect(void *, word, int);
 static volatile int resumed, protection, divides;
+// The exception and its error code. A child whose jump faults expects these.
+static volatile word error, number, fetching;
+enum { TRAP = 5, PRESENT = 1, WRITE = 2, USER = 4, FETCH = 16, PAGE_FAULT = 14 };
 #endif
 enum { ILL = 4, FPE = 8, SEGV = 11, ALRM = 14, USR1 = 10, ONSTACK = 0x08000000, SIGINFO = 4 };
 
@@ -34,6 +37,11 @@ static void receive(int sig, void *info, void *uc) {
     if (*(int *)info != sig) _exit(22);
     word *frame = uc;
 #ifdef __x86_64__
+    error = frame[24];
+    number = frame[25];
+    if (fetching)
+        _exit(sig != SEGV || number != PAGE_FAULT || error != fetching ||
+              ((int *)info)[2] != 1 + (int)(error & PRESENT) || ((word *)info)[2] != frame[21]);
     if (sig == FPE) {
         // The exception precedes both quotient and remainder writes.
         if (((int *)info)[2]!=1 || ((word *)info)[2]!=frame[21] ||
@@ -44,7 +52,7 @@ static void receive(int sig, void *info, void *uc) {
         return;
     }
     if (protection) {
-        if (sig != SEGV || ((int *)info)[2] != 128 || ((word *)info)[2]) _exit(30);
+        if (sig != SEGV || ((int *)info)[2] != 128 || ((word *)info)[2] || number != 13) _exit(30);
         _exit(0);
     }
     // REP MOVSB must resume with precisely the bytes before the
@@ -102,6 +110,18 @@ int main(int argc, char **argv) {
         word low=1UL<<63, high=~0UL;
         __asm__ volatile("idivq %%rcx" : "+a"(low), "+d"(high) : "c"(divisor) : "memory","cc");
         if (divides!=(int)n+1 || low!=(1UL<<63) || high!=~0UL) return 38;
+        if (number || error) return 39;
+    }
+    for (int present = 0; present < 2; present++) {
+        void (*target)(void) = (void (*)(void))(present ? (word)from : 4096);
+        from[0] = 1;
+        child = fork();
+        if (child == 0) {
+            fetching = USER | FETCH | present;
+            target();
+            _exit(31);
+        }
+        if (child < 0 || waitpid(child,&status,0) != child || status) return 40+present;
     }
     if (argc > 1) {
         word gs, magic = 0x12345678, readback;
@@ -128,8 +148,15 @@ int main(int argc, char **argv) {
 #ifdef __x86_64__
 #define FAULT(op) __asm__ volatile("mov $125, %%eax; movq %%rax, %%xmm0; xor %%eax, %%eax; " op "; movq %%xmm0, %1" : "=a"(value), "=r"(vector) :: "xmm0", "memory", "cc")
     FAULT("ud2");
-    if (value != 42 || vector != 126 || count != 2) return 3;
+    if (value != 42 || vector != 126 || count != 2 || number != 6 || error) return 3;
+    FAULT("mov %%rax, (%%rax)");
+    if (value != 42 || number != PAGE_FAULT || error != (USER | WRITE)) return 42;
+    if (sigaction(TRAP, &action, 0)) return 43;
+    __asm__ volatile("int3");
+    if (number != 3 || error) return 44;
+    count = 2;
     FAULT("mov (%%rax), %%rax");
+    if (number != PAGE_FAULT || error != USER) return 45;
 #else
 #define FAULT(op) __asm__ volatile("mov x0, #125; fmov d0, x0; mov x0, #0; " op "; mov %0, x0; fmov %1, d0" : "=r"(value), "=r"(vector) :: "x0","v0","memory")
     FAULT(".inst 0");
@@ -150,10 +177,13 @@ int main(int argc, char **argv) {
     if (read(fds[0], &byte, 1) != -1 || *__errno_location() != 4 || count != 5) return 8;
 #ifdef __x86_64__
     for (word i = 0; i < sizeof(from); i++) from[i] = 1 + (i & 127);
+    // The page has to be there, so that the fault is one of its protection.
+    *(volatile unsigned char *)(to + 4096) = 0;
     if (mprotect(to + 4096, 4096, 1)) return 9;
     unsigned char *src = from, *dst = to;
     word remaining = sizeof(from);
     __asm__ volatile("rep movsb" : "+S"(src), "+D"(dst), "+c"(remaining) :: "memory");
+    if (number != PAGE_FAULT || error != (USER | WRITE | PRESENT)) return 46;
     if (resumed != 1 || remaining || src != from + sizeof(from) || dst != to + sizeof(to)) return 10;
     for (word i = 0; i < sizeof(from); i++) if (to[i] != from[i]) return 11;
 #endif

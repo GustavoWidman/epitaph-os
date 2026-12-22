@@ -24,7 +24,7 @@ mod thread;
 mod vdso;
 
 use abi::Personality;
-use thread::Thread;
+use thread::{Thread, Trap};
 use translate::{Arch, Exit};
 
 epitaph::native!();
@@ -45,6 +45,9 @@ const SP: usize = match GUEST {
     Arch::Arm => 31,
     Arch::X86 => 4,
 };
+
+const SEGV_MAPERR: i32 = 1;
+const SEGV_ACCERR: i32 = 2;
 
 #[panic_handler]
 fn panic(message: &core::panic::PanicInfo<'_>) -> ! {
@@ -105,7 +108,16 @@ extern "C" fn resume(thread: &mut Thread) -> ! {
         let exit = match dispatch::execute(s, &thread.lookup, &thread.epoch) {
             Ok(exit) => exit,
             Err(signo) => {
-                signal::deliver(s, Some(&signal::fault(signo, s.pc)));
+                let mut info = signal::fault(signo, s.pc);
+                thread.trap = if signo == 11 {
+                    // The page can be there without holding code.
+                    let present = access::value::<u8>(s.pc).is_some();
+                    info.si_code = if present { SEGV_ACCERR } else { SEGV_MAPERR };
+                    Trap::fetch(present)
+                } else {
+                    Trap::INVALID
+                };
+                signal::deliver(s, Some(&info));
                 continue;
             }
         };
@@ -114,6 +126,7 @@ extern "C" fn resume(thread: &mut Thread) -> ! {
             Exit::Breakpoint => {
                 let mut trap = signal::fault(5, 0);
                 trap.si_code = 128; // SI_KERNEL
+                thread.trap = Trap::BREAKPOINT;
                 signal::deliver(s, Some(&trap));
             }
             Exit::Counter(register) => {
@@ -137,6 +150,7 @@ extern "C" fn resume(thread: &mut Thread) -> ! {
             Exit::Divide(d) => {
                 if d.complete(s).is_none() {
                     dispatch::divide(s.pc);
+                    thread.trap = Trap::DIVIDE;
                     signal::deliver(s, Some(&signal::fault(8, s.pc)))
                 }
             }
