@@ -130,9 +130,8 @@ impl Directory {
         meta: &Metadata,
         now: u64,
     ) -> io::Result<()> {
-        let text = fs::read_to_string("/proc/sys/kernel/random/uuid")?;
-        let uuid = Id::uuid(text.trim()).ok_or(io::ErrorKind::InvalidData)?;
-        let suffix = u64::from_le_bytes(uuid.bytes()[..8].try_into().unwrap());
+        let id = crate::disk::random_id()?;
+        let suffix = u64::from_le_bytes(id.bytes()[..8].try_into().unwrap());
         let to = format!("{}@{now:016x}-{suffix:016x}.journal~", target.stem());
         self.move_file(name, meta, &to)
     }

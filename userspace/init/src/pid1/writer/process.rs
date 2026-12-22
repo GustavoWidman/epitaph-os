@@ -90,7 +90,7 @@ fn detach(socket: i32) -> io::Result<OwnedFd> {
 }
 
 /// Once config and the store are open, confine further file access to the
-/// active machine directory and the kernel's UUID generator.
+/// active machine directory.
 fn confine(machine: Id, enabled: bool, persistent: bool) -> io::Result<()> {
     // SAFETY: keep no_new_privs even when Landlock is unavailable.
     sys::check(unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) })?;
@@ -151,10 +151,6 @@ fn restrict_files(machine: Id, enabled: bool, persistent: bool) -> io::Result<()
             allow(&format!("/var/log/journal/{machine}"), files)?;
             allow("/run/systemd/journal", Fs::LANDLOCK_ACCESS_FS_REMOVE_FILE)?;
         }
-        allow(
-            "/proc/sys/kernel/random/uuid",
-            Fs::LANDLOCK_ACCESS_FS_READ_FILE,
-        )?;
     }
     // SAFETY: the calling child irreversibly restricts itself.
     unsafe {
