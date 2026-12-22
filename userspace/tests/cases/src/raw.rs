@@ -51,6 +51,7 @@ numbers! {
     dup3 292 24
     epoll_create1 291 20
     epoll_ctl 233 21
+    epoll_pwait 281 22
     epoll_pwait2 441 441
     eventfd2 290 19
     execve 59 221

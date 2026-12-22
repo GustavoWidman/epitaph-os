@@ -252,6 +252,6 @@ impl Default for Watchers {
     }
 }
 
-fn address_of(watcher: &Arc<dyn Watcher>) -> usize {
+pub(crate) fn address_of(watcher: &Arc<dyn Watcher>) -> usize {
     Arc::as_ptr(watcher).cast::<()>() as usize
 }

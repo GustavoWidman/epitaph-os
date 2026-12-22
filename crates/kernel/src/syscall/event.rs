@@ -60,7 +60,7 @@ pub fn epoll_create1(flags: u32) -> Result {
     if flags & !EventFlags::EPOLL_CLOEXEC.0 != 0 {
         return Err(Errno::EINVAL);
     }
-    install(Epoll::new(), false, flags != 0)
+    install(Epoll::new(process::cred().uid), false, flags != 0)
 }
 
 pub fn epoll_ctl(personality: Personality, epfd: i32, op: u32, fd: i32, event: u64) -> Result {

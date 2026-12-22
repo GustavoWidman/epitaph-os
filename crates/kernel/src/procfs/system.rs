@@ -21,7 +21,7 @@ use crate::profile;
 use crate::{
     aio, block,
     cgroup::{self, memory},
-    fatal,
+    epoll, fatal,
     fs::{self, caches, devpts},
     inet::{self, netfilter},
     ipc::proc as ipc,
@@ -557,6 +557,7 @@ static SYS_FS: Table = Table {
             "file-nr",
             Entry::File(|| format!("{}\t0\t{FILE_MAX}\n", vfs::OpenFile::allocated())),
         ),
+        ("epoll", Entry::Dir(&SYS_FS_EPOLL)),
         ("inotify", Entry::Dir(&SYS_FS_INOTIFY)),
         (
             "lease-break-time",
@@ -645,6 +646,24 @@ static SYS_FS: Table = Table {
             ),
         ),
     ],
+};
+
+static SYS_FS_EPOLL: Table = Table {
+    id: 24,
+    entries: &[(
+        "max_user_watches",
+        Entry::Control(
+            || line(epoll::MAX_INTERESTS.load(Ordering::Relaxed)),
+            |text| {
+                let number = core::str::from_utf8(text.trim_ascii()).ok();
+                let number = number.and_then(|number| number.parse::<i64>().ok());
+                let number = number.and_then(|number| u64::try_from(number).ok());
+                let number = number.ok_or(abi::Errno::EINVAL)?;
+                epoll::MAX_INTERESTS.store(number, Ordering::Relaxed);
+                Ok(())
+            },
+        ),
+    )],
 };
 
 static SYS_FS_INOTIFY: Table = Table {
