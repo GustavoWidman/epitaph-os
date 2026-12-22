@@ -1292,3 +1292,16 @@ fn a_unit_that_comes_up_by_itself_asks_for_what_it_wants_politely() {
         assert_eq!(world.state("b.service"), expected, "{dep}");
     }
 }
+
+#[test]
+fn a_restart_says_that_the_unit_stopped_if_it_ran() {
+    let mut world = World::new(&[("a.service", DAEMON)]);
+    let restart = |world: &mut World| {
+        world.request(Request::Restart, "a.service", JobMode::Replace);
+    };
+    restart(&mut world);
+    assert!(world.logged("a.service: started a.service"));
+    assert!(!world.logged("a.service: stopped a.service"));
+    restart(&mut world);
+    assert!(world.logged("a.service: stopped a.service"));
+}

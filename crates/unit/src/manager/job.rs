@@ -518,6 +518,11 @@ impl<F: Files> Manager<F> {
             }
             JobKind::Stop | JobKind::Restart => {
                 if after.is_down() {
+                    // The job goes on as a start, whose end has its own message.
+                    if job.kind == JobKind::Restart {
+                        let described = self.units[unit].unit.description.clone();
+                        self.log_unit(unit, 6, format!("stopped {described}"));
+                    }
                     self.finish_job(id, JobResult::Done);
                 } else if after != Active::Deactivating {
                     self.finish_job(id, JobResult::Failed);
