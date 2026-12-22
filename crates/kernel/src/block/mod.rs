@@ -459,13 +459,31 @@ impl BlockDevice {
     /// them together. A disk that cannot zero a range on its own is sent the
     /// zeros.
     pub fn erase(&self, op: Op, runs: impl IntoIterator<Item = (u64, u64)>) -> Result<(), Errno> {
+        if op == Op::WriteZeroes && !self.disk.features().write_zeroes {
+            return runs
+                .into_iter()
+                .try_for_each(|(sector, sectors)| self.write_zeros(sector, sectors));
+        }
+        self.erasure(op, runs)?.submit().wait()
+    }
+
+    /// Starts to discard the sectors of `runs`, each a start and a length.
+    /// Nobody may write to them before the completion.
+    pub fn discard(
+        &self,
+        runs: impl IntoIterator<Item = (u64, u64)>,
+    ) -> Result<Arc<Completion>, Errno> {
+        Ok(self.erasure(Op::Discard, runs)?.submit())
+    }
+
+    /// The requests that erase the sectors of `runs`.
+    fn erasure(
+        &self,
+        op: Op,
+        runs: impl IntoIterator<Item = (u64, u64)>,
+    ) -> Result<Batch<'_>, Errno> {
         let most = match op {
             Op::Discard => self.disk.limits.max_discard_sectors,
-            Op::WriteZeroes if !self.disk.features().write_zeroes => {
-                return runs
-                    .into_iter()
-                    .try_for_each(|(sector, sectors)| self.write_zeros(sector, sectors))
-            }
             Op::WriteZeroes => self.disk.limits.max_write_zeroes_sectors,
             _ => return Err(Errno::EINVAL),
         };
@@ -483,7 +501,7 @@ impl BlockDevice {
                 at += len;
             }
         }
-        batch.submit().wait()
+        Ok(batch)
     }
 
     /// How many of the sectors from `at` to `end` the next request of `op`
