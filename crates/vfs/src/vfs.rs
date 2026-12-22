@@ -662,6 +662,9 @@ impl Vfs {
             if parent.trailing_slash {
                 return Err(Errno::EISDIR);
             }
+            if flags.contains(OpenFlags::O_EXCL) {
+                parent.dir.inode().will_name(name);
+            }
             match walk.step(&parent.dir, name) {
                 Ok(_) if flags.contains(OpenFlags::O_EXCL) => return Err(Errno::EEXIST),
                 Ok(existing) if existing.file_type() == FileType::Symlink => {
@@ -777,6 +780,7 @@ impl Vfs {
         let Last::Name(name) = parent.last else {
             return Err(Errno::EEXIST);
         };
+        parent.dir.inode().will_name(&name);
         match self.walk(caller).step(&parent.dir, &name) {
             Ok(_) => return Err(Errno::EEXIST),
             Err(Errno::ENOENT) => {}
@@ -1048,6 +1052,7 @@ impl Vfs {
         if old.dir.read_only() {
             return Err(Errno::EROFS);
         }
+        new.dir.inode().will_name(new_name);
         let walk = self.walk(caller);
         let changing = old.dir.start_change()?;
         // What fails here fails again below, in the order errors have.

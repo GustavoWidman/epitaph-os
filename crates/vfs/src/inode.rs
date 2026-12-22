@@ -1116,6 +1116,11 @@ pub trait Inode: Any + Send + Sync {
         Err(Errno::ENOTDIR)
     }
 
+    /// Somebody is about to make the entry `name` or to replace it, so the
+    /// next [`Inode::lookup`] of it must not go by what is remembered of an
+    /// entry that somebody else may have taken away.
+    fn will_name(&self, _name: &[u8]) {}
+
     /// Creates the regular file `name` and opens it with `flags`, which a
     /// filesystem may do in one step.
     fn create_open(&self, name: &[u8], node: NewNode<'_>, _flags: OpenFlags) -> Result<Created> {
