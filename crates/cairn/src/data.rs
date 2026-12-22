@@ -484,7 +484,7 @@ impl<D: Device> Volume<D> {
             Key(id, EXTENT, first as u64),
             Key(id, EXTENT, end as u64 - 1),
         );
-        for (&key, value) in self.tree.range(low, high) {
+        for (key, value) in self.tree.range(low, high) {
             let e = Extent::parse(value)?;
             self.space.validate(e.block, e.count() as u32)?;
             let at = key.2 as usize;
@@ -666,7 +666,7 @@ impl<D: Device> Volume<D> {
         }
         let extents = |fs: &Self, low: usize| {
             let (low, high) = (Key(id, EXTENT, low as u64), Key(id, EXTENT, last as u64));
-            let block = |(key, _): (&Key, _)| key.2 as usize;
+            let block = |(key, _): (Key, _)| key.2 as usize;
             fs.tree.range(low, high).nth(STEP).map(block)
         };
         let mut start = first;
@@ -719,7 +719,7 @@ impl<D: Device> Volume<D> {
                     let run = self.cache_run(block, data, 4, 0, replay);
                     let v = self.descriptor(block, &run[4..])?;
                     key.1 = EXTENT;
-                    self.tree.set(key, Some(v))?;
+                    self.tree.set(key, Some(&v))?;
                     continue;
                 }
                 NEW => {
@@ -758,7 +758,7 @@ impl<D: Device> Volume<D> {
                 INODE => self.next = self.next.max(key.0.checked_add(1).ok_or(Error::Corrupt)?),
                 _ => {}
             }
-            self.tree.set(key, value)?;
+            self.tree.set(key, value.as_deref())?;
         }
         Ok(())
     }

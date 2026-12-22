@@ -58,7 +58,7 @@ impl State {
     }
 }
 
-pub(super) struct Rng(pub u64);
+pub struct Rng(pub u64);
 
 impl Rng {
     pub fn below(&mut self, n: usize) -> usize {

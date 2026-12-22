@@ -735,7 +735,7 @@ fn colliding_names_survive_replay_and_removal() -> Result<()> {
 
 mod damage;
 mod objects;
-mod power;
+pub mod power;
 mod trim;
 
 #[test]

@@ -2,40 +2,26 @@
 //! Checkpoints reuse clean leaves and pack the separator levels bottom up.
 
 use super::*;
+pub(super) use leaf::SPLIT;
+use leaf::{Leaf, MOST_LEFT};
 
 pub(super) const NODE_BLOCKS: u32 = 4;
 pub(super) const MAX_DEPTH: u8 = 8;
 pub(super) const NODE: usize = NODE_BLOCKS as usize * BLOCK;
 const KEY: usize = 8 + 1 + 8;
 pub(super) const ITEM_HEADER: usize = KEY + 4;
-// The first split after the midpoint must leave both halves within a node.
 pub(super) const MAX_VALUE: usize = BLOCK;
-const HEADER: usize = 5; // level, length
+pub(super) const HEADER: usize = 5; // level, length
 const POINTER: usize = 16; // block, checksum, generation
 const FANOUT: usize = (NODE - HEADER) / (KEY + POINTER);
 /// How many nodes a mount reads at once, 1 MiB.
 const READ: usize = 64;
-/// The bytes of items that a leaf takes at least between two splits.
-///
-/// A leaf splits at the first item that starts in its second half. With the
-/// largest item, of `LARGEST` bytes, just added to a full leaf, the left part
-/// has less than `(NODE - HEADER + LARGEST) / 2 + LARGEST` bytes, and the
-/// right part has less than that. This is what is left up to a full leaf. So
-/// items with `n` bytes in all that go to one leaf, and to those that come of
-/// it, split `1 + n / SPLIT` times at most, the first time for what was there
-/// before. One item alone never makes more than one leaf.
-pub(super) const SPLIT: usize = (NODE - HEADER - LARGEST) / 2 - LARGEST;
-const LARGEST: usize = ITEM_HEADER + MAX_VALUE;
 
-/// The memory that a leaf with `items` items of `bytes` bytes takes, by an
-/// allocator that rounds sizes up to the next quarter of a power of two. The
-/// rest is what the maps have for each item and leaf at the fill they
-/// usually have.
-fn memory(items: usize, bytes: usize) -> usize {
-    items * ITEM_MEMORY + bytes / 4 * 5 + 1024
+/// About how much memory an item with a value of `bytes` bytes comes to in a
+/// tree that grows. Splits leave leaves about half full at worst.
+pub(super) const fn memory(bytes: usize) -> usize {
+    2 * (ITEM_HEADER + bytes) + 8
 }
-/// See [`memory`].
-pub(super) const ITEM_MEMORY: usize = 152;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(super) struct Key(pub u64, pub u8, pub u64);
@@ -79,19 +65,6 @@ impl Pointer {
 }
 
 #[derive(Default)]
-pub(super) struct Leaf {
-    items: BTreeMap<Key, Vec<u8>>,
-    bytes: usize,
-    saved: Option<Pointer>,
-}
-
-impl Leaf {
-    fn memory(&self) -> usize {
-        memory(self.items.len(), self.bytes)
-    }
-}
-
-#[derive(Default)]
 pub(super) struct Tree {
     leaves: BTreeMap<Key, Leaf>,
     /// About how much memory all leaves take.
@@ -121,7 +94,7 @@ impl Tree {
     /// How many leaves come at most when items with `bytes` in all go to
     /// `range`. One with room for all of them does not split. See [`SPLIT`].
     pub fn splits(&self, range: (Key, Key), bytes: usize) -> usize {
-        let is_short = |leaf: &&Leaf| HEADER + leaf.bytes + bytes > NODE;
+        let is_short = |leaf: &&Leaf| HEADER + leaf.bytes() + bytes > NODE;
         match self.under(range).filter(is_short).count() {
             0 => 0,
             full => full + bytes / SPLIT,
@@ -165,11 +138,9 @@ impl Tree {
         self.changed != 0
     }
 
-    pub fn range(&self, low: Key, high: Key) -> impl Iterator<Item = (&Key, &Vec<u8>)> {
-        let first = self.lower(low);
-        self.leaves
-            .range(first..=high)
-            .flat_map(move |(_, leaf)| leaf.items.range(low..=high))
+    pub fn range(&self, low: Key, high: Key) -> impl Iterator<Item = (Key, &[u8])> {
+        self.under((low, high))
+            .flat_map(move |leaf| leaf.within(low, high))
     }
 
     fn lower(&self, key: Key) -> Key {
@@ -181,21 +152,17 @@ impl Tree {
 
     pub fn floor(&self, key: Key) -> Option<(Key, &[u8])> {
         self.leaves.range(..=key).rev().find_map(|(_, leaf)| {
-            leaf.items
-                .range(..=key)
-                .next_back()
-                .map(|(&k, v)| (k, v.as_slice()))
+            let slot = match leaf.find(key) {
+                Ok(slot) => slot,
+                Err(slot) => slot.checked_sub(1)?,
+            };
+            Some(leaf.item(slot))
         })
     }
 
     pub fn get(&self, key: Key) -> Option<&[u8]> {
-        self.leaves
-            .range(..=key)
-            .next_back()?
-            .1
-            .items
-            .get(&key)
-            .map(Vec::as_slice)
+        let (_, leaf) = self.leaves.range(..=key).next_back()?;
+        leaf.find(key).ok().map(|slot| leaf.item(slot).1)
     }
 
     // A checksum update changes neither the key nor the length of the item.
@@ -205,18 +172,18 @@ impl Tree {
             .range_mut(..=key)
             .next_back()
             .ok_or(Error::Corrupt)?;
-        let value = leaf.items.get_mut(&key).ok_or(Error::Corrupt)?;
+        let slot = leaf.find(key).map_err(|_| Error::Corrupt)?;
         if let Some(ptr) = leaf.saved.take() {
             self.obsolete.push(ptr.0);
             self.changed += 1;
         }
         #[cfg(test)]
         self.replaced.push(key);
-        Ok(value)
+        Ok(leaf.value_mut(slot))
     }
 
-    pub fn set(&mut self, key: Key, value: Option<Vec<u8>>) -> Result<()> {
-        if value.as_ref().is_some_and(|v| v.len() > MAX_VALUE) {
+    pub fn set(&mut self, key: Key, value: Option<&[u8]>) -> Result<()> {
+        if value.is_some_and(|v| v.len() > MAX_VALUE) {
             return Err(Error::Corrupt);
         }
         let low = self.lower(key);
@@ -231,42 +198,28 @@ impl Tree {
             self.obsolete.push(ptr.0);
             self.changed += 1;
         }
-        if let Some(old) = leaf.items.remove(&key) {
-            #[cfg(test)]
+        let found = leaf.find(key);
+        #[cfg(test)]
+        if found.is_ok() {
             self.replaced.push(key);
-            leaf.bytes -= ITEM_HEADER + old.len();
         }
-        if let Some(v) = value {
-            leaf.bytes += ITEM_HEADER + v.len();
-            leaf.items.insert(key, v);
-        }
-        self.memory += leaf.memory();
-        if leaf.items.is_empty() && low != Key::default() {
-            self.memory -= leaf.memory();
+        let right = match (value, found) {
+            (Some(value), _) => leaf.set(found, key, value),
+            (None, Ok(slot)) => {
+                leaf.remove(slot);
+                None
+            }
+            (None, Err(_)) => None,
+        };
+        if leaf.is_empty() && low != Key::default() {
             self.leaves.remove(&low);
             self.changed -= 1;
-        } else if leaf.bytes + HEADER > NODE {
-            let mut left = 0;
-            let (&split, _) = leaf
-                .items
-                .iter()
-                .find(|(_, v)| {
-                    if left >= leaf.bytes / 2 {
-                        return true;
-                    }
-                    left += ITEM_HEADER + v.len();
-                    false
-                })
-                .ok_or(Error::Corrupt)?;
-            let right = Leaf {
-                items: leaf.items.split_off(&split),
-                bytes: leaf.bytes - left,
-                saved: None,
-            };
-            self.memory -= memory(leaf.items.len() + right.items.len(), leaf.bytes);
-            leaf.bytes = left;
-            self.memory += leaf.memory() + right.memory();
-            self.leaves.insert(split, right);
+            return Ok(());
+        }
+        self.memory += leaf.memory();
+        if let Some(right) = right {
+            self.memory += right.memory();
+            self.leaves.insert(right.key(0), right);
             self.changed += 1;
         }
         Ok(())
@@ -275,7 +228,7 @@ impl Tree {
     pub(super) fn has_empty_first(&self) -> bool {
         self.leaves
             .first_key_value()
-            .is_some_and(|(_, leaf)| leaf.bytes == 0)
+            .is_some_and(|(_, leaf)| leaf.is_empty())
     }
 
     /// Gives the place of a first leaf without items to the next one. The
@@ -296,15 +249,19 @@ impl Tree {
         }
     }
 
-    /// Joins leaves that lost most of their items with a neighbour. It is
-    /// written anyway, so one node takes the place of two.
+    /// Joins leaves that changed and are less than half full with a
+    /// neighbour, if both together are no larger than what a split leaves,
+    /// [`MOST_LEFT`]. They are written anyway, so one node takes the place
+    /// of two. Two that a split left and that lost half of their bytes since
+    /// make one. Two that were filled to the end before they lost half do
+    /// not, as they still have about a whole node together.
     fn merge(&mut self) {
         #[cfg(test)]
         if self.keep_first {
             return;
         }
         self.fill_first();
-        let few = |leaf: &Leaf| leaf.saved.is_none() && leaf.bytes < NODE / 4;
+        let few = |leaf: &Leaf| leaf.saved.is_none() && leaf.bytes() < NODE / 2;
         let sparse: Vec<Key> = self
             .leaves
             .iter()
@@ -313,11 +270,11 @@ impl Tree {
             .collect();
         for key in sparse {
             // One before may have taken it, or it took others.
-            let Some(bytes) = self.leaves.get(&key).filter(|l| few(l)).map(|l| l.bytes) else {
+            let Some(bytes) = self.leaves.get(&key).filter(|l| few(l)).map(Leaf::bytes) else {
                 continue;
             };
             let fits = |(&other, leaf): (&Key, &Leaf)| {
-                (leaf.bytes + bytes <= NODE * 3 / 4).then_some(other)
+                (leaf.bytes() + bytes <= MOST_LEFT).then_some(other)
             };
             let before = self.leaves.range(..key).next_back().and_then(fits);
             let after = || self.leaves.range(key..).nth(1).and_then(fits);
@@ -328,11 +285,10 @@ impl Tree {
                     None => continue,
                 },
             };
-            let mut gone = self.leaves.remove(&from).unwrap();
+            let gone = self.leaves.remove(&from).unwrap();
             let leaf = self.leaves.get_mut(&into).unwrap();
             self.memory -= gone.memory() + leaf.memory();
-            leaf.items.append(&mut gone.items);
-            leaf.bytes += gone.bytes;
+            leaf.append(&gone);
             self.memory += leaf.memory();
             for ptr in [leaf.saved.take(), gone.saved].into_iter().flatten() {
                 self.obsolete.push(ptr.0);
@@ -351,25 +307,19 @@ impl Tree {
             space.retire(block, NODE_BLOCKS)?;
         }
         self.changed = 0;
-        let mut save = |mut node: Vec<u8>, level: u8| -> Result<Pointer> {
-            let size = node.len();
+        // The items of `node` end at `size`, and only zeros follow.
+        let mut save = |node: &mut [u8], size: usize, level: u8| -> Result<Pointer> {
             node[0] = level;
             node[1..5].copy_from_slice(&(size as u32).to_le_bytes());
-            node.resize(NODE, 0);
             let block = space.place()?;
-            disk.write(block, &node)?;
-            Ok(Pointer(block, crc(&node), generation))
+            disk.write(block, node)?;
+            Ok(Pointer(block, crc(node), generation))
         };
         let mut entries = Vec::new();
         for (&key, leaf) in &mut self.leaves {
             if leaf.saved.is_none() {
-                let mut node = vec![0; HEADER];
-                for (&k, v) in &leaf.items {
-                    k.encode(&mut node);
-                    node.extend((v.len() as u32).to_le_bytes());
-                    node.extend(v);
-                }
-                leaf.saved = Some(save(node, 0)?);
+                let (node, size) = leaf.node();
+                leaf.saved = Some(save(node, size, 0)?);
             }
             entries.push((key, leaf.saved.unwrap()));
         }
@@ -383,7 +333,9 @@ impl Tree {
                     key.encode(&mut node);
                     ptr.encode(&mut node);
                 }
-                let ptr = save(node, level)?;
+                let size = node.len();
+                node.resize(NODE, 0);
+                let ptr = save(&mut node, size, level)?;
                 self.obsolete.push(ptr.0);
                 parents.push((children[0].0, ptr));
             }
@@ -471,14 +423,11 @@ pub(super) fn parse(
     if (items.is_empty() && !empty) || node[len..].iter().any(|&b| b != 0) {
         return Err(Error::Corrupt);
     }
-    let mut leaf = Leaf {
-        saved: Some(ptr),
-        bytes: items.len(),
-        ..Leaf::default()
-    };
+    let mut starts = Vec::new();
     let mut children = Vec::new();
     let mut last = None;
     while !items.is_empty() {
+        let start = len - items.len();
         let k = Key::decode(&mut items)?;
         if k < low || high.is_some_and(|h| k >= h) || last.is_some_and(|l| k <= l) {
             return Err(Error::Corrupt);
@@ -488,7 +437,8 @@ pub(super) fn parse(
             if size > MAX_VALUE {
                 return Err(Error::Corrupt);
             }
-            leaf.items.insert(k, take(&mut items, size)?.to_vec());
+            take(&mut items, size)?;
+            starts.push(start as u16);
         } else {
             if last.is_none() && k != low {
                 return Err(Error::Corrupt);
@@ -500,7 +450,7 @@ pub(super) fn parse(
         last = Some(k);
     }
     Ok(if level == 0 {
-        Node::Leaf(leaf)
+        Node::Leaf(Leaf::read(node, starts, len, ptr))
     } else {
         Node::Branch(level, children)
     })

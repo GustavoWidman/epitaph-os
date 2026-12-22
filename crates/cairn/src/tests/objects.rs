@@ -884,6 +884,8 @@ fn a_mount_for_writing_flushes_first() -> Result<()> {
 #[test]
 fn a_tree_takes_no_more_memory_than_it_may() -> Result<()> {
     const MOST: usize = 4 << 20;
+    // A node, and what the tree has for its items.
+    const LEAF: usize = tree::NODE + 4096;
     let mut fs = format_disk(Disk::default())?;
     let old = fs.file(ROOT, b"old", &[1; 100_000])?;
     fs.most_memory = MOST;
@@ -895,8 +897,8 @@ fn a_tree_takes_no_more_memory_than_it_may() -> Result<()> {
         }
     };
     assert_eq!(error, Error::Full);
-    assert!((MOST / 3000..MOST / 1500).contains(&count), "{count} files");
-    assert!((MOST - 4096..MOST + 4096).contains(&fs.memory()));
+    assert!((MOST / 2000..MOST / 1200).contains(&count), "{count} files");
+    assert!((MOST - LEAF..MOST + LEAF).contains(&fs.memory()));
     assert_eq!(fs.usage().available, 0);
     assert!(!fs.fits(Promise { blocks: 1, rows: 1 }));
     assert!(!fs.make_room(Promise::default())?);
@@ -920,7 +922,7 @@ fn a_tree_takes_no_more_memory_than_it_may() -> Result<()> {
         fs.remove(ROOT, format!("{i}").as_bytes())?;
     }
     fs.checkpoint()?;
-    assert!(fs.memory() < 1 << 14, "{} of {memory} left", fs.memory());
+    assert!(fs.memory() < 2 * LEAF, "{} of {memory} left", fs.memory());
     fs.file(ROOT, b"new", &[4; 1000])?;
     let kept = fs.memory();
     fs.checkpoint()?;
