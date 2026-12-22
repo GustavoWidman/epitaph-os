@@ -975,7 +975,11 @@ impl Exec {
 
     fn credential(&mut self, key: &str, value: &str, scope: &Scope<'_>) -> Result<Outcome, String> {
         if value.is_empty() {
-            self.credentials.clear();
+            // `LoadCredential=` and `SetCredential=` are a list each.
+            self.credentials.retain(|credential| match credential {
+                Credential::Load { .. } => key != "LoadCredential",
+                Credential::Set { .. } => key != "SetCredential",
+            });
             return Ok(Outcome::Applied);
         }
         // A pattern over the credentials given to the whole system, of which

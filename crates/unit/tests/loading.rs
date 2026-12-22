@@ -1047,3 +1047,21 @@ fn a_long_running_service_must_replace_the_interpreter() {
         }
     }
 }
+
+#[test]
+fn an_empty_credential_setting_clears_its_own_list() {
+    for (key, kept) in [
+        ("LoadCredential", "Set"),
+        ("SetCredential", "Load"),
+        ("ImportCredential", "Load Set"),
+    ] {
+        let unit = parse(&format!(
+            "LoadCredential=a:/etc/a\nSetCredential=b:c\n{key}="
+        ));
+        let names = service(&unit).exec.credentials.iter().map(|it| match it {
+            Credential::Load { .. } => "Load",
+            Credential::Set { .. } => "Set",
+        });
+        assert_eq!(names.collect::<Vec<_>>().join(" "), kept, "{key}");
+    }
+}
