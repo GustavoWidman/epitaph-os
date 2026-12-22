@@ -28,6 +28,7 @@ const MOUNTS_MAX: usize = 100_000;
 /// Its methods are the calls of a process in the namespace: they fail with
 /// `EINVAL` for a mount of another one.
 pub struct MountNs {
+    /// Those made later have higher ones.
     serial: u64,
     /// The number that names it, as its file in `/proc/<pid>/ns` shows.
     inode: u64,
@@ -222,11 +223,6 @@ impl MountNs {
     pub fn family_member(&self, serial: u64) -> Option<Arc<MountNs>> {
         let mut all = self.family.all().into_iter();
         all.find(|ns| cred::namespace_id(ns.inode) == serial && !ns.anonymous)
-    }
-
-    /// A number that those made later have higher ones than.
-    pub fn serial(&self) -> u64 {
-        self.serial
     }
 
     pub fn inode(&self) -> u64 {
@@ -458,7 +454,7 @@ impl MountNs {
         // A namespace that kept itself, through others or not, would never
         // go.
         let pinned = from.inode().pins_mounts();
-        if pinned.is_some_and(|serial| serial <= self.serial) {
+        if pinned.is_some_and(|ns| ns.serial <= self.serial) {
             return Err(Errno::EINVAL);
         }
         let copy = match recursive {
@@ -505,7 +501,7 @@ impl MountNs {
             let ns = ns.ok_or(Errno::EINVAL)?;
             let keeps_us = |it: &Arc<Mount>| {
                 let pinned = it.root.inode().pins_mounts();
-                pinned.is_some_and(|serial| serial <= self.serial)
+                pinned.is_some_and(|ns| ns.serial <= self.serial)
             };
             if mount.mountpoint().is_some() || mount.tree().iter().any(keeps_us) {
                 return Err(Errno::EINVAL);
@@ -964,13 +960,35 @@ impl MountNs {
     }
 }
 
-impl Drop for MountNs {
-    fn drop(&mut self) {
+impl MountNs {
+    /// Takes the mounts out that are left. Returns the namespaces that they
+    /// kept.
+    fn end(&mut self) -> Vec<Arc<MountNs>> {
         let mounts = core::mem::take(self.mounts.get_mut());
+        if mounts.is_empty() {
+            return Vec::new();
+        }
+        let pinned = mounts.iter().map(|it| it.root.inode().pins_mounts());
+        let kept = pinned.flatten().cloned().collect();
         let mut gone = Gone::default();
         let tree = tree();
         gone.dissolve(mounts.iter().map(|it| Arc::clone(it)).collect());
         drop(tree);
+        kept
+    }
+}
+
+impl Drop for MountNs {
+    /// The namespaces that only mounts here kept end one after the other,
+    /// not one within the other: there may be any number in a line.
+    fn drop(&mut self) {
+        let mut next = self.end();
+        while let Some(ns) = next.pop() {
+            if let Some(mut ns) = Arc::into_inner(ns) {
+                next.extend(ns.end());
+            }
+            crate::pause();
+        }
     }
 }
 

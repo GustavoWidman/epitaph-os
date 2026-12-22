@@ -6,8 +6,8 @@ use alloc::{format, sync::Arc, vec::Vec};
 use abi::{Errno, OpenFlags};
 use spin::Once;
 use vfs::{
-    Cred, Dev, FileOps, FileSystem, FileType, Inode, Metadata, OpenFile, Path, PollEvents, Result,
-    SetAttr,
+    Cred, Dev, FileOps, FileSystem, FileType, Inode, Metadata, MountNs, OpenFile, Path, PollEvents,
+    Result, SetAttr,
 };
 
 use super::vfs;
@@ -84,9 +84,9 @@ impl Inode for NsInode {
         Ok(Some(Arc::new(NsFile(self.0.clone()))))
     }
 
-    fn pins_mounts(&self) -> Option<u64> {
+    fn pins_mounts(&self) -> Option<&Arc<MountNs>> {
         match &self.0 {
-            Namespace::Mount(ns) => Some(ns.serial()),
+            Namespace::Mount(ns) => Some(ns),
             _ => None,
         }
     }
