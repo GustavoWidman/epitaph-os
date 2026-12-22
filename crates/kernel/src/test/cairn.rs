@@ -43,6 +43,7 @@ pub(super) const TESTS: &[Test] = &[
     ("trims_among_writers", trims_among_writers),
     ("failed_write", failed_write),
     ("lost_growth", lost_growth),
+    ("refused_cuts", refused_cuts),
     ("bad_data", bad_data),
     ("short_of_memory", cairn_short_of_memory),
 ];
@@ -1002,6 +1003,46 @@ fn lost_growth() -> TestResult {
         check(
             contents(&mut volume, &[name])? == data[..old],
             "a write that failed changed what was durable",
+        )?;
+    }
+    Ok(())
+}
+
+/// What was written and is not on the disk yet can still be read after a
+/// truncation or a hole that the volume could not make.
+fn refused_cuts() -> TestResult {
+    type Cut = fn(&Arc<dyn Inode>) -> Result<(), Errno>;
+    let cuts: [Cut; 2] = [
+        |file| {
+            file.setattr(&SetAttr {
+                size: Some(3 * PAGE_SIZE as u64 + 100),
+                ..SetAttr::default()
+            })
+        },
+        |file| {
+            let mode = FallocFlags::FALLOC_FL_PUNCH_HOLE | FallocFlags::FALLOC_FL_KEEP_SIZE;
+            file.fallocate(mode, 3 * PAGE_SIZE as u64 + 100, 40 * PAGE_SIZE as u64)
+        },
+    ];
+    for cut in cuts {
+        let (fs, disk) = mount(empty()?)?;
+        // Only the log has these blocks, so a change of one takes a
+        // checkpoint first.
+        let mut data = pattern(1, 70 * PAGE_SIZE);
+        let file = file(&fs.root(), b"file", &data)?;
+        file.fsync(false).map_err(|_| "fsync failed")?;
+        let new = pattern(7, 5 * PAGE_SIZE);
+        data[20 * PAGE_SIZE..][..new.len()].copy_from_slice(&new);
+        file.write_at(WriteAt::Offset(20 * PAGE_SIZE as u64), &new)
+            .map_err(|_| "a write failed")?;
+        disk.fails_writes.store(true, Ordering::Relaxed);
+        check(
+            cut(&file) == Err(Errno::EIO),
+            "a failed cut was not reported",
+        )?;
+        check(
+            reads(&file, &data),
+            "a cut that failed took what was written",
         )?;
     }
     Ok(())
