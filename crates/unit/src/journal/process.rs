@@ -26,13 +26,17 @@ const SLICE: usize = 7;
 const USER_SLICE: usize = 8;
 const INVOCATION: usize = 9;
 
-/// The values of the fields in `NAMES`, as far as they are known.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Process([Option<Box<[u8]>>; NAMES.len()]);
+pub struct Process {
+    /// The values of the fields in `NAMES`, as far as they are known.
+    values: [Option<Box<[u8]>>; NAMES.len()],
+    /// The `LogExtraFields=` of its unit.
+    extra: Vec<String>,
+}
 
 impl Process {
     fn set(&mut self, field: usize, value: &[u8]) {
-        self.0[field] = (!value.is_empty()).then(|| value.into());
+        self.values[field] = (!value.is_empty()).then(|| value.into());
     }
 
     /// Takes the contents of `comm`, the target of `exe` and the contents of
@@ -75,27 +79,38 @@ impl Process {
         self.set(INVOCATION, id.as_bytes());
     }
 
+    /// Takes the fields that the unit adds, each as `NAME=value`.
+    pub fn set_extra(&mut self, fields: &[String]) {
+        self.extra = fields.to_vec();
+    }
+
     pub fn has_user_unit(&self) -> bool {
-        self.0[USER_UNIT].is_some()
+        self.values[USER_UNIT].is_some()
     }
 
     /// Fills the gaps from what was known before. A process that has ended
     /// no longer tells its program or its group.
     pub(super) fn keep(&mut self, before: &Process) {
-        let in_group = self.0[CGROUP].is_some();
-        for (field, old) in before.0.iter().enumerate() {
+        let in_group = self.values[CGROUP].is_some();
+        if self.extra.is_empty() && !in_group {
+            self.extra.clone_from(&before.extra);
+        }
+        for (field, old) in before.values.iter().enumerate() {
             let of_group = (CGROUP..INVOCATION).contains(&field);
-            if self.0[field].is_none() && !(of_group && in_group) {
-                self.0[field] = old.clone();
+            if self.values[field].is_none() && !(of_group && in_group) {
+                self.values[field] = old.clone();
             }
         }
     }
 
     pub(super) fn fields(&self, mut emit: impl FnMut(&str, &[u8])) {
-        for (name, value) in NAMES.iter().zip(&self.0) {
+        for (name, value) in NAMES.iter().zip(&self.values) {
             if let Some(value) = value {
                 emit(name, value);
             }
+        }
+        for (name, value) in self.extra.iter().filter_map(|field| field.split_once('=')) {
+            emit(name, value.as_bytes());
         }
     }
 }
@@ -228,6 +243,7 @@ mod tests {
         before.set_program(b"cat\n", b"/bin/cat (deleted)", b"cat\0");
         before.set_group("/user.slice/user-7.slice/session-1.scope");
         before.set_invocation("aa");
+        before.set_extra(&["TEAM=web".to_string()]);
         let mut ended = Process::default();
         ended.set_program(b"cat\n", b"", b"");
         ended.keep(&before);

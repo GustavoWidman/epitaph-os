@@ -7,6 +7,7 @@ use unit::journal::valid_clock;
 use unit::manager::Clock;
 
 use super::*;
+use crate::handoff::FIELDS;
 
 const ENTRIES: usize = 152;
 const TAIL_SEQUENCE: usize = 160;
@@ -126,15 +127,14 @@ impl Encoder {
             return Err(Error::Regressed);
         }
         let fields = fields.into_iter();
-        let mut offsets = Vec::with_capacity(fields.size_hint().0.min(1088) + 1);
+        let mut offsets = Vec::with_capacity(fields.size_hint().0.min(FIELDS) + 1);
         let mut remember = Vec::new();
         let mut xor = 0;
         let mut boot_seen = false;
         let boot = self.boot_field.as_bytes();
         let mut add = |bytes: &[u8]| -> Result<()> {
-            // Allow room for trusted metadata in addition to the client's
-            // 1024 fields. The compact offsets must fit the entry object.
-            if offsets.len() >= 1088 {
+            // The compact offsets must fit the entry object.
+            if offsets.len() >= FIELDS {
                 return Err(Error::Invalid);
             }
             // Large binary values can never hit the short-field cache.

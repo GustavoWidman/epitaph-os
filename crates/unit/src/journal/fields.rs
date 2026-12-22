@@ -6,6 +6,15 @@
 pub struct Fields(Vec<u8>);
 
 impl Fields {
+    /// The `LogExtraFields=` of a unit, each as `NAME=value`.
+    pub fn of_unit(extra: &[String]) -> Fields {
+        let mut fields = Fields::default();
+        for (name, value) in extra.iter().filter_map(|field| field.split_once('=')) {
+            fields.add(name, value.as_bytes());
+        }
+        fields
+    }
+
     pub(super) fn add(&mut self, name: &str, value: &[u8]) {
         Self::write(&mut self.0, name, value);
     }

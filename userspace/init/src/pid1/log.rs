@@ -238,7 +238,13 @@ impl Log {
             Some(unit) => format!("{unit}: {}", text.into()),
             None => text.into(),
         };
-        self.add(manager, Entry::manager(name, priority, text).into());
+        let mut record = Record::from(Entry::manager(name, priority, text));
+        let fields = unit.and_then(|unit| manager.find(unit));
+        let fields = fields.map_or(&[][..], |unit| manager.log_fields(unit));
+        if !fields.is_empty() {
+            record.sender = Some(Rc::new(Fields::of_unit(fields)));
+        }
+        self.add(manager, record);
     }
 
     /// Takes one message of the kernel's log. Returns whether there may be

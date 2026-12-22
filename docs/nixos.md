@@ -496,7 +496,7 @@ Two settings keep systemd from waiting for two more seconds. `SYSTEMD_DEFAULT_MO
 [architecture.md](architecture.md#the-service-manager) describes how it works. A setting it knows and does not apply is named once for each unit in the log, when the unit first starts, and by `systemctl status` in the line `Not applied`. The sandbox that nixpkgs gives nginx and the rest applies whole. In the unit files of this configuration these are left:
 
 - logins and terminals: `UtmpIdentifier`, `TTYVTDisallocate`
-- sockets and messages: `MaxConnectionsPerSource`, `PassSecurity`, `Timestamping`, `DeferTrigger`, `CoredumpReceive`, `LogExtraFields`
+- sockets and messages: `MaxConnectionsPerSource`, `PassSecurity`, `Timestamping`, `DeferTrigger`, `CoredumpReceive`
 
 A unit of another configuration may also name `RestrictFileSystems` and `PrivateBPF`, which need BPF too, `SystemCallLog` and `NUMAPolicy`. One that asks for a disk image as its root or part of it, for encrypted credentials, `PrivateUsers=managed`, `LogNamespace`, or a label of SELinux, AppArmor or Smack does not load.
 

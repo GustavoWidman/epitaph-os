@@ -94,6 +94,12 @@ impl<F: Files> Manager<F> {
         &self.units[unit].invocation
     }
 
+    /// The fields that its journal entries have besides, each as `NAME=value`.
+    /// They stay as they were when it started.
+    pub fn log_fields(&self, unit: UnitId) -> &[String] {
+        &self.units[unit].log_fields
+    }
+
     /// Whether a running unit may take the console. An unknown console
     /// can be any terminal, and tty0 can be any virtual console.
     pub fn uses_console(&self, console: Option<&str>) -> bool {
@@ -346,6 +352,9 @@ impl Property {
                 .iter()
                 .map(|item| match item {
                     Value::String(text) => quote(text),
+                    Value::Bytes(field) if name == "LogExtraFields" => {
+                        String::from_utf8_lossy(field).into_owned()
+                    }
                     Value::Struct(fields) => entry(fields).unwrap_or_else(|| format!("{item:?}")),
                     _ => format!("{item:?}"),
                 })

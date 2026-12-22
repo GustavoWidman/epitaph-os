@@ -111,6 +111,29 @@ impl Context {
                 }
                 return Ok(format!("{key}={}", literal(&paths.join(":"))?));
             }
+            "LogExtraFields" => {
+                let mut fields = Vec::new();
+                for field in array(value, "ay")? {
+                    let Bytes(field) = field else {
+                        return Err(invalid());
+                    };
+                    let name = field.split(|byte| *byte == b'=').next();
+                    if name.is_none_or(|name| name.len() == field.len()) {
+                        return Err(bad("Journal field contains no '=' character"));
+                    }
+                    if field.contains(&0) || !name.is_some_and(crate::journal::is_field) {
+                        return Err(bad("Journal field invalid"));
+                    }
+                    let field = std::str::from_utf8(field);
+                    fields.push(field.map_err(|_| bad("Journal field is not valid UTF-8"))?);
+                }
+                let count = fields.len();
+                let size: usize = fields.iter().map(|field| field.len()).sum();
+                if count > crate::journal::EXTRA_FIELDS || size > crate::journal::EXTRA_BYTES {
+                    return Err(bad("Too many extra log fields."));
+                }
+                return Ok(format!("{key}={}", process::quoted(&fields, false, false)));
+            }
             "CoredumpFilter" => {
                 let U64(mask) = value else {
                     return Err(invalid());

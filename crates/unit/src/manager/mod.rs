@@ -745,6 +745,8 @@ struct Entry {
     conditions: Option<bool>,
     /// The 128-bit ID of its current or last run.
     invocation: String,
+    /// The fields that it adds to its journal entries in this run.
+    log_fields: Vec<String>,
     /// Settings the running kernel refused for this invocation.
     refused: Vec<&'static str>,
     /// It is over, but there may still be processes in its cgroup.
@@ -770,6 +772,7 @@ impl Entry {
             checking: false,
             conditions: None,
             invocation: String::new(),
+            log_fields: Vec::new(),
             refused: Vec::new(),
             occupied: false,
         }
@@ -1865,6 +1868,9 @@ impl<F: Files> Manager<F> {
         self.units[unit].refused.clear();
         self.report_not_applied(unit);
         self.new_invocation(unit);
+        let entry = &mut self.units[unit];
+        let fields = entry.unit.exec().map(|exec| &exec.log_extra_fields);
+        entry.log_fields = fields.cloned().unwrap_or_default();
         match &self.units[unit].state {
             State::Plain { .. } => self.set_plain(unit, true),
             State::Device { .. } => self.find_device(unit),

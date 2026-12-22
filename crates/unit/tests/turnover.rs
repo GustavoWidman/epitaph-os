@@ -285,6 +285,30 @@ fn accepted_connections_leave_nothing_behind() {
 
 /// Units that ended may have had log rates of their own.
 #[test]
+fn log_fields_stay_as_they_were_when_the_unit_started() {
+    let unit = |team: &str| {
+        format!(
+            "[Unit]\nDefaultDependencies=no\n[Service]\nExecStart=/daemon\n\
+             LogExtraFields=TEAM={team} KIND=test"
+        )
+    };
+    let mut world = World::new(&[("a.service", &unit("web"))]);
+    let fields = |world: &World| world.manager.log_fields(world.id("a.service")).join(" ");
+    world.start("a.service");
+    assert_eq!(fields(&world), "TEAM=web KIND=test");
+    world.tree.unit("a.service", &unit("db"));
+    world.event(Event::DaemonReload);
+    assert_eq!(fields(&world), "TEAM=web KIND=test");
+    assert_eq!(
+        world.property("a.service", "LogExtraFields"),
+        "TEAM=db KIND=test"
+    );
+    world.stop("a.service");
+    world.start("a.service");
+    assert_eq!(fields(&world), "TEAM=db KIND=test");
+}
+
+#[test]
 fn log_rates_go_with_their_units() {
     let mut journal = Journal::new(1 << 10);
     let mut log = |units: std::ops::Range<u64>| {

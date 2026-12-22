@@ -175,6 +175,11 @@ pub(super) const EXEC: Table<Exec> = &[
     row("CoredumpFilter", "t", |it, _| {
         U64(it.coredump_filter.unwrap_or(COREDUMP_FILTER))
     }),
+    row("LogExtraFields", "aay", |it, _| {
+        let fields = it.log_extra_fields.iter();
+        let fields = fields.map(|field| Value::Bytes(field.clone().into_bytes()));
+        Value::Array("ay".into(), fields.collect())
+    }),
     row("User", "s", |it, _| optional(it.user.as_deref())),
     row("Group", "s", |it, _| optional(it.group.as_deref())),
     row("SupplementaryGroups", "as", |it, _| {

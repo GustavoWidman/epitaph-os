@@ -903,6 +903,15 @@ impl Unit {
         }
     }
 
+    /// What the processes that the manager starts for it run in.
+    pub(crate) fn exec(&self) -> Option<&exec::Exec> {
+        match &self.body {
+            Body::Service(service) => Some(&service.exec),
+            Body::Socket(socket) => Some(&socket.exec),
+            _ => None,
+        }
+    }
+
     /// Finds what makes a unit unusable however its settings read alone.
     fn check(&mut self) {
         if self.load != Load::Loaded {

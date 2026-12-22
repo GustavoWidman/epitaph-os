@@ -163,6 +163,7 @@ fn signature(name: &str) -> &'static str {
         | "MountFlags"
         | "RestrictNamespaces"
         | "CoredumpFilter" => "t",
+        "LogExtraFields" => "aay",
         "PassEnvironment"
         | "UnsetEnvironment"
         | "ExecSearchPath"
