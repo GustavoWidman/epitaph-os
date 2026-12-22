@@ -80,8 +80,8 @@ pub trait MemoryObject: Send + Sync {
     /// Tells the object of a store to page `index` through a shared mapping,
     /// which may let stores through if this is `true`. If not, the page needs
     /// [`MemoryObject::prepare_write`] first. Never sleeps.
-    fn page_stored(&self, _index: u64) -> bool {
-        true
+    fn page_stored(&self, index: u64) -> bool {
+        self.page_writable(index)
     }
 
     /// Readies page `index` for stores through a shared mapping, so that
