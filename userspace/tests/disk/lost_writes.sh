@@ -1,6 +1,7 @@
 # Data that the disk did not take fails an fsync once for everyone who had the
 # file open, whoever wrote it, and for one who opens it later only if nobody
-# was told. Block 9 of /bad-write on the spare disk does not write.
+# was told. A file that such a write made longer stays so. Block 9 of /bad-write
+# on the spare disk does not write.
 set -eu
 PATH=/nix/profile/disk:/nix/profile/bin:/bin
 mkdir /lost
@@ -59,6 +60,16 @@ dsync = os.open("/lost/bad-write", os.O_RDWR | os.O_DSYNC)
 expect("a write to another block", lost(os.pwrite, dsync, b"here", 0), False)
 expect("a synchronous write", lost(os.pwrite, dsync, b"lost", BAD), True)
 expect("the next one", lost(os.pwrite, dsync, b"here", 0), False)
+
+# The file gets the block again, which is still next to its last one.
+os.ftruncate(writer, BAD)
+os.sync()
+os.pwrite(writer, b"longer", BAD)
+expect("fsync of a longer file", lost(os.fsync, writer), True)
 PY
+umount /lost
+mount -t ext4 "$(findfs LABEL=spare)" /lost
+length=$(stat -c %s /lost/bad-write)
+[ "$length" = $((9 * 4096 + 6)) ] || { echo "the file is $length bytes long"; exit 1; }
 umount /lost
 rmdir /lost
