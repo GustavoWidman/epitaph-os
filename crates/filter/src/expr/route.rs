@@ -267,7 +267,7 @@ impl Expression for Fib {
     }
 }
 
-/// The socket the packet is for.
+/// The socket the packet is for, or comes from.
 pub struct Socket {
     key: u32,
     reg: Reg,
@@ -305,14 +305,19 @@ impl Expression for Socket {
     }
 
     fn run(&self, registers: &mut Registers, context: &mut Context, _: &Table) -> Verdict {
-        let device = context.iif.map_or(0, |device| device.index());
-        let Some(socket) = context.host.socket(context.datagram, device) else {
+        // What is at the destination of a packet that leaves is not its sender.
+        let receiver = || {
+            let device = context.iif?.index();
+            context.host.socket(context.datagram, device)
+        };
+        let Some(socket) = context.host.sender().or_else(receiver) else {
             return Verdict::Break;
         };
-        match self.key {
-            Self::TRANSPARENT => registers.set8(self.reg, socket.transparent.into()),
-            Self::MARK => registers.set(self.reg, socket.mark),
-            _ => registers.set8(self.reg, socket.wildcard.into()),
+        match (self.key, socket.whole) {
+            (Self::TRANSPARENT, _) => registers.set8(self.reg, socket.transparent.into()),
+            (_, None) => return Verdict::Break,
+            (Self::MARK, Some(whole)) => registers.set(self.reg, whole.mark),
+            (_, Some(whole)) => registers.set8(self.reg, whole.wildcard.into()),
         }
         Verdict::Continue
     }

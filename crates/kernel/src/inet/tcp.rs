@@ -16,7 +16,7 @@ use alloc::{
     vec::Vec,
 };
 use core::{
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     ops::Range,
     sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
     time::Duration,
@@ -39,7 +39,7 @@ use super::{
     pair::{self, End, Given, Pair, Wish},
     ports::{Entry, ReuseportGroup},
     stats::Stat,
-    Common, Family, Owner, Path, Queue, Sender, SEGMENT_LIMIT,
+    Common, Family, Owner, Path, Queue, Seen, Sender, SEGMENT_LIMIT,
 };
 use crate::{
     fs::nameless::socket_inode,
@@ -460,6 +460,17 @@ impl State {
         self.options.receive_space()
     }
 
+    /// What rules see of the socket.
+    fn seen(&self) -> Seen {
+        let seen = self.options.common.seen(self.local.map(|local| local.ip()));
+        let is_whole = !matches!(&self.phase, Phase::Connected(connection)
+            if matches!(connection.state(), TcpState::SynReceived | TcpState::TimeWait));
+        Seen {
+            whole: seen.whole.filter(|_| is_whole),
+            ..seen
+        }
+    }
+
     /// What sends the connection's packets.
     fn sender(&self) -> Sender {
         Sender {
@@ -470,6 +481,7 @@ impl State {
             transmit: self.options.common.transmit,
             owner: Some(self.options.common.owner),
             groups: super::asked(&self.groups),
+            socket: Some(self.seen()),
             own_mtu: false,
             ..Sender::default()
         }
@@ -2770,12 +2782,7 @@ pub fn too_big(key: Key, sequence: u32, mtu: usize, out: &mut Queue) -> bool {
 
 /// The options and the own address of the socket that a segment from
 /// `remote` to `local` on interface `index` is for.
-pub fn socket_for(
-    net: &Net,
-    local: SocketAddr,
-    remote: SocketAddr,
-    index: u32,
-) -> Option<(Common, Option<IpAddr>)> {
+pub fn socket_for(net: &Net, local: SocketAddr, remote: SocketAddr, index: u32) -> Option<Seen> {
     let listening = |entry: &Entry<TcpSocket>| entry.listening;
     let lookup = || {
         let ports = &net.inet.tcp;
@@ -2784,8 +2791,7 @@ pub fn socket_for(
     let connection = net.inet.connections.find((local, remote));
     let socket = connection.or_else(lookup)?;
     let state = socket.state.lock();
-    let own = state.local.map(|local| local.ip());
-    Some((state.options.common, own))
+    Some(state.seen())
 }
 
 /// A segment arriving for TCP on interface `index`.
@@ -2832,7 +2838,12 @@ pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
     }
     if let Some(reset) = tcp::reset_for(&segment, local, remote, true) {
         use net::tcp::Output;
-        out.send(reset);
+        // Linux sends those of IPv6 without a socket.
+        let sender = match local {
+            SocketAddr::V4(_) => Sender::machine(),
+            SocketAddr::V6(_) => Sender::default(),
+        };
+        out.from(sender).send(reset);
     }
 }
 

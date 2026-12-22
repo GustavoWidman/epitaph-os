@@ -140,10 +140,18 @@ impl Query {
     }
 }
 
-/// The socket a packet is for.
+/// The socket a packet is for, or comes from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Socket {
     pub transparent: bool,
+    /// The rest is of whole sockets, not of a connection in its handshake or
+    /// in `TIME_WAIT`.
+    pub whole: Option<Whole>,
+}
+
+/// What only a whole socket has.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Whole {
     pub mark: u32,
     /// It is bound to every address.
     pub wildcard: bool,
@@ -168,6 +176,9 @@ pub trait Host {
     fn source(&self, device: u32, dst: IpAddr) -> Option<IpAddr>;
     /// The name of an interface, or zeros.
     fn device_name(&self, device: u32) -> [u8; 16];
+    /// The socket that sent the packet.
+    fn sender(&self) -> Option<Socket>;
+    /// The socket of this machine that a packet which came by `device` is for.
     fn socket(&self, datagram: &Datagram, device: u32) -> Option<Socket>;
     /// Lets others have the CPU, between the steps of a batch that may have
     /// very many.
