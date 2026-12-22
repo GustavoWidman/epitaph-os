@@ -9,7 +9,8 @@ use std::{
 use abi::Errno;
 
 use super::{
-    amount, limit, line, Account, Bytes, Kind, Loose, Settings, Stock, SwapEvent, BATCH, NO_LIMIT,
+    amount, limit, line, Account, Bytes, Kind, Loose, Protection, Settings, Stock, SwapEvent,
+    BATCH, NO_LIMIT,
 };
 
 fn account(
@@ -23,8 +24,7 @@ fn limited(max: u64, high: u64) -> Settings {
     Settings {
         max,
         high,
-        swap_max: NO_LIMIT,
-        whole: false,
+        ..Settings::DEFAULT
     }
 }
 
@@ -380,4 +380,180 @@ fn all_pages_come_back_from_bytes() {
     }
     objects.lock().unwrap().drain(..).for_each(loosen);
     assert_eq!(charged.map(AtomicUsize::into_inner), [0; 3]);
+}
+
+/// Accounts that use `pages`, each with `min` and `low`, below the one with
+/// the index: `(parent, pages, min, low)`. An account's number is its index.
+type Spec = (Option<usize>, u64, u64, u64);
+
+fn protected_tree(specs: &[Spec]) -> Vec<Arc<Account<u64>>> {
+    let mut all: Vec<Arc<Account<u64>>> = Vec::new();
+    for (index, &(parent, _, min, low)) in specs.iter().enumerate() {
+        let parent = parent.map(|parent| all[parent].clone());
+        let account = Account::new(index as u64, parent, 1);
+        account.configure(Settings {
+            min,
+            low,
+            ..Settings::DEFAULT
+        });
+        all.push(account);
+    }
+    for (account, &(_, pages, ..)) in all.iter().zip(specs) {
+        account.charge(pages);
+    }
+    all
+}
+
+/// How many pages of each group go before `protection` keeps the rest.
+fn taken<const N: usize>(
+    protection: &Protection<'_, u64>,
+    all: &[Arc<Account<u64>>],
+    numbers: [usize; N],
+) -> [u64; N] {
+    numbers.map(|index| {
+        let account = &all[index];
+        let mut taken = 0;
+        while taken < account.pages() && protection.may_take(account.owner, account) {
+            protection.take(account.owner, account);
+            taken += 1;
+        }
+        account.uncharge(taken, |_| {});
+        taken
+    })
+}
+
+#[test]
+fn a_claim_holds_against_others_and_not_against_the_own_limit() {
+    let all = protected_tree(&[(None, 0, 50, 50), (Some(0), 100, 0, 0)]);
+    let own = Protection::new(Some(&*all[0]), true);
+    assert_eq!(taken(&own, &all, [1]), [100]);
+    all[1].charge(100);
+    let machine = Protection::new(None, true);
+    assert_eq!(taken(&machine, &all, [1]), [50]);
+}
+
+#[test]
+fn low_gives_way_when_nothing_else_is_left_and_min_never() {
+    let all = protected_tree(&[
+        (None, 100, 20, 50),
+        (None, 100, 30, 0),
+        (None, 100, 0, 100),
+        (None, 100, 0, 0),
+    ]);
+    let it = Protection::new(None, true);
+    assert_eq!(taken(&it, &all, [0, 1, 2, 3]), [50, 70, 0, 100]);
+    assert!(it.may_deepen() && it.deepen());
+    assert!(!it.may_deepen(), "what low kept may go already");
+    assert_eq!(taken(&it, &all, [0, 1, 2]), [30, 0, 100]);
+    assert!(!it.deepen(), "there is nothing below min");
+    assert_eq!(it.breached().collect::<Vec<_>>(), [0, 2]);
+}
+
+#[test]
+fn there_is_no_second_pass_when_low_kept_nothing() {
+    let all = protected_tree(&[(None, 100, 40, 40)]);
+    let it = Protection::new(None, true);
+    assert_eq!(taken(&it, &all, [0]), [60]);
+    assert!(!it.deepen());
+}
+
+#[test]
+fn a_claim_past_what_is_above_is_shared_by_use() {
+    let all = protected_tree(&[
+        (None, 0, 0, 50),
+        (Some(0), 50, 0, 75),
+        (Some(0), 50, 0, 25),
+        (Some(0), 50, 0, 0),
+        (Some(0), 0, 0, 500),
+    ]);
+    // 50 and 25 are in use of what is claimed, of 50 there are.
+    let spare = |index: usize| all[index].spare(None, true).above_low;
+    assert_eq!([1, 2, 3].map(spare), [17, 34, u64::MAX]);
+}
+
+#[test]
+fn what_nobody_claims_protects_the_rest_by_use() {
+    let all = protected_tree(&[
+        (None, 0, 100, 0),
+        (Some(0), 100, 40, 0),
+        (Some(0), 0, 0, 0),
+        (Some(2), 60, 0, 0),
+    ]);
+    // 60 pages are left for 60 beyond the claim in one and 60 in the other.
+    let spare = |index: usize| all[index].spare(None, true).above_min;
+    assert_eq!([1, 2, 3].map(spare), [30, 30, 30]);
+    // Without `memory_recursiveprot` they protect nobody.
+    let spare = |index: usize| all[index].spare(None, false).above_min;
+    assert_eq!([1, 2, 3].map(spare), [60, u64::MAX, u64::MAX]);
+}
+
+#[test]
+fn a_group_without_protection_above_has_none() {
+    let all = protected_tree(&[(None, 0, 0, 0), (Some(0), 100, 80, 80)]);
+    assert_eq!(all[1].spare(None, true).above_min, u64::MAX);
+    // But against its parent's own limit its claim holds.
+    assert_eq!(all[1].spare(Some(&*all[0]), true).above_min, 20);
+}
+
+/// The claims in use follow charges, their end, new settings and the end of
+/// a group, from any thread.
+#[test]
+fn claims_in_use_are_counted() {
+    let all = protected_tree(&[
+        (None, 0, 1000, 0),
+        (Some(0), 0, 100, 0),
+        (Some(0), 200, 0, 0),
+    ]);
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..1000 {
+                    all[1].charge(3);
+                    all[1].uncharge(3, |_| {});
+                }
+            });
+        }
+    });
+    // Whatever the threads left is put right by the next charge.
+    all[1].charge(100);
+    // 900 of the protection are free for the 200 pages beside the claim.
+    let spare = |index: usize| all[index].spare(None, false).above_min;
+    assert_eq!(spare(1), 0);
+    let claim = |max| Settings {
+        min: max,
+        ..Settings::DEFAULT
+    };
+    all[0].configure(claim(50));
+    all[2].configure(claim(200));
+    // 300 claimed and used of 50.
+    assert_eq!([1, 2].map(spare), [100 - 16, 200 - 33]);
+    all[2].retire();
+    assert_eq!([1, 2].map(spare), [50, u64::MAX]);
+}
+
+/// A CPU that read the claim before the group ended may note its use after
+/// that. Whoever sees the account go takes it back, or the group beside it
+/// gets less for good.
+#[test]
+fn an_account_that_goes_leaves_no_claim_in_use() {
+    let all = protected_tree(&[(None, 0, 10, 0), (Some(0), 10, 10, 0), (Some(0), 2, 10, 0)]);
+    let spare = || all[1].spare(None, true).above_min;
+    assert_eq!(spare(), 2);
+    assert!(!all[2].retire());
+    assert_eq!(spare(), 0);
+    all[2].min.note(2, Some(&all[0].min));
+    assert_eq!(spare(), 2);
+    assert!(all[2].give_back(2), "it had the last pages");
+    assert_eq!(spare(), 0);
+}
+
+/// Groups far down are protected as the one above that is still counted.
+#[test]
+fn deep_groups_are_protected_together() {
+    let mut specs: Vec<Spec> = vec![(None, 0, 10, 0)];
+    specs.extend((0..200).map(|above| (Some(above), 0, 0, 0)));
+    specs[200].1 = 100;
+    let all = protected_tree(&specs);
+    assert_eq!(all[200].spare(None, true).above_min, 90);
+    assert_eq!(all[200].spare(None, false).above_min, u64::MAX);
 }

@@ -6,7 +6,7 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use super::{Settings, NO_LIMIT};
+use super::{protection::Claim, Settings, NO_LIMIT};
 
 /// Set in [`Account::pages`] until the group is gone.
 const LIVE: u64 = 1 << 63;
@@ -97,6 +97,9 @@ pub struct Account<T> {
     recent_peak: AtomicU64,
     max: AtomicU64,
     high: AtomicU64,
+    /// What `memory.min` and `memory.low` say.
+    pub(super) min: Claim,
+    pub(super) low: Claim,
     /// The most pages in swap, and the most that ever were.
     swap_max: AtomicU64,
     swap_peak: AtomicU64,
@@ -137,6 +140,8 @@ impl<T> Account<T> {
             recent_peak: AtomicU64::new(0),
             max: AtomicU64::new(NO_LIMIT),
             high: AtomicU64::new(NO_LIMIT),
+            min: Claim::default(),
+            low: Claim::default(),
             swap_max: AtomicU64::new(NO_LIMIT),
             swap_peak: AtomicU64::new(0),
             swap_events: [const { AtomicU64::new(0) }; 2],
@@ -158,6 +163,7 @@ impl<T> Account<T> {
         self.max.store(settings.max, Ordering::Relaxed);
         self.high.store(settings.high, Ordering::Relaxed);
         self.swap_max.store(settings.swap_max, Ordering::Relaxed);
+        self.claim(settings.min, settings.low);
     }
 
     /// The charged pages, with those that CPUs hold in stock.
@@ -228,6 +234,29 @@ impl<T> Account<T> {
         self.high.load(Ordering::Relaxed)
     }
 
+    /// Sets what `memory.min` and `memory.low` say.
+    fn claim(&self, min: u64, low: u64) {
+        self.min.set(min);
+        self.low.set(low);
+        self.count_claims(self.pages());
+    }
+
+    /// Notes for the account above what the group uses of its claims at
+    /// `usage`, which only counts for a group that has any.
+    #[inline]
+    fn use_claims(&self, usage: impl FnOnce() -> u64) {
+        if !(self.min.is_idle() && self.low.is_idle()) {
+            self.count_claims(usage());
+        }
+    }
+
+    #[cold]
+    fn count_claims(&self, usage: u64) {
+        let above = self.parent.as_deref();
+        self.min.count(usage, above.map(|above| &above.min));
+        self.low.count(usage, above.map(|above| &above.low));
+    }
+
     pub fn peak(&self) -> u64 {
         self.peak.load(Ordering::Relaxed)
     }
@@ -252,12 +281,14 @@ impl<T> Account<T> {
             let now = (account.pages.fetch_add(pages, Ordering::Relaxed) + pages) & MEMORY;
             if now > account.max() {
                 for charged in self.upward() {
-                    charged.pages.fetch_sub(pages, Ordering::Relaxed);
+                    let before = charged.pages.fetch_sub(pages, Ordering::Relaxed);
+                    charged.use_claims(|| (before - pages) & MEMORY);
                     if core::ptr::eq(charged, account) {
                         return Err(account);
                     }
                 }
             }
+            account.use_claims(|| now);
             account.reached(now);
         }
         Ok(())
@@ -267,6 +298,7 @@ impl<T> Account<T> {
     pub fn charge(&self, pages: u64) {
         for account in self.upward() {
             let now = (account.pages.fetch_add(pages, Ordering::Relaxed) + pages) & MEMORY;
+            account.use_claims(|| now);
             account.reached(now);
         }
     }
@@ -283,16 +315,40 @@ impl<T> Account<T> {
     /// nothing uses any more.
     pub fn uncharge(&self, pages: u64, mut gone: impl FnMut(&Account<T>)) {
         for account in self.upward() {
-            if account.pages.fetch_sub(pages, Ordering::AcqRel) == pages {
+            // Before the pages are given back, as the account may go with them.
+            account.use_claims(|| account.pages().saturating_sub(pages));
+            if account.give_back(pages) {
                 gone(account);
             }
         }
     }
 
+    /// Gives `pages` back here alone. Returns whether nothing uses the
+    /// account any more.
+    pub(super) fn give_back(&self, pages: u64) -> bool {
+        let is_over = self.pages.fetch_sub(pages, Ordering::AcqRel) == pages;
+        if is_over {
+            self.leave();
+        }
+        is_over
+    }
+
+    /// Takes back what the account above still counts of the claims of this
+    /// one, which nothing uses any more: a CPU that read them before
+    /// [`Account::retire`] may have noted their use after it.
+    fn leave(&self) {
+        self.count_claims(0);
+    }
+
     /// Ends the account of a group that is gone. Returns whether nothing
     /// uses it any more; else [`Account::uncharge`] tells.
     pub fn retire(&self) -> bool {
-        self.pages.fetch_and(!LIVE, Ordering::AcqRel) == LIVE
+        self.claim(0, 0);
+        let is_over = self.pages.fetch_and(!LIVE, Ordering::AcqRel) == LIVE;
+        if is_over {
+            self.leave();
+        }
+        is_over
     }
 
     /// Counts `pages` of `kind` that `cpu` took from the charged ones.
