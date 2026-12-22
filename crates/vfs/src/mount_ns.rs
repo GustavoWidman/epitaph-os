@@ -371,14 +371,32 @@ impl MountNs {
 
     /// Attaches the new tree `new` at `to`.
     fn graft(&self, new: Tree, to: &Path) -> Result<()> {
+        self.graft_with(|| Ok(new), to)
+    }
+
+    /// Attaches the new tree that `make` returns at `to`. No mount in it goes
+    /// unseen by who removes the name of the file it is on: until the tree is
+    /// attached nobody finds it from the namespaces.
+    fn graft_with(&self, make: impl FnOnce() -> Result<Tree>, to: &Path) -> Result<()> {
         let mut gone = Gone::default();
         let tree = tree();
+        let new = make()?;
+        let top = new[0].clone();
         let grafted = self.graft_locked(&new, to, &mut gone);
         if grafted.is_err() {
             gone.dissolve(new);
         }
         drop(tree);
+        self.keep_named(&top);
         grafted
+    }
+
+    /// Takes `mount`, which the caller has just put on a file, off again if
+    /// the name of the file went meanwhile, as if that came after.
+    fn keep_named(&self, mount: &Mount) {
+        if let Some(at) = mount.mountpoint().filter(|at| at.dentry.went()) {
+            self.unmount_from(&at);
+        }
     }
 
     fn graft_locked(&self, new: &Tree, to: &Path, gone: &mut Gone) -> Result<()> {
@@ -463,11 +481,7 @@ impl MountNs {
         if self.would_stay(from.inode()) {
             return Err(Errno::EINVAL);
         }
-        let copy = {
-            let _tree = tree();
-            self.copied(from, recursive, Copied::Alike)?
-        };
-        self.graft(copy, to)
+        self.graft_with(|| self.copied(from, recursive, Copied::Alike), to)
     }
 
     /// Whether the namespace would keep itself, through others or not, and
@@ -556,6 +570,7 @@ impl MountNs {
         let tree = tree();
         let moved = self.move_locked(from, cover(to.clone()), &mut gone);
         drop(tree);
+        self.keep_named(&from.mount);
         moved
     }
 
@@ -571,6 +586,7 @@ impl MountNs {
         let moved =
             beneath(from, over, root).and_then(|place| self.move_locked(from, place, &mut gone));
         drop(tree);
+        self.keep_named(&from.mount);
         moved
     }
 
@@ -926,6 +942,7 @@ impl MountNs {
         let tree = tree();
         let pivoted = self.pivot_locked(root, new, old, &mut gone);
         drop(tree);
+        self.keep_named(&root.mount);
         pivoted
     }
 
@@ -965,9 +982,10 @@ impl MountNs {
         gone.places.extend(new.mount.take_off());
         new.mount.lock(root.mount.is_locked());
         root.mount.lock(false);
-        let place = root.mount.take_off().expect("the root is on a mount");
+        new.mount
+            .replace(&root.mount)
+            .expect("the root is on a mount");
         root.mount.put(old);
-        new.mount.put(place);
         self.changed();
         Ok(())
     }
@@ -1146,11 +1164,11 @@ impl Gone {
             let Some(at) = mount.mountpoint().filter(|at| !goes(&at.mount)) else {
                 continue;
             };
-            let left = propagation::cover_left(mount, &goes);
-            mount.take_off();
-            if let Some(left) = left {
+            if let Some(left) = propagation::cover_left(mount, &goes) {
                 left.take_off();
-                left.put(at.clone());
+                left.replace(mount);
+            } else {
+                mount.take_off();
             }
             self.places.push(at);
         }
