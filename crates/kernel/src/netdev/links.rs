@@ -11,7 +11,8 @@ use super::{
     above::{self, MOST_LAYERS},
     config::{Draft, Membership, Origin, QUEUE_LEN},
     macvlan::mode,
-    neighbor, veth, Device, Interface, Kind, Link, Place, Port, What, ETHERNET_MTU, MIN_MTU,
+    neighbor, veth, wireguard, Device, Interface, Kind, Link, Place, Port, What, ETHERNET_MTU,
+    MIN_MTU,
 };
 use crate::{
     log,
@@ -372,6 +373,7 @@ fn have_followed(interface: &Interface, turned: Option<bool>) {
         What::Bridge(bridge) => bridge.refresh(),
         What::Vlan(vlan) if interface.port.interface().is_some() => vlan.ask(true),
         What::Tun(tun) if turned == Some(true) => tun.came_up(),
+        What::Wireguard(device) => device.changed(interface, turned),
         _ => {}
     }
     above::follow(&interface.port, turned);
@@ -427,6 +429,7 @@ fn dismantle(port: &Port, origin: Option<Origin>) -> Result<(), Errno> {
         What::Bridge(bridge) => bridge.end(),
         What::Tun(tun) => tun.end(),
         What::Tunnel(tunnel) => tunnel.end(),
+        What::Wireguard(device) => device.end(),
         What::Veth => {
             if let Some(peer) = port.peer() {
                 let _ = dismantle(&peer, None);
@@ -716,6 +719,7 @@ fn rest() {
 /// whose outer packets were those of `net`. It takes a hold to put one there,
 /// so none comes. In between others may run and change their interfaces.
 pub fn end(net: &Net) {
+    wireguard::end(net);
     dismantle_tunnels(net);
     while let Some(link) = next_to_go(net) {
         let port = &link.interface.port;

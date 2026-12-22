@@ -366,7 +366,7 @@ fn deliver(interface: &Interface, p: Outgoing) {
     if let Some(local) = p.local {
         inet::resume_loopback(&interface.net, p.frame.packet, local);
     } else if let Some(device) = interface.device() {
-        interface.count(Count::Sent(interface.length_of(&p.frame)));
+        interface.count_frame(Count::Sent(interface.length_of(&p.frame)));
         device.transmit(p.frame);
     } else {
         backlog::receive(&interface.port, p.frame);

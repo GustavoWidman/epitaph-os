@@ -36,7 +36,7 @@ use crate::{
     namespace::{skip_inodes, Net, NetNs},
     netdev::{
         self, above::bridge_of, bridge, config, doorbell::Bell, ethernet as link, flags, links,
-        macvlan, neighbor, Address, Device, Frame, Interface, Offloads, ETHERNET_MTU,
+        macvlan, neighbor, wireguard, Address, Device, Frame, Interface, Offloads, ETHERNET_MTU,
     },
     percpu::{self, CpuSet},
     process::work,
@@ -65,6 +65,7 @@ pub(super) const TESTS: &[Test] = &[
     ("slow_card_address", slow_card_address),
     ("bridge_refusals", bridge_refusals),
     ("pile_of_many_namespaces", pile_of_many_namespaces),
+    ("failed_change_of_tunnel", failed_change_of_tunnel),
     ("last_hold_in_interrupt", last_hold_in_interrupt),
     ("last_snapshot_in_interrupt", last_snapshot_in_interrupt),
     ("numbers_do_not_repeat", numbers_do_not_repeat),
@@ -781,6 +782,37 @@ fn pile_of_many_namespaces() -> TestResult {
     check(!left, "an interface stays in its namespace")?;
     check(!has_above, "the card still has something on it")?;
     check(parts == 3, "the pile went in another number of parts")
+}
+
+/// A change that fails after it brought a WireGuard interface up or down
+/// leaves its sockets as they were.
+fn failed_change_of_tunnel() -> TestResult {
+    let net = Net::INITIAL;
+    let wanted = links::Wanted {
+        name: b"tunnel%d",
+        ..links::Wanted::default()
+    };
+    let port = wireguard::port(&net);
+    let tunnel = wireguard::of(&port).ok_or("it is no tunnel")?;
+    let interface = links::add(&net, &port, &wanted, None).map_err(|_| "no interface")?;
+    let turn = |flags, end: Result<(), Errno>| {
+        net.change(|draft| {
+            draft.set_flags(interface.index, flags)?;
+            end
+        })
+    };
+    let steps = [
+        (flags::UP, Err(Errno::EIO), false),
+        (flags::UP, Ok(()), true),
+        (0, Err(Errno::EIO), true),
+        (0, Ok(()), false),
+    ];
+    let went = steps.iter().try_for_each(|&(flags, end, up)| {
+        check(turn(flags, end) == end, "a change ended in another way")?;
+        check(tunnel.is_up() == up, "the sockets do not fit the interface")
+    });
+    links::delete(&interface, None).map_err(|_| "it does not go away")?;
+    went
 }
 
 /// A marker behind the work the test left on the FIFO.

@@ -1,2 +1,3 @@
 kernel/net/bridge/br_netfilter.ko
 kernel/net/bridge/netfilter/nf_conntrack_bridge.ko
+kernel/drivers/net/wireguard/wireguard.ko

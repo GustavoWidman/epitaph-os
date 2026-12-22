@@ -118,7 +118,7 @@ pub fn receive_frame(port: &Port, frame: Frame) {
 /// [`receive_frame`] for a frame that is known to be for this machine if
 /// `ours` says so, whatever address it has.
 pub fn arrive(port: &Port, mut frame: Frame, ours: bool) {
-    port.count(Count::Received(port.length_of(&frame)));
+    port.count_frame(Count::Received(port.length_of(&frame)));
     frame.packet.nested = 0;
     frame.header.take_tag(&mut frame.packet);
     enter(port, frame, ours);
@@ -297,7 +297,7 @@ pub fn transmit(interface: &Interface, frame: Frame, sender: Option<&PacketSocke
         if interface.traffic.active() {
             return super::qdisc::send(interface, super::qdisc::Outgoing { frame, local: None });
         }
-        interface.count(Count::Sent(interface.length_of(&frame)));
+        interface.count_frame(Count::Sent(interface.length_of(&frame)));
         device.transmit(frame);
     };
     let mut offloads = device.offloads();
