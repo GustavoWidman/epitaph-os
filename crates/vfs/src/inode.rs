@@ -965,8 +965,8 @@ pub trait Inode: Any + Send + Sync {
     /// file's times do, and the mapping lets stores through. It calls
     /// [`Inode::page_mkwrite`] with no lock held if this is `false`, then
     /// asks again. Never sleeps.
-    fn page_stored(&self, _index: u64) -> bool {
-        true
+    fn page_stored(&self, index: u64) -> bool {
+        self.page_writable(index)
     }
 
     /// Readies page `index` for stores through a shared mapping: gives it
