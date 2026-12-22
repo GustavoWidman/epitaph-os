@@ -10,6 +10,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use abi::{aio::*, Errno, Pod};
 use cred::Capability;
+use order::store_first;
 use vfs::{OpenFile, PollEvents, Watcher};
 
 use super::{
@@ -497,8 +498,9 @@ impl Poll {
             if ready.0 != 0 {
                 return self.end(ready);
             }
-            self.claimed.store(false, Ordering::Release);
-            // What was announced meanwhile found it claimed.
+            // What was announced meanwhile found it claimed. What is announced
+            // after the next look must not.
+            store_first(&self.claimed, false);
             if (self.file.poll() & self.events).0 == 0 || !self.claim() {
                 return;
             }
