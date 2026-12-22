@@ -48,7 +48,8 @@ impl Dump {
                 if set.config.timeout.is_some() {
                     set.purge(now, false);
                 }
-                host.breathe();
+                // A dump takes no more for that.
+                let _ = host.breathe();
                 // The directory and open dumps do not count as rule or list references.
                 let dumps = named.slot.dumps.fetch_add(1, Relaxed) + 1;
                 let references = Arc::strong_count(&named.slot).saturating_sub(dumps + 1) as u32;
