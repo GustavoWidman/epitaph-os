@@ -87,7 +87,8 @@ impl Debug for X86_64 {
     ) -> Vec<u8> {
         let saved = registers.context.registers.bytes();
         match (note, fpu::layout()) {
-            (NoteType::NT_PRFPREG, _) => saved[..FXSAVE_SIZE].to_vec(),
+            (NoteType::NT_PRFPREG, Some(layout)) => layout.read_fxsave(saved),
+            (NoteType::NT_PRFPREG, None) => saved[..FXSAVE_SIZE].to_vec(),
             (NoteType::NT_X86_XSTATE, Some(layout)) => layout.read(saved),
             _ => general(registers).as_bytes().to_vec(),
         }

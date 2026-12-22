@@ -7,7 +7,7 @@ use core::{
     sync::atomic::{AtomicU32, AtomicU8, Ordering},
 };
 
-use ptrace::xsave::{Layout, AVX, AVX512, LEAST_SIZE, SSE, X87};
+use ptrace::xsave::{Layout, AVX, AVX512, FCW_DEFAULT, LEAST_SIZE, SSE, X87};
 use spin::Once;
 
 use super::cpu;
@@ -24,9 +24,8 @@ const CPUID_XSAVE: u32 = 1 << 26;
 const CPUID_STATE: u32 = 0xd;
 const CPUID_XSAVEOPT: u32 = 1 << 0;
 
-/// The x87 control word and MXCSR a new program starts with: every exception
-/// masked, round to nearest.
-const FCW_DEFAULT: u16 = 0x037f;
+/// The MXCSR a new program starts with: every exception masked, round to
+/// nearest.
 const MXCSR_DEFAULT: u32 = 0x1f80;
 /// The `MXCSR_MASK` of a CPU whose FXSAVE image leaves the field zero.
 const MXCSR_MASK_DEFAULT: u32 = 0xffbf;
