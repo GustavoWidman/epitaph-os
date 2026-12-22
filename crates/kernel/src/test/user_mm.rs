@@ -5,7 +5,7 @@ use abi::Errno;
 
 use super::{check, Test, TestResult};
 use crate::mm::{
-    self,
+    self, frame, paging,
     user::{
         layout::{Layout, RANDOM_BITS, RANDOM_BITS_RANGE, STACK_GUARD, STACK_LIMIT},
         Access, AddressSpace, Backing, Fault, Placement, Protection, Sharing, Traits, VmaName,
@@ -28,6 +28,7 @@ pub(super) const TESTS: &[Test] = &[
     ("returns_memory", returns_memory),
     ("cow_returns_memory", cow_returns_memory),
     ("scan_skips_holes", || in_new_space(scan_skips_holes)),
+    ("uncounted_zeroes", || in_new_space(uncounted_zeroes)),
 ];
 
 fn returns_memory() -> TestResult {
@@ -539,4 +540,53 @@ fn scan_skips_holes(space: &mut AddressSpace) -> TestResult {
         check(looks < 10, "a scan went through addresses without tables")?;
     }
     check(out.is_empty(), "a page went to swap at the first look")
+}
+
+/// However many entries have the page of zeroes, nobody counts them, and a
+/// store still gets a copy of it.
+fn uncounted_zeroes(space: &mut AddressSpace) -> TestResult {
+    let base = anonymous(space, Placement::Anywhere, 64, RW, Sharing::Private)?;
+    let owners = |space: &AddressSpace, page: u64| {
+        let mapped = paging::query(space.root().table(), at(base, page * PAGE));
+        mapped.map(|(frame, _)| (frame, frame::page_info(frame).refcount()))
+    };
+    let touch = |space: &mut AddressSpace, page: u64, access| {
+        let touched = space.handle_fault(at(base, page * PAGE), access);
+        touched.map_err(|_| "a fault failed")
+    };
+    touch(space, 0, Access::Read)?;
+    let first = owners(space, 0);
+    for page in 1..64 {
+        touch(space, page, Access::Read)?;
+    }
+    check(
+        first.is_some() && owners(space, 0) == first && owners(space, 63) == first,
+        "the owners of the page of zeroes are counted",
+    )?;
+    touch(space, 0, Access::Write)?;
+    let copy = owners(space, 0);
+    check(
+        copy.is_some_and(|(frame, owners)| {
+            Some(frame) != first.map(|(zero, _)| zero) && owners == 1
+        }),
+        "a store got to the page of zeroes",
+    )?;
+    space
+        .unmap(base, 64 * PAGE_SIZE)
+        .map_err(|_| "unmapping failed")?;
+    touch_again(space, first.map(|(_, owners)| owners))
+}
+
+/// The page of zeroes has as many owners as `expected` once those that had
+/// it are gone.
+fn touch_again(space: &mut AddressSpace, expected: Option<u32>) -> TestResult {
+    let page = anonymous(space, Placement::Anywhere, 1, RW, Sharing::Private)?;
+    space
+        .handle_fault(page, Access::Read)
+        .map_err(|_| "a fault failed")?;
+    let zero = paging::query(space.root().table(), page).map(|(frame, _)| frame);
+    check(
+        zero.map(|zero| frame::page_info(zero).refcount()) == expected,
+        "the end of a mapping took owners from the page of zeroes",
+    )
 }

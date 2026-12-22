@@ -35,7 +35,8 @@ pub(super) fn will_run(frame: PhysAddr) {
     }
     let info = frame::page_info(frame);
     // Only these are asked again whether they are in step when they are freed.
-    let state = (info.state() == FrameState::Allocated && info.order() == 0).then(|| info.code());
+    let is_page = matches!(info.state(), FrameState::Allocated | FrameState::Kept);
+    let state = (is_page && info.order() == 0).then(|| info.code());
     if state.is_none_or(|state| state.load(Ordering::Acquire) != IN_STEP) {
         put_in_step(frame, state);
     }
