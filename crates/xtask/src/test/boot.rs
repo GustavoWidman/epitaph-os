@@ -600,7 +600,11 @@ impl Session {
         let limit = scaled(image.boot_timeout());
         let kernel = kernel_path(boot.target, boot.kind);
         let idle = scaled(image.idle_timeout());
-        let mut suite = image.suite().map(Suite::new);
+        // A boot that a script has for itself never comes to the end of the
+        // suite if the script ends in a reset.
+        let is_cut_short =
+            boot.variant.options.is_some() && boot.scripts.iter().any(|script| script.resets());
+        let mut suite = image.suite().filter(|_| !is_cut_short).map(Suite::new);
         let mut driver = Driver::new(&boot.scripts, start);
         let mut hooks = Hooks::new(std::mem::take(&mut self.hooks));
         let mut console = Vec::new();
