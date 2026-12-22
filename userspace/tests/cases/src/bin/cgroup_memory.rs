@@ -331,8 +331,9 @@ fn kills_who_shares() {
 /// The end of one process is enough: its parent, which uses little, finds
 /// room as soon as it knows, also while others go over the memory of every
 /// process, as cutting a file short does. Linux ends the parent, too, now and
-/// then.
+/// then, so a few rounds there show that the test itself works.
 fn kills_no_more() {
+    let rounds = if is_epitaph() { 300 } else { 30 };
     let group = Group::new("no-more", "+memory");
     group.set("memory.max", 8 * M);
     let paths = [0, 1, 2].map(|i| format!("/cut-short-{i}"));
@@ -347,7 +348,7 @@ fn kills_no_more() {
         })
     });
     let parent = spawn_in(&group, || {
-        for _ in 0..300 {
+        for _ in 0..rounds {
             let child = sys::spawn(|| {
                 touch(16 * M);
                 0
