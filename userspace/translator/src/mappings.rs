@@ -389,10 +389,13 @@ impl<'a> Fetch<'a> {
             if prot & EXEC == 0 || address >= START {
                 break;
             }
+            // The bytes that the first instruction can have. `shared` looked
+            // at their pages when the compiler chose the kind of the unit.
+            let first = pc == self.root && done < LONGEST as usize;
             // Other units stop where write protection proves nothing. The
-            // root had it when the compiler decided against a checked unit.
+            // first instruction needs a checked one if it can reach there.
             if !self.checked && unprotected(prot) {
-                self.moved.set(pc == self.root);
+                self.moved.set(first);
                 break;
             }
             let writable = prot & WRITE != 0 && !self.checked;
@@ -405,7 +408,7 @@ impl<'a> Fetch<'a> {
             {
                 // A speculative successor can end the graph. Retry a
                 // blocked root after releasing the generation lock.
-                self.blocked.set(pc == self.root && done < 15);
+                self.blocked.set(first);
                 break;
             }
             if writable && !maps.protected.contains(&p) && !maps.protect(p, true) {
