@@ -427,8 +427,9 @@ pub fn bytes_taken(buffer: &Vec<u8>) -> usize {
     }
 }
 
-/// Whether `layout` is that of a `vfs::Page`, which alone asks to be aligned
-/// to a page. Whoever uses it counts it.
+/// Whether `layout` is that of a `vfs::Page`. Whoever uses it counts it. A
+/// `block::buffer::Bounce` of one page asks for the same, and nobody counts
+/// that.
 fn is_contents(layout: Layout) -> bool {
     layout.size() == PAGE_SIZE && layout.align() == PAGE_SIZE
 }
