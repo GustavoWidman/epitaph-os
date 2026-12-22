@@ -38,6 +38,7 @@ let
     boot.kernelParams = lib.optional (!cfg.journal) "epitaph.journal-writer=0";
     system.systemBuilderCommands = ''
       ln -s ${programs config} "$out/epitaph-programs"
+      ln -s ${config.hardware.firmware}/lib/firmware "$out/firmware"
     '';
 
     systemd.services.epitaph-confirm = {
