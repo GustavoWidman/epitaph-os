@@ -117,11 +117,12 @@ impl BlockDevice for Mem {
 
     /// Leaves junk in the blocks, as a disk may, so that one that is still
     /// in use, or that a crash brings back, shows.
-    fn discard(&self, runs: &[(u64, u64)]) {
+    fn discard(&self, runs: &[(u64, u64)]) -> Result<(), Error> {
         for &(start, len) in runs {
             let junk = vec![0xDD; len as usize];
-            let _ = self.write(&[(start, &junk)]);
+            self.write(&[(start, &junk)])?;
         }
+        Ok(())
     }
 }
 

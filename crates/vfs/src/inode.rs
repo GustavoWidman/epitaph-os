@@ -1091,6 +1091,15 @@ pub struct FsStats {
     pub fsid: [i32; 2],
 }
 
+/// What `FITRIM` takes, in bytes: a range, and the shortest run of free
+/// blocks worth a discard.
+#[derive(Clone, Copy, Debug)]
+pub struct TrimRange {
+    pub start: u64,
+    pub len: u64,
+    pub shortest: u64,
+}
+
 /// A mounted or mountable filesystem.
 pub trait FileSystem: Send + Sync {
     fn root(&self) -> Arc<dyn Inode>;
@@ -1171,6 +1180,20 @@ pub trait FileSystem: Send + Sync {
     /// and makes it durable, as `sync` and `syncfs` ask.
     fn sync(&self) -> Result<()> {
         Ok(())
+    }
+
+    /// Whether [`FileSystem::trim`] can do anything: `ENOTTY` for a
+    /// filesystem without it, another error for a disk that discards
+    /// nothing or a state that forbids it.
+    fn may_trim(&self) -> Result<()> {
+        Err(Errno::ENOTTY)
+    }
+
+    /// `FITRIM`: tells the disk which blocks are free, in a range of bytes
+    /// of the filesystem, where a run of them is long enough. Returns how
+    /// many bytes that was.
+    fn trim(&self, _range: TrimRange) -> Result<u64> {
+        self.may_trim().and(Err(Errno::ENOTTY))
     }
 
     /// `MS_REMOUNT`: takes changes again, or stops taking them after

@@ -68,8 +68,8 @@ use vfs::{
     ahead::{Faults, Marks, Nearby, Reads},
     flags, Acl, AclKind, Acls, Arrival, Cached, Dev, DirEntry, DirectIo, FileSystem, FileType,
     FileUsage, FsStats, Handle, Inode, Known, Metadata, NewNode, Page, PageSet, PollEvents,
-    RenameMode, SetAttr, TimeSet, Told, Watcher, WriteAt, WriteErrors, PAGE_SIZE, S_ISGID, S_ISUID,
-    XATTR_CREATE, XATTR_REPLACE,
+    RenameMode, SetAttr, TimeSet, Told, TrimRange, Watcher, WriteAt, WriteErrors, PAGE_SIZE,
+    S_ISGID, S_ISUID, XATTR_CREATE, XATTR_REPLACE,
 };
 
 use crate::{
@@ -87,6 +87,7 @@ use crate::{
 };
 
 mod fiemap;
+mod trim;
 pub use fiemap::{fiemap, swap_runs};
 
 const PAGE: u64 = PAGE_SIZE as u64;
@@ -194,13 +195,14 @@ impl ext4::BlockDevice for Source {
         until_sent(|| self.device.cache.write_durable(&self.device, blocks))
     }
 
-    fn discard(&self, runs: &[(u64, u64)]) {
-        if self.discards {
-            let runs = runs
-                .iter()
-                .map(|&(start, len)| (start / SECTOR_SIZE, len / SECTOR_SIZE));
-            let _ = self.device.erase(Op::Discard, runs);
+    fn discard(&self, runs: &[(u64, u64)]) -> Result<(), Error> {
+        if !self.discards {
+            return Ok(());
         }
+        let runs = runs
+            .iter()
+            .map(|&(start, len)| (start / SECTOR_SIZE, len / SECTOR_SIZE));
+        self.device.erase(Op::Discard, runs).map_err(source_error)
     }
 }
 
@@ -452,10 +454,16 @@ struct Shared {
     /// to a block; a commit holds it to write while it takes the running
     /// transaction out.
     changes: RwLock<()>,
-    /// One commit or checkpoint on its way to the disk at a time.
+    /// One commit, checkpoint or step of a trim on its way to the disk at a
+    /// time.
     committing: Mutex<()>,
+    /// How many wait to commit, which a trim lets go first.
+    commits_waiting: AtomicUsize,
     /// `discard`: commits tell the disk which blocks they freed.
     discard: AtomicBool,
+    /// Mounted without a look at the journal, whose changes the bitmaps on
+    /// the disk may lack.
+    noload: bool,
     /// The files with dirty pages, writeback in flight, or times not yet
     /// in the transaction.
     dirty: SpinLock<BTreeMap<u32, Arc<Node>>>,
@@ -577,7 +585,20 @@ impl Shared {
         if !sched::may_wait() {
             return Err(Errno::EAGAIN);
         }
-        let _one = self.committing.lock();
+        let _one = self.turn_to_commit();
+        self.commit_in_turn(sequence)
+    }
+
+    /// Waits for `committing`, ahead of the next step of a trim.
+    fn turn_to_commit(&self) -> MutexGuard<'_, ()> {
+        self.commits_waiting.fetch_add(1, Ordering::Relaxed);
+        let one = self.committing.lock();
+        self.commits_waiting.fetch_sub(1, Ordering::Relaxed);
+        one
+    }
+
+    /// [`Shared::commit_through`] for a caller that holds `committing`.
+    fn commit_in_turn(&self, sequence: Option<u32>) -> Result<bool, Errno> {
         if !self.fs.read().writable() {
             return Ok(false);
         }
@@ -632,8 +653,9 @@ impl Shared {
     /// Makes `change` to the filesystem, with a commit first if the running
     /// transaction is near what the journal holds, and with one commit and
     /// another try if it finds no room, since blocks freed by the running
-    /// transaction come back only then. A failed try must leave the
-    /// filesystem whole. The caller holds none of the locks a commit takes.
+    /// transaction come back only then. No trim holds blocks during that
+    /// try. A failed try must leave the filesystem whole. The caller holds
+    /// none of the locks a commit takes.
     fn change<T>(
         &self,
         change: impl Fn(&mut Filesystem<Source>) -> Result<T, Error>,
@@ -642,7 +664,11 @@ impl Shared {
         let first = change(&mut self.fs.write());
         match first {
             Err(Error::NoSpace) => {
-                self.commit_through(None)?;
+                if !sched::may_wait() {
+                    return Err(Errno::EAGAIN);
+                }
+                let _one = self.turn_to_commit();
+                self.commit_in_turn(None)?;
                 change(&mut self.fs.write()).map_err(report)
             }
             result => result.map_err(report),
@@ -799,7 +825,7 @@ impl Shared {
             return Ok(Some(()));
         }
         let stats = fs.stats();
-        let margin = (stats.blocks / 50).clamp(16, 4096) + self.kept_from_caller();
+        let margin = spare_blocks(&stats) + self.kept_from_caller();
         let promised = self
             .reserved
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |promised| {
@@ -849,7 +875,11 @@ impl Shared {
         if let Some(done) = first {
             return Ok(done);
         }
-        self.commit_through(None)?;
+        if !sched::may_wait() {
+            return Err(Errno::EAGAIN);
+        }
+        let _one = self.turn_to_commit();
+        self.commit_in_turn(None)?;
         attempt(&self.fs.read())?.ok_or(Errno::ENOSPC)
     }
 
@@ -1023,6 +1053,11 @@ impl Shared {
         let nodes = core::mem::take(&mut *self.nodes.lock());
         drop(nodes);
     }
+}
+
+/// The free blocks that promises to pages leave alone.
+fn spare_blocks(stats: &ext4::Stats) -> u64 {
+    (stats.blocks / 50).clamp(16, 4096)
 }
 
 /// Whether anything but the tables of [`Shared`], whose dirty files are
@@ -1353,7 +1388,9 @@ fn start(
         read_only: AtomicBool::new(read_only),
         changes: RwLock::new(()),
         committing: Mutex::new(()),
+        commits_waiting: AtomicUsize::new(0),
         discard: AtomicBool::new(false),
+        noload: options.noload,
         dirty: SpinLock::new(BTreeMap::new()),
         data_writes: AtomicU64::new(0),
         flushed_writes: AtomicU64::new(0),
@@ -1641,6 +1678,14 @@ impl FileSystem for Ext4Fs {
     fn options(&self) -> String {
         let discard = self.shared.discard.load(Ordering::Relaxed);
         String::from(if discard { ",discard" } else { "" })
+    }
+
+    fn may_trim(&self) -> vfs::Result<()> {
+        self.shared.may_trim()
+    }
+
+    fn trim(&self, range: TrimRange) -> vfs::Result<u64> {
+        self.shared.trim(range)
     }
 
     fn remount(&self, read_only: bool) -> vfs::Result<()> {

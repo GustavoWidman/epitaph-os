@@ -50,7 +50,9 @@ pub use crc::use_instructions as use_crc_instructions;
 pub use data::Mapping;
 pub use dir::{DirEntry, Entry};
 pub use inode::{Inode, Time, CHANGEABLE_FLAGS, VISIBLE_FLAGS};
-pub use write::{Attr, Checkpoint, Commit, NewNode, NodeKind, Rename, Run, XattrSet};
+pub use write::{
+    Attr, Checkpoint, Commit, NewNode, NodeKind, Rename, Run, Trim, Trimming, XattrSet,
+};
 pub use xattr::Xattr;
 
 use superblock::Superblock;
@@ -147,7 +149,9 @@ pub trait BlockDevice: BlockSource {
     /// length, hold nothing worth keeping, and returns once it knows. Freed
     /// blocks are discarded after the transaction that freed them is
     /// durable; a device without discard ignores it.
-    fn discard(&self, _runs: &[(u64, u64)]) {}
+    fn discard(&self, _runs: &[(u64, u64)]) -> Result<(), Error> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -421,6 +425,11 @@ impl<S: BlockSource> Filesystem<S> {
     /// read-only open sees the filesystem as of before them.
     pub fn needs_recovery(&self) -> bool {
         self.sb.needs_recovery
+    }
+
+    /// Whether the filesystem has a journal of its own.
+    pub fn has_journal(&self) -> bool {
+        self.sb.compat & superblock::COMPAT_HAS_JOURNAL != 0
     }
 
     pub fn stats(&self) -> Stats {

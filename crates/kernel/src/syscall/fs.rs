@@ -9,7 +9,7 @@ use abi::{
 };
 use cred::Capability;
 use landlock::Fs;
-use vfs::{Access, FdTable, FileType, OpenFile, Whence};
+use vfs::{Access, FdTable, FileType, OpenFile, Path, TrimRange, Whence};
 
 use super::{mount_ids, net::AnySocket, read_path, with_caller, Result};
 use crate::{
@@ -637,6 +637,7 @@ pub fn ioctl(fd: i32, cmd: u32, arg: u64) -> Result {
             crate::fs::ext4::fiemap(&**path.inode(), arg)?;
             Ok(0)
         }
+        Ioctl::FITRIM if !is_device(&file) => trim(file.path().ok_or(Errno::ENOTTY)?, arg),
         Ioctl::FIONREAD
             if file
                 .path()
@@ -670,6 +671,29 @@ pub fn ioctl(fd: i32, cmd: u32, arg: u64) -> Result {
         }
         _ => file.ioctl(cmd, arg),
     }
+}
+
+/// `FITRIM` on the filesystem of `path`: a `struct fstrim_range`, whose
+/// length says afterwards how much was discarded.
+fn trim(path: &Path, arg: u64) -> Result {
+    let file_type = path.file_type();
+    if !matches!(file_type, FileType::Regular | FileType::Directory) {
+        return Err(Errno::ENOTTY);
+    }
+    let filesystem = path.filesystem();
+    let may = filesystem.may_trim();
+    if may != Err(Errno::ENOTTY) {
+        process::require(Capability::SysAdmin)?;
+    }
+    may?;
+    let [start, len, shortest]: [u64; 3] = uaccess::read(arg)?;
+    let trimmed = filesystem.trim(TrimRange {
+        start,
+        len,
+        shortest,
+    })?;
+    uaccess::write(arg, &[start, trimmed, shortest])?;
+    Ok(0)
 }
 
 /// Whether Linux answers `request` for any file, and passes none on to a
