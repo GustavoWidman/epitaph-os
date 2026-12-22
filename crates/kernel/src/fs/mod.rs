@@ -59,20 +59,6 @@ pub fn vfs() -> &'static Vfs {
     &VFS.get().expect("the VFS is not mounted yet").0
 }
 
-/// What a task does while it waits for a VFS lock a filesystem call may
-/// hold across disk I/O: lets the holder run, unless interrupts are off,
-/// where it cannot switch.
-fn relax() {
-    use crate::arch::{Arch, Cpu, CurrentArch};
-    let enabled = CurrentArch::cpu().disable_interrupts();
-    CurrentArch::cpu().restore_interrupts(enabled);
-    if enabled {
-        crate::sched::relax();
-    } else {
-        core::hint::spin_loop();
-    }
-}
-
 /// The table of names takes one part in this many of memory, and no more
 /// than 8 MiB, which is room for 60000 names.
 const NAMES_SHARE: usize = 1024;
@@ -139,7 +125,6 @@ pub fn init() -> (&'static Vfs, Option<&'static str>) {
         });
         // SAFETY: the archive was only read by the unpacking above.
         unsafe { initrd::release() };
-        vfs::set_relax(relax);
         vfs::set_pause(|| {
             check_unlocked();
             crate::sched::reschedule_if_needed();

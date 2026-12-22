@@ -11,14 +11,14 @@ use core::{
 };
 
 use order::store_first;
-use vfs::PollEvents;
+use vfs::{PollEvents, SleepyMutex};
 
 use super::{check, sched::Join, Test, TestResult};
 use crate::{
     arch::{Arch, Cpu, CurrentArch, Paging, Platform},
     console, irq,
     mm::{
-        frame,
+        self, frame,
         paging::{self, PageFlags},
         stack::LARGE_STACK_PAGES,
         tlb,
@@ -62,6 +62,9 @@ pub(super) const TESTS: &[Test] = &[
     ("sampler_waits", sampler_waits),
     ("held_kicks", held_kicks),
     ("wakes_with_held_kicks", wakes_with_held_kicks),
+    ("sleepy_mutex", sleepy_mutex),
+    ("sleepy_mutex_in_order", sleepy_mutex_in_order),
+    ("sleepy_mutex_without_memory", sleepy_mutex_without_memory),
     ("tlb_shootdown", tlb_shootdown),
     ("barrier_waits", barrier_waits),
     ("root_in_use", root_in_use),
@@ -214,6 +217,139 @@ fn locked_counter() -> TestResult {
         total == threads as u64 * INCREMENTS,
         "increments under the lock were lost",
     )
+}
+
+/// Threads that sleep for a lock, whose holder gives the CPU away or sleeps
+/// now and then, all get it, and none is asleep once it is free for good.
+fn sleepy_mutex() -> TestResult {
+    const ROUNDS: u64 = 2000;
+    let online = percpu::online();
+    let counter = Arc::new(SleepyMutex::new(0u64));
+    let join = Join::new();
+    for cpu in online.iter() {
+        for _ in 0..COUNTERS_PER_CPU {
+            let counter = counter.clone();
+            join.spawn_on(only(cpu), move || {
+                for round in 0..ROUNDS {
+                    let mut count = counter.lock();
+                    let seen = *count;
+                    match round % 64 {
+                        0 => sched::sleep(Duration::from_micros(50)),
+                        1..8 => sched::yield_now(),
+                        _ => {}
+                    }
+                    *count = seen + 1;
+                }
+                Ok(())
+            })?;
+        }
+    }
+    let threads = online.len() * COUNTERS_PER_CPU;
+    join.wait(threads)?;
+    let total = *counter.lock();
+    check(
+        total == threads as u64 * ROUNDS,
+        "increments under the lock were lost",
+    )
+}
+
+/// How many threads wait for one lock where there are to be many.
+const MANY_WAITERS: usize = 650;
+
+/// Many threads that sleep for a lock get it in the order they came, beside
+/// others that sleep for another one.
+fn sleepy_mutex_in_order() -> TestResult {
+    let here = only(percpu::this().id);
+    let locks = [(); 2].map(|()| Arc::new(SleepyMutex::new(Vec::new())));
+    let held = locks.each_ref().map(|lock| lock.lock());
+    let join = Join::new();
+    for number in 0..MANY_WAITERS {
+        let lock = locks[number % 2].clone();
+        let waiter = join.spawn_on(here, move || {
+            lock.lock().push(number);
+            Ok(())
+        })?;
+        // It sleeps for nothing else.
+        while waiter.state() != sched::State::Blocked {
+            sched::yield_now();
+        }
+    }
+    drop(held);
+    join.wait(MANY_WAITERS)?;
+    for (first, lock) in locks.iter().enumerate() {
+        let came = (first..MANY_WAITERS).step_by(2);
+        check(lock.lock().iter().copied().eq(came), "out of turn")?;
+    }
+    Ok(())
+}
+
+/// Takes all memory there is on this CPU while `work` runs.
+fn without_memory(work: impl FnOnce()) -> TestResult {
+    let mut frames = Vec::with_capacity(mm::stats().total_bytes as usize / PAGE_SIZE);
+    let mut objects: Vec<Vec<u8>> = Vec::with_capacity(1 << 16);
+    while let Some(frame) = frame::alloc_frame(frame::Purpose::Kernel) {
+        frames.push(frame);
+    }
+    for size in (16..=1024).rev().step_by(16) {
+        while objects.len() < objects.capacity() {
+            let mut object = Vec::new();
+            if object.try_reserve_exact(size).is_err() {
+                break;
+            }
+            objects.push(object);
+        }
+    }
+    let is_all = objects.len() < objects.capacity();
+    work();
+    drop(objects);
+    for frame in frames {
+        frame::free_frames(frame, 0);
+    }
+    check(is_all, "small objects were left")
+}
+
+/// Waiting for a lock takes no memory: many threads that begin to when there
+/// is none all get it.
+fn sleepy_mutex_without_memory() -> TestResult {
+    let here = only(percpu::this().id);
+    let lock = Arc::new(SleepyMutex::new(0));
+    // The waiters that may start, those at the lock, and those that had it.
+    let [begun, waiting, done] = [(); 3].map(|()| Arc::new(AtomicUsize::new(0)));
+    let until = |count: &AtomicUsize, least| {
+        while count.load(Ordering::Acquire) < least {
+            sched::yield_now();
+        }
+    };
+    let join = Join::new();
+    for _ in 0..MANY_WAITERS {
+        let (lock, begun) = (lock.clone(), begun.clone());
+        let (waiting, done) = (waiting.clone(), done.clone());
+        join.spawn_on(here, move || {
+            until(&begun, 1);
+            waiting.fetch_add(1, Ordering::AcqRel);
+            *lock.lock() += 1;
+            done.fetch_add(1, Ordering::AcqRel);
+            // With memory again it can end.
+            until(&begun, 2);
+            Ok(())
+        })?;
+    }
+    let shared = lock.clone();
+    join.spawn_on(here, move || {
+        let result = without_memory(|| {
+            let held = shared.lock();
+            begun.store(1, Ordering::Release);
+            until(&waiting, MANY_WAITERS);
+            (0..100).for_each(|_| sched::yield_now());
+            drop(held);
+            until(&done, MANY_WAITERS);
+        });
+        begun.store(2, Ordering::Release);
+        result
+    })?;
+    join.wait(MANY_WAITERS + 1)?;
+    let total = *lock.lock();
+    check(total == MANY_WAITERS, "a waiter did not get the lock")
 }
 
 /// CPUs that share a lock never see what one that has it alone is in the
