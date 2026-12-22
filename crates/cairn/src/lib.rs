@@ -8,6 +8,7 @@
 
 extern crate alloc;
 use alloc::{collections::BTreeMap, sync::Arc, vec, vec::Vec};
+use pages::Pages;
 use space::Space;
 use tree::{Key, Pointer, Tree};
 
@@ -17,6 +18,7 @@ pub use data::Place;
 mod inode;
 pub use inode::{Inode, Kind, New, MAX_SIZE};
 mod names;
+mod pages;
 pub use names::Entry;
 mod space;
 mod tree;
@@ -474,8 +476,7 @@ pub struct Volume<D> {
     disk: D,
     tree: Tree,
     space: Space,
-    // Index each block separately so later writes can replace part of a run.
-    pages: BTreeMap<u32, (Arc<Vec<u8>>, usize)>,
+    pages: Pages,
     slot: u32,
     generation: u64,
     checkpoint_generation: u64,
@@ -485,7 +486,6 @@ pub struct Volume<D> {
     chain: u32,
     pending: Pending,
     buffer: Vec<u8>,
-    in_place: bool,
     failed: bool,
     // Places for nodes that the change under way leaves free.
     keep: u32,
@@ -507,7 +507,7 @@ impl<D: Device> Volume<D> {
             space: Space::new(disk.blocks())?,
             disk,
             tree: Tree::default(),
-            pages: BTreeMap::new(),
+            pages: Pages::default(),
             slot: 1,
             generation: 0,
             checkpoint_generation: 0,
@@ -517,7 +517,6 @@ impl<D: Device> Volume<D> {
             chain: 0,
             pending: Pending::default(),
             buffer: Vec::new(),
-            in_place: false,
             failed: false,
             keep: 0,
             given: 0,
@@ -882,11 +881,14 @@ impl<D: Device> Volume<D> {
         })
     }
 
+    /// Keeps `data` from `start` on for the blocks from `block` on. It goes
+    /// there once the record `after` is durable.
     fn cache_run(
         &mut self,
         block: u32,
         mut data: Vec<u8>,
         start: usize,
+        after: u64,
         replay: bool,
     ) -> Arc<Vec<u8>> {
         let len = data.len();
@@ -895,41 +897,33 @@ impl<D: Device> Volume<D> {
         if !replay {
             self.pending.data(run.clone(), len);
         }
-        for (i, at) in (start..run.len()).step_by(BLOCK).enumerate() {
-            self.pages.insert(block + i as u32, (run.clone(), at));
-        }
+        self.pages.insert(block, &run, start, after);
         run
     }
 
-    fn write_pages(&mut self) -> Result<()> {
-        let mut pages = core::mem::take(&mut self.pages).into_iter().peekable();
-        let mut merged = Vec::new();
-        while let Some((block, (run, start))) = pages.next() {
-            let mut end = start + BLOCK;
-            let mut next = block + 1;
-            merged.clear();
-            let last = block + (PIECE / BLOCK) as u32;
-            while let Some((_, (other, at))) = pages.next_if(|(b, _)| *b == next && *b < last) {
-                next += 1;
-                if merged.is_empty() && Arc::ptr_eq(&run, &other) && at == end {
-                    end += BLOCK;
-                } else {
-                    if merged.is_empty() {
-                        merged.extend_from_slice(&run[start..end]);
-                    }
-                    merged.extend_from_slice(&other[at..at + BLOCK]);
-                }
-            }
-            self.disk.write(
-                block,
-                if merged.is_empty() {
-                    &run[start..end]
-                } else {
-                    &merged
-                },
-            )?;
-        }
-        Ok(())
+    /// Bytes that the next checkpoint has to send to blocks of files.
+    pub fn unsent(&self) -> usize {
+        self.pages.waiting() * BLOCK
+    }
+
+    /// Whether some of them wait for the log, by a call of [`log`](Self::log)
+    /// and a flush of the device after it.
+    pub fn needs_log(&self) -> bool {
+        self.pages.needs_log()
+    }
+
+    /// Sends data to blocks of files ahead of the next checkpoint, so that
+    /// others can use the volume while the disk writes most of it. Starts at
+    /// the block `from`, stops after `most` bytes and returns the block to go
+    /// on with, if there is one.
+    ///
+    /// `durable` is a [`generation`](Self::generation) that a flush of the
+    /// device has made durable. Data that later records have stays.
+    pub fn write_back(&mut self, durable: u64, from: u32, most: usize) -> Result<Option<u32>> {
+        self.writable()?;
+        let result = self.pages.send(&mut self.disk, durable, from, most);
+        self.failed |= result.is_err();
+        result
     }
 
     pub fn checkpoint(&mut self) -> Result<()> {
@@ -943,14 +937,12 @@ impl<D: Device> Volume<D> {
         }
         // A new root can commit fresh blocks directly. Only in-place
         // writes need a durable log to repair the old root after a cut.
-        if self.in_place {
+        if self.needs_log() {
             self.write_log()?;
             self.disk.flush()?;
-            self.in_place = false;
-        } else {
-            self.pending.clear();
         }
-        self.write_pages()?;
+        self.pending.clear();
+        self.pages.send_all(&mut self.disk)?;
         let slot = 1 - self.slot;
         let generation = self.next_generation()?;
         let root = self

@@ -216,6 +216,8 @@ pub(super) struct Sim {
     queue: Vec<Request>,
     /// Runs of the discards under way.
     discarding: Vec<(u32, u32)>,
+    /// The last generation that a flush made durable.
+    durable: u64,
     /// Leaves out the cuts.
     pub unchecked: bool,
     // First is the last completed barrier, last includes the operation in flight.
@@ -426,6 +428,12 @@ pub(super) fn step(fs: &mut Volume<Sim>, name: u8, op: Op) -> Result<()> {
         Op::Sync | Op::Checkpoint => {}
     }
     fs.disk.states.push(next);
+    // Data that the log has goes to its blocks a part at a time.
+    if fs.disk.rng.below(3) == 0 {
+        let from = fs.disk.rng.below(fs.disk.blocks() as usize) as u32;
+        let most = fs.disk.rng.below(32 * BLOCK);
+        fs.write_back(fs.disk.durable, from, most)?;
+    }
     let dir = parent(fs, name)?;
     let id = || fs.lookup(dir, &[name]);
     match op {
@@ -451,6 +459,7 @@ pub(super) fn step(fs: &mut Volume<Sim>, name: u8, op: Op) -> Result<()> {
             } else {
                 fs.checkpoint()?;
             }
+            fs.disk.durable = fs.generation();
             let durable = fs.disk.states.pop().unwrap();
             fs.disk.states.clear();
             fs.disk.states.push(durable);
@@ -477,6 +486,7 @@ pub(super) fn volume(seed: u64, blocks: u32, wrap: bool) -> Result<Volume<Sim>> 
         stable: fs.disk,
         queue: Vec::new(),
         discarding: Vec::new(),
+        durable: 0,
         unchecked: false,
         states: vec![State::default()],
         rng: Rng(seed ^ 0x9e3779b97f4a7c15),
