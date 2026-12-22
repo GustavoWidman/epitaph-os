@@ -1588,8 +1588,15 @@ fn input(config: &Config, packet: Packet, entrance: Entrance, meta: &mut Meta, o
     if kind == RouteKind::Broadcast {
         stats.group(v6, datagram.dst.is_multicast(), false, datagram.end);
     }
-    if index != LOOPBACK && !group && !forward::valid_source(config, link, &flow, None) {
-        return forward::martian(config, link, &datagram);
+    // What this machine sent to a group it is in itself has no frame.
+    if index != LOOPBACK && !(group && entrance.ethernet.is_none()) {
+        if group {
+            // The way back is the same for all groups.
+            flow.dst = Ipv4Addr::UNSPECIFIED.into();
+        }
+        if !forward::valid_source(config, link, &flow, None) {
+            return forward::martian(config, link, &datagram);
+        }
     }
     if datagram.dst.is_multicast()
         && !matches!(datagram.protocol, ip::ICMPV6 | 2)

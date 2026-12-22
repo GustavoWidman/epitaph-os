@@ -480,6 +480,29 @@ fn sources() {
     expect(arrives(1, 2), true, "one behind any interface");
     expect(net.router.forget("10.3.0.0/24"), 0, "the route away");
     expect(arrives(0, 2), false, "one behind no interface");
+
+    // The same of what goes to a group.
+    let group = datagrams(&net.router, "239.1.2.3", PORT);
+    let here = "10.1.0.1".parse().unwrap();
+    must(
+        group.join_multicast_v4(&"239.1.2.3".parse().unwrap(), &here),
+        "a group",
+    );
+    must(group.set_read_timeout(soon), "a timeout");
+    let honest = datagrams(&net.client, "10.1.0.2", 0);
+    for (filter, from, arrives) in [
+        (0, &near, true),
+        (0, &honest, true),
+        (1, &near, false),
+        (1, &honest, true),
+        (2, &near, false),
+    ] {
+        net.router.set("ipv4/conf/all/rp_filter", filter);
+        net.router.set("ipv4/conf/near/rp_filter", 0);
+        send(from, "239.1.2.3", 10);
+        let what = format!("what arrives of a group with the filter {filter}");
+        expect(received(&group).is_some(), arrives, &what);
+    }
 }
 
 /// A router that sends a packet back out the way it came tells the sender
