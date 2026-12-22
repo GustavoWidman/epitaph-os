@@ -657,14 +657,18 @@ impl Tables {
                 return Err(Error::Exists);
             }
             if flags.replace {
-                if same[0] == route {
+                // One of IPv6 replaces its like: a route that takes more hops
+                // or one that does not.
+                let like = |r: &Route| r.joins(r) == route.joins(&route);
+                let at = same.iter().position(|r| !v6 || like(r)).unwrap_or(0);
+                if same[at] == route {
                     return Ok(None);
                 }
                 if !v6 && same.contains(&route) {
                     return Err(Error::Exists);
                 }
                 let inserted = route.clone();
-                self.change(id, dst, |list| list[start] = route);
+                self.change(id, dst, |list| list[start + at] = route);
                 return Ok(Some(inserted));
             }
             let known = |hop: Hop| {
@@ -1253,8 +1257,15 @@ mod tests {
         assert_eq!(tables.delete(&selector), Err(Error::NotFound));
         // One on the link stays a route of its own.
         let direct = unicast(dst, None, 4, 1024);
-        tables.insert(direct, Insert::APPEND).unwrap();
+        tables.insert(direct.clone(), Insert::APPEND).unwrap();
         assert_eq!(all(&tables).len(), 2);
+        // Each replaces its like, whichever comes first.
+        let c = unicast(dst, Some(v6("fe80::c")), 2, 1024);
+        let other = unicast(dst, None, 5, 1024);
+        tables.insert(c.clone(), Insert::REPLACE).unwrap();
+        assert_eq!(all(&tables), [c.clone(), direct]);
+        tables.insert(other.clone(), Insert::REPLACE).unwrap();
+        assert_eq!(all(&tables), [c, other]);
     }
 
     #[test]
