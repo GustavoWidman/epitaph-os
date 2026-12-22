@@ -674,6 +674,23 @@ fn a_failed_start_post_ends_the_service() {
 }
 
 #[test]
+fn a_command_that_cannot_be_started_ends_what_runs() {
+    let world = started("ExecStart=/daemon\nExecStartPost=/absent\nExecStopPost=/true post");
+    assert!(world.running("a.service").is_empty());
+    assert_eq!(
+        world.started,
+        ["a.service: /daemon", "a.service: /true post"]
+    );
+    assert_eq!(world.state("a.service"), "failed (failed)");
+    assert_eq!(world.result("a.service"), "resources");
+    assert_eq!(world.last_result(), Some(JobResult::Failed));
+
+    let world = started("ExecStart=/absent\nExecStopPost=/true post");
+    assert_eq!(world.started, ["a.service: /true post"]);
+    assert_eq!(world.result("a.service"), "resources");
+}
+
+#[test]
 fn exec_condition_skips_without_failing() {
     let world = started("ExecCondition=/exit 1\nExecStart=/daemon");
     assert_eq!(world.state("a.service"), "inactive (dead)");
