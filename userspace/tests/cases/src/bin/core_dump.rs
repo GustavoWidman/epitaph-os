@@ -649,6 +649,38 @@ fn together() {
     }
 }
 
+/// Core dumps go to a directory that others change all the time. Each waits for
+/// them, though its process ends, and none is lost.
+fn contended() {
+    const OTHERS: usize = 4;
+    const DUMPS: usize = 200;
+    let others: Vec<_> = (0..OTHERS)
+        .map(|other| {
+            sys::spawn(|| loop {
+                let (old, new) = (format!("{DIR}/{other}-old"), format!("{DIR}/{other}-new"));
+                must(fs::File::create(&old), "create");
+                must(fs::rename(&old, &new), "rename");
+                must(fs::remove_file(&new), "remove");
+            })
+        })
+        .collect();
+    let lost = (0..DUMPS)
+        .filter(|_| {
+            let pid = sys::spawn(|| {
+                limit(40 * PAGE as u64);
+                end_by(SIGABRT)
+            });
+            sys::wait(pid) != SIGABRT | DUMPED
+        })
+        .count();
+    for pid in others {
+        must(kill(pid, sys::SIGKILL), "kill");
+        sys::wait(pid);
+    }
+    expect(lost, 0, "core dumps lost");
+    fs::remove_file(CORE).unwrap();
+}
+
 fn main() {
     let pattern = get(PATTERN);
     let _ = fs::remove_dir_all(DIR);
@@ -664,6 +696,7 @@ fn main() {
     memory();
     huge();
     together();
+    contended();
     expect(
         call(Sys::prctl, [PR_SET_DUMPABLE, 2, 0, 0, 0]),
         Err(raw::EINVAL),
