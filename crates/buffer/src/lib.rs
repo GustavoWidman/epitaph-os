@@ -29,6 +29,11 @@ use core::{
 const LARGEST_WHOLE: usize = 3072;
 /// In a header's capacity: the header and the bytes go back to their [`Home`].
 const OF_BLOCK: u32 = 1 << 31;
+/// In a header's capacity: the bytes are in the header's own allocation, right
+/// behind it. An allocation of theirs may happen to begin there as well, so
+/// their address does not tell.
+const BEHIND: u32 = 1 << 30;
+const FLAGS: u32 = OF_BLOCK | BEHIND;
 /// More shares than there is memory for. One more ends the machine before the
 /// count starts again at zero.
 const MOST_SHARES: u32 = u32::MAX / 2;
@@ -36,7 +41,7 @@ const MOST_SHARES: u32 = u32::MAX / 2;
 /// What is at the start of a buffer.
 struct Header {
     shares: AtomicU32,
-    /// With [`OF_BLOCK`] for the header of a [`Block`].
+    /// With those of [`FLAGS`] that hold for the buffer.
     capacity: u32,
     /// The first byte, which is behind this or in an allocation of its own.
     data: NonNull<u8>,
@@ -76,19 +81,19 @@ impl Header {
     /// is no memory for it.
     fn new(capacity: usize) -> Option<NonNull<Header>> {
         let size = u32::try_from(capacity).ok()?;
-        if size & OF_BLOCK != 0 {
+        if size & FLAGS != 0 {
             return None;
         }
         let whole = Self::whole(capacity);
         // SAFETY: the size of a header is not zero.
         let header = NonNull::new(unsafe { alloc(whole.unwrap_or(Layout::new::<Header>())) })?;
         let header = header.cast::<Header>();
-        let data = match whole {
+        let (flags, data) = match whole {
             // SAFETY: the allocation goes on behind the header.
-            Some(_) => unsafe { header.add(1) }.cast(),
+            Some(_) => (BEHIND, unsafe { header.add(1) }.cast()),
             // SAFETY: an empty buffer fits behind a header.
             None => match NonNull::new(unsafe { alloc(Self::apart(capacity)) }) {
-                Some(data) => data,
+                Some(data) => (0, data),
                 None => {
                     // SAFETY: made above with this layout.
                     unsafe { dealloc(header.as_ptr().cast(), Layout::new::<Header>()) };
@@ -97,7 +102,7 @@ impl Header {
             },
         };
         // SAFETY: the allocation has room for a header and is nobody else's.
-        unsafe { header.write(Header::of(size, data)) };
+        unsafe { header.write(Header::of(size | flags, data)) };
         Some(header)
     }
 
@@ -134,12 +139,12 @@ impl Header {
             // had the last share of it.
             return unsafe { Block::go_home(header) };
         }
-        let capacity = capacity as usize;
+        let behind = capacity & BEHIND != 0;
+        let capacity = (capacity & !FLAGS) as usize;
         // SAFETY: bytes behind the header came with it, in the layout that
         // `whole` has for their number, and others did not, in that of
         // `apart`.
         unsafe {
-            let behind = data.cast() == header.add(1);
             let layout = match Self::whole(capacity).filter(|_| behind) {
                 Some(whole) => whole,
                 None => {
@@ -161,7 +166,7 @@ impl Bytes {
         let mut data = ManuallyDrop::new(data);
         let end = data.len() as u32;
         let capacity = u32::try_from(data.capacity()).expect("a buffer of 4 GiB");
-        assert!(capacity & OF_BLOCK == 0, "a buffer of 2 GiB");
+        assert!(capacity & FLAGS == 0, "a buffer of 1 GiB");
         let first = NonNull::new(data.as_mut_ptr()).expect("a vector has an address");
         let layout = Layout::new::<Header>();
         // SAFETY: the size of a header is not zero.
@@ -260,7 +265,7 @@ impl Bytes {
     pub fn capacity(&self) -> usize {
         // SAFETY: a share keeps the buffer.
         let capacity = |buffer: NonNull<Header>| unsafe { buffer.as_ref().capacity };
-        (self.buffer.map_or(0, capacity) & !OF_BLOCK) as usize
+        (self.buffer.map_or(0, capacity) & !FLAGS) as usize
     }
 
     /// Whether these and `other` are in the same buffer.
