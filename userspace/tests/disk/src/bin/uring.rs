@@ -1,7 +1,7 @@
 //! io_uring on the ext4 root: reads and writes with `O_DIRECT`, which go to
 //! the disk together and end in any order, on rings that wait for completions
-//! and on ones that look for them, reads that miss the page cache, and rings
-//! and programs that end with transfers under way.
+//! and on ones that look for them, reads that miss the page cache, writes that
+//! sync, and rings and programs that end with transfers under way.
 
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
@@ -20,6 +20,8 @@ const COLD: u64 = 32;
 const EOPNOTSUPP: i32 = 95;
 /// `RWF_NOWAIT`
 const NOWAIT: u32 = 8;
+const O_DSYNC: i32 = 0o10000;
+const O_SYNC: i32 = 0o4010000;
 /// `IORING_FSYNC_DATASYNC`
 const DATASYNC: u32 = 1;
 const WRITTEN: &str = "/written-uring";
@@ -199,6 +201,51 @@ fn writes(flags: u32) {
     must(fs::remove_file(WRITTEN), "remove");
 }
 
+/// Writes through the page cache that are on the disk when they end. Each is
+/// made once, and one that must not wait is not made at all.
+fn synced() {
+    /// `RWF_DSYNC` and `RWF_SYNC`
+    const SYNCS: [u32; 2] = [2, 4];
+    let ring = Ring::new(DEPTH as u32);
+    let open = |flags: i32| {
+        let mut options = OpenOptions::new();
+        let options = options.append(true).create(true).custom_flags(flags);
+        must(options.open(WRITTEN), "open")
+    };
+    let bufs: Vec<Vec<u8>> = (0..DEPTH).map(|at| vec![at as u8 + 1; BLOCK]).collect();
+    let kinds = [(O_DSYNC, 0), (O_SYNC, 0), (0, SYNCS[0]), (0, SYNCS[1])];
+    for (flags, op_flags) in kinds {
+        let file = open(flags);
+        let write = |at: usize| {
+            let write = Sqe::new(Op::WRITE, at as u64).on(&file).from(&bufs[at]);
+            write.op_flags(op_flags)
+        };
+        let hasty = write(0).op_flags(op_flags | NOWAIT);
+        expect(
+            ring.run(hasty),
+            -EAGAIN,
+            "a synced write that must not wait",
+        );
+        let written = must(fs::metadata(WRITTEN), "stat").len();
+        expect(written, 0, "what such a write left");
+
+        let sqes: Vec<Sqe> = (0..DEPTH).map(write).collect();
+        ring.start(&sqes);
+        let results = ring.collect(DEPTH);
+        let whole = results.iter().all(|cqe| cqe.res == BLOCK as i32);
+        expect(whole, true, "every synced write is whole");
+        let written = must(fs::read(WRITTEN), "read it back");
+        let mut firsts: Vec<u8> = written.chunks(BLOCK).map(|block| block[0]).collect();
+        firsts.sort();
+        expect(
+            firsts,
+            (1..=DEPTH as u8).collect(),
+            "each synced write is there once",
+        );
+        must(fs::remove_file(WRITTEN), "remove");
+    }
+}
+
 /// Starts a queue of reads that nobody waits for.
 fn leave_reads(ring: &Ring, file: &File, vectors: &[Vector]) {
     let reads: Vec<Sqe> = (0..)
@@ -241,5 +288,6 @@ fn main() {
     for flags in kinds() {
         writes(flags);
     }
+    synced();
     ends();
 }
