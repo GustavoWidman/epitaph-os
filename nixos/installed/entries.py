@@ -26,7 +26,7 @@ from pathlib import Path
 SLACK = 1 << 20
 # The characters that the loader has room for, as in crates/boot/src/lib.rs. It
 # starts no entry with more options, and the firmware may then wait for a key.
-COMMAND_LINE_MAX = 3824
+COMMAND_LINE_MAX = 3792
 # Boots in a row that were confirmed and then ended without a shutdown.
 RESTARTS = 3
 LOADER = "4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"

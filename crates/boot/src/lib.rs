@@ -7,7 +7,7 @@ pub mod elf;
 pub mod map;
 pub mod tables;
 
-pub const BOOT_INFO_VERSION: u32 = 8;
+pub const BOOT_INFO_VERSION: u32 = 9;
 
 /// The most bytes of random seed the loader hands over.
 pub const SEED_MAX: usize = 64;
@@ -60,11 +60,15 @@ pub const MEMORY_TYPE_KERNEL_IMAGE: u32 = 0x8000_0000;
 pub const MEMORY_TYPE_PAGE_TABLES: u32 = 0x8000_0001;
 pub const MEMORY_TYPE_BOOT_DATA: u32 = 0x8000_0002;
 pub const MEMORY_TYPE_INITRD: u32 = 0x8000_0003;
+/// What an interrupt controller may go on reading and writing, whichever
+/// kernel runs. The kernel finds it through the controller's registers.
+pub const MEMORY_TYPE_INTERRUPT_TABLES: u32 = 0x8000_0004;
 
 /// Handoff from the loader to the kernel.
 ///
 /// The loader passes the direct-map address of this structure. Every `*_phys`
 /// field is a physical address; the kernel reaches it at `phys + phys_offset`.
+/// A kernel that starts another one does the loader's part.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BootInfo {
@@ -73,14 +77,23 @@ pub struct BootInfo {
     pub memory_map_phys: u64,
     pub memory_map_len: u64,
     pub memory_map_desc_size: u64,
+    /// The memory map without what was loaded for a kernel, in descriptors
+    /// of the same size. Who starts the next kernel begins with this one.
+    /// After the loader it is the memory map itself, where the ranges with an
+    /// OS-loader type are what was loaded.
+    pub firmware_map_phys: u64,
+    pub firmware_map_len: u64,
     pub phys_offset: u64,
+    /// The first page of the kernel's image. The others need not follow it:
+    /// the image is in one piece only at the address it is linked at.
     pub kernel_phys_base: u64,
     pub kernel_virt_base: u64,
     pub kernel_size: u64,
     pub rsdp_addr: u64,
-    /// The initramfs archive, or zero for both when there is none.
-    pub initrd_phys: u64,
-    pub initrd_len: u64,
+    /// Where the initramfs archive is: that many [`BootRange`]s, none when
+    /// there is no archive.
+    pub initrd_ranges_phys: u64,
+    pub initrd_ranges_count: u64,
     /// The command line, in ASCII. It lies in `MEMORY_TYPE_BOOT_DATA`.
     pub cmdline_phys: u64,
     pub cmdline_len: u64,
@@ -106,6 +119,15 @@ pub struct BootInfo {
     pub efi_attributes_len: u64,
 }
 
+/// A piece of memory. It starts at a page, and where another one continues it,
+/// it ends at one.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BootRange {
+    pub phys: u64,
+    pub len: u64,
+}
+
 /// The screen as the firmware set it up: rows of pixels of four bytes each.
 /// All zero if there is none that others may write to.
 #[repr(C)]
@@ -124,7 +146,7 @@ pub struct Framebuffer {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EfiMemoryDescriptor {
     pub memory_type: u32,
     pub _pad: u32,
@@ -160,6 +182,18 @@ impl EfiMemoryDescriptor {
     }
 }
 
+/// Whether a range of this type holds what was loaded for a kernel.
+pub const fn memory_type_is_loaded(memory_type: u32) -> bool {
+    matches!(
+        memory_type,
+        MEMORY_TYPE_KERNEL_IMAGE
+            | MEMORY_TYPE_PAGE_TABLES
+            | MEMORY_TYPE_BOOT_DATA
+            | MEMORY_TYPE_INITRD
+            | MEMORY_TYPE_INTERRUPT_TABLES
+    )
+}
+
 /// Whether a range of this type is RAM that belongs in the direct map.
 pub const fn memory_type_is_ram(memory_type: u32) -> bool {
     !matches!(
@@ -173,9 +207,11 @@ pub const fn memory_type_is_ram(memory_type: u32) -> bool {
 }
 
 /// The most characters of the command line that the loader has room for. It
-/// shares a page with `BootInfo` and the random seed.
+/// shares a page with `BootInfo`, the place of the initramfs and the random
+/// seed.
 /// `nixos/installed/entries.py` writes no longer one.
-pub const COMMAND_LINE_MAX: usize = 4096 - size_of::<BootInfo>() - SEED_MAX;
+pub const COMMAND_LINE_MAX: usize =
+    PAGE_SIZE as usize - size_of::<BootInfo>() - size_of::<BootRange>() - SEED_MAX;
 
 /// Writes the options of a boot entry to `buffer` as ASCII, `?` for what is
 /// not, and returns their length. `None` if they do not fit: the end of the

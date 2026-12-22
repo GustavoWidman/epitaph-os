@@ -10,8 +10,9 @@ use core::slice;
 use epitaph_boot::{
     elf::{self, KernelImage, LoadSegment, Machine},
     tables::{self, Access, Native, Tables},
-    BootInfo, EfiMemoryDescriptor, BOOT_INFO_VERSION, COMMAND_LINE_MAX, MEMORY_TYPE_BOOT_DATA,
-    MEMORY_TYPE_INITRD, MEMORY_TYPE_KERNEL_IMAGE, PAGE_SIZE, PHYS_OFFSET, RAM_END, SEED_MAX,
+    BootInfo, BootRange, EfiMemoryDescriptor, BOOT_INFO_VERSION, COMMAND_LINE_MAX,
+    MEMORY_TYPE_BOOT_DATA, MEMORY_TYPE_INITRD, MEMORY_TYPE_KERNEL_IMAGE, PAGE_SIZE, PHYS_OFFSET,
+    RAM_END, SEED_MAX,
 };
 use uefi::boot::{self, MemoryType};
 use uefi::mem::memory_map::{MemoryMap as _, MemoryMapMut as _};
@@ -30,14 +31,16 @@ const PATH_MAX: usize = 256;
 
 pub(crate) fn boot() -> Result<Infallible, Status> {
     let gib_blocks = arch::prepare()?;
-    // `BootInfo`, with the random seed and the command line after it.
+    // `BootInfo`, with the place of the initramfs, the random seed and the
+    // command line after it.
     let boot_info_page = allocate(MemoryType(MEMORY_TYPE_BOOT_DATA), 1)?;
-    let seed_phys = boot_info_page + size_of::<BootInfo>() as u64;
+    let initrd_ranges_phys = boot_info_page + size_of::<BootInfo>() as u64;
+    let seed_phys = initrd_ranges_phys + size_of::<BootRange>() as u64;
     // SAFETY: that part of the page is this array's alone.
     let seed_len = seed::gather(unsafe { &mut *(seed_phys as *mut [u8; SEED_MAX]) });
     let cmdline_phys = seed_phys + SEED_MAX as u64;
     const {
-        let used = size_of::<BootInfo>() + SEED_MAX + COMMAND_LINE_MAX;
+        let used = size_of::<BootInfo>() + size_of::<BootRange>() + SEED_MAX + COMMAND_LINE_MAX;
         assert!(used <= PAGE_SIZE as usize);
     }
     // SAFETY: that part of the page is this slice's alone.
@@ -59,6 +62,13 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
         Some(path) => read_file(path, initramfs)?.ok_or(Status::NOT_FOUND)?,
         None => read_file(arch::INITRAMFS_PATH, initramfs)?.unwrap_or(&[]),
     };
+    // SAFETY: that part of the page is this structure's alone.
+    unsafe {
+        (initrd_ranges_phys as *mut BootRange).write(BootRange {
+            phys: initrd.as_ptr() as u64,
+            len: initrd.len() as u64,
+        });
+    }
     let rsdp_addr = find_rsdp();
     let smbios = smbios::copy()?;
     let framebuffer = screen::find();
@@ -109,17 +119,15 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
             memory_map_phys: copy.as_ptr() as u64,
             memory_map_len: map_len as u64,
             memory_map_desc_size: meta.desc_size as u64,
+            firmware_map_phys: copy.as_ptr() as u64,
+            firmware_map_len: map_len as u64,
             phys_offset: PHYS_OFFSET,
             kernel_phys_base: kernel.phys_base,
             kernel_virt_base: kernel.virt_base,
             kernel_size: kernel.size,
             rsdp_addr,
-            initrd_phys: if initrd.is_empty() {
-                0
-            } else {
-                initrd.as_ptr() as u64
-            },
-            initrd_len: initrd.len() as u64,
+            initrd_ranges_phys,
+            initrd_ranges_count: u64::from(!initrd.is_empty()),
             cmdline_phys,
             cmdline_len: cmdline_len as u64,
             seed_phys,

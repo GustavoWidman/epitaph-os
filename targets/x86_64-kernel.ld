@@ -7,6 +7,7 @@ PHDRS
   text PT_LOAD FLAGS(5);
   rodata PT_LOAD FLAGS(4);
   data PT_LOAD FLAGS(6);
+  note PT_NOTE FLAGS(4);
 }
 
 SECTIONS
@@ -40,6 +41,10 @@ SECTIONS
     KEEP(*(.note.Linux))
     __notes_end = .;
   } :rodata
+
+  .note.epitaph : ALIGN(4) {
+    KEEP(*(.note.epitaph))
+  } :rodata :note
 
   .data : ALIGN(4K) {
     *(.data .data.*)
