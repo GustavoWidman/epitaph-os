@@ -510,7 +510,8 @@ impl Message {
     }
 
     /// The signal with the ids in it as `target` knows them, and whether it
-    /// comes from the kernel or from outside the target's pid namespace.
+    /// comes from the kernel or from outside the target's pid namespace,
+    /// whoever it says sent it.
     fn addressed_to(mut self, target: &Process) -> (Message, bool) {
         let info = &mut self.info;
         if !names_sender(info) {
@@ -524,19 +525,23 @@ impl Message {
             }
         });
         let ns = target.pid_ns();
+        let mut from_outside = false;
         if !ns.is_initial() {
             let sender = match self.claimed {
                 true => current().process().pid(),
                 false => pid,
             };
             match (ns.number(sender), self.claimed) {
-                (None, _) => pid = 0,
+                (None, _) => {
+                    pid = 0;
+                    from_outside = true;
+                }
                 (Some(_), true) => {}
                 (Some(number), false) => pid = number,
             }
         }
         info._sifields[0] = pid_uid(pid, uid);
-        (self, pid == 0 && !ns.is_initial())
+        (self, from_outside)
     }
 }
 
