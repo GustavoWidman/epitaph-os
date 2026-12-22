@@ -1245,9 +1245,11 @@ impl Connection {
     /// The acknowledgment of a segment on a connection with SACK.
     fn take_sack(&mut self, now: Instant, segment: &Segment) {
         let ack = segment.ack();
+        let echoed = self.echoed(now, segment);
         let blocks = segment.header.options.sack_blocks();
         if blocks.is_empty() {
-            return self.flight.acknowledged(now, ack, core::iter::empty());
+            let none = core::iter::empty();
+            return self.flight.acknowledged(now, ack, none, echoed);
         }
         let mut blocks = blocks.iter().map(|&(left, right)| (Seq(left), Seq(right)));
         // The first may say what came twice, RFC 2883: it is acknowledged, or
@@ -1264,7 +1266,7 @@ impl Connection {
         }
         let (una, max) = (self.snd_una.max(ack), self.snd_max);
         let blocks = blocks.filter(|&(left, right)| left < right && right <= max);
-        self.flight.acknowledged(now, una, blocks);
+        self.flight.acknowledged(now, una, blocks, echoed);
     }
 
     /// Whether `segment` says what window there is, rather than what there was
@@ -1287,7 +1289,8 @@ impl Connection {
             self.urgent_out = None;
         }
         if !self.sack {
-            self.flight.acknowledged(now, ack, core::iter::empty());
+            let none = core::iter::empty();
+            self.flight.acknowledged(now, ack, none, None);
         }
         self.stats.bytes_acked += acked as u64;
         if let Some((end, at)) = self.rtt_sample {
@@ -1580,6 +1583,17 @@ impl Connection {
 
     fn ts_value(&self, now: Instant) -> u32 {
         (now.millis() as u32).wrapping_add(self.ts_offset)
+    }
+
+    /// When this end wrote the timestamp that `segment` echoes, to the
+    /// millisecond. An echo of zero is none.
+    fn echoed(&self, now: Instant, segment: &Segment) -> Option<Instant> {
+        let (_, echo) = segment.header.options.timestamp?;
+        let age = self.ts_value(now).wrapping_sub(echo);
+        let is_known = self.timestamps && echo != 0;
+        let nanos = u64::from(age) * 1_000_000;
+        let at = now.nanos().checked_sub(nanos).filter(|_| is_known);
+        at.map(Instant::from_nanos)
     }
 
     /// A header with the options every segment carries; the window and
@@ -2388,6 +2402,26 @@ mod tests {
         assert!(tx.deadline() < tx.rto_at);
         tx.on_timer(tx.deadline().unwrap(), &mut wire);
         assert_eq!(segment(wire.pop().unwrap()).seq(), sent[0].seq());
+    }
+
+    #[test]
+    fn a_late_segment_costs_no_more_than_its_repeat() {
+        let (mut tx, mut rx) = connected(Config::default());
+        // A stamp of zero says nothing.
+        tx.ts_offset = 1;
+        let sent = stream(&mut tx, 8);
+        let mut wire = Vec::new();
+        for answer in answers(&mut rx, LATER, &sent[1..4]) {
+            tx.input(LATER, &answer, &mut wire);
+        }
+        assert_eq!(wire.len(), 1);
+        // The first one arrives after all, and its acknowledgment takes longer
+        // than any before.
+        for answer in answers(&mut rx, LATER, &sent[..1]) {
+            tx.input(Instant(30_000_000), &answer, &mut wire);
+        }
+        assert_eq!(wire.len(), 1);
+        assert_eq!(tx.flight.lost(), 0);
     }
 
     #[test]
