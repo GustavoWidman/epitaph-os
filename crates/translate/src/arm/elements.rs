@@ -361,40 +361,6 @@ pub(super) fn integer_by_element(b: &Builder, i: &Word, dst: u8, x: u8) -> Optio
     Some(())
 }
 
-/// SMULL, UMULL and their accumulating and subtracting forms.
-pub(super) fn multiply_long(b: &Builder, i: &Word, dst: u8, x: u8, y: u8) -> Option<()> {
-    let width = 8u8 << i.field(22, 2);
-    if width == 64 {
-        return None;
-    }
-    for half in 0..2 {
-        let mut result = Imm(0);
-        for bit in (0..64u8).step_by(usize::from(2 * width)) {
-            let lane = |r| {
-                let part = Reg(r + u8::from(i.bit(30)));
-                let v = b.alu(Shr, part, Imm(u64::from(half * 32 + bit / 2)));
-                if i.bit(29) {
-                    b.low(v, width)
-                } else {
-                    b.signed(v, width)
-                }
-            };
-            let mut product = b.alu(Mul, lane(x), lane(y));
-            if !i.bit(14) {
-                let old = b.alu(Shr, Reg(dst + half), Imm(bit.into()));
-                product = b.alu(if i.bit(13) { Sub } else { Add }, old, product);
-            }
-            result = b.alu(
-                Or,
-                result,
-                b.alu(Shl, b.low(product, width * 2), Imm(bit.into())),
-            );
-        }
-        b.write(dst + half, result);
-    }
-    Some(())
-}
-
 /// ZIP interleaves matching halves. UZP and TRN take alternate lanes.
 pub(super) fn permute(b: &Builder, i: &Word, dst: u8, x: u8, y: u8) -> Option<()> {
     if i.field(12, 2) != 3 {

@@ -111,10 +111,10 @@ smaxv 012f3cf2fa009d34
 smin bb2bfefba00bfbf5
 sminp b1d36041b2ddadb2
 sminv 9b97c1f27882f880
-smlal 7af9ef9e1ea50fd0
-smlsl 3b715262f4c6e693
+smlal ed0dda558ac10627
+smlsl 216d9ab708e95564
 smov 56eaf7ef4418e7bd
-smull 585430ebc9a4ba66
+smull c8d31dbfea280184
 sqadd c872de57e3767d7c
 sqsub d1a44c2fbf03808d
 sqxtn dd83ff92d4281363
@@ -151,10 +151,10 @@ umaxv 35f468fd03b06633
 umin 77d8919e7a97fd7b
 uminp 29c0fa6acbaae988
 uminv 242abbd1ab5c5499
-umlal 1a3311be2683a202
-umlsl 5a9a277d73ba41a3
+umlal 1523a0342f225294
+umlsl 9e3df79be7d84d98
 umov 91ae06077cbc5a9f
-umull c24be8cc503b6815
+umull 068121cb0e82d736
 uqadd 98c9495a0b5eb274
 uqsub ecf4e285943df1c6
 uqxtn 3fd128d551fc8740
