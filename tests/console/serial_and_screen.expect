@@ -1,0 +1,8 @@
+# Without `console=`, the port that the firmware names is the console of a
+# machine with a screen as well, which shows what the kernel writes.
+boot default
+kernel epitaph
+machine virt-screen
+expect # $
+send cat /sys/class/tty/console/active; dmesg | grep -c "Epitaph screen width"
+expect ^tty0 ttyAMA0$\n^1$

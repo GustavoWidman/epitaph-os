@@ -21,6 +21,12 @@ pub trait Serial {
     /// What the port is called, unless the machine has none.
     fn names(&self) -> Option<&'static Names>;
 
+    /// Whether the port is the console of a machine that has a screen too,
+    /// unless `console=` names one.
+    fn is_console(&self) -> bool {
+        false
+    }
+
     /// Makes the device reachable once the page allocator works. `rsdp` leads
     /// to the tables of ACPI, which may tell where it is.
     fn init(&self, _rsdp: u64) {}

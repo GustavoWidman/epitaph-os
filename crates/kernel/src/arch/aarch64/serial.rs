@@ -140,6 +140,11 @@ impl serial::Serial for SerialPort {
         })
     }
 
+    /// The table names the port that the firmware has its own console on.
+    fn is_console(&self) -> bool {
+        self.chip().is_some()
+    }
+
     fn init(&self, rsdp: u64) {
         if let Some(port) = find(rsdp) {
             self.0.call_once(|| port);

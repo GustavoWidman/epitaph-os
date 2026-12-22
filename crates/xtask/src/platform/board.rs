@@ -13,6 +13,8 @@ pub(crate) enum Board {
     Hypervisor,
     /// `virt` as someone else's: nothing says that QEMU made it.
     Unknown,
+    /// `virt` with a screen, whose kernel is not told where its console is.
+    Screen,
     /// `sbsa-ref`, which has its devices where no other board has them, and
     /// whose firmware makes its tables.
     SbsaRef,
@@ -23,6 +25,7 @@ impl Board {
         Some(match name {
             "virt-el2" => Self::Hypervisor,
             "virt-unknown" => Self::Unknown,
+            "virt-screen" => Self::Screen,
             "sbsa-ref" => Self::SbsaRef,
             _ => return None,
         })
@@ -33,13 +36,14 @@ impl Board {
         match self {
             Self::Hypervisor => "virt,gic-version=3,virtualization=on",
             Self::Unknown => "virt,gic-version=3,x-oem-id=NOBODY",
+            Self::Screen => "virt,gic-version=3",
             Self::SbsaRef => "sbsa-ref",
         }
     }
 
     /// Whether only an emulated CPU has what it takes.
     pub(crate) fn is_emulated(self) -> bool {
-        self != Self::Unknown
+        matches!(self, Self::Hypervisor | Self::SbsaRef)
     }
 
     /// Its memory, as QEMU's `-m` takes it, if the usual is too little.
