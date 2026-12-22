@@ -2,13 +2,15 @@
 //! parts of a ring lie, what `io_uring_enter` submits and waits for, and
 //! completions beyond what the ring holds.
 
-use std::os::fd::AsRawFd;
+use std::fs::File;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::time::{Duration, Instant};
 
 use cases::ev;
 use cases::identity::{expect, isolated, must};
+use cases::ipc::until;
 use cases::memory::{Region, MAP_PRIVATE, MAP_SHARED, PAGE, PROT_RW};
-use cases::raw::{call, Sys, EBADF, EEXIST, EFAULT, EINVAL, ENXIO, EOPNOTSUPP, EPERM};
+use cases::raw::{call, Sys, EBADF, EBUSY, EEXIST, EFAULT, EINVAL, ENXIO, EOPNOTSUPP, EPERM};
 use cases::uring::{
     enter, map, register, set_up, setup, sq, sqe, Arg, Op, Params, Ring, Sqe, Time,
 };
@@ -140,6 +142,31 @@ fn given_memory() {
     expect(refused(16, params), Some(EINVAL), "not at a page");
     params.cq_off.user_addr = 1 << 40;
     expect(refused(16, params), Some(EFAULT), "nothing there");
+}
+
+/// The kernel writes results to a ring in a file's pages though the program
+/// unmaps them, so nobody can seal the file against writes meanwhile.
+fn given_file() {
+    const MFD_ALLOW_SEALING: u64 = 2;
+    const F_ADD_SEALS: u64 = 1033;
+    const F_SEAL_WRITE: u64 = 8;
+    let name = c"ring".as_ptr() as u64;
+    let fd = call(Sys::memfd_create, [name, MFD_ALLOW_SEALING]);
+    let fd = must(fd, "memfd_create");
+    // SAFETY: the descriptor is new and nobody else has it.
+    let file = unsafe { File::from_raw_fd(fd as i32) };
+    must(file.set_len(4 * PAGE as u64), "ftruncate");
+    let memory = must(Region::map(4, PROT_RW, MAP_SHARED, fd as i32), "mmap");
+    let mut params = Params::flags(setup::NO_MMAP | setup::NO_SQARRAY);
+    params.cq_off.user_addr = memory.at as u64;
+    params.sq_off.user_addr = memory.page(2) as u64;
+    let ring = must(set_up(16, &mut params), "a ring in a file");
+    drop(memory);
+    let seal = || call(Sys::fcntl, [fd, F_ADD_SEALS, F_SEAL_WRITE]);
+    expect(seal(), Err(EBUSY), "to seal the file of a ring");
+    drop(ring);
+    // The kernel may let go of the ring a little later.
+    until("sealing the file", || seal() == Ok(0));
 }
 
 fn submission() {
@@ -414,6 +441,7 @@ fn main() {
     attached();
     mappings();
     given_memory();
+    given_file();
     submission();
     mistakes();
     false_tail();

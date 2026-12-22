@@ -1,4 +1,4 @@
-use alloc::{collections::BTreeMap, vec::Vec};
+use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::{
     ops::Range,
     ptr,
@@ -16,6 +16,7 @@ use crate::{
         frame::{self, Purpose},
         PhysAddr, PAGE_SIZE,
     },
+    process::work::DropInTask,
     sync::IrqSpinLock,
 };
 
@@ -278,6 +279,9 @@ pub(super) fn copy_frame(frame: PhysAddr) -> Option<PhysAddr> {
 #[derive(Default)]
 pub struct KernelPages {
     frames: Vec<PhysAddr>,
+    /// The objects of a program that the pages came from. They go on counting
+    /// as mapped, so that nobody seals a file that the kernel writes to.
+    sources: Option<DropInTask<Vec<Arc<dyn MemoryObject>>>>,
     serial: Serial,
 }
 
@@ -299,6 +303,11 @@ impl KernelPages {
     /// Adds a page that others have too, with a reference for this.
     pub(super) fn push(&mut self, frame: PhysAddr) {
         self.frames.push(frame);
+    }
+
+    /// Keeps the objects that the pages came from.
+    pub(super) fn keep(&mut self, sources: Vec<Arc<dyn MemoryObject>>) {
+        self.sources = Some(sources.into());
     }
 
     /// How many pages there are.
