@@ -88,3 +88,13 @@ case $(systemctl get-default) in
 *.target) ;;
 *) fail "get-default" ;;
 esac
+
+printf '[Service]\nExecStart=/run/current-system/sw/bin/false\n' \
+    > /run/systemd/system/files-gone.service
+systemctl daemon-reload
+systemctl start files-gone
+until systemctl is-failed -q files-gone; do sleep 0.1; done
+rm /run/systemd/system/files-gone.service
+systemctl daemon-reload
+systemctl reset-failed files-gone.service
+same "gone with its file" "$(systemctl list-units --all --no-legend files-gone.service)" ""

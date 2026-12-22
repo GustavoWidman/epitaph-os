@@ -1291,9 +1291,17 @@ impl<F: Files> Manager<F> {
             }
         }
         self.link_new();
-        for unit in units {
+        for &unit in &units {
             self.order_target(unit);
         }
+        // One whose files are gone stays only while something counts on it,
+        // as one that was only looked at does.
+        let gone = units.into_iter().filter(|&unit| {
+            self.units
+                .get(unit)
+                .is_some_and(|entry| entry.unit.load == Load::NotFound)
+        });
+        self.suspects.extend(gone);
         if slice_filter_changed {
             limits.extend(self.units.ids().into_iter().filter(|&id| {
                 matches!(
