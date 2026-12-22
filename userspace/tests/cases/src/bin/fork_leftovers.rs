@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use cases::groups::{spawn_in, touch, Group};
-use cases::identity::must;
+use cases::identity::{expect, must};
+use cases::pty::{self, TIOCNOTTY, TIOCSCTTY};
 use cases::raw::{call, Sys};
 use cases::supervise::{clone3, pause, shared, CloneArgs, PATIENCE};
 use cases::trace::{wait_status, WALL};
@@ -16,6 +17,8 @@ const PR_SET_CHILD_SUBREAPER: u64 = 36;
 /// How long the rounds of one kind go on.
 const TIME: Duration = Duration::from_secs(1);
 const FORKERS: usize = 2;
+const SIGHUP: c_int = 1;
+const SIG_IGN: usize = 1;
 const M: u64 = 1 << 20;
 
 /// What the processes of a round share.
@@ -24,6 +27,10 @@ struct Round {
     cpus: usize,
     has_begun: &'static AtomicU64,
     made: &'static AtomicU64,
+    /// The session has lost its terminal.
+    is_lost: &'static AtomicU64,
+    /// How many processes have it all the same.
+    keepers: &'static AtomicU64,
 }
 
 impl Round {
@@ -117,26 +124,80 @@ fn out_of_memory(round: &Round) {
     round.reap(leader, "a group out of memory");
 }
 
+/// Forks until the terminal is lost. Each child then looks whether it has it.
+fn fork_until_lost(round: &Round) -> c_int {
+    let is_lost = || round.is_lost.load(Ordering::Acquire) == 1;
+    while !is_lost() {
+        let child = clone3(&CloneArgs::fork(), || {
+            round.made.fetch_add(1, Ordering::Relaxed);
+            while !is_lost() {
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            if let Ok(terminal) = pty::open("/dev/tty", 0) {
+                pty::close(terminal);
+                round.keepers.fetch_add(1, Ordering::Relaxed);
+            }
+            0
+        });
+        must(child, "clone3");
+    }
+    while wait_status(-1, 0).is_ok() {}
+    0
+}
+
+/// `TIOCNOTTY` of its leader takes the terminal from every process of a
+/// session.
+fn without_a_terminal(round: &Round) {
+    let (master, terminal) = pty::pair();
+    let leader = sys::spawn(|| {
+        sys::set_handler(SIGHUP, SIG_IGN, 0);
+        must(call(Sys::setsid, [0; 1]), "setsid");
+        must(pty::control(terminal, TIOCSCTTY, 0), "TIOCSCTTY");
+        for _ in 0..FORKERS {
+            must(
+                clone3(&CloneArgs::fork(), || fork_until_lost(round)),
+                "clone3",
+            );
+        }
+        round.has_begun.store(1, Ordering::Relaxed);
+        round.wait_for_some(23);
+        must(pty::control(terminal, TIOCNOTTY, 0), "TIOCNOTTY");
+        round.is_lost.store(1, Ordering::Release);
+        while wait_status(-1, 0).is_ok() {}
+        0
+    });
+    expect(sys::wait(leader), 0, "the leader of a session");
+    pty::close(master);
+    pty::close(terminal);
+    let keepers = round.keepers.load(Ordering::Relaxed);
+    let what = format!("round {}: processes that keep the terminal", round.number);
+    expect(keepers, 0, &what);
+}
+
 fn main() {
     // The children come here once the processes that made them are gone.
     must(call(Sys::prctl, [PR_SET_CHILD_SUBREAPER, 1]), "prctl");
-    let [has_begun, made] = shared::<2>();
+    let [has_begun, made, is_lost, keepers] = shared::<4>();
     let rounds = |what: &str, one: &dyn Fn(&Round)| {
         println!("{what}");
         let start = Instant::now();
         let mut number = 0;
         while start.elapsed() < TIME {
-            has_begun.store(0, Ordering::Relaxed);
-            made.store(0, Ordering::Relaxed);
+            for word in [has_begun, made, is_lost, keepers] {
+                word.store(0, Ordering::Relaxed);
+            }
             one(&Round {
                 number,
                 cpus: cpu::usable().len(),
                 has_begun,
                 made,
+                is_lost,
+                keepers,
             });
             number += 1;
         }
         println!("{number} rounds");
     };
     rounds("a group out of memory", &out_of_memory);
+    rounds("a session without its terminal", &without_a_terminal);
 }
