@@ -7,6 +7,12 @@ use vfs::{MountFlags, MountNs, Path};
 
 use crate::{cgroup, namespace::CgroupNs, process::current};
 
+/// What is escaped in the path of a mount, as it ends a field or a line or
+/// begins an escape.
+const PATH: &str = " \t\n\\";
+/// What is escaped in what is mounted, where Linux does it to `#` too.
+const SOURCE: &str = " \t\n\\#";
+
 /// How often the mounts the caller sees changed.
 pub(super) fn changes() -> u64 {
     current().thread().namespaces().mounts.changes()
@@ -20,8 +26,8 @@ pub(super) fn table(mounts: &MountNs, root: &Path) -> String {
         let _ = writeln!(
             out,
             "{} {} {} {mode}{}{} 0 0",
-            escape(&mount.filesystem_source()),
-            escape(at),
+            escape(&mount.filesystem_source(), SOURCE),
+            escape(at, PATH),
             mount.filesystem_name(),
             held(mount),
             mount.filesystem().options()
@@ -37,8 +43,8 @@ pub(super) fn stats(mounts: &MountNs, root: &Path) -> String {
         let _ = writeln!(
             out,
             "device {} mounted on {} with fstype {}",
-            escape(&mount.filesystem_source()),
-            escape(at),
+            escape(&mount.filesystem_source(), SOURCE),
+            escape(at, PATH),
             mount.filesystem_name(),
         );
     });
@@ -58,13 +64,13 @@ pub(super) fn info(mounts: &MountNs, root: &Path) -> String {
             mount.parent_mount_id(),
             dev.major,
             dev.minor,
-            escape(&shown_part(mount)),
-            escape(at),
+            escape(&shown_part(mount), PATH),
+            escape(at, PATH),
             mode(mount.mount_flags().contains(MountFlags::RDONLY)),
             held(mount),
             shared(mount, root),
             mount.filesystem_name(),
-            escape(&mount.filesystem_source()),
+            escape(&mount.filesystem_source(), SOURCE),
             mode(mount.filesystem_read_only()),
             mount.filesystem().options()
         );
@@ -129,16 +135,16 @@ fn shared(mount: &Path, root: &Path) -> String {
     out
 }
 
-/// A name with what separates fields and lines as octal escapes.
-fn escape(name: &[u8]) -> String {
+/// A name with the characters of `special` as octal escapes.
+fn escape(name: &[u8], special: &str) -> String {
     let mut out = String::new();
     for chunk in name.utf8_chunks() {
         for char in chunk.valid().chars() {
-            match char {
-                ' ' | '\t' | '\n' | '\\' | '#' => {
+            match special.contains(char) {
+                true => {
                     let _ = write!(out, "\\{:03o}", u32::from(char));
                 }
-                _ => out.push(char),
+                false => out.push(char),
             }
         }
         if !chunk.invalid().is_empty() {
