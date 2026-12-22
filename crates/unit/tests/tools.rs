@@ -2023,3 +2023,22 @@ fn until_bounds_the_log_from_above() {
         Err("--since= must be before --until=.".to_string())
     );
 }
+
+#[test]
+fn utc_is_how_times_are_printed_and_not_how_they_are_given() {
+    let zones = Zones::new(|name| name.is_none().then(|| zone_file("<-03>3")));
+    let arguments = [
+        "--utc".to_string(),
+        "--since=2026-12-15 01:55:28".to_string(),
+    ];
+    let reading = Reading::parse(&arguments, &"0".repeat(32), 0, &zones);
+    let reading = reading.unwrap().unwrap();
+    assert_eq!(reading.filter.since, Some(1_797_310_528 * SEC));
+    let entry = entry("web.service", 6, "hello");
+    let mut out = String::new();
+    let style = reading.style();
+    reading
+        .output
+        .print_on(&style, &entry, &identity(), 9, &mut out);
+    assert_eq!(out, "Dec 15 04:55:28 box prog[42]: hello\n");
+}
