@@ -110,7 +110,9 @@ jobs:
             filters: >-
               --skip crash --skip boot::nixos --skip boot::nixos-mixed
               --skip boot::nixos-mixed-bash --skip boot::nixos-fallback
-              --skip boot::nixos-beside --skip boot::nixos-installed
+              --skip boot::nixos-beside
+              --skip boot::nixos-installed-confirmed
+              --skip boot::nixos-installed-failed
               --skip boot::nixos-installed-leave --skip boot::nixos-installed-hang
           - arch: x86_64
             root: disk
@@ -124,7 +126,9 @@ jobs:
             kernel: both
             scale: 2
             suffix: " (installed)"
-            filters: nixos-installed nixos-installed-leave nixos-installed-hang
+            filters: >-
+              nixos-installed-confirmed nixos-installed-failed
+              nixos-installed-leave nixos-installed-hang
             key: "-installed"
           - arch: x86_64
             root: disk
@@ -162,7 +166,9 @@ jobs:
             filters: >-
               --skip crash --skip boot::nixos --skip boot::nixos-mixed
               --skip boot::nixos-mixed-bash --skip boot::nixos-fallback
-              --skip boot::nixos-beside --skip boot::nixos-installed
+              --skip boot::nixos-beside
+              --skip boot::nixos-installed-confirmed
+              --skip boot::nixos-installed-failed
               --skip boot::nixos-installed-leave --skip boot::nixos-installed-hang
           - arch: aarch64
             root: disk

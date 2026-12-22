@@ -70,8 +70,8 @@ jobs:
           name: release-${{ matrix.arch }}
           path: dist/
 
-  # The archives themselves, on the machine that `nixos-installed` of check.yml
-  # takes through its life with a kernel for debugging.
+  # The archives themselves, on the machine that the `nixos-installed` boots of
+  # check.yml take through its lives with a kernel for debugging.
   boot:
     name: Installed on ${{ matrix.arch }}
     needs: build
@@ -109,7 +109,10 @@ jobs:
           EPITAPH_PACKAGE: package
           EPITAPH_TIMEOUT_SCALE: ${{ matrix.scale }}
           EPITAPH_SHARED_HOST: "1"
-        run: cargo xtask test nixos-installed nixos-installed-leave nixos-installed-hang --arch ${{ matrix.arch }} --kernel epitaph
+        run: >-
+          cargo xtask test nixos-installed-confirmed nixos-installed-failed
+          nixos-installed-leave nixos-installed-hang
+          --arch ${{ matrix.arch }} --kernel epitaph
       - name: Keep the boot logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

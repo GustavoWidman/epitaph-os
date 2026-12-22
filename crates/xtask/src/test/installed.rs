@@ -87,8 +87,12 @@ impl Hung {
 /// What happens to the machine after the installation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Life {
-    /// It stays on Epitaph, through generations that fail.
-    Stay,
+    /// Its boots of Epitaph are confirmed, and it stays there when one crashes
+    /// or loses sshd after that.
+    Confirmed,
+    /// Boots of Epitaph fail before anyone confirms them, and each has to lead
+    /// back to NixOS.
+    Failed,
     /// Its configuration leaves Epitaph and comes back, and gets another
     /// release.
     Leave,
@@ -97,11 +101,12 @@ pub(crate) enum Life {
 }
 
 impl Life {
-    pub(crate) const ALL: [Life; 3] = [Life::Stay, Life::Leave, Life::Hang];
+    pub(crate) const ALL: [Life; 4] = [Life::Confirmed, Life::Failed, Life::Leave, Life::Hang];
 
     pub(crate) fn as_str(self) -> &'static str {
         match self {
-            Life::Stay => "nixos-installed",
+            Life::Confirmed => "nixos-installed-confirmed",
+            Life::Failed => "nixos-installed-failed",
             Life::Leave => "nixos-installed-leave",
             Life::Hang => "nixos-installed-hang",
         }
@@ -110,7 +115,8 @@ impl Life {
     /// The step after the installation.
     fn first(self) -> &'static str {
         match self {
-            Life::Stay => "first",
+            Life::Confirmed => "first",
+            Life::Failed => "good",
             Life::Leave => "leave",
             Life::Hang => "strict",
         }
@@ -120,7 +126,7 @@ impl Life {
     /// which system each one starts; the steps check it.
     fn boots(self) -> &'static [End] {
         match self {
-            Life::Stay => &[
+            Life::Confirmed => &[
                 End::Shutdown("install"),
                 End::Shutdown("first"),
                 End::Crash("second"),
@@ -128,6 +134,11 @@ impl Life {
                 End::Shutdown("deaf"),
                 End::Shutdown("unheard"),
                 End::Shutdown(MENU),
+                End::Shutdown("written"),
+            ],
+            Life::Failed => &[
+                End::Shutdown("install"),
+                End::Shutdown("good"),
                 End::Failure("an init that exits", "Epitaph init exited status=0", 10),
                 End::Shutdown("exits"),
                 End::Failure(

@@ -1,4 +1,4 @@
-# The generations of the `nixos-installed` boot, a machine with systemd-boot.
+# The generations of the `nixos-installed` boots, a machine with systemd-boot.
 # `plain` is NixOS alone, `one` and `two` have Epitaph beside it. Epitaph
 # fails in each of the others in a way of its own, while NixOS starts from all
 # of them. `newer` and `hangs` have another release of Epitaph. The boots are in

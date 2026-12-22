@@ -1,4 +1,4 @@
-//! The disk of the `nixos-installed` boot: a machine with systemd-boot on an
+//! The disk of the `nixos-installed` boots: a machine with systemd-boot on an
 //! ESP and NixOS on ext4, whose store also has the generations that
 //! `tests/nixos/installed.nix` describes. See docs/installed.md.
 
