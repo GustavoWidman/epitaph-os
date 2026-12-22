@@ -1006,3 +1006,49 @@ fn a_recursive_bind_and_the_end_of_a_place_at_once() {
         second.unmount("/c").unwrap();
     }
 }
+
+/// A copy of a namespace does not keep a mount on a directory whose name goes
+/// while the copy is made.
+#[test]
+fn a_copy_and_the_end_of_a_place_at_once() {
+    let world = world();
+    let first = Seat::first(&world);
+    let (looks, looked) = mpsc::channel();
+    let (go_on, goes_on) = mpsc::channel();
+    let place = Place {
+        looks,
+        is_gone: Mutex::new(goes_on),
+    };
+    let going = Going {
+        root: Arc::new(Above(Arc::new(place))),
+        lock: NameLock::new(),
+    };
+    let flags = MountFlags::default();
+    first
+        .mounts
+        .mount(&first.at("/a"), Arc::new(going), flags)
+        .unwrap();
+    let held = first.at("/a/place");
+    for _ in 0..20 {
+        let second = first.unshare(UserNs::INITIAL);
+        let filesystem = world.tmpfs(7);
+        world.mkdir("/place").unwrap();
+        second
+            .mounts
+            .mount(&second.at("/place"), filesystem.clone(), flags)
+            .unwrap();
+        let _copy = thread::scope(|scope| {
+            // Holds the trees while the two others come for them.
+            scope.spawn(|| first.mounts.mount(&held, world.tmpfs(8), flags).unwrap());
+            looked.recv_timeout(Duration::from_secs(20)).unwrap();
+            scope.spawn(|| world.rmdir("/place").unwrap());
+            thread::sleep(Duration::from_millis(10));
+            let copy = scope.spawn(|| second.unshare(UserNs::INITIAL));
+            thread::sleep(Duration::from_millis(10));
+            go_on.send(()).unwrap();
+            copy.join().unwrap()
+        });
+        assert_eq!(Arc::strong_count(&filesystem), 1, "it is still mounted");
+        first.mounts.unmount(first.at("/a/place"), true).unwrap();
+    }
+}
