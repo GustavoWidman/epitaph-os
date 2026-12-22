@@ -1,0 +1,517 @@
+//! Directories, links and the objects behind them.
+//!
+//! What is found by a name or by a hash has a key made of the hash and a
+//! slot, which tells apart what shares the hash. Nothing moves to another
+//! key while it exists, so a key is a position in a directory that stays
+//! good whatever comes and goes around it.
+
+use super::*;
+
+/// Slots of one hash.
+const SLOTS: u64 = 128;
+/// A device node of this kind and number covers a name of a lower layer.
+const WHITEOUT: Kind = Kind::CharDevice;
+
+/// The first key argument for what `parts` hash to. It keeps to 62 bits,
+/// so a position fits a file offset with room for `.` and `..`.
+pub(super) fn hash(parts: &[&[u8]]) -> u64 {
+    let hash = parts
+        .iter()
+        .copied()
+        .flatten()
+        .fold(0xcbf29ce484222325u64, |h, b| {
+            (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
+        });
+    (hash >> 2) & !(SLOTS - 1)
+}
+
+/// One name in a directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Entry<'a> {
+    pub name: &'a [u8],
+    pub id: u64,
+    pub kind: Kind,
+    /// Where the name is in the order of the directory. Names after it have
+    /// greater positions, and it keeps this one for as long as it exists.
+    pub position: u64,
+}
+
+fn entry(key: Key, mut v: &[u8]) -> Result<Entry<'_>> {
+    let id = u64le(&mut v)?;
+    let kind = Kind::decode(take(&mut v, 1)?[0])?;
+    if !(1..=255).contains(&v.len()) {
+        return Err(Error::Corrupt);
+    }
+    Ok(Entry {
+        name: v,
+        id,
+        kind,
+        position: key.2,
+    })
+}
+
+fn name_value(id: u64, kind: Kind, name: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(9 + name.len());
+    v.extend(id.to_le_bytes());
+    v.push(kind as u8);
+    v.extend(name);
+    v
+}
+
+fn parent_value(parent: u64, name: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(8 + name.len());
+    v.extend(parent.to_le_bytes());
+    v.extend(name);
+    v
+}
+
+impl<D: Device> Volume<D> {
+    /// The key of the item in the slots from `first` on whose value `is`
+    /// the one, or else the first free slot, if there is one.
+    pub(super) fn slot(
+        &self,
+        first: Key,
+        is: impl Fn(&[u8]) -> bool,
+    ) -> core::result::Result<Key, Option<Key>> {
+        let last = Key(first.0, first.1, first.2 + SLOTS - 1);
+        let mut free = Some(first);
+        for (&key, value) in self.tree.range(first, last) {
+            if is(value) {
+                return Ok(key);
+            }
+            if free == Some(key) {
+                free = (key < last).then_some(Key(key.0, key.1, key.2 + 1));
+            }
+        }
+        Err(free)
+    }
+
+    pub(super) fn name_slot(
+        &self,
+        parent: u64,
+        name: &[u8],
+    ) -> core::result::Result<Key, Option<Key>> {
+        self.slot(Key(parent, NAME, hash(&[name])), |v| {
+            v.get(9..) == Some(name)
+        })
+    }
+
+    fn parent_slot(
+        &self,
+        id: u64,
+        parent: u64,
+        name: &[u8],
+    ) -> core::result::Result<Key, Option<Key>> {
+        let value = parent_value(parent, name);
+        self.slot(Key(id, PARENT, hash(&[&value])), |v| v == value)
+    }
+
+    fn entry(&self, parent: u64, name: &[u8]) -> Result<Entry<'_>> {
+        let key = self.name_slot(parent, name).map_err(|_| Error::Missing)?;
+        entry(key, self.tree.get(key).ok_or(Error::Missing)?)
+    }
+
+    pub fn lookup(&self, parent: u64, name: &[u8]) -> Result<u64> {
+        Ok(self.entry(parent, name)?.id)
+    }
+
+    /// The names of a directory from the position `from` on, in order.
+    pub fn list(&self, parent: u64, from: u64) -> Result<impl Iterator<Item = Result<Entry<'_>>>> {
+        if self.inode(parent)?.kind != Kind::Directory {
+            return Err(Error::Invalid);
+        }
+        let (low, high) = (Key(parent, NAME, from), Key(parent, NAME, u64::MAX));
+        Ok(self
+            .tree
+            .range(low, high)
+            .map(|(&key, value)| entry(key, value)))
+    }
+
+    /// The directories that an object is in, with its name there.
+    pub fn names(&self, id: u64) -> impl Iterator<Item = Result<(u64, &[u8])>> {
+        self.tree
+            .range(Key(id, PARENT, 0), Key(id, PARENT, u64::MAX))
+            .map(|(_, v)| {
+                let mut v = v.as_slice();
+                Ok((u64le(&mut v)?, v))
+            })
+    }
+
+    /// Makes a directory that everybody can read.
+    pub fn mkdir(&mut self, parent: u64, name: &[u8]) -> Result<u64> {
+        self.create(parent, name, &New::of(Kind::Directory, 0o755), &[])
+    }
+
+    /// Makes a file that everybody can read.
+    pub fn file(&mut self, parent: u64, name: &[u8], data: &[u8]) -> Result<u64> {
+        self.create(parent, name, &New::of(Kind::File, 0o644), data)
+    }
+
+    pub fn symlink(&mut self, parent: u64, name: &[u8], target: &[u8]) -> Result<u64> {
+        self.create(parent, name, &New::of(Kind::Symlink, 0o777), target)
+    }
+
+    /// Makes an object with a name and its content, and gives its number.
+    pub fn create(&mut self, parent: u64, name: &[u8], new: &New, data: &[u8]) -> Result<u64> {
+        self.writable()?;
+        self.check_name(parent, name)?;
+        if self.name_slot(parent, name).is_ok() {
+            return Err(Error::Exists);
+        }
+        self.make(Some((parent, name)), new, data)
+    }
+
+    /// Makes an object without a name: [`link`](Self::link) can give it
+    /// one, [`release`](Self::release) and a crash free it.
+    pub fn unnamed(&mut self, new: &New) -> Result<u64> {
+        self.writable()?;
+        if new.kind == Kind::Directory {
+            return Err(Error::Invalid);
+        }
+        self.make(None, new, &[])
+    }
+
+    fn make(&mut self, name: Option<(u64, &[u8])>, new: &New, data: &[u8]) -> Result<u64> {
+        if (!new.kind.holds_data() && !data.is_empty())
+            || (new.kind == Kind::Symlink && data.len() > data::INLINE_LIMIT)
+        {
+            return Err(Error::Invalid);
+        }
+        let blocks = if data.len() <= data::INLINE_LIMIT {
+            0
+        } else {
+            data.len().div_ceil(BLOCK)
+        };
+        let items = if blocks == 0 { data.len() } else { 0 };
+        self.reserve(blocks, items, true)?;
+        let id = self.next;
+        let mut changes = Vec::new();
+        let links = u32::from(name.is_some());
+        changes.push(self.inode_change(id, new.inode(links, data.len(), self.now))?);
+        match name {
+            Some((parent, name)) => {
+                self.insert_name(id, new.kind, parent, name, &mut changes)?;
+                changes.push(self.touch(parent)?);
+            }
+            None => changes.push((Key(0, ORPHAN, id), Some(Vec::new()))),
+        }
+        if new.kind.holds_data() {
+            if blocks == 0 {
+                changes.push((Key(id, INLINE, 0), Some(data.to_vec())));
+            } else {
+                self.allocate(id, 0, data, data.len() < data::DIRECT, &mut changes)?;
+            }
+        }
+        self.record(changes)?;
+        Ok(id)
+    }
+
+    /// Both items of a name that is not in use.
+    fn insert_name(
+        &self,
+        id: u64,
+        kind: Kind,
+        parent: u64,
+        name: &[u8],
+        changes: &mut Vec<Change>,
+    ) -> Result<()> {
+        let free = |slot: core::result::Result<Key, Option<Key>>| match slot {
+            Ok(_) => Err(Error::Corrupt),
+            Err(free) => free.ok_or(Error::Full),
+        };
+        let key = free(self.name_slot(parent, name))?;
+        changes.push((key, Some(name_value(id, kind, name))));
+        let key = free(self.parent_slot(id, parent, name))?;
+        changes.push((key, Some(parent_value(parent, name))));
+        Ok(())
+    }
+
+    /// The inode of a directory in which a name came, went or changed.
+    fn touch(&self, directory: u64) -> Result<Change> {
+        let mut inode = self.inode(directory)?;
+        inode.mtime = self.now;
+        inode.ctime = self.now;
+        self.inode_change(directory, inode)
+    }
+
+    /// Gives an object one more name. A directory has only one.
+    pub fn link(&mut self, id: u64, parent: u64, name: &[u8]) -> Result<()> {
+        self.writable()?;
+        self.check_name(parent, name)?;
+        if self.name_slot(parent, name).is_ok() {
+            return Err(Error::Exists);
+        }
+        let mut inode = self.inode(id)?;
+        if inode.kind == Kind::Directory {
+            return Err(Error::Invalid);
+        }
+        self.reserve(0, 0, true)?;
+        let mut changes = Vec::new();
+        if inode.links == 0 {
+            changes.push((Key(0, ORPHAN, id), None));
+        }
+        inode.links = inode.links.checked_add(1).ok_or(Error::Full)?;
+        inode.ctime = self.now;
+        changes.push(self.inode_change(id, inode)?);
+        self.insert_name(id, inode.kind, parent, name, &mut changes)?;
+        changes.push(self.touch(parent)?);
+        self.record(changes)
+    }
+
+    fn check_name(&self, parent: u64, name: &[u8]) -> Result<()> {
+        if self.inode(parent)?.kind != Kind::Directory
+            || name.is_empty()
+            || name.len() > 255
+            || matches!(name, b"." | b"..")
+            || name.contains(&b'/')
+            || name.contains(&0)
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+
+    // A move and the reverse half of an exchange must both leave a tree.
+    fn check_move(&self, id: u64, mut parent: u64) -> Result<()> {
+        let mut seen = alloc::collections::BTreeSet::new();
+        while parent != ROOT {
+            if parent == id {
+                return Err(Error::Invalid);
+            }
+            if !seen.insert(parent) {
+                return Err(Error::Corrupt);
+            }
+            parent = self.names(parent).next().ok_or(Error::Corrupt)??.0;
+        }
+        Ok(())
+    }
+
+    /// Moves a name, replacing the destination by default. The flags use
+    /// Linux renameat2 values. An object whose last name is replaced is
+    /// freed, or stays without a name if [`RENAME_KEEP`] says so.
+    pub fn rename(&mut self, from: u64, old: &[u8], to: u64, new: &[u8], flags: u32) -> Result<()> {
+        self.rename_over(from, old, to, new, flags, None)
+    }
+
+    /// Moves a name and leaves a whiteout of `owner`, a user and a group, in
+    /// its old place, if there is one.
+    pub fn rename_over(
+        &mut self,
+        from: u64,
+        old: &[u8],
+        to: u64,
+        new: &[u8],
+        flags: u32,
+        owner: Option<(u32, u32)>,
+    ) -> Result<()> {
+        self.writable()?;
+        let keep = flags & RENAME_KEEP != 0;
+        let flags = flags & !RENAME_KEEP;
+        if !matches!(flags, 0 | RENAME_NOREPLACE | RENAME_EXCHANGE)
+            || (flags == RENAME_EXCHANGE && owner.is_some())
+        {
+            return Err(Error::Invalid);
+        }
+        self.check_name(from, old)?;
+        self.check_name(to, new)?;
+        let source = self.entry(from, old)?;
+        let (source, kind, source_key) = (source.id, source.kind, source.position);
+        let target = match self.entry(to, new) {
+            Ok(_) if flags == RENAME_NOREPLACE => return Err(Error::Exists),
+            Ok(target) if target.id == source => return Ok(()),
+            Ok(target) => Some((target.id, target.kind, target.position)),
+            Err(Error::Missing) if flags != RENAME_EXCHANGE => None,
+            Err(e) => return Err(e),
+        };
+        if kind == Kind::Directory && from != to {
+            self.check_move(source, to)?;
+        }
+        if let Some((id, other, _)) = target {
+            if flags == RENAME_EXCHANGE {
+                if other == Kind::Directory && from != to {
+                    self.check_move(id, from)?;
+                }
+            } else {
+                if (other == Kind::Directory) != (kind == Kind::Directory) {
+                    return Err(Error::Invalid);
+                }
+                self.check_empty(id)?;
+            }
+        }
+        self.reserve(0, 0, new.len() > old.len() || owner.is_some())?;
+        let large = match target {
+            Some((id, ..)) if flags != RENAME_EXCHANGE && !keep && self.is_large(id)? => Some(id),
+            _ => None,
+        };
+
+        let mut changes = Vec::new();
+        let old_key = Key(from, NAME, source_key);
+        // The parent items of the source, then those of the other side.
+        let gone = self.parent_slot(source, from, old);
+        changes.push((gone.map_err(|_| Error::Corrupt)?, None));
+        let mut inode = self.inode(source)?;
+        inode.ctime = self.now;
+        changes.push(self.inode_change(source, inode)?);
+        if owner.is_none() && flags != RENAME_EXCHANGE {
+            changes.push((old_key, None));
+        }
+        let Some((id, other, position)) = target else {
+            self.insert_name(source, kind, to, new, &mut changes)?;
+            self.finish_rename(from, to, owner.map(|o| (o, old_key, old)), &mut changes)?;
+            return self.record(changes);
+        };
+        // A name that stays in its place takes another object.
+        let free = |slot: core::result::Result<Key, Option<Key>>| match slot {
+            Ok(_) => Err(Error::Corrupt),
+            Err(free) => free.ok_or(Error::Full),
+        };
+        let new_key = Key(to, NAME, position);
+        changes.push((new_key, Some(name_value(source, kind, new))));
+        let slot = free(self.parent_slot(source, to, new))?;
+        changes.push((slot, Some(parent_value(to, new))));
+        if flags == RENAME_EXCHANGE {
+            changes.push((old_key, Some(name_value(id, other, old))));
+            let gone = self.parent_slot(id, to, new);
+            changes.push((gone.map_err(|_| Error::Corrupt)?, None));
+            let slot = free(self.parent_slot(id, from, old))?;
+            changes.push((slot, Some(parent_value(from, old))));
+            let mut inode = self.inode(id)?;
+            inode.ctime = self.now;
+            changes.push(self.inode_change(id, inode)?);
+        } else {
+            self.drop_name(id, to, new, keep || large.is_some(), &mut changes)?;
+        }
+        self.finish_rename(from, to, owner.map(|o| (o, old_key, old)), &mut changes)?;
+        self.record(changes)?;
+        large.map_or(Ok(()), |id| self.release(id))
+    }
+
+    fn finish_rename(
+        &self,
+        from: u64,
+        to: u64,
+        whiteout: Option<((u32, u32), Key, &[u8])>,
+        changes: &mut Vec<Change>,
+    ) -> Result<()> {
+        if let Some(((uid, gid), key, name)) = whiteout {
+            let id = self.next;
+            let new = New {
+                uid,
+                gid,
+                ..New::of(WHITEOUT, 0)
+            };
+            changes.push(self.inode_change(id, new.inode(1, 0, self.now))?);
+            changes.push((key, Some(name_value(id, WHITEOUT, name))));
+            let value = parent_value(from, name);
+            changes.push((Key(id, PARENT, hash(&[&value])), Some(value)));
+        }
+        changes.push(self.touch(from)?);
+        if from != to {
+            changes.push(self.touch(to)?);
+        }
+        Ok(())
+    }
+
+    /// Takes a name away and frees the object if it was the last one.
+    pub fn remove(&mut self, parent: u64, name: &[u8]) -> Result<()> {
+        self.unlink(parent, name, false)
+    }
+
+    /// Takes a name away. An object without any is freed, or stays for
+    /// [`release`](Self::release) to free if `keep` says that it is in use.
+    pub fn unlink(&mut self, parent: u64, name: &[u8], keep: bool) -> Result<()> {
+        self.writable()?;
+        let entry = self.entry(parent, name)?;
+        let (id, key) = (entry.id, Key(parent, NAME, entry.position));
+        self.check_empty(id)?;
+        self.reserve(0, 0, false)?;
+        let large = !keep && self.is_large(id)?;
+        let mut changes = vec![(key, None)];
+        self.drop_name(id, parent, name, keep || large, &mut changes)?;
+        changes.push(self.touch(parent)?);
+        self.record(changes)?;
+        if large {
+            self.release(id)?;
+        }
+        Ok(())
+    }
+
+    /// Whether an object would go with its last name and has more content
+    /// than one record can set free. It loses the name first, so that a
+    /// crash in between leaves no part of a file under it.
+    fn is_large(&self, id: u64) -> Result<bool> {
+        Ok(self.inode(id)?.links == 1 && self.step(id, 0).is_some())
+    }
+
+    /// What takes the parent item of a name away and the object with it if
+    /// it has no other name.
+    fn drop_name(
+        &self,
+        id: u64,
+        parent: u64,
+        name: &[u8],
+        keep: bool,
+        changes: &mut Vec<Change>,
+    ) -> Result<()> {
+        let mut inode = self.inode(id)?;
+        inode.links = inode.links.checked_sub(1).ok_or(Error::Corrupt)?;
+        if inode.links == 0 && !(keep && inode.kind != Kind::Directory) {
+            return self.delete_object(id, changes);
+        }
+        let gone = self.parent_slot(id, parent, name);
+        changes.push((gone.map_err(|_| Error::Corrupt)?, None));
+        if inode.links == 0 {
+            changes.push((Key(0, ORPHAN, id), Some(Vec::new())));
+        }
+        inode.ctime = self.now;
+        changes.push(self.inode_change(id, inode)?);
+        Ok(())
+    }
+
+    fn check_empty(&self, id: u64) -> Result<()> {
+        let mut names = self.tree.range(Key(id, NAME, 0), Key(id, NAME, u64::MAX));
+        match names.next() {
+            Some(_) => Err(Error::NotEmpty),
+            None => Ok(()),
+        }
+    }
+
+    /// Frees an object without a name, once nothing uses it.
+    pub fn release(&mut self, id: u64) -> Result<()> {
+        self.writable()?;
+        if self.inode(id)?.links != 0 {
+            return Err(Error::Invalid);
+        }
+        self.cut(id, 0)?;
+        self.reserve(0, 0, false)?;
+        let mut changes = vec![(Key(0, ORPHAN, id), None)];
+        self.delete_object(id, &mut changes)?;
+        self.record(changes)
+    }
+
+    /// Frees every object that lost its last name in use, which a crash
+    /// left behind. Mounting alone does not, as it changes nothing.
+    pub fn release_orphans(&mut self) -> Result<usize> {
+        let orphans: Vec<u64> = self
+            .tree
+            .range(Key(0, ORPHAN, 0), Key(0, ORPHAN, u64::MAX))
+            .map(|(key, _)| key.2)
+            .collect();
+        for &id in &orphans {
+            self.release(id)?;
+        }
+        Ok(orphans.len())
+    }
+
+    fn delete_object(&self, id: u64, changes: &mut Vec<Change>) -> Result<()> {
+        for (&key, value) in self.tree.range(Key(id, 0, 0), Key(id, u8::MAX, u64::MAX)) {
+            match key.1 {
+                NAME => return Err(Error::NotEmpty),
+                EXTENT => changes.push(data::Extent::parse(value)?.free(0)),
+                _ => {}
+            }
+            changes.push((key, None));
+        }
+        Ok(())
+    }
+}

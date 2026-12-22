@@ -5,9 +5,9 @@ use super::*;
 
 pub(super) const NODE_BLOCKS: u32 = 4;
 pub(super) const MAX_DEPTH: u8 = 8;
-const NODE: usize = NODE_BLOCKS as usize * BLOCK;
+pub(super) const NODE: usize = NODE_BLOCKS as usize * BLOCK;
 const KEY: usize = 8 + 1 + 8;
-const ITEM_HEADER: usize = KEY + 4;
+pub(super) const ITEM_HEADER: usize = KEY + 4;
 // The first split after the midpoint must leave both halves within a node.
 pub(super) const MAX_VALUE: usize = BLOCK;
 const HEADER: usize = 5; // level, length
@@ -66,11 +66,29 @@ pub(super) struct Leaf {
 pub(super) struct Tree {
     leaves: BTreeMap<Key, Leaf>,
     obsolete: Vec<u32>,
+    /// Leaves that the next checkpoint writes.
+    changed: usize,
     #[cfg(test)]
     pub replaced: Vec<Key>,
 }
 
 impl Tree {
+    /// The leaves, and how many nodes a checkpoint would write now: those
+    /// that changed and every level above.
+    pub fn nodes(&self) -> (usize, usize) {
+        let mut nodes = self.changed;
+        let mut level = self.leaves.len();
+        while level > 1 {
+            level = level.div_ceil(FANOUT);
+            nodes += level;
+        }
+        (self.leaves.len(), nodes)
+    }
+
+    pub fn is_changed(&self) -> bool {
+        self.changed != 0
+    }
+
     pub fn range(&self, low: Key, high: Key) -> impl Iterator<Item = (&Key, &Vec<u8>)> {
         let first = self.lower(low);
         self.leaves
@@ -114,6 +132,7 @@ impl Tree {
         let value = leaf.items.get_mut(&key).ok_or(Error::Corrupt)?;
         if let Some(ptr) = leaf.saved.take() {
             self.obsolete.push(ptr.0);
+            self.changed += 1;
         }
         #[cfg(test)]
         self.replaced.push(key);
@@ -125,9 +144,14 @@ impl Tree {
             return Err(Error::Corrupt);
         }
         let low = self.lower(key);
-        let leaf = self.leaves.entry(low).or_default();
+        let changed = &mut self.changed;
+        let leaf = self.leaves.entry(low).or_insert_with(|| {
+            *changed += 1;
+            Leaf::default()
+        });
         if let Some(ptr) = leaf.saved.take() {
             self.obsolete.push(ptr.0);
+            self.changed += 1;
         }
         if let Some(old) = leaf.items.remove(&key) {
             #[cfg(test)]
@@ -140,6 +164,7 @@ impl Tree {
         }
         if leaf.items.is_empty() && low != Key::default() {
             self.leaves.remove(&low);
+            self.changed -= 1;
         } else if leaf.bytes + HEADER > NODE {
             let mut left = 0;
             let (&split, _) = leaf
@@ -160,8 +185,46 @@ impl Tree {
             };
             leaf.bytes = left;
             self.leaves.insert(split, right);
+            self.changed += 1;
         }
         Ok(())
+    }
+
+    /// Joins leaves that lost most of their items with a neighbour. It is
+    /// written anyway, so one node takes the place of two.
+    fn merge(&mut self) {
+        let few = |leaf: &Leaf| leaf.saved.is_none() && leaf.bytes < NODE / 4;
+        let sparse: Vec<Key> = self
+            .leaves
+            .iter()
+            .filter(|(_, leaf)| few(leaf))
+            .map(|(&key, _)| key)
+            .collect();
+        for key in sparse {
+            // One before may have taken it, or it took others.
+            let Some(bytes) = self.leaves.get(&key).filter(|l| few(l)).map(|l| l.bytes) else {
+                continue;
+            };
+            let fits = |(&other, leaf): (&Key, &Leaf)| {
+                (leaf.bytes + bytes <= NODE * 3 / 4).then_some(other)
+            };
+            let before = self.leaves.range(..key).next_back().and_then(fits);
+            let after = || self.leaves.range(key..).nth(1).and_then(fits);
+            let (into, from) = match before {
+                Some(before) => (before, key),
+                None => match after() {
+                    Some(after) => (key, after),
+                    None => continue,
+                },
+            };
+            let mut gone = self.leaves.remove(&from).unwrap();
+            let leaf = self.leaves.get_mut(&into).unwrap();
+            leaf.items.append(&mut gone.items);
+            leaf.bytes += gone.bytes;
+            for ptr in [leaf.saved.take(), gone.saved].into_iter().flatten() {
+                self.obsolete.push(ptr.0);
+            }
+        }
     }
 
     pub fn save(
@@ -170,15 +233,17 @@ impl Tree {
         space: &mut Space,
         generation: u64,
     ) -> Result<Pointer> {
+        self.merge();
         for block in self.obsolete.drain(..) {
             space.retire(block, NODE_BLOCKS)?;
         }
+        self.changed = 0;
         let mut save = |mut node: Vec<u8>, level: u8| -> Result<Pointer> {
             let size = node.len();
             node[0] = level;
             node[1..5].copy_from_slice(&(size as u32).to_le_bytes());
             node.resize(NODE, 0);
-            let block = space.allocate(NODE_BLOCKS)?;
+            let block = space.place()?;
             disk.write(block, &node)?;
             Ok(Pointer(block, crc(&node), generation))
         };
@@ -219,7 +284,7 @@ impl Tree {
         let mut seen = alloc::collections::BTreeSet::new();
         let mut buf = vec![0; NODE];
         while let Some((ptr, low, high, expected)) = todo.pop() {
-            space.validate(ptr.0, NODE_BLOCKS)?;
+            space.validate_node(ptr.0)?;
             for b in ptr.0..ptr.0 + NODE_BLOCKS {
                 if !seen.insert(b) {
                     return Err(Error::Corrupt);

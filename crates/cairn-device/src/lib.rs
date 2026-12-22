@@ -26,6 +26,8 @@ pub enum Error {
     Missing,
     Exists,
     Invalid,
+    /// A size past what the format has room for.
+    TooLarge,
     NotEmpty,
 }
 pub type Result<T> = core::result::Result<T, Error>;

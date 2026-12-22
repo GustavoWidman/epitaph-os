@@ -12,30 +12,32 @@ impl Prefix {
             }
             let len = word(&buf) as usize;
             let generation = long(&buf[4..]);
-            if buf[..512].iter().all(|&v| v == 0) || generation <= self.generation {
-                return;
-            }
             let at = format!("log sector {sector}");
-            if self.generation.checked_add(1) != Some(generation) || word(&buf[12..]) != self.chain
-            {
-                scan.report.errors.push(format!(
-                    "{at}: broken record chain at generation {generation}"
-                ));
+            let next = self.generation.checked_add(1) == Some(generation);
+            let linked = word(&buf[12..]) == self.chain;
+            let fits = (21..=(RING - self.sectors) as usize * 512).contains(&len);
+            if !next || !linked {
+                // The ring has been round before, so what follows the last
+                // record can be any part of an old one. Only a whole record
+                // that is newer has lost its predecessor. One part of the
+                // header that is right tells a damaged record.
+                if generation > self.generation && fits && self.is_record(scan, offset, len) {
+                    scan.report.errors.push(format!(
+                        "{at}: broken record chain at generation {generation}"
+                    ));
+                } else if next || (linked && self.chain != 0) {
+                    scan.report.interrupted = Some(format!("{at}: damaged record header"));
+                }
                 return;
             }
-            if !(21..=(RING - self.sectors) as usize * 512).contains(&len) {
+            if !fits {
                 scan.report
                     .errors
                     .push(format!("{at}: invalid record length {len}"));
                 return;
             }
             let sectors = len.div_ceil(512) as u32;
-            buf.resize(sectors as usize * 512, 0);
-            let split = sectors.min(RING - offset) as usize * 512;
-            if split > 512 && !scan.read(sector + 1, &mut buf[512..split]) {
-                return;
-            }
-            if split < buf.len() && !scan.read(16, &mut buf[split..]) {
+            if !scan.record(offset, len, &mut buf) {
                 return;
             }
             let sum = checksum(&buf[..len - 4]);
@@ -68,7 +70,7 @@ impl Prefix {
                 };
                 // Validate direct writes before changing any part of the
                 // recovered state. They can arrive after the record.
-                if k.1 == 6 {
+                if k.1 == 8 {
                     if let Some(v) = value {
                         if !self.state.direct(scan, v, &at) {
                             return;
@@ -92,6 +94,26 @@ impl Prefix {
             self.generation = generation;
             self.sectors += sectors;
         }
+    }
+}
+
+impl Prefix {
+    /// Whether the checksum of the `len` bytes at an offset of the ring is
+    /// that of a record.
+    fn is_record(&self, scan: &mut Scan<'_>, offset: u32, len: usize) -> bool {
+        let mut buf = Vec::new();
+        scan.record(offset, len, &mut buf) && checksum(&buf[..len - 4]) == word(&buf[len - 4..])
+    }
+}
+
+impl Scan<'_> {
+    /// Reads the sectors with the `len` bytes of a record.
+    fn record(&mut self, offset: u32, len: usize, buf: &mut Vec<u8>) -> bool {
+        let sectors = len.div_ceil(512) as u32;
+        buf.resize(sectors as usize * 512, 0);
+        let split = sectors.min(RING - offset) as usize * 512;
+        self.read(u64::from(offset) + 16, &mut buf[..split])
+            && (split == buf.len() || self.read(16, &mut buf[split..]))
     }
 }
 
@@ -127,13 +149,13 @@ impl State {
         report: &mut Report,
     ) {
         let (id, tag, arg) = k;
-        if tag <= 5 {
+        if tag <= ORPHAN {
             self.item(k, value, generation, false, at, report);
             return;
         }
         let v = value.unwrap_or_default();
         match tag {
-            6 if extent(v).is_some() => {
+            8 if extent(v).is_some() => {
                 let (start, n) = extent(v).unwrap();
                 if self.fits(start, n) {
                     for i in 0..n {
@@ -147,9 +169,9 @@ impl State {
                         );
                     }
                 }
-                self.item((id, 4, arg), Some(v), generation, false, at, report);
+                self.item((id, EXTENT, arg), Some(v), generation, false, at, report);
             }
-            7 if id == 0 && v.len() == 4 && arg <= u64::from(u32::MAX) => {
+            9 if id == 0 && v.len() == 4 && arg <= u64::from(u32::MAX) => {
                 let start = arg as u32;
                 let count = word(v);
                 if !self.fits(start, count) {
@@ -171,14 +193,14 @@ impl State {
                         .push(format!("{at}: FREE of unallocated block {block}"));
                 }
             }
-            8 if !v.is_empty() && v.len().is_multiple_of(BLOCK) => {
+            10 if !v.is_empty() && v.len().is_multiple_of(BLOCK) => {
                 if !self.overlay(id, arg, v) {
                     report
                         .errors
                         .push(format!("{at}: PAGE outside extent {k:?}"));
                 }
             }
-            9 if (5..=1048580).contains(&v.len()) => {
+            11 if (5..=1048580).contains(&v.len()) => {
                 let start = word(v);
                 let count = (v.len() - 4).div_ceil(BLOCK) as u32;
                 if !self.fits(start, count) {
@@ -203,7 +225,14 @@ impl State {
                     );
                     desc.extend(sum.to_le_bytes());
                 }
-                self.item((id, 4, arg), Some(&desc), generation, false, at, report);
+                self.item(
+                    (id, EXTENT, arg),
+                    Some(&desc),
+                    generation,
+                    false,
+                    at,
+                    report,
+                );
             }
             _ => report
                 .errors
@@ -212,7 +241,11 @@ impl State {
     }
 
     fn overlay(&mut self, id: u64, arg: u64, v: &[u8]) -> bool {
-        let Some((k, desc)) = self.items.range_mut((id, 4, 0)..=(id, 4, arg)).next_back() else {
+        let Some((k, desc)) = self
+            .items
+            .range_mut((id, EXTENT, 0)..=(id, EXTENT, arg))
+            .next_back()
+        else {
             return false;
         };
         let (start, n) = extent(desc).unwrap();

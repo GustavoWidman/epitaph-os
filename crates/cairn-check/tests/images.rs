@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::io::{Seek, SeekFrom, Write};
 
 const BASE: u32 = 65538;
-const LEAF: u32 = BASE + 18;
+const LEAF: u32 = BASE + 20;
 const DATA: u32 = LEAF + 4;
 const END: u32 = BASE + 32;
 const B: usize = 4096;
@@ -51,10 +51,17 @@ fn entry((id, tag, arg, v): &Item) -> Vec<u8> {
 }
 
 fn inode(kind: u8, size: u64) -> Vec<u8> {
+    linked(kind, 1, size)
+}
+
+fn linked(kind: u8, links: u32, size: u64) -> Vec<u8> {
     let mut b = vec![kind];
+    b.extend(0o755u16.to_le_bytes());
+    b.extend([0; 16]); // flags, user, group, device
+    b.extend(links.to_le_bytes());
     b.extend(size.to_le_bytes());
     b.extend(1u64.to_le_bytes());
-    b.push(0);
+    b.extend([0; 32]); // times
     b
 }
 
@@ -65,15 +72,30 @@ fn extent(block: u32) -> Vec<u8> {
     b
 }
 
+fn hash(bytes: &[u8]) -> u64 {
+    let h = bytes.iter().fold(0xcbf29ce484222325u64, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
+    });
+    h >> 9 << 7
+}
+
 fn name(byte: u8) -> Item {
     let mut b = 2u64.to_le_bytes().to_vec();
     b.extend([1, byte]);
-    (
-        1,
-        2,
-        (0xcbf29ce484222325u64 ^ u64::from(byte)).wrapping_mul(0x100000001b3),
-        b,
-    )
+    (1, 2, hash(&[byte]), b)
+}
+
+fn parent(byte: u8) -> Item {
+    let mut b = 1u64.to_le_bytes().to_vec();
+    b.push(byte);
+    (2, 5, hash(&b), b)
+}
+
+fn attribute(name: &[u8], value: &[u8]) -> Item {
+    let mut b = vec![name.len() as u8];
+    b.extend(name);
+    b.extend(value);
+    (2, 6, hash(name), b)
 }
 
 fn tree() -> Vec<Item> {
@@ -83,7 +105,7 @@ fn tree() -> Vec<Item> {
         (2, 1, 0, inode(1, 8192)),
         (2, 4, 0, extent(DATA)),
         (2, 4, 1, extent(DATA + 1)),
-        (2, 5, 1, b"x".to_vec()),
+        parent(b'x'),
     ]
 }
 
@@ -111,7 +133,7 @@ fn image(items: Vec<Item>, free: u32) -> Image {
         disk.insert(home, map);
     }
     index.resize(B, 0);
-    let mut header = b"CAIRN003".to_vec();
+    let mut header = b"CAIRN004".to_vec();
     header.extend(1u64.to_le_bytes());
     header.extend(3u64.to_le_bytes());
     header.extend(0u32.to_le_bytes());
@@ -121,6 +143,8 @@ fn image(items: Vec<Item>, free: u32) -> Image {
     header.extend(1u64.to_le_bytes());
     header.extend((BASE + 16).to_le_bytes());
     header.extend(crc32c(&index).to_le_bytes());
+    header.extend([7; 16]);
+    header.extend([0; 64]);
     header.extend(crc32c(&header).to_le_bytes());
     header.resize(B, 0);
     disk.insert(0, header);
@@ -128,7 +152,7 @@ fn image(items: Vec<Item>, free: u32) -> Image {
     Image(disk)
 }
 
-const FREE: u32 = 0xff00_0000;
+const FREE: u32 = 0xfc0c_0000;
 
 fn expect(mut disk: Image, location: &str, issue: &str) {
     let report = check(&mut disk);
@@ -148,11 +172,11 @@ fn checksums() {
     let mut good = image(tree(), FREE);
     assert!(check(&mut good).is_clean());
     for (block, byte, location) in [
-        (0, 56, "superblock 0"),
+        (0, 136, "superblock 0"),
         (BASE + 16, 4, "map block 65554"),
         (BASE, 0, "map block 65538"),
-        (LEAF, 30, "node 65556"),
-        (DATA, 17, "data block 65560"),
+        (LEAF, 30, "node 65558"),
+        (DATA, 17, "data block 65562"),
     ] {
         let mut disk = image(tree(), FREE);
         disk.0.entry(block).or_insert_with(|| vec![0; B])[byte] ^= 1;
@@ -162,36 +186,36 @@ fn checksums() {
 
 #[test]
 fn free_space_and_extent_ownership() {
-    expect(image(tree(), FREE | 1 << 22), "block 65560", "marked free");
+    expect(image(tree(), FREE | 1 << 24), "block 65562", "marked free");
     expect(
-        image(tree(), FREE & !(1 << 25)),
-        "block 65563",
+        image(tree(), FREE & !(1 << 27)),
+        "block 65565",
         "marked allocated",
     );
-    expect(image(tree(), FREE | 1 << 18), "block 65556", "marked free");
+    expect(image(tree(), FREE | 1 << 20), "block 65558", "marked free");
     expect(image(tree(), FREE | 1), "block 65538", "reserved");
     let mut t = tree();
     t[4].3 = extent(DATA);
-    expect(image(t, FREE), "65560", "used twice");
+    expect(image(t, FREE), "65562", "used twice");
     let mut t = tree();
     t[3].3 = extent(END);
-    expect(image(t, FREE), "node 65556", "outside data area");
+    expect(image(t, FREE), "node 65558", "outside data area");
     let mut t = tree();
     t[3].3.extend(crc32c(&[0; B]).to_le_bytes());
-    expect(image(t, FREE), "node 65556", "overlaps");
+    expect(image(t, FREE), "node 65558", "overlaps");
     let mut t = tree();
     t[4].2 = u64::MAX;
-    expect(image(t, FREE), "node 65556", "outside data area");
+    expect(image(t, FREE), "node 65558", "outside data area");
 }
 
 #[test]
 fn framing_and_namespace() {
     let mut t = tree();
     t.swap(2, 3);
-    expect(image(t, FREE), "node 65556", "out of order");
+    expect(image(t, FREE), "node 65558", "out of order");
     let mut t = tree();
     t[5].3 = vec![1; B + 1];
-    expect(image(t, FREE), "node 65556", "invalid item");
+    expect(image(t, FREE), "node 65558", "invalid item");
     let mut t = tree();
     t[2].3 = inode(1, 4096);
     expect(image(t, FREE), "inode 2", "size");
@@ -200,17 +224,125 @@ fn framing_and_namespace() {
     expect(image(t, FREE), "checkpoint", "entry without inode 2");
     let mut t = tree();
     t.remove(1);
-    expect(image(t, FREE), "inode 2", "wrong link count 0");
+    expect(image(t, FREE), "inode 2", "wrong link count 1 with 0 names");
     let mut t = tree();
     t.push(name(b'y'));
     t.sort();
-    expect(image(t, FREE), "inode 2", "wrong link count 2");
+    expect(image(t, FREE), "inode 2", "wrong link count 1 with 2 names");
     let mut t = tree();
-    t[5].3 = b"y".to_vec();
+    t[5].3 = parent(b'y').3;
     expect(image(t, FREE), "inode 2", "parent disagree");
     let mut t = tree();
-    t[1].2 ^= 1;
-    expect(image(t, FREE), "node 65556", "invalid item");
+    t[1].2 ^= 128;
+    expect(image(t, FREE), "node 65558", "invalid item");
+}
+
+fn accept(items: Vec<Item>) {
+    let report = check(&mut image(items, FREE));
+    assert!(report.is_clean(), "{report:?}");
+}
+
+#[test]
+fn links_are_counted() {
+    let mut t = tree();
+    t[2].3 = linked(1, 2, 8192);
+    expect(image(t.clone(), FREE), "inode 2", "wrong link count 2");
+    t.extend([name(b'y'), parent(b'y')]);
+    t.sort();
+    accept(t.clone());
+    t.retain(|item| *item != parent(b'x'));
+    expect(image(t, FREE), "inode 2", "parent disagree");
+    let mut t = tree();
+    t[0].3 = linked(0, 0, 0);
+    expect(image(t, FREE), "inode 1", "wrong link count 0");
+}
+
+#[test]
+fn an_object_without_a_name_is_an_orphan() {
+    let orphan = (0, 7, 2, Vec::new());
+    let mut t = tree();
+    t.retain(|item| item.1 != 2 && item.1 != 5);
+    t[1].3 = linked(1, 0, 8192);
+    expect(image(t.clone(), FREE), "inode 2", "orphans");
+    t.insert(0, orphan.clone());
+    accept(t);
+    let mut t = tree();
+    t.insert(0, orphan);
+    expect(image(t.clone(), FREE), "inode 2", "orphans");
+    t[0].3 = vec![1];
+    expect(image(t.clone(), FREE), "node 65558", "invalid item");
+    t[0] = (0, 7, 3, Vec::new());
+    expect(image(t.clone(), FREE), "node 65558", "invalid item key");
+    t[0] = (2, 7, 2, Vec::new());
+    t.sort();
+    expect(image(t, FREE), "node 65558", "invalid item key");
+}
+
+#[test]
+fn attributes_hash_to_their_key() {
+    let good = attribute(b"user.a", b"value");
+    let mut t = tree();
+    t.push(good.clone());
+    accept(t.clone());
+    // Another slot of the same hash is as good, but not for the same name.
+    let mut second = good.clone();
+    second.2 += 1;
+    *t.last_mut().unwrap() = second.clone();
+    accept(t.clone());
+    t.insert(t.len() - 1, good.clone());
+    expect(image(t, FREE), "node 65558", "invalid item");
+    for (key, value) in [
+        (good.2 + 128, good.3.clone()),
+        (good.2, vec![9, b'x']),
+        (good.2, vec![]),
+        (good.2, vec![0, b'x']),
+    ] {
+        let mut t = tree();
+        t.push((2, 6, key, value));
+        expect(image(t, FREE), "node 65558", "invalid item");
+    }
+}
+
+#[test]
+fn holes_are_no_fault() {
+    // The first block, one in the middle and the end have no extent.
+    let mut t = tree();
+    t[2].3 = inode(1, 1 << 40);
+    t[3].2 = 5;
+    t[4].2 = 9;
+    accept(t.clone());
+    t[2].3 = inode(1, 10 * 4096 - 1);
+    accept(t.clone());
+    t[2].3 = inode(1, 9 * 4096);
+    expect(image(t.clone(), FREE), "inode 2", "size");
+    t[2].3 = inode(1, 1 << 63);
+    expect(image(t, FREE), "node 65558", "invalid item");
+}
+
+#[test]
+fn inodes_of_every_kind() {
+    for (kind, device, good) in [
+        (3, 0x0103, true),
+        (4, 0x0801, true),
+        (5, 0, true),
+        (6, 0, true),
+        (5, 1, false),
+        (7, 0, false),
+    ] {
+        let mut t = tree();
+        t.retain(|item| item.1 != 4);
+        t[1].3[8] = kind;
+        t[2].3 = linked(kind, 1, 0);
+        t[2].3[15..19].copy_from_slice(&u32::to_le_bytes(device));
+        let mut disk = image(t, FREE | 3 << 24);
+        assert_eq!(check(&mut disk).is_clean(), good, "kind {kind}");
+    }
+    let mut t = tree();
+    t[2].3[2] = 0x10;
+    expect(image(t, FREE), "node 65558", "invalid item");
+    let mut t = tree();
+    t[2].3.push(0);
+    expect(image(t, FREE), "node 65558", "invalid item");
 }
 
 fn record(generation: u64, previous: u32, item: Item) -> Vec<u8> {
@@ -229,7 +361,7 @@ fn log_chain_and_replay() {
     let mut disk = image(tree(), FREE);
     let update = (2, 1, 0, inode(1, 8192));
     let mut log = record(2, 0, update.clone());
-    let sum = crc32c(&log[..55]);
+    let sum = crc32c(&log[..108]);
     log.extend(record(3, sum, update.clone()));
     log.resize(B, 0);
     disk.0.insert(2, log);
@@ -241,11 +373,11 @@ fn log_chain_and_replay() {
         (
             3,
             sum,
-            (0, 7, DATA.into(), 1u32.to_le_bytes().to_vec()),
+            (0, 9, DATA.into(), 1u32.to_le_bytes().to_vec()),
             "allocation disagrees",
         ),
         (3, sum, (2, 1, 0, inode(1, 0)), "size"),
-        (3, sum, (2, 8, 4, vec![1]), "invalid log operation"),
+        (3, sum, (2, 10, 4, vec![1]), "invalid log operation"),
     ] {
         let mut copy = Image(disk.0.clone());
         copy.0.get_mut(&2).unwrap()[512..1024].copy_from_slice(&record(generation, prev, item));
@@ -284,14 +416,14 @@ fn cli_is_read_only_and_reports_multiple_faults() {
     assert_eq!(bad.stderr, again.stderr);
     let text = String::from_utf8(bad.stderr).unwrap();
     assert!(
-        text.contains("block 65560") && text.contains("block 65561"),
+        text.contains("block 65562") && text.contains("block 65563"),
         "{text}"
     );
 }
 
 fn seal(header: &mut [u8]) {
-    let sum = crc32c(&header[..56]);
-    header[56..60].copy_from_slice(&sum.to_le_bytes());
+    let sum = crc32c(&header[..136]);
+    header[136..140].copy_from_slice(&sum.to_le_bytes());
 }
 
 #[test]
@@ -321,13 +453,13 @@ fn malformed_frames_stop_at_their_boundary() {
     let header = disk.0.get_mut(&0).unwrap();
     header[36..40].copy_from_slice(&crc32c(&bytes).to_le_bytes());
     seal(header);
-    expect(disk, "node 65556 byte 5", "outside node");
+    expect(disk, "node 65558 byte 5", "outside node");
 
     let mut disk = image(tree(), FREE);
     let mut log = record(2, 0, (2, 1, 0, inode(1, 8192)));
     log[33..37].copy_from_slice(&0xffff_fffe_u32.to_le_bytes());
-    let sum = crc32c(&log[..55]);
-    log[55..59].copy_from_slice(&sum.to_le_bytes());
+    let sum = crc32c(&log[..108]);
+    log[108..112].copy_from_slice(&sum.to_le_bytes());
     log.resize(B, 0);
     disk.0.insert(2, log);
     expect(disk, "log sector 16 byte 16", "outside record");

@@ -1,7 +1,62 @@
 //! Mount a separate copy at every cut. The writer continues on the uncut disk.
 use super::*;
 
-type State = BTreeMap<u8, Vec<u8>>;
+#[derive(Clone, Default, PartialEq, Eq)]
+struct Node {
+    data: Vec<u8>,
+    note: Option<Vec<u8>>,
+    /// Every name of the object, in order.
+    names: Vec<u8>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+struct State {
+    /// Each name with what is behind it. A slash stands for the second
+    /// directory.
+    files: BTreeMap<u8, Node>,
+    /// The content of files without a name, sorted.
+    orphans: Vec<Vec<u8>>,
+}
+
+impl State {
+    fn data(&self, name: u8) -> Option<&Vec<u8>> {
+        self.files.get(&name).map(|node| &node.data)
+    }
+
+    /// Adds a name for a new object.
+    fn create(&mut self, name: u8, data: Vec<u8>) {
+        let node = Node {
+            data,
+            note: None,
+            names: vec![name],
+        };
+        assert!(self.files.insert(name, node).is_none());
+    }
+
+    /// Changes the object behind a name, which others may share.
+    fn change(&mut self, name: u8, change: impl Fn(&mut Node)) {
+        for name in self.files[&name].names.clone() {
+            change(self.files.get_mut(&name).unwrap());
+        }
+    }
+
+    /// Gives the object behind `name` the other name too.
+    fn link(&mut self, name: u8, other: u8) {
+        self.change(name, |node| {
+            node.names.push(other);
+            node.names.sort();
+        });
+        let node = self.files[&name].clone();
+        assert!(self.files.insert(other, node).is_none());
+    }
+
+    /// Takes a name away, and gives the object if it was the last.
+    fn unlink(&mut self, name: u8) -> Option<Node> {
+        self.change(name, |node| node.names.retain(|&n| n != name));
+        let node = self.files.remove(&name).unwrap();
+        node.names.is_empty().then_some(node)
+    }
+}
 
 struct Rng(u64);
 
@@ -32,7 +87,7 @@ impl Rng {
 #[derive(Clone)]
 struct Image {
     capacity: u32,
-    blocks: BTreeMap<u64, Rc<[u8; BLOCK]>>,
+    blocks: BTreeMap<u64, Arc<[u8; BLOCK]>>,
 }
 
 fn location(sector: u64) -> (u64, usize) {
@@ -64,8 +119,8 @@ impl Device for Image {
             let page = self
                 .blocks
                 .entry(block)
-                .or_insert_with(|| Rc::new([0; BLOCK]));
-            Rc::make_mut(page)[at..at + SECTOR].copy_from_slice(buf);
+                .or_insert_with(|| Arc::new([0; BLOCK]));
+            Arc::make_mut(page)[at..at + SECTOR].copy_from_slice(buf);
         }
         Ok(())
     }
@@ -75,31 +130,64 @@ impl Device for Image {
     }
 }
 
+fn orphans(fs: &Volume<impl Device>) -> Vec<u64> {
+    let (low, high) = (Key(0, ORPHAN, 0), Key(0, ORPHAN, u64::MAX));
+    fs.tree.range(low, high).map(|(key, _)| key.2).collect()
+}
+
 fn state(fs: &mut Volume<impl Device>) -> Result<State> {
-    let mut files = State::new();
-    let mut entries = fs.list(ROOT)?;
+    let mut state = State::default();
+    let mut names = BTreeMap::<u64, Vec<u8>>::new();
+    let mut entries = list(fs, ROOT)?;
     if let Some(i) = entries.iter().position(|e| e.name == b"store") {
         let dir = entries.remove(i);
-        files.insert(b'/', Vec::new());
+        state.create(b'/', Vec::new());
         assert_eq!(dir.kind, Kind::Directory);
         assert_eq!(fs.lookup(ROOT, b"store")?, dir.id);
-        for e in fs.list(dir.id)? {
+        for e in list(fs, dir.id)? {
             assert!(e.name[0].is_ascii_uppercase());
             assert_eq!(fs.lookup(dir.id, &e.name)?, e.id);
             entries.push(e);
         }
     }
+    let mut ids = BTreeMap::new();
     for e in entries {
         assert_eq!(e.name.len(), 1);
         let parent = parent(fs, e.name[0])?;
         assert_eq!(fs.lookup(parent, &e.name)?, e.id);
-        let (kind, size) = fs.stat(e.id)?;
+        let Inode { kind, size, .. } = fs.inode(e.id)?;
         assert_eq!(kind, Kind::File);
         let mut data = vec![0; size];
         assert_eq!(fs.read(e.id, 0, &mut data)?, size);
-        assert!(files.insert(e.name[0], data).is_none());
+        state.files.insert(
+            e.name[0],
+            Node {
+                data,
+                note: match fs.attribute(e.id, b"user.note") {
+                    Ok(note) => Some(note.to_vec()),
+                    Err(Error::Missing) => None,
+                    Err(err) => return Err(err),
+                },
+                names: Vec::new(),
+            },
+        );
+        names.entry(e.id).or_default().push(e.name[0]);
+        ids.insert(e.name[0], e.id);
     }
-    Ok(files)
+    for (name, id) in ids {
+        let names = names.get_mut(&id).unwrap();
+        names.sort();
+        assert_eq!(fs.inode(id)?.links as usize, names.len());
+        assert_eq!(fs.names(id).count(), names.len());
+        state.files.get_mut(&name).unwrap().names = names.clone();
+    }
+    for id in orphans(fs) {
+        let mut data = vec![0; fs.inode(id)?.size];
+        assert_eq!(fs.read(id, 0, &mut data)?, data.len());
+        state.orphans.push(data);
+    }
+    state.orphans.sort();
+    Ok(state)
 }
 
 struct Sim {
@@ -207,7 +295,14 @@ enum Op {
     Write(usize, Vec<u8>),
     Rename(u8, u32),
     Truncate(usize),
+    Punch(usize, usize),
+    Link(u8),
+    Note(Option<Vec<u8>>),
     Remove,
+    /// Takes the name from a file in use.
+    Orphan,
+    /// Frees the oldest file without a name.
+    Release,
     Sync,
     Checkpoint,
 }
@@ -215,30 +310,53 @@ enum Op {
 fn step(fs: &mut Volume<Sim>, name: u8, op: Op) -> Result<()> {
     let mut next = fs.disk.states.last().unwrap().clone();
     match &op {
-        Op::Store => {
-            assert!(next.insert(b'/', Vec::new()).is_none());
-        }
-        Op::Create(data) => {
-            assert!(next.insert(name, data.clone()).is_none());
-        }
-        Op::Append(data) => next.get_mut(&name).unwrap().extend(data),
-        Op::Write(at, data) => {
-            let file = next.get_mut(&name).unwrap();
+        Op::Store => next.create(b'/', Vec::new()),
+        Op::Create(data) => next.create(name, data.clone()),
+        Op::Append(data) => next.change(name, |node| node.data.extend(data)),
+        Op::Write(at, data) => next.change(name, |node| {
+            let file = &mut node.data;
             file.resize(file.len().max(at + data.len()), 0);
             file[*at..at + data.len()].copy_from_slice(data);
-        }
+        }),
         Op::Rename(dest, flags) => {
-            let data = next.remove(&name).unwrap();
-            let target = next.insert(*dest, data);
-            if *flags == RENAME_EXCHANGE {
-                next.insert(name, target.unwrap());
-            } else if *flags == RENAME_NOREPLACE {
-                assert!(target.is_none());
+            // Between two names of one file it does nothing.
+            if !next.files[&name].names.contains(dest) {
+                let target = next.files.contains_key(dest);
+                assert!(!target || *flags != RENAME_NOREPLACE);
+                if *flags == RENAME_EXCHANGE {
+                    next.link(name, b'?');
+                    next.unlink(name);
+                    next.link(*dest, name);
+                    next.unlink(*dest);
+                    next.link(b'?', *dest);
+                    next.unlink(b'?');
+                } else {
+                    if target {
+                        next.unlink(*dest);
+                    }
+                    next.link(name, *dest);
+                    next.unlink(name);
+                }
             }
         }
-        Op::Truncate(size) => next.get_mut(&name).unwrap().resize(*size, 0),
+        Op::Truncate(size) => next.change(name, |node| node.data.resize(*size, 0)),
+        Op::Punch(at, len) => next.change(name, |node| node.data[*at..at + len].fill(0)),
+        Op::Link(dest) => next.link(name, *dest),
+        Op::Note(note) => next.change(name, |node| node.note = note.clone()),
         Op::Remove => {
-            assert!(next.remove(&name).is_some());
+            next.unlink(name);
+        }
+        Op::Orphan => {
+            let node = next.unlink(name).unwrap();
+            next.orphans.push(node.data);
+            next.orphans.sort();
+        }
+        Op::Release => {
+            let id = orphans(fs)[0];
+            let mut data = vec![0; fs.inode(id)?.size];
+            fs.read(id, 0, &mut data)?;
+            let at = next.orphans.iter().position(|o| *o == data).unwrap();
+            next.orphans.remove(at);
         }
         Op::Sync | Op::Checkpoint => {}
     }
@@ -256,6 +374,11 @@ fn step(fs: &mut Volume<Sim>, name: u8, op: Op) -> Result<()> {
         Op::Write(at, data) => fs.write(id()?, at, &data)?,
         Op::Rename(dest, flags) => fs.rename(dir, &[name], parent(fs, dest)?, &[dest], flags)?,
         Op::Truncate(size) => fs.truncate(id()?, size)?,
+        Op::Punch(at, len) => fs.punch(id()?, at, len)?,
+        Op::Link(dest) => fs.link(id()?, parent(fs, dest)?, &[dest])?,
+        Op::Note(note) => fs.set_attribute(id()?, b"user.note", note.as_deref())?,
+        Op::Orphan => fs.unlink(dir, &[name], true)?,
+        Op::Release => fs.release(orphans(fs)[0])?,
         Op::Remove => fs.remove(dir, &[name])?,
         Op::Sync | Op::Checkpoint => {
             if matches!(op, Op::Sync) {
@@ -288,7 +411,7 @@ fn volume(seed: u64, blocks: u32, wrap: bool) -> Result<Volume<Sim>> {
     mount(Sim {
         stable: fs.disk,
         queue: Vec::new(),
-        states: vec![State::new()],
+        states: vec![State::default()],
         rng: Rng(seed ^ 0x9e3779b97f4a7c15),
         cuts: 0,
     })
@@ -311,7 +434,7 @@ fn run(seed: u64, blocks: u32, wrap: bool, resume: bool, ops: usize) -> Result<(
     }
     for i in 0..ops {
         let name = b'a' + rng.below(5) as u8;
-        let file = fs.disk.states.last().unwrap().get(&name);
+        let file = fs.disk.states.last().unwrap().data(name);
         let op = match (file, rng.below(100)) {
             (None, 0..60) => Op::Create(rng.data()),
             (Some(_), 0..10) => Op::Append(rng.data()),
@@ -346,6 +469,78 @@ fn simulated_power_cuts() -> Result<()> {
     Ok(())
 }
 
+/// Random work with all that an object can have besides a name and data
+/// written in order.
+fn run_objects(seed: u64, blocks: u32, resume: bool, ops: usize) -> Result<()> {
+    let mut fs = volume(seed, blocks, false)?;
+    let mut rng = Rng(seed);
+    step(&mut fs, b'/', Op::Store)?;
+    for i in 0..ops {
+        let names = b"abcABC";
+        let name = names[rng.below(names.len())];
+        let other = names[rng.below(names.len())];
+        let last = fs.disk.states.last().unwrap();
+        let taken = last.files.contains_key(&other);
+        let op = match (last.files.get(&name), rng.below(100)) {
+            (None, 0..60) => Op::Create(rng.data()),
+            (Some(node), 0..30) => {
+                let past = node.data.len() + 40 * 1024;
+                Op::Write(rng.below(past), rng.data())
+            }
+            (Some(node), 30..42) if !node.data.is_empty() => {
+                let at = rng.below(node.data.len());
+                Op::Punch(at, rng.below(node.data.len() - at + 1))
+            }
+            (Some(_), 42..50) => Op::Truncate(rng.below(100 * 1024)),
+            (Some(_), 50..58) if !taken => Op::Link(other),
+            (Some(_), 58..64) if taken && name != other => Op::Rename(other, RENAME_EXCHANGE),
+            (Some(_), 58..64) => Op::Rename(other, 0),
+            (Some(node), 64..70) => {
+                let note = vec![i as u8; rng.below(3000)];
+                Op::Note((node.note.is_none() || rng.below(3) != 0).then_some(note))
+            }
+            (Some(node), 70..75) if node.names.len() == 1 => Op::Orphan,
+            (Some(_), 70..78) => Op::Remove,
+            (_, 78..82) if !last.orphans.is_empty() => Op::Release,
+            (_, 0..95) => Op::Sync,
+            _ => Op::Checkpoint,
+        };
+        step(&mut fs, name, op)?;
+        if resume && i % 13 == 12 {
+            let mut disk = fs.into_device();
+            disk.stable = disk.torn()?;
+            disk.queue.clear();
+            fs = recover(disk)?;
+            let mut recovered = state(&mut fs)?;
+            assert!(fs.disk.states.contains(&recovered));
+            fs.disk.states = vec![recovered.clone()];
+            // What a mount for writing does.
+            recovered.orphans.clear();
+            fs.disk.states.push(recovered.clone());
+            for id in orphans(&fs) {
+                // Several may go in records of their own.
+                let mut data = vec![0; fs.inode(id)?.size];
+                fs.read(id, 0, &mut data)?;
+                let mut next = fs.disk.states[fs.disk.states.len() - 2].clone();
+                let at = next.orphans.iter().position(|o| *o == data).unwrap();
+                next.orphans.remove(at);
+                let last = fs.disk.states.len() - 1;
+                fs.disk.states.insert(last, next);
+            }
+            fs.release_orphans()?;
+            fs.fsync(ROOT)?;
+            fs.disk.states = vec![recovered];
+        }
+    }
+    step(&mut fs, b'a', Op::Checkpoint)
+}
+
+#[test]
+fn links_holes_and_orphans_under_power_cuts() -> Result<()> {
+    run_objects(3181, 1200, false, 200)?;
+    run_objects(3182, 1200, true, 200)
+}
+
 #[test]
 fn publish_and_resize_under_power_cuts() -> Result<()> {
     let mut fs = volume(912, 600, true)?;
@@ -376,14 +571,15 @@ fn publish_and_resize_under_power_cuts() -> Result<()> {
 
 #[test]
 fn reuse_after_power_cut() -> Result<()> {
-    // Fill the data area. Only the second run is free in the durable root.
-    let mut fs = volume(7920, 2 * space::MAP + 2 * tree::NODE_BLOCKS + 2 * 32, false)?;
-    step(&mut fs, b'a', Op::Create(vec![1; 32 * BLOCK]))?;
-    step(&mut fs, b'b', Op::Create(vec![2; 32 * BLOCK]))?;
+    // Fill the data area. What stays free for nodes is shorter than a file,
+    // so only the second run is free in the durable root.
+    let mut fs = volume(7920, 204, false)?;
+    step(&mut fs, b'a', Op::Create(vec![1; 64 * BLOCK]))?;
+    step(&mut fs, b'b', Op::Create(vec![2; 64 * BLOCK]))?;
     step(&mut fs, b'b', Op::Remove)?;
     step(&mut fs, b'a', Op::Checkpoint)?;
     step(&mut fs, b'a', Op::Remove)?;
-    step(&mut fs, b'c', Op::Create(vec![3; 32 * BLOCK]))?;
+    step(&mut fs, b'c', Op::Create(vec![3; 64 * BLOCK]))?;
     step(&mut fs, b'c', Op::Checkpoint)
 }
 
@@ -398,6 +594,7 @@ fn power_cut_sweep() -> Result<()> {
         ] {
             run(seed * 7919 + 1, blocks, wrap, resume, 300)?;
         }
+        run_objects(seed * 6007 + 5, 1200, seed % 2 == 0, 300)?;
     }
     Ok(())
 }

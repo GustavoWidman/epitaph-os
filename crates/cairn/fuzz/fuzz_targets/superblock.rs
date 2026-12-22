@@ -2,7 +2,7 @@
 
 use cairn::fuzz::{load_superblock, parse_superblock};
 use cairn::BLOCK;
-use cairn_fuzz::SparseDisk;
+use cairn_fuzz::{SparseDisk, SUPER};
 use crc32c::crc32c;
 use libfuzzer_sys::fuzz_target;
 
@@ -11,11 +11,11 @@ fn make_slot(raw: &[u8], seal_crc: bool, zero_pad: bool) -> [u8; BLOCK] {
     let n = raw.len().min(BLOCK);
     buf[..n].copy_from_slice(&raw[..n]);
     if zero_pad {
-        buf[60..].fill(0);
+        buf[SUPER + 4..].fill(0);
     }
     if seal_crc && buf != [0u8; BLOCK] {
-        let sum = crc32c(&buf[..56]);
-        buf[56..60].copy_from_slice(&sum.to_le_bytes());
+        let sum = crc32c(&buf[..SUPER]);
+        buf[SUPER..SUPER + 4].copy_from_slice(&sum.to_le_bytes());
     }
     buf
 }
@@ -32,7 +32,7 @@ fuzz_target!(|data: &[u8]| {
     let _ = parse_superblock(rest, blocks);
 
     let split = if flags & 0x10 != 0 {
-        rest.len().min(64)
+        rest.len().min(SUPER + 4)
     } else {
         rest.len().min(BLOCK)
     };

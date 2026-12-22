@@ -1,4 +1,4 @@
-//! Read-only check of CAIRN003, specified in docs/cairn.md.
+//! Read-only check of CAIRN004, specified in docs/cairn.md.
 #![forbid(unsafe_code)]
 
 use cairn_device::Device;
@@ -14,6 +14,14 @@ const FIRST: u32 = 65538;
 const GROUP: u32 = 262144;
 const RING: u32 = 524288;
 type Key = (u64, u8, u64);
+
+const INODE: u8 = 1;
+const NAME: u8 = 2;
+const INLINE: u8 = 3;
+const EXTENT: u8 = 4;
+const PARENT: u8 = 5;
+const ATTRIBUTE: u8 = 6;
+const ORPHAN: u8 = 7;
 
 // Callers check the enclosing fixed-width field before decoding it.
 fn word(b: &[u8]) -> u32 {
@@ -101,6 +109,7 @@ struct State {
     items: BTreeMap<Key, Vec<u8>>,
     incoming: HashMap<u64, Vec<items::Link>>,
     blocks: HashMap<u32, items::Allocation>,
+    // How many blocks the extents of each file cover.
     counts: HashMap<u64, u64>,
     changed: HashSet<u64>,
     touched: HashSet<u32>,

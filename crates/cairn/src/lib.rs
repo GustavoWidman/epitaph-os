@@ -1,16 +1,23 @@
-//! The host prototype of Cairn. The log addresses 512-byte sectors.
-//! Everything else addresses whole 4 KiB blocks.
-//! A failed write, flush or checkpoint requires a fresh mount.
+//! Cairn, a copy-on-write filesystem specified in docs/cairn.md. The log
+//! addresses 512-byte sectors, everything else whole 4 KiB blocks.
+//!
+//! The crate has no locks and no clock: whoever holds a [`Volume`] says what
+//! time it is. A failed write, flush or checkpoint requires a fresh mount.
 #![no_std]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
-use alloc::{collections::BTreeMap, rc::Rc, vec, vec::Vec};
+use alloc::{collections::BTreeMap, sync::Arc, vec, vec::Vec};
 use space::Space;
 use tree::{Key, Pointer, Tree};
 
-mod files;
-pub use files::Entry;
+mod attributes;
+mod data;
+pub use data::Place;
+mod inode;
+pub use inode::{Inode, Kind, New, MAX_SIZE};
+mod names;
+pub use names::Entry;
 mod space;
 mod tree;
 
@@ -18,15 +25,20 @@ pub const BLOCK: usize = 4096;
 pub const ROOT: u64 = 1;
 pub const RENAME_NOREPLACE: u32 = 1;
 pub const RENAME_EXCHANGE: u32 = 2;
+/// The object whose last name a rename replaces is in use, so it stays
+/// until [`Volume::release`].
+pub const RENAME_KEEP: u32 = 1 << 31;
 pub const SECTOR: usize = 512;
 const SECTORS: u32 = (BLOCK / SECTOR) as u32;
 const LOG_START: u64 = 2 * SECTORS as u64;
 const LOG: u32 = 65536 * SECTORS;
 const BASE: u32 = 2 + LOG / SECTORS;
-const SUPER_SIZE: usize = 56; // through the space root
+/// Bytes of the name of a volume.
+pub const LABEL: usize = 64;
+const SUPER_SIZE: usize = 56 + 16 + LABEL;
 const RECORD_HEADER: usize = 4 + 8 + 4; // length, generation, previous checksum
 const RECORD_OVERHEAD: usize = RECORD_HEADER + 4; // trailing checksum
-const MAGIC: &[u8; 8] = b"CAIRN003";
+const MAGIC: &[u8; 8] = b"CAIRN004";
 
 pub use cairn_device::{Device, Error, Result};
 
@@ -62,10 +74,12 @@ const NAME: u8 = 2;
 const INLINE: u8 = 3;
 const EXTENT: u8 = 4;
 const PARENT: u8 = 5;
-const NEW: u8 = 6;
-const FREE: u8 = 7;
-const PAGE: u8 = 8;
-const LOGGED: u8 = 9;
+const ATTRIBUTE: u8 = 6;
+const ORPHAN: u8 = 7;
+const NEW: u8 = 8;
+const FREE: u8 = 9;
+const PAGE: u8 = 10;
+const LOGGED: u8 = 11;
 type Change = (Key, Option<Vec<u8>>);
 
 // Keep data in the page cache until a barrier needs a contiguous record.
@@ -73,12 +87,30 @@ type Change = (Key, Option<Vec<u8>>);
 #[derive(Default)]
 struct Pending {
     items: Vec<u8>,
-    runs: Vec<(usize, Rc<Vec<u8>>, usize)>,
+    runs: Vec<(usize, Arc<Vec<u8>>, usize)>,
     data_len: usize,
+    // Where the inodes of the record are. A later version takes the place of
+    // an earlier one: of a record only its end matters.
+    inodes: BTreeMap<u64, usize>,
 }
 
 impl Pending {
     fn item(&mut self, key: Key, value: Option<&[u8]>) {
+        if key.1 == INODE {
+            match (value, self.inodes.get(&key.0)) {
+                (Some(v), Some(&at)) => {
+                    self.items[at..at + v.len()].copy_from_slice(v);
+                    return;
+                }
+                (Some(_), None) => {
+                    self.inodes
+                        .insert(key.0, self.items.len() + tree::ITEM_HEADER);
+                }
+                (None, _) => {
+                    self.inodes.remove(&key.0);
+                }
+            }
+        }
         key.encode(&mut self.items);
         self.items
             .extend(value.map_or(u32::MAX, |v| v.len() as u32).to_le_bytes());
@@ -89,7 +121,7 @@ impl Pending {
         }
     }
 
-    fn data(&mut self, run: Rc<Vec<u8>>, len: usize) {
+    fn data(&mut self, run: Arc<Vec<u8>>, len: usize) {
         self.runs.push((self.items.len(), run, len));
         self.data_len += len;
     }
@@ -112,6 +144,7 @@ impl Pending {
         self.items.clear();
         self.runs.clear();
         self.data_len = 0;
+        self.inodes.clear();
     }
 }
 
@@ -121,6 +154,8 @@ struct Super {
     head: u32,
     root: Pointer,
     space: [u8; 8],
+    uuid: [u8; 16],
+    label: [u8; LABEL],
 }
 
 impl Super {
@@ -138,6 +173,8 @@ impl Super {
         let root = Pointer::decode(&mut bytes)?;
         root.validate(blocks, generation)?;
         let space = take(&mut bytes, 8)?.try_into().unwrap();
+        let uuid = take(&mut bytes, 16)?.try_into().unwrap();
+        let label = take(&mut bytes, LABEL)?.try_into().unwrap();
         if u32le(&mut bytes)? != crc(&buf[..SUPER_SIZE]) || bytes.iter().any(|&b| b != 0) {
             return Err(Error::Corrupt);
         }
@@ -147,8 +184,37 @@ impl Super {
             head,
             root,
             space,
+            uuid,
+            label,
         })
     }
+}
+
+/// What the first superblock of a device says of its volume, if it looks
+/// like one: the UUID and the label. Only mounting tells whether it is good.
+pub fn identify(block: &[u8]) -> Option<([u8; 16], &[u8])> {
+    if block.len() != BLOCK || &block[..8] != MAGIC {
+        return None;
+    }
+    let sum = u32::from_le_bytes(block[SUPER_SIZE..][..4].try_into().unwrap());
+    if sum != crc(&block[..SUPER_SIZE]) {
+        return None;
+    }
+    let label = &block[72..72 + LABEL];
+    let len = label.iter().position(|&b| b == 0).unwrap_or(LABEL);
+    Some((block[56..72].try_into().unwrap(), &label[..len]))
+}
+
+/// The room of a volume, in blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Usage {
+    /// For data and nodes, in all.
+    pub total: usize,
+    /// Free, or free once the next checkpoint is durable.
+    pub free: usize,
+    /// What of that new data can have. The rest is for the nodes that a
+    /// checkpoint writes and for emptying a full volume.
+    pub available: usize,
 }
 
 fn changes(mut body: &[u8]) -> Result<Vec<Change>> {
@@ -161,6 +227,9 @@ fn changes(mut body: &[u8]) -> Result<Vec<Change>> {
         } else {
             Some(take(&mut body, n as usize)?.to_vec())
         };
+        if !(INODE..=LOGGED).contains(&key.1) {
+            return Err(Error::Corrupt);
+        }
         changes.push((key, value));
     }
     Ok(changes)
@@ -171,7 +240,7 @@ pub struct Volume<D> {
     tree: Tree,
     space: Space,
     // Index each block separately so later writes can replace part of a run.
-    pages: BTreeMap<u32, (Rc<Vec<u8>>, usize)>,
+    pages: BTreeMap<u32, (Arc<Vec<u8>>, usize)>,
     slot: u32,
     generation: u64,
     checkpoint_generation: u64,
@@ -183,6 +252,12 @@ pub struct Volume<D> {
     buffer: Vec<u8>,
     in_place: bool,
     failed: bool,
+    // Places for nodes that the change under way leaves free.
+    keep: u32,
+    uuid: [u8; 16],
+    label: [u8; LABEL],
+    /// The time of the changes to come, in nanoseconds since 1970.
+    pub now: i64,
 }
 
 impl<D: Device> Volume<D> {
@@ -203,17 +278,26 @@ impl<D: Device> Volume<D> {
             buffer: Vec::new(),
             in_place: false,
             failed: false,
+            keep: 0,
+            uuid: [0; 16],
+            label: [0; LABEL],
+            now: 0,
         })
     }
 
-    /// Format a blank device. Both old roots and the start of the log are cleared.
-    pub fn format(disk: D) -> Result<Self> {
+    /// Makes an empty volume on a device, which loses all that it has. The
+    /// superuser owns the root directory, made at the time `now`.
+    pub fn format(disk: D, uuid: [u8; 16], label: &[u8], now: i64) -> Result<Self> {
+        if label.len() > LABEL || label.contains(&0) {
+            return Err(Error::Invalid);
+        }
         let mut fs = Self::empty(disk)?;
+        fs.uuid = uuid;
+        fs.label[..label.len()].copy_from_slice(label);
+        fs.now = now;
         fs.disk.write(0, &[0; 3 * BLOCK])?;
-        fs.tree.set(
-            Key(ROOT, INODE, 0),
-            Some(files::inode(Kind::Directory, 0, 0, false)),
-        )?;
+        let root = New::of(Kind::Directory, 0o755).inode(1, 0, now);
+        fs.tree.set(Key(ROOT, INODE, 0), Some(root.encode()))?;
         fs.checkpoint()?;
         Ok(fs)
     }
@@ -223,6 +307,27 @@ impl<D: Device> Volume<D> {
     }
     pub fn device(&self) -> &D {
         &self.disk
+    }
+    pub fn uuid(&self) -> [u8; 16] {
+        self.uuid
+    }
+    pub fn label(&self) -> &[u8] {
+        let len = self.label.iter().position(|&b| b == 0);
+        &self.label[..len.unwrap_or(LABEL)]
+    }
+
+    pub fn usage(&self) -> Usage {
+        // As for a change that describes a block of data.
+        let keep = self.nodes(1, true);
+        let free = self.space.unused() as usize;
+        // Without a checkpoint to come, places do not become more.
+        let full = self.space.unused() == self.space.free() && self.space.places() < keep;
+        let kept = tree::NODE_BLOCKS as usize * keep as usize;
+        Usage {
+            total: self.space.total() as usize,
+            free,
+            available: if full { 0 } else { free.saturating_sub(kept) },
+        }
     }
 
     fn superblock(disk: &mut D) -> Result<(u64, u32, Super)> {
@@ -264,6 +369,8 @@ impl<D: Device> Volume<D> {
         fs.slot = slot;
         fs.next = header.next;
         fs.head = header.head;
+        fs.uuid = header.uuid;
+        fs.label = header.label;
         fs.space.load(&mut fs.disk, &mut &header.space[..])?;
         fs.tree.load(&mut fs.disk, &fs.space, header.root)?;
         fs.replay()?;
@@ -286,6 +393,43 @@ impl<D: Device> Volume<D> {
             self.failed = true;
         }
         result
+    }
+
+    /// Places for nodes that have to be free for a change of the tree by
+    /// `bytes`.
+    ///
+    /// A change reaches nine leaves at most: a rename has two directories
+    /// with a name each and two objects with their parents, and an orphan.
+    /// It splits a few and may add a level. Only a change that `grows` the
+    /// volume has to leave the same once more, for one that empties it.
+    fn nodes(&self, bytes: usize, grows: bool) -> u32 {
+        let (leaves, nodes) = self.tree.nodes();
+        let change = leaves.min(9) + 3;
+        let twice = if grows { 2 } else { 1 };
+        let keep = nodes + twice * change + bytes.div_ceil(tree::NODE / 4);
+        u32::try_from(keep).unwrap_or(u32::MAX)
+    }
+
+    /// Finds room for a change ahead of it: `blocks` for data and nodes for
+    /// `bytes` of items besides those that describe the blocks. Takes a
+    /// checkpoint if what it sets free is needed.
+    fn reserve(&mut self, blocks: usize, bytes: usize, grows: bool) -> Result<()> {
+        // An extent has up to 256 blocks and a checksum for each.
+        let bytes = bytes + 5 * blocks;
+        let blocks = u32::try_from(blocks).map_err(|_| Error::Full)?;
+        for last in [false, true] {
+            let keep = self.nodes(bytes, grows);
+            if self.space.places() >= keep && self.space.room(keep) >= blocks {
+                self.keep = keep;
+                return Ok(());
+            }
+            let better = self.space.unused() - self.space.free() != 0 || self.tree.is_changed();
+            if last || !better || self.space.unused() < blocks {
+                break;
+            }
+            self.checkpoint()?;
+        }
+        Err(Error::Full)
     }
 
     // A record starts at a sector boundary. Several changes can share the
@@ -397,10 +541,10 @@ impl<D: Device> Volume<D> {
         mut data: Vec<u8>,
         start: usize,
         replay: bool,
-    ) -> Rc<Vec<u8>> {
+    ) -> Arc<Vec<u8>> {
         let len = data.len();
         data.resize(start + (len - start).next_multiple_of(BLOCK), 0);
-        let run = Rc::new(data);
+        let run = Arc::new(data);
         if !replay {
             self.pending.data(run.clone(), len);
         }
@@ -419,7 +563,7 @@ impl<D: Device> Volume<D> {
             merged.clear();
             while let Some((_, (other, at))) = pages.next_if(|(b, _)| *b == next) {
                 next += 1;
-                if merged.is_empty() && Rc::ptr_eq(&run, &other) && at == end {
+                if merged.is_empty() && Arc::ptr_eq(&run, &other) && at == end {
                     end += BLOCK;
                 } else {
                     if merged.is_empty() {
@@ -468,6 +612,8 @@ impl<D: Device> Volume<D> {
         header.extend(self.disk.blocks().to_le_bytes());
         root.encode(&mut header);
         self.space.save(&mut self.disk, &mut header)?;
+        header.extend(self.uuid);
+        header.extend(self.label);
         debug_assert_eq!(header.len(), SUPER_SIZE);
         header.extend(crc(&header).to_le_bytes());
         header.resize(BLOCK, 0);
@@ -482,13 +628,6 @@ impl<D: Device> Volume<D> {
         self.used = 0;
         Ok(())
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    Directory,
-    File,
-    Symlink,
 }
 
 #[cfg(feature = "fuzzing")]
@@ -544,8 +683,8 @@ pub mod fuzz {
         let mut space = Space::new(disk.blocks())?;
         space.load(disk, &mut &root_link[..])?;
         // A loaded bitmap must only allow valid free blocks to be allocated.
-        match space.allocate(1) {
-            Ok(block) => {
+        match space.allocate(1, 0) {
+            Ok((block, _)) => {
                 space.validate(block, 1)?;
                 space.release(block, 1);
             }

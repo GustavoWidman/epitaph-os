@@ -6,6 +6,9 @@ const GROUP: u32 = 1 << 18;
 pub(super) const MAP: u32 = 9; // eight bitmap pages and room for one index page
 const PAGES: usize = 8;
 const FANOUT: usize = BLOCK / 8;
+/// A shorter run than asked for is taken once a whole group has nothing
+/// better than this many blocks or more to offer.
+const ENOUGH: u32 = 16;
 
 #[derive(Clone, Copy, Default)]
 struct Link {
@@ -67,7 +70,22 @@ pub(super) struct Space {
     originals: BTreeMap<usize, Vec<u8>>,
     end: u32,
     cursor: u32,
+    nodes: u32,
     retired: Vec<(u32, u32)>,
+    /// Free blocks in the bitmaps, in all and of each group.
+    free: u32,
+    groups: Vec<u32>,
+    /// Places for a node: four free blocks in a row, the first a multiple
+    /// of four from the start of its group.
+    places: u32,
+    /// Blocks of `retired`.
+    leaving: u32,
+    total: u32,
+}
+
+/// How many places for a node a byte of a bitmap has.
+fn places(byte: u8) -> u32 {
+    u32::from(byte & 15 == 15) + u32::from(byte >> 4 == 15)
 }
 
 impl Space {
@@ -103,14 +121,55 @@ impl Space {
             first = if first == 0 { 1 } else { first + n as u32 };
             n = n.div_ceil(FANOUT);
         }
-        Ok(Self {
+        let mut space = Self {
             maps,
             levels,
             originals: BTreeMap::new(),
             end,
             cursor: BASE,
+            nodes: BASE,
             retired: Vec::new(),
-        })
+            free: 0,
+            groups: Vec::new(),
+            places: 0,
+            leaving: 0,
+            total: 0,
+        };
+        space.count();
+        space.total = space.free;
+        Ok(space)
+    }
+
+    /// Counts what the bitmaps have free.
+    fn count(&mut self) {
+        let count = |map: &Vec<u8>| map.iter().map(|b| b.count_ones()).sum();
+        self.groups = self.maps.iter().map(count).collect();
+        self.free = self.groups.iter().sum();
+        self.places = self.maps.iter().flatten().map(|&b| places(b)).sum();
+    }
+
+    /// Blocks that data and nodes can have in an empty volume.
+    pub fn total(&self) -> u32 {
+        self.total
+    }
+
+    /// Blocks that are free, or will be once a checkpoint is durable.
+    pub fn unused(&self) -> u32 {
+        self.free.saturating_add(self.leaving)
+    }
+
+    pub fn free(&self) -> u32 {
+        self.free
+    }
+
+    /// Places for nodes that are free.
+    pub fn places(&self) -> u32 {
+        self.places
+    }
+
+    /// Blocks that data can have now if `keep` places stay for nodes.
+    pub fn room(&self, keep: u32) -> u32 {
+        self.free - 4 * self.places.min(keep)
     }
 
     fn location(block: u32) -> (usize, usize, u8) {
@@ -118,7 +177,7 @@ impl Space {
         ((i / GROUP) as usize, (i % GROUP / 8) as usize, 1 << (i % 8))
     }
 
-    fn free(&self, block: u32) -> bool {
+    fn is_free(&self, block: u32) -> bool {
         let (group, byte, mask) = Self::location(block);
         self.maps[group][byte] & mask != 0
     }
@@ -136,13 +195,19 @@ impl Space {
                 .entry(i)
                 .or_insert_with(|| self.maps[group][n * BLOCK..][..BLOCK].to_vec());
         }
-        for b in block..block + count {
-            let (_, at, mask) = Self::location(b);
-            if free {
-                self.maps[group][at] |= mask;
-            } else {
-                self.maps[group][at] &= !mask;
-            }
+        let first = (block - BASE) % GROUP;
+        for at in byte..=last {
+            // The bits of this byte that belong to the run.
+            let start = first.saturating_sub(8 * at as u32).min(8);
+            let end = (first + count - 8 * at as u32).min(8);
+            let mask = ((1u16 << end) - (1u16 << start)) as u8;
+            let byte = &mut self.maps[group][at];
+            let old = *byte;
+            *byte = if free { old | mask } else { old & !mask };
+            let (had, has) = (old.count_ones(), byte.count_ones());
+            self.free = self.free + has - had;
+            self.groups[group] = self.groups[group] + has - had;
+            self.places = self.places + places(*byte) - places(old);
         }
     }
 
@@ -158,9 +223,18 @@ impl Space {
         Ok(())
     }
 
+    /// Whether a node may start at `block`.
+    pub fn validate_node(&self, block: u32) -> Result<()> {
+        self.validate(block, tree::NODE_BLOCKS)?;
+        if !(block - BASE).is_multiple_of(tree::NODE_BLOCKS) {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
+    }
+
     pub fn claim(&mut self, block: u32, count: u32) -> Result<()> {
         self.validate(block, count)?;
-        if (block..block + count).any(|b| !self.free(b)) {
+        if (block..block + count).any(|b| !self.is_free(b)) {
             return Err(Error::Corrupt);
         }
         self.mark(block, count, false);
@@ -168,17 +242,129 @@ impl Space {
         Ok(())
     }
 
-    pub fn allocate(&mut self, count: u32) -> Result<u32> {
-        for range in [self.cursor..self.end, BASE..self.end] {
-            let mut run = 0;
-            for i in range {
-                run = if self.free(i) { run + 1 } else { 0 };
+    /// The first run of `count` free blocks of a group from `from` on, or
+    /// else the longest one.
+    fn longest(&self, group: usize, from: u32, count: u32) -> (u32, u32) {
+        let map = &self.maps[group];
+        let mut best = (0, 0);
+        let mut run = 0;
+        let mut at = from;
+        let end = GROUP.min(self.end - BASE - group as u32 * GROUP);
+        while at < end {
+            let byte = map[at as usize / 8];
+            if byte == 0 {
+                run = 0;
+                at = (at / 8 + 1) * 8;
+                continue;
+            }
+            run = if byte & (1 << (at % 8)) != 0 {
+                run + 1
+            } else {
+                0
+            };
+            at += 1;
+            if run > best.1 {
+                best = (at - run, run);
                 if run == count {
-                    let block = i + 1 - count;
-                    self.claim(block, count)?;
-                    return Ok(block);
+                    break;
                 }
             }
+        }
+        best
+    }
+
+    /// Takes up to `count` consecutive blocks for data and leaves `keep`
+    /// places for nodes. Succeeds while [`room`](Self::room) is not zero.
+    pub fn allocate(&mut self, count: u32, keep: u32) -> Result<(u32, u32)> {
+        // Runs shorter than a place stay for `scrap`, so that what grows a
+        // block at a time is not split over them.
+        let want = count.max(4);
+        // A run breaks a place at each end and those in between.
+        if self.places < keep.saturating_add(count / 4 + 2) {
+            return self.scrap(count, keep);
+        }
+        let groups = self.maps.len();
+        let start = (self.cursor.min(self.end - 1) - BASE) / GROUP;
+        let mut best = (0, 0);
+        for i in 0..=groups {
+            let group = (start as usize + i) % groups;
+            if self.groups[group] == 0 {
+                continue;
+            }
+            let from = if i == 0 {
+                self.cursor.min(self.end - 1) - BASE - start * GROUP
+            } else {
+                0
+            };
+            let (at, len) = self.longest(group, from, want);
+            if len > best.1 {
+                best = (BASE + group as u32 * GROUP + at, len);
+            }
+            // The first look only had what comes after the cursor.
+            if best.1 == want || (i != 0 && best.1 >= want.min(ENOUGH)) {
+                break;
+            }
+        }
+        let (block, len) = (best.0, best.1.min(count));
+        if len == 0 {
+            return Err(Error::Full);
+        }
+        self.claim(block, len)?;
+        Ok((block, len))
+    }
+
+    /// Takes blocks that are no place for a node, or a place more than the
+    /// `keep` that have to stay.
+    fn scrap(&mut self, count: u32, keep: u32) -> Result<(u32, u32)> {
+        let whole = self.places > keep;
+        let mut place = None;
+        let start = (self.cursor.min(self.end - 1) - BASE) as usize / 8;
+        let bytes = (self.end - BASE).div_ceil(8) as usize;
+        for i in 0..bytes {
+            let at = (start + i) % bytes;
+            let byte = self.maps[at / (GROUP as usize / 8)][at % (GROUP as usize / 8)];
+            for half in 0..2 {
+                let bits = byte >> (4 * half) & 15;
+                let base = BASE + 8 * at as u32 + 4 * half;
+                match bits {
+                    0 => {}
+                    15 => {
+                        if whole {
+                            place.get_or_insert(base);
+                        }
+                    }
+                    _ => {
+                        let first = bits.trailing_zeros();
+                        let len = (bits >> first).trailing_ones().min(count);
+                        self.claim(base + first, len)?;
+                        return Ok((base + first, len));
+                    }
+                }
+            }
+        }
+        let block = place.ok_or(Error::Full)?;
+        let len = count.min(4);
+        self.claim(block, len)?;
+        Ok((block, len))
+    }
+
+    /// Takes a place for a node.
+    pub fn place(&mut self) -> Result<u32> {
+        const BYTES: usize = GROUP as usize / 8;
+        let bytes = (self.end - BASE).div_ceil(8) as usize;
+        let start = (self.nodes - BASE) as usize / 8 % bytes;
+        let mut i = 0;
+        while i < bytes && self.places != 0 {
+            let at = (start + i) % bytes;
+            let byte = self.maps[at / BYTES][at % BYTES];
+            if places(byte) == 0 {
+                i += 1;
+                continue;
+            }
+            let block = BASE + 8 * at as u32 + if byte & 15 == 15 { 0 } else { 4 };
+            self.mark(block, tree::NODE_BLOCKS, false);
+            self.nodes = block;
+            return Ok(block);
         }
         Err(Error::Full)
     }
@@ -190,6 +376,8 @@ impl Space {
     pub fn retire(&mut self, block: u32, count: u32) -> Result<()> {
         self.validate(block, count)?;
         self.retired.push((block, count));
+        // A forged log can retire a run more than once.
+        self.leaving = self.leaving.saturating_add(count);
         Ok(())
     }
 
@@ -197,6 +385,7 @@ impl Space {
         while let Some((block, count)) = self.retired.pop() {
             self.release(block, count);
         }
+        self.leaving = 0;
         let mut dirty: Vec<_> = if self.levels[0].links[0].block == 0 {
             self.originals.clear();
             (0..self.maps.len() * PAGES).collect()
@@ -262,6 +451,7 @@ impl Space {
                 }
             }
         }
+        self.count();
         Ok(())
     }
 }
