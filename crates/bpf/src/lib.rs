@@ -7,8 +7,10 @@
 //! end, no read of scratch memory nothing stored to, and a return at the
 //! end. Every jump goes forward, so a checked program ends.
 //!
-//! [`device`] has the extended programs that limit the devices of a control
-//! group.
+//! The extended programs of control groups have a module for each kind:
+//! [`device`] for those that limit devices, [`skb`] for those that see
+//! packets and [`socket`] for those that see sockets and their addresses.
+//! [`map`] is what they know of maps.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -18,6 +20,7 @@ mod arithmetic;
 pub mod device;
 pub mod map;
 pub mod skb;
+pub mod socket;
 
 use alloc::{vec, vec::Vec};
 
