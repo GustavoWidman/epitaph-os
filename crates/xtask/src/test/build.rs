@@ -435,6 +435,7 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
                     matches!(
                         t.name(),
                         "translator_dynamic"
+                            | "translator_dynamic_cached"
                             | "translator_cache"
                             | "translator_cache_integrity"
                             | "translator_bench"

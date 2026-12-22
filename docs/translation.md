@@ -513,7 +513,9 @@ filter ends a thread that makes a call of another architecture, and
 refuses a mode with `S_ISUID` and an `open` with `O_NOFOLLOW`.
 
 The translator test harness repeats commands with caching disabled,
-with an empty directory and with the preceding run's cache.
+with an empty directory and with the preceding run's cache. The foreign
+glibc programs take long on emulated CPUs, so the last two are a test of
+their own there, `user::translator_dynamic_cached`.
 `user::translator_cache` checks unit counts across exec, cross-program reuse
 and fork and exec chains. `user::translator_cache_integrity` covers concurrent
 writers, corrupted files, rewrites with restored timestamps, replacement by
