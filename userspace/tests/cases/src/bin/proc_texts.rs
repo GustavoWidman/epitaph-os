@@ -45,9 +45,8 @@ fn started(path: &str, count: usize) -> Vec<File> {
 }
 
 /// What openings may take in kB: more than the 64 MB that Epitaph keeps for a
-/// user, for which its heap takes up to twice as much, and less than all that
-/// the tests open would say.
-const LITTLE: u64 = 140 << 10;
+/// user, and less than all that the tests open would say.
+const LITTLE: u64 = 80 << 10;
 
 /// Fails if `body` leaves the system with much less memory.
 fn takes_little_memory<T>(what: &str, body: impl FnOnce() -> T) -> T {
@@ -201,7 +200,7 @@ fn pieces() {
 
 const MOUNTINFO: &str = "/proc/self/mountinfo";
 /// How many openings of [`MOUNTINFO`] go past [`LITTLE`].
-const MANY: usize = 50;
+const MANY: usize = 30;
 
 /// Makes [`MOUNTINFO`] long, mostly by the options of an overlay, which take
 /// a kernel little time to write.

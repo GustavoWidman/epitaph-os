@@ -7,14 +7,15 @@ use abi::Errno;
 use cred::{Capability, Cred};
 
 use crate::{
+    mm::bytes_taken,
     process::{Counted, TEXT_BYTES},
     sched,
     sync::Mutex,
 };
 
-/// The most bytes that wait to be read in the files a user opened: as many as
-/// Linux lets the pipes of a user hold. Hundreds of tables of ordinary
-/// processes fit in there, for a monitor that keeps them open.
+/// The most memory that text waits in to be read, in the files a user opened:
+/// as much as Linux lets the pipes of a user hold. Hundreds of tables of
+/// ordinary processes fit in there, for a monitor that keeps them open.
 const LIMIT: u64 = 64 << 20;
 
 /// What an opening was last given to read. A read that goes on where the
@@ -98,7 +99,7 @@ impl Text {
             last.text = Vec::new();
             last.held = None;
         } else if last.held.is_none() {
-            last.held = TEXT_BYTES.add(self.uid, last.text.capacity() as u64, self.limit);
+            last.held = TEXT_BYTES.add(self.uid, bytes_taken(&last.text) as u64, self.limit);
             if last.held.is_none() {
                 last.text = Vec::new();
             }

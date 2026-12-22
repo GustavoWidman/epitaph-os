@@ -14,6 +14,7 @@
 //! reference to, such as a file page mapped into user space, stays
 //! allocated until they drop theirs.
 
+use alloc::vec::Vec;
 use core::{
     alloc::{GlobalAlloc, Layout},
     ptr::{self, null_mut},
@@ -370,17 +371,34 @@ fn alloc_large(layout: Layout) -> Option<VirtAddr> {
 
 /// Frees what [`alloc_large`] gave for `layout`.
 fn free_large(start: u64, layout: Layout) {
-    if scattered::contains(start) {
-        let pages = pages_of(layout);
-        tally::add(Use::Buffers, -(pages as i64));
-        return scattered::free(VirtAddr::new(start), pages);
-    }
-    let block = PhysAddr::from_direct(start);
     if !is_contents(layout) {
-        let pages = 1i64 << frame::page_info(block).order();
-        tally::add(Use::Buffers, -pages);
+        tally::add(Use::Buffers, -(pages_taken(start, layout) as i64));
     }
-    frame::put_frames(block);
+    if scattered::contains(start) {
+        scattered::free(VirtAddr::new(start), pages_of(layout));
+    } else {
+        frame::put_frames(PhysAddr::from_direct(start));
+    }
+}
+
+/// How many pages [`alloc_large`] took for the block at `start`, which it
+/// gave for `layout`: a block in one piece has a power of two of them.
+fn pages_taken(start: u64, layout: Layout) -> usize {
+    match scattered::contains(start) {
+        true => pages_of(layout),
+        false => 1 << frame::page_info(PhysAddr::from_direct(start)).order(),
+    }
+}
+
+/// How many bytes of memory `buffer` takes, which are more than its capacity
+/// where the heap has no block of that size.
+pub fn bytes_taken(buffer: &Vec<u8>) -> usize {
+    let layout = Layout::array::<u8>(buffer.capacity()).expect("the layout it has");
+    match size_class(layout) {
+        _ if layout.size() == 0 => 0,
+        Some(class) => SIZE_CLASSES[class],
+        None => pages_taken(buffer.as_ptr() as u64, layout) * PAGE_SIZE,
+    }
 }
 
 /// Whether `layout` is that of a `vfs::Page`, which alone asks to be aligned

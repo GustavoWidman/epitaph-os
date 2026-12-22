@@ -17,6 +17,7 @@ pub mod tlb;
 pub mod user;
 
 pub use cache::{drain_if_asked, CpuCaches};
+pub use heap::bytes_taken;
 pub use row::{kept_page, Row};
 
 use epitaph_boot::{BootInfo, EfiMemoryDescriptor};
