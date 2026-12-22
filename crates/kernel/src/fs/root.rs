@@ -1,9 +1,9 @@
 //! The disk root when the archive has no init program.
 
 use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
-use vfs::{MountFlags, Vfs};
+use vfs::{FileSystem, MountFlags, Vfs};
 
-use super::ext4;
+use super::{cairn, ext4};
 use crate::{
     block::{self, BlockDevice},
     cmdline, dev, fail, log,
@@ -36,15 +36,27 @@ impl Volume {
         }
     }
 
-    /// Only ext filesystems are candidates for the disk root.
-    fn ext(device: &BlockDevice) -> Self {
+    /// Only ext filesystems and Cairn are candidates for the disk root.
+    fn for_root(device: &BlockDevice) -> Self {
         let mut bytes = [0; 136];
         if device.bytes() < 1024 + bytes.len() as u64
             || device.cache.read(device, 1024, &mut bytes).is_err()
         {
             return Self::default();
         }
-        Self::parse(&bytes)
+        match Self::parse(&bytes) {
+            volume if volume.uuid.is_empty() && volume.label.is_empty() => {
+                Self::cairn(device).unwrap_or_default()
+            }
+            volume => volume,
+        }
+    }
+
+    fn cairn(device: &BlockDevice) -> Option<Self> {
+        let mut first = vec![0; 2 * swap::PAGE];
+        device.cache.read(device, 0, &mut first).ok()?;
+        let (uuid, label) = cairn::identify(&first)?;
+        Some(Self::new(label.to_vec(), uuid))
     }
 
     pub(super) fn read(device: &BlockDevice) -> Self {
@@ -58,6 +70,9 @@ impl Volume {
         }
         if let Ok(area) = swap::Header::parse(&page, bytes / swap::PAGE as u64, false) {
             return Self::new(area.label, area.uuid);
+        }
+        if let Some(volume) = Self::cairn(device) {
+            return volume;
         }
         let boot = page[..512].try_into().unwrap();
         if let Ok((serial, label)) = fat::identity(boot, bytes, device.disk.logical(), |at, buf| {
@@ -99,7 +114,7 @@ fn find(root: &str) -> Arc<BlockDevice> {
     let devices = block::devices();
     for device in &devices {
         let volume = if root.starts_with("LABEL=") || root.starts_with("UUID=") {
-            Volume::ext(device)
+            Volume::for_root(device)
         } else {
             Volume::default()
         };
@@ -108,7 +123,7 @@ fn find(root: &str) -> Arc<BlockDevice> {
         }
     }
     for device in devices {
-        let volume = Volume::ext(&device);
+        let volume = Volume::for_root(&device);
         log!(
             Emergency,
             "/dev/{} LABEL={:?} UUID={} PARTUUID={}",
@@ -124,20 +139,25 @@ fn find(root: &str) -> Arc<BlockDevice> {
 pub(super) fn mount() -> Vfs {
     let root = cmdline::value("root").unwrap_or_default();
     let kind = cmdline::value("rootfstype").unwrap_or("ext4");
-    if kind != "ext4" {
-        fail(format_args!("unsupported rootfstype={kind}"));
-    }
     let options = cmdline::value("rootflags").unwrap_or_default();
-    let options = ext4::MountOptions::parse(options.as_bytes())
-        .unwrap_or_else(|_| fail(format_args!("invalid ext4 rootflags={options}")));
+    let of_ext4 = match kind {
+        "cairn" => cairn::check_options(options.as_bytes()).map(|()| None),
+        "ext4" => ext4::MountOptions::parse(options.as_bytes()).map(Some),
+        _ => fail(format_args!("unsupported rootfstype={kind}")),
+    };
+    let of_ext4 =
+        of_ext4.unwrap_or_else(|_| fail(format_args!("invalid {kind} rootflags={options}")));
     let read_only = cmdline::options()
         .filter(|s| matches!(*s, "ro" | "rw"))
         .last()
         != Some("rw");
     let device = find(root);
     let source = format!("/dev/{}", device.name);
-    let fs = ext4::mount_with(device, source, read_only, options)
-        .unwrap_or_else(|err| fail(format_args!("cannot mount root={root}: {err:?}")));
+    let mounted: Result<Arc<dyn FileSystem>, _> = match of_ext4 {
+        None => cairn::mount(device, source, read_only).map(|fs| fs as _),
+        Some(options) => ext4::mount_with(device, source, read_only, options).map(|fs| fs as _),
+    };
+    let fs = mounted.unwrap_or_else(|err| fail(format_args!("cannot mount root={root}: {err:?}")));
     let vfs = Vfs::new(fs, Arc::new(dev::Devices));
     let mut flags = MountFlags::RELATIME;
     if read_only {
