@@ -25,6 +25,7 @@ use crate::{
 };
 
 mod conn;
+mod list;
 pub mod nat;
 pub mod netlink;
 pub mod settings;
@@ -34,6 +35,7 @@ pub mod tuple;
 pub mod zone;
 
 pub use conn::{status, Conn, Counter};
+pub use list::List;
 use settings::{Setting, Settings};
 use tcp::{Seen, Tcp};
 use tuple::Tuple;
