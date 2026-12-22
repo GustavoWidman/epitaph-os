@@ -20,7 +20,7 @@ use spin::{Mutex, MutexGuard, Once, RwLock};
 
 use crate::confine::Ruled;
 use crate::dentry::Dentry;
-use crate::hold::{Hold, Shares};
+use crate::hold::{Hold, Listed, Shares};
 use crate::inotify;
 use crate::mount_ns::{MountNs, NewMount};
 use crate::names;
@@ -325,6 +325,7 @@ pub(crate) struct Mount {
     covers: Mutex<Vec<Arc<Mount>>>,
     pub(crate) sharing: Mutex<Sharing>,
     pub(crate) shares: Shares,
+    pub(crate) listed: Listed,
 }
 
 #[derive(Default)]
@@ -377,6 +378,7 @@ impl Mount {
             covers: Mutex::default(),
             sharing: Mutex::default(),
             shares: Shares::default(),
+            listed: Listed::default(),
         })
     }
 
