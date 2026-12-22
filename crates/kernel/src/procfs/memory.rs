@@ -183,38 +183,43 @@ fn line(vma: &Vma, root: &vfs::Path) -> String {
     line
 }
 
-/// `/proc/<pid>/maps`.
-pub(super) fn maps(mm: &Mm) -> String {
-    let root = caller_root();
-    let mut out = String::new();
-    for_each_mapping(mm, |_, vma| out.push_str(&line(vma, &root)));
-    out
+/// What `/proc/<pid>/maps`, or `smaps` if it is `detailed`, says about the
+/// first mapping that ends after `at`, and where that one ends. The files go
+/// on from there, so what changes while they are read shows or not, as it
+/// comes.
+pub(super) fn piece(mm: &Mm, at: u64, detailed: bool, root: &vfs::Path) -> Option<(String, u64)> {
+    mm.with(|space| {
+        let vma = space.mapping_from(VirtAddr::new(at))?;
+        // A translator is no part of its program.
+        if space.layout().is_of_translator(vma.start.as_u64()) {
+            return None;
+        }
+        let mut out = line(vma, root);
+        if detailed {
+            write_details(&mut out, space, vma);
+        }
+        Some((out, vma.end.as_u64()))
+    })
 }
 
-/// `/proc/<pid>/smaps`.
-pub(super) fn smaps(mm: &Mm) -> String {
-    let root = caller_root();
-    let mut out = String::new();
-    for_each_mapping(mm, |space, vma| {
-        out.push_str(&line(vma, &root));
-        let page = PAGE_SIZE / 1024;
-        let _ = write!(
-            out,
-            "Size:           {:8} kB\n\
-             KernelPageSize: {page:8} kB\n\
-             MMUPageSize:    {page:8} kB\n",
-            kib(vma.pages()),
-        );
-        write_usage(&mut out, &space.usage(vma), false);
-        let _ = write!(
-            out,
-            "THPeligible:    {:8}\n\
-             VmFlags:{} \n",
-            0,
-            flags(vma),
-        );
-    });
-    out
+/// What `smaps` says about a mapping after its line.
+fn write_details(out: &mut String, space: &AddressSpace, vma: &Vma) {
+    let page = PAGE_SIZE / 1024;
+    let _ = write!(
+        out,
+        "Size:           {:8} kB\n\
+         KernelPageSize: {page:8} kB\n\
+         MMUPageSize:    {page:8} kB\n",
+        kib(vma.pages()),
+    );
+    write_usage(out, &space.usage(vma), false);
+    let _ = write!(
+        out,
+        "THPeligible:    {:8}\n\
+         VmFlags:{} \n",
+        0,
+        flags(vma),
+    );
 }
 
 /// `/proc/<pid>/smaps_rollup`: the sum over all mappings.

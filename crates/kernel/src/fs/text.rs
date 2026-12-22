@@ -1,20 +1,20 @@
 //! The text of a file that the kernel writes when it is read, as one
 //! opening of the file sees it.
 
-use alloc::vec::Vec;
+use alloc::{string::String, vec::Vec};
 
 use abi::Errno;
 use cred::{Capability, Cred};
 
 use crate::{
     process::{Counted, TEXT_BYTES},
+    sched,
     sync::Mutex,
 };
 
 /// The most bytes that wait to be read in the files a user opened: as many as
-/// Linux lets the pipes of a user hold. The table of a process with as many
-/// mappings as it may have fits in there, and so do hundreds of tables of
-/// ordinary processes, for a monitor that keeps them open.
+/// Linux lets the pipes of a user hold. Hundreds of tables of ordinary
+/// processes fit in there, for a monitor that keeps them open.
 const LIMIT: u64 = 64 << 20;
 
 /// What an opening was last given to read. A read that goes on where the
@@ -23,6 +23,9 @@ const LIMIT: u64 = 64 << 20;
 /// once. Any other read has it written anew, and so has every one of a user
 /// who left more than [`LIMIT`] unread, unless they have
 /// `CAP_SYS_RESOURCE`.
+///
+/// A file that can be long is written in pieces instead, by
+/// [`Text::read_pieces`]: an opening keeps one of them at most.
 pub struct Text {
     last: Mutex<Last>,
     /// The real user who opened the file, and what they may leave unread.
@@ -40,6 +43,10 @@ struct Last {
     is_over: bool,
     /// Its bytes among those of the user, while some are left to read.
     held: Option<Counted>,
+    /// Of a file in pieces, how much of the one in `text` was read, and what
+    /// the next one starts from.
+    used: usize,
+    next: u64,
 }
 
 impl Text {
@@ -96,6 +103,59 @@ impl Text {
                 last.text = Vec::new();
             }
         }
+        Ok(len)
+    }
+
+    /// Reads at `offset` into `buf` from a file whose text `write` gives a
+    /// piece of at a time: the one that starts from a number, which is 0 for
+    /// the first, and the number that the next one starts from. A read that
+    /// goes on where the last one ended has no more written than it takes,
+    /// and gets what the file says by then. Any other passes over the text
+    /// from its start.
+    pub fn read_pieces(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+        mut write: impl FnMut(u64) -> Result<Option<(String, u64)>, Errno>,
+    ) -> Result<usize, Errno> {
+        let mut last = self.last.lock();
+        let mut before = 0;
+        if offset == 0 || offset != last.end {
+            *last = Last::default();
+            before = offset;
+        }
+        let mut len = 0;
+        while len < buf.len() && !last.is_over {
+            if last.used == last.text.len() {
+                match write(last.next) {
+                    Ok(Some((text, next))) => {
+                        last.text = text.into_bytes();
+                        last.next = next;
+                    }
+                    Ok(None) => {
+                        last.text = Vec::new();
+                        last.is_over = true;
+                    }
+                    // The next read meets it again.
+                    Err(_) if len != 0 => break,
+                    Err(err) => {
+                        *last = Last::default();
+                        return Err(err);
+                    }
+                }
+                last.used = 0;
+                sched::reschedule_if_needed();
+            }
+            let passed = before.min((last.text.len() - last.used) as u64);
+            before -= passed;
+            last.used += passed as usize;
+            let rest = &last.text[last.used..];
+            let count = rest.len().min(buf.len() - len);
+            buf[len..][..count].copy_from_slice(&rest[..count]);
+            len += count;
+            last.used += count;
+        }
+        last.end = offset + len as u64;
         Ok(len)
     }
 }

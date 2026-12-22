@@ -509,7 +509,9 @@ pub(super) fn read(pid: Pid, file: File, view: &PidNs, opener: &Cred) -> Result<
             };
             Ok(format!("{value}").into_bytes())
         }
-        File::Mem | File::PageMap | File::Cmdline | File::Environ => Err(Errno::EIO),
+        File::Mem | File::PageMap | File::Cmdline | File::Environ | File::Maps | File::Smaps => {
+            Err(Errno::EIO)
+        }
         File::Personality => traceable(pid, |_, task| {
             let thread = task.user().ok_or(Errno::ENOENT)?;
             let persona = thread.persona.load(Ordering::Relaxed);
@@ -550,15 +552,7 @@ pub(super) fn read(pid: Pid, file: File, view: &PidNs, opener: &Cred) -> Result<
             let filter = process(pid)?.controls.core.filter();
             Ok(format!("{:08x}\n", filter.0).into_bytes())
         }
-        File::Maps | File::Smaps | File::SmapsRollup => {
-            let mm = mm_for(pid, file)?;
-            let text = match file {
-                File::Maps => memory::maps(&mm),
-                File::Smaps => memory::smaps(&mm),
-                _ => memory::smaps_rollup(&mm),
-            };
-            Ok(text.into_bytes())
-        }
+        File::SmapsRollup => Ok(memory::smaps_rollup(&*mm_for(pid, file)?).into_bytes()),
         File::Mountinfo => Ok(mounts::info(&*mounts(pid)?, &root(pid)?).into_bytes()),
         File::Mounts => Ok(mounts::table(&*mounts(pid)?, &root(pid)?).into_bytes()),
         File::Mountstats => Ok(mounts::stats(&*mounts(pid)?, &root(pid)?).into_bytes()),
@@ -723,6 +717,18 @@ pub(super) fn read_strings(pid: Pid, file: File, offset: u64, buf: &mut [u8]) ->
     Ok(mm.by_page(start, len as usize, |space, at, part| {
         space.copy_from_user(VirtAddr::new(at), &mut buf[part])
     }))
+}
+
+/// A piece of `maps` or `smaps` of `pid`: see [`memory::piece`].
+pub(super) fn mappings(pid: Pid, file: File) -> impl FnMut(u64) -> Result<Option<(String, u64)>> {
+    let mut found = None;
+    move |at| {
+        let (mm, root) = match &found {
+            Some(found) => found,
+            None => found.insert((mm_for(pid, file)?, caller_root())),
+        };
+        Ok(memory::piece(mm, at, matches!(file, File::Smaps), root))
+    }
 }
 
 /// The name of `task`, or the one that the first thread of `process` left.
