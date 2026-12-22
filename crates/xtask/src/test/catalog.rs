@@ -697,7 +697,7 @@ pub(crate) const CONSOLE_TEST: &str = "services::console_level";
 
 /// The files of the disk suite that depend on the disk's device, which the
 /// boots on other devices run too.
-const DEVICE_TESTS: [&str; 11] = [
+const DEVICE_TESTS: [&str; 12] = [
     "block_device.sh",
     "block_ioctls",
     "direct_io",
@@ -705,6 +705,7 @@ const DEVICE_TESTS: [&str; 11] = [
     "diskstats",
     "fitrim",
     "hashes.sh",
+    "mapped_direct.sh",
     "mount.sh",
     "sync_scope",
     "write_data",
