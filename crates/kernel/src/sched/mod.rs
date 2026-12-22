@@ -23,6 +23,7 @@ mod cputime;
 mod group;
 mod idle;
 pub mod load;
+pub mod locks;
 mod policy;
 pub mod pressure;
 pub(crate) mod report;
@@ -379,14 +380,6 @@ pub fn yield_now() {
     match with_current(Task::rank).is_realtime() {
         false => switch(true),
         true => policy::end_turn(),
-    }
-}
-
-/// Lets others run that the current task waits for, whatever their rank.
-pub fn relax() {
-    match with_current(Task::rank).is_realtime() {
-        false => switch(true),
-        true => sleep(SHORT_SLICE),
     }
 }
 

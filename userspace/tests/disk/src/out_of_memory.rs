@@ -6,6 +6,7 @@
 use std::fs::{self, File};
 use std::hint::black_box;
 use std::io::{self, Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::{Child, Command};
@@ -18,7 +19,7 @@ use cases::fail;
 use cases::identity::become_user;
 use cases::mount_fds::fsopen;
 use cases::namespaces::{unshare, CLONE_NEWNS, CLONE_NEWUSER};
-use cases::raw::{call, Sys, EINVAL, ENOMEM};
+use cases::raw::{at, call, text, Sys, CWD, EINVAL, ENOMEM};
 use disk::written::{must, Rng};
 
 const MIB: usize = 1 << 20;
@@ -26,7 +27,7 @@ const SIGKILL: i32 = 9;
 const FSCONFIG_SET_STRING: u64 = 1;
 
 /// How a program takes memory.
-const HOGS: [&str; 9] = [
+const HOGS: [&str; 10] = [
     "touch",
     "threads",
     "read",
@@ -36,6 +37,7 @@ const HOGS: [&str; 9] = [
     "arguments",
     "options",
     "tables",
+    "names",
 ];
 /// How many threads work on files meanwhile.
 const WORKERS: usize = 2;
@@ -66,11 +68,14 @@ const READERS: usize = 32;
 const QUEUES: &str = "/proc/sysvipc/msg";
 const IPC_RMID: u64 = 0;
 const RLIMIT_STACK: u64 = 3;
+/// How many threads change the names of one directory.
+const NAMERS: usize = 600;
 const RLIMIT_NOFILE: u64 = 7;
 const POLLIN: u64 = 1;
 const CLONE_VM: u64 = 0x100;
 const CLONE_VFORK: u64 = 0x4000;
 const SIGCHLD: u64 = 17;
+const AT_REMOVEDIR: u64 = 0x200;
 
 /// A field of `/proc/meminfo`, in bytes.
 fn meminfo(field: &str) -> usize {
@@ -265,6 +270,37 @@ fn count_lines(path: &str) -> usize {
     }
 }
 
+/// Takes most of the memory, and has many threads wait for each other to
+/// change the names of a directory. Then takes what is left.
+fn take_by_names(total: usize) {
+    let dir = "/out_of_memory-names";
+    must(fs::create_dir(dir), "making a directory");
+    let everyone = PermissionsExt::from_mode(0o777);
+    must(fs::set_permissions(dir, everyone), "opening it to all");
+    become_user(NOBODY, NOBODY, &[]);
+    let full = Barrier::new(NAMERS + 1);
+    thread::scope(|scope| {
+        for number in 0..NAMERS {
+            let full = &full;
+            let change = move || {
+                let path = text(&format!("{dir}/{number}"));
+                full.wait();
+                // They may fail for want of memory, and allocate nothing here.
+                loop {
+                    let _ = call(Sys::mkdirat, [CWD, at(&path), 0o700]);
+                    let _ = call(Sys::unlinkat, [CWD, at(&path), AT_REMOVEDIR]);
+                }
+            };
+            let small = thread::Builder::new().stack_size(64 << 10);
+            must(small.spawn_scoped(scope, change), "starting a thread");
+        }
+        let _held = take_all_but(LEFT);
+        full.wait();
+        thread::sleep(Duration::from_secs(1));
+        take(total, "touch");
+    });
+}
+
 fn hog(how: &str) -> ! {
     let total = meminfo("MemTotal");
     match how {
@@ -279,6 +315,7 @@ fn hog(how: &str) -> ! {
         "arguments" => take_by_arguments(total),
         "options" => take_by_options(total),
         "tables" => take_by_tables(total),
+        "names" => take_by_names(total),
         _ => take(total, how),
     }
     fail("more memory than the machine has")

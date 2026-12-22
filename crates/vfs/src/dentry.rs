@@ -32,7 +32,7 @@ use spin::Mutex;
 use crate::inode::{same_inode, same_object};
 use crate::inotify;
 use crate::names;
-use crate::{FileType, Inode, Result, SleepyMutex};
+use crate::{FileType, Inode, Result, SleepyGuard, SleepyMutex};
 
 pub(crate) struct Dentry {
     inode: Arc<dyn Inode>,
@@ -63,7 +63,7 @@ pub(crate) struct Dentry {
 }
 
 /// The entries of a directory stay as they are but for what the holder does.
-pub(crate) type Entries<'a> = spin::mutex::MutexGuard<'a, ()>;
+pub(crate) type Entries<'a> = SleepyGuard<'a, ()>;
 
 /// [`Entries`] that are moving: no lookup meanwhile makes a dentry.
 pub(crate) struct Moving<'a> {

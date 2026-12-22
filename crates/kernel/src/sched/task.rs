@@ -10,7 +10,10 @@ use core::{
 use ::{
     cgroup::cpu::Standing,
     order::store_first,
-    sched::{Rank, Scheduling},
+    sched::{
+        waiters::{Link, Waiter},
+        Rank, Scheduling,
+    },
     vfs::OpenFile,
 };
 
@@ -121,6 +124,8 @@ pub struct Task {
     /// A tick found the task running since it last blocked. Changes under
     /// the lock of the CPU the task is on.
     pub(super) busy: AtomicBool,
+    /// Its place among those that wait for a lock; see `sched::locks`.
+    link: Link<Task>,
     /// The control group the task is in, if not the root.
     place: IrqSpinLock<Option<Place>>,
     /// Whether there is a `place`, so that a task without one takes no
@@ -141,6 +146,12 @@ pub struct Task {
 // task, before it clears `on_cpu`, and read by the CPU that switches to it,
 // after it has seen `on_cpu` clear.
 unsafe impl Sync for Task {}
+
+impl Waiter for Task {
+    fn link(&self) -> &Link<Task> {
+        &self.link
+    }
+}
 
 impl cgroup::cpu::Task for Task {
     fn standing(&self) -> &Standing {
@@ -197,6 +208,7 @@ impl Task {
             turns: AtomicU64::new(0),
             queued: Queued::new(),
             busy: AtomicBool::new(false),
+            link: Link::new(),
             place: IrqSpinLock::new(None),
             placed: AtomicBool::new(false),
             stalls: Stalls::new(),
@@ -235,6 +247,7 @@ impl Task {
             turns: AtomicU64::new(0),
             queued: Queued::new(),
             busy: AtomicBool::new(false),
+            link: Link::new(),
             place: IrqSpinLock::new(None),
             placed: AtomicBool::new(false),
             stalls: Stalls::new(),

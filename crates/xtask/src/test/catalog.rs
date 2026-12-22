@@ -753,7 +753,7 @@ const DEVICE_TESTS: [&str; 12] = [
 /// The files of the disk suite that ask nothing of ext4 in particular. The
 /// rest look at its image, its journal, its preallocated blocks, how it
 /// counts the links of directories, or its devices.
-const CAIRN_TESTS: [&str; 46] = [
+const CAIRN_TESTS: [&str; 47] = [
     "access_lists_on_ext4",
     "access_times",
     "big_dir.sh",
@@ -778,6 +778,7 @@ const CAIRN_TESTS: [&str; 46] = [
     "mmap_file",
     "name_races",
     "name_storm_on_disk",
+    "name_waiters",
     "nowait",
     "overlays_on_ext4",
     "programs.sh",
