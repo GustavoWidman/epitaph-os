@@ -281,6 +281,7 @@ numbers! {
     swapon 167 224
     sync 162 81
     symlinkat 266 36
+    syncfs 306 267
     syslog 103 116
     tee 276 77
     tgkill 234 131
