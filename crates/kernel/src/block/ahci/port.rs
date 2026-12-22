@@ -73,6 +73,17 @@ impl Port {
         poll(STOP, || self.read(CMD) & CR == 0)
     }
 
+    /// What happened since the last call.
+    pub fn take_events(&self) -> u32 {
+        let flags = self.read(IS);
+        if flags != 0 {
+            self.write(IS, flags);
+        }
+        #[cfg(feature = "ktest")]
+        let flags = flags | super::test::EVENTS.swap(0, core::sync::atomic::Ordering::Relaxed);
+        flags
+    }
+
     pub fn clear_events(&self) {
         // PxIS.PCS and PRCS mirror PxSERR.DIAG.X and N. Clear the causes
         // first or an absent disk immediately interrupts again.
