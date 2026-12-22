@@ -2705,9 +2705,6 @@ impl Node {
             Ok(runs) => runs,
             Err(err) => return self.settle(Err(err), mtime).map(|()| None),
         };
-        for range in &ranges {
-            self.forget_delayed(range.clone());
-        }
         let mut result = Ok(());
         let device = &self.shared.device;
         let mut batch = Batch::new(device);
@@ -3144,13 +3141,21 @@ impl Node {
     }
 
     /// Where the blocks of `ranges` are, their holes given new ones, which
-    /// read as zeros until they are marked written.
+    /// read as zeros until they are marked written. Their delayed pages need
+    /// none any more.
     fn give_blocks(&self, ranges: &[Range<u64>]) -> Result<Vec<ext4::Run>, Errno> {
         self.shared.change(|fs| {
             let runs = fs.allocate_ranges(self.ino, ranges);
             // The blocks it got before it failed are the file's too.
             if let Ok(raw) = fs.unlinked_inode(self.ino) {
                 *self.raw.lock() = raw;
+            }
+            if runs.is_ok() {
+                // Who counts what is free waits for this lock: a block is
+                // either promised or taken, never both.
+                for range in ranges {
+                    self.forget_delayed(range.clone());
+                }
             }
             runs
         })
