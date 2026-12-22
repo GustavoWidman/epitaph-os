@@ -979,6 +979,11 @@ const CGROUP: Table<Unit> = &[
     row("IOPressureThresholdUSec", "t", |unit, _| {
         U64(unit.resources.io_pressure.threshold)
     }),
+    row("MemoryMin", "t", |unit, _| U64(unit.resources.memory_min)),
+    row("MemoryLow", "t", |unit, _| U64(unit.resources.memory_low)),
+    row("StartupMemoryLow", "t", |unit, _| {
+        U64(unit.resources.startup.memory_low.unwrap_or(0))
+    }),
     row("MemoryHigh", "t", |unit, _| U64(unit.resources.memory_high)),
     row("MemoryMax", "t", |unit, _| U64(unit.resources.memory_max)),
     row("MemorySwapMax", "t", |unit, _| {

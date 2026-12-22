@@ -66,6 +66,15 @@ fn settings_become_the_files_of_the_group() {
         ("MemoryMax=50%", "memory.max", "4294967296"),
         ("MemoryMax=1G\nMemoryMax=infinity", "memory.max", "max"),
         ("MemoryHigh=1G", "memory.high", "1073741824"),
+        ("", "memory.min", "0"),
+        ("MemoryMin=1M", "memory.min", "1048576"),
+        ("MemoryMin=infinity", "memory.min", "max"),
+        ("MemoryMin=1M\nMemoryMin=", "memory.min", "0"),
+        ("", "memory.low", "0"),
+        ("MemoryLow=25%", "memory.low", "2147483648"),
+        ("MemoryLow=0", "memory.low", "0"),
+        // This applies only while the system starts and stops.
+        ("MemoryLow=1M\nStartupMemoryLow=2M", "memory.low", "1048576"),
         ("", "memory.swap.max", "max"),
         ("MemorySwapMax=0", "memory.swap.max", "0"),
         ("MemorySwapMax=64M", "memory.swap.max", "67108864"),
@@ -97,6 +106,7 @@ fn what_makes_no_sense_changes_nothing() {
         "MemoryMax=lots",
         "MemoryMax=%",
         "MemorySwapMax=some",
+        "MemoryLow=some",
         "StartupCPUWeight=0",
         "StartupMemoryHigh=0",
         "StartupMemorySwapMax=some",
@@ -125,10 +135,15 @@ fn a_group_gets_the_controllers_its_limits_need() {
         ("MemoryAccounting=no", vec![Pids]),
         ("MemoryAccounting=no\nMemoryMax=1M", vec![Memory, Pids]),
         ("MemoryAccounting=no\nMemorySwapMax=0", vec![Memory, Pids]),
+        ("MemoryAccounting=no\nMemoryLow=1M", vec![Memory, Pids]),
         // What applies only while the system starts needs them after that too.
         ("StartupCPUWeight=100", vec![Cpu, Memory, Pids]),
         (
             "MemoryAccounting=no\nStartupMemoryMax=1M",
+            vec![Memory, Pids],
+        ),
+        (
+            "MemoryAccounting=no\nStartupMemoryLow=1M",
             vec![Memory, Pids],
         ),
         ("MemoryAccounting=no\nOOMPolicy=kill", vec![Memory, Pids]),
@@ -238,7 +253,7 @@ fn limits_follow_the_files_of_a_unit_that_runs() {
 
 #[test]
 fn some_limits_are_others_while_the_system_starts_and_stops() {
-    let limits = "CPUWeight=200\nStartupCPUWeight=300\nMemoryHigh=64M\nStartupMemoryHigh=48M\n\
+    let limits = "CPUWeight=200\nStartupCPUWeight=300\nMemoryLow=8M\nStartupMemoryLow=32M\nMemoryHigh=64M\nStartupMemoryHigh=48M\n\
         MemoryMax=96M\nStartupMemoryMax=infinity\nMemorySwapMax=16M\nStartupMemorySwapMax=0";
     let service = |settings: &str| format!("[Unit]\nDefaultDependencies=no\n[Service]\n{settings}");
     let mut world = World::new(&[
@@ -261,23 +276,32 @@ fn some_limits_are_others_while_the_system_starts_and_stops() {
         ("slow.service", &service("Type=oneshot\nExecStart=/slow")),
         ("shutdown.target", "[Unit]\nDefaultDependencies=no"),
     ]);
-    let names = ["cpu.weight", "memory.high", "memory.max", "memory.swap.max"];
+    let names = [
+        "cpu.weight",
+        "memory.low",
+        "memory.high",
+        "memory.max",
+        "memory.swap.max",
+    ];
     let values = |resources: &unit::config::resources::Resources| {
         let files = resources.files().into_iter();
         let files = files.filter(|(name, _)| names.contains(name));
         files.map(|(_, value)| value).collect::<Vec<_>>().join(" ")
     };
     let group = |world: &World, name: &str| values(&world.manager.group(world.id(name)).resources);
-    let (startup, normal) = ("300 50331648 max 0", "200 67108864 100663296 16777216");
+    let (startup, normal) = (
+        "300 33554432 50331648 max 0",
+        "200 8388608 67108864 100663296 16777216",
+    );
 
     // The boot lasts as long as there are jobs.
     world.start("slow.service");
     world.start("plain.service");
     world.start("a.service");
     assert_eq!(group(&world, "a.service"), startup);
-    assert_eq!(group(&world, "plain.service"), "200 max max max");
+    assert_eq!(group(&world, "plain.service"), "200 0 max max max");
     let (_, slice) = world.limited.iter().find(|it| it.0 == "a.slice").unwrap();
-    assert_eq!(values(slice), "100 max 1073741824 max");
+    assert_eq!(values(slice), "100 0 max 1073741824 max");
 
     let written = |world: &mut World| {
         let mut limited: Vec<String> = std::mem::take(&mut world.limited)
@@ -289,11 +313,11 @@ fn some_limits_are_others_while_the_system_starts_and_stops() {
     };
     let startup_files = [
         format!("a.service {startup}"),
-        "a.slice 100 max 1073741824 max".to_string(),
+        "a.slice 100 0 max 1073741824 max".to_string(),
     ];
     let normal_files = [
         format!("a.service {normal}"),
-        "a.slice 100 max max max".to_string(),
+        "a.slice 100 0 max max max".to_string(),
     ];
     world.limited.clear();
     world.exit("slow.service", unit::value::Exit::SUCCESS);
@@ -305,6 +329,7 @@ fn some_limits_are_others_while_the_system_starts_and_stops() {
     assert_eq!(group(&world, "a.service"), normal);
     assert!(world.limited.is_empty());
     assert_eq!(world.property("a.service", "StartupCPUWeight"), "300");
+    assert_eq!(world.property("a.service", "StartupMemoryLow"), "33554432");
     assert_eq!(world.property("a.service", "StartupMemoryHigh"), "50331648");
     assert_eq!(world.property("a.service", "StartupMemoryMax"), "infinity");
     assert_eq!(world.property("a.service", "StartupMemorySwapMax"), "0");

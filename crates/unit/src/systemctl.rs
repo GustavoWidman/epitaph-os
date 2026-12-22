@@ -1375,16 +1375,33 @@ fn print_usage(resources: &Resources, usage: &Usage, line: &mut dyn FnMut(&str, 
         );
     }
     if let Some(memory) = usage.memory {
+        // No protection is like no limit: nothing to tell.
+        let protected = |bytes: u64| if bytes == 0 { None } else { Some(bytes) };
+        let limit = |bytes: u64| if bytes == INFINITY { None } else { Some(bytes) };
+        let startup = &resources.startup;
         let parts = [
-            ("high", resources.memory_high),
-            ("max", resources.memory_max),
-            ("swap max", resources.memory_swap_max),
-            ("peak", usage.memory_peak.unwrap_or(INFINITY)),
+            ("min", protected(resources.memory_min)),
+            ("low", protected(resources.memory_low)),
+            ("low (startup)", startup.memory_low.and_then(protected)),
+            ("high", limit(resources.memory_high)),
+            ("high (startup)", startup.memory_high.and_then(limit)),
+            ("max", limit(resources.memory_max)),
+            ("max (startup)", startup.memory_max.and_then(limit)),
+            ("swap max", limit(resources.memory_swap_max)),
+            (
+                "swap max (startup)",
+                startup.memory_swap_max.and_then(limit),
+            ),
+            ("peak", usage.memory_peak),
         ];
         let parts: Vec<String> = parts
             .into_iter()
-            .filter(|(_, bytes)| *bytes != INFINITY)
-            .map(|(name, bytes)| format!("{name}: {}", format_size(bytes)))
+            .filter_map(|(name, bytes)| {
+                Some(match bytes? {
+                    INFINITY => format!("{name}: infinity"),
+                    bytes => format!("{name}: {}", format_size(bytes)),
+                })
+            })
             .collect();
         let parts = match parts.is_empty() {
             true => String::new(),
