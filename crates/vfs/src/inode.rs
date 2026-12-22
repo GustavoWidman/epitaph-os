@@ -266,7 +266,7 @@ pub struct DirEntry<'a> {
     pub next: u64,
 }
 
-/// What [`Inode::create_open`] made.
+/// What [`Inode::create_open`] and [`Inode::unnamed_open`] made.
 pub struct Created {
     /// As from [`Inode::create`].
     pub inode: Arc<dyn Inode>,
@@ -1145,6 +1145,18 @@ pub trait Inode: Any + Send + Sync {
     /// takes.
     fn unnamed(&self, _node: NewNode<'_>, _linkable: bool) -> Result<Arc<dyn Inode>> {
         Err(Errno::EOPNOTSUPP)
+    }
+
+    /// [`Inode::unnamed`] for a file that is opened with `flags`, which a
+    /// filesystem may do in one step.
+    fn unnamed_open(
+        &self,
+        node: NewNode<'_>,
+        linkable: bool,
+        _flags: OpenFlags,
+    ) -> Result<Created> {
+        let inode = self.unnamed(node, linkable)?;
+        Ok(Created { inode, view: None })
     }
 
     /// Adds `name` as another link to `inode`, which is not a directory.
