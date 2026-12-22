@@ -64,7 +64,7 @@ pub(super) fn groups_changed(net: &Net) {
 
 impl NetlinkSocket {
     /// Runs the messages in `data`, all at once if they are a batch.
-    pub(super) fn filter_requests(&self, port: u32, rights: &Rights, data: &[u8]) {
+    pub(super) fn filter_requests(&self, port: u32, rights: &Rights, data: &mut [u8]) {
         let Some(first) = messages(data).next() else {
             return;
         };
