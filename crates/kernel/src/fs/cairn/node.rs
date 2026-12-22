@@ -566,7 +566,9 @@ impl DirectIo for DirectRead {
         self: Box<Self>,
         sink: &mut dyn FnMut(&[u8]) -> vfs::Result<usize>,
     ) -> vfs::Result<usize> {
-        self.node.read_pieces(self.offset, self.len, sink)
+        // The disk is at it, and that wait is not one that `RWF_NOWAIT` keeps
+        // a direct read from.
+        sched::patiently(|| self.node.read_pieces(self.offset, self.len, sink))
     }
 }
 
