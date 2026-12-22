@@ -100,6 +100,7 @@ let
       "epitaph.trial=${toString cfg.deadline}"
       "panic=5"
     ]
+    ++ lib.optional (cfg.watchdog != null) "epitaph.watchdog=${toString cfg.watchdog}"
   );
   spec = pkgs.writeText "epitaph-boot.json" (builtins.toJSON {
     kernel = "${cfg.package}/kernel.elf";
@@ -179,6 +180,17 @@ in
       description = ''
         The seconds that a boot has from the start of the kernel until it is
         confirmed. At the end the machine restarts into NixOS.
+      '';
+    };
+
+    watchdog = lib.mkOption {
+      type = lib.types.nullOr (lib.types.ints.between 30 86400);
+      default = 300;
+      description = ''
+        The seconds after which the machine resets once the kernel or the
+        service manager hangs, from the confirmation of the boot to the end of
+        a shutdown. The machine then starts as after a crash. With `null` it
+        stays as it is until somebody turns it off.
       '';
     };
 

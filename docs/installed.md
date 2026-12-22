@@ -26,6 +26,7 @@ Then run `nixos-rebuild switch` or `boot`, and restart. The first boot of Epitap
 - `boot.epitaph.journal`, on by default, keeps Epitaph's journal in the files that NixOS writes too.
 - `boot.epitaph.confirm` has shell commands that say whether a boot is good. They run after `multi-user.target`, again and again until they succeed. The module's own wait for `network-online.target` and for OpenSSH to listen, if it is enabled. A definition adds commands after those, such as a check that a VPN is up. One with `lib.mkForce` replaces them.
 - `boot.epitaph.deadline` is how many seconds a boot has to get there, 300 by default.
+- `boot.epitaph.watchdog` is how many seconds after a hang of the kernel or of the service manager a confirmed machine resets, 300 by default. `null` turns that off. A change takes effect at the next start of Epitaph.
 
 ## Requirements
 
@@ -88,7 +89,9 @@ How long the machine is away after a failed boot is a sum:
 
 The deadline bounds only the first part, and only once the kernel has its timer. Before the loader takes over from the firmware, the firmware's own watchdog of five minutes applies. Between the two nothing resets the machine, and somebody has to turn it off and on. NixOS starts then, because the try is spent.
 
-A confirmed boot has no deadline. If it crashes later, the machine starts Epitaph again. After three boots in a row that were confirmed and did not end in a shutdown, the fourth one does not get its try back, and the next start is NixOS unless that boot shuts down in order.
+A confirmed boot has no deadline, but [a watchdog](boot.md#the-watchdog). If the kernel or the service manager hangs, the machine resets after `boot.epitaph.watchdog`, and if the end of a shutdown hangs, after twice that. The service manager runs on while a service or the network fails, so the watchdog says nothing about those.
+
+If a confirmed boot crashes or the watchdog ends it, the machine starts Epitaph again. After three boots in a row that were confirmed and did not end in a shutdown, the fourth one does not get its try back, and the next start is NixOS unless that boot shuts down in order.
 
 ### Removing Epitaph
 
