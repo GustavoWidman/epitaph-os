@@ -1010,6 +1010,11 @@ impl Process {
         f(&self.threads.lock())
     }
 
+    /// How many programs it has run since it was made.
+    pub fn execs(&self) -> u64 {
+        self.execs.load(Ordering::Acquire)
+    }
+
     /// The memory, as long as a thread has it.
     pub fn memory(&self) -> Option<Arc<Mm>> {
         self.with_threads(|threads| {
