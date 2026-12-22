@@ -32,7 +32,7 @@ const OLD_NAMES: [(&str, &str); 1] = [("aes", "aes_generic")];
 /// DHCP uses; for the xfstests boot the targets of the device mapper that lose
 /// and log writes, and the format of quota files; and for the store boot the
 /// interfaces and overlays of containers and tunnels, and what lists sockets.
-const DISK: [&str; 48] = [
+const DISK: [&str; 49] = [
     "dm_mod",
     "dm_crypt",
     "dm_zero",
@@ -73,6 +73,7 @@ const DISK: [&str; 48] = [
     "af_packet",
     "veth",
     "overlay",
+    "fuse",
     "configfs",
     "bridge",
     "8021q",
@@ -179,9 +180,9 @@ const XTABLES: [&str; 73] = [
     "xt_tcpudp",
 ];
 /// What the user boot loads: the packet sockets its tests open, the interfaces
-/// they make, overlay and configfs mounts, some extensions of iptables, and
+/// they make, overlay, FUSE and configfs mounts, some extensions of iptables, and
 /// what lists sockets.
-pub(crate) const USER: [&str; 33] = [
+pub(crate) const USER: [&str; 34] = [
     "xhci_pci",
     "usbhid",
     "hid_generic",
@@ -190,6 +191,7 @@ pub(crate) const USER: [&str; 33] = [
     "sch_fq_codel",
     "af_packet",
     "overlay",
+    "fuse",
     "configfs",
     "veth",
     "dummy",

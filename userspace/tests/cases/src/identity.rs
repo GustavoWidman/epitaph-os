@@ -34,6 +34,7 @@ pub const CAP_SETFCAP: u32 = 31;
 pub const CAP_PERFMON: u32 = 38;
 
 pub const PR_GET_DUMPABLE: u64 = 3;
+pub const PR_SET_DUMPABLE: u64 = 4;
 pub const PR_SET_KEEPCAPS: u64 = 8;
 pub const PR_SET_NO_NEW_PRIVS: u64 = 38;
 

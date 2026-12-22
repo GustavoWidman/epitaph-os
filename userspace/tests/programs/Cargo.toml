@@ -9,3 +9,4 @@ publish.workspace = true
 abi = { path = "../../../crates/abi" }
 cases = { path = "../cases" }
 epitaph = { path = "../../epitaph" }
+fuse = { path = "../../../crates/fuse" }

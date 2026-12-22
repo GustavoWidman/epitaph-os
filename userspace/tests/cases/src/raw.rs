@@ -72,6 +72,7 @@ numbers! {
     file_getattr 468 468
     file_setattr 469 469
     flistxattr 196 13
+    flock 73 32
     fremovexattr 199 16
     fsconfig 431 431
     fsetxattr 190 7

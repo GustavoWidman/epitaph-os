@@ -29,6 +29,7 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "epitaph",
+ "fuse",
 ]
 
 [[package]]
@@ -61,6 +62,13 @@ checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
  "windows-sys",
+]
+
+[[package]]
+name = "fuse"
+version = "0.0.0"
+dependencies = [
+ "abi",
 ]
 
 [[package]]
@@ -114,6 +122,7 @@ dependencies = [
  "abi",
  "cases",
  "epitaph",
+ "fuse",
 ]
 
 [[package]]
