@@ -1,6 +1,9 @@
 //! The matches of iptables.
 
-use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use core::{
+    net::IpAddr,
+    sync::atomic::{AtomicU32, Ordering::Relaxed},
+};
 
 use abi::Errno;
 use net::{
@@ -14,7 +17,7 @@ use super::{
 };
 use crate::{
     conntrack::{status, tuple},
-    context::{family, Context, Id, Origin, State},
+    context::{family, Context, Id, Origin, Query, State},
     data::{Registers, Verdict},
     expr::{need, packet_type, route, state::Bucket, Build, Expression, Place},
     ruleset::Table,
@@ -265,8 +268,14 @@ impl Match {
             if wanted == 0 {
                 return true;
             }
-            let kind = context.host.address_kind(address, device);
-            (u32::from(wanted) & 1 << (kind & 0xf) != 0) != inverted
+            let fits = match context.is_v6() {
+                true => is_of_types(address, wanted, device, context),
+                false => {
+                    let kind = context.host.address_kind(address, device);
+                    u32::from(wanted) & 1 << (kind & 0xf) != 0
+                }
+            };
+            fits != inverted
         };
         is(context.datagram.src, source, not_source)
             && is(context.datagram.dst, destination, not_destination)
@@ -356,6 +365,44 @@ impl Match {
         }
         true
     }
+}
+
+/// Whether an address of IPv6 is of the types that `addrtype` wants. Those that
+/// the address alone tells have to hold together, and with one of those that
+/// take a route.
+fn is_of_types(address: IpAddr, wanted: u16, device: Option<u32>, context: &Context) -> bool {
+    /// `XT_ADDRTYPE_*`
+    const UNSPECIFIED: u16 = 1;
+    const UNICAST: u16 = 1 << 1;
+    const LOCAL: u16 = 1 << 2;
+    const ANYCAST: u16 = 1 << 4;
+    const MULTICAST: u16 = 1 << 5;
+    const UNREACHABLE: u16 = 1 << 7;
+    let itself = match address {
+        _ if address.is_multicast() => MULTICAST,
+        _ if address.is_unspecified() => UNSPECIFIED,
+        _ => UNICAST,
+    };
+    if wanted & (UNSPECIFIED | UNICAST | MULTICAST) & !itself != 0 {
+        return false;
+    }
+    let by_route = wanted & (LOCAL | ANYCAST | UNREACHABLE);
+    if by_route == 0 {
+        return true;
+    }
+    let query = Query {
+        src: None,
+        dst: address,
+        mark: 0,
+        tos: 0,
+        oif: device.unwrap_or(0),
+        iif: 0,
+    };
+    let kind = match context.host.lookup(&query, query.oif) {
+        Some(_) => 1 << (context.host.address_kind(address, device) & 0xf),
+        None => UNREACHABLE,
+    };
+    by_route & kind != 0
 }
 
 /// The checks of `addrtype_mt_checkentry_v1`.

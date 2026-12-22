@@ -260,3 +260,35 @@ fn a_packet_of_no_connection_has_a_state_only() {
     assert_eq!(fate(connection(STATUS, STATUS, 0, 0), true), Holds);
     assert_eq!(fate(connection(STATUS, STATUS, 0, CONFIRMED), true), Holds);
 }
+
+#[test]
+fn an_address_of_ipv6_is_of_all_the_types_that_it_tells() {
+    const UNSPECIFIED: u16 = 1;
+    const UNICAST: u16 = 1 << 1;
+    const LOCAL: u16 = 1 << 2;
+    const MULTICAST: u16 = 1 << 5;
+    const UNREACHABLE: u16 = 1 << 7;
+    let own = common::ROUTER6.to_string();
+    let is = |src: &str, types: u16| {
+        let bytes = udp((address(src), 1), (address("fd00::2"), 2), b"abc");
+        let fate = |flags: u32| {
+            let info = [&types.to_ne_bytes()[..], &[0; 2], &flags.to_ne_bytes()].concat();
+            let rule = extension("match", "addrtype", 1, &info);
+            judge(UDP, rule, bytes.clone())
+        };
+        let holds = fate(0) == Holds;
+        assert_eq!(fate(1) == Holds, !holds, "the opposite for {src}");
+        holds
+    };
+    for (src, unicast, local) in [("2001:db8::9", true, false), (&own, true, true)] {
+        assert_eq!(is(src, UNICAST), unicast, "{src}");
+        assert_eq!(is(src, LOCAL), local, "{src}");
+        assert_eq!(is(src, UNICAST | LOCAL), local, "{src}");
+        assert_eq!(is(src, LOCAL | UNREACHABLE), local, "{src}");
+        assert!(!is(src, UNSPECIFIED), "{src}");
+        assert!(!is(src, MULTICAST), "{src}");
+        assert!(!is(src, MULTICAST | UNICAST), "{src}");
+    }
+    assert!(is("::", UNSPECIFIED));
+    assert!(!is("::", UNICAST));
+}
