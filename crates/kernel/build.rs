@@ -17,6 +17,7 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("none") {
         println!("cargo:rustc-link-arg-bin=kernel=-nostdlib");
         println!("cargo:rustc-link-arg-bin=kernel=-static");
+        println!("cargo:rustc-link-arg-bin=kernel=--build-id=sha1");
         println!(
             "cargo:rustc-link-arg-bin=kernel=-T{}",
             linker_script.display()
