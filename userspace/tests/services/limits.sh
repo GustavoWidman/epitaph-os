@@ -16,6 +16,12 @@ systemctl start limits.service || fail "limits.service did not start"
 until_ uses_memory
 is_set $group/cpu.weight 250
 is_set $group/cpu.max "50000 100000"
+is_set $group/memory.min 1048576
+# Until the machine is up, that is the one for its start.
+is_up() {
+    [ "$(cat $group/memory.low)" = 2097152 ]
+}
+until_ is_up
 is_set $group/memory.high 50331648
 is_set $group/memory.max 67108864
 is_set $group/memory.swap.max 0
@@ -26,9 +32,12 @@ is_set $slice/pids.max 20
 is_set $slice/bound-in.slice/pids.max max
 property limits.service ControlGroup /bound.slice/bound-in.slice/limits.service
 property limits.service TasksCurrent 1
+property limits.service MemoryLow 2097152
+property limits.service StartupMemoryLow 3145728
 property bound.slice TasksCurrent 1
 systemctl status limits.service > /tmp/status
-for line in 'Tasks: 1 (limit: 8)' 'Memory: .* (high: 48.0M max: 64.0M swap max: 0B peak: ' 'CPU: '; do
+for line in 'Tasks: 1 (limit: 8)' \
+    'Memory: .* (min: 1.0M low: 2.0M low (startup): 3.0M high: 48.0M max: 64.0M swap max: 0B peak: ' 'CPU: '; do
     grep -q "$line" /tmp/status || fail "no '$line' in $(cat /tmp/status)"
 done
 
