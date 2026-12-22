@@ -134,6 +134,11 @@ impl<F: Files> Manager<F> {
         let watch = phase == Phase::Listening;
         if watch != watched {
             let name = self.name(unit);
+            let socket = self.socket(unit);
+            if watch && socket.flush_pending && !socket.accept {
+                self.actions
+                    .push(Action::FlushSocket { name: name.clone() });
+            }
             let on = watch;
             self.actions.push(Action::WatchSocket { unit, name, on });
         }

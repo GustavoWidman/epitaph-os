@@ -105,6 +105,8 @@ pub struct Socket {
     pub xattr_entry_point: Vec<(String, String)>,
     pub writable: bool,
     pub remove_on_stop: bool,
+    /// Whether what waits when the service ends is dropped.
+    pub flush_pending: bool,
     pub symlinks: Vec<String>,
     pub fd_name: Option<String>,
     pub trigger_limit: TriggerLimit,
@@ -146,6 +148,7 @@ impl Default for Socket {
             xattr_entry_point: Vec::new(),
             writable: false,
             remove_on_stop: false,
+            flush_pending: false,
             symlinks: Vec::new(),
             fd_name: None,
             trigger_limit: TriggerLimit::new(20),
@@ -255,6 +258,7 @@ impl Socket {
                 }
             }
             "Writable" => self.writable = flag(value)?,
+            "FlushPending" => self.flush_pending = flag(value)?,
             "RemoveOnStop" => self.remove_on_stop = flag(value)?,
             "Symlinks" => super::list(&mut self.symlinks, value, scope)?,
             "FileDescriptorName" => self.fd_name = Some(scope.expand(value)?),
@@ -273,7 +277,6 @@ impl Socket {
             "AcceptFileDescriptors"
             | "Broadcast"
             | "DeferAcceptSec"
-            | "FlushPending"
             | "IPTOS"
             | "IPTTL"
             | "KeepAliveIntervalSec"
