@@ -31,7 +31,7 @@ use super::{
 use crate::{
     block::{
         pages::{Lookup, Pages},
-        Completion,
+        Completion, SECTOR_SIZE,
     },
     cgroup::memory::Account,
     sched,
@@ -667,6 +667,11 @@ impl Inode for Node {
             stat.stx_mask |= flags::STATX_BTIME;
             stat.stx_btime.tv_sec = time.tv_sec;
             stat.stx_btime.tv_nsec = time.tv_nsec as u32;
+        }
+        if mask & flags::STATX_DIOALIGN != 0 && raw.kind == Kind::File {
+            stat.stx_mask |= flags::STATX_DIOALIGN;
+            stat.stx_dio_mem_align = SECTOR_SIZE as u32;
+            stat.stx_dio_offset_align = self.shared.device.disk.logical();
         }
     }
 

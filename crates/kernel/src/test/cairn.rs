@@ -7,11 +7,11 @@ use core::{
     time::Duration,
 };
 
-use abi::{Errno, FallocFlags, Timespec};
+use abi::{Errno, FallocFlags, Pod, Statx, Timespec};
 use cairn::{Device, Volume, BLOCK};
 use vfs::{
-    ahead::Nearby, FileSystem, Inode, NodeKind, RenameMode, SetAttr, TimeSet, TrimRange, WriteAt,
-    PAGE_SIZE,
+    ahead::Nearby, flags::STATX_DIOALIGN, FileSystem, Inode, NodeKind, RenameMode, SetAttr,
+    TimeSet, TrimRange, WriteAt, PAGE_SIZE,
 };
 
 use super::{
@@ -49,6 +49,7 @@ pub(super) const TESTS: &[Test] = &[
     ("synced_during_a_remount", synced_during_a_remount),
     ("bad_data", bad_data),
     ("damage_stops_writers", damage_stops_writers),
+    ("direct_alignment", direct_alignment),
     ("short_of_memory", cairn_short_of_memory),
 ];
 
@@ -1295,6 +1296,27 @@ fn damage_stops_writers() -> TestResult {
     check(
         volume.lookup(cairn::ROOT, b"hurt") == Ok(hurt),
         "a change that failed is on the disk",
+    )
+}
+
+/// `statx` says how direct I/O has to be aligned.
+fn direct_alignment() -> TestResult {
+    let (fs, _disk) = mount(empty()?)?;
+    let root = fs.root();
+    let file = file(&root, b"file", &pattern(1, PAGE_SIZE))?;
+    let told = |inode: &Arc<dyn Inode>| {
+        let mut stat = <Statx as Pod>::zeroed();
+        inode.statx_fields(STATX_DIOALIGN, &mut stat);
+        (
+            stat.stx_mask & STATX_DIOALIGN != 0,
+            stat.stx_dio_mem_align,
+            stat.stx_dio_offset_align,
+        )
+    };
+    let sector = SECTOR_SIZE as u32;
+    check(
+        told(&file) == (true, sector, sector) && told(&root) == (false, 0, 0),
+        "statx tells no alignment of a file, or one of a directory",
     )
 }
 
