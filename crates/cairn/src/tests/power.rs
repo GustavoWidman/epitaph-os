@@ -384,6 +384,43 @@ pub(super) enum Op {
     Checkpoint,
 }
 
+/// Does what `op` says, and nothing if the volume has no room for it.
+fn carry_out(fs: &mut Volume<Sim>, name: u8, op: Op) -> Result<()> {
+    let dir = parent(fs, name)?;
+    let id = || fs.lookup(dir, &[name]);
+    match op {
+        Op::Store => {
+            fs.mkdir(ROOT, b"store")?;
+        }
+        Op::Create(data) => {
+            fs.file(dir, &[name], &data)?;
+        }
+        Op::Append(data) => fs.append(id()?, &data)?,
+        Op::Write(at, data) => fs.write(id()?, at, &data)?,
+        Op::Rename(dest, flags) => fs.rename(dir, &[name], parent(fs, dest)?, &[dest], flags)?,
+        Op::Truncate(size) => fs.truncate(id()?, size)?,
+        Op::Punch(at, len) => fs.punch(id()?, at, len)?,
+        Op::Link(dest) => fs.link(id()?, parent(fs, dest)?, &[dest])?,
+        Op::Note(note) => fs.set_attribute(id()?, b"user.note", note.as_deref())?,
+        Op::Orphan => fs.unlink(dir, &[name], true)?,
+        Op::Release => fs.release(orphans(fs)[0])?,
+        Op::Remove => fs.remove(dir, &[name])?,
+        Op::Sync | Op::Checkpoint => {
+            if matches!(op, Op::Sync) {
+                fs.fsync(ROOT)?;
+            } else {
+                fs.checkpoint()?;
+            }
+            fs.disk.durable = fs.generation();
+            let durable = fs.disk.states.pop().unwrap();
+            fs.disk.states.clear();
+            fs.disk.states.push(durable);
+            fs.disk.cut()?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn step(fs: &mut Volume<Sim>, name: u8, op: Op) -> Result<()> {
     let mut next = fs.disk.states.last().unwrap().clone();
     match &op {
@@ -444,43 +481,15 @@ pub(super) fn step(fs: &mut Volume<Sim>, name: u8, op: Op) -> Result<()> {
         let most = fs.disk.rng.below(32 * BLOCK);
         fs.write_back(fs.disk.durable, from, most)?;
     }
-    let dir = parent(fs, name)?;
-    let id = || fs.lookup(dir, &[name]);
-    match op {
-        Op::Store => {
-            fs.mkdir(ROOT, b"store")?;
-        }
-        Op::Create(data) => {
-            fs.file(dir, &[name], &data)?;
-        }
-        Op::Append(data) => fs.append(id()?, &data)?,
-        Op::Write(at, data) => fs.write(id()?, at, &data)?,
-        Op::Rename(dest, flags) => fs.rename(dir, &[name], parent(fs, dest)?, &[dest], flags)?,
-        Op::Truncate(size) => fs.truncate(id()?, size)?,
-        Op::Punch(at, len) => fs.punch(id()?, at, len)?,
-        Op::Link(dest) => fs.link(id()?, parent(fs, dest)?, &[dest])?,
-        Op::Note(note) => fs.set_attribute(id()?, b"user.note", note.as_deref())?,
-        Op::Orphan => fs.unlink(dir, &[name], true)?,
-        Op::Release => fs.release(orphans(fs)[0])?,
-        Op::Remove => fs.remove(dir, &[name])?,
-        Op::Sync | Op::Checkpoint => {
-            if matches!(op, Op::Sync) {
-                fs.fsync(ROOT)?;
-            } else {
-                fs.checkpoint()?;
-            }
-            fs.disk.durable = fs.generation();
-            let durable = fs.disk.states.pop().unwrap();
-            fs.disk.states.clear();
-            fs.disk.states.push(durable);
-            fs.disk.cut()?;
-        }
+    let done = carry_out(fs, name, op);
+    if done == Err(Error::Full) {
+        fs.disk.states.pop();
     }
     assert!(
         state(fs)? == *fs.disk.states.last().unwrap(),
         "live state diverged"
     );
-    Ok(())
+    done
 }
 
 pub(super) fn volume(seed: u64, blocks: u32, wrap: bool) -> Result<Volume<Sim>> {
@@ -623,6 +632,65 @@ fn run_objects(seed: u64, blocks: u32, resume: bool, ops: usize) -> Result<()> {
     step(&mut fs, b'a', Op::Checkpoint)
 }
 
+/// Random work on a volume that is too small for it. What frees room always
+/// succeeds. Returns how often something else did not.
+fn run_full(seed: u64, blocks: u32, ops: usize) -> Result<usize> {
+    /// Few enough that one record frees all of a file.
+    const MOST: usize = 60 * BLOCK;
+    let mut fs = volume(seed, blocks, false)?;
+    let mut rng = Rng(seed);
+    let mut refused = 0;
+    for _ in 0..ops {
+        let name = b'a' + rng.below(9) as u8;
+        let other = b'a' + rng.below(9) as u8;
+        let last = fs.disk.states.last().unwrap();
+        let op = match (last.data(name), rng.below(14)) {
+            (None, 0..10) => Op::Create(rng.data()),
+            (Some(file), 0..5) => {
+                let data = rng.data();
+                let past = (file.len() + 2 * BLOCK).min(MOST - data.len());
+                let at = rng.below(past);
+                let at = if rng.below(2) == 0 {
+                    at / BLOCK * BLOCK
+                } else {
+                    at
+                };
+                Op::Write(at, data)
+            }
+            (Some(file), 5..7) => Op::Truncate(rng.below(file.len() + 1)),
+            (Some(file), 7..9) if !file.is_empty() => {
+                let at = rng.below(file.len());
+                Op::Punch(at, rng.below(file.len() - at + 1))
+            }
+            (Some(_), 7..9) => Op::Remove,
+            (Some(_), 9) => Op::Orphan,
+            (Some(_), 10) => Op::Rename(other, 0),
+            (_, 0..12) if !last.orphans.is_empty() => Op::Release,
+            (_, 0..13) => Op::Sync,
+            _ => Op::Checkpoint,
+        };
+        let frees = matches!(op, Op::Remove | Op::Orphan | Op::Release);
+        match step(&mut fs, name, op) {
+            Err(Error::Full) if !frees => refused += 1,
+            result => result?,
+        }
+    }
+    step(&mut fs, b'a', Op::Checkpoint)?;
+    Ok(refused)
+}
+
+#[test]
+fn full_volumes_under_power_cuts() -> Result<()> {
+    for (seed, blocks) in [(5, 170), (6, 220)] {
+        let refused = run_full(seed, blocks, 200)?;
+        assert!(
+            refused > 2,
+            "{blocks} blocks were full {refused} times only"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn links_holes_and_orphans_under_power_cuts() -> Result<()> {
     run_objects(3181, 1200, false, 200)?;
@@ -683,6 +751,7 @@ fn power_cut_sweep() -> Result<()> {
             run(seed * 7919 + 1, blocks, wrap, resume, 300)?;
         }
         run_objects(seed * 6007 + 5, 1200, seed % 2 == 0, 300)?;
+        run_full(seed * 5003 + 7, 150 + seed as u32 % 10 * 8, 300)?;
     }
     Ok(())
 }
