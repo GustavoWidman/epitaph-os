@@ -483,7 +483,8 @@ impl Ring {
                 let bytes = action
                     .as_ref()
                     .map_or(0, |action| action.weight(name.op, sqe));
-                let room = Room::take_some(bytes).unwrap_or_else(|err| {
+                let room = (bytes > 0).then(|| self.room(bytes)).transpose();
+                let room = room.unwrap_or_else(|err| {
                     action = Err(err);
                     None
                 });
@@ -580,7 +581,7 @@ impl Ring {
         if drains || self.is_draining() {
             links.shrink_to_fit();
             let bytes = size_of::<Deferred>() as u64 + Entry::bytes(links.len());
-            let Ok(room) = Room::take(bytes) else {
+            let Ok(room) = self.room(bytes) else {
                 return self.fail_for_memory(entry, links);
             };
             {

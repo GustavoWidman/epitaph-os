@@ -13,7 +13,7 @@ use abi::{uring::*, Errno};
 use uring::setup::{at, unread};
 use vfs::PollEvents;
 
-use super::{Result, Ring, Room};
+use super::{Result, Ring, Room, User};
 use crate::{
     poll,
     process::{signal::Restart, work},
@@ -67,12 +67,12 @@ pub(super) struct Completions {
 }
 
 impl Completions {
-    pub fn new() -> Completions {
+    pub fn new(user: &Arc<User>) -> Completions {
         Completions {
             state: IrqSpinLock::new(State {
                 tail: 0,
                 overflow: VecDeque::new(),
-                room: Room(0),
+                room: Room::none(user),
             }),
             tail: AtomicU32::new(0),
             posted: AtomicU64::new(0),
@@ -195,7 +195,7 @@ impl Ring {
 
     fn is_backlog_full(&self, state: &State) -> bool {
         let most = (4 * self.layout.cq_entries as usize).max(16384);
-        !state.overflow.is_empty() && Room::is_short() || state.overflow.len() >= most
+        !state.overflow.is_empty() && self.user.is_short() || state.overflow.len() >= most
     }
 
     /// Posts one of several results of a request, unless the ring is full:

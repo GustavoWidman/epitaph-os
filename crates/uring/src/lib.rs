@@ -16,6 +16,7 @@ pub mod jobs;
 pub mod restrict;
 pub mod setup;
 pub mod slots;
+pub mod stock;
 
 use abi::Errno;
 
