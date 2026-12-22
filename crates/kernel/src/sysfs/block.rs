@@ -87,8 +87,7 @@ const QUEUE: &[File<Disk>] = &[
     File::fixed("chunk_sectors", "0\n"),
     File::fixed("dax", "0\n"),
     File::text("discard_granularity", |disk| {
-        let block = u64::from(disk.logical());
-        line(if disk.features.discard { block } else { 0 })
+        line(disk.discard_granularity().into())
     }),
     File::text("discard_max_bytes", |disk| line(discard_max(disk))),
     File::text("discard_max_hw_bytes", |disk| line(discard_max(disk))),
@@ -100,9 +99,7 @@ const QUEUE: &[File<Disk>] = &[
     File::fixed("iostats", "1\n"),
     File::text("dma_alignment", |_| line(SECTOR_SIZE - 1)),
     File::text("logical_block_size", |disk| line(disk.logical().into())),
-    File::text("max_discard_segments", |disk| {
-        line(disk.features.discard.into())
-    }),
+    File::text("max_discard_segments", |disk| line(disk.discards().into())),
     File::text("max_hw_sectors_kb", |disk| line(largest(disk))),
     File::fixed("max_integrity_segments", "0\n"),
     File::text("max_sectors_kb", |disk| line(largest(disk))),
@@ -152,7 +149,7 @@ fn line(value: u64) -> Result<String> {
 }
 
 fn discard_max(disk: &Disk) -> u64 {
-    match disk.features.discard {
+    match disk.discards() {
         true => disk.limits.max_discard_sectors * SECTOR_SIZE,
         false => 0,
     }

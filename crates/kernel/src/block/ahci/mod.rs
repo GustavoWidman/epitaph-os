@@ -289,6 +289,7 @@ impl Controller {
                     0
                 },
                 max_write_zeroes_sectors: 0,
+                discard_granularity: id.physical,
             },
             driver: Backend::Hardware(Arc::new(driver)),
             stats: Default::default(),

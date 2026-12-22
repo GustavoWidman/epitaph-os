@@ -421,6 +421,7 @@ impl Transport {
                 whole_pages: true,
                 max_discard_sectors: 0,
                 max_write_zeroes_sectors: 0,
+                discard_granularity: 0,
             },
             driver: block::Backend::Hardware(Arc::new(unit)),
             stats: Default::default(),

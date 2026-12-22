@@ -302,6 +302,7 @@ fn add_namespace(
             whole_pages: true,
             max_discard_sectors: u64::from(u32::MAX) << block_shift,
             max_write_zeroes_sectors: 0,
+            discard_granularity: block,
         },
         driver: crate::block::Backend::Hardware(Arc::new(Namespace {
             controller: controller.clone(),

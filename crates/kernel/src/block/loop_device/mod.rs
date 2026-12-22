@@ -26,7 +26,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use cred::Capability;
 use spin::Once;
 use uevent::Action;
-use vfs::{Dev, FileOps, FileType, Inode, OpenFile, PollEvents, Result, Told};
+use vfs::{Dev, FileOps, FileType, Inode, OpenFile, PollEvents, Result, Told, PAGE_SIZE};
 
 use super::{
     file::Users, Backend, BlockDevice, BlockFile, Disk, Features, Limits, Media, MAX_LOGICAL_BLOCK,
@@ -122,6 +122,8 @@ fn add(disks: &mut BTreeMap<u32, Arc<Device>>, number: u32) -> Result<u64> {
             whole_pages: false,
             max_discard_sectors: MAX_ERASE,
             max_write_zeroes_sectors: MAX_ERASE,
+            // As the file under it has it.
+            discard_granularity: 0,
         },
         features: Features {
             flush: true,
@@ -253,6 +255,22 @@ impl Backing {
         }
     }
 
+    /// The smallest range that a discard gives back to what is under the
+    /// disk: a block of the file, which it punches out. A discard on another
+    /// disk zeroes, so that it reads the same, and one that would have to
+    /// write the zeros has none.
+    fn discard_granularity(&self) -> u32 {
+        if let Some(block) = &self.block {
+            let disk = &block.device.disk;
+            return match disk.features.write_zeroes {
+                true => disk.discard_granularity(),
+                false => 0,
+            };
+        }
+        let stats = self.file.path().and_then(|path| path.filesystem().stats());
+        stats.map_or(PAGE_SIZE as u32, |stats| stats.block_size as u32)
+    }
+
     fn alignment(&self) -> Option<u64> {
         match &self.block {
             Some(block) => Some(block.device.disk.logical().into()),
@@ -382,6 +400,7 @@ impl Loop {
         let binding = state.take()?;
         binding.queue.stop();
         self.media.replace(0, SECTOR_SIZE as u32, false);
+        self.media.discard_granularity.store(0, Ordering::Release);
         if let Ok(entry) = self.entry() {
             block(&entry).cache.invalidate();
         }
@@ -417,7 +436,11 @@ impl Loop {
         let flags = backing.info.lo_flags;
         let queue = io::Queue::start()?;
         let sectors = backing.sectors();
+        let granularity = backing.discard_granularity();
         let mut state = self.state.lock();
+        self.media
+            .discard_granularity
+            .store(granularity, Ordering::Release);
         self.media
             .replace(sectors, size, flags & LO_FLAGS_READ_ONLY != 0);
         *state = Some(Binding {

@@ -313,6 +313,8 @@ pub struct BlockLimits {
     /// The most blocks and ranges of an `UNMAP`.
     pub max_unmap: u32,
     pub max_unmap_ranges: u32,
+    /// The blocks an `UNMAP` should cover a multiple of.
+    pub unmap_granularity: u32,
     pub max_write_same: u64,
 }
 
@@ -323,6 +325,7 @@ pub fn block_limits(data: &[u8]) -> BlockLimits {
         max_transfer: field(4),
         max_unmap: field(16),
         max_unmap_ranges: field(20),
+        unmap_granularity: field(24),
         max_write_same: u64_at(body, 32).unwrap_or(0),
     }
 }
