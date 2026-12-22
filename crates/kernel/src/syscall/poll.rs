@@ -124,27 +124,24 @@ fn poll_fds(files: &FdTable, address: u64, count: u64, deadline: Option<Instant>
     }
     let mut bytes = vec![0u8; count as usize * size_of::<Pollfd>()];
     uaccess::copy_from_user(address, &mut bytes)?;
-    let mut fds: Vec<Pollfd> = Pollfd::all_from(&bytes).collect();
     // A negative descriptor is skipped: no events, never ready.
-    let mut targets: Vec<Target> = fds
-        .iter()
-        .filter(|fd| fd.fd >= 0)
-        .map(|fd| Target {
-            file: files.get(fd.fd).ok(),
-            events: PollEvents(u32::from(fd.events as u16)) | ALWAYS | PollEvents::NVAL,
-            revents: PollEvents(0),
-        })
-        .collect();
+    let mut targets: Vec<Target> = Vec::with_capacity(count as usize);
+    let asked = Pollfd::all_from(&bytes).filter(|fd| fd.fd >= 0);
+    targets.extend(asked.map(|fd| Target {
+        file: files.get(fd.fd).ok(),
+        events: PollEvents(u32::from(fd.events as u16)) | ALWAYS | PollEvents::NVAL,
+        revents: PollEvents(0),
+    }));
     let ready = wait(&mut targets, deadline)?;
     let mut results = targets.iter();
-    for fd in &mut fds {
-        fd.revents = if fd.fd < 0 {
-            0
-        } else {
-            results.next().expect("one target per descriptor").revents.0 as i16
+    for entry in bytes.as_chunks_mut::<{ size_of::<Pollfd>() }>().0 {
+        let fd = Pollfd::read_from(entry).expect("a whole entry");
+        let revents = match fd.fd {
+            0.. => results.next().expect("one target per descriptor").revents.0 as i16,
+            _ => 0,
         };
+        entry.copy_from_slice(Pollfd { revents, ..fd }.as_bytes());
     }
-    let bytes: Vec<u8> = fds.iter().flat_map(|fd| fd.as_bytes().to_vec()).collect();
     uaccess::copy_to_user(address, &bytes)?;
     Ok(ready)
 }
