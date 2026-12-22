@@ -779,6 +779,8 @@ A shell script `userspace/tests/services/<name>.sh` is the test `services::<name
 
 `services::credentials` loads credentials by name from the stores in their order of precedence and from the manager's own, renames them, loads a directory tree, lets the last setting of an ID win and falls back to `SetCredential=`. `services::credential_lifetime` changes the source and reads the original credential in a loop while post-start and reload commands run. It checks the stop command and removal of the directory for both `Type=simple` and `Type=exec`.
 
+`services::sync` has a unit write 768 lines at once, to its own output, to syslog and to the journal's native socket. The unit asks for a sync right away and then looks for every line in the journal's files, eight times over.
+
 `services::tmpfiles_race` runs six `systemd-tmpfiles --create` on one configuration of 1200 directories, FIFOs, links and files at once and checks that all succeed.
 
 `services::directories` starts a service with a `RuntimeDirectory=` 200 times while another program of the same user looks for a file in that directory. The program may find nothing there, but must never be refused.

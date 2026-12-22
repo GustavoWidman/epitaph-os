@@ -1,5 +1,5 @@
 //! Keep the same three sockets open across stalls and writer deaths.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::net::{UnixDatagram, UnixStream};
@@ -317,6 +317,64 @@ pub fn open_files(pid: u64, count: u64) -> io::Result<()> {
     let args = [pid, RLIMIT_NOFILE, limits.as_ptr() as u64, 0];
     let set = cases::raw::call(cases::raw::Sys::prlimit64, args);
     set.map(drop).map_err(io::Error::from_raw_os_error)
+}
+
+/// The numbers in `sync-<number>;` in the journal's files.
+fn stored() -> io::Result<BTreeSet<u32>> {
+    let machine = fs::read_to_string("/etc/machine-id")?;
+    let mut found = BTreeSet::new();
+    for file in fs::read_dir(format!("/run/log/journal/{}", machine.trim()))? {
+        let data = fs::read(file?.path())?;
+        let text = String::from_utf8_lossy(&data);
+        for part in text.split("MESSAGE=sync-").skip(1) {
+            let number = part.split(';').next().unwrap_or_default();
+            found.extend(number.parse::<u32>());
+        }
+    }
+    Ok(found)
+}
+
+/// Writes a burst to the unit's own output and to both sockets, asks for a
+/// sync right away and looks for every line in the files. The manager takes
+/// 64 datagrams of a socket at a time, so it can be behind when the call comes.
+pub fn sync() -> io::Result<()> {
+    const BURST: u32 = 256;
+    let native = UnixDatagram::unbound()?;
+    native.connect("/run/systemd/journal/socket")?;
+    let syslog = UnixDatagram::unbound()?;
+    syslog.connect("/dev/log")?;
+    for round in 0..8 {
+        let first = round * 3 * BURST;
+        let written = first + 3 * BURST;
+        let packets = |number: u32, start: &str| -> Vec<String> {
+            let numbers = (first + number..written).step_by(3);
+            numbers.map(|n| format!("{start}sync-{n};\n")).collect()
+        };
+        let lines = packets(0, "").concat();
+        let send = |socket: &UnixDatagram, packets: Vec<String>| {
+            let mut sent = packets.iter().map(|packet| socket.send(packet.as_bytes()));
+            sent.all(|sent| sent.is_ok())
+        };
+        // All at once, or the manager keeps up.
+        let sent = std::thread::scope(|scope| {
+            let syslog = scope.spawn(|| send(&syslog, packets(1, "<14>test: ")));
+            let native = scope.spawn(|| send(&native, packets(2, "MESSAGE=")));
+            let output = io::stdout().write_all(lines.as_bytes());
+            syslog.join().unwrap() && native.join().unwrap() && output.is_ok()
+        });
+        assert!(sent);
+        let mut link = UnixStream::connect("/run/systemd/journal/io.systemd.journal")?;
+        link.write_all(
+            b"{\"method\":\"io.systemd.Journal.Synchronize\",\"parameters\":{\"offline\":true}}\0",
+        )?;
+        let mut reply = String::new();
+        link.read_to_string(&mut reply)?;
+        assert!(reply.contains("\"parameters\":{}"), "round {round}: {reply}");
+        let stored = stored()?;
+        let missing: Vec<u32> = (0..written).filter(|n| !stored.contains(n)).collect();
+        assert!(missing.is_empty(), "round {round} lacks {missing:?}");
+    }
+    Ok(())
 }
 
 pub fn journal_parameters(root: bool) -> io::Result<()> {
