@@ -1737,6 +1737,10 @@ impl systemctl::System for Machine<'_> {
     fn identity(&self) -> &Identity {
         &self.log.identity
     }
+
+    fn unit_of(&self, pid: Pid) -> Option<Name> {
+        cgroups::unit_of(pid)
+    }
 }
 
 /// The first field of /proc/swaps uses the same octal escapes as mountinfo.

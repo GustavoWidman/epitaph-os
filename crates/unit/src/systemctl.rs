@@ -150,6 +150,9 @@ pub struct Usage {
     pub tasks: Option<u64>,
 }
 
+/// The scope that systemd puts itself in.
+const INIT: &str = "init.scope";
+
 /// What the manager's machine knows that its units do not say.
 pub trait System {
     fn usage(&self, unit: &Name) -> Usage;
@@ -163,6 +166,11 @@ pub trait System {
     fn owner(&self, unit: &Name) -> [Option<u32>; 2];
     fn journal(&self) -> Option<&Journal>;
     fn identity(&self) -> &Identity;
+    /// The unit whose control group a process is in.
+    fn unit_of(&self, pid: Pid) -> Option<Name> {
+        let _ = pid;
+        None
+    }
 }
 
 /// The local socket only reaches PID 1. Leave calls to another manager
@@ -774,14 +782,36 @@ impl Query {
 
     /// The units the patterns name, loading those that are not.
     fn units<F: Files>(&self, manager: &mut Manager<F>, reply: &mut Reply) -> Vec<UnitId> {
-        let names = self.names(manager, reply);
+        self.units_of(&self.patterns, manager, None, reply)
+    }
+
+    /// The same for some of the patterns. A `system` knows the unit of a
+    /// process that the manager did not start itself.
+    fn units_of<F: Files>(
+        &self,
+        patterns: &[String],
+        manager: &mut Manager<F>,
+        system: Option<&dyn System>,
+        reply: &mut Reply,
+    ) -> Vec<UnitId> {
+        let names = self.names_of(patterns, manager, system, reply);
         names.iter().map(|name| manager.ask(name)).collect()
     }
 
     /// The names of those units. A pattern stands for units that are loaded.
     fn names<F: Files>(&self, manager: &Manager<F>, reply: &mut Reply) -> Vec<Name> {
+        self.names_of(&self.patterns, manager, None, reply)
+    }
+
+    fn names_of<F: Files>(
+        &self,
+        patterns: &[String],
+        manager: &Manager<F>,
+        system: Option<&dyn System>,
+        reply: &mut Reply,
+    ) -> Vec<Name> {
         let mut names = Vec::new();
-        for pattern in &self.patterns {
+        for pattern in patterns {
             if pattern.contains(['*', '?', '[']) {
                 let known = manager.list().into_iter().map(|info| info.name);
                 names.extend(known.filter(|name| matches(pattern, name.as_str())));
@@ -789,8 +819,10 @@ impl Query {
             }
             // `status` also takes the ID of a process.
             if let Some(pid) = pattern.parse::<Pid>().ok().filter(|pid| *pid > 0) {
-                match manager.owner(pid) {
-                    Some(unit) => names.push(manager.name_of(unit).clone()),
+                let grouped = system.and_then(|system| system.unit_of(pid));
+                let owned = || Some(manager.name_of(manager.owner(pid)?).clone());
+                match grouped.or_else(owned) {
+                    Some(name) => names.push(name),
                     None => {
                         let _ = writeln!(reply.err, "PID {pid} does not belong to any unit.");
                         reply.status = 4;
@@ -1025,23 +1057,84 @@ impl Query {
             );
             return reply;
         }
-        for (index, unit) in self.units(manager, &mut reply).into_iter().enumerate() {
-            if index > 0 {
-                reply.out.push('\n');
-            }
-            self.unit_status(manager, unit, system, &mut reply.out);
-            let status = match (manager.state(unit), &manager.config(unit).load) {
-                (_, Load::NotFound) => {
-                    let name = manager.name_of(unit);
-                    let _ = writeln!(reply.err, "Unit {name} could not be found.");
-                    4
+        let mut shown = false;
+        for pattern in &self.patterns {
+            // PID 1 is this manager, which is no unit of its own.
+            if pattern == "1" || pattern == INIT {
+                if std::mem::replace(&mut shown, true) {
+                    reply.out.push('\n');
                 }
-                (active, _) if active.is_up() || active == Active::Activating => 0,
-                _ => 3,
-            };
-            reply.status = reply.status.max(status);
+                self.manager_status(manager, system, &mut reply.out);
+                continue;
+            }
+            let pattern = std::slice::from_ref(pattern);
+            for unit in self.units_of(pattern, manager, Some(system), &mut reply) {
+                if std::mem::replace(&mut shown, true) {
+                    reply.out.push('\n');
+                }
+                self.unit_status(manager, unit, system, &mut reply.out);
+                let status = match (manager.state(unit), &manager.config(unit).load) {
+                    (_, Load::NotFound) => {
+                        let name = manager.name_of(unit);
+                        let _ = writeln!(reply.err, "Unit {name} could not be found.");
+                        4
+                    }
+                    (active, _) if active.is_up() || active == Active::Activating => 0,
+                    _ => 3,
+                };
+                reply.status = reply.status.max(status);
+            }
         }
         reply
+    }
+
+    fn manager_status<F: Files>(
+        &self,
+        manager: &Manager<F>,
+        system: &dyn System,
+        out: &mut String,
+    ) {
+        let program = system.program(1).unwrap_or("n/a".to_string());
+        let _ = write!(
+            out,
+            "● {INIT} - System and Service Manager\n     \
+             Loaded: loaded\n     \
+             Active: active (running)\n   \
+             Main PID: 1 ({program})\n"
+        );
+        self.log_of(manager, INIT, system, out);
+    }
+
+    /// The last lines of what the journal has of a unit.
+    fn log_of<F: Files>(
+        &self,
+        manager: &Manager<F>,
+        unit: &str,
+        system: &dyn System,
+        out: &mut String,
+    ) {
+        let filter = Filter {
+            units: vec![unit.to_string()],
+            ..Filter::default()
+        };
+        let Some(journal) = system.journal() else {
+            return;
+        };
+        let lines = self.options.lines.unwrap_or(10);
+        let style = Style {
+            local: manager.clocks(),
+            ..Style::default()
+        };
+        let mut log = String::new();
+        for number in journal.tail(&filter, lines)..journal.range().end {
+            let entry = journal.get(number).filter(|entry| filter.admits(entry));
+            if let Some(entry) = entry {
+                Output::Short.print_on(&style, entry, system.identity(), number, &mut log);
+            }
+        }
+        if !log.is_empty() {
+            let _ = write!(out, "\n{log}");
+        }
     }
 
     fn unit_status<F: Files>(
@@ -1182,28 +1275,7 @@ impl Query {
             }
         }
 
-        let filter = Filter {
-            units: vec![info.name.to_string()],
-            ..Filter::default()
-        };
-        let Some(journal) = system.journal() else {
-            return;
-        };
-        let lines = self.options.lines.unwrap_or(10);
-        let style = Style {
-            local: manager.clocks(),
-            ..Style::default()
-        };
-        let mut log = String::new();
-        for number in journal.tail(&filter, lines)..journal.range().end {
-            let entry = journal.get(number).filter(|entry| filter.admits(entry));
-            if let Some(entry) = entry {
-                Output::Short.print_on(&style, entry, system.identity(), number, &mut log);
-            }
-        }
-        if !log.is_empty() {
-            let _ = write!(out, "\n{log}");
-        }
+        self.log_of(manager, info.name.as_str(), system, out);
     }
 }
 
