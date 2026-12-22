@@ -164,3 +164,10 @@ fn forced_twice_asks_nobody_to_end_the_system() {
         assert_eq!(systemctl::immediate(&words(line)), None, "{line}");
     }
 }
+
+#[test]
+fn the_units_of_containers_are_listed_by_systemds_client() {
+    for line in ["-r list-units", "list-units --recursive", "-ar"] {
+        assert!(lacks(&words(line)), "{line}");
+    }
+}
