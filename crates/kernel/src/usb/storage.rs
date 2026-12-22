@@ -6,7 +6,7 @@ use crate::{
     device::{self, What},
     log,
     sched::{self, WaitQueue},
-    sync::IrqSpinLock,
+    sync::{IrqSpinLock, Mutex},
 };
 use ::usb::{
     bulk::{self, Status},
@@ -44,7 +44,8 @@ struct Identified {
 
 pub(super) struct Queue {
     number: u32,
-    ready: IrqSpinLock<Option<Vec<Identified>>>,
+    /// Held while the disks appear and while they go.
+    publishing: Mutex<()>,
     pending: IrqSpinLock<VecDeque<(Lun, Request)>>,
     wake: WaitQueue,
     dev: Arc<Peripheral>,
@@ -66,12 +67,14 @@ impl Driver for Unit {
     }
 }
 impl Queue {
-    // Partition discovery reads through this queue, so publication must
-    // run on the topology thread once the worker can service requests.
-    pub(super) fn publish(&self) {
-        let Some(disks) = self.ready.lock().take() else {
+    /// Partition discovery reads through this queue and takes as long as the
+    /// disk does, so this has a thread of its own: the worker has to answer
+    /// and the topology thread has other devices to see to.
+    fn publish(&self, disks: Vec<Identified>) {
+        let _publishing = self.publishing.lock();
+        if self.dev.gone.load(Ordering::Acquire) {
             return;
-        };
+        }
         let number = self.number;
         let target = device::add(
             Some(&self.on),
@@ -95,9 +98,9 @@ impl Queue {
     }
 
     pub(super) fn remove(&self) {
-        // A disk awaiting publication holds a reference to this queue.
-        let _ = self.ready.lock().take();
         self.wake.wake_all();
+        // The device is gone, so whoever reads its partitions soon fails.
+        let _publishing = self.publishing.lock();
         // Block devices and partitions leave before the SCSI hierarchy.
         let prefix = format!("{}/", self.on.path);
         for entry in device::all().into_iter().rev() {
@@ -139,14 +142,10 @@ impl Queue {
                 Err(why) => log!(Warning, "Epitaph USB LUN {lun}: {why}"),
             }
         }
-        {
-            let mut ready = self.ready.lock();
-            if self.dev.gone.load(Ordering::Acquire) {
-                return;
-            }
-            *ready = Some(disks);
+        let queue = self.clone();
+        if sched::spawn("usb-disks", move || queue.publish(disks)).is_err() {
+            log!(Error, "Epitaph USB: no thread to look at the disks");
         }
-        super::changed();
         let mut lost = [false; 16];
         while let Some((lun, request)) = self.wake.wait_until(|| {
             let mut pending = self.pending.lock();
@@ -461,7 +460,7 @@ pub(super) fn attach(
     let host = device::add(Some(on), format!("host{number}"), What::ScsiHost);
     let queue = Arc::new(Queue {
         number,
-        ready: IrqSpinLock::new(None),
+        publishing: Mutex::new(()),
         pending: IrqSpinLock::new(VecDeque::new()),
         wake: WaitQueue::new(),
         dev: dev.clone(),
