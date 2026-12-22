@@ -3533,7 +3533,7 @@ impl Node {
         }
         let raw = {
             let mut fs = self.shared.fs.write();
-            fs.truncate(self.ino, size, now).map(|raw| {
+            fs.truncate_from(self.ino, old, size, now).map(|raw| {
                 // A same-length notification usually changes only times.
                 // Still truncate to drop KEEP_SIZE extents past EOF, and
                 // compare the on-disk size too: cached writes may have

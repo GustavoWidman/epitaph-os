@@ -560,6 +560,30 @@ fn deep_extent_trees_grow_and_shrink() {
     rig.finish();
 }
 
+/// Blocks reserved past the end go when a file is cut to where programs see
+/// it end, though the disk has not heard of what they wrote.
+#[test]
+fn blocks_past_an_end_the_disk_does_not_know_go() {
+    let mut rig = Rig::mount(ext4_image(16 * MIB, &[]));
+    let ino = rig.create(ROOT, b"reserved", NodeKind::Regular).unwrap();
+    let kib = |n: u64| n * 1024;
+    let sectors = |bytes: u64| bytes / 512;
+    let now = rw::at(5);
+    let inode = rig.fs.fallocate(ino, 0, kib(256), true, now).unwrap();
+    assert_eq!((inode.size, inode.blocks), (0, sectors(kib(256))));
+    // Programs see 128 KiB that wait in memory: a growth keeps the rest.
+    let grown = rig.fs.truncate_from(ino, kib(128), kib(192), now).unwrap();
+    assert_eq!(grown.blocks, sectors(kib(256)));
+    let ino = rig.create(ROOT, b"cut", NodeKind::Regular).unwrap();
+    rig.fs.fallocate(ino, 0, kib(256), true, now).unwrap();
+    let same = rig.fs.truncate_from(ino, kib(128), kib(128), now).unwrap();
+    assert_eq!((same.size, same.blocks), (kib(128), sectors(kib(128))));
+    let ino = rig.create(ROOT, b"shorter", NodeKind::Regular).unwrap();
+    rig.fs.fallocate(ino, 0, kib(256), true, now).unwrap();
+    let less = rig.fs.truncate_from(ino, kib(128), kib(64), now).unwrap();
+    assert_eq!((less.size, less.blocks), (kib(64), sectors(kib(64))));
+}
+
 /// The images the crafting builder lays out, which carry no journal, take
 /// changes as well as mke2fs's do.
 #[test]

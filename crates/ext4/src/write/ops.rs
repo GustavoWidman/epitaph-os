@@ -607,17 +607,30 @@ impl<S: BlockSource> Filesystem<S> {
     /// past the new end, a growth leaves a hole. Sets `mtime` and `ctime`.
     /// The caller zeroes the rest of the last block in the file's data.
     pub fn truncate(&mut self, ino: u32, size: u64, now: Time) -> Result<Inode, Error> {
+        self.truncate_from(ino, 0, size, now)
+    }
+
+    /// Like [`Filesystem::truncate`], for a file that programs see `old`
+    /// bytes of, which may be more than the disk knows of while writes wait
+    /// in memory: whether the file shrinks goes by the larger size.
+    pub fn truncate_from(
+        &mut self,
+        ino: u32,
+        old: u64,
+        size: u64,
+        now: Time,
+    ) -> Result<Inode, Error> {
         self.state()?;
         self.stamp(now)?;
         let mut inode = self.load_to_change(ino)?;
-        self.truncate_inode(&mut inode, size)?;
+        self.truncate_inode(&mut inode, old, size)?;
         inode.mtime = now;
         inode.ctime = now;
         self.write_inode(&inode)?;
         Ok(inode)
     }
 
-    fn truncate_inode(&mut self, inode: &mut Inode, size: u64) -> Result<(), Error> {
+    fn truncate_inode(&mut self, inode: &mut Inode, old: u64, size: u64) -> Result<(), Error> {
         let bs = self.sb.block_size as u64;
         if size.div_ceil(bs) > LOGICAL_LIMIT {
             return Err(Error::FileTooBig);
@@ -636,7 +649,7 @@ impl<S: BlockSource> Filesystem<S> {
         }
         // Like Linux, a size no larger than the file's also drops blocks
         // past it, such as `fallocate` with `KEEP_SIZE` left there.
-        if size <= inode.size && self.has_data_blocks(inode) {
+        if size <= old.max(inode.size) && self.has_data_blocks(inode) {
             self.remove_extents(inode, size.div_ceil(bs), LOGICAL_LIMIT)?;
         }
         inode.size = size;
@@ -1251,7 +1264,7 @@ impl<S: BlockDevice> Filesystem<S> {
     fn cut_to_size(&mut self, ino: u32) -> Result<(), Error> {
         let mut inode = self.load_to_change(ino)?;
         let size = inode.size;
-        self.truncate_inode(&mut inode, size)?;
+        self.truncate_inode(&mut inode, 0, size)?;
         inode.dtime = 0;
         self.write_inode(&inode)
     }
