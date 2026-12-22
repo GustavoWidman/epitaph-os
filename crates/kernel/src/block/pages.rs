@@ -375,23 +375,22 @@ impl Drop for Pages {
 }
 
 /// The slot at `index` once a finished read in it has settled: ready, or
-/// gone if the read failed.
+/// gone if the read failed. Looks once whether it is over, as it may end at
+/// any moment: a second look could take one that failed for a page.
 fn settled(slots: &mut PageMap<Slot>, index: u64) -> Option<&mut Slot> {
-    let failed = match slots.get_mut(index)? {
-        Slot::Loading(load) => load.done.is_done() && !load.done.succeeded(),
-        Slot::Ready(..) => false,
+    let slot = slots.get_mut(index)?;
+    let read = match slot {
+        Slot::Loading(load) if load.done.is_done() => {
+            load.done.succeeded().then(|| load.page.clone())
+        }
+        _ => return slots.get_mut(index),
     };
-    if failed {
+    let Some(page) = read else {
         slots.remove(index);
         return None;
-    }
-    let slot = slots.get_mut(index)?;
-    if let Slot::Loading(load) = slot {
-        if load.done.is_done() {
-            *slot = Slot::Ready(load.page.clone(), true);
-        }
-    }
-    Some(slot)
+    };
+    *slot = Slot::Ready(page, true);
+    slots.get_mut(index)
 }
 
 fn frame_of(page: &Page) -> PhysAddr {
