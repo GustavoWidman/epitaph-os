@@ -1078,6 +1078,7 @@ fn set_panic_timeout(text: &[u8]) -> vfs::Result<()> {
 }
 
 fn set_trial(text: &[u8]) -> vfs::Result<()> {
+    process::require(Capability::SysAdmin)?;
     trial::set(number(text)?);
     Ok(())
 }

@@ -495,6 +495,13 @@ fn refused() {
     });
 }
 
+/// Settings that take `CAP_SYS_ADMIN` outside every namespace. Linux has some
+/// of them.
+const ADMINISTRATOR: &[&str] = &[
+    "/proc/sys/kernel/dmesg_restrict",
+    "/proc/sys/kernel/epitaph_trial",
+];
+
 /// Each user of a namespace may make as many as its administrator says.
 fn limits() {
     let limit = |kind: &str| format!("/proc/sys/user/max_{kind}_namespaces");
@@ -531,12 +538,27 @@ fn limits() {
     isolated(|| {
         // The capabilities of another user change no setting of the host's.
         become_user_with(1000, 100, &[], all_caps());
-        let refused = fs::write("/proc/sys/vm/overcommit_memory", "0");
-        expect(errno(refused), Some(EACCES), "a setting of the host's");
+        for setting in ["/proc/sys/vm/overcommit_memory"]
+            .iter()
+            .chain(ADMINISTRATOR)
+        {
+            if fs::exists(setting).unwrap_or(false) {
+                expect(errno(fs::write(setting, "0")), Some(EACCES), setting);
+            }
+        }
         must(
             fs::write(limit("user"), "100000"),
             "a limit, with the capability",
         );
+    });
+    isolated(|| {
+        // Nor does its root, even as the user who is root outside.
+        root();
+        for setting in ADMINISTRATOR {
+            if fs::exists(setting).unwrap_or(false) {
+                expect(errno(fs::write(setting, "0")), Some(EPERM), setting);
+            }
+        }
     });
 }
 
