@@ -529,6 +529,28 @@ pub fn restore_file_limit() -> io::Result<()> {
     GIVEN_FILES.get().map_or(Ok(()), set_file_limit)
 }
 
+/// The number of the mount that `path` leads into.
+pub fn mount_id(path: &CStr) -> Option<u64> {
+    const MOUNT: u32 = 0x1000;
+    let mut stat = MaybeUninit::<abi::Statx>::zeroed();
+    // SAFETY: statx writes a complete fixed-size struct on success.
+    unsafe {
+        if libc::syscall(
+            libc::SYS_statx,
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            0,
+            MOUNT,
+            stat.as_mut_ptr(),
+        ) != 0
+        {
+            return None;
+        }
+        let stat = stat.assume_init();
+        (stat.stx_mask & MOUNT != 0).then_some(stat.stx_mnt_id)
+    }
+}
+
 /// The shell pattern's matches in the filesystem, sorted.
 pub fn glob(pattern: &str) -> Vec<String> {
     let pattern = c_string(pattern);

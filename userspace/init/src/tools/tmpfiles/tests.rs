@@ -60,6 +60,99 @@ fn prepare(root: &Path, system: &Path, plan: &serde_json::Value) {
     fs::write(root.join("dev/net/tun"), "").unwrap();
 }
 
+/// Runs lines of `tmpfiles.d` as at boot, on a directory of its own. Returns
+/// the problems.
+fn apply(root: &Path, lines: &str) -> Vec<String> {
+    let files = [("test.conf".to_string(), lines.to_string())];
+    let (mut items, mut problems) = tmpfiles::parse_as(&files, &host(), None);
+    assert_eq!(problems, [""; 0]);
+    boot_at(&mut items, &host(), root, &mut problems);
+    problems
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let name = format!("epitaph-tmpfiles-{name}-{}", std::process::id());
+    let root = std::env::temp_dir().join(name);
+    fs::create_dir(&root).unwrap();
+    root
+}
+
+/// Directories of which the second lets nobody but root remove its file.
+fn guarded(root: &Path) {
+    for name in ["t/1", "t/2", "t/3"] {
+        fs::create_dir_all(root.join(name)).unwrap();
+        fs::write(root.join(name).join("file"), "").unwrap();
+    }
+    fs::set_permissions(root.join("t/2"), Permissions::from_mode(0o500)).unwrap();
+}
+
+fn left(directory: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn what_cannot_be_removed_keeps_nothing_else() {
+    if sys::ids().0 == 0 {
+        eprintln!("skipped: nothing keeps root from removing a file");
+        return;
+    }
+    for rule in ["R /t/*", "D /t"] {
+        let root = scratch("guarded");
+        guarded(&root);
+        assert_eq!(apply(&root, rule).len(), 1, "{rule}");
+        assert_eq!(left(&root.join("t")), ["2"], "{rule}");
+        fs::set_permissions(root.join("t/2"), Permissions::from_mode(0o700)).unwrap();
+        held::remove(&root).unwrap();
+    }
+}
+
+#[test]
+fn removing_leaves_what_other_lines_are_about() {
+    let root = scratch("claimed");
+    for name in ["t/a", "t/x/below", "t/y"] {
+        fs::create_dir_all(root.join(name)).unwrap();
+        fs::write(root.join(name).join("file"), "").unwrap();
+    }
+    let sticky = root.join("t/sticky");
+    fs::write(&sticky, "").unwrap();
+    fs::set_permissions(&sticky, Permissions::from_mode(0o1644)).unwrap();
+    let _live = std::os::unix::net::UnixListener::bind(root.join("t/live")).unwrap();
+    drop(std::os::unix::net::UnixListener::bind(root.join("t/dead")).unwrap());
+    let problems = apply(&root, "D /t\nx /t/x\nX /t/y\n");
+    assert_eq!(problems, [""; 0]);
+    assert_eq!(left(&root.join("t")), ["live", "sticky", "x", "y"]);
+    assert_eq!(left(&root.join("t/x")), ["below", "file"]);
+    assert_eq!(left(&root.join("t/y")), [""; 0]);
+    held::remove(&root).unwrap();
+}
+
+#[test]
+fn cleaning_can_keep_the_first_level() {
+    let root = scratch("level");
+    fs::create_dir_all(root.join("t/a/b")).unwrap();
+    for name in ["t/file", "t/a/file", "t/a/b/file"] {
+        fs::write(root.join(name), "").unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(1100));
+    let line = format!("d {}/t - - - ~0\n", root.display());
+    let (items, problems) = tmpfiles::parse_as(&[(String::new(), line)], &host(), None);
+    assert_eq!(problems, [""; 0]);
+    let mut run = Run {
+        items: &items,
+        users: HashMap::new(),
+        groups: HashMap::new(),
+    };
+    run.step(&items[0], Step::Clean, false).unwrap();
+    assert_eq!(left(&root.join("t")), ["a", "file"]);
+    assert_eq!(left(&root.join("t/a")), [""; 0]);
+    held::remove(&root).unwrap();
+}
+
 #[test]
 fn compiled_tmpfiles() {
     let Some(systems) = std::env::var_os("NIXOS_TMPFILES") else {
