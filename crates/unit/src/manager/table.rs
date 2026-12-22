@@ -29,12 +29,15 @@ const _: () = assert!(usize::BITS == 64, "an ID holds two numbers of 32 bits");
 
 struct Slot {
     generation: u32,
-    entry: Option<Entry>,
+    entry: Option<Box<Entry>>,
 }
 
 pub(super) struct Table {
     slots: Vec<Slot>,
     vacant: Vec<u32>,
+    /// The slots with a unit, in order. The manager goes through all units at
+    /// every event, and there may have been many more once.
+    taken: Vec<u32>,
     /// What an ID without a unit leads to.
     gone: Entry,
 }
@@ -46,6 +49,7 @@ impl Table {
         Table {
             slots: Vec::new(),
             vacant: Vec::new(),
+            taken: Vec::new(),
             gone: Entry::new(unit),
         }
     }
@@ -59,7 +63,10 @@ impl Table {
             (self.slots.len() - 1) as u32
         });
         let place = &mut self.slots[slot as usize];
-        place.entry = Some(entry);
+        place.entry = Some(Box::new(entry));
+        if let Err(at) = self.taken.binary_search(&slot) {
+            self.taken.insert(at, slot);
+        }
         id(slot, place.generation)
     }
 
@@ -69,6 +76,9 @@ impl Table {
         };
         if held.generation != generation(id) || held.entry.take().is_none() {
             return;
+        }
+        if let Ok(at) = self.taken.binary_search(&slot(id)) {
+            self.taken.remove(at);
         }
         // A slot without another generation to give stays empty.
         if let Some(next) = held.generation.checked_add(1) {
@@ -80,18 +90,19 @@ impl Table {
     pub fn get(&self, id: UnitId) -> Option<&Entry> {
         let held = self.slots.get(slot(id) as usize)?;
         held.entry
-            .as_ref()
+            .as_deref()
             .filter(|_| held.generation == generation(id))
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (UnitId, &Entry)> {
-        self.slots.iter().enumerate().filter_map(|(slot, held)| {
-            Some((id(slot as u32, held.generation), held.entry.as_ref()?))
+        self.taken.iter().filter_map(|&slot| {
+            let held = &self.slots[slot as usize];
+            Some((id(slot, held.generation), held.entry.as_deref()?))
         })
     }
 
     pub fn values(&self) -> impl Iterator<Item = &Entry> {
-        self.slots.iter().filter_map(|slot| slot.entry.as_ref())
+        self.iter().map(|(_, entry)| entry)
     }
 
     /// The units there are, for a loop that changes them.
@@ -148,6 +159,21 @@ mod tests {
         assert_eq!(table[new].unit.name.as_str(), "new.service");
         assert_eq!(table[kept].unit.name.as_str(), "kept.service");
         assert_eq!(table.ids(), [kept, new]);
+    }
+
+    #[test]
+    fn units_that_went_cost_nothing_to_go_past() {
+        let mut table = Table::new();
+        let ids: Vec<_> = (0..1000)
+            .map(|_| table.insert(entry("a.service")))
+            .collect();
+        for &id in &ids[..999] {
+            table.remove(id);
+        }
+        assert_eq!(table.taken.len(), 1);
+        assert_eq!(table.ids(), ids[999..]);
+        // An empty slot is all that is left of each.
+        assert!(size_of::<Slot>() <= 16);
     }
 
     #[test]
