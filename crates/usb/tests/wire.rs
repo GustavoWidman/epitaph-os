@@ -46,6 +46,27 @@ fn link_and_event_cycles() {
     }
 }
 #[test]
+fn a_cancelled_command_does_nothing() {
+    let memory = Ram(std::array::from_fn(|_| Cell::new(0)));
+    let mut commands = Producer::new(4096, 8).unwrap();
+    let mut controller = Cursor::new(8).unwrap();
+    // Both values of the cycle bit.
+    for slot in 1..20 {
+        let address = Trb::command(trb::ADDRESS_DEVICE, slot, 0, 0x8000);
+        commands
+            .submit(&memory, &[address])
+            .unwrap()
+            .cancel(&memory);
+        let disable = Trb::command(trb::DISABLE_SLOT, slot, 0, 0);
+        commands.submit(&memory, &[disable]).unwrap();
+        let first = controller.consume(&memory, 4096).unwrap();
+        assert_eq!((first.kind(), first.pointer), (trb::NO_OP_COMMAND, 0));
+        let second = controller.consume(&memory, 4096).unwrap();
+        assert_eq!((second.kind(), second.slot()), (trb::DISABLE_SLOT, slot));
+        assert!(controller.consume(&memory, 4096).is_none());
+    }
+}
+#[test]
 fn contexts_and_boundaries() {
     for wide in [true, false] {
         let m = Ram(std::array::from_fn(|_| Cell::new(0)));
