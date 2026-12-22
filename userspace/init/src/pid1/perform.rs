@@ -42,7 +42,8 @@ impl Init {
             Action::UnitNew(_)
             | Action::UnitChanged(_)
             | Action::Reloading(_)
-            | Action::UnitFilesChanged => self.broadcast(&action, None),
+            | Action::UnitFilesChanged
+            | Action::StartupFinished => self.broadcast(&action, None),
             Action::ManagedOomUpdate(unit) => self.notify_managed_oom(unit),
             Action::ReadMounts => self.events.push_back(Event::Mounts(self.mounts.whole())),
             Action::WriteUnit(file) => {

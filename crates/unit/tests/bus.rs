@@ -620,11 +620,26 @@ fn the_manager_knows_when_the_boot_ended() {
     world.start("a.service");
     world.pass(2.);
     assert_eq!(times(&world, "Finish"), known(Clock::default()));
+    let state = |world: &World| world.manager.system_state();
+    assert_eq!(state(&world), "starting");
+    assert!(world.startup.is_empty());
     world.exit("a.service", Exit::SUCCESS);
     let finish = world.clock;
+    assert_eq!(state(&world), "running");
+    // `systemctl is-system-running --wait` waits for the signal if the system
+    // still starts, so a later job, which brings none, must not look like it.
     world.start("a.service");
     world.pass(1.);
+    assert_eq!(state(&world), "running");
     world.exit("a.service", Exit::SUCCESS);
+    let [signal] = &world.startup[..] else {
+        panic!("{:?}", world.startup);
+    };
+    let member = signal.header.field(dbus::field::MEMBER);
+    assert_eq!(member, Some(&string("StartupFinished")));
+    let userspace = finish.monotonic - at(3).monotonic;
+    let spans = [0, 0, SEC, 2 * SEC, userspace, finish.monotonic];
+    assert_eq!(signal.body, spans.map(U64));
     for (name, clock) in [
         (
             "Kernel",

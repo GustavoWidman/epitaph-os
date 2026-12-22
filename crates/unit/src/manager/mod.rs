@@ -255,6 +255,8 @@ pub enum Action {
     Reloading(bool),
     /// The links or files of units are others than before.
     UnitFilesChanged,
+    /// The first moment without a job.
+    StartupFinished,
     /// Answered by [`Event::Spawned`] or [`Event::OneshotFinished`].
     Spawn(Box<Spawn>),
     /// Move existing processes. A scope start waits for Adopted, an explicit
@@ -978,6 +980,7 @@ impl<F: Files> Manager<F> {
         self.collect();
         if self.boot.finish == Clock::default() && self.last_job != 0 && self.jobs.is_empty() {
             self.boot.finish = clock;
+            self.actions.push(Action::StartupFinished);
         }
         self.follow_startup();
         let actions = std::mem::take(&mut self.actions);
