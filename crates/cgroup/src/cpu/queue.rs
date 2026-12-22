@@ -62,7 +62,7 @@ pub struct Share {
     shares: AtomicU32,
     runnable: AtomicU64,
     /// The busy ones of them.
-    busy: AtomicU64,
+    pub(super) busy: AtomicU64,
 }
 
 impl Share {
@@ -87,7 +87,7 @@ impl Share {
 
     /// What the group weighs on a CPU that has `here` of its `tasks`, as a
     /// fraction.
-    fn part(&self, here: u64, tasks: &AtomicU64) -> (u64, u64) {
+    pub(super) fn part(&self, here: u64, tasks: &AtomicU64) -> (u64, u64) {
         let shares = u64::from(self.shares.load(Ordering::Relaxed));
         let all = tasks.load(Ordering::Relaxed).max(here);
         match all == here {
@@ -121,6 +121,12 @@ struct Node<G, T> {
     own_busy: u64,
     /// What the tasks here and below weigh that are.
     busy: u64,
+    /// Where the group is in [`RunQueue::busy`], if any are.
+    busy_at: usize,
+    /// What the group weighed here when that was last counted, and those
+    /// directly below together.
+    counted: u64,
+    below_counted: u64,
     /// The groups directly below with waiting tasks.
     below: Vec<usize>,
     /// Where the group is among those it competes with.
@@ -145,6 +151,9 @@ impl<G, T: Task> Node<G, T> {
             waiting: 0,
             own_busy: 0,
             busy: 0,
+            busy_at: 0,
+            counted: 0,
+            below_counted: 0,
             below: Vec::new(),
             position: 0,
             timeline,
@@ -166,6 +175,10 @@ impl<G, T: Task> Node<G, T> {
 /// The unit of [`RunQueue::load`] for each share.
 const LOAD_UNIT: u64 = 1 << 10;
 
+/// How many groups one look at the load takes in at most, as the caller has
+/// interrupts masked. With more on a CPU, the next look goes on with others.
+const GROUPS_AT_ONCE: usize = 64;
+
 /// The number of the next timeline that a group gets. Those before it are for
 /// the tops of the queues.
 static NEXT_TIMELINE: AtomicU64 = AtomicU64::new(1 << 32);
@@ -177,6 +190,12 @@ pub struct RunQueue<G, T> {
     top: Node<G, T>,
     groups: Vec<Option<Node<G, T>>>,
     places: BTreeMap<Id, usize>,
+    /// The groups with busy tasks, in no order.
+    busy: Vec<usize>,
+    /// How many of those were counted anew, and how many were looked through
+    /// for a task to move.
+    counted: usize,
+    looked: usize,
 }
 
 impl<G: Group, T: Task> RunQueue<G, T> {
@@ -186,6 +205,9 @@ impl<G: Group, T: Task> RunQueue<G, T> {
             top: Node::new(None, None, 0, number as u64),
             groups: Vec::new(),
             places: BTreeMap::new(),
+            busy: Vec::new(),
+            counted: 0,
+            looked: 0,
         }
     }
 
@@ -282,8 +304,10 @@ impl<G: Group, T: Task> RunQueue<G, T> {
         node.own_busy = count(node.own_busy);
         loop {
             let node = self.node_mut(at);
+            let was_busy = node.busy > 0;
             node.busy = count(node.busy);
-            let Some(group) = &node.group else {
+            let is_busy = node.busy > 0;
+            let (Some(group), Some(here)) = (&node.group, at) else {
                 return;
             };
             match is {
@@ -291,7 +315,35 @@ impl<G: Group, T: Task> RunQueue<G, T> {
                 false => group.share().busy.fetch_sub(shares, Ordering::Relaxed),
             };
             at = node.above;
+            if is_busy != was_busy {
+                self.set_busy(here, is_busy);
+            }
+            self.count_weight(here);
         }
+    }
+
+    /// Adds the group at `at` to those with busy tasks, or takes it out.
+    fn set_busy(&mut self, at: usize, is: bool) {
+        if is {
+            self.node_mut(Some(at)).busy_at = self.busy.len();
+            self.busy.push(at);
+            return;
+        }
+        let place = self.node(Some(at)).busy_at;
+        self.busy.swap_remove(place);
+        if let Some(&moved) = self.busy.get(place) {
+            self.node_mut(Some(moved)).busy_at = place;
+        }
+    }
+
+    /// Counts what the group at `at` weighs here now in what is above it.
+    fn count_weight(&mut self, at: usize) {
+        let weight = self.weight(at);
+        let node = self.node_mut(Some(at));
+        let counted = core::mem::replace(&mut node.counted, weight);
+        let above = node.above;
+        let above = self.node_mut(above);
+        above.below_counted = above.below_counted - counted + weight;
     }
 
     /// `task` of `group`, which does not wait, has nothing to run any more,
@@ -541,20 +593,21 @@ impl<G: Group, T: Task> RunQueue<G, T> {
     }
 
     /// What the busy tasks here weigh, those of a group as much as the group
-    /// does here.
-    pub fn load(&self) -> u64 {
+    /// does here. That also changes with its tasks on other CPUs, and is as it
+    /// was at one of the last looks if there are many groups.
+    pub fn load(&mut self) -> u64 {
+        for _ in 0..self.busy.len().min(GROUPS_AT_ONCE) {
+            self.counted = self.counted.wrapping_add(1);
+            let at = self.busy[self.counted % self.busy.len()];
+            self.count_weight(at);
+        }
         self.level(None)
     }
 
     /// What competes at `at` weighs.
     fn level(&self, at: At) -> u64 {
-        let tasks = self.node(at).own_busy * LOAD_UNIT;
-        let groups = self
-            .places
-            .values()
-            .filter(|&&below| self.node(Some(below)).above == at)
-            .map(|&below| self.weight(below));
-        tasks + groups.sum::<u64>()
+        let node = self.node(at);
+        node.own_busy * LOAD_UNIT + node.below_counted
     }
 
     /// What the group at `at` weighs here.
@@ -573,19 +626,27 @@ impl<G: Group, T: Task> RunQueue<G, T> {
         let mut load = u64::from(shares) * LOAD_UNIT;
         while let Some(here) = at {
             let level = u128::from(self.level(at).max(1));
-            load = (u128::from(load) * u128::from(self.weight(here)) / level) as u64;
-            at = self.node(at).above;
+            let node = self.node(Some(here));
+            load = (u128::from(load) * u128::from(node.counted) / level) as u64;
+            at = node.above;
         }
         load
     }
 
     /// Takes the heaviest busy task that waits, `fits` and weighs less than
     /// `load`, of the first few in each group and not the next one if there is
-    /// another. It leaves the queue.
+    /// another. It leaves the queue. With many groups it looks at some of them,
+    /// and at others the next time.
     pub fn take_lighter(&mut self, load: u64, fits: impl Fn(&T) -> bool) -> Option<Arc<T>> {
         const LOOKS_AT: usize = 32;
-        let mut found: Option<(u64, At, usize)> = None;
-        for at in self.all().filter(|&at| !self.node(at).tasks.is_empty()) {
+        let groups = self.busy.len().min(GROUPS_AT_ONCE);
+        let first = self.looked;
+        self.looked = first.wrapping_add(groups);
+        let some = (0..groups).map(|n| first.wrapping_add(n) % self.busy.len());
+        let some = some.map(|place| Some(self.busy[place]));
+        let mut found: Option<((u64, Option<Id>), At, usize)> = None;
+        for at in core::iter::once(None).chain(some) {
+            let id = self.node(at).group.as_ref().map(|group| group.id());
             // Most weigh the same.
             let mut last = None;
             for (place, task) in self.node(at).tasks.iter().take(LOOKS_AT) {
@@ -598,8 +659,9 @@ impl<G: Group, T: Task> RunQueue<G, T> {
                     _ => self.task_load(at, shares),
                 };
                 last = Some((shares, weighs));
-                if weighs < load && found.is_none_or(|(most, ..)| weighs >= most) {
-                    found = Some((weighs, at, place));
+                let rank = (weighs, id);
+                if weighs < load && found.is_none_or(|(most, ..)| rank >= most) {
+                    found = Some((rank, at, place));
                 }
             }
         }

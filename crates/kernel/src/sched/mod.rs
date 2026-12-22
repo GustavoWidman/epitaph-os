@@ -982,14 +982,14 @@ fn balance(cpu: &PerCpu) {
     if cpu.rank().is_realtime() {
         return;
     }
-    let load = |cpu: &PerCpu, sched: &CpuSched| match sched.queue.load() {
+    let load = |cpu: &PerCpu, sched: &mut CpuSched| match sched.queue.load() {
         1.. if cpu.rank().is_realtime() => u64::MAX,
         load => load,
     };
     let own = cpu.sched.lock().queue.load();
     let mut loads = [0; MAX_CPUS];
     for other in percpu::all().filter(|other| other.id != cpu.id) {
-        loads[other.id] = load(other, &other.sched.lock());
+        loads[other.id] = load(other, &mut other.sched.lock());
     }
     loop {
         let busiest = (0..MAX_CPUS).max_by_key(|&id| loads[id]).unwrap_or(0);
@@ -998,7 +998,7 @@ fn balance(cpu: &PerCpu) {
         };
         let (taken, starving) = {
             let mut sched = other.sched.lock();
-            let room = load(other, &sched).saturating_sub(own);
+            let room = load(other, &mut sched).saturating_sub(own);
             let fits = |task: &Task| task.affinity().contains(cpu.id);
             let taken = sched.queue.take_lighter(room, fits);
             sched.show(other);

@@ -1,4 +1,4 @@
-use std::{sync::Arc, vec::Vec};
+use std::{collections::BTreeMap, sync::Arc, vec::Vec};
 
 use abi::Errno;
 
@@ -614,4 +614,143 @@ fn a_task_is_found_in_any_group_without_leaving() {
     }
     assert!(queue.find(|task| task.number == 3).is_none());
     assert_eq!(queue.len(), 3);
+}
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, limit: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 20) % limit
+    }
+
+    fn pick<'a, T>(&mut self, of: &'a [T]) -> &'a T {
+        &of[self.below(of.len() as u64) as usize]
+    }
+}
+
+/// The groups of a tree, each above those that come after it, if at all.
+fn tree(count: u64, random: &mut Random) -> Vec<G> {
+    let mut groups: Vec<G> = Vec::new();
+    for id in 2..count + 2 {
+        let above = match groups.is_empty() || random.below(3) == 0 {
+            true => None,
+            false => Some(random.pick(&groups).clone()),
+        };
+        let weight = 1 + random.below(400) as u32;
+        groups.push(group(id as Id, above.as_ref(), weight));
+    }
+    groups
+}
+
+/// What competes in `group` on a CPU with `tasks`, or at the top, and what
+/// weighs how much of it, worked out from the tasks alone.
+fn level_of(tasks: &[Arc<Task>], groups: &[G], group: Option<&G>) -> u64 {
+    let same = |a: Option<&G>, b: Option<&G>| a.map(|it| it.id) == b.map(|it| it.id);
+    let own = tasks.iter().filter(|it| same(it.group.as_ref(), group));
+    let own: u64 = own.map(|task| u64::from(task.shares)).sum();
+    let below = groups.iter().filter(|it| same(it.above.as_ref(), group));
+    (own << 10) + below.map(|it| weight_of(tasks, it)).sum::<u64>()
+}
+
+fn weight_of(tasks: &[Arc<Task>], group: &G) -> u64 {
+    let is_in = |task: &Arc<Task>| {
+        let mut at = task.group.as_ref();
+        while at.is_some_and(|it| it.id != group.id) {
+            at = at.and_then(|it| it.above.as_ref());
+        }
+        at.is_some()
+    };
+    let here = tasks.iter().filter(|task| is_in(task));
+    let here: u64 = here.map(|task| u64::from(task.shares)).sum();
+    if here == 0 {
+        return 0;
+    }
+    let (shares, parts) = group.share.part(here, &group.share.busy);
+    (shares << 10) / parts
+}
+
+/// What `task`, one of `tasks`, adds to the load.
+fn load_of(tasks: &[Arc<Task>], groups: &[G], task: &Task) -> u64 {
+    let mut load = u64::from(task.shares) << 10;
+    let mut at = task.group.as_ref();
+    while let Some(group) = at {
+        let level = u128::from(level_of(tasks, groups, at).max(1));
+        load = (u128::from(load) * u128::from(weight_of(tasks, group)) / level) as u64;
+        at = group.above.as_ref();
+    }
+    load
+}
+
+#[test]
+fn the_load_is_what_the_tasks_say() {
+    let mut random = Random(0x9e37_79b9_7f4a_7c15);
+    for _ in 0..60 {
+        let groups = tree(12, &mut random);
+        let mut queues = [Queue::new(0), Queue::new(1)];
+        let mut tasks: [Vec<Arc<Task>>; 2] = Default::default();
+        for number in 0..200 {
+            let at = random.below(2) as usize;
+            match random.below(5) {
+                0 | 1 => {
+                    let task = Arc::new(Task {
+                        shares: shares(random.below(40) as i32 - 20),
+                        ..busy(Some(random.pick(&groups)), number)
+                    });
+                    tasks[at].push(task.clone());
+                    add(&mut queues[at], task);
+                }
+                2 => {
+                    let Some(task) = queues[at].steal(|_| true) else {
+                        continue;
+                    };
+                    tasks[at].retain(|it| !Arc::ptr_eq(it, &task));
+                }
+                3 => {
+                    let weight = 1 + random.below(20_000) as u32;
+                    random.pick(&groups).share.set(weight);
+                }
+                _ => {
+                    let load = queues[at].load();
+                    assert_eq!(load, level_of(&tasks[at], &groups, None));
+                    let most = random.below(load + 2);
+                    let loads = tasks[at].iter();
+                    let loads = loads.map(|it| (it.number, load_of(&tasks[at], &groups, it)));
+                    let loads: BTreeMap<_, _> = loads.collect();
+                    let best = loads.values().copied().filter(|&it| it < most).max();
+                    let taken = queues[at].take_lighter(most, |_| true);
+                    assert_eq!(taken.as_ref().map(|it| loads[&it.number]), best);
+                    if let Some(task) = taken {
+                        tasks[at].retain(|it| !Arc::ptr_eq(it, &task));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn many_groups_are_looked_at_in_turn() {
+    let mut random = Random(1);
+    let groups = tree(1000, &mut random);
+    let mut queues = [Queue::new(0), Queue::new(1)];
+    for (number, group) in groups.iter().enumerate() {
+        for queue in &mut queues {
+            add(queue, Arc::new(busy(Some(group), number)));
+        }
+    }
+    let last = |task: &Task| task.number == 777;
+    let mut looks = (0..).take_while(|_| queues[1].take_lighter(u64::MAX, last).is_none());
+    assert!(looks.by_ref().count() <= 1000 / 64);
+    // What changed on the other CPU counts here after as many looks.
+    for _ in 0..=1000 / 64 {
+        queues[0].load();
+    }
+    let numbered = groups.iter().enumerate();
+    let here: Vec<_> = numbered
+        .map(|(number, group)| Arc::new(busy(Some(group), number)))
+        .collect();
+    assert_eq!(queues[0].load(), level_of(&here, &groups, None));
 }
