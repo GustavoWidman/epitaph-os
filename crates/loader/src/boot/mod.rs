@@ -1,6 +1,7 @@
 mod options;
 mod screen;
 mod seed;
+mod smbios;
 
 use core::convert::Infallible;
 use core::slice;
@@ -14,7 +15,7 @@ use uefi::mem::memory_map::{MemoryMap as _, MemoryMapMut as _};
 use uefi::proto::loaded_image::LoadedImage;
 use uefi::proto::media::file::{File, FileAttribute, FileInfo, FileMode, RegularFile};
 use uefi::table::cfg::{ACPI2_GUID, ACPI_GUID};
-use uefi::{println, CStr16, Status};
+use uefi::{println, CStr16, Guid, Status};
 
 use crate::{
     arch,
@@ -54,6 +55,7 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
         None => read_file(arch::INITRAMFS_PATH, initramfs)?.unwrap_or(&[]),
     };
     let rsdp_addr = find_rsdp();
+    let smbios = smbios::copy()?;
     let framebuffer = screen::find();
 
     let mut tables = PageTables::new(gib_blocks)?;
@@ -100,6 +102,11 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
             cmdline_len: cmdline_len as u64,
             seed_phys,
             seed_len: seed_len as u64,
+            smbios_phys: match smbios {
+                [] => 0,
+                bytes => bytes.as_ptr() as u64,
+            },
+            smbios_len: smbios.len() as u64,
             framebuffer,
         });
     }
@@ -247,14 +254,16 @@ fn segment_pages(segment: &LoadSegment<'_>) -> (u64, u64) {
 }
 
 fn find_rsdp() -> u64 {
+    find_table(ACPI2_GUID)
+        .or_else(|| find_table(ACPI_GUID))
+        .unwrap_or(0)
+}
+
+/// Where the firmware's configuration table `guid` is.
+fn find_table(guid: Guid) -> Option<u64> {
     uefi::system::with_config_table(|entries| {
-        let find = |guid| {
-            entries
-                .iter()
-                .find(|entry| entry.guid == guid)
-                .map(|entry| entry.address as u64)
-        };
-        find(ACPI2_GUID).or_else(|| find(ACPI_GUID)).unwrap_or(0)
+        let entry = entries.iter().find(|entry| entry.guid == guid)?;
+        Some(entry.address as u64)
     })
 }
 

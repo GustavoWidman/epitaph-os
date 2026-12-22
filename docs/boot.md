@@ -16,7 +16,7 @@ The image layout is:
 
 `cargo xtask run <arch> --screen` opens a window on the firmware display and selects `console=tty0`. Headless runs select `console=ttyS0,115200` on x86_64 and `console=ttyAMA0` on aarch64. With both the screen and serial port named, the kernel writes to both and the last one supplies `/dev/console`. With neither named it uses the screen if available, otherwise the serial port. See `/proc/consoles` and `/sys/class/tty/console/active` for the devices in use.
 
-An `options` line in `epitaph.conf` is the kernel's command line, which `/proc/cmdline` shows. The loader has room for 3872 characters and ends with an error if there are more, so no option at the end is lost. The kernel takes `panic=` from it, the seconds from a panic to a reset, the options of [its log](architecture.md#the-kernels-log), and `keep_bootcon`, with which every CPU waits until [the serial port](architecture.md#the-serial-ports-output) has sent what it writes. [`epitaph.trial=`](#a-boot-on-trial) sets a time limit on the boot. `/init` of the disk boot's initramfs reads `root=` in it, which names the root partition as a device (`/dev/sda1`), by the GUID of its GPT entry (`PARTUUID=`), or by the UUID or label of its filesystem (`UUID=`, `LABEL=`). `/init` of `cargo xtask run`'s images reads `TERM=` and `terminal=ROWSxCOLUMNS`, the type and the size of the terminal xtask runs on.
+An `options` line in `epitaph.conf` is the kernel's command line, which `/proc/cmdline` shows. The loader has room for 3856 characters and ends with an error if there are more, so no option at the end is lost. The kernel takes `panic=` from it, the seconds from a panic to a reset, the options of [its log](architecture.md#the-kernels-log), and `keep_bootcon`, with which every CPU waits until [the serial port](architecture.md#the-serial-ports-output) has sent what it writes. [`epitaph.trial=`](#a-boot-on-trial) sets a time limit on the boot. `/init` of the disk boot's initramfs reads `root=` in it, which names the root partition as a device (`/dev/sda1`), by the GUID of its GPT entry (`PARTUUID=`), or by the UUID or label of its filesystem (`UUID=`, `LABEL=`). `/init` of `cargo xtask run`'s images reads `TERM=` and `terminal=ROWSxCOLUMNS`, the type and the size of the terminal xtask runs on.
 
 ### A boot on trial
 
@@ -69,12 +69,14 @@ The loader tags its own allocations with OS-loader memory types so the kernel ca
 | --- | --- |
 | `0x8000_0000` | Kernel image |
 | `0x8000_0001` | Page tables built by the loader |
-| `0x8000_0002` | `BootInfo`, the command line, the random seed and the final memory map |
+| `0x8000_0002` | `BootInfo`, the command line, the random seed, the SMBIOS table and the final memory map |
 | `0x8000_0003` | The initramfs, read from `/EFI/epitaph/initramfs-<arch>.cpio` |
 
 `epitaph.initramfs=` names another initramfs. With both options, entries with different kernels fit on one boot volume. A file that an option names has to be there. A missing default initramfs leaves `initrd_phys` and `initrd_len` zero. The kernel reads the archive through the direct map and can hand its frames to the allocator once nothing reads it.
 
 `framebuffer` in `BootInfo` describes the screen that the firmware set up, or is all zero.
+
+`smbios_phys` and `smbios_len` name a copy of what the firmware says of the machine: the SMBIOS entry point, `_SM3_` where there is one and `_SM_` otherwise, padded to 32 bytes, and the table up to its last structure. The firmware's own may be in memory that the kernel gives to programs. Both are zero without a table.
 
 The loader gathers a seed for the kernel's random number generator: 32 bytes from the firmware's `EFI_RNG_PROTOCOL`, and up to 32 that a boot loader before it, such as systemd-boot, left in the `LINUX_EFI_RANDOM_SEED_TABLE` configuration table, which it wipes. The kernel wipes the seed in turn once it is mixed in. `seed_len` is zero when neither is there. OVMF has the protocol on a CPU with RDRAND; edk2 for QEMU's `virt` machine has it with a virtio entropy device. The device tree's `/chosen/rng-seed` is out of reach, since that firmware describes the machine with ACPI and passes on no device tree.
 
