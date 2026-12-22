@@ -10,7 +10,7 @@ use net::{
     bridge::{Origin as Came, Station, Vlans, LAST_VLAN},
     netlink::{
         flags as nlm, group, ifla, ifla_bridge, ifla_brport, kind, nda, AttributeWriter,
-        Attributes, Body, Header, LinkBody, Message, NeighborBody, Writer,
+        Attributes, Body, Header, LinkBody, Message, NeighborBody, Writer, NESTED,
     },
     wire::ethernet::Mac,
 };
@@ -47,9 +47,6 @@ const NUD_PERMANENT: u16 = 0x80;
 /// `RTEXT_FILTER_BRVLAN`, and the same with ranges as two entries.
 const WITH_VLANS: u32 = 1 << 1;
 const WITH_VLAN_RANGES: u32 = 1 << 2;
-
-/// The nesting flag, which tells the settings of a port from its state alone.
-const NESTED: u16 = 0x8000;
 
 /// Writes the VLANs of a port: each, or each run of those that are alike.
 fn vlans(out: &mut AttributeWriter, vlans: &Vlans, ranges: bool) {
@@ -123,6 +120,7 @@ fn message(
         out.u8(ifla::OPERSTATE, link.operational_state());
         out.bytes(ifla::ADDRESS, &interface.mac.0);
         if master.is_some() {
+            // The flag tells the settings of a port from its state alone.
             out.nested(ifla::PROTINFO | NESTED, |out| {
                 info::port_data(out, bridge, &layout, interface);
             });
