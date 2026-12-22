@@ -12,7 +12,7 @@ use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::ops::{BitAnd, BitOr, Deref, Not};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use abi::Errno;
 use cred::UserNs;
@@ -147,6 +147,11 @@ pub(crate) struct Mounted {
     /// The files open for writing through any mount of it, and
     /// [`MountFlags::RDONLY`] if nothing changes through any.
     usage: Usage,
+    /// How many directories were moved out of the part of the filesystem that
+    /// a mount shows, and one for each that is on its way.
+    strays: AtomicUsize,
+    /// Whether a mount shows a part of it alone, or did.
+    shows_part: AtomicBool,
     /// What Landlock has rules for.
     pub(crate) ruled: Arc<Ruled>,
 }
@@ -161,6 +166,8 @@ impl Mounted {
             owner: with.owner,
             source: with.source,
             usage: Usage::new(read_only_flag(with.read_only)),
+            strays: AtomicUsize::new(0),
+            shows_part: AtomicBool::new(false),
             ruled: Arc::default(),
         };
         (Arc::new(mounted), root)
@@ -176,6 +183,30 @@ impl Mounted {
 
     pub(crate) fn read_only(&self) -> bool {
         self.usage.flags().contains(MountFlags::RDONLY) || self.fs.read_only()
+    }
+
+    /// Notes that a mount shows only what is under `top`, before anyone gets
+    /// to it through the mount.
+    fn show_part(&self, top: &Dentry) {
+        self.shows_part.store(true, Ordering::Relaxed);
+        top.set_top();
+        // With the one in `move_directories`.
+        fence(Ordering::SeqCst);
+    }
+
+    /// Has `adopt` give directories their new places, each from the first to
+    /// the second of a pair in `ways`.
+    pub(crate) fn move_directories(&self, ways: &[[&Arc<Dentry>; 2]], adopt: impl FnOnce()) {
+        // Whoever finds one in its new place finds the count, too.
+        self.strays.fetch_add(1, Ordering::Relaxed);
+        adopt();
+        // Nobody who may miss the note of a mount here got to one in its old
+        // place through that mount.
+        fence(Ordering::SeqCst);
+        let leaves = || ways.iter().any(|[from, to]| from.leaves_top(to));
+        if !self.shows_part.load(Ordering::Relaxed) || !leaves() {
+            self.strays.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 
     /// Takes changes again, or stops taking them, which is `EBUSY` with a
@@ -365,6 +396,9 @@ impl Mount {
         flags: MountFlags,
         internal: bool,
     ) -> Arc<Mount> {
+        if !Arc::ptr_eq(&root, &fs.root) {
+            fs.show_part(&root);
+        }
         Arc::new(Mount {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             fs,
@@ -413,7 +447,8 @@ impl Mount {
     /// directory out of it, and `..` must not lead on from there.
     pub(crate) fn directory_above(&self, dentry: &Arc<Dentry>) -> Result<Arc<Dentry>> {
         let above = dentry.parent().unwrap_or_else(|| dentry.clone());
-        match self.is_whole() || above.is_within(&self.root) {
+        let has_strays = || self.fs.strays.load(Ordering::Relaxed) != 0;
+        match self.is_whole() || !has_strays() || above.is_within(&self.root) {
             true => Ok(above),
             false => Err(Errno::ENOENT),
         }

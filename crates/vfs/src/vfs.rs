@@ -1094,9 +1094,21 @@ impl Vfs {
             if let Some(replaced) = replaced {
                 new.dir.dentry.detach(&replaced.dentry);
             }
-            new.dir.dentry.adopt(&source.dentry, new_name);
-            if let Some(exchanged) = exchanged {
-                old.dir.dentry.adopt(&exchanged.dentry, old_name);
+            let (here, there) = (&old.dir.dentry, &new.dir.dentry);
+            let adopt = || {
+                there.adopt(&source.dentry, new_name);
+                if let Some(exchanged) = exchanged {
+                    here.adopt(&exchanged.dentry, old_name);
+                }
+            };
+            let fs = &old.dir.mount.fs;
+            let comes_back = exchanged.is_some() && target_dir;
+            match (source_dir, comes_back) {
+                _ if !moves_dir_across => adopt(),
+                (true, true) => fs.move_directories(&[[here, there], [there, here]], adopt),
+                (true, false) => fs.move_directories(&[[here, there]], adopt),
+                (false, true) => fs.move_directories(&[[there, here]], adopt),
+                (false, false) => adopt(),
             }
         }
         if let Some(replaced) = replaced {
