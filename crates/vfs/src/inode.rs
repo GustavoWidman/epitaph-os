@@ -737,6 +737,19 @@ pub trait Inode: Any + Send + Sync {
         true
     }
 
+    /// Whether only its owner, and who has the rights of one, changes the
+    /// mode, the owner and the times of the file. Not where somebody else
+    /// decides over that.
+    fn heeds_owner(&self) -> bool {
+        true
+    }
+
+    /// Whether the directory was removed, so that it takes no names any more.
+    /// A filesystem whose count of links means something else knows better.
+    fn is_removed(&self) -> bool {
+        self.metadata().nlink == 0
+    }
+
     /// Whether the umask is taken from the permissions of what is made in
     /// the directory. Not where who makes it does so.
     fn heeds_umask(&self) -> bool {

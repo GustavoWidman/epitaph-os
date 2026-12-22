@@ -1196,7 +1196,7 @@ fn opened(mut file: OpenFile, caller: &Caller) -> Arc<OpenFile> {
 /// `ENOENT` for a directory that was removed, which takes no entries any
 /// more.
 fn takes_names(dir: &Path) -> Result<()> {
-    match dir.is_unlinked() || dir.metadata().nlink == 0 {
+    match dir.is_unlinked() || dir.inode().is_removed() {
         true => Err(Errno::ENOENT),
         false => Ok(()),
     }
