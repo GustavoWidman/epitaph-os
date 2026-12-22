@@ -1991,6 +1991,12 @@ impl Connection {
         self.short_end > self.snd_una && self.short_end <= self.snd_max
     }
 
+    /// Whether the short end of what is written may leave behind the full
+    /// segments before it, in one super-segment with them.
+    fn short_may_leave(&self) -> bool {
+        !self.config.cork && !self.hold && (self.config.nodelay || !self.awaits_short())
+    }
+
     fn send_data(&mut self, now: Instant, out: &mut impl Output, force: bool) {
         let can_send_data = matches!(
             self.state,
@@ -2037,9 +2043,12 @@ impl Connection {
                 }
             }
             let mut payload = self.send.payload(self.snd_nxt.since(self.snd_una), length);
-            // A super-segment carries whole segments: a partial one goes
-            // alone, through the checks above.
-            payload.truncate(whole_segments(payload.len(), size));
+            let is_whole = length == unsent && payload.len() == length;
+            if !is_whole || !(fin || force || self.short_may_leave()) {
+                // What is not a full segment goes alone, through the checks
+                // above.
+                payload.truncate(whole_segments(payload.len(), size));
+            }
             let length = payload.len();
             let fin = fin && self.snd_nxt + length == self.snd_end;
             if length == 0 && !fin {
@@ -2055,7 +2064,7 @@ impl Connection {
             let seq = self.snd_nxt;
             self.transmit(now, seq, flags, payload, out);
             self.snd_nxt = seq + length + usize::from(fin);
-            if length > 0 && length < size {
+            if !length.is_multiple_of(size) {
                 self.short_end = self.snd_nxt;
             }
             if length >= size.min(unsent) || fin {
@@ -2917,6 +2926,35 @@ mod tests {
             );
         }
         assert!(taken_back > 10 && kept > 100, "{taken_back} {kept}");
+    }
+
+    #[test]
+    fn a_short_end_travels_with_the_full_segments_before_it() {
+        let config = Config {
+            segment_limit: 65_536,
+            ..Config::default()
+        };
+        let lengths = |tx: &mut Connection, length: usize| {
+            assert_eq!(tx.write(&vec![42; length], false), length);
+            let mut wire = Vec::new();
+            tx.output(Instant(0), &mut wire);
+            let lengths = wire.into_iter().map(|packet| segment(packet).len());
+            lengths.collect::<Vec<_>>()
+        };
+        let (mut tx, _) = connected(config);
+        let (full, length) = (3 * tx.mss(), 3 * tx.mss() + 100);
+        assert_eq!(lengths(&mut tx, length), [length]);
+        // That of the next write waits for it, as if it had gone alone.
+        assert_eq!(lengths(&mut tx, length), [full]);
+        // So does any while the program holds it back.
+        let (mut tx, _) = connected(config);
+        tx.config.cork = true;
+        assert_eq!(lengths(&mut tx, length), [full]);
+        assert!(tx.cork_at.is_some());
+        // What the window cuts is no end.
+        let (mut tx, _) = connected(config);
+        tx.cwnd = length;
+        assert_eq!(lengths(&mut tx, 2 * full), [full]);
     }
 
     #[test]
