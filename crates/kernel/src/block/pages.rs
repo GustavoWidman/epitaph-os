@@ -22,7 +22,7 @@ use vfs::{Page, PageMap};
 use super::{cache::page_address, Completion};
 use crate::{
     cgroup::memory::{self, Account, Payers},
-    mm::{frame, PhysAddr},
+    mm::{contents, frame, PhysAddr},
     sched,
     sync::IrqSpinLock,
 };
@@ -36,10 +36,23 @@ enum Slot {
 
 const _: () = assert!(size_of::<Option<Slot>>() == 16);
 
-/// A page being read: ready once `done` is, if the read succeeded.
+/// A page being read: ready once `done` is, if the read succeeded and the
+/// page has the checksum that was asked for.
 struct Load {
     page: Arc<Page>,
     done: Arc<Completion>,
+    /// The standard CRC-32C of the page.
+    sum: Option<u32>,
+}
+
+impl Load {
+    /// Whether the read, which is over, brought what it should.
+    fn is_good(&self) -> bool {
+        self.done.succeeded()
+            && self.sum.is_none_or(|sum| {
+                sum == !checksum::crc32c(!0, contents::bytes(&self.page, 0..vfs::PAGE_SIZE))
+            })
+    }
 }
 
 /// What a slot holds, as a reader finds it.
@@ -55,6 +68,8 @@ pub struct Pages {
     hand: AtomicU64,
     /// The control groups the pages are charged to, for pages of a file.
     payers: Option<Payers>,
+    /// Pages may turn out to be wrong once they are read.
+    checked: bool,
 }
 
 impl Default for Pages {
@@ -73,6 +88,7 @@ impl Pages {
             slots: IrqSpinLock::new(PageMap::new()),
             hand: AtomicU64::new(0),
             payers,
+            checked: false,
         }
     }
 
@@ -80,6 +96,14 @@ impl Pages {
     /// of the process that brings it into memory.
     pub fn of_file() -> Pages {
         Pages::charged_to(Some(Payers::default()))
+    }
+
+    /// The pages of a file whose filesystem has checksums of them, which
+    /// [`Pages::begin_checked`] is told. Who finds a page read checks it.
+    pub fn of_checked_file() -> Pages {
+        let mut pages = Pages::of_file();
+        pages.checked = true;
+        pages
     }
 
     /// Charges `page`, which is new.
@@ -109,14 +133,21 @@ impl Pages {
 
     /// Hands `visit` every ready page in `range`, in order, under the lock.
     pub fn each_ready(&self, range: Range<u64>, visit: &mut dyn FnMut(u64, &Page)) {
-        let slots = self.slots.lock();
-        for (index, slot) in slots.range(range) {
-            match slot {
-                Slot::Ready(page, _) => visit(index, page),
-                Slot::Loading(load) if load.done.succeeded() => visit(index, &load.page),
-                Slot::Loading(..) => {}
+        self.slots.lock().retain(range, |index, slot| {
+            if let Slot::Loading(load) = slot {
+                if !load.done.is_done() {
+                    return true;
+                }
+                if !load.is_good() {
+                    return false;
+                }
+                *slot = Slot::Ready(load.page.clone(), true);
             }
-        }
+            if let Slot::Ready(page, _) = slot {
+                visit(index, page);
+            }
+            true
+        });
     }
 
     /// Claims the empty slot at `index` for `page`, which `done` reads, or
@@ -128,10 +159,35 @@ impl Pages {
         page: &Arc<Page>,
         done: &Arc<Completion>,
     ) -> Result<(), Lookup> {
+        self.claim(index, page, done, None)
+    }
+
+    /// Claims a slot as [`Pages::begin`] does for a page whose standard
+    /// CRC-32C is to be `sum`. A page that has another counts as one that
+    /// could not be read.
+    pub fn begin_checked(
+        &self,
+        index: u64,
+        page: &Arc<Page>,
+        done: &Arc<Completion>,
+        sum: u32,
+    ) -> Result<(), Lookup> {
+        debug_assert!(self.checked);
+        self.claim(index, page, done, Some(sum))
+    }
+
+    fn claim(
+        &self,
+        index: u64,
+        page: &Arc<Page>,
+        done: &Arc<Completion>,
+        sum: Option<u32>,
+    ) -> Result<(), Lookup> {
         self.charge(page);
         let load = Box::new(Load {
             page: page.clone(),
             done: done.clone(),
+            sum,
         });
         let mut slots = self.slots.lock();
         let slot = settled(&mut slots, index);
@@ -198,8 +254,15 @@ impl Pages {
             return Err(Errno::EAGAIN);
         }
         let result = done.wait();
-        settled(&mut self.slots.lock(), index);
-        result.map(|()| page)
+        let mut slots = self.slots.lock();
+        let found = settled(&mut slots, index);
+        result?;
+        match found {
+            _ if !self.checked => Ok(page),
+            Some(Slot::Ready(found, _)) if Arc::ptr_eq(found, &page) => Ok(page),
+            // It was wrong, or left the file.
+            _ => Err(Errno::EIO),
+        }
     }
 
     /// Drops the ready pages no one else holds, and returns how many.
@@ -383,9 +446,7 @@ impl Drop for Pages {
 fn settled(slots: &mut PageMap<Slot>, index: u64) -> Option<&mut Slot> {
     let slot = slots.get_mut(index)?;
     let read = match slot {
-        Slot::Loading(load) if load.done.is_done() => {
-            load.done.succeeded().then(|| load.page.clone())
-        }
+        Slot::Loading(load) if load.done.is_done() => load.is_good().then(|| load.page.clone()),
         _ => return slots.get_mut(index),
     };
     let Some(page) = read else {
