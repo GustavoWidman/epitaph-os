@@ -226,7 +226,28 @@ pub fn ratios(pairs: &[(&Group, &Group, f64)], time: Duration, what: &str) {
             return;
         }
     }
-    fail(format!("{what}: {seen}"));
+    let groups = pairs.iter().flat_map(|(a, b, _)| [a, b]);
+    let settings: String = groups.map(|group| weights(&group.path)).collect();
+    fail(format!("{what}: {seen}{settings}"));
+}
+
+/// The weight, the usage and the tasks of the group at `path` and those below
+/// it, a line for each.
+fn weights(path: &str) -> String {
+    let read = |file: &str| fs::read_to_string(format!("{path}/{file}")).unwrap_or_default();
+    let (weight, stat, tasks) = (read("cpu.weight"), read("cpu.stat"), read("cgroup.procs"));
+    let used = stat.lines().next().unwrap_or_default();
+    let tasks: Vec<_> = tasks.lines().collect();
+    let mut lines = format!(
+        "\n{path}: weight {}, {used}, tasks {tasks:?}",
+        weight.trim()
+    );
+    for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            lines += &weights(&entry.path().to_string_lossy());
+        }
+    }
+    lines
 }
 
 /// A private mapping of `bytes`, with nothing in it yet.
