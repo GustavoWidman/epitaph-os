@@ -351,19 +351,20 @@ impl Entry {
     }
 
     /// Takes the sender's name off the front of the message, and its process
-    /// if it is there: `name[123]: text`.
+    /// if it is there: `name[123]: text`. The first word is a name only if a
+    /// colon ends it, as for `syslog_parse_identifier` of systemd.
     fn tag(message: &[u8]) -> Option<(&str, Option<Pid>, usize)> {
-        let end = message.iter().position(|b| *b == b':')?;
-        let tag = std::str::from_utf8(&message[..end]).ok()?;
-        let (name, pid) = match tag.split_once('[') {
-            Some((name, pid)) => (name, pid.strip_suffix(']').and_then(|pid| pid.parse().ok())),
+        let is_space = |byte: &u8| b" \t\n\r".contains(byte);
+        let start = message.iter().position(|byte| !is_space(byte))?;
+        let word = message[start..].split(is_space).next()?;
+        let end = start + word.len();
+        let tag = std::str::from_utf8(word.strip_suffix(b":")?).ok()?;
+        let (name, pid) = match tag.strip_suffix(']').and_then(|tag| tag.rsplit_once('[')) {
+            Some((name, pid)) => (name, pid.parse().ok()),
             None => (tag, None),
         };
-        if name.is_empty() || tag.contains(char::is_whitespace) {
-            return None;
-        }
-        let space = message.get(end + 1) == Some(&b' ');
-        Some((name, pid, end + 1 + usize::from(space)))
+        let space = message.get(end).is_some_and(is_space);
+        (!name.is_empty()).then_some((name, pid, end + usize::from(space)))
     }
 
     fn cost(&self) -> usize {
