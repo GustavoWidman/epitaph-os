@@ -1,0 +1,21 @@
+[package]
+name = "wireguard"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["zeroize"] }
+net = { path = "../net" }
+random = { path = "../random" }
+subtle = { version = "=2.6.1", default-features = false }
+x25519-dalek = { version = "=3.0.0", default-features = false, features = ["zeroize"] }
+
+# Which backend a primitive has is a flag of the whole build.
+[lints.rust.unexpected_cfgs]
+level = "warn"
+check-cfg = [
+  'cfg(chacha20_backend, values("soft"))',
+  'cfg(poly1305_backend, values("soft"))',
+  'cfg(curve25519_dalek_backend, values("serial"))',
+]
