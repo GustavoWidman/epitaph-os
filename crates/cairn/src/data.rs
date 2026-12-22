@@ -107,7 +107,7 @@ impl Write {
 }
 
 impl<D: Device> Volume<D> {
-    fn cancel_allocations(&mut self, changes: &[Change]) -> Result<()> {
+    pub(super) fn cancel_allocations(&mut self, changes: &[Change]) -> Result<()> {
         // One overwrite may have reserved runs in several extents.
         // None of these changes has reached the log or tree. But a device
         // may still be writing direct data, so nobody gets those blocks
@@ -190,7 +190,7 @@ impl<D: Device> Volume<D> {
     /// The extent that has the block `index` of a file, if one does, with
     /// its key and where the block is in it.
     fn extent(&self, id: u64, index: usize) -> Result<Option<(Key, Extent<'_>, usize)>> {
-        let Some((key, v)) = self.tree.floor(Key(id, EXTENT, index as u64)) else {
+        let Some((key, v)) = self.tree.floor(Key(id, EXTENT, index as u64))? else {
             return Ok(None);
         };
         if key.0 != id || key.1 != EXTENT {
@@ -202,21 +202,22 @@ impl<D: Device> Volume<D> {
         Ok((pos < e.count()).then_some((key, e, pos)))
     }
 
-    /// Where the next extent of a file starts from the block `index` on.
-    fn next_extent(&self, id: u64, index: usize) -> usize {
-        self.tree
-            .range(Key(id, EXTENT, index as u64), Key(id, EXTENT, u64::MAX))
-            .next()
-            .map_or(usize::MAX, |(key, _)| key.2 as usize)
+    /// Where the next extent of a file starts from the block `index` on, or
+    /// `end` if there is none before that.
+    fn next_extent(&self, id: u64, index: usize, end: usize) -> Result<usize> {
+        let (low, high) = (Key(id, EXTENT, index as u64), Key(id, EXTENT, end as u64));
+        let next = self.tree.range(low, high).next().transpose()?;
+        Ok(next.map_or(end, |(key, _)| key.2 as usize))
     }
 
     /// Where the block `index` of a file or symbolic link is.
     pub fn place(&self, id: u64, index: usize) -> Result<Place<'_>> {
-        if let Some(data) = self.tree.get(Key(id, INLINE, 0)) {
+        if let Some(data) = self.tree.get(Key(id, INLINE, 0))? {
             return Ok(Place::Inline(data));
         }
         let Some((_, e, pos)) = self.extent(id, index)? else {
-            return Ok(Place::Hole(self.next_extent(id, index) - index));
+            let next = self.next_extent(id, index, usize::MAX)?;
+            return Ok(Place::Hole(next - index));
         };
         let block = e.block + pos as u32;
         if let Some(page) = self.pages.get(block) {
@@ -248,6 +249,11 @@ impl<D: Device> Volume<D> {
     }
 
     pub fn read(&mut self, id: u64, offset: usize, out: &mut [u8]) -> Result<usize> {
+        self.attempt(|fs| fs.copy(id, offset, out))
+    }
+
+    /// [`read`](Self::read) as a part of a change.
+    fn copy(&mut self, id: u64, offset: usize, out: &mut [u8]) -> Result<usize> {
         let inode = self.inode(id)?;
         if !inode.kind.holds_data() {
             return Err(Error::Invalid);
@@ -256,7 +262,7 @@ impl<D: Device> Volume<D> {
         if n == 0 {
             return Ok(0);
         }
-        if let Some(data) = self.tree.get(Key(id, INLINE, 0)) {
+        if let Some(data) = self.tree.get(Key(id, INLINE, 0))? {
             out[..n].copy_from_slice(data.get(offset..offset + n).ok_or(Error::Corrupt)?);
             return Ok(n);
         }
@@ -277,12 +283,13 @@ impl<D: Device> Volume<D> {
             .tree
             .range(Key(id, EXTENT, 0), Key(id, EXTENT, u64::MAX));
         extents
-            .map(|(_, value)| Ok(Extent::parse(value)?.count()))
+            .map(|item| Ok(Extent::parse(item?.1)?.count()))
             .sum()
     }
 
     pub fn append(&mut self, id: u64, data: &[u8]) -> Result<()> {
-        self.write(id, self.inode(id)?.size, data)
+        let size = self.look(|fs| fs.inode(id))?.size;
+        self.write(id, size, data)
     }
 
     /// Replay checks the data of a direct write that is in the log, so
@@ -291,7 +298,7 @@ impl<D: Device> Volume<D> {
         let mut index = start;
         while index < end {
             let Some((key, e, pos)) = self.extent(id, index)? else {
-                index = self.next_extent(id, index);
+                index = self.next_extent(id, index, end)?;
                 continue;
             };
             if !write.replaces(key.2 as usize, e.count())
@@ -313,7 +320,7 @@ impl<D: Device> Volume<D> {
             if let Some((_, e, pos)) = self.extent(id, index)? {
                 index += e.count() - pos;
             } else {
-                let next = self.next_extent(id, index).min(end);
+                let next = self.next_extent(id, index, end)?;
                 holes += next - index;
                 index = next;
             }
@@ -342,6 +349,17 @@ impl<D: Device> Volume<D> {
         time: Option<i64>,
         is_promised: bool,
     ) -> Result<()> {
+        self.attempt(|fs| fs.store_part(id, offset, data, time, is_promised))
+    }
+
+    fn store_part(
+        &mut self,
+        id: u64,
+        offset: usize,
+        data: &[u8],
+        time: Option<i64>,
+        is_promised: bool,
+    ) -> Result<()> {
         self.writable()?;
         let mut inode = self.inode(id)?;
         let size = inode.size;
@@ -363,7 +381,7 @@ impl<D: Device> Volume<D> {
         let mut changes = Vec::new();
         let inline = Key(id, INLINE, 0);
         let old = if size <= INLINE_LIMIT {
-            let old = self.tree.get(inline).ok_or(Error::Corrupt)?;
+            let old = self.tree.get(inline)?.ok_or(Error::Corrupt)?;
             if old.len() != size {
                 return Err(Error::Corrupt);
             }
@@ -454,7 +472,7 @@ impl<D: Device> Volume<D> {
                 &buf[at..used.min(at + count * BLOCK)]
             };
             let Some((key, e, pos)) = self.extent(id, index)? else {
-                let count = self.next_extent(id, index).min(last) - index;
+                let count = self.next_extent(id, index, last)? - index;
                 self.allocate(id, index, new(count), write.logged, &mut changes)?;
                 index += count;
                 continue;
@@ -484,7 +502,8 @@ impl<D: Device> Volume<D> {
             Key(id, EXTENT, first as u64),
             Key(id, EXTENT, end as u64 - 1),
         );
-        for (key, value) in self.tree.range(low, high) {
+        for item in self.tree.range(low, high) {
+            let (key, value) = item?;
             let e = Extent::parse(value)?;
             self.space.validate(e.block, e.count() as u32)?;
             let at = key.2 as usize;
@@ -504,24 +523,26 @@ impl<D: Device> Volume<D> {
 
     /// The block to cut a file at that has more extents after the block
     /// `keep` than one record can set free.
-    pub(super) fn step(&self, id: u64, keep: usize) -> Option<usize> {
-        let extents = || {
-            self.tree
-                .range(Key(id, EXTENT, keep as u64), Key(id, EXTENT, u64::MAX))
+    pub(super) fn step(&self, id: u64, keep: usize) -> Result<Option<usize>> {
+        let (low, high) = (Key(id, EXTENT, keep as u64), Key(id, EXTENT, u64::MAX));
+        self.tree.need(low, high)?;
+        let extents = || self.tree.range(low, high);
+        let Some(more) = extents().count().checked_sub(STEP + 1) else {
+            return Ok(None);
         };
-        let more = extents().count().checked_sub(STEP + 1)?;
-        extents().nth(more + 1).map(|(key, _)| key.2 as usize)
+        let extent = extents().nth(more + 1).transpose()?;
+        Ok(extent.map(|(key, _)| key.2 as usize))
     }
 
     /// Shortens a file until one record can take all after `size` away.
     pub(super) fn cut(&mut self, id: u64, size: usize) -> Result<()> {
-        while let Some(block) = self.step(id, size.div_ceil(BLOCK)) {
+        while let Some(block) = self.look(|fs| fs.step(id, size.div_ceil(BLOCK)))? {
             // A damaged volume may have extents past the end of the file,
             // where no step makes it shorter.
-            if block >= self.inode(id)?.size.div_ceil(BLOCK) {
+            if block >= self.look(|fs| fs.inode(id))?.size.div_ceil(BLOCK) {
                 return Err(Error::Corrupt);
             }
-            self.resize(id, block * BLOCK)?;
+            self.attempt(|fs| fs.resize(id, block * BLOCK))?;
         }
         Ok(())
     }
@@ -531,7 +552,7 @@ impl<D: Device> Volume<D> {
     /// a crash may leave it with a size in between.
     pub fn truncate(&mut self, id: u64, size: usize) -> Result<()> {
         self.writable()?;
-        let inode = self.inode(id)?;
+        let inode = self.look(|fs| fs.inode(id))?;
         if inode.kind != Kind::File {
             return Err(Error::Invalid);
         }
@@ -544,7 +565,7 @@ impl<D: Device> Volume<D> {
         if size < inode.size {
             self.cut(id, size)?;
         }
-        self.resize(id, size)
+        self.attempt(|fs| fs.resize(id, size))
     }
 
     fn resize(&mut self, id: u64, size: usize) -> Result<()> {
@@ -561,7 +582,7 @@ impl<D: Device> Volume<D> {
                 _ => Needs::ITEM,
             })?;
             let mut bytes = vec![0; size];
-            self.read(id, 0, &mut bytes)?;
+            self.copy(id, 0, &mut bytes)?;
             if old > INLINE_LIMIT {
                 self.unmap(id, 0, old.div_ceil(BLOCK), &mut changes)?;
             }
@@ -569,7 +590,7 @@ impl<D: Device> Volume<D> {
         } else if old <= INLINE_LIMIT {
             self.reserve(Needs::data(id, 0, 1, 1))?;
             let mut bytes = vec![0; old];
-            self.read(id, 0, &mut bytes)?;
+            self.copy(id, 0, &mut bytes)?;
             changes.push((inline, None));
             if old != 0 {
                 self.allocate(id, 0, &bytes, true, &mut changes)?;
@@ -610,7 +631,7 @@ impl<D: Device> Volume<D> {
     /// record can set free go in several.
     pub fn punch(&mut self, id: u64, offset: usize, len: usize) -> Result<()> {
         self.writable()?;
-        let mut inode = self.inode(id)?;
+        let inode = self.look(|fs| fs.inode(id))?;
         if inode.kind != Kind::File {
             return Err(Error::Invalid);
         }
@@ -628,12 +649,31 @@ impl<D: Device> Volume<D> {
             end / BLOCK
         };
         // The parts of blocks at both ends, which are one if the range is
-        // inside a block.
+        // inside a block. They go with the first extents.
         let edges = [
             (offset, end.min(first * BLOCK)),
             ((last * BLOCK).max(first * BLOCK), end),
         ];
-        for (from, to) in edges.into_iter().filter(|(from, to)| from < to) {
+        let mut start = self.attempt(|fs| fs.punch_part(id, first, last, &edges))?;
+        while start < last {
+            start = self.attempt(|fs| fs.punch_part(id, start, last, &[]))?;
+        }
+        Ok(())
+    }
+
+    /// Frees as many of the blocks `start..last` of a file as one record can
+    /// and returns the first that is left. The bytes of `edges`, each a part
+    /// of a block outside of these, read as zeros after it.
+    fn punch_part(
+        &mut self,
+        id: u64,
+        start: usize,
+        last: usize,
+        edges: &[(usize, usize)],
+    ) -> Result<usize> {
+        let mut inode = self.inode(id)?;
+        let edges = || edges.iter().filter(|(from, to)| from < to);
+        for &(from, to) in edges() {
             let write = Write {
                 offset: from,
                 end: to,
@@ -645,49 +685,39 @@ impl<D: Device> Volume<D> {
         }
         // A hole inside an extent leaves two. Any other takes items away or
         // shortens them.
-        let splits = first < last
+        let splits = start < last
             && self
-                .extent(id, first)?
+                .extent(id, start)?
                 .is_some_and(|(key, e, pos)| pos != 0 && last < key.2 as usize + e.count());
         self.reserve(match splits {
             true => Needs::ITEM,
             false => Needs::REMOVAL,
         })?;
+        let mut stop = last;
+        if start < last {
+            let (low, high) = (Key(id, EXTENT, start as u64), Key(id, EXTENT, last as u64));
+            let next = self.tree.range(low, high).nth(STEP).transpose()?;
+            stop = next.map_or(last, |(key, _)| last.min(key.2 as usize));
+        }
+        let mut changes = Vec::new();
+        self.unmap(id, start, stop, &mut changes)?;
         // They go after the cut in the record, which copies the checksums of
         // what it leaves of an extent.
-        let mut pages = Vec::new();
-        for (from, to) in edges.into_iter().filter(|(from, to)| from < to) {
+        for &(from, to) in edges() {
             let index = from / BLOCK;
             if self.extent(id, index)?.is_some() {
                 let mut page = self.page(id, index)?;
                 page[from % BLOCK..][..to - from].fill(0);
-                pages.push((Key(id, PAGE, index as u64), Some(page)));
+                changes.push((Key(id, PAGE, index as u64), Some(page)));
             }
         }
-        let extents = |fs: &Self, low: usize| {
-            let (low, high) = (Key(id, EXTENT, low as u64), Key(id, EXTENT, last as u64));
-            let block = |(key, _): (Key, _)| key.2 as usize;
-            fs.tree.range(low, high).nth(STEP).map(block)
-        };
-        let mut start = first;
-        loop {
-            let next = (start < last).then(|| extents(self, start)).flatten();
-            let stop = next.map_or(last, |next| next.min(last));
-            let mut changes = Vec::new();
-            self.unmap(id, start, stop, &mut changes)?;
-            changes.append(&mut pages);
-            if !changes.is_empty() {
-                inode.mtime = self.now;
-                inode.ctime = self.now;
-                changes.push(self.inode_change(id, inode)?);
-                self.record(changes)?;
-            }
-            if stop >= last {
-                return Ok(());
-            }
-            start = stop;
-            self.reserve(Needs::REMOVAL)?;
+        if !changes.is_empty() {
+            inode.mtime = self.now;
+            inode.ctime = self.now;
+            changes.push(self.inode_change(id, inode)?);
+            self.record(changes)?;
         }
+        Ok(stop)
     }
 
     pub(super) fn valid_data(&mut self, v: &[u8]) -> Result<bool> {

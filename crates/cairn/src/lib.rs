@@ -7,7 +7,7 @@
 #![forbid(unsafe_code)]
 
 extern crate alloc;
-use alloc::{collections::BTreeMap, sync::Arc, vec, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec, vec::Vec};
 use core::cmp::Ordering;
 use pages::Pages;
 use space::Space;
@@ -687,18 +687,48 @@ impl<D: Device> Volume<D> {
     /// What takes the volume shared fails with [`Error::Absent`] if a leaf is
     /// not in memory. This is for who has the volume alone.
     pub fn look<T>(&mut self, mut look: impl FnMut(&Self) -> Result<T>) -> Result<T> {
-        loop {
-            match look(self) {
-                Err(Error::Absent(absent)) => self.fetch(&absent)?,
-                result => return result,
-            }
-        }
+        self.attempt(|fs| look(fs))
     }
 
-    /// Reads leaves that somebody needs. A mount reads all of them, so there
-    /// is none to read.
-    pub fn fetch(&mut self, _: &Absent) -> Result<()> {
-        Ok(())
+    /// Reads leaves that somebody needs, or the first of them if there are
+    /// many. If that one cannot be read or is damaged, this fails, and with
+    /// it whatever needs the leaf. The volume goes on.
+    pub fn fetch(&mut self, absent: &Absent) -> Result<()> {
+        let keys = self.tree.missing(absent);
+        let results = self.tree.read(&mut self.disk, &keys);
+        results.into_iter().next().unwrap_or(Ok(()))
+    }
+
+    /// Tries a change, or a part of one, until all leaves that it needs are
+    /// there. It must change nothing before it knows that they are, so
+    /// everything that takes blocks or makes a record comes last.
+    fn attempt<T>(&mut self, mut change: impl FnMut(&mut Self) -> Result<T>) -> Result<T> {
+        #[cfg(test)]
+        let mut rounds = 0;
+        loop {
+            #[cfg(test)]
+            let before = {
+                self.shake(rounds);
+                rounds += 1;
+                self.state()
+            };
+            match change(self) {
+                Err(Error::Absent(absent)) => {
+                    // Finding room may have taken a checkpoint.
+                    #[cfg(test)]
+                    assert!(
+                        before == self.state() || before[0] != self.generation,
+                        "a change began without its leaves"
+                    );
+                    self.fetch(&absent)?;
+                }
+                result => {
+                    #[cfg(test)]
+                    self.calm();
+                    return result;
+                }
+            }
+        }
     }
 
     fn writable(&self) -> Result<()> {
@@ -789,10 +819,13 @@ impl<D: Device> Volume<D> {
     }
 
     /// Finds room for a change ahead of it, besides what was promised if it
-    /// grows.
+    /// grows. The leaves of its `range` have to be in memory.
     fn reserve(&mut self, mut needs: Needs) -> Result<()> {
         if needs.grows {
             needs.promised = self.promised;
+        }
+        if let Some((low, high)) = needs.range {
+            self.tree.need(low, high)?;
         }
         self.keep = self.find(needs)?;
         Ok(())
@@ -803,12 +836,11 @@ impl<D: Device> Volume<D> {
     /// changes from the [`SPARE`] ones, which also do for the items of a few
     /// thousand orphans that came since the promise.
     fn reserve_promised(&mut self, id: u64, start: usize, end: usize) -> Result<()> {
-        self.keep = self.find(Needs {
+        self.reserve(Needs {
             touched: 2,
             promised: self.promised,
             ..Needs::data(id, start, end, 0)
-        })?;
-        Ok(())
+        })
     }
 
     /// Finds room for a change. Takes a checkpoint if what it sets free is
@@ -839,6 +871,16 @@ impl<D: Device> Volume<D> {
     // A record starts at a sector boundary. Several changes can share the
     // record up to a durability barrier. Never rewrite a flushed tail sector.
     fn record(&mut self, changes: Vec<Change>) -> Result<()> {
+        if let Err(err) = self.tree.need_for(&changes) {
+            // Nobody takes blocks before the leaves are there. If one does,
+            // they come back.
+            #[cfg(test)]
+            assert!(!changes
+                .iter()
+                .any(|(key, _)| [NEW, LOGGED].contains(&key.1)));
+            self.cancel_allocations(&changes)?;
+            return Err(err);
+        }
         self.commit(|fs| fs.apply(changes, false))?;
         if self.used + self.pending.size().div_ceil(SECTOR) as u32 >= LOG / 3 {
             self.checkpoint()?;
@@ -916,6 +958,7 @@ impl<D: Device> Volume<D> {
                     return Ok(());
                 }
             }
+            self.attempt(|fs| fs.tree.need_for(&changes))?;
             self.apply(changes, true)?;
             self.used += sectors;
             self.chain = sum;
@@ -991,6 +1034,16 @@ impl<D: Device> Volume<D> {
     /// Writes a new root with every change so far, which is durable then. Its
     /// second superblock is with the next flush.
     pub fn checkpoint(&mut self) -> Result<()> {
+        self.writable()?;
+        self.tree.tidy();
+        // One that cannot be read is not joined with another, and whoever
+        // needs it hears of that. The second round has the leaves behind
+        // those whose neighbour before them has no room.
+        for _ in 0..2 {
+            for keys in self.tree.neighbours().chunks(tree::READ) {
+                self.tree.read(&mut self.disk, keys);
+            }
+        }
         self.commit(Self::save)
     }
 
@@ -1086,7 +1139,18 @@ pub mod fuzz {
         let space = Space::new(disk.blocks())?;
         let mut tree = Tree::default();
         let root = Pointer(root_block, root_sum, root_generation);
-        tree.load(disk, &space, root, usize::MAX)
+        tree.load(disk, &space, root, usize::MAX)?;
+        let all = Absent {
+            low: (0, 0, 0),
+            high: (u64::MAX, u8::MAX, u64::MAX),
+        };
+        loop {
+            let keys = tree.missing(&all);
+            if keys.is_empty() {
+                return Ok(());
+            }
+            tree.read(disk, &keys).into_iter().collect::<Result<()>>()?;
+        }
     }
 
     pub fn parse_log_changes(body: &[u8]) -> Result<()> {

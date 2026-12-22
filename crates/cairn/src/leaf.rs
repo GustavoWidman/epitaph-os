@@ -64,8 +64,6 @@ pub(super) struct Leaf {
     bytes: usize,
     /// Whether the items are in the order of their keys in `node`.
     in_order: bool,
-    /// Where the disk has it, unless it changed since.
-    pub saved: Option<Pointer>,
 }
 
 impl Default for Leaf {
@@ -86,13 +84,12 @@ impl Leaf {
             end: HEADER,
             bytes: 0,
             in_order: true,
-            saved: None,
         }
     }
 
     /// The leaf that `node` is, of which `starts` says where the items are.
     /// Their keys follow each other.
-    pub fn read(node: &[u8], starts: Vec<u16>, end: usize, saved: Pointer) -> Self {
+    pub fn read(node: &[u8], starts: Vec<u16>, end: usize) -> Self {
         let mut leaf = Self {
             node: node.to_vec(),
             hints: Vec::with_capacity(starts.len()),
@@ -102,7 +99,6 @@ impl Leaf {
             end,
             bytes: end - HEADER,
             in_order: true,
-            saved: Some(saved),
         };
         leaf.find_hints();
         leaf
@@ -124,8 +120,11 @@ impl Leaf {
     /// About how much memory it takes: its node, and lists that have room for
     /// a third more than they need.
     pub fn memory(&self) -> usize {
-        NODE + 256 + 8 * self.len()
+        Self::LEAST_MEMORY + 8 * self.len()
     }
+
+    /// What one takes without items.
+    pub const LEAST_MEMORY: usize = NODE + 256;
 
     fn key_at(&self, start: u16) -> Key {
         let mut item = &self.node[usize::from(start)..];

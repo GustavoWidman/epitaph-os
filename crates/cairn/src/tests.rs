@@ -1,3 +1,5 @@
+extern crate std;
+
 use super::*;
 use alloc::format;
 
@@ -98,13 +100,96 @@ fn format_disk<D: Device>(disk: D) -> Result<Volume<D>> {
 
 fn mount<D: Device>(mut disk: D) -> Result<Volume<D>> {
     clean(&mut disk);
-    Volume::mount(disk)
+    whole(disk)
+}
+
+/// Mounts a volume and reads all its leaves, so that tests can look at it
+/// without [`Volume::look`].
+fn whole<D: Device>(disk: D) -> Result<Volume<D>> {
+    let mut fs = Volume::mount(disk)?;
+    fs.load_all()?;
+    Ok(fs)
+}
+
+const ALL: Absent = Absent {
+    low: (0, 0, 0),
+    high: (u64::MAX, u8::MAX, u64::MAX),
+};
+
+/// Set in the environment, it has every volume of the tests lose leaves again
+/// and again.
+const DROPS: &str = "CAIRN_TEST_DROPS";
+
+std::thread_local! {
+    static RANDOM: core::cell::Cell<u64> = const { core::cell::Cell::new(7920) };
+}
+
+fn drops() -> bool {
+    static DROPS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DROPS_SET.get_or_init(|| std::env::var_os(DROPS).is_some())
+}
+
+impl<D: Device> Volume<D> {
+    fn load_all(&mut self) -> Result<()> {
+        while !self.tree.missing(&ALL).is_empty() {
+            self.fetch(&ALL)?;
+        }
+        Ok(())
+    }
+
+    /// Lets go of leaves before the first and between the next few rounds of
+    /// a change. After that the change has its leaves for itself.
+    pub(super) fn shake(&mut self, round: usize) {
+        if drops() && round < 4 {
+            let random = RANDOM.get();
+            let random = random ^ (random << 13);
+            let random = random ^ (random >> 7);
+            let random = random ^ (random << 17);
+            RANDOM.set(random);
+            self.tree.drop_some(random >> 5);
+        }
+    }
+
+    /// Has the leaves again that [`shake`](Self::shake) dropped, for tests
+    /// that look at the volume themselves.
+    pub(super) fn calm(&mut self) {
+        if drops() {
+            // One that cannot be read stays away.
+            let _ = self.load_all();
+        }
+    }
+
+    /// What no change may touch before it has its leaves.
+    pub(super) fn state(&self) -> [u64; 6] {
+        [
+            self.generation,
+            self.pending.size() as u64,
+            self.space.free().into(),
+            self.space.unused().into(),
+            self.next,
+            self.given,
+        ]
+    }
+}
+
+/// Runs all other tests once more in a process of its own, on volumes that
+/// lose leaves all the time.
+#[test]
+fn everything_again_with_leaves_that_go() {
+    if drops() {
+        return;
+    }
+    let tests = std::env::current_exe().unwrap();
+    let again = std::process::Command::new(tests).env(DROPS, "1").output();
+    let again = again.unwrap();
+    let text = alloc::string::String::from_utf8_lossy(&again.stdout);
+    assert!(again.status.success(), "{text}");
 }
 
 fn recover<D: Device>(mut disk: D) -> Result<Volume<D>> {
     let report = cairn_check::check(&mut disk);
     assert!(report.errors.is_empty(), "{report:?}");
-    Volume::mount(disk)
+    whole(disk)
 }
 
 struct Named {
@@ -256,7 +341,7 @@ fn first_sector(block: u32) -> u64 {
 }
 
 fn block_of(fs: &Volume<Disk>, id: u64, index: u64) -> u32 {
-    let (_, mut v) = fs.tree.floor(Key(id, EXTENT, index)).unwrap();
+    let (_, mut v) = fs.tree.floor(Key(id, EXTENT, index)).unwrap().unwrap();
     u32le(&mut v).unwrap()
 }
 
@@ -734,6 +819,7 @@ fn colliding_names_survive_replay_and_removal() -> Result<()> {
 }
 
 mod damage;
+mod leaves;
 mod objects;
 pub mod power;
 mod trim;
@@ -970,7 +1056,7 @@ fn nonzero_log_padding_ignored() -> Result<()> {
     // Trailing bytes after the record checksum carry nothing and are ignored.
     fs.disk.sectors.get_mut(&LOG_START).unwrap()[SECTOR - 1] ^= 0xa5;
     clean(&mut fs.disk);
-    let mut mounted = Volume::mount(fs.disk)?;
+    let mut mounted = whole(fs.disk)?;
     check(&mut mounted, id, b"hi");
     Ok(())
 }

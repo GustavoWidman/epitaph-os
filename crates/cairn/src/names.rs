@@ -70,50 +70,63 @@ fn parent_value(parent: u64, name: &[u8]) -> Vec<u8> {
     v
 }
 
+/// Where an item is that a hash leads to, or where it can go.
+pub(super) enum Slot {
+    Taken(Key),
+    /// The first free key, if there is one.
+    Free(Option<Key>),
+}
+
+impl Slot {
+    /// The key of the item, which has to be there or else `err` is right.
+    pub fn taken(self, err: Error) -> Result<Key> {
+        match self {
+            Self::Taken(key) => Ok(key),
+            Self::Free(_) => Err(err),
+        }
+    }
+
+    /// The key for a new item, which nobody else has added.
+    fn free(self) -> Result<Key> {
+        match self {
+            Self::Taken(_) => Err(Error::Corrupt),
+            Self::Free(key) => key.ok_or(Error::Full),
+        }
+    }
+}
+
 impl<D: Device> Volume<D> {
-    /// The key of the item in the slots from `first` on whose value `is`
-    /// the one, or else the first free slot, if there is one.
-    pub(super) fn slot(
-        &self,
-        first: Key,
-        is: impl Fn(&[u8]) -> bool,
-    ) -> core::result::Result<Key, Option<Key>> {
+    /// The item in the slots from `first` on whose value `is` the one, or
+    /// else the first free slot.
+    pub(super) fn slot(&self, first: Key, is: impl Fn(&[u8]) -> bool) -> Result<Slot> {
         let last = Key(first.0, first.1, first.2 + SLOTS - 1);
         let mut free = Some(first);
-        for (key, value) in self.tree.range(first, last) {
+        for item in self.tree.range(first, last) {
+            let (key, value) = item?;
             if is(value) {
-                return Ok(key);
+                return Ok(Slot::Taken(key));
             }
             if free == Some(key) {
                 free = (key < last).then_some(Key(key.0, key.1, key.2 + 1));
             }
         }
-        Err(free)
+        Ok(Slot::Free(free))
     }
 
-    pub(super) fn name_slot(
-        &self,
-        parent: u64,
-        name: &[u8],
-    ) -> core::result::Result<Key, Option<Key>> {
+    pub(super) fn name_slot(&self, parent: u64, name: &[u8]) -> Result<Slot> {
         self.slot(Key(parent, NAME, hash(&self.secret, name)), |v| {
             v.get(9..) == Some(name)
         })
     }
 
-    fn parent_slot(
-        &self,
-        id: u64,
-        parent: u64,
-        name: &[u8],
-    ) -> core::result::Result<Key, Option<Key>> {
+    fn parent_slot(&self, id: u64, parent: u64, name: &[u8]) -> Result<Slot> {
         let value = parent_value(parent, name);
         self.slot(Key(id, PARENT, hash(&self.secret, &value)), |v| v == value)
     }
 
     fn entry(&self, parent: u64, name: &[u8]) -> Result<Entry<'_>> {
-        let key = self.name_slot(parent, name).map_err(|_| Error::Missing)?;
-        entry(key, self.tree.get(key).ok_or(Error::Missing)?)
+        let key = self.name_slot(parent, name)?.taken(Error::Missing)?;
+        entry(key, self.tree.get(key)?.ok_or(Error::Missing)?)
     }
 
     pub fn lookup(&self, parent: u64, name: &[u8]) -> Result<u64> {
@@ -129,14 +142,17 @@ impl<D: Device> Volume<D> {
         Ok(self
             .tree
             .range(low, high)
-            .map(|(key, value)| entry(key, value)))
+            .map(|item| item.and_then(|(key, value)| entry(key, value))))
     }
 
     /// The directories that an object is in, with its name there.
     pub fn names(&self, id: u64) -> impl Iterator<Item = Result<(u64, &[u8])>> {
         self.tree
             .range(Key(id, PARENT, 0), Key(id, PARENT, u64::MAX))
-            .map(|(_, mut v)| Ok((u64le(&mut v)?, v)))
+            .map(|item| {
+                let (_, mut v) = item?;
+                Ok((u64le(&mut v)?, v))
+            })
     }
 
     /// Makes a directory that everybody can read.
@@ -156,11 +172,11 @@ impl<D: Device> Volume<D> {
     /// Makes an object with a name and its content, and gives its number.
     pub fn create(&mut self, parent: u64, name: &[u8], new: &New, data: &[u8]) -> Result<u64> {
         self.writable()?;
-        self.check_name(parent, name)?;
-        if self.name_slot(parent, name).is_ok() {
-            return Err(Error::Exists);
-        }
-        self.make(Some((parent, name)), new, data)
+        self.attempt(|fs| {
+            fs.check_name(parent, name)?;
+            fs.check_free(parent, name)?;
+            fs.make(Some((parent, name)), new, data)
+        })
     }
 
     /// Makes an object without a name: [`link`](Self::link) can give it
@@ -170,7 +186,7 @@ impl<D: Device> Volume<D> {
         if new.kind == Kind::Directory {
             return Err(Error::Invalid);
         }
-        self.make(None, new, &[])
+        self.attempt(|fs| fs.make(None, new, &[]))
     }
 
     fn make(&mut self, name: Option<(u64, &[u8])>, new: &New, data: &[u8]) -> Result<u64> {
@@ -223,13 +239,9 @@ impl<D: Device> Volume<D> {
         name: &[u8],
         changes: &mut Vec<Change>,
     ) -> Result<()> {
-        let free = |slot: core::result::Result<Key, Option<Key>>| match slot {
-            Ok(_) => Err(Error::Corrupt),
-            Err(free) => free.ok_or(Error::Full),
-        };
-        let key = free(self.name_slot(parent, name))?;
+        let key = self.name_slot(parent, name)?.free()?;
         changes.push((key, Some(name_value(id, kind, name))));
-        let key = free(self.parent_slot(id, parent, name))?;
+        let key = self.parent_slot(id, parent, name)?.free()?;
         changes.push((key, Some(parent_value(parent, name))));
         Ok(())
     }
@@ -245,10 +257,12 @@ impl<D: Device> Volume<D> {
     /// Gives an object one more name. A directory has only one.
     pub fn link(&mut self, id: u64, parent: u64, name: &[u8]) -> Result<()> {
         self.writable()?;
+        self.attempt(|fs| fs.add_name(id, parent, name))
+    }
+
+    fn add_name(&mut self, id: u64, parent: u64, name: &[u8]) -> Result<()> {
         self.check_name(parent, name)?;
-        if self.name_slot(parent, name).is_ok() {
-            return Err(Error::Exists);
-        }
+        self.check_free(parent, name)?;
         let mut inode = self.inode(id)?;
         if inode.kind == Kind::Directory {
             return Err(Error::Invalid);
@@ -264,6 +278,13 @@ impl<D: Device> Volume<D> {
         self.insert_name(id, inode.kind, parent, name, &mut changes)?;
         changes.push(self.touch(parent)?);
         self.record(changes)
+    }
+
+    fn check_free(&self, parent: u64, name: &[u8]) -> Result<()> {
+        match self.name_slot(parent, name)? {
+            Slot::Taken(_) => Err(Error::Exists),
+            Slot::Free(_) => Ok(()),
+        }
     }
 
     fn check_name(&self, parent: u64, name: &[u8]) -> Result<()> {
@@ -313,6 +334,21 @@ impl<D: Device> Volume<D> {
         owner: Option<(u32, u32)>,
     ) -> Result<()> {
         self.writable()?;
+        let large = self.attempt(|fs| fs.move_name(from, old, to, new, flags, owner))?;
+        large.map_or(Ok(()), |id| self.release(id))
+    }
+
+    /// Moves a name in one record. Returns the object that lost its last one
+    /// if it has more content than the record can set free.
+    fn move_name(
+        &mut self,
+        from: u64,
+        old: &[u8],
+        to: u64,
+        new: &[u8],
+        flags: u32,
+        owner: Option<(u32, u32)>,
+    ) -> Result<Option<u64>> {
         let keep = flags & RENAME_KEEP != 0;
         let flags = flags & !RENAME_KEEP;
         if !matches!(flags, 0 | RENAME_NOREPLACE | RENAME_EXCHANGE)
@@ -326,7 +362,7 @@ impl<D: Device> Volume<D> {
         let (source, kind, source_key) = (source.id, source.kind, source.position);
         let target = match self.entry(to, new) {
             Ok(_) if flags == RENAME_NOREPLACE => return Err(Error::Exists),
-            Ok(target) if target.id == source => return Ok(()),
+            Ok(target) if target.id == source => return Ok(None),
             Ok(target) => Some((target.id, target.kind, target.position)),
             Err(Error::Missing) if flags != RENAME_EXCHANGE => None,
             Err(e) => return Err(e),
@@ -355,8 +391,8 @@ impl<D: Device> Volume<D> {
         let mut changes = Vec::new();
         let old_key = Key(from, NAME, source_key);
         // The parent items of the source, then those of the other side.
-        let gone = self.parent_slot(source, from, old);
-        changes.push((gone.map_err(|_| Error::Corrupt)?, None));
+        let gone = self.parent_slot(source, from, old)?;
+        changes.push((gone.taken(Error::Corrupt)?, None));
         let mut inode = self.inode(source)?;
         inode.ctime = self.now;
         changes.push(self.inode_change(source, inode)?);
@@ -366,22 +402,19 @@ impl<D: Device> Volume<D> {
         let Some((id, other, position)) = target else {
             self.insert_name(source, kind, to, new, &mut changes)?;
             self.finish_rename(from, to, owner.map(|o| (o, old_key, old)), &mut changes)?;
-            return self.record(changes);
+            self.record(changes)?;
+            return Ok(None);
         };
         // A name that stays in its place takes another object.
-        let free = |slot: core::result::Result<Key, Option<Key>>| match slot {
-            Ok(_) => Err(Error::Corrupt),
-            Err(free) => free.ok_or(Error::Full),
-        };
         let new_key = Key(to, NAME, position);
         changes.push((new_key, Some(name_value(source, kind, new))));
-        let slot = free(self.parent_slot(source, to, new))?;
+        let slot = self.parent_slot(source, to, new)?.free()?;
         changes.push((slot, Some(parent_value(to, new))));
         if flags == RENAME_EXCHANGE {
             changes.push((old_key, Some(name_value(id, other, old))));
-            let gone = self.parent_slot(id, to, new);
-            changes.push((gone.map_err(|_| Error::Corrupt)?, None));
-            let slot = free(self.parent_slot(id, from, old))?;
+            let gone = self.parent_slot(id, to, new)?;
+            changes.push((gone.taken(Error::Corrupt)?, None));
+            let slot = self.parent_slot(id, from, old)?.free()?;
             changes.push((slot, Some(parent_value(from, old))));
             let mut inode = self.inode(id)?;
             inode.ctime = self.now;
@@ -391,7 +424,7 @@ impl<D: Device> Volume<D> {
         }
         self.finish_rename(from, to, owner.map(|o| (o, old_key, old)), &mut changes)?;
         self.record(changes)?;
-        large.map_or(Ok(()), |id| self.release(id))
+        Ok(large)
     }
 
     fn finish_rename(
@@ -429,6 +462,13 @@ impl<D: Device> Volume<D> {
     /// [`release`](Self::release) to free if `keep` says that it is in use.
     pub fn unlink(&mut self, parent: u64, name: &[u8], keep: bool) -> Result<()> {
         self.writable()?;
+        let large = self.attempt(|fs| fs.take_name(parent, name, keep))?;
+        large.map_or(Ok(()), |id| self.release(id))
+    }
+
+    /// Takes a name away in one record. Returns the object if it was the last
+    /// and there is more content than the record can set free.
+    fn take_name(&mut self, parent: u64, name: &[u8], keep: bool) -> Result<Option<u64>> {
         let entry = self.entry(parent, name)?;
         let (id, key) = (entry.id, Key(parent, NAME, entry.position));
         self.check_empty(id)?;
@@ -438,17 +478,14 @@ impl<D: Device> Volume<D> {
         self.drop_name(id, parent, name, keep || large, &mut changes)?;
         changes.push(self.touch(parent)?);
         self.record(changes)?;
-        if large {
-            self.release(id)?;
-        }
-        Ok(())
+        Ok(large.then_some(id))
     }
 
     /// Whether an object would go with its last name and has more content
     /// than one record can set free. It loses the name first, so that a
     /// crash in between leaves no part of a file under it.
     fn is_large(&self, id: u64) -> Result<bool> {
-        Ok(self.inode(id)?.links == 1 && self.step(id, 0).is_some())
+        Ok(self.inode(id)?.links == 1 && self.step(id, 0)?.is_some())
     }
 
     /// What takes the parent item of a name away and the object with it if
@@ -466,8 +503,8 @@ impl<D: Device> Volume<D> {
         if inode.links == 0 && !(keep && inode.kind != Kind::Directory) {
             return self.delete_object(id, changes);
         }
-        let gone = self.parent_slot(id, parent, name);
-        changes.push((gone.map_err(|_| Error::Corrupt)?, None));
+        let gone = self.parent_slot(id, parent, name)?;
+        changes.push((gone.taken(Error::Corrupt)?, None));
         if inode.links == 0 {
             changes.push((Key(0, ORPHAN, id), Some(Vec::new())));
         }
@@ -478,7 +515,7 @@ impl<D: Device> Volume<D> {
 
     fn check_empty(&self, id: u64) -> Result<()> {
         let mut names = self.tree.range(Key(id, NAME, 0), Key(id, NAME, u64::MAX));
-        match names.next() {
+        match names.next().transpose()? {
             Some(_) => Err(Error::NotEmpty),
             None => Ok(()),
         }
@@ -487,14 +524,16 @@ impl<D: Device> Volume<D> {
     /// Frees an object without a name, once nothing uses it.
     pub fn release(&mut self, id: u64) -> Result<()> {
         self.writable()?;
-        if self.inode(id)?.links != 0 {
+        if self.look(|fs| fs.inode(id))?.links != 0 {
             return Err(Error::Invalid);
         }
         self.cut(id, 0)?;
-        self.reserve(Needs::REMOVAL)?;
-        let mut changes = vec![(Key(0, ORPHAN, id), None)];
-        self.delete_object(id, &mut changes)?;
-        self.record(changes)
+        self.attempt(|fs| {
+            fs.reserve(Needs::REMOVAL)?;
+            let mut changes = vec![(Key(0, ORPHAN, id), None)];
+            fs.delete_object(id, &mut changes)?;
+            fs.record(changes)
+        })
     }
 
     /// Frees every object that lost its last name in use, which a crash
@@ -504,11 +543,13 @@ impl<D: Device> Volume<D> {
     /// set free must not be written before they are durable.
     pub fn release_orphans(&mut self) -> Result<usize> {
         self.commit(|fs| fs.disk.flush())?;
-        let orphans: Vec<u64> = self
-            .tree
-            .range(Key(0, ORPHAN, 0), Key(0, ORPHAN, u64::MAX))
-            .map(|(key, _)| key.2)
-            .collect();
+        let orphans = self.look(|fs| {
+            let orphans = Key(0, ORPHAN, 0)..Key(0, ORPHAN, u64::MAX);
+            let orphans = fs.tree.range(orphans.start, orphans.end);
+            orphans
+                .map(|item| Ok(item?.0 .2))
+                .collect::<Result<Vec<u64>>>()
+        })?;
         for &id in &orphans {
             self.release(id)?;
         }
@@ -516,7 +557,8 @@ impl<D: Device> Volume<D> {
     }
 
     fn delete_object(&self, id: u64, changes: &mut Vec<Change>) -> Result<()> {
-        for (key, value) in self.tree.range(Key(id, 0, 0), Key(id, u8::MAX, u64::MAX)) {
+        for item in self.tree.range(Key(id, 0, 0), Key(id, u8::MAX, u64::MAX)) {
+            let (key, value) = item?;
             match key.1 {
                 NAME => return Err(Error::NotEmpty),
                 EXTENT => changes.push(data::Extent::parse(value)?.free(0)),

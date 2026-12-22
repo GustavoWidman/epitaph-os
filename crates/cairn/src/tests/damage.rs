@@ -155,6 +155,7 @@ impl Device for Image {
 }
 
 fn read_volume(fs: &mut Volume<Image>, max_file_size: usize) -> Result<Model> {
+    fs.load_all()?;
     let mut model = Model::new();
     let mut visited = BTreeSet::new();
     let mut stack = vec![(ROOT, Vec::new())];
@@ -324,12 +325,12 @@ impl Builder {
     }
 
     fn note_extents(&mut self, id: u64) {
-        for (_, v) in self
+        for item in self
             .fs
             .tree
             .range(Key(id, EXTENT, 0), Key(id, EXTENT, u64::MAX))
         {
-            let mut slice = v;
+            let mut slice = item.unwrap().1;
             let block = u32le(&mut slice).unwrap();
             let _birth = u64le(&mut slice).unwrap();
             let count = (slice.len() / 4) as u32;

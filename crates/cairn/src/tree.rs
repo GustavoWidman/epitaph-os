@@ -1,5 +1,7 @@
-//! B+ tree. The in-memory index maps lower bounds to resident leaves.
-//! Checkpoints reuse clean leaves and pack the separator levels bottom up.
+//! B+ tree. The index in memory has the lower bound of every leaf and where it
+//! is. The leaves come when somebody needs them: until then whoever asks for
+//! an item of one gets [`Error::Absent`]. Checkpoints reuse clean leaves and
+//! pack the separator levels bottom up.
 
 use super::*;
 pub(super) use leaf::SPLIT;
@@ -14,8 +16,8 @@ pub(super) const MAX_VALUE: usize = BLOCK;
 pub(super) const HEADER: usize = 5; // level, length
 const POINTER: usize = 16; // block, checksum, generation
 const FANOUT: usize = (NODE - HEADER) / (KEY + POINTER);
-/// How many nodes a mount reads at once, 1 MiB.
-const READ: usize = 64;
+/// How many nodes are read at once at most, 1 MiB.
+pub(super) const READ: usize = 64;
 
 /// About how much memory an item with a value of `bytes` bytes comes to in a
 /// tree that grows. Splits leave leaves about half full at worst.
@@ -64,9 +66,61 @@ impl Pointer {
     }
 }
 
+/// About how much memory a leaf takes that is in the index and nowhere else.
+const SLOT: usize = 96;
+
+/// What the index has of a leaf.
+#[derive(Default)]
+struct Slot {
+    /// Where the disk has it, unless it changed since.
+    saved: Option<Pointer>,
+    /// The leaf, unless it is only on the disk.
+    leaf: Option<Box<Leaf>>,
+}
+
+impl Slot {
+    fn new(leaf: Leaf) -> Self {
+        Self {
+            saved: None,
+            leaf: Some(Box::new(leaf)),
+        }
+    }
+
+    /// What it takes once the leaf is there, which any reader can ask for.
+    fn memory(&self) -> usize {
+        let leaf = self.leaf.as_ref();
+        SLOT + leaf.map_or(Leaf::LEAST_MEMORY, |leaf| leaf.memory())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.leaf.as_ref().is_some_and(|leaf| leaf.is_empty())
+    }
+
+    /// Whether the next checkpoint writes it. One without items goes then,
+    /// but for the first.
+    fn is_changed(&self, key: Key) -> bool {
+        self.saved.is_none() && (key == Key::default() || !self.is_empty())
+    }
+
+    /// Whether it changed and has less than half of what fits.
+    fn is_sparse(&self) -> bool {
+        let leaf = self.leaf.as_ref();
+        self.saved.is_none() && leaf.is_some_and(|leaf| leaf.bytes() < NODE / 2)
+    }
+}
+
+/// The error of who needs the leaves with the keys of `low..=high`.
+fn absent(low: Key, high: Key) -> Error {
+    Error::Absent(Box::new(Absent {
+        low: (low.0, low.1, low.2),
+        high: (high.0, high.1, high.2),
+    }))
+}
+
 #[derive(Default)]
 pub(super) struct Tree {
-    leaves: BTreeMap<Key, Leaf>,
+    /// All leaves, by the first key that each may have.
+    slots: BTreeMap<Key, Slot>,
     /// About how much memory all leaves take.
     memory: usize,
     obsolete: Vec<u32>,
@@ -81,20 +135,46 @@ pub(super) struct Tree {
 
 impl Tree {
     /// The leaves that have or would have the keys of `range`.
-    fn under(&self, (low, high): (Key, Key)) -> impl Iterator<Item = &Leaf> {
-        self.leaves
-            .range(self.lower(low)..=high)
-            .map(|(_, leaf)| leaf)
+    fn under(&self, (low, high): (Key, Key)) -> impl Iterator<Item = (Key, &Slot)> {
+        let slots = self.slots.range(self.lower(low)..=high);
+        slots.map(|(&key, slot)| (key, slot))
     }
 
     pub fn leaves_of(&self, range: (Key, Key)) -> usize {
         self.under(range).count()
     }
 
+    /// Fails with [`Error::Absent`] unless all leaves of `low..=high` are in
+    /// memory.
+    pub fn need(&self, low: Key, high: Key) -> Result<()> {
+        match self
+            .under((low, high))
+            .find(|(_, slot)| slot.leaf.is_none())
+        {
+            Some((key, _)) => Err(absent(key, high)),
+            None => Ok(()),
+        }
+    }
+
+    /// Up to [`READ`] leaves that are not in memory, of those that `absent`
+    /// asks for.
+    pub fn missing(&self, absent: &Absent) -> Vec<Key> {
+        let key = |place: cairn_device::Place| Key(place.0, place.1, place.2);
+        self.under((key(absent.low), key(absent.high)))
+            .filter(|(_, slot)| slot.leaf.is_none())
+            .map(|(key, _)| key)
+            .take(READ)
+            .collect()
+    }
+
     /// How many leaves come at most when items with `bytes` in all go to
-    /// `range`. One with room for all of them does not split. See [`SPLIT`].
+    /// `range`, whose leaves are in memory. One with room for all of them
+    /// does not split. See [`SPLIT`].
     pub fn splits(&self, range: (Key, Key), bytes: usize) -> usize {
-        let is_short = |leaf: &&Leaf| HEADER + leaf.bytes() + bytes > NODE;
+        let is_short = |(_, slot): &(Key, &Slot)| {
+            let leaf = slot.leaf.as_ref();
+            leaf.is_none_or(|leaf| HEADER + leaf.bytes() + bytes > NODE)
+        };
         match self.under(range).filter(is_short).count() {
             0 => 0,
             full => full + bytes / SPLIT,
@@ -115,7 +195,7 @@ impl Tree {
     /// `touched` leaves that adds up to `added` ones: every leaf that changed
     /// and all levels above.
     pub fn written(&self, touched: usize, added: usize) -> usize {
-        let leaves = self.leaves.len();
+        let leaves = self.slots.len();
         (self.changed + touched).min(leaves) + added + Self::above(leaves + added)
     }
 
@@ -124,7 +204,7 @@ impl Tree {
     /// changed or came. The first gives back those of the nodes it replaces,
     /// so a leaf that the change only touches does not count.
     pub fn lasting(&self, added: usize, spare: usize) -> usize {
-        let leaves = self.leaves.len() + added;
+        let leaves = self.slots.len() + added;
         let first = self.changed + added + Self::above(leaves);
         let second = spare.min(leaves + 1) + Self::above(leaves + 1);
         (first + second).saturating_sub(self.obsolete.len())
@@ -138,66 +218,77 @@ impl Tree {
         self.changed != 0
     }
 
-    pub fn range(&self, low: Key, high: Key) -> impl Iterator<Item = (Key, &[u8])> {
-        self.under((low, high))
-            .flat_map(move |leaf| leaf.within(low, high))
+    /// The items with keys of `low..=high`. An error stands for the items of
+    /// a leaf that is not in memory.
+    pub fn range(&self, low: Key, high: Key) -> impl Iterator<Item = Result<(Key, &[u8])>> {
+        self.under((low, high)).flat_map(move |(key, slot)| {
+            let leaf = slot.leaf.as_deref();
+            let missing = leaf.is_none().then(|| Err(absent(key, high)));
+            let items = leaf.map(|leaf| leaf.within(low, high));
+            items.into_iter().flatten().map(Ok).chain(missing)
+        })
     }
 
     fn lower(&self, key: Key) -> Key {
-        self.leaves
+        self.slots
             .range(..=key)
             .next_back()
             .map_or(Key::default(), |(&k, _)| k)
     }
 
-    pub fn floor(&self, key: Key) -> Option<(Key, &[u8])> {
-        self.leaves.range(..=key).rev().find_map(|(_, leaf)| {
-            let slot = match leaf.find(key) {
-                Ok(slot) => slot,
-                Err(slot) => slot.checked_sub(1)?,
-            };
-            Some(leaf.item(slot))
-        })
+    /// The last item whose key is `key` or before it.
+    pub fn floor(&self, key: Key) -> Result<Option<(Key, &[u8])>> {
+        for (&low, slot) in self.slots.range(..=key).rev() {
+            let leaf = slot.leaf.as_deref().ok_or_else(|| absent(low, key))?;
+            let (Ok(end) | Err(end)) = leaf.find(key).map(|slot| slot + 1);
+            if let Some(slot) = end.checked_sub(1) {
+                return Ok(Some(leaf.item(slot)));
+            }
+        }
+        Ok(None)
     }
 
-    pub fn get(&self, key: Key) -> Option<&[u8]> {
-        let (_, leaf) = self.leaves.range(..=key).next_back()?;
-        leaf.find(key).ok().map(|slot| leaf.item(slot).1)
+    pub fn get(&self, key: Key) -> Result<Option<&[u8]>> {
+        let Some((&low, slot)) = self.slots.range(..=key).next_back() else {
+            return Ok(None);
+        };
+        let leaf = slot.leaf.as_deref().ok_or_else(|| absent(low, key))?;
+        Ok(leaf.find(key).ok().map(|slot| leaf.item(slot).1))
     }
 
     // A checksum update changes neither the key nor the length of the item.
     pub fn edit(&mut self, key: Key) -> Result<&mut [u8]> {
-        let (_, leaf) = self
-            .leaves
+        let (&low, slot) = self
+            .slots
             .range_mut(..=key)
             .next_back()
             .ok_or(Error::Corrupt)?;
-        let slot = leaf.find(key).map_err(|_| Error::Corrupt)?;
-        if let Some(ptr) = leaf.saved.take() {
+        let leaf = slot.leaf.as_deref_mut().ok_or_else(|| absent(low, key))?;
+        let index = leaf.find(key).map_err(|_| Error::Corrupt)?;
+        if let Some(ptr) = slot.saved.take() {
             self.obsolete.push(ptr.0);
             self.changed += 1;
         }
         #[cfg(test)]
         self.replaced.push(key);
-        Ok(leaf.value_mut(slot))
+        Ok(leaf.value_mut(index))
     }
 
+    /// Gives `key` a value, or takes its item away. Its leaf is in memory.
     pub fn set(&mut self, key: Key, value: Option<&[u8]>) -> Result<()> {
         if value.is_some_and(|v| v.len() > MAX_VALUE) {
             return Err(Error::Corrupt);
         }
         let low = self.lower(key);
-        let changed = &mut self.changed;
-        let leaf = self.leaves.entry(low).or_insert_with(|| {
-            *changed += 1;
-            self.memory += Leaf::default().memory();
-            Leaf::default()
-        });
-        self.memory -= leaf.memory();
-        if let Some(ptr) = leaf.saved.take() {
-            self.obsolete.push(ptr.0);
+        let slot = self.slots.entry(low).or_insert_with(|| {
+            let slot = Slot::new(Leaf::default());
             self.changed += 1;
-        }
+            self.memory += slot.memory();
+            slot
+        });
+        let old = (slot.memory(), usize::from(slot.is_changed(low)));
+        let leaf = slot.leaf.as_deref_mut().ok_or_else(|| absent(low, key))?;
+        self.obsolete.extend(slot.saved.take().map(|ptr| ptr.0));
         let found = leaf.find(key);
         #[cfg(test)]
         if found.is_ok() {
@@ -211,42 +302,117 @@ impl Tree {
             }
             (None, Err(_)) => None,
         };
-        if leaf.is_empty() && low != Key::default() {
-            self.leaves.remove(&low);
-            self.changed -= 1;
-            return Ok(());
-        }
-        self.memory += leaf.memory();
+        self.memory = self.memory + slot.memory() - old.0;
+        self.changed = self.changed + usize::from(slot.is_changed(low)) - old.1;
+        let is_gone = slot.is_empty() && low != Key::default();
         if let Some(right) = right {
+            let low = right.key(0);
+            let right = Slot::new(right);
             self.memory += right.memory();
-            self.leaves.insert(right.key(0), right);
             self.changed += 1;
+            self.slots.insert(low, right);
+        }
+        // The leaf before takes over its keys. If that one is not in memory,
+        // the change under way may still have items for these.
+        let is_known = |(_, slot): (&Key, &Slot)| slot.leaf.is_some();
+        if is_gone && self.before(low).is_some_and(is_known) {
+            self.forget(low);
         }
         Ok(())
     }
 
-    pub(super) fn has_empty_first(&self) -> bool {
-        self.leaves
-            .first_key_value()
-            .is_some_and(|(_, leaf)| leaf.is_empty())
+    /// Fails with [`Error::Absent`] unless [`set`](Self::set) and
+    /// [`edit`](Self::edit) find the leaves for all of `changes`.
+    pub fn need_for(&self, changes: &[Change]) -> Result<()> {
+        for (key, _) in changes {
+            match key.1 {
+                FREE => {}
+                // It changes the extent that has the block.
+                PAGE => drop(self.floor(Key(key.0, EXTENT, key.2))?),
+                NEW | LOGGED => self.need(Key(key.0, EXTENT, key.2), Key(key.0, EXTENT, key.2))?,
+                _ => self.need(*key, *key)?,
+            }
+        }
+        Ok(())
     }
 
-    /// Gives the place of a first leaf without items to the next one. The
-    /// first leaf is the only one that stays when its last item goes, as
-    /// keys below all others need one.
-    fn fill_first(&mut self) {
-        let first = Key::default();
-        if self.leaves.len() < 2 || !self.has_empty_first() {
+    /// Takes a leaf out of the index whose items are gone or elsewhere.
+    fn forget(&mut self, key: Key) -> Option<Slot> {
+        let gone = self.slots.remove(&key)?;
+        self.memory -= gone.memory();
+        self.obsolete.extend(gone.saved.map(|ptr| ptr.0));
+        Some(gone)
+    }
+
+    pub(super) fn has_empty_first(&self) -> bool {
+        let first = self.slots.first_key_value();
+        first.is_some_and(|(_, slot)| slot.is_empty())
+    }
+
+    /// Takes the leaves without items out of the index. A first one gives its
+    /// place to the next, as keys below all others need one.
+    pub fn tidy(&mut self) {
+        #[cfg(test)]
+        if self.keep_first {
             return;
         }
-        if let Some(gone) = self.leaves.remove(&first) {
-            self.memory -= gone.memory();
-            self.obsolete.extend(gone.saved.map(|ptr| ptr.0));
+        let first = Key::default();
+        let slots = self.slots.iter();
+        let empty = slots.filter(|(&key, slot)| key != first && slot.is_empty());
+        let empty: Vec<Key> = empty.map(|(&key, _)| key).collect();
+        for key in empty {
+            self.forget(key);
         }
+        if self.slots.len() < 2 || !self.has_empty_first() {
+            return;
+        }
+        self.changed -= usize::from(self.slots[&first].is_changed(first));
+        self.forget(first);
         // Its node can stay, which does not say where its range starts.
-        if let Some((_, next)) = self.leaves.pop_first() {
-            self.leaves.insert(first, next);
+        if let Some((_, next)) = self.slots.pop_first() {
+            self.slots.insert(first, next);
         }
+    }
+
+    /// Whether the leaf at `other` has room for `bytes` more, as far as is
+    /// known: `None` if it is not in memory.
+    fn fits(&self, other: Option<(&Key, &Slot)>, bytes: usize) -> Option<Option<Key>> {
+        let Some((&key, slot)) = other else {
+            return Some(None);
+        };
+        let leaf = slot.leaf.as_ref()?;
+        Some((leaf.bytes() + bytes <= MOST_LEFT).then_some(key))
+    }
+
+    fn before(&self, key: Key) -> Option<(&Key, &Slot)> {
+        self.slots.range(..key).next_back()
+    }
+
+    fn after(&self, key: Key) -> Option<(&Key, &Slot)> {
+        self.slots.range(key..).nth(1)
+    }
+
+    fn sparse(&self) -> impl Iterator<Item = (Key, usize)> + '_ {
+        let sparse = self.slots.iter().filter(|(_, slot)| slot.is_sparse());
+        sparse.filter_map(|(&key, slot)| Some((key, slot.leaf.as_ref()?.bytes())))
+    }
+
+    /// The leaves not in memory that [`merge`](Self::merge) wants to join
+    /// others with. With them there may be more.
+    pub fn neighbours(&self) -> Vec<Key> {
+        let mut wanted = Vec::new();
+        for (key, bytes) in self.sparse() {
+            let mut sides = [self.before(key), self.after(key)].into_iter();
+            // As long as one says that it has no room.
+            let absent = sides.find_map(|side| match self.fits(side, bytes) {
+                Some(None) => None,
+                Some(Some(_)) => Some(None),
+                None => Some(side.map(|(&key, _)| key)),
+            });
+            wanted.extend(absent.flatten());
+        }
+        wanted.dedup();
+        wanted
     }
 
     /// Joins leaves that changed and are less than half full with a
@@ -254,30 +420,22 @@ impl Tree {
     /// [`MOST_LEFT`]. They are written anyway, so one node takes the place
     /// of two. Two that a split left and that lost half of their bytes since
     /// make one. Two that were filled to the end before they lost half do
-    /// not, as they still have about a whole node together.
+    /// not, as they still have about a whole node together. One that is not
+    /// in memory stays as it is.
     fn merge(&mut self) {
         #[cfg(test)]
         if self.keep_first {
             return;
         }
-        self.fill_first();
-        let few = |leaf: &Leaf| leaf.saved.is_none() && leaf.bytes() < NODE / 2;
-        let sparse: Vec<Key> = self
-            .leaves
-            .iter()
-            .filter(|(_, leaf)| few(leaf))
-            .map(|(&key, _)| key)
-            .collect();
+        let sparse: Vec<Key> = self.sparse().map(|(key, _)| key).collect();
         for key in sparse {
             // One before may have taken it, or it took others.
-            let Some(bytes) = self.leaves.get(&key).filter(|l| few(l)).map(Leaf::bytes) else {
+            let Some(slot) = self.slots.get(&key).filter(|slot| slot.is_sparse()) else {
                 continue;
             };
-            let fits = |(&other, leaf): (&Key, &Leaf)| {
-                (leaf.bytes() + bytes <= MOST_LEFT).then_some(other)
-            };
-            let before = self.leaves.range(..key).next_back().and_then(fits);
-            let after = || self.leaves.range(key..).nth(1).and_then(fits);
+            let bytes = slot.leaf.as_ref().map_or(0, |leaf| leaf.bytes());
+            let before = self.fits(self.before(key), bytes).flatten();
+            let after = || self.fits(self.after(key), bytes).flatten();
             let (into, from) = match before {
                 Some(before) => (before, key),
                 None => match after() {
@@ -285,14 +443,17 @@ impl Tree {
                     None => continue,
                 },
             };
-            let gone = self.leaves.remove(&from).unwrap();
-            let leaf = self.leaves.get_mut(&into).unwrap();
-            self.memory -= gone.memory() + leaf.memory();
-            leaf.append(&gone);
-            self.memory += leaf.memory();
-            for ptr in [leaf.saved.take(), gone.saved].into_iter().flatten() {
-                self.obsolete.push(ptr.0);
+            let gone = self.forget(from).and_then(|slot| slot.leaf);
+            let slot = self.slots.get_mut(&into);
+            let (Some(gone), Some(slot)) = (gone, slot) else {
+                continue;
+            };
+            self.memory -= slot.memory();
+            if let Some(leaf) = &mut slot.leaf {
+                leaf.append(&gone);
             }
+            self.memory += slot.memory();
+            self.obsolete.extend(slot.saved.take().map(|ptr| ptr.0));
         }
     }
 
@@ -302,6 +463,7 @@ impl Tree {
         space: &mut Space,
         generation: u64,
     ) -> Result<Pointer> {
+        self.tidy();
         self.merge();
         for block in self.obsolete.drain(..) {
             space.retire(block, NODE_BLOCKS)?;
@@ -316,12 +478,17 @@ impl Tree {
             Ok(Pointer(block, crc(node), generation))
         };
         let mut entries = Vec::new();
-        for (&key, leaf) in &mut self.leaves {
-            if leaf.saved.is_none() {
-                let (node, size) = leaf.node();
-                leaf.saved = Some(save(node, size, 0)?);
-            }
-            entries.push((key, leaf.saved.unwrap()));
+        for (&key, slot) in &mut self.slots {
+            let saved = match (slot.saved, &mut slot.leaf) {
+                (Some(saved), _) => saved,
+                (None, Some(leaf)) => {
+                    let (node, size) = leaf.node();
+                    save(node, size, 0)?
+                }
+                (None, None) => return Err(Error::Corrupt),
+            };
+            slot.saved = Some(saved);
+            entries.push((key, saved));
         }
         let mut level = 0;
         while entries.len() > 1 {
@@ -344,8 +511,10 @@ impl Tree {
         entries.first().map(|e| e.1).ok_or(Error::Corrupt)
     }
 
-    /// Reads all nodes, [`READ`] of them at once where a level has so many.
-    /// Stops with [`Error::Memory`] when the leaves take more than `most`.
+    /// Reads the nodes above the leaves, [`READ`] of them at once where a
+    /// level has so many, and learns from them where the leaves are. A root
+    /// that is a leaf comes too. Stops with [`Error::Memory`] when all leaves
+    /// together would take more than `most`.
     pub fn load(
         &mut self,
         disk: &mut impl Device,
@@ -355,35 +524,45 @@ impl Tree {
     ) -> Result<()> {
         let mut todo = vec![(root, Key::default(), None, None)];
         let mut seen = alloc::collections::BTreeSet::new();
-        let mut bytes = vec![0; READ * NODE];
+        // Nodes start at multiples of their size.
+        let mut check = |ptr: Pointer| match space.validate_node(ptr.0) {
+            Ok(()) if !seen.insert(ptr.0) => Err(Error::Corrupt),
+            result => result,
+        };
+        check(root)?;
+        let mut bytes = Vec::new();
         while !todo.is_empty() {
             let nodes = todo.split_off(todo.len().saturating_sub(READ));
-            for (ptr, ..) in &nodes {
-                space.validate_node(ptr.0)?;
-                // Nodes start at multiples of their size.
-                if !seen.insert(ptr.0) {
-                    return Err(Error::Corrupt);
-                }
-            }
+            bytes.resize(nodes.len() * NODE, 0);
             let places = nodes.iter().map(|(ptr, ..)| ptr.0);
             let mut places: Vec<_> = places.zip(bytes.chunks_mut(NODE)).collect();
             disk.read_each(&mut places)?;
             for ((ptr, low, high, expected), (_, node)) in nodes.into_iter().zip(&places) {
-                match parse(node, ptr, low, high, expected, disk.blocks())? {
-                    Node::Leaf(leaf) => {
-                        self.memory += leaf.memory();
-                        if self.memory > most {
-                            return Err(Error::Memory);
-                        }
-                        if self.leaves.insert(low, leaf).is_some() {
-                            return Err(Error::Corrupt);
-                        }
+                let mut add = |key: Key, ptr: Pointer, leaf: Option<Leaf>| {
+                    let slot = Slot {
+                        saved: Some(ptr),
+                        leaf: leaf.map(Box::new),
+                    };
+                    self.memory += slot.memory();
+                    if self.memory > most {
+                        return Err(Error::Memory);
                     }
+                    match self.slots.insert(key, slot) {
+                        Some(_) => Err(Error::Corrupt),
+                        None => Ok(()),
+                    }
+                };
+                match parse(node, ptr, low, high, expected, disk.blocks())? {
+                    Node::Leaf(leaf) => add(low, ptr, Some(leaf))?,
                     Node::Branch(level, children) => {
                         self.obsolete.push(ptr.0);
                         let mut upper = high;
                         for (key, child) in children.into_iter().rev() {
-                            todo.push((child, key, upper, Some(level - 1)));
+                            check(child)?;
+                            match level {
+                                1 => add(key, child, None)?,
+                                _ => todo.push((child, key, upper, Some(level - 1))),
+                            }
                             upper = Some(key);
                         }
                     }
@@ -391,6 +570,87 @@ impl Tree {
             }
         }
         Ok(())
+    }
+
+    /// Reads the leaves at `keys`, or the first of them if there is no memory
+    /// for all, and says of each how that went. One that is there already
+    /// stays.
+    pub fn read(&mut self, disk: &mut impl Device, mut keys: &[Key]) -> Vec<Result<()>> {
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(keys.len() * NODE).is_err() {
+            keys = &keys[..1];
+            if bytes.try_reserve_exact(NODE).is_err() {
+                return vec![Err(Error::Memory)];
+            }
+        }
+        bytes.resize(keys.len() * NODE, 0);
+        let pointers = keys.iter().map(|key| self.slots.get(key)?.saved);
+        let pointers: Vec<Option<Pointer>> = pointers.collect();
+        let mut places: Vec<_> = pointers
+            .iter()
+            .zip(bytes.chunks_mut(NODE))
+            .filter_map(|(ptr, node)| Some((ptr.as_ref()?.0, node)))
+            .collect();
+        // One that fails is no reason to go without the others.
+        let mut results = Vec::with_capacity(keys.len());
+        let are_all_read = disk.read_each(&mut places).is_ok();
+        for ((&key, ptr), node) in keys.iter().zip(pointers).zip(bytes.chunks_mut(NODE)) {
+            results.push(ptr.map_or(Ok(()), |ptr| {
+                if !are_all_read {
+                    disk.read(ptr.0, node)?;
+                }
+                self.put(key, ptr, node, disk.blocks())
+            }));
+        }
+        results
+    }
+
+    /// Has the leaf at `key` in memory, which is `node` if the disk still has
+    /// it where `ptr` says.
+    fn put(&mut self, key: Key, ptr: Pointer, node: &[u8], blocks: u32) -> Result<()> {
+        let mut slots = self.slots.range_mut(key..);
+        let Some((&low, slot)) = slots.next().filter(|(&low, _)| low == key) else {
+            return Ok(());
+        };
+        if slot.leaf.is_some() || slot.saved.is_none_or(|saved| saved.0 != ptr.0) {
+            return Ok(());
+        }
+        // The leaves behind it may be gone, and with them the end of its
+        // range that the disk has.
+        let last = Key(u64::MAX, u8::MAX, u64::MAX);
+        let high = slots.next().map_or(last, |(&high, _)| high);
+        let Node::Leaf(leaf) = parse(node, ptr, low, Some(high), Some(0), blocks)? else {
+            return Err(Error::Corrupt);
+        };
+        self.memory -= slot.memory();
+        slot.leaf = Some(Box::new(leaf));
+        self.memory += slot.memory();
+        Ok(())
+    }
+
+    /// Where the disk has the leaf of `key`.
+    #[cfg(test)]
+    pub fn place_of(&self, key: Key) -> u32 {
+        let slot = self.under((key, key)).next();
+        slot.and_then(|(_, slot)| slot.saved).map_or(0, |ptr| ptr.0)
+    }
+
+    /// Lets a random leaf go that the disk has too, or all of them.
+    #[cfg(test)]
+    pub fn drop_some(&mut self, random: u64) {
+        let is_clean = |slot: &&mut Slot| slot.saved.is_some() && slot.leaf.is_some();
+        let count = self.slots.values_mut().filter(is_clean).count() as u64;
+        let Some(chosen) = (random >> 8).checked_rem(count) else {
+            return;
+        };
+        let clean = self.slots.values_mut().filter(is_clean).enumerate();
+        for (index, slot) in clean {
+            if random.is_multiple_of(16) || index as u64 == chosen {
+                self.memory -= slot.memory();
+                slot.leaf = None;
+                self.memory += slot.memory();
+            }
+        }
     }
 }
 
@@ -450,7 +710,7 @@ pub(super) fn parse(
         last = Some(k);
     }
     Ok(if level == 0 {
-        Node::Leaf(Leaf::read(node, starts, len, ptr))
+        Node::Leaf(Leaf::read(node, starts, len))
     } else {
         Node::Branch(level, children)
     })
