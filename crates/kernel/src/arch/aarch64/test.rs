@@ -4,15 +4,16 @@ use alloc::boxed::Box;
 
 use spcr::Width;
 
-use super::serial::Spaced;
+use super::{serial::Spaced, Aarch64};
 use crate::{
-    arch::{contract::serial::Input, ns16550::Ns16550},
+    acpi::{ByteRegister, Fadt},
+    arch::{contract::serial::Input, ns16550::Ns16550, Platform},
     dma::Shared,
     mmio::Registers,
     test::{check, Test, TestResult},
 };
 
-pub(crate) const TESTS: &[Test] = &[("serial_16550", serial_16550)];
+pub(crate) const TESTS: &[Test] = &[("serial_16550", serial_16550), ("reset", reset)];
 
 /// The driver of the 16550 finds the registers wherever a machine has them.
 fn serial_16550() -> TestResult {
@@ -43,4 +44,28 @@ fn drives(width: Width) -> TestResult {
     check(port.receive() == Some(Input::Byte(b'e')), "no byte to read")?;
     memory.store(place(LINE_STATUS), ROOM_AND_BREAK);
     check(port.receive() == Some(Input::Break), "no break")
+}
+
+/// A machine whose PSCI does not reset it has a register that does.
+fn reset() -> TestResult {
+    let memory: &'static Shared = Box::leak(Box::new(Shared::new(4096)?));
+    let register = |offset, value| {
+        let registers = Registers::simulated(memory).window(offset, 1)?;
+        Ok::<_, &str>(Some((ByteRegister::Memory(registers), value)))
+    };
+    let fadt = Fadt {
+        soft_off: None,
+        sleep_control: register(1, 0x34)?,
+        psci: None,
+        reset: register(0, 0x12)?,
+        timer: None,
+    };
+    Aarch64::reset(&fadt);
+    let written = [0, 1].map(|offset| memory.load::<u8>(offset));
+    check(written == [0x12, 0], "a reset without its register")?;
+    Aarch64::power_off(&fadt);
+    check(
+        memory.load::<u8>(1) == 0x34,
+        "no way to turn the machine off",
+    )
 }
