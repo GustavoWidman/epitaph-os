@@ -62,6 +62,7 @@ const SUITES: &[(&str, &[Test])] = &[
     ("text", text::TESTS),
     ("mapper", mapper::TESTS),
     ("cairn", cairn::TESTS),
+    ("ahci", block::ahci::test::TESTS),
     ("disks", disks::TESTS),
     ("dma", dma::TESTS),
     ("net", net::TESTS),

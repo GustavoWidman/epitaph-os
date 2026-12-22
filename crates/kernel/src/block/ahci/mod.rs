@@ -7,6 +7,8 @@ mod ioctl;
 mod port;
 mod recovery;
 mod register;
+#[cfg(feature = "ktest")]
+pub(crate) mod test;
 
 use super::{
     watchdog, Backend, Disk, Driver, Features, Kind, Limits, Media, Op, Request, SECTOR_SIZE,
@@ -245,6 +247,8 @@ impl Controller {
                 if id.packet { Kind::Optical } else { Kind::Scsi },
                 disk,
             );
+            #[cfg(feature = "ktest")]
+            test::PORTS.lock().push((hba.clone(), index));
         }
     }
 
