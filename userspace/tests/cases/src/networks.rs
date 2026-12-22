@@ -426,11 +426,16 @@ pub fn ipv6_ready(machine: &Machine, name: &str, count: usize) -> bool {
 }
 
 /// Waits until `done`, for a few seconds at most.
-pub fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+pub fn eventually(what: &str, done: impl FnMut() -> bool) {
+    eventually_or(what, done, String::new);
+}
+
+/// Does what [`eventually`] says, and tells the `state` if it fails.
+pub fn eventually_or(what: &str, mut done: impl FnMut() -> bool, state: impl FnOnce() -> String) {
     let until = Instant::now() + Duration::from_secs(5);
     while !done() {
         if Instant::now() > until {
-            fail(format!("{what}: not in time"));
+            fail(format!("{what}: not in time{}", state()));
         }
         std::thread::sleep(Duration::from_millis(2));
     }
