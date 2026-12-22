@@ -274,6 +274,15 @@ impl Node {
         self.state.lock().rights = None;
     }
 
+    /// The server says that what is known of the file is old.
+    pub fn expire(&self) {
+        let mut state = self.state.lock();
+        state.version = self.connection.changed();
+        state.stale |= STATX_BASIC_STATS;
+        state.rights = None;
+        state.has_caps = None;
+    }
+
     pub fn has_set_id(&self) -> bool {
         self.metadata().perm & (S_ISUID | S_ISGID) != 0
     }

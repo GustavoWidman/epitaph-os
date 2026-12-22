@@ -193,9 +193,9 @@ impl View {
         };
         let answer = {
             let _turn = node.look()?;
-            let asked_at = connection.last_change();
+            let (asked_at, era) = (connection.last_change(), node.era());
             let answer = connection.ask(Request::read_dir(plus, node.id, read))?;
-            node.take_listed(&answer, plus, asked_at);
+            node.take_listed(&answer, plus, asked_at, era);
             answer
         };
         node.was_read();
