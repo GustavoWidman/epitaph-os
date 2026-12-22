@@ -20,7 +20,10 @@
 //! far to the log under the volume's lock, and flushes the disk without it.
 //! Those who ask meanwhile wait for one flush together. The flusher thread
 //! writes every dirty file back and does the same every 5 s, and takes a
-//! checkpoint when the last is 30 s old or the volume holds much in memory.
+//! checkpoint when the last is 30 s old. When the volume holds much in memory
+//! or in the log, another thread takes one, while programs go on with their
+//! changes. Only at further limits do they wait for it, those that write much
+//! data before the others.
 //!
 //! The first write or flush that the disk fails stops all writing, as only a
 //! mount can tell what the disk has. What is in memory can still be read.
@@ -178,6 +181,10 @@ struct Shared {
     /// Files the flusher writes back at once, without a commit.
     soon: SpinLock<BTreeSet<u64>>,
     flusher: sched::WaitQueue,
+    /// Whether a change left the volume with so much that it needs a
+    /// checkpoint, and where the thread waits that takes it.
+    is_heavy: AtomicBool,
+    saver: sched::WaitQueue,
     stop: AtomicBool,
     /// The mounts of it in the tree.
     mounts: Mounts<Shared>,
@@ -232,17 +239,10 @@ impl Shared {
         }
     }
 
-    /// Makes all changes durable that the volume has.
-    fn commit(&self) -> Result<(), Errno> {
-        self.commit_through(None)
-    }
-
     /// Makes the changes up to the generation `wanted` durable, or all, unless
     /// a flush that ran while this one waited has done so. Frees the orphans
-    /// nothing holds first. Takes a checkpoint in place of a record when the
-    /// volume holds more than memory can spare, or if all changes are wanted
-    /// and the last is old.
-    fn commit_through(&self, wanted: Option<u64>) -> Result<(), Errno> {
+    /// nothing holds first.
+    fn commit(&self, wanted: Option<u64>) -> Result<(), Errno> {
         let is_done = || {
             self.read_only.load(Ordering::Relaxed)
                 || wanted.is_some_and(|wanted| wanted <= self.durable.load(Ordering::Acquire))
@@ -253,26 +253,38 @@ impl Shared {
         if self.writes.failed() {
             return Err(Errno::EIO);
         }
-        let is_old = || {
-            let age = time::now().saturating_duration_since(*self.saved.lock());
-            wanted.is_none() && age >= CHECKPOINT_INTERVAL
-        };
-        if is_old() || self.volume.holds_much() {
-            self.send_unsent()?;
-        }
+        self.save_if(|| self.volume.holds_too_much())?;
         self.shrink_orphans();
         let _one = self.committing.lock();
         if is_done() {
             return Ok(());
         }
         self.reap();
-        let mut volume = self.volume.write_anyway();
-        if !volume.is_saved() && (is_old() || self.volume.holds_much()) {
-            volume.checkpoint().map_err(report)?;
-            self.saved_now(&volume);
+        self.make_durable(self.volume.write_anyway())
+    }
+
+    /// Takes a checkpoint if `is_time` says so, and still does when all has
+    /// gone to the disk that can go there while others use the volume.
+    fn save_if(&self, is_time: impl Fn() -> bool) -> Result<(), Errno> {
+        if !is_time() {
             return Ok(());
         }
-        self.make_durable(volume)
+        self.send_unsent()?;
+        // The checkpoint flushes with the volume held, which takes a disk
+        // long that has much in its cache.
+        self.writes.flush()?;
+        self.shrink_orphans();
+        let _one = self.committing.lock();
+        if !is_time() {
+            return Ok(());
+        }
+        self.reap();
+        let mut volume = self.volume.write_anyway();
+        if !volume.is_saved() {
+            volume.checkpoint().map_err(report)?;
+            self.saved_now(&volume);
+        }
+        Ok(())
     }
 
     /// Has the log take all changes of `volume` and flushes it, without the
@@ -325,12 +337,17 @@ impl Shared {
     }
 
     /// Makes everything written so far durable: `sync`, `syncfs` and the
-    /// flusher.
+    /// flusher. Takes a checkpoint if the last is old.
     fn sync(&self) -> Result<(), Errno> {
-        match self.read_only.load(Ordering::Relaxed) {
-            true => Ok(()),
-            false => self.write_back_all().and(self.commit()),
+        if self.read_only.load(Ordering::Relaxed) {
+            return Ok(());
         }
+        let written = self.write_back_all();
+        let is_old = || {
+            let age = time::now().saturating_duration_since(*self.saved.lock());
+            age >= CHECKPOINT_INTERVAL
+        };
+        written.and(self.save_if(is_old).and_then(|()| self.commit(None)))
     }
 
     /// Writes everything out and takes a checkpoint, once nothing changes the
@@ -420,22 +437,32 @@ impl Shared {
                     }
                 }
             }
-            self.after_change();
+            self.after_data();
         }
         result
     }
 
-    /// Takes a checkpoint when the volume holds much in memory, or leaves it
-    /// to the flusher when the caller must not wait. Called with no lock
-    /// held, after a change.
+    /// Has a checkpoint taken when the volume holds much, and waits for one
+    /// when it holds too much, if the caller may wait. Called after a change,
+    /// with no lock held that comes after a file's `writeback`.
     fn after_change(&self) {
+        self.relieve(|| self.volume.holds_too_much());
+    }
+
+    /// [`after_change`](Self::after_change) for who writes data back.
+    fn after_data(&self) {
+        self.relieve(|| self.volume.holds_too_much_data());
+    }
+
+    fn relieve(&self, must_wait: impl Fn() -> bool) {
         if !self.volume.holds_much() {
             return;
         }
+        self.is_heavy.store(true, Ordering::Release);
+        self.saver.wake_all();
         if sched::may_wait() {
-            let _ = self.commit();
-        } else {
-            self.kick();
+            // An error is the next `fsync`'s to tell.
+            let _ = self.save_if(must_wait);
         }
     }
 
@@ -448,7 +475,7 @@ impl Shared {
         let (dirty, dirtyable) = dirty_and_dirtyable();
         if dirty > dirtyable / 5 && sched::may_wait() {
             let _ = node.write_back();
-            self.after_change();
+            self.after_data();
             self.kick();
         } else if dirty > dirtyable / 10 {
             self.kick();
@@ -687,6 +714,13 @@ impl Shared {
         }
         forgotten
     }
+
+    /// Has both threads of the volume end.
+    fn stop_threads(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.flusher.wake_all();
+        self.saver.wake_all();
+    }
 }
 
 /// Runs the flusher of `shared`: writes everything back and commits every
@@ -725,6 +759,31 @@ fn flusher(shared: Arc<Shared>) {
             log!(
                 Error,
                 "Epitaph cairn: commit on {} failed: {err:?}",
+                shared.device.name
+            );
+        }
+    }
+}
+
+/// Takes the checkpoints that [`Shared::after_change`] asks for. The flusher
+/// does not, as it may have much to write back first.
+fn saver(shared: Arc<Shared>) {
+    loop {
+        shared.saver.wait_until(|| {
+            let is_called = shared.is_heavy.swap(false, Ordering::AcqRel)
+                || shared.stop.load(Ordering::Acquire);
+            is_called.then_some(())
+        });
+        if shared.stop.load(Ordering::Acquire) {
+            return;
+        }
+        if shared.writable().is_err() {
+            continue;
+        }
+        if let Err(err) = shared.save_if(|| shared.volume.holds_much()) {
+            log!(
+                Error,
+                "Epitaph cairn: checkpoint on {} failed: {err:?}",
                 shared.device.name
             );
         }
@@ -883,10 +942,9 @@ impl OnDisk for Shared {
         self.read_only.load(Ordering::Relaxed)
     }
 
-    /// Stops the flusher, writes everything out and takes a checkpoint.
+    /// Stops the threads, writes everything out and takes a checkpoint.
     fn shut_down(&self) {
-        self.stop.store(true, Ordering::Release);
-        self.flusher.wake_all();
+        self.stop_threads();
         if !self.read_only.load(Ordering::Relaxed) {
             if let Err(err) = self.close(false) {
                 log!(
@@ -1007,7 +1065,7 @@ fn open(device: &Arc<BlockDevice>, read_only: bool) -> Result<Volume<Disk>, Errn
     Ok(volume)
 }
 
-/// Wraps the opened `volume` for [`mount`] and starts its flusher.
+/// Wraps the opened `volume` for [`mount`] and starts its threads.
 #[inline(never)]
 fn start(
     volume: Volume<Disk>,
@@ -1037,13 +1095,20 @@ fn start(
         kick: AtomicBool::new(false),
         soon: SpinLock::new(BTreeSet::new()),
         flusher: sched::WaitQueue::new(),
+        is_heavy: AtomicBool::new(false),
+        saver: sched::WaitQueue::new(),
         stop: AtomicBool::new(false),
         mounts: Mounts::new(claim),
         name_lock: NameLock::new(),
     });
     let root = Node::get(&shared, cairn::ROOT)?;
-    let thread = shared.clone();
-    if sched::spawn("cairn-flush", move || flusher(thread)).is_err() {
+    let (first, second) = (shared.clone(), shared.clone());
+    let started = sched::spawn("cairn-flush", move || flusher(first))
+        .and_then(|_| sched::spawn("cairn-save", move || saver(second)));
+    if started.is_err() {
+        // One that runs has the device until it ends.
+        shared.stop_threads();
+        shared.mounts.let_go();
         let nodes = core::mem::take(&mut *shared.nodes.lock());
         drop(nodes);
         return Err(Errno::ENOMEM);
