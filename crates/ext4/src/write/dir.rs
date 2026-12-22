@@ -8,7 +8,7 @@
 //! directory becomes indexed, as Linux does. A removed entry's space joins
 //! the entry before it.
 
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec, vec::Vec};
 
 use super::extent::Extent;
 use crate::dir::{
@@ -21,6 +21,37 @@ use crate::{le16, le32, set16, set32, xattr, BlockSource, Error, FileType, Files
 
 /// The `rec_len` of `.` in a block that starts with it.
 const DOT_LEN: usize = 12;
+
+/// Slots of [`Above`], which take 8 KiB.
+const ABOVE_SLOTS: usize = 1 << 10;
+
+/// Where `..` of directories leads, to walk up from one without a look at
+/// each inode and block on the way: directories and the ones above them, in
+/// a table indexed by inode number where one evicts the one before it.
+pub(crate) struct Above(Box<[(u32, u32)]>);
+
+impl Above {
+    pub(crate) fn new() -> Self {
+        Self(vec![(0, 0); ABOVE_SLOTS].into())
+    }
+
+    fn slot(&mut self, dir: u32) -> &mut (u32, u32) {
+        &mut self.0[dir as usize % ABOVE_SLOTS]
+    }
+
+    fn get(&mut self, dir: u32) -> Option<u32> {
+        let (held, above) = *self.slot(dir);
+        (held == dir).then_some(above)
+    }
+
+    /// Forgets `dir`, which moves or is freed.
+    pub(crate) fn forget(&mut self, dir: u32) {
+        let slot = self.slot(dir);
+        if slot.0 == dir {
+            *slot = (0, 0);
+        }
+    }
+}
 
 /// An entry being moved between blocks.
 #[derive(Clone)]
@@ -813,6 +844,16 @@ impl<S: BlockSource> Filesystem<S> {
         Ok(Dots::Block(physical, second))
     }
 
+    /// The directory that `..` of directory `dir` leads to.
+    pub(crate) fn dir_above(&mut self, dir: u32) -> Result<u32, Error> {
+        if let Some(above) = self.state()?.above.get(dir) {
+            return Ok(above);
+        }
+        let above = self.parent(&self.read_inode(dir, false)?)?;
+        *self.state()?.above.slot(dir) = (dir, above);
+        Ok(above)
+    }
+
     /// Points `..` of directory `dir`, which is at `dots`, at `parent`; the
     /// caller writes `dir`.
     pub(crate) fn dir_set_parent(
@@ -821,6 +862,7 @@ impl<S: BlockSource> Filesystem<S> {
         dots: Dots,
         parent: u32,
     ) -> Result<(), Error> {
+        self.state()?.above.forget(dir.ino);
         let Dots::Block(physical, second) = dots else {
             set32(&mut dir.block, 0, parent);
             return Ok(());

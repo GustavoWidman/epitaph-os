@@ -206,6 +206,7 @@ pub(crate) struct State {
     pub(crate) dirty_groups: BTreeMap<u32, Group>,
     journal: Option<Journal>,
     orphans: Orphans,
+    above: dir::Above,
     /// The generation the next inode gets.
     generation: u32,
     /// The time of the latest change, for the commit block.
@@ -461,6 +462,7 @@ impl<S: BlockDevice> Filesystem<S> {
             dirty_groups: BTreeMap::new(),
             journal,
             orphans,
+            above: dir::Above::new(),
             generation: (now.sec as u32) ^ now.nsec.rotate_left(16),
             now,
             dir_rotor: 0,

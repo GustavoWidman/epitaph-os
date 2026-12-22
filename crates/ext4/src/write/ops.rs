@@ -385,8 +385,8 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// Renames entry `old_name` of `old_dir` to `new_name` of `new_dir`.
     /// Returns `None` if both are names of one inode, which changes nothing.
-    /// The caller frees an inode that lost its last name as after `unlink`,
-    /// and has ruled out moving a directory into itself.
+    /// The caller frees an inode that lost its last name as after `unlink`.
+    /// `Invalid` for a directory that would come to lie below itself.
     pub fn rename(
         &mut self,
         old_dir: u32,
@@ -436,6 +436,16 @@ impl<S: BlockSource> Filesystem<S> {
                 (false, true) => return Err(Error::IsDir),
                 (true, true) if !self.dir_is_empty(victim)? => return Err(Error::NotEmpty),
                 _ => {}
+            }
+        }
+
+        if to.is_some() {
+            let back = other.as_ref();
+            let back = back.filter(|_| other_dir && mode == Rename::Exchange);
+            if (moved_dir && self.is_within(new_dir, moved.ino)?)
+                || back.map_or(Ok(false), |back| self.is_within(old_dir, back.ino))?
+            {
+                return Err(Error::Invalid);
             }
         }
 
@@ -525,6 +535,29 @@ impl<S: BlockSource> Filesystem<S> {
             other,
             left: left.map(|(ino, _)| ino),
         }))
+    }
+
+    /// Whether directory `dir` is directory `other` or lies below it, as the
+    /// `..` of each says.
+    fn is_within(&mut self, mut dir: u32, other: u32) -> Result<bool, Error> {
+        // The directories of a damaged tree may go round: the walk then
+        // comes back to one it passed, of which it keeps the 1st, the 2nd,
+        // the 4th and so on in turn.
+        let (mut passed, mut steps, mut keep_at) = (0, 0u64, 1);
+        while dir != other {
+            if dir == crate::inode::ROOT {
+                return Ok(false);
+            }
+            if dir == passed {
+                return Err(Error::Corrupt("directory parent"));
+            }
+            steps += 1;
+            if steps == keep_at {
+                (passed, keep_at) = (dir, 2 * keep_at);
+            }
+            dir = self.dir_above(dir)?;
+        }
+        Ok(true)
     }
 
     /// The character device with number 0, 0 that a rename leaves in
