@@ -163,6 +163,20 @@ rec {
     };
 
     waits = machine "waits" waits;
+    # A filesystem that the machine needs is not there, which ends in emergency
+    # mode. No check of the configuration's own notices.
+    unmounted = machine "unmounted" ({ lib, ... }: {
+      boot.epitaph = {
+        enable = true;
+        confirm = lib.mkForce "true";
+        deadline = lib.mkForce 40;
+        configuration.fileSystems."/data" = {
+          device = "/dev/disk/by-label/absent";
+          fsType = "ext4";
+          options = [ "x-systemd.device-timeout=3s" ];
+        };
+      };
+    });
     hangs = machine "hangs" ({ lib, pkgs, ... }: {
       imports = [ installed other ];
       boot.epitaph.deadline = lib.mkForce 30;

@@ -282,11 +282,17 @@ case $step in
     waits)
         started linux waits
         answered
+        to unmounted boot
+        next unmounted
+        ;;
+    unmounted)
+        started linux unmounted
+        answered
         next stays
         ;;
     stays)
         # NixOS stays until the next switch.
-        started linux waits
+        started linux unmounted
         rm /var/lib/epitaph/counts
         to one boot
         # systemd-boot cannot rename a read-only file, and starts it all the
