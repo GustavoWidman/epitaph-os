@@ -130,7 +130,14 @@ pub fn idle() -> ! {
         unclaim(cpu);
         if cpu.idle.watch() {
             on_kick();
-        } else if !cpu.sched.lock().waits() {
+            continue;
+        }
+        // A CPU that queued a task and did not find this one on the list yet
+        // tells nobody of it.
+        percpu::all().for_each(|cpu| cpu.sched.pass());
+        if find_work(cpu) {
+            schedule();
+        } else {
             cpu.idle.halt();
         }
     }
