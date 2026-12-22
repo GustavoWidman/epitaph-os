@@ -14,6 +14,8 @@
 //!   from one to the next.
 //! - `peer look <path>` looks for the path until it is ended, and says so
 //!   each time it may not.
+//! - `peer stack <pid> <size>` lets the stack of a process grow to so many
+//!   bytes.
 //! - `peer bus <unit> <masked>` drives the manager over its private socket.
 
 mod bus;
@@ -69,6 +71,7 @@ fn main() -> ExitCode {
         ["open-files", pid, count] => {
             writer::open_files(pid.parse().unwrap(), count.parse().unwrap())
         }
+        ["stack", pid, size] => stack(pid.parse().unwrap(), size.parse().unwrap()),
         ["sync", rounds, burst] => writer::sync(rounds.parse().unwrap(), burst.parse().unwrap()),
         ["lines", count, longest] => writer::lines(count.parse().unwrap(), longest),
         ["journal-permissions"] => writer::journal_parameters(false),
@@ -337,6 +340,14 @@ fn send_fd(socket: &impl AsRawFd, bytes: &[u8], fd: RawFd) -> io::Result<()> {
         ..0 => Err(io::Error::last_os_error()),
         _ => Ok(()),
     }
+}
+
+fn stack(pid: u64, size: u64) -> io::Result<()> {
+    const RLIMIT_STACK: u64 = 3;
+    let limits = [size, u64::MAX];
+    let args = [pid, RLIMIT_STACK, limits.as_ptr() as u64, 0];
+    let set = cases::raw::call(cases::raw::Sys::prlimit64, args);
+    set.map(drop).map_err(io::Error::from_raw_os_error)
 }
 
 fn look(path: &str) -> io::Result<()> {
