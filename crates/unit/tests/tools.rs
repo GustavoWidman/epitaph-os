@@ -10,7 +10,7 @@ use unit::journal::{
     kernel, matches, native, prefixed, syslog, Attribution, Entry, Filter, Id, Identity, Journal,
     Lines, Origin, Output, Process, Record, Sender, SourceTime, StreamHeader, Transport, LINE_MAX,
 };
-use unit::journalctl::Reading;
+use unit::journalctl::{refusal, Reading};
 use unit::manager::{Action, Clock, Event, JobResult, Pid, Request};
 use unit::name::Name;
 use unit::systemctl::{self, Call, Reply, System, Usage};
@@ -675,6 +675,17 @@ fn a_stream_is_cut_into_lines() {
         header[2] = priority.into();
         assert_eq!(StreamHeader::parse(&header).map(|h| h.priority), level);
     }
+}
+
+#[test]
+fn a_refusal_of_the_log_in_memory_names_the_files() {
+    let arguments = ["--grep=x".to_string()];
+    let problem = Reading::parse(&arguments, "0123456789abcdef0123456789abcdef", 0).unwrap_err();
+    let text = refusal(&problem);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines[0], "unrecognized option '--grep'");
+    assert_eq!(lines.len(), 2);
+    assert!(lines[1].ends_with("epitaph.journal-writer"), "{text}");
 }
 
 #[test]
