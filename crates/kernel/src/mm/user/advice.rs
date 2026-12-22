@@ -216,7 +216,7 @@ impl AddressSpace {
         for addr in range.step_by(PAGE_SIZE) {
             let virt = VirtAddr::new(addr);
             if !table.as_ref().is_some_and(|table| table.covers(virt)) {
-                let made = LeafTable::make(self.root.table(), virt);
+                let made = LeafTable::make(&self.root, virt);
                 table = Some(made.map_err(|_| Errno::ENOMEM)?);
             }
             let table = table.as_mut().expect("made above");

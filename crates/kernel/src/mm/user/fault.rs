@@ -16,7 +16,7 @@ use crate::{
         frame::{self, Purpose},
         paging::{self, LeafTable, Mapping, PageFlags},
         swap::{self, Claim, Found},
-        tlb::{self, Scope},
+        tlb::{self, Root, Scope},
         PhysAddr, VirtAddr, PAGE_SIZE,
     },
     process::may_grow_stack,
@@ -313,13 +313,13 @@ impl AddressSpace {
         write: bool,
         outcome: &mut Outcome,
     ) -> Result<Option<PhysAddr>, Fault> {
-        let table = self.root.table();
         let protection = vma.protection;
         let may_write = protection.contains(Protection::WRITE);
         let (frame, writable) = match &vma.backing {
             Backing::Anonymous if write => {
                 let flags = page_flags(protection, may_write);
-                if let Some(frame) = map_next_group(table, vma, page, flags, &mut outcome.come) {
+                if let Some(frame) = map_next_group(&self.root, vma, page, flags, &mut outcome.come)
+                {
                     return Ok(Some(frame));
                 }
                 let frame = frame::alloc_zeroed_frame(Purpose::Program);
@@ -357,7 +357,7 @@ impl AddressSpace {
                 }
             }
         };
-        let Ok(leaves) = LeafTable::make(table, page) else {
+        let Ok(leaves) = LeafTable::make(&self.root, page) else {
             frame::put_frames(frame);
             return Err(Fault::OutOfMemory);
         };
@@ -423,7 +423,7 @@ const FAULT_AROUND: u64 = 1 << GROUP_ORDER;
 /// each that it filled. `None` as well if its memory cgroup may not have the
 /// whole group, or if another fault in it was faster.
 fn map_next_group(
-    table: PhysAddr,
+    root: &Root,
     vma: &Vma,
     page: VirtAddr,
     flags: PageFlags,
@@ -436,11 +436,11 @@ fn map_next_group(
         || start - vma.start.as_u64() < SPAN
         || vma.traits.contains(Traits::NO_HUGE)
         || vma.traits.contains(Traits::RANDOM)
-        || !LeafTable::find(table, VirtAddr::new(start - SPAN))?.holds(start - SPAN..start)
+        || !LeafTable::find(root.table(), VirtAddr::new(start - SPAN))?.holds(start - SPAN..start)
     {
         return None;
     }
-    let leaves = LeafTable::make(table, page).ok()?;
+    let leaves = LeafTable::make(root, page).ok()?;
     if !leaves.is_free(start..start + SPAN) {
         return None;
     }

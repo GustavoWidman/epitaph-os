@@ -96,6 +96,8 @@ pub struct Root {
     tag: u16,
     /// Bit `n` is set while whatever CPU `n` holds under the tag is true.
     current: AtomicU64,
+    /// How many tables a user root leads to.
+    tables: AtomicU64,
 }
 
 impl Root {
@@ -106,7 +108,24 @@ impl Root {
             table,
             tag: TAGS.lock().take(),
             current: AtomicU64::new(0),
+            tables: AtomicU64::new(0),
         }
+    }
+
+    /// Counts a table that came under the root.
+    pub fn count_table(&self) {
+        self.tables.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts `tables` tables that went from under the root.
+    pub fn uncount_tables(&self, tables: u64) {
+        let before = self.tables.fetch_sub(tables, Ordering::Relaxed);
+        debug_assert!(before >= tables, "{tables} of {before} tables went");
+    }
+
+    /// How many tables the root leads to.
+    pub fn tables(&self) -> u64 {
+        self.tables.load(Ordering::Relaxed)
     }
 
     pub fn table(&self) -> PhysAddr {

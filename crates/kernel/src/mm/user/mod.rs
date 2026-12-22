@@ -660,7 +660,7 @@ impl AddressSpace {
         child.sigreturn = self.sigreturn;
         child.image = self.image.clone();
         child.gaps = self.gaps;
-        let (root, child_root) = (self.root.table(), child.root.table());
+        let root = self.root.table();
         let mut result = Ok(());
         let mut table: Option<LeafTable> = None;
         let (mut mapped, mut pages) = (self.mapped(), Resident::default());
@@ -691,7 +691,7 @@ impl AddressSpace {
                     Place::Swapped(swapped) => swapped.virt,
                 };
                 if !table.as_ref().is_some_and(|table| table.covers(virt)) {
-                    table = LeafTable::make(child_root, virt).ok();
+                    table = LeafTable::make(&child.root, virt).ok();
                 }
                 let Some(table) = &mut table else {
                     result = Err(Errno::ENOMEM);
@@ -933,7 +933,7 @@ impl AddressSpace {
                 batch.page(virt);
                 let offset = virt.as_u64() - start;
                 let moved_to = VirtAddr::new(target + offset);
-                if offset >= kept || paging::map(root, moved_to, frame, flags).is_err() {
+                if offset >= kept || !self.place(moved_to, frame, flags) {
                     failed |= offset < kept;
                     gone.count(frame);
                     batch.release(frame);
@@ -944,7 +944,7 @@ impl AddressSpace {
                 let entry = place.clear();
                 let moved_to = VirtAddr::new(target + offset);
                 let table = (offset < kept)
-                    .then(|| LeafTable::make(root, moved_to).ok())
+                    .then(|| LeafTable::make(&self.root, moved_to).ok())
                     .flatten();
                 match table {
                     Some(mut table) => table.place_swapped(moved_to, entry),
@@ -974,6 +974,12 @@ impl AddressSpace {
             return Err(Errno::ENOMEM);
         }
         Ok(VirtAddr::new(target))
+    }
+
+    /// Maps the page at `virt` to `frame`, unless there is no memory for its
+    /// tables.
+    fn place(&self, virt: VirtAddr, frame: PhysAddr, flags: PageFlags) -> bool {
+        LeafTable::make(&self.root, virt).is_ok_and(|mut table| table.map(virt, frame, flags))
     }
 
     /// `remap_file_pages`: has the shared mapping at `start` show `len` bytes
@@ -1141,7 +1147,9 @@ impl AddressSpace {
         );
         debug_assert_eq!(pages, self.resident());
         debug_assert_eq!(self.vmas().map(Vma::pages).sum::<u64>(), self.mapped());
-        paging::free_user_tables(self.root.table());
+        let freed = paging::free_user_tables(self.root.table());
+        self.root.uncount_tables(freed);
+        debug_assert_eq!(self.root.tables(), 0, "tables that nobody freed");
         self.counts = Counts::default();
         self.gaps = Gaps::new(self.layout.mmap_top);
         core::mem::take(&mut self.vmas)

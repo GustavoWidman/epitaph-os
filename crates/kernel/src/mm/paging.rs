@@ -25,7 +25,7 @@ use ::swap::Entry as SwapEntry;
 use super::{
     code, frame,
     tally::{self, Use},
-    tlb::{self, Scope},
+    tlb::{self, Root, Scope},
     PhysAddr, VirtAddr, KERNEL_DYNAMIC_END, KERNEL_DYNAMIC_START, PAGE_SIZE, USER_END,
 };
 use crate::{
@@ -126,14 +126,14 @@ pub fn map(
         false => Err(MapError::AlreadyMapped),
     };
     if root != kernel_root() {
-        return place(LeafTable::make(root, virt)?);
+        return LeafTable::make_from(root, virt, allocate_table, || {}).and_then(place);
     }
     // What a reclaim frees may be mapped in the kernel half, whose lock it
     // then takes, so it runs without the lock.
     for _ in 0..frame::RECLAIM_TRIES {
         let mapped = {
             let _kernel = KERNEL_TABLES.lock();
-            LeafTable::make_from(root, virt, allocate_table_once).and_then(place)
+            LeafTable::make_from(root, virt, allocate_table_once, || {}).and_then(place)
         };
         if mapped != Err(MapError::OutOfMemory) || !frame::reclaim_for(0) {
             return mapped;
@@ -152,15 +152,17 @@ pub struct LeafTable {
 
 impl LeafTable {
     /// The table of `root` that covers `virt`, made if it is missing.
-    pub fn make(root: PhysAddr, virt: VirtAddr) -> Result<LeafTable, MapError> {
-        Self::make_from(root, virt, allocate_table)
+    pub fn make(root: &Root, virt: VirtAddr) -> Result<LeafTable, MapError> {
+        Self::make_from(root.table(), virt, allocate_table, || root.count_table())
     }
 
-    /// [`LeafTable::make`] out of the zeroed frames of `allocate`.
+    /// [`LeafTable::make`] out of the zeroed frames of `allocate`. Calls
+    /// `count` for each table that comes under the root.
     fn make_from(
         root: PhysAddr,
         virt: VirtAddr,
         allocate: impl Fn() -> Option<PhysAddr>,
+        count: impl Fn(),
     ) -> Result<LeafTable, MapError> {
         let mut current = root;
         for level in (2..=LEVELS).rev() {
@@ -175,7 +177,10 @@ impl LeafTable {
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 ) {
-                    Ok(_) => made,
+                    Ok(_) => {
+                        count();
+                        made
+                    }
                     Err(other) => {
                         free_table(next);
                         other
@@ -617,24 +622,9 @@ pub fn new_user_root() -> Option<PhysAddr> {
     Some(root)
 }
 
-/// How many tables, with the root, translate the user half of `root`.
-pub fn user_tables(root: PhysAddr) -> u64 {
-    let below = tables_in(root, USER_ROOT_SLOTS).map(|table| tables_under(table, LEVELS - 1));
-    1 + below.sum::<u64>()
-}
-
-/// The table in `frame`, and those it leads to.
-fn tables_under(frame: PhysAddr, level: usize) -> u64 {
-    if level == 1 {
-        return 1;
-    }
-    let below = tables_in(frame, ENTRIES_PER_TABLE).map(|table| tables_under(table, level - 1));
-    1 + below.sum::<u64>()
-}
-
-/// The tables that the first `slots` entries of the table in `frame` lead to.
-fn tables_in(frame: PhysAddr, slots: usize) -> impl Iterator<Item = PhysAddr> {
-    table(frame)[..slots]
+/// The tables that the table in `frame` leads to.
+fn tables_in(frame: PhysAddr) -> impl Iterator<Item = PhysAddr> {
+    table(frame)
         .iter()
         .map(|entry| entry.load(Ordering::Relaxed))
         .filter(|&entry| CurrentArch::is_present(entry) && CurrentArch::is_table(entry))
@@ -647,23 +637,31 @@ pub fn free_user_root(root: PhysAddr) {
 }
 
 /// Frees every table of the user half of `root`, which maps nothing there
-/// afterwards. The caller released the frames they map, and no CPU
-/// translates through the root.
-pub fn free_user_tables(root: PhysAddr) {
+/// afterwards, and returns how many there were. The caller released the
+/// frames they map, and no CPU translates through the root.
+pub fn free_user_tables(root: PhysAddr) -> u64 {
+    let mut freed = 0;
     for entry in &table(root)[..USER_ROOT_SLOTS] {
         let found = entry.load(Ordering::Relaxed);
         if CurrentArch::is_present(found) && CurrentArch::is_table(found) {
             entry.store(0, Ordering::Relaxed);
-            free_tables(CurrentArch::entry_address(found), LEVELS - 1);
+            freed += free_tables(CurrentArch::entry_address(found), LEVELS - 1);
         }
     }
+    freed
 }
 
-fn free_tables(table_frame: PhysAddr, level: usize) {
-    if level > 1 {
-        tables_in(table_frame, ENTRIES_PER_TABLE).for_each(|table| free_tables(table, level - 1));
-    }
+/// Frees the table in `table_frame` and those it leads to, and returns how
+/// many that is.
+fn free_tables(table_frame: PhysAddr, level: usize) -> u64 {
+    let below = match level > 1 {
+        true => tables_in(table_frame)
+            .map(|table| free_tables(table, level - 1))
+            .sum(),
+        false => 0,
+    };
     free_table(table_frame);
+    1 + below
 }
 
 pub fn translate(root: PhysAddr, virt: VirtAddr) -> Option<PhysAddr> {
@@ -754,8 +752,7 @@ fn free_table(table: PhysAddr) {
 /// for a root.
 pub fn release_boot_tables(table_frame: PhysAddr, level: usize) {
     if level > 1 {
-        tables_in(table_frame, ENTRIES_PER_TABLE)
-            .for_each(|table| release_boot_tables(table, level - 1));
+        tables_in(table_frame).for_each(|table| release_boot_tables(table, level - 1));
     }
     frame::release_boot_frame(table_frame);
 }

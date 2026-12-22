@@ -37,7 +37,7 @@ use super::with_tree;
 use crate::{
     fs::ext4,
     log,
-    mm::{frame, swap, PhysAddr, PAGE_SIZE},
+    mm::{frame, swap, user::AddressSpace, PhysAddr, PAGE_SIZE},
     percpu,
     process::{
         self,
@@ -1041,12 +1041,15 @@ impl Preference {
     }
 }
 
-/// The pages there are to gain from the end of `process` when `total` are
+/// The pages there are to gain from the end of `process`, those of its page
+/// tables among them, when `total` are
 /// too few, shifted by its preference; `None` for one that is spared.
 fn badness(process: &Process, total: u64) -> Option<i64> {
     let preference = process.oom.get();
     let mm = memory_of(process).filter(|_| preference != SPARED)?;
-    let pages = mm.with(|space| space.resident().total() + space.swapped()) as i64;
+    let taken =
+        |space: &mut AddressSpace| space.resident().total() + space.swapped() + space.table_pages();
+    let pages = mm.with(taken) as i64;
     Some(pages + i64::from(preference) * total as i64 / 1000)
 }
 
