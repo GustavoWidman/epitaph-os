@@ -461,7 +461,14 @@ impl Connection {
     /// Whether `poll` reports the socket writable: the queue at most two
     /// thirds full, as Linux's `sk_stream_is_writeable` has it.
     pub fn writable(&self) -> bool {
-        self.can_send() && self.send_space() >= self.queued() / 2 && self.send_space() > 0
+        self.can_send() && self.has_much_space()
+    }
+
+    /// Whether a third of the send queue is free, for which it is worth waking
+    /// who waits for room, as Linux's `sk_stream_write_space` does.
+    fn has_much_space(&self) -> bool {
+        let space = self.send_space();
+        space > 0 && space >= self.queued() / 2
     }
 
     /// Whether the program may still write.
@@ -1462,7 +1469,7 @@ impl Connection {
         self.unacked_since = (self.snd_una < self.snd_max.min(self.snd_end)).then_some(now);
         self.rto_at = (self.snd_una != self.snd_max).then(|| now + self.rto());
         let mut events = Events::NONE;
-        if data_acked > 0 && self.send_space() > 0 {
+        if data_acked > 0 && self.has_much_space() {
             events |= Events::WRITABLE;
         }
         if self.fin_wanted && ack > self.snd_end {
@@ -2642,27 +2649,37 @@ mod tests {
     }
 
     #[test]
-    fn room_is_announced_when_there_is_some() {
+    fn room_is_announced_once_a_third_is_free() {
         let config = Config {
             send_buffer: 20_000,
             ..Config::default()
         };
         let (mut tx, mut rx) = connected(config);
+        tx.cwnd = config.send_buffer;
         let data = vec![42; 20_000];
         assert_eq!(tx.write(&data, false), data.len());
         let mut sent = Vec::new();
         tx.output(LATER, &mut sent);
         let sent: Vec<_> = sent.into_iter().map(segment).collect();
-        assert!(sent.len() > 2 && tx.flight.memory() > 0);
+        assert!(sent.len() > 10 && tx.flight.memory() > 0);
         // Data that is gone while what is left takes more than there is.
         let answer = &answers(&mut rx, LATER, &sent[..2])[0];
         let mut wire = Vec::new();
         tx.config.send_buffer = tx.queued() - 2 * tx.mss();
         assert_eq!(tx.input(LATER, answer, &mut wire), Events::NONE);
         assert_eq!(tx.send_space(), 0);
+        // Some room, for which nobody has to wake up yet.
         let answer = &answers(&mut rx, LATER, &sent[2..4])[0];
-        assert_eq!(tx.input(LATER, answer, &mut wire), Events::WRITABLE);
-        assert!(tx.send_space() > 0);
+        assert_eq!(tx.input(LATER, answer, &mut wire), Events::NONE);
+        assert!(tx.send_space() > 0 && !tx.writable());
+        let mut at = 4;
+        while !tx.writable() {
+            let answer = &answers(&mut rx, LATER, &sent[at..at + 2])[0];
+            let events = tx.input(LATER, answer, &mut wire);
+            assert_eq!(events == Events::WRITABLE, tx.writable());
+            at += 2;
+        }
+        assert!(tx.send_space() * 3 >= tx.config.send_buffer - 3 * tx.mss());
     }
 
     /// `count` times the MSS that `tx` sends at the start of time, however
