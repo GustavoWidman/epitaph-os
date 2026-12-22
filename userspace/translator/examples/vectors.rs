@@ -2,6 +2,8 @@
 //! the translator. On x86_64, `vectors record COUNT` writes the reference
 //! results. `vectors replay FILE` uses them on either architecture.
 
+#[path = "vectors/advsimd.rs"]
+mod advsimd;
 #[path = "vectors/aes.rs"]
 mod aes;
 #[cfg(test)]
@@ -518,6 +520,7 @@ fn main() {
         Some("aes") => aes::check(),
         Some("lanes") => {
             arm::replay();
+            advsimd::replay();
             families::lanes();
         }
         Some("families") => families::check(args[1].parse().unwrap()),
