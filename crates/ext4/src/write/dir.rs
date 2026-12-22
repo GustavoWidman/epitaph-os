@@ -13,8 +13,7 @@ use alloc::vec::Vec;
 use super::extent::Extent;
 use crate::dir::{
     dx_checksum, dx_child, dx_limit, dx_search, entry_len, leaf_checksum, walk, Level,
-    DX_ENTRY_LEN, ENTRY_HEAD, MAX_LEVELS, NODE_ENTRIES_AT, ROOT_ENTRIES_AT, TAIL_FILE_TYPE,
-    TAIL_LEN,
+    DX_ENTRY_LEN, ENTRY_HEAD, NODE_ENTRIES_AT, ROOT_ENTRIES_AT, TAIL_FILE_TYPE, TAIL_LEN,
 };
 use crate::hash::{name_hash, HashKind};
 use crate::inode::{Inode, BLOCK_LEN, EXTENTS_FL, INDEX_FL, INLINE_DATA_FL};
@@ -38,6 +37,34 @@ fn put_entry(block: &mut [u8], at: usize, ino: u32, rec_len: usize, name: &[u8],
     block[at + 6] = name.len() as u8;
     block[at + 7] = file_type;
     block[at + ENTRY_HEAD..at + ENTRY_HEAD + name.len()].copy_from_slice(name);
+}
+
+/// The index blocks that one more leaf changes.
+struct IndexChange {
+    /// Index blocks to add.
+    new_blocks: usize,
+    /// The disk blocks of those that change, from the last level up.
+    physical: Vec<u64>,
+}
+
+/// Where the entries of an index block at `level` of a path start.
+fn entries_at(level: usize) -> usize {
+    match level {
+        0 => ROOT_ENTRIES_AT,
+        _ => NODE_ENTRIES_AT,
+    }
+}
+
+/// Puts index entry `(hash, child)` after entry `at` of `block`, which has
+/// room for it and its entries at `entries`.
+fn insert_index(block: &mut [u8], entries: usize, at: usize, (hash, child): (u32, u64)) {
+    let count = le16(block, entries + 2);
+    let from = entries + (at + 1) * DX_ENTRY_LEN;
+    let to = entries + count as usize * DX_ENTRY_LEN;
+    block.copy_within(from..to, from + DX_ENTRY_LEN);
+    set32(block, from, hash);
+    set32(block, from + 4, child as u32);
+    set16(block, entries + 2, count + 1);
 }
 
 impl<S: BlockSource> Filesystem<S> {
@@ -168,32 +195,57 @@ impl<S: BlockSource> Filesystem<S> {
             .ok_or(Error::Corrupt("directory hole"))
     }
 
-    /// Adds a zeroed block at the end of `dir` and returns its logical and
-    /// disk block.
-    fn dir_append(&mut self, dir: &mut Inode) -> Result<(u64, u64), Error> {
+    /// Adds `count` blocks at the end of `dir` and returns the logical and
+    /// the disk block of each, for the caller to fill with
+    /// [`Filesystem::block_new`]. Changes nothing when it fails.
+    fn dir_grow(&mut self, dir: &mut Inode, count: usize) -> Result<Vec<(u64, u64)>, Error> {
         let bs = self.sb.block_size as u64;
-        let logical = dir.size / bs;
-        if logical >= u32::MAX as u64 {
+        let first = dir.size / bs;
+        let end = first + count as u64;
+        if end > u32::MAX as u64 {
             return Err(Error::FileTooBig);
         }
-        let goal = match logical {
+        let mut goal = match first {
             0 => self.inode_goal(dir.ino),
-            _ => self.dir_physical(dir, logical - 1)? + 1,
+            _ => self.dir_physical(dir, first - 1)? + 1,
         };
-        let (physical, _) = self.alloc_blocks(goal, 1)?;
-        dir.blocks += self.sectors_per_block();
-        self.insert_extent(
-            dir,
-            Extent {
-                logical,
-                len: 1,
-                physical,
-                unwritten: false,
-            },
-        )?;
-        dir.size += bs;
-        self.block_new(physical)?;
-        Ok((logical, physical))
+        let mut extents: Vec<Extent> = Vec::new();
+        let mut logical = first;
+        let mut grown = Ok(());
+        while logical < end && grown.is_ok() {
+            grown = self
+                .alloc_blocks(goal, end - logical)
+                .map(|(physical, len)| {
+                    extents.push(Extent {
+                        logical,
+                        len,
+                        physical,
+                        unwritten: false,
+                    });
+                    logical += len;
+                    goal = physical + len;
+                });
+        }
+        if let Err(err) = grown.and_then(|()| self.insert_extents(dir, &extents)) {
+            for extent in extents {
+                self.free_blocks(extent.physical, extent.len)?;
+            }
+            return Err(err);
+        }
+        dir.blocks += count as u64 * self.sectors_per_block();
+        dir.size += count as u64 * bs;
+        let blocks = extents
+            .iter()
+            .flat_map(|e| (0..e.len).map(|i| (e.logical + i, e.physical + i)));
+        Ok(blocks.collect())
+    }
+
+    /// Adds one block at the end of `dir`, with `block` in it.
+    fn dir_append(&mut self, dir: &mut Inode, block: &[u8]) -> Result<(), Error> {
+        for (_, physical) in self.dir_grow(dir, 1)? {
+            self.block_new(physical)?.copy_from_slice(block);
+        }
+        Ok(())
     }
 
     /// The first block of the group inode `ino` is in, where its data
@@ -205,15 +257,13 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// Gives the new directory `dir` its first block, with `.` and `..`.
     pub(crate) fn dir_init(&mut self, dir: &mut Inode, parent: u32) -> Result<(), Error> {
-        let (_, physical) = self.dir_append(dir)?;
         let region = self.leaf_region();
         let kind = self.dirent_type(FileType::Directory);
         let mut block = alloc::vec![0u8; self.sb.block_size as usize];
         put_entry(&mut block, 0, dir.ino, DOT_LEN, b".", kind);
         put_entry(&mut block, DOT_LEN, parent, region - DOT_LEN, b"..", kind);
         self.seal_leaf(dir, &mut block);
-        self.block_mut(physical)?.copy_from_slice(&block);
-        Ok(())
+        self.dir_append(dir, &block)
     }
 
     /// Turns the inline directory `dir` into one with a block holding its
@@ -247,7 +297,8 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// Adds entry `name` for inode `ino` of type byte `file_type`. The
     /// caller has checked that the name is new. Updates `dir`'s size and
-    /// blocks; the caller writes it.
+    /// blocks; the caller writes it. The entries stay as they were when it
+    /// fails.
     pub(crate) fn dir_add(
         &mut self,
         dir: &mut Inode,
@@ -275,12 +326,10 @@ impl<S: BlockSource> Filesystem<S> {
         if self.sb.dir_index && blocks == 1 {
             return self.make_indexed(dir, name, ino, file_type);
         }
-        let (_, physical) = self.dir_append(dir)?;
         let mut block = alloc::vec![0u8; bs as usize];
         put_entry(&mut block, 0, ino, region, name, file_type);
         self.seal_leaf(dir, &mut block);
-        self.block_mut(physical)?.copy_from_slice(&block);
-        Ok(())
+        self.dir_append(dir, &block)
     }
 
     fn hash_kind(&self) -> HashKind {
@@ -345,11 +394,13 @@ impl<S: BlockSource> Filesystem<S> {
         }
         let mut index: Vec<(u32, u64)> = Vec::new();
         let mut previous_last: Option<u32> = None;
-        for leaf in &leaves {
-            let (logical, physical) = self.dir_append(dir)?;
+        // All that can fail comes before the first change.
+        self.block_mut(root_physical)?;
+        let blocks = self.dir_grow(dir, leaves.len())?;
+        for (leaf, (logical, physical)) in leaves.iter().zip(blocks) {
             let mut block = alloc::vec![0u8; self.sb.block_size as usize];
             self.pack_leaf(dir, &mut block, leaf);
-            self.block_mut(physical)?.copy_from_slice(&block);
+            self.block_new(physical)?.copy_from_slice(&block);
             let first = leaf[0].hash;
             let key = first | u32::from(previous_last == Some(first));
             index.push((key, logical));
@@ -457,133 +508,107 @@ impl<S: BlockSource> Filesystem<S> {
         let split = split.max(1);
         let upper = entries.split_off(split);
         let key = upper[0].hash | u32::from(entries[entries.len() - 1].hash == upper[0].hash);
-        let (new_logical, new_physical) = self.dir_append(dir)?;
-        let mut low_block = alloc::vec![0u8; self.sb.block_size as usize];
-        self.pack_leaf(dir, &mut low_block, &entries);
-        self.block_mut(physical)?.copy_from_slice(&low_block);
-        let mut high_block = alloc::vec![0u8; self.sb.block_size as usize];
-        self.pack_leaf(dir, &mut high_block, &upper);
-        self.block_mut(new_physical)?.copy_from_slice(&high_block);
-        self.dx_insert(dir, path, key, new_logical)
+        // All that can fail comes before the first change: the blocks that
+        // change are in the transaction, and those the split needs are there.
+        let index = self.index_change(dir, &path)?;
+        self.block_mut(physical)?;
+        let mut blocks = self.dir_grow(dir, 1 + index.new_blocks)?.into_iter();
+        let mut new_block = || blocks.next().ok_or(Error::Corrupt("htree split"));
+        let (new_leaf, new_physical) = new_block()?;
+        let mut block = alloc::vec![0u8; self.sb.block_size as usize];
+        self.pack_leaf(dir, &mut block, &entries);
+        self.block_mut(physical)?.copy_from_slice(&block);
+        self.pack_leaf(dir, &mut block, &upper);
+        self.block_new(new_physical)?.copy_from_slice(&block);
+        self.dx_insert(dir, &path, &index, (key, new_leaf), &mut new_block)
     }
 
-    /// Inserts index entry `(key, child)` after the entry the last level of
-    /// `path` followed, splitting full index blocks and growing the tree a
-    /// level when the root is full.
+    /// What indexing one more leaf after the one `path` leads to changes.
+    /// Brings the index blocks concerned into the transaction. `NoSpace`
+    /// when the index is full.
+    fn index_change(&mut self, dir: &Inode, path: &[Level]) -> Result<IndexChange, Error> {
+        let bs = self.sb.block_size as usize;
+        let is_full =
+            |level: usize| path[level].count >= dx_limit(bs, entries_at(level), self.csum());
+        let full = (0..path.len())
+            .rev()
+            .take_while(|&level| is_full(level))
+            .count();
+        if full == path.len() && path.len() >= self.max_levels() {
+            return Err(Error::NoSpace);
+        }
+        let mut change = IndexChange {
+            // A full root moves into a node below it, others split in two.
+            new_blocks: full,
+            physical: Vec::with_capacity(full + 1),
+        };
+        for level in path.iter().rev().take(full + 1) {
+            let physical = self.dir_physical(dir, level.block)?;
+            self.block_mut(physical)?;
+            change.physical.push(physical);
+        }
+        Ok(change)
+    }
+
+    /// Inserts index entry `new`, a hash and a block, after the entry the
+    /// last level of `path` followed, splitting full index blocks and
+    /// growing the tree a level when the root is full. `change` is what
+    /// [`Filesystem::index_change`] found, and `new_block` hands out the
+    /// blocks it asked for.
     fn dx_insert(
         &mut self,
-        dir: &mut Inode,
-        mut path: Vec<Level>,
-        key: u32,
-        child: u64,
+        dir: &Inode,
+        path: &[Level],
+        change: &IndexChange,
+        mut new: (u32, u64),
+        mut new_block: impl FnMut() -> Result<(u64, u64), Error>,
     ) -> Result<(), Error> {
-        let level = path.len() - 1;
-        let Level {
-            block: logical,
-            at: index,
-            ..
-        } = path[level];
-        let entries_at = if level == 0 {
-            ROOT_ENTRIES_AT
-        } else {
-            NODE_ENTRIES_AT
-        };
-        let physical = self.dir_physical(dir, logical)?;
-        let mut block = self.read_block(physical)?.to_vec();
-        let limit = le16(&block, entries_at) as usize;
-        let count = le16(&block, entries_at + 2) as usize;
-        if count < limit {
-            let from = entries_at + (index + 1) * DX_ENTRY_LEN;
-            let to = entries_at + count * DX_ENTRY_LEN;
-            block.copy_within(from..to, from + DX_ENTRY_LEN);
-            set32(&mut block, from, key);
-            set32(&mut block, from + 4, child as u32);
-            set16(&mut block, entries_at + 2, count as u16 + 1);
-            self.seal_index(dir, &mut block, entries_at);
-            self.block_mut(physical)?.copy_from_slice(&block);
-            return Ok(());
-        }
         let bs = self.sb.block_size as usize;
-        let node_limit = dx_limit(bs, NODE_ENTRIES_AT, self.csum());
-        if level == 0 {
-            // The root is full: move its entries to a new node below it.
-            let levels = block[30] as usize;
-            let most = if self.sb.largedir {
-                MAX_LEVELS
-            } else {
-                MAX_LEVELS - 1
-            };
-            if levels + 1 >= most {
-                return Err(Error::NoSpace);
+        for (level, &physical) in (0..path.len()).rev().zip(&change.physical) {
+            let Level { at, count, .. } = path[level];
+            let entries = entries_at(level);
+            let mut block = self.read_block(physical)?.to_vec();
+            if count < dx_limit(bs, entries, self.csum()) {
+                insert_index(&mut block, entries, at, new);
+                self.seal_index(dir, &mut block, entries);
+                self.block_mut(physical)?.copy_from_slice(&block);
+                return Ok(());
             }
-            let (node_logical, node_physical) = self.dir_append(dir)?;
+            let (node_logical, node_physical) = new_block()?;
+            // A full root keeps one entry, for the node that takes all of
+            // them; a full node moves its upper half to a new one.
+            let kept = if level == 0 { 0 } else { count / 2 };
+            let moved = kept..count;
             let mut node = alloc::vec![0u8; bs];
             set16(&mut node, 4, bs as u16);
-            set16(&mut node, NODE_ENTRIES_AT, node_limit as u16);
-            set16(&mut node, NODE_ENTRIES_AT + 2, count as u16);
-            node[NODE_ENTRIES_AT + 4..NODE_ENTRIES_AT + count * DX_ENTRY_LEN].copy_from_slice(
-                &block[ROOT_ENTRIES_AT + 4..ROOT_ENTRIES_AT + count * DX_ENTRY_LEN],
-            );
+            let limit = dx_limit(bs, NODE_ENTRIES_AT, self.csum());
+            set16(&mut node, NODE_ENTRIES_AT, limit as u16);
+            set16(&mut node, NODE_ENTRIES_AT + 2, moved.len() as u16);
+            // The count and limit are where the first entry has its hash.
+            node[NODE_ENTRIES_AT + 4..NODE_ENTRIES_AT + moved.len() * DX_ENTRY_LEN]
+                .copy_from_slice(
+                    &block[entries + moved.start * DX_ENTRY_LEN + 4
+                        ..entries + moved.end * DX_ENTRY_LEN],
+                );
+            if level == 0 {
+                block[30] += 1;
+                set16(&mut block, entries + 2, 1);
+                set32(&mut block, entries + 4, node_logical as u32);
+            } else {
+                set16(&mut block, entries + 2, kept as u16);
+            }
+            let moved_key = le32(&block, entries + kept * DX_ENTRY_LEN);
+            match at.checked_sub(kept) {
+                Some(at) => insert_index(&mut node, NODE_ENTRIES_AT, at, new),
+                None => insert_index(&mut block, entries, at, new),
+            }
             self.seal_index(dir, &mut node, NODE_ENTRIES_AT);
-            self.block_mut(node_physical)?.copy_from_slice(&node);
-            block[30] = levels as u8 + 1;
-            set16(&mut block, ROOT_ENTRIES_AT + 2, 1);
-            set32(&mut block, ROOT_ENTRIES_AT + 4, node_logical as u32);
-            self.seal_index(dir, &mut block, ROOT_ENTRIES_AT);
+            self.block_new(node_physical)?.copy_from_slice(&node);
+            self.seal_index(dir, &mut block, entries);
             self.block_mut(physical)?.copy_from_slice(&block);
-            path[0] = Level {
-                block: 0,
-                at: 0,
-                count: 1,
-            };
-            path.insert(
-                1,
-                Level {
-                    block: node_logical,
-                    at: index,
-                    count,
-                },
-            );
-            return self.dx_insert(dir, path, key, child);
+            new = (moved_key, node_logical);
         }
-        // A full node: move its upper half to a new node, and index that
-        // one in the level above.
-        let half = count / 2;
-        let (new_logical, new_physical) = self.dir_append(dir)?;
-        let moved_key = le32(&block, NODE_ENTRIES_AT + half * DX_ENTRY_LEN);
-        let mut node = alloc::vec![0u8; bs];
-        set16(&mut node, 4, bs as u16);
-        set16(&mut node, NODE_ENTRIES_AT, node_limit as u16);
-        set16(&mut node, NODE_ENTRIES_AT + 2, (count - half) as u16);
-        node[NODE_ENTRIES_AT + 4..NODE_ENTRIES_AT + (count - half) * DX_ENTRY_LEN].copy_from_slice(
-            &block
-                [NODE_ENTRIES_AT + half * DX_ENTRY_LEN + 4..NODE_ENTRIES_AT + count * DX_ENTRY_LEN],
-        );
-        set16(&mut block, NODE_ENTRIES_AT + 2, half as u16);
-        self.seal_index(dir, &mut block, NODE_ENTRIES_AT);
-        self.block_mut(physical)?.copy_from_slice(&block);
-        self.seal_index(dir, &mut node, NODE_ENTRIES_AT);
-        self.block_mut(new_physical)?.copy_from_slice(&node);
-        // Index the new node above, then insert into the half that holds
-        // the followed entry.
-        let mut above = path[..level].to_vec();
-        self.dx_insert(dir, above.clone(), moved_key, new_logical)?;
-        if index >= half {
-            let parent = above.last_mut().expect("a node has a parent");
-            parent.at += 1;
-            above.push(Level {
-                block: new_logical,
-                at: index - half,
-                count: count - half,
-            });
-        } else {
-            above.push(Level {
-                block: logical,
-                at: index,
-                count: half,
-            });
-        }
-        self.dx_insert(dir, above, key, child)
+        Ok(())
     }
 
     /// Finds entry `name` in `dir`: the disk block holding it, its offset

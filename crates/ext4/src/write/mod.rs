@@ -183,6 +183,9 @@ pub(crate) struct State {
     /// The superblock on disk says the filesystem was unmounted cleanly,
     /// so the next commit marks it in use first.
     clean: bool,
+    /// See [`Filesystem::fail_allocation`].
+    #[cfg(feature = "craft")]
+    allocations_left: Option<u32>,
 }
 
 impl State {
@@ -425,6 +428,8 @@ impl<S: BlockDevice> Filesystem<S> {
             dir_rotor: 0,
             failed: false,
             clean: false,
+            #[cfg(feature = "craft")]
+            allocations_left: None,
         });
         let has_journal = self
             .state

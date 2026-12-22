@@ -100,6 +100,11 @@ pub enum DirFormat {
     /// below the root: 0 or 1. With 1 the leaves spread over at least two
     /// nodes.
     Htree { levels: u8 },
+    /// No entries, under an htree index with `levels` levels of index nodes
+    /// below the root. Every index block on the way to the hashes below
+    /// 2^31 is full, so the leaf they share cannot split without splitting
+    /// all of those. The other index blocks have one leaf each.
+    FullHtree { levels: u8 },
     /// Entries in the inode: `i_block` and the `system.data` attribute.
     Inline,
 }
@@ -766,6 +771,10 @@ impl Node {
                     DirFormat::Htree { levels } => {
                         htree(ino, *parent, entries, levels, options, seed)
                     }
+                    DirFormat::FullHtree { levels } => {
+                        assert!(entries.is_empty(), "a full index takes no entries");
+                        full_htree(ino, *parent, levels, options, seed)
+                    }
                     _ => {
                         let mut all = vec![
                             (&b"."[..], ino, FileType::Directory),
@@ -785,7 +794,10 @@ impl Node {
                 Laid {
                     block,
                     flags: EXTENTS_FL
-                        | if matches!(format, DirFormat::Htree { .. }) {
+                        | if matches!(
+                            format,
+                            DirFormat::Htree { .. } | DirFormat::FullHtree { .. }
+                        ) {
                             INDEX_FL
                         } else {
                             0
@@ -1155,14 +1167,7 @@ fn htree(
             .collect()
     };
 
-    let mut root = vec![0u8; bs];
-    let dots = [
-        (&b"."[..], ino, FileType::Directory),
-        (&b".."[..], parent, FileType::Directory),
-    ];
-    pack(&mut root[..entry_len(1)], &dots[..1]);
-    pack(&mut root[entry_len(1)..], &dots[1..]);
-    root[24..32].copy_from_slice(&[0, 0, 0, 0, options.hash_version, 8, levels, 0]);
+    let mut root = dx_root(ino, parent, levels, options);
     let root_index = if nodes.is_empty() {
         leaf_index(0..leaf_entries.len())
     } else {
@@ -1190,6 +1195,56 @@ fn htree(
         image.extend(leaves(entries, bs, seed).concat());
     }
     image
+}
+
+/// An htree root without its index: the dots and the root info.
+fn dx_root(ino: u32, parent: u32, levels: u8, options: &Options) -> Vec<u8> {
+    let mut root = vec![0u8; options.block_size as usize];
+    let dots = [
+        (&b"."[..], ino, FileType::Directory),
+        (&b".."[..], parent, FileType::Directory),
+    ];
+    pack(&mut root[..entry_len(1)], &dots[..1]);
+    pack(&mut root[entry_len(1)..], &dots[1..]);
+    root[24..32].copy_from_slice(&[0, 0, 0, 0, options.hash_version, 8, levels, 0]);
+    root
+}
+
+/// The blocks of a [`DirFormat::FullHtree`] directory.
+fn full_htree(ino: u32, parent: u32, levels: u8, options: &Options, seed: u32) -> Vec<u8> {
+    let bs = options.block_size as usize;
+    let mut blocks = vec![dx_root(ino, parent, levels, options)];
+    // Index blocks without their entries yet: the block, the levels of nodes
+    // below it, its first hash and whether it is to be full.
+    let mut open = vec![(0, levels, 0, true)];
+    while let Some((block, below, first, full)) = open.pop() {
+        let at = match block {
+            0 => ROOT_ENTRIES_AT,
+            _ => NODE_ENTRIES_AT,
+        };
+        let limit = dx_limit(bs, at, true);
+        let mut index = Vec::new();
+        for i in 0..if full { limit } else { 1 } {
+            let hash = match i {
+                0 => first,
+                // The range of the first entry holds those of the levels
+                // below it.
+                _ => 0x8000_0000 + ((below as u32) << 28) + ((i as u32) << 16),
+            };
+            let child = blocks.len();
+            index.push((hash, child as u32));
+            if below == 0 {
+                blocks.push(leaves(&[], bs, seed).concat());
+            } else {
+                let mut node = vec![0u8; bs];
+                put16(&mut node, 4, bs as u16);
+                blocks.push(node);
+                open.push((child, below - 1, hash, full && i == 0));
+            }
+        }
+        dx_block(&mut blocks[block], at, limit, &index, seed);
+    }
+    blocks.concat()
 }
 
 /// Writes index entries `(hash, block)` at `at` of an index block, with the
