@@ -325,7 +325,7 @@ pub(crate) struct Mount {
     covers: Mutex<Vec<Arc<Mount>>>,
     pub(crate) sharing: Mutex<Sharing>,
     pub(crate) shares: Shares,
-    pub(crate) listed: Listed,
+    pub(crate) listed: Arc<Listed>,
 }
 
 #[derive(Default)]
@@ -378,7 +378,7 @@ impl Mount {
             covers: Mutex::default(),
             sharing: Mutex::default(),
             shares: Shares::default(),
-            listed: Listed::default(),
+            listed: Arc::default(),
         })
     }
 

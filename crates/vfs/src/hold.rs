@@ -143,7 +143,8 @@ pub(crate) struct Entry {
 pub(crate) struct Listed(Mutex<Weak<Entry>>);
 
 impl Listed {
-    fn hold(&self) -> Option<Hold> {
+    /// A look at the mount, which does not keep it busy.
+    pub fn hold(&self) -> Option<Hold> {
         self.0.lock().upgrade().map(Hold::Listed)
     }
 

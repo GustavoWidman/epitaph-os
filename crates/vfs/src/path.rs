@@ -252,9 +252,13 @@ impl Path {
     /// The numbers of the groups the location's mount is in and hears from.
     /// For who sees the tree from `root`.
     pub fn peer_groups(&self, root: &Path) -> PeerGroups {
-        let seen = |mount: &Arc<Mount>| {
+        let seen = |mount: &Hold| {
+            let top = Path {
+                mount: mount.for_walk(),
+                dentry: mount.root.clone(),
+            };
             let ns = self.mount.ns();
-            ns.is_some_and(|ns| mount.is_in(&ns)) && mount.root_path().is_under(root)
+            ns.is_some_and(|ns| mount.is_in(&ns)) && top.is_under(root)
         };
         let seen_master = propagation::nearest_master(&self.mount, seen);
         let sharing = self.mount.sharing.lock();
