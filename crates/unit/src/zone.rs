@@ -216,6 +216,28 @@ impl Zone {
         }
     }
 
+    /// When the clocks were put forward past `reading`, if they never showed
+    /// it for that reason. [`Zone::find`] gave `found` for it, which is on
+    /// either side of the change.
+    pub fn skipped(&self, reading: &Reading, found: &Found) -> Option<i64> {
+        let off = found.reading.seconds() - reading.seconds();
+        let other = found.instant - off;
+        let mut before = other.min(found.instant);
+        let mut after = other.max(found.instant);
+        let old = self.at(before).offset;
+        if off == 0 || old + off.abs() != self.at(after).offset {
+            return None;
+        }
+        while after - before > 1 {
+            let middle = before + (after - before) / 2;
+            match self.at(middle).offset == old {
+                true => before = middle,
+                false => after = middle,
+            }
+        }
+        Some(after)
+    }
+
     fn instant(&self, wanted: i64, summer: Option<bool>, guess: i64) -> i64 {
         // Every step takes the offset found at the one before. Offsets differ
         // little and change seldom, so more steps than these lead nowhere.
