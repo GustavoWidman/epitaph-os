@@ -815,13 +815,10 @@ impl<S: BlockSource> Filesystem<S> {
         });
         // The blocks found before there were no more are the file's too.
         if let Err(err) = self.insert_extents(inode, &new) {
-            for extent in &new {
-                self.free_blocks(extent.physical, extent.len)?;
-            }
+            self.free_extents(&new)?;
             return Err(err);
         }
-        let count: u64 = new.iter().map(|extent| extent.len).sum();
-        inode.blocks += count * self.sectors_per_block();
+        inode.blocks += total(&new) * self.sectors_per_block();
         found.map(|()| runs)
     }
 
@@ -886,7 +883,8 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// Allocates unwritten blocks for the holes of regular file `ino` in
     /// bytes `offset..offset + len`, which read as zeros until written.
-    /// Without `keep_size` the size grows to cover the range.
+    /// Without `keep_size` the size grows to cover the range. A failure may
+    /// come after some of the holes got blocks, which they keep.
     pub fn fallocate(
         &mut self,
         ino: u32,
@@ -895,38 +893,98 @@ impl<S: BlockSource> Filesystem<S> {
         keep_size: bool,
         now: Time,
     ) -> Result<Inode, Error> {
-        self.state()?;
-        self.stamp(now)?;
-        let mut inode = self.load_to_change(ino)?;
-        if inode.file_type() != FileType::Regular {
-            return Err(Error::Invalid);
-        }
-        if inode.is_inline() {
-            return Err(Error::Invalid);
-        }
-        let end_byte = offset.checked_add(len).ok_or(Error::FileTooBig)?;
-        let bs = self.sb.block_size as u64;
-        let first = offset / bs;
-        let end = end_byte.div_ceil(bs);
-        if end > LOGICAL_LIMIT {
-            return Err(Error::FileTooBig);
-        }
+        let (mut inode, blocks) = self.load_to_fill(ino, offset, len, now)?;
         let (extents, _) = self.load_extents(&inode)?;
-        let mapped: u64 = extents
-            .iter()
-            .map(|e| e.end().min(end).saturating_sub(e.logical.max(first)))
-            .sum();
-        let stats = self.stats();
-        if end - first - mapped > stats.free_blocks - stats.uncommitted_blocks {
-            return Err(Error::NoSpace);
-        }
-        self.map_holes(&mut inode, slice::from_ref(&(first..end)))?;
-        if !keep_size && end_byte > inode.size {
-            inode.size = end_byte;
+        self.has_room(&extents, &blocks)?;
+        self.map_holes(&mut inode, slice::from_ref(&blocks))?;
+        if !keep_size {
+            inode.size = inode.size.max(offset + len);
         }
         inode.ctime = now;
         self.write_inode(&inode)?;
         Ok(inode)
+    }
+
+    /// Has the blocks wholly inside bytes `offset..offset + len` of regular
+    /// file `ino` read as zeros: those it has become unwritten where they
+    /// are, and the holes of the range get unwritten ones, so that only
+    /// holes, and a tree that grows, take room. Without `keep_size` the size
+    /// grows to cover the range. Changes nothing when it fails. The caller
+    /// zeroes the partial blocks at the edges in the file's data.
+    pub fn zero(
+        &mut self,
+        ino: u32,
+        offset: u64,
+        len: u64,
+        keep_size: bool,
+        now: Time,
+    ) -> Result<Inode, Error> {
+        let (mut inode, blocks) = self.load_to_fill(ino, offset, len, now)?;
+        let (extents, nodes) = self.load_extents(&inode)?;
+        self.has_room(&extents, &blocks)?;
+        let bs = u64::from(self.sb.block_size);
+        let whole = offset.div_ceil(bs)..(offset + len) / bs;
+        let mut new = Vec::new();
+        let found = self.find_blocks(ino, &extents, &blocks, &mut Vec::new(), &mut new);
+        let zeroed =
+            found.and_then(|()| self.zero_extents(&mut inode, (extents, nodes), whole, &new));
+        if let Err(err) = zeroed {
+            self.free_extents(&new)?;
+            return Err(err);
+        }
+        inode.blocks += total(&new) * self.sectors_per_block();
+        if !keep_size {
+            inode.size = inode.size.max(offset + len);
+        }
+        inode.mtime = now;
+        inode.ctime = now;
+        self.write_inode(&inode)?;
+        Ok(inode)
+    }
+
+    /// Regular file `ino` and the blocks that hold any of its bytes
+    /// `offset..offset + len`, for a change that fills holes among them.
+    fn load_to_fill(
+        &mut self,
+        ino: u32,
+        offset: u64,
+        len: u64,
+        now: Time,
+    ) -> Result<(Inode, Range<u64>), Error> {
+        self.state()?;
+        self.stamp(now)?;
+        let inode = self.load_to_change(ino)?;
+        if inode.file_type() != FileType::Regular || inode.is_inline() {
+            return Err(Error::Invalid);
+        }
+        let bs = u64::from(self.sb.block_size);
+        let end = offset.checked_add(len).ok_or(Error::FileTooBig)?;
+        let blocks = offset / bs..end.div_ceil(bs);
+        match blocks.end > LOGICAL_LIMIT {
+            true => Err(Error::FileTooBig),
+            false => Ok((inode, blocks)),
+        }
+    }
+
+    /// `NoSpace` if there are fewer blocks to take than the holes that
+    /// `extents` leave in `blocks`.
+    fn has_room(&self, extents: &[Extent], blocks: &Range<u64>) -> Result<(), Error> {
+        let inside = |e: &Extent| {
+            let end = e.end().min(blocks.end);
+            end.saturating_sub(e.logical.max(blocks.start))
+        };
+        let mapped: u64 = extents.iter().map(inside).sum();
+        let stats = self.stats();
+        match blocks.end - blocks.start - mapped > stats.free_blocks - stats.uncommitted_blocks {
+            true => Err(Error::NoSpace),
+            false => Ok(()),
+        }
+    }
+
+    /// Gives back the blocks of `new`, which no file maps.
+    fn free_extents(&mut self, new: &[Extent]) -> Result<(), Error> {
+        new.iter()
+            .try_for_each(|extent| self.free_blocks(extent.physical, extent.len))
     }
 
     /// Frees the blocks wholly inside bytes `offset..offset + len` of
@@ -1279,6 +1337,11 @@ impl<S: BlockDevice> Filesystem<S> {
         set32(sb, 0x64, ro_compat);
         Ok(())
     }
+}
+
+/// How many blocks `extents` have.
+fn total(extents: &[Extent]) -> u64 {
+    extents.iter().map(|extent| extent.len).sum()
 }
 
 /// Stores device number `major:minor` in `i_block` as Linux does: the old

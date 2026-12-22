@@ -121,8 +121,8 @@ fn a_failure_changes_nothing() {
     rig.finish();
 }
 
-/// Random shifts among writes and truncates, with blocks smaller than a
-/// page too, and the power going at any point of them.
+/// Random shifts among writes, truncates and zeroed ranges, with blocks
+/// smaller than a page too, and the power going at any point of them.
 #[test]
 fn random_shifts_survive_power_cuts() {
     let features = format!("none,{}", rw::EXT4);
@@ -138,7 +138,7 @@ fn random_shifts_survive_power_cuts() {
             let ino = rng.pick(&files).unwrap();
             let size = size(&rig, ino);
             let blocks = size.div_ceil(bs);
-            match rng.below(8) {
+            match rng.below(9) {
                 0..=2 if blocks > 2 => {
                     let at = rng.below(blocks - 2);
                     let len = 1 + rng.below((blocks - 2 - at).min(9));
@@ -150,6 +150,10 @@ fn random_shifts_survive_power_cuts() {
                     rig.insert_range(ino, at * bs, len * bs).unwrap();
                 }
                 6 => rig.truncate(ino, rng.below(size + bs)).unwrap(),
+                7 => {
+                    let at = rng.below(blocks + 2);
+                    rig.zero(ino, at * bs, (1 + rng.below(9)) * bs).unwrap();
+                }
                 _ => {
                     let len = 1 + rng.below(6 * bs) as usize;
                     let at = rng.below(size + 1);
