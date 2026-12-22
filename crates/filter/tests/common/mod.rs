@@ -84,6 +84,8 @@ pub struct Machine {
     pub first_id: Cell<Option<u32>>,
     /// Who loads rules is in another user namespace than the network.
     pub is_abroad: Cell<bool>,
+    /// How many steps who loads rules may take before it has to end.
+    pub steps: Cell<usize>,
 }
 
 pub const ROUTER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
@@ -103,6 +105,7 @@ impl Machine {
             receiver: Cell::default(),
             first_id: Cell::default(),
             is_abroad: Cell::default(),
+            steps: Cell::new(usize::MAX),
         }
     }
 
@@ -141,6 +144,12 @@ impl Host for Machine {
 
     fn ipsets(&self) -> Option<&filter::ipset::Sets> {
         Some(&self.ipsets)
+    }
+
+    fn breathe(&self) -> Result<(), abi::Errno> {
+        let left = self.steps.get().checked_sub(1).ok_or(abi::Errno::EINTR)?;
+        self.steps.set(left);
+        Ok(())
     }
 
     fn recent(&self) -> Option<&filter::recent::Lists> {

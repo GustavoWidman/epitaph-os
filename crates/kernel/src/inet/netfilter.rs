@@ -49,6 +49,7 @@ use net::{
 use super::{icmp, now, spread, tcp, udp, Queue, Sender};
 use crate::{
     arch::{Arch, Cpu, CurrentArch},
+    cgroup::memory,
     log,
     namespace::Net,
     netdev::{netlink, Config, Link, LOOPBACK},
@@ -449,8 +450,13 @@ impl context::Host for Machine<'_> {
         now()
     }
 
-    fn breathe(&self) {
+    /// The caller holds the lock of the ruleset, which others may wait for.
+    fn breathe(&self) -> Result<(), Errno> {
         sched::reschedule_if_needed();
+        match memory::settle_later() {
+            true => Ok(()),
+            false => Err(Errno::EINTR),
+        }
     }
 
     fn clock(&self) -> u64 {
