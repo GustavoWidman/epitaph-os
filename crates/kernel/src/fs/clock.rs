@@ -40,6 +40,72 @@ pub(super) trait Clocked {
     ) -> (usize, bool);
 }
 
+/// The files that a filesystem has in memory, each with a number that is less
+/// than `u64::MAX`.
+pub(super) trait Files {
+    type File: InMemory;
+
+    /// The first file with pages from the number `from` on, among as many as
+    /// `most`, and how many that took a look at. `from` becomes the number of
+    /// the last one of them.
+    fn next(&self, from: &mut u64, most: usize) -> (usize, Option<Arc<Self::File>>);
+}
+
+impl<K, N> Files for SpinLock<BTreeMap<K, Arc<N>>>
+where
+    K: Copy + Ord + Into<u64> + TryFrom<u64>,
+    N: InMemory,
+{
+    type File = N;
+
+    fn next(&self, from: &mut u64, most: usize) -> (usize, Option<Arc<N>>) {
+        let Ok(first) = K::try_from(*from) else {
+            return (0, None);
+        };
+        let mut seen = 0;
+        let nodes = self.lock();
+        let next = nodes.range(first..).take(most).find(|(&number, node)| {
+            seen += 1;
+            *from = number.into();
+            !node.pages().is_empty()
+        });
+        (seen, next.map(|(_, node)| node.clone()))
+    }
+}
+
+/// [`Clock::sweep`] over `files`, from the one at `hand` on. `sweep_on` is
+/// [`Pages::sweep_on`] for the pages of one.
+pub(super) fn sweep<K, N>(
+    hand: &AtomicU64,
+    files: &SpinLock<BTreeMap<K, Arc<N>>>,
+    want: usize,
+    visits: &mut usize,
+    sweep_on: impl Fn(&N, usize, &mut usize) -> (usize, bool),
+) -> usize
+where
+    K: Copy + Ord + Into<u64> + TryFrom<u64>,
+{
+    let from = K::try_from(hand.load(Ordering::Relaxed));
+    let (Some(files), Ok(from)) = (files.try_lock(), from) else {
+        return 0;
+    };
+    let mut dropped = 0;
+    for (&number, file) in files.range(from..).chain(files.range(..from)) {
+        let mut is_over = false;
+        *visits = visits.saturating_sub(1);
+        while !is_over && dropped < want && *visits > 0 {
+            let gone;
+            (gone, is_over) = sweep_on(file, want - dropped, visits);
+            dropped += gone;
+        }
+        if !is_over {
+            hand.store(number.into(), Ordering::Relaxed);
+            break;
+        }
+    }
+    dropped
+}
+
 /// The hands of one filesystem.
 pub(super) struct Clock {
     /// The inode that the next [`Clock::sweep`] starts with.
@@ -91,26 +157,16 @@ impl Clock {
         K: Copy + Ord + Into<u64> + TryFrom<u64>,
         N: InMemory,
     {
-        let from = K::try_from(self.sweep_from.load(Ordering::Relaxed));
-        let (Some(nodes), Ok(from)) = (nodes.try_lock(), from) else {
-            return 0;
-        };
-        let mut dropped = 0;
-        for (&number, node) in nodes.range(from..).chain(nodes.range(..from)) {
-            let mut is_over = false;
-            *visits = visits.saturating_sub(1);
-            while !is_over && dropped < want && *visits > 0 {
+        sweep(
+            &self.sweep_from,
+            nodes,
+            want,
+            visits,
+            |node, want, visits| {
                 let keep = |index| node.may_be_unsaved(index);
-                let gone;
-                (gone, is_over) = node.pages().sweep_on(choice, want - dropped, visits, &keep);
-                dropped += gone;
-            }
-            if !is_over {
-                self.sweep_from.store(number.into(), Ordering::Relaxed);
-                break;
-            }
-        }
-        dropped
+                node.pages().sweep_on(choice, want, visits, &keep)
+            },
+        )
     }
 
     /// The number of the turn to go on with, and the inode; `None` until it
@@ -144,23 +200,19 @@ impl Clock {
         }
     }
 
-    /// Goes on with the turn over the pages of `nodes` and `choice` that
+    /// Goes on with the turn over the pages of `files` and `choice` that
     /// programs map, for as long as `visits` are left, and drops up to about `want` of those
     /// that no program used since the last turn, or with `any` of all.
     /// Returns how many it dropped, and whether the turn is over. Waits for
     /// spin locks only.
-    pub(super) fn drop_mapped<K, N>(
+    pub(super) fn drop_mapped(
         &self,
-        nodes: &SpinLock<BTreeMap<K, Arc<N>>>,
+        files: &impl Files,
         choice: &Choice,
         want: usize,
         visits: &mut usize,
         any: bool,
-    ) -> (usize, bool)
-    where
-        K: Copy + Ord + Into<u64> + TryFrom<u64>,
-        N: InMemory,
-    {
+    ) -> (usize, bool) {
         /// What it costs to look for the pages of one file in every address
         /// space, in pages looked at.
         const FILE: usize = 128;
@@ -172,18 +224,8 @@ impl Clock {
             return (0, true);
         };
         while dropped < want && *visits > 0 {
-            let mut seen = 0;
             let most = AT_ONCE.min(*visits);
-            let next = K::try_from(from).ok().and_then(|first| {
-                let nodes = nodes.lock();
-                let mut nodes = nodes.range(first..).take(most);
-                let next = nodes.find(|(&number, node)| {
-                    seen += 1;
-                    from = number.into();
-                    !node.pages().is_empty()
-                });
-                next.map(|(_, node)| node.clone())
-            });
+            let (seen, next) = files.next(&mut from, most);
             if next.is_none() && seen < most {
                 self.go_on_from(turn, Self::OVER);
                 return (dropped, true);

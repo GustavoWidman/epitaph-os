@@ -1,22 +1,32 @@
 //! Files and directories that a server has open, one for each time that a
 //! program opened them.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{
+    boxed::Box,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
+use core::{any::Any, ops::Range};
 
 use ::fuse::{
     answer::{self, Opened},
     dirents::{Entries, Record},
-    proto::{flags, fopen, Opcode, OpenIn, ReadIn, OPEN_KILL_SUIDGID},
+    proto::{flags, fopen, Opcode, OpenIn, ReadIn, ReleaseIn, OPEN_KILL_SUIDGID},
     request::Request,
 };
-use abi::{Errno, OpenFlags, Personality};
+use abi::{Errno, FallocFlags, OpenFlags, Personality};
 use cred::{Capability, Cred};
 use vfs::{
-    inotify::Identity, Access, Created, DirEntry, FileType, FileUsage, Inode, Metadata, Refresh,
-    SetAttr, Shown, Told, PAGE_SIZE,
+    ahead::Nearby, inotify::Identity, Access, Arrival, Cached, Created, DirEntry, DirectIo,
+    FileType, FileUsage, Flow, Inode, Metadata, Page, Refresh, SetAttr, Shown, Tag, Told, Watcher,
+    WriteAt, PAGE_SIZE,
 };
 
-use super::node::Node;
+use super::{
+    node::{Node, STATX_BLOCKS},
+    read::{Done, Sink},
+    write::Fill,
+};
 use crate::process;
 
 type Result<T> = core::result::Result<T, Errno>;
@@ -26,14 +36,15 @@ type Result<T> = core::result::Result<T, Errno>;
 const LISTING: usize = 32 << 10;
 
 pub struct View {
-    node: Arc<Node>,
+    this: Weak<View>,
+    pub node: Arc<Node>,
     /// What the server calls the open file; `None` for one that does not want
     /// to hear of openings.
-    handle: Option<u64>,
+    pub handle: Option<u64>,
     /// Those that the server was told.
-    flags: u32,
+    pub flags: u32,
     /// What the server said of it, of [`fopen`].
-    said: u32,
+    pub said: u32,
     /// The server emptied the file as it opened it.
     is_emptied: bool,
 }
@@ -69,33 +80,68 @@ impl View {
             open_flags: if sheds { OPEN_KILL_SUIDGID } else { 0 },
         };
         let request = Request::open(node.id, is_dir, told);
+        // Nothing is written to a file while the server empties it.
+        let (_turn, _hold) = match node.data.as_ref().filter(|_| empties) {
+            None => (None, None),
+            Some(data) => {
+                let turn = data.turns.change()?;
+                let hold = node.hold();
+                data.wait_for_spans(0..u64::MAX)?;
+                (Some(turn), hold)
+            }
+        };
         let (handle, said) = match connection.ask_for(request, answer::opened) {
             Ok(opened) => (Some(opened.handle), opened.flags),
             Err(Errno::ENOSYS) => (None, fopen::KEEP_CACHE),
             Err(err) => return Err(err),
         };
         let is_emptied = empties && handle.is_some();
-        if is_emptied {
-            node.was_emptied();
-        }
-        Ok(Arc::new(View {
-            node,
+        node.is_opened(is_emptied, said);
+        Ok(View::new(
+            node.clone(),
             handle,
-            flags: told.flags,
+            told.flags,
             said,
             is_emptied,
-        }))
+        ))
+    }
+
+    fn new(
+        node: Arc<Node>,
+        handle: Option<u64>,
+        flags: u32,
+        said: u32,
+        is_emptied: bool,
+    ) -> Arc<View> {
+        Arc::new_cyclic(|this| View {
+            this: this.clone(),
+            node,
+            handle,
+            flags,
+            said,
+            is_emptied,
+        })
+    }
+
+    /// The open file behind `inode`, if it is one.
+    pub fn of(inode: &dyn Inode) -> Option<&View> {
+        let any: &dyn Any = inode;
+        any.downcast_ref::<View>()
+    }
+
+    fn arc(&self) -> Result<Arc<View>> {
+        self.this.upgrade().ok_or(Errno::EIO)
     }
 
     /// Of `node`, which the server made and opened with `flags` in one step.
     pub fn of_made(node: Arc<Node>, opened: Opened, flags: OpenFlags) -> Created {
-        let view = Arc::new(View {
-            node: node.clone(),
-            handle: Some(opened.handle),
-            flags: open_flags(flags),
-            said: opened.flags,
-            is_emptied: true,
-        });
+        let empties =
+            node.connection.has(flags::ATOMIC_O_TRUNC) && flags.contains(OpenFlags::O_TRUNC);
+        // Others may have had the file before, if it was there already.
+        node.is_opened(empties, opened.flags);
+        let handle = Some(opened.handle);
+        let told = open_flags(flags);
+        let view = View::new(node.clone(), handle, told, opened.flags, true);
         Created {
             inode: node,
             view: Some(view),
@@ -103,7 +149,7 @@ impl View {
     }
 
     /// The number that requests about the open file have.
-    fn handle(&self) -> u64 {
+    pub fn handle(&self) -> u64 {
         self.handle.unwrap_or(0)
     }
 
@@ -168,6 +214,21 @@ impl View {
     }
 }
 
+impl Node {
+    /// The server opened the file, and emptied it if it `is_emptied`. What the
+    /// pages have may be old, unless it `said` otherwise.
+    fn is_opened(self: &Arc<Self>, is_emptied: bool, said: u32) {
+        if is_emptied {
+            self.was_emptied();
+            self.cut(0);
+        } else if self.data.is_some() && said & fopen::KEEP_CACHE == 0 {
+            // A page that cannot be written stays until that is found out.
+            let _ = self.write_back();
+            self.drop_pages(0..u64::MAX);
+        }
+    }
+}
+
 fn shown<'a>(record: &Record<'a>) -> DirEntry<'a> {
     DirEntry {
         ino: record.ino,
@@ -181,13 +242,14 @@ impl Drop for View {
     fn drop(&mut self) {
         if let Some(handle) = self.handle {
             let node = &self.node;
-            node.connection.release(
-                node.id,
-                node.is_dir(),
-                handle,
-                self.flags,
-                Some(node.clone()),
-            );
+            let release = ReleaseIn {
+                fh: handle,
+                flags: self.flags,
+                ..ReleaseIn::default()
+            };
+            let node = node.clone();
+            let connection = node.connection.clone();
+            connection.release(node.id, node.is_dir(), release, Some(node));
         }
     }
 }
@@ -211,6 +273,10 @@ impl Inode for View {
 
     fn identity(&self) -> Identity {
         self.node.identity()
+    }
+
+    fn tag(&self) -> Option<&Tag> {
+        self.node.tag()
     }
 
     fn usage(&self) -> Option<&FileUsage> {
@@ -245,21 +311,57 @@ impl Inode for View {
 
     fn descriptor_closed(&self, table: u64) -> Result<()> {
         let node = &self.node;
-        if node.is_dir() {
+        let Some(data) = &node.data else {
+            return Ok(());
+        };
+        node.check()?;
+        let keeps_own = node.keeps_own();
+        if self.said & fopen::NOFLUSH != 0 && !keeps_own {
             return Ok(());
         }
-        node.check()?;
-        if self.said & fopen::NOFLUSH != 0 {
-            return Ok(());
+        // Who is to end does not wait for it, nor who owes too much memory.
+        // The server gets it all.
+        let saved = node.save(self.handle);
+        let is_short = saved == Err(Errno::ENOMEM);
+        match saved {
+            Err(Errno::EINTR | Errno::ENOMEM) => node.send_times(),
+            saved => saved?,
+        }
+        // Closing tells of a full disk, and of nothing else more closely.
+        match data.lost_at_close.lock().take() {
+            None => {}
+            Some(Errno::ENOSPC) => return Err(Errno::ENOSPC),
+            Some(_) => return Err(Errno::EIO),
         }
         let owner = node.connection.lock_owner(table);
         let request = Request::flush(node.id, self.handle(), owner);
-        node.connection.ask_at_close(request).map(drop)
+        let answer = node.connection.ask_at_close(request, !is_short);
+        if is_short {
+            return Err(Errno::ENOMEM);
+        }
+        answer?;
+        if keeps_own {
+            node.invalidate(STATX_BLOCKS);
+        }
+        Ok(())
     }
 
-    fn fsync_told(&self, datasync: bool, _told: &Told) -> Result<()> {
+    fn fsync_told(&self, datasync: bool, told: &Told) -> Result<()> {
         let node = &self.node;
         node.check()?;
+        let _turn = match &node.data {
+            None => None,
+            Some(data) => {
+                let turn = data.turns.change()?;
+                node.write_back()?;
+                if let Err(err) = data.lost.tell(told) {
+                    *data.lost_at_close.lock() = None;
+                    return Err(err);
+                }
+                node.flush_times(self.handle)?;
+                Some(turn)
+            }
+        };
         let opcode = match node.is_dir() {
             true => Opcode::Fsyncdir,
             false => Opcode::Fsync,
@@ -269,6 +371,163 @@ impl Inode for View {
         }
         let request = Request::fsync(node.id, node.is_dir(), self.handle(), datasync);
         node.connection.ask(request).map(drop)
+    }
+
+    fn told(&self) -> Told {
+        self.node.told()
+    }
+
+    fn flow(&self) -> Flow {
+        match self.said {
+            said if said & fopen::STREAM != 0 => Flow::Stream,
+            said if said & fopen::NONSEEKABLE != 0 => Flow::InOrder,
+            _ => Flow::Anywhere,
+        }
+    }
+
+    fn seek_data(&self, offset: u64, hole: bool) -> Option<Result<u64>> {
+        self.arc()
+            .map_or_else(|err| Some(Err(err)), |view| view.seek(offset, hole))
+    }
+
+    fn copy_range(&self, offset: u64, to: &dyn Inode, at: u64, len: usize) -> Result<usize> {
+        self.arc()?.copy(offset, to, at, len)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        let mut done = 0;
+        self.read_to(offset, buf.len(), &mut |piece| {
+            buf[done..done + piece.len()].copy_from_slice(piece);
+            done += piece.len();
+            Ok(piece.len())
+        })
+    }
+
+    fn read_to(&self, offset: u64, len: usize, sink: Sink<'_>) -> Result<usize> {
+        self.arc()?.read_somehow(offset, len, sink)
+    }
+
+    fn write_at(&self, at: WriteAt, buf: &[u8]) -> Result<(usize, u64)> {
+        self.write_from(at, buf.len(), &mut |done, dst| {
+            dst.copy_from_slice(&buf[done..done + dst.len()]);
+            Ok(dst.len())
+        })
+    }
+
+    fn write_from(&self, at: WriteAt, len: usize, fill: Fill<'_>) -> Result<(usize, u64)> {
+        self.arc()?.write_somehow(at, len, fill)
+    }
+
+    fn direct_alignment(&self) -> Option<u64> {
+        // The server takes any.
+        self.node.data.as_ref().map(|_| 1)
+    }
+
+    fn read_direct(&self, offset: u64, len: usize, sink: Sink<'_>) -> Result<usize> {
+        self.arc()?.read_direct_at(offset, len, sink)
+    }
+
+    fn start_direct_read(&self, offset: u64, len: usize) -> Result<Box<dyn DirectIo>> {
+        Ok(Box::new(Done::read(&self.arc()?, offset, len)?))
+    }
+
+    fn write_direct(&self, at: WriteAt, buf: &[u8]) -> Result<(usize, u64)> {
+        self.arc()?.write_past(at, buf.len(), &mut |done, dst| {
+            dst.copy_from_slice(&buf[done..done + dst.len()]);
+            Ok(dst.len())
+        })
+    }
+
+    fn copies_direct(&self) -> bool {
+        true
+    }
+
+    fn write_direct_from(
+        &self,
+        at: WriteAt,
+        len: usize,
+        fill: &mut dyn FnMut(usize, &mut [u8]) -> Result<usize>,
+    ) -> Result<(usize, u64)> {
+        self.arc()?.write_past(at, len, fill)
+    }
+
+    fn fallocate(&self, mode: FallocFlags, offset: u64, len: u64) -> Result<()> {
+        self.arc()?.allocate(mode, offset, len)
+    }
+
+    fn arrival(&self, offset: u64, watcher: &Arc<dyn Watcher>) -> Arrival {
+        self.node.arrival(offset, watcher)
+    }
+
+    fn with_page(
+        &self,
+        index: u64,
+        create: bool,
+        visit: &mut dyn FnMut(Option<&Page>),
+    ) -> Result<()> {
+        self.node.with_page(index, create, visit)
+    }
+
+    fn with_pages(&self, range: Range<u64>, visit: &mut dyn FnMut(u64, &Page)) -> Result<()> {
+        self.node.with_pages(range, visit)
+    }
+
+    fn load_page(&self, index: u64, nearby: Nearby) -> Result<()> {
+        self.arc()?.load_mapped(index, nearby)
+    }
+
+    fn will_map(&self, shared: bool) -> Result<()> {
+        let node = &self.node;
+        if self.goes_past() {
+            if shared && !node.connection.has(flags::DIRECT_IO_ALLOW_MMAP) {
+                return Err(Errno::ENODEV);
+            }
+            node.write_back()?;
+            node.drop_pages(0..u64::MAX);
+        }
+        node.will_map(shared)
+    }
+
+    fn will_run(&self) {
+        self.node.will_run();
+    }
+
+    fn map_writable(&self) -> Result<()> {
+        self.node.map_writable()
+    }
+
+    fn unmap_writable(&self) {
+        self.node.unmap_writable();
+    }
+
+    fn tracks_writes(&self) -> bool {
+        self.node.tracks_writes()
+    }
+
+    fn page_writable(&self, index: u64) -> bool {
+        self.node.page_writable(index)
+    }
+
+    fn page_stored(&self, index: u64) -> bool {
+        self.node.page_stored(index)
+    }
+
+    fn page_mkwrite(&self, index: u64) -> Result<()> {
+        self.arc()?.ready_store(index)
+    }
+
+    fn will_need(&self, range: Range<u64>) {
+        if let Ok(view) = self.arc() {
+            view.load_ahead(range);
+        }
+    }
+
+    fn wont_need(&self, range: Range<u64>) {
+        self.node.wont_need(range);
+    }
+
+    fn cached(&self, range: Range<u64>) -> Result<Cached> {
+        self.node.cached(range)
     }
 
     fn readdir(&self, cookie: u64, emit: &mut dyn FnMut(DirEntry<'_>) -> bool) -> Result<()> {

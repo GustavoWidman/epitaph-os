@@ -13,12 +13,14 @@ use alloc::{
     boxed::Box,
     collections::BTreeMap,
     sync::{Arc, Weak},
+    vec::Vec,
 };
 use core::{
     ops::Bound,
     sync::atomic::{AtomicU64, Ordering},
 };
 
+use ::cgroup::memory::Kind;
 use ::fuse::{
     answer::{self, Entry},
     init::{self, Limits, Session},
@@ -31,12 +33,19 @@ use abi::{Errno, OpenFlags};
 use buffer::Bytes;
 use cred::{Capability, Cred, UserNs};
 use spin::Once;
-use vfs::{PollEvents, PollHead, Watcher};
+use vfs::{Page, PollEvents, PollHead, Watcher, WriteErrors, PAGE_SIZE};
 
-use super::{node::Node, worker, READABLE, WRITABLE};
+use super::{
+    data::{Span, Unsaved},
+    node::Node,
+    worker,
+    write::Fill,
+    READABLE, WRITABLE,
+};
 use crate::{
     cgroup::memory,
-    mm,
+    fs::clock::{Clock, Files},
+    mm::{self, contents, PhysAddr},
     namespace::PidNs,
     poll::Head,
     process::{signal, Thread},
@@ -50,17 +59,79 @@ const READAHEAD: u32 = 128 << 10;
 
 type Result<T> = core::result::Result<T, Errno>;
 
+/// A request about something that closes, and whether who closes it waits for
+/// the answer.
+#[derive(Clone, Copy)]
+struct Closing {
+    waits: bool,
+}
+
 /// What is done once a request that nobody waits for is over.
 pub type Then = Box<dyn FnOnce(&Arc<Connection>, Reply) + Send>;
 
 /// What became of a request.
 pub type Reply = core::result::Result<Bytes, Failure>;
 
+/// What follows the arguments of a request: `len` bytes in pages, from `start`
+/// in the first on.
+#[derive(Default)]
+pub struct Body {
+    pub pages: Vec<Arc<Page>>,
+    pub start: usize,
+    pub len: usize,
+}
+
+impl Body {
+    /// Has `fill` copy up to `len` bytes into new pages, and returns how many
+    /// it did. The group of the caller pays for them, as the server may leave
+    /// the request for as long as it likes, also once the caller is gone.
+    pub fn fill(len: usize, fill: Fill<'_>) -> Result<(Body, usize)> {
+        let (mut pages, mut filled) = (Vec::new(), 0);
+        while filled < len {
+            let page = memory::patiently(Page::uninit)?;
+            memory::charge(PhysAddr::from_direct(page.as_ptr() as u64), Kind::Buffer);
+            let wanted = PAGE_SIZE.min(len - filled);
+            let copied = match contents::fill(&page, 0..wanted, |dst| fill(filled, dst)) {
+                Err(err) if filled == 0 => return Err(err),
+                copied => copied.unwrap_or(0),
+            };
+            filled += copied;
+            pages.push(Arc::new(page));
+            if copied < wanted {
+                break;
+            }
+        }
+        if filled == 0 {
+            return Err(Errno::EFAULT);
+        }
+        let body = Body {
+            pages,
+            start: 0,
+            len: filled,
+        };
+        Ok((body, filled))
+    }
+
+    /// Hands the bytes to `visit` in order, a piece at a time.
+    pub fn each(&self, mut visit: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        let (mut start, mut left) = (self.start, self.len);
+        for page in &self.pages {
+            let len = left.min(PAGE_SIZE - start);
+            visit(contents::bytes(page, start..start + len))?;
+            left -= len;
+            start = 0;
+        }
+        Ok(())
+    }
+}
+
 /// A request on its way.
 pub struct Call {
     pub request: Request,
-    /// What follows the arguments.
-    pub body: Bytes,
+    pub body: Body,
+    /// What of a file it changes, which others keep off until the server is
+    /// done with it, whoever still waits for the answer.
+    _span: Option<Span>,
     /// Who waits for the answer.
     waiter: Option<Arc<sched::Task>>,
     then: SpinLock<Option<Then>>,
@@ -96,6 +167,11 @@ pub struct Connection {
     nodes: SpinLock<BTreeMap<u64, Weak<Node>>>,
     /// Held to change which directory another is in.
     pub tree: SpinLock<()>,
+    /// The pages of files that the server does not have yet.
+    pub unsaved: Unsaved,
+    /// The writes of pages that failed, for `syncfs` to tell.
+    pub lost: WriteErrors,
+    pub(in crate::fs) clock: Clock,
 }
 
 impl Connection {
@@ -125,6 +201,9 @@ impl Connection {
             key: [word(0), word(4), word(8), word(12)],
             nodes: SpinLock::new(BTreeMap::new()),
             tree: SpinLock::new(()),
+            unsaved: Unsaved::new(),
+            lost: WriteErrors::default(),
+            clock: Clock::new(),
         };
         (Arc::new(connection), device)
     }
@@ -161,7 +240,7 @@ impl Connection {
     pub fn start(self: &Arc<Self>, waits: bool) -> Result<()> {
         let request = Request::init(&init::offer(READAHEAD));
         let then = |connection: &Arc<Connection>, answer| connection.agree(answer);
-        self.send(request, Bytes::default(), true, Some(Box::new(then)))?;
+        self.send(request, Body::default(), true, Some(Box::new(then)))?;
         if !waits {
             return Ok(());
         }
@@ -326,19 +405,43 @@ impl Connection {
         self.lacks.load(Ordering::Relaxed) & opcode.bit() != 0
     }
 
+    /// The server said that it does not know requests like `opcode`.
+    pub fn does_without(&self, opcode: Opcode) {
+        self.lacks.fetch_or(opcode.bit(), Ordering::Relaxed);
+    }
+
     /// Makes `request` and waits for the answer. A request that the server
     /// does not know comes to what [`Opcode::without`] says, with an empty
     /// answer if the call goes on, and `ENOSYS` if there is another way.
     pub fn ask(self: &Arc<Self>, request: Request) -> Result<Bytes> {
-        self.ask_with(request, Bytes::default())
+        self.ask_with(request, Body::default(), None)
     }
 
-    /// [`Connection::ask`], with `body` behind the request.
-    pub fn ask_with(self: &Arc<Self>, request: Request, body: Bytes) -> Result<Bytes> {
+    /// [`Connection::ask`], with `body` behind the request, which changes
+    /// `span`.
+    pub fn ask_with(
+        self: &Arc<Self>,
+        request: Request,
+        body: Body,
+        span: Option<Span>,
+    ) -> Result<Bytes> {
         let opcode = request.opcode;
         let answer = match self.lacks(opcode) {
             true => Err(Errno::ENOSYS),
-            false => self.ask_now(request, body),
+            false => self.ask_ready(request, body, span, || self.prepare()),
+        };
+        self.without(opcode, answer)
+    }
+
+    /// [`Connection::ask`], whatever memory the caller owes: for what the
+    /// server has to hear of, and for who called [`Connection::prepare`].
+    pub fn ask_owing(self: &Arc<Self>, request: Request) -> Result<Bytes> {
+        let opcode = request.opcode;
+        let answer = match self.lacks(opcode) {
+            true => Err(Errno::ENOSYS),
+            false => self.ask_ready(request, Body::default(), None, || {
+                wait_owing(&self.senders, || self.is_ready())?
+            }),
         };
         self.without(opcode, answer)
     }
@@ -362,7 +465,7 @@ impl Connection {
         let Some(without) = opcode.without() else {
             return Err(Errno::ENOSYS);
         };
-        self.lacks.fetch_or(opcode.bit(), Ordering::Relaxed);
+        self.does_without(opcode);
         match without {
             Without::Fine => Ok(Bytes::default()),
             Without::Fails(err) => Err(err),
@@ -370,43 +473,53 @@ impl Connection {
         }
     }
 
-    fn ask_now(self: &Arc<Self>, request: Request, body: Bytes) -> Result<Bytes> {
+    fn ask_ready(
+        self: &Arc<Self>,
+        request: Request,
+        body: Body,
+        span: Option<Span>,
+        prepare: impl FnOnce() -> Result<()>,
+    ) -> Result<Bytes> {
         if !sched::may_wait() {
             return Err(Errno::EAGAIN);
         }
         let ids = self.ids()?;
-        self.prepare()?;
-        self.make(request, body, ids, false)
+        prepare()?;
+        self.make(request, body, span, ids, None)
     }
 
     /// Makes a request about something that closes, which goes out whatever
-    /// the server is behind with and whatever memory the caller owes. A process
-    /// that was killed does not wait for the answer, nor does a thread of the
-    /// kernel, which others wait for.
-    pub fn ask_at_close(self: &Arc<Self>, request: Request) -> Result<Bytes> {
+    /// the server is behind with and whatever memory the caller owes. Waits
+    /// for the answer if it `waits`, but not in a process that was killed, nor
+    /// in a thread of the kernel, which others wait for.
+    pub fn ask_at_close(self: &Arc<Self>, request: Request, waits: bool) -> Result<Bytes> {
         let opcode = request.opcode;
+        let closing = Some(Closing { waits });
         let answer = match self.lacks(opcode) {
             true => Err(Errno::ENOSYS),
-            false => self.make(request, Bytes::default(), self.shown_ids(), true),
+            false => self.make(request, Body::default(), None, self.shown_ids(), closing),
         };
         self.without(opcode, answer)
     }
 
     /// Sends a request, and waits for the answer unless the caller is to end.
-    /// With `is_closing` the server gets it in any case: a `FLUSH` says that a
-    /// file is written, whoever hears of it.
+    /// One of something that is `closing` gets to the server in any case: a
+    /// `FLUSH` says that a file is written, whoever hears of it.
     fn make(
         self: &Arc<Self>,
         request: Request,
-        body: Bytes,
+        body: Body,
+        span: Option<Span>,
         ids: Ids,
-        is_closing: bool,
+        closing: Option<Closing>,
     ) -> Result<Bytes> {
         let task = sched::current();
-        let is_orphan = is_closing && task.user().is_none_or(signal::gives_up);
+        let is_orphan = closing
+            .is_some_and(|closing| !closing.waits || task.user().is_none_or(signal::gives_up));
         let call = Arc::new(Call {
             request,
             body,
+            _span: span,
             waiter: Some(task.clone()),
             then: SpinLock::new(None),
             answer: SpinLock::new(None),
@@ -418,7 +531,7 @@ impl Connection {
         let key = self.put(&call, ids, how)?;
         match is_orphan {
             true => Err(Errno::EINTR),
-            false => self.wait_for(&call, key, &task, is_closing),
+            false => self.wait_for(&call, key, &task, closing.is_some()),
         }
     }
 
@@ -475,13 +588,31 @@ impl Connection {
     pub fn send(
         self: &Arc<Self>,
         request: Request,
-        body: Bytes,
+        body: Body,
+        background: bool,
+        then: Option<Then>,
+    ) -> Result<()> {
+        self.send_for(Ids::default(), request, body, background, then)
+    }
+
+    /// Sends a request of the caller, which goes on without the answer. It
+    /// waits its turn among others like it.
+    pub fn send_ahead(self: &Arc<Self>, request: Request, then: Then) -> Result<()> {
+        self.send_for(self.ids()?, request, Body::default(), true, Some(then))
+    }
+
+    fn send_for(
+        &self,
+        ids: Ids,
+        request: Request,
+        body: Body,
         background: bool,
         then: Option<Then>,
     ) -> Result<()> {
         let call = Arc::new(Call {
             request,
             body,
+            _span: None,
             waiter: None,
             then: SpinLock::new(then),
             answer: SpinLock::new(None),
@@ -490,7 +621,7 @@ impl Connection {
             background,
             orphan: true,
         };
-        self.put(&call, Ids::default(), how).map(drop)
+        self.put(&call, ids, how).map(drop)
     }
 
     /// Ends every request that `ending` is about.
@@ -530,8 +661,12 @@ impl Connection {
     pub fn give_back(self: &Arc<Self>, request: &Request, answer: &[u8]) {
         let forget = |forget| self.forget(Ticket::default(), forget);
         if let Some((node, handle, is_dir)) = answer::leftovers(request, answer, forget) {
-            let flags = OpenIn::read(&request.args).map_or(0, |open| open.flags);
-            self.release(node, is_dir, handle, flags, None);
+            let release = ReleaseIn {
+                fh: handle,
+                flags: OpenIn::read(&request.args).map_or(0, |open| open.flags),
+                ..ReleaseIn::default()
+            };
+            self.release(node, is_dir, release, None);
         }
     }
 
@@ -541,27 +676,24 @@ impl Connection {
         self.readers.notify(READABLE);
     }
 
-    /// Tells the server that an open file, which it knows as `handle`, is
-    /// closed. `flags` are those it was opened with. Forgets about `node` only
-    /// after that.
+    /// Tells the server that an open file is closed, with the flags that it
+    /// was opened with. Forgets about `node` only after that.
     pub fn release(
         self: &Arc<Self>,
         id: u64,
         is_dir: bool,
-        handle: u64,
-        flags: u32,
+        release: ReleaseIn,
         node: Option<Arc<Node>>,
     ) {
         let at_opening = OpenFlags::O_CREAT | OpenFlags::O_EXCL | OpenFlags::O_TRUNC;
         let release = ReleaseIn {
-            fh: handle,
-            flags: flags & !at_opening.0,
-            ..ReleaseIn::default()
+            flags: release.flags & !at_opening.0,
+            ..release
         };
         let request = Request::release(id, is_dir, release);
         let then = move |_: &Arc<Connection>, _| drop(node);
         // Without a server there is nobody to tell.
-        let _ = self.send(request, Bytes::default(), true, Some(Box::new(then)));
+        let _ = self.send(request, Body::default(), true, Some(Box::new(then)));
     }
 
     /// Ends the connection and every request on its way. `told` is whether
@@ -585,6 +717,10 @@ impl Connection {
         }
         self.end_each(ending);
         drop(self.with(|queue| queue.leftover_forgets()));
+        if self.with(|queue| queue.is_dead()) {
+            // Nobody takes what is not written yet: it is lost.
+            self.write_back();
+        }
     }
 
     /// The node of `entry`, which counts as one lookup of it. The attributes
@@ -633,16 +769,23 @@ impl Connection {
 
     /// Forgets every name in every directory.
     pub fn forget_names(&self) {
-        let next = |after: u64| {
-            let nodes = self.nodes.lock();
-            let mut later = nodes.range((Bound::Excluded(after), Bound::Unbounded));
-            later.find_map(|(&id, node)| Some((id, node.upgrade()?)))
-        };
+        self.each_node(|node| node.forget_names());
+    }
+
+    /// Calls `visit` with every node, with no lock held. Allocates nothing.
+    fn each_node(&self, visit: impl Fn(&Arc<Node>)) {
         let mut last = 0;
-        while let Some((id, node)) = next(last) {
-            node.forget_names();
+        while let Some((id, node)) = self.next_node(last) {
+            visit(&node);
             last = id;
         }
+    }
+
+    /// The first node with a number above `after`, and the number.
+    pub fn next_node(&self, after: u64) -> Option<(u64, Arc<Node>)> {
+        let nodes = self.nodes.lock();
+        let mut later = nodes.range((Bound::Excluded(after), Bound::Unbounded));
+        later.find_map(|(&id, node)| Some((id, node.upgrade()?)))
     }
 
     /// The node that had the number `id` is gone, unless there is another by
@@ -652,6 +795,27 @@ impl Connection {
         if nodes.get(&id).is_some_and(|node| node.strong_count() == 0) {
             nodes.remove(&id);
         }
+    }
+}
+
+/// A file has the number before that of its node, as those begin at 1 and a
+/// server may give any other.
+impl Files for Connection {
+    type File = Node;
+
+    fn next(&self, from: &mut u64, most: usize) -> (usize, Option<Arc<Node>>) {
+        let mut after = *from;
+        for seen in 0..most {
+            // Each goes away once the lock is free, if nobody else has it.
+            let Some((id, node)) = self.next_node(after) else {
+                return (seen, None);
+            };
+            (*from, after) = (id - 1, id);
+            if node.has_pages_of(None) {
+                return (seen + 1, Some(node));
+            }
+        }
+        (most, None)
     }
 }
 
@@ -665,6 +829,18 @@ pub fn wait_killably<T>(head: &Head, mut ready: impl FnMut() -> Option<T>) -> Re
     }
     if sched::may_wait() {
         memory::settle_holding()?;
+    }
+    wait_owing(head, ready)
+}
+
+/// [`wait_killably`] for the server to take changes. That is what lets the
+/// pages go, so who cannot make room for what it owes waits all the same.
+pub fn wait_for_changes<T>(head: &Head, mut ready: impl FnMut() -> Option<T>) -> Result<T> {
+    if let Some(value) = ready() {
+        return Ok(value);
+    }
+    if sched::may_wait() {
+        memory::settle_later();
     }
     wait_owing(head, ready)
 }

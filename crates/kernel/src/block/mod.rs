@@ -570,8 +570,9 @@ pub struct Completion {
 }
 
 impl Completion {
-    /// A completion that one party, the batch being built, holds open.
-    fn new() -> Arc<Completion> {
+    /// A completion that one party holds open: the batch being built, or who
+    /// fills the pages.
+    pub fn new() -> Arc<Completion> {
         Arc::new(Completion {
             pending: AtomicUsize::new(1),
             failed: AtomicBool::new(false),

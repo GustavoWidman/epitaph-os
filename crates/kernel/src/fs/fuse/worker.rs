@@ -17,6 +17,9 @@ use crate::{
 
 /// How often it looks whether a request had its time.
 const LOOK_INTERVAL: Duration = Duration::from_secs(15);
+/// How long a change stays in memory at most before it is on its way to the
+/// server.
+const WRITE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Whether the thread is there.
 static IS_THERE: Mutex<bool> = Mutex::new(false);
@@ -40,8 +43,10 @@ pub fn wake() {
 }
 
 fn work() {
+    let mut write_at = None;
     loop {
-        let mut is_timed = false;
+        let is_time = write_at.is_some_and(|at| time::now() >= at);
+        let (mut is_timed, mut is_unsaved) = (false, false);
         each_connection(|connection| {
             if connection
                 .session_now()
@@ -50,8 +55,19 @@ fn work() {
                 connection.end_if_late();
                 is_timed = true;
             }
+            if connection.unsaved.takes_urgent() || is_time {
+                connection.write_back();
+            }
+            is_unsaved |= !connection.unsaved.is_empty();
         });
-        let deadline = is_timed.then(|| time::now() + LOOK_INTERVAL);
+        if is_time || !is_unsaved {
+            write_at = None;
+        }
+        if is_unsaved && write_at.is_none() {
+            write_at = Some(time::now() + WRITE_INTERVAL);
+        }
+        let look_at = is_timed.then(|| time::now() + LOOK_INTERVAL);
+        let deadline = look_at.into_iter().chain(write_at).min();
         let has_work = || HAS_WORK.swap(false, Ordering::AcqRel).then_some(());
         WAITS.wait_until_deadline(deadline, has_work);
     }

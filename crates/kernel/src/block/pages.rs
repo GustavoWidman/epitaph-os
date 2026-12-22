@@ -22,7 +22,7 @@ use vfs::{Page, PageMap};
 
 use super::{cache::page_address, Completion};
 use crate::{
-    cgroup::memory::{Account, Choice, Payers},
+    cgroup::memory::{is_charged_to, Account, Choice, Payers},
     mm::{contents, frame, PhysAddr},
     sched,
     sync::IrqSpinLock,
@@ -301,11 +301,17 @@ impl Pages {
     /// Retires a range without waiting for a batch still being built.
     /// Its completion keeps the old memory until the transfer ends.
     pub fn forget(&self, range: Range<u64>) {
-        self.slots.lock().retain(range, |_, slot| {
-            if let Slot::Loading(load) = slot {
+        self.forget_unless(range, &|_| false);
+    }
+
+    /// [`Pages::forget`], but for the ready pages that `keep` claims.
+    pub fn forget_unless(&self, range: Range<u64>, keep: &dyn Fn(u64) -> bool) {
+        self.slots.lock().retain(range, |index, slot| match slot {
+            Slot::Ready(..) => keep(index),
+            Slot::Loading(load) => {
                 load.done.keep(load.page.clone());
+                false
             }
-            false
         });
     }
 
@@ -487,6 +493,20 @@ impl Pages {
             Some(account) => self.payers.as_ref().is_some_and(|all| all.has(account)),
             None => !self.is_empty(),
         }
+    }
+
+    /// Whether there is a page charged to `account` or below it, or any, whose
+    /// index `wanted` picks.
+    pub fn any_of(&self, account: Option<&Account>, wanted: &dyn Fn(u64) -> bool) -> bool {
+        let slots = self.slots.lock();
+        let is_it = |(index, slot): (u64, &Slot)| match slot {
+            Slot::Ready(page, _) => {
+                account.is_none_or(|account| is_charged_to(frame_of(page), account))
+                    && wanted(index)
+            }
+            Slot::Loading(..) => false,
+        };
+        self.has_of(account) && slots.range(0..u64::MAX).any(is_it)
     }
 
     /// Drops up to `want` pages like [`Pages::reclaim`], but waits for
