@@ -52,6 +52,12 @@ pub(crate) fn lint() -> Result<(), String> {
         );
     }
     lints.run("the workflows".to_string(), &root, "actionlint", &[]);
+    lints.run(
+        "the workflow to measure with".to_string(),
+        &root,
+        "actionlint",
+        &[".github/measure.yml"],
+    );
     lints.run("the scripts".to_string(), &root, "shellcheck", &SCRIPTS);
     let targets = [Target::X86_64, Target::Aarch64];
     side_by_side(vec![
