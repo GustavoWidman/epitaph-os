@@ -609,6 +609,19 @@ class Entries(unittest.TestCase):
         self.assertIsNone(machine.oneshot)
         self.assertNixos(machine.start(), "one")
 
+    def test_a_default_that_ignores_the_count(self):
+        machine = self.machine
+        directory = machine.path("/sys/firmware/efi/efivars")
+        directory.mkdir(parents=True)
+        variable = directory / f"LoaderEntryDefault-{entries.LOADER}"
+        system = machine.generation("one")
+        for entry, warns in [("nixos-one.conf", False), ("epitaph-0123.conf", True)]:
+            with self.subTest(entry=entry):
+                self.said.clear()
+                variable.write_bytes(b"\6\0\0\0" + f"{entry}\0".encode("utf-16-le"))
+                machine.switch(system)
+                self.assertEqual(any("LoaderEntryDefault" in text for text in self.said), warns)
+
 
 if __name__ == "__main__":
     unittest.main()
