@@ -26,6 +26,7 @@ use crate::{
     poll::Head,
     process::{current, signal, work},
     sync::IrqSpinLock,
+    uring::{Room, User},
 };
 
 /// `/proc/sys/fs/aio-max-nr`: how many requests all contexts together may
@@ -129,6 +130,8 @@ impl Drop for Contexts {
 
 pub struct Context {
     pages: Arc<KernelPages>,
+    /// Who made it, who has the memory of the requests that wait.
+    user: Arc<User>,
     state: IrqSpinLock<State>,
     /// Announces `IN` for every event, and when the context is destroyed.
     head: Head,
@@ -151,7 +154,7 @@ impl Context {
         let cpus = percpu::online().iter().count() as u32;
         let events = Events::sized(wanted, cpus)?;
         let share = Share::take(wanted)?;
-        let pages = Arc::new(KernelPages::new(events.pages()).ok_or(Errno::ENOMEM)?);
+        let pages = Arc::new(KernelPages::charged(events.pages()).ok_or(Errno::ENOMEM)?);
         let current = current();
         let mm = current.thread().mm();
         let start = mm.with(|space| {
@@ -175,6 +178,7 @@ impl Context {
         })?;
         let context = Arc::new(Context {
             pages,
+            user: User::of_caller(),
             head: Head::new(),
             state: IrqSpinLock::new(State {
                 events,
@@ -221,6 +225,11 @@ impl Context {
 
     fn ring_head(&self) -> &AtomicU32 {
         self.index(core::mem::offset_of!(AioRing, head))
+    }
+
+    /// Sets `bytes` aside for what a request keeps while it waits.
+    pub(crate) fn room(&self, bytes: u64) -> Result<Room, Errno> {
+        Room::take(&self.user, bytes)
     }
 
     /// The most requests that one call submits.

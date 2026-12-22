@@ -302,6 +302,15 @@ impl KernelPages {
         Some(pages)
     }
 
+    /// The same, charged to the control group of the calling process.
+    pub fn charged(count: usize) -> Option<KernelPages> {
+        let pages = KernelPages::new(count)?;
+        for &frame in &pages.frames {
+            memory::charge(frame, Kind::Kernel);
+        }
+        Some(pages)
+    }
+
     /// None yet, for [`KernelPages::push`].
     pub(super) fn none() -> KernelPages {
         KernelPages::default()
