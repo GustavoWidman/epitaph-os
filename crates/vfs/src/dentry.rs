@@ -54,6 +54,8 @@ pub(crate) struct Dentry {
     /// Whether it is an entry of a directory, or was: the root of a
     /// filesystem is not, nor is a file that the kernel makes without a name.
     entry: bool,
+    /// Whether a mount shows only what is under it, or did.
+    is_top: AtomicBool,
     /// How many mounts of the table sit on this dentry, through any mount
     /// of its filesystem; changed under the table's lock, so a lookup that
     /// reads 0 needs no look at the table.
@@ -128,6 +130,7 @@ impl Dentry {
             moves: AtomicU64::new(0),
             unlinked: AtomicBool::new(false),
             entry,
+            is_top: AtomicBool::new(false),
             mounted: AtomicUsize::new(0),
         })
     }
@@ -200,6 +203,31 @@ impl Dentry {
             false => self.mounted.fetch_sub(1, Ordering::AcqRel),
         };
         names::forget(self);
+    }
+
+    /// Notes that a mount shows only what is under the dentry.
+    pub(crate) fn set_top(&self) {
+        self.is_top.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether what moved from the directory to `other` is no longer under a
+    /// dentry that a mount shows alone.
+    pub(crate) fn leaves_top(self: &Arc<Self>, other: &Arc<Dentry>) -> bool {
+        let mut current = Some(self.clone());
+        let mut beside = Some(other.clone());
+        while let Some(dentry) = current {
+            // Both are under this one and those above it. Two directories
+            // that move into each other are most often as deep.
+            if beside.as_ref().is_some_and(|it| Arc::ptr_eq(it, &dentry)) {
+                return false;
+            }
+            if dentry.is_top.load(Ordering::Relaxed) && !other.is_within(&dentry) {
+                return true;
+            }
+            current = dentry.parent();
+            beside = beside.and_then(|it| it.parent());
+        }
+        false
     }
 
     pub(crate) fn is_unlinked(&self) -> bool {
