@@ -519,6 +519,9 @@ def confirm(machine):
 
 def stop(machine):
     """The system shuts down in order."""
+    if machine.path("/run/epitaph-failed").exists():
+        # Its checks have failed for long. That is as good as a crash.
+        return
     machine.write("crashes", 0)
     entry = booted(machine)
     if machine.read("counts") == "yes" and named(machine, entry):

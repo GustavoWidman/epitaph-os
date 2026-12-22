@@ -26,6 +26,7 @@ Then run `nixos-rebuild switch` or `boot`, and restart. The first boot of Epitap
 - `boot.epitaph.journal`, on by default, keeps Epitaph's journal in the files that NixOS writes too.
 - `boot.epitaph.confirm` has shell commands that say whether a boot is good. They run after `multi-user.target`, again and again until they succeed. A boot that ended in rescue or emergency mode, or whose `local-fs.target` or `multi-user.target` is not active, is never confirmed, whatever they say. The module's own wait for `network-online.target` and, if OpenSSH is enabled, for its greeting at an address of the machine. That says nothing about the firewall, the keys or the way to the machine, so a machine that nobody can walk to should also check something that needs them, such as a connection to another machine. A definition adds commands after those. One with `lib.mkForce` replaces them.
 - `boot.epitaph.deadline` is after how many seconds the kernel resets a machine that did not get there, 300 by default. The service manager restarts it in order before that, by a third of the time and at most 90 seconds, so by default a boot has 210 seconds to be confirmed.
+- `boot.epitaph.patience` is how many seconds those checks may fail in a row on a confirmed machine before it restarts, 1800 by default. `null` turns that off.
 - `boot.epitaph.watchdog` is how many seconds after a hang of the kernel or of the service manager a confirmed machine resets, 300 by default. `null` turns that off. A change takes effect at the next start of Epitaph.
 
 ## Requirements
@@ -117,7 +118,9 @@ The deadline bounds only the first part, and only once the kernel has its timer.
 
 A confirmed boot has no deadline, but [a watchdog](boot.md#the-watchdog). If the kernel or the service manager hangs, the machine resets after `boot.epitaph.watchdog`, and if the end of a shutdown hangs, after twice that. The service manager runs on while a service or the network fails, so the watchdog says nothing about those.
 
-If a confirmed boot crashes or the watchdog ends it, the machine starts Epitaph again. After three boots in a row that were confirmed and did not end in a shutdown, the fourth one does not get its try back, and the next start is NixOS unless that boot shuts down in order.
+For these `epitaph-watch.service` runs the commands of `boot.epitaph.confirm` again, every two minutes. When they have failed for `boot.epitaph.patience` in a row, it restarts the machine in order. The module's own commands ask nothing of another machine: they fail when the default route is gone, as after a lease that was not renewed, when a service that brings the network up has failed, or when sshd does not answer. So an outage elsewhere does not restart the machine. A command of your own that needs another machine should succeed if `EPITAPH_CONFIRMED` is set, as it is in these rounds. In rescue and emergency mode the rounds are left out, as sshd is down there on purpose, and the time starts anew.
+
+If a confirmed boot crashes, or the watchdog or failing checks end it, the machine starts Epitaph again. After three boots in a row that were confirmed and ended like that, the fourth one does not get its try back, and the next start is NixOS unless that boot shuts down in order.
 
 ### Removing Epitaph
 

@@ -115,6 +115,7 @@ class Machine(entries.Machine):
             path = self.first(chosen)
             if path and entries.tries(path) == 0:
                 path = None
+        self.path("/run/epitaph-failed").unlink(missing_ok=True)
         control = self.path("/proc/sys/kernel/epitaph_trial")
         self.path(entries.SWITCHED).unlink(missing_ok=True)
         if not path:
@@ -293,6 +294,18 @@ class Entries(unittest.TestCase):
         for _ in range(entries.CRASHES):
             self.assertEqual(machine.start(), entry)
             entries.confirm(machine)
+        self.assertNixos(machine.start(), "one")
+
+    def test_checks_that_fail_for_long_count_as_crashes(self):
+        machine = self.machine
+        self.proven()
+        for _ in range(entries.CRASHES):
+            machine.path("/run/epitaph-failed").touch()
+            entries.stop(machine)
+            self.assertEqual(machine.start(), self.epitaph())
+            entries.confirm(machine)
+        machine.path("/run/epitaph-failed").touch()
+        entries.stop(machine)
         self.assertNixos(machine.start(), "one")
 
     def test_a_shutdown_forgives_crashes(self):

@@ -94,6 +94,8 @@ impl Life {
                 End::Shutdown("first"),
                 End::Crash("second"),
                 End::Shutdown("crashed"),
+                End::Shutdown("deaf"),
+                End::Shutdown("unheard"),
                 End::Shutdown(MENU),
                 End::Failure("an init that exits", "Epitaph init exited status=0", 10),
                 End::Shutdown("exits"),
