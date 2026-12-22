@@ -456,7 +456,7 @@ fn new_inodes_have_their_attributes_from_the_start() {
         (b"fifo", NodeKind::Fifo, &long[..1]),
     ];
     for (name, kind, xattrs) in kinds {
-        let inode = make(&mut rig, name, kind, xattrs).unwrap();
+        let inode = make(&mut rig, name, kind, xattrs).unwrap().inode;
         assert_eq!(
             inode.blocks != 0,
             kind == NodeKind::Directory || xattrs[0] == long[0]

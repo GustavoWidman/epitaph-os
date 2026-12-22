@@ -7,8 +7,9 @@ use alloc::vec::Vec;
 use core::ops::Range;
 use core::slice;
 
+use super::dir::Place;
 use super::extent::Extent;
-use super::{Attr, NewNode, NodeKind, Orphans, Rename, Run, XattrSet};
+use super::{Attr, Named, NewNode, NodeKind, Orphans, Rename, Renamed, Run, XattrSet};
 use crate::data::LOGICAL_LIMIT;
 use crate::inode::{
     inherited_flags, Inode, BLOCK_LEN, CHANGEABLE_FLAGS, EXTENTS_FL, INLINE_DATA_FL,
@@ -82,14 +83,14 @@ impl<S: BlockSource> Filesystem<S> {
         }
     }
 
-    /// Creates `node` as entry `name` of directory `dir` and returns it.
+    /// Creates `node` as entry `name` of directory `dir`.
     pub fn create(
         &mut self,
         dir: u32,
         name: &[u8],
         node: NewNode<'_>,
         now: Time,
-    ) -> Result<Inode, Error> {
+    ) -> Result<Named, Error> {
         self.state()?;
         self.stamp(now)?;
         Self::check_name(name)?;
@@ -125,7 +126,7 @@ impl<S: BlockSource> Filesystem<S> {
         parent.mtime = now;
         parent.ctime = now;
         self.write_inode(&parent)?;
-        Ok(inode)
+        Ok(Named { inode, dir: parent })
     }
 
     /// An inode of `file_type` with the owner and permissions of `node`,
@@ -277,7 +278,7 @@ impl<S: BlockSource> Filesystem<S> {
     /// Adds entry `name` of directory `dir` for inode `ino`, which is not
     /// a directory, and takes it off the orphan list if it has no other
     /// name. `NotFound` for one with no names that is not on the list.
-    pub fn link(&mut self, dir: u32, name: &[u8], ino: u32, now: Time) -> Result<Inode, Error> {
+    pub fn link(&mut self, dir: u32, name: &[u8], ino: u32, now: Time) -> Result<Named, Error> {
         self.state()?;
         self.stamp(now)?;
         Self::check_name(name)?;
@@ -311,7 +312,7 @@ impl<S: BlockSource> Filesystem<S> {
         inode.links += 1;
         inode.ctime = now;
         self.write_inode(&inode)?;
-        Ok(inode)
+        Ok(Named { inode, dir: parent })
     }
 
     /// Brings into the transaction what one link less changes of `inode`,
@@ -321,39 +322,39 @@ impl<S: BlockSource> Filesystem<S> {
         self.sb_mut().map(drop)
     }
 
-    /// Removes entry `name`, not a directory, from `dir` and returns the
-    /// inode it named with one link fewer. At no links the caller frees it
+    /// Removes entry `name`, not a directory, from `dir`. The inode it named
+    /// has one link fewer. At no links the caller frees it
     /// with [`Filesystem::release`] once nothing uses it, after putting it
     /// on the orphan list with [`Filesystem::orphan`] if that may take a
     /// commit.
-    pub fn unlink(&mut self, dir: u32, name: &[u8], now: Time) -> Result<Inode, Error> {
+    pub fn unlink(&mut self, dir: u32, name: &[u8], now: Time) -> Result<Named, Error> {
         self.state()?;
         self.stamp(now)?;
         let mut parent = self.directory(dir)?;
-        let entry = self.lookup(&parent, name)?.ok_or(Error::NotFound)?;
+        let entry = self.find_entry(&parent, name)?.ok_or(Error::NotFound)?;
         let mut inode = self.read_inode(entry.ino, false)?;
         if inode.file_type() == FileType::Directory {
             return Err(Error::IsDir);
         }
         self.ready_inode(dir)?;
         self.ready_to_lose_link(&inode)?;
-        self.dir_remove(&mut parent, name)?;
+        self.dir_remove(&mut parent, entry)?;
         parent.mtime = now;
         parent.ctime = now;
         self.write_inode(&parent)?;
         inode.links -= 1;
         inode.ctime = now;
         self.write_inode(&inode)?;
-        Ok(inode)
+        Ok(Named { inode, dir: parent })
     }
 
-    /// Removes the empty directory `name` from `dir` and returns it, with
-    /// no links left; the caller frees it as after `unlink`.
-    pub fn rmdir(&mut self, dir: u32, name: &[u8], now: Time) -> Result<Inode, Error> {
+    /// Removes the empty directory `name` from `dir`. It has no links left;
+    /// the caller frees it as after `unlink`.
+    pub fn rmdir(&mut self, dir: u32, name: &[u8], now: Time) -> Result<Named, Error> {
         self.state()?;
         self.stamp(now)?;
         let mut parent = self.directory(dir)?;
-        let entry = self.lookup(&parent, name)?.ok_or(Error::NotFound)?;
+        let entry = self.find_entry(&parent, name)?.ok_or(Error::NotFound)?;
         let mut child = self.read_inode(entry.ino, false)?;
         if child.file_type() != FileType::Directory {
             return Err(Error::NotDir);
@@ -363,7 +364,7 @@ impl<S: BlockSource> Filesystem<S> {
         }
         self.ready_inode(dir)?;
         self.ready_to_lose_link(&child)?;
-        self.dir_remove(&mut parent, name)?;
+        self.dir_remove(&mut parent, entry)?;
         Self::drop_dir_link(&mut parent);
         parent.mtime = now;
         parent.ctime = now;
@@ -371,13 +372,16 @@ impl<S: BlockSource> Filesystem<S> {
         child.links = 0;
         child.ctime = now;
         self.write_inode(&child)?;
-        Ok(child)
+        Ok(Named {
+            inode: child,
+            dir: parent,
+        })
     }
 
     /// Renames entry `old_name` of `old_dir` to `new_name` of `new_dir`.
-    /// Returns the inode a replace took the name from, with its links
-    /// lowered, for the caller to free as after `unlink` when it has none.
-    /// The caller has ruled out moving a directory into itself.
+    /// Returns `None` if both are names of one inode, which changes nothing.
+    /// The caller frees an inode that lost its last name as after `unlink`,
+    /// and has ruled out moving a directory into itself.
     pub fn rename(
         &mut self,
         old_dir: u32,
@@ -386,7 +390,7 @@ impl<S: BlockSource> Filesystem<S> {
         new_name: &[u8],
         mode: Rename,
         now: Time,
-    ) -> Result<Option<Inode>, Error> {
+    ) -> Result<Option<Renamed>, Error> {
         self.state()?;
         self.stamp(now)?;
         Self::check_name(new_name)?;
@@ -396,10 +400,13 @@ impl<S: BlockSource> Filesystem<S> {
             true => None,
             false => Some(self.directory(new_dir)?),
         };
-        let source = self.lookup(&from, old_name)?.ok_or(Error::NotFound)?;
-        let target = self.lookup(to.as_ref().unwrap_or(&from), new_name)?;
+        let source = self.find_entry(&from, old_name)?.ok_or(Error::NotFound)?;
+        let target = self.find_entry(to.as_ref().unwrap_or(&from), new_name)?;
         let mut moved = self.read_inode(source.ino, false)?;
-        if target.is_some_and(|target| target.ino == source.ino) {
+        if target
+            .as_ref()
+            .is_some_and(|target| target.ino == source.ino)
+        {
             return match mode.spares_target() {
                 true => Err(Error::Exists),
                 false => Ok(None),
@@ -411,7 +418,7 @@ impl<S: BlockSource> Filesystem<S> {
             _ => {}
         }
         // The inode that loses the name `new_name`.
-        let mut other = match target {
+        let mut other = match &target {
             Some(target) => Some(self.read_inode(target.ino, false)?),
             None => None,
         };
@@ -475,11 +482,7 @@ impl<S: BlockSource> Filesystem<S> {
         .map(|inode| (inode.ino, self.dirent_type(inode.file_type())));
         let new = (moved.ino, self.dirent_type(moved.file_type()));
         let to_dir = to.as_mut();
-        let entries = self.move_entry(
-            (&mut from, old_name, left),
-            (to_dir, new_name, new),
-            other.is_some(),
-        );
+        let entries = self.move_entry((&mut from, source, left), (to_dir, target, new_name, new));
         if let Err(err) = entries {
             if let Some(whiteout) = &mut whiteout {
                 self.erase_inode(whiteout, now)?;
@@ -510,7 +513,13 @@ impl<S: BlockSource> Filesystem<S> {
             dir.ctime = now;
             self.write_inode(dir)?;
         }
-        Ok(other.filter(|_| mode != Rename::Exchange))
+        Ok(Some(Renamed {
+            from,
+            to,
+            moved,
+            other,
+            left: left.map(|(ino, _)| ino),
+        }))
     }
 
     /// The character device with number 0, 0 that a rename leaves in
@@ -533,25 +542,26 @@ impl<S: BlockSource> Filesystem<S> {
         Ok(inode)
     }
 
-    /// Makes entry `old_name` of `from` name what is `left` there, an inode
-    /// and its type byte, or removes it for `None`, and gives the inode
-    /// `new` the name `new_name` in `to`, or in `from` for `None`, where it
-    /// `replaces` an entry or not. Both or none, but for `from` and `to`
+    /// Makes `entry` of `from` name what is `left` there, an inode and its
+    /// type byte, or removes it for `None`, and gives the inode `new` the
+    /// name `new_name` in `to`, or in `from` for `None`, which `target` has
+    /// if it is there already. Both or none, but for `from` and `to`
     /// themselves, which the caller drops on a failure.
     fn move_entry(
         &mut self,
-        (from, old_name, left): (&mut Inode, &[u8], Option<(u32, u8)>),
-        (to, new_name, new): (Option<&mut Inode>, &[u8], (u32, u8)),
-        replaces: bool,
+        (from, entry, left): (&mut Inode, Place, Option<(u32, u8)>),
+        (to, target, new_name, new): (Option<&mut Inode>, Option<Place>, &[u8], (u32, u8)),
     ) -> Result<(), Error> {
         let undo = match left {
-            Some((ino, kind)) => self.dir_retarget(from, old_name, ino, kind)?,
-            None => self.dir_remove(from, old_name)?,
+            Some((ino, kind)) => self.dir_retarget(from, entry, ino, kind)?,
+            None => self.dir_remove(from, entry)?,
         };
         let to = to.unwrap_or(from);
-        let named = match replaces {
-            true => self.dir_retarget(to, new_name, new.0, new.1).map(drop),
-            false => self.dir_add(to, new_name, new.0, new.1),
+        let named = match target {
+            // Whatever the removal above joined, the entry's head is where
+            // it was.
+            Some(target) => self.dir_retarget(to, target, new.0, new.1).map(drop),
+            None => self.dir_add(to, new_name, new.0, new.1),
         };
         if named.is_err() {
             self.dir_undo(undo)?;

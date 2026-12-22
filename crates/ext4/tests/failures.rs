@@ -93,11 +93,13 @@ fn image(layout: Layout) -> Vec<u8> {
         let dir = fs
             .create(ROOT, name, node(NodeKind::Directory), at(2))
             .unwrap()
+            .inode
             .ino;
         for name in [&b"f"[..], b"g", b"big"] {
             let file = fs
                 .create(dir, name, node(NodeKind::Regular), at(3))
-                .unwrap();
+                .unwrap()
+                .inode;
             if name == b"big" {
                 uninline(&mut fs, file.ino, at(3)).unwrap();
                 // Enough extents, none next to another, for a tree with
@@ -589,7 +591,7 @@ fn the_last_name_and_what_it_frees() {
                 Ok(())
             });
             let unlinked = |fs: &mut Fs, at_: &Names| {
-                let ino = fs.unlink(at_.d, name, at(11)).unwrap().ino;
+                let ino = fs.unlink(at_.d, name, at(11)).unwrap().inode.ino;
                 fs.set_xattr(ino, b"user.a", &[1; 400], XattrSet::Any, at(11))
                     .unwrap();
                 fs.orphan(ino).unwrap();
@@ -689,6 +691,7 @@ fn a_shared_attribute_block() {
         let dir = fs
             .create(ROOT, name, node(NodeKind::Directory), at(2))
             .unwrap()
+            .inode
             .ino;
         for name in [b"f", b"g"] {
             fs.create(dir, name, node(NodeKind::Regular), at(3))

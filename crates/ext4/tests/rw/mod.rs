@@ -412,10 +412,19 @@ impl Rig {
             _ => panic!("the model holds no devices"),
         };
         let now = self.now();
-        let inode = self.fs.create(dir, name, Self::new_node(kind), now)?;
+        let made = self.fs.create(dir, name, Self::new_node(kind), now)?;
+        self.expect_on_disk([&made.inode, &made.dir]);
+        let inode = made.inode;
         self.model.nodes.insert(inode.ino, node);
         self.dir_mut(dir).insert(name.to_vec(), inode.ino);
         Ok(inode.ino)
+    }
+
+    /// What a change returns is what a reader finds.
+    fn expect_on_disk<'a>(&self, inodes: impl IntoIterator<Item = &'a ext4::Inode>) {
+        for inode in inodes {
+            assert_eq!(self.fs.unlinked_inode(inode.ino).as_ref(), Ok(inode));
+        }
     }
 
     fn dir_mut(&mut self, dir: u32) -> &mut BTreeMap<Vec<u8>, u32> {
@@ -545,7 +554,9 @@ impl Rig {
 
     pub fn unlink(&mut self, dir: u32, name: &[u8]) -> Result<(), Error> {
         let now = self.now();
-        let inode = self.fs.unlink(dir, name, now)?;
+        let gone = self.fs.unlink(dir, name, now)?;
+        self.expect_on_disk([&gone.inode, &gone.dir]);
+        let inode = gone.inode;
         self.dir_mut(dir).remove(name);
         if inode.links == 0 {
             self.fs.release(inode.ino, now)?;
@@ -556,7 +567,9 @@ impl Rig {
 
     pub fn rmdir(&mut self, dir: u32, name: &[u8]) -> Result<(), Error> {
         let now = self.now();
-        let inode = self.fs.rmdir(dir, name, now)?;
+        let gone = self.fs.rmdir(dir, name, now)?;
+        self.expect_on_disk([&gone.inode, &gone.dir]);
+        let inode = gone.inode;
         self.dir_mut(dir).remove(name);
         self.fs.release(inode.ino, now)?;
         self.model.nodes.remove(&inode.ino);
@@ -565,7 +578,8 @@ impl Rig {
 
     pub fn link(&mut self, dir: u32, name: &[u8], ino: u32) -> Result<(), Error> {
         let now = self.now();
-        self.fs.link(dir, name, ino, now)?;
+        let linked = self.fs.link(dir, name, ino, now)?;
+        self.expect_on_disk([&linked.inode, &linked.dir]);
         self.dir_mut(dir).insert(name.to_vec(), ino);
         Ok(())
     }
@@ -579,10 +593,16 @@ impl Rig {
         mode: ext4::Rename,
     ) -> Result<(), Error> {
         let now = self.now();
-        let replaced = self.fs.rename(from, old, to, new, mode, now)?;
-        if self.model_get(to, new) == self.model_get(from, old) {
+        let renamed = self.fs.rename(from, old, to, new, mode, now)?;
+        let same = self.model_get(to, new) == self.model_get(from, old);
+        assert_eq!(renamed.is_none(), same);
+        let Some(renamed) = renamed else {
             return Ok(());
-        }
+        };
+        self.expect_on_disk([&renamed.from, &renamed.moved]);
+        self.expect_on_disk(renamed.to.iter().chain(&renamed.other));
+        let left = self.fs.lookup(&renamed.from, old)?.map(|entry| entry.ino);
+        assert_eq!(renamed.left, left);
         let moved = self.dir_mut(from).remove(old).expect("source in the model");
         if mode == ext4::Rename::Exchange {
             let other = self
@@ -599,7 +619,7 @@ impl Rig {
             self.dir_mut(from).insert(old.to_vec(), left.ino);
             self.model.nodes.insert(left.ino, Node::Whiteout);
         }
-        if let Some(victim) = replaced {
+        if let Some(victim) = renamed.other {
             if victim.links == 0 {
                 self.fs.release(victim.ino, now)?;
                 self.model.nodes.remove(&victim.ino);

@@ -47,7 +47,7 @@ fn a_cut_frees_unlinked_inodes_still_open() {
     rig.write(ino, 0, &rw::pattern(3, 300_000)).unwrap();
     rig.commit();
     let now = rig.now();
-    let inode = rig.fs.unlink(2, b"open", now).unwrap();
+    let inode = rig.fs.unlink(2, b"open", now).unwrap().inode;
     assert_eq!(inode.links, 0);
     rig.fs.orphan(ino).unwrap();
     rig.commit();
@@ -147,7 +147,7 @@ fn a_cut_frees_files_without_a_name() {
     rig.fs.commit().unwrap();
     let without = rig.dev.bytes();
     let now = rig.now();
-    let named = rig.fs.link(2, b"named", files[1], now).unwrap();
+    let named = rig.fs.link(2, b"named", files[1], now).unwrap().inode;
     assert_eq!(named.links, 1);
     rig.fs.commit().unwrap();
     let with = rig.dev.bytes();

@@ -39,9 +39,12 @@ fn put_entry(block: &mut [u8], at: usize, ino: u32, rec_len: usize, name: &[u8],
     block[at + ENTRY_HEAD..at + ENTRY_HEAD + name.len()].copy_from_slice(name);
 }
 
-/// An entry of a directory: the region of the directory it is in, its
-/// offset there and that of the entry before it.
-struct Place {
+/// An entry of a directory and the inode it names: the region of the
+/// directory it is in, its offset there and that of the entry before it.
+/// Good until something else in the directory changes than what its entries
+/// name.
+pub(crate) struct Place {
+    pub(crate) ino: u32,
     region: Region,
     at: usize,
     previous: Option<usize>,
@@ -650,14 +653,18 @@ impl<S: BlockSource> Filesystem<S> {
         Ok(())
     }
 
-    /// Finds entry `name` in `dir`.
-    fn find_entry(&self, dir: &Inode, name: &[u8]) -> Result<Option<Place>, Error> {
+    /// Finds entry `name` in `dir`, to change it.
+    pub(crate) fn find_entry(&self, dir: &Inode, name: &[u8]) -> Result<Option<Place>, Error> {
+        if name.len() > crate::dir::NAME_MAX {
+            return Err(Error::NameTooLong);
+        }
         let find = |entries: &[u8], region| {
             let mut previous = None;
             let mut found = None;
             walk(entries, self.sb.inodes_count, |at, raw| {
                 if raw.ino != 0 && raw.name == name {
                     found = Some(Place {
+                        ino: raw.ino,
                         region,
                         at,
                         previous,
@@ -747,13 +754,14 @@ impl<S: BlockSource> Filesystem<S> {
         }
     }
 
-    /// Removes entry `name` from `dir`; the caller writes `dir`.
-    pub(crate) fn dir_remove(&mut self, dir: &mut Inode, name: &[u8]) -> Result<Undo, Error> {
+    /// Removes `entry` from `dir`; the caller writes `dir`.
+    pub(crate) fn dir_remove(&mut self, dir: &mut Inode, entry: Place) -> Result<Undo, Error> {
         let Place {
             region,
             at,
             previous,
-        } = self.find_entry(dir, name)?.ok_or(Error::NotFound)?;
+            ..
+        } = entry;
         match previous {
             Some(before) => {
                 let len = match region {
@@ -769,17 +777,16 @@ impl<S: BlockSource> Filesystem<S> {
         }
     }
 
-    /// Points entry `name` of `dir` at inode `ino` of type byte
-    /// `file_type`; the caller writes `dir`.
+    /// Points `entry` of `dir` at inode `ino` of type byte `file_type`; the
+    /// caller writes `dir`.
     pub(crate) fn dir_retarget(
         &mut self,
         dir: &mut Inode,
-        name: &[u8],
+        entry: Place,
         ino: u32,
         file_type: u8,
     ) -> Result<Undo, Error> {
-        let Place { region, at, .. } = self.find_entry(dir, name)?.ok_or(Error::NotFound)?;
-        self.edit_head(dir, region, at, |head| {
+        self.edit_head(dir, entry.region, entry.at, |head| {
             set32(head, 0, ino);
             head[7] = file_type;
         })

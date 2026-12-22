@@ -50,7 +50,8 @@ pub use data::Mapping;
 pub use dir::{DirEntry, Entry};
 pub use inode::{Inode, Time, CHANGEABLE_FLAGS, VISIBLE_FLAGS};
 pub use write::{
-    Attr, Checkpoint, Commit, NewNode, NodeKind, Rename, Run, Trim, Trimming, XattrSet,
+    Attr, Checkpoint, Commit, Named, NewNode, NodeKind, Rename, Renamed, Run, Trim, Trimming,
+    XattrSet,
 };
 pub use xattr::Xattr;
 

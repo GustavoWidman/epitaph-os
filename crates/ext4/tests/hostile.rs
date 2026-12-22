@@ -204,7 +204,7 @@ fn a_tree_that_repeats_a_block_is_an_error() {
     let image = rw::mkfs(16 << 20, &args);
     let mut fs = Filesystem::mount(rw::Mem::new(image), rw::at(1)).unwrap();
     let node = rw::Rig::new_node(ext4::NodeKind::Regular);
-    let ino = fs.create(2, b"file", node, rw::at(2)).unwrap().ino;
+    let ino = fs.create(2, b"file", node, rw::at(2)).unwrap().inode.ino;
     for i in 0..200 {
         fs.fallocate(ino, i * 2048, 1024, false, rw::at(2)).unwrap();
     }
