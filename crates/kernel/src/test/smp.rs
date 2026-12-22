@@ -41,7 +41,6 @@ const NEW: u64 = 0x9e3_f4a3e;
 
 pub(super) const TESTS: &[Test] = &[
     ("every_cpu_up", every_cpu_up),
-    #[cfg(target_arch = "aarch64")]
     ("control_registers", control_registers),
     ("late_cpu", late_cpu),
     ("failed_try", failed_try),
@@ -158,18 +157,19 @@ fn every_cpu_up() -> TestResult {
 
 /// No CPU has a bit from its reset, or from the firmware, in the registers
 /// that say what programs may do.
-#[cfg(target_arch = "aarch64")]
 fn control_registers() -> TestResult {
+    #[cfg(target_arch = "aarch64")]
+    use crate::arch::aarch64::control::unlike_written;
+    #[cfg(target_arch = "x86_64")]
+    use crate::arch::x86_64::control::unlike_written;
+
     let online = percpu::online();
     let join = Join::new();
     for cpu in online.iter() {
-        join.spawn_on(
-            only(cpu),
-            || match crate::arch::aarch64::control::unlike_written() {
-                None => Ok(()),
-                Some(name) => Err(name),
-            },
-        )?;
+        join.spawn_on(only(cpu), || match unlike_written() {
+            None => Ok(()),
+            Some(name) => Err(name),
+        })?;
     }
     join.wait(online.len())
 }

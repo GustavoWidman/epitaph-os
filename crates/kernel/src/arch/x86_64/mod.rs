@@ -8,6 +8,7 @@ use crate::arch::contract;
 mod apic;
 mod clock;
 mod context;
+pub(crate) mod control;
 mod cpu;
 mod debug;
 mod exception;
