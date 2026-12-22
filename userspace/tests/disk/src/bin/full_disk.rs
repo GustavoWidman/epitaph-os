@@ -2,8 +2,9 @@
 //! are there for the next write, though no commit has made them free on the
 //! disk yet, `fsync` then finds room for all of it, and a write the disk has
 //! no room for fails with `ENOSPC` and leaves the rest alone. What fills the
-//! disk is gone at the end; the rest stays under `/written/full` with a
-//! manifest xtask checks on the host.
+//! disk has no name, so it goes however the test ends, and other tests have
+//! room; the rest stays under `/written/full` with a manifest xtask checks on
+//! the host.
 
 use std::ffi::CString;
 use std::fs::{self, File};
@@ -57,6 +58,14 @@ fn free_bytes() -> u64 {
     stats.f_bfree * stats.f_bsize as u64
 }
 
+/// A new file that lasts as long as it is open.
+fn nameless(name: &str) -> File {
+    let path = format!("{ROOT}/{name}");
+    let file = must(File::create(&path), "creating a file to fill the disk");
+    must(fs::remove_file(&path), "removing its name");
+    file
+}
+
 /// Writes `len` bytes, for a filesystem that allocates only what is written.
 fn fill(mut file: &File, len: u64, rng: &mut Rng) {
     let chunk = rng.bytes(1 << 20);
@@ -70,22 +79,20 @@ fn main() {
     let mut rng = Rng(0x6675_6c6c);
     let mut model = Model::new();
     must(fs::create_dir_all(ROOT), "creating /written/full");
-    let filler = format!("{ROOT}/filler");
-    let file = must(File::create(&filler), "creating the filler");
+    let filler = nameless("filler");
     // SAFETY: a plain call.
     unsafe { sync() };
     let len = free_bytes().saturating_sub(ROOM);
     let allocates = !is_on_cairn();
     if !allocates {
-        fill(&file, len, &mut rng);
+        fill(&filler, len, &mut rng);
     // SAFETY: a plain call on an open descriptor.
-    } else if unsafe { fallocate(file.as_raw_fd(), 0, 0, len as i64) } != 0 {
+    } else if unsafe { fallocate(filler.as_raw_fd(), 0, 0, len as i64) } != 0 {
         fail(format!(
             "fallocate of {len} bytes failed: {}",
             io::Error::last_os_error()
         ));
     }
-    drop(file);
 
     // Each round frees what the one before wrote, and commits nothing.
     let path = format!("{ROOT}/again");
@@ -107,13 +114,15 @@ fn main() {
     if allocates {
         cases::identity::must(call(Sys::fallocate, [fd, 0, 512, 65536]), "preallocate");
     }
-    let path = format!("{ROOT}/too-big");
-    let mut file = must(File::create(&path), "creating");
+    let before = free_bytes();
+    let mut file = nameless("too-big");
     let chunk = rng.bytes(1 << 20);
     let mut written = 0;
     let err = loop {
         match file.write_all(&chunk) {
-            Ok(()) if written > ROOM => fail("more data went on the disk than it has room for"),
+            Ok(()) if written > ROOM => fail(format!(
+                "more data went on the disk than it has room for: {written} bytes with {before} free"
+            )),
             Ok(()) => written += chunk.len() as u64,
             Err(err) => break err,
         }
@@ -133,8 +142,6 @@ fn main() {
     }
     drop(space);
     must(fs::remove_file(&reserved), "remove preallocation");
-    drop(file);
-    must(fs::remove_file(&path), "removing what fitted");
-    must(fs::remove_file(&filler), "removing the filler");
+    drop((file, filler));
     finish(&model, ROOT);
 }
