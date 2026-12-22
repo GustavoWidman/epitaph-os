@@ -13,8 +13,10 @@
 //! packet goes to, and which one it may come from, [`allowed`] says.
 //!
 //! The caller reads the clock, gives the random bytes, and moves the
-//! messages. Everything secret is wiped when it is dropped, and compared in
-//! constant time.
+//! messages. A [`Secret`] is wiped when it is dropped, and compared in
+//! constant time. What the compiler and the primitives spill to the stack
+//! while they compute is not wiped: BLAKE2s and X25519 leave words of their
+//! last input there until other calls overwrite them.
 
 extern crate alloc;
 

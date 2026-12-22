@@ -108,9 +108,9 @@ fn a_cookie_gets_old() {
     signer.sign(&mut message, at(115));
     assert_eq!(message[132..], [0; 16]);
 
-    checker.renew(|| Secret::new([1; 32]), at(119));
+    checker.renew(|| Secret::copy(&[1; 32]), at(119));
     assert_eq!(checker.admit(&with, &here, true, || true), Admission::Take);
-    checker.renew(|| Secret::new([1; 32]), at(120));
+    checker.renew(|| Secret::copy(&[1; 32]), at(120));
     assert_eq!(
         checker.admit(&with, &here, true, || true),
         Admission::Cookie

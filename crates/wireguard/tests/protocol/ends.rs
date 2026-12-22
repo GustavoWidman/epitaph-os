@@ -43,7 +43,7 @@ impl Random {
     }
 
     pub fn secret(&mut self) -> Secret<32> {
-        Secret::new(self.bytes())
+        Secret::copy(&self.bytes())
     }
 }
 

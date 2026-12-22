@@ -66,17 +66,17 @@ const BACK: &str = "\
 const NOW: Instant = Instant(1_000_000_000);
 
 fn identity(which: usize) -> Identity {
-    Identity::new(&Secret::new(hex(PRIVATE[which]))).unwrap()
+    Identity::new(&Secret::copy(&hex(PRIVATE[which]))).unwrap()
 }
 
 fn ephemeral(which: usize) -> Secret<32> {
-    Secret::new(hex(EPHEMERAL[which]))
+    Secret::copy(&hex(EPHEMERAL[which]))
 }
 
 /// The handshake of one with the other.
 fn handshake(which: usize) -> Handshake {
     let mut handshake = Handshake::new(hex(PUBLIC[1 - which]), Some(&identity(which)));
-    handshake.preshare(Secret::new(hex(PRESHARED)));
+    handshake.preshare(Secret::copy(&hex(PRESHARED)));
     handshake
 }
 
@@ -149,7 +149,7 @@ fn codes_and_the_cookie_are_the_same() {
         address: "192.168.13.37".parse().unwrap(),
         port: 0x1f90,
     };
-    let checker = Checker::new(&public[1], Secret::new(hex(SECRET)), NOW);
+    let checker = Checker::new(&public[1], Secret::copy(&hex(SECRET)), NOW);
     let mut signer = Signer::new(&public[1]);
     let mut message = without_codes(INITIATION);
     signer.sign(&mut message, NOW);
@@ -176,5 +176,5 @@ fn codes_and_the_cookie_are_the_same() {
 fn a_public_key_is_that_of_the_rfc() {
     let private = "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a";
     let public = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a";
-    assert_eq!(public_key(&Secret::new(hex(private))), hex::<32>(public));
+    assert_eq!(public_key(&Secret::copy(&hex(private))), hex::<32>(public));
 }
