@@ -306,7 +306,7 @@ impl KernelPages {
     pub fn charged(count: usize) -> Option<KernelPages> {
         let pages = KernelPages::new(count)?;
         for &frame in &pages.frames {
-            memory::charge(frame, Kind::Kernel);
+            memory::charge(frame, Kind::Buffer);
         }
         Some(pages)
     }

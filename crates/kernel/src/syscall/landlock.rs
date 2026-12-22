@@ -86,7 +86,7 @@ pub fn create_ruleset(attr: u64, size: u64, flags: u32) -> Result {
     };
     let ruleset = Ruleset::new(handled, |page| {
         let frame = PhysAddr::from_direct(page as u64);
-        memory::charge(frame, Kind::Kernel);
+        memory::charge_block(frame, Kind::Buffer, 1);
     })?;
     let file = Arc::new(Written {
         rules: Mutex::new(ruleset),

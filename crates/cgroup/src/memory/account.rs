@@ -29,8 +29,24 @@ pub enum Kind {
     File,
     /// Shared memory and files that are only in memory.
     Shared,
-    /// What the kernel keeps for a process.
-    Kernel,
+    /// Kernel stacks.
+    Stack,
+    /// Page tables.
+    Table,
+    /// Large buffers of the kernel, and what it shares with a program.
+    Buffer,
+}
+
+impl Kind {
+    /// Every kind, in the order of their numbers.
+    pub const ALL: [Kind; 6] = [
+        Kind::Private,
+        Kind::File,
+        Kind::Shared,
+        Kind::Stack,
+        Kind::Table,
+        Kind::Buffer,
+    ];
 }
 
 /// The charged pages of each [`Kind`], and what happened, since the group
@@ -40,7 +56,9 @@ pub struct Tally {
     pub private: u64,
     pub files: u64,
     pub shared: u64,
-    pub kernel: u64,
+    pub stacks: u64,
+    pub tables: u64,
+    pub buffers: u64,
     pub reclaimed: u64,
     pub faults: u64,
     pub major_faults: u64,
@@ -51,7 +69,7 @@ pub struct Tally {
 #[derive(Default)]
 #[repr(align(64))]
 struct Counts {
-    pages: [AtomicU64; 4],
+    pages: [AtomicU64; Kind::ALL.len()],
     reclaimed: AtomicU64,
     faults: AtomicU64,
     major_faults: AtomicU64,
@@ -280,10 +298,10 @@ impl<T> Account<T> {
         }
     }
 
-    /// Counts a page of `kind` that became free on `cpu`.
-    pub fn remove(&self, cpu: usize, kind: Kind) {
+    /// Counts `pages` of `kind` that became free on `cpu`.
+    pub fn remove(&self, cpu: usize, kind: Kind, pages: u64) {
         for account in self.upward() {
-            account.cpus[cpu].pages[kind as usize].fetch_sub(1, Ordering::Relaxed);
+            account.cpus[cpu].pages[kind as usize].fetch_sub(pages, Ordering::Relaxed);
         }
     }
 
@@ -320,12 +338,20 @@ impl<T> Account<T> {
             })
         };
         // The sum of one moment may miss a page that another CPU counted.
-        let pages = |sum: u64| (sum as i64).max(0) as u64;
+        let pages = |kind: Kind| {
+            let counts = self.cpus.iter().map(|cpu| &cpu.pages[kind as usize]);
+            let sum = counts.fold(0u64, |sum, count| {
+                sum.wrapping_add(count.load(Ordering::Relaxed))
+            });
+            (sum as i64).max(0) as u64
+        };
         Tally {
-            private: pages(sum(|cpu| &cpu.pages[Kind::Private as usize])),
-            files: pages(sum(|cpu| &cpu.pages[Kind::File as usize])),
-            shared: pages(sum(|cpu| &cpu.pages[Kind::Shared as usize])),
-            kernel: pages(sum(|cpu| &cpu.pages[Kind::Kernel as usize])),
+            private: pages(Kind::Private),
+            files: pages(Kind::File),
+            shared: pages(Kind::Shared),
+            stacks: pages(Kind::Stack),
+            tables: pages(Kind::Table),
+            buffers: pages(Kind::Buffer),
             reclaimed: sum(|cpu| &cpu.reclaimed),
             faults: sum(|cpu| &cpu.faults),
             major_faults: sum(|cpu| &cpu.major_faults),

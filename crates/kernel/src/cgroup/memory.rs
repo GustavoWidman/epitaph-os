@@ -36,14 +36,14 @@ use core::{
 
 use abi::{Errno, Signal};
 use cgroup::{
-    memory::{Event, Kind, SwapEvent, BATCH, NO_LIMIT},
+    memory::{Event, SwapEvent, BATCH, NO_LIMIT},
     Id,
 };
 
 use super::with_tree;
 use crate::{
     fs::caches,
-    log,
+    irq, log,
     mm::{
         frame, swap,
         user::{AddressSpace, Fault},
@@ -59,6 +59,8 @@ use crate::{
     sync::{IrqSpinLock, Mutex},
     time::{self, Instant},
 };
+
+pub use cgroup::memory::Kind;
 
 /// The pages of one group.
 pub type Account = cgroup::memory::Account<Owner>;
@@ -243,24 +245,25 @@ impl Payer {
         self.account.lock().clone()
     }
 
-    /// Charges pages for this CPU to take: one, and as many more as the
-    /// limits let it. Returns the number of the account whose limit is in
-    /// the way of even one, unless `must`. A limit that the group is past
-    /// then is for `thread`, the caller, to settle.
-    fn charge(&self, thread: &Thread, must: bool) -> Result<Charged, u32> {
+    /// Charges pages for this CPU to take: `least`, and up to [`BATCH`] if
+    /// the limits let it. Returns the number of the account whose limit is in
+    /// the way of even the least, unless `must`. A limit that the group is
+    /// past then is for `thread`, the caller, to settle.
+    fn charge(&self, thread: &Thread, least: u32, must: bool) -> Result<Charged, u32> {
         let guard = self.account.lock();
         let Some(account) = &*guard else {
             return Ok(Charged::Nobody);
         };
-        let pages = match account.try_charge(BATCH.into()) {
-            Ok(()) => BATCH,
+        let most = least.max(BATCH);
+        let pages = match account.try_charge(most.into()) {
+            Ok(()) => most,
             Err(_) => {
-                match account.try_charge(1) {
+                match account.try_charge(least.into()) {
                     Ok(()) => {}
-                    Err(_) if must => account.charge(1),
+                    Err(_) if must => account.charge(least.into()),
                     Err(full) => return Err(full.owner.number()),
                 }
-                1
+                least
             }
         };
         owe_past_limits(thread, account);
@@ -335,17 +338,20 @@ const fn kind_in(note: u32) -> Option<Kind> {
         1 => Some(Kind::Private),
         2 => Some(Kind::File),
         3 => Some(Kind::Shared),
-        _ => Some(Kind::Kernel),
+        4 => Some(Kind::Stack),
+        5 => Some(Kind::Table),
+        _ => Some(Kind::Buffer),
     }
 }
 
-/// The pages in use of each [`Kind`], whoever they are charged to, as one
-/// CPU counts them.
-pub(crate) struct Pages([AtomicI64; 4]);
+/// The pages in use of each [`Kind`] that programs and files have, whoever
+/// they are charged to, as one CPU counts them. [`crate::mm::tally`] counts
+/// those of the kernel's own.
+pub(crate) struct Pages([AtomicI64; Kind::ALL.len()]);
 
 impl Pages {
     pub(crate) const fn new() -> Pages {
-        Pages([const { AtomicI64::new(0) }; 4])
+        Pages([const { AtomicI64::new(0) }; Kind::ALL.len()])
     }
 
     #[inline]
@@ -394,25 +400,61 @@ fn begin(frame: PhysAddr, kind: Kind) {
 
 #[inline(never)]
 fn pay(thread: &Thread, frame: PhysAddr, kind: Kind) {
+    let number = take(thread, kind, 1);
+    if number != 0 {
+        frame::page_info(frame).set_note(note(number, kind));
+    }
+}
+
+/// Charges `pages` of `kind` to the group of `thread`, the caller, whatever
+/// its limits. Returns the number of the account, 0 if nobody pays.
+fn take(thread: &Thread, kind: Kind, pages: u32) -> u32 {
     let payer = thread.process().membership().payer();
     let mut number = payer.number.load(Ordering::Relaxed);
     if number == 0 {
-        return;
+        return 0;
     }
     let cpu = percpu::this();
-    if !cpu.stock.take(number) {
-        match payer.charge(thread, true) {
-            Ok(Charged::Pages(account, pages)) => {
-                number = account;
-                if pages > 1 {
-                    give_back(cpu.stock.put(account, pages - 1));
-                }
-            }
-            Ok(Charged::Nobody) | Err(_) => return,
+    if !cpu.stock.take_all(number, pages) {
+        let Ok(Charged::Pages(account, charged)) = payer.charge(thread, pages, true) else {
+            return 0;
+        };
+        number = account;
+        if charged > pages {
+            give_back(cpu.stock.put(account, charged - pages));
         }
     }
-    held(number).add(cpu.id, kind, 1);
-    frame::page_info(frame).set_note(note(number, kind));
+    held(number).add(cpu.id, kind, pages.into());
+    number
+}
+
+/// Gives back what [`take`] charged to account `number`.
+fn give(number: u32, kind: Kind, pages: u32) {
+    let cpu = percpu::this();
+    held(number).remove(cpu.id, kind, pages.into());
+    give_back(cpu.stock.put_back(number, pages));
+}
+
+/// [`take`] for memory of the kernel's own, as whoever runs on this CPU:
+/// nobody pays for what an interrupt does, whoever it interrupts.
+fn take_for_kernel(kind: Kind, pages: u32) -> u32 {
+    if !percpu::ready() || irq::on_stack() {
+        return 0;
+    }
+    let task = percpu::this().current.load(Ordering::Relaxed);
+    // SAFETY: the scheduler keeps the running task. There is none yet while
+    // the first ones are made.
+    let thread = unsafe { task.as_ref() }.and_then(Task::user);
+    thread.map_or(0, |thread| take(thread, kind, pages))
+}
+
+/// Charges the block at `first`, `pages` pages of the kernel's own memory,
+/// to the group of the calling process until it is free.
+pub fn charge_block(first: PhysAddr, kind: Kind, pages: u32) {
+    let number = take_for_kernel(kind, pages);
+    if number != 0 {
+        frame::page_info(first).set_note(note(number, kind));
+    }
 }
 
 /// [`charge`] for `pages` new pages in a row from `first`, or for none of
@@ -436,17 +478,17 @@ pub fn charge_row(first: PhysAddr, pages: u32, kind: Kind) -> bool {
     true
 }
 
-/// Takes back what [`charge`] noted of a page, which is free.
-pub fn uncharge(note: u32) {
+/// Takes back what [`charge`] or [`charge_block`] noted of `pages` pages,
+/// which are free.
+pub fn uncharge(note: u32, pages: u32) {
     let number = number_in(note);
     let kind = kind_in(note).expect("a noted page is of some kind");
-    let cpu = percpu::this();
-    cpu.pages.add(kind, -1);
-    if number == 0 {
-        return;
+    if matches!(kind, Kind::Private | Kind::File | Kind::Shared) {
+        percpu::this().pages.add(kind, -i64::from(pages));
     }
-    held(number).remove(cpu.id, kind);
-    give_back(cpu.stock.put_back(number));
+    if number != 0 {
+        give(number, kind, pages);
+    }
 }
 
 /// Charges a page of swap to whom the page of a program at `frame` is
@@ -627,7 +669,12 @@ pub fn may_grow() -> bool {
 /// Whether a page more fits the limits of the group of `thread`, the caller.
 #[cold]
 fn has_room(thread: &Thread) -> bool {
-    match thread.process().membership().payer().charge(thread, false) {
+    match thread
+        .process()
+        .membership()
+        .payer()
+        .charge(thread, 1, false)
+    {
         Ok(Charged::Pages(number, pages)) => {
             give_back(percpu::this().stock.put(number, pages));
             true
@@ -648,10 +695,10 @@ fn before_fault(thread: &Thread) -> Ahead {
         let cpu = percpu::this();
         if cpu.stock.take(number) {
             held(number).faulted(cpu.id);
-            give_back(cpu.stock.put_back(number));
+            give_back(cpu.stock.put_back(number, 1));
             return Ahead::Room;
         }
-        let full = match payer.charge(thread, false) {
+        let full = match payer.charge(thread, 1, false) {
             Ok(Charged::Pages(number, pages)) => {
                 give_back(cpu.stock.put(number, pages));
                 continue;

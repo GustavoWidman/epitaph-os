@@ -176,10 +176,14 @@ impl Tally {
     pub fn text(&self) -> String {
         let mut text = String::new();
         let cache = self.files + self.shared;
+        let kernel = self.stacks + self.tables + self.buffers;
         for (name, pages) in [
             ("anon", self.private),
             ("file", cache),
-            ("kernel", self.kernel),
+            ("kernel", kernel),
+            ("kernel_stack", self.stacks),
+            ("pagetables", self.tables),
+            ("vmalloc", self.buffers),
             ("shmem", self.shared),
             ("inactive_anon", 0),
             ("active_anon", self.private + self.shared),
