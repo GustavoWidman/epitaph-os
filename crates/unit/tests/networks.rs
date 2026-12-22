@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::io;
 use std::net::SocketAddr;
 
 use bpf::device::Instruction;
@@ -11,7 +12,7 @@ use bpf::socket::{Address, Context, Fields, Kind, Program};
 use common::Tree;
 use unit::config::networks::{is_interface, BindRule, AF_INET, AF_INET6, IPPROTO_TCP, IPPROTO_UDP};
 use unit::config::Unit;
-use unit::networks::{bind_program, interface_program};
+use unit::networks::{bind_program, interface_program, replace_programs};
 
 fn parse(settings: &str) -> Unit {
     let text = format!("[Service]\nExecStart=/daemon\n{settings}\n");
@@ -176,4 +177,40 @@ fn packets_pass_the_interfaces_of_the_list() {
         assert!(!passes(true, &[], index));
         assert!(passes(false, &[], index));
     }
+}
+
+/// Replaces the programs 1 and 2 with 3 and 4, where `refuses` says which
+/// change fails. Returns what is held after that and what is attached.
+fn replaced(refuses: (u32, bool)) -> (io::Result<()>, Vec<u32>, Vec<(u32, usize)>) {
+    let mut held = vec![1, 2];
+    let mut attached = vec![(1, 0), (2, 1)];
+    let result = replace_programs(&mut held, vec![3, 4], |&program, hook, attach| {
+        if refuses == (program, attach) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        if attach {
+            attached.push((program, hook));
+        } else {
+            attached.retain(|&it| it != (program, hook));
+        }
+        Ok(())
+    });
+    (result, held, attached)
+}
+
+#[test]
+fn programs_that_are_attached_are_held() {
+    let (result, held, attached) = replaced((0, true));
+    assert!(result.is_ok());
+    assert_eq!((held, attached), (vec![3, 4], vec![(3, 0), (4, 1)]));
+    // The old policy stays whole if the new one cannot be.
+    for program in [3, 4] {
+        let (result, held, attached) = replaced((program, true));
+        assert!(result.is_err());
+        assert_eq!((held, attached), (vec![1, 2], vec![(1, 0), (2, 1)]));
+    }
+    // An old program that stays takes no new one with it.
+    let (result, held, attached) = replaced((1, false));
+    assert!(result.is_ok());
+    assert_eq!((held, attached), (vec![3, 4], vec![(1, 0), (3, 0), (4, 1)]));
 }
