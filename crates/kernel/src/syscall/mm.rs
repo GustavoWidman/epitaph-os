@@ -3,7 +3,7 @@
 use alloc::{sync::Arc, vec::Vec};
 
 use abi::{Errno, MapFlags, ProtFlags};
-use vfs::{FileType, Inode, MountFlags};
+use vfs::{FileType, MountFlags, OpenFile};
 
 use super::{
     advice::{may_lock, populate_new},
@@ -437,7 +437,7 @@ pub fn msync(address: u64, len: u64, flags: u32) -> Result {
         .checked_add(len.next_multiple_of(PAGE_SIZE as u64))
         .ok_or(Errno::ENOMEM)?;
     let mm = current().thread().mm();
-    let mut files: Vec<Arc<dyn Inode>> = Vec::new();
+    let mut files: Vec<Arc<OpenFile>> = Vec::new();
     let result = mm.with(|space| {
         space.for_mappings(address..end, |space, piece| {
             let vma = space.vma_at(VirtAddr::new(piece.start)).expect("a mapping");
@@ -447,11 +447,12 @@ pub fn msync(address: u64, len: u64, flags: u32) -> Result {
             let Backing::Object { object, .. } = &vma.backing else {
                 return Ok(());
             };
-            let Some(file) = object.file().filter(|_| vma.sharing == Sharing::Shared) else {
+            let shared = vma.sharing == Sharing::Shared;
+            let Some(file) = object.open_file().filter(|_| shared) else {
                 return Ok(());
             };
-            if flags & MS_SYNC != 0 && !files.iter().any(|known| Arc::ptr_eq(known, file.inode())) {
-                files.push(file.inode().clone());
+            if flags & MS_SYNC != 0 && !files.iter().any(|known| Arc::ptr_eq(known, file)) {
+                files.push(file.clone());
             }
             Ok(())
         })

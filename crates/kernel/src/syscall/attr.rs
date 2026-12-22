@@ -308,7 +308,7 @@ pub(crate) fn sync_file(file: &OpenFile, datasync: bool) -> Result {
             .ok_or(Errno::ENXIO)?
             .device
             .flush()?,
-        FileType::Regular | FileType::Directory => location.inode().fsync(datasync)?,
+        FileType::Regular | FileType::Directory => file.fsync(datasync)?,
         _ => return Err(Errno::EINVAL),
     }
     Ok(0)

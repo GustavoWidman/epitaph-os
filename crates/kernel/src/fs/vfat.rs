@@ -19,7 +19,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use fat::{CodePage, Entry, Error, File, Filesystem, ShortName};
 use vfs::{
     Cred, Dev, DirEntry, FileSystem, FileType, FileUsage, FsStats, Inode, Metadata, NewNode,
-    NodeKind, RenameMode, Result, SetAttr, TimeSet, WriteAt,
+    NodeKind, RenameMode, Result, SetAttr, TimeSet, Told, WriteAt,
 };
 
 pub struct Options {
@@ -557,7 +557,7 @@ impl Inode for Node {
             Ok(())
         })
     }
-    fn fsync(&self, _: bool) -> Result<()> {
+    fn fsync_told(&self, _: bool, _: &Told) -> Result<()> {
         let mut state = self.shared.state.lock();
         state.reap(false)?;
         state.fs.sync().map_err(errno)

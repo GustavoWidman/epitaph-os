@@ -44,6 +44,7 @@ mod shared_dirs;
 pub mod tmpfs;
 mod vfs;
 mod walk;
+mod write_errors;
 mod xattr;
 
 pub use abi::Errno;
@@ -76,6 +77,7 @@ pub use self::shared_dirs::{
     PROTECTED_FIFOS, PROTECTED_HARDLINKS, PROTECTED_REGULAR, PROTECTED_SYMLINKS,
 };
 pub use self::vfs::{Caller, OpenChecks, Vfs, RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_WHITEOUT};
+pub use self::write_errors::{Told, WriteErrors};
 pub use self::xattr::Xattrs;
 
 pub type Result<T> = core::result::Result<T, Errno>;

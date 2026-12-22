@@ -13,7 +13,7 @@ use spin::{Mutex, RwLock};
 use vfs::{
     ahead::Nearby, Access, Acl, AclKind, Arrival, Cached, Change, Dev, DirEntry, DirectIo, Errno,
     FileType, FileUsage, Inode, Known, Metadata, NewNode, Page, RenameMode, Result, SetAttr,
-    SleepyMutex, Watcher, WriteAt, S_ISGID,
+    SleepyMutex, Told, Watcher, WriteAt, S_ISGID,
 };
 
 use crate::{
@@ -703,9 +703,15 @@ impl Inode for Node {
         }
     }
 
-    fn fsync(&self, datasync: bool) -> Result<()> {
+    fn told(&self) -> Told {
+        let body = self.body.read();
+        let upper = body.upper.as_ref();
+        upper.map(|upper| upper.inode.told()).unwrap_or_default()
+    }
+
+    fn fsync_told(&self, datasync: bool, told: &Told) -> Result<()> {
         match &self.body().upper {
-            Some(upper) if self.shared.syncs() => upper.inode.fsync(datasync),
+            Some(upper) if self.shared.syncs() => upper.inode.fsync_told(datasync, told),
             // What is below does not change.
             _ => Ok(()),
         }
