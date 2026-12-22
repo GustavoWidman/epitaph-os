@@ -1,3 +1,4 @@
+mod firmware;
 mod options;
 mod screen;
 mod seed;
@@ -57,6 +58,7 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
     let rsdp_addr = find_rsdp();
     let smbios = smbios::copy()?;
     let framebuffer = screen::find();
+    let firmware = firmware::find()?;
 
     let mut tables = PageTables::new(gib_blocks)?;
     let mut memory_map = boot::memory_map(MemoryType::LOADER_DATA).map_err(|err| err.status())?;
@@ -108,7 +110,15 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
             },
             smbios_len: smbios.len() as u64,
             framebuffer,
+            efi_system_table: firmware.system_table,
+            efi_supported: firmware.supported.into(),
+            efi_attributes_phys: match firmware.attributes {
+                [] => 0,
+                attributes => attributes.as_ptr() as u64,
+            },
+            efi_attributes_len: firmware.attributes.len() as u64,
         });
+        firmware.tell_addresses(&memory_map);
     }
     core::mem::forget(memory_map);
 
