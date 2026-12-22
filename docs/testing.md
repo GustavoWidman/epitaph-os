@@ -365,7 +365,7 @@ Every machine has 4 CPUs, passed to QEMU as `-smp 4`. Epitaph also boots `ktest`
 
 | Boot | Kernels | CPUs | What it holds |
 | --- | --- | --- | --- |
-| `ktest` | Epitaph | 4, 1 | The kernel built with the `ktest` feature. It runs every kernel test, then powers off. The machine has virtio-scsi, SATA and NVMe disks and an ATAPI optical drive that read as zeros, and a virtio entropy device. |
+| `ktest` | Epitaph | 4, 1 | The kernel built with the `ktest` feature. It runs every kernel test, then powers off. The machine has virtio-scsi, SATA and NVMe disks and an ATAPI optical drive that read as zeros, and a virtio entropy device, and on `x86_64` a `vmgenid` device. |
 | `user` | Epitaph, Linux | 4; Epitaph also 1 | The test initramfs: `/init` is the test runner, which loads the modules under `/lib/modules`, brings the loopback interface up, runs everything under `/tests`, then powers off. Linux's carries what its kernels may build as modules: packet sockets, the interfaces the tests make, the modules that list sockets and those of nftables. |
 | `rust` | Epitaph, Linux | 4 | An initramfs with [programs built for Epitaph](rust.md) from `userspace/tests/rust`. `rust::runtime` checks the platform, threads and thread-local destructors, clocks, files, spawning a child, its environment and a panic backtrace. `rust::echo` runs a Tokio TCP server with 32 simultaneous clients and a file containing its address. Only on request. |
 | `nix` | Epitaph, Linux | 4 | The test initramfs with a nix store of glibc programs from nixpkgs: bash, coreutils, python3, openssh and curl, the CA certificates, and their runtime closure. Its runner runs the scripts of `userspace/tests/nix`, then powers off. The machine has 2 GiB. |
@@ -976,7 +976,7 @@ The scripts of `userspace/tests/fsbench` are the tests of the `fsbench` boot and
 
 ### The random crate
 
-`cargo test -p random` checks ChaCha20 against RFC 8439 and BLAKE2s against RFC 7693, the assembly against a plain one-block ChaCha20, and the properties the kernel counts on: a key is replaced in the expansion it makes, bytes are wiped as they are taken, and the generators of two CPUs never agree. `ktest::random` repeats the first vectors on the kernel's own target and takes the seed away for a moment to see who waits. `user::vdso_getrandom` calls the vDSO's function itself, since musl does not, and `nix::getrandom` has glibc call it under a filter that refuses the system call.
+`ktest::random::a_copy_of_the_machine` writes another ID to the page of QEMU's `vmgenid` device, which must start a generation. `cargo test -p random` checks ChaCha20 against RFC 8439 and BLAKE2s against RFC 7693, the assembly against a plain one-block ChaCha20, and the properties the kernel counts on: a key is replaced in the expansion it makes, bytes are wiped as they are taken, and the generators of two CPUs never agree. `ktest::random` repeats the first vectors on the kernel's own target and takes the seed away for a moment to see who waits. `user::vdso_getrandom` calls the vDSO's function itself, since musl does not, and `nix::getrandom` has glibc call it under a filter that refuses the system call.
 
 An `aarch64` machine other than `ktest`'s may have no source of random bytes but time: without `RNDR` in its CPU its firmware has no seed either, and Epitaph seeds its pool from late sleeps. Linux, booted without firmware, gets a seed from QEMU's device tree there.
 

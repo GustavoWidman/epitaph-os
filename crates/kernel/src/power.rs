@@ -1,6 +1,8 @@
 //! Turning the machine off or resetting it, by the methods the ACPI FADT
 //! names.
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use crate::{
     acpi::Fadt,
     arch::{Arch, CurrentArch, Platform},
@@ -17,9 +19,18 @@ static FADT: IrqSpinLock<Fadt> = IrqSpinLock::new(Fadt {
     timer: None,
 });
 
+/// Where the firmware's tables start.
+static RSDP: AtomicU64 = AtomicU64::new(0);
+
+/// Where the firmware's tables start, or 0 without any.
+pub fn rsdp() -> u64 {
+    RSDP.load(Ordering::Relaxed)
+}
+
 /// Reads the power-off method out of the FADT. Without one, `power_off`
 /// halts.
 pub fn init(rsdp: u64) {
+    RSDP.store(rsdp, Ordering::Relaxed);
     match Fadt::read(rsdp) {
         Ok(fadt) => *FADT.lock() = fadt,
         Err(err) => log!(

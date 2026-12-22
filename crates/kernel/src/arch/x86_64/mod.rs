@@ -24,6 +24,7 @@ mod signal;
 mod smp;
 pub mod uaccess;
 mod user;
+pub(crate) mod vmgenid;
 
 pub use gdt::{USER_CODE_SELECTOR, USER_DATA_SELECTOR};
 pub use user::{TrapFrame, UserContext};
