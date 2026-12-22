@@ -506,6 +506,10 @@ static SYS_NET_IPV4: Table = Table {
             "ping_group_range",
             Entry::NetSetting(inet::proc::ping_range, inet::proc::set_ping_range),
         ),
+        (
+            "tcp_abort_on_overflow",
+            net_number!(tcp_abort_on_overflow, (0..=255)),
+        ),
         ("tcp_migrate_req", net_number!(tcp_migrate_req, (0..=1))),
     ],
 };

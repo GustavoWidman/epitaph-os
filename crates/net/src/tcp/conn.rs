@@ -938,6 +938,23 @@ impl Connection {
         events
     }
 
+    /// Whether `segment` ends the handshake of a passive open, so that
+    /// [`Connection::input`] would establish the connection.
+    pub fn is_opened_by(&self, segment: &Segment) -> bool {
+        let flags = segment.header.flags;
+        self.state == State::SynReceived
+            && flags.has(Flags::ACK)
+            && !flags.has(Flags::RST)
+            && !flags.has(Flags::SYN)
+            && self.acceptable(segment)
+            && self.takes_ack(segment.ack())
+    }
+
+    /// Whether `ack` acknowledges the SYN-ACK.
+    fn takes_ack(&self, ack: Seq) -> bool {
+        self.snd_una < ack && ack <= self.snd_max
+    }
+
     fn input_syn_sent(&mut self, now: Instant, segment: &Segment, out: &mut impl Output) -> Events {
         let ack = segment.ack();
         let has_ack = segment.has(Flags::ACK);
@@ -1081,7 +1098,7 @@ impl Connection {
         let mut events = Events::NONE;
         if self.state == State::SynReceived {
             let ack = segment.ack();
-            if !(self.snd_una < ack && ack <= self.snd_max) {
+            if !self.takes_ack(ack) {
                 let header = self.header(ack, Flags::RST, 0);
                 out.send(build(&self.route(), &header, Payload::new()));
                 return Events::NONE;
