@@ -5,6 +5,7 @@ mod gdbstub;
 mod gen_abi;
 mod image;
 mod initramfs;
+mod installed;
 mod linux_modules;
 mod monitor;
 mod names;

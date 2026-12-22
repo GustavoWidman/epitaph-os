@@ -212,7 +212,7 @@ fn check(
 
 /// A machine's console and stderr as they arrive.
 #[derive(Default)]
-struct Console {
+pub(super) struct Console {
     bytes: Vec<u8>,
     /// How much of `bytes`, in whole lines, was searched for a fatal error.
     checked: usize,
@@ -222,7 +222,7 @@ struct Console {
 impl Console {
     /// Takes what arrived within a poll interval; returns false once both
     /// pipes are closed.
-    fn poll(&mut self, rx: &mpsc::Receiver<QemuOutput>) -> bool {
+    pub(super) fn poll(&mut self, rx: &mpsc::Receiver<QemuOutput>) -> bool {
         match rx.recv_timeout(POLL) {
             Ok(QemuOutput::Stdout(chunk)) => self.bytes.extend_from_slice(&chunk),
             Ok(QemuOutput::Stderr(text)) => self.stderr.push_str(&text),
@@ -232,7 +232,7 @@ impl Console {
         true
     }
 
-    fn text(&self) -> String {
+    pub(super) fn text(&self) -> String {
         let mut text = String::from_utf8_lossy(&self.bytes).replace(['\r', '\x1e'], "");
         text.push_str(&self.stderr);
         text
@@ -245,7 +245,7 @@ impl Console {
         text[..complete].lines().map(str::to_string).collect()
     }
 
-    fn has(&self, needle: &str) -> bool {
+    pub(super) fn has(&self, needle: &str) -> bool {
         self.lines().iter().any(|line| line.contains(needle))
     }
 
@@ -285,7 +285,7 @@ impl Console {
     }
 }
 
-fn tail(output: &str) -> String {
+pub(super) fn tail(output: &str) -> String {
     let lines: Vec<&str> = output
         .lines()
         .filter(|line| !line.trim().is_empty())

@@ -16,12 +16,12 @@ pub(crate) struct Partition<'a> {
 }
 
 /// Writes a protective MBR and a GPT, primary and backup, that holds
-/// `partition` to the image at `image_path`, for a disk with logical blocks
+/// `partitions` in order to the image at `image_path`, for a disk with logical blocks
 /// of `block` bytes: 512 or 4096.
 pub(crate) fn write_gpt(
     image_path: &Path,
     block: u64,
-    partition: &Partition,
+    partitions: &[Partition],
 ) -> Result<(), String> {
     let failed = |what: &str, err: &dyn std::fmt::Display| {
         format!("failed to {what} {}: {err}", image_path.display())
@@ -50,25 +50,30 @@ pub(crate) fn write_gpt(
         .logical_block_size(block_size)
         .create_from_device(image, None)
         .map_err(|err| failed("initialize the GPT of", &err))?;
-    disk.add_partition_at(
-        partition.name,
-        1,
-        partition.start / block,
-        (partition.end - partition.start) / block,
-        partition.kind.clone(),
-        0,
-    )
-    .map_err(|err| failed("add a partition to", &err))?;
-    if let Some(guid) = partition.guid {
-        let mut partitions = disk.partitions().clone();
-        for partition in partitions.values_mut() {
-            partition.part_guid = guid
-                .parse()
-                .map_err(|err| failed("name the partition of", &err))?;
-        }
-        disk.update_partitions(partitions)
-            .map_err(|err| failed("name the partition of", &err))?;
+    for (number, partition) in (1..).zip(partitions) {
+        disk.add_partition_at(
+            partition.name,
+            number,
+            partition.start / block,
+            (partition.end - partition.start) / block,
+            partition.kind.clone(),
+            0,
+        )
+        .map_err(|err| failed("add a partition to", &err))?;
     }
+    let mut table = disk.partitions().clone();
+    for (number, partition) in (1..).zip(partitions) {
+        if let Some(guid) = partition.guid {
+            table
+                .get_mut(&number)
+                .expect("the partition was just added")
+                .part_guid = guid
+                .parse()
+                .map_err(|err| failed("name a partition of", &err))?;
+        }
+    }
+    disk.update_partitions(table)
+        .map_err(|err| failed("name the partitions of", &err))?;
     disk.write()
         .map(|_| ())
         .map_err(|err| failed("write the GPT of", &err))
