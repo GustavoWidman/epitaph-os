@@ -27,6 +27,7 @@ pub(super) const TESTS: &[Test] = &[
     ("interrupted_holder", interrupted_holder),
     ("hung_holder", hung_holder),
     ("paused_holder", paused_holder),
+    ("stuck_port", stuck_port),
     ("echo", echo),
 ];
 
@@ -276,6 +277,27 @@ fn paused_holder() -> TestResult {
     check(
         lines == ["one line"],
         "the machine did not wait for a paused CPU",
+    )
+}
+
+/// A port that takes nothing any more keeps neither messages nor a report nor
+/// the end of the machine waiting, and works on once it does.
+fn stuck_port() -> TestResult {
+    sent_since(tap::count())?;
+    let start = time::now();
+    tap::CLOG.store(true, Ordering::SeqCst);
+    let dots = ".".repeat(100);
+    (0..400).for_each(|_| say(&dots));
+    console::with_output(|out| writeln!(out, "{MARK}report"));
+    tap::finish();
+    let took = time::now().saturating_duration_since(start);
+    tap::CLOG.store(false, Ordering::SeqCst);
+    let start = tap::count();
+    say("after");
+    check(sent_since(start)? == ["after"], "the port was left stuck")?;
+    check(
+        took < Duration::from_secs(3),
+        "a stuck port held up the CPU",
     )
 }
 
