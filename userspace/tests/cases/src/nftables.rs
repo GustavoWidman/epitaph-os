@@ -57,6 +57,7 @@ pub fn open(machine: &Machine) -> OwnedFd {
 pub struct Batch {
     messages: Vec<Request>,
     generation: Option<u32>,
+    family: u8,
 }
 
 impl Default for Batch {
@@ -70,6 +71,15 @@ impl Batch {
         Batch {
             messages: Vec::new(),
             generation: None,
+            family: INET,
+        }
+    }
+
+    /// Changes to the table of that name in another family.
+    pub fn of_family(family: u8) -> Batch {
+        Batch {
+            family,
+            ..Batch::new()
         }
     }
 
@@ -81,7 +91,12 @@ impl Batch {
 
     pub fn message(mut self, kind: u16, flags: u16, attributes: &[(u16, &[u8])]) -> Batch {
         let seq = self.messages.len() as u32 + 1;
-        let request = Request::new(SUBSYSTEM | kind, NLM_F_ACK | flags, seq, &[INET, 0, 0, 0]);
+        let request = Request::new(
+            SUBSYSTEM | kind,
+            NLM_F_ACK | flags,
+            seq,
+            &[self.family, 0, 0, 0],
+        );
         self.messages.push(with(request, attributes));
         self
     }
@@ -194,10 +209,10 @@ impl Batch {
 }
 
 /// What `machine` says about `request`.
-fn get(machine: &Machine, kind: u16, attributes: &[(u16, &[u8])]) -> Message {
+fn get(machine: &Machine, family: u8, kind: u16, attributes: &[(u16, &[u8])]) -> Message {
     let socket = open(machine);
     with(
-        Request::new(SUBSYSTEM | kind, 0, 5, &[INET, 0, 0, 0]),
+        Request::new(SUBSYSTEM | kind, 0, 5, &[family, 0, 0, 0]),
         attributes,
     )
     .send(&socket);
@@ -213,15 +228,20 @@ fn get(machine: &Machine, kind: u16, attributes: &[(u16, &[u8])]) -> Message {
 
 /// How often the ruleset of `machine` changed.
 pub fn generation(machine: &Machine) -> u32 {
-    let answer = get(machine, GET_GENERATION, &[]);
+    let answer = get(machine, INET, GET_GENERATION, &[]);
     let value = answer.attr(4, 1).expect("a generation");
     u32::from_be_bytes(value.try_into().unwrap())
 }
 
 /// How many packets came by the counter `name` of `machine`.
 pub fn packets(machine: &Machine, name: &str) -> u64 {
+    packets_of_family(INET, machine, name)
+}
+
+/// The same for the table of another family.
+pub fn packets_of_family(family: u8, machine: &Machine, name: &str) -> u64 {
     let attributes = [(1, TABLE), (2, &text(name)[..]), (3, &1u32.to_be_bytes())];
-    let answer = get(machine, GET_OBJECT, &attributes);
+    let answer = get(machine, family, GET_OBJECT, &attributes);
     // The data is laid out as the attributes of a message without a body.
     let data = Message {
         body: answer.attr(4, 4).expect("data"),
@@ -244,6 +264,12 @@ fn be(value: u32) -> [u8; 4] {
 const REGISTER: [u8; 4] = [0, 0, 0, 1];
 /// `NFT_REG_2`
 const SECOND: [u8; 4] = [0, 0, 0, 2];
+
+/// What iptables calls `name`, a match or a target, with its struct.
+pub fn extension(kind: &str, name: &str, revision: u32, info: &[u8]) -> Vec<Vec<u8>> {
+    let data = [(1, &text(name)[..]), (2, &be(revision)), (3, info)];
+    vec![expression(kind, &data)]
+}
 
 /// Goes on if the register holds `value`.
 fn equals(value: &[u8]) -> Vec<u8> {
