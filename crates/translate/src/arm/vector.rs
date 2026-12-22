@@ -37,7 +37,8 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
                 || super::saturating::decode(b, i, dst, x, y).is_some()
                 || super::shifts::decode(b, i, dst, x, y).is_some()
                 || super::convert::decode(b, i, dst, x).is_some()
-                || super::doubling::decode(b, i, dst, x, y).is_some())
+                || super::doubling::decode(b, i, dst, x, y).is_some()
+                || super::bits::decode(b, i, dst, x, y).is_some())
         || super::lanes::integer(b, i, dst, x).is_some()
         || super::lanes::floating(b, i, dst, x, y).is_some()
     {

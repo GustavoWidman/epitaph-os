@@ -94,7 +94,10 @@ neg d2df008d512cf18b
 not 9458300878c42cd8
 orn 713e2ac1416b2115
 orr 9bf9d5d175e18c72
+pmul 33dadfe9a572dc8c
+pmull 47c5458afba89285
 raddhn 0a03a16ea5f42eec
+rbit 34ea719cb0810e40
 rev16 31ed1263c010c88b
 rev32 0be037ab9a3abf70
 rev64 c7b052a33cc0246c
