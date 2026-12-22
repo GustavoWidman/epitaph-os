@@ -10,7 +10,9 @@ until [ "$(readlink /proc/$peer/ns/net)" != "$(readlink /proc/self/ns/net)" ]; d
     sleep 0.02
 done
 over="nsenter --net --target $peer"
-ip link add wire type veth peer name eth0 netns "$peer"
+# udevd gives a link that has a random address a permanent one, at some time
+# after it appears, and the peer would go on sending to the address it knows.
+ip link add wire address 02:00:00:00:00:01 type veth peer name eth0 netns "$peer"
 ip address add 10.92.0.1/24 dev wire
 ip -6 address add 2001:db8:92::1/64 dev wire nodad
 ip link set wire up
