@@ -641,8 +641,15 @@ impl Shared {
     /// transaction is near what the journal holds, and with one commit and
     /// another try if it finds no room, since blocks freed by the running
     /// transaction come back only then. No trim holds blocks during that
-    /// try. A failed try must leave the filesystem whole. The caller holds
-    /// none of the locks a commit takes.
+    /// try. The caller holds none of the locks a commit takes.
+    ///
+    /// A failed try must leave the filesystem whole, and no node behind it:
+    /// what it did goes to the disk, and others change the filesystem before
+    /// the next try, which may fail too. So a step that changes an inode is
+    /// one call of the crate that changes nothing when it fails, or `change`
+    /// has the node take the inode as the step left it, before anything else
+    /// can fail. A node that kept the extents of blocks that a step freed
+    /// would read and write the file that gets them next.
     fn change<T>(
         &self,
         change: impl Fn(&mut Filesystem<Source>) -> Result<T, Error>,
@@ -4216,16 +4223,16 @@ impl Inode for Node {
                 let raw = match change {
                     Change::Fill => fs.fallocate(self.ino, offset, len, keep_size, now),
                     Change::Punch => fs.punch(self.ino, offset, len, now),
-                    Change::Zero => {
-                        // Whole blocks become unwritten, which read as zeros.
-                        if !full_blocks.is_empty() {
-                            let bytes = (full_blocks.end - full_blocks.start) * bs;
-                            fs.punch(self.ino, full_blocks.start * bs, bytes, now)?;
-                        }
-                        fs.fallocate(self.ino, offset, len, keep_size, now)
+                    Change::Zero => fs.zero(self.ino, offset, len, keep_size, now),
+                };
+                match raw {
+                    Ok(raw) => self.changed(fs, raw, true),
+                    Err(err) => {
+                        // Some holes may have their blocks.
+                        self.shared.refresh(fs, self.ino);
+                        return Err(err);
                     }
-                }?;
-                self.changed(fs, raw, true);
+                }
                 Ok(())
             });
             self.shared.unreserve(reserved);

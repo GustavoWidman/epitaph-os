@@ -651,6 +651,12 @@ fn attributes_and_contents() {
             let ino = find_or_io(fs, at_.d, b"big")?;
             fs.fallocate(ino, 300 * 1024, 1024, false, at(12)).map(drop)
         });
+        for (offset, len) in [(10 * 1024, 100 * 1024), (150 * 1024 + 7, 90 * 1024)] {
+            check.atomic("zero", &|fs, at_| {
+                let ino = find_or_io(fs, at_.d, b"big")?;
+                fs.zero(ino, offset, len, false, at(12)).map(drop)
+            });
+        }
     }
 }
 

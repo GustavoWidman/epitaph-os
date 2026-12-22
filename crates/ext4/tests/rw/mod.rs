@@ -519,6 +519,19 @@ impl Rig {
         Ok(())
     }
 
+    /// Has the `len` bytes at `offset` of file `ino`, whole blocks, read as
+    /// zeros.
+    pub fn zero(&mut self, ino: u32, offset: u64, len: u64) -> Result<(), Error> {
+        let now = self.now();
+        let inode = self.fs.zero(ino, offset, len, false, now)?;
+        self.shifted(&inode, |content| {
+            let (start, end) = (offset as usize, (offset + len) as usize);
+            content.resize(content.len().max(end), 0);
+            content[start..end].fill(0);
+        });
+        Ok(())
+    }
+
     fn shifted(&mut self, inode: &Inode, change: impl FnOnce(&mut Vec<u8>)) {
         let Some(Node::File(content)) = self.model.nodes.get_mut(&inode.ino) else {
             panic!("{} is no file of the model", inode.ino);

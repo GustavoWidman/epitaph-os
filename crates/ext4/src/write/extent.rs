@@ -125,6 +125,50 @@ pub(crate) fn pieces(extent: Extent) -> impl Iterator<Item = Extent> {
     })
 }
 
+/// `extents` with those of the logical blocks `ranges`, which are in order,
+/// apart and not empty, that a block is mapped to made unwritten or written.
+/// `None` if all of them are.
+pub(crate) fn marked(
+    extents: &[Extent],
+    ranges: &[Range<u64>],
+    unwritten: bool,
+) -> Option<Vec<Extent>> {
+    let mut out = Vec::with_capacity(extents.len() + 2 * ranges.len());
+    let mut changed = false;
+    let mut next = 0;
+    for e in extents {
+        // The blocks before `at` are in `out`.
+        let mut at = e.logical;
+        let part = |from: u64, to: u64, unwritten| Extent {
+            logical: from,
+            len: to - from,
+            physical: e.physical + (from - e.logical),
+            unwritten,
+        };
+        while next < ranges.len() && ranges[next].end <= at {
+            next += 1;
+        }
+        let here = ranges[next..].iter().take_while(|r| r.start < e.end());
+        for range in here.filter(|_| e.unwritten != unwritten) {
+            let (from, to) = (range.start.max(at), range.end.min(e.end()));
+            if at < from {
+                out.push(part(at, from, e.unwritten));
+            }
+            // An unwritten extent may not be as long as a written one.
+            out.extend(pieces(part(from, to, unwritten)));
+            changed = true;
+            at = to;
+        }
+        if at < e.end() {
+            out.push(part(at, e.end(), e.unwritten));
+        }
+    }
+    changed.then(|| {
+        coalesce(&mut out);
+        out
+    })
+}
+
 fn leaf_entry(extent: &Extent) -> [u8; EXTENT_LEN] {
     let mut entry = [0u8; EXTENT_LEN];
     set32(&mut entry, 0, extent.logical as u32);
@@ -668,39 +712,89 @@ impl<S: BlockSource> Filesystem<S> {
         ranges: &[Range<u64>],
     ) -> Result<(), Error> {
         let (extents, nodes) = self.load_extents(inode)?;
-        let mut out = Vec::with_capacity(extents.len() + 2 * ranges.len());
-        let mut changed = false;
-        let mut next = 0;
-        for e in extents {
-            // The blocks before `at` are in `out`.
-            let mut at = e.logical;
-            let part = |from: u64, to: u64, unwritten| Extent {
-                logical: from,
-                len: to - from,
-                physical: e.physical + (from - e.logical),
-                unwritten,
-            };
-            while next < ranges.len() && ranges[next].end <= at {
-                next += 1;
-            }
-            let here = ranges[next..].iter().take_while(|r| r.start < e.end());
-            for range in here.filter(|_| e.unwritten) {
-                let (from, to) = (range.start.max(at), range.end.min(e.end()));
-                if at < from {
-                    out.push(part(at, from, true));
-                }
-                out.push(part(from, to, false));
-                changed = true;
-                at = to;
-            }
-            if at < e.end() {
-                out.push(part(at, e.end(), e.unwritten));
-            }
+        match marked(&extents, ranges, false) {
+            Some(marked) => self.store_extents(inode, &marked, nodes),
+            None => Ok(()),
         }
-        if !changed {
+    }
+
+    /// Makes the blocks of `whole` unwritten in the map of `inode`, which
+    /// [`Filesystem::load_extents`] gave, and adds `new`, which cover holes.
+    /// The caller counts the data blocks in `i_blocks`. Changes nothing when
+    /// it fails.
+    pub(crate) fn zero_extents(
+        &mut self,
+        inode: &mut Inode,
+        (extents, nodes): (Vec<Extent>, Vec<u64>),
+        whole: Range<u64>,
+        new: &[Extent],
+    ) -> Result<(), Error> {
+        let ranges = (!whole.is_empty()).then_some(whole);
+        let zeroed = marked(&extents, ranges.as_slice(), true);
+        if zeroed.is_none() && new.is_empty() {
             return Ok(());
         }
-        coalesce(&mut out);
-        self.store_extents(inode, &out, nodes)
+        let mut extents = zeroed.unwrap_or(extents);
+        extents.extend(new.iter().copied().flat_map(pieces));
+        extents.sort_by_key(|extent| extent.logical);
+        coalesce(&mut extents);
+        self.store_extents(inode, &extents, nodes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+    use core::slice::from_ref;
+
+    use super::*;
+
+    /// The longest written extent is one block too long for an unwritten one.
+    #[test]
+    fn a_long_extent_becomes_two_unwritten_ones() {
+        let written = Extent {
+            logical: 10,
+            len: INIT_MAX_LEN as u64,
+            physical: 500,
+            unwritten: false,
+        };
+        let first = Extent {
+            len: UNWRITTEN_MAX_LEN,
+            unwritten: true,
+            ..written
+        };
+        let last = Extent {
+            logical: written.end() - 1,
+            len: 1,
+            physical: written.physical + UNWRITTEN_MAX_LEN,
+            unwritten: true,
+        };
+        let all = 0..written.end() + 5;
+        let zeroed = marked(&[written], from_ref(&all), true);
+        assert_eq!(zeroed, Some(vec![first, last]));
+        assert_eq!(marked(&[first, last], from_ref(&all), true), None);
+    }
+
+    #[test]
+    fn marks_the_middle_of_an_extent() {
+        let whole = Extent {
+            logical: 0,
+            len: 10,
+            physical: 100,
+            unwritten: false,
+        };
+        let part = |logical, len, unwritten| Extent {
+            logical,
+            len,
+            physical: 100 + logical,
+            unwritten,
+        };
+        let middle = 3..7;
+        let parts = vec![part(0, 3, false), part(3, 4, true), part(7, 3, false)];
+        assert_eq!(
+            marked(&[whole], from_ref(&middle), true),
+            Some(parts.clone())
+        );
+        assert_eq!(marked(&parts, from_ref(&middle), false), Some(vec![whole]));
     }
 }

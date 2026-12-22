@@ -448,6 +448,52 @@ fn fallocate_punch_and_unwritten_extents() {
     assert!(stat.contains("[u]"), "no unwritten extent left:\n{stat}");
 }
 
+/// What a file has becomes unwritten where it is, so a range larger than
+/// what is free can be zeroed, and only its holes take blocks.
+#[test]
+fn zeroing_takes_room_for_holes_only() {
+    let mut rig = Rig::mount(ext4_image(16 * MIB, &[]));
+    let ino = rig.create(ROOT, b"f", NodeKind::Regular).unwrap();
+    let fill = rig.create(ROOT, b"fill", NodeKind::Regular).unwrap();
+    let len = 4 * MIB;
+    const BLOCK: u64 = 4096;
+    let data = rw::pattern(3, len as usize);
+    rig.write(ino, 0, &data).unwrap();
+    // A hole of three blocks at the end of the range.
+    rig.truncate(ino, len + 3 * BLOCK).unwrap();
+    rig.commit();
+    let now = rig.now();
+    let leave = |rig: &mut Rig, blocks: u64| {
+        let free = rig.fs.stats().free_blocks - blocks;
+        let at = rig.fs.inode(fill).unwrap().blocks / 8;
+        let grown = rig.fs.fallocate(fill, at * BLOCK, free * BLOCK, true, now);
+        grown.unwrap();
+        assert_eq!(rig.fs.stats().free_blocks, blocks);
+    };
+    leave(&mut rig, 100);
+    let before = rig.fs.inode(ino).unwrap();
+    let places = |rig: &Rig| -> Vec<Option<u64>> {
+        let inode = rig.fs.inode(ino).unwrap();
+        let place = |block| rig.fs.allocation(&inode, block).unwrap().0.physical;
+        (0..len / BLOCK).map(place).collect()
+    };
+    let at = places(&rig);
+
+    // With less room than the holes need, nothing changes.
+    leave(&mut rig, 2);
+    let got = rig.zero(ino, BLOCK, len + 2 * BLOCK);
+    assert_eq!(got, Err(Error::NoSpace));
+    assert_eq!(rig.fs.inode(ino).unwrap(), before);
+    rig.check_live();
+
+    rig.truncate(ino, len + 2 * BLOCK).unwrap();
+    rig.zero(ino, BLOCK, len + BLOCK).unwrap();
+    assert_eq!(rig.fs.stats().free_blocks, 0);
+    assert_eq!(places(&rig), at);
+    rig.check_live();
+    rig.finish();
+}
+
 /// A block that joins its neighbours leaves a tree that fits in the inode.
 /// The file gets a block and loses one of its tree, so its block count stays.
 #[test]
