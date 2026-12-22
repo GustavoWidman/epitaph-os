@@ -2,8 +2,8 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-/// A count of pages or of inodes with a limit. A limit of 0 is none, and
-/// without one nothing is counted.
+/// A count of pages, or of the bytes that inodes count for, with a limit. A
+/// limit of 0 is none, and without one nothing is counted.
 pub struct Room {
     limit: AtomicU64,
     used: AtomicU64,
@@ -44,6 +44,20 @@ impl Room {
                 Some(used + taken)
             });
         taken
+    }
+
+    /// Takes `count`, or nothing if that is more than is left, and returns
+    /// whether it did.
+    pub fn take_all(&self, count: u64) -> bool {
+        let limit = self.limit();
+        if limit == 0 {
+            return true;
+        }
+        let more = |used: u64| used.checked_add(count).filter(|&used| used <= limit);
+        let taken = self
+            .used
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, more);
+        taken.is_ok()
     }
 
     /// Gives back `count` of what was taken.

@@ -149,6 +149,37 @@ fn full_of_inodes() {
     unmount();
 }
 
+fn set(name: &str, value: &[u8]) -> Result<u64, i32> {
+    let (file, name) = (text(&path("one")), text(name));
+    let (from, len) = (value.as_ptr() as u64, value.len() as u64);
+    call(Sys::setxattr, [at(&file), at(&name), from, len, 0])
+}
+
+/// An inode counts for 1024 bytes, and an attribute for its name, its value
+/// and 40 bytes.
+fn full_of_attributes() {
+    must(mount(0, "nr_inodes=4"), "a tmpfs of few inodes");
+    open("one");
+    let value = [7; 1024 - 40 - 6];
+    must(set("user.a", &value), "the first attribute");
+    expect(counts(HERE)[3], 1, "the free inodes beside one");
+    must(set("user.b", &value), "the second attribute");
+    expect(counts(HERE)[3], 0, "the free inodes beside two");
+    expect(set("user.c", b""), Err(ENOSPC), "a third");
+    let file = File::create(path("two")).map(drop);
+    expect(errno(file), Err(ENOSPC), "another file");
+    let (file, name) = (text(&path("one")), text("user.a"));
+    must(
+        call(Sys::removexattr, [at(&file), at(&name)]),
+        "removexattr",
+    );
+    expect(counts(HERE)[3], 1, "the room of what was removed");
+    must(set("user.c", b""), "a third in its room");
+    must(errno(fs::remove_file(path("one"))), "unlink");
+    expect(counts(HERE)[3], 3, "the room of the file");
+    unmount();
+}
+
 fn moved_limits() {
     must(mount(0, "size=64k,nr_inodes=10"), "a tmpfs");
     must(errno(open("file").write_all(&vec![1; 8 * PAGE])), "write");
@@ -172,6 +203,7 @@ fn main() {
     by_default();
     full_of_pages();
     full_of_inodes();
+    full_of_attributes();
     moved_limits();
     // A filesystem the kernel makes up has no blocks.
     expect(counts("/proc"), [0; 4], "the counts of procfs");

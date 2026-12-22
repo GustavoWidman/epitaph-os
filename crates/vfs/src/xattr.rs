@@ -10,6 +10,15 @@ use crate::{Errno, Result, SleepyMutex, XATTR_CREATE, XATTR_REPLACE};
 const MAX_COUNT: usize = 128;
 const MAX_BYTES: usize = 128 << 10;
 
+/// What an attribute takes besides its name and its value, by the estimate
+/// that Linux counts with.
+const OVERHEAD: usize = 40;
+
+/// The bytes that an attribute counts for.
+pub(crate) fn room(name: &[u8], value: &[u8]) -> u64 {
+    (OVERHEAD + name.len() + value.len()) as u64
+}
+
 /// The attributes of one inode, in the `user.`, `trusted.` and `security.`
 /// namespaces; any other is refused with `EOPNOTSUPP`. The methods return
 /// what those of [`Inode`](crate::Inode) do.
@@ -19,6 +28,11 @@ pub struct Xattrs(BTreeMap<Vec<u8>, Vec<u8>>);
 impl Xattrs {
     pub const fn new() -> Xattrs {
         Xattrs(BTreeMap::new())
+    }
+
+    /// The bytes that all of them count for.
+    pub(crate) fn room(&self) -> u64 {
+        self.0.iter().map(|(name, value)| room(name, value)).sum()
     }
 
     pub fn contains(&self, name: &[u8]) -> bool {
@@ -65,7 +79,8 @@ impl Xattrs {
     }
 }
 
-fn check_namespace(name: &[u8]) -> Result<()> {
+/// `EOPNOTSUPP` for a name outside of the three namespaces.
+pub(crate) fn check_namespace(name: &[u8]) -> Result<()> {
     let namespaces: [&[u8]; 3] = [b"user.", b"trusted.", b"security."];
     if namespaces.iter().any(|prefix| name.starts_with(prefix)) {
         Ok(())

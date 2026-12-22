@@ -152,6 +152,63 @@ fn every_inode_and_every_further_name_counts() {
 }
 
 #[test]
+fn attributes_count_as_inodes_do() {
+    let fs = mounted("nr_inodes=4");
+    let first = file(&fs, "first");
+    // As on Linux an inode counts for 1024 bytes, and an attribute for 40
+    // bytes besides its name and value.
+    let value = [7; 1024 - 40 - 6];
+    let (create, replace) = (vfs::XATTR_CREATE, vfs::XATTR_REPLACE);
+    assert_eq!(first.setxattr(b"user.a", &value, 0), Ok(()));
+    assert_eq!(left(&fs).1, 1);
+    assert_eq!(
+        first.setxattr(b"user.a", &value, create),
+        Err(Errno::EEXIST)
+    );
+    let missing = first.setxattr(b"user.b", b"", replace);
+    assert_eq!(missing, Err(Errno::ENODATA));
+    assert_eq!(left(&fs).1, 1, "what fails takes nothing");
+    assert_eq!(first.setxattr(b"user.a", &value, replace), Ok(()));
+    assert_eq!(first.setxattr(b"user.b", &value, 0), Ok(()));
+    assert_eq!(left(&fs).1, 0);
+
+    assert_eq!(first.setxattr(b"user.c", b"", 0), Err(Errno::ENOSPC));
+    let over = first.setxattr(b"user.a", b"", 0);
+    assert_eq!(over, Err(Errno::ENOSPC), "beside the value it replaces");
+    assert_eq!(first.getxattr(b"user.a").unwrap(), value);
+    let other = first.setxattr(b"system.c", b"", 0);
+    assert_eq!(other, Err(Errno::EOPNOTSUPP));
+    let fifo = make(&fs, "fifo", NodeKind::Fifo).err();
+    assert_eq!(fifo, Some(Errno::ENOSPC));
+
+    assert_eq!(first.removexattr(b"user.a"), Ok(()));
+    assert_eq!(left(&fs).1, 1);
+    assert_eq!(first.setxattr(b"user.b", b"", 0), Ok(()));
+    assert_eq!(left(&fs).1, 1, "46 bytes of the next are taken");
+    fs.root().unlink(b"first").unwrap();
+    drop(first);
+    assert_eq!(left(&fs).1, 3);
+}
+
+#[test]
+fn a_long_target_of_a_link_takes_a_page() {
+    let fs = mounted("size=4k");
+    let link = |name, len| {
+        let target = vec![b'x'; len];
+        make(&fs, name, NodeKind::Symlink { target: &target })
+    };
+    let short = link("short", 127).unwrap();
+    assert_eq!((left(&fs).0, short.metadata().blocks), (1, 0));
+    let long = link("long", 128).unwrap();
+    assert_eq!((left(&fs).0, long.metadata().blocks), (0, 8));
+    assert_eq!(link("longer", 4095).err(), Some(Errno::ENOSPC));
+    assert_eq!(long.readlink().unwrap(), [b'x'; 128]);
+    fs.root().unlink(b"long").unwrap();
+    drop(long);
+    assert_eq!(left(&fs).0, 1);
+}
+
+#[test]
 fn a_remount_moves_the_limits() {
     let fs = mounted("size=16k,nr_inodes=3");
     let first = file(&fs, "first");

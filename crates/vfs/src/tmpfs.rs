@@ -24,17 +24,23 @@ use cred::{Cred, FILE_CAPS_XATTR};
 use spin::Mutex;
 
 pub use self::options::ramfs_mode;
-use self::{options::Asked, pages::Pages, room::Room};
+use self::{
+    options::{Asked, INODE_SIZE},
+    pages::Pages,
+    room::Room,
+    target::Target,
+};
 use crate::flags::{STATX_ATTR_FLAGS, STATX_BTIME};
 use crate::{
-    Acl, AclKind, Acls, Dev, DirEntry, Errno, FileSystem, FileType, FileUsage, FsStats, Handle,
-    Host, Inode, Known, Metadata, NewNode, NodeKind, Page, RenameMode, Result, SetAttr,
+    xattr, Acl, AclKind, Acls, Dev, DirEntry, Errno, FileSystem, FileType, FileUsage, FsStats,
+    Handle, Host, Inode, Known, Metadata, NewNode, NodeKind, Page, RenameMode, Result, SetAttr,
     SleepyMutex, TimeSet, WriteAt, Xattrs, NAME_MAX, PAGE_SIZE, S_ISGID, S_ISUID, WHITEOUT_DEV,
 };
 
 mod options;
 mod pages;
 mod room;
+mod target;
 mod write;
 
 /// `MAX_LFS_FILESIZE` on 64-bit Linux.
@@ -80,9 +86,10 @@ struct Shared {
     host: Arc<dyn Host>,
     next_ino: AtomicU64,
     namespace: Mutex<()>,
-    /// Of the files' contents.
+    /// Of the files' contents and of long targets of symbolic links.
     pages: Room,
-    /// One for each inode, and one for each further name it has.
+    /// In bytes: [`INODE_SIZE`] for each inode and for each further name it
+    /// has, and what their extended attributes take.
     inodes: Room,
     /// The inodes that gave a handle, by their numbers.
     handed_out: Mutex<BTreeMap<u64, Weak<Node>>>,
@@ -202,7 +209,7 @@ impl Tmpfs {
             next_ino: AtomicU64::new(1),
             namespace: Mutex::new(()),
             pages: Room::new(pages),
-            inodes: Room::new(inodes),
+            inodes: Room::new(inodes.saturating_mul(INODE_SIZE)),
             handed_out: Mutex::new(BTreeMap::new()),
         });
         let root = Node::new(
@@ -307,12 +314,12 @@ impl FileSystem for Tmpfs {
 
     /// Without a limit the counts of what it limits are 0.
     fn stats(&self) -> Option<FsStats> {
-        let counts = |room: &Room| match room.limit() {
+        let counts = |room: &Room, one: u64| match room.limit() {
             0 => (0, 0),
-            limit => (limit, room.left()),
+            limit => (limit / one, room.left() / one),
         };
-        let (blocks, free_blocks) = counts(&self.shared.pages);
-        let (files, free_files) = counts(&self.shared.inodes);
+        let (blocks, free_blocks) = counts(&self.shared.pages, 1);
+        let (files, free_files) = counts(&self.shared.inodes, INODE_SIZE);
         let dev = self.shared.dev.encode();
         Some(FsStats {
             magic: match self.shared.name {
@@ -349,7 +356,7 @@ impl FileSystem for Tmpfs {
         if pages != usual {
             text += &format!(",size={}k", pages.saturating_mul(PAGE_SIZE as u64 / 1024));
         }
-        let inodes = self.shared.inodes.limit();
+        let inodes = self.shared.inodes.limit() / INODE_SIZE;
         if inodes != usual {
             text += &format!(",nr_inodes={inodes}");
         }
@@ -383,7 +390,8 @@ impl FileSystem for Tmpfs {
         if asked.noswap && !self.options.noswap {
             return Err(Errno::EINVAL);
         }
-        let limits = [(pages, asked.pages), (inodes, asked.inodes)];
+        let of_inodes = asked.inodes.map(|count| count * INODE_SIZE);
+        let limits = [(pages, asked.pages), (inodes, of_inodes)];
         let refuses =
             |(room, limit): &(&Room, Option<u64>)| limit.is_some_and(|limit| !room.allows(limit));
         if limits.iter().any(refuses) {
@@ -437,7 +445,7 @@ struct State {
 enum Body {
     Regular(Data),
     Directory(Directory),
-    Symlink(Vec<u8>),
+    Symlink(Target),
     Device(Dev),
     /// FIFOs and sockets, whose contents live in the kernel.
     Special,
@@ -595,7 +603,7 @@ impl Node {
         uid: u32,
         gid: u32,
     ) -> Result<Arc<Node>> {
-        if fs.inodes.take(1) == 0 {
+        if !fs.inodes.take_all(INODE_SIZE) {
             return Err(Errno::ENOSPC);
         }
         let now = fs.host.now();
@@ -659,7 +667,7 @@ impl Node {
     /// it has others. The last one goes with the node.
     fn loses_name(&self) {
         if self.file_type != FileType::Directory && self.state.lock().nlink > 1 {
-            self.fs.inodes.give(1);
+            self.fs.inodes.give(INODE_SIZE);
         }
     }
 
@@ -820,7 +828,8 @@ impl Node {
 
 impl Drop for Node {
     fn drop(&mut self) {
-        self.fs.inodes.give(1);
+        let attributes = self.state.get_mut().xattrs.room();
+        self.fs.inodes.give(INODE_SIZE + attributes);
         if *self.handed_out.get_mut() {
             self.fs.handed_out.lock().remove(&self.ino);
         }
@@ -911,7 +920,7 @@ impl Inode for Node {
                 0,
                 Dev::default(),
             ),
-            Body::Symlink(target) => (target.len() as u64, 0, Dev::default()),
+            Body::Symlink(target) => (target.len() as u64, target.blocks(), Dev::default()),
             Body::Device(rdev) => (0, 0, *rdev),
             Body::Special => (0, 0, Dev::default()),
         };
@@ -1244,7 +1253,7 @@ impl Inode for Node {
         let body = match kind {
             NodeKind::Regular => Body::Regular(Data::new(&self.fs)),
             NodeKind::Directory => Body::Directory(Directory::default()),
-            NodeKind::Symlink { target } => Body::Symlink(target.to_vec()),
+            NodeKind::Symlink { target } => Body::Symlink(Target::new(&self.fs, target)?),
             NodeKind::CharDevice(rdev) | NodeKind::BlockDevice(rdev) => Body::Device(rdev),
             NodeKind::Fifo | NodeKind::Socket => Body::Special,
         };
@@ -1301,7 +1310,7 @@ impl Inode for Node {
             return Err(Errno::ENOENT);
         }
         // The inode itself has room for its first name.
-        if nlink != 0 && self.fs.inodes.take(1) == 0 {
+        if nlink != 0 && !self.fs.inodes.take_all(INODE_SIZE) {
             return Err(Errno::ENOSPC);
         }
         self.with_dir(|dir| dir.insert(name, node.clone()))?;
@@ -1460,7 +1469,7 @@ impl Inode for Node {
         let Body::Symlink(target) = &state.body else {
             return Err(Errno::EINVAL);
         };
-        let target = target.clone();
+        let target = target.to_vec();
         Node::touch_atime(&mut state, now);
         Ok(target)
     }
@@ -1496,18 +1505,30 @@ impl Inode for Node {
         Ok([state.acls.names(), state.xattrs.list()].concat())
     }
 
+    /// Until the new value is there it needs room beside the old one.
     fn setxattr(&self, name: &[u8], value: &[u8], flags: u32) -> Result<()> {
+        xattr::check_namespace(name)?;
         let now = self.now();
+        let room = xattr::room(name, value);
+        if !self.fs.inodes.take_all(room) {
+            return Err(Errno::ENOSPC);
+        }
         let mut state = self.state.lock();
-        state.xattrs.set(name, value, flags)?;
-        state.ctime = now;
-        Ok(())
+        let before = state.xattrs.room();
+        let set = state.xattrs.set(name, value, flags);
+        if set.is_ok() {
+            state.ctime = now;
+        }
+        self.fs.inodes.give(before + room - state.xattrs.room());
+        set
     }
 
     fn removexattr(&self, name: &[u8]) -> Result<()> {
         let now = self.now();
         let mut state = self.state.lock();
+        let before = state.xattrs.room();
         state.xattrs.remove(name)?;
+        self.fs.inodes.give(before - state.xattrs.room());
         state.ctime = now;
         Ok(())
     }
