@@ -197,6 +197,23 @@ def arm(machine, entry):
     sync(machine.entries)
 
 
+def disarm(machine, entry):
+    """Takes the tries of the entry, which the firmware did not take.
+
+    The new file has a number that systemd-boot does not give the entry next:
+    if the power goes before the old one does, that one still loses its try."""
+    paths = named(machine, entry)
+    armed = [path for path in paths if tries(path) != 0]
+    good = [path for path in armed if whole(path)]
+    if good:
+        taken = max(count(path)[1] for path in paths) + 2
+        spent = machine.entries / f"{entry.removesuffix('.conf')}+0-{taken}.conf"
+        create(spent, good[0].read_bytes())
+    for path in armed:
+        path.unlink()
+    sync(machine.entries)
+
+
 def settings(machine):
     lines = machine.config.read_text().splitlines()
     return {k: v.strip() for k, _, v in (line.partition(" ") for line in lines)}
@@ -500,8 +517,12 @@ def start(machine, entry):
         say(f"cannot select {entry} for one boot. The machine starts NixOS.")
 
 
+def options(machine):
+    return machine.path("/proc/cmdline").read_text().split()
+
+
 def booted(machine):
-    line = machine.path("/proc/cmdline").read_text().split()
+    line = options(machine)
     names = [w.removeprefix("epitaph.entry=") for w in line if w.startswith("epitaph.entry=")]
     if not names:
         raise Problem("no entry of an installed system started this boot")
@@ -523,14 +544,20 @@ def confirm(machine, restarts=RESTARTS):
         # its system runs. The entry that the switch chose has its own try.
         say(f"no generation has {entry} any more. The last switch chose what starts next.")
         return
-    if machine.read("counts") is None:
+    # systemd-boot took no try for a start by the kernel before this one.
+    if machine.read("counts") is None and "epitaph.kexec" not in options(machine):
         counted = all(tries(path) == 0 for path in paths)
         machine.write("counts", "yes" if counted else "no")
         if counted and machine.read("chosen") == entry:
             select(machine, preferred=entry)
-    if machine.read("counts") == "no":
+    if machine.read("counts") is None:
+        say("whether this machine counts boots is not known yet, as the firmware did not start this one.")
+    elif machine.read("counts") == "no":
         say("the firmware did not lower the count of this boot's entry. NixOS stays the default.")
     elif crashes >= restarts:
+        # The kernel before this one started it, and left the try of its entry.
+        if "epitaph.kexec" in options(machine):
+            disarm(machine, entry)
         before = f" The last {crashes} boots crashed." if crashes else ""
         say(f"confirmed {entry}.{before} The next one starts NixOS, unless this one shuts down.")
     else:

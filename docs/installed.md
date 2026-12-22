@@ -129,6 +129,10 @@ That NixOS stays until another takes its place, even if its generation goes, by 
 - The installer of NixOS removes its entry, kernel and initrd from the ESP. The part of the module that runs right after it writes them again from the store, as `epitaph-nixos-*.conf` and in `/EFI/epitaph`. If the power goes between the two, the default is the new NixOS.
 - An initrd with secrets or with files from outside the store cannot be written again. With one, or if the ESP has no room, the switch says so and makes the new NixOS the default.
 
+### Without the firmware
+
+`systemctl kexec` starts the kernel of [the entry that systemd-boot would start](nixos.md#a-new-kernel-without-the-firmware), but systemd-boot has no part in it and takes no try. The boot has its deadline as always. If it fails, the firmware starts the same entry once more, which takes the try, and NixOS after that. A boot that was started like this says nothing about the firmware, so it does not decide whether the firmware counts. While NixOS is the default, `systemctl kexec` refuses and `systemctl reboot` is the way to restart.
+
 ### A boot that fails
 
 The kernel resets the machine when the deadline passes, [as in a boot on trial](boot.md#a-boot-on-trial). That covers a program, a driver or a CPU that hangs. A panic resets it after five seconds.

@@ -297,6 +297,56 @@ class Entries(unittest.TestCase):
                     machine.config.write_text(text)
                 self.assertNixos(machine.start(), "two")
 
+    def test_a_start_without_the_firmware(self):
+        machine = self.machine
+        self.proven()
+        two = machine.generation("two")
+        machine.switch(two)
+        entry = self.epitaph()
+        entries.stop(machine)
+        [path] = entries.named(machine, entry)
+        [options] = re.findall(r"^options (.*)$", path.read_text(), re.M)
+        machine.path("/proc/cmdline").write_text(f"{options} epitaph.kexec")
+        # The entry has its try still, so the firmware starts it once if
+        # this boot fails, and then the NixOS that ran before the switch.
+        self.assertEqual(machine.start(), entry)
+        self.assertNixos(machine.start(), "one")
+        machine.switch(two)
+        machine.path("/proc/cmdline").write_text(f"{options} epitaph.kexec")
+        machine.path("/proc/sys/kernel/epitaph_trial").write_text("300\n")
+        # Its name says nothing of the firmware.
+        (machine.state / "counts").unlink()
+        entries.confirm(machine)
+        self.assertIsNone(machine.read("counts"))
+        machine.write("counts", "yes")
+        entries.confirm(machine)
+        self.assertEqual(machine.start(), entry)
+
+    def without_the_firmware(self, machine):
+        """The kernel that ran shut down in order and started the next one."""
+        entries.stop(machine)
+        line = machine.path("/proc/cmdline").read_text().removesuffix(" epitaph.kexec")
+        machine.path("/proc/cmdline").write_text(f"{line} epitaph.kexec")
+
+    def test_no_restart_after_a_start_without_the_firmware(self):
+        machine = self.machine
+        self.proven()
+        entries.stop(machine)
+        entry = self.epitaph()
+        self.assertEqual(machine.start(), entry)
+        for _ in range(2):
+            self.without_the_firmware(machine)
+            entries.confirm(machine, 0)
+        self.assertNixos(machine.start(), "one")
+        self.assertNixos(machine.start(), "one")
+        # A shutdown in order still gives the try back.
+        machine.switch("/nix/store/one")
+        self.assertEqual(machine.start(), entry)
+        self.without_the_firmware(machine)
+        entries.confirm(machine, 0)
+        entries.stop(machine)
+        self.assertEqual(machine.start(), entry)
+
     def test_crashes_in_a_row(self):
         machine = self.machine
         self.proven()
@@ -401,6 +451,15 @@ class Entries(unittest.TestCase):
             machine.start()
 
         self.cuts(prepare, entries.confirm)
+
+    def test_power_goes_at_the_confirmation_without_the_firmware(self):
+        def prepare(machine):
+            self.proven()
+            entries.stop(machine)
+            machine.start()
+            self.without_the_firmware(machine)
+
+        self.cuts(prepare, lambda machine: entries.confirm(machine, 0))
 
     def test_power_goes_at_the_shutdown(self):
         def prepare(machine):
