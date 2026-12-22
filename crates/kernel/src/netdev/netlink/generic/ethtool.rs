@@ -1,6 +1,7 @@
 //! Link settings, features and strings of the ethtool generic netlink family.
 use super::{
-    Answer, Asker, AttributeWriter, Attributes, Errno, GenericBody, Header, Message, Result, Writer,
+    Answer, Asker, AttributeWriter, Attributes, Errno, Family, GenericBody, Header, Message,
+    Result, Writer, CAN_DO, UNS_ADMIN_PERM,
 };
 use crate::{
     namespace::Net,
@@ -14,8 +15,7 @@ use crate::{
 };
 
 pub const ID: u16 = 0x12;
-pub const NAME: &[u8] = b"ethtool";
-pub const VERSION: u8 = 1;
+const VERSION: u8 = 1;
 const STRSET: u8 = 1;
 const LINKINFO: u8 = 2;
 const LINKMODES: u8 = 4;
@@ -23,15 +23,22 @@ const LINKMODES_SET: u8 = 5;
 const LINKSTATE: u8 = 6;
 const FEATURES_GET: u8 = 11;
 const FEATURES_SET: u8 = 12;
-pub const COMMANDS: [u8; 7] = [
-    STRSET,
-    LINKINFO,
-    LINKMODES,
-    LINKMODES_SET,
-    LINKSTATE,
-    FEATURES_GET,
-    FEATURES_SET,
+const COMMANDS: [(u8, u32); 7] = [
+    (STRSET, CAN_DO),
+    (LINKINFO, CAN_DO),
+    (LINKMODES, CAN_DO),
+    (LINKMODES_SET, CAN_DO | UNS_ADMIN_PERM),
+    (LINKSTATE, CAN_DO),
+    (FEATURES_GET, CAN_DO),
+    (FEATURES_SET, CAN_DO | UNS_ADMIN_PERM),
 ];
+pub const FAMILY: Family = Family {
+    id: ID,
+    name: b"ethtool",
+    version: VERSION,
+    attributes: 0,
+    operations: &COMMANDS,
+};
 
 /// Whether `command` changes something, which takes `CAP_NET_ADMIN`.
 pub(super) fn changes(command: u8) -> bool {
@@ -187,7 +194,7 @@ fn settings(out: &mut AttributeWriter, link: &Link, cmd: u8, compact: bool) {
 }
 pub(super) fn request(net: &Net, asker: &Asker, msg: &Message) -> Result<Answer> {
     let (body, rest) = msg.parse::<GenericBody>()?;
-    if !COMMANDS.contains(&body.command) {
+    if !COMMANDS.iter().any(|&(command, _)| command == body.command) {
         return Err(Errno::EOPNOTSUPP.into());
     }
     if changes(body.command) && !asker.rights.over(net) {

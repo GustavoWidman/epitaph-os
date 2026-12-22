@@ -73,55 +73,57 @@ impl Body for GenericBody {
     }
 }
 
-/// Describes the family `id` and its requests.
-fn family(writer: &mut Writer, header: Header, id: &u16) -> bool {
-    let (name, version, max, command, flags) = if *id == TASKSTATS {
-        let flags = ADMIN_ONLY | CAN_DO;
-        (
-            TASK_NAME,
-            TASK_VERSION,
-            LAST_TASK_ATTRIBUTE,
-            GET_TASK,
-            flags,
-        )
-    } else if *id == ethtool::ID {
-        (ethtool::NAME, ethtool::VERSION, 0, 0, CAN_DO)
-    } else if *id == fou::ID {
-        (fou::NAME, fou::VERSION, fou::LAST_ATTRIBUTE, 0, CAN_DO)
-    } else {
-        let flags = CAN_DO | CAN_DUMP;
-        (NAME, VERSION, LAST_ATTRIBUTE, GET_FAMILY, flags)
-    };
+/// What the controller tells of a family.
+struct Family {
+    id: u16,
+    name: &'static [u8],
+    version: u8,
+    /// The last attribute it knows.
+    attributes: u32,
+    /// Its requests, each with its `GENL_*`.
+    operations: &'static [(u8, u32)],
+}
+
+static FAMILIES: [Family; 4] = [
+    Family {
+        id: CONTROLLER,
+        name: NAME,
+        version: VERSION,
+        attributes: LAST_ATTRIBUTE,
+        operations: &[(GET_FAMILY, CAN_DO | CAN_DUMP)],
+    },
+    Family {
+        id: TASKSTATS,
+        name: TASK_NAME,
+        version: TASK_VERSION,
+        attributes: LAST_TASK_ATTRIBUTE,
+        operations: &[(GET_TASK, ADMIN_ONLY | CAN_DO)],
+    },
+    ethtool::FAMILY,
+    fou::FAMILY,
+];
+
+/// Describes a family and its requests.
+fn family(writer: &mut Writer, header: Header, family: &&Family) -> bool {
     let body = GenericBody {
         command: NEW_FAMILY,
         version: VERSION,
     };
     writer.message(header, &body, |out: &mut AttributeWriter| {
-        out.string(FAMILY_NAME, name);
-        out.u16(FAMILY_ID, *id);
-        out.u32(FAMILY_VERSION, version.into());
+        out.string(FAMILY_NAME, family.name);
+        out.u16(FAMILY_ID, family.id);
+        out.u32(FAMILY_VERSION, family.version.into());
         out.u32(HEADER_SIZE, 0);
-        out.u32(MOST_ATTRIBUTES, max);
+        out.u32(MOST_ATTRIBUTES, family.attributes);
         out.nested(OPERATIONS, |out| {
-            let commands = match *id {
-                ethtool::ID => &ethtool::COMMANDS[..],
-                fou::ID => &fou::COMMANDS[..],
-                _ => core::slice::from_ref(&command),
-            };
-            for (index, &cmd) in commands.iter().enumerate() {
-                out.nested(index as u16 + 1, |out| {
-                    out.u32(OPERATION_ID, cmd.into());
-                    let more = match (*id, cmd) {
-                        (ethtool::ID, cmd) if ethtool::changes(cmd) => UNS_ADMIN_PERM,
-                        (fou::ID, fou::GET) => CAN_DUMP,
-                        (fou::ID, _) => ADMIN_ONLY,
-                        _ => 0,
-                    };
-                    out.u32(OPERATION_FLAGS, flags | more);
+            for (index, &(command, flags)) in (1..).zip(family.operations) {
+                out.nested(index, |out| {
+                    out.u32(OPERATION_ID, command.into());
+                    out.u32(OPERATION_FLAGS, flags);
                 });
             }
         });
-        if *id == CONTROLLER {
+        if family.id == CONTROLLER {
             out.nested(GROUPS, |out| {
                 out.nested(1, |out| {
                     out.string(GROUP_NAME, b"notify");
@@ -164,22 +166,19 @@ pub(super) fn request(
     if dump {
         return Ok(Answer::Dump(Dump::new(
             reply,
-            alloc::vec![CONTROLLER, TASKSTATS, ethtool::ID, fou::ID],
+            FAMILIES.iter().collect(),
             family,
         )));
     }
     let attributes = Attributes::new(rest);
-    let id = match (attributes.u16(FAMILY_ID)?, attributes.string(FAMILY_NAME)) {
+    let found = match (attributes.u16(FAMILY_ID)?, attributes.string(FAMILY_NAME)) {
         (None, None) => return refuse(Errno::EINVAL, "Missing family id or name"),
-        (_, Some(NAME)) => CONTROLLER,
-        (_, Some(TASK_NAME)) => TASKSTATS,
-        (_, Some(ethtool::NAME)) => ethtool::ID,
-        (_, Some(fou::NAME)) => fou::ID,
-        (Some(id @ (CONTROLLER | TASKSTATS | ethtool::ID | fou::ID)), None) => id,
-        _ => return Err(Errno::ENOENT.into()),
+        (_, Some(name)) => FAMILIES.iter().find(|family| family.name == name),
+        (Some(id), None) => FAMILIES.iter().find(|family| family.id == id),
     };
+    let found = found.ok_or(Errno::ENOENT)?;
     let mut writer = Writer::new(usize::MAX);
-    family(&mut writer, reply, &id);
+    family(&mut writer, reply, &found);
     Ok(Answer::Reply(writer.into_bytes()))
 }
 

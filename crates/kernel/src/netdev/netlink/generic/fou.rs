@@ -8,7 +8,8 @@ use net::{
 };
 
 use super::{
-    is_admin, nlm, refuse, Answer, Asker, Dump, Errno, GenericBody, Header, Message, Result, Writer,
+    is_admin, nlm, refuse, Answer, Asker, Dump, Errno, GenericBody, Header, Message, Result,
+    Writer, ADMIN_ONLY, CAN_DO, CAN_DUMP,
 };
 use crate::{
     inet::{
@@ -20,12 +21,22 @@ use crate::{
 };
 
 pub const ID: u16 = 0x13;
-pub const NAME: &[u8] = b"fou";
-pub const VERSION: u8 = 1;
+const VERSION: u8 = 1;
 const ADD: u8 = 1;
 const DEL: u8 = 2;
-pub const GET: u8 = 3;
-pub const COMMANDS: [u8; 3] = [ADD, DEL, GET];
+const GET: u8 = 3;
+const COMMANDS: [(u8, u32); 3] = [
+    (ADD, CAN_DO | ADMIN_ONLY),
+    (DEL, CAN_DO | ADMIN_ONLY),
+    (GET, CAN_DO | CAN_DUMP),
+];
+pub const FAMILY: super::Family = super::Family {
+    id: ID,
+    name: b"fou",
+    version: VERSION,
+    attributes: INTERFACE as u32,
+    operations: &COMMANDS,
+};
 
 /// `FOU_ATTR_*`
 const PORT: u16 = 1;
@@ -39,7 +50,6 @@ const PEER_V4: u16 = 8;
 const PEER_V6: u16 = 9;
 const PEER_PORT: u16 = 10;
 const INTERFACE: u16 = 11;
-pub const LAST_ATTRIBUTE: u32 = INTERFACE as u32;
 
 /// `FOU_ENCAP_*`: the packet itself behind the header, or one of GUE before it.
 const DIRECT: u8 = 1;
@@ -49,7 +59,8 @@ pub(super) fn request(net: &Net, asker: &Asker, request: &Message) -> Result<Ans
     let (body, rest) = request.parse::<GenericBody>()?;
     let header = request.header;
     let dump = header.flags & nlm::DUMP != 0;
-    if !COMMANDS.contains(&body.command) || dump && body.command != GET {
+    if !COMMANDS.iter().any(|&(command, _)| command == body.command) || dump && body.command != GET
+    {
         return Err(Errno::EOPNOTSUPP.into());
     }
     if body.command != GET && !is_admin(asker) {
