@@ -15,7 +15,8 @@ use crate::hold::{holders, Member};
 use crate::mount::{cover, tree, Mount, MountFlags, Mounted, NsRef};
 use crate::propagation::{self, Copied, Echo, Propagation, Tree, Unbindable};
 use crate::{
-    Dev, DirEntry, Errno, FileSystem, FileType, FsContext, Inode, Metadata, Path, Result, SetAttr,
+    Dev, DirEntry, Errno, FileSystem, FileType, FsContext, Inode, Metadata, NameLock, Path, Result,
+    SetAttr,
 };
 
 /// `MNT_NS_INIT_INO`, which names the initial namespace.
@@ -65,6 +66,10 @@ struct Nothing;
 impl FileSystem for Nothing {
     fn root(&self) -> Arc<dyn Inode> {
         Arc::new(Nothing)
+    }
+
+    fn name_lock(&self) -> Option<&NameLock> {
+        None
     }
 
     fn dev(&self) -> Dev {

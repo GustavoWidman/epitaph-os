@@ -6,8 +6,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use cred::{Capability, Cred};
 use spin::Mutex;
 use vfs::{
-    Access, Acls, Dev, Errno, FileSystem, FsStats, Host, Inode, Metadata, MountNs, NewNode,
-    NodeKind, Path, Result, SleepyMutex,
+    Access, Acls, Dev, Errno, FileSystem, FsStats, Host, Inode, Metadata, MountNs, NameLock,
+    NewNode, NodeKind, Path, Result, SleepyMutex,
 };
 
 use crate::{
@@ -208,6 +208,7 @@ impl Overlay {
             marks,
             read_only: AtomicBool::new(false),
             remembers: AtomicBool::new(true),
+            name_lock: NameLock::new(),
             changes: SleepyMutex::new(()),
             nodes: Mutex::new(BTreeMap::new()),
             next_number: AtomicU64::new(1),
@@ -236,6 +237,10 @@ impl Overlay {
 impl FileSystem for Overlay {
     fn root(&self) -> Arc<dyn Inode> {
         self.root.clone()
+    }
+
+    fn name_lock(&self) -> Option<&NameLock> {
+        Some(&self.shared.name_lock)
     }
 
     fn dev(&self) -> Dev {

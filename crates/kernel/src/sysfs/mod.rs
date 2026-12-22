@@ -18,7 +18,7 @@ use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
 use abi::{Errno, Timespec};
 use vfs::{
     inotify::Identity, Access, Dev, DirEntry, FileOps, FileSystem, FileType, Inode, Metadata,
-    NewNode, NodeKind, OpenFile, PollEvents, RenameMode, Result, SetAttr, WriteAt,
+    NameLock, NewNode, NodeKind, OpenFile, PollEvents, RenameMode, Result, SetAttr, WriteAt,
 };
 
 use crate::{
@@ -58,6 +58,10 @@ impl SysFs {
 impl FileSystem for SysFs {
     fn root(&self) -> Arc<dyn Inode> {
         self.root.clone()
+    }
+
+    fn name_lock(&self) -> Option<&NameLock> {
+        None
     }
 
     fn dev(&self) -> Dev {

@@ -14,8 +14,8 @@ use crate::inotify::Identity;
 use crate::names::Known;
 use crate::tag::Tag;
 use crate::{
-    Access, Acl, AclKind, Acls, Cred, Errno, FileOps, MountNs, Page, Path, Result, Told, Watcher,
-    WriteErrors,
+    Access, Acl, AclKind, Acls, Cred, Errno, FileOps, MountNs, Page, Path, Result, SleepyGuard,
+    SleepyMutex, Told, Watcher, WriteErrors,
 };
 
 pub const S_ISUID: u32 = 0o4000;
@@ -1163,9 +1163,33 @@ pub struct TrimRange {
     pub shortest: u64,
 }
 
+/// Held while a name of a filesystem goes, moves or is added to a file, from
+/// the last look at it until the dentries follow: the directories it is in
+/// stay below each other as they are. One filesystem has one, however many
+/// times it is mounted. A holder takes no other.
+#[derive(Default)]
+pub struct NameLock(SleepyMutex<()>);
+
+impl NameLock {
+    pub const fn new() -> NameLock {
+        NameLock(SleepyMutex::new(()))
+    }
+
+    /// `EINTR` once the caller is killed while it waits: the holder may be in
+    /// a filesystem that does not answer.
+    pub(crate) fn hold(&self) -> Result<SleepyGuard<'_, ()>> {
+        self.0.lock_killable()
+    }
+}
+
 /// A mounted or mountable filesystem.
 pub trait FileSystem: Send + Sync {
     fn root(&self) -> Arc<dyn Inode>;
+
+    /// The lock of its names. `None` for a filesystem that refuses every
+    /// [`Inode::link`], [`Inode::unlink`], [`Inode::rmdir`] and
+    /// [`Inode::rename`].
+    fn name_lock(&self) -> Option<&NameLock>;
 
     /// The `st_dev` of every inode in this filesystem.
     fn dev(&self) -> Dev;

@@ -6,8 +6,8 @@ use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use vfs::{
-    Dev, Errno, FileOps, FileSystem, FileType, Inode, Metadata, OpenFile, OwnedInode, Path,
-    SetAttr, Tag,
+    Dev, Errno, FileOps, FileSystem, FileType, Inode, Metadata, NameLock, OpenFile, OwnedInode,
+    Path, SetAttr, Tag,
 };
 
 /// The device of every pipe's inode, an anonymous one as on Linux.
@@ -71,6 +71,10 @@ impl Nameless {
 impl FileSystem for Nameless {
     fn root(&self) -> Arc<dyn Inode> {
         Arc::new(Nameless::new(&self.ops))
+    }
+
+    fn name_lock(&self) -> Option<&NameLock> {
+        None
     }
 
     fn dev(&self) -> Dev {

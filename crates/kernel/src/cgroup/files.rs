@@ -19,8 +19,8 @@ use cred::Cred;
 use spin::Once;
 use vfs::{
     inotify, Dev, DirEntry, FileOps, FileSystem, FileType, FsStats, Handle, Inode, Metadata,
-    NewNode, NodeKind, OpenFile, Path, PollEvents, PollHead, RenameMode, Result, SetAttr, Tag,
-    Watcher, Xattrs, PAGE_SIZE,
+    NameLock, NewNode, NodeKind, OpenFile, Path, PollEvents, PollHead, RenameMode, Result, SetAttr,
+    Tag, Watcher, Xattrs, PAGE_SIZE,
 };
 
 use super::{
@@ -52,6 +52,9 @@ const NSDELEGATE: u32 = 1;
 
 /// The options in force, for every mount.
 static CHOSEN: AtomicU32 = AtomicU32::new(0);
+
+/// That of the one tree of groups, wherever it is shown from.
+static NAME_LOCK: NameLock = NameLock::new();
 
 const CGROUP2_SUPER_MAGIC: i64 = 0x6367_7270;
 
@@ -143,6 +146,10 @@ pub fn name_of(path: &Path, from: Id) -> Option<Vec<u8>> {
 impl FileSystem for Filesystem {
     fn root(&self) -> Arc<dyn Inode> {
         self.root.clone()
+    }
+
+    fn name_lock(&self) -> Option<&NameLock> {
+        Some(&NAME_LOCK)
     }
 
     fn dev(&self) -> Dev {
