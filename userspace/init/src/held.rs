@@ -247,9 +247,19 @@ pub fn walk(top: Held, mut name: PathBuf, visitor: &mut impl Visitor) -> io::Res
     outcome
 }
 
-/// Removes what is at `path` with all that is in it, but nothing that is
-/// mounted there.
+/// Removes what is at the absolute `path` with all that is in it, but nothing
+/// that is mounted there. Fails where a link that a user could have put there
+/// leads on: at one that is not root's or is in a directory that is not.
 pub fn remove(path: &Path) -> io::Result<()> {
+    let (Some(above), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    };
+    let above = find(above, None, Trust::Directories)?;
+    remove_at(&above.path().join(name))
+}
+
+/// The same for a `path` by way of a directory that is held.
+pub fn remove_at(path: &Path) -> io::Result<()> {
     struct Remover {
         mount: Option<u64>,
     }
@@ -283,6 +293,20 @@ pub fn remove(path: &Path) -> io::Result<()> {
 /// in a directory that is not root's. With `make`, directories that are
 /// missing are made, the last with that mode.
 pub fn reach(path: &Path, make: Option<u32>) -> io::Result<Held> {
+    find(path, make, Trust::Owner)
+}
+
+/// What to go into in a directory that is a user's.
+#[derive(Clone, Copy, PartialEq)]
+enum Trust {
+    /// What is that user's.
+    Owner,
+    /// Any directory. Nobody can move one of another user's to another place,
+    /// so it is below the path that it has been found at.
+    Directories,
+}
+
+fn find(path: &Path, make: Option<u32>, trust: Trust) -> io::Result<Held> {
     let mut ahead: Vec<OsString> = names(path);
     let mut here = Held::open("/")?;
     let mut links = 0;
@@ -306,7 +330,8 @@ pub fn reach(path: &Path, make: Option<u32>) -> io::Result<Held> {
             (next, _) => next?,
         };
         let (above, found) = (here.metadata()?, next.metadata()?);
-        if above.uid() != 0 && above.uid() != found.uid() && !made {
+        let trusted = made || (trust == Trust::Directories && found.is_dir());
+        if above.uid() != 0 && above.uid() != found.uid() && !trusted {
             return Err(refused("on the way is another user's file"));
         }
         if !found.is_symlink() {
@@ -456,6 +481,23 @@ mod tests {
             assert!(met("/top/a/d") && met("/top/b/d/d/file"));
             assert!(!mover.met.iter().any(|name| name.ends_with("secret")));
         }
+    }
+
+    #[test]
+    fn a_users_link_on_the_way_keeps_a_file() {
+        if sys::ids().0 == 0 {
+            eprintln!("skipped: root's own links are followed");
+            return;
+        }
+        let scratch = Scratch::new("way");
+        fs::create_dir_all(scratch.0.join("kept/below")).unwrap();
+        fs::create_dir(scratch.0.join("tree")).unwrap();
+        symlink("../kept", scratch.0.join("tree/way")).unwrap();
+        let error = remove(&scratch.0.join("tree/way/below")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(scratch.0.join("kept/below").exists());
+        let error = remove(&scratch.0.join("missing/below")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
     }
 
     #[test]

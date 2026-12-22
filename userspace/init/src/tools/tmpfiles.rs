@@ -578,7 +578,7 @@ impl Run<'_> {
                     if !item.force && (!item.replace || found.is_symlink()) {
                         return Ok(());
                     }
-                    held::remove(path)?;
+                    held::remove_at(path)?;
                 }
                 created(symlink(target, path), path, |_| {
                     fs::read_link(path).is_ok_and(|link| link == Path::new(target))
@@ -636,7 +636,7 @@ impl Run<'_> {
                     false => Err(problem("something else is there".to_string())),
                 }
             }
-            Ok(_) if item.replace => held::remove(path).map(|()| true),
+            Ok(_) if item.replace => held::remove_at(path).map(|()| true),
             Ok(_) => Err(problem("something else is there".to_string())),
         }
     }
