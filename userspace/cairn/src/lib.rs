@@ -96,6 +96,12 @@ pub fn explain(error: Error) -> String {
         Error::Io => "input/output error",
         Error::Full => "no room is left",
         Error::Corrupt => "there is no good Cairn volume",
+        Error::Version => {
+            "the volume has another version of the format than CAIRN006, so make it again"
+        }
+        Error::Features(bits) => {
+            return format!("the volume uses features that are not known: {bits:#x}");
+        }
         Error::Missing => "no such file",
         Error::Exists => "the file is there already",
         Error::Invalid => "invalid argument",

@@ -11,6 +11,8 @@ fn make_slot(raw: &[u8], seal_crc: bool, zero_pad: bool) -> [u8; BLOCK] {
     let n = raw.len().min(BLOCK);
     buf[..n].copy_from_slice(&raw[..n]);
     if zero_pad {
+        // Of what the checksum is about, there are fields before this only.
+        buf[156..SUPER].fill(0);
         buf[SUPER + 4..].fill(0);
     }
     if seal_crc && buf != [0u8; BLOCK] {

@@ -43,17 +43,36 @@ impl Prefix {
                 bad.push(format!("superblock {slot}: read failed"));
                 continue;
             }
+            if b.starts_with(b"CAIRN") && &b[..8] != b"CAIRN006" {
+                let version = String::from_utf8_lossy(&b[..8]);
+                bad.push(format!(
+                    "superblock {slot}: version {version} of the format, and only CAIRN006 is \
+                     known: make the volume again"
+                ));
+                continue;
+            }
+            let is_whole = checksum(&b[..508]) == word(&b[508..]);
+            let features = word(&b[152..]);
+            if is_whole && features != 0 {
+                scan.report.errors.push(format!(
+                    "superblock {slot}: the volume uses features that are not known: {features:#x}"
+                ));
+                return false;
+            }
             let generation = long(&b[8..]);
             let root = Pointer::decode(&b[32..]);
             let before = bad.len();
             for (ok, reason) in [
-                (&b[..8] == b"CAIRN005", "magic"),
-                (checksum(&b[..152]) == word(&b[152..]), "checksum"),
+                (&b[..8] == b"CAIRN006", "magic"),
+                (is_whole, "checksum"),
                 (
                     !b[72..136].iter().skip_while(|&&v| v != 0).any(|&v| v != 0),
                     "label",
                 ),
-                (b[156..].iter().all(|&v| v == 0), "padding"),
+                (
+                    b[156..508].iter().chain(&b[512..]).all(|&v| v == 0),
+                    "padding",
+                ),
                 (generation > 0, "generation"),
                 (long(&b[16..]) >= 2, "object counter"),
                 (word(&b[24..]) < RING, "log head"),

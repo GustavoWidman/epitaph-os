@@ -1,4 +1,4 @@
-//! Read-only check of CAIRN005, specified in docs/cairn.md.
+//! Read-only check of CAIRN006, specified in docs/cairn.md.
 #![forbid(unsafe_code)]
 
 use cairn_device::Device;

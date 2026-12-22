@@ -43,6 +43,10 @@ pub enum Error {
     Io,
     Full,
     Corrupt,
+    /// The volume has another version of the format.
+    Version,
+    /// The volume uses features that are not known, each a bit of this.
+    Features(u32),
     Missing,
     Exists,
     Invalid,

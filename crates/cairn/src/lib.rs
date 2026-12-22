@@ -42,12 +42,21 @@ const LOG: u32 = 65536 * SECTORS;
 const BASE: u32 = 2 + LOG / SECTORS;
 /// Bytes of the name of a volume.
 pub const LABEL: usize = 64;
-const SUPER_SIZE: usize = 56 + 16 + LABEL + 16;
+/// Where a superblock says which [`FEATURES`] its volume uses.
+const FEATURES_AT: usize = 56 + 16 + LABEL + 16;
+/// How much of a superblock its checksum is about, which is behind that at the
+/// end of the sector. So it stays there when the fields become more.
+const SUPER_SIZE: usize = SECTOR - 4;
+/// What a volume may use that a mount has to know, a bit each. There is
+/// nothing yet.
+const FEATURES: u32 = 0;
 const RECORD_HEADER: usize = 4 + 8 + 4; // length, generation, previous checksum
 const RECORD_OVERHEAD: usize = RECORD_HEADER + 4; // trailing checksum
 /// How much goes to the disk in one write of the log or of cached blocks.
 const PIECE: usize = 1 << 20;
-const MAGIC: &[u8; 8] = b"CAIRN005";
+/// What a superblock of any version begins with.
+const ANY_MAGIC: &[u8] = b"CAIRN";
+const MAGIC: &[u8; 8] = b"CAIRN006";
 
 pub use cairn_device::{Absent, Device, Error, Result};
 
@@ -213,9 +222,26 @@ struct Super {
 
 impl Super {
     fn parse(buf: &[u8], blocks: u32) -> Result<Self> {
-        let mut bytes = buf;
-        if buf.len() != BLOCK || take(&mut bytes, 8)? != MAGIC {
+        if buf.len() != BLOCK {
             return Err(Error::Corrupt);
+        }
+        let (mut bytes, rest) = buf.split_at(SUPER_SIZE);
+        let magic = take(&mut bytes, 8)?;
+        if magic != MAGIC {
+            return Err(match magic.starts_with(ANY_MAGIC) {
+                true => Error::Version,
+                false => Error::Corrupt,
+            });
+        }
+        // Of a good one this comes first, as a feature can change what the
+        // rest means.
+        let (sum, rest) = rest.split_at(4);
+        if sum != crc(&buf[..SUPER_SIZE]).to_le_bytes() {
+            return Err(Error::Corrupt);
+        }
+        let unknown = u32le(&mut &buf[FEATURES_AT..])? & !FEATURES;
+        if unknown != 0 {
+            return Err(Error::Features(unknown));
         }
         let generation = u64le(&mut bytes)?;
         let next = u64le(&mut bytes)?;
@@ -229,7 +255,8 @@ impl Super {
         let uuid = take(&mut bytes, 16)?.try_into().unwrap();
         let label = take(&mut bytes, LABEL)?.try_into().unwrap();
         let secret = take(&mut bytes, 16)?.try_into().unwrap();
-        if u32le(&mut bytes)? != crc(&buf[..SUPER_SIZE]) || bytes.iter().any(|&b| b != 0) {
+        take(&mut bytes, 4)?;
+        if bytes.iter().chain(rest).any(|&b| b != 0) {
             return Err(Error::Corrupt);
         }
         Ok(Self {
@@ -646,6 +673,9 @@ impl<D: Device> Volume<D> {
             Ok((Super::parse(&buf, blocks)?, buf))
         };
         match (read(0), read(1)) {
+            // Whichever has the greater generation, what the other one uses
+            // may be in the log.
+            (Err(err @ Error::Features(_)), _) | (_, Err(err @ Error::Features(_))) => Err(err),
             (Ok((first, a)), Ok((second, b))) => match first.generation.cmp(&second.generation) {
                 Ordering::Greater => Ok((0, false, first)),
                 Ordering::Less => Ok((1, false, second)),
@@ -655,6 +685,7 @@ impl<D: Device> Volume<D> {
             (Ok((first, _)), Err(_)) => Ok((0, false, first)),
             (Err(_), Ok((second, _))) => Ok((1, false, second)),
             (Err(Error::Io), _) | (_, Err(Error::Io)) => Err(Error::Io),
+            (Err(Error::Version), _) | (_, Err(Error::Version)) => Err(Error::Version),
             _ => Err(Error::Corrupt),
         }
     }
@@ -1120,7 +1151,9 @@ impl<D: Device> Volume<D> {
         header.extend(self.uuid);
         header.extend(self.label);
         header.extend(self.secret);
-        debug_assert_eq!(header.len(), SUPER_SIZE);
+        debug_assert_eq!(header.len(), FEATURES_AT);
+        header.extend(FEATURES.to_le_bytes());
+        header.resize(SUPER_SIZE, 0);
         header.extend(crc(&header).to_le_bytes());
         header.resize(BLOCK, 0);
         self.disk.flush()?;
