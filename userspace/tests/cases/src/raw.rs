@@ -279,6 +279,7 @@ numbers! {
     statx 332 291
     swapoff 168 225
     swapon 167 224
+    sync 162 81
     symlinkat 266 36
     syslog 103 116
     tee 276 77
