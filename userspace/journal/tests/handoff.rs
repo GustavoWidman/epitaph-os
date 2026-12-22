@@ -202,6 +202,7 @@ fn only_complete_ordered_messages_cross_the_link() {
         Response::Batch {
             acks: vec![ack(1), ack(2)],
             sync: None,
+            room: 3 << 30,
         },
         Response::Closed(0),
         Response::Unstored(24),
@@ -363,6 +364,7 @@ fn a_sync_separates_batches_and_preserves_a_failed_fence() {
     let batch = |control| Response::Batch {
         acks: vec![ack(1), ack(2)],
         sync: Some(control),
+        room: 0,
     };
     let combined = batch(result).encode();
     assert_eq!(Response::parse(&combined).unwrap(), batch(result));

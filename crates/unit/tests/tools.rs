@@ -230,6 +230,34 @@ fn a_flood_of_one_priority_leaves_room_for_the_others() {
 }
 
 #[test]
+fn more_records_pass_where_the_files_have_much_room() {
+    const MIB: u64 = 1 << 20;
+    let passed = |room: u64, burst: u32| {
+        let mut journal = Journal::new(1 << 20);
+        let interval = 30 * SEC;
+        journal.set_rate("a.service", LogRate { interval, burst });
+        journal.set_room(room);
+        for _ in 0..1000 {
+            journal.submit(entry("a.service", 6, "x").into(), |_, _| {});
+        }
+        journal.range().end
+    };
+    for (room, expected) in [
+        (0, 100),
+        (2 * MIB - 1, 100),
+        (2 * MIB, 125),
+        (16 * MIB, 200),
+        (256 * MIB, 300),
+        (4096 * MIB - 1, 375),
+        (4096 * MIB, 400),
+        (MIB * MIB, 600),
+    ] {
+        assert_eq!(passed(room, 100), expected, "{room}");
+    }
+    assert_eq!(passed(MIB * MIB, u32::MAX), 1000);
+}
+
+#[test]
 fn filters_pick_units_priorities_and_the_last_lines() {
     let mut journal = Journal::new(1 << 20);
     for (unit, priority, message) in [

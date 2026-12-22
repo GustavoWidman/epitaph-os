@@ -481,7 +481,9 @@ fn run(fd: &OwnedFd, identity: &Identity, enabled: bool, transition: u64) -> io:
                 )?;
             }
             let sync = sync.map(|request| stores.control(request)).transpose()?;
-            respond(fd, Response::Batch { acks, sync })?;
+            let now = sys::clock().monotonic;
+            let room = stores.active.as_mut().map_or(0, |store| store.room(now));
+            respond(fd, Response::Batch { acks, sync, room })?;
         }
         if unstored.get() != 0 {
             respond(fd, Response::Unstored(unstored.get()))?;

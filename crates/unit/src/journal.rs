@@ -435,6 +435,19 @@ pub struct Journal {
     /// How many units there may be in `added` before it is gone through.
     most_added: usize,
     default_rate: LogRate,
+    /// How many bytes the journal's files may still grow by.
+    room: u64,
+}
+
+/// Where the files have much room, more records pass, as with journald: twice
+/// the number at 16 MiB, three times at 256 MiB, four times at 4 GiB.
+fn with_room(burst: u32, room: u64) -> u32 {
+    let power = room.checked_ilog2().unwrap_or(0);
+    if power <= 20 {
+        return burst;
+    }
+    let more = u64::from(burst) * u64::from(power - 16) / 4;
+    more.try_into().unwrap_or(u32::MAX)
 }
 
 impl Journal {
@@ -447,6 +460,7 @@ impl Journal {
             added: HashMap::new(),
             most_added: COUNTED,
             default_rate: LogRate::default(),
+            room: 0,
         }
     }
 
@@ -471,6 +485,10 @@ impl Journal {
 
     pub fn set_default_rate(&mut self, rate: LogRate) {
         self.default_rate = rate;
+    }
+
+    pub fn set_room(&mut self, room: u64) {
+        self.room = room;
     }
 
     /// Gives a unit that starts a rate of its own.
@@ -546,6 +564,7 @@ impl Journal {
         if interval == 0 || burst == 0 {
             return Admission::Accepted;
         }
+        let burst = with_room(burst, self.room);
         let added = added.group(entry.priority);
         let mut admission = Admission::Accepted;
         if added.count == 0 || now.saturating_sub(added.since) >= interval {

@@ -242,6 +242,8 @@ pub enum Response {
     Batch {
         acks: Vec<Ack>,
         sync: Option<Control>,
+        /// How many bytes the files may still grow by.
+        room: u64,
     },
     Closed(i32),
     /// No file takes records, and the writer ends. What it has not
@@ -272,7 +274,8 @@ impl Response {
                 bytes.extend(a.rate.burst.to_le_bytes());
                 bytes.extend(a.warnings.to_le_bytes());
             }
-            Self::Batch { acks, sync } => {
+            Self::Batch { acks, sync, room } => {
+                bytes.extend(room.to_le_bytes());
                 if let Some(reply) = sync {
                     reply.append(&mut bytes);
                 }
@@ -312,6 +315,7 @@ impl Response {
                 })
             }
             kind @ (RESULT | SYNC_RESULT) => {
+                let room = u64::from_le_bytes(array(&mut bytes)?);
                 let sync = if kind == SYNC_RESULT {
                     let control = Control::read(&mut bytes)?;
                     if control.op != Operation::Sync {
@@ -344,7 +348,7 @@ impl Response {
                         errno,
                     });
                 }
-                Self::Batch { acks, sync }
+                Self::Batch { acks, sync, room }
             }
             WARNING if bytes.len() <= 2000 => {
                 let text = str::from_utf8(bytes).map_err(|_| invalid())?;
