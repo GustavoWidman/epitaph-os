@@ -24,3 +24,10 @@ same "the file through the bind mount" "$(cat /run/bound/file)" text
 touch /run/bound/another 2> /dev/null && fail "the bind mount is writable"
 touch /run/bind-source/another || fail "the source is read-only"
 systemctl stop run-bound.mount
+
+printf '%s\n' '[Mount]' What=/run/bind-source/file Where=/run/new/file Type=none Options=bind \
+    > /run/systemd/system/run-new-file.mount
+systemctl daemon-reload
+systemctl start run-new-file.mount || fail "run-new-file.mount did not start"
+same "the file that is mounted" "$(cat /run/new/file)" text
+systemctl stop run-new-file.mount
