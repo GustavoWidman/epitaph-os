@@ -19,8 +19,16 @@ impl Bounce {
     }
     /// Reserves a buffer for one direct transfer.
     pub fn new(len: usize) -> Result<Self, Errno> {
-        let layout = core::alloc::Layout::from_size_align(len.max(1), PAGE_SIZE)
-            .map_err(|_| Errno::EINVAL)?;
+        // The heap takes what is a page and aligned to one for a page of a
+        // file, which gets none of the memory kept for the kernel. Anything
+        // else that takes a page is as well aligned without asking.
+        let align = if len == PAGE_SIZE {
+            PAGE_SIZE / 2
+        } else {
+            PAGE_SIZE
+        };
+        let layout =
+            core::alloc::Layout::from_size_align(len.max(1), align).map_err(|_| Errno::EINVAL)?;
         // SAFETY: the layout has a non-zero size.
         let ptr = unsafe { alloc::alloc::alloc(layout) };
         let ptr = core::ptr::NonNull::new(ptr).ok_or(Errno::ENOMEM)?;

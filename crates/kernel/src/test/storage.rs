@@ -19,7 +19,8 @@ use virtio::{Descriptor, Layout, Segment as Buffer, SplitQueue, DESC_F_NEXT, DES
 use super::{check, mm::in_single_frames, sched::Join, Test, TestResult};
 use crate::{
     block::{
-        cache::{page_address, Cache},
+        cache::{page_address, store, Cache},
+        loop_device::carry_out,
         pages::Pages,
         Batch, BlockDevice, BlockFile, Disk, Driver, Features, Limits, Op, Request, Segment,
         SECTOR_SIZE,
@@ -54,6 +55,7 @@ pub(super) const TESTS: &[Test] = &[
     ("ext4_unlinked_while_open", ext4_unlinked_while_open),
     ("ext4_short_of_memory", ext4_short_of_memory),
     ("kernel_waits_for_memory", kernel_waits_for_memory),
+    ("loop_short_of_memory", loop_short_of_memory),
     ("ext4_corrupt_metadata", ext4_corrupt_metadata),
 ];
 
@@ -1074,11 +1076,19 @@ fn ext4_unlinked_while_open() -> TestResult {
 
 /// Runs `work` while no memory is left for the contents of files.
 pub(super) fn short_of_memory<T>(work: impl FnOnce() -> T) -> Result<T, &'static str> {
+    short_but_for(0, work)
+}
+
+/// Runs `work` while `spare` pages are left for the contents of files.
+fn short_but_for<T>(spare: usize, work: impl FnOnce() -> T) -> Result<T, &'static str> {
     let mut held = Vec::with_capacity(mm::stats().total_bytes as usize / PAGE_SIZE);
     while let Some(frame) = frame::alloc_frame(frame::Purpose::Contents) {
         held.push(frame);
     }
     let short = Page::uninit().is_err();
+    for frame in held.drain(held.len().saturating_sub(spare)..) {
+        frame::free_frames(frame, 0);
+    }
     let result = work();
     for frame in held {
         frame::free_frames(frame, 0);
@@ -1266,6 +1276,61 @@ fn kernel_waits_for_memory() -> TestResult {
         got == Ok(4),
         "a thread of the kernel did not wait for memory",
     )
+}
+
+/// A loop disk writes to its file, over old blocks and in a hole, and reads
+/// it, when no memory is left for the contents of files, and when some is
+/// left for the first pages of a request alone.
+fn loop_short_of_memory() -> TestResult {
+    const PAGES: usize = 24;
+    const LEN: usize = PAGES * PAGE_SIZE;
+    let (device, ram) = ram_device(writable_image(), 128);
+    let fs = ext4fs::mount(device, String::from("ram"), false)
+        .map_err(|_| "the image did not mount read-write")?;
+    let file = fs
+        .root()
+        .create(b"disk", new_node(vfs::NodeKind::Regular))
+        .map_err(|_| "creating a file failed")?;
+    let size = vfs::SetAttr {
+        size: Some(4 * LEN as u64),
+        ..vfs::SetAttr::default()
+    };
+    file.setattr(&size).map_err(|_| "truncate failed")?;
+    file.write_at(vfs::WriteAt::Offset(0), &pattern(7, 2 * LEN))
+        .map_err(|_| "writing failed")?;
+    fs.sync().map_err(|_| "sync failed")?;
+    let new_pages = || (0..PAGES).map(|_| Page::new().map(Arc::new));
+    let memory: Vec<Arc<Page>> = new_pages()
+        .collect::<Result<_, _>>()
+        .map_err(|_| "no pages")?;
+    let blank = vec![0u8; PAGE_SIZE];
+    for spare in [0, 5] {
+        ext4fs::reclaim(usize::MAX);
+        ram.served.lock().clear();
+        // The second half is in the hole.
+        for at in [LEN / 2, 5 * LEN / 2] {
+            let wanted = pattern((spare + at) as u32, LEN);
+            for (page, bytes) in memory.iter().zip(wanted.chunks(PAGE_SIZE)) {
+                store(page, 0, bytes);
+            }
+            let sector = at as u64 / SECTOR_SIZE;
+            let done = short_but_for(spare, || {
+                carry_out(file.clone(), Op::Write, sector, &memory)?;
+                memory.iter().for_each(|page| store(page, 0, &blank));
+                // What the disk has, not what is still in memory.
+                file.fsync(false)?;
+                ext4fs::reclaim(usize::MAX);
+                carry_out(file.clone(), Op::Read, sector, &memory)
+            })?;
+            done.map_err(|_| "a loop disk failed for want of memory")?;
+            let mut back = vec![0u8; LEN];
+            for (page, bytes) in memory.iter().zip(back.chunks_mut(PAGE_SIZE)) {
+                page.read(0, bytes);
+            }
+            check(back == wanted, "a loop disk read otherwise than written")?;
+        }
+    }
+    Ok(())
 }
 
 /// The byte offset on disk of logical block `block` of the file or

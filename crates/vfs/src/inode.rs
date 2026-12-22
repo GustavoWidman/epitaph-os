@@ -853,7 +853,9 @@ pub trait Inode: Any + Send + Sync {
         len: usize,
         fill: &mut dyn FnMut(usize, &mut [u8]) -> Result<usize>,
     ) -> Result<(usize, u64)> {
-        let mut buf = alloc::vec![0u8; len];
+        let mut buf = alloc::vec::Vec::new();
+        buf.try_reserve_exact(len).map_err(|_| Errno::ENOMEM)?;
+        buf.resize(len, 0);
         let filled = fill(0, &mut buf)?;
         if filled == 0 && len > 0 {
             return Err(Errno::EFAULT);

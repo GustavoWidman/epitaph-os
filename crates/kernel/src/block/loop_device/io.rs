@@ -3,7 +3,7 @@
 //! new submissions out, so no earlier request reaches the new file.
 
 use abi::{loop_device::LO_FLAGS_DIRECT_IO, Errno, FallocFlags};
-use alloc::{collections::VecDeque, sync::Arc, vec, vec::Vec};
+use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::sync::atomic::Ordering;
 use vfs::{Result, WriteAt, PAGE_SIZE};
 
@@ -149,6 +149,9 @@ struct Cursor<'a> {
     buffer: Option<MutexGuard<'a, Bounce>>,
     /// Other batches in the same run of sectors.
     rest: &'a [Work],
+    /// All of them, and how many of their bytes are behind the cursor.
+    work: &'a [Work],
+    passed: usize,
 }
 
 impl<'a> Cursor<'a> {
@@ -158,7 +161,20 @@ impl<'a> Cursor<'a> {
             within: 0,
             buffer: None,
             rest: work,
+            work,
+            passed: 0,
         }
+    }
+
+    /// Goes to the byte `at` of the batches, which may be one it passed: a
+    /// transfer that failed took bytes that did not get to the file.
+    fn go_to(&mut self, at: usize) -> Result<()> {
+        if at < self.passed {
+            // The lock goes before the first batch is locked again.
+            self.buffer = None;
+            *self = Self::new(self.work);
+        }
+        self.copy(at - self.passed, |_, _, _, _, _| {}).map(drop)
     }
 
     fn copy(
@@ -182,6 +198,7 @@ impl<'a> Cursor<'a> {
             transfer(piece, self.within, done, n, self.buffer.as_deref_mut());
             done += n;
             self.within += n;
+            self.passed += n;
             if self.within == piece.len() {
                 self.within = 0;
                 self.pieces = &self.pieces[1..];
@@ -250,12 +267,13 @@ impl Work {
             let (group, tail) = waiting.split_at(count);
             let mut cursor = Cursor::new(group);
             let backing = &first.backing;
-            let mut ok = backing.transfer(start, sectors, &mut cursor).is_ok();
+            let mut transfer = |request: &Request, sectors| {
+                let moved = backing.transfer(request.op, request.sector, sectors, &mut cursor);
+                moved.is_ok()
+            };
+            let mut ok = transfer(start, sectors);
             for request in &requests[1..] {
-                ok = ok
-                    && backing
-                        .transfer(request, request.sectors, &mut cursor)
-                        .is_ok();
+                ok = ok && transfer(request, request.sectors);
             }
             drop(cursor);
             for batch in group {
@@ -268,9 +286,49 @@ impl Work {
     }
 }
 
+fn zeroes(len: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).map_err(|_| Errno::ENOMEM)?;
+    bytes.resize(len, 0);
+    Ok(bytes)
+}
+
+/// Does `op` from `sector` on as the worker of a disk on the file `inode`, with
+/// `pages` for its memory.
+#[cfg(feature = "ktest")]
+pub(crate) fn carry_out(
+    inode: Arc<dyn vfs::Inode>,
+    op: Op,
+    sector: u64,
+    pages: &[Arc<vfs::Page>],
+) -> Result<()> {
+    let unused = Arc::new(super::Control);
+    let pieces = pages.iter().map(|page| Piece::Page {
+        page: page.clone(),
+        start: 0,
+        len: PAGE_SIZE,
+    });
+    let work = Work {
+        backing: Arc::new(Backing {
+            file: vfs::OpenFile::anonymous(unused, abi::OpenFlags::O_RDWR)?,
+            told: Arc::new(inode.told()),
+            inode,
+            block: None,
+            below: None,
+            info: <abi::loop_device::LoopInfo64 as abi::Pod>::zeroed(),
+        }),
+        requests: Vec::new(),
+        pieces: pieces.collect(),
+        buffer: None,
+    };
+    let sectors = (pages.len() * PAGE_SIZE) as u64 / SECTOR_SIZE;
+    let mut cursor = Cursor::new(core::slice::from_ref(&work));
+    work.backing.transfer(op, sector, sectors, &mut cursor)
+}
+
 impl Backing {
     fn write_zeroes(&self, offset: u64, len: usize) -> Result<()> {
-        let zeroes = vec![0; len.min(ZEROES)];
+        let zeroes = zeroes(len.min(ZEROES))?;
         let mut done = 0;
         while done < len {
             let at = WriteAt::Offset(offset + done as u64);
@@ -303,24 +361,101 @@ impl Backing {
         }
     }
 
-    fn transfer(&self, request: &Request, sectors: u64, cursor: &mut Cursor<'_>) -> Result<()> {
-        let offset = self.info.lo_offset + request.sector * SECTOR_SIZE;
-        let len = (sectors * SECTOR_SIZE) as usize;
-        let direct =
-            self.info.lo_flags & LO_FLAGS_DIRECT_IO != 0 && self.inode.direct_alignment().is_some();
+    /// Writes up to `len` bytes at `offset` and returns how many. A write may
+    /// come back short like a read, and the cursor is past more bytes than
+    /// were written then.
+    fn write_some(
+        &self,
+        direct: bool,
+        offset: u64,
+        len: usize,
+        cursor: &mut Cursor<'_>,
+    ) -> Result<usize> {
         let inode = &self.inode;
-        match request.op {
+        let at = WriteAt::Offset(offset);
+        if self.block.is_none() && !direct {
+            let written = inode.write_from(at, len, &mut |_, dst| cursor.take(dst))?;
+            return Ok(written.0);
+        }
+        if self.block.is_none() {
+            let start = cursor.passed;
+            let mut fill = |dst: &mut [u8]| cursor.take(dst).map(drop);
+            if let Some(started) = inode.start_direct_write(offset, len, &mut fill)? {
+                return started.finish(&mut |_| Ok(0));
+            }
+            // The file may ask for the bytes before it finds out that a hole
+            // or a cached page needs its synchronous path.
+            cursor.go_to(start)?;
+        }
+        let mut bytes = zeroes(len)?;
+        cursor.take(&mut bytes)?;
+        match self.block {
+            Some(_) => self.file.pwrite(&bytes, offset as i64),
+            None => Ok(inode.write_direct(at, &bytes)?.0),
+        }
+    }
+
+    /// Whether the file can be read and written past its cache at `offset`
+    /// for `len` bytes.
+    fn takes_direct(&self, offset: u64, len: usize) -> bool {
+        self.inode
+            .direct_alignment()
+            .is_some_and(|align| (offset | len as u64).is_multiple_of(align))
+    }
+
+    /// Has `step` move the `len` bytes of the file at `offset`, and returns how
+    /// many it did until it returned 0. `step` gets whether to go past the
+    /// cache of the file, where to start and how many bytes are left, and
+    /// returns how many it moved.
+    ///
+    /// Once there is no memory for the cache, the rest goes past it a page at
+    /// a time, through a buffer of the kernel's. What is written to the disk
+    /// may be what has to go before there is memory again, so the disk must
+    /// not wait for any.
+    fn move_all(
+        &self,
+        offset: u64,
+        len: usize,
+        cursor: &mut Cursor<'_>,
+        step: impl Fn(bool, u64, usize, &mut Cursor<'_>) -> Result<usize>,
+    ) -> Result<usize> {
+        let asked = self.info.lo_flags & LO_FLAGS_DIRECT_IO != 0;
+        let mut direct = asked && self.inode.direct_alignment().is_some();
+        let mut by_page = false;
+        let start = cursor.passed;
+        let mut done = 0;
+        while done < len {
+            let at = offset + done as u64;
+            let in_page = (len - done).min(PAGE_SIZE - at as usize % PAGE_SIZE);
+            let now = if by_page { in_page } else { len - done };
+            cursor.go_to(start + done)?;
+            match step(direct, at, now, cursor) {
+                Ok(0) => break,
+                Ok(moved) => done += moved,
+                Err(Errno::ENOMEM) if !by_page && self.takes_direct(at, in_page) => {
+                    (direct, by_page) = (true, true);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(done)
+    }
+
+    fn transfer(&self, op: Op, sector: u64, sectors: u64, cursor: &mut Cursor<'_>) -> Result<()> {
+        let offset = self.info.lo_offset + sector * SECTOR_SIZE;
+        let len = (sectors * SECTOR_SIZE) as usize;
+        match op {
             Op::Flush => self.flush(),
             Op::Discard | Op::WriteZeroes => {
                 if let Some(block) = &self.block {
                     return block
                         .device
-                        .erase(Op::WriteZeroes, [(offset / SECTOR_SIZE, request.sectors)]);
+                        .erase(Op::WriteZeroes, [(offset / SECTOR_SIZE, sectors)]);
                 }
                 let flags = FallocFlags::FALLOC_FL_KEEP_SIZE | FallocFlags::FALLOC_FL_PUNCH_HOLE;
-                match inode.fallocate(flags, offset, len as u64) {
+                match self.inode.fallocate(flags, offset, len as u64) {
                     // A filesystem without holes, such as FAT.
-                    Err(Errno::EOPNOTSUPP) if request.op == Op::WriteZeroes => {
+                    Err(Errno::EOPNOTSUPP) if op == Op::WriteZeroes => {
                         self.write_zeroes(offset, len)
                     }
                     // Nobody may count on what a discard leaves.
@@ -329,13 +464,9 @@ impl Backing {
                 }
             }
             Op::Read => {
-                let mut done = 0;
-                while done < len {
-                    match self.read_some(direct, offset + done as u64, len - done, cursor)? {
-                        0 => break,
-                        got => done += got,
-                    }
-                }
+                let mut done = self.move_all(offset, len, cursor, |direct, at, len, cursor| {
+                    self.read_some(direct, at, len, cursor)
+                })?;
                 // The file is shorter than the disk.
                 while done < len {
                     done += cursor.put(&ZERO_PAGE[..PAGE_SIZE.min(len - done)])?;
@@ -343,36 +474,12 @@ impl Backing {
                 Ok(())
             }
             Op::Write => {
-                if direct && self.block.is_none() && cursor.pieces.is_empty() {
-                    // The file may ask for the bytes before it finds out a
-                    // hole or a cached page needs its synchronous path.
-                    let rest = cursor.rest;
-                    if let Some(started) = inode
-                        .start_direct_write(offset, len, &mut |dst| cursor.take(dst).map(|_| ()))?
-                    {
-                        return match started.finish(&mut |_| Ok(0))? {
-                            n if n == len => Ok(()),
-                            _ => Err(Errno::EIO),
-                        };
-                    }
-                    *cursor = Cursor::new(rest);
-                }
-                let at = WriteAt::Offset(offset);
-                let written = if self.block.is_some() || direct {
-                    let mut bytes = vec![0; len];
-                    cursor.take(&mut bytes)?;
-                    if self.block.is_some() {
-                        self.file.pwrite(&bytes, offset as i64)?
-                    } else {
-                        inode.write_direct(at, &bytes)?.0
-                    }
-                } else {
-                    inode.write_from(at, len, &mut |_, dst| cursor.take(dst))?.0
-                };
-                if written == len {
-                    Ok(())
-                } else {
-                    Err(Errno::EIO)
+                let done = self.move_all(offset, len, cursor, |direct, at, len, cursor| {
+                    self.write_some(direct, at, len, cursor)
+                })?;
+                match done == len {
+                    true => Ok(()),
+                    false => Err(Errno::EIO),
                 }
             }
         }
