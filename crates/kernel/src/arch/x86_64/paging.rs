@@ -5,7 +5,7 @@ use core::{
 
 use super::{
     control::{read_cr4, write_cr4, CR4_PCIDE, CR4_PGE},
-    cpu::write_msr,
+    cpu::{self, write_msr},
     X86_64,
 };
 use crate::{
@@ -159,7 +159,7 @@ impl Paging for X86_64 {
         unsafe { asm!("mov cr3, {}", in(reg) root.as_u64(), options(nostack, preserves_flags)) };
         // The firmware may have left global translations on, and with them the
         // identity map in the TLB: turning them off drops it.
-        let tags = if __cpuid(1).ecx & CPUID_PCID != 0 {
+        let tags = if __cpuid(1).ecx & CPUID_PCID != 0 && !invlpg_leaves_some() {
             TAGGED.store(true, Ordering::Relaxed);
             CR4_PCIDE
         } else {
@@ -225,6 +225,23 @@ impl Paging for X86_64 {
         }
         unsafe { asm!("mov cr3, {}", in(reg) value, options(nostack, preserves_flags)) };
     }
+}
+
+/// Whether `invlpg` may leave the translation of a kernel page while there are
+/// tags. The firmware's microcode is the one that runs, as the kernel loads
+/// none.
+fn invlpg_leaves_some() -> bool {
+    let Some(least) = cpu::identity().microcode_for_invlpg() else {
+        return false;
+    };
+    let is_old = cpu::microcode() < least;
+    if is_old {
+        crate::log!(
+            Notice,
+            "Incomplete global flushes, so address spaces have no tags; newer microcode has the fix"
+        );
+    }
+    is_old
 }
 
 fn read_cr3() -> u64 {
