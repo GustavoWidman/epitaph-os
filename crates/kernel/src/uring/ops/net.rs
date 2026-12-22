@@ -417,6 +417,7 @@ impl Message {
             .checked_add(control_room)
             .and_then(|room| room.checked_add(HEADER))
             .filter(|&before| before <= buffer.iov_len)
+            .filter(|&before| buffer.iov_base.checked_add(before).is_some())
             .ok_or(Errno::EFAULT)?;
         let some = |room: u64, at: u64| if room == 0 { 0 } else { at };
         let mut header = Msghdr {

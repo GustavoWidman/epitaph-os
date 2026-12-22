@@ -176,7 +176,8 @@ impl<const N: usize> Fields<N> {
             return Err(Errno::E2BIG);
         }
         let known = size.min(N * 4);
-        if uaccess::read_vec(address + known as u64, size - known)?
+        let rest = address.checked_add(known as u64).ok_or(Errno::EFAULT)?;
+        if uaccess::read_vec(rest, size - known)?
             .iter()
             .any(|&byte| byte != 0)
         {
