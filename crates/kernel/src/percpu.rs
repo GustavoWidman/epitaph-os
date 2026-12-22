@@ -57,8 +57,8 @@ pub struct PerCpu {
     /// Set by the timer when the time slice ends; checked at the points
     /// where the kernel may switch tasks.
     pub need_resched: AtomicBool,
-    /// Set with `need_resched` when a limit of the running task's groups
-    /// leaves it no time on this CPU.
+    /// Set when a limit of the running task's groups leaves it no time on this
+    /// CPU. It stops where it holds nothing that others wait for.
     pub(crate) starved: AtomicBool,
     /// How many [`crate::sync::SpinLock`]s the CPU has.
     #[cfg(debug_assertions)]

@@ -9,8 +9,11 @@
 //! Each CPU takes its time from the pool of a limited group in slices and
 //! runs them down. A task that finds no time left stops on its way back to
 //! user mode, where it holds nothing in the kernel that others wait for,
-//! until the pool has some again. What it ran in the kernel beyond that is
-//! taken off the next slice.
+//! until the pool has some again. Until then it runs in the kernel as if it
+//! had no limit, and gives others their turns. What it ran beyond its time is
+//! taken off the next slices. The threads of a process that never go to user
+//! mode, its workers and the pollers of its rings, stop between two pieces of
+//! work.
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
@@ -519,10 +522,7 @@ impl CpuSched {
         self.runs_out = None;
         match left {
             Some(left) if left > 0 => self.runs_out = Some(now + Duration::from_nanos(left as u64)),
-            Some(_) => {
-                cpu.starved.store(true, Ordering::Relaxed);
-                cpu.need_resched.store(true, Ordering::Relaxed);
-            }
+            Some(_) => cpu.starved.store(true, Ordering::Relaxed),
             None => {}
         }
     }
@@ -563,13 +563,12 @@ pub fn set_place(task: &Arc<Task>, place: Option<Place>) {
     }
 }
 
-/// Keeps the current task, which is on its way back to user mode, from
-/// going on while a group it is in has no time left here. A task that is
-/// to end does not wait.
+/// Keeps the current task from going on while a group it is in has no time
+/// left here, as [`super::stop_if_starved`] says.
 #[cold]
-pub(super) fn stop_if_starved() {
+pub(super) fn stop_while_starved(is_over: impl Fn() -> bool) {
     let task = current();
-    let ends = || task.user().is_some_and(signal::ends);
+    let ends = || is_over() || task.user().is_some_and(signal::ends);
     loop {
         let cpu = percpu::this().id;
         let starved = task.in_place(|place| {
