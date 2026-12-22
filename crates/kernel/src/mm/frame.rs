@@ -2,15 +2,16 @@
 //! every usable frame.
 
 use core::{
-    ptr, slice,
+    ptr,
     sync::atomic::{AtomicU16, AtomicU32, AtomicU8, AtomicUsize, Ordering},
 };
 
 use epitaph_boot::{
-    memory_type_is_ram, memory_type_is_usable, EfiMemoryDescriptor,
+    memory_type_is_ram, memory_type_is_usable, EfiMemoryDescriptor, RAM_END,
     UEFI_MEMORY_TYPE_BOOT_SERVICES_CODE, UEFI_MEMORY_TYPE_LOADER_CODE,
     UEFI_MEMORY_TYPE_RUNTIME_SERVICES_CODE,
 };
+use ram::Runs;
 
 use super::{cache, InitError, MemoryStats, PhysAddr, PAGE_SIZE};
 use crate::{
@@ -211,8 +212,6 @@ impl PageInfo {
 }
 
 struct FreeLists {
-    pages: &'static [PageInfo],
-    base_pfn: usize,
     heads: [u32; MAX_ORDER + 1],
     total_pages: usize,
     free_pages: usize,
@@ -234,8 +233,6 @@ pub enum Purpose {
 }
 
 static FRAMES: IrqSpinLock<FreeLists> = IrqSpinLock::new(FreeLists {
-    pages: &[],
-    base_pfn: 0,
     heads: [NO_PFN; MAX_ORDER + 1],
     total_pages: 0,
     free_pages: 0,
@@ -257,27 +254,43 @@ pub fn low_pages() -> Option<PhysAddr> {
     }
 }
 
-/// Read-only after `init`, so `page_info` needs no lock.
-static mut PAGES: &[PageInfo] = &[];
-static mut BASE_PFN: usize = 0;
+/// Read-only after `init`, so `page_info` needs no lock. `PAGES` has an entry
+/// for each frame of `RUNS`.
+static mut PAGES: *const PageInfo = ptr::null();
+static mut RUNS: Runs = Runs::NONE;
 
+/// Returns how many bytes of RAM lie past the end of what the kernel uses.
 pub(super) fn init(
     memory_map: impl Iterator<Item = EfiMemoryDescriptor> + Clone,
-) -> Result<(), InitError> {
-    let ram = memory_map
+) -> Result<u64, InitError> {
+    let skipped = memory_map
         .clone()
-        .filter(|descriptor| memory_type_is_ram(descriptor.memory_type));
-    let base_pfn = ram
-        .clone()
-        .map(|descriptor| PhysAddr::new(descriptor.physical_start).pfn())
-        .min()
-        .ok_or(InitError::BadBootInfo)?;
-    let end_pfn = ram
-        .map(|descriptor| PhysAddr::new(descriptor.end()).pfn())
-        .max()
-        .ok_or(InitError::BadBootInfo)?;
-
-    let frame_count = end_pfn - base_pfn;
+        .filter(|descriptor| memory_type_is_ram(descriptor.memory_type))
+        .map(|descriptor| {
+            descriptor
+                .end()
+                .saturating_sub(descriptor.physical_start.max(RAM_END))
+        })
+        .sum();
+    let memory_map = memory_map.filter_map(|mut descriptor| {
+        let end = descriptor.end().min(RAM_END);
+        let len = end.checked_sub(descriptor.physical_start)?;
+        descriptor.page_count = len / PAGE_SIZE as u64;
+        Some(descriptor)
+    });
+    let runs = Runs::of(
+        memory_map
+            .clone()
+            .filter(|descriptor| memory_type_is_ram(descriptor.memory_type))
+            .map(|descriptor| {
+                PhysAddr::new(descriptor.physical_start).pfn()
+                    ..PhysAddr::new(descriptor.end()).pfn()
+            }),
+    );
+    let frame_count = runs.frames();
+    if frame_count == 0 {
+        return Err(InitError::BadBootInfo);
+    }
     let array_pages = (frame_count * size_of::<PageInfo>()).div_ceil(PAGE_SIZE);
     let usable = memory_map.filter(|descriptor| memory_type_is_usable(descriptor.memory_type));
     for descriptor in usable.clone() {
@@ -302,7 +315,11 @@ pub(super) fn init(
     for index in 0..frame_count {
         unsafe { ptr::write(array.add(index), PageInfo::new()) };
     }
-    let pages: &'static [PageInfo] = unsafe { slice::from_raw_parts(array, frame_count) };
+    // SAFETY: nothing reads them yet, as no other CPU runs.
+    unsafe {
+        PAGES = array;
+        RUNS = runs;
+    }
 
     let low = usable.clone().find_map(|descriptor| {
         let start = PhysAddr::new(descriptor.physical_start).pfn().max(1);
@@ -320,8 +337,6 @@ pub(super) fn init(
     holes.sort_unstable_by_key(|hole| hole.start);
 
     let mut frames = FRAMES.lock();
-    frames.pages = pages;
-    frames.base_pfn = base_pfn;
     for descriptor in usable {
         let mut start = PhysAddr::new(descriptor.physical_start).pfn();
         let end = PhysAddr::new(descriptor.end()).pfn();
@@ -332,14 +347,10 @@ pub(super) fn init(
         frames.add_range(start, end);
     }
     frames.low = (frames.total_pages / 64).clamp(LEAST_LOW, MOST_LOW);
-    unsafe {
-        PAGES = pages;
-        BASE_PFN = base_pfn;
-    }
     if let Some(low) = low {
         LOW_RUN.store(low.start, Ordering::Relaxed);
     }
-    Ok(())
+    Ok(skipped)
 }
 
 /// Zeroes frames the firmware or the loader ran code from, before they
@@ -512,11 +523,7 @@ fn take_cached(frames: &mut cache::Stack<u32, { cache::FRAMES }>, purpose: Purpo
         let Some(pfn) = lists.allocate(0) else {
             break;
         };
-        lists
-            .info(pfn)
-            .unwrap()
-            .refcount
-            .store(0, Ordering::Relaxed);
+        entry_of(pfn).unwrap().refcount.store(0, Ordering::Relaxed);
         frames.push(pfn as u32);
         added += 1;
     }
@@ -644,9 +651,21 @@ pub fn release_boot_frame(frame: PhysAddr) {
     FRAMES.lock().add_range(pfn, pfn + 1);
 }
 
+#[inline]
 pub fn page_info(frame: PhysAddr) -> &'static PageInfo {
-    let (pages, base_pfn) = unsafe { (PAGES, BASE_PFN) };
-    &pages[frame.pfn() - base_pfn]
+    entry_of(frame.pfn()).expect("a frame outside RAM")
+}
+
+/// The entry of the frame with the number `pfn`, if it is RAM or in a narrow
+/// hole of it.
+#[inline]
+fn entry_of(pfn: usize) -> Option<&'static PageInfo> {
+    // SAFETY: `init` wrote both before anyone asked, with an entry for every
+    // index that `RUNS` gives.
+    unsafe {
+        let runs = &raw const RUNS;
+        (&*runs).index(pfn).map(|index| &*PAGES.add(index))
+    }
 }
 
 pub fn stats() -> MemoryStats {
@@ -669,11 +688,6 @@ impl FreeLists {
         self.free_pages >= kept + pages
     }
 
-    fn info(&self, pfn: usize) -> Option<&'static PageInfo> {
-        let pages: &'static [PageInfo] = self.pages;
-        pages.get(pfn.checked_sub(self.base_pfn)?)
-    }
-
     fn add_range(&mut self, mut start: usize, end: usize) {
         while start < end {
             let order = (0..=MAX_ORDER)
@@ -693,10 +707,10 @@ impl FreeLists {
         while current > order {
             current -= 1;
             let half = pfn + (1 << current);
-            self.info(half).unwrap().set(FrameState::Free, current);
+            entry_of(half).unwrap().set(FrameState::Free, current);
             self.push(half, current);
         }
-        let info = self.info(pfn).unwrap();
+        let info = entry_of(pfn).unwrap();
         info.set(FrameState::Allocated, order);
         info.set_note(0);
         info.prev.store(NO_PFN, Ordering::Relaxed);
@@ -709,7 +723,7 @@ impl FreeLists {
     fn allocate_row(&mut self, order: usize) -> Option<usize> {
         let first = self.allocate(order)?;
         for pfn in first..first + (1 << order) {
-            let info = self.info(pfn).unwrap();
+            let info = entry_of(pfn).unwrap();
             info.set(FrameState::Allocated, 0);
             info.set_note(0);
             info.prev.store(NO_PFN, Ordering::Relaxed);
@@ -719,7 +733,7 @@ impl FreeLists {
     }
 
     fn free(&mut self, pfn: usize, order: usize) {
-        let info = self.info(pfn).expect("freeing a frame outside RAM");
+        let info = entry_of(pfn).expect("freeing a frame outside RAM");
         assert!(
             info.state() == FrameState::Allocated && info.order() == order,
             "freeing a frame that is not an allocated block of this order"
@@ -732,30 +746,30 @@ impl FreeLists {
         self.free_pages += 1 << order;
         while order < MAX_ORDER {
             let buddy = pfn ^ (1 << order);
-            match self.info(buddy) {
+            match entry_of(buddy) {
                 Some(buddy_info)
                     if buddy_info.state() == FrameState::Free && buddy_info.order() == order =>
                 {
                     self.unlink(buddy, order);
                     buddy_info.set(FrameState::Tail, 0);
-                    self.info(pfn).unwrap().set(FrameState::Tail, 0);
+                    entry_of(pfn).unwrap().set(FrameState::Tail, 0);
                     pfn = pfn.min(buddy);
                     order += 1;
                 }
                 _ => break,
             }
         }
-        self.info(pfn).unwrap().set(FrameState::Free, order);
+        entry_of(pfn).unwrap().set(FrameState::Free, order);
         self.push(pfn, order);
     }
 
     fn push(&mut self, pfn: usize, order: usize) {
-        let info = self.info(pfn).unwrap();
+        let info = entry_of(pfn).unwrap();
         let head = self.heads[order];
         info.prev.store(NO_PFN, Ordering::Relaxed);
         info.next.store(head, Ordering::Relaxed);
         if head != NO_PFN {
-            self.info(head as usize)
+            entry_of(head as usize)
                 .unwrap()
                 .prev
                 .store(pfn as u32, Ordering::Relaxed);
@@ -764,19 +778,19 @@ impl FreeLists {
     }
 
     fn unlink(&mut self, pfn: usize, order: usize) {
-        let info = self.info(pfn).unwrap();
+        let info = entry_of(pfn).unwrap();
         let next = info.next.load(Ordering::Relaxed);
         let prev = info.prev.load(Ordering::Relaxed);
         if prev == NO_PFN {
             self.heads[order] = next;
         } else {
-            self.info(prev as usize)
+            entry_of(prev as usize)
                 .unwrap()
                 .next
                 .store(next, Ordering::Relaxed);
         }
         if next != NO_PFN {
-            self.info(next as usize)
+            entry_of(next as usize)
                 .unwrap()
                 .prev
                 .store(prev, Ordering::Relaxed);

@@ -41,6 +41,7 @@ members = [
   "crates/pressure",
   "crates/ptrace",
   "crates/queue",
+  "crates/ram",
   "crates/random",
   "crates/sched",
   "crates/service-script",
@@ -89,6 +90,7 @@ order = { path = "crates/order" }
 overlay = { path = "crates/overlay" }
 pressure = { path = "crates/pressure" }
 ptrace = { path = "crates/ptrace" }
+ram = { path = "crates/ram" }
 sched = { path = "crates/sched" }
 screen = { path = "crates/screen" }
 uevent = { path = "crates/uevent" }

@@ -8,6 +8,10 @@ pub const SEED_MAX: usize = 64;
 /// Virtual address of physical address 0 in the direct map.
 pub const PHYS_OFFSET: u64 = 0xffff_8000_0000_0000;
 
+/// Where the RAM ends that the kernel uses and the direct map has. The kernel
+/// notes a frame by its number in 32 bits, and all ones for none.
+pub const RAM_END: u64 = (u32::MAX as u64) * 4096;
+
 pub const UEFI_MEMORY_DESCRIPTOR_VERSION: u32 = 1;
 
 pub const UEFI_MEMORY_TYPE_RESERVED: u32 = 0;

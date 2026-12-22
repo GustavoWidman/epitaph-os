@@ -153,17 +153,18 @@ pub enum InitError {
 }
 
 /// Brings up frame allocation over the firmware memory map. Afterwards the
-/// heap, the mapper and `frame` work.
-pub fn init(boot_info: &BootInfo) -> Result<(), InitError> {
+/// heap, the mapper and `frame` work. Returns how many bytes of RAM lie past
+/// `RAM_END`, which the kernel leaves alone.
+pub fn init(boot_info: &BootInfo) -> Result<u64, InitError> {
     if boot_info.phys_offset != PHYS_OFFSET
         || (boot_info.memory_map_desc_size as usize) < size_of::<EfiMemoryDescriptor>()
     {
         return Err(InitError::BadBootInfo);
     }
-    frame::init(memory_map(boot_info))?;
+    let skipped = frame::init(memory_map(boot_info))?;
     paging::init();
     user::init();
-    Ok(())
+    Ok(skipped)
 }
 
 pub fn stats() -> MemoryStats {
