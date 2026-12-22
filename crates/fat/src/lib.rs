@@ -11,9 +11,11 @@ mod dir;
 mod file;
 mod names;
 mod time;
+mod trim;
 
 pub use dir::{Entry, File};
 pub use names::{CodePage, ShortName};
+pub use trim::Trimming;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -41,6 +43,10 @@ pub trait BlockDevice {
     fn read(&self, offset: u64, data: &mut [u8]) -> Result<()>;
     fn write(&self, offset: u64, data: &[u8]) -> Result<()>;
     fn flush(&self) -> Result<()>;
+    /// Tells the device that nothing needs these bytes any more.
+    fn discard(&self, _offset: u64, _len: u64) -> Result<()> {
+        Ok(())
+    }
 }
 
 fn word(b: &[u8], i: usize) -> u16 {
@@ -74,6 +80,8 @@ pub struct Filesystem<D> {
     copies: u8,
     table: Vec<u8>,
     dirty: BTreeSet<usize>,
+    /// The table was written since the last flush.
+    unflushed: bool,
     info: Option<u64>,
     next: u32,
     root: u32,
@@ -283,6 +291,7 @@ impl<D: BlockDevice> Filesystem<D> {
             copies,
             table,
             dirty: BTreeSet::new(),
+            unflushed: false,
             info,
             next,
             root,
@@ -356,7 +365,9 @@ impl<D: BlockDevice> Filesystem<D> {
     }
     pub fn sync(&mut self) -> Result<()> {
         self.persist()?;
-        self.device.flush()
+        self.device.flush()?;
+        self.unflushed = false;
+        Ok(())
     }
     pub fn remount(&mut self, writable: bool) -> Result<()> {
         if writable == self.writable {
@@ -381,6 +392,7 @@ impl<D: BlockDevice> Filesystem<D> {
         if self.dirty.is_empty() {
             return Ok(());
         }
+        self.unflushed = true;
         for &index in &self.dirty {
             let start = index * self.sector;
             for copy in 0..self.copies {
