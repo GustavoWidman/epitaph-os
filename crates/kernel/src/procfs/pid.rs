@@ -47,6 +47,7 @@ pub(super) enum File {
     Cmdline,
     Comm,
     CoreFilter,
+    Cpuset,
     Environ,
     GidMap,
     Io,
@@ -108,6 +109,7 @@ const ENTRIES: &[(&str, Kind)] = &[
     ("cmdline", Kind::File(File::Cmdline)),
     ("comm", Kind::File(File::Comm)),
     ("coredump_filter", Kind::File(File::CoreFilter)),
+    ("cpuset", Kind::File(File::Cpuset)),
     ("cwd", Kind::Link(Link::Cwd)),
     ("environ", Kind::File(File::Environ)),
     ("exe", Kind::Link(Link::Exe)),
@@ -585,6 +587,11 @@ pub(super) fn read(pid: Pid, file: File, view: &PidNs, opener: &Cred) -> Result<
             text.push(b'\n');
             Ok(text)
         }
+        File::Cpuset => {
+            let mut text = cgroup::cpuset_of(&*process(pid)?)?;
+            text.push(b'\n');
+            Ok(text)
+        }
         File::Comm => {
             let process = process(pid)?;
             let mut comm = comm(&process, process.thread(pid).as_ref());
@@ -870,6 +877,7 @@ fn stat(pid: Pid, scope: Scope, view: &PidNs) -> Result<Vec<u8>> {
     let (nice, realtime) = (i32::from(scheduling.nice), i32::from(scheduling.priority));
     // With what it is lent, unlike the last fields.
     let rank = task.as_ref().map_or(Rank::ORDINARY, |task| task.rank());
+    let cpu = task.as_ref().map_or(0, |task| task.cpu());
     let sizes = mm.as_deref().map(Sizes::of).unwrap_or_default();
     let resident = sizes.resident();
     // Where a process keeps things is not for everyone to know.
@@ -924,7 +932,7 @@ fn stat(pid: Pid, scope: Scope, view: &PidNs) -> Result<Vec<u8>> {
     );
     let _ = writeln!(
         out,
-        " {} 0 0 0 0 0 0 0 0 0 0 0 0 {exit_signal} 0 {realtime} {} 0 0 0 0 0 0 {} {} {} {} 0",
+        " {} 0 0 0 0 0 0 0 0 0 0 0 0 {exit_signal} {cpu} {realtime} {} 0 0 0 0 0 0 {} {} {} {} 0",
         u64::MAX,
         scheduling.policy.number(),
         args.start,
