@@ -1429,7 +1429,7 @@ impl OpenFile {
             }
             _ => return None,
         };
-        if self.direct_alignment().is_some() {
+        if self.wants_buffer() {
             return None;
         }
         if !access.writable() {
@@ -1438,7 +1438,7 @@ impl OpenFile {
         Some((|| {
             let inode = self.data_inode()?;
             let written =
-                self.at_offset(|offset| inode.write_from(write_at(flags, offset), len, fill))?;
+                self.at_offset(|offset| self.fill(inode, write_at(flags, offset), len, fill))?;
             self.sync_written(flags, inode)?;
             Ok(written)
         })())
@@ -1453,13 +1453,13 @@ impl OpenFile {
         offset: i64,
         fill: &mut dyn FnMut(usize, &mut [u8]) -> Result<usize>,
     ) -> Option<Result<usize>> {
-        if !matches!(self.io, Io::Inode(_)) || self.direct_alignment().is_some() {
+        if !matches!(self.io, Io::Inode(_)) || self.wants_buffer() {
             return None;
         }
         Some((|| {
             let inode = self.positional(offset, |access| access.writable())?;
             let at = write_at(flags, offset as u64);
-            let written = inode.write_from(at, len, fill)?.0;
+            let written = self.fill(inode, at, len, fill)?.0;
             self.sync_written(flags, inode)?;
             Ok(written)
         })())
@@ -1535,6 +1535,27 @@ impl OpenFile {
             (Io::Inode(_), Some(inode)) => inode.direct_alignment(),
             (Io::Ops(_, ops), _) => ops.direct_alignment(),
             _ => None,
+        }
+    }
+
+    /// Whether a write takes its bytes from a buffer, as one that a disk
+    /// reads from memory does.
+    fn wants_buffer(&self) -> bool {
+        self.direct_alignment().is_some()
+            && !self.inode().is_some_and(|inode| inode.copies_direct())
+    }
+
+    /// Has `fill` copy what is written into the memory of `inode`.
+    fn fill(
+        &self,
+        inode: &Arc<dyn Inode>,
+        at: WriteAt,
+        len: usize,
+        fill: &mut dyn FnMut(usize, &mut [u8]) -> Result<usize>,
+    ) -> Result<(usize, u64)> {
+        match self.direct_at(inode, at, len)? {
+            true => inode.write_direct_from(at, len, fill),
+            false => inode.write_from(at, len, fill),
         }
     }
 
