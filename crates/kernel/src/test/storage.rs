@@ -54,6 +54,7 @@ pub(super) const TESTS: &[Test] = &[
     ("ext4_read_only", ext4_read_only),
     ("ext4_read_write", ext4_read_write),
     ("ext4_commit_under_way", ext4_commit_under_way),
+    ("ext4_sync_beside_commits", ext4_sync_beside_commits),
     ("ext4_unlinked_while_open", ext4_unlinked_while_open),
     ("ext4_room_beside_others", ext4_room_beside_others),
     ("ext4_inode_beside_others", ext4_inode_beside_others),
@@ -1180,6 +1181,146 @@ fn ext4_commit_under_way() -> TestResult {
         )?;
     }
     Ok(())
+}
+
+/// An `fsync` waits for the commit that its file is in, by whomever, and for
+/// no other. It flushes the data that no commit has, and fails after a commit
+/// that failed.
+fn ext4_sync_beside_commits() -> TestResult {
+    const LONGEST: Duration = Duration::from_secs(20);
+    const SERVES: usize = 0;
+    const HOLDS: usize = 1;
+    const FAILS: usize = 2;
+    /// Does with what is not a read as it is told.
+    struct Told {
+        ram: Arc<RamDisk>,
+        mode: AtomicUsize,
+        held: IrqSpinLock<Vec<Request>>,
+    }
+    impl Told {
+        fn serve(&self) {
+            self.mode.store(SERVES, Ordering::Release);
+            let held = core::mem::take(&mut *self.held.lock());
+            self.ram.submit(held);
+        }
+    }
+    impl Driver for Told {
+        fn submit(&self, requests: Vec<Request>) {
+            for request in requests {
+                match self.mode.load(Ordering::Acquire) {
+                    HOLDS if request.op != Op::Read => self.held.lock().push(request),
+                    FAILS if request.op != Op::Read => request.done.complete(false),
+                    _ => self.ram.submit(vec![request]),
+                }
+            }
+        }
+    }
+    /// Lets the disk go on however the test ends.
+    struct GoesOn(Arc<Told>);
+    impl Drop for GoesOn {
+        fn drop(&mut self) {
+            self.0.serve();
+        }
+    }
+    let within = |what: &'static str, is_so: &dyn Fn() -> bool| {
+        let end = time::now() + LONGEST;
+        while !is_so() {
+            check(time::now() < end, what)?;
+            sched::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    };
+
+    // Without a journal there is no transaction to be done with.
+    let mut builder = Builder::new(Options {
+        block_size: 1024,
+        blocks: 4096,
+        ..Options::default()
+    });
+    builder.journal(1024);
+    let image = builder.finish();
+    let size = image.len() as u64;
+    let ram = Arc::new(RamDisk {
+        bytes: IrqSpinLock::new(image),
+        limits: spin::Once::new(),
+        served: IrqSpinLock::new(Vec::new()),
+    });
+    let driver = Arc::new(Told {
+        ram: ram.clone(),
+        mode: AtomicUsize::new(SERVES),
+        held: IrqSpinLock::new(Vec::new()),
+    });
+    let (device, _) = ram_device_with(Vec::new(), size, |disk| {
+        disk.driver = crate::block::Backend::Hardware(driver.clone());
+    });
+    let fs = ext4fs::mount(device, String::from("ram"), false)
+        .map_err(|_| "the image did not mount read-write")?;
+    let root = fs.root();
+    let create = |name: &[u8]| {
+        root.create(name, new_node(vfs::NodeKind::Regular))
+            .map_err(|_| "creating a file failed")
+    };
+    let durable = create(b"durable")?;
+    durable
+        .write_at(vfs::WriteAt::Offset(0), &pattern(1, PAGE_SIZE))
+        .map_err(|_| "writing failed")?;
+    durable.fsync(false).map_err(|_| "fsync failed")?;
+
+    // Two threads sync a file of the transaction that the disk is held at.
+    let late = create(b"late")?;
+    driver.mode.store(HOLDS, Ordering::Release);
+    let goes_on = GoesOn(driver.clone());
+    let (synced, syncers) = (Arc::new(AtomicUsize::new(0)), Join::new());
+    let sync = |file: Arc<dyn vfs::Inode>, datasync: bool, count: &Arc<AtomicUsize>| {
+        let count = count.clone();
+        syncers.spawn(move || {
+            let result = file.fsync(datasync).map_err(|_| "a sync failed");
+            count.fetch_add(1, Ordering::AcqRel);
+            result
+        })
+    };
+    sync(late.clone(), false, &synced)?;
+    within("an fsync started no commit", &|| {
+        !driver.held.lock().is_empty()
+    })?;
+    sync(late, false, &synced)?;
+    let others = Arc::new(AtomicUsize::new(0));
+    sync(durable.clone(), true, &others)?;
+    within(
+        "an fdatasync waited for the commit of another file",
+        &|| others.load(Ordering::Acquire) == 1,
+    )?;
+    sched::sleep(Duration::from_millis(100));
+    check(
+        synced.load(Ordering::Acquire) == 0,
+        "an fsync did not wait for the commit that its file is in",
+    )?;
+    drop(goes_on);
+    syncers.wait(3)?;
+
+    // Written in place, so that there is nothing to commit for it.
+    durable
+        .write_at(vfs::WriteAt::Offset(0), &pattern(2, PAGE_SIZE))
+        .map_err(|_| "writing failed")?;
+    ram.served.lock().clear();
+    durable.fsync(true).map_err(|_| "fdatasync failed")?;
+    let served: Vec<Op> = ram.served.lock().iter().map(|&(op, ..)| op).collect();
+    check(
+        served.contains(&Op::Write) && served.last() == Some(&Op::Flush),
+        "an fdatasync did not flush the data it wrote",
+    )?;
+
+    let lost = create(b"lost")?;
+    driver.mode.store(FAILS, Ordering::Release);
+    check(
+        lost.fsync(false).is_err(),
+        "an fsync did not tell that its commit failed",
+    )?;
+    driver.serve();
+    check(
+        lost.fsync(false).is_err(),
+        "a transaction counts as durable after its commit failed",
+    )
 }
 
 /// A file unlinked while open keeps its data until the last reference
