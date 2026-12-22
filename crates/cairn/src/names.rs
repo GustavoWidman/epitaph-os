@@ -501,8 +501,12 @@ impl<D: Device> Volume<D> {
     }
 
     /// Frees every object that lost its last name in use, which a crash
-    /// left behind. Mounting alone does not, as it changes nothing.
+    /// left behind. Mounting alone does not, as it changes nothing. Call it
+    /// before any other change: a crash that left the device its power can
+    /// have left the last root and records in its cache only, and what they
+    /// set free must not be written before they are durable.
     pub fn release_orphans(&mut self) -> Result<usize> {
+        self.commit(|fs| fs.disk.flush())?;
         let orphans: Vec<u64> = self
             .tree
             .range(Key(0, ORPHAN, 0), Key(0, ORPHAN, u64::MAX))
