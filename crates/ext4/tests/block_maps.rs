@@ -226,5 +226,5 @@ fn a_map_that_loops_is_an_error() {
         rig_fs.lookup(&root, b"holes").unwrap().unwrap().ino
     };
     let cut = rig_fs.truncate(ino, 5000, rw::at(11));
-    assert_eq!(cut.map(drop), Err(Error::Corrupt("block map loop")));
+    assert_eq!(cut.map(drop), Err(Error::Corrupt("repeated block")));
 }
