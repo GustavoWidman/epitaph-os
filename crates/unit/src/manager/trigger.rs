@@ -228,19 +228,9 @@ impl<F: Files> Manager<F> {
                 Base::Boot => 0,
                 Base::Startup => self.startup.monotonic,
                 Base::Active => state.started.monotonic,
-                Base::UnitActive => match times {
-                    _ if up => continue,
-                    Some(times) if times.inactive_exit.monotonic > 0 => {
-                        times.inactive_exit.monotonic
-                    }
-                    _ => continue,
-                },
-                Base::UnitInactive => match times {
-                    Some(times) if times.inactive_enter.monotonic > 0 => {
-                        times.inactive_enter.monotonic
-                    }
-                    _ => continue,
-                },
+                Base::UnitActive if up => continue,
+                Base::UnitActive => times.map_or(0, |times| times.inactive_exit.monotonic),
+                Base::UnitInactive => times.map_or(0, |times| times.inactive_enter.monotonic),
             };
             let repeats = matches!(base, Base::UnitActive | Base::UnitInactive);
             // A unit that did not start when it was to did not enter or leave
@@ -249,6 +239,9 @@ impl<F: Files> Manager<F> {
                 true => from.max(state.last_monotonic),
                 false => from,
             };
+            if repeats && from == 0 {
+                continue;
+            }
             let at = from.saturating_add(*span);
             // What elapsed before has been dealt with, unless the timer has
             // just begun and the time passed before it did.

@@ -654,3 +654,19 @@ fn what_triggers_a_unit_waits_again_after_its_job_ends_early() {
     };
     they_wait_again(blocked(), cancel, mend);
 }
+
+#[test]
+fn a_timer_counts_from_its_last_try_if_the_unit_never_ran() {
+    for base in ["OnUnitActiveSec", "OnUnitInactiveSec"] {
+        let timer = format!("[Unit]\nDefaultDependencies=no\n[Timer]\nOnActiveSec=5\n{base}=60");
+        let service = DAEMON.replace("[Service]", "ConditionPathExists=/x\n[Service]");
+        let mut world = World::new(&[("a.timer", &timer), ("a.service", &service)]);
+        world.holds = false;
+        world.start("a.timer");
+        world.pass(100.0);
+        world.holds = true;
+        assert!(world.started.is_empty());
+        world.pass(30.0);
+        assert_eq!(world.started.len(), 1, "{base}");
+    }
+}
