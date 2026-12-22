@@ -137,7 +137,7 @@ impl Node {
         let listing = match self.kept_listing() {
             Some(listing) => listing,
             None => {
-                let _changes = self.shared.changes.lock();
+                let _changes = self.shared.changes.lock_killable()?;
                 self.listing_now()?
             }
         };
