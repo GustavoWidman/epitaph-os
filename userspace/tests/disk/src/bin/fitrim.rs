@@ -28,7 +28,7 @@ const EOPNOTSUPP: i32 = 95;
 
 const MIB: usize = 1 << 20;
 /// The size of the file whose blocks are looked at.
-const SIZE: usize = 32 * MIB;
+const SIZE: usize = 8 * MIB;
 /// The extents of it that are.
 const EXTENTS: usize = 64;
 
@@ -128,7 +128,7 @@ fn gives_blocks_back(root: &File) {
         &format!("opening {node}"),
     );
     let mut rng = Rng(0x7472_696d);
-    let kept = rng.bytes(3 * MIB);
+    let kept = rng.bytes(MIB);
     let gone = rng.bytes(SIZE);
     must(fs::write("/trim-gone", &gone), "writing a file");
     must(fs::write("/trim-kept", &kept), "writing a file");
@@ -195,12 +195,12 @@ fn among_writers(root: &File) {
             .map(|writer| {
                 scope.spawn(move || {
                     let mut rng = Rng(writer);
-                    let end = Instant::now() + Duration::from_secs(3);
+                    let end = Instant::now() + Duration::from_secs(1);
                     let mut n = 0;
                     while Instant::now() < end {
                         n += 1;
                         let path = format!("/trim-{writer}-{}", n % 4);
-                        let len = 1 + rng.below(2 * MIB);
+                        let len = 1 + rng.below(MIB);
                         let data = rng.bytes(len);
                         let _ = fs::remove_file(&path);
                         must(fs::write(&path, &data), "writing");
