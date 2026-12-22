@@ -12,5 +12,5 @@ pub use transient::{Settings, Transient};
 
 pub use dispatch::{reply, Attachment, Caller, Dispatch, ProcessId};
 pub use error::Error;
-pub(crate) use properties::View;
+pub(crate) use properties::Wanted;
 pub use properties::{Inputs, Object, Property};

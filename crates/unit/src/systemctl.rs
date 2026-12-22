@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 
 use dbus::Value;
 
-use crate::bus::{Property, View};
+use crate::bus::{Inputs, Property, Wanted};
 use crate::config::resources::Resources;
 use crate::config::{EmergencyAction, JobMode, Load};
 use crate::journal::{matches, Filter, Identity, Journal, Output};
@@ -600,44 +600,38 @@ impl Query {
         let mut reply = Reply::default();
         let mut blocks: Vec<Vec<(&'static str, String)>> = Vec::new();
         if self.patterns.is_empty() {
-            blocks.push(
-                manager
-                    .summary(View::Show)
-                    .iter()
-                    .map(|property| property.text(manager.zone()))
-                    .collect(),
-            );
+            let summary = manager.summary();
+            blocks.push(summary.iter().map(|p| p.text(manager.zone())).collect());
         }
+        let wanted = match self.options.properties.as_slice() {
+            [] => Wanted::All,
+            names => Wanted::Named(names),
+        };
         for unit in self.units(manager, &mut reply) {
-            let mut block = manager.properties(unit);
             let name = manager.name_of(unit);
-            if name.kind() == Kind::Service {
-                block.push(Property::stored(system.stored(name)).text(manager.zone()));
-            }
-            if matches!(
-                name.kind(),
-                Kind::Service | Kind::Scope | Kind::Socket | Kind::Slice
-            ) {
-                for (name, value) in system.usage(name).properties() {
-                    block.push(match value {
-                        Some(value) => Property { name, value }.text(manager.zone()),
-                        None => (name, "[not set]".into()),
-                    });
-                }
-            }
+            let usage = Property::measured(wanted).then(|| system.usage(name));
+            let inputs = Inputs {
+                environment: None,
+                usage: usage.as_ref(),
+                stored: usage.as_ref().map(|_| system.stored(name)),
+            };
+            let block = manager
+                .show_properties(unit, &inputs, wanted)
+                .iter()
+                .map(|property| property.text(manager.zone()))
+                .collect();
             blocks.push(block);
         }
-        let wanted = &self.options.properties;
         for (index, block) in blocks.iter().enumerate() {
             if index > 0 {
                 reply.out.push('\n');
             }
             for (name, value) in block {
-                if !wanted.is_empty() && !wanted.iter().any(|want| want == name) {
+                if !wanted.names(name) {
                     continue;
                 }
                 // Asked for everything, an empty property needs `--all`.
-                if value.is_empty() && wanted.is_empty() && !self.options.all {
+                if value.is_empty() && matches!(wanted, Wanted::All) && !self.options.all {
                     continue;
                 }
                 let _ = match self.options.value {
@@ -788,14 +782,19 @@ impl Query {
     fn status<F: Files>(&self, manager: &mut Manager<F>, system: &dyn System) -> Reply {
         let mut reply = Reply::default();
         if self.patterns.is_empty() {
-            let [state, failed, units, jobs] = manager
-                .summary(View::Show)
-                .map(|p| p.text(manager.zone()).1);
+            let summary = manager.summary();
+            let text = |name: &str| {
+                let property = summary.iter().find(|property| property.name == name);
+                property.map_or(String::new(), |property| property.text(manager.zone()).1)
+            };
             let _ = write!(
                 reply.out,
                 "● {}\n    State: {}\n    Units: {} loaded\n     Jobs: {} queued\n   Failed: {} units\n",
                 system.identity().hostname,
-                state, units, jobs, failed
+                text("SystemState"),
+                text("NNames"),
+                text("NJobs"),
+                text("NFailedUnits")
             );
             return reply;
         }
@@ -831,7 +830,7 @@ impl Query {
         }
         let info = manager.info(unit);
         let properties: BTreeMap<_, _> = manager
-            .show_properties(unit)
+            .show_properties(unit, &Inputs::default(), Wanted::All)
             .into_iter()
             .map(|p| (p.name, p))
             .collect();

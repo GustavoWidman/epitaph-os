@@ -35,7 +35,7 @@ pub const SEARCH_PATH: [&str; 11] = [
 const PROGRAMS: &str = ".epitaph-programs";
 
 /// The filesystem as the loader needs it.
-pub trait Files {
+pub trait Files: 'static {
     /// Drop any data that belongs to the previous search index.
     fn rescan(&mut self) {}
 

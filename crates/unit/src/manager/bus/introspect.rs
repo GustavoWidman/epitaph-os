@@ -148,8 +148,7 @@ impl<F: Files> Manager<F> {
                 for property in self.get_all(object, interface, inputs)? {
                     xml.push_str(&format!(
                         r#"<property name="{}" type="{}" access="read"/>"#,
-                        property.name,
-                        property.signature().as_str()
+                        property.name, property.kind
                     ));
                 }
             }
