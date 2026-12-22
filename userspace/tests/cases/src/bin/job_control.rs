@@ -15,6 +15,7 @@ use cases::{fail, sys};
 const SIGHUP: c_int = 1;
 const SIGINT: c_int = 2;
 const SIGQUIT: c_int = 3;
+const SIGTERM: c_int = 15;
 const SIGCONT: c_int = 18;
 const SIGSTOP: c_int = 19;
 const SIGTSTP: c_int = 20;
@@ -100,6 +101,47 @@ fn background(child: impl FnOnce() -> c_int) -> sys::Pid {
     // Whichever of the two comes first.
     let _ = call(Sys::setpgid, [pid as u64, 0]);
     pid
+}
+
+/// The foreground group ends and another session gets its number. Nothing
+/// that the terminal does reaches that one.
+fn number_again() {
+    session(|master, terminal, _| {
+        let ended = background(|| 0);
+        must(pty::set(terminal, TIOCSPGRP, ended), "TIOCSPGRP");
+        expect(sys::wait(ended), 0, "the foreground group");
+        let mut stranger = 0;
+        for _ in 0..100 {
+            let last = (ended - 1).to_string();
+            must(fs::write("/proc/sys/kernel/ns_last_pid", last), "last pid");
+            stranger = sys::spawn(|| {
+                must(call(Sys::setsid, [0; 1]), "setsid");
+                loop {
+                    // SAFETY: plain call.
+                    unsafe { sys::pause() };
+                }
+            });
+            if stranger == ended {
+                break;
+            }
+            end(stranger, SIGTERM);
+        }
+        expect(stranger, ended, "the number again");
+        let session = || call(Sys::getsid, [stranger as u64]).ok();
+        pty::expect_soon(session, Some(stranger as u64), "its session");
+
+        must(pty::write(master, b"\x03"), "^C");
+        must(control(master, TIOCSIG, SIGQUIT as u64), "TIOCSIG");
+        must(control(terminal, TIOCNOTTY, 0), "TIOCNOTTY");
+        expect(end(stranger, SIGTERM), Some(SIGTERM), "what ended it");
+    });
+}
+
+/// Sends `signal` to `child` and returns the one that ended it.
+fn end(child: sys::Pid, signal: c_int) -> Option<c_int> {
+    // SAFETY: plain call.
+    unsafe { sys::kill(child, signal) };
+    sys::term_signal(sys::wait(child))
 }
 
 /// How a process gets and loses its controlling terminal.
@@ -418,6 +460,7 @@ fn main() {
     after_exec();
     controlling();
     signals();
+    number_again();
     background_groups();
     hangups();
     long_orphaned();

@@ -33,7 +33,7 @@ pub struct Controlling {
     terminal: Option<Arc<Terminal>>,
     /// The foreground group of a terminal that hung up under a session
     /// leader. It hears when the leader ends too.
-    left: Option<Pid>,
+    left: Option<Group>,
 }
 
 /// The calling process's controlling terminal.
@@ -161,7 +161,7 @@ pub fn take(terminal: &Arc<Terminal>, file: &OpenFile, steal: bool) -> Result<()
 
 /// Makes the terminal control no session, and returns the foreground group
 /// it had.
-pub fn release(terminal: &Terminal) -> Option<Pid> {
+pub fn release(terminal: &Terminal) -> Option<Group> {
     let (foreground, lost) = {
         let _relations = RELATIONS.lock();
         let (session, foreground) = {
@@ -286,8 +286,9 @@ pub fn process_ends(process: &Arc<Process>, children: &[Arc<Process>]) {
             stopped |= member.group().pgid == pgid && matches!(member.life(), Life::Stopped(_));
         });
         if stopped && signal::orphaned_without(pgid, process) {
-            signal_group(Some(pgid), Signal::SIGHUP);
-            signal_group(Some(pgid), Signal::SIGCONT);
+            let orphans = Some(Group { pgid, ..group });
+            signal_group(orphans, Signal::SIGHUP);
+            signal_group(orphans, Signal::SIGCONT);
         }
     }
 }
@@ -304,9 +305,9 @@ pub fn check_foreground(terminal: &Arc<Terminal>, job_signal: Signal) -> Result<
     }
     let current = process::current();
     let process = current.process();
-    let pgid = process.group().pgid;
+    let group = process.group();
     let foreground = terminal.state.lock().foreground();
-    if foreground.is_none_or(|foreground| foreground == pgid) {
+    if foreground.is_none_or(|foreground| foreground == group) {
         return Ok(());
     }
     let blocked = current
@@ -319,10 +320,10 @@ pub fn check_foreground(terminal: &Arc<Terminal>, job_signal: Signal) -> Result<
             _ => Ok(()),
         };
     }
-    if signal::orphaned(pgid) {
+    if signal::orphaned(group.pgid) {
         return Err(Errno::EIO);
     }
-    signal_group(Some(pgid), job_signal);
+    signal_group(Some(group), job_signal);
     Err(signal::interrupted(Restart::Sys))
 }
 

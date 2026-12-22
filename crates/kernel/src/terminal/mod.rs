@@ -37,7 +37,7 @@ use crate::{
     process::{
         self,
         signal::{self, Restart, SI_KERNEL},
-        Pid,
+        Group, Pid,
     },
     sched,
     sync::{IrqSpinLock, IrqSpinLockGuard},
@@ -111,8 +111,11 @@ struct State {
 
 impl State {
     /// The process group the keys and a change of size signal.
-    fn foreground(&self) -> Option<Pid> {
-        self.session.and(self.tty.foreground_group())
+    fn foreground(&self) -> Option<Group> {
+        Some(Group {
+            pgid: self.tty.foreground_group()?,
+            sid: self.session?,
+        })
     }
 
     /// Whether a master has something to read.
@@ -168,7 +171,8 @@ impl Terminal {
 
     /// The device number and the foreground process group, 0 for none.
     pub fn dev_and_foreground(&self) -> (Dev, Pid) {
-        (self.dev, self.state.lock().foreground().unwrap_or(0))
+        let foreground = self.state.lock().foreground();
+        (self.dev, foreground.map_or(0, |group| group.pgid))
     }
 
     /// The state, which knows how much of the output the line has sent.
@@ -275,11 +279,20 @@ impl Terminal {
     }
 }
 
-/// Sends `signal` from a terminal to a process group.
-fn signal_group(group: Option<Pid>, signal: Signal) {
-    if let Some(pgid) = group {
-        let _ = signal::send_group(pgid, Some(signal::info(signal, SI_KERNEL).into()), false);
-    }
+/// Sends `signal` from a terminal to a process group. Once a group has ended,
+/// its number may name another one. The session, whose leader is there as
+/// long as a terminal names it, keeps the signal from other sessions. A new
+/// group of the same session may get it. That does no harm, as the terminal
+/// is that session's own.
+fn signal_group(group: Option<Group>, signal: Signal) {
+    let Some(group) = group else {
+        return;
+    };
+    process::for_each(|process| {
+        if process.group() == group {
+            let _ = signal::send_process(process, signal::info(signal, SI_KERNEL));
+        }
+    });
 }
 
 /// A terminal as the programs on it have it open: `/dev/console`,
@@ -527,7 +540,7 @@ impl Terminal {
             Ioctl::TIOCGPGRP => {
                 // No foreground group reads as 0.
                 let group = self.state.lock().foreground();
-                uaccess::write(arg, &group.map_or(0, process::shown))?;
+                uaccess::write(arg, &group.map_or(0, |group| process::shown(group.pgid)))?;
             }
             Ioctl::TIOCSPGRP => job::set_foreground(self, arg)?,
             Ioctl::TIOCSCTTY => job::take(self, file, arg == 1)?,
