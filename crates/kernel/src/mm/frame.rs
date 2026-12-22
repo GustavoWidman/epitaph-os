@@ -225,7 +225,8 @@ struct FreeLists {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Purpose {
     Kernel,
-    /// What a file, a pipe or a socket holds.
+    /// What a file, a pipe or a socket holds, and the stack of a program's
+    /// thread, so that programs that only start others leave some, too.
     Contents,
     /// Memory of a program.
     Program,
