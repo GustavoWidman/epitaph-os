@@ -65,6 +65,8 @@ pub fn execve(
     // Before the program has its privileges, as its children may have been
     // made to end with any signal.
     process.execs.fetch_add(1, Ordering::Release);
+    // The parent hears of the end of a program as of any.
+    process.family.lock().exit_signal = (!process.autoreap).then_some(Signal::SIGCHLD);
     let old = thread.cred();
     let gained = old.changes_identity(&cred);
     // Another thread may have spread its filter to this one, and
