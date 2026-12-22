@@ -974,9 +974,11 @@ impl Boot<'_> {
         }
     }
 
-    /// Whether it reports tests that only the guest knows of.
+    /// Whether it reports tests that only the guest knows of. A script with
+    /// options of its own checks what its boot reports.
     pub(crate) fn reports_unknown(&self) -> bool {
         matches!(self.kind, BootKind::Image(Image::Ktest))
+            && self.scripts.iter().all(|script| script.options.is_none())
     }
 }
 
