@@ -28,6 +28,14 @@ The timer interrupt resets the machine, so a hung PID 1 or a CPU that never leav
 
 A panic on such a boot resets the machine after 5 seconds, unless `panic=` says otherwise.
 
+### The watchdog
+
+Once a number of seconds is written to `/proc/sys/kernel/epitaph_watchdog`, the machine resets that long after, as at the end of a trial, unless a number is written again before. The file holds the seconds that are left. A 0 turns the watchdog off, as it is at first. To write it takes `CAP_SYS_ADMIN` outside every user namespace, and a machine that is told to turn off or halt drops both deadlines at the last step, so it stays down even if the firmware cannot switch it off.
+
+With `epitaph.watchdog=SECONDS` on the command line [PID 1](architecture.md#the-service-manager) writes that number five times as often as it has to, from its main loop, so a hang of the kernel or of PID 1 ends in a reset. On a boot on trial it begins once the boot is confirmed. While units stop it goes on. After that, twice the seconds are left for the end of the last processes, the sync and the unmounts, and nothing renews them, so a disk that no longer answers does not keep the machine from its restart.
+
+The clock of a virtual machine that was paused, migrated or resumed from a snapshot may jump past the deadline before PID 1 gets to run. The first look at the time that finds the deadline over therefore grants 30 seconds more, and only one after those resets the machine.
+
 ## Root filesystem and PID 1
 
 The kernel looks for an executable `rdinit=` path in the initramfs, then for `/init`. If it finds one, that program runs as PID 1 and decides what to mount. The disk initramfs uses this path for machines that need modules or have to wait for a device.
