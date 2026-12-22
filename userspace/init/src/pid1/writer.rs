@@ -17,6 +17,7 @@ use unit::value::{Exit, MSEC, SEC};
 
 use super::{Init, Source};
 use crate::sys::{self, Epoll};
+use crate::wire::WRITER_FAILED;
 
 const FIRST_DELAY: u64 = 100 * MSEC;
 const LAST_DELAY: u64 = 30 * SEC;
@@ -97,6 +98,10 @@ pub(super) struct Supervisor {
     pid: Option<Pid>,
     token: Option<u64>,
     ready: bool,
+    /// The last writer failed and none has been ready since.
+    pub failed: bool,
+    /// Whether [`WRITER_FAILED`] says so.
+    marked: bool,
     writable: bool,
     watching: bool,
     policy: Option<Admission>,
@@ -120,6 +125,8 @@ impl Supervisor {
             pid: None,
             token: None,
             ready: false,
+            failed: false,
+            marked: false,
             writable: false,
             watching: false,
             policy: None,
@@ -130,6 +137,20 @@ impl Supervisor {
             last_exit: 0,
             notice: Notice::default(),
             room: 0,
+        }
+    }
+
+    /// Tells the tools, which cannot ask, when the writer has failed.
+    fn mark_failure(&mut self) {
+        if self.failed != self.marked {
+            // A later turn tries again to write what could not be written.
+            self.marked = match self.failed {
+                true => std::fs::File::create(WRITER_FAILED).is_ok(),
+                false => {
+                    let _ = std::fs::remove_file(WRITER_FAILED);
+                    false
+                }
+            };
         }
     }
 
@@ -176,6 +197,7 @@ impl Supervisor {
         self.queue.disconnect();
         self.pid = None;
         self.ready = false;
+        self.failed = true;
         self.restart = now.saturating_add(self.delay);
         self.delay = (self.delay * 2).min(LAST_DELAY);
     }
@@ -186,6 +208,7 @@ impl Supervisor {
         self.cancel_inputs();
         self.queue.disconnect();
         self.ready = false;
+        self.failed = true;
         self.token = None;
         // Keep the PID until waitpid confirms exit. In particular a
         // stuck filesystem must never acquire a second live writer.
@@ -214,6 +237,7 @@ impl Supervisor {
             match Response::parse(bytes)? {
                 Response::Ready(policy) if !self.ready => {
                     self.ready = true;
+                    self.failed = false;
                     self.queue.configure(policy);
                     self.policy = Some(policy);
                     updates.config = Some(policy);
@@ -329,6 +353,13 @@ impl Supervisor {
 
 impl Init {
     pub(super) fn drive_writer(&mut self) {
+        self.step_writer();
+        if let Some(writer) = &mut self.log.writer {
+            writer.mark_failure();
+        }
+    }
+
+    fn step_writer(&mut self) {
         let Some(writer) = self.log.writer.as_mut() else {
             return;
         };
