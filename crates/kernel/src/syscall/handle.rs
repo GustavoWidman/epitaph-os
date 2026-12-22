@@ -154,8 +154,8 @@ pub fn open_by_handle_at(
         })
     };
     let flags = OpenFlags::decode(personality, flags);
-    let names_pidfds = mount_fd == PIDFS_ROOT
-        || mount_fd >= 0 && process::file(mount_fd)?.ops_as::<PidFd>().is_some();
+    let names_pidfds =
+        mount_fd == PIDFS_ROOT || mount_fd >= 0 && process::file(mount_fd)?.is_ops::<PidFd>();
     if names_pidfds {
         if flags.intersects(!PIDFD_FLAGS) {
             return Err(Errno::EINVAL);

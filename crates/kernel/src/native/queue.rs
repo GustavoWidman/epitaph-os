@@ -198,7 +198,7 @@ pub fn attach(queue_fd: i32, fd: i32, how: u32) -> Result<u64, Errno> {
         }
         WATCH => {
             // One that may lead back here would never go away.
-            if file.ops_as::<Queue>().is_some() || file.ops_as::<Epoll>().is_some() {
+            if file.is_ops::<Queue>() || file.is_ops::<Epoll>() {
                 return Err(Errno::EINVAL);
             }
             What::Watched {

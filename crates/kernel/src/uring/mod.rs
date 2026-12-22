@@ -464,7 +464,7 @@ impl RingFile {
 
 /// Whether `file` is a ring, which no other ring and no socket may hold.
 pub fn is_ring(file: &OpenFile) -> bool {
-    file.ops_as::<RingFile>().is_some()
+    file.is_ops::<RingFile>()
 }
 
 impl FileOps for RingFile {
