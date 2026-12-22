@@ -131,6 +131,22 @@ impl Parser<'_> {
         }
     }
 
+    /// Take `++` or `--` in front of a name. In front of anything else
+    /// Bash reads the first sign alone, so --5 is 5.
+    fn step(&mut self) -> Option<&'static str> {
+        let before = self.rest;
+        let op = ["++", "--"].into_iter().find(|op| self.take(op))?;
+        if self
+            .rest
+            .trim_start()
+            .starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '$')
+        {
+            return Some(op);
+        }
+        self.rest = before;
+        None
+    }
+
     fn assign(&mut self, key: &str, n: i64) {
         self.changes.push((key.into(), n));
     }
@@ -142,9 +158,9 @@ impl Parser<'_> {
         *self.budget -= 1;
         self.rest = self.rest.trim_start();
         let mut name = None;
-        let prefix = ["++", "--", "+", "-", "!", "~"]
-            .into_iter()
-            .find(|s| self.take(s));
+        let prefix = self
+            .step()
+            .or_else(|| ["+", "-", "!", "~"].into_iter().find(|s| self.take(s)));
         let mut n = if let Some(op @ ("+" | "-" | "!" | "~")) = prefix {
             let x = self.expr(16, depth + 1, active)?;
             match op {
@@ -211,7 +227,7 @@ impl Parser<'_> {
                 return Err("invalid variable");
             }
         };
-        let post = if prefix.is_none() {
+        let post = if prefix.is_none() && name.is_some() {
             ["++", "--"].into_iter().find(|s| self.take(s))
         } else {
             None
@@ -224,7 +240,13 @@ impl Parser<'_> {
             }
             if post.is_none() {
                 n = next;
+                if ["++", "--"].into_iter().any(|s| self.take(s)) {
+                    return Err("assignment requires lvalue");
+                }
             }
+        }
+        if self.step().is_some() {
+            return Err("unexpected token");
         }
         loop {
             self.rest = self.rest.trim_start();
@@ -314,6 +336,54 @@ mod tests {
         }
         for text in ["08", "1/0", "bad[0]", "1 +"] {
             assert!(evaluate(text, &|_| String::new(), &mut changes).is_err());
+        }
+    }
+
+    /// Two signs step a variable only next to its name.
+    #[test]
+    fn two_signs() {
+        let run = |text: &str| {
+            let mut changes = vec![("n".to_owned(), 3)];
+            let result = evaluate(text, &|_| String::new(), &mut changes);
+            result.map(|value| (value, changes.last().unwrap().1))
+        };
+        for (text, value, n) in [
+            ("5--1", 6, 3),
+            ("5++1", 6, 3),
+            ("5 -- 1", 6, 3),
+            ("5---1", 4, 3),
+            ("5---n", 3, 2),
+            ("5++ +n", 8, 3),
+            ("5*--3", 15, 3),
+            ("5*--n", 10, 2),
+            ("0x5--1", 6, 3),
+            ("2**--1", 2, 3),
+            ("1?--5:2", 5, 3),
+            ("--5", 5, 3),
+            ("-- 5", 5, 3),
+            ("---5", -5, 3),
+            ("+-+5", -5, 3),
+            ("!--5", 0, 3),
+            ("--(n)", 3, 3),
+            ("(n)--1", 4, 3),
+            ("(--n)", 2, 2),
+            ("-- n", 2, 2),
+            ("---n", -2, 2),
+            ("+++n", 4, 4),
+            ("++-n", -3, 3),
+            ("-n--", -3, 2),
+            ("n---1", 2, 2),
+            ("n----1", 4, 2),
+            ("n+++n", 7, 4),
+            ("n--- --n", 2, 1),
+        ] {
+            assert_eq!(run(text), Ok((value, n)), "{text}");
+        }
+        for text in [
+            "5--n", "5 -- n", "5++", "(n)--n", "(n)++", "n--1", "n--n", "++n++", "--n--5",
+            "++n+++n", "1--n--", "--5--", "--@",
+        ] {
+            assert!(run(text).is_err(), "{text}");
         }
     }
 }
