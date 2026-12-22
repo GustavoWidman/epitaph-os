@@ -599,6 +599,28 @@ fn what_is_unknown_or_has_no_effect_is_said() {
 }
 
 #[test]
+fn a_socket_buffer_that_is_no_size_is_said_and_changes_nothing() {
+    for key in ["ReceiveBuffer", "SendBuffer"] {
+        for bad in ["loud", "1Q", "-1", "infinity", ""] {
+            let text = format!("[Socket]\nListenStream=/run/a\n{key}=64K\n{key}={bad}\n");
+            let unit = Tree::units(&[("a.socket", &text)]).load("a.socket");
+            let Body::Socket(socket) = &unit.body else {
+                panic!("not a socket");
+            };
+            let size = match key {
+                "ReceiveBuffer" => socket.receive_buffer,
+                _ => socket.send_buffer,
+            };
+            assert_eq!(size, Some(64 << 10), "{key}={bad}");
+            assert_eq!(unit.notices.len(), 1, "{key}={bad}");
+            let notice = &unit.notices[0];
+            assert_eq!((notice.key.as_str(), notice.line), (key, 4));
+            assert_eq!(notice.kind, NoticeKind::Invalid);
+        }
+    }
+}
+
+#[test]
 fn skipping_pressure_watches_needs_no_controller() {
     for resource in ["Memory", "CPU", "IO"] {
         let key = format!("{resource}PressureWatch");
