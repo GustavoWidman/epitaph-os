@@ -5,7 +5,8 @@
 //! switches to a kernel thread keeps the root it had (the kernel thread
 //! never touches user addresses), so switching back to the same address
 //! space costs nothing; it stays a target of that root's shootdowns
-//! meanwhile.
+//! meanwhile. It also stays one while it switches to another root, until it
+//! has left the old one: see [`CpuTlb::switch`].
 //!
 //! The entries of an address space carry its tag, so a CPU keeps them while
 //! it runs another one. A root knows on which CPUs they are current: there,
@@ -137,16 +138,15 @@ impl Root {
         let interrupts = CurrentArch::cpu().disable_interrupts();
         let cpu = percpu::this();
         if cpu.tlb.active_root.load(Ordering::Relaxed) != self.table.as_u64() {
-            // A shootdown that does not see this record has made the entries
-            // stale before the next line looks.
-            cpu.tlb
-                .active_root
-                .store(self.table.as_u64(), Ordering::SeqCst);
-            let me = 1 << cpu.id;
-            let current = self.current.fetch_or(me, Ordering::SeqCst) & me != 0;
-            fence(Ordering::SeqCst);
-            let keep = current && self.tag != 0;
-            CurrentArch::switch_user_root(Some(self.table), self.tag, keep);
+            cpu.tlb.switch(self.table.as_u64(), || {
+                // A shootdown that does not see this CPU's record has made
+                // the entries stale before the next line looks.
+                let me = 1 << cpu.id;
+                let current = self.current.fetch_or(me, Ordering::SeqCst) & me != 0;
+                fence(Ordering::SeqCst);
+                let keep = current && self.tag != 0;
+                CurrentArch::switch_user_root(Some(self.table), self.tag, keep);
+            });
         }
         CurrentArch::cpu().restore_interrupts(interrupts);
     }
@@ -163,6 +163,8 @@ impl Root {
 pub struct CpuTlb {
     /// The user root this CPU translates through, or 0 for none.
     active_root: AtomicU64,
+    /// The user root this CPU is about to leave, or 0 for none.
+    leaving_root: AtomicU64,
     /// Bit `n` is set while CPU `n` has a request in `slots[n]`.
     pending: AtomicU64,
     slots: [AtomicPtr<Request<'static>>; MAX_CPUS],
@@ -172,6 +174,7 @@ impl CpuTlb {
     pub const fn new() -> Self {
         Self {
             active_root: AtomicU64::new(0),
+            leaving_root: AtomicU64::new(0),
             pending: AtomicU64::new(0),
             slots: [const { AtomicPtr::new(null_mut()) }; MAX_CPUS],
         }
@@ -187,6 +190,61 @@ impl CpuTlb {
 
     fn translates_through(&self, root: &Root) -> bool {
         self.active_root.load(Ordering::SeqCst) == root.table.as_u64()
+    }
+
+    /// Whether the CPU may still walk the tables of `root`: it translates
+    /// through it, or has not left it yet. Looks in the order in which
+    /// [`CpuTlb::switch`] writes, so that one that has a new root and is not
+    /// leaving this one is done with it.
+    fn may_walk(&self, root: &Root) -> bool {
+        self.translates_through(root)
+            || self.leaving_root.load(Ordering::Acquire) == root.table.as_u64()
+    }
+
+    /// Has `switch` make this CPU, whose interrupts are masked, translate
+    /// through the user root `to`, or 0 for none. Until that is done the CPU
+    /// walks the tables of the old root, so it says that it is leaving that
+    /// one before it names the new one, and stops saying so after. A request
+    /// that comes in between is served once interrupts are back on.
+    #[inline]
+    fn switch(&self, to: u64, switch: impl FnOnce()) {
+        let from = self.active_root.load(Ordering::Relaxed);
+        self.leaving_root.store(from, Ordering::Relaxed);
+        self.active_root.store(to, Ordering::SeqCst);
+        #[cfg(feature = "ktest")]
+        pause::between();
+        switch();
+        self.leaving_root.store(0, Ordering::Release);
+    }
+}
+
+/// Holds a CPU between the two steps of [`CpuTlb::switch`], for a test.
+#[cfg(feature = "ktest")]
+pub(crate) mod pause {
+    use core::{
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+        time::Duration,
+    };
+
+    use crate::{percpu, time};
+
+    pub const LENGTH: Duration = Duration::from_millis(20);
+    /// The CPU to hold once, plus one.
+    pub static CPU: AtomicUsize = AtomicUsize::new(0);
+    pub static IS_HELD: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn between() {
+        let me = percpu::this().id + 1;
+        if CPU.load(Ordering::Relaxed) != me {
+            return;
+        }
+        CPU.store(0, Ordering::Relaxed);
+        IS_HELD.store(true, Ordering::SeqCst);
+        let until = time::now() + LENGTH;
+        while time::now() < until {
+            core::hint::spin_loop();
+        }
+        IS_HELD.store(false, Ordering::SeqCst);
     }
 }
 
@@ -261,8 +319,8 @@ enum Action {
 /// Leaves no user address mapped on this CPU.
 pub fn deactivate() {
     let interrupts = CurrentArch::cpu().disable_interrupts();
-    percpu::this().tlb.active_root.store(0, Ordering::SeqCst);
-    CurrentArch::switch_user_root(None, 0, false);
+    let tlb = &percpu::this().tlb;
+    tlb.switch(0, || CurrentArch::switch_user_root(None, 0, false));
     CurrentArch::cpu().restore_interrupts(interrupts);
 }
 
@@ -337,7 +395,7 @@ pub fn flush_grant(root: &Root, virt: VirtAddr) {
 }
 
 /// Every other CPU that has to carry out `action` for `scope`. Those that
-/// do not translate through a user root lose their claim that its entries
+/// do not walk the tables of a user root lose their claim that its entries
 /// are current, unless the entries stay as they are.
 fn targets(scope: Scope, action: Action) -> u64 {
     let others = percpu::online().0 & !(1 << percpu::this().id);
@@ -347,7 +405,7 @@ fn targets(scope: Scope, action: Action) -> u64 {
     let translating = || {
         percpu::CpuSet(others)
             .iter()
-            .filter(|&cpu| percpu::get(cpu).is_some_and(|cpu| cpu.tlb.translates_through(root)))
+            .filter(|&cpu| percpu::get(cpu).is_some_and(|cpu| cpu.tlb.may_walk(root)))
             .fold(0, |cpus, cpu| cpus | 1 << cpu)
     };
     let active = translating();

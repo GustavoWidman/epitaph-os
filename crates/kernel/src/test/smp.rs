@@ -44,6 +44,7 @@ pub(super) const TESTS: &[Test] = &[
     ("split_lock", split_lock),
     ("tlb_shootdown", tlb_shootdown),
     ("barrier_waits", barrier_waits),
+    ("root_in_use", root_in_use),
     ("own_value", own_value),
     ("work_stealing", work_stealing),
     ("interrupt_stack", interrupt_stack),
@@ -321,6 +322,43 @@ fn barrier_waits() -> TestResult {
             !inside || seen == others.len(),
             "a barrier did not wait for a CPU in its scope",
         )?;
+    }
+    Ok(())
+}
+
+/// A root is not let go of while a CPU is on its way from it to another one,
+/// or to none.
+fn root_in_use() -> TestResult {
+    let new_root = || {
+        let space = AddressSpace::new().map_err(|_| "no address space")?;
+        Ok::<_, &'static str>((space.root().clone(), space))
+    };
+    for to_none in [false, true] {
+        // This thread may have moved when it last waited.
+        let me = percpu::this().id;
+        let Some(other) = percpu::online().iter().find(|&cpu| cpu != me) else {
+            return Ok(());
+        };
+        let ((old, mut old_space), (new, _new_space)) = (new_root()?, new_root()?);
+        let join = Join::new();
+        join.spawn_on(only(other), move || {
+            let interrupts = CurrentArch::cpu().disable_interrupts();
+            old.activate();
+            tlb::pause::CPU.store(other + 1, Ordering::SeqCst);
+            match to_none {
+                true => tlb::deactivate(),
+                false => new.activate(),
+            }
+            tlb::deactivate();
+            CurrentArch::cpu().restore_interrupts(interrupts);
+            Ok(())
+        })?;
+        let began = spin_until(|| tlb::pause::IS_HELD.load(Ordering::SeqCst));
+        drop(old_space.clear());
+        let is_held = tlb::pause::IS_HELD.load(Ordering::SeqCst);
+        join.wait(1)?;
+        check(began, "the other CPU did not switch")?;
+        check(!is_held, "a root was let go of before a CPU had left it")?;
     }
     Ok(())
 }
