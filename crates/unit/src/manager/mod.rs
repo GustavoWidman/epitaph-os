@@ -7,6 +7,7 @@
 //! [`Manager::deadline`] is when the next call is due at the latest.
 
 pub mod bus;
+mod collect;
 mod device;
 mod environment;
 mod job;
@@ -706,6 +707,8 @@ pub struct Manager<F> {
     jobs: BTreeMap<JobId, Job>,
     references: HashMap<(UnitId, u64), u32>,
     transient: BTreeSet<UnitId>,
+    /// Units that may have nothing left to be kept for.
+    suspects: BTreeSet<UnitId>,
     /// Units taken out of the graph whose slots are not free yet.
     retired: Vec<UnitId>,
     last_job: JobId,
@@ -738,6 +741,7 @@ impl<F: Files> Manager<F> {
             jobs: BTreeMap::new(),
             references: HashMap::new(),
             transient: BTreeSet::new(),
+            suspects: BTreeSet::new(),
             retired: Vec::new(),
             last_job: 0,
             clock,
@@ -782,7 +786,7 @@ impl<F: Files> Manager<F> {
                 None => {}
             }
         }
-        self.collect_transient();
+        self.collect();
         let actions = std::mem::take(&mut self.actions);
         for action in &actions {
             if let Action::UnitChanged(unit) = action {
@@ -1082,23 +1086,6 @@ impl<F: Files> Manager<F> {
         self.actions.push(Action::UnitNew(self.name(id)));
         self.report_load(id);
         id
-    }
-
-    /// Takes a finished instance out of the graph. Its slot stays until
-    /// everything that this event asks for is done.
-    fn forget(&mut self, unit: UnitId) {
-        self.references.retain(|&(id, _), _| id != unit);
-        for (dep, others) in std::mem::take(&mut self.units[unit].edges) {
-            for other in others {
-                if let Some(edges) = self.units[other].edges.get_mut(&dep.inverse()) {
-                    edges.retain(|edge| *edge != unit);
-                    self.unit_changed(other);
-                }
-            }
-        }
-        self.actions.push(Action::UnitRemoved(self.name(unit)));
-        self.names.retain(|_, known| *known != unit);
-        self.retired.push(unit);
     }
 
     fn read(&self, name: &Name) -> Unit {

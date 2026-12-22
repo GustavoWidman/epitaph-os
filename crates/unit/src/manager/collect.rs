@@ -1,0 +1,169 @@
+//! Which units the manager stops knowing. systemd keeps a unit that runs,
+//! that has a job or a client's reference, or that another it keeps depends
+//! on. Here that goes for transient units, for those that were loaded only
+//! because somebody asked about them, and for what these depend on. Others
+//! stay once they are loaded, with what there is to say about how they ended.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use super::{Action, Active, Manager, State, UnitId};
+use crate::config::Body;
+use crate::load::Files;
+use crate::name::Name;
+
+impl<F: Files> Manager<F> {
+    /// The unit called `name`, to look at. If nothing else needs it, it is
+    /// gone after the next event.
+    pub fn ask(&mut self, name: &Name) -> UnitId {
+        let before = self.actions.len();
+        let unit = self.look_up(name);
+        // What it depends on was loaded with it.
+        for action in &self.actions[before..] {
+            if let Action::UnitNew(name) = action {
+                self.suspects.extend(self.names.get(name));
+            }
+        }
+        unit
+    }
+
+    /// Whether nothing happens with a unit and nobody holds on to it.
+    fn is_idle(&self, unit: UnitId) -> bool {
+        let entry = &self.units[unit];
+        let ended = match self.active(unit) {
+            Active::Inactive => true,
+            Active::Failed => entry.unit.collect_failed,
+            _ => false,
+        };
+        let holds_descriptors = matches!(
+            (&entry.unit.body, &entry.state),
+            (Body::Service(service), State::Service(_)) if service.fd_store_preserve
+        );
+        ended && entry.job.is_none() && entry.nop_job.is_none() && !holds_descriptors
+    }
+
+    /// Whether `unit` says that it depends on `other`. Edges also come from
+    /// the other side.
+    fn declares(&self, unit: UnitId, other: UnitId) -> bool {
+        let is_other = |name: &Name| self.find(name) == Some(other);
+        let wants = (self.devices.get(self.name_of(unit))).map_or(&[][..], |device| &device.wants);
+        self.config(unit).deps.values().flatten().any(is_other) || wants.iter().any(is_other)
+    }
+
+    /// Of `idle`, those that no other unit depends on. A circle of them does
+    /// not keep itself.
+    fn unneeded(&self, mut idle: BTreeSet<UnitId>) -> BTreeSet<UnitId> {
+        let is_needed = |&unit: &UnitId| {
+            let mut others = self.units[unit].edges.values().flatten();
+            others.any(|&other| !idle.contains(&other) && self.declares(other, unit))
+        };
+        let mut needed: Vec<UnitId> = idle.iter().copied().filter(is_needed).collect();
+        while let Some(unit) = needed.pop() {
+            if idle.remove(&unit) {
+                let others = self.units[unit].edges.values().flatten();
+                needed.extend(
+                    others.filter(|other| idle.contains(other) && self.declares(unit, **other)),
+                );
+            }
+        }
+        idle
+    }
+
+    pub(super) fn collect(&mut self) {
+        // One that ended keeps its state for a client's reference, but not
+        // the pipes of whoever started it.
+        for &id in &self.transient {
+            let active = self.active(id);
+            let entry = &mut self.units[id];
+            if entry.job.is_none() && entry.nop_job.is_none() && active.is_down() {
+                if let State::Service(service) = &mut entry.state {
+                    service.streams = Default::default();
+                }
+            }
+        }
+        loop {
+            let suspects = std::mem::take(&mut self.suspects);
+            let (mut idle, busy): (BTreeSet<UnitId>, BTreeSet<UnitId>) = suspects
+                .into_iter()
+                .filter(|&unit| self.units.get(unit).is_some())
+                .partition(|&unit| self.is_idle(unit));
+            // Those are looked at again until they have ended.
+            self.suspects = busy;
+            let transient = self.transient.iter().copied();
+            idle.extend(transient.filter(|&unit| self.is_idle(unit)));
+            for (unit, _) in self.references.keys() {
+                idle.remove(unit);
+            }
+            let gone = self.unneeded(idle);
+            if gone.is_empty() {
+                return;
+            }
+            for &unit in &gone {
+                if self.transient.remove(&unit) {
+                    self.actions.push(Action::RemoveTransient(self.name(unit)));
+                }
+            }
+            self.forget(&gone);
+        }
+    }
+
+    /// Takes units out of the graph. Their slots stay until everything that
+    /// this event asks for is done.
+    pub(super) fn forget(&mut self, gone: &BTreeSet<UnitId>) {
+        self.references.retain(|(unit, _), _| !gone.contains(unit));
+        let mut others = BTreeSet::new();
+        for &unit in gone {
+            // What only they needed goes with them.
+            for name in self.units[unit].unit.deps.values().flatten() {
+                self.suspects.extend(self.names.get(name));
+            }
+            let edges = std::mem::take(&mut self.units[unit].edges);
+            others.extend(edges.into_values().flatten());
+        }
+        for &unit in gone {
+            others.remove(&unit);
+            self.suspects.remove(&unit);
+            self.actions.push(Action::UnitRemoved(self.name(unit)));
+        }
+        for unit in others {
+            for edges in self.units[unit].edges.values_mut() {
+                edges.retain(|edge| !gone.contains(edge));
+            }
+            self.unit_changed(unit);
+        }
+        self.names.retain(|_, known| !gone.contains(known));
+        self.retired.extend(gone);
+        self.hush(gone);
+    }
+
+    /// Says nothing of units that came and went before anybody heard of them.
+    fn hush(&mut self, gone: &BTreeSet<UnitId>) {
+        let names: HashSet<Name> = gone.iter().map(|&unit| self.name(unit)).collect();
+        let mut came: HashMap<Name, usize> = HashMap::new();
+        for (at, action) in self.actions.iter().enumerate() {
+            match action {
+                Action::UnitNew(name) if names.contains(name) => {
+                    came.insert(name.clone(), at);
+                }
+                _ => {}
+            }
+        }
+        if came.is_empty() {
+            return;
+        }
+        let units: HashSet<UnitId> = (gone.iter().copied())
+            .filter(|&unit| came.contains_key(self.name_of(unit)))
+            .collect();
+        let mut at = 0;
+        self.actions.retain(|action| {
+            let place = at;
+            at += 1;
+            match action {
+                Action::UnitNew(name) | Action::UnitRemoved(name) => {
+                    came.get(name).is_none_or(|&came| place < came)
+                }
+                Action::UnitChanged(unit) => !units.contains(unit),
+                _ => true,
+            }
+        });
+    }
+}

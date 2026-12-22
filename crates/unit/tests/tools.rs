@@ -11,7 +11,7 @@ use unit::journal::{
     Output, Record, Sender, SourceTime, StreamHeader, Transport, LINE_MAX,
 };
 use unit::journalctl::Reading;
-use unit::manager::{Clock, Event, JobResult, Pid, Request};
+use unit::manager::{Action, Clock, Event, JobResult, Pid, Request};
 use unit::name::Name;
 use unit::systemctl::{self, Call, Reply, System, Usage};
 use unit::tmpfiles::{self, path_matches, Kind, Scope};
@@ -1345,4 +1345,48 @@ fn numeric_journal_fields_use_only_their_own_digits() {
     ] {
         assert!(encoded.iter().any(|value| value == field.as_bytes()));
     }
+}
+
+#[test]
+fn units_that_somebody_only_asks_about_are_not_kept() {
+    let mut world = world(&[
+        (
+            "idle@.service",
+            "Wants=side@%i.service\n[Service]\nExecStart=/daemon",
+        ),
+        (
+            "up.service",
+            "Wants=missing.service\n[Service]\nExecStart=/daemon",
+        ),
+    ]);
+    world.start("up.service");
+    let names = |world: &World| -> Vec<String> {
+        let list = world.manager.list();
+        list.iter().map(|info| info.name.to_string()).collect()
+    };
+    let before = names(&world);
+    assert!(before.contains(&"missing.service".to_string()));
+    for round in 0..100 {
+        for line in [
+            format!("status idle@{round}.service nobody{round}.service"),
+            format!("show -p Id dev-nothing{round}.device x{round}.mount y{round}.slice"),
+            format!("is-active z{round}.socket z{round}.timer z{round}.path"),
+            format!("list-dependencies idle@{round}.service"),
+            "cat up.service missing.service".to_string(),
+        ] {
+            ask(&mut world, &line);
+            let actions = world.manager.handle(world.clock, Event::Tick);
+            assert_eq!(names(&world), before, "{line}");
+            let told = actions
+                .iter()
+                .find(|action| matches!(action, Action::UnitNew(_) | Action::UnitRemoved(_)));
+            assert!(told.is_none(), "{line}: {told:?}");
+        }
+    }
+    assert_eq!(world.state("up.service"), "active (running)");
+    // Those that something is done with are kept as before.
+    ask(&mut world, "status idle@a.service");
+    world.start("idle@a.service");
+    assert_eq!(world.state("idle@a.service"), "active (running)");
+    assert!(names(&world).contains(&"side@a.service".to_string()));
 }
