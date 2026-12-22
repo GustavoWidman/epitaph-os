@@ -119,7 +119,10 @@ pub(crate) fn build_test_initramfs(
 
 /// The initramfs of the `services` boot. Its `/init` is the service manager,
 /// and `units` are in `/etc/systemd/system`. `programs` are in
-/// `/usr/lib/epitaph`, the runner among them, and `tests` in `/tests`.
+/// `/usr/lib/epitaph`, the runner among them, and `tests` in `/tests`. Both
+/// kernels boot it: the tests load `linux_modules`, which are as in
+/// [`build_test_initramfs`], where they need them.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_services_initramfs(
     target: Target,
     deadline: Duration,
@@ -128,12 +131,14 @@ pub(crate) fn build_services_initramfs(
     units: &[(String, PathBuf)],
     fstab: &Path,
     tests: &[TestFile],
+    linux_modules: &[(String, Vec<u8>)],
 ) -> Result<PathBuf, String> {
     const SUITE: &str = "services";
     const PROGRAMS: &str = "usr/lib/epitaph";
     const UNITS: &str = "etc/systemd/system";
     let mut extra = test_files(SUITE, deadline, manager, tests, None)?;
     add_service_manager(&mut extra, manager)?;
+    add_modules(&mut extra, linux_modules);
     // Linux leaves the initramfs root at 01777 without an explicit entry.
     // Journal storage requires a trusted path from the root down.
     for dir in [".", PROGRAMS, "etc/systemd", UNITS] {
@@ -311,6 +316,9 @@ pub(crate) fn add_tests(
     for (name, text) in settings {
         tree.insert(format!("etc/{name}"), Node::file(0o644, text));
     }
+    // As every distribution has it: `fusermount3` looks there for mounts.
+    let mounts = Node::symlink("/proc/self/mounts");
+    tree.insert("etc/mtab".to_string(), mounts);
     tree.insert("tests".to_string(), Node::directory(0o755));
     for test in tests {
         match test {

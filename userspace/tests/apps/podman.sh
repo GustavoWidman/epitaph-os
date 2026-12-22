@@ -1,7 +1,7 @@
-# podman as root and as an ordinary user, with the overlay storage driver and
-# with both crun and runc: images from an archive and from a Containerfile,
-# volumes, limits, user namespaces, exec, containers left to run and the
-# network that root's containers have.
+# podman as root and as an ordinary user, with the overlay storage driver, which
+# the user also has over fuse-overlayfs, and with both crun and runc: images
+# from an archive and from a Containerfile, volumes, limits, user namespaces,
+# exec, containers left to run and the network that root's containers have.
 . /libexec/apps/setup.sh
 
 is() { [ "$2" = "$3" ] || fail "$1: '$2', not '$3'"; }
@@ -185,3 +185,17 @@ as_user sh $dir/contained.sh $dir "'overlay true'" || fail "as a user"
 is "the processes of a user's container" \
     "$(as_user podman run --rm --network none box cat /proc/self/uid_map | tr -s ' \n' ' ')" \
     " 0 $(id -u user) 1 1 100000 65536 "
+
+# The same with fuse-overlayfs, for disks that the kernel's overlay cannot take.
+# Everyone may serve files, as udev has it.
+chmod 666 /dev/fuse
+cat > $home/storage.conf <<CONF
+[storage]
+driver = "overlay"
+graphroot = "$home/served"
+runroot = "$home/run/served"
+[storage.options.overlay]
+mount_program = "$(command -v fuse-overlayfs)"
+CONF
+as_user CONTAINERS_STORAGE_CONF=$home/storage.conf sh $dir/contained.sh $dir "'overlay false'" \
+    || fail "with fuse-overlayfs"

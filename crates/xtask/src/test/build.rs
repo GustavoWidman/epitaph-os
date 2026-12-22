@@ -307,7 +307,7 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
             bins.push("target");
         }
         if services {
-            bins.extend(["peer", "probe"]);
+            bins.extend(["peer", "probe", "served"]);
         }
         if proxies {
             bins.push("origin");
@@ -357,8 +357,12 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
         if let Some(init) = init {
             if services {
                 let dir = userspace_dir().join("services");
-                let mut programs = programs(&["runner", "peer", "probe"]);
+                let mut programs = programs(&["runner", "peer", "probe", "served"]);
                 programs.push(("lib".to_string(), dir.join("lib")));
+                let modules = match needs(Initramfs::Services, Some(Kernel::Linux)) {
+                    true => linux_modules::modules(target, &["fuse"])?,
+                    false => Vec::new(),
+                };
                 build_services_initramfs(
                     target,
                     Image::Services.test_deadline(),
@@ -367,6 +371,7 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
                     &units(&dir.join("units"))?,
                     &dir.join("fstab"),
                     &files(&suites.services, &binaries),
+                    &modules,
                 )?;
             }
             let mut programs = programs(&["runner", "listening", "journal-files"]);
@@ -559,6 +564,12 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
             }
             if selected("apps::liburing") {
                 paths.add(liburing_tests(arch)?)?;
+            }
+            if selected("apps::libfuse") {
+                paths.add(nix_store::build(&format!(
+                    "libfuse-tests-{}",
+                    arch.as_str()
+                ))?)?;
             }
             if selected("apps::ltp") {
                 paths.add(nix_store::build(&format!("ltp-tests-{}", arch.as_str()))?)?;

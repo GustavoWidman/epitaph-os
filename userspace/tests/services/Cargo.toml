@@ -13,6 +13,11 @@ path = "src/peer.rs"
 name = "probe"
 path = "src/probe.rs"
 
+[[bin]]
+name = "served"
+path = "src/served.rs"
+
 [dependencies]
 cases = { path = "../cases" }
 dbus = { path = "../../../crates/dbus" }
+fuse = { path = "../../../crates/fuse" }
