@@ -1,0 +1,14 @@
+# With `console=hvc0` the virtio console is the only one: it shows the
+# kernel's messages from the first on, and busybox sh as PID 1 reads there.
+boot default
+kernel epitaph
+options console=hvc0
+expect # $
+send cat /sys/class/tty/console/active
+expect ^hvc0$
+expect # $
+send echo hello-$((6*7))
+expect ^hello-42$
+expect # $
+send echo "<4>a kernel message" > /dev/kmsg
+expect a kernel message$

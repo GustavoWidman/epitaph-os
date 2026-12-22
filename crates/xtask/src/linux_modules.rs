@@ -32,7 +32,7 @@ const OLD_NAMES: [(&str, &str); 1] = [("aes", "aes_generic")];
 /// DHCP uses; for the xfstests boot the targets of the device mapper that lose
 /// and log writes, and the format of quota files; and for the store boot the
 /// interfaces and overlays of containers and tunnels, and what lists sockets.
-const DISK: [&str; 47] = [
+const DISK: [&str; 48] = [
     "dm_mod",
     "dm_crypt",
     "dm_zero",
@@ -49,6 +49,7 @@ const DISK: [&str; 47] = [
     "virtio_pci",
     "virtio_blk",
     "virtio_scsi",
+    "virtio_console",
     "sd_mod",
     "nvme",
     "ahci",

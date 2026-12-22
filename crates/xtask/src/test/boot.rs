@@ -17,6 +17,7 @@ use super::catalog::{
 };
 use super::expect::{Script, Step};
 use super::hang;
+use super::host_console::{self, HostConsole};
 use super::net::Host;
 use super::protocol::{self, End, Suite};
 use super::report::{Raw, Status};
@@ -26,7 +27,7 @@ use crate::commands::{
     behind_bridges, boot_disk_args, drive_args, linux_command, null_drive_args,
     prepare_firmware_vars, prepare_runtime_image, qemu_command, run_exception_test, scaled,
     spawn_stderr_reader, spawn_stdout_reader, DiskDevice, Drive, QemuOutput, DEFAULT_MEMORY,
-    HEADLESS, RNG_ARGS,
+    HEADLESS, HOST_CONSOLE, RNG_ARGS,
 };
 use crate::disk::{
     self, spare_faults_path, spare_image_path, RootFs, ROOT_LABEL, ROOT_PARTUUID, ROOT_UUID,
@@ -195,6 +196,7 @@ pub(super) struct Session {
     hooks: Vec<Hook>,
     /// The servers its network card reaches, until the boot ends.
     _host: Option<Host>,
+    host_console: HostConsole,
 }
 
 /// Why a boot did not go to its end.
@@ -386,6 +388,10 @@ impl Session {
                 .map(str::to_string),
             );
         }
+        let host_console = HostConsole::new();
+        if boot.expected.iter().any(|test| test == host_console::TEST) {
+            disks.extend(host_console.args()?);
+        }
         let card = match image {
             // Its driver's tests need no more than the gateway.
             Image::Ktest => Some(Card {
@@ -428,6 +434,7 @@ impl Session {
             .map(|host| host.hooks(image.host_tests()[0]))
             .unwrap_or_default();
         session._host = host;
+        session.host_console = host_console;
         Ok(session)
     }
 
@@ -497,6 +504,7 @@ impl Session {
                  /nix/var/nix/profiles/system/epitaph-activation",
             );
         }
+        let has_serial_port = !options.split_whitespace().any(|o| o == "console=hvc0");
         let mut command = match kernel {
             Kernel::Epitaph => {
                 let vars = prepare_firmware_vars(boot.target, work_dir)?;
@@ -545,11 +553,20 @@ impl Session {
         if matches!(boot.kind, BootKind::Image(Image::Scsi | Image::Net)) {
             command = behind_bridges(&command, boot.target);
         }
-        Self::launch(command, kernel)
+        let console: &[&str] = match has_serial_port {
+            true => &HEADLESS,
+            false => &HOST_CONSOLE,
+        };
+        Self::launch(command, kernel, console)
     }
 
-    /// Starts QEMU as `command` has it, for a machine that runs `kernel`.
-    pub(super) fn launch(mut command: Command, kernel: Kernel) -> Result<Self, String> {
+    /// Starts QEMU as `command` has it, for a machine that runs `kernel` and
+    /// whose console is on QEMU's stdin and stdout by `console`.
+    pub(super) fn launch(
+        mut command: Command,
+        kernel: Kernel,
+        console: &[&str],
+    ) -> Result<Self, String> {
         let gdb = (kernel == Kernel::Epitaph).then(GdbSocket::new);
         if let Some(gdb) = &gdb {
             command.args(gdb.args()?);
@@ -557,7 +574,7 @@ impl Session {
         let monitor = Monitor::new();
         command.args(monitor.args()?);
         command
-            .args(HEADLESS)
+            .args(console)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -581,6 +598,7 @@ impl Session {
             monitor,
             hooks: Vec::new(),
             _host: None,
+            host_console: HostConsole::new(),
         })
     }
 
@@ -693,6 +711,11 @@ impl Session {
                     usb::asked(line).filter(|_| matches!(image, Image::Usb | Image::UsbNet))
                 {
                     if let Err(why) = usb::run(&self.monitor, step) {
+                        fatal = Some((why, now));
+                    }
+                }
+                if let Some(step) = host_console::asked(line) {
+                    if let Err(why) = self.host_console.run(step) {
                         fatal = Some((why, now));
                     }
                 }
