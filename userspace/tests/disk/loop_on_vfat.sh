@@ -52,6 +52,9 @@ try:
 except OSError as err:
     assert err.errno == errno.EOPNOTSUPP, err
 PY
+# One request for more than the filesystem below reads at a time.
+wrong=$(dd if="$disk" bs=1M count=1 skip=9 iflag=direct status=none | tr -d '\377' | wc -c)
+[ "$wrong" = 0 ]
 mkfs.ext4 -q -F "$disk"
 mount -t ext4 "$disk" /inner
 dd if=/fixtures/random of=/inner/file bs=65536 count=16 conv=fsync status=none

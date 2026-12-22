@@ -5,7 +5,7 @@
 use abi::{loop_device::LO_FLAGS_DIRECT_IO, Errno, FallocFlags};
 use alloc::{collections::VecDeque, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::Ordering;
-use vfs::{Result, WriteAt};
+use vfs::{Result, WriteAt, PAGE_SIZE};
 
 use super::{Backing, Loop, MAX_SECTORS};
 use crate::{
@@ -16,6 +16,8 @@ use crate::{
 
 /// The most zeroes written to a file at once.
 const ZEROES: usize = 64 * 1024;
+
+static ZERO_PAGE: [u8; PAGE_SIZE] = [0; PAGE_SIZE];
 
 /// The file and memory stay alive even for reads that nobody waits for.
 struct Work {
@@ -281,6 +283,26 @@ impl Backing {
         Ok(())
     }
 
+    /// Reads up to `len` bytes of the file at `offset` and returns how many:
+    /// 0 only at its end. A read may come back short before that, as when it
+    /// met an error after some bytes, which one from there on then returns.
+    fn read_some(
+        &self,
+        direct: bool,
+        offset: u64,
+        len: usize,
+        cursor: &mut Cursor<'_>,
+    ) -> Result<usize> {
+        let mut sink = |data: &[u8]| cursor.put(data);
+        if self.block.is_some() {
+            self.file.pread_to(len, offset as i64, &mut sink)
+        } else if direct {
+            self.inode.read_direct(offset, len, &mut sink)
+        } else {
+            self.inode.read_to(offset, len, &mut sink)
+        }
+    }
+
     fn transfer(&self, request: &Request, sectors: u64, cursor: &mut Cursor<'_>) -> Result<()> {
         let offset = self.info.lo_offset + request.sector * SECTOR_SIZE;
         let len = (sectors * SECTOR_SIZE) as usize;
@@ -307,16 +329,16 @@ impl Backing {
                 }
             }
             Op::Read => {
-                let got = if self.block.is_some() {
-                    self.file
-                        .pread_to(len, offset as i64, &mut |data| cursor.put(data))?
-                } else if direct {
-                    inode.read_direct(offset, len, &mut |data| cursor.put(data))?
-                } else {
-                    inode.read_to(offset, len, &mut |data| cursor.put(data))?
-                };
-                if got < len {
-                    cursor.put(&vec![0; len - got])?;
+                let mut done = 0;
+                while done < len {
+                    match self.read_some(direct, offset + done as u64, len - done, cursor)? {
+                        0 => break,
+                        got => done += got,
+                    }
+                }
+                // The file is shorter than the disk.
+                while done < len {
+                    done += cursor.put(&ZERO_PAGE[..PAGE_SIZE.min(len - done)])?;
                 }
                 Ok(())
             }
