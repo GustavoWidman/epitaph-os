@@ -1,19 +1,33 @@
+use alloc::boxed::Box;
 use core::{fmt, ops::Deref};
 
 use subtle::ConstantTimeEq;
 
-/// Bytes that no one else may learn. They are wiped when they are dropped,
-/// and how long a comparison takes says nothing about them.
+/// Bytes that no one else may learn. They stay at one place, so that moving
+/// them leaves no copy behind, and are wiped there when they are dropped.
+/// How long a comparison takes says nothing about them.
 #[derive(Clone)]
-pub struct Secret<const N: usize>([u8; N]);
+pub struct Secret<const N: usize>(Box<[u8; N]>);
 
 impl<const N: usize> Secret<N> {
-    pub const fn new(bytes: [u8; N]) -> Secret<N> {
-        Secret(bytes)
+    pub fn zero() -> Secret<N> {
+        Secret(Box::new([0; N]))
+    }
+
+    /// What `fill` writes.
+    pub fn with(fill: impl FnOnce(&mut [u8; N])) -> Secret<N> {
+        let mut secret = Secret::zero();
+        fill(&mut secret.0);
+        secret
+    }
+
+    /// Of bytes that stay the caller's, who wipes them.
+    pub fn copy(bytes: &[u8; N]) -> Secret<N> {
+        Secret::with(|secret| secret.copy_from_slice(bytes))
     }
 
     pub fn is_zero(&self) -> bool {
-        self.0.ct_eq(&[0; N]).into()
+        self.0[..].ct_eq(&[0; N][..]).into()
     }
 }
 
@@ -27,7 +41,7 @@ impl<const N: usize> Deref for Secret<N> {
 
 impl<const N: usize> PartialEq for Secret<N> {
     fn eq(&self, other: &Secret<N>) -> bool {
-        self.0.ct_eq(&other.0).into()
+        self.0[..].ct_eq(&other.0[..]).into()
     }
 }
 
@@ -41,6 +55,6 @@ impl<const N: usize> fmt::Debug for Secret<N> {
 
 impl<const N: usize> Drop for Secret<N> {
     fn drop(&mut self) {
-        random::wipe(&mut self.0);
+        random::wipe(&mut self.0[..]);
     }
 }

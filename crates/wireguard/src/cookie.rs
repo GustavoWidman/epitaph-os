@@ -25,13 +25,11 @@ const SECRET_AGE: Duration = Duration::from_secs(120);
 /// A cookie is no longer used when it could end on the way.
 const COOKIE_AGE: Duration = Duration::from_secs(115);
 
-/// A code of a message.
-type Mac = Secret<16>;
-
-fn mac(key: &[u8], parts: &[&[u8]]) -> Mac {
+/// A code of a message, or a cookie.
+fn mac(key: &[u8], parts: &[&[u8]]) -> Secret<16> {
     let mut hash = Blake2s::<16>::keyed(key);
     parts.iter().for_each(|part| hash.update(part));
-    Secret::new(hash.finish())
+    Secret::with(|out| hash.finish_into(out))
 }
 
 /// A handshake message: what the first code is of, that code, and the
@@ -50,7 +48,7 @@ struct Keys {
 
 impl Keys {
     fn new(public: &PublicKey) -> Keys {
-        let key = |label: &[u8; 8]| Secret::new(noise::hash(&[label, public]));
+        let key = |label: &[u8; 8]| noise::hash(&[label, public]);
         Keys {
             first: key(b"mac1----"),
             cookie: key(b"cookie--"),
@@ -101,7 +99,7 @@ impl Checker {
         }
     }
 
-    fn cookie(&self, source: &Source) -> Mac {
+    fn cookie(&self, source: &Source) -> Secret<16> {
         let port = source.port.to_be_bytes();
         match source.address {
             IpAddr::V4(address) => mac(&*self.secret, &[&address.octets(), &port]),
@@ -122,14 +120,14 @@ impl Checker {
         let Some((body, first, second)) = split(message) else {
             return Admission::Drop;
         };
-        if mac(&*self.keys.first, &[body]) != Secret::new(*first) {
+        if mac(&*self.keys.first, &[body]) != Secret::copy(first) {
             return Admission::Drop;
         }
         if !busy {
             return Admission::Take;
         }
         let cookie = self.cookie(source);
-        if mac(&*cookie, &[body, first]) != Secret::new(*second) {
+        if mac(&*cookie, &[body, first]) != Secret::copy(second) {
             return Admission::Cookie;
         }
         match allow() {
@@ -164,7 +162,7 @@ pub struct Signer {
     keys: Keys,
     /// The first code of the last message, until a cookie came for it.
     last: Option<[u8; 16]>,
-    cookie: Option<(Mac, Instant)>,
+    cookie: Option<(Secret<16>, Instant)>,
 }
 
 impl Signer {
@@ -205,8 +203,9 @@ impl Signer {
         let Some(text) = aead::open_random(key, &reply.nonce, &last, &mut cookie) else {
             return false;
         };
-        let text = *text.first_chunk().expect("a cookie");
-        self.cookie = Some((Secret::new(text), now));
+        let secret = Secret::copy(text.first_chunk().expect("a cookie"));
+        random::wipe(&mut cookie);
+        self.cookie = Some((secret, now));
         self.last = None;
         true
     }

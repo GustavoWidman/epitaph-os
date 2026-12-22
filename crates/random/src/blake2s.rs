@@ -97,14 +97,21 @@ impl<const N: usize> Blake2s<N> {
     }
 
     pub fn finish(mut self) -> [u8; N] {
+        let mut out = [0; N];
+        self.finish_into(&mut out);
+        out
+    }
+
+    /// Writes the hash to `out`, so that a secret one is nowhere else, and
+    /// starts over.
+    pub fn finish_into(&mut self, out: &mut [u8; N]) {
         self.hashed += self.waiting as u64;
         self.block[self.waiting..].fill(0);
         self.compress(true);
-        let mut out = [0; N];
         for (bytes, word) in out.chunks_mut(4).zip(self.state) {
             bytes.copy_from_slice(&word.to_le_bytes()[..bytes.len()]);
         }
-        out
+        *self = Self::new();
     }
 
     fn compress(&mut self, last: bool) {

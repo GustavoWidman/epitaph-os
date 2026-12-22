@@ -205,12 +205,12 @@ fn initiations_have_to_be_apart() {
 #[test]
 fn both_need_the_preshared_key() {
     let mut world = World::new(6);
-    world.ends[0].handshake.preshare(Secret::new([5; 32]));
+    world.ends[0].handshake.preshare(Secret::copy(&[5; 32]));
     world.send(0, b"psst");
     world.pass(seconds(12));
     assert_eq!(world.ends[1].agreed + world.ends[0].agreed, 0);
     assert!(world.sent(1, Kind::Response).len() >= 2);
-    world.ends[1].handshake.preshare(Secret::new([5; 32]));
+    world.ends[1].handshake.preshare(Secret::copy(&[5; 32]));
     world.pass(seconds(12));
     assert_eq!(world.ends[1].came, [b"psst"]);
 }

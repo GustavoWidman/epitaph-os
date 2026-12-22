@@ -53,11 +53,11 @@ impl Identity {
         }
         // The curve takes no notice of these bits. They are cleared for who
         // asks for the key.
-        let mut clamped = **private;
-        clamped[0] &= 0b1111_1000;
-        clamped[31] = clamped[31] & 0b0111_1111 | 0b0100_0000;
-        let private = Secret::new(clamped);
-        random::wipe(&mut clamped);
+        let private = Secret::with(|clamped| {
+            *clamped = **private;
+            clamped[0] &= 0b1111_1000;
+            clamped[31] = clamped[31] & 0b0111_1111 | 0b0100_0000;
+        });
         Some(Identity {
             public: public_key(&private),
             private,
@@ -142,7 +142,7 @@ impl Handshake {
     pub fn new(remote: PublicKey, identity: Option<&Identity>) -> Handshake {
         let mut handshake = Handshake {
             remote,
-            preshared: Secret::new([0; 32]),
+            preshared: Secret::zero(),
             shared: None,
             sent: None,
             accepted: None,
