@@ -1,6 +1,6 @@
 # Testing
 
-`cargo xtask test` builds every image it needs, boots them in QEMU in parallel, and reports one result per test. Host unit tests for the pure crates still run through `cargo test`.
+`cargo xtask test` builds every image it needs, boots them in QEMU in parallel, and reports one result per test. The kernels, the programs with the images that hold them, and the NixOS systems build side by side, which takes some 5 GiB of memory. All the cargos together run as many compilers as the machine has CPUs, or as `CARGO_BUILD_JOBS` says. What each command prints comes in one piece when it is over, below its name. One that fails does not stop those beside it, and after it only failures are printed. Host unit tests for the pure crates still run through `cargo test`.
 
 ```sh
 nix develop -c cargo xtask test                        # everything, both arches, both kernels

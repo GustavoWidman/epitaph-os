@@ -5,7 +5,6 @@ mod translator;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::thread;
 
 use super::catalog::{userspace_dir, Boot, BootKind, Image, Kernel, Suites, UserTest};
 use crate::commands::build::{
@@ -24,7 +23,7 @@ use crate::linux_modules::{self, FILTER, USER};
 use crate::nix_store;
 use crate::nixos::{self, System};
 use crate::platform::Target;
-use crate::utils::{build_dir, copy_file, run_command, run_pair, workspace_root};
+use crate::utils::{build_dir, copy_file, run_command, side_by_side, workspace_root};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum KernelBuild {
@@ -173,441 +172,470 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
         if !installed.is_empty() {
             installed::build(target, flavor)?;
         }
-        let needs = |initramfs, kernel: Option<Kernel>| {
-            boots.iter().any(|boot| {
-                boot.kernels().into_iter().any(|k| {
-                    kernel.is_none_or(|wanted| k == wanted) && parts(k, boot.kind).1 == initramfs
-                })
-            })
-        };
-        if needs(Initramfs::Default, None) {
-            build_initramfs(target)?;
-        }
-        let uses = |disk: PathBuf| {
-            boots.iter().any(|boot| match boot.kind {
-                BootKind::Image(image) => image.disk_path(target).as_ref() == Some(&disk),
-                BootKind::Crash(crash) => disk == crash.root.image_path(target),
-                BootKind::Exception(_) | BootKind::Installed(_) => false,
-            })
-        };
-        if let Some(image) = Image::NixosLogin
-            .disk_path(target)
-            .filter(|path| uses(path.clone()))
-        {
-            let module = workspace_root().join("tests/console/nixos-login.nix");
-            let profile = nixos::build_profile(target, &[module], true)?;
-            nixos::build_machine(target, profile, &image, None)?;
-        }
-        let systems: Vec<System> = System::ALL
-            .into_iter()
-            .filter(|&system| uses(nixos::disk_path(target, system)))
-            .collect();
-        let (user, nix, disk, store, hello, apps, xfstests, debug, services) = (
-            needs(Initramfs::User, None),
-            needs(Initramfs::Nix, None),
-            uses(RootFs::Ext4.image_path(target)) || uses(RootFs::Cairn.image_path(target)),
-            uses(store_image_path(target, "store")),
-            uses(store_image_path(target, "hello")),
-            uses(store_image_path(target, "apps")),
-            uses(store_image_path(target, "xfstests")),
-            uses(store_image_path(target, "debug")),
-            needs(Initramfs::Services, None),
-        );
-        let rust = needs(Initramfs::Rust, None);
-        if rust
-            || user
-            || nix
-            || disk
-            || store
-            || hello
-            || apps
-            || xfstests
-            || debug
-            || services
-            || !systems.is_empty()
-        {
-            let mut bins = vec!["runner"];
-            let user_tests = user_tests(&boots, &suites.user);
-            if user {
-                let is_applet = |test: &UserTest| matches!(test, UserTest::Applet(_));
-                if user_tests.iter().any(is_applet) {
-                    bins.push("programs");
-                }
-                bins.extend(standalone(&user_tests));
-            }
-            if disk {
-                bins.extend(DISK_PROGRAMS);
-                bins.extend(standalone(&suites.disk));
-            }
-            if debug {
-                bins.push("target");
-            }
-            if services {
-                bins.extend(["peer", "probe"]);
-            }
-            if !systems.is_empty() {
-                bins.extend(["listening", "journal-files"]);
-                bins.extend(standalone(&suites.nixos));
-            }
-            let journal_bench = suites
-                .nixos
-                .iter()
-                .any(|test| test.name() == "journal_bench");
-            if journal_bench {
-                bins.push("journal-bench");
-            }
-            let fences = suites
-                .nixos
-                .iter()
-                .any(|test| test.name() == "journal_fences");
-            if fences {
-                bins.push("journal-fences");
-            }
-            let crash = suites
-                .nixos
-                .iter()
-                .any(|test| test.name() == "journal_crash");
-            let (binaries, init) =
-                build_programs(target, &bins, services || !systems.is_empty(), crash)?;
-            let runner = binaries.join("runner");
-            let programs = |names: &[&str]| -> Vec<(String, PathBuf)> {
-                let file = |name: &&str| (name.to_string(), binaries.join(name));
-                names.iter().map(file).collect()
-            };
-            if let Some(init) = init {
-                if services {
-                    let dir = userspace_dir().join("services");
-                    let mut programs = programs(&["runner", "peer", "probe"]);
-                    programs.push(("lib".to_string(), dir.join("lib")));
-                    build_services_initramfs(
-                        target,
-                        Image::Services.test_deadline(),
-                        &init,
-                        &programs,
-                        &units(&dir.join("units"))?,
-                        &dir.join("fstab"),
-                        &files(&suites.services, &binaries),
-                    )?;
-                }
-                let mut programs = programs(&["runner", "listening", "journal-files"]);
-                if journal_bench {
-                    programs.push(("journal-bench".into(), binaries.join("journal-bench")));
-                }
-                if fences {
-                    programs.push(("journal-fences".into(), binaries.join("journal-fences")));
-                }
-                programs.extend(helpers(&init));
-                programs.push(("init".to_string(), init));
-                for system in systems {
-                    let image = match system {
-                        System::Epitaph => Image::Nixos,
-                        System::Mixed => Image::NixosMixed,
-                        System::MixedBash => Image::NixosMixedBash,
-                        System::Systemd => Image::NixosSystemd,
-                        System::Server => Image::Server,
-                        System::ServerEpitaph => Image::ServerEpitaph,
-                    };
-                    let tests = files(suites.of(image), &binaries);
-                    nixos::build_test_disk(
-                        target,
-                        system,
-                        if journal_bench || suites.nixos.iter().any(|test| test.name() == "fs_ops")
-                        {
-                            std::time::Duration::from_secs(90)
-                        } else {
-                            image.test_deadline()
-                        },
-                        &programs,
-                        &tests,
-                    )?;
-                }
-            }
-            if rust {
-                let binaries = rust_programs(target)?;
-                build_test_initramfs(
-                    target,
-                    "rust",
-                    Image::Rust.test_deadline(),
-                    &runner,
-                    &files(&suites.rust, &binaries),
-                    None,
-                    None,
-                )?;
-            }
-            if user {
-                let mut tests = files(&user_tests, &binaries);
-                if user_tests
-                    .iter()
-                    .any(|t| t.name().starts_with("translator_vectors_"))
-                {
-                    translator::vectors(target, &mut tests)?;
-                }
-                if needs(Initramfs::User, Some(Kernel::Linux)) {
-                    let mut wanted = [&USER[..], &FILTER].concat();
-                    if target == Target::X86_64 {
-                        wanted.extend(["i8042", "atkbd", "psmouse"]);
-                    }
-                    let modules = linux_modules::modules(target, &wanted)?;
-                    build_test_initramfs(
-                        target,
-                        "user",
-                        Image::User.test_deadline(),
-                        &runner,
-                        &tests,
-                        None,
-                        Some(&modules),
-                    )?;
-                }
-                if needs(Initramfs::User, Some(Kernel::Epitaph)) {
-                    if user_tests.iter().any(|t| {
-                        t.name().starts_with("translator_")
-                            && !t.name().starts_with("translator_vectors_")
-                    }) {
-                        let bench = user_tests.iter().any(|t| t.name() == "translator_bench");
-                        translator::programs(target, &mut tests, bench)?;
-                    }
-                    let dynamic = user_tests.iter().any(|t| {
-                        matches!(
-                            t.name(),
-                            "translator_dynamic"
-                                | "translator_cache"
-                                | "translator_cache_integrity"
-                                | "translator_bench"
-                        )
-                    });
-                    let store = dynamic.then(|| translator::commands(target)).transpose()?;
-                    build_test_initramfs(
-                        target,
-                        "user",
-                        Image::User.test_deadline(),
-                        &runner,
-                        &tests,
-                        store.as_ref(),
-                        None,
-                    )?;
-                }
-            }
-            if nix || disk {
-                let store = nix_store::fetch(target.nix_programs_env())?;
-                if nix {
-                    let tests = files(&suites.nix, &binaries);
-                    build_test_initramfs(
-                        target,
-                        "nix",
-                        Image::Nix.test_deadline(),
-                        &runner,
-                        &tests,
-                        Some(&store),
-                        None,
-                    )?;
-                }
-                if disk {
-                    let mut programs = programs(&DISK_PROGRAMS);
-                    for (image, tests) in [(Image::Net, &suites.net), (Image::Bench, &suites.bench)]
-                    {
-                        programs.extend(tests.iter().filter_map(|test| match test {
-                            UserTest::Script(name, path) => {
-                                Some((format!("{}/{name}.sh", image.as_str()), path.clone()))
-                            }
-                            UserTest::Program(_) | UserTest::Applet(_) => None,
-                        }));
-                    }
-                    for root in [RootFs::Ext4, RootFs::Cairn] {
-                        if !uses(root.image_path(target)) {
-                            continue;
-                        }
-                        build_disk(
-                            target,
-                            root,
-                            Image::Disk.test_deadline(),
-                            &runner,
-                            &files(&suites.disk, &binaries),
-                            &programs,
-                            &store,
-                        )?;
-                    }
-                    build_spare(target)?;
-                }
-            }
-            if apps {
-                let mut tools = vec![(
-                    "apps/setup.sh".into(),
-                    userspace_dir().join("apps/lib/setup.sh"),
-                )];
-                let foreign = std::env::var_os("EPITAPH_TRANSLATE_APPS").is_some();
-                let arch = if foreign {
-                    tools.push(("apps/translator".into(), build_translator(target)?));
-                    tools.push((
-                        "apps/install".into(),
-                        translator::example(target, "install")?,
-                    ));
-                    match target {
-                        Target::X86_64 => Target::Aarch64,
-                        Target::Aarch64 => Target::X86_64,
-                    }
-                } else {
-                    target
-                };
-                let selected = |name: &str| {
-                    boots
-                        .iter()
-                        .any(|boot| boot.expected.iter().any(|t| t == name))
-                };
-                let commands_only = suites.apps.iter().all(|test| {
-                    test.name() == "commands" || !selected(&format!("apps::{}", test.name()))
-                });
-                let mut paths = if foreign && commands_only {
-                    translator::commands(target)?
-                } else if foreign {
-                    nix_store::foreign(arch.apps_env())?
-                } else {
-                    nix_store::fetch(arch.apps_env())?
-                };
-                if foreign && selected("apps::podman") {
-                    // The container's filter checks the architecture of its calls.
-                    let busybox = nix_store::foreign(arch.busybox_env())?;
-                    tools.push((
-                        "apps/busybox".into(),
-                        busybox.programs[0].join("bin/busybox"),
-                    ));
-                }
-                if selected("apps::liburing") {
-                    paths.add(liburing_tests(arch)?)?;
-                }
-                if selected("apps::ltp") {
-                    paths.add(nix_store::build(&format!("ltp-tests-{}", arch.as_str()))?)?;
-                }
-                build_store_disk(
-                    target,
-                    Image::Apps.as_str(),
-                    Image::Apps.test_deadline(),
-                    &runner,
-                    &files(&suites.apps, &binaries),
-                    &tools,
-                    &paths,
-                )?;
-            }
-            if xfstests {
-                let lib = userspace_dir().join("xfstests/lib");
-                let programs: Vec<(String, PathBuf)> = fs::read_dir(&lib)
-                    .and_then(Iterator::collect::<Result<Vec<_>, _>>)
-                    .map_err(|err| format!("failed to list {}: {err}", lib.display()))?
-                    .into_iter()
-                    .map(|file| {
-                        let name = file.file_name().to_string_lossy().into_owned();
-                        (format!("xfstests/{name}"), file.path())
-                    })
-                    .collect();
-                build_store_disk(
-                    target,
-                    Image::Xfstests.as_str(),
-                    Image::Xfstests.test_deadline(),
-                    &runner,
-                    &files(&suites.xfstests, &binaries),
-                    &programs,
-                    &nix_store::fetch(target.xfstests_env())?,
-                )?;
-            }
-            if debug {
-                build_store_disk(
-                    target,
-                    Image::Debug.as_str(),
-                    Image::Debug.test_deadline(),
-                    &runner,
-                    &files(&suites.debug, &binaries),
-                    &[
-                        (
-                            "debug/setup.sh".to_string(),
-                            userspace_dir().join("debug/lib/setup.sh"),
-                        ),
-                        ("debug/target".to_string(), binaries.join("target")),
-                    ],
-                    &nix_store::fetch(target.debug_env())?,
-                )?;
-            }
-            if store || hello {
-                let lib = userspace_dir().join("store/lib");
-                let mut programs = ["setup.sh", "run.nix", "bridge.sh"]
-                    .map(|name| (format!("store/{name}"), lib.join(name)))
-                    .to_vec();
-                let mut paths = nix_store::fetch(target.store_programs_env())?;
-                let build = |image: Image, tests, programs: &[_], paths: &_| {
-                    build_store_disk(
-                        target,
-                        image.as_str(),
-                        image.test_deadline(),
-                        &runner,
-                        &files(tests, &binaries),
-                        programs,
-                        paths,
-                    )
-                };
-                if store {
-                    let mut paths = paths.clone();
-                    paths.add(liburing_tests(target)?)?;
-                    let mut programs = programs.clone();
-                    programs.push((
-                        "store/ipset-tests".to_string(),
-                        nix_store::build("ipset-tests")?,
-                    ));
-                    build(Image::Store, &suites.store, &programs, &paths)?;
-                }
-                if hello {
-                    let package = nix_store::fetch_inputs(target.hello_env())?;
-                    paths.closure.extend(package.inputs);
-                    paths.closure.sort();
-                    paths.closure.dedup();
-                    let file = test_dir(target).join("package");
-                    write_file(&file, package.variables.as_bytes())?;
-                    programs.push(("store/package".to_string(), file));
-                    build(Image::Hello, &suites.hello, &programs, &paths)?;
-                }
-            }
-        }
-        if needs(Initramfs::Disk, Some(Kernel::Linux)) {
-            let modules = linux_modules::modules(target, &linux_modules::disk(target))?;
-            build_disk_initramfs(target, "disk-linux", &modules)?;
-        }
-        if needs(Initramfs::Disk, Some(Kernel::Epitaph)) {
-            build_disk_initramfs(target, "disk", &[])?;
-        }
-
-        let epitaph: Vec<BootKind> = boots
+        let mut epitaph: Vec<BootKind> = boots
             .iter()
             .filter(|boot| boot.kernels().contains(&Kernel::Epitaph))
             .map(|boot| boot.kind)
             .collect();
-        if epitaph.is_empty() {
-            continue;
+        side_by_side(vec![
+            Box::new(|| build_roots(target, &boots, suites)),
+            Box::new(|| build_kernels(target, &epitaph, flavor)),
+        ])?;
+        epitaph.sort_by_key(|&kind| image_path(target, kind));
+        epitaph.dedup_by_key(|kind| image_path(target, *kind));
+        for kind in epitaph {
+            assemble(
+                target,
+                &kernel_path(target, kind),
+                initramfs_path(target, Kernel::Epitaph, kind).as_deref(),
+                &image_path(target, kind),
+            )?;
         }
-        build_loader(target)?;
-        let mut built = Vec::new();
-        for &kind in &epitaph {
-            let (kernel, _) = parts(Kernel::Epitaph, kind);
-            if !built.contains(&kernel) {
-                // Every feature set builds to the same output path, so each
-                // build is copied away before the next.
-                build_kernel(target, kernel.features(), flavor)?;
-                copy_file(
-                    &target.kernel_output_path(flavor),
-                    &kernel_path(target, kind),
-                )?;
-                built.push(kernel);
+    }
+    Ok(())
+}
+
+/// Whether one of `boots` starts from a copy of `disk`.
+fn uses(boots: &[&Boot], target: Target, disk: &Path) -> bool {
+    boots.iter().any(|boot| match boot.kind {
+        BootKind::Image(image) => image.disk_path(target).as_deref() == Some(disk),
+        BootKind::Crash(crash) => disk == crash.root.image_path(target),
+        BootKind::Exception(_) | BootKind::Installed(_) => false,
+    })
+}
+
+/// Builds the loader and every kernel that the boots of `kinds` need.
+fn build_kernels(target: Target, kinds: &[BootKind], flavor: Flavor) -> Result<(), String> {
+    if kinds.is_empty() {
+        return Ok(());
+    }
+    build_loader(target)?;
+    let mut built = Vec::new();
+    for &kind in kinds {
+        let (kernel, _) = parts(Kernel::Epitaph, kind);
+        if !built.contains(&kernel) {
+            // Every feature set builds to the same output path, so each
+            // build is copied away before the next.
+            build_kernel(target, kernel.features(), flavor)?;
+            copy_file(
+                &target.kernel_output_path(flavor),
+                &kernel_path(target, kind),
+            )?;
+            built.push(kernel);
+        }
+    }
+    Ok(())
+}
+
+/// Builds the initramfs and the disks that `boots` start from, with all they
+/// hold.
+fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), String> {
+    let needs = |initramfs, kernel: Option<Kernel>| {
+        boots.iter().any(|boot| {
+            boot.kernels().into_iter().any(|k| {
+                kernel.is_none_or(|wanted| k == wanted) && parts(k, boot.kind).1 == initramfs
+            })
+        })
+    };
+    let build_default = || match needs(Initramfs::Default, None) {
+        true => build_initramfs(target).map(drop),
+        false => Ok(()),
+    };
+    let uses = |disk: PathBuf| uses(boots, target, &disk);
+    if let Some(image) = Image::NixosLogin
+        .disk_path(target)
+        .filter(|path| uses(path.clone()))
+    {
+        let module = workspace_root().join("tests/console/nixos-login.nix");
+        let profile = nixos::build_profile(target, &[module], true)?;
+        nixos::build_machine(target, profile, &image, None)?;
+    }
+    let systems: Vec<System> = System::ALL
+        .into_iter()
+        .filter(|&system| uses(nixos::disk_path(target, system)))
+        .collect();
+    let (user, nix, disk, store, hello, apps, xfstests, debug, services) = (
+        needs(Initramfs::User, None),
+        needs(Initramfs::Nix, None),
+        uses(RootFs::Ext4.image_path(target)) || uses(RootFs::Cairn.image_path(target)),
+        uses(store_image_path(target, "store")),
+        uses(store_image_path(target, "hello")),
+        uses(store_image_path(target, "apps")),
+        uses(store_image_path(target, "xfstests")),
+        uses(store_image_path(target, "debug")),
+        needs(Initramfs::Services, None),
+    );
+    let rust = needs(Initramfs::Rust, None);
+    if rust
+        || user
+        || nix
+        || disk
+        || store
+        || hello
+        || apps
+        || xfstests
+        || debug
+        || services
+        || !systems.is_empty()
+    {
+        let mut bins = vec!["runner"];
+        let user_tests = user_tests(boots, &suites.user);
+        if user {
+            let is_applet = |test: &UserTest| matches!(test, UserTest::Applet(_));
+            if user_tests.iter().any(is_applet) {
+                bins.push("programs");
             }
+            bins.extend(standalone(&user_tests));
         }
-        let mut images = Vec::new();
-        for &kind in &epitaph {
-            let image = image_path(target, kind);
-            if !images.contains(&image) {
-                assemble(
+        if disk {
+            bins.extend(DISK_PROGRAMS);
+            bins.extend(standalone(&suites.disk));
+        }
+        if debug {
+            bins.push("target");
+        }
+        if services {
+            bins.extend(["peer", "probe"]);
+        }
+        if !systems.is_empty() {
+            bins.extend(["listening", "journal-files"]);
+            bins.extend(standalone(&suites.nixos));
+        }
+        let journal_bench = suites
+            .nixos
+            .iter()
+            .any(|test| test.name() == "journal_bench");
+        if journal_bench {
+            bins.push("journal-bench");
+        }
+        let fences = suites
+            .nixos
+            .iter()
+            .any(|test| test.name() == "journal_fences");
+        if fences {
+            bins.push("journal-fences");
+        }
+        let crash = suites
+            .nixos
+            .iter()
+            .any(|test| test.name() == "journal_crash");
+        let mut built = None;
+        let mut profiles = Vec::new();
+        let manager = services || !systems.is_empty();
+        side_by_side(vec![
+            Box::new(|| {
+                build_default()?;
+                built = Some(build_programs(target, &bins, manager, crash)?);
+                Ok(())
+            }),
+            Box::new(|| {
+                profiles = nixos::profiles(target, &systems)?;
+                Ok(())
+            }),
+        ])?;
+        let (binaries, init) = built.expect("the lane built the programs");
+        let runner = binaries.join("runner");
+        let programs = |names: &[&str]| -> Vec<(String, PathBuf)> {
+            let file = |name: &&str| (name.to_string(), binaries.join(name));
+            names.iter().map(file).collect()
+        };
+        if let Some(init) = init {
+            if services {
+                let dir = userspace_dir().join("services");
+                let mut programs = programs(&["runner", "peer", "probe"]);
+                programs.push(("lib".to_string(), dir.join("lib")));
+                build_services_initramfs(
                     target,
-                    &kernel_path(target, kind),
-                    initramfs_path(target, Kernel::Epitaph, kind).as_deref(),
-                    &image,
+                    Image::Services.test_deadline(),
+                    &init,
+                    &programs,
+                    &units(&dir.join("units"))?,
+                    &dir.join("fstab"),
+                    &files(&suites.services, &binaries),
                 )?;
-                images.push(image);
+            }
+            let mut programs = programs(&["runner", "listening", "journal-files"]);
+            if journal_bench {
+                programs.push(("journal-bench".into(), binaries.join("journal-bench")));
+            }
+            if fences {
+                programs.push(("journal-fences".into(), binaries.join("journal-fences")));
+            }
+            programs.extend(helpers(&init));
+            programs.push(("init".to_string(), init));
+            for (system, profile) in systems.into_iter().zip(profiles) {
+                let image = match system {
+                    System::Epitaph => Image::Nixos,
+                    System::Mixed => Image::NixosMixed,
+                    System::MixedBash => Image::NixosMixedBash,
+                    System::Systemd => Image::NixosSystemd,
+                    System::Server => Image::Server,
+                    System::ServerEpitaph => Image::ServerEpitaph,
+                };
+                let tests = files(suites.of(image), &binaries);
+                nixos::build_test_disk(
+                    target,
+                    system,
+                    profile,
+                    if journal_bench || suites.nixos.iter().any(|test| test.name() == "fs_ops") {
+                        std::time::Duration::from_secs(90)
+                    } else {
+                        image.test_deadline()
+                    },
+                    &programs,
+                    &tests,
+                )?;
             }
         }
+        if rust {
+            let binaries = rust_programs(target)?;
+            build_test_initramfs(
+                target,
+                "rust",
+                Image::Rust.test_deadline(),
+                &runner,
+                &files(&suites.rust, &binaries),
+                None,
+                None,
+            )?;
+        }
+        if user {
+            let mut tests = files(&user_tests, &binaries);
+            if user_tests
+                .iter()
+                .any(|t| t.name().starts_with("translator_vectors_"))
+            {
+                translator::vectors(target, &mut tests)?;
+            }
+            if needs(Initramfs::User, Some(Kernel::Linux)) {
+                let mut wanted = [&USER[..], &FILTER].concat();
+                if target == Target::X86_64 {
+                    wanted.extend(["i8042", "atkbd", "psmouse"]);
+                }
+                let modules = linux_modules::modules(target, &wanted)?;
+                build_test_initramfs(
+                    target,
+                    "user",
+                    Image::User.test_deadline(),
+                    &runner,
+                    &tests,
+                    None,
+                    Some(&modules),
+                )?;
+            }
+            if needs(Initramfs::User, Some(Kernel::Epitaph)) {
+                if user_tests.iter().any(|t| {
+                    t.name().starts_with("translator_")
+                        && !t.name().starts_with("translator_vectors_")
+                }) {
+                    let bench = user_tests.iter().any(|t| t.name() == "translator_bench");
+                    translator::programs(target, &mut tests, bench)?;
+                }
+                let dynamic = user_tests.iter().any(|t| {
+                    matches!(
+                        t.name(),
+                        "translator_dynamic"
+                            | "translator_cache"
+                            | "translator_cache_integrity"
+                            | "translator_bench"
+                    )
+                });
+                let store = dynamic.then(|| translator::commands(target)).transpose()?;
+                build_test_initramfs(
+                    target,
+                    "user",
+                    Image::User.test_deadline(),
+                    &runner,
+                    &tests,
+                    store.as_ref(),
+                    None,
+                )?;
+            }
+        }
+        if nix || disk {
+            let store = nix_store::fetch(target.nix_programs_env())?;
+            if nix {
+                let tests = files(&suites.nix, &binaries);
+                build_test_initramfs(
+                    target,
+                    "nix",
+                    Image::Nix.test_deadline(),
+                    &runner,
+                    &tests,
+                    Some(&store),
+                    None,
+                )?;
+            }
+            if disk {
+                let mut programs = programs(&DISK_PROGRAMS);
+                for (image, tests) in [(Image::Net, &suites.net), (Image::Bench, &suites.bench)] {
+                    programs.extend(tests.iter().filter_map(|test| match test {
+                        UserTest::Script(name, path) => {
+                            Some((format!("{}/{name}.sh", image.as_str()), path.clone()))
+                        }
+                        UserTest::Program(_) | UserTest::Applet(_) => None,
+                    }));
+                }
+                for root in [RootFs::Ext4, RootFs::Cairn] {
+                    if !uses(root.image_path(target)) {
+                        continue;
+                    }
+                    build_disk(
+                        target,
+                        root,
+                        Image::Disk.test_deadline(),
+                        &runner,
+                        &files(&suites.disk, &binaries),
+                        &programs,
+                        &store,
+                    )?;
+                }
+                build_spare(target)?;
+            }
+        }
+        if apps {
+            let mut tools = vec![(
+                "apps/setup.sh".into(),
+                userspace_dir().join("apps/lib/setup.sh"),
+            )];
+            let foreign = std::env::var_os("EPITAPH_TRANSLATE_APPS").is_some();
+            let arch = if foreign {
+                tools.push(("apps/translator".into(), build_translator(target)?));
+                tools.push((
+                    "apps/install".into(),
+                    translator::example(target, "install")?,
+                ));
+                match target {
+                    Target::X86_64 => Target::Aarch64,
+                    Target::Aarch64 => Target::X86_64,
+                }
+            } else {
+                target
+            };
+            let selected = |name: &str| {
+                boots
+                    .iter()
+                    .any(|boot| boot.expected.iter().any(|t| t == name))
+            };
+            let commands_only = suites.apps.iter().all(|test| {
+                test.name() == "commands" || !selected(&format!("apps::{}", test.name()))
+            });
+            let mut paths = if foreign && commands_only {
+                translator::commands(target)?
+            } else if foreign {
+                nix_store::foreign(arch.apps_env())?
+            } else {
+                nix_store::fetch(arch.apps_env())?
+            };
+            if foreign && selected("apps::podman") {
+                // The container's filter checks the architecture of its calls.
+                let busybox = nix_store::foreign(arch.busybox_env())?;
+                tools.push((
+                    "apps/busybox".into(),
+                    busybox.programs[0].join("bin/busybox"),
+                ));
+            }
+            if selected("apps::liburing") {
+                paths.add(liburing_tests(arch)?)?;
+            }
+            if selected("apps::ltp") {
+                paths.add(nix_store::build(&format!("ltp-tests-{}", arch.as_str()))?)?;
+            }
+            build_store_disk(
+                target,
+                Image::Apps.as_str(),
+                Image::Apps.test_deadline(),
+                &runner,
+                &files(&suites.apps, &binaries),
+                &tools,
+                &paths,
+            )?;
+        }
+        if xfstests {
+            let lib = userspace_dir().join("xfstests/lib");
+            let programs: Vec<(String, PathBuf)> = fs::read_dir(&lib)
+                .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+                .map_err(|err| format!("failed to list {}: {err}", lib.display()))?
+                .into_iter()
+                .map(|file| {
+                    let name = file.file_name().to_string_lossy().into_owned();
+                    (format!("xfstests/{name}"), file.path())
+                })
+                .collect();
+            build_store_disk(
+                target,
+                Image::Xfstests.as_str(),
+                Image::Xfstests.test_deadline(),
+                &runner,
+                &files(&suites.xfstests, &binaries),
+                &programs,
+                &nix_store::fetch(target.xfstests_env())?,
+            )?;
+        }
+        if debug {
+            build_store_disk(
+                target,
+                Image::Debug.as_str(),
+                Image::Debug.test_deadline(),
+                &runner,
+                &files(&suites.debug, &binaries),
+                &[
+                    (
+                        "debug/setup.sh".to_string(),
+                        userspace_dir().join("debug/lib/setup.sh"),
+                    ),
+                    ("debug/target".to_string(), binaries.join("target")),
+                ],
+                &nix_store::fetch(target.debug_env())?,
+            )?;
+        }
+        if store || hello {
+            let lib = userspace_dir().join("store/lib");
+            let mut programs = ["setup.sh", "run.nix", "bridge.sh"]
+                .map(|name| (format!("store/{name}"), lib.join(name)))
+                .to_vec();
+            let mut paths = nix_store::fetch(target.store_programs_env())?;
+            let build = |image: Image, tests, programs: &[_], paths: &_| {
+                build_store_disk(
+                    target,
+                    image.as_str(),
+                    image.test_deadline(),
+                    &runner,
+                    &files(tests, &binaries),
+                    programs,
+                    paths,
+                )
+            };
+            if store {
+                let mut paths = paths.clone();
+                paths.add(liburing_tests(target)?)?;
+                let mut programs = programs.clone();
+                programs.push((
+                    "store/ipset-tests".to_string(),
+                    nix_store::build("ipset-tests")?,
+                ));
+                build(Image::Store, &suites.store, &programs, &paths)?;
+            }
+            if hello {
+                let package = nix_store::fetch_inputs(target.hello_env())?;
+                paths.closure.extend(package.inputs);
+                paths.closure.sort();
+                paths.closure.dedup();
+                let file = test_dir(target).join("package");
+                write_file(&file, package.variables.as_bytes())?;
+                programs.push(("store/package".to_string(), file));
+                build(Image::Hello, &suites.hello, &programs, &paths)?;
+            }
+        }
+    } else {
+        build_default()?;
+    }
+    if needs(Initramfs::Disk, Some(Kernel::Linux)) {
+        let modules = linux_modules::modules(target, &linux_modules::disk(target))?;
+        build_disk_initramfs(target, "disk-linux", &modules)?;
+    }
+    if needs(Initramfs::Disk, Some(Kernel::Epitaph)) {
+        build_disk_initramfs(target, "disk", &[])?;
     }
     Ok(())
 }
@@ -641,10 +669,6 @@ fn rust_programs(target: Target) -> Result<PathBuf, String> {
 fn liburing_tests(target: Target) -> Result<PathBuf, String> {
     nix_store::build(&format!("liburing-tests-{}", target.as_str()))
 }
-
-/// Leave at least three jobs for the many independent test programs when
-/// giving one to the service manager, whose release build has one codegen unit.
-const PARALLEL_JOBS: usize = 4;
 
 const DISK_PROGRAMS: [&str; 6] = [
     "crash",
@@ -718,19 +742,10 @@ pub(super) fn build_programs(
         service.args(["--features", "journal/crash-test"]);
     }
     let init_action = format!("build the service manager for {}", target.as_str());
-    let jobs = thread::available_parallelism().map_or(1, usize::from);
-    if jobs >= PARALLEL_JOBS && std::env::var_os("CARGO_BUILD_JOBS").is_none() {
-        eprintln!(
-            "building the userspace tests and the service manager for {}",
-            target.as_str()
-        );
-        programs.arg("--jobs").arg((jobs - 1).to_string());
-        service.arg("--jobs=1");
-        run_pair([(&mut programs, &tests_action), (&mut service, &init_action)])?;
-    } else {
-        run_command(&mut programs, &tests_action)?;
-        run_command(&mut service, &init_action)?;
-    }
+    side_by_side(vec![
+        Box::new(|| run_command(&mut programs, &tests_action)),
+        Box::new(|| run_command(&mut service, &init_action)),
+    ])?;
     Ok((binaries, Some(init)))
 }
 

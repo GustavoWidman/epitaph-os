@@ -97,19 +97,28 @@ pub(crate) fn disk_path(target: Target, system: System) -> PathBuf {
     build_dir(target).join(format!("{}.img", system.suite()))
 }
 
-/// Builds the disk of `target` that `system` boots from: each `(name,
+/// The store paths of `systems`, in that order. Their packages come from the
+/// binary cache and the rest is put together here, so no builder is asked for.
+pub(crate) fn profiles(target: Target, systems: &[System]) -> Result<Vec<PathBuf>, String> {
+    if systems.is_empty() {
+        return Ok(Vec::new());
+    }
+    let names: Vec<String> = systems.iter().map(|s| s.package(target)).collect();
+    nix_store::build_all(&names)
+}
+
+/// Builds the disk of `target` that `system` boots from, whose store path is
+/// `profile`: each `(name,
 /// file)` of `programs` is at `/usr/lib/epitaph/<name>` and each of `tests`
 /// likewise at `/tests/<name>`.
 pub(crate) fn build_test_disk(
     target: Target,
     system: System,
+    profile: PathBuf,
     deadline: Duration,
     programs: &[(String, PathBuf)],
     tests: &[TestFile],
 ) -> Result<(), String> {
-    // Its packages come from the binary cache and the rest is put together
-    // here, so no builder is asked for.
-    let profile = nix_store::build(&system.package(target))?;
     let mut tree = Tree::new();
     if matches!(system, System::Epitaph | System::Systemd) {
         tree.insert("home".into(), Node::directory(0o755));

@@ -12,6 +12,7 @@ cairn-tools = { path = "../../userspace/cairn" }
 cpio = { path = "../cpio", features = ["std"] }
 clap = { version = "4", features = ["derive"] }
 gpt = "4.1.0"
+jobserver = "0.1"
 libc = "0.2"
 regex = { version = "1", default-features = false, features = ["std", "unicode-perl"] }
 rustc-demangle = "0.1"
