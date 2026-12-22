@@ -10,8 +10,8 @@
 //! lost is found by when it was sent (RACK, RFC 8985), and duplicate SACKs
 //! (RFC 2883) say when that was wrong because segments overtook each other.
 //! Without it, three duplicate acknowledgments mean a loss (RFC 6582). The
-//! retransmission timeout follows RFC 6298 with Linux's 200 ms floor. There is
-//! no probe for a loss at the very end (TLP), which waits for that timeout.
+//! retransmission timeout follows RFC 6298 with Linux's 200 ms floor. With SACK,
+//! a probe asks for a loss at the very end earlier than that (TLP, RFC 8985).
 
 mod ack;
 mod conn;
@@ -231,6 +231,9 @@ pub enum Counter {
     Timeout,
     SynRetransmit,
     FastRetransmit,
+    LossProbe,
+    /// One that made good a loss.
+    LossProbeRecovery,
     OutOfOrder,
     OutOfOrderDrop,
     ZeroWindowDrop,

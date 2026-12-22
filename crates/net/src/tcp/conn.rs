@@ -6,7 +6,7 @@ use core::{net::SocketAddr, time::Duration};
 use super::{
     ack::{micros, Acks},
     build,
-    flight::Flight,
+    flight::{Flight, TIMER_SLACK},
     paws::PeerClock,
     recv::ReceiveQueue,
     send::SendQueue,
@@ -87,6 +87,19 @@ impl Undo {
     fn is_due(&self) -> bool {
         self.cwnd > 0 && self.repeated == 0
     }
+}
+
+/// What the last probe for a loss at the end was, until it is known what came
+/// of it.
+#[derive(Clone, Copy, PartialEq)]
+enum Probe {
+    None,
+    /// Data that had not been sent.
+    New,
+    /// The last segment again.
+    Repeat,
+    /// The last segment again, which the peer had already.
+    Needless,
 }
 
 pub struct Connection {
@@ -172,6 +185,11 @@ pub struct Connection {
     retries: u8,
 
     rto_at: Option<Instant>,
+    /// A probe goes out then rather than all again.
+    probes_then: bool,
+    probe: Probe,
+    /// Where what was sent ended after the probe.
+    probe_end: Seq,
     /// When data first waited for an acknowledgment or for a closed
     /// window to reopen. A probe reply alone makes no progress.
     unacked_since: Option<Instant>,
@@ -287,6 +305,9 @@ impl Connection {
             retries: 0,
             rto_at: None,
             short_end: iss,
+            probes_then: false,
+            probe: Probe::None,
+            probe_end: iss,
             unacked_since: None,
             ack_at: None,
             persist_at: None,
@@ -922,7 +943,9 @@ impl Connection {
             return self.finish(None);
         }
         let mut events = Events::NONE;
-        if due(self.rto_at) {
+        if due(self.rto_at) && self.probes_then {
+            self.send_tail_probe(now, out);
+        } else if due(self.rto_at) {
             self.rto_at = None;
             if self.snd_una != self.snd_max {
                 out.count(Counter::Timeout);
@@ -1336,6 +1359,12 @@ impl Connection {
         }
         let window = u32::from(segment.header.window) << self.snd_wscale;
         let window_changed = window != self.snd_wnd;
+        if self.probe != Probe::None && ack >= self.probe_end {
+            let is_new = ack > self.snd_una || window_changed || !segment.is_empty();
+            if self.probe_answered(ack, is_new) {
+                out.count(Counter::LossProbeRecovery);
+            }
+        }
         let takes_window = self.takes_window(segment, window);
         let mut events = Events::NONE;
         if ack > self.snd_una {
@@ -1396,8 +1425,12 @@ impl Connection {
 
     /// The peer had `start..end` already that came again.
     fn was_needless(&mut self, start: Seq, end: Seq) {
+        let is_probe = self.probe == Probe::Repeat && end == self.probe_end;
+        if is_probe {
+            self.probe = Probe::Needless;
+        }
         if !self.loss {
-            self.flight.was_needless(end.since(start));
+            self.flight.was_needless(end.since(start), is_probe);
         }
         self.undo.was_needless(start, end);
     }
@@ -1480,7 +1513,10 @@ impl Connection {
             self.repeats_now = true;
         }
         self.unacked_since = (self.snd_una < self.snd_max.min(self.snd_end)).then_some(now);
-        self.rto_at = (self.snd_una != self.snd_max).then(|| now + self.rto());
+        self.rto_at = None;
+        if self.snd_una != self.snd_max {
+            self.await_answer(now, now);
+        }
         let mut events = Events::NONE;
         if data_acked > 0 && self.has_much_space() {
             events |= Events::WRITABLE;
@@ -1513,10 +1549,85 @@ impl Connection {
                 repeated: self.flight.repeated_ahead() as u32,
             };
         }
+        self.probe = Probe::None;
         let flight = self.snd_max.since(self.snd_una);
         self.ssthresh = (flight / 2).max(2 * self.mss);
         self.recovery = Some(self.snd_max);
         self.repeats_now = true;
+    }
+
+    /// Sets the timer for data on its way, of which the oldest was sent at
+    /// `since`.
+    fn await_answer(&mut self, now: Instant, since: Instant) {
+        let timeout = since + self.rto();
+        let probe = self.probe_after().map(|after| now + after);
+        self.probes_then = probe.is_some();
+        self.rto_at = Some(probe.map_or(timeout, |probe| probe.min(timeout)));
+    }
+
+    /// How long nothing is heard of data on its way before a probe asks for
+    /// it, RFC 8985 section 7, if one may. Only an answer with SACK says what
+    /// else is lost, and in a recovery what is sent again asks already. The
+    /// peer may delay its answer to a single segment.
+    fn probe_after(&self) -> Option<Duration> {
+        let srtt = self.srtt.filter(|_| self.sack && self.snd_wnd > 0)?;
+        let is_open = self.recovery.is_none() && self.flight.sacked() == 0;
+        let is_single = self.flight.in_flight() <= self.mss;
+        let more = if is_single { MIN_RTO } else { TIMER_SLACK };
+        (is_open && self.probe == Probe::None).then(|| 2 * srtt + more)
+    }
+
+    /// Sends one segment to be answered, as nothing sent later shows a loss at
+    /// the end: new data even if the congestion window has no room, or else the
+    /// last segment again.
+    fn send_tail_probe(&mut self, now: Instant, out: &mut impl Output) {
+        self.probes_then = false;
+        let before = self.snd_max;
+        let size = self.segment_size();
+        let cwnd = self.cwnd;
+        self.cwnd = self.in_flight() + size;
+        self.send_data(now, out, true);
+        self.cwnd = cwnd;
+        let probe = if self.snd_max > before {
+            Probe::New
+        } else if self.flight.sacked() == 0 && self.repeat_last(now, size, out) {
+            Probe::Repeat
+        } else {
+            let since = self.flight.first_sent().unwrap_or(now);
+            self.rto_at = Some((since + self.rto()).max(now + TIMER_SLACK));
+            return;
+        };
+        out.count(Counter::LossProbe);
+        self.probe = probe;
+        self.probe_end = self.snd_max;
+        self.rto_at = Some(now + self.rto());
+    }
+
+    /// Sends the last segment again, of `size` at most.
+    fn repeat_last(&mut self, now: Instant, size: usize, out: &mut impl Output) -> bool {
+        let start = self.flight.last_start();
+        let length = self.snd_end.min(self.snd_max).since(start);
+        let start = start + length.saturating_sub(1) / size * size;
+        self.send_again(now, start, self.snd_max, size, out)
+    }
+
+    /// All up to the end of the last probe is acknowledged. If that was the last
+    /// segment again and the peer never said that it had it already, it made
+    /// good a loss, which narrows the window like any other. Returns whether it
+    /// did.
+    fn probe_answered(&mut self, ack: Seq, is_new: bool) -> bool {
+        let is_repeat = self.probe == Probe::Repeat;
+        if is_repeat && ack == self.probe_end && is_new {
+            // The peer may still say that it came twice.
+            return false;
+        }
+        self.probe = Probe::None;
+        let made_good = is_repeat && ack > self.probe_end;
+        if made_good {
+            self.ssthresh = (self.cwnd / 2).max(2 * self.mss);
+            self.cwnd = self.ssthresh;
+        }
+        made_good
     }
 
     /// Without SACK, three acknowledgments that say nothing new mean a loss.
@@ -1905,8 +2016,8 @@ impl Connection {
         if length > 0 {
             self.unacked_since.get_or_insert(now);
         }
-        if end > seq && self.rto_at.is_none() {
-            self.rto_at = Some(now + self.rto());
+        if end > seq && (self.rto_at.is_none() || self.probes_then) {
+            self.await_answer(now, self.flight.first_sent().unwrap_or(now));
         }
         if flags.has(Flags::ACK) {
             self.ack_now = false;
@@ -2288,11 +2399,15 @@ mod tests {
     /// The segments of `count` times the MSS that `tx` sends at the start of
     /// time.
     fn stream(tx: &mut Connection, count: usize) -> Vec<Segment> {
+        stream_at(tx, Instant(0), count)
+    }
+
+    fn stream_at(tx: &mut Connection, now: Instant, count: usize) -> Vec<Segment> {
         assert!(count <= INITIAL_WINDOW);
         let data = vec![42; count * tx.mss()];
         assert_eq!(tx.write(&data, false), data.len());
         let mut sent = Vec::new();
-        tx.output(Instant(0), &mut sent);
+        tx.output(now, &mut sent);
         assert_eq!(sent.len(), count);
         sent.into_iter().map(segment).collect()
     }
@@ -2939,6 +3054,230 @@ mod tests {
             );
         }
         assert!(taken_back > 10 && kept > 100, "{taken_back} {kept}");
+    }
+
+    /// Two ends whose round trips took 20 ms.
+    fn far_apart(config: Config) -> (Connection, Connection) {
+        let (mut tx, rx) = connected(config);
+        tx.srtt = Some(Duration::from_millis(20));
+        tx.rttvar = 5000;
+        (tx, rx)
+    }
+
+    /// What `tx` sends when its timer is due, and the time that takes.
+    fn expire(tx: &mut Connection) -> (Instant, Vec<Segment>) {
+        let now = tx.deadline().unwrap();
+        let mut wire = Vec::new();
+        tx.on_timer(now, &mut wire);
+        (now, wire.into_iter().map(segment).collect())
+    }
+
+    /// What `tx` sends once `rx` got `segments` and acknowledged all of them,
+    /// also the last, for which it may wait.
+    fn deliver(
+        tx: &mut Connection,
+        rx: &mut Connection,
+        now: Instant,
+        segments: &[Segment],
+    ) -> Vec<Segment> {
+        let mut arrived = answers(rx, now, segments);
+        if rx.ack_at.is_some() {
+            let mut late = Vec::new();
+            rx.ack_now = true;
+            rx.output(now, &mut late);
+            arrived.extend(late.into_iter().map(segment));
+        }
+        let mut wire = Vec::new();
+        for answer in arrived {
+            tx.input(now, &answer, &mut wire);
+        }
+        wire.into_iter().map(segment).collect()
+    }
+
+    fn millis(count: u64) -> Instant {
+        Instant(count * 1_000_000)
+    }
+
+    #[test]
+    fn a_probe_makes_good_a_loss_at_the_end() {
+        let (mut tx, mut rx) = far_apart(Config::default());
+        let sent = stream(&mut tx, 4);
+        let before = tx.cwnd;
+        let (now, probe) = expire(&mut tx);
+        assert_eq!(now, millis(42));
+        assert_eq!((probe.len(), probe[0].seq()), (1, sent[3].seq()));
+        assert_eq!((probe[0].len(), tx.cwnd), (sent[3].len(), before));
+        // Only the last was lost, and the others came late. That it was lost
+        // shows once more is acknowledged and none came twice.
+        let mut all = sent[..3].to_vec();
+        all.extend(probe);
+        let then = now + Duration::from_millis(20);
+        deliver(&mut tx, &mut rx, then, &all);
+        assert_eq!((tx.snd_una, tx.retries), (tx.snd_max, 0));
+        let more = stream_at(&mut tx, then, 2);
+        let before = tx.cwnd;
+        deliver(&mut tx, &mut rx, now + Duration::from_millis(40), &more);
+        assert_eq!(tx.snd_una, tx.snd_max);
+        assert_eq!(tx.ssthresh, before / 2);
+        assert_eq!(tx.recovery, None);
+    }
+
+    #[test]
+    fn a_probe_shows_what_else_is_lost() {
+        let (mut tx, mut rx) = far_apart(Config::default());
+        let sent = stream(&mut tx, 6);
+        deliver(&mut tx, &mut rx, millis(20), &sent[..2]);
+        let (now, probe) = expire(&mut tx);
+        assert_eq!(probe[0].seq(), sent[5].seq());
+        let then = now + Duration::from_millis(20);
+        let mut repeats = deliver(&mut tx, &mut rx, then, &probe);
+        assert_eq!(repeats[0].seq(), sent[2].seq());
+        assert!(tx.recovery.is_some() && !tx.loss);
+        for round in 1..4 {
+            let then = then + Duration::from_millis(20 * round);
+            repeats = deliver(&mut tx, &mut rx, then, &repeats);
+        }
+        assert_eq!((tx.snd_una, tx.recovery), (tx.snd_max, None));
+    }
+
+    #[test]
+    fn a_needless_probe_narrows_nothing() {
+        let (mut tx, mut rx) = far_apart(Config::default());
+        let sent = stream(&mut tx, 4);
+        let before = (tx.cwnd, tx.ssthresh);
+        let (now, probe) = expire(&mut tx);
+        let then = now + Duration::from_millis(1);
+        deliver(&mut tx, &mut rx, then, &sent);
+        assert!(tx.probe == Probe::Repeat);
+        deliver(&mut tx, &mut rx, then, &probe);
+        assert!(tx.probe == Probe::None);
+        let more = stream_at(&mut tx, then, 2);
+        deliver(&mut tx, &mut rx, then, &more);
+        assert_eq!(tx.snd_una, tx.snd_max);
+        assert!(tx.cwnd >= before.0);
+        assert_eq!(tx.ssthresh, before.1);
+        assert!(!tx.flight.is_reordered());
+        // One answer may say it along with the rest.
+        let (mut tx, mut rx) = far_apart(Config::default());
+        let mut all = stream(&mut tx, 4);
+        let (now, probe) = expire(&mut tx);
+        all.extend(probe);
+        let last = answers(&mut rx, now, &all).pop().unwrap();
+        tx.input(now, &last, &mut Vec::new());
+        assert!(tx.snd_una == tx.snd_max && tx.probe == Probe::None);
+    }
+
+    #[test]
+    fn a_probe_repeats_one_segment_of_many() {
+        let config = Config {
+            segment_limit: 65_536,
+            ..Config::default()
+        };
+        let (mut tx, _) = far_apart(config);
+        let length = 3 * tx.mss() + 100;
+        tx.config.nodelay = true;
+        assert_eq!(tx.write(&vec![42; length], false), length);
+        let mut wire = Vec::new();
+        tx.output(Instant(0), &mut wire);
+        let sent: Vec<_> = wire.into_iter().map(segment).collect();
+        assert_eq!((sent.len(), sent[0].len()), (1, length));
+        let (_, probe) = expire(&mut tx);
+        assert_eq!((probe[0].seq(), probe[0].len()), (tx.snd_max - 100, 100));
+        // Without the short one it is the last of the others.
+        let (mut tx, _) = far_apart(config);
+        let length = 3 * tx.mss();
+        assert_eq!(tx.write(&vec![42; length], false), length);
+        tx.output(Instant(0), &mut Vec::new());
+        let (_, probe) = expire(&mut tx);
+        assert_eq!(probe[0].seq(), tx.snd_max - tx.mss());
+        assert_eq!(probe[0].len(), tx.mss());
+    }
+
+    #[test]
+    fn a_probe_is_new_data_if_there_is_some() {
+        let (mut tx, mut rx) = far_apart(Config::default());
+        let sent = burst(&mut tx, 4);
+        assert_eq!(tx.write(&[42; 100], false), 100);
+        let (_, probe) = expire(&mut tx);
+        assert_eq!((probe.len(), probe[0].len()), (1, 100));
+        assert_eq!(probe[0].seq(), sent[3].seq() + sent[3].len());
+        assert_eq!(tx.cwnd, 4 * tx.mss());
+        // One at a time: what follows is a timeout.
+        assert!(!tx.probes_then);
+        deliver(&mut tx, &mut rx, LATER, &sent);
+        assert!(tx.probe == Probe::New && !tx.probes_then);
+        let (_, repeats) = expire(&mut tx);
+        assert!(tx.loss);
+        assert_eq!(repeats[0].seq(), probe[0].seq());
+    }
+
+    #[test]
+    fn a_single_segment_has_time_for_a_delayed_answer() {
+        let (mut tx, _) = far_apart(Config::default());
+        let sent = stream(&mut tx, 1);
+        let before = tx.cwnd;
+        let (now, probe) = expire(&mut tx);
+        // As late as the timeout, which is earlier than that takes.
+        assert_eq!(now, millis(0) + tx.rto());
+        assert_eq!((probe[0].seq(), tx.cwnd), (sent[0].seq(), before));
+        let (then, repeats) = expire(&mut tx);
+        assert_eq!(then, now + tx.rto() / 2);
+        assert_eq!((repeats.len(), tx.cwnd), (1, tx.mss()));
+    }
+
+    #[test]
+    fn a_fin_alone_is_asked_for_by_a_probe() {
+        let (mut tx, mut rx) = far_apart(Config::default());
+        let sent = stream(&mut tx, 3);
+        tx.shutdown();
+        let mut wire = Vec::new();
+        tx.output(Instant(0), &mut wire);
+        assert_eq!(wire.len(), 1);
+        deliver(&mut tx, &mut rx, millis(1), &sent);
+        let (now, probe) = expire(&mut tx);
+        assert!(probe[0].has(Flags::FIN) && probe[0].payload.is_empty());
+        deliver(&mut tx, &mut rx, now, &probe);
+        assert_eq!(tx.snd_una, tx.snd_max);
+    }
+
+    #[test]
+    fn nothing_is_probed_for_in_a_recovery_or_without_sack() {
+        let (mut tx, mut rx) = far_apart(Config::default());
+        let sent = stream(&mut tx, 10);
+        assert!(tx.probes_then);
+        deliver(&mut tx, &mut rx, millis(20), &sent[1..9]);
+        assert!(tx.recovery.is_some() && !tx.probes_then);
+        assert!(tx.rto_at > Some(millis(200)));
+        // Also once part of what was on its way is acknowledged.
+        let (mut tx, mut rx) = far_apart(Config::default());
+        let sent = stream(&mut tx, 10);
+        let mut arrived = vec![sent[1].clone()];
+        arrived.extend_from_slice(&sent[3..9]);
+        let repeats = deliver(&mut tx, &mut rx, millis(20), &arrived);
+        deliver(&mut tx, &mut rx, millis(40), &repeats[..1]);
+        assert_eq!(tx.snd_una, sent[2].seq());
+        assert!(tx.recovery.is_some() && !tx.probes_then);
+        // Or when a gap says that more will be known without one.
+        let (mut tx, mut rx) = far_apart(Config::default());
+        let sent = stream(&mut tx, 6);
+        tx.input(
+            millis(20),
+            &answers(&mut rx, millis(20), &sent[1..2])[0],
+            &mut Vec::new(),
+        );
+        deliver(
+            &mut tx,
+            &mut rx,
+            millis(20),
+            &[sent[3].clone(), sent[0].clone()],
+        );
+        assert_eq!((tx.snd_una, tx.recovery), (sent[2].seq(), None));
+        assert!(!tx.probes_then);
+        let (mut tx, _) = far_apart(Config::default());
+        tx.sack = false;
+        stream(&mut tx, 4);
+        assert!(!tx.probes_then);
+        assert_eq!(tx.rto_at, Some(millis(0) + tx.rto()));
     }
 
     #[test]

@@ -28,7 +28,7 @@ const MIN_RTT_AGE: Duration = Duration::from_secs(300);
 /// one showed is allowed for again, `TCP_RACK_RECOVERY_THRESH` of Linux.
 const CAREFUL_RECOVERIES: u8 = 16;
 /// What a timer waits at least, `TCP_TIMEOUT_MIN_US` of Linux.
-const TIMER_SLACK: Duration = Duration::from_millis(2);
+pub const TIMER_SLACK: Duration = Duration::from_millis(2);
 
 /// Data that was sent again.
 struct Repeat {
@@ -185,8 +185,23 @@ impl Flight {
     }
 
     #[cfg(test)]
+    pub fn is_reordered(&self) -> bool {
+        self.is_reordered
+    }
+
+    #[cfg(test)]
     pub fn min_rtt(&self) -> Option<Duration> {
         self.min_rtt.map(|(rtt, _)| rtt)
+    }
+
+    /// When the first that is not acknowledged was sent.
+    pub fn first_sent(&self) -> Option<Instant> {
+        self.records.get(0).map(|record| record.at)
+    }
+
+    /// Where what was sent last of all data starts.
+    pub fn last_start(&self) -> Seq {
+        self.start_of(self.records.len().saturating_sub(1))
     }
 
     /// Bytes past the first that is not acknowledged that were sent again.
@@ -403,13 +418,17 @@ impl Flight {
         }
     }
 
-    /// The peer had `length` bytes already that came again.
-    pub fn was_needless(&mut self, length: usize) {
+    /// The peer had `length` bytes already that came again. A probe is no sign
+    /// that segments overtake each other.
+    pub fn was_needless(&mut self, length: usize, is_probe: bool) {
         if length > self.repeated {
             // The network made that copy.
             return;
         }
         self.repeated -= length;
+        if is_probe {
+            return;
+        }
         self.is_reordered = true;
         if self.una >= self.lateness_until {
             self.lateness_until = self.end;
@@ -730,23 +749,23 @@ mod tests {
         flight.took(at(0), Duration::from_micros(80));
         let window = |flight: &Flight| flight.window(false, None, MSS).as_micros();
         // Nothing was sent again, so the network copied it.
-        flight.was_needless(MSS);
+        flight.was_needless(MSS, false);
         assert!(!flight.is_reordered);
         flight.lose_first(MSS);
         flight.sent(at(100), seq(0), seq(1), MSS);
-        flight.was_needless(MSS);
+        flight.was_needless(MSS, false);
         assert!(flight.is_reordered);
         assert_eq!(window(&flight), 40);
         // Once in a round trip.
         flight.lose_first(MSS);
         flight.sent(at(101), seq(0), seq(1), MSS);
-        flight.was_needless(MSS);
+        flight.was_needless(MSS, false);
         assert_eq!(window(&flight), 40);
         flight.acknowledged(at(200), seq(8), empty(), None);
         flight.sent(at(201), seq(8), seq(9), MSS);
         flight.lose_first(MSS);
         flight.sent(at(300), seq(8), seq(9), MSS);
-        flight.was_needless(MSS);
+        flight.was_needless(MSS, false);
         assert_eq!(window(&flight), 60);
         // A round trip is the most.
         let srtt = Some(Duration::from_micros(50));

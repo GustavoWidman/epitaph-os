@@ -1176,6 +1176,8 @@ impl net::tcp::Output for From<'_, '_> {
             Counter::Timeout => Stat::Timeout,
             Counter::SynRetransmit => Stat::SynRetransmit,
             Counter::FastRetransmit => Stat::FastRetransmit,
+            Counter::LossProbe => Stat::LossProbe,
+            Counter::LossProbeRecovery => Stat::LossProbeRecovery,
             Counter::OutOfOrder => Stat::OutOfOrder,
             Counter::OutOfOrderDrop => Stat::OutOfOrderDrop,
             Counter::ZeroWindowDrop => Stat::ZeroWindowDrop,

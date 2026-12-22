@@ -341,13 +341,18 @@ fn retransmission_timeout_backs_off_then_gives_up() {
         .filter(|(to_b, _, len, ..)| *to_b && *len == 4)
         .map(|entry| entry.4)
         .collect();
-    // The first send and fifteen retransmissions, each gap twice the last
-    // until the 120 s ceiling.
-    assert_eq!(sends.len(), 16, "{sends:?}");
+    // The first send, the probe of a lost tail, which does not count as a try,
+    // and fifteen retransmissions, each gap twice the last until the 120 s
+    // ceiling.
+    assert_eq!(sends.len(), 17, "{sends:?}");
     let gaps: Vec<u64> = sends
         .windows(2)
         .map(|w| w[1].since(w[0]).as_millis() as u64)
         .collect();
+    // The first timeout is as long after the probe as that was after the first
+    // send, which it would not be after a try.
+    let (probe, gaps) = (gaps[0], &gaps[1..]);
+    assert!(probe.abs_diff(gaps[0]) <= 2, "{probe} {gaps:?}");
     for pair in gaps.windows(2) {
         let (first, second) = (pair[0], pair[1]);
         assert!(
@@ -714,10 +719,11 @@ fn a_window_that_shut_over_lost_data() {
     };
     let mut net = Net::new(v4(1), v4(2), config, Faults::default(), 75);
     let (client, server) = handshake(&mut net);
-    let mut lost = false;
+    // The probe that asks for it gets lost as well.
+    let mut lost = 0;
     net.filter = Some(Box::new(move |from_a, seen| {
-        let drop = from_a && !lost && seen.len == tail;
-        lost |= drop;
+        let drop = from_a && lost < 2 && seen.len == tail;
+        lost += usize::from(drop);
         drop
     }));
     let data = pattern(whole * mss + tail, 76);
