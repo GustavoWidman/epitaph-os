@@ -10,6 +10,10 @@
 //! opens and truncates request a break and wait on the holder's inode queue
 //! until every conflicting holder downgrades, unlocks or times out.
 //!
+//! When a lock is let go, those of the threads that wait try again who can take
+//! theirs together. One that then does not, as a signal came or somebody else
+//! was faster, has the next try.
+//!
 //! A file has an entry here while something holds or awaits a lock on it.
 //! Whoever does keeps the file open, so its inode's address names it.
 
@@ -18,7 +22,7 @@ pub mod leases;
 use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
 
 use abi::{Errno, FcntlCmd, Flock, FlockOp, LockType};
-use vfs::{Dev, FdTable, Lock, LockKind, Locks, OpenFile, Span, Whence, LAST_BYTE};
+use vfs::{Dev, FdTable, Lock, LockKind, LockWaiters, Locks, OpenFile, Span, Whence, LAST_BYTE};
 
 use crate::{
     process::{
@@ -34,27 +38,99 @@ static FILES: [SpinLock<BTreeMap<usize, Arc<FileLocks>>>; 16] =
     [const { SpinLock::new(BTreeMap::new()) }; 16];
 
 /// The processes that wait for another's record lock, to find those that
-/// would wait for each other.
-static WAITS: SpinLock<Vec<Wait>> = SpinLock::new(Vec::new());
+/// would wait for each other: the holder's address by the waiter's and its
+/// thread.
+static WAITS: SpinLock<BTreeMap<(usize, i32), usize>> = SpinLock::new(BTreeMap::new());
 
 struct FileLocks {
     /// The file's device and inode number, for `/proc/locks`.
     id: (Dev, u64),
     state: SpinLock<State>,
-    /// Those who wait for a lock on the file, woken by any change.
+    /// Those who wait for a lease on the file to be broken.
     changed: WaitQueue,
 }
 
 #[derive(Default)]
 struct State {
     /// What `flock` took, each of the whole file.
-    whole: Locks<Owner>,
-    records: Locks<Owner>,
+    whole: Table,
+    records: Table,
     leases: leases::Leases,
 }
 
+/// Locks that see each other, and who waits for one.
+#[derive(Default)]
+struct Table {
+    held: Locks<Owner>,
+    waiting: LockWaiters<Owner, Arc<Waiter>>,
+}
+
+struct Waiter {
+    /// The address of the owner of the lock it waits for.
+    owner: usize,
+    thread: i32,
+    called: WaitQueue,
+}
+
+impl Waiter {
+    /// Its place in [`WAITS`].
+    fn place(&self) -> (usize, i32) {
+        (self.owner, self.thread)
+    }
+}
+
+impl PartialEq for Waiter {
+    fn eq(&self, other: &Self) -> bool {
+        core::ptr::eq(self, other)
+    }
+}
+
+impl Table {
+    /// Takes `lock`, or returns whose is in the way.
+    fn take(&mut self, lock: Lock<Owner>) -> Result<(), Owner> {
+        if let Some(other) = self.held.conflict(&lock) {
+            return Err(other.owner);
+        }
+        // A lock that replaces a stronger one lets others in.
+        if self.held.lock(lock) {
+            self.call();
+        }
+        Ok(())
+    }
+
+    fn unlock(&mut self, owner: Owner, span: Span) {
+        if self.held.unlock(owner, span) {
+            self.call();
+        }
+    }
+
+    /// Has `waiter` wait for `lock` until `behind` lets go of what is in the
+    /// way. Returns false if that one waits for the caller already.
+    fn wait(&mut self, waiter: &Arc<Waiter>, lock: Lock<Owner>, behind: Owner) -> bool {
+        if !record(waiter, &lock, behind) {
+            return false;
+        }
+        if self.waiting.wait(waiter.clone(), lock, behind) {
+            self.call();
+        }
+        true
+    }
+
+    /// Has those try again who can, now that a lock was let go or one that was
+    /// to try did not take its own.
+    fn call(&mut self) {
+        let waits =
+            |waiter: &Arc<Waiter>, wants: &Lock<Owner>, behind| record(waiter, wants, behind);
+        for waiter in self.waiting.call(&self.held, waits) {
+            // It waits for nobody until it has tried.
+            WAITS.lock().remove(&waiter.place());
+            waiter.called.wake_all();
+        }
+    }
+}
+
 impl State {
-    fn locks(&mut self, space: Space) -> &mut Locks<Owner> {
+    fn table(&mut self, space: Space) -> &mut Table {
         match space {
             Space::Whole => &mut self.whole,
             Space::Records => &mut self.records,
@@ -105,14 +181,6 @@ impl Owner {
     fn is_process(self) -> bool {
         self.pid != -1
     }
-}
-
-/// `waiter` waits on `file` for a lock that `holder`'s is in the way of.
-struct Wait {
-    file: usize,
-    waiter: usize,
-    holder: usize,
-    thread: i32,
 }
 
 /// What names a file: the address of its inode, or of the object behind a
@@ -172,19 +240,9 @@ impl Entry {
         self.locks.as_ref().expect("taken only on drop")
     }
 
-    /// Lets everyone who waits for a lock on the file look again. The
-    /// caller still has the state's lock, so no one is missed who saw the
-    /// file as it was.
-    fn changed(&self) {
-        WAITS.lock().retain(|wait| wait.file != self.key);
-        self.locks().changed.wake_all();
-    }
-
     fn unlock(&self, space: Space, owner: Owner, span: Span) {
         let mut state = self.locks().state.lock();
-        if state.locks(space).unlock(owner, span) {
-            self.changed();
-        }
+        state.table(space).unlock(owner, span);
     }
 
     /// Takes `lock`. While another is in its way, fails with `EAGAIN`, or
@@ -192,36 +250,39 @@ impl Entry {
     /// waits for the caller already, which is `EDEADLK`.
     fn lock(&self, space: Space, lock: Lock<Owner>, wait: bool) -> Result<(), Errno> {
         let locks = self.locks();
-        let thread = current().thread().tid();
+        if locks.state.lock().table(space).take(lock).is_ok() {
+            return Ok(());
+        }
+        if !wait {
+            return Err(Errno::EAGAIN);
+        }
+        let waiter = Arc::new(Waiter {
+            owner: lock.owner.address,
+            thread: current().thread().tid(),
+            called: WaitQueue::new(),
+        });
         let attempt = || {
             let mut state = locks.state.lock();
-            let held = state.locks(space);
-            let Some(other) = held.conflict(&lock) else {
-                held.lock(lock);
-                // A lock that replaces a stronger one lets others in.
-                self.changed();
-                return Some(Ok(()));
-            };
-            if !wait {
-                return Some(Err(Errno::EAGAIN));
-            }
-            if lock.owner.is_process() && other.owner.is_process() {
-                let wait = Wait {
-                    file: self.key,
-                    waiter: lock.owner.address,
-                    holder: other.owner.address,
-                    thread,
-                };
-                if !record(wait) {
-                    return Some(Err(Errno::EDEADLK));
+            let table = state.table(space);
+            match table.take(lock) {
+                Ok(()) => {
+                    // Whoever it is in the way of waits for it already.
+                    let _ = table.waiting.leave(&waiter);
+                    Some(Ok(()))
                 }
+                Err(other) if table.wait(&waiter, lock, other) => None,
+                Err(_) => Some(Err(Errno::EDEADLK)),
             }
-            None
         };
-        let outcome = signal::wait(&locks.changed, None, Restart::Sys, attempt);
-        if wait {
-            WAITS.lock().retain(|wait| wait.thread != thread);
+        let outcome = signal::wait(&waiter.called, None, Restart::Sys, attempt);
+        if !matches!(outcome, Ok(Some(Ok(())))) {
+            let mut state = locks.state.lock();
+            let table = state.table(space);
+            if table.waiting.leave(&waiter) {
+                table.call();
+            }
         }
+        WAITS.lock().remove(&waiter.place());
         outcome?.expect("no deadline")
     }
 }
@@ -234,8 +295,8 @@ impl Drop for Entry {
         let unused = files.get(&self.key).is_some_and(|locks| {
             let state = locks.state.lock();
             Arc::strong_count(locks) == 1
-                && state.whole.is_empty()
-                && state.records.is_empty()
+                && state.whole.held.is_empty()
+                && state.records.held.is_empty()
                 && state.leases.is_empty()
         });
         if unused {
@@ -244,26 +305,30 @@ impl Drop for Entry {
     }
 }
 
-/// Notes `wait`, in place of what its thread waited for before. Returns
-/// false if the holder waits, through any number of others, for the waiter.
-fn record(wait: Wait) -> bool {
+/// Notes that `waiter` waits for `lock` until `holder` lets go of what is in
+/// the way, in place of what it waited for before. Returns false if the holder
+/// waits, through any number of others, for the owner of `lock`.
+fn record(waiter: &Waiter, lock: &Lock<Owner>, holder: Owner) -> bool {
     let mut waits = WAITS.lock();
-    waits.retain(|other| other.thread != wait.thread);
+    waits.remove(&waiter.place());
+    if !lock.owner.is_process() || !holder.is_process() {
+        return true;
+    }
     // Each holder that is reached is looked at once.
-    let mut reached = Vec::from([wait.holder]);
+    let mut reached = Vec::from([holder.address]);
     let mut next = 0;
     while let Some(&holder) = reached.get(next) {
-        if holder == wait.waiter {
+        if holder == waiter.owner {
             return false;
         }
-        for other in waits.iter().filter(|other| other.waiter == holder) {
-            if !reached.contains(&other.holder) {
-                reached.push(other.holder);
+        for (_, &other) in waits.range((holder, i32::MIN)..=(holder, i32::MAX)) {
+            if !reached.contains(&other) {
+                reached.push(other);
             }
         }
         next += 1;
     }
-    waits.push(wait);
+    waits.insert(waiter.place(), holder.address);
     true
 }
 
@@ -287,13 +352,10 @@ pub fn flock(file: &OpenFile, operation: u32) -> Result<u64, Errno> {
     let entry = Entry::of(file)?;
     {
         let mut state = entry.locks().state.lock();
-        let held = state.whole.iter().find(|held| held.owner == owner).copied();
-        match held {
+        let held = state.whole.held.iter().find(|held| held.owner == owner);
+        match held.copied() {
             Some(held) if held.kind == kind => return Ok(0),
-            Some(_) => {
-                state.whole.unlock(owner, Span::FILE);
-                entry.changed();
-            }
+            Some(_) => state.whole.unlock(owner, Span::FILE),
             None => {}
         }
     }
@@ -340,7 +402,7 @@ pub fn fcntl(
         let kind = kind.ok_or(Errno::EINVAL)?;
         let wanted = Lock { owner, kind, span };
         let conflict = Entry::existing(&file)
-            .and_then(|entry| entry.locks().state.lock().records.conflict(&wanted));
+            .and_then(|entry| entry.locks().state.lock().records.held.conflict(&wanted));
         return Ok(Some(match conflict {
             Some(held) => describe(&held),
             None => Flock {
@@ -473,8 +535,8 @@ pub fn table() -> String {
             let file = entry.locks();
             let mut state = file.state.lock();
             state.leases.list(file, &mut out, &mut number);
-            let whole = state.whole.iter().map(|held| ("FLOCK ", held));
-            let records = state.records.iter().map(|held| match held.owner.pid {
+            let whole = state.whole.held.iter().map(|held| ("FLOCK ", held));
+            let records = state.records.held.iter().map(|held| match held.owner.pid {
                 -1 => ("OFDLCK", held),
                 _ => ("POSIX ", held),
             });

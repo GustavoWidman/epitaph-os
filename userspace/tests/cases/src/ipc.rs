@@ -81,6 +81,11 @@ impl Waiting {
         Waiting { children }
     }
 
+    /// The same once all of them sleep again, however often they woke.
+    pub fn again(self) -> Waiting {
+        Waiting::new(self.children.into_iter().map(|(pid, _)| pid))
+    }
+
     /// Waits until `count` of them have ended, with success, and nobody else
     /// woke.
     pub fn expect_ends(&mut self, count: usize, what: &str) {

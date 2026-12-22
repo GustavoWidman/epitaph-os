@@ -64,7 +64,7 @@ pub use self::inode::{
     WriteAt, S_ISGID, S_ISUID, S_ISVTX, WHITEOUT_DEV, XATTR_CREATE, XATTR_REPLACE,
 };
 pub use self::line::{Line, Watchers};
-pub use self::lock::{Lock, LockKind, Locks, Span, LAST_BYTE};
+pub use self::lock::{Lock, LockKind, LockWaiters, Locks, Span, LAST_BYTE};
 pub use self::mount::MountFlags;
 pub use self::mount_ns::{MountNs, NewMount};
 pub use self::names::{init as init_names, Known};
