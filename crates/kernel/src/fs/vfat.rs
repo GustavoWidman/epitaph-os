@@ -305,11 +305,42 @@ pub fn mount(
         file: None,
         usage: FileUsage::default(),
     });
-    Ok(Arc::new(Volume {
+    let volume = Arc::new(Volume {
         root,
         source,
         device,
-    }))
+    });
+    let mut mounted = MOUNTED.lock();
+    // A mount that failed after this left its volume here.
+    mounted.retain(|listed| listed.volume.strong_count() > 0);
+    mounted.push(Arc::new(Listed {
+        volume: Arc::downgrade(&volume),
+        is_mounted: Mutex::new(true),
+    }));
+    drop(mounted);
+    Ok(volume)
+}
+
+/// A volume in [`MOUNTED`].
+struct Listed {
+    volume: Weak<Volume>,
+    /// Held while `sync` has the volume, so that its unmount leaves it in use
+    /// by nobody. A disk may take long to answer: no other volume waits.
+    is_mounted: Mutex<bool>,
+}
+
+static MOUNTED: SpinLock<Vec<Arc<Listed>>> = SpinLock::new(Vec::new());
+
+/// Makes what every mounted volume holds durable, as `sync` asks.
+pub(super) fn sync_all() {
+    let mounted = MOUNTED.lock().clone();
+    for listed in mounted {
+        let is_mounted = listed.is_mounted.lock();
+        let volume = listed.volume.upgrade().filter(|_| *is_mounted);
+        if let Some(volume) = volume.filter(|volume| !volume.read_only()) {
+            let _ = volume.sync();
+        }
+    }
 }
 
 impl FileSystem for Volume {
@@ -391,10 +422,22 @@ impl FileSystem for Volume {
         Options::parse(bytes).map(drop)
     }
     fn unmounted(&self) {
-        let mut state = self.root.shared.state.lock();
-        if state.reap(true).is_ok() {
-            let _ = state.fs.unmount();
+        let listed = {
+            let mut mounted = MOUNTED.lock();
+            let is_self = |one: &Arc<Listed>| core::ptr::eq(one.volume.as_ptr(), self);
+            let at = mounted.iter().position(is_self);
+            at.map(|at| mounted.swap_remove(at))
+        };
+        if let Some(listed) = listed {
+            *listed.is_mounted.lock() = false;
         }
+        let mut state = self.root.shared.state.lock();
+        // A volume that a removed file could not be freed on stays marked as in
+        // use, for fsck.
+        let _ = match state.reap(true) {
+            Ok(()) => state.fs.unmount(),
+            Err(_) => state.fs.sync(),
+        };
         self.root.shared.publish(&state.fs);
     }
 }

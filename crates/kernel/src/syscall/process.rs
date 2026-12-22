@@ -566,8 +566,8 @@ pub fn reboot(magic1: u32, magic2: u32, cmd: u32) -> Result {
     }
 }
 
-/// `sync`: commits every disk filesystem; the others hold everything in
-/// memory already.
+/// `sync`: makes what every filesystem on a disk holds durable; the others
+/// hold everything in memory already.
 pub fn sync() -> Result {
     crate::fs::caches::sync_all();
     Ok(0)
