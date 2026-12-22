@@ -75,9 +75,9 @@ impl Ends {
 /// own, or the one mounted at `pts` in the same directory.
 fn instance(node: &Path) -> Result<(Path, Arc<DevPts>), Errno> {
     let root = match DevPts::of(node) {
-        Some(_) => vfs().parent_of(node),
+        Some(_) => vfs().parent_of(node)?,
         None => vfs()
-            .entry(&vfs().parent_of(node), b"pts")
+            .entry(&vfs().parent_of(node)?, b"pts")
             .ok()
             .filter(Path::is_mount_root)
             .ok_or(Errno::ENODEV)?,

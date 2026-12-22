@@ -384,6 +384,23 @@ impl Mount {
         self.usage.flags()
     }
 
+    /// Whether the mount shows its whole filesystem, and not a part of it.
+    fn is_whole(&self) -> bool {
+        Arc::ptr_eq(&self.root, &self.fs.root)
+    }
+
+    /// The directory above `dentry`, which is not the root of the mount, or
+    /// itself at the root of the filesystem. `ENOENT` where that is not in
+    /// the part the mount shows: a rename through another mount may take a
+    /// directory out of it, and `..` must not lead on from there.
+    pub(crate) fn directory_above(&self, dentry: &Arc<Dentry>) -> Result<Arc<Dentry>> {
+        let above = dentry.parent().unwrap_or_else(|| dentry.clone());
+        match self.is_whole() || above.is_within(&self.root) {
+            true => Ok(above),
+            false => Err(Errno::ENOENT),
+        }
+    }
+
     /// Counts a walk that came to the mount. One that many come to gets a
     /// share for each CPU. The caller has no lock.
     #[inline]

@@ -457,54 +457,34 @@ impl<'a> Walk<'a> {
         if self.rules & RESOLVE_BENEATH != 0 && from.same(self.root()) {
             return Err(Errno::EXDEV);
         }
-        let above = self.above(from);
+        let above = self.above(from)?;
         // A directory that a rename moved out of the root on the way leads
         // up past it.
-        if self.is_scoped() && !self.is_within_root(&above) {
+        if self.is_scoped() && !above.is_under(self.root()) {
             return Err(Errno::EAGAIN);
         }
         self.cross(from, above)
     }
 
-    fn is_within_root(&self, path: &Path) -> bool {
-        let mut at = path.clone();
-        loop {
-            if at.same(self.root()) {
-                return true;
-            }
-            let above = self.above(&at);
-            if above.same(&at) {
-                return false;
-            }
-            at = above;
-        }
-    }
-
-    /// The directory above `from`, or itself if it is a root.
-    fn above(&self, from: &Path) -> Path {
+    /// The directory above `from`, or itself if it is a root. `ENOENT`
+    /// outside of what a mount shows, as `Mount::directory_above` says.
+    fn above(&self, from: &Path) -> Result<Path> {
         let mut at = from.clone();
         loop {
             if at.same(self.root()) {
-                return at;
+                return Ok(at);
             }
-            if at.is_mount_root() {
-                match at.mount.mountpoint() {
-                    Some(mountpoint) => {
-                        at = mountpoint;
-                        continue;
-                    }
-                    None => return at,
-                }
-            }
-            return match at.dentry.parent() {
-                Some(dentry) => cover(Path {
+            if !at.is_mount_root() {
+                let dentry = at.mount.directory_above(&at.dentry)?;
+                return Ok(cover(Path {
                     mount: at.mount,
                     dentry,
-                }),
-                // Moved out of the part a bind mount shows, up to the root
-                // of the filesystem.
-                None => at,
-            };
+                }));
+            }
+            match at.mount.mountpoint() {
+                Some(mountpoint) => at = mountpoint,
+                None => return Ok(at),
+            }
         }
     }
 }
