@@ -361,13 +361,14 @@ pub fn in_use(kind: Kind) -> u64 {
 }
 
 /// How many pages programs could have before one of them has to end: those
-/// that are free and not kept back, and those of files but for what programs
-/// run of them.
+/// that are free and not kept back, those of files but for what programs run
+/// of them, and what filesystems can read again.
 pub fn available() -> u64 {
     let free = crate::mm::stats().free_bytes / PAGE_SIZE as u64;
     let files = in_use(Kind::File);
     let running = Short::Machine.spared().min(files / 2);
-    free.saturating_sub(frame::kept() as u64) + files - running
+    let known = caches::reclaimable_pages() as u64;
+    free.saturating_sub(frame::kept() as u64) + files - running + known
 }
 
 /// Notes what the new page at `frame` holds, and charges it to the group of
