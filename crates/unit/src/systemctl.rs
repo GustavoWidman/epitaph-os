@@ -220,7 +220,9 @@ pub fn lacks(arguments: &[String]) -> bool {
 
 /// The words that are neither options nor their values, the verb first.
 fn words(arguments: &[String]) -> impl Iterator<Item = &str> {
-    const VALUED: [&str; 15] = [
+    const VALUED: [&str; 17] = [
+        "--kill-value",
+        "--kill-subgroup",
         "--type",
         "--state",
         "--property",
@@ -253,6 +255,30 @@ fn words(arguments: &[String]) -> impl Iterator<Item = &str> {
         if takes_next {
             rest.next();
         }
+    })
+}
+
+/// What a command line asks for that systemd has and this manager does not.
+/// Its client would only report that the manager lacks a D-Bus method.
+fn absent(arguments: &[String]) -> Option<&'static str> {
+    let given = |option: &str| {
+        let mut options = arguments.iter().take_while(|argument| *argument != "--");
+        options.any(|argument| argument.split('=').next() == Some(option))
+    };
+    Some(match words(arguments).next()? {
+        "freeze" | "thaw" => "freeze",
+        "clean" => "clean",
+        "bind" | "mount-image" => "mounts into a running unit",
+        "log-level" | "service-log-level" => "log level to read or set",
+        "log-target" | "service-log-target" => "log target to read or set",
+        "service-watchdogs" => "switch for the watchdogs of services",
+        "enqueue-marked" => "units marked for a restart",
+        "kill" if given("--kill-value") => "value to send with a signal",
+        "kill" if given("--kill-subgroup") => "way to signal a part of a unit",
+        "list-jobs" if given("--after") || given("--before") => {
+            "record of which job waits for which"
+        }
+        _ => return None,
     })
 }
 
@@ -410,6 +436,9 @@ pub fn immediate(arguments: &[String]) -> Option<EmergencyAction> {
 
 /// Reads the arguments of `systemctl`, without its own name.
 pub fn parse(arguments: &[String]) -> Result<Call, String> {
+    if let Some(what) = absent(arguments) {
+        return Err(format!("This manager has no {what}."));
+    }
     let (options, words) = options(arguments)?;
     let mut words = words.into_iter();
     let verb = words.next();
