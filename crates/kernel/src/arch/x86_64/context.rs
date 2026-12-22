@@ -3,7 +3,7 @@ core::arch::global_asm!(include_str!("../../asm/x86_64_switch.asm"));
 
 use core::arch::asm;
 
-use super::{cpu, exception, gdt, user, X86_64};
+use super::{cpu, exception, gdt, leaks, user, X86_64};
 use crate::arch::contract::context::Context;
 
 pub(super) const IA32_GS_BASE: u32 = 0xc000_0101;
@@ -27,6 +27,7 @@ impl Context for X86_64 {
         unsafe { local.load() };
         exception::use_interrupt_stacks();
         user::init_cpu();
+        leaks::init_cpu();
         cpu::write_msr(IA32_GS_BASE, percpu as u64);
         cpu::write_msr(IA32_KERNEL_GS_BASE, 0);
     }

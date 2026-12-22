@@ -162,6 +162,31 @@ Epitaph moves about a third more pages than Linux for the same program. A progra
 
 The kernel never uses floating point, and two routines of it use SIMD registers: ChaCha20 and AES-XTS, whose assembly saves each vector register it touches on the stack and puts it back, so they may run anywhere, in an interrupt too, over whatever a user task left there. `x86_64` builds for `x86_64-unknown-none`, which is soft-float. `aarch64` builds for `aarch64-unknown-none-softfloat`. Because of that, a trap from user space saves only general registers. Each user task keeps a `UserContext` with its FPU and SIMD registers and its TLS pointer, and the scheduler saves and restores it on a context switch. On `aarch64` the registers are `q0` to `q31`, `FPSR` and `FPCR`. On `x86_64` they are those of the x87, SSE, AVX and AVX-512 that the CPU has, in an area whose layout the CPU tells (`arch/x86_64/fpu.rs`, `ptrace::xsave`). `XSAVEOPT` leaves out what did not change since the area was loaded. There is no AMX, whose registers take 8 KiB more for each thread. While a task runs, the CPU registers hold the truth, so a syscall that reads or sets TLS goes to the register, not to the trap frame.
 
+## Leaks of the CPU
+
+A CPU runs ahead of the checks of a program and of the kernel, and what it reads then leaves traces that a program can measure. The files in `/sys/devices/system/cpu/vulnerabilities` say, in Linux's words, which of these leaks the CPU has and whether the kernel does something about them. The `errata` crate has Linux's lists of the CPUs and decides both.
+
+The kernel has the guards that cost little:
+
+- The number of a system call and the user address of a copy go through instructions that bound them without a branch, so a CPU that guesses the check wrong reads the first entry of the table or no memory of the kernel. On `x86_64` an `lfence` follows the `swapgs` of each exception. Other indexes that a program chooses, such as descriptors, have only their checks.
+- On `x86_64` a program chooses no targets for the kernel's branches where a register sees to that for good: `IA32_SPEC_CTRL.IBRS` on Intel CPUs since Cascade Lake, `EFER.AIBRSE` on AMD ones since Zen 4, and `BHI_DIS_S` for the history of branches. With the last one, the CPU guesses wrong wherever an indirect branch goes elsewhere than the time before, so the kernel is compiled without jump tables, which made opening a file about 10% slower on a Xeon 6. Neither `IBRS` nor `BHI_DIS_S` makes a measurable difference there. `mitigations=off` on the command line leaves these three off.
+- On Zen 2 with old microcode, outside a virtual machine, a bit of `DE_CFG` keeps `vzeroupper` from showing a program the vector registers of another.
+
+It has none of the guards that cost time at each system call or switch, so a machine that runs programs which do not trust each other needs a CPU without these leaks:
+
+| Leak | CPUs | What a program can read |
+| --- | --- | --- |
+| Meltdown | Intel before Cascade Lake, Cortex-A75 | All memory, without help from the kernel. A line at boot says so |
+| MDS, TAA, MMIO, RFDS, TSA | Intel up to about Ice Lake and small cores, Zen 3 and 4 | What the same core handled a moment ago |
+| Spectre v2 | Those without the registers above, and Arm CPUs without `CSV2` | Memory of the kernel, with fitting code in it |
+| Spectre v2 between programs | Most | Memory of another program on the same core: nothing clears the predictors on a switch |
+| Branch history | Arm CPUs from Cortex-A72 to Neoverse V2, Intel without `BHI_DIS_S` | Memory of the kernel, with fitting code in it |
+| Retbleed, SRSO, ITS | Zen 1 to 5, Intel from Skylake to Rocket Lake | Memory of the kernel, with fitting code in it |
+
+A hypervisor guards itself and its guests from each other, and not the programs of one guest. The kernel loads no microcode: the firmware or the hypervisor has to.
+
+`cargo test -p errata` checks the lists and the words, `ktest::smp::control_registers` reads the registers back on each CPU, and `user::cpu_leaks` reads the files on both kernels.
+
 ## What an AArch64 program can use
 
 Each CPU records its ID registers as it comes up. Before the first program runs, the kernel takes the lowest level of each usable field across the online CPUs. The signed FP and AdvSIMD levels put absence below even the base level. The table in `crates/abi/src/aarch64/hwcap.rs` selects the fields an EL0 `mrs` can see and gives each bit of the three ELF capability words its name in `/proc/cpuinfo`. MIDR identifies the CPU reading it. MPIDR hides affinity, and the hidden debug version and translation granules use Linux's fixed encodings.

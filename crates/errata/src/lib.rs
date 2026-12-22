@@ -3,4 +3,6 @@
 
 #![no_std]
 
+pub mod aarch64;
+pub mod leaks;
 pub mod x86_64;

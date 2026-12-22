@@ -1,8 +1,15 @@
 //! AArch64 capabilities shared by exec, procfs and trapped MRS instructions.
 
-use core::arch::asm;
+use core::{
+    arch::asm,
+    fmt::{self, Write},
+};
 
 use abi::aarch64::hwcap::{Register::*, Registers, Source};
+use errata::{
+    aarch64 as leaky,
+    leaks::{Leak, NOT_AFFECTED, VULNERABLE},
+};
 use spin::Once;
 
 use crate::{
@@ -119,6 +126,34 @@ pub(super) fn store_bypass() -> StoreBypass {
         } else {
             StoreBypass::Never
         }
+    })
+}
+
+/// Writes how it is with `leak` on the CPU that has the most of it, in Linux's
+/// words.
+pub(crate) fn tell_leak(leak: Leak, out: &mut dyn Write) -> fmt::Result {
+    let online = percpu::online();
+    let cpus = || {
+        let cpus = online.iter().filter_map(|cpu| CPUS[cpu].get());
+        cpus.map(|cpu| leaky::Cpu {
+            midr: cpu.midr,
+            pfr0: cpu.ids.0[Pfr0 as usize],
+            mmfr1: cpu.ids.0[Mmfr1 as usize],
+        })
+    };
+    out.write_str(match leak {
+        Leak::Meltdown if cpus().any(|cpu| cpu.has_meltdown()) => VULNERABLE,
+        Leak::SpectreV1 => "Mitigation: __user pointer sanitization",
+        Leak::SpectreV2 => match cpus().map(|cpu| cpu.branches()).max() {
+            Some(branches) => branches.text(),
+            None => VULNERABLE,
+        },
+        Leak::StoreBypass => match store_bypass() {
+            StoreBypass::Never => NOT_AFFECTED,
+            StoreBypass::ByThread => "Mitigation: Speculative Store Bypass disabled via prctl",
+            StoreBypass::Always => VULNERABLE,
+        },
+        _ => NOT_AFFECTED,
     })
 }
 

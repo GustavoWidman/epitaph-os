@@ -1,5 +1,7 @@
 //! By the vendor, family, model and stepping that `cpuid` gives.
 
+pub mod leaks;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Vendor {
     Intel,

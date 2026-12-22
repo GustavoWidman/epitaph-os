@@ -1,3 +1,7 @@
+use alloc::string::String;
+
+use errata::leaks::Leak;
+
 pub(crate) mod contract;
 
 #[cfg(target_arch = "aarch64")]
@@ -48,6 +52,19 @@ pub(crate) fn has_aes() -> bool {
 pub(crate) fn has_aes() -> bool {
     const NEEDED: u32 = 1 << 25 | 1 << 19;
     core::arch::x86_64::__cpuid(1).ecx & NEEDED == NEEDED
+}
+
+#[cfg(target_arch = "aarch64")]
+use aarch64::features::tell_leak;
+#[cfg(target_arch = "x86_64")]
+use x86_64::leaks::tell as tell_leak;
+
+/// How it is with `leak`, in the words that Linux has for it.
+pub(crate) fn leak(leak: Leak) -> String {
+    let mut text = String::new();
+    // Nothing fails to go into a string.
+    let _ = tell_leak(leak, &mut text);
+    text
 }
 
 #[cfg(all(target_arch = "aarch64", feature = "ktest"))]
