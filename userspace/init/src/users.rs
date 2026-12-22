@@ -1,5 +1,6 @@
 //! Users and groups, from `/etc/passwd` and `/etc/group`.
 
+use std::collections::HashSet;
 use std::fs;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,29 +79,24 @@ pub fn memberships(user: &str) -> Vec<u32> {
         .collect()
 }
 
-/// The range systemd takes the numbers of dynamic users from.
-const DYNAMIC: std::ops::RangeInclusive<u32> = 61184..=65519;
-
-/// The user of a service with `DynamicUser=`: the same number whenever the
-/// service has the same name, unless a user has it.
-pub fn dynamic(name: &str) -> User {
-    let hash = name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
-    });
-    let count = DYNAMIC.end() - DYNAMIC.start() + 1;
-    let first = (hash % u64::from(count)) as u32;
-    let taken: Vec<u32> = lines("/etc/passwd")
-        .iter()
-        .filter_map(|fields| fields.get(2)?.parse().ok())
+/// Whether a user or a group has the number.
+pub fn is_taken() -> impl Fn(u32) -> bool {
+    let numbers = |path| {
+        let number = |fields: Vec<String>| fields.get(2)?.parse().ok();
+        lines(path).into_iter().filter_map(number)
+    };
+    let taken: HashSet<u32> = numbers("/etc/passwd")
+        .chain(numbers("/etc/group"))
         .collect();
-    let uid = (0..count)
-        .map(|step| DYNAMIC.start() + (first + step) % count)
-        .find(|uid| !taken.contains(uid))
-        .unwrap_or(DYNAMIC.start() + first);
+    move |id| taken.contains(&id)
+}
+
+/// The user of a service with `DynamicUser=`, whose number is `id`.
+pub fn dynamic(name: &str, id: u32) -> User {
     User {
         name: name.to_string(),
-        uid,
-        gid: uid,
+        uid: id,
+        gid: id,
         home: "/".to_string(),
         shell: "/sbin/nologin".to_string(),
     }

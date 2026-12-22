@@ -1,0 +1,94 @@
+//! The users that exist only while a service with `DynamicUser=` runs.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::name::Name;
+
+/// The range systemd takes their numbers from.
+const RANGE: std::ops::RangeInclusive<u32> = 61184..=65519;
+
+/// Those there are, by name.
+#[derive(Default)]
+pub struct DynamicUsers(BTreeMap<String, User>);
+
+struct User {
+    id: u32,
+    /// The units that run as this user.
+    units: BTreeSet<Name>,
+}
+
+impl DynamicUsers {
+    /// The number of the user `name`, and of its group, for as long as `unit`
+    /// runs. It is the same each time unless somebody has it: another dynamic
+    /// user, or whoever `is_taken` knows of.
+    pub fn take(&mut self, name: &str, unit: &Name, is_taken: impl Fn(u32) -> bool) -> Option<u32> {
+        if let Some(user) = self.0.get_mut(name) {
+            user.units.insert(unit.clone());
+            return Some(user.id);
+        }
+        let hash = name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+        let count = RANGE.end() - RANGE.start() + 1;
+        let first = (hash % u64::from(count)) as u32;
+        let own: BTreeSet<u32> = self.0.values().map(|user| user.id).collect();
+        let id = (0..count)
+            .map(|step| RANGE.start() + (first + step) % count)
+            .find(|id| !own.contains(id) && !is_taken(*id))?;
+        let units = [unit.clone()].into();
+        self.0.insert(name.to_string(), User { id, units });
+        Some(id)
+    }
+
+    /// `unit` runs no more.
+    pub fn release(&mut self, unit: &Name) {
+        self.0.retain(|_, user| {
+            user.units.remove(unit);
+            !user.units.is_empty()
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOBODY: fn(u32) -> bool = |_| false;
+
+    #[test]
+    fn two_users_never_have_one_number() {
+        // More than enough for names whose hashes are the same.
+        let mut users = DynamicUsers::default();
+        let mut seen = BTreeSet::new();
+        for number in 0..2000 {
+            let unit = Name::new(&format!("a{number}.service"));
+            let id = users.take(&format!("a{number}"), &unit, NOBODY).unwrap();
+            assert!(RANGE.contains(&id) && seen.insert(id), "{id} again");
+        }
+    }
+
+    #[test]
+    fn a_user_keeps_its_number_until_its_last_unit_ends() {
+        let [a, b, c] = ["a.service", "b.service", "c.service"].map(Name::new);
+        let mut users = DynamicUsers::default();
+        let id = users.take("shared", &a, NOBODY).unwrap();
+        // Whoever it is that has the number now is this user.
+        assert_eq!(users.take("shared", &a, |_| true), Some(id));
+        assert_eq!(users.take("shared", &b, |_| true), Some(id));
+        users.release(&a);
+        assert_eq!(users.take("shared", &c, |_| true), Some(id));
+        users.release(&b);
+        users.release(&c);
+        assert!(users.0.is_empty());
+        assert_eq!(users.take("shared", &a, NOBODY), Some(id));
+        users.release(&a);
+        let other = users.take("shared", &a, |taken| taken == id).unwrap();
+        assert_ne!(other, id);
+    }
+
+    #[test]
+    fn there_is_no_user_without_a_free_number() {
+        let unit = Name::new("a.service");
+        assert_eq!(DynamicUsers::default().take("a", &unit, |_| true), None);
+    }
+}

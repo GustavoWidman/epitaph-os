@@ -401,6 +401,7 @@ impl Init {
         if let Some(claims) = self.owners.remove(name) {
             self.disown(claims);
         }
+        self.dynamic_users.release(name);
     }
 
     /// Removes the IPC objects of a user and a group, if one of the units
@@ -664,7 +665,7 @@ impl Init {
         let mut shared = None;
         if is_program {
             shared = self.share(name, &spawn.exec, &spawn.joins)?;
-            let found = Identity::find(name.as_str(), &spawn.exec);
+            let found = Identity::find(name, &spawn.exec, &mut self.dynamic_users);
             if let Ok(found) = &found {
                 let removes = spawn.exec.sandbox.remove_ipc;
                 let claims = [found.uid(), found.gid].map(|id| Some((id?, removes)));

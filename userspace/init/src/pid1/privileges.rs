@@ -8,7 +8,9 @@ use std::os::fd::AsRawFd;
 use abi::Personality;
 use unit::config::exec::{Exec, ALL_CAPABILITIES};
 use unit::config::sandbox::{Keyring, PrivateUsers};
+use unit::dynamic::DynamicUsers;
 use unit::mounts::id_map;
+use unit::name::Name;
 use unit::seccomp;
 
 use super::failure::{
@@ -29,18 +31,28 @@ const CAP_SETPCAP: u64 = 1 << 8;
 const CAP_SYS_ADMIN: u64 = 1 << 21;
 
 impl Identity {
-    pub fn find(unit: &str, exec: &Exec) -> Result<Identity, Failure> {
+    /// Who the processes of `unit` become. `given` are the users that exist
+    /// only while services run.
+    pub fn find(unit: &Name, exec: &Exec, given: &mut DynamicUsers) -> Result<Identity, Failure> {
+        let mut dynamic = |name: &str| {
+            let id = given.take(name, unit, users::is_taken());
+            id.map(|id| users::dynamic(name, id))
+                .ok_or_else(|| Failure {
+                    status: USER,
+                    problem: "find a number for its user".to_string(),
+                })
+        };
         let known = exec.user.as_deref().map(|name| (name, users::user(name)));
         let user = match known {
             Some((_, Some(user))) => Some(user),
-            Some((name, None)) if exec.dynamic_user => Some(users::dynamic(name)),
+            Some((name, None)) if exec.dynamic_user => Some(dynamic(name)?),
             Some((name, None)) => {
                 return Err(Failure {
                     status: USER,
                     problem: format!("find the user {name}"),
                 })
             }
-            None if exec.dynamic_user => Some(users::dynamic(unit)),
+            None if exec.dynamic_user => Some(dynamic(unit.as_str())?),
             None if exec.pam_name.is_some() => users::user("root"),
             None => None,
         };
