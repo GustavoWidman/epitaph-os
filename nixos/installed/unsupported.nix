@@ -6,8 +6,11 @@
 let
   types = [
     "auto" "cairn" "cgroup2" "configfs" "debugfs" "devpts" "devtmpfs" "ext4"
-    "hugetlbfs" "mqueue" "overlay" "proc" "ramfs" "sysfs" "tmpfs" "tracefs" "vfat"
+    "fuse" "hugetlbfs" "mqueue" "overlay" "proc" "ramfs" "rclone" "sshfs" "sysfs"
+    "tmpfs" "tracefs" "vfat"
   ];
+  # A program serves the files of the types fuse.*, and those of rclone and sshfs.
+  isKnown = type: lib.elem type types || lib.hasPrefix "fuse." type;
   # The initramfs mounts the root alone. The programs and the state that
   # activation reads have to be there.
   early = [ "/nix" "/nix/store" "/etc" "/usr" "/var" "/var/lib" "/var/lib/nixos" ];
@@ -40,7 +43,7 @@ in
       "Nothing in Epitaph's initramfs sets up LVM, RAID or LUKS volumes, so it cannot mount ${at fs} from ${fs.device}.")
     ++ refuse (lib.filter isMapped required) (fs:
       "Nothing on Epitaph sets up LVM, RAID or LUKS volumes at boot, so it cannot mount ${at fs} from ${fs.device}. ${optional}")
-    ++ refuse (lib.filter (fs: !isBound fs && !lib.elem fs.fsType types) required) (fs:
+    ++ refuse (lib.filter (fs: !isBound fs && !isKnown fs.fsType) required) (fs:
       "Epitaph cannot mount ${at fs}, as it has no ${fs.fsType}. ${optional}")
     ++ refuse loops (it:
       "Epitaph takes no swap on a loop disk, which the encrypted swap file ${it.device} needs. Leave out its randomEncryption, or give a partition without size.");
