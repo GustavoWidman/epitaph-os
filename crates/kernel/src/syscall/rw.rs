@@ -50,7 +50,8 @@ impl Manner {
     }
 
     /// As the `RWF_*` flags in `raw` change the file's own.
-    /// `EOPNOTSUPP` for a flag the kernel or the file does not know.
+    /// `EOPNOTSUPP` for a flag the kernel or the file does not know, and
+    /// `EPERM` for writing over what an append-only file has.
     pub fn with_flags(file: &OpenFile, raw: u32) -> Result<Manner> {
         let mut manner = Manner::of(file);
         let known = RWF_HIPRI | RWF_DSYNC | RWF_SYNC | RWF_NOWAIT | RWF_APPEND | RWF_NOAPPEND;
@@ -69,7 +70,10 @@ impl Manner {
                 manner.flags |= means;
             }
         }
-        if raw & RWF_NOAPPEND != 0 {
+        if raw & RWF_NOAPPEND != 0 && manner.flags.contains(OpenFlags::O_APPEND) {
+            if is_append_only(file) {
+                return Err(Errno::EPERM);
+            }
             manner.flags = manner.flags & !OpenFlags::O_APPEND;
         }
         manner.nowait = raw & RWF_NOWAIT != 0;
@@ -83,6 +87,12 @@ impl Manner {
             false => transfer(),
         }
     }
+}
+
+/// Whether nothing the file has may change, only come after it.
+pub(crate) fn is_append_only(file: &OpenFile) -> bool {
+    file.path()
+        .is_some_and(|path| path.has_flag(vfs::flags::APPEND))
 }
 
 /// A sink for [`OpenFile::read_to`] that copies each piece to the user

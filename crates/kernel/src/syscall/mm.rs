@@ -7,6 +7,7 @@ use vfs::{FileType, MountFlags, OpenFile};
 
 use super::{
     advice::{may_lock, populate_new},
+    rw::is_append_only,
     Result,
 };
 use crate::{
@@ -202,8 +203,11 @@ pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64)
     let access = file.access().ok_or(Errno::EBADF)?;
     if !access.readable()
         || (sharing == Sharing::Shared
-            && protection.contains(Protection::WRITE)
-            && !access.writable())
+            && match access.writable() {
+                // Whatever may be done with the mapping now.
+                true => is_append_only(&file),
+                false => protection.contains(Protection::WRITE),
+            })
     {
         return Err(Errno::EACCES);
     }

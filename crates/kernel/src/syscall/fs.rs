@@ -11,7 +11,7 @@ use cred::Capability;
 use landlock::Fs;
 use vfs::{Access, FdTable, FileType, OpenFile, Path, TrimRange, Whence};
 
-use super::{mount_ids, net::AnySocket, read_path, with_caller, Result};
+use super::{mount_ids, net::AnySocket, read_path, rw::is_append_only, with_caller, Result};
 use crate::{
     fs::vfs,
     locks,
@@ -423,9 +423,7 @@ fn control(files: &FdTable, personality: Personality, fd: i32, cmd: u32, arg: u6
             let file = files.get(fd)?;
             let flags = OpenFlags::decode(personality, arg as u32);
             if flags.contains(OpenFlags::O_APPEND) != file.flags().contains(OpenFlags::O_APPEND)
-                && file
-                    .path()
-                    .is_some_and(|path| path.has_flag(vfs::flags::APPEND))
+                && is_append_only(&file)
             {
                 return Err(Errno::EPERM);
             }

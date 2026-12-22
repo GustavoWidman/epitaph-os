@@ -149,6 +149,10 @@ impl MemoryObject for FileObject {
     }
 
     fn punch(&self, range: Range<u64>) -> Result<(), Errno> {
+        // Of a file that got the flag after it was mapped.
+        if self.path().has_flag(vfs::flags::PROTECTED) {
+            return Err(Errno::EPERM);
+        }
         let page = PAGE_SIZE as u64;
         let len = (range.end - range.start).saturating_mul(page);
         let mode = FallocFlags::FALLOC_FL_PUNCH_HOLE | FallocFlags::FALLOC_FL_KEEP_SIZE;
