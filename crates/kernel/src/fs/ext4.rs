@@ -669,23 +669,28 @@ impl Shared {
             }
         };
         let first = attempt()?;
-        first.map_or_else(|| self.after_commits(attempt), Ok)
+        first.map_or_else(|| self.after_commits(attempt, || self.commit_frees()), Ok)
     }
 
     /// What `attempt` makes, tried again after each of up to
     /// [`TRIES_FOR_ROOM`] commits while it finds no room, which it says with
     /// `None`: blocks freed by the running transaction come back only with
-    /// its commit, and others may take them first. Without any to come back
-    /// there is no commit, so a call that fails on a full disk stays cheap,
-    /// but one more try, as a commit may have ended since the last. No trim
-    /// holds blocks during these tries.
-    fn after_commits<T>(&self, attempt: impl Fn() -> Result<Option<T>, Errno>) -> Result<T, Errno> {
+    /// its commit, and others may take them first. `frees` says whether a
+    /// commit gives back what it lacks. Without any to come back there is no
+    /// commit, so a call that fails on a full disk stays cheap, but one more
+    /// try, as a commit may have ended since the last. No trim holds blocks
+    /// during these tries.
+    fn after_commits<T>(
+        &self,
+        attempt: impl Fn() -> Result<Option<T>, Errno>,
+        frees: impl Fn() -> bool,
+    ) -> Result<T, Errno> {
         if !sched::may_wait() {
             return Err(Errno::EAGAIN);
         }
         let _one = self.turn_to_commit();
         for _ in 0..TRIES_FOR_ROOM {
-            let frees = self.commit_frees();
+            let frees = frees();
             if frees {
                 self.commit_in_turn(None)?;
             }
@@ -965,6 +970,38 @@ impl Shared {
         })
     }
 
+    /// Makes `change`, a change of names that may need a new inode, tried
+    /// again as [`Shared::after_commits`] while it finds none free, or no
+    /// block: an unlinked file keeps its inode until a commit. A failed try
+    /// must leave the filesystem whole. The caller holds none of the locks a
+    /// commit takes, nor a writeback lock.
+    fn change_names<T>(
+        &self,
+        change: impl Fn(&mut Filesystem<Source>) -> Result<T, Errno>,
+    ) -> Result<T, Errno> {
+        let attempt = || {
+            let result = change(&mut self.write_as_caller());
+            match result {
+                Err(Errno::ENOSPC) => Ok(None),
+                result => result.map(Some),
+            }
+        };
+        if let Some(done) = attempt()? {
+            return Ok(done);
+        }
+        if sched::may_wait() {
+            self.wait_for_removed()?;
+        }
+        self.after_commits(attempt, || {
+            // Blocks are no help to a change that lacks an inode.
+            let has_inodes = self.fs.read().stats().free_inodes != 0;
+            match has_inodes {
+                true => self.commit_frees(),
+                false => self.any_doomed(),
+            }
+        })
+    }
+
     /// Commits if fewer than `needed` blocks are free, and it frees the
     /// blocks of an unlinked file that nothing holds any more. Those freed
     /// since the last commit count as free where blocks are kept from the
@@ -1011,7 +1048,7 @@ impl Shared {
         if sched::may_wait() {
             self.wait_for_removed()?;
         }
-        self.after_commits(attempt)
+        self.after_commits(attempt, || self.commit_frees())
     }
 
     fn unreserve(&self, blocks: u64) {
@@ -4662,15 +4699,14 @@ impl Inode for Node {
             xattrs: &stored_acls(&node.acls),
         };
         self.shared.room_for_names()?;
-        let child = {
-            let mut fs = self.shared.write_as_caller();
+        let child = self.shared.change_names(|fs| {
             let raw = fs.create(self.ino, name, new, now()).map_err(report)?;
-            self.shared.refresh(&fs, self.ino);
+            self.shared.refresh(fs, self.ino);
             self.name(name, Some(raw.ino));
-            let child = Node::insert(&self.shared, &fs, raw);
-            child.keep_acls(node.acls);
-            child
-        };
+            let child = Node::insert(&self.shared, fs, raw);
+            child.keep_acls(node.acls.clone());
+            Ok(child)
+        })?;
         self.shared.after_change();
         Ok(child)
     }
@@ -4688,15 +4724,14 @@ impl Inode for Node {
             gid,
             xattrs: &stored_acls(&node.acls),
         };
-        let file = {
-            let mut fs = self.shared.write_as_caller();
+        let file = self.shared.change_names(|fs| {
             let raw = fs.create_unnamed(self.ino, new, now()).map_err(report)?;
-            let file = Node::insert(&self.shared, &fs, raw);
-            file.keep_acls(node.acls);
+            let file = Node::insert(&self.shared, fs, raw);
+            file.keep_acls(node.acls.clone());
             file.linkable.store(linkable, Ordering::Relaxed);
             self.shared.orphans.lock().insert(file.ino);
-            file
-        };
+            Ok(file)
+        })?;
         self.shared.after_change();
         Ok(file)
     }
@@ -4791,21 +4826,20 @@ impl Inode for Node {
         if !mode.spares_target() && mode != RenameMode::Exchange {
             self.write_back_source(old_name, target, new_name)?;
         }
-        {
-            let mut fs = self.shared.write_as_caller();
-            let moved = self.named(&fs, old_name)?.ok_or(Errno::ENOENT)?;
-            let other = target.named(&fs, new_name)?;
+        self.shared.change_names(|fs| {
+            let moved = self.named(fs, old_name)?.ok_or(Errno::ENOENT)?;
+            let other = target.named(fs, new_name)?;
             let replaced = fs
                 .rename(self.ino, old_name, target.ino, new_name, how, now())
                 .map_err(report)?;
-            self.shared.refresh(&fs, self.ino);
+            self.shared.refresh(fs, self.ino);
             if target.ino != self.ino {
-                self.shared.refresh(&fs, target.ino);
+                self.shared.refresh(fs, target.ino);
             }
-            self.shared.refresh(&fs, moved);
+            self.shared.refresh(fs, moved);
             if other != Some(moved) {
                 if let Some(ino) = other {
-                    self.shared.refresh(&fs, ino);
+                    self.shared.refresh(fs, ino);
                 }
                 let left = match mode {
                     RenameMode::Replace | RenameMode::NoReplace => None,
@@ -4819,9 +4853,10 @@ impl Inode for Node {
                 target.name(new_name, Some(moved));
             }
             if let Some(victim) = replaced.filter(|victim| victim.links == 0) {
-                self.shared.unlinked(&mut fs, victim.ino)?;
+                self.shared.unlinked(fs, victim.ino)?;
             }
-        }
+            Ok(())
+        })?;
         self.shared.after_change();
         Ok(())
     }
