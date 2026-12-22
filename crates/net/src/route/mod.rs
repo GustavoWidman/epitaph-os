@@ -726,13 +726,12 @@ impl Tables {
         removed
     }
 
-    /// Takes interface `oif`, which went, out of the routes with several
+    /// Takes interface `oif` out of the routes of one family with several
     /// hops; the last hop stays.
-    pub fn forget_hops(&mut self, oif: u32) {
-        let several: Vec<Route> = (self.list(|r| !r.several().is_empty() && r.passes(oif)))
-            .into_iter()
-            .cloned()
-            .collect();
+    pub fn forget_hops(&mut self, oif: u32, v6: bool) {
+        let leaves =
+            |r: &Route| r.dst.addr.is_ipv6() == v6 && !r.several().is_empty() && r.passes(oif);
+        let several: Vec<Route> = self.list(leaves).into_iter().cloned().collect();
         for route in several {
             let kept: Vec<Hop> = route.hops().filter(|hop| hop.oif != oif).collect();
             if kept.is_empty() {
@@ -741,6 +740,26 @@ impl Tables {
             self.change(route.table, route.dst, |list| {
                 for held in list.iter_mut().filter(|r| **r == route) {
                     held.set_hops(&kept);
+                }
+            });
+        }
+    }
+
+    /// Leaves the choice of a source to the IPv6 routes that prefer one of
+    /// the addresses `lost`.
+    pub fn forget_sources(&mut self, lost: impl Fn(IpAddr) -> bool) {
+        let prefers = |route: &Route| {
+            let source = route.prefsrc.filter(|source| source.is_ipv6());
+            source.is_some_and(&lost)
+        };
+        let mut found: Vec<(u32, Prefix)> = (self.list(prefers).iter())
+            .map(|route| (route.table, route.dst))
+            .collect();
+        found.dedup();
+        for (table, dst) in found {
+            self.change(table, dst, |list| {
+                for route in list.iter_mut().filter(|route| prefers(route)) {
+                    route.prefsrc = None;
                 }
             });
         }
@@ -1192,12 +1211,14 @@ mod tests {
         assert_eq!(share(0, &[2, 3]), [0, 0, 20, 60, 0]);
         assert_eq!(share(3, &[2, 3, 4]), [0, 0, 0, 80, 0]);
         assert_eq!(share(0, &[]), [0; 5]);
-        tables.forget_hops(3);
+        tables.forget_hops(3, true);
+        assert_eq!(all(&tables)[0].several(), hops);
+        tables.forget_hops(3, false);
         assert_eq!(all(&tables)[0].several(), [hops[0], hops[2]]);
-        tables.forget_hops(2);
+        tables.forget_hops(2, false);
         let last = &all(&tables)[0];
         assert_eq!((last.oif, last.several().len(), &last.extra), (4, 0, &None));
-        tables.forget_hops(4);
+        tables.forget_hops(4, false);
         assert_eq!(all(&tables).len(), 1);
     }
 
@@ -1223,6 +1244,28 @@ mod tests {
         let direct = unicast(dst, None, 4, 1024);
         tables.insert(direct, Insert::APPEND).unwrap();
         assert_eq!(all(&tables).len(), 2);
+    }
+
+    #[test]
+    fn ipv6_routes_lose_a_source_and_stay() {
+        let mut tables = Tables::new();
+        let dst = prefix(v6("fd00::"), 8);
+        let from = |source: IpAddr, metric| Route {
+            prefsrc: Some(source),
+            ..unicast(dst, Some(v6("fe80::a")), 2, metric)
+        };
+        let (gone, kept) = (v6("fd01::1"), v6("fd01::2"));
+        let v4_source = v4(10, 0, 0, 1);
+        let v4_route = Route {
+            prefsrc: Some(v4_source),
+            ..unicast(prefix(v4(10, 0, 0, 0), 8), None, 2, 0)
+        };
+        for route in [from(gone, 1), from(kept, 2), from(gone, 3), v4_route] {
+            tables.insert(route, Insert::ADD).unwrap();
+        }
+        tables.forget_sources(|source| source == gone || source == v4_source);
+        let sources: Vec<_> = all(&tables).iter().map(|route| route.prefsrc).collect();
+        assert_eq!(sources, [Some(v4_source), None, Some(kept), None]);
     }
 
     #[test]
