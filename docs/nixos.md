@@ -98,7 +98,7 @@ A switch reloads the mount units that changed. The manager then remounts them wi
 
 ### Swap
 
-Set `swapDevices` as usual, for example `swapDevices = [ { device = "/var/lib/swapfile"; size = 256; priority = 10; } ];` for a 256 MiB file on the ext4 root. NixOS supplies a service to create the file. A device given by `label` must already have a swap header. Epitaph puts its link under `/dev/disk/by-label` when it finds the device. On Linux, udev supplies the link.
+Set `swapDevices` as usual, for example `swapDevices = [ { device = "/var/lib/swapfile"; size = 256; priority = 10; } ];` for a 256 MiB file on the ext4 root. NixOS supplies a service to create the file. A device given by `label` must already have a swap header. Epitaph puts its link under `/dev/disk/by-label` when it finds the device. On Linux, udev supplies the link. An area with `randomEncryption.enable = true` has to be a partition: a file with a `size` needs a loop disk under the volume, and Epitaph takes no swap on one.
 
 At boot and on `daemon-reload` the manager reads the swap entries in `/etc/fstab` in both activation modes. `swap.target` requires each local area unless it has `nofail`, which makes it wanted, or `noauto`, which leaves it out. Check the example with `systemctl status var-lib-swapfile.swap` and `swapon --show`. Both kernels accept priority and discard flags. Epitaph does not yet issue discards for swap.
 

@@ -21,6 +21,9 @@ let
     [ "/dev/mapper/" "/dev/dm-" "/dev/md" "/dev/disk/by-id/dm-" "/dev/disk/by-id/md-" ];
   at = fs: ''fileSystems."${fs.mountPoint}"'';
 
+  # NixOS makes a file of that size, under a loop disk for the encryption.
+  loops = lib.filter (it: it.size != null && it.randomEncryption.enable) config.swapDevices;
+
   hasZfs = config.boot.zfs.enabled or false;
   modules = lib.subtractLists
     (lib.optional hasZfs config.boot.zfs.modulePackage)
@@ -38,7 +41,9 @@ in
     ++ refuse (lib.filter isMapped required) (fs:
       "Nothing on Epitaph sets up LVM, RAID or LUKS volumes at boot, so it cannot mount ${at fs} from ${fs.device}. ${optional}")
     ++ refuse (lib.filter (fs: !isBound fs && !lib.elem fs.fsType types) required) (fs:
-      "Epitaph cannot mount ${at fs}, as it has no ${fs.fsType}. ${optional}");
+      "Epitaph cannot mount ${at fs}, as it has no ${fs.fsType}. ${optional}")
+    ++ refuse loops (it:
+      "Epitaph takes no swap on a loop disk, which the encrypted swap file ${it.device} needs. Leave out its randomEncryption, or give a partition without size.");
 
   warnings =
     lib.optional hasZfs
