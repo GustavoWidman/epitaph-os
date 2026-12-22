@@ -17,6 +17,7 @@ const MS_RDONLY: u64 = 1;
 const MS_NOEXEC: u64 = 8;
 const MS_REMOUNT: u64 = 32;
 const MS_BIND: u64 = 4096;
+const MS_MOVE: u64 = 8192;
 const MS_REC: u64 = 16384;
 const MS_PRIVATE: u64 = 1 << 18;
 const MNT_DETACH: u64 = 2;
@@ -181,6 +182,24 @@ fn watched() {
         unmount(&path("shown"));
         expect(ask(), POLLIN | POLLPRI | POLLERR, "the table after umount");
     }
+}
+
+/// A mount that moves keeps its place in the table.
+fn in_order() {
+    must(mount("tmpfs", &path("shown"), "tmpfs", 0), "the first");
+    must(mount("tmpfs", &path("tree/sub"), "tmpfs", 0), "the second");
+    let moved = mount(&path("shown"), &path("tree/inner"), "", MS_MOVE);
+    must(moved, "a move");
+    let table = must(fs::read_to_string("/proc/self/mountinfo"), "mountinfo");
+    let line = |name: &str| {
+        let on = |line: &str| line.split(' ').nth(4) == Some(&path(name));
+        table.lines().position(on)
+    };
+    let (first, second) = (line("tree/inner"), line("tree/sub"));
+    let in_order = first.is_some() && first < second;
+    expect(in_order, true, "that the older one is first");
+    unmount(&path("tree/inner"));
+    unmount(&path("tree/sub"));
 }
 
 /// Reading the mount table does not make the mounts in it busy.
@@ -360,6 +379,7 @@ fn main() {
     trees();
     moved_away();
     watched();
+    in_order();
     listed();
     owned();
     twice();

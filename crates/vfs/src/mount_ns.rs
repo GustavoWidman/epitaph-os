@@ -38,7 +38,7 @@ pub struct MountNs {
     pub(crate) anonymous: bool,
     /// The mount that has no other below it, set once.
     root: Once<Weak<Mount>>,
-    /// Every mount of the tree, in the order they came.
+    /// Every mount of the tree, by id.
     mounts: Mutex<Vec<Member>>,
     /// How often the tree changed.
     changes: AtomicU64,
@@ -248,7 +248,7 @@ impl MountNs {
         self.changes.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// The root of every mount of the tree, in the order they came.
+    /// The root of every mount of the tree, the oldest mount first.
     pub fn mount_roots(&self) -> Vec<Path> {
         self.mounts.lock().iter().map(|it| it.root_path()).collect()
     }
@@ -281,8 +281,16 @@ impl MountNs {
         for mount in &tree {
             mount.set_ns(Arc::downgrade(self));
         }
-        let members = tree.into_iter().map(Member::from);
-        self.mounts.lock().extend(members);
+        let mut mounts = self.mounts.lock();
+        for member in tree.into_iter().map(Member::from) {
+            // Most are new. One that moves has its old place.
+            let at = match mounts.last() {
+                Some(last) if last.id > member.id => mounts.partition_point(|it| it.id < member.id),
+                _ => mounts.len(),
+            };
+            mounts.insert(at, member);
+        }
+        drop(mounts);
         self.changed();
     }
 
