@@ -138,11 +138,16 @@ impl<S> Entry<S> {
         }
     }
 
+    /// Whether both can get the same traffic on one port.
+    fn meets(&self, held: &Entry<S>) -> bool {
+        let apart = self.device != 0 && held.device != 0 && self.device != held.device;
+        !apart && self.overlaps(held)
+    }
+
     /// Whether `self`, being bound, may not share the port with `held`,
     /// as Linux's `inet_bind_conflict` rules.
     fn conflicts(&self, held: &Entry<S>) -> bool {
-        let apart = self.device != 0 && held.device != 0 && self.device != held.device;
-        if apart || !self.overlaps(held) {
+        if !self.meets(held) {
             return false;
         }
         if self.reuseaddr && held.reuseaddr && !held.listening && !self.listening {
@@ -191,7 +196,9 @@ impl<S> Ports<S> {
     }
 
     /// Takes `entry.port`, or with port 0 an ephemeral port of `range`, for
-    /// the entry.
+    /// the entry. A port that the system picks is shared with no entry that
+    /// can get the same traffic, whatever `SO_REUSEADDR` and `SO_REUSEPORT`
+    /// say.
     pub fn bind(&self, entry: Entry<S>, range: &Range, taker: Taker<'_, S>) -> Result<u16, Errno> {
         if entry.port != 0 {
             let mut shard = self.shard(entry.port).lock();
@@ -237,11 +244,11 @@ impl<S> Ports<S> {
             }
             Taker::Stream => {
                 let ports = bind(low..=high, entry.reuseaddr, random);
-                self.take_first(entry, ports, |entry, held| !entry.conflicts(held))
+                self.take_first(entry, ports, |entry, held| !entry.meets(held))
             }
             Taker::Datagram => {
                 let ports = datagram(low..=high, random as u32);
-                self.take_first(entry, ports, |entry, held| !entry.conflicts(held))
+                self.take_first(entry, ports, |entry, held| !entry.meets(held))
             }
         };
         taken.map(|(port, _)| port).ok_or(Errno::EADDRINUSE)
