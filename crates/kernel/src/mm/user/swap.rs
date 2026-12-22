@@ -10,7 +10,7 @@ use super::{page_flags, take_out, usage::is_memory, AddressSpace, Resident, Shar
 use crate::{
     cgroup::memory::{self, Account},
     mm::{
-        paging::{self, Entry as Place, Leaf},
+        paging::{self, Entry as Place, Leaf, TABLE_SPAN},
         swap::{self, Pushed},
         tlb::{Batch, Scope},
         VirtAddr, PAGE_SIZE,
@@ -20,7 +20,8 @@ use crate::{
 /// What [`AddressSpace::scan`] did.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Scanned {
-    /// The pages of addresses it went through.
+    /// The entries of tables it went through, and one for each stretch
+    /// without any that it skipped.
     pub looked: u64,
     /// Whether it came to the end of the address space and began again.
     pub wrapped: bool,
@@ -48,8 +49,10 @@ enum Push {
 }
 
 impl AddressSpace {
-    /// Looks at pages of private memory from where the last scan ended, for
-    /// `budget` pages of addresses: a page that was used since the last
+    /// Looks at pages of private memory from where the last scan ended, until
+    /// it [looked at](Scanned::looked) `budget`: addresses that no table is
+    /// there for cost next to nothing, however many a program reserves. A
+    /// page that was used since the last
     /// look is noted as not, and one that was not goes to swap, or is
     /// dropped if its mapping is droppable. With `account`, only its pages
     /// do. Adds the pages that went to `out`, which the caller writes once
@@ -75,10 +78,17 @@ impl AddressSpace {
                 at = 0;
                 continue;
             };
-            let start = at.max(vma.start.as_u64());
-            let left = (budget - scanned.looked) * PAGE_SIZE as u64;
-            let end = vma.end.as_u64().min(start.saturating_add(left));
-            if vma.swaps() {
+            let whole = at.max(vma.start.as_u64())..vma.end.as_u64();
+            at = whole.end;
+            scanned.looked += 1;
+            let table = vma.swaps().then(|| {
+                let first = paging::first_table(self.root.table(), whole.clone());
+                first.map(VirtAddr::as_u64)
+            });
+            if let Some(start) = table.flatten() {
+                let left = (budget + 1 - scanned.looked) * PAGE_SIZE as u64;
+                let of_table = (start / TABLE_SPAN + 1) * TABLE_SPAN;
+                let end = whole.end.min(of_table).min(start + left);
                 let pieces = PushPieces {
                     vma,
                     account,
@@ -92,9 +102,9 @@ impl AddressSpace {
                     out,
                     &mut scanned,
                 );
+                scanned.looked += (end - start) / PAGE_SIZE as u64;
+                at = end;
             }
-            scanned.looked += (end - start) / PAGE_SIZE as u64;
-            at = end;
         }
         self.scan_from = at;
         drop(batch);
