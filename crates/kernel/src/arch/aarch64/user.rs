@@ -6,7 +6,7 @@ use ptrace::{CallSide, RestartCode};
 use super::Aarch64;
 use crate::{
     arch::{contract::user, Arch, Cpu, SignalDelivery, SignalReturn, StoreBypass},
-    mm::user::Access,
+    mm::{user::Access, USER_END},
     process::signal,
     profile::Interrupted,
     uaccess,
@@ -32,11 +32,17 @@ const EC_SOFTWARE_STEP_LOWER: u64 = 0x32;
 const EC_WATCHPOINT_LOWER: u64 = 0x34;
 const EC_BRK: u64 = 0x3c;
 const ESR_EC_SHIFT: u64 = 26;
+/// The instruction has 32 bits.
+const ESR_IL: u64 = 1 << 25;
 /// Data abort: the access was a write.
 const ESR_WNR: u64 = 1 << 6;
 /// Data abort: a cache maintenance instruction, which counts as a read.
 const ESR_CM: u64 = 1 << 8;
 const ESR_FSC_MASK: u64 = 0x3f;
+/// There is no table at the first level.
+const ESR_FSC_TRANSLATION: u64 = 0b00_0100;
+/// Floating-point exception: the bits below say which one it was.
+const ESR_TFV: u64 = 1 << 23;
 
 /// The thread has yet to run an instruction before the CPU stops it, if it
 /// steps.
@@ -61,9 +67,12 @@ pub struct TrapFrame {
     pub orig_x0: u64,
     /// The number of the system call, or all ones for any other entry.
     pub number: u64,
+    /// What the CPU said of the last fault of the thread. An entry leaves it.
+    pub syndrome: u64,
+    _pad: u64,
 }
 
-const _: () = assert!(size_of::<TrapFrame>() == 288);
+const _: () = assert!(size_of::<TrapFrame>() == 304);
 
 impl user::TrapFrame for TrapFrame {
     fn new_user(entry: u64, stack: u64) -> Self {
@@ -332,13 +341,20 @@ extern "C" fn aarch64_el0_sync_entry(frame: &mut TrapFrame) {
             } else {
                 Access::Read
             };
+            frame.syndrome = shown_syndrome(esr, far);
             crate::trap::user_page_fault(frame, far, access)
         }
         EC_DATA_ABORT_LOWER | EC_INSTRUCTION_ABORT_LOWER | EC_PC_ALIGNMENT | EC_SP_ALIGNMENT => {
-            crate::trap::user_exception(frame, Signal::SIGBUS, signal::BUS_ADRALN, far)
+            frame.syndrome = esr;
+            // The CPU gives no address for the stack pointer.
+            let address = match class {
+                EC_SP_ALIGNMENT => frame.sp,
+                _ => far,
+            };
+            crate::trap::user_exception(frame, Signal::SIGBUS, signal::BUS_ADRALN, address)
         }
         EC_FP_EXCEPTION => {
-            crate::trap::user_exception(frame, Signal::SIGFPE, signal::FPE_FLTINV, frame.pc)
+            crate::trap::user_exception(frame, Signal::SIGFPE, float_code(esr), frame.pc)
         }
         EC_BREAKPOINT_LOWER | EC_SOFTWARE_STEP_LOWER | EC_WATCHPOINT_LOWER | EC_BRK => {
             let (code, address) = match class {
@@ -351,6 +367,36 @@ extern "C" fn aarch64_el0_sync_entry(frame: &mut TrapFrame) {
         }
         _ => crate::trap::user_exception(frame, Signal::SIGILL, signal::ILL_ILLOPC, frame.pc),
     }
+}
+
+/// The syndrome of a page fault as a signal frame shows it. What the kernel has
+/// at an address of its own is not for programs to know, so there every fault
+/// looks the same, as on Linux.
+fn shown_syndrome(esr: u64, address: u64) -> u64 {
+    if address < USER_END {
+        return esr;
+    }
+    let class = esr >> ESR_EC_SHIFT;
+    let kept = match class {
+        EC_DATA_ABORT_LOWER => ESR_IL | ESR_CM | ESR_WNR,
+        _ => ESR_IL,
+    };
+    class << ESR_EC_SHIFT | esr & kept | ESR_FSC_TRANSLATION
+}
+
+/// The `si_code` of a floating-point exception.
+fn float_code(esr: u64) -> i32 {
+    let codes = [
+        signal::FPE_FLTINV,
+        signal::FPE_FLTDIV,
+        signal::FPE_FLTOVF,
+        signal::FPE_FLTUND,
+        signal::FPE_FLTRES,
+    ];
+    (0..)
+        .zip(codes)
+        .find(|(bit, _)| esr & ESR_TFV != 0 && esr >> bit & 1 != 0)
+        .map_or(signal::FPE_FLTUNK, |(_, code)| code)
 }
 
 /// A move from a system register to a general one.

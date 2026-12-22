@@ -4,8 +4,8 @@
 //! ```text
 //! sp ->  siginfo
 //!        ucontext     uc_flags, uc_link, uc_stack, uc_sigmask, sigcontext
-//!                     sigcontext.__reserved: fpsimd_context, then an
-//!                     empty record that ends the list
+//!                     sigcontext.__reserved: fpsimd_context, for a fault
+//!                     esr_context, then an empty record that ends the list
 //! x29 -> frame record the interrupted x29 and x30, for unwinders
 //! ```
 //!
@@ -15,13 +15,16 @@
 use core::mem::offset_of;
 
 use abi::{
-    aarch64::{Aarch64Ctx, FpsimdContext, Sigcontext, Ucontext, FPSIMD_MAGIC},
+    aarch64::{
+        Aarch64Ctx, EsrContext, FpsimdContext, Sigcontext, Ucontext, ESR_MAGIC, FPSIMD_MAGIC,
+    },
     Errno, SigactionFlags, SigaltStack, Siginfo, Signal,
 };
 
 use super::{user::TrapFrame, Aarch64};
 use crate::{
     arch::{contract::user::User, SignalDelivery, SignalReturn},
+    process::signal::SI_KERNEL,
     uaccess::{copy_to_user, read, write},
 };
 
@@ -29,6 +32,7 @@ const INFO_SIZE: u64 = size_of::<Siginfo>() as u64;
 const FRAME_SIZE: u64 = INFO_SIZE + size_of::<Ucontext>() as u64;
 const FRAME_RECORD_SIZE: u64 = 16;
 const FPSIMD_SIZE: usize = size_of::<FpsimdContext>();
+const ESR_SIZE: usize = size_of::<EsrContext>();
 /// Where the parts of the frame sit, from the frame base.
 const UCONTEXT: u64 = INFO_SIZE;
 const UC_STACK: u64 = UCONTEXT + offset_of!(Ucontext, uc_stack) as u64;
@@ -74,7 +78,8 @@ pub(super) fn push(frame: &mut TrapFrame, delivery: &SignalDelivery) -> Result<(
         vregs: context.v,
     };
     let mut registers = [0u64; REGISTER_WORDS];
-    registers[0] = fault_address(&delivery.info);
+    let fault = fault_address(&delivery.info);
+    registers[0] = fault.unwrap_or(0);
     registers[1..32].copy_from_slice(&frame.x);
     registers[SP] = frame.sp;
     registers[PC] = frame.pc;
@@ -93,7 +98,19 @@ pub(super) fn push(frame: &mut TrapFrame, delivery: &SignalDelivery) -> Result<(
     )?;
     write(base + SIGCONTEXT, &registers)?;
     write(base + RECORDS, &fpsimd)?;
-    write(base + RECORDS + FPSIMD_SIZE as u64, &[0u64; 2])?;
+    let mut end = base + RECORDS + FPSIMD_SIZE as u64;
+    if fault.is_some() {
+        let syndrome = EsrContext {
+            head: Aarch64Ctx {
+                magic: ESR_MAGIC,
+                size: ESR_SIZE as u32,
+            },
+            esr: frame.syndrome,
+        };
+        write(end, &syndrome)?;
+        end += ESR_SIZE as u64;
+    }
+    write(end, &[0u64; 2])?;
     write(record, &[frame.x[29], frame.x[30]])?;
 
     frame.x[0] = delivery.info.si_signo as u64;
@@ -155,10 +172,12 @@ fn fpsimd_record(records: u64) -> Result<FpsimdContext, Errno> {
     Err(Errno::EINVAL)
 }
 
-/// `fault_address` of the frame: the faulting address of a memory fault.
-fn fault_address(info: &Siginfo) -> u64 {
-    match Signal(info.si_signo as u32) {
-        Signal::SIGSEGV | Signal::SIGBUS => info._sifields[0],
-        _ => 0,
-    }
+/// The faulting address of a fault that the CPU found, and not of a signal that
+/// a process or the kernel sent.
+fn fault_address(info: &Siginfo) -> Option<u64> {
+    let is_fault = matches!(
+        Signal(info.si_signo as u32),
+        Signal::SIGSEGV | Signal::SIGBUS
+    ) && (1..SI_KERNEL).contains(&info.si_code);
+    is_fault.then_some(info._sifields[0])
 }

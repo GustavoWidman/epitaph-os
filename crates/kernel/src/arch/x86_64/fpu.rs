@@ -11,6 +11,7 @@ use ptrace::xsave::{Layout, AVX, AVX512, FCW_DEFAULT, LEAST_SIZE, SSE, X87};
 use spin::Once;
 
 use super::control;
+use crate::process::signal;
 
 /// The leaf about `XSAVE`, and in EAX of its second part `XSAVEOPT`.
 const CPUID_STATE: u32 = 0xd;
@@ -148,6 +149,35 @@ unsafe fn load(from: *const Line) {
             }
         }
     }
+}
+
+/// The `si_code` of the exception that the registers of the calling thread
+/// raised, by an x87 instruction or by one of SSE and AVX. It is the first one
+/// that they do not mask, in the order that Linux looks in.
+pub(super) fn raised(is_x87: bool) -> Option<i32> {
+    const CODES: [(u32, i32); 5] = [
+        (0x01, signal::FPE_FLTINV),
+        (0x04, signal::FPE_FLTDIV),
+        (0x08, signal::FPE_FLTOVF),
+        (0x12, signal::FPE_FLTUND),
+        (0x20, signal::FPE_FLTRES),
+    ];
+    let raised = if is_x87 {
+        let (mut control, mut status) = (0u16, 0u16);
+        // SAFETY: neither looks at the exception that waits.
+        unsafe {
+            asm!("fnstcw [{}]", in(reg) &mut control, options(nostack, preserves_flags));
+            asm!("fnstsw [{}]", in(reg) &mut status, options(nostack, preserves_flags));
+        }
+        u32::from(status & !control)
+    } else {
+        let mut mxcsr = 0u32;
+        // SAFETY: this only writes the register to `mxcsr`.
+        unsafe { asm!("stmxcsr [{}]", in(reg) &mut mxcsr, options(nostack, preserves_flags)) };
+        mxcsr & !(mxcsr >> 7)
+    };
+    let (_, code) = CODES.into_iter().find(|(bits, _)| raised & bits != 0)?;
+    Some(code)
 }
 
 /// The bits of MXCSR that this CPU has. It does not load others.

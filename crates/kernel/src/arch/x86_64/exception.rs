@@ -14,7 +14,7 @@ use crate::process::signal;
 use crate::profile::Interrupted;
 
 use super::{
-    apic, debug, gdt,
+    apic, debug, fpu, gdt,
     idt::{self, IdtEntry, InterruptFrame, SavedRegisters, SyncUnsafeCell},
     uaccess,
     user::TrapFrame,
@@ -26,6 +26,8 @@ const NMI_VECTOR: u8 = 2;
 const BREAKPOINT_VECTOR: u8 = 3;
 const INVALID_OPCODE_VECTOR: u8 = 6;
 const DOUBLE_FAULT_VECTOR: u8 = 8;
+const SEGMENT_NOT_PRESENT_VECTOR: u8 = 11;
+const STACK_SEGMENT_VECTOR: u8 = 12;
 const GENERAL_PROTECTION_VECTOR: u8 = 13;
 const PAGE_FAULT_VECTOR: u8 = 14;
 const X87_FLOATING_POINT_VECTOR: u8 = 16;
@@ -199,22 +201,24 @@ extern "C" fn x86_64_trap(frame: &mut TrapFrame) {
             crate::trap::user_exception(frame, Signal::SIGTRAP, signal::SI_KERNEL, 0)
         }
         _ => {
-            let (signal, code) = user_signal(vector);
-            crate::trap::user_exception(frame, signal, code, frame.rip)
+            let (signal, code, address) = match vector {
+                DIVIDE_ERROR_VECTOR => (Signal::SIGFPE, signal::FPE_INTDIV, frame.rip),
+                X87_FLOATING_POINT_VECTOR | SIMD_FLOATING_POINT_VECTOR => {
+                    match fpu::raised(vector == X87_FLOATING_POINT_VECTOR) {
+                        Some(code) => (Signal::SIGFPE, code, frame.rip),
+                        // Nothing is wrong, so the instruction runs again.
+                        None => return crate::trap::return_to_user(frame),
+                    }
+                }
+                INVALID_OPCODE_VECTOR => (Signal::SIGILL, signal::ILL_ILLOPN, frame.rip),
+                ALIGNMENT_CHECK_VECTOR => (Signal::SIGBUS, signal::BUS_ADRALN, 0),
+                SEGMENT_NOT_PRESENT_VECTOR | STACK_SEGMENT_VECTOR => {
+                    (Signal::SIGBUS, signal::SI_KERNEL, 0)
+                }
+                _ => (Signal::SIGSEGV, signal::SI_KERNEL, 0),
+            };
+            crate::trap::user_exception(frame, signal, code, address)
         }
-    }
-}
-
-/// The signal and `si_code` Linux raises for an exception from user mode.
-fn user_signal(vector: u8) -> (Signal, i32) {
-    match vector {
-        DIVIDE_ERROR_VECTOR => (Signal::SIGFPE, signal::FPE_INTDIV),
-        X87_FLOATING_POINT_VECTOR | SIMD_FLOATING_POINT_VECTOR => {
-            (Signal::SIGFPE, signal::FPE_FLTINV)
-        }
-        INVALID_OPCODE_VECTOR => (Signal::SIGILL, signal::ILL_ILLOPC),
-        ALIGNMENT_CHECK_VECTOR => (Signal::SIGBUS, signal::BUS_ADRALN),
-        _ => (Signal::SIGSEGV, signal::SI_KERNEL),
     }
 }
 
