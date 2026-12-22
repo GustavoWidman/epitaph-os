@@ -271,6 +271,15 @@ pub fn finish_checksum(packet: &mut Packet) -> Result<()> {
     Ok(())
 }
 
+/// How many packets [`segment`] makes of one.
+pub fn count(packet: &Packet, mss: usize) -> Result<usize> {
+    let headers = Headers::parse(packet)?;
+    if mss == 0 || headers.end > HEAD {
+        return Err(Malformed::BadField);
+    }
+    Ok((packet.len() - headers.end).div_ceil(mss).max(1))
+}
+
 /// Splits a packet into segments of at most `mss` payload bytes, their
 /// checksums missing. TCP's sequence numbers advance; FIN and PSH stay on
 /// the last segment, CWR on the first; each UDP segment is a datagram of its
@@ -580,6 +589,20 @@ mod tests {
         device_checksum(&mut wire, offload);
         let datagram = ip::parse(Packet::from_wire(Bytes::from_vec(wire))).unwrap();
         assert_eq!(datagram.udp().unwrap().1.len(), 300);
+    }
+
+    #[test]
+    fn segments_are_counted_without_cutting() {
+        for route in routes() {
+            for len in [0, 1, 1448, 1449, 5000] {
+                let packet = super_segment(&route, &vec![5; len]);
+                for mss in [1, 700, 1448, 60_000] {
+                    let segments = segment(&packet, mss).unwrap();
+                    assert_eq!(count(&packet, mss), Ok(segments.len()));
+                }
+                assert_eq!(count(&packet, 0), Err(Malformed::BadField));
+            }
+        }
     }
 
     #[test]
