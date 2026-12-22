@@ -1792,8 +1792,8 @@ fn units_that_somebody_only_asks_about_are_not_kept() {
 
 const BERLIN: &str = "CET-1CEST,M3.5.0,M10.5.0/3";
 
-/// A file of the zone database that has nothing but the rule of Berlin.
-fn berlin_file() -> Vec<u8> {
+/// A file of the zone database that has nothing but a rule.
+fn zone_file(rule: &str) -> Vec<u8> {
     let block = [
         b"TZif2".as_slice(),
         &[0; 15],
@@ -1804,7 +1804,7 @@ fn berlin_file() -> Vec<u8> {
         b"UTC\0",
     ]
     .concat();
-    [&block, &block, b"\n".as_slice(), BERLIN.as_bytes(), b"\n"].concat()
+    [&block, &block, b"\n".as_slice(), rule.as_bytes(), b"\n"].concat()
 }
 
 #[test]
@@ -1851,7 +1851,7 @@ fn the_log_is_read_on_the_machines_clocks() {
     }
 
     // A date given to `--since` is of the same clocks, unless it says UTC.
-    let zones = Zones::new(|name| name.is_none().then(berlin_file));
+    let zones = Zones::new(|name| name.is_none().then(|| zone_file(BERLIN)));
     let since = |text: &str| {
         let arguments = ["--since".to_string(), text.to_string()];
         let reading = Reading::parse(&arguments, &"0".repeat(32), 0, &zones);
@@ -1952,4 +1952,44 @@ fn the_log_can_be_read_without_the_host() {
         out,
         format!("Dec 15 04:55:28 prog[42]: first\n{indent}second\n")
     );
+}
+
+#[test]
+fn since_takes_the_times_systemd_takes() {
+    let zones = Zones::new(|name| name.is_none().then(|| zone_file("<-03>3")));
+    // 2026-12-15 04:55:28 UTC, which is 01:55:28 on these clocks.
+    let now = 1_797_310_528;
+    let since = |text: &str| {
+        let arguments = ["--since".to_string(), text.to_string()];
+        let reading = Reading::parse(&arguments, &"0".repeat(32), now * SEC, &zones);
+        reading.map(|reading| reading.unwrap().filter.since.unwrap() / SEC)
+    };
+    // 00:00:00 of the 15th on these clocks.
+    let midnight = now - 6928;
+    for (text, second) in [
+        ("today", midnight),
+        ("yesterday", midnight - 86_400),
+        ("tomorrow", midnight + 86_400),
+        ("-90s", now - 90),
+        ("-1h 30min", now - 5400),
+        ("+1min", now + 60),
+        ("1 hour ago", now - 3600),
+        ("2 days ago", now - 172_800),
+        ("5s left", now + 5),
+        ("00:30", midnight + 1800),
+        ("00:30:15", midnight + 1815),
+        ("2026-12-15", midnight),
+        ("2026-12-15T00:30:15", midnight + 1815),
+        ("2026-12-15 04:55:28 UTC", now),
+        ("today UTC", now - 17_728),
+    ] {
+        assert_eq!(since(text), Ok(second), "{text}");
+    }
+    for text in ["soon", "ago", "-", "25:00", "1 hour", "2026-13-01"] {
+        assert_eq!(
+            since(text),
+            Err(format!("Failed to parse timestamp: {text}")),
+            "{text}"
+        );
+    }
 }
