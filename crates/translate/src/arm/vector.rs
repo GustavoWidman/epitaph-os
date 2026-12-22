@@ -40,9 +40,6 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
         return Some(());
     }
     match w {
-        _ if matches!(w & 0x9f20fc00, 0x0e20c000 | 0x0e208000 | 0x0e20a000) => {
-            multiply_long(b, i, dst, x, y)?
-        }
         _ if w & 0xbf3ffc00 == 0x2e20b800 || w & 0xfffffc00 == 0x7ee0b800 => {
             // NEG, vector or scalar doubleword.
             let width = 8 << i.field(22, 2);
