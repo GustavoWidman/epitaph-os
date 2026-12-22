@@ -49,7 +49,8 @@ fn decimal(data: &[u8]) -> Option<i64> {
     if matches!(data[0], b'\'' | b'"') {
         return Some(i64::from(*data.get(1).unwrap_or(&0)));
     }
-    let s = std::str::from_utf8(data).ok()?.trim_start();
+    let s = std::str::from_utf8(data).ok()?;
+    let s = s.trim_start_matches(|c| matches!(c, ' ' | '\t'..='\r'));
     let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
     let (radix, body) = if digits.starts_with("0x") || digits.starts_with("0X") {
         (16, &digits[2..])

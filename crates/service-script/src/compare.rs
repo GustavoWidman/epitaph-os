@@ -7,7 +7,8 @@ use std::os::unix::ffi::OsStrExt;
 use unit::config::program::{Comparison, Regex};
 
 pub(super) fn integer(text: &OsStr) -> Option<i64> {
-    text.to_str()?.trim_matches([' ', '\t', '\n']).parse().ok()
+    let blank = |c| matches!(c, ' ' | '\t'..='\r');
+    text.to_str()?.trim_matches(blank).parse().ok()
 }
 
 pub(super) fn compare(op: Comparison, a: &OsStr, b: &OsStr, double: bool) -> i32 {
