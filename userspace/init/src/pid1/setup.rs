@@ -310,6 +310,11 @@ pub fn environments() -> Environments {
     }
 }
 
+/// The directories of the unit files, by the manager's environment.
+pub fn unit_paths(manager: &Environment) -> Vec<String> {
+    unit::load::search_path(manager.get("SYSTEMD_UNIT_PATH").map(String::as_str))
+}
+
 /// Where programs are if nobody says otherwise.
 const PROGRAMS: &str = "/run/current-system/sw/bin:/usr/bin:/usr/sbin:/bin:/sbin";
 const EARLY: &str = "/run/systemd/generator.early";
@@ -331,9 +336,9 @@ const JOURNAL: &[&str] = &[
 ];
 
 /// The file of a unit that the system has, which may be a mask.
-fn installed(name: &str) -> Option<PathBuf> {
-    let directories = unit::load::SEARCH_PATH.iter();
-    directories
+fn installed(unit_paths: &[String], name: &str) -> Option<PathBuf> {
+    unit_paths
+        .iter()
         .map(|directory| Path::new(directory).join(name))
         .find(|path| path.symlink_metadata().is_ok())
 }
@@ -374,6 +379,7 @@ pub fn generate(writer: bool) -> Vec<String> {
     let consoles = fs::read_to_string("/sys/class/tty/console/active").unwrap_or_default();
     // The programs that check filesystems are in the manager's own path.
     let environment = environments().manager;
+    let unit_paths = unit_paths(&environment);
     let path = environment.get("PATH").map_or(PROGRAMS, String::as_str);
     let has_program = |name: &str| {
         path.split(':')
@@ -383,7 +389,7 @@ pub fn generate(writer: bool) -> Vec<String> {
     units.extend(generate::getty(&consoles));
     if writer {
         // Prefer the installed unit, respecting administrative masks.
-        let target = if let Some(path) = installed(FLUSH) {
+        let target = if let Some(path) = installed(&unit_paths, FLUSH) {
             path.display().to_string()
         } else {
             units.push(Generated::File {
@@ -399,7 +405,8 @@ pub fn generate(writer: bool) -> Vec<String> {
     }
     let template = "/etc/systemd/system/getty@.service";
     if Path::new("/dev/tty0").exists() && Path::new(template).exists() {
-        let logind = installed("systemd-logind.service").and_then(|path| path.canonicalize().ok());
+        let logind = installed(&unit_paths, "systemd-logind.service")
+            .and_then(|path| path.canonicalize().ok());
         units.extend(generate::local_getty(logind.as_deref(), template));
     }
     let write = |directory: &str, name: &str, text: &str| -> io::Result<()> {

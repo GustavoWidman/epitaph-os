@@ -52,7 +52,7 @@ use unit::dynamic::DynamicUsers;
 use unit::journal::{Identity, Journal, Process, SourceTime};
 use unit::journalctl::{refusal, Reading};
 use unit::load::snapshot::Snapshot;
-use unit::load::{Loader, SEARCH_PATH};
+use unit::load::Loader;
 use unit::manager::{
     Action, Boot, Clock, Event, Group, Manager, Notification, Pid, Request, Spawn, Store, Task,
     UnitId, Whom,
@@ -402,7 +402,7 @@ impl Init {
             std::env::set_var(name, value);
         }
 
-        let paths = SEARCH_PATH.map(str::to_string).to_vec();
+        let paths = setup::unit_paths(&environments.manager);
         let loader =
             Loader::new(setup::units(), host.clone(), paths).providing(setup::provided(writer));
         let seed = u64::from_str_radix(host.boot_id.get(..16).unwrap_or("0"), 16).unwrap_or(0);
