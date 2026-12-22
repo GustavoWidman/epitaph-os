@@ -6,6 +6,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use unit::journalctl::Reading;
 use unit::manager::{Clock, JobResult};
 use unit::name::Name;
+use unit::quota::{Place, Quota};
 use unit::systemctl::{self, Reply};
 
 use super::log::Log;
@@ -23,6 +24,7 @@ pub struct Client {
     input: Vec<u8>,
     output: Vec<u8>,
     pub state: State,
+    _place: Place,
 }
 
 pub enum State {
@@ -48,9 +50,11 @@ pub enum State {
 }
 
 impl Client {
-    pub fn new(socket: OwnedFd) -> io::Result<Client> {
-        let peer = sys::peer(&socket)?;
-        Ok(Client {
+    /// Nothing if its user has as many as `places` allows.
+    pub fn new(socket: OwnedFd, places: &Quota) -> Option<Client> {
+        let peer = sys::peer(&socket).ok()?;
+        let place = places.take(peer.uid)?;
+        Some(Client {
             socket,
             is_root: peer.uid == 0,
             journal_link: false,
@@ -58,6 +62,7 @@ impl Client {
             input: Vec::new(),
             output: Vec::new(),
             state: State::Asking,
+            _place: place,
         })
     }
 

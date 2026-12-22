@@ -231,8 +231,8 @@ impl Peer {
 }
 
 impl Init {
-    pub(super) fn accept_bus(&mut self, listener: &OwnedFd) {
-        let Ok(socket) = sys::accept(listener, libc::SOCK_NONBLOCK) else {
+    pub(super) fn accept_bus(&mut self, listening: u64, listener: &OwnedFd) {
+        let Some(socket) = self.accept(listening, listener) else {
             return;
         };
         if self.bus.peers.len() >= CONNECTIONS_MAX {

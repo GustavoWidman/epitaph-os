@@ -13,12 +13,17 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 
 use unit::manager::{Pid, UnitId};
+use unit::quota::{Limits, Place, Quota};
 use unit::varlink::{Decoder, Dispatch, Request, INPUT_MAX, OUTPUT_MAX, SOCKET};
 
-use super::{sockets, unit_behind, Init, Source};
+use super::{sockets, unit_behind, Init, Source, ACCEPTS};
 use crate::sys;
 
-const CONNECTIONS_MAX: usize = 128;
+const CONNECTIONS: Limits = Limits {
+    total: 128,
+    others: 96,
+    each: 32,
+};
 
 pub(super) fn listen() -> io::Result<OwnedFd> {
     let listener = sys::public_listener(|| sockets::unix(SOCKET, libc::SOCK_STREAM))?;
@@ -26,10 +31,20 @@ pub(super) fn listen() -> io::Result<OwnedFd> {
     Ok(listener)
 }
 
-#[derive(Default)]
 pub(super) struct Varlink {
     peers: HashSet<u64>,
+    places: Quota,
     subscriber: Option<u64>,
+}
+
+impl Default for Varlink {
+    fn default() -> Varlink {
+        Varlink {
+            peers: HashSet::new(),
+            places: Quota::new(CONNECTIONS),
+            subscriber: None,
+        }
+    }
 }
 
 pub(super) struct Peer {
@@ -41,6 +56,7 @@ pub(super) struct Peer {
     queued: usize,
     eof: bool,
     subscribed: bool,
+    _place: Place,
 }
 
 impl Peer {
@@ -128,12 +144,15 @@ impl Peer {
 }
 
 impl Init {
-    pub(super) fn accept_varlink(&mut self, listener: &OwnedFd) {
-        while let Ok(socket) = sys::accept(listener, libc::SOCK_NONBLOCK) {
-            if self.varlink.peers.len() >= CONNECTIONS_MAX {
-                continue;
-            }
+    pub(super) fn accept_varlink(&mut self, listening: u64, listener: &OwnedFd) {
+        for _ in 0..ACCEPTS {
+            let Some(socket) = self.accept(listening, listener) else {
+                break;
+            };
             let Ok(sender) = sys::peer(&socket) else {
+                continue;
+            };
+            let Some(place) = self.varlink.places.take(sender.uid) else {
                 continue;
             };
             let peer = Peer {
@@ -145,6 +164,7 @@ impl Init {
                 queued: 0,
                 eof: false,
                 subscribed: false,
+                _place: place,
             };
             if let Some(token) = self.add_or_say(Source::VarlinkPeer(Box::new(peer))) {
                 self.varlink.peers.insert(token);

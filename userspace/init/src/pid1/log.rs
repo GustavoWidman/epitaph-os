@@ -13,6 +13,7 @@ use unit::journal::{
 };
 use unit::manager::Pid;
 use unit::name::Name;
+use unit::quota::Place;
 
 use super::console::Console;
 use super::sockets::unix;
@@ -389,6 +390,8 @@ pub struct Stream {
     most: u8,
     /// The lines read so far of a header that is still to come.
     header: Option<Vec<String>>,
+    /// Those of the manager's own services need none.
+    _place: Option<Place>,
 }
 
 impl Stream {
@@ -413,17 +416,17 @@ impl Stream {
             prefixed: exec.syslog_prefix,
             most: exec.log_level_max,
             header: None,
+            _place: None,
         }
     }
 
     /// A connection to `/run/systemd/journal/stdout`, which says first what
     /// it is for.
-    pub fn connected(socket: OwnedFd, sender: Option<Sender>) -> Stream {
-        let pid = sender.map(|sender| sender.pid);
+    pub fn connected(socket: OwnedFd, sender: Sender, place: Place) -> Stream {
         Stream {
             socket,
-            pid,
-            sender,
+            pid: Some(sender.pid),
+            sender: Some(sender),
             received: 0,
             fixed_unit: false,
             lines: Lines::default(),
@@ -434,6 +437,7 @@ impl Stream {
             prefixed: false,
             most: 7,
             header: Some(Vec::new()),
+            _place: Some(place),
         }
     }
 
