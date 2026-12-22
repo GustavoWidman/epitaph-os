@@ -442,6 +442,8 @@ fn mount_and_slice() {
     assert_eq!(mount["What"], string("tmpfs"));
     assert_eq!(mount["Type"], string("tmpfs"));
     assert_eq!(mount["Options"], string("nosuid"));
+    assert_eq!(mount["Result"], string("success"));
+    assert_eq!(mount["ControlPID"], U32(0));
     assert_eq!(mount["ControlGroup"], string("/system.slice/srv.mount"));
     let slice = unit(&world, "app-web.slice", "Slice");
     assert_eq!(slice["ControlGroup"], string("/app.slice/app-web.slice"));
