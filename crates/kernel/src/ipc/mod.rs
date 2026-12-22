@@ -29,7 +29,7 @@ use crate::{
 };
 
 /// The number Linux keeps for the initial namespace.
-const INITIAL: u32 = 0xefffffff;
+const INITIAL: u64 = 0xefffffff;
 
 /// The IPC objects some processes share, and the limits on them.
 pub struct Namespace {

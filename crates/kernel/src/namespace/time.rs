@@ -23,7 +23,7 @@ use crate::{
 };
 
 /// The number Linux keeps for the initial one.
-const INITIAL: u32 = 0xeffffffa;
+const INITIAL: u64 = 0xeffffffa;
 
 /// `KTIME_SEC_MAX`: the seconds that 63 bits of nanoseconds hold.
 const SECONDS_MAX: i64 = i64::MAX / NANOS;

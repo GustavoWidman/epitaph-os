@@ -13,7 +13,7 @@ use crate::{
 };
 
 /// The number Linux keeps for the initial one.
-const INITIAL: u32 = 0xeffffffb;
+const INITIAL: u64 = 0xeffffffb;
 
 pub struct CgroupNs {
     pub origin: Origin,

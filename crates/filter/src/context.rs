@@ -233,7 +233,7 @@ pub struct Meta {
     pub queue: Option<u16>,
     pub track: Track,
     /// Inode of the network namespace that owns this frame's metadata.
-    pub namespace: u32,
+    pub namespace: u64,
     /// Number of sends by netdev rules on the way here.
     pub redirects: u8,
     /// Index of the ingress bridge port, zero for none.

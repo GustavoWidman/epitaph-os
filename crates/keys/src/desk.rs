@@ -269,7 +269,7 @@ impl Desk<'_> {
     }
 
     /// What names the thread's user among those that have keyrings.
-    fn user_name(&self) -> (u32, u32) {
+    fn user_name(&self) -> (u64, u32) {
         (self.cred.user_ns.inode(), self.cred.uid)
     }
 

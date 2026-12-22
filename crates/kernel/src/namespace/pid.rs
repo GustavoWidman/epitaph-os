@@ -32,7 +32,7 @@ struct Nested {
     parent: PidNs,
     /// How many are above it.
     level: usize,
-    inode: u32,
+    inode: u64,
     /// The device number of its procfs.
     proc_dev: Dev,
     owner: UserNs,
@@ -59,7 +59,7 @@ impl PidNs {
 
     /// A new namespace below this one, which is the caller's, for a thread
     /// with `cred`. `ENOSPC` past the depth or the number its user may have.
-    pub fn nest(&self, cred: &Cred, inode: u32) -> Result<PidNs, Errno> {
+    pub fn nest(&self, cred: &Cred, inode: u64) -> Result<PidNs, Errno> {
         if self.level() == MAX_LEVEL {
             return Err(Errno::ENOSPC);
         }
@@ -88,7 +88,7 @@ impl PidNs {
         self.0.as_ref().map_or(0, |ns| ns.level)
     }
 
-    pub fn inode(&self) -> u32 {
+    pub fn inode(&self) -> u64 {
         self.0.as_ref().map_or(super::INITIAL_PID, |ns| ns.inode)
     }
 

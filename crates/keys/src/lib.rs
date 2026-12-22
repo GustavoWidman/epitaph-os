@@ -92,7 +92,7 @@ struct State {
     users: BTreeMap<u32, Weak<User>>,
     /// The keyrings of the users of each user namespace, by the number of
     /// the namespace and the user.
-    of_users: BTreeMap<(u32, u32), OfUser>,
+    of_users: BTreeMap<(u64, u32), OfUser>,
     made: u64,
     next_sweep: i64,
     /// How many keys there may be, those gone and not cleared away with

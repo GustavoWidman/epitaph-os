@@ -5,7 +5,7 @@
 use alloc::{sync::Arc, vec, vec::Vec};
 use core::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
 
@@ -25,7 +25,7 @@ use spin::Once;
 use super::{check, sched::Join, Test, TestResult};
 use crate::{
     mm,
-    namespace::{Net, NetNs},
+    namespace::{skip_inodes, Net, NetNs},
     netdev::{
         self, config, ethernet as link, flags, links, neighbor, Address, Device, Frame, Interface,
         Offloads, ETHERNET_MTU,
@@ -54,6 +54,7 @@ pub(super) const TESTS: &[Test] = &[
     ("card_in_a_namespace", card_in_a_namespace),
     ("last_hold_in_interrupt", last_hold_in_interrupt),
     ("last_snapshot_in_interrupt", last_snapshot_in_interrupt),
+    ("numbers_do_not_repeat", numbers_do_not_repeat),
 ];
 
 const MAC: Mac = Mac([0x02, 0, 0, 0, 0, 0x01]);
@@ -599,7 +600,7 @@ fn wait_for_work() -> TestResult {
         .ok_or("orphaned work did not finish")
 }
 
-static WATCHED: AtomicU32 = AtomicU32::new(0);
+static WATCHED: AtomicU64 = AtomicU64::new(0);
 static ENDS: AtomicUsize = AtomicUsize::new(0);
 static ON_WORKER: AtomicBool = AtomicBool::new(false);
 
@@ -672,4 +673,26 @@ fn last_snapshot_in_interrupt() -> TestResult {
     check(counted(), "the snapshot lost its namespace")?;
     drop_in_interrupt(snapshot)?;
     check(!counted(), "the snapshot left its namespace counted")
+}
+
+/// However many namespaces there have been, a new one is told from those in
+/// use, the initial one included.
+fn numbers_do_not_repeat() -> TestResult {
+    const TURN: u64 = 1 << 32;
+    let new = || NetNs::new(&cred::Cred::root()).map_err(|_| "no new namespace");
+    let first = new()?;
+    // The next one made has the same low half.
+    skip_inodes(TURN - 1);
+    let second = new()?;
+    check(
+        first.origin.inode != second.origin.inode && *first != *second,
+        "two namespaces have one number",
+    )?;
+    let to_initial = TURN + NetNs::INITIAL.origin.inode;
+    skip_inodes(to_initial - 1 - second.origin.inode % TURN);
+    let third = new()?;
+    check(
+        *third != Net::INITIAL && third.origin.inode != Net::INITIAL.origin.inode,
+        "a new namespace passes for the initial one",
+    )
 }

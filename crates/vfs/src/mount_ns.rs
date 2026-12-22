@@ -18,7 +18,7 @@ use crate::{
 };
 
 /// `MNT_NS_INIT_INO`, which names the initial namespace.
-const INITIAL_INODE: u32 = 0xefff_fff8;
+const INITIAL_INODE: u64 = 0xefff_fff8;
 /// `fs.mount-max`, how many mounts a namespace may have.
 const MOUNTS_MAX: usize = 100_000;
 
@@ -29,7 +29,7 @@ const MOUNTS_MAX: usize = 100_000;
 pub struct MountNs {
     serial: u64,
     /// The number that names it, as its file in `/proc/<pid>/ns` shows.
-    inode: u32,
+    inode: u64,
     /// Says who may change the tree.
     owner: UserNs,
     /// For a tree that only a descriptor holds, such as `open_tree` makes:
@@ -124,7 +124,7 @@ struct Gone {
 impl MountNs {
     fn new(
         family: &Arc<Family>,
-        inode: u32,
+        inode: u64,
         owner: UserNs,
         counted: Option<NsCount>,
     ) -> Arc<MountNs> {
@@ -164,7 +164,7 @@ impl MountNs {
 
     /// A named namespace containing just the inaccessible bottom of
     /// the mount stack. It cannot expose any of the caller's files.
-    pub fn empty(&self, owner: UserNs, inode: u32, counted: NsCount) -> Arc<MountNs> {
+    pub fn empty(&self, owner: UserNs, inode: u64, counted: NsCount) -> Arc<MountNs> {
         let ns = MountNs::new(&self.family, inode, owner, Some(counted));
         let bottom = new_mount(Arc::new(Nothing), MountFlags::RDONLY.into());
         ns.settle(alloc::vec![bottom]);
@@ -176,7 +176,7 @@ impl MountNs {
     pub fn mount_namespace(
         &self,
         owner: UserNs,
-        inode: u32,
+        inode: u64,
         counted: NsCount,
         fs: Arc<dyn FileSystem>,
         with: NewMount,
@@ -208,7 +208,7 @@ impl MountNs {
         self.serial
     }
 
-    pub fn inode(&self) -> u32 {
+    pub fn inode(&self) -> u64 {
         self.inode
     }
 
@@ -682,7 +682,7 @@ impl MountNs {
     pub fn copy(
         &self,
         owner: UserNs,
-        inode: u32,
+        inode: u64,
         counted: NsCount,
         fs: &FsContext,
     ) -> Arc<MountNs> {
@@ -731,7 +731,7 @@ impl MountNs {
     pub fn copy_namespace(
         &self,
         owner: UserNs,
-        inode: u32,
+        inode: u64,
         counted: NsCount,
         from: &Path,
         recursive: bool,
