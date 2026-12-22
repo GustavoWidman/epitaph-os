@@ -161,6 +161,18 @@ pub fn clock_watch() -> &'static Watch {
     &CLOCK
 }
 
+/// Has the next change to what `watch` watches tell again. The caller looks
+/// at the states after this, and sees every change that did not tell for it.
+///
+/// A CPU makes a change and looks for watches with its lock held. Between the
+/// lock and the look is a barrier: the lock itself on x86_64, the sequence
+/// count on aarch64. So one that missed the watch has the lock still, or let
+/// go of it.
+pub fn rearm(watch: &Watch) {
+    watch.rearm();
+    percpu::all().for_each(|cpu| cpu.sched.pass());
+}
+
 /// What `group`, or the machine for `None`, had on `cpu` at `now`, in
 /// nanoseconds of the monotonic clock.
 pub fn read(group: Option<&Group>, cpu: usize, now: u64) -> Reading {

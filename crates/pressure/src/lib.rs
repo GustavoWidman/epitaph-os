@@ -453,7 +453,9 @@ impl Watch {
     }
 
     /// Has the next change that `tells` tell again. A watcher looks at the
-    /// states after this, for those that came before.
+    /// states after this, for those that came before. One that comes at the
+    /// same time may miss this without being there for that look yet: the
+    /// watcher waits for whoever makes a change meanwhile.
     pub fn rearm(&self) {
         self.told.store(false, Ordering::Release);
         fence(Ordering::SeqCst);

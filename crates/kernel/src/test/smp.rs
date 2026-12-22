@@ -47,6 +47,7 @@ pub(super) const TESTS: &[Test] = &[
     ("split_lock", split_lock),
     ("store_then_look", store_then_look),
     ("passed_lock", passed_lock),
+    ("rearmed_watch", rearmed_watch),
     ("tlb_shootdown", tlb_shootdown),
     ("barrier_waits", barrier_waits),
     ("root_in_use", root_in_use),
@@ -290,6 +291,25 @@ fn passed_lock() -> TestResult {
         stored.words[0].0.load(Ordering::Relaxed) < round
     };
     never_both_miss([holds, passes])
+}
+
+/// Who arms a watch sees the state of a CPU that looked for one too early,
+/// as `sched::pressure` has it, or that CPU tells.
+fn rearmed_watch() -> TestResult {
+    static SEQ: pressure::Seq = pressure::Seq::new();
+    let changes = |stored: &Stored, round| {
+        let _held = stored.lock.lock();
+        SEQ.write(|| {
+            stored.words[0].0.store(round, Ordering::Relaxed);
+            stored.words[1].0.load(Ordering::Relaxed) < round
+        })
+    };
+    let watches = |stored: &Stored, round| {
+        stored.words[1].0.store(round, Ordering::Relaxed);
+        stored.lock.pass();
+        SEQ.read(|| stored.words[0].0.load(Ordering::Relaxed)) < round
+    };
+    never_both_miss([changes, watches])
 }
 
 /// A lock that is held stays so, whoever fails to take it.
