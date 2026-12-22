@@ -4,6 +4,11 @@
 use alloc::vec::Vec;
 use core::fmt;
 
+/// What ends a field or a line, or begins an escape.
+pub(super) const FIELD: [u8; 4] = *b" \t\n\\";
+/// [`FIELD`] and what would begin a comment. The tables of mounts escape it
+/// in what is mounted, but not in where.
+pub(super) const SOURCE: [u8; 5] = *b" \t\n\\#";
 /// What ends a line, for a name that is the last field of its own.
 pub(super) const LINE: [u8; 1] = *b"\n";
 

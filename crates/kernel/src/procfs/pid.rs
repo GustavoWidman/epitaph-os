@@ -541,9 +541,9 @@ pub(super) fn read(pid: Pid, file: File, view: &PidNs, opener: &Cred) -> Result<
             };
             Ok(format!("{:08x}\n", mm.core.filter().0).into_bytes())
         }
-        File::Mountinfo => Ok(mounts::info(&*mounts(pid)?, &root(pid)?).into_bytes()),
-        File::Mounts => Ok(mounts::table(&*mounts(pid)?, &root(pid)?).into_bytes()),
-        File::Mountstats => Ok(mounts::stats(&*mounts(pid)?, &root(pid)?).into_bytes()),
+        File::Mountinfo => Ok(mounts::info(&*mounts(pid)?, &root(pid)?)),
+        File::Mounts => Ok(mounts::table(&*mounts(pid)?, &root(pid)?)),
+        File::Mountstats => Ok(mounts::stats(&*mounts(pid)?, &root(pid)?)),
         File::OomScore => {
             let score = cgroup::memory::score(&*process(pid)?);
             Ok(format!("{score}\n").into_bytes())

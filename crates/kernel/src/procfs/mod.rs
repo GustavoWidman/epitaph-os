@@ -134,13 +134,22 @@ enum Dir {
 /// What a write to a control file does with the bytes written.
 type Control = fn(&[u8]) -> Result<()>;
 type Open = fn() -> Result<Arc<dyn FileOps>>;
+
+/// What writes a file: as bytes if there are names in it, which need not be
+/// UTF-8.
+#[derive(Clone, Copy)]
+enum Writer {
+    Text(fn() -> String),
+    Bytes(fn() -> Vec<u8>),
+}
+
 type NetControl = fn(&Net, &[u8]) -> Result<()>;
 type WhichName = fn(&UtsNs) -> &Name;
 
 #[derive(Clone, Copy)]
 enum File {
     System {
-        text: fn() -> String,
+        text: Writer,
         /// What a write does, for a file root may write.
         write: Option<Control>,
         ino: u64,
@@ -226,6 +235,8 @@ struct Table {
 #[derive(Clone, Copy)]
 enum Entry {
     File(fn() -> String),
+    /// A file with names in it.
+    Names(fn() -> Vec<u8>),
     /// A file that also takes writes, such as `/proc/sys/vm/drop_caches`.
     Control(fn() -> String, Control),
     /// A mode 0600 sysctl that can check the reader's capabilities.
@@ -254,12 +265,17 @@ impl Table {
     fn node(&self, index: usize) -> Node {
         match self.entries[index].1 {
             Entry::File(text) => Node::File(File::System {
-                text,
+                text: Writer::Text(text),
+                write: None,
+                ino: (self.id << 8) | (index as u64 + 1),
+            }),
+            Entry::Names(text) => Node::File(File::System {
+                text: Writer::Bytes(text),
                 write: None,
                 ino: (self.id << 8) | (index as u64 + 1),
             }),
             Entry::Control(text, write) => Node::File(File::System {
-                text,
+                text: Writer::Text(text),
                 write: Some(write),
                 ino: (self.id << 8) | (index as u64 + 1),
             }),
@@ -518,7 +534,10 @@ impl Node {
             Node::File(File::NextId { whose, .. }) => Ok(whose.text().into_bytes()),
             Node::File(File::Command { which, .. }) => Ok(which.line()),
             Node::File(File::Private { read, .. }) => Ok(read()?.into_bytes()),
-            Node::File(File::System { text, .. }) => Ok(text().into_bytes()),
+            Node::File(File::System { text, .. }) => Ok(match text {
+                Writer::Text(text) => text().into_bytes(),
+                Writer::Bytes(text) => text(),
+            }),
             Node::File(File::Limit { kind, .. }) => {
                 let limit = process::user_ns().limit(kind);
                 Ok(format!("{limit}\n").into_bytes())
