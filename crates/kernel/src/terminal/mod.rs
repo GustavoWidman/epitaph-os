@@ -300,14 +300,9 @@ impl Terminal {
 /// group of the same session may get it. That does no harm, as the terminal
 /// is that session's own.
 fn signal_group(group: Option<Group>, signal: Signal) {
-    let Some(group) = group else {
-        return;
-    };
-    process::for_each(|process| {
-        if process.group() == group {
-            let _ = signal::send_process(process, signal::info(signal, SI_KERNEL));
-        }
-    });
+    if let Some(group) = group {
+        signal::send_to_group(group, signal::info(signal, SI_KERNEL));
+    }
 }
 
 /// A terminal as the programs on it have it open: `/dev/console`,
