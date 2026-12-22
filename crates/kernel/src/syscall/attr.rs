@@ -671,8 +671,7 @@ pub(crate) fn locate(path: &[u8], flags: AtFlags) -> Result<Path> {
 const XATTR_NAME_MAX: usize = 255;
 const XATTR_SIZE_MAX: usize = 65536;
 
-/// The name of an attribute call: `ERANGE` past 255 bytes, and
-/// `EOPNOTSUPP` outside the namespaces Linux knows.
+/// The name of an attribute call: `ERANGE` past 255 bytes.
 pub(crate) fn xattr_name(name: u64) -> Result<Vec<u8>> {
     let name = match uaccess::read_c_string(name, XATTR_NAME_MAX + 1) {
         Err(Errno::ENAMETOOLONG) => return Err(Errno::ERANGE),
@@ -681,11 +680,18 @@ pub(crate) fn xattr_name(name: u64) -> Result<Vec<u8>> {
     if name.is_empty() || name.len() > XATTR_NAME_MAX {
         return Err(Errno::ERANGE);
     }
-    let known = [&b"user."[..], b"trusted.", b"security.", b"system."];
-    if !known.iter().any(|prefix| name.starts_with(prefix)) {
-        return Err(Errno::EOPNOTSUPP);
-    }
     Ok(name)
+}
+
+/// `EOPNOTSUPP` for an attribute `name` outside the namespaces that Linux
+/// knows, unless the filesystem of `location` takes any.
+fn check_namespace(location: Option<&Path>, name: &[u8]) -> Result<()> {
+    let known = [&b"user."[..], b"trusted.", b"security.", b"system."];
+    let is_known = known.iter().any(|prefix| name.starts_with(prefix));
+    if is_known || location.is_some_and(|location| location.inode().takes_any_xattr()) {
+        return Ok(());
+    }
+    Err(Errno::EOPNOTSUPP)
 }
 
 /// Hands back `bytes` the way the attribute calls do: their length for a
@@ -727,6 +733,7 @@ pub(crate) fn read_attribute(
         let acl = with_caller(|caller| location.acl(caller.cred, kind))?;
         return xattr_out(&acl, value, size);
     }
+    check_namespace(location, name)?;
     let location = location.ok_or(Errno::ENODATA)?;
     with_caller(|caller| may_use_xattr(caller, location, name, Access::READ))?;
     let mut value_bytes = location.inode().getxattr(name)?;
@@ -855,6 +862,7 @@ pub(crate) fn write_attribute(location: &Path, name: &[u8], value: &[u8], flags:
         with_caller(|caller| location.set_acl(caller.cred, kind, value))?;
         return Ok(0);
     }
+    check_namespace(Some(location), name)?;
     may_change_xattr(location, name, Some(value))?;
     let for_member;
     let value = match name == FILE_CAPS_XATTR {
@@ -880,6 +888,7 @@ pub fn removexattr(target: XattrTarget, name: u64) -> Result {
         with_caller(|caller| location.set_acl(caller.cred, kind, b""))?;
         return Ok(0);
     }
+    check_namespace(Some(&location), &name)?;
     may_change_xattr(&location, &name, None)?;
     {
         let _changing = location.start_change()?;

@@ -80,7 +80,7 @@ impl Metadata {
     /// to `access`: `CAP_DAC_READ_SEARCH` to read files and to read and
     /// search directories, `CAP_DAC_OVERRIDE` for everything but running a
     /// file with no execute bit at all.
-    fn overridden(&self, cred: &Cred, access: Access) -> Result<()> {
+    pub fn overridden(&self, cred: &Cred, access: Access) -> Result<()> {
         let reads_only = match self.is_dir() {
             true => !access.contains(Access::WRITE),
             false => access.rights() == Access::READ,
@@ -249,7 +249,7 @@ impl Path {
     /// bits stay for a writer with `CAP_FSETID`.
     pub fn shed_privileges(&self, cred: &Cred) -> Result<()> {
         let inode = self.inode();
-        if !inode.privileged() {
+        if !inode.privileged() || inode.sheds_itself() {
             return Ok(());
         }
         let meta = self.metadata();

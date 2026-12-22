@@ -14,6 +14,7 @@ mod open;
 mod read;
 mod worker;
 mod write;
+mod xattr;
 
 use alloc::{
     collections::BTreeMap,
@@ -30,7 +31,7 @@ use core::{
 use ::fuse::{
     answer::{self, Attributes, Entry},
     options::Options,
-    proto::{Opcode, ROOT},
+    proto::{flags, Opcode, ROOT},
     request::Request,
     MAGIC,
 };
@@ -375,6 +376,13 @@ impl FileSystem for FuseFs {
             name_max: u64::from(stats.namelen),
             fsid: [0; 2],
         }))
+    }
+
+    /// A server that does not know access control lists carries them all the
+    /// same, but not for who could make up the ids in them.
+    fn keeps_acls(&self) -> bool {
+        let connection = &self.shared.connection;
+        connection.has(flags::POSIX_ACL) || connection.owner.is_initial()
     }
 
     fn sync(&self) -> Result<()> {
