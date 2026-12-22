@@ -142,6 +142,7 @@ numbers! {
     membarrier 324 283
     memfd_create 319 279
     migrate_pages 256 238
+    mincore 27 232
     mlock 149 228
     mkdirat 258 34
     mknodat 259 33
