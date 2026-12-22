@@ -11,7 +11,7 @@ use core::{
     time::Duration,
 };
 
-use abi::{uring::*, Errno};
+use abi::{uring::*, Errno, Timespec};
 
 use super::{
     ops::{Context, Flow, Outcome},
@@ -20,8 +20,9 @@ use super::{
 };
 use crate::{
     namespace::Clock,
-    syscall::time::{deadline_after, read_duration},
+    syscall::time::deadline_after,
     time::{self, Instant},
+    uaccess,
 };
 
 /// When a timeout runs out.
@@ -35,7 +36,11 @@ impl When {
     /// As `flags` say of the time at `address`.
     fn read(address: u64, flags: u32) -> Result<When> {
         let time = if flags & IORING_TIMEOUT_IMMEDIATE_ARG == 0 {
-            read_duration(address)?
+            let time: Timespec = uaccess::read(address)?;
+            // The nanoseconds may make up more than a second.
+            let seconds = u64::try_from(time.tv_sec).map_err(|_| Errno::EINVAL)?;
+            let nanos = u64::try_from(time.tv_nsec).map_err(|_| Errno::EINVAL)?;
+            Duration::from_secs(seconds).saturating_add(Duration::from_nanos(nanos))
         } else {
             if address > i64::MAX as u64 {
                 return Err(Errno::EINVAL);
