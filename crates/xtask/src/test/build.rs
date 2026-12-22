@@ -29,6 +29,9 @@ use crate::utils::{build_dir, copy_file, run_command, side_by_side, workspace_ro
 enum KernelBuild {
     Default,
     Ktest,
+    /// The default with its functions in another order, so that each is at
+    /// another address. Only the linker runs again for it.
+    Other,
 }
 
 impl KernelBuild {
@@ -36,13 +39,21 @@ impl KernelBuild {
         match self {
             Self::Default => "default",
             Self::Ktest => "ktest",
+            Self::Other => "other",
         }
     }
 
     fn features(self) -> &'static [&'static str] {
         match self {
-            Self::Default => &[],
+            Self::Default | Self::Other => &[],
             Self::Ktest => &["ktest"],
+        }
+    }
+
+    fn linker_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Other => &["--shuffle-sections=.text.*=1"],
+            _ => &[],
         }
     }
 }
@@ -81,6 +92,7 @@ fn parts(kernel: Kernel, kind: BootKind) -> (KernelBuild, Initramfs) {
             | Image::Usb
             | Image::Pressure
             | Image::Swap
+            | Image::Kexec
             | Image::Net
             | Image::E1000e
             | Image::Igb
@@ -114,11 +126,17 @@ fn test_dir(target: Target) -> PathBuf {
     build_dir(target).join("test")
 }
 
+fn build_path(target: Target, kernel: KernelBuild) -> PathBuf {
+    test_dir(target).join(format!("kernel-{}.elf", kernel.as_str()))
+}
+
 pub(crate) fn kernel_path(target: Target, kind: BootKind) -> PathBuf {
-    test_dir(target).join(format!(
-        "kernel-{}.elf",
-        parts(Kernel::Epitaph, kind).0.as_str()
-    ))
+    build_path(target, parts(Kernel::Epitaph, kind).0)
+}
+
+/// The kernel of another layout that the kexec boot starts as well.
+pub(crate) fn other_kernel_path(target: Target) -> PathBuf {
+    build_path(target, KernelBuild::Other)
 }
 
 /// The initramfs `kernel` boots for `kind`. The user and disk boots' differ
@@ -220,15 +238,16 @@ fn build_kernels(target: Target, kinds: &[BootKind], flavor: Flavor) -> Result<(
     }
     build_loader(target)?;
     let mut built = Vec::new();
-    for &kind in kinds {
-        let (kernel, _) = parts(Kernel::Epitaph, kind);
+    let kernels = kinds.iter().map(|&kind| parts(Kernel::Epitaph, kind).0);
+    let other = kinds.contains(&BootKind::Image(Image::Kexec));
+    for kernel in kernels.chain(other.then_some(KernelBuild::Other)) {
         if !built.contains(&kernel) {
-            // Every feature set builds to the same output path, so each
-            // build is copied away before the next.
-            build_kernel(target, kernel.features(), flavor)?;
+            // Every kernel is built to the same output path, so each build is
+            // copied away before the next.
+            build_kernel(target, kernel.features(), flavor, kernel.linker_args())?;
             copy_file(
                 &target.kernel_output_path(flavor),
-                &kernel_path(target, kind),
+                &build_path(target, kernel),
             )?;
             built.push(kernel);
         }
@@ -344,7 +363,8 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
             .any(|test| test.name() == "journal_crash");
         let mut built = None;
         let mut profiles = Vec::new();
-        let manager = services || !systems.is_empty();
+        let is_kexec = |boot: &&Boot| boot.kind == BootKind::Image(Image::Kexec);
+        let manager = services || !systems.is_empty() || boots.iter().any(is_kexec);
         side_by_side(vec![
             Box::new(|| {
                 build_default()?;
@@ -762,7 +782,7 @@ fn liburing_tests(target: Target) -> Result<PathBuf, String> {
     nix_store::build(&format!("liburing-tests-{}", target.as_str()))
 }
 
-const DISK_PROGRAMS: [&str; 7] = [
+const DISK_PROGRAMS: [&str; 8] = [
     "crash",
     "pressure",
     "out_of_memory",
@@ -770,6 +790,7 @@ const DISK_PROGRAMS: [&str; 7] = [
     "fsync_append",
     "direct_reads",
     "swap",
+    "kexec",
 ];
 
 /// What the replay boots run, on the disk of the xfstests boot, which has

@@ -37,5 +37,9 @@ name = "fsync_append"
 path = "src/fsync_append.rs"
 
 [[bin]]
+name = "kexec"
+path = "src/kexec.rs"
+
+[[bin]]
 name = "direct_reads"
 path = "src/direct_reads.rs"

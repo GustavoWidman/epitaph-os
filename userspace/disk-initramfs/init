@@ -3,7 +3,8 @@
 # /lib/modules when the kernel takes modules, mounts the partition that
 # root= on the kernel's command line names read-write, and switches to it,
 # where /init is the runner, the manager or NixOS stage 2, or to the NixOS
-# system that init= names, as NixOS's own initrd does. The name is a device, or
+# system that init= names, as NixOS's own initrd does. A name under /libexec is
+# another first process of a disk with the runner. The root is a device, or
 # PARTUUID=, UUID= or LABEL= with the partition or filesystem identifier. A
 # step that fails aborts the disk suite in the result protocol of
 # docs/testing.md and powers off, so the boot fails at once with the reason.
@@ -46,12 +47,14 @@ if [ -e /proc/modules ]; then
 fi
 
 root=/dev/vda1
+first=/init
 init=
 for option in $(cat /proc/cmdline); do
     case $option in
     # NixOS's own initrd has the name in an fstab.
     root=fstab) ;;
     root=*) root=${option#root=} ;;
+    init=/libexec/*) first=${option#init=} ;;
     init=/nix/store/*/init) init=${option#init=} ;;
     esac
 done
@@ -99,5 +102,5 @@ if [ -L /newroot/init ] && [ "$(readlink /newroot/init)" = /usr/lib/epitaph/init
     fi
     exec switch_root "$@"
 fi
-exec switch_root /newroot /init
+exec switch_root /newroot "$first"
 abort "switch_root to /newroot failed"

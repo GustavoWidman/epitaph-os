@@ -400,6 +400,7 @@ Every machine has 4 CPUs, passed to QEMU as `-smp 4`. Epitaph also boots `ktest`
 | `usb` | Epitaph, Linux | 4 | The same device tests on bulk-only storage, with the x86_64 root disk behind a hub. QMP adds a keyboard, holds A for repeat, removes the keyboard and detaches another disk during direct reads. |
 | `pressure` | Epitaph, Linux | 4 | The disk boot on a 256 MiB machine. One test takes all but 24 MiB of the free memory and writes, syncs and reads back a 48 MiB file. The other takes more memory than there is, in three ways, while programs write, sync and read files: those that offered to end do, then the one that takes the memory, and nobody else. |
 | `swap` | Epitaph, Linux | 4 | The disk boot on a 256 MiB machine with a blank 768 MiB disk after the root's, on which each case of `/libexec/swap` writes a swap header and turns it on; see [the swap boot](#the-swap-boot). |
+| `kexec` | Epitaph | 4 | The disk boot on a machine with a disk and a network card for each driver, on which the kernel starts another one three times in a row; see [the kexec boot](#the-kexec-boot). |
 | `usbnet` | Epitaph, Linux | 4 | USB Ethernet over xHCI, with QMP removal during a download. Only x86_64 runs by default. |
 | `net`, `e1000e`, `igb` | Epitaph, Linux | 4 | The disk boot with a network card on QEMU's user network, running the scripts of `userspace/tests/net` against servers xtask runs on the host; see [the net boot](#the-net-boot). |
 | `crash::<writer>-<checker>::<workload>-<n>` | Epitaph, Linux | 4 | Two boots of one disk with a power cut between them; see [crash tests](#crash-tests). |
@@ -467,6 +468,32 @@ EPITAPH_SWAP_STRESS=7:200000 EPITAPH_TIMEOUT_SCALE=20 nix develop -c cargo xtask
 `swap::hog` has a program take all memory and the whole of `/dev/vdd` while twenty small ones answer ten times a second, each with memory and a part of a file that it uses each time and five times as much that lies idle. The hog must end by itself, and none of the others may. Fewer than a tenth of the pages that went to swap may come back, as those in use must not go there. A process whose own memory is locked reads a mapped file ten times a second and may wait for a quarter of its pages at most, as those in use must stay. The kernel's log must name the hog as Linux does. The case prints when the hog ended, how long the answers took, how late a locked process woke that has the kernel allocate, the pages that went to swap and came back, the time the CPUs spent in the kernel and the median of `MemAvailable`, as `bench swap_hog_<what>`.
 
 `swap::timings` runs only when a filter names it, with `cargo xtask bench swap::timings`: it prints the time a program takes that writes and reads back half again and three times the memory, the longest that 256 KiB of that took, the pages it wrote to and read from swap, the time of a fault on a page in swap, with `page-cluster` at 0, and how fast pages in swap read in order, with `page-cluster` at 0 and 3. The NixOS `server` boot has a 32 MiB swap file in its `swapDevices`, which systemd makes and turns on: `server::swap` checks it with `swapon` and `free`.
+
+### The kexec boot
+
+The kexec boot has no firmware between its four kernels. Linux does not run it: its `aarch64` machine has no UEFI, without which Linux cannot keep the tables of the GIC's message interrupts out of the next kernel's memory. That one warns of corrupted memory. Beside the virtio-blk root the machine has a blank disk on virtio-scsi, NVMe, SATA and USB each, of 16 to 19 MiB, which tells them apart, and a virtio, e1000e, igb and USB network card, each on a user network of its own that reaches nothing else. xtask puts the kernels, the initramfs and the service manager into `/etc`, and `init=/libexec/kexec` makes `userspace/tests/disk/src/kexec.rs` the first process, which counts the starts with `kexec=<n>` on the command line. Where Apple's hypervisor runs the other machines this one is emulated, as QEMU 11.1 does not give a CPU that was turned off and on again its new registers there.
+
+Each start records the memory, CPUs, disks, cards and firmware it finds, leaves a 3 MiB file it made durable, and loads the next kernel. The first start also tries damaged files, which must be refused and leave alone what is loaded. The second loads the next kernel twice with an initramfs of 30 MiB while the free memory is single pages all over the 3 GiB of the machine. The pages between them are in use, so the kernel that starts and its initramfs are in single pages, too. The first two then read and write every disk with `O_DIRECT`, ask the gateway for its address on every card and write files to the root, and call `reboot` half a second later in the midst of it, with the root never unmounted. The third is the same kernel linked again with its functions in another order, and its first process becomes the service manager, one service of which runs `systemctl kexec`. The fourth starts the test runner, whose tests look at what is left:
+
+| Test | What must hold |
+| --- | --- |
+| `kexec::starts` | Each start ran the kernel it should have. |
+| `kexec::memory` | The second and the fourth start, of the same kernel, have the same `MemTotal`, and the others differ from it by no more than 4 MiB. A quarter of the free memory keeps a pattern for a second, so no device writes to it for an earlier kernel. |
+| `kexec::devices` | No start logs that a PCI function may still write to memory before its drivers run, or that a driver finds its device at work. [boot.md](boot.md) says what that check covers. |
+| `kexec::cpus` | Every start has all CPUs, and a thread runs on each. |
+| `kexec::disks` | Every start has every disk, and each holds the pattern that the first wrote to it. |
+| `kexec::cards` | Every start has every card, and the gateway answers on each. |
+| `kexec::firmware` | Every start reads the same SMBIOS table and, through the firmware's runtime services, the same variables. |
+| `kexec::files` | The files of all starts are whole. |
+| `kexec::fsck` | `e2fsck -fn` finds the root clean. |
+
+The console says how long each start took, from just before the call to the first instruction of the next first process, by the counter of the CPU, which goes on meanwhile:
+
+```sh
+grep -h 'kexec: start' build/test-logs/*kexec*.log
+```
+
+`user::kexec_refusals` checks the errors of `kexec_file_load`, and `ktest::disks::every_bus_master_can_stop` that every device that may write to memory, but for the screen, has a driver.
 
 ### The net boot
 
