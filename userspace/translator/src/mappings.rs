@@ -12,7 +12,11 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use core::{cell::RefCell, ops::Range};
+use core::{
+    cell::RefCell,
+    ops::Range,
+    sync::atomic::{AtomicU32, Ordering},
+};
 use epitaph::{
     translation::{program_call, START},
     Error, Result,
@@ -30,6 +34,11 @@ const PROTECTION: u64 = READ | WRITE | EXEC;
 const MASK: u64 = SIZE - 1;
 const MREMAP_FIXED: u64 = 2;
 const MREMAP_DONTUNMAP: u64 = 4;
+/// Calls in progress whose output can go to any page. Code pages that the
+/// program can write stay writable meanwhile, and units from them check
+/// their source. Changes under the lock of the maps.
+pub static LENT: AtomicU32 = AtomicU32::new(0);
+
 pub fn page(address: u64) -> u64 {
     address & !MASK
 }
@@ -72,6 +81,11 @@ fn stack_limit() -> u64 {
         let _ = epitaph::call(number(Sysno::prlimit64), args);
     }
     limit[0].min(BOUND)
+}
+
+/// Whether write protection cannot tell of changes to such a page.
+fn unprotected(prot: u64) -> bool {
+    prot & SHARED != 0 || prot & (WRITE | EXEC) == WRITE | EXEC && LENT.load(Ordering::Relaxed) != 0
 }
 
 fn range(start: u64, len: u64) -> Range<u64> {
@@ -212,9 +226,17 @@ impl Maps {
         }
     }
 
-    /// Whether an instruction at this address can come from shared memory.
-    pub fn shared(&self, pc: u64) -> bool {
+    /// The part of `shared` that lasts longer than a call.
+    pub fn marked(&self, pc: u64) -> bool {
         (self.at(pc) | self.at(pc.saturating_add(LONGEST - 1))) & SHARED != 0
+    }
+
+    /// Whether an instruction at this address can come from memory whose
+    /// changes stay unseen.
+    pub fn shared(&self, pc: u64) -> bool {
+        [pc, pc.saturating_add(LONGEST - 1)]
+            .iter()
+            .any(|&address| unprotected(self.at(address)))
     }
 
     pub fn cacheable(&self, address: u64) -> bool {
@@ -332,13 +354,15 @@ pub struct Fetch<'a> {
     maps: RefCell<&'a mut Maps>,
     root: u64,
     checked: bool,
+    moved: core::cell::Cell<bool>,
     blocked: core::cell::Cell<bool>,
     check: RefCell<Vec<(u64, Vec<u8>)>>,
 }
 impl<'a> Fetch<'a> {
-    pub fn new(maps: &'a mut Maps, root: u64) -> Self {
+    pub fn new(maps: &'a mut Maps, root: u64, checked: bool) -> Self {
         Self {
-            checked: maps.shared(root),
+            checked,
+            moved: core::cell::Cell::new(false),
             maps: RefCell::new(maps),
             root,
             blocked: core::cell::Cell::new(false),
@@ -356,12 +380,16 @@ impl<'a> Fetch<'a> {
             let address = pc + done as u64;
             let p = page(address);
             let prot = maps.at(p);
-            // A unit that does not check its source stops at shared memory.
-            let shared = prot & SHARED != 0;
-            if prot & EXEC == 0 || address >= START || shared && !self.checked {
+            if prot & EXEC == 0 || address >= START {
                 break;
             }
-            let writable = prot & WRITE != 0 && !shared;
+            // Other units stop where write protection proves nothing. The
+            // root had it when the compiler decided against a checked unit.
+            if !self.checked && unprotected(prot) {
+                self.moved.set(pc == self.root);
+                break;
+            }
+            let writable = prot & WRITE != 0 && !self.checked;
             if writable
                 && maps
                     .outputs
@@ -403,6 +431,7 @@ impl<'a> Fetch<'a> {
     pub fn stable(&self) -> bool {
         let mut scratch = [0; PAGE];
         !self.blocked.get()
+            && !self.moved.get()
             && self.check.borrow().iter().all(|(addr, bytes)| {
                 let dst = &mut scratch[..bytes.len()];
                 access::read(*addr, dst) == bytes.len() && dst == bytes

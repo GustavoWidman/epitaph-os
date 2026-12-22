@@ -4,7 +4,7 @@
 use crate::{
     access,
     arena::{Arena, CAPACITY},
-    mappings::{self, page, Fetch, Images, Maps},
+    mappings::{self, page, Fetch, Images, Maps, LENT},
     Thread,
 };
 use crate::{
@@ -80,8 +80,20 @@ struct Text {
     /// The source can change unseen. Only the dispatcher enters this
     /// text, after a comparison.
     checked: bool,
+    /// Its page was writable only for the time of a system call. Counts
+    /// entries, as looking for the end of the call at each one could keep
+    /// a program from ever getting on.
+    lent: Option<AtomicU32>,
 }
 impl Text {
+    /// Whether to try for a unit that write protection keeps correct.
+    fn outlives_call(&self) -> bool {
+        const PATIENCE: u32 = 64;
+        self.lent.as_ref().is_some_and(|entries| {
+            LENT.load(Ordering::Relaxed) == 0
+                && entries.fetch_add(1, Ordering::Relaxed) % PATIENCE == PATIENCE - 1
+        })
+    }
     fn current(&self) -> bool {
         let mut scratch = [0; mappings::NODE];
         !self.checked
@@ -319,6 +331,7 @@ impl Cache {
             unit,
             older,
             checked,
+            lent: (checked && !self.maps.marked(pc)).then(|| AtomicU32::new(0)),
             pc,
             live: AtomicBool::new(true),
             next: AtomicPtr::new(bucket(pc).load(Ordering::Relaxed)),
@@ -365,8 +378,9 @@ fn compile(pc: u64) -> Result<(), i32> {
         let mut guard = CACHE.lock();
         let cache = guard.as_mut().unwrap();
         cache.collect();
+        let checked = cache.maps.shared(pc);
         let hot = match cache.find(pc) {
-            Some(text) if !text.current() => {
+            Some(text) if !text.current() || text.lent.is_some() && !checked => {
                 cache.retire([pc]);
                 false
             }
@@ -376,7 +390,7 @@ fn compile(pc: u64) -> Result<(), i32> {
         };
         cache.maps.sources.begin(pc);
         let mut features = cache.features;
-        features.checked = cache.maps.shared(pc);
+        features.checked = checked;
         if let Some(archive) = &mut cache.archive {
             if let Some((unit, observed, moved)) =
                 archive.lookup(&mut cache.maps, pc, base, features.private_memory, hot)
@@ -412,7 +426,7 @@ fn compile(pc: u64) -> Result<(), i32> {
     let read = |address| {
         let mut guard = CACHE.lock();
         let cache = guard.as_mut().unwrap();
-        let fetch = Fetch::new(&mut cache.maps, pc);
+        let fetch = Fetch::new(&mut cache.maps, pc, features.checked);
         let bytes = fetch.read(address);
         if fetch.blocked() {
             blocked.set(Some(OUTPUTS.fetch_or(1, Ordering::Relaxed) | 1));
@@ -493,6 +507,9 @@ impl Active<'_> {
                     return None;
                 }
                 if text.checked {
+                    if text.outlives_call() {
+                        return None;
+                    }
                     // No table entry, so that the next one compares too.
                     return text.current().then_some(text.address);
                 }
@@ -669,6 +686,7 @@ pub fn fork(call: impl FnOnce() -> epitaph::Result<u64>) -> epitaph::Result<u64>
         let cache = guard.as_mut().unwrap();
         cache.threads.after_fork();
         cache.maps.outputs.clear();
+        LENT.store(0, Ordering::Relaxed);
     }
     Ok(result)
 }
@@ -745,7 +763,10 @@ pub fn unprotect(address: u64, len: u64) -> bool {
 /// A thread can have one kernel call in flight. Record the destination
 /// before releasing the lock that thaws it. A blocking call holds no lock.
 #[derive(Default)]
-pub struct Outputs(bool);
+pub struct Outputs {
+    held: bool,
+    lent: bool,
+}
 
 impl Outputs {
     pub fn hold(&mut self, address: u64, len: u64) {
@@ -762,13 +783,29 @@ impl Outputs {
             .entry(Thread::current() as usize)
             .or_default()
             .push(range);
-        self.0 = true;
+        self.held = true;
+    }
+
+    /// The call can write to any page, for as long as it takes. Code that
+    /// other threads run from such pages meanwhile checks its source.
+    pub fn lend(&mut self) {
+        let mut guard = CACHE.lock();
+        LENT.fetch_add(1, Ordering::Relaxed);
+        guard
+            .as_mut()
+            .unwrap()
+            .unprotect(0..epitaph::translation::START);
+        self.lent = true;
     }
 }
 
 impl Drop for Outputs {
     fn drop(&mut self) {
-        if self.0 {
+        if self.lent {
+            let _guard = CACHE.lock();
+            LENT.fetch_sub(1, Ordering::Relaxed);
+        }
+        if self.held {
             let mut guard = CACHE.lock();
             guard
                 .as_mut()

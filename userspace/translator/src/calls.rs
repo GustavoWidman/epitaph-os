@@ -108,7 +108,7 @@ pub fn handle(s: &mut State) {
                 && result == Err(Error(14))
                 && crate::dispatch::unprotect(0, epitaph::translation::START)
             {
-                outputs.hold(0, epitaph::translation::START);
+                outputs.lend();
                 call()
             } else {
                 result
@@ -234,7 +234,7 @@ fn prepare_outputs(op: Sysno, [a, b, c, d, e, f]: [u64; 6]) -> Outputs {
         // The kernel resolves indirect destinations in request-specific
         // structures and registered buffer tables.
         io_submit | io_uring_enter | io_uring_register | io_uring_setup | ioctl | bpf | ptrace
-        | keyctl | seccomp => out.hold(0, epitaph::translation::START),
+        | keyctl | seccomp => out.lend(),
         _ => {}
     }
     out
