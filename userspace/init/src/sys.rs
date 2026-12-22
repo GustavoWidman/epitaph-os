@@ -37,6 +37,48 @@ pub fn pidfd_open(pid: Pid) -> io::Result<OwnedFd> {
     owned(unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) } as libc::c_int)
 }
 
+/// Whether the process has ended, be it reaped or not.
+pub fn has_ended(process: &OwnedFd) -> bool {
+    let mut poll = libc::pollfd {
+        fd: process.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `poll` outlives the call.
+    unsafe { libc::poll(&mut poll, 1, 0) > 0 }
+}
+
+/// Whether the process is a child that is still to be reaped.
+pub fn is_child(process: &OwnedFd) -> bool {
+    let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+    let mut info = MaybeUninit::<libc::siginfo_t>::zeroed();
+    // SAFETY: `info` outlives the call.
+    unsafe {
+        libc::waitid(
+            libc::P_PIDFD,
+            process.as_raw_fd() as libc::id_t,
+            info.as_mut_ptr(),
+            flags,
+        ) == 0
+    }
+}
+
+/// Signals the process, and never another that has its number since.
+pub fn signal_process(process: &OwnedFd, signal: i32) -> io::Result<()> {
+    let none = std::ptr::null::<libc::siginfo_t>();
+    // SAFETY: without a `siginfo` there are no pointers.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            process.as_raw_fd(),
+            signal,
+            none,
+            0u32,
+        )
+    };
+    check(result as libc::c_int).map(drop)
+}
+
 pub fn clock() -> Clock {
     let read = |id| {
         let mut time = MaybeUninit::<libc::timespec>::zeroed();

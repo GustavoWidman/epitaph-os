@@ -5,7 +5,7 @@ mod common;
 
 use common::world::World;
 use unit::config::JobMode;
-use unit::manager::{JobResult, Request};
+use unit::manager::{Event, JobResult, Notification, Request};
 use unit::name::Name;
 use unit::value::{Exit, SIGABRT, SIGHUP, SIGKILL, SIGTERM};
 
@@ -352,6 +352,134 @@ fn a_service_names_its_main_process() {
     }
     world.notify("a.service", "READY=1\nMAINPID=4321");
     assert_eq!(world.property("a.service", "MainPID"), "4321");
+}
+
+/// A service that calls 4321, which is not its child, its main process.
+fn led_by_another(settings: &str) -> World {
+    let mut world = started(&format!(
+        "Type=notify\nNotifyAccess=all\nExecStart=/daemon\n{settings}"
+    ));
+    world.notify("a.service", "MAINPID=4321");
+    assert_eq!(world.main_pid("a.service"), 4321);
+    world
+}
+
+fn vanish(world: &mut World, pid: i32) {
+    let unit = world.id("a.service");
+    world.event(Event::Vanished { unit, pid });
+    world.settle();
+}
+
+#[test]
+fn a_service_restarts_after_a_main_process_that_leaves_no_status() {
+    let mut world = led_by_another("Restart=always\nRestartSec=0");
+    let starter = world.running("a.service")[0].pid;
+    world.notify_from("a.service", starter, "READY=1");
+    vanish(&mut world, 4321);
+    // Its parent may clean up after it.
+    assert_eq!(world.state("a.service"), "active (running)");
+    assert_eq!(world.property("a.service", "MainPID"), "0");
+    world.exit_pid(starter, Exit::SUCCESS);
+    world.pass(0.0);
+    assert_eq!(world.property("a.service", "NRestarts"), "1");
+    assert_ne!(world.main_pid("a.service"), starter);
+}
+
+#[test]
+fn a_reload_ends_with_a_main_process_that_leaves_no_status() {
+    let mut world = started("Type=notify-reload\nNotifyAccess=all\nExecStart=/daemon");
+    world.notify("a.service", "READY=1\nMAINPID=4321");
+    let starter = world.running("a.service")[0].pid;
+    world.request(Request::Reload, "a.service", JobMode::Replace);
+    assert_eq!(world.state("a.service"), "reloading (reload-signal)");
+    vanish(&mut world, 4321);
+    world.exit_pid(starter, Exit::SUCCESS);
+    assert_eq!(world.state("a.service"), "inactive (dead)");
+}
+
+#[test]
+fn an_exit_that_comes_after_the_group_emptied_ends_the_service() {
+    let mut world = led_by_another("Restart=always\nRestartSec=0\nTimeoutStopSec=90");
+    let starter = world.running("a.service")[0].pid;
+    world.notify_from("a.service", starter, "READY=1");
+    let unit = world.id("a.service");
+    world.event(Event::Vanished { unit, pid: 4321 });
+    // The starter has ended as well, but is still to be reaped.
+    world.event(Event::Empty { unit });
+    assert_eq!(world.state("a.service"), "deactivating (stop-sigterm)");
+    world.processes.clear();
+    world.event(Event::Exited {
+        unit,
+        pid: starter,
+        exit: Exit::SUCCESS,
+        starved: false,
+    });
+    world.pass(0.0);
+    assert_eq!(world.state("a.service"), "activating (start)");
+    assert_eq!(world.property("a.service", "NRestarts"), "1");
+}
+
+#[test]
+fn a_stop_ends_with_a_main_process_that_leaves_no_status() {
+    let mut world = led_by_another("TimeoutStopSec=90");
+    world.notify_from("a.service", 4321, "READY=1");
+    world.stop("a.service");
+    assert!(world.running("a.service").is_empty());
+    assert_eq!(world.state("a.service"), "deactivating (stop-sigterm)");
+    vanish(&mut world, 4321);
+    assert_eq!(world.state("a.service"), "inactive (dead)");
+    assert_eq!(world.result("a.service"), "success");
+}
+
+#[test]
+fn a_start_fails_when_nobody_is_left_to_say_it_is_ready() {
+    let mut world = led_by_another("");
+    let starter = world.running("a.service")[0].pid;
+    vanish(&mut world, 4321);
+    world.exit_pid(starter, Exit::SUCCESS);
+    assert_eq!(world.state("a.service"), "failed (failed)");
+    assert_eq!(world.result("a.service"), "protocol");
+}
+
+#[test]
+fn only_the_last_main_process_named_counts() {
+    let mut world = led_by_another("");
+    world.notify_from("a.service", 4321, "READY=1\nMAINPID=4322");
+    let unit = world.id("a.service");
+    let exited = |pid| Event::Exited {
+        unit,
+        pid,
+        exit: killed(SIGKILL),
+        starved: false,
+    };
+    world.event(exited(4321));
+    vanish(&mut world, 4321);
+    assert_eq!(world.state("a.service"), "active (running)");
+    assert_eq!(world.main_pid("a.service"), 4322);
+    world.event(exited(4322));
+    world.settle();
+    assert_eq!(world.state("a.service"), "failed (failed)");
+    assert_eq!(world.result("a.service"), "signal");
+}
+
+#[test]
+fn a_control_process_does_not_become_the_main_process() {
+    let mut world =
+        started("Type=notify\nNotifyAccess=all\nExecStart=/daemon\nExecReload=/sleep 5");
+    world.notify("a.service", "READY=1");
+    let main = world.main_pid("a.service");
+    world.request(Request::Reload, "a.service", JobMode::Replace);
+    let control = world.running("a.service").iter().map(|it| it.pid).max();
+    let control = control.unwrap();
+    assert_ne!(control, main);
+    world.notify("a.service", &format!("MAINPID={control}"));
+    assert_eq!(world.main_pid("a.service"), main);
+}
+
+#[test]
+fn a_service_names_its_main_process_by_a_descriptor() {
+    assert!(Notification::parse("MAINPIDFD=1").main_pidfd);
+    assert!(!Notification::parse("MAINPIDFD=0\nMAINPID=7").main_pidfd);
 }
 
 #[test]

@@ -346,9 +346,9 @@ impl Init {
 
     fn signal(&mut self, unit: UnitId, name: &Name, whom: &Whom, signals: &[i32]) -> bool {
         match whom {
-            Whom::Process(pid) => signals
-                .iter()
-                .fold(false, |any, signal| any | sys::kill(*pid, *signal).is_ok()),
+            Whom::Process(pid) => signals.iter().fold(false, |any, signal| {
+                any | self.kill(unit, *pid, *signal).is_ok()
+            }),
             Whom::All | Whom::Others(_) => {
                 let spared: &[Pid] = match whom {
                     Whom::Others(spared) => spared,
@@ -358,10 +358,14 @@ impl Init {
                 // Those that are on their way into the group, and those of
                 // units that have none.
                 let held = self.cgroups.processes(name);
-                for (pid, owner) in &self.children {
-                    if *owner == unit && !spared.contains(pid) && !held.contains(pid) {
+                let children = self.children.iter();
+                let children = children.filter_map(|(pid, owner)| (*owner == unit).then_some(*pid));
+                let main = self.manager.main_pid(unit);
+                let main = main.filter(|pid| self.children.get(pid) != Some(&unit));
+                for pid in children.chain(main) {
+                    if !spared.contains(&pid) && !held.contains(&pid) {
                         for signal in signals {
-                            any |= sys::kill(*pid, *signal).is_ok();
+                            any |= self.kill(unit, pid, *signal).is_ok();
                         }
                     }
                 }
@@ -374,11 +378,15 @@ impl Init {
     /// It has to wait for that, or it would be done without the exit status.
     fn exit_is_due(&self, unit: UnitId, whom: &Whom) -> bool {
         self.events.iter().any(|event| match event {
-            Event::Exited { unit: of, pid, .. } if *of == unit => match whom {
-                Whom::Process(wanted) => pid == wanted,
-                Whom::Others(spared) => !spared.contains(pid),
-                Whom::All => true,
-            },
+            Event::Exited { unit: of, pid, .. } | Event::Vanished { unit: of, pid }
+                if *of == unit =>
+            {
+                match whom {
+                    Whom::Process(wanted) => pid == wanted,
+                    Whom::Others(spared) => !spared.contains(pid),
+                    Whom::All => true,
+                }
+            }
             _ => false,
         })
     }
@@ -573,7 +581,7 @@ impl Init {
         }
     }
 
-    fn pid_file(&mut self, unit: UnitId, path: &str) -> Option<Pid> {
+    fn pid_file(&self, unit: UnitId, path: &str) -> Option<Pid> {
         // The service may have made it anything, such as a pipe that nobody
         // writes to or a device without an end.
         let file = fs::OpenOptions::new()
@@ -591,20 +599,13 @@ impl Init {
 
     /// A PID from a file or a bus name could be anybody's. Only take a
     /// process that belongs to this unit.
-    pub(super) fn daemon_pid(&mut self, unit: UnitId, pid: Pid) -> Option<Pid> {
+    pub(super) fn daemon_pid(&self, unit: UnitId, pid: Pid) -> Option<Pid> {
         if pid <= 1 {
             return None;
         }
         let name = self.manager.name_of(unit);
         if cgroups::unit_of(pid).as_ref() != Some(name) {
             return None;
-        }
-        // A daemon orphaned by its starter is now ours to reap. The
-        // manager waits for its exit even after the cgroup empties. Only
-        // track children, whose PIDs cannot be reused before we reap them.
-        let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-        if status.lines().any(|line| line == "PPid:\t1") {
-            self.children.insert(pid, unit);
         }
         Some(pid)
     }

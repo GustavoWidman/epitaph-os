@@ -21,7 +21,7 @@ use crate::sys;
 
 pub const ROOT: &str = "/sys/fs/cgroup";
 
-fn pid_of(fd: &OwnedFd) -> Option<Pid> {
+pub(super) fn pid_of(fd: &OwnedFd) -> Option<Pid> {
     let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd())).ok()?;
     info.lines()
         .find_map(|line| line.strip_prefix("Pid:")?.trim().parse().ok())

@@ -3,7 +3,7 @@
 mod common;
 
 use common::world::World;
-use unit::manager::{Notification, Store};
+use unit::manager::{Event, Notification, Store};
 
 #[test]
 fn only_those_with_access_speak_for_a_service() {
@@ -71,4 +71,14 @@ fn a_flood_of_bad_notifications_leaves_the_log_alone() {
         assert_eq!(refusals(&world), 10 * run);
         world.stop("a.service");
     }
+
+    world.start("a.service");
+    let (unit, pid) = (world.id("a.service"), world.main_pid("a.service"));
+    for _ in 0..1000 {
+        let mut message = Notification::parse("STATUS=fine");
+        message.problem = Some("there is no process 7".to_string());
+        world.event(Event::Notified { unit, pid, message });
+    }
+    let is_one = |line: &&String| line.as_str() == "a.service: there is no process 7";
+    assert_eq!(world.log.iter().filter(is_one).count(), 10);
 }

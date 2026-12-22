@@ -467,7 +467,8 @@ impl World {
             let resists = match signal {
                 SIGKILL => self.unkillable.contains(&process.name),
                 SIGTERM => process.command.starts_with("/stubborn"),
-                SIGHUP => true,
+                // Zero only asks who is there.
+                0 | SIGHUP => true,
                 _ => false,
             };
             if !resists {
