@@ -1,6 +1,6 @@
 //! Changing directories: entries in leaf blocks, the htree index over
 //! them, and inline directories, which become block directories on their
-//! first change.
+//! first new entry.
 //!
 //! An entry goes where it fits: the first leaf with room in a linear
 //! directory, the leaf its name hashes to in an indexed one. A full leaf of
@@ -37,6 +37,36 @@ fn put_entry(block: &mut [u8], at: usize, ino: u32, rec_len: usize, name: &[u8],
     block[at + 6] = name.len() as u8;
     block[at + 7] = file_type;
     block[at + ENTRY_HEAD..at + ENTRY_HEAD + name.len()].copy_from_slice(name);
+}
+
+/// An entry of a directory: the region of the directory it is in, its
+/// offset there and that of the entry before it.
+struct Place {
+    region: Region,
+    at: usize,
+    previous: Option<usize>,
+}
+
+/// Entries that follow each other: those of a disk block, or of one of the
+/// two parts of an inline directory.
+#[derive(Clone, Copy)]
+enum Region {
+    Block(u64),
+    Inline(usize),
+}
+
+/// How [`Filesystem::dir_undo`] takes back a change of one entry.
+pub(crate) enum Undo {
+    /// The head of the entry at a disk block and offset.
+    Head(u64, usize, [u8; ENTRY_HEAD]),
+    /// The change is in the directory's inode only, which the caller drops.
+    Inode,
+}
+
+/// Where a directory's `..` entry is.
+pub(crate) enum Dots {
+    Block(u64, usize),
+    Inline,
 }
 
 /// The index blocks that one more leaf changes.
@@ -267,8 +297,8 @@ impl<S: BlockSource> Filesystem<S> {
     }
 
     /// Turns the inline directory `dir` into one with a block holding its
-    /// entries.
-    pub(crate) fn dir_uninline(&mut self, dir: &mut Inode) -> Result<(), Error> {
+    /// entries. On a failure `dir` may hold some of them already.
+    fn dir_uninline(&mut self, dir: &mut Inode) -> Result<(), Error> {
         let parent = le32(&dir.block, 0);
         let mut entries = Vec::new();
         for (region, _) in self.inline_regions(dir)? {
@@ -310,7 +340,15 @@ impl<S: BlockSource> Filesystem<S> {
             return Err(Error::NameTooLong);
         }
         if dir.is_inline() {
-            self.dir_uninline(dir)?;
+            let before = dir.clone();
+            let added = self
+                .dir_uninline(dir)
+                .and_then(|()| self.dir_add(dir, name, ino, file_type));
+            if added.is_err() {
+                self.remove_extents(dir, 0, u32::MAX as u64)?;
+                *dir = before;
+            }
+            return added;
         }
         if self.indexed(dir) {
             return self.htree_add(dir, name, ino, file_type);
@@ -611,13 +649,33 @@ impl<S: BlockSource> Filesystem<S> {
         Ok(())
     }
 
-    /// Finds entry `name` in `dir`: the disk block holding it, its offset
-    /// and the offset of the entry before it in the block.
-    fn find_entry(
-        &self,
-        dir: &Inode,
-        name: &[u8],
-    ) -> Result<Option<(u64, usize, Option<usize>)>, Error> {
+    /// Finds entry `name` in `dir`.
+    fn find_entry(&self, dir: &Inode, name: &[u8]) -> Result<Option<Place>, Error> {
+        let find = |entries: &[u8], region| {
+            let mut previous = None;
+            let mut found = None;
+            walk(entries, self.sb.inodes_count, |at, raw| {
+                if raw.ino != 0 && raw.name == name {
+                    found = Some(Place {
+                        region,
+                        at,
+                        previous,
+                    });
+                    return Ok(false);
+                }
+                previous = Some(at);
+                Ok(true)
+            })?;
+            Ok(found)
+        };
+        if dir.is_inline() {
+            for (part, (entries, _)) in self.inline_regions(dir)?.into_iter().enumerate() {
+                if let Some(found) = find(entries, Region::Inline(part))? {
+                    return Ok(Some(found));
+                }
+            }
+            return Ok(None);
+        }
         let bs = self.sb.block_size as u64;
         let mut candidates: Vec<u64> = Vec::new();
         if self.indexed(dir) {
@@ -643,81 +701,123 @@ impl<S: BlockSource> Filesystem<S> {
             if self.is_index_block(dir, logical, &block) {
                 continue;
             }
-            let region = self.leaf_entries(dir, &block)?;
-            let mut previous = None;
-            let mut found = None;
-            walk(region, self.sb.inodes_count, |at, raw| {
-                if raw.ino != 0 && raw.name == name {
-                    found = Some((physical, at, previous));
-                    return Ok(false);
-                }
-                previous = Some(at);
-                Ok(true)
-            })?;
-            if found.is_some() {
-                return Ok(found);
+            let entries = self.leaf_entries(dir, &block)?;
+            if let Some(found) = find(entries, Region::Block(physical))? {
+                return Ok(Some(found));
             }
         }
         Ok(None)
     }
 
-    /// Removes entry `name` from `dir` and returns the inode it named and
-    /// its type byte.
-    pub(crate) fn dir_remove(&mut self, dir: &mut Inode, name: &[u8]) -> Result<(u32, u8), Error> {
-        if dir.is_inline() {
-            self.dir_uninline(dir)?;
+    /// Changes the head of the entry at `at` of `region`, and says how to
+    /// take that back.
+    fn edit_head(
+        &mut self,
+        dir: &mut Inode,
+        region: Region,
+        at: usize,
+        edit: impl FnOnce(&mut [u8]),
+    ) -> Result<Undo, Error> {
+        match region {
+            Region::Block(physical) => {
+                let head = &mut self.block_mut(physical)?[at..at + ENTRY_HEAD];
+                let mut old = [0; ENTRY_HEAD];
+                old.copy_from_slice(head);
+                edit(head);
+                self.changed_leaf(dir, physical)?;
+                Ok(Undo::Head(physical, at, old))
+            }
+            Region::Inline(0) => {
+                edit(&mut dir.block[4 + at..4 + at + ENTRY_HEAD]);
+                Ok(Undo::Inode)
+            }
+            Region::Inline(_) => {
+                let mut attrs = self.ibody_attrs(dir)?;
+                let data = attrs
+                    .iter_mut()
+                    .find(|attr| {
+                        attr.index == xattr::INDEX_SYSTEM && attr.name == xattr::INLINE_DATA_NAME
+                    })
+                    .ok_or(Error::Corrupt("inline directory"))?;
+                edit(&mut data.value[at..at + ENTRY_HEAD]);
+                self.put_ibody(dir, &attrs)?;
+                Ok(Undo::Inode)
+            }
         }
-        let (physical, at, previous) = self.find_entry(dir, name)?.ok_or(Error::NotFound)?;
-        let block = self.block_mut(physical)?;
-        let ino = le32(block, at);
-        let file_type = block[at + 7];
-        let rec_len = le16(block, at + 4);
+    }
+
+    /// Removes entry `name` from `dir`; the caller writes `dir`.
+    pub(crate) fn dir_remove(&mut self, dir: &mut Inode, name: &[u8]) -> Result<Undo, Error> {
+        let Place {
+            region,
+            at,
+            previous,
+        } = self.find_entry(dir, name)?.ok_or(Error::NotFound)?;
         match previous {
             Some(before) => {
-                let merged = le16(block, before + 4) + rec_len;
-                set16(block, before + 4, merged);
+                let len = match region {
+                    Region::Block(physical) => le16(&self.read_block(physical)?, at + 4),
+                    Region::Inline(part) => le16(self.inline_regions(dir)?[part].0, at + 4),
+                };
+                self.edit_head(dir, region, before, |head| {
+                    let merged = le16(head, 4) + len;
+                    set16(head, 4, merged);
+                })
             }
-            None => set32(block, at, 0),
+            None => self.edit_head(dir, region, at, |head| set32(head, 0, 0)),
         }
-        self.changed_leaf(dir, physical)?;
-        Ok((ino, file_type))
     }
 
     /// Points entry `name` of `dir` at inode `ino` of type byte
-    /// `file_type`; returns the inode it named before.
+    /// `file_type`; the caller writes `dir`.
     pub(crate) fn dir_retarget(
         &mut self,
         dir: &mut Inode,
         name: &[u8],
         ino: u32,
         file_type: u8,
-    ) -> Result<u32, Error> {
-        if dir.is_inline() {
-            self.dir_uninline(dir)?;
-        }
-        let (physical, at, _) = self.find_entry(dir, name)?.ok_or(Error::NotFound)?;
-        let block = self.block_mut(physical)?;
-        let old = le32(block, at);
-        set32(block, at, ino);
-        block[at + 7] = file_type;
-        self.changed_leaf(dir, physical)?;
-        Ok(old)
+    ) -> Result<Undo, Error> {
+        let Place { region, at, .. } = self.find_entry(dir, name)?.ok_or(Error::NotFound)?;
+        self.edit_head(dir, region, at, |head| {
+            set32(head, 0, ino);
+            head[7] = file_type;
+        })
     }
 
-    /// Points `..` of directory `dir` at `parent`.
-    pub(crate) fn dir_set_parent(&mut self, dir: &mut Inode, parent: u32) -> Result<(), Error> {
+    /// Takes back a change of one entry, the last that its block had.
+    pub(crate) fn dir_undo(&mut self, undo: Undo) -> Result<(), Error> {
+        if let Undo::Head(physical, at, old) = undo {
+            self.block_mut(physical)?[at..at + ENTRY_HEAD].copy_from_slice(&old);
+        }
+        Ok(())
+    }
+
+    /// Finds `..` of directory `dir` and brings its block into the
+    /// transaction, so that [`Filesystem::dir_set_parent`] cannot fail
+    /// after other changes.
+    pub(crate) fn dir_dots(&mut self, dir: &Inode) -> Result<Dots, Error> {
         if dir.is_inline() {
+            return Ok(Dots::Inline);
+        }
+        self.parent(dir)?;
+        let physical = self.dir_physical(dir, 0)?;
+        let second = le16(self.block_mut(physical)?, 4) as usize;
+        Ok(Dots::Block(physical, second))
+    }
+
+    /// Points `..` of directory `dir`, which is at `dots`, at `parent`; the
+    /// caller writes `dir`.
+    pub(crate) fn dir_set_parent(
+        &mut self,
+        dir: &mut Inode,
+        dots: Dots,
+        parent: u32,
+    ) -> Result<(), Error> {
+        let Dots::Block(physical, second) = dots else {
             set32(&mut dir.block, 0, parent);
             return Ok(());
-        }
-        let physical = self.dir_physical(dir, 0)?;
+        };
         let mut block = self.read_block(physical)?.to_vec();
-        let second = le16(&block, 4) as usize;
-        if second + entry_len(2) > block.len()
-            || &block[second + ENTRY_HEAD..second + ENTRY_HEAD + 2] != b".."
-        {
-            return Err(Error::Corrupt("directory dots"));
-        }
         set32(&mut block, second, parent);
         if self.indexed(dir) {
             self.seal_index(dir, &mut block, ROOT_ENTRIES_AT);

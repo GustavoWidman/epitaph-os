@@ -265,10 +265,12 @@ impl<S: BlockSource> Filesystem<S> {
             inode.file_acl
         } else {
             if shared {
-                self.release_xattr_block(inode)?;
+                // Before the allocation, so that nothing fails after it.
+                self.block_mut(inode.file_acl)?;
             }
             let goal = self.inode_goal(inode.ino);
             let (number, _) = self.alloc_blocks(goal, 1)?;
+            self.release_xattr_block(inode)?;
             inode.blocks += self.sectors_per_block();
             inode.file_acl = number;
             number
@@ -283,7 +285,8 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// Sets `name` to `value` on `inode`, or removes it when `value` is
     /// `None`. Updates the inode's attribute area, block and `i_blocks`;
-    /// the caller writes the inode.
+    /// the caller writes the inode, whose block is in the transaction, or
+    /// drops it when this fails, which changes nothing else.
     pub(crate) fn change_xattr(
         &mut self,
         inode: &mut Inode,
@@ -344,6 +347,7 @@ impl<S: BlockSource> Filesystem<S> {
                 block_attrs.push(attr);
             }
         }
+        self.ready_inode(inode.ino)?;
         self.put_ibody(inode, &inode_attrs)?;
         self.put_block_attrs(inode, block_attrs)
     }

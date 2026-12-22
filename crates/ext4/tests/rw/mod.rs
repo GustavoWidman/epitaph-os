@@ -7,7 +7,7 @@
 pub mod churn;
 pub mod cut;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
@@ -32,6 +32,8 @@ pub struct Mem {
     pub events: Rc<RefCell<Vec<Event>>>,
     /// Writes and flushes fail once `events` holds this many.
     pub fail_at: Rc<RefCell<Option<usize>>>,
+    /// The read after this many more fails, that one only.
+    pub fail_read: Rc<Cell<Option<usize>>>,
 }
 
 impl Mem {
@@ -40,6 +42,7 @@ impl Mem {
             image: Rc::new(RefCell::new(image)),
             events: Rc::new(RefCell::new(Vec::new())),
             fail_at: Rc::new(RefCell::new(None)),
+            fail_read: Rc::new(Cell::new(None)),
         }
     }
 
@@ -68,6 +71,12 @@ impl BlockSource for Mem {
                 && offset / 4096 == (offset + len as u64 - 1) / 4096,
             "read of {len} bytes at {offset} breaks the source contract"
         );
+        let fail = self.fail_read.get();
+        self.fail_read
+            .set(fail.and_then(|after| after.checked_sub(1)));
+        if fail == Some(0) {
+            return Err(Error::Io);
+        }
         let image = self.image.borrow();
         let start = offset as usize;
         image
