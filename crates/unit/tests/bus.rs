@@ -246,9 +246,13 @@ fn signature(name: &str) -> &'static str {
         | "ManagedOOMMemoryPressureLimit" => "u",
         "KillSignal" | "ExecMainCode" | "ExecMainStatus" | "Priority" => "i",
         "CPUWeight"
+        | "StartupCPUWeight"
         | "MemoryHigh"
         | "MemoryMax"
         | "MemorySwapMax"
+        | "StartupMemoryHigh"
+        | "StartupMemoryMax"
+        | "StartupMemorySwapMax"
         | "TasksMax"
         | "MemoryCurrent"
         | "MemoryPeak"

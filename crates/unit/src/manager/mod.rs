@@ -30,7 +30,7 @@ use std::fmt;
 use std::rc::Rc;
 
 use crate::config::exec::{Command, DirectoryKind, Exec, Preserve};
-use crate::config::resources::Resources;
+use crate::config::resources::{Resources, Startup};
 use crate::config::socket::Socket;
 use crate::config::trigger::Watch;
 use crate::config::{Body, Condition, Dep, EmergencyAction, JobMode, Load, Unit};
@@ -801,6 +801,9 @@ pub struct Manager<F> {
     last_job: JobId,
     clock: Clock,
     boot: Boot,
+    /// Whether the groups have the limits for the start and the stop of the
+    /// system.
+    startup_limits: bool,
     actions: Vec<Action>,
     /// Units whose jobs may have become runnable.
     queue: VecDeque<JobId>,
@@ -840,6 +843,7 @@ impl<F: Files> Manager<F> {
                 userspace: clock,
                 ..Boot::default()
             },
+            startup_limits: true,
             actions: Vec::new(),
             queue: VecDeque::new(),
             doubts: VecDeque::new(),
@@ -903,6 +907,7 @@ impl<F: Files> Manager<F> {
         if self.boot.finish == Clock::default() && self.last_job != 0 && self.jobs.is_empty() {
             self.boot.finish = clock;
         }
+        self.follow_startup();
         let actions = std::mem::take(&mut self.actions);
         for action in &actions {
             if let Action::UnitChanged(unit) = action {
@@ -1485,7 +1490,7 @@ impl<F: Files> Manager<F> {
         if self.name_of(unit).kind() == Kind::Slice {
             match up {
                 true => {
-                    let group = self.units[unit].unit.group();
+                    let group = self.group(unit);
                     self.actions.push(Action::Limit(Box::new(group)));
                 }
                 false => self.release_group(unit, Vec::new()),
@@ -1971,10 +1976,39 @@ impl<F: Files> Manager<F> {
         units
     }
 
-    /// Fold slice rules into the leaf so a local allow can override a
-    /// parent denial. Separate cgroup programs would combine with AND.
+    /// Whether the limits for the start and the stop of the system apply.
+    fn starts_or_stops(&self) -> bool {
+        self.boot.finish == Clock::default() || self.is_stopping()
+    }
+
+    /// Writes the groups of the units with such limits again when a start or
+    /// a stop of the system begins or ends.
+    fn follow_startup(&mut self) {
+        let startup = self.starts_or_stops();
+        if std::mem::replace(&mut self.startup_limits, startup) == startup {
+            return;
+        }
+        let units = self.units.iter();
+        let limited: Vec<UnitId> = units
+            .filter(|(_, entry)| entry.unit.resources.startup != Startup::default())
+            .map(|(unit, _)| unit)
+            .collect();
+        for unit in limited {
+            if !self.active(unit).is_down() {
+                self.actions.push(Action::Limit(Box::new(self.group(unit))));
+            }
+        }
+    }
+
+    /// The group of `unit` with the limits that apply at this moment. The
+    /// rules of its slices are folded into it, so that a local allow can
+    /// override a parent's denial: separate cgroup programs would combine
+    /// with AND.
     pub fn group(&self, unit: UnitId) -> Group {
         let mut group = self.units[unit].unit.group();
+        if self.starts_or_stops() {
+            group.resources.use_startup();
+        }
         if group.name.kind() != Kind::Slice {
             let path = crate::defaults::group_path(&group.slice, &group.name);
             for part in std::iter::once("-.slice")

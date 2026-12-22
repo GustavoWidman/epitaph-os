@@ -952,6 +952,9 @@ const CGROUP: Table<Unit> = &[
     row("CPUWeight", "t", |unit, _| {
         U64(unit.resources.cpu_weight.unwrap_or(INFINITY))
     }),
+    row("StartupCPUWeight", "t", |unit, _| {
+        U64(unit.resources.startup.cpu_weight.unwrap_or(INFINITY))
+    }),
     row("CPUQuotaPerSecUSec", "t", |unit, _| {
         U64(unit.resources.cpu_quota)
     }),
@@ -983,6 +986,15 @@ const CGROUP: Table<Unit> = &[
     row("MemoryMax", "t", |unit, _| U64(unit.resources.memory_max)),
     row("MemorySwapMax", "t", |unit, _| {
         U64(unit.resources.memory_swap_max)
+    }),
+    row("StartupMemoryHigh", "t", |unit, _| {
+        U64(unit.resources.startup.memory_high.unwrap_or(INFINITY))
+    }),
+    row("StartupMemoryMax", "t", |unit, _| {
+        U64(unit.resources.startup.memory_max.unwrap_or(INFINITY))
+    }),
+    row("StartupMemorySwapMax", "t", |unit, _| {
+        U64(unit.resources.startup.memory_swap_max.unwrap_or(INFINITY))
     }),
     row("TasksAccounting", "b", |unit, _| {
         Bool(unit.resources.tasks_accounting)
