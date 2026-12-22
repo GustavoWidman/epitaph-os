@@ -370,10 +370,7 @@ impl Controller {
             if !matches!(queue.state, State::Live | State::Draining | State::Offline) {
                 return;
             }
-            let flags = port.read(IS);
-            if flags != 0 {
-                port.write(IS, flags);
-            }
+            let flags = port.take_events();
             if flags & ERRORS != 0 {
                 port.write(IE, 0);
                 queue.state = State::Fault(flags);

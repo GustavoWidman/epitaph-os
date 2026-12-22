@@ -3,14 +3,21 @@
 
 use super::*;
 use crate::{
+    block::{devices, Batch, Segment},
+    dma::Shared,
     sync::SpinLock,
     test::{Test, TestResult},
 };
 
-pub(crate) const TESTS: &[Test] = &[("refused_commands", refused_commands)];
+pub(crate) const TESTS: &[Test] = &[
+    ("refused_commands", refused_commands),
+    ("recovered_link_error", recovered_link_error),
+];
 
 /// The ports with a drive.
 pub(super) static PORTS: SpinLock<Vec<(Arc<Controller>, usize)>> = SpinLock::new(Vec::new());
+/// What a port reports beside its own events when it is asked next.
+pub(super) static EVENTS: AtomicU32 = AtomicU32::new(0);
 /// How often ports were reset.
 pub(super) static RESETS: AtomicU32 = AtomicU32::new(0);
 
@@ -48,4 +55,36 @@ fn refused_commands() -> TestResult {
         }
     }
     Ok(())
+}
+
+/// The controller recovers from an error of the link during a read. The read
+/// goes on, and so does the link.
+fn recovered_link_error() -> TestResult {
+    const NOT_FATAL: u32 = 1 << 26;
+    const BYTES: usize = 4096;
+    let mut disks = devices().into_iter();
+    let disk = disks
+        .find(|disk| disk.name == "sdb")
+        .ok_or("no SATA disk")?;
+    let page = Shared::new(BYTES)?;
+    page.store(0, 0xa5u8);
+    let segment = Segment {
+        phys: page.address(0),
+        len: BYTES as u32,
+    };
+    let mut batch = Batch::new(&disk);
+    batch.read(0, segment).map_err(|_| "a read was refused")?;
+    let resets = RESETS.load(Ordering::Relaxed);
+    EVENTS.store(NOT_FATAL, Ordering::Relaxed);
+    let read = batch.submit().wait();
+    if EVENTS.swap(0, Ordering::Relaxed) != 0 {
+        return Err("the port was not asked what happened");
+    }
+    if read.is_err() || page.load::<u8>(0) != 0 {
+        return Err("the read fails");
+    }
+    match RESETS.load(Ordering::Relaxed) == resets {
+        true => Ok(()),
+        false => Err("a recovered error resets the link"),
+    }
 }

@@ -55,11 +55,12 @@ const SDBS: u32 = 1 << 3;
 const PCS: u32 = 1 << 6;
 const PRCS: u32 = 1 << 22;
 const OFS: u32 = 1 << 24;
-const INFS: u32 = 1 << 26;
 const IFS: u32 = 1 << 27;
 const HBDS: u32 = 1 << 28;
 const HBFS: u32 = 1 << 29;
 pub const TFES: u32 = 1 << 30;
 pub const LINK: u32 = PRCS | PCS;
-pub const ERRORS: u32 = TFES | HBFS | HBDS | IFS | INFS | OFS | LINK;
+/// Without the interface error that is not fatal, bit 26: the controller has
+/// dealt with that itself.
+pub const ERRORS: u32 = TFES | HBFS | HBDS | IFS | OFS | LINK;
 pub const EVENTS: u32 = ERRORS | SDBS | PSS | DHRS;
