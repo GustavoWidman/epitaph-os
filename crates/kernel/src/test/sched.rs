@@ -714,7 +714,9 @@ fn pressure_states() -> TestResult {
     }
     let gone = !counts();
     let end = read();
-    let lasted = |state: State| end.time(state) - start.time(state);
+    // A reader counts a state up to its own moment, and the CPU may end it
+    // at an earlier one that it took before its host stopped it.
+    let lasted = |state: State| end.time(state).saturating_sub(start.time(state));
     let stage = STAGE.as_nanos() as u64;
     let about = |state: State, stages: u64| {
         let time = lasted(state);
