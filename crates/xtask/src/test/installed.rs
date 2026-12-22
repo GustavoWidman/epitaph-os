@@ -44,7 +44,7 @@ enum End {
 
 /// The boots in order. Only systemd-boot and the state of the machine say
 /// which system each one starts; the steps check it.
-const BOOTS: [End; 14] = [
+const BOOTS: [End; 16] = [
     End::Shutdown("install"),
     End::Shutdown("first"),
     End::Crash("second"),
@@ -52,6 +52,8 @@ const BOOTS: [End; 14] = [
     End::Shutdown(MENU),
     End::Failure("an init that exits", "Epitaph init exited status=0"),
     End::Shutdown("exits"),
+    End::Failure("an entry with two files", "Epitaph init exited status=0"),
+    End::Shutdown("twice"),
     End::Failure("a kernel that panics", "Epitaph panic: a crash"),
     End::Shutdown("panics"),
     End::Failure("a target that never comes", "epitaph-root: mounted"),

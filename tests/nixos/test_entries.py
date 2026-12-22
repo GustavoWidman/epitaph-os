@@ -1,8 +1,12 @@
 """Tests of entries.py on a directory in place of the ESP. `start` below
 does to it what systemd-boot does before it starts a kernel."""
 
+import itertools
 import json
+import os
 import re
+import shutil
+import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -59,28 +63,96 @@ class Machine(entries.Machine):
         self.nixos(system)
         entries.install(self, system)
 
+    def first(self, entry):
+        """The file that systemd-boot takes for an entry, if one has a kernel."""
+        def order(path):
+            left, taken = entries.count(path)
+            return left == 0, -left, taken
+
+        files = [p for p in entries.named(self, entry) if "\nlinux " in p.read_text()]
+        return min(files, key=order, default=None)
+
     def start(self):
         """Starts the machine, and returns what runs then."""
         conf = entries.settings(self)
         chosen, self.oneshot = self.oneshot, None
-        if chosen is None and "preferred" in conf:
-            paths = entries.named(self, conf["preferred"])
-            if paths and entries.tries(paths[0]) != 0:
-                chosen = conf["preferred"]
+        path = chosen and self.first(chosen)
+        if not path and "preferred" in conf:
+            chosen = conf["preferred"]
+            path = self.first(chosen)
+            if path and entries.tries(path) == 0:
+                path = None
         control = self.path("/proc/sys/kernel/epitaph_trial")
-        if chosen is None:
+        if not path:
             control.unlink(missing_ok=True)
             return conf["default"]
-        [path] = entries.named(self, chosen)
         text = path.read_text()
         # systemd-boot does not count the boots of an entry with `efi`.
         if self.renames and re.search(r"^(linux|uki) ", text, re.M):
-            left = max(entries.tries(path) - 1, 0)
-            path.rename(self.entries / f"{chosen.removesuffix('.conf')}+{left}-1.conf")
+            left, taken = entries.count(path)
+            suffix = f"+{max(left - 1, 0)}-{taken + 1}.conf"
+            new = self.entries / f"{chosen.removesuffix('.conf')}{suffix}"
+            # The firmware refuses a name that is taken, and systemd-boot goes
+            # on without the new one.
+            if not new.exists():
+                path.rename(new)
         [options] = [l for l in text.splitlines() if l.startswith("options ")]
         self.path("/proc/cmdline").write_text(options.removeprefix("options "))
         control.write_text("300\n")
         return chosen
+
+
+class PowerCut(BaseException):
+    pass
+
+
+class Power:
+    """Has the power go at the write to the ESP with the number `at`. A new
+    file has no contents until its sync. A rename writes the new name and then
+    removes the old one, and what it replaces is gone by then."""
+
+    def __init__(self, at):
+        self.left = at
+
+    def write(self):
+        if self.left == 0:
+            raise PowerCut
+        self.left -= 1
+
+    def __enter__(self):
+        fsync, unlink = os.fsync, Path.unlink
+
+        def synced(fd):
+            try:
+                self.write()
+            except PowerCut:
+                if stat.S_ISREG(os.fstat(fd).st_mode):
+                    os.ftruncate(fd, 0)
+                raise
+            fsync(fd)
+
+        def renamed(old, new):
+            self.write()
+            shutil.copyfile(old, new)
+            self.write()
+            unlink(Path(old))
+
+        def unlinked(path, missing_ok=False):
+            self.write()
+            unlink(path, missing_ok=missing_ok)
+
+        self.patches = [
+            mock.patch.object(os, "fsync", synced),
+            mock.patch.object(os, "rename", renamed),
+            mock.patch.object(Path, "unlink", unlinked),
+        ]
+        for patch in self.patches:
+            patch.start()
+
+    def __exit__(self, kind, *_):
+        for patch in self.patches:
+            patch.stop()
+        return kind is PowerCut
 
 
 class Entries(unittest.TestCase):
@@ -196,6 +268,103 @@ class Entries(unittest.TestCase):
         entries.confirm(machine)
         entries.stop(machine)
         self.assertNixos(machine.start(), "two")
+
+    def cuts(self, prepare, act):
+        """Has the power go at each write of `act` in turn. No more than one
+        boot of Epitaph may fail then before NixOS starts, for good."""
+        for at in itertools.count():
+            with tempfile.TemporaryDirectory() as directory:
+                self.machine = machine = Machine(directory)
+                prepare(machine)
+                power = Power(at)
+                ended = False
+                with power:
+                    act(machine)
+                    ended = True
+                files = sorted(path.name for path in machine.entries.iterdir())
+                machine.start()
+                for _ in range(3):
+                    with self.subTest(at=at, files=files):
+                        self.assertTrue(machine.start().startswith("nixos-"))
+                if ended:
+                    # It has several writes, and all of them had their turn.
+                    self.assertGreater(at, 2)
+                    return
+
+    def test_power_goes_at_the_confirmation(self):
+        def prepare(machine):
+            self.proven()
+            entries.stop(machine)
+            machine.start()
+
+        self.cuts(prepare, entries.confirm)
+
+    def test_power_goes_at_the_shutdown(self):
+        def prepare(machine):
+            self.proven()
+            for _ in range(entries.CRASHES):
+                machine.start()
+                entries.confirm(machine)
+
+        self.cuts(prepare, entries.stop)
+
+    def test_power_goes_at_the_first_confirmation(self):
+        def prepare(machine):
+            machine.switch(machine.generation("one"))
+            machine.start()
+
+        self.cuts(prepare, entries.confirm)
+
+    def test_power_goes_at_a_switch(self):
+        def again(machine):
+            self.proven()
+            machine.start()
+            machine.start()
+
+        self.cuts(again, lambda machine: machine.switch("/nix/store/one"))
+
+        def another(machine):
+            self.proven()
+            machine.generation("two")
+
+        self.cuts(another, lambda machine: machine.switch("/nix/store/two"))
+
+    def test_what_a_cut_left_is_put_right(self):
+        machine = self.machine
+        self.proven()
+        entry = self.epitaph()
+        [path] = entries.named(machine, entry)
+        text = path.read_bytes()
+        stem = entry.removesuffix(".conf")
+        for files in [
+            {"+0-1": text, "+1": text},
+            {"+0-1": text, "+1-1": b""},
+            {"+0-1": b"", "+1-1": text},
+            {"+0-2": text, "+1-1": text},
+            {"+0-1": text[:-9], "+1-1": text},
+        ]:
+            with self.subTest(files=list(files)):
+                for old in entries.named(machine, entry):
+                    old.unlink()
+                for suffix, data in files.items():
+                    (machine.entries / f"{stem}{suffix}.conf").write_bytes(data)
+                entries.stop(machine)
+                [path] = entries.named(machine, entry)
+                self.assertEqual(path.read_bytes(), text)
+                self.assertEqual(machine.start(), entry)
+                self.assertNixos(machine.start(), "one")
+
+    def test_a_damaged_entry_is_written_again(self):
+        machine = self.machine
+        system = self.proven()
+        entry = self.epitaph()
+        for path in entries.named(machine, entry):
+            path.write_bytes(path.read_bytes()[:40])
+        with self.assertRaises(entries.Problem):
+            entries.stop(machine)
+        self.assertNixos(machine.start(), "one")
+        machine.switch(system)
+        self.assertEqual(machine.start(), entry)
 
     def test_generations_share_files_and_go(self):
         machine = self.machine

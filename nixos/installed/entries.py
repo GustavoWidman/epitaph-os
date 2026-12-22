@@ -7,7 +7,8 @@ that has an entry one of Epitaph, and has the machine start SYSTEM's next.
 An entry is armed with one try. systemd-boot takes that away, by renaming
 the entry, before it starts the kernel, and passes over an entry without
 tries for the default one, which is of NixOS. Only a boot that was confirmed
-arms its entry again. See docs/installed.md.
+arms its entry again. The power may go at any write, and FAT has no journal:
+what is on the ESP must lead back to NixOS after each. See docs/installed.md.
 """
 
 import hashlib
@@ -101,8 +102,27 @@ def replace(path, data):
     sync(path.parent)
 
 
+def create(path, data):
+    """Writes a file whose name says whether it is whole. No rename, as FAT may
+    keep both names of one on the same clusters if the power goes."""
+    try:
+        with open(path, "xb") as file:
+            file.write(data)
+            file.flush()
+            os.fsync(file.fileno())
+    except OSError:
+        path.unlink(missing_ok=True)
+        raise
+    sync(path.parent)
+
+
 def digest(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def identity(head, files, options):
+    """The name of an entry, by what is in it."""
+    return f"epitaph-{digest(chr(10).join([head, files, options]).encode())[:32]}"
 
 
 def named(machine, entry):
@@ -112,22 +132,53 @@ def named(machine, entry):
     return sorted(p for p in machine.entries.iterdir() if pattern.fullmatch(p.name))
 
 
+def count(path):
+    """The tries an entry's name has left and those that were taken. The first
+    is None if nobody counts them."""
+    found = re.search(r"\+(\d+)(?:-(\d+))?\.conf$", path.name)
+    return (int(found[1]), int(found[2] or 0)) if found else (None, 0)
+
+
 def tries(path):
-    """The tries an entry's name has left, or None if nobody counts them."""
-    count = re.search(r"\+(\d+)(-\d+)?\.conf$", path.name)
-    return int(count[1]) if count else None
+    return count(path)[0]
+
+
+def whole(path):
+    """Whether a file has all of the entry that its name says."""
+    text = path.read_bytes().decode(errors="replace")
+    name = re.sub(r"(\+\d+(-\d+)?)?\.conf$", "", path.name)
+    head, _, line = text.partition("\noptions ")
+    files, _, options = line.partition(f" epitaph.entry={name} ")
+    return text.endswith("\n") and identity(head, files, options.removesuffix("\n")) == name
 
 
 def arm(machine, entry):
-    """Gives the entry one try, whatever happened to it."""
-    armed = machine.entries / f"{entry.removesuffix('.conf')}+1.conf"
+    """Gives the entry one try, whatever happened to it.
+
+    systemd-boot names a file for the boots that it took. If it finds that
+    name taken, it starts the entry without taking the try, again and again.
+    So the new file counts on from the old ones, and as they go only once it
+    is there, there is always one that stands for the entry."""
     paths = named(machine, entry)
     if not paths:
         raise Problem(f"{entry} is not on the ESP")
-    for extra in paths[1:]:
-        extra.unlink()
-    if paths[0] != armed:
-        os.rename(paths[0], armed)
+    good = [path for path in paths if whole(path)]
+    if not good:
+        raise Problem(f"{entry} is damaged on the ESP")
+    data = good[0].read_bytes()
+    taken = max(count(path)[1] for path in paths)
+    suffix = f"+1-{taken}" if taken else "+1"
+    armed = machine.entries / f"{entry.removesuffix('.conf')}{suffix}.conf"
+    # What could start under a name that is taken goes first.
+    for path in paths:
+        if tries(path) != 0 and (path != armed or path not in good):
+            path.unlink()
+    if not armed.exists():
+        sync(machine.entries)
+        create(armed, data)
+    for path in paths:
+        if tries(path) == 0:
+            path.unlink()
     sync(machine.entries)
 
 
@@ -162,9 +213,8 @@ class Generation:
         head = [f"title Epitaph ({title})", f"version {version}", "sort-key epitaph"]
         # Not `efi`, as systemd-boot counts the tries of `linux` and `uki` only.
         head.append(f"linux {names['loader']}")
-        body = "\n".join(head + [options, spec["options"]])
         # The running system finds its own entry by this.
-        self.name = f"epitaph-{digest(body.encode())[:32]}"
+        self.name = identity("\n".join(head), options, spec["options"])
         self.entry = f"{self.name}.conf"
         text = head + [f"options {options} epitaph.entry={self.name} {spec['options']}"]
         self.text = "".join(f"{line}\n" for line in text).encode()
@@ -220,8 +270,10 @@ def install(machine, system):
         for name, source in missing.items():
             copy(source, machine.files / name)
         paths = named(machine, generation.entry)
-        if not paths:
-            replace(machine.entries / f"{generation.name}+1.conf", generation.text)
+        if not any(whole(path) for path in paths):
+            for path in paths:
+                path.unlink()
+            create(machine.entries / f"{generation.name}+1.conf", generation.text)
 
     machine.write("crashes", 0)
     machine.write("chosen", chosen.entry)
@@ -285,7 +337,7 @@ def confirm(machine):
         paths = named(machine, entry)
         if not paths:
             raise Problem(f"{entry} is not on the ESP")
-        counted = tries(paths[0]) == 0
+        counted = all(tries(path) == 0 for path in paths)
         machine.write("counts", "yes" if counted else "no")
         if counted:
             # Arm it first, so that it is never the choice without a count.

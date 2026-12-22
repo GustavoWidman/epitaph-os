@@ -85,14 +85,14 @@ case $step in
         test "$(cat /etc/test-generation)" = one
         # Nothing is known of the firmware yet, so NixOS stays the default.
         fails grep preferred /boot/loader/loader.conf
-        ls $entries/epitaph-*+1.conf
+        ls $entries/epitaph-*+1*.conf
         next first
         ;;
     first)
         started epitaph one
         confirmed
         logged install linux
-        ls $entries/epitaph-*+1.conf
+        ls $entries/epitaph-*+1*.conf
         # A generation that does not build changes nothing.
         state > /tmp/before
         fails nix-env -p $profile --set -f $test/broken.nix
@@ -101,7 +101,7 @@ case $step in
         # default then. The next switch prefers Epitaph again.
         to plain boot
         fails grep preferred /boot/loader/loader.conf
-        ls $entries/epitaph-*+1.conf
+        ls $entries/epitaph-*+1*.conf
         to two switch
         test "$(cat /etc/test-generation)" = two
         test "$(readlink /run/current-system)" = "$(readlink "$(readlink $test/systems/two)/epitaph")"
@@ -140,6 +140,20 @@ case $step in
         started linux exits
         logged first epitaph
         logged crashed epitaph
+        # The power goes while a switch arms the entry that failed: the file
+        # of the failed boot is still there beside the one with a try.
+        chosen=$(cat /var/lib/epitaph/chosen)
+        spent=$entries/${chosen%.conf}+0-1.conf
+        cp "$spent" $test/spent
+        to exits boot
+        test ! -e "$spent"
+        cp $test/spent "$spent"
+        next twice
+        ;;
+    twice)
+        # The second boot failed as well, and took the try all the same.
+        started linux exits
+        ls "$entries/$(basename "$(cat /var/lib/epitaph/chosen)" .conf)+0-2.conf"
         to panics boot
         next panics
         ;;
@@ -160,7 +174,7 @@ case $step in
         # systemd-boot cannot rename a read-only file, and starts it all the
         # same, as with a firmware that cannot rename.
         chosen=$(cat /var/lib/epitaph/chosen)
-        chmod a-w "$entries/${chosen%.conf}+1.conf"
+        chmod a-w "$entries/${chosen%.conf}+1"*.conf
         next uncounted
         ;;
     uncounted)
