@@ -10,6 +10,7 @@ use cgroup::cpu::{Limit, Settings};
 
 use super::{check, Test, TestResult};
 use crate::{
+    device,
     mm::{self, PAGE_SIZE},
     percpu::{self, CpuSet},
     sched::{
@@ -77,6 +78,7 @@ impl Join {
 pub(super) const TESTS: &[Test] = &[
     ("ping_pong", ping_pong),
     ("sleep", sleep),
+    ("late_look", late_look),
     ("yield_order", yield_order),
     ("exits_free_stacks", exits_free_stacks),
     ("task_report", task_report),
@@ -373,6 +375,20 @@ fn sleep() -> TestResult {
         (SLEEP..=SLEEP_LIMIT).contains(&slept),
         "a 50 ms sleep took less than 50 or more than 200 ms",
     )
+}
+
+/// Hardware that is done while the CPU stands still past the limit is seen to
+/// be done.
+fn late_look() -> TestResult {
+    let limit = Duration::from_millis(2);
+    let mut is_done = false;
+    let is_seen = device::poll(limit, || {
+        let was_done = is_done;
+        sched::sleep(2 * limit);
+        is_done = true;
+        was_done
+    });
+    check(is_seen, "no look after the limit")
 }
 
 fn yield_order() -> TestResult {
