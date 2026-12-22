@@ -11,7 +11,7 @@ use core::ops::Range;
 
 use abi::{Errno, FallocFlags};
 use cgroup::memory::Kind;
-use vfs::{ahead::Nearby, Inode, OpenFile, Page, PageSet, Path};
+use vfs::{ahead::Nearby, same_object, Inode, OpenFile, Page, PageSet, Path};
 
 use super::{
     object::{is_guard, shared_ref, zero_page},
@@ -47,17 +47,18 @@ pub struct FileObject {
 
 impl FileObject {
     /// The pages of `file`, if its data lives in pages a mapping can map.
-    /// Whether the description may write the file bounds what a shared
-    /// mapping may ever store.
-    pub fn new(file: Arc<OpenFile>) -> Option<FileObject> {
-        let inode = file.holder()?;
+    /// Whether the description may write the file bounds what a `shared`
+    /// mapping may ever store. `ENODEV` for any other file.
+    pub fn new(file: Arc<OpenFile>, shared: bool) -> Result<FileObject, Errno> {
+        let inode = file.holder().ok_or(Errno::ENODEV)?;
+        inode.will_map(shared)?;
         if let Err(Errno::ENODEV) = inode.with_page(0, false, &mut |_| {}) {
-            return None;
+            return Err(Errno::ENODEV);
         }
         let tag = inode.tag();
         debug_assert!(tag.is_some(), "a file with pages has a tag");
-        let serial = tag?.serial.get();
-        Some(FileObject {
+        let serial = tag.ok_or(Errno::ENODEV)?.serial.get();
+        Ok(FileObject {
             inode,
             writable: file.access().is_some_and(|access| access.writable()),
             file,
@@ -386,9 +387,5 @@ impl AddressSpace {
 
 /// Whether `object` is the pages of the file `inode`.
 fn is_of(object: &Arc<dyn MemoryObject>, inode: &Arc<dyn Inode>) -> bool {
-    object.inode().is_some_and(|held| same_inode(held, inode))
-}
-
-fn same_inode(a: &Arc<dyn Inode>, b: &Arc<dyn Inode>) -> bool {
-    core::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b))
+    object.inode().is_some_and(|held| same_object(held, inode))
 }

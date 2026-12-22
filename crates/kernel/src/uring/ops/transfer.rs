@@ -104,7 +104,9 @@ impl Transfer {
             () if !matches!(self.offset, 0 | -1) && AnySocket::of(file).is_ok() => {
                 Err(Errno::ESPIPE)
             }
-            () if self.repeats && (file.has_offsets() || file.poll_head().is_none()) => {
+            () if self.repeats
+                && (file.has_offsets() || file.ops().is_none() || file.poll_head().is_none()) =>
+            {
                 Err(Errno::EBADFD)
             }
             () => Ok(manner),
@@ -206,6 +208,10 @@ impl Transfer {
 
     /// What it takes for another try to get further.
     fn wait(&mut self, file: &OpenFile) -> Flow {
+        if !file.has_offsets() && file.ops().is_none() {
+            // Nobody announces when an inode that is a stream has more.
+            return Flow::Worker(Class::Unbounded);
+        }
         if !file.has_offsets() {
             self.memory.give_back();
             return Flow::Ready(match self.is_write {

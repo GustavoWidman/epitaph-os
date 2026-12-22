@@ -254,7 +254,7 @@ pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64)
         };
         return map(backing, name);
     }
-    let mut object = FileObject::new(file.clone()).ok_or(Errno::ENODEV)?;
+    let mut object = FileObject::new(file.clone(), sharing == Sharing::Shared)?;
     if sharing == Sharing::Shared {
         if protection.contains(Protection::WRITE) {
             location.check_swap()?;

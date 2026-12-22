@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex};
 use abi::{OpenFlags, Timespec, WatchMask, AT_FDCWD};
 use vfs::{
     inotify::{Identity, Instance},
-    Access, Acls, Created, Cred, Dev, DirEntry, Errno, FileSystem, FileType, FileUsage, Inode,
-    Metadata, MountFlags, NameLock, NewNode, NodeKind, Refresh, Result, SetAttr, Shown, TimeSet,
-    Whence, WriteAt,
+    Access, Acls, Created, Cred, Dev, DirEntry, Errno, FileSystem, FileType, FileUsage, Flow,
+    Inode, Metadata, MountFlags, NameLock, NewNode, NodeKind, Refresh, Result, SetAttr, Shown,
+    TimeSet, Whence, WriteAt,
 };
 
 mod common;
@@ -28,6 +28,8 @@ struct Node {
     /// The one file of the root.
     file: Option<Arc<Node>>,
     size: Mutex<u64>,
+    /// How it is open the next time.
+    flow: Mutex<Flow>,
     refuses: Mutex<bool>,
     usage: FileUsage,
 }
@@ -36,6 +38,7 @@ struct Node {
 struct View {
     node: Arc<Node>,
     how: &'static str,
+    flow: Flow,
 }
 
 fn node(log: &Log, file_type: FileType, file: Option<Arc<Node>>) -> Arc<Node> {
@@ -44,6 +47,7 @@ fn node(log: &Log, file_type: FileType, file: Option<Arc<Node>>) -> Arc<Node> {
         file_type,
         file,
         size: Mutex::new(0),
+        flow: Mutex::default(),
         refuses: Mutex::default(),
         usage: FileUsage::default(),
     })
@@ -56,7 +60,8 @@ impl Node {
 
     fn view(&self, how: &'static str) -> Option<Arc<dyn Inode>> {
         let node = node(&self.log, self.file_type, self.file.clone());
-        Some(Arc::new(View { node, how }))
+        let flow = *self.flow.lock().unwrap();
+        Some(Arc::new(View { node, how, flow }))
     }
 }
 
@@ -193,10 +198,22 @@ impl Inode for View {
         self.node.is_removed()
     }
 
-    fn read_at(&self, _offset: u64, buf: &mut [u8]) -> Result<usize> {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        self.node.say(format!("read {offset}"));
         let how = self.how.as_bytes();
         buf[..how.len()].copy_from_slice(how);
         Ok(how.len())
+    }
+
+    fn flow(&self) -> Flow {
+        self.flow
+    }
+
+    fn seek_data(&self, offset: u64, hole: bool) -> Option<Result<u64>> {
+        Some(match hole {
+            true => Err(Errno::ENXIO),
+            false => Ok(offset + 1000),
+        })
     }
 
     fn direct_alignment(&self) -> Option<u64> {
@@ -330,6 +347,7 @@ fn each_opening_has_a_view_of_its_own() {
     let mut buf = [0; 16];
     assert_eq!(world.file(fd).read(&mut buf), Ok(6));
     assert_eq!(&buf[..6], b"opened");
+    assert_eq!(said(&log), ["read 0"]);
     world.file(fd).truncate(3).unwrap();
     assert_eq!(said(&log), ["resize Some(3)"]);
     // Every descriptor that closes is told, and the last one ends the view.
@@ -430,6 +448,42 @@ fn who_makes_a_name_says_so_first() {
     assert_eq!(named(&log), ["name other"]);
     world.open("/far/file", RDWR | CREAT, 0o600).unwrap();
     assert_eq!(named(&log), Vec::<String>::new());
+}
+
+#[test]
+fn the_filesystem_looks_for_holes() {
+    let (world, _) = world();
+    let fd = world.open("/far/file", RDONLY, 0).unwrap();
+    let file = world.file(fd);
+    assert_eq!(file.seek(5, Whence::Data), Ok(1005));
+    assert_eq!(file.seek(0, Whence::Cur), Ok(1005));
+    assert_eq!(file.seek(5, Whence::Hole), Err(Errno::ENXIO));
+    assert_eq!(file.seek(-1, Whence::Data), Err(Errno::ENXIO));
+}
+
+#[test]
+fn an_opening_can_have_no_offsets() {
+    let (world, log) = world();
+    let file = world.lookup("/far/file").unwrap();
+    let any: &dyn std::any::Any = &**file.inode();
+    let node = any.downcast_ref::<Node>().unwrap();
+    let mut buf = [0; 16];
+    for (flow, reads) in [
+        (Flow::InOrder, ["read 0", "read 6"]),
+        (Flow::Stream, ["read 0", "read 0"]),
+    ] {
+        *node.flow.lock().unwrap() = flow;
+        let fd = world.open("/far/file", RDWR, 0).unwrap();
+        let file = world.file(fd);
+        said(&log);
+        assert_eq!(file.seek(0, Whence::Set), Err(Errno::ESPIPE));
+        assert_eq!(file.pread(&mut buf, 0), Err(Errno::ESPIPE));
+        assert_eq!(file.pwrite(&buf, 0), Err(Errno::ESPIPE));
+        assert!(!file.has_offsets() && !file.reads_whole());
+        assert_eq!(file.read(&mut buf), Ok(6));
+        assert_eq!(file.read(&mut buf), Ok(6));
+        assert_eq!(said(&log), reads);
+    }
 }
 
 #[test]

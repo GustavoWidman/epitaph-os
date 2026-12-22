@@ -39,20 +39,31 @@ impl Reads {
     /// For a read of pages `first..=last`: the range to read and wait for,
     /// and the range to start reading without waiting.
     pub fn plan(&mut self, first: u64, last: u64) -> (Range<u64>, Option<Range<u64>>) {
+        self.plan_within(first, last, MOST)
+    }
+
+    /// [`Reads::plan`] for who wants no window of more than `most` pages, and
+    /// none at all for 0.
+    pub fn plan_within(
+        &mut self,
+        first: u64,
+        last: u64,
+        most: u64,
+    ) -> (Range<u64>, Option<Range<u64>>) {
         if last + 1 == self.next {
             // Another piece of the page the last read ended in.
             return (first..last + 1, None);
         }
         let sequential = first == self.next || first + 1 == self.next;
         self.next = last + 1;
-        if !sequential {
+        if !sequential || most == 0 {
             self.window = 0;
             self.frontier = 0;
             return (first..last + 1, None);
         }
         if self.window == 0 {
-            self.window = FIRST.max(last + 1 - first);
-            self.frontier = first + self.window;
+            self.frontier = first + FIRST.min(most).max(last + 1 - first);
+            self.window = (self.frontier - first).min(most);
             return (first..self.frontier, None);
         }
         // Keep a window in flight beyond the pages this read needs.
@@ -60,7 +71,7 @@ impl Reads {
             let start = self.frontier.max(last + 1);
             self.frontier = start + self.window;
             let ahead = start..self.frontier;
-            self.window = (self.window * 2).min(MOST);
+            self.window = (self.window * 2).min(most);
             return (first..last + 1, Some(ahead));
         }
         (first..last + 1, None)

@@ -307,6 +307,18 @@ pub trait DirectIo: Send {
     fn finish(self: Box<Self>, sink: &mut dyn FnMut(&[u8]) -> Result<usize>) -> Result<usize>;
 }
 
+/// How an open file is read and written: see [`Inode::flow`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Flow {
+    /// At any offset.
+    #[default]
+    Anywhere,
+    /// From its start on, in order.
+    InOrder,
+    /// As a stream, which has no offset at all.
+    Stream,
+}
+
 /// What a filesystem calls one of its files for as long as the file is there,
 /// whatever names it has, and no file after it: `struct file_handle`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -835,6 +847,26 @@ pub trait Inode: Any + Send + Sync {
         sink(&buf[..read])
     }
 
+    /// How the opening that this is the [`Inode::open_view`] of is read and
+    /// written.
+    fn flow(&self) -> Flow {
+        Flow::Anywhere
+    }
+
+    /// Where the first data from `offset` on is, or the first `hole`, for the
+    /// [`Inode::open_view`] of a filesystem that asks somebody else. `None`
+    /// has [`Inode::next_data`] asked.
+    fn seek_data(&self, _offset: u64, _hole: bool) -> Option<Result<u64>> {
+        None
+    }
+
+    /// Copies up to `len` bytes from `offset` on to `at` in `to`, a file that
+    /// is not open for appending, without the caller seeing them, and returns
+    /// how many. `EOPNOTSUPP` or `EXDEV` if they have to be read and written.
+    fn copy_range(&self, _offset: u64, _to: &dyn Inode, _at: u64, _len: usize) -> Result<usize> {
+        Err(Errno::EOPNOTSUPP)
+    }
+
     /// The first bytes of a regular file from `from` on that no hole holds,
     /// before the end of the file: `None` when only a hole is left. More
     /// may follow without a hole in between.
@@ -966,6 +998,12 @@ pub trait Inode: Any + Send + Sync {
     /// it: a program seems to go through a mapping of the file in order.
     fn read_on(&self, _mapped: &Range<u64>) {}
 
+    /// Somebody is about to map the file, so that stores go to it if the
+    /// mapping is `shared`. `ENODEV` for one that cannot be mapped that way.
+    fn will_map(&self, _shared: bool) -> Result<()> {
+        Ok(())
+    }
+
     /// Somebody maps the file to run code in it. Never sleeps.
     fn will_run(&self) {}
 
@@ -1093,8 +1131,9 @@ pub trait Inode: Any + Send + Sync {
 
     /// The inode that one description of the file, opened with `flags`, reads,
     /// writes, lists and syncs, for a filesystem that is told of each opening
-    /// and closing. It goes with the description, and [`Inode::identity`]
-    /// says that it is this file. `None` has the description use this one.
+    /// and closing. It goes with the description, and [`Inode::identity`] and
+    /// [`Inode::tag`] say that it is this file: all who map it go by the
+    /// latter. `None` has the description use this one.
     fn open_view(&self, _flags: OpenFlags) -> Result<Option<Arc<dyn Inode>>> {
         Ok(None)
     }
@@ -1501,7 +1540,7 @@ pub trait FileSystem: Send + Sync {
 
 /// Whether both are the same object of one filesystem: a filesystem may
 /// hand out another inode for it at each lookup.
-pub(crate) fn same_object(a: &Arc<dyn Inode>, b: &Arc<dyn Inode>) -> bool {
+pub fn same_object(a: &Arc<dyn Inode>, b: &Arc<dyn Inode>) -> bool {
     same_inode(a, b) || a.identity() == b.identity()
 }
 

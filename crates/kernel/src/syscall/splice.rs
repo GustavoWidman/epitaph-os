@@ -150,6 +150,34 @@ fn copy_to(input: &mut End, output: &mut End, len: usize, nonblocking: bool) -> 
     writing(file, || copy(input, output, len, nonblocking))
 }
 
+/// Has the filesystem of both files copy, so that the bytes stay where they
+/// are kept: `EOPNOTSUPP` or `EXDEV` if it cannot. Only one that hears of each
+/// opening copies, so all others are through with the first look.
+fn copy_inside(
+    input: &OpenFile,
+    in_offset: &mut Option<Offset>,
+    output: &OpenFile,
+    out_offset: &mut Option<Offset>,
+    len: usize,
+) -> Result<usize> {
+    let (from, to) = (input.view().zip(output.inode())).ok_or(Errno::EOPNOTSUPP)?;
+    let start = |offset: &Option<Offset>, file: &OpenFile| match offset {
+        Some(offset) => Ok(offset.value as u64),
+        None => file.seek(0, Whence::Cur),
+    };
+    let (offset, at) = (start(in_offset, input)?, start(out_offset, output)?);
+    let len = write_room(output, Some(at as i64), len as u64)? as usize;
+    let copied = writing(output, || from.copy_range(offset, &**to, at, len))?;
+    for (own, file, start) in [(in_offset, input, offset), (out_offset, output, at)] {
+        let end = start as i64 + copied as i64;
+        match own {
+            Some(own) => own.value = end,
+            None => drop(file.seek(end, Whence::Set)?),
+        }
+    }
+    Ok(copied)
+}
+
 /// Tells both watches of a copy. Only splice reports the destination first.
 fn report_copy(input: &OpenFile, output: &OpenFile, moved: usize) {
     input.accessed(moved);
@@ -553,20 +581,23 @@ pub fn copy_file_range(
             return Err(Errno::EINVAL);
         }
     }
-    let moved = copy_to(
-        &mut End {
-            file: &input,
-            pipe: false,
-            offset: value_of(&mut in_offset),
-        },
-        &mut End {
-            file: &output,
-            pipe: false,
-            offset: value_of(&mut out_offset),
-        },
-        len,
-        false,
-    )?;
+    let moved = match copy_inside(&input, &mut in_offset, &output, &mut out_offset, len) {
+        Err(Errno::EOPNOTSUPP | Errno::EXDEV) => copy_to(
+            &mut End {
+                file: &input,
+                pipe: false,
+                offset: value_of(&mut in_offset),
+            },
+            &mut End {
+                file: &output,
+                pipe: false,
+                offset: value_of(&mut out_offset),
+            },
+            len,
+            false,
+        )?,
+        copied => copied?,
+    };
     report_copy(&input, &output, moved);
     write_back(in_offset, out_offset)?;
     Ok(moved as u64)
