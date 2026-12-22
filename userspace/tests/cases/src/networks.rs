@@ -468,6 +468,20 @@ impl Got {
     }
 }
 
+/// The control messages in `bytes`, by level and type.
+pub fn controls(bytes: &[u8]) -> Vec<((i32, i32), Vec<u8>)> {
+    let word = |at: usize| i32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap());
+    let mut controls = Vec::new();
+    let mut at = 0;
+    while at + 16 <= bytes.len() && word(at) >= 16 {
+        let length = word(at) as usize;
+        let data = bytes[at + 16..at + length].to_vec();
+        controls.push(((word(at + 8), word(at + 12)), data));
+        at += length.next_multiple_of(8);
+    }
+    controls
+}
+
 /// Receives a message into `data`, as `flags` ask.
 pub fn read_message(socket: &impl AsRawFd, data: &mut [u8], flags: i32) -> std::io::Result<Got> {
     let mut vector = Iovec {
@@ -486,20 +500,11 @@ pub fn read_message(socket: &impl AsRawFd, data: &mut [u8], flags: i32) -> std::
     }
     from.len = header.namelen;
     let bytes: Vec<u8> = control.iter().flat_map(|word| word.to_ne_bytes()).collect();
-    let word = |at: usize| i32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap());
-    let mut controls = Vec::new();
-    let mut at = 0;
-    while at < header.controllen as usize {
-        let length = word(at) as usize;
-        let data = bytes[at + 16..at + length].to_vec();
-        controls.push(((word(at + 8), word(at + 12)), data));
-        at += length.next_multiple_of(8);
-    }
     Ok(Got {
         length: received as usize,
         from: from.get(),
         flags: header.flags,
-        controls,
+        controls: controls(&bytes[..header.controllen as usize]),
     })
 }
 
