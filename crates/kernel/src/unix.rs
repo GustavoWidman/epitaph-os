@@ -1090,9 +1090,15 @@ impl Socket {
     /// `accept`: the server end of the next connection.
     pub fn accept(&self, nonblocking: bool) -> Result<Arc<Socket>, Errno> {
         let next = || -> Result<Option<Arc<Socket>>, Errno> {
-            match &mut self.state.lock().role {
-                Role::Listening { pending, .. } => Ok(pending.pop_front()),
-                _ => Err(Errno::EINVAL),
+            let state = &mut *self.state.lock();
+            let Role::Listening { pending, .. } = &mut state.role else {
+                return Err(Errno::EINVAL);
+            };
+            match pending.pop_front() {
+                // Nobody connects any more. Linux says so only to who would
+                // have waited.
+                None if state.read_shut && !nonblocking => Err(Errno::EINVAL),
+                next => Ok(next),
             }
         };
         let patience = Patience::new(nonblocking, self.settings().receive_timeout);
