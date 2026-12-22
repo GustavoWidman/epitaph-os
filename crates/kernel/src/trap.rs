@@ -34,12 +34,11 @@ pub(crate) fn syscall(frame: &mut TrapFrame) {
 pub(crate) fn user_page_fault(frame: &mut TrapFrame, address: u64, access: Access) {
     CurrentArch::cpu().enable_interrupts();
     let resolved = if address < USER_END {
-        if !memory::before_fault() {
-            return return_to_user(frame);
-        }
-        profile::measure(Work::PAGE_FAULT, || {
-            process::with_thread(|thread| {
-                process::with_mm(|mm| mm.fault(thread, VirtAddr::new(address), access))
+        memory::within_limits(|| {
+            profile::measure(Work::PAGE_FAULT, || {
+                process::with_thread(|thread| {
+                    process::with_mm(|mm| mm.fault(thread, VirtAddr::new(address), access))
+                })
             })
         })
     } else {

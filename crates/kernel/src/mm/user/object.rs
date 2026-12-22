@@ -165,8 +165,7 @@ impl MemoryObject for SharedAnonymous {
         }
         // Zeroing takes longer than all the rest, and other pages of the
         // object need not wait for it.
-        let new = frame::alloc_zeroed_frame(Purpose::Program).ok_or(Fault::OutOfMemory)?;
-        memory::charge(new, Kind::Shared);
+        let new = zeroed_frame(Kind::Shared)?;
         let mut frames = self.frames.lock();
         let frame = shared_ref(*frames.entry(index).or_insert(new));
         drop(frames);
@@ -247,8 +246,21 @@ pub(super) fn shared_ref(frame: PhysAddr) -> PhysAddr {
     frame
 }
 
+/// A new frame full of zeroes, which the calling process pays for.
+pub(super) fn zeroed_frame(kind: Kind) -> Result<PhysAddr, Fault> {
+    if !memory::may_grow() {
+        return Err(Fault::OutOfMemory);
+    }
+    let frame = frame::alloc_zeroed_frame(Purpose::Program).ok_or(Fault::OutOfMemory)?;
+    memory::charge(frame, kind);
+    Ok(frame)
+}
+
 /// A new frame with the contents of `frame`, for the calling process alone.
 pub(super) fn copy_frame(frame: PhysAddr) -> Option<PhysAddr> {
+    if !memory::may_grow() {
+        return None;
+    }
     let copy = frame::alloc_frame(Purpose::Program)?;
     unsafe {
         ptr::copy_nonoverlapping(

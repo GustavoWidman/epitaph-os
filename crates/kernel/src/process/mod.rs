@@ -1621,6 +1621,9 @@ pub struct Thread {
     /// The thread took its control group past a limit on memory and has yet
     /// to settle that.
     owes_memory: AtomicBool,
+    /// The thread is in a page fault that is to go without a new page, as its
+    /// control group has no room for one.
+    lacks_room: AtomicBool,
     /// Another thread's `execve` ends this one.
     exit_requested: AtomicBool,
     /// When the first timer on each clock of its own time is due.
@@ -1714,6 +1717,7 @@ impl Thread {
             signals: IrqSpinLock::new(signals),
             notify: AtomicBool::new(false),
             owes_memory: AtomicBool::new(false),
+            lacks_room: AtomicBool::new(false),
             exit_requested: AtomicBool::new(false),
             cpu_next: cputime::Next::never(),
             resting: AtomicBool::new(false),
@@ -1948,6 +1952,15 @@ impl Thread {
 
     pub(crate) fn take_owed_memory(&self) -> bool {
         self.owes_memory() && self.owes_memory.swap(false, Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_lacks_room(&self, lacks: bool) {
+        self.lacks_room.store(lacks, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn lacks_room(&self) -> bool {
+        self.lacks_room.load(Ordering::Relaxed)
     }
 
     /// The call that said how to restart it is made again at once.

@@ -4,15 +4,18 @@
 
 use std::fs;
 use std::io::{Read, Seek, Write};
-use std::os::fd::FromRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use cases::groups::{map, spawn_in, touch, Group};
 use cases::identity::{expect, must};
 use cases::kernel_log::KernelLog;
-use cases::memory::{Region, MAP_PRIVATE};
+use cases::memory::{Region, MAP_PRIVATE, MAP_SHARED, PAGE, PROT_READ};
 use cases::raw::{at, call, text, Sys, EAGAIN, EINVAL, ENOMEM};
-use cases::supervise::{close, end_with_parent, pause, pidfd_open, poll, until, PATIENCE, POLLIN};
+use cases::supervise::{
+    close, end_with_parent, pause, pidfd_open, poll, shared, until, PATIENCE, POLLIN,
+};
 use cases::turns::is_epitaph;
 use cases::{fail, sys};
 
@@ -35,6 +38,7 @@ fn main() {
     kills_as_a_whole();
     says_who_was_killed();
     chooses();
+    waits_for_room();
     lowered();
     slows_down();
     peaks();
@@ -479,6 +483,68 @@ fn chooses() {
     });
     let code = sys::exit_code(sys::wait(spared));
     expect(code, Some(ENOMEM), "one that never goes");
+}
+
+/// With nobody left to end, a process goes on with what it has. For a page
+/// more it waits until there is room or a signal ends it. That wait is left
+/// out on Linux, which reports its memory in the log at each turn of it and
+/// pushes out what other tests read there.
+fn waits_for_room() {
+    const PAGES: usize = (4 * M) as usize / PAGE;
+    /// Pages that share a table, which counts as memory of the group on Linux.
+    const TABLE: usize = 512;
+    // Linux counts an open file as memory of the group, so that a full one
+    // cannot read which kernel it has.
+    let is_epitaph = is_epitaph();
+    for ends in [false, true] {
+        let group = Group::new("waits", "+memory");
+        group.set("memory.max", 16 * M);
+        let [step] = shared::<1>();
+        let child = spawn_in(&group, || {
+            end_with_parent();
+            adjust(-1000);
+            let (file, rest) = (memfd(), memfd());
+            fill(&file, 4 * M).expect("what fits");
+            let known = Region::map(PAGES, PROT_READ, MAP_SHARED, file.as_raw_fd());
+            let known = known.expect("a mapping of the file");
+            let new = Region::anonymous(PAGES, MAP_PRIVATE);
+            // Has them bring every table that they need.
+            for page in (0..PAGES).step_by(TABLE).chain([PAGES - 1]) {
+                expect(known.get(page), 1, "the file");
+                new.set(page, 1);
+            }
+            let filled = fill(&rest, 32 * M);
+            let error = filled.err().and_then(|err| err.raw_os_error());
+            expect(error, Some(ENOMEM), "a group that is full");
+            (0..PAGES).for_each(|page| expect(known.get(page), 1, "the file"));
+            step.store(1, Ordering::Relaxed);
+            if !is_epitaph {
+                return 0;
+            }
+            (0..PAGES).for_each(|page| new.set(page, 1));
+            step.store(2, Ordering::Relaxed);
+            0
+        });
+        until("the pages it has", || step.load(Ordering::Relaxed) == 1);
+        if !is_epitaph {
+            expect(sys::exit_code(sys::wait(child)), Some(0), "the process");
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        expect(alive(child), true, "one that waits");
+        expect(step.load(Ordering::Relaxed), 1, "what is past the limit");
+        let current = group.number("memory.current", "");
+        expect(current < 17 * M, true, &format!("a use of {current}"));
+        if ends {
+            cases::supervise::put_down(child);
+            continue;
+        }
+        group.set("memory.max", 64 * M);
+        until("the pages it waits for", || {
+            step.load(Ordering::Relaxed) == 2
+        });
+        expect(sys::exit_code(sys::wait(child)), Some(0), "one with room");
+    }
 }
 
 /// A limit below what is in use ends processes.
