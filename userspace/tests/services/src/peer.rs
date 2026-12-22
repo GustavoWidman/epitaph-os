@@ -12,6 +12,7 @@
 //! - `peer bus <unit> <masked>` drives the manager over its private socket.
 
 mod bus;
+mod crowd;
 mod varlink;
 mod writer;
 
@@ -63,6 +64,13 @@ fn main() -> ExitCode {
         ["udev"] => udev(),
         ["shared"] => shared(),
         ["keep"] => keep(),
+        ["crowd"] => crowd::crowd(),
+        ["hold", path, count] => crowd::hold(path, count),
+        ["flood"] => crowd::flood(),
+        ["notify"] => crowd::notify(),
+        ["last"] => crowd::last(),
+        ["asks"] => crowd::asks(),
+        ["store", who] => crowd::store(who),
         _ => Err(io::Error::other(
             "usage: peer answer | room | ask | keep | bus",
         )),
