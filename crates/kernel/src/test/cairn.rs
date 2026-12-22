@@ -44,6 +44,7 @@ pub(super) const TESTS: &[Test] = &[
     ("failed_write", failed_write),
     ("lost_growth", lost_growth),
     ("refused_cuts", refused_cuts),
+    ("mounted_during_an_unmount", mounted_during_an_unmount),
     ("bad_data", bad_data),
     ("short_of_memory", cairn_short_of_memory),
 ];
@@ -116,6 +117,9 @@ struct Fragile {
     fails_discards: AtomicBool,
     /// Whether discards wait in `held`, wiped already.
     holds_discards: AtomicBool,
+    /// Whether writes to blocks of files and nodes wait there as well, which
+    /// reads find already.
+    holds_writes: AtomicBool,
     held: IrqSpinLock<Vec<Request>>,
     /// Whether anything was written to what a discard under way has.
     clashed: AtomicBool,
@@ -134,7 +138,9 @@ impl Driver for Fragile {
             if request.op == Op::Write {
                 let end = request.sector + request.sectors;
                 let meets = |held: &Request| {
-                    held.sector < end && request.sector < held.sector + held.sectors
+                    held.op == Op::Discard
+                        && held.sector < end
+                        && request.sector < held.sector + held.sectors
                 };
                 if self.held.lock().iter().any(meets) {
                     self.clashed.store(true, Ordering::Relaxed);
@@ -143,8 +149,18 @@ impl Driver for Fragile {
             if !fails {
                 self.serve(&request);
             }
-            if request.op == Op::Discard && self.holds_discards.load(Ordering::Relaxed) {
-                self.waited.fetch_add(1, Ordering::Relaxed);
+            let is_held = match request.op {
+                Op::Discard => self.holds_discards.load(Ordering::Relaxed),
+                Op::Write => {
+                    self.holds_writes.load(Ordering::Relaxed)
+                        && request.sector >= u64::from(LOG_BLOCKS) * BLOCK as u64 / SECTOR_SIZE
+                }
+                _ => false,
+            };
+            if is_held {
+                if request.op == Op::Discard {
+                    self.waited.fetch_add(1, Ordering::Relaxed);
+                }
                 self.held.lock().push(request);
                 continue;
             }
@@ -154,7 +170,7 @@ impl Driver for Fragile {
 }
 
 impl Fragile {
-    /// Ends the discards that wait.
+    /// Ends the discards and writes that wait.
     fn release(&self) {
         let held = core::mem::take(&mut *self.held.lock());
         for request in held {
@@ -1046,6 +1062,61 @@ fn refused_cuts() -> TestResult {
         )?;
     }
     Ok(())
+}
+
+/// Waits for five seconds at most until something `is_so`, and returns
+/// whether it is.
+fn waits_for(is_so: impl Fn() -> bool) -> bool {
+    (0..5000).any(|_| {
+        sched::sleep(Duration::from_millis(1));
+        is_so()
+    })
+}
+
+/// A mount of a device whose filesystem is being unmounted for the last time
+/// waits for that, and has a filesystem of its own that keeps what is written.
+fn mounted_during_an_unmount() -> TestResult {
+    let (device, disk) = device_of(empty()?, true);
+    let mount = |device| {
+        cairnfs::mount(device, String::from("ram"), false).map_err(|_| "the volume did not mount")
+    };
+    let old = mount(device.clone())?;
+    let data = pattern(3, 3 * PAGE_SIZE);
+    file(&old.root(), b"old", &data)?;
+    disk.holds_writes.store(true, Ordering::Relaxed);
+    let join = Join::new();
+    join.spawn(move || {
+        old.unmounted();
+        Ok(())
+    })?;
+    let is_waiting = waits_for(|| !disk.held.lock().is_empty());
+    let new = Arc::new(IrqSpinLock::new(None));
+    let made = new.clone();
+    join.spawn(move || {
+        let mounted = mount(device);
+        let failed = mounted.is_err();
+        *made.lock() = Some(mounted);
+        check(!failed, "a mount failed during an unmount")
+    })?;
+    // Long enough for it to fail or to join what is going away.
+    sched::sleep(Duration::from_millis(20));
+    let came_early = new.lock().is_some();
+    disk.holds_writes.store(false, Ordering::Relaxed);
+    disk.release();
+    join.wait(2)?;
+    check(is_waiting, "no write of the unmount waited")?;
+    check(!came_early, "a mount did not wait for the unmount")?;
+    let new = new.lock().take().ok_or("no mount came back")??;
+    let root = new.root();
+    let kept = root.lookup(b"old").map_err(|_| "a name is missing")?;
+    check(reads(&kept, &data), "a file differs")?;
+    file(&root, b"new", &data)?;
+    new.unmounted();
+    let mut volume = open(disk.durable.lock().clone())?;
+    check(
+        contents(&mut volume, &[b"new"])? == data,
+        "a file is gone that was written after the mount",
+    )
 }
 
 /// Data that went bad on the disk is an error, not what the file has, and
