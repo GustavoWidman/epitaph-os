@@ -276,7 +276,7 @@ crash tests pull the plug on qemu mid-write, on either kernel, and boot the othe
 every fsync'd file is still there. console scripts in `tests/console` type into the serial console
 and wait for regexes. every userspace test, and every console script not marked `kernel epitaph`,
 also runs on the nixpkgs `linuxPackages_latest` kernel, so a test that fails on linux is a broken
-test, not an epitaph bug.
+test, not an epitaph bug. the time of a `boot::` row runs until the machine is off, tests included.
 
 ```text
 running 2 boots, 2 at a time
