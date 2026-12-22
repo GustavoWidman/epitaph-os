@@ -253,10 +253,10 @@ pub(crate) struct Foreground {
 
 impl Foreground {
     /// Subscribe at the current console.
-    pub(crate) fn open() -> Self {
+    pub(crate) fn open(cred: &vfs::Cred) -> Self {
         Self {
             seen: AtomicU32::new(switch::GENERATION.load(Ordering::Acquire)),
-            text: Text::default(),
+            text: Text::new(cred),
         }
     }
 }

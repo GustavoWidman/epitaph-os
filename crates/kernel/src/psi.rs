@@ -315,7 +315,7 @@ impl Monitor {
         Ok(Arc::new(Opened {
             monitor: self.clone(),
             resource,
-            text: Text::default(),
+            text: Text::new(cred),
             interface,
             fast: cred.capable(Capability::SysResource),
             installed: AtomicBool::new(false),

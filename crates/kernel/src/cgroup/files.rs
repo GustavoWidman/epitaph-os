@@ -536,7 +536,7 @@ impl Inode for Node {
             ns: sched::current()
                 .user()
                 .map(|thread| thread.namespaces().cgroup.clone()),
-            text: Text::default(),
+            text: Text::new(cred),
             seen: AtomicU64::new(0),
             peak: AtomicU64::new(NOT_WRITTEN),
         })))

@@ -100,6 +100,8 @@ pub(super) static SIGNALS: Census = Census::new();
 pub static QUEUE_BYTES: Census = Census::new();
 /// The pages pipes have room for.
 pub static PIPE_PAGES: Census = Census::new();
+/// The bytes of the kernel's own files that were read in part.
+pub static TEXT_BYTES: Census = Census::new();
 
 /// Part of the count of its real user.
 pub struct Counted {

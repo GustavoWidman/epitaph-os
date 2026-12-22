@@ -342,18 +342,18 @@ impl FileOps for Opened {
 }
 
 impl Inode for Node {
-    fn open(&self, _: &vfs::Cred) -> Result<Option<Arc<dyn FileOps>>> {
+    fn open(&self, cred: &vfs::Cred) -> Result<Option<Arc<dyn FileOps>>> {
         if !matches!(self.content, Content::File { perm, .. } if perm & 0o444 != 0) {
             return Ok(None);
         }
         if self.path == "active"
             && matches!(&self.thing, Thing::Device(device) if matches!(device.what, crate::device::What::Virtual(0)))
         {
-            return Ok(Some(Arc::new(crate::terminal::vt::Foreground::open())));
+            return Ok(Some(Arc::new(crate::terminal::vt::Foreground::open(cred))));
         }
         Ok(Some(Arc::new(Opened {
             node: self.clone(),
-            text: Text::default(),
+            text: Text::new(cred),
         })))
     }
 
