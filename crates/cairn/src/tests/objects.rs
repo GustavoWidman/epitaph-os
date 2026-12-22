@@ -801,6 +801,54 @@ fn files_of_many_extents_go_in_steps() -> Result<()> {
     Ok(())
 }
 
+/// Has a record in the log that the volume would not write, but whose
+/// checksum is good.
+fn forge(fs: &mut Volume<Disk>, changes: &[Change]) -> Result<()> {
+    for (key, value) in changes {
+        fs.pending.item(*key, value.as_deref());
+    }
+    fs.write_log()
+}
+
+#[test]
+fn extents_past_the_end_of_a_file_are_damage() -> Result<()> {
+    let mut fs = format_disk(Disk::default())?;
+    let id = fs.file(ROOT, b"x", b"")?;
+    for i in 0..200 {
+        fs.write(id, 2 * i * BLOCK, &[1])?;
+    }
+    fs.checkpoint()?;
+    let short = Inode {
+        size: 2 * BLOCK,
+        ..fs.inode(id)?
+    };
+    forge(&mut fs, &[(Key(id, INODE, 0), Some(short.encode()))])?;
+    let mut fs = Volume::mount(fs.disk)?;
+    assert_eq!(fs.inode(id)?.size, 2 * BLOCK);
+    assert_eq!(fs.truncate(id, 1), Err(Error::Corrupt));
+    assert_eq!(fs.remove(ROOT, b"x"), Err(Error::Corrupt));
+    Ok(())
+}
+
+#[test]
+fn a_log_cannot_free_more_than_the_volume_has() -> Result<()> {
+    let mut fs = format_disk(Disk::default())?;
+    let first = BASE + 2 * space::MAP;
+    let count = 8192;
+    let free = (
+        Key(0, FREE, u64::from(first)),
+        Some(u32::to_le_bytes(count).to_vec()),
+    );
+    let times = fs.space.total() / count;
+    let good = fs.disk.clone();
+    forge(&mut fs, &vec![free.clone(); times as usize])?;
+    assert!(Volume::mount(fs.disk).is_ok());
+    let mut fs = mount(good)?;
+    forge(&mut fs, &vec![free; times as usize + 1])?;
+    assert!(matches!(Volume::mount(fs.disk), Err(Error::Corrupt)));
+    Ok(())
+}
+
 #[test]
 fn a_superblock_says_which_volume_it_is() -> Result<()> {
     let label = [b'x'; LABEL];

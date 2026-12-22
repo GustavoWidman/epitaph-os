@@ -517,6 +517,11 @@ impl<D: Device> Volume<D> {
     /// Shortens a file until one record can take all after `size` away.
     pub(super) fn cut(&mut self, id: u64, size: usize) -> Result<()> {
         while let Some(block) = self.step(id, size.div_ceil(BLOCK)) {
+            // A damaged volume may have extents past the end of the file,
+            // where no step makes it shorter.
+            if block >= self.inode(id)?.size.div_ceil(BLOCK) {
+                return Err(Error::Corrupt);
+            }
             self.resize(id, block * BLOCK)?;
         }
         Ok(())
@@ -731,7 +736,8 @@ impl<D: Device> Volume<D> {
                     let block = u32::try_from(key.2).map_err(|_| Error::Corrupt)?;
                     self.space.retire(block, count)?;
                     self.given = self.given.wrapping_sub(u64::from(count));
-                    for b in block..block + count {
+                    let blocks = block..block + count;
+                    while let Some((&b, _)) = self.pages.range(blocks.clone()).next() {
                         self.pages.remove(&b);
                     }
                     continue;

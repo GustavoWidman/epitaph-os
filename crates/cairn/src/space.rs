@@ -495,9 +495,14 @@ impl Space {
 
     pub fn retire(&mut self, block: u32, count: u32) -> Result<()> {
         self.validate(block, count)?;
+        // Nobody gives up a block twice before a checkpoint. A forged log
+        // may, and could keep a mount busy with it for hours.
+        let leaving = self.leaving.saturating_add(count);
+        if leaving > self.total {
+            return Err(Error::Corrupt);
+        }
         self.retired.push((block, count));
-        // A forged log can retire a run more than once.
-        self.leaving = self.leaving.saturating_add(count);
+        self.leaving = leaving;
         Ok(())
     }
 
