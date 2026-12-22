@@ -78,6 +78,7 @@ fn main() {
     file_like(fd);
     shared(fd);
     sealed(fd);
+    sealed_program();
     unsealable();
 }
 
@@ -175,6 +176,18 @@ fn sealed(fd: i32) {
             "the seals read {:#x}, expected {all:#x}",
             seals(fd)
         ));
+    }
+}
+
+/// A program that stays executable stays as it is.
+fn sealed_program() {
+    const F_SEAL_FUTURE_WRITE: i32 = 0x10;
+    const F_SEAL_EXEC: i32 = 0x20;
+    let fd = create("program", MFD_ALLOW_SEALING);
+    must(add_seals(fd, F_SEAL_EXEC), "F_SEAL_EXEC");
+    let writing = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE;
+    if seals(fd) != F_SEAL_EXEC | writing {
+        fail(format!("F_SEAL_EXEC made the seals {:#x}", seals(fd)));
     }
 }
 
