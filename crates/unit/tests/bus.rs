@@ -1382,6 +1382,40 @@ mod calls {
     }
 
     #[test]
+    fn jobs_are_cancelled_one_by_one_or_all_at_once() {
+        let unit = "[Unit]\nDefaultDependencies=no\n[Service]\nType=notify\nExecStart=/daemon";
+        let mut world = World::new(&[("one.service", unit), ("two.service", unit)]);
+        let start = |name: &str| manager("StartUnit", vec![string(name), string("replace")]);
+        let job = |world: &mut World, name: &str| {
+            let reply = answer(world, start(name));
+            let [ObjectPath(path)] = reply.body.as_slice() else {
+                panic!("{reply:?}")
+            };
+            parse_job_path(&ObjectPath(path.clone())).unwrap()
+        };
+        let one = job(&mut world, "one.service");
+        job(&mut world, "two.service");
+        let jobs = |world: &mut World| {
+            let reply = answer(world, manager("ListJobs", vec![]));
+            let [Array(_, jobs)] = reply.body.as_slice() else {
+                panic!("{reply:?}")
+            };
+            jobs.len()
+        };
+        assert_eq!(jobs(&mut world), 2);
+        let cancel = manager("CancelJob", vec![U32(one)]);
+        assert_eq!(
+            answer(&mut world, cancel.clone()).header.kind,
+            Kind::MethodReturn
+        );
+        assert_eq!(jobs(&mut world), 1);
+        error(&mut world, cancel, Error::NoSuchJob);
+        let all = manager("ClearJobs", vec![]);
+        assert_eq!(answer(&mut world, all).header.kind, Kind::MethodReturn);
+        assert_eq!(jobs(&mut world), 0);
+    }
+
+    #[test]
     fn unit_methods_and_live_job() {
         let mut world = World::new(&[(
             "worker.service",
