@@ -50,7 +50,7 @@ pub(super) struct SocketState {
     /// How many connections it accepted, and how many are open.
     pub accepted: u64,
     pub connections: u32,
-    /// Connections turned away by the per-source limit.
+    /// Connections turned away by a limit.
     pub refused: u32,
     peers: HashMap<UnitId, Peer>,
     /// When it last started its service, against `TriggerLimitBurst=`.
@@ -232,27 +232,17 @@ impl<F: Files> Manager<F> {
     /// Goes back to listening, or to leaving the sockets to the service that
     /// runs.
     fn socket_settled(&mut self, unit: UnitId) {
-        let accept = self.socket(unit).accept;
-        let busy = match accept {
-            true => self.socket_state(unit).connections >= self.connection_limit(unit),
-            false => self
-                .related(unit, &[Dep::Triggers])
-                .into_iter()
-                .any(|service| !self.active(service).is_down()),
-        };
+        // With Accept= the manager goes on taking connections, if only to
+        // close those beyond the limit.
+        let busy = !self.socket(unit).accept
+            && (self.related(unit, &[Dep::Triggers]).into_iter())
+                .any(|service| !self.active(service).is_down());
         let phase = if busy {
             Phase::Running
         } else {
             Phase::Listening
         };
         self.set_socket_phase(unit, phase);
-    }
-
-    fn connection_limit(&self, unit: UnitId) -> u32 {
-        match self.socket(unit).max_connections {
-            0 => u32::MAX,
-            limit => limit,
-        }
     }
 
     pub(super) fn socket_spawned(&mut self, unit: UnitId, pid: Option<Pid>) {
@@ -487,20 +477,31 @@ impl<F: Files> Manager<F> {
         limit.count(&mut self.socket_state(unit).triggers, now)
     }
 
+    /// Which limit a connection from `peer` is beyond.
+    fn connection_problem(&mut self, unit: UnitId, peer: Option<Peer>) -> Option<String> {
+        let limit = self.socket(unit).max_connections;
+        let per_source = self.socket(unit).max_connections_per_source;
+        let state = self.socket_state(unit);
+        let open = state.connections;
+        if limit > 0 && open >= limit {
+            return Some(format!(
+                "Too many incoming connections ({open}), dropping connection."
+            ));
+        }
+        let from = |source| state.peers.values().filter(|p| **p == source).count();
+        let is_beyond =
+            per_source > 0 && peer.is_none_or(|source| from(source) >= per_source as usize);
+        is_beyond.then(|| format!("refusing connection from {peer:?}"))
+    }
+
     /// Starts an instance of the service for one connection.
     pub(super) fn socket_accepted(&mut self, unit: UnitId, connection: u64, peer: Option<Peer>) {
-        let limit = self.socket(unit).max_connections_per_source;
-        if limit > 0 {
-            let peers = &self.socket_state(unit).peers;
-            if peer.is_none_or(|source| {
-                peers.values().filter(|p| **p == source).count() >= limit as usize
-            }) {
-                let state = self.socket_state(unit);
-                state.refused = state.refused.wrapping_add(1);
-                self.log_unit(unit, 4, format!("refusing connection from {peer:?}"));
-                self.actions.push(Action::CloseConnection(connection));
-                return;
-            }
+        if let Some(problem) = self.connection_problem(unit, peer) {
+            let state = self.socket_state(unit);
+            state.refused = state.refused.wrapping_add(1);
+            self.log_unit(unit, 4, problem);
+            self.actions.push(Action::CloseConnection(connection));
+            return;
         }
         let state = self.socket_state(unit);
         let number = state.accepted;

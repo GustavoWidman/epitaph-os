@@ -68,11 +68,11 @@ fn accept_starts_an_instance_for_each_connection() {
     world.connect("a.socket");
     assert_eq!(world.processes.len(), 2);
     assert_ne!(world.processes[0].name, world.processes[1].name);
-    assert_eq!(
-        world.state("a.socket"),
-        "active (running)",
-        "no more than two"
-    );
+    assert_eq!(world.state("a.socket"), "active (listening)");
+    world.connect("a.socket");
+    assert_eq!(world.processes.len(), 2, "no more than two");
+    assert_eq!(world.open_connections.len(), 2);
+    assert!(world.logged("Too many incoming connections (2), dropping connection."));
     let pid = world.processes[0].pid;
     let name = world.processes[0].name.clone();
     world.exit_pid(pid, Exit::SUCCESS);
@@ -80,6 +80,8 @@ fn accept_starts_an_instance_for_each_connection() {
     assert_eq!(world.state("a.socket"), "active (listening)");
     assert!(world.manager.find(&unit::name::Name::new(&name)).is_none());
     assert_eq!(world.property("a.socket", "NAccepted"), "2");
+    world.connect("a.socket");
+    assert_eq!(world.processes.len(), 2);
 }
 
 #[test]

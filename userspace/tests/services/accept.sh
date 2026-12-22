@@ -75,3 +75,34 @@ systemctl start tagged-listen.socket || fail "tagged-listen.socket did not start
 same "the Unix and netlink listener tags" "$(/usr/lib/epitaph/peer ask /run/tagged-listen)" "listen listen"
 property tagged-listen.socket SettingsNotApplied ""
 systemctl stop tagged-listen.socket
+
+# A connection beyond MaxConnections= is taken and closed at once.
+cat > /run/systemd/system/brim.socket <<'UNIT'
+[Socket]
+ListenStream=/run/brim
+Accept=yes
+MaxConnections=1
+UNIT
+cat > /run/systemd/system/brim@.service <<'UNIT'
+[Service]
+StandardInput=socket
+ExecStart=/bin/cat
+UNIT
+systemctl daemon-reload
+systemctl start brim.socket || fail "brim.socket did not start"
+mkfifo /run/brim.holder
+/usr/lib/epitaph/peer hold /run/brim 1 < /run/brim.holder &
+exec 3> /run/brim.holder
+holds() {
+    [ "$(systemctl show -P NConnections brim.socket)" = "$1" ]
+}
+until_ holds 1
+same "what one too many hears" "$(/usr/lib/epitaph/peer ask /run/brim hello 2> /dev/null)" ""
+property brim.socket SubState listening
+property brim.socket NConnections 1
+journalctl -u brim.socket | grep -qF "Too many incoming connections (1), dropping connection." ||
+    fail "nothing says that a connection was dropped"
+exec 3>&-
+until_ holds 0
+same "the echo once there is room" "$(/usr/lib/epitaph/peer ask /run/brim hello)" hello
+systemctl stop brim.socket
