@@ -14,14 +14,14 @@ use order::store_first;
 
 use super::{check, sched::Join, Test, TestResult};
 use crate::{
-    arch::{Arch, Cpu, CurrentArch, Platform},
+    arch::{Arch, Cpu, CurrentArch, Paging, Platform},
     console, irq,
     mm::{
         frame,
         paging::{self, PageFlags},
         stack::LARGE_STACK_PAGES,
         tlb,
-        user::AddressSpace,
+        user::{AddressSpace, Backing, Placement, Protection, Sharing, VmaName},
         VirtAddr, PAGE_SIZE,
     },
     percpu::{self, CpuSet},
@@ -30,7 +30,7 @@ use crate::{
     sched::{self, pressure as source},
     smp,
     sync::{IrqSpinLock, Own, SpinLock, SplitLock},
-    time,
+    time, uaccess,
 };
 
 /// Threads per CPU that share the counter, and increments by each.
@@ -56,6 +56,7 @@ pub(super) const TESTS: &[Test] = &[
     ("tlb_shootdown", tlb_shootdown),
     ("barrier_waits", barrier_waits),
     ("root_in_use", root_in_use),
+    ("root_left_to_halt", root_left_to_halt),
     ("own_value", own_value),
     ("work_stealing", work_stealing),
     ("interrupt_stack", interrupt_stack),
@@ -723,6 +724,108 @@ fn root_in_use() -> TestResult {
         check(!is_held, "a root was let go of before a CPU had left it")?;
     }
     Ok(())
+}
+
+/// Unmapping a page of a program asks nothing of a CPU that has halted since
+/// it ran it, where that would take an interrupt. That CPU keeps what its TLB
+/// holds until then, and flushes it when the program is back, which reads what
+/// is mapped there by then.
+fn root_left_to_halt() -> TestResult {
+    // Each time the TLB may have lost the old translation by itself, so this
+    // also looks at what the root says of each CPU.
+    const ROUNDS: usize = 20;
+    // Longer than an idle CPU watches for work before it halts.
+    const NAP: Duration = Duration::from_millis(1);
+    let leaves = !CurrentArch::FLUSH_BROADCASTS && CurrentArch::user_tags() > 1;
+    for _ in 0..ROUNDS {
+        // This thread may have moved when it last waited.
+        let me = percpu::this().id;
+        let others: Vec<usize> = percpu::online().iter().filter(|&cpu| cpu != me).collect();
+        let mut space = AddressSpace::new().map_err(|_| "no address space")?;
+        let root = space.root().clone();
+        let page = map_word(&mut space, Placement::Anywhere, OLD)?;
+        let space = Arc::new(SpinLock::new(space));
+        let cached = Arc::new(AtomicUsize::new(0));
+        let remapped = Arc::new(AtomicBool::new(false));
+        let join = Join::new();
+        for &cpu in &others {
+            let (space, root) = (space.clone(), root.clone());
+            let (cached, remapped) = (cached.clone(), remapped.clone());
+            join.spawn_on(only(cpu), move || {
+                let read = || {
+                    let mut word = [0; size_of::<u64>()];
+                    root.activate();
+                    uaccess::copy_from_user_in(&mut space.lock(), page.as_u64(), &mut word);
+                    u64::from_ne_bytes(word)
+                };
+                let before = read();
+                cached.fetch_add(1, Ordering::AcqRel);
+                let until = time::now() + PATIENCE;
+                while !remapped.load(Ordering::Acquire) && time::now() < until {
+                    sched::sleep(NAP);
+                }
+                let after = read();
+                tlb::deactivate();
+                check(before == OLD, "the page read wrong before it was unmapped")?;
+                check(
+                    after == NEW,
+                    "a program read a page through what its CPU kept",
+                )
+            })?;
+        }
+        let ready = spin_until(|| cached.load(Ordering::Acquire) == others.len());
+        let rest = !leaves || spin_until(|| tlb::asked(&root).is_empty());
+        let keeping = || {
+            let cpus = tlb::keeping(&root);
+            others.iter().filter(|&&cpu| cpus.contains(cpu)).count()
+        };
+        let kept = keeping();
+        let changed = {
+            let mut space = space.lock();
+            space
+                .unmap(page, PAGE_SIZE)
+                .map_err(|_| "munmap failed")
+                .and_then(|()| map_word(&mut space, Placement::Fixed(page), NEW))
+        };
+        let stale = keeping();
+        remapped.store(true, Ordering::Release);
+        let read = join.wait(others.len());
+        check(ready, "a pinned thread did not start")?;
+        check(rest, "unmapping would wake a CPU that halted")?;
+        changed?;
+        check(
+            !leaves || kept == others.len(),
+            "a CPU that halted would flush what is still true",
+        )?;
+        check(
+            !leaves || stale == 0,
+            "a CPU that halted would keep what is no longer true",
+        )?;
+        read?;
+    }
+    Ok(())
+}
+
+/// Maps a page that starts with `word`.
+fn map_word(
+    space: &mut AddressSpace,
+    placement: Placement,
+    word: u64,
+) -> Result<VirtAddr, &'static str> {
+    let page = space
+        .map(
+            placement,
+            PAGE_SIZE,
+            Protection::READ.union(Protection::WRITE),
+            Sharing::Private,
+            Backing::Anonymous,
+            VmaName::Anonymous,
+        )
+        .map_err(|_| "mmap failed")?;
+    space
+        .copy_to_user(page, &word.to_ne_bytes())
+        .map_err(|_| "writing the page failed")?;
+    Ok(page)
 }
 
 /// A task queued on a busy CPU, which another CPU becomes allowed to run,

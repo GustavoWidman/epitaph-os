@@ -5,8 +5,9 @@
 //! switches to a kernel thread keeps the root it had (the kernel thread
 //! never touches user addresses), so switching back to the same address
 //! space costs nothing; it stays a target of that root's shootdowns
-//! meanwhile. It also stays one while it switches to another root, until it
-//! has left the old one: see [`CpuTlb::switch`].
+//! meanwhile, until it halts: see [`rest`]. It also stays one while it
+//! switches to another root, until it has left the old one: see
+//! [`CpuTlb::switch`].
 //!
 //! The entries of an address space carry its tag, so a CPU keeps them while
 //! it runs another one. A root knows on which CPUs they are current: there,
@@ -323,6 +324,43 @@ pub fn deactivate() {
     let tlb = &percpu::this().tlb;
     tlb.switch(0, || CurrentArch::switch_user_root(None, 0, false));
     CurrentArch::cpu().restore_interrupts(interrupts);
+}
+
+/// Leaves the user root as this CPU, whose interrupts are masked, is about to
+/// halt. A shootdown would have to wake it there and wait for its answer: in
+/// a virtual machine until the host runs the CPU again.
+///
+/// The idle task holds no user address, so nothing here needs the root. What
+/// the TLB has of it stays under its tag, and stays current until somebody
+/// changes a translation, who then takes this CPU's bit in [`Root::current`]
+/// instead of asking it. Whatever task runs here next activates its root,
+/// the one that ran last included, and finds by that bit whether to flush.
+///
+/// The CPU leaves by [`CpuTlb::switch`], as for any other root. A sender that
+/// still sees it on the root, or on its way from there, asks it, and the
+/// interrupt ends the halt at once.
+///
+/// Without tags each return would cost a flush, and where flushes broadcast
+/// they wait for no CPU: the root stays there.
+pub fn rest() {
+    if !CurrentArch::FLUSH_BROADCASTS
+        && CurrentArch::user_tags() > 1
+        && percpu::this().tlb.active_root().is_some()
+    {
+        deactivate();
+    }
+}
+
+/// The other CPUs that a change to a user root has to ask.
+#[cfg(feature = "ktest")]
+pub(crate) fn asked(root: &Root) -> percpu::CpuSet {
+    percpu::CpuSet(targets(Scope::User(root), Action::Order))
+}
+
+/// The CPUs that would come back to a user root without a flush.
+#[cfg(feature = "ktest")]
+pub(crate) fn keeping(root: &Root) -> percpu::CpuSet {
+    percpu::CpuSet(root.current.load(Ordering::SeqCst))
 }
 
 /// Changed translations of one scope, flushed together, and the frames to
