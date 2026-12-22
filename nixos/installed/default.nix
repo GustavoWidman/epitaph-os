@@ -232,8 +232,10 @@ in
       type = lib.types.ints.between 30 86400;
       default = 300;
       description = ''
-        The seconds that a boot has from the start of the kernel until it is
-        confirmed. At the end the machine restarts into NixOS.
+        The seconds from the start of the kernel to the reset of a machine whose
+        boot was not confirmed, which starts NixOS then. The service manager
+        restarts it in order before that, by a third of the time and at most
+        90 seconds, which leaves a boot 210 seconds by default.
       '';
     };
 
