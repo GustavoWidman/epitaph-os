@@ -6,6 +6,7 @@ use std::hash::Hasher;
 use siphasher::sip::SipHasher24;
 
 use super::{Action, Active, Clock, Manager, Request, State, UnitId};
+use crate::calendar::Calendar;
 use crate::config::trigger::{Base, PathWatch, Timer, Watch};
 use crate::config::{Body, Dep, JobMode};
 use crate::load::Files;
@@ -236,6 +237,89 @@ impl<F: Files> Manager<F> {
         }
     }
 
+    /// When a setting is due by itself, on the monotonic clock, or nothing if
+    /// it counts from something that did not happen yet.
+    fn monotonic_elapse(
+        &self,
+        state: &TimerState,
+        triggered: Option<UnitId>,
+        base: Base,
+        span: Usec,
+    ) -> Option<Usec> {
+        let times = triggered.map_or(Default::default(), |unit| self.units[unit].times);
+        let from = match base {
+            Base::Boot => 0,
+            Base::Startup => self.startup.monotonic,
+            Base::Active => state.started.monotonic,
+            Base::UnitActive => times.inactive_exit.monotonic,
+            Base::UnitInactive => times.inactive_enter.monotonic,
+        };
+        if !base.repeats() {
+            return from.checked_add(span).filter(|at| *at != INFINITY);
+        }
+        // A unit that did not start when it was to did not enter or leave
+        // any state either.
+        let from = Some(from.max(state.last_monotonic)).filter(|from| *from != 0)?;
+        let at = from.saturating_add(span);
+        let at = match state.unanswered {
+            true => at.max(state.last_monotonic.saturating_add(RETRY)),
+            false => at,
+        };
+        Some(at).filter(|at| *at != INFINITY)
+    }
+
+    /// When a calendar is due by itself, since the epoch.
+    fn calendar_elapse(&self, state: &TimerState, calendar: &Calendar) -> Option<Usec> {
+        let after = (state.calendar_base() / SEC) as i64;
+        let at = calendar.next(after, self.zone())? as Usec * SEC;
+        // A persistent timer catching up on a missed event spreads the
+        // starts from manager startup, even if the event is days overdue.
+        if state.last_monotonic < self.startup.monotonic {
+            let up = self.clock.monotonic - self.startup.monotonic;
+            return Some(at.max(self.clock.realtime.saturating_sub(up)));
+        }
+        Some(at)
+    }
+
+    /// Each `On*Sec=` of a timer with its span and when it is due, which is 0
+    /// for one that waits for something else. The last one set comes first,
+    /// as in systemd.
+    pub(super) fn monotonic_timers(&self, unit: UnitId) -> Vec<(Base, Usec, Usec)> {
+        let State::Timer(state) = &self.units[unit].state else {
+            return Vec::new();
+        };
+        let triggered = self.related(unit, &[Dep::Triggers]).first().copied();
+        let all = self.timer(unit).monotonic.iter().rev();
+        all.map(|&(base, span)| {
+            let at = (state.up).then(|| self.monotonic_elapse(state, triggered, base, span));
+            (base, span, at.flatten().unwrap_or(0))
+        })
+        .collect()
+    }
+
+    /// The same of each `OnCalendar=`, in its normal form.
+    pub(super) fn calendar_timers(&self, unit: UnitId) -> Vec<(String, Usec)> {
+        let State::Timer(state) = &self.units[unit].state else {
+            return Vec::new();
+        };
+        let all = self.timer(unit).calendar.iter().rev();
+        all.map(|calendar| {
+            let at = (state.up).then(|| self.calendar_elapse(state, calendar));
+            (calendar.text(self.zone()), at.flatten().unwrap_or(0))
+        })
+        .collect()
+    }
+
+    /// Why a timer failed, in systemd's words.
+    pub(super) fn timer_result(&self, unit: UnitId) -> &'static str {
+        let entry = &self.units[unit];
+        match &entry.state {
+            State::Timer(state) if !state.failed => "success",
+            _ if entry.limited => "start-limit-hit",
+            _ => "resources",
+        }
+    }
+
     /// Works out when the timer is due next.
     fn set_timer(&mut self, unit: UnitId) {
         let timer = self.timer(unit);
@@ -243,62 +327,25 @@ impl<F: Files> Manager<F> {
         let State::Timer(state) = &self.units[unit].state else {
             return;
         };
-        let times = triggered.map(|unit| self.units[unit].times);
         let up = triggered.is_some_and(|unit| !self.active(unit).is_down());
-        let mut monotonic: Option<Usec> = None;
-        for (base, span) in &timer.monotonic {
-            let from = match base {
-                Base::Boot => 0,
-                Base::Startup => self.startup.monotonic,
-                Base::Active => state.started.monotonic,
-                Base::UnitActive if up => continue,
-                Base::UnitActive => times.map_or(0, |times| times.inactive_exit.monotonic),
-                Base::UnitInactive => times.map_or(0, |times| times.inactive_enter.monotonic),
-            };
-            let repeats = matches!(base, Base::UnitActive | Base::UnitInactive);
-            // A unit that did not start when it was to did not enter or leave
-            // any state either.
-            let from = match repeats {
-                true => from.max(state.last_monotonic),
-                false => from,
-            };
-            if repeats && from == 0 {
-                continue;
-            }
-            let at = from.saturating_add(*span);
-            let at = match repeats && state.unanswered {
-                true => at.max(state.last_monotonic.saturating_add(RETRY)),
-                false => at,
-            };
-            // What elapsed before has been dealt with, unless the timer has
-            // just begun and the time passed before it did.
-            let dealt_with = state.last_monotonic > 0 && at <= state.last_monotonic;
-            if at == INFINITY || dealt_with && !repeats {
-                continue;
-            }
-            monotonic = Some(monotonic.map_or(at, |other| other.min(at)));
-        }
-        let after = (state.calendar_base() / SEC) as i64;
-        let zone = self.loader.host().zones.local();
+        let monotonic = timer
+            .monotonic
+            .iter()
+            .filter(|(base, _)| !(up && *base == Base::UnitActive))
+            .filter_map(|(base, span)| {
+                let at = self.monotonic_elapse(state, triggered, *base, *span)?;
+                // What elapsed before has been dealt with, unless the timer has
+                // just begun and the time passed before it did.
+                let dealt_with = state.last_monotonic > 0 && at <= state.last_monotonic;
+                (base.repeats() || !dealt_with).then_some(at)
+            })
+            .min();
+        let after = state.calendar_base() / SEC;
         let realtime = timer
             .calendar
             .iter()
-            .filter_map(|calendar| calendar.next(after, zone))
-            .map(|seconds| seconds as Usec * SEC)
+            .filter_map(|calendar| self.calendar_elapse(state, calendar))
             .min();
-        // A persistent timer catching up on a missed event spreads the
-        // starts from manager startup, even if the event is days overdue.
-        let realtime = realtime.map(|at| {
-            if state.last_monotonic < self.startup.monotonic {
-                at.max(
-                    self.clock
-                        .realtime
-                        .saturating_sub(self.clock.monotonic - self.startup.monotonic),
-                )
-            } else {
-                at
-            }
-        });
         let delay = match timer.random_delay {
             0 => 0,
             most if timer.fixed_random_delay => {
@@ -308,7 +355,7 @@ impl<F: Files> Manager<F> {
                 ) % most
             }
             most => {
-                let hash = unit as u64 ^ self.seed ^ after as u64;
+                let hash = unit as u64 ^ self.seed ^ after;
                 hash.wrapping_mul(0x9e37_79b9_7f4a_7c15) % most
             }
         };

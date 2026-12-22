@@ -60,6 +60,36 @@ impl Field {
         first(ranges, from).filter(|day| *day <= length)
     }
 
+    /// The normal form that systemd writes: sorted, each part once, and ranges
+    /// that end with a value of theirs.
+    fn text(&self, width: usize) -> String {
+        if self.0.is_empty() {
+            return "*".to_string();
+        }
+        let mut parts: Vec<(u32, Option<u32>, u32)> = (self.0.iter())
+            .map(|part| {
+                let to = part.to.map(|to| to - (to - part.from) % part.step);
+                match to == Some(part.from) {
+                    true => (part.from, None, 0),
+                    false => (part.from, to, part.step),
+                }
+            })
+            .collect();
+        parts.sort_unstable();
+        parts.dedup();
+        let texts = parts.iter().map(|&(from, to, step)| {
+            let mut text = format!("{from:0width$}");
+            if let Some(to) = to {
+                text += &format!("..{to:0width$}");
+            }
+            if step > u32::from(to.is_some()) {
+                text += &format!("/{step}");
+            }
+            text
+        });
+        texts.collect::<Vec<_>>().join(",")
+    }
+
     /// `*`, or a list of values, ranges `a..b` and repetitions `a/n`.
     fn parse(text: &str, min: u32, max: u32) -> Option<Field> {
         if text == "*" {
@@ -116,7 +146,7 @@ enum Clocks {
     LocalIn {
         summer: bool,
     },
-    Of(Rc<Zone>),
+    Of(Rc<str>, Rc<Zone>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,6 +165,8 @@ pub struct Calendar {
 }
 
 const LAST_YEAR: u32 = 2199;
+
+const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
 /// The units of a time from the year down. The next match is found for one
 /// after the other, and starts the ones below it again.
@@ -252,6 +284,45 @@ impl Calendar {
         Some(())
     }
 
+    /// The normal form, as `systemd-analyze calendar` prints it. `local` is the
+    /// zone of the machine.
+    pub fn text(&self, local: &Zone) -> String {
+        let mut text = String::new();
+        if self.weekdays != 0x7f {
+            text = weekdays_text(self.weekdays) + " ";
+        }
+        // Seconds from 0 on, one at a time, are all of them.
+        let every = Part {
+            from: 0,
+            to: None,
+            step: 1,
+        };
+        let second = match self.second.0.contains(&every) {
+            true => "*".to_string(),
+            false => self.second.text(2),
+        };
+        let from_end = self.from_end && !self.day.0.is_empty();
+        text += &format!(
+            "{}-{}{}{} {}:{}:{second}",
+            self.year.text(4),
+            self.month.text(2),
+            if from_end { '~' } else { '-' },
+            self.day.text(2),
+            self.hour.text(2),
+            self.minute.text(2),
+        );
+        let zone = match &self.clocks {
+            Clocks::Local => None,
+            Clocks::LocalIn { summer } => local.names()[usize::from(*summer)],
+            Clocks::Of(name, _) => Some(&**name),
+        };
+        if let Some(zone) = zone {
+            text += " ";
+            text += zone;
+        }
+        text
+    }
+
     /// The first matching second after `after`, both since the epoch. `local`
     /// is the zone of the machine.
     ///
@@ -264,7 +335,7 @@ impl Calendar {
         let (zone, wanted) = match &self.clocks {
             Clocks::Local => (local, None),
             Clocks::LocalIn { summer } => (local, Some(*summer)),
-            Clocks::Of(zone) => (&**zone, None),
+            Clocks::Of(_, zone) => (&**zone, None),
         };
         let start = zone.reading(after);
         let mut search = Search {
@@ -405,14 +476,14 @@ fn clocks<'a>(text: &'a str, zones: &Zones) -> (&'a str, Clocks) {
         return (text, Clocks::Local);
     };
     let clocks = if last.eq_ignore_ascii_case("UTC") {
-        Clocks::Of(Rc::new(Zone::utc()))
+        Clocks::Of("UTC".into(), Rc::new(Zone::utc()))
     } else {
         let is_last = |name: Option<&str>| name.is_some_and(|it| it.eq_ignore_ascii_case(last));
         match zones.local().names().map(is_last) {
             [true, _] => Clocks::LocalIn { summer: false },
             [_, true] => Clocks::LocalIn { summer: true },
             _ => match zones.named(last) {
-                Some(zone) => Clocks::Of(Rc::new(zone)),
+                Some(zone) => Clocks::Of(last.into(), Rc::new(zone)),
                 None => return (text, Clocks::Local),
             },
         }
@@ -420,12 +491,33 @@ fn clocks<'a>(text: &'a str, zones: &Zones) -> (&'a str, Clocks) {
     (rest.trim_end(), clocks)
 }
 
+/// `Mon..Thu,Sat,Sun`
+fn weekdays_text(set: u8) -> String {
+    let holds = |day: usize| set >> day & 1 == 1;
+    let mut runs = Vec::new();
+    let mut day = 0;
+    while day < WEEKDAYS.len() {
+        let end = (day..WEEKDAYS.len())
+            .find(|day| !holds(*day))
+            .unwrap_or(WEEKDAYS.len());
+        let (from, to) = (WEEKDAYS[day], WEEKDAYS[end.saturating_sub(1).max(day)]);
+        match end - day {
+            0 => {}
+            1 => runs.push(from.to_string()),
+            2 => runs.push(format!("{from},{to}")),
+            _ => runs.push(format!("{from}..{to}")),
+        }
+        day = end + 1;
+    }
+    runs.join(",")
+}
+
 fn weekdays(text: &str) -> Option<u8> {
-    const NAMES: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
     let day = |text: &str| {
-        let text = text.to_ascii_lowercase();
         let name = text.get(..3)?;
-        NAMES.iter().position(|known| *known == name)
+        WEEKDAYS
+            .iter()
+            .position(|known| known.eq_ignore_ascii_case(name))
     };
     let mut set = 0;
     for item in text.strip_suffix(',').unwrap_or(text).split(',') {

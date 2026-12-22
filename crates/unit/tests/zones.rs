@@ -149,6 +149,57 @@ fn calendars_go_by_the_zone_they_name_or_the_local_one() {
     }
 }
 
+/// The pairs of systemd's test-calendarspec.c that use what is parsed here.
+#[test]
+fn calendars_have_a_normal_form() {
+    let zones = zones();
+    let zone = zones.local();
+    for (text, normal) in [
+        (
+            "Sat,Thu,Mon..Wed,Sat..Sun",
+            "Mon..Thu,Sat,Sun *-*-* 00:00:00",
+        ),
+        ("Mon,Sun 2012-*-* 2,1:23", "Mon,Sun 2012-*-* 01,02:23:00"),
+        ("Wed..Wed,Wed *-1", "Wed *-*-01 00:00:00"),
+        ("Wed, 17:48", "Wed *-*-* 17:48:00"),
+        (
+            "Wed..Sat,Tue 2012-10-15 1:2:3",
+            "Tue..Sat 2012-10-15 01:02:03",
+        ),
+        ("10-15", "*-10-15 00:00:00"),
+        ("Mon,Fri *-*-3,1,2 *:30:45", "Mon,Fri *-*-01,02,03 *:30:45"),
+        ("12,14,13,12:20,10,30", "*-*-* 12,13,14:10,20,30:00"),
+        ("mon,fri *-1/2-1,3 *:30:45", "Mon,Fri *-01/2-01,03 *:30:45"),
+        ("hourly", "*-*-* *:00:00"),
+        ("weekly", "Mon *-*-* 00:00:00"),
+        ("minutely", "*-*-* *:*:00"),
+        ("quarterly", "*-01,04,07,10-01 00:00:00"),
+        ("*:2/3", "*-*-* *:02/3:00"),
+        ("2015-10-25 01:00:00 uTc", "2015-10-25 01:00:00 UTC"),
+        (
+            "weekly Pacific/Auckland",
+            "Mon *-*-* 00:00:00 Pacific/Auckland",
+        ),
+        ("12:00 cest", "*-*-* 12:00:00 CEST"),
+        ("1..3-1..3 1..3:1..3", "*-01..03-01..03 01..03:01..03:00"),
+        ("00:00:01/2,02..03", "*-*-* 00:00:01/2,02..03"),
+        ("*:4,30:0/1,3,5", "*-*-* *:04,30:*"),
+        ("*-*~05,3", "*-*~03,05 00:00:00"),
+        ("*-*~* 00:00:00", "*-*-* 00:00:00"),
+        ("*:*:*", "*-*-* *:*:*"),
+        ("*:20..39/5", "*-*-* *:20..35/5:00"),
+        ("00:00:20..40/1", "*-*-* 00:00:20..40"),
+        ("*~03/1,03..05", "*-*~03/1,03..05 00:00:00"),
+        ("*:05..05", "*-*-* *:05:00"),
+        ("*:05..10/6", "*-*-* *:05:00"),
+    ] {
+        let calendar = Calendar::parse(text, &zones).unwrap_or_else(|| panic!("{text}"));
+        assert_eq!(calendar.text(zone), normal, "{text}");
+        let again = Calendar::parse(normal, &zones).unwrap_or_else(|| panic!("{normal}"));
+        assert_eq!(again.text(zone), normal, "{normal}");
+    }
+}
+
 #[test]
 fn only_known_zones_end_a_calendar() {
     let zones = zones();

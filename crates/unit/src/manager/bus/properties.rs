@@ -14,6 +14,7 @@ use super::Error;
 use crate::config::networks::BindRule;
 use crate::config::service::{Kill, Service, DEFAULT_TIMEOUT};
 use crate::config::socket::{Listen, Socket};
+use crate::config::trigger::Timer;
 use crate::config::{Body, Dep, Load, Mount, ScopeConfig, Swap, Unit};
 use crate::load::Files;
 use crate::manager::job::Job;
@@ -310,10 +311,14 @@ impl<F: Files> Manager<F> {
             // One the manager provides has no addresses of its own, and
             // `list-sockets` asks for them of every socket.
             _ if kind == Kind::Socket => reader.read(ADDRESSES, &Vec::new(), &()),
-            (_, State::Timer(state)) => match view {
-                View::Bus => reader.read(TIMER, state, &()),
-                View::Show => reader.read(TIMER_SHOWN, state, &self.clock),
-            },
+            (Body::Timer(timer), State::Timer(state)) => {
+                reader.read(TIMER, timer, &());
+                reader.read(Self::TIMERS, self, &unit);
+                match view {
+                    View::Bus => reader.read(TIMES, state, &()),
+                    View::Show => reader.read(TIMES_SHOWN, state, &self.clock),
+                }
+            }
             (Body::Mount(mount), State::Mount(state)) => reader.read(MOUNT, mount, state),
             (Body::Swap(swap), State::Mount(state)) => reader.read(SWAP, swap, state),
             _ => {}
@@ -551,6 +556,27 @@ impl<F: Files> Manager<F> {
         }),
     ];
 
+    const TIMERS: Table<Self, UnitId> = &[
+        row("Unit", "s", |m, id| {
+            let triggered = m.edges(*id, Dep::Triggers).first();
+            optional(triggered.map(|unit| m.name_of(*unit).as_str()))
+        }),
+        row("TimersMonotonic", "a(stt)", |m, id| {
+            let timers = m.monotonic_timers(*id).into_iter();
+            let fields = timers.map(|(base, span, next)| {
+                Struct(vec![string(base.as_str()), U64(span), U64(next)])
+            });
+            Value::Array("(stt)".into(), fields.collect())
+        }),
+        row("TimersCalendar", "a(sst)", |m, id| {
+            let timers = m.calendar_timers(*id).into_iter();
+            let fields = timers
+                .map(|(text, next)| Struct(vec![string("OnCalendar"), string(text), U64(next)]));
+            Value::Array("(sst)".into(), fields.collect())
+        }),
+        live("Result", "s", |m, id| string(m.timer_result(*id))),
+    ];
+
     const DIAGNOSTICS: Table<Self, UnitId> = &[row("SettingsNotApplied", "as", |m, id| {
         let entry = &m.units[*id];
         let mut keys = entry.unit.not_applied();
@@ -660,7 +686,24 @@ const SOCKET: Table<Socket, SocketState> = &[
     live("Result", "s", |_, state| string(state.result())),
 ];
 
-const TIMER: Table<TimerState> = &[
+/// The settings that are always off have no effect here: `SettingsNotApplied`
+/// names one that a unit asks for.
+const TIMER: Table<Timer> = &[
+    row("OnClockChange", "b", |_, _| Bool(false)),
+    row("OnTimezoneChange", "b", |_, _| Bool(false)),
+    row("AccuracyUSec", "t", |it, _| U64(it.accuracy)),
+    row("RandomizedDelayUSec", "t", |it, _| U64(it.random_delay)),
+    row("RandomizedOffsetUSec", "t", |_, _| U64(0)),
+    row("FixedRandomDelay", "b", |it, _| Bool(it.fixed_random_delay)),
+    row("Persistent", "b", |it, _| Bool(it.persistent)),
+    row("WakeSystem", "b", |_, _| Bool(false)),
+    row("RemainAfterElapse", "b", |it, _| {
+        Bool(it.remain_after_elapse)
+    }),
+    row("DeferReactivation", "b", |_, _| Bool(false)),
+];
+
+const TIMES: Table<TimerState> = &[
     live("LastTriggerUSec", "t", |state, _| {
         U64(state.last_trigger.unwrap_or(0))
     }),
@@ -677,7 +720,7 @@ const TIMER: Table<TimerState> = &[
 
 /// `systemctl show` projects the earliest deadline on either clock onto the
 /// wall clock and prints the calendar base until the first elapse.
-const TIMER_SHOWN: Table<TimerState, Clock> = &[
+const TIMES_SHOWN: Table<TimerState, Clock> = &[
     row(
         "LastTriggerUSec",
         "t",

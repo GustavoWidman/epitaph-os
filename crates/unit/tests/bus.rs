@@ -105,6 +105,7 @@ fn signature(name: &str) -> &'static str {
         | "SubState"
         | "FragmentPath"
         | "UnitFileState"
+        | "Unit"
         | "UnitFilePreset"
         | "Type"
         | "BusName"
@@ -143,6 +144,13 @@ fn signature(name: &str) -> &'static str {
         | "RefuseManualStop"
         | "CanReload"
         | "NeedDaemonReload"
+        | "OnClockChange"
+        | "OnTimezoneChange"
+        | "FixedRandomDelay"
+        | "Persistent"
+        | "WakeSystem"
+        | "RemainAfterElapse"
+        | "DeferReactivation"
         | "CanIsolate"
         | "Transient"
         | "StopWhenUnneeded"
@@ -185,6 +193,8 @@ fn signature(name: &str) -> &'static str {
         "Job" => "(uo)",
         "LoadError" => "(ss)",
         "Listen" => "a(ss)",
+        "TimersMonotonic" => "a(stt)",
+        "TimersCalendar" => "a(sst)",
         _ if name.ends_with("USec")
             || name.ends_with("Timestamp")
             || name.ends_with("TimestampMonotonic") =>
@@ -497,6 +507,76 @@ fn timer_clocks_are_distinct() {
         U64(world.clock.monotonic)
     );
     assert!(!timer.contains_key("ControlGroup"));
+}
+
+#[test]
+fn a_timer_lists_its_settings_with_the_next_time_of_each() {
+    let service = "[Unit]\nDefaultDependencies=no\n[Service]\nType=oneshot\nExecStart=/true";
+    let mut world = World::new(&[
+        (
+            "a.timer",
+            "[Unit]\nDefaultDependencies=no\n[Timer]\nOnActiveSec=3s\nOnUnitActiveSec=1h\n\
+             OnCalendar=08:01\nOnCalendar=2001-01-01\nUnit=b.service\nAccuracySec=1us\n\
+             RandomizedDelaySec=0\nPersistent=no\nWakeSystem=yes",
+        ),
+        ("b.service", service),
+    ]);
+    world.manager.look_up(&Name::new("a.timer"));
+    let entry = |base: &str, span, next| Struct(vec![string(base), U64(span), U64(next)]);
+    let timer = unit(&world, "a.timer", "Timer");
+    assert_eq!(
+        timer["TimersMonotonic"],
+        Array(
+            "(stt)".into(),
+            vec![
+                entry("OnUnitActiveUSec", 3600 * SEC, 0),
+                entry("OnActiveUSec", 3 * SEC, 0),
+            ]
+        ),
+        "a timer that is down waits for nothing"
+    );
+    world.start("a.timer");
+    let started = world.clock;
+    let timer = unit(&world, "a.timer", "Timer");
+    assert_eq!(timer["Unit"], string("b.service"));
+    assert_eq!(timer["AccuracyUSec"], U64(1));
+    assert_eq!(timer["RemainAfterElapse"], Bool(true));
+    assert_eq!(timer["WakeSystem"], Bool(false), "it has no effect");
+    assert_eq!(timer["Result"], string("success"));
+    let calendar = |text: &str, next| Struct(vec![string("OnCalendar"), string(text), U64(next)]);
+    assert_eq!(
+        timer["TimersCalendar"],
+        Array(
+            "(sst)".into(),
+            vec![
+                calendar("2001-01-01 00:00:00", 0),
+                calendar("*-*-* 08:01:00", started.realtime + 60 * SEC),
+            ]
+        )
+    );
+    let first = started.monotonic + 3 * SEC;
+    assert_eq!(
+        timer["TimersMonotonic"],
+        Array(
+            "(stt)".into(),
+            vec![
+                entry("OnUnitActiveUSec", 3600 * SEC, 0),
+                entry("OnActiveUSec", 3 * SEC, first),
+            ]
+        )
+    );
+    assert_eq!(timer["NextElapseUSecMonotonic"], U64(first));
+
+    world.pass(3.);
+    let timer = unit(&world, "a.timer", "Timer");
+    let Array(_, timers) = &timer["TimersMonotonic"] else {
+        panic!()
+    };
+    assert_eq!(
+        timers[0],
+        entry("OnUnitActiveUSec", 3600 * SEC, first + 3600 * SEC)
+    );
+    assert_eq!(timer["NextElapseUSecMonotonic"], U64(first + 3600 * SEC));
 }
 
 #[test]
