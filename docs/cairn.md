@@ -156,7 +156,7 @@ The first three rows are averages from the [prototype](#the-prototype). A durabi
 
 ## The format
 
-This section specifies version `CAIRN005`. Integers are unsigned, little endian, with widths in bits. Fields are consecutive without alignment. Checksums are CRC-32C (iSCSI, reflected polynomial 0x82f63b78, initial and final XOR 0xffffffff). Block and sector numbers start at zero. A block is 4,096 bytes and a sector 512 bytes.
+This section specifies version `CAIRN006`. Integers are unsigned, little endian, with widths in bits. Fields are consecutive without alignment. Checksums are CRC-32C (iSCSI, reflected polynomial 0x82f63b78, initial and final XOR 0xffffffff). Block and sector numbers start at zero. A block is 4,096 bytes and a sector 512 bytes.
 
 ### Checkpoint
 
@@ -168,7 +168,7 @@ Without two of them, a sector that goes bad would take the volume along: the sup
 
 | Byte | Width | Field |
 | ---: | ---: | --- |
-| 0 | 64 | ASCII `CAIRN005` |
+| 0 | 64 | ASCII `CAIRN006` |
 | 8 | 64 | Positive checkpoint generation |
 | 16 | 64 | Next unused object number, at least 2 |
 | 24 | 32 | First log sector relative to sector 16, below 524,288 |
@@ -178,9 +178,17 @@ Without two of them, a sector that goes bad would take the volume along: the sup
 | 56 | 128 | UUID |
 | 72 | 512 | Label, filled up with zeros |
 | 136 | 128 | Secret of the hashes |
-| 152 | 32 | Checksum of bytes 0 through 151 |
+| 152 | 32 | Features, a bit each |
+| 156 | 2,816 | Zero |
+| 508 | 32 | Checksum of bytes 0 through 507 |
 
-The rest of each superblock is zero. A tree pointer is a block (32), checksum (32) of the whole four-block node and generation (64), positive and at most that of its parent. A map link is a block (32) and checksum (32) of one whole block.
+The rest of each superblock is zero.
+
+A feature is something that a volume may use and that not every program that reads this version knows: a field in the bytes that are zero here, another kind of item, or another meaning of what is there. No feature has a bit yet. If a superblock with a good checksum has a bit that is not known, refuse the volume and say which one, whatever the other superblock has. A field in the zero bytes comes with a feature, as nobody else would keep it.
+
+A block that begins with `CAIRN` and has other characters after it is a superblock of another version. There is no way from one version to another but to make the volume again.
+
+A tree pointer is a block (32), checksum (32) of the whole four-block node and generation (64), positive and at most that of its parent. A map link is a block (32) and checksum (32) of one whole block.
 
 ### Allocation
 

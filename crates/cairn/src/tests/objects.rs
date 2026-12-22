@@ -1,5 +1,6 @@
 //! What objects have besides a name and dense content, and full volumes.
 use super::{power::Rng, *};
+use core::ops::Range;
 
 fn small(blocks: u32) -> Disk {
     Disk {
@@ -1000,6 +1001,38 @@ fn a_superblock_says_which_volume_it_is() -> Result<()> {
     block[60] ^= 1;
     assert_eq!(identify(&block), None);
     Ok(())
+}
+
+/// Changes bytes of both superblocks, or of one, and mounts the volume.
+fn mount_with(slots: Range<u32>, at: usize, bytes: &[u8]) -> (Error, cairn_check::Report) {
+    let mut disk = format_disk(Disk::default()).unwrap().disk;
+    for slot in slots {
+        let mut block = [0; BLOCK];
+        disk.read(slot, &mut block).unwrap();
+        block[at..at + bytes.len()].copy_from_slice(bytes);
+        let sum = crc(&block[..SUPER_SIZE]);
+        block[SUPER_SIZE..][..4].copy_from_slice(&sum.to_le_bytes());
+        disk.write(slot, &block).unwrap();
+    }
+    let report = cairn_check::check(&mut disk);
+    (Volume::mount(disk).err().unwrap(), report)
+}
+
+#[test]
+fn a_volume_of_another_version_is_refused() {
+    let (err, report) = mount_with(0..2, 0, b"CAIRN005");
+    assert_eq!(err, Error::Version);
+    assert!(report.errors[0].contains("CAIRN005"), "{report:?}");
+}
+
+#[test]
+fn a_feature_that_is_not_known_is_refused() {
+    // One superblock is enough, as the log may have what it uses.
+    for slots in [0..2, 0..1, 1..2] {
+        let (err, report) = mount_with(slots, FEATURES_AT, &[0, 1, 0, 0]);
+        assert_eq!(err, Error::Features(0x100));
+        assert!(report.errors[0].contains("0x100"), "{report:?}");
+    }
 }
 
 #[test]
