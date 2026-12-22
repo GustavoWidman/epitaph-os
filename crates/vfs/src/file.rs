@@ -899,7 +899,11 @@ impl OpenFile {
     /// Where the file announces readiness changes; `None` for a file that
     /// is always ready.
     pub fn poll_head(&self) -> Option<Arc<dyn PollHead>> {
-        self.ops()?.poll_head()
+        match (&self.io, &self.view) {
+            (Io::Ops(_, ops), _) => ops.poll_head(),
+            (Io::Inode(_), Some(view)) => view.poll_head(),
+            _ => None,
+        }
     }
 
     /// What the kernel keeps with the description: what `make` returned the
@@ -1806,7 +1810,10 @@ impl OpenFile {
     pub fn ioctl(&self, cmd: u32, arg: u64) -> Result<u64> {
         match &self.io {
             Io::Path { .. } => Err(Errno::EBADF),
-            Io::Inode(_) => Err(Errno::ENOTTY),
+            Io::Inode(_) => match &self.view {
+                Some(view) => view.ioctl(cmd, arg),
+                None => Err(Errno::ENOTTY),
+            },
             Io::Ops(_, ops) => ops.ioctl(self, cmd, arg),
         }
     }
@@ -1814,9 +1821,10 @@ impl OpenFile {
     pub fn poll(&self) -> PollEvents {
         match &self.io {
             Io::Path { .. } => PollEvents::NVAL,
-            Io::Inode(_) => {
-                PollEvents::IN | PollEvents::OUT | PollEvents::RDNORM | PollEvents::WRNORM
-            }
+            Io::Inode(_) => match &self.view {
+                Some(view) => view.poll(),
+                None => PollEvents::IN | PollEvents::OUT | PollEvents::RDNORM | PollEvents::WRNORM,
+            },
             Io::Ops(_, ops) => ops.poll(self),
         }
     }
