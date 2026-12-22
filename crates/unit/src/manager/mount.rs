@@ -170,7 +170,9 @@ impl<F: Files> Manager<F> {
             Phase::Unmounting if good => state.present = false,
             _ => {}
         }
-        if !good && state.phase != Phase::Killing {
+        // Somebody else may have unmounted it first.
+        let gone = state.phase == Phase::Unmounting && !state.present;
+        if !good && !gone && state.phase != Phase::Killing {
             state.outcome = match exit {
                 Exit::Status(_) => Outcome::ExitCode,
                 Exit::Signal { core: true, .. } => Outcome::CoreDump,
@@ -309,7 +311,11 @@ impl<F: Files> Manager<F> {
                     state.outcome = Outcome::Success;
                     self.set_mount_phase(unit, Phase::Mounted);
                 }
-                Phase::Mounted if !here => self.set_mount_phase(unit, Phase::Dead),
+                Phase::Mounted if !here => {
+                    // An earlier try to unmount it does not matter now.
+                    state.outcome = Outcome::Success;
+                    self.set_mount_phase(unit, Phase::Dead);
+                }
                 _ => {}
             }
         }

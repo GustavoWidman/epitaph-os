@@ -31,3 +31,10 @@ systemctl daemon-reload
 systemctl start run-new-file.mount || fail "run-new-file.mount did not start"
 same "the file that is mounted" "$(cat /run/new/file)" text
 systemctl stop run-new-file.mount
+
+# Mounts on top of each other go together.
+systemctl start run-extra.mount
+mount -t tmpfs none /run/extra
+systemctl stop run-extra.mount || fail "run-extra.mount did not stop"
+grep -q ' /run/extra ' /proc/mounts && fail "a mount is left"
+property run-extra.mount ActiveState inactive
