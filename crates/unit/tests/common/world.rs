@@ -72,6 +72,8 @@ pub struct World {
     /// Units whose limits were set apart from starting a process.
     pub limited: Vec<(String, Resources)>,
     pub released: Vec<String>,
+    /// Units that are over with processes in their cgroups.
+    left: Vec<UnitId>,
     /// Directories removed with them.
     pub removed: Vec<String>,
     /// Units whose stored descriptors were closed.
@@ -128,6 +130,7 @@ impl World {
             system: Vec::new(),
             limited: Vec::new(),
             released: Vec::new(),
+            left: Vec::new(),
             removed: Vec::new(),
             forgotten: Vec::new(),
             managed_oom_updates: Vec::new(),
@@ -254,10 +257,19 @@ impl World {
                 })
             }
             Action::Limit(group) => self.limited.push((group.name.to_string(), group.resources)),
-            Action::Release { name, directories } => {
+            Action::Release {
+                unit,
+                name,
+                directories,
+            } => {
                 self.released.push(name.to_string());
                 let paths = directories.into_iter().map(|(_, path)| path.to_string());
                 self.removed.extend(paths);
+                if self.processes.iter().any(|process| process.unit == unit) {
+                    self.left.push(unit);
+                } else {
+                    return Some(Event::Released { unit });
+                }
             }
             Action::Listen { unit, name, .. } => {
                 self.listening.push(name.to_string());
@@ -540,6 +552,10 @@ impl World {
         });
         if !self.processes.iter().any(|other| other.unit == unit) {
             self.event(Event::Empty { unit });
+            if let Some(at) = self.left.iter().position(|left| *left == unit) {
+                self.left.remove(at);
+                self.event(Event::Released { unit });
+            }
         }
     }
 

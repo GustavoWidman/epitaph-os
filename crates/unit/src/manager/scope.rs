@@ -154,10 +154,7 @@ impl<F: Files> Manager<F> {
         } else {
             Phase::Failed
         };
-        self.actions.push(Action::Release {
-            name: self.name(unit),
-            directories: Vec::new(),
-        });
+        self.release_group(unit, Vec::new());
         self.scope_phase(unit, phase, None);
     }
 

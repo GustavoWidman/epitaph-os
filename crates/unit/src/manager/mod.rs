@@ -245,9 +245,10 @@ pub enum Action {
     /// Makes the cgroup of a slice, or changes the limits of another unit's
     /// if it has one.
     Limit(Box<Group>),
-    /// The unit has no processes any more: its cgroup can go, and its
-    /// runtime directories, unless it keeps them.
+    /// The unit is over: its cgroup can go, and its runtime directories,
+    /// unless it keeps them. Answered by [`Event::Released`].
     Release {
+        unit: UnitId,
         name: Name,
         directories: Vec<(DirectoryKind, String)>,
     },
@@ -549,6 +550,11 @@ pub enum Event {
     Starved {
         unit: UnitId,
     },
+    /// The cgroup of a unit that is over has no processes. This may take as
+    /// long as those run that `KillMode=` spared.
+    Released {
+        unit: UnitId,
+    },
     /// The last process of a unit is gone.
     Empty {
         unit: UnitId,
@@ -631,6 +637,7 @@ impl Event {
             | Event::Exited { unit, .. }
             | Event::Vanished { unit, .. }
             | Event::Starved { unit }
+            | Event::Released { unit }
             | Event::Empty { unit }
             | Event::Signalled { unit, .. }
             | Event::Checked { unit, .. }
@@ -658,6 +665,7 @@ impl Event {
                 | Event::KillResult { .. }
                 | Event::OneshotFinished { .. }
                 | Event::Spawned { .. }
+                | Event::Released { .. }
                 | Event::Signalled { .. }
                 | Event::Checked { .. }
                 | Event::Listening { .. }
@@ -724,6 +732,8 @@ struct Entry {
     invocation: String,
     /// Settings the running kernel refused for this invocation.
     refused: Vec<&'static str>,
+    /// It is over, but there may still be processes in its cgroup.
+    occupied: bool,
 }
 
 impl Entry {
@@ -744,6 +754,7 @@ impl Entry {
             conditions: None,
             invocation: String::new(),
             refused: Vec::new(),
+            occupied: false,
         }
     }
 }
@@ -1002,6 +1013,7 @@ impl<F: Files> Manager<F> {
                 State::Scope(_) => self.scope_starved(unit),
                 _ => {}
             },
+            Event::Released { unit } => self.units[unit].occupied = false,
             Event::Empty { unit } => match self.units[unit].state {
                 State::Service(_) => self.service_empty(unit),
                 State::Scope(_) => self.scope_empty(unit),
@@ -1405,14 +1417,13 @@ impl<F: Files> Manager<F> {
             *state = up;
         }
         if self.name_of(unit).kind() == Kind::Slice {
-            let group = self.units[unit].unit.group();
-            self.actions.push(match up {
-                true => Action::Limit(Box::new(group)),
-                false => Action::Release {
-                    name: group.name,
-                    directories: Vec::new(),
-                },
-            });
+            match up {
+                true => {
+                    let group = self.units[unit].unit.group();
+                    self.actions.push(Action::Limit(Box::new(group)));
+                }
+                false => self.release_group(unit, Vec::new()),
+            }
         }
         self.changed(unit, before, true);
     }
@@ -1983,8 +1994,17 @@ impl<F: Files> Manager<F> {
                 .map(|path| (DirectoryKind::Runtime, path.clone()))
                 .collect(),
         };
+        self.release_group(unit, directories);
+    }
+
+    fn release_group(&mut self, unit: UnitId, directories: Vec<(DirectoryKind, String)>) {
+        self.units[unit].occupied = true;
         let name = self.name(unit);
-        self.actions.push(Action::Release { name, directories });
+        self.actions.push(Action::Release {
+            unit,
+            name,
+            directories,
+        });
     }
 }
 

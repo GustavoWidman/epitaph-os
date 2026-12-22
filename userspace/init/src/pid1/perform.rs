@@ -127,7 +127,15 @@ impl Init {
                     }
                 }
             }
-            Action::Release { name, directories } => self.release(&name, &directories),
+            Action::Release {
+                unit,
+                name,
+                directories,
+            } => {
+                if self.release(unit, &name, &directories) {
+                    return Some(Event::Released { unit });
+                }
+            }
             Action::Listen {
                 unit,
                 name,
@@ -403,7 +411,14 @@ impl Init {
         })
     }
 
-    fn release(&mut self, name: &Name, directories: &[(DirectoryKind, String)]) {
+    /// Gives back what a unit had while it ran. Returns whether its group is
+    /// gone too.
+    fn release(
+        &mut self,
+        unit: UnitId,
+        name: &Name,
+        directories: &[(DirectoryKind, String)],
+    ) -> bool {
         self.log.attribution.stopped(name);
         self.log.journal.stopped(name.as_str());
         if let Some(token) = self.groups.remove(name) {
@@ -412,9 +427,7 @@ impl Init {
             }
         }
         self.cgroups.unwatch(name, &self.epoll);
-        if !self.cgroups.remove(name, &self.epoll) {
-            self.watch_leftover(name);
-        }
+        let gone = self.cgroups.remove(name, &self.epoll) || !self.watch_leftover(unit, name);
         self.credential_readers.remove(name);
         let _ = fs::remove_dir_all(directories::credentials_directory(name.as_str()));
         for (kind, directory) in directories {
@@ -427,24 +440,28 @@ impl Init {
             self.disown(claims);
         }
         self.dynamic_users.release(name);
+        gone
     }
 
     /// Waits for the last process that a unit left behind, as `KillMode=process`
-    /// lets it, to remove its group then.
-    fn watch_leftover(&mut self, name: &Name) {
+    /// lets it, to remove its group then. Returns whether there is one to wait
+    /// for.
+    fn watch_leftover(&mut self, unit: UnitId, name: &Name) -> bool {
         let Some(events) = self.cgroups.watch(name) else {
-            return;
+            return false;
         };
-        let Ok(token) = self.add(Source::Leftover(name.clone())) else {
-            return;
+        let Ok(token) = self.add(Source::Leftover(unit, name.clone())) else {
+            return false;
         };
         self.groups.insert(name.clone(), token);
         let watched = self.epoll.add(&events, libc::EPOLLPRI, token);
         // It may have ended before there was somebody to tell.
-        if watched.is_err() || self.clear_leftover(name) {
+        let is_over = watched.is_err() || self.clear_leftover(name);
+        if is_over {
             self.sources.remove(&token);
             self.groups.remove(name);
         }
+        !is_over
     }
 
     /// Removes the group of a unit that ended once it is empty. Returns whether
@@ -838,7 +855,7 @@ impl Init {
         let name = &group.name;
         let token = self.groups.get(name);
         let left =
-            token.filter(|token| matches!(self.sources.get(token), Some(Source::Leftover(_))));
+            token.filter(|token| matches!(self.sources.get(token), Some(Source::Leftover(..))));
         if let Some(token) = left.copied() {
             self.sources.remove(&token);
             self.groups.remove(name);

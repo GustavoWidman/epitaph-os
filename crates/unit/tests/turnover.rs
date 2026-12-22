@@ -181,6 +181,29 @@ fn a_late_answer_for_a_unit_that_is_gone_does_nothing() {
     }
 }
 
+#[test]
+fn a_unit_stays_while_a_process_it_left_runs() {
+    for mode in ["none", "process"] {
+        let text = format!(
+            "[Unit]\nDefaultDependencies=no\n[Service]\nType=forking\nKillMode={mode}\nExecStart=/fork"
+        );
+        let mut world = World::new(&[("job@.service", &text)]);
+        let name = "job@1.service";
+        world.start(name);
+        world.pass(1.0);
+        assert!(world.state(name).starts_with("active"));
+        world.stop(name);
+        assert!(world.manager.find(&Name::new(name)).is_some());
+        assert_eq!(world.state(name), "inactive (dead)");
+        let left: Vec<_> = world.processes.iter().map(|process| process.pid).collect();
+        assert!(!left.is_empty());
+        for pid in left {
+            world.exit_pid(pid, Exit::SUCCESS);
+        }
+        assert_eq!(world.manager.find(&Name::new(name)), None);
+    }
+}
+
 /// A failed unit is there to look at until somebody resets it.
 #[test]
 fn failed_instances_stay_until_they_are_reset() {
