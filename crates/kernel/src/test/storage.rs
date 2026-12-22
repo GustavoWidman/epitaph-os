@@ -21,7 +21,7 @@ use crate::{
     block::{
         cache::{page_address, store, Cache},
         loop_device::carry_out,
-        pages::Pages,
+        pages::{Lookup, Pages},
         Batch, BlockDevice, BlockFile, Disk, Driver, Features, Limits, Op, Request, Segment,
         SECTOR_SIZE,
     },
@@ -44,6 +44,8 @@ pub(super) const TESTS: &[Test] = &[
     ("batch_by_the_page", batch_by_the_page),
     ("pages_outlive_reads", pages_outlive_reads),
     ("immediate_read_error", immediate_read_error),
+    ("looked_up_as_it_fails", looked_up_as_it_fails),
+    ("swept_from_the_hand", swept_from_the_hand),
     ("device_short_of_memory", device_short_of_memory),
     ("reads_beside_writes", reads_beside_writes),
     ("direct_in_single_frames", direct_in_single_frames),
@@ -378,6 +380,130 @@ fn immediate_read_error() -> TestResult {
     check(
         matches!(device.cache.page(&device, 0), Err(Errno::EIO)),
         "a failed cache read did not report EIO",
+    )
+}
+
+/// A page whose read fails while somebody looks it up is gone, and what its
+/// memory held is never taken for what the disk has.
+fn looked_up_as_it_fails() -> TestResult {
+    const ROUNDS: u64 = 100_000;
+    /// Keeps every request.
+    #[derive(Default)]
+    struct Held(IrqSpinLock<Vec<Request>>);
+    impl Driver for Held {
+        fn submit(&self, requests: Vec<Request>) {
+            self.0.lock().extend(requests);
+        }
+    }
+    let held = Arc::new(Held::default());
+    let (device, _) = ram_device_with(Vec::new(), PAGE, |disk| {
+        disk.driver = crate::block::Backend::Hardware(held.clone());
+    });
+    let pages = Arc::new(Pages::new());
+    // How many reads the other thread has seen on their way, and how many it
+    // has seen the end of.
+    let seen = Arc::new([const { AtomicUsize::new(0) }; 2]);
+    let is_over = Arc::new(AtomicBool::new(false));
+    let join = Join::new();
+    let (looked_up, looks, over) = (pages.clone(), seen.clone(), is_over.clone());
+    join.spawn(move || {
+        for index in 0..ROUNDS {
+            for turn in 1.. {
+                if turn % 64 == 0 {
+                    sched::yield_now();
+                }
+                match looked_up.get(index) {
+                    Lookup::Ready(_) => return Err("a failed read was taken for a page"),
+                    Lookup::Loading(..) => looks[0].store(index as usize + 1, Ordering::Release),
+                    Lookup::Absent if looks[0].load(Ordering::Relaxed) > index as usize => break,
+                    Lookup::Absent if over.load(Ordering::Acquire) => return Ok(()),
+                    Lookup::Absent => {}
+                }
+            }
+            looks[1].store(index as usize + 1, Ordering::Release);
+        }
+        Ok(())
+    })?;
+    let read = (|| {
+        let page = Arc::new(Page::new().map_err(|_| "no memory for a page")?);
+        for index in 0..ROUNDS {
+            let mut batch = Batch::new(&device);
+            let begun = pages.begin(index, &page, &batch.completion());
+            check(begun.is_ok(), "a slot was taken")?;
+            batch
+                .page(Op::Read, 0, &page, 0, PAGE_SIZE)
+                .map_err(|_| "a read was refused")?;
+            batch.submit();
+            let waits_for = |count: &AtomicUsize| {
+                let deadline = time::now() + Duration::from_secs(5);
+                while count.load(Ordering::Acquire) <= index as usize {
+                    if time::now() > deadline {
+                        return false;
+                    }
+                    sched::yield_now();
+                }
+                true
+            };
+            let is_seen = waits_for(&seen[0]);
+            for request in core::mem::take(&mut *held.0.lock()) {
+                request.done.complete(false);
+            }
+            if !is_seen || !waits_for(&seen[1]) {
+                // The other thread says why.
+                break;
+            }
+        }
+        Ok(())
+    })();
+    is_over.store(true, Ordering::Release);
+    read.and(join.wait(1))
+}
+
+/// A sweep drops as many pages as it is asked for and no more, looks at no
+/// more than it may, and goes on where the last one ended. A page that was
+/// used since the hand came by stays for one turn.
+fn swept_from_the_hand() -> TestResult {
+    const PAGES: u64 = 100;
+    const KEPT: u64 = 3;
+    const USED: u64 = 11;
+    let pages = Pages::new();
+    for index in 0..PAGES {
+        let page = Page::new().map_err(|_| "no memory for a page")?;
+        check(pages.insert(index, Arc::new(page)), "a slot was taken")?;
+    }
+    // How many went, whether the hand came to the end, and how many it saw.
+    let sweep = |want: usize, most: usize| {
+        let mut visits = most;
+        let (gone, is_over) = pages.sweep_on(want, &mut visits, &|index| index == KEPT);
+        (gone, is_over, most - visits)
+    };
+    check(
+        sweep(10, 1000) == (0, true, 100),
+        "a page went that was just used",
+    )?;
+    check(
+        sweep(10, 1000) == (10, false, 11),
+        "a sweep did not drop the first ten but one",
+    )?;
+    check(
+        matches!(pages.get(USED), Lookup::Ready(_)),
+        "a page went that nobody asked for",
+    )?;
+    check(
+        sweep(10, 1000) == (10, false, 11),
+        "a sweep did not go on from the hand",
+    )?;
+    check(
+        sweep(50, 5) == (5, false, 5),
+        "a sweep looked at another number of pages than it may",
+    )?;
+    check(
+        sweep(1000, 1000) == (73, true, 73),
+        "a sweep did not drop the rest",
+    )?;
+    check(
+        sweep(1000, 1000) == (1, true, 2),
+        "the next turn did not begin with the first page",
     )
 }
 
