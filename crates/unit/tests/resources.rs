@@ -33,6 +33,16 @@ fn started(settings: &str) -> World {
 }
 
 #[test]
+fn a_quota_beyond_what_fits_is_none() {
+    // A hundred times the first is 0 again, and of the second a little more.
+    for quota in ["46116860184273879.04%", "46116860184273879.05%"] {
+        let unit = parse(&format!("CPUQuota={quota}"));
+        assert_eq!(unit.notices.len(), 1, "{quota}");
+        assert_eq!(file(&unit, "cpu.max"), "max 100000", "{quota}");
+    }
+}
+
+#[test]
 fn settings_become_the_files_of_the_group() {
     for (setting, file_name, value) in [
         ("", "cpu.weight", "100"),

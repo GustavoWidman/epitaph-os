@@ -405,7 +405,8 @@ impl Resources {
                     "" => INFINITY,
                     _ => {
                         let share = value::share(value).filter(|share| *share > 0);
-                        share.ok_or("not a percentage above 0")? * (SEC / 10_000)
+                        let quota = share.and_then(|share| share.checked_mul(SEC / 10_000));
+                        quota.ok_or("not a percentage above 0")?
                     }
                 };
             }
