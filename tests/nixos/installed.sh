@@ -224,6 +224,23 @@ falls_back() {
     grep -q "init=$system/init " "$entries/$entry"
 }
 
+# links SYSTEM: what tools compare to tell whether a restart is due.
+links() {
+    for name in initrd kernel kernel-modules; do
+        test -e "$1/$name"
+        readlink "$1/$name"
+    done
+}
+
+# upgrade GENERATION: system.autoUpgrade to it. /run/upgraded then has what it
+# had nixos-rebuild do.
+upgrade() {
+    echo "$1" > /run/upgrade
+    rm -f /run/upgraded
+    systemctl start nixos-upgrade
+    cat /run/upgraded
+}
+
 # What a switch that fails must leave as it was.
 state() {
     readlink $profile /run/current-system
@@ -265,6 +282,13 @@ case $step in
         grep '^preferred epitaph-' /boot/loader/loader.conf
         # The NixOS of `two` has not started yet.
         falls_back one
+        # The kernel is the same, so an upgrade does not restart the machine.
+        links /run/booted-system > /tmp/booted
+        links /run/current-system | cmp - /tmp/booted
+        grep -q "\"$(readlink /run/booted-system/kernel)\"" "$(readlink $test/systems/one)/epitaph-boot.json"
+        upgrade two
+        test "$(paste -sd ' ' /run/upgraded)" = "boot switch"
+        test ! -e /run/systemd/shutdown/scheduled
         next second
         ;;
     second)
@@ -437,7 +461,14 @@ case $step in
         to newer switch
         runs newer
         prefers epitaph
+        test "$(readlink /run/current-system/kernel)" != "$(readlink /run/booted-system/kernel)"
+        test "$(readlink /run/current-system/initrd)" != "$(readlink /run/booted-system/initrd)"
+        upgrade newer
+        test "$(cat /run/upgraded)" = boot
+        test -e /run/systemd/shutdown/scheduled
         next newer
+        # The upgrade restarts the machine after a minute.
+        exit 0
         ;;
     newer)
         started epitaph newer
