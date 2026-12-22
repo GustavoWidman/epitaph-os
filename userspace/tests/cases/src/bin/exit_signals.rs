@@ -99,11 +99,21 @@ fn chosen() {
     }
 }
 
+/// The program that a child runs: the process that made it hears of its end
+/// as of that of any other child.
+fn heard_as_a_child() {
+    let before = caught()[1];
+    let child = child(0, || execute(&["nothing"]));
+    until("a SIGCHLD of a program", || caught()[1] > before);
+    expect(wait_status(child, 0), Ok((child, 0)), "wait4 for a program");
+}
+
 fn main() {
     let arguments: Vec<_> = std::env::args().skip(1).collect();
     let arguments: Vec<_> = arguments.iter().map(String::as_str).collect();
     match arguments[..] {
         ["heir", pid, fd] => return heir(pid, fd),
+        ["nothing"] => return,
         _ => end_with_parent(),
     }
     chosen();
@@ -112,5 +122,7 @@ fn main() {
             inherited(signal, mode);
         }
     }
+    install(PROGRAM, 0, 0, 0o755);
+    heard_as_a_child();
     let _ = std::fs::remove_file(PROGRAM);
 }
