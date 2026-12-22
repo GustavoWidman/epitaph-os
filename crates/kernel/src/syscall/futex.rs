@@ -10,6 +10,7 @@ use super::{
 };
 use crate::{
     futex::{self, Key, Wanted, MATCH_ANY},
+    mm::VirtAddr,
     namespace::Clock,
     process::{with_mm, work},
     time::wall::Deadline,
@@ -20,14 +21,17 @@ const FUTEX_WAIT: u32 = 0;
 const FUTEX_WAKE: u32 = 1;
 const FUTEX_REQUEUE: u32 = 3;
 const FUTEX_CMP_REQUEUE: u32 = 4;
+const FUTEX_WAKE_OP: u32 = 5;
 const FUTEX_WAIT_BITSET: u32 = 9;
 const FUTEX_WAKE_BITSET: u32 = 10;
+/// In the operation of `FUTEX_WAKE_OP`: the operand is the number of a bit.
+const FUTEX_OP_OPARG_SHIFT: u32 = 8;
 const FUTEX_PRIVATE_FLAG: u32 = 128;
 const FUTEX_CLOCK_REALTIME: u32 = 256;
 const FUTEX_CMD_MASK: u32 = !(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
 
 /// `futex(address, op, val, timeout, address2, val3)`. `timeout` doubles
-/// as the requeue count of the requeue operations, as on Linux.
+/// as the second count of the operations on two words, as on Linux.
 pub fn futex(address: u64, op: u32, val: u32, timeout: u64, address2: u64, val3: u32) -> Result {
     let private = op & FUTEX_PRIVATE_FLAG != 0;
     let realtime = op & FUTEX_CLOCK_REALTIME != 0;
@@ -63,6 +67,58 @@ pub fn futex(address: u64, op: u32, val: u32, timeout: u64, address2: u64, val3:
             let expected = (command == FUTEX_CMP_REQUEUE).then_some(val3);
             futex::requeue(address, key, to, val, requeue_count, expected)
         }
+        FUTEX_WAKE_OP => {
+            let second = with_mm(|mm| futex::key(mm, address2, private))?;
+            let meets = change_word(address2, val3)?;
+            let mut woken = futex::wake(key, at_least_one(val), MATCH_ANY)?;
+            if meets {
+                woken += futex::wake(second, at_least_one(timeout as u32), MATCH_ANY)?;
+            }
+            Ok(woken)
+        }
+        _ => Err(Errno::ENOSYS),
+    }
+}
+
+/// How many `FUTEX_WAKE_OP` wakes for `count`, which is no less than one.
+fn at_least_one(count: u32) -> u32 {
+    (count as i32).max(1) as u32
+}
+
+/// Changes the word at `address` as `FUTEX_WAKE_OP` has it in `encoded`, and
+/// returns whether the value from before meets the comparison there.
+///
+/// No bucket is locked meanwhile, as the word may have to be read in. Who
+/// waits for the new value before the wake that follows may thus wake for
+/// nothing, as any waiter may.
+fn change_word(address: u64, encoded: u32) -> Result<bool> {
+    let signed = |value: u32| (value << 20) as i32 >> 20;
+    let (operation, comparison) = (encoded >> 28, encoded >> 24 & 0xf);
+    let (operand, with) = (signed(encoded >> 12), signed(encoded));
+    let operand = match operation & FUTEX_OP_OPARG_SHIFT {
+        0 => operand as u32,
+        _ => 1 << (operand & 31),
+    };
+    let change: fn(u32, u32) -> u32 = match operation & !FUTEX_OP_OPARG_SHIFT {
+        0 => |_, operand| operand,
+        1 => u32::wrapping_add,
+        2 => |word, operand| word | operand,
+        3 => |word, operand| word & !operand,
+        4 => |word, operand| word ^ operand,
+        _ => return Err(Errno::ENOSYS),
+    };
+    let change = |word| Some(change(word, operand));
+    let word =
+        with_mm(|mm| mm.with_faults(|space| space.update_word(VirtAddr::new(address), change)))?;
+    let old = word.unwrap_or_else(|word| word) as i32;
+    match comparison {
+        0 => Ok(old == with),
+        1 => Ok(old != with),
+        2 => Ok(old < with),
+        3 => Ok(old <= with),
+        4 => Ok(old > with),
+        5 => Ok(old >= with),
+        // The word has changed by then, as on Linux.
         _ => Err(Errno::ENOSYS),
     }
 }
