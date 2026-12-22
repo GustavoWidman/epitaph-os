@@ -830,12 +830,15 @@ fn run_out_of_blocks(extents: u64, room: u64) {
     let left = rig.fs.stats().free_blocks;
     rig.fs.allocate_unwritten(filler, free - 10, left).unwrap();
     assert_eq!(rig.fs.stats().free_blocks, 0);
+    // A run of one block leaves the filler's tree without taking a block for
+    // it, as the middle of a longer one may.
+    let runs = rig.fs.allocate_unwritten(filler, 0, free - 10 + left);
+    let single = runs.unwrap().into_iter().filter(|run| run.len == 1);
     let now = rig.now();
-    for at in 0..room {
-        rig.fs
-            .punch(filler, (100 + 2 * at) * 4096, 4096, now)
-            .unwrap();
+    for run in single.step_by(2).take(room as usize) {
+        rig.fs.punch(filler, run.logical * 4096, 4096, now).unwrap();
     }
+    assert_eq!(rig.fs.stats().free_blocks, room);
     rig.commit();
     rig.unlink(ROOT, b"filler").unwrap();
 
