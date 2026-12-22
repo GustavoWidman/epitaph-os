@@ -123,6 +123,9 @@ in
     }
   ];
 
+  # nixos::unit_paths makes it.
+  boot.extraSystemdUnitPaths = [ "/etc/systemd-extra/system" ];
+
   # Exercise broker activation even on machines without logind to pull in the socket.
   services.dbus.implementation = "broker";
   systemd.sockets.dbus.wantedBy = [ "sockets.target" ];

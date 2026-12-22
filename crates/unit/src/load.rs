@@ -36,6 +36,28 @@ pub const SEARCH_PATH: [&str; 13] = [
     "/run/systemd/generator.late",
 ];
 
+/// Where to look for unit files if the manager's environment has `extra` for
+/// `SYSTEMD_UNIT_PATH`: in its directories alone, or, if it ends with a colon,
+/// in them first and then in the usual ones.
+pub fn search_path(extra: Option<&str>) -> Vec<String> {
+    let extra = extra.unwrap_or_default();
+    let mut paths: Vec<String> = Vec::new();
+    for path in extra.split(':').filter(|path| !path.is_empty()) {
+        let path = format!("/{}", path.trim_matches('/'));
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    if paths.is_empty() || extra.ends_with(':') {
+        for path in SEARCH_PATH {
+            if !paths.iter().any(|other| other == path) {
+                paths.push(path.to_string());
+            }
+        }
+    }
+    paths
+}
+
 /// The directory beside the unit files with the programs for their scripts,
 /// each at `UNIT/LINE.json`. The files of the units do not mention them.
 const PROGRAMS: &str = ".epitaph-programs";

@@ -13,7 +13,7 @@ use unit::config::socket::{Address, Listen};
 use unit::config::{Body, Dep, Load, NoticeKind, Unit};
 use unit::defaults::Barriers;
 use unit::generate::{self, Generated};
-use unit::load::{Files, Loader, SEARCH_PATH};
+use unit::load::{search_path, Files, Loader, SEARCH_PATH};
 use unit::name::Name;
 use unit::value::{INFINITY, MINUTE, SEC};
 
@@ -1451,6 +1451,24 @@ impl Files for Watched {
     fn stamp(&self, path: &str) -> u128 {
         self.tree.stamp(path)
     }
+}
+
+#[test]
+fn the_environment_names_more_directories() {
+    let usual = SEARCH_PATH.map(str::to_string).to_vec();
+    assert_eq!(search_path(None), usual);
+    assert_eq!(search_path(Some("")), usual);
+    assert_eq!(search_path(Some("/a:/b/")), ["/a", "/b"]);
+    let with = search_path(Some("/a:/run/systemd/system:"));
+    assert_eq!(with[..2], ["/a", "/run/systemd/system"]);
+    // The usual ones follow, each of them once.
+    assert_eq!(with.len(), usual.len() + 1);
+
+    let tree = Tree::units(&[("a.service", "[Service]\nExecStart=/bin/usual\n")]);
+    tree.file("/a/a.service", "[Service]\nExecStart=/bin/extra\n");
+    let loader = Loader::new(tree, common::host(), with);
+    let unit = loader.load(&Name::new("a.service"));
+    assert_eq!(service(&unit).start[0].program, "/bin/extra");
 }
 
 #[test]
