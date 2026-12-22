@@ -116,6 +116,14 @@ impl Table {
         true
     }
 
+    /// `waiter` waits no more. Returns true if it had been called: unless it
+    /// took its lock, others are to be. Nobody who finds that lock in the way
+    /// may still see its owner wait, which could look like a circle.
+    fn leave(&mut self, waiter: &Arc<Waiter>) -> bool {
+        WAITS.lock().remove(&waiter.place());
+        self.waiting.leave(waiter)
+    }
+
     /// Has those try again who can, now that a lock was let go or one that was
     /// to try did not take its own.
     fn call(&mut self) {
@@ -267,7 +275,7 @@ impl Entry {
             match table.take(lock) {
                 Ok(()) => {
                     // Whoever it is in the way of waits for it already.
-                    let _ = table.waiting.leave(&waiter);
+                    let _ = table.leave(&waiter);
                     Some(Ok(()))
                 }
                 Err(other) if table.wait(&waiter, lock, other) => None,
@@ -278,11 +286,10 @@ impl Entry {
         if !matches!(outcome, Ok(Some(Ok(())))) {
             let mut state = locks.state.lock();
             let table = state.table(space);
-            if table.waiting.leave(&waiter) {
+            if table.leave(&waiter) {
                 table.call();
             }
         }
-        WAITS.lock().remove(&waiter.place());
         outcome?.expect("no deadline")
     }
 }
