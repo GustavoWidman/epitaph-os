@@ -661,7 +661,7 @@ fn narrow(boot: &mut Boot, filters: &[String]) {
         let is_opt_in = |name: &str| opt_in.iter().any(|it| matches(name, it));
         boot.scripts.retain(|script| !is_opt_in(&script.name));
         let left_out = boot.expected.extract_if(.., |name| is_opt_in(name));
-        boot.without = left_out.collect();
+        boot.without.extend(left_out);
         return;
     }
     boot.only = filters.to_vec();
@@ -679,6 +679,10 @@ fn narrow(boot: &mut Boot, filters: &[String]) {
     boot.expected.retain(|name| matches_any(name, only));
     boot.scripts
         .retain(|script| matches_any(&script.name, only));
+    if boot.variant.headless {
+        // The other tests named run in the ordinary boot of the image.
+        boot.only = boot.expected.clone();
+    }
 }
 
 fn matches_any(name: &str, filters: &[String]) -> bool {
@@ -710,6 +714,33 @@ mod tests {
             without: vec![],
             shared: vec![],
             variant: catalog::Variant::default(),
+        }
+    }
+
+    #[test]
+    fn a_boot_without_a_screen_runs_its_own_test_alone() {
+        let scripts = catalog::scripts().unwrap();
+        let suites = catalog::Suites::load().unwrap();
+        for filters in [vec![], vec!["user"], vec!["user::headless_vt", "user::vt"]] {
+            let filters: Vec<String> = filters.into_iter().map(str::to_string).collect();
+            let all = catalog::boots(
+                &[(Target::Aarch64, Accel::Tcg)],
+                &[Kernel::Linux],
+                &scripts,
+                &suites,
+            );
+            let boots = select(all, &filters).into_iter().filter_map(|mut boot| {
+                narrow(&mut boot, &filters);
+                (boot.kind == BootKind::Image(catalog::Image::User)).then_some(boot)
+            });
+            let (headless, ordinary): (Vec<_>, Vec<_>) =
+                boots.partition(|boot| boot.variant.headless);
+            assert_eq!([headless.len(), ordinary.len()], [1, 1]);
+            assert_eq!(headless[0].only, [catalog::NO_SCREEN]);
+            assert!(ordinary[0]
+                .without
+                .iter()
+                .any(|name| name == catalog::NO_SCREEN));
         }
     }
 
