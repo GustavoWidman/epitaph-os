@@ -156,23 +156,31 @@ fn tallies_add_up_over_groups_and_cpus() {
     low.add(0, Kind::Private, 1);
     low.add(1, Kind::File, 1);
     low.add(1, Kind::Shared, 1);
-    low.add(2, Kind::Kernel, 3);
+    low.add(2, Kind::Stack, 5);
+    low.add(2, Kind::Table, 3);
+    low.add(2, Kind::Buffer, 4);
     top.add(2, Kind::File, 1);
     low.faulted(3);
     low.read(3);
     low.reclaimed(0, 9);
     // Freed on another CPU than it was first used on.
-    low.remove(3, Kind::Private);
+    low.remove(3, Kind::Private, 1);
+    low.remove(3, Kind::Buffer, 2);
     let (low, top) = (low.tally(), top.tally());
     assert_eq!((low.private, low.files, low.shared), (0, 1, 1));
     assert_eq!((top.private, top.files, top.shared), (0, 2, 1));
-    assert_eq!((low.kernel, top.kernel), (3, 3));
+    for tally in [&low, &top] {
+        assert_eq!((tally.stacks, tally.tables, tally.buffers), (5, 3, 2));
+    }
     assert_eq!((top.faults, top.major_faults, top.reclaimed), (1, 1, 9));
     let text = top.text();
     for line in [
         "anon 0",
         "file 12288",
-        "kernel 12288",
+        "kernel 40960",
+        "kernel_stack 20480",
+        "pagetables 12288",
+        "vmalloc 8192",
         "shmem 4096",
         "inactive_file 8192",
         "pgfault 1",
@@ -207,11 +215,14 @@ fn a_stock_holds_pages_of_one_account() {
 fn freed_pages_fill_the_stock_of_their_account_only() {
     let stock = Stock::new();
     for _ in 0..2 * BATCH {
-        assert_eq!(stock.put_back(1), None);
+        assert_eq!(stock.put_back(1, 1), None);
     }
-    assert_eq!(stock.put_back(1), Some((1, BATCH + 1)));
+    assert_eq!(stock.put_back(1, 1), Some((1, BATCH + 1)));
     assert_eq!(stock.get(), (1, BATCH));
-    assert_eq!(stock.put_back(2), Some((2, 1)));
+    assert_eq!(stock.put_back(2, 3), Some((2, 3)));
+    assert_eq!(stock.get(), (1, BATCH));
+    assert_eq!(stock.put_back(1, BATCH), None);
+    assert_eq!(stock.put_back(1, 100), Some((1, BATCH + 100)));
     assert_eq!(stock.get(), (1, BATCH));
 }
 
@@ -234,7 +245,7 @@ fn stocked_pages_are_not_lost() {
                         *group.lock().unwrap() += u64::from(BATCH);
                         give(stock.put(1, BATCH - 1));
                     }
-                    give(stock.put_back(1));
+                    give(stock.put_back(1, 1));
                 }
             });
         }
