@@ -14,6 +14,7 @@ extern crate alloc;
 
 mod control;
 pub mod cpu;
+pub mod cpuset;
 pub mod devices;
 mod file;
 pub mod memory;
@@ -125,6 +126,7 @@ struct Group<T> {
     /// Children whose `frozen` does not hold.
     thawed_children: u32,
     cpu: cpu::Settings,
+    cpuset: cpuset::Cpuset,
     memory: memory::Memory,
     pids: Pids,
     filters: [devices::Filters; devices::HOOKS],
@@ -159,6 +161,7 @@ impl<T: Clone> Tree<T> {
     fn insert(&mut self, handle: T, parent: Option<Id>, name: Vec<u8>, freezing: bool) -> Id {
         let id = self.next;
         self.next += 1;
+        let cpus = parent.map_or(1, |parent| self.cpus(parent));
         let group = Group {
             handle,
             parent,
@@ -180,6 +183,7 @@ impl<T: Clone> Tree<T> {
             frozen: freezing,
             thawed_children: 0,
             cpu: cpu::Settings::DEFAULT,
+            cpuset: cpuset::Cpuset::with(cpus),
             memory: memory::Memory::new(),
             pids: Pids::new(0),
             filters: Default::default(),

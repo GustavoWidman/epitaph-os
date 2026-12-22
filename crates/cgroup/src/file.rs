@@ -34,6 +34,13 @@ pub enum File {
     CpuStat,
     CpuWeight,
     CpuWeightNice,
+    CpusetCpus,
+    CpusetCpusEffective,
+    CpusetCpusExclusive,
+    CpusetCpusExclusiveEffective,
+    CpusetCpusPartition,
+    CpusetMems,
+    CpusetMemsEffective,
     IoPressure,
     MemoryCurrent,
     MemoryEvents,
@@ -61,7 +68,7 @@ pub enum File {
 impl File {
     /// Each with its name, by which they are in order, and its permission
     /// bits.
-    const NAMED: [(File, &'static str, u32); 39] = [
+    const NAMED: [(File, &'static str, u32); 46] = [
         (File::Controllers, "cgroup.controllers", 0o444),
         (File::Events, "cgroup.events", 0o444),
         (File::Freeze, "cgroup.freeze", 0o644),
@@ -79,6 +86,17 @@ impl File {
         (File::CpuStat, "cpu.stat", 0o444),
         (File::CpuWeight, "cpu.weight", 0o644),
         (File::CpuWeightNice, "cpu.weight.nice", 0o644),
+        (File::CpusetCpus, "cpuset.cpus", 0o644),
+        (File::CpusetCpusEffective, "cpuset.cpus.effective", 0o444),
+        (File::CpusetCpusExclusive, "cpuset.cpus.exclusive", 0o644),
+        (
+            File::CpusetCpusExclusiveEffective,
+            "cpuset.cpus.exclusive.effective",
+            0o444,
+        ),
+        (File::CpusetCpusPartition, "cpuset.cpus.partition", 0o644),
+        (File::CpusetMems, "cpuset.mems", 0o644),
+        (File::CpusetMemsEffective, "cpuset.mems.effective", 0o444),
         (File::IoPressure, "io.pressure", 0o644),
         (File::MemoryCurrent, "memory.current", 0o444),
         (File::MemoryEvents, "memory.events", 0o444),
@@ -126,6 +144,13 @@ impl File {
     pub fn controller(self) -> Controllers {
         match self {
             File::CpuMax | File::CpuWeight | File::CpuWeightNice => Controllers::CPU,
+            File::CpusetCpus
+            | File::CpusetCpusEffective
+            | File::CpusetCpusExclusive
+            | File::CpusetCpusExclusiveEffective
+            | File::CpusetCpusPartition
+            | File::CpusetMems
+            | File::CpusetMemsEffective => Controllers::CPUSET,
             File::MemoryCurrent
             | File::MemoryEvents
             | File::MemoryEventsLocal
@@ -166,8 +191,11 @@ impl File {
     /// Whether the root has the file. It has none about what can only be
     /// done to a part of the system.
     fn in_root(self) -> bool {
-        !matches!(self, File::Events | File::Freeze | File::Kill | File::Type)
-            && self.controller().is_empty()
+        match self {
+            File::Events | File::Freeze | File::Kill | File::Type => false,
+            File::CpusetCpusEffective | File::CpusetMemsEffective => true,
+            _ => self.controller().is_empty(),
+        }
     }
 }
 
@@ -184,6 +212,8 @@ pub enum Effect {
     Control(Controllers, Controllers),
     /// [`Tree::cpu`] says something else.
     Cpu,
+    /// [`Tree::cpus`] says something else.
+    Cpus,
     /// [`Tree::memory`] says something else.
     Memory,
     /// So many pages are to be taken back.
@@ -241,6 +271,13 @@ impl<T: Clone> Tree<T> {
             File::CpuMax => group.cpu.limit.line(),
             File::CpuWeight => format!("{}\n", group.cpu.weight()),
             File::CpuWeightNice => format!("{}\n", group.cpu.nice()),
+            File::CpusetCpus
+            | File::CpusetCpusEffective
+            | File::CpusetCpusExclusive
+            | File::CpusetCpusExclusiveEffective
+            | File::CpusetCpusPartition
+            | File::CpusetMems
+            | File::CpusetMemsEffective => self.read_cpuset(id, file),
             File::MemoryEvents => group.memory.events.text(),
             File::MemoryEventsLocal => group.memory.local_events.text(),
             File::MemoryHigh => memory::line(group.memory.settings.high),
@@ -323,6 +360,12 @@ impl<T: Clone> Tree<T> {
             File::CpuWeightNice => {
                 self.group_mut(id).cpu.set_nice(text)?;
                 return Ok(Effect::Cpu);
+            }
+            _ if file.controller() == Controllers::CPUSET => {
+                return Ok(match self.write_cpuset(id, file, text)? {
+                    true => Effect::Cpus,
+                    false => Effect::Nothing,
+                });
             }
             File::MemoryHigh => {
                 self.group_mut(id).memory.settings.high = memory::limit(text)?;

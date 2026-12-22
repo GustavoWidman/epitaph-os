@@ -11,6 +11,7 @@ use vfs::OpenFile;
 use super::{table, Pid, Process, Thread};
 use crate::{
     cgroup::{self, memory::Payer, Doer, Id, Members, ROOT},
+    percpu::CpuSet,
     process::signal,
     sched::{self, Task},
 };
@@ -193,6 +194,7 @@ impl Process {
         self.membership.group.store(id, Ordering::Release);
         self.membership.freeze(tree);
         self.place_all(&threads, tree, id);
+        self.grant_all(&threads, tree, id);
         self.membership.payer.set(cgroup::account(tree, id));
         tree.leave(from, members);
         tree.uncharge(from, charges);
@@ -214,6 +216,25 @@ impl Process {
         }
     }
 
+    /// Has the threads run on the CPUs that the hierarchy says now.
+    pub fn grant(&self, tree: &Tree) {
+        let threads = self.threads.lock();
+        // The group of one that has ended may be gone.
+        if !threads.is_empty() {
+            self.grant_all(&threads, tree, self.membership.group());
+        }
+    }
+
+    /// Has `threads`, all of the process, and its helpers run on the CPUs of
+    /// group `id`.
+    fn grant_all(&self, threads: &[Arc<Task>], tree: &Tree, id: Id) {
+        let cpus = cgroup::cpus(tree, id);
+        let helpers = self.helpers.lock();
+        for task in threads.iter().chain(&*helpers) {
+            sched::grant(task, cpus);
+        }
+    }
+
     /// Has the scheduler run `task`, which works for the threads, in their
     /// group. The group does not count it, so the task has to
     /// [leave](Process::remove_helper) before the last thread does.
@@ -221,7 +242,9 @@ impl Process {
         cgroup::with_tree(|tree| {
             let mut helpers = self.helpers.lock();
             helpers.push(task.clone());
-            sched::set_place(task, cgroup::place(tree, self.membership.group()));
+            let group = self.membership.group();
+            sched::set_place(task, cgroup::place(tree, group));
+            sched::grant(task, cgroup::cpus(tree, group));
         });
     }
 
@@ -326,14 +349,18 @@ impl Birthplace {
     pub(crate) fn add_thread(mut self, thread: &Thread, task: &Arc<Task>) {
         thread.process.with_place(|threads, place| {
             enter(threads, thread, task);
-            if let Some(tree) = place.tree {
-                sched::set_place(task, cgroup::place(tree, place.id));
-                let members = Members {
-                    threads: 1,
-                    ..Members::default()
-                };
-                self.settle(tree, place.id, members);
-            }
+            let Some(tree) = place.tree else {
+                // The process may have come here since the task was made.
+                sched::grant(task, CpuSet::ALL);
+                return;
+            };
+            sched::set_place(task, cgroup::place(tree, place.id));
+            sched::grant(task, cgroup::cpus(tree, place.id));
+            let members = Members {
+                threads: 1,
+                ..Members::default()
+            };
+            self.settle(tree, place.id, members);
         });
     }
 
@@ -351,6 +378,7 @@ impl Birthplace {
         let parent = thread.process();
         if self.into.is_none() && parent.membership.group() == ROOT {
             enter(&mut child.threads.lock(), thread, task);
+            sched::grant(task, CpuSet::ALL);
             child.publish_made_by(thread);
         } else {
             let killed = cgroup::with_tree(|tree| {
@@ -362,6 +390,12 @@ impl Birthplace {
                 child.membership.group.store(id, Ordering::Release);
                 child.membership.freeze(tree);
                 sched::set_place(task, cgroup::place(tree, id));
+                // The task has the CPUs of its maker when that began. Whoever
+                // changes those of the group does it and looks for its
+                // processes with the hierarchy locked, as it is here until
+                // the child can be found: so it did so before and these are
+                // the new ones, or it comes after and finds the child.
+                sched::grant(task, cgroup::cpus(tree, id));
                 child.membership.payer.set(cgroup::account(tree, id));
                 let members = Members {
                     processes: 1,

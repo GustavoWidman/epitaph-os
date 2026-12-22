@@ -730,7 +730,8 @@ fn set_worker_cpus(address: u64, len: u32) -> Result {
     let len = (len as usize).min(bytes.len());
     uaccess::copy_from_user(address, &mut bytes[..len])?;
     let cpus = CpuSet(u64::from_ne_bytes(bytes));
-    if cpus.intersect(crate::percpu::online()).is_empty() {
+    let granted = current().task().granted();
+    if cpus.intersect(crate::percpu::online()).is_empty() || cpus.intersect(granted) != cpus {
         return Err(Errno::EINVAL);
     }
     current().process().workers().set_cpus(cpus);

@@ -179,7 +179,8 @@ fn poller_for(params: &Params) -> Result<Option<(Arc<Poller>, bool)>> {
         false => CpuSet::ALL,
         true => {
             let cpu = params.sq_thread_cpu as usize;
-            if cpu >= MAX_CPUS || !percpu::online().contains(cpu) {
+            let allowed = sched::current().granted().intersect(percpu::online());
+            if cpu >= MAX_CPUS || !allowed.contains(cpu) {
                 return Err(Errno::EINVAL);
             }
             CpuSet(1 << cpu)
