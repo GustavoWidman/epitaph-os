@@ -1,0 +1,6 @@
+[Unit]
+ConditionPathExists=/nowhere
+
+[Service]
+Type=oneshot
+ExecStart=/bin/true

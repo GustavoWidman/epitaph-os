@@ -77,7 +77,7 @@ pub fn last() -> io::Result<()> {
 }
 
 /// What `systemctl` prints, unless it takes too long.
-fn systemctl(line: &str) -> io::Result<String> {
+pub fn systemctl(line: &str) -> io::Result<String> {
     let mut child = Command::new("systemctl")
         .args(line.split(' '))
         .stdout(Stdio::piped())
@@ -111,14 +111,14 @@ fn ticks() -> io::Result<u64> {
 }
 
 /// KiB of memory that the manager has.
-fn memory() -> io::Result<u64> {
+pub fn memory() -> io::Result<u64> {
     let text = fs::read_to_string("/proc/1/status")?;
     let line = text.lines().find_map(|line| line.strip_prefix("VmRSS:"));
     let number = line.and_then(|line| line.split_whitespace().next()?.parse().ok());
     number.ok_or_else(|| io::ErrorKind::InvalidData.into())
 }
 
-fn ensure(holds: bool, problem: impl FnOnce() -> String) -> io::Result<()> {
+pub fn ensure(holds: bool, problem: impl FnOnce() -> String) -> io::Result<()> {
     match holds {
         true => Ok(()),
         false => Err(io::Error::other(problem())),
