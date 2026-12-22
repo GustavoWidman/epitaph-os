@@ -825,6 +825,8 @@ The generation builder runs `tests/nixos/test_snippets.py` with the build platfo
 
 `nixos::home_manager` and `nixos-systemd::home_manager` check the Home Manager links against the generation, including recursive and executable files, backups, hook output, the SSH directory, profile and GC root. They run bat and check that its cache stays in place. On the compiled disk, `homeAfterBoot` defers creation of `.ssh/control` to the user's service. The compiled disk also compares its installation with a fresh activation by Home Manager's own driver and checks that login has no ordering dependency on the unit. `nixos::switch_home` and `nixos-systemd::switch_home` change the home through a NixOS specialisation and check the regular service invocation, the removed directory and the single hook run. `nixos::switch_home_back` and `nixos-systemd::switch_home_back` switch back to the booted generation and check that the hook ran again. Each switch runs the stock activation, so each gets its own time limit.
 
+`python3 nixos/test_restarts.py` evaluates the units of three machines twice, with the modules as they are and with a copy that has a comment more in every script and builder. It fails if a unit that a switch would restart has another store path. It builds nothing. It also pins the builder of the systemd package, which most units name.
+
 The activation crate tests that deferred entries run in plan order after changed hooks and run again with the same generation even when no hook runs. The NixOS build checks the diagnostics for unknown and modified entries, the regular service fallback, invalid deferrals and ordering conflicts. It also checks that a late mount cannot hide the home, current-generation link, profile or bat cache.
 
 ```sh
