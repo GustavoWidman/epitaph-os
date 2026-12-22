@@ -12,6 +12,7 @@ profile = ["translate/profile"]
 
 [dependencies]
 abi = { path = "../../crates/abi" }
+order = { path = "../../crates/order" }
 translate = { path = "../../crates/translate" }
 epitaph = { path = "../epitaph" }
 

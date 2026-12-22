@@ -23,6 +23,7 @@ use core::{
     ptr,
     sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
+use order::store_first;
 use translate::{tiered_unit, Arch, Exit, Features, Link, State, Tier, Unit};
 
 static START: AtomicUsize = AtomicUsize::new(0);
@@ -449,7 +450,7 @@ impl Drop for Active<'_> {
 impl Active<'_> {
     fn lookup(&self, pc: u64, table: &Table) -> Option<usize> {
         let epoch = EPOCH.load(Ordering::SeqCst);
-        self.0.store(epoch, Ordering::SeqCst);
+        store_first(self.0, epoch);
         // A collector that missed the announcement must have advanced
         // the epoch before this check. No pointer has been read yet.
         if EPOCH.load(Ordering::SeqCst) != epoch {
@@ -466,7 +467,7 @@ impl Active<'_> {
                 }
                 let slot = &table[(pc as usize >> 2) % SLOTS];
                 slot[0].store(pc, Ordering::Relaxed);
-                slot[1].store(text.entry() as u64, Ordering::SeqCst);
+                store_first(&slot[1], text.entry() as u64);
                 // Either the writer sees and clears this entry, or we
                 // see the retirement and clear the racing publication.
                 if !text.live.load(Ordering::SeqCst) {
