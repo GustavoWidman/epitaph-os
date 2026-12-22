@@ -483,7 +483,7 @@ impl<F: Files> Manager<F> {
         let per_source = self.socket(unit).max_connections_per_source;
         let state = self.socket_state(unit);
         let open = state.connections;
-        if limit > 0 && open >= limit {
+        if open >= limit {
             return Some(format!(
                 "Too many incoming connections ({open}), dropping connection."
             ));

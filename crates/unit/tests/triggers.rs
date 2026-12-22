@@ -3,7 +3,8 @@
 mod common;
 
 use common::world::World;
-use unit::config::JobMode;
+use common::Tree;
+use unit::config::{JobMode, Load};
 use unit::manager::{Event, JobResult, Request};
 use unit::value::{Exit, SEC};
 
@@ -867,4 +868,13 @@ fn a_calendar_timer_follows_a_clock_that_is_set() {
     world.event(Event::ClockSet);
     world.pass(1.0);
     assert_eq!(world.started.len(), 3);
+}
+
+#[test]
+fn a_socket_that_allows_no_connection_is_refused() {
+    for accept in ["", "\nAccept=yes"] {
+        let text = socket(&format!("ListenStream=/run/a\nMaxConnections=0{accept}"));
+        let load = Tree::units(&[("a.socket", &text)]).load("a.socket").load;
+        assert!(matches!(load, Load::Bad(_)), "{load:?}");
+    }
 }
