@@ -397,9 +397,12 @@ impl<F: Files> Manager<F> {
                         // A runtime may stop one after its last process left.
                         // Loading it here would put the collected name back
                         // in GetUnit and ListUnits as a missing unit.
-                        if method == "ResetFailedUnit"
-                            || (method == "StopUnit" && name.kind() == Kind::Scope)
-                        {
+                        let known_only = match method {
+                            "KillUnit" | "ResetFailedUnit" | "UnrefUnit" => true,
+                            "StopUnit" => name.kind() == Kind::Scope,
+                            _ => false,
+                        };
+                        if known_only {
                             self.loaded(&name)?;
                         }
                         let op = method.strip_suffix("Unit").ok_or_else(unknown)?;
@@ -472,7 +475,7 @@ impl<F: Files> Manager<F> {
 
     fn loaded(&self, name: &Name) -> Result<UnitId, Failure> {
         self.find(name)
-            .ok_or_else(|| (Error::NoSuchUnit, format!("Unit {name} not loaded.")))
+            .ok_or_else(|| refused(Refusal::NotLoaded(name.clone())))
     }
 
     fn bus_name(&self, caller: &Caller<'_, F>, name: &str, method: &str) -> Result<Name, Failure> {

@@ -154,6 +154,7 @@ impl<F: Files> Manager<F> {
     ) {
         let mut waiting = false;
         for name in names {
+            let before = self.actions.len();
             let unit = self.unit(name);
             let planned = match client {
                 Some(_) => self.allow(unit, request, mode),
@@ -178,6 +179,7 @@ impl<F: Files> Manager<F> {
                             problem: problem.to_string(),
                         });
                     }
+                    self.suspect_new(before);
                 }
             }
         }
@@ -207,7 +209,7 @@ impl<F: Files> Manager<F> {
             && self.active(unit) == Active::Inactive
             && matches!(self.units[unit].unit.load, Load::NotFound | Load::Bad(_))
         {
-            return Err(Refusal::NoSuchUnit(name.clone()));
+            return Err(Refusal::NotLoaded(name.clone()));
         }
         if mode == JobMode::Isolate && request != Request::Start {
             return Err(Refusal::InvalidArgs("Isolate is only valid for start."));

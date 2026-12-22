@@ -867,7 +867,11 @@ impl<F: Files> Manager<F> {
                 name,
                 mode,
             } => {
+                let before = self.actions.len();
                 let result = self.queue_job(client, request, &name, mode);
+                if result.is_err() {
+                    self.suspect_new(before);
+                }
                 self.job_reply(client, result);
             }
             Event::StartTransient {
