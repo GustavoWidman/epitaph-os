@@ -238,6 +238,8 @@ impl Heap {
         if next.is_null() {
             cache.remove(slab);
         }
+        #[cfg(feature = "ktest")]
+        OBJECTS[class].fetch_add(1, Ordering::Relaxed);
         object.cast()
     }
 
@@ -257,6 +259,8 @@ impl Heap {
         unsafe { ptr.cast::<FreeObject>().write(FreeObject { next }) };
         let objects = info.objects() - 1;
         info.set_slab(steps_into(slab, ptr.cast()), objects);
+        #[cfg(feature = "ktest")]
+        OBJECTS[class].fetch_sub(1, Ordering::Relaxed);
 
         if objects == 0 {
             if !next.is_null() {
@@ -277,15 +281,29 @@ impl Heap {
 #[cfg(feature = "ktest")]
 static PAGES: [AtomicI64; SIZE_CLASSES.len()] = [const { AtomicI64::new(0) }; SIZE_CLASSES.len()];
 
-/// The size of the objects of each class and the pages of its slabs.
+/// How many objects of each class are in use or in the cache of a CPU.
 #[cfg(feature = "ktest")]
-pub(crate) type Slabs = [(usize, u64); SIZE_CLASSES.len()];
+static OBJECTS: [AtomicI64; SIZE_CLASSES.len()] = [const { AtomicI64::new(0) }; SIZE_CLASSES.len()];
 
 #[cfg(feature = "ktest")]
-pub(crate) fn slabs() -> Slabs {
-    core::array::from_fn(|class| {
-        let pages = PAGES[class].load(Ordering::Relaxed);
-        (SIZE_CLASSES[class], u64::try_from(pages).unwrap_or(0))
+pub(crate) const SLAB_SIZES: usize = SIZE_CLASSES.len();
+
+/// What the slabs of a class have.
+#[cfg(feature = "ktest")]
+#[derive(Clone, Copy)]
+pub(crate) struct Slabs {
+    /// Of one object, in bytes.
+    pub size: usize,
+    pub pages: i64,
+    pub objects: i64,
+}
+
+#[cfg(feature = "ktest")]
+pub(crate) fn slabs() -> [Slabs; SLAB_SIZES] {
+    core::array::from_fn(|class| Slabs {
+        size: SIZE_CLASSES[class],
+        pages: PAGES[class].load(Ordering::Relaxed),
+        objects: OBJECTS[class].load(Ordering::Relaxed),
     })
 }
 
