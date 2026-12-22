@@ -1,0 +1,86 @@
+name: release
+
+# A version tag gets a release with what an installed machine takes, for each
+# architecture. nixos/installed/release.json names the release that machines
+# use, by the hashes that the summary of the last job shows.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+
+defaults:
+  run:
+    # The profile alone sends Nix to the registry for another copy of
+    # nixpkgs just to find bash.
+    shell: nix develop --inputs-from . /tmp/shell --command bash -euo pipefail {0}
+
+jobs:
+  build:
+    name: ${{ matrix.arch }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        arch: [x86_64, aarch64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with:
+          cache: release
+      - name: Require the version that the tag names
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          test "$GITHUB_REF_NAME" = "v$version"
+      - name: Build the package
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          cargo xtask package "$ARCH" package
+          mkdir dist
+          tar --create --sort=name --owner=0 --group=0 --numeric-owner --mtime=@1 \
+            --directory package . | gzip --no-name > "dist/epitaph-$ARCH.tar.gz"
+          cd dist
+          sha256sum "epitaph-$ARCH.tar.gz" > "epitaph-$ARCH.tar.gz.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.arch }}
+          path: dist/
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Fetch the packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download "$GITHUB_RUN_ID" --pattern 'release-*' --dir dist
+      - name: Publish them
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && for sum in */*.sha256; do (cd "${sum%/*}" && sha256sum --check "${sum##*/}"); done)
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
+            --generate-notes dist/*/*
+      - name: Show the release.json of this version
+        run: |
+          hash() { echo "sha256-$(openssl dgst -sha256 -binary "dist/release-$1/epitaph-$1.tar.gz" | base64)"; }
+          {
+            echo '```json'
+            jq --null-input --arg version "${GITHUB_REF_NAME#v}" \
+              --arg x86_64 "$(hash x86_64)" --arg aarch64 "$(hash aarch64)" \
+              '{$version, hashes: {$x86_64, $aarch64}}'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
