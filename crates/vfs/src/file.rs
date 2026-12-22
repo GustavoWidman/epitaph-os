@@ -646,6 +646,19 @@ fn read_bounced(
     Ok(done)
 }
 
+/// Puts the pieces that `read` hands over into `buf`, one behind the other.
+fn read_pieces(
+    buf: &mut [u8],
+    read: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<usize>) -> Result<usize>,
+) -> Result<usize> {
+    let mut done = 0;
+    read(&mut |piece| {
+        buf[done..done + piece.len()].copy_from_slice(piece);
+        done += piece.len();
+        Ok(piece.len())
+    })
+}
+
 // Opening and closing a file can happen on different CPUs. Only the sum
 // of the counters is a count of open descriptions.
 const SHARDS: usize = 64;
@@ -666,11 +679,8 @@ impl OpenFile {
         if self.direct_alignment().is_none() {
             return ops.read_at(offset, buf);
         }
-        ops.start_direct_read(offset, buf.len())?
-            .finish(&mut |bytes| {
-                buf[..bytes.len()].copy_from_slice(bytes);
-                Ok(bytes.len())
-            })
+        let started = ops.start_direct_read(offset, buf.len())?;
+        read_pieces(buf, |sink| started.finish(sink))
     }
 
     fn write_device(
@@ -1156,12 +1166,10 @@ impl OpenFile {
             Io::Inode(_) => {
                 let inode = self.data_inode()?;
                 let offset = self.offset.hold();
-                let read = match self.direct(inode, offset.get(), buf.len())? {
-                    true => inode.read_direct(offset.get(), buf.len(), &mut |piece| {
-                        buf[..piece.len()].copy_from_slice(piece);
-                        Ok(piece.len())
-                    })?,
-                    false => inode.read_at(offset.get(), buf)?,
+                let (at, len) = (offset.get(), buf.len());
+                let read = match self.direct(inode, at, len)? {
+                    true => read_pieces(buf, |sink| inode.read_direct(at, len, sink))?,
+                    false => inode.read_at(at, buf)?,
                 };
                 offset.advance(read);
                 Ok(read)
