@@ -1,6 +1,7 @@
 //! Cairn on a block device: the `cairn` crate behind the VFS's inodes.
 //!
-//! The crate keeps the tree of a volume in memory and has no locks, so every
+//! The crate keeps the tree of a volume in memory, of which all trees
+//! together get a quarter at most, and has no locks, so every
 //! change takes the volume's lock and none waits for the disk under it, but
 //! for a checkpoint. Who writes data waits before that for the disk to catch
 //! up. Reading takes the lock shared, for as long as it takes
@@ -109,6 +110,7 @@ fn errno(err: Error) -> Errno {
         Error::Exists => Errno::EEXIST,
         Error::Invalid => Errno::EINVAL,
         Error::TooLarge => Errno::EFBIG,
+        Error::Memory => Errno::ENOMEM,
         Error::NotEmpty => Errno::ENOTEMPTY,
     }
 }
@@ -938,7 +940,8 @@ fn open(device: &Arc<BlockDevice>, read_only: bool) -> Result<Volume<Disk>, Errn
         );
         return Err(Errno::EINVAL);
     }
-    let mut volume = Volume::mount(Disk(Writes::new(device.clone()))).map_err(|err| {
+    let disk = Disk(Writes::new(device.clone()));
+    let mut volume = Volume::mount_within(disk, volume::memory_to_mount()).map_err(|err| {
         log!(
             Error,
             "Epitaph cairn: cannot mount {}: {err:?}",

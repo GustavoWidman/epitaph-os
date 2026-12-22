@@ -879,6 +879,55 @@ fn a_mount_for_writing_flushes_first() -> Result<()> {
     Ok(())
 }
 
+/// A volume whose tree has all the memory it may take is full, but what frees
+/// some or needs no more goes on. A mount stops before it has read it all.
+#[test]
+fn a_tree_takes_no_more_memory_than_it_may() -> Result<()> {
+    const MOST: usize = 4 << 20;
+    let mut fs = format_disk(Disk::default())?;
+    let old = fs.file(ROOT, b"old", &[1; 100_000])?;
+    fs.most_memory = MOST;
+    let mut count = 0;
+    let error = loop {
+        match fs.file(ROOT, format!("{count}").as_bytes(), &[2; 1000]) {
+            Ok(_) => count += 1,
+            Err(err) => break err,
+        }
+    };
+    assert_eq!(error, Error::Full);
+    assert!((MOST / 3000..MOST / 1500).contains(&count), "{count} files");
+    assert!((MOST - 4096..MOST + 4096).contains(&fs.memory()));
+    assert_eq!(fs.usage().available, 0);
+    assert!(!fs.fits(Promise { blocks: 1, rows: 1 }));
+    assert!(!fs.make_room(Promise::default())?);
+    let grown = fs.attribute(old, b"user.a").map(<[u8]>::len);
+    assert_eq!(grown, Err(Error::Missing));
+    assert_eq!(
+        fs.set_attribute(old, b"user.a", Some(b"value")),
+        Err(Error::Full)
+    );
+    fs.write(old, 0, &[3; 100_000])?;
+    fs.checkpoint()?;
+
+    let mut disk = fs.disk;
+    disk.reads = 0;
+    let small = Volume::mount_within(disk.clone(), MOST / 2);
+    assert!(matches!(small, Err(Error::Memory)));
+    let mut fs = Volume::mount_within(disk, 2 * MOST)?;
+    fs.most_memory = MOST;
+    let memory = fs.memory();
+    for i in 0..count {
+        fs.remove(ROOT, format!("{i}").as_bytes())?;
+    }
+    fs.checkpoint()?;
+    assert!(fs.memory() < 1 << 14, "{} of {memory} left", fs.memory());
+    fs.file(ROOT, b"new", &[4; 1000])?;
+    let kept = fs.memory();
+    fs.checkpoint()?;
+    assert_eq!(mount(fs.disk)?.memory(), kept);
+    Ok(())
+}
+
 #[test]
 fn a_superblock_says_which_volume_it_is() -> Result<()> {
     let label = [b'x'; LABEL];

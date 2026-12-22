@@ -27,6 +27,16 @@ const READ: usize = 64;
 pub(super) const SPLIT: usize = (NODE - HEADER - LARGEST) / 2 - LARGEST;
 const LARGEST: usize = ITEM_HEADER + MAX_VALUE;
 
+/// The memory that a leaf with `items` items of `bytes` bytes takes, by an
+/// allocator that rounds sizes up to the next quarter of a power of two. The
+/// rest is what the maps have for each item and leaf at the fill they
+/// usually have.
+fn memory(items: usize, bytes: usize) -> usize {
+    items * ITEM_MEMORY + bytes / 4 * 5 + 1024
+}
+/// See [`memory`].
+pub(super) const ITEM_MEMORY: usize = 152;
+
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(super) struct Key(pub u64, pub u8, pub u64);
 
@@ -75,9 +85,17 @@ pub(super) struct Leaf {
     saved: Option<Pointer>,
 }
 
+impl Leaf {
+    fn memory(&self) -> usize {
+        memory(self.items.len(), self.bytes)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Tree {
     leaves: BTreeMap<Key, Leaf>,
+    /// About how much memory all leaves take.
+    memory: usize,
     obsolete: Vec<u32>,
     /// Leaves that the next checkpoint writes.
     changed: usize,
@@ -137,6 +155,10 @@ impl Tree {
         let first = self.changed + added + Self::above(leaves);
         let second = spare.min(leaves + 1) + Self::above(leaves + 1);
         (first + second).saturating_sub(self.obsolete.len())
+    }
+
+    pub fn memory(&self) -> usize {
+        self.memory
     }
 
     pub fn is_changed(&self) -> bool {
@@ -201,8 +223,10 @@ impl Tree {
         let changed = &mut self.changed;
         let leaf = self.leaves.entry(low).or_insert_with(|| {
             *changed += 1;
+            self.memory += Leaf::default().memory();
             Leaf::default()
         });
+        self.memory -= leaf.memory();
         if let Some(ptr) = leaf.saved.take() {
             self.obsolete.push(ptr.0);
             self.changed += 1;
@@ -216,7 +240,9 @@ impl Tree {
             leaf.bytes += ITEM_HEADER + v.len();
             leaf.items.insert(key, v);
         }
+        self.memory += leaf.memory();
         if leaf.items.is_empty() && low != Key::default() {
+            self.memory -= leaf.memory();
             self.leaves.remove(&low);
             self.changed -= 1;
         } else if leaf.bytes + HEADER > NODE {
@@ -237,7 +263,9 @@ impl Tree {
                 bytes: leaf.bytes - left,
                 saved: None,
             };
+            self.memory -= memory(leaf.items.len() + right.items.len(), leaf.bytes);
             leaf.bytes = left;
+            self.memory += leaf.memory() + right.memory();
             self.leaves.insert(split, right);
             self.changed += 1;
         }
@@ -258,8 +286,9 @@ impl Tree {
         if self.leaves.len() < 2 || !self.has_empty_first() {
             return;
         }
-        if let Some(ptr) = self.leaves.remove(&first).and_then(|leaf| leaf.saved) {
-            self.obsolete.push(ptr.0);
+        if let Some(gone) = self.leaves.remove(&first) {
+            self.memory -= gone.memory();
+            self.obsolete.extend(gone.saved.map(|ptr| ptr.0));
         }
         // Its node can stay, which does not say where its range starts.
         if let Some((_, next)) = self.leaves.pop_first() {
@@ -301,8 +330,10 @@ impl Tree {
             };
             let mut gone = self.leaves.remove(&from).unwrap();
             let leaf = self.leaves.get_mut(&into).unwrap();
+            self.memory -= gone.memory() + leaf.memory();
             leaf.items.append(&mut gone.items);
             leaf.bytes += gone.bytes;
+            self.memory += leaf.memory();
             for ptr in [leaf.saved.take(), gone.saved].into_iter().flatten() {
                 self.obsolete.push(ptr.0);
             }
@@ -362,7 +393,14 @@ impl Tree {
     }
 
     /// Reads all nodes, [`READ`] of them at once where a level has so many.
-    pub fn load(&mut self, disk: &mut impl Device, space: &Space, root: Pointer) -> Result<()> {
+    /// Stops with [`Error::Memory`] when the leaves take more than `most`.
+    pub fn load(
+        &mut self,
+        disk: &mut impl Device,
+        space: &Space,
+        root: Pointer,
+        most: usize,
+    ) -> Result<()> {
         let mut todo = vec![(root, Key::default(), None, None)];
         let mut seen = alloc::collections::BTreeSet::new();
         let mut bytes = vec![0; READ * NODE];
@@ -381,6 +419,10 @@ impl Tree {
             for ((ptr, low, high, expected), (_, node)) in nodes.into_iter().zip(&places) {
                 match parse(node, ptr, low, high, expected, disk.blocks())? {
                     Node::Leaf(leaf) => {
+                        self.memory += leaf.memory();
+                        if self.memory > most {
+                            return Err(Error::Memory);
+                        }
                         if self.leaves.insert(low, leaf).is_some() {
                             return Err(Error::Corrupt);
                         }

@@ -341,6 +341,15 @@ impl Promise {
         self.rows.saturating_add(blocks)
     }
 
+    /// How much memory the items take that it becomes. A row can be a whole
+    /// file that is an item, or else has an extent for each block at most.
+    fn memory(self) -> usize {
+        let item = tree::ITEM_MEMORY + BLOCK / 4 * 5;
+        let extent = tree::ITEM_MEMORY + data::EXTENT_ITEM * 2;
+        let rows = self.rows.saturating_mul(item);
+        rows.saturating_add(self.blocks.saturating_mul(extent))
+    }
+
     /// Both together.
     pub fn and(self, other: Self) -> Self {
         Self {
@@ -502,6 +511,10 @@ pub struct Volume<D> {
     /// What the caller has promised to store and has not yet. Changes that
     /// need its room fail with [`Error::Full`].
     pub promised: Promise,
+    /// How much memory the tree may take, which stays in memory as a whole.
+    /// Changes that make it larger fail with [`Error::Full`] beyond that. One
+    /// that others were promised never does.
+    pub most_memory: usize,
     /// The time of the changes to come, in nanoseconds since 1970.
     pub now: i64,
 }
@@ -530,6 +543,7 @@ impl<D: Device> Volume<D> {
             label: [0; LABEL],
             secret: [0; 16],
             promised: Promise::default(),
+            most_memory: usize::MAX,
             now: 0,
         })
     }
@@ -602,6 +616,7 @@ impl<D: Device> Volume<D> {
         let free = self.space.unused() as usize;
         // Without a checkpoint to come, places do not become more.
         let full = self.space.unused() == self.space.free() && self.space.places() < keep;
+        let full = full || !self.has_memory(Promise::default());
         let kept = tree::NODE_BLOCKS as usize * keep as usize;
         Usage {
             total: self.space.total() as usize,
@@ -641,7 +656,13 @@ impl<D: Device> Volume<D> {
         }
     }
 
-    pub fn mount(mut disk: D) -> Result<Self> {
+    pub fn mount(disk: D) -> Result<Self> {
+        Self::mount_within(disk, usize::MAX)
+    }
+
+    /// Mounts a volume whose tree takes no more memory than
+    /// [`most_memory`](Self::most_memory), or fails with [`Error::Memory`].
+    pub fn mount_within(mut disk: D, most_memory: usize) -> Result<Self> {
         let (slot, is_double, header) = Self::superblock(&mut disk)?;
         let mut fs = Self::empty(disk)?;
         fs.generation = header.generation;
@@ -654,7 +675,9 @@ impl<D: Device> Volume<D> {
         fs.label = header.label;
         fs.secret = header.secret;
         fs.space.load(&mut fs.disk, &mut &header.space[..])?;
-        fs.tree.load(&mut fs.disk, &fs.space, header.root)?;
+        fs.most_memory = most_memory;
+        fs.tree
+            .load(&mut fs.disk, &fs.space, header.root, most_memory)?;
         fs.replay()?;
         Ok(fs)
     }
@@ -727,12 +750,22 @@ impl<D: Device> Volume<D> {
         }
     }
 
+    /// About how much memory the tree takes.
+    pub fn memory(&self) -> usize {
+        self.tree.memory()
+    }
+
+    fn has_memory(&self, promised: Promise) -> bool {
+        self.memory().saturating_add(promised.memory()) <= self.most_memory
+    }
+
     /// The places for nodes that a change with these `needs` keeps, if there
     /// is room for it.
     fn finds(&self, needs: &Needs) -> Option<u32> {
         let blocks = needs.blocks.saturating_add(needs.promised.blocks());
         let keep = self.nodes(needs);
         let is_room = self.space.places() >= keep && self.space.room(keep) as usize >= blocks;
+        let is_room = is_room && (!needs.grows || self.has_memory(needs.promised));
         is_room.then_some(keep)
     }
 
@@ -771,6 +804,9 @@ impl<D: Device> Volume<D> {
             if self.space.is_holding() {
                 self.settle_discards();
                 continue;
+            }
+            if needs.grows && !self.has_memory(needs.promised) {
+                return Err(Error::Full);
             }
             let better = self.space.unused() - self.space.free() != 0 || self.tree.is_changed();
             if saved || !better || (self.space.unused() as usize) < blocks {
@@ -1030,7 +1066,8 @@ pub mod fuzz {
     ) -> Result<()> {
         let space = Space::new(disk.blocks())?;
         let mut tree = Tree::default();
-        tree.load(disk, &space, Pointer(root_block, root_sum, root_generation))
+        let root = Pointer(root_block, root_sum, root_generation);
+        tree.load(disk, &space, root, usize::MAX)
     }
 
     pub fn parse_log_changes(body: &[u8]) -> Result<()> {
