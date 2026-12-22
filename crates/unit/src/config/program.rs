@@ -969,9 +969,17 @@ impl Program {
                     | Step::ReadFields(..)
                     | Step::Process(..)
                     | Step::Processes(_)
-                    | Step::While(..)
-                    | Step::Tables(_)
-                    | Step::Function(_) => Some(true),
+                    | Step::Tables(_) => Some(true),
+                    // An exit in there ends the script, and not a return.
+                    Step::Function(body) => {
+                        endings(body, ran)?;
+                        Some(true)
+                    }
+                    Step::While(_, cond, body) => {
+                        endings(cond, true)?;
+                        endings(body, true)?;
+                        Some(true)
+                    }
                     Step::Redirect(_, _, _, body) | Step::Environment(_, body) => {
                         Some(ran).max(endings(body, ran)?)
                     }
@@ -1308,6 +1316,18 @@ mod tests {
             (
                 r#"[["capture","@1",[]],["exec","/nix/store/x",["x"]]]"#,
                 false,
+            ),
+            (
+                r#"[["function",[["run","/nix/store/x",["x"]],["exit",0]]],["exec","/nix/store/x",["x"]]]"#,
+                true,
+            ),
+            (
+                r#"[["function",[["run","/nix/store/x",["x"]],["return",0]]],["exec","/nix/store/x",["x"]]]"#,
+                false,
+            ),
+            (
+                r#"[["while",[["status",0]],[["run","/nix/store/x",["x"]],["exit",0]]],["exec","/nix/store/x",["x"]]]"#,
+                true,
             ),
             (
                 r#"[["||",[["try","/nix/store/x",["x"]]],[["exec","/nix/store/x",["x"]]]]]"#,
