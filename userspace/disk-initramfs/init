@@ -17,7 +17,12 @@ abort() {
 # The device root= names; nothing while no disk matches.
 device() {
     case $root in
-    PARTUUID=*) readlink -f "/dev/disk/by-partuuid/${root#*=}" ;;
+    PARTUUID=*)
+        # Without the link, readlink prints the path of the link itself, which
+        # may be there a moment later.
+        link=/dev/disk/by-partuuid/${root#*=}
+        [ ! -L "$link" ] || readlink -f "$link"
+        ;;
     UUID=* | LABEL=*) findfs "$root" 2>/dev/null ;;
     *) echo "$root" ;;
     esac
