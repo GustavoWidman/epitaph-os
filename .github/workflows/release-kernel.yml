@@ -1,0 +1,59 @@
+name: release kernel
+
+# The kernel of a release has neither the debug assertions nor the overflow
+# checks of the one that check.yml boots. This one runs the tests after a merge.
+on:
+  push:
+    branches: [main]
+    paths: [Cargo.lock, Cargo.toml, crates/**, flake.lock, flake.nix, userspace/**]
+  workflow_dispatch:
+
+concurrency:
+  group: release-kernel-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  # Enough to name the functions and lines of a backtrace, and a third less to
+  # compile.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+defaults:
+  run:
+    # The profile alone sends Nix to the registry for another copy of
+    # nixpkgs just to find bash.
+    shell: nix develop --inputs-from . /tmp/shell --command bash -euo pipefail {0}
+
+jobs:
+  boot:
+    name: Release kernel for x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with:
+          cache: release-kernel
+      - name: Boot the user and disk tests
+        timeout-minutes: 11
+        env:
+          EPITAPH_TIMEOUT_SCALE: "2"
+          EPITAPH_SHARED_HOST: "1"
+        run: >-
+          cargo xtask test user disk --arch x86_64 --kernel epitaph --release
+          --json build/test-results.json
+      - name: Keep the boot logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-kernel-logs
+          path: |
+            build/test-logs/
+            build/test-results.json
+          if-no-files-found: ignore
+      - uses: ./.github/actions/save
+        with:
+          cache: release-kernel

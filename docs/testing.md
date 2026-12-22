@@ -888,7 +888,7 @@ nix develop -c cargo xtask test nixos-installed nixos-installed-leave --kernel e
 
 In both boots the host asks the machine's sshd for its greeting several times a second. It prints when the first answer came and the longest silence, which has a limit. After a boot that fails it also prints and limits the time to the reset and until NixOS answers.
 
-`tests/nixos/installed.nix` has the generations and `tests/nixos/installed.sh` the steps, which run on both systems and check what started, what the other system left and what a switch changed. `crates/xtask/src/test/installed.rs` has the order of the boots. After each one the host checks the root with `e2fsck -fn`, on a copy whose journal was replayed if the boot crashed. The build also checks that a generation does not evaluate if its half for Epitaph does not.
+`tests/nixos/installed.nix` has the generations and `tests/nixos/installed.sh` the steps, which run on both systems and check what started, what the other system left and what a switch changed. `crates/xtask/src/test/installed.rs` has the order of the boots. After each one the host checks the root with `e2fsck -fn`, on a copy whose journal was replayed if the boot crashed. The build also checks that a generation does not evaluate if its half for Epitaph does not. `EPITAPH_PACKAGE=DIR` has the machine run a package that is there already, as `cargo xtask package ARCH DIR` makes it, instead of one built for the test.
 
 ### A server test
 
@@ -1053,6 +1053,8 @@ nix develop -c cargo xtask lint    # the format, clippy on every target and feat
 | `Rust targets` | The `rust` boot on Epitaph for both architectures. The job builds the toolchain once and runs alongside the other QEMU jobs. |
 | `host tests`, `qemu tests` | Nothing: they pass when the jobs above did, and are what the branch rules ask for |
 
-No job may take more than 15 minutes, which its `timeout-minutes` enforces, and the whole should take about five. `.github/workflows/reference.yml` runs the `aarch64` suite on Linux after a merge that touches the tests, and builds the flake's package `epitaph` from source.
+No job may take more than 15 minutes, which its `timeout-minutes` enforces, and the whole should take about five. `.github/workflows/reference.yml` runs the `aarch64` suite on Linux after a merge that touches the tests, and builds the flake's package `epitaph` from source. `.github/workflows/release-kernel.yml` boots the `user` and `disk` tests on `x86_64` with the kernel of a release after a merge that touches code.
+
+`.github/workflows/release.yml` starts with a tag `v*` that names the version in `Cargo.toml`. It refuses a commit that is not on `main` or for which `check` has not passed there. It then builds the package for both architectures, has the machine of `boot::nixos-installed` run each of them, and publishes them if both get through. `EPITAPH_PACKAGE` below [the installed machine](#the-installed-machine) does the same by hand.
 
 `.github/actions/setup` installs Nix, enters `devShells.ci` or, for the unit tests, `devShells.ci-unit`, which hold less than the shell for work, and restores two caches. One holds what cache.nixos.org has not of the shell, of the NixOS systems and of liburing's tests, as a binary cache in a directory, keyed by the files they are built from. The other holds the crates each job built in its last run on `main`, where every run builds them from nothing. cargo takes a file that is newer than a build for a changed one, and a checkout makes every file new, so `sources` dates the files that are what they were for that build back to before it. `.github/actions/save` keeps both. `workflow_dispatch` keeps builds for the branch it runs on too.

@@ -1,7 +1,8 @@
 name: release
 
-# A version tag gets a release with what an installed machine takes, for each
-# architecture. nixos/installed/release.json names the release that machines
+# A version tag on a checked commit of `main` gets a release with what an
+# installed machine takes, for each architecture, once such a machine has run
+# with it. nixos/installed/release.json names the release that machines
 # use, by the hashes that the summary of the last job shows.
 on:
   push:
@@ -20,8 +21,26 @@ defaults:
     shell: nix develop --inputs-from . /tmp/shell --command bash -euo pipefail {0}
 
 jobs:
+  commit:
+    name: A checked commit of main
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Require a commit of main that passed its checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/release-commit.sh "$GITHUB_REPOSITORY" "$(git rev-parse HEAD)"
+
   build:
     name: ${{ matrix.arch }}
+    needs: commit
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -51,8 +70,56 @@ jobs:
           name: release-${{ matrix.arch }}
           path: dist/
 
-  publish:
+  # The archives themselves, on the machine that `nixos-installed` of check.yml
+  # takes through its life with a kernel for debugging.
+  boot:
+    name: Installed on ${{ matrix.arch }}
     needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      actions: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            scale: 2
+          # Emulated, and so many times slower.
+          - arch: aarch64
+            scale: 6
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with:
+          cache: release
+      - name: Fetch the package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --name "release-$ARCH" --dir dist
+          (cd dist && sha256sum --check "epitaph-$ARCH.tar.gz.sha256")
+          mkdir package
+          tar --extract --gzip --file "dist/epitaph-$ARCH.tar.gz" --directory package
+      - name: Take an installed machine through its life
+        timeout-minutes: 50
+        env:
+          EPITAPH_PACKAGE: package
+          EPITAPH_TIMEOUT_SCALE: ${{ matrix.scale }}
+          EPITAPH_SHARED_HOST: "1"
+        run: cargo xtask test nixos-installed nixos-installed-leave --arch ${{ matrix.arch }} --kernel epitaph
+      - name: Keep the boot logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installed-logs-${{ matrix.arch }}
+          path: build/test-logs/
+          if-no-files-found: ignore
+
+  publish:
+    needs: boot
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
