@@ -145,6 +145,13 @@ fn outlives(memory: &Memory) {
     expect(read(&file, 1, memory.private), Ok(b"a".to_vec()), "a child");
     let own = std::fs::read_link("/proc/self/exe").ok();
     let _ = sys::write_all(write_end, &[1]);
+    let gone = loop {
+        match read(&file, 1, memory.private) {
+            Ok(there) if there == b"a" => std::thread::yield_now(),
+            other => break other,
+        }
+    };
+    expect(gone, Ok(vec![]), "the memory of a program that goes");
     let runs = || {
         let line = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
         line.ends_with(b"pause\0") && std::fs::read_link(format!("/proc/{pid}/exe")).ok() == own

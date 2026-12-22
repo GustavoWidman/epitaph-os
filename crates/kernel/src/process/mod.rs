@@ -1260,6 +1260,11 @@ impl Mm {
         (resolved, space.take_missing())
     }
 
+    /// Whether a thread runs in it. After the last one its mappings go.
+    pub fn has_threads(&self) -> bool {
+        self.threads.load(Ordering::Acquire) != 0
+    }
+
     /// Takes `advice` for `range` as [`AddressSpace::advise`] does, in steps
     /// if it is about pages, with others at the same time if it can. The
     /// caller holds nothing.
