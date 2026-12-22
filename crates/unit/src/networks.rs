@@ -3,6 +3,8 @@
 //! They answer like those of systemd's `socket-bind.bpf.c` and
 //! `restrict-ifaces.bpf.c`, with the rules in their code instead of in maps.
 
+use std::io;
+
 use bpf::device::Instruction;
 
 use crate::config::networks::{BindRule, BindRules};
@@ -105,4 +107,30 @@ pub fn interface_program(allow: bool, listed: &[u32]) -> Vec<Instruction> {
     }
     code.extend([give(!allow), EXIT]);
     code
+}
+
+/// Puts the programs `new`, the first for hook 0 and so on, in place of those
+/// in `held`. `change` attaches a program to a hook or takes it away.
+///
+/// The old ones hold until all of the new ones do, and stay if one of those
+/// cannot be attached. Then the new ones are what `held` has. An old one that
+/// cannot be taken away does not change that, like in systemd: at worst the
+/// group may do less than its unit says.
+pub fn replace_programs<P>(
+    held: &mut Vec<P>,
+    new: Vec<P>,
+    mut change: impl FnMut(&P, usize, bool) -> io::Result<()>,
+) -> io::Result<()> {
+    for (hook, program) in new.iter().enumerate() {
+        if let Err(error) = change(program, hook, true) {
+            for (hook, program) in new[..hook].iter().enumerate() {
+                let _ = change(program, hook, false);
+            }
+            return Err(error);
+        }
+    }
+    for (hook, program) in std::mem::replace(held, new).iter().enumerate() {
+        let _ = change(program, hook, false);
+    }
+    Ok(())
 }

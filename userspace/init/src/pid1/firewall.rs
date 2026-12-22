@@ -8,6 +8,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 
 use bpf::device::Instruction;
 use unit::config::resources::IpFilter;
+use unit::networks::replace_programs;
 
 use crate::sys;
 
@@ -164,21 +165,11 @@ impl Firewall {
                 load(&lookups, always, true)?,
                 load(&lookups, always, false)?,
             ];
-            for (hook, fd) in pair.into_iter().enumerate() {
-                if let Err(error) = change(&group, &fd, hook, true) {
-                    for (old, fd) in programs.iter().enumerate() {
-                        let _ = change(&group, fd, old, false);
-                    }
-                    return Err(error);
-                }
-                programs.push(fd);
-            }
+            programs.extend(pair);
         }
-        // Keep the previous policy in force until both directions are ready.
-        for (hook, fd) in self.programs.iter().enumerate() {
-            change(&group, fd, hook, false)?;
-        }
-        self.programs = programs;
+        replace_programs(&mut self.programs, programs, |fd, hook, attach| {
+            change(&group, fd, hook, attach)
+        })?;
         self.filter = filter.clone();
         Ok(())
     }
