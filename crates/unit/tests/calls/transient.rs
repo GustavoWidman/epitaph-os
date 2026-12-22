@@ -153,7 +153,7 @@ fn service_and_kill_properties() {
         "test.service",
         "RootDirectoryStartOnly SendSIGKILL NonBlocking",
     );
-    durations("test.service","TimeoutStart TimeoutStop TimeoutAbort RestartMaxDelay RuntimeMax Watchdog LogRateLimitInterval");
+    durations("test.service","TimeoutStart TimeoutStop TimeoutAbort RestartMaxDelay RuntimeMax Watchdog LogRateLimitInterval TimeoutClean");
     for key in [
         "RestartKillSignal",
         "FinalKillSignal",

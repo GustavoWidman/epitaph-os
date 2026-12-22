@@ -7,6 +7,7 @@
 //! [`Manager::deadline`] is when the next call is due at the latest.
 
 pub mod bus;
+mod clean;
 mod collect;
 mod device;
 mod environment;
@@ -40,6 +41,7 @@ use crate::mount_table::Changes;
 use crate::name::{Kind, Name};
 use crate::value::{Exit, Usec, INFINITY};
 
+pub use self::clean::Resource;
 use self::job::{Job, JobState};
 pub use self::job::{JobId, JobKind, JobResult, Request};
 pub use self::kill::{KillRequest, KillWhom};
@@ -88,6 +90,8 @@ pub enum Active {
     Failed,
     Activating,
     Deactivating,
+    /// What it left behind is being removed.
+    Maintenance,
 }
 
 impl Active {
@@ -99,6 +103,7 @@ impl Active {
             Active::Failed => "failed",
             Active::Activating => "activating",
             Active::Deactivating => "deactivating",
+            Active::Maintenance => "maintenance",
         }
     }
 
@@ -140,6 +145,10 @@ pub enum Task {
     },
     Swapoff {
         what: String,
+    },
+    /// Removes what there is at the paths.
+    Remove {
+        paths: Vec<String>,
     },
 }
 
@@ -525,6 +534,11 @@ pub enum Event {
     KillResult {
         request: KillRequest,
         any: bool,
+    },
+    Clean {
+        client: u64,
+        name: Name,
+        what: Vec<Resource>,
     },
     ResetFailed(Vec<Name>),
     DaemonReload,
@@ -1028,6 +1042,10 @@ impl<F: Files> Manager<F> {
                 self.actions.push(action);
             }
             Event::KillResult { request, any } => self.actions.push(request.reply(any)),
+            Event::Clean { client, name, what } => {
+                let result = self.clean_unit(&name, &what);
+                self.actions.push(Action::Reply { client, result });
+            }
             Event::ResetFailed(names) => self.reset_failed(&names),
             Event::DaemonReload => {
                 self.actions.push(Action::Reloading(true));
@@ -1533,8 +1551,10 @@ impl<F: Files> Manager<F> {
 
         let unexpected = self.job_follows(unit, after, reloaded);
         if unexpected && before != after {
-            let was_down = before.is_down() || before == Active::Deactivating;
-            let is_down = after.is_down() || after == Active::Deactivating;
+            let down = |active: Active| {
+                active.is_down() || matches!(active, Active::Deactivating | Active::Maintenance)
+            };
+            let (was_down, is_down) = (down(before), down(after));
             if was_down && !is_down {
                 self.pull_along(unit);
             } else if !was_down && is_down {
@@ -1551,7 +1571,8 @@ impl<F: Files> Manager<F> {
                 self.emergency(unit, action, "failed");
                 self.start_related(unit, Dep::OnFailure);
             }
-            if after == Active::Inactive && !before.is_down() && !restarting {
+            let ended = !before.is_down() && before != Active::Maintenance;
+            if after == Active::Inactive && ended && !restarting {
                 let action = self.units[unit].unit.success_action;
                 self.emergency(unit, action, "ended");
                 self.start_related(unit, Dep::OnSuccess);
@@ -1835,7 +1856,7 @@ impl<F: Files> Manager<F> {
             State::Service(service) => service.start_under_way(),
             _ => match self.active(unit) {
                 Active::Activating => Some(Ok(())),
-                Active::Deactivating => Some(Err(JobResult::Again)),
+                Active::Deactivating | Active::Maintenance => Some(Err(JobResult::Again)),
                 _ => None,
             },
         }

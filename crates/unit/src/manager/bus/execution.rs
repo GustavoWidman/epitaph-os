@@ -299,6 +299,7 @@ pub(super) const EXEC: Table<Exec> = &[
         let error = it.call_error.as_deref().and_then(seccomp::errno);
         I32(error.map_or(KILLS, |error| error as i32))
     }),
+    row("TimeoutCleanUSec", "t", |it, _| U64(it.timeout_clean)),
     row("RuntimeDirectoryPreserve", "s", |it, _| {
         string(it.runtime_preserve.as_str())
     }),

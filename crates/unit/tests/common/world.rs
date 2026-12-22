@@ -410,6 +410,7 @@ impl World {
             Task::Run(command) => command.arguments.join(" "),
             Task::Swapon { what, flags } => format!("swapon {what} {flags:#x}"),
             Task::Swapoff { what } => format!("swapoff {what}"),
+            Task::Remove { paths } => format!("remove {}", paths.join(" ")),
             Task::Mount {
                 options,
                 remount: true,

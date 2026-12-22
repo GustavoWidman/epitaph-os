@@ -926,6 +926,8 @@ nix develop -c cargo xtask test nixos::home_manager nixos-systemd::home_manager 
 
 `nixos::unit_properties` runs under Epitaph's manager and under systemd, and both have to give the same words: for how each unit file is enabled, for the users, addresses and timers of units it writes, for how the commands of a service went, and for the environment and the sandbox of a service. The filter of core dumps has to reach the process. `systemd-analyze security` has to come to the same score with both.
 
+`nixos::clean` runs `systemctl clean` on a service with a dynamic user, directories of every kind and links between them, under Epitaph's manager and under systemd. Only what the call names may go, the targets of links must stay, and a unit that runs or has nothing to clean must be refused with systemd's words. With a `TimeoutCleanSec=` that is too short, `CleanResult` must say so.
+
 `nixos::bus` checks that PID 1 owns `org.freedesktop.systemd1` on dbus-broker. It runs `hostnamectl hostname` and `timedatectl show -p CanNTP` to exercise activation and unit property reads. `nixos::bus_access` runs `busctl` as the test user, looks up nginx and checks that `StartUnit` returns `org.freedesktop.DBus.Error.AccessDenied`.
 
 `nixos::machined` runs `machinectl list`, checks that `systemd-machined` is an active service of type `dbus` and gives the `mymachines` name service two seconds to answer a lookup for an unknown machine.

@@ -32,6 +32,8 @@ pub(super) enum Phase {
     FinalSigterm,
     FinalSigkill,
     Failed,
+    /// A process removes its directories.
+    Cleaning,
 }
 
 /// Source of an accepted connection, independent of its ephemeral port.
@@ -45,6 +47,8 @@ pub enum Peer {
 pub(super) struct SocketState {
     phase: Phase,
     failed: Option<&'static str>,
+    /// What went wrong when its directories were removed last.
+    clean_failed: Option<&'static str>,
     pub control: Option<Pid>,
     command: usize,
     pub runs: Runs<Phase>,
@@ -77,6 +81,7 @@ impl SocketState {
             Phase::Failed => Active::Failed,
             Phase::StartPre | Phase::Opening | Phase::StartPost => Active::Activating,
             Phase::Listening | Phase::Deferred | Phase::Running => Active::Active,
+            Phase::Cleaning => Active::Maintenance,
             _ => Active::Deactivating,
         }
     }
@@ -95,6 +100,7 @@ impl SocketState {
             Phase::FinalSigterm => "final-sigterm",
             Phase::FinalSigkill => "final-sigkill",
             Phase::Failed => "failed",
+            Phase::Cleaning => "cleaning",
         }
     }
 
@@ -102,11 +108,16 @@ impl SocketState {
         self.failed.unwrap_or("success")
     }
 
+    pub fn clean_result(&self) -> &'static str {
+        self.clean_failed.unwrap_or("success")
+    }
+
     pub fn reset_failed(&mut self) {
         if self.phase == Phase::Failed {
             self.phase = Phase::Dead;
         }
         self.failed = None;
+        self.clean_failed = None;
     }
 }
 
@@ -135,7 +146,10 @@ impl<F: Files> Manager<F> {
             if self.socket_state(unit).phase == Phase::Deferred {
                 self.deferred.retain(|id| *id != unit);
             }
-            self.socket(unit).timeout
+            match phase {
+                Phase::Cleaning => self.socket(unit).exec.timeout_clean,
+                _ => self.socket(unit).timeout,
+            }
         };
         let now = self.clock.monotonic;
         let timed = !matches!(
@@ -257,6 +271,9 @@ impl<F: Files> Manager<F> {
                 state.control = Some(pid);
                 state.runs.started(state.phase, state.command, pid, now);
             }
+            None if self.socket_state(unit).phase == Phase::Cleaning => {
+                self.socket_cleaned(unit, Some("resources"));
+            }
             None => self.socket_command_ended(unit, Some("resources")),
         }
     }
@@ -278,6 +295,12 @@ impl<F: Files> Manager<F> {
             Exit::Signal { core: true, .. } => "core-dump",
             Exit::Signal { .. } => "signal",
         };
+        if phase == Phase::Cleaning {
+            let failure = (exit != Exit::SUCCESS).then_some(failure);
+            self.socket_state(unit).failed = failure;
+            self.socket_cleaned(unit, failure);
+            return;
+        }
         let good = exit.is_clean(&ExitSet::default(), false)
             || command.is_none_or(|command| command.ignore_failure);
         let next = commands_of(self.socket(unit), phase)
@@ -324,7 +347,44 @@ impl<F: Files> Manager<F> {
         }
     }
 
+    /// Goes to the phase in which a process removes the directories of the
+    /// socket, which is down.
+    pub(super) fn socket_clean(&mut self, unit: UnitId) {
+        self.socket_state(unit).clean_failed = None;
+        self.set_socket_phase(unit, Phase::Cleaning);
+    }
+
+    fn socket_cleaned(&mut self, unit: UnitId, failure: Option<&'static str>) {
+        if let Some(failure) = failure {
+            let text = format!("removing its directories failed with result '{failure}'");
+            self.log_unit(unit, 4, text);
+        }
+        let state = self.socket_state(unit);
+        state.clean_failed = failure;
+        let phase = match state.failed {
+            Some(_) => Phase::Failed,
+            None => Phase::Dead,
+        };
+        self.set_socket_phase(unit, phase);
+    }
+
+    fn abort_socket_cleaning(&mut self, unit: UnitId) {
+        let control = self.socket_state(unit).control;
+        self.set_socket_phase(unit, Phase::FinalSigkill);
+        match control {
+            Some(pid) => {
+                self.socket_state(unit).failed.get_or_insert("signal");
+                self.signal(unit, Whom::Process(pid), SIGKILL, Vec::new());
+            }
+            None => self.socket_nothing_to_kill(unit),
+        }
+    }
+
     pub(super) fn socket_stop(&mut self, unit: UnitId) {
+        if self.socket_state(unit).phase == Phase::Cleaning {
+            self.abort_socket_cleaning(unit);
+            return;
+        }
         if let Some(pid) = self.socket_state(unit).control.take() {
             self.signal(unit, Whom::Process(pid), SIGKILL, Vec::new());
         }
@@ -363,6 +423,11 @@ impl<F: Files> Manager<F> {
     pub(super) fn socket_timeout(&mut self, unit: UnitId) {
         self.log_unit(unit, 4, "it took too long");
         let state = self.socket_state(unit);
+        if state.phase == Phase::Cleaning {
+            state.clean_failed = Some("timeout");
+            self.abort_socket_cleaning(unit);
+            return;
+        }
         state.failed.get_or_insert("timeout");
         state.deadline = None;
         let control = state.control.take();

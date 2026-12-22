@@ -17,7 +17,7 @@ use super::{Error, Inputs, Object, Property, Settings, Transient, Wanted};
 use crate::config::JobMode;
 use crate::load::Files;
 use crate::manager::{
-    Action, Event, JobId, KillWhom, Manager, Pid, Process, Refusal, Request, UnitId,
+    Action, Event, JobId, KillWhom, Manager, Pid, Process, Refusal, Request, Resource, UnitId,
 };
 use crate::name::{normalize_path, Kind, Name};
 use crate::systemctl::Usage;
@@ -177,6 +177,16 @@ fn operation(client: u64, name: Name, member: &str, args: &[Value]) -> Result<Ev
                 name,
                 add: member == "Ref",
             })
+        }
+        ("Clean", [words]) => {
+            let mut what = Vec::new();
+            for word in strings(words)? {
+                what.extend(Resource::parse(word).ok_or_else(|| {
+                    let text = format!("Invalid resource type: {word}");
+                    (Error::InvalidArgs, text)
+                })?);
+            }
+            return Ok(Event::Clean { client, name, what });
         }
         ("ResetFailed", []) => return Ok(Event::ResetFailed(vec![name])),
         ("Start", _) => Request::Start,

@@ -19,6 +19,7 @@ use crate::config::socket::{Listen, Socket};
 use crate::config::trigger::Timer;
 use crate::config::{Body, Dep, Load, Mount, ScopeConfig, Swap, Unit};
 use crate::load::Files;
+use crate::manager::clean::Resource;
 use crate::manager::job::Job;
 use crate::manager::mount::MountState;
 use crate::manager::runs::Run;
@@ -491,6 +492,9 @@ impl<F: Files> Manager<F> {
         }),
         row("CanReload", "b", |m, id| Bool(m.can_reload(*id))),
         row("CanIsolate", "b", |m, id| Bool(m.config(*id).allow_isolate)),
+        row("CanClean", "as", |m, id| {
+            strings(m.cleanable(*id).into_iter().map(Resource::as_str))
+        }),
         row("StopWhenUnneeded", "b", |m, id| {
             Bool(m.config(*id).stop_when_unneeded)
         }),
@@ -823,6 +827,9 @@ const SERVICE: Table<Service, ServiceState> = &[
         optional(state.status.as_deref())
     }),
     live("Result", "s", |_, state| string(state.outcome.as_str())),
+    live("CleanResult", "s", |_, state| {
+        string(state.clean_outcome.as_str())
+    }),
     live("NRestarts", "u", |_, state| U32(state.restarts)),
     live("ExecMainPID", "u", |_, state| {
         process(state.main.or(state.last_main))
@@ -871,6 +878,7 @@ const SOCKET: Table<Socket, SocketState> = &[
     row("NConnections", "u", |_, state| U32(state.connections)),
     row("NRefused", "u", |_, state| U32(state.refused)),
     live("Result", "s", |_, state| string(state.result())),
+    live("CleanResult", "s", |_, state| string(state.clean_result())),
 ];
 
 /// The settings that are always off have no effect here: `SettingsNotApplied`

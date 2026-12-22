@@ -464,6 +464,8 @@ pub struct Exec {
     pub limits: Vec<Limit>,
     pub nice: Option<i32>,
     pub oom_score_adjust: Option<i32>,
+    /// How long removing its directories may take, once somebody asks for it.
+    pub timeout_clean: Usec,
     /// Which memory a core dump has, if the unit says.
     pub coredump_filter: Option<u64>,
     /// The bounding set, if the unit narrows it.
@@ -557,6 +559,7 @@ impl Default for Exec {
             limits: Vec::new(),
             nice: None,
             oom_score_adjust: None,
+            timeout_clean: INFINITY,
             coredump_filter: None,
             bounding: None,
             ambient: 0,
@@ -627,7 +630,6 @@ pub const NOT_APPLIED: &[&str] = &[
     "TTYColumns",
     "TTYRows",
     "TTYVTDisallocate",
-    "TimeoutCleanSec",
     "UtmpMode",
 ];
 
@@ -965,6 +967,7 @@ impl Exec {
             "SyslogLevelPrefix" => self.syslog_prefix = flag(value)?,
             "SyslogFacility" => self.syslog_facility = facility(value)?,
             "LogLevelMax" => self.log_level_max = priority(value)?,
+            "TimeoutCleanSec" => self.timeout_clean = span(value)?,
             "LogRateLimitIntervalSec" => self.log_rate.interval = span(value)?,
             "LogRateLimitBurst" => {
                 self.log_rate.burst = value.parse().map_err(|_| "not a number")?;

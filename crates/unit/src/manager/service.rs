@@ -41,6 +41,8 @@ pub(super) enum Phase {
     Failed,
     /// Waiting for `RestartSec=` to pass.
     AutoRestart,
+    /// A process removes its directories.
+    Cleaning,
 }
 
 /// Why a service is not all right.
@@ -62,6 +64,16 @@ pub(super) enum Outcome {
 }
 
 impl Outcome {
+    /// What the end of a process that was to succeed comes to.
+    fn of(exit: Exit) -> Outcome {
+        match exit {
+            Exit::SUCCESS => Outcome::Success,
+            Exit::Status(_) => Outcome::ExitCode,
+            Exit::Signal { core: true, .. } => Outcome::CoreDump,
+            Exit::Signal { .. } => Outcome::Signal,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Outcome::Success => "success",
@@ -84,6 +96,8 @@ pub(super) struct ServiceState {
     pub phase: Phase,
     pub streams: super::StandardStreams,
     pub outcome: Outcome,
+    /// How the last removal of its directories went.
+    pub clean_outcome: Outcome,
     reload_failed: bool,
     pub main: Option<Pid>,
     /// The main process that ended, until there is another.
@@ -154,6 +168,7 @@ impl ServiceState {
             | Phase::AutoRestart => Active::Activating,
             Phase::Running | Phase::Exited => Active::Active,
             Phase::Reload | Phase::ReloadSignal | Phase::ReloadNotify => Active::Reloading,
+            Phase::Cleaning => Active::Maintenance,
             _ => Active::Deactivating,
         }
     }
@@ -180,6 +195,7 @@ impl ServiceState {
             Phase::FinalSigkill => "final-sigkill",
             Phase::Failed => "failed",
             Phase::AutoRestart => "auto-restart",
+            Phase::Cleaning => "cleaning",
         }
     }
 
@@ -209,6 +225,7 @@ impl ServiceState {
             self.phase = Phase::Dead;
         }
         self.outcome = Outcome::Success;
+        self.clean_outcome = Outcome::Success;
         self.restarts = 0;
     }
 
@@ -218,6 +235,7 @@ impl ServiceState {
             // The restart the manager itself asked for stops the unit first,
             // so a start that finds it waiting is somebody else's.
             Phase::AutoRestart => None,
+            Phase::Cleaning => Some(Err(JobResult::Again)),
             phase if phase.is_stopping() => Some(Err(JobResult::Again)),
             _ => Some(Ok(())),
         }
@@ -433,6 +451,7 @@ impl<F: Files> Manager<F> {
         *state = ServiceState {
             phase: state.phase,
             streams: std::mem::take(&mut state.streams),
+            clean_outcome: state.clean_outcome,
             restarts,
             connection,
             watchdog,
@@ -614,6 +633,7 @@ impl<F: Files> Manager<F> {
             }
             Phase::Stop => self.enter_signal(unit, Phase::StopSigterm, Outcome::Resources),
             Phase::StopPost => self.enter_signal(unit, Phase::FinalSigterm, Outcome::Resources),
+            Phase::Cleaning => self.cleaned(unit, Outcome::Resources),
             // Nothing runs yet that would have to end.
             Phase::Condition | Phase::StartPre if is_first => {
                 self.enter_dead(unit, Outcome::Resources, true);
@@ -753,6 +773,7 @@ impl<F: Files> Manager<F> {
                 self.enter_signal(unit, Phase::StopSigterm, Outcome::Success);
             }
             Phase::Running | Phase::Exited => self.enter_stop(unit, Outcome::Success),
+            Phase::Cleaning => self.abort_cleaning(unit),
             _ => {}
         }
     }
@@ -960,6 +981,46 @@ impl<F: Files> Manager<F> {
         self.enter_dead(unit, Outcome::StartLimit, false);
     }
 
+    // Cleaning.
+
+    /// Goes to the phase in which a process removes the directories of the
+    /// service, which is down.
+    pub(super) fn service_clean(&mut self, unit: UnitId) {
+        let timeout = self.service(unit).exec.timeout_clean;
+        let state = self.service_state_mut(unit);
+        state.clean_outcome = Outcome::Success;
+        // systemd applies `Restart=` to one that it had to end early, which
+        // would start a service that somebody stopped.
+        state.stopped_on_purpose = true;
+        self.set_phase(unit, Phase::Cleaning, timeout);
+    }
+
+    fn cleaned(&mut self, unit: UnitId, outcome: Outcome) {
+        if outcome != Outcome::Success {
+            let text = format!(
+                "removing its directories failed with result '{}'",
+                outcome.as_str()
+            );
+            self.log_unit(unit, 4, text);
+        }
+        self.service_state_mut(unit).clean_outcome = outcome;
+        self.enter_dead(unit, Outcome::Success, false);
+    }
+
+    fn abort_cleaning(&mut self, unit: UnitId) {
+        let timeout = self.service(unit).stop_timeout;
+        let control = self.service_state(unit).control;
+        self.set_phase(unit, Phase::FinalSigkill, timeout);
+        // It is a process of the manager's, not one in the unit's group.
+        match control {
+            Some(pid) => {
+                self.note(unit, Outcome::Signal);
+                self.signal(unit, Whom::Process(pid), SIGKILL, Vec::new());
+            }
+            None => self.service_nothing_to_kill(unit),
+        }
+    }
+
     // What happens to its processes.
 
     pub(super) fn service_exited(&mut self, unit: UnitId, pid: Pid, exit: Exit, starved: bool) {
@@ -1033,7 +1094,7 @@ impl<F: Files> Manager<F> {
         let outcome = Outcome::OutOfMemory;
         let at_once = self.units[unit].unit.resources.oom_policy() == OomPolicy::Kill;
         match self.service_state(unit).phase {
-            Phase::Dead | Phase::Failed | Phase::AutoRestart => {}
+            Phase::Dead | Phase::Failed | Phase::AutoRestart | Phase::Cleaning => {}
             Phase::StopSigkill | Phase::FinalSigkill => self.note(unit, outcome),
             Phase::StopPost | Phase::FinalSigterm => {
                 self.enter_signal(unit, Phase::FinalSigkill, outcome);
@@ -1071,11 +1132,7 @@ impl<F: Files> Manager<F> {
         if ignored || exit.is_clean(&service.success, long_running) {
             return Outcome::Success;
         }
-        match exit {
-            Exit::Status(_) => Outcome::ExitCode,
-            Exit::Signal { core: true, .. } => Outcome::CoreDump,
-            Exit::Signal { .. } => Outcome::Signal,
-        }
+        Outcome::of(exit)
     }
 
     pub(super) fn main_exited(&mut self, unit: UnitId, exit: Exit, starved: bool) {
@@ -1163,6 +1220,13 @@ impl<F: Files> Manager<F> {
 
     fn control_exited(&mut self, unit: UnitId, exit: Exit, starved: bool) {
         let phase = self.service_state(unit).phase;
+        if phase == Phase::Cleaning {
+            // A service whose directories could not be removed has failed.
+            let outcome = Outcome::of(exit);
+            self.note(unit, outcome);
+            self.cleaned(unit, outcome);
+            return;
+        }
         let index = self.service_state(unit).command;
         let commands = self.phase_commands(unit);
         let current = commands.get(index).cloned();
@@ -1537,6 +1601,11 @@ impl<F: Files> Manager<F> {
                     self.signal(unit, Whom::Process(pid), SIGKILL, Vec::new());
                 }
                 self.enter_running(unit, Outcome::Success);
+            }
+            Phase::Cleaning => {
+                self.log_unit(unit, 4, late("removing its directories"));
+                self.service_state_mut(unit).clean_outcome = Outcome::Timeout;
+                self.abort_cleaning(unit);
             }
             Phase::Stop => {
                 self.log_unit(unit, 4, late("ExecStop="));

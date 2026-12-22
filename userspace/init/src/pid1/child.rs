@@ -24,7 +24,7 @@ use unit::manager::{Role, Spawn, Task};
 use unit::mounts::{Plan, Start};
 use unit::words::{self, Environment};
 
-use super::directories::{credentials, directories};
+use super::directories::{clean, credentials, directories};
 use super::failure::*;
 use super::pam;
 use super::privileges::{self, Confinement, Identity};
@@ -103,6 +103,7 @@ pub fn run(
         }
         Task::Swapoff { what } => sys::swapoff(what).step(1, || format!("swapoff {what}")),
         Task::Unmount { place } => unmount(place).step(32, || format!("unmount {place}")),
+        Task::Remove { paths } => clean(paths),
     });
     result.err().unwrap_or(Failure {
         status: 0,
