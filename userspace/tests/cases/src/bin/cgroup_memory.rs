@@ -6,6 +6,7 @@ use std::fs;
 use std::io::{Read, Seek, Write};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::Ordering;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use cases::groups::{adjust, fill, map, memfd, spawn_in, touch, Group};
@@ -58,11 +59,23 @@ fn holder(group: &Group, bytes: u64) -> sys::Pid {
 }
 
 /// Fails unless `file` of `group` says `bytes`, or a bit more. Linux may be
-/// seconds late to tell the last MiB in `memory.stat`.
+/// seconds late to tell the last MiB in `memory.stat`, and more than that on a
+/// busy host, so it is asked again for a while. Epitaph has to know at once.
 fn about(group: &Group, file: &str, key: &str, bytes: u64) {
-    let got = group.number(file, key);
-    if !(bytes - M..bytes + SLACK).contains(&got) {
-        fail(format!("{file} {key}says {got} and not about {bytes}"));
+    let patience = match file == "memory.stat" && !is_epitaph() {
+        true => Duration::from_secs(5),
+        false => Duration::ZERO,
+    };
+    let start = Instant::now();
+    loop {
+        let got = group.number(file, key);
+        if (bytes - M..bytes + SLACK).contains(&got) {
+            return;
+        }
+        if start.elapsed() >= patience {
+            fail(format!("{file} {key}says {got} and not about {bytes}"));
+        }
+        thread::sleep(Duration::from_millis(50));
     }
 }
 
