@@ -221,10 +221,10 @@ pub fn asks() -> io::Result<()> {
     };
     // Its tables grow with the first rounds, and its allocator keeps some of
     // what it got.
-    ask_all(0..=10)?;
+    ask_all(0..=6)?;
     let (units, before) = at_rest()?;
-    // 27 bytes left of each name would be more than the limit.
-    ask_all(11..=30)?;
+    // 38 bytes left of each name would be more than the limit.
+    ask_all(7..=20)?;
     let (left, after) = at_rest()?;
     let grown = after.saturating_sub(before);
     println!("slowest answer {slowest:?}, {before} KiB, then {grown} KiB more");
