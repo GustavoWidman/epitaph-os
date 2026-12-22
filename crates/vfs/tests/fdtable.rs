@@ -523,3 +523,48 @@ fn fork_while_new_descriptor_runs_are_made() {
         }
     });
 }
+
+/// Reads the next byte of the file open as descriptor 0 of `table`.
+fn read_byte(table: &Arc<FdTable>) -> usize {
+    table.for_call(0).unwrap().read(&mut [0]).unwrap()
+}
+
+/// How many bytes two threads read one by one, each through its own `table`,
+/// until there are no more.
+fn read_together(tables: [&Arc<FdTable>; 2]) -> usize {
+    let start = std::sync::Barrier::new(2);
+    thread::scope(|scope| {
+        let readers = tables.map(|table| {
+            scope.spawn(|| {
+                start.wait();
+                let bytes = std::iter::repeat_with(|| read_byte(table));
+                bytes.take_while(|&read| read == 1).count()
+            })
+        });
+        readers.into_iter().map(|it| it.join().unwrap()).sum()
+    })
+}
+
+#[test]
+fn calls_that_share_an_offset_take_turns() {
+    const SIZE: usize = 60_000;
+    let world = world();
+    world.write_file("/long", &[7; SIZE]);
+    let table = Arc::new(FdTable::new(vfs::DEFAULT_NOFILE));
+    let fd = world.open("/long", RDONLY, 0).unwrap();
+    table.insert(world.file(fd), false).unwrap();
+    world.files.close(fd).unwrap();
+    // Two threads that share the table.
+    let theirs = table.clone();
+    assert_eq!(read_together([&table, &theirs]), SIZE);
+    drop(theirs);
+    // A copy of the table, as after `fork`.
+    table.for_call(0).unwrap().seek(0, Whence::Set).unwrap();
+    let copy = Arc::new(table.fork());
+    assert_eq!(read_together([&table, &copy]), SIZE);
+    drop(copy);
+    // Nobody but one thread: the offset goes on from call to call.
+    let moved = table.for_call(0).unwrap().seek(-2, Whence::Cur);
+    assert_eq!(moved, Ok(SIZE as u64 - 2));
+    assert_eq!([(); 3].map(|()| read_byte(&table)), [1, 1, 0]);
+}

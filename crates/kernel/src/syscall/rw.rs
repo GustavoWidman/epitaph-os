@@ -12,7 +12,7 @@ use vfs::{FileType, OpenFile};
 use super::{between_steps, Result};
 use crate::{
     cgroup::memory,
-    process::{self, file},
+    process::{self, file, file_for_call},
     sched, uaccess,
 };
 
@@ -191,7 +191,7 @@ pub(crate) fn read_vectors(file: &OpenFile, offset: Option<i64>, vectors: &[Iove
 }
 
 pub fn read(fd: i32, buf: u64, count: u64) -> Result {
-    let file = file(fd)?;
+    let file = file_for_call(fd)?;
     read_buffer(&file, None, buf, count)
 }
 
@@ -201,7 +201,7 @@ pub fn pread64(fd: i32, buf: u64, count: u64, offset: i64) -> Result {
 }
 
 pub fn readv(fd: i32, iov: u64, count: u64) -> Result {
-    let file = file(fd)?;
+    let file = file_for_call(fd)?;
     read_vectors(&file, None, &CallVectors::read(iov, count)?)
 }
 
@@ -417,7 +417,7 @@ pub(crate) fn write_vectors(
 }
 
 pub fn write(fd: i32, buf: u64, count: u64) -> Result {
-    let file = file(fd)?;
+    let file = file_for_call(fd)?;
     write_buffer(&file, None, Manner::of(&file), buf, count)
 }
 
@@ -427,7 +427,7 @@ pub fn pwrite64(fd: i32, buf: u64, count: u64, offset: i64) -> Result {
 }
 
 pub fn writev(fd: i32, iov: u64, count: u64) -> Result {
-    let file = file(fd)?;
+    let file = file_for_call(fd)?;
     write_vectors(
         &file,
         None,

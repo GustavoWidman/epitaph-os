@@ -16,7 +16,7 @@ use crate::{
     fs::vfs,
     locks,
     mm::PAGE_SIZE,
-    process::{self, current, file, with_files},
+    process::{self, current, file, file_for_call, with_files},
     sched,
     sigio::{self, Owner},
     uaccess,
@@ -170,7 +170,7 @@ pub fn close_range(first: u32, last: u32, flags: u32) -> Result {
 }
 
 pub fn lseek(fd: i32, offset: i64, whence: u32) -> Result {
-    file(fd)?.seek(offset, Whence::from_raw(whence)?)
+    file_for_call(fd)?.seek(offset, Whence::from_raw(whence)?)
 }
 
 fn write_stat(personality: Personality, address: u64, mut stat: Stat) -> Result {
@@ -259,7 +259,7 @@ pub(crate) fn stat_path(dirfd: i32, path: &[u8], flags: AtFlags, mask: u32, buf:
 }
 
 pub fn getdents64(fd: i32, buf: u64, count: u64) -> Result {
-    let file = file(fd)?;
+    let file = file_for_call(fd)?;
     let mut data = vec![0u8; (count as usize).min(LIST_MAX)];
     let written = file.getdents64(&mut data)?;
     file.listed();
