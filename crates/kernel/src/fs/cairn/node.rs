@@ -55,7 +55,7 @@ pub(super) struct Node {
     pub(super) kind: Kind,
     /// The inode as the volume has it. Of a file being written the size there
     /// covers only what writeback handed on; `size` is the one programs see.
-    raw: SpinLock<cairn::Inode>,
+    pub(super) raw: SpinLock<cairn::Inode>,
     pub(super) size: AtomicU64,
     /// A modification time that the volume does not have yet: writes set it
     /// in memory and writeback stores it, as Linux keeps the inode dirty.

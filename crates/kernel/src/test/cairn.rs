@@ -4,9 +4,11 @@
 use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use abi::{Errno, FallocFlags};
+use abi::{Errno, FallocFlags, Timespec};
 use cairn::{Device, Volume, BLOCK};
-use vfs::{ahead::Nearby, FileSystem, Inode, NodeKind, RenameMode, SetAttr, WriteAt, PAGE_SIZE};
+use vfs::{
+    ahead::Nearby, FileSystem, Inode, NodeKind, RenameMode, SetAttr, TimeSet, WriteAt, PAGE_SIZE,
+};
 
 use super::{
     check,
@@ -26,6 +28,7 @@ pub(super) const TESTS: &[Test] = &[
     ("synced_survives", synced_survives),
     ("mapped_pages", mapped_pages),
     ("holes", holes),
+    ("unwritten_ends", unwritten_ends),
     ("full", full),
     ("failed_write", failed_write),
     ("bad_data", bad_data),
@@ -499,6 +502,59 @@ fn holes() -> TestResult {
         contents(&mut volume, &[b"sparse"])? == data,
         "a sparse file differs on the disk",
     )
+}
+
+/// A file keeps its length when its end becomes a hole before any of it is on
+/// the disk, also when a program sets the time of the file after that, and
+/// then has the time that the program set.
+fn unwritten_ends() -> TestResult {
+    let (fs, disk) = mount(empty()?)?;
+    let root = fs.root();
+    let start = pattern(9, 2 * PAGE_SIZE);
+    let mode = FallocFlags::FALLOC_FL_PUNCH_HOLE | FallocFlags::FALLOC_FL_KEEP_SIZE;
+    let set = Timespec {
+        tv_sec: 1_000_000_007,
+        tv_nsec: 0,
+    };
+    let cases = [
+        (&b"whole"[..], 4 * PAGE_SIZE, false),
+        (b"part", 3 * PAGE_SIZE + 5, false),
+        (b"whole, time set", 4 * PAGE_SIZE, true),
+        (b"part, time set", 3 * PAGE_SIZE + 5, true),
+    ];
+    for (name, len, sets_time) in cases {
+        let file = file(&root, name, &start)?;
+        file.fsync(false).map_err(|_| "fsync failed")?;
+        let from = start.len() as u64;
+        file.write_at(WriteAt::Offset(from), &vec![1; len])
+            .map_err(|_| "a write past the end failed")?;
+        file.fallocate(mode, from, len as u64)
+            .map_err(|_| "punching a hole failed")?;
+        if sets_time {
+            let attr = SetAttr {
+                mtime: Some(TimeSet::At(set)),
+                ..SetAttr::default()
+            };
+            file.setattr(&attr).map_err(|_| "setting a time failed")?;
+        }
+        file.fsync(false).map_err(|_| "fsync failed")?;
+        let mut data = start.clone();
+        data.resize(start.len() + len, 0);
+        check(reads(&file, &data), "a punched end does not read as zeros")?;
+        let mut volume = open(disk.durable.lock().clone())?;
+        check(
+            contents(&mut volume, &[name])? == data,
+            "a file with a punched end differs on the disk",
+        )?;
+        let id = volume.lookup(cairn::ROOT, name);
+        let inode = id.and_then(|id| volume.inode(id));
+        let mtime = inode.map_err(|_| "an inode is missing")?.mtime;
+        check(
+            !sets_time || mtime == set.tv_sec * 1_000_000_000,
+            "the disk does not have the time that was set",
+        )?;
+    }
+    Ok(())
 }
 
 /// A write to a full volume says so at once, what was written before stays,
