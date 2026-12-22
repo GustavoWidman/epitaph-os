@@ -71,13 +71,13 @@ pub fn test(dir: &Path, reader: &str, identity: &Identity) {
     let root = File::open(dir).unwrap();
     let machine = identity.machine.to_string();
     let open = |where_, settings| Store::open(&root, where_, settings, clock(0).realtime).unwrap();
-    assert!(open(Location::Persistent, settings).is_none());
+    assert!(open(Location::Persistent, settings.clone()).is_none());
     assert!(!dir.join("var").exists());
     settings.config.storage = Mode::None;
-    assert!(open(Location::Runtime, settings).is_none());
+    assert!(open(Location::Runtime, settings.clone()).is_none());
     settings.config.storage = Mode::Volatile;
-    assert!(open(Location::Persistent, settings).is_none());
-    let mut runtime = open(Location::Runtime, settings).unwrap();
+    assert!(open(Location::Persistent, settings.clone()).is_none());
+    let mut runtime = open(Location::Runtime, settings.clone()).unwrap();
     write(&mut runtime, 1, 2, sender(1000), Target::System);
     runtime.sync(clock(1).realtime).unwrap();
     let run_dir = dir.join("run/log/journal").join(&machine);
@@ -91,7 +91,7 @@ pub fn test(dir: &Path, reader: &str, identity: &Identity) {
     let mut newer = fs::read(run_dir.join("system.journal")).unwrap();
     newer[12] |= 128;
     fs::write(tree.join("system.journal"), &newer).unwrap();
-    let mut store = open(Location::Persistent, settings).unwrap();
+    let mut store = open(Location::Persistent, settings.clone()).unwrap();
     let saved = fs::read_dir(&tree).unwrap().next().unwrap().unwrap().path();
     assert_eq!(saved.extension().unwrap(), "journal~");
     assert_eq!(fs::read(&saved).unwrap(), newer);
@@ -134,10 +134,10 @@ pub fn test(dir: &Path, reader: &str, identity: &Identity) {
         run(reader, &[&file, "--verify"]);
     }
     drop(store);
-    rollover(dir, settings);
-    overlap(dir, settings, reader);
-    pressure(dir, settings);
-    let mut private = settings;
+    rollover(dir, settings.clone());
+    overlap(dir, settings.clone(), reader);
+    pressure(dir, settings.clone());
+    let mut private = settings.clone();
     private.access.group = None;
     let isolated = dir.join("isolated");
     fs::create_dir(&isolated).unwrap();
@@ -157,18 +157,18 @@ pub fn test(dir: &Path, reader: &str, identity: &Identity) {
     assert!(Store::open(
         &File::open(linked).unwrap(),
         Location::Persistent,
-        settings,
+        settings.clone(),
         1
     )
     .is_err());
-    inherited_acl(dir, settings);
+    inherited_acl(dir, settings.clone());
     // Set up two dirty files while user ACLs can still be installed.
     let failures = dir.join("failed-closes");
     fs::create_dir(&failures).unwrap();
     let mut dirty = Store::open(
         &File::open(&failures).unwrap(),
         Location::Persistent,
-        settings,
+        settings.clone(),
         1,
     )
     .unwrap()
@@ -179,7 +179,7 @@ pub fn test(dir: &Path, reader: &str, identity: &Identity) {
     let fallback = dir.join("fallback");
     fs::create_dir(&fallback).unwrap();
     let root = File::open(&fallback).unwrap();
-    let mut store = Store::open(&root, Location::Persistent, settings, 1)
+    let mut store = Store::open(&root, Location::Persistent, settings.clone(), 1)
         .unwrap()
         .unwrap();
     write(&mut store, 1, 2, sender(1000), Target::System);
@@ -228,7 +228,14 @@ pub fn test(dir: &Path, reader: &str, identity: &Identity) {
         fs::read(&archive).unwrap_err().raw_os_error(),
         Some(libc::EOPNOTSUPP)
     );
-    let reopen = || Store::open(&root, Location::Persistent, settings, clock(4).realtime);
+    let reopen = || {
+        Store::open(
+            &root,
+            Location::Persistent,
+            settings.clone(),
+            clock(4).realtime,
+        )
+    };
     assert!(reopen().unwrap().is_some());
     assert_eq!(archive.metadata().unwrap().ino(), inode);
     fs::rename(archive, tree.join("system.journal")).unwrap();
@@ -273,7 +280,7 @@ fn overlap(dir: &Path, mut settings: Settings, reader: &str) {
         .join("var/log/journal")
         .join(settings.machine.to_string());
     settings.config.max_file_age = 1;
-    let mut store = Store::open(&root, Location::Persistent, settings, 1)
+    let mut store = Store::open(&root, Location::Persistent, settings.clone(), 1)
         .unwrap()
         .unwrap();
     for n in 1..=4 {
@@ -322,7 +329,7 @@ fn rollover(dir: &Path, mut settings: Settings) {
     settings.config.storage = Mode::Persistent;
     settings.config.system.max_files = Some(2);
     settings.config.retention = 0;
-    let mut store = Store::open(&root, Location::Persistent, settings, 1)
+    let mut store = Store::open(&root, Location::Persistent, settings.clone(), 1)
         .unwrap()
         .unwrap();
     for i in 1..=4 {
@@ -349,7 +356,7 @@ fn pressure(dir: &Path, mut settings: Settings) {
     settings.config.system.max_files = Some(2);
     settings.config.retention = 10;
     settings.config.split_uid = false;
-    let mut store = Store::open(&root, Location::Persistent, settings, 1)
+    let mut store = Store::open(&root, Location::Persistent, settings.clone(), 1)
         .unwrap()
         .unwrap();
     let time = |n| Clock {
@@ -378,7 +385,7 @@ fn pressure(dir: &Path, mut settings: Settings) {
     settings.config.system.max_files = Some(100);
     settings.config.retention = 0;
     settings.config.split_uid = true;
-    let mut store = Store::open(&root, Location::Persistent, settings, 14)
+    let mut store = Store::open(&root, Location::Persistent, settings.clone(), 14)
         .unwrap()
         .unwrap();
     for i in 0..65 {
@@ -399,7 +406,7 @@ fn inherited_acl(dir: &Path, settings: Settings) {
     let base = dir.join("admin");
     fs::create_dir(&base).unwrap();
     let root = File::open(&base).unwrap();
-    let mut store = Store::open(&root, Location::Persistent, settings, 1)
+    let mut store = Store::open(&root, Location::Persistent, settings.clone(), 1)
         .unwrap()
         .unwrap();
     let tree = base
@@ -445,7 +452,7 @@ fn migration(dir: &Path, reader: &str, id: &Identity, access: Access) {
         config: Config::default(),
     };
     let open = |location| {
-        Store::open_for_flush(&root, location, settings, clock(0).realtime)
+        Store::open_for_flush(&root, location, settings.clone(), clock(0).realtime)
             .unwrap()
             .unwrap()
     };

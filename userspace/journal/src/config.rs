@@ -23,7 +23,7 @@ pub struct Limits {
     pub max_files: Option<u64>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Config {
     pub compress: Option<u64>,
     pub storage: Mode,
@@ -37,8 +37,13 @@ pub struct Config {
     pub max_level_store: u8,
     pub forward_console: bool,
     pub max_level_console: u8,
+    /// The terminal that what is forwarded goes to.
+    pub console: String,
     pub rate: LogRate,
 }
+
+/// Where what is forwarded goes unless `TTYPath=` names another terminal.
+pub const CONSOLE: &str = "/dev/console";
 
 impl Default for Config {
     fn default() -> Self {
@@ -55,6 +60,7 @@ impl Default for Config {
             max_level_store: 7,
             forward_console: false,
             max_level_console: 6,
+            console: CONSOLE.into(),
             rate: LogRate::default(),
         }
     }
@@ -139,6 +145,13 @@ impl Config {
             "MaxLevelStore" => self.max_level_store = priority(v).ok()?,
             "ForwardToConsole" => self.forward_console = boolean(v)?,
             "MaxLevelConsole" => self.max_level_console = priority(v).ok()?,
+            "TTYPath" => {
+                self.console = match v {
+                    "" => CONSOLE.into(),
+                    _ if Path::new(v).is_absolute() => v.into(),
+                    _ => return None,
+                }
+            }
             "RateLimitInterval" | "RateLimitIntervalSec" => self.rate.interval = span(v)?,
             "RateLimitBurst" => self.rate.burst = v.parse().ok()?,
             "SyncIntervalSec" => self.sync_interval = span(v)?,
