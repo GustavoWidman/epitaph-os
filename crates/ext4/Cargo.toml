@@ -9,5 +9,8 @@ license.workspace = true
 # craft images with it.
 craft = []
 
+[dependencies]
+checksum = { path = "../checksum" }
+
 [dev-dependencies]
 ext4 = { path = ".", features = ["craft"] }

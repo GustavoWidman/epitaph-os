@@ -42,15 +42,18 @@ const MAGIC: &[u8; 8] = b"CAIRN004";
 
 pub use cairn_device::{Device, Error, Result};
 
-// The host library dispatches to the CPU's CRC-32C instructions.
-#[cfg(not(target_os = "none"))]
-use crc32c::crc32c as crc;
+/// The CRC-32C of what has the CRC-32C `sum` with `bytes` after it. The
+/// host library finds the CPU's instructions by itself, the kernel's waits
+/// to be told of them.
+fn crc_on(sum: u32, bytes: &[u8]) -> u32 {
+    #[cfg(not(target_os = "none"))]
+    return crc32c::crc32c_append(sum, bytes);
+    #[cfg(target_os = "none")]
+    return !checksum::crc32c(!sum, bytes);
+}
 
-#[cfg(target_os = "none")]
 fn crc(bytes: &[u8]) -> u32 {
-    const CRC: crc::Crc<u32, crc::Table<16>> =
-        crc::Crc::<u32, crc::Table<16>>::new(&crc::CRC_32_ISCSI);
-    CRC.checksum(bytes)
+    crc_on(0, bytes)
 }
 
 fn take<'a>(bytes: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {

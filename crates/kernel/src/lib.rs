@@ -177,12 +177,12 @@ fn finish_boot() {
     process::start_init()
 }
 
-/// Has ext4 compute its checksums with the CPU's CRC-32C instructions, once
-/// every CPU is up and before any file system is read.
+/// Has the disk filesystems compute their checksums with the CPU's CRC-32C
+/// instructions, once every CPU is up and before any of them is read.
 fn checksum_with_instructions() {
     if arch::has_crc32c() {
         // SAFETY: every CPU has them, and no CPU comes up after this.
-        unsafe { ext4::use_crc_instructions() }
+        unsafe { checksum::use_instructions() }
     }
 }
 
