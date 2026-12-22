@@ -632,18 +632,18 @@ pub fn send_process(process: &Arc<Process>, message: impl Into<Message>) -> Resu
 }
 
 /// Sends the signal `shot` of a timer of `process` to it, or to one thread.
+/// An error if there is no memory to queue it.
 pub(super) fn send_shot(
     process: &Arc<Process>,
     thread: Option<&Arc<Task>>,
     info: Siginfo,
     shot: Shot,
-) -> Fate {
+) -> Result<Fate, Errno> {
     let message = Message {
         shot: Some(shot),
         ..info.into()
     };
-    let sent = generate(process, thread, message);
-    sent.unwrap_or(Fate::Lost)
+    generate(process, thread, message)
 }
 
 /// Takes back the signal `shot` of a timer of `process`, if it is pending.
