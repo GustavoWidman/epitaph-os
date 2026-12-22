@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use crate::calendar::{clocks, Clocks};
 use crate::config::exec::priority;
-use crate::journal::{Filter, Journal, Output};
+use crate::journal::{Entry, Filter, Journal, Output};
 use crate::name::Name;
 use crate::value::{Usec, SEC};
 use crate::zone::{self, Zone, Zones, WEEKDAYS};
@@ -16,6 +16,8 @@ pub struct Reading {
     pub output: Output,
     /// Only the last of them.
     pub lines: Option<usize>,
+    /// Only this many more from the first on, as `-n +N` asks.
+    oldest: Option<usize>,
     pub follow: bool,
     pub reverse: bool,
     pub all: bool,
@@ -97,16 +99,23 @@ impl Reading {
                         explicit_lines = true;
                         // The number is optional.
                         let next = next == "all" || next.parse::<usize>().is_ok();
-                        reading.lines = match given || next {
-                            false => Some(LAST),
-                            true => match value()? {
-                                text if text == "all" => None,
-                                text => Some(
-                                    text.trim_start_matches('+')
-                                        .parse()
-                                        .map_err(|_| format!("Failed to parse lines '{text}'"))?,
-                                ),
-                            },
+                        let text = match given || next {
+                            false => LAST.to_string(),
+                            true => value()?,
+                        };
+                        let from_first = text.strip_prefix('+');
+                        let number = match text.as_str() {
+                            "all" => None,
+                            text => Some(
+                                from_first
+                                    .unwrap_or(text)
+                                    .parse()
+                                    .map_err(|_| format!("Failed to parse lines '{text}'"))?,
+                            ),
+                        };
+                        (reading.lines, reading.oldest) = match from_first {
+                            Some(_) => (None, number),
+                            None => (number, None),
                         };
                     }
                     "-b" | "--boot" => {
@@ -154,13 +163,18 @@ impl Reading {
         if reading.follow && reading.reverse {
             return Err("Please specify either --reverse or --follow, not both.".into());
         }
+        if reading.oldest.is_some() && (reading.follow || reading.reverse) {
+            return Err(
+                "--lines=+N is unsupported when --reverse or --follow is specified.".into(),
+            );
+        }
         if reading.after.is_some() && reading.filter.since.is_some() {
             return Err("Please specify only one of --since= and --after-cursor=.".into());
         }
         // A starting point takes precedence over the implied ten-line tail,
         // regardless of the order in which the options were given.
         if no_tail {
-            reading.lines = None;
+            (reading.lines, reading.oldest) = (None, None);
         } else if reading.follow
             && !explicit_lines
             && reading.filter.since.is_none()
@@ -169,6 +183,23 @@ impl Reading {
             reading.lines = Some(LAST);
         }
         Ok(Some(reading))
+    }
+
+    /// Whether `entry` is one to print, which counts it if only the oldest
+    /// are.
+    pub fn takes(&mut self, entry: &Entry) -> bool {
+        if !self.filter.admits(entry) || self.is_spent() {
+            return false;
+        }
+        if let Some(left) = &mut self.oldest {
+            *left -= 1;
+        }
+        true
+    }
+
+    /// Whether there is nothing more to print, however much is to come.
+    pub fn is_spent(&self) -> bool {
+        self.oldest == Some(0)
     }
 
     /// The number of the first entry to print.
