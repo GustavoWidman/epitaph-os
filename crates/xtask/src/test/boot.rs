@@ -656,6 +656,12 @@ impl Session {
                         fatal = Some((why, now));
                     }
                 }
+                if line.trim() == "nmi-test" {
+                    let send = r#"{"execute":"inject-nmi"}"#;
+                    if let Err(why) = self.monitor.connect().and_then(|mut qmp| qmp.run(send)) {
+                        fatal = Some((why, now));
+                    }
+                }
                 if let Some(step) =
                     usb::asked(line).filter(|_| matches!(image, Image::Usb | Image::UsbNet))
                 {

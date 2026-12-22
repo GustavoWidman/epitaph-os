@@ -52,17 +52,20 @@ const ICR_LOW: u32 = 0x300;
 const ICR_HIGH: u32 = 0x310;
 const ICR_DELIVERY_PENDING: u32 = 1 << 12;
 const ICR_ASSERT: u32 = 1 << 14;
+const ICR_TO_SELF: u32 = 0b01 << 18;
 const ICR_LEVEL: u32 = 1 << 15;
 const ICR_INIT: u32 = 0b101 << 8;
 const ICR_STARTUP: u32 = 0b110 << 8;
 const SPURIOUS: u32 = 0xf0;
 const LVT_TIMER: u32 = 0x320;
 const LVT_LINT0: u32 = 0x350;
+const LVT_LINT1: u32 = 0x360;
 const LVT_ERROR: u32 = 0x370;
 const TIMER_INITIAL_COUNT: u32 = 0x380;
 const TIMER_CURRENT_COUNT: u32 = 0x390;
 const TIMER_DIVIDE: u32 = 0x3e0;
 const LVT_MASKED: u32 = 1 << 16;
+const LVT_NMI: u32 = 0b100 << 8;
 const LVT_TSC_DEADLINE: u32 = 0b10 << 17;
 const SOFTWARE_ENABLE: u32 = 1 << 8;
 const DIVIDE_BY_16: u32 = 0b0011;
@@ -134,7 +137,8 @@ fn mask_pic() {
 }
 
 /// Enables this CPU's local APIC, in x2APIC mode when the CPU has it,
-/// with its timer and error interrupts masked.
+/// with its timer and error interrupts masked. The boot CPU takes the NMIs of
+/// the board.
 pub(super) fn init_local_apic() {
     let base = read_msr(IA32_APIC_BASE);
     if cpu::feature_ecx() & CPUID_X2APIC != 0 {
@@ -149,6 +153,13 @@ pub(super) fn init_local_apic() {
         }
     }
     write(LVT_LINT0, LVT_MASKED);
+    write(
+        LVT_LINT1,
+        match percpu::this().id {
+            0 => LVT_NMI,
+            _ => LVT_MASKED,
+        },
+    );
     write(LVT_ERROR, LVT_MASKED);
     write(LVT_TIMER, LVT_MASKED | u32::from(TIMER_VECTOR));
     write(TIMER_DIVIDE, DIVIDE_BY_16);
@@ -331,6 +342,7 @@ pub(super) fn handle_irq(vector: u8, user: bool) {
     } else if vector == KICK_VECTOR {
         // Acknowledged first: the handler may kick back.
         acknowledge();
+        super::nmi::report();
         crate::smp::on_kick();
         return;
     } else if vector == CONSOLE_VECTOR.load(Ordering::Relaxed) {
@@ -378,6 +390,24 @@ pub(super) fn allocate_msi(cpus: &[usize]) -> Result<Vec<(Msi, usize)>, &'static
 /// Sends the reschedule IPI to the CPU whose local APIC is `apic_id`.
 pub(super) fn send_kick(apic_id: u32) {
     send(apic_id, u32::from(KICK_VECTOR) | ICR_ASSERT);
+}
+
+/// Sends the reschedule IPI to this CPU from an NMI, which may have come in the
+/// middle of [`send`]. The destination that wrote stays, as this names none.
+pub(super) fn kick_self() {
+    const PATIENCE: u32 = 100_000;
+    let command = u32::from(KICK_VECTOR) | ICR_ASSERT | ICR_TO_SELF;
+    if XAPIC_BASE.load(Ordering::Relaxed) != 0 {
+        for _ in 0..PATIENCE {
+            if read(ICR_LOW) & ICR_DELIVERY_PENDING == 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        write(ICR_LOW, command);
+    } else if read_msr(IA32_APIC_BASE) & APIC_BASE_X2APIC != 0 {
+        write_msr(X2APIC_MSR_BASE + (ICR_LOW >> 4), command.into());
+    }
 }
 
 /// Sends INIT, which resets the CPU into waiting for a startup IPI.
