@@ -828,10 +828,19 @@ impl<F: Files> Manager<F> {
     pub fn handle(&mut self, clock: Clock, event: Event) -> Vec<Action> {
         self.clear_retired(&event);
         self.clock = clock;
-        // What it is about may be gone.
-        let known = |unit| self.units.get(unit).is_some();
-        if event.unit().is_none_or(known) {
-            self.on_event(event);
+        let gone = |unit| self.units.get(unit).is_none() || self.retired.contains(&unit);
+        match event {
+            event if !event.unit().is_some_and(gone) => self.on_event(event),
+            // The unit it is about is gone, but somebody waits for an answer.
+            Event::Adopted {
+                client: Some(client),
+                result,
+                ..
+            } => self.actions.push(Action::Reply { client, result }),
+            Event::Accepted { connection, .. } => {
+                self.actions.push(Action::CloseConnection(connection))
+            }
+            _ => {}
         }
         self.expire();
         loop {
