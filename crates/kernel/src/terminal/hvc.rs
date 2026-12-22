@@ -31,6 +31,7 @@ use virtio::Segment;
 
 use super::{console, Line, State, Terminal, TerminalFile, OUTPUT};
 use crate::{
+    block::Shutdown,
     dev::Node,
     device::{self, Device, What},
     irq::Handler,
@@ -420,6 +421,20 @@ fn show_log() {
             }
         }
     }
+}
+
+/// The console stops for another kernel alone. It is on until the machine goes
+/// off or starts again, as it shows what the kernel says to the end. Once it
+/// has stopped nobody waits for the host any more, which gets nothing.
+pub(crate) fn stop(function: &Function, how: Shutdown) -> Result<(), &'static str> {
+    if how != Shutdown::NextKernel {
+        return Ok(());
+    }
+    finish();
+    if let Some(Line::Host(host)) = get().map(|terminal| &terminal.line) {
+        host.is_silent.store(true, Ordering::Relaxed);
+    }
+    virtio_pci::stop(function, how)
 }
 
 /// Waits until the host has read all that the log and the terminal have for

@@ -238,6 +238,17 @@ fn take_ports(function: &Function) {
     }
 }
 
+/// Has the controller reach no memory.
+pub fn halt(function: &Function) -> core::result::Result<(), &'static str> {
+    let regs = function.registers(0, 0, function.regions[0].len as usize)?;
+    let op = regs.window(regs.read::<u32>(CAPLENGTH) as usize & 252, PORTSC)?;
+    op.write(USBCMD, 0u32);
+    match poll(SECOND, || op.read::<u32>(USBSTS) & HALTED != 0) {
+        true => Ok(()),
+        false => Err("the controller does not halt"),
+    }
+}
+
 impl Host {
     pub fn start(function: Function) -> Result<Arc<Self>> {
         function.enable();

@@ -14,6 +14,7 @@ use super::{
     Count, Device, Frame, Offloads, Port, ETHERNET_MTU,
 };
 use crate::{
+    block::Shutdown,
     device,
     irq::Handler,
     kprintln, log,
@@ -100,10 +101,14 @@ struct Net {
 }
 static CARDS: Mutex<Vec<Arc<Net>>> = Mutex::new(Vec::new());
 
-/// Stop DMA before firmware can take over. Interrupts keep the queues
-/// allocated even if a device fails to acknowledge the drain.
-pub fn shut_down() {
-    for net in CARDS.lock().iter() {
+/// Stop DMA before firmware or another kernel can take over. Interrupts keep
+/// the queues allocated even if a device fails to acknowledge the drain.
+/// Only another kernel, which uses the same memory, must not start then.
+pub fn stop(function: &Function, how: Shutdown) -> Result<()> {
+    let mut result = Ok(());
+    let cards = CARDS.lock();
+    let its = |net: &&Arc<Net>| net.function.address == function.address;
+    for net in cards.iter().filter(its) {
         let mut stopped = net.shutdown.lock();
         if *stopped {
             continue;
@@ -113,10 +118,14 @@ pub fn shut_down() {
         let stop = net.model.stop(&net.io, net.pairs.len());
         if let Err(why) = flush.and(stop) {
             log!(Warning, "Epitaph {} shutdown: {why}", net.function.address);
+            if how == Shutdown::NextKernel {
+                result = Err(why);
+            }
         }
         net.io.change(CTRL_EXT, DRIVER_LOADED, 0);
         net.function.disable_bus_master();
     }
+    result
 }
 
 pub fn probe(on: &Arc<device::Device>, function: Function) -> Result<()> {

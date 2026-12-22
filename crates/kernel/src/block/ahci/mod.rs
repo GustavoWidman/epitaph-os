@@ -114,6 +114,17 @@ fn reset(regs: &Registers) -> bool {
     done
 }
 
+/// Has the controller reach no memory: a reset stops every port.
+pub fn stop(function: &Function, how: super::Shutdown) -> Result<(), &'static str> {
+    if how != super::Shutdown::NextKernel {
+        return Ok(());
+    }
+    match reset(&function.registers(ABAR, 0, PORT_BASE)?) {
+        true => Ok(()),
+        false => Err("HBA reset timed out"),
+    }
+}
+
 pub fn probe(device: &Arc<Device>, function: Function) -> Result<(), &'static str> {
     function.enable();
     let hba = match Controller::take_over(function.clone()) {
