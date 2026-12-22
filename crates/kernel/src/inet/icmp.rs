@@ -17,7 +17,7 @@ use core::{
 
 use abi::{Errno, Ioctl};
 use net::{
-    bytes::Checksum,
+    bytes::{Checksum, HEAD},
     conf::V4,
     exception,
     icmp::{Error, Quoted},
@@ -896,7 +896,7 @@ impl RawSocket {
         if data[0] >> 4 != 4 || header_len < ipv4::HEADER || header_len > data.len() {
             return Err(invalid());
         }
-        let mut head = data[..header_len.min(net::bytes::HEAD)].to_vec();
+        let mut head = data[..header_len.min(HEAD)].to_vec();
         let dst = Ipv4Addr::new(head[16], head[17], head[18], head[19]);
         let src = Ipv4Addr::new(head[12], head[13], head[14], head[15]);
         let mut flow = self.flow(&options, Some(src.into()), dst.into());
@@ -920,6 +920,7 @@ impl RawSocket {
         head[10..12].copy_from_slice(&sum.to_be_bytes());
         let rest = Payload::from_bytes(Bytes::copy_from(&data[head.len()..]));
         let packet = Packet::new(&head, rest, Checksum::Unchecked);
+        let packet = with_headers_in_front(packet, header_len);
         let mut out = Queue::new(&self.net);
         out.send_from(packet, self.sender(&options, &path, seen));
         out.send()?;
@@ -1197,9 +1198,18 @@ fn plain(route: &Route, protocol: u8, data: Bytes) -> Packet {
             ipv6::HEADER
         }
     };
-    Packet::new(
-        &head[..length],
-        Payload::from_bytes(data),
-        Checksum::Unchecked,
-    )
+    let payload = Payload::from_bytes(data);
+    let packet = Packet::new(&head[..length], payload, Checksum::Unchecked);
+    with_headers_in_front(packet, length)
+}
+
+/// `packet`, whose upper-layer header at `upper` came with the data of a
+/// program, with that header in its front too: there the rules and whoever
+/// receives it read the ports.
+fn with_headers_in_front(mut packet: Packet, upper: usize) -> Packet {
+    /// The longest header with ports, that of TCP with every option.
+    const LONGEST: usize = 60;
+    let front = (upper + LONGEST).min(packet.len()).min(HEAD);
+    packet.front_mut(front);
+    packet
 }
