@@ -178,7 +178,7 @@ impl<D: Device> Volume<D> {
         if inode == old {
             return Ok(());
         }
-        self.reserve(0, 0, false)?;
+        self.reserve(Needs::IN_PLACE)?;
         let change = self.inode_change(id, inode)?;
         self.record(vec![change])
     }

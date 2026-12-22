@@ -448,6 +448,131 @@ fn a_full_volume_can_be_emptied() -> Result<()> {
     Ok(())
 }
 
+/// Fills the volume with one file until no block goes in, and takes the last
+/// `spare` blocks back. A change that adds an item needs more room than data
+/// does, so without them the first one would find none.
+fn fill(fs: &mut Volume<Disk>, name: &[u8], spare: usize) -> Result<u64> {
+    let id = fs.file(ROOT, name, b"")?;
+    let (mut at, mut blocks) = (0, 256);
+    while blocks != 0 {
+        match fs.write(id, at, &vec![7; blocks * BLOCK]) {
+            Ok(()) => at += blocks * BLOCK,
+            Err(Error::Full) => blocks /= 2,
+            Err(err) => return Err(err),
+        }
+    }
+    fs.truncate(id, at - spare * BLOCK)?;
+    Ok(id)
+}
+
+/// Makes a change for each number until one finds no room, and says how many
+/// there were.
+fn until_full(count: usize, mut change: impl FnMut(usize) -> Result<()>) -> Result<usize> {
+    for i in 0..count {
+        match change(i) {
+            Ok(()) => {}
+            Err(Error::Full) => return Ok(i),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(count)
+}
+
+/// Every other block that a file loses leaves an extent more and no place
+/// for a node.
+#[test]
+fn a_volume_full_of_extents_can_be_emptied() -> Result<()> {
+    let mut fs = format_disk(small(20_000))?;
+    let empty = fs.usage().free;
+    let names: Vec<_> = (0..1000).map(|i| format!("small {i}")).collect();
+    for name in &names {
+        fs.file(ROOT, name.as_bytes(), b"abc")?;
+    }
+    let large = fill(&mut fs, b"large", 32)?;
+    fs.checkpoint()?;
+    let blocks = fs.inode(large)?.size / BLOCK;
+    let holes = until_full(blocks / 2, |i| fs.punch(large, (2 * i + 1) * BLOCK, BLOCK))?;
+    assert!((100..blocks / 2).contains(&holes), "{holes}");
+    // One that is in use loses its name and goes later.
+    fs.unlink(ROOT, names[0].as_bytes(), true)?;
+    fs.update(ROOT, |inode| inode.perm = 0o700)?;
+    fs.fsync(ROOT)?;
+    let mut fs = mount(fs.disk)?;
+    assert_eq!(fs.release_orphans()?, 1);
+    for name in &names[1..500] {
+        fs.remove(ROOT, name.as_bytes())?;
+    }
+    fs.truncate(large, blocks / 2 * BLOCK)?;
+    fs.checkpoint()?;
+    let mut fs = mount(fs.disk)?;
+    fs.remove(ROOT, b"large")?;
+    for name in &names[500..] {
+        fs.remove(ROOT, name.as_bytes())?;
+    }
+    fs.checkpoint()?;
+    assert_eq!(mount(fs.disk)?.usage().free, empty);
+    Ok(())
+}
+
+/// A directory that takes names from another needs new leaves for them long
+/// before the other loses any.
+#[test]
+fn a_volume_full_of_names_can_be_emptied() -> Result<()> {
+    // Without a block to spare no name moves.
+    for (spare, least) in [(0, 0), (160, 100)] {
+        let mut fs = format_disk(small(8000))?;
+        let empty = fs.usage().free;
+        let (from, to) = (fs.mkdir(ROOT, b"from")?, fs.mkdir(ROOT, b"to")?);
+        let names: Vec<_> = (0..20_000).map(|i| format!("name {i:06}")).collect();
+        for name in &names {
+            fs.file(from, name.as_bytes(), b"x")?;
+        }
+        fill(&mut fs, b"large", spare)?;
+        fs.checkpoint()?;
+        let moved = until_full(names.len(), |i| {
+            let name = names[i].as_bytes();
+            fs.rename(from, name, to, name, 0)
+        })?;
+        assert!(moved >= least, "{moved}");
+        for (i, name) in names.iter().enumerate() {
+            let dir = if i < moved { to } else { from };
+            fs.remove(dir, name.as_bytes())?;
+        }
+        for name in [&b"from"[..], b"to", b"large"] {
+            fs.remove(ROOT, name)?;
+        }
+        fs.checkpoint()?;
+        assert_eq!(mount(fs.disk)?.usage().free, empty);
+    }
+    Ok(())
+}
+
+/// The rest of a file that is cut below a block goes into the tree.
+#[test]
+fn a_volume_full_of_cut_files_can_be_emptied() -> Result<()> {
+    let mut fs = format_disk(small(8000))?;
+    let empty = fs.usage().free;
+    let names: Vec<_> = (0..3000).map(|i| format!("{i}")).collect();
+    let ids = names
+        .iter()
+        .map(|name| fs.file(ROOT, name.as_bytes(), &[1; BLOCK]))
+        .collect::<Result<Vec<_>>>()?;
+    fill(&mut fs, b"large", 160)?;
+    fs.checkpoint()?;
+    let cut = until_full(ids.len(), |i| fs.truncate(ids[i], BLOCK - 96))?;
+    assert!((10..ids.len()).contains(&cut), "{cut}");
+    for id in ids {
+        fs.truncate(id, 0)?;
+    }
+    for name in &names {
+        fs.remove(ROOT, name.as_bytes())?;
+    }
+    fs.remove(ROOT, b"large")?;
+    fs.checkpoint()?;
+    assert_eq!(mount(fs.disk)?.usage().free, empty);
+    Ok(())
+}
+
 #[test]
 fn filling_a_hole_ends_in_a_full_disk() -> Result<()> {
     // Writes to the log, and past it to new blocks.

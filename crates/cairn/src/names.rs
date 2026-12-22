@@ -9,6 +9,9 @@ use super::*;
 
 /// Slots of one hash.
 const SLOTS: u64 = 128;
+/// More than the inode and the parent item of an object with one name take,
+/// with the header of an item for its content.
+pub(super) const SMALL: usize = 512;
 /// A device node of this kind and number covers a name of a lower layer.
 const WHITEOUT: Kind = Kind::CharDevice;
 
@@ -182,13 +185,13 @@ impl<D: Device> Volume<D> {
         } else {
             data.len().div_ceil(BLOCK)
         };
-        let mut items = if blocks == 0 { data.len() } else { 0 };
+        let mut items = SMALL + if blocks == 0 { data.len() } else { 0 };
         let attributes = attributes::items(self.next, new.attributes)?;
         items += attributes
             .iter()
             .map(|(_, v)| tree::ITEM_HEADER + v.len())
             .sum::<usize>();
-        self.reserve(blocks, items, true)?;
+        self.reserve(Needs::object(self.next, blocks, items))?;
         let id = self.next;
         let mut changes = Vec::new();
         let links = u32::from(name.is_some());
@@ -251,7 +254,7 @@ impl<D: Device> Volume<D> {
         if inode.kind == Kind::Directory {
             return Err(Error::Invalid);
         }
-        self.reserve(0, 0, true)?;
+        self.reserve(Needs::NAMES)?;
         let mut changes = Vec::new();
         if inode.links == 0 {
             changes.push((Key(0, ORPHAN, id), None));
@@ -344,7 +347,7 @@ impl<D: Device> Volume<D> {
                 self.check_empty(id)?;
             }
         }
-        self.reserve(0, 0, new.len() > old.len() || owner.is_some())?;
+        self.reserve(Needs::NAMES)?;
         let large = match target {
             Some((id, ..)) if flags != RENAME_EXCHANGE && !keep && self.is_large(id)? => Some(id),
             _ => None,
@@ -430,7 +433,7 @@ impl<D: Device> Volume<D> {
         let entry = self.entry(parent, name)?;
         let (id, key) = (entry.id, Key(parent, NAME, entry.position));
         self.check_empty(id)?;
-        self.reserve(0, 0, false)?;
+        self.reserve(Needs::REMOVAL)?;
         let large = !keep && self.is_large(id)?;
         let mut changes = vec![(key, None)];
         self.drop_name(id, parent, name, keep || large, &mut changes)?;
@@ -489,7 +492,7 @@ impl<D: Device> Volume<D> {
             return Err(Error::Invalid);
         }
         self.cut(id, 0)?;
-        self.reserve(0, 0, false)?;
+        self.reserve(Needs::REMOVAL)?;
         let mut changes = vec![(Key(0, ORPHAN, id), None)];
         self.delete_object(id, &mut changes)?;
         self.record(changes)

@@ -68,8 +68,11 @@ impl<D: Device> Volume<D> {
             (Err(free), Some(_)) => free.ok_or(Error::Full)?,
             (Err(_), None) => return Err(Error::Missing),
         };
-        let bytes = item.as_ref().map_or(0, Vec::len);
-        self.reserve(0, bytes, item.is_some())?;
+        let old = self.tree.get(key).map(<[u8]>::len);
+        self.reserve(match &item {
+            Some(item) if old.is_none_or(|old| old < item.len()) => Needs::ITEM,
+            _ => Needs::REMOVAL,
+        })?;
         inode.ctime = self.now;
         self.record(vec![(key, item), self.inode_change(id, inode)?])
     }

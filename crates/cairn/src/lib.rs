@@ -282,6 +282,121 @@ fn changes(mut body: &[u8]) -> Result<Vec<Change>> {
     Ok(changes)
 }
 
+/// The most blocks of a file that find room in their place, whatever else the
+/// volume has, when one call of [`Volume::store`] overwrites them.
+pub const MOST_STORED: usize = 256;
+
+/// The leaves that every change that grows the volume leaves places for, so
+/// that a full one can still be emptied and what it has overwritten.
+///
+/// An unlink writes six leaves and adds one: see [`Needs::REMOVAL`]. An
+/// overwrite of [`MOST_STORED`] blocks writes eight. One has the inode and
+/// two have the ends of the blocks. Those in between have nothing but extents
+/// of these blocks, which are less than three quarters of a node. A
+/// checkpoint joins a leaf below a quarter with a neighbour, so at most two
+/// have more than that, with one below it before, after and between them.
+const SPARE: usize = 8;
+
+const _: () = assert!(MOST_STORED * data::EXTENT_ITEM < tree::NODE * 3 / 4);
+
+/// The room a change needs.
+#[derive(Clone, Copy, Default)]
+struct Needs {
+    /// Blocks for data.
+    blocks: usize,
+    /// Leaves it changes besides those of `range`.
+    touched: usize,
+    /// Items it adds or gives more bytes anywhere but in `range`. Each makes
+    /// one leaf more at most.
+    items: usize,
+    /// Keys that it may change all items of, and the bytes of what it adds to
+    /// them.
+    range: Option<(Key, Key)>,
+    bytes: usize,
+    /// Whether it leaves [`SPARE`] places. One that only takes items away or
+    /// changes them in place does not, and always finds room.
+    grows: bool,
+}
+
+impl Needs {
+    /// A change of what an inode or the blocks of a file have, all in place.
+    const IN_PLACE: Self = Self {
+        blocks: 0,
+        touched: 1,
+        items: 0,
+        range: None,
+        bytes: 0,
+        grows: false,
+    };
+
+    /// A change that takes items away. An unlink has two names, the inode of
+    /// the directory, up to two leaves that lose a part of the object's
+    /// items, and the item of an orphan, which is the only one that comes. A
+    /// whole leaf that goes is not written.
+    const REMOVAL: Self = Self {
+        touched: 6,
+        items: 1,
+        ..Self::IN_PLACE
+    };
+
+    /// A change that adds an item to an object, or gives one more bytes. It
+    /// can take away another one, and changes the inode.
+    const ITEM: Self = Self {
+        touched: 3,
+        items: 1,
+        grows: true,
+        ..Self::IN_PLACE
+    };
+
+    /// A change of names. An exchange has two names, two inodes of
+    /// directories, and of each object an inode and a parent item that moves.
+    /// A rename over another object has the leaves of an unlink more. What
+    /// they add goes to six places at most.
+    const NAMES: Self = Self {
+        touched: 17,
+        items: 6,
+        grows: true,
+        ..Self::IN_PLACE
+    };
+
+    /// A new object with the number `id`, with `blocks` of data and `bytes`
+    /// of other items. Its name or the item of an orphan comes with it, and
+    /// the inode of the directory changes.
+    fn object(id: u64, blocks: usize, bytes: usize) -> Self {
+        Self {
+            blocks,
+            touched: 2,
+            items: 1,
+            range: Some((Key(id, 0, 0), Key(id, u8::MAX, u64::MAX))),
+            bytes: bytes.saturating_add(blocks.saturating_mul(data::EXTENT_ITEM)),
+            grows: true,
+        }
+    }
+
+    /// A change of the blocks `start..end` of a file that adds `blocks` of
+    /// data. Each may need an extent of its own. The inode changes, and with
+    /// new blocks an item with the content may go.
+    fn data(id: u64, start: usize, end: usize, blocks: usize) -> Self {
+        Self {
+            blocks,
+            touched: 1 + usize::from(blocks != 0),
+            bytes: blocks.saturating_mul(data::EXTENT_ITEM),
+            grows: blocks != 0,
+            ..Self::IN_PLACE
+        }
+        .over(id, start, end)
+    }
+
+    /// Has the leaves of the blocks `start..end` of a file changed as well.
+    fn over(self, id: u64, start: usize, end: usize) -> Self {
+        let range = (Key(id, EXTENT, start as u64), Key(id, EXTENT, end as u64));
+        Self {
+            range: Some(range),
+            ..self
+        }
+    }
+}
+
 pub struct Volume<D> {
     disk: D,
     tree: Tree,
@@ -390,8 +505,8 @@ impl<D: Device> Volume<D> {
     }
 
     pub fn usage(&self) -> Usage {
-        // As for a change that describes a block of data.
-        let keep = self.nodes(1, true);
+        // As for a new file with a block of data.
+        let keep = self.nodes(&Needs::object(self.next, 1, names::SMALL));
         let free = self.space.unused() as usize;
         // Without a checkpoint to come, places do not become more.
         let full = self.space.unused() == self.space.free() && self.space.places() < keep;
@@ -468,33 +583,43 @@ impl<D: Device> Volume<D> {
         result
     }
 
-    /// Places for nodes that have to be free for a change of the tree by
-    /// `bytes`.
+    /// Places for nodes that have to be free for a change with these `needs`,
+    /// so that a checkpoint can follow it.
     ///
-    /// A change reaches nine leaves at most: a rename has two directories
-    /// with a name each and two objects with their parents, and an orphan.
-    /// It splits a few and may add a level. Only a change that `grows` the
-    /// volume has to leave the same once more, for one that empties it.
-    fn nodes(&self, bytes: usize, grows: bool) -> u32 {
-        let (leaves, nodes) = self.tree.nodes();
-        let change = leaves.min(9) + 3;
-        let twice = if grows { 2 } else { 1 };
-        let keep = nodes + twice * change + bytes.div_ceil(tree::NODE / 4);
-        u32::try_from(keep).unwrap_or(u32::MAX)
+    /// One that grows the volume needs more than that. A checkpoint gives
+    /// back the places of the nodes it replaces, but those of leaves that
+    /// came since the last are gone for good. What is left after it has to do
+    /// for the [`SPARE`] leaves and one more checkpoint, which then gives
+    /// back as much as it takes. A checkpoint in between changes nothing about
+    /// that.
+    fn nodes(&self, needs: &Needs) -> u32 {
+        let mut touched = needs.touched;
+        let mut added = needs.items;
+        if let Some(range) = needs.range {
+            touched += self.tree.leaves_of(range);
+            added += self.tree.splits(range, needs.bytes);
+        }
+        let mut nodes = self.tree.written(touched, added);
+        if needs.grows {
+            nodes = nodes.max(self.tree.lasting(added, SPARE));
+        }
+        u32::try_from(nodes).unwrap_or(u32::MAX)
     }
 
-    /// Finds room for a change ahead of it: `blocks` for data and nodes for
-    /// `bytes` of items besides those that describe the blocks. Takes a
-    /// checkpoint if what it sets free is needed, and waits for a trim that
-    /// has too much.
-    fn reserve(&mut self, blocks: usize, bytes: usize, grows: bool) -> Result<()> {
-        // An extent has up to 256 blocks and a checksum for each.
-        let bytes = bytes + 5 * blocks;
-        let blocks = u32::try_from(blocks).map_err(|_| Error::Full)?;
+    /// The places for nodes that a change with these `needs` keeps, if there
+    /// is room for it.
+    fn finds(&self, needs: &Needs) -> Option<u32> {
+        let keep = self.nodes(needs);
+        let is_room = self.space.places() >= keep && self.space.room(keep) as usize >= needs.blocks;
+        is_room.then_some(keep)
+    }
+
+    /// Finds room for a change ahead of it. Takes a checkpoint if what it
+    /// sets free is needed, and waits for a trim that has too much.
+    fn reserve(&mut self, needs: Needs) -> Result<()> {
         let mut saved = false;
         loop {
-            let keep = self.nodes(bytes, grows);
-            if self.space.places() >= keep && self.space.room(keep) >= blocks {
+            if let Some(keep) = self.finds(&needs) {
                 self.keep = keep;
                 return Ok(());
             }
@@ -503,7 +628,7 @@ impl<D: Device> Volume<D> {
                 continue;
             }
             let better = self.space.unused() - self.space.free() != 0 || self.tree.is_changed();
-            if saved || !better || self.space.unused() < blocks {
+            if saved || !better || (self.space.unused() as usize) < needs.blocks {
                 return Err(Error::Full);
             }
             self.checkpoint()?;
@@ -674,7 +799,7 @@ impl<D: Device> Volume<D> {
 
     fn save(&mut self) -> Result<()> {
         // The new nodes may need what a trim has.
-        if self.space.places() < self.nodes(0, false) {
+        if self.space.places() < self.nodes(&Needs::IN_PLACE) {
             self.settle_discards();
         }
         // A new root can commit fresh blocks directly. Only in-place
