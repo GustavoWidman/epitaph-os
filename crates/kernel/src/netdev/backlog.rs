@@ -11,12 +11,13 @@
 //!
 //! Interfaces may also form a loop, a bridge with both ends of a `veth` for
 //! one, in which a frame goes round for ever. After [`BUDGET`] hops a thread
-//! of the CPU goes on with the queue, and shares the CPU with others.
+//! of the CPU goes on with the queue, and shares the CPU with others. Frames
+//! that leave the queueing discipline of an interface count as hops too.
 
 use alloc::{collections::VecDeque, sync::Arc};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use super::{above, ethernet, Count, Frame, Port};
+use super::{above, ethernet, qdisc, Count, Frame, Port};
 use crate::{
     irq, log,
     percpu::{self, CpuSet},
@@ -32,19 +33,23 @@ const ROOM: usize = 20 << 10;
 /// it lets others run. Linux's `netdev_budget`.
 const BUDGET: usize = 300;
 
-#[derive(Clone, Copy)]
-enum Way {
+/// How many frames of a queueing discipline leave it in one go.
+const DRAIN: usize = 8;
+
+enum Work {
     /// The interface receives the frame, which is for this machine, whatever
     /// its address, if `ours` says so.
-    In { ours: bool },
-    /// The interface sends it.
-    Out,
+    In { frame: Frame, ours: bool },
+    /// The interface sends the frame.
+    Out(Frame),
+    /// The interface sends what waits in its queueing discipline, for who set
+    /// its `running`.
+    Drain,
 }
 
 struct Hop {
     port: Arc<Port>,
-    frame: Frame,
-    way: Way,
+    work: Work,
 }
 
 /// The frames on their way on one CPU, which alone touches them. The flags
@@ -96,7 +101,7 @@ impl Backlog {
             .hops
             .lock()
             .iter()
-            .filter(|hop| matches!(hop.way, Way::In { .. }))
+            .filter(|hop| matches!(hop.work, Work::In { .. }))
             .count();
         [
             self.processed.load(Ordering::Relaxed),
@@ -106,20 +111,20 @@ impl Backlog {
         ]
     }
 
-    fn push(&self, port: &Arc<Port>, frame: Frame, way: Way) {
+    fn push(&self, port: &Arc<Port>, work: Work) {
         let mut hops = self.hops.lock();
-        if hops.len() >= super::qdisc::BACKLOG.load(Ordering::Relaxed) as usize {
-            if matches!(way, Way::In { .. }) {
+        let full = hops.len() >= qdisc::BACKLOG.load(Ordering::Relaxed) as usize;
+        match work {
+            Work::In { .. } if full => {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
+                return port.count(Count::ReceiveDropped);
             }
-            port.count(match way {
-                Way::In { .. } => Count::ReceiveDropped,
-                Way::Out => Count::SendDropped,
-            });
-            return;
+            Work::Out(_) if full => return port.count(Count::SendDropped),
+            // There is one at most for each interface, which waits for it.
+            _ => {}
         }
         let port = port.clone();
-        hops.push_back(Hop { port, frame, way });
+        hops.push_back(Hop { port, work });
         self.waiting.store(true, Ordering::Relaxed);
     }
 
@@ -142,16 +147,37 @@ impl Backlog {
         waiting
     }
 
-    /// Does up to [`BUDGET`] of the hops that wait, for who set `emptied`, and
+    /// Does about [`BUDGET`] of the hops that wait, for who set `emptied`, and
     /// says whether others still do.
     fn go_on(&self) -> bool {
-        (0..BUDGET).all(|_| {
-            self.step(|| {
-                if let Some(Hop { port, frame, way }) = self.pop() {
-                    go(&port, frame, way);
+        let mut done = 0;
+        while done < BUDGET {
+            let waiting = self.step(|| {
+                if let Some(Hop { port, work }) = self.pop() {
+                    done += self.go(&port, work);
                 }
-            })
-        })
+            });
+            if !waiting {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Does `work` at `port`, and says how many hops that were.
+    fn go(&self, port: &Arc<Port>, work: Work) -> usize {
+        match work {
+            Work::In { frame, ours } => ethernet::arrive(port, frame, ours),
+            Work::Out(frame) => above::send_by(port, frame),
+            Work::Drain => {
+                let (sent, more) = qdisc::drain(port, DRAIN);
+                if more {
+                    self.push(port, Work::Drain);
+                }
+                return sent.max(1);
+            }
+        }
+        1
     }
 
     /// The thread of the CPU, which is the only one it runs on.
@@ -185,26 +211,34 @@ pub fn receive(port: &Arc<Port>, frame: Frame) {
 /// [`receive`] for a frame that is known to be for this machine if `ours`
 /// says so, whatever address it has.
 pub fn receive_as(port: &Arc<Port>, frame: Frame, ours: bool) {
-    take(port, frame, Way::In { ours });
+    take(port, Work::In { frame, ours });
 }
 
 /// Has `port` send `frame`, for an interface that stands on it.
 pub fn send(port: &Arc<Port>, frame: Frame) {
-    take(port, frame, Way::Out);
+    take(port, Work::Out(frame));
 }
 
-fn take(port: &Arc<Port>, frame: Frame, way: Way) {
+/// Has `port` send what waits in its queueing discipline, for who set its
+/// `running`.
+pub(super) fn drain(port: &Arc<Port>) {
+    take(port, Work::Drain);
+}
+
+fn take(port: &Arc<Port>, work: Work) {
     let backlog = &percpu::this().backlog;
     if backlog.emptied.load(Ordering::Relaxed) {
         if backlog.waiting.load(Ordering::Relaxed) || !irq::has_room(ROOM) {
-            backlog.push(port, frame, way);
+            backlog.push(port, work);
         } else {
-            go(port, frame, way);
+            backlog.go(port, work);
         }
         return;
     }
     backlog.emptied.store(true, Ordering::Relaxed);
-    let mut waiting = backlog.step(|| go(port, frame, way));
+    let mut waiting = backlog.step(|| {
+        backlog.go(port, work);
+    });
     while waiting {
         waiting = backlog.go_on();
         if waiting && backlog.has_thread.load(Ordering::Acquire) {
@@ -212,12 +246,5 @@ fn take(port: &Arc<Port>, frame: Frame, way: Way) {
             backlog.work.wake_one();
             return;
         }
-    }
-}
-
-fn go(port: &Port, frame: Frame, way: Way) {
-    match way {
-        Way::In { ours } => ethernet::arrive(port, frame, ours),
-        Way::Out => above::send_by(port, frame),
     }
 }
