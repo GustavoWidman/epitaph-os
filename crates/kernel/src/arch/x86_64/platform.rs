@@ -6,6 +6,7 @@ use crate::{
     acpi::{ByteRegister, Fadt, Madt},
     arch::contract::platform::{CpuStart, Platform},
     irq::Msi,
+    percpu,
     time::{self, Instant},
 };
 
@@ -32,6 +33,7 @@ impl Platform for X86_64 {
         apic::enable_timer();
         kvm::share_acknowledgements();
         machine_check::init_cpu();
+        cpu::name_cpu(percpu::this().id);
         serial::serial().enable_receive_interrupt();
     }
 
@@ -41,6 +43,7 @@ impl Platform for X86_64 {
         apic::enable_timer();
         kvm::share_acknowledgements();
         machine_check::init_cpu();
+        cpu::name_cpu(percpu::this().id);
     }
 
     /// The x2APIC ID from CPUID leaf 0xb when the CPU has the leaf, else

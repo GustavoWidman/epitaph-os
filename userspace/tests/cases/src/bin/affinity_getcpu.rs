@@ -1,8 +1,8 @@
 //! CPU affinity and the current CPU. `sched_getaffinity` reports the online
 //! CPUs, as many as `/proc/cpuinfo` lists processors, `/proc/stat` lists
 //! `cpuN` lines and `sysconf` counts. Pinning to each CPU in turn moves the
-//! thread there at once, as `sched_getcpu` shows. A mask with no online CPU
-//! is refused with `EINVAL`.
+//! thread there at once, as `sched_getcpu` shows, and on x86_64 the CPU
+//! itself. A mask with no online CPU is refused with `EINVAL`.
 
 use std::ffi::c_int;
 use std::fs;
@@ -27,6 +27,8 @@ fn main() {
         if on != want {
             fail(format!("pinned to CPU {want}, running on CPU {on}"));
         }
+        #[cfg(target_arch = "x86_64")]
+        names_itself(want);
     }
     refuses(&cpu::mask_of(&[]), "an empty mask");
     // The last CPU a mask can name; QEMU machines have far fewer.
@@ -36,6 +38,31 @@ fn main() {
     );
     if let Err(err) = cpu::set_affinity(&start) {
         fail(format!("restoring the affinity failed: {err}"));
+    }
+}
+
+/// `rdtscp` and `rdpid` give the number of the CPU, below that of its node.
+#[cfg(target_arch = "x86_64")]
+fn names_itself(want: usize) {
+    use std::arch::asm;
+    use std::arch::x86_64::{__cpuid, __cpuid_count, __rdtscp};
+
+    let check = |on: u64, how: &str| {
+        if on & 0xfff != want as u64 {
+            fail(format!("{how} gives {on:#x} on CPU {want}"));
+        }
+    };
+    if __cpuid(0x8000_0001).edx & 1 << 27 != 0 {
+        let mut on = 0;
+        // SAFETY: the CPU has the instruction, which writes to `on`.
+        unsafe { __rdtscp(&mut on) };
+        check(on.into(), "rdtscp");
+    }
+    if __cpuid(0).eax >= 7 && __cpuid_count(7, 0).ecx & 1 << 22 != 0 {
+        let on: u64;
+        // SAFETY: the CPU has the instruction, `rdpid rax`.
+        unsafe { asm!(".byte 0xf3, 0x0f, 0xc7, 0xf8", out("rax") on, options(nomem, nostack)) };
+        check(on, "rdpid");
     }
 }
 
