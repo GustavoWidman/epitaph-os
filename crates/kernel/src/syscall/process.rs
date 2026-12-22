@@ -12,7 +12,9 @@ use abi::{
 use super::{cred, pidfd, read_path, seccomp, signal::find_thread, with_caller, Result, ARG_MAX};
 use crate::{
     arch::{CurrentArch, TrapFrame, User},
+    block::Shutdown,
     cgroup::memory,
+    device,
     exec::Strings,
     mm::{user::MMAP_MIN, VirtAddr, PAGE_SIZE, USER_END},
     power,
@@ -566,13 +568,12 @@ pub fn reboot(magic1: u32, magic2: u32, cmd: u32) -> Result {
             Ok(0)
         }
         REBOOT_CMD_POWER_OFF | REBOOT_CMD_HALT => {
-            crate::netdev::intel::shut_down();
-            crate::block::shut_down(crate::block::Shutdown::PowerOff);
+            // What does not stop must not keep the machine on.
+            let _ = device::shut_down(Shutdown::PowerOff);
             power::power_off()
         }
         REBOOT_CMD_RESTART | REBOOT_CMD_RESTART2 => {
-            crate::netdev::intel::shut_down();
-            crate::block::shut_down(crate::block::Shutdown::Restart);
+            let _ = device::shut_down(Shutdown::Restart);
             power::reset()
         }
         _ => Err(Errno::EINVAL),

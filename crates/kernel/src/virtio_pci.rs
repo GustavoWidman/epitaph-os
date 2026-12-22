@@ -8,6 +8,7 @@ use core::{ops::RangeInclusive, ptr::NonNull, time::Duration};
 use virtio::{Layout, SplitQueue};
 
 use crate::{
+    block::Shutdown,
     device::poll,
     mm::{frame, PhysAddr},
     mmio::Registers,
@@ -76,6 +77,23 @@ const COMMON_LEN: usize = 0x38;
 /// How long a reset may take. One that was unplugged never says it is done.
 const RESET_LIMIT: Duration = Duration::from_secs(5);
 
+/// Resets the device, which then reaches none of its queues.
+pub fn stop(function: &Function, _how: Shutdown) -> Result<(), &'static str> {
+    // One with only the legacy interface has no driver.
+    let Some((window, _)) = structure(function, CFG_COMMON) else {
+        return Ok(());
+    };
+    if (window.len as usize) < COMMON_LEN {
+        return Ok(());
+    }
+    let common = function.registers(window.bar, u64::from(window.offset), COMMON_LEN)?;
+    common.write(DEVICE_STATUS, 0u8);
+    match poll(RESET_LIMIT, || common.read::<u8>(DEVICE_STATUS) == 0) {
+        true => Ok(()),
+        false => Err("the device does not reset"),
+    }
+}
+
 /// A device's register windows.
 pub struct Transport {
     pub function: Function,
@@ -93,34 +111,32 @@ struct Window {
     len: u32,
 }
 
+/// Where the first capability for the structure `kind` points, and where the
+/// capability is.
+fn structure(function: &Function, kind: u8) -> Option<(Window, u16)> {
+    let (_, cap) = function
+        .capabilities()
+        .into_iter()
+        .find(|&(id, cap)| id == CAP_VENDOR && function.read8(cap + 3) == kind)?;
+    let window = Window {
+        bar: function.read8(cap + 4),
+        offset: function.read32(cap + 8),
+        len: function.read32(cap + 12),
+    };
+    Some((window, cap))
+}
+
 impl Transport {
     /// Maps the structures the modern capabilities point at; fails for a
     /// device that has only the legacy interface.
     pub fn new(function: Function) -> Result<Transport, &'static str> {
-        let mut common = None;
-        let mut notify = None;
-        let mut device = None;
-        for (id, cap) in function.capabilities() {
-            if id != CAP_VENDOR {
-                continue;
-            }
-            let window = Window {
-                bar: function.read8(cap + 4),
-                offset: function.read32(cap + 8),
-                len: function.read32(cap + 12),
-            };
-            match function.read8(cap + 3) {
-                CFG_COMMON if common.is_none() => common = Some(window),
-                CFG_NOTIFY if notify.is_none() => {
-                    notify = Some((window, function.read32(cap + 16)));
-                }
-                CFG_DEVICE if device.is_none() => device = Some(window),
-                _ => {}
-            }
-        }
-        let common = common.ok_or("no virtio common configuration")?;
-        let (notify, notify_multiplier) = notify.ok_or("no virtio notification structure")?;
-        let device = device.ok_or("no virtio device configuration")?;
+        let (common, _) =
+            structure(&function, CFG_COMMON).ok_or("no virtio common configuration")?;
+        let (notify, notify_cap) =
+            structure(&function, CFG_NOTIFY).ok_or("no virtio notification structure")?;
+        let (device, _) =
+            structure(&function, CFG_DEVICE).ok_or("no virtio device configuration")?;
+        let notify_multiplier = function.read32(notify_cap + 16);
         if (common.len as usize) < COMMON_LEN {
             return Err("a short virtio common configuration");
         }

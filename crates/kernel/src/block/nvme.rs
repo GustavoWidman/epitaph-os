@@ -226,6 +226,40 @@ pub fn probe(device: &Arc<Device>, function: Function) -> Result<(), &'static st
     listed
 }
 
+/// Has the controller reach no memory, once its disks are shut down.
+pub fn stop(function: &Function, how: super::Shutdown) -> Result<(), &'static str> {
+    if how != super::Shutdown::NextKernel {
+        return Ok(());
+    }
+    let registers = function.registers(0, 0, DOORBELLS)?;
+    disable(&registers, Capabilities(registers.read(CAP)))
+}
+
+fn disable(registers: &Registers, capabilities: Capabilities) -> Result<(), &'static str> {
+    registers.write(CC, registers.read::<u32>(CC) & !CC_ENABLE);
+    wait_for(registers, ready_timeout(capabilities), |status| {
+        status & CSTS_READY == 0
+    })
+    .map(drop)
+    .ok_or("the controller does not stop")
+}
+
+/// Waits until `done` holds of a controller's status, and returns that. `None`
+/// if it takes longer than `limit`, or at once if the controller is gone.
+fn wait_for(registers: &Registers, limit: Duration, done: impl Fn(u32) -> bool) -> Option<u32> {
+    let mut status = GONE;
+    let ended = poll(limit, || {
+        status = registers.read(CSTS);
+        status == GONE || done(status)
+    });
+    Some(status).filter(|&status| ended && status != GONE)
+}
+
+fn ready_timeout(capabilities: Capabilities) -> Duration {
+    // A controller that says 0 gets a moment all the same.
+    Duration::from_millis(capabilities.ready_timeout_ms().max(500))
+}
+
 /// The entries of an I/O queue pair.
 fn entries(capabilities: Capabilities) -> u16 {
     capabilities
@@ -348,28 +382,16 @@ impl Controller {
     }
 
     fn ready_timeout(&self) -> Duration {
-        // A controller that says 0 gets a moment all the same.
-        Duration::from_millis(self.capabilities.ready_timeout_ms().max(500))
+        ready_timeout(self.capabilities)
     }
 
-    /// Waits until `done` holds of the controller's status, and returns that.
-    /// `None` if it takes longer than `limit`, or at once if the controller is
-    /// gone.
     fn wait_for(&self, limit: Duration, done: impl Fn(u32) -> bool) -> Option<u32> {
-        let mut status = GONE;
-        let ended = poll(limit, || {
-            status = self.read(CSTS);
-            status == GONE || done(status)
-        });
-        Some(status).filter(|&status| ended && status != GONE)
+        wait_for(&self.registers, limit, done)
     }
 
     /// Stops the controller, which then reaches no memory.
     fn disable(&self) -> Result<(), &'static str> {
-        self.write(CC, self.read(CC) & !CC_ENABLE);
-        self.wait_for(self.ready_timeout(), |status| status & CSTS_READY == 0)
-            .map(drop)
-            .ok_or("the controller does not stop")
+        disable(&self.registers, self.capabilities)
     }
 
     /// Resets the controller and starts it with an empty admin queue.

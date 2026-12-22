@@ -10,7 +10,9 @@ mod stream;
 mod topology;
 mod transfer;
 pub(crate) mod tree;
-use crate::{device::Device, dma::Shared, log, pci::Function, sched, sync::Mutex, time};
+use crate::{
+    block::Shutdown, device::Device, dma::Shared, log, pci::Function, sched, sync::Mutex, time,
+};
 use ::usb::{
     descriptor::{Device as Identity, Endpoint, Interface},
     Setup,
@@ -77,6 +79,11 @@ fn changed() {
 pub fn probe(on: &Arc<Device>, function: Function) -> core::result::Result<(), &'static str> {
     CONTROLLERS.lock().push((on.clone(), function));
     Ok(())
+}
+
+/// Brings the controller to rest, whether or not one was started on it.
+pub fn stop(function: &Function, _how: Shutdown) -> core::result::Result<(), &'static str> {
+    host::halt(function)
 }
 
 pub fn start() {

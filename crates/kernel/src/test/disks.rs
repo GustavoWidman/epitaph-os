@@ -9,7 +9,8 @@ use abi::Errno;
 use super::{check, storage::ram_device_with, Test, TestResult};
 use crate::{
     block::{self, nvme, virtio_scsi, watchdog, Batch, BlockDevice, Op, Segment, SECTOR_SIZE},
-    device::poll,
+    device::{self, poll},
+    kprintln,
     mm::{self, frame, PAGE_SIZE},
     sched,
     sync::IrqSpinLock,
@@ -19,6 +20,7 @@ use crate::{
 pub(super) const TESTS: &[Test] = &[
     ("names_and_sizes", names_and_sizes),
     ("scsi_long_answer", scsi_long_answer),
+    ("every_bus_master_can_stop", every_bus_master_can_stop),
     ("sata_bad_sectors", sata_bad_sectors),
     ("sata_timeouts", sata_timeouts),
     ("optical_reads", optical_reads),
@@ -49,6 +51,19 @@ fn disk(name: &str) -> Result<Arc<BlockDevice>, &'static str> {
 
 fn disks() -> Result<[Arc<BlockDevice>; 2], &'static str> {
     Ok([disk("sda")?, disk("nvme0n1")?])
+}
+
+/// Another kernel may only start once no device writes to memory any more, for
+/// which each needs a driver: every driver has to say how its device stops.
+fn every_bus_master_can_stop() -> TestResult {
+    let mut unstopped = device::unstopped().into_iter();
+    match unstopped.next() {
+        Some(address) => {
+            kprintln!("{address} has no driver and may write to memory");
+            Err("a device may write to memory and has no driver")
+        }
+        None => Ok(()),
+    }
 }
 
 fn names_and_sizes() -> TestResult {

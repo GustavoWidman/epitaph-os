@@ -108,6 +108,9 @@ pub struct Request {
 pub enum Shutdown {
     PowerOff,
     Restart,
+    /// Another kernel starts in this one's place, and the devices must reach
+    /// none of this one's memory by then.
+    NextKernel,
 }
 
 /// What a disk's driver does.
@@ -117,7 +120,7 @@ pub trait Driver: Send + Sync {
     /// completion is signalled once.
     fn submit(&self, requests: Vec<Request>);
 
-    /// Prepares the hardware for power off or a restart. Requests
+    /// Prepares the disk for power off or a restart. Requests
     /// sent from here on may never complete. Called once for each disk of
     /// the hardware.
     fn shut_down(&self, _how: Shutdown) {}

@@ -156,12 +156,6 @@ impl Function {
         }
     }
 
-    /// Whether the device may reach memory.
-    #[cfg(feature = "ktest")]
-    pub fn is_bus_master(&self) -> bool {
-        self.read16(COMMAND) & COMMAND_BUS_MASTER != 0
-    }
-
     /// The ID the function's DMA and MSI writes carry: bus, device and
     /// function.
     pub fn requester_id(&self) -> u32 {
@@ -220,6 +214,17 @@ impl Function {
     /// Keeps the device from reaching memory.
     pub fn disable_bus_master(&self) {
         self.write16(COMMAND, self.read16(COMMAND) & !COMMAND_BUS_MASTER);
+    }
+
+    /// Whether the device may reach memory.
+    pub fn is_bus_master(&self) -> bool {
+        self.read16(COMMAND) & COMMAND_BUS_MASTER != 0
+    }
+
+    /// Whether it is there to pass on what others send, as a bridge is.
+    pub fn is_passing_on(&self) -> bool {
+        const BRIDGE: u32 = 0x06;
+        self.class >> 16 == BRIDGE
     }
 
     pub fn revision(&self) -> u8 {
