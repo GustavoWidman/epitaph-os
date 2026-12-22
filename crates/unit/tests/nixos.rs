@@ -13,6 +13,7 @@ use unit::load::snapshot::{Snapshot, Tree};
 use unit::load::{Files, Loader};
 use unit::manager::{Action, Clock, Event, Manager, Request};
 use unit::name::Name;
+use unit::words;
 
 struct Disk;
 
@@ -128,8 +129,8 @@ fn narrow_order_is_implied_by_systemd_and_keeps_the_boot_jobs() {
             let id = manager.find(&unit.name).unwrap();
             for (key, value) in manager.properties(id) {
                 if key == "After" {
-                    for other in value.split_whitespace() {
-                        edges.insert((unit.name.clone(), Name::new(other)));
+                    for other in words::split(&value).unwrap() {
+                        edges.insert((unit.name.clone(), Name::new(&other)));
                     }
                 }
             }
@@ -190,9 +191,11 @@ fn every_unit_loads_the_same_from_the_snapshot() {
             let canonical = disk.canonical(&name);
             assert_eq!(cached.canonical(&name), canonical);
             let expected = disk.load(&canonical);
-            let actual = cached.load(&canonical);
+            let mut actual = cached.load(&canonical);
             assert_eq!(actual.load, expected.load, "{name}");
             assert_eq!(actual.deps, expected.deps, "{name}");
+            // A snapshot has one stamp for all its files, which is not the disk's.
+            actual.written = expected.written;
             // Unit and its type-specific settings derive Debug but not PartialEq.
             assert_eq!(format!("{actual:?}"), format!("{expected:?}"), "{name}");
         }
