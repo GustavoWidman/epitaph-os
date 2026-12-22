@@ -114,6 +114,8 @@ pub struct Connection {
     urgent_read: bool,
     snd_wnd: usize,
     max_snd_wnd: usize,
+    /// Where the last segment that was not full ended.
+    short_end: Seq,
     snd_wl1: Seq,
     snd_wscale: u8,
     send: SendQueue,
@@ -284,6 +286,7 @@ impl Connection {
             backoff: 0,
             retries: 0,
             rto_at: None,
+            short_end: iss,
             unacked_since: None,
             ack_at: None,
             persist_at: None,
@@ -1925,6 +1928,13 @@ impl Connection {
         self.send_data(now, out, true);
     }
 
+    /// Whether a segment that was not full is on its way. Another one waits for
+    /// it: Nagle's rule (RFC 896) as Minshall changed it and Linux has it, so
+    /// that the short end of a long write need not wait for the rest of it.
+    fn awaits_short(&self) -> bool {
+        self.short_end > self.snd_una && self.short_end <= self.snd_max
+    }
+
     fn send_data(&mut self, now: Instant, out: &mut impl Output, force: bool) {
         let can_send_data = matches!(
             self.state,
@@ -1962,8 +1972,7 @@ impl Connection {
                     }
                     break;
                 }
-                if !self.config.nodelay && outstanding {
-                    // Nagle, RFC 896.
+                if !self.config.nodelay && self.awaits_short() {
                     break;
                 }
                 if window_limited && length < self.max_snd_wnd / 2 && outstanding {
@@ -1990,6 +1999,9 @@ impl Connection {
             let seq = self.snd_nxt;
             self.transmit(now, seq, flags, payload, out);
             self.snd_nxt = seq + length + usize::from(fin);
+            if length > 0 && length < size {
+                self.short_end = self.snd_nxt;
+            }
             if length >= size.min(unsent) || fin {
                 self.cork_at = None;
             }
@@ -2821,6 +2833,27 @@ mod tests {
             );
         }
         assert!(taken_back > 10 && kept > 100, "{taken_back} {kept}");
+    }
+
+    #[test]
+    fn the_short_end_of_a_write_waits_for_another_short_one_only() {
+        let (mut tx, mut rx) = connected(Config::default());
+        let length = 3 * tx.mss() + 100;
+        let write = |tx: &mut Connection| {
+            assert_eq!(tx.write(&vec![42; length], false), length);
+            let mut wire = Vec::new();
+            tx.output(Instant(0), &mut wire);
+            wire.into_iter().map(segment).collect::<Vec<_>>()
+        };
+        let sent = write(&mut tx);
+        assert_eq!((sent.len(), sent[3].len()), (4, 100));
+        // Of the second write the end waits, until the first one's arrived.
+        assert_eq!(write(&mut tx).len(), 3);
+        let mut more = Vec::new();
+        for answer in answers(&mut rx, Instant(0), &sent) {
+            tx.input(Instant(0), &answer, &mut more);
+        }
+        assert_eq!((more.len(), segment(more.remove(0)).len()), (1, 100));
     }
 
     #[test]
