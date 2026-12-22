@@ -5,8 +5,11 @@ epitaph::native!();
 
 fn main() {
     installed(|| {
-        run(&format!("/bin/alias-{NATIVE}"), &[]);
-        run(&format!("/bin/alias-{FOREIGN}"), &[]);
+        for arch in [NATIVE, FOREIGN] {
+            run(&format!("/bin/alias-{arch}"), &[]);
+            run(&format!("/bin/trampoline-{arch}"), &[]);
+            run(&format!("/bin/stack-{arch}"), &["protect"]);
+        }
         run(&format!("/bin/code-{NATIVE}"), &[]);
         let output = Command::new(format!("/bin/code-{FOREIGN}"))
             .env("EPITAPH_TRANSLATE_LOG", "1")

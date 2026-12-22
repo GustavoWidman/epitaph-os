@@ -385,8 +385,11 @@ Write protection says nothing about memory that something else can
 change. The tracker marks each mapping that is shared, and each private
 file mapping made from a descriptor open for writing, as a private page
 shows its file until the first store to it. The mark outlives
-`mprotect` and `mremap`. An instruction from a marked page makes its
-unit a checked one:
+`mprotect` and `mremap`. The stack has it too, down to its limit, as a
+page of it that holds code takes stores all the time. It is executable
+when `PT_GNU_STACK` of the program says so, or after an `mprotect` with
+`PROT_GROWSDOWN`, which reaches down to its start. An instruction from a
+marked page makes its unit a checked one:
 
 - The unit keeps the bytes it was decoded from. The dispatcher compares
   them with memory before each entry and translates again when they

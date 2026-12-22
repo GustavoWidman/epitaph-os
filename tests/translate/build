@@ -20,7 +20,9 @@ for arch in aarch64 x86_64; do
     "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -c signals.c -o "$out/signals-$arch.o"
     "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -c library.c -o "$out/library-$arch.o"
     "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -c alias.c -o "$out/alias-$arch.o"
-    names="c rust atomic float files sandboxed clock signals threads code alias library"
+    "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -c stack.c -o "$out/stack-$arch.o"
+    cp "$out/stack-$arch.o" "$out/trampoline-$arch.o"
+    names="c rust atomic float files sandboxed clock signals threads code alias stack trampoline library"
     set --
     if [ "$arch" = aarch64 ]; then
         "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -march=armv8-a+lse -c atomic.c -o "$out/lse-$arch.o"
@@ -52,7 +54,10 @@ for arch in aarch64 x86_64; do
         names="$names startup"
     fi
     for name in $names; do
-        "$link" -flavor gnu -static "$lib/crt1.o" "$lib/crti.o" "$out/$name-$arch.o" \
+        # The kernel maps the stack of a program with this flag executable.
+        stack=noexecstack
+        if [ "$name" = trampoline ]; then stack=execstack; fi
+        "$link" -flavor gnu -static -z "$stack" "$lib/crt1.o" "$lib/crti.o" "$out/$name-$arch.o" \
             "$lib/libc.a" "$lib/crtn.o" -o "$out/$name-$arch"
     done
 done

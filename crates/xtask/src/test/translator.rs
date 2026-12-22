@@ -38,6 +38,8 @@ pub(super) fn programs(
             "threads",
             "code",
             "alias",
+            "stack",
+            "trampoline",
             "float",
             "files",
             "sandboxed",
