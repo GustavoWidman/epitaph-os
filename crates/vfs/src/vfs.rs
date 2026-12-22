@@ -19,7 +19,7 @@ use crate::mount_ns::{MountNs, NewMount};
 use crate::path::Path;
 use crate::walk::{Last, Parent, Role, Start, Walk};
 use crate::{
-    shared_dirs, Access, AclKind, Acls, Change, Dev, Errno, FdTable, FileSystem, FileType,
+    shared_dirs, Access, AclKind, Acls, Change, Created, Dev, Errno, FdTable, FileSystem, FileType,
     FsContext, Handle, Inode, Metadata, NewNode, NodeKind, RenameMode, Result, PATH_MAX, S_ISGID,
     WHITEOUT_DEV,
 };
@@ -34,6 +34,25 @@ const RENAME_WHITEOUT_NOREPLACE: u32 = RENAME_WHITEOUT | RENAME_NOREPLACE;
 pub struct OpenChecks {
     pub resolve: u64,
     pub regular: bool,
+}
+
+/// The file that `open` came to.
+struct Found {
+    path: Path,
+    /// This call made it.
+    created: bool,
+    /// What its filesystem opened as it made the file.
+    view: Option<Arc<dyn Inode>>,
+}
+
+impl Found {
+    fn there(path: Path) -> Found {
+        Found {
+            path,
+            created: false,
+            view: None,
+        }
+    }
 }
 
 /// The parts of the calling task a name lookup needs.
@@ -279,27 +298,27 @@ impl Vfs {
         if flags.contains(OpenFlags::__O_TMPFILE) {
             return self.open_unnamed(caller, walk, start, path, flags, mode);
         }
-        let (target, created) = if path.is_empty() {
+        let found = if path.is_empty() {
             if flags.contains(OpenFlags::O_CREAT | OpenFlags::O_EXCL) {
                 return Err(Errno::EEXIST);
             }
             let target = start.path();
             target.check_lookup()?;
-            (target, false)
+            Found::there(target)
         } else if flags.contains(OpenFlags::O_CREAT) {
             self.open_create(caller, walk, start, path, flags, mode)?
         } else {
             let follow = !flags.contains(OpenFlags::O_NOFOLLOW);
-            (walk.resolve(start, path, follow)?, false)
+            Found::there(walk.resolve(start, path, follow)?)
         };
-        count_walk(caller, &target);
-        if checks.regular && target.file_type() != FileType::Regular {
-            if flags.contains(OpenFlags::O_CREAT) && target.is_dir() {
+        count_walk(caller, &found.path);
+        if checks.regular && found.path.file_type() != FileType::Regular {
+            if flags.contains(OpenFlags::O_CREAT) && found.path.is_dir() {
                 return Err(Errno::EISDIR);
             }
             return Err(Errno::EFTYPE);
         }
-        self.open_found(caller, target, created, flags)
+        self.open_found(caller, found, flags)
     }
 
     /// Opens the file at `target`, which needs no name.
@@ -309,16 +328,15 @@ impl Vfs {
         target: Path,
         flags: OpenFlags,
     ) -> Result<Arc<OpenFile>> {
-        self.open_found(caller, target, false, flags)
+        self.open_found(caller, Found::there(target), flags)
     }
 
-    fn open_found(
-        &self,
-        caller: &Caller,
-        target: Path,
-        created: bool,
-        flags: OpenFlags,
-    ) -> Result<Arc<OpenFile>> {
+    fn open_found(&self, caller: &Caller, found: Found, flags: OpenFlags) -> Result<Arc<OpenFile>> {
+        let Found {
+            path: target,
+            created,
+            view,
+        } = found;
         let meta = target.metadata();
         if flags.contains(OpenFlags::O_DIRECTORY) && !meta.is_dir() {
             return Err(Errno::ENOTDIR);
@@ -366,6 +384,7 @@ impl Vfs {
         let file = match meta.file_type {
             FileType::Regular => match target.inode().open(caller.cred)? {
                 Some(ops) => OpenFile::open_ops(Some(target), access, ops, flags)?,
+                None if view.is_some() => OpenFile::seen_through(target, access, flags, view)?,
                 None => {
                     let change = match (empties, access.writable()) {
                         (true, _) => Some(Change::Emptied),
@@ -471,7 +490,7 @@ impl Vfs {
         if runs && target.mount_flags().contains(MountFlags::NOEXEC) {
             return Err(Errno::EACCES);
         }
-        target.access_with(&meta, cred, access)?;
+        target.access_with(&meta, cred, access | Access::ASKED)?;
         self.permit_device(&meta, access)
     }
 
@@ -628,12 +647,12 @@ impl Vfs {
         path: &[u8],
         flags: OpenFlags,
         mode: u32,
-    ) -> Result<(Path, bool)> {
+    ) -> Result<Found> {
         let mut parent = walk.parent(start, path)?;
         loop {
             let name = match &parent.last {
                 Last::Name(name) => name,
-                Last::Here if !parent.dir.is_dir() => return Ok((parent.dir, false)),
+                Last::Here if !parent.dir.is_dir() => return Ok(Found::there(parent.dir)),
                 _ => return Err(Errno::EISDIR),
             };
             if parent.trailing_slash {
@@ -649,15 +668,16 @@ impl Vfs {
                 }
                 Ok(existing) => {
                     shared_dirs::may_open_instead(caller.cred, &parent.dir, &existing)?;
-                    return Ok((existing, false));
+                    return Ok(Found::there(existing));
                 }
                 Err(Errno::ENOENT) => {
                     if parent.dir.read_only() {
                         return Err(Errno::EROFS);
                     }
                     let perm = mode & 0o7777;
-                    match self.create(caller, &parent.dir, name, NodeKind::Regular, perm) {
-                        Ok(created) => return Ok((created, true)),
+                    let kind = NodeKind::Regular;
+                    match self.make(caller, &parent.dir, name, kind, perm, Some(flags)) {
+                        Ok(created) => return Ok(created),
                         Err(Errno::EEXIST) if !flags.contains(OpenFlags::O_EXCL) => {}
                         Err(err) => return Err(err),
                     }
@@ -677,6 +697,20 @@ impl Vfs {
         kind: NodeKind,
         perm: u32,
     ) -> Result<Path> {
+        let made = self.make(caller, dir, name, kind, perm, None)?;
+        Ok(made.path)
+    }
+
+    /// [`Vfs::create`], and with `open` to open it with those flags.
+    fn make(
+        &self,
+        caller: &Caller,
+        dir: &Path,
+        name: &[u8],
+        kind: NodeKind,
+        perm: u32,
+        open: Option<OpenFlags>,
+    ) -> Result<Found> {
         let right = match kind {
             NodeKind::CharDevice(Dev { major: 0, minor: 0 }) => Fs::LANDLOCK_ACCESS_FS_MAKE_REG,
             _ => making(kind.file_type()),
@@ -706,12 +740,22 @@ impl Vfs {
         // Nobody moves the file before it has its dentry.
         let _entries = dir.dentry.keep_entries()?;
         takes_names(dir)?;
-        let inode = dir.inode().create(name, node)?;
+        let Created { inode, view } = match open {
+            Some(flags) => dir.inode().create_open(name, node, flags)?,
+            None => Created {
+                inode: dir.inode().create(name, node)?,
+                view: None,
+            },
+        };
         let dentry = dir.dentry.instantiate(name, inode);
         inotify::entry(&**dir.inode(), WatchMask::IN_CREATE | is_dir, name);
-        Ok(Path {
-            mount: dir.mount.clone(),
-            dentry,
+        Ok(Found {
+            path: Path {
+                mount: dir.mount.clone(),
+                dentry,
+            },
+            created: true,
+            view,
         })
     }
 
@@ -1198,7 +1242,8 @@ fn new_node<'a>(
     if kind.file_type() != FileType::Symlink {
         match dir.inode().acl(AclKind::Default)? {
             Some(default) => (acls, perm) = default.inherited(kind, perm),
-            None => perm &= !caller.fs.umask(),
+            None if dir.inode().heeds_umask() => perm &= !caller.fs.umask(),
+            None => {}
         }
     }
     Ok(NewNode {

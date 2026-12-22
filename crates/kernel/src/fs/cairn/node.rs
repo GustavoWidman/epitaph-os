@@ -731,6 +731,7 @@ impl Inode for Node {
             nlink: raw.links,
             uid: raw.uid,
             gid: raw.gid,
+            is_decided_elsewhere: false,
             may_have_acl: matches!(
                 self.knows_acls.load(Ordering::Acquire),
                 ACLS_UNKNOWN | ACLS_ACCESS
@@ -1264,7 +1265,7 @@ impl Inode for Node {
                 next = entry.position + 1;
                 let more = emit(DirEntry {
                     ino: entry.id,
-                    file_type: file_type(entry.kind),
+                    file_type: Some(file_type(entry.kind)),
                     name: entry.name,
                     next,
                 });

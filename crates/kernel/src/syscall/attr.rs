@@ -414,10 +414,11 @@ const ST_VALID: i64 = 0x20;
 
 /// What `statfs` reports for the filesystem holding `location`: its own
 /// counts, or none for one the kernel makes up, such as procfs.
-fn statfs_of(location: &Path) -> Statfs {
+fn statfs_of(location: &Path) -> Result<Statfs> {
     let read_only = if location.read_only() { ST_RDONLY } else { 0 };
     let flags = ST_VALID | read_only | i64::from(location.mount_flags().0);
-    let stats = location.filesystem().stats().unwrap_or_else(|| {
+    let stats = location.filesystem().stats_at(&**location.inode())?;
+    let stats = stats.unwrap_or_else(|| {
         let dev = location.stat().dev;
         FsStats {
             magic: magic_of(location),
@@ -427,9 +428,9 @@ fn statfs_of(location: &Path) -> Statfs {
             ..FsStats::default()
         }
     });
-    Statfs {
+    Ok(Statfs {
         f_type: stats.magic,
-        f_bsize: stats.block_size as i64,
+        f_bsize: stats.transfer_size.unwrap_or(stats.block_size) as i64,
         f_blocks: stats.blocks,
         f_bfree: stats.free_blocks,
         f_bavail: stats.available_blocks,
@@ -440,7 +441,7 @@ fn statfs_of(location: &Path) -> Statfs {
         f_frsize: stats.block_size as i64,
         f_flags: flags,
         f_spare: [0; 4],
-    }
+    })
 }
 
 /// The number that tells the type of the filesystem `location` is in.
@@ -460,7 +461,7 @@ pub(super) fn magic_of(location: &Path) -> i64 {
 pub fn statfs(path: u64, buf: u64) -> Result {
     let path = read_path(path)?;
     let location = with_caller(|caller| lookup(caller, AT_FDCWD, &path, AtFlags::empty()))?;
-    uaccess::write(buf, &statfs_of(&location))?;
+    uaccess::write(buf, &statfs_of(&location)?)?;
     Ok(0)
 }
 
@@ -468,7 +469,7 @@ pub fn fstatfs(fd: i32, buf: u64) -> Result {
     let file = file(fd)?;
     let location = file.path().cloned().or_else(|| nameless::location(&file));
     let stats = match location {
-        Some(path) => statfs_of(&path),
+        Some(path) => statfs_of(&path)?,
         None => Statfs {
             f_type: match file.ops_as::<PidFd>() {
                 Some(_) => PID_FS_MAGIC,

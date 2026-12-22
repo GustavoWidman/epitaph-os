@@ -18,6 +18,10 @@ impl Access {
     pub const WRITE: Access = Access(2);
     pub const EXEC: Access = Access(1);
     pub const NONE: Access = Access(0);
+    /// No right, but a mark on the others: the caller only asks whether it
+    /// has them, or is about to make the directory its own, as `access` and
+    /// `chdir` do. See [`Inode::decides`].
+    pub const ASKED: Access = Access(8);
 
     /// The `access` mode argument: `R_OK`, `W_OK`, and `X_OK` share these bits.
     pub const fn from_bits(bits: u32) -> Option<Access> {
@@ -33,8 +37,13 @@ impl Access {
         Access(mode & 7)
     }
 
-    pub(crate) const fn bits(self) -> u32 {
+    pub const fn bits(self) -> u32 {
         self.0
+    }
+
+    /// Without the mark that is no right.
+    pub const fn rights(self) -> Access {
+        Access(self.0 & 7)
     }
 
     pub const fn contains(self, other: Access) -> bool {
@@ -61,7 +70,7 @@ impl Metadata {
         } else {
             self.perm
         };
-        match Access::from_mode(class).contains(access) {
+        match Access::from_mode(class).contains(access.rights()) {
             true => Ok(()),
             false => self.overridden(cred, access),
         }
@@ -74,7 +83,7 @@ impl Metadata {
     fn overridden(&self, cred: &Cred, access: Access) -> Result<()> {
         let reads_only = match self.is_dir() {
             true => !access.contains(Access::WRITE),
-            false => access == Access::READ,
+            false => access.rights() == Access::READ,
         };
         let runs_nothing =
             !self.is_dir() && access.contains(Access::EXEC) && self.perm & 0o111 == 0;
@@ -139,10 +148,28 @@ impl Path {
         cred: &Cred,
         access: Access,
     ) -> Result<()> {
+        if meta.is_decided_elsewhere {
+            if let Some(decision) = inode.decides(cred, access) {
+                return decision;
+            }
+        }
+        self.permits_by_mode(inode, meta, cred, access)
+    }
+
+    /// [`Path::permits`] for a file whose filesystem leaves that to the
+    /// permission bits and the access control list.
+    #[inline]
+    fn permits_by_mode(
+        &self,
+        inode: &dyn Inode,
+        meta: &Metadata,
+        cred: &Cred,
+        access: Access,
+    ) -> Result<()> {
         if meta.may_have_acl && cred.fsuid != meta.uid && meta.perm & 0o070 != 0 {
             if let Some(acl) = inode.acl(AclKind::Access)? {
                 let shown = |kind, id| self.shown_id(kind, id);
-                return match acl.allows(cred, meta.gid, access, shown) {
+                return match acl.allows(cred, meta.gid, access.rights(), shown) {
                     true => Ok(()),
                     false => meta.overridden(cred, access),
                 };
@@ -209,7 +236,7 @@ impl Path {
                 .0
                 .usage()
                 .is_some_and(|usage| usage.check_swap().is_err())
-            || dir.1.spares(cred, entry.1)
+            || dir.0.heeds_sticky() && dir.1.spares(cred, entry.1)
         {
             return Err(Errno::EPERM);
         }

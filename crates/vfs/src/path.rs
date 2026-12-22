@@ -67,6 +67,7 @@ fn join(components: &[Vec<u8>]) -> Vec<u8> {
     name
 }
 
+pub(crate) const STATX_SIZE: u32 = 0x200;
 pub(crate) const STATX_BASIC_STATS: u32 = 0x7ff;
 const STATX_MNT_ID: u32 = 0x1000;
 const STATX_ATTR_AUTOMOUNT: u64 = 0x1000;
@@ -478,6 +479,19 @@ impl Path {
         statx
     }
 
+    /// What of a [`Path::statx`] is about the mount and not the file.
+    pub fn statx_of_mount(full: &Statx) -> Statx {
+        Statx {
+            stx_mask: full.stx_mask & STATX_MNT_ID,
+            stx_attributes: full.stx_attributes & STATX_ATTR_MOUNT_ROOT,
+            stx_attributes_mask: full.stx_attributes_mask,
+            stx_dev_major: full.stx_dev_major,
+            stx_dev_minor: full.stx_dev_minor,
+            stx_mnt_id: full.stx_mnt_id,
+            ..<Statx as abi::Pod>::zeroed()
+        }
+    }
+
     /// Tells the [`inotify`] watches on the file and on its directory that
     /// `event` happened to it.
     #[inline]
@@ -487,6 +501,12 @@ impl Path {
 
     /// Changes attributes of the file, and tells of it.
     pub(crate) fn change(&self, attr: &SetAttr) -> Result<()> {
+        self.change_through(&**self.inode(), attr)
+    }
+
+    /// [`Path::change`] through `inode`, which may be what [`Inode::open_view`]
+    /// gave for the file.
+    pub(crate) fn change_through(&self, inode: &dyn Inode, attr: &SetAttr) -> Result<()> {
         if attr.size.is_none() {
             let touch = (attr.atime, attr.mtime) == (Some(TimeSet::Now), Some(TimeSet::Now));
             if self.has_flag(crate::flags::IMMUTABLE)
@@ -497,7 +517,7 @@ impl Path {
         }
         {
             let _changing = self.start_change()?;
-            self.inode().setattr(attr)?;
+            inode.setattr(attr)?;
         }
         if let Some(event) = event_of(attr) {
             self.tell(event);
@@ -620,14 +640,19 @@ impl Path {
 
     /// Sets the size of a regular file.
     pub(crate) fn resize(&self, size: i64) -> Result<()> {
+        self.resize_through(&**self.inode(), size)
+    }
+
+    pub(crate) fn resize_through(&self, inode: &dyn Inode, size: i64) -> Result<()> {
         let size = u64::try_from(size).map_err(|_| Errno::EINVAL)?;
         if self.has_flag(crate::flags::APPEND) {
             return Err(Errno::EPERM);
         }
-        self.change(&SetAttr {
+        let attr = SetAttr {
             size: Some(size),
             ..SetAttr::default()
-        })
+        };
+        self.change_through(inode, &attr)
     }
 }
 
@@ -825,7 +850,7 @@ impl FsContext {
         if !to.is_dir() {
             return Err(Errno::ENOTDIR);
         }
-        to.access(cred, Access::EXEC)?;
+        to.access(cred, Access::EXEC | Access::ASKED)?;
         self.change(|places| places.cwd = to);
         Ok(())
     }
@@ -835,7 +860,7 @@ impl FsContext {
         if !to.is_dir() {
             return Err(Errno::ENOTDIR);
         }
-        to.access(cred, Access::EXEC)?;
+        to.access(cred, Access::EXEC | Access::ASKED)?;
         cred.require_here(Capability::SysChroot)?;
         self.change(|places| places.root = to);
         Ok(())

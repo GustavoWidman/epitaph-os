@@ -154,7 +154,7 @@ impl Inode for Root {
         if self.debugs && pos == 0 {
             emit(DirEntry {
                 ino: lkdtm::INO,
-                file_type: FileType::Directory,
+                file_type: Some(FileType::Directory),
                 name: lkdtm::NAME,
                 next: 1,
             });

@@ -9,7 +9,7 @@ use abi::{
 };
 use cred::Capability;
 use landlock::Fs;
-use vfs::{Access, FdTable, FileType, OpenFile, Path, TrimRange, Whence};
+use vfs::{Access, FdTable, FileType, OpenFile, Path, Refresh, Shown, TrimRange, Whence};
 
 use super::{mount_ids, net::AnySocket, read_path, rw::is_append_only, with_caller, Result};
 use crate::{
@@ -21,6 +21,9 @@ use crate::{
     sigio::{self, Owner},
     uaccess,
 };
+
+/// The `STATX_*` fields that `stat` shows.
+const STATX_BASIC_STATS: u32 = 0x7ff;
 
 /// The most bytes of a directory one call lists.
 const LIST_MAX: usize = 1 << 20;
@@ -191,14 +194,23 @@ pub fn newfstatat(personality: Personality, dirfd: i32, path: u64, buf: u64, fla
     }
     let path = read_path(path)?;
     if let Some(file) = descriptor_itself(dirfd, &path, flags)? {
-        return write_stat(personality, buf, file.stat());
+        return stat_open(personality, &file, buf);
     }
     let location = with_caller(|caller| vfs().lookup(caller, dirfd, &path, flags))?;
+    let inode = location.inode();
+    inode.refresh(STATX_BASIC_STATS, Refresh::AsNeeded)?;
     write_stat(personality, buf, location.stat())
 }
 
 pub fn fstat(personality: Personality, fd: i32, buf: u64) -> Result {
-    write_stat(personality, buf, file(fd)?.stat())
+    stat_open(personality, &*file(fd)?, buf)
+}
+
+fn stat_open(personality: Personality, file: &OpenFile, buf: u64) -> Result {
+    if let Some(inode) = file.inode() {
+        inode.refresh(STATX_BASIC_STATS, Refresh::AsNeeded)?;
+    }
+    write_stat(personality, buf, file.stat())
 }
 
 /// The open file an `AT_EMPTY_PATH` call with an empty path names, which
@@ -236,10 +248,26 @@ pub(crate) fn stat_path(dirfd: i32, path: &[u8], flags: AtFlags, mask: u32, buf:
     if mask & RESERVED != 0 {
         return Err(Errno::EINVAL);
     }
-    let mut statx = match descriptor_itself(dirfd, path, flags)? {
-        Some(file) => file.statx(mask),
-        None => with_caller(|caller| vfs().lookup(caller, dirfd, path, flags))?.statx(mask),
+    let how = match flags & AtFlags::AT_STATX_SYNC_TYPE {
+        AtFlags::AT_STATX_FORCE_SYNC => Refresh::Always,
+        AtFlags::AT_STATX_DONT_SYNC => Refresh::Never,
+        _ => Refresh::AsNeeded,
     };
+    let (shown, mut statx) = match descriptor_itself(dirfd, path, flags)? {
+        Some(file) => {
+            let refresh = |inode: &Arc<dyn vfs::Inode>| inode.refresh(mask, how);
+            let shown = file.inode().map_or(Ok(Shown::All), refresh)?;
+            (shown, file.statx(mask))
+        }
+        None => {
+            let location = with_caller(|caller| vfs().lookup(caller, dirfd, path, flags))?;
+            let shown = location.inode().refresh(mask, how)?;
+            (shown, location.statx(mask))
+        }
+    };
+    if shown == Shown::Device {
+        statx = Path::statx_of_mount(&statx);
+    }
     let names = process::user_ns();
     statx.stx_uid = names.shown_uid(statx.stx_uid);
     statx.stx_gid = names.shown_gid(statx.stx_gid);

@@ -190,7 +190,8 @@ impl Real {
 /// One entry of a directory of a layer.
 pub struct Listed {
     pub name: Vec<u8>,
-    pub file_type: FileType,
+    /// `None` if the layer does not tell.
+    pub file_type: Option<FileType>,
     pub ino: u64,
 }
 

@@ -664,6 +664,7 @@ impl Inode for ProcInode {
             uid,
             gid,
             may_have_acl: false,
+            is_decided_elsewhere: false,
             rdev: Dev::default(),
             size: 0,
             blocks: 0,
@@ -964,7 +965,7 @@ impl Inode for ProcInode {
         for (index, (name, node)) in entries.iter().enumerate().skip(cookie as usize) {
             let more = emit(DirEntry {
                 ino: node.ino(),
-                file_type: node.file_type(),
+                file_type: Some(node.file_type()),
                 name,
                 next: index as u64 + 1,
             });
@@ -1207,7 +1208,7 @@ fn list_fds(
         next = fd as usize + 1;
         let more = emit(DirEntry {
             ino: node.ino(),
-            file_type: node.file_type(),
+            file_type: Some(node.file_type()),
             name: format!("{fd}").as_bytes(),
             next: next as u64,
         });

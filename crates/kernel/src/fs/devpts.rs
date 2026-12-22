@@ -376,7 +376,7 @@ impl Inode for Root {
         let mut entry = |ino: u64, name: &[u8], next: u64| {
             emit(DirEntry {
                 ino,
-                file_type: FileType::CharDevice,
+                file_type: Some(FileType::CharDevice),
                 name,
                 next,
             })

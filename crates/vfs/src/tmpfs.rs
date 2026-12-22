@@ -328,6 +328,7 @@ impl FileSystem for Tmpfs {
                 _ => TMPFS_MAGIC,
             },
             block_size: PAGE_SIZE as u64,
+            transfer_size: None,
             blocks,
             free_blocks,
             available_blocks: free_blocks,
@@ -1023,6 +1024,7 @@ impl Inode for Node {
             uid: state.uid,
             gid: state.gid,
             may_have_acl: state.acls.access.is_some(),
+            is_decided_elsewhere: false,
             rdev,
             size,
             blocks,
@@ -1518,7 +1520,7 @@ impl Inode for Node {
         for (&at, entry) in dir.entries.range(cookie..) {
             let more = emit(DirEntry {
                 ino: entry.node.ino,
-                file_type: entry.node.file_type,
+                file_type: Some(entry.node.file_type),
                 name: &entry.name,
                 next: at + 1,
             });

@@ -308,7 +308,9 @@ fn describe(mount: &Path, ns: &MountNs, root: &Path, asked: u64) -> (Statmount, 
     out.mnt_opts = texts.put(MNT_OPTS, || options().into());
     out.opt_array = texts.put(OPT_ARRAY, || options().replace(',', "\0").into());
     out.opt_sec_array = texts.put(OPT_SEC_ARRAY, Vec::new);
-    out.fs_subtype = texts.put(FS_SUBTYPE, Vec::new);
+    out.fs_subtype = texts.put(FS_SUBTYPE, || {
+        mount.filesystem().subtype().unwrap_or_default().into()
+    });
     out.sb_source = texts.put(SB_SOURCE, || mount.filesystem_source());
     if out.opt_array != 0 {
         out.opt_num = options().split(',').count() as u32;

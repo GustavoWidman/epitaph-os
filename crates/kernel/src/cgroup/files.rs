@@ -486,7 +486,7 @@ impl Inode for Dir {
             let number = file as u64;
             let entry = DirEntry {
                 ino: file_number(self.id, file),
-                file_type: FileType::Regular,
+                file_type: Some(FileType::Regular),
                 name: file.name().as_bytes(),
                 next: number + 1,
             };
@@ -498,7 +498,7 @@ impl Inode for Dir {
             let next = INO_STRIDE + id;
             let entry = DirEntry {
                 ino: inode_number(id),
-                file_type: FileType::Directory,
+                file_type: Some(FileType::Directory),
                 name: &name,
                 next,
             };

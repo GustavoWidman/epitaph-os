@@ -251,7 +251,7 @@ impl Inode for Root {
         for (ino, name) in entries {
             let entry = DirEntry {
                 ino,
-                file_type: FileType::Regular,
+                file_type: Some(FileType::Regular),
                 name: &name,
                 next: ino + 1,
             };

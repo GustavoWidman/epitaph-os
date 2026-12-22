@@ -149,6 +149,8 @@ pub struct Metadata {
     /// Whether [`Inode::acl`] may have a list of who may use the file. If
     /// not, `perm` says it all.
     pub may_have_acl: bool,
+    /// Whether [`Inode::decides`] has to be asked first who may use the file.
+    pub is_decided_elsewhere: bool,
     /// The device a character or block device node stands for.
     pub rdev: Dev,
     pub size: u64,
@@ -170,6 +172,7 @@ impl Metadata {
             uid: 0,
             gid: 0,
             may_have_acl: false,
+            is_decided_elsewhere: false,
             rdev: Dev::default(),
             size: 0,
             blocks: 0,
@@ -257,9 +260,18 @@ pub struct NewNode<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DirEntry<'a> {
     pub ino: u64,
-    pub file_type: FileType,
+    /// `None` if only a lookup tells.
+    pub file_type: Option<FileType>,
     pub name: &'a [u8],
     pub next: u64,
+}
+
+/// What [`Inode::create_open`] made.
+pub struct Created {
+    /// As from [`Inode::create`].
+    pub inode: Arc<dyn Inode>,
+    /// As from [`Inode::open_view`]; `None` if the file is not open yet.
+    pub view: Option<Arc<dyn Inode>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -613,6 +625,14 @@ pub const WHITEOUT_DEV: Dev = Dev::new(0, 0);
 pub trait Inode: Any + Send + Sync {
     fn metadata(&self) -> Metadata;
 
+    /// Has [`Inode::metadata`] say what holds for a caller of `stat`, which
+    /// wants the `STATX_*` fields of `mask`. A filesystem that has to ask
+    /// somebody else does so here, as `how` says, and may turn the caller
+    /// away.
+    fn refresh(&self, _mask: u32, _how: Refresh) -> Result<Shown> {
+        Ok(Shown::All)
+    }
+
     /// Preferred I/O size for stat and statx.
     fn block_size(&self) -> u32 {
         crate::PAGE_SIZE as u32
@@ -700,6 +720,27 @@ pub trait Inode: Any + Send + Sync {
     /// would let it: the bits of a setting in `/proc/sys` hold for root.
     fn withholds(&self, _access: Access) -> bool {
         false
+    }
+
+    /// Whether `cred` may use the file in the ways `access` says, for a
+    /// filesystem that does not leave that to permission bits and access
+    /// control lists as [`Inode::metadata`] has them. Asked only if that says
+    /// [`Metadata::is_decided_elsewhere`], which costs a walk nothing.
+    fn decides(&self, _cred: &Cred, _access: Access) -> Option<Result<()>> {
+        None
+    }
+
+    /// Whether the sticky bit of the directory keeps others from taking the
+    /// names of files away. Not where somebody else decides over that, who
+    /// only shows the bit.
+    fn heeds_sticky(&self) -> bool {
+        true
+    }
+
+    /// Whether the umask is taken from the permissions of what is made in
+    /// the directory. Not where who makes it does so.
+    fn heeds_umask(&self) -> bool {
+        true
     }
 
     /// Whether the filesystem itself may use the file in the ways `access`
@@ -1037,8 +1078,36 @@ pub trait Inode: Any + Send + Sync {
         Err(Errno::ESTALE)
     }
 
+    /// The inode that one description of the file, opened with `flags`, reads,
+    /// writes, lists and syncs, for a filesystem that is told of each opening
+    /// and closing. It goes with the description, and [`Inode::identity`]
+    /// says that it is this file. `None` has the description use this one.
+    fn open_view(&self, _flags: OpenFlags) -> Result<Option<Arc<dyn Inode>>> {
+        Ok(None)
+    }
+
+    /// Whether the opening that this is the [`Inode::open_view`] of, with
+    /// `O_TRUNC`, emptied the file.
+    fn opened_empty(&self) -> bool {
+        false
+    }
+
+    /// A descriptor in the table of files with the number `table`, of a
+    /// description that this is the [`Inode::open_view`] of, is closed.
+    /// Others may stay. The error is what `close` returns.
+    fn descriptor_closed(&self, _table: u64) -> Result<()> {
+        Ok(())
+    }
+
     fn lookup(&self, _name: &[u8]) -> Result<Arc<dyn Inode>> {
         Err(Errno::ENOTDIR)
+    }
+
+    /// Creates the regular file `name` and opens it with `flags`, which a
+    /// filesystem may do in one step.
+    fn create_open(&self, name: &[u8], node: NewNode<'_>, _flags: OpenFlags) -> Result<Created> {
+        let inode = self.create(name, node)?;
+        Ok(Created { inode, view: None })
     }
 
     fn create(&self, _name: &[u8], _node: NewNode<'_>) -> Result<Arc<dyn Inode>> {
@@ -1104,6 +1173,18 @@ pub trait Inode: Any + Send + Sync {
         Err(Errno::ENOTDIR)
     }
 
+    /// [`Inode::readdir`] for `getdents64` with `room` bytes, by a directory
+    /// that chooses the offsets which that shows, and lists `.` and `..` if it
+    /// has them. It may end before the last entry once it listed one.
+    fn list_itself(
+        &self,
+        _offset: u64,
+        _room: usize,
+        _emit: &mut dyn FnMut(DirEntry<'_>) -> bool,
+    ) -> Option<Result<()>> {
+        None
+    }
+
     fn readlink(&self) -> Result<Vec<u8>> {
         Err(Errno::EINVAL)
     }
@@ -1151,11 +1232,33 @@ pub trait Inode: Any + Send + Sync {
 pub const XATTR_CREATE: u32 = 1;
 pub const XATTR_REPLACE: u32 = 2;
 
+/// How far [`Inode::refresh`] goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refresh {
+    /// As the filesystem sees fit, for `stat`.
+    AsNeeded,
+    /// What is known will do: `AT_STATX_DONT_SYNC`.
+    Never,
+    /// It has to ask: `AT_STATX_FORCE_SYNC`.
+    Always,
+}
+
+/// What a caller of `stat` gets to see of a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shown {
+    All,
+    /// Only what the mount says, as the file is none of the caller's business.
+    Device,
+}
+
 /// What `statfs` reports about a filesystem that keeps its own counts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FsStats {
     pub magic: i64,
+    /// The unit of the counts of blocks.
     pub block_size: u64,
+    /// The size of a transfer, if it is another than that of a block.
+    pub transfer_size: Option<u64>,
     pub blocks: u64,
     pub free_blocks: u64,
     /// Free blocks an unprivileged user may take.
@@ -1256,6 +1359,22 @@ pub trait FileSystem: Send + Sync {
     fn stats(&self) -> Option<FsStats> {
         None
     }
+
+    /// [`FileSystem::stats`] as `statfs` on `file` asks for them, for a
+    /// filesystem that has to ask somebody else.
+    fn stats_at(&self, _file: &dyn Inode) -> Result<Option<FsStats>> {
+        Ok(self.stats())
+    }
+
+    /// What `/proc/mounts` shows after the name and a dot: whose files these
+    /// are, for a filesystem that shows those of others.
+    fn subtype(&self) -> Option<&str> {
+        None
+    }
+
+    /// `MNT_FORCE`: gives up what the filesystem waits for, so that nobody
+    /// is stuck in it. What is open fails from here on.
+    fn give_up(&self) {}
 
     /// How many filesystems made of the files of others this one is on top
     /// of, with itself.

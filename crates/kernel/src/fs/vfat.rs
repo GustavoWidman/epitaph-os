@@ -403,6 +403,7 @@ impl FileSystem for Mounted {
         Some(FsStats {
             magic: 0x4d44,
             block_size: s.cluster_bytes.into(),
+            transfer_size: None,
             blocks: s.clusters.into(),
             free_blocks: s.free.into(),
             available_blocks: s.free.into(),
@@ -756,7 +757,7 @@ impl Inode for Node {
                     name,
                     ino,
                     next,
-                    file_type: FileType::Directory,
+                    file_type: Some(FileType::Directory),
                 })
             {
                 return Ok(());
@@ -766,7 +767,7 @@ impl Inode for Node {
             if e.next > cookie
                 && !emit(DirEntry {
                     ino: state.slot(&e).ino,
-                    file_type: kind(e.is_dir()),
+                    file_type: Some(kind(e.is_dir())),
                     name: e.name.as_bytes(),
                     next: e.next,
                 })

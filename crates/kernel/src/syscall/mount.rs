@@ -100,6 +100,9 @@ pub fn umount2(target: u64, flags: u32) -> Result {
     may_rearrange()?;
     if flags & MNT_FORCE != 0 {
         process::cred().require_in(at.filesystem_owner(), Capability::SysAdmin)?;
+        if flags & MNT_EXPIRE == 0 {
+            at.filesystem().give_up();
+        }
     }
     let root = at.mount_id() == current().thread().fs().root().mount_id();
     if flags & MNT_EXPIRE != 0 {

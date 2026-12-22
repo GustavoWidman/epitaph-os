@@ -18,12 +18,12 @@ use crate::cpus::{self, Apart};
 use crate::inode::{holder_of, same_object};
 use crate::inotify;
 use crate::line::address_of;
-use crate::path::{Path, STATX_ATTRS_KNOWN, STATX_BASIC_STATS};
+use crate::path::{Path, STATX_ATTRS_KNOWN, STATX_BASIC_STATS, STATX_SIZE};
 use crate::position::Position;
 use crate::xattr::SocketXattrs;
 use crate::{
-    Access, Cred, Dev, DirectIo, Errno, FileType, Inode, Metadata, Result, SetAttr, TimeSet, Told,
-    WriteAt, WriteErrors, PAGE_SIZE,
+    Access, Cred, Dev, DirectIo, Errno, FileType, Inode, Metadata, Refresh, Result, SetAttr,
+    TimeSet, Told, WriteAt, WriteErrors, PAGE_SIZE,
 };
 
 /// Appends the next bytes that a program writes to a buffer, which has room
@@ -82,6 +82,12 @@ pub trait FileOps: Send + Sync + Any {
             return Ok(0);
         }
         sink(&buf[..read])
+    }
+
+    /// The size of the longest message, for a file that passes messages of
+    /// more than a MiB, each in one read or write.
+    fn longest_message(&self) -> usize {
+        0
     }
 
     /// The size of a file read and written by position, such as a block
@@ -576,6 +582,8 @@ pub struct OpenFile {
     /// What held the data of a regular file when it was opened, if another
     /// filesystem does.
     backing: Option<Arc<dyn Inode>>,
+    /// What [`Inode::open_view`] gave for the description.
+    view: Option<Arc<dyn Inode>>,
     /// What it was told of data the file lost.
     told: Told,
     /// What it was told of data that any file of the filesystem lost.
@@ -687,9 +695,33 @@ impl OpenFile {
     }
 
     pub(crate) fn open_inode(path: Path, access: AccessMode, flags: OpenFlags) -> Result<OpenFile> {
+        // Counted first: with `O_TRUNC` the view may empty the file, which must
+        // not happen to a program that runs. There is no description before
+        // the view, as watches would hear one that nobody got close.
+        let writes = OpenFile::count(&path, access.writable(), flags)?;
+        let view = path.inode().open_view(flags).inspect_err(|_| {
+            OpenFile::uncount(&path, access.writable(), writes);
+        })?;
+        let backing = path.inode().backing();
+        let mut file = OpenFile::new(Some(path), Io::Inode(access), flags);
+        file.writes = writes;
+        file.backing = backing;
+        file.view = view;
+        Ok(file)
+    }
+
+    /// A description of `path`, for which the filesystem gave `view` if it
+    /// has the file open for it already.
+    pub(crate) fn seen_through(
+        path: Path,
+        access: AccessMode,
+        flags: OpenFlags,
+        view: Option<Arc<dyn Inode>>,
+    ) -> Result<OpenFile> {
         let backing = path.inode().backing();
         let mut file = OpenFile::counted(Some(path), Io::Inode(access), flags)?;
         file.backing = backing;
+        file.view = view;
         Ok(file)
     }
 
@@ -753,23 +785,37 @@ impl OpenFile {
     /// What is written to a device or a pipe does not go to the file.
     fn counted(path: Option<Path>, io: Io, flags: OpenFlags) -> Result<OpenFile> {
         let writable = io.access().is_some_and(AccessMode::writable);
-        let mut writes = false;
-        if let Some(path) = &path {
-            if writable && path.file_type() == FileType::Regular {
-                path.start_writing()?;
-                writes = true;
-            }
-            if let Some(usage) = path.regular_usage() {
-                usage.open(writable, flags).inspect_err(|_| {
-                    if writes {
-                        path.stop_writing();
-                    }
-                })?;
-            }
-        }
+        let count = |path| OpenFile::count(path, writable, flags);
+        let writes = path.as_ref().map_or(Ok(false), count)?;
         let mut file = OpenFile::new(path, io, flags);
         file.writes = writes;
         Ok(file)
+    }
+
+    /// Counts an opening of the file at `path`, until [`OpenFile::uncount`].
+    /// Returns whether it counts as one that writes the file.
+    fn count(path: &Path, writable: bool, flags: OpenFlags) -> Result<bool> {
+        let writes = writable && path.file_type() == FileType::Regular;
+        if writes {
+            path.start_writing()?;
+        }
+        if let Some(usage) = path.regular_usage() {
+            usage.open(writable, flags).inspect_err(|_| {
+                if writes {
+                    path.stop_writing();
+                }
+            })?;
+        }
+        Ok(writes)
+    }
+
+    fn uncount(path: &Path, writable: bool, writes: bool) {
+        if writes {
+            path.stop_writing();
+        }
+        if let Some(usage) = path.regular_usage() {
+            usage.close(writable);
+        }
     }
 
     fn new(path: Option<Path>, io: Io, flags: OpenFlags) -> OpenFile {
@@ -796,6 +842,7 @@ impl OpenFile {
             created: false,
             opener: None,
             backing: None,
+            view: None,
         }
     }
 
@@ -922,11 +969,22 @@ impl OpenFile {
     /// whose pages a mapping of the description maps. `None` for what has
     /// no path.
     pub fn holder(&self) -> Option<Arc<dyn Inode>> {
-        let inode = self
-            .backing
-            .as_ref()
-            .or(self.path.as_ref().map(Path::inode));
-        inode.map(holder_of)
+        self.backing.as_ref().or(self.inode()).map(holder_of)
+    }
+
+    /// The inode that the description reads, writes, lists and syncs. `None`
+    /// for what has no path.
+    pub fn inode(&self) -> Option<&Arc<dyn Inode>> {
+        self.view.as_ref().or(self.path.as_ref().map(Path::inode))
+    }
+
+    /// A descriptor of it in the table of files with the number `table` is
+    /// closed: see [`Inode::descriptor_closed`].
+    pub fn descriptor_closed(&self, table: u64) -> Result<()> {
+        match &self.view {
+            Some(view) => view.descriptor_closed(table),
+            None => Ok(()),
+        }
     }
 
     /// Whether the data of both is that of one file: they are open files of
@@ -1003,6 +1061,10 @@ impl OpenFile {
     /// `O_TRUNC`: empties the regular file, just opened for `cred`.
     pub(crate) fn empty(&self, cred: &Cred) -> Result<()> {
         let path = self.path.as_ref().ok_or(Errno::EBADF)?;
+        if self.view.as_ref().is_some_and(|view| view.opened_empty()) {
+            path.tell(WatchMask::IN_MODIFY);
+            return Ok(());
+        }
         // Linux checks leases once, by open mode. Even O_RDONLY|O_TRUNC
         // may empty the file while another reader holds a read lease.
         path.with_write_access(|| {
@@ -1228,6 +1290,14 @@ impl OpenFile {
         }
     }
 
+    /// See [`FileOps::longest_message`].
+    pub fn longest_message(&self) -> usize {
+        match &self.io {
+            Io::Ops(_, ops) => ops.longest_message(),
+            _ => 0,
+        }
+    }
+
     /// Whether a read of the file comes up short only at its end, and never
     /// waits for somebody to write more.
     pub fn reads_whole(&self) -> bool {
@@ -1390,8 +1460,8 @@ impl OpenFile {
     /// Makes the file durable, as [`Inode::fsync_told`] says. Data that was
     /// lost fails this once for each description that was open.
     pub fn fsync(&self, datasync: bool) -> Result<()> {
-        let path = self.path.as_ref().ok_or(Errno::EINVAL)?;
-        path.inode().fsync_told(datasync, &self.told)
+        let inode = self.inode().ok_or(Errno::EINVAL)?;
+        inode.fsync_told(datasync, &self.told)
     }
 
     /// Makes the filesystem that the file is in durable. Data that any of its
@@ -1421,8 +1491,8 @@ impl OpenFile {
     /// Whether a write as `flags` say waits for the disk before it returns,
     /// even for a caller that must not wait.
     pub fn syncs_writes(&self, flags: OpenFlags) -> bool {
-        match (&self.io, &self.path) {
-            (Io::Inode(_), Some(path)) => wanted_sync(flags, path.inode()).is_some(),
+        match (&self.io, self.inode()) {
+            (Io::Inode(_), Some(inode)) => wanted_sync(flags, inode).is_some(),
             _ => false,
         }
     }
@@ -1434,8 +1504,8 @@ impl OpenFile {
         if !self.flags().contains(OpenFlags::O_DIRECT) {
             return None;
         }
-        match (&self.io, &self.path) {
-            (Io::Inode(_), Some(path)) => path.inode().direct_alignment(),
+        match (&self.io, self.inode()) {
+            (Io::Inode(_), Some(inode)) => inode.direct_alignment(),
             (Io::Ops(_, ops), _) => ops.direct_alignment(),
             _ => None,
         }
@@ -1509,14 +1579,14 @@ impl OpenFile {
     }
 
     fn inode_of_path(&self) -> Result<&Arc<dyn Inode>> {
-        self.path.as_ref().map(Path::inode).ok_or(Errno::EBADF)
+        self.inode().ok_or(Errno::EBADF)
     }
 
     /// [`Inode::next_data`]; what is no regular file has no holes.
     fn next_data(&self, from: u64) -> Result<Option<Range<u64>>> {
         match (&self.io, &self.path) {
             (Io::Inode(_), Some(path)) if path.file_type() == FileType::Regular => {
-                path.inode().next_data(from)
+                self.inode_of_path()?.next_data(from)
             }
             _ => {
                 let end = match &self.io {
@@ -1538,7 +1608,13 @@ impl OpenFile {
                 Some(size) => size as i64,
                 None => return ops.seek(offset, whence),
             },
-            Io::Inode(_) => self.inode_of_path()?.metadata().size as i64,
+            Io::Inode(_) => {
+                let inode = self.inode_of_path()?;
+                if whence != Whence::Set && whence != Whence::Cur {
+                    inode.refresh(STATX_SIZE, Refresh::AsNeeded)?;
+                }
+                inode.metadata().size as i64
+            }
         };
         let position = self.offset.hold();
         let new = match whence {
@@ -1589,31 +1665,42 @@ impl OpenFile {
         if !meta.is_dir() {
             return Err(Errno::ENOTDIR);
         }
-        if path.is_unlinked() || meta.nlink == 0 {
+        let inode = self.inode_of_path()?;
+        if path.is_unlinked() {
             return Err(Errno::ENOENT);
         }
         // The offset is not held across the listing, which may sleep on a
         // disk.
         let position = self.offset.get();
+        let room = buf.len();
         let mut out = DirentWriter {
             buf,
             written: 0,
             position,
             full: false,
         };
-        // Offsets 0 and 1 are `.` and `..`; offset `n + 2` is cookie `n`.
-        if out.position == 0 {
-            out.push(meta.ino, FileType::Directory, b".", 1);
+        let listed = inode.list_itself(position, room, &mut |entry| {
+            out.push(entry.ino, entry.file_type, entry.name, entry.next)
+        });
+        let own = listed.is_some();
+        listed.unwrap_or(Ok(()))?;
+        // Who lists by itself may count links in a way of its own.
+        if meta.nlink == 0 && !own {
+            return Err(Errno::ENOENT);
         }
-        if out.position == 1 && !out.full {
+        // Offsets 0 and 1 are `.` and `..`; offset `n + 2` is cookie `n`.
+        if out.position == 0 && !own {
+            out.push(meta.ino, Some(FileType::Directory), b".", 1);
+        }
+        if out.position == 1 && !out.full && !own {
             let parent = path
                 .dentry
                 .parent()
                 .map_or(meta.ino, |parent| parent.inode().metadata().ino);
-            out.push(parent, FileType::Directory, b"..", 2);
+            out.push(parent, Some(FileType::Directory), b"..", 2);
         }
-        if !out.full {
-            path.inode().readdir(out.position - 2, &mut |entry| {
+        if !out.full && !own {
+            inode.readdir(out.position - 2, &mut |entry| {
                 out.push(entry.ino, entry.file_type, entry.name, entry.next + 2)
             })?;
         }
@@ -1645,7 +1732,7 @@ impl OpenFile {
                 if !self.has_rights(Fs::LANDLOCK_ACCESS_FS_TRUNCATE) {
                     return Err(Errno::EACCES);
                 }
-                path.resize(size)
+                path.resize_through(&**self.inode_of_path()?, size)
             }
             _ => Err(Errno::EINVAL),
         }
@@ -1692,12 +1779,7 @@ impl Drop for OpenFile {
             _ => {}
         }
         if let (Some(path), Some(access)) = (&self.path, self.access()) {
-            if self.writes {
-                path.stop_writing();
-            }
-            if let Some(usage) = path.regular_usage() {
-                usage.close(access.writable());
-            }
+            OpenFile::uncount(path, access.writable(), self.writes);
         }
     }
 }
@@ -1728,6 +1810,9 @@ pub fn gathered(len: usize, gather: Gather) -> Result<Bytes> {
     }
 }
 
+/// The `d_type` of an entry whose type the filesystem does not tell.
+const DT_UNKNOWN: u8 = 0;
+
 struct DirentWriter<'a> {
     buf: &'a mut [u8],
     written: usize,
@@ -1737,7 +1822,7 @@ struct DirentWriter<'a> {
 }
 
 impl DirentWriter<'_> {
-    fn push(&mut self, ino: u64, file_type: FileType, name: &[u8], next: u64) -> bool {
+    fn push(&mut self, ino: u64, file_type: Option<FileType>, name: &[u8], next: u64) -> bool {
         let len = Dirent64::record_len(name.len());
         let Some(record) = self.buf.get_mut(self.written..self.written + len) else {
             self.full = true;
@@ -1747,7 +1832,7 @@ impl DirentWriter<'_> {
             d_ino: ino,
             d_off: next as i64,
             d_reclen: len as u16,
-            d_type: file_type.dirent_type(),
+            d_type: file_type.map_or(DT_UNKNOWN, FileType::dirent_type),
         };
         record.fill(0);
         record[..Dirent64::NAME_OFFSET].copy_from_slice(head.as_bytes());

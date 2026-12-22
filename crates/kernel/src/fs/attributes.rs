@@ -69,6 +69,7 @@ impl Attributes {
             uid: own.uid,
             gid: own.gid,
             may_have_acl: false,
+            is_decided_elsewhere: false,
             rdev,
             size: 0,
             blocks: 0,
