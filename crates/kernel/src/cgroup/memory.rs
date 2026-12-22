@@ -23,7 +23,7 @@
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 use core::{
     ptr::null_mut,
-    sync::atomic::{AtomicI32, AtomicI64, AtomicPtr, AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -46,7 +46,7 @@ use crate::{
     },
     sched::{self, Task},
     sync::{IrqSpinLock, Mutex},
-    time,
+    time::{self, Instant},
 };
 
 /// The pages of one group.
@@ -993,7 +993,23 @@ pub struct Preference {
     value: AtomicI32,
     /// The least that a process without privilege may set.
     least: AtomicI32,
+    end: End,
 }
+
+/// What [`end_one`] knows of a process that ends. Only written under its lock.
+#[derive(Default)]
+struct End {
+    /// The process was to end for its memory.
+    chosen: AtomicBool,
+    /// When it was first seen to end, in nanoseconds since boot; 0 before.
+    seen: AtomicU64,
+}
+
+/// How long a process that ends has to let go of its memory before another
+/// has to end, which is what Linux gives one: its tracer may hold it for good,
+/// or it waits for what needs memory itself. More than [`PATIENCE`], for which
+/// a thread that is to end may go on.
+const TIME_TO_END: Duration = Duration::from_secs(3);
 
 /// The value that spares a process altogether.
 const SPARED: i32 = -1000;
@@ -1058,32 +1074,82 @@ fn memory_of(process: &Process) -> Option<Arc<Mm>> {
     })
 }
 
+/// How a process counts for [`end_one`].
+#[derive(PartialEq, Eq)]
+enum Standing {
+    /// It may have to end.
+    Lives,
+    /// It ends by itself, and has its memory yet.
+    Ends,
+    /// Its memory is about to be free.
+    Frees,
+    /// It ends, but was given long enough for that, or has gone.
+    Lost,
+}
+
+/// Where `process` is at `now`. One that dumps core lives until it is killed,
+/// as that may take as long as whoever takes the dump likes.
+fn standing(process: &Process, now: Instant) -> Standing {
+    if !signal::is_ending(process) || process.keeps_dumping_core() {
+        return Standing::Lives;
+    }
+    // The last thread leaves its process once the memory is free.
+    if process.with_threads(|threads| threads.is_empty()) {
+        return Standing::Lost;
+    }
+    let End { chosen, seen } = &process.oom.end;
+    let since = match seen.load(Ordering::Relaxed) {
+        0 => {
+            seen.store(now.as_nanos().max(1), Ordering::Relaxed);
+            now
+        }
+        since => Instant::from_nanos(since),
+    };
+    if now.saturating_duration_since(since) >= TIME_TO_END {
+        Standing::Lost
+    } else if chosen.load(Ordering::Relaxed) || memory_of(process).is_none() {
+        Standing::Frees
+    } else {
+        Standing::Ends
+    }
+}
+
 /// Ends the process of `short` whose end frees the most, and with it the
 /// group that says it ends as a whole. Waits for nothing, and ends nobody
-/// while another is still on its way out.
+/// while the memory of another is on its way back.
 fn end_one(short: Short) -> Room {
     let group = short.group();
     let within = with_tree(|tree| match tree.is_removed(group) {
         true => Vec::new(),
         false => super::processes_within(tree, group),
     });
-    // The last thread leaves its process once the memory is free.
-    let ending = |process: &Arc<Process>| {
-        signal::is_ending(process) && process.with_threads(|threads| !threads.is_empty())
-    };
-    if within.iter().any(ending) {
+    let now = time::now();
+    // Looks at each, so that the time of all that end runs from now on.
+    let within = within.into_iter().map(|one| (standing(&one, now), one));
+    let within: Vec<_> = within.collect();
+    if within
+        .iter()
+        .any(|(standing, _)| *standing == Standing::Frees)
+    {
         return Room::Soon;
     }
-    short.count(Event::Out);
     let all = all_pages();
     let total = short
         .account()
         .map_or(all, |account| account.max().min(all));
-    let candidates = within.iter().filter(|process| may_end(process));
-    let scored = candidates.filter_map(|process| Some((badness(process, total)?, process)));
-    let Some((_, victim)) = scored.max_by_key(|&(score, _)| score) else {
+    let candidates = within
+        .iter()
+        .filter(|(standing, process)| *standing != Standing::Lost && may_end(process));
+    let scored = candidates.filter_map(|one| Some((badness(&one.1, total)?, one)));
+    let Some((_, (standing, victim))) = scored.max_by_key(|&(score, _)| score) else {
+        short.count(Event::Out);
         return Room::Never;
     };
+    if *standing == Standing::Ends {
+        victim.oom.end.chosen.store(true, Ordering::Relaxed);
+        return Room::Soon;
+    }
+    short.count(Event::Out);
     let (path, whole) = with_tree(|tree| {
         let of = victim.membership().group();
         let whole = match tree.is_within(of, group) {
@@ -1142,5 +1208,6 @@ fn end(process: &Arc<Process>) {
 }
 
 fn kill(process: &Arc<Process>) {
+    process.oom.end.chosen.store(true, Ordering::Relaxed);
     let _ = signal::send_process(process, signal::info(Signal::SIGKILL, SI_KERNEL));
 }

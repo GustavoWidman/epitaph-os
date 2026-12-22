@@ -189,6 +189,11 @@ impl Dump {
     pub(super) fn kill(&mut self) {
         self.killed = true;
     }
+
+    /// Whether nothing has cut it short.
+    pub(super) fn goes_on(&self) -> bool {
+        !self.killed
+    }
 }
 
 /// A thread that does not run any more, with what it had in its registers.
@@ -220,7 +225,8 @@ impl Standing {
 /// short, so that no signal interrupts what it waits for.
 pub(super) fn goes_on(thread: &Thread) -> bool {
     let state = thread.process().state.lock();
-    state.dump_writer == Some(thread.tid()) && state.dump.as_ref().is_some_and(|dump| !dump.killed)
+    state.dump_writer == Some(thread.tid())
+        && state.dump.as_ref().is_some_and(|dump| dump.goes_on())
 }
 
 /// Has the calling thread, which is about to end, wait while its process

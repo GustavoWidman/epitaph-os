@@ -932,6 +932,13 @@ impl Process {
         self.state.lock().dump.is_some()
     }
 
+    /// Whether its core dump is being written, and no `SIGKILL` came to cut
+    /// that short.
+    pub fn keeps_dumping_core(&self) -> bool {
+        let state = self.state.lock();
+        state.dump.as_ref().is_some_and(|dump| dump.goes_on())
+    }
+
     /// Whether the parent has reaped the process, so that its pid no
     /// longer names it.
     pub fn reaped(&self) -> bool {
