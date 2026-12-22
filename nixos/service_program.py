@@ -348,6 +348,9 @@ class Compiler(Traps):
                     raise Keep("dynamic unset")
                 if key in self.functions or key in ("HOME", "PATH"):
                     raise Keep("unset function or search path")
+                if self.scopes and key not in self.scopes[-1] and any(key in scope for scope in self.scopes):
+                    # The variable of an outer scope comes back.
+                    raise Keep("unset of a caller's local variable")
                 self.assignable(key)
                 self.change(key)
                 self.program.append(["unset", key])

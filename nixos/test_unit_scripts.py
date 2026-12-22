@@ -1180,7 +1180,8 @@ esac
 
     def test_unsupported_runtime(self):
         for body in [
-            'f() { f; }; f',
+            'f() { f; }; f', 'f() { local x=2; g; echo "$x"; }; g() { unset x; }; f',
+            'f() { local x=2; g; }; g() { local x=3; h; }; h() { unset x; }; f',
             '((a[1]++))', 'printf "%f" 2', 'echo ~root',
             'echo "${BASH_VERSION%%.*}"', 'echo "${BASH_VERSION:-none}"', 'x=${#BASH_VERSION}', '((BASH_SUBSHELL == 0))',
             'cd ""', 'cd .', 'cd dir/..', 'cd ./dir',
@@ -1599,6 +1600,7 @@ esac
             *[f"c=$(printf '{number}'); [ \"$c\" -eq 5 ] || echo \"$?\"; [[ $c -eq 5 ]] || echo \"$?\"; (exit \"$c\"); echo \"$?\""
               for number in (r"5\r", r"\r5", r"5\n5", r"5\v", r"5\302\240", r" 5\t")],
             'y=0; f() { for i in 1 2; do echo "$y"; g; done; }; g() { x=1; }; f; g() { y=2; }; f',
+            'x=1; f() { local x=2; g; echo "$x"; }; g() { local x; unset x; echo "${x-gone}"; }; f; echo "$x"',
             '{ echo $((1/0)); } 2>out\necho next', 'f() { echo "$((08))"; }; f 2>out\necho next', '#strict\nunset x; { echo "$x"; } 2>out',
             'tool level | tool copy; { :; tool level; } | tool copy; : | tool level; (tool level) | tool copy; tool level',
         ]
