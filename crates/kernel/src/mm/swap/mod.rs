@@ -27,7 +27,12 @@ use super::{
     frame::{self, Purpose},
     PhysAddr, PAGE_SIZE,
 };
-use crate::{cgroup::memory, mm::user::Fault, sched::WaitQueue, sync::IrqSpinLock};
+use crate::{
+    cgroup::memory::{self, Waited},
+    mm::user::Fault,
+    sched::WaitQueue,
+    sync::IrqSpinLock,
+};
 
 /// The areas in use, by number, and the order in which pages go to them.
 struct Table {
@@ -447,8 +452,15 @@ pub fn read(entry: Entry) -> Result<(), Fault> {
     let first = loop {
         match frame::alloc_frame(Purpose::Program) {
             Some(frame) => break frame,
-            None if memory::wait_for_some() => {}
-            None => return Err(Fault::OutOfMemory),
+            None => match memory::wait_for_some() {
+                Waited::Enough => {}
+                // Its end gives memory back, and may have to let go of a
+                // futex that others wait for first.
+                Waited::Ends => {
+                    break frame::alloc_frame(Purpose::Kernel).ok_or(Fault::OutOfMemory)?;
+                }
+                Waited::Never => return Err(Fault::OutOfMemory),
+            },
         }
     };
     let mut spare = [PhysAddr::new(0); MOST_READ];
