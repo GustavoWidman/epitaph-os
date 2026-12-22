@@ -12,10 +12,12 @@ use std::time::Instant;
 use cases::bench::{self, mib_per_second};
 use cases::fail;
 use cases::net::must;
+use cases::raw::{call, Sys};
 
 const STREAM_BYTES: usize = 64 << 20;
 const CHUNK: usize = 64 << 10;
-const CONNECTIONS: u32 = 300;
+/// Enough to take 20 ms.
+const CONNECTIONS: u32 = 5000;
 const PINGS: u32 = 3000;
 const PING_BYTES: usize = 64;
 
@@ -83,6 +85,12 @@ fn tcp_throughput(streams: usize) -> f64 {
 fn connection_rate() -> f64 {
     let listener = must(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)), "bind");
     let addr = must(listener.local_addr(), "getsockname");
+    // A port is chosen at random. Early in the boot of a machine that offers
+    // no seed, that takes almost as long as the rest of a connect.
+    let mut seed = [0u8; 1];
+    if let Err(errno) = call(Sys::getrandom, [seed.as_mut_ptr() as u64, 1, 0]) {
+        fail(format_args!("getrandom: errno {errno}"));
+    }
     let start = Instant::now();
     for _ in 0..CONNECTIONS {
         let client = must(TcpStream::connect(addr), "connect");
