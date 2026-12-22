@@ -13,7 +13,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use cred::{Cred, UserNs};
 use spin::Mutex;
 use vfs::{
-    Access, Acls, Dev, Errno, FileSystem, FileType, Metadata, NewNode, NodeKind, RenameMode,
+    Access, Acls, Dev, Errno, FileSystem, FileType, Host, Metadata, NewNode, NodeKind, RenameMode,
     Result, SleepyMutex, WHITEOUT_DEV,
 };
 
@@ -68,6 +68,7 @@ pub struct Shared {
     pub numbers: Numbers,
     /// Whose rights the files of the layers are used with.
     pub mounter: Mounter,
+    pub host: Arc<dyn Host>,
     /// Who owns what the overlay makes for itself.
     pub owner: (u32, u32),
     /// The user namespace it was mounted from, which names the owners of what

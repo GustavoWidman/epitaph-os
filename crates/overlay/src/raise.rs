@@ -9,8 +9,8 @@
 use alloc::vec::Vec;
 
 use vfs::{
-    Access, AclKind, Acls, Errno, FileType, Inode, Metadata, NewNode, NodeKind, RenameMode, Result,
-    SetAttr, TimeSet, WriteAt,
+    Access, AclKind, Acls, Errno, FileType, Host, Inode, Metadata, NewNode, NodeKind, RenameMode,
+    Result, SetAttr, TimeSet, WriteAt,
 };
 
 use crate::{
@@ -144,7 +144,7 @@ impl Node {
             if regular && !hollow && size > 0 {
                 let data = body.data()?;
                 shared.mounter.may(data, Access::READ)?;
-                copy_data(&*data.inode, &*copy.inode, size)?;
+                copy_data(&*shared.host, &*data.inode, &*copy.inode, size)?;
                 if shared.config.durable == Durable::Auto {
                     copy.inode.fsync(false)?;
                 }
@@ -278,7 +278,7 @@ impl Node {
             let data = body.data()?;
             self.shared.mounter.may(data, Access::READ)?;
             self.shared.mounter.may(upper, Access::WRITE)?;
-            copy_data(&*data.inode, &*upper.inode, size)?;
+            copy_data(&*self.shared.host, &*data.inode, &*upper.inode, size)?;
             upper.inode.setattr(&SetAttr {
                 mtime: Some(TimeSet::At(meta.mtime)),
                 ..SetAttr::default()
@@ -316,8 +316,9 @@ impl Shared {
     }
 }
 
-/// Copies the first `size` bytes of a file, but for its holes.
-fn copy_data(from: &dyn Inode, to: &dyn Inode, size: u64) -> Result<()> {
+/// Copies the first `size` bytes of a file, but for its holes. `EINTR` once
+/// the caller is killed: a file may take minutes, and others wait for it.
+fn copy_data(host: &dyn Host, from: &dyn Inode, to: &dyn Inode, size: u64) -> Result<()> {
     let mut at = 0;
     while at < size {
         let Some(data) = from.next_data(at)? else {
@@ -326,6 +327,9 @@ fn copy_data(from: &dyn Inode, to: &dyn Inode, size: u64) -> Result<()> {
         at = data.start.max(at);
         let end = data.end.min(size);
         while at < end {
+            if host.is_killed() {
+                return Err(Errno::EINTR);
+            }
             let len = (end - at).min(STEP) as usize;
             let mut to_at = at;
             let copied = from.read_to(at, len, &mut |bytes| {

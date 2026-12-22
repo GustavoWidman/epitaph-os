@@ -89,7 +89,7 @@ impl Overlay {
         mut asked: Asked,
         cred: &Arc<Cred>,
         mounts: &MountNs,
-        host: &dyn Host,
+        host: Arc<dyn Host>,
         new_dev: &mut dyn FnMut() -> Dev,
     ) -> Result<Arc<Overlay>> {
         asked.settle(cred)?;
@@ -181,7 +181,7 @@ impl Overlay {
 
         let uuid = match &upper {
             Some((layer, _)) if marks => {
-                own_uuid(&mounter, &Real::root(layer), prefix, &mut config, host)
+                own_uuid(&mounter, &Real::root(layer), prefix, &mut config, &*host)
             }
             _ => None,
         };
@@ -198,6 +198,7 @@ impl Overlay {
             sources,
             numbers,
             mounter,
+            host,
             owner,
             ns: cred.user_ns.clone(),
             trusted,

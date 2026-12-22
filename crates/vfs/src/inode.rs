@@ -51,6 +51,12 @@ pub trait Host: Send + Sync {
     fn total_pages(&self) -> u64 {
         u64::MAX
     }
+
+    /// Whether the caller was told to end, so that work it has yet to do for
+    /// long is in vain.
+    fn is_killed(&self) -> bool {
+        false
+    }
 }
 
 /// A device number, as `stat` reports in `st_dev` and `st_rdev`.
