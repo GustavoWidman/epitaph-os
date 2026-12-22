@@ -19,8 +19,8 @@ use ::sched::{Policy, Queue, Rank, Relief, Scheduling};
 use abi::Errno;
 
 use super::{
-    choose_cpu, enqueue, pressure, schedule, with_current, CpuSched, State, Task, SHORT_SLICE,
-    SLICE,
+    choose_cpu, enqueue, group::Starving, pressure, schedule, with_current, CpuSched, State, Task,
+    SHORT_SLICE, SLICE,
 };
 use crate::{
     percpu::{self, CpuSet, PerCpu},
@@ -345,11 +345,13 @@ pub fn set_scheduling(
         let now = time::now();
         let runs = ptr::eq(cpu.current.load(Ordering::Relaxed), Arc::as_ptr(task));
         let mut queued = None;
+        let mut starving = Starving::default();
         if runs {
             sched.charge(task, now);
-            sched.leave(task, now);
+            starving = sched.leave(task);
         } else if task.state() == State::Runnable {
             queued = sched.remove(task);
+            starving = sched.give_back(task);
         }
         // Only ordinary tasks count as busy.
         task.busy.store(false, Ordering::Relaxed);
@@ -387,6 +389,7 @@ pub fn set_scheduling(
                 task,
             );
         }
+        starving.tell_here();
         return Ok(());
     }
 }
