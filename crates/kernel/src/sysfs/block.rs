@@ -29,6 +29,12 @@ const LOOP: &[File<crate::block::loop_device::Loop>] = &[
     }),
 ];
 
+const MAPPER: &[File<crate::block::mapper::Mapped>] = &[
+    File::text("name", |disk| Ok(format!("{}\n", disk.names().0))),
+    File::text("suspended", |disk| line(disk.is_suspended().into())),
+    File::text("uuid", |disk| Ok(format!("{}\n", disk.names().1))),
+];
+
 const OWN: &[File<BlockDevice>] = &[
     File::text("alignment_offset", |device| line(device.alignment().into())),
     File::fixed("discard_alignment", "0\n"),
@@ -92,7 +98,7 @@ const QUEUE: &[File<Disk>] = &[
     File::text("discard_max_bytes", |disk| line(discard_max(disk))),
     File::text("discard_max_hw_bytes", |disk| line(discard_max(disk))),
     File::fixed("discard_zeroes_data", "0\n"),
-    File::text("fua", |disk| line(disk.features.fua.into())),
+    File::text("fua", |disk| line(disk.features().fua.into())),
     File::text("hw_sector_size", |disk| line(disk.logical().into())),
     File::fixed("io_poll", "0\n"),
     File::fixed("io_poll_delay", "-1\n"),
@@ -113,7 +119,7 @@ const QUEUE: &[File<Disk>] = &[
     File::fixed("optimal_io_size", "0\n"),
     File::text("physical_block_size", |disk| line(disk.physical().into())),
     READ_AHEAD,
-    File::text("rotational", |disk| line(disk.features.rotational.into())),
+    File::text("rotational", |disk| line(disk.features().rotational.into())),
     File::fixed("rq_affinity", "1\n"),
     File {
         name: "scheduler",
@@ -129,7 +135,7 @@ const QUEUE: &[File<Disk>] = &[
         line(if disk.limits.whole_pages { pages } else { 0 })
     }),
     File::text("write_cache", |disk| {
-        let back = disk.features.flush;
+        let back = disk.features().flush;
         Ok(if back {
             "write back\n"
         } else {
@@ -139,7 +145,11 @@ const QUEUE: &[File<Disk>] = &[
     }),
     File::text("write_zeroes_max_bytes", |disk| {
         let most = disk.limits.max_write_zeroes_sectors * SECTOR_SIZE;
-        line(if disk.features.write_zeroes { most } else { 0 })
+        line(if disk.features().write_zeroes {
+            most
+        } else {
+            0
+        })
     }),
     File::fixed("zoned", "none\n"),
 ];
@@ -188,13 +198,20 @@ pub fn with_files<R>(device: &BlockDevice, then: impl FnOnce(&[&dyn Files]) -> R
             files: LOOP,
             of: &**driver,
         });
+    let mapper_files = device.disk.mapped().map(|driver| Table {
+        directory: "dm",
+        files: MAPPER,
+        of: &**driver,
+    });
+    let extra = loop_files.as_ref().map(|files| files as &dyn Files);
+    let extra = extra.or(mapper_files.as_ref().map(|files| files as &dyn Files));
     let disk = of_disk("", DISK);
     let names = of_disk("", named);
     let queue = of_disk("queue", QUEUE);
     let slaves = of_disk("slaves", &[]);
     let bdi = of_disk("bdi", &[READ_AHEAD]);
-    match loop_files {
+    match extra {
         None => then(&[&own, &disk, &names, &queue, &bdi, &holders, &slaves]),
-        Some(extra) => then(&[&own, &disk, &names, &queue, &bdi, &holders, &slaves, &extra]),
+        Some(extra) => then(&[&own, &disk, &names, &queue, &bdi, &holders, &slaves, extra]),
     }
 }

@@ -1496,6 +1496,7 @@ fn devices() -> String {
     for major in block::SCSI_MAJORS {
         let _ = writeln!(out, "{major:3} sd");
     }
+    let _ = writeln!(out, "{:3} device-mapper", block::mapper::MAJOR);
     let _ = writeln!(out, "{:3} virtblk", block::VIRTIO_MAJOR);
     let _ = writeln!(out, "{:3} blkext", block::EXTENDED_MAJOR);
     out
@@ -1506,13 +1507,7 @@ fn misc() -> String {
     let mut out = String::new();
     for node in &crate::dev::NODES {
         if node.class == "misc" {
-            let name = node.name.rsplit(|&b| b == b'/').next().unwrap_or(node.name);
-            let _ = writeln!(
-                out,
-                "{:3} {}",
-                node.dev.minor,
-                String::from_utf8_lossy(name)
-            );
+            let _ = writeln!(out, "{:3} {}", node.dev.minor, node.device());
         }
     }
     out

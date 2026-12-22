@@ -92,6 +92,11 @@ impl Drop for BlockFile {
                 let backing = driver.last_close(&users);
                 drop(users);
                 drop(backing);
+            } else if let Some(disk) = self.device.disk.mapped() {
+                // What a target makes of data shows from the next open on,
+                // as on Linux: `zero` keeps none.
+                self.device.cache.drop_unused();
+                disk.last_close();
             }
         }
     }
@@ -324,7 +329,7 @@ impl FileOps for BlockFile {
             BLKPBSZGET | BLKIOMIN => uaccess::write(arg, &disk.physical())?,
             BLKBSZGET => uaccess::write(arg, &self.buffer_size())?,
             BLKROGET => uaccess::write(arg, &i32::from(device.read_only()))?,
-            BLKROTATIONAL => uaccess::write(arg, &u16::from(disk.features.rotational))?,
+            BLKROTATIONAL => uaccess::write(arg, &u16::from(disk.features().rotational))?,
             BLKSECTGET => {
                 let most = disk.limits.max_sectors.min(u16::MAX.into());
                 uaccess::write(arg, &(most as u16))?;

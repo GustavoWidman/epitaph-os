@@ -299,6 +299,20 @@ pub fn with_files<R>(device: &Device, then: impl FnOnce(&[&dyn Files]) -> R) -> 
 /// root of what it leads to.
 pub fn links(device: &Device, at: &str) -> Vec<(String, String)> {
     let mut links = Vec::new();
+    if let What::Block(block) = &device.what {
+        let others = match (at, block.disk.mapped()) {
+            ("holders", _) => crate::block::mapper::holders(block),
+            ("slaves", Some(disk)) => disk.slaves(),
+            _ => Vec::new(),
+        };
+        for other in others {
+            let entries = crate::device::all();
+            let of_other = |entry: &&alloc::sync::Arc<Device>| matches!(&entry.what, What::Block(b) if b.dev == other.dev);
+            if let Some(entry) = entries.iter().find(of_other) {
+                links.push((entry.name.clone(), entry.path.clone()));
+            }
+        }
+    }
     if !at.is_empty() {
         return links;
     }

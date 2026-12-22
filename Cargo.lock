@@ -1150,6 +1150,7 @@ dependencies = [
  "keys",
  "klog",
  "landlock",
+ "mapper",
  "net",
  "nvme",
  "overlay",

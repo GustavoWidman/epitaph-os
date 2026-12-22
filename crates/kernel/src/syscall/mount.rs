@@ -82,7 +82,7 @@ fn may_rearrange() -> Result<()> {
     }
 }
 
-fn named(dirfd: i32, path: &[u8], flags: AtFlags) -> Result<Path> {
+pub(crate) fn named(dirfd: i32, path: &[u8], flags: AtFlags) -> Result<Path> {
     with_caller(|caller| vfs().lookup(caller, dirfd, path, flags))
 }
 
