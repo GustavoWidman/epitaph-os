@@ -114,7 +114,7 @@ pub fn get_robust_list(tid: Pid, head: u64, len: u64) -> Result {
 /// pointer, `TPIDR_EL0`, itself.
 pub fn arch_prctl(code: u32, address: u64) -> Result {
     match code {
-        ARCH_SET_FS if address >= USER_END => Err(Errno::EPERM),
+        ARCH_SET_FS if !CurrentArch::takes_tls(address) => Err(Errno::EPERM),
         ARCH_SET_FS => {
             CurrentArch::set_tls(address);
             Ok(0)

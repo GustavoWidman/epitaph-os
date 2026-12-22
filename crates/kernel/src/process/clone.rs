@@ -141,6 +141,9 @@ impl CloneArgs {
         {
             return Err(Errno::EINVAL);
         }
+        if self.has(CloneFlags::CLONE_SETTLS) && !CurrentArch::takes_tls(self.tls) {
+            return Err(Errno::EPERM);
+        }
         Ok(())
     }
 }
