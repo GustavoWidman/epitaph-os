@@ -60,12 +60,23 @@ const EINVAL: i32 = 22;
 const ETXTBSY: i32 = 26;
 const ETIMEDOUT: i32 = 110;
 
+/// Modes of `fallocate`: one that punches a hole and keeps the size, and one
+/// that takes a range out.
+const PUNCH_HOLE: u64 = 3;
+const COLLAPSE_RANGE: u64 = 8;
+
 const SWAP_FLAG_PREFER: u32 = 0x8000;
 const SIGKILL: c_int = 9;
 
 /// Bits of a `/proc/<pid>/pagemap` entry.
 const PRESENT: u64 = 1 << 63;
 const SWAPPED: u64 = 1 << 62;
+
+const O_DIRECT: i32 = if cfg!(target_arch = "aarch64") {
+    0o200000
+} else {
+    0o40000
+};
 
 const MIB: usize = 1 << 20;
 const WORDS: usize = PAGE / 8;
@@ -1994,6 +2005,74 @@ fn short(disk: &str) {
     check("the holder", sys::exit_code(sys::wait(holder)), Some(0));
 }
 
+fn open_writable(path: &str, flags: i32) -> File {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(flags)
+        .open(path);
+    file.unwrap_or_else(|err| fail(format!("opening {path} to write it: {err}")))
+}
+
+/// What changes the data of an area's file is refused, through `held`, which
+/// is open since before `swapon`, and through one opened later. The file may
+/// grow, by a page here.
+fn used(held: &File) {
+    let len = held.metadata().map_or(0, |meta| meta.len());
+    let page = PAGE as u64;
+    let region = private(1);
+    check("swapon of it again", swapon(SWAP_FILE, 0), Err(EBUSY));
+    let later = open_writable(SWAP_FILE, 0);
+    let direct = open_writable(SWAP_FILE, O_DIRECT);
+    for (file, name) in [(held, "held"), (&later, "later"), (&direct, "direct")] {
+        let fd = file.as_raw_fd() as u64;
+        let write = |len| {
+            let args = [fd, region.page(0) as u64, len, page];
+            call(Sys::pwrite64, args)
+        };
+        let fallocate = |mode| call(Sys::fallocate, [fd, mode, page, page]);
+        let map = |prot: c_int| {
+            let args = [0, page, prot as u64, MAP_SHARED as u64, fd, 0];
+            call(Sys::mmap, args)
+        };
+        let truncate = |len| {
+            let result = file.set_len(len);
+            result
+                .map(|()| 0)
+                .map_err(|err| err.raw_os_error().unwrap_or(0))
+        };
+        let refused = [
+            ("a write", write(page)),
+            ("a write of nothing", write(0)),
+            ("a truncate", truncate(page)),
+            ("a truncate to its size", truncate(len)),
+            ("fallocate", fallocate(0)),
+            ("punching a hole", fallocate(PUNCH_HOLE)),
+            ("collapsing a range", fallocate(COLLAPSE_RANGE)),
+            ("a shared mapping to write", map(PROT_RW)),
+        ];
+        for (what, got) in refused {
+            check(&format!("{what} ({name})"), got, Err(ETXTBSY));
+        }
+        let mapped = map(PROT_READ);
+        let mapped = mapped.unwrap_or_else(|errno| fail(format!("a mapping to read: {errno}")));
+        check("munmap", call(Sys::munmap, [mapped, page]), Ok(0));
+    }
+    let copy = |from: &File, to: &File| {
+        let (from, to) = (from.as_raw_fd() as u64, to.as_raw_fd() as u64);
+        call(Sys::copy_file_range, [from, 0, to, 0, page, 0])
+    };
+    let other = "/swapfile-copy";
+    let written = fs::write(other, [1; PAGE]);
+    written.unwrap_or_else(|err| fail(format!("writing {other}: {err}")));
+    let another = open_writable(other, 0);
+    check("copying to it", copy(&another, held), Err(ETXTBSY));
+    check("copying from it", copy(held, &another), Err(ETXTBSY));
+    let _ = fs::remove_file(other);
+    let grown = held.set_len(len + page).map_err(|err| err.raw_os_error());
+    check("a truncate that makes it longer", grown, Ok(()));
+}
+
 /// The table keeps an area on one line in one field, whatever its name.
 fn named() {
     let name = OsStr::from_bytes(b"/swap \t\n\\#\xff");
@@ -2006,9 +2085,16 @@ fn named() {
     let path = CString::new(name.as_bytes()).expect("no NUL inside");
     let on = call(Sys::swapon, [at(&path), 0]);
     let table = fs::read("/proc/swaps").unwrap_or_default();
+    let kept = [fs::rename(name, SWAP_FILE), fs::remove_file(name)];
+    let kept = kept.map(|result| result.map_err(|err| err.raw_os_error()));
     let off = call(Sys::swapoff, [at(&path)]);
     must(fs::rename(name, SWAP_FILE), "renaming it back");
     check("swapon and swapoff by that name", (on, off), (Ok(0), Ok(0)));
+    check(
+        "renaming and removing the file of an area",
+        kept,
+        [Err(Some(EPERM)); 2],
+    );
     if !table.windows(shown.len()).any(|part| part == shown) {
         fail(format!("/proc/swaps shows it as {}", table.escape_ascii()));
     }
@@ -2056,8 +2142,26 @@ fn priority(disk: &str) {
         Err(EINVAL),
     );
     mkswap(SWAP_FILE, pages, &[]);
+    // Who writes the file already does not keep it from swap.
+    let held = open_writable(SWAP_FILE, 0);
+    let mapped = Region::map(2, PROT_RW, MAP_SHARED, held.as_raw_fd())
+        .unwrap_or_else(|errno| fail(format!("mapping {SWAP_FILE}: {errno}")));
+    // The first page holds the header.
+    fill(&mapped, 1..2, 72);
     swapon(SWAP_FILE, SWAP_FLAG_PREFER | 10)
         .unwrap_or_else(|errno| fail(format!("swapon {SWAP_FILE} failed with {errno}")));
+    for page in 0..2 {
+        let child = sys::spawn(|| {
+            fill(&mapped, page..page + 1, 73);
+            0
+        });
+        check(
+            "a store through a mapping from before",
+            sys::term_signal(sys::wait(child)),
+            Some(SIGBUS),
+        );
+    }
+    drop(mapped);
     let areas = swaps();
     let wanted = [
         (disk.to_string(), "partition".to_string(), 5),
@@ -2073,15 +2177,7 @@ fn priority(disk: &str) {
     check("the sizes of the areas", sizes, wanted);
     check("SwapTotal", meminfo("SwapTotal"), sizes.0 + sizes.1);
 
-    // Writing to the file of an area is refused.
-    let written = OpenOptions::new()
-        .write(true)
-        .open(SWAP_FILE)
-        .and_then(|file| file.write_all_at(b"x", 0));
-    match written {
-        Err(err) if err.raw_os_error() == Some(ETXTBSY) => {}
-        other => fail(format!("writing to an area's file: {other:?}")),
-    }
+    used(&held);
 
     let region = private(2048);
     fill(&region, 0..2048, 71);
@@ -2115,6 +2211,9 @@ fn priority(disk: &str) {
         Some(71),
         "pages of a file's area after swapoff",
     );
+    let shortened = held.set_len(pages * PAGE as u64);
+    shortened.unwrap_or_else(|err| fail(format!("truncating {SWAP_FILE} after swapoff: {err}")));
+    drop(held);
     named();
     fs::write(SWAP_FILE, b"a file again")
         .unwrap_or_else(|err| fail(format!("writing {SWAP_FILE} after swapoff: {err}")));
@@ -2467,11 +2566,6 @@ fn crypt_timings(disk: &str) {
 }
 
 fn device_timings(name: &str, disk: &str) {
-    const O_DIRECT: i32 = if cfg!(target_arch = "aarch64") {
-        0o200000
-    } else {
-        0o40000
-    };
     /// What is read and written, of which the host may keep all in memory.
     const SPAN: usize = 256 << 20;
     const TIME: Duration = Duration::from_millis(500);

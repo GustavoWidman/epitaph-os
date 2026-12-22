@@ -16,6 +16,7 @@ impl Node {
     pub(super) fn shift(&self, insert: bool, offset: u64, len: u64) -> Result<()> {
         {
             let _io = self.alone();
+            self.usage.check_swap()?;
             self.uninline()?;
             if !self.raw.lock().has_extents() {
                 return Err(Errno::EOPNOTSUPP);

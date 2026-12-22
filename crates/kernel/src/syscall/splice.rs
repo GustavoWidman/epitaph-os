@@ -484,6 +484,8 @@ pub fn copy_file_range(
     if destination.has_flag(vfs::flags::IMMUTABLE) {
         return Err(Errno::EPERM);
     }
+    source.check_swap()?;
+    destination.check_swap()?;
     let start = |offset: &Option<Offset>, file: &OpenFile| {
         offset.as_ref().map_or_else(
             || file.seek(0, Whence::Cur).map(|at| at as i64),

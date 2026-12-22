@@ -195,8 +195,8 @@ impl Path {
     }
 
     /// Whether `cred`, who may write to the directory `dir`, may take the
-    /// name of `entry` in it away: `EPERM` for a file that is protected and
-    /// by the sticky-bit rule. Both are files of this mount's filesystem,
+    /// name of `entry` in it away: `EPERM` for a file that is protected, for
+    /// a swap file and by the sticky-bit rule. Both are files of this mount's filesystem,
     /// with their metadata as [`Path::shown`] has it.
     pub fn may_take_name(
         dir: (&dyn Inode, &Metadata),
@@ -205,6 +205,10 @@ impl Path {
     ) -> Result<()> {
         if flags::has(dir.0, flags::APPEND)
             || flags::has(entry.0, flags::PROTECTED)
+            || entry
+                .0
+                .usage()
+                .is_some_and(|usage| usage.check_swap().is_err())
             || dir.1.spares(cred, entry.1)
         {
             return Err(Errno::EPERM);

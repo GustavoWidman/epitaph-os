@@ -229,6 +229,18 @@ impl Path {
         Ok(Running(self.clone()))
     }
 
+    /// Holds the file open for writing, for `swapon`: see
+    /// [`Path::start_writing`].
+    pub fn swap(&self) -> Result<Swapping> {
+        self.start_writing()?;
+        Ok(Swapping(self.clone()))
+    }
+
+    /// `ETXTBSY` for a swap file.
+    pub fn check_swap(&self) -> Result<()> {
+        self.inode().usage().map_or(Ok(()), FileUsage::check_swap)
+    }
+
     /// Lets the filesystem take changes again, or stops it: `EBUSY` with a
     /// file open for writing.
     pub fn remount_filesystem(&self, read_only: bool) -> Result<()> {
@@ -644,6 +656,19 @@ impl Drop for Running {
         if let Some(usage) = self.0.inode().usage() {
             usage.stop_running();
         }
+    }
+}
+
+/// A file that is a swap file once its filesystem says so with
+/// [`FileUsage::start_swap`], and no more when this is dropped.
+pub struct Swapping(Path);
+
+impl Drop for Swapping {
+    fn drop(&mut self) {
+        if let Some(usage) = self.0.inode().usage() {
+            usage.stop_swap();
+        }
+        self.0.stop_writing();
     }
 }
 

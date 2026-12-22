@@ -144,18 +144,24 @@ pub fn fiemap(inode: &dyn Inode, arg: u64) -> Result<()> {
 /// run's first sector.
 pub type Runs = alloc::vec::Vec<(u32, u64)>;
 
-/// Where the first `pages` pages of the file are on the device of its
-/// filesystem, for a swap file: each page that starts a run of them on the
-/// disk, with the run's first sector. `EINVAL` for a file that is not of
-/// ext4, has holes or data in its inode, or a run that does not start on a
-/// page of the disk.
-pub fn swap_runs(
+/// Makes the file a swap file: gives its first bytes and its size to
+/// `pages_of`, which says how many pages swap takes, and finds these on the
+/// device of the filesystem. Nobody changes the file meanwhile. `EINVAL` for
+/// one that is not of ext4, has holes or data in its inode, or a run that does
+/// not start on a page of the disk.
+pub fn start_swap(
     inode: &dyn Inode,
-    pages: u64,
+    first: &mut [u8],
+    pages_of: impl FnOnce(&[u8], u64) -> Result<u64>,
 ) -> Result<(alloc::sync::Arc<crate::block::BlockDevice>, Runs)> {
     const PAGE: u64 = crate::mm::PAGE_SIZE as u64;
     let any: &dyn core::any::Any = inode;
     let node = any.downcast_ref::<Node>().ok_or(Errno::EINVAL)?;
+    let _io = node.alone();
+    if node.read_at(0, first)? < first.len() {
+        return Err(Errno::EINVAL);
+    }
+    let pages = pages_of(first, node.size())?;
     node.write_back()?;
     let end = pages * PAGE;
     let mut runs = alloc::vec::Vec::new();
@@ -174,5 +180,6 @@ pub fn swap_runs(
         }
         sched::reschedule_if_needed();
     }
+    node.usage.start_swap();
     Ok((node.shared.device.clone(), runs))
 }

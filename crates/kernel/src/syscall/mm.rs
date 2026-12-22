@@ -256,6 +256,9 @@ pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64)
     }
     let mut object = FileObject::new(file.clone()).ok_or(Errno::ENODEV)?;
     if sharing == Sharing::Shared {
+        if protection.contains(Protection::WRITE) {
+            location.check_swap()?;
+        }
         // A file sealed against writes maps shared only read-only, and
         // can never be made writable by mprotect.
         match object.hold_writes() {
