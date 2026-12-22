@@ -89,8 +89,16 @@ fn handled(cpu: usize) {
     }
 }
 
+fn plain(cpu: usize) {
+    signals::block(&[sys::SIGCHLD]);
+    for _ in rounds() {
+        has_heard(collect(child(cpu, || {}), "a child"), "a child");
+    }
+}
+
 /// A process that is its parent's tracee as well.
 fn traced_by_parent(cpu: usize) {
+    signals::block(&[sys::SIGCHLD]);
     for _ in rounds() {
         let pid = child(cpu, || {
             must(ptrace(TRACEME, 0, 0, 0), "PTRACE_TRACEME");
@@ -101,6 +109,7 @@ fn traced_by_parent(cpu: usize) {
 
 /// `waitid` has to find a child whose pidfd says that it has ended.
 fn named_by_pidfd(cpu: usize) {
+    signals::block(&[sys::SIGCHLD]);
     for _ in rounds() {
         let pid = child(cpu, || {});
         let pidfd = must(pidfd_open(pid, 0), "pidfd_open");
@@ -120,6 +129,7 @@ fn named_by_pidfd(cpu: usize) {
 
 /// A parent that leaves no zombies hears of the end before it has no child.
 fn unwaited(cpu: usize) {
+    signals::block(&[sys::SIGCHLD]);
     sys::set_handler(sys::SIGCHLD, catch as *const () as usize, SA_NOCLDWAIT);
     for _ in rounds() {
         let pid = child(cpu, || {});
@@ -132,12 +142,12 @@ fn unwaited(cpu: usize) {
         });
         has_heard(pid, "a child that nobody waits for");
     }
-    sys::set_handler(sys::SIGCHLD, catch as *const () as usize, 0);
 }
 
 /// The caller inherits a zombie from a child that ends. The two signals may
 /// become one, which is there with the first that a wait finds.
 fn inherited(cpu: usize) {
+    signals::block(&[sys::SIGCHLD]);
     must(
         call(Sys::prctl, [PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0]),
         "PR_SET_CHILD_SUBREAPER",
@@ -210,6 +220,7 @@ impl Exchange {
 
 /// A parent hears of the end once the tracer elsewhere has collected it.
 fn traced_by_another(cpus: &[usize]) {
+    signals::block(&[sys::SIGCHLD]);
     let exchange = Exchange::new();
     let parent = child(cpus[1], || {
         end_with_parent();
@@ -224,6 +235,7 @@ fn traced_by_another(cpus: &[usize]) {
 }
 
 fn traced_thread(cpu: usize) {
+    signals::block(&[sys::SIGCHLD]);
     let exchange = Exchange::new();
     let process = child(cpu, || {
         end_with_parent();
@@ -239,19 +251,36 @@ fn traced_thread(cpu: usize) {
     exchange.trace(process, "a traced thread");
 }
 
+/// A way to end and to be collected, tried between the CPUs given.
+type Kind = (&'static str, fn(&[usize]));
+
+const KINDS: [Kind; 8] = [
+    ("handled", |cpus| handled(cpus[1])),
+    ("plain", |cpus| plain(cpus[1])),
+    ("named_by_pidfd", |cpus| named_by_pidfd(cpus[1])),
+    ("unwaited", |cpus| unwaited(cpus[1])),
+    ("traced_by_parent", |cpus| traced_by_parent(cpus[1])),
+    ("traced_by_another", traced_by_another),
+    ("traced_thread", |cpus| traced_thread(cpus[1])),
+    ("inherited", |cpus| inherited(cpus[1])),
+];
+
+/// Each kind has a process of its own, so that the others are tried after one
+/// that fails.
 fn main() {
     let cpus = cpu::need(2);
     cpu::pin(cpus[0]);
-    handled(cpus[1]);
-
-    signals::block(&[sys::SIGCHLD]);
-    for _ in rounds() {
-        has_heard(collect(child(cpus[1], || {}), "a child"), "a child");
+    let mut late = Vec::new();
+    for (name, kind) in KINDS {
+        let tried = sys::spawn(|| {
+            kind(&cpus);
+            0
+        });
+        if sys::wait(tried) != 0 {
+            late.push(name);
+        }
     }
-    named_by_pidfd(cpus[1]);
-    unwaited(cpus[1]);
-    traced_by_parent(cpus[1]);
-    traced_by_another(&cpus);
-    traced_thread(cpus[1]);
-    inherited(cpus[1]);
+    if !late.is_empty() {
+        fail(format!("collected without the signal: {}", late.join(", ")));
+    }
 }
