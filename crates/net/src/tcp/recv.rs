@@ -44,13 +44,15 @@ pub struct ReceiveQueue {
 }
 
 /// What `piece` adds to the memory that is kept, between two others. Those in
-/// the same buffer keep it once, as far as they are next to each other.
+/// the same buffer keep it once, as far as they are next to each other, so
+/// `piece` may come between two that then keep it once each.
 fn kept(before: Option<&Bytes>, piece: &Bytes, after: Option<&Bytes>) -> usize {
     let shares = |other: Option<&Bytes>| other.is_some_and(|other| other.shares_with(piece));
-    match shares(before) || shares(after) {
-        true => PIECE,
-        false => PIECE + piece.capacity(),
+    if shares(before) || shares(after) {
+        return PIECE;
     }
+    let parted = before.zip(after).filter(|(a, b)| a.shares_with(b));
+    PIECE + piece.capacity() + parted.map_or(0, |(_, after)| after.capacity())
 }
 
 impl ReceiveQueue {
@@ -463,6 +465,24 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_comes_between_two_pieces_of_one_buffer() {
+        let data: Vec<u8> = (0..4000).map(|n| (n % 251) as u8).collect();
+        let sent = Bytes::copy_from(&data);
+        let mut queue = ReceiveQueue::default();
+        for part in [1000..2000, 3000..4000] {
+            let piece = Payload::from_bytes(sent.slice(part.clone()));
+            queue.insert(Seq(0), Seq(part.start as u32), piece);
+        }
+        queue.insert(Seq(0), Seq(2000), received(&data[2000..3000], 2048));
+        assert_eq!(queue.kept(), counted(&queue));
+        let first = Payload::from_bytes(sent.slice(0..1000));
+        assert_eq!(queue.insert(Seq(0), Seq(0), first), data.len());
+        assert_eq!(queue.kept(), counted(&queue));
+        assert_eq!(drain(&mut queue), data);
+        assert_eq!(queue.kept(), 0);
+    }
+
+    #[test]
     fn counts_what_it_keeps() {
         let mut state = 1u32;
         let mut random = |below: usize| {
@@ -470,15 +490,21 @@ mod tests {
             (state >> 8) as usize % below
         };
         let data: Vec<u8> = (0..60_000).map(|n| (n % 251) as u8).collect();
-        for limit in [0, 20_000, usize::MAX / 2] {
+        // Between sockets of one machine a segment is a part of what the sender
+        // wrote, and one that is sent again may be a copy.
+        let sent = Bytes::copy_from(&data);
+        for round in 0..60 {
             let mut queue = ReceiveQueue::default();
-            queue.limit(limit);
+            queue.limit([0, 20_000, usize::MAX / 2][round % 3]);
             let (mut next, mut read) = (0, 0);
             while read < data.len() {
                 let ahead = [0, 0, random(9000)][random(3)];
                 let start = (next + ahead).min(data.len());
                 let end = (start + 1 + random(3000)).min(data.len());
-                let packet = received(&data[start..end], end - start + 54 + random(9000));
+                let packet = match random(2) {
+                    0 => Payload::from_bytes(sent.slice(start..end)),
+                    _ => received(&data[start..end], end - start + 54 + random(9000)),
+                };
                 // Two pieces of one buffer.
                 let half = (end - start) / 2;
                 let mut parts = Payload::new();
