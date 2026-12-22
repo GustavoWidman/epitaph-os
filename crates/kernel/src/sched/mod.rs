@@ -42,6 +42,8 @@ pub use attempt::{attempt, may_wait, patiently};
 pub use cputime::{context_switches, cpu_times, queue_times, QueueTimes, Sample, Split, Sum, TICK};
 pub use group::{set_place, Group, Place, Throttling};
 pub use idle::idle;
+#[cfg(feature = "ktest")]
+pub(crate) use idle::unheard;
 pub(crate) use idle::Idle;
 pub use policy::{set_scheduling, ROUND};
 pub use pressure::{io_wait, memory_stall};
