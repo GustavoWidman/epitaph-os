@@ -11,8 +11,8 @@ use alloc::{sync::Arc, vec::Vec};
 
 use cred::{Capability, Cred};
 use vfs::{
-    directories, flags, Access, Errno, FileSystem, FileType, Inode, Metadata, NewNode, Path,
-    RenameMode, Result, SetAttr, TimeSet, S_ISVTX,
+    directories, flags, Access, Errno, FileSystem, FileType, InNameOf, Inode, Metadata, NewNode,
+    Path, RenameMode, Result, SetAttr, TimeSet, S_ISVTX,
 };
 
 use crate::{layer::Real, marks::Prefix};
@@ -35,6 +35,15 @@ impl Mounter {
     /// read and search everything, which takes no check.
     pub fn reader(&self) -> Option<&Cred> {
         (!self.reads_all).then_some(&*self.cred)
+    }
+
+    /// Makes `call` with the credentials of the mounter.
+    pub fn lend<T>(&self, in_name_of: InNameOf, call: impl FnOnce() -> T) -> T {
+        let (mut call, mut result) = (Some(call), None);
+        in_name_of(&self.cred, &mut || {
+            result = call.take().map(|call| call());
+        });
+        result.expect("the call is made")
     }
 
     /// Whether the mounter may use `real` in the ways `access` says.

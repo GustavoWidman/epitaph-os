@@ -71,6 +71,15 @@ impl FileObject {
         self.file.path().expect("a mapped file has a path")
     }
 
+    /// Makes `call` as the filesystem would that the file was opened in, which
+    /// may be above that of the inode.
+    fn as_filesystem<T>(&self, mut call: impl FnMut() -> T) -> T {
+        let mut result = None;
+        let filesystem = self.path().filesystem();
+        filesystem.as_itself(&mut || result = Some(call()));
+        result.expect("a filesystem makes the call")
+    }
+
     /// Makes this object the pages of a shared mapping that may write the
     /// file. A file sealed against writes refuses with `EPERM`.
     pub fn hold_writes(&mut self) -> Result<(), Errno> {
@@ -122,7 +131,7 @@ impl MemoryObject for FileObject {
     }
 
     fn load(&self, index: u64, nearby: Nearby) -> Result<(), Fault> {
-        match self.inode.load_page(index, nearby) {
+        match self.as_filesystem(|| self.inode.load_page(index, nearby)) {
             Ok(()) => Ok(()),
             Err(Errno::ENOMEM) => Err(Fault::OutOfMemory),
             Err(_) => Err(Fault::Bus),
@@ -156,7 +165,7 @@ impl MemoryObject for FileObject {
     }
 
     fn prepare_write(&self, index: u64) -> Result<(), Fault> {
-        match self.inode.page_mkwrite(index) {
+        match self.as_filesystem(|| self.inode.page_mkwrite(index)) {
             Ok(()) => Ok(()),
             Err(Errno::ENOMEM) => Err(Fault::OutOfMemory),
             Err(_) => Err(Fault::Bus),

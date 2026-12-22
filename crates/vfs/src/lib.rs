@@ -65,9 +65,9 @@ pub use self::file::{
 pub use self::initramfs::{unpack_initramfs, UnpackError};
 pub use self::inode::{
     holder_of, same_object, Arrival, Cached, Change, Created, Dev, DirEntry, DirectIo, FileSystem,
-    FileType, FileUsage, Flow, FsStats, Handle, Host, Inode, Metadata, NameLock, NewNode, NodeKind,
-    Refresh, RenameMode, SetAttr, Shown, TimeSet, TrimRange, WriteAt, S_ISGID, S_ISUID, S_ISVTX,
-    WHITEOUT_DEV, XATTR_CREATE, XATTR_REPLACE,
+    FileType, FileUsage, Flow, FsStats, Handle, Host, InNameOf, Inode, Metadata, NameLock, NewNode,
+    NodeKind, Refresh, RenameMode, SetAttr, Shown, TimeSet, TrimRange, WriteAt, S_ISGID, S_ISUID,
+    S_ISVTX, WHITEOUT_DEV, XATTR_CREATE, XATTR_REPLACE,
 };
 pub use self::line::{Line, Watchers};
 pub use self::lock::{Held as HeldLocks, Lock, LockKind, LockWaiters, Locks, Span, LAST_BYTE};
@@ -123,7 +123,7 @@ fn room_for(bytes: usize) -> Result<()> {
 }
 
 /// An empty list with room for `count` values. `ENOMEM` if there is none.
-fn room<T>(count: usize) -> Result<alloc::vec::Vec<T>> {
+pub fn room<T>(count: usize) -> Result<alloc::vec::Vec<T>> {
     room_for(count.saturating_mul(size_of::<T>()))?;
     let mut list = alloc::vec::Vec::new();
     list.try_reserve_exact(count).map_err(|_| Errno::ENOMEM)?;

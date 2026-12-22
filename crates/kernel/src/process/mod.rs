@@ -62,7 +62,9 @@ pub use self::clone::{clone, forks, CloneArgs};
 pub use self::compare::Shared;
 use self::coredump::Dumpable;
 use self::cputime::Account;
-pub use self::cred::{acting_as, capable, change_cred, confine, cred, require, user_ns, with_cred};
+pub use self::cred::{
+    acting_as, capable, change_cred, confine, cred, in_name_of, require, user_ns, with_cred,
+};
 pub use self::exec::{execve, set_translator, shares_fs, Named};
 pub use self::exit::{exit_group, exit_thread};
 pub use self::init::start_init;

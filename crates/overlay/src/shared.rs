@@ -13,8 +13,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use cred::{Cred, UserNs};
 use spin::Mutex;
 use vfs::{
-    Access, Acls, Dev, Errno, FileSystem, FileType, Host, Metadata, NameLock, NewNode, NodeKind,
-    RenameMode, Result, SleepyMutex, WHITEOUT_DEV,
+    Access, Acls, Dev, Errno, FileSystem, FileType, Host, InNameOf, Metadata, NameLock, NewNode,
+    NodeKind, RenameMode, Result, SleepyMutex, WHITEOUT_DEV,
 };
 
 use crate::{
@@ -68,6 +68,9 @@ pub struct Shared {
     pub numbers: Numbers,
     /// Whose rights the files of the layers are used with.
     pub mounter: Mounter,
+    /// How to call into the layers in the name of the mounter, if one of them
+    /// tells anybody who calls.
+    pub in_name_of: Option<InNameOf>,
     pub host: Arc<dyn Host>,
     /// Who owns what the overlay makes for itself.
     pub owner: (u32, u32),
@@ -105,6 +108,15 @@ impl Shared {
     /// Whose rights the layers are read with, as [`Mounter::reader`] says.
     pub fn reader(&self) -> Option<&Cred> {
         self.mounter.reader()
+    }
+
+    /// Makes `call`, which goes to the layers, in the name of the mounter.
+    #[inline]
+    pub fn as_mounter<T>(&self, call: impl FnOnce() -> T) -> T {
+        match self.in_name_of {
+            None => call(),
+            Some(in_name_of) => self.mounter.lend(in_name_of, call),
+        }
     }
 
     pub fn syncs(&self) -> bool {
