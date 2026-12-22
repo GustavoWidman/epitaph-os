@@ -292,15 +292,16 @@ impl Net {
     pub(super) fn poll_forever(&self, index: usize) {
         let pair = &self.pairs()[index];
         sched::current().count_as_deferred();
-        loop {
-            sched::sleep_until_woken(None, || pair.polling.load(Ordering::Acquire));
-            loop {
+        let frames = || pair.polling.load(Ordering::Acquire);
+        sched::serve(
+            || sched::sleep_until_woken(None, frames).then_some(()),
+            |()| loop {
                 match self.poll(pair, qdisc::budget(usize::from(QUEUE_SIZE)), true) {
                     Left::Nothing => break,
                     Left::Frames => sched::yield_now(),
                     Left::Buffers => sched::sleep(RETRY),
                 }
-            }
-        }
+            },
+        );
     }
 }
