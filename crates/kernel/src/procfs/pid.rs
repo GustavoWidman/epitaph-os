@@ -279,6 +279,7 @@ pub(super) fn permissions(file: File) -> u32 {
         File::Auxv
         | File::Environ
         | File::Io
+        | File::Mountstats
         | File::PageMap
         | File::Personality
         | File::Stack
@@ -500,8 +501,12 @@ pub(super) fn read(pid: Pid, file: File, view: &PidNs, opener: &Cred) -> Result<
             let persona = thread.persona.load(Ordering::Relaxed);
             Ok(format!("{persona:08x}\n").into_bytes())
         }),
-        File::Stack => with_task(pid, |process, task| thread::stack(process, task, opener))
-            .map(String::into_bytes),
+        File::Stack => {
+            // Being allowed to trace the thread is not enough: this is about
+            // the kernel.
+            (opener.require(Capability::SysAdmin)).map_err(|_| Errno::EACCES)?;
+            traceable(pid, |process, task| Ok(thread::stack(process, task))).map(String::into_bytes)
+        }
         File::Syscall => traceable(pid, |process, task| {
             Ok(thread::syscall(process, task).into_bytes())
         }),
