@@ -7,8 +7,9 @@ use std::sync::{Arc, Mutex};
 use abi::{OpenFlags, Timespec, WatchMask, AT_FDCWD};
 use vfs::{
     inotify::{Identity, Instance},
-    Access, Created, Cred, Dev, DirEntry, Errno, FileSystem, FileType, FileUsage, Inode, Metadata,
-    MountFlags, NameLock, NewNode, Refresh, Result, SetAttr, Shown, TimeSet, Whence, WriteAt,
+    Access, Acls, Created, Cred, Dev, DirEntry, Errno, FileSystem, FileType, FileUsage, Inode,
+    Metadata, MountFlags, NameLock, NewNode, NodeKind, Refresh, Result, SetAttr, Shown, TimeSet,
+    Whence, WriteAt,
 };
 
 mod common;
@@ -149,7 +150,22 @@ impl Inode for Node {
         let view = inode.view("created");
         Ok(Created { inode, view })
     }
+
+    fn unnamed_open(&self, _: NewNode<'_>, _: bool, flags: OpenFlags) -> Result<Created> {
+        self.create_open(b"", NEW, flags)
+    }
 }
+
+const NEW: NewNode<'static> = NewNode {
+    kind: NodeKind::Regular,
+    perm: 0o600,
+    uid: 0,
+    gid: 0,
+    acls: Acls {
+        access: None,
+        default: None,
+    },
+};
 
 impl Inode for View {
     fn metadata(&self) -> Metadata {
@@ -340,6 +356,15 @@ fn a_file_can_be_open_as_it_is_made() {
     assert_eq!(said(&log), ["decide 1", "decide 3", "create 666"]);
     let mut buf = [0; 16];
     assert_eq!(world.file(fd).read(&mut buf), Ok(7));
+    assert_eq!(&buf[..7], b"created");
+}
+
+#[test]
+fn a_file_without_a_name_can_be_open_as_it_is_made() {
+    let (world, _) = world();
+    let fd = world.open("/far", RDWR | OpenFlags::O_TMPFILE, 0o600);
+    let mut buf = [0; 16];
+    assert_eq!(world.file(fd.unwrap()).read(&mut buf), Ok(7));
     assert_eq!(&buf[..7], b"created");
 }
 

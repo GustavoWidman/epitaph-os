@@ -470,14 +470,18 @@ impl Vfs {
         dir.access(caller.cred, Access::WRITE | Access::EXEC)?;
         let node = new_node(caller, &dir, NodeKind::Regular, mode & 0o7777)?;
         let linkable = !flags.contains(OpenFlags::O_EXCL);
-        let inode = {
+        let Created { inode, view } = {
             let _changing = dir.start_change()?;
-            dir.inode().unnamed(node, linkable)?
+            dir.inode().unnamed_open(node, linkable, flags)?
         };
         let name = format!("#{}", inode.metadata().ino);
         let file = dir.unnamed(name.as_bytes(), inode);
         let rights = file.confine_opening(caller.cred, access, false)?;
-        let file = OpenFile::open_inode(file, access, flags)?.with_rights(rights);
+        let file = match view {
+            Some(view) => OpenFile::seen_through(file, access, flags, Some(view))?,
+            None => OpenFile::open_inode(file, access, flags)?,
+        };
+        let file = file.with_rights(rights);
         file.opened();
         Ok(opened(file, caller))
     }
