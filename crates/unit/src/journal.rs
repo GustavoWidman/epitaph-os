@@ -44,12 +44,14 @@ impl Id {
 
     /// Prefer the kernel's UUID, falling back to random bytes in UUIDv4 form.
     pub fn random(uuid: &str, bytes: impl FnOnce() -> Option<[u8; 16]>) -> Option<Self> {
-        Self::uuid(uuid).or_else(|| {
-            let mut bytes = bytes()?;
-            bytes[6] = (bytes[6] & 0x0f) | 0x40;
-            bytes[8] = (bytes[8] & 0x3f) | 0x80;
-            Some(Self(bytes))
-        })
+        Self::uuid(uuid).or_else(|| bytes().map(Self::version4))
+    }
+
+    /// Random bytes in UUIDv4 form.
+    pub fn version4(mut bytes: [u8; 16]) -> Self {
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        Self(bytes)
     }
 
     fn hex(self) -> [u8; 32] {

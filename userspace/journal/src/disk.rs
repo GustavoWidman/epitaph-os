@@ -2,7 +2,7 @@
 //! covers only space reserved with fallocate, never a foreign file.
 
 use std::ffi::CString;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::ptr::NonNull;
@@ -234,11 +234,27 @@ impl Writer<Mapping> {
     }
 }
 
+/// The kernel's `random/uuid` would say as much, but a writer that Landlock
+/// confines loses access to it: a rule holds for an inode, and `/proc/sys` has
+/// another one for the same name once memory was short.
+pub(crate) fn random_id() -> io::Result<Id> {
+    let mut bytes = [0u8; 16];
+    // SAFETY: bytes is writable for the size passed to getrandom.
+    let count =
+        unsafe { libc::getrandom(bytes.as_mut_ptr().cast(), bytes.len(), libc::GRND_INSECURE) };
+    if count < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // The kernel never cuts so short a request.
+    if count as usize != bytes.len() {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(Id::version4(bytes))
+}
+
 impl FileOptions {
     fn layout(&self, machine: Id, boot: Id) -> Result<(Id, Layout), WriteError> {
-        let uuid = fs::read_to_string("/proc/sys/kernel/random/uuid")?;
-        let file_id =
-            Id::uuid(uuid.trim()).ok_or_else(|| io::Error::other("invalid random UUID"))?;
+        let file_id = random_id()?;
         let FileOptions {
             limit,
             metrics,
