@@ -14,6 +14,7 @@ use std::ffi::c_int;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::ops::Range;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -21,7 +22,9 @@ use std::time::{Duration, Instant};
 
 use cases::corefile::{self, CoreFile};
 use cases::groups::{spawn_in, Group};
-use cases::memory::{check, Region, MAP_ANONYMOUS, MAP_PRIVATE, PAGE, PROT_READ, PROT_RW};
+use cases::memory::{
+    self, check, fault, Region, MAP_ANONYMOUS, MAP_PRIVATE, PAGE, PROT_READ, PROT_RW, SIGBUS,
+};
 use cases::raw::{at, call, text, Sys};
 use cases::supervise::{close, end_with_parent, shared, until, PATIENCE};
 use cases::turns::is_epitaph;
@@ -110,6 +113,7 @@ fn run(case: &str, disk: &str, seed: u64, steps: Option<usize>) {
         "fork" => forked(disk),
         "advice" => advice(disk),
         "remap" => remap(disk),
+        "truncate" => truncate(disk),
         "lock" => lock(disk),
         "peek" => peek(disk),
         "off" => off(disk),
@@ -346,6 +350,46 @@ fn count_swapped(region: &Region, pages: Range<usize>) -> usize {
 fn slot_of(entry: u64) -> (u64, u64) {
     let swap = entry & ((1 << 55) - 1);
     (swap & 0x1f, swap >> 5)
+}
+
+/// A private copy of a file's page goes with the end of the file, also from
+/// swap. The one of a page that was punched out stays.
+fn truncate(disk: &str) {
+    const PAGES: usize = 1024;
+    let area = Area::on(disk, 0);
+    let file = memory::file(PAGES);
+    let copies = Region::map(PAGES, PROT_RW, MAP_PRIVATE, file.as_raw_fd()).expect("a mapping");
+    fill(&copies, 0..PAGES, 3);
+    page_out(&copies, 0..PAGES);
+    let half = PAGES / 2;
+    let set_len = |pages: usize| file.set_len((pages * PAGE) as u64).expect("ftruncate");
+    set_len(half);
+    check(
+        "copies past the end",
+        count_swapped(&copies, half..PAGES),
+        0,
+    );
+    let read = fault(|| {
+        copies.get(half);
+    });
+    check(
+        "a read past the end",
+        read.map(|(signal, _)| signal),
+        Some(SIGBUS),
+    );
+    set_len(PAGES);
+    expect(&copies, half..PAGES, None, "the file's pages, new again");
+    const KEEP_SIZE_AND_PUNCH: u64 = 3;
+    let args = [
+        file.as_raw_fd() as u64,
+        KEEP_SIZE_AND_PUNCH,
+        0,
+        (half * PAGE) as u64,
+    ];
+    check("a hole", call(Sys::fallocate, args), Ok(0));
+    expect(&copies, 0..half, Some(3), "copies of pages punched out");
+    drop(copies);
+    area.off();
 }
 
 /// Pushes `pages` of `region` out with `MADV_PAGEOUT` and fails unless

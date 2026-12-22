@@ -20,7 +20,8 @@ use super::{
 use crate::{
     cgroup::memory,
     mm::{
-        paging::{self, PageFlags},
+        paging::{self, Entry, PageFlags},
+        swap,
         tlb::{Batch, Scope},
         PhysAddr, VirtAddr, PAGE_SIZE, PHYS_OFFSET,
     },
@@ -229,7 +230,17 @@ impl AddressSpace {
             if start >= end || !wanted(object) {
                 continue;
             }
-            paging::leaves(self.root().table(), start, end, |leaf| {
+            paging::entries(self.root().table(), start, end, |place| {
+                let leaf = match place {
+                    Entry::Page(leaf) => leaf,
+                    // Only a private copy goes to swap.
+                    Entry::Swapped(swapped) => {
+                        if copies {
+                            swap::free(swapped.clear());
+                        }
+                        return;
+                    }
+                };
                 let frame = leaf.frame();
                 let copy = memory::kind_of(frame) == Some(Kind::Private) || is_guard(frame);
                 if copies || !copy {
