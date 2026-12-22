@@ -598,7 +598,7 @@ fn get_owner(file: &Arc<OpenFile>) -> i32 {
 }
 
 pub fn ioctl(fd: i32, cmd: u32, arg: u64) -> Result {
-    let file = file(fd)?;
+    let file = opened(fd)?;
     match Ioctl(cmd) {
         Ioctl::FIOSETOWN | Ioctl::SIOCSPGRP if AnySocket::of(&file).is_ok() => {
             set_owner(&file, uaccess::read(arg)?)
@@ -610,9 +610,6 @@ pub fn ioctl(fd: i32, cmd: u32, arg: u64) -> Result {
         Ioctl::FIOCLEX => with_files(|files| files.set_cloexec(fd, true)).map(|()| 0),
         Ioctl::FIONCLEX => with_files(|files| files.set_cloexec(fd, false)).map(|()| 0),
         Ioctl::FS_IOC_GETFLAGS | Ioctl::FS_IOC_SETFLAGS if !is_device(&file) => {
-            if file.is_path_only() {
-                return Err(Errno::EBADF);
-            }
             let path = file.path().ok_or(Errno::ENOTTY)?;
             let flags = path.inode().file_flags().ok_or(Errno::ENOTTY)?;
             if Ioctl(cmd) == Ioctl::FS_IOC_GETFLAGS {
