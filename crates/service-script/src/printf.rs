@@ -97,6 +97,11 @@ fn render(fmt: &str, args: &[OsString], locale: &OsStr) -> Option<Vec<u8>> {
                     out.push(b);
                     break;
                 };
+                if code == b'%' {
+                    // A conversion can follow a backslash.
+                    out.push(b);
+                    continue;
+                }
                 let count = match code {
                     b'0'..=b'7' => rest
                         .iter()
@@ -116,6 +121,10 @@ fn render(fmt: &str, args: &[OsString], locale: &OsStr) -> Option<Vec<u8>> {
                         .count(),
                     _ => 0,
                 };
+                if count == 0 && matches!(code, b'x' | b'u' | b'U') {
+                    // Bash has a message for this.
+                    return None;
+                }
                 if (b'0'..=b'7').contains(&code) {
                     let mut n = code - b'0';
                     for &c in &rest[..count] {
@@ -124,6 +133,9 @@ fn render(fmt: &str, args: &[OsString], locale: &OsStr) -> Option<Vec<u8>> {
                     out.push(n);
                 } else if code == b'c' {
                     out.extend([b'\\', code]);
+                } else if matches!(code, b'"' | b'\'' | b'?') {
+                    // Echo keeps the backslash of these.
+                    out.push(code);
                 } else {
                     super::echo::expand(
                         &[&[b, code][..], &rest[..count]].concat(),
@@ -164,4 +176,30 @@ fn render(fmt: &str, args: &[OsString], locale: &OsStr) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escapes_of_a_format() {
+        let render = |fmt: &str| render(fmt, &["5".into()], OsStr::new("C"));
+        for (fmt, expected) in [
+            (r#"a\"b"#, r#"a"b"#),
+            (r"a\'b", "a'b"),
+            (r"a\?b", "a?b"),
+            (r"\8\q", r"\8\q"),
+            (r"\0101", "\u{8}1"),
+            (r"\x414", "A4"),
+            (r#"\"%s\"\\"#, r#""5"\"#),
+            (r"\%d", r"\5"),
+            (r"a\", r"a\"),
+        ] {
+            assert_eq!(render(fmt).unwrap(), expected.as_bytes(), "{fmt}");
+        }
+        for fmt in [r"\x", r"\xg", r"\u", r"\U"] {
+            assert_eq!(render(fmt), None, "{fmt}");
+        }
+    }
 }
