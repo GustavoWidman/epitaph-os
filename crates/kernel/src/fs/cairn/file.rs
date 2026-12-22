@@ -306,6 +306,7 @@ impl Node {
             };
             start = all.start;
             while start < all.end {
+                sched::reschedule_if_needed();
                 // The volume takes the checksums of this copy, as programs
                 // may store to the pages meanwhile.
                 buffer.clear();
