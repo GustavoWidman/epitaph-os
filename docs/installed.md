@@ -29,7 +29,22 @@ Then run `nixos-rebuild switch` or `boot`, and restart. The first boot of Epitap
 
 ## Requirements
 
-The machine needs systemd-boot 260 or newer, an ext4 root under `/dev`, and an ESP with room for the kernel, about as much as for one of Linux. The module refuses LUKS devices in the initrd, `xbootldrMountPoint` and NixOS's own `bootCounting`. Epitaph's loader is not signed, so with Secure Boot on the machine keeps starting NixOS, and a switch says so. [What does not work](nixos.md#what-does-not-work) applies as well.
+The machine needs systemd-boot 260 or newer, an ext4 root under `/dev`, and an ESP with room for the kernel, about as much as for one of Linux. The module refuses LUKS devices in the initrd, `xbootldrMountPoint` and NixOS's own `bootCounting`. It also looks at Epitaph's half of the configuration for what Epitaph has not:
+
+| Configuration | What the module does |
+| --- | --- |
+| The root on an LVM, RAID or LUKS volume, `/dev/mapper` or `/dev/md` | Refuses it: nothing in the initramfs sets them up |
+| A filesystem of its own for `/nix`, `/etc`, `/usr`, `/var`, `/var/lib` or `/var/lib/nixos`, or one with `neededForBoot` | Refuses it: the initramfs mounts the root alone, and activation reads these before the service manager mounts the others |
+| Another filesystem on an LVM, RAID or LUKS volume, which nothing sets up at boot, or of a type other than ext4, vfat, cairn, overlay and those without a disk | Refuses it, unless it has the option `nofail` or `noauto`: a local one that is required ends the boot in [emergency mode](nixos.md#default-boot-ordering) |
+| ZFS pools, `/etc/crypttab`, `networking.bonds`, `boot.extraModulePackages` | Warns, as the machine runs without them |
+
+What only NixOS should have goes into the configuration as always, and `boot.epitaph.configuration` takes it out of Epitaph's half:
+
+```nix
+boot.epitaph.configuration.fileSystems."/data".options = [ "noauto" ];
+```
+
+Epitaph's loader is not signed, so with Secure Boot on the machine keeps starting NixOS, and a switch says so. [What does not work](nixos.md#what-does-not-work) applies as well.
 
 ## Generations
 
