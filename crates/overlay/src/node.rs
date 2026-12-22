@@ -742,6 +742,20 @@ impl Inode for Node {
             .as_mounter(|| self.own_data()?.write_direct(at, buf))
     }
 
+    fn copies_direct(&self) -> bool {
+        self.data().is_ok_and(|data| data.copies_direct())
+    }
+
+    fn write_direct_from(
+        &self,
+        at: WriteAt,
+        len: usize,
+        fill: &mut dyn FnMut(usize, &mut [u8]) -> Result<usize>,
+    ) -> Result<(usize, u64)> {
+        self.shared
+            .as_mounter(|| self.own_data()?.write_direct_from(at, len, fill))
+    }
+
     fn start_direct_read(&self, offset: u64, len: usize) -> Result<Box<dyn DirectIo>> {
         self.shared
             .as_mounter(|| self.data()?.start_direct_read(offset, len))

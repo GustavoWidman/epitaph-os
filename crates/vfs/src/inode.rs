@@ -934,6 +934,23 @@ pub trait Inode: Any + Send + Sync {
         Err(Errno::EINVAL)
     }
 
+    /// Whether [`Inode::write_direct_from`] is there, for a file that keeps
+    /// the bytes of a direct write in memory of its own.
+    fn copies_direct(&self) -> bool {
+        false
+    }
+
+    /// [`Inode::write_direct`] of `len` bytes that `fill` copies in as
+    /// [`Inode::write_from`] has it do, with no buffer in between.
+    fn write_direct_from(
+        &self,
+        _at: WriteAt,
+        _len: usize,
+        _fill: &mut dyn FnMut(usize, &mut [u8]) -> Result<usize>,
+    ) -> Result<(usize, u64)> {
+        Err(Errno::EINVAL)
+    }
+
     /// Writes `len` bytes like [`Inode::write_at`], which `fill` copies in
     /// a piece at a time: `fill(done, dst)` fills `dst` with the bytes from
     /// `done` on and returns how many it filled, fewer when it reached
