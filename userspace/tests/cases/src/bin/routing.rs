@@ -641,6 +641,27 @@ fn hops_of_ipv6() {
     expect(way(here, "fd09::1", &[]), Err(ENETUNREACH), "no hop");
     expect(delete(&gone), -ESRCH, "no hops deleted");
 
+    // A route by a gateway replaces one like it and not one of the link.
+    let ask = |flags: u16, more: &[(u16, &[u8])]| {
+        let mut body = rtmsg(AF_INET6 as u8, 16);
+        body[6] = 0;
+        let attributes = [&[(RTA_DST, &bytes[..])], more].concat();
+        here.ask(RTM_NEWROUTE, NLM_F_CREATE | flags, &body, &attributes)
+    };
+    let gateway = |text: &str| octets(text.parse().unwrap()).1;
+    let (old, new) = (gateway("fd02::2"), gateway("fd02::3"));
+    expect(ask(0, &[(RTA_OIF, &oif)]), 0, "a network");
+    expect(ask(NLM_F_APPEND, &[(RTA_GATEWAY, &old)]), 0, "a gateway");
+    expect(ask(NLM_F_REPLACE, &[(RTA_GATEWAY, &new)]), 0, "another");
+    expect(ask(NLM_F_EXCL, &[(RTA_GATEWAY, &new)]), -EEXIST, "it again");
+    leads(here, "fd09::1", &[], "left");
+    let network = [(RTA_DST, &bytes[..]), (RTA_OIF, &oif)];
+    let mut body = rtmsg(AF_INET6 as u8, 16);
+    body[4..].fill(0);
+    let code = here.ask(RTM_DELROUTE, 0, &body, &network);
+    expect(code, 0, "the network deleted");
+    leads(here, "fd09::1", &[], "right");
+
     here.set("ipv6/conf/left/disable_ipv6", 1);
     let code = add("", &[(RTA_OIF, &oif)]);
     expect(code, -EACCES, "an interface without IPv6");
