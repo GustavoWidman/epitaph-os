@@ -10,10 +10,14 @@ rustflags = []
 [target.aarch64-unknown-uefi]
 rustflags = []
 
+# With `BHI_DIS_S` a CPU guesses an indirect branch by its place alone, so the
+# jump of a `match` that goes elsewhere each time is guessed wrong each time.
+# The kernel gets comparisons instead, as Linux does.
 [target.x86_64-unknown-none]
 rustflags = [
   "-C", "relocation-model=static",
   "-C", "code-model=kernel",
+  "-C", "jump-tables=no",
 ]
 
 [target.aarch64-unknown-none-softfloat]
