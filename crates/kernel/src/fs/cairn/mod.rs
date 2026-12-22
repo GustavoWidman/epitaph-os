@@ -46,7 +46,10 @@ use abi::Errno;
 use cairn::{Error, Volume};
 use vfs::{Dev, FileSystem, FsStats, Handle, Inode, PAGE_SIZE};
 
-use super::caches::{dirty_and_dirtyable, make_room};
+use super::{
+    caches::{dirty_and_dirtyable, make_room},
+    turns::Turns,
+};
 use crate::{
     block::{BlockDevice, BlockFile},
     cgroup::memory::Account,
@@ -87,8 +90,7 @@ const INO64_GENERATION: i32 = 0x81;
 
 /// Every mounted volume, for `sync` and reclaim.
 static MOUNTED: SpinLock<Vec<Weak<Shared>>> = SpinLock::new(Vec::new());
-/// One mount at a time, so a device mounted twice at once is one volume.
-static MOUNTING: Mutex<()> = Mutex::new(());
+static MOUNTING: Turns = Turns::new();
 
 fn errno(err: Error) -> Errno {
     match err {
@@ -717,7 +719,7 @@ pub fn mount(
     source: String,
     read_only: bool,
 ) -> Result<Arc<CairnFs>, Errno> {
-    let _one = MOUNTING.lock();
+    let _one = MOUNTING.take(device.dev);
     let existing = {
         let mut mounted = MOUNTED.lock();
         mounted.retain(|shared| shared.strong_count() > 0);

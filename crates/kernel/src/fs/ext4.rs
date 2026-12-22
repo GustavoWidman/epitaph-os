@@ -86,7 +86,10 @@ use crate::{
     time,
 };
 
-use super::caches::{dirty_and_dirtyable, make_room, DIRTY, WRITING};
+use super::{
+    caches::{dirty_and_dirtyable, make_room, DIRTY, WRITING},
+    turns::Turns,
+};
 
 mod fiemap;
 mod trim;
@@ -124,9 +127,7 @@ const ROOT_INO: u32 = 2;
 
 /// Every mounted filesystem, for `sync` and reclaim.
 static MOUNTED: SpinLock<Vec<Weak<Shared>>> = SpinLock::new(Vec::new());
-/// One mount at a time, so a device mounted twice at once is one
-/// filesystem.
-static MOUNTING: Mutex<()> = Mutex::new(());
+static MOUNTING: Turns = Turns::new();
 
 /// The filesystem's bytes, from the device's page cache.
 pub struct Source {
@@ -1218,7 +1219,7 @@ pub fn mount_with(
     read_only: bool,
     options: MountOptions,
 ) -> Result<Arc<Ext4Fs>, Errno> {
-    let _one = MOUNTING.lock();
+    let _one = MOUNTING.take(device.dev);
     let existing = {
         let mut mounted = MOUNTED.lock();
         mounted.retain(|shared| shared.strong_count() > 0);

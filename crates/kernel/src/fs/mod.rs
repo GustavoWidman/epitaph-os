@@ -12,6 +12,7 @@ pub mod nsfs;
 mod pseudo;
 pub(crate) mod root;
 pub mod text;
+mod turns;
 pub mod vfat;
 
 use alloc::sync::Arc;
