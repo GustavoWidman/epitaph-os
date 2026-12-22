@@ -14,6 +14,7 @@ mod dma;
 mod exec;
 mod file_map;
 mod mapper;
+mod memory;
 mod mm;
 pub(crate) mod net;
 mod process;

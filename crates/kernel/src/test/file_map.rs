@@ -9,7 +9,7 @@ use vfs::{
     tmpfs::Tmpfs, Caller, Cred, Dev, FdTable, FileSystem, FsContext, Host, Inode, OpenFile, Vfs,
 };
 
-use super::{check, Test, TestResult};
+use super::{check, memory::Memory, Test, TestResult};
 use crate::{
     dev,
     mm::{
@@ -185,11 +185,8 @@ fn returns_memory() -> TestResult {
     // stay for good, so they come before the baseline.
     shared_and_private()?;
     page_outlives_its_file()?;
-    let baseline = mm::settled_stats().free_bytes;
+    let before = Memory::now();
     shared_and_private()?;
     page_outlives_its_file()?;
-    check(
-        mm::settled_stats().free_bytes == baseline,
-        "free memory did not return to its starting value",
-    )
+    before.is_back()
 }

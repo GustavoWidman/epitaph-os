@@ -9,7 +9,7 @@ use core::alloc::Layout;
 
 use vfs::Page;
 
-use super::{check, Test, TestResult};
+use super::{check, memory::Memory, Test, TestResult};
 use crate::mm::{
     self,
     frame::{self, FrameState},
@@ -95,7 +95,7 @@ fn returns_memory() -> TestResult {
     // The first mapping in the dynamic region allocates intermediate tables
     // that stay for good, so it runs before the baseline is taken.
     map_round_trip()?;
-    let baseline = mm::settled_stats().free_bytes;
+    let before = Memory::now();
 
     heap_churn()?;
     heap_objects()?;
@@ -103,10 +103,7 @@ fn returns_memory() -> TestResult {
     pages_in_rows()?;
     map_round_trip()?;
 
-    if mm::settled_stats().free_bytes != baseline {
-        return Err("free memory did not return to its starting value");
-    }
-    Ok(())
+    before.is_back()
 }
 
 fn heap_churn() -> TestResult {

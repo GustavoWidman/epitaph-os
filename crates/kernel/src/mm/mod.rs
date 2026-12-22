@@ -20,6 +20,8 @@ pub mod user;
 
 pub use cache::{drain_if_asked, CpuCaches};
 pub use heap::bytes_taken;
+#[cfg(feature = "ktest")]
+pub(crate) use heap::{slabs, Slabs};
 pub use row::{kept_page, Row};
 
 use core::ptr;

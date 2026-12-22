@@ -3,9 +3,9 @@ use core::sync::atomic::Ordering;
 
 use abi::Errno;
 
-use super::{check, Test, TestResult};
+use super::{check, memory::Memory, Test, TestResult};
 use crate::mm::{
-    self, frame,
+    frame,
     paging::{self, shortage},
     user::{
         layout::{Layout, RANDOM_BITS, RANDOM_BITS_RANGE, STACK_GUARD, STACK_LIMIT},
@@ -34,7 +34,7 @@ pub(super) const TESTS: &[Test] = &[
 ];
 
 fn returns_memory() -> TestResult {
-    let baseline = mm::settled_stats().free_bytes;
+    let before = Memory::now();
     {
         let mut space = AddressSpace::new().map_err(|_| "no memory for an address space")?;
         demand_zero(&mut space)?;
@@ -44,10 +44,7 @@ fn returns_memory() -> TestResult {
         copies(&mut space)?;
     }
     fork()?;
-    check(
-        mm::settled_stats().free_bytes == baseline,
-        "free memory did not return to its starting value",
-    )
+    before.is_back()
 }
 
 fn in_new_space(test: fn(&mut AddressSpace) -> TestResult) -> TestResult {
@@ -488,7 +485,7 @@ fn cow_returns_memory() -> TestResult {
     // A first fork allocates the intermediate tables of the dynamic region
     // that stay for good, so it runs before the baseline is taken.
     drop(AddressSpace::new().map_err(|_| "no memory for an address space")?);
-    let baseline = mm::settled_stats().free_bytes;
+    let before = Memory::now();
     {
         let mut parent = AddressSpace::new().map_err(|_| "no memory for an address space")?;
         let pages = anonymous(&mut parent, Placement::Anywhere, 4, RW, Sharing::Private)?;
@@ -517,10 +514,7 @@ fn cow_returns_memory() -> TestResult {
             .copy_to_user(at(pages, 3 * PAGE), b"mine!!")
             .map_err(|_| "writing the last holder of a shared page failed")?;
     }
-    check(
-        mm::settled_stats().free_bytes == baseline,
-        "free memory did not return to its starting value after the forks",
-    )
+    before.is_back()
 }
 
 /// A look for pages to send to swap takes as long as the tables are many,
