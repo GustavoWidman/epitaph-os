@@ -156,19 +156,23 @@ pub fn run() -> io::Result<()> {
     inputs.exercise("killed")?;
     let mut next = recovered(pid)?;
     assert!(next["uncertain"] >= initial["uncertain"] + urgent["flight"]);
-    for mark in ["first", "second", "third", "fourth", "fifth"] {
+    // The delay doubles with each round, from what the tests before this one
+    // left it at, and is at least 3.2 s in the fifth. The jobs and the three
+    // reads must finish before there is a writer to service them.
+    let mut rounds = 0;
+    loop {
+        rounds += 1;
         let pid = next["pid"];
         signal(pid, 9);
-        inputs.exercise(mark)?;
-        if mark == "fifth" {
-            // This round has a 3.2 s backoff. The jobs and three reads
-            // must finish before there is a writer to service them.
-            let down = state()?;
-            assert_eq!((down["pid"], down["ready"]), (0, 0), "{down:?}");
-        }
+        inputs.exercise(&format!("round-{rounds}"))?;
+        let down = state()?;
         next = recovered(pid)?;
+        if rounds >= 3 && (down["pid"], down["ready"]) == (0, 0) {
+            break;
+        }
+        assert!(rounds < 5, "{down:?}");
     }
-    assert_eq!(next["starts"], initial["starts"] + 6);
+    assert_eq!(next["starts"], initial["starts"] + 1 + rounds);
     inputs.exercise("restarted")?;
     inputs
         .native
