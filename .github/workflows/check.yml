@@ -235,6 +235,10 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           cache: translated-commands
+      # In a workspace of its own, and in an example, which cargo only tests
+      # when it is named.
+      - name: Tests of the translator
+        run: cargo test --manifest-path userspace/translator/Cargo.toml --example vectors --locked
       - name: Run foreign bash and coreutils from a native shell
         timeout-minutes: 11
         env:

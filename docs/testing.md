@@ -1084,6 +1084,7 @@ nix develop -c cargo xtask lint    # the format, clippy on every target and feat
 | `aarch64 on initramfs (1/3)` to `(3/3)`, `aarch64 on disk` | Epitaph on emulated `aarch64`. Three runners split the initramfs tests. |
 | `x86_64 on disk (nixos)`, `aarch64 on disk (nixos)`, `aarch64 on disk (nixos-mixed)` | The boots of whole NixOS systems. On aarch64 the plain one has a runner of its own. |
 | `aarch64 on disk (server)` | The `server-epitaph` boot alone on emulated aarch64, including Docker, Podman, the scope checks and Prometheus. |
+| `Translated shell commands on x86_64` | The host tests of the translator, `cargo test --example vectors` in `userspace/translator`, and `apps::commands` with foreign bash and coreutils |
 | `Rust targets` | The `rust` boot on Epitaph for both architectures. The job builds the toolchain once and runs alongside the other QEMU jobs. |
 | `host tests`, `qemu tests` | Nothing: they pass when the jobs above did, and are what the branch rules ask for |
 
