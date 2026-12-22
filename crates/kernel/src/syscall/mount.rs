@@ -1,7 +1,7 @@
 //! Mounting: `mount`, `umount2`, `pivot_root`, and the calls that work on
 //! descriptors of mounts.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{format, sync::Arc, vec::Vec};
 
 use abi::{AtFlags, Errno, OpenFlags, AT_FDCWD};
 use cred::{Capability, Cred, NsCount, NsKind, UserNs};
@@ -13,6 +13,7 @@ use vfs::{
 
 use super::{read_path, with_caller, Result};
 use crate::{
+    block::{self, BlockDevice},
     fs::{self, nsfs::NsFile, vfs},
     ipc,
     mm::PAGE_SIZE,
@@ -250,7 +251,7 @@ fn mount_flags(flags: u64) -> MountFlags {
 /// that show the host.
 fn owner_of(kind: &[u8], cred: &Cred) -> UserNs {
     match kind {
-        b"tmpfs" | b"ramfs" | b"devpts" | b"overlay" => cred.user_ns.clone(),
+        b"tmpfs" | b"ramfs" | b"devpts" | b"overlay" | b"fuse" => cred.user_ns.clone(),
         b"proc" => current().process().pid_ns().owner().clone(),
         b"cgroup2" => CgroupNs::current().origin.owner.clone(),
         b"mqueue" => ipc::Namespace::current().origin.owner.clone(),
@@ -267,11 +268,20 @@ fn filesystem(
     read_only: bool,
 ) -> Result<Arc<dyn FileSystem>> {
     let cred = process::cred();
+    let (kind, subtype) = fs::split_type(kind);
+    if subtype == Some(b"") {
+        return Err(Errno::EINVAL);
+    }
     cred.require_in(&owner_of(kind, &cred), Capability::SysAdmin)?;
     match kind {
         b"cairn" => fs::cairn::check_options(options)?,
         b"ext4" | b"vfat" => (),
         b"overlay" => return overlay(Asked::parse(options, &layer)?, &cred),
+        b"fuse" => return fs::fuse::mount(options, subtype, None, read_only),
+        b"fuseblk" => {
+            let (device, _) = disk_at(source, read_only)?;
+            return fs::fuse::mount(options, subtype, Some(device), read_only);
+        }
         _ => return fs::filesystem(kind, options),
     }
     let fat = (kind == b"vfat")
@@ -281,19 +291,7 @@ fn filesystem(
     let ext4 = (kind == b"ext4")
         .then(|| fs::ext4::MountOptions::parse(options))
         .transpose()?;
-    let source = source.ok_or(Errno::EINVAL)?;
-    let device = named(AT_FDCWD, source, AtFlags::empty())?;
-    let meta = device.metadata();
-    if meta.file_type != FileType::BlockDevice {
-        return Err(Errno::ENOTBLK);
-    }
-    let access = match read_only {
-        true => Access::READ,
-        false => Access::READ | Access::WRITE,
-    };
-    fs::vfs().permit_device(&meta, access)?;
-    let device = crate::block::device(meta.rdev).ok_or(Errno::ENXIO)?;
-    let name = source.to_vec();
+    let (device, name) = disk_at(source, read_only)?;
     if let Some(options) = fat {
         return fs::vfat::mount(device, name, read_only, options);
     }
@@ -306,6 +304,24 @@ fn filesystem(
         read_only,
         ext4.unwrap_or_default(),
     )?)
+}
+
+/// The block device that `source` names, and that name, for a filesystem
+/// that is on it.
+fn disk_at(source: Option<&[u8]>, read_only: bool) -> Result<(Arc<BlockDevice>, Vec<u8>)> {
+    let source = source.ok_or(Errno::EINVAL)?;
+    let device = named(AT_FDCWD, source, AtFlags::empty())?;
+    let meta = device.metadata();
+    if meta.file_type != FileType::BlockDevice {
+        return Err(Errno::ENOTBLK);
+    }
+    let access = match read_only {
+        true => Access::READ,
+        false => Access::READ | Access::WRITE,
+    };
+    fs::vfs().permit_device(&meta, access)?;
+    let device = block::device(meta.rdev).ok_or(Errno::ENXIO)?;
+    Ok((device, source.to_vec()))
 }
 
 fn overlay(asked: Asked, cred: &Arc<Cred>) -> Result<Arc<dyn FileSystem>> {
@@ -551,7 +567,9 @@ pub fn fsopen(kind: u64, flags: u32) -> Result {
     if !fs::has_type(&kind) {
         return Err(Errno::ENODEV);
     }
-    install_setup(Phase::Make(kind), flags & 1 != 0)
+    // What the type says after a dot only `mount` takes.
+    let (kind, _) = fs::split_type(&kind);
+    install_setup(Phase::Make(kind.to_vec()), flags & 1 != 0)
 }
 
 const FSPICK_CLOEXEC: u32 = 1;
@@ -621,6 +639,12 @@ pub fn fsconfig(fd: i32, command: u32, key: u64, value: u64, aux: i32) -> Result
         FSCONFIG_SET_FD => {
             let key = read(key)?;
             let file = process::file(aux)?;
+            if file.ops_as::<fs::fuse::Device>().is_some() {
+                // The one descriptor that is no place, which the options of
+                // `mount` have as a number.
+                setup.take(&key, Value::Text(format!("{aux}").as_bytes()))?;
+                return Ok(0);
+            }
             let path = file.path().cloned().ok_or(Errno::EINVAL)?;
             let name = path.name_from(&current().thread().fs().root());
             setup.take(&key, Value::File(path, name))?;
@@ -648,6 +672,7 @@ impl Setup {
     fn take(&self, key: &[u8], value: Value) -> Result<()> {
         let mut state = self.0.lock();
         let SetupState { phase, taken } = &mut *state;
+        let is_change = matches!(phase, Phase::Change(_));
         let kind = match phase {
             Phase::Make(kind) => kind.as_slice(),
             Phase::Change(at) => at.filesystem_name().as_bytes(),
@@ -661,6 +686,10 @@ impl Setup {
                 b"sync" | b"async" | b"dirsync" | b"lazytime" | b"nolazytime" | b"mand" | b"nomand",
                 _,
             ) => {}
+            // Its options stay as the server got them.
+            _ if is_change && matches!(kind, b"fuse" | b"fuseblk") => {
+                return Err(Errno::EINVAL);
+            }
             (b"source", Value::Text(source)) if taken.source.is_none() => {
                 taken.source = Some(source.to_vec());
             }

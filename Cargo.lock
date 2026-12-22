@@ -1191,6 +1191,7 @@ dependencies = [
  "ext4",
  "fat",
  "filter",
+ "fuse",
  "gpt 0.0.0",
  "intel-net",
  "ipc",

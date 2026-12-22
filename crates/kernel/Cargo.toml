@@ -55,6 +55,7 @@ spin = { version = "0.9", default-features = false, features = ["once"] }
 ext4 = { path = "../ext4" }
 fat = { path = "../fat" }
 filter = { path = "../filter" }
+fuse = { path = "../fuse" }
 gpt = { path = "../gpt" }
 net = { path = "../net" }
 intel-net = { path = "../intel-net" }

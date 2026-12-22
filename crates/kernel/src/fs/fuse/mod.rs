@@ -1,0 +1,353 @@
+//! Filesystems that a program serves, for the types `fuse` and `fuseblk`.
+//!
+//! The program is the server: it opens `/dev/fuse`, gives the descriptor to
+//! `mount`, reads what the kernel wants of the filesystem and writes
+//! answers. `crates/fuse` has the protocol. Nothing that a server says is
+//! trusted, and nothing waits for it that cannot be killed.
+
+mod connection;
+mod device;
+mod names;
+mod node;
+mod open;
+mod worker;
+
+use alloc::{
+    collections::BTreeMap,
+    string::String,
+    sync::{Arc, Weak},
+};
+use core::{
+    iter,
+    ops::Bound,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+
+use ::fuse::{
+    answer::{self, Attributes, Entry},
+    options::Options,
+    proto::ROOT,
+    request::Request,
+    MAGIC,
+};
+use abi::Errno;
+use buffer::Bytes;
+use cred::Cred;
+use vfs::{Dev, FileSystem, FsStats, Inode, NameLock, PollEvents, PAGE_SIZE};
+
+pub use self::device::{Device, DEV};
+use self::{
+    connection::{Connection, Rules},
+    device::Link,
+    node::Node,
+};
+use crate::{
+    block::{BlockDevice, BlockFile},
+    process,
+    sync::{Mutex, SpinLock},
+};
+
+type Result<T> = core::result::Result<T, Errno>;
+
+const READABLE: PollEvents = PollEvents(PollEvents::IN.0 | PollEvents::RDNORM.0);
+const WRITABLE: PollEvents = PollEvents(PollEvents::OUT.0 | PollEvents::WRNORM.0);
+
+/// Held to connect a device, and to mount or let go of a filesystem.
+static MOUNTING: Mutex<()> = Mutex::new(());
+/// Every connection there is, in the order in which they began.
+static CONNECTIONS: SpinLock<BTreeMap<u64, Weak<Connection>>> = SpinLock::new(BTreeMap::new());
+
+/// What the mounts of one filesystem share.
+pub struct Shared {
+    connection: Arc<Connection>,
+    root: Arc<Node>,
+    dev: Dev,
+    /// The block device that a `fuseblk` is on, which nobody else takes.
+    claim: Mutex<Option<BlockFile>>,
+    is_block: bool,
+    names: NameLock,
+    mounts: AtomicUsize,
+    read_only: AtomicBool,
+}
+
+/// One mount of a filesystem.
+struct FuseFs {
+    shared: Arc<Shared>,
+    is_gone: AtomicBool,
+}
+
+/// Checks the text of options as `mount` takes them.
+pub fn check_options(text: &[u8], is_block: bool) -> Result<()> {
+    Options::parse(text, is_block).map(drop)
+}
+
+/// Mounts the filesystem whose server has the descriptor that the options
+/// name. `subtype` is what the type names after a dot, and `disk` what a
+/// `fuseblk` is on.
+pub fn mount(
+    text: &[u8],
+    subtype: Option<&[u8]>,
+    disk: Option<Arc<BlockDevice>>,
+    read_only: bool,
+) -> Result<Arc<dyn FileSystem>> {
+    let mut options = Options::parse(text, disk.is_some())?;
+    if let Some(subtype) = subtype {
+        let subtype = str::from_utf8(subtype).map_err(|_| Errno::EINVAL)?;
+        options.set("subtype", Some(subtype), disk.is_some())?;
+    }
+    let cred = process::cred();
+    let fd = options.fd.ok_or(Errno::EINVAL)?;
+    let file = process::file(fd as i32).map_err(|_| Errno::EINVAL)?;
+    let device = file.ops_as::<Device>().ok_or(Errno::EINVAL)?;
+    let rules = rules_of(options, &cred, disk.is_some())?;
+    if device.opener != cred.user_ns {
+        return Err(Errno::EINVAL);
+    }
+    worker::start()?;
+    let one = MOUNTING.lock();
+    if let Some(link) = device.link() {
+        return Ok(Arc::new(again(link)?));
+    }
+    let read_only = read_only || rules.options.read_only == Some(true);
+    let shared = connect(rules, &cred, &device, disk, read_only)?;
+    let mounted = FuseFs {
+        shared,
+        is_gone: AtomicBool::new(false),
+    };
+    // Without an answer the mount goes away again as it is dropped.
+    drop(one);
+    mounted.shared.connection.start(device.starts_first())?;
+    Ok(Arc::new(mounted))
+}
+
+/// `EINVAL` if one is missing that a mount cannot do without.
+fn rules_of(options: Options, cred: &Cred, is_block: bool) -> Result<Rules> {
+    let (user, group) = options.user_id.zip(options.group_id).ok_or(Errno::EINVAL)?;
+    options.root_mode.ok_or(Errno::EINVAL)?;
+    Ok(Rules {
+        user: cred.user_ns.global_uid(user).ok_or(Errno::EINVAL)?,
+        group: cred.user_ns.global_gid(group).ok_or(Errno::EINVAL)?,
+        block_size: match is_block {
+            true => options.block_size,
+            false => PAGE_SIZE as u32,
+        },
+        options,
+    })
+}
+
+/// Another mount of the filesystem behind `link`: `ENOTCONN` once it has none
+/// any more.
+fn again(link: &Link) -> Result<FuseFs> {
+    let shared = link.shared.upgrade().ok_or(Errno::ENOTCONN)?;
+    if shared.mounts.load(Ordering::Relaxed) == 0 {
+        return Err(Errno::ENOTCONN);
+    }
+    shared.mounts.fetch_add(1, Ordering::Relaxed);
+    Ok(FuseFs {
+        shared,
+        is_gone: AtomicBool::new(false),
+    })
+}
+
+fn connect(
+    rules: Rules,
+    cred: &Cred,
+    device: &Device,
+    disk: Option<Arc<BlockDevice>>,
+    read_only: bool,
+) -> Result<Arc<Shared>> {
+    let mode = rules.options.root_mode.ok_or(Errno::EINVAL)?;
+    let dev = disk.as_ref().map_or_else(super::next_dev, |disk| disk.dev);
+    let is_block = disk.is_some();
+    let claim = disk.map(|disk| BlockFile::open(disk, true)).transpose()?;
+    let pids = process::current().process().pid_ns().clone();
+    let owner = cred.user_ns.clone();
+    let (connection, number) = Connection::new(rules, owner, pids, device.head().clone());
+    // Nobody knows more of the root than its type until the server is asked.
+    let entry = Entry {
+        node: ROOT,
+        generation: 0,
+        entry_valid: 0,
+        attr_valid: 0,
+        attr: Attributes {
+            ino: ROOT,
+            mode,
+            nlink: 1,
+            ..Attributes::default()
+        },
+    };
+    let root = Node::new(&connection, &entry);
+    connection.add_root(&root);
+    let shared = Arc::new(Shared {
+        connection: connection.clone(),
+        root,
+        dev,
+        claim: Mutex::new(claim),
+        is_block,
+        names: NameLock::new(),
+        mounts: AtomicUsize::new(1),
+        read_only: AtomicBool::new(read_only),
+    });
+    remember(&connection);
+    device.connect(Link {
+        connection,
+        device: number,
+        shared: Arc::downgrade(&shared),
+    });
+    Ok(shared)
+}
+
+/// Has [`connections`] find `connection`.
+fn remember(connection: &Arc<Connection>) {
+    let mut all = CONNECTIONS.lock();
+    all.retain(|_, known| known.strong_count() > 0);
+    let last = all.last_key_value().map_or(0, |(&last, _)| last);
+    all.insert(last + 1, Arc::downgrade(connection));
+}
+
+/// The connections that come after `last` in [`CONNECTIONS`], each with its
+/// place there. Holds no lock from one to the next, and allocates nothing.
+fn connections(mut last: u64) -> impl Iterator<Item = (u64, Arc<Connection>)> {
+    iter::from_fn(move || {
+        let all = CONNECTIONS.lock();
+        let mut later = all.range((Bound::Excluded(last), Bound::Unbounded));
+        let next = later.find_map(|(&place, known)| Some((place, known.upgrade()?)))?;
+        last = next.0;
+        Some(next)
+    })
+}
+
+/// Calls `visit` with every connection there is, with no lock held. Allocates
+/// nothing.
+fn each_connection(mut visit: impl FnMut(&Arc<Connection>)) {
+    connections(0).for_each(|(_, connection)| visit(&connection));
+}
+
+/// Lets go of every name that the kernel remembers of servers' files, and so
+/// of the files that nobody uses. Allocates nothing.
+pub fn forget_names() {
+    each_connection(|connection| connection.forget_names());
+}
+
+impl Shared {
+    /// What `/sys/fs/fuse/connections` knows it by.
+    fn number(&self) -> u64 {
+        u64::from(self.dev.major) << 20 | u64::from(self.dev.minor)
+    }
+
+    /// The last mount is gone.
+    fn shut_down(&self) {
+        let connection = &self.connection;
+        if self.is_block && connection.session_now().is_some() {
+            // The server of a disk leaves it clean before the disk is free
+            // for others.
+            let then = |connection: &Arc<Connection>, _| connection.abort(false);
+            let last = alloc::boxed::Box::new(then);
+            let sent = connection.send(Request::destroy(), Bytes::default(), false, Some(last));
+            if sent.is_ok() {
+                let _ = connection.wait_for_end();
+            }
+        } else {
+            connection.abort(false);
+        }
+        self.claim.lock().take();
+    }
+}
+
+impl FuseFs {
+    fn let_go(&self) {
+        if self.is_gone.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let is_last = {
+            let _one = MOUNTING.lock();
+            self.shared.mounts.fetch_sub(1, Ordering::AcqRel) == 1
+        };
+        if is_last {
+            self.shared.shut_down();
+        }
+    }
+}
+
+impl Drop for FuseFs {
+    fn drop(&mut self) {
+        self.let_go();
+    }
+}
+
+impl FileSystem for FuseFs {
+    fn root(&self) -> Arc<dyn Inode> {
+        self.shared.root.clone()
+    }
+
+    fn name_lock(&self) -> Option<&NameLock> {
+        Some(&self.shared.names)
+    }
+
+    fn dev(&self) -> Dev {
+        self.shared.dev
+    }
+
+    fn name(&self) -> &'static str {
+        match self.shared.is_block {
+            true => "fuseblk",
+            false => "fuse",
+        }
+    }
+
+    fn subtype(&self) -> Option<&str> {
+        self.shared.connection.rules.options.subtype.as_deref()
+    }
+
+    fn options(&self) -> String {
+        let options = &self.shared.connection.rules.options;
+        options.show(self.shared.is_block)
+    }
+
+    fn read_only(&self) -> bool {
+        self.shared.read_only.load(Ordering::Relaxed)
+    }
+
+    fn remount(&self, read_only: bool) -> Result<()> {
+        self.shared.read_only.store(read_only, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Without the server, which not everyone may ask.
+    fn stats(&self) -> Option<FsStats> {
+        Some(FsStats {
+            magic: MAGIC,
+            ..FsStats::default()
+        })
+    }
+
+    fn stats_at(&self, file: &dyn Inode) -> Result<Option<FsStats>> {
+        let connection = &self.shared.connection;
+        if !connection.allows_caller() {
+            return Ok(self.stats());
+        }
+        let node = Node::of(file).map_or(ROOT, |node| node.id);
+        let answer = connection.ask(Request::statfs(connection.session()?, node))?;
+        let stats = answer::statfs(&answer)?;
+        Ok(Some(FsStats {
+            magic: MAGIC,
+            block_size: u64::from(stats.bsize),
+            transfer_size: Some(u64::from(stats.frsize)),
+            blocks: stats.blocks,
+            free_blocks: stats.bfree,
+            available_blocks: stats.bavail,
+            files: stats.files,
+            free_files: stats.ffree,
+            name_max: u64::from(stats.namelen),
+            fsid: [0; 2],
+        }))
+    }
+
+    fn give_up(&self) {
+        self.shared.connection.abort(false);
+    }
+
+    fn unmounted(&self) {
+        self.let_go();
+    }
+}
