@@ -271,6 +271,49 @@ fn permissions() {
     });
 }
 
+/// Who waits needs the permission again once `IPC_SET` changed the queue.
+fn permissions_of_who_waits() {
+    let id = must(get(IPC_PRIVATE, 0o606), "msgget");
+    let set = |mode, room| {
+        let mut queue = must(stat(id), "IPC_STAT");
+        (queue.perm.mode, queue.room) = (mode, room);
+        must(control(id, IPC_SET, &raw const queue as u64), "IPC_SET");
+    };
+    let receiver = || {
+        let child = sys::spawn(|| {
+            become_user(USER, GROUP, &[]);
+            receive_with(id, 7, 10, 0).err().unwrap_or(0)
+        });
+        until_asleep(child);
+        child
+    };
+    let allowed = receiver();
+    set(0o606, 16384);
+    send(id, 7, "for others");
+    expect_end(allowed, 0, "a receiver that still may");
+    let excluded = receiver();
+    set(0o600, 16384);
+    // It ends without a message. On Linux one that comes before it runs still
+    // goes to it.
+    expect_end(excluded, EACCES, "a receiver that may not any more");
+
+    set(0o606, 16384);
+    let block = [b'x'; 8192];
+    for _ in 0..2 {
+        must(send_with(id, 1, &block, IPC_NOWAIT), "msgsnd");
+    }
+    let sender = sys::spawn(|| {
+        become_user(USER, GROUP, &[]);
+        send_with(id, 2, b"y", 0).err().unwrap_or(0)
+    });
+    until_asleep(sender);
+    // A sender only wakes when there is room for its message.
+    set(0o600, 20000);
+    expect_end(sender, EACCES, "a sender that may not any more");
+    expect(must(stat(id), "IPC_STAT").messages, 2, "what was sent");
+    remove(id);
+}
+
 fn lists_and_limits() {
     let mut info = [0i32; 8];
     let buf = info.as_mut_ptr() as u64;
@@ -325,5 +368,6 @@ fn main() {
     messages_by_kind();
     isolated(waiting);
     permissions();
+    permissions_of_who_waits();
     lists_and_limits();
 }

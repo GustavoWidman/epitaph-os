@@ -160,9 +160,10 @@ impl<W> Queue<W> {
         self.receivers.push_back((who, how));
     }
 
-    /// Those who wait, once no message comes any more.
-    pub fn end(self) -> impl Iterator<Item = W> {
-        self.receivers.into_iter().map(|(who, _)| who)
+    /// Those who wait, who stop doing so.
+    pub fn release(&mut self) -> Vec<W> {
+        let receivers = self.receivers.drain(..);
+        receivers.map(|(who, _)| who).collect()
     }
 
     fn find(&self, want: Want) -> Option<usize> {
@@ -375,10 +376,13 @@ mod tests {
     }
 
     #[test]
-    fn a_queue_that_ends_names_who_waits() {
+    fn a_queue_lets_go_of_who_waits() {
         let mut queue = queue(&[1, 1]);
         queue.wait(7, up_to(1, Want::Kind(2)));
         queue.wait(8, up_to(1, Want::Kind(3)));
-        assert_eq!(queue.end().collect::<Vec<_>>(), [7, 8]);
+        assert_eq!(queue.release(), [7, 8]);
+        assert_eq!(queue.release(), []);
+        let data = Vec::new();
+        push(&mut queue, Message { kind: 2, data });
     }
 }
