@@ -3,11 +3,13 @@
 
 mod ethtool;
 mod fou;
+mod wireguard;
 
 use abi::{Errno, Pod, Taskstats};
 use cred::Capability;
 use net::netlink::{
-    flags as nlm, AttributeWriter, Attributes, Body, Header, Message, Room, Writer,
+    flags as nlm, messages, AttributeWriter, Attributes, Body, Header, Message, Room, Writer,
+    HEADER,
 };
 
 use super::request::{refuse, Answer, Asker, Dump, Result};
@@ -47,6 +49,7 @@ const OPERATION_FLAGS: u16 = 2;
 const ADMIN_ONLY: u32 = 0x1;
 const CAN_DO: u32 = 0x2;
 const CAN_DUMP: u32 = 0x4;
+const HAS_POLICY: u32 = 0x8;
 const UNS_ADMIN_PERM: u32 = 0x10;
 
 const GROUP_NAME: u16 = 1;
@@ -84,7 +87,7 @@ struct Family {
     operations: &'static [(u8, u32)],
 }
 
-static FAMILIES: [Family; 4] = [
+static FAMILIES: [Family; 5] = [
     Family {
         id: CONTROLLER,
         name: NAME,
@@ -101,6 +104,7 @@ static FAMILIES: [Family; 4] = [
     },
     ethtool::FAMILY,
     fou::FAMILY,
+    wireguard::FAMILY,
 ];
 
 /// Describes a family and its requests.
@@ -134,6 +138,15 @@ fn family(writer: &mut Writer, header: Header, family: &&Family) -> bool {
     })
 }
 
+/// Wipes the keys in `message`, which was run.
+pub(super) fn wipe_keys(message: &mut [u8]) {
+    let ours = messages(message).any(|message| message.header.kind == wireguard::ID);
+    let attributes = message.get_mut(HEADER + GenericBody::LEN..);
+    if let Some(attributes) = attributes.filter(|_| ours) {
+        wireguard::wipe_keys(attributes);
+    }
+}
+
 pub(super) fn request(
     net: &crate::namespace::Net,
     asker: &Asker,
@@ -145,6 +158,9 @@ pub(super) fn request(
     }
     if header.kind == fou::ID {
         return fou::request(net, asker, request);
+    }
+    if header.kind == wireguard::ID {
+        return wireguard::request(net, asker, request);
     }
     if header.kind == TASKSTATS {
         return taskstats(asker, request);

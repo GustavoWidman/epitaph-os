@@ -563,28 +563,40 @@ impl NetlinkSocket {
 
     /// Runs the requests in `data`, which came from `port` and may change
     /// things where it has `rights`, and queues what answers them.
-    fn requests(&self, port: u32, rights: &Rights, data: &[u8]) {
+    fn requests(&self, port: u32, rights: &Rights, data: &mut [u8]) {
         match self.protocol {
             Protocol::Netfilter => self.filter_requests(port, rights, data),
             _ => self.requests_of(port, rights, data),
         }
     }
 
-    fn requests_of(&self, port: u32, rights: &Rights, data: &[u8]) {
-        for message in messages(data) {
-            let header = message.header;
+    fn requests_of(&self, port: u32, rights: &Rights, mut data: &mut [u8]) {
+        loop {
+            let Some(message) = messages(data).next() else {
+                return;
+            };
+            let (header, length) = (message.header, message.whole.len());
             let request = header.flags & flags::REQUEST != 0 && header.kind >= kind::MIN;
             let result = if request {
                 self.request(port, rights, &message)
             } else {
                 Ok(true)
             };
+            if self.protocol == Protocol::Generic {
+                generic::wipe_keys(&mut data[..length]);
+            }
             match result {
                 // A dump ends with a message of its own.
                 Ok(false) => {}
                 Ok(true) if header.flags & flags::ACK == 0 => {}
-                result => self.acknowledge(port, &message, result.map(|_| ())),
+                result => {
+                    let message = messages(data).next();
+                    let message = message.expect("it was there before it ran");
+                    self.acknowledge(port, &message, result.map(|_| ()));
+                }
             }
+            let next = length.next_multiple_of(4).min(data.len());
+            data = &mut data[next..];
         }
     }
 
@@ -845,7 +857,7 @@ impl LinkSocket for NetlinkSocket {
         if length > self.settings().send_buffer.saturating_sub(SEND_OVERHEAD) {
             return Err(Errno::EMSGSIZE);
         }
-        let data = read()?;
+        let mut data = read()?;
         let to_kernel = peer == 0 && self.protocol != Protocol::User;
         if group.is_some() || !to_kernel {
             let message = Queued {
@@ -861,7 +873,11 @@ impl LinkSocket for NetlinkSocket {
             }
         }
         let opener = to.is_none().then_some(self.opener.as_ref());
-        self.requests(port, &Rights { opener }, &data);
+        if data.unshared().is_none() {
+            data = Bytes::copy_from(&data);
+        }
+        let own = data.unshared().ok_or(Errno::ENOBUFS)?;
+        self.requests(port, &Rights { opener }, own);
         Ok(())
     }
 

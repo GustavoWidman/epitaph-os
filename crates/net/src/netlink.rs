@@ -568,6 +568,18 @@ pub fn attributes(mut bytes: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
     })
 }
 
+/// Has `change` do something to the value of each attribute in `bytes`, which
+/// it gets with the type.
+pub fn change_attributes(bytes: &mut [u8], mut change: impl FnMut(u16, &mut [u8])) {
+    let mut at = 0;
+    while let Some((kind, value)) = take_attribute(&mut &bytes[at..]) {
+        let start = at + ATTRIBUTE;
+        let end = start + value.len();
+        change(kind & TYPE_MASK, &mut bytes[start..end]);
+        at = align(end).min(bytes.len());
+    }
+}
+
 /// Takes the first attribute from `bytes`, with the flags of its type.
 fn take_attribute<'a>(bytes: &mut &'a [u8]) -> Option<(u16, &'a [u8])> {
     let all = *bytes;
@@ -1426,6 +1438,45 @@ mod tests {
         assert_eq!(short, Err(Error::Range));
         let bytes = attributes_of(|out| out.nested(1, good));
         assert_eq!(Attributes::new(&bytes).check(RULES), Err(Error::Invalid));
+    }
+
+    #[test]
+    fn attributes_change_in_place() {
+        let fill = |byte: u8| {
+            attributes_of(|out| {
+                out.u8(1, 7);
+                out.nested(2 | NESTED, |out| {
+                    out.bytes(3, &[byte; 5]);
+                    out.u32(4, 8);
+                });
+                out.bytes(3, &[9; 5]);
+            })
+        };
+        let mut bytes = fill(6);
+        let mut kinds = Vec::new();
+        change_attributes(&mut bytes, |kind, value| {
+            kinds.push((kind, value.len()));
+            if kind == 2 {
+                change_attributes(value, |kind, value| {
+                    if kind == 3 {
+                        value.fill(0);
+                    }
+                });
+            }
+        });
+        assert_eq!(kinds, [(1, 1), (2, 20), (3, 5)]);
+        assert_eq!(bytes, fill(0));
+        // One whose length is wrong ends it, and nothing is out of bounds.
+        for at in 0..bytes.len() {
+            for wrong in [0, 3, 5, 255] {
+                let mut bytes = fill(6);
+                bytes[at] = wrong;
+                change_attributes(&mut bytes, |_, value| {
+                    change_attributes(value, |_, value| value.fill(1));
+                });
+                change_attributes(&mut bytes[at..], |_, _| ());
+            }
+        }
     }
 
     #[test]
