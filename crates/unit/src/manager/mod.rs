@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::rc::Rc;
 
-use crate::config::exec::{Command, DirectoryKind, Exec, Preserve};
+use crate::config::exec::{priority, Command, DirectoryKind, Exec, Preserve};
 use crate::config::resources::{Resources, Startup};
 use crate::config::socket::Socket;
 use crate::config::trigger::Watch;
@@ -987,6 +987,22 @@ impl<F: Files> Manager<F> {
             }
         }
         actions
+    }
+
+    /// Takes the level to start logging at from `LogLevel=` of `system.conf`,
+    /// which `systemd.log_level=` on the kernel's command line overrides.
+    pub fn configure_log(&mut self, system_conf: &str, command_line: &str) {
+        let (assignments, _) = crate::file::parse(system_conf);
+        let configured = assignments
+            .iter()
+            .filter(|setting| setting.section == "Manager" && setting.key == "LogLevel")
+            .map(|setting| setting.value.as_str());
+        let forced = command_line
+            .split_whitespace()
+            .filter_map(|word| word.strip_prefix("systemd.log_level="));
+        for level in configured.chain(forced).filter_map(|it| priority(it).ok()) {
+            self.log_level = level;
+        }
     }
 
     /// Whether a message of the manager's own at `priority` goes into the
