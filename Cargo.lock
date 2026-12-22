@@ -1496,6 +1496,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pi"
+version = "0.0.0"
+dependencies = [
+ "sched",
+]
+
+[[package]]
 name = "pids"
 version = "0.0.0"
 dependencies = [

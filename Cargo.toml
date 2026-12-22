@@ -38,6 +38,7 @@ members = [
   "crates/nvme",
   "crates/order",
   "crates/overlay",
+  "crates/pi",
   "crates/pids",
   "crates/pressure",
   "crates/ptrace",
