@@ -27,6 +27,8 @@ pub(super) struct Arm {
     relocations: super::Relocations,
     code: Vec<u8>,
     epilogue: Option<usize>,
+    /// The jumps to a way out that is not in this code, if it is not.
+    exits: Option<Vec<usize>>,
     ordered: Vec<Ordered>,
     nan_paths: Vec<NanPath>,
     repeat_polls: Vec<(usize, u64)>,
@@ -316,7 +318,7 @@ impl Machine for Arm {
         self.leave(0);
         self.bind(cold);
     }
-    fn enter(&mut self) {
+    fn enter(&mut self) -> usize {
         self.environment(true);
         for r in (19..=29).step_by(2) {
             self.push_pair(r, r + 1);
@@ -327,7 +329,8 @@ impl Machine for Arm {
         self.homes(true);
         self.transfer_flags(true);
         let start = self.jump(false);
-        self.epilogue = Some(self.code.len());
+        let leave = self.code.len();
+        self.epilogue = Some(leave);
         self.reset_returns();
         self.transfer_flags(false);
         self.homes(false);
@@ -338,6 +341,19 @@ impl Machine for Arm {
         self.mov(0, 1);
         self.ret(30);
         self.patch(start, self.code.len());
+        leave
+    }
+    fn enter_target(&mut self) {
+        // X2 holds nothing between two units.
+        self.load_state(2, core::mem::offset_of!(crate::State, target));
+        self.branch_register(2, false);
+    }
+    fn share_gate(&mut self) {
+        self.epilogue = Some(0);
+        self.exits = Some(Vec::new());
+    }
+    fn exits(&mut self) -> Vec<usize> {
+        self.exits.take().unwrap_or_default()
     }
     fn fallbacks(&mut self, sites: &mut Vec<crate::Site>) -> Vec<(usize, [u8; 4])> {
         for path in core::mem::take(&mut self.nan_paths) {
@@ -436,7 +452,10 @@ impl Machine for Arm {
                 self.read(false, Place::Immediate(token as u64));
             }
             let at = self.jump(false);
-            self.patch(at, epilogue);
+            match &mut self.exits {
+                Some(exits) => exits.push(at),
+                None => self.patch(at, epilogue),
+            }
         } else {
             self.environment(false);
             self.ret(30)

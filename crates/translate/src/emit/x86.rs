@@ -23,6 +23,8 @@ pub(super) struct X86 {
     relocations: super::Relocations,
     code: Vec<u8>,
     epilogue: Option<usize>,
+    /// The jumps to a way out that is not in this code, if it is not.
+    exits: Option<Vec<usize>>,
     locals: [Option<u8>; 2],
     sse: bool,
 }
@@ -339,7 +341,7 @@ impl Machine for X86 {
         self.leave(0);
         self.bind_short(cold);
     }
-    fn enter(&mut self) {
+    fn enter(&mut self) -> usize {
         self.environment(true);
         const SAVED: [u8; 6] = [3, 5, 12, 13, 14, 15];
         for r in SAVED {
@@ -351,7 +353,8 @@ impl Machine for X86 {
             self.raw_memory(LOAD, r, Place::State(slot))
         }
         let start = self.jump(false);
-        self.epilogue = Some(self.code.len());
+        let leave = self.code.len();
+        self.epilogue = Some(leave);
         self.mov(4, 15);
         self.pop(6);
         for &(slot, r) in registers(Arch::X86) {
@@ -363,6 +366,17 @@ impl Machine for X86 {
         self.environment(false);
         self.return_pop(0);
         self.patch(start, self.code.len());
+        leave
+    }
+    fn enter_target(&mut self) {
+        self.jump_state(core::mem::offset_of!(crate::State, target));
+    }
+    fn share_gate(&mut self) {
+        self.epilogue = Some(0);
+        self.exits = Some(Vec::new());
+    }
+    fn exits(&mut self) -> Vec<usize> {
+        self.exits.take().unwrap_or_default()
     }
     fn call(&mut self, next: u64) -> usize {
         self.predict_return(next);
@@ -409,7 +423,10 @@ impl Machine for X86 {
                 self.read(false, Place::Immediate(token as u64));
             }
             let at = self.jump(false);
-            self.patch(at, epilogue);
+            match &mut self.exits {
+                Some(exits) => exits.push(at),
+                None => self.patch(at, epilogue),
+            }
         } else {
             self.environment(false);
             self.return_pop(0)

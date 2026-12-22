@@ -408,6 +408,10 @@ impl X86 {
     pub(super) fn store_decremented_count(&mut self) {
         self.bytes(&[0x48, 0xff, 0xc9, 0x48, 0x89, 0x08]); // DEC RCX / MOV [RAX],RCX
     }
+    pub(super) fn jump_state(&mut self, offset: usize) {
+        self.bytes(&[0xff, 0xa7]); // JMP [RDI+disp32]
+        self.bytes(&(offset as u32).to_le_bytes());
+    }
     pub(super) fn load_table(&mut self) {
         self.bytes(&[0x49, 0x8b, 0x17])
     }

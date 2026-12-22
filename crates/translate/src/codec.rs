@@ -185,6 +185,7 @@ impl Features {
     pub fn encode(self, out: &mut Vec<u8>) {
         let Self {
             relocatable,
+            gated,
             checked,
             signal,
             guest_bit_counts,
@@ -205,6 +206,7 @@ impl Features {
         let mut w = Writer::new(out);
         let flags = [
             relocatable,
+            gated,
             checked,
             guest_bit_counts,
             private_memory,
@@ -426,6 +428,7 @@ impl Unit {
             w.put_usize(link.offset);
             w.put_u64(link.target);
         });
+        w.put_slice(&self.exits, |w, offset| w.put_usize(*offset));
         w.put_slice(&self.alignment, |w, (offset, branch)| {
             w.put_usize(*offset);
             w.0.extend_from_slice(branch);
@@ -467,6 +470,7 @@ impl Unit {
                 target: r.get_u64()?,
             })
         })?;
+        let exits = r.get_vec(cap, Reader::get_usize)?;
         let alignment = r.get_vec(cap, |r| Some((r.get_usize()?, r.get_array::<4>()?)))?;
         let guest = Arch::decode(&mut r)?;
         let mut locals = [None; 2];
@@ -487,6 +491,7 @@ impl Unit {
             text: Block { code, sites, exit },
             entry,
             links,
+            exits,
             alignment,
             guest,
             locals,
@@ -513,6 +518,13 @@ impl Unit {
             return false;
         }
         if !self.links.iter().all(|link| valid_link(link.offset)) {
+            return false;
+        }
+        let jump = |offset: usize| {
+            offset.checked_add(disp + 4).is_some_and(|end| end <= len)
+                && (host == Arch::X86 || offset.is_multiple_of(4))
+        };
+        if !self.exits.iter().all(|&offset| jump(offset)) {
             return false;
         }
         if !self.alignment.iter().all(|&(offset, _)| offset < len)
