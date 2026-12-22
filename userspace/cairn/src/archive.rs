@@ -1,12 +1,14 @@
 //! Files for a new volume, out of a `newc` archive.
 
-use cairn::{Kind, New, Volume, ROOT};
+use cairn::{Kind, New, Volume, BLOCK, ROOT};
 use cairn_device::{Device, Error};
 use cpio::{Entry, FileType, Reader};
 use std::collections::HashMap;
 
 /// The most that waits in memory for a checkpoint.
 const HELD: usize = 64 << 20;
+/// The shortest run of zeros that becomes a hole.
+const HOLE: usize = 16 * BLOCK;
 /// Directories that an archive does not name.
 const PERM: u16 = 0o755;
 
@@ -77,7 +79,7 @@ fn put(
         volume.link(id, parent, name)?;
         // One of the names has the contents.
         if kind == Kind::File && !entry.data.is_empty() && volume.inode(id)?.size == 0 {
-            volume.append(id, entry.data)?;
+            write(volume, id, entry.data)?;
         }
         return own(volume, id, entry);
     }
@@ -93,12 +95,38 @@ fn put(
     };
     let id = volume.create(parent, name, &new, target)?;
     if kind == Kind::File {
-        volume.append(id, entry.data)?;
+        write(volume, id, entry.data)?;
     }
     if has_links {
         linked.insert(key, id);
     }
     Ok(())
+}
+
+/// Writes `data` to the empty file `id`, with holes for its long runs of
+/// blocks of zeros.
+fn write(volume: &mut Volume<impl Device>, id: u64, data: &[u8]) -> cairn::Result<()> {
+    let is_zero = |block: &&[u8]| block.iter().all(|&byte| byte == 0);
+    // What of the data before `at` is not written yet starts at `start`.
+    let (mut start, mut at) = (0, 0);
+    while at < data.len() {
+        let blocks = data[at..].chunks(BLOCK);
+        let zeros = blocks.take_while(is_zero).count() * BLOCK;
+        if zeros >= HOLE {
+            volume.write(id, start, &data[start..at])?;
+            at += zeros;
+            start = at;
+        } else {
+            at += zeros.max(BLOCK);
+        }
+    }
+    if start < data.len() {
+        return volume.write(id, start, &data[start..]);
+    }
+    match volume.inode(id)?.size == data.len() {
+        true => Ok(()),
+        false => volume.truncate(id, data.len()),
+    }
 }
 
 /// Gives the object `id` the owner, mode and times of `entry`.

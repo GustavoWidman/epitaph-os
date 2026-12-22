@@ -52,6 +52,9 @@ fn an_archive_is_what_the_volume_has() {
     let path = file("archive.img", SIZE + 3 * MIB);
     let archive = path.with_extension("cpio");
     let big: Vec<u8> = (0..3_000_000u32).map(|i| (i / 7) as u8).collect();
+    // Zeros, but for a few bytes that are not on a block.
+    let mut sparse = vec![0; 5_000_000];
+    sparse[2_000_100..][..9_000].fill(7);
     let mut writer = Writer::new(File::create(&archive).unwrap());
     let console = Device {
         major: 5,
@@ -59,6 +62,7 @@ fn an_archive_is_what_the_volume_has() {
     };
     for entry in [
         entry("deep/down/big", FileType::Regular, &big),
+        entry("sparse", FileType::Regular, &sparse),
         entry("deep/down", FileType::Directory, b""),
         entry("./link", FileType::Symlink, b"deep/down"),
         Entry {
@@ -110,6 +114,12 @@ fn an_archive_is_what_the_volume_has() {
     let mut back = vec![0; big.len()];
     assert_eq!(volume.read(id, 0, &mut back), Ok(big.len()));
     assert!(back == big);
+    let id = volume.lookup(ROOT, b"sparse").unwrap();
+    let mut back = vec![1; sparse.len()];
+    assert_eq!(volume.read(id, 0, &mut back), Ok(sparse.len()));
+    assert!(back == sparse);
+    let blocks = volume.blocks(id).unwrap();
+    assert_eq!(blocks, 3);
     let link = volume.lookup(ROOT, b"link").unwrap();
     assert_eq!(volume.inode(link).unwrap().kind, Kind::Symlink);
     let console = volume.lookup(ROOT, b"console").unwrap();
