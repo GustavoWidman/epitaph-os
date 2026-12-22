@@ -349,9 +349,11 @@ pub fn attach(id: i32, how: Attach) -> Result<VirtAddr, Errno> {
     if how.executable {
         protection = protection.union(Protection::EXEC);
     }
-    let object = FileObject::new(OpenFile::regular(file, flags)?).ok_or(Errno::ENOMEM)?;
+    // Kept past the lock of the address space: if the mapping fails, this may
+    // be the last of the segment, with all its pages.
+    let object = Arc::new(FileObject::new(OpenFile::regular(file, flags)?).ok_or(Errno::ENOMEM)?);
     let backing = Backing::Object {
-        object: Arc::new(object),
+        object: object.clone(),
         first_page: 0,
     };
     if let Placement::Fixed(at) | Placement::FixedNoReplace(at) = how.placement {
