@@ -79,7 +79,7 @@ impl Node {
     /// Copies the file itself up. Does nothing if the directory it is in is
     /// not up, because the file was moved meanwhile.
     fn raise_one(&self, want: Want) -> Result<()> {
-        let _raising = self.raising.lock();
+        let _raising = self.raising.lock_killable()?;
         if self.raised(want).is_some() {
             return Ok(());
         }
@@ -202,7 +202,7 @@ impl Node {
         done: impl FnOnce(),
     ) -> Result<()> {
         let shared = &self.shared;
-        let _changes = shared.changes.lock();
+        let _changes = shared.changes.lock_killable()?;
         let work = shared.writable()?;
         let name_in = |dir: &Real, name: &[u8]| match temporary {
             None => self.publish(copy, || shared.mounter.link(copy, dir, name)),

@@ -440,7 +440,7 @@ impl Node {
             return Ok(());
         }
         if body.lazy.is_some() {
-            let _raising = self.raising.lock();
+            let _raising = self.raising.lock_killable()?;
             // Somebody else may have found it meanwhile.
             if let Some(path) = &self.body().lazy {
                 let found = search_data(&self.shared, path)?;
