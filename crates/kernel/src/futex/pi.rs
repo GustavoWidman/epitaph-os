@@ -282,11 +282,12 @@ fn attempt(address: u64, key: Key, me: &Party, named: Option<&Named>, only_tries
     }
 }
 
-/// Waits until `owner` is through with [`leave_all`].
+/// Waits until `owner` is through with [`leave_all`], which may read its
+/// robust list from slow storage, or until a signal comes.
 fn await_leaving(owner: &Party) {
     LEAVING.wait_until(|| {
         let stake = owner.stake().set(WATCHED);
-        (stake & LEAVES == 0).then_some(())
+        (stake & LEAVES == 0 || signal::pending()).then_some(())
     });
 }
 
