@@ -775,6 +775,8 @@ A shell script `userspace/tests/services/<name>.sh` is the test `services::<name
 
 `services::journal_reclaim` has the kernel drop its caches, as it does when memory is short, and then the journal's writer begin a new file. What a unit writes after that has to be in the files.
 
+`services::journal_retry` leaves the journal's writer no descriptor for its next file. The writer has to end, and the next one has to put every line of a unit into the files, in order and without a record lost.
+
 `services::credentials` loads credentials by name from the stores in their order of precedence and from the manager's own, renames them, loads a directory tree, lets the last setting of an ID win and falls back to `SetCredential=`. `services::credential_lifetime` changes the source and reads the original credential in a loop while post-start and reload commands run. It checks the stop command and removal of the directory for both `Type=simple` and `Type=exec`.
 
 `services::tmpfiles_race` runs six `systemd-tmpfiles --create` on one configuration of 1200 directories, FIFOs, links and files at once and checks that all succeed.

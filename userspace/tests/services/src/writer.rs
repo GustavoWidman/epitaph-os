@@ -310,6 +310,15 @@ pub fn barrier() -> io::Result<()> {
     reserved_slots()
 }
 
+/// Lets a process have no descriptor from `count` on.
+pub fn open_files(pid: u64, count: u64) -> io::Result<()> {
+    const RLIMIT_NOFILE: u64 = 7;
+    let limits = [count, 4096];
+    let args = [pid, RLIMIT_NOFILE, limits.as_ptr() as u64, 0];
+    let set = cases::raw::call(cases::raw::Sys::prlimit64, args);
+    set.map(drop).map_err(io::Error::from_raw_os_error)
+}
+
 pub fn journal_parameters(root: bool) -> io::Result<()> {
     for (parameters, ok) in [
         ("{}", true),
