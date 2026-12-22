@@ -168,20 +168,14 @@ impl<'a> Cursor<'a> {
                 self.buffer = batch.buffer.as_ref().map(|buffer| buffer.lock());
             }
             let piece = self.pieces.first().ok_or(Errno::EIO)?;
-            let n = (piece.len - self.within).min(len - done);
-            if piece.page.is_none() && self.buffer.is_none() {
+            let n = (piece.len() - self.within).min(len - done);
+            if matches!(piece, Piece::Buffer { .. }) && self.buffer.is_none() {
                 return Err(Errno::EIO);
             }
-            transfer(
-                piece,
-                piece.start + self.within,
-                done,
-                n,
-                self.buffer.as_deref_mut(),
-            );
+            transfer(piece, self.within, done, n, self.buffer.as_deref_mut());
             done += n;
             self.within += n;
-            if self.within == piece.len {
+            if self.within == piece.len() {
                 self.within = 0;
                 self.pieces = &self.pieces[1..];
             }
@@ -192,10 +186,14 @@ impl<'a> Cursor<'a> {
     fn put(&mut self, data: &[u8]) -> Result<usize> {
         self.copy(data.len(), |piece, at, done, n, buffer| {
             let bytes = &data[done..done + n];
-            if let Some(page) = &piece.page {
-                cache::store(page, at, bytes);
-            } else if let Some(buffer) = buffer {
-                buffer.put(at, bytes);
+            match piece {
+                Piece::Page { page, start, .. } => cache::store(page, start + at, bytes),
+                Piece::Raw(segment) => segment.put(at, bytes),
+                Piece::Buffer { start, .. } => {
+                    if let Some(buffer) = buffer {
+                        buffer.put(start + at, bytes);
+                    }
+                }
             }
         })
     }
@@ -203,10 +201,15 @@ impl<'a> Cursor<'a> {
     fn take(&mut self, dst: &mut [u8]) -> Result<usize> {
         self.copy(dst.len(), |piece, at, done, n, buffer| {
             let bytes = &mut dst[done..done + n];
-            if let Some(page) = &piece.page {
-                page.read(at, bytes);
-            } else if let Some(buffer) = buffer {
-                bytes.copy_from_slice(&buffer.bytes_mut()[at..at + n]);
+            match piece {
+                Piece::Page { page, start, .. } => page.read(start + at, bytes),
+                Piece::Raw(segment) => segment.take(at, bytes),
+                Piece::Buffer { start, .. } => {
+                    if let Some(buffer) = buffer {
+                        let from = start + at;
+                        bytes.copy_from_slice(&buffer.bytes_mut()[from..from + n]);
+                    }
+                }
             }
         })
     }
