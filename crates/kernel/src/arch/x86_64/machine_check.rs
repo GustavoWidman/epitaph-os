@@ -5,9 +5,11 @@
 
 use core::{arch::x86_64::__cpuid, fmt, hint::spin_loop, time::Duration};
 
+use errata::x86_64::Vendor;
+
 use super::{
     control::{read_cr4, write_cr4, CR4_MCE},
-    cpu::{read_msr, write_msr},
+    cpu::{identity, read_msr, write_msr},
     idt::InterruptFrame,
 };
 use crate::{
@@ -61,18 +63,14 @@ fn errors() -> impl Iterator<Item = (u32, u64)> {
 /// Turns machine checks on, on each CPU, once its log works. An error from
 /// before the reset goes to the log.
 pub(super) fn init_cpu() {
-    let id = __cpuid(1);
-    if id.edx & CPUID_MCE == 0 {
+    if __cpuid(1).edx & CPUID_MCE == 0 {
         return;
     }
-    let family = match id.eax >> 8 & 0xf {
-        0xf => 0xf + (id.eax >> 20 & 0xff),
-        family => family,
-    };
+    let model = identity();
     // As Linux has it: the firmware of AMD's families before 0x11 leaves
     // anything there, and family 0xf calls a walk of the GART's table one.
-    let is_amd = __cpuid(0).ecx == u32::from_le_bytes(*b"cAMD");
-    if !is_amd || family >= 0x11 {
+    let is_amd = model.vendor == Vendor::Amd;
+    if !is_amd || model.family >= 0x11 {
         let cpu = percpu::this().id;
         for (bank, status) in errors() {
             log!(
@@ -86,11 +84,13 @@ pub(super) fn init_cpu() {
         write_msr(MCG_CTL, u64::MAX);
     }
     for bank in banks {
-        let enabled = match (is_amd, family, bank) {
+        let enabled = match (is_amd, model.family, bank) {
             (true, 0xf, 4) => !(1 << 10),
             _ => u64::MAX,
         };
-        write_msr(register(bank, CTL), enabled);
+        if bank != 0 || !model.firmware_has_first_bank() {
+            write_msr(register(bank, CTL), enabled);
+        }
         write_msr(register(bank, STATUS), 0);
     }
     // SAFETY: the kernel has a handler for what this turns on.

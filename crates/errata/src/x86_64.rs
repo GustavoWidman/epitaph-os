@@ -70,8 +70,15 @@ impl Cpu {
     pub fn keeps_x87_pointers(&self, has_pointers: bool) -> bool {
         self.vendor == Vendor::Amd && self.family >= 6 && !has_pointers
     }
+
+    /// Whether the control register of the first bank of machine checks is
+    /// another one, which belongs to the firmware.
+    pub fn firmware_has_first_bank(&self) -> bool {
+        self.vendor == Vendor::Intel && self.family == 6 && self.model < NEHALEM_EP
+    }
 }
 
+const NEHALEM_EP: u32 = 0x1a;
 const ALDER_LAKE: u32 = 0x97;
 const ALDER_LAKE_L: u32 = 0x9a;
 const RAPTOR_LAKE: u32 = 0xb7;
@@ -130,5 +137,20 @@ mod tests {
         assert!(Cpu::new(AMD, 0x60_0f20).keeps_x87_pointers(false));
         assert!(!Cpu::new(AMD, 0x80_0f11).keeps_x87_pointers(true));
         assert!(!Cpu::new(INTEL, 0x9_0672).keeps_x87_pointers(false));
+    }
+
+    #[test]
+    fn first_bank() {
+        // A Core 2, Nehalem-EP, Alder Lake-S, a Pentium 4 and a K8.
+        for (words, signature, wanted) in [
+            (INTEL, 0x6fb, true),
+            (INTEL, 0x1_06a5, false),
+            (INTEL, 0x9_0672, false),
+            (INTEL, 0xf43, false),
+            (AMD, 0xf4a, false),
+        ] {
+            let cpu = Cpu::new(words, signature);
+            assert_eq!(cpu.firmware_has_first_bank(), wanted, "{signature:#x}");
+        }
     }
 }
