@@ -48,23 +48,42 @@ const TCR_BASE: u64 = TCR_T0SZ
 const PA_RANGE_48_BITS: u64 = 0b101;
 const TGRAN4_UNSUPPORTED: u64 = 0xf;
 
-/// Checks that the loader runs at EL1 with 4 KiB granules. 1 GiB blocks are
-/// always available with a 4 KiB granule.
+/// Checks that the loader runs where it can get the kernel to EL1, with 4 KiB
+/// granules. 1 GiB blocks are always available with a 4 KiB granule.
 pub(crate) fn prepare() -> Result<bool, Status> {
     let current_el: u64;
     unsafe {
         asm!("mrs {}, CurrentEL", out(reg) current_el, options(nomem, nostack, preserves_flags))
     };
-    let level = (current_el >> 2) & 0b11;
-    if level != 1 {
-        println!("the firmware runs at exception level {level}, and the kernel needs level 1");
-        return Err(Status::UNSUPPORTED);
+    match (current_el >> 2) & 0b11 {
+        1 => {}
+        2 if has_plain_el2() => {}
+        2 => {
+            println!("exception level 2 of the CPU cannot do without the host extensions");
+            return Err(Status::UNSUPPORTED);
+        }
+        level => {
+            println!("the firmware runs at exception level {level}, not 1 or 2");
+            return Err(Status::UNSUPPORTED);
+        }
     }
     if (read_mmfr0() >> 28) & 0xf == TGRAN4_UNSUPPORTED {
         println!("the CPU has no pages of 4 KiB, which the kernel needs");
         return Err(Status::UNSUPPORTED);
     }
     Ok(true)
+}
+
+/// Whether EL2 can be without the registers of EL1, which are EL1's then.
+fn has_plain_el2() -> bool {
+    let features: u64;
+    // SAFETY: the register, ID_AA64MMFR4_EL1, only describes the CPU, and is 0
+    // on one that does not know it.
+    unsafe {
+        asm!("mrs {}, S3_0_C0_C7_4", out(reg) features, options(nomem, nostack, preserves_flags))
+    };
+    // `E2H0`, negative on a CPU whose EL2 always has them.
+    (features >> 24) & 0b1000 == 0
 }
 
 /// TTBR0 gets its own root; its slots point at the direct map's tables.
@@ -105,12 +124,19 @@ pub(crate) const fn entry_address(entry: u64) -> u64 {
 // Translation is switched off while MAIR, TCR and both TTBRs change, so the
 // firmware's attribute encoding never applies to the new tables. The loader
 // runs identity mapped, so the next instruction is the same with the MMU off.
+// Firmware that runs at EL2 leaves nothing in the registers of EL1.
 global_asm!(
+    include_str!("../../../../boot/asm/aarch64_leave_el2.S"),
     ".global loader_enter_kernel",
     "loader_enter_kernel:",
     "msr daifset, #0xf",
     "dsb sy",
+    "leave_el2",
     "mrs x6, sctlr_el1",
+    // The MMU and the caches.
+    "orr x6, x6, #(1 << 0)",
+    "orr x6, x6, #(1 << 2)",
+    "orr x6, x6, #(1 << 12)",
     "bic x7, x6, #1",
     "msr sctlr_el1, x7",
     "isb",

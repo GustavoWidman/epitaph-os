@@ -61,7 +61,7 @@ The loader reads `/EFI/epitaph/kernel-<arch>.elf`, or the file of the boot volum
 - every RAM range of the firmware memory map at `PHYS_OFFSET` (`0xffff_8000_0000_0000`), read-write and never executable, with 1 GiB or 2 MiB blocks where alignment allows;
 - an identity map of the same RAM, read-only and executable, used only by the instructions that switch tables and jump.
 
-On `x86_64` the loader enables `EFER.NXE` and loads `CR3`. On `aarch64` it requires EL1, programs `MAIR_EL1` (attribute 0 normal write-back, attribute 1 Device-nGnRE, attribute 2 normal uncached), `TCR_EL1` (48-bit halves, 4 KiB granules), `TTBR0_EL1` with the identity map and `TTBR1_EL1` with the kernel tables, with translation off for the switch.
+On `x86_64` the loader enables `EFER.NXE` and loads `CR3`. On `aarch64` it runs at EL1, or at EL2, where the firmware of a machine that may have a hypervisor runs. From EL2 it goes to EL1 for good and leaves no traps behind, as every further CPU does that PSCI starts there. A CPU whose EL2 cannot be without the registers of EL1 is refused. The loader programs `MAIR_EL1` (attribute 0 normal write-back, attribute 1 Device-nGnRE, attribute 2 normal uncached), `TCR_EL1` (48-bit halves, 4 KiB granules), `TTBR0_EL1` with the identity map and `TTBR1_EL1` with the kernel tables, with translation off for the switch.
 
 The loader tags its own allocations with OS-loader memory types so the kernel can read ownership off the memory map:
 
