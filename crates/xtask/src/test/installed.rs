@@ -44,6 +44,12 @@ const MENU: &str = "menu";
 const MENU_ENTRY: &str = "Epitaph (NixOS";
 const NEWEST_NIXOS: &[u8] = b"kkkkkkkk\r";
 
+/// How long after a hang the machine resets at the latest: the watchdog of the
+/// generation `strict`, and what the kernel grants after it.
+const WATCHDOG: Duration = Duration::from_secs(30 + 30);
+/// How long the host may still hear of a machine whose kernel hangs.
+const ECHO: Duration = Duration::from_secs(2);
+
 /// How a boot is to end.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum End {
@@ -51,10 +57,31 @@ enum End {
     Shutdown(&'static str),
     /// In a crash, after the step of this name.
     Crash(&'static str),
+    /// In a hang after the step of this name, of what the second names, which
+    /// the watchdog ends.
+    Hang(&'static str, Hung),
     /// Before any step, in a way that the first names. The console shows the
     /// second then. The third bounds the time from the start of the kernel to
     /// the reset, in seconds.
     Failure(&'static str, &'static str, u32),
+}
+
+/// What hangs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hung {
+    /// PID 1 alone.
+    Manager,
+    /// Every CPU, with interrupts masked.
+    Kernel,
+}
+
+impl Hung {
+    fn as_str(self) -> &'static str {
+        match self {
+            Hung::Manager => "PID 1",
+            Hung::Kernel => "the kernel",
+        }
+    }
 }
 
 /// What happens to the machine after the installation.
@@ -65,15 +92,18 @@ pub(crate) enum Life {
     /// Its configuration leaves Epitaph and comes back, and gets another
     /// release.
     Leave,
+    /// It hangs after its boots were confirmed, and has to return to NixOS.
+    Hang,
 }
 
 impl Life {
-    pub(crate) const ALL: [Life; 2] = [Life::Stay, Life::Leave];
+    pub(crate) const ALL: [Life; 3] = [Life::Stay, Life::Leave, Life::Hang];
 
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Life::Stay => "nixos-installed",
             Life::Leave => "nixos-installed-leave",
+            Life::Hang => "nixos-installed-hang",
         }
     }
 
@@ -82,6 +112,7 @@ impl Life {
         match self {
             Life::Stay => "first",
             Life::Leave => "leave",
+            Life::Hang => "strict",
         }
     }
 
@@ -125,6 +156,14 @@ impl Life {
                 End::Failure("a release whose init hangs", "epitaph-root: mounted", 30),
                 End::Shutdown("hung"),
             ],
+            Life::Hang => &[
+                End::Shutdown("install"),
+                End::Shutdown("strict"),
+                End::Hang("frozen", Hung::Manager),
+                End::Shutdown("thawed"),
+                End::Hang("locked", Hung::Kernel),
+                End::Shutdown("unlocked"),
+            ],
         }
     }
 }
@@ -158,20 +197,30 @@ fn boots(boot: &Boot, life: Life, work_dir: &Path, output: &mut String) -> Resul
     let step = format!("{}\n", life.first());
     disk::set_etc(&image, work_dir, &[("installed-life", step.as_bytes())])?;
     let vars = prepare_firmware_vars(boot.target, work_dir)?;
-    // How long the machine was away already, and why.
-    let mut away: Option<(&str, Duration)> = None;
+    // How long the machine was away already, and since when.
+    let mut away: Option<(String, Duration)> = None;
     for &end in life.boots() {
         let start = Instant::now();
         let name = match end {
-            End::Shutdown(name) | End::Crash(name) | End::Failure(name, ..) => name,
+            End::Shutdown(name)
+            | End::Crash(name)
+            | End::Hang(name, _)
+            | End::Failure(name, ..) => name,
+        };
+        let done = match end {
+            End::Hang(..) => format!("installed: {name} hangs"),
+            _ => format!("installed: {name} passed"),
         };
         let _ = writeln!(output, "== {name}");
-        let (console, answers) = until_reset(boot, &image, &vars, name == MENU, output)
+        let ran = until_reset(boot, &image, &vars, name, &done, output)
             .map_err(|err| format!("{name}: {err}"))?;
+        let (console, answers) = (ran.console, ran.answers);
         let took = start.elapsed();
         let passed = match end {
-            End::Shutdown(step) | End::Crash(step) => {
-                console.has(&format!("installed: {step} passed"))
+            End::Shutdown(_) | End::Crash(_) => console.has(&done),
+            End::Hang(..) => {
+                console.has(&done)
+                    && console.has("Epitaph resets, as PID 1 no longer says that it runs")
             }
             End::Failure(_, cause, _) => console.has(cause) && !console.has("installed: "),
         };
@@ -193,15 +242,36 @@ fn boots(boot: &Boot, life: Life, work_dir: &Path, output: &mut String) -> Resul
                     "{name}: the machine reset after {took:.1?}, and not within {limit:.0?}"
                 ));
             }
-            away = Some((name, took));
+            away = Some((format!("the start of {name}"), took));
+        } else if let End::Hang(_, hung) = end {
+            let since = ran.done.unwrap_or_default();
+            let gone = ran.took.saturating_sub(since);
+            let heard = answers.last.unwrap_or_default().saturating_sub(since);
+            let _ = writeln!(
+                output,
+                "== {name}: the machine reset {:.1} s after {} hung, and sshd answered for {:.1} s of them",
+                gone.as_secs_f32(),
+                hung.as_str(),
+                heard.as_secs_f32()
+            );
+            let limit = WATCHDOG + scaled(FIRMWARE);
+            if gone > limit {
+                return Err(format!(
+                    "{name}: the machine reset after {gone:.1?}, and not within {limit:.0?}"
+                ));
+            }
+            if hung == Hung::Kernel && heard > ECHO {
+                return Err(format!("{name}: sshd answered while the kernel hung"));
+            }
+            away = Some((format!("{} hung", hung.as_str()), gone));
         } else {
-            if let Some((why, gone)) = away.take() {
+            if let Some((since, gone)) = away.take() {
                 let first = answers
                     .first
                     .ok_or(format!("{name}: sshd never answered"))?;
                 let _ = writeln!(
                     output,
-                    "== NixOS answers {:.1} s after the start of {why}: {:.1} s to the reset and {:.1} s to boot",
+                    "== NixOS answers {:.1} s after {since}: {:.1} s to the reset and {:.1} s to boot",
                     (gone + first).as_secs_f32(),
                     gone.as_secs_f32(),
                     first.as_secs_f32()
@@ -217,7 +287,9 @@ fn boots(boot: &Boot, life: Life, work_dir: &Path, output: &mut String) -> Resul
         }
         match end {
             End::Shutdown(_) => disk::fsck(&image),
-            End::Crash(_) | End::Failure(..) => disk::recover_copy(&image, work_dir),
+            End::Crash(_) | End::Hang(..) | End::Failure(..) => {
+                disk::recover_copy(&image, work_dir)
+            }
         }
         .map_err(|err| format!("{name}: e2fsck found the disk damaged: {err}"))?;
         let _ = writeln!(output, "== {name}: {:.1} s", start.elapsed().as_secs_f32());
@@ -225,14 +297,28 @@ fn boots(boot: &Boot, life: Life, work_dir: &Path, output: &mut String) -> Resul
     Ok(())
 }
 
+/// One boot of the machine.
+struct Ran {
+    console: Console,
+    answers: Answers,
+    /// From the start of the machine until its step said that it was done.
+    done: Option<Duration>,
+    /// From the start of the machine to its reset.
+    took: Duration,
+}
+
 /// Runs the machine until it resets or turns off, either of which ends QEMU.
+/// The step `name` says `done` on the console.
 fn until_reset(
     boot: &Boot,
     image: &Path,
     vars: &Path,
-    mut menu: bool,
+    name: &str,
+    done: &str,
     output: &mut String,
-) -> Result<(Console, Answers), String> {
+) -> Result<Ran, String> {
+    let mut menu = name == MENU;
+    let mut done_after = None;
     let drive = Drive {
         id: "disk",
         image,
@@ -262,6 +348,9 @@ fn until_reset(
             break Err("interrupted".to_string());
         }
         let open = console.poll(&session.rx);
+        if done_after.is_none() && console.has(done) {
+            done_after = Some(start.elapsed());
+        }
         if menu && console.text().contains(MENU_ENTRY) {
             menu = false;
             if let Err(err) = session.stdin.write_all(NEWEST_NIXOS) {
@@ -279,12 +368,18 @@ fn until_reset(
             break Err("the machine neither reset nor turned off".to_string());
         }
     };
+    let took = start.elapsed();
     let _ = session.child.kill();
     let _ = session.child.wait();
     while console.poll(&session.rx) {}
     output.push_str(&console.text());
     let answers = probe.stop();
-    stopped.map(|()| (console, answers))
+    stopped.map(|()| Ran {
+        console,
+        answers,
+        done: done_after,
+        took,
+    })
 }
 
 /// When sshd answered during a boot, as somebody at another machine sees it.
@@ -292,6 +387,8 @@ fn until_reset(
 struct Answers {
     /// From the start of the machine to the first answer.
     first: Option<Duration>,
+    /// To the last one.
+    last: Option<Duration>,
     /// The longest time between two answers.
     silence: Option<Duration>,
 }
@@ -310,12 +407,11 @@ impl Probe {
         let thread = thread::spawn(move || {
             let start = Instant::now();
             let mut answers = Answers::default();
-            let mut last = None;
             while !stopped.load(Ordering::Relaxed) {
                 if greets(port) {
-                    let now = Instant::now();
-                    answers.first.get_or_insert(now - start);
-                    let silence = now - last.replace(now).unwrap_or(now);
+                    let now = start.elapsed();
+                    answers.first.get_or_insert(now);
+                    let silence = now - answers.last.replace(now).unwrap_or(now);
                     answers.silence = answers.silence.max(Some(silence));
                 }
                 thread::sleep(Duration::from_millis(200));
