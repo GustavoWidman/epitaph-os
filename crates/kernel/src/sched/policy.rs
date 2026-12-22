@@ -231,7 +231,6 @@ impl PerCpu {
     /// Has the CPU switch tasks on its next way back to user mode. The
     /// caller has its scheduler's lock.
     pub(super) fn ask_to_switch(&self) {
-        self.starved.store(false, Ordering::SeqCst);
         self.need_resched.store(true, Ordering::SeqCst);
     }
 }

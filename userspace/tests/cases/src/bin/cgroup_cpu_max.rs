@@ -3,15 +3,17 @@
 
 use std::time::{Duration, Instant};
 
-use cases::groups::{hog, usage, used, Group};
-use cases::identity::expect;
-use cases::supervise::until;
+use cases::groups::{hog, spawn_in, usage, used, Group};
+use cases::identity::{expect, must};
+use cases::supervise::{end_with_parent, until};
+use cases::uring::{enter, setup, sq, Params, Ring, Sqe};
 use cases::{fail, sys};
 
 fn main() {
     quota();
     quota_above();
     ends_without_time();
+    poller();
 }
 
 fn ms(milliseconds: u64) -> Duration {
@@ -82,6 +84,42 @@ fn ends_without_time() {
     group.set("cpu.max", "1000 1000000");
     let child = hog(&group, false);
     until("it stops", || usage(&group) > ms(0));
+    group.set("cgroup.kill", 1);
+    expect(sys::term_signal(sys::wait(child)), Some(9), "cgroup.kill");
+    group.remove();
+}
+
+/// The thread that watches a ring never goes to user mode. The quota holds it
+/// all the same, and it ends without time left.
+fn poller() {
+    let group = Group::new("poller", "+cpu");
+    group.set("cpu.max", "10000 100000");
+    let child = spawn_in(&group, || {
+        end_with_parent();
+        let params = Params {
+            sq_thread_idle: 60_000,
+            ..Params::flags(setup::SQPOLL)
+        };
+        let ring = must(Ring::create(8, params), "a ring with a poller");
+        // On Linux it sleeps until the first entry, and then looks for more.
+        ring.push(Sqe::nop(0));
+        if ring.flags() & sq::NEED_WAKEUP != 0 {
+            must(ring.enter(0, 0, enter::SQ_WAKEUP), "wake the poller");
+        }
+        loop {
+            std::thread::sleep(ms(1000));
+        }
+    });
+    until("it stops", || group.number("cpu.stat", "nr_throttled ") > 0);
+    let start = Instant::now();
+    let [used] = used([&group], ms(800));
+    let part = used.as_secs_f64() / start.elapsed().as_secs_f64();
+    expect(
+        part < 0.5,
+        true,
+        &format!("{part:.2} of a CPU with a quota of 0.1"),
+    );
+    group.set("cpu.max", "1000 1000000");
     group.set("cgroup.kill", 1);
     expect(sys::term_signal(sys::wait(child)), Some(9), "cgroup.kill");
     group.remove();

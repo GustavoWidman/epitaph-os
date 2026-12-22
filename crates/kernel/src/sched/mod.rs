@@ -383,21 +383,43 @@ pub fn yield_now() {
     }
 }
 
-/// Yields if the time slice has run out, and stops while the limits of the
-/// task's control groups leave it no time. The return-to-user path calls it.
+/// Yields if the time slice has run out. The caller may hold what others
+/// wait for: a task whose control groups have no time left goes on once it is
+/// its turn again, and stops in [`stop_if_starved`] later.
 pub fn reschedule_if_needed() {
     let cpu = percpu::this();
-    if !cpu.need_resched.load(Ordering::Relaxed) {
-        return;
-    }
-    // Another CPU clears `starved` before it asks for a switch, so one that
-    // asks now is heard.
-    cpu.need_resched.store(false, Ordering::SeqCst);
-    if cpu.starved.swap(false, Ordering::SeqCst) {
-        group::stop_if_starved();
-    } else {
+    if cpu.need_resched.load(Ordering::Relaxed) {
+        cpu.need_resched.store(false, Ordering::SeqCst);
         schedule();
     }
+}
+
+/// Stops the current task while the limits of its control groups leave it no
+/// time, unless it is to end or `is_over` says that it has nothing left to
+/// do. Who changes that has to wake it. The caller holds nothing that others
+/// wait for, as this may take many periods of the group. It is on its way
+/// back to user mode, or a thread that never goes there, between two pieces
+/// of work.
+pub fn stop_if_starved(is_over: impl Fn() -> bool) {
+    let cpu = percpu::this();
+    if cpu.starved.load(Ordering::Relaxed) {
+        cpu.starved.store(false, Ordering::Relaxed);
+        group::stop_while_starved(is_over);
+    }
+}
+
+/// Whether the current task has to call [`before_user_mode`] first.
+#[inline]
+pub fn is_wanted_back() -> bool {
+    let cpu = percpu::this();
+    cpu.need_resched.load(Ordering::Relaxed) || cpu.starved.load(Ordering::Relaxed)
+}
+
+/// Gives others their turn, and stops while the task has no time to run. The
+/// caller, on its way back to user mode, then looks again whether it may go.
+pub fn before_user_mode() {
+    stop_if_starved(|| false);
+    reschedule_if_needed();
 }
 
 /// Makes a blocked task runnable. A task that is not blocked is left
@@ -705,7 +727,6 @@ pub(crate) fn on_timer_interrupt(user: bool) {
     // A slice that ends while nothing waits ends once something does.
     if sched.slice_end.is_some_and(|end| end <= now) && sched.waits() {
         sched.slice_end = None;
-        cpu.starved.store(false, Ordering::Relaxed);
         cpu.need_resched.store(true, Ordering::Relaxed);
     }
     sched.armed = Instant::NEVER;
@@ -802,7 +823,6 @@ fn switch(yields: bool) {
     cpu.doorbells.release();
     let mut sched = cpu.sched.lock();
     cpu.need_resched.store(false, Ordering::Relaxed);
-    cpu.starved.store(false, Ordering::Relaxed);
 
     let prev = cpu.current.load(Ordering::Relaxed);
     let prev_state = unsafe { (*prev).state() };
@@ -859,6 +879,7 @@ fn switch(yields: bool) {
         cpu.need_resched.store(true, Ordering::Relaxed);
     }
     sched.runs_out = None;
+    cpu.starved.store(false, Ordering::Relaxed);
     if next.is_placed() {
         sched.ration(cpu, &next, now);
     }
