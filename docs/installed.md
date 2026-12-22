@@ -35,7 +35,11 @@ The machine needs systemd-boot 260 or newer, an ext4 root under `/dev`, and an E
 
 A generation of the machine is one of NixOS as always, with a second system in it, `epitaph`. That is the same configuration with units and activation built for Epitaph's service manager. Because it is part of the generation, a half for Epitaph that does not evaluate or build fails the whole build, and `nixos-rebuild` stops before it changes the machine.
 
-On NixOS, `switch-to-configuration` does what it always did. On Epitaph, `switch` first installs the boot entries and then starts the Epitaph half in place of the running one, `test` does only the latter, and `boot` only the former. A generation without the module has nothing to run on Epitaph. To return to one from there, install it with `boot` and restart.
+On NixOS, `switch-to-configuration` does what it always did. On Epitaph, `switch` first installs the boot entries and then starts the Epitaph half in place of the running one, `test` does only the latter, and `boot` only the former.
+
+A generation without the module can be switched to from Epitaph as well, with `switch`, `test` or `boot`. Its `switch` starts its services under the running service manager and kernel of Epitaph, and makes NixOS the default, which the next start then gets. A switch back to a generation with the module works from there and from NixOS. The switch may run in an SSH session, as deployment tools have it. The session outlives the restart of sshd and dhcpcd, but on the way to the generation without the module new connections wait for several seconds: dhcpcd then has NixOS's settings, with which it [checks its address](nixos.md) before it uses it.
+
+A generation with another release of Epitaph waits for the next start. The switch starts its services, leaves the running kernel and service manager alone and gives the new entry its one try. If the new release fails, the machine starts NixOS of that same generation, not the release that ran before.
 
 ## Boot entries
 
