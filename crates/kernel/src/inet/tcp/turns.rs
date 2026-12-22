@@ -185,7 +185,7 @@ impl TcpSocket {
 
     /// Whether the program should send more now. If not, it is announced when
     /// it should.
-    fn has_room(&self, state: &mut State) -> bool {
+    pub(super) fn has_room(&self, state: &mut State) -> bool {
         let has_space = self.has_space(state);
         state.no_space |= !has_space;
         has_space

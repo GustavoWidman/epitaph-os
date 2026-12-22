@@ -1141,15 +1141,17 @@ impl TcpSocket {
                 given.tell();
             }
             let ready = || {
-                let state = self.state.lock();
-                match &state.phase {
-                    Phase::Connected(connection) => match connection.state() {
-                        // Nothing is queued before the handshake is over.
-                        TcpState::SynSent | TcpState::SynReceived => None,
-                        TcpState::Closed => Some(()),
-                        _ => (self.has_space(&state) || !connection.can_send()).then_some(()),
-                    },
-                    _ => Some(()),
+                let mut state = self.state.lock();
+                let Phase::Connected(connection) = &state.phase else {
+                    return Some(());
+                };
+                let can_send = connection.can_send();
+                match connection.state() {
+                    // Nothing is queued before the handshake is over.
+                    TcpState::SynSent | TcpState::SynReceived => None,
+                    TcpState::Closed => Some(()),
+                    // An acknowledgment may have announced less than it takes.
+                    _ => (self.has_room(&mut state) || !can_send).then_some(()),
                 }
             };
             let deadline = *deadline.get_or_insert_with(|| self.timeout(true));
