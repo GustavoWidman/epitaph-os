@@ -25,9 +25,16 @@ pub fn run(name: &str, arguments: &[String]) -> i32 {
 fn notify(arguments: &[String]) -> Result<i32, String> {
     let mut lines = Vec::new();
     let mut block = true;
-    // A script runs this program, and it is the script that counts.
-    // SAFETY: no pointers.
-    let parent = unsafe { libc::getppid() };
+    // A script runs this program, and it is the script that counts, unless
+    // it became this program: a message must not seem to be the manager's.
+    // SAFETY: neither call takes pointers.
+    let (own, parent) = unsafe { (libc::getpid(), libc::getppid()) };
+    let manager = std::env::var("MANAGERPID").ok();
+    let manager = manager.and_then(|pid| pid.parse().ok());
+    let parent = match parent <= 1 || Some(parent) == manager {
+        true => own,
+        false => parent,
+    };
     let mut sender = parent;
     for argument in arguments {
         let (option, value) = match argument.split_once('=') {
