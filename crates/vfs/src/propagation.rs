@@ -13,7 +13,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use spin::Mutex;
 
 use crate::dentry::Dentry;
-use crate::hold::Hold;
+use crate::hold::{Hold, Listed};
 use crate::mount::Mount;
 use crate::{Errno, Path, Result};
 
@@ -41,14 +41,19 @@ pub(crate) struct Sharing {
 /// Mounts that hear of each other's changes.
 pub(crate) struct Group {
     pub(crate) id: u32,
-    members: Mutex<ById>,
+    members: Mutex<ById<Member>>,
     /// The mounts that have it as master.
-    slaves: Mutex<ById>,
+    slaves: Mutex<ById<Weak<Mount>>>,
 }
 
 /// Mounts by their ids: a group may have a hundred thousand, which leave it
 /// one by one.
-type ById = BTreeMap<u64, Weak<Mount>>;
+type ById<T> = BTreeMap<u64, T>;
+
+struct Member {
+    mount: Weak<Mount>,
+    listed: Arc<Listed>,
+}
 
 /// How a copy of a mount takes part in what the mount does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,14 +81,22 @@ impl Group {
 
     pub(crate) fn members(&self) -> Vec<Arc<Mount>> {
         let members = self.members.lock();
-        members.values().filter_map(Weak::upgrade).collect()
+        let mounts = members.values().map(|member| &member.mount);
+        mounts.filter_map(Weak::upgrade).collect()
+    }
+
+    /// Those that are in a namespace, for a look that keeps none busy.
+    fn listed(&self) -> Vec<Hold> {
+        let members = self.members.lock();
+        let listed = members.values().map(|member| &member.listed);
+        listed.filter_map(|listed| listed.hold()).collect()
     }
 
     /// One of the members.
     fn member(&self) -> Option<Arc<Mount>> {
         let mut members = self.members.lock();
         while let Some(first) = members.first_entry() {
-            if let Some(member) = first.get().upgrade() {
+            if let Some(member) = first.get().mount.upgrade() {
                 return Some(member);
             }
             first.remove();
@@ -98,7 +111,10 @@ impl Group {
 }
 
 fn set_peers(mount: &Arc<Mount>, group: Arc<Group>) {
-    let member = Arc::downgrade(mount);
+    let member = Member {
+        mount: Arc::downgrade(mount),
+        listed: mount.listed.clone(),
+    };
     group.members.lock().insert(mount.id, member);
     mount.sharing.lock().peers = Some(group);
 }
@@ -131,10 +147,10 @@ pub(crate) fn is_unbindable(mount: &Mount) -> bool {
 
 /// The number of the nearest group that `mount` hears from which has a
 /// member that `seen` takes.
-pub(crate) fn nearest_master(mount: &Mount, seen: impl Fn(&Arc<Mount>) -> bool) -> Option<u32> {
+pub(crate) fn nearest_master(mount: &Mount, seen: impl Fn(&Hold) -> bool) -> Option<u32> {
     let mut above = master(mount);
     while let Some(group) = above {
-        let members = group.members();
+        let members = group.listed();
         if members.iter().any(&seen) {
             return Some(group.id);
         }

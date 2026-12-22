@@ -11,10 +11,14 @@ use cases::raw::{call, Sys, ENOENT};
 
 const MS_BIND: u64 = 4096;
 const MS_MOVE: u64 = 8192;
+const MS_SLAVE: u64 = 1 << 19;
+const MS_SHARED: u64 = 1 << 20;
 
 /// The mounts in a long table, which takes longer to read than a few changes
 /// of it.
 const MANY: usize = 2000;
+/// The peers of a mount, and the slaves that hear from them.
+const PEERS: usize = 50;
 /// The directories between a mount and the one on it, which a name goes
 /// through.
 const DEPTH: usize = 1000;
@@ -38,6 +42,16 @@ fn main() {
         });
 
         must(mount("tmpfs", &at("shared"), "tmpfs", 0), "a mount");
+        must(mount("", &at("shared"), "", MS_SHARED), "to share it");
+        for number in 0..PEERS {
+            another(&format!("peer{number}"));
+            let slave = another(&format!("slave{number}"));
+            must(mount("", &slave, "", MS_SLAVE), "a slave");
+        }
+        beside_both(200, "a master", || {
+            must(mount(&at("shared"), &at("one"), "", MS_BIND), "a peer");
+        });
+
         for number in 0..MANY {
             another(&number.to_string());
         }
@@ -55,11 +69,12 @@ fn at(name: &str) -> String {
     format!("{HERE}/{name}")
 }
 
-/// One more mount.
-fn another(name: &str) {
+/// One more mount of what is shared.
+fn another(name: &str) -> String {
     let place = at(name);
     must(fs::create_dir(&place), "mkdir");
     must(mount(&at("shared"), &place, "", MS_BIND), "another mount");
+    place
 }
 
 fn beside_both(times: u32, which: &str, make: impl Fn()) {
