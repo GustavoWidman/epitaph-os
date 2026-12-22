@@ -1,4 +1,5 @@
 use alloc::{boxed::Box, collections::BTreeMap, vec, vec::Vec};
+use core::sync::atomic::Ordering;
 
 use abi::{AuxType, Errno};
 
@@ -8,11 +9,12 @@ use crate::{
     initrd,
     mm::{
         self,
+        code::seen,
         user::{
             self,
             layout::{Layout, PROGRAM, STACK_LIMIT},
         },
-        VirtAddr,
+        VirtAddr, PAGE_SIZE,
     },
     uaccess,
 };
@@ -26,6 +28,7 @@ pub(super) const TESTS: &[Test] = &[
     ("pie_with_interpreter", || {
         pie_with_interpreter(find_busybox()?)
     }),
+    ("code_in_step", || code_in_step(find_busybox()?)),
     ("script", script),
     ("foreign_machine", || foreign_machine(find_busybox()?)),
     ("returns_memory", returns_memory),
@@ -41,6 +44,29 @@ fn returns_memory() -> TestResult {
     check(
         mm::settled_stats().free_bytes == baseline,
         "free memory did not return to its starting value",
+    )
+}
+
+/// The CPUs are told of code that `exec` copies into a page after the copy,
+/// not only when the page is mapped before it.
+fn code_in_step(file: &'static [u8]) -> TestResult {
+    let header = parse(file);
+    let word = |at: usize| u64::from_le_bytes(file[at..at + 8].try_into().unwrap());
+    let (offset, size) = (0..header.phnum)
+        .map(|index| header.phoff + index * 56)
+        .find(|&ph| file[ph..ph + 4] == [1, 0, 0, 0] && file[ph + 4] & 1 != 0)
+        .map(|ph| (word(ph + 8), word(ph + 32)))
+        .ok_or("no code in the file")?;
+    let page = (offset as usize).next_multiple_of(PAGE_SIZE);
+    check(page + PAGE_SIZE <= (offset + size) as usize, "little code")?;
+    seen::TIMES.store(0, Ordering::Relaxed);
+    seen::WANTED.store(word(page), Ordering::Relaxed);
+    let image = image(load(file, PATH, None));
+    seen::WANTED.store(0, Ordering::Relaxed);
+    image?;
+    check(
+        seen::TIMES.load(Ordering::Relaxed) != 0,
+        "no CPU was told of the code after it was written",
     )
 }
 

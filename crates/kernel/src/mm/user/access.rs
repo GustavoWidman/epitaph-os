@@ -12,12 +12,10 @@ use core::{
 use abi::Errno;
 
 use super::{page_floor, Access, AddressSpace, Fault};
-use crate::{
-    arch::{CurrentArch, Paging},
-    mm::{
-        paging::{self, PageFlags},
-        PhysAddr, VirtAddr, PAGE_SIZE, USER_END,
-    },
+use crate::mm::{
+    code,
+    paging::{self, PageFlags},
+    PhysAddr, VirtAddr, PAGE_SIZE, USER_END,
 };
 
 impl AddressSpace {
@@ -82,7 +80,7 @@ impl AddressSpace {
         let mut copied = 0;
         self.for_each_chunk(dst, src.len(), Access::Write, check_protection, |chunk| {
             chunk.copy_from_slice(&src[copied..copied + chunk.len()]);
-            CurrentArch::sync_code(chunk);
+            code::sync(chunk);
             copied += chunk.len();
             true
         })
@@ -123,18 +121,24 @@ impl AddressSpace {
     }
 
     /// Writes `src` at `dst` whatever the mapping's protection, for `exec`
-    /// to fill the segments of a new image. The address space is not yet
+    /// to fill the segments of a new image, which `runs` if it is code: the
+    /// page is mapped, and so in step with the instruction caches, before
+    /// it is written. The address space is not yet
     /// any task's, so no lock is held and pages missing from a file's
     /// memory are read in place, which may sleep.
     pub(crate) fn write_ignoring_protection(
         &mut self,
         dst: VirtAddr,
         src: &[u8],
+        runs: bool,
     ) -> Result<(), Errno> {
         loop {
             let mut copied = 0;
             let result = self.for_each_chunk(dst, src.len(), Access::Write, false, |chunk| {
                 chunk.copy_from_slice(&src[copied..copied + chunk.len()]);
+                if runs {
+                    code::sync(chunk);
+                }
                 copied += chunk.len();
                 true
             });

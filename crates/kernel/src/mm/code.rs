@@ -27,6 +27,33 @@ const UNKNOWN: u16 = 0;
 const AWAITED: u16 = 1;
 const IN_STEP: u16 = 2;
 
+/// The kernel has written `bytes`, which programs may have mapped to run.
+pub(super) fn sync(bytes: &[u8]) {
+    CurrentArch::sync_code(bytes);
+    #[cfg(feature = "ktest")]
+    seen::look(bytes);
+}
+
+/// What was in memory at the last calls of [`sync`], for a test to see that
+/// one came after a write.
+#[cfg(feature = "ktest")]
+pub mod seen {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    /// The first bytes to look for, or 0.
+    pub static WANTED: AtomicU64 = AtomicU64::new(0);
+    /// How often [`super::sync`] had bytes that start with them.
+    pub static TIMES: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn look(bytes: &[u8]) {
+        let first = bytes.first_chunk().map(|&first| u64::from_le_bytes(first));
+        let wanted = WANTED.load(Ordering::Relaxed);
+        if wanted != 0 && first == Some(wanted) {
+            TIMES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// The page in `frame` is about to be mapped for programs to run.
 #[inline]
 pub(super) fn will_run(frame: PhysAddr) {
