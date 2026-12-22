@@ -2,16 +2,21 @@
 //! bad. What the kernel wrote is read back with the crate alone.
 
 use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec, vec::Vec};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::{
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    time::Duration,
+};
 
 use abi::{Errno, FallocFlags, Timespec};
 use cairn::{Device, Volume, BLOCK};
 use vfs::{
-    ahead::Nearby, FileSystem, Inode, NodeKind, RenameMode, SetAttr, TimeSet, WriteAt, PAGE_SIZE,
+    ahead::Nearby, FileSystem, Inode, NodeKind, RenameMode, SetAttr, TimeSet, TrimRange, WriteAt,
+    PAGE_SIZE,
 };
 
 use super::{
     check,
+    sched::Join,
     storage::{new_node, pattern, ram_device_with, short_of_memory},
     Test, TestResult,
 };
@@ -19,7 +24,9 @@ use crate::{
     block::{Backend, BlockDevice, Driver, Op, Request, SECTOR_SIZE},
     fs::cairn as cairnfs,
     mm::{contents, PhysAddr},
+    sched,
     sync::IrqSpinLock,
+    time,
 };
 
 pub(super) const TESTS: &[Test] = &[
@@ -30,6 +37,8 @@ pub(super) const TESTS: &[Test] = &[
     ("holes", holes),
     ("unwritten_ends", unwritten_ends),
     ("full", full),
+    ("trims", trims),
+    ("trims_among_writers", trims_among_writers),
     ("failed_write", failed_write),
     ("bad_data", bad_data),
     ("short_of_memory", cairn_short_of_memory),
@@ -83,7 +92,16 @@ impl Device for Sectors {
     }
 }
 
-/// A disk with a cache that a power cut empties.
+/// What each sector of a discarded block reads as.
+const WIPED: Sector = [0xa5; SECTOR_SIZE as usize];
+const ALL: TrimRange = TrimRange {
+    start: 0,
+    len: u64::MAX,
+    shortest: 0,
+};
+
+/// A disk with a cache that a power cut empties. What it is told to discard
+/// is gone at once, from the cache and from under it.
 #[derive(Default)]
 struct Fragile {
     /// What reads find.
@@ -91,14 +109,40 @@ struct Fragile {
     /// What the last flush made durable.
     durable: IrqSpinLock<Sectors>,
     fails_writes: AtomicBool,
+    fails_discards: AtomicBool,
+    /// Whether discards wait in `held`, wiped already.
+    holds_discards: AtomicBool,
+    held: IrqSpinLock<Vec<Request>>,
+    /// Whether anything was written to what a discard under way has.
+    clashed: AtomicBool,
+    /// How many discards have waited.
+    waited: AtomicUsize,
 }
 
 impl Driver for Fragile {
     fn submit(&self, requests: Vec<Request>) {
         for request in requests {
-            let fails = self.fails_writes.load(Ordering::Relaxed) && request.op != Op::Read;
+            let fails = match request.op {
+                Op::Read => false,
+                Op::Discard => self.fails_discards.load(Ordering::Relaxed),
+                _ => self.fails_writes.load(Ordering::Relaxed),
+            };
+            if request.op == Op::Write {
+                let end = request.sector + request.sectors;
+                let meets = |held: &Request| {
+                    held.sector < end && request.sector < held.sector + held.sectors
+                };
+                if self.held.lock().iter().any(meets) {
+                    self.clashed.store(true, Ordering::Relaxed);
+                }
+            }
             if !fails {
                 self.serve(&request);
+            }
+            if request.op == Op::Discard && self.holds_discards.load(Ordering::Relaxed) {
+                self.waited.fetch_add(1, Ordering::Relaxed);
+                self.held.lock().push(request);
+                continue;
             }
             request.done.complete(!fails);
         }
@@ -106,10 +150,35 @@ impl Driver for Fragile {
 }
 
 impl Fragile {
+    /// Ends the discards that wait.
+    fn release(&self) {
+        let held = core::mem::take(&mut *self.held.lock());
+        for request in held {
+            request.done.complete(true);
+        }
+    }
+
+    /// How many sectors of the disk are full of `byte`.
+    fn count(&self, byte: u8) -> usize {
+        let written = self.written.lock();
+        let is_full = |sector: &&Arc<Sector>| sector.iter().all(|&b| b == byte);
+        written.0.values().filter(is_full).count()
+    }
+
     fn serve(&self, request: &Request) {
         if request.op == Op::Flush {
             let written = self.written.lock().clone();
             *self.durable.lock() = written;
+            return;
+        }
+        if request.op == Op::Discard {
+            let wiped = Arc::new(WIPED);
+            for sectors in [&self.written, &self.durable] {
+                let range = request.sector..request.sector + request.sectors;
+                for (_, sector) in sectors.lock().0.range_mut(range) {
+                    *sector = wiped.clone();
+                }
+            }
             return;
         }
         let mut written = self.written.lock();
@@ -130,7 +199,7 @@ impl Fragile {
     }
 }
 
-fn device_of(sectors: Sectors) -> (Arc<BlockDevice>, Arc<Fragile>) {
+fn device_of(sectors: Sectors, discards: bool) -> (Arc<BlockDevice>, Arc<Fragile>) {
     let disk = Arc::new(Fragile {
         written: IrqSpinLock::new(sectors.clone()),
         durable: IrqSpinLock::new(sectors),
@@ -139,12 +208,15 @@ fn device_of(sectors: Sectors) -> (Arc<BlockDevice>, Arc<Fragile>) {
     let size = u64::from(LOG_BLOCKS + DATA_BLOCKS) * BLOCK as u64;
     let (device, _) = ram_device_with(Vec::new(), size, |made| {
         made.driver = Backend::Hardware(disk.clone());
+        made.features.discard = discards;
+        made.limits.discard_granularity = BLOCK as u32;
+        made.limits.max_discard_sectors = 1024;
     });
     (device, disk)
 }
 
 fn mount(sectors: Sectors) -> Result<(Arc<cairnfs::CairnFs>, Arc<Fragile>), &'static str> {
-    let (device, disk) = device_of(sectors);
+    let (device, disk) = device_of(sectors, true);
     let fs = cairnfs::mount(device, String::from("ram"), false)
         .map_err(|_| "the volume did not mount")?;
     Ok((fs, disk))
@@ -601,6 +673,152 @@ fn full() -> TestResult {
     check(
         contents(&mut volume, &[b"kept"])? == new && contents(&mut volume, &[b"again"])? == piece,
         "a file differs after the volume was full",
+    )
+}
+
+/// A trim wipes what a removed file had, but not before a checkpoint, and
+/// nothing else. A disk that fails a discard or knows none says so.
+fn trims() -> TestResult {
+    const LEN: usize = 64 * PAGE_SIZE;
+    const SECTORS: usize = LEN / SECTOR_SIZE as usize;
+    let (fs, disk) = mount(empty()?)?;
+    let root = fs.root();
+    let kept = vec![0x3e; LEN];
+    file(&root, b"kept", &kept)?;
+    file(&root, b"gone", &[0xc7; LEN])?;
+    fs.sync().map_err(|_| "sync failed")?;
+    root.unlink(b"gone").map_err(|_| "unlink failed")?;
+    check(fs.may_trim().is_ok(), "the volume takes no trim")?;
+    check(
+        fs.trim(ALL).is_ok_and(|bytes| bytes > 0) && disk.count(0xc7) == SECTORS,
+        "a trim took blocks that a power cut gives back",
+    )?;
+    let mut before = open(disk.durable.lock().clone())?;
+    check(
+        contents(&mut before, &[b"gone"])? == [0xc7; LEN],
+        "a removed file changed before its removal was durable",
+    )?;
+    drop(root);
+    fs.unmounted();
+    drop(fs);
+
+    let (fs, disk) = mount(core::mem::take(&mut *disk.durable.lock()))?;
+    disk.fails_discards.store(true, Ordering::Relaxed);
+    check(
+        fs.trim(ALL) == Err(Errno::EIO),
+        "a failed discard was not reported",
+    )?;
+    disk.fails_discards.store(false, Ordering::Relaxed);
+    let free = fs.stats().ok_or("no statfs counts")?.free_blocks;
+    check(
+        fs.trim(ALL) == Ok(free * BLOCK as u64),
+        "a trim after a failed one did not take every free block",
+    )?;
+    check(
+        disk.count(0xc7) == 0 && disk.count(0x3e) == SECTORS,
+        "a trim left a removed file or took another",
+    )?;
+    check(fs.trim(ALL) == Ok(0), "blocks were discarded twice")?;
+    let root = fs.root();
+    file(&root, b"new", &kept)?;
+    fs.sync()
+        .map_err(|_| "sync failed after a failed discard")?;
+    let mut volume = open(disk.durable.lock().clone())?;
+    check(
+        contents(&mut volume, &[b"kept"])? == kept && contents(&mut volume, &[b"new"])? == kept,
+        "a file differs after a trim",
+    )?;
+
+    let (device, _) = device_of(empty()?, false);
+    let fs = cairnfs::mount(device, String::from("ram"), false)
+        .map_err(|_| "the volume did not mount")?;
+    check(
+        fs.may_trim() == Err(Errno::EOPNOTSUPP),
+        "a trim began on a disk without discards",
+    )
+}
+
+/// Files are written to a volume with little more room than each needs,
+/// while one trim after the other has all of that. Who writes waits for the
+/// disk, and never finds the volume full.
+fn trims_among_writers() -> TestResult {
+    const LEN: usize = 64 * PAGE_SIZE;
+    /// What a file needs with what stays for names and nodes.
+    const ROOM: u64 = 160;
+    let (fs, disk) = mount(empty()?)?;
+    let root = fs.root();
+    let filler = file(&root, b"filler", b"")?;
+    loop {
+        let available = fs.stats().ok_or("no statfs counts")?.available_blocks;
+        let len = available.saturating_sub(ROOM).min(64) as usize * PAGE_SIZE;
+        if len == 0 {
+            break;
+        }
+        filler
+            .write_at(WriteAt::End, &vec![0x3e; len])
+            .map_err(|_| "the volume was full too early")?;
+        filler.fsync(false).map_err(|_| "fsync failed")?;
+    }
+    fs.sync().map_err(|_| "sync failed")?;
+
+    let over = Arc::new(AtomicBool::new(false));
+    let join = Join::new();
+    disk.holds_discards.store(true, Ordering::Relaxed);
+    let (slow, end) = (disk.clone(), over.clone());
+    join.spawn(move || {
+        while !end.load(Ordering::Acquire) {
+            // Each waits for a millisecond at least.
+            let waits = !slow.held.lock().is_empty();
+            sched::sleep(Duration::from_millis(1));
+            if waits {
+                slow.release();
+            }
+        }
+        slow.holds_discards.store(false, Ordering::Release);
+        slow.release();
+        Ok(())
+    })?;
+    let (trimmed, end) = (fs.clone(), over.clone());
+    join.spawn(move || {
+        while !end.load(Ordering::Acquire) {
+            trimmed.trim(ALL).map_err(|_| "a trim failed")?;
+            sched::yield_now();
+        }
+        Ok(())
+    })?;
+    let mut met = 0;
+    let written = (0..100).try_for_each(|i| {
+        let data = pattern(i, LEN);
+        let before = disk.waited.load(Ordering::Relaxed);
+        let is_met = || disk.waited.load(Ordering::Relaxed) != before;
+        let new = file(&root, b"new", &data)?;
+        // With one CPU a trim only comes while this one waits. It finds
+        // nothing if it had every free block before.
+        let limit = time::now() + Duration::from_millis(20);
+        while !is_met() && time::now() < limit {
+            sched::yield_now();
+        }
+        new.fsync(false)
+            .map_err(|_| "a file found no room beside a trim")?;
+        met += usize::from(is_met());
+        crate::fs::caches::reclaim(usize::MAX);
+        check(reads(&new, &data), "a file lost its contents to a trim")?;
+        root.unlink(b"new").map_err(|_| "unlink failed")
+    });
+    over.store(true, Ordering::Release);
+    join.wait(2)?;
+    written?;
+    check(met > 0, "no file met a trim")?;
+    check(
+        !disk.clashed.load(Ordering::Relaxed),
+        "blocks were written while the disk discarded them",
+    )?;
+    fs.sync().map_err(|_| "sync failed")?;
+    let mut volume = open(disk.durable.lock().clone())?;
+    let left = contents(&mut volume, &[b"filler"])?;
+    check(
+        left.len() as u64 == filler.metadata().size && left.iter().all(|&byte| byte == 0x3e),
+        "a trim took what a file has",
     )
 }
 

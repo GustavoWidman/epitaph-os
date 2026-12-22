@@ -42,6 +42,8 @@ pub(super) struct Writes {
     under_way: SpinLock<Vec<Write>>,
     /// How many there have been.
     sent: AtomicU64,
+    /// The discards that a trim started last.
+    discards: SpinLock<Option<Arc<Completion>>>,
     failed: AtomicBool,
 }
 
@@ -51,6 +53,7 @@ impl Writes {
             device,
             under_way: SpinLock::new(Vec::new()),
             sent: AtomicU64::new(0),
+            discards: SpinLock::new(None),
             failed: AtomicBool::new(false),
         })
     }
@@ -122,6 +125,21 @@ impl Writes {
             self.fail();
         }
         self.result()
+    }
+
+    /// Waits for the discards that a trim has started, and says whether they
+    /// went well. One that fails does no harm to the volume.
+    fn finish_discards(&self) -> Result<(), Errno> {
+        let done = self.discards.lock().clone();
+        done.map_or(Ok(()), |done| done.wait())
+    }
+
+    /// [`finish_discards`](Self::finish_discards) for the trim itself, after
+    /// which there are none.
+    pub(super) fn end_discards(&self) -> Result<(), Errno> {
+        let result = self.finish_discards();
+        self.discards.lock().take();
+        result
     }
 
     /// Waits for the oldest writes while many are under way. Who writes data
@@ -255,5 +273,20 @@ impl Device for Disk {
 
     fn flush(&mut self) -> cairn::Result<()> {
         self.0.flush().map_err(|_| Error::Io)
+    }
+
+    fn discard(&mut self, runs: &[(u32, u32)]) -> cairn::Result<()> {
+        let sectors = |blocks: u32| u64::from(blocks) * (cairn::BLOCK / SECTOR) as u64;
+        let runs = runs
+            .iter()
+            .map(|&(block, count)| (sectors(block), sectors(count)));
+        let done = self.0.device.discard(runs).map_err(|_| Error::Io)?;
+        *self.0.discards.lock() = Some(done);
+        Ok(())
+    }
+
+    fn finish_discards(&mut self) {
+        // The trim hears whether they went well.
+        let _ = self.0.finish_discards();
     }
 }

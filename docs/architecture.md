@@ -800,7 +800,9 @@ An object that loses its last name while somebody has it open becomes an orphan 
 
 `O_DIRECT` asks for the same alignment as on ext4 and goes through the page cache, as every page that is read or written has a checksum. When a write returns, the volume has the data. `fallocate` can only punch holes, and gives `EOPNOTSUPP` for the rest. `FS_IOC_FIEMAP` and swap files are not supported.
 
-The locks are taken in this order: the names a directory changes, the file's `io` lock, its writeback lock, the lock of the commit, the volume, and then the spin locks of the orphans, the inodes and the list of dirty files.
+`FITRIM` tells the disk about the free blocks, in steps of at most 256 runs within 128 MiB of the volume. The volume keeps the blocks of a step from everybody while the disk discards them. It is not locked meanwhile, so files change and commits and checkpoints go on. A checkpoint saves these blocks as free, which they are in the last root and in the next. Blocks freed since the last checkpoint stay as they are, since a crash gives them back. `statfs` and the promises to pages count the blocks of a step as free, and whoever needs them waits, with the volume, until the disk is done with the step, and then has them. So a trim makes no write fail with `ENOSPC`. A mounted volume remembers which 128 MiB were trimmed until a checkpoint frees blocks in them. A disk that discards nothing gives `EOPNOTSUPP`, and so does `dm-crypt` without `allow_discards`. A failed discard ends the trim with `EIO`, and its blocks can be used again.
+
+The locks are taken in this order: the names a directory changes, the file's `io` lock, its writeback lock, the lock of the commit, the volume, and then the spin locks of the orphans, the inodes and the list of dirty files. A step of a trim takes a lock of its own before the volume, and no other.
 
 ## Readiness and events
 

@@ -29,7 +29,8 @@
 //! those that a crash left.
 //!
 //! The order of the locks: a file's `io`, a file's `writeback`,
-//! `committing`, the volume, then the spinlocks.
+//! `committing`, the volume, then the spinlocks. `trimming` comes before the
+//! volume, and nobody takes it with another lock held.
 
 use alloc::{
     collections::{BTreeMap, BTreeSet},
@@ -44,7 +45,7 @@ use core::{
 
 use abi::Errno;
 use cairn::{Error, Volume};
-use vfs::{Dev, FileSystem, FsStats, Handle, Inode, PAGE_SIZE};
+use vfs::{Dev, FileSystem, FsStats, Handle, Inode, TrimRange, PAGE_SIZE};
 
 use super::{
     caches::{dirty_and_dirtyable, make_room},
@@ -61,6 +62,7 @@ use crate::{
 mod disk;
 mod file;
 mod node;
+mod trim;
 mod volume;
 
 use disk::{Disk, Writes};
@@ -138,6 +140,8 @@ struct Shared {
     read_only: AtomicBool,
     /// One flush or checkpoint at a time, which those who wait for it share.
     committing: Mutex<()>,
+    /// One step of a trim at a time.
+    trimming: Mutex<()>,
     /// The last generation of the volume that is on stable storage.
     durable: AtomicU64,
     /// When the last checkpoint was, as [`time::now`] says it.
@@ -845,6 +849,7 @@ fn start(
         source,
         read_only: AtomicBool::new(read_only),
         committing: Mutex::new(()),
+        trimming: Mutex::new(()),
         saved: SpinLock::new(time::now()),
         dirty: SpinLock::new(BTreeMap::new()),
         promised: AtomicU64::new(0),
@@ -979,6 +984,14 @@ impl FileSystem for CairnFs {
 
     fn sync(&self) -> vfs::Result<()> {
         self.shared.sync()
+    }
+
+    fn may_trim(&self) -> vfs::Result<()> {
+        self.shared.may_trim()
+    }
+
+    fn trim(&self, range: TrimRange) -> vfs::Result<u64> {
+        self.shared.trim(range)
     }
 
     fn remount(&self, read_only: bool) -> vfs::Result<()> {
