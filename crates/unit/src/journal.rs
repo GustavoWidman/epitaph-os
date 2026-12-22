@@ -187,6 +187,9 @@ pub struct Entry {
 pub struct Record<'a> {
     pub entry: Entry,
     native: Vec<(&'a str, &'a [u8])>,
+    /// The sender wants the console to have it as well, as with
+    /// `StandardOutput=journal+console`.
+    pub console: bool,
 }
 
 impl From<Entry> for Record<'_> {
@@ -194,6 +197,7 @@ impl From<Entry> for Record<'_> {
         Self {
             entry,
             native: Vec::new(),
+            console: false,
         }
     }
 }
@@ -312,6 +316,27 @@ impl Entry {
         } else {
             forward && self.transport != Transport::Kernel
         }
+    }
+
+    /// The entry as journald writes it to the console, whose terminal wants
+    /// a carriage return before each new line.
+    pub fn console_line(&self, time: bool) -> String {
+        let mut line = String::new();
+        if time {
+            let now = self.clock.monotonic;
+            let _ = write!(line, "[{:5}.{:06}] ", now / SEC, now % SEC);
+        }
+        line.push_str(self.identifier.as_deref().unwrap_or_default());
+        match self.origin.sender().map(|sender| sender.pid) {
+            Some(pid) => {
+                let _ = write!(line, "[{pid}]: ");
+            }
+            None if self.identifier.is_some() => line.push_str(": "),
+            None => {}
+        }
+        line.push_str(&String::from_utf8_lossy(&self.message));
+        line.push('\n');
+        line.replace('\n', "\r\n")
     }
 
     /// Takes the sender's name off the front of the message, and its process
@@ -936,7 +961,14 @@ pub fn native(mut rest: &[u8]) -> Option<(Record<'_>, &[u8])> {
         }
         native.push((name, value));
     }
-    (!native.is_empty()).then_some((Record { entry, native }, rest))
+    (!native.is_empty()).then_some((
+        Record {
+            entry,
+            native,
+            console: false,
+        },
+        rest,
+    ))
 }
 
 /// The lines of a byte stream such as a service's output.
@@ -987,6 +1019,8 @@ pub struct StreamHeader {
     pub facility: Option<u16>,
     /// Lines may begin with a priority of their own.
     pub prefixed: bool,
+    /// The console is to have the lines as well.
+    pub console: bool,
 }
 
 impl StreamHeader {
@@ -994,7 +1028,7 @@ impl StreamHeader {
     pub const LINES: usize = 7;
 
     pub fn parse(lines: &[String]) -> Option<StreamHeader> {
-        let [identifier, unit, priority, prefixed, _, _, _] = lines else {
+        let [identifier, unit, priority, prefixed, _, _, console] = lines else {
             return None;
         };
         let text = |text: &String| Some(text.clone()).filter(|text| !text.is_empty());
@@ -1007,6 +1041,7 @@ impl StreamHeader {
             priority: (priority & 7) as u8,
             facility: (priority > 7).then_some(priority >> 3),
             prefixed: prefixed != "0",
+            console: console != "0",
         })
     }
 }

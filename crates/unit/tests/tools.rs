@@ -99,6 +99,26 @@ fn a_busy_console_gets_forwarded_entries_but_no_status_lines() {
 }
 
 #[test]
+fn console_lines_are_those_of_journald() {
+    let mut sent = entry("a.service", 6, "one\ntwo");
+    sent.clock.monotonic = 12 * SEC + 345;
+    sent.identifier = Some("cat".into());
+    sent.origin = Origin::Unknown;
+    assert_eq!(
+        sent.console_line(true),
+        "[   12.000345] cat: one\r\ntwo\r\n"
+    );
+    sent.origin = Origin::Process(Sender {
+        pid: 42,
+        uid: 0,
+        gid: 0,
+    });
+    assert_eq!(sent.console_line(false), "cat[42]: one\r\ntwo\r\n");
+    sent.identifier = None;
+    assert_eq!(sent.console_line(false), "[42]: one\r\ntwo\r\n");
+}
+
+#[test]
 fn the_journal_keeps_the_newest_entries_within_its_size() {
     let mut journal = Journal::new(4096);
     for number in 0..100 {
@@ -522,10 +542,13 @@ fn a_stream_is_cut_into_lines() {
             priority: 5,
             facility: None,
             prefixed: true,
+            console: false,
         })
     );
     assert_eq!(StreamHeader::parse(&header[..6]), None);
     let mut header = header;
+    header[6] = "1".into();
+    assert!(StreamHeader::parse(&header).unwrap().console);
     for (priority, level) in [
         ("30", Some(6)),
         ("999", Some(7)),

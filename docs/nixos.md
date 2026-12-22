@@ -394,6 +394,8 @@ Add `epitaph.journal-writer=1` to the kernel command line to enable journal file
 
 To forward journal messages to the console from startup, add `systemd.journald.forward_to_console` to the kernel command line. `systemd.journald.max_level_console=info` is the default ceiling. Both options override their `journald.conf` settings even without the writer. The level accepts names from `emerg` through `debug` or numbers from 0 through 7.
 
+The output of a unit with `StandardOutput=journal+console` or `kmsg+console` goes to the console without that option, under the same ceiling and in journald's format. If only one of `StandardOutput=` and `StandardError=` asks for the console, it gets both. The manager never waits for a slow console: up to 1 MiB of lines waits for it, and a line says how many more only the journal has.
+
 The writer reads the `[Journal]` section of `journald.conf` and the files in `journald.conf.d` under `/etc/systemd`, `/run/systemd`, `/usr/local/lib/systemd` and `/usr/lib/systemd`. It uses the first main file and takes drop-ins in filename order. For equal names the first directory wins. For example, to limit persistent storage, put this in `/etc/systemd/journald.conf.d/limits.conf` before booting.
 
 ```ini
