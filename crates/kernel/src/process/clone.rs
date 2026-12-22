@@ -410,10 +410,13 @@ pub fn clone(frame: &mut TrapFrame, mut args: CloneArgs) -> Result<Pid, Errno> {
     }
     if let Some(vfork) = vfork {
         // Signals wait until the child lets go of the address space; only
-        // an exit stops the wait.
-        let over = || (vfork.is_done() || matches!(parent.life(), Life::Exiting(_))).then_some(());
+        // the end of the process or of this thread stops the wait.
+        let ends = || matches!(parent.life(), Life::Exiting(_)) || signal::is_to_end(thread);
+        let over = || (vfork.is_done() || ends()).then_some(());
         thread.while_resting(|| vfork.finished.wait_until(over));
-        trace::event(frame, TraceEvent::PTRACE_EVENT_VFORK_DONE, told());
+        if vfork.is_done() {
+            trace::event(frame, TraceEvent::PTRACE_EVENT_VFORK_DONE, told());
+        }
     }
     Ok(identity.shown(parent.pid_ns()))
 }
