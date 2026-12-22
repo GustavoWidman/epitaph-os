@@ -39,6 +39,32 @@ case $line in
     *) echo "the command line is $line"; exit 1 ;;
 esac
 
+# The same process executes another program, and one moves to another unit.
+# Both show in what it says more than a second later.
+cat > "/run/systemd/system/other-$id.service" <<UNIT
+[Service]
+ExecStart=$sleep 60
+UNIT
+group=/system.slice/other-$id.service
+cat > "/run/systemd/system/changing-$id.service" <<UNIT
+[Unit]
+Requires=other-$id.service
+After=other-$id.service
+[Service]
+Type=oneshot
+ExecStart=$bash -c 'echo \$\$\$\$ > /run/changing-$id; echo before-$id; $sleep 1.2; exec /usr/lib/epitaph/journal-files say MESSAGE=after-$id'
+ExecStart=$bash -c 'echo here-$id; $sleep 0.3; echo \$\$\$\$ > /sys/fs/cgroup$group/cgroup.procs; $sleep 1.2; exec /usr/lib/epitaph/journal-files say MESSAGE=there-$id'
+UNIT
+systemctl daemon-reload
+systemctl start "changing-$id.service"
+journalctl --sync
+pid=$(cat "/run/changing-$id")
+found "before-$id" "_PID=$pid" _COMM=bash "_SYSTEMD_UNIT=changing-$id.service"
+found "after-$id" "_PID=$pid" _COMM=journal-files "_SYSTEMD_UNIT=changing-$id.service"
+found "here-$id" _COMM=bash "_SYSTEMD_CGROUP=/system.slice/changing-$id.service" "MESSAGE=here-$id"
+found "there-$id" "_SYSTEMD_CGROUP=$group" "_SYSTEMD_UNIT=other-$id.service"
+systemctl stop "other-$id.service"
+
 # Neither the program nor its group may come from the message itself.
 /usr/lib/epitaph/journal-files say "MESSAGE=forged-$id
 _COMM=other

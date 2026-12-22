@@ -96,7 +96,9 @@ fn check_watches() {
 fn say(packet: &str) {
     let socket = std::os::unix::net::UnixDatagram::unbound().unwrap();
     socket.connect("/run/systemd/journal/socket").unwrap();
-    socket.send(packet.as_bytes()).unwrap();
+    socket
+        .send(format!("{}\n", packet.trim_end()).as_bytes())
+        .unwrap();
     std::thread::sleep(std::time::Duration::from_secs(1));
 }
 

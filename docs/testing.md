@@ -789,7 +789,7 @@ A shell script `userspace/tests/services/<name>.sh` is the test `services::<name
 
 `services::stalled` stops the journal's writer and later kills one with a full queue, while a service prints 40,000 lines. The service has to wait, for at most five seconds at a time, and the manager has to start another service meanwhile. The files then have to say how much was lost, and the next sync has to fail once.
 
-`nixos::journal_sender` writes from a service, from `logger` and from a unit of a user's own manager and has `journalctl` find each entry by its program, command line, slice, cgroup and invocation. `nixos::journal_unit` has `journalctl -u` show what PID 1 says of a unit that starts and fails. `nixos-systemd` expects the same of systemd and journald.
+`nixos::journal_sender` writes from a service, from `logger` and from a unit of a user's own manager and has `journalctl` find each entry by its program, command line, slice, cgroup and invocation. A process that executes another program and one that moves to another unit have to show so in what they say a second later. `nixos::journal_unit` has `journalctl -u` show what PID 1 says of a unit that starts and fails. `nixos-systemd` expects the same of systemd and journald.
 
 `services::tmpfiles_race` runs six `systemd-tmpfiles --create` on one configuration of 1200 directories, FIFOs, links and files at once and checks that all succeed.
 
