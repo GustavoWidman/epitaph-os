@@ -1,0 +1,6 @@
+# A boot that fails before the clock runs says why and resets, as `panic=` asks.
+boot ktest
+kernel epitaph
+options fail_at=platform panic=2
+expect ^Epitaph boot failed: the command line asks for it at platform$\n^Epitaph resets in 2 s$
+reset

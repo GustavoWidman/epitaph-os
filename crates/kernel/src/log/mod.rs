@@ -119,7 +119,7 @@ pub fn init() {
 pub fn say(level: Level, text: fmt::Arguments<'_>) {
     {
         let mut output = console::lock();
-        let now = time::now().as_nanos();
+        let now = time::since_boot();
         LOG.lock().add(Priority::kernel(level), now, text);
         if crate::terminal::console::serial_output() && LEVELS.shows(level) {
             let _ = fmt::write(&mut output, text);
@@ -134,7 +134,7 @@ fn say_for_program(message: &[u8]) {
     let (priority, text) = Priority::of_program(message, LEVELS.of_message());
     {
         let mut output = console::lock();
-        let now = time::now().as_nanos();
+        let now = time::since_boot();
         LOG.lock().add_bytes(priority, now, text);
         if crate::terminal::console::serial_output() && LEVELS.shows(priority.level()) {
             output.write(text.strip_suffix(b"\n").unwrap_or(text));
@@ -148,7 +148,7 @@ fn say_for_program(message: &[u8]) {
 /// log.
 pub(crate) fn note(level: Level, line: &[u8]) {
     if let Some(mut log) = LOG.lock_patiently() {
-        log.add_bytes(Priority::kernel(level), time::now().as_nanos(), line);
+        log.add_bytes(Priority::kernel(level), time::since_boot(), line);
     }
     announce();
 }

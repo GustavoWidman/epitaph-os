@@ -155,7 +155,6 @@ pub fn init() {
     let hz = CurrentArch::clock_hz();
     let nominal = ((u128::from(NANOS_PER_SECOND) << 32) / u128::from(hz)) as u64;
     let boot = CurrentArch::clock_ticks();
-    NOMINAL.store(nominal, Ordering::Relaxed);
     BOOT_TICKS.store(boot, Ordering::Relaxed);
     CURRENT.write(Params {
         base_ticks: boot,
@@ -163,6 +162,8 @@ pub fn init() {
         nanos_per_tick: nominal,
         wall_offset: CurrentArch::rtc_unix_seconds() * NANOS_PER_SECOND,
     });
+    // From here on `runs` says so, and whoever waits for a time gets there.
+    NOMINAL.store(nominal, Ordering::Release);
 }
 
 /// The parameters in force.
@@ -176,9 +177,19 @@ pub fn raw_params() -> (u64, u64) {
     (boot, NOMINAL.load(Ordering::Relaxed))
 }
 
-/// Whether the clock has started; `now` stands still before.
+/// Whether the clock has started. `now` stands still before, and the CPU may
+/// not even have the counter it reads.
 pub fn runs() -> bool {
-    NOMINAL.load(Ordering::Relaxed) != 0
+    NOMINAL.load(Ordering::Acquire) != 0
+}
+
+/// The nanoseconds of [`now`], or 0 if the clock has not started.
+pub fn since_boot() -> u64 {
+    if runs() {
+        now().as_nanos()
+    } else {
+        0
+    }
 }
 
 #[inline]
