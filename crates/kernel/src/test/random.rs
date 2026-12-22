@@ -32,6 +32,8 @@ pub(super) const TESTS: &[Test] = &[
     ("device_answers", device_answers),
     ("interrupts_count", interrupts_count),
     ("before_a_seed", before_a_seed),
+    #[cfg(target_arch = "x86_64")]
+    ("a_copy_of_the_machine", a_copy_of_the_machine),
 ];
 
 /// The first words of vectors 1 and 2 of RFC 8439, appendix A.1, and the
@@ -99,6 +101,25 @@ fn device_answers() -> TestResult {
         }
     }
     Ok(())
+}
+
+/// The machine has QEMU's `vmgenid` device, whose ID makes a key of its own
+/// each time that it is another one.
+#[cfg(target_arch = "x86_64")]
+fn a_copy_of_the_machine() -> TestResult {
+    use crate::arch::x86_64::vmgenid::become_copy;
+    let started = |id| {
+        let before = kernel::generation();
+        check(become_copy([id; 16]), "no vmgenid device")?;
+        // A timer may take a key too, but none of two in a row.
+        Ok::<_, &'static str>(kernel::generation() - before)
+    };
+    check(started(1)? != 0, "a copy goes on with the old key")?;
+    check(
+        started(1)? == 0 || started(1)? == 0,
+        "the same machine takes a key for a copy",
+    )?;
+    check(started(2)? != 0, "the copy of a copy keeps its key")
 }
 
 /// The interrupt is one that the CPU sends itself. One that ends a sleep may

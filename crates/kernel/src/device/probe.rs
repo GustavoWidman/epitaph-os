@@ -106,7 +106,10 @@ pub fn probe() {
     let functions = pci::functions();
     super::add_fixed();
     #[cfg(target_arch = "x86_64")]
-    crate::arch::x86_64::i8042::start();
+    {
+        crate::arch::x86_64::i8042::start();
+        crate::arch::x86_64::vmgenid::start();
+    }
     crate::block::loop_device::init();
     let mut found: Vec<(Arc<Device>, Function)> = Vec::new();
     let mut roots = BTreeMap::new();

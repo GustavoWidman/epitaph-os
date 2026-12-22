@@ -1,9 +1,12 @@
 //! Reads the interrupt controller layout out of the ACPI MADT, the PCI
-//! configuration windows out of the MCFG, and the power-off method out of
-//! the FADT. The firmware keeps its tables in RAM, so they are read through
+//! configuration windows out of the MCFG, the power-off method and the
+//! general-purpose events out of the FADT, and QEMU's generation ID out of
+//! an SSDT. The firmware keeps its tables in RAM, so they are read through
 //! the direct map.
 
 use alloc::vec::Vec;
+
+use ::random::vmgenid;
 
 use crate::{
     mm::{PhysAddr, PAGE_SIZE},
@@ -212,6 +215,44 @@ impl Fadt {
     }
 }
 
+/// The first block of general-purpose events.
+#[derive(Clone, Copy, Debug)]
+pub struct GeneralEvents {
+    /// The ISA line that an event raises.
+    pub line: u8,
+    /// The I/O port of the first status register. As many registers that
+    /// enable the events follow the last one.
+    pub port: u16,
+    pub registers: u16,
+    /// The I/O ports of the registers that enable the fixed events, such as
+    /// the power button, which raise the same line.
+    pub fixed: [Option<u16>; 2],
+}
+
+/// The general-purpose events, if the machine has any behind I/O ports.
+pub fn general_events(rsdp: u64) -> Option<GeneralEvents> {
+    let fadt = find_table(rsdp, b"FACP").ok()?;
+    // The upper half of each block of fixed events enables them.
+    let half = u16::from(fadt.get::<u8>(88)? / 2);
+    let enable = |port: u16| port.checked_add(half);
+    Some(GeneralEvents {
+        line: u8::try_from(fadt.get::<u16>(46)?).ok()?,
+        port: io_port(fadt, 220, 80)?,
+        registers: u16::from(fadt.get::<u8>(92)? / 2),
+        fixed: [(148, 56), (160, 60)]
+            .map(|(extended, legacy)| io_port(fadt, extended, legacy).and_then(enable)),
+    })
+}
+
+/// QEMU's device that tells the copies of a machine apart, if there is one.
+pub fn generation_id(rsdp: u64) -> Option<vmgenid::Device> {
+    tables(rsdp)
+        .ok()?
+        .filter(|&address| Bytes::at(address, 4).slice(0, 4) == b"SSDT")
+        .filter_map(|address| table(address, b"SSDT").ok())
+        .find_map(|ssdt| vmgenid::find(ssdt.slice(SDT_HEADER_LEN, ssdt.len - SDT_HEADER_LEN)))
+}
+
 /// SLP_TYPa and SLP_TYPb of the S5 sleep state, from the DSDT.
 fn soft_off_types(fadt: Bytes) -> Option<(u16, u16)> {
     let dsdt = match fadt.get::<u64>(140) {
@@ -312,9 +353,17 @@ fn aml_integer(aml: &[u8]) -> Option<(u16, &[u8])> {
     }
 }
 
-/// The table with `signature`, found through the XSDT, or the RSDT on ACPI
-/// 1.0 firmware.
+/// The table with `signature`.
 fn find_table(rsdp: u64, signature: &'static [u8; 4]) -> Result<Bytes, AcpiError> {
+    let address = tables(rsdp)?
+        .find(|&address| Bytes::at(address, 4).slice(0, 4) == signature)
+        .ok_or(AcpiError::NoTable(signature))?;
+    table(address, signature)
+}
+
+/// Where the tables are that the XSDT lists, or the RSDT on ACPI 1.0
+/// firmware.
+fn tables(rsdp: u64) -> Result<impl Iterator<Item = u64>, AcpiError> {
     if rsdp == 0 {
         return Err(AcpiError::NoRsdp);
     }
@@ -328,15 +377,12 @@ fn find_table(rsdp: u64, signature: &'static [u8; 4]) -> Result<Bytes, AcpiError
         (u64::from(rsdp.u32(16)), 4)
     };
     let root = table(root, b"XSDT")?;
-    let address = (SDT_HEADER_LEN..root.len)
+    Ok((SDT_HEADER_LEN..root.len)
         .step_by(entry_len)
-        .map(|offset| match entry_len {
+        .map(move |offset| match entry_len {
             8 => root.u64(offset),
             _ => u64::from(root.u32(offset)),
-        })
-        .find(|&address| Bytes::at(address, 4).slice(0, 4) == signature)
-        .ok_or(AcpiError::NoTable(signature))?;
-    table(address, signature)
+        }))
 }
 
 /// Checks the header of the table at `address`. `signature` names the

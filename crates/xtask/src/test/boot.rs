@@ -216,6 +216,10 @@ impl Session {
         if image == Image::Ktest {
             disks = null_drive_args(boot.target);
             disks.extend(RNG_ARGS.map(str::to_string));
+            // The `virt` machine of aarch64 has none.
+            if boot.target == crate::platform::Target::X86_64 {
+                disks.extend(["-device", "vmgenid,guid=auto"].map(str::to_string));
+            }
         }
         if image == Image::Services
             && boot

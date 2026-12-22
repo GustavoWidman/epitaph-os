@@ -13,6 +13,7 @@ mod blake2s;
 pub mod chacha;
 mod generator;
 mod pool;
+pub mod vmgenid;
 
 pub use blake2s::Blake2s;
 pub use generator::{Generator, Key, BATCH};

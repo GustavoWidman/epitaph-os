@@ -162,6 +162,16 @@ pub fn reseed() {
     vdso::set_random_generation(generation);
 }
 
+/// The virtual machine runs as a copy that `id` tells from all the others,
+/// with the pool and the keys that each of them has.
+pub fn on_copy(id: &[u8]) {
+    mix(id);
+    if seeded() {
+        reseed();
+        crate::log!(Notice, "Epitaph random reseeded in a copy of the machine");
+    }
+}
+
 /// A seed from the pool and from what the CPU's generator says now.
 fn extract() -> [u8; 32] {
     let mut fresh = [0; 32];
