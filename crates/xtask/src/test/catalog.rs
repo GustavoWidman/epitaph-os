@@ -501,7 +501,14 @@ impl Image {
                 ("test-firewall-conflict.nft", "create table inet conflict\ncreate table inet conflict\n".into()),
                 ("test-users-invalid.json", r#"{"users":false}"#.into()),
                 ("test-users-fallback.sh", include_str!("../../../../tests/nixos/users-fallback.sh").into()),
-                ("test-run", "firewall_fallback /bin/sh /tests/firewall.sh fallback\nusers_fallback /bin/sh /etc/test-users-fallback.sh\n".into()),
+                ("test-homes-stuck", String::new()),
+                ("test-home-fallback.sh", include_str!("../../../../tests/nixos/home-fallback.sh").into()),
+                (
+                    "test-run",
+                    "firewall_fallback /bin/sh /tests/firewall.sh fallback\n\
+                     users_fallback /bin/sh /etc/test-users-fallback.sh\n\
+                     home_fallback /bin/sh /etc/test-home-fallback.sh\n".into(),
+                ),
             ],
             Self::Bench | Self::Net | Self::E1000e | Self::Igb | Self::UsbNet => {
                 let mut scripts: Vec<&str> = expected
@@ -661,6 +668,7 @@ impl Image {
             Self::NixosFallback => vec![
                 "nixos::firewall_fallback".into(),
                 "nixos::users_fallback".into(),
+                "nixos::home_fallback".into(),
             ],
             Self::UsbNet => vec!["usbnet::traffic".into(), "usbnet::unplug".into()],
             Self::Pressure => [PRESSURE_TEST, LOOP_TEST, OUT_OF_MEMORY_TEST]

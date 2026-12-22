@@ -101,6 +101,16 @@ pub(super) fn activate(problems: &mut Vec<String>) -> io::Result<Option<Pending>
     let (tmpfiles, sysctl, timing) = match apply(&system, digest, &mut plan, &mut secrets, problems)
     {
         Ok(()) => {
+            #[cfg(feature = "activation-test")]
+            if Path::new("/etc/test-homes-stuck").exists() {
+                // Opening it waits for a writer, and none comes.
+                let fifo = c"/run/test-homes-stuck";
+                // SAFETY: the path is a constant that ends in a zero byte.
+                sys::check(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) })?;
+                for home in &mut plan.homes {
+                    home.plan = "/run/test-homes-stuck".into();
+                }
+            }
             let start = Instant::now();
             homes = activation::home::install(plan.homes, problems);
             let elapsed = start.elapsed();

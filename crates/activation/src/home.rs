@@ -32,7 +32,8 @@ pub struct Home {
     gid: u32,
     #[serde(default)]
     groups: String,
-    plan: String,
+    /// The file that tells the helper what to do.
+    pub plan: String,
     pending: String,
 }
 
