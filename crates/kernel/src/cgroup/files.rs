@@ -70,6 +70,10 @@ pub fn inode_number(group: Id) -> u64 {
     group * INO_STRIDE
 }
 
+fn file_number(group: Id, file: File) -> u64 {
+    inode_number(group) + file as u64 + 1
+}
+
 struct Filesystem {
     dev: Dev,
     root: Arc<Dir>,
@@ -214,25 +218,19 @@ pub struct Dir {
     xattrs: IrqSpinLock<Xattrs>,
     /// How many groups are directly below.
     children: AtomicU32,
-    /// Every file a group can have, in the order of [`File`].
-    files: Vec<Arc<Node>>,
+    /// Whose its files are at first.
+    owner: Owner,
+    /// Those of its files that somebody looked for, see [`Dir::file`].
+    files: IrqSpinLock<Vec<Arc<Node>>>,
 }
+
+/// A user and a group.
+type Owner = (u32, u32);
 
 impl Dir {
     /// The directory of group `id` in that of `above`, whose files belong to
     /// `uid` and `gid` as it does.
     pub fn new(id: Id, perm: u32, uid: u32, gid: u32, above: Option<&Dir>) -> Arc<Dir> {
-        let node = |file: File| {
-            Arc::new_cyclic(|this| Node {
-                group: id,
-                file,
-                attributes: Attributes::new(file.mode(), uid, gid),
-                xattrs: IrqSpinLock::new(Xattrs::new()),
-                changes: AtomicU64::new(1),
-                head: Head::new(),
-                this: this.clone(),
-            })
-        };
         let above = above.filter(|above| above.id != ROOT);
         let cpu = sched::Group::new(id, above.map(|above| above.cpu.clone()));
         let pressure = sched::pressure::kept().then(|| {
@@ -251,7 +249,8 @@ impl Dir {
             attributes: Attributes::new(perm, uid, gid),
             xattrs: IrqSpinLock::new(Xattrs::new()),
             children: AtomicU32::new(0),
-            files: File::all().map(node).collect(),
+            owner: (uid, gid),
+            files: IrqSpinLock::new(Vec::new()),
         })
     }
 
@@ -289,8 +288,26 @@ impl Dir {
         }
     }
 
-    fn file(&self, file: File) -> &Arc<Node> {
-        &self.files[file as usize]
+    /// The file `file` of the group. It is made for whoever looks for it
+    /// first, and is the same one for as long as the directory is there. Most
+    /// files of most groups are never looked for.
+    fn file(&self, file: File) -> Arc<Node> {
+        if let Some(node) = self.made(file) {
+            return node;
+        }
+        let node = Node::new(self.id, file, self.owner);
+        let mut files = self.files.lock();
+        if let Some(earlier) = files.iter().find(|node| node.file == file) {
+            return earlier.clone();
+        }
+        files.push(node.clone());
+        node
+    }
+
+    /// [`Dir::file`], if somebody looked for it.
+    fn made(&self, file: File) -> Option<Arc<Node>> {
+        let files = self.files.lock();
+        files.iter().find(|node| node.file == file).cloned()
     }
 
     /// Whether whoever has `cred` may move processes through the group.
@@ -301,11 +318,19 @@ impl Dir {
     /// Gives the files of `controllers`, which the group comes to have, to
     /// whoever has `cred`.
     pub fn enabled(&self, controllers: Controllers, cred: &Cred) {
-        for node in &self.files {
-            let controller = node.file.controller();
-            if !controller.is_empty() && controllers.contains(controller) {
-                let mode = node.file.mode();
-                node.attributes.reset(mode, cred.fsuid, cred.fsgid);
+        let owner = (cred.fsuid, cred.fsgid);
+        for file in File::all() {
+            let controller = file.controller();
+            if controller.is_empty() || !controllers.contains(controller) {
+                continue;
+            }
+            // One that nobody looked for is made as `self.owner`'s.
+            let node = match owner == self.owner {
+                true => self.made(file),
+                false => Some(self.file(file)),
+            };
+            if let Some(node) = node {
+                node.attributes.reset(file.mode(), owner.0, owner.1);
                 *node.xattrs.lock() = Xattrs::new();
             }
         }
@@ -313,11 +338,15 @@ impl Dir {
 
     /// Tells whoever waits on `file` that it says something else.
     pub fn changed(&self, file: File) {
-        let node = self.file(file);
-        node.changes.fetch_add(1, Ordering::Release);
-        node.head.notify(PollEvents::PRI | PollEvents::ERR);
+        let node = self.made(file);
+        if let Some(node) = &node {
+            node.changes.fetch_add(1, Ordering::Release);
+            node.head.notify(PollEvents::PRI | PollEvents::ERR);
+        }
         inotify::entry(self, WatchMask::IN_MODIFY, file.name().as_bytes());
-        inotify::inode(&**node, WatchMask::IN_MODIFY);
+        if let Some(node) = &node {
+            inotify::inode(&**node, WatchMask::IN_MODIFY);
+        }
     }
 }
 
@@ -356,7 +385,7 @@ impl Inode for Dir {
         let file = File::named(name);
         with_tree(|tree| {
             if let Some(file) = file.filter(|&file| self.visible(file) && tree.has(self.id, file)) {
-                return Ok(self.file(file).clone() as Arc<dyn Inode>);
+                return Ok(self.file(file) as Arc<dyn Inode>);
             }
             let child = tree.child(self.id, name).ok_or(Errno::ENOENT)?;
             Ok(child as Arc<dyn Inode>)
@@ -435,10 +464,8 @@ impl Inode for Dir {
     /// `INO_STRIDE + id` after group `id`.
     fn readdir(&self, cookie: u64, emit: &mut dyn FnMut(DirEntry<'_>) -> bool) -> Result<()> {
         let (files, children) = with_tree(|tree| {
-            let files: Vec<&Arc<Node>> = self
-                .files
-                .iter()
-                .filter(|node| self.visible(node.file) && tree.has(self.id, node.file))
+            let files: Vec<File> = File::all()
+                .filter(|&file| self.visible(file) && tree.has(self.id, file))
                 .collect();
             let children: BTreeMap<Id, Vec<u8>> = tree
                 .children(self.id)
@@ -447,12 +474,12 @@ impl Inode for Dir {
                 .collect();
             (files, children)
         });
-        for node in files {
-            let number = node.file as u64;
+        for file in files {
+            let number = file as u64;
             let entry = DirEntry {
-                ino: node.ino(),
+                ino: file_number(self.id, file),
                 file_type: FileType::Regular,
-                name: node.file.name().as_bytes(),
+                name: file.name().as_bytes(),
                 next: number + 1,
             };
             if number >= cookie && !emit(entry) {
@@ -513,8 +540,16 @@ struct Node {
 }
 
 impl Node {
-    fn ino(&self) -> u64 {
-        inode_number(self.group) + self.file as u64 + 1
+    fn new(group: Id, file: File, (uid, gid): Owner) -> Arc<Node> {
+        Arc::new_cyclic(|this| Node {
+            group,
+            file,
+            attributes: Attributes::new(file.mode(), uid, gid),
+            xattrs: IrqSpinLock::new(Xattrs::new()),
+            changes: AtomicU64::new(1),
+            head: Head::new(),
+            this: this.clone(),
+        })
     }
 }
 
@@ -524,8 +559,11 @@ impl Inode for Node {
     }
 
     fn metadata(&self) -> Metadata {
-        self.attributes
-            .metadata(self.ino(), FileType::Regular, Dev::default())
+        self.attributes.metadata(
+            file_number(self.group, self.file),
+            FileType::Regular,
+            Dev::default(),
+        )
     }
 
     /// Takes the truncation of an opening to write, which changes nothing.
