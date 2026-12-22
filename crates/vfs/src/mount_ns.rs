@@ -613,6 +613,21 @@ impl MountNs {
         Ok(())
     }
 
+    /// Whether the mount whose root is `at` may get the flags that `change`
+    /// gives for those there are: `EPERM` if one is locked.
+    pub fn may_set_flags(
+        &self,
+        at: &Path,
+        change: impl Fn(MountFlags) -> MountFlags,
+    ) -> Result<()> {
+        let _tree = tree();
+        self.check_changeable(at)?;
+        match at.mount.may_set_flags(change(at.mount.flags())) {
+            true => Ok(()),
+            false => Err(Errno::EPERM),
+        }
+    }
+
     /// Changes what the mount whose root is `at`, and with `recursive` those
     /// on it, do not let their files do: `change` gives the flags for those
     /// there are. With `owners` it makes them ID-mapped mounts of that user

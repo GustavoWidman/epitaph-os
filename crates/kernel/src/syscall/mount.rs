@@ -192,6 +192,8 @@ fn remount(mounts: &MountNs, at: &Path, flags: u64, options: &[u8]) -> Result<()
         if !at.is_mount_root() {
             return Err(Errno::EINVAL);
         }
+        // Before the filesystem changes, which nothing takes back.
+        mounts.may_set_flags(at, change)?;
         reconfigure(at, options, Some(flags & MS_RDONLY != 0))?;
     }
     mounts.set_flags(at, false, None, change)
