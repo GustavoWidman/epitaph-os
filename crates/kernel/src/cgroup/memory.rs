@@ -756,11 +756,19 @@ pub fn wait_for_some(holds: Holds) -> Waited {
 
 /// Waits a little for the machine to have memory again, in a thread that may
 /// hold something that a process needs to end: not past `until`, which the
-/// first wait sets to [`PATIENCE`] from then. `false` if that is over.
+/// first wait sets to [`PATIENCE`] from then. `false` if that is over. A
+/// thread of the kernel waits as well: what could go may just have been in
+/// the hands of another.
 pub fn wait_a_little(until: &mut Option<Instant>) -> bool {
     let now = time::now();
     now < *until.get_or_insert(now + PATIENCE)
-        && sched::with_current(|task| task.user().is_some_and(|me| rest(me, SOON)))
+        && sched::with_current(|task| match task.user() {
+            Some(thread) => rest(thread, SOON),
+            None => {
+                sched::sleep(SOON);
+                true
+            }
+        })
 }
 
 /// How long such a thread goes on waiting.
