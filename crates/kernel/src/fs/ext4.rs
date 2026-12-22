@@ -703,7 +703,18 @@ impl Shared {
     /// freed.
     fn any_doomed(&self) -> bool {
         let orphans = self.orphans.lock();
-        first_doomed(&orphans, &self.nodes.lock(), &self.dirty.lock(), 0).is_some()
+        first_doomed(&orphans, &self.nodes.lock(), &self.dirty.lock(), ..).is_some()
+    }
+
+    /// [`Shared::any_doomed`], of the files `inos`.
+    fn any_doomed_of(&self, inos: &[u32]) -> bool {
+        let orphans = self.orphans.lock();
+        if orphans.is_empty() {
+            return false;
+        }
+        let (nodes, dirty) = (self.nodes.lock(), self.dirty.lock());
+        inos.iter()
+            .any(|&ino| first_doomed(&orphans, &nodes, &dirty, ino..=ino).is_some())
     }
 
     /// Writes the blocks the log holds to their places when the log lacks
@@ -1036,7 +1047,7 @@ impl Shared {
         let mut orphans = self.orphans.lock();
         let mut nodes = self.nodes.lock();
         let mut dirty = self.dirty.lock();
-        let ino = first_doomed(&orphans, &nodes, &dirty, from)?;
+        let ino = first_doomed(&orphans, &nodes, &dirty, from..)?;
         orphans.remove(&ino);
         dirty.remove(&ino);
         nodes.remove(&ino)
@@ -1265,15 +1276,15 @@ impl Drop for Wave<'_> {
     }
 }
 
-/// The first of `orphans` from inode `from` on that has no links and that
-/// nothing holds out of the tables `nodes` and `dirty`.
+/// The first of `orphans` in `range` that has no links and that nothing holds
+/// out of the tables `nodes` and `dirty`.
 fn first_doomed(
     orphans: &BTreeSet<u32>,
     nodes: &BTreeMap<u32, Arc<Node>>,
     dirty: &BTreeMap<u32, Arc<Node>>,
-    from: u32,
+    range: impl RangeBounds<u32>,
 ) -> Option<u32> {
-    orphans.range(from..).copied().find(|ino| {
+    orphans.range(range).copied().find(|ino| {
         nodes
             .get(ino)
             .is_some_and(|node| node.raw.lock().links == 0 && !is_held(node, dirty))
@@ -1458,8 +1469,9 @@ pub fn write_back_of(account: Option<&Account>) {
         };
         // An error is the file's next `fsync`'s to tell.
         let _ = shared.write_back_files(&dirty);
-        // It leaves out a file that a commit frees with its pages.
-        if shared.any_doomed() {
+        // It leaves out a file that a commit frees with its pages. Removed
+        // files without a page of `account` are not worth a commit here.
+        if shared.any_doomed_of(&dirty) {
             let _ = shared.commit();
         }
     }
