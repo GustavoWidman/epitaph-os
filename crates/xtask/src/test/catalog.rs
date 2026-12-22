@@ -714,7 +714,7 @@ const DEVICE_TESTS: [&str; 11] = [
 /// The files of the disk suite that ask nothing of ext4 in particular. The
 /// rest look at its image, its journal, its preallocated blocks, how it
 /// counts the links of directories, or its devices.
-const CAIRN_TESTS: [&str; 42] = [
+const CAIRN_TESTS: [&str; 43] = [
     "access_lists_on_ext4",
     "access_times",
     "big_dir.sh",
@@ -725,6 +725,7 @@ const CAIRN_TESTS: [&str; 42] = [
     "direct_io",
     "fault_ahead",
     "file_ends",
+    "fitrim",
     "fresh_code_on_ext4",
     "full_disk",
     "futex_file",
@@ -878,11 +879,12 @@ impl Workload {
 }
 
 /// The crash tests on Cairn, workload and seeds, with Epitaph on both sides.
-const CAIRN_CRASHES: [(Workload, u64); 4] = [
+const CAIRN_CRASHES: [(Workload, u64); 5] = [
     (Workload::Mixed, 3),
     (Workload::Journal, 2),
     (Workload::Datasync, 2),
     (Workload::CopyUp, 1),
+    (Workload::Trim, 2),
 ];
 
 /// The crash tests of each kernel pair, workload and disk, by seed: each

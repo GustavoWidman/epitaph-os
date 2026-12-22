@@ -1,5 +1,6 @@
 //! `FITRIM` on the root: who may call it and with what, that the blocks of
-//! a removed file read as zeros on the disk afterwards, that a second trim
+//! a removed file read as zeros on the disk afterwards, on a filesystem that
+//! tells which they were, that a second trim
 //! leaves alone what the first one did, and that files written meanwhile
 //! keep their contents. A disk that discards nothing fails with
 //! `EOPNOTSUPP`, as a USB one does.
@@ -16,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use cases::fail;
 use disk::device::{self, Aligned, O_DIRECT};
+use disk::is_on_cairn;
 use disk::written::{must, Rng};
 
 const FITRIM: c_ulong = 0xc018_5879;
@@ -104,7 +106,8 @@ fn arguments(root: &File) {
 }
 
 /// Where the first extents of `file` are on the filesystem's device, as
-/// `(offset in the file, offset on the device, length)`.
+/// `(offset in the file, offset on the device, length)`. A Cairn volume does
+/// not tell.
 fn extents(file: &File) -> Vec<(u64, u64, u64)> {
     let mut map = [0u64; 4 + 7 * EXTENTS];
     map[1] = u64::MAX;
@@ -112,7 +115,11 @@ fn extents(file: &File) -> Vec<(u64, u64, u64)> {
     map[3] = EXTENTS as u64;
     // SAFETY: the buffer has room for the extents it says it has.
     if unsafe { ioctl(file.as_raw_fd(), FIEMAP, map.as_mut_ptr()) } != 0 {
-        fail(format!("FIEMAP: {}", io::Error::last_os_error()));
+        let error = io::Error::last_os_error();
+        if is_on_cairn() && error.raw_os_error() == Some(EOPNOTSUPP) {
+            return Vec::new();
+        }
+        fail(format!("FIEMAP: {error}"));
     }
     let count = (map[2] >> 32) as usize;
     let found = map[4..].as_chunks::<7>().0.iter().take(count);
