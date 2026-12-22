@@ -25,7 +25,7 @@ Then run `nixos-rebuild switch` or `boot`, and restart. The first boot of Epitap
 - `boot.epitaph.configuration` is NixOS configuration for the machine on Epitaph alone.
 - `boot.epitaph.journal`, on by default, keeps Epitaph's journal in the files that NixOS writes too.
 - `boot.epitaph.confirm` has shell commands that say whether a boot is good. They run after `multi-user.target`, again and again until they succeed. A boot that ended in rescue or emergency mode, or whose `local-fs.target` or `multi-user.target` is not active, is never confirmed, whatever they say. The module's own wait for `network-online.target` and, if OpenSSH is enabled, for its greeting at an address of the machine. That says nothing about the firewall, the keys or the way to the machine, so a machine that nobody can walk to should also check something that needs them, such as a connection to another machine. A definition adds commands after those. One with `lib.mkForce` replaces them.
-- `boot.epitaph.deadline` is how many seconds a boot has to get there, 300 by default.
+- `boot.epitaph.deadline` is after how many seconds the kernel resets a machine that did not get there, 300 by default. The service manager restarts it in order before that, by a third of the time and at most 90 seconds, so by default a boot has 210 seconds to be confirmed.
 - `boot.epitaph.watchdog` is how many seconds after a hang of the kernel or of the service manager a confirmed machine resets, 300 by default. `null` turns that off. A change takes effect at the next start of Epitaph.
 
 ## Requirements
@@ -109,7 +109,7 @@ firmware:   counts boots
 
 How long the machine is away after a failed boot is a sum:
 
-- The reset. A panic takes five seconds. A service manager that runs restarts the machine in order before the deadline. Anything else takes until `boot.epitaph.deadline`, counted from the start of the kernel.
+- The reset. A panic takes five seconds. A service manager that runs restarts the machine in order after two thirds of `boot.epitaph.deadline`, or 90 seconds before it if that is later. Anything else takes until the deadline itself. Both count from the start of the kernel.
 - The firmware and the menu of systemd-boot, as at every start.
 - The boot of NixOS until the network is up and OpenSSH listens.
 
