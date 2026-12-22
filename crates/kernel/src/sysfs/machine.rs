@@ -9,7 +9,7 @@ use alloc::{
 
 use ::uevent::{Event, Request};
 use errata::leaks::Leak;
-use vfs::Result;
+use vfs::{Dev, Result};
 
 use super::{
     device::list,
@@ -417,7 +417,8 @@ fn drivers(bus: &str) -> Vec<String> {
 }
 
 /// The links in the directory `at`, each with the path of what it leads to.
-pub fn links(at: &str, net: &Net) -> Vec<(String, String)> {
+/// Those to devices are only the ones called `wanted`, if that is given.
+pub fn links(at: &str, wanted: Option<&str>, net: &Net) -> Vec<(String, String)> {
     let (first, rest) = at.split_once('/').unwrap_or((at, ""));
     if !matches!(first, "block" | "bus" | "class" | "dev") {
         return Vec::new();
@@ -426,6 +427,11 @@ pub fn links(at: &str, net: &Net) -> Vec<(String, String)> {
     let mut links = Vec::new();
     let mut add = |name: String, path: &str| links.push((name, path.to_string()));
     let (place, inner) = rest.split_once('/').unwrap_or((rest, ""));
+    let number = |wanted: &str| {
+        let (major, minor) = wanted.split_once(':')?;
+        Some(Dev::new(major.parse().ok()?, minor.parse().ok()?))
+    };
+    let number = wanted.map(number);
     for device in &devices {
         let there = match first {
             "block" => matches!(&device.what, What::Block(block) if block.partition.is_none()),
@@ -433,7 +439,8 @@ pub fn links(at: &str, net: &Net) -> Vec<(String, String)> {
                 let Some((dev, ..)) = device.node() else {
                     continue;
                 };
-                if place == kind_of(&device.what) {
+                let is_wanted = number.is_none_or(|number| number == Some(dev));
+                if is_wanted && place == kind_of(&device.what) {
                     add(format!("{}:{}", dev.major, dev.minor), &device.path);
                 }
                 continue;
@@ -445,7 +452,7 @@ pub fn links(at: &str, net: &Net) -> Vec<(String, String)> {
                 wanted && device.is_of("bus", place)
             }
         };
-        if there {
+        if there && wanted.is_none_or(|wanted| wanted == device.name) {
             add(device.name.clone(), &device.path);
         }
     }
