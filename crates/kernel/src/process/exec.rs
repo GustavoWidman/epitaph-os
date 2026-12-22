@@ -47,7 +47,7 @@ pub fn execve(
     let Program {
         image,
         randomized,
-        executed: Executed { cred, secure },
+        executed: Executed { cred, secure, .. },
         seal,
         readable,
         comm,
@@ -367,7 +367,8 @@ fn load<'a>(
 
 /// The credentials `thread`, which has `cred`, runs the program in `file`
 /// with. A mount with `nosuid` gives its programs none of their own. The seal
-/// is for a file that has some, and sees to it that the answer holds.
+/// is for a program that gains some, by its file or as root's, and sees to it
+/// that the answer holds.
 fn file_credentials<'a>(
     thread: &'a Thread,
     cred: &Cred,
@@ -380,7 +381,6 @@ fn file_credentials<'a>(
     let location = &*file.running;
     let privileged = location.inode().privileged();
     let mounts = &thread.namespaces().mounts;
-    let mut seal = None;
     if privileged && may_give_privileges(location, cred, mounts) {
         let meta = location.metadata();
         // Without the group's execute bit, set-group-ID means something else.
@@ -399,12 +399,16 @@ fn file_credentials<'a>(
                 Some(FileCaps { root, ..caps })
             })
             .filter(|caps| caps.holds_in(&cred.user_ns));
-        let own = thread.process().pid();
-        program.shared_fs = shares_fs_with(thread, |process| process.pid() != own);
-        seal = Some(thread.trace().seal());
-        program.traced = thread.trace().is_held_by_unprivileged();
     }
-    Ok((cred.exec(&program)?, seal))
+    let executed = cred.exec(&program)?;
+    if !executed.gains {
+        return Ok((executed, None));
+    }
+    let own = thread.process().pid();
+    program.shared_fs = shares_fs_with(thread, |process| process.pid() != own);
+    let seal = thread.trace().seal();
+    program.traced = thread.trace().is_held_by_unprivileged();
+    Ok((cred.exec(&program)?, Some(seal)))
 }
 
 /// Whether another thread, of any process, shares `thread`'s root and

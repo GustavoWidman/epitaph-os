@@ -28,6 +28,10 @@ pub struct Executed {
     /// The program gained privileges its caller must not steer, which
     /// `AT_SECURE` tells it.
     pub secure: bool,
+    /// The file and the user it runs as give the program an id or a
+    /// capability that its caller does not have, unless something in the way
+    /// it is run keeps that back.
+    pub gains: bool,
 }
 
 impl Cred {
@@ -78,8 +82,9 @@ impl Cred {
 
         let changed = new.euid != self.euid || !self.in_group(new.egid);
         let gained = !new.permitted.is_subset(self.permitted);
+        let gains = changed || gained;
         let steered = file.no_new_privs || file.shared_fs || file.traced;
-        if (changed || gained) && steered {
+        if gains && steered {
             if file.no_new_privs || !self.effective.has(Capability::Setuid) {
                 new.euid = self.uid;
                 new.egid = self.gid;
@@ -108,6 +113,10 @@ impl Cred {
             || new.euid != self.uid
             || new.egid != self.gid
             || !is_root && (effective || grew);
-        Ok(Executed { cred: new, secure })
+        Ok(Executed {
+            cred: new,
+            secure,
+            gains,
+        })
     }
 }
