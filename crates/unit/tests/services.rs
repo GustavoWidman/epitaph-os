@@ -999,6 +999,19 @@ fn kill_mode_chooses_who_is_signalled() {
 }
 
 #[test]
+fn every_kill_mode_ends_the_command_that_runs_beside_the_main_process() {
+    for mode in ["process", "mixed", "control-group"] {
+        let mut world = started(&format!(
+            "ExecStart=/daemon\nExecStartPost=/daemon post\nKillMode={mode}"
+        ));
+        assert_eq!(world.running("a.service").len(), 2, "{mode}");
+        world.stop("a.service");
+        assert!(world.running("a.service").is_empty(), "{mode}");
+        assert_eq!(world.state("a.service"), "inactive (dead)", "{mode}");
+    }
+}
+
+#[test]
 fn mixed_ends_the_others_without_asking() {
     let mut world = world(
         "Type=forking\nPIDFile=/run/a.pid\nExecStart=/fork\nExecStartPost=/fork\nKillMode=mixed",
