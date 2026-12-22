@@ -39,6 +39,9 @@ pub const SECTOR: usize = 512;
 const SECTORS: u32 = (BLOCK / SECTOR) as u32;
 const LOG_START: u64 = 2 * SECTORS as u64;
 const LOG: u32 = 65536 * SECTORS;
+/// How much of the log changes may take before a checkpoint, in bytes: a
+/// third.
+pub const MOST_LOGGED: usize = LOG as usize / 3 * SECTOR;
 const BASE: u32 = 2 + LOG / SECTORS;
 /// Bytes of the name of a volume.
 pub const LABEL: usize = 64;
@@ -957,7 +960,7 @@ impl<D: Device> Volume<D> {
             return Err(err);
         }
         self.commit(|fs| fs.apply(changes, false))?;
-        if self.used + self.pending.size().div_ceil(SECTOR) as u32 >= LOG / 3 {
+        if self.logged() >= MOST_LOGGED {
             self.checkpoint()?;
         }
         Ok(())
@@ -1084,6 +1087,17 @@ impl<D: Device> Volume<D> {
     /// Bytes that the next checkpoint has to send to blocks of files.
     pub fn unsent(&self) -> usize {
         self.pages.waiting() * BLOCK
+    }
+
+    /// Bytes of the log that the changes since the last checkpoint take, with
+    /// those that are not there yet. At [`MOST_LOGGED`] the volume takes a
+    /// checkpoint by itself, in the middle of whatever change comes to it.
+    pub fn logged(&self) -> usize {
+        let pending = match self.pending.items.is_empty() {
+            true => 0,
+            false => self.pending.size().next_multiple_of(SECTOR),
+        };
+        self.used as usize * SECTOR + pending
     }
 
     /// Whether some of them wait for the log, by a call of [`log`](Self::log)
