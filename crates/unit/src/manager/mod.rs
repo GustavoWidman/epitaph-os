@@ -1489,6 +1489,7 @@ impl<F: Files> Manager<F> {
         let mut managed_oom = Vec::new();
         let mut slice_filter_changed = false;
         let mut read_mounts = false;
+        let mut waits = Vec::new();
         let units = self.units.ids();
         for &unit in &units {
             if self.find(self.name_of(unit)) != Some(unit) {
@@ -1522,6 +1523,12 @@ impl<F: Files> Manager<F> {
                         let of = socket::commands_of;
                         state.runs.keep(|phase| of(old, phase) == of(new, phase));
                     }
+                    (State::Timer(_), Body::Timer(old), Body::Timer(new)) if old != new => {
+                        waits.push(unit);
+                    }
+                    (State::Path(_), Body::Path(old), Body::Path(new)) if old != new => {
+                        waits.push(unit);
+                    }
                     _ => {}
                 }
                 entry.unit = fresh;
@@ -1550,6 +1557,9 @@ impl<F: Files> Manager<F> {
         self.link_new();
         for &unit in &units {
             self.order_target(unit);
+        }
+        for unit in waits {
+            self.wait_anew(unit);
         }
         // One whose files are gone stays only while something counts on it,
         // as one that was only looked at does. What counted on it may not say
