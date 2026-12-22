@@ -297,11 +297,17 @@ impl Segments {
     }
 
     pub fn usage(&self) -> Usage {
-        let table = self.table.lock();
-        let resident = table.ids.iter().map(|(_, _, it)| it.resident());
+        let (segments, pages): (Vec<Segment>, u64) = {
+            let table = self.table.lock();
+            let each = table.ids.iter().map(|(_, _, it)| it.clone());
+            (each.collect(), table.pages)
+        };
+        // A look at the memory of a segment takes a lock that masks no
+        // interrupts, and may wait for one who adds a page to it.
+        let resident = segments.iter().map(Segment::resident);
         Usage {
-            segments: table.ids.len(),
-            pages: table.pages,
+            segments: segments.len(),
+            pages,
             resident_pages: resident.sum::<u64>() / PAGE_SIZE as u64,
         }
     }
