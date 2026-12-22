@@ -1320,6 +1320,9 @@ pub enum Shown {
     Device,
 }
 
+/// Calls something with other credentials in place of the calling thread's.
+pub type InNameOf = fn(&Arc<Cred>, &mut dyn FnMut());
+
 /// What `statfs` reports about a filesystem that keeps its own counts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FsStats {
@@ -1530,6 +1533,20 @@ pub trait FileSystem: Send + Sync {
     /// have.
     fn reconfigure(&self, _options: &[u8], _cred: &Cred) -> Result<()> {
         Ok(())
+    }
+
+    /// How to call into the filesystem for somebody else than the calling
+    /// thread, if it tells anybody who that is. `None` for one that goes by
+    /// what it is passed, as most do.
+    fn in_name_of(&self) -> Option<InNameOf> {
+        None
+    }
+
+    /// Makes `call`, which goes to where the contents of a file are, as the
+    /// filesystem itself would: one that is above others uses those in the
+    /// name of who mounted it.
+    fn as_itself(&self, call: &mut dyn FnMut()) {
+        call();
     }
 
     /// The last mount of the filesystem went away: nothing reaches it

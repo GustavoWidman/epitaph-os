@@ -119,19 +119,28 @@ impl Slot {
         }
     }
 
-    /// Acts with `cred` until [`Slot::give_back`].
-    fn borrow(&self, cred: Arc<Cred>) {
+    /// Acts with `cred` until [`Slot::give_back`], which takes what this
+    /// returns: those it acted with, if they were borrowed too.
+    #[must_use]
+    fn borrow(&self, cred: Arc<Cred>) -> Option<Arc<Cred>> {
         let mut held = self.held.lock();
-        debug_assert!(held.own.is_none(), "credentials borrowed over others");
-        held.own = Some(self.act(&mut held, cred));
+        let before = self.act(&mut held, cred);
+        match held.own {
+            None => {
+                held.own = Some(before);
+                None
+            }
+            Some(_) => Some(before),
+        }
     }
 
-    /// Acts with its own again, and returns those it borrowed.
+    /// Acts as `before` again, or with its own, and returns those it borrowed
+    /// last.
     #[must_use]
-    fn give_back(&self) -> Arc<Cred> {
+    fn give_back(&self, before: Option<Arc<Cred>>) -> Arc<Cred> {
         let mut held = self.held.lock();
-        let own = held.own.take().expect("borrowed credentials");
-        self.act(&mut held, own)
+        let with = before.or_else(|| held.own.take());
+        self.act(&mut held, with.expect("borrowed credentials"))
     }
 
     fn act(&self, held: &mut Held, with: Arc<Cred>) -> Arc<Cred> {
@@ -257,10 +266,17 @@ pub fn acting_as<T>(cred: Option<&Arc<Cred>>, call: impl FnOnce() -> T) -> T {
     };
     let current = current();
     let slot = &current.thread().cred;
-    slot.borrow(cred.clone());
+    let before = slot.borrow(cred.clone());
     let result = call();
-    drop(slot.give_back());
+    drop(slot.give_back(before));
     result
+}
+
+/// [`acting_as`] for a filesystem that is above others. A thread of the kernel
+/// has no credentials, and stays the kernel to whoever asks.
+pub fn in_name_of(cred: &Arc<Cred>, call: &mut dyn FnMut()) {
+    let has_some = crate::sched::current().user().is_some();
+    acting_as(has_some.then_some(cred), call);
 }
 
 impl Current {

@@ -33,7 +33,7 @@ use ::fuse::{
 use abi::Errno;
 use buffer::Bytes;
 use cred::Cred;
-use vfs::{Dev, FileSystem, FsStats, Inode, NameLock, PollEvents, PAGE_SIZE};
+use vfs::{Dev, FileSystem, FsStats, InNameOf, Inode, NameLock, PollEvents, PAGE_SIZE};
 
 pub use self::device::{Device, DEV};
 use self::{
@@ -341,6 +341,11 @@ impl FileSystem for FuseFs {
             name_max: u64::from(stats.namelen),
             fsid: [0; 2],
         }))
+    }
+
+    /// The server hears whose request it is.
+    fn in_name_of(&self) -> Option<InNameOf> {
+        Some(process::in_name_of)
     }
 
     fn give_up(&self) {

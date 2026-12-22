@@ -16,8 +16,8 @@ use abi::FallocFlags;
 use spin::{Mutex, RwLock};
 use vfs::{
     ahead::Nearby, Access, Acl, AclKind, Arrival, Cached, Change, Dev, DirEntry, DirectIo, Errno,
-    FileType, FileUsage, Inode, Known, Metadata, NewNode, Page, RenameMode, Result, SetAttr,
-    SleepyMutex, Tag, Told, Watcher, WriteAt, S_ISGID,
+    FileType, FileUsage, Inode, Known, Metadata, NewNode, Page, Refresh, RenameMode, Result,
+    SetAttr, Shown, SleepyMutex, Tag, Told, Watcher, WriteAt, S_ISGID,
 };
 
 use crate::{
@@ -28,6 +28,8 @@ use crate::{
     search::{search, search_data, verify},
     shared::{self, Numbers, Shared},
 };
+
+const STATX_BLOCKS: u32 = 0x400;
 
 /// The file of a lower layer that a file of the upper one was copied from,
 /// by the number of its filesystem and its own in there.
@@ -601,6 +603,22 @@ impl Inode for Node {
         meta
     }
 
+    fn refresh(&self, mask: u32, how: Refresh) -> Result<Shown> {
+        // No other layer changes behind the back of who asks for it.
+        if self.shared.in_name_of.is_none() {
+            return Ok(Shown::All);
+        }
+        let body = self.body();
+        self.shared.as_mounter(|| {
+            let shown = body.top().inode.refresh(mask, how)?;
+            // Where the data is elsewhere, so are the blocks it takes.
+            if let Some(data) = body.data().ok().filter(|data| !data.is(body.top())) {
+                data.inode.refresh(mask & STATX_BLOCKS, how)?;
+            }
+            Ok(shown)
+        })
+    }
+
     fn dev(&self) -> Option<Dev> {
         if self.shared.numbers == Numbers::Same {
             return Some(self.shared.dev);
@@ -621,60 +639,69 @@ impl Inode for Node {
     }
 
     fn setattr(&self, attr: &SetAttr) -> Result<()> {
-        let rights = self.known().filter(|_| attr.changes_rights());
-        let _rights = rights.map(Known::changing_rights);
-        let upper = self.raise(match attr.size {
-            None => Want::Attributes,
-            Some(0) => Want::Nothing,
-            Some(_) => Want::Data,
-        })?;
-        upper.set(attr)
+        self.shared.as_mounter(|| {
+            let rights = self.known().filter(|_| attr.changes_rights());
+            let _rights = rights.map(Known::changing_rights);
+            let upper = self.raise(match attr.size {
+                None => Want::Attributes,
+                Some(0) => Want::Nothing,
+                Some(_) => Want::Data,
+            })?;
+            upper.set(attr)
+        })
     }
 
     fn lends(&self, access: Access) -> Result<()> {
-        let Some(mounter) = self.shared.reader() else {
-            return Ok(());
-        };
-        let body = self.body();
-        let real = body.top();
-        let kept = matches!(
-            self.file_type,
-            FileType::Regular | FileType::Directory | FileType::Symlink
-        );
-        // It is the copy that is written.
-        let wanted = match access.contains(Access::WRITE) && body.upper.is_none() && kept {
-            true if access.contains(Access::EXEC) => Access::READ | Access::EXEC,
-            true => Access::READ,
-            false => access,
-        };
-        real.permits(mounter, wanted)
+        self.shared.as_mounter(|| {
+            let Some(mounter) = self.shared.reader() else {
+                return Ok(());
+            };
+            let body = self.body();
+            let real = body.top();
+            let kept = matches!(
+                self.file_type,
+                FileType::Regular | FileType::Directory | FileType::Symlink
+            );
+            // It is the copy that is written.
+            let wanted = match access.contains(Access::WRITE) && body.upper.is_none() && kept {
+                true if access.contains(Access::EXEC) => Access::READ | Access::EXEC,
+                true => Access::READ,
+                false => access,
+            };
+            real.permits(mounter, wanted)
+        })
     }
 
     fn ready_change(&self, change: Change) -> Result<()> {
-        if change == Change::Names && !self.can_move() {
-            return Err(Errno::EXDEV);
-        }
-        let want = match change {
-            Change::Names => Want::Attributes,
-            Change::Data => Want::Data,
-            Change::Emptied => Want::Nothing,
-        };
-        self.raise(want).map(drop)
+        self.shared.as_mounter(|| {
+            if change == Change::Names && !self.can_move() {
+                return Err(Errno::EXDEV);
+            }
+            let want = match change {
+                Change::Names => Want::Attributes,
+                Change::Data => Want::Data,
+                Change::Emptied => Want::Nothing,
+            };
+            self.raise(want).map(drop)
+        })
     }
 
     fn check_open(&self, access: Access) -> Result<()> {
-        if self.file_type == FileType::Regular {
-            self.find_data()?;
-        }
-        self.body().top().inode.check_open(access)
+        self.shared.as_mounter(|| {
+            if self.file_type == FileType::Regular {
+                self.find_data()?;
+            }
+            self.body().top().inode.check_open(access)
+        })
     }
 
     fn privileged(&self) -> bool {
-        self.body().top().inode.privileged()
+        self.shared
+            .as_mounter(|| self.body().top().inode.privileged())
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        self.data()?.read_at(offset, buf)
+        self.shared.as_mounter(|| self.data()?.read_at(offset, buf))
     }
 
     fn read_to(
@@ -683,15 +710,17 @@ impl Inode for Node {
         len: usize,
         sink: &mut dyn FnMut(&[u8]) -> Result<usize>,
     ) -> Result<usize> {
-        self.data()?.read_to(offset, len, sink)
+        self.shared
+            .as_mounter(|| self.data()?.read_to(offset, len, sink))
     }
 
     fn next_data(&self, from: u64) -> Result<Option<Range<u64>>> {
-        self.data()?.next_data(from)
+        self.shared.as_mounter(|| self.data()?.next_data(from))
     }
 
     fn write_at(&self, at: WriteAt, buf: &[u8]) -> Result<(usize, u64)> {
-        self.own_data()?.write_at(at, buf)
+        self.shared
+            .as_mounter(|| self.own_data()?.write_at(at, buf))
     }
 
     fn direct_alignment(&self) -> Option<u64> {
@@ -704,15 +733,18 @@ impl Inode for Node {
         len: usize,
         sink: &mut dyn FnMut(&[u8]) -> Result<usize>,
     ) -> Result<usize> {
-        self.data()?.read_direct(offset, len, sink)
+        self.shared
+            .as_mounter(|| self.data()?.read_direct(offset, len, sink))
     }
 
     fn write_direct(&self, at: WriteAt, buf: &[u8]) -> Result<(usize, u64)> {
-        self.own_data()?.write_direct(at, buf)
+        self.shared
+            .as_mounter(|| self.own_data()?.write_direct(at, buf))
     }
 
     fn start_direct_read(&self, offset: u64, len: usize) -> Result<Box<dyn DirectIo>> {
-        self.data()?.start_direct_read(offset, len)
+        self.shared
+            .as_mounter(|| self.data()?.start_direct_read(offset, len))
     }
 
     fn start_direct_write(
@@ -721,7 +753,8 @@ impl Inode for Node {
         len: usize,
         fill: &mut dyn FnMut(&mut [u8]) -> Result<()>,
     ) -> Result<Option<Box<dyn DirectIo>>> {
-        self.own_data()?.start_direct_write(offset, len, fill)
+        self.shared
+            .as_mounter(|| self.own_data()?.start_direct_write(offset, len, fill))
     }
 
     fn arrival(&self, offset: u64, watcher: &Arc<dyn Watcher>) -> Arrival {
@@ -741,7 +774,8 @@ impl Inode for Node {
         len: usize,
         fill: &mut dyn FnMut(usize, &mut [u8]) -> Result<usize>,
     ) -> Result<(usize, u64)> {
-        self.own_data()?.write_from(at, len, fill)
+        self.shared
+            .as_mounter(|| self.own_data()?.write_from(at, len, fill))
     }
 
     fn with_page(
@@ -754,7 +788,8 @@ impl Inode for Node {
     }
 
     fn load_page(&self, index: u64, nearby: Nearby) -> Result<()> {
-        self.data()?.load_page(index, nearby)
+        self.shared
+            .as_mounter(|| self.data()?.load_page(index, nearby))
     }
 
     fn with_pages(&self, range: Range<u64>, visit: &mut dyn FnMut(u64, &Page)) -> Result<()> {
@@ -762,7 +797,7 @@ impl Inode for Node {
     }
 
     fn map_writable(&self) -> Result<()> {
-        self.own_data()?.map_writable()
+        self.shared.as_mounter(|| self.own_data()?.map_writable())
     }
 
     fn unmap_writable(&self) {
@@ -784,21 +819,26 @@ impl Inode for Node {
     }
 
     fn fsync_told(&self, datasync: bool, told: &Told) -> Result<()> {
-        match &self.body().upper {
-            Some(upper) if self.shared.syncs() => upper.inode.fsync_told(datasync, told),
-            // What is below does not change.
-            _ => Ok(()),
-        }
+        self.shared.as_mounter(|| {
+            match &self.body().upper {
+                Some(upper) if self.shared.syncs() => upper.inode.fsync_told(datasync, told),
+                // What is below does not change.
+                _ => Ok(()),
+            }
+        })
     }
 
     fn fallocate(&self, mode: FallocFlags, offset: u64, len: u64) -> Result<()> {
-        self.own_data()?.fallocate(mode, offset, len)
+        self.shared
+            .as_mounter(|| self.own_data()?.fallocate(mode, offset, len))
     }
 
     fn will_need(&self, range: Range<u64>) {
-        if let Ok(data) = self.data() {
-            data.will_need(range);
-        }
+        self.shared.as_mounter(|| {
+            if let Ok(data) = self.data() {
+                data.will_need(range);
+            }
+        })
     }
 
     fn wont_need(&self, range: Range<u64>) {
@@ -815,31 +855,41 @@ impl Inode for Node {
         if self.file_type != FileType::Directory {
             return Err(Errno::ENOTDIR);
         }
-        Ok(self.child(name)?.ok_or(Errno::ENOENT)?)
+        let found = self.shared.as_mounter(|| self.child(name))?;
+        Ok(found.ok_or(Errno::ENOENT)?)
     }
 
     fn create(&self, name: &[u8], node: NewNode<'_>) -> Result<Arc<dyn Inode>> {
         let _changing = self.known.changing(name);
-        Ok(self.create_child(name, node)?)
+        Ok(self.shared.as_mounter(|| self.create_child(name, node))?)
     }
 
     fn unnamed(&self, node: NewNode<'_>, linkable: bool) -> Result<Arc<dyn Inode>> {
-        Ok(self.unnamed_child(node, linkable)?)
+        let made = self
+            .shared
+            .as_mounter(|| self.unnamed_child(node, linkable));
+        Ok(made?)
     }
 
     fn link(&self, name: &[u8], inode: &Arc<dyn Inode>) -> Result<()> {
-        let _changing = self.known.changing(name);
-        self.link_child(name, &self.same_overlay(inode)?)
+        self.shared.as_mounter(|| {
+            let _changing = self.known.changing(name);
+            self.link_child(name, &self.same_overlay(inode)?)
+        })
     }
 
     fn unlink(&self, name: &[u8]) -> Result<()> {
-        let _changing = self.known.changing(name);
-        self.remove_child(name, false)
+        self.shared.as_mounter(|| {
+            let _changing = self.known.changing(name);
+            self.remove_child(name, false)
+        })
     }
 
     fn rmdir(&self, name: &[u8]) -> Result<()> {
-        let _changing = self.known.changing(name);
-        self.remove_child(name, true)
+        self.shared.as_mounter(|| {
+            let _changing = self.known.changing(name);
+            self.remove_child(name, true)
+        })
     }
 
     fn rename(
@@ -849,77 +899,90 @@ impl Inode for Node {
         new_name: &[u8],
         mode: RenameMode,
     ) -> Result<()> {
-        let new_dir = self.same_overlay(new_dir)?;
-        let _changing = [
-            self.known.changing(old_name),
-            new_dir.known.changing(new_name),
-        ];
-        self.move_child(old_name, &new_dir, new_name, mode)
+        self.shared.as_mounter(|| {
+            let new_dir = self.same_overlay(new_dir)?;
+            let _changing = [
+                self.known.changing(old_name),
+                new_dir.known.changing(new_name),
+            ];
+            self.move_child(old_name, &new_dir, new_name, mode)
+        })
     }
 
     fn readdir(&self, cookie: u64, emit: &mut dyn FnMut(DirEntry<'_>) -> bool) -> Result<()> {
-        self.list(cookie, emit)
+        self.shared.as_mounter(|| self.list(cookie, emit))
     }
 
     fn readlink(&self) -> Result<Vec<u8>> {
-        self.body().top().inode.readlink()
+        self.shared
+            .as_mounter(|| self.body().top().inode.readlink())
     }
 
     fn acl(&self, kind: AclKind) -> Result<Option<Arc<Acl>>> {
-        self.body().top().acl(kind)
+        self.shared.as_mounter(|| self.body().top().acl(kind))
     }
 
     fn set_acl(&self, kind: AclKind, acl: Option<Arc<Acl>>, keeps_group_id: bool) -> Result<()> {
-        let _rights = self.known().map(Known::changing_rights);
-        // Not every filesystem does it where a list goes away.
-        let perm = self.metadata().perm;
-        if kind == AclKind::Access && !keeps_group_id && perm & S_ISGID != 0 {
-            self.setattr(&SetAttr {
-                perm: Some(perm & !S_ISGID),
-                ..SetAttr::default()
-            })?;
-        }
-        // Nothing is copied to remove what is not there.
-        let body = self.body();
-        if acl.is_none() && body.upper.is_none() && body.top().acl(kind)?.is_none() {
-            return Err(Errno::ENODATA);
-        }
-        let upper = self.raise(Want::Attributes)?;
-        upper.set_acl(kind, acl, keeps_group_id)
+        self.shared.as_mounter(|| {
+            let _rights = self.known().map(Known::changing_rights);
+            // Not every filesystem does it where a list goes away.
+            let perm = self.metadata().perm;
+            if kind == AclKind::Access && !keeps_group_id && perm & S_ISGID != 0 {
+                self.setattr(&SetAttr {
+                    perm: Some(perm & !S_ISGID),
+                    ..SetAttr::default()
+                })?;
+            }
+            // Nothing is copied to remove what is not there.
+            let body = self.body();
+            if acl.is_none() && body.upper.is_none() && body.top().acl(kind)?.is_none() {
+                return Err(Errno::ENODATA);
+            }
+            let upper = self.raise(Want::Attributes)?;
+            upper.set_acl(kind, acl, keeps_group_id)
+        })
     }
 
     fn getxattr(&self, name: &[u8]) -> Result<Vec<u8>> {
-        let name = self.shared.prefix.stored(name);
-        self.body().top().attribute(&name)
+        self.shared.as_mounter(|| {
+            let name = self.shared.prefix.stored(name);
+            self.body().top().attribute(&name)
+        })
     }
 
     fn listxattr(&self) -> Result<Vec<u8>> {
-        let stored = self.body().top().inode.listxattr()?;
-        let mut names = Vec::with_capacity(stored.len());
-        for name in stored
-            .split(|&byte| byte == 0)
-            .filter(|name| !name.is_empty())
-        {
-            if let Seen::As(name) = self.shared.prefix.seen(name) {
-                names.extend_from_slice(&name);
-                names.push(0);
+        self.shared.as_mounter(|| {
+            let stored = self.body().top().inode.listxattr()?;
+            let mut names = vfs::room(stored.len())?;
+            for name in stored
+                .split(|&byte| byte == 0)
+                .filter(|name| !name.is_empty())
+            {
+                if let Seen::As(name) = self.shared.prefix.seen(name) {
+                    names.extend_from_slice(&name);
+                    names.push(0);
+                }
             }
-        }
-        Ok(names)
+            Ok(names)
+        })
     }
 
     fn setxattr(&self, name: &[u8], value: &[u8], flags: u32) -> Result<()> {
-        let name = self.shared.prefix.stored(name);
-        let upper = self.raise(Want::Attributes)?;
-        upper.set_attribute(&name, value, flags)
+        self.shared.as_mounter(|| {
+            let name = self.shared.prefix.stored(name);
+            let upper = self.raise(Want::Attributes)?;
+            upper.set_attribute(&name, value, flags)
+        })
     }
 
     fn removexattr(&self, name: &[u8]) -> Result<()> {
-        let name = self.shared.prefix.stored(name);
-        // Nothing is copied to remove what is not there.
-        self.body().top().inode.getxattr(&name)?;
-        let upper = self.raise(Want::Attributes)?;
-        upper.inode.removexattr(&name)
+        self.shared.as_mounter(|| {
+            let name = self.shared.prefix.stored(name);
+            // Nothing is copied to remove what is not there.
+            self.body().top().inode.getxattr(&name)?;
+            let upper = self.raise(Want::Attributes)?;
+            upper.inode.removexattr(&name)
+        })
     }
 }
 

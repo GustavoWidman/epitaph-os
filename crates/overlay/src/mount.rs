@@ -6,8 +6,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use cred::{Capability, Cred};
 use spin::Mutex;
 use vfs::{
-    Access, Acls, Dev, Errno, FileSystem, FsStats, Host, Inode, Metadata, MountNs, NameLock,
-    NewNode, NodeKind, Path, Result, SleepyMutex,
+    Access, Acls, Dev, Errno, FileSystem, FsStats, Host, InNameOf, Inode, Metadata, MountNs,
+    NameLock, NewNode, NodeKind, Path, Result, SleepyMutex,
 };
 
 use crate::{
@@ -187,6 +187,8 @@ impl Overlay {
         };
         let (base, upper) = upper.map(|(layer, base)| (base, layer)).unzip();
         let seed = host.uuid();
+        let filesystems = sources.iter().filter_map(|source| source.fs.as_ref());
+        let in_name_of = filesystems.filter_map(|fs| fs.in_name_of()).next();
         let half = |at: usize| u64::from_le_bytes(seed[at..at + 8].try_into().unwrap_or_default());
         let mut shared = Shared {
             config,
@@ -198,6 +200,7 @@ impl Overlay {
             sources,
             numbers,
             mounter,
+            in_name_of,
             host,
             owner,
             ns: cred.user_ns.clone(),
@@ -329,6 +332,14 @@ impl FileSystem for Overlay {
 
     fn options(&self) -> String {
         self.options.clone()
+    }
+
+    fn in_name_of(&self) -> Option<InNameOf> {
+        self.shared.in_name_of
+    }
+
+    fn as_itself(&self, call: &mut dyn FnMut()) {
+        self.shared.as_mounter(call);
     }
 
     fn unmounted(&self) {
