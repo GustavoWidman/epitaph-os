@@ -560,6 +560,43 @@ fn deep_extent_trees_grow_and_shrink() {
     rig.finish();
 }
 
+/// A time that inodes cannot hold becomes the nearest they can, and is that
+/// when the disk is read again.
+#[test]
+fn times_out_of_range_go_to_its_ends() {
+    let small = format!("none,{}", rw::EXT4.replace("extra_isize,", ""));
+    let small = small.replace("metadata_csum,metadata_csum_seed,", "");
+    let args = ["-b", "4096", "-I", "128", "-O", &small];
+    for (image, last, nsec) in [
+        (ext4_image(16 * MIB, &[]), 0x3_7FFF_FFFF, 7),
+        (rw::mkfs(16 * MIB, &args), i64::from(i32::MAX), 0),
+    ] {
+        let mut rig = Rig::mount(image);
+        let ino = rig.create(ROOT, b"old", NodeKind::Regular).unwrap();
+        let first = i64::from(i32::MIN);
+        let time = |sec, nsec| ext4::Time { sec, nsec };
+        for (set, held) in [
+            (time(last + 1, 7), time(last, 0)),
+            (time(i64::MAX, 7), time(last, 0)),
+            (time(first - 1, 7), time(first, 0)),
+            (time(i64::MIN, 7), time(first, 0)),
+            (time(last - 1, 7), time(last - 1, nsec)),
+            (time(first + 1, 7), time(first + 1, nsec)),
+        ] {
+            let attr = ext4::Attr {
+                atime: Some(set),
+                mtime: Some(set),
+                ..ext4::Attr::default()
+            };
+            let inode = rig.fs.set_attr(ino, attr, rw::at(5)).unwrap();
+            assert_eq!((inode.atime, inode.mtime), (held, held), "{set:?}");
+            let read = rig.fs.inode(ino).unwrap();
+            assert_eq!((read.atime, read.mtime), (held, held), "{set:?} read");
+        }
+        rig.finish();
+    }
+}
+
 /// Blocks reserved past the end go when a file is cut to where programs see
 /// it end, though the disk has not heard of what they wrote.
 #[test]
