@@ -27,7 +27,7 @@ mod mount_ids;
 mod mqueue;
 mod namespace;
 pub(crate) mod net;
-mod numa;
+pub(crate) mod numa;
 mod pidfd;
 pub(crate) mod poll;
 pub(crate) mod process;

@@ -18,6 +18,7 @@ use crate::{
     namespace::{self, Clock, Namespace, NetNs, PidNs, TimeNs},
     process::{self, capable, current, events_of, trace::access, Events, Mm, Pid, Process, Thread},
     sched::Task,
+    syscall::numa,
     terminal::job,
     time::user_hz_ticks,
 };
@@ -42,6 +43,7 @@ pub(super) enum File {
     Mountinfo,
     Mounts,
     Mountstats,
+    NumaMaps,
     OomScore,
     OomScoreAdj,
     PageMap,
@@ -107,6 +109,7 @@ const ENTRIES: &[(&str, Kind)] = &[
     ("mountstats", Kind::File(File::Mountstats)),
     ("net", Kind::Net),
     ("ns", Kind::Namespaces),
+    ("numa_maps", Kind::File(File::NumaMaps)),
     ("oom_score", Kind::File(File::OomScore)),
     ("oom_score_adj", Kind::File(File::OomScoreAdj)),
     ("pagemap", Kind::File(File::PageMap)),
@@ -316,6 +319,13 @@ pub(super) fn mm_for(pid: Pid, file: File) -> Result<Arc<Mm>> {
     access::within_program(&process, || with_thread(pid, reach)).map_err(gone)
 }
 
+/// The memory policy of thread `pid`, as `numa_maps` tells it.
+pub(super) fn policy(pid: Pid) -> Result<String> {
+    with_thread(pid, |_, thread| {
+        Ok(numa::policy_text(thread.policy.load(Ordering::Relaxed)))
+    })
+}
+
 fn mm(pid: Pid) -> Result<Arc<Mm>> {
     with_thread(pid, |_, thread| thread.live_mm().ok_or(Errno::ENOENT))
 }
@@ -495,6 +505,7 @@ pub(super) fn read(pid: Pid, file: File, view: &PidNs, opener: &Cred) -> Result<
         | File::Environ
         | File::Maps
         | File::Mem
+        | File::NumaMaps
         | File::PageMap
         | File::Smaps
         | File::SmapsRollup => Err(Errno::EIO),
