@@ -2039,8 +2039,17 @@ impl Thread {
         self.notify.load(Ordering::Acquire)
     }
 
+    /// Whether [`Thread::notify`] was called since the last time. The thread
+    /// asks with interrupts masked, right before it is in user mode.
+    ///
+    /// Most times it was not, so a look comes first. That is no barrier and need
+    /// not be one: who calls `notify` from another CPU goes on to
+    /// [`sched::interrupt`], which takes the lock of the thread's CPU. A thread
+    /// that runs by then gets an interrupt, which waits until the thread is in
+    /// user mode and has it ask again. One that is switched to later takes the
+    /// lock after that, and finds the flag here.
     pub(crate) fn take_notify(&self) -> bool {
-        self.notify.swap(false, Ordering::AcqRel)
+        self.notify.load(Ordering::Relaxed) && self.notify.swap(false, Ordering::AcqRel)
     }
 
     /// Has the thread, which is the caller or one that has yet to run, settle
