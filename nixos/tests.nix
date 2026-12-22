@@ -108,13 +108,18 @@ let
   '';
 in
 {
-  # Exercise the generated mkswap service on the ext4 root. The server
-  # fixture supplies its own swapDevices.
+  # Exercise the generated mkswap services on the ext4 root and on the
+  # second partition that xtask makes. The server fixture supplies its own
+  # swapDevices.
   swapDevices = lib.mkDefault [
     {
       device = "/var/lib/swapfile";
       size = 16;
       priority = 17;
+    }
+    {
+      device = "/dev/vda2";
+      randomEncryption.enable = true;
     }
   ];
 

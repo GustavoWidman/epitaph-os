@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::commands::build::{build_service_manager, build_translator, helpers};
-use crate::disk::{write_disk, Size, MIB};
+use crate::disk::{add_swap, write_disk, Size, MIB};
 use crate::initramfs::{add_tests, TestFile};
 use crate::nix_store::{self, closure};
 use crate::platform::Target;
@@ -145,14 +145,13 @@ pub(crate) fn build_test_disk(
         system
     };
     add_tests(&mut tree, suite.suite(), deadline, tests)?;
-    build_disk(
-        target,
-        &disk_path(target, system),
-        profile,
-        programs,
-        tree,
-        None,
-    )
+    let image = disk_path(target, system);
+    build_disk(target, &image, profile, programs, tree, None)?;
+    match system {
+        // The server only has the file that its configuration names.
+        System::Server | System::ServerEpitaph => Ok(()),
+        _ => add_swap(&image),
+    }
 }
 
 /// Build a fresh system without the test service or its programs. Resolve

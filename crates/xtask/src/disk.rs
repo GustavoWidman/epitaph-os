@@ -523,6 +523,29 @@ pub(crate) fn add_esp(image: &Path, files: &[(&Path, &str)]) -> Result<(), Strin
     write_gpt(image, 512, &[root_partition(start), esp])
 }
 
+const SWAP_BYTES: u64 = 16 * MIB;
+
+/// Gives the disk at `image`, as [`write_disk`] made it, a second partition
+/// for swap, which holds nothing yet.
+pub(crate) fn add_swap(image: &Path) -> Result<(), String> {
+    let failed = |err| format!("failed to add swap to {}: {err}", image.display());
+    let file = File::options().write(true).open(image).map_err(failed)?;
+    let start = file.metadata().map_err(failed)?.len() - GPT_BYTES;
+    let end = start + SWAP_BYTES;
+    // The backup GPT of the disk without the partition.
+    file.write_all_at(&vec![0; GPT_BYTES as usize], start)
+        .and_then(|()| file.set_len(end + GPT_BYTES))
+        .map_err(failed)?;
+    let swap = Partition {
+        name: "swap",
+        kind: gpt::partition_types::LINUX_SWAP,
+        start,
+        end,
+        guid: None,
+    };
+    write_gpt(image, 512, &[root_partition(start), swap])
+}
+
 /// An independent log volume, retained while the system disk is replaced.
 pub(crate) fn journal_volume(image: &Path) -> Result<(), String> {
     let bytes = 128 * MIB;
