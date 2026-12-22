@@ -159,6 +159,38 @@ let
     (_: s: s.enable && lib.elem "network-online.target" (s.wantedBy ++ s.requiredBy))
     config.systemd.services);
   sshd = config.services.openssh;
+
+  # greets PORT: that sshd says its name at an address where it listens. If it
+  # listens at all of them, that is one which others have for the machine. The
+  # kernel accepts connections for an sshd that hangs, so to listen says little.
+  greets = pkgs.writeShellScript "epitaph-greets" ''
+    set -uf
+    for local in $(ss -Hltn "sport = :$1" | tr -s ' ' | cut -d ' ' -f 4 | tr -d '[]'); do
+      address=''${local%:*}
+      # The interface is a part of link-local addresses alone.
+      case $address in
+        fe80:*) ;;
+        *) address=''${address%\%*} ;;
+      esac
+      case $address in
+        '*' | :: | 0.0.0.0)
+          address=$(ip -o addr show scope global | tr -s ' ' | cut -d ' ' -f 4 | cut -d / -f 1)
+          ;;
+      esac
+      for address in $address; do
+        if timeout 10 ${pkgs.runtimeShell} -c '
+          exec 3<> "/dev/tcp/$0/$1" && read -r greeting <&3 && [[ $greeting == SSH-* ]]
+        ' "$address" "$1"; then
+          exit 0
+        fi
+      done
+    done
+    exit 1
+  '';
+  sshPorts = lib.unique (
+    if sshd.listenAddresses == [ ] then sshd.ports
+    else lib.concatMap (a: if a.port != null then [ a.port ] else sshd.ports) sshd.listenAddresses
+  );
 in
 {
   options.boot.epitaph = {
@@ -218,8 +250,9 @@ in
         Shell commands that check a boot after `multi-user.target`. They run
         until they succeed, which confirms the boot. A boot in rescue or
         emergency mode is never confirmed. The module's own commands wait for
-        the network and for OpenSSH, if the configuration has them. A definition
-        adds commands after those, and one with `lib.mkForce` replaces them.
+        the network and for the greeting of OpenSSH, if the configuration has
+        them. A definition adds commands after those, and one with
+        `lib.mkForce` replaces them.
       '';
     };
   };
@@ -257,11 +290,7 @@ in
     '' + lib.concatMapStrings (name: ''
       if systemctl is-failed --quiet ${name}.service; then exit 1; fi
     '') waiters + lib.optionalString sshd.enable (
-      if sshd.startWhenNeeded then ''
-        systemctl is-active --quiet sshd.socket
-      '' else lib.concatMapStrings (port: ''
-        ss -Hltn 'sport = :${toString port}' | grep -q .
-      '') sshd.ports
+      lib.concatMapStrings (port: "${greets} ${toString port}\n") sshPorts
     ));
 
     environment.systemPackages = [ status ];
