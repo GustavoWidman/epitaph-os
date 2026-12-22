@@ -22,7 +22,7 @@ use vfs::Path;
 use crate::{
     fs::vfs,
     namespace::Origin,
-    process::{current, signal, Restart},
+    process::{current, signal, slack, Restart},
     sched::WaitQueue,
     sync::IrqSpinLock,
     time::{self, Instant},
@@ -101,7 +101,13 @@ impl<T> Waiter<T> {
     /// false if somebody has done so to finish it, which counts.
     fn wait(&self, deadline: Option<Instant>, cancel: impl FnOnce() -> bool) -> Result<T, Errno> {
         let outcome = || self.outcome.lock().take();
-        let given_up = match signal::wait(&self.done, deadline, Restart::Never, outcome) {
+        let given_up = match signal::wait_within(
+            &self.done,
+            deadline,
+            slack::own(),
+            Restart::Never,
+            outcome,
+        ) {
             Ok(Some(outcome)) => return outcome,
             Ok(None) => Errno::EAGAIN,
             Err(err) => err,

@@ -81,14 +81,12 @@ fn policy(number: u32) -> Result<(Policy, bool)> {
     Ok((policy, number & SCHED_RESET_ON_FORK != 0))
 }
 
-/// Changes how `task` is scheduled. A real-time policy takes the slack that
-/// was set for its timers away.
+/// Changes how `task` is scheduled, and with that the slack of its sleeps.
 fn change(task: &Arc<Task>, how: impl FnOnce(Scheduling) -> Result<Scheduling>) -> Result<()> {
     sched::set_scheduling(task, how)?;
     if let Some(user) = task.user() {
-        if task.scheduling().policy.is_realtime() {
-            user.timer_slack.set(0);
-        }
+        user.timer_slack
+            .follow(task.scheduling().policy.is_realtime());
     }
     Ok(())
 }

@@ -11,7 +11,7 @@ use crate::{
     process::{
         self, current,
         signal::{self, bit, Message, Restart, SIG_DFL, SIG_IGN, SI_TKILL, SI_USER, UNBLOCKABLE},
-        work, Pid, Process,
+        slack, work, Pid, Process,
     },
     sched::{self, Task},
     uaccess,
@@ -158,7 +158,7 @@ pub fn rt_sigtimedwait(set: u64, info: u64, timeout: u64, set_size: u64) -> Resu
             signals.awaited = signals.mask & set;
             signals.mask &= !set;
         });
-        sched::sleep_until_woken(deadline, signal::pending);
+        sched::sleep_within(deadline, slack::own(), signal::pending);
         signal::change_mask(current().thread(), |signals| {
             signals.awaited = 0;
             signals.mask = saved;

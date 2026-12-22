@@ -301,6 +301,39 @@ impl Deadline {
     }
 }
 
+/// When a sleep ends: once it is due, and with whatever wakes the CPU within
+/// `slack` after that.
+#[derive(Clone, Copy)]
+pub struct End {
+    due: Deadline,
+    slack: Duration,
+}
+
+impl Deadline {
+    pub fn within(self, slack: Duration) -> End {
+        End { due: self, slack }
+    }
+}
+
+impl From<Deadline> for End {
+    fn from(due: Deadline) -> End {
+        due.within(Duration::ZERO)
+    }
+}
+
+impl From<Option<Instant>> for End {
+    fn from(due: Option<Instant>) -> End {
+        Deadline::from(due).into()
+    }
+}
+
+impl End {
+    /// The instant from which on it is due, unless the clock is set.
+    pub fn instant(self) -> Option<Instant> {
+        self.due.instant()
+    }
+}
+
 /// The calling task among those that wait for a time on the clock.
 struct Sleeper(usize);
 
@@ -320,17 +353,18 @@ impl Drop for Sleeper {
     }
 }
 
-/// [`sched::sleep_until_woken`] for any [`Deadline`].
-pub fn sleep_until_woken(deadline: Deadline, mut woken: impl FnMut() -> bool) -> bool {
-    let Deadline::Wall(wall) = deadline else {
-        return sched::sleep_until_woken(deadline.instant(), woken);
+/// [`sched::sleep_within`] for any [`End`].
+pub fn sleep_until_woken(end: End, mut woken: impl FnMut() -> bool) -> bool {
+    let End { due, slack } = end;
+    let Deadline::Wall(wall) = due else {
+        return sched::sleep_within(due.instant(), slack, woken);
     };
     let _sleeper = Sleeper::new();
     loop {
         let sets = SETS.load(Ordering::Acquire);
         let was_set = || SETS.load(Ordering::Acquire) != sets;
         let mut called = false;
-        let ended = sched::sleep_until_woken(Some(instant_of(wall)), || {
+        let ended = sched::sleep_within(Some(instant_of(wall)), slack, || {
             called = woken();
             called || was_set()
         });

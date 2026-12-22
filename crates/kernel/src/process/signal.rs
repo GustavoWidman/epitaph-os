@@ -10,7 +10,7 @@
 //! the personality's signal frame for the handler.
 
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
-use core::sync::atomic::Ordering;
+use core::{sync::atomic::Ordering, time::Duration};
 
 use abi::{
     native::translation::INTERRUPTED, Errno, KernelSigaction, Pod, SigactionFlags, SigaltStack,
@@ -34,7 +34,7 @@ use crate::{
     sync::SpinLock,
     time::{
         self,
-        wall::{self, Deadline},
+        wall::{self, End},
         Instant,
     },
 };
@@ -1240,9 +1240,20 @@ pub fn wait<T>(
     queue: &WaitQueue,
     deadline: Option<Instant>,
     restart: Restart,
+    ready: impl FnMut() -> Option<T>,
+) -> Result<Option<T>, Errno> {
+    wait_within(queue, deadline, Duration::ZERO, restart, ready)
+}
+
+/// [`wait`] for one that may end up to `slack` after `deadline`.
+pub fn wait_within<T>(
+    queue: &WaitQueue,
+    deadline: Option<Instant>,
+    slack: Duration,
+    restart: Restart,
     mut ready: impl FnMut() -> Option<T>,
 ) -> Result<Option<T>, Errno> {
-    let outcome = queue.wait_until_deadline(deadline, || {
+    let outcome = queue.wait_within(deadline, slack, || {
         if let Some(value) = ready() {
             return Some(Ok(value));
         }
@@ -1255,9 +1266,9 @@ pub fn wait<T>(
     }
 }
 
-/// Sleeps until `deadline`, or until a signal interrupts the sleep.
-pub fn sleep(deadline: Deadline, restart: Restart) -> Result<(), Errno> {
-    if wall::sleep_until_woken(deadline, pending) {
+/// Sleeps until `end`, or until a signal interrupts the sleep.
+pub fn sleep(end: End, restart: Restart) -> Result<(), Errno> {
+    if wall::sleep_until_woken(end, pending) {
         Err(interrupted(restart))
     } else {
         Ok(())

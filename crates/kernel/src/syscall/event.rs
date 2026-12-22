@@ -23,9 +23,9 @@ use crate::{
     fs::vfs,
     inotify::Inotify,
     namespace::Clock,
-    process::{self, signal::Restart, work},
+    process::{self, signal::Restart, slack, work},
     signalfd::SignalFd,
-    time::Instant,
+    time::{wall::Deadline, Instant},
     timerfd::{Setting, TimerFd},
     uaccess,
 };
@@ -199,10 +199,11 @@ fn wait(
         Ok(0) => None,
         other => Some(other),
     };
+    let end = Deadline::from(deadline).within(slack::of_poll(deadline));
     let ready = work::through(|| {
         epoll
             .head()
-            .wait(PollEvents::IN, deadline, Restart::Never, harvest)
+            .wait_until(PollEvents::IN, end, Restart::Never, harvest)
     })?;
     ready.unwrap_or(Ok(0))
 }

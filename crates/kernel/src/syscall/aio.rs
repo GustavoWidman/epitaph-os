@@ -27,12 +27,13 @@ use crate::{
     process::{
         capable, current,
         signal::Restart,
+        slack,
         work::{self, By, Expected, Work},
         workers::{Class, Identity, Job},
     },
     sched,
     sync::IrqSpinLock,
-    time::Instant,
+    time::{wall::Deadline, Instant},
     uaccess,
     uring::Room,
 };
@@ -142,7 +143,8 @@ fn get_events(
             return Ok(got);
         }
         let more = work::through(|| {
-            context.head().wait(PollEvents::IN, deadline, restart, || {
+            let end = Deadline::from(deadline).within(slack::own());
+            context.head().wait_until(PollEvents::IN, end, restart, || {
                 (context.is_destroyed() || context.unread() > 0).then_some(())
             })
         });

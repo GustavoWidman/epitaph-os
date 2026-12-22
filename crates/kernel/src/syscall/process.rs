@@ -820,14 +820,12 @@ pub fn prctl(frame: &mut TrapFrame, option: u32, [arg2, arg3, arg4, arg5]: [u64;
             uaccess::copy_to_user(arg2, &name)?;
             Ok(0)
         }
-        // A thread of a real-time policy waits for nothing.
         PR_SET_TIMERSLACK => {
             if !thread.task().scheduling().policy.is_realtime() {
                 thread.thread().timer_slack.set(arg2);
             }
             Ok(0)
         }
-        PR_GET_TIMERSLACK if thread.task().scheduling().policy.is_realtime() => Ok(0),
         PR_GET_TIMERSLACK => Ok(thread.thread().timer_slack.get()),
         PR_SET_MM => set_mm(arg2, arg3),
         PR_SET_CHILD_SUBREAPER => {

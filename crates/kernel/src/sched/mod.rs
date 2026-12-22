@@ -92,7 +92,8 @@ pub(crate) struct CpuSched {
     id: usize,
     queue: RunQueue<Group, Task>,
     realtime: policy::Realtime,
-    sleepers: BTreeMap<(Instant, TaskId), Arc<Task>>,
+    /// By when each has to be up, with the time from which it may be.
+    sleepers: BTreeMap<(Instant, TaskId), (Instant, Arc<Task>)>,
     timers: timer::Timers,
     /// When this CPU switched to the current task from another.
     began: Instant,
@@ -574,11 +575,13 @@ struct Sleeper {
 }
 
 impl Sleeper {
-    fn add(task: &Arc<Task>, deadline: Instant) -> Sleeper {
+    /// Has `task` woken at `deadline`, or up to `slack` later along with
+    /// something else that is due then.
+    fn add(task: &Arc<Task>, deadline: Instant, slack: Duration) -> Sleeper {
         let cpu = percpu::this();
-        let key = (deadline, task.id());
+        let key = (deadline + slack, task.id());
         let mut sched = cpu.sched.lock();
-        sched.sleepers.insert(key, task.clone());
+        sched.sleepers.insert(key, (deadline, task.clone()));
         sched.arm();
         Sleeper { cpu: cpu.id, key }
     }
@@ -594,7 +597,7 @@ pub fn sleep_until(deadline: Instant) {
     let task = current();
     while time::now() < deadline {
         prepare_to_block(&task);
-        let sleeper = Sleeper::add(&task, deadline);
+        let sleeper = Sleeper::add(&task, deadline, Duration::ZERO);
         schedule();
         sleeper.remove();
     }
@@ -608,7 +611,17 @@ pub fn sleep(duration: Duration) {
 /// reports whether `woken` held. A waker changes what `woken` reads, then
 /// calls `wake` on the task; `woken` is checked again after the task is
 /// marked blocked, so that wakeup is never lost.
-pub fn sleep_until_woken(deadline: Option<Instant>, mut woken: impl FnMut() -> bool) -> bool {
+pub fn sleep_until_woken(deadline: Option<Instant>, woken: impl FnMut() -> bool) -> bool {
+    sleep_within(deadline, Duration::ZERO, woken)
+}
+
+/// [`sleep_until_woken`] for a sleep that may end up to `slack` later than
+/// `deadline`, to spare an interrupt of its own.
+pub fn sleep_within(
+    deadline: Option<Instant>,
+    slack: Duration,
+    mut woken: impl FnMut() -> bool,
+) -> bool {
     let task = current();
     loop {
         if woken() {
@@ -618,7 +631,7 @@ pub fn sleep_until_woken(deadline: Option<Instant>, mut woken: impl FnMut() -> b
             return false;
         }
         prepare_to_block(&task);
-        let sleeper = deadline.map(|deadline| Sleeper::add(&task, deadline));
+        let sleeper = deadline.map(|deadline| Sleeper::add(&task, deadline, slack));
         if woken() {
             cancel_block(&task);
             if let Some(sleeper) = sleeper {
@@ -643,7 +656,7 @@ pub(crate) fn on_timer_interrupt(user: bool) {
         let due = {
             let mut sched = cpu.sched.lock();
             match sched.sleepers.first_entry() {
-                Some(entry) if entry.key().0 <= now => Some(entry.remove()),
+                Some(entry) if entry.get().0 <= now => Some(entry.remove().1),
                 _ => None,
             }
         };

@@ -20,7 +20,7 @@ use crate::{
     sync::IrqSpinLock,
     time::{
         self,
-        wall::{self, Deadline},
+        wall::{self, End},
         Instant,
     },
 };
@@ -130,15 +130,15 @@ impl Head {
         self.wait_as(events, deadline.into(), Some(restart), ready)
     }
 
-    /// [`Self::wait`] for any deadline.
+    /// [`Self::wait`] for any end.
     pub fn wait_until<T>(
         &self,
         events: PollEvents,
-        deadline: Deadline,
+        end: impl Into<End>,
         restart: Restart,
         ready: impl FnMut() -> Option<T>,
     ) -> Result<Option<T>, Errno> {
-        self.wait_as(events, deadline, Some(restart), ready)
+        self.wait_as(events, end.into(), Some(restart), ready)
     }
 
     /// `wait` for a kernel thread, which no signal interrupts.
@@ -155,7 +155,7 @@ impl Head {
     fn wait_as<T>(
         &self,
         events: PollEvents,
-        deadline: Deadline,
+        end: End,
         restart: Option<Restart>,
         mut ready: impl FnMut() -> Option<T>,
     ) -> Result<Option<T>, Errno> {
@@ -167,7 +167,7 @@ impl Head {
         }
         let watcher: Arc<dyn Watcher> = sched::current();
         self.watch(watcher.clone(), events);
-        let result = block_until(deadline, restart, ready);
+        let result = block_until(end, restart, ready);
         self.unwatch(&watcher);
         result
     }
@@ -275,15 +275,16 @@ pub fn block<T>(
     restart: Option<Restart>,
     ready: impl FnMut() -> Option<T>,
 ) -> Result<Option<T>, Errno> {
-    block_until(deadline.into(), restart, ready)
+    block_until(deadline, restart, ready)
 }
 
-/// [`block`] for any deadline.
+/// [`block`] for any end.
 pub fn block_until<T>(
-    deadline: Deadline,
+    end: impl Into<End>,
     restart: Option<Restart>,
     mut ready: impl FnMut() -> Option<T>,
 ) -> Result<Option<T>, Errno> {
+    let end = end.into();
     let task = sched::current();
     let interrupted = || restart.is_some() && signal::pending();
     loop {
@@ -292,14 +293,14 @@ pub fn block_until<T>(
         if let Some(value) = ready() {
             return Ok(Some(value));
         }
-        if deadline.instant().is_some_and(|at| time::now() >= at) {
+        if end.instant().is_some_and(|at| time::now() >= at) {
             return Ok(None);
         }
         if let Some(restart) = restart.filter(|_| interrupted()) {
             return Err(signal::interrupted(restart));
         }
         task.set_dozing(true);
-        wall::sleep_until_woken(deadline, || task.is_woken() || interrupted());
+        wall::sleep_until_woken(end, || task.is_woken() || interrupted());
         task.set_dozing(false);
     }
 }

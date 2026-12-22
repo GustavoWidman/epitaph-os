@@ -678,7 +678,7 @@ impl Terminal {
         while !port::is_idle() && time::now() < last {
             let soon = time::now() + Duration::from_millis(1);
             let is_idle = || port::is_idle().then_some(());
-            poll::block_until(Some(soon).into(), Some(restart), is_idle)?;
+            poll::block_until(Some(soon), Some(restart), is_idle)?;
         }
         Ok(())
     }
