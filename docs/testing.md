@@ -259,7 +259,8 @@ nix develop -c cargo xtask bench cairn --arch aarch64 --rounds 3
 In the kernel, `ktest::cairn` mounts volumes from a disk in memory that keeps
 what a flush made durable apart from what was only written, fails writes on
 request and has bits flipped under it. Each test reads the disk back with the
-crate alone. The `cairn` boot runs a system on a volume, and the crash tests
+crate alone. That disk also wipes what it is told to discard, and can take its
+time with it while files are written to a nearly full volume. The `cairn` boot runs a system on a volume, and the crash tests
 named `crash::epitaph-epitaph::cairn::<workload>-<n>` cut its power. There
 `cairn-check` must find no fault before recovery, but for a record at the end
 of the log that is not whole, and none at all after it.
@@ -289,12 +290,14 @@ the complete directory and file contents against an in-memory model after
 reordering, dropping and tearing writes between flushes. A separate sequence
 cuts power during rename, replacement, exchange and changes of length
 across the inline boundary, and one mixes hard links, holes, attributes and
-files without a name. Only a torn tail or missing direct write may
+files without a name. Another trims small volumes among writes, removals and
+checkpoints, on a disk that wipes what it is told to discard. Only a torn tail or missing direct write may
 be discarded. The recovered prefix must pass every consistency check.
 The default run
 uses seed 7920 and 200 random operations in each of three setups. Run
 `nix develop -c cargo test --locked -p cairn power_cut_sweep -- --ignored`
-for 40 seeds and 300 operations per setup.
+for 40 seeds and 300 operations per setup, and `power_cuts_among_discards_sweep`
+for as many with trims.
 
 The damaged-volume test (`damaged_volumes`) mutates copies of clean volumes of
 five sizes (176, 320 and 2,048 single-group blocks, a two-group volume of
