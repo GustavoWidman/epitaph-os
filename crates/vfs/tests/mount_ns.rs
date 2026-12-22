@@ -352,6 +352,37 @@ fn a_lesser_namespace_keeps_what_its_mounts_cover_and_forbid() {
     assert_eq!(first.shows("/c"), 5);
 }
 
+/// A recursive bind leaves unbindable mounts out, which may not uncover what
+/// one that must stay covers.
+#[test]
+fn a_bind_does_not_leave_out_a_mount_that_must_stay() {
+    let world = world();
+    let first = Seat::first(&world);
+    first.mount("/a", 2).unwrap();
+    first.mount("/a/sub", 3).unwrap();
+    first.mount("/a/sub/sub", 4).unwrap();
+    let lesser = first.unshare(lesser());
+    for (path, bound) in [("/a/sub/sub", "/a/sub"), ("/a/sub", "/a")] {
+        lesser.set(path, Propagation::Unbindable);
+        let before = lesser.mounts.mount_roots().len();
+        for from in ["/", "/a", bound] {
+            assert_eq!(lesser.bind(from, "/c"), Err(Errno::EPERM), "{from}");
+        }
+        let apart = lesser.mounts.copy_apart(&lesser.at("/a"), true);
+        assert_eq!(apart.err(), Some(Errno::EPERM));
+        assert_eq!(lesser.mounts.mount_roots().len(), before);
+        // What does not show the place is free to go.
+        lesser.bind("/a/b", "/c").unwrap();
+        lesser.unmount("/c").unwrap();
+    }
+    // One of its own is left out as it is for everyone.
+    lesser.mount("/b", 5).unwrap();
+    lesser.mount("/b/sub", 6).unwrap();
+    lesser.set("/b/sub", Propagation::Unbindable);
+    lesser.bind("/b", "/c").unwrap();
+    assert_eq!(lesser.shows("/c/sub"), 5);
+}
+
 #[test]
 fn what_is_covered_stays_so_out_of_the_tree() {
     let world = world();

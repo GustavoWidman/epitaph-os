@@ -397,7 +397,8 @@ impl MountNs {
     /// under `from` show under `to` too. Fails with `ENOTDIR` if one is a
     /// directory and the other is not, and with `EINVAL` if `from` is on an
     /// unbindable mount, or showed without the mounts under it would give
-    /// away what they cover.
+    /// away what they cover. A recursive one that would do so by leaving out
+    /// an unbindable mount fails with `EPERM`.
     pub fn bind(&self, from: &Path, to: &Path, recursive: bool) -> Result<()> {
         if from.is_dir() != to.is_dir() {
             return Err(Errno::ENOTDIR);
@@ -433,6 +434,7 @@ impl MountNs {
                 let skip = if matches!(how, Copied::Slave) {
                     Unbindable::Copy
                 } else {
+                    propagation::may_skip_unbindable(&from.mount, &from.dentry)?;
                     Unbindable::Skip
                 };
                 propagation::copy_tree(&from.mount, &from.dentry, how, skip)
