@@ -20,6 +20,7 @@ mod ir;
 mod simd;
 mod unit;
 mod x86;
+pub use emit::{gate, Gate};
 pub use unit::{tiered_unit, unit, Link, Tier, Unit};
 
 pub use simd::fused::Fma;
@@ -50,6 +51,9 @@ pub enum Arch {
 pub struct Features {
     /// Retain decoded inputs and emit patchable addresses for a saved unit.
     pub relocatable: bool,
+    /// Units leave out the way in and out that they all share. [`gate`]
+    /// makes it once, and the installer points `exits` at it.
+    pub gated: bool,
     /// The code can change unseen, so the caller compares the retained
     /// inputs before each entry. Every loop, call and return then leaves
     /// the unit, and none of them can come back into its middle.
@@ -329,6 +333,8 @@ pub struct State {
     pub mxcsr: Mxcsr,
     /// Operand captured before an [Exit::Fma].
     pub fma_input: [u64; 4],
+    /// Host address of the unit that a [`Gate`] goes to.
+    pub target: u64,
 }
 
 const PC: u8 = 32;

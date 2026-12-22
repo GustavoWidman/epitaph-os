@@ -252,6 +252,13 @@ within direct branch range. The dispatcher copies a new unit into a
 unification and invalidates the instruction cache before publishing
 the entry address.
 
+The arena begins with the gate: the code that saves the host's registers,
+loads the guest's and jumps to a unit, and the way back out of it. It is
+the same for every unit of a process and longer than most units, so they
+all use one copy. The dispatcher puts the address of the unit into the
+state and calls the gate. A unit with nothing more to run jumps to the
+way out.
+
 The cache indexes units by guest entry PC. A new entry initially
 compiles just its first basic block. A countdown runs on entry from
 C or a link. On the 32nd visit, the unit returns before executing a
@@ -377,7 +384,7 @@ last rename wins. A signal can discard unflushed work. Each host has a limit of
 hand-written bounded binary format validates every length, discriminant,
 register index, sorted table, fixup offset/range and link offset before use
 (skipping any corrupt record in a bucket rather than aborting lookup), and a
-4-lane 64-bit word-at-a-time checksum (format 4, measured at 0.039 ms/MiB on
+4-lane 64-bit word-at-a-time checksum (format 5, measured at 0.039 ms/MiB on
 AArch64) covers the header and all records. A failed read, a different build or
 a checksum mismatch starts an empty cache.
 `EPITAPH_TRANSLATE_LOG=1` reports generated, restored and relocated
