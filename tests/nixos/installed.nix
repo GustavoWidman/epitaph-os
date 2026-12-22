@@ -47,7 +47,9 @@ let
     fileSystems."/boot" = {
       device = "/dev/disk/by-label/EPITAPHESP";
       fsType = "vfat";
-      options = [ "umask=0077" ];
+      # An emulated machine beside others takes longer to find its disks than
+      # the 90 seconds that systemd gives them.
+      options = [ "umask=0077" "x-systemd.device-timeout=900" ];
     };
 
     networking.hostName = "installed";
