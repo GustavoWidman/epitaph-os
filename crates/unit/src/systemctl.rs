@@ -102,6 +102,39 @@ struct Options {
 }
 
 impl Options {
+    /// Takes the unit types of `--type=`, and the load states that systemd
+    /// lets it name as well.
+    fn types_of(&mut self, list: &str) -> Result<(), String> {
+        const LOAD_STATES: [&str; 7] = [
+            "stub",
+            "loaded",
+            "not-found",
+            "bad-setting",
+            "error",
+            "merged",
+            "masked",
+        ];
+        if list.is_empty() {
+            self.types.clear();
+        }
+        for name in list.split(',').filter(|name| !name.is_empty()) {
+            if Kind::ALL.iter().any(|kind| kind.suffix() == name) {
+                self.types.push(name.to_string());
+            } else if LOAD_STATES.contains(&name) {
+                self.states.push(name.to_string());
+            } else if name == "help" {
+                // systemd's client has the list to print.
+                return Err(format!("{UNKNOWN_OPTION} '--type=help'"));
+            } else {
+                return Err(format!(
+                    "Unknown unit type or load state '{name}'.\n\
+                     Use -t help to see a list of allowed values."
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Whether a list has its column headers and the count below.
     fn legend(&self) -> bool {
         self.legend.unwrap_or(!self.quiet)
@@ -459,7 +492,7 @@ fn options(arguments: &[String]) -> Result<(Options, Vec<String>), String> {
                     options.value = true;
                 }
                 "--state" => options.states.extend(list(value()?)),
-                "-t" | "--type" => options.types.extend(list(value()?)),
+                "-t" | "--type" => options.types_of(&value()?)?,
                 "-n" | "--lines" => {
                     let lines = value()?;
                     let lines = lines

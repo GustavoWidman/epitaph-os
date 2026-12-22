@@ -1408,6 +1408,27 @@ fn a_list_has_a_legend_unless_it_is_asked_without() {
 }
 
 #[test]
+fn a_type_that_does_not_exist_is_an_error() {
+    let mut world = world(&[("idle.service", "[Service]\nExecStart=/daemon\n")]);
+    world.manager.look_up(&Name::new("idle.service"));
+    for line in ["list-units -t serivce", "list-units --type=service,bogus"] {
+        let problem = call(line).unwrap_err();
+        assert!(
+            problem.starts_with("Unknown unit type or load state '"),
+            "{line}: {problem}"
+        );
+    }
+    // A load state is taken for `--state=`, which shows inactive units too.
+    let reply = ask(&mut world, "list-units --type=loaded --no-legend --plain");
+    assert!(reply.out.contains("idle.service"), "{}", reply.out);
+    // Only systemd's client has the lists to print.
+    assert!(systemctl::lacks(&["--type=help".to_string()]));
+    // Any state may be asked for, and one that no unit is in finds none.
+    let reply = ask(&mut world, "list-units --state=bogus --no-legend");
+    assert_eq!(reply.out, "");
+}
+
+#[test]
 fn a_client_hears_why_its_request_was_refused() {
     let mut world = world(&[
         (
