@@ -9,7 +9,7 @@
 use alloc::vec::Vec;
 
 use super::{
-    frame,
+    frame::{self, Purpose},
     paging::{self, kernel_root, MapError, PageFlags},
     tally::{self, Use},
     tlb::{Batch, Scope},
@@ -38,7 +38,7 @@ pub struct KernelStack {
 }
 
 impl KernelStack {
-    pub fn new(pages: usize) -> Result<Self, MapError> {
+    pub fn new(pages: usize, purpose: Purpose) -> Result<Self, MapError> {
         if pages == TASK_STACK_PAGES {
             if let Some(bottom) = CACHE.lock().pop() {
                 return Ok(Self { bottom, pages });
@@ -50,7 +50,7 @@ impl KernelStack {
         let bottom = VirtAddr::new(reserved.as_u64() + PAGE_SIZE as u64);
         for mapped in 0..pages {
             let page = VirtAddr::new(bottom.as_u64() + (mapped * PAGE_SIZE) as u64);
-            let result = frame::alloc_frames(0)
+            let result = frame::alloc_frame(purpose)
                 .ok_or(MapError::OutOfMemory)
                 .and_then(|frame| {
                     paging::map(kernel_root(), page, frame, PageFlags::WRITE)

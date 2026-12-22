@@ -23,7 +23,10 @@ use crate::{
     acpi::Madt,
     arch::{Arch, Cpu, CpuStart, CurrentArch, Platform},
     kprintln, log,
-    mm::stack::{KernelStack, TASK_STACK_PAGES},
+    mm::{
+        frame::Purpose,
+        stack::{KernelStack, TASK_STACK_PAGES},
+    },
     percpu::{self, PerCpu, MAX_CPUS},
     sched,
     sync::relax,
@@ -219,7 +222,7 @@ fn start(id: usize, hardware_id: u64) -> bool {
         );
         false
     };
-    let Ok(stack) = KernelStack::new(TASK_STACK_PAGES) else {
+    let Ok(stack) = KernelStack::new(TASK_STACK_PAGES, Purpose::Kernel) else {
         return fail("no memory for its stack");
     };
     let cpu = percpu::create(id, hardware_id);

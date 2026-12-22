@@ -9,11 +9,12 @@ use core::alloc::Layout;
 
 use vfs::Page;
 
-use super::{check, memory::Memory, Test, TestResult};
+use super::{check, memory::Memory, storage::short_of_memory, Test, TestResult};
 use crate::mm::{
     self,
-    frame::{self, FrameState},
+    frame::{self, FrameState, Purpose},
     paging::{self, PageFlags},
+    stack::{KernelStack, LARGE_STACK_PAGES},
     PhysAddr, Row, VirtAddr, PAGE_SIZE,
 };
 
@@ -27,6 +28,7 @@ pub(super) const TESTS: &[Test] = &[
     ("pages_in_rows", pages_in_rows),
     ("map_round_trip", map_round_trip),
     ("returns_memory", returns_memory),
+    ("spared_stacks", spared_stacks),
 ];
 
 /// `memcpy`, `memmove`, `memset` and `memcmp` of every length that takes a
@@ -469,4 +471,12 @@ fn map_round_trip() -> TestResult {
     )?;
     frame::free_frames(frame, 0);
     Ok(())
+}
+
+/// The threads of programs leave memory for the kernel's own.
+fn spared_stacks() -> TestResult {
+    let has_room = |purpose| KernelStack::new(LARGE_STACK_PAGES, purpose).is_ok();
+    let found = short_of_memory(|| [Purpose::Contents, Purpose::Kernel].map(has_room))?;
+    check(!found[0], "a program's thread took of the kernel's memory")?;
+    check(found[1], "the kernel had no memory for a thread of its own")
 }

@@ -58,6 +58,7 @@ use ::{
 use crate::{
     arch::{Arch, Context, Cpu, CurrentArch, Platform, User},
     mm::{
+        frame::Purpose,
         paging::MapError,
         stack::{KernelStack, LARGE_STACK_PAGES, TASK_STACK_PAGES},
         tlb,
@@ -332,7 +333,11 @@ fn new_task(
     stack_pages: usize,
     body: impl FnOnce() -> Next + Send + 'static,
 ) -> Result<Arc<Task>, MapError> {
-    let stack = KernelStack::new(stack_pages)?;
+    let purpose = match thread {
+        Some(_) => Purpose::Contents,
+        None => Purpose::Kernel,
+    };
+    let stack = KernelStack::new(stack_pages, purpose)?;
     let body: Box<Box<dyn FnOnce() -> Next + Send>> = Box::new(Box::new(body));
     let task = Arc::new(Task::new(
         name,

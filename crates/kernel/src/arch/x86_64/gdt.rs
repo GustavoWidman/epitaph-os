@@ -1,6 +1,6 @@
 use core::{arch::asm, cell::UnsafeCell};
 
-use crate::mm::stack::KernelStack;
+use crate::mm::{frame::Purpose, stack::KernelStack};
 
 pub(super) const KERNEL_CODE_SELECTOR: u16 = 0x08;
 const KERNEL_DATA_SELECTOR: u16 = 0x10;
@@ -45,7 +45,9 @@ unsafe impl Sync for CpuLocal {}
 
 impl CpuLocal {
     pub(super) fn new() -> Self {
-        let stack = || KernelStack::new(IST_STACK_PAGES).expect("no memory for an IST stack");
+        let stack = || {
+            KernelStack::new(IST_STACK_PAGES, Purpose::Kernel).expect("no memory for an IST stack")
+        };
         let ist_stacks = [stack(), stack(), stack(), stack()];
         let local = Self {
             gdt: UnsafeCell::new([
