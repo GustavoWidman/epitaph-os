@@ -14,11 +14,17 @@ use core::{
     cell::UnsafeCell,
     hint::spin_loop,
     ptr::null_mut,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
 };
 
+use cgroup::memory::Bytes;
+
 use super::{frame, heap, tlb};
-use crate::{percpu, smp};
+use crate::{
+    cgroup::memory,
+    percpu::{self, PerCpu},
+    smp,
+};
 
 /// Frames a CPU keeps.
 pub(super) const FRAMES: usize = 64;
@@ -33,8 +39,11 @@ pub(super) static CACHED_FRAMES: AtomicUsize = AtomicUsize::new(0);
 pub struct CpuCaches {
     frames: UnsafeCell<Stack<u32, FRAMES>>,
     objects: UnsafeCell<[Stack<*mut u8, OBJECTS>; CLASSES]>,
-    /// Set by another CPU that wants this one to empty its caches.
-    drain: AtomicBool,
+    /// The bytes of a group's pages that its next objects take.
+    bytes: Bytes,
+    /// What another CPU wants this one to empty: [`OBJECTS_AND_FRAMES`] or
+    /// [`BYTES`], or both.
+    drain: AtomicU8,
     /// Set while the owning CPU changes its caches.
     busy: AtomicBool,
 }
@@ -54,11 +63,15 @@ impl CpuCaches {
         Self {
             frames: UnsafeCell::new(Stack::new(0, FRAMES)),
             objects: UnsafeCell::new(objects),
-            drain: AtomicBool::new(false),
+            bytes: Bytes::new(),
+            drain: AtomicU8::new(0),
             busy: AtomicBool::new(false),
         }
     }
 }
+
+const OBJECTS_AND_FRAMES: u8 = 1;
+const BYTES: u8 = 2;
 
 impl Default for CpuCaches {
     fn default() -> Self {
@@ -126,13 +139,25 @@ pub(super) fn with_frames<R>(f: impl FnOnce(&mut Stack<u32, FRAMES>) -> R) -> Op
     with(|caches| f(unsafe { &mut *caches.frames.get() }))
 }
 
-/// Runs `f` on this CPU's magazine for heap size class `class`.
+/// Runs `f` on this CPU's magazine for heap size class `class` and the bytes
+/// it has charged ahead.
 #[inline(always)]
 pub(super) fn with_objects<R>(
     class: usize,
-    f: impl FnOnce(&mut Stack<*mut u8, OBJECTS>) -> R,
+    f: impl FnOnce(&mut Stack<*mut u8, OBJECTS>, &Bytes) -> R,
 ) -> Option<R> {
-    with(|caches| f(unsafe { &mut (*caches.objects.get())[class] }))
+    with(|caches| {
+        f(
+            unsafe { &mut (*caches.objects.get())[class] },
+            &caches.bytes,
+        )
+    })
+}
+
+/// Runs `f` on the bytes that this CPU has charged ahead.
+#[cfg(feature = "ktest")]
+pub fn with_bytes<R>(f: impl FnOnce(&Bytes) -> R) -> Option<R> {
+    with(|caches| f(&caches.bytes))
 }
 
 /// Runs `f` on this CPU's caches, or returns `None` when they are busy:
@@ -152,7 +177,7 @@ fn with<R>(f: impl FnOnce(&CpuCaches) -> R) -> Option<R> {
     let result = f(caches);
     caches.busy.store(false, Ordering::Release);
     // A drain asked for while the caches were busy was left to now.
-    if caches.drain.load(Ordering::Relaxed) {
+    if caches.drain.load(Ordering::Relaxed) != 0 {
         drain_if_asked();
     }
     Some(result)
@@ -175,47 +200,74 @@ pub fn drain_all() {
     let me = percpu::this().id;
     let others = || percpu::all().filter(|cpu| cpu.id != me);
     for cpu in others() {
-        cpu.caches.drain.store(true, Ordering::Release);
+        cpu.caches
+            .drain
+            .fetch_or(OBJECTS_AND_FRAMES, Ordering::Release);
         smp::kick_now(cpu);
     }
-    drain();
+    drain(OBJECTS_AND_FRAMES);
     for cpu in others() {
-        while cpu.caches.drain.load(Ordering::Acquire) {
+        while cpu.caches.drain.load(Ordering::Acquire) & OBJECTS_AND_FRAMES != 0 {
             tlb::poll();
             spin_loop();
         }
     }
 }
 
-/// Empties this CPU's caches if another CPU asked; the reschedule IPI
-/// calls it, and so does every change to the caches once it is done.
+fn ask(cpu: &PerCpu, what: u8) {
+    cpu.caches.drain.fetch_or(what, Ordering::Release);
+    smp::kick(cpu);
+}
+
+/// Has every CPU give back what it charged ahead to an account that `wanted`
+/// picks by its number. Others do so a little later.
+pub fn empty_bytes(wanted: impl Fn(u32) -> bool) {
+    let me = percpu::this();
+    for cpu in percpu::all().filter(|cpu| wanted(cpu.caches.bytes.account())) {
+        match cpu.id == me.id {
+            true => _ = drain(BYTES),
+            false => ask(cpu, BYTES),
+        }
+    }
+}
+
+/// Empties what another CPU asked this one to; the reschedule IPI calls it,
+/// and so does every change to the caches once it is done.
 pub fn drain_if_asked() {
     let caches = &percpu::this().caches;
     // Busy caches are this CPU's interrupted change, which drains them
     // once it is done.
-    if caches.drain.load(Ordering::Acquire) && drain() {
-        caches.drain.store(false, Ordering::Release);
+    let asked = caches.drain.load(Ordering::Acquire);
+    if asked != 0 && drain(asked) {
+        caches.drain.fetch_and(!asked, Ordering::Release);
     }
 }
 
-/// Empties this CPU's caches; returns false, leaving them, when they are
+/// Empties `what` this CPU has; returns false, leaving it, when its caches are
 /// busy.
-fn drain() -> bool {
+fn drain(what: u8) -> bool {
     let caches = &percpu::this().caches;
     if caches.busy.swap(true, Ordering::Acquire) {
         return false;
     }
-    // SAFETY: `busy` keeps every other user of the caches away.
-    let (objects, frames) = unsafe { (&mut *caches.objects.get(), &mut *caches.frames.get()) };
-    for (class, magazine) in objects.iter_mut().enumerate() {
-        magazine.drain_all(|object| unsafe { heap::free_to_slab(class, object) });
+    if what & BYTES != 0 {
+        if let Some((account, bytes)) = caches.bytes.empty() {
+            memory::loosen(account, bytes);
+        }
     }
-    let mut count = 0;
-    frames.drain_all(|pfn| {
-        frame::free_cached(pfn as usize);
-        count += 1;
-    });
-    count_cached(-count);
+    if what & OBJECTS_AND_FRAMES != 0 {
+        // SAFETY: `busy` keeps every other user of the caches away.
+        let (objects, frames) = unsafe { (&mut *caches.objects.get(), &mut *caches.frames.get()) };
+        for (class, magazine) in objects.iter_mut().enumerate() {
+            magazine.drain_all(|object| unsafe { heap::free_to_slab(class, object) });
+        }
+        let mut count = 0;
+        frames.drain_all(|pfn| {
+            frame::free_cached(pfn as usize);
+            count += 1;
+        });
+        count_cached(-count);
+    }
     caches.busy.store(false, Ordering::Release);
     true
 }

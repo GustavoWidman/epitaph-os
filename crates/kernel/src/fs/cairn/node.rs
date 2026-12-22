@@ -33,7 +33,7 @@ use crate::{
         pages::{Lookup, Pages},
         Completion, SECTOR_SIZE,
     },
-    cgroup::memory::Account,
+    cgroup::memory::{Account, ForAll},
     sched,
     sync::{Mutex, RwLock, SpinLock, SpinLockGuard, WriteGuard},
 };
@@ -193,6 +193,7 @@ impl Node {
             None => ACLS_NONE,
         };
         let generation = volume.generation() + 1;
+        let _for_all = ForAll::begin();
         let mut nodes = shared.nodes.lock();
         if let Some(node) = nodes.get(&id) {
             return Ok(node.clone());
@@ -302,6 +303,7 @@ impl Node {
     /// Keeps what `name` stands for, for a caller that holds the lock of the
     /// volume.
     fn name(&self, name: &[u8], id: Option<u64>) {
+        let _for_all = ForAll::begin();
         let mut names = self.names.lock();
         if let Some(entry) = names.get_mut(name) {
             *entry = id;

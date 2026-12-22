@@ -17,6 +17,7 @@ use super::{
     report, PAGE,
 };
 use crate::{
+    cgroup::memory::ForAll,
     mm,
     sched::{self, WaitQueue},
     sync::{ReadGuard, RwLock, SpinLock, WriteGuard},
@@ -322,6 +323,7 @@ impl Shelf {
         Writer {
             shelf: self,
             volume,
+            _for_all: ForAll::begin(),
         }
     }
 
@@ -465,6 +467,8 @@ impl Drop for Shelf {
 pub(super) struct Writer<'a> {
     shelf: &'a Shelf,
     volume: WriteGuard<'a, Volume<Disk>>,
+    /// The tree is the volume's, not of whoever changes it.
+    _for_all: ForAll,
 }
 
 impl Deref for Writer<'_> {

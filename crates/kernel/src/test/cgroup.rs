@@ -4,7 +4,10 @@
 //! happens where a test puts it.
 
 use alloc::{format, string::String, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 use ::cgroup::{memory::Kind, Effect, File, Id, ROOT};
 use abi::{AtFlags, OpenFlags, WatchMask, AT_FDCWD};
@@ -35,6 +38,7 @@ pub(super) const TESTS: &[Test] = &[
     ("forks_out_of_memory", forks_out_of_memory),
     ("races", races),
     ("memory_races", memory_races),
+    ("object_races", object_races),
 ];
 
 type Result<T> = core::result::Result<T, &'static str>;
@@ -550,4 +554,80 @@ fn memory_races() -> TestResult {
         world.remove(group).map_err(|_| "a group stays busy")?;
     }
     check(memory::accounts() == accounts, "an account is left")
+}
+
+/// Makes objects for processes that move between two groups, and frees them on
+/// whichever CPU. Once the groups are gone no account is left: the CPUs give
+/// back what they had ahead.
+fn object_races() -> TestResult {
+    const MAKERS: usize = 4;
+    const OBJECTS: usize = 20_000;
+
+    let accounts = memory::accounts();
+    let world = World::new()?;
+    world.control(ROOT, b"+pids")?;
+    world.control(ROOT, b"+memory")?;
+    let (first, a) = parent_in(&world, "/a")?;
+    let b = world.create("/b")?;
+    let mut payers = alloc::vec![first];
+    for _ in 1..MAKERS {
+        payers.push(Still::child_of(&payers[0], &world)?);
+    }
+    let payers = Arc::new(payers);
+    let objects = Arc::new(IrqSpinLock::new(Vec::new()));
+    let makers = Join::new();
+    for maker in 0..MAKERS {
+        let (payers, objects) = (payers.clone(), objects.clone());
+        makers.spawn(move || {
+            for round in 0..OBJECTS {
+                let size = [16, 112, 1280, 3072][round % 4];
+                let payer = memory::take_object_of(payers[maker].thread(), size);
+                check(payer != 0, "nobody pays for an object")?;
+                let before = {
+                    let mut objects = objects.lock();
+                    objects.push((payer, size));
+                    let at = round % objects.len();
+                    (objects.len() > 100).then(|| objects.swap_remove(at))
+                };
+                if let Some((payer, size)) = before {
+                    memory::give_object(payer, size);
+                }
+                if round % 64 == 0 {
+                    payers[maker].move_to([a, b][round / 64 % 2]);
+                    crate::sched::yield_now();
+                }
+            }
+            Ok(())
+        })?;
+    }
+    makers.wait(MAKERS)?;
+    let left = core::mem::take(&mut *objects.lock());
+    let bytes = |group| {
+        let stat = world.read(&format!("{group}/memory.stat"))?;
+        let mut lines = stat.lines();
+        let slab = lines.find_map(|line| line.strip_prefix("slab "));
+        slab.and_then(|slab| slab.parse::<usize>().ok())
+            .ok_or("no slab in memory.stat")
+    };
+    let used: usize = left.iter().map(|&(_, size)| size as usize).sum();
+    check(
+        bytes("/a")? + bytes("/b")? >= used,
+        "objects are not counted",
+    )?;
+    for (payer, size) in left {
+        memory::give_object(payer, size);
+    }
+    Arc::try_unwrap(payers)
+        .map_err(|_| "a thread is left")?
+        .into_iter()
+        .for_each(Still::end);
+    for group in ["/a", "/b"] {
+        world.remove(group).map_err(|_| "a group stays busy")?;
+    }
+    let until = crate::time::now() + Duration::from_secs(1);
+    while memory::accounts() != accounts {
+        check(crate::time::now() < until, "an account is left")?;
+        crate::sched::yield_now();
+    }
+    Ok(())
 }
