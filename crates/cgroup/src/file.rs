@@ -252,14 +252,14 @@ impl<T: Clone> Tree<T> {
 
     fn stat(&self, id: Id) -> String {
         let below = self.downward(id);
-        let mut text = format!("nr_descendants {}\n", below.len() - 1);
+        let group = self.group(id);
+        let mut text = format!("nr_descendants {}\n", group.descendants);
         for (controller, name) in self.available.named() {
             let with = |&&id: &&Id| self.controllers(id).contains(controller);
             let count = below.iter().filter(with).count();
             let _ = writeln!(text, "nr_subsys_{name} {count}");
         }
-        let removed = self.removed_descendants(id);
-        let _ = writeln!(text, "nr_dying_descendants {removed}");
+        let _ = writeln!(text, "nr_dying_descendants {}", group.removed_descendants);
         for (_, name) in self.available.named() {
             let _ = writeln!(text, "nr_dying_subsys_{name} 0");
         }
