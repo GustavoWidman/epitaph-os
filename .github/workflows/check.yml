@@ -69,6 +69,9 @@ jobs:
       # the disks of some machines take minutes for them.
       - name: Host tests
         run: TMPDIR=/dev/shm cargo test --workspace --exclude kernel --exclude loader --locked
+      # A workspace of its own, which `--workspace` leaves out.
+      - name: Tests of the service manager
+        run: TMPDIR=/dev/shm cargo test --manifest-path userspace/init/Cargo.toml --locked
       - name: Compare the units of two versions
         run: python3 nixos/test_restarts.py
       - uses: ./.github/actions/save

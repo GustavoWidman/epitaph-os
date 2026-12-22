@@ -1064,7 +1064,7 @@ nix develop -c cargo xtask lint    # the format, clippy on every target and feat
 | Job | What it runs |
 | --- | --- |
 | `lint` | `cargo xtask lint`, and whether the lockfiles match the manifests |
-| `unit tests` | `cargo test` of the crates that run on the host |
+| `unit tests` | `cargo test` of the crates that run on the host, and of the service manager in `userspace/init` |
 | `x86_64 on initramfs (1/2)` and `(2/2)`, `x86_64 on disk` | `cargo xtask test --arch x86_64`, on the runner's CPUs through KVM. Two runners split the initramfs tests. |
 | `aarch64 on initramfs (1/3)` to `(3/3)`, `aarch64 on disk` | Epitaph on emulated `aarch64`. Three runners split the initramfs tests. |
 | `x86_64 on disk (nixos)`, `aarch64 on disk (nixos)`, `aarch64 on disk (nixos-mixed)` | The boots of whole NixOS systems. On aarch64 the plain one has a runner of its own. |
