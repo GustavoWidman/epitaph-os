@@ -464,6 +464,8 @@ pub struct Exec {
     pub limits: Vec<Limit>,
     pub nice: Option<i32>,
     pub oom_score_adjust: Option<i32>,
+    /// Which memory a core dump has, if the unit says.
+    pub coredump_filter: Option<u64>,
     /// The bounding set, if the unit narrows it.
     pub bounding: Option<u64>,
     pub ambient: u64,
@@ -552,6 +554,7 @@ impl Default for Exec {
             limits: Vec::new(),
             nice: None,
             oom_score_adjust: None,
+            coredump_filter: None,
             bounding: None,
             ambient: 0,
             no_new_privileges: false,
@@ -599,7 +602,6 @@ pub const NOT_APPLIED: &[&str] = &[
     "CacheDirectoryAccounting",
     "CacheDirectoryQuota",
     "ConfigurationDirectoryQuota",
-    "CoredumpFilter",
     "ExtensionImagePolicy",
     "LogExtraFields",
     "LogFilterPatterns",
@@ -647,6 +649,39 @@ const REFUSED: &[&str] = &[
     "SetCredentialEncrypted",
     "SmackProcessLabel",
 ];
+
+/// What a core dump has where nobody says: anonymous memory, ELF headers and
+/// private memory of huge pages.
+pub const COREDUMP_FILTER: u64 = 0x33;
+
+/// Reads names of kinds of memory and hexadecimal masks as the bits of
+/// `/proc/<pid>/coredump_filter`.
+fn coredump_filter(value: &str) -> Option<u64> {
+    const KINDS: [&str; 9] = [
+        "private-anonymous",
+        "shared-anonymous",
+        "private-file-backed",
+        "shared-file-backed",
+        "elf-headers",
+        "private-huge",
+        "shared-huge",
+        "private-dax",
+        "shared-dax",
+    ];
+    value.split_whitespace().try_fold(0, |mask, word| {
+        let kind = KINDS.iter().position(|kind| *kind == word);
+        Some(match (word, kind) {
+            // Later kernels may have more.
+            ("all", _) => u64::from(u32::MAX),
+            ("default", _) => mask | COREDUMP_FILTER,
+            (_, Some(bit)) => mask | 1 << bit,
+            _ => {
+                let digits = word.strip_prefix("0x").unwrap_or(word);
+                mask | u64::from_str_radix(digits, 16).ok()?
+            }
+        })
+    })
+}
 
 impl Exec {
     /// Settles the standard streams that no setting named: output goes to the
@@ -766,6 +801,15 @@ impl Exec {
             "UMask" => self.umask = value::mode(value).ok_or("not a file mode")?,
             "Nice" => self.nice = Some(number(value, -20, 19)?),
             "OOMScoreAdjust" => self.oom_score_adjust = Some(number(value, -1000, 1000)?),
+            "CoredumpFilter" => {
+                self.coredump_filter = match value {
+                    "" => None,
+                    _ => {
+                        let more = coredump_filter(value).ok_or("not a kind of memory")?;
+                        Some(self.coredump_filter.unwrap_or(0) | more)
+                    }
+                };
+            }
             "CPUSchedulingPolicy" => {
                 self.scheduling = match value {
                     "" => None,

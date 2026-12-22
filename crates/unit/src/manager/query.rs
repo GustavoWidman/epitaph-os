@@ -298,6 +298,7 @@ impl Property {
                     let names: Vec<_> = capability_names(*n).collect();
                     names.join(" ").to_lowercase()
                 }
+                "CoredumpFilter" => format!("{n:#x}"),
                 "RestrictNamespaces" => namespaces(*n),
                 "MountFlags" => Propagation::ALL
                     .into_iter()

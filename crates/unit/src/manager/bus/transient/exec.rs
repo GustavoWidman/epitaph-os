@@ -111,6 +111,12 @@ impl Context {
                 }
                 return Ok(format!("{key}={}", literal(&paths.join(":"))?));
             }
+            "CoredumpFilter" => {
+                let U64(mask) = value else {
+                    return Err(invalid());
+                };
+                return Ok(format!("{key}={mask:#x}"));
+            }
             "TimerSlackNSec" => {
                 let U64(n) = value else { return Err(invalid()) };
                 return Ok(format!("{key}={n}"));

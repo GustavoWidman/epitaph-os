@@ -1116,6 +1116,13 @@ fn scheduling(exec: &Exec) -> Result<(), Failure> {
         fs::write("/proc/self/oom_score_adj", adjust.to_string())
             .step(OOM_ADJUST, || "set OOMScoreAdjust".to_string())?;
     }
+    if let Some(filter) = exec.coredump_filter {
+        match fs::write("/proc/self/coredump_filter", format!("{filter:#x}")) {
+            // A user namespace may keep the process from changing it.
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
+            result => result.step(LIMITS, || "set CoredumpFilter".to_string())?,
+        }
+    }
     if let Some(wanted) = exec.scheduling {
         set_policy(wanted.policy, wanted.priority, exec.scheduling_reset)
             .step(SCHEDULER, || "set CPUSchedulingPolicy".to_string())?;

@@ -657,3 +657,23 @@ fn each_setting_that_needs_a_namespace_is_named_without_one() {
     let plain = "ProtectControlGroups=yes";
     assert!(without(Namespace::Cgroup, plain).is_empty());
 }
+
+#[test]
+fn a_core_dump_has_the_memory_its_filter_names() {
+    let filter = |settings: &str| exec(settings).coredump_filter;
+    assert_eq!(filter(""), None);
+    for (value, mask) in [
+        ("default", 0x33),
+        ("private-anonymous shared-dax", 0x101),
+        ("elf-headers 0x4 8", 0x1c),
+        ("shared-huge all", 0xffff_ffff),
+        ("0", 0),
+    ] {
+        assert_eq!(filter(&format!("CoredumpFilter={value}")), Some(mask));
+    }
+    let twice = "CoredumpFilter=default\nCoredumpFilter=shared-file-backed";
+    assert_eq!(filter(twice), Some(0x3b));
+    assert_eq!(filter(&format!("{twice}\nCoredumpFilter=")), None);
+    // One that cannot be read changes nothing.
+    assert_eq!(filter("CoredumpFilter=1\nCoredumpFilter=1 stack"), Some(1));
+}
