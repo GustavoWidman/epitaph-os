@@ -112,6 +112,10 @@ const ORPHAN_WAIT: Duration = Duration::from_secs(1);
 /// for the access control lists it gets from the directory, and the
 /// directory's as it grows or turns into an indexed one.
 const NAME_CHANGE_BLOCKS: u64 = 9;
+/// How many commits a change that finds no room waits for, as on Linux. The
+/// blocks that one gives back may be gone again before the change gets to
+/// them, while others free as many for the next.
+const TRIES_FOR_ROOM: usize = 3;
 /// What [`Node`] knows about a file's capabilities.
 const FILE_CAPS_UNKNOWN: u8 = 0;
 const FILE_CAPS_NONE: u8 = 1;
@@ -630,10 +634,9 @@ impl Shared {
     }
 
     /// Makes `change` to the filesystem, with a commit first if the running
-    /// transaction is near what the journal holds, and with one commit and
-    /// another try if it finds no room, since blocks freed by the running
-    /// transaction come back only then. No trim holds blocks during that
-    /// try. The caller holds none of the locks a commit takes.
+    /// transaction is near what the journal holds, and tries it again as
+    /// [`Shared::after_commits`] while it finds no room. The caller holds none
+    /// of the locks a commit takes.
     ///
     /// A failed try must leave the filesystem whole, and no node behind it:
     /// what it did goes to the disk, and others change the filesystem before
@@ -647,18 +650,53 @@ impl Shared {
         change: impl Fn(&mut Filesystem<Source>) -> Result<T, Error>,
     ) -> Result<T, Errno> {
         self.after_change();
-        let first = change(&mut self.fs.write());
-        match first {
-            Err(Error::NoSpace) => {
-                if !sched::may_wait() {
-                    return Err(Errno::EAGAIN);
-                }
-                let _one = self.turn_to_commit();
-                self.commit_in_turn(None)?;
-                change(&mut self.fs.write()).map_err(report)
+        let attempt = || {
+            let result = change(&mut self.fs.write());
+            match result {
+                Err(Error::NoSpace) => Ok(None),
+                result => result.map(Some).map_err(report),
             }
-            result => result.map_err(report),
+        };
+        let first = attempt()?;
+        first.map_or_else(|| self.after_commits(attempt), Ok)
+    }
+
+    /// What `attempt` makes, tried again after each of up to
+    /// [`TRIES_FOR_ROOM`] commits while it finds no room, which it says with
+    /// `None`: blocks freed by the running transaction come back only with
+    /// its commit, and others may take them first. Without any to come back
+    /// there is no commit, so a call that fails on a full disk stays cheap,
+    /// but one more try, as a commit may have ended since the last. No trim
+    /// holds blocks during these tries.
+    fn after_commits<T>(&self, attempt: impl Fn() -> Result<Option<T>, Errno>) -> Result<T, Errno> {
+        if !sched::may_wait() {
+            return Err(Errno::EAGAIN);
         }
+        let _one = self.turn_to_commit();
+        for _ in 0..TRIES_FOR_ROOM {
+            let frees = self.commit_frees();
+            if frees {
+                self.commit_in_turn(None)?;
+            }
+            if let Some(done) = attempt()? {
+                return Ok(done);
+            }
+            if !frees {
+                break;
+            }
+        }
+        Err(Errno::ENOSPC)
+    }
+
+    /// Whether a commit gives blocks back: those freed since the last one, or
+    /// those of an unlinked file that nothing holds any more.
+    fn commit_frees(&self) -> bool {
+        let freed = self.fs.read().stats().uncommitted_blocks;
+        let doomed = || {
+            let orphans = self.orphans.lock();
+            first_doomed(&orphans, &self.nodes.lock(), &self.dirty.lock(), 0).is_some()
+        };
+        freed > 0 || doomed()
     }
 
     /// Writes the blocks the log holds to their places when the log lacks
@@ -850,23 +888,17 @@ impl Shared {
         }
     }
 
-    /// What `attempt` makes of the filesystem, tried again after a commit
-    /// if it says with `None` that it needs the blocks a commit frees.
+    /// What `attempt` makes of the filesystem, tried again as
+    /// [`Shared::after_commits`] for as long as it says with `None` that it
+    /// needs the blocks a commit frees.
     /// The caller holds none of the locks a commit takes.
     fn with_room<T>(
         &self,
         attempt: impl Fn(&Filesystem<Source>) -> Result<Option<T>, Errno>,
     ) -> Result<T, Errno> {
-        let first = attempt(&self.fs.read())?;
-        if let Some(done) = first {
-            return Ok(done);
-        }
-        if !sched::may_wait() {
-            return Err(Errno::EAGAIN);
-        }
-        let _one = self.turn_to_commit();
-        self.commit_in_turn(None)?;
-        attempt(&self.fs.read())?.ok_or(Errno::ENOSPC)
+        let attempt = || attempt(&self.fs.read());
+        let first = attempt()?;
+        first.map_or_else(|| self.after_commits(attempt), Ok)
     }
 
     fn unreserve(&self, blocks: u64) {
@@ -909,11 +941,7 @@ impl Shared {
         let mut orphans = self.orphans.lock();
         let mut nodes = self.nodes.lock();
         let mut dirty = self.dirty.lock();
-        let ino = orphans.range(from..).copied().find(|ino| {
-            nodes
-                .get(ino)
-                .is_some_and(|node| node.raw.lock().links == 0 && !is_held(node, &dirty))
-        })?;
+        let ino = first_doomed(&orphans, &nodes, &dirty, from)?;
         orphans.remove(&ino);
         dirty.remove(&ino);
         nodes.remove(&ino)
@@ -1050,6 +1078,21 @@ fn spare_blocks(stats: &ext4::Stats) -> u64 {
 /// `dirty`, holds `node`.
 fn is_held(node: &Arc<Node>, dirty: &BTreeMap<u32, Arc<Node>>) -> bool {
     Arc::strong_count(node) > 1 + usize::from(dirty.contains_key(&node.ino))
+}
+
+/// The first of `orphans` from inode `from` on that has no links and that
+/// nothing holds out of the tables `nodes` and `dirty`.
+fn first_doomed(
+    orphans: &BTreeSet<u32>,
+    nodes: &BTreeMap<u32, Arc<Node>>,
+    dirty: &BTreeMap<u32, Arc<Node>>,
+    from: u32,
+) -> Option<u32> {
+    orphans.range(from..).copied().find(|ino| {
+        nodes
+            .get(ino)
+            .is_some_and(|node| node.raw.lock().links == 0 && !is_held(node, dirty))
+    })
 }
 
 /// Runs the flusher of `shared`: a commit every [`COMMIT_INTERVAL`] that
