@@ -6,7 +6,7 @@ use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use abi::Errno;
-use net::netlink::AttributeWriter;
+use net::{netlink::AttributeWriter, Instant};
 
 use super::{need, Build, Expression, Op, Use};
 use crate::{
@@ -315,23 +315,38 @@ impl Counting {
         let own = context.meta.track.conn.as_ref()?;
         let now = context.host.now();
         let mut list = self.0.lock();
-        list.retain(|conn| {
-            let ended = match conn.has(status::CONFIRMED) {
-                true => conn.has(status::DYING) || conn.is_expired(now),
-                // Its first packet went nowhere.
-                false => Arc::strong_count(conn) == 1,
-            };
-            let closed = || {
-                let state = conn.tcp.lock().state;
-                matches!(state, tcp::State::TimeWait | tcp::State::Close)
-            };
-            !ended && !closed() && conn.id != own.id
-        });
-        if list.len() < Self::MOST {
+        if review(&mut list, Some(own), now) && list.len() < Self::MOST {
             list.push(own.clone());
         }
         Some(list.len() as u32)
     }
+}
+
+/// Whether a connection that was counted still counts.
+pub fn is_open(conn: &Arc<Conn>, now: Instant) -> bool {
+    let ended = match conn.has(status::CONFIRMED) {
+        true => conn.has(status::DYING) || conn.is_expired(now),
+        // Its first packet went nowhere.
+        false => Arc::strong_count(conn) == 1,
+    };
+    let closed = || {
+        let state = conn.tcp.lock().state;
+        matches!(state, tcp::State::TimeWait | tcp::State::Close)
+    };
+    !ended && !closed()
+}
+
+/// Forgets the connections of `list` that ended, and says whether `own`, that
+/// of a packet, is to be added: one that is under way and was not counted
+/// when it began counts only where there is no other.
+pub fn review(list: &mut Vec<Arc<Conn>>, own: Option<&Arc<Conn>>, now: Instant) -> bool {
+    let mut is_known = false;
+    list.retain(|conn| {
+        let is_open = is_open(conn, now);
+        is_known |= is_open && own.is_some_and(|own| own.id == conn.id);
+        is_open
+    });
+    own.is_some_and(|own| !is_known && (list.is_empty() || !own.has(status::ASSURED)))
 }
 
 /// So many connections at a time.
