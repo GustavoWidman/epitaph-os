@@ -92,6 +92,7 @@ impl Default for Neighbors {
         let defaults = CacheConfig::default();
         let config = CacheConfig {
             capacity: defaults.capacity / SHARDS,
+            held_bytes: SHARD_HELD_BYTES,
             ..defaults
         };
         let shard = || Shard {
@@ -232,15 +233,6 @@ fn resolve_pending(interface: &Interface, addr: IpAddr, packet: Pending) -> Opti
     let bytes = packet.packet.len();
     let result = {
         let mut shard = neighbors.shards[index].lock();
-        let resolved = shard
-            .cache
-            .get(key)
-            .is_some_and(|known| known.mac.is_some());
-        if !resolved && shard.cache.held().1 + bytes > SHARD_HELD_BYTES {
-            drop(shard);
-            interface.count(Count::SendDropped);
-            return None;
-        }
         let result = shard.cache.resolve(now, key, packet, bytes);
         rearm(&interface.net, index, &mut shard);
         result
@@ -263,7 +255,10 @@ fn resolve_pending(interface: &Interface, addr: IpAddr, packet: Pending) -> Opti
             }
             None
         }
-        Resolve::Solicit => {
+        Resolve::Solicit { dropped } => {
+            for _ in 0..dropped {
+                interface.count(Count::SendDropped);
+            }
             super::ethernet::solicit(interface, addr, None);
             None
         }

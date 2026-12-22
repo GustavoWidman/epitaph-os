@@ -58,6 +58,9 @@ pub struct Config {
     /// first; the newest packet is always held.
     pub queue_packets: usize,
     pub queue_bytes: usize,
+    /// The most bytes held for all neighbors together. A neighbor whose
+    /// packets have no room is resolved without them.
+    pub held_bytes: usize,
 }
 
 impl Default for Config {
@@ -73,6 +76,7 @@ impl Default for Config {
             failed_time: Duration::from_secs(15),
             queue_packets: 101,
             queue_bytes: 212_992,
+            held_bytes: usize::MAX,
         }
     }
 }
@@ -124,8 +128,9 @@ pub enum Resolve<P> {
     Send(Mac, P),
     /// Held until the neighbor resolves; `dropped` older packets made room.
     Held { dropped: usize },
-    /// Held, and resolution starts: send a solicitation to the group.
-    Solicit,
+    /// Resolution starts: send a solicitation to the group. The packet is
+    /// held, unless it is the one that `dropped` counts.
+    Solicit { dropped: usize },
     /// Refused: the cache is full of entries it may not evict.
     Dropped(P),
 }
@@ -248,11 +253,11 @@ impl<P> Phase<P> {
         }
     }
 
-    fn incomplete(packet: P, bytes: usize) -> Phase<P> {
-        Phase::Incomplete {
-            probes: 1,
-            queue: VecDeque::from([(packet, bytes)]),
-            bytes,
+    /// The packets and bytes that wait for the neighbor.
+    fn held(&self) -> (usize, usize) {
+        match self {
+            Phase::Incomplete { queue, bytes, .. } => (queue.len(), *bytes),
+            _ => (0, 0),
         }
     }
 }
@@ -272,6 +277,42 @@ pub struct Cache<P> {
     timers: BTreeSet<(Instant, Key)>,
     /// How many entries are an administrator's.
     fixed: usize,
+    /// The packets and bytes held for neighbors that are resolving.
+    held: Held,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Held {
+    packets: usize,
+    bytes: usize,
+}
+
+impl Held {
+    /// The first phase of a neighbor for which `packet` waits, if that has
+    /// room, and how many packets had none.
+    fn begin<P>(&mut self, packet: P, bytes: usize, most: usize) -> (Phase<P>, usize) {
+        let mut queue = VecDeque::new();
+        let fits = self.bytes + bytes <= most;
+        if fits {
+            queue.push_back((packet, bytes));
+            self.packets += 1;
+            self.bytes += bytes;
+        }
+        let bytes = if fits { bytes } else { 0 };
+        let phase = Phase::Incomplete {
+            probes: 1,
+            queue,
+            bytes,
+        };
+        (phase, usize::from(!fits))
+    }
+
+    /// Counts what waited in `phase` no more.
+    fn let_go<P>(&mut self, phase: &Phase<P>) {
+        let (packets, bytes) = phase.held();
+        self.packets -= packets;
+        self.bytes -= bytes;
+    }
 }
 
 /// The timer of an entry that stays.
@@ -284,6 +325,7 @@ impl<P> Cache<P> {
             entries: BTreeMap::new(),
             timers: BTreeSet::new(),
             fixed: 0,
+            held: Held::default(),
         }
     }
 
@@ -297,12 +339,7 @@ impl<P> Cache<P> {
 
     /// The packets and bytes held for neighbors that are resolving.
     pub fn held(&self) -> (usize, usize) {
-        self.entries
-            .values()
-            .fold((0, 0), |(packets, total), entry| match &entry.phase {
-                Phase::Incomplete { queue, bytes, .. } => (packets + queue.len(), total + bytes),
-                _ => (packets, total),
-            })
+        (self.held.packets, self.held.bytes)
     }
 
     pub fn get(&self, key: Key) -> Option<Neighbor> {
@@ -328,13 +365,9 @@ impl<P> Cache<P> {
             if !self.make_room() {
                 return Resolve::Dropped(packet);
             }
-            self.insert(
-                key,
-                Phase::incomplete(packet, bytes),
-                now + config.retrans_time,
-                now,
-            );
-            return Resolve::Solicit;
+            let (phase, dropped) = self.held.begin(packet, bytes, config.held_bytes);
+            self.insert(key, phase, now + config.retrans_time, now);
+            return Resolve::Solicit { dropped };
         };
         entry.used = now;
         match &mut entry.phase {
@@ -355,20 +388,29 @@ impl<P> Cache<P> {
             } => {
                 queue.push_back((packet, bytes));
                 *total += bytes;
+                let all = &mut self.held;
+                all.packets += 1;
+                all.bytes += bytes;
                 let mut dropped = 0;
-                while queue.len() > 1
-                    && (queue.len() > config.queue_packets || *total > config.queue_bytes)
+                while all.bytes > config.held_bytes
+                    || queue.len() > 1
+                        && (queue.len() > config.queue_packets || *total > config.queue_bytes)
                 {
-                    let (_, size) = queue.pop_front().expect("more than one");
+                    let Some((_, size)) = queue.pop_front() else {
+                        break;
+                    };
                     *total -= size;
+                    all.packets -= 1;
+                    all.bytes -= size;
                     dropped += 1;
                 }
                 Resolve::Held { dropped }
             }
             Phase::Failed => {
-                entry.phase = Phase::incomplete(packet, bytes);
+                let (phase, dropped) = self.held.begin(packet, bytes, config.held_bytes);
+                entry.phase = phase;
                 arm(&mut self.timers, key, entry, now + config.retrans_time);
-                Resolve::Solicit
+                Resolve::Solicit { dropped }
             }
         }
     }
@@ -409,6 +451,7 @@ impl<P> Cache<P> {
                 (Phase::Stale(mac), now + config.stale_time)
             };
             let previous = core::mem::replace(&mut entry.phase, phase);
+            self.held.let_go(&previous);
             arm(&mut self.timers, key, entry, timer);
             return match previous {
                 Phase::Incomplete { queue, .. } => {
@@ -478,6 +521,7 @@ impl<P> Cache<P> {
                     Some(now + config.retrans_time)
                 }
                 Phase::Incomplete { .. } | Phase::Probe { .. } => {
+                    self.held.let_go(&entry.phase);
                     let held = match core::mem::replace(&mut entry.phase, Phase::Failed) {
                         Phase::Incomplete { queue, .. } => {
                             queue.into_iter().map(|(packet, _)| packet).collect()
@@ -523,6 +567,7 @@ impl<P> Cache<P> {
         };
         self.timers.remove(&(entry.timer, key));
         self.fixed -= usize::from(entry.timer == NEVER);
+        self.held.let_go(&entry.phase);
         true
     }
 
@@ -544,6 +589,7 @@ impl<P> Cache<P> {
             Some(old) => {
                 self.timers.remove(&(old.timer, key));
                 self.fixed -= usize::from(old.timer == NEVER);
+                self.held.let_go(&old.phase);
                 Some(old.phase)
             }
             None if timer != NEVER && !self.make_room() => return (Vec::new(), false),
@@ -655,7 +701,10 @@ mod tests {
     fn resolution_holds_then_releases_in_order() {
         let mut cache: Cache<u32> = Cache::new(Config::default());
         let gw = key(2);
-        assert_eq!(cache.resolve(at(0.0), gw, 1, 100), Resolve::Solicit);
+        assert_eq!(
+            cache.resolve(at(0.0), gw, 1, 100),
+            Resolve::Solicit { dropped: 0 }
+        );
         assert_eq!(
             cache.resolve(at(0.1), gw, 2, 100),
             Resolve::Held { dropped: 0 }
@@ -676,7 +725,10 @@ mod tests {
     fn three_solicitations_a_second_apart_then_failure() {
         let mut cache: Cache<u32> = Cache::new(Config::default());
         let gw = key(2);
-        assert_eq!(cache.resolve(at(0.0), gw, 1, 100), Resolve::Solicit);
+        assert_eq!(
+            cache.resolve(at(0.0), gw, 1, 100),
+            Resolve::Solicit { dropped: 0 }
+        );
         assert_eq!(cache.next_deadline(), Some(at(1.0)));
         assert_eq!(cache.poll(at(0.999)), vec![]);
         let solicit = Action::Solicit { key: gw, to: None };
@@ -692,7 +744,10 @@ mod tests {
         );
         assert_eq!(state(&cache, gw), Some(State::Failed));
         // A packet for a failed neighbor starts resolution again.
-        assert_eq!(cache.resolve(at(4.0), gw, 2, 100), Resolve::Solicit);
+        assert_eq!(
+            cache.resolve(at(4.0), gw, 2, 100),
+            Resolve::Solicit { dropped: 0 }
+        );
         assert_eq!(cache.poll(at(5.0)).len(), 1);
         assert_eq!(cache.poll(at(6.0)).len(), 1);
         assert!(matches!(cache.poll(at(7.0))[..], [Action::Failed { .. }]));
@@ -764,6 +819,47 @@ mod tests {
         assert_eq!(cache.len(), 1);
         assert_eq!(cache.poll(at(60.0)), vec![]);
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn a_neighbor_resolves_though_others_fill_the_room() {
+        let config = Config {
+            held_bytes: 1000,
+            ..Config::default()
+        };
+        let mut cache: Cache<u32> = Cache::new(config);
+        let silent = key(3);
+        cache.resolve(at(0.0), silent, 1, 500);
+        cache.resolve(at(0.0), silent, 2, 500);
+        assert_eq!(cache.held(), (2, 1000));
+        let gw = key(2);
+        let started = Resolve::Solicit { dropped: 1 };
+        assert_eq!(cache.resolve(at(0.1), gw, 3, 100), started);
+        assert_eq!(
+            cache.resolve(at(0.2), gw, 4, 100),
+            Resolve::Held { dropped: 1 }
+        );
+        assert_eq!(cache.held(), (2, 1000));
+        let released = cache.update(at(0.3), gw, Some(GATEWAY), Update::ARP_REPLY);
+        assert_eq!(released, vec![]);
+        assert_eq!(state(&cache, gw), Some(State::Reachable));
+        // A packet for the silent one takes the room of its oldest.
+        assert_eq!(
+            cache.resolve(at(0.4), silent, 5, 400),
+            Resolve::Held { dropped: 1 }
+        );
+        assert_eq!(cache.held(), (2, 900));
+        for (seconds, held) in [(1.0, 2), (2.0, 2), (3.0, 0)] {
+            cache.poll(at(seconds));
+            assert_eq!(cache.held().0, held);
+        }
+        // What waits goes with its neighbor.
+        cache.resolve(at(4.0), silent, 6, 300);
+        cache.resolve(at(4.0), key(4), 7, 300);
+        cache.remove(silent);
+        assert_eq!(cache.held(), (1, 300));
+        cache.set(at(4.0), key(4), OTHER, State::Permanent);
+        assert_eq!(cache.held(), (0, 0));
     }
 
     #[test]
