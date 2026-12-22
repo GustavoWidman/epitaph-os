@@ -6,7 +6,7 @@
 //! it sends by the router's address, and passes the super-segments of TCP on to a link that takes smaller ones.
 
 use std::io::{ErrorKind, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, SocketAddr, SocketAddrV6, TcpListener, TcpStream, UdpSocket};
 use std::time::Duration;
 
 use cases::identity::expect;
@@ -14,6 +14,7 @@ use cases::namespaces::must;
 use cases::net::{
     get_int, set_int, socket_of, AF_INET, AF_INET6, IPPROTO_IP, IPPROTO_IPV6, IP_TTL, SOCK_RAW,
 };
+use cases::netlink::{RTA_OIF, RTN_UNICAST};
 use cases::networks::*;
 use cases::nftables::{masquerade, out_by, Batch, ACCEPT, POSTROUTING};
 
@@ -31,6 +32,9 @@ const PMTUDISC_PROBE: i32 = 3;
 const RTN_BLACKHOLE: u8 = 6;
 const RTN_UNREACHABLE: u8 = 7;
 const RTN_PROHIBIT: u8 = 8;
+
+/// `NDISC_REDIRECT`
+const REDIRECT: u8 = 137;
 
 const PORT: u16 = 7000;
 const EMSGSIZE: i32 = 90;
@@ -523,6 +527,50 @@ fn redirects() {
     expect(hear(&heard, "10.5.0.1"), want, "a redirect");
 }
 
+/// One whose address means something on that link only is told as well: the
+/// packet stays there.
+fn redirect_on_link() {
+    let [client, router] = [Machine::new(), Machine::new()];
+    client.join("up", &router, "near");
+    client.address("up", "fd01::2/64");
+    router.address("near", "fd01::1/64");
+    client.route("default6", "fd01::1");
+    let ready = || ipv6_ready(&client, "up", 2) && ipv6_ready(&router, "near", 2);
+    eventually("the addresses", ready);
+    let of = |machine: &Machine, name| {
+        let all = ipv6_addresses(machine, name).into_iter();
+        let mut local = all.filter(|(address, _)| address.segments()[0] == 0xfe80);
+        local.next().expect("an address of the link").0
+    };
+    let nearer = "fe80::3";
+    let index = router.index("near").to_ne_bytes();
+    expect(
+        router.try_route(RTN_UNICAST, "fd05::/64", nearer, &[(RTA_OIF, &index)]),
+        0,
+        "a route",
+    );
+    router.set("ipv6/conf/all/forwarding", 1);
+    let heard = listener(&client, true);
+    let from = SocketAddrV6::new(of(&client, "up"), 0, 0, client.index("up") as u32);
+    let near = must(client.on(|| UdpSocket::bind(from)), "a datagram socket");
+    send(&near, "fd05::1", 10);
+    let told = [nearer, "fd05::1"].map(|address| octets(address.parse().unwrap()).1);
+    let mut bytes = [0; 2048];
+    loop {
+        let (length, _) = must(heard.recv_from(&mut bytes), "a redirect");
+        let message = &bytes[..length];
+        match message[0] {
+            REDIRECT => {
+                expect(&message[8..40], &told.concat()[..], "what a redirect says");
+                return;
+            }
+            // Other messages of the link.
+            128.. => {}
+            kind => cases::fail(format!("the error {kind} {}", message[1])),
+        }
+    }
+}
+
 fn main() {
     let parts: [(&str, fn()); 9] = [
         ("settings", settings),
@@ -536,6 +584,7 @@ fn main() {
         ("sources and redirects", || {
             sources();
             redirects();
+            redirect_on_link();
         }),
     ];
     for (name, part) in parts {

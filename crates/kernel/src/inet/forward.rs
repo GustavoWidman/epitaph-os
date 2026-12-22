@@ -208,7 +208,7 @@ pub fn forward(
         return martian(config, link, &datagram);
     }
     let index = link.index();
-    if v6 && !in_scope(&datagram, index, out) || !v6 && has_source_route(&datagram) {
+    if v6 && !in_scope(&datagram, index, path.oif, out) || !v6 && has_source_route(&datagram) {
         return dropped();
     }
     if datagram.ttl <= 1 {
@@ -278,12 +278,13 @@ fn has_source_route(datagram: &Datagram) -> bool {
     }
 }
 
-/// Whether the addresses of an IPv6 packet mean anything on another link.
-fn in_scope(datagram: &Datagram, index: u32, out: &mut Queue) -> bool {
+/// Whether the addresses of an IPv6 packet, which came over the link `index`,
+/// mean anything on the link `oif`.
+fn in_scope(datagram: &Datagram, index: u32, oif: u32, out: &mut Queue) -> bool {
     if datagram.src.is_unspecified() || scope_of(datagram.dst) == scope::LINK {
         return false;
     }
-    if scope_of(datagram.src) == scope::LINK {
+    if scope_of(datagram.src) == scope::LINK && oif != index {
         icmp::error(datagram, Error::BeyondScope, index, out);
         return false;
     }
