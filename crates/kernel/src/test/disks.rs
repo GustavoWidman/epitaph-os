@@ -2,13 +2,17 @@
 //! gives the machine: 16 MiB that read as zeros.
 
 use alloc::{sync::Arc, vec, vec::Vec};
+use core::time::Duration;
 
 use abi::Errno;
 
 use super::{check, Test, TestResult};
 use crate::{
-    block::{self, virtio_scsi, watchdog, Batch, BlockDevice, Op, Segment, SECTOR_SIZE},
+    block::{self, nvme, virtio_scsi, watchdog, Batch, BlockDevice, Op, Segment, SECTOR_SIZE},
+    device::poll,
     mm::{self, frame, PAGE_SIZE},
+    sched,
+    sync::IrqSpinLock,
 };
 
 pub(super) const TESTS: &[Test] = &[
@@ -21,6 +25,11 @@ pub(super) const TESTS: &[Test] = &[
     (
         "a_command_lost_every_time_fails",
         a_command_lost_every_time_fails,
+    ),
+    // The last one, as the first NVMe disk is gone after it.
+    (
+        "a_read_is_lost_while_a_disk_is_found",
+        a_read_is_lost_while_a_disk_is_found,
     ),
 ];
 
@@ -122,6 +131,27 @@ fn a_command_lost_every_time_fails() -> TestResult {
         read_losing(0)? == [Ok(()), Ok(())],
         "a disk does not work after a read that failed",
     )
+}
+
+/// The controller loses the first read of a new disk, for its partitions. Its
+/// reset must not wait for the probe, which waits for the read.
+fn a_read_is_lost_while_a_disk_is_found() -> TestResult {
+    use core::sync::atomic::Ordering;
+    let found = Arc::new(IrqSpinLock::new(None));
+    let result = found.clone();
+    watchdog::LOSE.store(1, Ordering::SeqCst);
+    sched::spawn("ktest", move || {
+        let end = nvme::simulated::find_again();
+        *result.lock() = Some(end);
+    })
+    .map_err(|_| "cannot spawn a thread")?;
+    let ended = poll(Duration::from_secs(10), || found.lock().is_some());
+    let lost = watchdog::LOSE.swap(0, Ordering::SeqCst) == 0;
+    check(ended, "the probe never ends")?;
+    found.lock().take().unwrap_or(Ok(()))?;
+    check(lost, "no read was lost")?;
+    let disk = disk("nvme1n1")?;
+    read_page(&disk, 0)
 }
 
 /// One command times out, then every attempt times out, then a good

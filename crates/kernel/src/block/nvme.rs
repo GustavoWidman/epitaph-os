@@ -22,6 +22,9 @@ use core::{
 use nvme::{Capabilities, Command, Identify, Names, Pair};
 use spin::Once;
 
+#[cfg(feature = "ktest")]
+pub(crate) mod simulated;
+
 use super::{
     watchdog::{self, Watched},
     Disk, Driver, Features, Kind, Limits, Op, Request, SECTOR_SIZE,
@@ -207,50 +210,18 @@ pub fn probe(device: &Arc<Device>, function: Function) -> Result<(), &'static st
     controller.create_queues(&mut admin, queues)?;
     watchdog::watch(controller.clone());
 
-    let mut ordinal = 0;
-    let mut after = 0;
-    loop {
-        controller.command(&mut admin, |page| {
-            Command::identify(Identify::NamespacesAfter(after), page)
-        })?;
-        let listed = nvme::active_namespaces(&admin.page());
-        let Some(&last) = listed.last() else {
-            return Ok(());
-        };
-        if last <= after {
-            return Err("a namespace list that does not count up");
-        }
-        after = last;
-        for id in listed {
-            controller.command(&mut admin, |page| {
-                Command::identify(Identify::Namespace(id), page)
-            })?;
-            ordinal += 1;
-            let mut names = Names::read(&admin.page());
-            match nvme::namespace(&admin.page()) {
-                Ok(found) => {
-                    // An old controller does not know the command.
-                    let listed = controller.command(&mut admin, |page| {
-                        Command::identify(Identify::NamesOf(id), page)
-                    });
-                    if listed.is_ok() {
-                        names.add(&admin.page());
-                    }
-                    let wwid = names.best(&identity, id);
-                    let name = NamespaceName { ordinal, id, wwid };
-                    add_namespace(&on, &controller, &limits, name, &found);
-                }
-                Err(why) => log!(
-                    Warning,
-                    "Epitaph nvme{} ignores namespace {id}: {why}",
-                    controller.index
-                ),
-            }
-        }
-        if after >= u32::MAX - 1 {
-            return Ok(());
-        }
+    #[cfg(feature = "ktest")]
+    simulated::FOUND.lock().replace(controller.clone());
+
+    let mut found = Vec::new();
+    let listed = controller.list_namespaces(&mut admin, &identity, &mut found);
+    // A new disk is read for its partitions. If the controller loses such a
+    // read, its reset takes this lock.
+    drop(admin);
+    for (name, namespace) in found {
+        add_namespace(&on, &controller, &limits, name, &namespace);
     }
+    listed
 }
 
 /// The entries of an I/O queue pair.
@@ -431,6 +402,56 @@ impl Controller {
             0 => Ok(done.result),
             _ => Err("an admin command failed"),
         }
+    }
+
+    /// Adds the active namespaces that the driver can use to `found`, those
+    /// before an error as well.
+    fn list_namespaces(
+        &self,
+        admin: &mut Admin,
+        identity: &nvme::Identity,
+        found: &mut Vec<(NamespaceName, nvme::Namespace)>,
+    ) -> Result<(), &'static str> {
+        let mut ordinal = 0;
+        let mut after = 0;
+        while after < u32::MAX - 1 {
+            self.command(admin, |page| {
+                Command::identify(Identify::NamespacesAfter(after), page)
+            })?;
+            let listed = nvme::active_namespaces(&admin.page());
+            let Some(&last) = listed.last() else {
+                break;
+            };
+            if last <= after {
+                return Err("a namespace list that does not count up");
+            }
+            after = last;
+            for id in listed {
+                self.command(admin, |page| {
+                    Command::identify(Identify::Namespace(id), page)
+                })?;
+                ordinal += 1;
+                let mut names = Names::read(&admin.page());
+                match nvme::namespace(&admin.page()) {
+                    Ok(namespace) => {
+                        // An old controller does not know the command.
+                        let listed = self
+                            .command(admin, |page| Command::identify(Identify::NamesOf(id), page));
+                        if listed.is_ok() {
+                            names.add(&admin.page());
+                        }
+                        let wwid = names.best(identity, id);
+                        found.push((NamespaceName { ordinal, id, wwid }, namespace));
+                    }
+                    Err(why) => log!(
+                        Warning,
+                        "Epitaph nvme{} ignores namespace {id}: {why}",
+                        self.index
+                    ),
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Creates the I/O queues on a controller that has none and lets
