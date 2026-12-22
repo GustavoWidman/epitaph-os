@@ -131,3 +131,48 @@ pub const fn memory_type_is_usable(memory_type: u32) -> bool {
             | UEFI_MEMORY_TYPE_RUNTIME_SERVICES_DATA
     )
 }
+
+/// The most characters of the command line that the loader has room for. It
+/// shares a page with `BootInfo` and the random seed.
+/// `nixos/installed/entries.py` writes no longer one.
+pub const COMMAND_LINE_MAX: usize = 4096 - size_of::<BootInfo>() - SEED_MAX;
+
+/// Writes the options of a boot entry to `buffer` as ASCII, `?` for what is
+/// not, and returns their length. `None` if they do not fit: the end of the
+/// line may have the option that brings the machine back if the boot fails.
+pub fn command_line(options: &[u16], buffer: &mut [u8]) -> Option<usize> {
+    let line = buffer.get_mut(..options.len())?;
+    for (byte, &option) in line.iter_mut().zip(options) {
+        *byte = u8::try_from(option)
+            .ok()
+            .filter(|ascii| matches!(ascii, b' '..=b'~'))
+            .unwrap_or(b'?');
+    }
+    Some(options.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_installer_knows_the_longest_command_line() {
+        let installer = include_str!("../../../nixos/installed/entries.py");
+        let value = installer
+            .lines()
+            .find_map(|line| line.strip_prefix("COMMAND_LINE_MAX = "))
+            .and_then(|value| value.parse().ok());
+        assert_eq!(value, Some(COMMAND_LINE_MAX));
+    }
+
+    #[test]
+    fn a_command_line_is_whole_or_refused() {
+        let options = [b'a'.into(), 0xe9, b' '.into(), 7, b'~'.into()];
+        let mut buffer = [0; 6];
+        assert_eq!(command_line(&options, &mut buffer), Some(5));
+        assert_eq!(&buffer, b"a? ?~\0");
+        assert_eq!(command_line(&options, &mut buffer[..5]), Some(5));
+        assert_eq!(command_line(&options, &mut buffer[..4]), None);
+        assert_eq!(command_line(&[], &mut []), Some(0));
+    }
+}

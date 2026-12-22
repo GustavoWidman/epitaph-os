@@ -24,6 +24,9 @@ from pathlib import Path
 # Room that stays free on the ESP: for systemd-boot's own files, and for the
 # temporary copies of the loader's configuration.
 SLACK = 1 << 20
+# The characters that the loader has room for, as in crates/boot/src/lib.rs. It
+# starts no entry with more options, and the firmware may then wait for a key.
+COMMAND_LINE_MAX = 3872
 # Boots in a row that were confirmed and then ended without a shutdown.
 CRASHES = 3
 LOADER = "4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
@@ -234,7 +237,9 @@ class Generation:
         # The running system finds its own entry by this.
         self.name = identity("\n".join(head), options, spec["options"])
         self.entry = f"{self.name}.conf"
-        text = head + [f"options {options} epitaph.entry={self.name} {spec['options']}"]
+        options = f"{options} epitaph.entry={self.name} {spec['options']}"
+        self.over = len(options.encode("utf-16-le")) // 2 - COMMAND_LINE_MAX
+        text = head + [f"options {options}"]
         self.text = "".join(f"{line}\n" for line in text).encode()
 
 
@@ -341,6 +346,13 @@ def install(machine, system):
     chosen = found.get(system)
     if chosen is None:
         raise Problem(f"NixOS wrote no entry for {system}")
+    if chosen.over > 0:
+        raise Problem(
+            f"the kernel's command line of {system} is {chosen.over} characters too long for"
+            " Epitaph's loader. Shorten boot.kernelParams. The machine starts NixOS"
+        )
+    # An older one of that kind gets no entry.
+    found = {name: generation for name, generation in found.items() if generation.over <= 0}
     machine.files.mkdir(parents=True, exist_ok=True)
     state = last_seen(machine)
     if state and machine.on_epitaph():
