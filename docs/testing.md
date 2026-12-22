@@ -83,7 +83,7 @@ These existing tests exercise concurrency and races across kernel subsystems:
 | Area | Filters |
 | --- | --- |
 | `io_uring` | `disk::uring_stress`, `disk::uring`, `user::uring_ends`, `user::uring_sqpoll`, `store::liburing` |
-| Futexes | `user::futex_stress`, `user::wakeups` |
+| Futexes | `user::futex_stress`, `user::futex_pi_stress`, `user::wakeups` |
 | Swap | `swap::stress`, `swap::claim`, `swap::racing_off`, `swap::model` |
 | Signals and tracing | `user::clone_signals`, `user::signal_handover`, `user::signal_awaited`, `user::signal_unblock`, `user::ptrace_storm`, `user::ptrace_races` |
 | Fork, exec, memory and scheduler | `user::fork_threads`, `user::exec_threads`, `user::fault_threads`, `user::munmap_race`, `user::epoll_threads`, `user::cgroup_removed`, `cgroup::races`, `cgroup::memory_races`, `sched::moves_between_groups` |

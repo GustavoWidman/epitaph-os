@@ -9,6 +9,7 @@ use cred::Capability;
 
 use super::{signal::find_thread, Result};
 use crate::{
+    futex,
     mm::PAGE_SIZE,
     percpu::{self, CpuSet},
     process::{self, current, Pid, Process, RLIMIT_NICE, RLIMIT_RTPRIO},
@@ -84,6 +85,7 @@ fn policy(number: u32) -> Result<(Policy, bool)> {
 /// Changes how `task` is scheduled, and with that the slack of its sleeps.
 fn change(task: &Arc<Task>, how: impl FnOnce(Scheduling) -> Result<Scheduling>) -> Result<()> {
     sched::set_scheduling(task, how)?;
+    futex::pi::rerank(task);
     if let Some(user) = task.user() {
         user.timer_slack
             .follow(task.scheduling().policy.is_realtime());

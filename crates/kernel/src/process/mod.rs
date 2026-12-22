@@ -89,6 +89,7 @@ use crate::{
     aio,
     arch::{TrapFrame, UserContext},
     cgroup::memory::{self, Preference},
+    futex,
     ipc::sem::Undo,
     mm::{
         tlb::{self, Root, Scope},
@@ -1706,6 +1707,8 @@ pub struct Thread {
     clear_child_tid: AtomicU64,
     /// `set_robust_list`: the head of the robust futex list.
     robust_list: AtomicU64,
+    /// What it has to do with futexes that the kernel hands over.
+    pub stake: futex::pi::Stake,
     pub rseq: rseq::Registration,
     /// The `vfork` parent waits for this until the thread execs or exits.
     vfork: IrqSpinLock<Option<Arc<Completion>>>,
@@ -1794,6 +1797,7 @@ impl Thread {
             clear_child_tid: AtomicU64::new(0),
             persona: AtomicU32::new(0),
             robust_list: AtomicU64::new(0),
+            stake: futex::pi::Stake::default(),
             rseq: rseq::Registration::default(),
             vfork: IrqSpinLock::new(None),
             io_context: Once::new(),

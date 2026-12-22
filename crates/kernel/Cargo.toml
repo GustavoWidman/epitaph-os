@@ -46,6 +46,7 @@ cpio.workspace = true
 cred.workspace = true
 efi.workspace = true
 epitaph-boot.workspace = true
+pi.workspace = true
 pressure.workspace = true
 ram.workspace = true
 sched.workspace = true
