@@ -1405,6 +1405,21 @@ fn units_and_their_dependencies_are_listed() {
 }
 
 #[test]
+fn list_jobs_keeps_to_the_units_it_names() {
+    let slow = "[Service]\nType=notify\nExecStart=/daemon\n";
+    let mut world = world(&[("one.service", slow), ("two.service", slow)]);
+    world.start("one.service");
+    world.start("two.service");
+    for line in ["list-jobs two.service", "list-jobs tw*"] {
+        let out = ask(&mut world, line).out;
+        assert!(out.contains("two.service") && !out.contains("one.service"));
+        assert!(out.ends_with("\n1 jobs listed.\n"), "{out}");
+    }
+    // As systemd does, it takes a name for what it is.
+    assert_eq!(ask(&mut world, "list-jobs two").out, "No jobs listed.\n");
+}
+
+#[test]
 fn a_list_has_a_legend_unless_it_is_asked_without() {
     let mut world = world(&[(
         "slow.service",
