@@ -10,7 +10,7 @@ use alloc::{
 use core::fmt::Write;
 
 use abi::{Errno, Rlimit};
-use cred::{Capability, Cred};
+use cred::Capability;
 use vfs::{FileOps, OpenFile, PollEvents, Result};
 
 use super::pid::with_thread;
@@ -69,12 +69,8 @@ pub(super) fn wait_channel(process: &Process, task: &Arc<Task>) -> String {
 }
 
 /// `/proc/<pid>/stack`: the calls on the kernel stack of a thread that
-/// sleeps, as addresses in the kernel. Only if `opener`, who opened the file,
-/// has `CAP_SYS_ADMIN`.
-pub(super) fn stack(process: &Process, task: &Arc<Task>, opener: &Cred) -> Result<String> {
-    opener
-        .require(Capability::SysAdmin)
-        .map_err(|_| Errno::EACCES)?;
+/// sleeps, as addresses in the kernel.
+pub(super) fn stack(process: &Process, task: &Arc<Task>) -> String {
     let words: Vec<u64> = process.with_threads(|threads| {
         // Only a thread in the list is sure to keep its stack.
         match threads.iter().any(|thread| Arc::ptr_eq(thread, task)) {
@@ -88,7 +84,7 @@ pub(super) fn stack(process: &Process, task: &Arc<Task>, opener: &Cred) -> Resul
         let call = if hidden { 0 } else { call };
         let _ = writeln!(text, "[<0>] {call:#x}");
     }
-    Ok(text)
+    text
 }
 
 /// `/proc/<pid>/limits`.
