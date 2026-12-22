@@ -3,7 +3,10 @@
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use abi::Errno;
-use net::{netlink::AttributeWriter, wire::protocol};
+use net::{
+    netlink::AttributeWriter,
+    wire::{protocol, tcp, udp},
+};
 
 use super::{
     families, known, Fields, Info, Known, FORWARD, INPUT, MOST_DSCP, OUTPUT, POSTROUTING,
@@ -155,9 +158,11 @@ impl Match {
         })
     }
 
-    fn holds(&self, context: &Context) -> bool {
+    /// Whether the packet is one of those it is for, or nothing when that
+    /// cannot be told, as the packet ends inside of its header.
+    fn holds(&self, context: &Context) -> Option<bool> {
         let fields = &self.info.fields();
-        match self.info.known.name {
+        Some(match self.info.known.name {
             "addrtype" => self.address_type(fields, context),
             "comment" => true,
             "conntrack" => self.connection(fields, context),
@@ -167,7 +172,7 @@ impl Match {
             }
             "dscp" => (context.datagram.tos >> 2 == fields.u8(0)) != (fields.u8(1) != 0),
             "mark" => masked(fields, context.meta.mark),
-            "icmp" | "icmp6" => icmp(fields, context),
+            "icmp" | "icmp6" => return icmp(fields, context),
             "iprange" => range(fields, context),
             "length" => {
                 let length = context.datagram.packet.len();
@@ -187,7 +192,7 @@ impl Match {
                     .and_then(|header| header.get(6..12));
                 src.is_some_and(|src| (*src == fields.array::<6>(0)) != (fields.u32(8) != 0))
             }
-            "multiport" => multiport(fields, context),
+            "multiport" => return multiport(fields, context),
             "owner" => owner(fields, context),
             "physdev" => physical(fields, context),
             "pkttype" => {
@@ -204,25 +209,14 @@ impl Match {
                 fields.u32(0) & bit != 0
             }
             "statistic" => self.statistic(fields, context),
-            "tcp" => tcp(fields, context),
+            "tcp" => return tcp(fields, context),
             "tos" => {
                 let same = context.datagram.tos & fields.u8(0) == fields.u8(1);
                 same != (fields.u8(2) != 0)
             }
-            "udp" => {
-                let Some((protocol::UDP, upper)) = context.upper() else {
-                    return false;
-                };
-                let inverted = fields.u8(8);
-                let port = |at: usize, upper_at: usize, bit: u8| {
-                    let port = be16(upper, upper_at);
-                    let within = (fields.u16(at)..=fields.u16(at + 2)).contains(&port);
-                    upper.len() >= 8 && within != (inverted & bit != 0)
-                };
-                port(0, 0, 1) && port(4, 2, 2)
-            }
+            "udp" => return udp(fields, context),
             _ => false,
-        }
+        })
     }
 
     fn statistic(&self, fields: &Fields, context: &Context) -> bool {
@@ -448,19 +442,27 @@ fn masked(fields: &Fields, mark: u32) -> bool {
     (mark & fields.u32(4) == fields.u32(0)) != (fields.u8(8) != 0)
 }
 
-fn icmp(fields: &Fields, context: &Context) -> bool {
+/// The first bytes of what the packet carries. A later fragment has no header
+/// and is of no rule that asks for one; of a packet that ends inside of its
+/// header nothing can be told.
+fn header<const N: usize>(context: &Context) -> Option<Option<[u8; N]>> {
+    if !context.has_upper() {
+        return Some(None);
+    }
+    let mut header = [0; N];
+    context.load_upper(0, &mut header).then_some(Some(header))
+}
+
+fn icmp(fields: &Fields, context: &Context) -> Option<bool> {
     const ANY: u8 = 0xff;
-    let Some((_, upper)) = context.upper() else {
-        return false;
-    };
-    let &[kind, code, ..] = upper else {
-        return false;
+    let Some([kind, code, ..]) = header::<8>(context)? else {
+        return Some(false);
     };
     let wanted = fields.u8(0);
     let codes = fields.u8(1)..=fields.u8(2);
     let any = wanted == ANY && context.is_v4();
     let same = any || wanted == kind && codes.contains(&code);
-    same != (fields.u8(3) & 1 != 0)
+    Some(same != (fields.u8(3) & 1 != 0))
 }
 
 fn range(fields: &Fields, context: &Context) -> bool {
@@ -474,13 +476,13 @@ fn range(fields: &Fields, context: &Context) -> bool {
     is(1, 0x10, 0, context.datagram.src) && is(2, 0x20, 32, context.datagram.dst)
 }
 
-fn multiport(fields: &Fields, context: &Context) -> bool {
+fn multiport(fields: &Fields, context: &Context) -> Option<bool> {
     const SOURCE: u8 = 0;
     const DESTINATION: u8 = 1;
-    let Some((_, upper)) = context.upper().filter(|(_, upper)| upper.len() >= 4) else {
-        return false;
+    let Some(ports) = header::<4>(context)? else {
+        return Some(false);
     };
-    let (source, destination) = (be16(upper, 0), be16(upper, 2));
+    let (source, destination) = (be16(&ports, 0), be16(&ports, 2));
     let count = usize::from(fields.u8(1)).min(15);
     let mut index = 0;
     let mut found = false;
@@ -500,7 +502,7 @@ fn multiport(fields: &Fields, context: &Context) -> bool {
             _ => range.contains(&source) || range.contains(&destination),
         };
     }
-    found != (fields.u8(47) != 0)
+    Some(found != (fields.u8(47) != 0))
 }
 
 /// `XT_OWNER_SUPPL_GROUPS`
@@ -555,32 +557,74 @@ fn reverse_path(flags: u8, context: &Context) -> bool {
     back.holds(context) != (flags & INVERTED != 0)
 }
 
-fn tcp(fields: &Fields, context: &Context) -> bool {
+fn tcp(fields: &Fields, context: &Context) -> Option<bool> {
     const SOURCE: u8 = 1;
     const DESTINATION: u8 = 2;
     const FLAGS: u8 = 4;
     const OPTION: u8 = 8;
-    let Some((protocol::TCP, upper)) = context.upper() else {
-        return false;
-    };
-    if upper.len() < net::wire::tcp::HEADER {
-        return false;
+    if context.datagram.protocol != protocol::TCP {
+        return Some(false);
     }
+    // A fragment that begins inside of the header would write over it.
+    if context.is_v4() && context.fragment_offset() == 8 {
+        return None;
+    }
+    let Some(header) = header::<{ tcp::HEADER }>(context)? else {
+        return Some(false);
+    };
     let inverted = fields.u8(11);
     let is = |holds: bool, bit: u8| holds != (inverted & bit != 0);
     let within = |at: usize, port: u16| (fields.u16(at)..=fields.u16(at + 2)).contains(&port);
-    let flags = upper[13] & fields.u8(9) == fields.u8(10);
-    let option = fields.u8(8);
-    is(within(0, be16(upper, 0)), SOURCE)
-        && is(within(4, be16(upper, 2)), DESTINATION)
-        && is(flags, FLAGS)
-        && (option == 0 || is(has_option(upper, option), OPTION))
+    let flags = header[13] & fields.u8(9) == fields.u8(10);
+    let holds = is(within(0, be16(&header, 0)), SOURCE)
+        && is(within(4, be16(&header, 2)), DESTINATION)
+        && is(flags, FLAGS);
+    match fields.u8(8) {
+        option if holds && option != 0 => Some(is(has_option(context, &header, option)?, OPTION)),
+        _ => Some(holds),
+    }
 }
 
-fn has_option(upper: &[u8], wanted: u8) -> bool {
-    let header = usize::from(upper[12] >> 4) * 4;
-    let options = upper.get(net::wire::tcp::HEADER..header);
-    options.is_some_and(|options| crate::expr::option(options, wanted).is_some())
+/// Whether a segment has an option, or nothing when it ends before its
+/// options do.
+fn has_option(context: &Context, header: &[u8; tcp::HEADER], wanted: u8) -> Option<bool> {
+    const MOST: usize = 60 - tcp::HEADER;
+    /// `TCPOPT_NOP`
+    const PADDING: u8 = 1;
+    let length = usize::from(header[12] >> 4) * 4;
+    let mut options = [0; MOST];
+    let options = &mut options[..length.checked_sub(tcp::HEADER)?];
+    if !context.load_upper(tcp::HEADER, options) {
+        return None;
+    }
+    // One that ends the list or is no longer than nothing does not end the
+    // search, as in Linux.
+    let mut at = 0;
+    while let Some(&kind) = options.get(at) {
+        if kind == wanted {
+            return Some(true);
+        }
+        at += match options.get(at + 1) {
+            Some(&length) if kind > PADDING => usize::from(length).max(1),
+            _ => 1,
+        };
+    }
+    Some(false)
+}
+
+fn udp(fields: &Fields, context: &Context) -> Option<bool> {
+    if context.datagram.protocol != protocol::UDP {
+        return Some(false);
+    }
+    let Some(header) = header::<{ udp::HEADER }>(context)? else {
+        return Some(false);
+    };
+    let inverted = fields.u8(8);
+    let port = |at: usize, port: u16, bit: u8| {
+        let within = (fields.u16(at)..=fields.u16(at + 2)).contains(&port);
+        within != (inverted & bit != 0)
+    };
+    Some(port(0, be16(&header, 0), 1) && port(4, be16(&header, 2), 2))
 }
 
 impl Expression for Match {
@@ -594,8 +638,9 @@ impl Expression for Match {
 
     fn run(&self, _: &mut Registers, context: &mut Context, _: &Table) -> Verdict {
         match self.holds(context) {
-            true => Verdict::Continue,
-            false => Verdict::Break,
+            Some(true) => Verdict::Continue,
+            Some(false) => Verdict::Break,
+            None => Verdict::Drop,
         }
     }
 

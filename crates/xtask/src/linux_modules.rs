@@ -181,7 +181,7 @@ const XTABLES: [&str; 73] = [
 /// What the user boot loads: the packet sockets its tests open, the interfaces
 /// they make, overlay and configfs mounts, some extensions of iptables, and
 /// what lists sockets.
-pub(crate) const USER: [&str; 28] = [
+pub(crate) const USER: [&str; 30] = [
     "xhci_pci",
     "usbhid",
     "hid_generic",
@@ -200,7 +200,9 @@ pub(crate) const USER: [&str; 28] = [
     "xt_comment",
     "xt_length",
     "xt_mark",
+    "xt_multiport",
     "xt_statistic",
+    "xt_tcpudp",
     "8021q",
     "macvlan",
     "tun",

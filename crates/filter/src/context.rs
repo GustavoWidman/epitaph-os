@@ -421,6 +421,12 @@ impl Context<'_> {
             .then(|| (self.datagram.protocol, self.datagram.upper_front()))
     }
 
+    /// Fills `out` with what the packet carries from `at` on, its header
+    /// first, wherever that lies; false when it ends before.
+    pub fn load_upper(&self, at: usize, out: &mut [u8]) -> bool {
+        at + out.len() <= self.datagram.upper_len() && self.load(self.datagram.upper + at, out)
+    }
+
     /// Where in its datagram a fragment lies.
     pub fn fragment_offset(&self) -> usize {
         if !self.datagram.fragment {

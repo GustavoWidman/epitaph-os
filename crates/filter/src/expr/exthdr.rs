@@ -190,7 +190,7 @@ impl Exthdr {
 }
 
 /// Where the option of a kind starts in `options`, and its length.
-pub fn option(options: &[u8], wanted: u8) -> Option<(usize, usize)> {
+fn option(options: &[u8], wanted: u8) -> Option<(usize, usize)> {
     let mut at = 0;
     while at < options.len() {
         let length = match options[at] {

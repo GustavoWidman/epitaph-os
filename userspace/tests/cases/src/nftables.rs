@@ -145,13 +145,25 @@ impl Batch {
 
     /// One more rule at the end of `chain`.
     pub fn rule(self, chain: &str, expressions: &[Vec<Vec<u8>>]) -> Batch {
+        self.rule_with(chain, expressions, &[])
+    }
+
+    /// The same for packets of `protocol`, as the matches of iptables that
+    /// read its header want to be told.
+    pub fn rule_for(self, chain: &str, protocol: u8, expressions: &[Vec<Vec<u8>>]) -> Batch {
+        let compat = nest(&[(1, &be(protocol.into())), (2, &be(0))]);
+        self.rule_with(chain, expressions, &[(5, &compat)])
+    }
+
+    fn rule_with(self, chain: &str, expressions: &[Vec<Vec<u8>>], more: &[(u16, &[u8])]) -> Batch {
         let list: Vec<(u16, &[u8])> = expressions
             .iter()
             .flatten()
             .map(|one| (1, &one[..]))
             .collect();
         let table = self.table.clone();
-        let attributes = [(1, &table[..]), (2, &text(chain)[..]), (4, &nest(&list))];
+        let (chain, list) = (text(chain), nest(&list));
+        let attributes = [&[(1, &table[..]), (2, &chain), (4, &list)], more].concat();
         self.message(NEW_RULE, NLM_F_CREATE | NLM_F_APPEND, &attributes)
     }
 
