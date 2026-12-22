@@ -605,7 +605,7 @@ pub fn end(net: &Net) {
         connection.abort();
     }
     net.netfilter.end();
-    net.inet.groups.end();
+    net.inet.groups.end(net);
 }
 
 /// The stack's clock.
@@ -1574,7 +1574,7 @@ fn dispatch(datagram: &Datagram, index: u32, group: bool, meta: &Meta, out: &mut
     match datagram.protocol {
         ip::UDP => udp::input(datagram, index, group, meta, out),
         2 if !v6 => {
-            multicast::reports::input(out.net, index, datagram);
+            multicast::input(out.net, index, datagram);
             icmp::deliver_raw(out.net, datagram, 2, index);
         }
         ip::ICMP | ip::ICMPV6 => icmp::input(datagram, index, out),

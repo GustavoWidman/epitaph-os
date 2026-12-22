@@ -36,6 +36,7 @@ pub mod frag;
 pub mod gso;
 pub mod icmp;
 pub mod ip;
+pub mod multicast;
 pub mod neighbor;
 pub mod netlink;
 pub mod pile;

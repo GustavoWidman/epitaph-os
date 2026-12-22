@@ -292,6 +292,27 @@ static PERF_PARANOID: AtomicI32 = AtomicI32::new(2);
 const COMPAT_MIN: u32 = if cfg!(target_arch = "aarch64") { 11 } else { 8 };
 static COMPAT_BITS: AtomicU32 = AtomicU32::new(COMPAT_MIN);
 
+/// The entry of a number among the settings of a network namespace, within a
+/// range.
+macro_rules! net_number {
+    ($field:ident, $range:expr) => {
+        Entry::NetSetting(
+            |net| {
+                let value = net.inet.settings.$field.load(Ordering::Relaxed);
+                format!("{value}\n")
+            },
+            |net, text| {
+                let value = conf::parse(text)?;
+                if !$range.contains(&value) {
+                    return Err(abi::Errno::EINVAL);
+                }
+                net.inet.settings.$field.store(value, Ordering::Relaxed);
+                Ok(())
+            },
+        )
+    };
+}
+
 static SYS_NET_CORE: Table = Table {
     id: 21,
     entries: &[
@@ -323,6 +344,7 @@ static SYS_NET_CORE: Table = Table {
                 |text| set_network_limit(&netdev::qdisc::BACKLOG, text),
             ),
         ),
+        ("optmem_max", net_number!(optmem_max, (0..))),
         (
             "dev_weight",
             Entry::Control(
@@ -440,27 +462,6 @@ static SYS_NET_NETFILTER: Table = Table {
         ),
     ],
 };
-
-/// The entry of a number among the settings of a network namespace, within a
-/// range.
-macro_rules! net_number {
-    ($field:ident, $range:expr) => {
-        Entry::NetSetting(
-            |net| {
-                let value = net.inet.settings.$field.load(Ordering::Relaxed);
-                format!("{value}\n")
-            },
-            |net, text| {
-                let value = conf::parse(text)?;
-                if !$range.contains(&value) {
-                    return Err(abi::Errno::EINVAL);
-                }
-                net.inet.settings.$field.store(value, Ordering::Relaxed);
-                Ok(())
-            },
-        )
-    };
-}
 
 static SYS_NET_IPV4: Table = Table {
     id: 9,

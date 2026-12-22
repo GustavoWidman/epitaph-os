@@ -498,6 +498,10 @@ impl Device for Net {
                 .and_then(|port| port.link())
                 .is_some_and(|link| {
                     let net = &link.interface.net;
+                    // Any program can join thousands, and interrupts are off.
+                    if net.inet.groups.exceeds(link.index(), MAX_FILTERS) {
+                        return false;
+                    }
                     let groups = super::proc::hardware_groups(net, &net.config(), &link);
                     if groups.len() > MAX_FILTERS {
                         return false;
