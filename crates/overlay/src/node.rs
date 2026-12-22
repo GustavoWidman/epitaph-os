@@ -6,7 +6,11 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::{any::Any, ops::Range, sync::atomic::Ordering};
+use core::{
+    any::Any,
+    ops::Range,
+    sync::atomic::{fence, AtomicUsize, Ordering},
+};
 
 use abi::FallocFlags;
 use spin::{Mutex, RwLock};
@@ -173,6 +177,34 @@ pub struct Node {
     tag: Tag,
     pub listing: Mutex<Option<Arc<Listing>>>,
     usage: FileUsage,
+    /// See [`Inode::leaving`].
+    leaving: AtomicUsize,
+}
+
+/// A node whose upper file is losing a name, and knows of the references that
+/// the node has to it.
+pub struct Leaving<'a> {
+    node: &'a Arc<Node>,
+    body: Arc<Body>,
+    references: usize,
+}
+
+impl Leaving<'_> {
+    fn count(&self) -> Option<&AtomicUsize> {
+        self.body.upper.as_ref()?.inode.leaving()
+    }
+}
+
+impl Drop for Leaving<'_> {
+    fn drop(&mut self) {
+        if let Some(count) = self.count() {
+            count.fetch_sub(self.references, Ordering::AcqRel);
+        }
+        // It has another name, or the change failed.
+        if self.body.top().metadata().nlink != 0 {
+            self.node.shared.find_again(self.node);
+        }
+    }
 }
 
 impl Node {
@@ -195,6 +227,7 @@ impl Node {
             tag: Tag::default(),
             listing: Mutex::new(None),
             usage,
+            leaving: AtomicUsize::new(0),
         })
     }
 
@@ -362,6 +395,37 @@ impl Node {
         }
     }
 
+    /// Tells the upper file, which is about to lose its name as entry `name`
+    /// of `dir`, of the references that this node has to it, for as long as
+    /// the result is there. `None` if anybody but the caller has the node, by
+    /// the one reference it was called with and those it told of. The caller
+    /// holds [`Shared::changes`].
+    pub fn leaving_upper<'a>(self: &'a Arc<Self>, dir: &Node, name: &[u8]) -> Option<Leaving<'a>> {
+        let body = self.body();
+        let count = body.upper.as_ref()?.inode.leaving()?;
+        let old = dir.names.lock().entries.remove(name);
+        drop(old);
+        // Who looks for it from here on makes a node of its own, with a
+        // reference to the upper file that nobody tells of.
+        let is_alone = self.shared.lose(self, || {
+            let holders = Arc::strong_count(self);
+            // A caller takes back what it told of before it drops it.
+            fence(Ordering::Acquire);
+            holders == 1 + self.leaving.load(Ordering::Relaxed)
+        });
+        if !is_alone {
+            return None;
+        }
+        // Its own, and that of the counts of a file's opens.
+        let references = 1 + usize::from(self.file_type == FileType::Regular);
+        count.fetch_add(references, Ordering::AcqRel);
+        Some(Leaving {
+            node: self,
+            body: body.clone(),
+            references,
+        })
+    }
+
     pub fn weak(&self) -> Weak<Node> {
         self.me.clone()
     }
@@ -502,6 +566,10 @@ impl Place {
 }
 
 impl Inode for Node {
+    fn leaving(&self) -> Option<&AtomicUsize> {
+        Some(&self.leaving)
+    }
+
     fn tag(&self) -> Option<&Tag> {
         Some(&self.tag)
     }

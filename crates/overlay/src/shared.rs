@@ -343,6 +343,38 @@ impl Shared {
 }
 
 impl Shared {
+    /// Has nobody find `node` by its files any more if `is_alone` says that
+    /// nobody else has it, which nobody gets to meanwhile.
+    pub fn lose(&self, node: &Arc<Node>, is_alone: impl FnOnce() -> bool) -> bool {
+        let keys = node.body().keys(self);
+        let mut nodes = self.nodes.lock();
+        let is_alone = is_alone();
+        for key in keys.iter().flatten().filter(|_| is_alone) {
+            if nodes
+                .get(key)
+                .is_some_and(|known| known.as_ptr() == Arc::as_ptr(node))
+            {
+                nodes.remove(key);
+            }
+        }
+        is_alone
+    }
+
+    /// Has `node` found by its files again after [`Shared::lose`], unless
+    /// others stand for them since.
+    pub fn find_again(&self, node: &Arc<Node>) {
+        let keys = node.body().keys(self);
+        let mut nodes = self.nodes.lock();
+        for key in keys.into_iter().flatten() {
+            if nodes
+                .get(&key)
+                .is_none_or(|known| known.strong_count() == 0)
+            {
+                nodes.insert(key, Arc::downgrade(node));
+            }
+        }
+    }
+
     /// Has `node` found by its files, after one was added to them.
     pub fn found_by(&self, node: &Arc<Node>) {
         let keys = node.body().keys(self);
