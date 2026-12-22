@@ -1602,6 +1602,10 @@ esac
             'y=0; f() { for i in 1 2; do echo "$y"; g; done; }; g() { x=1; }; f; g() { y=2; }; f',
             'x=1; f() { local x=2; g; echo "$x"; }; g() { local x; unset x; echo "${x-gone}"; }; f; echo "$x"',
             '{ echo $((1/0)); } 2>out\necho next', 'f() { echo "$((08))"; }; f 2>out\necho next', '#strict\nunset x; { echo "$x"; } 2>out',
+            'k=+2; n=$(echo 3)\necho "${HOME:k+$k:1}"\necho "$n$k"',
+            *["k=2; c=$(echo k=k+1)\n" + body + '\necho "$k"'
+              for body in ('echo "$k${HOME:$c:1}$k"', 'echo "$k" "${HOME:1:c}" "$k"', '[[ $k == "${HOME:c:1}" || $k == 3 ]] && echo yes',
+                           'for i in "${HOME:c:1}" "$k"; do echo "$i$k"; done', 'f() { echo "${HOME:c:1}"; }; f', 'k=9 tool "${HOME:c:1}"')],
             'tool level | tool copy; { :; tool level; } | tool copy; : | tool level; (tool level) | tool copy; tool level',
         ]
         self.differential(cases, generated=len(cases))
