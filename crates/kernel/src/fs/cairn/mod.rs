@@ -171,11 +171,17 @@ struct Shared {
 }
 
 impl Shared {
+    /// Whether a write or a change failed, after which the volume could keep
+    /// nothing more.
+    fn has_failed(&self) -> bool {
+        self.writes.failed() || self.volume.has_failed()
+    }
+
     fn writable(&self) -> Result<(), Errno> {
         // In this order: one that is closing no more is read-only already.
         let is_closed =
             self.closing.load(Ordering::Acquire) || self.read_only.load(Ordering::Relaxed);
-        match is_closed || self.writes.failed() {
+        match is_closed || self.has_failed() {
             true => Err(Errno::EROFS),
             false => Ok(()),
         }
@@ -1083,7 +1089,7 @@ impl FileSystem for CairnFs {
             shared.closing.store(false, Ordering::Release);
             return closed;
         }
-        if shared.device.read_only() || shared.writes.failed() {
+        if shared.device.read_only() || shared.has_failed() {
             return Err(Errno::EROFS);
         }
         let orphans = shared.volume.write_anyway().release_orphans();

@@ -48,6 +48,7 @@ pub(super) const TESTS: &[Test] = &[
     ("changed_after_a_remount", changed_after_a_remount),
     ("synced_during_a_remount", synced_during_a_remount),
     ("bad_data", bad_data),
+    ("damage_stops_writers", damage_stops_writers),
     ("short_of_memory", cairn_short_of_memory),
 ];
 
@@ -1232,6 +1233,69 @@ fn bad_data() -> TestResult {
         .map_err(|_| "a bad page takes no new contents")?;
     fs.sync().map_err(|_| "sync failed")?;
     check(reads(&hurt, &data), "an overwritten bad page does not read")
+}
+
+/// A record of the log, behind the last checkpoint, that gives the first
+/// block of the file `id` a place where no file can have any.
+fn misplace(sectors: &mut Sectors, id: u64) {
+    let superblock = |slot: u64| {
+        let mut block = vec![0; BLOCK];
+        sectors.get(slot * (BLOCK / SECTOR_SIZE as usize) as u64, &mut block);
+        block
+    };
+    let generation = |block: &[u8]| u64::from_le_bytes(block[8..16].try_into().unwrap());
+    let [first, second] = [0, 1].map(superblock);
+    let last = match generation(&first) > generation(&second) {
+        true => first,
+        false => second,
+    };
+    let head = u32::from_le_bytes(last[24..28].try_into().unwrap());
+
+    let mut record = Vec::new();
+    record.extend((generation(&last) + 1).to_le_bytes());
+    record.extend(0u32.to_le_bytes());
+    // An extent of one block.
+    record.extend(id.to_le_bytes());
+    record.push(4);
+    record.extend(0u64.to_le_bytes());
+    record.extend(16u32.to_le_bytes());
+    record.extend(LOG_BLOCKS.to_le_bytes());
+    record.extend(1u64.to_le_bytes());
+    record.extend([0; 4]);
+    let len = record.len() as u32 + 8;
+    record.splice(..0, len.to_le_bytes());
+    record.extend((!checksum::crc32c(!0, &record)).to_le_bytes());
+    record.resize(SECTOR_SIZE as usize, 0);
+    sectors.put(16 + u64::from(head), &record);
+}
+
+/// A change that fails halfway on a damaged volume leaves it as it is on the
+/// disk. Nobody may write on, only to lose it.
+fn damage_stops_writers() -> TestResult {
+    let mut volume = open(empty()?)?;
+    let hurt = volume
+        .file(cairn::ROOT, b"hurt", &pattern(1, BLOCK))
+        .and_then(|id| volume.checkpoint().map(|()| id))
+        .map_err(|_| "a file was not made")?;
+    let mut sectors = volume.into_device();
+    misplace(&mut sectors, hurt);
+    let (fs, disk) = mount(sectors)?;
+    let root = fs.root();
+    let other = file(&root, b"other", &pattern(2, PAGE_SIZE))?;
+    check(
+        root.unlink(b"hurt").is_err(),
+        "a file went whose blocks are no file's",
+    )?;
+    check(
+        other.write_at(WriteAt::Offset(0), b"more") == Err(Errno::EROFS)
+            && root.create(b"new", new_node(NodeKind::Regular)).err() == Some(Errno::EROFS),
+        "a volume that takes no changes took one",
+    )?;
+    let volume = open(disk.durable.lock().clone())?;
+    check(
+        volume.lookup(cairn::ROOT, b"hurt") == Ok(hurt),
+        "a change that failed is on the disk",
+    )
 }
 
 /// Files are written, synced and removed when there is no memory left for
