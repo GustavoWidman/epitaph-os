@@ -39,7 +39,7 @@ use self::{
     usage::Counts,
 };
 use super::{
-    paging::{self, Entry as Place, Leaf, LeafTable, PageFlags},
+    paging::{self, Entry as Place, Leaf, LeafTable, PageFlags, TABLE_SPAN},
     swap as swap_space,
     tlb::{self, Batch, Root, Scope},
     PhysAddr, VirtAddr, PAGE_SIZE, USER_END,
@@ -913,8 +913,9 @@ impl AddressSpace {
     }
 
     /// Moves the mapping `start..end` and its pages to a place for
-    /// `new_len` bytes, which `to` picks, and returns that place. With
-    /// `leaves_old` a mapping like it stays, without pages.
+    /// `new_len` bytes, no fewer than it has, which `to` picks, and returns
+    /// that place. With `leaves_old` a mapping like it stays, without pages.
+    /// Nothing has moved after an error.
     fn move_range(
         &mut self,
         start: u64,
@@ -923,6 +924,7 @@ impl AddressSpace {
         to: Option<Placement>,
         leaves_old: bool,
     ) -> Result<VirtAddr, Errno> {
+        debug_assert!(end - start <= new_len);
         let vma = self.vma_at(VirtAddr::new(start)).ok_or(Errno::EFAULT)?;
         if let (Backing::Object { object, .. }, true) = (&vma.backing, leaves_old) {
             if !object.grows() {
@@ -930,48 +932,40 @@ impl AddressSpace {
             }
         }
         let target = self.new_place(start, new_len, to)?;
+        if !self.make_tables(start..end, target) {
+            self.empty(target..target + (end - start));
+            return Err(Errno::ENOMEM);
+        }
         self.split_at(start);
         self.split_at(end);
         let mut moved = self.vmas.remove(&start).expect("split at the start");
         let root = self.root.table();
-        let kept = (end - start).min(new_len);
-        let mut failed = false;
-        let mut gone = Resident::default();
         let mut batch = Batch::new(Scope::User(&self.root));
+        let mut table: Option<LeafTable> = None;
         let (from, to) = (VirtAddr::new(start), VirtAddr::new(end));
         // The two places have no page in common, so the walk does not come
         // across what it has moved.
-        paging::entries(root, from, to, |place| match place {
-            Place::Page(leaf) => {
-                let (virt, flags) = (leaf.virt, leaf.flags());
-                let frame = leaf.unmap();
-                batch.page(virt);
-                let offset = virt.as_u64() - start;
-                let moved_to = VirtAddr::new(target + offset);
-                if offset >= kept || !self.place(moved_to, frame, flags) {
-                    failed |= offset < kept;
-                    gone.count(frame);
-                    batch.release(frame);
-                }
+        paging::entries(root, from, to, |place| {
+            let virt = match &place {
+                Place::Page(leaf) => leaf.virt,
+                Place::Swapped(swapped) => swapped.virt,
+            };
+            let moved_to = VirtAddr::new(target + (virt.as_u64() - start));
+            if !table.as_ref().is_some_and(|table| table.covers(moved_to)) {
+                table = LeafTable::find(root, moved_to);
             }
-            Place::Swapped(place) => {
-                let offset = place.virt.as_u64() - start;
-                let entry = place.clear();
-                let moved_to = VirtAddr::new(target + offset);
-                let table = (offset < kept)
-                    .then(|| LeafTable::make(&self.root, moved_to).ok())
-                    .flatten();
-                match table {
-                    Some(mut table) => table.place_swapped(moved_to, entry),
-                    None => {
-                        failed |= offset < kept;
-                        swap_space::free(entry);
-                    }
+            let table = table.as_mut().expect("made above");
+            match place {
+                Place::Page(leaf) => {
+                    let flags = leaf.flags();
+                    batch.page(virt);
+                    let is_mapped = table.map(moved_to, leaf.unmap(), flags);
+                    debug_assert!(is_mapped, "a page where nothing was mapped");
                 }
+                Place::Swapped(place) => table.place_swapped(moved_to, place.clear()),
             }
         });
         drop(batch);
-        self.counts.take(gone);
         if leaves_old {
             let mut left = moved.clone();
             left.traits = left.traits.changed(Traits::NONE, Traits::LOCK);
@@ -985,16 +979,28 @@ impl AddressSpace {
         moved.end = VirtAddr::new(target + new_len);
         self.vmas.insert(target, moved);
         self.join(target, target + new_len);
-        if failed {
-            return Err(Errno::ENOMEM);
-        }
         Ok(VirtAddr::new(target))
     }
 
-    /// Maps the page at `virt` to `frame`, unless there is no memory for its
-    /// tables.
-    fn place(&self, virt: VirtAddr, frame: PhysAddr, flags: PageFlags) -> bool {
-        LeafTable::make(&self.root, virt).is_ok_and(|mut table| table.map(virt, frame, flags))
+    /// Makes the tables that the pages of `range` need at `target`. `false` if
+    /// there is no memory for all of them.
+    fn make_tables(&self, range: Range<u64>, target: u64) -> bool {
+        let mut at = range.start;
+        while let Some(first) = paging::first_table(self.root.table(), at..range.end) {
+            let first = first.as_u64();
+            at = range.end.min((first / TABLE_SPAN + 1) * TABLE_SPAN);
+            // A table's pages lie in two tables at most where they go.
+            for page in [first, at - PAGE_SIZE as u64] {
+                let moved_to = VirtAddr::new(target + (page - range.start));
+                if LeafTable::make(&self.root, moved_to).is_err() {
+                    return false;
+                }
+            }
+            if at == range.end {
+                break;
+            }
+        }
+        true
     }
 
     /// `remap_file_pages`: has the shared mapping at `start` show `len` bytes
@@ -1108,10 +1114,18 @@ impl AddressSpace {
                 self.remains.mappings.push(vma);
             }
         }
+        self.empty(start..end);
+        self.note_free(start, end);
+    }
+
+    /// Takes away all pages and tables of `range`, for as long as that is
+    /// quick, and leaves it to the caller of [`AddressSpace::take_remains`]
+    /// to free the rest.
+    fn empty(&mut self, range: Range<u64>) {
         let mut gone = Resident::default();
         let mut batch = Batch::new(Scope::User(&self.root));
         let tables = &mut self.remains.tables;
-        tables.take(self.root.table(), start..end, &mut |place| match place {
+        tables.take(self.root.table(), range, &mut |place| match place {
             Place::Page(leaf) => take_out(leaf, &mut batch, &mut gone),
             Place::Swapped(swapped) => swap_space::free(swapped.clear()),
         });
@@ -1120,7 +1134,6 @@ impl AddressSpace {
         }
         drop(batch);
         self.counts.take(gone);
-        self.note_free(start, end);
         self.free_some(TABLES_AT_ONCE);
     }
 

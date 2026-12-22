@@ -845,8 +845,30 @@ pub fn map_device(phys: PhysAddr, len: usize, kind: PageFlags) -> Result<VirtAdd
 
 /// A zeroed frame for a page table, which nobody holds.
 pub fn allocate_table() -> Option<PhysAddr> {
+    #[cfg(feature = "ktest")]
+    if !shortage::has_one() {
+        return None;
+    }
     let table = frame::alloc_zeroed_frames(0)?;
     Some(new_table(table))
+}
+
+/// Has the memory for user tables run out, for a test.
+#[cfg(feature = "ktest")]
+pub(crate) mod shortage {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    /// How many tables there is memory for.
+    pub static LEFT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+    pub(super) fn has_one() -> bool {
+        let take = |left: u64| match left {
+            u64::MAX => Some(left),
+            _ => left.checked_sub(1),
+        };
+        let taken = LEFT.try_update(Ordering::Relaxed, Ordering::Relaxed, take);
+        taken.is_ok()
+    }
 }
 
 /// [`allocate_table`] without reclaiming.

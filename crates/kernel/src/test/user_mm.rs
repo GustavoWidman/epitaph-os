@@ -5,7 +5,8 @@ use abi::Errno;
 
 use super::{check, Test, TestResult};
 use crate::mm::{
-    self, frame, paging,
+    self, frame,
+    paging::{self, shortage},
     user::{
         layout::{Layout, RANDOM_BITS, RANDOM_BITS_RANGE, STACK_GUARD, STACK_LIMIT},
         Access, AddressSpace, Backing, Fault, Placement, Protection, Sharing, Traits, VmaName,
@@ -28,6 +29,7 @@ pub(super) const TESTS: &[Test] = &[
     ("returns_memory", returns_memory),
     ("cow_returns_memory", cow_returns_memory),
     ("scan_skips_holes", || in_new_space(scan_skips_holes)),
+    ("move_without_tables", || in_new_space(move_without_tables)),
     ("uncounted_zeroes", || in_new_space(uncounted_zeroes)),
 ];
 
@@ -588,5 +590,67 @@ fn touch_again(space: &mut AddressSpace, expected: Option<u32>) -> TestResult {
     check(
         zero.map(|zero| frame::page_info(zero).refcount()) == expected,
         "the end of a mapping took owners from the page of zeroes",
+    )
+}
+
+/// A mapping whose tables there is no memory for where it is to go stays where
+/// it is, with all of its pages.
+fn move_without_tables(space: &mut AddressSpace) -> TestResult {
+    const PAGES: u64 = 3 * 512;
+    const LEN: usize = (PAGES * PAGE) as usize;
+    let places = [0x40_0000_0000, 0x80_0010_0000].map(VirtAddr::new);
+    anonymous(
+        space,
+        Placement::Fixed(places[0]),
+        PAGES,
+        RW,
+        Sharing::Private,
+    )?;
+    let written: Vec<u64> = (0..PAGES).step_by(100).collect();
+    for &page in &written {
+        space
+            .copy_to_user(at(places[0], page * PAGE), &page.to_ne_bytes())
+            .map_err(|_| "writing to a page failed")?;
+    }
+    let whole = |space: &mut AddressSpace, base: VirtAddr| {
+        let is_there = |space: &mut AddressSpace, page: u64| {
+            read::<8>(space, at(base, page * PAGE)) == Ok(page.to_ne_bytes())
+        };
+        layout(space, base, at(base, PAGES * PAGE)).len() == 1
+            && written.iter().all(|&page| is_there(space, page))
+    };
+    let resident = space.resident();
+    let mut refused = 0;
+    for tables in 0.. {
+        shortage::LEFT.store(tables, Ordering::Relaxed);
+        let to = Some(Placement::Fixed(places[1]));
+        let moved = space.remap(places[0], LEN, LEN, to, false);
+        shortage::LEFT.store(u64::MAX, Ordering::Relaxed);
+        if moved == Ok(places[1]) {
+            break;
+        }
+        refused += 1;
+        check(moved == Err(Errno::ENOMEM), "a move failed for no reason")?;
+        check(whole(space, places[0]), "a move that failed lost pages")?;
+        check(
+            space.vma_at(places[1]).is_none() && space.resident() == resident,
+            "a move that failed left something",
+        )?;
+    }
+    check(refused > 1, "a move needed fewer tables than it has")?;
+    check(whole(space, places[1]), "a move lost pages")?;
+    // Tables that are there already need no memory.
+    shortage::LEFT.store(0, Ordering::Relaxed);
+    let back = space.remap(
+        places[1],
+        LEN,
+        LEN,
+        Some(Placement::Fixed(places[0])),
+        false,
+    );
+    shortage::LEFT.store(u64::MAX, Ordering::Relaxed);
+    check(
+        back == Ok(places[0]) && whole(space, places[0]),
+        "a move back needed memory",
     )
 }
