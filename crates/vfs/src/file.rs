@@ -1064,8 +1064,9 @@ impl OpenFile {
     }
 
     /// Moves the offset of a file that has one.
-    pub fn set_position(&self, offset: u64) {
-        self.offset.hold().set(offset);
+    pub fn set_position(&self, offset: u64) -> Result<()> {
+        self.offset.hold()?.set(offset);
+        Ok(())
     }
 
     /// Tells the [`inotify`](crate::inotify) watches that the file was
@@ -1171,7 +1172,7 @@ impl OpenFile {
         if self.flow() == Flow::Stream {
             return transfer(0).map(|(moved, _)| moved);
         }
-        let offset = self.offset.hold();
+        let offset = self.offset.hold()?;
         let (moved, end) = transfer(offset.get())?;
         offset.set(end);
         Ok(moved)
@@ -1200,7 +1201,7 @@ impl OpenFile {
                 })
             }
             Io::Ops(_, ops) if ops.size().is_some() => {
-                let offset = self.offset.hold();
+                let offset = self.offset.hold()?;
                 let read = self.read_device(&**ops, offset.get(), buf)?;
                 offset.advance(read);
                 Ok(read)
@@ -1232,7 +1233,7 @@ impl OpenFile {
                 ops.read_to(self, len, sink)
             }
             Io::Ops(access, ops) if access.readable() => {
-                let offset = self.offset.hold();
+                let offset = self.offset.hold()?;
                 let read = read_bounced(self, &**ops, offset.get(), len, sink)?;
                 offset.advance(read);
                 Ok(read)
@@ -1364,10 +1365,10 @@ impl OpenFile {
                 Ok(written)
             }
             Io::Ops(_, ops) if ops.size().is_some() => {
-                let offset = self.offset.get();
+                let offset = self.offset.hold()?.get();
                 let written = self.write_device(flags, &**ops, offset, buf)?;
                 if ops.advances_on_write() {
-                    self.offset.hold().set(offset + written as u64);
+                    self.offset.hold()?.set(offset + written as u64);
                 }
                 Ok(written)
             }
@@ -1653,7 +1654,7 @@ impl OpenFile {
                 }
                 if let Some(found) = self.sought(offset, whence) {
                     let at = found?;
-                    self.offset.hold().set(at);
+                    self.offset.hold()?.set(at);
                     return Ok(at);
                 }
                 let inode = self.inode_of_path()?;
@@ -1663,7 +1664,7 @@ impl OpenFile {
                 inode.metadata().size as i64
             }
         };
-        let position = self.offset.hold();
+        let position = self.offset.hold()?;
         let new = match whence {
             Whence::Set => Some(offset),
             Whence::Cur => (position.get() as i64).checked_add(offset),
@@ -1691,7 +1692,7 @@ impl OpenFile {
     }
 
     fn seek_address(&self, offset: i64, whence: Whence) -> Result<u64> {
-        let position = self.offset.hold();
+        let position = self.offset.hold()?;
         let new = match whence {
             Whence::Set => offset as u64,
             Whence::Cur => position.get().wrapping_add_signed(offset),
@@ -1718,7 +1719,7 @@ impl OpenFile {
         }
         // The offset is not held across the listing, which may sleep on a
         // disk.
-        let position = self.offset.get();
+        let position = self.offset.hold()?.get();
         let room = buf.len();
         let mut out = DirentWriter {
             buf,
@@ -1750,7 +1751,7 @@ impl OpenFile {
         if out.written == 0 && out.full {
             return Err(Errno::EINVAL);
         }
-        self.offset.hold().set(out.position);
+        self.offset.hold()?.set(out.position);
         Ok(out.written)
     }
 
