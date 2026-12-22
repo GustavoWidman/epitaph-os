@@ -33,12 +33,15 @@ const GICD_TYPER: usize = 0x0004;
 const GICD_ICENABLER: usize = 0x0180;
 const GICD_IGROUPR: usize = 0x0080;
 const GICD_ISENABLER: usize = 0x0100;
+const GICD_ICPENDR: usize = 0x0280;
+const GICD_ICACTIVER: usize = 0x0380;
 const GICD_IPRIORITYR: usize = 0x0400;
 const GICD_ICFGR: usize = 0x0c00;
 const GICD_IROUTER: usize = 0x6000;
 const GICD_CTLR_RWP: u32 = 1 << 31;
 /// Affinity routing and group 1 enable, in either security view.
-const GICD_CTLR_ARE_GRP1: u32 = (1 << 4) | (1 << 1);
+const GICD_CTLR_ARE_GRP1: u32 = (1 << 4) | GICD_CTLR_GRP1;
+const GICD_CTLR_GRP1: u32 = 1 << 1;
 
 /// Each redistributor is an RD frame and an SGI frame, 64 KiB each, plus
 /// two more frames when it supports virtual LPIs.
@@ -52,8 +55,10 @@ const GICR_WAKER_CHILDREN_ASLEEP: u32 = 1 << 2;
 const GICR_IGROUPR0: usize = GICR_FRAME + 0x0080;
 const GICR_ISENABLER0: usize = GICR_FRAME + 0x0100;
 const GICR_ICENABLER0: usize = GICR_FRAME + 0x0180;
-const GICR_CTLR: usize = 0x0000;
-const GICR_CTLR_RWP: u32 = 1 << 3;
+const GICR_ICPENDR0: usize = GICR_FRAME + 0x0280;
+const GICR_ICACTIVER0: usize = GICR_FRAME + 0x0380;
+pub(super) const GICR_CTLR: usize = 0x0000;
+pub(super) const GICR_CTLR_RWP: u32 = 1 << 3;
 const GICR_IPRIORITYR: usize = GICR_FRAME + 0x0400;
 
 static DISTRIBUTOR: AtomicUsize = AtomicUsize::new(0);
@@ -75,10 +80,15 @@ pub(super) fn init(madt: &Madt) {
     .as_u64() as usize;
     DISTRIBUTOR.store(gicd, Ordering::Relaxed);
     let typer = read32(gicd + GICD_TYPER);
-    // Start with every SPI disabled; the console enables its own.
-    let lines = ((typer & 0x1f) + 1) * 32;
-    for word in 1..lines / 32 {
-        write32(gicd + GICD_ICENABLER + word as usize * 4, u32::MAX);
+    // Start with every SPI disabled; the console enables its own. One that
+    // whatever ran before left pending or active would come in then, or
+    // never again.
+    let words = (typer & 0x1f) as usize + 1;
+    for register in [GICD_ICENABLER, GICD_ICPENDR, GICD_ICACTIVER] {
+        for word in 1..words {
+            write32(gicd + register + word * 4, u32::MAX);
+        }
+        wait_while_set(gicd + GICD_CTLR, GICD_CTLR_RWP);
     }
     write32(
         gicd + GICD_CTLR,
@@ -94,7 +104,7 @@ pub(super) fn init(madt: &Madt) {
             (mapped.as_u64() as usize, base, length as usize)
         })
         .collect();
-    its::init_lpis(typer, &madt.gic_its);
+    its::init_lpis(typer, &madt.gic_its, find_redistributor().0);
     init_cpu();
     its::init_its(&madt.gic_its);
     gicv2m::init(&madt.gic_msi_frames);
@@ -111,6 +121,8 @@ pub(super) fn init_cpu() {
     wait_while_set(gicr + GICR_WAKER, GICR_WAKER_CHILDREN_ASLEEP);
     write32(gicr + GICR_ICENABLER0, u32::MAX);
     wait_while_set(gicr + GICR_CTLR, GICR_CTLR_RWP);
+    write32(gicr + GICR_ICPENDR0, u32::MAX);
+    write32(gicr + GICR_ICACTIVER0, u32::MAX);
     let bits = (1 << VIRTUAL_TIMER_INTID) | (1 << KICK_INTID);
     write32(gicr + GICR_IGROUPR0, read32(gicr + GICR_IGROUPR0) | bits);
     for intid in [VIRTUAL_TIMER_INTID, KICK_INTID] {
@@ -213,12 +225,10 @@ pub(super) fn send_kick(affinity: u64) {
 }
 
 fn enable_cpu_interface() {
+    clear_active_priorities();
+    // SAFETY: the registers are this CPU's, which takes no interrupts yet.
     unsafe {
         asm!(
-            "mrs {tmp}, icc_sre_el1",
-            "orr {tmp}, {tmp}, #1",
-            "msr icc_sre_el1, {tmp}",
-            "isb",
             "mov {tmp}, #0xff",
             "msr icc_pmr_el1, {tmp}",
             "msr icc_bpr1_el1, xzr",
@@ -229,6 +239,44 @@ fn enable_cpu_interface() {
             options(nomem, nostack, preserves_flags)
         )
     };
+}
+
+/// Forgets the interrupts that this CPU took and did not end, after which it
+/// takes none of the same priority.
+fn clear_active_priorities() {
+    let control: u64;
+    // SAFETY: the registers are this CPU's, which takes no interrupts yet.
+    // There are more of them the more bits a priority has.
+    unsafe {
+        asm!(
+            "mrs {control}, icc_sre_el1",
+            "orr {control}, {control}, #1",
+            "msr icc_sre_el1, {control}",
+            "isb",
+            "mrs {control}, icc_ctlr_el1",
+            control = out(reg) control,
+            options(nomem, nostack, preserves_flags)
+        );
+        let priority_bits = (control >> 8 & 0b111) + 1;
+        if priority_bits > 6 {
+            asm!(
+                "msr icc_ap1r2_el1, xzr",
+                "msr icc_ap1r3_el1, xzr",
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+        if priority_bits > 5 {
+            asm!(
+                "msr icc_ap1r1_el1, xzr",
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+        asm!(
+            "msr icc_ap1r0_el1, xzr",
+            "isb",
+            options(nomem, nostack, preserves_flags)
+        );
+    }
 }
 
 fn wait_while_set(register: usize, bits: u32) {
