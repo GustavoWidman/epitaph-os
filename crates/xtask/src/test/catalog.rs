@@ -915,6 +915,9 @@ pub(crate) enum Workload {
     Trim,
     /// `Loop` with a LUKS volume between the file and the filesystem.
     Luks,
+    /// Files of many times what a kernel writes back at once, appended, some
+    /// of them made durable.
+    Large,
 }
 
 impl Workload {
@@ -927,6 +930,7 @@ impl Workload {
             Self::Loop => "loop",
             Self::Trim => "trim",
             Self::Luks => "luks",
+            Self::Large => "large",
         }
     }
 }
@@ -943,10 +947,10 @@ const CAIRN_CRASHES: [(Workload, u64); 5] = [
 /// The crash tests of each kernel pair, workload and disk, by seed: each
 /// kernel's own crashes, each replaying the other's, and Linux's own as a
 /// baseline.
-const CRASHES: [(Kernel, Kernel, Workload, DiskDevice, u64); 22] = {
+const CRASHES: [(Kernel, Kernel, Workload, DiskDevice, u64); 25] = {
     use DiskDevice::{Nvme, VirtioBlk, VirtioScsi};
     use Kernel::{Epitaph, Linux};
-    use Workload::{CopyUp, Datasync, Journal, Loop, Luks, Mixed, Trim};
+    use Workload::{CopyUp, Datasync, Journal, Large, Loop, Luks, Mixed, Trim};
     [
         (Epitaph, Epitaph, Mixed, VirtioBlk, 3),
         (Epitaph, Epitaph, Mixed, VirtioScsi, 1),
@@ -970,6 +974,9 @@ const CRASHES: [(Kernel, Kernel, Workload, DiskDevice, u64); 22] = {
         (Epitaph, Linux, Luks, VirtioBlk, 1),
         (Linux, Epitaph, Luks, VirtioBlk, 1),
         (Epitaph, Epitaph, Luks, VirtioBlk, 2),
+        (Epitaph, Epitaph, Large, VirtioBlk, 2),
+        (Epitaph, Linux, Large, VirtioBlk, 1),
+        (Linux, Linux, Large, VirtioBlk, 1),
     ]
 };
 
