@@ -661,6 +661,20 @@ fn an_unnamed_file_takes_seals_and_keeps_them() {
 }
 
 #[test]
+fn a_sealed_program_stays_what_it_is() {
+    use abi::Seals;
+    let fs = World::new().tmpfs(9);
+    let sealed = |perm| {
+        let inode = fs.unnamed_file(perm, 0, 0, true, Seals::empty()).unwrap();
+        inode.add_seals(Seals::F_SEAL_EXEC).unwrap();
+        inode.seals().unwrap().0
+    };
+    assert_eq!(sealed(0o666), Seals::F_SEAL_EXEC.0);
+    // The seals against shrinking, growing and both ways of writing.
+    assert_eq!(sealed(0o700), Seals::F_SEAL_EXEC.0 | 0x1e);
+}
+
+#[test]
 fn a_lease_sees_opens_in_progress_and_forgets_failed_ones() {
     fn refuse(inode: &Arc<dyn vfs::Inode>, write: bool, nonblocking: bool) -> vfs::Result<()> {
         assert_eq!(

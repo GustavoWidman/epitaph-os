@@ -1189,9 +1189,10 @@ impl Inode for Node {
         }
     }
 
-    fn add_seals(&self, seals: Seals) -> Result<()> {
+    fn add_seals(&self, mut seals: Seals) -> Result<()> {
         let _writer = self.writer.lock();
         let mut state = self.state.lock();
+        let executable = state.perm & 0o111 != 0;
         let Body::Regular(data) = &mut state.body else {
             return Err(Errno::EINVAL);
         };
@@ -1200,6 +1201,13 @@ impl Inode for Node {
         }
         if seals.contains(Seals::F_SEAL_WRITE) && data.writable_maps > 0 {
             return Err(Errno::EBUSY);
+        }
+        // What stays executable stays as it is.
+        if executable && seals.contains(Seals::F_SEAL_EXEC) {
+            seals |= Seals::F_SEAL_SHRINK
+                | Seals::F_SEAL_GROW
+                | Seals::F_SEAL_WRITE
+                | Seals::F_SEAL_FUTURE_WRITE;
         }
         data.seals |= seals;
         Ok(())
