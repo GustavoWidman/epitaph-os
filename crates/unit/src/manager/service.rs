@@ -12,7 +12,7 @@ use crate::config::service::{KillMode, NotifyAccess, Restart, Service, Type};
 use crate::config::{Body, Dep, JobMode, Load};
 use crate::load::Files;
 use crate::name::Name;
-use crate::value::{format_span, Exit, Usec, INFINITY, SEC, SIGCONT, SIGHUP, SIGKILL};
+use crate::value::{format_span, Exit, Usec, INFINITY, MSEC, SEC, SIGCONT, SIGHUP, SIGKILL};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Phase {
@@ -95,6 +95,11 @@ pub(super) struct ServiceState {
     pub main_started: Usec,
     pub main_exited: Usec,
     deadline: Option<Usec>,
+    /// When to look for its PID file again, and how long it was till then.
+    pid_file_at: Option<Usec>,
+    pid_file_wait: Usec,
+    /// The end of the main process, until its PID file was looked at.
+    leaving: Option<(Pid, Exit, bool)>,
     watchdog: Usec,
     watchdog_deadline: Option<Usec>,
     runtime_deadline: Option<Usec>,
@@ -165,6 +170,7 @@ impl ServiceState {
     pub fn deadline(&self) -> Option<Usec> {
         [
             self.deadline,
+            self.pid_file_at,
             self.watchdog_deadline,
             self.runtime_deadline,
             self.bus_grace,
@@ -299,6 +305,7 @@ impl<F: Files> Manager<F> {
             INFINITY => None,
             timeout => Some(now.saturating_add(timeout)),
         };
+        state.pid_file_at = None;
         if !phase.has_main_program() {
             state.watchdog_deadline = None;
             state.runtime_deadline = None;
@@ -375,13 +382,9 @@ impl<F: Files> Manager<F> {
     }
 
     pub(super) fn service_bus_pid(&mut self, unit: UnitId, pid: Pid) {
-        let now = self.clock.monotonic;
-        let state = self.service_state_mut(unit);
+        let state = self.service_state(unit);
         if state.bus_owned && state.main.is_none() && state.control != Some(pid) {
-            state.main = Some(pid);
-            state.main_started = now;
-            state.main_exit = None;
-            state.main_exited = 0;
+            self.lead(unit, pid);
         }
     }
 
@@ -871,6 +874,10 @@ impl<F: Files> Manager<F> {
         let service = self.service(unit);
         let exec = service.exec.clone();
         let keeps_descriptors = service.fd_store_preserve || service.fd_store_max == 0;
+        // Whoever reads it next must not take it for that of another run.
+        if let Some(path) = self.service(unit).pid_file.clone() {
+            self.actions.push(Action::RemovePidFile { path });
+        }
         self.release(unit, &exec, restart || self.is_restarting(unit));
         if !restart && !self.is_restarting(unit) && !keeps_descriptors {
             let name = self.name(unit);
@@ -927,16 +934,15 @@ impl<F: Files> Manager<F> {
     // What happens to its processes.
 
     pub(super) fn service_exited(&mut self, unit: UnitId, pid: Pid, exit: Exit, starved: bool) {
-        let now = self.clock.monotonic;
         let starved = starved && self.ran_out_of_memory(unit);
         let state = self.service_state(unit);
         if state.main == Some(pid) {
-            let state = self.service_state_mut(unit);
-            state.main = None;
-            state.last_main = Some(pid);
-            state.main_exit = Some(exit);
-            state.main_exited = now;
-            self.main_exited(unit, exit, starved);
+            // A daemon that replaces itself names its successor there.
+            if state.phase.has_main_program() && self.read_pid_file(unit) {
+                self.service_state_mut(unit).leaving = Some((pid, exit, starved));
+            } else {
+                self.main_gone(unit, pid, exit, starved);
+            }
         } else if state.control == Some(pid) {
             self.service_state_mut(unit).control = None;
             self.control_exited(unit, exit, starved);
@@ -945,6 +951,16 @@ impl<F: Files> Manager<F> {
             // had told that it was empty. Zero only asks who is left now.
             self.signal(unit, Whom::All, 0, Vec::new());
         }
+    }
+
+    fn main_gone(&mut self, unit: UnitId, pid: Pid, exit: Exit, starved: bool) {
+        let now = self.clock.monotonic;
+        let state = self.service_state_mut(unit);
+        state.main = None;
+        state.last_main = Some(pid);
+        state.main_exit = Some(exit);
+        state.main_exited = now;
+        self.main_exited(unit, exit, starved);
     }
 
     /// The main process, which was another's child, is gone, and nobody says
@@ -1152,6 +1168,7 @@ impl<F: Files> Manager<F> {
             }
             Phase::Start if good => self.daemon_forked(unit),
             Phase::Start => self.enter_signal(unit, Phase::StopSigterm, outcome),
+            Phase::StartPost | Phase::Reload if good && self.read_pid_file(unit) => {}
             Phase::StartPost if good => self.enter_running(unit, Outcome::Success),
             Phase::StartPost => self.enter_stop(unit, outcome),
             Phase::Reload => {
@@ -1176,29 +1193,72 @@ impl<F: Files> Manager<F> {
     /// The first process of a `forking` service ended, which says the daemon
     /// it left behind is up.
     fn daemon_forked(&mut self, unit: UnitId) {
-        match self.service(unit).pid_file.clone() {
-            Some(path) => self.actions.push(Action::ReadPidFile { unit, path }),
-            None => self.start_commands(unit, Phase::StartPost),
+        if !self.read_pid_file(unit) {
+            self.start_commands(unit, Phase::StartPost);
         }
+    }
+
+    /// Asks for what the PID file says. Returns whether there is to be one.
+    fn read_pid_file(&mut self, unit: UnitId) -> bool {
+        let path = self.service(unit).pid_file.clone();
+        let read = path.map(|path| Action::ReadPidFile { unit, path });
+        let any = read.is_some();
+        self.actions.extend(read);
+        any
     }
 
     pub(super) fn service_pid_file(&mut self, unit: UnitId, pid: Option<Pid>) {
         let State::Service(state) = &mut self.units[unit].state else {
             return;
         };
-        if state.phase != Phase::Start {
+        let leaving = state.leaving.take();
+        let (phase, busy) = (state.phase, state.control.is_some());
+        let former = leaving.map(|(former, ..)| former).or(state.main);
+        let new = pid.filter(|pid| Some(*pid) != former);
+        let waits = matches!(phase, Phase::Start | Phase::StartPost | Phase::Reload);
+        if leaving.is_none() && (busy || !waits) {
             return;
         }
-        if pid.is_none() {
-            // Some daemons write it after the parent has gone.
-            let text = "no main process in its PID file, going on without";
-            self.log_unit(unit, 5, text);
+        if let Some(new) = new {
+            self.lead(unit, new);
         }
+        match (leaving, new) {
+            (Some(_), Some(_)) => return,
+            (Some((former, exit, starved)), None) => {
+                self.main_gone(unit, former, exit, starved);
+                return;
+            }
+            _ => {}
+        }
+        let state = self.service_state(unit);
+        let known = state.main.is_some() || state.main_exit.is_some();
+        match phase {
+            // Its commands may be what writes the file.
+            Phase::Start if known || !self.service(unit).start_post.is_empty() => {
+                self.start_commands(unit, Phase::StartPost);
+            }
+            Phase::Start | Phase::StartPost if !known => self.await_pid_file(unit),
+            _ => self.enter_running(unit, Outcome::Success),
+        }
+    }
+
+    /// Some daemons write their PID file after the parent has gone. Looks for
+    /// it at growing intervals, for as long as the start may take.
+    fn await_pid_file(&mut self, unit: UnitId) {
         let now = self.clock.monotonic;
         let state = self.service_state_mut(unit);
-        state.main = pid;
+        state.pid_file_wait = (2 * state.pid_file_wait).clamp(10 * MSEC, SEC);
+        state.pid_file_at = Some(now.saturating_add(state.pid_file_wait));
+    }
+
+    /// Makes a process that the manager did not start the main one.
+    fn lead(&mut self, unit: UnitId, pid: Pid) {
+        let now = self.clock.monotonic;
+        let state = self.service_state_mut(unit);
+        state.main = Some(pid);
         state.main_started = now;
-        self.start_commands(unit, Phase::StartPost);
+        state.main_exit = None;
+        state.main_exited = 0;
     }
 
     /// The last process of the service's cgroup is gone.
@@ -1209,6 +1269,13 @@ impl<F: Files> Manager<F> {
             return;
         }
         match state.phase {
+            phase @ (Phase::Start | Phase::StartPost) if state.pid_file_at.is_some() => {
+                self.log_unit(unit, 4, "ended without writing its PID file");
+                match phase {
+                    Phase::Start => self.enter_stop_post(unit, Outcome::Protocol),
+                    _ => self.enter_stop(unit, Outcome::Protocol),
+                }
+            }
             Phase::Start if self.service(unit).kind == Type::Forking => {
                 // Waiting for the PID file's answer.
             }
@@ -1314,12 +1381,10 @@ impl<F: Files> Manager<F> {
             );
             // The end of a control process means something else.
             if takes_it && state.main != Some(main) && state.control != Some(main) {
-                state.main = Some(main);
-                state.main_started = now;
-                state.main_exit = None;
-                state.main_exited = 0;
+                self.lead(unit, main);
             }
         }
+        let state = self.service_state_mut(unit);
         if let Some(status) = &message.status {
             state.status = Some(status.clone()).filter(|status| !status.is_empty());
         }
@@ -1415,6 +1480,11 @@ impl<F: Files> Manager<F> {
             self.log_unit(unit, 4, "ran longer than RuntimeMaxSec=");
             self.service_state_mut(unit).runtime_deadline = None;
             self.enter_stop(unit, Outcome::Timeout);
+            return;
+        }
+        if due(state.pid_file_at) && !due(state.deadline) {
+            self.service_state_mut(unit).pid_file_at = None;
+            self.read_pid_file(unit);
             return;
         }
         let phase = state.phase;

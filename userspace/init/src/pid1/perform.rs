@@ -280,6 +280,8 @@ impl Init {
                 let pid = self.pid_file(unit, &path);
                 return Some(Event::PidFile { unit, pid });
             }
+            // Most daemons do so themselves.
+            Action::RemovePidFile { path } => drop(fs::remove_file(path)),
             Action::ForgetDescriptors { name } => drop(self.stored.remove(&name)),
             Action::Log {
                 unit,

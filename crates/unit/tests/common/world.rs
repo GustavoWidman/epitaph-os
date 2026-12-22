@@ -339,6 +339,7 @@ impl World {
                     pid: self.pid_files.get(&path).copied(),
                 })
             }
+            Action::RemovePidFile { path } => drop(self.pid_files.remove(&path)),
             Action::Log {
                 unit,
                 priority,
