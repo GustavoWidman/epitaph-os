@@ -1364,9 +1364,14 @@ fn ext4_inode_beside_others() -> TestResult {
     // The other gets the inode of the caller's file in the end.
     let other = {
         let root = root.clone();
-        Other::start(move || {
+        Other::start(move || loop {
+            // Until that file is gone there may be none for the other.
+            let is_last = root.lookup(b"file-1").is_err();
             let made = root.create(b"other", new_node(vfs::NodeKind::Regular));
-            check(made.is_ok(), "the other found no inode")
+            if made.is_ok() || is_last {
+                return check(made.is_ok(), "the other found no inode");
+            }
+            sched::sleep(Duration::from_millis(1));
         })?
     };
     let hook = {
