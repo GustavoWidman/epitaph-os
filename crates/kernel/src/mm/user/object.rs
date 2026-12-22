@@ -203,8 +203,8 @@ impl Drop for SharedAnonymous {
 }
 
 /// One zeroed frame that every untouched private anonymous page maps
-/// read-only. It holds a reference of its own, so no mapping ever owns it
-/// alone and a write always copies it.
+/// read-only. The kernel keeps it, so no mapping ever owns it alone and a
+/// write always copies it.
 static ZERO_PAGE: AtomicU64 = AtomicU64::new(0);
 
 /// The frame that stands at an address `MADV_GUARD_INSTALL` guards, mapped
@@ -214,6 +214,7 @@ static GUARD_PAGE: AtomicU64 = AtomicU64::new(0);
 pub(super) fn init_special_pages() {
     for page in [&ZERO_PAGE, &GUARD_PAGE] {
         let frame = frame::alloc_zeroed_frames(0).expect("no memory for a page at boot");
+        frame::keep(frame);
         page.store(frame.as_u64(), Ordering::Relaxed);
     }
 }

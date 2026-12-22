@@ -35,6 +35,8 @@ pub enum FrameState {
     Allocated = 2,
     /// Any other frame of a free or allocated block.
     Tail = 3,
+    /// An allocated frame that is never freed, whose owners nobody counts.
+    Kept = 4,
 }
 
 const _: () = assert!(size_of::<PageInfo>() == 16);
@@ -78,6 +80,7 @@ impl PageInfo {
             1 => FrameState::Free,
             2 => FrameState::Allocated,
             3 => FrameState::Tail,
+            4 => FrameState::Kept,
             _ => FrameState::Reserved,
         }
     }
@@ -87,12 +90,23 @@ impl PageInfo {
         usize::from(self.order.load(Ordering::Relaxed))
     }
 
+    /// How many owners an allocated block has: a great many if nobody counts
+    /// them.
     pub fn refcount(&self) -> u32 {
         self.refcount.load(Ordering::Acquire)
     }
 
+    /// Whether the frame stays for good, with any number of owners.
+    #[inline]
+    fn is_kept(&self) -> bool {
+        self.state.load(Ordering::Relaxed) == FrameState::Kept as u8
+    }
+
     /// Adds an owner to an allocated block.
     pub fn get(&self) {
+        if self.is_kept() {
+            return;
+        }
         let previous = self.refcount.fetch_add(1, Ordering::Relaxed);
         assert!(previous != 0, "reference to a frame nobody owns");
     }
@@ -582,9 +596,27 @@ pub fn free_frames(frames: PhysAddr, order: usize) {
     release(frames.pfn(), order);
 }
 
+/// Keeps the single frame at `frame`, of which the caller is the only owner,
+/// for good. Its owners are not counted from here on: any number of page table
+/// entries may have it, and CPUs that map it do not wait for each other.
+pub fn keep(frame: PhysAddr) {
+    const MANY: u32 = 1 << 31;
+    let info = page_info(frame);
+    let _lists = FRAMES.lock();
+    assert!(
+        info.state() == FrameState::Allocated && info.order() == 0 && info.refcount() == 1,
+        "keeping a frame that is somebody else's"
+    );
+    info.refcount.store(MANY, Ordering::Relaxed);
+    info.set(FrameState::Kept, 0);
+}
+
 /// Drops one owner of an allocated block and frees it when none remain.
 pub fn put_frames(frames: PhysAddr) {
     let info = page_info(frames);
+    if info.is_kept() {
+        return;
+    }
     let previous = info.refcount.fetch_sub(1, Ordering::AcqRel);
     assert!(previous != 0, "reference count underflow");
     if previous == 1 {
