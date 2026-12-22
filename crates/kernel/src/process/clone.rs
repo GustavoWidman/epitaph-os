@@ -347,7 +347,7 @@ pub fn clone(frame: &mut TrapFrame, mut args: CloneArgs) -> Result<Pid, Errno> {
         child_frame.set_sp(args.stack);
     }
 
-    let cpus = current.task().affinity();
+    let cpus = current.task().wish();
     let task = sched::new_user_task("user", stack, child, cpus, move || start_child(child_frame));
 
     // Nothing fails from here on, so nobody finds a child that never runs.

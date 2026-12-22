@@ -40,9 +40,10 @@ pub fn sched_getaffinity(tid: Pid, len: u64, mask: u64) -> Result {
     Ok(CPU_MASK_BYTES)
 }
 
-/// Restricts the thread to the CPUs of the mask that are up, which must
-/// be at least one. Bits past the kernel's mask name CPUs that do not
-/// exist.
+/// Restricts the thread to the CPUs of the mask that its control group has,
+/// which must be at least one that is up. The mask stays what the thread asks
+/// for when the group comes to have others. Bits past the kernel's mask name
+/// CPUs that do not exist.
 pub fn sched_setaffinity(tid: Pid, len: u64, mask: u64) -> Result {
     let mut bytes = [0u8; CPU_MASK_BYTES as usize];
     let read = len.min(CPU_MASK_BYTES) as usize;
@@ -53,12 +54,10 @@ pub fn sched_setaffinity(tid: Pid, len: u64, mask: u64) -> Result {
     if !own.may_schedule(&theirs) || own.is_outranked_by(&theirs) {
         return Err(Errno::EPERM);
     }
-    let cpus = CpuSet(u64::from_le_bytes(bytes)).intersect(percpu::online());
-    if cpus.is_empty() {
-        return Err(Errno::EINVAL);
+    match sched::set_affinity(&task, CpuSet(u64::from_le_bytes(bytes))) {
+        true => Ok(0),
+        false => Err(Errno::EINVAL),
     }
-    sched::set_affinity(&task, cpus);
-    Ok(0)
 }
 
 /// The caller's right to change how `target` is scheduled.

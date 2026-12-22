@@ -25,7 +25,7 @@ use super::{
 use crate::{
     arch::{Context, CurrentArch, TrapFrame},
     mm::stack::KernelStack,
-    percpu::CpuSet,
+    percpu::{self, CpuSet},
     process::{Thread, COMM_LEN},
     profile::TaskWork,
     sync::IrqSpinLock,
@@ -70,6 +70,30 @@ pub struct Switches {
     pub involuntary: u64,
 }
 
+/// What the CPUs a task may run on are worked out from. The scheduler has no
+/// use for it, and it is as large as the longest cache line: a wakeup by
+/// another CPU takes longer or less long by which fields of a [`Task`] share a
+/// line, and this moves none of them within theirs.
+struct Asked {
+    /// The CPUs that somebody asked for, whether the task gets them or not.
+    wish: AtomicU64,
+    /// The CPUs of the task's control group; all for the root.
+    granted: AtomicU64,
+    _rest: [u64; 14],
+}
+
+const _: () = assert!(size_of::<Asked>() == 128);
+
+impl Asked {
+    fn new(wish: CpuSet) -> Asked {
+        Asked {
+            wish: AtomicU64::new(wish.0),
+            granted: AtomicU64::new(CpuSet::ALL.0),
+            _rest: [0; 14],
+        }
+    }
+}
+
 /// One schedulable thread: a kernel thread, or the kernel side of a user
 /// thread. The top of every kernel stack is kept for the `TrapFrame` an
 /// entry from user space saves there.
@@ -79,8 +103,12 @@ pub struct Task {
     /// The CPU whose run queue holds the task, or that runs it or ran it
     /// last.
     cpu: AtomicUsize,
-    /// The CPUs the task may run on.
+    /// The CPUs the task may run on: those of `granted` that are in `wish`
+    /// too, or all of `granted` if none is. It is worked out when one of the
+    /// two changes, so that the scheduler reads this alone. The three change
+    /// under the `wake_lock`.
     affinity: AtomicU64,
+    asked: Asked,
     /// A [`Scheduling`]. It changes under the `wake_lock`.
     scheduling: AtomicU32,
     /// The [`Rank`] that gives the task, or the one it is lent if that is
@@ -194,6 +222,7 @@ impl Task {
             name,
             cpu: AtomicUsize::new(cpu),
             affinity: AtomicU64::new(CpuSet::ALL.0),
+            asked: Asked::new(CpuSet::ALL),
             scheduling: AtomicU32::new(Scheduling::DEFAULT.to_bits()),
             rank: AtomicU8::new(Rank::ORDINARY.to_bits()),
             lent: AtomicU8::new(Rank::NOTHING.to_bits()),
@@ -235,6 +264,7 @@ impl Task {
             name,
             cpu: AtomicUsize::new(cpu),
             affinity: AtomicU64::new(1 << cpu),
+            asked: Asked::new(CpuSet(1 << cpu)),
             scheduling: AtomicU32::new(Scheduling::DEFAULT.to_bits()),
             rank: AtomicU8::new(Rank::NOTHING.to_bits()),
             lent: AtomicU8::new(Rank::NOTHING.to_bits()),
@@ -315,11 +345,34 @@ impl Task {
         CpuSet(self.affinity.load(Ordering::Acquire))
     }
 
+    /// The CPUs that somebody asked for, which a task that it makes asks for
+    /// too.
+    pub fn wish(&self) -> CpuSet {
+        CpuSet(self.asked.wish.load(Ordering::Relaxed))
+    }
+
+    /// The CPUs that the task may ask for.
+    pub fn granted(&self) -> CpuSet {
+        CpuSet(self.asked.granted.load(Ordering::Relaxed))
+    }
+
+    /// Has the task run on the CPUs of `granted` that are in `wish`. Reports
+    /// whether that changes [`Task::affinity`].
+    ///
     /// A CPU that takes the task from another notes that in [`Task::cpu`],
-    /// then looks at these when it switches to it. So either it sees the new
-    /// ones, or a look at `cpu` after this finds that CPU.
-    pub(super) fn store_affinity(&self, cpus: CpuSet) {
-        store_first(&self.affinity, cpus.0);
+    /// then looks at the affinity when it switches to it. So either it sees
+    /// the new one, or a look at `cpu` after this finds that CPU.
+    pub(super) fn store_cpus(&self, wish: CpuSet, granted: CpuSet) -> bool {
+        self.asked.wish.store(wish.0, Ordering::Relaxed);
+        self.asked.granted.store(granted.0, Ordering::Relaxed);
+        let both = wish.intersect(granted);
+        let affinity = match both.intersect(percpu::online()).is_empty() {
+            true => granted,
+            false => both,
+        };
+        let changes = affinity != self.affinity();
+        store_first(&self.affinity, affinity.0);
+        changes
     }
 
     /// The rank that goes with the task's policy and priority; that of an

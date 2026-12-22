@@ -313,9 +313,9 @@ impl Workers {
             let state = self.state.lock();
             state.running.iter().map(|one| one.worker.clone()).collect()
         };
-        running
-            .iter()
-            .for_each(|worker| sched::set_affinity(worker, cpus));
+        for worker in &running {
+            sched::set_affinity(worker, cpus);
+        }
     }
 
     fn add_worker(&self, class: Class) -> bool {
