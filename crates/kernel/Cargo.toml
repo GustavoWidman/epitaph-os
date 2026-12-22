@@ -19,6 +19,7 @@ profile = []
 
 [dependencies]
 abi.workspace = true
+aes = { path = "../aes" }
 ata = { path = "../ata" }
 backtrace.workspace = true
 bpf.workspace = true

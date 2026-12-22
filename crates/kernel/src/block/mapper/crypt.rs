@@ -1,0 +1,400 @@
+//! `crypt`: a range of a device with AES-XTS in between.
+//!
+//! A read goes straight into the memory it is for and is decrypted there
+//! when it is done, a small one by the interrupt handler that ends it. A
+//! write is encrypted by who submits it into pages of the target's
+//! [`Pool`]. Threads help with what is large ([`workers`]).
+
+use alloc::{string::String, sync::Arc, vec, vec::Vec};
+
+use ::mapper::{Key, Options, Reply, SECTOR};
+use abi::Errno;
+use aes::{Engine, Run, Secret, Xts};
+use vfs::PAGE_SIZE;
+
+use super::{
+    pool::{Pages, Pool},
+    table::{Memory, Part},
+    workers::{self, Pieces, Shared},
+    Parent,
+};
+use crate::{
+    arch,
+    block::{cache, Backend, Batch, Op, Segment},
+    sync::{IrqSpinLock, Mutex},
+};
+
+/// What one thread encrypts at a time.
+const PIECE: usize = 64 << 10;
+/// The largest read that is decrypted where it ends, which takes the CPU a
+/// few microseconds.
+const AT_ONCE: usize = 16 << 10;
+/// The smallest write that threads help with. Below that, waking them takes
+/// longer than they save.
+const SHARED_WRITE: usize = 256 << 10;
+
+pub(super) struct Crypt {
+    pub(super) part: Part,
+    pub(super) options: Options,
+    /// The number of the target's first sector.
+    first: u64,
+    /// `None` once the key was wiped.
+    keys: IrqSpinLock<Option<Arc<Xts>>>,
+    shown: Mutex<Shown>,
+    pool: Arc<Pool>,
+}
+
+/// What a table line has for the key.
+enum Shown {
+    Bytes(Secret),
+    Ring {
+        len: usize,
+        kind: String,
+        name: String,
+    },
+}
+
+impl Shown {
+    fn key(&self) -> Key<'_> {
+        match self {
+            Shown::Bytes(bytes) => Key::Bytes(Secret::new(bytes.to_vec())),
+            Shown::Ring { len, kind, name } => Key::Ring {
+                len: *len,
+                kind,
+                name,
+            },
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Shown::Bytes(bytes) => bytes.len(),
+            Shown::Ring { len, .. } => *len,
+        }
+    }
+}
+
+/// The key that `key` says and what is shown for it. `ENOKEY` if the
+/// caller's keyrings do not have it, `EINVAL` if it has another length.
+fn expand(key: Key<'_>) -> Result<(Arc<Xts>, Shown), Errno> {
+    let engine = match arch::has_aes() {
+        true => Engine::Hardware,
+        false => Engine::Software,
+    };
+    let expand = |bytes: &[u8]| Xts::new(bytes, engine).map(Arc::new).ok_or(Errno::EINVAL);
+    match key {
+        Key::Bytes(bytes) => Ok((expand(&bytes)?, Shown::Bytes(bytes))),
+        Key::Ring { len, kind, name } => {
+            let bytes = crate::syscall::keys::payload(kind, name)?;
+            if bytes.len() != len {
+                return Err(Errno::EINVAL);
+            }
+            let shown = Shown::Ring {
+                len,
+                kind: kind.into(),
+                name: name.into(),
+            };
+            Ok((expand(&bytes)?, shown))
+        }
+    }
+}
+
+impl Crypt {
+    pub(super) fn new(line: &str, sectors: u64) -> Result<Crypt, Errno> {
+        let line = ::mapper::Crypt::parse(line, sectors)?;
+        workers::start()?;
+        let (keys, shown) = expand(line.key)?;
+        Ok(Crypt {
+            part: Part::open(line.device, line.start, sectors)?,
+            options: line.options,
+            first: line.first,
+            keys: IrqSpinLock::new(Some(keys)),
+            shown: Mutex::new(shown),
+            pool: Pool::new()?,
+        })
+    }
+
+    pub(super) fn has_key(&self) -> bool {
+        self.keys.lock().is_some()
+    }
+
+    /// `key wipe` and `key set <key>`, for a suspended disk. A new key is as
+    /// long as the old one.
+    pub(super) fn message(&self, words: &str) -> Result<(), Errno> {
+        let mut words = ::mapper::Words::new(words);
+        if words.word()? != "key" {
+            return Err(Errno::EINVAL);
+        }
+        let mut shown = self.shown.lock();
+        let (keys, new) = match words.word()? {
+            "wipe" => (None, Shown::Bytes(Secret::new(vec![0; shown.len()]))),
+            "set" => {
+                let (keys, new) = expand(Key::parse(words.word()?)?)?;
+                if new.len() != shown.len() {
+                    return Err(Errno::EINVAL);
+                }
+                (Some(keys), new)
+            }
+            _ => return Err(Errno::EINVAL),
+        };
+        words.end()?;
+        let old = core::mem::replace(&mut *self.keys.lock(), keys);
+        *shown = new;
+        drop(old);
+        Ok(())
+    }
+
+    /// Writes the line that makes the target.
+    pub(super) fn write(&self, out: &mut Reply) {
+        let dev = self.part.device().dev;
+        let shown = self.shown.lock();
+        // A reply cuts off what does not fit.
+        let _ = ::mapper::Crypt::write(
+            out,
+            &shown.key(),
+            self.first,
+            format_args!("{}:{}", dev.major, dev.minor),
+            self.part.start(),
+            &self.options,
+        );
+    }
+
+    /// The units in `len` bytes from the target's sector `at` on.
+    fn run(&self, at: u64, len: usize) -> Run {
+        let unit = self.options.unit as usize;
+        let sectors = unit as u64 / SECTOR;
+        let number = self.first.wrapping_add(at);
+        let (number, step) = match self.options.count_units {
+            true => (number / sectors, 1),
+            false => (number, sectors),
+        };
+        Run {
+            number,
+            step,
+            unit,
+            units: len / unit,
+        }
+    }
+
+    fn is_whole(&self, memory: Memory<'_>) -> bool {
+        let unit = self.options.unit;
+        let whole = |segment: Segment| segment.len.is_multiple_of(unit);
+        memory.pieces().all(whole)
+    }
+
+    /// Reads into `memory` from the target's sector `at` on.
+    pub(super) fn read(
+        self: &Arc<Self>,
+        at: u64,
+        memory: Memory<'_>,
+        parent: &Arc<Parent>,
+    ) -> Option<Batch<'_>> {
+        let keys = self.keys.lock().clone();
+        let Some(keys) = keys.filter(|_| self.is_whole(memory)) else {
+            parent.end(false);
+            return None;
+        };
+        let reading = Reading {
+            keys,
+            crypt: self.clone(),
+            at,
+            segments: memory.pieces().collect(),
+            len: memory.len,
+            pieces: Pieces::new(memory.len.div_ceil(PIECE)),
+            parent: parent.clone(),
+        };
+        let then = move |ok| reading.arrived(ok);
+        self.part
+            .transfer(Op::Read, at, memory.pieces(), false, then)
+    }
+
+    /// Writes `memory` to the target's sector `at` and on, or as much of it as
+    /// there are pages for, and returns how many sectors that is. Waits while
+    /// the target has too much on its way.
+    pub(super) fn write_to(
+        self: &Arc<Self>,
+        at: u64,
+        memory: Memory<'_>,
+        fua: bool,
+        parent: &Arc<Parent>,
+    ) -> (u64, Option<Batch<'_>>) {
+        let keys = self.keys.lock().clone();
+        let Some(keys) = keys.filter(|_| self.is_whole(memory)) else {
+            parent.end(false);
+            return (memory.len as u64 / SECTOR, None);
+        };
+        let pages = self.pool.take(memory.len.div_ceil(PAGE_SIZE));
+        let len = memory.len.min(pages.len() * PAGE_SIZE);
+        let source = Memory { len, ..memory };
+        let writing = Arc::new(Writing {
+            keys,
+            pages,
+            crypt: self.clone(),
+            at,
+            source: source.pieces().collect(),
+            len,
+            pieces: Pieces::new(len.div_ceil(PIECE)),
+            fua,
+            parent: parent.clone(),
+        });
+        if len >= SHARED_WRITE && self.shares_writes() {
+            let helpers = writing.pieces.count().min(workers::cpus()) - 1;
+            workers::ask(&writing, helpers);
+        }
+        let batch = match writing.work() {
+            true => self.encrypted(writing),
+            // The helper that is the last sends it.
+            false => None,
+        };
+        (len as u64 / SECTOR, batch)
+    }
+
+    /// The requests that write out what `writing` encrypted.
+    fn encrypted(&self, writing: Arc<Writing>) -> Option<Batch<'_>> {
+        let this = writing.clone();
+        let pages = writing
+            .pages
+            .iter()
+            .enumerate()
+            .map(|(index, page)| Segment {
+                phys: cache::page_address(page, 0),
+                len: PAGE_SIZE.min(writing.len - index * PAGE_SIZE) as u32,
+            });
+        let then = move |ok| this.parent.end(ok);
+        self.part
+            .transfer(Op::Write, writing.at, pages, writing.fua, then)
+    }
+
+    /// Whether another thread may send a write on. The file below a loop
+    /// disk may wait for memory, which a helper must not.
+    fn shares_writes(&self) -> bool {
+        let below = &self.part.device().disk.driver;
+        matches!(below, Backend::Hardware(_)) && !self.options.no_write_workqueue
+    }
+}
+
+// The fields of both go in the order they are declared in: the parent keeps
+// the table that the target belongs to, so it is the last.
+
+/// A read on its way.
+struct Reading {
+    keys: Arc<Xts>,
+    crypt: Arc<Crypt>,
+    at: u64,
+    segments: Vec<Segment>,
+    len: usize,
+    pieces: Pieces,
+    parent: Arc<Parent>,
+}
+
+impl Reading {
+    /// The data is there, still encrypted, if `ok`.
+    fn arrived(self, ok: bool) {
+        if !ok {
+            return self.parent.end(false);
+        }
+        let quick = self.keys.engine() == Engine::Hardware
+            && (self.len <= AT_ONCE || self.crypt.options.no_read_workqueue);
+        if quick {
+            self.decrypt(0, self.len);
+            return self.parent.end(true);
+        }
+        let helpers = self.pieces.count().min(workers::cpus());
+        workers::ask(&Arc::new(self), helpers);
+    }
+
+    fn decrypt(&self, from: usize, len: usize) {
+        let mut at = self.at + from as u64 / SECTOR;
+        let memory = Memory {
+            segments: &self.segments,
+            from,
+            len,
+        };
+        for segment in memory.pieces() {
+            let run = self.crypt.run(at, segment.len as usize);
+            let bytes = segment.memory();
+            // SAFETY: the memory is the request's to write to until its
+            // parent ends, the disk below is done with it, and no other
+            // piece has these bytes.
+            unsafe { self.keys.decrypt(run, bytes, bytes) };
+            at += u64::from(segment.len) / SECTOR;
+        }
+    }
+}
+
+impl Shared for Reading {
+    fn help(self: Arc<Self>) {
+        let last = self.pieces.work(|piece| {
+            let from = piece * PIECE;
+            self.decrypt(from, PIECE.min(self.len - from));
+        });
+        if last {
+            self.parent.end(true);
+        }
+    }
+}
+
+/// A write on its way, of as much as its pages hold.
+struct Writing {
+    keys: Arc<Xts>,
+    pages: Pages,
+    crypt: Arc<Crypt>,
+    at: u64,
+    source: Vec<Segment>,
+    len: usize,
+    pieces: Pieces,
+    fua: bool,
+    parent: Arc<Parent>,
+}
+
+impl Writing {
+    fn encrypt(&self, mut from: usize, len: usize) {
+        let memory = Memory {
+            segments: &self.source,
+            from,
+            len,
+        };
+        for segment in memory.pieces() {
+            let mut done = 0;
+            while done < segment.len as usize {
+                let (page, within) = (from / PAGE_SIZE, from % PAGE_SIZE);
+                let len = (segment.len as usize - done).min(PAGE_SIZE - within);
+                let run = self.crypt.run(self.at + from as u64 / SECTOR, len);
+                // SAFETY: the source is the request's until its parent ends.
+                // The page is this write's, whose pieces each have their own
+                // part of it, and both ranges lie inside.
+                unsafe {
+                    let source = segment.memory().add(done);
+                    let target = self.pages[page].as_ptr().add(within);
+                    self.keys.encrypt(run, source, target);
+                }
+                done += len;
+                from += len;
+            }
+        }
+    }
+
+    /// Encrypts the pieces that nobody has taken yet. Reports whether that
+    /// was the end of all, so that the caller is the one to send them.
+    fn work(&self) -> bool {
+        self.pieces.work(|piece| {
+            let from = piece * PIECE;
+            self.encrypt(from, PIECE.min(self.len - from));
+        })
+    }
+}
+
+impl Shared for Writing {
+    fn help(self: Arc<Self>) {
+        if self.work() {
+            // Outlives the target here, so that whoever waits for the parent
+            // finds the target unused.
+            let _parent = self.parent.clone();
+            let crypt = self.crypt.clone();
+            let batch = crypt.encrypted(self);
+            if let Some(batch) = batch {
+                batch.submit();
+            }
+        }
+    }
+}

@@ -1,9 +1,9 @@
 //! Disks made of other disks: the device mapper.
 //!
 //! A program gives each a [`Table`] whose lines say which target serves which
-//! sectors. `linear` passes requests on to a range of a device, `zero` and
-//! `error` need no device. The programs talk to `/dev/mapper/control`
-//! ([`control`]).
+//! sectors. `linear` passes requests on to a range of a device, `crypt` does
+//! so with AES-XTS in between, `zero` and `error` need no device. The
+//! programs talk to `/dev/mapper/control` ([`control`]).
 //!
 //! A request goes to the disks below on the CPU that submits it, without a
 //! queue in between, and ends where the last of those disks' requests does,
@@ -12,7 +12,10 @@
 //! in flight has one table from its start to its end.
 
 mod control;
+mod crypt;
+mod pool;
 mod table;
+mod workers;
 
 use alloc::{
     collections::BTreeMap,
@@ -121,8 +124,8 @@ impl Drop for Count {
 /// What requests in flight hold.
 struct Flight {
     // Dropped in this order: once nothing is counted, the table is the
-    // disk's alone, so its devices are closed by whoever takes it from there
-    // and never in an interrupt handler.
+    // disk's alone, so its devices are closed and its keys wiped by whoever
+    // takes it from there and never in an interrupt handler.
     table: Arc<Table>,
     _count: Count,
 }
@@ -294,7 +297,7 @@ impl Mapped {
 
     /// Puts the next table in place, if there is one, and lets requests
     /// through. Tells programs with the keys `first`, and reports whether
-    /// it did. `EINVAL` without any table.
+    /// it did. `EINVAL` without any table, `EAGAIN` while a key is missing.
     fn resume(self: &Arc<Self>, setup: &mut Setup, first: &[String]) -> Result<bool, Errno> {
         if self.next().is_some() {
             if !self.is_suspended() {
@@ -305,9 +308,11 @@ impl Mapped {
         if !self.is_suspended() {
             return Ok(false);
         }
-        if self.table().is_none() {
-            return Err(Errno::EINVAL);
+        let table = self.table().ok_or(Errno::EINVAL)?;
+        if !table.has_keys() {
+            return Err(Errno::EAGAIN);
         }
+        drop(table);
         self.release();
         let Some(entry) = &setup.entry else {
             return Ok(false);
@@ -344,10 +349,15 @@ impl Mapped {
         Ok(())
     }
 
-    /// Hands words to the target of a sector, none of which takes any.
-    fn message(&self, _sector: u64, _words: &str) -> Result<(), Errno> {
-        self.table().ok_or(Errno::ENXIO)?;
-        Err(Errno::EINVAL)
+    /// Hands `words` to the target of `sector`: `EINVAL` unless the disk is
+    /// suspended, so that no request uses what they change.
+    fn message(&self, sector: u64, words: &str) -> Result<(), Errno> {
+        let _setup = self.setup.lock();
+        let table = self.table().ok_or(Errno::ENXIO)?;
+        match self.is_suspended() {
+            true => table.message(sector, words),
+            false => Err(Errno::EINVAL),
+        }
     }
 
     /// Puts the next table of the suspended disk in place, and the old one
