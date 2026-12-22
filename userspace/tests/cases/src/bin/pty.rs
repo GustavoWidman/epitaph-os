@@ -10,6 +10,7 @@ use cases::identity::*;
 use cases::namespaces::{inside, mount};
 use cases::pty::{self, *};
 use cases::raw::*;
+use cases::signals::interrupt_after;
 use cases::{cpu, fail, sys};
 
 const IN: i16 = POLLIN;
@@ -150,6 +151,21 @@ fn reprinting() -> (Duration, Duration) {
     pty::close(terminal);
     pty::close(master);
     (longest, whole)
+}
+
+/// A signal ends a write that prints the line again and again.
+fn interrupted_line() {
+    let (master, terminal) = pty::pair();
+    must(pty::write(master, &[b'x'; 4094]), "write a line");
+    let again = [0x12; 1 << 16];
+    interrupt_after(Duration::from_millis(20));
+    let is_cut = match pty::write(master, &again) {
+        Ok(written) => written < again.len(),
+        Err(err) => err == EINTR,
+    };
+    expect(is_cut, true, "a signal ends the write");
+    pty::close(terminal);
+    pty::close(master);
 }
 
 fn readiness() {
@@ -451,6 +467,7 @@ fn main() {
     names();
     data();
     long_line();
+    interrupted_line();
     readiness();
     terminal_closes();
     master_closes();
