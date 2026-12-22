@@ -1206,6 +1206,7 @@ dependencies = [
  "screen",
  "scsi",
  "smbios",
+ "spcr",
  "spin",
  "swap",
  "tty",

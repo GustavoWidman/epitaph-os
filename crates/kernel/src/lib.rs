@@ -112,7 +112,7 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
     initrd::init(boot_info);
     log::init();
     firmware::init(boot_info);
-    CurrentArch::serial().init();
+    CurrentArch::serial().init(boot_info.rsdp_addr);
     // A failure of what follows needs the way to reset the machine.
     power::init(boot_info.rsdp_addr);
     CurrentArch::init_kernel_address_space();

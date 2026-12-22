@@ -2,7 +2,7 @@
 //! `/proc/cmdline`, `/proc/partitions`, `/proc/diskstats`, and the `/proc/sys`
 //! tree.
 
-use alloc::{format, string::String, sync::Arc, vec::Vec};
+use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
 use core::{
     array,
     fmt::Write,
@@ -1526,11 +1526,12 @@ fn filesystems() -> String {
 
 /// Device majors with names for the drivers that have them.
 fn devices() -> String {
-    let serial = crate::terminal::console::NAMES;
-    let serial_name = serial
-        .terminal
-        .trim_end_matches(|c: char| c.is_ascii_digit());
-    let character = [
+    let serial = crate::terminal::console::names().map(|names| {
+        let name = names.terminal;
+        let name = name.trim_end_matches(|c: char| c.is_ascii_digit());
+        (names.number.0, name)
+    });
+    let mut character = vec![
         (1, "mem"),
         (4, "/dev/vc/0"),
         (4, "tty"),
@@ -1543,9 +1544,8 @@ fn devices() -> String {
         (crate::terminal::pty::MAJOR, "pts"),
         (crate::dev::USB_MAJOR, "usb_device"),
         (crate::dev::rtc::DEV.major, "rtc"),
-        (serial.number.0, serial_name),
     ];
-    let mut character = character.to_vec();
+    character.extend(serial);
     if crate::terminal::hvc::get().is_some() {
         character.push((crate::terminal::hvc::DEV.major, "hvc"));
     }
@@ -1570,7 +1570,7 @@ fn devices() -> String {
 /// Minor numbers served by the miscellaneous character driver.
 fn misc() -> String {
     let mut out = String::new();
-    for node in &crate::dev::NODES {
+    for node in crate::dev::nodes() {
         if node.class == "misc" {
             let _ = writeln!(out, "{:3} {}", node.dev.minor, node.device());
         }

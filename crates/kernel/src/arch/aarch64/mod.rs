@@ -16,11 +16,14 @@ mod gic;
 mod gicv2m;
 mod its;
 mod paging;
+mod pl011;
 mod platform;
 mod random;
 mod serial;
 mod signal;
 mod smp;
+#[cfg(feature = "ktest")]
+pub(crate) mod test;
 mod timer;
 pub mod uaccess;
 mod user;

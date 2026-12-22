@@ -3,6 +3,7 @@ use alloc::string::String;
 use errata::leaks::Leak;
 
 pub(crate) mod contract;
+mod ns16550;
 
 #[cfg(target_arch = "aarch64")]
 pub mod aarch64;

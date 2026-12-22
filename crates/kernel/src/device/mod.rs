@@ -15,14 +15,8 @@ use spin::Once;
 use vfs::Dev;
 
 use crate::{
-    block::BlockDevice,
-    dev, dmi,
-    netdev::netlink::uevent,
-    pci::Function,
-    percpu, sched,
-    sync::IrqSpinLock,
-    terminal::console::{NAMES, SERIAL},
-    time,
+    block::BlockDevice, dev, dmi, netdev::netlink::uevent, pci::Function, percpu, sched,
+    sync::IrqSpinLock, terminal::console, time,
 };
 
 pub use probe::probe;
@@ -437,12 +431,17 @@ fn add_fixed() {
     if dmi::is_there() {
         add(None, "id", What::Machine);
     }
-    let modalias = NAMES.modalias;
-    let port = add(None, NAMES.port, What::Platform { modalias });
-    port.bind(NAMES.driver);
+    let port = console::names().map(|names| {
+        let modalias = names.modalias;
+        let port = add(None, names.port, What::Platform { modalias });
+        port.bind(names.driver);
+        port
+    });
     crate::terminal::vt::start();
-    for node in &dev::NODES {
-        let on = (node.dev == SERIAL).then_some(&port);
+    for node in dev::nodes() {
+        let on = port
+            .as_ref()
+            .filter(|_| console::serial() == Some(node.dev));
         add(on, node.device(), What::Node(node));
     }
     dev::rtc::add();

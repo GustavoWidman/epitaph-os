@@ -18,10 +18,12 @@ pub struct Names {
 }
 
 pub trait Serial {
-    const NAMES: Names;
+    /// What the port is called, unless the machine has none.
+    fn names(&self) -> Option<&'static Names>;
 
-    /// Makes the device reachable once the page allocator works.
-    fn init(&self) {}
+    /// Makes the device reachable once the page allocator works. `rsdp` leads
+    /// to the tables of ACPI, which may tell where it is.
+    fn init(&self, _rsdp: u64) {}
 
     /// How many bytes the transmitter takes now, by one look at the device.
     /// A port that is missing takes any number of them.
