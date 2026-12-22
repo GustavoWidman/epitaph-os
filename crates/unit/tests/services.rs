@@ -995,6 +995,75 @@ fn commands_see_what_became_of_the_service() {
     assert_eq!(of_post("INVOCATION_ID"), Some(invocation));
 }
 
+#[test]
+fn a_unit_started_by_a_service_is_told_how_it_ended() {
+    const MONITOR: [&str; 5] = [
+        "MONITOR_SERVICE_RESULT",
+        "MONITOR_EXIT_CODE",
+        "MONITOR_EXIT_STATUS",
+        "MONITOR_INVOCATION_ID",
+        "MONITOR_UNIT",
+    ];
+    let source = |relation: &str, command: &str| {
+        format!("[Unit]\nDefaultDependencies=no\n{relation}=tell.service\n[Service]\nExecStart={command}\n")
+    };
+    let told = service("ExecStartPre=/true before\nExecStart=/daemon tell");
+    let environment = |world: &World, command: &str| {
+        let process = world.processes.iter().find(|it| it.command == command);
+        let environment = process.expect("it runs").environment.clone();
+        MONITOR.map(|name| {
+            let value = environment.iter().find(|(key, _)| key == name);
+            value.map(|(_, value)| value.clone())
+        })
+    };
+    let some = |text: &str| Some(text.to_string());
+
+    for (relation, exit, result, code, status) in [
+        ("OnFailure", Exit::Status(3), "exit-code", "exited", "3"),
+        ("OnFailure", killed(SIGKILL), "signal", "killed", "KILL"),
+        ("OnSuccess", Exit::SUCCESS, "success", "exited", "0"),
+    ] {
+        let mut world = World::new(&[
+            ("a.service", &source(relation, "/daemon")),
+            ("tell.service", &told),
+        ]);
+        world.start("a.service");
+        let main = &world.running("a.service")[0];
+        let invocation = main
+            .environment
+            .iter()
+            .find(|(key, _)| key == "INVOCATION_ID");
+        let invocation = invocation.expect("it has one").1.clone();
+        world.exit("a.service", exit);
+        assert_eq!(
+            environment(&world, "/daemon tell"),
+            [
+                some(result),
+                some(code),
+                some(status),
+                Some(invocation),
+                some("a.service"),
+            ],
+            "{relation} {result}"
+        );
+    }
+
+    // With two that could have started it, it is told of neither.
+    let mut world = World::new(&[
+        ("a.service", &source("OnFailure", "/daemon")),
+        ("b.service", &source("OnFailure", "/daemon")),
+        ("tell.service", &told),
+    ]);
+    world.start("b.service");
+    world.stop("b.service");
+    world.start("a.service");
+    world.exit("a.service", Exit::Status(3));
+    assert_eq!(
+        environment(&world, "/daemon tell"),
+        [None, None, None, None, None]
+    );
+}
+
 // Stopping.
 
 #[test]
