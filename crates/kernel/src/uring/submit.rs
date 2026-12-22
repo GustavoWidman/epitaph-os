@@ -32,13 +32,15 @@ use crate::{
     },
     sched::{self, Task},
     sync::IrqSpinLock,
-    syscall::{poll::with_sigmask, time::deadline_after},
+    syscall::{between_steps, poll::with_sigmask, time::deadline_after},
     time::Instant,
     uaccess,
 };
 
 /// How many entries are copied at a time.
 const BATCH: usize = 8;
+/// How many requests a call makes before others get to run.
+const AT_ONCE: u32 = 32;
 
 /// How far the kernel is with the submission queue.
 #[derive(Default)]
@@ -373,8 +375,15 @@ impl Ring {
         self.submissions.lock().busy += 1;
         let files = current().thread().files();
         let mut chain = Chain::default();
-        let mut submitted = 0;
+        let (mut submitted, mut since) = (0, 0);
         while submitted < wanted {
+            // One that is killed leaves the rest in the queue.
+            if since >= AT_ONCE {
+                since = 0;
+                if !self.goes_on(&chain) {
+                    break;
+                }
+            }
             let batch = self.take(wanted - submitted);
             let mut stops = batch.count < BATCH || batch.is_cut;
             for (at, sqe) in batch.entries[..batch.count].iter().enumerate() {
@@ -396,6 +405,7 @@ impl Ring {
                     break;
                 }
             }
+            since += batch.count as u32;
             if stops {
                 break;
             }
@@ -405,6 +415,17 @@ impl Ring {
         self.show_head();
         self.announce(false);
         Ok(submitted)
+    }
+
+    /// Lets others run between two batches, with no lock of the ring held, and
+    /// reports whether the submission goes on. One that lacks memory stops
+    /// only where no chain is torn apart.
+    fn goes_on(&self, chain: &Chain) -> bool {
+        match between_steps() {
+            Ok(()) => true,
+            Err(Errno::EINTR) => false,
+            Err(_) => !chain.links.is_empty(),
+        }
     }
 
     /// Submits `sqe`, or adds it to `chain`. `false` if it asks for what
@@ -585,7 +606,17 @@ impl Ring {
     fn issue(self: &Arc<Self>, entry: Entry, rest: VecDeque<Entry>, mut is_prompt: bool) {
         let files = current().thread().files();
         let mut next = Some((entry, rest));
+        let mut made = 0;
         while let Some((mut entry, mut rest)) = next {
+            // A chain may be as long as the queue. Whoever is killed amid one
+            // makes no more of it.
+            if made == AT_ONCE {
+                made = 0;
+                if between_steps() == Err(Errno::EINTR) {
+                    return self.fail(entry, rest);
+                }
+            }
+            made += 1;
             let guard = match rest.front() {
                 Some(after) if after.name.op == Op::LINK_TIMEOUT => rest.pop_front(),
                 _ => None,
