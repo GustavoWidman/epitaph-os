@@ -35,9 +35,13 @@ use crate::{
 
 /// Changes the configuration that `link` is in, as who administers it may.
 fn change(link: &Link, make: impl FnOnce(&mut Draft) -> Result<()>) -> Result<()> {
-    let net = &link.interface.net;
-    net.require(Capability::NetAdmin)?;
-    net.change(make)
+    may_change(link)?;
+    link.interface.net.change(make)
+}
+
+/// `EPERM` unless the caller administers the network that `link` is in.
+fn may_change(link: &Link) -> Result<()> {
+    link.interface.net.require(Capability::NetAdmin)
 }
 
 /// What there is of every interface.
@@ -306,6 +310,7 @@ const OF_BRIDGE: &[File<Link>] = &[
         name: "flush",
         read: Read::Never,
         write: Some(|link, _| {
+            may_change(link)?;
             let bridge = bridge(link)?;
             bridge.sweep(|_, _, station| !station.stays());
             Ok(())
@@ -347,6 +352,7 @@ impl Files for BridgeSettings<'_> {
     fn write(&self, name: &str, text: &[u8]) -> Option<Result<()>> {
         let setting = SETTINGS.iter().find(|setting| setting.name == name)?;
         let write = || {
+            may_change(self.0)?;
             let value = u64::from(count(text)?);
             bridge(self.0)?.change(|layout| {
                 let pvid = setting.kind == ifla_br::VLAN_DEFAULT_PVID;
@@ -373,6 +379,7 @@ fn with_port<R>(link: &Link, then: impl FnOnce(&Layout, usize) -> R) -> Result<R
 
 /// Changes something of the port `link` in the layout of its bridge.
 fn change_port(link: &Link, make: impl FnOnce(&mut Layout, usize) -> Result<()>) -> Result<()> {
+    may_change(link)?;
     let (bridge, _) = link.interface.bridge().ok_or(Errno::ENODEV)?;
     let bridge = bridge_of(&bridge).ok_or(Errno::ENODEV)?;
     bridge.change(|layout| {
@@ -404,6 +411,7 @@ const OF_PORT: &[File<Link>] = &[
         name: "flush",
         read: Read::Never,
         write: Some(|link, _| {
+            may_change(link)?;
             let (bridge, number) = link.interface.bridge().ok_or(Errno::ENODEV)?;
             let bridge = bridge_of(&bridge).ok_or(Errno::ENODEV)?;
             bridge.sweep(|_, _, station| station.port == number && !station.stays());
@@ -432,6 +440,7 @@ const OF_PORT: &[File<Link>] = &[
             })
         },
         |link, text| {
+            may_change(link)?;
             let state = u8::try_from(count(text)?).map_err(|_| Errno::EINVAL)?;
             change_port(link, |layout, at| layout.set_state(at, state))
         },
@@ -494,6 +503,7 @@ impl Files for PortSettings<'_> {
             OfPort::Setting(setting) => setting.kind,
         };
         let write = || {
+            may_change(self.0)?;
             let value = u64::from(count(text)?);
             change_port(self.0, |layout, at| layout.set_port(at, kind, value))
         };
