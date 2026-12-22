@@ -667,8 +667,8 @@ const REFUSED: &[&str] = &[
     "SmackProcessLabel",
 ];
 
-/// What a core dump has where nobody says: anonymous memory, ELF headers and
-/// private memory of huge pages.
+/// What `default` stands for: anonymous memory, ELF headers and private memory
+/// of huge pages. A kernel can be built to begin with something else.
 pub const COREDUMP_FILTER: u64 = 0x33;
 
 /// Reads names of kinds of memory and hexadecimal masks as the bits of

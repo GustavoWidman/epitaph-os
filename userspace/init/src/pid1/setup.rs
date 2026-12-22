@@ -8,6 +8,7 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use unit::config::exec::COREDUMP_FILTER;
 use unit::defaults::Barriers;
 use unit::file;
 use unit::generate::{self, Generated};
@@ -203,6 +204,8 @@ pub fn host(problems: &mut Vec<String>) -> (Host, bool, Identity) {
         os_release: variables("/etc/os-release"),
         zones: Zones::new(zone_file),
         virtualization: virtualization(),
+        coredump_filter: u64::from_str_radix(&read_line("/proc/self/coredump_filter"), 16)
+            .unwrap_or(COREDUMP_FILTER),
     };
     (host, existing.is_none(), identity)
 }
