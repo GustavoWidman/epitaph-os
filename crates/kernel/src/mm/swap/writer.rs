@@ -34,9 +34,9 @@ static HAND: Hand = Hand::new();
 /// Where the next look for frames that only the swap cache has starts in
 /// each area.
 static SHRINK_FROM: [AtomicU32; MOST_AREAS] = [const { AtomicU32::new(0) }; MOST_AREAS];
-/// The last reclaim for the whole machine found nothing that could go, and
-/// no page has gone to swap since. A group's reclaim that finds nothing
-/// says nothing of the rest of the machine.
+/// The last reclaim for the whole machine found nothing that could go, or the
+/// writer found swap full, and no page has gone to swap since. A group's
+/// reclaim that finds nothing says nothing of the rest of the machine.
 static HOPELESS: AtomicBool = AtomicBool::new(false);
 
 /// How often the writer looks at the free memory while it has nothing to
@@ -212,6 +212,10 @@ fn make_room() {
         let want = (goal - free) as u64;
         if memory::reclaim_files(want) > 0 {
             continue;
+        }
+        if !may_take(None) {
+            HOPELESS.store(true, Ordering::Relaxed);
+            break;
         }
         if reclaim(None, want.min(WRITE_AT_ONCE as u64)) == 0 {
             break;
