@@ -3341,6 +3341,7 @@ impl Node {
         for run in &runs {
             fresh |= run.unwritten;
             for at in 0..run.len {
+                sched::reschedule_if_needed();
                 let offset = (run.logical + at) * bs;
                 let index = offset / PAGE;
                 if !indexes.contains(index) {
