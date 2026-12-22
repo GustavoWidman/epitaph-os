@@ -536,8 +536,8 @@ fn scan_skips_holes(space: &mut AddressSpace) -> TestResult {
             .map_err(|_| "writing to a page failed")?;
     }
     let mut out = Vec::new();
-    let mut looks = 1;
-    while !space.scan(BUDGET, None, &mut out).wrapped {
+    let (mut from, mut looks) = (0, 1);
+    while !space.scan(&mut from, BUDGET, None, &mut out).is_over {
         looks += 1;
         check(looks < 10, "a scan went through addresses without tables")?;
     }

@@ -287,16 +287,22 @@ fn register(mm: &Arc<Mm>) {
     }
 }
 
-/// Every address space that [`SPACES`] knows, some of which may be gone.
-/// Weak, so that what walks them keeps none alive past the moment it
-/// looks at it: an address space that a thread let go of by `exec` or
-/// `exit` goes, with its pages and its slots in swap, when that thread
-/// lets go of it, and not when a walk that happened to run ends.
-pub fn spaces() -> Vec<Weak<Mm>> {
-    spaces_after(0).0
+/// The first address space that is still there of those that came after the
+/// first `before`, with how many came before it.
+pub fn space_from(before: u64) -> Option<(u64, Arc<Mm>)> {
+    let held = SPACES.lock();
+    let first = held.known.partition_point(|&(place, _)| place < before);
+    held.known[first..]
+        .iter()
+        .find_map(|(place, mm)| Some((*place, mm.upgrade()?)))
 }
 
-/// [`spaces`] but for the first `before` that came, and how many had come.
+/// Every address space that [`SPACES`] knows but for the first `before` that
+/// came, some of which may be gone, and how many had come. Weak, so that what
+/// walks them keeps none alive past the moment it looks at it: an address
+/// space that a thread let go of by `exec` or `exit` goes, with its pages and
+/// its slots in swap, when that thread lets go of it, and not when a walk
+/// that happened to run ends.
 fn spaces_after(before: u64) -> (Vec<Weak<Mm>>, u64) {
     let mut spaces: Vec<Weak<Mm>> = Vec::new();
     loop {

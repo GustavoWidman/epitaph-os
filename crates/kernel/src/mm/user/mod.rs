@@ -100,8 +100,6 @@ pub struct AddressSpace {
     missing: Option<Missing>,
     counts: Counts,
     gaps: Gaps,
-    /// Where the next look for pages to send to swap begins.
-    scan_from: u64,
     /// The pages that `MADV_PAGEOUT` sent to swap, to write.
     pushed: Vec<crate::mm::swap::Pushed>,
     /// What is left to free of mappings that are gone.
@@ -214,7 +212,6 @@ impl AddressSpace {
             missing: None,
             counts: Counts::default(),
             gaps: Gaps::new(layout.mmap_top),
-            scan_from: 0,
             pushed: Vec::new(),
             remains: Remains::default(),
             is_clear: false,
