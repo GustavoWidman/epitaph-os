@@ -888,9 +888,11 @@ impl MountNs {
         if !path.dentry.may_be_mountpoint() {
             return;
         }
-        let all = self.family.all();
         let mut gone = Gone::default();
         let tree = tree();
+        // Whoever makes a copy of one of them has it in there by the time it
+        // lets go of the trees, so one that comes later has no such mount.
+        let all = self.family.all();
         for ns in &all {
             let on = |mount: &&Arc<Mount>| mount.sits_on(&path.dentry);
             let mounts = ns.mounts.lock();
