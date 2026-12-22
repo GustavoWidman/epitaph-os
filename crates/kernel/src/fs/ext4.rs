@@ -2317,8 +2317,10 @@ struct Writeback<'a> {
     /// The pages being written.
     held: Vec<Arc<Page>>,
     runs: Vec<ext4::Run>,
-    /// The end of the last run of dirty pages, in bytes.
-    end: Option<u64>,
+    /// Where the file's data in the pages ended when they were sent, or 0
+    /// without any. A write may have made the last page hold more since,
+    /// which the disk need not have got.
+    end: u64,
     mtime: Option<ext4::Time>,
     /// Whether any block came new or unwritten.
     fresh: bool,
@@ -2354,14 +2356,13 @@ impl Writeback<'_> {
                 shared.device.name
             );
         }
-        let end = self.end.map_or(0, |end| end.min(node.size()));
         let recorded = shared.change(|fs| {
             if data.is_ok() {
                 fs.ranges_written(node.ino, &unwritten(&self.runs), 0, None)?;
             }
-            let grows = end > node.raw.lock().size;
+            let grows = self.end > node.raw.lock().size;
             if grows || self.mtime.is_some() || self.fresh {
-                let size = if grows { end } else { 0 };
+                let size = if grows { self.end } else { 0 };
                 let raw = fs.written(node.ino, 0, 0, size, self.mtime)?;
                 node.changed(fs, raw, grows || self.fresh);
             }
@@ -3031,12 +3032,13 @@ impl Node {
         WRITING.fetch_add(indexes.len(), Ordering::Relaxed);
         self.write_protect(&indexes);
         let bs = self.shared.block_size;
+        let size = self.size();
         // Runs of consecutive dirty blocks inside the file.
         let ranges: Vec<Range<u64>> = {
             let unsaved = self.unsaved.lock();
             let blocks = unsaved.blocks.as_ref();
             let blocks = blocks.map_or(&unsaved.writing, |blocks| &blocks.writing);
-            blocks.runs(0..self.size().div_ceil(bs)).collect()
+            blocks.runs(0..size.div_ceil(bs)).collect()
         };
         let runs = match self.give_blocks(&ranges) {
             Ok(runs) => runs,
@@ -3085,7 +3087,7 @@ impl Node {
             result,
             held,
             runs,
-            end: ranges.last().map(|range| range.end * bs),
+            end: ranges.last().map_or(0, |last| size.min(last.end * bs)),
             mtime,
             fresh,
         }))
