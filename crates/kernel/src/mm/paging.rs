@@ -30,6 +30,7 @@ use super::{
 };
 use crate::{
     arch::{CurrentArch, Paging},
+    cgroup::memory::{self, Charge, Kind},
     sync::IrqSpinLock,
 };
 
@@ -129,7 +130,7 @@ pub fn map(
         false => Err(MapError::AlreadyMapped),
     };
     if root != kernel_root() {
-        return LeafTable::make_from(root, virt, allocate_table, || {}).and_then(place);
+        return LeafTable::make_from(root, virt, allocate_user_table, || {}).and_then(place);
     }
     // What a reclaim frees may be mapped in the kernel half, whose lock it
     // then takes, so it runs without the lock.
@@ -156,7 +157,9 @@ pub struct LeafTable {
 impl LeafTable {
     /// The table of `root` that covers `virt`, made if it is missing.
     pub fn make(root: &Root, virt: VirtAddr) -> Result<LeafTable, MapError> {
-        Self::make_from(root.table(), virt, allocate_table, || root.count_table())
+        Self::make_from(root.table(), virt, allocate_user_table, || {
+            root.count_table()
+        })
     }
 
     /// [`LeafTable::make`] out of the zeroed frames of `allocate`. Calls
@@ -644,7 +647,7 @@ pub fn first_leaf(root: PhysAddr, range: Range<u64>) -> Option<VirtAddr> {
 /// A new root for a user address space: an empty user half and the shared
 /// kernel half.
 pub fn new_user_root() -> Option<PhysAddr> {
-    let root = allocate_table()?;
+    let root = allocate_user_table()?;
     CurrentArch::init_user_root(root);
     Some(root)
 }
@@ -692,11 +695,12 @@ pub const TABLE_SPAN: u64 = span(2);
 
 /// Tables that were taken out from under a root with all they lead to, to be
 /// freed one by one. The tables of a level are in a list: each has the frame
-/// number of the next where a page notes whom it is charged to, which nobody
-/// is for a table.
+/// number of the next where it noted whom it is charged to, which `charge`
+/// has for all of them.
 pub struct Detached {
     /// The first table of each level below the root's, from the last level.
     first: [u32; LEVELS - 1],
+    charge: Charge,
 }
 
 impl Detached {
@@ -705,6 +709,7 @@ impl Detached {
     }
 
     fn push(&mut self, table_frame: PhysAddr, level: usize) {
+        self.charge.take_over(table_frame);
         let first = &mut self.first[level - 1];
         frame::page_info(table_frame).set_note(*first);
         *first = table_frame.pfn() as u32;
@@ -778,6 +783,7 @@ impl Default for Detached {
     fn default() -> Self {
         Self {
             first: [frame::NO_PFN; LEVELS - 1],
+            charge: Charge::default(),
         }
     }
 }
@@ -874,6 +880,13 @@ pub fn allocate_table() -> Option<PhysAddr> {
     }
     let table = frame::alloc_zeroed_frames(0)?;
     Some(new_table(table))
+}
+
+/// [`allocate_table`] for a program, whose group pays for it.
+fn allocate_user_table() -> Option<PhysAddr> {
+    let table = allocate_table()?;
+    memory::charge_block(table, Kind::Table, 1);
+    Some(table)
 }
 
 /// Has the memory for user tables run out, for a test.

@@ -12,10 +12,11 @@
 //! user mode. The group gives back what it has cached of files, and when
 //! that is not enough, a process of it ends.
 //!
-//! Of the kernel's own memory, the rules of Landlock are charged like that, as
-//! a program may have any number of them. The rest, such as page tables and
-//! what a disk filesystem keeps besides the contents of files, is charged to
-//! nobody.
+//! Of the kernel's own memory, stacks, page tables, large buffers and what it
+//! shares with a program are charged to the group of the process that has them
+//! made. What an interrupt or a thread of the kernel takes is charged to
+//! nobody, and so are heap objects and what a disk filesystem keeps besides
+//! the contents of files.
 //!
 //! A machine that runs short of memory is settled the same way, by whoever
 //! took some of the last pages, over all that there is.
@@ -485,6 +486,25 @@ impl Charge {
             pages,
             kind: Some(kind),
         }
+    }
+
+    /// Takes over what [`charge_block`] noted of the single page at `frame`.
+    /// It comes back with the rest.
+    pub fn take_over(&mut self, frame: PhysAddr) {
+        let info = frame::page_info(frame);
+        let (number, kind) = (number_in(info.note()), kind_in(info.note()));
+        info.set_note(0);
+        if number == 0 {
+            return;
+        }
+        if (self.number, self.kind) != (number, kind) {
+            *self = Charge {
+                number,
+                pages: 0,
+                kind,
+            };
+        }
+        self.pages += 1;
     }
 }
 
