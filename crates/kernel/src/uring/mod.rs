@@ -46,7 +46,7 @@ use alloc::{
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use abi::{uring::*, Errno, Personality};
-use cred::Cred;
+use cred::{Capability, Cred};
 use uring::{
     restrict::Restrictions,
     setup::{at, Layout},
@@ -74,7 +74,7 @@ use crate::{
     mm,
     poll::Head,
     process::{
-        current,
+        capable, current, with_cred,
         work::{self, Work},
     },
     sched::{self, Task},
@@ -86,56 +86,160 @@ type Result<T = u64> = core::result::Result<T, Errno>;
 /// The part of the memory that all rings, their requests and results, and the
 /// requests of AIO may take together.
 const SHARE: u64 = 8;
+/// The part of that which only those with privileges get, so that they can
+/// still work when the others have taken all of theirs.
+const RESERVE: u64 = 8;
+/// The part of all of it that one user without privileges may have.
+const USER_SHARE: u64 = 2;
 
 /// The bytes they have.
 static TAKEN: AtomicU64 = AtomicU64::new(0);
 
+/// Those who have rings. An entry whose user is gone goes once another comes.
+static USERS: IrqSpinLock<BTreeMap<(u32, bool), Weak<User>>> = IrqSpinLock::new(BTreeMap::new());
+
+/// Who has the memory of rings, by the real user of whoever made them. What
+/// they made with privileges counts for itself.
+pub(crate) struct User {
+    is_privileged: bool,
+    taken: AtomicU64,
+}
+
+impl User {
+    /// The user of the calling thread.
+    fn of_caller() -> Arc<User> {
+        let is_privileged = capable(Capability::SysResource) || capable(Capability::SysAdmin);
+        let name = (with_cred(|cred| cred.uid), is_privileged);
+        let mut users = USERS.lock();
+        if let Some(user) = users.get(&name).and_then(Weak::upgrade) {
+            return user;
+        }
+        users.retain(|_, user| user.strong_count() > 0);
+        let user = Arc::new(User {
+            is_privileged,
+            taken: AtomicU64::new(0),
+        });
+        users.insert(name, Arc::downgrade(&user));
+        user
+    }
+
+    /// Whether more is taken than there is for the user.
+    fn is_short(&self) -> bool {
+        let all = mm::stats().total_bytes / SHARE;
+        let taken = TAKEN.load(Ordering::Relaxed);
+        match self.is_privileged {
+            true => taken > all,
+            false => {
+                taken > all - all / RESERVE || self.taken.load(Ordering::Relaxed) > all / USER_SHARE
+            }
+        }
+    }
+
+    fn take(&self, bytes: u64) -> Result<()> {
+        self.insist(bytes);
+        if self.is_short() {
+            self.give(bytes);
+            return Err(Errno::ENOMEM);
+        }
+        Ok(())
+    }
+
+    /// Takes `bytes` even if there are none left, for what has to be kept.
+    fn insist(&self, bytes: u64) {
+        self.taken.fetch_add(bytes, Ordering::Relaxed);
+        TAKEN.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn give(&self, bytes: u64) {
+        self.taken.fetch_sub(bytes, Ordering::Relaxed);
+        TAKEN.fetch_sub(bytes, Ordering::Relaxed);
+    }
+}
+
+/// What a ring has set aside for the requests that wait on it.
+struct Stock {
+    bytes: uring::stock::Stock,
+    user: Arc<User>,
+}
+
+impl Stock {
+    fn new(user: &Arc<User>) -> Stock {
+        Stock {
+            bytes: Default::default(),
+            user: user.clone(),
+        }
+    }
+
+    /// Takes `bytes` out of it, which whoever has them gives back.
+    fn take(&self, bytes: u64) -> Result<()> {
+        let more = |bytes| self.user.take(bytes).is_ok();
+        self.bytes.take(bytes, more).ok_or(Errno::ENOMEM)
+    }
+
+    fn give(&self, bytes: u64) {
+        let over = self.bytes.give(bytes);
+        if over > 0 {
+            self.user.give(over);
+        }
+    }
+}
+
+impl Drop for Stock {
+    fn drop(&mut self) {
+        self.user.give(self.bytes.empty());
+    }
+}
+
 /// Memory of the kernel's that a program had it set aside, counted in
-/// [`TAKEN`].
-pub(crate) struct Room(u64);
+/// [`TAKEN`] and for its user.
+pub(crate) struct Room {
+    bytes: u64,
+    user: Arc<User>,
+}
 
 impl Room {
-    pub fn take(bytes: u64) -> Result<Room> {
-        let mut room = Room(0);
+    fn none(user: &Arc<User>) -> Room {
+        Room {
+            bytes: 0,
+            user: user.clone(),
+        }
+    }
+
+    fn take(user: &Arc<User>, bytes: u64) -> Result<Room> {
+        let mut room = Room::none(user);
         room.grow(bytes)?;
         Ok(room)
     }
 
-    /// Room for what there may be none of.
+    /// Room for the calling thread, for what there may be none of.
     pub fn take_some(bytes: u64) -> Result<Option<Room>> {
-        (bytes > 0).then(|| Room::take(bytes)).transpose()
+        (bytes > 0)
+            .then(|| Room::take(&User::of_caller(), bytes))
+            .transpose()
     }
 
     fn grow(&mut self, bytes: u64) -> Result<()> {
-        self.insist(bytes);
-        if Room::is_short() {
-            self.shrink(bytes);
-            return Err(Errno::ENOMEM);
-        }
+        self.user.take(bytes)?;
+        self.bytes += bytes;
         Ok(())
     }
 
     /// Takes `bytes` more even if there are none left, for what has to be
     /// kept.
     fn insist(&mut self, bytes: u64) {
-        self.0 += bytes;
-        TAKEN.fetch_add(bytes, Ordering::Relaxed);
+        self.bytes += bytes;
+        self.user.insist(bytes);
     }
 
     fn shrink(&mut self, bytes: u64) {
-        self.0 -= bytes;
-        TAKEN.fetch_sub(bytes, Ordering::Relaxed);
-    }
-
-    /// Whether more is taken than there is.
-    fn is_short() -> bool {
-        TAKEN.load(Ordering::Relaxed) > mm::stats().total_bytes / SHARE
+        self.bytes -= bytes;
+        self.user.give(bytes);
     }
 }
 
 impl Drop for Room {
     fn drop(&mut self) {
-        TAKEN.fetch_sub(self.0, Ordering::Relaxed);
+        self.shrink(self.bytes);
     }
 }
 
@@ -217,10 +321,19 @@ pub struct Ring {
     /// that may be the poller of another ring.
     cred: Option<work::DropInTask<Arc<Cred>>>,
     is_closed: AtomicBool,
+    /// Whose it is, who has all the memory that comes with it.
+    user: Arc<User>,
+    /// For the requests that wait.
+    stock: Stock,
     _room: Room,
 }
 
 impl Ring {
+    /// Sets `bytes` aside for the user of the ring.
+    fn room(&self, bytes: u64) -> Result<Room> {
+        Room::take(&self.user, bytes)
+    }
+
     fn has(&self, flag: u32) -> bool {
         self.layout.flags & flag != 0
     }

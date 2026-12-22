@@ -18,7 +18,7 @@ use super::{
     ops::Message,
     resources::{Buffer, Node, Table, MAX_BUFFERS, MAX_FILES},
     submit::find,
-    Result, Ring, RingFile, Room,
+    Result, Ring, RingFile,
 };
 use crate::{
     eventfd::EventFd,
@@ -309,7 +309,7 @@ impl Ring {
         if count > MAX_FILES.min(current().thread().files().limit()) {
             return Err(Errno::EMFILE);
         }
-        let room = Room::take(u64::from(count) * 64)?;
+        let room = self.room(u64::from(count) * 64)?;
         let fds = match is_sparse || data == 0 {
             true => vec![-1; count as usize],
             false => read_all::<i32>(data, count)?,
@@ -337,7 +337,7 @@ impl Ring {
         if count == 0 || count > MAX_BUFFERS {
             return Err(Errno::EINVAL);
         }
-        let room = Room::take(u64::from(count) * 64)?;
+        let room = self.room(u64::from(count) * 64)?;
         let vectors = match is_sparse || data == 0 {
             true => vec![Iovec::zeroed(); count as usize],
             false => read_all::<Iovec>(data, count)?,
@@ -482,7 +482,7 @@ impl Ring {
     }
 
     fn add_personality(&self) -> Result {
-        let room = Room::take(64)?;
+        let room = self.room(64)?;
         let mut all = self.personalities.lock();
         let next = match all.last_key_value() {
             Some((&last, _)) if last < u16::MAX => last + 1,
@@ -552,7 +552,7 @@ impl Ring {
             return Err(Errno::EEXIST);
         }
         let pages = (queue.bytes() as usize).div_ceil(PAGE_SIZE);
-        let room = Room::take((pages * PAGE_SIZE) as u64)?;
+        let room = self.room((pages * PAGE_SIZE) as u64)?;
         let area = match is_mapped {
             true => Area::new(pages)?,
             false => Area::of_user(ring_addr, pages)?,
@@ -626,7 +626,7 @@ impl Ring {
         if new_end > MAX_BUFFERS {
             return Err(Errno::EINVAL);
         }
-        let room = Room::take(u64::from(new_end.max(there)) * 64)?;
+        let room = self.room(u64::from(new_end.max(there)) * 64)?;
         let mut slots: Vec<_> = {
             let own = self.buffers.lock();
             (0..new_end.max(there)).map(|at| own.get(at)).collect()

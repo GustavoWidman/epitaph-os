@@ -2,11 +2,13 @@
 //! results without end must not cost more memory than there is.
 
 use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::time::{Duration, Instant};
 
-use cases::identity::{expect, must};
-use cases::raw::ENOMEM;
+use cases::identity::{become_user, become_user_with, expect, must};
+use cases::namespaces::{map_to_root, unshare, CLONE_NEWUSER};
+use cases::raw::{call, Sys, ENOMEM};
 use cases::supervise::until;
 use cases::sys;
 use cases::uring::{
@@ -14,19 +16,26 @@ use cases::uring::{
     Vector,
 };
 
+const PR_SET_DUMPABLE: u64 = 4;
+const CAP_SETUID: u64 = 7;
 const EBUSY: i32 = 16;
 const EOVERFLOW: i32 = 75;
 
 /// The most results that a program in these tests leaves untaken.
 const MANY: u64 = 700_000;
 
+/// What `/proc/meminfo` says of `name`, in MiB.
+fn memory(name: &str) -> u64 {
+    let info = must(fs::read_to_string("/proc/meminfo"), "meminfo");
+    let line = info.lines().find(|line| line.starts_with(name));
+    let words = line.and_then(|line| line.split_whitespace().nth(1));
+    let kibibytes: u64 = must(words.unwrap_or_default().parse(), name);
+    kibibytes / 1024
+}
+
 /// Free memory, in MiB.
 fn free() -> u64 {
-    let info = must(fs::read_to_string("/proc/meminfo"), "meminfo");
-    let line = info.lines().find(|line| line.starts_with("MemFree:"));
-    let words = line.and_then(|line| line.split_whitespace().nth(1));
-    let kibibytes: u64 = must(words.unwrap_or_default().parse(), "MemFree");
-    kibibytes / 1024
+    memory("MemFree:")
 }
 
 /// Runs `body` in a process of its own, which the kernel may end for the
@@ -209,7 +218,100 @@ fn counting() {
     });
 }
 
+/// The most that a ring takes when it is made, in MiB: 32,768 entries of 128
+/// bytes, and 65,536 results of 32.
+const LARGEST: u64 = 6;
+
+fn large(entries: u32) -> Result<Ring, i32> {
+    Ring::create(entries, Params::flags(setup::SQE128 | setup::CQE32))
+}
+
+/// Has user `uid` make rings until an eighth of the memory is theirs, or they
+/// get no more, as root of a user namespace of their own if `is_mapped`.
+/// Returns who has them until something is written to the file.
+fn hoard(uid: u32, is_mapped: bool) -> (sys::Pid, File) {
+    let count = memory("MemTotal:") / 8 / LARGEST + 2;
+    let (waits, ends) = pipe();
+    let (mut begun, mut begins) = pipe();
+    let child = sys::spawn(|| {
+        become_user(uid, uid, &[]);
+        if is_mapped {
+            // Its files in /proc are root's since it changed its user.
+            must(call(Sys::prctl, [PR_SET_DUMPABLE, 1, 0, 0, 0]), "prctl");
+            must(unshare(CLONE_NEWUSER), "unshare");
+            map_to_root(uid, uid);
+        }
+        let mut rings: Vec<_> = (0..count).map_while(|_| large(32_768).ok()).collect();
+        // Smaller ones take what is left.
+        for entries in (0..15).rev().map(|shift| 1 << shift) {
+            rings.extend(large(entries));
+            rings.extend(large(entries));
+        }
+        must(begins.write_all(b"x"), "say so");
+        let _ = (&waits).read(&mut [0; 1]);
+        drop(rings);
+        0
+    });
+    drop((waits, begins));
+    must(begun.read_exact(&mut [0; 1]), "wait for the rings");
+    (child, ends)
+}
+
+/// A ring of user `uid` with a request that has to wait.
+fn works(uid: u32) {
+    let child = sys::spawn(|| {
+        become_user(uid, uid, &[]);
+        let ring = Ring::new(8);
+        let (reader, mut writer) = pipe();
+        let mut buf = [0; 8];
+        ring.start(&[Sqe::new(Op::READ, 1).on(&reader).into(&mut buf)]);
+        must(writer.write_all(b"text"), "write");
+        expect(ring.wait().res, 4, "a read that waited");
+        0
+    });
+    let status = sys::wait(child);
+    expect(status, 0, &format!("a ring of user {uid}"));
+}
+
+/// Users who take all they get leave some for another, and for root. Being
+/// root of a user namespace gives a user no more.
+fn users() {
+    for is_mapped in [false, true] {
+        let first = hoard(1000, is_mapped);
+        works(1001);
+        let second = hoard(1001, is_mapped);
+        works(0);
+        for (child, mut ends) in [first, second] {
+            must(ends.write_all(b"x"), "let go of the rings");
+            expect(sys::wait(child), 0, "who has the rings");
+        }
+    }
+}
+
+/// What a ring takes counts for who made it, and is free again once it is
+/// gone, also if its last holder is another user by then.
+fn passed_on() {
+    let own = memory("MemTotal:") / 16 / LARGEST;
+    // Together these would be four times what one user may have.
+    for _ in 0..8 {
+        let child = sys::spawn(|| {
+            become_user_with(1000, 1000, &[], 1 << CAP_SETUID);
+            let rings: Vec<_> = (0..own / 2)
+                .map(|_| must(large(32_768), "a ring"))
+                .collect();
+            must(call(Sys::setresuid, [1001; 3]), "setresuid");
+            drop(rings);
+            0
+        });
+        expect(sys::wait(child), 0, "rings made as another user");
+    }
+    works(1000);
+    works(1001);
+}
+
 fn main() {
+    users();
+    passed_on();
     alone("results", results);
     alone("messages", messages);
     alone("tags", tags);

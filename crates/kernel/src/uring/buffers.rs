@@ -6,7 +6,7 @@ use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use abi::{uring::*, Errno, Iovec};
 use uring::buffers::{completion_flags, Queue, TAIL};
 
-use super::{memory::Area, Result, Ring, Room};
+use super::{memory::Area, Result, Ring, Room, User};
 use crate::{sync::IrqSpinLock, uaccess};
 
 /// The most buffers in a group without a ring of its own.
@@ -50,8 +50,8 @@ pub(super) struct Group {
 }
 
 impl Group {
-    fn list() -> Result<Group> {
-        let room = Room::take(size_of::<Group>() as u64)?;
+    fn list(user: &Arc<User>) -> Result<Group> {
+        let room = Room::take(user, size_of::<Group>() as u64)?;
         Ok(Group {
             state: IrqSpinLock::new(State {
                 source: Source::List,
@@ -279,7 +279,7 @@ impl Ring {
         let group = match known {
             Some(known) => known,
             None => {
-                let new = Arc::new(Group::list()?);
+                let new = Arc::new(Group::list(&self.user)?);
                 self.groups.lock().entry(group).or_insert(new).clone()
             }
         };
