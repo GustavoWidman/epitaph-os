@@ -148,19 +148,23 @@ impl Queue {
             log!(Error, "Epitaph USB: no thread to look at the disks");
         }
         let mut lost = [false; 16];
-        while let Some((lun, request)) = self.wake.wait_until(|| {
+        let next = || {
             let mut pending = self.pending.lock();
             if let Some(item) = pending.pop_front() {
                 Some(Some(item))
             } else {
                 self.dev.gone.load(Ordering::Acquire).then_some(None)
             }
-        }) {
-            let index = lun.number as usize;
-            let ok = transport.io(lun, &request, &mut lost[index]).is_ok();
-            let failed = request.op == Op::Flush && core::mem::take(&mut lost[index]);
-            request.done.complete(ok && !failed);
-        }
+        };
+        sched::serve(
+            || self.wake.wait_until(next),
+            |(lun, request)| {
+                let index = lun.number as usize;
+                let ok = transport.io(lun, &request, &mut lost[index]).is_ok();
+                let failed = request.op == Op::Flush && core::mem::take(&mut lost[index]);
+                request.done.complete(ok && !failed);
+            },
+        );
     }
 }
 impl Transport {
