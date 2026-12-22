@@ -598,7 +598,7 @@ impl<F: Files> Manager<F> {
             Phase::Condition | Phase::StartPre if is_first => {
                 self.enter_dead(unit, Outcome::Resources, true);
             }
-            Phase::StartPost => self.enter_stop(unit, Outcome::Resources),
+            Phase::StartPost if is_first => self.enter_stop(unit, Outcome::Resources),
             _ => self.enter_signal(unit, Phase::StopSigterm, Outcome::Resources),
         }
     }
@@ -1181,7 +1181,7 @@ impl<F: Files> Manager<F> {
             Phase::Start => self.enter_signal(unit, Phase::StopSigterm, outcome),
             Phase::StartPost | Phase::Reload if good && self.read_pid_file(unit) => {}
             Phase::StartPost if good => self.enter_running(unit, Outcome::Success),
-            Phase::StartPost => self.enter_stop(unit, outcome),
+            Phase::StartPost => self.enter_signal(unit, Phase::StopSigterm, outcome),
             Phase::Reload => {
                 self.service_state_mut(unit).reload_failed = !good;
                 self.enter_running(unit, Outcome::Success);
@@ -1517,7 +1517,7 @@ impl<F: Files> Manager<F> {
             }
             Phase::StartPost => {
                 self.log_unit(unit, 4, late("ExecStartPost="));
-                self.enter_stop(unit, Outcome::Timeout);
+                self.enter_signal(unit, Phase::StopSigterm, Outcome::Timeout);
             }
             Phase::Reload | Phase::ReloadSignal | Phase::ReloadNotify => {
                 self.log_unit(unit, 4, late("reloading"));

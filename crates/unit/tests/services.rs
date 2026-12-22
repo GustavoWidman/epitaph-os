@@ -853,11 +853,22 @@ fn a_failed_start_pre_keeps_the_service_down() {
 }
 
 #[test]
-fn a_failed_start_post_ends_the_service() {
-    let world = started("ExecStart=/daemon\nExecStartPost=/false\nExecStop=/true stop");
-    assert!(world.running("a.service").is_empty());
-    assert_eq!(world.state("a.service"), "failed (failed)");
-    assert_eq!(world.position("a.service: /true stop"), 2);
+fn a_failed_start_post_ends_the_service_without_its_stop_commands() {
+    let rest = "ExecStop=/true stop\nExecStopPost=/true post\nTimeoutStartSec=4";
+    for (command, result) in [("/false", "exit-code"), ("/daemon 2", "timeout")] {
+        let mut world = started(&format!(
+            "ExecStart=/daemon\nExecStartPost={command}\n{rest}"
+        ));
+        world.pass(4.0);
+        assert!(world.running("a.service").is_empty());
+        assert_eq!(world.state("a.service"), "failed (failed)");
+        assert_eq!(world.result("a.service"), result);
+        let start_post = format!("a.service: {command}");
+        assert_eq!(
+            world.started,
+            ["a.service: /daemon", &start_post, "a.service: /true post"]
+        );
+    }
 }
 
 #[test]
@@ -871,6 +882,20 @@ fn a_command_that_cannot_be_started_ends_what_runs() {
     assert_eq!(world.state("a.service"), "failed (failed)");
     assert_eq!(world.result("a.service"), "resources");
     assert_eq!(world.last_result(), Some(JobResult::Failed));
+
+    // The service was up if the first command after it is what cannot start.
+    for (commands, stops) in [
+        ("ExecStartPost=/absent", true),
+        ("ExecStartPost=/true 1\nExecStartPost=/absent", false),
+    ] {
+        let world = started(&format!(
+            "ExecStart=/daemon\n{commands}\nExecStop=/true stop"
+        ));
+        assert!(world.running("a.service").is_empty());
+        assert_eq!(world.result("a.service"), "resources");
+        let stopped = world.started.contains(&"a.service: /true stop".to_string());
+        assert_eq!(stopped, stops, "{commands}");
+    }
 
     let world = started("ExecStart=/absent\nExecStopPost=/true post");
     assert_eq!(world.started, ["a.service: /true post"]);
