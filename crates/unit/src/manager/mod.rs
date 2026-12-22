@@ -1326,12 +1326,13 @@ impl<F: Files> Manager<F> {
             self.order_target(unit);
         }
         // One whose files are gone stays only while something counts on it,
-        // as one that was only looked at does.
+        // as one that was only looked at does. What counted on it may not say
+        // so any more.
         let gone = units.into_iter().filter(|&unit| {
-            self.units
-                .get(unit)
-                .is_some_and(|entry| entry.unit.load == Load::NotFound)
+            let entry = self.units.get(unit);
+            entry.is_some_and(|entry| entry.unit.load == Load::NotFound || self.is_passing(unit))
         });
+        let gone: Vec<UnitId> = gone.collect();
         self.suspects.extend(gone);
         if slice_filter_changed {
             limits.extend(self.filtered_by_slices());
@@ -1421,6 +1422,7 @@ impl<F: Files> Manager<F> {
     /// `reloaded` says whether a reload that ended went well.
     fn changed(&mut self, unit: UnitId, before: Active, reloaded: bool) {
         self.unit_changed(unit);
+        self.suspect(unit);
         let after = self.active(unit);
         if before != after
             && (after.is_down() || after.is_up())
@@ -1650,7 +1652,7 @@ impl<F: Files> Manager<F> {
             [] => (self.units.ids().into_iter())
                 .filter(|&id| self.find(self.name_of(id)) == Some(id))
                 .collect(),
-            names => names.iter().map(|name| self.unit(name)).collect(),
+            names => names.iter().map(|name| self.ask(name)).collect(),
         };
         for unit in units {
             self.unit_changed(unit);

@@ -22,6 +22,7 @@ impl<F: Files> Manager<F> {
             let unit = self.add(name);
             self.unlink_device(unit, old);
             if !self.devices.contains_key(name) {
+                self.suspects.insert(unit);
                 changes.push((unit, false));
             }
         }
@@ -60,6 +61,7 @@ impl<F: Files> Manager<F> {
             let Some(other) = self.find(want) else {
                 continue;
             };
+            self.suspect(other);
             let pair = [
                 (unit, Dep::Wants, other),
                 (other, Dep::Wants.inverse(), unit),
