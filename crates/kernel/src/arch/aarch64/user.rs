@@ -229,6 +229,10 @@ impl user::User for Aarch64 {
         }
     }
 
+    fn takes_tls(_tls: u64) -> bool {
+        true
+    }
+
     fn tls() -> u64 {
         let value: u64;
         unsafe {

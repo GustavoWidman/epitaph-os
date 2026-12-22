@@ -63,6 +63,11 @@ pub trait User {
     /// Nothing else writes `context` meanwhile.
     unsafe fn restore_user_context(context: *const Self::UserContext);
 
+    /// Whether a program may have `tls` as its TLS base. `x86_64` takes user
+    /// addresses: the CPU faults in the kernel when it loads one that is not
+    /// canonical. `TPIDR_EL0` holds any value.
+    fn takes_tls(tls: u64) -> bool;
+
     /// The running task's TLS base: `FS_BASE` or `TPIDR_EL0`.
     fn tls() -> u64;
 

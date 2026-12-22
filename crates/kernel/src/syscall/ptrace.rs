@@ -18,7 +18,6 @@ use ptrace::{Call, CallInfo, CallSide, Outcome, Stop};
 use super::Result;
 use crate::{
     arch::{CurrentArch, Debug, TraceRequest as ArchRequest, User, UserFrame},
-    mm::USER_END,
     process::{
         self, current,
         seccomp::Mode as Limits,
@@ -223,7 +222,9 @@ fn arch_request(task: &Arc<Task>, request: TraceRequest, address: u64, data: u64
             set_set(task, note, whole)?;
         }
         ArchRequest::ArchPrctl => match data as u32 {
-            super::process::ARCH_SET_FS if address >= USER_END => return Err(Errno::EPERM),
+            super::process::ARCH_SET_FS if !CurrentArch::takes_tls(address) => {
+                return Err(Errno::EPERM)
+            }
             super::process::ARCH_SET_FS => trace::with_held(task, |held| {
                 CurrentArch::set_context_tls(&mut held.registers.context, address);
                 Ok(())

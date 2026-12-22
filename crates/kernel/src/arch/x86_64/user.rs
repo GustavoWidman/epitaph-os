@@ -236,6 +236,10 @@ impl user::User for X86_64 {
         write_msr(IA32_FS_BASE, context.tls);
     }
 
+    fn takes_tls(tls: u64) -> bool {
+        tls < USER_END
+    }
+
     fn tls() -> u64 {
         read_msr(IA32_FS_BASE)
     }
