@@ -9,6 +9,7 @@ struct Disk {
     fail_discard: bool,
     sectors: BTreeMap<u64, Vec<u8>>,
     writes: Vec<(u64, usize)>,
+    flushes: usize,
     /// How often it was asked to read.
     reads: usize,
 }
@@ -51,6 +52,7 @@ impl Device for Disk {
         if core::mem::take(&mut self.fail_flush) {
             return Err(Error::Io);
         }
+        self.flushes += 1;
         Ok(())
     }
     fn discard(&mut self, runs: &[(u32, u32)]) -> Result<()> {
@@ -416,6 +418,77 @@ fn replay_repairs_an_interrupted_in_place_write() -> Result<()> {
     fs.disk.sectors.get_mut(&first_sector(block + 2)).unwrap()[0] ^= 1;
     assert!(!cairn_check::check(&mut fs.disk).is_clean());
     assert_eq!(fs.read(id, 2 * BLOCK, &mut [0]), Err(Error::Corrupt));
+    Ok(())
+}
+
+/// Overwrites go to their blocks while others use the volume, and a
+/// checkpoint finds nothing left of them to write.
+#[test]
+fn data_goes_to_its_blocks_ahead_of_a_checkpoint() -> Result<()> {
+    const COUNT: usize = 600;
+    let mut fs = format_disk(Disk::default())?;
+    let mut data = vec![1; 2 * COUNT * BLOCK];
+    let id = fs.file(ROOT, b"db", &data)?;
+    fs.checkpoint()?;
+    for i in 0..COUNT {
+        fs.write(id, 2 * i * BLOCK, &[2; BLOCK])?;
+        data[2 * i * BLOCK..][..BLOCK].fill(2);
+    }
+    assert_eq!(fs.unsent(), COUNT * BLOCK);
+    assert!(fs.needs_log());
+    fs.disk.writes.clear();
+    // The log does not have them yet.
+    assert_eq!(fs.write_back(fs.generation(), 0, usize::MAX), Ok(None));
+    assert!(fs.disk.writes.is_empty());
+
+    fs.fsync(id)?;
+    let durable = fs.generation();
+    fs.disk.writes.clear();
+    let mut from = Some(0);
+    let mut parts = 0;
+    while let Some(block) = from {
+        from = fs.write_back(durable, block, 100 * BLOCK)?;
+        parts += 1;
+        assert_eq!(fs.disk.writes.len(), COUNT.min(100 * parts));
+        check(&mut fs, id, &data);
+    }
+    assert_eq!((parts, fs.unsent(), fs.needs_log()), (6, 0, false));
+    check(&mut recover(fs.disk.clone())?, id, &data);
+
+    // One of them changes again, and that is all that is left.
+    fs.write(id, 0, &[3; BLOCK])?;
+    data[..BLOCK].fill(3);
+    assert_eq!(fs.write_back(durable, 0, usize::MAX), Ok(None));
+    assert_eq!(fs.unsent(), BLOCK);
+    fs.disk.writes.clear();
+    fs.checkpoint()?;
+    let block = block_of(&fs, id, 0);
+    let blocks = first_sector(block)..first_sector(block + 2 * COUNT as u32);
+    let mut writes = fs.disk.writes.iter();
+    assert_eq!(
+        writes.clone().filter(|(at, _)| blocks.contains(at)).count(),
+        1
+    );
+    assert!(writes.any(|&write| write == (blocks.start, BLOCK)));
+    check(&mut mount(fs.disk)?, id, &data);
+    Ok(())
+}
+
+/// Data that is in its blocks already needs no log for the next root.
+#[test]
+fn a_checkpoint_of_sent_data_flushes_twice() -> Result<()> {
+    let mut fs = format_disk(Disk::default())?;
+    let id = fs.file(ROOT, b"db", &[1; 4 * BLOCK])?;
+    fs.checkpoint()?;
+    fs.write(id, BLOCK, &[2; BLOCK])?;
+    fs.fsync(id)?;
+    assert_eq!(fs.write_back(fs.generation(), 0, usize::MAX), Ok(None));
+    fs.disk.flushes = 0;
+    fs.checkpoint()?;
+    assert_eq!(fs.disk.flushes, 2);
+    let mut data = [1; 4 * BLOCK];
+    data[BLOCK..2 * BLOCK].fill(2);
+    check(&mut mount(fs.disk)?, id, &data);
     Ok(())
 }
 

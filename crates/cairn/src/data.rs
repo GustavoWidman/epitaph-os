@@ -219,15 +219,14 @@ impl<D: Device> Volume<D> {
             return Ok(Place::Hole(self.next_extent(id, index) - index));
         };
         let block = e.block + pos as u32;
-        if let Some((run, at)) = self.pages.get(&block) {
-            return Ok(Place::Memory(&run[*at..*at + BLOCK]));
+        if let Some(page) = self.pages.get(block) {
+            return Ok(Place::Memory(page));
         }
         let count = (e.count() - pos) as u32;
         let count = self
             .pages
-            .range(block..block + count)
-            .next()
-            .map_or(count, |(next, _)| next - block);
+            .first(block..block + count)
+            .map_or(count, |next| next - block);
         let sums = &e.sums[4 * pos..4 * (pos + count as usize)];
         Ok(Place::Disk(block, sums.as_chunks::<4>().0))
     }
@@ -297,7 +296,7 @@ impl<D: Device> Volume<D> {
             };
             if !write.replaces(key.2 as usize, e.count())
                 && e.birth > self.checkpoint_generation
-                && !self.pages.contains_key(&(e.block + pos as u32))
+                && self.pages.get(e.block + pos as u32).is_none()
             {
                 return self.checkpoint();
             }
@@ -717,7 +716,7 @@ impl<D: Device> Volume<D> {
                     if replay {
                         self.space.claim(block, count as u32)?;
                     }
-                    let run = self.cache_run(block, data, 4, replay);
+                    let run = self.cache_run(block, data, 4, 0, replay);
                     let v = self.descriptor(block, &run[4..])?;
                     key.1 = EXTENT;
                     self.tree.set(key, Some(v))?;
@@ -736,10 +735,7 @@ impl<D: Device> Volume<D> {
                     let block = u32::try_from(key.2).map_err(|_| Error::Corrupt)?;
                     self.space.retire(block, count)?;
                     self.given = self.given.wrapping_sub(u64::from(count));
-                    let blocks = block..block + count;
-                    while let Some((&b, _)) = self.pages.range(blocks.clone()).next() {
-                        self.pages.remove(&b);
-                    }
+                    self.pages.remove(block..block + count);
                     continue;
                 }
                 PAGE => {
@@ -756,8 +752,7 @@ impl<D: Device> Volume<D> {
                         let at = EXTENT_HEADER + 4 * (pos + i);
                         v[at..at + 4].copy_from_slice(&crc(page).to_le_bytes());
                     }
-                    self.cache_run(block, data, 0, replay);
-                    self.in_place = true;
+                    self.cache_run(block, data, 0, self.next_generation()?, replay);
                     continue;
                 }
                 INODE => self.next = self.next.max(key.0.checked_add(1).ok_or(Error::Corrupt)?),
