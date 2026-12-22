@@ -24,7 +24,9 @@ use crate::{
     kprintln, log,
     mm::stack::{KernelStack, TASK_STACK_PAGES},
     percpu::{self, PerCpu, MAX_CPUS},
-    sched, time, trial,
+    sched,
+    sync::relax,
+    time, trial,
 };
 
 /// How long a CPU may take from its start to running kernel code, and from
@@ -225,7 +227,7 @@ pub(crate) extern "C" fn secondary_main(cpu: usize) -> ! {
     percpu::install(cpu);
     compare_clocks(true);
     while !CLOCK_DONE.load(Ordering::Acquire) {
-        spin_loop();
+        relax();
     }
     CurrentArch::init_secondary_platform();
     sched::init_cpu();

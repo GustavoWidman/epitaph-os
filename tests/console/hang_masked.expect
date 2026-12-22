@@ -1,0 +1,8 @@
+# A boot on trial resets in time even if every CPU waits with its interrupts
+# masked for a lock that nobody lets go of.
+boot ktest
+kernel epitaph
+options hang_at=locks epitaph.trial=6
+expect every CPU waits for a lock$
+expect ^Epitaph resets, as nobody confirmed this boot in time$
+reset

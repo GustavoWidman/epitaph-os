@@ -90,6 +90,9 @@ pub(crate) fn reach(stage: &str) {
 }
 
 pub(crate) fn run() -> ! {
+    if cmdline::value("hang_at") == Some("locks") {
+        smp::hang();
+    }
     block::watchdog::settle();
     let start = time::now().as_nanos();
     record(format_args!("suite ktest start"));
