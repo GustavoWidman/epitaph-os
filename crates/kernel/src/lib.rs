@@ -81,10 +81,17 @@ mod walk;
 
 use core::panic::PanicInfo;
 
-use epitaph_boot::{BootInfo, BOOT_INFO_VERSION, RAM_END};
+use epitaph_boot::{elf::BootNote, BootInfo, BOOT_INFO_VERSION, RAM_END};
 use errata::leaks::{Leak, NOT_AFFECTED};
 
 use crate::arch::{Arch, Cpu, CurrentArch, Paging, Platform, Serial};
+
+/// Tells a kernel that is about to start this one which boot information to
+/// pass.
+#[cfg(target_os = "none")]
+#[used]
+#[unsafe(link_section = ".note.epitaph")]
+static BOOT_NOTE: BootNote = BootNote::new(BOOT_INFO_VERSION);
 
 /// The kernel's high entry. The loader jumps to `_start` with the
 /// direct-map address of the boot info; `_start` switches to the boot stack
@@ -110,7 +117,6 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
             mm::InitError::NoMemoryForPageInfo => "no memory for the page info array",
         }),
     };
-    initrd::init(boot_info);
     log::init();
     firmware::init(boot_info);
     CurrentArch::serial().init(boot_info.rsdp_addr);
@@ -123,6 +129,9 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
             "{} KiB of RAM stay unused, past the {RAM_END:#x} that the kernel reaches",
             skipped / 1024,
         );
+    }
+    if let Err(err) = initrd::init(boot_info) {
+        fail(format_args!("cannot map the initramfs: {err:?}"));
     }
     display::init(boot_info);
     dmi::init(boot_info);

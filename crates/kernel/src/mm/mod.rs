@@ -27,7 +27,10 @@ pub(crate) use heap::{alloc_at_hand, slabs, Slabs, SLAB_SIZES};
 pub use heap::{bytes_taken, shared_size};
 pub use row::{kept_page, Row};
 
-use core::ptr;
+use core::{
+    ptr,
+    sync::atomic::{AtomicPtr, Ordering},
+};
 
 use epitaph_boot::{BootInfo, EfiMemoryDescriptor};
 
@@ -157,6 +160,15 @@ pub enum InitError {
     NoMemoryForPageInfo,
 }
 
+static BOOT_INFO: AtomicPtr<BootInfo> = AtomicPtr::new(ptr::null_mut());
+
+/// What whoever started the kernel told it. Only after [`init`].
+pub fn boot_info() -> &'static BootInfo {
+    // SAFETY: `init` left a pointer to it, in frames that the allocator never
+    // gets.
+    unsafe { BOOT_INFO.load(Ordering::Relaxed).as_ref() }.expect("no boot info yet")
+}
+
 /// Brings up frame allocation over the firmware memory map. Afterwards the
 /// heap, the mapper and `frame` work. Returns how many bytes of RAM lie past
 /// `RAM_END`, which the kernel leaves alone.
@@ -167,6 +179,7 @@ pub fn init(boot_info: &BootInfo) -> Result<u64, InitError> {
         return Err(InitError::BadBootInfo);
     }
     let skipped = frame::init(memory_map(boot_info))?;
+    BOOT_INFO.store(ptr::from_ref(boot_info).cast_mut(), Ordering::Relaxed);
     paging::init();
     user::init();
     Ok(skipped)
@@ -183,11 +196,33 @@ pub fn settled_stats() -> MemoryStats {
     frame::stats()
 }
 
-/// What the firmware says of the machine's memory.
+/// What the machine's memory is, and what was loaded into it.
 pub fn memory_map(boot_info: &BootInfo) -> impl Iterator<Item = EfiMemoryDescriptor> + Clone {
-    let base = PhysAddr::new(boot_info.memory_map_phys).to_virt().as_u64();
+    descriptors(
+        boot_info,
+        boot_info.memory_map_phys,
+        boot_info.memory_map_len,
+    )
+}
+
+/// What the machine's memory is, whatever kernels were loaded into it. The
+/// ranges of the first one may still have the types of what it consists of.
+pub fn firmware_map(boot_info: &BootInfo) -> impl Iterator<Item = EfiMemoryDescriptor> + Clone {
+    descriptors(
+        boot_info,
+        boot_info.firmware_map_phys,
+        boot_info.firmware_map_len,
+    )
+}
+
+fn descriptors(
+    boot_info: &BootInfo,
+    phys: u64,
+    len: u64,
+) -> impl Iterator<Item = EfiMemoryDescriptor> + Clone {
+    let base = PhysAddr::new(phys).to_virt().as_u64();
     let stride = boot_info.memory_map_desc_size;
-    let count = boot_info.memory_map_len / stride;
+    let count = len / stride;
     (0..count).map(move |index| unsafe {
         ((base + index * stride) as *const EfiMemoryDescriptor).read_unaligned()
     })
