@@ -1,9 +1,13 @@
 #![no_std]
 
-pub const BOOT_INFO_VERSION: u32 = 6;
+pub const BOOT_INFO_VERSION: u32 = 7;
 
 /// The most bytes of random seed the loader hands over.
 pub const SEED_MAX: usize = 64;
+
+/// Where the table is in the copy of the firmware's SMBIOS data, after the
+/// entry point, whose length is in itself.
+pub const SMBIOS_TABLE: usize = 32;
 
 /// Virtual address of physical address 0 in the direct map.
 pub const PHYS_OFFSET: u64 = 0xffff_8000_0000_0000;
@@ -70,6 +74,11 @@ pub struct BootInfo {
     /// firmware's own randomness. The kernel wipes them once it took them.
     pub seed_phys: u64,
     pub seed_len: u64,
+    /// The entry point of the firmware's SMBIOS table and from `SMBIOS_TABLE`
+    /// on the table, copied to `MEMORY_TYPE_BOOT_DATA`, or zero for both when
+    /// there is none.
+    pub smbios_phys: u64,
+    pub smbios_len: u64,
     pub framebuffer: Framebuffer,
 }
 

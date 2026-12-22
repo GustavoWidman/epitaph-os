@@ -93,6 +93,7 @@ pressure = { path = "crates/pressure" }
 ptrace = { path = "crates/ptrace" }
 ram = { path = "crates/ram" }
 sched = { path = "crates/sched" }
+smbios = { path = "crates/smbios" }
 screen = { path = "crates/screen" }
 uevent = { path = "crates/uevent" }
 vfs = { path = "crates/vfs" }

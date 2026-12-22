@@ -1251,6 +1251,7 @@ name = "loader"
 version = "0.0.0"
 dependencies = [
  "epitaph-boot",
+ "smbios",
  "uefi",
 ]
 
