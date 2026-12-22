@@ -321,17 +321,18 @@ fn ext4_time(time: Timespec) -> ext4::Time {
 }
 
 /// A name change checks space before taking the write lock and the size
-/// of the transaction after letting it go. Only writers change these
-/// counts. Publishing before unlock gives either check the counts of the
-/// last completed writer. A concurrent change can still get ahead of the
-/// caller, just as it could after the caller dropped a read guard.
+/// of the transaction after letting it go, and an `fsync` which transaction
+/// is durable. Only writers change these. Publishing before unlock gives
+/// each check what the last completed writer left. A concurrent change can
+/// still get ahead of the caller, just as it could after the caller dropped a
+/// read guard.
 mod mounted {
     use core::ops::{Deref, DerefMut};
     use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     use ext4::Filesystem;
 
-    use super::{Source, NAME_CHANGE_BLOCKS};
+    use super::{after, sequence_of, sequence_value, Source, NAME_CHANGE_BLOCKS};
     use crate::sync::{ReadGuard, RwLock, WriteGuard};
 
     pub(super) struct Mounted {
@@ -339,6 +340,8 @@ mod mounted {
         space: AtomicU64,
         pending: AtomicUsize,
         limit: AtomicUsize,
+        /// The last durable transaction, as [`sequence_value`] stores it.
+        committed: AtomicU64,
     }
 
     /// The available count and whether a commit can return blocks must
@@ -370,6 +373,7 @@ mod mounted {
                 space: AtomicU64::new(Space::new(&fs.stats()).0),
                 pending: AtomicUsize::new(fs.pending_blocks()),
                 limit: AtomicUsize::new(fs.transaction_limit()),
+                committed: AtomicU64::new(sequence_value(fs.committed_sequence())),
                 fs: RwLock::new(fs),
             }
         }
@@ -387,6 +391,13 @@ mod mounted {
 
         pub(super) fn space(&self) -> Space {
             Space(self.space.load(Ordering::Acquire))
+        }
+
+        /// Whether the transaction `sequence` is durable. Never without a
+        /// journal.
+        pub(super) fn has_committed(&self, sequence: u32) -> bool {
+            let committed = sequence_of(self.committed.load(Ordering::Acquire));
+            committed.is_some_and(|committed| !after(sequence, committed))
         }
 
         /// Whether the transaction is as large as it may get.
@@ -441,6 +452,9 @@ mod mounted {
             self.mounted
                 .pending
                 .store(self.pending_blocks(), Ordering::Release);
+            self.mounted
+                .committed
+                .store(sequence_value(self.committed_sequence()), Ordering::Release);
         }
     }
 }
@@ -703,6 +717,11 @@ impl Shared {
         if !sched::may_wait() {
             return Err(Errno::EAGAIN);
         }
+        // Neither the commit of another nor who changes the filesystem holds
+        // up a caller that needs no commit.
+        if sequence.is_some_and(|sequence| self.fs.has_committed(sequence)) {
+            return Ok(false);
+        }
         let _one = self.turn_to_commit();
         self.commit_in_turn(sequence)
     }
@@ -733,14 +752,11 @@ impl Shared {
 
     /// [`Shared::commit_through`] for a caller that holds `committing`.
     fn commit_in_turn(&self, sequence: Option<u32>) -> Result<bool, Errno> {
-        if self.freezing.is_frozen() || !self.fs.read().writable() {
+        if sequence.is_some_and(|sequence| self.fs.has_committed(sequence)) {
             return Ok(false);
         }
-        if let Some(sequence) = sequence {
-            let committed = self.fs.read().committed_sequence();
-            if committed.is_some_and(|committed| !after(sequence, committed)) {
-                return Ok(false);
-            }
+        if self.freezing.is_frozen() || !self.fs.read().writable() {
+            return Ok(false);
         }
         let mut committed = false;
         loop {
