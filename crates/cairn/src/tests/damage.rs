@@ -235,7 +235,6 @@ struct Fixture {
     post_checkpoint_states: Vec<Model>,
     pre_checkpoint_states: Vec<Model>,
     old_supers: [Vec<[u8; BLOCK]>; 2],
-    active_slot: u32,
     log_head: u32,
     log_used: u32,
     direct_blocks: BTreeSet<u32>,
@@ -258,18 +257,10 @@ impl Fixture {
         dist < self.log_used
     }
 
-    fn touches_active_super(&self, sectors: &[u64]) -> bool {
-        sectors
-            .iter()
-            .any(|&s| (s / u64::from(SECTORS)) as u32 == self.active_slot)
-    }
-
-    fn touches_log_or_super(&self, sectors: &[u64]) -> bool {
+    fn touches_log(&self, sectors: &[u64]) -> bool {
         sectors.iter().any(|&s| {
             let block = (s / u64::from(SECTORS)) as u32;
-            block == self.active_slot
-                || self.in_active_log(s)
-                || self.direct_blocks.contains(&block)
+            self.in_active_log(s) || self.direct_blocks.contains(&block)
         })
     }
 }
@@ -469,7 +460,6 @@ impl Builder {
         let written_sectors = self.fs.disk.written_sectors();
         Fixture {
             name,
-            active_slot: self.fs.slot,
             log_head: self.fs.head,
             log_used: self.fs.used,
             image: self.fs.disk,
@@ -763,19 +753,18 @@ fn run_damage_suite(seed: u64, total_cases: usize) -> Stats {
                         "case {case} ({}, {desc}): mount returned wrong data! checker={report:?}",
                         fixture.name
                     );
-                    if before_checkpoint {
-                        assert!(
-                            fixture.touches_active_super(&touched),
-                            "case {case} ({}, {desc}): rolled back past active checkpoint without touching active superblock!",
-                            fixture.name
-                        );
-                    } else if since_checkpoint {
-                        assert!(
-                            fixture.touches_log_or_super(&touched),
-                            "case {case} ({}, {desc}): rolled back before last barrier without touching active superblock or log!",
-                            fixture.name
-                        );
-                    }
+                    // No damage here spoils one superblock and leaves an old
+                    // one in the other.
+                    assert!(
+                        !before_checkpoint,
+                        "case {case} ({}, {desc}): rolled back past the last checkpoint",
+                        fixture.name
+                    );
+                    assert!(
+                        !since_checkpoint || fixture.touches_log(&touched),
+                        "case {case} ({}, {desc}): rolled back before the last barrier without touching the log",
+                        fixture.name
+                    );
                     if at_barrier {
                         if report.is_clean() {
                             stats.ok_barrier_clean += 1;

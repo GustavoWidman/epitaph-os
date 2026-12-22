@@ -87,6 +87,8 @@ impl Rng {
 #[derive(Clone)]
 struct Image {
     capacity: u32,
+    /// A superblock that the cut of its write left unreadable.
+    unreadable: Option<u32>,
     blocks: BTreeMap<u64, Arc<[u8; BLOCK]>>,
 }
 
@@ -101,6 +103,9 @@ impl Device for Image {
     }
 
     fn read_sectors(&mut self, sector: u64, data: &mut [u8]) -> Result<()> {
+        if self.unreadable.map(first_sector) == Some(sector) {
+            return Err(Error::Io);
+        }
         for (i, buf) in data.chunks_mut(SECTOR).enumerate() {
             let (block, at) = location(sector + i as u64);
             assert!(block < self.capacity.into());
@@ -113,6 +118,8 @@ impl Device for Image {
     }
 
     fn write_sectors(&mut self, sector: u64, data: &[u8]) -> Result<()> {
+        self.unreadable
+            .take_if(|block| first_sector(*block) == sector);
         for (i, buf) in data.chunks(SECTOR).enumerate() {
             let (block, at) = location(sector + i as u64);
             assert!(block < self.capacity.into());
@@ -257,6 +264,9 @@ impl Sim {
                 if !tear || self.rng.below(2) == 0 {
                     image.write_sectors(*sector + j as u64, buf)?;
                 }
+            }
+            if *sector < first_sector(2) && self.rng.below(2) == 0 {
+                image.unreadable = Some(location(*sector).0 as u32);
             }
         }
         Ok(image)
@@ -476,6 +486,7 @@ pub(super) fn step(fs: &mut Volume<Sim>, name: u8, op: Op) -> Result<()> {
 pub(super) fn volume(seed: u64, blocks: u32, wrap: bool) -> Result<Volume<Sim>> {
     let mut fs = format_disk(Image {
         capacity: BASE + blocks,
+        unreadable: None,
         blocks: BTreeMap::new(),
     })?;
     if wrap {

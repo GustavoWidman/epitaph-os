@@ -50,6 +50,7 @@ pub(super) const TESTS: &[Test] = &[
     ("changed_after_a_remount", changed_after_a_remount),
     ("synced_during_a_remount", synced_during_a_remount),
     ("bad_data", bad_data),
+    ("bad_superblock", bad_superblock),
     ("damage_stops_writers", damage_stops_writers),
     ("direct_alignment", direct_alignment),
     ("short_of_memory", cairn_short_of_memory),
@@ -120,6 +121,8 @@ struct Fragile {
     /// What the last flush made durable.
     durable: IrqSpinLock<Sectors>,
     fails_writes: AtomicBool,
+    /// The first sector of a block that cannot be read until it is written.
+    unreadable: IrqSpinLock<Option<u64>>,
     fails_discards: AtomicBool,
     /// Whether discards wait in `held`, wiped already.
     holds_discards: AtomicBool,
@@ -139,12 +142,17 @@ impl Driver for Fragile {
     fn submit(&self, requests: Vec<Request>) {
         for request in requests {
             let fails = match request.op {
-                Op::Read => false,
+                Op::Read => self.unreadable.lock().is_some_and(|sector| {
+                    (request.sector..request.sector + request.sectors).contains(&sector)
+                }),
                 Op::Discard => self.fails_discards.load(Ordering::Relaxed),
                 _ => self.fails_writes.load(Ordering::Relaxed),
             };
             if request.op == Op::Write {
                 let end = request.sector + request.sectors;
+                self.unreadable
+                    .lock()
+                    .take_if(|sector| (request.sector..end).contains(sector));
                 let meets = |held: &Request| {
                     held.op == Op::Discard
                         && held.sector < end
@@ -1324,6 +1332,35 @@ fn bad_data() -> TestResult {
         .map_err(|_| "a bad page takes no new contents")?;
     fs.sync().map_err(|_| "sync failed")?;
     check(reads(&hurt, &data), "an overwritten bad page does not read")
+}
+
+/// A power cut can leave the superblock unreadable that was being written.
+/// The volume mounts with the other one and mends it.
+fn bad_superblock() -> TestResult {
+    let (fs, disk) = mount(empty()?)?;
+    let data = pattern(5, 3 * PAGE_SIZE);
+    file(&fs.root(), b"kept", &data)?;
+    fs.unmounted();
+    let mut sectors = core::mem::take(&mut *disk.durable.lock());
+    for slot in 0..2 {
+        let (device, disk) = device_of(sectors, true);
+        *disk.unreadable.lock() = Some(slot * BLOCK as u64 / SECTOR_SIZE);
+        let fs = cairnfs::mount(device, String::from("ram"), false)
+            .map_err(|_| "a bad superblock kept the volume from mounting")?;
+        let kept = fs.root().lookup(b"kept").map_err(|_| "a name is missing")?;
+        check(reads(&kept, &data), "a file differs")?;
+        fs.unmounted();
+        check(
+            disk.unreadable.lock().is_none(),
+            "an unmount left a superblock bad",
+        )?;
+        sectors = core::mem::take(&mut *disk.durable.lock());
+        check(
+            open(sectors.clone())?.is_saved(),
+            "the superblocks differ after an unmount",
+        )?;
+    }
+    Ok(())
 }
 
 /// A record of the log, behind the last checkpoint, that gives the first

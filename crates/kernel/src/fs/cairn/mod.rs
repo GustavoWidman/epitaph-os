@@ -334,6 +334,9 @@ impl Shared {
                         volume.checkpoint().map_err(report)?;
                     }
                     self.saved_now(&volume);
+                    drop(volume);
+                    // Nobody waits for the second superblock otherwise.
+                    self.writes.flush()?;
                     return written;
                 }
                 if over {
@@ -849,14 +852,15 @@ pub struct CairnFs {
     root: Arc<Node>,
 }
 
-/// The UUID and the label of the volume that a device seems to have, by the
-/// first `bytes` of it, the two superblocks. A cut can spoil one of them.
-pub(super) fn identify(bytes: &[u8]) -> Option<([u8; 16], &[u8])> {
-    let (blocks, _) = bytes.as_chunks::<{ cairn::BLOCK }>();
-    blocks
-        .iter()
-        .take(2)
-        .find_map(|block| cairn::identify(block))
+/// The UUID and the label of the volume that `device` seems to have, by
+/// either superblock. A power cut can spoil one of them.
+pub(super) fn identify(device: &BlockDevice) -> Option<([u8; 16], Vec<u8>)> {
+    (0..2).find_map(|slot| {
+        let mut block = alloc::vec![0; cairn::BLOCK];
+        device.cache.read(device, slot * PAGE, &mut block).ok()?;
+        let (uuid, label) = cairn::identify(&block)?;
+        Some((uuid, label.to_vec()))
+    })
 }
 
 /// Mounts the volume on `device`. A read-write mount needs a writable disk
@@ -920,9 +924,7 @@ fn join(shared: Arc<Shared>, read_only: bool) -> Result<Arc<CairnFs>, Errno> {
 /// frame does not stay on the stack under that of [`start`].
 #[inline(never)]
 fn open(device: &Arc<BlockDevice>, read_only: bool) -> Result<Volume<Disk>, Errno> {
-    let mut first = alloc::vec![0; 2 * cairn::BLOCK];
-    device.cache.read(device, 0, &mut first)?;
-    if identify(&first).is_none() {
+    if identify(device).is_none() {
         log!(Error, "Epitaph cairn: {} has no volume", device.name);
         return Err(Errno::EINVAL);
     }

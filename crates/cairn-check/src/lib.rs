@@ -39,14 +39,16 @@ fn key(b: &[u8]) -> Key {
 #[derive(Default, Debug)]
 pub struct Report {
     pub errors: Vec<String>,
-    /// Recovery can discard a torn tail. An offline check still reports
-    /// its location, since a damaged record can look the same.
-    pub interrupted: Option<String>,
+    /// What a power cut can leave and a mount passes over: a record that is
+    /// not whole at the end of the log, or one bad superblock beside a good
+    /// one. An offline check still reports where, since damage can look the
+    /// same.
+    pub interrupted: Vec<String>,
 }
 
 impl Report {
     pub fn is_clean(&self) -> bool {
-        self.errors.is_empty() && self.interrupted.is_none()
+        self.errors.is_empty() && self.interrupted.is_empty()
     }
 }
 

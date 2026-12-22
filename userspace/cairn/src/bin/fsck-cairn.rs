@@ -118,11 +118,12 @@ fn main() -> ExitCode {
     if !report.errors.is_empty() {
         return ExitCode::from(status | DAMAGED);
     }
-    if let Some(end) = &report.interrupted {
-        // Of a commit that was on its way. A record that went bad looks the
-        // same, which only who knows about a crash can tell apart.
-        println!("{device}: the log ends in a record that is not whole: {end}");
-    } else if !options.quiet {
+    for part in &report.interrupted {
+        // Of a commit that was on its way. A record or a superblock that went
+        // bad looks the same, which only who knows about a crash can tell.
+        println!("{device}: a write was cut off, which does no harm: {part}");
+    }
+    if report.is_clean() && !options.quiet {
         println!("{device}: clean");
     }
     ExitCode::from(status)

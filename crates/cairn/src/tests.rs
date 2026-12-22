@@ -12,6 +12,8 @@ struct Disk {
     flushes: usize,
     /// How often it was asked to read.
     reads: usize,
+    /// A block that reads fail for until it is written.
+    unreadable: Option<u32>,
 }
 impl Device for Disk {
     fn blocks(&self) -> u32 {
@@ -19,6 +21,9 @@ impl Device for Disk {
     }
     fn read_sectors(&mut self, sector: u64, data: &mut [u8]) -> Result<()> {
         self.reads += 1;
+        if self.unreadable.map(first_sector) == Some(sector) {
+            return Err(Error::Io);
+        }
         for (i, buf) in data.as_chunks_mut::<SECTOR>().0.iter_mut().enumerate() {
             if let Some(page) = self.sectors.get(&(sector + i as u64)) {
                 buf.copy_from_slice(page);
@@ -43,6 +48,8 @@ impl Device for Disk {
         assert!(data.len().is_multiple_of(SECTOR));
         assert!(sector as usize + data.len() / SECTOR <= self.blocks() as usize * SECTORS as usize);
         self.writes.push((sector, data.len()));
+        self.unreadable
+            .take_if(|block| first_sector(*block) == sector);
         for (i, buf) in data.as_chunks::<SECTOR>().0.iter().enumerate() {
             self.sectors.insert(sector + i as u64, buf.to_vec());
         }
@@ -206,7 +213,7 @@ fn broken_tail_and_alternate_root() -> Result<()> {
     fs.checkpoint()?;
     clean(&mut fs.disk);
     fs.disk.sectors.remove(&first_sector(fs.slot));
-    assert_eq!(mount(fs.disk)?.inode(id)?.size, BLOCK + 2);
+    assert_eq!(recover(fs.disk)?.inode(id)?.size, BLOCK + 2);
     Ok(())
 }
 
@@ -274,8 +281,8 @@ impl Power {
         // Memoize the common part of mount: the same checkpoint and log
         // prefix yield the same tree. flush() proves no byte they depend on
         // has changed. Also start cold periodically and after the last sync.
-        let (generation, slot, _) = Volume::superblock(&mut fs.disk)?;
-        assert_eq!((generation, slot), (fs.checkpoint_generation, fs.slot));
+        let (_, _, header) = Volume::superblock(&mut fs.disk)?;
+        assert_eq!(header.generation, fs.checkpoint_generation);
         fs.replay()?;
         let mut start_files = self.files.saturating_sub(1);
         let mut start_appends = self.appends.saturating_sub(1);
@@ -502,7 +509,7 @@ fn missing_direct_write_ends_replay() -> Result<()> {
     let block = block_of(&fs, id, 0);
     clean(&mut fs.disk);
     assert!(fs.disk.sectors.remove(&first_sector(block)).is_some());
-    assert!(cairn_check::check(&mut fs.disk).interrupted.is_some());
+    assert!(!cairn_check::check(&mut fs.disk).interrupted.is_empty());
     check(&mut recover(fs.disk)?, id, b"hi");
     Ok(())
 }
@@ -740,7 +747,8 @@ fn checkpoint_writes_only_changed_map_paths() -> Result<()> {
     fs.disk.writes.clear();
     fs.checkpoint()?;
     clean(&mut fs.disk);
-    assert_eq!(fs.disk.writes, [(first_sector(fs.slot), BLOCK)]);
+    let supers = [fs.slot, 1 - fs.slot].map(|slot| (first_sector(slot), BLOCK));
+    assert_eq!(fs.disk.writes, supers);
     fs.disk.writes.clear();
     fs.file(ROOT, b"new", b"contents")?;
     fs.checkpoint()?;
@@ -909,40 +917,47 @@ fn failed_growth_keeps_contents_and_returns_reservations() -> Result<()> {
     Ok(())
 }
 
+/// Either superblock has the last checkpoint, whatever became of the other,
+/// and the next checkpoint mends that one.
 #[test]
-fn missing_or_duplicate_superblock_rejected() -> Result<()> {
+fn one_superblock_is_enough() -> Result<()> {
     let mut fs = format_disk(Disk::default())?;
-    // Swapping slot 0 and blank slot 1 after format leaves slot 0 missing.
-    let mut swapped = fs.disk.clone();
-    let s0 = swapped.sectors.remove(&0).unwrap();
-    swapped.sectors.insert(first_sector(1), s0.clone());
-    assert!(!cairn_check::check(&mut swapped).is_clean());
-    assert!(matches!(Volume::mount(swapped), Err(Error::Corrupt)));
+    for (i, name) in [&b"a"[..], b"b", b"c"].into_iter().enumerate() {
+        for slot in 0..2 {
+            for damage in ["zeros", "a bit", "unreadable"] {
+                let mut disk = fs.disk.clone();
+                match damage {
+                    "zeros" => disk.write(slot, &[0; BLOCK])?,
+                    "a bit" => disk.sectors.get_mut(&first_sector(slot)).unwrap()[9] ^= 1,
+                    _ => disk.unreadable = Some(slot),
+                }
+                assert!(!cairn_check::check(&mut disk).is_clean());
+                let mut fs = recover(disk)?;
+                assert_eq!(list(&fs, ROOT)?.len(), i, "{damage} in {slot}");
+                assert!(!fs.is_saved());
+                fs.checkpoint()?;
+                assert!(fs.is_saved());
+                assert!(mount(fs.disk)?.is_saved());
+            }
+        }
+        fs.file(ROOT, name, b"content")?;
+        fs.checkpoint()?;
+    }
 
-    // Copying slot 0 into slot 1 produces a duplicate generation.
-    let mut dup = fs.disk.clone();
-    dup.sectors.insert(first_sector(1), s0);
-    assert!(!cairn_check::check(&mut dup).is_clean());
-    assert!(matches!(Volume::mount(dup), Err(Error::Corrupt)));
+    let mut lost = fs.disk.clone();
+    lost.write(0, &[0; 2 * BLOCK])?;
+    assert!(!cairn_check::check(&mut lost).errors.is_empty());
+    assert!(matches!(Volume::mount(lost), Err(Error::Corrupt)));
 
-    // After two checkpoints, slot 0 holds generation 3 and slot 1 holds generation 2.
-    fs.file(ROOT, b"a", b"one")?;
-    fs.checkpoint()?;
-    fs.file(ROOT, b"b", b"two")?;
-    fs.checkpoint()?;
-    clean(&mut fs.disk);
-
-    // Zeroing slot 0 must fail rather than roll back to slot 1.
-    let mut missing0 = fs.disk.clone();
-    missing0.sectors.remove(&0);
-    assert!(!cairn_check::check(&mut missing0).is_clean());
-    assert!(matches!(Volume::mount(missing0), Err(Error::Corrupt)));
-
-    // Zeroing slot 1 when slot 0 is past generation 1 must fail.
-    let mut missing1 = fs.disk.clone();
-    missing1.sectors.remove(&first_sector(1));
-    assert!(!cairn_check::check(&mut missing1).is_clean());
-    assert!(matches!(Volume::mount(missing1), Err(Error::Corrupt)));
+    // No checkpoint writes two that differ in more than the generation.
+    let mut header = [0; BLOCK];
+    fs.disk.read(0, &mut header)?;
+    header[16] += 1;
+    let sum = crc(&header[..SUPER_SIZE]);
+    header[SUPER_SIZE..][..4].copy_from_slice(&sum.to_le_bytes());
+    fs.disk.write(1, &header)?;
+    assert!(!cairn_check::check(&mut fs.disk).errors.is_empty());
+    assert!(matches!(Volume::mount(fs.disk), Err(Error::Corrupt)));
     Ok(())
 }
 

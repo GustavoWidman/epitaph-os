@@ -8,6 +8,7 @@
 
 extern crate alloc;
 use alloc::{collections::BTreeMap, sync::Arc, vec, vec::Vec};
+use core::cmp::Ordering;
 use pages::Pages;
 use space::Space;
 use tree::{Key, Pointer, Tree};
@@ -255,8 +256,8 @@ pub struct Format<'a> {
     pub now: i64,
 }
 
-/// What the first superblock of a device says of its volume, if it looks
-/// like one: the UUID and the label. Only mounting tells whether it is good.
+/// What a superblock says of its volume, if the block looks like one: the UUID
+/// and the label. Only mounting tells whether it is good.
 pub fn identify(block: &[u8]) -> Option<([u8; 16], &[u8])> {
     if block.len() != BLOCK || &block[..8] != MAGIC {
         return None;
@@ -477,7 +478,11 @@ pub struct Volume<D> {
     tree: Tree,
     space: Space,
     pages: Pages,
+    /// The superblock that is known to be durable, or will be with the next
+    /// flush. The other one is written first.
     slot: u32,
+    /// Whether the other one is the same.
+    is_double: bool,
     generation: u64,
     checkpoint_generation: u64,
     next: u64,
@@ -509,6 +514,7 @@ impl<D: Device> Volume<D> {
             tree: Tree::default(),
             pages: Pages::default(),
             slot: 1,
+            is_double: false,
             generation: 0,
             checkpoint_generation: 0,
             next: ROOT + 1,
@@ -573,9 +579,9 @@ impl<D: Device> Volume<D> {
         self.failed
     }
 
-    /// Whether the last checkpoint has every change.
+    /// Whether the last checkpoint has every change, and two superblocks.
     pub fn is_saved(&self) -> bool {
-        self.used == 0 && self.pending.items.is_empty()
+        self.used == 0 && self.pending.items.is_empty() && self.is_double
     }
 
     /// Bytes that stay in memory until the next checkpoint.
@@ -604,43 +610,44 @@ impl<D: Device> Volume<D> {
         }
     }
 
-    fn superblock(disk: &mut D) -> Result<(u64, u32, Super)> {
+    /// The newest superblock with its slot, and whether both slots have it.
+    ///
+    /// One good superblock is enough. A power cut can spoil the one that was
+    /// being written and no other, for a checkpoint flushes the first before
+    /// it writes the second. The other one then still has a root of which
+    /// nothing has been used again: a block that a root sets free gets new
+    /// data only after the superblock of that root is durable.
+    fn superblock(disk: &mut D) -> Result<(u32, bool, Super)> {
         if disk.blocks() < BASE + 2 * space::MAP + tree::NODE_BLOCKS {
             return Err(Error::Corrupt);
         }
-        let mut blank = None;
-        let mut best: Option<(u64, u32, Super)> = None;
-        for slot in 0..2 {
+        let blocks = disk.blocks();
+        let mut read = |slot| {
             let mut buf = vec![0; BLOCK];
             disk.read(slot, &mut buf)?;
-            if buf.iter().all(|&byte| byte == 0) {
-                blank = Some(slot);
-                continue;
-            }
-            let header = Super::parse(&buf, disk.blocks())?;
-            if best
-                .as_ref()
-                .is_some_and(|(g, _, _)| header.generation == *g)
-            {
-                return Err(Error::Corrupt);
-            }
-            if best.as_ref().is_none_or(|(g, _, _)| header.generation > *g) {
-                best = Some((header.generation, slot, header));
-            }
+            Ok((Super::parse(&buf, blocks)?, buf))
+        };
+        match (read(0), read(1)) {
+            (Ok((first, a)), Ok((second, b))) => match first.generation.cmp(&second.generation) {
+                Ordering::Greater => Ok((0, false, first)),
+                Ordering::Less => Ok((1, false, second)),
+                Ordering::Equal if a == b => Ok((0, true, first)),
+                Ordering::Equal => Err(Error::Corrupt),
+            },
+            (Ok((first, _)), Err(_)) => Ok((0, false, first)),
+            (Err(_), Ok((second, _))) => Ok((1, false, second)),
+            (Err(Error::Io), _) | (_, Err(Error::Io)) => Err(Error::Io),
+            _ => Err(Error::Corrupt),
         }
-        let best = best.ok_or(Error::Corrupt)?;
-        if blank.is_some_and(|slot| slot != 1 || best.0 != 1) {
-            return Err(Error::Corrupt);
-        }
-        Ok(best)
     }
 
     pub fn mount(mut disk: D) -> Result<Self> {
-        let (generation, slot, header) = Self::superblock(&mut disk)?;
+        let (slot, is_double, header) = Self::superblock(&mut disk)?;
         let mut fs = Self::empty(disk)?;
-        fs.generation = generation;
-        fs.checkpoint_generation = generation;
+        fs.generation = header.generation;
+        fs.checkpoint_generation = header.generation;
         fs.slot = slot;
+        fs.is_double = is_double;
         fs.next = header.next;
         fs.head = header.head;
         fs.uuid = header.uuid;
@@ -926,6 +933,8 @@ impl<D: Device> Volume<D> {
         result
     }
 
+    /// Writes a new root with every change so far, which is durable then. Its
+    /// second superblock is with the next flush.
     pub fn checkpoint(&mut self) -> Result<()> {
         self.commit(Self::save)
     }
@@ -965,7 +974,11 @@ impl<D: Device> Volume<D> {
         self.disk.flush()?;
         self.disk.write(slot, &header)?;
         self.disk.flush()?;
+        // Nothing has to wait for this one. Until it is written the older
+        // superblock is there, which a mount passes over.
+        self.disk.write(self.slot, &header)?;
         self.slot = slot;
+        self.is_double = true;
         self.generation = generation;
         self.checkpoint_generation = generation;
         self.head = head;
@@ -984,7 +997,7 @@ pub mod fuzz {
     }
 
     pub fn load_superblock(disk: &mut impl Device) -> Result<u64> {
-        Volume::superblock(disk).map(|(generation, _, _)| generation)
+        Volume::superblock(disk).map(|(_, _, header)| header.generation)
     }
 
     #[allow(clippy::too_many_arguments)]

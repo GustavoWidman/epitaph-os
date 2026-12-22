@@ -43,7 +43,7 @@ fuzz_target!(|data: &[u8]| {
     let _ = parse_superblock(&slot0, blocks);
     let _ = parse_superblock(&slot1, blocks);
 
-    // Exercise two-slot superblock selection, blank-slot rules, and generation checks.
+    // Exercise two-slot superblock selection and generation checks.
     if blocks >= 2 {
         let mut disk = SparseDisk::new(blocks);
         disk.set_block(0, &slot0);

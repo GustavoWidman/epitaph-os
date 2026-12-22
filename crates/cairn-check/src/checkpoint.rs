@@ -35,20 +35,17 @@ impl Prefix {
         }
         let levels = map_levels(blocks);
         let root_home = FIRST + (levels[1..].iter().sum::<u32>() - 1) * GROUP + 16;
-        let mut blank = None;
-        let mut best = None;
+        let mut best: Option<[u8; BLOCK]> = None;
+        let mut bad = Vec::new();
         for slot in 0..2 {
             let mut b = [0; BLOCK];
-            if !scan.read(slot * 8, &mut b) {
-                continue;
-            }
-            if b == [0; BLOCK] {
-                blank = Some(slot);
+            if scan.disk.read_sectors(slot * 8, &mut b).is_err() {
+                bad.push(format!("superblock {slot}: read failed"));
                 continue;
             }
             let generation = long(&b[8..]);
             let root = Pointer::decode(&b[32..]);
-            let mut valid = true;
+            let before = bad.len();
             for (ok, reason) in [
                 (&b[..8] == b"CAIRN005", "magic"),
                 (checksum(&b[..152]) == word(&b[152..]), "checksum"),
@@ -68,36 +65,29 @@ impl Prefix {
                 ),
             ] {
                 if !ok {
-                    scan.report
-                        .errors
-                        .push(format!("superblock {slot}: invalid {reason}"));
-                    valid = false;
+                    bad.push(format!("superblock {slot}: invalid {reason}"));
                 }
             }
-            if valid {
-                if generation == self.generation {
-                    scan.report
-                        .errors
-                        .push(format!("superblock {slot}: duplicate generation"));
-                } else if generation > self.generation {
-                    self.generation = generation;
-                    best = Some(b);
-                }
+            if bad.len() != before {
+                continue;
+            }
+            if generation == self.generation && best != Some(b) {
+                scan.report.errors.push(format!(
+                    "superblock {slot}: another with the same generation"
+                ));
+            } else if generation > self.generation {
+                self.generation = generation;
+                best = Some(b);
             }
         }
         let Some(b) = best else {
+            scan.report.errors.append(&mut bad);
             scan.report
                 .errors
                 .push("blocks 0 and 1: no valid checkpoint".into());
             return false;
         };
-        if let Some(slot) = blank {
-            if slot != 1 || self.generation != 1 {
-                scan.report
-                    .errors
-                    .push(format!("superblock {slot}: missing header"));
-            }
-        }
+        scan.report.interrupted.append(&mut bad);
         self.head = word(&b[24..]);
         let state = &mut self.state;
         state.end = blocks;
