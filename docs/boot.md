@@ -24,7 +24,7 @@ With `epitaph.trial=SECONDS` the machine resets that long after the kernel start
 
 `/proc/sys/kernel/epitaph_trial` holds the seconds that are left, rounded up, and 0 on a boot without a limit. Write 0 to it to keep the system running, or a number of seconds to start over from there.
 
-The timer interrupt resets the machine, so a hung PID 1 or a CPU that never leaves a program does not prevent it. At boot every CPU sets its timer, in case one of them hangs with interrupts masked. The reset syncs no file system, like a power cut. To stop services cleanly, reboot before the time is up.
+The timer interrupt resets the machine, so a hung PID 1 or a CPU that never leaves a program does not prevent it. Every CPU sets its timer as soon as it has one, before the kernel looks for devices or starts a task, so a driver that hangs at boot does not prevent it either, nor does one CPU that hangs with interrupts masked. The reset syncs no file system, like a power cut. To stop services cleanly, reboot before the time is up.
 
 A panic on such a boot resets the machine after 5 seconds, unless `panic=` says otherwise.
 

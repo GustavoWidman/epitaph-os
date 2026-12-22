@@ -77,7 +77,7 @@ use core::panic::PanicInfo;
 
 use epitaph_boot::{BootInfo, BOOT_INFO_VERSION};
 
-use crate::arch::{Arch, CurrentArch, Paging, Platform, Serial};
+use crate::arch::{Arch, Cpu, CurrentArch, Paging, Platform, Serial};
 
 /// The kernel's high entry. The loader jumps to `_start` with the
 /// direct-map address of the boot info; `_start` switches to the boot stack
@@ -127,7 +127,6 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
         Ok(madt) => madt,
         Err(err) => fail(format_args!("cannot read the ACPI MADT: {err:?}")),
     };
-    pci::init(boot_info.rsdp_addr);
     #[cfg(feature = "ktest")]
     test::reach("platform");
     CurrentArch::init_platform(&madt);
@@ -143,16 +142,32 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
         CurrentArch::clock_hz(),
         time::realtime().as_secs(),
     );
+    interruptibly(|| {
+        #[cfg(feature = "ktest")]
+        test::reach("devices");
+        pci::init(boot_info.rsdp_addr);
+    });
     random::init(boot_info);
     smp::start_secondary_cpus(&madt);
-    inet::netfilter::init();
-    netdev::init();
+    interruptibly(|| {
+        inet::netfilter::init();
+        netdev::init();
+    });
     random::start();
 
     if let Err(err) = sched::spawn_large("init", finish_boot) {
         fail(format_args!("cannot start the init thread: {err:?}"));
     }
     sched::idle()
+}
+
+/// Runs a part of the boot with interrupts on, so that a trial ends if it
+/// hangs. Only the timer, the serial port and other CPUs interrupt it. Their
+/// handlers find the idle task and an empty queue, and switch no task.
+fn interruptibly(part: impl FnOnce()) {
+    CurrentArch::cpu().enable_interrupts();
+    part();
+    CurrentArch::cpu().disable_interrupts();
 }
 
 #[cfg(feature = "ktest")]

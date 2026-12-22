@@ -1,0 +1,6 @@
+# A boot on trial that hangs before the other CPUs run resets in time.
+boot ktest
+kernel epitaph
+options hang_at=devices epitaph.trial=3
+expect ^Epitaph resets, as nobody confirmed this boot in time$
+reset
