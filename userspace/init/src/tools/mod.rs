@@ -1,5 +1,6 @@
 //! The command-line tools, by the names systemd gives them.
 
+pub(crate) mod kexec;
 mod notify;
 pub(crate) mod tmpfiles;
 
@@ -71,9 +72,21 @@ fn ask(name: &str, arguments: &[String]) -> i32 {
             return 1;
         }
     }
+    let mut loaded = false;
     if name == "systemctl" {
+        if unit::systemctl::needs_kernel(arguments) && !kexec::is_loaded() {
+            if let Err(problem) = kexec::load_default() {
+                eprintln!("{problem}");
+                return 1;
+            }
+            loaded = true;
+        }
         if let Some(action) = unit::systemctl::immediate(arguments) {
-            return end(action, false);
+            let status = end(action, false);
+            if loaded {
+                kexec::unload();
+            }
+            return status;
         }
         if let Some(status) = systemd(arguments) {
             return status;
@@ -82,7 +95,13 @@ fn ask(name: &str, arguments: &[String]) -> i32 {
     let request: Vec<String> = std::iter::once(name.to_string())
         .chain(arguments.iter().cloned())
         .collect();
-    send(name, &request)
+    let answer = wire::ask(&request);
+    // A later `systemctl reboot` would start what is still loaded. Without an
+    // answer the manager may have begun to stop the system for it.
+    if loaded && matches!(answer, Ok(status) if status != 0) {
+        kexec::unload();
+    }
+    status(name, answer)
 }
 
 /// Ends the system at once: what is in memory is written out, unless that is
@@ -119,7 +138,11 @@ fn end(action: EmergencyAction, no_sync: bool) -> i32 {
 }
 
 fn send(name: &str, request: &[String]) -> i32 {
-    match wire::ask(request) {
+    status(name, wire::ask(request))
+}
+
+fn status(name: &str, answer: std::io::Result<i32>) -> i32 {
+    match answer {
         Ok(status) => status,
         Err(error) => {
             eprintln!("{name}: cannot ask the service manager: {error}");

@@ -128,7 +128,16 @@ systemd.services.example.unitConfig.X-Epitaph-DefaultBarriers = "systemd";
 
 ### A new kernel without the firmware
 
-While a kernel is loaded with `kexec_file_load`, `systemctl reboot` and `reboot` stop the units as always and then start that kernel instead of the firmware. `systemctl kexec` does the same and fails with `No kexec kernel loaded.` if there is none; unlike systemd's it does not look for one in the boot loader's entries. `systemctl reboot --force` always goes through the firmware. A unit's `SuccessAction=`, `FailureAction=` and similar take `kexec` and `kexec-force`, and PID 1 takes `SIGRTMIN+6` for `kexec.target`. If the kernel is gone by the time the units have stopped, the machine restarts through the firmware. [boot.md](boot.md#starting-another-kernel) says what kernels can be loaded and what happens to the machine.
+While a kernel is loaded with `kexec_file_load`, `systemctl reboot` and `reboot` stop the units as always and then start that kernel instead of the firmware. `systemctl kexec` does the same. If no kernel is loaded, it first loads the one that systemd-boot would start by itself, with the initramfs and the command line of its entry. `systemctl reboot --force` always goes through the firmware. A unit's `SuccessAction=`, `FailureAction=` and similar take `kexec` and `kexec-force`, and PID 1 takes `SIGRTMIN+6` for `kexec.target`. If the kernel is gone by the time the units have stopped, the machine restarts through the firmware. [boot.md](boot.md#starting-another-kernel) says what kernels can be loaded and what happens to the machine.
+
+To find that entry, `systemctl kexec` reads `loader/loader.conf` and `loader/entries` on the first of `/efi`, `/boot` and `/boot/efi` that has them. As in systemd-boot, the entry that `preferred` matches comes first unless its count of tries is at zero, and then the one that `default` matches. The kernel and the initramfs are those that Epitaph's loader would read: the files in `epitaph.kernel=` and `epitaph.initramfs=`, or else the loader's own defaults. The command line is that of the entry with `epitaph.kexec` added. The command fails and the machine keeps running if
+
+- neither setting matches an entry, or one matches several, where systemd-boot goes by the order of its menu,
+- a setting starts with `@`, such as `@saved`,
+- the entry starts another system, such as NixOS on Linux, which needs the firmware,
+- the kernel or the initramfs that the entry names is missing.
+
+It does not know of a choice in an EFI variable, such as that of `bootctl set-oneshot`, because Epitaph has no access to those.
 
 ### DHCP at boot
 

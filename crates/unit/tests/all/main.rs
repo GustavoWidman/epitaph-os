@@ -11,6 +11,7 @@ mod bus_random;
 mod clean;
 mod devices;
 mod emergency;
+mod entries;
 mod freeze;
 mod grammar;
 mod install;

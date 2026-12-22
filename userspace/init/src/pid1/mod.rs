@@ -1579,7 +1579,7 @@ impl Init {
             }
             return;
         }
-        let call = match systemctl::parse(arguments, shutdown::kernel_is_loaded()) {
+        let call = match systemctl::parse(arguments, crate::tools::kexec::is_loaded()) {
             Ok(call) => call,
             Err(problem) => return client.answer(&Reply::refused(problem)),
         };
