@@ -425,6 +425,8 @@ mod mounted {
 struct Shared {
     /// The bytes of a block, at most a page.
     block_size: u64,
+    /// Whether inodes keep more than the seconds of their times.
+    nanoseconds: bool,
     fs: mounted::Mounted,
     device: Arc<BlockDevice>,
     /// Held through the last unmount, including the final checkpoint.
@@ -1459,6 +1461,7 @@ fn start(
     let stats = fs.stats();
     let shared = Arc::new(Shared {
         block_size: u64::from(fs.block_size()),
+        nanoseconds: fs.has_nanoseconds(),
         fs: mounted::Mounted::new(fs),
         device: claim.device.clone(),
         claim: Mutex::new(Some(claim)),
@@ -3792,6 +3795,11 @@ impl Inode for Node {
             ext4::FileType::Regular => self.size.load(Ordering::Acquire),
             _ => raw.size,
         };
+        // Not the rest of a second that is gone once the inode is read again.
+        let kept = |time| match self.shared.nanoseconds {
+            true => timespec(time),
+            false => timespec(ext4::Time { nsec: 0, ..time }),
+        };
         Metadata {
             ino: u64::from(raw.ino),
             file_type: file_type(raw.file_type()),
@@ -3806,9 +3814,9 @@ impl Inode for Node {
             rdev: Dev::new(raw.rdev.0, raw.rdev.1),
             size,
             blocks,
-            atime: timespec(raw.atime),
-            mtime: timespec(mtime.unwrap_or(raw.mtime)),
-            ctime: timespec(mtime.map_or(raw.ctime, |written| written.max(raw.ctime))),
+            atime: kept(raw.atime),
+            mtime: kept(mtime.unwrap_or(raw.mtime)),
+            ctime: kept(mtime.map_or(raw.ctime, |written| written.max(raw.ctime))),
         }
     }
 

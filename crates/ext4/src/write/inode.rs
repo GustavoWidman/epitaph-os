@@ -34,11 +34,16 @@ pub(crate) fn empty_extent_root() -> [u8; BLOCK_LEN] {
 }
 
 impl<S: BlockSource> Filesystem<S> {
+    /// Whether inodes have room for more than the seconds of their times.
+    pub fn has_nanoseconds(&self) -> bool {
+        self.sb.inode_size as usize >= TIMES_EXTRA_END
+    }
+
     /// The time nearest to `time` that an inode here can hold. Those of 128
     /// bytes have whole seconds up to 2038. As on Linux, the first and the last
     /// second of the range have no nanoseconds either.
     pub(crate) fn storable(&self, time: Time) -> Time {
-        let is_large = self.sb.inode_size as usize >= TIMES_EXTRA_END;
+        let is_large = self.has_nanoseconds();
         let first = i64::from(i32::MIN);
         let last = match is_large {
             true => LAST_SECOND,
