@@ -54,7 +54,7 @@ impl From<Errno> for Refused {
 impl From<Error> for Refused {
     fn from(error: Error) -> Refused {
         let errno = match error {
-            Error::Truncated => Errno::EINVAL,
+            Error::Truncated | Error::Invalid => Errno::EINVAL,
             Error::Range => Errno::ERANGE,
         };
         errno.into()

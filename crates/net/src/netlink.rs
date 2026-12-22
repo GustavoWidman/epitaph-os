@@ -18,6 +18,8 @@ pub const HEADER: usize = 16;
 pub const ATTRIBUTE: usize = 4;
 /// The bits of an attribute's type that name it: `NLA_TYPE_MASK`.
 const TYPE_MASK: u16 = 0x3fff;
+/// The bit that says that an attribute holds others: `NLA_F_NESTED`.
+pub const NESTED: u16 = 0x8000;
 
 /// Message types.
 pub mod kind {
@@ -482,6 +484,9 @@ pub enum Error {
     Truncated,
     /// `ERANGE`: an attribute is shorter than its value.
     Range,
+    /// `EINVAL`: an attribute is not one that belongs there, or its value is
+    /// none it can have.
+    Invalid,
 }
 
 pub type Result<T> = core::result::Result<T, Error>;
@@ -558,17 +563,79 @@ pub fn messages(mut bytes: &[u8]) -> impl Iterator<Item = Message<'_>> {
 /// is short of a header or past the end.
 pub fn attributes(mut bytes: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
     core::iter::from_fn(move || {
-        if bytes.len() < ATTRIBUTE {
-            return None;
-        }
-        let length = usize::from(half(bytes, 0));
-        if length < ATTRIBUTE || length > bytes.len() {
-            return None;
-        }
-        let attribute = (half(bytes, 2) & TYPE_MASK, &bytes[ATTRIBUTE..length]);
-        bytes = bytes.get(align(length)..).unwrap_or(&[]);
-        Some(attribute)
+        let (kind, value) = take_attribute(&mut bytes)?;
+        Some((kind & TYPE_MASK, value))
     })
+}
+
+/// Takes the first attribute from `bytes`, with the flags of its type.
+fn take_attribute<'a>(bytes: &mut &'a [u8]) -> Option<(u16, &'a [u8])> {
+    let all = *bytes;
+    if all.len() < ATTRIBUTE {
+        return None;
+    }
+    let length = usize::from(half(all, 0));
+    if length < ATTRIBUTE || length > all.len() {
+        return None;
+    }
+    *bytes = all.get(align(length)..).unwrap_or(&[]);
+    Some((half(all, 2), &all[ATTRIBUTE..length]))
+}
+
+/// What the value of an attribute has to be like.
+#[derive(Clone, Copy, Debug)]
+pub enum Rule {
+    /// A number of so many bytes.
+    Number(usize),
+    /// A 32-bit number with no other bits than these.
+    Flags(u32),
+    /// So many bytes.
+    Exactly(usize),
+    /// So many bytes or more.
+    AtLeast(usize),
+    /// A string of at most so many bytes with a zero after it.
+    String(usize),
+    /// Attributes.
+    Nested,
+    /// Attributes, each of which holds others that are as these rules say.
+    List(&'static [Rule]),
+}
+
+impl Rule {
+    fn check(self, value: &[u8], nested: bool) -> Result<()> {
+        let numbers = match self {
+            Rule::Number(size) => size,
+            Rule::Flags(_) => size_of::<u32>(),
+            _ => value.len(),
+        };
+        if value.len() != numbers || nested != matches!(self, Rule::Nested | Rule::List(_)) {
+            return Err(Error::Invalid);
+        }
+        let fits = match self {
+            Rule::Number(_) => true,
+            Rule::Flags(known) if word(value, 0) & !known != 0 => return Err(Error::Invalid),
+            Rule::Flags(_) => true,
+            Rule::Exactly(size) => value.len() == size,
+            Rule::AtLeast(size) => value.len() >= size,
+            Rule::String(most) => {
+                let start = &value[..value.len().min(most + 1)];
+                if !start.contains(&0) {
+                    return Err(Error::Invalid);
+                }
+                value.strip_suffix(&[0]).unwrap_or(value).len() <= most
+            }
+            Rule::Nested | Rule::List(_) => value.is_empty() || value.len() >= ATTRIBUTE,
+        };
+        match self {
+            _ if !fits => Err(Error::Range),
+            Rule::List(rules) => attributes(value).try_for_each(|(_, value)| match value.len() {
+                0 => Ok(()),
+                1..ATTRIBUTE => Err(Error::Range),
+                _ => Attributes(value).check(rules),
+            }),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// The attributes of one message, to look up by type.
@@ -582,6 +649,35 @@ impl<'a> Attributes<'a> {
 
     pub fn iter(&self) -> impl Iterator<Item = (u16, &'a [u8])> {
         attributes(self.0)
+    }
+
+    /// Whether they are as `rules` say, where the first is about type 1, and
+    /// nothing else is there: what Linux calls strict validation.
+    pub fn check(&self, rules: &[Rule]) -> Result<()> {
+        let mut rest = self.0;
+        while let Some((kind, value)) = take_attribute(&mut rest) {
+            let at = usize::from(kind & TYPE_MASK);
+            let rule = at.checked_sub(1).and_then(|at| rules.get(at));
+            let rule = rule.ok_or(Error::Invalid)?;
+            rule.check(value, kind & NESTED != 0)?;
+        }
+        match rest {
+            [] => Ok(()),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// The attributes in each attribute of a list, all of which have to be
+    /// marked as holding some.
+    pub fn list(&self) -> impl Iterator<Item = Result<Attributes<'a>>> {
+        let mut rest = self.0;
+        core::iter::from_fn(move || {
+            let (kind, value) = take_attribute(&mut rest)?;
+            Some(match kind & NESTED {
+                0 => Err(Error::Invalid),
+                _ => Ok(Attributes(value)),
+            })
+        })
     }
 
     /// The value of attribute `kind`: the last one's when there are several.
@@ -1045,6 +1141,11 @@ impl Writer {
         self.room.bytes.is_empty()
     }
 
+    /// How many bytes still fit.
+    pub fn room(&self) -> usize {
+        self.limit.saturating_sub(self.room.bytes.len())
+    }
+
     pub fn into_bytes(self) -> Vec<u8> {
         self.room.bytes
     }
@@ -1256,6 +1357,90 @@ impl AttributeWriter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_checks() {
+        let rules = &[
+            Rule::Number(2),
+            Rule::Flags(5),
+            Rule::Exactly(8),
+            Rule::AtLeast(4),
+            Rule::String(3),
+            Rule::Nested,
+        ];
+        let check = |kind, value: &[u8]| {
+            let bytes = attributes_of(|out| out.bytes(kind, value));
+            Attributes::new(&bytes).check(rules)
+        };
+        let (invalid, range) = (Err(Error::Invalid), Err(Error::Range));
+        assert_eq!(check(1, &[1, 2]), Ok(()));
+        assert_eq!(check(1, &[1, 2, 3]), invalid);
+        assert_eq!(check(1 | NESTED, &[1, 2]), invalid);
+        assert_eq!(check(2, &5u32.to_ne_bytes()), Ok(()));
+        assert_eq!(check(2, &2u32.to_ne_bytes()), invalid);
+        assert_eq!(check(2, &[1]), invalid);
+        assert_eq!(check(3, &[0; 8]), Ok(()));
+        assert_eq!(check(3, &[0; 7]), range);
+        assert_eq!(check(3, &[0; 9]), range);
+        assert_eq!(check(4, &[0; 3]), range);
+        assert_eq!(check(4, &[0; 9]), Ok(()));
+        assert_eq!(check(5, b"abc\0"), Ok(()));
+        assert_eq!(check(5, b"abc"), invalid);
+        assert_eq!(check(5, b"abcd\0"), invalid);
+        assert_eq!(check(5, b"a\0bcd\0"), range);
+        assert_eq!(check(5, b""), invalid);
+        assert_eq!(check(6 | NESTED, &[]), Ok(()));
+        assert_eq!(check(6 | NESTED, &[0; 3]), range);
+        assert_eq!(check(6, &[0; 4]), invalid);
+        assert_eq!(check(0, &[]), invalid);
+        assert_eq!(check(7, &[]), invalid);
+        assert_eq!(Attributes::new(&[0; 2]).check(rules), invalid);
+    }
+
+    #[test]
+    fn lists_are_checked_one_by_one() {
+        const RULES: &[Rule] = &[Rule::List(&[Rule::Number(1), Rule::Exactly(4)])];
+        let check = |fill: &dyn Fn(&mut AttributeWriter)| {
+            let bytes = attributes_of(|out| out.nested(1 | NESTED, |out| fill(out)));
+            Attributes::new(&bytes).check(RULES)
+        };
+        assert_eq!(check(&|_| ()), Ok(()));
+        // Neither the types in a list nor its marks matter here.
+        let good = |out: &mut AttributeWriter| {
+            out.nested(NESTED, |out| out.u8(1, 7));
+            out.nested(9, |out| out.u32(2, 7));
+            out.nested(0, |_| ());
+        };
+        assert_eq!(check(&good), Ok(()));
+        let with = |kind, value: &[u8]| {
+            check(&|out| {
+                good(out);
+                out.nested(NESTED, |out| out.bytes(kind, value));
+            })
+        };
+        assert_eq!(with(1, &[7]), Ok(()));
+        assert_eq!(with(1, &[7, 7]), Err(Error::Invalid));
+        assert_eq!(with(2, &[7, 7]), Err(Error::Range));
+        assert_eq!(with(3, &[7]), Err(Error::Invalid));
+        let short = check(&|out| out.bytes(NESTED, &[0; 3]));
+        assert_eq!(short, Err(Error::Range));
+        let bytes = attributes_of(|out| out.nested(1, good));
+        assert_eq!(Attributes::new(&bytes).check(RULES), Err(Error::Invalid));
+    }
+
+    #[test]
+    fn lists_hold_attributes() {
+        let bytes = attributes_of(|out| {
+            out.nested(NESTED, |out| out.u8(1, 7));
+            out.nested(9 | NESTED, |out| out.u8(1, 8));
+            out.nested(0, |out| out.u8(1, 9));
+        });
+        let list: Vec<_> = Attributes::new(&bytes)
+            .list()
+            .map(|item| item.and_then(|item| item.u8(1)))
+            .collect();
+        assert_eq!(list, [Ok(Some(7)), Ok(Some(8)), Err(Error::Invalid)]);
+    }
     use alloc::vec;
 
     const REQUEST: Header = Header {
