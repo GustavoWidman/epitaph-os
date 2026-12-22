@@ -14,6 +14,7 @@
 
 extern crate alloc;
 
+mod arithmetic;
 pub mod device;
 pub mod map;
 pub mod skb;

@@ -11,6 +11,8 @@
 
 use alloc::vec::Vec;
 
+use crate::arithmetic::{holds, math, Math, Test};
+
 /// The most instructions a program has. Linux takes more, but no list of
 /// devices is that long.
 pub const MAX_INSTRUCTIONS: usize = 1 << 16;
@@ -102,38 +104,6 @@ impl Request {
 enum Operand {
     Register(usize),
     Value(i32),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Math {
-    Add,
-    Subtract,
-    Multiply,
-    Divide,
-    Or,
-    And,
-    Left,
-    Right,
-    Negate,
-    Remainder,
-    Xor,
-    Move,
-    RightSigned,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Test {
-    Equal,
-    Greater,
-    GreaterEqual,
-    AnyBit,
-    NotEqual,
-    GreaterSigned,
-    GreaterEqualSigned,
-    Less,
-    LessEqual,
-    LessSigned,
-    LessEqualSigned,
 }
 
 /// `wide` operations are on 64 bits, the others on the low 32, and those
@@ -251,57 +221,6 @@ impl Program {
     }
 }
 
-fn math(what: Math, wide: bool, left: u64, right: u64) -> u64 {
-    let bits = if wide { 64 } else { 32 };
-    let (left, right) = match wide {
-        true => (left, right),
-        false => (u64::from(left as u32), u64::from(right as u32)),
-    };
-    let shift = (right % bits) as u32;
-    let result = match what {
-        Math::Add => left.wrapping_add(right),
-        Math::Subtract => left.wrapping_sub(right),
-        Math::Multiply => left.wrapping_mul(right),
-        Math::Divide => left.checked_div(right).unwrap_or(0),
-        Math::Remainder => left.checked_rem(right).unwrap_or(left),
-        Math::Or => left | right,
-        Math::And => left & right,
-        Math::Xor => left ^ right,
-        Math::Left => left << shift,
-        Math::Right => left >> shift,
-        Math::RightSigned if wide => (left as i64 >> shift) as u64,
-        Math::RightSigned => (left as i32 >> shift) as u64,
-        Math::Negate => left.wrapping_neg(),
-        Math::Move => right,
-    };
-    match wide {
-        true => result,
-        false => u64::from(result as u32),
-    }
-}
-
-fn holds(test: Test, wide: bool, left: u64, right: u64) -> bool {
-    let (left, right) = match wide {
-        true => (left as i64, right as i64),
-        false => (i64::from(left as i32), i64::from(right as i32)),
-    };
-    // Extending the sign of both keeps their order without one too.
-    let (bare_left, bare_right) = (left as u64, right as u64);
-    match test {
-        Test::Equal => left == right,
-        Test::NotEqual => left != right,
-        Test::AnyBit => left & right != 0,
-        Test::Greater => bare_left > bare_right,
-        Test::GreaterEqual => bare_left >= bare_right,
-        Test::Less => bare_left < bare_right,
-        Test::LessEqual => bare_left <= bare_right,
-        Test::GreaterSigned => left > right,
-        Test::GreaterEqualSigned => left >= right,
-        Test::LessSigned => left < right,
-        Test::LessEqualSigned => left <= right,
-    }
-}
-
 /// Instruction `at` of a program of `length`, if the language has it.
 fn operation(at: usize, raw: &Instruction, length: usize) -> Result<Operation, Refused> {
     const LOAD_FROM_REGISTER: u8 = 0x01;
@@ -365,22 +284,7 @@ fn operation(at: usize, raw: &Instruction, length: usize) -> Result<Operation, R
         }
         class @ (MATH | MATH_WIDE) => {
             let wide = class == MATH_WIDE;
-            let what = match raw.code >> 4 {
-                0x0 => Math::Add,
-                0x1 => Math::Subtract,
-                0x2 => Math::Multiply,
-                0x3 => Math::Divide,
-                0x4 => Math::Or,
-                0x5 => Math::And,
-                0x6 => Math::Left,
-                0x7 => Math::Right,
-                0x8 => Math::Negate,
-                0x9 => Math::Remainder,
-                0xa => Math::Xor,
-                0xb => Math::Move,
-                0xc => Math::RightSigned,
-                _ => return unknown,
-            };
+            let what = Math::decode(raw.code).ok_or(Refused::Operation(at))?;
             if raw.offset != 0 || !unused_is_clear {
                 return unknown;
             }
@@ -388,13 +292,7 @@ fn operation(at: usize, raw: &Instruction, length: usize) -> Result<Operation, R
                 return unknown;
             }
             if let Operand::Value(value) = with {
-                let bits = if wide { 64 } else { 32 };
-                let bad = match what {
-                    Math::Divide | Math::Remainder => value == 0,
-                    Math::Left | Math::Right | Math::RightSigned => !(0..bits).contains(&value),
-                    _ => false,
-                };
-                if bad {
+                if !what.takes(wide, value) {
                     return Err(Refused::Constant(at));
                 }
             }
@@ -419,13 +317,6 @@ fn operation(at: usize, raw: &Instruction, length: usize) -> Result<Operation, R
                     }
                     return Ok(Operation::Jump(target(distance)?));
                 }
-                0x1 => Test::Equal,
-                0x2 => Test::Greater,
-                0x3 => Test::GreaterEqual,
-                0x4 => Test::AnyBit,
-                0x5 => Test::NotEqual,
-                0x6 => Test::GreaterSigned,
-                0x7 => Test::GreaterEqualSigned,
                 0x9 if wide => {
                     let clear = (to, from, raw.offset, raw.value) == (0, 0, 0, 0);
                     return match clear && !by_register {
@@ -433,11 +324,7 @@ fn operation(at: usize, raw: &Instruction, length: usize) -> Result<Operation, R
                         false => unknown,
                     };
                 }
-                0xa => Test::Less,
-                0xb => Test::LessEqual,
-                0xc => Test::LessSigned,
-                0xd => Test::LessEqualSigned,
-                _ => return unknown,
+                _ => Test::decode(raw.code).ok_or(Refused::Operation(at))?,
             };
             if !unused_is_clear {
                 return unknown;
