@@ -267,6 +267,14 @@ impl Cred {
             || self.capable_in(&target.user_ns, Capability::SysNice)
     }
 
+    /// Whether a thread with credentials `target` has a capability that the
+    /// caller lacks, who then may not hold it up unless it has
+    /// `CAP_SYS_NICE` over it.
+    pub fn is_outranked_by(&self, target: &Cred) -> bool {
+        !target.permitted.is_subset(self.permitted)
+            && !self.capable_in(&target.user_ns, Capability::SysNice)
+    }
+
     /// Whether going from `self` to `new` gains or changes who the process
     /// acts as, after which other processes of the user may no longer look
     /// into its memory.

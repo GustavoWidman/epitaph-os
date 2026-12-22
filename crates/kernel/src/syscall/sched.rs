@@ -48,7 +48,8 @@ pub fn sched_setaffinity(tid: Pid, len: u64, mask: u64) -> Result {
     uaccess::copy_from_user(mask, &mut bytes[..read])?;
     let task = thread(tid)?;
     let target = task.user().ok_or(Errno::ESRCH)?;
-    if !process::cred().may_schedule(&target.own_cred()) {
+    let (own, theirs) = (process::cred(), target.own_cred());
+    if !own.may_schedule(&theirs) || own.is_outranked_by(&theirs) {
         return Err(Errno::EPERM);
     }
     let cpus = CpuSet(u64::from_le_bytes(bytes)).intersect(percpu::online());
@@ -62,11 +63,12 @@ pub fn sched_setaffinity(tid: Pid, len: u64, mask: u64) -> Result {
 /// The caller's right to change how `target` is scheduled.
 fn rights(target: &Task) -> Result<Rights> {
     let user = target.user().ok_or(Errno::ESRCH)?;
-    let cred = process::cred();
+    let (cred, theirs) = (process::cred(), user.own_cred());
     let limit = |resource| user.process().soft_limit(resource);
     Ok(Rights {
-        owner: cred.may_schedule(&user.own_cred()),
+        owner: cred.may_schedule(&theirs),
         capable: cred.capable(Capability::SysNice),
+        outranked: cred.is_outranked_by(&theirs),
         nice_limit: limit(RLIMIT_NICE),
         priority_limit: limit(RLIMIT_RTPRIO),
     })
@@ -301,8 +303,9 @@ pub fn ioprio_set(which: u32, who: i32, priority: u32) -> Result {
     }
     for task in io_threads(which, who)? {
         let thread = task.user().ok_or(Errno::ESRCH)?;
-        let uid = thread.own_cred().uid;
-        if ![cred.uid, cred.euid].contains(&uid) && !cred.capable(Capability::SysNice) {
+        let theirs = thread.own_cred();
+        let owns = [cred.uid, cred.euid].contains(&theirs.uid);
+        if !owns && !cred.capable(Capability::SysNice) || cred.is_outranked_by(&theirs) {
             return Err(Errno::EPERM);
         }
         thread
@@ -393,6 +396,9 @@ pub fn setpriority(which: u32, who: i32, nice: i32) -> Result {
             }
             if !may_set_nice(now.nice.into(), nice, rights) {
                 return Err(Errno::EACCES);
+            }
+            if rights.outranked {
+                return Err(Errno::EPERM);
             }
             Ok(Scheduling {
                 nice: nice as i8,
