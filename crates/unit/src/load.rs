@@ -4,7 +4,7 @@
 pub mod snapshot;
 
 use std::cell::OnceCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::config::{Body, Dep, Load, Source, Unit};
 use crate::name::{Kind, Name};
@@ -29,6 +29,10 @@ pub const SEARCH_PATH: [&str; 11] = [
     "/lib/systemd/system",
     "/run/systemd/generator.late",
 ];
+
+/// The directory beside the unit files with the programs for their scripts,
+/// each at `UNIT/LINE.json`. The files of the units do not mention them.
+const PROGRAMS: &str = ".epitaph-programs";
 
 /// The filesystem as the loader needs it.
 pub trait Files {
@@ -70,6 +74,8 @@ struct Index {
     alias_of: HashMap<String, String>,
     /// The names linked to a unit.
     aliases: HashMap<String, Vec<String>>,
+    /// The paths of the unit files with programs.
+    compiled: HashSet<String>,
 }
 
 impl<F: Files> Loader<F> {
@@ -162,10 +168,17 @@ impl<F: Files> Loader<F> {
                 entries: HashMap::new(),
                 alias_of: HashMap::new(),
                 aliases: HashMap::new(),
+                compiled: HashSet::new(),
             };
             for (dir, path) in self.paths.iter().enumerate() {
                 for name in self.list(path) {
                     index.entries.entry(name).or_default().push(dir);
+                }
+            }
+            for &dir in index.entries.get(PROGRAMS).into_iter().flatten() {
+                let dir = &self.paths[dir];
+                for name in self.files.list(&format!("{dir}/{PROGRAMS}")) {
+                    index.compiled.insert(format!("{dir}/{name}"));
                 }
             }
             for name in self.provided {
@@ -308,12 +321,17 @@ impl<F: Files> Loader<F> {
         if fragment.is_none() && drop_ins.is_empty() && !built_in {
             return Unit::failed(name.clone(), Load::NotFound);
         }
+        let programs = fragment.as_ref().and_then(|file| self.programs(&file.path));
         let mut unit = Unit::parse_with_programs(
             name.clone(),
             fragment.as_ref(),
             &drop_ins,
             &self.host,
-            &|path| self.files.read_program(path),
+            &|line| {
+                let (dir, files) = programs.as_ref()?;
+                let file = files.iter().find(|file| **file == format!("{line}.json"))?;
+                self.files.read_program(&format!("{dir}/{file}"))
+            },
         );
         unit.aliases = names
             .iter()
@@ -330,6 +348,16 @@ impl<F: Files> Loader<F> {
             }
         }
         unit
+    }
+
+    /// The directory with the programs for the unit file at `path` and the
+    /// names in it. Few units have one, so the others cost no lookup.
+    fn programs(&self, path: &str) -> Option<(String, Vec<String>)> {
+        let path = self.index().compiled.get(path)?;
+        let (dir, unit) = path.rsplit_once('/')?;
+        let dir = format!("{dir}/{PROGRAMS}/{unit}");
+        let files = self.files.list(&dir);
+        Some((dir, files))
     }
 
     fn read(&self, path: &str) -> Option<String> {

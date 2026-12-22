@@ -79,6 +79,26 @@ class Plan(unittest.TestCase):
             plan["sysctl"] = {}
             self.assertEqual(list(prefetch.unit_programs(system, plan, "narrow")), [])
 
+    @unittest.skipUnless(NFT.is_file() and SYSCTL.is_file(), "needs Linux store fixtures")
+    def test_service_program(self):
+        script = "ExecStart=/nix/store/script/bin/first-start"
+        unit = f"After=basic.target\n{script}"
+        steps = [["when", [["test", "-e", "/etc/rules"]], [["run", str(NFT), ["nft"]]], []],
+                 ["echo", "started"], ["exec", str(SYSCTL), ["sysctl"]]]
+        tree = {
+            "default.target": "Wants=first.service second.service",
+            "first.service": unit,
+            "second.service": f"After=first.service\nExecStart={NFT}",
+            ".epitaph-programs": {"first.service": {"2.json": json.dumps([1, unit, 2, {}, steps])}},
+        }
+        plan = {"tmpfiles": {"residual": False}, "sysctl": None}
+        with TemporaryDirectory() as directory:
+            system = Path(directory)
+            (system / "epitaph-units").write_text(json.dumps([1, None, tree]))
+            # What the script always runs has the place of its unit, and
+            # what it may run comes after the commands of all units.
+            self.assertEqual(list(prefetch.unit_programs(system, plan, "narrow")), [SYSCTL, NFT, NFT])
+
     def test_order(self):
         tree = {
             "default.target": ["multi-user.target", ""],

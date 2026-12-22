@@ -1,5 +1,6 @@
-"""Exercise the installed Exec syntax and the decision to keep a wrapper."""
+"""Exercise the programs of service scripts and the decision to keep a wrapper."""
 
+import io
 import itertools
 import json
 import locale
@@ -25,7 +26,7 @@ import service_tests
 import service_words
 from activation_script import compile_script
 from script_cases import Grammar, shrink
-from unit_scripts import Closure, Keep, PHASES, compile_units, convert, encode, rewrite
+from unit_scripts import Closure, Keep, PHASES, compile_unit, compile_units, convert, encode
 
 
 SHELL = "/nix/store/bash/bin/bash"
@@ -84,30 +85,6 @@ def activation(shell, package, bodies):
     return text
 
 
-def run_commands(lines, env):
-    """Model the subset of systemd syntax emitted by quote() and lower()."""
-    log = b""
-    for line in lines:
-        words = []
-        while line:
-            if line.startswith('"'):
-                word, end = json.JSONDecoder().raw_decode(line)
-                line = line[end:].lstrip()
-            else:
-                word, _, line = line.partition(" ")
-            words.append(word.replace("%%", "%"))
-        flags, path = words[0].split("/", 1)
-        path = "/" + path
-        argv = words[1:] if "@" in flags else [path, *words[1:]]
-        if ":" not in flags:
-            argv = [arg.replace("$$", "$") for arg in argv]
-        result = subprocess.run(argv, executable=path, env=env, capture_output=True)
-        log += result.stdout
-        if result.returncode and "-" not in flags:
-            return log, result.returncode
-    return log, 0
-
-
 @cache
 def runner():
     if path := os.environ.get("SERVICE_SCRIPT_RUNNER"):
@@ -142,7 +119,8 @@ class UnitScripts(unittest.TestCase):
         self.tool.chmod(0o755)
 
     def check(self, body, expected=None, *, reason=None, key="ExecStartPre",
-              flags="", settings="", header=PLAIN, tail=""):
+              flags="", settings="", header=PLAIN, tail="", required=None):
+        """Compile a script and compare its steps, or the reason to keep it."""
         name = "example-" + PHASES[key]
         package = self.store / f"hash-unit-script-{name}"
         wrapper = package / "bin" / name
@@ -150,48 +128,57 @@ class UnitScripts(unittest.TestCase):
         wrapper.write_text(header + body + "\n")
         wrapper.chmod(0o755)
         closure = Closure([package, self.bin.parent])
-        prefix = f'[Service]\nEnvironment="PATH={self.bin}"\n{settings}'
-        unit = f"{prefix}{key}={flags}{wrapper}{tail}\n"
-        actual, kept = rewrite(unit, SHELL, closure, "/store/true")
+        unit = f'[Service]\nEnvironment="PATH={self.bin}"\n{settings}{key}={flags}{wrapper}{tail}\n'
+        programs, kept = compile_unit(unit, SHELL, closure)
         if reason:
-            self.assertEqual(actual, unit)
-            self.assertEqual(kept, [(PHASES[key], reason)])
-        else:
-            self.assertEqual(kept, [])
-            self.assertEqual(actual, prefix + "".join(f"{key}={line}\n" for line in expected))
+            self.assertEqual((programs, kept), ({}, [(PHASES[key], reason)]))
+            return
+        self.assertEqual(kept, [])
+        (line, program), = programs.items()
+        self.assertEqual(line, unit.count("\n"))
+        version, text, number, bindings, steps, *checks = json.loads(program)
+        self.assertEqual((version, text, number), (1, unit, line))
+        self.assertEqual(steps, expected)
+        self.assertEqual(checks, [required] if required else [])
+        return bindings
+
+    def run_step(self, *argv, op="run"):
+        """The step for a command, which gets the name the script used."""
+        return [op, str(self.tool), list(argv)]
 
     def test_literals(self):
-        self.check('tool "a"b', [f"@{self.tool} tool ab"])
+        self.check('tool "a"b', [self.run_step("tool", "ab")])
         body = rf'''# preflight
 {self.tool} -c 'a "file"\x' "" 'x$HOME %i' ";" "it's #1" # comment
 true; :; exec tool end;'''
         for header in (PLAIN, STRICT):
             self.check(body, [
-                rf'''{self.tool} -c "a \"file\"\\x" "" "x$$HOME %%i" ";" "it's #1"''',
-                f"@{self.tool} tool end",
+                self.run_step(str(self.tool), "-c", r'a "file"\x', "", "x$HOME %i", ";", "it's #1"),
+                self.run_step("tool", "end", op="exec"),
             ], header=header)
+        self.check(r'tool "\x" "!x"', [self.run_step("tool", r"\x", "!x")])
 
     def test_phases_and_prefixes(self):
+        tool = str(self.tool)
         for key in PHASES:
             with self.subTest(key=key):
-                self.check(f"{self.tool} a; {self.tool} b", [f"+{self.tool} a", f"+{self.tool} b"],
+                self.check(f"{tool} a; {tool} b", [self.run_step(tool, "a"), self.run_step(tool, "b")],
                            key=key, flags="+", settings="Type=oneshot\n")
+        # The manager applies the prefixes to the whole program.
         for flags in ("-", "!", "!!", "-+:"):
-            self.check(str(self.tool), [flags + str(self.tool)], flags=flags)
-        self.check(f"{self.tool} arg", [f"@{self.tool} {self.tool} arg"], flags="@", tail=" wrapper")
-        self.check(f"{self.tool} '$a%u'", [f':{self.tool} "$a%%u"'], flags=":")
+            self.check(tool, [self.run_step(tool)], flags=flags)
+        self.check(f"{tool} arg", [self.run_step(tool, "arg")], flags="@", tail=" wrapper")
+        self.check(f"{tool} '$a%u'", [self.run_step(tool, "$a%u")], flags=":")
         self.check("# nothing\ntrue; :", [])
-        self.check(":", ["/store/true"], key="ExecStart", settings="Type=oneshot\n")
-        self.check(":", [], key="ExecStart",
-                   settings="Type=oneshot\nRemainAfterExit=yes\nExecStop=/stop\n")
-        self.check("tool", [f"@{self.tool} tool"], key="ExecStart")
+        self.check(":", [], key="ExecStart", settings="Type=oneshot\n")
+        self.check("tool", [self.run_step("tool")], key="ExecStart")
 
     def test_module_scripts(self):
         # A module may write a script to a package of its own, with
         # errexit in the first line.
         for name, header, body, commands in (
-                ("firewall-start", f"#! {SHELL} -e\n", "tool a; tool b", ["tool a", "tool b"]),
-                ("start", f"#! {SHELL} -e\n", "tool a", ["tool a"]),
+                ("firewall-start", f"#! {SHELL} -e\n", "tool a; tool b", ["a", "b"]),
+                ("start", f"#! {SHELL} -e\n", "tool a", ["a"]),
                 ("other", f"#! {SHELL}\n", "tool a", None),
                 ("strict", f"#! {SHELL} -eu\n", "tool a", None)):
             package = self.store / f"hash-{name}"
@@ -204,42 +191,37 @@ true; :; exec tool end;'''
             for key in ("ExecStart", "ExecReload", "ExecStop"):
                 with self.subTest(name=name, key=key):
                     unit = f"{prefix}{key}=@{script} {name}\n"
-                    actual, kept = rewrite(unit, SHELL, closure, "/store/true")
+                    programs, kept = compile_unit(unit, SHELL, closure)
                     self.assertEqual(kept, [])
-                    self.assertEqual(actual, unit if commands is None else prefix + "".join(
-                        f"{key}=@{self.tool} {line}\n" for line in commands))
-            self.assertEqual(rewrite(unit, SHELL, Closure([self.bin.parent]), "/store/true"), (unit, []))
+                    self.assertEqual({line: json.loads(data)[4] for line, data in programs.items()},
+                                     {} if commands is None else {4: [self.run_step("tool", c) for c in commands]})
+            self.assertEqual(compile_unit(unit, SHELL, Closure([self.bin.parent])), ({}, []))
 
     def test_shell_constructs(self):
         for body, reason in [
             ("tool 'broken", "unterminated quote"),
             ("tool $x", "parameter expansion"), ("tool `id`", "command substitution"),
-            ("tool *", "glob"), ("tool {a,b}", "brace expansion"), ("tool ~", "tilde expansion"),
-            ("tool >out", "redirection"), ("tool <<EOF", "redirection"),
-            ("tool | tool", "pipeline or control operator"), ("tool && tool", "pipeline or control operator"),
-            ("tool || tool", "pipeline or control operator"), ("tool &", "pipeline or control operator"),
-            ("(tool)", "subshell or function"), ("fun() { tool; }", "subshell or function"),
-            ("if tool; then tool; fi", "keyword if"), ("exec tool; true", "non-final exec"),
-            ("exec -a x tool", "unsupported exec"), ("VAR=x tool", "assignment"),
-            ("cd /", "builtin or keyword cd"), ("echo hello", "builtin or keyword echo"),
+            ("tool <<EOF", "unterminated here-document"),
+            ("tool &", "pipeline or control operator"),
+            ("exec tool; true", "non-final exec"),
+            ("exec -a x tool", "builtin or keyword exec"),
             ("tool \\", "backslash"),
+            ('tool "$x"', "expansion or escape in double quotes"),
+            ('tool "`x"', "expansion or escape in double quotes"),
         ]:
             with self.subTest(body=body):
                 self.check(body, reason=reason + " at line 4")
-        for char in "$`\\!":
-            self.check(f'tool "{char}x"', reason="expansion or escape in double quotes at line 4")
 
     def test_lookup(self):
-        for setting in ("EnvironmentFile=-/run/env", "PassEnvironment=USER PATH"):
-            self.check("tool", settings=setting + "\n",
-                       reason=setting.split("=")[0] + "= may change PATH")
+        # The manager compares the PATH that a file or a session may set.
+        for setting in ("EnvironmentFile=-/run/env", "PassEnvironment=USER PATH", "PAMName=login"):
+            self.check("tool", [self.run_step("tool")], settings=setting + "\n",
+                       required={"PATH": str(self.bin)})
         self.check("tool", settings=f"Environment=PATH=/bin:{self.bin}\n",
                    reason="non-store PATH entry before match")
-        self.check("tool", [f"@{self.tool} tool"],
+        self.check("tool", [self.run_step("tool")],
                    settings=f"PassEnvironment=USER\nEnvironment=PATH={self.bin}:/bin\n")
         self.check("tool", settings="Environment=\n", reason="no unit PATH")
-        self.check("tool", settings="Environment=BASH_ENV=/run/prelude\n",
-                   reason="custom shell environment")
         self.check("missing", reason="command missing from PATH")
         (self.bin / "outside").symlink_to("/run/tool")
         self.check("outside", reason="link outside closure")
@@ -251,19 +233,13 @@ true; :; exec tool end;'''
         self.check("tool", reason="executable needs the shell")
         self.check(str(self.tool), reason="executable needs the shell")
         self.tool.write_bytes(b"\x7fELF")
-        self.check("tool", [f"@{self.tool} tool"])
+        self.check("tool", [self.run_step("tool")])
 
-    def test_shell_environment(self):
+    def test_shell_variables(self):
         for name in ("OPTERR", "OPTIND", "COMP_WORDBREAKS", "PS1", "PS2", "LINES", "COLUMNS"):
             with self.subTest(variable=name):
                 self.check(f"tool ${name}", settings=f"Environment={name}=9\n",
                            reason="parameter expansion at line 4")
-        for name in ("BASH_ENV", "ENV", "BASHOPTS", "SHELLOPTS", "BASH_COMPAT", "POSIXLY_CORRECT",
-                     "POSIX_PEDANTIC", "EXECIGNORE", "GLOBIGNORE", "BASH_FUNC_tool", "CDPATH"):
-            for setting in (f'Environment="OTHER=value" "{name}=x"', f"PassEnvironment=USER {name}"):
-                with self.subTest(setting=setting):
-                    self.check(str(self.tool), settings=setting + "\n", reason="custom shell environment")
-        self.check("tool", [f"@{self.tool} tool"], settings="Environment=LABEL=EXECIGNORE\n")
 
     def test_unknown_parser_fields(self):
         body = "tool >out"
@@ -288,148 +264,154 @@ true; :; exec tool end;'''
         self.check("tool", header="#!/bin/bash\nset -e\n\n", reason="unrecognized makeJobScript header")
         self.check("tool", header=f"#!{SHELL}\nset -e\n", reason="unrecognized makeJobScript header")
         self.check("tool", tail=" extra", reason="wrapper arguments")
-        self.check("tool", settings="Type=notify\n", key="ExecStart",
-                   reason="service type depends on the shell PID")
-        self.check("tool; tool", key="ExecStart", reason="Type=oneshot required without exactly one start")
-        self.check("tool; tool", flags="-", reason="failure could continue a set -e script")
-        self.check("tool; tool", settings="SuccessExitStatus=1\n",
-                   reason="failure could continue a set -e script")
-        self.check("tool", key="ExecStart", settings="KillMode=process\n",
-                   reason="KillMode depends on the shell PID")
-        self.check("exec tool", [f"@{self.tool} tool"], key="ExecStart", settings="KillMode=process\n")
+        # The program runs in the process that would be the shell, so no
+        # setting that depends on that process changes the steps.
+        for settings in ("Type=notify\n", "Type=oneshot\n", "KillMode=process\n", "SuccessExitStatus=1\n"):
+            for flags in ("", "-"):
+                self.check("tool; tool", [self.run_step("tool")] * 2, key="ExecStart", settings=settings, flags=flags)
+                self.check("tool || true; exec tool",
+                           [self.run_step("tool", op="ignore"), self.run_step("tool", op="exec")],
+                           key="ExecStart", settings=settings, flags=flags)
 
     def test_headers_and_options(self):
-        self.check("tool", [f"@{self.tool} tool"],
-                   header=f"#!{SHELL}\n# generated\nset  -e; ")
-        self.check("tool", [f"@{self.tool} tool"],
+        self.check("tool", [self.run_step("tool")], header=f"#!{SHELL}\n# generated\nset  -e; ")
+        self.check("tool", [self.run_step("tool")],
                    header=f'#!{SHELL}\nset -o errexit; set -o nounset; set -o pipefail; '
                           'export PATH="${PATH}"; ')
         for header in (PLAIN, STRICT):
-            self.check("x='*'; set -f; tool $x", [f'@{self.tool} tool "*"'], header=header,
-                       settings="UnsetEnvironment=x\n")
-            self.check("x='*'; tool $x", reason="glob at line " + str(header.count("\n") + 1),
-                       header=header)
+            self.check("x='*'; set -f; tool $x", [self.run_step("tool", "*")], header=header)
         self.check("tool", header=STRICT.replace('$PATH', '${PATH:-/tmp}'),
                    reason="unrecognized makeJobScript header")
 
     def test_constants(self):
         self.check('tool "$OPTIONS" $OPTIONS "$CACHE_DIRECTORY"',
-                   [f'@{self.tool} tool "a b" a b /custom'],
+                   [self.run_step("tool", "a b", "a", "b", "/custom")],
                    settings='Environment=OPTIONS=old\nEnvironment="OPTIONS=a b" '
                             'CACHE_DIRECTORY=/custom\nCacheDirectory=app\n')
         self.check('tool "$RUNTIME_DIRECTORY" "$STATE_DIRECTORY" "$CACHE_DIRECTORY" '
                    '"$LOGS_DIRECTORY" "$CONFIGURATION_DIRECTORY"',
-                   [f'@{self.tool} tool /run/app /var/lib/name/data /var/cache/cache '
-                    '/var/log/logs /etc/conf'],
+                   [self.run_step("tool", "/run/app", "/var/lib/name/data", "/var/cache/cache",
+                                  "/var/log/logs", "/etc/conf")],
                    settings='RuntimeDirectory=app\nStateDirectory=name/data\nCacheDirectory=cache\n'
                             'LogsDirectory=logs\nConfigurationDirectory=conf\n')
-        self.check('tool "$RUNTIME_DIRECTORY"', [f'@{self.tool} tool /run/a:/run/a/b:/run/z'],
+        self.check('tool "$RUNTIME_DIRECTORY"', [self.run_step("tool", "/run/a:/run/a/b:/run/z")],
                    settings='RuntimeDirectory=z a/b\nRuntimeDirectory=a z\n')
+        # The program reads a value that is only known when it starts.
         for setting in ("EnvironmentFile=/run/env", "PassEnvironment=OPTIONS",
                         "UnsetEnvironment=OPTIONS", "PAMName=login"):
-            self.check('tool "$OPTIONS"', settings=f'Environment=OPTIONS=abc\n{setting}\n',
-                       reason=setting.split("=")[0] + "= may change OPTIONS at line 4")
-        self.check('tool "$STATE_DIRECTORY"', settings="StateDirectory=%i\n",
-                   reason="dynamic StateDirectory= at line 4")
-        self.check('tool "$STATE_DIRECTORY"', settings="StateDirectory=a:b\n",
-                   reason="unsupported StateDirectory= at line 4")
-        self.check("args='one two'; exec tool $args", reason="assignment may export args at line 4")
-        self.check("args='one two'; exec tool $args", [f"@{self.tool} tool one two"],
-                   settings="UnsetEnvironment=args\n")
-        self.check("args='one two'; exec tool $args", settings="UnsetEnvironment=args=old\n",
-                   reason="UnsetEnvironment= may change args at line 4")
-        self.check("OPTIONS=other; tool", settings="Environment=OPTIONS=abc\n",
-                   reason="assignment to environment or shell variable OPTIONS at line 4")
+            required = {"PATH": str(self.bin)} if setting.startswith(("EnvironmentFile", "PAMName")) else None
+            self.check('tool "$OPTIONS"', [self.run_step("tool", [["OPTIONS"]])],
+                       settings=f'Environment=OPTIONS=abc\n{setting}\n', required=required)
+        for directory in ("%i", "a:b"):
+            self.check('tool "$STATE_DIRECTORY"', [self.run_step("tool", [["STATE_DIRECTORY"]])],
+                       settings=f"StateDirectory={directory}\n")
+        # Bash exports an assignment to a variable that it inherited. The
+        # bindings tell the manager which names to look for.
+        for body, settings in (("args='one two'; exec tool $args", ""),
+                               ("args='one two'; exec tool $args", "Environment=args=old\n")):
+            bindings = self.check(body, [self.run_step("tool", "one", "two", op="exec")], settings=settings)
+            self.assertEqual(bindings, {"args": "one two"})
 
     def test_keep_dynamic_code(self):
         for script, reason in [
-            ('tool "$@"', "expansion or escape in double quotes"),
-            ("tool ${x:-foo}", "parameter expansion"),
             ("tool $RANDOM", "parameter expansion"),
             ("tool ${!name}", "parameter expansion"),
-            ("tool $((1+2))", "unsupported expansion ArithmExp"),
-            ("tool $(id)", "command substitution"),
-            ("tool $(dirname $x)", "command substitution"),
-            ("tool $(basename --help)", "command substitution"),
-            ("tool $(dirname file; tool)", "command substitution"),
-            ("if [ -e /run/file ]; then tool; fi", "runtime or unsupported test"),
-            ("if [[ -d /run ]]; then tool; fi", "runtime or unsupported test"),
-            ("tool || true >out", "redirection"),
-            ("exec tool || :", "unsupported exec"),
+            ("tool $(id)", "command missing from PATH"),
+            ("tool $(dirname $x)", "parameter expansion"),
             ("INVOCATION_ID=x; tool", "assignment to environment or shell variable INVOCATION_ID"),
-            ("IFS=,; tool", "assignment to environment or shell variable IFS"),
-            ("a=(1); tool", "array assignment"),
             ("x+=foo; tool", "complex assignment"),
-            ("x=$(false); tool", "command substitution"),
         ]:
             with self.subTest(script=script):
                 self.check(script, reason=reason + " at line 4")
-        self.check("tool || true; tool", reason="failure could continue a set -e script",
-                   settings="SuccessExitStatus=23\n")
-        self.check("tool || true; tool", reason="Type=oneshot required without exactly one start",
-                   key="ExecStart")
-        self.check("tool || true", [f"-+@{self.tool} tool"], flags="+")
-        self.check("tool || :", [f"-@{self.tool} tool"], flags="-")
+        for script in ("tool || true", "tool || :"):
+            self.check(script, [self.run_step("tool", op="ignore")])
+
+    def wrapper(self, body, name="one-start"):
+        """A script of a service, with everything it needs."""
+        package = self.store / f"hash-unit-script-{name}"
+        wrapper = package / "bin" / name
+        wrapper.parent.mkdir(parents=True, exist_ok=True)
+        wrapper.write_text(PLAIN + body + "\n")
+        wrapper.chmod(0o755)
+        return wrapper, Closure([package, self.bin.parent, self.store / "source"])
+
+    def compile_tree(self, closure, units, *, changed=()):
+        """Compile a directory of units into a copy, as the build does."""
+        source, root = self.store / "source", self.store / "out"
+        for path in (source, root):
+            shutil.rmtree(path, ignore_errors=True)
+        for name, text in units.items():
+            path = source / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(text if isinstance(text, bytes) else text.encode())
+        shutil.copytree(source, root, symlinks=True)
+        for name in changed:
+            with (root / name).open("a") as file:
+                file.write("# changed\n")
+        report = io.StringIO()
+        compile_units(source, root, SHELL, closure, report)
+        programs = root / ".epitaph-programs"
+        found = {str(path.relative_to(programs)): json.loads(path.read_text())
+                 for path in programs.glob("*/*") if path.is_file()}
+        for name in units:
+            if name not in changed:
+                self.assertEqual((root / name).read_bytes(), (source / name).read_bytes(), name)
+        return found, report.getvalue()
 
     def test_program_files(self):
-        package = self.store / "hash-unit-script-one-start"
-        wrapper = package / "bin/one-start"
-        wrapper.parent.mkdir(parents=True)
-        wrapper.write_text(PLAIN + 'if [ ! -e /run/file ]; then tool; fi\n')
-        wrapper.chmod(0o755)
-        closure = Closure([package, self.bin.parent])
-        programs = self.store / ".epitaph-programs/one.service"
-        unit = f"[Service]\nType=oneshot\nEnvironment=PATH={self.bin}\nExecStart={wrapper}\n"
-        text, kept = rewrite(unit, SHELL, closure, "/true", programs=programs)
-        self.assertEqual(kept, [])
-        path = programs / "3.json"
-        self.assertEqual(text, unit + "X-Epitaph-Program=.epitaph-programs/one.service/3.json\n")
-        self.assertEqual(json.loads(path.read_text()), [
-            1, text, 4, {}, [["if", "-e", "/run/file", [], [["run", str(self.tool), ["tool"]]]]]])
-        self.tool.write_text("exit 7\n")
-        self.assertEqual(rewrite(unit, SHELL, closure, "/true", programs=programs),
-                         (unit, [("start", "executable needs the shell")]))
-        self.tool.write_bytes(b"#!/bin/sh\n")
-        filtered = unit + "SystemCallFilter=~fork\n"
-        actual, kept = rewrite(filtered, SHELL, closure, "/true", programs=programs)
-        self.assertEqual(kept, [])
-        self.assertEqual(actual, text + "SystemCallFilter=~fork\n")
-        self.assertEqual(json.loads(path.read_text()), [
-            1, actual, 4, {}, [["if", "-e", "/run/file", [], [["run", str(self.tool), ["tool"]]]]]])
-        for setting in ("AmbientCapabilities=CAP_DAC_OVERRIDE", "SecureBits=noroot",
+        wrapper, closure = self.wrapper("if [ ! -e /run/file ]; then tool; fi")
+        other, _ = self.wrapper("tool", "one-pre-start")
+        closure.roots.add(other.parent.parent)
+        unit = (f"[Service]\nType=oneshot\nEnvironment=PATH={self.bin}\nExecStartPre=/bin/true\n"
+                f"ExecStartPre={other}\nExecStart={wrapper}\n")
+        steps = [["if", "-e", "/run/file", [], [self.run_step("tool")]]]
+        found, report = self.compile_tree(closure, {"one.service": unit, "two@.service": unit,
+                                                    "plain.service": "[Service]\nExecStart=/bin/true\n"})
+        self.assertEqual(report, "")
+        self.assertEqual(found, {
+            f"{name}/{line}.json": [1, unit, line, {}, program]
+            for name in ("one.service", "two@.service")
+            for line, program in ((5, [self.run_step("tool")]), (6, steps))})
+        # Another setting changes the recorded text and nothing else.
+        for setting in ("SystemCallFilter=~fork", "AmbientCapabilities=CAP_DAC_OVERRIDE", "SecureBits=noroot",
                         "CapabilityBoundingSet=CAP_KILL", "RootDirectory=/other"):
-            original = unit + setting + "\n"
-            actual, kept = rewrite(original, SHELL, closure, "/true", programs=programs)
-            self.assertEqual(actual, text + setting + "\n")
-            self.assertEqual(kept, [])
+            text = unit + setting + "\n"
+            found, report = self.compile_tree(closure, {"one.service": text})
+            self.assertEqual((report, found["one.service/6.json"]), ("", [1, text, 6, {}, steps]))
+        self.tool.write_text("exit 7\n")
+        self.assertEqual(self.compile_tree(closure, {"one.service": unit}), (
+            {}, "one pre-start: executable needs the shell\none start: executable needs the shell\n"))
 
-    def test_unchanged_unit(self):
-        # A switch compares the text of the units in two generations.
-        package = self.store / "hash-unit-script-one-start"
-        wrapper = package / "bin/one-start"
-        wrapper.parent.mkdir(parents=True)
-        wrapper.write_text(PLAIN + "if [ ! -e /run/file ]; then tool; fi\n")
-        wrapper.chmod(0o755)
-        unit = f"[Service]\nType=oneshot\nEnvironment=PATH={self.bin}\nExecStart={wrapper}\n"
-        source = self.store / "source.service"
-        source.write_text(unit)
-        texts = []
-        for generation, other in ("first", "one"), ("second", "two"):
-            root = self.store / generation
-            root.mkdir()
-            (root / "one.service").symlink_to(source)
-            (root / "other.service").write_text(f"[Service]\nExecStart=/bin/{other}\n")
-            compile_units(root, SHELL, Closure([package, self.bin.parent, source, root]), "/true", sys.stderr)
-            texts.append((root / "one.service").read_text())
-            name = texts[-1].split("X-Epitaph-Program=")[1].strip()
-            self.assertEqual(json.loads((root / name).read_text())[1], texts[-1])
-        self.assertEqual(*texts)
+    def test_lines(self):
+        # Python also ends a line at these characters, the loader does not.
+        wrapper, closure = self.wrapper("tool")
+        text = f"[Unit]\nDescription=a\fb\x1cc\u2028d\n[Service]\nEnvironment=PATH={self.bin}\nExecStart={wrapper}\n"
+        found, report = self.compile_tree(closure, {"one.service": text})
+        self.assertEqual((list(found), report), (["one.service/5.json"], ""))
+
+    def test_unusual_units(self):
+        # A unit which the compiler cannot vouch for keeps its scripts. The
+        # others still get their programs.
+        wrapper, closure = self.wrapper("tool")
+        unit = f"[Service]\nEnvironment=PATH={self.bin}\nExecStart={wrapper}\n"
+        for odd, reason, changed in (
+                ({"odd.service": b"# \xff\n" + unit.encode()}, "odd start: unit is not UTF-8", ()),
+                ({"odd.service": unit}, "odd unit: the copy differs from its source", ["odd.service"]),
+                ({"odd.service": unit.replace("ExecStart=", "ExecStart=/a\nExecStart=\nExecStart=")},
+                 "odd start: command list reset", ()),
+                ({"odd.service": unit, "odd.service.d/local.conf": "[Service]\nNice=1\n"},
+                 "odd start: unit has drop-ins", ()),
+                ({"odd-one.service": unit, "odd-.service.d/local.conf": "[Service]\nNice=1\n"},
+                 "odd-one start: unit has drop-ins", ())):
+            with self.subTest(reason=reason):
+                found, report = self.compile_tree(closure, {**odd, "good.service": unit}, changed=changed)
+                self.assertEqual((list(found), report), (["good.service/3.json"], reason + "\n"))
 
     def test_runtime_environment(self):
         script = PLAIN + 'echo "$VALUE"\n'
         for settings in ({"PAMName": ["login"]}, {"EnvironmentFile": ["/run/env"]},
                          {"PassEnvironment": ["VALUE"]}, {"Environment": ["VALUE=%i"]}):
-            program = convert(script, SHELL, Closure([]), settings, "ExecStart", "", runtime=True)
+            program = convert(script, SHELL, Closure([]), settings)
             for env in ({}, {"VALUE": "two words"}):
                 result = subprocess.run([shutil.which("bash")], input=script.encode(),
                                         env=env, capture_output=True)
@@ -440,8 +422,7 @@ true; :; exec tool end;'''
         # The manager supplies these for reasons a build cannot see. Bash
         # makes up HOME, which only an actual value can replace.
         settings = {"Environment": [f"PATH={self.bin}"]}
-        program = convert(PLAIN + 'tool "$HOME"\n', SHELL, Closure([self.bin]), {**settings, "PAMName": ["login"]},
-                          "ExecStart", "", runtime=True)
+        program = convert(PLAIN + 'tool "$HOME"\n', SHELL, Closure([self.bin]), {**settings, "PAMName": ["login"]})
         self.assertIn("HOME", program[2])
         directory = str(self.store / "a directory")
         for body, required in [
@@ -450,7 +431,7 @@ true; :; exec tool end;'''
             ('tool "$HOME"', {"HOME": None}),
         ]:
             script = PLAIN + body + "\n"
-            program = convert(script, SHELL, Closure([self.bin]), settings, "ExecStart", "", runtime=True)
+            program = convert(script, SHELL, Closure([self.bin]), settings)
             self.assertEqual(program[2] if len(program) == 3 else None, required)
             for extra in ({}, {"CREDENTIALS_DIRECTORY": directory, "INVOCATION_ID": "1", "USER": "a b"}):
                 env = {"PATH": str(self.bin), "HOME": directory, **extra}
@@ -460,7 +441,7 @@ true; :; exec tool end;'''
     def test_conditional_lookup(self):
         settings = {"EnvironmentFile": ["/run/env"], "Environment": [f"PATH={self.bin}"]}
         program = convert(STRICT + 'tool "$VALUE"\n', SHELL, Closure([self.bin]),
-                          settings, "ExecStart", "", runtime=True)
+                          settings)
         self.assertEqual(program[2], {"PATH": str(self.bin), "VALUE": None})
 
     def test_redirects(self):
@@ -508,7 +489,7 @@ esac
                                       capture_output=True)
                 content = path.read_bytes() if path.exists() else None
                 path.unlink(missing_ok=True)
-                program = convert(script, SHELL, closure, settings, "ExecStartPre", "", runtime=True)
+                program = convert(script, SHELL, closure, settings)
                 errors = bytearray()
                 self.assertEqual(run_program(encode("", 1, program), env, errors),
                                  (bash.stdout, bash.returncode), bash.stderr.decode())
@@ -526,7 +507,7 @@ esac
                      "x=/dev/tcp/$(echo a)/1; tool >$x", "x=$(echo /dev/udp/a/1); tool >&$x", "x=$(echo 1); tool </dev/fd/$x",
                      "x=/dev/tcp/$(echo a)/1; y=$(<$x)"]:
             with self.subTest(body=body), self.assertRaises(Keep):
-                convert(PLAIN + body + "\n", SHELL, closure, settings, "ExecStartPre", "", runtime=True)
+                convert(PLAIN + body + "\n", SHELL, closure, settings)
 
     def comparison(self, language="C", *, generated=False, expanded=False):
         """Return a function that runs a body in both interpreters."""
@@ -660,7 +641,7 @@ esac
             else:
                 header = STRICT if body.startswith("#strict\n") else PLAIN
                 script = header.replace(SHELL, shell) + body + "\n"
-                program = convert(script, shell, closure, settings, "ExecStartPre", "", runtime=True)
+                program = convert(script, shell, closure, settings)
                 data = encode("", 1, program)
             ours, bash = execute(script, data), execute(script)
             for _ in range(5):
@@ -801,7 +782,7 @@ esac
         # The fixture shell does not exist. Under a non-C locale, a
         # wildcard with one or zero matches must still work without it.
         script = PLAIN + 'shopt -s nullglob; for i in * missing*; do echo "$i"; done\n'
-        program = convert(script, SHELL, Closure([self.bin]), {}, "ExecStartPre", "", runtime=True)
+        program = convert(script, SHELL, Closure([self.bin]), {})
         self.assertEqual(run_program(encode("", 1, program), {"LANG": "en_US.UTF-8"}, cwd=self.bin),
                          (b"tool\n", 0))
 
@@ -837,7 +818,7 @@ esac
     def test_pipeline_and_loop_signals(self):
         for body in ('{ echo ready >&2; read -r x; } | read -r y',
                      'while true; do echo ready >&2; read -r x; done'):
-            program = convert(PLAIN + body + "\n", SHELL, Closure([]), {}, "ExecStart", "", runtime=True)
+            program = convert(PLAIN + body + "\n", SHELL, Closure([]), {})
             path = self.store / "signal.json"
             path.write_text(encode("", 1, program))
             for sig in (signal.SIGINT, signal.SIGTERM):
@@ -895,7 +876,7 @@ esac
                      f"source {library} >out"):
             with self.subTest(body=body), self.assertRaises(Keep):
                 convert(PLAIN + body + "\n", SHELL, Closure([self.bin.parent]),
-                        {"Environment": [f"PATH={self.bin}"]}, "ExecStartPre", "", runtime=True)
+                        {"Environment": [f"PATH={self.bin}"]})
 
     def test_error_traps(self):
         header = "s=0; trap 's=1 l=$?; echo \"T$l\"' ERR\n"
@@ -925,7 +906,7 @@ esac
         ]:
             with self.subTest(body=body), self.assertRaises(Keep):
                 convert(PLAIN + body + "\n", SHELL, Closure([self.bin]),
-                        {"Environment": [f"PATH={self.bin}"]}, "ExecStartPre", "", runtime=True)
+                        {"Environment": [f"PATH={self.bin}"]})
 
     def test_activation(self):
         cases = ["#activation\n" + "\n#snippet\n".join(bodies) for bodies in [
@@ -1024,7 +1005,7 @@ esac
             text = PLAIN + body + "\n"
             (self.store / f"{index}.sh").write_text(text)
             (self.store / f"{index}.json").write_text(encode("", 1, convert(
-                text, SHELL, closure, settings, "ExecStartPre", "", runtime=True)))
+                text, SHELL, closure, settings)))
         signals = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
         with ThreadPoolExecutor(8) as executor:
             # Nothing ends an endless loop which ignores the signal.
@@ -1106,7 +1087,7 @@ esac
         ]
         self.differential(cases, generated=len(cases))
         _, steps = convert(PLAIN + "f() { tool $1; }; for i in a b; do f $i; done\n", SHELL, Closure([self.bin.parent]),
-                           {"Environment": [f"PATH={self.bin}"]}, "ExecStartPre", "", runtime=True)
+                           {"Environment": [f"PATH={self.bin}"]})
         self.assertEqual(steps[-1], [
             "for", "i", ["a", "b"], [["set", "@1", [["i"]], "last"],
                                      ["check", [["group", [["group", [
@@ -1115,7 +1096,7 @@ esac
     def test_special_parameters(self):
         for body in ('echo "$0" "$$"; ( echo "$$" )', 'unset x; echo "${x:?required}"'):
             script = PLAIN + body + "\n"
-            program = convert(script, SHELL, Closure([]), {}, "ExecStart", "", runtime=True)
+            program = convert(script, SHELL, Closure([]), {})
             path = self.store / "special.json"
             path.write_text(encode("", 1, program))
 
@@ -1192,7 +1173,7 @@ esac
         ]:
             with self.subTest(body=body), self.assertRaisesRegex(Keep, "at line"):
                 convert(PLAIN + body + "\n", SHELL, Closure([self.bin]),
-                        {"Environment": [f"PATH={self.bin}"]}, "ExecStartPre", "", runtime=True)
+                        {"Environment": [f"PATH={self.bin}"]})
 
     def test_expanded_arguments(self):
         self.differential([
@@ -1290,7 +1271,7 @@ esac
         settings = {"Environment": [f"PATH={self.bin}"], "PassEnvironment": ["target"]}
         for body in ['tool >$target', 'tool <"$target" || :', 'echo x >"$target"', 'exec 3<>$target || :', 'x=$(<"$target") || :',
                      '{ tool; } >$target || :', 'tool >&$target']:
-            program = convert(PLAIN + body + "\necho next\n", SHELL, Closure([self.bin]), settings, "ExecStartPre", "", runtime=True)
+            program = convert(PLAIN + body + "\necho next\n", SHELL, Closure([self.bin]), settings)
             for target in ("/dev/tcp/localhost/1", "/dev/udp/::1/53"):
                 with self.subTest(body=body, target=target):
                     errors = bytearray()
@@ -1428,7 +1409,7 @@ esac
         ]:
             with self.subTest(body=body), self.assertRaises(Keep):
                 convert(PLAIN + body + "\n", SHELL, Closure([self.bin]),
-                        {"Environment": [f"PATH={self.bin}"]}, "ExecStartPre", "", runtime=True)
+                        {"Environment": [f"PATH={self.bin}"]})
 
     def test_multiline_diagnostics(self):
         # Reduced cases in which Bash includes the substitution or the
@@ -1661,9 +1642,7 @@ esac
                     settings = {"Environment": [f"PATH={self.bin}"]}
                     if kind:
                         settings["Type"] = [kind]
-                    args = (PLAIN + body + "\n", SHELL, closure, settings)
-                    program = convert(*args, "ExecStartPre", "", runtime=True)
-                    self.assertEqual(convert(*args, "ExecStart", "", runtime=True), program)
+                    convert(PLAIN + body + "\n", SHELL, closure, settings)
 
     def test_bash_equivalence(self):
         # A shebang would replace argv[0] with the path to the script.
@@ -1732,12 +1711,9 @@ esac
                     script = header + body + "\n"
                     bash = subprocess.run([shutil.which("bash")], input=script.encode(), env=env,
                                           capture_output=True)
-                    program = convert(script, SHELL, closure, settings, "ExecStartPre", "", runtime=True)
+                    program = convert(script, SHELL, closure, settings)
                     self.assertEqual(run_program(encode("", 1, program), env),
                                      (bash.stdout, bash.returncode), bash.stderr.decode())
-                    lines = convert(script, SHELL, closure, settings, "ExecStartPre", "")
-                    self.assertEqual(run_commands(lines, env), (bash.stdout, bash.returncode),
-                                     bash.stderr.decode())
 
         env["SHELL_DETAILS"] = "yes"
         del settings["UnsetEnvironment"]
@@ -1772,7 +1748,7 @@ esac
                 script = PLAIN + body + "\n"
                 bash = subprocess.run([shutil.which("bash")], input=script.encode(), env=env | extra,
                                       capture_output=True)
-                program = convert(script, SHELL, closure, settings, "ExecStartPre", "", runtime=True)
+                program = convert(script, SHELL, closure, settings)
                 self.assertEqual(run_program(encode("", 1, program), env | extra),
                                  (bash.stdout, bash.returncode), bash.stderr.decode())
 

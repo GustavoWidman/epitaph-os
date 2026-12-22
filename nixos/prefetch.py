@@ -185,7 +185,42 @@ def order(tree, barriers, completed=()):
             yield name, units.pop(name)
 
 
-def programs(system, unit, scripts):
+def service_programs(tree, name):
+    """The steps that replace each script of the unit, by the value of its
+    Exec key. See unit_scripts.py."""
+    directory = contents(tree.get(".epitaph-programs")) or {}
+    files = contents(directory.get(name, directory.get(template_of(name)))) or {}
+    steps = {}
+    for file in files.values():
+        _, fragment, line, _, program, *_ = json.loads(contents(file))
+        text = "\n".join(fragment.split("\n")[line - 1:]).replace("\\\n", " ")
+        steps[text.split("\n")[0].partition("=")[2].strip()] = program
+    return steps
+
+
+def commands(steps, conditional):
+    """What the steps always run. The commands inside other steps, such as
+    the branches of a condition, go to conditional."""
+    def is_command(step):
+        return (len(step) > 2 and step[0] in ("run", "ignore", "try", "exec", "try-exec")
+                and isinstance(step[1], str) and step[1].startswith("/nix/store/"))
+
+    def inside(step):
+        if isinstance(step, list):
+            if is_command(step):
+                yield Path(step[1])
+            else:
+                for part in step:
+                    yield from inside(part)
+
+    for step in steps:
+        if is_command(step):
+            yield Path(step[1])
+        else:
+            conditional.extend(inside(step))
+
+
+def programs(system, unit, compiled, scripts):
     if unit["PAMName"]:
         yield system / "etc/epitaph/pam"
     search = [Path(d) for value in unit["ExecSearchPath"] for d in value.split(":")]
@@ -196,6 +231,9 @@ def programs(system, unit, scripts):
             env = list(map(Path, value.strip('"')[5:].split(":")))
     for key in ("ExecCondition", "ExecStartPre", "ExecStart", "ExecStartPost"):
         for value in unit[key]:
+            if value in compiled:
+                yield from commands(compiled[value], scripts)
+                continue
             try:
                 words = shlex.split(value)
             except ValueError:
@@ -242,9 +280,9 @@ def unit_programs(system, plan, barriers):
         completed.update(f"systemd-tmpfiles-setup{suffix}.service"
                          for suffix in ("", "-dev", "-dev-early"))
     scripts = []
-    for _, unit in order(tree, barriers, completed):
+    for name, unit in order(tree, barriers, completed):
         if not any("multi-user.target" in value.split() for value in unit["After"]):
-            yield from programs(system, unit, scripts)
+            yield from programs(system, unit, service_programs(tree, name), scripts)
     # Give definite Exec commands the budget first. Shell helpers can be
     # conditional, and opening an interpreter during activation is observable.
     yield from scripts

@@ -295,7 +295,7 @@ def main(output, shell, tools, scripts, seed, count):
         case.mkdir()
         found = False
         for number, (key, text) in enumerate(parts):
-            program = convert(text, shell, closure, settings, key, "", runtime=True)
+            program = convert(text, shell, closure, settings)
             result = batched(program, closure, settings) if key == "ExecStart" else program
             found |= result is not program
             (case / f"{number}.sh").write_text(text)
