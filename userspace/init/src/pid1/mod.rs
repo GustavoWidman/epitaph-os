@@ -13,6 +13,7 @@ mod console;
 mod devices;
 mod directories;
 mod failure;
+mod file_calls;
 mod firewall;
 mod leftovers;
 mod log;
@@ -118,6 +119,8 @@ enum Source {
     Syslog(OwnedFd),
     Native(OwnedFd),
     Prefetch(File),
+    /// The answer of the child for a call about unit files.
+    FileCall(Box<file_calls::Report>),
     Kernel(File),
     Streams(OwnedFd),
     Stream(Box<Stream>),
@@ -237,6 +240,7 @@ struct Init {
     /// When the log last heard of one.
     rest_told: Option<Usec>,
     bus: bus::Bus,
+    file_calls: file_calls::FileCalls,
     varlink: varlink::Varlink,
     /// What happened and the manager has not heard of yet.
     events: VecDeque<Event>,
@@ -435,6 +439,7 @@ impl Init {
             last_heard: 0,
             rest_told: None,
             bus: bus::Bus::default(),
+            file_calls: file_calls::FileCalls::default(),
             varlink: varlink::Varlink::default(),
             events: VecDeque::new(),
             children: HashMap::new(),
@@ -671,6 +676,7 @@ impl Init {
                 (paths.descriptor(), libc::EPOLLIN)
             }
             Source::Kernel(file) | Source::Prefetch(file) => (file, libc::EPOLLIN),
+            Source::FileCall(report) => (report.as_ref(), libc::EPOLLIN),
             Source::Mounts(file) | Source::Swaps(file) => (file, libc::EPOLLPRI),
             // Their owners add them.
             Source::Console | Source::Socket(_) | Source::Group(_) | Source::Leftover(..) => {
@@ -993,6 +999,7 @@ impl Init {
                 }
                 keep = false;
             }
+            Source::FileCall(report) => keep = report.read(),
             Source::Kernel(file) => {
                 let mut left = 64;
                 while left > 0 && !self.log.is_full() && self.log.read_kernel(&self.manager, file) {
@@ -1120,6 +1127,8 @@ impl Init {
                 self.last_heard = token;
             }
             self.sources.insert(token, source);
+        } else if let Source::FileCall(report) = source {
+            self.file_call_done(*report);
         }
     }
 

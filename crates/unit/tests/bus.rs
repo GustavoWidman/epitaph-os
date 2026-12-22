@@ -659,6 +659,7 @@ fn a_unit_has_a_file_state_as_long_as_it_has_a_file() {
     world.tree.unit("a.service", &install);
     let presets = "/etc/systemd/system-preset/00-a.preset";
     world.tree.file(presets, "disable a.service");
+    world.event(unit::manager::Event::UnitFilesChanged);
     assert_eq!(state(&world, "a.service"), string("static"));
     assert_eq!(preset(&world), string("enabled"));
     reload(&mut world);
@@ -706,6 +707,23 @@ fn a_unit_needs_a_reload_when_its_files_change() {
     assert_eq!(needed(&world, "masked.service"), Bool(false));
     world.tree.unit("masked.service", &text(1));
     assert_eq!(needed(&world, "masked.service"), Bool(true));
+}
+
+#[test]
+fn every_unit_needs_a_reload_once_a_call_changed_unit_files() {
+    let text = "[Unit]\nDefaultDependencies=no\n[Service]\nExecStart=/daemon";
+    let mut world = World::new(&[("a.service", text)]);
+    world.start("a.service");
+    let needed = |world: &World, name: &str| unit(world, name, "Unit")["NeedDaemonReload"].clone();
+    for (event, needs) in [
+        (unit::manager::Event::UnitFilesChanged, true),
+        (unit::manager::Event::DaemonReload, false),
+    ] {
+        world.event(event);
+        for name in ["a.service", "system.slice"] {
+            assert_eq!(needed(&world, name), Bool(needs), "{name}");
+        }
+    }
 }
 
 #[test]
@@ -1035,6 +1053,7 @@ mod calls {
                     messages.push(bus::reply(serial, Ok(None)))
                 }
             }
+            Dispatch::Files(_) => unreachable!(),
         }
         messages.into_iter().map(wire).collect()
     }

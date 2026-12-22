@@ -245,6 +245,8 @@ pub enum Action {
     ManagedOomUpdate(UnitId),
     /// True before rereading the unit files and false once done.
     Reloading(bool),
+    /// The links or files of units are others than before.
+    UnitFilesChanged,
     /// Answered by [`Event::Spawned`] or [`Event::OneshotFinished`].
     Spawn(Box<Spawn>),
     /// Move existing processes. A scope start waits for Adopted, an explicit
@@ -546,6 +548,8 @@ pub enum Event {
     },
     ResetFailed(Vec<Name>),
     DaemonReload,
+    /// A call changed the links or files of units on the disk.
+    UnitFilesChanged,
     /// The executor ran a oneshot's main command in process.
     OneshotFinished {
         unit: UnitId,
@@ -799,6 +803,8 @@ impl Entry {
 
 pub struct Manager<F> {
     loader: Loader<F>,
+    /// Whether a call changed unit files since the last reload.
+    files_changed: bool,
     barriers: Barriers,
     starts_inhibited: bool,
     client_environment: crate::words::Environment,
@@ -844,6 +850,7 @@ impl<F: Files> Manager<F> {
     pub fn new(loader: Loader<F>, clock: Clock, seed: u64) -> Manager<F> {
         Manager {
             loader,
+            files_changed: false,
             barriers: Barriers::Systemd,
             starts_inhibited: false,
             client_environment: BTreeMap::new(),
@@ -1062,6 +1069,10 @@ impl<F: Files> Manager<F> {
                 self.actions.push(Action::Reply { client, result });
             }
             Event::ResetFailed(names) => self.reset_failed(&names),
+            Event::UnitFilesChanged => {
+                self.files_changed = true;
+                self.actions.push(Action::UnitFilesChanged);
+            }
             Event::DaemonReload => {
                 self.actions.push(Action::Reloading(true));
                 self.reload_files();
@@ -1375,6 +1386,7 @@ impl<F: Files> Manager<F> {
     fn reload_files(&mut self) {
         self.zone_changed();
         self.loader.rescan();
+        self.files_changed = false;
         let mut limits = Vec::new();
         let mut managed_oom = Vec::new();
         let mut slice_filter_changed = false;

@@ -14,13 +14,14 @@ use unit::bus::{self, Caller, Dispatch};
 use unit::manager::{Action, Event, JobId, Pid, Refusal, UnitId};
 use unit::value::Usec;
 
+use super::file_calls::{Held, Return};
 use super::{owner_of, sockets, unit_behind, Init, Source};
 use crate::sys;
 
 const SOCKET: &str = "/run/systemd/private";
 const CONNECTIONS_MAX: usize = 4096;
 const INPUT_MAX: usize = 64 * 1024;
-const OUTPUT_MAX: usize = 4 * 1024 * 1024;
+pub(super) const OUTPUT_MAX: usize = 4 * 1024 * 1024;
 const FDS_MAX: u32 = 64;
 
 pub(super) fn listen() -> io::Result<OwnedFd> {
@@ -309,6 +310,15 @@ impl Init {
         }
     }
 
+    /// The number of the question, or `None` without a bus to ask on.
+    pub(super) fn ask_polkit(&mut self, call: &Message) -> Option<u32> {
+        let system = self.bus.system.as_mut()?;
+        let token = system.token;
+        let (question, message) = system.protocol.ask_polkit(call);
+        self.send_bus(token, message);
+        Some(question)
+    }
+
     pub(super) fn expire_bus(&mut self) {
         if self
             .bus
@@ -327,6 +337,7 @@ impl Init {
             if let Some(system) = self.bus.system.take() {
                 for client in system.protocol.clients() {
                     self.manager.disconnect(client);
+                    self.file_calls.forget(client);
                 }
             }
         } else if !self.bus.peers.remove(&token) {
@@ -334,6 +345,7 @@ impl Init {
         }
         self.sources.remove(&token);
         self.manager.disconnect(token);
+        self.file_calls.forget(token);
         // Dropping the last reference can make a unit collectable.
         // Disconnect may itself be inside a broadcast.
         self.events.push_back(Event::Tick);
@@ -370,7 +382,14 @@ impl Init {
                 self.system_message(token, message, descriptors);
             }
         } else if let Some(call) = message.filter(|m| m.header.kind == Kind::MethodCall) {
-            self.bus_call(token, token, Some(0), pid, call, descriptors);
+            self.bus_call(Held {
+                token,
+                client: token,
+                uid: Some(0),
+                pid,
+                call,
+                descriptors,
+            });
         }
         // A reply or a signal may already have overflowed the peer's queue.
         let Some(Source::BusPeer(peer)) = self.sources.get_mut(&token) else {
@@ -420,7 +439,15 @@ impl Init {
                     pid,
                     message,
                     descriptors,
-                } => self.bus_call(token, client, uid, pid, message, descriptors),
+                } => self.bus_call(Held {
+                    token,
+                    client,
+                    uid,
+                    pid,
+                    call: message,
+                    descriptors,
+                }),
+                Delivery::Verdict { question, refusal } => self.polkit_says(question, refusal),
                 Delivery::Owner {
                     unit,
                     owner,
@@ -439,6 +466,7 @@ impl Init {
                 }
                 Delivery::Left(client) => {
                     self.manager.disconnect(client);
+                    self.file_calls.forget(client);
                     self.events.push_back(Event::Tick);
                 }
                 Delivery::Activate(name) => match self.manager.activation(token, &name) {
@@ -454,15 +482,21 @@ impl Init {
         }
     }
 
-    fn bus_call(
-        &mut self,
-        token: u64,
-        client: u64,
-        uid: Option<u32>,
-        pid: Pid,
-        call: Message,
-        descriptors: Vec<OwnedFd>,
-    ) {
+    /// Serves a call, or keeps it until the client's calls about unit files
+    /// have their answers.
+    pub(super) fn bus_call(&mut self, call: Held) {
+        let holds = self.file_calls.holds(&call);
+        if holds == Some(true) {
+            return self.file_calls.hold(call);
+        }
+        let Held {
+            token,
+            client,
+            uid,
+            pid,
+            call,
+            descriptors,
+        } = call;
         let descriptors = descriptors.into_iter().map(Rc::new).collect::<Vec<_>>();
         let caller = Caller {
             client,
@@ -500,6 +534,12 @@ impl Init {
             _ => None,
         };
         let wants_reply = call.header.flags & 1 == 0;
+        if holds.is_none() {
+            if wants_reply {
+                self.send_reply(token, destination, bus::busy(call.header.serial));
+            }
+            return;
+        }
         let event = match self.manager.dispatch(&call, &caller) {
             Dispatch::Reply(message) => {
                 if let Some(system) = self.bus.system.as_mut().filter(|s| s.token == token) {
@@ -512,6 +552,15 @@ impl Init {
                 return;
             }
             Dispatch::Event(event) => event,
+            Dispatch::Files(files) => {
+                let to = Return {
+                    token,
+                    client,
+                    destination,
+                    wanted: wants_reply,
+                };
+                return self.file_call(to, uid, files, &call);
+            }
         };
         if let Some(Source::BusPeer(peer)) = self.sources.get_mut(&token) {
             peer.pending = wants_reply.then_some(Pending::Call {
@@ -562,7 +611,12 @@ impl Init {
         }
     }
 
-    fn send_reply(&mut self, token: u64, destination: Option<String>, mut message: Message) {
+    pub(super) fn send_reply(
+        &mut self,
+        token: u64,
+        destination: Option<String>,
+        mut message: Message,
+    ) {
         if let Some(name) = destination {
             message = message.destination(&name);
         }

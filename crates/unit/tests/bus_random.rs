@@ -6,6 +6,7 @@
 
 mod common;
 
+use common::disk::Memory;
 use common::world::World;
 use dbus::Value::{Array, Bool, Bytes, ObjectPath, Struct, Variant, I32, U32, U64};
 use dbus::{field, Kind, Limits, Message, Signature, Value};
@@ -211,6 +212,12 @@ fn gen_text(rng: &mut Rng, max_len: usize) -> String {
     ];
     let len = rng.below(max_len + 1);
     (0..len).map(|_| *rng.pick(&pool)).collect()
+}
+
+fn gen_unit_names(rng: &mut Rng) -> Value {
+    let count = rng.below(3);
+    let names = (0..count).map(|_| Value::String(gen_unit_name(rng)));
+    Array("s".into(), names.collect())
 }
 
 fn gen_unit_name(rng: &mut Rng) -> String {
@@ -835,6 +842,18 @@ fn gen_member(rng: &mut Rng) -> String {
         "ListUnitsByPatterns",
         "ListUnitsByNames",
         "ListJobs",
+        "EnableUnitFiles",
+        "EnableUnitFilesWithFlags",
+        "DisableUnitFiles",
+        "DisableUnitFilesWithFlags",
+        "DisableUnitFilesWithFlagsAndInstallInfo",
+        "MaskUnitFiles",
+        "UnmaskUnitFiles",
+        "SetDefaultTarget",
+        "GetDefaultTarget",
+        "GetUnitFileState",
+        "ListUnitFiles",
+        "ListUnitFilesByPatterns",
         "Subscribe",
         "Unsubscribe",
         "Reload",
@@ -874,7 +893,22 @@ fn gen_args_for_member(rng: &mut Rng, member: &str, world: &World) -> Vec<Value>
         return (0..n).map(|_| gen_random_value(rng, 0)).collect();
     }
     match member {
-        "GetUnit" | "LoadUnit" | "RefUnit" | "UnrefUnit" | "ResetFailedUnit" => {
+        "EnableUnitFiles" | "MaskUnitFiles" => {
+            vec![gen_unit_names(rng), Bool(rng.bool()), Bool(rng.bool())]
+        }
+        "DisableUnitFiles" | "UnmaskUnitFiles" => vec![gen_unit_names(rng), Bool(rng.bool())],
+        "EnableUnitFilesWithFlags"
+        | "DisableUnitFilesWithFlags"
+        | "DisableUnitFilesWithFlagsAndInstallInfo" => {
+            vec![gen_unit_names(rng), U64(rng.below(9) as u64)]
+        }
+        "SetDefaultTarget" => vec![s(gen_unit_name(rng)), Bool(rng.bool())],
+        "ListUnitFilesByPatterns" => {
+            let states = [s(*rng.pick(&["enabled", "static", ""]))];
+            vec![Array("s".into(), states.into()), gen_unit_names(rng)]
+        }
+        "GetUnit" | "LoadUnit" | "RefUnit" | "UnrefUnit" | "ResetFailedUnit"
+        | "GetUnitFileState" => {
             vec![s(gen_unit_name(rng))]
         }
         "GetUnitByPID" => {
@@ -997,6 +1031,47 @@ fn gen_args_for_member(rng: &mut Rng, member: &str, world: &World) -> Vec<Value>
     }
 }
 
+/// Units that want links with odd names too.
+fn unit_files() -> Memory {
+    let odd = "Alias=../out.service %i.service a/b.service other.service\nWantedBy=%i ../x.target";
+    Memory::new(&[
+        (
+            "worker.service",
+            "[Install]\nWantedBy=base.target\nAlias=w.service",
+        ),
+        ("notify.service", &format!("[Install]\n{odd}")),
+        (
+            "tmpl@.service",
+            &format!("[Install]\nDefaultInstance=a\n{odd}"),
+        ),
+        (
+            "app.socket",
+            "[Install]\nWantedBy=sockets.target\nAlso=notify.service",
+        ),
+    ])
+}
+
+/// Whether the path is one of a link in a directory for units, or in a
+/// directory of such a link's target there.
+fn is_unit_link(path: &str) -> bool {
+    let tail = ["/etc", "/run"].iter().find_map(|root| {
+        let tail = path.strip_prefix(root)?;
+        tail.strip_prefix("/systemd/system/")
+            .or_else(|| tail.strip_prefix("/systemd/system.attached/"))
+    });
+    let Some(tail) = tail else {
+        return false;
+    };
+    let fine = |part: &str| !part.is_empty() && part != "." && part != "..";
+    match tail.split_once('/') {
+        Some((directory, name)) => {
+            let kind = [".wants", ".requires", ".upholds"];
+            kind.iter().any(|kind| directory.ends_with(kind)) && fine(name) && !name.contains('/')
+        }
+        None => fine(tail),
+    }
+}
+
 fn dispatch_and_check(
     seed: u64,
     world: &mut World,
@@ -1098,6 +1173,17 @@ fn dispatch_and_check(
             if empty {
                 replies.push(wire_roundtrip(seed, bus::reply(serial, Ok(None))));
             }
+        }
+        Dispatch::Files(files) => {
+            let disk = unit_files();
+            let answer = world.manager.work(&files, &disk);
+            for (link, _) in disk.links() {
+                assert!(
+                    is_unit_link(&link),
+                    "seed {seed}: disallowed link {link:?} from call {call:?}"
+                );
+            }
+            replies.push(wire_roundtrip(seed, answer.message));
         }
     }
     assert!(

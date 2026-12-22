@@ -189,7 +189,8 @@ impl World {
             Action::UnitNew(_)
             | Action::UnitRemoved(_)
             | Action::UnitChanged(_)
-            | Action::Reloading(_) => {}
+            | Action::Reloading(_)
+            | Action::UnitFilesChanged => {}
             Action::ReadMounts => return Some(Event::Mounts(self.table.whole())),
             Action::ManagedOomUpdate(unit) => {
                 if let Some(frame) = self.manager.managed_oom_update_message(unit) {

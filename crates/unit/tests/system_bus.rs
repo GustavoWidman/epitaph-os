@@ -317,6 +317,103 @@ fn a_reference_tracks_exit_properties_without_subscribe() {
     assert!(!bus.tracks(&world.manager, &change));
 }
 
+fn verdict(serial: u32, authorized: bool, challenge: bool) -> Message {
+    let details = Value::Array("{ss}".into(), vec![]);
+    let answer = vec![Value::Bool(authorized), Value::Bool(challenge), details];
+    Message::method_return(9, serial).body(vec![Value::Struct(answer)])
+}
+
+#[test]
+fn polkit_decides_about_unit_files_for_others_than_root() {
+    let mut bus = registered();
+    let mut mask = call(
+        ":1.7",
+        "MaskUnitFiles",
+        vec![
+            Value::Array("s".into(), vec![string("test.service")]),
+            Value::Bool(false),
+            Value::Bool(false),
+        ],
+    );
+    mask.header.flags |= 4;
+    let serial = {
+        let queries = receive(&mut bus, mask.clone());
+        let [Delivery::Send(query)] = queries.as_slice() else {
+            panic!()
+        };
+        query.header.serial
+    };
+    assert!(matches!(
+        receive(&mut bus, answer(serial, 1000)).as_slice(),
+        [Delivery::Call {
+            uid: Some(1000),
+            ..
+        }]
+    ));
+
+    let (question, asked) = bus.ask_polkit(&mask);
+    assert_eq!(asked.header.serial, question);
+    let service = "org.freedesktop.PolicyKit1";
+    assert_eq!(
+        asked.header.field(field::DESTINATION),
+        Some(&string(service))
+    );
+    let name = Value::Variant(Box::new(string(":1.7")));
+    let entry = Value::DictEntry(Box::new((string("name"), name)));
+    let subject = Value::Struct(vec![
+        string("system-bus-name"),
+        Value::Array("{sv}".into(), vec![entry]),
+    ]);
+    assert_eq!(asked.body[0], subject);
+    assert_eq!(
+        asked.body[1],
+        string("org.freedesktop.systemd1.manage-unit-files")
+    );
+    assert_eq!(asked.body[3], U32(1));
+    // A person may take longer than any reply of the driver.
+    assert_eq!(bus.deadline(), None);
+
+    let mut decide = |reply: &dyn Fn(u32) -> Message| {
+        let (question, _) = bus.ask_polkit(&mask);
+        let reply = from(":1.3", reply(question));
+        let mut deliveries = receive(&mut bus, reply);
+        let Some(Delivery::Verdict {
+            question: answered,
+            refusal,
+        }) = deliveries.pop()
+        else {
+            panic!()
+        };
+        assert_eq!(answered, question);
+        refusal.map(|(name, _)| name)
+    };
+    let denied = Some(Error::AccessDenied.name().to_string());
+    assert_eq!(decide(&|serial| verdict(serial, true, false)), None);
+    assert_eq!(decide(&|serial| verdict(serial, false, false)), denied);
+    let person = Error::InteractiveAuthorizationRequired.name().to_string();
+    assert_eq!(decide(&|serial| verdict(serial, false, true)), Some(person));
+    for (name, known) in [
+        ("org.freedesktop.DBus.Error.ServiceUnknown", true),
+        ("org.freedesktop.PolicyKit1.Error.Cancelled", true),
+        ("org.freedesktop.DBus.Error.NoReply", false),
+    ] {
+        let told = decide(&|serial| Message::error(9, serial, name));
+        assert_eq!(
+            told,
+            if known {
+                denied.clone()
+            } else {
+                Some(name.into())
+            }
+        );
+    }
+
+    // The answer about a sender that left is for nobody.
+    let (question, _) = bus.ask_polkit(&mask);
+    receive(&mut bus, left(":1.7"));
+    assert!(receive(&mut bus, from(":1.3", verdict(question, true, false))).is_empty());
+}
+
 #[test]
 fn signals_follow_subscribers_and_requesters() {
     let mut bus = registered();

@@ -137,7 +137,7 @@ impl<F: Files> Loader<F> {
     pub fn rescan(&mut self) {
         self.files.rescan();
         self.index = OnceCell::new();
-        self.forget_file_states();
+        self.reading += 1;
     }
 
     /// Reads the directories again if any of them has changed.

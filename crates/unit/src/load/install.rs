@@ -102,13 +102,6 @@ impl<F: Files> Loader<F> {
         })
     }
 
-    /// Has the `UnitFileState` and `UnitFilePreset` of every unit read again
-    /// when they are next asked for. Whoever changes the links or the presets
-    /// calls it.
-    pub fn forget_file_states(&mut self) {
-        self.reading += 1;
-    }
-
     fn current<'a>(&self, states: &'a FileStates) -> &'a FileStates {
         if states.reading.replace(self.reading) != self.reading {
             states.state.set(None);
