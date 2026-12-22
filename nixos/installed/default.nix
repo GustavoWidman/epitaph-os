@@ -14,6 +14,7 @@ let
     modules = [
       ../epitaph.nix
       ./unsupported.nix
+      (import ./restart.nix { inherit kernel; initrd = initramfs; })
       cfg.configuration
       inner
     ];
@@ -137,6 +138,7 @@ let
     done
   '';
 
+  kernel = "${cfg.package}/kernel.elf";
   initramfs = pkgs.runCommandLocal "epitaph-initramfs" {
     nativeBuildInputs = [ pkgs.buildPackages.python3 ];
   } ''
@@ -162,7 +164,7 @@ let
     ++ lib.optional (cfg.watchdog != null) "epitaph.watchdog=${toString cfg.watchdog}"
   );
   spec = pkgs.writeText "epitaph-boot.json" (builtins.toJSON {
-    kernel = "${cfg.package}/kernel.elf";
+    inherit kernel;
     loader = "${cfg.package}/loader.efi";
     initramfs = "${initramfs}";
     inherit options;

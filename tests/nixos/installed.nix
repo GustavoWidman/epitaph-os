@@ -58,6 +58,19 @@ let
     services.openssh.settings.PerSourcePenalties = false;
     services.nginx.enable = true;
     documentation.enable = false;
+    # The steps start it. The machine cannot build, so the generation is there.
+    system.autoUpgrade = {
+      enable = true;
+      allowReboot = true;
+      dates = "2100-01-01";
+    };
+    system.build.nixos-rebuild = lib.mkForce (pkgs.writeShellScriptBin "nixos-rebuild" ''
+      set -e
+      echo "$1" >> /run/upgraded
+      system=$(readlink "/var/lib/installed-test/systems/$(cat /run/upgrade)")
+      [ "$1" != boot ] || nix-env -p /nix/var/nix/profiles/system --set "$system"
+      "$system/bin/switch-to-configuration" "$1"
+    '');
     system.stateVersion = "26.05";
 
     systemd.services.installed-test = {
