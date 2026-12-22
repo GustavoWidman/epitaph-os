@@ -1,5 +1,11 @@
 //! Calendar expressions, the `OnCalendar=` of timers: `Mon..Fri 9:00`,
-//! `*-*-1 04:00:00`, `hourly`. Times are UTC.
+//! `*-*-1 04:00:00`, `hourly`, `12:00 Europe/Berlin`. Times are on the clocks
+//! of the machine's zone unless a zone follows them.
+
+use std::cmp::Ordering;
+use std::rc::Rc;
+
+use crate::zone::{month_length, Found, Reading, Zone, Zones, DAY};
 
 /// One field: every matching value is in one of the parts.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,13 +32,32 @@ impl Field {
         }])
     }
 
-    fn holds(&self, value: u32) -> bool {
-        self.0.is_empty()
-            || self.0.iter().any(|part| {
-                value >= part.from
-                    && part.to.is_none_or(|to| value <= to)
-                    && (value - part.from).is_multiple_of(part.step)
-            })
+    /// The first match from `from` on. Where there are only so many values,
+    /// the caller knows.
+    fn next(&self, from: i64) -> Option<i64> {
+        if self.0.is_empty() {
+            return Some(from);
+        }
+        let ranges = self
+            .0
+            .iter()
+            .map(|part| (part.from.into(), part.to.map(i64::from), part.step.into()));
+        first(ranges, from)
+    }
+
+    /// The same for days that count back from the end of a month. A
+    /// repetition goes on to that end.
+    fn next_from_end(&self, from: i64, length: i64) -> Option<i64> {
+        if self.0.is_empty() {
+            return Some(from);
+        }
+        let ranges = self.0.iter().map(|part| {
+            let [near, far] = [part.from, part.to.unwrap_or(part.from)].map(i64::from);
+            let to = part.to.map(|_| length + 1 - near);
+            (length + 1 - far, to, part.step.into())
+        });
+        // The first of a repetition can be before the month.
+        first(ranges, from).filter(|day| *day <= length)
     }
 
     /// `*`, or a list of values, ranges `a..b` and repetitions `a/n`.
@@ -72,6 +97,28 @@ impl Field {
     }
 }
 
+/// The lowest value from `from` on in ranges with a step.
+fn first(ranges: impl Iterator<Item = (i64, Option<i64>, i64)>, from: i64) -> Option<i64> {
+    ranges
+        .filter_map(|(start, end, step)| {
+            let steps = ((from - start).max(0) + step - 1) / step;
+            let value = start + steps * step;
+            end.is_none_or(|end| value <= end).then_some(value)
+        })
+        .min()
+}
+
+/// Whose clocks a calendar goes by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Clocks {
+    Local,
+    /// The machine's on summer or on standard time only, as after `CEST`.
+    LocalIn {
+        summer: bool,
+    },
+    Of(Rc<Zone>),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Calendar {
     /// Bit 0 for Monday; every bit for any day.
@@ -84,15 +131,62 @@ pub struct Calendar {
     hour: Field,
     minute: Field,
     second: Field,
+    clocks: Clocks,
 }
 
-const DAY: i64 = 86_400;
-/// How far ahead a match is looked for. A leap day recurs within it.
-const HORIZON_DAYS: i64 = 366 * 9;
+const LAST_YEAR: u32 = 2199;
+
+/// The units of a time from the year down. The next match is found for one
+/// after the other, and starts the ones below it again.
+#[derive(Clone, Copy)]
+enum Unit {
+    Year,
+    Month,
+    Day,
+    Hour,
+    Minute,
+    Second,
+}
+
+impl Unit {
+    const ALL: [Unit; 6] = [
+        Unit::Year,
+        Unit::Month,
+        Unit::Day,
+        Unit::Hour,
+        Unit::Minute,
+        Unit::Second,
+    ];
+
+    fn of(self, reading: &mut Reading) -> &mut i64 {
+        match self {
+            Unit::Year => &mut reading.year,
+            Unit::Month => &mut reading.month,
+            Unit::Day => &mut reading.day,
+            Unit::Hour => &mut reading.hour,
+            Unit::Minute => &mut reading.minute,
+            Unit::Second => &mut reading.second,
+        }
+    }
+
+    /// Sets what is below the unit to its first value.
+    fn start(self, reading: &mut Reading) {
+        for unit in &Unit::ALL[self as usize + 1..] {
+            *unit.of(reading) = i64::from(matches!(unit, Unit::Month | Unit::Day));
+        }
+    }
+
+    /// The largest unit in which two readings differ.
+    fn of_difference(mut a: Reading, mut b: Reading) -> Option<Unit> {
+        Unit::ALL
+            .into_iter()
+            .find(|unit| unit.of(&mut a) != unit.of(&mut b))
+    }
+}
 
 impl Calendar {
-    pub fn parse(text: &str) -> Option<Calendar> {
-        let text = text.trim();
+    pub fn parse(text: &str, zones: &Zones) -> Option<Calendar> {
+        let (text, clocks) = clocks(text.trim(), zones);
         let full = match text.to_ascii_lowercase().as_str() {
             "minutely" => "*-*-* *:*:00",
             "hourly" => "*-*-* *:00:00",
@@ -115,6 +209,7 @@ impl Calendar {
             hour: Field::only(0),
             minute: Field::only(0),
             second: Field::only(0),
+            clocks,
         };
         let mut words = full.split_whitespace().peekable();
         words.peek()?;
@@ -122,9 +217,7 @@ impl Calendar {
             calendar.weekdays = weekdays(words.next()?)?;
         }
         if words.peek().is_some_and(|word| !word.contains(':')) {
-            if let Some(date) = words.next_if(|word| *word != "UTC") {
-                calendar.date(date)?;
-            }
+            calendar.date(words.next()?)?;
         }
         if let Some(time) = words.next_if(|word| word.contains(':')) {
             let mut fields = time.split(':');
@@ -136,10 +229,7 @@ impl Calendar {
             };
             fields.next().is_none().then_some(())?;
         }
-        match words.next() {
-            None | Some("UTC") => words.next().is_none().then_some(calendar),
-            Some(_) => None,
-        }
+        words.next().is_none().then_some(calendar)
     }
 
     fn date(&mut self, text: &str) -> Option<()> {
@@ -153,7 +243,7 @@ impl Calendar {
         self.day = Field::parse(day, 1, 31)?;
         let month = match rest.rsplit_once('-') {
             Some((year, month)) => {
-                self.year = Field::parse(year, 1970, 2199)?;
+                self.year = Field::parse(year, 1970, LAST_YEAR)?;
                 month
             }
             None => rest,
@@ -162,59 +252,172 @@ impl Calendar {
         Some(())
     }
 
-    /// The first matching second after `after`, both since the epoch.
-    pub fn next(&self, after: i64) -> Option<i64> {
-        let start = after + 1;
-        let today = start.div_euclid(DAY);
-        for day in today..today + HORIZON_DAYS {
-            if !self.holds_day(day) {
+    /// The first matching second after `after`, both since the epoch. `local`
+    /// is the zone of the machine.
+    ///
+    /// The times that clocks skip when they are put forward do not come that
+    /// day. Those that they show twice when they are put back come once.
+    pub fn next(&self, after: i64, local: &Zone) -> Option<i64> {
+        // A step gets to another year, month or day, or past a change of the
+        // clocks. What takes more never comes.
+        const STEPS: usize = 1000;
+        let (zone, wanted) = match &self.clocks {
+            Clocks::Local => (local, None),
+            Clocks::LocalIn { summer } => (local, Some(*summer)),
+            Clocks::Of(zone) => (&**zone, None),
+        };
+        let start = zone.reading(after);
+        let mut search = Search {
+            zone,
+            now: start,
+            is_over: true,
+            summer: Some(zone.at(after).summer),
+            offset: zone.at(after).offset,
+        };
+        let mut goes_back = false;
+        for _ in 0..STEPS {
+            let found = search.find();
+            search.now = found.reading;
+            search.summer = if goes_back {
+                Some(found.summer)
+            } else {
+                wanted
+            };
+            if !self.step(&mut search)? {
                 continue;
             }
-            let from = if day == today {
-                start.rem_euclid(DAY)
-            } else {
-                0
+            if search.now > start {
+                return Some(search.find().instant);
+            }
+            // The match is on clocks that were put back since. From here on
+            // the search stays on the new ones.
+            goes_back = true;
+            search.now.hour += 1;
+        }
+        None
+    }
+
+    /// Goes on to the next value of each unit. Returns whether all of them
+    /// match, and nothing if there is no match any more.
+    fn step(&self, search: &mut Search<'_>) -> Option<bool> {
+        for unit in Unit::ALL {
+            let now = search.now;
+            let from = match unit {
+                Unit::Second => now.second + i64::from(search.is_over),
+                _ => *unit.of(&mut search.now),
             };
-            if let Some(second) = self.next_in_day(from as u32) {
-                return Some(day * DAY + i64::from(second));
+            let Some(next) = self.next_in(unit, from, &now) else {
+                search.carry(unit)?;
+                return Some(false);
+            };
+            if next != *unit.of(&mut search.now) {
+                *unit.of(&mut search.now) = next;
+                search.start(unit);
+            }
+            if search.now.year > i64::from(LAST_YEAR) {
+                return None;
+            }
+            let found = search.find();
+            match found.reading.cmp(&search.now) {
+                Ordering::Equal => {}
+                Ordering::Less => {
+                    search.carry(unit)?;
+                    return Some(false);
+                }
+                // The clocks are not on the kind of time that `CEST` or `CET`
+                // asks for. As with systemd that ends the calendar.
+                Ordering::Greater if matches!(unit, Unit::Year) => return None,
+                // There is no such day in the month or no such time that day.
+                Ordering::Greater => {
+                    let above = Unit::of_difference(found.reading, search.now)?;
+                    search.now = found.reading;
+                    search.summer = Some(found.summer);
+                    search.start(above);
+                    return Some(false);
+                }
+            }
+            if matches!(unit, Unit::Day) && !self.holds_weekday(&search.now) {
+                search.carry(Unit::Hour)?;
+                return Some(false);
             }
         }
-        None
+        Some(true)
     }
 
-    fn holds_day(&self, days: i64) -> bool {
-        let (year, month, day) = civil(days);
-        // The epoch was a Thursday.
-        let weekday = (days + 3).rem_euclid(7);
-        let day = if self.from_end {
-            month_length(year, month) - day + 1
-        } else {
-            day
+    /// The first match of one unit from `from` on.
+    fn next_in(&self, unit: Unit, from: i64, now: &Reading) -> Option<i64> {
+        let field = match unit {
+            Unit::Year => &self.year,
+            Unit::Month => &self.month,
+            Unit::Day if self.from_end => {
+                let length = month_length(now.year, now.month as u32);
+                return self.day.next_from_end(from, length.into());
+            }
+            Unit::Day => &self.day,
+            Unit::Hour => &self.hour,
+            Unit::Minute => &self.minute,
+            Unit::Second => &self.second,
         };
-        self.weekdays >> weekday & 1 == 1
-            && self.year.holds(year as u32)
-            && self.month.holds(month)
-            && self.day.holds(day)
+        field.next(from)
     }
 
-    fn next_in_day(&self, from: u32) -> Option<u32> {
-        for hour in (from / 3600..24).filter(|hour| self.hour.holds(*hour)) {
-            for minute in (0..60).filter(|minute| self.minute.holds(*minute)) {
-                let start = hour * 3600 + minute * 60;
-                if start + 59 < from {
-                    continue;
-                }
-                let found = (0..60)
-                    .filter(|second| self.second.holds(*second))
-                    .map(|second| start + second)
-                    .find(|time| *time >= from);
-                if found.is_some() {
-                    return found;
-                }
-            }
-        }
-        None
+    fn holds_weekday(&self, now: &Reading) -> bool {
+        // The epoch was a Thursday.
+        let weekday = (now.seconds().div_euclid(DAY) + 3).rem_euclid(7);
+        self.weekdays >> weekday & 1 == 1
     }
+}
+
+/// Where the search for the next match is.
+struct Search<'a> {
+    zone: &'a Zone,
+    now: Reading,
+    /// Whether the second of `now` has begun already.
+    is_over: bool,
+    /// The kind of time that `now` is to be on.
+    summer: Option<bool>,
+    /// The offset of the clocks where the search has been last.
+    offset: i64,
+}
+
+impl Search<'_> {
+    fn find(&mut self) -> Found {
+        self.zone.find(&self.now, self.summer, &mut self.offset)
+    }
+
+    fn start(&mut self, unit: Unit) {
+        unit.start(&mut self.now);
+        self.is_over = false;
+    }
+
+    /// Goes to the next value of the unit above, if there is one.
+    fn carry(&mut self, unit: Unit) -> Option<()> {
+        let above = Unit::ALL[(unit as usize).checked_sub(1)?];
+        *above.of(&mut self.now) += 1;
+        self.start(above);
+        Some(())
+    }
+}
+
+/// Splits off the zone that ends an expression.
+fn clocks<'a>(text: &'a str, zones: &Zones) -> (&'a str, Clocks) {
+    let Some((rest, last)) = text.rsplit_once(char::is_whitespace) else {
+        return (text, Clocks::Local);
+    };
+    let clocks = if last.eq_ignore_ascii_case("UTC") {
+        Clocks::Of(Rc::new(Zone::utc()))
+    } else {
+        let is_last = |name: Option<&str>| name.is_some_and(|it| it.eq_ignore_ascii_case(last));
+        match zones.local().names().map(is_last) {
+            [true, _] => Clocks::LocalIn { summer: false },
+            [_, true] => Clocks::LocalIn { summer: true },
+            _ => match zones.named(last) {
+                Some(zone) => Clocks::Of(Rc::new(zone)),
+                None => return (text, Clocks::Local),
+            },
+        }
+    };
+    (rest.trim_end(), clocks)
 }
 
 fn weekdays(text: &str) -> Option<u8> {
@@ -240,44 +443,4 @@ fn weekdays(text: &str) -> Option<u8> {
         }
     }
     Some(set)
-}
-
-/// The date of a day counted from the epoch.
-pub fn civil(days: i64) -> (i64, u32, u32) {
-    // Years start in March here, so that a leap day ends one.
-    let shifted = days + 719_468;
-    let era = shifted.div_euclid(146_097);
-    let of_era = shifted.rem_euclid(146_097);
-    let year_of_era = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
-    let of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let shifted_month = (5 * of_year + 2) / 153;
-    let day = of_year - (153 * shifted_month + 2) / 5 + 1;
-    let month = if shifted_month < 10 {
-        shifted_month + 3
-    } else {
-        shifted_month - 9
-    };
-    let year = year_of_era + era * 400 + i64::from(month <= 2);
-    (year, month as u32, day as u32)
-}
-
-fn month_length(year: i64, month: u32) -> u32 {
-    match month {
-        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    }
-}
-
-/// `2026-12-15 04:55:28 UTC` for a second since the epoch.
-pub fn timestamp(seconds: i64) -> String {
-    let (year, month, day) = civil(seconds.div_euclid(DAY));
-    let time = seconds.rem_euclid(DAY);
-    format!(
-        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
-        time / 3600,
-        time / 60 % 60,
-        time % 60
-    )
 }

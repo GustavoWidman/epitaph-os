@@ -405,6 +405,8 @@ pub enum Event {
     Udev(BTreeMap<Name, Device>),
     /// Nothing but time passed.
     Tick,
+    /// `/etc/localtime` may be another zone.
+    Zone,
     /// A request for jobs. [`Action::Finished`] with the same `client`
     /// follows unless it could not be planned.
     Request {
@@ -893,6 +895,7 @@ impl<F: Files> Manager<F> {
             } => self.service_bus_name(unit, owner, from_signal),
             Event::BusNamePid { unit, pid } => self.service_bus_pid(unit, pid),
             Event::PidFile { unit, pid } => self.service_pid_file(unit, pid),
+            Event::Zone => self.zone_changed(),
             Event::Mounts(mounts) => self.mounts_changed(&mounts),
             Event::Swaps(swaps) => self.swaps_changed(swaps),
         }
@@ -1143,6 +1146,7 @@ impl<F: Files> Manager<F> {
 
     /// Reads every unit's files again, keeping where each unit stands.
     fn reload_files(&mut self) {
+        self.zone_changed();
         self.loader.rescan();
         let mut limits = Vec::new();
         let mut managed_oom = Vec::new();

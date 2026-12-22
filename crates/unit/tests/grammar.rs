@@ -11,6 +11,7 @@ use unit::name::{escape, escape_path, unescape, unescape_path, Kind, Name};
 use unit::specifier::{Context, Error};
 use unit::value::{self, span, Exit, ExitSet, DAY, HOUR, INFINITY, MINUTE, MSEC, SEC};
 use unit::words::{self, Environment};
+use unit::zone::{Zone, Zones};
 
 #[test]
 fn files_have_sections_continuations_and_comments() {
@@ -393,7 +394,7 @@ fn exit_statuses_by_number_and_name() {
 /// Days since the epoch of a date, the slow way.
 fn at(year: i64, month: u32, day: u32, time: i64) -> i64 {
     let days = (0..80_000)
-        .find(|days| unit::calendar::civil(*days) == (year, month, day))
+        .find(|days| unit::zone::civil(*days) == (year, month, day))
         .expect("a date");
     days * 86_400 + time
 }
@@ -402,7 +403,9 @@ fn at(year: i64, month: u32, day: u32, time: i64) -> i64 {
 fn calendar_expressions() {
     // From Tuesday 2026-12-15 10:20:30.
     let now = at(2026, 12, 15, 37_230);
-    assert_eq!(unit::calendar::timestamp(now), "2026-12-15 10:20:30 UTC");
+    let zone = Zone::utc();
+    let zones = Zones::default();
+    assert_eq!(zone.timestamp(now), "2026-12-15 10:20:30 UTC");
     for (text, expected) in [
         ("minutely", at(2026, 12, 15, 37_260)),
         ("hourly", at(2026, 12, 15, 39_600)),
@@ -432,14 +435,14 @@ fn calendar_expressions() {
         ("*:0/15", at(2026, 12, 15, 37_800)),
         ("*-*-* 00:00:00 UTC", at(2026, 12, 16, 0)),
     ] {
-        let next = Calendar::parse(text)
+        let next = Calendar::parse(text, &zones)
             .unwrap_or_else(|| panic!("{text}"))
-            .next(now);
-        let shown = next.map(unit::calendar::timestamp);
-        assert_eq!(shown, Some(unit::calendar::timestamp(expected)), "{text}");
+            .next(now, &zone);
+        let shown = next.map(|at| zone.timestamp(at));
+        assert_eq!(shown, Some(zone.timestamp(expected)), "{text}");
     }
     assert_eq!(
-        Calendar::parse("2003-03-05").map(|it| it.next(now)),
+        Calendar::parse("2003-03-05", &zones).map(|it| it.next(now, &zone)),
         Some(None)
     );
     for text in [
@@ -451,6 +454,6 @@ fn calendar_expressions() {
         "*-*-* 1:2:3:4",
         "daily x",
     ] {
-        assert_eq!(Calendar::parse(text), None, "{text}");
+        assert_eq!(Calendar::parse(text, &zones), None, "{text}");
     }
 }

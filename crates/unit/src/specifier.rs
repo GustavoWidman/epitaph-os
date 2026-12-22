@@ -1,6 +1,7 @@
 //! The `%` specifiers of unit files.
 
 use crate::name::{unescape, unescape_path, Name};
+use crate::zone::Zones;
 
 /// The calling user's identity and XDG directories for user tmpfiles.
 pub struct User {
@@ -55,6 +56,7 @@ pub struct Host {
     pub tasks: u64,
     /// `/etc/os-release`, for `%A`, `%B`, `%M`, `%o`, `%w` and `%W`.
     pub os_release: Vec<(String, String)>,
+    pub zones: Zones,
 }
 
 impl Host {

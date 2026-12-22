@@ -486,7 +486,7 @@ impl Query {
                 manager
                     .summary(View::Show)
                     .iter()
-                    .map(Property::text)
+                    .map(|property| property.text(manager.zone()))
                     .collect(),
             );
         }
@@ -494,7 +494,7 @@ impl Query {
             let mut block = manager.properties(unit);
             let name = manager.name_of(unit);
             if name.kind() == Kind::Service {
-                block.push(Property::stored(system.stored(name)).text());
+                block.push(Property::stored(system.stored(name)).text(manager.zone()));
             }
             if matches!(
                 name.kind(),
@@ -502,7 +502,7 @@ impl Query {
             ) {
                 for (name, value) in system.usage(name).properties() {
                     block.push(match value {
-                        Some(value) => Property { name, value }.text(),
+                        Some(value) => Property { name, value }.text(manager.zone()),
                         None => (name, "[not set]".into()),
                     });
                 }
@@ -670,7 +670,9 @@ impl Query {
     fn status<F: Files>(&self, manager: &mut Manager<F>, system: &dyn System) -> Reply {
         let mut reply = Reply::default();
         if self.patterns.is_empty() {
-            let [state, failed, units, jobs] = manager.summary(View::Show).map(|p| p.text().1);
+            let [state, failed, units, jobs] = manager
+                .summary(View::Show)
+                .map(|p| p.text(manager.zone()).1);
             let _ = write!(
                 reply.out,
                 "● {}\n    State: {}\n    Units: {} loaded\n     Jobs: {} queued\n   Failed: {} units\n",
@@ -716,7 +718,12 @@ impl Query {
             .map(|p| (p.name, p))
             .collect();
         let value = |name: &str| properties.get(name).map(|p| &p.value);
-        let property = |name: &str| properties.get(name).map(|p| p.text().1).unwrap_or_default();
+        let property = |name: &str| {
+            properties
+                .get(name)
+                .map(|p| p.text(manager.zone()).1)
+                .unwrap_or_default()
+        };
         let _ = write!(out, "{} {}", dot(info.active), info.name);
         if !info.description.is_empty() && info.description != info.name.as_str() {
             let _ = write!(out, " - {}", info.description);

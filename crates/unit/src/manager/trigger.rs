@@ -198,6 +198,21 @@ impl<F: Files> Manager<F> {
         self.changed(unit, Active::Active, true);
     }
 
+    /// Calendar timers go by the clocks of the machine's zone.
+    pub(super) fn zone_changed(&mut self) {
+        if !self.loader.refresh_zone() {
+            return;
+        }
+        for unit in 0..self.units.len() {
+            let is_waiting = |state: &TimerState| {
+                state.up && !state.running && !state.waiting_for_stamp && state.realtime.is_some()
+            };
+            if matches!(&self.units[unit].state, State::Timer(state) if is_waiting(state)) {
+                self.set_timer(unit);
+            }
+        }
+    }
+
     /// Works out when the timer is due next.
     fn set_timer(&mut self, unit: UnitId) {
         let timer = self.timer(unit);
@@ -244,10 +259,11 @@ impl<F: Files> Manager<F> {
             monotonic = Some(monotonic.map_or(at, |other| other.min(at)));
         }
         let after = (state.calendar_base() / SEC) as i64;
+        let zone = self.loader.host().zones.local();
         let realtime = timer
             .calendar
             .iter()
-            .filter_map(|calendar| calendar.next(after))
+            .filter_map(|calendar| calendar.next(after, zone))
             .map(|seconds| seconds as Usec * SEC)
             .min();
         // A persistent timer catching up on a missed event spreads the

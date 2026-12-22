@@ -122,5 +122,6 @@ pub fn host() -> Host {
         ]
         .map(|(key, value)| (key.to_string(), value.to_string()))
         .to_vec(),
+        ..Host::default()
     }
 }

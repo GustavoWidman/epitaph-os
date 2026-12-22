@@ -1,7 +1,13 @@
 //! Settings specific to units that activate services and to mounts.
 use super::*;
+use crate::zone::Zones;
 
-pub(super) fn setting(kind: Kind, key: &str, value: &Value) -> Result<Option<String>, Failure> {
+pub(super) fn setting(
+    kind: Kind,
+    key: &str,
+    value: &Value,
+    zones: &Zones,
+) -> Result<Option<String>, Failure> {
     let line = match (kind, key) {
         (Kind::Timer, "AccuracyUSec" | "RandomizedDelayUSec")
         | (Kind::Path | Kind::Socket, "TriggerLimitIntervalUSec")
@@ -41,11 +47,11 @@ pub(super) fn setting(kind: Kind, key: &str, value: &Value) -> Result<Option<Str
                 if base != "OnCalendar" {
                     return Err(bad(format!("Invalid timer base: {base}")));
                 }
-                lines.push(calendar(spec)?)
+                lines.push(calendar(spec, zones)?)
             }
             lines_or_reset("OnCalendar", lines)
         }
-        (Kind::Timer, "OnCalendar") => calendar(string(value)?)?,
+        (Kind::Timer, "OnCalendar") => calendar(string(value)?, zones)?,
         (Kind::Path, "Paths") => {
             let mut lines = Vec::new();
             for (watch, path) in pairs(value)? {
@@ -138,8 +144,8 @@ fn timer(key: &str, value: &Value) -> Result<String, Failure> {
     Ok(format!("{key}={}", precise_span(*n)))
 }
 
-fn calendar(spec: &str) -> Result<String, Failure> {
-    crate::calendar::Calendar::parse(spec).ok_or_else(|| bad("Invalid calendar spec"))?;
+fn calendar(spec: &str, zones: &Zones) -> Result<String, Failure> {
+    crate::calendar::Calendar::parse(spec, zones).ok_or_else(|| bad("Invalid calendar spec"))?;
     Ok(format!("OnCalendar={}", literal(spec)?))
 }
 

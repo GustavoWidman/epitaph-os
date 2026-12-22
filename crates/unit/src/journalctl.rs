@@ -211,7 +211,7 @@ fn after_cursor(text: &str, boot_id: &str) -> Option<u64> {
     })
 }
 
-/// Wall time in microseconds. As with calendar timers the date is in UTC.
+/// Wall time in microseconds. The date is in UTC.
 fn since(text: &str, now: Usec) -> Option<Usec> {
     if text == "now" {
         return Some(now);
@@ -232,14 +232,10 @@ fn since(text: &str, now: Usec) -> Option<Usec> {
     {
         return None;
     }
-    // Invert civil(), counting leap days at the end of a March-based year.
-    let y = year - u64::from(month <= 2);
-    let days = y * 365 + y / 4 - y / 100 + y / 400 + (153 * ((month + 9) % 12) + 2) / 5 + day
-        - 1
-        - 719_468;
-    if crate::calendar::civil(days as i64) != (year as i64, month as u32, day as u32) {
+    if day > u64::from(crate::zone::month_length(year as i64, month as u32)) {
         return None;
     }
+    let days = crate::zone::days(year as i64, month as u32, day as u32) as u64;
     let mut fields = time.split(':');
     let hour = fields.next()?.parse::<u64>().ok()?;
     let minute = fields.next()?.parse::<u64>().ok()?;
