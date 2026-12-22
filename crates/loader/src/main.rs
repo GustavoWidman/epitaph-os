@@ -9,8 +9,6 @@ mod boot;
 mod elf;
 #[cfg(target_os = "uefi")]
 mod paging;
-#[cfg(target_os = "uefi")]
-mod serial;
 
 #[cfg(target_os = "uefi")]
 use uefi::{entry, println, Status};
@@ -19,7 +17,6 @@ use uefi::{entry, println, Status};
 #[entry]
 fn main() -> Status {
     println!("Epitaph loader hello from UEFI");
-    serial::write_str(serial::HELLO_MESSAGE);
 
     match boot::boot() {
         Ok(never) => match never {},
