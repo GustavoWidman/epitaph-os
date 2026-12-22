@@ -6,7 +6,7 @@ use core::convert::Infallible;
 use core::slice;
 
 use epitaph_boot::{
-    BootInfo, BOOT_INFO_VERSION, MEMORY_TYPE_BOOT_DATA, MEMORY_TYPE_INITRD,
+    BootInfo, BOOT_INFO_VERSION, COMMAND_LINE_MAX, MEMORY_TYPE_BOOT_DATA, MEMORY_TYPE_INITRD,
     MEMORY_TYPE_KERNEL_IMAGE, PHYS_OFFSET, SEED_MAX,
 };
 use uefi::boot::{self, AllocateType, MemoryType};
@@ -14,8 +14,7 @@ use uefi::mem::memory_map::{MemoryMap as _, MemoryMapMut as _};
 use uefi::proto::loaded_image::LoadedImage;
 use uefi::proto::media::file::{File, FileAttribute, FileInfo, FileMode, RegularFile};
 use uefi::table::cfg::{ACPI2_GUID, ACPI_GUID};
-use uefi::CStr16;
-use uefi::Status;
+use uefi::{println, CStr16, Status};
 
 use crate::{
     arch,
@@ -34,10 +33,13 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
     // SAFETY: that part of the page is this array's alone.
     let seed_len = seed::gather(unsafe { &mut *(seed_phys as *mut [u8; SEED_MAX]) });
     let cmdline_phys = seed_phys + SEED_MAX as u64;
-    let cmdline_room = (boot_info_page + PAGE_SIZE - cmdline_phys) as usize;
-    // SAFETY: the rest of the page is this slice's alone.
-    let cmdline = unsafe { slice::from_raw_parts_mut(cmdline_phys as *mut u8, cmdline_room) };
-    let cmdline_len = read_command_line(cmdline);
+    const {
+        let used = size_of::<BootInfo>() + SEED_MAX + COMMAND_LINE_MAX;
+        assert!(used <= PAGE_SIZE as usize);
+    }
+    // SAFETY: that part of the page is this slice's alone.
+    let cmdline = unsafe { slice::from_raw_parts_mut(cmdline_phys as *mut u8, COMMAND_LINE_MAX) };
+    let cmdline_len = read_command_line(cmdline)?;
     let options = &cmdline[..cmdline_len];
 
     let mut path = [0; PATH_MAX];
@@ -104,25 +106,20 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
     )
 }
 
-/// Copies the `options` of the boot entry to `buffer` as ASCII, `?` for
-/// what is not, cut to what fits, and returns their length: 0 if there are
-/// none.
-fn read_command_line(buffer: &mut [u8]) -> usize {
+/// Copies the `options` of the boot entry to `buffer` and returns their
+/// length: 0 if there are none. Fails if they do not fit.
+fn read_command_line(buffer: &mut [u8]) -> Result<usize, Status> {
     let Ok(image) = boot::open_protocol_exclusive::<LoadedImage>(boot::image_handle()) else {
-        return 0;
+        return Ok(0);
     };
     let Ok(options) = image.load_options_as_cstr16() else {
-        return 0;
+        return Ok(0);
     };
-    let mut len = 0;
-    for (byte, &option) in buffer.iter_mut().zip(options.to_u16_slice()) {
-        let ascii = u8::try_from(option).ok();
-        *byte = ascii
-            .filter(|byte| (b' '..=b'~').contains(byte))
-            .unwrap_or(b'?');
-        len += 1;
-    }
-    len
+    let room = buffer.len();
+    epitaph_boot::command_line(options.to_u16_slice(), buffer).ok_or_else(|| {
+        println!("the options of the boot entry are longer than {room} characters");
+        Status::BAD_BUFFER_SIZE
+    })
 }
 
 /// Opens a file of the boot volume and tells its length, or `None` when the

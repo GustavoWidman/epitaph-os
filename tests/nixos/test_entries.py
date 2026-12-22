@@ -38,7 +38,7 @@ class Machine(entries.Machine):
     def free(self):
         return self.room
 
-    def generation(self, name, kernel="kernel", epitaph=True):
+    def generation(self, name, kernel="kernel", epitaph=True, options=""):
         """A system as NixOS installs it, with its entry on the ESP."""
         system = f"/nix/store/{name}"
         directory = self.path(system)
@@ -49,7 +49,7 @@ class Machine(entries.Machine):
         boot |= {"kernel": f"{system}/linux", "initrd": f"{system}/initrd"}
         (directory / "boot.json").write_text(json.dumps({"org.nixos.bootspec.v1": boot}))
         if epitaph:
-            spec = {"options": f"root=/dev/vda2 epitaph.system={system}"}
+            spec = {"options": f"root=/dev/vda2 epitaph.system={system}{options}"}
             for kind, data in [("kernel", kernel), ("loader", "l"), ("initramfs", "i")]:
                 (directory / kind).write_text(data)
                 spec[kind] = f"{system}/{kind}"
@@ -409,6 +409,30 @@ class Entries(unittest.TestCase):
                 self.assertEqual(path.read_bytes(), text)
                 self.assertEqual(machine.start(), entry)
                 self.assertNixos(machine.start(), "one")
+
+    def test_a_command_line_that_the_loader_refuses(self):
+        def longest(machine):
+            lines = [p.read_text().split("\noptions ")[1] for p in machine.entries.glob("epitaph-*")]
+            return max(len(line.removesuffix("\n")) for line in lines)
+
+        machine = self.machine
+        self.proven()
+        room = entries.COMMAND_LINE_MAX - longest(machine) - 1
+        machine.switch(machine.generation("two", options=" " + "x" * room))
+        self.assertEqual(longest(machine), entries.COMMAND_LINE_MAX)
+        long = machine.generation("six", options=" " + "x" * (room + 1))
+        machine.nixos(long)
+
+        def esp():
+            return {p: p.read_bytes() for p in machine.esp.rglob("*") if p.is_file()}
+
+        before = esp()
+        with self.assertRaisesRegex(entries.Problem, " 1 characters too long"):
+            entries.install(machine, long)
+        self.assertEqual(esp(), before)
+        # It stays in the menu of NixOS, and keeps no other from its entry.
+        machine.switch("/nix/store/two")
+        self.assertEqual(len(list(machine.entries.glob("epitaph-*"))), 2)
 
     def test_a_damaged_entry_is_written_again(self):
         machine = self.machine

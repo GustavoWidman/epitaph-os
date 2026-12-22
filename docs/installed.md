@@ -59,7 +59,7 @@ A generation with another release of Epitaph waits for the next start. The switc
 
 ## Boot entries
 
-After NixOS writes its entries, `nixos/installed/entries.py` gives each generation that has a half for Epitaph an entry of its own. Entries and files go once no generation names them. The kernel, the loader and the initramfs are in `/EFI/epitaph`, named by their contents, so that generations share them. Each of the files is written beside its final name, synced and renamed. Before a copy the script checks that the ESP has room for it and for a kernel and an initrd of NixOS as large as those of the generation, with 1 MiB to spare, so that the next `nixos-rebuild` does not find a full ESP. If it has none for the new generation, the switch fails and the machine starts NixOS.
+After NixOS writes its entries, `nixos/installed/entries.py` gives each generation that has a half for Epitaph an entry of its own. Entries and files go once no generation names them. The kernel, the loader and the initramfs are in `/EFI/epitaph`, named by their contents, so that generations share them. Each of the files is written beside its final name, synced and renamed. Before a copy the script checks that the ESP has room for it and for a kernel and an initrd of NixOS as large as those of the generation, with 1 MiB to spare, so that the next `nixos-rebuild` does not find a full ESP. If it has none for the new generation, the switch fails and the machine starts NixOS. The same goes for a kernel's command line of more than 3872 characters, which [the loader refuses](boot.md).
 
 ### The count
 
