@@ -450,6 +450,59 @@ pub fn eventually_or(what: &str, mut done: impl FnMut() -> bool, state: impl FnO
     }
 }
 
+/// What a receive got.
+pub struct Got {
+    pub length: usize,
+    pub from: Option<SocketAddr>,
+    pub flags: i32,
+    /// The control messages that came with it, by level and type.
+    pub controls: Vec<((i32, i32), Vec<u8>)>,
+}
+
+impl Got {
+    /// The control message of `level` and `kind`, if there is one.
+    pub fn told(&self, level: i32, kind: i32) -> Option<&[u8]> {
+        let of_kind = |(which, _): &&(_, _)| *which == (level, kind);
+        let found = self.controls.iter().find(of_kind);
+        found.map(|(_, data)| &data[..])
+    }
+}
+
+/// Receives a message into `data`, as `flags` ask.
+pub fn read_message(socket: &impl AsRawFd, data: &mut [u8], flags: i32) -> std::io::Result<Got> {
+    let mut vector = Iovec {
+        base: data.as_mut_ptr().cast(),
+        len: data.len(),
+    };
+    let mut from = Addr::empty();
+    let mut control = [0u64; 64];
+    let mut header = MsgHdr::new(&mut vector, Some(&mut from));
+    header.control = control.as_mut_ptr().cast::<c_void>();
+    header.controllen = 512;
+    // SAFETY: the header names buffers of the lengths it gives.
+    let received = unsafe { net::raw::recvmsg(socket.as_raw_fd(), &mut header, flags) };
+    if received < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    from.len = header.namelen;
+    let bytes: Vec<u8> = control.iter().flat_map(|word| word.to_ne_bytes()).collect();
+    let word = |at: usize| i32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap());
+    let mut controls = Vec::new();
+    let mut at = 0;
+    while at < header.controllen as usize {
+        let length = word(at) as usize;
+        let data = bytes[at + 16..at + length].to_vec();
+        controls.push(((word(at + 8), word(at + 12)), data));
+        at += length.next_multiple_of(8);
+    }
+    Ok(Got {
+        length: received as usize,
+        from: from.get(),
+        flags: header.flags,
+        controls,
+    })
+}
+
 /// Receives a datagram into `data`, and returns its length, the control
 /// message of `level` and `kind` that comes with it, and who sent it.
 pub fn told(
@@ -458,30 +511,15 @@ pub fn told(
     level: i32,
     kind: i32,
 ) -> (usize, Vec<u8>, SocketAddr) {
-    let mut vector = Iovec {
-        base: data.as_mut_ptr().cast(),
-        len: data.len(),
-    };
-    let mut from = Addr::empty();
-    let mut control = [0u64; 16];
-    let mut header = MsgHdr::new(&mut vector, Some(&mut from));
-    header.control = control.as_mut_ptr().cast::<c_void>();
-    header.controllen = 128;
-    // SAFETY: the header names buffers of the lengths it gives.
-    let received = unsafe { net::raw::recvmsg(socket.as_raw_fd(), &mut header, 0) };
-    if received < 0 {
-        fail(std::io::Error::last_os_error());
-    }
-    from.len = header.namelen;
-    let bytes: Vec<u8> = control.iter().flat_map(|word| word.to_ne_bytes()).collect();
-    let word = |at: usize| i32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap());
-    expect((word(8), word(12)), (level, kind), "a control message");
-    let from = from.get().expect("a sender");
-    (
-        received as usize,
-        bytes[16..word(0) as usize].to_vec(),
-        from,
-    )
+    let message = read_message(socket, data, 0).unwrap_or_else(|error| fail(error));
+    let from = message.from.expect("a sender");
+    let (which, told) = message
+        .controls
+        .into_iter()
+        .next()
+        .expect("a control message");
+    expect(which, (level, kind), "a control message");
+    (message.length, told, from)
 }
 
 /// Sends `data` with one control message, which holds `asked`.

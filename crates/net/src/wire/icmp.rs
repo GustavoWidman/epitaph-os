@@ -19,7 +19,14 @@ pub mod v4 {
     pub const PROTOCOL_UNREACHABLE: u8 = 2;
     pub const PORT_UNREACHABLE: u8 = 3;
     pub const FRAGMENTATION_NEEDED: u8 = 4;
+    pub const SOURCE_ROUTE_FAILED: u8 = 5;
+    pub const NET_UNKNOWN: u8 = 6;
+    pub const HOST_UNKNOWN: u8 = 7;
+    pub const HOST_ISOLATED: u8 = 8;
     pub const PROHIBITED: u8 = 13;
+
+    /// The code of a time exceeded for the fragments of a datagram.
+    pub const REASSEMBLY: u8 = 1;
 
     /// The code of a redirect for one host.
     pub const REDIRECT_HOST: u8 = 1;

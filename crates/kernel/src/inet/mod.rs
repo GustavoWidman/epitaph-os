@@ -22,6 +22,7 @@
 //! rules may stop it or change it.
 
 pub mod diag;
+pub mod errors;
 pub mod filter;
 pub mod forward;
 pub mod icmp;
@@ -209,6 +210,9 @@ pub struct Common {
     pub tells: Tells,
     pub stamps: Stamps,
     pub discover: Discover,
+    /// `IP_RECVERR` and `IPV6_RECVERR`: errors of what was sent go on the
+    /// error queue.
+    pub receive_errors: [bool; 2],
 }
 
 /// The size of a buffer, unless a program set none. It takes four bytes, as a
@@ -339,6 +343,12 @@ impl Tells {
         self.0 & one.0 != 0
     }
 
+    /// Those that are about the headers of a datagram.
+    pub fn of_header(self) -> Tells {
+        let others = [Tells::MARK, Tells::PRIORITY, Tells::DROPS];
+        Tells(others.iter().fold(self.0, |tells, one| tells & !one.0))
+    }
+
     pub fn set(&mut self, one: Tells, on: bool) {
         self.0 = if on { self.0 | one.0 } else { self.0 & !one.0 };
     }
@@ -451,6 +461,7 @@ impl Default for Common {
             tells: Tells::default(),
             stamps: Stamps::default(),
             discover: Discover::default(),
+            receive_errors: [false; 2],
         }
     }
 }
@@ -558,13 +569,13 @@ impl Common {
         }
     }
 
-    /// Whether routers must not cut a packet of `size` bytes: an error if it
-    /// would have to be cut here and may not be.
-    pub fn forbids_cutting(&self, path: &Path, size: usize) -> Result<bool, Errno> {
+    /// Whether routers must not cut a packet of `size` bytes. If it would have
+    /// to be cut here and may not be, the most bytes that may go.
+    pub fn forbids_cutting(&self, path: &Path, size: usize) -> Result<bool, usize> {
         use Discover::*;
         let whole = path.local.is_some() || size <= self.mtu(path);
         if !whole && !self.discover.cuts() {
-            return Err(Errno::EMSGSIZE);
+            return Err(self.mtu(path));
         }
         Ok(match self.discover {
             Do | Probe => true,

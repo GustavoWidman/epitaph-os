@@ -436,7 +436,7 @@ impl Expiry for ShardTimer {
                         if let Some(link) = link {
                             link.interface.count(Count::SendDropped);
                         }
-                        inet::forward::no_neighbor(net, &config, packet.packet);
+                        inet::forward::no_neighbor(net, packet.packet);
                     }
                 }
             }

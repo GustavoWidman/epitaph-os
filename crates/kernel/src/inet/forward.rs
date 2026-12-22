@@ -392,20 +392,11 @@ fn redirect_v6(config: &Config, link: &Link, datagram: &Datagram, src: Ipv6Addr,
 
 /// A packet that waited for a neighbor which never answered: its sender, on
 /// this machine or not, hears that the host is not there.
-pub fn no_neighbor(net: &Net, config: &Config, packet: net::Packet) {
+pub fn no_neighbor(net: &Net, packet: net::Packet) {
     let Ok(datagram) = ip::parse(packet) else {
         return;
     };
     let mut out = Queue::new(net);
-    // An error for a sender that rules gave another address finds the way
-    // back through the hooks.
-    let is_own = config.is_local(datagram.src) && !net.netfilter.space.hides(&datagram, now());
-    if is_own {
-        if let Some(quoted) = net::icmp::Quoted::parse(datagram.packet.front()) {
-            icmp::unreachable(&quoted, abi::Errno::EHOSTUNREACH, false, &mut out);
-        }
-    } else {
-        icmp::error(&datagram, Error::Host, 0, &mut out);
-    }
+    icmp::error(&datagram, Error::Host, 0, &mut out);
     out.flush();
 }
