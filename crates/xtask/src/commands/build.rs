@@ -5,7 +5,7 @@ use crate::platform::Target;
 use crate::utils::{run_command, workspace_root};
 
 pub(crate) fn build(target: Target) -> Result<(), String> {
-    build_kernel(target, &[], Flavor::Debug)
+    build_kernel(target, &[], Flavor::Debug, &[])
 }
 
 /// How a kernel is compiled.
@@ -42,15 +42,17 @@ impl Flavor {
 }
 
 /// Builds the kernel with `features` into
-/// `Target::kernel_output_path(flavor)`.
+/// `Target::kernel_output_path(flavor)`, linked with `linker_args` as well.
 pub(crate) fn build_kernel(
     target: Target,
     features: &[&str],
     flavor: Flavor,
+    linker_args: &[&str],
 ) -> Result<(), String> {
     let mut command = Command::new("cargo");
     command.current_dir(workspace_root());
-    command.args(["build", "-p", "kernel", "--target", target.kernel_target()]);
+    command.args(["rustc", "-p", "kernel", "--bin", "kernel"]);
+    command.args(["--target", target.kernel_target()]);
     command.args(["--target-dir", flavor.target_dir()]);
     let mut features = features.to_vec();
     match flavor {
@@ -71,6 +73,10 @@ pub(crate) fn build_kernel(
     }
     if !features.is_empty() {
         command.args(["--features", &features.join(",")]);
+    }
+    command.arg("--");
+    for argument in linker_args {
+        command.args(["-C", &format!("link-arg={argument}")]);
     }
     run_command(
         &mut command,

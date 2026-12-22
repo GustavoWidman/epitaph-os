@@ -55,11 +55,18 @@ pub(crate) enum Model {
     UsbNet,
 }
 
+impl Model {
+    pub(crate) const ALL: [Self; 4] = [Self::Virtio, Self::E1000e, Self::Igb, Self::UsbNet];
+}
+
 /// A network card on QEMU's user network, with host ports forwarded
 /// into the guest and guest connections forwarded out.
 #[derive(Default)]
 pub(crate) struct Card {
     pub(crate) model: Model,
+    /// Its place among the cards of the machine, each on a network of its
+    /// own.
+    pub(crate) index: u8,
     /// A host port on 127.0.0.1 and the guest port that QEMU forwards it to.
     pub(crate) hostfwd: Option<(u16, u16)>,
     /// The host port on 127.0.0.1 of the DNS server that the guest reaches
@@ -71,12 +78,20 @@ pub(crate) struct Card {
 }
 
 impl Card {
+    /// Its MAC address: [`MAC`] for the first, and the ones after that.
+    pub(crate) fn mac(&self) -> String {
+        let (rest, last) = MAC.rsplit_once(':').expect("a MAC address");
+        let last = u8::from_str_radix(last, 16).expect("a MAC address");
+        format!("{rest}:{:02x}", last + self.index)
+    }
+
     /// QEMU's arguments for the card, a PCI device placed after any disk,
     /// with the MAC address the tests expect. With `mq=on` it offers
     /// multiqueue, though with one queue pair: the user network has no
     /// more, and no checksum or segmentation offloads either.
     pub(crate) fn args(&self) -> Vec<String> {
-        let mut netdev = "user,id=net0".to_string();
+        let index = self.index;
+        let mut netdev = format!("user,id=net{index}");
         if self.isolated {
             netdev.push_str(",restrict=on");
         }
@@ -100,7 +115,10 @@ impl Card {
             "-netdev".into(),
             netdev,
             "-device".into(),
-            format!("{device},id=nic0,netdev=net0,mac={MAC}"),
+            format!(
+                "{device},id=nic{index},netdev=net{index},mac={}",
+                self.mac()
+            ),
         ]);
         args
     }

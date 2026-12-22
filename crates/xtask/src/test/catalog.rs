@@ -81,6 +81,10 @@ pub(crate) enum Image {
     /// each case of `/libexec/swap` makes a swap area of, to run with more
     /// memory than the machine has.
     Swap,
+    /// The disk image on a machine with a disk and a card for each driver,
+    /// which the kernel hands to another kernel three times, under load,
+    /// before `/libexec/kexec` looks at what is left.
+    Kexec,
     /// The disk image with a network card on QEMU's user network, whose
     /// tests under `userspace/tests/net` lease an address over DHCP and
     /// reach the host's HTTP and DNS servers, and a server of their own
@@ -149,7 +153,7 @@ pub(crate) enum Image {
 }
 
 impl Image {
-    const ALL: [Self; 34] = [
+    const ALL: [Self; 35] = [
         Self::Ktest,
         Self::User,
         Self::Rust,
@@ -162,6 +166,7 @@ impl Image {
         Self::Usb,
         Self::Pressure,
         Self::Swap,
+        Self::Kexec,
         Self::Net,
         Self::E1000e,
         Self::Igb,
@@ -200,6 +205,7 @@ impl Image {
             Self::Usb => "usb",
             Self::Pressure => "pressure",
             Self::Swap => "swap",
+            Self::Kexec => "kexec",
             Self::Net => "net",
             Self::E1000e => "e1000e",
             Self::Igb => "igb",
@@ -244,6 +250,7 @@ impl Image {
             Self::Usb => Some("usb"),
             Self::Pressure => Some("pressure"),
             Self::Swap => Some("swap"),
+            Self::Kexec => Some("kexec"),
             Self::Net | Self::E1000e | Self::Igb | Self::UsbNet => Some(self.as_str()),
             Self::Bench => Some("fsbench"),
             Self::Store => Some("store"),
@@ -281,7 +288,7 @@ impl Image {
 
     fn runs_on(self, kernel: Kernel) -> bool {
         match self {
-            Self::Ktest | Self::Cairn | Self::NixosLogin | Self::NixosBeside => {
+            Self::Ktest | Self::Cairn | Self::Kexec | Self::NixosLogin | Self::NixosBeside => {
                 kernel == Kernel::Epitaph
             }
             _ => true,
@@ -330,6 +337,8 @@ impl Image {
             | Self::NixosSystemd => "2G".to_string(),
             Self::User => "1G".to_string(),
             Self::Server | Self::ServerEpitaph | Self::Xfstests => "3G".to_string(),
+            // On `x86_64` a part of it is above 4 GiB.
+            Self::Kexec => "3G".to_string(),
             Self::Pressure => format!("{PRESSURE_MEMORY_MIB}M"),
             Self::Swap => format!("{SWAP_MEMORY_MIB}M"),
             _ => DEFAULT_MEMORY.to_string(),
@@ -345,6 +354,7 @@ impl Image {
             Self::Ktest => Duration::from_secs(90),
             Self::Disk
             | Self::Cairn
+            | Self::Kexec
             | Self::Store
             | Self::Firmware
             | Self::Nixos
@@ -355,6 +365,17 @@ impl Image {
                 Duration::from_secs(300)
             }
             _ => Duration::from_secs(60),
+        }
+    }
+
+    /// What runs the CPUs of its machine where `accel` runs the others'. QEMU
+    /// 11.1 resets a CPU that turned itself off and is turned on again, but
+    /// does not pass its registers on to Apple's hypervisor, so every kernel
+    /// but the first would have one CPU.
+    fn accel(self, accel: Accel) -> Accel {
+        match (self, accel) {
+            (Self::Kexec, Accel::Hvf) => Accel::Tcg,
+            _ => accel,
         }
     }
 
@@ -410,6 +431,7 @@ impl Image {
             | Self::Usb
             | Self::Pressure
             | Self::Swap
+            | Self::Kexec
             | Self::Net
             | Self::E1000e
             | Self::Igb
@@ -476,6 +498,7 @@ impl Image {
             Self::Usb => &["usb::fsck", "usb::written"],
             Self::Pressure => &["pressure::fsck"],
             Self::Swap => &["swap::fsck"],
+            Self::Kexec => &["kexec::fsck"],
             Self::Bench => &["fsbench::fsck"],
             Self::Store => &["store::fsck"],
             Self::Hello => &["hello::fsck"],
@@ -633,6 +656,17 @@ impl Image {
                     ),
                 ),
             ],
+            Self::Kexec => vec![
+                ("test-suite", "kexec\n".to_string()),
+                (
+                    "test-run",
+                    KEXEC_TESTS
+                        .iter()
+                        .filter(|test| expected.contains(&format!("kexec::{test}")))
+                        .map(|test| format!("{test} /libexec/kexec {test}\n"))
+                        .collect(),
+                ),
+            ],
             Self::Swap => vec![
                 ("test-suite", "swap\n".to_string()),
                 (
@@ -723,6 +757,10 @@ impl Image {
             .iter()
             .map(|test| format!("pressure::{test}"))
             .collect(),
+            Self::Kexec => KEXEC_TESTS
+                .iter()
+                .map(|test| format!("kexec::{test}"))
+                .collect(),
             Self::Swap => SWAP_TESTS
                 .iter()
                 .map(|case| format!("swap::{case}"))
@@ -1000,6 +1038,19 @@ fn swap_run(variable: &str) -> Option<String> {
     let (seed, steps) = value.split_once(':').unwrap_or((&value, ""));
     Some(format!(" {seed} {steps}").trim_end().to_string())
 }
+
+/// What `/libexec/kexec` looks at once the last kernel has started.
+const KEXEC_TESTS: [&str; 8] = [
+    "starts", "memory", "devices", "cpus", "disks", "cards", "firmware", "files",
+];
+/// The kexec boot's disks beside its root, whose sizes in MiB tell them
+/// apart.
+pub(crate) const KEXEC_DISKS: [(DiskDevice, u64); 4] = [
+    (DiskDevice::VirtioScsi, 16),
+    (DiskDevice::Nvme, 17),
+    (DiskDevice::Sata, 18),
+    (DiskDevice::Usb, 19),
+];
 
 /// The cases of `/libexec/swap` that the swap boot runs, in order.
 const SWAP_TESTS: [&str; 31] = [
@@ -1580,6 +1631,7 @@ impl Suites {
             | Image::Usb
             | Image::Pressure
             | Image::Swap
+            | Image::Kexec
             | Image::NixosLogin
             | Image::NixosBeside
             | Image::NixosFallback
@@ -1673,7 +1725,7 @@ pub(crate) fn boots<'a>(
                 let boot = |cpus, scripts, expected, variant| Boot {
                     kernel,
                     target,
-                    accel,
+                    accel: image.accel(accel),
                     cpus,
                     disk: image.disk(),
                     kind: BootKind::Image(image),

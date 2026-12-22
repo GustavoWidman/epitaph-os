@@ -9,11 +9,11 @@ use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use super::build::{image_path, initramfs_path, kernel_path, PROXY_BENCH};
+use super::build::{image_path, initramfs_path, kernel_path, other_kernel_path, PROXY_BENCH};
 use super::catalog::{
-    Boot, BootKind, Image, Kernel, CONSOLE_TEST, FULL_STORE_TEST, NO_SCREEN, RESTART_TEST,
-    SCREEN_PANIC, SHUTDOWN_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS, SWAP_FAILED_WRITES,
-    SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, XFSTESTS_DISKS,
+    Boot, BootKind, Image, Kernel, CONSOLE_TEST, FULL_STORE_TEST, KEXEC_DISKS, NO_SCREEN,
+    RESTART_TEST, SCREEN_PANIC, SHUTDOWN_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS,
+    SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, XFSTESTS_DISKS,
 };
 use super::expect::{Script, Step};
 use super::hang;
@@ -23,6 +23,7 @@ use super::protocol::{self, End, Suite};
 use super::report::{Raw, Status};
 use super::touched;
 use super::usb;
+use crate::commands::build::service_manager;
 use crate::commands::{
     behind_bridges, boot_disk_args, drive_args, firmware_args, linux_command, null_drive_args,
     prepare_firmware_vars, prepare_runtime_image, qemu_command, run_exception_test, scaled,
@@ -35,10 +36,10 @@ use crate::disk::{
 use crate::gdbstub::GdbSocket;
 use crate::image::set_kernel_options;
 use crate::monitor::Monitor;
-use crate::net::{tap_args, Card};
+use crate::net::{tap_args, Card, Model};
 use crate::platform::{Accel, Board};
 use crate::stop::{describe_stop, Description, STOPPED};
-use crate::utils::copy_file;
+use crate::utils::{copy_file, workspace_root};
 
 /// How long a machine may take to finish printing after a fatal line, and to
 /// list its tasks.
@@ -323,6 +324,9 @@ impl Session {
                 .map(|(name, text)| (*name, text.as_bytes()))
                 .collect();
             boot.kind.root_fs().set_etc(&disk, work_dir, &etc)?;
+            if image == Image::Kexec {
+                set_next_kernels(boot, &disk, work_dir)?;
+            }
             let spare = work_dir.join("spare.img");
             let faults = spare_faults_path(boot.target);
             let mut drives = Vec::new();
@@ -414,6 +418,18 @@ impl Session {
                     ["-device".into(), "usb-hub,bus=xhci.0,port=2".into()],
                 );
             }
+        }
+        if image == Image::Kexec {
+            for (device, mib) in KEXEC_DISKS {
+                let blank = work_dir.join(format!("{}.img", device.as_str()));
+                blank_file(&blank, mib << 20)?;
+                let drive = Drive {
+                    id: device.as_str(),
+                    ..data_drive(&blank)
+                };
+                disks.extend(drive_args(boot.target, device, &[drive])?);
+            }
+            disks.extend(every_card().flat_map(|card| card.args()));
         }
         if image == Image::Usb {
             let stick = work_dir.join("hotplug.img");
@@ -534,6 +550,8 @@ impl Session {
             BootKind::Image(Image::NixosSystemd | Image::Server)
         )
         .then(|| "systemd.tty.term.console=dumb".to_string());
+        let kexec = boot.kind == BootKind::Image(Image::Kexec);
+        let first = kexec.then(|| "init=/libexec/kexec".to_string());
         let more = boot.variant.options.clone();
         let options = root.into_iter().chain(tests).chain(without);
         // The services fixture is no NixOS system, which would have journal
@@ -544,6 +562,7 @@ impl Session {
             .chain(emulated)
             .chain(terminal)
             .chain(journal)
+            .chain(first)
             .chain(more);
         let options: Vec<String> = options.collect();
         let mut options = options.join(" ");
@@ -1159,6 +1178,57 @@ fn root_option(kernel: Kernel, disk: DiskDevice) -> String {
         (Kernel::Epitaph, DiskDevice::VirtioScsi) => format!("root=PARTUUID={ROOT_PARTUUID}"),
         _ => format!("root=UUID={ROOT_UUID}"),
     }
+}
+
+/// A card for each network driver, none of which reaches the host.
+fn every_card() -> impl Iterator<Item = Card> {
+    (0..).zip(Model::ALL).map(|(index, model)| Card {
+        model,
+        index,
+        isolated: true,
+        ..Card::default()
+    })
+}
+
+/// Puts the kernels and the initramfs that `/libexec/kexec` starts into
+/// `/etc` of `disk`, with the service manager that one of them runs and what
+/// tells the devices of the machine apart.
+fn set_next_kernels(boot: &Boot, disk: &Path, work_dir: &Path) -> Result<(), String> {
+    let read = |path: &Path| {
+        fs::read(path).map_err(|err| format!("failed to read {}: {err}", path.display()))
+    };
+    let kernel = kernel_path(boot.target, boot.kind);
+    let other = other_kernel_path(boot.target);
+    let initramfs =
+        initramfs_path(boot.target, boot.kernel, boot.kind).expect("a disk boot has an initramfs");
+    let (_, manager) = service_manager(boot.target);
+    let mut units = String::new();
+    let dir = workspace_root().join("userspace/init/units");
+    for entry in fs::read_dir(&dir)
+        .map_err(|err| format!("failed to list {}: {err}", dir.display()))?
+        .flatten()
+    {
+        let text = String::from_utf8_lossy(&read(&entry.path())?).into_owned();
+        units += &format!("== {}\n{text}", entry.file_name().to_string_lossy());
+    }
+    let disks: String = KEXEC_DISKS
+        .iter()
+        .map(|(_, mib)| format!("{}\n", mib << 11))
+        .collect();
+    let cards: String = every_card().map(|card| card.mac() + "\n").collect();
+    disk::set_etc(
+        disk,
+        work_dir,
+        &[
+            ("kexec-kernel", &read(&kernel)?),
+            ("kexec-other-kernel", &read(&other)?),
+            ("kexec-initramfs", &read(&initramfs)?),
+            ("kexec-manager", &read(&manager)?),
+            ("kexec-units", units.as_bytes()),
+            ("kexec-disks", disks.as_bytes()),
+            ("kexec-cards", cards.as_bytes()),
+        ],
+    )
 }
 
 /// The data disk at `image`.
