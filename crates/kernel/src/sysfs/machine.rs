@@ -16,6 +16,7 @@ use super::{
 };
 use crate::{
     device::{self, Subsystem, What},
+    dmi,
     inet::netfilter,
     namespace::Net,
     netdev::netlink::uevent,
@@ -299,6 +300,10 @@ impl Files for Uevent<'_> {
 /// that has only those known beforehand.
 pub fn with_files<R>(at: &str, then: impl FnOnce(&[&dyn Files]) -> R) -> R {
     let mut files: Vec<&dyn Files> = TABLES.iter().map(|table| table as _).collect();
+    const FIRMWARE: &Table<()> = &table("firmware/dmi/tables", dmi::TABLES);
+    if dmi::is_there() {
+        files.push(FIRMWARE);
+    }
     let mut parts = at.split('/');
     let subsystem = match (parts.next(), parts.next(), parts.next(), parts.next()) {
         (Some("module"), Some(_), None, None) => "module",
@@ -334,7 +339,9 @@ pub fn directories(at: &str) -> Vec<String> {
             _ => &[],
         },
     };
-    fixed.iter().map(|name| name.to_string()).collect()
+    let there = |name: &&&str| at != "class" || **name != "dmi" || dmi::is_there();
+    let names = fixed.iter().filter(there);
+    names.map(|name| name.to_string()).collect()
 }
 
 /// The drivers that have a device of `bus`.

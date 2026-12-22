@@ -640,6 +640,8 @@ The tests run in order on the init thread of one boot. A failing test does not s
 
 ### A userspace test
 
+`user::machine_identity` compares the files of `/sys/class/dmi/id` with the SMBIOS table in `/sys/firmware/dmi/tables`, and checks who may read them and the machine's `modalias`. On a Linux whose firmware has no such table it checks that both directories are absent.
+
 `user::configfs`, `user::debugfs`, `user::tracefs` and `user::hugetlbfs` check mounting, options, owners, permissions and the filesystem magic. `user::debugfs` also checks that `provoke-crash/DIRECT` names its crashes and refuses other names, and refuses every name to the root of a user namespace who has the file by a bind mount or an open descriptor. `user::hugetlbfs` also checks the huge page counters and a failed reservation. `user::sysctl_policy` checks the compatibility address randomization, perf and BPF settings and `user::proc_writes` checks the poweroff command. `user::shared_dumpable` has two processes share their memory, one of which makes it undumpable or changes its user, and checks what others may then read of both. `nixos::units` checks that the four mount units are active and that systemd-sysctl can find its settings.
 
 `user::core_pipe` compares the core pattern, the first register note and the thread marked `PF_DUMPCORE` with the IDs of the task that took the signal, once for the leader and once for another thread. `server::coredump` checks the thread ID recorded by systemd and looks for failures to identify it in the journal.
@@ -892,6 +894,8 @@ A shell script `userspace/tests/nixos/<name>.sh` is the test `nixos::<name>`, ru
 `nixos::swap` checks that the file in `swapDevices` is active at boot with the configured priority. It compares the unit with `/proc/swaps`, stops it and starts it again. It does the same with a partition that has `randomEncryption`, on the volume that `cryptsetup` opens for it.
 
 `nixos::device_units` checks that the root disk is plugged under its node, sysfs path and every link, and each network card under its sysfs name. A udev rule then tags a veth interface with an alias and a templated want and holds it back with `SYSTEMD_READY=0`. Once ready, the device and the alias are plugged and the wanted service runs, and when the interface goes, the names unplug and the service stops. `nixos::modules` checks the `uevent` files of built-in modules and the `version` of `configfs`, and that `modprobe@configfs.service` skips its start.
+
+`nixos::virtualization` and `nixos-systemd::virtualization` check that `systemd-detect-virt` and `ConditionVirtualization=` in a unit know the virtual machine.
 
 `nixos::fstab_checks` checks that `/boot` was checked before its mount at boot. It then sets the dirty flag of the FAT volume, starts the check again and finds the flag cleared.
 

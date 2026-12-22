@@ -8,7 +8,7 @@
 
 mod block;
 mod device;
-mod file;
+pub mod file;
 mod machine;
 mod net;
 mod usb;

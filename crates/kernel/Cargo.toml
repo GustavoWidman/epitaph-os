@@ -65,6 +65,7 @@ scsi = { path = "../scsi" }
 swap = { path = "../swap" }
 keymap = { path = "../keymap" }
 tty = { path = "../tty" }
+smbios.workspace = true
 uevent.workspace = true
 uring = { path = "../uring" }
 usb = { path = "../usb" }
