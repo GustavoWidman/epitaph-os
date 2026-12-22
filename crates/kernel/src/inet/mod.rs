@@ -43,7 +43,7 @@ use core::{
     time::Duration,
 };
 
-use ::filter::context::{Hook, Meta, Socket as Seen, Whole};
+use ::filter::context::{Hook, Meta, Origin, Socket as Seen, Whole};
 use abi::Errno;
 use bpf::socket::Kind as Event;
 use net::{
@@ -209,12 +209,30 @@ pub struct Common {
     pub discover: Discover,
 }
 
-/// The effective user and group that made a socket. The user alone may share
-/// its port through `SO_REUSEPORT`.
+/// Who opened the file of a socket, as the user and group that files are made
+/// with. The user alone may share its port through `SO_REUSEPORT`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Owner {
     pub uid: u32,
     pub gid: u32,
+}
+
+impl Owner {
+    /// The calling thread's.
+    pub fn current() -> Owner {
+        let cred = crate::process::cred();
+        Owner {
+            uid: cred.fsuid,
+            gid: cred.fsgid,
+        }
+    }
+
+    fn origin(self) -> Origin {
+        Origin::Program {
+            user: self.uid,
+            group: self.gid,
+        }
+    }
 }
 
 /// The supplementary groups of the calling thread, which the sockets it makes
@@ -469,7 +487,8 @@ impl Common {
             },
             mark: self.mark,
             transmit: self.transmit,
-            owner: Some(self.owner),
+            uid: self.owner.uid,
+            origin: self.owner.origin(),
             local: path.local,
             suppress_loop: !self.multicast.looping,
             suppress_loop6: !self.multicast6.looping,
@@ -869,10 +888,12 @@ pub struct Sender {
     /// The interface its socket is bound to, zero for none.
     pub device: u32,
     pub mark: u32,
-    /// Who made its socket, if it is one's.
-    pub owner: Option<Owner>,
-    /// The supplementary groups that owner had, sorted: none as well while no
-    /// rule looks at them.
+    /// The user of its socket, for the rules that choose a routing table.
+    pub uid: u32,
+    /// Whose it is for the rules of a filter.
+    pub origin: Origin,
+    /// The supplementary groups of who opened the socket, sorted: none as well
+    /// while no rule looks at them.
     pub groups: Option<Arc<[u32]>>,
     /// What else rules see of its socket, whose mark another call than this
     /// one set.
@@ -902,6 +923,7 @@ impl Sender {
                 transparent: false,
                 whole: Some(whole),
             }),
+            origin: Origin::Kernel,
             ..Sender::default()
         }
     }
@@ -1140,7 +1162,7 @@ fn output(
         };
         flow = whole;
         flow.mark = sender.mark;
-        flow.uid = sender.owner.map_or(0, |owner| owner.uid);
+        flow.uid = sender.uid;
         spread(out.net, &mut flow);
     }
     flow.oif = sender.device;
@@ -1192,7 +1214,7 @@ fn output_filtered(
         iif: None,
         oif: config.link(path.oif),
         ethernet: None,
-        owner: sender.owner.map(|owner| (owner.uid, owner.gid)),
+        origin: sender.origin,
         groups: sender.groups.as_deref().unwrap_or_default(),
         sender: sender.socket,
     };

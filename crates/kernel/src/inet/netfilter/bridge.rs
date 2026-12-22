@@ -2,7 +2,7 @@
 //! Ethernet header and does not lose a hop merely by crossing a bridge.
 
 use core::sync::atomic::{AtomicU32, Ordering};
-use filter::context::{Hook, Meta};
+use filter::context::{Hook, Meta, Origin};
 use net::{
     ip,
     netlink::ifla_br,
@@ -172,7 +172,7 @@ pub(super) fn pass(
         iif: (hook != Hook::Postrouting).then_some(logical),
         oif: (hook != Hook::Prerouting).then_some(own),
         ethernet: Some(&frame.header),
-        owner: None,
+        origin: Origin::Nobody,
         groups: &[],
         sender: None,
     };

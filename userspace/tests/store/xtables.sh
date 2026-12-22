@@ -155,10 +155,18 @@ owner yes -p udp -m owner --uid-owner 1000 --gid-owner 2000 --suppl-groups
 owner no -p udp -m owner --uid-owner 1001 --gid-owner 2000 --suppl-groups
 owner no -p tcp --dport 9 -m owner --gid-owner 2000
 owner yes -p tcp --dport 9 -m owner --gid-owner 2000 --suppl-groups
+# What the kernel itself answers with comes from a socket that nobody opened.
+for answer in "icmp --icmp-type echo-reply" "icmp --icmp-type port-unreachable" "tcp --tcp-flags RST RST"; do
+    owner yes -p $answer -m owner --socket-exists
+    owner no -p $answer -m owner --uid-owner 0-4294967294
+    owner yes -p $answer -m owner ! --uid-owner 0
+    owner no -p $answer -m owner --gid-owner 0
+done
 # A user in group 1000, and in group 2000 besides, sends to a closed port.
 member() { $in setpriv --reuid=1000 --regid=1000 --groups=2000 bash -c "$1"; }
 member 'echo >/dev/udp/127.0.0.1/9'
 member 'echo >/dev/tcp/127.0.0.1/9' 2>/dev/null || true
+$in ping -c 1 -W 2 127.0.0.1 >/dev/null
 matched=$($in iptables -vnxL OUTPUT | tail -n +3 | while read -r packets rest; do
     if [ "$packets" -gt 0 ]; then printf ' yes'; else printf ' no'; fi
 done)

@@ -6,7 +6,7 @@ use super::{Machine, Reject};
 use crate::netdev::{backlog, bridge::Layout, neighbor, Config, Direction, Frame, Interface, Link};
 use core::{net::IpAddr, sync::atomic::Ordering};
 use filter::{
-    context::{family, Bridge, Context, Device, Hook},
+    context::{family, Bridge, Context, Device, Hook, Origin},
     hooks::{self, Outcome},
 };
 use net::{
@@ -211,7 +211,7 @@ impl Path<'_> {
             iif: self.input.map(|link| link as &dyn Device),
             oif: self.output.map(|link| link as &dyn Device),
             meta,
-            owner: None,
+            origin: Origin::Nobody,
             groups: &[],
             host: &machine,
             space: &net.netfilter.space,

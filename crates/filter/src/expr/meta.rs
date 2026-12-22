@@ -5,7 +5,7 @@ use net::{netlink::AttributeWriter, wire::ethernet::Mac};
 
 use super::{Build, Expression, Op};
 use crate::{
-    context::{Context, Hook},
+    context::{Context, Hook, Origin},
     data::{Reg, Registers, Verdict},
     ruleset::Table,
     wire::{blame, Attrs, Put, Result},
@@ -158,7 +158,7 @@ impl Key {
                 registers.set16(reg, device.kind());
             }
             Key::User | Key::Group => {
-                let Some((user, group)) = context.owner else {
+                let Origin::Program { user, group } = context.origin else {
                     return false;
                 };
                 registers.set(reg, if self == Key::User { user } else { group });

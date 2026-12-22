@@ -268,6 +268,27 @@ pub fn out_by(name: &str) -> Vec<Vec<u8>> {
     is_meta(7, &padded)
 }
 
+/// Goes on for packets of a socket whose file `user` opened.
+pub fn by_user(user: u32) -> Vec<Vec<u8>> {
+    is_meta(10, &user.to_ne_bytes())
+}
+
+/// Goes on for packets of a socket whose file `group` opened.
+pub fn by_group(group: u32) -> Vec<Vec<u8>> {
+    is_meta(11, &group.to_ne_bytes())
+}
+
+/// Goes on for packets of `protocol` from `port`.
+pub fn from_port(from: u8, port: u16) -> Vec<Vec<u8>> {
+    let port = [upper(0, 2), equals(&port.to_be_bytes())];
+    [protocol(from), port.to_vec()].concat()
+}
+
+/// Goes on for segments with one of `flags`.
+pub fn with_flags(flags: u8) -> Vec<Vec<u8>> {
+    [vec![upper(13, 1)], any_of(&[flags])].concat()
+}
+
 /// Goes on for packets marked `mark`.
 pub fn marked(mark: u32) -> Vec<Vec<u8>> {
     is_meta(3, &mark.to_ne_bytes())
@@ -281,9 +302,7 @@ pub fn mark(mark: u32) -> Vec<Vec<u8>> {
 
 /// Goes on for packets of `protocol` to `port`.
 pub fn to_port(to: u8, port: u16) -> Vec<Vec<u8>> {
-    let load = [(1, &REGISTER), (2, &be(2)), (3, &be(2)), (4, &be(2))];
-    let load = load.map(|(kind, value)| (kind, &value[..]));
-    let port = [expression("payload", &load), equals(&port.to_be_bytes())];
+    let port = [upper(2, 2), equals(&port.to_be_bytes())];
     [protocol(to), port.to_vec()].concat()
 }
 
@@ -291,16 +310,31 @@ pub fn to_port(to: u8, port: u16) -> Vec<Vec<u8>> {
 /// `NF_CT_STATE_BIT`.
 pub fn in_state(states: u32) -> Vec<Vec<u8>> {
     let load = expression("ct", &[(1, &REGISTER), (2, &be(0))]);
-    let (mask, zero) = (nest(&[(1, &states.to_ne_bytes())]), nest(&[(1, &[0; 4])]));
+    [vec![load], any_of(&states.to_ne_bytes())].concat()
+}
+
+/// Leaves `length` bytes of the transport header in the register.
+fn upper(offset: u32, length: u32) -> Vec<u8> {
+    let load = [(1, 1), (2, 2), (3, offset), (4, length)].map(|(kind, value)| (kind, be(value)));
+    expression(
+        "payload",
+        &load.each_ref().map(|(kind, value)| (*kind, &value[..])),
+    )
+}
+
+/// Goes on if the register has one of the bits of `mask`.
+fn any_of(mask: &[u8]) -> Vec<Vec<u8>> {
+    let length = be(mask.len() as u32);
+    let (mask, zero) = (nest(&[(1, mask)]), nest(&[(1, &vec![0; mask.len()])]));
     let bits = [
         (1, &REGISTER[..]),
         (2, &REGISTER),
-        (3, &be(4)),
+        (3, &length),
         (4, &mask),
         (5, &zero),
     ];
     let some = expression("cmp", &[(1, &REGISTER), (2, &be(1)), (3, &zero)]);
-    vec![load, expression("bitwise", &bits), some]
+    vec![expression("bitwise", &bits), some]
 }
 
 fn load(register: [u8; 4], value: &[u8]) -> Vec<u8> {

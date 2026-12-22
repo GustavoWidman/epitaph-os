@@ -8,7 +8,7 @@ use core::{
 
 use net::wire::{icmp, protocol, tcp};
 
-use crate::context::{find_extension, Context};
+use crate::context::{find_extension, Context, Origin};
 
 /// `NF_LOG_*`
 pub mod flag {
@@ -111,7 +111,10 @@ fn packet(out: &mut String, context: &Context, flags: u32) -> fmt::Result {
         () => {}
     }
     if flags & flag::USER != 0 {
-        if let Some((user, group)) = context.owner {
+        // While a connection is in its handshake, Linux looks at that alone,
+        // and not at the listener.
+        let in_handshake = context.host.sender().is_some_and(|s| s.whole.is_none());
+        if let (Origin::Program { user, group }, false) = (context.origin, in_handshake) {
             write!(out, "UID={user} GID={group} ")?;
         }
     }
