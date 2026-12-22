@@ -246,6 +246,15 @@ def syntax(text):
     return tree.get("Stmts", [])
 
 
+def beginning(word):
+    """The literal text a word starts with."""
+    for part in word.get("Parts", []):
+        if part["Type"] == "DblQuoted":
+            return beginning(part)
+        return part["Value"] if part["Type"] in ("Lit", "SglQuoted") else ""
+    return ""
+
+
 def join(parts):
     """Keep literals compact. A one-element list denotes a variable reference."""
     result = []
@@ -596,6 +605,8 @@ class Evaluator:
         target = self.redirect_target(redirect["Word"])
         if op in (">&", "<&"):
             if not isinstance(target, str):
+                if self.special(redirect["Word"], target):
+                    raise Keep("special redirection path")
                 return self.duplicate(op, fd, target)
             if target == "-":
                 return [[">&", fd, "-"]]
@@ -604,7 +615,7 @@ class Evaluator:
             if op == "<&" or fd != 1 or not target or target.endswith("-"):
                 raise Keep("unsupported descriptor")
             op = "&>"
-        if isinstance(target, str) and target.startswith(("/dev/tcp/", "/dev/udp/", "/dev/fd/", "/proc/")):
+        if self.special(redirect["Word"], target):
             raise Keep("special redirection path")
         if op in ("&>", "&>>"):
             return [[op[1:], 1, target], [">&", 2, 1]]
@@ -612,6 +623,14 @@ class Evaluator:
             raise Keep("unsupported redirection")
         # Nothing here sets noclobber, the only difference of >|.
         return [[">" if op == ">|" else op, fd, target]]
+
+    def special(self, word, target):
+        """Whether a path means something else to Bash, or a different file
+        to another process. The start of a dynamic one can tell as well."""
+        if isinstance(target, str):
+            return target.startswith(("/dev/tcp/", "/dev/udp/", "/dev/fd/", "/proc/"))
+        return any(start.startswith(("/dev/tcp/", "/dev/udp/", "/dev/fd/", "/proc/self/"))
+                   for start in (beginning(word), target[0]) if isinstance(start, str))
 
     def duplicate(self, op, fd, target):
         raise Keep("dynamic descriptor")

@@ -26,6 +26,12 @@ class Redirects(Flow):
         self.forked, self.alone, self.deferred = previous
         return body
 
+    def special(self, word, target):
+        # A script that names one of these directories elsewhere can put
+        # the whole path in a variable.
+        return super().special(word, target) or not isinstance(target, str) and any(
+            re.search(rb"/dev/(tcp|udp)\b", text) for text in (self.script, self.text))
+
     def duplicate(self, op, fd, target):
         # The target may be a dash.
         if fd < 3 and not (self.forked or self.alone):

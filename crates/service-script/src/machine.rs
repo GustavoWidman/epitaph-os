@@ -60,6 +60,23 @@ struct Shell<F, L> {
     launch: L,
 }
 
+/// The path of a file to open. Bash gives some paths another meaning and
+/// connects to a host. The compiler leaves those it can see to Bash, and one
+/// that only the running script puts together must not turn into a file.
+fn file(path: OsString) -> Result<OsString, Failure> {
+    let bytes = path.as_bytes();
+    let host = [b"/dev/tcp/", b"/dev/udp/"]
+        .into_iter()
+        .find_map(|start| bytes.strip_prefix(start));
+    if host.is_some_and(|host| host.contains(&b'/')) {
+        return Err(Failure {
+            status: EXEC,
+            problem: format!("{}: only Bash can connect", path.to_string_lossy()),
+        });
+    }
+    Ok(path)
+}
+
 pub(super) fn run(
     program: &Program,
     env: Variables,
@@ -234,7 +251,7 @@ where
         let forked = matches!(command, Expanded::External { tail: false, .. })
             && !matches!(mode, Mode::Exec | Mode::TryExec);
         let (redirects, saved) = if forked {
-            (self.child_redirects(redirects), Saved::default())
+            (self.child_redirects(redirects)?, Saved::default())
         } else {
             match self.open(redirects.iter().map(|r| (None, r)))? {
                 Some(saved) => (Vec::new(), saved),
@@ -282,7 +299,7 @@ where
         };
         let open = |fd: &i32, access, word: &Word| {
             Ok(match target(word)? {
-                Some(path) => Redirect::Open(*fd, access, path),
+                Some(path) => Redirect::Open(*fd, access, file(path)?),
                 None => ambiguous(OsStr::new("")),
             })
         };
@@ -305,7 +322,7 @@ where
                     // Without a number, >&word is another way to write &>word.
                     None if *output && *to == 1 && !text.is_empty() => {
                         return Ok(vec![
-                            Redirect::Open(1, Access::Write, text),
+                            Redirect::Open(1, Access::Write, file(text)?),
                             Redirect::Dup(2, 1),
                         ]);
                     }
@@ -317,18 +334,22 @@ where
 
     /// The child of an external command expands its own redirects, so an
     /// unset variable in them does not end this shell.
-    fn child_redirects(&self, redirects: &[program::Redirect<Word>]) -> Vec<Redirect> {
+    fn child_redirects(
+        &self,
+        redirects: &[program::Redirect<Word>],
+    ) -> Result<Vec<Redirect>, Failure> {
         let mut result = Vec::new();
         for redirect in redirects {
             match self.redirect(redirect) {
                 Ok(redirects) => result.extend(redirects),
+                Err(error) if error.status == EXEC => return Err(error),
                 Err(error) => {
                     result.push(Redirect::Fail(error.problem));
                     break;
                 }
             }
         }
-        result
+        Ok(result)
     }
 
     /// Redirect this shell. None if a target does not open, with the
@@ -472,7 +493,7 @@ where
                 self.status
             }
             Step::ReadFile(slot, path) => {
-                let path = self.expand(path)?;
+                let path = file(self.expand(path)?)?;
                 let (status, bytes) = match std::fs::read(&path) {
                     Ok(bytes) => (0, bytes),
                     Err(error) => {
