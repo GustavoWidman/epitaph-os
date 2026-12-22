@@ -14,7 +14,7 @@ use common::*;
 use cred::{NsKind, UserNs};
 use vfs::{
     tmpfs::Tmpfs, Caller, Dev, Errno, FileSystem, FileType, FsContext, Inode, Metadata, MountFlags,
-    MountNs, Path, Propagation, Result, SetAttr,
+    MountNs, NameLock, Path, Propagation, Result, SetAttr,
 };
 
 /// A process in a mount namespace.
@@ -775,6 +775,9 @@ impl FileSystem for Lingering {
     fn root(&self) -> Arc<dyn Inode> {
         self.files.root()
     }
+    fn name_lock(&self) -> Option<&NameLock> {
+        self.files.name_lock()
+    }
     fn dev(&self) -> Dev {
         self.files.dev()
     }
@@ -832,6 +835,7 @@ fn names_change_while_a_filesystem_ends() {
 /// A filesystem of one directory, whose name goes between the look of a mount
 /// at the name and the moment the mount is on it.
 struct Going {
+    lock: NameLock,
     root: Arc<Above>,
 }
 
@@ -846,6 +850,9 @@ struct Place {
 impl FileSystem for Going {
     fn root(&self) -> Arc<dyn Inode> {
         self.root.clone()
+    }
+    fn name_lock(&self) -> Option<&NameLock> {
+        Some(&self.lock)
     }
     fn dev(&self) -> Dev {
         Dev::new(0, 831)
@@ -897,6 +904,7 @@ fn a_mount_and_the_end_of_its_place_at_once() {
         is_gone: Mutex::new(is_gone),
     };
     let going = Going {
+        lock: NameLock::new(),
         root: Arc::new(Above(Arc::new(place))),
     };
     let flags = MountFlags::default();

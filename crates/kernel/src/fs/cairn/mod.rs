@@ -46,7 +46,7 @@ use core::{
 
 use abi::Errno;
 use cairn::{Error, Promise, Volume};
-use vfs::{Dev, FileSystem, FsStats, Handle, Inode, TrimRange, WriteErrors, PAGE_SIZE};
+use vfs::{Dev, FileSystem, FsStats, Handle, Inode, NameLock, TrimRange, WriteErrors, PAGE_SIZE};
 
 use super::{
     caches::{dirty_and_dirtyable, make_room},
@@ -177,6 +177,7 @@ struct Shared {
     stop: AtomicBool,
     /// The mounts of it in the tree.
     mounts: Mounts<Shared>,
+    name_lock: NameLock,
 }
 
 impl Shared {
@@ -959,6 +960,7 @@ fn start(
         flusher: sched::WaitQueue::new(),
         stop: AtomicBool::new(false),
         mounts: Mounts::new(claim),
+        name_lock: NameLock::new(),
     });
     let root = Node::get(&shared, cairn::ROOT)?;
     let thread = shared.clone();
@@ -1026,6 +1028,10 @@ impl FileSystem for CairnFs {
 
     fn root(&self) -> Arc<dyn Inode> {
         self.root.clone()
+    }
+
+    fn name_lock(&self) -> Option<&NameLock> {
+        Some(&self.shared.name_lock)
     }
 
     fn dev(&self) -> Dev {

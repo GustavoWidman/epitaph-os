@@ -21,8 +21,8 @@ pub use ::ipc::mq::{Letter, Room};
 use abi::{Errno, MqAttr, OpenFlags, Siginfo, WatchMask};
 use cred::{Capability, Cred, UserNs, OVERFLOW_ID};
 use vfs::{
-    inotify, Dev, DirEntry, FileOps, FileSystem, FileType, Inode, Metadata, NewNode, NodeKind,
-    OpenFile, PollEvents, PollHead, RenameMode, Result, SetAttr, Tag,
+    inotify, Dev, DirEntry, FileOps, FileSystem, FileType, Inode, Metadata, NameLock, NewNode,
+    NodeKind, OpenFile, PollEvents, PollHead, RenameMode, Result, SetAttr, Tag,
 };
 
 use super::Limit;
@@ -52,6 +52,7 @@ const NOTIFY_REMOVED: u8 = 2;
 pub struct Queues {
     dev: Dev,
     root: Arc<Root>,
+    name_lock: NameLock,
     names: IrqSpinLock<BTreeMap<Vec<u8>, Arc<Queue>>>,
     next_ino: AtomicU64,
     /// How many queues there are, those that lost their name included.
@@ -77,6 +78,7 @@ impl Queues {
                 queues: this.clone(),
                 attributes: Attributes::new(0o1777, uid, gid),
             }),
+            name_lock: NameLock::new(),
             names: IrqSpinLock::new(BTreeMap::new()),
             next_ino: AtomicU64::new(ROOT_INO + 1),
             existing: AtomicU64::new(0),
@@ -156,6 +158,10 @@ impl Queues {
 impl FileSystem for Queues {
     fn root(&self) -> Arc<dyn Inode> {
         self.root.clone()
+    }
+
+    fn name_lock(&self) -> Option<&NameLock> {
+        Some(&self.name_lock)
     }
 
     fn dev(&self) -> Dev {

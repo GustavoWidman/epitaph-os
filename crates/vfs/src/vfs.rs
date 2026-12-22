@@ -19,8 +19,8 @@ use crate::path::Path;
 use crate::walk::{Last, Parent, Role, Start, Walk};
 use crate::{
     shared_dirs, Access, AclKind, Acls, Change, Dev, Errno, FdTable, FileSystem, FileType,
-    FsContext, Handle, Inode, Metadata, NewNode, NodeKind, RenameMode, Result, SleepyMutex,
-    PATH_MAX, S_ISGID, WHITEOUT_DEV,
+    FsContext, Handle, Inode, Metadata, NameLock, NewNode, NodeKind, RenameMode, Result,
+    SleepyGuard, PATH_MAX, S_ISGID, WHITEOUT_DEV,
 };
 
 pub const RENAME_NOREPLACE: u32 = 1;
@@ -101,10 +101,6 @@ fn count_walk(caller: &Caller, target: &Path) {
 pub struct Vfs {
     mounts: Arc<MountNs>,
     special: Arc<dyn SpecialFiles>,
-    /// Serializes the calls that remove or move names, so a name cannot
-    /// change between its lookup and the change, and no rename can race
-    /// another into a loop.
-    namespace: SleepyMutex<()>,
 }
 
 impl Vfs {
@@ -113,7 +109,6 @@ impl Vfs {
         Vfs {
             mounts: MountNs::initial(root),
             special,
-            namespace: SleepyMutex::new(()),
         }
     }
 
@@ -839,7 +834,7 @@ impl Vfs {
         {
             old.inode().ready_change(Change::Names)?;
         }
-        let _namespace = self.namespace.lock();
+        let _names = names_of(&dir)?;
         // A link to a directory is none, and the root of a mount is one.
         if let Some(dentry) = old.dentry.parent() {
             let from = Path {
@@ -886,7 +881,7 @@ impl Vfs {
         }
         let walk = self.walk(caller);
         let changing = parent.dir.start_change()?;
-        let namespace = self.namespace.lock();
+        let names = names_of(&parent.dir)?;
         let child = walk.step(&parent.dir, &name)?;
         let is_dir = child.is_dir();
         let wrong_type = match (remove_dir, is_dir) {
@@ -922,7 +917,7 @@ impl Vfs {
         inotify::entry(&**parent.dir.inode(), event, &name);
         // The last mount of another filesystem may take long to go, and a
         // freeze of this one does not wait for it.
-        drop(namespace);
+        drop(names);
         drop(changing);
         if let Some(covered) = covered {
             self.mounts.unmount_from(&covered);
@@ -1009,7 +1004,7 @@ impl Vfs {
         if mode == RenameMode::Exchange {
             let _ = ready(&new, new_name, &old, old_name);
         }
-        let namespace = self.namespace.lock();
+        let names = names_of(&old.dir)?;
         let source = walk.step(&old.dir, old_name)?;
         let target = match walk.step(&new.dir, new_name) {
             Ok(target) => Some(target),
@@ -1124,13 +1119,19 @@ impl Vfs {
             tell_move(exchanged, to, from, None);
         }
         // As in `unlinkat`.
-        drop(namespace);
+        drop(names);
         drop(changing);
         if let Some(replaced) = replaced {
             self.mounts.unmount_from(replaced);
         }
         Ok(())
     }
+}
+
+/// Holds the names of the filesystem that `dir` is in, if they can change.
+/// Taken after [`Path::start_change`], which may wait for long.
+fn names_of(dir: &Path) -> Result<Option<SleepyGuard<'_, ()>>> {
+    dir.mount.fs.name_lock().map(NameLock::hold).transpose()
 }
 
 /// The description `file` that `caller` opened by a name.

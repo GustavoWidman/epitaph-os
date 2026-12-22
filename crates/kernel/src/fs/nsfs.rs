@@ -6,8 +6,8 @@ use alloc::{format, sync::Arc, vec::Vec};
 use abi::{Errno, OpenFlags};
 use spin::Once;
 use vfs::{
-    Cred, Dev, FileOps, FileSystem, FileType, Inode, Metadata, MountNs, OpenFile, Path, PollEvents,
-    Result, SetAttr,
+    Cred, Dev, FileOps, FileSystem, FileType, Inode, Metadata, MountNs, NameLock, OpenFile, Path,
+    PollEvents, Result, SetAttr,
 };
 
 use super::vfs;
@@ -36,6 +36,10 @@ struct NsFs;
 impl FileSystem for NsFs {
     fn root(&self) -> Arc<dyn Inode> {
         Arc::new(Root)
+    }
+
+    fn name_lock(&self) -> Option<&NameLock> {
+        None
     }
 
     fn dev(&self) -> Dev {

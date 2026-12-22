@@ -33,8 +33,8 @@ use self::{
 use crate::flags::{STATX_ATTR_FLAGS, STATX_BTIME};
 use crate::{
     xattr, Acl, AclKind, Acls, Dev, DirEntry, Errno, FileSystem, FileType, FileUsage, FsStats,
-    Handle, Host, Inode, Known, Metadata, NewNode, NodeKind, Page, RenameMode, Result, SetAttr,
-    SleepyMutex, Tag, TimeSet, WriteAt, Xattrs, NAME_MAX, PAGE_SIZE, S_ISGID, S_ISUID,
+    Handle, Host, Inode, Known, Metadata, NameLock, NewNode, NodeKind, Page, RenameMode, Result,
+    SetAttr, SleepyMutex, Tag, TimeSet, WriteAt, Xattrs, NAME_MAX, PAGE_SIZE, S_ISGID, S_ISUID,
     WHITEOUT_DEV,
 };
 
@@ -86,6 +86,7 @@ struct Shared {
     uuid: [u8; 16],
     host: Arc<dyn Host>,
     next_ino: AtomicU64,
+    name_lock: NameLock,
     namespace: Mutex<()>,
     /// Of the files' contents and of long targets of symbolic links.
     pages: Room,
@@ -208,6 +209,7 @@ impl Tmpfs {
             uuid: host.uuid(),
             host,
             next_ino: AtomicU64::new(1),
+            name_lock: NameLock::new(),
             namespace: Mutex::new(()),
             pages: Room::new(pages),
             inodes: Room::new(inodes.saturating_mul(INODE_SIZE)),
@@ -273,6 +275,10 @@ fn owned_by_root(perm: u32) -> Options {
 impl FileSystem for Tmpfs {
     fn root(&self) -> Arc<dyn Inode> {
         self.root.clone()
+    }
+
+    fn name_lock(&self) -> Option<&NameLock> {
+        Some(&self.shared.name_lock)
     }
 
     fn dev(&self) -> Dev {

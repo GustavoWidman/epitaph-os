@@ -5,7 +5,10 @@ mod common;
 use std::sync::{Arc, Weak};
 
 use common::World;
-use vfs::{Dev, Errno, FileSystem, FileType, Handle, Inode, Metadata, MountFlags, Result, SetAttr};
+use vfs::{
+    Dev, Errno, FileSystem, FileType, Handle, Inode, Metadata, MountFlags, NameLock, Result,
+    SetAttr,
+};
 
 /// Directories that say which one they are in by its number, the first of
 /// them the root.
@@ -33,6 +36,10 @@ impl Dirs {
 }
 
 impl FileSystem for Dirs {
+    fn name_lock(&self) -> Option<&NameLock> {
+        None
+    }
+
     fn root(&self) -> Arc<dyn Inode> {
         self.0[0].clone()
     }
