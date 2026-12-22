@@ -24,6 +24,7 @@
 //! filesystem that nobody else has yet calls the inodes itself.
 
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::dentry::Entries;
 use crate::inode::same_inode;
@@ -186,6 +187,28 @@ impl<'a> Held<'a> {
     }
 }
 
+/// Tells an inode that is losing a name of the reference that a function here
+/// has to it, for as long as this is there: see [`Inode::leaving`].
+struct Leaving<'a>(Option<&'a AtomicUsize>);
+
+impl<'a> Leaving<'a> {
+    fn of(inode: &'a Arc<dyn Inode>) -> Leaving<'a> {
+        let count = inode.leaving();
+        if let Some(count) = count {
+            count.fetch_add(1, Ordering::AcqRel);
+        }
+        Leaving(count)
+    }
+}
+
+impl Drop for Leaving<'_> {
+    fn drop(&mut self) {
+        if let Some(count) = self.0 {
+            count.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
 /// Makes entry `name` of `dir`.
 pub fn create(dir: &Arc<dyn Inode>, name: &[u8], node: NewNode<'_>) -> Result<Arc<dyn Inode>> {
     let _entries = dir.entries().map(SleepyMutex::lock);
@@ -228,6 +251,7 @@ pub fn rmdir(
         let gone = dir.lookup(name)?;
         may(&gone)?;
         let _closed = held.close(&gone, Errno::ENOTEMPTY)?;
+        let _leaving = Leaving::of(&gone);
         Ok(dir.rmdir(name)?)
     })
 }
@@ -252,6 +276,8 @@ pub fn rename(
         may(&moved, there.as_ref())?;
         let across = !same_inode(from, to);
         let _closed = held.close_moved(&moved, there.as_ref(), mode, across)?;
+        let replaced = there.as_ref().filter(|_| mode != RenameMode::Exchange);
+        let _leaving = replaced.map(Leaving::of);
         Ok(from.rename(name, to, new_name, mode)?)
     })
 }

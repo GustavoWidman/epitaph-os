@@ -13,8 +13,9 @@ use common::{
     user, World, RDONLY,
 };
 use vfs::{
-    Acls, Caller, Change, Dev, FileSystem, FileType, Inode, Metadata, MountFlags, NameLock,
-    NewNode, NodeKind, RenameMode, Result, SetAttr, SleepyMutex, RENAME_EXCHANGE, RENAME_NOREPLACE,
+    directories, Acls, Caller, Change, Dev, FileSystem, FileType, Inode, Metadata, MountFlags,
+    NameLock, NewNode, NodeKind, RenameMode, Result, SetAttr, SleepyMutex, RENAME_EXCHANGE,
+    RENAME_NOREPLACE,
 };
 
 /// A filesystem of a root and the directories `a` and `b` in it, with locks
@@ -37,6 +38,22 @@ struct Directory {
     contests: AtomicUsize,
     is_held: AtomicBool,
     is_ready: AtomicBool,
+    leaving: AtomicUsize,
+    /// How many references that nobody told of a directory in this one had as
+    /// it lost its name.
+    strangers: AtomicUsize,
+}
+
+impl Directory {
+    fn loses(&self, name: &[u8]) {
+        let mut below = self.below.iter();
+        let Some((_, gone)) = below.find(|(there, _)| *there == name) else {
+            return;
+        };
+        let known = 1 + gone.leaving.load(Ordering::SeqCst);
+        let strangers = Arc::strong_count(gone) - known;
+        self.strangers.store(strangers, Ordering::SeqCst);
+    }
 }
 
 struct File;
@@ -83,10 +100,15 @@ impl Inode for Directory {
         }
         Ok(Arc::new(File))
     }
-    fn rmdir(&self, _name: &[u8]) -> Result<()> {
+    fn leaving(&self) -> Option<&AtomicUsize> {
+        Some(&self.leaving)
+    }
+    fn rmdir(&self, name: &[u8]) -> Result<()> {
+        self.loses(name);
         Ok(())
     }
-    fn rename(&self, _: &[u8], _: &Arc<dyn Inode>, _: &[u8], _: RenameMode) -> Result<()> {
+    fn rename(&self, _: &[u8], _: &Arc<dyn Inode>, name: &[u8], _: RenameMode) -> Result<()> {
+        self.loses(name);
         self.is_asked.store(true, Ordering::SeqCst);
         until(|| self.answers.load(Ordering::SeqCst));
         Ok(())
@@ -364,5 +386,38 @@ fn a_file_without_names_gets_none() {
             Err(err) => assert_eq!((err, links), (Errno::ENOENT, 0)),
         }
         world.files.close(held).unwrap();
+    }
+}
+
+/// A filesystem that frees a directory in the call that removes it can tell
+/// the references of that call from those of others.
+#[test]
+fn a_directory_that_goes_knows_who_removes_it() {
+    let below = [&b"a"[..], b"b"].map(|name| (name, Arc::default()));
+    let root = Arc::new(Directory {
+        below: below.to_vec(),
+        answers: AtomicBool::new(true),
+        ..Directory::default()
+    });
+    let fs = Slow {
+        root: root.clone(),
+        name_lock: NameLock::default(),
+    };
+    drop(below);
+    let dir = fs.root();
+    let [a, b] = [0, 1].map(|i| root.below[i].1.clone());
+    let rename = |mode| {
+        let places = ((&dir, &b"a"[..]), (&dir, &b"b"[..]));
+        directories::rename(&fs, places.0, places.1, mode, |_, _| Ok(())).unwrap();
+        root.strangers.swap(0, Ordering::SeqCst)
+    };
+    // The one that the test has.
+    directories::rmdir(&fs, &dir, b"a", |_| Ok(())).unwrap();
+    assert_eq!(root.strangers.swap(0, Ordering::SeqCst), 1);
+    assert_eq!(rename(RenameMode::Replace), 1);
+    // One that stays is not leaving.
+    assert_eq!(rename(RenameMode::Exchange), 2);
+    for directory in [a, b] {
+        assert_eq!(directory.leaving.load(Ordering::SeqCst), 0);
     }
 }
