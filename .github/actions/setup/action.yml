@@ -13,6 +13,14 @@ inputs:
 runs:
   using: composite
   steps:
+    # The dev shell and the builds are gigabytes, and the machine is gone after
+    # the job. Linux keeps them in memory for as long as nothing else needs it,
+    # instead of making the job wait for the disk.
+    - name: Let writes wait
+      shell: bash
+      run: >-
+        sudo sysctl vm.dirty_ratio=80 vm.dirty_background_ratio=60
+        vm.dirty_expire_centisecs=60000 vm.dirty_writeback_centisecs=60000
     # nixpkgs marks the small files it generates as not worth a download. Those
     # for aarch64 are nothing else here, where nothing builds for it.
     - uses: nixbuild/nix-quick-install-action@e0ea8f6061c766e5c1d927cea8be769a1c5108a9 # v36
