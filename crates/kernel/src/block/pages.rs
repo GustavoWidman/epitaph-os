@@ -8,7 +8,8 @@
 //!
 //! Reclaim sweeps the ready pages like a clock: a page used since the hand
 //! last passed it is spared once, and a page nobody else holds or maps is
-//! dropped.
+//! dropped. The pages that programs map have a hand of their own, which goes
+//! once around in each turn that the filesystem has.
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
@@ -66,6 +67,11 @@ pub struct Pages {
     slots: IrqSpinLock<PageMap<Slot>>,
     /// Where reclaim's sweep goes on from.
     hand: AtomicU64,
+    /// Where the look at the mapped pages goes on from, and the last turn in
+    /// which it came to the end. Written under the lock of the slots, so
+    /// that no two look at the same pages in one turn.
+    mapped_hand: AtomicU64,
+    mapped_turn: AtomicU64,
     /// The control groups the pages are charged to, for pages of a file.
     payers: Option<Payers>,
     /// Pages may turn out to be wrong once they are read.
@@ -87,6 +93,8 @@ impl Pages {
         Pages {
             slots: IrqSpinLock::new(PageMap::new()),
             hand: AtomicU64::new(0),
+            mapped_hand: AtomicU64::new(0),
+            mapped_turn: AtomicU64::new(0),
             payers,
             checked: false,
         }
@@ -384,6 +392,69 @@ impl Pages {
         let hand = if is_over { 0 } else { cursor };
         self.hand.store(hand, Ordering::Relaxed);
         (dropped, is_over)
+    }
+
+    /// The next pages that programs map, for the turn `turn`, from where the
+    /// last look of it ended: up to `found`'s capacity, for as long as
+    /// `visits` are left and for [`Pages::AT_ONCE`] of them at most. Those
+    /// that `keep` claims are left out, and unless `any`, so are those that
+    /// were looked up since the last turn. Whether the turn is over for this
+    /// file.
+    pub fn next_mapped(
+        &self,
+        turn: u64,
+        found: &mut Vec<(u64, Arc<Page>)>,
+        visits: &mut usize,
+        any: bool,
+        keep: &dyn Fn(u64) -> bool,
+    ) -> bool {
+        let mut slots = self.slots.lock();
+        if self.mapped_turn.load(Ordering::Relaxed) >= turn {
+            return true;
+        }
+        let mut cursor = self.mapped_hand.load(Ordering::Relaxed);
+        let end = visits.saturating_sub(Self::AT_ONCE);
+        let is_over = loop {
+            if found.len() == found.capacity() || *visits == end {
+                break false;
+            }
+            let next = slots.range(cursor..u64::MAX).next();
+            let Some(index) = next.map(|(index, _)| index) else {
+                break true;
+            };
+            *visits -= 1;
+            cursor = index + 1;
+            let Some(Slot::Ready(page, used)) = settled(&mut slots, index) else {
+                continue;
+            };
+            if !mapped(page) || keep(index) || core::mem::take(used) && !any {
+                continue;
+            }
+            found.push((index, page.clone()));
+        };
+        let hand = if is_over { 0 } else { cursor };
+        self.mapped_hand.store(hand, Ordering::Relaxed);
+        if is_over {
+            self.mapped_turn.store(turn, Ordering::Relaxed);
+        }
+        is_over
+    }
+
+    /// Drops those of `pages` that nobody but the caller holds, nobody maps
+    /// or looked up since [`Pages::next_mapped`] and `keep` does not claim,
+    /// and returns how many.
+    pub fn drop_these(&self, pages: &[(u64, Arc<Page>)], keep: &dyn Fn(u64) -> bool) -> usize {
+        let mut slots = self.slots.lock();
+        let mut dropped = 0;
+        for (index, page) in pages {
+            let is_unused = matches!(slots.get(*index), Some(Slot::Ready(held, false))
+                if Arc::ptr_eq(held, page) && Arc::strong_count(held) == 2);
+            if is_unused && !mapped(page) && !keep(*index) {
+                slots.remove(*index);
+                dropped += 1;
+            }
+        }
+        dropped
     }
 
     /// Whether some page may be charged to `account` or below it; with
