@@ -1,6 +1,9 @@
 //! Shell arithmetic uses signed, wrapping 64-bit values. Operands in
 //! variables are themselves expressions, parsed with the same precedence.
 
+/// The white space Bash skips between tokens.
+const BLANK: [char; 3] = [' ', '\t', '\n'];
+
 type Result<T> = std::result::Result<T, &'static str>;
 
 struct Parser<'a> {
@@ -99,17 +102,17 @@ fn binary(op: &str, a: i64, b: i64) -> Result<i64> {
 
 impl Parser<'_> {
     fn whole(&mut self, depth: u32) -> Result<i64> {
-        if self.rest.trim().is_empty() {
+        if self.rest.trim_start_matches(BLANK).is_empty() {
             return Ok(0);
         }
         let n = self.expr(1, depth, true)?;
-        if !self.rest.trim().is_empty() {
+        if !self.rest.trim_start_matches(BLANK).is_empty() {
             // Bash reads a following identifier before diagnosing a
             // missing operator. Under nounset that read can abort a
             // negated test instead of allowing the negation to succeed.
             let name = self
                 .rest
-                .trim_start()
+                .trim_start_matches(BLANK)
                 .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
                 .next()
                 .unwrap_or_default();
@@ -122,7 +125,7 @@ impl Parser<'_> {
     }
 
     fn take(&mut self, token: &str) -> bool {
-        self.rest = self.rest.trim_start();
+        self.rest = self.rest.trim_start_matches(BLANK);
         if let Some(rest) = self.rest.strip_prefix(token) {
             self.rest = rest;
             true
@@ -138,7 +141,7 @@ impl Parser<'_> {
         let op = ["++", "--"].into_iter().find(|op| self.take(op))?;
         if self
             .rest
-            .trim_start()
+            .trim_start_matches(BLANK)
             .starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '$')
         {
             return Some(op);
@@ -156,7 +159,7 @@ impl Parser<'_> {
             return Err("expression recursion limit");
         }
         *self.budget -= 1;
-        self.rest = self.rest.trim_start();
+        self.rest = self.rest.trim_start_matches(BLANK);
         let mut name = None;
         let prefix = self
             .step()
@@ -194,7 +197,7 @@ impl Parser<'_> {
                 }
             } else if unit::words::is_variable(token) {
                 name = Some(token);
-                let rest = self.rest.trim_start();
+                let rest = self.rest.trim_start_matches(BLANK);
                 // Bash lexes the operator following a name before looking
                 // up the name. Invalid punctuation is a syntax error even
                 // when nounset would otherwise abort the shell.
@@ -249,7 +252,7 @@ impl Parser<'_> {
             return Err("unexpected token");
         }
         loop {
-            self.rest = self.rest.trim_start();
+            self.rest = self.rest.trim_start_matches(BLANK);
             let Some(op) = [
                 "<<=", ">>=", "==", "!=", "<=", ">=", "&&", "||", "<<", ">>", "**", "+=", "-=",
                 "*=", "/=", "%=", "&=", "|=", "^=", ",", "=", "?", "|", "^", "&", "<", ">", "+",
@@ -381,7 +384,7 @@ mod tests {
         }
         for text in [
             "5--n", "5 -- n", "5++", "(n)--n", "(n)++", "n--1", "n--n", "++n++", "--n--5",
-            "++n+++n", "1--n--", "--5--", "--@",
+            "++n+++n", "1--n--", "--5--", "--@", "5\r", "\u{b}5", "5\u{a0}",
         ] {
             assert!(run(text).is_err(), "{text}");
         }

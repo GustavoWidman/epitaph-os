@@ -1595,6 +1595,8 @@ esac
             *[f"printf '{text}' 5 6; echo; echo -e '{text}'" for text in (
                 r'\"%s\"', r'\?', r"\8%d", r"\%d", r"\%%", r"\0101%d", r"\x414", r"%s\\", r"%s\\\"")],
             r"""printf "it\'s %s" ok""",
+            *[f"c=$(printf '{number}'); [ \"$c\" -eq 5 ] || echo \"$?\"; [[ $c -eq 5 ]] || echo \"$?\"; (exit \"$c\"); echo \"$?\""
+              for number in (r"5\r", r"\r5", r"5\n5", r"5\v", r"5\302\240", r" 5\t")],
         ]
         self.differential(cases, generated=len(cases))
 
