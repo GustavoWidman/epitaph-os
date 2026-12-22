@@ -108,7 +108,8 @@ fn resolve_current(access: Access, resolve: Resolve) -> impl FnMut(VirtAddr) -> 
     }
 }
 
-fn user_range(address: u64, len: usize) -> bool {
+/// Whether the `len` bytes at `address` are where a program's memory can be.
+pub fn user_range(address: u64, len: usize) -> bool {
     address
         .checked_add(len as u64)
         .is_some_and(|end| end <= USER_END)
