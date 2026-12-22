@@ -57,9 +57,11 @@ pub fn exit_thread(status: ExitStatus) -> ! {
         let mm = thread.live_mm();
         thread.leave_translator();
         let robust_list = thread.robust_list.swap(0, Ordering::Relaxed);
-        if let (Some(mm), true) = (&mm, robust_list != 0) {
-            futex::leave_robust(mm, thread.shown_tid() as u32, robust_list);
-        }
+        futex::pi::leave_all(true, || {
+            if let (Some(mm), true) = (&mm, robust_list != 0) {
+                futex::leave_robust(mm, thread.shown_tid() as u32, robust_list);
+            }
+        });
         let clear_child_tid = thread.clear_child_tid.swap(0, Ordering::Relaxed);
         if let (Some(mm), true) = (&mm, clear_child_tid != 0) {
             // The word may be in swap, or in a file page to read. In musl it is

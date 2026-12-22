@@ -99,9 +99,11 @@ pub fn execve(
     uring::end_all();
     thread.leave_translator();
     let robust_list = thread.robust_list.swap(0, Ordering::Relaxed);
-    if robust_list != 0 {
-        futex::leave_robust(&thread.mm(), thread.shown_tid() as u32, robust_list);
-    }
+    futex::pi::leave_all(false, || {
+        if robust_list != 0 {
+            futex::leave_robust(&thread.mm(), thread.shown_tid() as u32, robust_list);
+        }
+    });
     // Who may not read the program may not either through a namespace of
     // their own.
     let owner = match readable {

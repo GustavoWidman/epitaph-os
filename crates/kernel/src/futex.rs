@@ -9,12 +9,18 @@
 //! of them alive, and may stay in its queue when the word is long gone.
 //!
 //! Waiters sit in buckets by the hash of their key, each under its own lock,
-//! so that futexes on different words do not contend.
+//! so that futexes on different words do not contend. [`pi`] has the futexes
+//! that the kernel hands from owner to owner.
 //! Lock order: a bucket, then the bucket with the higher index (only
 //! `requeue` holds two), then what `sched::wake` takes.
 
+pub mod pi;
+
 use alloc::{sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::{
+    cell::Cell,
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+};
 
 use abi::{futex::*, Errno, Pod};
 use vfs::{Line, PollEvents, Watcher};
@@ -36,12 +42,15 @@ use crate::{
 /// `FUTEX_BITSET_MATCH_ANY`.
 pub const MATCH_ANY: u32 = u32::MAX;
 
+/// The bitset of a [`mark`], which no waiter may have.
+const MARK: u32 = 0;
+
 const BUCKETS: usize = 256;
 
 /// What a waiter sleeps on. The page of the word may go to the disk and come
 /// back in another frame, or go away and be made anew, which changes neither
 /// kind of key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Key {
     Private {
         mm: u64,
@@ -267,13 +276,32 @@ fn enqueue(
             }
         }
     };
+    push(&mut waiters, key, bitset, &ticket);
+    Ok(ticket)
+}
+
+fn push(waiters: &mut Line<Waiter>, key: Key, bitset: u32, ticket: &Arc<Ticket>) {
     let place = waiters.push(Waiter {
         key,
         bitset,
         ticket: ticket.clone(),
     });
     ticket.place.store(place, Ordering::Relaxed);
-    Ok(ticket)
+}
+
+/// Has the calls that wake or move waiters on `key` fail, as `task` waits for
+/// [`pi`] to hand it that futex, until [`dequeue`] takes the mark away.
+fn mark(key: Key, task: Arc<Task>) -> Arc<Ticket> {
+    let ticket = Ticket::new(Sleeper::Task(task), key);
+    push(&mut WAITERS[key.bucket()].lock(), key, MARK, &ticket);
+    ticket
+}
+
+/// Whether anybody waits on `key` for a wake.
+fn has_plain_waiter(key: Key) -> bool {
+    let waiters = WAITERS[key.bucket()].lock();
+    let mut waiters = waiters.iter();
+    waiters.any(|(_, waiter)| waiter.key == key && waiter.bitset != MARK)
 }
 
 /// Takes a waiter that stopped waiting out of its bucket, and reports
@@ -302,13 +330,14 @@ pub fn dequeue(ticket: &Arc<Ticket>) -> bool {
 }
 
 /// `FUTEX_WAKE`: wakes up to `count` waiters on `key` whose bitset meets
-/// `bitset`, oldest first, and returns how many.
+/// `bitset`, oldest first, and returns how many. Fails if one of them waits
+/// for the futex itself.
 pub fn wake(key: Key, count: u32, bitset: u32) -> Result<u64, Errno> {
     if bitset == 0 {
         return Err(Errno::EINVAL);
     }
     let taken = Taken::out_of(&mut WAITERS[key.bucket()].lock(), key, count, bitset);
-    Ok(taken.wake())
+    taken.wake()
 }
 
 /// Waiters taken out of their bucket. They are woken once its lock is free,
@@ -318,13 +347,24 @@ struct Taken {
     first: Option<Arc<Ticket>>,
     /// Allocates nothing for the one waiter that most wakes are for.
     others: Vec<Arc<Ticket>>,
+    /// A [`mark`] was among them.
+    met_mark: bool,
 }
 
 impl Taken {
     /// Takes the oldest `count` waiters on `key` whose bitset meets `bitset`.
     fn out_of(waiters: &mut Line<Waiter>, key: Key, count: u32, bitset: u32) -> Taken {
-        let is_meant = |waiter: &Waiter| waiter.key == key && waiter.bitset & bitset != 0;
         let mut taken = Taken::default();
+        let met_mark = Cell::new(false);
+        let is_meant = |waiter: &Waiter| {
+            if waiter.key != key {
+                return false;
+            }
+            if waiter.bitset == MARK {
+                met_mark.set(true);
+            }
+            waiter.bitset & bitset != 0
+        };
         waiters.extract(count, is_meant, |waiter| {
             waiter.ticket.queued.store(false, Ordering::Release);
             match taken.first {
@@ -332,11 +372,13 @@ impl Taken {
                 Some(_) => taken.others.push(waiter.ticket),
             }
         });
+        taken.met_mark = met_mark.get();
         taken
     }
 
-    /// Wakes them, and returns how many there are.
-    fn wake(self) -> u64 {
+    /// Wakes them, and returns how many there are if no [`mark`] was among
+    /// them.
+    fn wake(self) -> Result<u64, Errno> {
         let mut woken = 0;
         for ticket in self.first.iter().chain(&self.others) {
             match &ticket.sleeper {
@@ -345,7 +387,10 @@ impl Taken {
             }
             woken += 1;
         }
-        woken
+        match self.met_mark {
+            true => Err(Errno::EINVAL),
+            false => Ok(woken),
+        }
     }
 }
 
@@ -384,7 +429,11 @@ pub fn requeue(
         Some(high) if from_bucket > to_bucket => (high, Some(&mut low)),
         high => (&mut low, high),
     };
-    let taken = Taken::out_of(source, from, wake_count, MATCH_ANY);
+    let mut taken = Taken::out_of(source, from, wake_count, MATCH_ANY);
+    taken.met_mark |= source
+        .iter()
+        .any(|(_, waiter)| waiter.key == from && waiter.bitset == MARK);
+    let requeue_count = if taken.met_mark { 0 } else { requeue_count };
     let is_meant = |waiter: &Waiter| waiter.key == from;
     let moved = match target.as_mut() {
         None => {
@@ -402,7 +451,7 @@ pub fn requeue(
     };
     drop(high);
     drop(low);
-    Ok(taken.wake() + u64::from(moved))
+    Ok(taken.wake()? + u64::from(moved))
 }
 
 /// Wakes `count` waiters on the word at `address`, for a thread's
@@ -421,37 +470,40 @@ pub fn wake_address(mm: &Arc<Mm>, address: u64, count: u32) {
 /// by its owner and wakes a thread that waits for it, which then repairs
 /// what the futex protects. The list is user memory and may say anything.
 pub fn leave_robust(mm: &Arc<Mm>, tid: u32, head: u64) {
-    // An entry's lowest bit says that the kernel hands the futex over
-    // itself, which a thread cannot ask for here.
+    // An entry's lowest bit says that [`pi`] has the futex.
     let entry = |pointer: u64| pointer & !1;
+    let is_pi = |pointer: u64| pointer & 1 != 0;
     let Some(list) = read_in::<RobustListHead>(mm, head) else {
         return;
     };
     let futex = |entry: u64| entry.wrapping_add_signed(list.futex_offset);
     let pending = entry(list.list_op_pending);
-    let mut at = entry(list.list);
+    let mut link = list.list;
     for _ in 0..ROBUST_LIST_LIMIT {
+        let at = entry(link);
         if at == head {
             break;
         }
         // Whoever gets the futex may take the entry apart.
         let next = read_in::<u64>(mm, at);
         if at != pending {
-            leave_word(mm, tid, futex(at), false);
+            leave_word(mm, tid, futex(at), is_pi(link), false);
         }
         let Some(next) = next else {
             return;
         };
-        at = entry(next);
+        link = next;
     }
     if pending != 0 {
-        leave_word(mm, tid, futex(pending), true);
+        let is_pi = is_pi(list.list_op_pending);
+        leave_word(mm, tid, futex(pending), is_pi, true);
     }
 }
 
 /// Lets go of the futex at `address` if `tid` holds it. While it was being
-/// `changed`, the thread may have let go of it but woken nobody.
-fn leave_word(mm: &Arc<Mm>, tid: u32, address: u64, changed: bool) {
+/// `changed`, the thread may have let go of it but woken nobody. One that
+/// `is_pi` is handed over later.
+fn leave_word(mm: &Arc<Mm>, tid: u32, address: u64, is_pi: bool, changed: bool) {
     if !address.is_multiple_of(4) {
         return;
     }
@@ -461,6 +513,7 @@ fn leave_word(mm: &Arc<Mm>, tid: u32, address: u64, changed: bool) {
     };
     let word = mm.with_faults(|space| space.update_word(VirtAddr::new(address), left));
     match word {
+        _ if is_pi => {}
         Ok(Ok(word)) if word & FUTEX_WAITERS != 0 => wake_address(mm, address, 1),
         Ok(Err(0)) if changed => wake_address(mm, address, 1),
         _ => {}

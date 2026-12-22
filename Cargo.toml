@@ -93,6 +93,7 @@ klog = { path = "crates/klog" }
 landlock = { path = "crates/landlock" }
 order = { path = "crates/order" }
 overlay = { path = "crates/overlay" }
+pi = { path = "crates/pi" }
 pressure = { path = "crates/pressure" }
 ptrace = { path = "crates/ptrace" }
 ram = { path = "crates/ram" }
