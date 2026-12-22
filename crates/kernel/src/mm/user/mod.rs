@@ -620,27 +620,26 @@ impl AddressSpace {
             if !self.is_free(old_end, new_end + PAGE_SIZE as u64) {
                 return self.brk();
             }
-            let heap = self
-                .vmas
-                .range_mut(..old_end)
-                .next_back()
-                .map(|(_, vma)| vma)
-                .filter(|vma| vma.end.as_u64() == old_end && vma.name == VmaName::Heap);
-            match heap {
-                Some(vma) => vma.end = VirtAddr::new(new_end),
-                None => {
-                    self.vmas.insert(
-                        old_end,
-                        Vma {
-                            start: VirtAddr::new(old_end),
-                            end: VirtAddr::new(new_end),
-                            protection: Protection::READ.union(Protection::WRITE),
-                            sharing: Sharing::Private,
-                            backing: Backing::Anonymous,
-                            traits: self.future,
-                            name: VmaName::Heap,
-                        },
-                    );
+            if self.vmas.len() > MAP_COUNT.load(Ordering::Relaxed) {
+                return self.brk();
+            }
+            let new = Vma {
+                start: VirtAddr::new(old_end),
+                end: VirtAddr::new(new_end),
+                protection: Protection::READ.union(Protection::WRITE),
+                sharing: Sharing::Private,
+                backing: Backing::Anonymous,
+                traits: self.future,
+                name: VmaName::Heap,
+            };
+            // The program may have changed what is there of the heap.
+            let last = self.vmas.range_mut(..old_end).next_back();
+            match last.map(|(_, vma)| vma) {
+                Some(vma) if vma.end.as_u64() == old_end && vma.goes_on_in(&new) => {
+                    vma.end = new.end;
+                }
+                _ => {
+                    self.vmas.insert(old_end, new);
                 }
             }
             self.counts.grow((new_end - old_end) / PAGE_SIZE as u64);
