@@ -681,30 +681,37 @@ impl<S: BlockSource> Filesystem<S> {
         self.put_ibody(inode, &attrs)
     }
 
-    /// Moves the inline data of regular file `ino` out of the inode, into
-    /// a block of its own, and returns that block and the bytes the caller
-    /// must write there before the next commit. `None` if the file has no
+    /// Moves the inline data of regular file `ino`, if it has any, out of the
+    /// inode into a block of its own, which `write` is given and brings to
+    /// the device. Only then does the inode name the block, so that nobody
+    /// reads what it held before: if `write` fails, the file keeps its
     /// inline data.
-    pub fn uninline(&mut self, ino: u32, now: Time) -> Result<Option<(u64, Vec<u8>)>, Error> {
+    pub fn uninline(
+        &mut self,
+        ino: u32,
+        now: Time,
+        write: impl FnOnce(u64, &[u8]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         self.state()?;
         self.stamp(now)?;
         let mut inode = self.load_to_change(ino)?;
         if !inode.is_inline() {
-            return Ok(None);
+            return Ok(());
         }
         let mut data = alloc::vec![0u8; inode.size as usize];
         self.read_inline(&inode, 0, &mut data)?;
         self.drop_inline_data(&mut inode)?;
         inode.flags = (inode.flags & !INLINE_DATA_FL) | EXTENTS_FL;
         inode.block = super::inode::empty_extent_root();
-        if data.is_empty() {
-            self.write_inode(&inode)?;
-            return Ok(None);
+        if !data.is_empty() {
+            let physical = self.map_first_block(&mut inode)?;
+            data.resize(self.sb.block_size as usize, 0);
+            if let Err(err) = write(physical, &data) {
+                self.free_blocks(physical, 1)?;
+                return Err(err);
+            }
         }
-        let physical = self.map_first_block(&mut inode)?;
-        self.write_inode(&inode)?;
-        data.resize(self.sb.block_size as usize, 0);
-        Ok(Some((physical, data)))
+        self.write_inode(&inode)
     }
 
     /// Maps the holes of logical blocks `first..first + count` of regular

@@ -442,9 +442,7 @@ impl Rig {
             return Ok(());
         }
         let now = self.now();
-        if let Some((block, bytes)) = self.fs.uninline(ino, now)? {
-            self.dev.put(block * bs, &bytes);
-        }
+        self.uninline(ino, now)?;
         let first = offset / bs;
         let last = (end as u64).div_ceil(bs);
         let runs = self.fs.allocate_unwritten(ino, first, last - first)?;
@@ -467,6 +465,13 @@ impl Rig {
         Ok(())
     }
 
+    fn uninline(&mut self, ino: u32, now: Time) -> Result<(), Error> {
+        let bs = self.fs.block_size() as u64;
+        let dev = self.dev.clone();
+        self.fs
+            .uninline(ino, now, |block, data| dev.write(&[(block * bs, data)]))
+    }
+
     pub fn truncate(&mut self, ino: u32, size: u64) -> Result<(), Error> {
         let bs = self.fs.block_size() as u64;
         let now = self.now();
@@ -476,9 +481,7 @@ impl Rig {
         let mut content = content.clone();
         let inode = match self.fs.truncate(ino, size, now) {
             Err(Error::FileTooBig) if self.fs.inode(ino)?.is_inline() => {
-                if let Some((block, bytes)) = self.fs.uninline(ino, now)? {
-                    self.dev.put(block * bs, &bytes);
-                }
+                self.uninline(ino, now)?;
                 self.fs.truncate(ino, size, now)?
             }
             result => result?,
