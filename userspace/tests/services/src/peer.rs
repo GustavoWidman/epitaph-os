@@ -65,7 +65,8 @@ fn main() -> ExitCode {
         ["open-files", pid, count] => {
             writer::open_files(pid.parse().unwrap(), count.parse().unwrap())
         }
-        ["sync"] => writer::sync(),
+        ["sync", rounds, burst] => writer::sync(rounds.parse().unwrap(), burst.parse().unwrap()),
+        ["lines", count, longest] => writer::lines(count.parse().unwrap(), longest),
         ["journal-permissions"] => writer::journal_parameters(false),
         ["journal-slots"] => writer::user_slots(),
         ["udev"] => udev(),

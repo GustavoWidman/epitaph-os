@@ -7,6 +7,10 @@ use unit::manager::Clock;
 
 mod control;
 pub use control::{Control, Operation, RotationStats};
+mod gate;
+pub use gate::Gate;
+mod notice;
+pub use notice::Notice;
 mod passed;
 mod queue;
 pub use passed::Passed;

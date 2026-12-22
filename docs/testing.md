@@ -779,7 +779,9 @@ A shell script `userspace/tests/services/<name>.sh` is the test `services::<name
 
 `services::credentials` loads credentials by name from the stores in their order of precedence and from the manager's own, renames them, loads a directory tree, lets the last setting of an ID win and falls back to `SetCredential=`. `services::credential_lifetime` changes the source and reads the original credential in a loop while post-start and reload commands run. It checks the stop command and removal of the directory for both `Type=simple` and `Type=exec`.
 
-`services::sync` has a unit write 768 lines at once, to its own output, to syslog and to the journal's native socket. The unit asks for a sync right away and then looks for every line in the journal's files, eight times over.
+`services::sync` has a unit write 768 lines at once, to its own output, to syslog and to the journal's native socket. The unit asks for a sync right away and then looks for every line in the journal's files, eight times over. It then does so once with 6,144 lines, more than the manager holds for the writer and no more than the files in `/run` have room for.
+
+`services::stalled` stops the journal's writer and later kills one with a full queue, while a service prints 40,000 lines. The service has to wait, for at most five seconds at a time, and the manager has to start another service meanwhile. The files then have to say how much was lost, and the next sync has to fail once.
 
 `services::tmpfiles_race` runs six `systemd-tmpfiles --create` on one configuration of 1200 directories, FIFOs, links and files at once and checks that all succeed.
 

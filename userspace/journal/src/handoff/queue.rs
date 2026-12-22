@@ -53,6 +53,8 @@ pub struct Queue {
     charged: usize,
     pub through: Option<u64>,
     pub loss: Loss,
+    /// How many records the writer has dealt with.
+    pub acknowledged: u64,
     pub published: u64,
     pub synced: u64,
     pub last_errno: i32,
@@ -255,6 +257,7 @@ impl Queue {
         }
         let item = self.pop();
         self.sent -= 1;
+        self.acknowledged += 1;
         if ack.published {
             self.published = ack.sequence
         } else {

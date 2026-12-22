@@ -170,6 +170,11 @@ impl Log {
         self.submit(manager, record, true);
     }
 
+    /// Whether the writer is behind and programs have to wait for it.
+    pub fn is_full(&mut self) -> bool {
+        self.writer.as_mut().is_some_and(Supervisor::is_full)
+    }
+
     /// A storage failure cannot recursively generate more writer traffic.
     pub fn writer_notice(&mut self, manager: &Units, text: String) {
         self.submit(manager, Entry::manager(None, 4, text).into(), false);
@@ -393,7 +398,10 @@ pub struct Stream {
     sender: Option<Sender>,
     /// Only PID 1's own service socketpairs have a fixed unit.
     fixed_unit: bool,
-    pub received: u64,
+    /// How much of what came was handled.
+    pub handled: u64,
+    /// What was read and there is no room for yet.
+    rest: Vec<u8>,
     unit: Option<Rc<str>>,
     identifier: Option<Rc<str>>,
     priority: u8,
@@ -421,7 +429,8 @@ impl Stream {
             socket,
             pid: None,
             sender: None,
-            received: 0,
+            handled: 0,
+            rest: Vec::new(),
             fixed_unit: true,
             lines: Lines::default(),
             unit: Some(unit.as_str().into()),
@@ -444,7 +453,8 @@ impl Stream {
             socket,
             pid: Some(sender.pid),
             sender: Some(sender),
-            received: 0,
+            handled: 0,
+            rest: Vec::new(),
             fixed_unit: false,
             lines: Lines::default(),
             unit: None,
@@ -467,20 +477,26 @@ impl Stream {
         manager: &Units,
         unit_of: &dyn Fn(Pid) -> Option<Name>,
     ) -> bool {
+        let rest = std::mem::take(&mut self.rest);
+        if !self.split(&rest, log, manager) {
+            return false;
+        }
         let mut buffer = [0; 16 << 10];
         for _ in 0..16 {
+            if log.is_full() {
+                break;
+            }
             let message = match sys::receive(&self.socket, &mut buffer) {
                 Ok(message) => message,
                 Err(error) => return error.kind() == io::ErrorKind::WouldBlock,
             };
-            self.received = self.received.saturating_add(message.length as u64);
-            let mut lines = std::mem::take(&mut self.lines);
             if message.truncated {
                 return false;
             }
             let sender = message.sender.filter(|s| s.pid > 0);
             if message.length == 0 || sender != self.sender {
                 let mut valid = true;
+                let mut lines = std::mem::take(&mut self.lines);
                 lines.finish(|text| valid = self.line(text, log, manager));
                 if !valid || message.length == 0 {
                     return false;
@@ -490,15 +506,39 @@ impl Stream {
             if !self.fixed_unit {
                 self.unit = sender.and_then(|s| log.sender_unit(s, unit_of));
             }
+            if !self.split(&buffer[..message.length], log, manager) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn unhandled(&self) -> u64 {
+        self.rest.len() as u64
+    }
+
+    /// Hands over the lines of what was read, and keeps those that there is
+    /// no room for. One read can hold more of them than the writer's queue.
+    /// Returns whether they make sense.
+    fn split(&mut self, bytes: &[u8], log: &mut Log, manager: &Units) -> bool {
+        let mut lines = std::mem::take(&mut self.lines);
+        let mut used = 0;
+        for piece in bytes.split_inclusive(|byte| *byte == b'\n') {
+            if log.is_full() {
+                break;
+            }
+            used += piece.len();
             let mut valid = true;
-            lines.push(&buffer[..message.length], |text| {
+            lines.push(piece, |text| {
                 valid = valid && self.line(text, log, manager);
             });
-            self.lines = lines;
             if !valid {
                 return false;
             }
         }
+        self.lines = lines;
+        self.handled += used as u64;
+        self.rest = bytes[used..].to_vec();
         true
     }
 
