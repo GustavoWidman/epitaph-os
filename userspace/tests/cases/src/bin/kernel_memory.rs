@@ -37,7 +37,7 @@ struct Kind {
 /// What the objects of each kind take in all while they are counted.
 const WANTED: u64 = 6 * M;
 
-const KINDS: [Kind; 5] = [
+const KINDS: [Kind; 7] = [
     Kind {
         name: "page tables",
         key: "pagetables ",
@@ -67,6 +67,18 @@ const KINDS: [Kind; 5] = [
         key: "kernel ",
         make: rings,
         enough: 3,
+    },
+    Kind {
+        name: "sockets",
+        key: "slab ",
+        make: sockets,
+        enough: 8000,
+    },
+    Kind {
+        name: "interests of epoll",
+        key: "slab ",
+        make: interests,
+        enough: 60,
     },
 ];
 
@@ -216,5 +228,34 @@ fn rings() -> Step {
         let mut params = [0u32; 30];
         let args = [ENTRIES, params.as_mut_ptr() as u64];
         must(call(Sys::io_uring_setup, args), "a ring");
+    })
+}
+
+fn sockets() -> Step {
+    const UNIX_STREAM: [u64; 3] = [1, 1, 0];
+    Box::new(|| {
+        let mut ends = [0i32; 2];
+        let [family, kind, protocol] = UNIX_STREAM;
+        let args = [family, kind, protocol, ends.as_mut_ptr() as u64];
+        must(call(Sys::socketpair, args), "a pair of sockets");
+    })
+}
+
+/// Instances that each watch the same files.
+fn interests() -> Step {
+    const WATCHED: usize = 1000;
+    const ADD: u64 = 1;
+    let mut files = Vec::new();
+    Box::new(move || {
+        while files.len() < WATCHED {
+            files.push(must(call(Sys::eventfd2, [0, 0]), "a file to watch"));
+        }
+        let instance = must(call(Sys::epoll_create1, [0]), "an epoll instance");
+        // Readable. The two layouts of the structure begin alike.
+        let event = [1u32, 0, 0, 0];
+        for &file in &files {
+            let args = [instance, ADD, file, event.as_ptr() as u64];
+            must(call(Sys::epoll_ctl, args), "an interest");
+        }
     })
 }
