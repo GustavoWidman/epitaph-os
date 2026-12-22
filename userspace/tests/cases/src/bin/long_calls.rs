@@ -11,7 +11,7 @@ use cases::memory::{
     file, Region, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, PAGE, PROT_NONE, PROT_READ,
     PROT_RW,
 };
-use cases::raw::{call, Sys};
+use cases::raw::{call, Sys, EFAULT};
 use cases::supervise::end_with_parent;
 use cases::turns::is_epitaph;
 use cases::{cpu, emulated, fail, gap, shared_host, sys};
@@ -178,7 +178,12 @@ fn main() {
     let words = unsafe { &*state.at.cast::<Words>() };
     cpu::pin(0);
 
+    let addresses = [state.at as u64];
+    let nowhere = [0, 1, addresses.as_ptr() as u64, 0, 0, 0];
     let mut bad = Vec::new();
+    if call(Sys::move_pages, nowhere) != Err(EFAULT) {
+        bad.push("move_pages has nowhere to say where pages are".to_string());
+    }
     let is_timed = !emulated() && !shared_host();
     for &call in CALLS.iter().filter(|_| is_timed) {
         if !leaves_the_cpu(words, call) {

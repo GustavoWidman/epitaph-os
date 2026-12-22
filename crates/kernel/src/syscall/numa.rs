@@ -194,9 +194,7 @@ pub fn move_pages(pid: Pid, count: u64, pages: u64, nodes: u64, status: u64, fla
             Ok(()) => 0,
             Err(err) => -(err as i32),
         };
-        if status != 0 {
-            uaccess::write(status + at * 4, &shown)?;
-        }
+        uaccess::write(status + at * 4, &shown)?;
     }
     Ok(0)
 }
