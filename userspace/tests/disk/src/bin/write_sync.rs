@@ -1,4 +1,4 @@
-//! Writes on the ext4 root made durable without `fsync`: through `O_SYNC`,
+//! Writes on the root made durable without `fsync`: through `O_SYNC`,
 //! `O_DSYNC` and `O_DIRECT` descriptors, `sync_file_range` and `syncfs`;
 //! `statfs` counting the blocks and inodes a file takes and gives back; and
 //! a second mount of the root device let go with `MNT_DETACH` while a file
@@ -14,7 +14,10 @@ use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 
 use cases::fail;
-use disk::written::{finish, must, Model, Rng, PAGE};
+use disk::{
+    is_on_cairn, root,
+    written::{finish, must, Model, Rng, PAGE},
+};
 
 const ROOT: &str = "/written/sync";
 const O_DSYNC: c_int = 0o10000;
@@ -189,7 +192,8 @@ fn statvfs(file: &File) -> Statvfs {
 }
 
 /// `statfs` counts the blocks and inode a synced file takes, and has them
-/// back once the file is removed and synced.
+/// back once the file is removed and synced. Without a limit of inodes it
+/// says that there are none.
 fn counts(rng: &mut Rng) {
     let root = must(File::open("/"), "opening /");
     let path = format!("{ROOT}/counted");
@@ -208,7 +212,8 @@ fn counts(rng: &mut Rng) {
     );
     let during = statvfs(&root);
     let taken = before.bfree.saturating_sub(during.bfree);
-    if taken < len as u64 / BLOCK || before.ffree != during.ffree + 1 {
+    let inode = u64::from(!is_on_cairn());
+    if taken < len as u64 / BLOCK || before.ffree != during.ffree + inode {
         fail(format!(
             "a {len}-byte file took {taken} blocks and {} inodes in statfs",
             before.ffree as i64 - during.ffree as i64
@@ -229,22 +234,14 @@ fn counts(rng: &mut Rng) {
 /// Mounts the root's device a second time, opens a file through it, and
 /// lets the mount go with `MNT_DETACH` while the file stays readable.
 fn detach(model: &Model) {
-    let device = fs::read_to_string("/proc/mounts")
-        .ok()
-        .and_then(|mounts| {
-            mounts
-                .lines()
-                .find(|line| line.split(' ').nth(1) == Some("/"))
-                .and_then(|line| line.split(' ').next().map(str::to_string))
-        })
-        .unwrap_or_else(|| fail("/proc/mounts names no device for /"));
+    let (device, fstype) = root();
     let target = "/tmp/again";
     must(
         fs::create_dir_all(target),
         "creating the second mount point",
     );
-    let (source, at, fstype) = (c(&device), c(target), c("ext4"));
-    // SAFETY: the strings are NUL-terminated; ext4 takes no data here.
+    let (source, at, fstype) = (c(&device), c(target), c(&fstype));
+    // SAFETY: the strings are NUL-terminated; neither type takes data here.
     check(
         unsafe {
             mount(

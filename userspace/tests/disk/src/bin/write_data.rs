@@ -12,11 +12,15 @@ use std::io;
 use std::os::unix::io::AsRawFd;
 
 use cases::fail;
-use disk::written::{finish, must, set_len, write_at, write_new, Model, Rng, PAGE};
+use disk::{
+    is_on_cairn,
+    written::{finish, must, set_len, write_at, write_new, Model, Rng, PAGE},
+};
 
 const ROOT: &str = "/written/data";
 const BIG_BYTES: usize = 24 << 20;
 const OVERWRITES: usize = 300;
+const EOPNOTSUPP: i32 = 95;
 const FALLOC_FL_KEEP_SIZE: c_int = 1;
 const FALLOC_FL_PUNCH_HOLE: c_int = 2;
 const FALLOC_FL_ZERO_RANGE: c_int = 0x10;
@@ -64,9 +68,17 @@ fn check(ret: c_int, what: &str) {
     }
 }
 
+/// Allocates, zeroes or frees a range. A Cairn volume only frees, and refuses
+/// the rest without a change.
 fn falloc(file: &File, mode: c_int, offset: usize, len: usize) {
     // SAFETY: a plain call on an open descriptor.
     let ret = unsafe { fallocate(file.as_raw_fd(), mode, offset as i64, len as i64) };
+    if mode & FALLOC_FL_PUNCH_HOLE == 0 && is_on_cairn() {
+        if ret != -1 || io::Error::last_os_error().raw_os_error() != Some(EOPNOTSUPP) {
+            fail(format!("fallocate mode {mode:#x} gave {ret} on Cairn"));
+        }
+        return;
+    }
     check(ret, &format!("fallocate mode {mode:#x} at {offset}+{len}"));
 }
 
@@ -120,7 +132,9 @@ fn fallocates(model: &mut Model, rng: &mut Rng) {
     );
     model.get_mut(&path).unwrap()[5 * PAGE + 7..14 * PAGE + 7].fill(0);
     falloc(&file, FALLOC_FL_ZERO_RANGE, 30 * PAGE + 11, 3 * PAGE);
-    model.get_mut(&path).unwrap()[30 * PAGE + 11..33 * PAGE + 11].fill(0);
+    if !is_on_cairn() {
+        model.get_mut(&path).unwrap()[30 * PAGE + 11..33 * PAGE + 11].fill(0);
+    }
     // Past the end with KEEP_SIZE: the size stays.
     falloc(&file, FALLOC_FL_KEEP_SIZE, 64 * PAGE, 16 * PAGE);
     must(file.sync_all(), "fsync of the fallocated file");

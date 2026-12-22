@@ -11,6 +11,7 @@ use std::os::unix::fs::{FileExt, OpenOptionsExt};
 
 use cases::fail;
 use disk::device::{self, Aligned, O_DIRECT};
+use disk::is_on_cairn;
 use disk::written::{finish, must, write_new, Model, Rng, PAGE};
 
 const ROOT: &str = "/written/direct";
@@ -189,7 +190,8 @@ fn coherent(model: &mut Model, rng: &mut Rng) {
 }
 
 /// A direct write is on the disk when it returns, and a direct read comes
-/// from it, as the disk's request counters show.
+/// from it, as the disk's request counters show. On Cairn what the page cache
+/// has comes from there.
 fn reaches_disk(model: &mut Model, rng: &mut Rng) {
     let path = format!("{ROOT}/counted");
     let file = open_direct(&path);
@@ -210,7 +212,7 @@ fn reaches_disk(model: &mut Model, rng: &mut Rng) {
     let before = device::counters(disk);
     must(file.read_exact_at(&mut buf, 0), "a direct read");
     let after = device::counters(disk);
-    if after.read_sectors - before.read_sectors < sectors {
+    if after.read_sectors - before.read_sectors < sectors && !is_on_cairn() {
         fail(format!(
             "a direct read of {sectors} sectors read {} from the disk",
             after.read_sectors - before.read_sectors
