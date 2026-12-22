@@ -364,17 +364,22 @@ pub(super) fn ioctl(tty: &Arc<Terminal>, cmd: u32, arg: u64) -> vfs::Result<u64>
         GIO_UNIMAP..=PIO_UNIMAPCLR | PIO_FONTRESET | GIO_CMAP..=KDFONTOP => {
             font::ioctl(tty, cmd, arg, permit)?
         }
-        TIOCLINUX => return linux(arg, permit),
+        TIOCLINUX => return linux(tty, arg),
         _ => keyboard::ioctl(tty, cmd, arg)?,
     }
     Ok(0)
 }
 
-fn linux(arg: u64, permit: bool) -> vfs::Result<u64> {
-    use crate::uaccess;
+/// `TIOCLINUX`, for who has `tty` as controlling terminal or administers the
+/// machine. It tells of the console in front, which others may use.
+fn linux(tty: &Arc<Terminal>, arg: u64) -> vfs::Result<u64> {
+    use crate::{process, uaccess};
+    if !super::job::is_controlling(tty) {
+        process::require(cred::Capability::SysAdmin)?;
+    }
     let command = uaccess::read::<u8>(arg)?;
     match command {
-        TIOCL_UNBLANKSCREEN | TIOCL_BLANKSCREEN if permit => {
+        TIOCL_UNBLANKSCREEN | TIOCL_BLANKSCREEN => {
             BLANK.store(command == TIOCL_BLANKSCREEN, Ordering::Release);
             changed(active());
             switch::event(
@@ -402,11 +407,11 @@ fn linux(arg: u64, permit: bool) -> vfs::Result<u64> {
             uaccess::write(arg, &u8::from(report))?;
         }
         // The firmware provides no VESA power controls. Validate its mode byte.
-        TIOCL_SETVESABLANK if permit => {
+        TIOCL_SETVESABLANK => {
             let _ = uaccess::read::<u8>(arg + 1)?;
         }
         TIOCL_SETKMSGREDIRECT => {
-            crate::process::require(cred::Capability::SysAdmin)?;
+            process::require(cred::Capability::SysAdmin)?;
             let number = uaccess::read::<u8>(arg + 1)? as u32;
             if number > LAST {
                 return Err(Errno::EINVAL);
@@ -414,7 +419,7 @@ fn linux(arg: u64, permit: bool) -> vfs::Result<u64> {
             REDIRECT.store(number, Ordering::Release);
         }
         TIOCL_GETFGCONSOLE => return Ok(u64::from(active() - 1)),
-        TIOCL_SCROLLCONSOLE if permit => {
+        TIOCL_SCROLLCONSOLE => {
             let lines = uaccess::read::<i32>(arg + size_of::<i32>() as u64)?;
             get(0)?
                 .state
@@ -434,9 +439,6 @@ fn linux(arg: u64, permit: bool) -> vfs::Result<u64> {
             })
         }
         TIOCL_GETKMSGREDIRECT => return Ok(REDIRECT.load(Ordering::Acquire).into()),
-        TIOCL_UNBLANKSCREEN | TIOCL_SETVESABLANK | TIOCL_SCROLLCONSOLE | TIOCL_BLANKSCREEN => {
-            return Err(Errno::EPERM)
-        }
         _ => return Err(Errno::EINVAL),
     }
     Ok(0)
