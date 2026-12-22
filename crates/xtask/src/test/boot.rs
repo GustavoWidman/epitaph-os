@@ -387,6 +387,11 @@ impl Session {
             );
         }
         let card = match image {
+            // Its driver's tests need no more than the gateway.
+            Image::Ktest => Some(Card {
+                isolated: true,
+                ..Card::default()
+            }),
             // For udev to name. What its services ask of the world would
             // leave the host otherwise.
             Image::Nixos

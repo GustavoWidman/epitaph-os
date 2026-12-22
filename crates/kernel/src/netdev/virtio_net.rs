@@ -42,6 +42,8 @@ use net::wire::ethernet::{self, Mac};
 use spin::Once;
 use virtio::Segment;
 mod rx;
+#[cfg(feature = "ktest")]
+pub(crate) mod test;
 mod tx;
 use rx::Rx;
 use tx::Tx;
@@ -339,6 +341,8 @@ pub fn probe(on: &Arc<device::Device>, function: Function) -> Result<(), &'stati
         // Frames that came before the thread did.
         net.rx_interrupt(index);
     }
+    #[cfg(feature = "ktest")]
+    test::CARD.call_once(|| net.clone());
     let mut names = String::new();
     for (bit, name) in FEATURE_NAMES {
         if has(bit) {

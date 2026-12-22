@@ -10,9 +10,24 @@ use crate::{
 };
 use alloc::vec::Vec;
 use buffer::Buffer;
-use core::sync::atomic::Ordering;
+use core::{sync::atomic::Ordering, time::Duration};
 use net::{bytes::PIECES, vnet, wire::ethernet, Payload};
 use virtio::Segment;
+
+/// How long the thread leaves a card that there is no memory for alone, so
+/// that others have the CPU to free some.
+const RETRY: Duration = Duration::from_millis(20);
+
+/// What is left to do after a poll.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Left {
+    /// Nothing: the queue's interrupts are back on.
+    Nothing,
+    /// More frames may wait.
+    Frames,
+    /// The device has too few buffers, and there is no memory for more.
+    Buffers,
+}
 
 /// A frame that some of its buffers came of.
 struct Merge {
@@ -82,7 +97,7 @@ impl Rx {
     }
 
     /// How many buffers the device holds.
-    fn held(&self) -> u16 {
+    pub(super) fn held(&self) -> u16 {
         self.queue.ring.size() - self.queue.ring.free()
     }
 
@@ -101,6 +116,10 @@ impl Net {
     /// A buffer for the device to receive into; `None` without memory for
     /// one in a single piece.
     fn receive_buffer(&self, rx: &mut Rx) -> Option<Buffer> {
+        #[cfg(feature = "ktest")]
+        if super::test::NO_MEMORY.load(Ordering::Relaxed) {
+            return None;
+        }
         if let Some(mut spare) = rx.spare.pop() {
             spare.clear();
             return Some(spare);
@@ -199,12 +218,12 @@ impl Net {
     }
 
     /// Takes up to `budget` frames off the receive queue of `pair` and
-    /// hands them to the stack. Returns whether more may wait, leaving the
-    /// queue's interrupts off; else they are back on, and the poller, when
+    /// hands them to the stack. The queue's interrupts stay off if anything
+    /// is left to do; else they are back on, and the poller, when
     /// `poller` says it is the caller, has stopped. Interrupts come back
     /// only once every frame taken has been handed on, so one cannot hand
     /// on a newer frame first.
-    fn poll(&self, pair: &Pair, budget: usize, poller: bool) -> bool {
+    fn poll(&self, pair: &Pair, budget: usize, poller: bool) -> Left {
         crate::irq::count::receive();
         let mut frames = Vec::with_capacity(budget);
         let mut left = budget;
@@ -226,13 +245,13 @@ impl Net {
                 // Without buffers there no interrupt would come.
                 let receives = self.refill(&mut rx);
                 if taken == 0 && !receives {
-                    return true;
+                    return Left::Buffers;
                 }
                 if taken == 0 && !rx.queue.ring.enable_interrupts() {
                     if poller {
                         pair.polling.store(false, Ordering::Release);
                     }
-                    return false;
+                    return Left::Nothing;
                 }
             }
             left -= taken;
@@ -244,7 +263,7 @@ impl Net {
             }
         }
         crate::percpu::this().backlog.squeezed();
-        true
+        Left::Frames
     }
 
     /// A receive interrupt: polls once, and leaves the rest to the thread.
@@ -259,7 +278,7 @@ impl Net {
                 return;
             }
         }
-        if self.poll(pair, qdisc::budget(usize::from(QUEUE_SIZE)), false) {
+        if self.poll(pair, qdisc::budget(usize::from(QUEUE_SIZE)), false) != Left::Nothing {
             pair.polling.store(true, Ordering::Release);
             if let Some(task) = pair.poller.get() {
                 sched::wake(task);
@@ -269,14 +288,18 @@ impl Net {
 
     /// The receive thread of pair `index`, on its CPU: polls while frames
     /// keep coming, a budget at a time, then sleeps until the interrupt
-    /// finds more than one budget.
+    /// finds more than one budget, or no memory for buffers.
     pub(super) fn poll_forever(&self, index: usize) {
         let pair = &self.pairs()[index];
         sched::current().count_as_deferred();
         loop {
             sched::sleep_until_woken(None, || pair.polling.load(Ordering::Acquire));
-            while self.poll(pair, qdisc::budget(usize::from(QUEUE_SIZE)), true) {
-                sched::yield_now();
+            loop {
+                match self.poll(pair, qdisc::budget(usize::from(QUEUE_SIZE)), true) {
+                    Left::Nothing => break,
+                    Left::Frames => sched::yield_now(),
+                    Left::Buffers => sched::sleep(RETRY),
+                }
             }
         }
     }
