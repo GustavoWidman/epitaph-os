@@ -1,0 +1,249 @@
+# Epitaph on a machine that NixOS runs: each generation gets a second system
+# under Epitaph's service manager, and a boot entry for it beside its own.
+# See docs/installed.md.
+{ config, lib, pkgs, extendModules, ... }:
+let
+  cfg = config.boot.epitaph;
+  efi = config.boot.loader.efi.efiSysMountPoint;
+  root = config.fileSystems."/" or { };
+
+  # The machine again, with its units and activation built for Epitaph. It
+  # belongs to the generation, so what does not build here fails the whole
+  # generation before anything on the machine changes.
+  system = extendModules {
+    modules = [
+      ../epitaph.nix
+      cfg.configuration
+      inner
+    ];
+  };
+  toplevel = system.config.system.build.toplevel;
+
+  inner = { config, lib, pkgs, ... }: {
+    boot.epitaph = {
+      enable = lib.mkForce false;
+      compiled.enable = true;
+    };
+    # The Linux half has these.
+    boot.kernel.enable = lib.mkForce false;
+    boot.initrd.enable = lib.mkForce false;
+    boot.loader = {
+      grub.enable = lib.mkForce false;
+      systemd-boot.enable = lib.mkForce false;
+      efi.canTouchEfiVariables = lib.mkForce false;
+    };
+    boot.kernelParams = lib.optional cfg.journal "epitaph.journal-writer=1";
+    system.systemBuilderCommands = ''
+      ln -s ${programs config} "$out/epitaph-programs"
+    '';
+
+    systemd.services.epitaph-confirm = {
+      description = "Confirm the boot of Epitaph";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "multi-user.target" ];
+      # The boot loader's files are needed at the start and at the stop.
+      unitConfig = {
+        DefaultDependencies = false;
+        RequiresMountsFor = [ efi "/var/lib/epitaph" ];
+        ConditionKernelCommandLine = "epitaph.entry";
+      };
+      conflicts = [ "shutdown.target" ];
+      before = [ "shutdown.target" ];
+      # A switch must not take this for the end of the boot.
+      restartIfChanged = false;
+      path = [ config.systemd.package pkgs.coreutils pkgs.gnugrep pkgs.iproute2 ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        TimeoutStartSec = "infinity";
+        ExecStop = "${entries} ${efi} stop";
+      };
+      script = ''
+        # The kernel's deadline ends this when the check never passes.
+        until ${pkgs.writeShellScript "epitaph-check" "set -eu\n${cfg.confirm}"}; do
+          sleep 2
+        done
+        ${entries} ${efi} confirm
+      '';
+    };
+  };
+
+  programs = inner: pkgs.runCommandLocal "epitaph-programs" { } ''
+    mkdir $out
+    for program in init agenix-decrypt home-activate ${
+      lib.optionalString inner.boot.epitaph.translator.enable "translator"
+    }; do
+      ln -s ${cfg.package}/lib/epitaph/$program $out/$program
+    done
+  '';
+
+  initramfs = pkgs.runCommandLocal "epitaph-initramfs" {
+    nativeBuildInputs = [ pkgs.buildPackages.python3 ];
+  } ''
+    python3 ${./initramfs.py} ${cfg.package}/lib/epitaph/init ${pkgs.e2fsprogs.bin}/bin/e2fsck $out
+  '';
+
+  entries = pkgs.writeShellScript "epitaph-entries" ''
+    export PATH=${lib.makeBinPath [ config.systemd.package ]}
+    exec ${pkgs.python3}/bin/python3 -B ${./entries.py} "$@"
+  '';
+
+  options = lib.concatStringsSep " " (
+    system.config.boot.kernelParams
+    ++ lib.optional (root.noCheck or false) "fsck.mode=skip"
+    ++ [
+      "root=${root.device}"
+      "rootflags=${lib.concatStringsSep "," (lib.filter (o: !lib.hasPrefix "x-" o) root.options)}"
+      "rdinit=/epitaph-root"
+      "epitaph.system=${toplevel}"
+      "epitaph.trial=${toString cfg.deadline}"
+      "panic=5"
+    ]
+  );
+  spec = pkgs.writeText "epitaph-boot.json" (builtins.toJSON {
+    kernel = "${cfg.package}/kernel.elf";
+    loader = "${cfg.package}/loader.efi";
+    initramfs = "${initramfs}";
+    inherit options;
+  });
+
+  # On Epitaph the generation's Epitaph half takes the place of the running
+  # system, and the boot loader is NixOS's as always.
+  switch = pkgs.writeShellScript "switch-to-configuration" ''
+    if [ ! -e /proc/sys/kernel/epitaph_trial ]; then
+      exec @out@/bin/switch-to-nixos "$@"
+    fi
+    set -e
+    epitaph=@out@/epitaph/bin/switch-to-configuration
+    if [ ! -x "$epitaph" ]; then
+      echo "epitaph: this generation has nothing to run on Epitaph" >&2
+      exit 1
+    fi
+    case "''${1-}" in
+      boot)
+        exec @out@/bin/switch-to-nixos boot
+        ;;
+      switch)
+        "$epitaph" check
+        @out@/bin/switch-to-nixos boot
+        exec "$epitaph" test
+        ;;
+      *)
+        exec "$epitaph" "$@"
+        ;;
+    esac
+  '';
+
+  # What brings the network up says so to this target.
+  waiters = lib.attrNames (lib.filterAttrs
+    (_: s: s.enable && lib.elem "network-online.target" (s.wantedBy ++ s.requiredBy))
+    config.systemd.services);
+  sshd = config.services.openssh;
+in
+{
+  options.boot.epitaph = {
+    enable = lib.mkEnableOption ''
+      running this machine on Epitaph. NixOS stays in the boot menu, and the
+      machine returns to it when Epitaph does not come up'';
+
+    package = lib.mkOption {
+      type = lib.types.package;
+      default = import ./release.nix { inherit lib pkgs; };
+      defaultText = lib.literalMD "the release that `nixos/installed/release.json` names";
+      description = ''
+        The kernel, the loader and the programs of Epitaph. The flake's
+        package `epitaph` builds the same from source.
+      '';
+    };
+
+    configuration = lib.mkOption {
+      type = lib.types.deferredModule;
+      default = { };
+      example = lib.literalExpression ''{ boot.epitaph.translator.enable = false; }'';
+      description = "NixOS configuration for the machine on Epitaph alone.";
+    };
+
+    journal = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Whether Epitaph writes its journal to files, those that NixOS writes
+        too. Without them its log is gone after each boot.
+      '';
+    };
+
+    deadline = lib.mkOption {
+      type = lib.types.ints.between 30 86400;
+      default = 300;
+      description = ''
+        The seconds that a boot has from the start of the kernel until it is
+        confirmed. At the end the machine restarts into NixOS.
+      '';
+    };
+
+    confirm = lib.mkOption {
+      type = lib.types.lines;
+      description = ''
+        Shell commands that check a boot after `multi-user.target`. They run
+        until they succeed, which confirms the boot. The module's own wait for
+        the network and for OpenSSH, if the configuration has them. A definition
+        adds commands after those, and one with `lib.mkForce` replaces them.
+      '';
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = config.boot.loader.systemd-boot.enable;
+        message = "boot.epitaph.enable needs boot.loader.systemd-boot.enable.";
+      }
+      {
+        assertion = !(config.boot.loader.systemd-boot.bootCounting.enable or false);
+        message = "boot.epitaph.enable counts boots itself. Disable boot.loader.systemd-boot.bootCounting.";
+      }
+      {
+        assertion = (config.boot.loader.systemd-boot.xbootldrMountPoint or null) == null;
+        message = "boot.epitaph.enable does not support boot.loader.systemd-boot.xbootldrMountPoint.";
+      }
+      {
+        assertion = lib.versionAtLeast config.systemd.package.version "260";
+        message = "boot.epitaph.enable needs systemd-boot 260 or newer, which can prefer an entry while it has tries.";
+      }
+      {
+        assertion = (root.fsType or null) == "ext4" && lib.hasPrefix "/dev/" (toString (root.device or ""));
+        message = "boot.epitaph.enable needs fileSystems.\"/\" to be ext4 on a device under /dev.";
+      }
+      {
+        assertion = config.boot.initrd.luks.devices == { };
+        message = "Epitaph cannot open the LUKS devices of boot.initrd.luks.devices.";
+      }
+    ];
+
+    boot.epitaph.confirm = lib.mkBefore (''
+      systemctl start network-online.target
+    '' + lib.concatMapStrings (name: ''
+      if systemctl is-failed --quiet ${name}.service; then exit 1; fi
+    '') waiters + lib.optionalString sshd.enable (
+      if sshd.startWhenNeeded then ''
+        systemctl is-active --quiet sshd.socket
+      '' else lib.concatMapStrings (port: ''
+        ss -Hltn 'sport = :${toString port}' | grep -q .
+      '') sshd.ports
+    ));
+
+    boot.loader.systemd-boot.extraInstallCommands = lib.mkAfter ''
+      ${entries} ${efi} install "$1"
+    '';
+
+    system.systemBuilderCommands = ''
+      ln -s ${toplevel} "$out/epitaph"
+      ln -s ${spec} "$out/epitaph-boot.json"
+    '';
+    system.activatableSystemBuilderCommands = lib.mkAfter ''
+      mv "$out/bin/switch-to-configuration" "$out/bin/switch-to-nixos"
+      substitute ${switch} "$out/bin/switch-to-configuration" --subst-var out
+      chmod +x "$out/bin/switch-to-configuration"
+    '';
+  };
+}

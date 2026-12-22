@@ -4,6 +4,8 @@ A NixOS configuration boots on Epitaph, and on Linux, under systemd or under Epi
 
 ## Boot your own machine
 
+This section boots a configuration in QEMU. To run it on a machine that has NixOS, see [installed.md](installed.md).
+
 Save this as `machine.nix`. Use a throwaway password here because `initialPassword` puts it in the Nix store.
 
 ```nix

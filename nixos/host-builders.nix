@@ -81,6 +81,14 @@ let
         callPackages = lib.callPackagesWith (pkgs // { inherit (host) gixy; });
       };
       buildPackages = host // linuxTools;
+      # depmod is a Linux program. A tree without modules needs none.
+      aggregateModules = modules:
+        if modules == [ ] then
+          lib.makeOverridable ({ name }: host.runCommandLocal name { } "mkdir $out") {
+            name = "kernel-modules";
+          }
+        else
+          target.aggregateModules modules;
       makeDBusConf = host.makeDBusConf.override { inherit (target) dbus; };
       callPackage = lib.callPackageWith pkgs;
       # The module system calls this with the configuration's overlays.

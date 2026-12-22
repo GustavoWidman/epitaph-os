@@ -1,0 +1,88 @@
+# Epitaph on an installed machine
+
+A machine that runs NixOS with systemd-boot can run Epitaph from the same root filesystem, for good. NixOS stays in the boot menu, and the machine returns to it by itself when Epitaph does not come up. To try Epitaph for one boot without writing to the root, see [a one-time boot beside NixOS](boot.md#a-one-time-boot-beside-nixos).
+
+```nix
+{
+  inputs.epitaph.url = "github:GustavoWidman/epitaph-os";
+  outputs = { nixpkgs, epitaph, ... }: {
+    nixosConfigurations.machine = nixpkgs.lib.nixosSystem {
+      modules = [
+        ./configuration.nix
+        epitaph.nixosModules.default
+        { boot.epitaph.enable = true; }
+      ];
+    };
+  };
+}
+```
+
+Then run `nixos-rebuild switch` or `boot`, and restart. The first boot of Epitaph also finds out whether [the firmware counts boots](#the-count). Later switches work from either system.
+
+## Options
+
+- `boot.epitaph.package` has the kernel, the loader and the programs. By default it is the release that `nixos/installed/release.json` names, fetched by its hash. The flake's package `epitaph` builds the same from source, and its packages `kernel`, `loader` and `init` build the parts. Without a release for the machine's architecture, evaluation fails with a message that names this option.
+- `boot.epitaph.configuration` is NixOS configuration for the machine on Epitaph alone.
+- `boot.epitaph.journal`, on by default, keeps Epitaph's journal in the files that NixOS writes too.
+- `boot.epitaph.confirm` has shell commands that say whether a boot is good. They run after `multi-user.target`, again and again until they succeed. The module's own wait for `network-online.target` and for OpenSSH to listen, if it is enabled. A definition adds commands after those, such as a check that a VPN is up. One with `lib.mkForce` replaces them.
+- `boot.epitaph.deadline` is how many seconds a boot has to get there, 300 by default.
+
+## Requirements
+
+The machine needs systemd-boot 260 or newer, an ext4 root under `/dev`, and an ESP with room for the kernel, about as much as for one of Linux. The module refuses LUKS devices in the initrd, `xbootldrMountPoint` and NixOS's own `bootCounting`. Epitaph's loader is not signed, so with Secure Boot on the machine keeps starting NixOS, and a switch says so. [What does not work](nixos.md#what-does-not-work) applies as well.
+
+## Generations
+
+A generation of the machine is one of NixOS as always, with a second system in it, `epitaph`. That is the same configuration with units and activation built for Epitaph's service manager. Because it is part of the generation, a half for Epitaph that does not evaluate or build fails the whole build, and `nixos-rebuild` stops before it changes the machine.
+
+On NixOS, `switch-to-configuration` does what it always did. On Epitaph, `switch` first installs the boot entries and then starts the Epitaph half in place of the running one, `test` does only the latter, and `boot` only the former. A generation without the module has nothing to run on Epitaph. To return to one from there, install it with `boot` and restart.
+
+## Boot entries
+
+After NixOS writes its entries, `nixos/installed/entries.py` gives each generation that has a half for Epitaph an entry of its own. Entries and files go once no generation names them. The kernel, the loader and the initramfs are in `/EFI/epitaph`, named by their contents, so that generations share them. Each file is written beside its final name, synced and renamed. Before a copy the script checks that the ESP has room for it with 1 MiB to spare. If it has none for the new generation, the switch fails and the machine starts NixOS.
+
+### The count
+
+The name of an entry, such as `epitaph-0123+1.conf`, says that it has one try left. systemd-boot renames it to `epitaph-0123+0-1.conf` before it starts the kernel. `preferred` in `loader.conf` selects Epitaph's entry only while it has tries. `default` selects that of NixOS. The entry names the loader with `linux`, not `efi`, as systemd-boot counts no boots of an entry with `efi`.
+
+1. A switch gives the entry its try.
+2. The boot takes it.
+3. Once the boot is good, `epitaph-confirm.service` gives it back.
+
+So nothing has to work for the machine to return to NixOS: not the kernel, not the disk, not the program that would have noticed. NixOS then stays until the next `switch` or `boot`.
+
+This needs firmware that can rename a file on the ESP. systemd-boot starts the entry even if it cannot, and then a boot that fails would repeat for ever. So the first switch leaves NixOS the default and selects Epitaph for one boot with an EFI variable. When that boot is confirmed, the service looks at the entry's name. If the count fell, it notes so in `/var/lib/epitaph/counts` and prefers Epitaph from then on. If not, NixOS stays the default, and the journal and each switch say so. Epitaph then starts with `bootctl set-oneshot`, which NixOS can do. Remove the file to test again, for example after an update of the firmware.
+
+### A boot that fails
+
+The kernel resets the machine when the deadline passes, [as in a boot on trial](boot.md#a-boot-on-trial). That covers a program, a driver or a CPU that hangs. A panic resets it after five seconds.
+
+After a failed boot the machine starts NixOS on every restart. It does not try Epitaph again until the next `nixos-rebuild switch` or `boot`, even of the same configuration.
+
+A confirmed boot has no deadline. If it crashes later, the machine starts Epitaph again. After three boots in a row that were confirmed and did not end in a shutdown, the fourth one does not get its try back, and the next start is NixOS unless that boot shuts down in order.
+
+### Removing Epitaph
+
+Only the module collects its entries and files. A switch to a generation without it makes NixOS the default, but leaves `/EFI/epitaph` and the entries `epitaph-*.conf` on the ESP. The entries stay in the boot menu, and stop working once the garbage collector takes their generations. Remove them from NixOS, here with the ESP at `/boot`:
+
+```sh
+rm -r /boot/EFI/epitaph /boot/loader/entries/epitaph-*.conf /var/lib/epitaph
+bootctl set-oneshot ""
+```
+
+The second command cancels a first boot of Epitaph that has not happened yet. A generation with the module installs all of it again when it is activated.
+
+## Root filesystem
+
+The initramfs has two programs, Epitaph's init under the name `epitaph-root` and the generation's e2fsck. The first waits for the uevent of the device that `fileSystems."/"` names, for at most 90 seconds, and runs e2fsck as NixOS's initrd does. If that corrects errors that need a restart, or leaves some, the boot fails. Then it mounts the root with the configured options and starts the service manager of the generation. It writes to the kernel's log how long it took.
+
+The service manager mounts the other filesystems, `/boot` among them, from `/etc/fstab`.
+
+## State
+
+Both systems use the same `/etc`, `/var` and `/nix`.
+
+- NixOS points `/etc/static` at its own files on each boot, and so does Epitaph. Epitaph installs its files again whenever it finds those of NixOS, and removes the links and copies that only NixOS had.
+- Users and groups keep the numbers in `/var/lib/nixos`, which both read and write.
+- `/etc/machine-id` and the SSH host keys are the same on both.
+- Epitaph writes [journal files](nixos.md#journal-files) to `/var/log/journal` unless `boot.epitaph.journal` is off, and `journalctl` of either system finds the boots of both.
