@@ -1,8 +1,16 @@
+//! Deadlines after which the machine resets, for one that nobody can reach.
+//!
 //! A boot on trial: `epitaph.trial=SECONDS` on the command line resets the
 //! machine that long after the kernel started, unless a 0 is written to
 //! `/proc/sys/kernel/epitaph_trial` first. With a boot entry that is chosen
 //! for one boot only, a machine that nobody can reach goes back by itself to
 //! the system it ran before.
+//!
+//! The watchdog: once a number of seconds is written to
+//! `/proc/sys/kernel/epitaph_watchdog`, the machine resets that long after,
+//! unless it is written again or a 0 ends it. PID 1 does so from its main
+//! loop. A virtual machine that was paused may find the time over before PID 1
+//! had a chance to run, so whoever finds that first gives it [`GRACE`] more.
 //!
 //! The reset comes from the timer interrupt, so it needs no task to run,
 //! PID 1 least of all. A CPU that waits for another one with its interrupts
@@ -12,7 +20,7 @@
 
 use alloc::{format, string::String, sync::Arc};
 use core::{
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicU32, AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -22,15 +30,124 @@ use crate::{
     time::{self, Instant},
 };
 
-/// When the machine resets, in nanoseconds of the monotonic clock, or 0.
-static DEADLINE: AtomicU64 = AtomicU64::new(0);
+/// What a paused machine gets to come back to life.
+const GRACE: Duration = Duration::from_secs(30);
 
-/// Resets the machine if this is still the deadline once it has come.
-struct Deadline(Instant);
+static TRIAL: Limit = Limit::new(None, "nobody confirmed this boot in time");
+static WATCHDOG: Limit = Limit::new(Some(GRACE), "PID 1 no longer says that it runs");
 
-impl Expiry for Deadline {
+/// A time at which the machine resets.
+pub(crate) struct Limit {
+    /// In nanoseconds of the monotonic clock, or 0 for none. The lowest bit
+    /// says that the grace is used up.
+    deadline: AtomicU64,
+    /// Changes when the CPUs have to watch from anew. What they armed before
+    /// that ends by itself.
+    round: AtomicU32,
+    grace: Option<Duration>,
+    reason: &'static str,
+}
+
+const GRANTED: u64 = 1;
+
+impl Limit {
+    pub(crate) const fn new(grace: Option<Duration>, reason: &'static str) -> Limit {
+        Limit {
+            deadline: AtomicU64::new(0),
+            round: AtomicU32::new(0),
+            grace,
+            reason,
+        }
+    }
+
+    /// The deadline is `seconds` from `now`, or there is none with 0. Returns
+    /// whether the CPUs have to watch from anew, as they do not look at the
+    /// time before the last deadline.
+    pub(crate) fn set(&self, seconds: u32, now: Instant) -> bool {
+        let new = match seconds {
+            0 => 0,
+            _ => (now + Duration::from_secs(seconds.into())).as_nanos() & !GRANTED,
+        };
+        let old = self.deadline.swap(new, Ordering::AcqRel);
+        let is_missed = new != 0 && (old == 0 || new < old);
+        if is_missed {
+            self.round.fetch_add(1, Ordering::AcqRel);
+        }
+        is_missed
+    }
+
+    /// When to look again, if ever.
+    pub(crate) fn next(&self) -> Option<Instant> {
+        let deadline = self.deadline.load(Ordering::Acquire);
+        (deadline != 0).then(|| Instant::from_nanos(deadline))
+    }
+
+    /// Whether the machine is to reset, which one CPU alone gets to hear, and
+    /// only once: the end itself waits for locks.
+    pub(crate) fn is_over(&self, now: Instant) -> bool {
+        let deadline = self.deadline.load(Ordering::Acquire);
+        if deadline == 0 || now.as_nanos() < deadline {
+            return false;
+        }
+        let grace = self.grace.filter(|_| deadline & GRANTED == 0);
+        let next = grace.map_or(0, |grace| (now + grace).as_nanos() | GRANTED);
+        let exchange =
+            self.deadline
+                .compare_exchange(deadline, next, Ordering::AcqRel, Ordering::Relaxed);
+        exchange.is_ok() && grace.is_none()
+    }
+
+    /// The seconds that are left, rounded up.
+    fn left(&self) -> u64 {
+        let left = self
+            .next()
+            .map(|deadline| deadline.saturating_duration_since(time::now()));
+        left.unwrap_or_default().as_nanos().div_ceil(1_000_000_000) as u64
+    }
+
+    /// Resets the machine if the time is up.
+    fn look(&self) {
+        if self.is_over(time::now()) {
+            end(self.reason);
+        }
+    }
+
+    /// Has the calling CPU look once the time is up.
+    fn watch(&'static self) {
+        if let Some(deadline) = self.next() {
+            timer::arm(deadline, Arc::new(self.watcher()));
+        }
+    }
+
+    fn watch_everywhere(&'static self) {
+        if let Some(deadline) = self.next() {
+            timer::arm_everywhere(deadline, || Arc::new(self.watcher()));
+        }
+    }
+
+    fn watcher(&'static self) -> Watcher {
+        Watcher {
+            limit: self,
+            round: self.round.load(Ordering::Acquire),
+        }
+    }
+}
+
+/// The timer of one CPU that looks at a limit.
+struct Watcher {
+    limit: &'static Limit,
+    round: u32,
+}
+
+impl Expiry for Watcher {
     fn expire(self: Arc<Self>, _: TimerKey) {
-        end(self.0.as_nanos());
+        if self.limit.round.load(Ordering::Acquire) != self.round {
+            return;
+        }
+        self.limit.look();
+        if let Some(deadline) = self.limit.next() {
+            timer::arm(deadline, self);
+        }
     }
 }
 
@@ -42,31 +159,26 @@ const TURNS: u32 = 1024;
 /// interrupts masked.
 #[inline]
 pub(crate) fn look() {
-    let deadline = DEADLINE.load(Ordering::Relaxed);
-    if deadline == 0 {
+    let limits = [&TRIAL, &WATCHDOG];
+    if limits
+        .iter()
+        .all(|limit| limit.deadline.load(Ordering::Relaxed) == 0)
+    {
         return;
     }
     let looks = &percpu::this().looks;
     let turn = looks.load(Ordering::Relaxed).wrapping_add(1);
     looks.store(turn, Ordering::Relaxed);
-    if turn.is_multiple_of(TURNS) && time::since_boot() >= deadline {
-        end(deadline);
+    if turn.is_multiple_of(TURNS) && time::runs() {
+        limits.iter().for_each(|limit| limit.look());
     }
 }
 
-/// Resets the machine if `deadline` is still the one. A single CPU gets to do
-/// that, and only once, as the end itself waits for locks.
 #[cold]
-fn end(deadline: u64) {
-    let is_mine = DEADLINE.compare_exchange(deadline, 0, Ordering::Relaxed, Ordering::Relaxed);
-    if is_mine.is_err() {
-        return;
-    }
+fn end(reason: &str) {
     fatal::stop_others();
     let _console = console::hold();
-    console::print_unlocked(format_args!(
-        "Epitaph resets, as nobody confirmed this boot in time\n"
-    ));
+    console::print_unlocked(format_args!("Epitaph resets, as {reason}\n"));
     power::reset()
 }
 
@@ -77,35 +189,45 @@ pub(crate) fn init() -> bool {
     let Some(seconds) = seconds.filter(|&seconds| seconds > 0) else {
         return false;
     };
-    let deadline = Instant::from_nanos(0) + Duration::from_secs(seconds.into());
-    DEADLINE.store(deadline.as_nanos(), Ordering::Relaxed);
+    TRIAL.set(seconds, Instant::from_nanos(0));
     true
 }
 
-/// Has the calling CPU watch the deadline. Each does at boot, as one that
-/// hangs with its interrupts masked cannot.
+/// Has the calling CPU watch the trial. Each does at boot, as one that hangs
+/// with its interrupts masked cannot.
 pub(crate) fn watch() {
-    let deadline = Instant::from_nanos(DEADLINE.load(Ordering::Relaxed));
-    if deadline.as_nanos() != 0 {
-        timer::arm(deadline, Arc::new(Deadline(deadline)));
-    }
+    TRIAL.watch();
 }
 
 /// `/proc/sys/kernel/epitaph_trial`: the seconds that are left, rounded up,
 /// or 0 for a boot that goes on.
 pub(crate) fn left() -> String {
-    let deadline = Instant::from_nanos(DEADLINE.load(Ordering::Relaxed));
-    let left = deadline.saturating_duration_since(time::now());
-    format!("{}\n", left.as_nanos().div_ceil(1_000_000_000))
+    format!("{}\n", TRIAL.left())
 }
 
-/// Gives the boot `seconds` from now, or ends the trial with 0. The CPU
-/// that runs this watches the new deadline.
+/// Gives the boot `seconds` from now, or ends the trial with 0.
 pub(crate) fn set(seconds: u32) {
-    let deadline = match seconds {
-        0 => 0,
-        _ => (time::now() + Duration::from_secs(seconds.into())).as_nanos(),
-    };
-    DEADLINE.store(deadline, Ordering::Relaxed);
-    watch();
+    if TRIAL.set(seconds, time::now()) {
+        TRIAL.watch_everywhere();
+    }
+}
+
+/// `/proc/sys/kernel/epitaph_watchdog`: the seconds that are left, rounded up,
+/// or 0 while nothing has to be written.
+pub(crate) fn watchdog_left() -> String {
+    format!("{}\n", WATCHDOG.left())
+}
+
+/// Resets the machine in `seconds`, unless this is called again before, or
+/// never with 0.
+pub(crate) fn set_watchdog(seconds: u32) {
+    if WATCHDOG.set(seconds, time::now()) {
+        WATCHDOG.watch_everywhere();
+    }
+}
+
+/// Drops every deadline, for a machine that is told to stay down.
+pub(crate) fn call_off() {
+    set(0);
+    set_watchdog(0);
 }

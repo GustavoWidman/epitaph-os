@@ -23,6 +23,7 @@ mod sched;
 mod smp;
 mod storage;
 mod text;
+mod trial;
 mod uaccess;
 mod unix;
 mod user_mm;
@@ -52,6 +53,7 @@ const SUITES: &[(&str, &[Test])] = &[
     ("root", root::TESTS),
     ("sched", sched::TESTS),
     ("smp", smp::TESTS),
+    ("trial", trial::TESTS),
     ("storage", storage::TESTS),
     ("text", text::TESTS),
     ("mapper", mapper::TESTS),

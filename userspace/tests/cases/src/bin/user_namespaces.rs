@@ -500,6 +500,7 @@ fn refused() {
 const ADMINISTRATOR: &[&str] = &[
     "/proc/sys/kernel/dmesg_restrict",
     "/proc/sys/kernel/epitaph_trial",
+    "/proc/sys/kernel/epitaph_watchdog",
 ];
 
 /// Each user of a namespace may make as many as its administrator says.

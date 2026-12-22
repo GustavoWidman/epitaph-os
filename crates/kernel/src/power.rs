@@ -6,6 +6,7 @@ use crate::{
     arch::{Arch, CurrentArch, Platform},
     console, log,
     sync::IrqSpinLock,
+    trial,
 };
 
 static FADT: IrqSpinLock<Fadt> = IrqSpinLock::new(Fadt {
@@ -34,8 +35,10 @@ pub fn fadt() -> Fadt {
 }
 
 /// Turns the machine off once all output is sent, or halts this CPU when the
-/// firmware gave no way to or the machine stayed on.
+/// firmware gave no way to or the machine stayed on. No deadline starts it
+/// again then.
 pub fn power_off() -> ! {
+    trial::call_off();
     console::port::finish();
     CurrentArch::power_off(&fadt());
     CurrentArch::cpu().halt()
