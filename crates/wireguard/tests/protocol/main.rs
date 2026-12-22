@@ -1,0 +1,5 @@
+//! The protocol between two ends, against a recording of another
+//! implementation, and against itself on networks that lose, repeat and
+//! reorder what they carry.
+
+mod transcript;

@@ -65,6 +65,7 @@ members = [
   "crates/usb",
   "crates/vfs",
   "crates/virtio",
+  "crates/wireguard",
   "crates/xtask",
   "userspace/cairn",
   "userspace/epitaph",

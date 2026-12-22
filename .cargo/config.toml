@@ -18,9 +18,17 @@ rustflags = [
   "-C", "relocation-model=static",
   "-C", "code-model=kernel",
   "-C", "jump-tables=no",
+  # The kernel does not save vector registers, so WireGuard's primitives must
+  # not use them.
+  "--cfg", "chacha20_backend=\"soft\"",
+  "--cfg", "poly1305_backend=\"soft\"",
+  "--cfg", "curve25519_dalek_backend=\"serial\"",
 ]
 
 [target.aarch64-unknown-none-softfloat]
 rustflags = [
   "-C", "relocation-model=static",
+  "--cfg", "chacha20_backend=\"soft\"",
+  "--cfg", "poly1305_backend=\"soft\"",
+  "--cfg", "curve25519_dalek_backend=\"serial\"",
 ]
