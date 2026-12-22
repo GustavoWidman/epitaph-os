@@ -951,6 +951,67 @@ impl<S: BlockSource> Filesystem<S> {
         Ok(inode)
     }
 
+    /// Takes bytes `offset..offset + len`, whole blocks before the end, out
+    /// of regular file `ino`, whose rest moves up to `offset`. The change is
+    /// part of one transaction.
+    pub fn collapse(&mut self, ino: u32, offset: u64, len: u64, now: Time) -> Result<Inode, Error> {
+        let (mut inode, blocks) = self.load_to_shift(ino, offset, len, now)?;
+        if offset.checked_add(len).is_none_or(|end| end >= inode.size) {
+            return Err(Error::Invalid);
+        }
+        self.cut_extents(&mut inode, blocks.start, blocks.end, true)?;
+        inode.size -= len;
+        inode.mtime = now;
+        inode.ctime = now;
+        self.write_inode(&inode)?;
+        Ok(inode)
+    }
+
+    /// Puts a hole of `len` bytes, whole blocks, at `offset`, a block before
+    /// the end of regular file `ino`, and moves what was there behind it.
+    /// The change is part of one transaction.
+    pub fn insert_range(
+        &mut self,
+        ino: u32,
+        offset: u64,
+        len: u64,
+        now: Time,
+    ) -> Result<Inode, Error> {
+        let (mut inode, blocks) = self.load_to_shift(ino, offset, len, now)?;
+        if offset >= inode.size {
+            return Err(Error::Invalid);
+        }
+        let most = LOGICAL_LIMIT * u64::from(self.sb.block_size);
+        let size = inode.size.checked_add(len).filter(|&size| size <= most);
+        inode.size = size.ok_or(Error::FileTooBig)?;
+        self.insert_hole(&mut inode, blocks.start, blocks.end - blocks.start)?;
+        inode.mtime = now;
+        inode.ctime = now;
+        self.write_inode(&inode)?;
+        Ok(inode)
+    }
+
+    /// Regular file `ino` and the blocks that bytes `offset..offset + len`
+    /// are, for a change that moves what follows them.
+    fn load_to_shift(
+        &mut self,
+        ino: u32,
+        offset: u64,
+        len: u64,
+        now: Time,
+    ) -> Result<(Inode, Range<u64>), Error> {
+        self.state()?;
+        self.stamp(now)?;
+        let inode = self.load_to_change(ino)?;
+        let bs = u64::from(self.sb.block_size);
+        let end = offset.checked_add(len).ok_or(Error::FileTooBig)?;
+        let whole = offset.is_multiple_of(bs) && len.is_multiple_of(bs);
+        if inode.file_type() != FileType::Regular || inode.is_inline() || !whole || len == 0 {
+            return Err(Error::Invalid);
+        }
+        Ok((inode, offset / bs..end / bs))
+    }
+
     /// Sets attribute `name` of `ino` to `value`.
     pub fn set_xattr(
         &mut self,

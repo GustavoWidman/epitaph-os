@@ -1,8 +1,8 @@
 //! A file on filesystems with blocks of 1, 2 and 4 KiB takes a long random
 //! mix of writes, stores through a mapping, truncates, preallocation, punched
-//! holes and direct transfers, and holds what a model of it in memory does:
-//! after each change, read back from the disk, and after the filesystem was
-//! unmounted and checked.
+//! holes, ranges taken out and put in, and direct transfers, and holds what a
+//! model of it in memory does: after each change, read back from the disk, and
+//! after the filesystem was unmounted and checked.
 
 use std::fs::{self, File};
 use std::os::fd::AsRawFd;
@@ -14,6 +14,7 @@ use cases::fail;
 use cases::identity::{expect, must};
 use cases::memory::Region;
 use cases::raw::{call, Sys};
+use cases::turns::is_epitaph;
 use disk::device::{Aligned, O_DIRECT};
 use disk::written::{Rng, PAGE};
 
@@ -24,12 +25,15 @@ const PAGES: usize = 12;
 const LIMIT: usize = PAGES * PAGE;
 const SECTOR: usize = 512;
 
+const EINVAL: i32 = 22;
 const PROT_READ_WRITE: i32 = 3;
 const MAP_SHARED: i32 = 1;
 const POSIX_FADV_DONTNEED: u64 = 4;
 const KEEP_SIZE: u64 = 1;
 const PUNCH_HOLE: u64 = 2;
+const COLLAPSE_RANGE: u64 = 8;
 const ZERO_RANGE: u64 = 0x10;
+const INSERT_RANGE: u64 = 0x20;
 
 fn main() {
     let steps = if cases::emulated() { 300 } else { 1500 };
@@ -165,7 +169,7 @@ impl Mix {
 
     fn step(&mut self) {
         self.model.steps += 1;
-        match self.rng.below(14) {
+        match self.rng.below(16) {
             0..3 => {
                 let (at, len) = self.range(6000, 1);
                 self.model.last = format!("write {len} at {at}");
@@ -195,6 +199,12 @@ impl Mix {
                 self.model.last = format!("write {len} at {at} directly");
                 let data = Aligned::from(&self.rng.bytes(len));
                 self.model.did(self.direct.write_all_at(&data, at as u64));
+                if at + len > self.model.bytes.len() && !is_epitaph() {
+                    // The page that the file ended in stays mapped for
+                    // stores, and Linux loses one to its new blocks.
+                    self.map = None;
+                    self.map = Some(map(&self.file));
+                }
                 self.model.put(at, &data);
             }
             12 => {
@@ -207,6 +217,7 @@ impl Mix {
                 self.model
                     .compare(&data[..read], &held[..held.len().min(len)], "read directly");
             }
+            13 | 14 => self.shift(),
             _ => {
                 self.model.last = "dropping the cache".into();
                 self.map = None;
@@ -245,6 +256,31 @@ impl Mix {
             if at < end {
                 self.model.bytes[at..end].fill(0);
             }
+        }
+    }
+
+    /// Takes blocks out of the file or puts some in.
+    fn shift(&mut self) {
+        let block: usize = self.model.block.parse().expect("a number");
+        let (at, len) = self.range(3 * PAGE, block);
+        let size = self.model.bytes.len();
+        let insert = self.rng.below(2) == 0;
+        let (mode, fits) = match insert {
+            true => (INSERT_RANGE, at < size),
+            false => (COLLAPSE_RANGE, at + len < size),
+        };
+        if insert && fits && size + len > LIMIT {
+            return;
+        }
+        self.model.last = format!("fallocate {len} at {at} of {size} with mode {mode:#x}");
+        let fd = self.file.as_raw_fd() as u64;
+        let args = [fd, mode, at as u64, len as u64];
+        let wanted = if fits { Ok(0) } else { Err(EINVAL) };
+        expect(call(Sys::fallocate, args), wanted, &self.model.history());
+        match insert {
+            _ if !fits => {}
+            true => drop(self.model.bytes.splice(at..at, vec![0; len])),
+            false => drop(self.model.bytes.drain(at..at + len)),
         }
     }
 
