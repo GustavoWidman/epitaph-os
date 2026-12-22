@@ -11,7 +11,7 @@ use super::installed::Life;
 use crate::commands::{scaled, DiskDevice, Machine, DEFAULT_CPUS, DEFAULT_MEMORY};
 use crate::disk::{disk_image_path, store_image_path, RootFs};
 use crate::nixos::{self, System};
-use crate::platform::{Accel, ExceptionKind, Target};
+use crate::platform::{Accel, Board, ExceptionKind, Target};
 use crate::utils::workspace_root;
 
 #[path = "../../../../userspace/tests/programs/standalone.rs"]
@@ -1084,6 +1084,8 @@ pub(crate) struct Variant {
     pub(crate) image: Option<PathBuf>,
     /// More for the kernel's command line.
     pub(crate) options: Option<String>,
+    /// The board, if not the usual one.
+    pub(crate) board: Option<Board>,
     /// See [`Machine::memory_is_ready`].
     pub(crate) memory_is_ready: bool,
 }
@@ -1114,6 +1116,7 @@ impl Boot<'_> {
         Machine {
             target: self.target,
             accel: self.accel,
+            board: self.variant.board,
             cpus: self.cpus,
             memory,
             memory_is_ready: self.variant.memory_is_ready,
@@ -1158,7 +1161,7 @@ impl Boot<'_> {
     /// What its files are named after. A script with options of its own
     /// runs beside the ordinary boot of its image.
     pub(crate) fn id(&self) -> String {
-        let alone = self.scripts.iter().find(|script| script.options.is_some());
+        let alone = self.scripts.iter().find(|script| script.is_alone());
         let name = alone.map_or_else(|| self.name(), |script| script.name.clone());
         format!(
             "{}-{}-smp{}-{}",
@@ -1188,7 +1191,7 @@ impl Boot<'_> {
     /// options of its own checks what its boot reports.
     pub(crate) fn reports_unknown(&self) -> bool {
         matches!(self.kind, BootKind::Image(Image::Ktest))
-            && self.scripts.iter().all(|script| script.options.is_none())
+            && self.scripts.iter().all(|script| !script.is_alone())
     }
 }
 
@@ -1390,7 +1393,8 @@ pub(crate) fn boots<'a>(
                     .filter(|script| script.image == image)
                     .filter(|script| script.kernel.is_none_or(|only| only == kernel))
                     .filter(|script| script.arch.is_none_or(|only| only == target))
-                    .partition(|script| script.options.is_some());
+                    .filter(|script| script.board.is_none() || target == Target::Aarch64)
+                    .partition(|script| script.is_alone());
                 // No script runs after the one that resets the machine.
                 scripts.sort_by_key(|script| script.resets());
                 let mut expected: Vec<String> = suites
@@ -1409,7 +1413,7 @@ pub(crate) fn boots<'a>(
                 if image.suite().is_none() && scripts.is_empty() {
                     continue;
                 }
-                let boot = |cpus, scripts, expected, options| Boot {
+                let boot = |cpus, scripts, expected, variant| Boot {
                     kernel,
                     target,
                     accel,
@@ -1421,15 +1425,22 @@ pub(crate) fn boots<'a>(
                     only: Vec::new(),
                     without: Vec::new(),
                     shared: Vec::new(),
-                    variant: Variant {
-                        options,
-                        ..Variant::default()
-                    },
+                    variant,
                 };
                 for &cpus in image.cpu_counts(kernel) {
-                    boots.push(boot(cpus, scripts.clone(), expected.clone(), None));
+                    boots.push(boot(
+                        cpus,
+                        scripts.clone(),
+                        expected.clone(),
+                        Variant::default(),
+                    ));
                     boots.extend(alone.iter().map(|&script| {
-                        boot(cpus, vec![script], Vec::new(), script.options.clone())
+                        let variant = Variant {
+                            options: script.options.clone(),
+                            board: script.board,
+                            ..Variant::default()
+                        };
+                        boot(cpus, vec![script], Vec::new(), variant)
                     }));
                 }
             }

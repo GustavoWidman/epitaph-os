@@ -7,7 +7,7 @@ use clap::ValueEnum;
 use regex::Regex;
 
 use super::catalog::{Image, Kernel};
-use crate::platform::Target;
+use crate::platform::{Board, Target};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -21,6 +21,9 @@ pub(crate) struct Script {
     pub(crate) arch: Option<Target>,
     /// More for the kernel's command line, in a boot of its own.
     pub(crate) options: Option<String>,
+    /// The board of aarch64 that it runs on, if not the usual one, in a boot
+    /// of its own.
+    pub(crate) board: Option<Board>,
     pub(crate) steps: Vec<Step>,
 }
 
@@ -70,6 +73,11 @@ impl Pattern {
 }
 
 impl Script {
+    /// Whether it has a boot of its own.
+    pub(crate) fn is_alone(&self) -> bool {
+        self.options.is_some() || self.board.is_some()
+    }
+
     /// Whether the machine ends in it, which a panic may bring about.
     pub(crate) fn resets(&self) -> bool {
         matches!(self.steps.last(), Some(Step::Reset { .. }))
@@ -81,6 +89,7 @@ pub(crate) fn parse(stem: &str, text: &str) -> Result<Script, String> {
     let mut kernel = None;
     let mut arch = None;
     let mut options = None;
+    let mut board = None;
     let mut timeout = DEFAULT_TIMEOUT;
     let mut steps = Vec::new();
     for (index, line) in text.lines().enumerate() {
@@ -112,6 +121,13 @@ pub(crate) fn parse(stem: &str, text: &str) -> Result<Script, String> {
                     Target::from_str(argument, false)
                         .map_err(|_| error(format!("unknown architecture `{argument}`")))?,
                 )
+            }
+            "machine" => {
+                board = Some(Board::parse(argument).ok_or_else(|| {
+                    error(format!(
+                        "unknown machine `{argument}`; use virt-el2, virt-unknown or sbsa-ref"
+                    ))
+                })?)
             }
             "options" => options = Some(argument.to_string()),
             "timeout" => {
@@ -145,6 +161,9 @@ pub(crate) fn parse(stem: &str, text: &str) -> Result<Script, String> {
     if kernel != Some(Kernel::Epitaph) && steps.iter().any(|step| matches!(step, Step::Report)) {
         return Err("`report` needs `kernel epitaph`".into());
     }
+    if board.is_some() && kernel != Some(Kernel::Epitaph) {
+        return Err("`machine` needs `kernel epitaph`".into());
+    }
     let resets = |step: &Step| matches!(step, Step::Reset { .. });
     if steps.iter().rev().skip(1).any(resets) {
         return Err("nothing can follow `reset`".into());
@@ -155,6 +174,7 @@ pub(crate) fn parse(stem: &str, text: &str) -> Result<Script, String> {
         kernel,
         arch,
         options,
+        board,
         steps,
     })
 }
@@ -240,6 +260,12 @@ mod tests {
         assert!(parse("x", "boot default\nwait 3\n").is_err());
         assert!(parse("x", "boot default\nreport\n").is_err());
         assert!(parse("x", "boot default\nkernel epitaph\nreport\n").is_ok());
+        assert!(parse("x", "boot default\nmachine sbsa-ref\n").is_err());
+        assert!(parse("x", "boot default\nkernel epitaph\nmachine pc\n").is_err());
+        assert!(
+            parse("x", "boot default\nkernel epitaph\nmachine sbsa-ref\n")
+                .is_ok_and(|script| script.is_alone())
+        );
         assert!(parse("x", "boot default\nreset\nexpect a\n").is_err());
         assert!(parse("x", "boot default\nreset\n").is_ok_and(|script| script.resets()));
     }

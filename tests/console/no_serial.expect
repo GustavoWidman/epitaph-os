@@ -1,0 +1,9 @@
+# A kernel without a serial port runs its tests and turns the machine off
+# without a word: the loader's are the last ones.
+boot ktest
+kernel epitaph
+machine virt-unknown
+options no-serial tests=ktest::firmware
+timeout 60
+expect ^Epitaph loader hello from UEFI$
+reset

@@ -162,6 +162,17 @@
         # What the debug image's disk holds, likewise: the debuggers, and
         # programs to use them on.
         debugPrograms = storePaths (p: [ p.bash p.coreutils p.python3 p.gdbHostCpuOnly p.strace ]);
+        # The firmware of QEMU's board sbsa-ref, Arm's Trusted Firmware and edk2,
+        # as QEMU's own tests take it: what its two flash chips hold.
+        sbsaFirmware = pkgs.linkFarm "sbsa-ref-firmware" (builtins.mapAttrs
+          (name: sha256: pkgs.fetchurl {
+            url = "https://artifacts.codelinaro.org/artifactory/linaro-419-sbsa-ref/20241122-189881/edk2/${name}";
+            inherit sha256;
+          })
+          {
+            "SBSA_FLASH0.fd.xz" = "76eb89d42eebe324e4395329f47447cda9ac920aabcf99aca85424609c3384a5";
+            "SBSA_FLASH1.fd.xz" = "f850f243bd8dbd49c51e061e0f79f1697546938f454aeb59ab7d93e5f0d412fc";
+          });
         # What the firmware image's disk holds, likewise: what reads and sets
         # the firmware's variables and clock.
         firmwarePrograms = storePaths (p: [
@@ -228,6 +239,7 @@
           # Apple's hypervisor.
           export EPITAPH_AAVMF_CODE="${pkgs.qemu}/share/qemu/edk2-aarch64-code.fd"
           export EPITAPH_AAVMF_VARS="${pkgs.qemu}/share/qemu/edk2-arm-vars.fd"
+          export EPITAPH_SBSA_FIRMWARE="${sbsaFirmware}"
           export EPITAPH_SYSTEMD_BOOT_X64="${bootAssets}/systemd-bootx64.efi"
           export EPITAPH_SYSTEMD_BOOT_AA64="${bootAssets}/systemd-bootaa64.efi"
           export EPITAPH_BUSYBOX_X86_64="${busybox.x86_64}"

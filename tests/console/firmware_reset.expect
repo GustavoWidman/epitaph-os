@@ -1,0 +1,9 @@
+# The firmware resets the machine when `reboot=` asks for it. It would say so
+# if the machine still ran after that.
+boot default
+kernel epitaph
+options reboot=efi loglevel=7
+expect # $
+send busybox reboot -f
+expect ^.*efi: the firmware stops the machine: Cold$
+reset
