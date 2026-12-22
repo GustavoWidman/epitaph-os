@@ -11,7 +11,7 @@ use cases::identity::{become_user, expect, must};
 use cases::ipc::with_limit;
 use cases::memory::available;
 use cases::raw::{call, Sys, EEXIST, EINVAL, ENOSPC};
-use cases::{fail, sys};
+use cases::{cpu, fail, sys};
 
 const LIMIT: &str = "fs/epoll/max_user_watches";
 const RLIMIT_NOFILE: u64 = 7;
@@ -64,6 +64,44 @@ fn as_user(uid: u32, body: impl FnOnce()) -> sys::Pid {
 
 fn ends_well(child: sys::Pid) {
     expect(sys::exit_code(sys::wait(child)), Some(0), "a user's part");
+}
+
+/// Processes of one user that add on one CPU and delete on the next never see
+/// more interests than there are, and leave none behind.
+fn several_at_once() {
+    const PROCESSES: usize = 4;
+    const EACH: usize = 40;
+    const MOST: usize = 200;
+    let pipes = |count: usize| (0..count).map(|_| must(pipe(), "pipe").0);
+    with_limit(LIMIT, &MOST.to_string(), || {
+        let busy = [(); PROCESSES].map(|()| {
+            as_user(USER, || {
+                let (cpus, epoll) = (cpu::usable(), Epoll::new());
+                let files: Vec<PipeReader> = pipes(EACH).collect();
+                for round in 0..200 {
+                    cpu::pin(cpus[round % cpus.len()]);
+                    for file in &files {
+                        expect(epoll.add(file.as_raw_fd()), Ok(()), "one of few");
+                    }
+                    cpu::pin(cpus[(round + 1) % cpus.len()]);
+                    for file in &files {
+                        let gone = epoll.control(EPOLL_CTL_DEL, file.as_raw_fd());
+                        expect(gone, Ok(()), "a delete");
+                    }
+                }
+            })
+        });
+        busy.into_iter().for_each(ends_well);
+        let last = as_user(USER, || {
+            let epoll = Epoll::new();
+            let files: Vec<PipeReader> = pipes(MOST + 1).collect();
+            for (at, file) in files.iter().enumerate() {
+                let wanted = if at < MOST { Ok(()) } else { Err(ENOSPC) };
+                expect(epoll.add(file.as_raw_fd()), wanted, &format!("number {at}"));
+            }
+        });
+        ends_well(last);
+    });
 }
 
 /// A user has so many interests in all epolls together, and gets each back
@@ -226,6 +264,7 @@ fn main() {
         "prlimit",
     );
     interests();
+    several_at_once();
     many_ready();
     gone_ones();
     paths();
