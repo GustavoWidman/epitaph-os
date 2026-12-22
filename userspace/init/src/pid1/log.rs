@@ -15,7 +15,7 @@ use unit::manager::Pid;
 use unit::name::Name;
 use unit::quota::Place;
 
-use super::console::Console;
+use super::console::{Console, Terminal};
 use super::sockets::unix;
 use super::writer::Supervisor;
 use super::Units;
@@ -30,7 +30,11 @@ pub struct Log {
     pub(super) attribution: Attribution,
     pub(super) writer: Option<Supervisor>,
     pub identity: Identity,
-    pub(super) console: Option<Console>,
+    console: Option<Console>,
+    /// Where forwarded entries go in place of the console.
+    terminal: Option<Terminal>,
+    /// The place of both in the event loop.
+    pub console_token: u64,
     /// Entries of the manager's that the console shows: those at least this
     /// important.
     status: u8,
@@ -141,7 +145,9 @@ impl Log {
             attribution: Attribution::default(),
             writer,
             identity,
-            console: Console::open(),
+            console: Console::open(journal::config::CONSOLE),
+            terminal: Terminal::new(config.console),
+            console_token: 0,
             console_name: std::fs::read_to_string("/sys/class/tty/console/active")
                 .ok()
                 .and_then(|names| names.split_whitespace().next_back().map(str::to_owned)),
@@ -163,7 +169,21 @@ impl Log {
         }
     }
 
+    /// The terminals that messages may wait for.
+    pub fn consoles(&mut self) -> impl Iterator<Item = &mut Console> {
+        let terminal = self.terminal.as_mut().and_then(Terminal::console);
+        self.console.iter_mut().chain(terminal)
+    }
+
+    /// Takes over the settings that a writer started with.
     pub fn configure(&mut self, policy: Admission, first: bool) {
+        let command_line = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
+        let (config, _) =
+            journal::config::Config::for_boot(std::path::Path::new("/"), &command_line);
+        let is_same = |terminal: &Terminal| terminal.is_at(&config.console);
+        if !self.terminal.as_ref().is_some_and(is_same) {
+            self.terminal = Terminal::new(config.console);
+        }
         self.journal.set_default_rate(policy.rate);
         if first || !policy.store {
             self.journal
@@ -193,14 +213,23 @@ impl Log {
             return;
         }
         let mut forward = |sequence: u64, record: &Record<'_>| {
-            let Some(console) = &mut self.console else {
-                return;
-            };
             let entry = &record.entry;
             let (all, level) = policy.map_or((self.forward_console, self.console_level), |p| {
                 (p.console, p.console_level)
             });
             let forward = (all || record.console) && entry.priority <= level;
+            let forward = match &mut self.terminal {
+                Some(terminal) => {
+                    if entry.show_on_console(0, forward, || true) {
+                        terminal.show(&entry.console_line(self.console_time));
+                    }
+                    false
+                }
+                None => forward,
+            };
+            let Some(console) = &mut self.console else {
+                return;
+            };
             if entry.show_on_console(self.status, forward, || {
                 manager.uses_console(self.console_name.as_deref())
             }) {

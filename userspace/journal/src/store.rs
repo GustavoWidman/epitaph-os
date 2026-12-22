@@ -31,7 +31,7 @@ pub enum Location {
     Persistent,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Settings {
     pub machine: Id,
     pub boot: Id,
@@ -102,7 +102,7 @@ impl Store {
         settings: Settings,
         now: u64,
     ) -> io::Result<Option<Self>> {
-        let config = settings.config;
+        let config = &settings.config;
         let persistent = location == Location::Persistent;
         if config.storage == Mode::None || (persistent && config.storage == Mode::Volatile) {
             return Ok(None);
@@ -339,7 +339,7 @@ impl Store {
             return;
         };
         let options = self.options();
-        let settings = self.settings;
+        let settings = self.settings.clone();
         let worker = std::thread::Builder::new().spawn(move || {
             options
                 .spare(&dir, settings.machine, settings.boot, used, |file| {

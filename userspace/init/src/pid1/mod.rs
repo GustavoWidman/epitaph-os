@@ -569,10 +569,7 @@ impl Init {
         self.add(Source::Syslog(endpoints.syslog))?;
         self.log.native_token = self.add(Source::Native(endpoints.native))?;
         self.add(Source::Streams(endpoints.streams))?;
-        let token = self.add(Source::Console)?;
-        if let Some(console) = &mut self.log.console {
-            console.token = token;
-        }
+        self.log.console_token = self.add(Source::Console)?;
         if let Some(kernel) = log::open_kernel() {
             self.add(Source::Kernel(kernel))?;
         }
@@ -947,7 +944,7 @@ impl Init {
         match &mut source {
             Source::JournalWriter(fd) => keep = self.writer_ready(fd, events),
             Source::Console => {
-                if let Some(console) = &mut self.log.console {
+                for console in self.log.consoles() {
                     console.write();
                 }
             }

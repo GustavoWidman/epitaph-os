@@ -143,6 +143,30 @@ fn urgency_advances_but_traffic_never_postpones_a_sync() {
 }
 
 #[test]
+fn a_terminal_takes_the_place_of_the_console() {
+    let root = std::env::temp_dir().join(format!("journal-terminal-{}", std::process::id()));
+    fs::create_dir_all(root.join("etc/systemd")).unwrap();
+    let read = |settings: &str| {
+        let text = format!("[Journal]\n{settings}\n");
+        fs::write(root.join("etc/systemd/journald.conf"), text).unwrap();
+        let (config, warnings) = Config::for_boot(&root, "");
+        (config.console, warnings.len())
+    };
+    let terminal = "TTYPath=/dev/ttyS0";
+    assert_eq!(read(""), ("/dev/console".into(), 0));
+    assert_eq!(read(terminal), ("/dev/ttyS0".into(), 0));
+    assert_eq!(
+        read(&format!("{terminal}\nTTYPath=ttyS1")),
+        ("/dev/ttyS0".into(), 1)
+    );
+    assert_eq!(
+        read(&format!("{terminal}\nTTYPath=")),
+        ("/dev/console".into(), 0)
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn console_forwarding_uses_the_last_valid_override_of_each_setting() {
     let root = std::env::temp_dir().join(format!("journal-console-{}", std::process::id()));
     fs::create_dir_all(root.join("etc/systemd")).unwrap();

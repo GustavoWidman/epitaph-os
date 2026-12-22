@@ -77,9 +77,9 @@ impl Stores {
             reset()?
         }
         stores.active = if flush {
-            Store::open_for_flush(&root, Location::Runtime, settings, now)?
+            Store::open_for_flush(&root, Location::Runtime, settings.clone(), now)?
         } else {
-            Store::open(&root, Location::Runtime, settings, now)?
+            Store::open(&root, Location::Runtime, settings.clone(), now)?
         };
         if !flush {
             return Ok((stores, 0, Vec::new()));

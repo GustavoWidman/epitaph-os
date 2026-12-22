@@ -54,7 +54,7 @@ pub fn end(action: EmergencyAction, log: &mut Log, manager: &Units) -> ! {
         _ => (libc::RB_POWER_OFF, "powering off"),
     };
     log.say(manager, None, 5, what);
-    if let Some(console) = &mut log.console {
+    for console in log.consoles() {
         console.finish(LAST_WORDS);
     }
     // SAFETY: no pointers. The kernel does not return from it, unless it
