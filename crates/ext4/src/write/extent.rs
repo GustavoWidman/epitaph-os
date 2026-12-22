@@ -77,7 +77,7 @@ impl Walk {
 
     fn count(&mut self, blocks: u64) -> Result<(), Error> {
         let left = self.left.checked_sub(blocks);
-        self.left = left.ok_or(Error::Corrupt("block map loop"))?;
+        self.left = left.ok_or(Error::Corrupt("repeated block"))?;
         Ok(())
     }
 }
