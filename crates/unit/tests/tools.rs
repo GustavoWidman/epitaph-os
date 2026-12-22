@@ -1869,3 +1869,39 @@ fn the_log_is_read_on_the_machines_clocks() {
         );
     }
 }
+
+#[test]
+fn lines_with_a_plus_are_the_oldest() {
+    let mut journal = Journal::new(1 << 20);
+    for message in ["one", "two", "three", "four"] {
+        journal.submit(entry("web.service", 6, message).into(), |_, _| {});
+        journal.submit(entry("other.service", 6, message).into(), |_, _| {});
+    }
+    let parse = |line: &str| {
+        let arguments: Vec<String> = line.split_whitespace().map(str::to_string).collect();
+        read_arguments(&arguments, &"0".repeat(32), 0)
+    };
+    let printed = |line: &str| {
+        let mut reading = parse(line).unwrap().unwrap();
+        let mut messages = Vec::new();
+        for number in reading.start(&journal)..journal.range().end {
+            let entry = journal.get(number).unwrap();
+            if reading.takes(entry) {
+                messages.push(String::from_utf8_lossy(&entry.message).into_owned());
+            }
+        }
+        messages
+    };
+    assert_eq!(printed("-u web -n +2"), ["one", "two"]);
+    assert_eq!(printed("-u web -n+3"), ["one", "two", "three"]);
+    assert_eq!(printed("-u web --lines=+0"), [""; 0]);
+    assert_eq!(printed("-u web -n 2"), ["three", "four"]);
+    assert_eq!(printed("-u web -n +2 --no-tail").len(), 4);
+    for line in ["-f -n +2", "-r -n +2"] {
+        assert_eq!(
+            parse(line),
+            Err("--lines=+N is unsupported when --reverse or --follow is specified.".to_string()),
+            "{line}"
+        );
+    }
+}

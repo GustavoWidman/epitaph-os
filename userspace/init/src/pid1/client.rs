@@ -180,9 +180,11 @@ impl Client {
         let range = journal.range();
         *next = (*next).max(range.start);
         let mut text = String::new();
+        let mut done = !reading.follow;
+        let reverse = reading.reverse;
+        let backwards = *next..reading.reverse_end(journal);
         let mut print = |number: u64| {
-            let entry = journal.get(number);
-            if let Some(entry) = entry.filter(|entry| reading.filter.admits(entry)) {
+            if let Some(entry) = journal.get(number).filter(|entry| reading.takes(entry)) {
                 reading.output.print_on(
                     &reading.local,
                     entry,
@@ -193,18 +195,20 @@ impl Client {
                 );
                 *last = Some((number, entry.clock));
             }
-            text.len()
+            (text.len(), reading.is_spent())
         };
-        let mut done = !reading.follow;
-        if reading.reverse {
+        if reverse {
             // All at once: what comes first is what changes.
-            for number in (*next..reading.reverse_end(journal)).rev() {
+            for number in backwards.rev() {
                 print(number);
             }
         } else {
             while *next < range.end {
-                let length = print(*next);
+                let (length, spent) = print(*next);
                 *next += 1;
+                if spent {
+                    break;
+                }
                 if length >= AHEAD {
                     done = false;
                     break;
