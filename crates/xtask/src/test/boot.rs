@@ -591,6 +591,9 @@ impl Session {
             command.args(firmware_args(boot.target, vars)?);
         }
         let console = boot.console();
+        if boot.variant.headless {
+            command.args(["-vga", "none"]);
+        }
         if boot.target == crate::platform::Target::Aarch64 {
             if console.screen || boot.variant.board == Some(Board::Screen) {
                 command.args(["-device", "ramfb"]);

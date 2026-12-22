@@ -1166,12 +1166,14 @@ Lines starting with `#` are comments. The regex is multi-line, so `^` and `$` ma
 
 ```sh
 cargo test -p keymap -p screen
-cargo xtask test user::vt store::kbd --jobs 2
+cargo xtask test user::vt user::headless_vt store::kbd --jobs 2
 cargo xtask test nixos::vt_login console::screen_panic --kernel epitaph --jobs 2
 cargo xtask test user::console_throughput console::shell --arch aarch64 --jobs 1
 ```
 
 `user::vt` checks cursor replies, screen dumps, keyboard modes, that the owner of a console without `CAP_SYS_TTY_CONFIG` cannot change the key tables that all consoles share, that `TIOCLINUX` answers a user only on the terminal of the own session, that a console goes on when the echo of its answers asks again, and a switch between two processes that signal each other through the kernel. QEMU sends a key over PS/2 on x86_64 and USB on aarch64. `store::kbd` runs `dumpkeys`, `loadkeys`, `chvt`, `fgconsole`, `deallocvt`, `openvt` and `setfont`. The Linux aarch64 guest has virtual consoles with `ramfb` but cannot load a console font. The Linux x86_64 guest and both Epitaph guests load and save one.
+
+`user::headless_vt` checks the consoles of a machine without a screen, for which it boots one of its own, `boot::headless`: their names, text, size, switches and the lack of a font. The Linux x86_64 guest has no dummy console there, as it takes the memory at a VGA card's address for one, so the test compares size and font on aarch64 alone.
 
 Name the two picture tests explicitly. `nixos::vt_login` checks that the boot starts the getty on tty1, gives the test user a password in the disposable guest, and types at tty1 through QEMU. It reads the login prompt, the output of `tty` and the tty2 prompt after Alt+F2 from pictures, then switches back. `nixos::vt_switch` runs with the others and checks that tty4 has no getty until a switch to it, and the same one after a second switch. `console::screen_panic` selects only `console=tty0`, reads the kernel's messages and shell prompt off the display, sends Alt+Print+C and reads the panic there too.
 
