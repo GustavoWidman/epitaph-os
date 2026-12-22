@@ -310,12 +310,18 @@ impl Ring {
             }
             let ready = || (enough() || self.has_work_for(least)).then_some(());
             let until = self.cq_head().wrapping_add(least);
-            match self.rest(until, least, deadline, ready) {
-                Ok(Some(())) => {}
-                _ if self.unread() > 0 => return Ok(()),
-                Ok(None) => return Err(Errno::ETIME),
-                Err(err) => return Err(err),
+            let rested = self.rest(until, least, deadline, ready);
+            if let Ok(Some(())) = rested {
+                continue;
             }
+            // What is over by now woke nobody if it was less than `least`.
+            self.do_work();
+            self.make_up();
+            return match rested {
+                _ if self.unread() > 0 => Ok(()),
+                Err(err) => Err(err),
+                Ok(_) => Err(Errno::ETIME),
+            };
         }
     }
 
