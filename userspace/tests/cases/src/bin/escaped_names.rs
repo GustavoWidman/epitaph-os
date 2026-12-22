@@ -1,5 +1,6 @@
 //! Names in the lines of `/proc`: each file escapes the bytes that would end
-//! a field or a line of it, and shows any other as it is.
+//! a field or a line of it, and shows any other as it is. A file that has one
+//! name alone escapes nothing.
 
 use std::ffi::{CString, OsStr};
 use std::fs::{self, File};
@@ -9,9 +10,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{SocketAddr, UnixListener};
 use std::path::{Path, PathBuf};
 
+use cases::corefile::PATTERN;
 use cases::fail;
 use cases::memory::{Region, MAP_PRIVATE, PAGE, PROT_READ};
-use cases::namespaces::{inside, mount, must};
+use cases::namespaces::{inside, mount, must, with_sys, CLONE_NEWNET, CLONE_NEWUTS};
 use cases::raw::{at, call, Sys};
 
 const HERE: &str = "/tmp/escaped";
@@ -35,6 +37,10 @@ fn main() {
             maps(&name);
         }
     });
+    inside(CLONE_NEWUTS | CLONE_NEWNET, || {
+        with_sys(|| names().iter().for_each(|name| alone(name)));
+    });
+    core_pattern();
 }
 
 /// Names with each byte that some file escapes, and some that none does, at
@@ -147,6 +153,43 @@ fn process(name: &[u8]) {
     // These have the name alone or between brackets, where nothing is escaped.
     has("/proc/self/comm", &[name, b"\n"]);
     has("/proc/self/stat", &[b" (", name, b") "]);
+}
+
+/// The files with nothing but the name of the host, of its domain and of an
+/// interface.
+fn alone(name: &[u8]) {
+    for (number, file) in [
+        (Sys::sethostname, "/proc/sys/kernel/hostname"),
+        (Sys::setdomainname, "/proc/sys/kernel/domainname"),
+    ] {
+        let args = [name.as_ptr() as u64, name.len() as u64];
+        must(call(number, args), "a name of the machine");
+        is(file, name);
+    }
+    let alias = "/sys/class/net/lo/ifalias";
+    must(fs::write(alias, [name, b"\n"].concat()), alias);
+    is(alias, name);
+}
+
+fn is(file: &str, name: &[u8]) {
+    let text = must(fs::read(file), file);
+    if text != [name, b"\n"].concat() {
+        let (text, name) = (text.escape_ascii(), name.escape_ascii());
+        fail(format!("{file} has \"{text}\" for \"{name}\""));
+    }
+}
+
+/// The pattern for the names of core dumps, which is the machine's.
+fn core_pattern() {
+    let was = must(fs::read(PATTERN), PATTERN);
+    let name = b"/tmp/\xff-\xc3-\xc3\xa9";
+    must(fs::write(PATTERN, name), PATTERN);
+    let text = fs::read(PATTERN);
+    must(fs::write(PATTERN, was), PATTERN);
+    let text = must(text, PATTERN);
+    if text != [&name[..], b"\n"].concat() {
+        fail(format!("{PATTERN} has \"{}\"", text.escape_ascii()));
+    }
 }
 
 /// Sockets bound to `name` as a path and as an abstract name.

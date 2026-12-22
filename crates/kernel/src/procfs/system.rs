@@ -768,8 +768,8 @@ static SYS_KERNEL: Table = Table {
         ("core_modes", Entry::File(|| text("file\npipe\nsocket"))),
         (
             "core_pattern",
-            Entry::Control(
-                || text(&String::from_utf8_lossy(&coredump::pattern())),
+            Entry::NamesControl(
+                || [&coredump::pattern()[..], b"\n"].concat(),
                 coredump::set_pattern,
             ),
         ),

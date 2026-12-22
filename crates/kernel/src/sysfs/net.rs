@@ -100,20 +100,19 @@ const OWN: &[File<Link>] = &[
             change(link, |draft| draft.set_flags(link.index(), flags))
         },
     ),
-    File::setting(
-        "ifalias",
-        |link| {
-            let alias = String::from_utf8_lossy(&link.alias);
-            Ok(match alias.is_empty() {
-                true => String::new(),
-                false => format!("{alias}\n"),
+    File {
+        name: "ifalias",
+        read: Read::Name(|link| {
+            Ok(match link.alias.is_empty() {
+                true => Vec::new(),
+                false => [&link.alias[..], b"\n"].concat(),
             })
-        },
-        |link, text| {
+        }),
+        write: Some(|link, text| {
             let alias = text.strip_suffix(b"\n").unwrap_or(text);
             change(link, |draft| draft.set_alias(link.index(), alias))
-        },
-    ),
+        }),
+    },
     File::text("ifindex", |link| Ok(format!("{}\n", link.index()))),
     File::text("iflink", |link| {
         let other = link.interface.counterpart();
