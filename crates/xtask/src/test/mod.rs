@@ -593,13 +593,14 @@ const PAIRS: [[&str; 2]; 7] = [
 /// Measurements that judge nothing and take long, and boots that need the
 /// monitor to drive a local console. Run these only when a filter names
 /// them.
-const OPT_IN: [&str; 9] = [
+const OPT_IN: [&str; 10] = [
     "bench_ip_programs",
     "screen_panic",
     "vt_login",
     "console_throughput",
     "console_bench",
     "bench_memory",
+    "gap_bench",
     "memory_bench",
     "memory_idle",
     "swap::timings",
