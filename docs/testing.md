@@ -1083,6 +1083,8 @@ A shell script `userspace/tests/nixos/<name>.sh` is the test `nixos::<name>`, ru
 
 `nixos::swap` checks that the file in `swapDevices` is active at boot with the configured priority. It compares the unit with `/proc/swaps`, stops it and starts it again. It does the same with a partition that has `randomEncryption`, on the volume that `cryptsetup` opens for it.
 
+`nixos::wireguard` starts the units of `networking.wireguard.interfaces`, reaches a peer in another network namespace by the route they add, and stops them again.
+
 `nixos::device_units` checks that the root disk is plugged under its node, sysfs path and every link, and each network card under its sysfs name. A udev rule then tags a veth interface with an alias and a templated want and holds it back with `SYSTEMD_READY=0`. Once ready, the device and the alias are plugged and the wanted service runs, and when the interface goes, the names unplug and the service stops. `nixos::modules` checks the `uevent` files of built-in modules and the `version` of `configfs`, and that `modprobe@configfs.service` skips its start.
 
 `nixos::virtualization` and `nixos-systemd::virtualization` check that `systemd-detect-virt` and `ConditionVirtualization=` in a unit know the virtual machine.
