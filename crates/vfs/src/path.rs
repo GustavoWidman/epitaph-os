@@ -98,8 +98,8 @@ impl Path {
     }
 
     /// The location in a mount of its own, which is in no tree and shows
-    /// nothing that is mounted below it, for a filesystem made of what is
-    /// there.
+    /// nothing that is mounted below it. [`MountNs::layer`] asks whether that
+    /// may be seen.
     pub fn apart(&self) -> Path {
         let (fs, root) = (self.mount.fs.clone(), self.dentry.clone());
         let apart = Mount::new(fs, root, self.mount_flags(), true);

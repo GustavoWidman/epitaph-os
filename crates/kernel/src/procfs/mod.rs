@@ -80,6 +80,11 @@ impl FileSystem for ProcFs {
         "proc"
     }
 
+    /// So much is different for each process that nothing goes on top.
+    fn depth(&self) -> u32 {
+        overlay::MAX_DEPTH
+    }
+
     fn options(&self) -> String {
         self.view.text()
     }
