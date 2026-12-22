@@ -11,7 +11,7 @@ use dbus::Value;
 use dbus::Value::{Bool, Bytes, Struct, I32, U32, U64};
 
 use super::properties::{bind_rules, optional, row, string, strings, Table};
-use crate::config::exec::{Directories, DirectoryKind, Exec};
+use crate::config::exec::{Directories, DirectoryKind, Exec, COREDUMP_FILTER};
 use crate::config::resources::DevicePolicy;
 use crate::config::sandbox::{
     family_name, Place, PrivateTmp, PrivateUsers, Propagation, ProtectControlGroups,
@@ -172,6 +172,9 @@ pub(super) const EXEC: Table<Exec> = &[
         string(format!("{optional}{}", directory.path))
     }),
     row("UMask", "u", |it, _| U32(it.umask)),
+    row("CoredumpFilter", "t", |it, _| {
+        U64(it.coredump_filter.unwrap_or(COREDUMP_FILTER))
+    }),
     row("User", "s", |it, _| optional(it.user.as_deref())),
     row("Group", "s", |it, _| optional(it.group.as_deref())),
     row("SupplementaryGroups", "as", |it, _| {

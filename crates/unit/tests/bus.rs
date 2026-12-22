@@ -158,9 +158,11 @@ fn signature(name: &str) -> &'static str {
         _ if name.ends_with("DirectoryMode") => "u",
         "UMask" => "u",
         "SecureBits" | "SystemCallErrorNumber" => "i",
-        "CapabilityBoundingSet" | "AmbientCapabilities" | "MountFlags" | "RestrictNamespaces" => {
-            "t"
-        }
+        "CapabilityBoundingSet"
+        | "AmbientCapabilities"
+        | "MountFlags"
+        | "RestrictNamespaces"
+        | "CoredumpFilter" => "t",
         "PassEnvironment"
         | "UnsetEnvironment"
         | "ExecSearchPath"

@@ -169,6 +169,7 @@ WorkingDirectory=-/tmp
 UMask=0027
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SYSLOG
 AmbientCapabilities=CAP_NET_BIND_SERVICE
+CoredumpFilter=default shared-file-backed
 NoNewPrivileges=yes
 PrivateTmp=yes
 PrivateDevices=yes
@@ -221,6 +222,7 @@ WorkingDirectory=!/tmp
 UMask=0027
 CapabilityBoundingSet=cap_net_bind_service
 AmbientCapabilities=cap_net_bind_service
+CoredumpFilter=0x3b
 SecureBits=0
 NoNewPrivileges=yes
 KeyringMode=private
@@ -288,3 +290,17 @@ exposure() {
 }
 same "the exposure of a sandbox" "$(exposure props-box.service)" $exposed
 same "the exposure without one" "$(exposure props.service)" 9.6
+
+# The processes of a unit have the filter of core dumps that it asks for.
+cat > $units/props-core.service <<UNIT
+[Service]
+Type=oneshot
+User=nobody
+CoredumpFilter=elf-headers shared-anonymous
+ExecStart=/run/current-system/sw/bin/cat /proc/self/coredump_filter
+StandardOutput=truncate:/run/props-core
+UNIT
+systemctl daemon-reload
+systemctl start props-core.service
+same "the filter of core dumps" "$(cat /run/props-core)" 00000012
+same "without a filter" "$(show CoredumpFilter props.service)" 0x33
