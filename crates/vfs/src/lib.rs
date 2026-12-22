@@ -41,6 +41,7 @@ mod page_index;
 mod path;
 mod propagation;
 mod shared_dirs;
+mod sleepy;
 mod tag;
 pub mod tmpfs;
 mod vfs;
@@ -77,6 +78,7 @@ pub use self::propagation::Propagation;
 pub use self::shared_dirs::{
     PROTECTED_FIFOS, PROTECTED_HARDLINKS, PROTECTED_REGULAR, PROTECTED_SYMLINKS,
 };
+pub use self::sleepy::{set_sleep, Sleep, SleepyGuard, SleepyMutex};
 pub use self::tag::{Serial, Tag};
 pub use self::vfs::{Caller, OpenChecks, Vfs, RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_WHITEOUT};
 pub use self::write_errors::{Told, WriteErrors};
@@ -84,18 +86,9 @@ pub use self::xattr::Xattrs;
 
 pub type Result<T> = core::result::Result<T, Errno>;
 
-/// What a task waiting for a lock held across disk I/O does meanwhile:
-/// the kernel sets it to give the CPU to another task, so the holder can
-/// run and finish. Until it is set, a waiter spins.
-static RELAX: spin::Once<fn()> = spin::Once::new();
+/// What a task calls in the midst of a long way, once the kernel set it.
 static PAUSE: spin::Once<fn()> = spin::Once::new();
 static ENDING: spin::Once<fn()> = spin::Once::new();
-
-/// Sets what a task waiting for a VFS lock held across I/O does between
-/// tries.
-pub fn set_relax(relax: fn()) {
-    RELAX.call_once(|| relax);
-}
 
 /// Sets what a task calls after every few steps of a long way, with no lock
 /// held, to let others run whose turn it is.
@@ -123,22 +116,6 @@ fn pause() {
         pause();
     }
 }
-
-/// The relax strategy of the locks a filesystem call may hold while it
-/// sleeps on a disk.
-pub struct Yield;
-
-impl spin::RelaxStrategy for Yield {
-    fn relax() {
-        match RELAX.get() {
-            Some(relax) => relax(),
-            None => core::hint::spin_loop(),
-        }
-    }
-}
-
-/// A lock held across calls into a filesystem that may sleep.
-pub type SleepyMutex<T> = spin::mutex::Mutex<T, Yield>;
 
 /// The longest path a caller may pass, counting the terminating NUL.
 pub const PATH_MAX: usize = 4096;

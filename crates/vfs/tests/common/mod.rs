@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub mod sleep;
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
