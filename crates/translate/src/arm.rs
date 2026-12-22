@@ -118,9 +118,10 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
                 }
             }));
         }
-        // DC CVAU and IC IVAU. Executable writes already detach the
-        // translations. Preserve ordering with respect to publication.
-        _ if matches!(w & !31,0xd50b7b20|0xd50b7520) => b.ordered(),
+        // DC CVAC, CVAU and CIVAC, and IC IVAU. Linux lets EL0 run all four.
+        // Executable writes already detach the translations. Preserve
+        // ordering with respect to publication.
+        _ if matches!(w & !31,0xd50b7a20|0xd50b7b20|0xd50b7e20|0xd50b7520) => b.ordered(),
         _ if w & !31 == CNTFRQ_EL0 => put(b, d, Imm(1_000_000_000)),
         _ if w & !31 == CNTVCT_EL0 => b.exit.set(Some(Exit::Counter(Some(d)))),
         // 64-byte lines. Stores to translated pages invalidate the code.

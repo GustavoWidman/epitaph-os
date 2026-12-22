@@ -630,7 +630,7 @@ fn arm_hints_system_and_memory_inventory() {
     for word in (0..128).map(|n| 0xd503201fu32 | (n << 5)).chain([
         0xd50330ff, 0xd4000021, 0xd41fffe1, 0xdac01420, 0xf8bfc020, 0xc81f7c20, 0xc8bf7c20,
         0xf8400820, 0xf8000820, 0x5c000040, 0x9c000040, 0x1c000040, 0x4e20cc00, 0x4ea0cc00,
-        0x4f801000, 0x5f801000, 0x4f805000,
+        0x4f801000, 0x5f801000, 0x4f805000, 0xd50b7a20, 0xd50b7b20, 0xd50b7e20, 0xd50b7520,
     ]) {
         for host in [Arm, X86] {
             translate(Arm, host, Default::default(), 0, &word.to_le_bytes())
