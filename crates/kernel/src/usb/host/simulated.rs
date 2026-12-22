@@ -11,9 +11,10 @@ use crate::{
     test::{check, Test, TestResult},
 };
 use ::usb::{
+    class,
     descriptor::kind,
     endpoint, port, request, speed,
-    xhci::{EP0, LENGTH_MASK},
+    xhci::{CHAIN, EP0, LENGTH_MASK},
     Setup,
 };
 use alloc::{collections::VecDeque, vec};
@@ -23,6 +24,7 @@ pub(crate) const TESTS: &[Test] = &[
     ("hid_without_input", hid_without_input),
     ("silent_device", silent_device),
     ("stop_before_start", stop_before_start),
+    ("stuck_disk", stuck_disk),
 ];
 
 const OPERATIONAL: usize = 0x40;
@@ -96,6 +98,63 @@ struct Slot {
     endpoints: [Option<Endpoint>; xhci::CONTEXTS],
 }
 
+/// The units of a card reader, which hold zeros and cannot be written to.
+#[derive(Default)]
+struct Drive {
+    units: u8,
+    /// Whether it leaves reads without an answer.
+    is_stuck: bool,
+    reads: usize,
+    /// Why the last command that failed did.
+    sense: [u8; 3],
+}
+impl Drive {
+    /// What it says to the command in `wrapper`: the data and the status.
+    fn command(&mut self, wrapper: &[u8; 31]) -> Vec<Vec<u8>> {
+        const TEST_UNIT_READY: u8 = 0;
+        const REQUEST_SENSE: u8 = 3;
+        const INQUIRY: u8 = 0x12;
+        const READ_CAPACITY: u8 = 0x25;
+        const READ: u8 = 0x28;
+        const NO_SUCH_COMMAND: [u8; 3] = [5, 0x20, 0];
+        let size = u32::from_le_bytes(wrapper[8..12].try_into().unwrap()) as usize;
+        let mut data = vec![0; size];
+        let mut error = None;
+        match wrapper[15] {
+            TEST_UNIT_READY => {}
+            REQUEST_SENSE => {
+                let [key, code, qualifier] = self.sense;
+                (data[0], data[2], data[7]) = (0x70, key, 10);
+                (data[12], data[13]) = (code, qualifier);
+            }
+            INQUIRY => (data[2], data[4]) = (5, 31),
+            READ_CAPACITY => {
+                data[..4].copy_from_slice(&2047u32.to_be_bytes());
+                data[4..8].copy_from_slice(&512u32.to_be_bytes());
+            }
+            READ => {
+                self.reads += 1;
+                if self.is_stuck {
+                    return Vec::new();
+                }
+            }
+            _ => error = Some(NO_SUCH_COMMAND),
+        }
+        if let Some(sense) = error {
+            self.sense = sense;
+            data.clear();
+        }
+        let mut status = b"USBS".to_vec();
+        status.extend(&wrapper[4..8]);
+        status.extend(((size - data.len()) as u32).to_le_bytes());
+        status.push(error.is_some().into());
+        match size {
+            0 => vec![status],
+            _ => vec![data, status],
+        }
+    }
+}
+
 /// A device with one configuration.
 #[derive(Default)]
 struct Gadget {
@@ -103,14 +162,15 @@ struct Gadget {
     configuration: Vec<u8>,
     /// The description of its HID reports.
     format: Vec<u8>,
-    /// What its interrupt endpoint has to say.
+    drive: Option<Drive>,
+    /// What its interrupt or bulk endpoint has to say.
     reports: VecDeque<Vec<u8>>,
     /// Whether it never answers the controller that gives it an address.
     is_silent: bool,
 }
 impl Gadget {
-    /// A HID device of the class `[subclass, protocol]` at high speed.
-    fn hid(boot: [u8; 2], format: &[u8]) -> Self {
+    /// A device whose one interface has the descriptors `function`.
+    fn new(function: &[u8]) -> Self {
         let device = vec![
             18,
             kind::DEVICE,
@@ -131,16 +191,36 @@ impl Gadget {
             0,
             1,
         ];
-        let mut configuration = vec![9, kind::CONFIGURATION, 34, 0, 1, 1, 0, 0x80, 50];
-        configuration.extend([9, kind::INTERFACE, 0, 0, 1, 3, boot[0], boot[1], 0]);
-        configuration.extend([9, kind::HID, 0x11, 1, 0, 1, kind::REPORT]);
-        configuration.extend((format.len() as u16).to_le_bytes());
-        configuration.extend([7, kind::ENDPOINT, endpoint::IN | 1, 3, 8, 0, 4]);
+        let size = 9 + function.len() as u8;
+        let mut configuration = vec![9, kind::CONFIGURATION, size, 0, 1, 1, 0, 0x80, 50];
+        configuration.extend(function);
         Self {
             device,
             configuration,
-            format: format.to_vec(),
             ..Self::default()
+        }
+    }
+    /// A HID device of the class `[subclass, protocol]` at high speed.
+    fn hid(boot: [u8; 2], format: &[u8]) -> Self {
+        let mut function = vec![9, kind::INTERFACE, 0, 0, 1, class::HID, boot[0], boot[1], 0];
+        function.extend([9, kind::HID, 0x11, 1, 0, 1, kind::REPORT]);
+        function.extend((format.len() as u16).to_le_bytes());
+        function.extend([7, kind::ENDPOINT, endpoint::IN | 1]);
+        function.extend([endpoint::INTERRUPT, 8, 0, 4]);
+        Self {
+            format: format.to_vec(),
+            ..Self::new(&function)
+        }
+    }
+    fn storage(drive: Drive) -> Self {
+        let mut function = vec![9, kind::INTERFACE, 0, 0, 2, class::STORAGE];
+        function.extend([class::SCSI, class::BULK_ONLY, 0]);
+        for address in [1, endpoint::IN | 1] {
+            function.extend([7, kind::ENDPOINT, address, endpoint::BULK, 0, 2, 0]);
+        }
+        Self {
+            drive: Some(drive),
+            ..Self::new(&function)
         }
     }
     /// The answer to a control transfer, or a stall.
@@ -148,6 +228,9 @@ impl Gadget {
         let [direction, request, _, number, ..] = setup.0;
         if direction & request::IN == 0 {
             return Some(Vec::new());
+        }
+        if request == request::GET_MAX_LUN {
+            return self.drive.as_ref().map(|drive| vec![drive.units - 1]);
         }
         if request != request::GET_DESCRIPTOR {
             return None;
@@ -159,6 +242,33 @@ impl Gadget {
             _ => return None,
         };
         Some(bytes[..bytes.len().min(setup.length())].to_vec())
+    }
+    /// Makes a transfer of the endpoint with the context `dci`, once there is
+    /// one to make. Returns its last block, with the bytes left of that.
+    fn transfer(&mut self, dci: u8, transfer: &[(u64, Trb)]) -> Option<(u64, Trb)> {
+        let is_input = dci & 1 != 0;
+        if !is_input {
+            let (at, mut trb) = transfer[0];
+            let wrapper = core::array::from_fn(|at| dma::device_load(trb.pointer + at as u64));
+            self.reports.extend(self.drive.as_mut()?.command(&wrapper));
+            trb.status = 0;
+            return Some((at, trb));
+        }
+        let bytes = self.reports.pop_front()?;
+        let mut rest = &bytes[..];
+        for &(at, mut trb) in transfer {
+            let room = trb.status & LENGTH_MASK;
+            let (now, later) = rest.split_at(rest.len().min(room as usize));
+            write(trb.pointer, now);
+            rest = later;
+            trb.status = room - now.len() as u32;
+            if trb.status != 0 {
+                return Some((at, trb));
+            }
+        }
+        let &(at, mut trb) = transfer.last()?;
+        trb.status = 0;
+        Some((at, trb))
     }
 }
 
@@ -385,12 +495,15 @@ impl Controller {
                     completion::STALL
                 }
             } else {
-                let Some(report) = gadget.reports.pop_front() else {
+                let mut transfer = vec![(at, trb)];
+                while transfer.last().unwrap().1.control & CHAIN != 0 {
+                    transfer.push(ring.next().unwrap());
+                }
+                let Some(left) = gadget.transfer(dci, &transfer) else {
                     return;
                 };
-                write(trb.pointer, &report);
-                trb.status -= report.len() as u32;
-                match trb.status & LENGTH_MASK {
+                (at, trb) = left;
+                match trb.status {
                     0 => completion::SUCCESS,
                     _ => completion::SHORT_PACKET,
                 }
@@ -618,6 +731,25 @@ fn stop_before_start() -> TestResult {
     sched::sleep(Duration::from_millis(20));
     let has_it = !Machine::is_heard(0)(&machine.controller.lock());
     check(has_it, "the transfer went on")
+}
+
+/// A disk that never answers a read keeps only those waiting who read from
+/// it, and not the keyboard beside it.
+fn stuck_disk() -> TestResult {
+    let disk = Gadget::storage(Drive {
+        units: 1,
+        is_stuck: true,
+        ..Drive::default()
+    });
+    let keyboard = Gadget::hid([1, 1], &[]);
+    let mut machine = Machine::start([Some(disk), Some(keyboard)]).map_err(reason)?;
+    let is_read = |controller: &Controller| {
+        let disk = controller.gadgets[0].as_ref().unwrap();
+        disk.drive.as_ref().unwrap().reads > 0
+    };
+    check(machine.serve(is_read), "nobody looks for partitions")?;
+    machine.report(1, &[0, 0, 4, 0, 0, 0, 0, 0]);
+    check(machine.serve(Machine::is_heard(1)), "a report that stays")
 }
 
 fn reason(error: Error) -> &'static str {

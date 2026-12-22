@@ -66,9 +66,6 @@ impl Bus {
                 }
             }
             let device = &mut self.devices[index];
-            for queue in &device.storage {
-                queue.publish();
-            }
             for hid in &mut device.hid {
                 deadline = deadline.min(hid.service(&device.dev));
             }

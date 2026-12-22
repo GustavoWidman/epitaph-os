@@ -678,7 +678,7 @@ QEMU exercises ECM and RNDIS. NCM has host tests for the transfer blocks. A scri
 
 ### USB storage and input
 
-Bulk-only mass storage shares the SCSI disk namespace. One worker per interface identifies its logical units and waits for a spinning disk while the USB thread enumerates other devices. The thread publishes the disks once the worker can read their partitions. The disk initramfs retries root lookup for five seconds.
+Bulk-only mass storage shares the SCSI disk namespace. One worker per interface identifies its logical units and waits for a spinning disk while the USB thread enumerates other devices. Once the worker serves requests, another thread reads the partitions and publishes the disks, so a disk that answers late or never keeps no other device waiting. The disk initramfs retries root lookup for five seconds.
 
 The worker sends a command wrapper, transfers data directly between the device and the request's pages, and checks the tag, residue and status in the reply. Each command carries at most 1 MiB at SuperSpeed and 120 KiB at lower speeds. A complete standard inquiry or capacity reply with a nonzero residue makes the driver trust only the controller's byte counts for this transport. A failed command gets a sense request. A disk that says it has to be started gets `START STOP UNIT`, and the command runs again once the disk spins. A broken exchange gets a bulk reset and both halts cleared. Clearing a halt restarts the device's data toggle. To restart the host toggle, the driver resets a halted endpoint or drops and adds a running endpoint in one Configure Endpoint command.
 
