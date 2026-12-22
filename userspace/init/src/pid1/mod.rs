@@ -1464,7 +1464,8 @@ impl Init {
                     }
                 }
             }
-            match Reading::parse(arguments, &self.host.boot_id, sys::clock().realtime) {
+            let now = sys::clock().realtime;
+            match Reading::parse(arguments, &self.host.boot_id, now, self.manager.zones()) {
                 Err(problem) => {
                     let failed = self.log.writer.as_ref().is_some_and(|w| w.failed);
                     client.answer(&Reply::refused(refusal(&problem, failed)));

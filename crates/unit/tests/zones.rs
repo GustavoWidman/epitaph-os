@@ -8,9 +8,11 @@ use std::cell::Cell;
 use common::host;
 use common::world::World;
 use unit::calendar::Calendar;
+use unit::journalctl;
 use unit::load::Loader;
 use unit::manager::{Event, Manager};
 use unit::specifier::Host;
+use unit::value::SEC;
 use unit::zone::{Zone, Zones};
 
 const BERLIN: &str = "CET-1CEST,M3.5.0,M10.5.0/3";
@@ -301,6 +303,38 @@ fn times_are_shown_with_the_name_of_their_zone() {
     assert_eq!(show(1_459_040_400), "2016-03-27 03:00:00 CEST");
     let sao_paulo = zones.named("America/Sao_Paulo").expect("a zone");
     assert_eq!(sao_paulo.timestamp(0), "1969-12-31 21:00:00 -03");
+}
+
+#[test]
+fn journalctl_takes_a_time_with_its_weekday_and_zone() {
+    let since = |text: &str| {
+        let arguments = [format!("--since={text}")];
+        let reading = journalctl::Reading::parse(&arguments, "", 0, &zones());
+        reading.ok()?.expect("a reading").filter.since
+    };
+    for (text, expected) in [
+        ("2016-03-27 01:59:59", 1_459_043_999),
+        ("2016-03-27 01:59:59 UTC", 1_459_043_999),
+        ("2016-03-27 01:59:59 CET", 1_459_040_399),
+        ("Sun 2016-03-27 01:59:59 CET", 1_459_040_399),
+        ("sun 2016-03-27 03:00:00 CEST", 1_459_040_400),
+        ("Sun 2016-03-27", 1_459_036_800),
+        // The clocks of Berlin show this time twice.
+        ("Sun 2016-10-30 02:30:00 CEST", 1_477_787_400),
+        ("Sun 2016-10-30 02:30:00 CET", 1_477_791_000),
+        ("Thu 1970-01-01 00:00:00 America/Sao_Paulo", 10_800),
+    ] {
+        assert_eq!(since(text), Some(expected * SEC), "{text}");
+    }
+    for text in [
+        "Mon 2016-03-27 01:59:59 CET",
+        "Any 2016-03-27 01:59:59 CET",
+        "2016-03-27 01:59:59 Europe/Atlantis",
+        "Sun",
+        "1970-01-01 00:30:00 CET",
+    ] {
+        assert_eq!(since(text), None, "{text}");
+    }
 }
 
 #[test]

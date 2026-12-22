@@ -13,6 +13,11 @@ case $said in
 *) fail "journalctl -u: $said" ;;
 esac
 same "journalctl -p err" "$(journalctl -u talk -p err -o cat)" grave
+# It takes a date as `systemctl show` prints it.
+at=$(systemctl show -P InactiveExitTimestamp talk.service)
+same "journalctl --since" "$(journalctl -u talk -p err --since "$at" -o cat)" grave
+same "journalctl --since with a weekday" "$(journalctl -u talk -p err --since "$(date -u -d "$at" '+%a %F %T UTC')" -o cat)" grave
+same "journalctl --since the future" "$(journalctl -u talk --since "2100-01-01 00:00:00 UTC" -o cat)" ""
 same "journalctl -n" "$(journalctl -n 1 -t talker -o cat)" "through the socket"
 journalctl -u talk -p err -o json > /tmp/json
 for field in '"MESSAGE":"grave"' '"PRIORITY":"3"' '"_SYSTEMD_UNIT":"talk.service"' '"_PID":"'; do

@@ -13,7 +13,7 @@ use crate::config::{Body, Dep};
 use crate::load::Files;
 use crate::name::Name;
 use crate::value::{precise_span, Exit, Usec, INFINITY, SEC};
-use crate::zone::Zone;
+use crate::zone::{Zone, Zones};
 
 /// One unit, in short.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -211,7 +211,11 @@ impl<F: Files> Manager<F> {
 
     /// The zone that times are shown in.
     pub(crate) fn zone(&self) -> &Zone {
-        self.loader.host().zones.local()
+        self.zones().local()
+    }
+
+    pub fn zones(&self) -> &Zones {
+        &self.loader.host().zones
     }
 
     /// What `systemctl show` prints of a unit before the supervisor's

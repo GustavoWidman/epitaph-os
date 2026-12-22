@@ -5,6 +5,8 @@ use std::rc::Rc;
 
 pub const DAY: i64 = 86_400;
 
+pub const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
 /// How a zone's clocks are set for a time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Setting {
@@ -83,6 +85,12 @@ impl Reading {
         let year = self.year + month.div_euclid(12);
         let first = days(year, month.rem_euclid(12) as u32 + 1, 1);
         (first + self.day - 1) * DAY + self.hour * 3600 + self.minute * 60 + self.second
+    }
+
+    /// The place of its day in [`WEEKDAYS`].
+    pub fn weekday(&self) -> usize {
+        // The epoch was a Thursday.
+        (self.seconds().div_euclid(DAY) + 3).rem_euclid(7) as usize
     }
 }
 

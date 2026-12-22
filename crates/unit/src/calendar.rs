@@ -5,7 +5,7 @@
 use std::cmp::Ordering;
 use std::rc::Rc;
 
-use crate::zone::{month_length, Found, Reading, Zone, Zones, DAY};
+use crate::zone::{month_length, Found, Reading, Zone, Zones, WEEKDAYS};
 
 /// One field: every matching value is in one of the parts.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,9 +138,9 @@ fn first(ranges: impl Iterator<Item = (i64, Option<i64>, i64)>, from: i64) -> Op
         .min()
 }
 
-/// Whose clocks a calendar goes by.
+/// Whose clocks a time or a calendar goes by.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Clocks {
+pub(crate) enum Clocks {
     Local,
     /// The machine's on summer or on standard time only, as after `CEST`.
     LocalIn {
@@ -165,8 +165,6 @@ pub struct Calendar {
 }
 
 const LAST_YEAR: u32 = 2199;
-
-const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
 /// The units of a time from the year down. The next match is found for one
 /// after the other, and starts the ones below it again.
@@ -438,9 +436,7 @@ impl Calendar {
     }
 
     fn holds_weekday(&self, now: &Reading) -> bool {
-        // The epoch was a Thursday.
-        let weekday = (now.seconds().div_euclid(DAY) + 3).rem_euclid(7);
-        self.weekdays >> weekday & 1 == 1
+        self.weekdays >> now.weekday() & 1 == 1
     }
 }
 
@@ -476,7 +472,7 @@ impl Search<'_> {
 }
 
 /// Splits off the zone that ends an expression.
-fn clocks<'a>(text: &'a str, zones: &Zones) -> (&'a str, Clocks) {
+pub(crate) fn clocks<'a>(text: &'a str, zones: &Zones) -> (&'a str, Clocks) {
     let Some((rest, last)) = text.rsplit_once(char::is_whitespace) else {
         return (text, Clocks::Local);
     };
