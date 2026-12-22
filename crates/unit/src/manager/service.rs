@@ -723,18 +723,16 @@ impl<F: Files> Manager<F> {
                 };
                 self.set_phase(unit, phase, INFINITY);
             }
-            Phase::Condition | Phase::StartPre | Phase::Start | Phase::StartPost => {
+            Phase::Condition
+            | Phase::StartPre
+            | Phase::Start
+            | Phase::StartPost
+            | Phase::Reload
+            | Phase::ReloadSignal
+            | Phase::ReloadNotify => {
                 self.enter_signal(unit, Phase::StopSigterm, Outcome::Success);
             }
-            Phase::Reload => {
-                if let Some(pid) = state.control.take() {
-                    self.signal(unit, Whom::Process(pid), SIGKILL, Vec::new());
-                }
-                self.enter_stop(unit, Outcome::Success);
-            }
-            Phase::Running | Phase::Exited | Phase::ReloadSignal | Phase::ReloadNotify => {
-                self.enter_stop(unit, Outcome::Success);
-            }
+            Phase::Running | Phase::Exited => self.enter_stop(unit, Outcome::Success),
             _ => {}
         }
     }
