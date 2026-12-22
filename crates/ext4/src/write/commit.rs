@@ -170,7 +170,8 @@ impl<S: BlockDevice> Filesystem<S> {
     /// for reads until a checkpoint. When the log lacks room, it
     /// checkpoints first. `NoSpace` for a transaction larger than the log.
     /// A failure leaves the filesystem failed, as [`Filesystem::commit`]
-    /// does.
+    /// does, but for a read without memory or one that would have to wait:
+    /// the transaction runs on then, for a later commit.
     pub fn prepare_commit(&mut self) -> Result<Option<Commit>, Error> {
         let state = self.state()?;
         if state.txn.blocks.is_empty() {
@@ -179,8 +180,11 @@ impl<S: BlockDevice> Filesystem<S> {
         if state.in_flight.is_some() {
             return Err(Error::Invalid);
         }
-        let result = self.take_transaction();
-        if result.is_err() {
+        let result = self.ready_to_commit().and_then(|()| {
+            // Nothing below reads from the disk.
+            self.take_transaction()
+        });
+        if !matches!(result, Ok(_) | Err(Error::NoMemory | Error::WouldWait)) {
             if let Some(state) = self.state.as_mut() {
                 state.failed = true;
             }
@@ -188,12 +192,22 @@ impl<S: BlockDevice> Filesystem<S> {
         result.map(Some)
     }
 
-    fn take_transaction(&mut self) -> Result<Commit, Error> {
+    /// Reads what [`Filesystem::take_transaction`] needs, and marks the
+    /// filesystem in use if it is not. May be done again after a failure.
+    fn ready_to_commit(&mut self) -> Result<(), Error> {
         let state = self.state()?;
         if state.clean && state.journal.is_some() {
-            state.clean = false;
             self.mark_in_use()?;
+            self.state()?.clean = false;
         }
+        let block = superblock::OFFSET >> self.sb.block_shift;
+        match self.state()?.latest(block) {
+            Some(_) => Ok(()),
+            None => self.sb_mut().map(drop),
+        }
+    }
+
+    fn take_transaction(&mut self) -> Result<Commit, Error> {
         self.finish_transaction()?;
         let bs = self.sb.block_size as u64;
         let state = self.state()?;

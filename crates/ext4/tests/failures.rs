@@ -36,6 +36,19 @@ enum Layout {
 enum Fault {
     Allocation(u32),
     Read(usize),
+    /// A read of the operation or of the commit after it would have to
+    /// wait, for a caller that must not.
+    Wait(usize),
+}
+
+impl Fault {
+    fn error(self) -> Error {
+        match self {
+            Fault::Allocation(_) => Error::NoSpace,
+            Fault::Read(_) => Error::Io,
+            Fault::Wait(_) => Error::WouldWait,
+        }
+    }
 }
 
 /// The names of the inodes that an operation works on.
@@ -304,11 +317,7 @@ impl Check {
             operation,
             &mut |mut fs, names, fault, result| {
                 let what = format!("{name}, {:?}, {fault:?}", self.layout);
-                let expected = match fault {
-                    Fault::Allocation(_) => Error::NoSpace,
-                    Fault::Read(_) => Error::Io,
-                };
-                if result != Err(expected) {
+                if result != Err(fault.error()) {
                     // A failure that the operation can do without.
                     assert_eq!(result, Ok(()), "{what}");
                     same(&describe(&fs), &after, &what);
@@ -354,27 +363,41 @@ impl Check {
 }
 
 /// Calls `check` for each failure of `operation`, with the filesystem
-/// it left and its result.
+/// it left and its result. A commit that has to wait must keep the
+/// transaction for the next one.
 fn each_fault(
     image: &[u8],
     prepare: &dyn Fn(&mut Fs, &Names),
     operation: Operation<'_>,
     check: Outcome<'_>,
 ) {
-    for allocations in [true, false] {
+    let faults: [fn(usize) -> Fault; 3] = [
+        |after| Fault::Allocation(after as u32),
+        Fault::Read,
+        Fault::Wait,
+    ];
+    for fault in faults {
         for after in 0.. {
             let (mut fs, names) = mount(image, prepare);
-            let fault = match allocations {
-                true => Fault::Allocation(after),
-                false => Fault::Read(after as usize),
-            };
+            let fault = fault(after);
             match fault {
                 Fault::Allocation(after) => {
                     fs.fail_allocation(Some(after));
                 }
-                Fault::Read(after) => fs.source().fail_read.set(Some(after)),
+                Fault::Read(after) | Fault::Wait(after) => {
+                    fs.source().read_error.set(fault.error());
+                    fs.source().fail_read.set(Some(after));
+                }
             }
             let result = operation(&mut fs, &names);
+            if matches!(fault, Fault::Wait(_)) && result.is_ok() {
+                if let Err(err) = fs.commit() {
+                    assert_eq!(err, Error::WouldWait);
+                    fs.commit().unwrap_or_else(|err| {
+                        panic!("{fault:?}: the commit after one that had to wait: {err}")
+                    });
+                }
+            }
             let to_come = fs.fail_allocation(None);
             if to_come || fs.source().fail_read.take().is_some() {
                 result.unwrap();

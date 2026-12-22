@@ -34,6 +34,8 @@ pub struct Mem {
     pub fail_at: Rc<RefCell<Option<usize>>>,
     /// The read after this many more fails, that one only.
     pub fail_read: Rc<Cell<Option<usize>>>,
+    /// What it fails with.
+    pub read_error: Rc<Cell<Error>>,
 }
 
 impl Mem {
@@ -43,6 +45,7 @@ impl Mem {
             events: Rc::new(RefCell::new(Vec::new())),
             fail_at: Rc::new(RefCell::new(None)),
             fail_read: Rc::new(Cell::new(None)),
+            read_error: Rc::new(Cell::new(Error::Io)),
         }
     }
 
@@ -75,7 +78,7 @@ impl BlockSource for Mem {
         self.fail_read
             .set(fail.and_then(|after| after.checked_sub(1)));
         if fail == Some(0) {
-            return Err(Error::Io);
+            return Err(self.read_error.get());
         }
         let image = self.image.borrow();
         let start = offset as usize;
