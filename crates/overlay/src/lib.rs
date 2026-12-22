@@ -43,6 +43,7 @@ mod listing;
 pub mod marks;
 mod mount;
 pub mod node;
+mod open;
 pub mod options;
 mod raise;
 mod rights;

@@ -12,7 +12,7 @@ use core::{
     sync::atomic::{fence, AtomicUsize, Ordering},
 };
 
-use abi::FallocFlags;
+use abi::{FallocFlags, OpenFlags};
 use spin::{Mutex, RwLock};
 use vfs::{
     ahead::Nearby, Access, Acl, AclKind, Arrival, Cached, Change, Dev, DirEntry, DirectIo, Errno,
@@ -24,6 +24,7 @@ use crate::{
     layer::Real,
     listing::Listing,
     marks::Seen,
+    open::View,
     raise::Want,
     search::{search, search_data, verify},
     shared::{self, Numbers, Shared},
@@ -486,8 +487,15 @@ impl Node {
         Ok(body.data()?.inode.clone())
     }
 
+    /// [`Node::data`], and whether that is in the upper layer.
+    pub fn data_and_layer(&self) -> Result<(Arc<dyn Inode>, bool)> {
+        let body = self.body.read();
+        let is_upper = body.upper.is_some() && body.whole;
+        Ok((body.data()?.inode.clone(), is_upper))
+    }
+
     /// What holds the data of the file, for a change of it.
-    fn own_data(&self) -> Result<Arc<dyn Inode>> {
+    pub fn own_data(&self) -> Result<Arc<dyn Inode>> {
         {
             let body = self.body.read();
             if let Some(upper) = body.upper.as_ref().filter(|_| body.whole) {
@@ -629,6 +637,10 @@ impl Inode for Node {
             None => body.top().metadata().ino,
         };
         Some(self.number(&body, ino).0)
+    }
+
+    fn open_view(&self, flags: OpenFlags) -> Result<Option<Arc<dyn Inode>>> {
+        View::open(self.this()?, flags)
     }
 
     fn backing(&self) -> Option<Arc<dyn Inode>> {
