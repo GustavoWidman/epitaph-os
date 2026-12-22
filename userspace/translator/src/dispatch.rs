@@ -25,7 +25,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 use order::store_first;
-use translate::{tiered_unit, Arch, Exit, Features, Link, State, Tier, Unit};
+use translate::{tiered_unit, Arch, Exit, Features, Link, Site, State, Tier, Unit};
 
 // The arena begins with the gate, which stays for good.
 static START: AtomicUsize = AtomicUsize::new(0);
@@ -59,6 +59,9 @@ static GENERATE: Lock<()> = Lock::new(());
 static EPOCH: AtomicU64 = AtomicU64::new(1);
 const BUCKETS: usize = 16384;
 const EDGES: usize = 2048;
+/// An ordered access that was at a misaligned address this often uses
+/// barriers from then on, as each time costs a signal.
+const MISALIGNED: u32 = 16;
 static ROOTS: [AtomicPtr<Text>; BUCKETS] = [const { AtomicPtr::new(ptr::null_mut()) }; BUCKETS];
 
 fn slot(pc: u64) -> usize {
@@ -153,6 +156,8 @@ struct Cache {
     retired: VecDeque<(u64, usize)>,
     incoming: Vec<Vec<(usize, Link)>>,
     text: BTreeMap<usize, Arc<Text>>,
+    /// Faults of ordered accesses at a misaligned address, by guest PC.
+    misaligned: BTreeMap<u64, u32>,
 }
 
 pub fn initialize(
@@ -185,6 +190,7 @@ pub fn initialize(
         retired: VecDeque::new(),
         incoming: alloc::vec![Vec::new(); EDGES],
         text: BTreeMap::new(),
+        misaligned: BTreeMap::new(),
     });
 }
 pub fn initial() {
@@ -325,6 +331,12 @@ impl Cache {
             }
             return None;
         };
+        for &(at, branch) in &unit.alignment {
+            let site = Site::find(&unit.text.sites, at).unwrap();
+            if self.misaligned.get(&site.pc) >= Some(&MISALIGNED) {
+                unit.text.code[at..at + branch.len()].copy_from_slice(&branch);
+            }
+        }
         for &at in &unit.exits {
             let from = address + at;
             // A jump inside the arena reaches all of it.
@@ -655,30 +667,39 @@ pub fn recover(host: u64, info: &Siginfo, context: &mut crate::recover::Ucontext
     if offset >= text.len {
         return false;
     }
+    #[cfg_attr(target_arch = "x86_64", allow(unused_mut))]
+    let mut settled = false;
     #[cfg(target_arch = "aarch64")]
     if info.si_signo == 7 && info.si_code == 1 {
         if let Ok(i) = text.unit.alignment.binary_search_by_key(&offset, |a| a.0) {
             // Resume the barrier-protected fallback on this thread. The
             // original ordered access remains intact for aligned callers.
-            let branch = i32::from_le_bytes(text.unit.alignment[i].1);
-            let delta = (branch << 6) >> 4;
-            context.uc_mcontext.pc = host.wrapping_add_signed(i64::from(delta));
-            return true;
+            let site = Site::find(&text.unit.text.sites, offset).unwrap();
+            let faults = cache.misaligned.entry(site.pc).or_insert(0);
+            *faults += 1;
+            settled = *faults >= MISALIGNED;
+            if !settled {
+                let branch = i32::from_le_bytes(text.unit.alignment[i].1);
+                let delta = (branch << 6) >> 4;
+                context.uc_mcontext.pc = host.wrapping_add_signed(i64::from(delta));
+                return true;
+            }
         }
     }
-    let Some(site) = translate::Site::find(&text.unit.text.sites, offset) else {
+    let Some(site) = Site::find(&text.unit.text.sites, offset) else {
         return false;
     };
     let address = info._sifields[0];
     let root = text.pc;
-    let retry = info.si_signo == 11 && info.si_code == 2 && cache.maps.writable(address);
+    let live = text.live.load(Ordering::Relaxed);
+    let store = info.si_signo == 11 && info.si_code == 2 && cache.maps.writable(address);
     let ptr = Thread::current();
     // SAFETY: this PC is in a running unit with the state base in its
     // invariant register. The interrupted execution is abandoned. Nothing
     // in a generated frame needs dropping and no lock survives entry.
     unsafe {
         crate::recover::restore(site, &text.unit, context);
-        if !retry {
+        if !store && !settled {
             let mut fault = *info;
             #[cfg(target_arch = "aarch64")]
             {
@@ -701,7 +722,19 @@ pub fn recover(host: u64, info: &Siginfo, context: &mut crate::recover::Ucontext
     unsafe {
         (*ptr).epoch.store(0, Ordering::Release);
     }
-    if retry {
+    if settled {
+        // The next unit with this access has the fallback in its place.
+        // A thread can still be in the one before.
+        if live {
+            cache.retire([root]);
+            if cache.log {
+                system::log(format_args!(
+                    "translator: access at {:#018x} uses barriers\n",
+                    site.pc
+                ));
+            }
+        }
+    } else if store {
         let p = page(address);
         if cache.maps.sources.reads(p, root) {
             cache.maps.mark(p);
