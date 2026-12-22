@@ -11,7 +11,7 @@ use crate::inode::{
     inherited_flags, Inode, BLOCK_LEN, CHANGEABLE_FLAGS, EXTENTS_FL, INLINE_DATA_FL,
 };
 use crate::xattr::{inline_tail, INDEX_SYSTEM, INLINE_DATA_NAME};
-use crate::{le32, set32, BlockSource, Error, FileType, Filesystem, Time, Xattr};
+use crate::{le32, set32, BlockDevice, BlockSource, Error, FileType, Filesystem, Time, Xattr};
 
 /// The most links an inode takes; a directory with `dir_nlink` counts as
 /// 1 past it.
@@ -1111,9 +1111,12 @@ impl<S: BlockSource> Filesystem<S> {
         }
         Ok(chain)
     }
+}
 
+impl<S: BlockDevice> Filesystem<S> {
     /// Frees the inodes a crash left on the orphan list, or cuts those
-    /// that still have links to their size, as Linux does at mount.
+    /// that still have links to their size, as Linux does at mount. It
+    /// commits as often as the journal asks for.
     pub(crate) fn release_orphans(&mut self) -> Result<(), Error> {
         let now = self.state()?.now;
         loop {
@@ -1125,16 +1128,29 @@ impl<S: BlockSource> Filesystem<S> {
             if inode.links == 0 {
                 self.release(ino, now)?;
             } else {
-                let mut inode = inode;
-                let size = inode.size;
                 self.unorphan(&inode)?;
-                inode = self.load(ino)?;
-                self.truncate_inode(&mut inode, size)?;
-                inode.dtime = 0;
-                self.write_inode(&inode)?;
+                self.cut_to_size(ino)?;
             }
+            self.commit_if_full()?;
         }
         Ok(())
+    }
+
+    /// Frees the blocks of inode `ino` past its size, which a truncate that
+    /// a crash cut short left.
+    fn cut_to_size(&mut self, ino: u32) -> Result<(), Error> {
+        let mut inode = self.load_to_change(ino)?;
+        let size = inode.size;
+        self.truncate_inode(&mut inode, size)?;
+        inode.dtime = 0;
+        self.write_inode(&inode)
+    }
+
+    fn commit_if_full(&mut self) -> Result<(), Error> {
+        match self.pending_blocks() > self.transaction_limit() {
+            true => self.commit(),
+            false => Ok(()),
+        }
     }
 }
 
@@ -1149,11 +1165,12 @@ const ORPHAN_FILE_INUM_AT: usize = 0x280;
 const ORPHAN_BLOCK_MAGIC: u32 = 0x0b10_ca04;
 const ORPHAN_TAIL_LEN: usize = 8;
 
-impl<S: BlockSource> Filesystem<S> {
+impl<S: BlockDevice> Filesystem<S> {
     /// Frees the inodes Linux left in the orphan file when it crashed, or
     /// cuts those that still have links to their size, empties the file
     /// and clears `orphan_present`, as Linux does at mount. This writer
-    /// keeps its own orphans on the superblock's list.
+    /// keeps its own orphans on the superblock's list. An inode leaves the
+    /// file in the transaction that frees it, and there may be several.
     ///
     /// Linux sets `orphan_present` at every writable mount and clears it
     /// at a clean unmount, so without it the file holds no entries and,
@@ -1176,47 +1193,40 @@ impl<S: BlockSource> Filesystem<S> {
         if blocks > 1024 {
             return Err(Error::Corrupt("orphan file size"));
         }
-        let mut orphans = Vec::new();
+        let now = self.state()?.now;
         for logical in 0..blocks {
             let physical = self
                 .map(&file, logical)?
                 .physical
                 .ok_or(Error::Corrupt("orphan file hole"))?;
-            let found: Vec<u32> = {
+            let found: Vec<(usize, u32)> = {
                 let block = self.read_block(physical)?;
                 if le32(&block, block_size - ORPHAN_TAIL_LEN) != ORPHAN_BLOCK_MAGIC {
                     return Err(Error::Corrupt("orphan file block magic"));
                 }
                 (0..slots)
-                    .map(|slot| le32(&block, slot * 4))
-                    .filter(|&orphan| orphan != 0)
+                    .map(|slot| (slot, le32(&block, slot * 4)))
+                    .filter(|&(_, orphan)| orphan != 0)
                     .collect()
             };
-            if found.is_empty() {
-                continue;
-            }
-            orphans.extend(found);
-            let block = self.block_mut(physical)?;
-            block[..slots * 4].fill(0);
-            if self.sb.csum_seed.is_some() {
-                let mut sum = crate::crc::crc32c(file.csum_seed, &physical.to_le_bytes());
+            for (slot, orphan) in found {
+                if orphan > self.sb.inodes_count || orphan == ino {
+                    return Err(Error::Corrupt("orphan file entry"));
+                }
+                if self.load(orphan)?.links == 0 {
+                    self.release(orphan, now)?;
+                } else {
+                    self.cut_to_size(orphan)?;
+                }
+                let has_csum = self.sb.csum_seed.is_some();
                 let block = self.block_mut(physical)?;
-                sum = crate::crc::crc32c(sum, &block[..slots * 4]);
-                set32(block, block_size - 4, sum);
-            }
-        }
-        let now = self.state()?.now;
-        for orphan in orphans {
-            if orphan > self.sb.inodes_count || orphan == ino {
-                return Err(Error::Corrupt("orphan file entry"));
-            }
-            let mut inode = self.load(orphan)?;
-            if inode.links == 0 {
-                self.release(orphan, now)?;
-            } else {
-                let size = inode.size;
-                self.truncate_inode(&mut inode, size)?;
-                self.write_inode(&inode)?;
+                set32(block, slot * 4, 0);
+                if has_csum {
+                    let sum = crate::crc::crc32c(file.csum_seed, &physical.to_le_bytes());
+                    let sum = crate::crc::crc32c(sum, &block[..slots * 4]);
+                    set32(block, block_size - 4, sum);
+                }
+                self.commit_if_full()?;
             }
         }
         let sb = self.sb_mut()?;
