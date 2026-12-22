@@ -1699,6 +1699,10 @@ impl FileSystem for Ext4Fs {
         self.shared.trim(range)
     }
 
+    fn may_have_quotas(&self) -> bool {
+        true
+    }
+
     fn start_change(&self) -> vfs::Result<usize> {
         self.shared.start_outer_change()
     }

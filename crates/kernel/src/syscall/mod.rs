@@ -32,6 +32,7 @@ mod pidfd;
 pub(crate) mod poll;
 pub(crate) mod process;
 mod ptrace;
+mod quota;
 mod remote;
 pub(crate) mod rw;
 mod sched;
@@ -218,6 +219,8 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::fsync => attr::fsync(fd(a0), false),
         Sysno::fdatasync => attr::fsync(fd(a0), true),
         Sysno::syncfs => attr::syncfs(fd(a0)),
+        Sysno::quotactl => quota::quotactl(a0 as u32, a1, a2 as u32, a3),
+        Sysno::quotactl_fd => quota::quotactl_fd(fd(a0), a1 as u32, a2 as u32, a3),
         Sysno::sync_file_range => attr::sync_file_range(fd(a0), a1 as i64, a2 as i64, a3 as u32),
         Sysno::fallocate => attr::fallocate(fd(a0), a1 as u32, a2 as i64, a3 as i64),
         Sysno::umount2 => mount::umount2(a0, a1 as u32),

@@ -201,6 +201,8 @@ numbers! {
     pwrite64 18 68
     pwritev 296 70
     pwritev2 328 287
+    quotactl 179 60
+    quotactl_fd 443 443
     read 0 63
     readahead 187 213
     readlinkat 267 78
