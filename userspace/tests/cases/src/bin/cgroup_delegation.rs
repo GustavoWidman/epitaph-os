@@ -43,7 +43,8 @@ fn main() {
     isolated(|| {
         become_user(USER, USER, &[]);
         let written = (&opened).write_all(format!("{outside}").as_bytes());
-        expect(written.is_ok(), true, "a move through a file root opened");
+        let error = written.err().and_then(|err| err.raw_os_error());
+        expect(error, None, "a move through a file root opened");
     });
     expect(first.processes(), vec![outside], "who that moved");
     put_down(inside);
