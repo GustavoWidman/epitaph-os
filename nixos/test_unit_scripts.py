@@ -521,7 +521,10 @@ esac
                      "exec 255>out", "tool 3>&2-", "tool {A}>out", "exec {PATH}>out; tool",
                      "{ exec {A}>out; } >out", "A=10; { exec {A}>&-; } >out", "{ exec 200>out; } >out", "exec 3>&255",
                      "exec 2>&-", "exec <&-", "x=$(echo 1); exec >&$x", "f() { :; }; f >&-", "exec 3<&word", "exec {A}>&$file",
-                     "tool >/dev/tcp/example/1"]:
+                     "tool >/dev/tcp/example/1", "x=$(echo 1); tool </dev/tcp/example/$x", "tool >/dev/udp/$file",
+                     "for i in 1 2; do (: </dev/tcp/::1/$i) || :; done", "x=$(echo a); exec 3<>/dev/tcp/$x/1",
+                     "x=/dev/tcp/$(echo a)/1; tool >$x", "x=$(echo /dev/udp/a/1); tool >&$x", "x=$(echo 1); tool </dev/fd/$x",
+                     "x=/dev/tcp/$(echo a)/1; y=$(<$x)"]:
             with self.subTest(body=body), self.assertRaises(Keep):
                 convert(PLAIN + body + "\n", SHELL, closure, settings, "ExecStartPre", "", runtime=True)
 
@@ -1278,6 +1281,19 @@ esac
             'x=$(echo 1); echo hi 3>&1 >&"$x"; exec 4<<<"$x word" 5<<END\n$x\nEND\ntool copy <&4; tool copy <&5',
         ]
         self.differential(cases, generated=len(cases))
+
+    def test_network_targets(self):
+        """A path that names a host is never opened as a file."""
+        self.tool.write_text(f"#!{shutil.which('bash')}\necho ran\n")
+        settings = {"Environment": [f"PATH={self.bin}"], "PassEnvironment": ["target"]}
+        for body in ['tool >$target', 'tool <"$target" || :', 'echo x >"$target"', 'exec 3<>$target || :', 'x=$(<"$target") || :',
+                     '{ tool; } >$target || :', 'tool >&$target']:
+            program = convert(PLAIN + body + "\necho next\n", SHELL, Closure([self.bin]), settings, "ExecStartPre", "", runtime=True)
+            for target in ("/dev/tcp/localhost/1", "/dev/udp/::1/53"):
+                with self.subTest(body=body, target=target):
+                    errors = bytearray()
+                    self.assertEqual(run_program(encode("", 1, program), {"PATH": str(self.bin), "target": target}, errors), (b"", 203))
+                    self.assertIn(f"{target}: only Bash can connect".encode(), errors)
 
     def test_arithmetic_errors(self):
         cases = [f"{setup}\n{line}" for setup in ("x=abc", "#strict\nx=abc") for line in (
