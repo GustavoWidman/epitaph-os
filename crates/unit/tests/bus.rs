@@ -640,11 +640,23 @@ fn a_unit_has_a_file_state_as_long_as_it_has_a_file() {
     let mut world = World::new(&[("a.service", text), ("masked.service", "")]);
     world.start("a.service");
     let state = |world: &World, name: &str| unit(world, name, "Unit")["UnitFileState"].clone();
+    let preset = |world: &World| unit(world, "a.service", "Unit")["UnitFilePreset"].clone();
+    let reload = |world: &mut World| world.event(unit::manager::Event::DaemonReload);
     assert_eq!(state(&world, "a.service"), string("static"));
+    assert_eq!(preset(&world), string("enabled"));
+    // Both are kept until a reload.
     let install = format!("{text}\n[Install]\nWantedBy=x.target");
     world.tree.unit("a.service", &install);
+    let presets = "/etc/systemd/system-preset/00-a.preset";
+    world.tree.file(presets, "disable a.service");
+    assert_eq!(state(&world, "a.service"), string("static"));
+    assert_eq!(preset(&world), string("enabled"));
+    reload(&mut world);
     assert_eq!(state(&world, "a.service"), string("disabled"));
+    assert_eq!(preset(&world), string("disabled"));
     world.tree.remove("/etc/systemd/system/a.service");
+    assert_eq!(state(&world, "a.service"), string("disabled"));
+    reload(&mut world);
     assert_eq!(state(&world, "a.service"), string("bad"));
     assert_eq!(state(&world, "system.slice"), string(""));
 }

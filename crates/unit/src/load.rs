@@ -4,6 +4,8 @@
 mod install;
 pub mod snapshot;
 
+pub(crate) use install::FileStates;
+
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
@@ -60,6 +62,8 @@ pub struct Loader<F> {
     host: Host,
     paths: Vec<String>,
     index: OnceCell<Index>,
+    /// How often the states of the unit files were forgotten, from one on.
+    reading: u64,
     /// Files the manager is about to ask the supervisor to write.
     staged: Vec<Source>,
     provided: &'static [&'static str],
@@ -87,6 +91,7 @@ impl<F: Files> Loader<F> {
             host,
             paths,
             index: OnceCell::new(),
+            reading: 1,
             staged: Vec::new(),
             provided: &[],
         }
@@ -124,6 +129,7 @@ impl<F: Files> Loader<F> {
     pub fn rescan(&mut self) {
         self.files.rescan();
         self.index = OnceCell::new();
+        self.forget_file_states();
     }
 
     /// Reads the directories again if any of them has changed.

@@ -1,6 +1,7 @@
 //! What `systemctl is-enabled` and the presets say of a unit's file, and
 //! whether the unit's files changed since they were read.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -38,6 +39,15 @@ struct Linked {
     same_name: bool,
     /// By a name that `[Install]` does not have.
     other_name: bool,
+}
+
+/// `UnitFileState` and `UnitFilePreset` of a unit, once somebody asked for
+/// them, and which reading of the directories they are from.
+#[derive(Debug, Default)]
+pub(crate) struct FileStates {
+    reading: Cell<u64>,
+    state: Cell<Option<&'static str>>,
+    preset: Cell<Option<&'static str>>,
 }
 
 fn split(path: &str) -> (&str, &str) {
@@ -92,9 +102,40 @@ impl<F: Files> Loader<F> {
         })
     }
 
-    /// The `UnitFileState` of a unit in the manager: nothing when no file
-    /// describes it, and `bad` when its file is no longer there.
-    pub(crate) fn unit_state(&self, unit: &Unit) -> &'static str {
+    /// Has the `UnitFileState` and `UnitFilePreset` of every unit read again
+    /// when they are next asked for. Whoever changes the links or the presets
+    /// calls it.
+    pub fn forget_file_states(&mut self) {
+        self.reading += 1;
+    }
+
+    fn current<'a>(&self, states: &'a FileStates) -> &'a FileStates {
+        if states.reading.replace(self.reading) != self.reading {
+            states.state.set(None);
+            states.preset.set(None);
+        }
+        states
+    }
+
+    /// The `UnitFileState` of a unit in the manager, which has `states`.
+    pub(crate) fn unit_state(&self, unit: &Unit, states: &FileStates) -> &'static str {
+        let kept = &self.current(states).state;
+        let state = kept.get().unwrap_or_else(|| self.read_state(unit));
+        kept.set(Some(state));
+        state
+    }
+
+    /// The same for `UnitFilePreset`.
+    pub(crate) fn unit_preset(&self, unit: &Unit, states: &FileStates) -> &'static str {
+        let kept = &self.current(states).preset;
+        let preset = kept.get().unwrap_or_else(|| self.file_preset(unit));
+        kept.set(Some(preset));
+        preset
+    }
+
+    /// Nothing when no file describes the unit, and `bad` when its file is no
+    /// longer there.
+    fn read_state(&self, unit: &Unit) -> &'static str {
         if self.fragment(unit).is_none() && !self.provides(&unit.name) {
             return "";
         }
