@@ -131,13 +131,15 @@ fn personalities() {
     expect(personality(ASK), Ok(NO_RANDOMIZE), "what was set");
     isolated(|| expect(personality(ASK), Ok(NO_RANDOMIZE), "a child's"));
     expect(personality(0), Ok(NO_RANDOMIZE), "what it was");
-    let release = || {
+    let name = |field: usize| {
         let mut name = [[0u8; 65]; 6];
         must(call(Sys::uname, [name.as_mut_ptr() as u64]), "uname");
-        String::from_utf8_lossy(&name[2])
+        String::from_utf8_lossy(&name[field])
             .trim_end_matches(char::from(0))
             .to_owned()
     };
+    let release = || name(2);
+    let machine = || name(4);
     const STICKY_TIMEOUTS: u64 = 0x4000000;
     // Both wait out a timeout, and say what they leave of it.
     let pselect = || {
@@ -183,6 +185,29 @@ fn personalities() {
     expect(personality(0), Ok(UNAME26), "clear flags");
     assert_eq!(release(), normal);
     expect(personality(ASK), Ok(0), "what is left");
+
+    // The domain of 32-bit programs, which an aarch64 processor may not run.
+    const LINUX32: u64 = 8;
+    let (own, narrow) = match cfg!(target_arch = "x86_64") {
+        true => ("x86_64", "i686"),
+        false => ("aarch64", "armv8l"),
+    };
+    assert_eq!(machine(), own);
+    if cfg!(target_arch = "aarch64") && personality(LINUX32) == Err(EINVAL) {
+        expect(
+            personality(LINUX32 | NO_RANDOMIZE),
+            Err(EINVAL),
+            "with a flag",
+        );
+        expect(personality(ASK), Ok(0), "what a refusal leaves");
+        return;
+    }
+    must(personality(LINUX32 | NO_RANDOMIZE), "32-bit programs");
+    assert_eq!(machine(), narrow);
+    isolated(|| assert_eq!(machine(), narrow));
+    must(personality(LINUX32 + 1), "another domain");
+    assert_eq!(machine(), own);
+    must(personality(0), "clear the domain");
 }
 
 fn io_contexts() {
