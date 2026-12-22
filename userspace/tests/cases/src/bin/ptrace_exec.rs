@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cases::filter::{add_filter, no_new_privs, only, TRACE};
-use cases::identity::{become_user, expect, install, must};
+use cases::identity::{become_user, cap, capset, expect, install, must, CAP_CHOWN};
 use cases::raw::{self, at, call, text, Sys};
 use cases::supervise::{self, close, end_with_parent, pause, put_down, until};
 use cases::{fail, sys, trace::*};
@@ -59,6 +59,27 @@ fn offered_to_a_privileged_tracer() {
         "a tracee that offered itself",
     );
     put_down(pid);
+}
+
+/// Root that gave up capabilities does not get them back for a program under a
+/// tracer that has no more than that.
+fn held_by_a_lesser_root() {
+    let tracer = sys::spawn(|| {
+        let kept = cap(CAP_CHOWN);
+        must(capset(kept, kept, 0), "capset");
+        let pid = sys::spawn(|| {
+            end_with_parent();
+            must(ptrace(TRACEME, 0, 0, 0), "PTRACE_TRACEME");
+            run("/proc/self/exe")
+        });
+        expect_next(pid, Event::Signal(SIGTRAP), "the new program");
+        let sets = ["CapPrm", "CapEff"].map(|name| status_field(pid, name));
+        let wanted = Some(format!("{kept:016x}"));
+        expect(sets, [wanted.clone(), wanted], "a program of a lesser root");
+        put_down(pid);
+        0
+    });
+    expect(sys::exit_code(sys::wait(tracer)), Some(0), "the tracer");
 }
 
 /// A thread that is in `execve` of such a program is not anybody's to take
@@ -238,6 +259,7 @@ fn main() {
     }
     install(PROGRAM, 0, 0, 0o4755);
     offered_to_a_privileged_tracer();
+    held_by_a_lesser_root();
     attached_meanwhile();
     calls_of_replaced_threads();
     looked_into_meanwhile();

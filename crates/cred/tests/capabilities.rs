@@ -238,6 +238,22 @@ fn no_new_privs_a_shared_filesystem_context_and_a_tracer_grant_nothing() {
         let run = alice().exec(&file).unwrap();
         assert_eq!((run.cred.euid, run.cred.egid), (1000, 1000), "{file:?}");
         assert_eq!(run.cred.permitted, CapSet::EMPTY, "{file:?}");
+        assert_eq!(run.gains, !file.no_new_privs || file.caps.is_some());
+    }
+    // Nor does root get back what it gave up.
+    let mut root = Cred::root();
+    root.capset(NET_RAW, CapSet::EMPTY, NET_RAW).unwrap();
+    let run = root.exec(&ExecFile::default()).unwrap();
+    assert_eq!((run.cred.permitted, run.gains), (CapSet::FULL, true));
+    for (shared_fs, traced) in [(true, false), (false, true)] {
+        let file = ExecFile {
+            shared_fs,
+            traced,
+            ..ExecFile::default()
+        };
+        let run = root.exec(&file).unwrap();
+        assert_eq!((run.cred.permitted, run.cred.euid), (NET_RAW, 0));
+        assert!(!Cred::root().exec(&file).unwrap().gains);
     }
     // Ids a process already has are not new.
     let mut away = alice();

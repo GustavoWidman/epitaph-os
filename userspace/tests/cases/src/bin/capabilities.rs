@@ -8,6 +8,7 @@ use cases::identity::{
     CAP_NET_BIND_SERVICE, CAP_NET_RAW, CAP_SETPCAP, CAP_SETUID, PR_SET_KEEPCAPS,
 };
 use cases::raw::{at, call, text, Sys, EINVAL, EPERM, KEEP};
+use cases::sys;
 
 const PR_GET_KEEPCAPS: u64 = 7;
 const PR_CAPBSET_READ: u64 = 23;
@@ -19,6 +20,8 @@ const AMBIENT_IS_SET: u64 = 1;
 const AMBIENT_RAISE: u64 = 2;
 const AMBIENT_LOWER: u64 = 3;
 const AMBIENT_CLEAR_ALL: u64 = 4;
+const CLONE_FS: u64 = 0x200;
+const SIGCHLD: u64 = 17;
 const SECBIT_NOROOT: u64 = 1;
 const SECBIT_NOROOT_LOCKED: u64 = 2;
 const SECBIT_NO_SETUID_FIXUP: u64 = 4;
@@ -266,6 +269,27 @@ fn programs() {
         (all & !kill, all & !kill, 0),
         "root's program, bounded",
     );
+
+    // Root's program gets back what root gave up, unless another process
+    // could change its root and working directory under it.
+    let give_up = || must(capset(raw, raw, 0), "capset");
+    let regained = run(PROGRAM, || {
+        give_up();
+    });
+    let regained = must(regained, "a program of root with less");
+    expect(sets_of(&regained), (all, all, 0), "what root gave up");
+    let shared = run(PROGRAM, || {
+        give_up();
+        let sharer = must(call(Sys::clone, [CLONE_FS | SIGCHLD, 0, 0, 0, 0]), "clone");
+        if sharer != 0 {
+            let status = sys::wait(sharer as i32);
+            // SAFETY: plain call, and nothing here is left to clean up.
+            unsafe { sys::_exit(i32::from(status != 0)) };
+        }
+    });
+    let shared = must(shared, "a program of root with a shared root");
+    expect(shared.uids, [0; 4], "root's ids with a shared root");
+    expect(sets_of(&shared), (raw, raw, 0), "with a shared root");
 
     // Kept capabilities do not outlive `execve`, but ambient ones do.
     let keep = |ambient: bool| {
