@@ -407,6 +407,8 @@ pub struct Selector {
     pub metric: Option<u32>,
     pub protocol: Option<u8>,
     pub scope: Option<u8>,
+    /// Those that are not zero count.
+    pub metrics: Metrics,
 }
 
 impl Selector {
@@ -424,6 +426,7 @@ impl Selector {
             metric: None,
             protocol: None,
             scope: None,
+            metrics: Metrics::default(),
         }
     }
 
@@ -437,8 +440,10 @@ impl Selector {
             wanted.is_none_or(|wanted| wanted == value)
         }
         let same = |(wanted, hop): (&Hop, &Hop)| {
-            wanted.gateway == hop.gateway && (wanted.oif == 0 || wanted.oif == hop.oif)
+            (wanted.gateway.is_none() || wanted.gateway == hop.gateway)
+                && (wanted.oif == 0 || wanted.oif == hop.oif)
         };
+        let mut metrics = self.metrics.iter().zip(route.metrics());
         let several = route.several();
         let hops = if !self.hops.is_empty() {
             self.hops.len() == several.len() && self.hops.iter().zip(several).all(same)
@@ -456,6 +461,7 @@ impl Selector {
             && agrees(self.metric, route.metric)
             && agrees(self.protocol, route.protocol)
             && agrees(self.scope, route.scope)
+            && metrics.all(|(&wanted, &metric)| wanted == 0 || wanted == metric)
     }
 }
 

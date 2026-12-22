@@ -504,6 +504,74 @@ fn gateways() {
     }
 }
 
+/// What a request for an IPv4 route may not say, and what one that deletes a
+/// route has to.
+fn requests() {
+    let fork = Fork::new();
+    let here = &fork.here;
+    let (left, right) = (here.index("left"), here.index("right"));
+    let (oif, other) = (left.to_ne_bytes(), right.to_ne_bytes());
+    let to = [10, 9, 0, 0];
+    let ask = |kind: u16, scope: u8, flags: u32, more: &[(u16, &[u8])]| {
+        let mut body = rtmsg(AF_INET as u8, 16);
+        body[6] = scope;
+        body[8..].copy_from_slice(&flags.to_ne_bytes());
+        let flags = if kind == RTM_NEWROUTE { CREATE } else { 0 };
+        let attributes = [&[(RTA_DST, &to[..])], more].concat();
+        here.ask(kind, flags, &body, &attributes)
+    };
+    let add = |scope: u8, flags: u32, more: &[(u16, &[u8])]| ask(RTM_NEWROUTE, scope, flags, more);
+    let link = RT_SCOPE_LINK;
+    const RTNH_F_DEAD: u32 = 1;
+    const RTNH_F_LINKDOWN: u32 = 16;
+    for flag in [RTNH_F_ONLINK, RTNH_F_DEAD, RTNH_F_LINKDOWN] {
+        let code = add(link, flag, &[(RTA_OIF, &oif)]);
+        expect(code, -EINVAL, &format!("flag {flag} of a route"));
+    }
+    let list = [hop(left, 1, "10.1.0.2"), hop(right, 1, "10.2.0.2")].concat();
+    let list = (RTA_MULTIPATH, &list[..]);
+    let code = add(0, 0, &[list, (RTA_OIF, &other)]);
+    expect(code, -EINVAL, "another interface than the first hop has");
+    let code = add(0, 0, &[list, (RTA_GATEWAY, &[10, 2, 0, 2])]);
+    expect(code, -EINVAL, "another gateway than the first hop has");
+    expect(add(RT_SCOPE_HOST, 0, &[list]), -EINVAL, "hops of a host");
+    let source = (RTA_PREFSRC, &to[..]);
+    let code = add(link, 0, &[(RTA_OIF, &oif), source]);
+    expect(code, -EINVAL, "the destination as the source");
+    // What says that a gateway is on the link still names a neighbor.
+    let on_link = |gateway: [u8; 4]| {
+        let named = [(RTA_OIF, &oif[..]), (RTA_GATEWAY, &gateway)];
+        add(0, RTNH_F_ONLINK, &named)
+    };
+    let delete = |more: &[(u16, &[u8])]| ask(RTM_DELROUTE, RT_SCOPE_NOWHERE, 0, more);
+    for gateway in [
+        [10, 1, 0, 1],
+        [10, 1, 0, 255],
+        [10, 2, 0, 1],
+        [10, 2, 0, 255],
+        [255; 4],
+        [224, 0, 0, 5],
+    ] {
+        expect(on_link(gateway), -EINVAL, &format!("a gateway {gateway:?}"));
+    }
+    expect(on_link([10, 2, 0, 7]), 0, "a gateway like one elsewhere");
+    expect(delete(&[]), 0, "a route deleted");
+
+    let metric = |mtu: u32| nest(&[(RTAX_MTU, &mtu.to_ne_bytes())]);
+    let (small, large) = (metric(1300), metric(1400));
+    expect(add(0, 0, &[list, (RTA_METRICS, &small)]), 0, "two hops");
+    const ESRCH: i32 = 3;
+    let code = delete(&[(RTA_METRICS, &large)]);
+    expect(code, -ESRCH, "a route of another MTU");
+    let bare = |index: i32| [&8u16.to_ne_bytes()[..], &[0, 0], &index.to_ne_bytes()].concat();
+    let turned = [bare(right), bare(left)].concat();
+    let code = delete(&[(RTA_MULTIPATH, &turned)]);
+    expect(code, -ESRCH, "hops in another order");
+    let named = [bare(left), bare(right)].concat();
+    let code = delete(&[(RTA_MULTIPATH, &named), (RTA_METRICS, &small)]);
+    expect(code, 0, "hops by their interfaces");
+}
+
 /// What gateways and lists of hops IPv6 takes, and what it takes away.
 fn hops_of_ipv6() {
     let fork = Fork::new();
@@ -1100,6 +1168,7 @@ fn main() {
     gateways();
     hops();
     hops_of_ipv6();
+    requests();
     marks();
     packet_information();
     strangers();

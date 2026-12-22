@@ -228,6 +228,8 @@ struct Request {
     dst: Prefix,
     /// One at least, with nothing in it when the request names none.
     hops: Vec<Hop>,
+    /// The gateway and interface outside of any list of hops.
+    first: (Option<IpAddr>, Option<u32>),
     /// The request has a list of hops.
     of_hops: bool,
     prefsrc: Option<IpAddr>,
@@ -329,6 +331,7 @@ impl Request {
             return refuse(Errno::EINVAL, "Invalid prefix for given prefix length");
         };
         let onlink = body.flags & ON_LINK != 0;
+        let first = (parse_gateway(&attributes, v6)?, attributes.u32(rta::OIF)?);
         let mut hops = Vec::new();
         if let Some(several) = attributes.get(rta::MULTIPATH) {
             let Some(several) = next_hops(several) else {
@@ -338,7 +341,7 @@ impl Request {
             // What the request itself names holds for each hop of an IPv6
             // route that names none.
             let named = match v6 {
-                true => (parse_gateway(&attributes, v6)?, attributes.u32(rta::OIF)?),
+                true => first,
                 false => (None, None),
             };
             for hop in several {
@@ -359,8 +362,8 @@ impl Request {
             }
         } else {
             hops.push(Hop {
-                gateway: parse_gateway(&attributes, v6)?,
-                oif: attributes.u32(rta::OIF)?.unwrap_or(0),
+                gateway: first.0,
+                oif: first.1.unwrap_or(0),
                 onlink,
                 weight: 1,
             });
@@ -375,6 +378,7 @@ impl Request {
                 table => table,
             },
             dst,
+            first,
             of_hops: attributes.get(rta::MULTIPATH).is_some(),
             hops,
             prefsrc: prefsrc.filter(|source| !source.is_unspecified()),
@@ -419,6 +423,11 @@ impl Request {
             if route.scope < least || route.scope > scope::HOST {
                 return refuse(Errno::EINVAL, "Invalid scope");
             }
+            if self.body.flags & (DEAD | LINK_DOWN) != 0 {
+                let why = "Invalid rtm_flags - can not contain DEAD or LINKDOWN";
+                return refuse(Errno::EINVAL, why);
+            }
+            self.check_first()?;
         }
         if failure(kind).is_some() {
             // IPv6 forgets what else the request says.
@@ -443,11 +452,33 @@ impl Request {
             route.set_hops(&hops);
         }
         route.set_metrics(self.metrics);
-        let own = |source| config.is_local(source) || source == route.dst.addr();
+        // The address that a local route makes is not there yet.
+        let is_new = |source| !self.v6 && kind == Kind::Local && source == route.dst.addr();
+        let own = |source| config.is_local(source) || is_new(source);
         if route.prefsrc.is_some_and(|source| !own(source)) {
             return refuse(Errno::EINVAL, "Invalid prefsrc address");
         }
         Ok(route)
+    }
+
+    /// Fails unless the first in a list of hops is what the request names
+    /// besides, and for more than one to this machine.
+    fn check_first(&self) -> Result<()> {
+        let (gateway, oif) = self.first;
+        let first = self.hops[0];
+        if oif.is_some_and(|oif| oif != 0 && oif != first.oif) {
+            let why = "Nexthop device index does not match RTA_OIF";
+            return refuse(Errno::EINVAL, why);
+        }
+        if gateway.is_some() && gateway != first.gateway {
+            let why = "Nexthop gateway does not match RTA_GATEWAY or RTA_VIA";
+            return refuse(Errno::EINVAL, why);
+        }
+        if self.body.scope == scope::HOST && self.hops.len() > 1 {
+            let why = "Route with host scope can not have multiple nexthops";
+            return refuse(Errno::EINVAL, why);
+        }
+        Ok(())
     }
 }
 
@@ -468,7 +499,10 @@ fn check_v4(config: &Config, table: u32, scope: u8, hop: &mut Hop) -> Result<()>
             return refuse(Errno::EINVAL, "Nexthop has invalid scope");
         }
         if hop.onlink {
-            if gateway.is_multicast() || config.is_local(gateway) {
+            up(config, hop.oif)?;
+            let zero = |v4: Ipv4Addr| v4.is_broadcast() || v4.octets()[0] == 0;
+            let is_odd = matches!(gateway, IpAddr::V4(v4) if zero(v4)) || gateway.is_multicast();
+            if is_odd || config.routes.local(gateway, None).is_some() {
                 return refuse(Errno::EINVAL, "Nexthop has invalid gateway");
             }
         } else {
@@ -477,6 +511,9 @@ fn check_v4(config: &Config, table: u32, scope: u8, hop: &mut Hop) -> Result<()>
                 None => return refuse(Errno::ENETUNREACH, "Nexthop has invalid gateway"),
             }
         }
+    } else if hop.onlink {
+        let why = "Invalid flags for nexthop - PERVASIVE and ONLINK can not be set";
+        return refuse(Errno::EINVAL, why);
     }
     up(config, hop.oif)
 }
@@ -576,6 +613,7 @@ pub(super) fn delete(net: &Net, message: &Message, origin: Origin) -> Result<()>
             selector.kind = Some(Kind::from_rtm(body.kind).ok_or(Errno::EINVAL)?);
         }
         selector.prefsrc = request.prefsrc;
+        selector.metrics = request.metrics;
         selector.scope = (body.scope != scope::NOWHERE).then_some(body.scope);
     }
     let table = request.table;
