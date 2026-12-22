@@ -92,7 +92,7 @@ pub fn pidfd_send_signal(fd: i32, number: u32, info: u64, flags: u32) -> Result 
         let signal = signal_number(number)?;
         let info =
             signal.map(|signal| info.unwrap_or_else(|| sent_by_caller(signal, SI_USER).into()));
-        return signal::send_group(pgid, info, true).map(|()| 0);
+        return signal::send_group(pgid, info).map(|()| 0);
     }
     let process = target.process()?;
     let signal = signal_number(number)?;

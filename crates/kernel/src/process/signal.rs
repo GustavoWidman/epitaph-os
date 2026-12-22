@@ -646,7 +646,7 @@ pub fn send_thread(task: &Arc<Task>, message: impl Into<Message>) -> Result<(), 
 /// signal; `ESRCH` if there is none, `EPERM` if it may signal none.
 /// No `message` sends nothing and only checks. A process that has ended is
 /// there until its parent reaps it, and takes a signal without effect.
-pub fn send_group(pgid: Pid, message: Option<Message>, check: bool) -> Result<(), Errno> {
+pub fn send_group(pgid: Pid, message: Option<Message>) -> Result<(), Errno> {
     let signal = message.map_or(Signal(0), |message| message.signal());
     let message = message.map(Message::to_several);
     let (mut found, mut sent, mut result) = (false, false, Ok(()));
@@ -655,7 +655,7 @@ pub fn send_group(pgid: Pid, message: Option<Message>, check: bool) -> Result<()
             return;
         }
         found = true;
-        if check && !may_signal(process, signal) {
+        if !may_signal(process, signal) {
             return;
         }
         sent = true;

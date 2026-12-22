@@ -238,7 +238,7 @@ pub fn kill(pid: Pid, number: u32) -> Result {
                 0 => current().process().group().pgid,
                 pid => process::named(-pid).ok_or(Errno::ESRCH)?,
             };
-            signal::send_group(pgid, info, true).map(|()| 0)
+            signal::send_group(pgid, info).map(|()| 0)
         }
     }
 }
