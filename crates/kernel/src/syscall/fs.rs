@@ -380,7 +380,25 @@ pub fn fcntl(personality: Personality, fd: i32, cmd: u32, arg: u64) -> Result {
     with_files(|files| control(files, personality, fd, cmd, arg))
 }
 
+/// Whether `command` is one for a descriptor that only names a file: those
+/// about the descriptor itself and its flags.
+fn is_of_descriptor(command: FcntlCmd) -> bool {
+    matches!(
+        command,
+        FcntlCmd::F_DUPFD
+            | FcntlCmd::F_DUPFD_CLOEXEC
+            | FcntlCmd::F_DUPFD_QUERY
+            | FcntlCmd::F_GETFD
+            | FcntlCmd::F_SETFD
+            | FcntlCmd::F_GETFL
+            | FcntlCmd::F_CREATED_QUERY
+    )
+}
+
 fn control(files: &FdTable, personality: Personality, fd: i32, cmd: u32, arg: u64) -> Result {
+    if !is_of_descriptor(FcntlCmd(cmd)) && files.get(fd)?.is_path_only() {
+        return Err(Errno::EBADF);
+    }
     match FcntlCmd(cmd) {
         FcntlCmd::F_DUPFD => files.dup_min(fd, arg as i32, false).map(|fd| fd as u64),
         FcntlCmd::F_DUPFD_CLOEXEC => files.dup_min(fd, arg as i32, true).map(|fd| fd as u64),
