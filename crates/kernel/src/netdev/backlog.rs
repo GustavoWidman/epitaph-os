@@ -184,13 +184,15 @@ impl Backlog {
     fn run(&self) {
         self.has_thread.store(true, Ordering::Release);
         sched::current().count_as_deferred();
-        loop {
-            let is_mine = || self.is_handed_over.swap(false, Ordering::Acquire);
-            self.work.wait_until(|| is_mine().then_some(()));
-            while self.go_on() {
-                sched::yield_now();
-            }
-        }
+        let is_mine = || self.is_handed_over.swap(false, Ordering::Acquire);
+        sched::serve(
+            || self.work.wait_until(|| is_mine().then_some(Some(()))),
+            |()| {
+                while self.go_on() {
+                    sched::yield_now();
+                }
+            },
+        );
     }
 }
 
