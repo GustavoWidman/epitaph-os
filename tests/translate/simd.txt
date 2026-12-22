@@ -111,6 +111,7 @@ smov 56eaf7ef4418e7bd
 smull 585430ebc9a4ba66
 sqadd c872de57e3767d7c
 sqxtn dd83ff92d4281363
+sqxtun 68fe13433ee60f10
 sri 3c6cb59addff129b
 sshl ab4824f334164459
 sshll 000ff18cec0dc39f
@@ -142,6 +143,7 @@ umov 91ae06077cbc5a9f
 umull c24be8cc503b6815
 uqadd 98c9495a0b5eb274
 uqsub bc726e76aea52366
+uqxtn 3fd128d551fc8740
 ushl 9c26e3948a83d166
 ushll 26f87f2161c20ff8
 ushr 226d3a6284be2cf0

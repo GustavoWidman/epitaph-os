@@ -16,10 +16,10 @@ const MISSING: &[&str] = &[
     "frecpe", "frecps", "frecpx", "frsqrte", "frsqrts", "pmul", "pmull", "rbit", "saba", "sabal",
     "sabd", "sabdl", "scvtf", "shadd", "shsub", "sli", "smlal", "smlsl", "smull", "sqabs",
     "sqdmlal", "sqdmlsl", "sqdmulh", "sqdmull", "sqneg", "sqrdmulh", "sqrshl", "sqrshrn",
-    "sqrshrun", "sqshl", "sqshlu", "sqshrn", "sqshrun", "sqsub", "sqxtun", "srhadd", "sri",
-    "srshl", "srshr", "srsra", "sshl", "suqadd", "uaba", "uabal", "uabd", "uabdl", "ucvtf",
-    "uhadd", "uhsub", "umlal", "umlsl", "umull", "uqrshl", "uqrshrn", "uqshl", "uqshrn", "uqsub",
-    "uqxtn", "urecpe", "urhadd", "urshl", "urshr", "ursqrte", "ursra", "ushl", "usqadd",
+    "sqrshrun", "sqshl", "sqshlu", "sqshrn", "sqshrun", "sqsub", "srhadd", "sri", "srshl", "srshr",
+    "srsra", "sshl", "suqadd", "uaba", "uabal", "uabd", "uabdl", "ucvtf", "uhadd", "uhsub",
+    "umlal", "umlsl", "umull", "uqrshl", "uqrshrn", "uqshl", "uqshrn", "uqsub", "urecpe", "urhadd",
+    "urshl", "urshr", "ursqrte", "ursra", "ushl", "usqadd",
 ];
 
 #[test]
