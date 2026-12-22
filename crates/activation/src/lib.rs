@@ -189,15 +189,75 @@ fn remove(path: &Path) -> io::Result<()> {
     }
 }
 
-fn replace(path: &Path, create: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
+/// The first of `NAME.old`, `NAME.old.1` and so on that nothing has.
+fn unused(path: &Path) -> io::Result<PathBuf> {
+    let mut number = 0;
+    loop {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".old");
+        if number > 0 {
+            name.push(format!(".{number}"));
+        }
+        let name = PathBuf::from(name);
+        match fs::symlink_metadata(&name) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(name),
+            Err(e) => return Err(e),
+            Ok(_) => number += 1,
+        }
+    }
+}
+
+/// Whether there is a directory itself, not a link to one.
+fn directory(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+}
+
+/// Frees a temporary name. A file or a link there is what an interrupted
+/// activation was making. A directory with contents may be anyone's, so it
+/// stays under another name.
+pub(crate) fn clear(temporary: &Path) -> io::Result<()> {
+    if !directory(temporary) {
+        return remove(temporary);
+    }
+    fs::remove_dir(temporary).or_else(|_| fs::rename(temporary, unused(temporary)?))
+}
+
+fn create(path: &Path, make: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<PathBuf> {
     let temp = path.with_file_name(".epitaph-activation.tmp");
-    remove(&temp)?;
-    create(&temp)?;
-    fs::rename(temp, path)
+    clear(&temp)?;
+    make(&temp)?;
+    Ok(temp)
+}
+
+fn replace(path: &Path, make: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
+    fs::rename(create(path, make)?, path)
+}
+
+/// Like `replace`, but also takes the place of a real directory, such as a
+/// `/bin` from before `/usr` was merged. The two trade places in one step, as
+/// in NixOS's activation. The directory's links into the store go, and if
+/// anything else is left in it, it stays beside the new entry with `.old`
+/// added to its name. It has that name from the exchange on, so that an
+/// interruption cannot leave it anywhere else.
+fn install(path: &Path, make: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
+    if !directory(path) {
+        return replace(path, make);
+    }
+    let old = unused(path)?;
+    fs::rename(create(path, make)?, &old)?;
+    exchange(&old, path)?;
+    for entry in fs::read_dir(&old)? {
+        let entry = entry?.path();
+        if fs::read_link(&entry).is_ok_and(|target| target.starts_with("/nix/store")) {
+            fs::remove_file(entry)?;
+        }
+    }
+    let _ = fs::remove_dir(&old);
+    Ok(())
 }
 
 fn write(path: &Path, bytes: &[u8], owner: Option<(&Owner, &Lookup<'_>)>) -> io::Result<()> {
-    replace(path, |tmp| {
+    install(path, |tmp| {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -209,32 +269,6 @@ fn write(path: &Path, bytes: &[u8], owner: Option<(&Owner, &Lookup<'_>)>) -> io:
         }
         Ok(())
     })
-}
-
-/// Puts a symbolic link at `path`. A real directory there, such as a `/bin`
-/// from before `/usr` was merged, trades places with the link in one step, as
-/// in NixOS's activation; its links into the store go, and if anything else
-/// is left in it, it stays beside the link with `.old` added to its name.
-fn link(path: &Path, source: &str) -> io::Result<()> {
-    if !fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
-        return replace(path, |tmp| symlink(source, tmp));
-    }
-    let old = path.with_file_name(".epitaph-activation.tmp");
-    remove(&old)?;
-    symlink(source, &old)?;
-    exchange(&old, path)?;
-    for entry in fs::read_dir(&old)? {
-        let entry = entry?.path();
-        if fs::read_link(&entry).is_ok_and(|target| target.starts_with("/nix/store")) {
-            fs::remove_file(entry)?;
-        }
-    }
-    if fs::remove_dir(&old).is_err() {
-        let mut kept = path.as_os_str().to_owned();
-        kept.push(".old");
-        fs::rename(&old, kept)?;
-    }
-    Ok(())
 }
 
 /// Swaps two names at once.
@@ -278,13 +312,13 @@ impl Entry {
                 ensure_dir(&path)?;
                 owner.apply(&File::open(path)?, ids)
             }
-            Action::Link { source } => link(&path, source),
+            Action::Link { source } => install(&path, |tmp| symlink(source, tmp)),
             Action::Text { data, owner } => write(&path, data.as_bytes(), Some((owner, ids))),
             Action::Copy {
                 source,
                 owner,
                 caps,
-            } => replace(&path, |tmp| {
+            } => install(&path, |tmp| {
                 let mut file = OpenOptions::new()
                     .write(true)
                     .create_new(true)
@@ -652,23 +686,121 @@ mod tests {
     }
 
     #[test]
-    fn a_link_takes_the_place_of_a_directory() {
+    fn an_entry_takes_the_place_of_a_directory() {
         let root = std::env::temp_dir().join(format!("activation-link-{}", std::process::id()));
+        let bin = root.join("bin");
+        let link = || install(&bin, |tmp| symlink("usr/bin", tmp));
         for kept in [false, true] {
-            fs::create_dir_all(root.join("bin")).unwrap();
-            symlink("/nix/store/x-bash/bin/sh", root.join("bin/sh")).unwrap();
+            fs::create_dir_all(&bin).unwrap();
+            symlink("/nix/store/x-bash/bin/sh", bin.join("sh")).unwrap();
             if kept {
-                fs::write(root.join("bin/local"), "mine").unwrap();
+                fs::write(bin.join("local"), "mine").unwrap();
             }
-            link(&root.join("bin"), "usr/bin").unwrap();
-            assert_eq!(
-                fs::read_link(root.join("bin")).unwrap(),
-                Path::new("usr/bin")
-            );
+            link().unwrap();
+            assert_eq!(fs::read_link(&bin).unwrap(), Path::new("usr/bin"));
             assert_eq!(root.join("bin.old/local").exists(), kept);
             assert!(!root.join("bin.old/sh").is_symlink());
-            assert!(!root.join(".epitaph-activation.tmp").exists());
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 1 + usize::from(kept));
+            fs::remove_file(&bin).unwrap();
+        }
+        // Each directory keeps what it has, also for a file in its place.
+        for number in 1..3 {
+            fs::create_dir(&bin).unwrap();
+            fs::write(bin.join("local"), number.to_string()).unwrap();
+            match number {
+                1 => link().and_then(|()| fs::remove_file(&bin)).unwrap(),
+                _ => write(&bin, b"file", None).unwrap(),
+            }
+        }
+        let read = |name: &str| fs::read_to_string(root.join(name)).unwrap();
+        assert_eq!(
+            [
+                read("bin"),
+                read("bin.old/local"),
+                read("bin.old.1/local"),
+                read("bin.old.2/local")
+            ],
+            ["file", "mine", "1", "2"]
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn leftovers_at_temporary_names() {
+        let root = std::env::temp_dir().join(format!("activation-left-{}", std::process::id()));
+        let temporary = root.join(".epitaph-activation.tmp");
+        for (kind, path) in ["file", "link", "empty", "full"]
+            .into_iter()
+            .flat_map(|kind| ["new", "directory"].map(|path| (kind, root.join(path))))
+        {
+            fs::create_dir_all(root.join("directory")).unwrap();
+            fs::write(root.join("target"), "mine").unwrap();
+            match kind {
+                "file" => fs::write(&temporary, "half").unwrap(),
+                "link" => symlink("target", &temporary).unwrap(),
+                _ => fs::create_dir(&temporary).unwrap(),
+            }
+            if kind == "full" {
+                fs::write(temporary.join("local"), "mine").unwrap();
+            }
+            write(&path, b"new", None).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"new", "{kind}");
+            assert_eq!(fs::read(root.join("target")).unwrap(), b"mine", "{kind}");
+            assert!(temporary.symlink_metadata().is_err(), "{kind}");
+            let aside = root.join(".epitaph-activation.tmp.old/local");
+            assert_eq!(aside.exists(), kind == "full");
             fs::remove_dir_all(&root).unwrap();
         }
+    }
+
+    /// Generation A has a file in a directory for which B has a link.
+    #[test]
+    fn generations_that_disagree_about_a_directory() {
+        let root = std::env::temp_dir().join(format!("activation-turns-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let foo = root.join("etc/foo");
+        let boot = |generation: char| {
+            let path = if generation == 'a' {
+                "/etc/foo/bar"
+            } else {
+                "/etc/foo"
+            };
+            let input = json!({
+                "version": 1, "mounts": [], "store": [], "parameters": {}, "systemLinks": [],
+                "persistent": [
+                    {"op":"link","path":path,"source":"/etc/static/foo"},
+                    {"op":"link","path":"/etc/hosts","source":generation.to_string()}
+                ],
+                "volatile": []
+            });
+            let data = format!("{}\n{input}", generation.to_string().repeat(64));
+            let (hash, plan) = parse(&data).unwrap();
+            plan.apply(
+                &root,
+                Path::new("/"),
+                hash,
+                &|_, _| panic!(),
+                &mut Vec::new(),
+            )
+        };
+        for turn in 0..4 {
+            boot('a').unwrap();
+            assert!(foo.join("bar").is_symlink());
+            fs::write(foo.join("state"), turn.to_string()).unwrap();
+            boot('b').unwrap();
+            assert!(foo.is_symlink());
+            assert_eq!(
+                fs::read_link(root.join("etc/hosts")).unwrap(),
+                Path::new("b")
+            );
+        }
+        for (turn, name) in ["foo.old", "foo.old.1", "foo.old.2", "foo.old.3"]
+            .iter()
+            .enumerate()
+        {
+            let state = root.join("etc").join(name).join("state");
+            assert_eq!(fs::read_to_string(state).unwrap(), turn.to_string());
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 }

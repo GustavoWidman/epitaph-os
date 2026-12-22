@@ -118,10 +118,7 @@ fn publish(public: &Path, recipients: &[u8]) -> io::Result<()> {
 /// `path`. A key is synced first: it may decrypt secrets sealed to it as
 /// soon as its recipient is out, so a crash must not take it back.
 fn replace(temporary: &Path, path: &Path, mode: u32, data: &[u8], sync: bool) -> io::Result<()> {
-    match fs::remove_file(temporary) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-        _ => {}
-    }
+    crate::clear(temporary)?;
     let written = (|| {
         let mut file = OpenOptions::new()
             .write(true)
@@ -177,6 +174,29 @@ fn rfc3339(time: SystemTime) -> String {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn leftovers_at_the_temporary_name() {
+        let root = std::env::temp_dir().join(format!("agenix-left-{}", std::process::id()));
+        let (path, temporary) = (root.join("key"), root.join("key.tmp"));
+        for kind in ["file", "link", "directory"] {
+            fs::create_dir(&root).unwrap();
+            match kind {
+                "file" => fs::write(&temporary, "half").unwrap(),
+                "link" => std::os::unix::fs::symlink("elsewhere", &temporary).unwrap(),
+                _ => {
+                    fs::create_dir(&temporary).unwrap();
+                    fs::write(temporary.join("local"), "mine").unwrap();
+                }
+            }
+            replace(&temporary, &path, 0o400, b"new", false).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"new", "{kind}");
+            assert!(temporary.symlink_metadata().is_err(), "{kind}");
+            let kept = root.join("key.tmp.old/local").exists();
+            assert_eq!(kept, kind == "directory");
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
 
     #[test]
     fn dates() {
