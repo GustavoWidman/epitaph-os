@@ -316,6 +316,10 @@ pub enum Action {
         unit: UnitId,
         path: String,
     },
+    /// Removes the PID file of a service that has ended.
+    RemovePidFile {
+        path: String,
+    },
     /// Closes the descriptors a service stored.
     ForgetDescriptors {
         name: Name,

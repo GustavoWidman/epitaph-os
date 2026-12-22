@@ -1,0 +1,8 @@
+[Unit]
+Description=Writes its PID file after the first process has gone
+
+[Service]
+Type=forking
+PIDFile=/run/forking-late.pid
+ExecStart=/bin/sh -c "sleep 1000 & echo $$! > /run/forking-next.pid; sleep 1000 & (sleep 1; echo $$! > /run/forking-late.pid) &"
+TimeoutStopSec=2s

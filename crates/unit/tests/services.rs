@@ -169,6 +169,96 @@ fn forking_is_up_when_its_first_process_ends() {
     assert_eq!(world.result("a.service"), "exit-code");
 }
 
+fn write_pid_file(world: &mut World, pid: i32) {
+    world.pid_files.insert("/run/a.pid".to_string(), pid);
+}
+
+#[test]
+fn forking_waits_for_a_pid_file_that_comes_late() {
+    let settings = "Type=forking\nPIDFile=/run/a.pid\nExecStart=/fork\nTimeoutStartSec=20";
+    for post in ["", "ExecStartPost=/sleep 1\nExecStop=/true stop"] {
+        let settings = format!("{settings}\n{post}");
+        let mut world = started(&settings);
+        world.pass(5.0);
+        assert!(world.state("a.service").starts_with("activating"));
+        write_pid_file(&mut world, 101);
+        world.pass(1.0);
+        assert_eq!(world.state("a.service"), "active (running)");
+        assert_eq!(world.main_pid("a.service"), 101);
+        assert_eq!(world.last_result(), Some(JobResult::Done));
+
+        let mut world = started(&settings);
+        world.pass(25.0);
+        assert_eq!(world.result("a.service"), "timeout");
+        assert!(world.running("a.service").is_empty());
+
+        let mut world = started(&settings);
+        world.pass(5.0);
+        world.exit_pid(101, Exit::SUCCESS);
+        assert_eq!(world.state("a.service"), "failed (failed)");
+        assert_eq!(world.result("a.service"), "protocol");
+        world.assert_idle();
+    }
+}
+
+#[test]
+fn a_command_after_the_start_may_write_the_pid_file() {
+    let mut world = started(
+        "Type=forking\nPIDFile=/run/a.pid\nExecStart=/fork\nExecStartPost=/sleep 1\n\
+         ExecStartPost=/sleep 1",
+    );
+    assert_eq!(world.state("a.service"), "activating (start-post)");
+    write_pid_file(&mut world, 101);
+    world.pass(2.0);
+    assert_eq!(world.state("a.service"), "active (running)");
+    assert_eq!(world.main_pid("a.service"), 101);
+}
+
+#[test]
+fn a_daemon_may_name_its_successor_in_the_pid_file() {
+    let mut world = world(
+        "Type=forking\nPIDFile=/run/a.pid\nExecStart=/fork\nExecStartPost=/fork\nExecReload=/true",
+    );
+    write_pid_file(&mut world, 101);
+    world.start("a.service");
+    let pids: Vec<i32> = world.running("a.service").iter().map(|it| it.pid).collect();
+    let [first, second] = pids[..] else {
+        panic!("{pids:?}")
+    };
+    assert_eq!(world.main_pid("a.service"), first);
+
+    write_pid_file(&mut world, second);
+    world.exit("a.service", Exit::Status(1));
+    assert_eq!(world.state("a.service"), "active (running)");
+    assert_eq!(world.main_pid("a.service"), second);
+    world.exit("a.service", Exit::Status(1));
+    assert_eq!(world.result("a.service"), "exit-code");
+}
+
+#[test]
+fn a_reload_reads_the_pid_file_again() {
+    let mut world = world(
+        "Type=forking\nPIDFile=/run/a.pid\nExecStart=/fork\nExecStartPost=/fork\nExecReload=/true",
+    );
+    write_pid_file(&mut world, 101);
+    world.start("a.service");
+    let second = world.running("a.service")[1].pid;
+    write_pid_file(&mut world, second);
+    world.request(Request::Reload, "a.service", JobMode::Replace);
+    assert_eq!(world.last_result(), Some(JobResult::Done));
+    assert_eq!(world.main_pid("a.service"), second);
+    assert_eq!(world.state("a.service"), "active (running)");
+}
+
+#[test]
+fn the_pid_file_goes_with_the_service() {
+    let mut world = world("Type=forking\nPIDFile=/run/a.pid\nExecStart=/fork");
+    write_pid_file(&mut world, 101);
+    world.start("a.service");
+    world.stop("a.service");
+    assert!(world.pid_files.is_empty());
+}
+
 #[test]
 fn forking_without_a_pid_file_lives_as_long_as_its_processes() {
     let mut world = started("Type=forking\nExecStart=/fork");
