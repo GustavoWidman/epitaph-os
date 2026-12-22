@@ -911,3 +911,26 @@ fn a_service_changes_or_trips_its_watchdog() {
     world.notify("a.service", "WATCHDOG=trigger");
     assert_eq!(world.result("a.service"), "watchdog");
 }
+
+#[test]
+fn a_watchdog_does_not_put_off_the_end_of_a_service() {
+    for message in ["WATCHDOG=trigger", "WATCHDOG=1", "WATCHDOG_USEC=1000000"] {
+        let mut world = started(
+            "NotifyAccess=all\nExecStart=/stubborn\nWatchdogSec=1\nWatchdogSignal=SIGTERM\n\
+             TimeoutStopSec=5",
+        );
+        let pid = world.main_pid("a.service");
+        world.stop("a.service");
+        for _ in 0..10 {
+            if !world.running("a.service").is_empty() {
+                world.notify_from("a.service", pid, message);
+            }
+            world.pass(1.0);
+        }
+        assert!(world.running("a.service").is_empty(), "{message}");
+        let state = world.state("a.service");
+        world.notify_from("a.service", pid, message);
+        world.pass(2.0);
+        assert_eq!(world.state("a.service"), state, "{message}");
+    }
+}
