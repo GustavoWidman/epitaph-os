@@ -301,6 +301,54 @@ pub fn unmount(place: &str, flags: i32) -> io::Result<()> {
     check(unsafe { libc::umount2(place.as_ptr(), flags) }).map(drop)
 }
 
+/// Closes everything above the standard streams but `kept`. The manager can
+/// have more open than the process may, which could then open nothing.
+///
+/// # Safety
+/// The caller must never use or drop the Rust owners of other descriptors.
+pub unsafe fn close_others(mut kept: Vec<RawFd>) -> io::Result<()> {
+    kept.retain(|&fd| fd > 2);
+    kept.sort_unstable();
+    kept.dedup();
+    let mut first = 3;
+    let ends = kept.iter().map(|&fd| fd as u32).chain([u32::MAX]);
+    for end in ends {
+        // The last descriptor to close, which is none next to a kept one.
+        let last = if end == u32::MAX { end } else { end - 1 };
+        if first <= last {
+            // SAFETY: the caller gives these up.
+            check(unsafe { libc::syscall(libc::SYS_close_range, first, last, 0u32) as i32 })?;
+        }
+        first = end.saturating_add(1);
+    }
+    Ok(())
+}
+
+/// Does `work` in a child, for what this process must not wait for. The child
+/// has the standard streams and `kept`. A copy of any other descriptor would
+/// keep its file open, and in the epoll set, once this process closes it.
+///
+/// # Safety
+/// This process must have one thread, and `work` must neither use nor drop
+/// the owner of a descriptor that is not in `kept`.
+pub unsafe fn aside(kept: Vec<RawFd>, work: impl FnOnce()) -> io::Result<Pid> {
+    // SAFETY: the caller has one thread, so the child may do anything.
+    let pid = check(unsafe { libc::fork() })?;
+    if pid != 0 {
+        return Ok(pid);
+    }
+    // The manager's own hook never returns.
+    // SAFETY: ends the child without running what its parent registered.
+    std::panic::set_hook(Box::new(|_| unsafe { libc::_exit(1) }));
+    // SAFETY: the caller gives the others up.
+    let closed = unsafe { close_others(kept) }.is_ok();
+    if closed {
+        work();
+    }
+    // SAFETY: as above.
+    unsafe { libc::_exit(i32::from(!closed)) }
+}
+
 /// Two connected Unix sockets, closed on exec.
 pub fn socket_pair(kind: i32) -> io::Result<(OwnedFd, OwnedFd)> {
     let mut pair = [-1; 2];

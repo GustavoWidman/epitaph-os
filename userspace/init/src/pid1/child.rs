@@ -140,7 +140,7 @@ fn own_descriptors(
     }
     // SAFETY: this process ends or becomes another program without a use of
     // the manager's own descriptors.
-    unsafe { descriptors::close_others(kept) }
+    unsafe { sys::close_others(kept) }
         .and_then(|()| sys::restore_file_limit())
         .step(LIMITS, || "leave the manager's descriptors".to_string())
 }

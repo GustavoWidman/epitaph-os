@@ -32,19 +32,18 @@ pub(super) fn start(system: &Path) -> io::Result<Pending> {
     let (gate, release) = sys::pipe()?;
     let (reader, writer) = sys::pipe()?;
     sys::set_non_blocking(reader.as_raw_fd(), true)?;
-    // SAFETY: PID 1 is single threaded. Only the child creates workers.
-    if sys::check(unsafe { libc::fork() })? == 0 {
-        drop(reader);
-        drop(release);
+    let kept = [plan.as_raw_fd(), gate.as_raw_fd(), writer.as_raw_fd()];
+    let work = move || {
         if let Some((files, bytes)) = run(system, plan, gate) {
             // One small pipe write lets the event loop consume the entire
             // report on the first readable event, even before child exit.
             let message = format!("boot prefetch: {files} files, {bytes} bytes");
             let _ = File::from(writer).write_all(message.as_bytes());
         }
-        // SAFETY: do not run the manager's destructors in the child.
-        unsafe { libc::_exit(0) }
-    }
+    };
+    // SAFETY: PID 1 is single threaded, and only the child creates workers.
+    // It owns the three descriptors that it uses.
+    unsafe { sys::aside(kept.to_vec(), work) }?;
     Ok(Pending {
         reader: File::from(reader),
         release,

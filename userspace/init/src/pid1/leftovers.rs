@@ -6,6 +6,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use crate::held::{self, Held};
+use crate::sys;
 
 /// A user and a group, whose objects go.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -88,22 +89,14 @@ pub fn remove_directories(directories: &[String]) {
     if directories.is_empty() {
         return;
     }
-    // SAFETY: this process has one thread, so the child may do anything.
-    match unsafe { libc::fork() } {
-        0 => {
-            for directory in directories {
-                let _ = held::remove(Path::new(directory));
-            }
-            // SAFETY: ends this process without running what its parent
-            // registered.
-            unsafe { libc::_exit(0) };
+    let remove = || {
+        for directory in directories {
+            let _ = held::remove(Path::new(directory));
         }
-        -1 => {
-            for directory in directories {
-                let _ = held::remove(Path::new(directory));
-            }
-        }
-        // Nobody waits for it but the loop that takes every child.
-        _ => {}
+    };
+    // Nobody waits for the child but the loop that takes every one.
+    // SAFETY: this process has one thread, and the paths are all it needs.
+    if unsafe { sys::aside(Vec::new(), remove) }.is_err() {
+        remove();
     }
 }
