@@ -597,10 +597,29 @@ impl Mount {
     }
 }
 
+impl Mount {
+    /// Takes the references out that the mount has to others: to the one it
+    /// is on and to those that go on covering it.
+    fn take_others(&mut self) -> Vec<Arc<Mount>> {
+        let mut others = core::mem::take(self.covers.get_mut());
+        let at = self.place.get_mut().at.take();
+        others.extend(at.and_then(|at| at.mount.into_mount()));
+        others
+    }
+}
+
 impl Drop for Mount {
     fn drop(&mut self) {
         for above in self.above.get_mut() {
             above.on.count_mount(false);
+        }
+        // The others go one after the other, not one within the other: there
+        // may be a hundred thousand in a line.
+        let mut others = self.take_others();
+        while let Some(other) = others.pop() {
+            if let Some(mut other) = Arc::into_inner(other) {
+                others.extend(other.take_others());
+            }
         }
     }
 }

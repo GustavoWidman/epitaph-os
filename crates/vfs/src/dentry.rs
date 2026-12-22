@@ -336,19 +336,36 @@ impl Dentry {
     }
 }
 
+impl Dentry {
+    /// Has the directory of the dentry, which was at `address`, forget it,
+    /// and returns the directory.
+    fn leave(&mut self, address: *const Dentry) -> Option<Arc<Dentry>> {
+        let link = self.link.get_mut();
+        let parent = link.parent.take()?;
+        let mut children = parent.children.lock();
+        let known = children.get(&link.name);
+        if known.is_some_and(|weak| weak.as_ptr() == address) {
+            children.remove(&link.name);
+        }
+        drop(children);
+        Some(parent)
+    }
+}
+
 impl Drop for Dentry {
     fn drop(&mut self) {
         let this: *const Dentry = self;
-        let link = self.link.get_mut();
-        if let Some(parent) = &link.parent {
-            let mut children = parent.children.lock();
-            if children
-                .get(&link.name)
-                .is_some_and(|weak| weak.as_ptr() == this)
-            {
-                children.remove(&link.name);
-            }
-        }
+        let mut next = self.leave(this);
         inotify::released(&*self.inode);
+        // The directories above go one after the other, not one within the
+        // other: a tree has no greatest depth.
+        while let Some(parent) = next {
+            let address = Arc::as_ptr(&parent);
+            let Some(mut parent) = Arc::into_inner(parent) else {
+                break;
+            };
+            // Without a parent its own drop goes no further.
+            next = parent.leave(address);
+        }
     }
 }

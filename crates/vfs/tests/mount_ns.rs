@@ -627,3 +627,66 @@ fn a_namespace_ends_during_an_unmount_that_reaches_it() {
     }
     DONE.store(true, Ordering::Relaxed);
 }
+
+/// How many mounts the tests below put in a line.
+const MANY: usize = 5000;
+
+impl Seat<'_> {
+    fn chdir(&self, path: &str) {
+        self.fs.chdir(&self.world.cred, self.at(path)).unwrap();
+    }
+
+    /// Mounts `MANY` filesystems, each on a directory of the one before,
+    /// starting at `/sub`.
+    fn nest(&self) {
+        for _ in 0..MANY {
+            self.mount("sub", 2).unwrap();
+            self.chdir("sub");
+        }
+        self.chdir("/");
+    }
+}
+
+#[test]
+fn a_change_goes_down_a_long_line_of_groups() {
+    on_a_small_stack(|| {
+        let world = world();
+        let first = Seat::first(&world);
+        first.mount("/a", 2).unwrap();
+        first.set("/a", Propagation::Shared);
+        let mut last = first.at("/a");
+        for _ in 0..MANY {
+            // Each hears from the one before, and has a group of its own.
+            first.mounts.bind(&last, &first.at("/b"), false).unwrap();
+            first.set("/b", Propagation::Slave);
+            first.set("/b", Propagation::Shared);
+            last = first.at("/b");
+        }
+        first.mount("/a/sub", 3).unwrap();
+        assert_eq!(first.shows("/b/sub"), 3);
+        first.unmount("/a/sub").unwrap();
+        assert_eq!(first.shows("/b/sub"), 2);
+    });
+}
+
+#[test]
+fn a_long_line_of_mounts_goes() {
+    on_a_small_stack(|| {
+        let world = world();
+        let first = Seat::first(&world);
+        first.nest();
+        // A copy that is refused was in no namespace.
+        let user = cred::Cred::user(1000, 1000);
+        let copy = first.mounts.copy_unmapped(&first.at("/sub"), true, &user);
+        assert_eq!(copy.err(), Some(Errno::EPERM));
+
+        // Mounts that must stay go on covering what they are on, out of any
+        // tree, for as long as somebody is there.
+        let lesser = first.unshare(lesser());
+        lesser.bind("/sub", "/b").unwrap();
+        lesser.chdir("/b");
+        lesser.unmount("/b").unwrap();
+        assert_eq!(lesser.shows("sub"), 2);
+        lesser.chdir("/");
+    });
+}

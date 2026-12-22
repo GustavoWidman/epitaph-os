@@ -67,6 +67,16 @@ impl Hold {
         }
     }
 
+    /// The mount, if this was the last use of a reference to it that others
+    /// share.
+    pub fn into_mount(self) -> Option<Arc<Mount>> {
+        match self {
+            Hold::Whole(mount) => Some(mount),
+            Hold::Part(share) => Arc::into_inner(share).map(|share| share.mount),
+            Hold::Listed(entry) => Arc::into_inner(entry).map(|entry| entry.mount),
+        }
+    }
+
     /// Whether both are of the same mount.
     #[inline]
     pub fn is_of(&self, mount: &Arc<Mount>) -> bool {
