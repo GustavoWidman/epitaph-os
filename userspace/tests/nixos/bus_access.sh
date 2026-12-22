@@ -12,3 +12,13 @@ if error=$(SYSTEMD_LOG_LEVEL=debug visitor StartUnit ss nginx.service replace 2>
 fi
 echo "$error"
 echo "$error" | grep -F "error-name=org.freedesktop.DBus.Error.AccessDenied "
+# Whoever may see units may see their files. Changing them is for root, or
+# for whom polkit lets.
+visitor GetUnitFileState s nginx.service | grep -Fx 's "enabled"'
+if error=$(SYSTEMD_LOG_LEVEL=debug visitor MaskUnitFiles asbb 1 nginx.service true false 2>&1); then
+    echo "visitor could mask nginx"
+    exit 1
+fi
+echo "$error"
+echo "$error" | grep -E "error-name=org.freedesktop.DBus.Error.(AccessDenied|InteractiveAuthorizationRequired) "
+[ ! -e /run/systemd/system/nginx.service ]
