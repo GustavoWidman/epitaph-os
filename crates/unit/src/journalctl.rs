@@ -1,9 +1,11 @@
 //! What `journalctl` is asked.
 
+use crate::calendar::{clocks, Clocks};
 use crate::config::exec::priority;
 use crate::journal::{Filter, Journal, Output};
 use crate::name::Name;
-use crate::value::{Usec, DAY, SEC};
+use crate::value::{Usec, SEC};
+use crate::zone::{self, Zone, Zones, WEEKDAYS};
 
 /// Which entries to print, how, and whether to go on with new ones.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -30,6 +32,7 @@ impl Reading {
         arguments: &[String],
         boot_id: &str,
         now: Usec,
+        zones: &Zones,
     ) -> Result<Option<Reading>, String> {
         let mut reading = Reading::default();
         let mut explicit_lines = false;
@@ -121,7 +124,7 @@ impl Reading {
                     "-S" | "--since" => {
                         let time = value()?;
                         reading.filter.since = Some(
-                            since(&time, now)
+                            since(&time, now, zones)
                                 .ok_or_else(|| format!("Failed to parse timestamp: {time}"))?,
                         );
                     }
@@ -222,20 +225,27 @@ fn after_cursor(text: &str, boot_id: &str) -> Option<u64> {
     })
 }
 
-/// Wall time in microseconds. The date is in UTC.
-fn since(text: &str, now: Usec) -> Option<Usec> {
+/// Wall time in microseconds. A date is in UTC, or in the zone that ends it.
+/// The dates that `systemctl show` prints are among those it takes.
+fn since(text: &str, now: Usec, zones: &Zones) -> Option<Usec> {
     if text == "now" {
         return Some(now);
     }
     if let Some(seconds) = text.strip_prefix('@') {
         return seconds.parse::<Usec>().ok()?.checked_mul(SEC);
     }
-    let text = text.strip_suffix(" UTC").unwrap_or(text);
+    let (text, clocks) = clocks(text, zones);
+    let (weekday, text) = match text.split_once(' ') {
+        Some((first, rest)) if WEEKDAYS.iter().any(|day| day.eq_ignore_ascii_case(first)) => {
+            (Some(first), rest)
+        }
+        _ => (None, text),
+    };
     let (date, time) = text.split_once(' ').unwrap_or((text, "00:00:00"));
     let mut fields = date.split('-');
-    let year = fields.next()?.parse::<u64>().ok()?;
-    let month = fields.next()?.parse::<u64>().ok()?;
-    let day = fields.next()?.parse::<u64>().ok()?;
+    let year = fields.next()?.parse::<i64>().ok()?;
+    let month = fields.next()?.parse::<i64>().ok()?;
+    let day = fields.next()?.parse::<i64>().ok()?;
     if fields.next().is_some()
         || !(1970..=9999).contains(&year)
         || !(1..=12).contains(&month)
@@ -243,18 +253,39 @@ fn since(text: &str, now: Usec) -> Option<Usec> {
     {
         return None;
     }
-    if day > u64::from(crate::zone::month_length(year as i64, month as u32)) {
+    if day > i64::from(zone::month_length(year, month as u32)) {
         return None;
     }
-    let days = crate::zone::days(year as i64, month as u32, day as u32) as u64;
     let mut fields = time.split(':');
-    let hour = fields.next()?.parse::<u64>().ok()?;
-    let minute = fields.next()?.parse::<u64>().ok()?;
-    let second = fields.next().unwrap_or("0").parse::<u64>().ok()?;
-    if fields.next().is_some() || hour >= 24 || minute >= 60 || second >= 60 {
+    let hour = fields.next()?.parse::<i64>().ok()?;
+    let minute = fields.next()?.parse::<i64>().ok()?;
+    let second = fields.next().unwrap_or("0").parse::<i64>().ok()?;
+    if fields.next().is_some()
+        || !(0..24).contains(&hour)
+        || !(0..60).contains(&minute)
+        || !(0..60).contains(&second)
+    {
         return None;
     }
-    Some(days * DAY + (hour * 3600 + minute * 60 + second) * SEC)
+    let reading = zone::Reading {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+    };
+    if weekday.is_some_and(|day| !day.eq_ignore_ascii_case(WEEKDAYS[reading.weekday()])) {
+        return None;
+    }
+    let utc = Zone::utc();
+    let (zone, summer) = match &clocks {
+        Clocks::Local => (&utc, None),
+        Clocks::LocalIn { summer } => (&**zones.local(), Some(*summer)),
+        Clocks::Of(_, zone) => (&**zone, None),
+    };
+    let instant = zone.find(&reading, summer, &mut 0).instant;
+    Usec::try_from(instant).ok()?.checked_mul(SEC)
 }
 
 /// `err`, which is all from `emerg` to it, or `warning..err`.

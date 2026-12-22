@@ -16,7 +16,8 @@ use unit::manager::{Action, Clock, Event, JobResult, Pid, Request};
 use unit::name::Name;
 use unit::systemctl::{self, Call, Reply, System, Usage};
 use unit::tmpfiles::{self, path_matches, Kind, Scope};
-use unit::value::{Exit, DAY, SEC};
+use unit::value::{Exit, Usec, DAY, SEC};
+use unit::zone::Zones;
 
 fn identity() -> Identity {
     let boot = Id::from_bytes([0xab; 16]).unwrap();
@@ -685,10 +686,19 @@ fn a_stream_is_cut_into_lines() {
     }
 }
 
+/// What `journalctl` is asked on a machine in UTC.
+fn read_arguments(
+    arguments: &[String],
+    boot_id: &str,
+    now: Usec,
+) -> Result<Option<Reading>, String> {
+    Reading::parse(arguments, boot_id, now, &Zones::default())
+}
+
 #[test]
 fn a_refusal_of_the_log_in_memory_names_the_files() {
     let arguments = ["--grep=x".to_string()];
-    let problem = Reading::parse(&arguments, "0123456789abcdef0123456789abcdef", 0).unwrap_err();
+    let problem = read_arguments(&arguments, "0123456789abcdef0123456789abcdef", 0).unwrap_err();
     for failed in [false, true] {
         let text = refusal(&problem, failed);
         let lines: Vec<&str> = text.lines().collect();
@@ -705,7 +715,7 @@ fn a_refusal_of_the_log_in_memory_names_the_files() {
 fn journalctl_reads_its_options() {
     let read = |line: &str| {
         let arguments: Vec<String> = line.split_whitespace().map(str::to_string).collect();
-        Reading::parse(&arguments, "0123456789abcdef0123456789abcdef", 0)
+        read_arguments(&arguments, "0123456789abcdef0123456789abcdef", 0)
     };
     let reading = read("-b --no-pager -u nginx -u x.socket -p warning..err -o cat -n 5").unwrap();
     let reading = reading.unwrap();
@@ -747,7 +757,7 @@ fn journalctl_follows_from_a_time_or_checkpoint_without_losing_the_backlog() {
     let now = 1_797_310_529 * SEC;
     let parse = |line: &str| {
         let arguments: Vec<_> = line.split_whitespace().map(str::to_string).collect();
-        Reading::parse(&arguments, BOOT, now)
+        read_arguments(&arguments, BOOT, now)
     };
     let read = |line: &str| parse(line).unwrap().unwrap();
     let options = "--follow --all --show-cursor --output=json --boot=all --merge";
