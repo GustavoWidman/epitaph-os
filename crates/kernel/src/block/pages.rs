@@ -22,7 +22,7 @@ use vfs::{Page, PageMap};
 
 use super::{cache::page_address, Completion};
 use crate::{
-    cgroup::memory::{self, Account, Payers},
+    cgroup::memory::{Account, Choice, Payers},
     mm::{contents, frame, PhysAddr},
     sched,
     sync::IrqSpinLock,
@@ -357,12 +357,12 @@ impl Pages {
     /// last had them, go. Gives up at once if the map is locked, since it
     /// may run under the lock of an allocation that failed. Returns how
     /// many it dropped.
-    pub fn reclaim(&self, want: usize, keep: &dyn Fn(u64) -> bool) -> usize {
+    pub fn reclaim(&self, choice: &Choice, want: usize, keep: &dyn Fn(u64) -> bool) -> usize {
         let Some(mut slots) = self.slots.try_lock() else {
             return 0;
         };
         let mut visits = 2 * slots.len();
-        self.sweep(&mut slots, want, &mut visits, &|_| true, keep)
+        self.sweep(&mut slots, want, &mut visits, choice, keep)
     }
 
     /// How many pages a look goes over before it lets go of the lock, which
@@ -377,6 +377,7 @@ impl Pages {
     /// end.
     pub fn sweep_on(
         &self,
+        choice: &Choice,
         want: usize,
         visits: &mut usize,
         keep: &dyn Fn(u64) -> bool,
@@ -400,10 +401,11 @@ impl Pages {
             let Some(Slot::Ready(page, used)) = settled(&mut slots, index) else {
                 continue;
             };
-            if core::mem::take(used) {
+            if !choice.has(frame_of(page)) || core::mem::take(used) {
                 continue;
             }
             if Arc::strong_count(page) == 1 && !mapped(page) && !keep(index) {
+                choice.take(frame_of(page));
                 slots.remove(index);
                 dropped += 1;
             }
@@ -421,6 +423,7 @@ impl Pages {
     /// file.
     pub fn next_mapped(
         &self,
+        choice: &Choice,
         turn: u64,
         found: &mut Vec<(u64, Arc<Page>)>,
         visits: &mut usize,
@@ -446,7 +449,8 @@ impl Pages {
             let Some(Slot::Ready(page, used)) = settled(&mut slots, index) else {
                 continue;
             };
-            if !mapped(page) || keep(index) || core::mem::take(used) && !any {
+            let stays = !mapped(page) || !choice.has(frame_of(page)) || keep(index);
+            if stays || core::mem::take(used) && !any {
                 continue;
             }
             found.push((index, page.clone()));
@@ -485,23 +489,12 @@ impl Pages {
         }
     }
 
-    /// Drops up to `want` pages like [`Pages::reclaim`], of those charged
-    /// to `account` or below it, or of all. Waits for the lock.
-    pub fn reclaim_of(
-        &self,
-        account: Option<&Account>,
-        want: usize,
-        keep: &dyn Fn(u64) -> bool,
-    ) -> usize {
+    /// Drops up to `want` pages like [`Pages::reclaim`], but waits for
+    /// the lock.
+    pub fn reclaim_of(&self, choice: &Choice, want: usize, keep: &dyn Fn(u64) -> bool) -> usize {
         let mut slots = self.slots.lock();
         let mut visits = 2 * slots.len();
-        self.sweep(
-            &mut slots,
-            want,
-            &mut visits,
-            &|page| is_of(page, account),
-            keep,
-        )
+        self.sweep(&mut slots, want, &mut visits, choice, keep)
     }
 
     /// A step of [`Pages::reclaim_of`], for a caller that lets go of a lock
@@ -510,24 +503,23 @@ impl Pages {
     /// around it as often as a whole reclaim does.
     pub fn reclaim_step(
         &self,
-        account: Option<&Account>,
+        choice: &Choice,
         want: usize,
         visits: &mut usize,
         keep: &dyn Fn(u64) -> bool,
     ) -> usize {
         let mut now = Self::AT_ONCE.min(*visits);
         let later = *visits - now;
-        let mine = |page: &Page| is_of(page, account);
-        let dropped = self.sweep(&mut self.slots.lock(), want, &mut now, &mine, keep);
+        let dropped = self.sweep(&mut self.slots.lock(), want, &mut now, choice, keep);
         *visits = later + now;
         dropped
     }
 
-    /// Up to `want` pages charged to `account` or below it, or of all, that a
-    /// user mapping holds, in order, without those that `keep` claims.
+    /// Up to `want` pages of `choice` that a user mapping holds, in order,
+    /// without those that `keep` claims.
     pub fn mapped_of(
         &self,
-        account: Option<&Account>,
+        choice: &Choice,
         want: usize,
         keep: &dyn Fn(u64) -> bool,
     ) -> Vec<(u64, Arc<Page>)> {
@@ -539,20 +531,20 @@ impl Pages {
                 Slot::Loading(..) => None,
             });
         ready
-            .filter(|(index, page)| mapped(page) && is_of(page, account) && !keep(*index))
+            .filter(|(index, page)| mapped(page) && !keep(*index) && takes(choice, page))
             .take(want)
             .map(|(index, page)| (index, page.clone()))
             .collect()
     }
 
-    /// The sweep of [`Pages::reclaim`], over the pages that `wanted` names, for
-    /// as long as `visits` are left. A file without pages takes all of them.
+    /// The sweep of [`Pages::reclaim`], over the pages of `choice`, for as long
+    /// as `visits` are left. A file without pages takes all of them.
     fn sweep(
         &self,
         slots: &mut PageMap<Slot>,
         want: usize,
         visits: &mut usize,
-        wanted: &dyn Fn(&Page) -> bool,
+        choice: &Choice,
         keep: &dyn Fn(u64) -> bool,
     ) -> usize {
         // One slot at a time, so that it allocates nothing: it may run because
@@ -574,10 +566,11 @@ impl Pages {
             let Some(Slot::Ready(page, used)) = settled(slots, index) else {
                 continue;
             };
-            if !wanted(page) || core::mem::take(used) {
+            if !choice.has(frame_of(page)) || core::mem::take(used) {
                 continue;
             }
             if Arc::strong_count(page) == 1 && !mapped(page) && !keep(index) {
+                choice.take(frame_of(page));
                 slots.remove(index);
                 dropped += 1;
             }
@@ -639,10 +632,9 @@ fn frame_of(page: &Page) -> PhysAddr {
     PhysAddr::new(page_address(page, 0))
 }
 
-/// Whether `page` is charged to `account` or below it, which every page is
-/// to `None`.
-fn is_of(page: &Page, account: Option<&Account>) -> bool {
-    account.is_none_or(|account| memory::is_charged_to(frame_of(page), account))
+/// Whether `choice` has `page`, which then counts as one that goes.
+pub fn takes(choice: &Choice, page: &Page) -> bool {
+    choice.takes(frame_of(page))
 }
 
 /// Whether a user mapping holds the frame of `page` besides the cache.

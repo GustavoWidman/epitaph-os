@@ -79,7 +79,7 @@ use crate::{
         pages::{Lookup, Pages},
         Batch, BlockDevice, BlockFile, Bounce, Completion, Op, Submitted, SECTOR_SIZE,
     },
-    cgroup::memory::{self, Account, ForAll},
+    cgroup::memory::{self, Account, Choice, ForAll},
     log,
     mm::{contents, Row},
     process,
@@ -1448,7 +1448,7 @@ impl Shared {
     /// first, then of the device, then the names that directories were
     /// asked for. Takes no lock it would wait for and
     /// allocates nothing; see [`reclaim`].
-    fn reclaim(&self, want: usize) -> usize {
+    fn reclaim(&self, choice: &Choice, want: usize) -> usize {
         let Some(nodes) = self.nodes.try_lock() else {
             return 0;
         };
@@ -1457,7 +1457,7 @@ impl Shared {
             if dropped >= want {
                 return dropped;
             }
-            dropped += node.pages.reclaim(want - dropped, &|index| {
+            dropped += node.pages.reclaim(choice, want - dropped, &|index| {
                 node.unsaved
                     .try_lock()
                     .is_none_or(|unsaved| unsaved.contains(index))
@@ -1734,7 +1734,7 @@ fn flusher(shared: Arc<Shared>) {
 /// Drops up to about `want` clean cache pages no one maps, from every
 /// mounted filesystem. Never waits for a lock, so it may run where an
 /// allocation failed. Returns how many it dropped.
-pub fn reclaim(want: usize) -> usize {
+pub fn reclaim(choice: &Choice, want: usize) -> usize {
     let Some(mounted) = MOUNTED.try_lock() else {
         return 0;
     };
@@ -1743,7 +1743,7 @@ pub fn reclaim(want: usize) -> usize {
         if dropped >= want {
             break;
         }
-        dropped += shared.reclaim(want - dropped);
+        dropped += shared.reclaim(choice, want - dropped);
     }
     dropped
 }
@@ -1754,8 +1754,15 @@ fn mounted() -> Vec<Arc<Shared>> {
 }
 
 impl Clocked for Shared {
-    fn drop_mapped(&self, want: usize, visits: &mut usize, any: bool) -> (usize, bool) {
-        self.clock.drop_mapped(&self.nodes, want, visits, any)
+    fn drop_mapped(
+        &self,
+        choice: &Choice,
+        want: usize,
+        visits: &mut usize,
+        any: bool,
+    ) -> (usize, bool) {
+        self.clock
+            .drop_mapped(&self.nodes, choice, want, visits, any)
     }
 }
 
@@ -1769,7 +1776,7 @@ pub(super) fn clocked() -> impl Iterator<Item = Arc<dyn Clocked>> {
 /// Drops up to `want` clean pages that no one maps and that were not used
 /// since the last sweep, for as long as `visits` are left. Never waits for a
 /// lock and allocates nothing.
-pub(super) fn sweep(want: usize, visits: &mut usize) -> usize {
+pub(super) fn sweep(choice: &Choice, want: usize, visits: &mut usize) -> usize {
     let Some(mounted) = MOUNTED.try_lock() else {
         return 0;
     };
@@ -1778,16 +1785,18 @@ pub(super) fn sweep(want: usize, visits: &mut usize) -> usize {
         if dropped >= want || *visits == 0 {
             break;
         }
-        dropped += shared.clock.sweep(&shared.nodes, want - dropped, visits);
+        dropped += shared
+            .clock
+            .sweep(&shared.nodes, choice, want - dropped, visits);
         dropped += shared.device.cache.reclaim(want.saturating_sub(dropped));
     }
     dropped
 }
 
-/// Drops up to about `want` clean file pages that are charged to `account`
-/// or below it, or any, and that no one maps, and returns how many. Waits for
-/// spin locks only.
-pub fn reclaim_of(account: Option<&Account>, want: usize) -> usize {
+/// Drops up to about `want` clean file pages of `choice` that no one maps, and
+/// returns how many. Waits for spin locks only.
+pub fn reclaim_of(choice: &Choice, want: usize) -> usize {
+    let account = choice.account();
     let mut dropped = 0;
     for shared in mounted() {
         let mut from = Some(0);
@@ -1810,7 +1819,7 @@ pub fn reclaim_of(account: Option<&Account>, want: usize) -> usize {
             }
             let keep = |index| node.unsaved.lock().contains(index);
             let left = want - dropped;
-            dropped += node.pages.reclaim_step(account, left, &mut visits, &keep);
+            dropped += node.pages.reclaim_step(choice, left, &mut visits, &keep);
             from = match visits {
                 0 => ino.checked_add(1),
                 _ => Some(ino),
@@ -1837,17 +1846,16 @@ pub fn forget_unused(want: usize) -> usize {
     forgotten.div_ceil(per_page)
 }
 
-/// Unmaps up to about `want` clean file pages that are charged to `account`
-/// or below it, or any, from every address space, and returns how many. Waits
-/// for spin locks only.
-pub fn unmap_of(account: Option<&Account>, want: usize) -> usize {
+/// Unmaps up to about `want` clean file pages of `choice` from every address
+/// space, and returns how many. Waits for spin locks only.
+pub fn unmap_of(choice: &Choice, want: usize) -> usize {
     let mut unmapped = 0;
     for shared in mounted() {
-        for node in shared.nodes_of(account) {
+        for node in shared.nodes_of(choice.account()) {
             if unmapped >= want {
                 return unmapped;
             }
-            unmapped += node.unmap_of(account, want - unmapped);
+            unmapped += node.unmap_of(choice, want - unmapped);
         }
     }
     unmapped
@@ -3441,17 +3449,21 @@ impl Node {
     /// Drops every clean page no one holds or maps; returns how many.
     fn drop_clean(&self) -> usize {
         let keep = |index| self.unsaved.lock().contains(index);
-        self.pages.reclaim_of(None, usize::MAX, &keep)
+        self.pages.reclaim_of(&Choice::all(), usize::MAX, &keep)
     }
 
-    /// Unmaps up to `want` clean pages that are charged to `account` or
-    /// below it wherever they are mapped, and returns how many.
-    fn unmap_of(&self, account: Option<&Account>, want: usize) -> usize {
+    /// Unmaps up to `want` clean pages of `choice` wherever they are mapped,
+    /// and returns how many.
+    fn unmap_of(&self, choice: &Choice, want: usize) -> usize {
         let Some(me) = self.me.upgrade() else {
             return 0;
         };
         let unsaved = |index| self.unsaved.lock().contains(index);
-        if self.pages.mapped_of(account, 1, &unsaved).is_empty() {
+        if self
+            .pages
+            .mapped_of(&choice.ahead(), 1, &unsaved)
+            .is_empty()
+        {
             return 0;
         }
         let inode: Arc<dyn Inode> = me;
@@ -3459,7 +3471,7 @@ impl Node {
         process::for_each_mm(|mm| mm.with(|space| space.locked_of(&inode, &mut locked)));
         let keep = |index| locked.contains(index) || unsaved(index);
         // Holding them, no other page comes to be at their addresses.
-        let pages = self.pages.mapped_of(account, want, &keep);
+        let pages = self.pages.mapped_of(choice, want, &keep);
         if pages.is_empty() {
             return 0;
         }

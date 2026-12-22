@@ -8,7 +8,10 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use vfs::PAGE_SIZE;
 
 use super::{cairn, clock::Clocked, ext4, vfat};
-use crate::{cgroup::memory::Account, mm, time};
+use crate::{
+    cgroup::memory::{Account, Choice},
+    mm, time,
+};
 
 const PAGE: u64 = PAGE_SIZE as u64;
 
@@ -42,26 +45,27 @@ pub(super) fn make_room(pages: usize) {
     if stats.free_bytes > stats.total_bytes / 32 {
         return;
     }
-    sweep(pages.clamp(LEAST_ROOM, MOST_ROOM));
+    let choice = Choice::new(None);
+    sweep(&choice, pages.clamp(LEAST_ROOM, MOST_ROOM));
 }
 
-/// Drops up to `want` clean pages that no one maps and that were not used
-/// since the last sweep came by. Looks at some for each that it wants, from
-/// where that one ended, and returns how many it dropped.
-fn sweep(want: usize) -> usize {
+/// Drops up to `want` clean pages of `choice` that no one maps and that were
+/// not used since the last sweep came by. Looks at some for each that it
+/// wants, from where that one ended, and returns how many it dropped.
+fn sweep(choice: &Choice, want: usize) -> usize {
     let mut visits = want.saturating_mul(VISITS);
-    let dropped = ext4::sweep(want, &mut visits);
+    let dropped = ext4::sweep(choice, want, &mut visits);
     match want - dropped.min(want) {
         0 => dropped,
-        left => dropped + cairn::sweep(left, &mut visits),
+        left => dropped + cairn::sweep(choice, left, &mut visits),
     }
 }
 
 /// Drops up to about `want` pages for a machine short of memory of what
-/// nobody uses: clean pages of files that no one maps, then what is known of
-/// files. Returns how many went. Waits for spin locks only.
-pub fn drop_all_unused(want: usize) -> usize {
-    let dropped = reclaim_of(None, want);
+/// nobody uses: clean pages of files of `choice` that no one maps, then what
+/// is known of files. Returns how many went. Waits for spin locks only.
+pub fn drop_all_unused(choice: &Choice, want: usize) -> usize {
+    let dropped = reclaim_of(choice, want);
     if dropped >= want {
         return dropped;
     }
@@ -73,7 +77,7 @@ pub fn drop_all_unused(want: usize) -> usize {
 /// cache, a look at all of it takes long and finds next to nothing. So one is
 /// the last for [`REST`] times as long as it took, and until then each call
 /// only looks at a few pages more: 0 does not say that nothing could go.
-pub fn drop_unused(want: usize) -> usize {
+pub fn drop_unused(choice: &Choice, want: usize) -> usize {
     /// When the next look at all of them may start, in ns since boot, or
     /// `u64::MAX` while one is under way.
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -85,9 +89,9 @@ pub fn drop_unused(want: usize) -> usize {
             .compare_exchange(next, u64::MAX, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok();
     if !is_due {
-        return sweep(want.min(MOST_SWEPT));
+        return sweep(choice, want.min(MOST_SWEPT));
     }
-    let dropped = drop_all_unused(want);
+    let dropped = drop_all_unused(choice, want);
     let now = time::now();
     let rest = now.saturating_duration_since(began) * REST;
     NEXT.store((now + rest).as_nanos(), Ordering::Relaxed);
@@ -111,19 +115,21 @@ fn clocked() -> impl Iterator<Item = Arc<dyn Clocked>> {
     ext4::clocked().chain(cairn::clocked())
 }
 
-/// Drops up to about `want` clean file pages that programs map and did not
-/// use since the last turn over all of them, from every mounted filesystem,
-/// and returns how many. It looks at some pages for each that it wants, and
-/// at no page twice in a second, so that it may find none though some could
-/// go. Waits for spin locks only.
-pub fn drop_mapped(want: usize) -> usize {
+/// Drops up to about `want` clean file pages of `choice` that programs map and
+/// did not use since the last turn over all of them, from every mounted
+/// filesystem, and returns how many. It looks at some pages for each that it
+/// wants, and at no page twice in a second, so that it may find none though
+/// some could go. Waits for spin locks only.
+pub fn drop_mapped(choice: &Choice, want: usize) -> usize {
     let mut visits = want.saturating_mul(VISITS);
     let mut dropped = 0;
     for shared in clocked() {
         if dropped >= want || visits == 0 {
             break;
         }
-        dropped += shared.drop_mapped(want - dropped, &mut visits, false).0;
+        dropped += shared
+            .drop_mapped(choice, want - dropped, &mut visits, false)
+            .0;
     }
     dropped
 }
@@ -131,13 +137,13 @@ pub fn drop_mapped(want: usize) -> usize {
 /// [`drop_mapped`] for when nothing else is left to go: looks at every page
 /// that programs map, and when they used all of them, drops those that are
 /// next. Returns 0 only if none can go.
-pub fn drop_used(want: usize) -> usize {
+pub fn drop_used(choice: &Choice, want: usize) -> usize {
     for shared in clocked() {
         // The rest of a turn for either, and a whole one.
         for any in [false, true, true] {
             loop {
                 let mut visits = want.saturating_mul(VISITS);
-                match shared.drop_mapped(want, &mut visits, any) {
+                match shared.drop_mapped(choice, want, &mut visits, any) {
                     (0, true) => break,
                     (0, false) => {}
                     (dropped, _) => return dropped,
@@ -152,26 +158,36 @@ pub fn drop_used(want: usize) -> usize {
 /// failed, and returns how many: those that a sweep finds, or else any. Never
 /// waits for a lock.
 pub(super) fn reclaim_at_once(want: usize) -> usize {
-    match sweep(want) {
+    match sweep(&Choice::new(None), want) {
         0 => reclaim(want),
         dropped => dropped,
     }
 }
 
 /// Drops up to about `want` clean cache pages no one maps, from every
-/// mounted filesystem. Never waits for a lock. Returns how many it dropped.
+/// mounted filesystem, and only without any other also those that
+/// `memory.low` protects. Never waits for a lock. Returns how many it dropped.
 pub fn reclaim(want: usize) -> usize {
-    in_turn(want, ext4::reclaim, cairn::reclaim)
+    let choice = Choice::new(None);
+    loop {
+        let dropped = in_turn(
+            want,
+            |want| ext4::reclaim(&choice, want),
+            |want| cairn::reclaim(&choice, want),
+        );
+        if dropped > 0 || !choice.deepen() {
+            return dropped;
+        }
+    }
 }
 
-/// Drops up to about `want` clean file pages that are charged to `account`
-/// or below it, or any, and that no one maps, and returns how many. Waits for
-/// spin locks only.
-pub fn reclaim_of(account: Option<&Account>, want: usize) -> usize {
+/// Drops up to about `want` clean file pages of `choice` that no one maps, and
+/// returns how many. Waits for spin locks only.
+pub fn reclaim_of(choice: &Choice, want: usize) -> usize {
     in_turn(
         want,
-        |want| ext4::reclaim_of(account, want),
-        |want| cairn::reclaim_of(account, want),
+        |want| ext4::reclaim_of(choice, want),
+        |want| cairn::reclaim_of(choice, want),
     )
 }
 
@@ -188,14 +204,13 @@ pub fn forget_unused(want: usize) -> usize {
     in_turn(want, ext4::forget_unused, cairn::forget_unused)
 }
 
-/// Unmaps up to about `want` clean file pages that are charged to `account`
-/// or below it, or any, from every address space, and returns how many. Waits
-/// for spin locks only.
-pub fn unmap_of(account: Option<&Account>, want: usize) -> usize {
+/// Unmaps up to about `want` clean file pages of `choice` from every address
+/// space, and returns how many. Waits for spin locks only.
+pub fn unmap_of(choice: &Choice, want: usize) -> usize {
     in_turn(
         want,
-        |want| ext4::unmap_of(account, want),
-        |want| cairn::unmap_of(account, want),
+        |want| ext4::unmap_of(choice, want),
+        |want| cairn::unmap_of(choice, want),
     )
 }
 

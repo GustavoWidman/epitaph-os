@@ -14,6 +14,7 @@ use vfs::{FileType, Path, Swapping};
 use super::{frame_of, uncache, Gone, CACHED, IO, SLOT_BYTES, TABLE};
 use crate::{
     block::{self, Batch, BlockDevice, BlockFile, Op, Segment, SECTOR_SIZE},
+    cgroup::memory,
     fs, log,
     mm::{
         frame::{self, Purpose},
@@ -444,10 +445,17 @@ fn empty(area: &Area) -> Result<(), Errno> {
 fn frame_to_read_into() -> Option<PhysAddr> {
     const AT_ONCE: u64 = 64;
     while frame::shortage() > 0 {
-        let is_none_left = crate::cgroup::memory::reclaim_files(AT_ONCE) == 0
-            && super::reclaim(None, AT_ONCE) == 0
-            && fs::caches::drop_all_unused(AT_ONCE as usize) == 0;
-        if is_none_left {
+        let taken = memory::in_depth(None, |choice| {
+            let files = memory::reclaim_files(choice, AT_ONCE);
+            if files > 0 {
+                return files;
+            }
+            match super::reclaim(choice, AT_ONCE) {
+                0 => fs::caches::drop_all_unused(choice, AT_ONCE as usize) as u64,
+                some => some,
+            }
+        });
+        if taken == 0 {
             return None;
         }
     }

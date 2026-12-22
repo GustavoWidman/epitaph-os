@@ -25,7 +25,7 @@ use crate::{
         Batch, BlockDevice, BlockFile, Disk, Driver, Features, Limits, Op, Request, Segment,
         SECTOR_SIZE,
     },
-    cgroup::memory,
+    cgroup::memory::{self, Choice},
     dma::Shared,
     fs::ext4 as ext4fs,
     mm::{self, frame, PhysAddr},
@@ -474,7 +474,8 @@ fn swept_from_the_hand() -> TestResult {
     // How many went, whether the hand came to the end, and how many it saw.
     let sweep = |want: usize, most: usize| {
         let mut visits = most;
-        let (gone, is_over) = pages.sweep_on(want, &mut visits, &|index| index == KEPT);
+        let (gone, is_over) =
+            pages.sweep_on(&Choice::all(), want, &mut visits, &|index| index == KEPT);
         (gone, is_over, most - visits)
     };
     check(
@@ -1042,7 +1043,7 @@ fn direct_in_single_frames() -> TestResult {
         .map_err(|_| "writing failed")?;
     file.fsync(false).map_err(|_| "fsync failed")?;
     // Pages in the cache would take the write.
-    ext4fs::reclaim(usize::MAX);
+    ext4fs::reclaim(&Choice::all(), usize::MAX);
     back.clear();
     in_single_frames(|| {
         file.read_direct(0, LEN, &mut |piece| into(&mut back, piece))
@@ -1118,7 +1119,10 @@ fn ext4_read_write() -> TestResult {
     fs.sync().map_err(|_| "sync failed")?;
 
     // Clean pages go back under pressure and read back from the disk.
-    check(ext4fs::reclaim(usize::MAX) > 0, "reclaim let go of no page")?;
+    check(
+        ext4fs::reclaim(&Choice::all(), usize::MAX) > 0,
+        "reclaim let go of no page",
+    )?;
     ram.served.lock().clear();
     let mut back = vec![0u8; LEN];
     check(
@@ -1944,7 +1948,7 @@ fn loop_short_of_memory() -> TestResult {
         .map_err(|_| "no pages")?;
     let blank = vec![0u8; PAGE_SIZE];
     for spare in [0, 5] {
-        ext4fs::reclaim(usize::MAX);
+        ext4fs::reclaim(&Choice::all(), usize::MAX);
         ram.served.lock().clear();
         // The second half is in the hole.
         for at in [LEN / 2, 5 * LEN / 2] {
@@ -1958,7 +1962,7 @@ fn loop_short_of_memory() -> TestResult {
                 memory.iter().for_each(|page| store(page, 0, &blank));
                 // What the disk has, not what is still in memory.
                 file.fsync(false)?;
-                ext4fs::reclaim(usize::MAX);
+                ext4fs::reclaim(&Choice::all(), usize::MAX);
                 carry_out(file.clone(), Op::Read, sector, &memory)
             })?;
             done.map_err(|_| "a loop disk failed for want of memory")?;
