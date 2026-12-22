@@ -21,7 +21,7 @@ fn drop_all(fs: &mut Volume<Disk>) {
 #[test]
 fn a_mount_reads_no_leaves() -> Result<()> {
     let (mut fs, files) = many_files()?;
-    let leaves = fs.tree.missing(&ALL).len();
+    let leaves = fs.tree.wanted(&ALL, 0).len();
     assert_eq!(leaves, tree::READ, "all that one round can ask for");
     // Who has the volume shared learns what to read, and that is one leaf.
     let Err(Error::Absent(absent)) = fs.inode(files[1000]) else {
@@ -117,6 +117,60 @@ fn room_is_known_with_the_leaves_only() -> Result<()> {
     };
     fs.fetch(&absent)?;
     fs.reserve(needs())
+}
+
+/// Leaves can be read while others change the volume, one after the other
+/// ahead of who needs them. One that was written anew meanwhile stays out.
+#[test]
+fn leaves_come_from_outside() -> Result<()> {
+    let (mut fs, files) = many_files()?;
+    drop_all(&mut fs);
+    let (early, late) = (files[500], files[1500]);
+    let absent = |fs: &Volume<Disk>, id: u64| match fs.inode(id) {
+        Err(Error::Absent(absent)) => absent,
+        _ => panic!("the leaf is there"),
+    };
+    let read = |fs: &mut Volume<Disk>, wanted: &Wanted| {
+        let mut node = vec![0; Wanted::BYTES];
+        fs.disk.read(wanted.block(), &mut node).unwrap();
+        node
+    };
+
+    let asked = absent(&fs, early);
+    assert_eq!(fs.wanted(&asked, 0).len(), 1);
+    let wanted = fs.wanted(&asked, 8);
+    assert_eq!(wanted.len(), 8);
+    assert!(wanted.windows(2).all(|pair| pair[1].is_behind(&pair[0])));
+    for wanted in &wanted {
+        let node = read(&mut fs, wanted);
+        assert!(fs.wants(wanted));
+        fs.put(wanted.check(&node)?);
+        assert!(!fs.wants(wanted));
+    }
+    assert_eq!(fs.inode(early)?.size, 700);
+    assert_eq!(fs.wanted(&asked, 8).len(), 0);
+    // It ends before the first leaf that is there.
+    let before = absent(&fs, files[450]);
+    assert!((1..8).contains(&fs.wanted(&before, 8).len()));
+
+    let asked = absent(&fs, late);
+    let wanted = fs.wanted(&asked, 0).remove(0);
+    let old = wanted.check(&read(&mut fs, &wanted))?;
+    fs.truncate(late, 1)?;
+    fs.checkpoint()?;
+    drop_all(&mut fs);
+    assert!(!fs.wants(&wanted), "the leaf has another place");
+    fs.put(old);
+    assert_eq!(absent(&fs, late).low, asked.low);
+    assert_eq!(fs.look(|fs| fs.inode(late))?.size, 1);
+
+    // Whatever is where the leaf was is not taken for it.
+    drop_all(&mut fs);
+    let wanted = fs.wanted(&absent(&fs, early), 0).remove(0);
+    let mut node = read(&mut fs, &wanted);
+    node[Wanted::BYTES - 1] ^= 1;
+    assert_eq!(wanted.check(&node).err(), Some(Error::Corrupt));
+    Ok(())
 }
 
 /// What needs a leaf that cannot be read fails and changes nothing, and
