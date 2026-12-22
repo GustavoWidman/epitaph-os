@@ -4,6 +4,7 @@ pub const READ_ONLY: u64 = 1;
 pub const REMOUNT: u64 = 1 << 5;
 pub const BIND: u64 = 1 << 12;
 pub const RECURSIVE: u64 = 1 << 14;
+const SILENT: u64 = 1 << 15;
 
 /// Each option, the flags it sets, and the flags it clears.
 const OPTIONS: [(&str, u64, u64); 31] = [
@@ -29,8 +30,8 @@ const OPTIONS: [(&str, u64, u64); 31] = [
     ("bind", BIND, 0),
     ("rbind", BIND | RECURSIVE, 0),
     ("move", 1 << 13, 0),
-    ("silent", 1 << 15, 0),
-    ("loud", 0, 1 << 15),
+    ("silent", SILENT, 0),
+    ("loud", 0, SILENT),
     ("relatime", 1 << 21, 0),
     ("norelatime", 0, 1 << 21),
     ("strictatime", 1 << 24, 0),
@@ -62,6 +63,42 @@ pub struct Options {
     pub propagation: u64,
     /// What is left for the filesystem.
     pub data: String,
+}
+
+/// One call of mount(2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Call {
+    pub flags: u64,
+    /// Whether it takes the source, the type and the filesystem's options.
+    pub full: bool,
+}
+
+impl Options {
+    /// The calls that make the mount. The kernel looks at the flags of a bind
+    /// mount only when it is changed afterwards.
+    pub fn calls(&self) -> Vec<Call> {
+        let short = |flags| Call { flags, full: false };
+        let own = self.flags & !(BIND | RECURSIVE | REMOUNT | SILENT);
+        let mut calls = Vec::new();
+        if self.flags & BIND == 0 || self.flags & REMOUNT != 0 {
+            calls.push(Call {
+                flags: self.flags,
+                full: true,
+            });
+        } else {
+            calls.push(Call {
+                flags: self.flags & (BIND | RECURSIVE | SILENT),
+                full: true,
+            });
+            if own != 0 {
+                calls.push(short(REMOUNT | BIND | own));
+            }
+        }
+        if self.propagation != 0 {
+            calls.push(short(self.propagation));
+        }
+        calls
+    }
 }
 
 /// Sorts comma-separated options. `None` if one of them needs the `mount`

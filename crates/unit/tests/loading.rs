@@ -1065,3 +1065,26 @@ fn an_empty_credential_setting_clears_its_own_list() {
         assert_eq!(names.collect::<Vec<_>>().join(" "), kept, "{key}");
     }
 }
+
+#[test]
+fn a_bind_mount_gets_its_flags_in_a_second_call() {
+    use unit::mount::{options, BIND, READ_ONLY, RECURSIVE, REMOUNT};
+    let calls = |text: &str| -> Vec<(u64, bool)> {
+        let calls = options(text).expect("no program is needed").calls();
+        calls.iter().map(|call| (call.flags, call.full)).collect()
+    };
+    assert_eq!(calls("ro,size=1m"), [(READ_ONLY, true)]);
+    assert_eq!(calls("bind"), [(BIND, true)]);
+    assert_eq!(
+        calls("ro,rbind,private"),
+        [
+            (BIND | RECURSIVE, true),
+            (REMOUNT | BIND | READ_ONLY, false),
+            (1 << 18, false)
+        ]
+    );
+    assert_eq!(
+        calls("remount,bind,ro"),
+        [(REMOUNT | BIND | READ_ONLY, true)]
+    );
+}
