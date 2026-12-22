@@ -1,6 +1,8 @@
 # What a unit that OnFailure= or OnSuccess= starts is told of the service
 # that did it, as systemd tells it.
 set -eu
+# A unit written by hand gets no PATH that has these programs.
+bin=/run/current-system/sw/bin
 units=/run/systemd/system
 seen=/run/monitor
 mkdir -p "$units" "$seen"
@@ -9,7 +11,7 @@ handler() {
     cat >"$units/$1.service" <<UNIT
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c 'env | grep ^MONITOR_ | sort >$seen/$1.part; mv $seen/$1.part $seen/$1'
+ExecStart=/bin/sh -c 'PATH=$bin; env | grep ^MONITOR_ | sort >$seen/$1.part; mv $seen/$1.part $seen/$1'
 UNIT
 }
 source_() {
