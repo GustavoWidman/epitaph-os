@@ -1,6 +1,7 @@
 //! Extended attributes. A name and its value fit one item.
 
 use super::*;
+use names::Slot;
 
 /// The longest name of an attribute.
 const NAME_LIMIT: usize = 255;
@@ -43,36 +44,40 @@ pub(super) fn items(
 }
 
 impl<D: Device> Volume<D> {
-    fn attribute_slot(&self, id: u64, name: &[u8]) -> core::result::Result<Key, Option<Key>> {
+    fn attribute_slot(&self, id: u64, name: &[u8]) -> Result<Slot> {
         self.slot(Key(id, ATTRIBUTE, names::hash(&self.secret, name)), |v| {
             parse(v).is_ok_and(|(other, _)| other == name)
         })
     }
 
     pub fn attribute(&self, id: u64, name: &[u8]) -> Result<&[u8]> {
-        let key = self.attribute_slot(id, name).map_err(|_| Error::Missing)?;
-        Ok(parse(self.tree.get(key).ok_or(Error::Missing)?)?.1)
+        let key = self.attribute_slot(id, name)?.taken(Error::Missing)?;
+        Ok(parse(self.tree.get(key)?.ok_or(Error::Missing)?)?.1)
     }
 
     /// The names and values of an object's attributes.
     pub fn attributes(&self, id: u64) -> impl Iterator<Item = Result<(&[u8], &[u8])>> {
         self.tree
             .range(Key(id, ATTRIBUTE, 0), Key(id, ATTRIBUTE, u64::MAX))
-            .map(|(_, v)| parse(v))
+            .map(|item| parse(item?.1))
     }
 
     /// Sets an attribute, or removes it if there is no value.
     pub fn set_attribute(&mut self, id: u64, name: &[u8], value: Option<&[u8]>) -> Result<()> {
         self.writable()?;
+        self.attempt(|fs| fs.change_attribute(id, name, value))
+    }
+
+    fn change_attribute(&mut self, id: u64, name: &[u8], value: Option<&[u8]>) -> Result<()> {
         let mut inode = self.inode(id)?;
-        let slot = self.attribute_slot(id, name);
+        let slot = self.attribute_slot(id, name)?;
         let item = value.map(|value| item(name, value)).transpose()?;
         let key = match (slot, &item) {
-            (Ok(key), _) => key,
-            (Err(free), Some(_)) => free.ok_or(Error::Full)?,
-            (Err(_), None) => return Err(Error::Missing),
+            (Slot::Taken(key), _) => key,
+            (Slot::Free(free), Some(_)) => free.ok_or(Error::Full)?,
+            (Slot::Free(_), None) => return Err(Error::Missing),
         };
-        let old = self.tree.get(key).map(<[u8]>::len);
+        let old = self.tree.get(key)?.map(<[u8]>::len);
         self.reserve(match &item {
             Some(item) if old.is_none_or(|old| old < item.len()) => Needs::ITEM,
             _ => Needs::REMOVAL,

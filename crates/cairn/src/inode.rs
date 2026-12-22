@@ -150,7 +150,7 @@ impl Inode {
 
 impl<D: Device> Volume<D> {
     pub fn inode(&self, id: u64) -> Result<Inode> {
-        Inode::decode(self.tree.get(Key(id, INODE, 0)).ok_or(Error::Missing)?)
+        Inode::decode(self.tree.get(Key(id, INODE, 0))?.ok_or(Error::Missing)?)
     }
 
     pub(super) fn inode_change(&self, id: u64, mut inode: Inode) -> Result<Change> {
@@ -162,7 +162,7 @@ impl<D: Device> Volume<D> {
     /// else `change` sets has no effect.
     pub fn update(&mut self, id: u64, change: impl FnOnce(&mut Inode)) -> Result<()> {
         self.writable()?;
-        let old = self.inode(id)?;
+        let old = self.look(|fs| fs.inode(id))?;
         let mut inode = old;
         change(&mut inode);
         let inode = Inode {

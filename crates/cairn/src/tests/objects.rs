@@ -812,7 +812,7 @@ fn a_mount_reads_many_nodes_at_once() -> Result<()> {
     assert!(nodes > 200, "{nodes}");
     let mut disk = fs.disk;
     disk.reads = 0;
-    let fs = Volume::mount(disk)?;
+    let fs = whole(disk)?;
     assert_eq!(list(&fs, ROOT)?.len(), 600);
     // The superblocks, the bitmaps with their index, and the log are few.
     assert!(fs.disk.reads < 30, "{}", fs.disk.reads);
@@ -841,7 +841,7 @@ fn extents_past_the_end_of_a_file_are_damage() -> Result<()> {
         ..fs.inode(id)?
     };
     forge(&mut fs, &[(Key(id, INODE, 0), Some(short.encode()))])?;
-    let mut fs = Volume::mount(fs.disk)?;
+    let mut fs = whole(fs.disk)?;
     assert_eq!(fs.inode(id)?.size, 2 * BLOCK);
     assert_eq!(fs.truncate(id, 1), Err(Error::Corrupt));
     assert_eq!(fs.remove(ROOT, b"x"), Err(Error::Corrupt));

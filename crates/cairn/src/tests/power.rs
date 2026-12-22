@@ -139,7 +139,10 @@ impl Device for Image {
 
 fn orphans(fs: &Volume<impl Device>) -> Vec<u64> {
     let (low, high) = (Key(0, ORPHAN, 0), Key(0, ORPHAN, u64::MAX));
-    fs.tree.range(low, high).map(|(key, _)| key.2).collect()
+    fs.tree
+        .range(low, high)
+        .map(|item| item.unwrap().0 .2)
+        .collect()
 }
 
 fn state(fs: &mut Volume<impl Device>) -> Result<State> {
