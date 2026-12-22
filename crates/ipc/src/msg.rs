@@ -1,4 +1,5 @@
-//! Message queues.
+//! Message queues, and who waits for a message. One that comes goes to the
+//! first of them that wants it, so that nobody else has to look.
 
 use alloc::{collections::VecDeque, vec::Vec};
 
@@ -34,16 +35,71 @@ impl Want {
             kind => Want::Kind(kind),
         }
     }
+
+    /// Whether a message of `kind` that comes to a queue without any it asks
+    /// for is what it asks for.
+    fn takes(self, kind: i64) -> bool {
+        match self {
+            Want::Any => true,
+            Want::Kind(it) => it == kind,
+            Want::Except(it) => it != kind,
+            Want::Lowest(most) => kind <= most,
+        }
+    }
 }
 
-/// The messages of a queue, the oldest first.
-#[derive(Default)]
-pub struct Queue {
+/// What becomes of the message a receiver finds.
+#[derive(Clone, Copy, Debug)]
+pub struct Receive {
+    pub want: Want,
+    /// The bytes there is room for.
+    pub max: usize,
+    /// A longer message is cut to that.
+    pub cut: bool,
+}
+
+impl Receive {
+    /// What it makes of `message`, which it takes.
+    fn cut(self, mut message: Message) -> Message {
+        message.data.truncate(self.max);
+        message
+    }
+
+    /// Whether `message` is longer than it may be.
+    fn refuses(self, message: &Message) -> bool {
+        message.data.len() > self.max && !self.cut
+    }
+}
+
+/// The messages of a queue, the oldest first, and the receivers, each known
+/// by a `W`, that wait for one that is not there.
+pub struct Queue<W> {
     messages: VecDeque<Message>,
     bytes: usize,
+    /// In the order they came.
+    receivers: VecDeque<(W, Receive)>,
 }
 
-impl Queue {
+/// Where a message went.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Sent<W> {
+    /// To this receiver.
+    To(W, Message),
+    /// It waits in the queue.
+    Queued,
+}
+
+impl<W> Default for Queue<W> {
+    fn default() -> Queue<W> {
+        Queue {
+            messages: VecDeque::new(),
+            bytes: 0,
+            receivers: VecDeque::new(),
+        }
+    }
+}
+
+impl<W> Queue<W> {
     pub fn len(&self) -> usize {
         self.messages.len()
     }
@@ -64,24 +120,49 @@ impl Queue {
         self.bytes + len <= limit && self.messages.len() < limit
     }
 
-    pub fn push(&mut self, message: Message) {
+    /// Gives `message` to the first receiver that waits for one like it, or
+    /// queues it. Those before that one which it is too long for stop
+    /// waiting: they are added to `refused`, and fail with `E2BIG`.
+    pub fn send(&mut self, message: Message, refused: &mut Vec<W>) -> Sent<W> {
+        let mut at = 0;
+        while let Some((_, how)) = self.receivers.get(at) {
+            if !how.want.takes(message.kind) {
+                at += 1;
+                continue;
+            }
+            let (who, how) = self.receivers.remove(at).expect("it is there");
+            if !how.refuses(&message) {
+                return Sent::To(who, how.cut(message));
+            }
+            refused.push(who);
+        }
         self.bytes += message.data.len();
         self.messages.push_back(message);
+        Sent::Queued
     }
 
-    /// Takes the message `want` asks for, if there is one. `E2BIG` if it is
-    /// longer than `max`, unless it may be `cut` to that.
-    pub fn take(&mut self, want: Want, max: usize, cut: bool) -> Result<Option<Message>> {
-        let Some(at) = self.find(want) else {
+    /// Takes the message `how` asks for, if there is one. `E2BIG` if it is
+    /// too long.
+    pub fn take(&mut self, how: Receive) -> Result<Option<Message>> {
+        let Some(at) = self.find(how.want) else {
             return Ok(None);
         };
-        if self.messages[at].data.len() > max && !cut {
+        if how.refuses(&self.messages[at]) {
             return Err(Errno::E2BIG);
         }
-        let mut message = self.messages.remove(at).expect("it was found");
+        let message = self.messages.remove(at).expect("it was found");
         self.bytes -= message.data.len();
-        message.data.truncate(max);
-        Ok(Some(message))
+        Ok(Some(how.cut(message)))
+    }
+
+    /// Has `who` wait for the message `how` asks for, which is not there.
+    pub fn wait(&mut self, who: W, how: Receive) {
+        self.receivers.push_back((who, how));
+    }
+
+    /// Those who wait, once no message comes any more.
+    pub fn end(self) -> impl Iterator<Item = W> {
+        self.receivers.into_iter().map(|(who, _)| who)
     }
 
     fn find(&self, want: Want) -> Option<usize> {
@@ -107,21 +188,39 @@ impl Queue {
     }
 }
 
+impl<W: PartialEq> Queue<W> {
+    /// Ends the wait of `who`. Returns false if it was over.
+    pub fn cancel(&mut self, who: &W) -> bool {
+        let at = self.receivers.iter().position(|(it, _)| it == who);
+        at.and_then(|at| self.receivers.remove(at)).is_some()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn queue(kinds: &[i64]) -> Queue {
+    fn push(queue: &mut Queue<u32>, message: Message) {
+        let sent = queue.send(message, &mut Vec::new());
+        assert_eq!(sent, Sent::Queued);
+    }
+
+    fn queue(kinds: &[i64]) -> Queue<u32> {
         let mut queue = Queue::default();
         for (at, &kind) in kinds.iter().enumerate() {
             let data = alloc::vec![at as u8; at + 1];
-            queue.push(Message { kind, data });
+            push(&mut queue, Message { kind, data });
         }
         queue
     }
 
-    fn take(queue: &mut Queue, want: Want) -> Option<u8> {
-        queue.take(want, 100, false).unwrap().map(|it| it.data[0])
+    fn up_to(max: usize, want: Want) -> Receive {
+        let cut = false;
+        Receive { want, max, cut }
+    }
+
+    fn take(queue: &mut Queue<u32>, want: Want) -> Option<u8> {
+        queue.take(up_to(100, want)).unwrap().map(|it| it.data[0])
     }
 
     #[test]
@@ -159,9 +258,13 @@ mod tests {
     fn long_messages_stay_unless_they_may_be_cut() {
         let mut queue = queue(&[1, 1, 1]);
         take(&mut queue, Want::Any);
-        assert_eq!(queue.take(Want::Any, 1, false), Err(Errno::E2BIG));
+        assert_eq!(queue.take(up_to(1, Want::Any)), Err(Errno::E2BIG));
         assert_eq!((queue.len(), queue.bytes()), (2, 5));
-        let cut = queue.take(Want::Any, 1, true).unwrap().unwrap();
+        let cut = Receive {
+            cut: true,
+            ..up_to(1, Want::Any)
+        };
+        let cut = queue.take(cut).unwrap().unwrap();
         assert_eq!(cut.data, [1]);
         assert_eq!((queue.len(), queue.bytes()), (1, 3));
         assert_eq!(queue.copy(0, 2), Err(Errno::E2BIG));
@@ -172,13 +275,110 @@ mod tests {
 
     #[test]
     fn a_queue_has_room_for_its_bytes_and_as_many_messages() {
-        let mut queue = Queue::default();
+        let mut queue = queue(&[]);
         assert!(queue.fits(3, 3) && !queue.fits(4, 3));
         for _ in 0..3 {
             assert!(queue.fits(0, 3));
             let data = Vec::new();
-            queue.push(Message { kind: 1, data });
+            push(&mut queue, Message { kind: 1, data });
         }
         assert!(!queue.fits(0, 3));
+    }
+
+    /// What a queue does whose receivers all look at it, in the order they
+    /// came, whenever a message comes.
+    #[derive(Default)]
+    struct Model {
+        queue: Queue<u32>,
+        waiting: Vec<(u32, Receive)>,
+    }
+
+    impl Model {
+        fn send(&mut self, message: Message) -> Vec<(u32, Result<Message>)> {
+            push(&mut self.queue, message);
+            let look = |(who, how): (u32, Receive)| match self.queue.take(how) {
+                Ok(None) => Err((who, how)),
+                Ok(Some(message)) => Ok((who, Ok(message))),
+                Err(err) => Ok((who, Err(err))),
+            };
+            let looked: Vec<_> = self.waiting.drain(..).map(look).collect();
+            let mut over = Vec::new();
+            for outcome in looked {
+                match outcome {
+                    Ok(outcome) => over.push(outcome),
+                    Err(waits) => self.waiting.push(waits),
+                }
+            }
+            over
+        }
+    }
+
+    #[test]
+    fn a_message_goes_where_it_would_if_all_looked() {
+        for seed in 0..2000u64 {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut below = |limit: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 20) % limit
+            };
+            let mut queue = Queue::default();
+            let mut model = Model::default();
+            for step in 0..60u32 {
+                let kind = below(4) as i64 + 1;
+                match below(5) {
+                    0 | 1 => {
+                        let data = alloc::vec![step as u8; below(4) as usize];
+                        let message = Message { kind, data };
+                        let mut refused = Vec::new();
+                        let sent = queue.send(message.clone(), &mut refused);
+                        let mut over: Vec<_> = refused
+                            .into_iter()
+                            .map(|who| (who, Err(Errno::E2BIG)))
+                            .collect();
+                        if let Sent::To(who, message) = sent {
+                            over.push((who, Ok(message)));
+                        }
+                        assert_eq!(over, model.send(message), "seed {seed}");
+                    }
+                    2 | 3 => {
+                        let want = match below(4) {
+                            0 => Want::Any,
+                            1 => Want::Kind(kind),
+                            2 => Want::Except(kind),
+                            _ => Want::Lowest(kind),
+                        };
+                        let how = Receive {
+                            want,
+                            max: below(4) as usize,
+                            cut: below(2) == 0,
+                        };
+                        let found = queue.take(how);
+                        assert_eq!(found, model.queue.take(how), "seed {seed}");
+                        if found == Ok(None) {
+                            queue.wait(step, how);
+                            model.waiting.push((step, how));
+                        }
+                    }
+                    _ => {
+                        let who = below(u64::from(step) + 1) as u32;
+                        let waited = model.waiting.extract_if(.., |(it, _)| *it == who);
+                        let waited = waited.count() == 1;
+                        assert_eq!(queue.cancel(&who), waited, "seed {seed}");
+                    }
+                }
+                let held = (queue.len(), queue.bytes());
+                assert_eq!(held, (model.queue.len(), model.queue.bytes()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_queue_that_ends_names_who_waits() {
+        let mut queue = queue(&[1, 1]);
+        queue.wait(7, up_to(1, Want::Kind(2)));
+        queue.wait(8, up_to(1, Want::Kind(3)));
+        assert_eq!(queue.end().collect::<Vec<_>>(), [7, 8]);
     }
 }

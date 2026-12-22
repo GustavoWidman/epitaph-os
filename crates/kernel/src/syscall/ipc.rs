@@ -322,13 +322,8 @@ pub fn msgrcv(id: i32, buf: u64, len: u64, kind: i64, flags: u32) -> Result {
         })?
     } else {
         let want = Want::new(kind, flags & MSG_EXCEPT != 0);
-        let how = Receive {
-            want,
-            max,
-            cut,
-            nowait,
-        };
-        namespace.msg.receive(id, how)?
+        let how = Receive { want, max, cut };
+        namespace.msg.receive(id, how, nowait)?
     };
     uaccess::write(buf, &message.kind)?;
     uaccess::copy_to_user(buf.wrapping_add(MTYPE), &message.data)?;
