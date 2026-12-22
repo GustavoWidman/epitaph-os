@@ -173,6 +173,16 @@ pub fn usage(group: &Group) -> Duration {
     Duration::from_micros(group.number("cpu.stat", "usage_usec "))
 }
 
+/// Waits until what computes in `group` has no time left. `cpu.stat` counts
+/// that only at the end of the period, when there is time again.
+pub fn until_out_of_time(group: &Group) {
+    until("the end of a group's time", || {
+        let before = usage(group);
+        thread::sleep(Duration::from_millis(20));
+        before > Duration::ZERO && usage(group) == before
+    });
+}
+
 /// A child in `group` that computes until it is killed.
 pub fn hog(group: &Group, pinned: bool) -> sys::Pid {
     // A pinned one starts on its CPU. Linux may go on counting the load of a

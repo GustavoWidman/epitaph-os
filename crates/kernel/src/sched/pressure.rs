@@ -90,6 +90,11 @@ impl Stalls {
     pub(super) fn hold(&self, held: bool) {
         self.held.store(held, Ordering::Relaxed);
     }
+
+    /// Whether the task stops for a limit.
+    pub(super) fn is_held(&self) -> bool {
+        self.held.load(Ordering::Relaxed)
+    }
 }
 
 impl Task {
