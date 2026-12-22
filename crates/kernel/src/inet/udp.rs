@@ -8,6 +8,10 @@
 //! What a socket sends to other machines takes part of its send buffer until
 //! it is on the ring of a card, or dropped. A datagram for this machine is in
 //! the queue of its receiver when the send returns, so it takes none.
+//!
+//! A [`tunnel`] has sockets of its own, which hand it what comes.
+
+pub mod tunnel;
 
 use alloc::{
     collections::VecDeque,
@@ -31,6 +35,7 @@ use net::{
 };
 use vfs::{FileOps, OpenFile, OwnedInode, PollEvents, PollHead};
 
+use self::tunnel::Tunnel;
 use super::{
     destination,
     diag::Shown,
@@ -254,7 +259,11 @@ impl State {
 pub struct UdpSocket {
     me: Weak<UdpSocket>,
     pub family: Family,
-    pub net: NetNs,
+    /// Who takes what comes, for a socket that no program has.
+    tunnel: Option<Arc<dyn Tunnel>>,
+    pub net: Net,
+    /// What keeps the namespace going, for one that a program has.
+    _hold: Option<NetNs>,
     group: Arc<crate::cgroup::PacketFilters>,
     groups: Option<Arc<[u32]>>,
     state: IrqSpinLock<State>,
@@ -301,13 +310,26 @@ impl UdpSocket {
     }
 
     pub fn new(family: Family, owner: Owner, net: NetNs) -> Arc<UdpSocket> {
-        let head = Arc::new(Head::new());
         Arc::new_cyclic(|me| UdpSocket {
-            me: me.clone(),
-            family,
-            net,
+            net: Net::clone(&net),
+            _hold: Some(net),
             group: crate::cgroup::PacketFilters::current(),
             groups: super::supplementary_groups(),
+            ..UdpSocket::bare(me, family, owner, Net::INITIAL)
+        })
+    }
+
+    /// A socket that holds nothing and that no program owns.
+    fn bare(me: &Weak<UdpSocket>, family: Family, owner: Owner, net: Net) -> UdpSocket {
+        let head = Arc::new(Head::new());
+        UdpSocket {
+            me: me.clone(),
+            family,
+            tunnel: None,
+            net,
+            _hold: None,
+            group: Arc::default(),
+            groups: None,
             state: IrqSpinLock::new(State {
                 local: None,
                 remote: None,
@@ -336,7 +358,7 @@ impl UdpSocket {
             }),
             buffer: SendBuffer::new(&head),
             head,
-        })
+        }
     }
 
     /// What the socket has of a port with the address `addr`.
@@ -368,7 +390,11 @@ impl UdpSocket {
                 socket: self.me.clone(),
             };
             let range = &tables.range;
-            let port = (tables.udp).bind(addr.port(), holder, own, range, Taker::Datagram);
+            let taker = match self.tunnel {
+                Some(_) => Taker::Kernel,
+                None => Taker::Datagram,
+            };
+            let port = (tables.udp).bind(addr.port(), holder, own, range, taker);
             let mut state = locked.unwrap_or_else(|| self.state.lock());
             if is_named || wants(&state) == Ok(Some(addr)) && self.hold(&state, addr.ip()) == hold {
                 state.local = Some(SocketAddr::new(addr.ip(), port?));
@@ -1139,6 +1165,10 @@ pub fn input(
             },
             data,
         };
+        if let Some(tunnel) = &socket.tunnel {
+            message.arrival.segment = segment;
+            return tunnel.receive(message);
+        }
         match segment {
             Some(size) if !socket.takes_batches() => {
                 let segments = gso::segment(&datagram.packet, size.into());
