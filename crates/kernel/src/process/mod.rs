@@ -100,7 +100,7 @@ use crate::{
     profile::{self, Work},
     sched::{self, with_current, Split, Task, WaitQueue},
     sync::{IrqSpinLock, Own, SpinLock, SplitLock, SplitLockGuard},
-    terminal::job::Controlling,
+    terminal::job::{self, Controlling},
     time::{self, Instant},
     uring,
 };
@@ -766,9 +766,11 @@ impl Process {
     /// [`Process::publish`] for one that `maker` made, which
     /// [`signal::Making`] keeps signals for up to here.
     fn publish_made_by(self: &Arc<Self>, maker: &Thread) {
-        let mut processes = PROCESSES.lock();
-        processes.insert(self.pid, Arc::downgrade(self));
-        maker.process().pending.lock().published(maker.tid());
+        job::inherit(maker.process(), self, || {
+            let mut processes = PROCESSES.lock();
+            processes.insert(self.pid, Arc::downgrade(self));
+            maker.process().pending.lock().published(maker.tid());
+        });
     }
 
     pub fn pid(&self) -> Pid {

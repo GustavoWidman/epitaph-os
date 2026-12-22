@@ -3,8 +3,9 @@
 //!
 //! A terminal names the session it controls, and every process of the
 //! session names the terminal, or has given it up. [`RELATIONS`] guards
-//! both directions; it is taken before the process table and before any
-//! terminal's own lock, and no signal is sent under it.
+//! both directions; it is taken after the hierarchy of control groups, before
+//! the process table and before any terminal's own lock, and no signal is sent
+//! under it.
 
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::Ordering;
@@ -51,12 +52,18 @@ pub fn is_controlling(terminal: &Arc<Terminal>) -> bool {
     controlling().is_some_and(|own| Arc::ptr_eq(&own, terminal))
 }
 
-/// Gives `child`, which is in the process table and has not run yet, the
-/// controlling terminal `parent` has.
-pub fn inherit(parent: &Process, child: &Process) {
+/// Has `publish` put `child` in the process table, in the group and the
+/// session of `parent` and with its controlling terminal. Whoever takes that
+/// from the session either has taken it from `parent` or finds `child`.
+pub fn inherit(parent: &Process, child: &Process, publish: impl FnOnce()) {
     let _relations = RELATIONS.lock();
+    let group = parent.group();
+    if child.group() != group {
+        child.set_group(group);
+    }
     let terminal = parent.controlling.lock().terminal.clone();
     child.controlling.lock().terminal = terminal;
+    publish();
 }
 
 /// `setsid`: makes `process` the leader of a session of its own, which has

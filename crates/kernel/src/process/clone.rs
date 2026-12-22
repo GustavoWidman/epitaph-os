@@ -22,7 +22,6 @@ use crate::{
     pidfd::{self, PidFd},
     sched,
     syscall::keys,
-    terminal::job,
     uaccess, vdso,
 };
 
@@ -258,7 +257,6 @@ pub fn clone(frame: &mut TrapFrame, mut args: CloneArgs) -> Result<Pid, Errno> {
         let child = Process::new(identity.clone(), birth);
         let randomized = parent.state.lock().randomized;
         child.state.lock().randomized = randomized;
-        job::inherit(parent, &child);
         child.oom.inherit(&parent.oom);
         (child, Some(family_parent))
     };
