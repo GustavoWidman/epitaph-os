@@ -60,9 +60,22 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
                 b.lanes(gt, 64, a, c)
             });
         }
-        _ if w & 0xfffffc00 == 0x7ee08800 => {
-            // CMGE Dd,Dn,#0
-            b.write(dst, b.alu(Sub, b.bit(Reg(x), 63), Imm(1)));
+        _ if matches!(
+            w & 0xfffffc00,
+            0x5ee08800 | 0x5ee09800 | 0x5ee0a800 | 0x7ee08800 | 0x7ee09800
+        ) =>
+        {
+            // The doubleword comparisons with zero.
+            let negative = b.bit(Reg(x), 63);
+            let zero = b.alu(Eq, Reg(x), Imm(0));
+            let yes = match w & 0xfffffc00 {
+                0x5ee09800 => zero,
+                0x5ee08800 => b.invert(b.alu(Or, negative, zero)),
+                0x7ee08800 => b.invert(negative),
+                0x7ee09800 => b.alu(Or, negative, zero),
+                _ => negative,
+            };
+            b.write(dst, b.alu(Sub, Imm(0), yes));
             b.write(dst + 1, Imm(0));
         }
         _ if w & 0x9fbffc00 == 0x0ea0f800 => {
@@ -125,11 +138,20 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
                 b.packed_float(op, bits, Reg(x + half), Reg(y + half))
             });
         }
-        _ if matches!(w & 0xffe0fc00, 0x5ee08400 | 0x7ee08400 | 0x7ee08c00) => {
-            let value = if i.bit(11) {
-                b.alu(Sub, Imm(0), b.alu(Eq, Reg(x), Reg(y)))
-            } else {
-                b.alu(if i.bit(29) { Sub } else { Add }, Reg(x), Reg(y))
+        _ if matches!(
+            w & 0xffe0fc00,
+            0x5ee08400 | 0x7ee08400 | 0x5ee08c00 | 0x7ee08c00
+        ) =>
+        {
+            // ADD, SUB, CMTST and CMEQ of doublewords.
+            let value = match (i.bit(11), i.bit(29)) {
+                (false, false) => b.alu(Add, Reg(x), Reg(y)),
+                (false, true) => b.alu(Sub, Reg(x), Reg(y)),
+                (true, false) => {
+                    let none = b.alu(Eq, b.alu(And, Reg(x), Reg(y)), Imm(0));
+                    b.alu(Sub, none, Imm(1))
+                }
+                (true, true) => b.alu(Sub, Imm(0), b.alu(Eq, Reg(x), Reg(y))),
             };
             b.write(dst, value);
             b.write(dst + 1, Imm(0))
