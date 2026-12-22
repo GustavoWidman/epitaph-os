@@ -271,6 +271,11 @@ fn who_may_act_on_whom() {
     assert!(alice.may_signal(&alice) && !alice.may_signal(&bob) && root.may_signal(&bob));
     assert!(alice.may_limit(&alice) && !alice.may_limit(&bob) && root.may_limit(&bob));
     assert!(alice.may_schedule(&alice) && !alice.may_schedule(&root));
+    let mut able = alice.clone();
+    able.permitted = CapSet::of(&[Capability::Chown]);
+    assert!(alice.may_schedule(&able) && alice.is_outranked_by(&able));
+    assert!(!able.is_outranked_by(&able) && !able.is_outranked_by(&alice));
+    assert!(!root.is_outranked_by(&able));
     assert!(alice.may_inspect(&alice, None) && !alice.may_inspect(&bob, None));
     assert!(
         !alice.may_inspect(&alice, Some(&UserNs::INITIAL))

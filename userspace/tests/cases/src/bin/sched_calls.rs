@@ -3,10 +3,14 @@
 
 use std::fs;
 
-use cases::fail;
-use cases::identity::{become_user, become_user_with, expect, isolated, must, CAP_SYS_NICE};
+use cases::identity::{
+    become_user, become_user_with, cap, expect, isolated, must, CAP_CHOWN, CAP_KILL, CAP_SYS_NICE,
+};
+use cases::namespaces::turns as take_turns;
 use cases::raw::{call, Sys, E2BIG, EFAULT, EINVAL, EPERM, ESRCH};
 use cases::sched::{policy, priority, set, BATCH, FIFO, IDLE, OTHER, RESET_ON_FORK, RR};
+use cases::supervise::{end_with_parent, pause, put_down};
+use cases::{fail, sys};
 
 const RLIMIT_NICE: u64 = 13;
 const RLIMIT_RTPRIO: u64 = 14;
@@ -340,6 +344,49 @@ fn rights() {
     });
 }
 
+/// Nobody holds up a thread of theirs that has capabilities they lack.
+fn stronger_threads() {
+    let child = |kept: u64| {
+        let (mine, theirs) = take_turns();
+        let pid = sys::spawn(|| {
+            end_with_parent();
+            become_user_with(1234, 1234, &[], kept);
+            theirs.give();
+            pause()
+        });
+        mine.take();
+        pid
+    };
+    let (chown, kill) = (cap(CAP_CHOWN), cap(CAP_KILL));
+    let (weak, strong) = (child(0), child(chown | kill));
+    let each = |pid: i32| {
+        let mask = [1u64];
+        let who = pid as u64;
+        [
+            call(Sys::sched_setaffinity, [who, 8, mask.as_ptr() as u64]),
+            set(pid, BATCH, 0),
+            call(Sys::setpriority, [0, who, 5]),
+            call(Sys::ioprio_set, [WHO_PROCESS, who, io(3, 0)]),
+        ]
+    };
+    for (kept, pid, allowed) in [
+        (0, weak, true),
+        (0, strong, false),
+        (chown, strong, false),
+        (chown | kill, strong, true),
+        (cap(CAP_SYS_NICE), strong, true),
+    ] {
+        isolated(|| {
+            become_user_with(1234, 1234, &[], kept);
+            let wanted = if allowed { Ok(0) } else { Err(EPERM) };
+            let what = format!("a thread that has more than {kept:#x}");
+            expect(each(pid), [wanted; 4], &what);
+        });
+    }
+    put_down(weak);
+    put_down(strong);
+}
+
 const WHO_PROCESS: u64 = 1;
 const WHO_GROUP: u64 = 2;
 const WHO_USER: u64 = 3;
@@ -411,6 +458,7 @@ fn main() {
         inheritance,
         timer_slack,
         rights,
+        stronger_threads,
         io_priorities,
     ];
     for part in parts {

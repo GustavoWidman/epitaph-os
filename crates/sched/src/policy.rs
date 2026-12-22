@@ -114,6 +114,8 @@ pub struct Rights {
     pub owner: bool,
     /// `CAP_SYS_NICE`.
     pub capable: bool,
+    /// The thread has capabilities that the one who asks may not hold up.
+    pub outranked: bool,
     /// The thread's `RLIMIT_NICE` and `RLIMIT_RTPRIO`.
     pub nice_limit: u64,
     pub priority_limit: u64,
@@ -181,7 +183,8 @@ impl Scheduling {
             nice,
             reset_on_fork,
         };
-        match rights.capable || rights.owner && self.may_become(new, rights) {
+        let allowed = rights.capable || rights.owner && self.may_become(new, rights);
+        match allowed && !rights.outranked {
             true => Ok(new),
             false => Err(Errno::EPERM),
         }
@@ -244,6 +247,7 @@ mod tests {
     const NOBODY: Rights = Rights {
         owner: true,
         capable: false,
+        outranked: false,
         nice_limit: 0,
         priority_limit: 0,
     };
