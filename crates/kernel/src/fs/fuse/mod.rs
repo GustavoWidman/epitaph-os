@@ -6,6 +6,7 @@
 //! trusted, and nothing waits for it that cannot be killed.
 
 mod connection;
+mod control;
 mod data;
 mod device;
 mod ioctl;
@@ -51,6 +52,7 @@ use self::{
     node::Node,
 };
 pub use self::{
+    control::filesystem as control,
     data::{
         dirty_pages, is_writing_of, reclaim, reclaim_of, sweep, unmap_of, write_back_of,
         writeback_pages,
@@ -207,6 +209,7 @@ fn connect(
         mounts: AtomicUsize::new(1),
         read_only: AtomicBool::new(read_only),
     });
+    shared.connection.set_number(Some(shared.number()));
     remember(&connection);
     device.connect(Link {
         connection,
@@ -267,6 +270,7 @@ impl Shared {
     /// The last mount is gone.
     fn shut_down(&self) {
         let connection = &self.connection;
+        connection.set_number(None);
         // A process can be killed if that takes too long, and others that wait
         // for a thread of the kernel cannot help it.
         if let Some(thread) = sched::current().user() {

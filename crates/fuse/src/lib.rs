@@ -33,6 +33,8 @@ pub const NAME_LOW_MAX: usize = 1024;
 pub const PAGE_SIZE: usize = 4096;
 /// What `statfs` reports as the type of the filesystem.
 pub const MAGIC: i64 = 0x6573_5546;
+/// `f_type` of the filesystem that controls connections.
+pub const CONTROL_MAGIC: i64 = 0x6573_5543;
 
 /// What stands for the owner of a lock, whose number in the kernel is an
 /// address that no server may know: `owner` in 32 rounds of a cipher with a
