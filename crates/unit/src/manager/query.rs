@@ -141,16 +141,19 @@ impl<F: Files> Manager<F> {
             .collect()
     }
 
+    /// Whether the system goes down, or is about to.
+    pub(super) fn is_stopping(&self) -> bool {
+        self.find(&Name::new("shutdown.target"))
+            .is_some_and(|unit| self.units[unit].job.is_some() || self.active(unit).is_up())
+    }
+
     /// `running`, `starting`, `stopping` or `degraded`.
     pub fn system_state(&self) -> &'static str {
-        let shutdown = self.find(&Name::new("shutdown.target"));
-        let stopping = shutdown
-            .is_some_and(|unit| self.units[unit].job.is_some() || self.active(unit).is_up());
         let failed = self
             .names
             .values()
             .any(|&unit| self.active(unit) == Active::Failed);
-        if stopping {
+        if self.is_stopping() {
             "stopping"
         } else if !self.jobs.is_empty() {
             "starting"
@@ -323,8 +326,18 @@ impl Property {
                 | "CPUQuotaPerSecUSec"
                 | "CPUQuotaPeriodUSec"
                 | "ManagedOOMMemoryPressureDurationUSec" => format_span(*n),
-                "CPUWeight" if *n == INFINITY => "[not set]".into(),
-                "MemoryHigh" | "MemoryMax" | "TasksMax" if *n == INFINITY => "infinity".into(),
+                "CPUWeight" | "StartupCPUWeight" if *n == INFINITY => "[not set]".into(),
+                "MemoryHigh"
+                | "MemoryMax"
+                | "MemorySwapMax"
+                | "StartupMemoryHigh"
+                | "StartupMemoryMax"
+                | "StartupMemorySwapMax"
+                | "TasksMax"
+                    if *n == INFINITY =>
+                {
+                    "infinity".into()
+                }
                 _ if name.ends_with("Timestamp") => timestamp(*n, zone),
                 _ => n.to_string(),
             },

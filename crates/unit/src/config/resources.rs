@@ -201,6 +201,16 @@ impl Pressure {
     }
 }
 
+/// What takes the place of a unit's other limits while the system starts and
+/// while it stops, where the unit says so.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Startup {
+    pub cpu_weight: Option<u64>,
+    pub memory_high: Option<u64>,
+    pub memory_max: Option<u64>,
+    pub memory_swap_max: Option<u64>,
+}
+
 /// The limits of a unit's cgroup. [`INFINITY`] is none.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Resources {
@@ -220,6 +230,7 @@ pub struct Resources {
     pub memory_max: u64,
     /// How much of its memory may be in swap.
     pub memory_swap_max: u64,
+    pub startup: Startup,
     pub memory_accounting: bool,
     pub memory_pressure: Pressure,
     pub cpu_pressure: Pressure,
@@ -252,6 +263,7 @@ impl Default for Resources {
             memory_high: INFINITY,
             memory_max: INFINITY,
             memory_swap_max: INFINITY,
+            startup: Startup::default(),
             memory_accounting: true,
             memory_pressure: Pressure::default(),
             cpu_pressure: Pressure::default(),
@@ -296,12 +308,8 @@ pub const NOT_APPLIED: &[&str] = &[
     "NFTSet",
     "StartupAllowedCPUs",
     "StartupAllowedMemoryNodes",
-    "StartupCPUWeight",
     "StartupIOWeight",
-    "StartupMemoryHigh",
     "StartupMemoryLow",
-    "StartupMemoryMax",
-    "StartupMemorySwapMax",
 ];
 
 impl Resources {
@@ -315,7 +323,7 @@ impl Resources {
     ) -> Result<Outcome, String> {
         let host = scope.host();
         if NOT_APPLIED.binary_search(&key).is_ok() {
-            if matches!(key, "StartupCPUWeight" | "StartupIOWeight") || key.starts_with("IO") {
+            if key == "StartupIOWeight" || key.starts_with("IO") {
                 if value.is_empty() || key == "IOAccounting" && value::boolean(value) == Some(false)
                 {
                     self.pressure_inputs.remove(key);
@@ -332,6 +340,12 @@ impl Resources {
             Some(INFINITY) => Ok(INFINITY),
             Some(bytes) if bytes >= PAGE => Ok(bytes / PAGE * PAGE),
             Some(_) => Err("less than a page".to_string()),
+            None => Err("not an amount of memory".to_string()),
+        };
+        // None at all is a limit too.
+        let swap = |value: &str| match amount(value, host.memory) {
+            Some(INFINITY) => Ok(INFINITY),
+            Some(bytes) => Ok(bytes / PAGE * PAGE),
             None => Err("not an amount of memory".to_string()),
         };
         match key {
@@ -389,13 +403,13 @@ impl Resources {
                     )));
                 }
             }
-            "CPUWeight" => {
+            "CPUWeight" | "StartupCPUWeight" => {
                 if value == "idle" {
                     self.pressure_inputs.insert(key.into());
                     return Ok(Outcome::NotApplied);
                 }
                 self.pressure_inputs.remove(key);
-                self.cpu_weight = match value {
+                let weight = match value {
                     "" => None,
                     _ => {
                         let weight = value.parse().ok();
@@ -403,6 +417,10 @@ impl Resources {
                         Some(valid.ok_or("not a weight from 1 to 10000")?)
                     }
                 };
+                match key {
+                    "CPUWeight" => self.cpu_weight = weight,
+                    _ => self.startup.cpu_weight = weight,
+                }
             }
             "CPUQuota" => {
                 self.cpu_quota = match value {
@@ -425,14 +443,10 @@ impl Resources {
             "MemoryHigh" => self.memory_high = memory(value)?,
             "MemoryMax" => self.memory_max = memory(value)?,
             "MemoryAccounting" => self.memory_accounting = flag(value)?,
-            "MemorySwapMax" => {
-                // None at all is a limit too.
-                let bytes = amount(value, host.memory).ok_or("not an amount of memory")?;
-                self.memory_swap_max = match bytes {
-                    INFINITY => INFINITY,
-                    bytes => bytes / PAGE * PAGE,
-                };
-            }
+            "MemorySwapMax" => self.memory_swap_max = swap(value)?,
+            "StartupMemoryHigh" => self.startup.memory_high = Some(memory(value)?),
+            "StartupMemoryMax" => self.startup.memory_max = Some(memory(value)?),
+            "StartupMemorySwapMax" => self.startup.memory_swap_max = Some(swap(value)?),
             // The kernel does not compress what goes to swap.
             "MemoryZSwapMax" | "MemoryZSwapWriteback" | "StartupMemoryZSwapMax" => {}
             "TasksMax" => {
@@ -644,6 +658,7 @@ impl Resources {
     /// The PSI files and whether auto mode requests each of them.
     pub fn pressure_watches(&self) -> [(&'static str, Pressure, bool); 3] {
         let cpu = self.cpu_weight.is_some()
+            || self.startup.cpu_weight.is_some()
             || self.cpu_quota != INFINITY
             || self.pressure_inputs.contains("CPUWeight")
             || self.pressure_inputs.contains("StartupCPUWeight");
@@ -677,7 +692,18 @@ impl Resources {
         }
     }
 
-    /// The controllers that the unit's group needs.
+    /// Puts the limits for the start and the stop of the system in the place
+    /// of the others.
+    pub fn use_startup(&mut self) {
+        let startup = &self.startup;
+        self.cpu_weight = startup.cpu_weight.or(self.cpu_weight);
+        self.memory_high = startup.memory_high.unwrap_or(self.memory_high);
+        self.memory_max = startup.memory_max.unwrap_or(self.memory_max);
+        self.memory_swap_max = startup.memory_swap_max.unwrap_or(self.memory_swap_max);
+    }
+
+    /// The controllers that the unit's group needs, which are the same during
+    /// the start of the system and after it.
     pub fn controllers(&self) -> Vec<Controller> {
         let delegated = self.delegate.as_deref().unwrap_or_default();
         let limited = |files: &[&str]| {
@@ -686,7 +712,10 @@ impl Resources {
             own.any(|(own, none)| own != none && files.contains(&own.0))
         };
         let needs = |controller| match controller {
-            Controller::Cpu => self.cpu_weight.is_some() || limited(&["cpu.max"]),
+            Controller::Cpu => {
+                let weight = self.cpu_weight.or(self.startup.cpu_weight);
+                weight.is_some() || limited(&["cpu.max"])
+            }
             Controller::Memory => {
                 let files = [
                     "memory.high",
@@ -694,7 +723,12 @@ impl Resources {
                     "memory.swap.max",
                     "memory.oom.group",
                 ];
-                self.memory_accounting || limited(&files)
+                let startup = &self.startup;
+                self.memory_accounting
+                    || startup.memory_high.is_some()
+                    || startup.memory_max.is_some()
+                    || startup.memory_swap_max.is_some()
+                    || limited(&files)
             }
             Controller::Pids => self.tasks_accounting || limited(&["pids.max"]),
         };

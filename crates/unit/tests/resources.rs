@@ -97,6 +97,9 @@ fn what_makes_no_sense_changes_nothing() {
         "MemoryMax=lots",
         "MemoryMax=%",
         "MemorySwapMax=some",
+        "StartupCPUWeight=0",
+        "StartupMemoryHigh=0",
+        "StartupMemorySwapMax=some",
         "TasksMax=0",
         "TasksMax=5M",
         "OOMPolicy=panic",
@@ -122,6 +125,12 @@ fn a_group_gets_the_controllers_its_limits_need() {
         ("MemoryAccounting=no", vec![Pids]),
         ("MemoryAccounting=no\nMemoryMax=1M", vec![Memory, Pids]),
         ("MemoryAccounting=no\nMemorySwapMax=0", vec![Memory, Pids]),
+        // What applies only while the system starts needs them after that too.
+        ("StartupCPUWeight=100", vec![Cpu, Memory, Pids]),
+        (
+            "MemoryAccounting=no\nStartupMemoryMax=1M",
+            vec![Memory, Pids],
+        ),
         ("MemoryAccounting=no\nOOMPolicy=kill", vec![Memory, Pids]),
         // The default limit of tasks needs its controller.
         ("MemoryAccounting=no\nTasksAccounting=no", vec![Pids]),
@@ -225,6 +234,92 @@ fn limits_follow_the_files_of_a_unit_that_runs() {
     world.tree.unit("a.service", &format!("{unit}11"));
     world.event(Event::DaemonReload);
     assert!(world.limited.is_empty(), "it does not run");
+}
+
+#[test]
+fn some_limits_are_others_while_the_system_starts_and_stops() {
+    let limits = "CPUWeight=200\nStartupCPUWeight=300\nMemoryHigh=64M\nStartupMemoryHigh=48M\n\
+        MemoryMax=96M\nStartupMemoryMax=infinity\nMemorySwapMax=16M\nStartupMemorySwapMax=0";
+    let service = |settings: &str| format!("[Unit]\nDefaultDependencies=no\n[Service]\n{settings}");
+    let mut world = World::new(&[
+        (
+            "a.service",
+            &service(&format!("ExecStart=/daemon\n{limits}\nSlice=a.slice")),
+        ),
+        (
+            "a.slice",
+            "[Unit]\nDefaultDependencies=no\n[Slice]\nStartupMemoryMax=1G",
+        ),
+        (
+            "down.service",
+            &service("ExecStart=/daemon\nStartupCPUWeight=300"),
+        ),
+        (
+            "plain.service",
+            &service("ExecStart=/daemon\nCPUWeight=200"),
+        ),
+        ("slow.service", &service("Type=oneshot\nExecStart=/slow")),
+        ("shutdown.target", "[Unit]\nDefaultDependencies=no"),
+    ]);
+    let names = ["cpu.weight", "memory.high", "memory.max", "memory.swap.max"];
+    let values = |resources: &unit::config::resources::Resources| {
+        let files = resources.files().into_iter();
+        let files = files.filter(|(name, _)| names.contains(name));
+        files.map(|(_, value)| value).collect::<Vec<_>>().join(" ")
+    };
+    let group = |world: &World, name: &str| values(&world.manager.group(world.id(name)).resources);
+    let (startup, normal) = ("300 50331648 max 0", "200 67108864 100663296 16777216");
+
+    // The boot lasts as long as there are jobs.
+    world.start("slow.service");
+    world.start("plain.service");
+    world.start("a.service");
+    assert_eq!(group(&world, "a.service"), startup);
+    assert_eq!(group(&world, "plain.service"), "200 max max max");
+    let (_, slice) = world.limited.iter().find(|it| it.0 == "a.slice").unwrap();
+    assert_eq!(values(slice), "100 max 1073741824 max");
+
+    let written = |world: &mut World| {
+        let mut limited: Vec<String> = std::mem::take(&mut world.limited)
+            .into_iter()
+            .map(|(name, resources)| format!("{name} {}", values(&resources)))
+            .collect();
+        limited.sort();
+        limited
+    };
+    let startup_files = [
+        format!("a.service {startup}"),
+        "a.slice 100 max 1073741824 max".to_string(),
+    ];
+    let normal_files = [
+        format!("a.service {normal}"),
+        "a.slice 100 max max max".to_string(),
+    ];
+    world.limited.clear();
+    world.exit("slow.service", unit::value::Exit::SUCCESS);
+    assert_eq!(written(&mut world), normal_files);
+    assert_eq!(group(&world, "a.service"), normal);
+
+    // Later jobs do not start the system again.
+    world.start("slow.service");
+    assert_eq!(group(&world, "a.service"), normal);
+    assert!(world.limited.is_empty());
+    assert_eq!(world.property("a.service", "StartupCPUWeight"), "300");
+    assert_eq!(world.property("a.service", "StartupMemoryHigh"), "50331648");
+    assert_eq!(world.property("a.service", "StartupMemoryMax"), "infinity");
+    assert_eq!(world.property("a.service", "StartupMemorySwapMax"), "0");
+    assert_eq!(
+        world.property("plain.service", "StartupCPUWeight"),
+        "[not set]"
+    );
+
+    // What runs when the system goes down gets them again, until that is
+    // called off.
+    world.start("shutdown.target");
+    assert_eq!(group(&world, "a.service"), startup);
+    assert_eq!(written(&mut world), startup_files);
+    world.stop("shutdown.target");
+    assert_eq!(written(&mut world), normal_files);
 }
 
 #[test]
