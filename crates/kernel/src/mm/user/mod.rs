@@ -418,6 +418,7 @@ impl AddressSpace {
         let start = checked_range(start, len).map_err(|_| Errno::EFAULT)?;
         let pages = (start..start + len).step_by(PAGE_SIZE);
         let mut shared = KernelPages::none();
+        let mut sources: Vec<Arc<dyn MemoryObject>> = Vec::new();
         let mut private = 0;
         let mut first = None;
         for page in pages.clone() {
@@ -433,12 +434,16 @@ impl AddressSpace {
                     let index = first_page + (page - vma.start.as_u64()) / PAGE_SIZE as u64;
                     let frame = object.frame(index, true).map_err(|_| Errno::EFAULT)?;
                     shared.push(frame);
+                    if !sources.last().is_some_and(|last| Arc::ptr_eq(last, object)) {
+                        sources.push(object.clone());
+                    }
                 }
                 _ => private += 1,
             }
             first.get_or_insert_with(|| (vma.protection, vma.name.clone()));
         }
         if private == 0 {
+            shared.keep(sources);
             return Ok(Arc::new(shared));
         }
         if shared.len() > 0 {
