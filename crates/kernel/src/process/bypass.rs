@@ -7,15 +7,11 @@ use core::sync::atomic::{AtomicU8, Ordering};
 
 use abi::Errno;
 
+use super::speculation::{
+    PR_SPEC_DISABLE, PR_SPEC_DISABLE_NOEXEC, PR_SPEC_ENABLE, PR_SPEC_FORCE_DISABLE,
+    PR_SPEC_NOT_AFFECTED, PR_SPEC_PRCTL,
+};
 use crate::arch::{CurrentArch, StoreBypass, TrapFrame, User, UserFrame};
-
-/// The thread may ask for a change.
-const PR_SPEC_PRCTL: u64 = 1 << 0;
-const PR_SPEC_ENABLE: u64 = 1 << 1;
-const PR_SPEC_DISABLE: u64 = 1 << 2;
-const PR_SPEC_FORCE_DISABLE: u64 = 1 << 3;
-const PR_SPEC_DISABLE_NOEXEC: u64 = 1 << 4;
-const PR_SPEC_NOT_AFFECTED: u64 = 0;
 
 /// What a thread asked for: one of `PR_SPEC_ENABLE` and the three after it.
 pub struct Choice(AtomicU8);

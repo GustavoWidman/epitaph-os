@@ -1,14 +1,20 @@
 //! What the CPU lets a program find out that it may not read: the registers
 //! that keep some of it from that, and what is left.
 
+#[cfg(feature = "ktest")]
+use core::sync::atomic::{AtomicU64, Ordering};
 use core::{
-    arch::x86_64::{__cpuid, __cpuid_count, CpuidResult},
+    arch::{
+        asm,
+        x86_64::{__cpuid, __cpuid_count, CpuidResult},
+    },
     fmt::{self, Write},
 };
 
 use errata::{
+    branches::Step,
     leaks::Leak,
-    x86_64::leaks::{Facts, Registers},
+    x86_64::leaks::{Facts, Registers, Threads, STIBP},
 };
 use spin::Once;
 
@@ -16,9 +22,10 @@ use super::{
     control::IA32_EFER,
     cpu::{identity, read_msr, write_msr},
 };
-use crate::{cmdline, syscall};
+use crate::{arch::BranchGuesses, cmdline, syscall};
 
 const IA32_SPEC_CTRL: u32 = 0x48;
+const IA32_PRED_CMD: u32 = 0x49;
 const IA32_ARCH_CAPABILITIES: u32 = 0x10a;
 const IA32_MCU_OPT_CTRL: u32 = 0x123;
 const DE_CFG: u32 = 0xc001_1029;
@@ -100,6 +107,72 @@ pub(super) fn init_cpu() {
 /// Whether the first CPU has `leak`.
 pub(super) fn has(leak: Leak) -> bool {
     FIRST.get().is_some_and(|(facts, _)| facts.has(leak))
+}
+
+/// What the CPU does with the branches of programs.
+pub(super) fn branch_guesses() -> BranchGuesses {
+    match FIRST.get() {
+        Some((_, registers)) if registers.programs.can_ask() => BranchGuesses::ByThread,
+        _ if has(Leak::SpectreV2) => BranchGuesses::Always,
+        _ => BranchGuesses::Never,
+    }
+}
+
+/// How often this machine had a CPU forget the targets of branches.
+#[cfg(feature = "ktest")]
+pub(crate) static BARRIERS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "ktest")]
+pub(crate) fn has_barrier() -> bool {
+    FIRST
+        .get()
+        .is_some_and(|(_, registers)| registers.programs.barrier)
+}
+
+/// Does `step` on this CPU, whose interrupts are masked, as far as it can.
+pub(super) fn guard_branches(step: Step, is_guarded: bool) {
+    const IBPB: u64 = 1 << 0;
+    let Some((_, registers)) = FIRST.get() else {
+        return;
+    };
+    let programs = &registers.programs;
+    if step.forgets && programs.barrier {
+        write_msr(IA32_PRED_CMD, IBPB);
+        if programs.keeps_returns {
+            push_out_returns();
+        }
+        #[cfg(feature = "ktest")]
+        BARRIERS.fetch_add(1, Ordering::Relaxed);
+    }
+    if step.turns && programs.threads == Threads::Ask {
+        let others = read_msr(IA32_SPEC_CTRL) & !STIBP;
+        let mine = if is_guarded { STIBP } else { 0 };
+        write_msr(IA32_SPEC_CTRL, others | mine);
+    }
+}
+
+/// Fills the CPU's list of where calls return to, of 32 entries at most, with
+/// places that lead nowhere.
+fn push_out_returns() {
+    // SAFETY: the calls put 16 bytes on the stack each time around, which go
+    // away unread.
+    unsafe {
+        asm!(
+            "2:",
+            "call 3f",
+            "int3",
+            "3:",
+            "call 4f",
+            "int3",
+            "4:",
+            "add rsp, 16",
+            "dec {rounds:e}",
+            "jnz 2b",
+            // The CPU could guess that the loop ends early.
+            "lfence",
+            rounds = inout(reg) 16 => _,
+        );
+    }
 }
 
 /// Writes how it is with `leak`, in Linux's words.

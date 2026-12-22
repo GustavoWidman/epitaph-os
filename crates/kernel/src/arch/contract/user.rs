@@ -1,4 +1,5 @@
 use abi::{Errno, KernelSigaction, SigaltStack, Siginfo};
+use errata::branches::Step;
 use ptrace::{CallSide, RestartCode};
 
 /// A signal about to be handled: what the signal frame records and where
@@ -33,6 +34,19 @@ pub enum StoreBypass {
     /// thread.
     Always,
     /// [`TrapFrame::set_store_bypass`] says so for each thread.
+    ByThread,
+}
+
+/// Whether the CPU guesses the indirect branches of one program from those of
+/// another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BranchGuesses {
+    /// The kernel does not say, as Linux does not on this architecture.
+    Unknown,
+    Never,
+    /// It does, and the kernel does nothing about it.
+    Always,
+    /// [`User::guard_branches`] keeps those apart that ask.
     ByThread,
 }
 
@@ -101,6 +115,14 @@ pub trait User {
 
     /// What the CPUs that are up do about it.
     fn store_bypass() -> StoreBypass;
+
+    fn branch_guesses() -> BranchGuesses {
+        BranchGuesses::Unknown
+    }
+
+    /// Does `step` before another thread runs on this CPU, whose interrupts are
+    /// masked. `is_guarded` says whether that one asked to be kept apart.
+    fn guard_branches(_step: Step, _is_guarded: bool) {}
 
     /// The size of a stack that a signal frame of this CPU fits on, which is
     /// `AT_MINSIGSTKSZ`.

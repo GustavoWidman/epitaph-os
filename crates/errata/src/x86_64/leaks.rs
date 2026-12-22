@@ -44,10 +44,45 @@ pub struct Registers {
     pub efer: u64,
     /// In AMD's `DE_CFG`.
     pub decode: u64,
+    pub programs: Programs,
+}
+
+/// How a program that asks is kept apart from others in what the CPU guesses
+/// of their branches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Programs {
+    /// `IA32_PRED_CMD` has the CPU forget the targets.
+    pub barrier: bool,
+    /// But not where calls return to, which takes calls to push out.
+    pub keeps_returns: bool,
+    /// The threads of a core.
+    pub threads: Threads,
+}
+
+impl Programs {
+    /// Whether it makes a difference that a program asks.
+    pub fn can_ask(&self) -> bool {
+        self.barrier || self.threads != Threads::Together
+    }
+}
+
+/// Whether the threads of a core use each other's guesses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Threads {
+    /// They do, or there is one, or what keeps programs from the branches of
+    /// the kernel sees to it.
+    #[default]
+    Together,
+    /// `STIBP` keeps them apart while a program runs that asked.
+    Ask,
+    /// It always does, which the CPU says costs nothing.
+    Apart,
 }
 
 /// Programs choose no targets for the branches of the kernel.
 const IBRS: u64 = 1 << 0;
+/// The threads of a core do not use each other's guesses of branches.
+pub const STIBP: u64 = 1 << 1;
 /// Nor does the history of branches that they leave.
 const BHI_DIS_S: u64 = 1 << 10;
 /// What IBRS does, with no register to write at each entry.
@@ -221,6 +256,32 @@ impl Facts {
         self.leaf7_2_edx & 1 << 4 != 0
     }
 
+    /// `IA32_PRED_CMD`, by Intel's bit or AMD's.
+    fn has_barrier(&self) -> bool {
+        self.leaf7_edx & 1 << 26 != 0 || self.extended8_ebx & 1 << 12 != 0
+    }
+
+    fn has_stibp(&self) -> bool {
+        self.leaf7_edx & 1 << 27 != 0 || self.extended8_ebx & 1 << 15 != 0
+    }
+
+    fn programs(&self, speculation: u64) -> Programs {
+        const STIBP_ALWAYS: u32 = 1 << 17;
+        const RETURNS_TOO: u32 = 1 << 30;
+        let has_amd_barrier = self.extended8_ebx & 1 << 12 != 0;
+        // Intel's IBRS does it as well while it is on.
+        let is_needed = self.has_threads && speculation & IBRS == 0;
+        Programs {
+            barrier: self.has_barrier(),
+            keeps_returns: has_amd_barrier && self.extended8_ebx & RETURNS_TOO == 0,
+            threads: match self.has_stibp() && is_needed {
+                false => Threads::Together,
+                true if self.extended8_ebx & STIBP_ALWAYS != 0 => Threads::Apart,
+                true => Threads::Ask,
+            },
+        }
+    }
+
     fn has_rtm(&self) -> bool {
         self.leaf7_ebx & 1 << 11 != 0
     }
@@ -306,6 +367,10 @@ impl Facts {
             if self.has_history_injection() && self.has_bhi_control() {
                 registers.speculation |= BHI_DIS_S;
             }
+            registers.programs = self.programs(registers.speculation);
+            if registers.programs.threads == Threads::Apart {
+                registers.speculation |= STIBP;
+            }
         }
         // A hypervisor sees to it for its guests. The microcode costs less, so
         // only a CPU with an older one needs the bit, and without it no
@@ -380,11 +445,18 @@ impl Facts {
             true => "Mitigation: Enhanced / Automatic IBRS",
             false => VULNERABLE,
         })?;
-        if self.leaf7_edx & 1 << 26 != 0 || self.extended8_ebx & 1 << 12 != 0 {
-            out.write_str("; IBPB: disabled")?;
+        if self.has_barrier() {
+            out.write_str(match set.programs.barrier {
+                true => "; IBPB: conditional",
+                false => "; IBPB: disabled",
+            })?;
         }
         if !is_on || is_auto {
-            out.write_str("; STIBP: disabled")?;
+            out.write_str(match set.programs.threads {
+                Threads::Together => "; STIBP: disabled",
+                Threads::Ask => "; STIBP: conditional",
+                Threads::Apart => "; STIBP: always-on",
+            })?;
         }
         let has_pbrsb =
             self.has_lasting_ibrs() && self.cpu.never() & is::NO_PBRSB == 0 && !self.can(PBRSB_NO);
@@ -450,6 +522,7 @@ mod tests {
     const GUEST: u32 = 1 << 31;
     const RTM: u32 = 1 << 11;
     const IBPB: u32 = 1 << 26;
+    const HAS_STIBP: u32 = 1 << 27;
     const LEAKS: [Leak; 18] = [
         Leak::GatherDataSampling,
         Leak::GhostWrite,
@@ -519,7 +592,7 @@ mod tests {
     fn skylake() {
         let mut cpu = facts(Vendor::Intel, 6, 0x5e, 3);
         cpu.leaf7_ebx = RTM;
-        cpu.leaf7_edx = IBPB | 1 << 9;
+        cpu.leaf7_edx = IBPB | HAS_STIBP | 1 << 9;
         check(
             &cpu,
             &[
@@ -537,19 +610,31 @@ mod tests {
                 (Leak::VmScape, VULNERABLE),
                 (
                     Leak::SpectreV2,
-                    "Vulnerable; IBPB: disabled; STIBP: disabled; \
+                    "Vulnerable; IBPB: conditional; STIBP: conditional; \
                      PBRSB-eIBRS: Not affected; BHI: Not affected",
                 ),
             ],
         );
-        assert_eq!(cpu.registers(true), Registers::default());
+        let on_request = Registers {
+            programs: Programs {
+                barrier: true,
+                keeps_returns: false,
+                threads: Threads::Ask,
+            },
+            ..Default::default()
+        };
+        assert_eq!(cpu.registers(true), on_request);
+        assert_eq!(cpu.registers(false), Registers::default());
+        assert!(!cpu.registers(false).programs.can_ask());
+        cpu.has_threads = false;
+        assert_eq!(cpu.registers(true).programs.threads, Threads::Together);
     }
 
     #[test]
     fn sapphire_rapids_as_a_guest() {
         let mut cpu = facts(Vendor::Intel, 6, 0x8f, 8);
         cpu.leaf1_ecx |= GUEST;
-        cpu.leaf7_edx = IBPB;
+        cpu.leaf7_edx = IBPB | HAS_STIBP;
         cpu.leaf7_2_edx = 1 << 4;
         cpu.capabilities = RDCL_NO | IBRS_ALL | MDS_NO | TAA_NO | PSCHANGE_MC_NO | PBRSB_NO;
         check(
@@ -559,13 +644,18 @@ mod tests {
                 (Leak::StoreBypass, VULNERABLE),
                 (
                     Leak::SpectreV2,
-                    "Mitigation: Enhanced / Automatic IBRS; IBPB: disabled; \
+                    "Mitigation: Enhanced / Automatic IBRS; IBPB: conditional; \
                      PBRSB-eIBRS: Not affected; BHI: BHI_DIS_S",
                 ),
             ],
         );
         let both = Registers {
             speculation: IBRS | BHI_DIS_S,
+            // IBRS keeps the threads of a core apart.
+            programs: Programs {
+                barrier: true,
+                ..Default::default()
+            },
             ..Default::default()
         };
         assert_eq!(cpu.registers(true), both);
@@ -580,7 +670,7 @@ mod tests {
     fn zen() {
         // Zen 4, on the machine itself.
         let mut cpu = facts(Vendor::Amd, 0x19, 0x11, 1);
-        cpu.extended8_ebx = 1 << 12 | 1 << 29;
+        cpu.extended8_ebx = 1 << 12 | 1 << 15 | 1 << 17 | 1 << 29 | 1 << 30;
         cpu.extended21_eax = 1 << 8;
         check(
             &cpu,
@@ -592,13 +682,17 @@ mod tests {
                 (Leak::VmScape, VULNERABLE),
                 (
                     Leak::SpectreV2,
-                    "Mitigation: Enhanced / Automatic IBRS; IBPB: disabled; STIBP: disabled; \
+                    "Mitigation: Enhanced / Automatic IBRS; IBPB: conditional; STIBP: always-on; \
                      PBRSB-eIBRS: Not affected; BHI: Not affected",
                 ),
             ],
         );
         assert_eq!(cpu.registers(true).efer, EFER_AIBRSE);
-        assert_eq!(cpu.registers(true).speculation, 0);
+        assert_eq!(cpu.registers(true).speculation, STIBP);
+        assert!(!cpu.registers(true).programs.keeps_returns);
+        cpu.extended8_ebx = 1 << 12;
+        assert!(cpu.registers(true).programs.keeps_returns);
+        assert!(told(&cpu, Leak::SpectreV2, true).contains("; STIBP: disabled"));
 
         // Zen 2, whose microcode is a revision too old and then new enough.
         let mut cpu = facts(Vendor::Amd, 0x17, 0x31, 0);

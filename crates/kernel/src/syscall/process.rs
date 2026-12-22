@@ -775,6 +775,7 @@ const PR_CAP_AMBIENT: u32 = 47;
 const PR_GET_SPECULATION_CTRL: u32 = 52;
 const PR_SET_SPECULATION_CTRL: u32 = 53;
 const PR_SPEC_STORE_BYPASS: u64 = 0;
+const PR_SPEC_INDIRECT_BRANCH: u64 = 1;
 const PR_SET_PTRACER: u32 = 0x5961_6d61;
 const PR_SET_PTRACER_ANY: u64 = u64::MAX;
 const PR_SET_MM_ARG_START: u64 = 8;
@@ -863,10 +864,12 @@ pub fn prctl(frame: &mut TrapFrame, option: u32, [arg2, arg3, arg4, arg5]: [u64;
         PR_CAP_AMBIENT if [arg4, arg5] == [0, 0] => cred::ambient(arg2, arg3),
         PR_GET_SPECULATION_CTRL if [arg3, arg4, arg5] == [0; 3] => match arg2 {
             PR_SPEC_STORE_BYPASS => Ok(thread.thread().store_bypass.shown()),
+            PR_SPEC_INDIRECT_BRANCH => thread.thread().branches.shown(),
             _ => Err(Errno::ENODEV),
         },
         PR_SET_SPECULATION_CTRL if [arg4, arg5] == [0; 2] => match arg2 {
             PR_SPEC_STORE_BYPASS => thread.thread().store_bypass.set(arg3, frame).map(|()| 0),
+            PR_SPEC_INDIRECT_BRANCH => thread.thread().choose_branches(arg3).map(|()| 0),
             _ => Err(Errno::ENODEV),
         },
         PR_SET_PTRACER => {

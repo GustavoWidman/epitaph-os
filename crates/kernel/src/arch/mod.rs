@@ -17,7 +17,9 @@ pub use contract::{
     paging::{Entries, Paging, Reach},
     platform::{CpuStart, Platform},
     serial::{Input, Names as SerialNames, Serial},
-    user::{SignalDelivery, SignalReturn, StoreBypass, TrapFrame as UserFrame, User},
+    user::{
+        BranchGuesses, SignalDelivery, SignalReturn, StoreBypass, TrapFrame as UserFrame, User,
+    },
     Arch,
 };
 
