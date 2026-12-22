@@ -4,20 +4,13 @@
 //! `stac` opens user pages for the copy and `clac` closes them after.
 
 use core::{
-    arch::{
-        asm,
-        x86_64::{__cpuid, __cpuid_count},
-    },
+    arch::asm,
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use super::user::TrapFrame;
+use super::{control, user::TrapFrame};
 use crate::uaccess::Copied;
 
-const CR4_SMEP: u64 = 1 << 20;
-const CR4_SMAP: u64 = 1 << 21;
-const CPUID_SMEP: u32 = 1 << 7;
-const CPUID_SMAP: u32 = 1 << 20;
 const RFLAGS_AC: u64 = 1 << 18;
 
 /// Whether this machine has SMAP, so the routines bracket their accesses.
@@ -111,24 +104,11 @@ unsafe extern "C" {
     fn x86_64_user_copy_bytes(dst: *mut u8, src: *const u8, len: usize) -> Copied;
 }
 
-/// Turns on SMEP and SMAP when the CPU has them. Runs on each CPU.
+/// Has the routines open user pages for themselves where the CPU asks for it.
+/// Runs on each CPU.
 pub(super) fn init_cpu() {
-    if __cpuid(0).eax < 7 {
-        return;
-    }
-    let features = __cpuid_count(7, 0).ebx;
-    let mut enable = 0;
-    if features & CPUID_SMEP != 0 {
-        enable |= CR4_SMEP;
-    }
-    if features & CPUID_SMAP != 0 {
-        enable |= CR4_SMAP;
+    if control::has_smap() {
         X86_64_SMAP.store(true, Ordering::Relaxed);
-    }
-    unsafe {
-        let mut cr4: u64;
-        asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
-        asm!("mov cr4, {}", in(reg) cr4 | enable, options(nostack, preserves_flags));
     }
 }
 

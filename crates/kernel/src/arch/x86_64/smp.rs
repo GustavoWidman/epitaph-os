@@ -24,7 +24,11 @@ use core::{
     time::Duration,
 };
 
-use super::{apic, clock, exception, gdt};
+use super::{
+    apic, clock,
+    control::{read_cr0, read_cr4, write_cr0, write_cr4},
+    exception, gdt,
+};
 use crate::{
     arch::CpuStart,
     mm::{
@@ -159,21 +163,9 @@ extern "C" fn x86_64_ap_entry(arg: usize) -> ! {
     gdt::load_early();
     unsafe {
         asm!("mov cr3, {}", in(reg) kernel_root().as_u64(), options(nostack, preserves_flags));
-        asm!("mov cr0, {}", in(reg) CR0.load(Ordering::Relaxed), options(nostack, preserves_flags));
-        asm!("mov cr4, {}", in(reg) CR4.load(Ordering::Relaxed), options(nostack, preserves_flags));
+        write_cr0(CR0.load(Ordering::Relaxed));
+        write_cr4(CR4.load(Ordering::Relaxed));
     }
     clock::take_adjustment();
     crate::smp::secondary_main(arg)
-}
-
-fn read_cr0() -> u64 {
-    let value: u64;
-    unsafe { asm!("mov {}, cr0", out(reg) value, options(nomem, nostack, preserves_flags)) };
-    value
-}
-
-fn read_cr4() -> u64 {
-    let value: u64;
-    unsafe { asm!("mov {}, cr4", out(reg) value, options(nomem, nostack, preserves_flags)) };
-    value
 }

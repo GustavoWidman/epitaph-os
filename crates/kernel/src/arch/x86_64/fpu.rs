@@ -10,16 +10,8 @@ use core::{
 use ptrace::xsave::{Layout, AVX, AVX512, FCW_DEFAULT, LEAST_SIZE, SSE, X87};
 use spin::Once;
 
-use super::cpu;
+use super::control;
 
-const CR0_MP: u64 = 1 << 1;
-const CR0_EM: u64 = 1 << 2;
-const CR0_TS: u64 = 1 << 3;
-const CR4_OSFXSR: u64 = 1 << 9;
-const CR4_OSXMMEXCPT: u64 = 1 << 10;
-const CR4_OSXSAVE: u64 = 1 << 18;
-/// ECX of CPUID leaf 1.
-const CPUID_XSAVE: u32 = 1 << 26;
 /// The leaf about `XSAVE`, and in EAX of its second part `XSAVEOPT`.
 const CPUID_STATE: u32 = 0xd;
 const CPUID_XSAVEOPT: u32 = 1 << 0;
@@ -175,22 +167,7 @@ pub fn mxcsr_mask() -> u32 {
 
 /// Gives programs the registers that this CPU has.
 pub(super) fn init_cpu() {
-    let has_xsave = cpu::feature_ecx() & CPUID_XSAVE != 0;
-    // SAFETY: this only lets programs use more instructions.
-    unsafe {
-        let mut cr0: u64;
-        asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
-        cr0 = (cr0 | CR0_MP) & !(CR0_EM | CR0_TS);
-        asm!("mov cr0, {}", in(reg) cr0, options(nostack, preserves_flags));
-        let mut cr4: u64;
-        asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
-        cr4 |= CR4_OSFXSR | CR4_OSXMMEXCPT;
-        if has_xsave {
-            cr4 |= CR4_OSXSAVE;
-        }
-        asm!("mov cr4, {}", in(reg) cr4, options(nostack, preserves_flags));
-    }
-    if !has_xsave {
+    if !control::has_xsave() {
         return;
     }
     let there = u64::from(__cpuid_count(CPUID_STATE, 0).eax);

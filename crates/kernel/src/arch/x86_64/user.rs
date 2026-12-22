@@ -4,6 +4,7 @@ core::arch::global_asm!(include_str!("../../asm/x86_64_trap.asm"));
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use super::{
+    control,
     cpu::{read_msr, write_msr},
     fpu::{self, Area},
     gdt::{KERNEL_CODE_SELECTOR, USER_CODE_SELECTOR, USER_DATA_SELECTOR},
@@ -20,12 +21,10 @@ use crate::{
     mm::USER_END,
 };
 
-const IA32_EFER: u32 = 0xc000_0080;
 const IA32_STAR: u32 = 0xc000_0081;
 const IA32_LSTAR: u32 = 0xc000_0082;
 const IA32_FMASK: u32 = 0xc000_0084;
 const IA32_FS_BASE: u32 = 0xc000_0100;
-const EFER_SCE: u64 = 1 << 0;
 
 const RFLAGS_RESERVED: u64 = 1 << 1;
 pub(super) const RFLAGS_TF: u64 = 1 << 8;
@@ -299,9 +298,9 @@ impl user::User for X86_64 {
 /// Turns on what user code uses of the CPU, and the `syscall` instruction. Runs
 /// on each CPU.
 pub(super) fn init_cpu() {
+    control::init_cpu();
     fpu::init_cpu();
     super::uaccess::init_cpu();
-    write_msr(IA32_EFER, read_msr(IA32_EFER) | EFER_SCE);
     // `syscall` loads CS from STAR[47:32] and SS from that plus 8; `sysret`
     // loads them from STAR[63:48] plus 16 and plus 8. An Intel CPU sets the
     // privilege level of both to 3. An AMD one takes that of SS from here, and

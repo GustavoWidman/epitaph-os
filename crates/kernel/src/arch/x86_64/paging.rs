@@ -3,7 +3,11 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use super::{cpu::write_msr, X86_64};
+use super::{
+    control::{read_cr4, write_cr4, CR4_PCIDE, CR4_PGE},
+    cpu::write_msr,
+    X86_64,
+};
 use crate::{
     arch::contract::paging::{Entries, Paging, Reach},
     mm::{
@@ -35,16 +39,16 @@ const NO_EXECUTE: u64 = 1 << 63;
 const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
 const KERNEL_FIRST_SLOT: usize = 256;
 
-/// Global translations.
-const CR4_PGE: u64 = 1 << 7;
-/// Tags, which the manuals call process-context identifiers.
-const CR4_PCIDE: u64 = 1 << 17;
 const CPUID_PCID: u32 = 1 << 17;
 /// In a value written to CR3: keep what the TLB holds under the new tag.
 const CR3_KEEP: u64 = 1 << 63;
 
 /// Whether the CPUs tag their TLB entries. Set before the second one starts.
 static TAGGED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn has_tags() -> bool {
+    TAGGED.load(Ordering::Relaxed)
+}
 
 /// Says what the bits of an entry mean for the cache. Runs on each CPU,
 /// before it meets an entry with [`PageFlags::COMBINE`].
@@ -102,7 +106,7 @@ impl Paging for X86_64 {
     fn publish_entries() {}
 
     fn user_tags() -> usize {
-        match TAGGED.load(Ordering::Relaxed) {
+        match has_tags() {
             true => 1 << 12,
             false => 1,
         }
@@ -227,17 +231,4 @@ fn read_cr3() -> u64 {
     let value: u64;
     unsafe { asm!("mov {}, cr3", out(reg) value, options(nomem, nostack, preserves_flags)) };
     value
-}
-
-fn read_cr4() -> u64 {
-    let value: u64;
-    unsafe { asm!("mov {}, cr4", out(reg) value, options(nomem, nostack, preserves_flags)) };
-    value
-}
-
-/// # Safety
-///
-/// The running code must stay valid under `value`.
-unsafe fn write_cr4(value: u64) {
-    unsafe { asm!("mov cr4, {}", in(reg) value, options(nostack, preserves_flags)) };
 }
