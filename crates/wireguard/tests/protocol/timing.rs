@@ -1,7 +1,11 @@
 //! When an end speaks up by itself, as the reference does.
 
 use net::Instant;
-use wireguard::{message::Kind, transport::REKEY_AFTER_MESSAGES};
+use wireguard::{
+    message::Kind,
+    peer::{Outgoing, Peer},
+    transport::REKEY_AFTER_MESSAGES,
+};
 
 use crate::ends::{seconds, World};
 
@@ -55,18 +59,41 @@ fn an_answer_is_confirmed_with_an_empty_packet() {
     assert!(world.ends.iter().all(|end| end.agreed == 1));
 }
 
-/// Packets wait for a key, the last 128 of them.
+/// Packets wait for a key: the last one, and the 128 before it.
 #[test]
 fn packets_wait_for_the_handshake() {
     let mut world = World::new(3);
     for n in 0..200u8 {
         world.send(0, &[n]);
     }
-    assert_eq!(world.ends[0].dropped, 72);
+    assert_eq!(world.ends[0].dropped, 71);
     world.pass(seconds(1));
     let came: Vec<u8> = world.ends[1].came.iter().map(|packet| packet[0]).collect();
-    assert_eq!(came, (72..200).collect::<Vec<u8>>());
+    assert_eq!(came, (71..200).collect::<Vec<u8>>());
     assert_eq!(world.sent(0, Kind::Initiation).len(), 1);
+}
+
+/// Those that make several messages count as so many.
+#[test]
+fn bursts_wait_by_their_messages() {
+    struct Burst(u64);
+    impl Outgoing for Burst {
+        fn messages(&self) -> u64 {
+            self.0
+        }
+    }
+    let mut peer = Peer::default();
+    let mut stage = |count| {
+        peer.stage(Burst(count))
+            .iter()
+            .map(|old| old.0)
+            .sum::<u64>()
+    };
+    assert_eq!([100, 28, 45].map(&mut stage), [0, 0, 0]);
+    assert_eq!(stage(1), 100);
+    assert_eq!([55, 1].map(&mut stage), [0, 28]);
+    assert_eq!(peer.unstage().len(), 4);
+    assert!(peer.stage(Burst(128)).is_empty() && peer.stage(Burst(1)).is_empty());
 }
 
 /// 20 initiations, five seconds and up to a third apart. Then the packets go

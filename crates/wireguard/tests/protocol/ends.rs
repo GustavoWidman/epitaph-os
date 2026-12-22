@@ -159,7 +159,7 @@ impl End {
 
     pub fn send(&mut self, packet: &[u8]) {
         let old = self.peer.stage(Packet(packet.to_vec()));
-        self.dropped += usize::from(old.is_some());
+        self.dropped += old.len();
         self.flush();
     }
 
@@ -167,7 +167,7 @@ impl End {
     pub fn keepalive(&mut self) {
         if self.peer.staged() == 0 {
             let old = self.peer.stage(Packet(Vec::new()));
-            assert!(old.is_none());
+            assert!(old.is_empty());
         }
         self.flush();
     }

@@ -1,7 +1,7 @@
 //! What a peer's packets depend on: the keys in use, the packets that wait
 //! for one, and the timers.
 
-use alloc::{collections::VecDeque, sync::Arc};
+use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 
 use net::Instant;
 
@@ -10,8 +10,9 @@ use crate::{
     transport::{Keypair, Window},
 };
 
-/// The most packets that wait for a key.
-pub const STAGED: usize = 128;
+/// While more messages than this wait for a key, the oldest are dropped for
+/// a new packet.
+pub const STAGED: u64 = 128;
 
 /// A packet, or several that go as one.
 pub trait Outgoing {
@@ -115,6 +116,8 @@ pub struct Received {
 pub struct Peer<P> {
     sessions: Sessions,
     staged: VecDeque<P>,
+    /// How many messages those make.
+    messages: u64,
     pub timers: Timers,
 }
 
@@ -123,22 +126,30 @@ impl<P> Default for Peer<P> {
         Peer {
             sessions: Sessions::default(),
             staged: VecDeque::new(),
+            messages: 0,
             timers: Timers::default(),
         }
     }
 }
 
 impl<P: Outgoing> Peer<P> {
-    /// Puts `packet` behind those that wait. Returns the oldest when there
-    /// are too many.
+    /// Puts `packet` behind those that wait. Returns the oldest of them if
+    /// there were too many.
     #[must_use]
-    pub fn stage(&mut self, packet: P) -> Option<P> {
-        let oldest = match self.staged.len() >= STAGED {
-            true => self.staged.pop_front(),
-            false => None,
-        };
+    pub fn stage(&mut self, packet: P) -> Vec<P> {
+        let mut old = Vec::new();
+        while self.messages > STAGED {
+            old.extend(self.pop());
+        }
+        self.messages += packet.messages();
         self.staged.push_back(packet);
-        oldest
+        old
+    }
+
+    fn pop(&mut self) -> Option<P> {
+        let packet = self.staged.pop_front()?;
+        self.messages -= packet.messages();
+        Some(packet)
     }
 
     /// How many packets wait for a key.
@@ -148,6 +159,7 @@ impl<P: Outgoing> Peer<P> {
 
     /// Takes the packets that wait, to drop them.
     pub fn unstage(&mut self) -> VecDeque<P> {
+        self.messages = 0;
         core::mem::take(&mut self.staged)
     }
 
@@ -162,7 +174,7 @@ impl<P: Outgoing> Peer<P> {
             let first = session.key.take(count, now)?;
             Some((session.key.clone(), first))
         });
-        match ready.and_then(|ready| Some((ready, self.staged.pop_front()?))) {
+        match ready.and_then(|ready| Some((ready, self.pop()?))) {
             Some(((key, first), packet)) => Next::Send(Ready { key, first, packet }),
             None => Next::Wait {
                 initiate: self.timers.initiate(now),
