@@ -692,11 +692,14 @@ impl Shared {
     /// those of an unlinked file that nothing holds any more.
     fn commit_frees(&self) -> bool {
         let freed = self.fs.read().stats().uncommitted_blocks;
-        let doomed = || {
-            let orphans = self.orphans.lock();
-            first_doomed(&orphans, &self.nodes.lock(), &self.dirty.lock(), 0).is_some()
-        };
-        freed > 0 || doomed()
+        freed > 0 || self.any_doomed()
+    }
+
+    /// Whether an unlinked file that nothing holds any more is yet to be
+    /// freed.
+    fn any_doomed(&self) -> bool {
+        let orphans = self.orphans.lock();
+        first_doomed(&orphans, &self.nodes.lock(), &self.dirty.lock(), 0).is_some()
     }
 
     /// Writes the blocks the log holds to their places when the log lacks
@@ -863,8 +866,18 @@ impl Shared {
     }
 
     /// Makes sure a change of names finds the few blocks it may need beside
-    /// those promised to pages, or fails with `ENOSPC`.
+    /// those promised to pages, or fails with `ENOSPC`. Beside the blocks kept
+    /// from the caller it only frees what it can: whether the change needs
+    /// any block, and finds one, shows when it runs.
     fn room_for_names(&self) -> Result<(), Errno> {
+        let promised = self.reserved.load(Ordering::Relaxed);
+        if self.fs.space().fits(promised + self.root_blocks) {
+            return Ok(());
+        }
+        match self.kept_from_caller() {
+            0 => {}
+            kept => self.free_doomed(promised + kept + NAME_CHANGE_BLOCKS)?,
+        }
         if self.fs.space().fits(self.reserved.load(Ordering::Relaxed)) {
             return Ok(());
         }
@@ -876,6 +889,21 @@ impl Shared {
             }
             self.after_commit(&stats, promised + NAME_CHANGE_BLOCKS)
         })
+    }
+
+    /// Commits if fewer than `needed` blocks are free, and it frees the
+    /// blocks of an unlinked file that nothing holds any more. Those freed
+    /// since the last commit count as free where blocks are kept from the
+    /// caller, so that for them there is no need to.
+    fn free_doomed(&self, needed: u64) -> Result<(), Errno> {
+        let helps = || self.fs.read().stats().free_blocks < needed && self.any_doomed();
+        if sched::may_wait() && helps() {
+            let _one = self.turn_to_commit();
+            if helps() {
+                self.commit_in_turn(None)?;
+            }
+        }
+        Ok(())
     }
 
     /// `None` if a commit may bring the free blocks up to `needed`, with
