@@ -7,7 +7,9 @@
 //! refills from and drains to the shared slab caches in batches.
 //!
 //! Slabs hold nothing but objects. What the heap has to know of one is in the
-//! `PageInfo` of its first page.
+//! `PageInfo` of its first page. An object in use has at its end the number of
+//! the account that pays for it, in 4 bytes that whoever asked for it does not
+//! know of.
 //!
 //! A whole block starts with one reference in its `PageInfo`, the heap's.
 //! Freeing it drops that reference, so a block someone else took a
@@ -122,22 +124,35 @@ impl KernelAllocator {
     /// One try at an allocation, without reclaiming for a slab.
     unsafe fn alloc_once(&self, layout: Layout) -> *mut u8 {
         match size_class(layout) {
-            Some(class) => cache::with_objects(class, |magazine| {
-                if let Some(object) = magazine.pop() {
-                    return object;
-                }
-                let mut heap = HEAP.lock();
-                for _ in 0..magazine.refill_count() {
-                    let object = heap.allocate(class);
-                    if object.is_null() {
-                        break;
+            Some(class) => cache::with_objects(class, |magazine, ahead| {
+                let object = magazine.pop().or_else(|| {
+                    let mut heap = HEAP.lock();
+                    for _ in 0..magazine.refill_count() {
+                        let object = heap.allocate(class);
+                        if object.is_null() {
+                            break;
+                        }
+                        magazine.push(object);
                     }
-                    magazine.push(object);
-                }
-                drop(heap);
-                magazine.pop().unwrap_or(null_mut())
+                    drop(heap);
+                    magazine.pop()
+                });
+                let Some(object) = object else {
+                    return null_mut();
+                };
+                let payer = memory::take_bytes(ahead, SIZE_CLASSES[class] as u32);
+                // SAFETY: the object is of the class and was free.
+                unsafe { hand_out(class, object, payer) };
+                object
             })
-            .unwrap_or_else(|| HEAP.lock().allocate(class)),
+            .unwrap_or_else(|| {
+                let object = HEAP.lock().allocate(class);
+                if !object.is_null() {
+                    // SAFETY: as above.
+                    unsafe { hand_out(class, object, 0) };
+                }
+                object
+            }),
             None => alloc_large(layout).map_or(null_mut(), VirtAddr::as_ptr),
         }
     }
@@ -157,24 +172,25 @@ unsafe impl GlobalAlloc for KernelAllocator {
                 object = unsafe { self.alloc_once(layout) };
             }
         }
-        #[cfg(feature = "check-heap")]
-        if let Some(class) = size_class(layout).filter(|_| !object.is_null()) {
-            // SAFETY: the object was free, and is the caller's from here on.
-            unsafe { heap_check::take(object, SIZE_CLASSES[class]) };
-        }
         object
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         match size_class(layout) {
             Some(class) => {
+                let size = SIZE_CLASSES[class] as u32;
+                // SAFETY: the object is of the class and in use until here.
+                let payer = unsafe { payer_of(class, ptr).read() };
                 #[cfg(feature = "check-heap")]
                 // SAFETY: the object is the caller's to give away.
                 unsafe {
                     let start = address_of(slab_of(class, ptr), 0).addr();
                     heap_check::free(ptr, SIZE_CLASSES[class], ptr.addr() - start);
                 }
-                let cached = cache::with_objects(class, |magazine| {
+                let cached = cache::with_objects(class, |magazine, ahead| {
+                    if payer != 0 {
+                        memory::give_bytes(Some(ahead), payer, size);
+                    }
                     if !magazine.push(ptr) {
                         let mut heap = HEAP.lock();
                         magazine.drain_half(|object| unsafe { heap.free(class, object) });
@@ -183,6 +199,9 @@ unsafe impl GlobalAlloc for KernelAllocator {
                     }
                 });
                 if cached.is_none() {
+                    if payer != 0 {
+                        memory::give_bytes(None, payer, size);
+                    }
                     unsafe { HEAP.lock().free(class, ptr) }
                 }
             }
@@ -401,11 +420,38 @@ impl Cache {
     }
 }
 
+/// What an object has beside what was asked for: who pays for it.
+const PAYER: usize = size_of::<u32>();
+
+/// Where `object` of `class` keeps the number of the account that pays for
+/// it, or 0. It is of no meaning while the object is free.
+#[inline(always)]
+fn payer_of(class: usize, object: *mut u8) -> *mut u32 {
+    object.wrapping_add(SIZE_CLASSES[class] - PAYER).cast()
+}
+
+/// Makes `object` one in use that the account `payer` pays for.
+///
+/// # Safety
+///
+/// The object is of `class`, was free and is the caller's.
+#[inline(always)]
+unsafe fn hand_out(class: usize, object: *mut u8, payer: u32) {
+    // Before the number is there, which a free object does not have.
+    #[cfg(feature = "check-heap")]
+    // SAFETY: the caller's promise.
+    unsafe {
+        heap_check::take(object, SIZE_CLASSES[class]);
+    }
+    // SAFETY: as above.
+    unsafe { payer_of(class, object).write(payer) };
+}
+
 /// The class of objects that fit `layout`. Objects lie at multiples of their
 /// size from the start of a block, which is aligned to more than any asks for.
 #[inline]
 fn size_class(layout: Layout) -> Option<usize> {
-    let (size, align) = (layout.size(), layout.align());
+    let (size, align) = (layout.size() + PAYER, layout.align());
     if size.max(align) > LARGEST_CLASS {
         return None;
     }

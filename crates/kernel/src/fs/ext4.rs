@@ -79,7 +79,7 @@ use crate::{
         pages::{Lookup, Pages},
         Batch, BlockDevice, BlockFile, Bounce, Completion, Op, Submitted, SECTOR_SIZE,
     },
-    cgroup::memory::{self, Account},
+    cgroup::memory::{self, Account, ForAll},
     log,
     mm::{contents, Row},
     process,
@@ -333,7 +333,10 @@ mod mounted {
     use ext4::Filesystem;
 
     use super::{after, sequence_of, sequence_value, Source, NAME_CHANGE_BLOCKS};
-    use crate::sync::{ReadGuard, RwLock, WriteGuard};
+    use crate::{
+        cgroup::memory::ForAll,
+        sync::{ReadGuard, RwLock, WriteGuard},
+    };
 
     pub(super) struct Mounted {
         fs: RwLock<Filesystem<Source>>,
@@ -386,6 +389,7 @@ mod mounted {
             Writer {
                 mounted: self,
                 fs: self.fs.write(),
+                _for_all: ForAll::begin(),
             }
         }
 
@@ -417,6 +421,9 @@ mod mounted {
     pub(super) struct Writer<'a> {
         mounted: &'a Mounted,
         fs: WriteGuard<'a, Filesystem<Source>>,
+        /// What a transaction has is the filesystem's, not of whoever adds to
+        /// it.
+        _for_all: ForAll,
     }
 
     impl Writer<'_> {
@@ -1919,6 +1926,7 @@ pub fn mount_with(
     // stays on the stack under the other: mounting runs on a task's small
     // kernel stack, and replaying the journal and freeing orphans go deep.
     let claim = BlockFile::open(device, true)?;
+    let _for_all = ForAll::begin();
     let fs = open(&claim.device, read_only, options.noload)?;
     start(fs, claim, source, read_only, options)
 }
@@ -2806,6 +2814,7 @@ impl Node {
     /// more, so it is taken to be the running one.
     fn insert(shared: &Arc<Shared>, fs: &Filesystem<Source>, raw: ext4::Inode) -> Arc<Node> {
         let sequence = sequence_value(fs.running_sequence());
+        let _for_all = ForAll::begin();
         let mut nodes = shared.nodes.lock();
         if let Some(node) = nodes.get(&raw.ino) {
             return node.clone();
@@ -2859,6 +2868,7 @@ impl Node {
     /// Keeps what `name` stands for, for a caller that holds the lock of the
     /// filesystem.
     fn name(&self, name: &[u8], ino: Option<u32>) {
+        let _for_all = ForAll::begin();
         let mut names = self.names.lock();
         if let Some(entry) = names.get_mut(name) {
             *entry = ino;
