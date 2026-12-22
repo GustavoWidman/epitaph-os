@@ -40,6 +40,7 @@ pub(super) const TESTS: &[Test] = &[
     ("trims", trims),
     ("trims_among_writers", trims_among_writers),
     ("failed_write", failed_write),
+    ("lost_growth", lost_growth),
     ("bad_data", bad_data),
     ("short_of_memory", cairn_short_of_memory),
 ];
@@ -859,6 +860,66 @@ fn failed_write() -> TestResult {
         contents(&mut volume, &[b"good"])? == data,
         "a lost write damaged another file",
     )
+}
+
+/// Files that grew by data the disk refuses keep their new length, and what
+/// was lost reads as written, as zeros or not at all. Each one who had them
+/// open hears of it from `fsync`. The disk has the files as they were.
+fn lost_growth() -> TestResult {
+    let (fs, disk) = mount(empty()?)?;
+    let root = fs.root();
+    let (large, small) = (pattern(1, 70 * PAGE_SIZE), pattern(2, 5 * PAGE_SIZE));
+    // The disk fails the write of the first. By the second the volume takes
+    // none any more.
+    let files = [(b"large", &large, 3 * PAGE_SIZE), (b"small", &small, 100)];
+    let mut grown = Vec::new();
+    for (name, data, old) in files {
+        let grows = file(&root, name, &data[..old])?;
+        grown.push((grows.clone(), [grows.told(), grows.told()], data, old));
+    }
+    fs.sync().map_err(|_| "sync failed")?;
+    for (file, _, data, old) in &grown {
+        file.write_at(WriteAt::End, &data[*old..])
+            .map_err(|_| "a write that grows a file failed")?;
+    }
+    disk.fails_writes.store(true, Ordering::Relaxed);
+    for (file, told, ..) in &grown {
+        for told in told {
+            check(
+                file.fsync_told(false, told) == Err(Errno::EIO),
+                "one who had the file open did not hear of the loss",
+            )?;
+        }
+    }
+    disk.fails_writes.store(false, Ordering::Relaxed);
+    crate::fs::caches::reclaim(usize::MAX);
+    let mut back = vec![0; PAGE_SIZE];
+    for (file, _, data, old) in &grown {
+        check(
+            file.metadata().size == data.len() as u64,
+            "a file lost its length with its data",
+        )?;
+        for (index, page) in data.chunks(PAGE_SIZE).enumerate() {
+            let at = index * PAGE_SIZE;
+            let kept = old.saturating_sub(at).min(PAGE_SIZE);
+            let read = file.read_at(at as u64, &mut back);
+            check(
+                read == Err(Errno::EIO) && kept == 0
+                    || read == Ok(PAGE_SIZE)
+                        && back[..kept] == page[..kept]
+                        && (back[kept..] == page[kept..] || back[kept..].iter().all(|&b| b == 0)),
+                "a file reads as nobody wrote it",
+            )?;
+        }
+    }
+    let mut volume = open(disk.durable.lock().clone())?;
+    for (name, data, old) in files {
+        check(
+            contents(&mut volume, &[name])? == data[..old],
+            "a write that failed changed what was durable",
+        )?;
+    }
+    Ok(())
 }
 
 /// Data that went bad on the disk is an error, not what the file has, and
