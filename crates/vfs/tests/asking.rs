@@ -199,6 +199,21 @@ impl Inode for View {
         Ok(how.len())
     }
 
+    fn direct_alignment(&self) -> Option<u64> {
+        Some(1)
+    }
+
+    /// In two pieces.
+    fn read_direct(
+        &self,
+        _offset: u64,
+        _len: usize,
+        sink: &mut dyn FnMut(&[u8]) -> Result<usize>,
+    ) -> Result<usize> {
+        let (start, end) = self.how.as_bytes().split_at(2);
+        Ok(sink(start)? + sink(end)?)
+    }
+
     fn write_at(&self, _at: WriteAt, buf: &[u8]) -> Result<(usize, u64)> {
         Ok((buf.len(), buf.len() as u64))
     }
@@ -350,6 +365,16 @@ fn nobody_hears_of_a_file_that_was_not_opened() {
     assert_eq!(file.run().err(), Some(Errno::ETXTBSY));
     let _ = world.files.close(fd);
     file.run().unwrap();
+}
+
+#[test]
+fn a_direct_read_can_come_in_pieces() {
+    let (world, _) = world();
+    let flags = RDONLY | OpenFlags::O_DIRECT;
+    let fd = world.open("/far/file", flags, 0).unwrap();
+    let mut buf = [0; 16];
+    assert_eq!(world.file(fd).read(&mut buf), Ok(6));
+    assert_eq!(&buf[..8], b"opened\0\0");
 }
 
 #[test]
