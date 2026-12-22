@@ -2,6 +2,7 @@
 //! answers, who may ask for what, what children get, and what `/proc` shows.
 
 use std::fs;
+use std::time::Duration;
 
 use cases::identity::{
     become_user, become_user_with, cap, expect, isolated, must, CAP_CHOWN, CAP_KILL, CAP_SYS_NICE,
@@ -449,12 +450,29 @@ fn io_priorities() {
     must(set_io(WHO_PROCESS, 0, io(3, 0)), "the idle class");
 }
 
+/// A thread of `SCHED_IDLE` goes on under each nice value that it changes to
+/// while it runs, which it still has once it is an ordinary one.
+fn nice_while_idle() {
+    must(set(0, IDLE, 0), "sched_setscheduler");
+    for nice in [19, -20, 5, 0] {
+        // Between the sleeps it comes to the CPU as nice as it was.
+        std::thread::sleep(Duration::from_millis(1));
+        must(set_nice(nice), "setpriority");
+        std::thread::sleep(Duration::from_millis(1));
+        expect(shown()[1], nice.into(), "the nice value");
+    }
+    must(set_nice(7), "setpriority");
+    must(set(0, OTHER, 0), "sched_setscheduler");
+    expect(shown(), [27, 7, 0, 0], "an ordinary one again");
+}
+
 fn main() {
     priorities();
     let parts = [
         policies,
         turns,
         attributes,
+        nice_while_idle,
         inheritance,
         timer_slack,
         rights,

@@ -331,7 +331,7 @@ pub fn set_scheduling(
     let new = change(old)?;
     let turns = |scheduling: Scheduling| scheduling.policy == Policy::RoundRobin;
     let shares = |scheduling: Scheduling| cgroup::cpu::shares(scheduling.nice.into());
-    let weighs = new.rank() == Rank::ORDINARY && shares(new) != shares(old);
+    let weighs = !new.rank().is_realtime() && shares(new) != shares(old);
     if (new.rank(), turns(new)) == (old.rank(), turns(old)) && !weighs {
         task.store_scheduling(new);
         return Ok(());
