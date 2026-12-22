@@ -10,7 +10,7 @@
 
 // The `TrapFrame` of an entry from EL0: x0 to x30, sp, pc, pstate, then
 // orig_x0 and a spare word that keep it 16-byte aligned.
-.set EL0_FRAME_SIZE, 288
+.set EL0_FRAME_SIZE, 304
 
 .macro save_exception_registers first, second, third
     mrs \first, ESR_EL1

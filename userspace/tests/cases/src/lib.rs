@@ -8,6 +8,7 @@ pub mod append_only;
 pub mod bench;
 pub mod corefile;
 pub mod cputime;
+pub mod faults;
 pub mod filter;
 pub mod fresh_code;
 pub mod gap;

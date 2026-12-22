@@ -15,8 +15,10 @@ use super::{
 /// Protected mode with paging, in which writes of the kernel fault on read-only
 /// pages too (`WP`). `ET` is one on every CPU. An x87 error is an exception
 /// (`NE`), and so is an x87 instruction while `TS` is set (`MP`), which it is
-/// not. `AM` stays clear: no access of a program faults for its alignment.
-const CR0: u64 = 1 << 0 | 1 << 1 | 1 << 4 | 1 << 5 | 1 << 16 | 1 << 31;
+/// not. With `AM` a program that sets `RFLAGS.AC` gets an exception for an
+/// access that is not aligned. The kernel never does.
+const CR0: u64 = 1 << 0 | 1 << 1 | 1 << 4 | 1 << 5 | 1 << 16 | CR0_AM | 1 << 31;
+const CR0_AM: u64 = 1 << 18;
 
 const CR4_PAE: u64 = 1 << 5;
 /// Machine checks are exceptions. It stays as it was: some hypervisors refuse a
@@ -100,8 +102,9 @@ pub(super) fn init_cpu() {
 }
 
 /// Turns on what a firmware may leave on and no program may have, or that
-/// changes what the kernel's own instructions do: `CR0.AM`; `CR4.TSD`,
-/// `CR4.PCE`, `CR4.FSGSBASE` and `CR4.UMIP`; and `EFER.FFXSR`.
+/// changes what the kernel's own instructions do: `CR4.TSD`, `CR4.PCE`,
+/// `CR4.FSGSBASE` and `CR4.UMIP`; and `EFER.FFXSR`. Turns `CR0.AM` off, which
+/// programs count on.
 #[cfg(feature = "ktest")]
 fn leave_on() {
     const CPUID_FSGSBASE: u32 = 1 << 0;
@@ -118,7 +121,7 @@ fn leave_on() {
     }
     // SAFETY: the bits only concern programs, and none runs yet.
     unsafe {
-        write_cr0(read_cr0() | 1 << 18);
+        write_cr0(read_cr0() & !CR0_AM);
         write_cr4(cr4);
     }
     if __cpuid(0x8000_0001).edx & CPUID_FFXSR != 0 {
