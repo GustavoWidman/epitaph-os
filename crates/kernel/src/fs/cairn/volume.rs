@@ -5,7 +5,7 @@
 
 use core::{
     ops::{Deref, DerefMut},
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 use cairn::{Promise, Volume};
@@ -25,6 +25,8 @@ pub(super) struct Shelf {
     volume: RwLock<Volume<Disk>>,
     available: AtomicU64,
     held: AtomicUsize,
+    /// Whether the volume takes no more changes.
+    failed: AtomicBool,
     /// The room promised to dirty pages that have no blocks yet, so that a
     /// write that would not find it at writeback fails at once with `ENOSPC`.
     /// It grows only while somebody has the volume to read.
@@ -36,6 +38,7 @@ impl Shelf {
         Self {
             available: AtomicU64::new(volume.usage().available as u64),
             held: AtomicUsize::new(volume.held()),
+            failed: AtomicBool::new(volume.has_failed()),
             volume: RwLock::new(volume),
             promised: SpinLock::new(Promise::default()),
         }
@@ -86,6 +89,11 @@ impl Shelf {
         self.available.load(Ordering::Acquire)
     }
 
+    /// Whether the volume takes no more changes until it is mounted anew.
+    pub(super) fn has_failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
     /// Whether the volume holds more in memory than a sixty-fourth of it.
     pub(super) fn holds_much(&self) -> bool {
         let share = (mm::stats().total_bytes / 64) as usize;
@@ -117,6 +125,9 @@ impl Drop for Writer<'_> {
         let available = self.volume.usage().available as u64;
         self.shelf.available.store(available, Ordering::Release);
         self.shelf.held.store(self.volume.held(), Ordering::Release);
+        if self.volume.has_failed() {
+            self.shelf.failed.store(true, Ordering::Release);
+        }
     }
 }
 

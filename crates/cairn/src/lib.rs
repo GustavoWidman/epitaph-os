@@ -548,6 +548,12 @@ impl<D: Device> Volume<D> {
         self.generation
     }
 
+    /// Whether a change failed halfway, after which the volume takes no more
+    /// until it is mounted anew.
+    pub fn has_failed(&self) -> bool {
+        self.failed
+    }
+
     /// Whether the last checkpoint has every change.
     pub fn is_saved(&self) -> bool {
         self.used == 0 && self.pending.items.is_empty()
