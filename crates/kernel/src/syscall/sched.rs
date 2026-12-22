@@ -329,7 +329,8 @@ const PRIO_PGRP: u32 = 1;
 const PRIO_USER: u32 = 2;
 
 /// The threads `getpriority` and `setpriority` are about: one, or those of
-/// a process group or a user. The caller's for a `who` of 0.
+/// a process group or a user, of whom only the processes that the caller has
+/// numbers for count. The caller's for a `who` of 0.
 fn threads(which: u32, who: i32) -> Result<Vec<Arc<Task>>> {
     let mut found = Vec::new();
     let mut add = |process: &Arc<Process>| {
@@ -356,8 +357,10 @@ fn threads(which: u32, who: i32) -> Result<Vec<Arc<Task>>> {
                     .global_uid(uid as u32)
                     .ok_or(Errno::ESRCH)?,
             };
+            let caller = current();
+            let ns = caller.process().pid_ns();
             process::for_each(|process| {
-                if process.cred().uid == uid {
+                if process.cred().uid == uid && process.identity().shown(ns) != 0 {
                     add(process);
                 }
             });
