@@ -16,6 +16,7 @@ use cases::identity::{become_user, expect, install, must, Identity};
 use cases::net::{PollFd, POLLERR};
 use cases::raw::{self, call, Sys, EEXIST, EINTR};
 use cases::sys;
+use cases::turns::is_epitaph;
 use cases::uring::{enter, register, setup, sqe, Op, Params, Ring, Sqe, Time};
 
 const ETIME: i32 = 62;
@@ -195,31 +196,35 @@ fn execs() {
 }
 
 /// Timeouts that run out again and again do not keep a process from its end,
-/// also while another that has the ring takes all that they say. They go on
-/// there without it.
+/// also while another that has the ring takes all that they say. Each runs out
+/// once more there without it, and is over.
 fn ends_amid_timeouts() {
+    const COUNT: usize = 32;
     let params = Params {
         cq_entries: 32_768,
         ..Params::flags(setup::CQSIZE)
     };
-    let ring = must(Ring::create(32, params), "make a ring");
-    let often = Time { sec: 0, nsec: 1 };
+    let ring = must(Ring::create(COUNT as u32, params), "make a ring");
+    // Linux does what is due until nothing is, before it looks at a signal.
+    let nsec = if is_epitaph() { 1 } else { 100_000 };
+    let often = Time { sec: 0, nsec };
     let again = Sqe::new(Op::TIMEOUT, 3).at(often.address(), 1);
     let again = again.op_flags(TIMEOUT_MULTISHOT);
     // More run out while it does what is to be done for one.
     let child = sys::spawn(|| {
-        ring.start(&[again; 32]);
+        ring.start(&[again; COUNT]);
         0
     });
     let start = Instant::now();
-    let mut taken = 0;
+    let (mut taken, mut over) = (0, 0);
     let mut status = 0;
     // SAFETY: `status` is a valid out pointer.
     while unsafe { sys::waitpid(child, &mut status, sys::WNOHANG) } == 0 {
-        if ring.peek().is_none() {
+        let Some(end) = ring.peek() else {
             std::thread::yield_now();
             continue;
-        }
+        };
+        over += usize::from(!end.has_more());
         taken += 1;
         if taken == 1000 {
             // SAFETY: the child is not waited for yet.
@@ -228,14 +233,17 @@ fn ends_amid_timeouts() {
         let is_late = start.elapsed() > Duration::from_secs(5);
         expect(is_late, false, "it goes on after SIGKILL");
     }
-    for _ in 0..ring.ready() {
-        ring.peek();
+    let left = (0..ring.ready()).filter_map(|_| ring.peek());
+    over += left.filter(|end| !end.has_more()).count();
+    while over < COUNT {
+        let end = ring.wait();
+        expect(
+            (end.res, end.has_more()),
+            (-ETIME, false),
+            "a timeout of a process that is gone",
+        );
+        over += 1;
     }
-    expect(
-        ring.wait().res,
-        -ETIME,
-        "a timeout of a process that is gone",
-    );
 }
 
 /// Runs `submit` as another user in a child that then becomes the set-user-ID

@@ -449,6 +449,7 @@ impl Request {
             stage,
             is_prompt: false,
             is_echo: self.is_echo.load(Ordering::Relaxed),
+            is_orphan: self.is_orphan.load(Ordering::Relaxed),
             has_posted: Cell::new(false),
         };
         let action = &mut body.action;
@@ -698,7 +699,10 @@ impl Work for Request {
         match (&body.direct, by) {
             (Some(_), _) => self.finish_disk(body),
             (None, By::Owner) => self.go_on(body, None),
-            (None, _) if self.waits_for(Waits::Timer) => self.go_on(body, None),
+            (None, _) if self.waits_for(Waits::Timer) => {
+                self.is_orphan.store(true, Ordering::Relaxed);
+                self.go_on(body, None)
+            }
             // Without its thread nothing more can be done for it.
             (None, _) => self.end(body, Outcome::error(Errno::ECANCELED), by == By::Leaver),
         }
