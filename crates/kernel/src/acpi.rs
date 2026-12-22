@@ -1,8 +1,8 @@
 //! Reads the interrupt controller layout out of the ACPI MADT, the PCI
 //! configuration windows out of the MCFG, the power-off method and the
 //! general-purpose events out of the FADT, and QEMU's generation ID out of
-//! an SSDT. The firmware keeps its tables in RAM, so they are read through
-//! the direct map.
+//! an SSDT, and finds the table of the serial port. The firmware keeps its
+//! tables in RAM, so they are read through the direct map.
 
 use alloc::vec::Vec;
 
@@ -117,6 +117,13 @@ impl Madt {
         }
         madt
     }
+}
+
+/// The table that names the serial port of the firmware.
+#[cfg(target_arch = "aarch64")]
+pub fn serial_console(rsdp: u64) -> Option<&'static [u8]> {
+    let table = find_table(rsdp, b"SPCR").ok()?;
+    Some(table.slice(0, table.len))
 }
 
 /// One PCI segment's enhanced configuration window: the configuration

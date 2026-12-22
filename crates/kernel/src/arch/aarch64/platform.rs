@@ -14,7 +14,6 @@ impl Platform for Aarch64 {
         timer::disarm();
         gic::init(madt);
         serial::serial().enable_receive_interrupt();
-        gic::enable_uart_interrupt();
     }
 
     fn init_secondary_platform() {

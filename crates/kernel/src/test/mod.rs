@@ -73,6 +73,8 @@ const SUITES: &[(&str, &[Test])] = &[
     ("usb", usb::TESTS),
     ("hvc", hvc::test::TESTS),
     ("console", console::TESTS),
+    #[cfg(target_arch = "aarch64")]
+    ("aarch64", crate::arch::aarch64::test::TESTS),
 ];
 
 /// Set while the suite runs, for a panic or a fatal exception to report

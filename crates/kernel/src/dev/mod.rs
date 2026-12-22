@@ -7,6 +7,7 @@ pub(crate) mod rtc;
 use alloc::sync::Arc;
 
 use abi::OpenFlags;
+use spin::Once;
 use vfs::{AccessMode, Dev, DeviceUse, Errno, FileOps, FileType, Path, SpecialFiles};
 
 use crate::{
@@ -58,7 +59,7 @@ pub fn is_zero(file: &Path) -> bool {
     file.file_type() == FileType::CharDevice && file.metadata().rdev == ZERO
 }
 
-pub static NODES: [Node; 13] = [
+static NODES: [Node; 12] = [
     Node {
         name: b"loop-control",
         dev: crate::block::loop_device::CONTROL,
@@ -74,12 +75,6 @@ pub static NODES: [Node; 13] = [
     Node {
         name: b"console",
         dev: console::DEV,
-        perm: 0o600,
-        class: "tty",
-    },
-    Node {
-        name: console::NAMES.terminal.as_bytes(),
-        dev: console::SERIAL,
         perm: 0o600,
         class: "tty",
     },
@@ -138,6 +133,21 @@ pub static NODES: [Node; 13] = [
         class: "misc",
     },
 ];
+
+/// The nodes of the devices that are there on every machine, and that of the
+/// serial port, if there is one.
+pub fn nodes() -> impl Iterator<Item = &'static Node> {
+    static SERIAL: Once<Option<Node>> = Once::new();
+    let serial = SERIAL.call_once(|| {
+        Some(Node {
+            name: console::names()?.terminal.as_bytes(),
+            dev: console::serial()?,
+            perm: 0o600,
+            class: "tty",
+        })
+    });
+    NODES.iter().chain(serial)
+}
 
 /// Calls `piece` with sizes of at most a page that make up `len`, until it
 /// does less than it was asked, or a signal comes in. Returns what it did in
@@ -198,7 +208,7 @@ impl SpecialFiles for Devices {
             crate::kcov::DEV => Arc::new(crate::kcov::Kcov::default()),
             rtc::DEV => Arc::new(rtc::open()?),
             console::DEV => Arc::new(console::open()),
-            console::SERIAL => Arc::new(console::open_serial(flags)?),
+            dev if console::serial() == Some(dev) => Arc::new(console::open_serial(flags)?),
             hvc::DEV => Arc::new(hvc::open(flags)?),
             Dev {
                 major: 4,

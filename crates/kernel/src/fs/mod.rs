@@ -187,7 +187,7 @@ fn mount_devfs(vfs: &Vfs, host: Arc<dyn Host>) -> vfs::Result<()> {
         .call_once(|| Tmpfs::named("devtmpfs", DEVFS_DEV, host, 0o755))
         .clone();
     let root = devfs.root();
-    for node in &dev::NODES {
+    for node in dev::nodes() {
         let parts = node.name.iter().position(|&byte| byte == b'/');
         let (dir, name) = match parts.map(|at| node.name.split_at(at)) {
             Some((dir, name)) => {
@@ -232,7 +232,7 @@ fn char_location(device: &crate::device::Device, create: bool) -> Option<(Arc<dy
     use crate::device::What;
     let is_dynamic = match device.what {
         What::Input(_) | What::Clock | What::Usb(_) | What::Virtual(_) | What::Vcs(_) => true,
-        What::Node(node) => dev::NODES.iter().all(|fixed| fixed.dev != node.dev),
+        What::Node(node) => dev::nodes().all(|fixed| fixed.dev != node.dev),
         _ => false,
     };
     if !is_dynamic {

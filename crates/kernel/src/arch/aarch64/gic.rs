@@ -2,13 +2,14 @@
 //! CPU interface.
 //!
 //! INTIDs: 0 the reschedule IPI (an SGI), 27 the EL1 virtual timer (a
-//! PPI), 33 the PL011 on QEMU `virt` (SPI 1). Device MSIs are LPIs, 8192 and
-//! up (see `its`), or where there is no ITS other SPIs (see `gicv2m`).
+//! PPI), and the SPI of the serial port that ACPI names. Device MSIs are LPIs,
+//! 8192 and up (see `its`), or where there is no ITS other SPIs (see
+//! `gicv2m`).
 
 use alloc::vec::Vec;
 use core::{
     arch::asm,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
 };
 
 use super::{gicv2m, its, timer, uaccess::KernelFrame};
@@ -22,7 +23,6 @@ use crate::{
 
 pub(super) const VIRTUAL_TIMER_INTID: u32 = 27;
 const KICK_INTID: u32 = 0;
-const UART_INTID: u32 = 33;
 const PRIORITY: u8 = 0xa0;
 /// INTIDs 1020 to 1023 are special: no interrupt to handle.
 const SPECIAL_INTIDS: core::ops::Range<u32> = 1020..1024;
@@ -57,6 +57,8 @@ const GICR_CTLR_RWP: u32 = 1 << 3;
 const GICR_IPRIORITYR: usize = GICR_FRAME + 0x0400;
 
 static DISTRIBUTOR: AtomicUsize = AtomicUsize::new(0);
+/// The INTID of the serial port, or 0, which is none of a device.
+static CONSOLE_INTID: AtomicU32 = AtomicU32::new(0);
 /// The MADT's redistributor ranges, mapped whole once for every CPU to
 /// find its own in: virtual address, physical address and length.
 static REDISTRIBUTORS: IrqSpinLock<Vec<(usize, u64, usize)>> = IrqSpinLock::new(Vec::new());
@@ -127,9 +129,10 @@ pub(super) enum Trigger {
     Edge,
 }
 
-/// Routes the UART's SPI to this CPU.
-pub(super) fn enable_uart_interrupt() {
-    enable_spi(UART_INTID, affinity(), Trigger::Level);
+/// Routes the SPI `intid` of the serial port to this CPU.
+pub(super) fn enable_console_interrupt(intid: u32) {
+    CONSOLE_INTID.store(intid, Ordering::Relaxed);
+    enable_spi(intid, affinity(), Trigger::Level);
 }
 
 /// Routes the SPI `intid` to the CPU with MPIDR affinity `affinity`, and lets
@@ -274,13 +277,13 @@ pub(super) fn handle_irq(user: bool) {
             crate::irq::count::timer();
             crate::sched::on_timer_interrupt(user);
         }
-        UART_INTID => crate::console::on_interrupt(),
         KICK_INTID => {
             // Ended first: the handler may kick back.
             end(intid);
             crate::smp::on_kick();
             return;
         }
+        _ if intid == CONSOLE_INTID.load(Ordering::Relaxed) => crate::console::on_interrupt(),
         its::FIRST_LPI.. => crate::irq::dispatch((intid - its::FIRST_LPI) as usize),
         _ => {
             if let Some(slot) = gicv2m::slot(intid) {

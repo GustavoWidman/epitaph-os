@@ -18,15 +18,24 @@ use crate::{
 
 /// `/dev/console`
 pub const DEV: Dev = Dev::new(5, 1);
-pub const NAMES: SerialNames = CurrentArch::SERIAL;
+
+/// What the serial port is called, unless the machine has none.
+pub fn names() -> Option<&'static SerialNames> {
+    CurrentArch::serial().names()
+}
+
 /// The serial port's terminal.
-pub const SERIAL: Dev = Dev::new(NAMES.number.0, NAMES.number.1);
+pub fn serial() -> Option<Dev> {
+    names().map(|names| Dev::new(names.number.0, names.number.1))
+}
 
 static CONSOLE: Once<Arc<Terminal>> = Once::new();
 
 /// Sets up the line discipline. Runs before the receive interrupt is on.
 pub fn init() {
-    CONSOLE.call_once(|| Arc::new(Terminal::new(SERIAL, Line::Serial, Tty::serial())));
+    // Without a port, the terminal takes all output and has no input.
+    let dev = serial().unwrap_or(DEV);
+    CONSOLE.call_once(|| Arc::new(Terminal::new(dev, Line::Serial, Tty::serial())));
 }
 
 fn terminal() -> &'static Arc<Terminal> {
@@ -122,15 +131,16 @@ impl Device {
         match name {
             "tty0" => Some(Device::Screen),
             hvc::NAME => Some(Device::Host),
-            _ => (name == NAMES.terminal).then_some(Device::Serial),
+            _ => (names()?.terminal == name).then_some(Device::Serial),
         }
     }
 
-    fn name(self) -> &'static str {
+    /// None for the serial port of a machine without one.
+    fn name(self) -> Option<&'static str> {
         match self {
-            Device::Serial => NAMES.terminal,
-            Device::Screen => "tty0",
-            Device::Host => hvc::NAME,
+            Device::Serial => names().map(|names| names.terminal),
+            Device::Screen => Some("tty0"),
+            Device::Host => Some(hvc::NAME),
         }
     }
 }
@@ -211,7 +221,10 @@ fn selected() -> Arc<Terminal> {
 
 /// Enabled consoles in command line order, preferred console last.
 pub(crate) fn active() -> String {
-    let names: Vec<&str> = devices().map(Device::name).collect();
+    let names: Vec<&str> = devices().filter_map(Device::name).collect();
+    if names.is_empty() {
+        return String::new();
+    }
     names.join(" ") + "\n"
 }
 
@@ -219,13 +232,13 @@ pub(crate) fn active() -> String {
 pub(crate) fn consoles() -> String {
     use core::fmt::Write;
     let mut out = String::new();
-    for (index, device) in devices().rev().enumerate() {
+    let named = devices().filter_map(|device| Some((device, device.name()?)));
+    for (index, (device, name)) in named.rev().enumerate() {
         let (ops, dev) = match device {
-            Device::Serial => ("-W-", SERIAL),
+            Device::Serial => ("-W-", terminal().dev),
             Device::Screen => ("-WU", Dev::new(4, super::vt::active())),
             Device::Host => ("-W-", hvc::DEV),
         };
-        let name = device.name();
         let preferred = if index == 0 { 'C' } else { ' ' };
         let _ = writeln!(
             out,
