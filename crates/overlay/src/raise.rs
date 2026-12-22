@@ -8,6 +8,7 @@
 
 use alloc::vec::Vec;
 
+use abi::OpenFlags;
 use vfs::{
     Access, AclKind, Acls, Errno, FileType, Host, Inode, Metadata, NewNode, NodeKind, RenameMode,
     Result, SetAttr, TimeSet, WriteAt,
@@ -319,6 +320,11 @@ impl Shared {
 /// Copies the first `size` bytes of a file, but for its holes. `EINTR` once
 /// the caller is killed: a file may take minutes, and others wait for it.
 fn copy_data(host: &dyn Host, from: &dyn Inode, to: &dyn Inode, size: u64) -> Result<()> {
+    // One opening for all of it, where somebody hears of those.
+    let source = from.open_view(OpenFlags::O_RDONLY)?;
+    let from = source.as_deref().unwrap_or(from);
+    let target = to.open_view(OpenFlags::O_WRONLY)?;
+    let to = target.as_deref().unwrap_or(to);
     let mut at = 0;
     while at < size {
         let Some(data) = from.next_data(at)? else {

@@ -712,7 +712,7 @@ impl OpenFile {
         let view = path.inode().open_view(flags).inspect_err(|_| {
             OpenFile::uncount(&path, access.writable(), writes);
         })?;
-        let backing = path.inode().backing();
+        let backing = view.as_ref().unwrap_or(path.inode()).backing();
         let mut file = OpenFile::new(Some(path), Io::Inode(access), flags);
         file.writes = writes;
         file.backing = backing;
@@ -728,7 +728,7 @@ impl OpenFile {
         flags: OpenFlags,
         view: Option<Arc<dyn Inode>>,
     ) -> Result<OpenFile> {
-        let backing = path.inode().backing();
+        let backing = view.as_ref().unwrap_or(path.inode()).backing();
         let mut file = OpenFile::counted(Some(path), Io::Inode(access), flags)?;
         file.backing = backing;
         file.view = view;

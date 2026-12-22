@@ -119,6 +119,11 @@ impl Shared {
         }
     }
 
+    /// Whether a layer asks somebody else, who hears whom that is for.
+    pub fn asks(&self) -> bool {
+        self.in_name_of.is_some()
+    }
+
     pub fn syncs(&self) -> bool {
         self.config.durable != Durable::Volatile
     }
