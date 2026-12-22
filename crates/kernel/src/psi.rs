@@ -67,7 +67,7 @@ fn sample() {
         // wake us, even if it has finished by the time we go to sleep.
         if due {
             clock.set(States::of(State::NonIdle));
-            clock.rearm();
+            source::rearm(clock);
             let here = percpu::this().id;
             let mut busy = false;
             for cpu in percpu::all() {
@@ -259,7 +259,7 @@ impl Monitor {
             data.next = 0;
         } else if poll {
             watch.set(states);
-            watch.rearm();
+            source::rearm(watch);
             let fast = data.fast.as_mut().expect("fast trigger");
             let held = fast.collect(|cpu| source::read(self.group.as_deref(), cpu, at));
             data.next = if held.intersects(states) {
@@ -400,7 +400,7 @@ impl FileOps for Opened {
             if self.monitor.enabled() {
                 let watch = self.monitor.watch();
                 watch.set(watch.states() | States::of(limit.state));
-                watch.rearm();
+                source::rearm(watch);
             }
             let fast = data
                 .fast

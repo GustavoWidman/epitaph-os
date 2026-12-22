@@ -65,8 +65,8 @@ impl<T> IrqSpinLock<T> {
 
     /// Comes after every holder that looked for what this CPU stored before
     /// this and missed it: waits until it let go, and sees what it changed.
-    /// A holder looks once it let go, with a load that acquires, and pays
-    /// nothing for the order.
+    /// A holder looks once it let go, with a load that acquires, or after a
+    /// barrier with the lock held, and pays nothing for the order.
     ///
     /// On x86_64 to take a lock is a barrier, so a holder that missed the
     /// store has the lock by the load here. On aarch64 a load that acquires
