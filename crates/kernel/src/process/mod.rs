@@ -346,11 +346,15 @@ pub fn for_each_mm(mut f: impl FnMut(&Arc<Mm>)) {
 /// Calls `f` on the filesystem context of every living thread, under the
 /// process table's lock.
 pub fn for_each_fs(mut f: impl FnMut(&FsContext)) {
+    // A thread that ends meanwhile leaves the last reference here, and what
+    // that keeps mounted may have to write to a disk as it goes.
+    let mut ended = Vec::new();
     for_each(|process| {
         process.with_threads(|threads| {
             for thread in threads.iter().filter_map(|task| task.user()) {
                 if let Some(fs) = thread.live_fs() {
                     f(&fs);
+                    ended.extend(Arc::into_inner(fs));
                 }
             }
         })
