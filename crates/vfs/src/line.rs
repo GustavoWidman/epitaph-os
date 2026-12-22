@@ -215,6 +215,28 @@ impl Watchers {
         }
     }
 
+    /// Wakes all that asked about one of `events`, those that share their work
+    /// too.
+    pub fn wake_all(&self, events: PollEvents) {
+        self.of(events)
+            .for_each(|watcher| watcher.clone().wake(events));
+    }
+
+    /// Wakes the next of those that share their work, after somebody heard of
+    /// `events` and left something for others: the first, or with `behind` the
+    /// first after that one, which goes on watching. Those before it went on
+    /// watching for the same reason, or look again.
+    pub fn pass_on(&self, behind: Option<&Arc<dyn Watcher>>, events: PollEvents) {
+        let mut entries = self.entries.iter().map(|(_, entry)| entry);
+        if let Some(behind) = behind {
+            entries.find(|entry| same_watcher(&entry.watcher, behind));
+        }
+        entries
+            .filter(|entry| entry.events.intersects(events))
+            .filter(|entry| entry.events.intersects(PollEvents::SHARED))
+            .find(|entry| entry.watcher.clone().wake_to_share(events));
+    }
+
     /// Wakes those that asked about one of `events`. Returns whether one of
     /// them goes on to see to it, as [`Watcher::wake_to_share`] says.
     pub fn wake_to_share(&self, events: PollEvents) -> bool {
