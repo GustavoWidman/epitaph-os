@@ -18,6 +18,7 @@ mod data;
 pub use data::Place;
 mod inode;
 pub use inode::{Inode, Kind, New, MAX_SIZE};
+mod leaf;
 mod names;
 mod pages;
 pub use names::Entry;
@@ -344,9 +345,8 @@ impl Promise {
     /// How much memory the items take that it becomes. A row can be a whole
     /// file that is an item, or else has an extent for each block at most.
     fn memory(self) -> usize {
-        let item = tree::ITEM_MEMORY + BLOCK / 4 * 5;
-        let extent = tree::ITEM_MEMORY + data::EXTENT_ITEM * 2;
-        let rows = self.rows.saturating_mul(item);
+        let extent = tree::memory(data::EXTENT_ITEM - tree::ITEM_HEADER);
+        let rows = self.rows.saturating_mul(tree::memory(BLOCK));
         rows.saturating_add(self.blocks.saturating_mul(extent))
     }
 
@@ -562,7 +562,7 @@ impl<D: Device> Volume<D> {
         fs.now = format.now;
         fs.disk.write(0, &[0; 3 * BLOCK])?;
         let root = New::of(Kind::Directory, 0o755).inode(1, 0, format.now);
-        fs.tree.set(Key(ROOT, INODE, 0), Some(root.encode()))?;
+        fs.tree.set(Key(ROOT, INODE, 0), Some(&root.encode()))?;
         fs.checkpoint()?;
         Ok(fs)
     }

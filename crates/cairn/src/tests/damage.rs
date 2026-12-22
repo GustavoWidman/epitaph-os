@@ -329,7 +329,7 @@ impl Builder {
             .tree
             .range(Key(id, EXTENT, 0), Key(id, EXTENT, u64::MAX))
         {
-            let mut slice = v.as_slice();
+            let mut slice = v;
             let block = u32le(&mut slice).unwrap();
             let _birth = u64le(&mut slice).unwrap();
             let count = (slice.len() / 4) as u32;

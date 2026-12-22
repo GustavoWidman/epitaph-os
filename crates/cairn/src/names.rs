@@ -80,7 +80,7 @@ impl<D: Device> Volume<D> {
     ) -> core::result::Result<Key, Option<Key>> {
         let last = Key(first.0, first.1, first.2 + SLOTS - 1);
         let mut free = Some(first);
-        for (&key, value) in self.tree.range(first, last) {
+        for (key, value) in self.tree.range(first, last) {
             if is(value) {
                 return Ok(key);
             }
@@ -129,17 +129,14 @@ impl<D: Device> Volume<D> {
         Ok(self
             .tree
             .range(low, high)
-            .map(|(&key, value)| entry(key, value)))
+            .map(|(key, value)| entry(key, value)))
     }
 
     /// The directories that an object is in, with its name there.
     pub fn names(&self, id: u64) -> impl Iterator<Item = Result<(u64, &[u8])>> {
         self.tree
             .range(Key(id, PARENT, 0), Key(id, PARENT, u64::MAX))
-            .map(|(_, v)| {
-                let mut v = v.as_slice();
-                Ok((u64le(&mut v)?, v))
-            })
+            .map(|(_, mut v)| Ok((u64le(&mut v)?, v)))
     }
 
     /// Makes a directory that everybody can read.
@@ -519,7 +516,7 @@ impl<D: Device> Volume<D> {
     }
 
     fn delete_object(&self, id: u64, changes: &mut Vec<Change>) -> Result<()> {
-        for (&key, value) in self.tree.range(Key(id, 0, 0), Key(id, u8::MAX, u64::MAX)) {
+        for (key, value) in self.tree.range(Key(id, 0, 0), Key(id, u8::MAX, u64::MAX)) {
             match key.1 {
                 NAME => return Err(Error::NotEmpty),
                 EXTENT => changes.push(data::Extent::parse(value)?.free(0)),
