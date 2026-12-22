@@ -27,8 +27,9 @@ static THREADS: Mutex<usize> = Mutex::new(0);
 pub(super) fn start() -> Result<(), Errno> {
     let mut threads = THREADS.lock();
     while *threads < cpus() {
-        let work = || loop {
-            READY.wait_until(|| QUEUE.lock().pop_front()).help();
+        let work = || {
+            let next = || READY.wait_until(|| QUEUE.lock().pop_front());
+            sched::serve(|| Some(next()), |work| work.help());
         };
         sched::spawn("kcryptd", work).map_err(|_| Errno::ENOMEM)?;
         *threads += 1;
