@@ -16,6 +16,7 @@ mod failure;
 mod firewall;
 mod leftovers;
 mod log;
+mod mains;
 mod networks;
 mod pam;
 mod paths;
@@ -131,6 +132,12 @@ enum Source {
         pid: Pid,
         pipe: OwnedFd,
     },
+    /// The main process of a unit that is the child of another.
+    Main {
+        unit: UnitId,
+        pid: Pid,
+        process: OwnedFd,
+    },
     /// `cgroup.events` and `memory.events` of a unit, which [`Cgroups`] owns.
     Group(UnitId),
     Paths(UnitId, Box<Paths>),
@@ -210,6 +217,8 @@ struct Init {
     /// What happened and the manager has not heard of yet.
     events: VecDeque<Event>,
     children: HashMap<Pid, UnitId>,
+    /// The main processes that are the children of others.
+    watched: HashMap<UnitId, mains::Watched>,
     /// Whether more children may have ended than were taken in.
     unreaped: bool,
     utmp: HashMap<Pid, [u8; 4]>,
@@ -365,6 +374,7 @@ impl Init {
             varlink: varlink::Varlink::default(),
             events: VecDeque::new(),
             children: HashMap::new(),
+            watched: HashMap::new(),
             unreaped: false,
             utmp: HashMap::new(),
             cgroups: Cgroups::default(),
@@ -581,6 +591,7 @@ impl Init {
             | Source::VarlinkListener(fd)
             | Source::JournalListener(fd)
             | Source::Control(fd)
+            | Source::Main { process: fd, .. }
             | Source::Executed { pipe: fd, .. } => (fd, libc::EPOLLIN),
             Source::Stream(stream) => (&stream.socket, libc::EPOLLIN),
             Source::BusPeer(peer) => (&peer.socket, peer.interest()),
@@ -709,7 +720,7 @@ impl Init {
             _ => None,
         };
         let boot = self.sysctl.is_some() && matches!(event, Event::Request { client: None, .. });
-        let mut actions = VecDeque::from(self.manager.handle(sys::clock(), event));
+        let mut actions = VecDeque::from(self.inform(event));
         // A custom boot target may leave sysctl out of its transaction.
         if boot {
             let scheduled = actions.iter().any(|action| match action {
@@ -739,7 +750,7 @@ impl Init {
         });
         while let Some(action) = actions.pop_front() {
             if let Some(answer) = self.perform(action, anchor) {
-                actions.extend(self.manager.handle(sys::clock(), answer));
+                actions.extend(self.inform(answer));
             }
         }
         if let Some(token) = asked {
@@ -952,6 +963,10 @@ impl Init {
                     self.events.push_back(Event::Executed { unit, pid });
                 }
             }
+            Source::Main { unit, pid, process } => {
+                keep = false;
+                self.main_ended(*unit, *pid, process);
+            }
             Source::Group(unit) => {
                 let unit = *unit;
                 // The last process may have ended just now.
@@ -1088,8 +1103,9 @@ impl Init {
             }
             // Without a unit it is an orphan, and the group of its unit
             // tells when it was the last.
-            if let Some(unit) = self.children.get(&pid) {
-                ended.push((pid, *unit, exit));
+            let unit = self.children.get(&pid).copied();
+            if let Some(unit) = unit.or_else(|| self.led_by(pid)) {
+                ended.push((pid, unit, exit));
             }
         }
         if ended.is_empty() {
@@ -1206,18 +1222,20 @@ impl Init {
         let (Some(unit), Some(name)) = (unit, name) else {
             return Some(time);
         };
-        let descriptors = message.descriptors;
+        let mut descriptors = message.descriptors;
         let mut message = Notification::parse(&text);
+        match mains::named(&message, &mut descriptors, &name, sender.uid) {
+            Ok(pid) => message.main_pid = pid,
+            Err(problem) => {
+                message.main_pid = None;
+                message.problem = Some(problem);
+            }
+        }
         if !descriptors.is_empty() {
             self.last_passed += 1;
             self.passed.insert(self.last_passed, descriptors);
             message.passed = Some(self.last_passed);
         }
-        // Only root gives a service a main process from elsewhere, which the
-        // manager would signal in its place.
-        message.main_pid = message
-            .main_pid
-            .filter(|main| sender.uid == 0 || cgroups::unit_of(*main).as_ref() == Some(&name));
         self.events
             .push_back(Event::Notified { unit, pid, message });
         Some(time)

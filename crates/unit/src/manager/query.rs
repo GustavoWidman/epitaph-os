@@ -71,6 +71,13 @@ impl<F: Files> Manager<F> {
         self.active(unit)
     }
 
+    pub fn main_pid(&self, unit: UnitId) -> Option<Pid> {
+        match &self.units.get(unit)?.state {
+            State::Service(service) => service.main,
+            _ => None,
+        }
+    }
+
     /// The unit whose main or control process `pid` is.
     pub fn owner(&self, pid: Pid) -> Option<UnitId> {
         let (unit, _) = self.units.iter().find(|(_, entry)| match &entry.state {

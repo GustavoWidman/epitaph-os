@@ -349,6 +349,8 @@ pub struct Notification {
     pub stopping: bool,
     pub status: Option<String>,
     pub main_pid: Option<Pid>,
+    /// `MAINPIDFD=1`: the descriptor with it is the main process.
+    pub main_pidfd: bool,
     pub watchdog: bool,
     /// `WATCHDOG=trigger`: the service found itself broken.
     pub watchdog_trigger: bool,
@@ -360,6 +362,8 @@ pub struct Notification {
     pub store: Option<Store>,
     /// The descriptors that came with it, by a number of the supervisor's.
     pub passed: Option<u64>,
+    /// What the supervisor finds wrong with it.
+    pub problem: Option<String>,
 }
 
 /// A request about stored descriptors, with the name they go by.
@@ -384,6 +388,7 @@ impl Notification {
                 // No service runs in the manager, and less than that names
                 // groups of processes.
                 "MAINPID" => message.main_pid = value.parse().ok().filter(|pid| *pid > 1),
+                "MAINPIDFD" => message.main_pidfd |= value == "1",
                 "WATCHDOG" => {
                     message.watchdog |= value == "1";
                     message.watchdog_trigger |= value == "trigger";
@@ -519,6 +524,12 @@ pub enum Event {
         /// Whether the kernel ended it because its group ran out of memory.
         starved: bool,
     },
+    /// A main process that is a child of somebody else ended, which leaves
+    /// no exit status. [`Event::Empty`] follows if it was the last.
+    Vanished {
+        unit: UnitId,
+        pid: Pid,
+    },
     /// The kernel ended a process of a unit for lack of memory, and not one
     /// that the manager started.
     Starved {
@@ -604,6 +615,7 @@ impl Event {
             | Event::Spawned { unit, .. }
             | Event::Executed { unit, .. }
             | Event::Exited { unit, .. }
+            | Event::Vanished { unit, .. }
             | Event::Starved { unit }
             | Event::Empty { unit }
             | Event::Signalled { unit, .. }
@@ -980,6 +992,7 @@ impl<F: Files> Manager<F> {
                 conditions,
                 asserts,
             } => self.checked(unit, conditions, asserts),
+            Event::Vanished { unit, pid } => self.service_vanished(unit, pid),
             Event::Notified { unit, pid, message } => self.service_notified(unit, pid, &message),
             Event::Listening { unit, result } => self.socket_listening(unit, result),
             Event::Ready { unit } => self.socket_ready(unit),

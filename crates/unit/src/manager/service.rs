@@ -932,6 +932,34 @@ impl<F: Files> Manager<F> {
         } else if state.control == Some(pid) {
             self.service_state_mut(unit).control = None;
             self.control_exited(unit, exit, starved);
+        } else if state.main.is_none() && state.control.is_none() && state.phase.is_stopping() {
+            // It counted as somebody left to wait for, maybe after the group
+            // had told that it was empty. Zero only asks who is left now.
+            self.signal(unit, Whom::All, 0, Vec::new());
+        }
+    }
+
+    /// The main process, which was another's child, is gone, and nobody says
+    /// how it ended. What runs on in the service may still be cleaning up
+    /// after it, so its end is that of the last process.
+    pub(super) fn service_vanished(&mut self, unit: UnitId, pid: Pid) {
+        let now = self.clock.monotonic;
+        let State::Service(state) = &mut self.units[unit].state else {
+            return;
+        };
+        if state.main != Some(pid) {
+            return;
+        }
+        state.main = None;
+        state.last_main = Some(pid);
+        state.main_exited = now;
+        let alone = state.control.is_none();
+        match state.phase {
+            Phase::StopWatchdog | Phase::StopSigterm | Phase::StopSigkill if alone => {
+                self.enter_stop_post(unit, Outcome::Success);
+            }
+            Phase::FinalSigterm | Phase::FinalSigkill => self.settle(unit),
+            _ => {}
         }
     }
 
@@ -1174,8 +1202,14 @@ impl<F: Files> Manager<F> {
             Phase::Start if self.service(unit).kind == Type::Forking => {
                 // Waiting for the PID file's answer.
             }
-            Phase::Running => {
-                // A daemon whose main process nobody knew.
+            Phase::Start
+                if matches!(self.service(unit).kind, Type::Notify | Type::NotifyReload) =>
+            {
+                // Nobody is left to say that it is ready.
+                self.enter_stop_post(unit, Outcome::Protocol);
+            }
+            Phase::Running | Phase::ReloadSignal | Phase::ReloadNotify => {
+                // A daemon whose main process nobody knew, or nobody reaped.
                 let state = self.service_state_mut(unit);
                 state.main_exit.get_or_insert(Exit::SUCCESS);
                 self.enter_running(unit, Outcome::Success);
@@ -1249,20 +1283,31 @@ impl<F: Files> Manager<F> {
             self.complain(unit, text);
             return;
         }
+        if let Some(problem) = &message.problem {
+            self.complain(unit, problem.clone());
+        }
         let now = self.clock.monotonic;
         let kind = self.service(unit).kind;
         let notifies = matches!(kind, Type::Notify | Type::NotifyReload);
         let state = self.service_state_mut(unit);
         if let Some(main) = message.main_pid {
-            if matches!(
+            let takes_it = matches!(
                 state.phase,
-                Phase::Start | Phase::StartPost | Phase::Running | Phase::Stop
-            ) || state.phase == Phase::ReloadSignal
-                || state.phase == Phase::ReloadNotify
-                || state.phase == Phase::Reload
-            {
+                Phase::Start
+                    | Phase::StartPost
+                    | Phase::Running
+                    | Phase::Reload
+                    | Phase::ReloadSignal
+                    | Phase::ReloadNotify
+                    | Phase::Stop
+                    | Phase::StopSigterm
+            );
+            // The end of a control process means something else.
+            if takes_it && state.main != Some(main) && state.control != Some(main) {
                 state.main = Some(main);
+                state.main_started = now;
                 state.main_exit = None;
+                state.main_exited = 0;
             }
         }
         if let Some(status) = &message.status {
