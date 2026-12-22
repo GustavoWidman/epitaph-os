@@ -642,8 +642,12 @@ pub struct Controls {
     pub exception: IrqSpinLock<Option<Exception>>,
 }
 
-/// The bits of [`Thread::persona`] that do something.
+/// The parts of [`Thread::persona`] that do something.
 pub mod persona {
+    /// The bits that name an execution domain, a number and not flags.
+    const DOMAIN: u32 = 0xff;
+    /// The domain of 32-bit programs: `uname` tells their machine.
+    const LINUX32: u32 = 8;
     /// `uname` tells a release that starts with 2.6.
     pub const UNAME26: u32 = 0x0002_0000;
     /// `execve` puts every part of a program at the same addresses each
@@ -655,6 +659,11 @@ pub mod persona {
     /// started it: whatever moves its memory. The others are
     /// `MMAP_PAGE_ZERO`, `ADDR_COMPAT_LAYOUT` and `READ_IMPLIES_EXEC`.
     pub const UNTRUSTED: u32 = ADDR_NO_RANDOMIZE | 0x0010_0000 | 0x0020_0000 | 0x0040_0000;
+
+    /// Whether `persona` is of the domain of 32-bit programs.
+    pub fn is_linux32(persona: u32) -> bool {
+        persona & DOMAIN == LINUX32
+    }
 }
 
 impl Process {
@@ -1713,6 +1722,11 @@ impl Thread {
     /// Whether `personality` set `flag`, one of [`persona`].
     pub fn has_persona(&self, flag: u32) -> bool {
         self.persona.load(Ordering::Relaxed) & flag != 0
+    }
+
+    /// Whether `personality` set the domain of 32-bit programs.
+    pub fn is_linux32(&self) -> bool {
+        persona::is_linux32(self.persona.load(Ordering::Relaxed))
     }
 
     fn new(

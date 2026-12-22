@@ -37,12 +37,15 @@ fn release_26() -> String {
 }
 
 pub fn uname(personality: Personality, buf: u64) -> Result {
+    let current = process::current();
+    let thread = current.thread();
     let machine: &[u8] = match personality {
+        Personality::LinuxX86_64 if thread.is_linux32() => b"i686",
         Personality::LinuxX86_64 => b"x86_64",
         Personality::LinuxAarch64 => b"aarch64",
     };
     let uts = UtsNs::current();
-    let release = match process::current().thread().has_persona(persona::UNAME26) {
+    let release = match thread.has_persona(persona::UNAME26) {
         true => field(release_26().as_bytes()),
         false => field(procfs::RELEASE.as_bytes()),
     };

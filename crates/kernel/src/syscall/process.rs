@@ -5,8 +5,8 @@ use core::{sync::atomic::Ordering, time::Duration};
 
 use ::cred::Capability;
 use abi::{
-    futex::RobustListHead, AtFlags, CloneArgs as UserCloneArgs, CloneFlags, Errno, Pod, Rlimit,
-    Rusage, Siginfo, Signal, Timeval, AT_FDCWD,
+    futex::RobustListHead, AtFlags, CloneArgs as UserCloneArgs, CloneFlags, Errno, Personality,
+    Pod, Rlimit, Rusage, Siginfo, Signal, Timeval, AT_FDCWD,
 };
 
 use super::{cred, pidfd, read_path, seccomp, signal::find_thread, with_caller, Result, ARG_MAX};
@@ -15,7 +15,7 @@ use crate::{
     mm::{user::MMAP_MIN, VirtAddr, PAGE_SIZE, USER_END},
     power,
     process::{
-        self, alarm::Setting, coredump::Dumpable, cputime::CpuTimer, current, signal,
+        self, alarm::Setting, coredump::Dumpable, cputime::CpuTimer, current, persona, signal,
         trace::access::Exception, CloneArgs, Event, Events, ExitStatus, Group, Named, Pid, Process,
         Selector, Usage, WaitOptions, Waited, RLIMIT_COUNT, RLIMIT_NOFILE,
     },
@@ -45,8 +45,12 @@ const MOST_STRINGS: u64 = 6 << 20;
 /// Asks what is set.
 const ASK: u32 = u32::MAX;
 
-/// `personality`: returns what was set.
-pub fn personality(persona: u32) -> Result {
+/// `personality`: returns what was set. The domain of 32-bit programs is
+/// `EINVAL` on aarch64, as on a processor that runs none.
+pub fn personality(abi: Personality, persona: u32) -> Result {
+    if abi == Personality::LinuxAarch64 && persona::is_linux32(persona) {
+        return Err(Errno::EINVAL);
+    }
     let current = current();
     let set = &current.thread().persona;
     Ok(match persona {
