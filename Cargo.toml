@@ -45,6 +45,7 @@ members = [
   "crates/random",
   "crates/sched",
   "crates/service-script",
+  "crates/smbios",
   "crates/swap",
   "crates/screen",
   "crates/scsi",
