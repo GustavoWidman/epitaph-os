@@ -88,6 +88,10 @@ pub(crate) struct Options {
     /// time went.
     #[arg(long, conflicts_with = "soak")]
     profile: bool,
+    /// Boot Epitaph kernels whose heap stops the machine when an object is
+    /// freed twice or in a wrong layout, or written to while it is free.
+    #[arg(long, conflicts_with_all = ["release", "profile"])]
+    check_heap: bool,
     /// Leave the disks of the boots in `build/test-runs`, for a look at what
     /// the machines wrote.
     #[arg(long)]
@@ -174,6 +178,7 @@ pub(crate) fn run(mut options: Options) -> Result<(), String> {
     let flavor = match (options.profile, options.release) {
         (true, _) => Flavor::Profile,
         (false, true) => Flavor::Release,
+        (false, false) if options.check_heap => Flavor::CheckHeap,
         (false, false) => Flavor::Debug,
     };
     let kernels = match options.kernel {

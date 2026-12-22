@@ -20,6 +20,8 @@ use core::{
     ptr::{self, null_mut},
 };
 
+#[cfg(feature = "check-heap")]
+use super::heap_check;
 use super::{
     cache,
     frame::{self, FrameState, Purpose, MAX_ORDER, NO_PFN},
@@ -150,12 +152,23 @@ unsafe impl GlobalAlloc for KernelAllocator {
                 object = unsafe { self.alloc_once(layout) };
             }
         }
+        #[cfg(feature = "check-heap")]
+        if let Some(class) = size_class(layout).filter(|_| !object.is_null()) {
+            // SAFETY: the object was free, and is the caller's from here on.
+            unsafe { heap_check::take(object, SIZE_CLASSES[class]) };
+        }
         object
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         match size_class(layout) {
             Some(class) => {
+                #[cfg(feature = "check-heap")]
+                // SAFETY: the object is the caller's to give away.
+                unsafe {
+                    let start = address_of(slab_of(class, ptr), 0).addr();
+                    heap_check::free(ptr, SIZE_CLASSES[class], ptr.addr() - start);
+                }
                 let cached = cache::with_objects(class, |magazine| {
                     if !magazine.push(ptr) {
                         let mut heap = HEAP.lock();
@@ -211,6 +224,14 @@ impl Heap {
         let object = address_of(slab, info.free_object()).cast::<FreeObject>();
         // SAFETY: the object is free, so it holds the link to the next.
         let next = unsafe { (*object).next };
+        #[cfg(feature = "check-heap")]
+        // SAFETY: the object is free, and the heap's.
+        unsafe {
+            let start = address_of(slab, 0).addr();
+            let next = (!next.is_null()).then(|| next.addr().wrapping_sub(start));
+            let len = PAGE_SIZE << info.order();
+            heap_check::leave_slab(object.cast(), next, SIZE_CLASSES[class], len);
+        }
         info.set_slab(steps_into(slab, next), info.objects() + 1);
         if next.is_null() {
             cache.remove(slab);
@@ -265,6 +286,11 @@ fn new_slab(class: usize) -> Option<usize> {
         let object = object.cast::<FreeObject>();
         // SAFETY: the object is in the block, which is new.
         unsafe { object.write(FreeObject { next }) };
+        #[cfg(feature = "check-heap")]
+        // SAFETY: as above.
+        unsafe {
+            heap_check::fill(object.cast(), size)
+        };
         next = object;
     }
     frame::page_info(slab).set_slab(0, 0);

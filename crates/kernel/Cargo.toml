@@ -19,6 +19,9 @@ profile = []
 # `/sys/kernel/debug/kcov`, for a fuzzer. It takes compiler flags as well, see
 # docs/testing.md, and x86_64.
 kcov = []
+# Has the heap look for objects that are freed twice or in a wrong layout, and
+# written to while they are free, for `cargo xtask test --check-heap`.
+check-heap = []
 
 [dependencies]
 abi.workspace = true

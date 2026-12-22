@@ -6,6 +6,8 @@ pub mod code;
 pub mod contents;
 pub mod frame;
 mod heap;
+#[cfg(feature = "check-heap")]
+mod heap_check;
 pub mod paging;
 pub mod promise;
 mod row;

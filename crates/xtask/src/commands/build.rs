@@ -13,6 +13,8 @@ pub(crate) fn build(target: Target) -> Result<(), String> {
 pub(crate) enum Flavor {
     /// With debug assertions and overflow checks.
     Debug,
+    /// As `Debug`, with a heap that checks itself.
+    CheckHeap,
     Release,
     /// As released, but for its `profile` feature and what that and the
     /// report need: frame pointers and line tables.
@@ -23,6 +25,7 @@ impl Flavor {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Debug => "debug",
+            Self::CheckHeap => "check-heap",
             Self::Release => "release",
             Self::Profile => "profile",
         }
@@ -32,7 +35,7 @@ impl Flavor {
     /// rebuild every crate.
     pub(crate) fn target_dir(self) -> &'static str {
         match self {
-            Self::Debug | Self::Release => "target",
+            Self::Debug | Self::CheckHeap | Self::Release => "target",
             Self::Profile => "target/profile",
         }
     }
@@ -50,8 +53,12 @@ pub(crate) fn build_kernel(
     command.args(["build", "-p", "kernel", "--target", target.kernel_target()]);
     command.args(["--target-dir", flavor.target_dir()]);
     let mut features = features.to_vec();
-    if flavor != Flavor::Debug {
-        command.arg("--release");
+    match flavor {
+        Flavor::Debug => {}
+        Flavor::CheckHeap => features.push("check-heap"),
+        Flavor::Release | Flavor::Profile => {
+            command.arg("--release");
+        }
     }
     if flavor == Flavor::Profile {
         features.push("profile");
