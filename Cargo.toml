@@ -24,6 +24,7 @@ members = [
   "crates/ext4",
   "crates/fat",
   "crates/filter",
+  "crates/fuse",
   "crates/gpt",
   "crates/intel-net",
   "crates/ipc",
