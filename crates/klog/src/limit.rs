@@ -9,6 +9,14 @@ pub struct RateLimit {
 }
 
 impl RateLimit {
+    pub const fn new() -> RateLimit {
+        RateLimit {
+            since: None,
+            spoke: 0,
+            missed: 0,
+        }
+    }
+
     /// Whether it may speak at `now`. `period` is in nanoseconds; without
     /// one it always may.
     pub fn admits(&mut self, now: u64, period: u64, most: u32) -> bool {

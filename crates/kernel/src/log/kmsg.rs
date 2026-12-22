@@ -7,18 +7,13 @@ use alloc::{string::String, sync::Arc, vec::Vec};
 use klog::{Cursor, RateLimit, Record, TEXT_MAX};
 use vfs::{AccessMode, Errno, FileOps, OpenFile, PollEvents, PollHead, Result, Whence};
 
-use super::{readers, say_for_program, syslog, LOG};
+use super::{readers, say_for_program, syslog, BURST, LOG, PERIOD};
 use crate::{
     log,
     process::{current, signal::Restart},
     sync::SpinLock,
     time,
 };
-
-/// How many messages one opening may add in how many nanoseconds, where
-/// [`Writers::Few`] holds.
-const BURST: u32 = 10;
-const PERIOD: u64 = 5_000_000_000;
 
 /// The longest message as a read gives it: each byte as `\xff`, behind the
 /// numbers.
@@ -28,7 +23,7 @@ const MESSAGE_MAX: usize = 4 * TEXT_MAX + 64;
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 enum Writers {
-    /// So much at a time.
+    /// [`BURST`] in each [`PERIOD`] for an opening.
     Few,
     All,
     None,

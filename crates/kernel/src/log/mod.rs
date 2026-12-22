@@ -30,6 +30,11 @@ pub const SIZE: usize = 128 << 10;
 /// The last messages. Its lock is the last that anyone takes.
 static LOG: IrqSpinLock<Ring<SIZE>> = IrqSpinLock::new(Ring::new());
 
+/// How many messages programs may cause from one source, such as an opening
+/// of `/dev/kmsg`, in how many nanoseconds.
+pub const BURST: u32 = 10;
+pub const PERIOD: u64 = 5_000_000_000;
+
 /// Who waits for messages, once anyone ever did.
 static READERS: Once<Arc<Head>> = Once::new();
 /// Messages have come that `READERS` have not heard of.
