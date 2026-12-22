@@ -341,6 +341,7 @@ pub fn filesystem(name: &[u8], options: &[u8]) -> vfs::Result<Arc<dyn FileSystem
         b"mqueue" => crate::ipc::Namespace::current().mqueue.clone(),
         b"efivarfs" => efivars::mount(options, &process::cred())?,
         b"devtmpfs" => DEVFS.get().ok_or(Errno::ENODEV)?.clone(),
+        b"fusectl" => fuse::control(),
         _ => return Err(Errno::ENODEV),
     })
 }
@@ -392,7 +393,7 @@ pub fn watch_closes(files: &FdTable) {
 }
 
 /// The types of filesystems without a disk.
-pub const TYPES: [&str; 15] = [
+pub const TYPES: [&str; 16] = [
     "configfs",
     "debugfs",
     "tracefs",
@@ -408,6 +409,7 @@ pub const TYPES: [&str; 15] = [
     "devtmpfs",
     "overlay",
     "fuse",
+    "fusectl",
 ];
 
 /// What `name`, the type of a filesystem, names after a dot, for the types

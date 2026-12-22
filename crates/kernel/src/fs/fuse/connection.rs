@@ -173,6 +173,9 @@ pub struct Connection {
     pub owner: UserNs,
     pids: PidNs,
     pub rules: Rules,
+    /// The number that `/sys/fs/fuse/connections` has it by, while it has a
+    /// mount.
+    number: SpinLock<Option<u64>>,
     /// Goes on when no name that is remembered holds any more.
     epoch: AtomicU64,
     /// Who waits for events of open files.
@@ -214,6 +217,7 @@ impl Connection {
             owner,
             pids,
             rules,
+            number: SpinLock::new(None),
             epoch: AtomicU64::new(0),
             watches: Watches::new(),
             changes: AtomicU64::new(1),
@@ -417,6 +421,14 @@ impl Connection {
     pub fn process_of(&self, pid: u32) -> i32 {
         let pid = i32::try_from(pid).ok().filter(|&pid| pid > 0);
         pid.and_then(|pid| self.pids.id(pid)).unwrap_or(0)
+    }
+
+    pub fn number(&self) -> Option<u64> {
+        *self.number.lock()
+    }
+
+    pub fn set_number(&self, number: Option<u64>) {
+        *self.number.lock() = number;
     }
 
     /// Names that were looked up in another epoch do not hold.
