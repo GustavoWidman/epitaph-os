@@ -165,6 +165,8 @@ struct Gadget {
     drive: Option<Drive>,
     /// What its interrupt or bulk endpoint has to say.
     reports: VecDeque<Vec<u8>>,
+    /// Where the driver had each of them put.
+    buffers: Vec<u64>,
     /// Whether it never answers the controller that gives it an address.
     is_silent: bool,
 }
@@ -255,6 +257,7 @@ impl Gadget {
             return Some((at, trb));
         }
         let bytes = self.reports.pop_front()?;
+        self.buffers.push(transfer[0].1.pointer);
         let mut rest = &bytes[..];
         for &(at, mut trb) in transfer {
             let room = trb.status & LENGTH_MASK;
@@ -672,7 +675,11 @@ fn keyboard() -> TestResult {
         machine.report(0, &[0, 0, key, 0, 0, 0, 0, 0]);
         check(machine.serve(Machine::is_heard(0)), "a report that stays")?;
     }
-    Ok(())
+    // Memory for the next one could be missing, and the keyboard lost.
+    let controller = machine.controller.lock();
+    let buffers = &controller.gadgets[0].as_ref().unwrap().buffers;
+    let is_same = buffers.windows(2).all(|pair| pair[0] == pair[1]);
+    check(is_same, "memory of its own for a report")
 }
 
 /// The media keys of a keyboard, whose usages give no input device. The

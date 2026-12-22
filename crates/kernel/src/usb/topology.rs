@@ -146,7 +146,7 @@ impl Bus {
     fn hub(&mut self, index: usize) {
         let device = &mut self.devices[index];
         let hub = device.hub.unwrap();
-        if let Some(report) = &device.report {
+        if let Some(report) = &mut device.report {
             if let Some(changes) = report.read(&device.dev) {
                 if changes.first().is_some_and(|bits| bits & 1 != 0) {
                     // The hub itself, which reports until this is cleared.
@@ -156,7 +156,9 @@ impl Bus {
                             .control(Setup::clear_hub_feature(feature), &mut []);
                     }
                 }
-                device.report = device.dev.interrupt(report.ep).ok();
+                if report.ask_again(&device.dev).is_err() {
+                    device.report = None;
+                }
             } else if !device.first_scan {
                 return;
             }

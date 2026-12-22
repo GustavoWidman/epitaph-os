@@ -90,12 +90,14 @@ impl Hid {
     }
     /// Consume a report, update the lamps and return the next repeat deadline.
     pub(super) fn service(&mut self, dev: &Peripheral) -> Instant {
-        if let Some(report) = &self.report {
+        if let Some(report) = &mut self.report {
             if let Some(bytes) = report.read(dev) {
                 if let Some(sample) = self.layout.decode(&bytes) {
                     self.input.sample(sample.id, sample.keys, sample.axes);
                 }
-                self.report = dev.interrupt(report.ep).ok();
+                if report.ask_again(dev).is_err() {
+                    self.report = None;
+                }
             }
         }
         let (deadline, leds, _) = self.input.service();
