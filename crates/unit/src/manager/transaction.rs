@@ -139,6 +139,9 @@ impl<F: Files> Manager<F> {
         let mut plan = Plan::default();
         let alone = mode == JobMode::IgnoreDependencies;
         self.pull(&mut plan, unit, kind, None, alone)?;
+        if !alone {
+            self.pass_on_stops(&mut plan)?;
+        }
         if mode == JobMode::Isolate {
             self.isolate(&mut plan);
         }
@@ -280,7 +283,6 @@ impl<F: Files> Manager<F> {
                 Dep::RequisiteOf,
                 Dep::BoundBy,
                 Dep::ConsistsOf,
-                Dep::PropagatesStopTo,
             ];
             for other in self.related(unit, &deps) {
                 let active = self.active(other);
@@ -303,6 +305,40 @@ impl<F: Files> Manager<F> {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Follows `PropagatesStopTo=` from every unit that is to stop or restart.
+    /// A restart does not start the other unit again, unless something in the
+    /// plan starts it, so the rest of the plan has to be there first.
+    fn pass_on_stops(&mut self, plan: &mut Plan) -> Result<(), Refusal> {
+        let mut from = 0;
+        while let Some(job) = plan.jobs.get(from) {
+            let stops = !job.gone && job.kind.is_stop();
+            let others = match stops {
+                true => self.related(job.unit, &[Dep::PropagatesStopTo]),
+                false => Vec::new(),
+            };
+            for other in others {
+                let has = |test: fn(JobKind) -> bool| {
+                    plan.jobs_of(other).any(|job| test(plan.jobs[job].kind))
+                };
+                let kind = if has(JobKind::is_stop) {
+                    continue;
+                } else if has(|kind| kind == JobKind::Start) {
+                    JobKind::Restart
+                } else {
+                    JobKind::Stop
+                };
+                let link = Link {
+                    from,
+                    matters: true,
+                    conflict: false,
+                };
+                self.pull(plan, other, kind, Some(link), false)?;
+            }
+            from += 1;
         }
         Ok(())
     }
