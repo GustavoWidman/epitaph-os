@@ -160,7 +160,8 @@ class Generation:
             names[kind] = f"/EFI/epitaph/{name}"
         options = f"epitaph.kernel={names['kernel']} epitaph.initramfs={names['initramfs']}"
         head = [f"title Epitaph ({title})", f"version {version}", "sort-key epitaph"]
-        head.append(f"efi {names['loader']}")
+        # Not `efi`, as systemd-boot counts the tries of `linux` and `uki` only.
+        head.append(f"linux {names['loader']}")
         body = "\n".join(head + [options, spec["options"]])
         # The running system finds its own entry by this.
         self.name = f"epitaph-{digest(body.encode())[:32]}"

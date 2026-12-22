@@ -2,6 +2,7 @@
 does to it what systemd-boot does before it starts a kernel."""
 
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -72,7 +73,8 @@ class Machine(entries.Machine):
             return conf["default"]
         [path] = entries.named(self, chosen)
         text = path.read_text()
-        if self.renames:
+        # systemd-boot does not count the boots of an entry with `efi`.
+        if self.renames and re.search(r"^(linux|uki) ", text, re.M):
             left = max(entries.tries(path) - 1, 0)
             path.rename(self.entries / f"{chosen.removesuffix('.conf')}+{left}-1.conf")
         [options] = [l for l in text.splitlines() if l.startswith("options ")]
