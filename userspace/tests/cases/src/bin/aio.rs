@@ -6,7 +6,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -296,6 +296,36 @@ fn ring() {
     expect(context.destroy(), Ok(0), "io_destroy");
 }
 
+/// A call takes no more events than the ring has, also while another thread
+/// sets the head back again and again.
+fn repeated_events() {
+    let context = Context::new(4096);
+    let (_reader, writer) = pipe();
+    let mut polls = vec![poll(&writer, POLLOUT, 1); 4096];
+    expect(context.submit(&mut polls), Ok(4096), "io_submit");
+    let slots = context.ring().nr as usize;
+    let is_over = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            while !is_over.load(Ordering::Relaxed) {
+                context.ring().head.store(0, Ordering::Relaxed);
+                thread::yield_now();
+            }
+        });
+        let mut most = 0;
+        let mut calls = 0;
+        while calls < 100 {
+            let taken = must(context.events(0, 16 * slots, NOW), "io_getevents").len();
+            most = most.max(taken);
+            calls += u32::from(taken > 0);
+            thread::yield_now();
+        }
+        is_over.store(true, Ordering::Relaxed);
+        expect(most <= slots, true, &format!("{most} events of {slots}"));
+    });
+    expect(context.destroy(), Ok(0), "io_destroy");
+}
+
 /// Rings that the program moves or unmaps.
 fn moved_rings() {
     const MAYMOVE_FIXED: u64 = 3;
@@ -497,6 +527,7 @@ fn main() {
         ring();
     });
     must(pinned.join().map_err(|_| "a panic"), "a full ring");
+    repeated_events();
     moved_rings();
     polls();
     interruptions();

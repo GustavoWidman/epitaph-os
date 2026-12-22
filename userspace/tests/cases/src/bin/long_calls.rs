@@ -6,6 +6,7 @@ use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+use cases::aio::{self, Context, Iocb};
 use cases::identity::must;
 use cases::memory::{
     file, Region, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, PAGE, PROT_NONE, PROT_READ,
@@ -127,6 +128,18 @@ fn read_holes(size: usize) -> Result<u64, i32> {
     ring.submit().map(u64::from)
 }
 
+/// Makes `size` times 1024 reads of 512 KiB of nothing in one call of AIO.
+fn submit_reads(size: usize) -> Result<u64, i32> {
+    const BYTES: usize = 512 << 10;
+    let holes = file(BYTES / PAGE);
+    let to = sink(BYTES);
+    let count = size * 1024;
+    let context = Context::create(count as u32)?;
+    let read = Iocb::new(aio::PREAD, holes.as_raw_fd(), 1);
+    let mut reads = vec![read.with(to.at, BYTES, 0); count];
+    context.submit(&mut reads)
+}
+
 type Call = (&'static str, fn(usize) -> Result<u64, i32>, usize);
 
 const CALLS: &[Call] = &[
@@ -138,6 +151,7 @@ const CALLS: &[Call] = &[
     ("updates of a ring's files", update_files, 4),
     ("a chain of them", update_files_in_a_chain, 4),
     ("reads of a ring", read_holes, 8),
+    ("reads of AIO", submit_reads, 8),
 ];
 
 /// Runs `call` in a child on the caller's CPU.
