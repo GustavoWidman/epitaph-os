@@ -105,6 +105,11 @@ pub(crate) enum Image {
     /// runtimes among them, whose `/init` runs the tests under
     /// `userspace/tests/apps`. Only runs when a filter names it.
     Apps,
+    /// A disk with the tests that Linux's filesystem developers share, and
+    /// blank disks beside it for them to make filesystems on. `/init` runs the
+    /// script under `userspace/tests/xfstests`. Only runs when a filter names
+    /// it.
+    Xfstests,
     /// A disk with gdb and strace, whose `/init` runs the tests under
     /// `userspace/tests/debug`.
     Debug,
@@ -137,7 +142,7 @@ pub(crate) enum Image {
 }
 
 impl Image {
-    const ALL: [Self; 32] = [
+    const ALL: [Self; 33] = [
         Self::Ktest,
         Self::User,
         Self::Rust,
@@ -158,6 +163,7 @@ impl Image {
         Self::Store,
         Self::Hello,
         Self::Apps,
+        Self::Xfstests,
         Self::Debug,
         Self::Services,
         Self::Nixos,
@@ -194,6 +200,7 @@ impl Image {
             Self::Store => "store",
             Self::Hello => "hello",
             Self::Apps => "apps",
+            Self::Xfstests => "xfstests",
             Self::Debug => "debug",
             Self::Services => "services",
             Self::Nixos => System::Epitaph.suite(),
@@ -233,6 +240,7 @@ impl Image {
             Self::Store => Some("store"),
             Self::Hello => Some("hello"),
             Self::Apps => Some("apps"),
+            Self::Xfstests => Some("xfstests"),
             Self::Debug => Some("debug"),
             Self::Services => Some("services"),
             Self::NixosBeside | Self::NixosFallback | Self::NixosMixed | Self::NixosMixedBash => {
@@ -253,6 +261,7 @@ impl Image {
                 | Self::Bench
                 | Self::Hello
                 | Self::Apps
+                | Self::Xfstests
                 | Self::NixosLogin
                 | Self::NixosSystemd
                 | Self::Server
@@ -309,7 +318,7 @@ impl Image {
             | Self::NixosLogin
             | Self::NixosSystemd => "2G".to_string(),
             Self::User => "1G".to_string(),
-            Self::Server | Self::ServerEpitaph => "3G".to_string(),
+            Self::Server | Self::ServerEpitaph | Self::Xfstests => "3G".to_string(),
             Self::Pressure => format!("{PRESSURE_MEMORY_MIB}M"),
             Self::Swap => format!("{SWAP_MEMORY_MIB}M"),
             _ => DEFAULT_MEMORY.to_string(),
@@ -326,6 +335,7 @@ impl Image {
                 Duration::from_secs(120)
             }
             Self::Hello => Duration::from_secs(660),
+            Self::Xfstests => XFSTESTS_DEADLINE + Duration::from_secs(60),
             Self::Apps | Self::Server | Self::ServerEpitaph | Self::Swap => {
                 Duration::from_secs(300)
             }
@@ -344,6 +354,7 @@ impl Image {
             Self::Pressure => Duration::from_secs(30),
             Self::Swap => Duration::from_secs(60),
             Self::Hello => Duration::from_secs(600),
+            Self::Xfstests => XFSTESTS_DEADLINE,
             Self::Apps | Self::Server | Self::ServerEpitaph => Duration::from_secs(60),
             _ => Duration::from_secs(10),
         }
@@ -357,6 +368,8 @@ impl Image {
             Self::Nixos | Self::NixosSystemd | Self::Server | Self::ServerEpitaph => {
                 Duration::from_secs(90)
             }
+            // The script ends one of the tests after two minutes, and says so.
+            Self::Xfstests => Duration::from_secs(180),
             _ => self.test_deadline() + Duration::from_secs(5),
         }
     }
@@ -388,7 +401,7 @@ impl Image {
             | Self::UsbNet
             | Self::Bench => Some(disk_image_path(target)),
             Self::Cairn => Some(RootFs::Cairn.image_path(target)),
-            Self::Store | Self::Hello | Self::Apps | Self::Debug => {
+            Self::Store | Self::Hello | Self::Apps | Self::Xfstests | Self::Debug => {
                 Some(store_image_path(target, self.as_str()))
             }
             Self::Nixos | Self::NixosBeside | Self::NixosFallback => {
@@ -448,6 +461,7 @@ impl Image {
             Self::Store => &["store::fsck"],
             Self::Hello => &["hello::fsck"],
             Self::Apps => &["apps::fsck"],
+            Self::Xfstests => &["xfstests::fsck"],
             Self::Debug => &["debug::fsck"],
             Self::Services => &[SHUTDOWN_TEST, CONSOLE_TEST],
             Self::Nixos => &["nixos::fsck"],
@@ -575,6 +589,14 @@ impl Image {
                 .map(|names| ("test-ltp", names))
                 .into_iter()
                 .collect(),
+            Self::Xfstests => [
+                ("test-xfstests", "EPITAPH_XFSTESTS"),
+                ("test-xfstests-mkfs", "EPITAPH_XFSTESTS_MKFS"),
+                ("test-xfstests-mount", "EPITAPH_XFSTESTS_MOUNT"),
+            ]
+            .into_iter()
+            .filter_map(|(file, name)| Some((file, std::env::var(name).ok()?)))
+            .collect(),
             Self::Pressure => vec![
                 ("test-suite", "pressure\n".to_string()),
                 (
@@ -790,6 +812,14 @@ pub(crate) const SWAP_SLOW_MIB_A_SECOND: u32 = 100;
 /// `FAILED_WRITES` and `FAILED_READS` of `/libexec/swap`.
 pub(crate) const SWAP_FAILED_WRITES: std::ops::Range<u64> = 1..257;
 pub(crate) const SWAP_FAILED_READS: std::ops::Range<u64> = 257..513;
+
+/// How long all tests of the xfstests boot may take together.
+const XFSTESTS_DEADLINE: Duration = Duration::from_secs(1080);
+/// The blank disks of the xfstests boot, in the order it finds them after its
+/// root's, and their sizes in GiB: `TEST_DEV`, which keeps its filesystem from
+/// one test to the next, `SCRATCH_DEV`, which each test makes anew, and
+/// `LOGWRITES_DEV`, where a target of the device mapper logs writes.
+pub(crate) const XFSTESTS_DISKS: [(&str, u64); 3] = [("test", 6), ("scratch", 8), ("log", 4)];
 
 /// The seed and the number of steps of `swap::model` or `swap::stress`
 /// that `variable` gives as `<seed>` or `<seed>:<steps>`, as arguments of
@@ -1163,6 +1193,8 @@ pub(crate) struct Suites {
     pub(crate) hello: Vec<UserTest>,
     /// The scripts of `userspace/tests/apps`.
     pub(crate) apps: Vec<UserTest>,
+    /// The script of `userspace/tests/xfstests`.
+    pub(crate) xfstests: Vec<UserTest>,
     /// The scripts of `userspace/tests/debug`.
     pub(crate) debug: Vec<UserTest>,
     /// The scripts of `userspace/tests/nixos`.
@@ -1207,6 +1239,7 @@ impl Suites {
             store: suite(None, &dir.join("store"))?,
             hello: suite(None, &dir.join("hello"))?,
             apps: suite(None, &dir.join("apps"))?,
+            xfstests: suite(None, &dir.join("xfstests"))?,
             debug: suite(None, &dir.join("debug"))?,
             nixos: suite(None, &dir.join("nixos"))?,
             server: suite(None, &dir.join("server"))?,
@@ -1226,6 +1259,7 @@ impl Suites {
             Image::Store => &self.store,
             Image::Hello => &self.hello,
             Image::Apps => &self.apps,
+            Image::Xfstests => &self.xfstests,
             Image::Debug => &self.debug,
             Image::Services => &self.services,
             Image::Nixos | Image::NixosSystemd => &self.nixos,
