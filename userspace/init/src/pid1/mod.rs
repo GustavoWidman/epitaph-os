@@ -1675,7 +1675,8 @@ fn unit_in(
 }
 
 /// What the journal says of a process: its unit, its program, its group and
-/// the invocation of the unit, or that of `known` if the process is gone.
+/// what it has of the unit, or of `known` if the process is gone: the
+/// invocation and the fields that the unit adds.
 fn describe(
     children: &HashMap<Pid, UnitId>,
     manager: &Units,
@@ -1688,12 +1689,13 @@ fn describe(
         process.set_group(group);
     }
     let unit = unit_in(children, manager, pid, group.as_deref());
-    // The user's own manager gives its units their invocations.
-    if !process.has_user_unit() {
-        let name = unit.clone().or_else(|| known.and_then(Name::parse));
-        if let Some(id) = name.and_then(|name| manager.find(&name)) {
+    let name = unit.clone().or_else(|| known.and_then(Name::parse));
+    if let Some(id) = name.and_then(|name| manager.find(&name)) {
+        // The user's own manager gives its units their invocations.
+        if !process.has_user_unit() {
             process.set_invocation(manager.invocation(id));
         }
+        process.set_extra(manager.log_fields(id));
     }
     (unit, process)
 }

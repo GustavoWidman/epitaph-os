@@ -24,6 +24,7 @@ cat > "/run/systemd/system/sender-$id.service" <<UNIT
 [Service]
 Type=oneshot
 Slice=senders-$id.slice
+LogExtraFields=TEAM=team-$id "NOTE=of %N" _COMM=other
 ExecStart=$bash -c 'echo said-$id; echo "\$\$INVOCATION_ID" > /run/sender-$id; $sleep 1.5; :' "a b"
 UNIT
 systemctl daemon-reload
@@ -38,6 +39,15 @@ case $line in
     "$bash -c \"echo said-$id; echo "*"\" \"a b\"") ;;
     *) echo "the command line is $line"; exit 1 ;;
 esac
+
+# What the unit adds to the entries of its processes and to those about it.
+found "said-$id" "TEAM=team-$id" "NOTE=of sender-$id" _COMM=bash
+[ "$(systemctl show -P LogExtraFields "sender-$id.service")" = "TEAM=team-$id NOTE=of sender-$id" ]
+systemd-run --quiet --wait --collect -p "LogExtraFields=TEAM=run $id" \
+    "$bash" -c "echo ran-$id; $sleep 0.5; :"
+journalctl --sync
+found "ran-$id" "TEAM=run $id" _COMM=bash
+journalctl -b -o cat --no-pager "TEAM=team-$id" _PID=1 "UNIT=sender-$id.service" | grep .
 
 # The same process executes another program, and one moves to another unit.
 # Both show in what it says more than a second later.

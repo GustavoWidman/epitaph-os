@@ -257,6 +257,15 @@ fn execution_properties() {
     }
     service("TimerSlackNSec", U64(100), "TimerSlackNSec=100");
     service("CoredumpFilter", U64(0x33), "CoredumpFilter=0x33");
+    let field = |text: &str| Bytes(text.as_bytes().to_vec());
+    service(
+        "LogExtraFields",
+        Array(
+            "ay".into(),
+            vec![field("TEAM=web"), field("NOTE=100% \"a\"\nb")],
+        ),
+        r#"LogExtraFields="TEAM=web" "NOTE=100%% \"a\"\nb""#,
+    );
     service("CPUAffinity", Bytes(vec![11]), "CPUAffinity=0 1 3");
     service("UMask", U32(0o77), "UMask=0077");
     service(

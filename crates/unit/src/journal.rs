@@ -25,6 +25,22 @@ pub use process::Process;
 /// The longest message kept; the rest of a longer one is cut off.
 pub const LINE_MAX: usize = 48 * 1024;
 
+/// How many fields a unit may add to its entries, as in systemd.
+pub const EXTRA_FIELDS: usize = 1014;
+/// How long they may be together. They go to the writer in one packet with
+/// what is known of the sender.
+pub const EXTRA_BYTES: usize = 32 * 1024;
+
+/// Whether a program or a unit may give a field this name. Those that begin
+/// with an underscore are the journal's own.
+pub fn is_field(name: &[u8]) -> bool {
+    (1..=64).contains(&name.len())
+        && name[0].is_ascii_uppercase()
+        && name
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+}
+
 /// Journal IDs have the same byte order in the file and in their hex form.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Id([u8; 16]);
@@ -216,7 +232,8 @@ pub struct Entry {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Record<'a> {
     pub entry: Entry,
-    /// What a lookup of the sender found, with its credentials.
+    /// What a lookup of the sender found, with its credentials. An entry of
+    /// the manager's has what the unit adds.
     pub sender: Option<Rc<Fields>>,
     native: Vec<(&'a str, &'a [u8])>,
     /// The sender wants the console to have it as well, as with
@@ -286,9 +303,11 @@ impl Record<'_> {
         if !self.native.iter().any(|(name, _)| *name == "PRIORITY") {
             emit("PRIORITY", decimal(&mut buf, entry.priority));
         }
-        let sender = entry.origin.sender().filter(|_| self.sender.is_none());
+        let is_manager = entry.origin == Origin::Manager;
+        let sender = entry.origin.sender();
+        let sender = sender.filter(|_| is_manager || self.sender.is_none());
         entry.metadata(sender, &mut emit);
-        if entry.origin == Origin::Manager {
+        if is_manager {
             // journalctl -u finds what is said of a unit by this group.
             emit("_SYSTEMD_CGROUP", b"/init.scope");
             emit("_SYSTEMD_SLICE", b"-.slice");
@@ -1025,12 +1044,7 @@ pub fn native(mut rest: &[u8]) -> Option<(Record<'_>, &[u8])> {
             break;
         };
         rest = after;
-        if !(1..=64).contains(&key.len())
-            || !key[0].is_ascii_uppercase()
-            || !key
-                .iter()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
-        {
+        if !is_field(key) {
             continue;
         }
         let name = std::str::from_utf8(key).ok()?;

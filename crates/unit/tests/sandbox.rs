@@ -659,6 +659,39 @@ fn each_setting_that_needs_a_namespace_is_named_without_one() {
 }
 
 #[test]
+fn a_unit_adds_fields_to_its_journal_entries() {
+    let fields = |settings: &str| exec(settings).log_extra_fields;
+    assert_eq!(fields(""), [""; 0]);
+    let two = "LogExtraFields=TEAM=web \"NOTE=a b=c\" UNIT_NAME=%n\nLogExtraFields=EMPTY=";
+    assert_eq!(
+        fields(two),
+        ["TEAM=web", "NOTE=a b=c", "UNIT_NAME=a.service", "EMPTY="]
+    );
+    assert_eq!(fields(&format!("{two}\nLogExtraFields=")), [""; 0]);
+
+    let notices = |settings: &str| {
+        let text = format!("[Service]\nExecStart=/daemon\nLogExtraFields={settings}");
+        let unit = Tree::units(&[("a.service", &text)]).load("a.service");
+        unit.notices
+            .into_iter()
+            .map(|it| it.text)
+            .collect::<String>()
+    };
+    // The names that begin with an underscore are the journal's own.
+    let wrong = "_PID=1 team=web 1A=b =c TEAM GOOD=1";
+    assert_eq!(fields(&format!("LogExtraFields={wrong}")), ["GOOD=1"]);
+    assert_eq!(
+        notices(wrong),
+        "LogExtraFields=: not journal fields: _PID=1 team=web 1A=b =c TEAM"
+    );
+    let many = "A=b ".repeat(1015);
+    assert_eq!(fields(&format!("LogExtraFields={many}")).len(), 1014);
+    assert_eq!(notices(&many), "LogExtraFields=: too many fields");
+    let long = format!("A={0} B={0}", "x".repeat(20_000));
+    assert_eq!(fields(&format!("LogExtraFields={long}")).len(), 1);
+}
+
+#[test]
 fn a_core_dump_has_the_memory_its_filter_names() {
     let filter = |settings: &str| exec(settings).coredump_filter;
     assert_eq!(filter(""), None);

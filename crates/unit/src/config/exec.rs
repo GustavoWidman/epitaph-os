@@ -4,7 +4,7 @@
 use super::sandbox::Sandbox;
 use super::{asks_nothing, flag, list, number, span, Outcome, Scope};
 use crate::value::{self, Usec, INFINITY, SEC};
-use crate::{seccomp, words};
+use crate::{journal, seccomp, words};
 
 /// A command line of `ExecStart=` and its siblings.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -491,6 +491,9 @@ pub struct Exec {
     pub syslog_prefix: bool,
     pub log_level_max: u8,
     pub log_rate: LogRate,
+    /// What each entry of its processes in the journal has besides, as
+    /// `NAME=value`.
+    pub log_extra_fields: Vec<String>,
     pub directories: [Directories; 5],
     pub runtime_preserve: Preserve,
     pub credentials: Vec<Credential>,
@@ -576,6 +579,7 @@ impl Default for Exec {
             syslog_prefix: true,
             log_level_max: 7,
             log_rate: LogRate::default(),
+            log_extra_fields: Vec::new(),
             directories: Default::default(),
             runtime_preserve: Preserve::No,
             credentials: Vec::new(),
@@ -603,7 +607,6 @@ pub const NOT_APPLIED: &[&str] = &[
     "CacheDirectoryQuota",
     "ConfigurationDirectoryQuota",
     "ExtensionImagePolicy",
-    "LogExtraFields",
     "LogFilterPatterns",
     "LogsDirectoryAccounting",
     "LogsDirectoryQuota",
@@ -701,6 +704,33 @@ impl Exec {
         if let Some(scheduling) = &mut self.scheduling {
             scheduling.settle();
         }
+    }
+
+    fn add_log_fields(&mut self, value: &str, scope: &Scope<'_>) -> Result<Outcome, String> {
+        let fields = &mut self.log_extra_fields;
+        if value.is_empty() {
+            fields.clear();
+        }
+        let mut invalid = Vec::new();
+        for word in words::split(value).map_err(|error| error.to_string())? {
+            let field = scope.expand(&word)?;
+            if !field
+                .split_once('=')
+                .is_some_and(|(name, _)| journal::is_field(name.as_bytes()))
+            {
+                invalid.push(field);
+                continue;
+            }
+            let size: usize = fields.iter().map(String::len).sum();
+            if fields.len() == journal::EXTRA_FIELDS || size + field.len() > journal::EXTRA_BYTES {
+                return Ok(Outcome::Partly("too many fields".to_string()));
+            }
+            fields.push(field);
+        }
+        Ok(match invalid.is_empty() {
+            true => Outcome::Applied,
+            false => Outcome::Partly(format!("not journal fields: {}", invalid.join(" "))),
+        })
     }
 
     /// Applies `key`, if it is one of the execution environment's.
@@ -939,6 +969,7 @@ impl Exec {
             "LogRateLimitBurst" => {
                 self.log_rate.burst = value.parse().map_err(|_| "not a number")?;
             }
+            "LogExtraFields" => return self.add_log_fields(value, scope),
             "RuntimeDirectoryPreserve" => {
                 self.runtime_preserve = match value {
                     "restart" => Preserve::Restart,

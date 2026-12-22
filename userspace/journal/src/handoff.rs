@@ -2,7 +2,7 @@
 //! version, kind and total frame length. Only one record may span frames.
 use std::io;
 use unit::config::exec::LogRate;
-use unit::journal::{valid_clock, Origin, Sender};
+use unit::journal::{valid_clock, Origin, Sender, EXTRA_FIELDS};
 use unit::manager::Clock;
 
 mod control;
@@ -17,6 +17,9 @@ pub use passed::Passed;
 pub use queue::{Loss, Queue};
 
 pub const FRAME: usize = 64 << 10;
+/// How many fields an entry may have: 1024 of a program, those that its unit
+/// adds, and room for the trusted ones.
+pub const FIELDS: usize = 1024 + EXTRA_FIELDS + 64;
 const BATCH: usize = 128;
 const HEADER: usize = 8;
 const PART: usize = 20;
@@ -109,7 +112,7 @@ impl<'a> Message<'a> {
         let mut fields = Vec::with_capacity(16);
         while !bytes.is_empty() {
             let n = u32::from_le_bytes(array(&mut bytes)?) as usize;
-            if n == 0 || fields.len() >= 1088 {
+            if n == 0 || fields.len() >= FIELDS {
                 return Err(invalid());
             }
             fields.push(take(&mut bytes, n)?);

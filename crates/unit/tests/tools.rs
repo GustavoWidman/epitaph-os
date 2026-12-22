@@ -7,8 +7,9 @@ use common::{host, Tree};
 use unit::config::exec::LogRate;
 use unit::config::{EmergencyAction, JobMode};
 use unit::journal::{
-    kernel, matches, native, prefixed, syslog, Attribution, Entry, Filter, Id, Identity, Journal,
-    Lines, Origin, Output, Process, Record, Sender, SourceTime, StreamHeader, Transport, LINE_MAX,
+    kernel, matches, native, prefixed, syslog, Attribution, Entry, Fields, Filter, Id, Identity,
+    Journal, Lines, Origin, Output, Process, Record, Sender, SourceTime, StreamHeader, Transport,
+    LINE_MAX,
 };
 use unit::journalctl::{refusal, Reading};
 use unit::manager::{Action, Clock, Event, JobResult, Pid, Request};
@@ -617,6 +618,13 @@ fn only_authenticated_metadata_can_identify_the_sender() {
         "UNIT=a.service",
     ] {
         assert!(manager.contains(&name.as_bytes().to_vec()));
+    }
+    let mut about_unit = Record::from(Entry::manager(None, 6, "started".into()));
+    let extra = ["TEAM=web".to_string(), "NOTE=a=b\nc".to_string()];
+    about_unit.sender = Some(Fields::of_unit(&extra).into());
+    let about_unit = fields(&about_unit);
+    for field in ["_PID=1", "TEAM=web", "NOTE=a=b\nc"] {
+        assert!(about_unit.contains(&field.as_bytes().to_vec()));
     }
 }
 
