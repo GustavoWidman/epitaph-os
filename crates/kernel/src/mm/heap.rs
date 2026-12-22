@@ -423,6 +423,13 @@ impl Cache {
 /// What an object has beside what was asked for: who pays for it.
 const PAYER: usize = size_of::<u32>();
 
+/// How many bytes an `Arc<T>` takes, with its counts and who pays for it. A
+/// type of which there are many asserts that this is a size class or just
+/// below one.
+pub const fn shared_size<T>() -> usize {
+    2 * size_of::<usize>() + size_of::<T>() + PAYER
+}
+
 /// Where `object` of `class` keeps the number of the account that pays for
 /// it, or 0. It is of no meaning while the object is free.
 #[inline(always)]
