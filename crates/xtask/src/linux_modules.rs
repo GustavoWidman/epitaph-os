@@ -10,12 +10,26 @@ use crate::nix_store;
 use crate::platform::Target;
 use crate::utils::{path_as_str, required_env};
 
-/// What the disk boots load before they mount their disk: the PCI transport
-/// of virtio, the drivers of every disk a test boots from and ext4; and for
-/// the network boot, which boots the same initramfs, the virtio network
-/// driver and the packet sockets DHCP uses; and for the store boot the
-/// interfaces and overlays of containers and tunnels, and what lists sockets.
-pub(crate) const DISK: [&str; 39] = [
+/// The ciphers that the device mapper encrypts disks with, which load before
+/// it: `encrypted_keys`, which `dm_crypt` needs, loads only once there is
+/// `cbc(aes)`.
+pub(crate) const fn ciphers(target: Target) -> &'static [&'static str] {
+    match target {
+        Target::X86_64 => &["aes", "cbc", "xts", "aesni_intel"],
+        Target::Aarch64 => &["aes", "cbc", "xts", "aes_ce_blk"],
+    }
+}
+
+/// What the disk boots load before they mount their disk, after the
+/// [`ciphers`]: the device mapper, the PCI transport of virtio, the drivers of
+/// every disk a test boots from and ext4; and for the network boot, which
+/// boots the same initramfs, the virtio network driver and the packet sockets
+/// DHCP uses; and for the store boot the interfaces and overlays of containers
+/// and tunnels, and what lists sockets.
+pub(crate) const DISK: [&str; 42] = [
+    "dm_mod",
+    "dm_crypt",
+    "dm_zero",
     "sch_codel",
     "sch_fq",
     "sch_fq_codel",
