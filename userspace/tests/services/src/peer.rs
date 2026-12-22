@@ -15,6 +15,7 @@
 
 mod bus;
 mod crowd;
+mod turnover;
 mod varlink;
 mod writer;
 
@@ -72,6 +73,7 @@ fn main() -> ExitCode {
         ["notify"] => crowd::notify(),
         ["last"] => crowd::last(),
         ["asks"] => crowd::asks(),
+        ["turnover", kind, rounds] => turnover::run(kind, rounds),
         ["store", who] => crowd::store(who),
         ["look", path] => look(path),
         _ => Err(io::Error::other(

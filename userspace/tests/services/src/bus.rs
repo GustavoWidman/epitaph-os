@@ -11,12 +11,12 @@ use dbus::Value::{Array, DictEntry, ObjectPath, String as Str, Variant, I32, U32
 use dbus::{field, Header, Kind, Limits, Message, Value};
 
 const SOCKET: &str = "/run/systemd/private";
-const ROOT: &str = "/org/freedesktop/systemd1";
-const MANAGER: &str = "org.freedesktop.systemd1.Manager";
+pub const ROOT: &str = "/org/freedesktop/systemd1";
+pub const MANAGER: &str = "org.freedesktop.systemd1.Manager";
 const UNIT: &str = "org.freedesktop.systemd1.Unit";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
-fn string(text: &str) -> Value {
+pub fn string(text: &str) -> Value {
     Str(text.into())
 }
 
@@ -24,10 +24,10 @@ fn protocol(e: dbus::Error) -> io::Error {
     io::Error::other(format!("D-Bus: {e:?}"))
 }
 
-struct Peer(UnixStream);
+pub struct Peer(UnixStream);
 
 impl Peer {
-    fn connect() -> io::Result<Self> {
+    pub fn connect() -> io::Result<Self> {
         let mut socket = UnixStream::connect(SOCKET)?;
         socket.set_read_timeout(Some(Duration::from_secs(3)))?;
         let mut client = Client::new(External::Peer, true);
@@ -44,7 +44,7 @@ impl Peer {
         }
     }
 
-    fn receive(&mut self) -> io::Result<Message> {
+    pub fn receive(&mut self) -> io::Result<Message> {
         let limits = Limits {
             max_message: 4 * 1024 * 1024,
             max_fds: 0,
@@ -62,7 +62,7 @@ impl Peer {
         Ok(message)
     }
 
-    fn call(&mut self, call: Message) -> io::Result<Message> {
+    pub fn call(&mut self, call: Message) -> io::Result<Message> {
         self.0
             .write_all(&call.encode(Limits::default()).map_err(protocol)?)?;
         self.reply(&call)
@@ -197,7 +197,7 @@ fn check_framing() -> io::Result<()> {
     }
 }
 
-fn properties(values: Vec<(&str, Value)>) -> Value {
+pub fn properties(values: Vec<(&str, Value)>) -> Value {
     Array(
         "(sv)".into(),
         values
