@@ -7,7 +7,7 @@ use super::bus::{Settings, Transient};
 use super::{Action, Active, Event, JobId, Manager, Refusal, Request, State};
 use crate::config::{Body, JobMode, Load, Unit};
 use crate::load::Files;
-use crate::name::Name;
+use crate::name::{Kind, Name};
 
 impl<F: Files> Manager<F> {
     pub(super) fn start_transient(
@@ -108,11 +108,19 @@ impl<F: Files> Manager<F> {
         // Do not switch the running service's command list or dependencies
         // because someone also edited the fragment on disk.
         let unit = &mut self.units[id].unit;
+        let filters_change =
+            unit.name.kind() == Kind::Slice && unit.resources.ip != fresh.resources.ip;
         unit.resources = fresh.resources;
         unit.drop_ins = fresh.drop_ins;
         unit.notices = fresh.notices;
         self.unit_changed(id);
-        self.actions.push(Action::Limit(Box::new(self.group(id))));
+        let below = match filters_change {
+            true => self.filtered_by_slices(),
+            false => Vec::new(),
+        };
+        for id in std::iter::once(id).chain(below) {
+            self.actions.push(Action::Limit(Box::new(self.group(id))));
+        }
         if !self.active(id).is_down() && self.units[id].unit.can_set_managed_oom() {
             self.actions.push(Action::ManagedOomUpdate(id));
         }

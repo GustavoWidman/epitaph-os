@@ -2256,6 +2256,41 @@ CollectMode=inactive-or-failed
     }
 
     #[test]
+    fn an_address_filter_set_on_a_slice_reaches_what_runs_in_it() {
+        let mut world = World::new(&[
+            (
+                "a.service",
+                "[Unit]\nDefaultDependencies=no\n[Service]\nExecStart=/daemon\nSlice=limited.slice",
+            ),
+            (
+                "b.service",
+                "[Unit]\nDefaultDependencies=no\n[Service]\nExecStart=/daemon\nSlice=limited.slice",
+            ),
+            ("limited.slice", "[Slice]"),
+        ]);
+        world.start("a.service");
+        world.limited.clear();
+        let any = Struct(vec![I32(2), Bytes(vec![0; 4]), U32(0)]);
+        let any = Array("(iayu)".into(), vec![any]);
+        let reply = answer(
+            &mut world,
+            manager(
+                "SetUnitProperties",
+                vec![
+                    string("limited.slice"),
+                    Bool(true),
+                    settings(vec![("IPAddressDeny", any)]),
+                ],
+            ),
+        );
+        assert_eq!(reply.header.kind, Kind::MethodReturn);
+        let limited: Vec<_> = (world.limited.iter())
+            .map(|(name, resources)| (name.as_str(), resources.ip.deny.len()))
+            .collect();
+        assert_eq!(limited, [("limited.slice", 1), ("a.service", 1)]);
+    }
+
+    #[test]
     fn transient_drop_ins_are_collected_with_the_fragment() {
         let mut world = World::new(&[]);
         answer(
