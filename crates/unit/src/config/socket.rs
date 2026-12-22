@@ -4,7 +4,7 @@ use super::exec::{commands, Command, Exec};
 use super::service::Kill;
 use super::trigger::TriggerLimit;
 use super::{flag, number, span, timeout, Outcome, Scope};
-use crate::value::{self, Usec};
+use crate::value::{self, Usec, INFINITY};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Address {
@@ -223,8 +223,8 @@ impl Socket {
                     value.parse().map_err(|_| "not an unsigned limit")?;
             }
             "PassCredentials" => self.pass_credentials = flag(value)?,
-            "ReceiveBuffer" => self.receive_buffer = value::size(value),
-            "SendBuffer" => self.send_buffer = value::size(value),
+            "ReceiveBuffer" => self.receive_buffer = Some(buffer(value)?),
+            "SendBuffer" => self.send_buffer = Some(buffer(value)?),
             "KeepAlive" => self.keep_alive = flag(value)?,
             "NoDelay" => self.no_delay = flag(value)?,
             "ReusePort" => self.reuse_port = flag(value)?,
@@ -339,6 +339,13 @@ impl Socket {
         }
         None
     }
+}
+
+/// The size of a buffer, which has to be a number.
+fn buffer(value: &str) -> Result<u64, String> {
+    value::size(value)
+        .filter(|&size| size != INFINITY)
+        .ok_or_else(|| "not a size".to_string())
 }
 
 fn path(value: &str, scope: &Scope<'_>) -> Result<String, String> {
