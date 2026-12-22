@@ -1,5 +1,6 @@
 # Write a generation to a disposable ESP and leave it for the host to read.
 set -eu
+mountpoint -q /sys || mount -t sysfs none /sys
 esp=$(findfs LABEL=TESTESP)
 mkdir -p /boot
 mount -t vfat -o umask=0077 "$esp" /boot

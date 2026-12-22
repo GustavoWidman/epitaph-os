@@ -4,6 +4,7 @@
 # on the spare disk does not write.
 set -eu
 PATH=/nix/profile/disk:/nix/profile/bin:/bin
+mountpoint -q /sys || mount -t sysfs none /sys
 mkdir /lost
 mount -t ext4 "$(findfs LABEL=spare)" /lost
 /nix/profile/bin/python3 - <<'PY'
