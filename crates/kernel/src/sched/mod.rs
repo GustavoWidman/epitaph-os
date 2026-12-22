@@ -832,6 +832,8 @@ fn switch(yields: bool) {
     cpu.kernel_stack_top
         .store(next.kernel_stack_top(), Ordering::Relaxed);
     CurrentArch::set_kernel_stack(&cpu.arch, next.kernel_stack_top());
+    #[cfg(all(feature = "kcov", target_arch = "x86_64"))]
+    crate::kcov::follow(cpu, &next);
     profile::follow(next_idle);
     sched.arm();
     sched.show(cpu);

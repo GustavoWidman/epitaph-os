@@ -211,7 +211,13 @@ pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64)
     {
         return Err(Errno::EACCES);
     }
-    if let Some(object) = uring::map(&file, offset)? {
+    let object = uring::map(&file, offset)?;
+    #[cfg(all(feature = "kcov", target_arch = "x86_64"))]
+    let object = match object {
+        None => crate::kcov::map(&file, offset)?,
+        object => object,
+    };
+    if let Some(object) = object {
         if sharing != Sharing::Shared {
             return Err(Errno::EINVAL);
         }

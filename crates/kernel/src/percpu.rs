@@ -49,6 +49,9 @@ pub struct PerCpu {
     /// The interrupt controller's name for the CPU: its local APIC ID on
     /// x86_64, its MPIDR affinity on aarch64.
     pub hardware_id: u64,
+    /// Where the trace of the running task goes.
+    #[cfg(all(feature = "kcov", target_arch = "x86_64"))]
+    pub(crate) traced: AtomicPtr<crate::kcov::Area>,
     /// Set by the timer when the time slice ends; checked at the points
     /// where the kernel may switch tasks.
     pub need_resched: AtomicBool,
@@ -143,6 +146,8 @@ pub fn create(id: usize, hardware_id: u64) -> &'static PerCpu {
         kernel_stack_top: AtomicUsize::new(0),
         id,
         hardware_id,
+        #[cfg(all(feature = "kcov", target_arch = "x86_64"))]
+        traced: AtomicPtr::new(null_mut()),
         need_resched: AtomicBool::new(false),
         starved: AtomicBool::new(false),
         rank: AtomicU8::new(0),

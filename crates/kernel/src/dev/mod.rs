@@ -193,6 +193,8 @@ impl SpecialFiles for Devices {
                 Arc::new(TerminalFile::open(terminal, flags, true)?)
             }
             TUN => Arc::new(TunFile::open()),
+            #[cfg(all(feature = "kcov", target_arch = "x86_64"))]
+            crate::kcov::DEV => Arc::new(crate::kcov::Kcov::default()),
             console::DEV => Arc::new(console::open()),
             console::SERIAL => Arc::new(console::open_serial(flags)?),
             Dev {
