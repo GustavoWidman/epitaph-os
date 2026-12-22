@@ -8,7 +8,7 @@ use crate::value::{self, Usec, MINUTE, SEC};
 
 /// `TriggerLimitIntervalSec=` and `TriggerLimitBurst=`: how often a unit may
 /// start another before it counts as stuck.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TriggerLimit {
     pub interval: Usec,
     pub burst: Option<usize>,
@@ -68,7 +68,7 @@ impl Base {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Timer {
     pub monotonic: Vec<(Base, Usec)>,
     pub calendar: Vec<Calendar>,
@@ -166,7 +166,7 @@ pub enum Watch {
     Modified,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PathWatch {
     pub watches: Vec<(Watch, String)>,
     pub unit: Option<String>,

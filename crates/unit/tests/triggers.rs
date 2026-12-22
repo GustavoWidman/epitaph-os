@@ -576,6 +576,35 @@ fn a_path_starts_its_unit() {
 }
 
 #[test]
+fn a_reload_changes_what_a_path_and_a_timer_wait_for() {
+    let path = |file: &str| format!("[Unit]\nDefaultDependencies=no\n[Path]\nPathExists={file}");
+    let timer = |at: &str| {
+        format!("[Unit]\nDefaultDependencies=no\n[Timer]\nOnActiveSec={at}\nAccuracySec=1us")
+    };
+    let mut world = World::new(&[
+        ("a.path", &path("/run/x")),
+        ("a.service", DAEMON),
+        ("b.timer", &timer("1h")),
+        ("b.service", DAEMON),
+    ]);
+    world.start("a.path");
+    world.start("b.timer");
+    // What did not change is not looked at again.
+    world.path_holds = true;
+    world.event(Event::DaemonReload);
+    assert_eq!(world.state("a.path"), "active (waiting)");
+
+    world.tree.unit("a.path", &path("/run/y"));
+    world.tree.unit("b.timer", &timer("1min"));
+    world.event(Event::DaemonReload);
+    assert_eq!(world.state("a.service"), "active (running)");
+    assert_eq!(world.state("a.path"), "active (running)");
+    assert_eq!(world.state("b.timer"), "active (waiting)");
+    world.pass(60.0);
+    assert_eq!(world.state("b.service"), "active (running)");
+}
+
+#[test]
 fn a_path_that_cannot_be_watched_fails() {
     let path = "[Unit]\nDefaultDependencies=no\n[Path]\nPathExists=/run/x";
     let mut world = World::new(&[("a.path", path), ("a.service", DAEMON)]);

@@ -1091,7 +1091,7 @@ The service chooses whether to act on [pressure stall information](https://syste
 
 The default `auto` requests a watch when memory accounting is on, a CPU weight or quota is set, or I/O accounting, weights, latencies or limits are configured, respectively. An explicit `no` points the watch at `/dev/null` and omits the write value. With `skip` or when PSI is unavailable the manager supplies neither variable. A read-only cgroup tree has writable mounts for the enabled pressure files. A cgroup namespace changes their paths to start at its root, where `nsdelegate` restricts writes.
 
-A unit's files are read when something first asks for the unit, with whatever has been written since the manager last looked at the directories, and again at `systemctl daemon-reload`, which answers once the new settings hold.
+A unit's files are read when something first asks for the unit, with whatever has been written since the manager last looked at the directories, and again at `systemctl daemon-reload`, which answers once the new settings hold. A timer or path unit that waits then does so for the times or paths of its new files.
 
 Sockets are opened before the services they belong to and handed over as `LISTEN_FDS`, or one instance is started per connection with `Accept=yes`. Services of `Type=notify` report over `NOTIFY_SOCKET`, where the sender's credentials decide whose message it is, and may leave descriptors with the manager that survive a restart.
 
