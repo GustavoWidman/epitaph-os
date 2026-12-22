@@ -83,9 +83,12 @@ pub struct Task {
     affinity: AtomicU64,
     /// A [`Scheduling`]. It changes under the `wake_lock`.
     scheduling: AtomicU32,
-    /// The [`Rank`] that gives the task. It changes under the lock of the
-    /// CPU the task is on.
+    /// The [`Rank`] that gives the task, or the one it is lent if that is
+    /// higher. It changes under the lock of the CPU the task is on.
     rank: AtomicU8,
+    /// The [`Rank`] of the best real-time task that waits for a futex the
+    /// task has, or [`Rank::NOTHING`]. It changes under the `wake_lock`.
+    lent: AtomicU8,
     /// Where it is among the ordinary tasks of its control group.
     pub(super) standing: Standing,
     /// The nanoseconds the task has left before another of its real-time
@@ -193,6 +196,7 @@ impl Task {
             affinity: AtomicU64::new(CpuSet::ALL.0),
             scheduling: AtomicU32::new(Scheduling::DEFAULT.to_bits()),
             rank: AtomicU8::new(Rank::ORDINARY.to_bits()),
+            lent: AtomicU8::new(Rank::NOTHING.to_bits()),
             standing: Standing::new(),
             turn: AtomicI64::new(super::ROUND.as_nanos() as i64),
             on_cpu: AtomicBool::new(false),
@@ -233,6 +237,7 @@ impl Task {
             affinity: AtomicU64::new(1 << cpu),
             scheduling: AtomicU32::new(Scheduling::DEFAULT.to_bits()),
             rank: AtomicU8::new(Rank::NOTHING.to_bits()),
+            lent: AtomicU8::new(Rank::NOTHING.to_bits()),
             standing: Standing::new(),
             turn: AtomicI64::new(super::ROUND.as_nanos() as i64),
             on_cpu: AtomicBool::new(true),
@@ -328,11 +333,17 @@ impl Task {
         Scheduling::from_bits(self.scheduling.load(Ordering::Relaxed))
     }
 
-    pub(super) fn store_scheduling(&self, scheduling: Scheduling) {
+    /// The rank that the waiters for its futexes lend the task.
+    pub(super) fn lent(&self) -> Rank {
+        Rank::from_bits(self.lent.load(Ordering::Relaxed))
+    }
+
+    pub(super) fn store_scheduling(&self, scheduling: Scheduling, lent: Rank) {
         self.scheduling
             .store(scheduling.to_bits(), Ordering::Relaxed);
+        self.lent.store(lent.to_bits(), Ordering::Relaxed);
         self.rank
-            .store(scheduling.rank().to_bits(), Ordering::Relaxed);
+            .store(scheduling.rank().max(lent).to_bits(), Ordering::Relaxed);
     }
 
     /// How much the task gives way to others, -20 to 19.
@@ -343,7 +354,7 @@ impl Task {
     /// Makes the task, which `parent` makes, one that starts as `parent`
     /// says.
     pub(super) fn inherit(&self, parent: &Task) {
-        self.store_scheduling(parent.scheduling().forked());
+        self.store_scheduling(parent.scheduling().forked(), Rank::NOTHING);
         self.standing.follow(&parent.standing);
     }
 

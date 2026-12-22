@@ -74,6 +74,11 @@ impl Rank {
         self > Rank::ORDINARY
     }
 
+    /// The real-time priority, 1 to 99, or 0.
+    pub fn priority(self) -> u8 {
+        self.0.saturating_sub(Rank::ORDINARY.0)
+    }
+
     pub const fn to_bits(self) -> u8 {
         self.0
     }
