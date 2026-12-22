@@ -448,6 +448,7 @@ impl Init {
     /// lets it, to remove its group then. Returns whether there is one to wait
     /// for.
     fn watch_leftover(&mut self, unit: UnitId, name: &Name) -> bool {
+        self.forget_leftover(name);
         let Some(events) = self.cgroups.watch(name) else {
             return false;
         };
@@ -465,15 +466,31 @@ impl Init {
         !is_over
     }
 
+    /// Ends such a watch.
+    fn forget_leftover(&mut self, name: &Name) {
+        let Some(&token) = self.groups.get(name) else {
+            return;
+        };
+        if let Some(Source::Leftover(..)) = self.sources.get(&token) {
+            self.sources.remove(&token);
+            self.groups.remove(name);
+            self.cgroups.unwatch(name, &self.epoll);
+        }
+    }
+
     /// Removes the group of a unit that ended once it is empty. Returns whether
     /// it is gone. That of a slice may be in use again by now.
     pub(super) fn clear_leftover(&mut self, name: &Name) -> bool {
+        // The look at the file is what ends the event, so it comes first.
+        if !self.cgroups.is_empty(name) {
+            return false;
+        }
         let unit = self
             .manager
             .find(name)
             .filter(|_| name.kind() == Kind::Slice);
         let is_over = unit.is_none_or(|unit| self.manager.state(unit).is_down());
-        is_over && self.cgroups.is_empty(name) && self.cgroups.remove(name, &self.epoll)
+        is_over && self.cgroups.remove(name, &self.epoll)
     }
 
     /// Removes the IPC objects of a user and a group, if one of the units
@@ -854,14 +871,7 @@ impl Init {
 
     fn prepare_group(&mut self, unit: UnitId, group: &Group) -> io::Result<()> {
         let name = &group.name;
-        let token = self.groups.get(name);
-        let left =
-            token.filter(|token| matches!(self.sources.get(token), Some(Source::Leftover(..))));
-        if let Some(token) = left.copied() {
-            self.sources.remove(&token);
-            self.groups.remove(name);
-            self.cgroups.unwatch(name, &self.epoll);
-        }
+        self.forget_leftover(name);
         if name.kind() != Kind::Slice && !self.groups.contains_key(name) {
             let token = self.add(Source::Group(unit))?;
             self.groups.insert(name.clone(), token);
@@ -936,11 +946,15 @@ impl Init {
         for problem in made.problems {
             self.say(Some(&group.name), 4, problem);
         }
-        // Nothing follows from what happens to a slice.
-        if let Some(token) = self.groups.get(&group.name) {
-            for file in made.watch {
-                self.epoll.add(&file, libc::EPOLLPRI, *token)?;
-            }
+        // Nothing follows from what happens to a slice, or to a unit that ended.
+        let Some(token) = self.groups.get(&group.name) else {
+            return Ok(());
+        };
+        if let Some(Source::Leftover(..)) = self.sources.get(token) {
+            return Ok(());
+        }
+        for file in made.watch {
+            self.epoll.add(&file, libc::EPOLLPRI, *token)?;
         }
         Ok(())
     }
