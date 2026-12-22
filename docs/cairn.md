@@ -264,7 +264,7 @@ A file with more than 262,144 extents becomes an orphan when it is removed, even
 | Sparse files, `FALLOC_FL_PUNCH_HOLE`, `SEEK_HOLE` | what no extent covers |
 | Open files without a name | orphans |
 | `renameat2` with exchange, no replacement and whiteouts | one record each |
-| `statfs` | counters for blocks. The number of objects has no limit |
+| `statfs` | counters for blocks: those of files as they change, those of nodes as the last checkpoint wrote them. So a checkpoint can change what is free though no file changed. The number of objects has no limit |
 | UUID and label | in the superblock |
 
 What is missing:

@@ -192,43 +192,66 @@ fn statvfs(file: &File) -> Statvfs {
 }
 
 /// `statfs` counts the blocks and inode a synced file takes, and has them
-/// back once the file is removed and synced. Without a limit of inodes it
-/// says that there are none.
+/// back once the file is removed and synced.
+///
+/// Cairn counts the blocks of files as they change, but those of its tree as
+/// the last checkpoint wrote it. A checkpoint between two counts adds what the
+/// tree grew or shrank by since the one before, whatever file did that. The
+/// next comes after 30 seconds or many more changes, so of two rounds in a row
+/// one has none, and there the counts are exact. A file that loses blocks does
+/// so in both.
 fn counts(rng: &mut Rng) {
     let root = must(File::open("/"), "opening /");
+    let data = rng.bytes(4 << 20);
+    let first = count_a_file(&root, &data);
+    if first.is_ok() || (is_on_cairn() && count_a_file(&root, &data).is_ok()) {
+        return;
+    }
+    fail(first.unwrap_err());
+}
+
+/// Counts what is free before a file with `data` comes, while it is there and
+/// after it went. Cairn has no limit of inodes and says that there are none.
+fn count_a_file(root: &File, data: &[u8]) -> Result<(), String> {
     let path = format!("{ROOT}/counted");
-    let before = statvfs(&root);
+    let before = statvfs(root);
     if before.bsize != BLOCK || before.blocks == 0 || before.bfree > before.blocks {
         fail(format!(
             "statfs of / gave {} blocks of {}, {} free",
             before.blocks, before.bsize, before.bfree
         ));
     }
-    let len = 4 << 20;
-    must(fs::write(&path, rng.bytes(len)), "writing the counted file");
+    must(fs::write(&path, data), "writing the counted file");
     must(
         File::open(&path).and_then(|file| file.sync_all()),
         "fsync of the counted file",
     );
-    let during = statvfs(&root);
-    let taken = before.bfree.saturating_sub(during.bfree);
-    let inode = u64::from(!is_on_cairn());
-    if taken < len as u64 / BLOCK || before.ffree != during.ffree + inode {
-        fail(format!(
-            "a {len}-byte file took {taken} blocks and {} inodes in statfs",
-            before.ffree as i64 - during.ffree as i64
-        ));
-    }
+    let during = statvfs(root);
     must(fs::remove_file(&path), "removing the counted file");
     // SAFETY: a plain call on an open descriptor.
     check(unsafe { syncfs(root.as_raw_fd()) }, "syncfs");
-    let after = statvfs(&root);
+    let after = statvfs(root);
+
+    let len = data.len() as u64 / BLOCK;
+    let taken = before.bfree as i64 - during.bfree as i64;
+    let (is_right, inode) = match is_on_cairn() {
+        true => (taken == len as i64, 0),
+        // ext4 may need blocks for the extents too.
+        false => (taken >= len as i64, 1),
+    };
+    if !is_right || before.ffree != during.ffree + inode {
+        return Err(format!(
+            "a file of {len} blocks took {taken} blocks and {} inodes in statfs",
+            before.ffree as i64 - during.ffree as i64
+        ));
+    }
     if after.bfree != before.bfree || after.ffree != before.ffree {
-        fail(format!(
+        return Err(format!(
             "statfs did not get the counted file back: {} free blocks and {} free inodes, from {} and {}",
             after.bfree, after.ffree, before.bfree, before.ffree
         ));
     }
+    Ok(())
 }
 
 /// Mounts the root's device a second time, opens a file through it, and
