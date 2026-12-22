@@ -44,6 +44,34 @@ fn a_set_holds_what_was_inserted() {
     }
 }
 
+#[test]
+fn pages_taken_out_leave_the_rest() {
+    let mut random = Random(0x2545_f491_4f6c_dd1d);
+    for _ in 0..500 {
+        let (mut set, mut other) = (PageSet::new(), PageSet::new());
+        for _ in 0..random.below(20) {
+            let start = random.below(1000);
+            set.insert(start..start + random.below(90));
+            let start = random.below(1000);
+            other.insert(start..start + random.below(90));
+        }
+        let all = pages(&set);
+        let mut rest = set.clone();
+        let count = random.below(700) as usize;
+        let first = rest.take_first(count);
+        let (head, tail) = all.split_at(count.min(all.len()));
+        assert_eq!((pages(&first), pages(&rest)), (head.into(), tail.into()));
+        assert_eq!((first.len(), rest.len()), (head.len(), tail.len()));
+
+        let mut rest = set.clone();
+        let common = rest.take_common(&other);
+        let (both, own): (Vec<u64>, Vec<u64>) =
+            all.iter().partition(|&&index| other.contains(index));
+        assert_eq!((common.len(), rest.len()), (both.len(), own.len()));
+        assert_eq!((pages(&common), pages(&rest)), (both, own));
+    }
+}
+
 /// The runs of `set` inside `range`, as their starts and ends.
 fn runs(set: &PageSet, range: Range<u64>) -> Vec<(u64, u64)> {
     set.runs(range).map(|run| (run.start, run.end)).collect()

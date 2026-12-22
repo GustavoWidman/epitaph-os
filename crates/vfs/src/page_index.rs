@@ -92,6 +92,50 @@ impl PageSet {
         }
     }
 
+    /// Takes the first `count` pages out, or all if there are fewer.
+    pub fn take_first(&mut self, count: usize) -> PageSet {
+        let mut taken = PageSet::new();
+        while taken.len < count {
+            let Some((key, word)) = self.words.pop_first() else {
+                break;
+            };
+            let mut rest = word;
+            let room = count - taken.len;
+            for _ in 0..room.min(word.count_ones() as usize) {
+                rest &= rest - 1;
+            }
+            taken.words.insert(key, word & !rest);
+            taken.len += (word & !rest).count_ones() as usize;
+            if rest != 0 {
+                self.words.insert(key, rest);
+            }
+        }
+        self.len -= taken.len;
+        taken
+    }
+
+    /// Takes the pages that are in `other` too out, and returns them.
+    pub fn take_common(&mut self, other: &PageSet) -> PageSet {
+        let mut taken = PageSet::new();
+        for (&key, &bits) in &other.words {
+            let Some(word) = self.words.get_mut(&key) else {
+                continue;
+            };
+            let common = *word & bits;
+            if common == 0 {
+                continue;
+            }
+            *word &= !common;
+            if *word == 0 {
+                self.words.remove(&key);
+            }
+            taken.words.insert(key, common);
+            taken.len += common.count_ones() as usize;
+        }
+        self.len -= taken.len;
+        taken
+    }
+
     /// The runs of consecutive pages of the set inside `range`, in order.
     pub fn runs(&self, range: Range<u64>) -> impl Iterator<Item = Range<u64>> + '_ {
         let mut at = range.start;
