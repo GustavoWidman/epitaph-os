@@ -2,11 +2,12 @@ name: reference
 
 # The same tests on Linux for aarch64, which say whether a test is right rather
 # than whether Epitaph is. The runners emulate aarch64, so they run apart from
-# the checks a pull request waits for.
+# the checks a pull request waits for. So does the build of the flake's package,
+# which nothing else tries before a release.
 on:
   push:
     branches: [main]
-    paths: [flake.lock, flake.nix, crates/xtask/**, userspace/**]
+    paths: [flake.lock, flake.nix, crates/xtask/**, nixos/installed/package.nix, userspace/**]
   workflow_dispatch:
 
 concurrency:
@@ -101,3 +102,15 @@ jobs:
             build/test-logs/
             build/test-results.json
           if-no-files-found: ignore
+
+  package:
+    name: Package from source for x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with:
+          cache: package
+      - name: Build it in the sandbox of Nix
+        run: nix build --keep-going --no-link --print-build-logs .#epitaph
