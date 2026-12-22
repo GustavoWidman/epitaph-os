@@ -15,6 +15,7 @@ pub(crate) mod firmware;
 mod gic;
 mod gicv2m;
 mod its;
+pub mod kexec;
 mod paging;
 mod pl011;
 mod platform;

@@ -75,7 +75,7 @@ The loader tags its own allocations with OS-loader memory types so the kernel ca
 | `0x8000_0001` | Page tables built by the loader |
 | `0x8000_0002` | `BootInfo`, the command line, the random seed, the SMBIOS table and the final memory map |
 | `0x8000_0003` | The initramfs, read from `/EFI/epitaph/initramfs-<arch>.cpio` |
-| `0x8000_0004` | Tables that an interrupt controller goes on using, which a kernel leaves to the next one. The loader makes none. |
+| `0x8000_0004` | Tables that an interrupt controller goes on using, which a kernel leaves to [the next one](#starting-another-kernel). The loader makes none. |
 
 `epitaph.initramfs=` names another initramfs. With both options, entries with different kernels fit on one boot volume. A file that an option names has to be there, and only the default initramfs may be missing.
 
@@ -96,6 +96,37 @@ The loader gathers a seed for the kernel's random number generator: 32 bytes fro
 It then exits boot services and jumps to the kernel entry with the direct-map address of `BootInfo` in the first argument register. `BootInfo` fields that name loader buffers hold physical addresses.
 
 The kernel hands conventional, boot-services and loader memory to its frame allocator. Once it can allocate frames it removes the identity map and frees the identity tables; the kernel tables stay reserved.
+
+## Starting another kernel
+
+`kexec_file_load` and `reboot` with `LINUX_REBOOT_CMD_KEXEC` start another Epitaph kernel in place of the running one, without the firmware. `systemctl kexec` does so after stopping the units, and so does `systemctl reboot` while a kernel is loaded, as with systemd; [nixos.md](nixos.md#a-new-kernel-without-the-firmware) shows both.
+
+`kexec_file_load` does the loader's work while everything still runs. It takes an Epitaph kernel for the same architecture whose note names the same version of `BootInfo`, and answers every other file as Linux does one that is no kernel: `EINVAL` on `aarch64` and `ENOEXEC` on `x86_64`. It copies the kernel and the initramfs into free frames, wherever they are, and builds page tables, `BootInfo`, a random seed and the memory map for them. The next kernel gets the framebuffer, the firmware's runtime services and copies of its SMBIOS and memory attributes tables as this one did. All that can fail fails here, and leaves what was loaded before in place. A kernel for a crash (`KEXEC_FILE_ON_CRASH`) is refused with `EINVAL`. **The kernel does not check a signature**: whoever has `CAP_SYS_BOOT` in the first user namespace can start any kernel, as on a Linux without `CONFIG_KEXEC_SIG`. `/sys/kernel/kexec_loaded` tells whether one is loaded. `kexec_load`, which takes segments and not files, is not there.
+
+Two things have to be in one piece, which free memory may not have. `BootInfo` and what it points at grows with the number of pieces that the kernel and the initramfs are in, as each takes up to two lines of the memory map. It waits in single pages and goes to its place last, over the 16 bytes that the running kernel notes on every frame, which are always in one piece and which it needs no more by then. The next kernel needs such a place for its own notes, a 256th of the memory. The load chooses it first, twice as large where there is room, as a later kernel may note more, and keeps the kernel, the initramfs and the page tables out of it. What else is there does not matter, as nothing of it is needed after the start.
+
+`reboot` then goes on on the CPU that the firmware started:
+
+1. Every disk is flushed and every device that can write to memory is stopped. Each PCI driver says how its device stops, by a reset of the device or of its queues, and the kernel takes the right to write to memory from the device right after that. A device that no driver has taken loses that right as well, and so do the bridges, after the devices behind them, as with Linux. The next kernel turns the bridges on again when it looks for devices.
+2. The other CPUs stop. On `aarch64` they turn themselves off through PSCI, which the kernel waits for. On `x86_64` the kernel first masks the lines of the I/O APICs, and the CPUs then halt with interrupts off until the next kernel sends them an INIT.
+3. The interrupt controllers stop: on `x86_64` the local APICs and what KVM writes to memory for the guest; on `aarch64` the GIC's CPU interfaces, distributor and ITS.
+4. `BootInfo` goes to its place. A failure from here on is only named on the console, without the calls on the stack, and the machine resets.
+5. A page of code that is mapped at its physical address loads the next kernel's page tables and jumps to it, with the registers as the loader leaves them.
+
+If a device, a CPU or an interrupt controller does not come to rest, memory is not safe from it, and the machine resets through the firmware.
+
+A GIC need not let go of the tables of its message interrupts (LPIs) once they are on. The next kernel therefore gets them in the memory map as `0x8000_0004`, reads their addresses and their size from the GIC's registers and uses the same ones, with as many interrupts as the kernel before had. If the memory map does not have all of a table and the GIC does not let go of it, the CPU gets no message interrupts, which the log says. A kernel passes on every table it was left, even those it does not use. Everything else in the machine the next kernel sets up from the start, whatever state it is in.
+
+The next kernel checks the first step. When it finds the PCI functions, before any of its drivers starts, it reads which of them may write to memory (the bus master bit of the command register), and logs an error with the address of each one: `Epitaph 0000:00:04.0: may still write to memory`. It does not stop the device, as memory may be damaged by then. A device that lost only that right may still be at work, with the addresses of the last kernel, and gets the right back from its driver. So the drivers for virtio, NVMe, AHCI, xHCI and Intel's network cards also look whether their device runs before they reset it, and log `Epitaph 0000:00:04.0: was not reset`. After a start by the firmware, which leaves devices on, nobody looks.
+
+The first check covers the PCI functions on the buses that the ACPI MCFG lists, also those behind bridges, but not:
+
+- host and ISA bridges (class `06` without a bus behind them), whose bit many chipsets tie to on;
+- devices that are no PCI functions, such as a virtio-mmio device or a USB controller of the chip itself;
+- the tables that the GIC writes, which stay reserved from one kernel to the next;
+- what a device wrote before the last kernel stopped it.
+
+The filesystems are not unmounted by the kernel. PID 1 does that before the call; without it the next kernel replays the journal of an ext4 root, as after a crash.
 
 ## Real hardware
 

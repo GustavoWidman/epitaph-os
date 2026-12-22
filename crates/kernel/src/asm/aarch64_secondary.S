@@ -36,6 +36,17 @@ aarch64_secondary_start:
     mov sp, x2
     mov x0, x3
     br x4
+
+// Leaves the kernel for another one, with x0 as above. The caller runs with
+// the MMU on and maps this page one to one as well.
+.global aarch64_leave_kernel
+aarch64_leave_kernel:
+    dsb sy
+    mrs x1, sctlr_el1
+    bic x1, x1, #1
+    msr sctlr_el1, x1
+    isb
+    b aarch64_secondary_start
 .global aarch64_secondary_end
 aarch64_secondary_end:
 .text

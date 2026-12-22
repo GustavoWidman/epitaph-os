@@ -9,7 +9,7 @@ use virtio::{Layout, SplitQueue};
 
 use crate::{
     block::Shutdown,
-    device::poll,
+    device::{self, poll},
     mm::{frame, PhysAddr},
     mmio::Registers,
     pci::{Function, CAP_VENDOR},
@@ -144,14 +144,16 @@ impl Transport {
         let map = |window: &Window| {
             function.registers(window.bar, u64::from(window.offset), window.len as usize)
         };
-        Ok(Transport {
+        let transport = Transport {
             common: map(&common)?,
             notify: map(&notify)?,
             notify_multiplier,
             device: Config(map(&device)?),
             reset_limit: RESET_LIMIT,
             function,
-        })
+        };
+        device::found(&transport.function, transport.read8(DEVICE_STATUS) != 0);
+        Ok(transport)
     }
 
     /// A device that was unplugged, whose registers read as ones, for tests.

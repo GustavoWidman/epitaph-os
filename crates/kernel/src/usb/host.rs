@@ -287,6 +287,7 @@ impl Host {
             (regs.read::<u32>(RTSOFF) as usize & !31) + INTERRUPTER,
             INTERRUPTER,
         )?;
+        device::found(&function, op.read::<u32>(USBCMD) & RUN != 0);
         for cap in &protocols {
             if let &Capability::Legacy(at) = cap {
                 let ownership = regs.read::<u32>(at);

@@ -1198,6 +1198,7 @@ dependencies = [
  "gpt 0.0.0",
  "intel-net",
  "ipc",
+ "kexec",
  "keymap",
  "keys",
  "klog",

@@ -95,7 +95,7 @@ pub(super) fn share_acknowledgements() {
 }
 
 /// Has KVM say how much time it steals from this CPU. The boot CPU calls it
-/// first. KVM stops when the CPU is reset.
+/// first. KVM stops at [`stop_sharing`], and when the CPU is reset.
 pub(super) fn count_stolen_time() {
     static AREAS: Once<Option<PhysAddr>> = Once::new();
     const _: () = assert!(size_of::<[stolen_time::Area; MAX_CPUS]>() <= PAGE_SIZE);
@@ -113,6 +113,17 @@ pub(super) fn count_stolen_time() {
         unsafe { stolen_time::tell(cpu, area) };
     }
     write_msr(MSR_STEAL_TIME, area | STEAL_TIME_ENABLE);
+}
+
+/// Has KVM write no more to this CPU's word, nor to where it counts the
+/// time it steals.
+pub(super) fn stop_sharing() {
+    if WORDS.load(Ordering::Relaxed) != 0 {
+        write_msr(MSR_PV_EOI, 0);
+    }
+    if features() & FEATURE_STEAL_TIME != 0 {
+        write_msr(MSR_STEAL_TIME, 0);
+    }
 }
 
 /// Acknowledges the interrupt being served, if KVM said that it looks for

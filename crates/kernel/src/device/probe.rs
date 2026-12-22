@@ -5,7 +5,7 @@ use alloc::{collections::BTreeMap, format, string::ToString, sync::Arc, vec::Vec
 use super::{add, Device, What};
 use crate::{
     block::{self, ahci, nvme, virtio_blk, virtio_scsi, Shutdown},
-    log,
+    log, mm,
     netdev::{intel, virtio_net},
     pci::{self, Function},
     random::virtio_rng,
@@ -126,6 +126,9 @@ pub fn probe() {
     // Sizing PCI BARs briefly disables memory decoding, including writes
     // to the firmware framebuffer. Finish before starting the display worker.
     let functions = pci::functions();
+    if mm::boot_info().is_from_a_kernel() {
+        name_unstopped(&functions);
+    }
     super::add_fixed();
     #[cfg(target_arch = "x86_64")]
     {
@@ -173,12 +176,41 @@ pub fn probe() {
     crate::usb::start();
 }
 
+/// Names every function that the kernel before this one left able to write to
+/// memory. It leaves them so: what they wrote by then is written, and a
+/// function that is silently stopped here would hide the fault of that kernel.
+///
+/// Host and ISA bridges are left out, as many chipsets tie their bus
+/// mastering to on. Bridges to other PCI buses are not.
+///
+/// Only PCI functions have such a switch to look at. Of the other devices that
+/// the kernel has drivers for, the GIC alone writes to memory by itself, to
+/// tables that stay where they are. The virtio-mmio disks of QEMU's `virt`
+/// machine are the firmware's, which resets them before the first kernel runs.
+fn name_unstopped(functions: &[Function]) {
+    for function in functions.iter().filter(|it| it.was_bus_master) {
+        if function.is_bridge() || !function.is_passing_on() {
+            let address = function.address;
+            log!(Error, "Epitaph {address}: may still write to memory");
+        }
+    }
+}
+
+/// A driver found its device as `is_at_work` says, before it changed that.
+/// After a start by another kernel no device is, as that one resets them all;
+/// a device that only lost the right to write to memory still is.
+pub fn found(function: &Function, is_at_work: bool) {
+    if is_at_work && mm::boot_info().is_from_a_kernel() {
+        log!(Error, "Epitaph {}: was not reset", function.address);
+    }
+}
+
 /// Empties the disks' caches and brings every device to rest for good, the
 /// last one found first. Fails if one may still reach memory.
 ///
-/// Whatever has no driver, or was left on by the firmware, is kept from memory
-/// before another kernel starts. A bridge only passes on what others send, and
-/// the next kernel counts on the firmware's having set it up.
+/// Every PCI function is kept from memory before another kernel starts, also
+/// one that has no driver or was left on by the firmware. A bridge comes after
+/// those behind it, and may stay as it is: it only passes on what they send.
 pub fn shut_down(how: Shutdown) -> Result<(), &'static str> {
     block::shut_down(how);
     let devices = super::all();
@@ -200,9 +232,14 @@ pub fn shut_down(how: Shutdown) -> Result<(), &'static str> {
         }
     }
     if how == Shutdown::NextKernel {
-        for function in devices.iter().filter_map(|it| its_own(it)) {
+        // Those without a driver, and the bridges, each of which was found
+        // before those behind it.
+        for device in devices.iter().rev() {
+            let What::Pci(function) = &device.what else {
+                continue;
+            };
             function.disable_bus_master();
-            if function.is_bus_master() {
+            if function.is_bus_master() && !function.is_passing_on() {
                 log!(Error, "Epitaph {}: it stays bus master", function.address);
                 result = Err("a device does not stop");
             }
@@ -221,6 +258,7 @@ fn function_of(device: &Device) -> Option<&Function> {
 }
 
 /// The function that a device is, if that is no bridge.
+#[cfg(feature = "ktest")]
 fn its_own(device: &Device) -> Option<&Function> {
     match &device.what {
         What::Pci(function) if !function.is_passing_on() => Some(function),

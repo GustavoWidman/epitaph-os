@@ -21,6 +21,7 @@ use crate::{
     device::{self, Subsystem, What},
     dmi, firmware,
     inet::netfilter,
+    kexec,
     namespace::Net,
     netdev::netlink::uevent,
     percpu::{self, MAX_CPUS},
@@ -279,6 +280,11 @@ const KERNEL: &[File<()>] = &[
     File::fixed("cpu_byteorder", "little\n"),
     // Programs may have capabilities of their own.
     File::fixed("fscaps", "1\n"),
+    // No kernel can be kept ready for a crash.
+    File::fixed("kexec_crash_loaded", "0\n"),
+    File::text("kexec_loaded", |_| {
+        Ok(format!("{}\n", u8::from(kexec::is_loaded())))
+    }),
     File {
         name: "notes",
         read: Read::Bytes(|_| notes().to_vec(), |_| notes().len() as u64),

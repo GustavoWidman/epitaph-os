@@ -150,6 +150,7 @@ pub fn probe(on: &Arc<device::Device>, function: Function) -> Result<()> {
     };
     let io = Bar(function.registers(0, 0, window)?, function.clone());
     function.enable();
+    device::found(&function, io.read(RCTL) & ENABLE != 0);
     model.reset(&io)?;
     let mac = Mac(model.address(&io)?);
     model.negotiate(&io)?;

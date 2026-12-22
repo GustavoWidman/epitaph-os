@@ -68,6 +68,7 @@ ptrace.workspace = true
 random = { path = "../random" }
 scsi = { path = "../scsi" }
 swap = { path = "../swap" }
+kexec = { path = "../kexec" }
 keymap = { path = "../keymap" }
 tty = { path = "../tty" }
 smbios.workspace = true

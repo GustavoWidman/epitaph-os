@@ -16,6 +16,7 @@ use crate::{
     cgroup::memory,
     device,
     exec::Strings,
+    kexec,
     mm::{user::MMAP_MIN, VirtAddr, PAGE_SIZE, USER_END},
     power,
     process::{
@@ -540,10 +541,11 @@ const REBOOT_CMD_CAD_ON: u32 = 0x89ab_cdef;
 const REBOOT_CMD_CAD_OFF: u32 = 0x0000_0000;
 const REBOOT_CMD_POWER_OFF: u32 = 0x4321_fedc;
 const REBOOT_CMD_RESTART2: u32 = 0xa1b2_c3d4;
+const REBOOT_CMD_KEXEC: u32 = 0x4558_4543;
 
-/// `reboot`, with `CAP_SYS_BOOT`: power off, halt or reset the machine, with
-/// the disks' own caches emptied first. In a pid namespace it ends that
-/// with a signal that tells how.
+/// `reboot`, with `CAP_SYS_BOOT`: power off, halt or reset the machine, or
+/// start the kernel that `kexec_file_load` loaded, with the disks' own caches
+/// emptied first. In a pid namespace it ends that with a signal that tells how.
 /// Ctrl-Alt-Delete can either restart the machine or signal init.
 pub fn reboot(magic1: u32, magic2: u32, cmd: u32) -> Result {
     let process = current().process().clone();
@@ -576,6 +578,7 @@ pub fn reboot(magic1: u32, magic2: u32, cmd: u32) -> Result {
             let _ = device::shut_down(Shutdown::Restart);
             power::reset()
         }
+        REBOOT_CMD_KEXEC => Err(kexec::start()),
         _ => Err(Errno::EINVAL),
     }
 }

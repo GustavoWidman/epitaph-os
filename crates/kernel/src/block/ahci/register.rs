@@ -12,7 +12,7 @@ pub const PORT_SIZE: usize = 0x80;
 
 pub const AE: u32 = 1 << 31;
 pub const HR: u32 = 1;
-const INTERRUPT_ENABLE: u32 = 1 << 1;
+pub const INTERRUPT_ENABLE: u32 = 1 << 1;
 pub const ENABLE: u32 = AE | INTERRUPT_ENABLE;
 pub const BIOS_HANDOFF: u32 = 1;
 pub const BIOS_OWNED: u32 = 1;

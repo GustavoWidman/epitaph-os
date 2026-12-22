@@ -13,7 +13,7 @@ use backtrace::Text;
 
 use crate::{
     arch::{Context, CurrentArch},
-    console,
+    console, fatal,
     mm::{
         paging::{self, kernel_root},
         stack::LARGE_STACK_PAGES,
@@ -67,7 +67,7 @@ impl Stop {
     /// stack here.
     pub(crate) fn print(&self) {
         static PRINTED: AtomicBool = AtomicBool::new(false);
-        if !PRINTED.swap(true, Ordering::Relaxed) {
+        if fatal::has_notes() && !PRINTED.swap(true, Ordering::Relaxed) {
             console::print_unlocked(format_args!("{self}\n"));
         }
     }

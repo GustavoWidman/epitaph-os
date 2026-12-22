@@ -119,6 +119,14 @@ pub struct BootInfo {
     pub efi_attributes_len: u64,
 }
 
+impl BootInfo {
+    /// Whether another kernel wrote this, and not the loader, for which both
+    /// memory maps are one.
+    pub fn is_from_a_kernel(&self) -> bool {
+        self.firmware_map_phys != self.memory_map_phys
+    }
+}
+
 /// A piece of memory. It starts at a page, and where another one continues it,
 /// it ends at one.
 #[repr(C)]
