@@ -393,7 +393,8 @@ pub struct Unit {
     pub survive_final_kill: bool,
     pub on_failure_job_mode: JobMode,
     pub job_timeout: Usec,
-    pub job_running_timeout: Usec,
+    /// Without one, `job_timeout` counts for the time a job runs too.
+    pub job_running_timeout: Option<Usec>,
     pub job_timeout_action: EmergencyAction,
     pub start_limit_interval: Usec,
     pub start_limit_burst: u32,
@@ -507,7 +508,7 @@ impl Unit {
             } else {
                 INFINITY
             },
-            job_running_timeout: INFINITY,
+            job_running_timeout: None,
             job_timeout_action: EmergencyAction::None,
             start_limit_interval: 10 * SEC,
             start_limit_burst: 5,
@@ -784,11 +785,8 @@ impl Unit {
             "OnFailureJobMode" => {
                 self.on_failure_job_mode = JobMode::parse(value).ok_or("not a job mode")?;
             }
-            "JobTimeoutSec" => {
-                self.job_timeout = timeout(value)?;
-                self.job_running_timeout = self.job_timeout;
-            }
-            "JobRunningTimeoutSec" => self.job_running_timeout = timeout(value)?,
+            "JobTimeoutSec" => self.job_timeout = timeout(value)?,
+            "JobRunningTimeoutSec" => self.job_running_timeout = Some(timeout(value)?),
             "JobTimeoutAction" => self.job_timeout_action = action(value)?,
             "StartLimitIntervalSec" | "StartLimitInterval" => {
                 self.start_limit_interval = span(value)?;

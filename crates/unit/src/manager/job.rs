@@ -414,7 +414,8 @@ impl<F: Files> Manager<F> {
             return;
         }
         let unit = job.unit;
-        let limit = self.units[unit].unit.job_running_timeout;
+        let config = &self.units[unit].unit;
+        let limit = config.job_running_timeout.unwrap_or(config.job_timeout);
         let now = self.clock.monotonic;
         let job = self.jobs.get_mut(&id).expect("looked up above");
         job.state = JobState::Running;
