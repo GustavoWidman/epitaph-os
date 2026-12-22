@@ -900,7 +900,8 @@ impl<F: Files> Manager<F> {
                 return false;
             }
             if exit.is_in(&service.restart_force) {
-                return true;
+                // A oneshot service that did its work is done.
+                return service.kind != Type::Oneshot || state.outcome != Outcome::Success;
             }
         }
         let outcome = state.outcome;
@@ -1462,7 +1463,8 @@ impl<F: Files> Manager<F> {
             }
             Phase::FinalSigterm | Phase::FinalSigkill => {
                 self.log_unit(unit, 4, "processes of it do not end, giving up on them");
-                self.enter_dead(unit, Outcome::Timeout, true);
+                // Whom SIGKILL was kept from may well go on running.
+                self.enter_dead(unit, Outcome::Timeout, phase == Phase::FinalSigkill);
             }
             Phase::AutoRestart => {
                 let stopping = self.units[unit]
