@@ -122,10 +122,9 @@ const NAME_CHANGE_BLOCKS: u64 = 9;
 /// one waits for the commit, so that others do not wait for the filesystem
 /// meanwhile.
 const SMALL_FILE: u64 = 4 << 20;
-/// How many commits a change that finds no room waits for, as on Linux. The
-/// blocks that one gives back may be gone again before the change gets to
-/// them, while others free as many for the next.
-const TRIES_FOR_ROOM: usize = 3;
+/// The most commits that a change waits for when it finds no room, as on
+/// Linux.
+const COMMITS_FOR_ROOM: usize = 3;
 /// What [`Node`] knows about a file's capabilities.
 const FILE_CAPS_UNKNOWN: u8 = 0;
 const FILE_CAPS_NONE: u8 = 1;
@@ -493,6 +492,9 @@ struct Shared {
     /// used, so a write that would not find room at writeback fails at
     /// once with `ENOSPC`.
     reserved: AtomicU64,
+    /// Blocks that the holder of `committing` waits for, which nobody else
+    /// may take; see [`Claim`].
+    claimed: AtomicU64,
     /// The inodes on the orphan list: unlinked while something held them, or
     /// not named yet.
     orphans: SpinLock<BTreeSet<u32>>,
@@ -531,6 +533,84 @@ impl Drop for Turn<'_> {
         self.one = None;
         self.room.wake_all();
     }
+}
+
+/// Where a search for room can lose to others, for tests to have it lose.
+pub(crate) mod pause {
+    #[derive(Clone, Copy, PartialEq)]
+    pub(crate) enum Point {
+        /// It found none, and has not asked for its turn to commit.
+        NoRoom,
+        /// It has its turn and is about to try.
+        Turn,
+    }
+
+    #[cfg(feature = "ktest")]
+    mod hook {
+        use alloc::sync::Arc;
+
+        use super::Point;
+        use crate::sync::SpinLock;
+
+        type Hook = Arc<dyn Fn(Point) + Send + Sync>;
+        static HOOK: SpinLock<Option<Hook>> = SpinLock::new(None);
+
+        /// Has every thread that comes to a point run `hook`.
+        pub(crate) fn set(hook: Option<Hook>) {
+            *HOOK.lock() = hook;
+        }
+
+        pub(crate) fn come_to(point: Point) {
+            let hook = HOOK.lock().clone();
+            if let Some(hook) = hook {
+                hook(point);
+            }
+        }
+    }
+
+    #[cfg(feature = "ktest")]
+    pub(crate) use hook::{come_to, set};
+
+    #[cfg(not(feature = "ktest"))]
+    pub(crate) fn come_to(_: Point) {}
+}
+
+/// What a try to change the filesystem came to.
+enum Tried<T> {
+    Done(T),
+    /// A commit may bring the room it lacks: this many blocks beside those
+    /// promised to others, or 0 if it was promised its own.
+    Lacks(u64),
+}
+
+/// The blocks that a caller waits for while it holds `committing`. Everybody
+/// else leaves them alone, so what a commit gives back is still there when the
+/// caller gets to it. Who fails for that waits for `committing` next. Blocks
+/// that were promised before are not the claim's: a writeback takes them
+/// without a look at it.
+struct Claim<'a>(&'a Shared);
+
+impl Claim<'_> {
+    /// Has it be `blocks` at least.
+    fn raise(&self, blocks: u64) {
+        if blocks > self.0.claimed.load(Ordering::Relaxed) {
+            self.0.claimed.store(blocks, Ordering::Relaxed);
+            // Those that did not see it are through with their try after this.
+            drop(self.0.fs.write());
+        }
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.0.claimed.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Whether the calling thread is about to end.
+fn is_killed() -> bool {
+    let task = sched::current();
+    task.user().is_some_and(process::signal::is_killed)
 }
 
 impl Shared {
@@ -723,42 +803,62 @@ impl Shared {
         let attempt = || {
             let result = change(&mut self.fs.write());
             match result {
-                Err(Error::NoSpace) => Ok(None),
-                result => result.map(Some).map_err(report),
+                Err(Error::NoSpace) => Ok(Tried::Lacks(0)),
+                result => result.map(Tried::Done).map_err(report),
             }
         };
-        let first = attempt()?;
-        first.map_or_else(|| self.after_commits(attempt, || self.commit_frees()), Ok)
+        match attempt()? {
+            Tried::Done(done) => Ok(done),
+            Tried::Lacks(blocks) => self.after_commits(blocks, attempt, |_| self.commit_frees()),
+        }
     }
 
-    /// What `attempt` makes, tried again after each of up to
-    /// [`TRIES_FOR_ROOM`] commits while it finds no room, which it says with
-    /// `None`: blocks freed by the running transaction come back only with
-    /// its commit, and others may take them first. `frees` says whether a
-    /// commit gives back what it lacks. Without any to come back there is no
-    /// commit, so a call that fails on a full disk stays cheap, but one more
-    /// try, as a commit may have ended since the last. No trim holds blocks
-    /// during these tries.
+    /// What `attempt` makes, tried again after commits for as long as it lacks
+    /// room, at first `lacks` blocks: those that the running transaction freed
+    /// come back only with its commit. `attempt` is not to look at the claim,
+    /// which is the caller's own here.
+    ///
+    /// `frees` says whether a commit gives back what is lacking, and is asked
+    /// after each try that failed: what others took before it and have given
+    /// back since counts. When it says no there is no commit, so a call that
+    /// fails on a full disk stays cheap.
+    ///
+    /// It ends though others go on to remove files. They get no new blocks
+    /// while the [`Claim`] stands, so what is free only grows, and the first
+    /// commit that `frees` hopes for is enough. The commits after that are for
+    /// what a writeback may take beside its promise, for the extents of its
+    /// file, or for a change without a claim, and there are no more than
+    /// [`COMMITS_FOR_ROOM`]. A caller that is killed gets `EINTR`, but for a
+    /// change that has its blocks promised, which may be a writeback's.
+    ///
+    /// No trim holds blocks during these tries.
     fn after_commits<T>(
         &self,
-        attempt: impl Fn() -> Result<Option<T>, Errno>,
-        frees: impl Fn() -> bool,
+        mut lacks: u64,
+        attempt: impl Fn() -> Result<Tried<T>, Errno>,
+        frees: impl Fn(u64) -> bool,
     ) -> Result<T, Errno> {
         if !sched::may_wait() {
             return Err(Errno::EAGAIN);
         }
+        pause::come_to(pause::Point::NoRoom);
         let _one = self.turn_to_commit();
-        for _ in 0..TRIES_FOR_ROOM {
-            let frees = frees();
-            if frees {
-                self.commit_in_turn(None)?;
+        let claim = Claim(self);
+        claim.raise(lacks);
+        for commits in 0.. {
+            pause::come_to(pause::Point::Turn);
+            match attempt()? {
+                Tried::Done(done) => return Ok(done),
+                Tried::Lacks(blocks) => lacks = blocks,
             }
-            if let Some(done) = attempt()? {
-                return Ok(done);
-            }
-            if !frees {
+            claim.raise(lacks);
+            if commits == COMMITS_FOR_ROOM || !frees(lacks) {
                 break;
             }
+            if lacks != 0 && is_killed() {
+                return Err(Errno::EINTR);
+            }
+            self.commit_in_turn(None)?;
         }
         Err(Errno::ENOSPC)
     }
@@ -768,6 +868,36 @@ impl Shared {
     fn commit_frees(&self) -> bool {
         let freed = self.fs.read().stats().uncommitted_blocks;
         freed > 0 || self.any_doomed()
+    }
+
+    /// Whether a commit makes room for `blocks` blocks beside those promised:
+    /// with those freed since the last one and those of unlinked files that
+    /// nothing holds any more.
+    fn commit_makes_room(&self, blocks: u64) -> bool {
+        let (free, promised) = {
+            let fs = self.fs.read();
+            let promised = self.reserved.load(Ordering::Relaxed);
+            (fs.stats().free_blocks, promised)
+        };
+        self.commit_frees() && promised + blocks <= free + self.doomed_blocks()
+    }
+
+    /// How many blocks the unlinked files have, or were promised, that nothing
+    /// holds any more. So nothing has their inner locks either, under which
+    /// others take the ones held here.
+    fn doomed_blocks(&self) -> u64 {
+        let orphans = self.orphans.lock();
+        let (nodes, dirty) = (self.nodes.lock(), self.dirty.lock());
+        let doomed = orphans.iter().filter_map(|ino| {
+            let node = nodes.get(ino)?;
+            is_doomed(node, &dirty).then_some(node)
+        });
+        doomed
+            .map(|node| {
+                let sectors = node.raw.lock().blocks;
+                sectors * SECTOR_SIZE / self.block_size + node.delayed.lock().len() as u64
+            })
+            .sum()
     }
 
     /// Whether an unlinked file that nothing holds any more is yet to be
@@ -947,10 +1077,6 @@ impl Shared {
     /// which must not go on to wait for the same disk in a commit. The caller
     /// holds no writeback lock, as a wave may wait for that.
     fn wait_for_removed(&self) -> Result<(), Errno> {
-        let is_killed = || {
-            let task = sched::current();
-            task.user().is_some_and(process::signal::is_killed)
-        };
         let mut next = 0;
         while let Some(ino) = self.first_removed_in_wave(next..) {
             next = ino + 1;
@@ -1043,25 +1169,29 @@ impl Shared {
     }
 
     /// Promises `blocks` blocks to pages that have none yet, if the
-    /// filesystem has them beside its other promises and a margin for the
-    /// extent tree blocks their writeback may need, as Linux keeps one, and
-    /// beside what is kept from the caller.
-    /// `None` when it may have them after a commit.
-    fn reserve(&self, fs: &Filesystem<Source>, blocks: u64) -> Result<Option<()>, Errno> {
+    /// filesystem has them beside its other promises, the `claimed` ones and a
+    /// margin for the extent tree blocks their writeback may need, as Linux
+    /// keeps one, and beside what is kept from the caller.
+    fn reserve(
+        &self,
+        fs: &Filesystem<Source>,
+        blocks: u64,
+        claimed: u64,
+    ) -> Result<Tried<()>, Errno> {
         if blocks == 0 {
-            return Ok(Some(()));
+            return Ok(Tried::Done(()));
         }
         let stats = fs.stats();
-        let margin = spare_blocks(&stats) + self.kept_from_caller();
+        let lacks = blocks + spare_blocks(&stats) + self.kept_from_caller();
         let promised = self
             .reserved
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |promised| {
                 let free = stats.free_blocks - stats.uncommitted_blocks;
-                (promised + blocks + margin <= free).then_some(promised + blocks)
+                (promised + claimed + lacks <= free).then_some(promised + blocks)
             });
         match promised {
-            Ok(_) => Ok(Some(())),
-            Err(promised) => self.after_commit(&stats, promised + blocks + margin),
+            Ok(_) => Ok(Tried::Done(())),
+            Err(promised) => self.after_commit(&stats, promised, lacks),
         }
     }
 
@@ -1070,7 +1200,11 @@ impl Shared {
     /// from the caller it only frees what it can: whether the change needs
     /// any block, and finds one, shows when it runs.
     fn room_for_names(&self) -> Result<(), Errno> {
-        let promised = self.reserved.load(Ordering::Relaxed);
+        let taken = || {
+            let promised = self.reserved.load(Ordering::Relaxed);
+            promised + self.claimed.load(Ordering::Relaxed)
+        };
+        let promised = taken();
         if self.fs.space().fits(promised + self.root_blocks) {
             return Ok(());
         }
@@ -1078,16 +1212,20 @@ impl Shared {
             0 => {}
             kept => self.free_doomed(promised + kept + NAME_CHANGE_BLOCKS)?,
         }
-        if self.fs.space().fits(self.reserved.load(Ordering::Relaxed)) {
+        if self.fs.space().fits(taken()) {
             return Ok(());
         }
-        self.with_room(|fs| {
+        self.with_room(|fs, claimed| {
             let stats = fs.stats();
+            let space = mounted::Space::new(&stats);
             let promised = self.reserved.load(Ordering::Relaxed);
-            if mounted::Space::new(&stats).fits(promised) {
-                return Ok(Some(()));
+            if space.fits(promised + claimed) {
+                return Ok(Tried::Done(()));
             }
-            self.after_commit(&stats, promised + NAME_CHANGE_BLOCKS)
+            match space.fits(promised) {
+                true => Ok(Tried::Lacks(NAME_CHANGE_BLOCKS)),
+                false => self.after_commit(&stats, promised, NAME_CHANGE_BLOCKS),
+            }
         })
     }
 
@@ -1100,27 +1238,37 @@ impl Shared {
         &self,
         change: impl Fn(&mut Filesystem<Source>) -> Result<T, Errno>,
     ) -> Result<T, Errno> {
-        let attempt = || {
-            let result = change(&mut self.write_as_caller());
-            match result {
-                Err(Errno::ENOSPC) => Ok(None),
-                result => result.map(Some),
+        let attempt = |has_turn: bool| {
+            let mut fs = self.write_as_caller();
+            // The last inode is for who waits for one.
+            let is_claimed = !has_turn && self.claimed.load(Ordering::Relaxed) != 0;
+            if is_claimed && fs.stats().free_inodes <= 1 {
+                return Ok(Tried::Lacks(NAME_CHANGE_BLOCKS));
+            }
+            match change(&mut fs) {
+                Err(Errno::ENOSPC) => Ok(Tried::Lacks(NAME_CHANGE_BLOCKS)),
+                result => result.map(Tried::Done),
             }
         };
-        if let Some(done) = attempt()? {
-            return Ok(done);
-        }
+        let lacks = match attempt(false)? {
+            Tried::Done(done) => return Ok(done),
+            Tried::Lacks(blocks) => blocks,
+        };
         if sched::may_wait() {
             self.wait_for_removed()?;
         }
-        self.after_commits(attempt, || {
-            // Blocks are no help to a change that lacks an inode.
-            let has_inodes = self.fs.read().stats().free_inodes != 0;
-            match has_inodes {
-                true => self.commit_frees(),
-                false => self.any_doomed(),
-            }
-        })
+        self.after_commits(
+            lacks,
+            || attempt(true),
+            |_| {
+                // Blocks are no help to a change that lacks an inode.
+                let has_inodes = self.fs.read().stats().free_inodes != 0;
+                match has_inodes {
+                    true => self.commit_frees(),
+                    false => self.any_doomed(),
+                }
+            },
+        )
     }
 
     /// Commits if fewer than `needed` blocks are free, and it frees the
@@ -1143,33 +1291,43 @@ impl Shared {
         Ok(())
     }
 
-    /// `None` if a commit may bring the free blocks up to `needed`, with
-    /// those freed since the last one and those of unlinked files that
-    /// nothing holds any more; `ENOSPC` if not.
-    fn after_commit<T>(&self, stats: &ext4::Stats, needed: u64) -> Result<Option<T>, Errno> {
-        match needed <= stats.free_blocks || !self.orphans.lock().is_empty() {
-            true => Ok(None),
+    /// That a caller lacks room for `lacks` blocks beside the `promised` ones,
+    /// if a commit may bring it, with those freed since the last one and those
+    /// of unlinked files that nothing holds any more; `ENOSPC` if not.
+    fn after_commit<T>(
+        &self,
+        stats: &ext4::Stats,
+        promised: u64,
+        lacks: u64,
+    ) -> Result<Tried<T>, Errno> {
+        match promised + lacks <= stats.free_blocks || !self.orphans.lock().is_empty() {
+            true => Ok(Tried::Lacks(lacks)),
             false => Err(Errno::ENOSPC),
         }
     }
 
-    /// What `attempt` makes of the filesystem, tried again as
-    /// [`Shared::after_commits`] for as long as it says with `None` that it
+    /// What `attempt` makes of the filesystem, beside the blocks that somebody
+    /// else claims, tried again as [`Shared::after_commits`] for as long as it
     /// needs the blocks a commit frees.
     /// The caller holds none of the locks a commit takes, nor a writeback
     /// lock.
     fn with_room<T>(
         &self,
-        attempt: impl Fn(&Filesystem<Source>) -> Result<Option<T>, Errno>,
+        attempt: impl Fn(&Filesystem<Source>, u64) -> Result<Tried<T>, Errno>,
     ) -> Result<T, Errno> {
-        let attempt = || attempt(&self.fs.read());
-        if let Some(done) = attempt()? {
-            return Ok(done);
-        }
+        let first = {
+            let fs = self.fs.read();
+            attempt(&fs, self.claimed.load(Ordering::Relaxed))?
+        };
+        let lacks = match first {
+            Tried::Done(done) => return Ok(done),
+            Tried::Lacks(blocks) => blocks,
+        };
         if sched::may_wait() {
             self.wait_for_removed()?;
         }
-        self.after_commits(attempt, || self.commit_frees())
+        let attempt = || attempt(&self.fs.read(), 0);
+        self.after_commits(lacks, attempt, |blocks| self.commit_makes_room(blocks))
     }
 
     fn unreserve(&self, blocks: u64) {
@@ -1465,11 +1623,16 @@ fn first_doomed(
     dirty: &BTreeMap<u32, Arc<Node>>,
     range: impl RangeBounds<u32>,
 ) -> Option<u32> {
-    orphans.range(range).copied().find(|ino| {
-        nodes
-            .get(ino)
-            .is_some_and(|node| node.raw.lock().links == 0 && !is_held(node, dirty))
-    })
+    orphans
+        .range(range)
+        .copied()
+        .find(|ino| nodes.get(ino).is_some_and(|node| is_doomed(node, dirty)))
+}
+
+/// Whether `node` has no name and nothing holds it any more. The nodes are
+/// locked.
+fn is_doomed(node: &Arc<Node>, dirty: &BTreeMap<u32, Arc<Node>>) -> bool {
+    node.raw.lock().links == 0 && !is_held(node, dirty)
 }
 
 /// Runs the flusher of `shared`: a commit every [`COMMIT_INTERVAL`] that
@@ -1861,6 +2024,7 @@ fn start(
         data_writes: AtomicU64::new(0),
         flushed_writes: AtomicU64::new(0),
         reserved: AtomicU64::new(0),
+        claimed: AtomicU64::new(0),
         orphans: SpinLock::new(BTreeSet::new()),
         kick: AtomicBool::new(false),
         filling: AtomicBool::new(false),
@@ -3588,29 +3752,33 @@ impl Node {
     /// or fails with `ENOSPC`; writeback gives them blocks. Returns the holes
     /// it reserved for.
     fn delay(&self, range: Range<u64>) -> Result<PageSet, Errno> {
-        self.shared.with_room(|fs| {
+        self.shared.with_room(|fs, claimed| {
             let mut holes = PageSet::new();
             for hole in self.holes(fs, range.clone())? {
                 holes.insert(hole);
             }
             if holes.is_empty() {
-                return Ok(Some(holes));
+                return Ok(Tried::Done(holes));
             }
             let mut delayed = self.delayed.lock();
             for run in delayed.runs(range.clone()) {
                 holes.remove(run);
             }
-            Ok(self.shared.reserve(fs, holes.len() as u64)?.map(|()| {
-                delayed.union(&holes);
-                holes
-            }))
+            let reserved = self.shared.reserve(fs, holes.len() as u64, claimed)?;
+            Ok(match reserved {
+                Tried::Done(()) => {
+                    delayed.union(&holes);
+                    Tried::Done(holes)
+                }
+                Tried::Lacks(blocks) => Tried::Lacks(blocks),
+            })
         })
     }
 
     /// Reserves the blocks an `fallocate` of `range` takes beside those its
     /// delayed pages have; the caller gives them back once it has run.
     fn reserve_holes(&self, range: Range<u64>) -> Result<u64, Errno> {
-        self.shared.with_room(|fs| {
+        self.shared.with_room(|fs, claimed| {
             let holes = self.holes(fs, range.clone())?;
             let all: u64 = holes.iter().map(|hole| hole.end - hole.start).sum();
             let delayed: u64 = {
@@ -3621,7 +3789,10 @@ impl Node {
                     .sum()
             };
             let blocks = all.saturating_sub(delayed);
-            Ok(self.shared.reserve(fs, blocks)?.map(|()| blocks))
+            Ok(match self.shared.reserve(fs, blocks, claimed)? {
+                Tried::Done(()) => Tried::Done(blocks),
+                Tried::Lacks(blocks) => Tried::Lacks(blocks),
+            })
         })
     }
 
