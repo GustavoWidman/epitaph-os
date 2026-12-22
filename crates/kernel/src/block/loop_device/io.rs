@@ -244,6 +244,8 @@ impl Work {
     /// A flush, a gap or a change of direction always ends a run.
     fn perform(mut waiting: &[Self]) {
         while let Some((first, rest)) = waiting.split_first() {
+            // A file in memory has nothing to sleep for.
+            sched::reschedule_if_needed();
             let requests = &first.requests;
             let start = &requests[0];
             let mut sectors = start.sectors;
