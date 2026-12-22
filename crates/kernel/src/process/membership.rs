@@ -353,8 +353,10 @@ impl Birthplace {
 /// Makes `task` one of `threads`, with the limits of the calling `thread`,
 /// whom nobody puts under more between the two.
 fn enter(threads: &mut Vec<Arc<Task>>, thread: &Thread, task: &Arc<Task>) {
-    task.user().expect("a user task").inherit_limits(thread);
+    let user = task.user().expect("a user task");
+    user.inherit_limits(thread);
     threads.push(task.clone());
+    user.process().follow_time(task);
 }
 
 /// Has the scheduler run `threads` as ones of group `id`.

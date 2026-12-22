@@ -1501,6 +1501,8 @@ pub struct Thread {
     owes_memory: AtomicBool,
     /// Another thread's `execve` ends this one.
     exit_requested: AtomicBool,
+    /// When the first timer on each clock of its own time is due.
+    cpu_next: cputime::Next,
     /// Something holds the thread in the kernel for as long as a freeze of
     /// its control group would. Written under the lock of the process's
     /// threads.
@@ -1591,6 +1593,7 @@ impl Thread {
             notify: AtomicBool::new(false),
             owes_memory: AtomicBool::new(false),
             exit_requested: AtomicBool::new(false),
+            cpu_next: cputime::Next::never(),
             resting: AtomicBool::new(false),
             work: work::Queue::new(),
             rings: uring::Attached::new(),

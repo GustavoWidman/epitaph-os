@@ -4,11 +4,15 @@
 //!
 //! A process's time is that of its threads, added up when somebody asks, and
 //! what the threads that ended left behind. The timers are looked at by the
-//! tick of a CPU that runs one of its threads.
+//! tick of a CPU that runs one of its threads. While there are any, the
+//! threads also add their time to a sum as they spend it, so that a tick only
+//! compares that with when the first timer is due, however many threads and
+//! timers there are.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::{
-    sync::atomic::{AtomicBool, Ordering},
+    ops::RangeInclusive,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -24,7 +28,7 @@ use super::{
     Pid, Process, Thread,
 };
 use crate::{
-    sched::{Sample, Split, Task, TICK},
+    sched::{Sample, Split, Sum, Task, TICK},
     sync::IrqSpinLock,
 };
 
@@ -32,8 +36,33 @@ use crate::{
 /// process's threads and before that of its limits.
 pub struct Account {
     state: IrqSpinLock<State>,
-    /// Whether the tick has a timer or a limit to look at.
+    /// Whether the tick has a timer or a limit to look at. It changes under
+    /// the lock, and comes to be set under that of the threads as well.
     watched: AtomicBool,
+    /// The time of the threads there are and were, as far as they were
+    /// charged with it, while `watched` is set.
+    sum: Sum,
+    /// When the first timer on each clock of the process is due.
+    next: Next,
+}
+
+/// What each [`Kind`] of a clock reads when the first timer on it is due.
+pub(super) struct Next([AtomicU64; Kind::ALL.len()]);
+
+impl Next {
+    pub(super) const fn never() -> Next {
+        Next([const { AtomicU64::new(u64::MAX) }; Kind::ALL.len()])
+    }
+
+    fn set(&self, kind: Kind, due: u64) {
+        self.0[kind as usize].store(due, Ordering::Relaxed);
+    }
+
+    /// Whether a timer is due once `sample` was spent.
+    fn is_due(&self, sample: Sample) -> bool {
+        let is = |kind: Kind| kind.of(sample) >= self.0[kind as usize].load(Ordering::Relaxed);
+        Kind::ALL.into_iter().any(is)
+    }
 }
 
 #[derive(Default)]
@@ -49,15 +78,80 @@ struct State {
     /// What the children used that it waited for, with theirs.
     children: Usage,
     timers: [Timer; 2],
-    watches: Vec<Watch>,
+    watches: BTreeMap<Place, Watch>,
 }
 
-/// A timer that waits for a [`CpuClock`] of the process to read `due`.
+/// A timer that waits for a [`CpuClock`] of the process to read what its
+/// [`Place`] says.
 struct Watch {
-    clock: CpuClock,
-    due: u64,
+    /// Which keeps the thread it may be of.
+    _clock: CpuClock,
     timer: Arc<PosixTimer>,
 }
+
+/// Where a [`Watch`] is: behind those of the same clock that are due before.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Place {
+    /// The address of the task of a thread's clock, or 0 for the process's.
+    task: usize,
+    kind: Kind,
+    due: u64,
+    /// The address of the timer.
+    timer: usize,
+}
+
+impl Place {
+    /// Those of the clock of `kind` of `task` that are due up to `due`.
+    fn up_to(task: usize, kind: Kind, due: u64) -> RangeInclusive<Place> {
+        let place = |due, timer| Place {
+            task,
+            kind,
+            due,
+            timer,
+        };
+        place(0, 0)..=place(due, usize::MAX)
+    }
+}
+
+/// How many timers of `timer_create` one tick runs out at most. The next goes
+/// on with the others.
+const MOST_AT_ONCE: usize = 32;
+
+impl State {
+    /// When the first timer on the clock of `kind` of `task` is due.
+    fn first(&self, task: usize, kind: Kind) -> u64 {
+        let mut watches = self.watches.range(Place::up_to(task, kind, u64::MAX));
+        watches.next().map_or(u64::MAX, |(place, _)| place.due)
+    }
+
+    /// Tells the ticks of the thread of `task` when to look.
+    fn set_next_of(&self, task: &Task, thread: &Thread) {
+        for kind in Kind::ALL {
+            thread.cpu_next.set(kind, self.first(address(task), kind));
+        }
+    }
+
+    /// Takes timers on the clocks of `task` out that are due once it has
+    /// spent `sample`.
+    fn run_out(&mut self, task: usize, sample: Sample, out: &mut Vec<(u64, Arc<PosixTimer>)>) {
+        for kind in Kind::ALL {
+            let due = Place::up_to(task, kind, kind.of(sample));
+            while out.len() < MOST_AT_ONCE {
+                let Some((&place, _)) = self.watches.range(due.clone()).next() else {
+                    break;
+                };
+                let watch = self.watches.remove(&place).expect("it was found");
+                out.push((place.due, watch.timer));
+            }
+        }
+    }
+}
+
+fn address<T>(of: &T) -> usize {
+    core::ptr::from_ref(of) as usize
+}
+
+const SECOND: u64 = 1_000_000_000;
 
 const CLOCK_PROCESS_CPUTIME_ID: i32 = 2;
 const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
@@ -79,7 +173,7 @@ enum Subject {
 
 /// What of the CPU time a clock shows: both kinds of time or user time, as
 /// ticks count them, or all of it to the nanosecond.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
     Prof,
     Virtual,
@@ -87,6 +181,8 @@ enum Kind {
 }
 
 impl Kind {
+    const ALL: [Kind; 3] = [Kind::Prof, Kind::Virtual, Kind::Sched];
+
     /// The nanoseconds of `sample` the clock shows.
     fn of(self, sample: Sample) -> u64 {
         let tick = TICK.as_nanos() as u64;
@@ -145,44 +241,44 @@ impl CpuClock {
         }
     }
 
-    /// What the clock read at the last tick or switch of its threads, when
-    /// the process it is of had spent `process`.
-    fn charged(&self, process: Sample) -> u64 {
-        self.kind.of(match &self.of {
-            Subject::Process(_) => process,
-            Subject::Thread(task) => task.time_charged(),
-        })
+    /// The process with whose timers those on the clock are, and the task it
+    /// is of if it is a thread's.
+    fn owner(&self) -> Option<(&Arc<Process>, Option<&Task>)> {
+        match &self.of {
+            Subject::Process(process) => Some((process, None)),
+            Subject::Thread(task) => task.user().map(|user| (user.process(), Some(&**task))),
+        }
     }
 
-    fn account(&self) -> Option<&Account> {
-        match &self.of {
-            Subject::Process(process) => Some(&process.account),
-            Subject::Thread(task) => task.user().map(|thread| &thread.process().account),
+    fn place(&self, task: Option<&Task>, due: u64, timer: &Arc<PosixTimer>) -> Place {
+        Place {
+            task: task.map_or(0, address),
+            kind: self.kind,
+            due,
+            timer: address(&**timer),
         }
     }
 
     /// Has the ticks run `timer` out once the clock reads `due`.
     pub(super) fn watch(&self, due: u64, timer: Arc<PosixTimer>) {
-        let Some(account) = self.account() else {
+        let Some((process, task)) = self.owner() else {
             return;
         };
-        let clock = self.clone();
-        let mut state = account.state.lock();
-        state.watches.push(Watch { clock, due, timer });
-        account.watched.store(true, Ordering::Relaxed);
+        let place = self.place(task, due, &timer);
+        let watch = Watch {
+            _clock: self.clone(),
+            timer,
+        };
+        process.change_watches(task, |state| state.watches.insert(place, watch));
     }
 
-    pub(super) fn unwatch(&self, timer: &Arc<PosixTimer>) {
-        let Some(account) = self.account() else {
+    /// Takes back [`CpuClock::watch`].
+    pub(super) fn unwatch(&self, due: u64, timer: &Arc<PosixTimer>) {
+        let Some((process, task)) = self.owner() else {
             return;
         };
-        let is = |watch: &Watch| Arc::ptr_eq(&watch.timer, timer);
-        let watch = {
-            let mut state = account.state.lock();
-            let found = state.watches.iter().position(is);
-            found.map(|at| state.watches.swap_remove(at))
-        };
-        drop(watch);
+        let place = self.place(task, due, timer);
+        process.change_watches(task, |state| state.watches.remove(&place));
     }
 }
 
@@ -205,12 +301,16 @@ impl CpuTimer {
         }
     }
 
+    fn kind(self) -> Kind {
+        match self {
+            CpuTimer::Virtual => Kind::Virtual,
+            CpuTimer::Prof => Kind::Sched,
+        }
+    }
+
     /// The nanoseconds `sample` has on the timer's clock.
     fn clock(self, sample: Sample) -> u64 {
-        match self {
-            CpuTimer::Virtual => sample.user_ticks * TICK.as_nanos() as u64,
-            CpuTimer::Prof => sample.ran,
-        }
+        self.kind().of(sample)
     }
 }
 
@@ -250,6 +350,27 @@ impl Account {
         Account {
             state: IrqSpinLock::new(State::default()),
             watched: AtomicBool::new(limit.rlim_cur != RLIM_INFINITY),
+            sum: Sum::default(),
+            next: Next::never(),
+        }
+    }
+
+    /// Whether `state` or `limit`, that of the process's CPU time, has
+    /// something for the tick to look at.
+    fn has_watches(state: &State, limit: u64) -> bool {
+        let timers = state.timers.iter().any(|timer| timer.due.is_some());
+        timers || !state.watches.is_empty() || limit != RLIM_INFINITY
+    }
+
+    /// Tells the ticks when the first timer of the process is due.
+    fn set_next(&self, state: &State) {
+        for kind in Kind::ALL {
+            let on_it = CpuTimer::ALL
+                .into_iter()
+                .filter(|timer| timer.kind() == kind);
+            let timers = on_it.filter_map(|timer| state.timers[timer as usize].due);
+            let first = timers.fold(state.first(0, kind), u64::min);
+            self.next.set(kind, first);
         }
     }
 
@@ -298,8 +419,10 @@ impl Process {
     /// Keeps what `task` used, the caller's, which ends. Called as it leaves
     /// the threads, under their lock.
     pub(super) fn keep_usage(&self, task: &Task) {
+        let time = task.time();
         let mut state = self.account.state.lock();
-        state.ended.add(task.time());
+        state.ended.add(time);
+        task.add_last_time(&self.account.sum, time);
         state.ended_events.add(usage::events_of(task));
     }
 
@@ -312,9 +435,6 @@ impl Process {
     /// setting.
     pub fn set_cpu_timer(&self, timer: CpuTimer, new: Setting) -> Setting {
         let now = timer.clock(self.sample(Task::time));
-        let mut state = self.account.state.lock();
-        let slot = &mut state.timers[timer as usize];
-        let old = slot.setting(now);
         let value = new.value.as_nanos() as u64;
         // The tick that is under way counts whole on the clock of user
         // time.
@@ -322,53 +442,116 @@ impl Process {
             CpuTimer::Virtual => TICK.as_nanos() as u64,
             CpuTimer::Prof => 0,
         };
-        *slot = Timer {
-            interval: new.interval.as_nanos() as u64,
-            due: (value != 0).then(|| now.saturating_add(value).saturating_add(slack)),
-        };
-        if value != 0 {
-            // Under the lock that the tick decides under whether to go on
-            // looking.
-            self.account.watched.store(true, Ordering::Relaxed);
-        }
-        old
+        self.change_watches(None, |state| {
+            let slot = &mut state.timers[timer as usize];
+            let old = slot.setting(now);
+            *slot = Timer {
+                interval: new.interval.as_nanos() as u64,
+                due: (value != 0).then(|| now.saturating_add(value).saturating_add(slack)),
+            };
+            old
+        })
     }
 
-    /// Has the tick look at `RLIMIT_CPU`, which may be one now.
+    /// Has the tick look at `RLIMIT_CPU`, which changed.
     pub(super) fn watch_cpu_limit(&self) {
-        if self.soft_limit(RLIMIT_CPU) != RLIM_INFINITY {
-            let _state = self.account.state.lock();
-            self.account.watched.store(true, Ordering::Relaxed);
-        }
+        self.change_watches(None, |_| ());
     }
 
-    /// The tick of a CPU that runs a thread of the process: sends the
-    /// signals of the timers that are due and of `RLIMIT_CPU`.
-    pub(crate) fn check_cpu_timers(self: &Arc<Self>) {
+    /// Runs `change` on the timers, those on the clocks of `task` if it names
+    /// one, and has the ticks go by what that leaves.
+    fn change_watches<R>(&self, task: Option<&Task>, change: impl FnOnce(&mut State) -> R) -> R {
+        let account = &self.account;
+        let (result, begins) = {
+            let mut state = account.state.lock();
+            let result = change(&mut state);
+            account.set_next(&state);
+            if let Some((task, thread)) = task.and_then(|task| Some((task, task.user()?))) {
+                state.set_next_of(task, thread);
+            }
+            let has_watches = Account::has_watches(&state, self.soft_limit(RLIMIT_CPU));
+            if !has_watches {
+                account.watched.store(false, Ordering::Relaxed);
+            }
+            let begins = has_watches && !account.watched.load(Ordering::Relaxed);
+            (result, begins)
+        };
+        if begins {
+            self.begin_watch();
+        }
+        result
+    }
+
+    /// Has the threads add their time to the sum, which then is that of all
+    /// of them, and the ticks look at it.
+    fn begin_watch(&self) {
+        self.with_threads(|threads| {
+            let account = &self.account;
+            let state = account.state.lock();
+            if Account::has_watches(&state, self.soft_limit(RLIMIT_CPU)) {
+                account.watched.store(true, Ordering::Relaxed);
+                for task in threads {
+                    task.follow();
+                    task.add_time(&account.sum);
+                }
+            }
+        });
+    }
+
+    /// `task` becomes one of the threads, under their lock.
+    pub(super) fn follow_time(&self, task: &Task) {
         if self.account.watched.load(Ordering::Relaxed) {
-            self.run_cpu_timers();
+            task.follow();
         }
     }
 
+    /// Adds what `task`, a thread of the process, was charged to the sum, if
+    /// anybody looks at that.
+    pub(crate) fn count_time(&self, task: &Task) {
+        if self.account.watched.load(Ordering::Relaxed) {
+            task.add_time(&self.account.sum);
+        }
+    }
+
+    /// The tick of a CPU that runs `thread` of the process, the one of
+    /// `task`: sends the signals of the timers that are due and of
+    /// `RLIMIT_CPU`.
+    pub(crate) fn check_cpu_timers(self: &Arc<Self>, task: &Task, thread: &Thread) {
+        let account = &self.account;
+        if !account.watched.load(Ordering::Relaxed) {
+            return;
+        }
+        if task.is_followed() {
+            task.add_time(&account.sum);
+        }
+        let sample = account.sum.sample();
+        let is_due = account.next.is_due(sample)
+            || thread.cpu_next.is_due(task.time_charged())
+            || sample.ran / SECOND >= self.soft_limit(RLIMIT_CPU);
+        if is_due {
+            self.run_cpu_timers(sample, task, thread);
+        }
+    }
+
+    /// Runs out what is due once the process has spent `sample`, unless
+    /// another CPU has the timers. The next tick finds what is left.
     #[cold]
-    fn run_cpu_timers(self: &Arc<Self>) {
-        let sample = self.sample(Task::time_charged);
+    fn run_cpu_timers(self: &Arc<Self>, sample: Sample, task: &Task, thread: &Thread) {
         let mut due = [None; 3];
         let mut run_out = Vec::new();
         {
-            const SECOND: u64 = 1_000_000_000;
-            let mut state = self.account.state.lock();
-            let mut left = false;
+            let Some(mut state) = self.account.state.try_lock() else {
+                return;
+            };
             for (timer, due) in CpuTimer::ALL.into_iter().zip(&mut due) {
-                let slot = &mut state.timers[timer as usize];
-                if slot.expire(timer.clock(sample)) {
+                if state.timers[timer as usize].expire(timer.clock(sample)) {
                     *due = Some(timer.signal());
                 }
-                left |= slot.due.is_some();
             }
-            let is_due = |watch: &mut Watch| watch.clock.charged(sample) >= watch.due;
-            run_out.extend(state.watches.extract_if(.., is_due));
-            left |= !state.watches.is_empty();
+            state.run_out(0, sample, &mut run_out);
+            state.run_out(address(task), task.time_charged(), &mut run_out);
+            state.set_next_of(task, thread);
+            self.account.set_next(&state);
             let seconds = sample.ran / SECOND;
             due[2] = self.rlimits.change(RLIMIT_CPU, |limit| {
                 if seconds >= limit.rlim_max {
@@ -379,14 +562,14 @@ impl Process {
                 limit.rlim_cur += u64::from(is_over);
                 is_over.then_some(Signal::SIGXCPU)
             });
-            if !left && self.soft_limit(RLIMIT_CPU) == RLIM_INFINITY {
+            if !Account::has_watches(&state, self.soft_limit(RLIMIT_CPU)) {
                 self.account.watched.store(false, Ordering::Relaxed);
             }
         }
         for signal in due.into_iter().flatten() {
             let _ = signal::send_process(self, signal::info(signal, SI_KERNEL));
         }
-        for Watch { due, timer, .. } in run_out {
+        for (due, timer) in run_out {
             timer.run_out(due);
         }
     }

@@ -134,7 +134,8 @@ struct State {
 enum Armed {
     No,
     Time(TimerKey),
-    Cpu,
+    /// Until its clock of CPU time reads that.
+    Cpu(u64),
 }
 
 /// A setting as `timer_settime` takes and `timer_gettime` returns it: the
@@ -209,7 +210,7 @@ impl PosixTimer {
                     return true;
                 }
                 clock.watch(due, self.clone());
-                state.armed = Armed::Cpu;
+                state.armed = Armed::Cpu(due);
                 return false;
             }
         };
@@ -223,9 +224,9 @@ impl PosixTimer {
             Armed::Time(key) => {
                 alarms::cancel(key);
             }
-            Armed::Cpu => {
+            Armed::Cpu(due) => {
                 if let Clock::Cpu(clock) = &state.base {
-                    clock.unwatch(self);
+                    clock.unwatch(due, self);
                 }
             }
         }
