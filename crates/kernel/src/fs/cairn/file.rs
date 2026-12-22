@@ -354,7 +354,7 @@ impl Node {
         if range.is_empty() {
             return Ok(Lookup::Absent);
         }
-        make_room();
+        make_room((range.end - range.start) as usize);
         let mut first = Lookup::Absent;
         let mut batch = Batch::new(&self.shared.device);
         let loaded = {

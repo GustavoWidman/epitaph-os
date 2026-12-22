@@ -33,16 +33,30 @@ pub(super) fn dirty_and_dirtyable() -> (usize, usize) {
     (dirty, free + dirty)
 }
 
-/// Frees memory when it runs low, so a cache page can be had: drops
-/// clean pages no one maps until a sixteenth of memory is free.
-pub(super) fn make_room() {
+/// Frees memory when it runs low, so that the cache can have `pages` more:
+/// drops about as many clean pages that no one maps. No more than that, as
+/// what others just read ahead is among them.
+pub(super) fn make_room(pages: usize) {
     let stats = mm::stats();
     if stats.free_bytes > stats.total_bytes / 32 {
         return;
     }
-    let want = ((stats.total_bytes / 16).saturating_sub(stats.free_bytes) / PAGE) as usize;
-    reclaim(want.max(256));
+    let want = pages.clamp(LEAST_ROOM, MOST_ROOM);
+    let mut visits = want * VISITS;
+    let dropped = ext4::sweep(want, &mut visits);
+    if dropped < want {
+        cairn::sweep(want - dropped, &mut visits);
+    }
 }
+
+/// How many pages [`make_room`] frees at least, which pays for the look.
+const LEAST_ROOM: usize = 32;
+/// And at most, as it holds locks for as long as it takes.
+const MOST_ROOM: usize = 256;
+/// How many pages reclaim looks at for each that it wants. A sweep drops a
+/// page the second time it comes by, so two do when all of the cache can go;
+/// the rest is for pages that cannot.
+const VISITS: usize = 16;
 
 /// Drops up to about `want` clean cache pages no one maps, from every
 /// mounted filesystem. Never waits for a lock, so it may run where an

@@ -338,6 +338,54 @@ impl Pages {
         self.sweep(&mut slots, want, &|_| true, keep)
     }
 
+    /// How many pages a look goes over before it lets go of the lock, which
+    /// masks interrupts.
+    const AT_ONCE: usize = 1024;
+
+    /// The sweep of [`Pages::reclaim`] from the hand to the end of the file,
+    /// for as long as `visits` are left, each of which is one page looked at,
+    /// and for [`Pages::AT_ONCE`] of them at most. A page that was used is
+    /// spared until the next sweep comes by. Gives up at once if the map is
+    /// locked. Returns how many pages it dropped, and whether it came to the
+    /// end.
+    pub fn sweep_on(
+        &self,
+        want: usize,
+        visits: &mut usize,
+        keep: &dyn Fn(u64) -> bool,
+    ) -> (usize, bool) {
+        let Some(mut slots) = self.slots.try_lock() else {
+            return (0, true);
+        };
+        let mut cursor = self.hand.load(Ordering::Relaxed);
+        let mut dropped = 0;
+        let end = visits.saturating_sub(Self::AT_ONCE);
+        let is_over = loop {
+            if dropped >= want || *visits == end {
+                break false;
+            }
+            let next = slots.range(cursor..u64::MAX).next();
+            let Some(index) = next.map(|(index, _)| index) else {
+                break true;
+            };
+            *visits -= 1;
+            cursor = index + 1;
+            let Some(Slot::Ready(page, used)) = settled(&mut slots, index) else {
+                continue;
+            };
+            if core::mem::take(used) {
+                continue;
+            }
+            if Arc::strong_count(page) == 1 && !mapped(page) && !keep(index) {
+                slots.remove(index);
+                dropped += 1;
+            }
+        };
+        let hand = if is_over { 0 } else { cursor };
+        self.hand.store(hand, Ordering::Relaxed);
+        (dropped, is_over)
+    }
+
     /// Whether some page may be charged to `account` or below it; with
     /// `None`, whether there is one.
     pub fn has_of(&self, account: Option<&Account>) -> bool {

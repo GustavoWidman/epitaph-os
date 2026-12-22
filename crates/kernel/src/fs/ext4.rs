@@ -86,7 +86,10 @@ use crate::{
     time,
 };
 
-use super::caches::{dirty_and_dirtyable, make_room, DIRTY, WRITING};
+use super::{
+    caches::{dirty_and_dirtyable, make_room, DIRTY, WRITING},
+    clock::{Clock, InMemory},
+};
 
 mod fiemap;
 mod trim;
@@ -425,6 +428,7 @@ struct Shared {
     /// `drop_caches`, reclaim and the freeing of unlinked inodes let them
     /// go. They hold the filesystem in turn; the last unmount empties it.
     nodes: SpinLock<BTreeMap<u32, Arc<Node>>>,
+    clock: Clock,
     /// The device name `mount` was given, for `/proc/mounts`.
     source: String,
     read_only: AtomicBool,
@@ -777,7 +781,7 @@ impl Shared {
     /// write its own back, and wakes the flusher past a tenth. Dirty pages
     /// cannot be dropped for room, so memory that programs hold does not
     /// count.
-    fn throttle(&self, node: &Node) {
+    fn throttle(&self, node: &Node, pages: usize) {
         let (dirty, dirtyable) = dirty_and_dirtyable();
         if dirty > dirtyable / 5 {
             let _ = node.write_back();
@@ -785,7 +789,7 @@ impl Shared {
         } else if dirty > dirtyable / 10 {
             self.kick();
         }
-        make_room();
+        make_room(pages);
     }
 
     /// Whether [`Shared::throttle`] would hold a writer back.
@@ -1115,6 +1119,24 @@ fn mounted() -> Vec<Arc<Shared>> {
     MOUNTED.lock().iter().filter_map(Weak::upgrade).collect()
 }
 
+/// Drops up to `want` clean pages that no one maps and that were not used
+/// since the last sweep, for as long as `visits` are left. Never waits for a
+/// lock and allocates nothing.
+pub(super) fn sweep(want: usize, visits: &mut usize) -> usize {
+    let Some(mounted) = MOUNTED.try_lock() else {
+        return 0;
+    };
+    let mut dropped = 0;
+    for shared in mounted.iter().filter_map(Weak::upgrade) {
+        if dropped >= want || *visits == 0 {
+            break;
+        }
+        dropped += shared.clock.sweep(&shared.nodes, want - dropped, visits);
+        dropped += shared.device.cache.reclaim(want.saturating_sub(dropped));
+    }
+    dropped
+}
+
 /// Drops up to about `want` clean file pages that are charged to `account`
 /// or below it, or any, and that no one maps, and returns how many. Waits for
 /// spin locks only.
@@ -1352,6 +1374,7 @@ fn start(
         device: claim.device.clone(),
         claim: Mutex::new(Some(claim)),
         nodes: SpinLock::new(BTreeMap::new()),
+        clock: Clock::new(),
         source,
         read_only: AtomicBool::new(read_only),
         changes: RwLock::new(()),
@@ -2002,6 +2025,17 @@ fn forget(mut names: SpinLockGuard<'_, Names>) -> usize {
     let gone = core::mem::take(&mut *names);
     drop(names);
     (gone.len() * size_of::<(Vec<u8>, Option<u32>)>()).div_ceil(PAGE_SIZE)
+}
+
+impl InMemory for Node {
+    fn pages(&self) -> &Pages {
+        &self.pages
+    }
+
+    fn may_be_unsaved(&self, index: u64) -> bool {
+        let unsaved = self.unsaved.try_lock();
+        unsaved.is_none_or(|unsaved| unsaved.contains(index))
+    }
 }
 
 impl Node {
@@ -2694,7 +2728,7 @@ impl Node {
         if range.is_empty() {
             return Ok(slot);
         }
-        make_room();
+        make_room((range.end - range.start) as usize);
         let device = &self.shared.device;
         // The inode is read under the filesystem's lock: a change of both
         // comes before this read of them or after it.
@@ -3626,7 +3660,7 @@ impl Inode for Node {
         if !sched::may_wait() && (self.raw.lock().is_inline() || self.shared.throttles()) {
             return Err(Errno::EAGAIN);
         }
-        self.shared.throttle(self);
+        self.shared.throttle(self, len.div_ceil(PAGE_SIZE));
         let _io = self.changing()?;
         let offset = match at {
             WriteAt::Offset(offset) => offset,
@@ -3998,7 +4032,7 @@ impl Inode for Node {
 
     fn page_mkwrite(&self, index: u64) -> vfs::Result<()> {
         self.changeable()?;
-        self.shared.throttle(self);
+        self.shared.throttle(self, 1);
         let _io = self.io.write();
         if index >= self.file_pages() {
             return Err(Errno::ENXIO);

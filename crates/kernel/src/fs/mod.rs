@@ -4,6 +4,7 @@
 pub mod attributes;
 pub mod caches;
 pub mod cairn;
+mod clock;
 pub mod devpts;
 pub(crate) mod disk;
 pub mod ext4;
