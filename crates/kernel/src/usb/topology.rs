@@ -147,7 +147,7 @@ impl Bus {
         let device = &mut self.devices[index];
         let hub = device.hub.unwrap();
         if let Some(report) = &mut device.report {
-            if let Some(changes) = report.read(&device.dev) {
+            if let Some(changes) = report.read() {
                 if changes.first().is_some_and(|bits| bits & 1 != 0) {
                     // The hub itself, which reports until this is cleared.
                     for feature in [port::C_HUB_LOCAL_POWER, port::C_HUB_OVER_CURRENT] {
@@ -156,7 +156,7 @@ impl Bus {
                             .control(Setup::clear_hub_feature(feature), &mut []);
                     }
                 }
-                if report.ask_again(&device.dev).is_err() {
+                if report.ask_again().is_err() {
                     device.report = None;
                 }
             } else if !device.first_scan {

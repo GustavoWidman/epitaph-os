@@ -181,14 +181,13 @@ impl Peripheral {
 
         self.host.disable(self.slot);
     }
-    /// Asks for the next report of `ep`. The caller keeps what it gets until
-    /// the report is there or the device is gone: the controller has the
-    /// address of its memory.
-    pub(super) fn interrupt(&self, ep: Endpoint) -> Result<Report> {
+    /// Asks for the next report of `ep`.
+    pub(super) fn interrupt(self: &Arc<Self>, ep: Endpoint) -> Result<Report> {
         let memory = Shared::new(usize::from(self.pipe(ep.dci())?.lock().packet))?;
         Ok(Report {
             transfer: self.ask(ep, &memory)?,
             memory,
+            dev: self.clone(),
             ep,
         })
     }
@@ -213,10 +212,11 @@ impl Peripheral {
 pub(super) struct Report {
     memory: Shared,
     transfer: Arc<Transfer>,
-    pub(super) ep: Endpoint,
+    dev: Arc<Peripheral>,
+    ep: Endpoint,
 }
 impl Report {
-    pub(super) fn read(&self, dev: &Peripheral) -> Option<Vec<u8>> {
+    pub(super) fn read(&self) -> Option<Vec<u8>> {
         let event = self.transfer.answer()?;
         let mut data = Vec::new();
         if matches!(event.code(), completion::SUCCESS | completion::SHORT_PACKET) {
@@ -225,21 +225,42 @@ impl Report {
                 self.memory.read(0, &mut data);
             }
         } else {
-            let dci = self.ep.dci();
-            if let Ok(pipe) = dev.pipe(dci) {
-                let dequeue = pipe.lock().ring.dequeue();
-                let _ = dev.host.recover(dev.slot, dci, false, dequeue, &dev.output);
-            }
+            self.recover(false);
             if event.code() == completion::STALL {
                 // The device goes on stalling until it is told to stop.
-                let _ = dev.control(Setup::clear_halt(self.ep.address), &mut []);
+                let _ = self
+                    .dev
+                    .control(Setup::clear_halt(self.ep.address), &mut []);
             }
         }
         Some(data)
     }
     /// Asks for the next report once this one is there, into the same memory.
-    pub(super) fn ask_again(&mut self, dev: &Peripheral) -> Result<()> {
-        self.transfer = dev.ask(self.ep, &self.memory)?;
+    pub(super) fn ask_again(&mut self) -> Result<()> {
+        self.transfer = self.dev.ask(self.ep, &self.memory)?;
         Ok(())
+    }
+    /// Has the endpoint rest after the transfer, which failed or, with
+    /// `is_waiting`, goes on.
+    fn recover(&self, is_waiting: bool) {
+        let (dev, dci) = (&self.dev, self.ep.dci());
+        if let Ok(pipe) = dev.pipe(dci) {
+            let dequeue = pipe.lock().ring.dequeue();
+            let _ = dev
+                .host
+                .recover(dev.slot, dci, is_waiting, dequeue, &dev.output);
+        }
+    }
+}
+impl Drop for Report {
+    /// The controller has the address of the memory until the report is
+    /// there. It forgets it, or is stopped if it does not do as told. Once
+    /// the device is gone there is no endpoint to stop, and the controller
+    /// would be stopped for that. So [`Peripheral::disconnect`] has
+    /// [`Host::cancel`] give each transfer of the slot an answer first.
+    fn drop(&mut self) {
+        if self.transfer.answer().is_none() {
+            self.recover(true);
+        }
     }
 }

@@ -75,7 +75,6 @@ impl Hid {
             id: [3, id.vendor, id.product, id.revision],
         };
         let input = capabilities.register(Some(on), identity, super::changed)?;
-        // Last, as the device writes to its memory from here on.
         let Ok(report) = dev.interrupt(*endpoint) else {
             input.unregister();
             return None;
@@ -91,11 +90,11 @@ impl Hid {
     /// Consume a report, update the lamps and return the next repeat deadline.
     pub(super) fn service(&mut self, dev: &Peripheral) -> Instant {
         if let Some(report) = &mut self.report {
-            if let Some(bytes) = report.read(dev) {
+            if let Some(bytes) = report.read() {
                 if let Some(sample) = self.layout.decode(&bytes) {
                     self.input.sample(sample.id, sample.keys, sample.axes);
                 }
-                if report.ask_again(dev).is_err() {
+                if report.ask_again().is_err() {
                     self.report = None;
                 }
             }
