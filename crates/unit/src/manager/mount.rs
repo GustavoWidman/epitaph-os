@@ -1,6 +1,7 @@
 //! Mounts and swap areas share a control process, a timeout and a table
 //! maintained by the kernel that also records changes made by others.
 
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use super::service::Outcome;
@@ -292,7 +293,7 @@ impl<F: Files> Manager<F> {
     /// Takes over the kernel's table: units for the mounts there are, and
     /// the state of those that went.
     pub(super) fn mounts_changed(&mut self, mounts: &[Mounted]) {
-        let mut present = Vec::new();
+        let mut present = BTreeSet::new();
         for mounted in mounts {
             let Some(name) = Name::from_path(&mounted.place, Kind::Mount) else {
                 continue;
@@ -320,13 +321,13 @@ impl<F: Files> Manager<F> {
                 self.unit_changed(unit);
                 self.link_existing(unit);
             }
-            present.push(unit);
+            present.insert(unit);
         }
         self.update_table(Kind::Mount, &present);
     }
 
     pub(super) fn swaps_changed(&mut self, swaps: Vec<(String, i32)>) {
-        let mut present = Vec::new();
+        let mut present = BTreeSet::new();
         for (what, priority) in swaps {
             let Some(name) = Name::from_path(&what, Kind::Swap) else {
                 continue;
@@ -354,12 +355,12 @@ impl<F: Files> Manager<F> {
                 }
             }
             self.mount_state(unit).priority = Some(priority);
-            present.push(unit);
+            present.insert(unit);
         }
         self.update_table(Kind::Swap, &present);
     }
 
-    fn update_table(&mut self, kind: Kind, present: &[UnitId]) {
+    fn update_table(&mut self, kind: Kind, present: &BTreeSet<UnitId>) {
         for unit in self.units.ids() {
             let entry = &mut self.units[unit];
             let State::Mount(state) = &mut entry.state else {
