@@ -41,6 +41,8 @@ const NEW: u64 = 0x9e3_f4a3e;
 
 pub(super) const TESTS: &[Test] = &[
     ("every_cpu_up", every_cpu_up),
+    #[cfg(target_arch = "aarch64")]
+    ("control_registers", control_registers),
     ("late_cpu", late_cpu),
     ("failed_try", failed_try),
     ("locked_counter", locked_counter),
@@ -152,6 +154,24 @@ fn every_cpu_up() -> TestResult {
         ran.load(Ordering::Acquire) == online.0,
         "a thread pinned to a CPU ran on another",
     )
+}
+
+/// No CPU has a bit from its reset, or from the firmware, in the registers
+/// that say what programs may do.
+#[cfg(target_arch = "aarch64")]
+fn control_registers() -> TestResult {
+    let online = percpu::online();
+    let join = Join::new();
+    for cpu in online.iter() {
+        join.spawn_on(
+            only(cpu),
+            || match crate::arch::aarch64::control::unlike_written() {
+                None => Ok(()),
+                Some(name) => Err(name),
+            },
+        )?;
+    }
+    join.wait(online.len())
 }
 
 fn locked_counter() -> TestResult {

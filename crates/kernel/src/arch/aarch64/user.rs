@@ -38,13 +38,6 @@ const ESR_FSC_MASK: u64 = 0x3f;
 /// steps.
 const PSTATE_SS: u64 = 1 << 21;
 
-const CPACR_FPEN_NO_TRAP: u64 = 0b11 << 20;
-/// EL0 may use `DC ZVA`, read `CTR_EL0`, run cache maintenance, `WFE`
-/// and `WFI`.
-const SCTLR_EL0_ACCESS: u64 = (1 << 14) | (1 << 15) | (1 << 16) | (1 << 18) | (1 << 26);
-/// EL0 may read the virtual counter and its frequency.
-const CNTKCTL_EL0VCTEN: u64 = 1 << 1;
-
 unsafe extern "C" {
     fn aarch64_enter_user(frame: *const TrapFrame) -> !;
     fn aarch64_fpsimd_save(state: *mut UserContext);
@@ -278,33 +271,6 @@ impl user::User for Aarch64 {
     unsafe fn enter_user(frame: *const TrapFrame) -> ! {
         unsafe { aarch64_enter_user(frame) }
     }
-}
-
-/// Lets EL0 and EL1 use the FP/SIMD registers without trapping and gives
-/// EL0 what Linux gives it. Runs on each CPU.
-pub(super) fn init_cpu() {
-    unsafe {
-        asm!(
-            "mrs {tmp}, cpacr_el1",
-            "orr {tmp}, {tmp}, {fpen}",
-            "msr cpacr_el1, {tmp}",
-            "mrs {tmp}, sctlr_el1",
-            "orr {tmp}, {tmp}, {sctlr}",
-            "msr sctlr_el1, {tmp}",
-            "mrs {tmp}, cntkctl_el1",
-            "orr {tmp}, {tmp}, {cntkctl}",
-            "msr cntkctl_el1, {tmp}",
-            "isb",
-            tmp = out(reg) _,
-            fpen = in(reg) CPACR_FPEN_NO_TRAP,
-            sctlr = in(reg) SCTLR_EL0_ACCESS,
-            cntkctl = in(reg) CNTKCTL_EL0VCTEN,
-            options(nostack, preserves_flags)
-        );
-    }
-    super::uaccess::init_cpu();
-    super::debug::init_cpu();
-    super::features::init_cpu();
 }
 
 #[unsafe(no_mangle)]

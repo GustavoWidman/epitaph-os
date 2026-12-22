@@ -6,6 +6,7 @@ core::arch::global_asm!(include_str!("../../asm/aarch64_memory.S"));
 use crate::arch::contract;
 
 mod context;
+pub(crate) mod control;
 mod cpu;
 mod debug;
 mod exception;
