@@ -11,6 +11,7 @@ KINDS = {
     "f": "File", "F": "File", "w": "Write", "D": "EmptiedDirectory",
     "e": "ExistingDirectory", "p": "Pipe", "L": "Link", "C": "Copy",
     "r": "Remove", "R": "RemoveTree", "z": "Adjust", "Z": "AdjustTree",
+    "x": "Exclude", "X": "ExcludeAlone",
     **dict.fromkeys("dvqQ", "Directory"),
     **{c: {"Device": {"block": c == "b"}} for c in "bc"},
     **{c: {"Attributes": c} for c in "aAhH"},
@@ -104,15 +105,12 @@ def acl(rule, uids, gids):
 def item(line, fixed, uids, gids):
     action, path, mode, user, group, _, argument = fields(line)
     letter, modifiers = action[:1], action[1:]
-    if (letter not in KINDS and letter not in ("x", "X")
-            or set(modifiers) - set("+-!=?$^") or len(set(modifiers)) != len(modifiers)):
+    if (letter not in KINDS or set(modifiers) - set("+-!=?$^") or len(set(modifiers)) != len(modifiers)):
         raise ValueError(f"unsupported type or modifier {action!r}")
     if (("?" in modifiers and letter != "L") or ("^" in modifiers and letter != "f")
             or ("+" in modifiers and letter not in "fwLpbcCaA")):
         raise ValueError(f"unsupported modifier in {action}")
-    # Exclusions and ages are used only by --clean. '$' is for --purge.
-    if letter in ("x", "X"):
-        return None
+    # Ages are used only by --clean. '$' is for --purge.
 
     def specifier(match):
         key = match[1]
@@ -129,6 +127,8 @@ def item(line, fixed, uids, gids):
     if not path.is_absolute() or ".." in path.parts:
         raise ValueError(f"invalid path {path}")
     path = "/" + str(path).lstrip("/")
+    if letter in "xX":
+        return dict(kind=KINDS[letter], path=path)
     if mode != "-":
         if not re.fullmatch("[:~]*[0-7]+", mode) or int(mode.lstrip(":~"), 8) > 0o7777:
             raise ValueError(f"invalid mode {mode}")
@@ -186,7 +186,7 @@ def compile_rules(root, vendor, runtime, architecture, uids, gids, late_mounts, 
     fixed.update({"%": "%", "a": architecture, "C": "/var/cache", "D": "/usr/share",
                   "E": "/etc", "g": "root", "u": "root", "G": "0", "U": "0", "h": "/root",
                   "L": "/var/log", "S": "/var/lib", "t": "/run", "T": "/tmp", "V": "/var/tmp"})
-    makers, rest, doubtful = {}, [], set()
+    makers, rest, excluded, doubtful = {}, [], [], set()
     for name, file in sorted(files.items()):
         if name in runtime or file.resolve() == Path("/dev/null"):
             continue
@@ -195,9 +195,10 @@ def compile_rules(root, vendor, runtime, architecture, uids, gids, late_mounts, 
                 continue
             try:
                 rule = item(line, fixed, uids, gids)
-                if rule is None:
-                    continue
                 kind = rule["kind"]
+                if kind in ("Exclude", "ExcludeAlone"):
+                    excluded.append(rule)
+                    continue
                 maker = kind in ("File", "Directory", "EmptiedDirectory", "Pipe", "Link", "Copy") or "Device" in kind
                 check_mount(rule["path"], late_mounts, glob=not maker)
                 unknown = undeclared(rule, uids, gids)
@@ -219,4 +220,8 @@ def compile_rules(root, vendor, runtime, architecture, uids, gids, late_mounts, 
             else:
                 rest.append(rule)
     # Match the command's first maker wins and parent-before-child order.
-    return dict(items=[makers[path] for path in sorted(makers)] + rest, residual=bool(runtime))
+    items = [makers[path] for path in sorted(makers)] + rest
+    # At boot, exclusions matter only to what removes the files in a directory.
+    if any(rule["kind"] in ("EmptiedDirectory", "RemoveTree") for rule in items):
+        items += excluded
+    return dict(items=items, residual=bool(runtime))
