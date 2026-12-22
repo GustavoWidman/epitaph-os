@@ -158,6 +158,11 @@ pub fn clone(frame: &mut TrapFrame, mut args: CloneArgs) -> Result<Pid, Errno> {
     let thread = current.thread();
     let parent = current.process();
     let event = trace::clone_event(args.flags, args.exit_signal);
+    let sibling = args.has(CloneFlags::CLONE_THREAD);
+    let making = match sibling {
+        true => None,
+        false => Some(signal::Making::begin(thread)?),
+    };
 
     let mut cred = thread.cred();
     if args.has(CloneFlags::CLONE_NEWUSER) {
@@ -165,7 +170,6 @@ pub fn clone(frame: &mut TrapFrame, mut args: CloneArgs) -> Result<Pid, Errno> {
         cred = Arc::new(namespace::new_user(&cred, &thread.fs().root(), &mounts)?);
     }
     let counted = count_new_thread(parent, &cred)?;
-    let sibling = args.has(CloneFlags::CLONE_THREAD);
     let into = match args.has(CloneFlags::CLONE_INTO_CGROUP) {
         true => Some(thread.files().get(args.cgroup)?),
         false => None,
@@ -386,6 +390,9 @@ pub fn clone(frame: &mut TrapFrame, mut args: CloneArgs) -> Result<Pid, Errno> {
                 signal::end_thread(&task);
             }
         }
+    }
+    if let Some(making) = making {
+        making.finish(&process);
     }
     drop(number);
     if event.is_some() || args.has(CloneFlags::CLONE_PTRACE) {

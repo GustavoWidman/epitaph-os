@@ -309,7 +309,7 @@ impl Birthplace {
         let parent = thread.process();
         if self.into.is_none() && parent.membership.group() == ROOT {
             enter(&mut child.threads.lock(), thread, task);
-            child.publish();
+            child.publish_made_by(thread);
         } else {
             let killed = cgroup::with_tree(|tree| {
                 let (id, killed) = match self.into.take() {
@@ -328,7 +328,7 @@ impl Birthplace {
                 };
                 self.settle(tree, id, members);
                 // A kill that comes next must find the child.
-                child.publish();
+                child.publish_made_by(thread);
                 killed
             });
             if killed {
