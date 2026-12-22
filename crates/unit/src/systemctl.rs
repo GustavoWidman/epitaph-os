@@ -267,7 +267,6 @@ fn absent(arguments: &[String]) -> Option<&'static str> {
     };
     Some(match words(arguments).next()? {
         "freeze" | "thaw" => "freeze",
-        "clean" => "clean",
         "bind" | "mount-image" => "mounts into a running unit",
         "log-level" | "service-log-level" => "log level to read or set",
         "log-target" | "service-log-target" => "log target to read or set",
