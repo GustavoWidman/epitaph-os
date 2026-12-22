@@ -376,7 +376,8 @@ def install(machine, system):
         if path.name not in files:
             path.unlink()
 
-    present = {path.name for path in machine.files.iterdir()}
+    # A damaged file goes as a missing one does.
+    present = {path.name for path in machine.files.iterdir() if intact(path)}
     if last and last.text:
         try:
             fill(machine, last.title, last.sources, present, 0)
@@ -424,6 +425,14 @@ def fill(machine, what, sources, present, spare):
     for name, source in missing.items():
         copy(source, machine.files / name)
         present.add(name)
+
+
+def intact(path):
+    """Whether a file is there with the contents that its name says."""
+    try:
+        return path.name.startswith(digest(path.read_bytes())[:32])
+    except FileNotFoundError:
+        return False
 
 
 def copy(source, path):

@@ -94,7 +94,7 @@ class Machine(entries.Machine):
         text = (self.entries / entry).read_text()
         for name in re.findall(r"^(?:linux|initrd) (\S+)$", text, re.M):
             path = self.esp / name.lstrip("/")
-            if not path.exists():
+            if not path.exists() or "epitaph" in name and not entries.intact(path):
                 raise AssertionError(f"{entry} has no {name}")
         self.booted(re.search(r"init=(\S+)/init", text)[1])
 
@@ -446,6 +446,15 @@ class Entries(unittest.TestCase):
         machine.switch(system)
         self.assertEqual(machine.start(), entry)
 
+    def test_a_damaged_file_is_written_again(self):
+        machine = self.machine
+        system = self.proven()
+        whole = {path: path.read_bytes() for path in machine.files.iterdir()}
+        for path, data in whole.items():
+            path.write_bytes(data + b"x" if data == b"l" else b"")
+        machine.switch(system)
+        self.assertEqual({p: p.read_bytes() for p in machine.files.iterdir()}, whole)
+
     def test_generations_share_files_and_go(self):
         machine = self.machine
         for name in ["one", "two"]:
@@ -518,6 +527,8 @@ class Entries(unittest.TestCase):
             entries.stop(machine)
             machine.start()
             entries.confirm(machine)
+        for path in machine.files.glob("*-linux"):
+            path.write_bytes(b"")
         machine.switch("/nix/store/three")
         entries.stop(machine)
         machine.start()
