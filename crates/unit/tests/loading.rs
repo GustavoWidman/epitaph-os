@@ -309,13 +309,11 @@ fn narrow_barriers_change_only_the_default_boot_order() {
         }
         let narrow = load("", Barriers::Narrow);
         let mut expected = full;
-        for dep in [Dep::Requires, Dep::After] {
-            expected
-                .deps
-                .get_mut(&dep)
-                .unwrap()
-                .retain(|other| !matches!(other.as_str(), "sysinit.target" | "basic.target"));
-        }
+        expected
+            .deps
+            .get_mut(&Dep::After)
+            .unwrap()
+            .retain(|other| !matches!(other.as_str(), "sysinit.target" | "basic.target"));
         expected.deps.retain(|_, names| !names.is_empty());
         for setup in [
             "local-fs.target",
