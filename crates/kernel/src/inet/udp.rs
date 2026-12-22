@@ -31,8 +31,12 @@ use net::{
 use vfs::{FileOps, OpenFile, OwnedInode, PollEvents, PollHead};
 
 use super::{
-    destination, diag::Shown, filter::Filter, ports::Entry, stats::Stat, Arrival, Asked, Common,
-    Family, Owner, Queue, Seen,
+    destination,
+    diag::Shown,
+    filter::Filter,
+    ports::{Entry, Taker},
+    stats::Stat,
+    Arrival, Asked, Common, Family, Owner, Queue, Seen,
 };
 use crate::{
     fs::nameless::socket_inode,
@@ -394,7 +398,7 @@ impl UdpSocket {
     fn take_port(&self, state: &mut State, addr: SocketAddr) -> Result<(), Errno> {
         let tables = &self.net.inet;
         let entry = self.entry(state, addr);
-        let port = tables.udp.bind(entry, &tables.range, None)?;
+        let port = tables.udp.bind(entry, &tables.range, Taker::Datagram)?;
         state.local = Some(SocketAddr::new(addr.ip(), port));
         Ok(())
     }

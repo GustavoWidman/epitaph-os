@@ -11,10 +11,11 @@ use alloc::{
 };
 use core::{
     net::{IpAddr, SocketAddr},
-    sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicU16, AtomicU32, Ordering},
 };
 
 use abi::Errno;
+use net::ports::{bind, connect, datagram};
 
 use super::{flow_hash, Family};
 use crate::sync::IrqSpinLock;
@@ -44,27 +45,6 @@ impl Range {
 
     pub fn set_width(&self, width: u32) {
         self.width.store(width, Ordering::Relaxed);
-    }
-
-    /// A stride coprime to the number of ports visits each exactly once.
-    fn stride(&self, count: u64) -> u64 {
-        let limit = count.min(u64::from(self.width()));
-        if limit <= 1 {
-            return 1;
-        }
-        let mut bytes = [0; 4];
-        crate::random::fill(&mut bytes);
-        let first = 1 + u64::from(u32::from_ne_bytes(bytes)) % limit;
-        for stride in first..=limit {
-            let (mut a, mut b) = (count, stride);
-            while b != 0 {
-                (a, b) = (b, a % b);
-            }
-            if a == 1 {
-                return stride;
-            }
-        }
-        1
     }
 
     pub fn get(&self) -> (u16, u16) {
@@ -179,39 +159,40 @@ impl<S> Entry<S> {
     }
 }
 
-/// Whether a connection may share a port with a held entry.
-pub type Shares<'a, S> = &'a dyn Fn(&Entry<S>) -> bool;
+/// Who takes a port, which decides the ephemeral ones it gets.
+pub enum Taker<'a, S> {
+    /// `connect` of a stream socket. The new connection takes a port only
+    /// when this says that it may share it with every entry that holds it.
+    Connect(&'a dyn Fn(&Entry<S>) -> bool),
+    /// `bind` or `listen` of a stream socket.
+    Stream,
+    Datagram,
+}
 
 pub struct Ports<S> {
     shards: Box<[IrqSpinLock<Vec<Entry<S>>>]>,
-    /// Where the next ephemeral search starts.
-    hint: AtomicU64,
+    /// How far the ports that connections took have come.
+    hint: AtomicU32,
 }
 
 impl<S> Default for Ports<S> {
     fn default() -> Ports<S> {
         Ports {
             shards: (0..SHARDS).map(|_| IrqSpinLock::default()).collect(),
-            hint: AtomicU64::new(0),
+            hint: AtomicU32::new(0),
         }
     }
 }
 
 impl<S> Ports<S> {
     fn shard(&self, port: u16) -> &IrqSpinLock<Vec<Entry<S>>> {
-        &self.shards[usize::from(port) % SHARDS]
+        // Most connections have ports of one parity.
+        &self.shards[usize::from(port / 2) % SHARDS]
     }
 
     /// Takes `entry.port`, or with port 0 an ephemeral port of `range`, for
-    /// the entry. An automatic bind for `connect` passes `shares`, which says
-    /// whether the new connection may share a port with a held entry; a
-    /// port is taken only when it may share it with every one.
-    pub fn bind(
-        &self,
-        mut entry: Entry<S>,
-        range: &Range,
-        shares: Option<Shares<'_, S>>,
-    ) -> Result<u16, Errno> {
+    /// the entry.
+    pub fn bind(&self, entry: Entry<S>, range: &Range, taker: Taker<'_, S>) -> Result<u16, Errno> {
         if entry.port != 0 {
             let mut shard = self.shard(entry.port).lock();
             let port = entry.port;
@@ -226,6 +207,7 @@ impl<S> Ports<S> {
         }
         let (mut low, mut high) = range.get();
         // IP_LOCAL_PORT_RANGE can narrow either end of the namespace range.
+        let own = entry.port_range != 0;
         let first = entry.port_range as u16;
         let last = (entry.port_range >> 16) as u16;
         if (low..=high).contains(&first) {
@@ -234,38 +216,55 @@ impl<S> Ports<S> {
         if (low..=high).contains(&last) {
             high = last;
         }
-        let count = u64::from(high - low) + 1;
-        let start = self.hint.fetch_add(1, Ordering::Relaxed)
-            ^ flow_hash(
-                SocketAddr::new(entry.addr, 0),
-                SocketAddr::new(entry.addr, 0),
-                self as *const Self as u64,
-            );
-        let stride = if shares.is_some() {
-            range.stride(count)
-        } else {
-            1
+        let mut random = [0; 8];
+        crate::random::fill(&mut random);
+        let random = u64::from_ne_bytes(random);
+        let taken = match taker {
+            Taker::Connect(shares) => {
+                // As in Linux, the ports of a peer start at a secret place,
+                // and go on by a random distance past those tried.
+                let step = if own { 1 } else { 2 };
+                let local = SocketAddr::new(entry.addr, 0);
+                let start = flow_hash(local, entry.remote.unwrap_or(local), 5) as u32;
+                let start = start.wrapping_add(self.hint.fetch_add(step, Ordering::Relaxed));
+                let width = range.width();
+                let ports = connect(low..=high, own, start, width, random as u32);
+                self.take_first(entry, ports, |_, held| shares(held))
+                    .inspect(|&(_, tried)| {
+                        let further = (tried as u32).max((random >> 32) as u32 % 8);
+                        self.hint.fetch_add(further * step, Ordering::Relaxed);
+                    })
+            }
+            Taker::Stream => {
+                let ports = bind(low..=high, entry.reuseaddr, random);
+                self.take_first(entry, ports, |entry, held| !entry.conflicts(held))
+            }
+            Taker::Datagram => {
+                let ports = datagram(low..=high, random as u32);
+                self.take_first(entry, ports, |entry, held| !entry.conflicts(held))
+            }
         };
-        let start = start % count;
-        for step in 0..count {
-            let port = low + ((start + step * stride) % count) as u16;
+        taken.map(|(port, _)| port).ok_or(Errno::EADDRINUSE)
+    }
+
+    /// Gives the entry the first of `ports` that it `shares` with all its
+    /// holders, and tells how many it tried before.
+    fn take_first(
+        &self,
+        mut entry: Entry<S>,
+        ports: impl Iterator<Item = u16>,
+        shares: impl Fn(&Entry<S>, &Entry<S>) -> bool,
+    ) -> Option<(u16, usize)> {
+        for (tried, port) in ports.enumerate() {
             let mut shard = self.shard(port).lock();
-            let free = if let Some(shares) = shares {
-                shard.iter().filter(|held| held.port == port).all(shares)
-            } else {
-                entry.port = port;
-                !shard
-                    .iter()
-                    .any(|held| held.port == port && entry.conflicts(held))
-            };
-            if free {
+            let mut held = shard.iter().filter(|held| held.port == port);
+            if held.all(|held| shares(&entry, held)) {
                 entry.port = port;
                 shard.push(entry);
-                self.hint.fetch_add(step, Ordering::Relaxed);
-                return Ok(port);
+                return Some((port, tried));
             }
         }
-        Err(Errno::EADDRINUSE)
+        None
     }
 
     /// Adds an entry without checking for conflicts: a connection a

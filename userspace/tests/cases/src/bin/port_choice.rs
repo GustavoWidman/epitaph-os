@@ -1,0 +1,181 @@
+//! Which ports the system picks. `connect` takes those with the parity of
+//! the lowest port of the range first and `bind` the others, so that many
+//! connections leave ports for `bind`. The ports of datagram sockets cannot be
+//! guessed from each other.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::os::fd::OwnedFd;
+
+use cases::identity::{expect, isolated};
+use cases::namespaces::*;
+use cases::net::{self, must, *};
+use cases::netlink::EADDRNOTAVAIL;
+
+const RANGE: &str = "/proc/sys/net/ipv4/ip_local_port_range";
+const STEP_WIDTH: &str = "/proc/sys/net/ipv4/ip_local_port_step_width";
+const LOW: u16 = 40000;
+const HIGH: u16 = 40063;
+const HALF: usize = 32;
+const IP_LOCAL_PORT_RANGE: i32 = 51;
+const SIOCSIFFLAGS: i32 = 0x8914;
+const IFF_UP: i32 = 1;
+
+fn localhost(port: u16) -> SocketAddr {
+    (Ipv4Addr::LOCALHOST, port).into()
+}
+
+/// Runs `test` in a network namespace of its own with the ports from `LOW`
+/// to `HIGH`.
+fn in_small_range(test: impl FnOnce()) {
+    isolated(|| {
+        must(unshare(CLONE_NEWNET).map_err(from_code), "unshare");
+        let mut lo = IfReq::named("lo");
+        lo.set_int(IFF_UP);
+        let fd = must(socket(AF_INET, SOCK_DGRAM), "a socket");
+        must(ioctl_ifreq(&fd, SIOCSIFFLAGS, &mut lo), "lo up");
+        must(fs::write(RANGE, format!("{LOW} {HIGH}")), RANGE);
+        test();
+    });
+}
+
+fn from_code(code: i32) -> std::io::Error {
+    std::io::Error::from_raw_os_error(code)
+}
+
+fn code<T>(result: std::io::Result<T>) -> Option<i32> {
+    result.err().and_then(|error| error.raw_os_error())
+}
+
+/// A stream socket bound to a port that the system picked.
+fn bound() -> std::io::Result<(OwnedFd, u16)> {
+    let fd = must(socket(AF_INET, SOCK_STREAM), "a socket");
+    net::bind(&fd, localhost(0))?;
+    let port = must(local_addr(&fd), "getsockname").port();
+    Ok((fd, port))
+}
+
+fn stream() -> (OwnedFd, u16) {
+    must(bound(), "a bind to port 0")
+}
+
+/// A listener outside of the range.
+fn server() -> TcpListener {
+    must(TcpListener::bind(localhost(30000)), "a listener")
+}
+
+/// `HALF` connections to `server` and their ports.
+fn connections(server: &TcpListener) -> (Vec<(TcpStream, TcpStream)>, BTreeSet<u16>) {
+    let to = must(server.local_addr(), "its address");
+    let pairs: Vec<_> = (0..HALF)
+        .map(|_| {
+            let near = must(TcpStream::connect(to), "connect");
+            (near, must(server.accept(), "accept").0)
+        })
+        .collect();
+    let port = |near: &TcpStream| must(near.local_addr(), "getsockname").port();
+    let ports = pairs.iter().map(|(near, _)| port(near)).collect();
+    (pairs, ports)
+}
+
+fn every_other(first: u16) -> BTreeSet<u16> {
+    (first..=HIGH).step_by(2).collect()
+}
+
+/// Connections and binds each use up their half of the range, and the next
+/// of either finds no port.
+fn parities(width: &str) {
+    in_small_range(|| {
+        must(fs::write(STEP_WIDTH, width), STEP_WIDTH);
+        let server = server();
+        let (_pairs, ports) = connections(&server);
+        expect(ports, every_other(LOW), "the ports of connections");
+        // Each has half of the range to itself, however often it asks.
+        for _ in 0..200 {
+            let (_, port) = stream();
+            expect(port % 2, 1, "the parity of a bind");
+        }
+        let held: Vec<_> = (0..HALF).map(|_| stream()).collect();
+        let ports: BTreeSet<u16> = held.iter().map(|(_, port)| *port).collect();
+        expect(ports, every_other(LOW + 1), "the ports of binds");
+        let one_more = bound();
+        expect(code(one_more), Some(EADDRINUSE), "a bind without a port");
+        let one_more = TcpStream::connect(localhost(30000));
+        expect(
+            code(one_more),
+            Some(EADDRNOTAVAIL),
+            "a connect without a port",
+        );
+    });
+}
+
+/// Connections that wait in `TIME_WAIT` hold their ports like open ones.
+fn closed_connections() {
+    in_small_range(|| {
+        let server = server();
+        let (pairs, _) = connections(&server);
+        for (near, far) in pairs {
+            drop(near);
+            drop(far);
+        }
+        let held: Vec<_> = (0..HALF).map(|_| stream()).collect();
+        let ports: BTreeSet<u16> = held.iter().map(|(_, port)| *port).collect();
+        expect(ports, every_other(LOW + 1), "the ports beside TIME_WAIT");
+    });
+}
+
+/// Either parity goes on with the other's ports once its own are used up.
+fn other_parity() {
+    in_small_range(|| {
+        let held: Vec<_> = (0..HALF + 1).map(|_| stream()).collect();
+        let even = held.iter().filter(|(_, port)| port % 2 == 0).count();
+        expect(even, 1, "binds past their half");
+        drop(held);
+        let server = server();
+        let (_pairs, _) = connections(&server);
+        let near = must(TcpStream::connect(localhost(30000)), "connect");
+        let port = must(near.local_addr(), "getsockname").port();
+        expect(port % 2, 1, "the parity of a connect past its half");
+    });
+}
+
+/// A range of the socket's own is used up by connections alone.
+fn own_range() {
+    in_small_range(|| {
+        let _server = server();
+        let connect = || {
+            let fd = must(socket(AF_INET, SOCK_STREAM), "a socket");
+            let range = i32::from(LOW + 10) | i32::from(LOW + 17) << 16;
+            must(set_int(&fd, 0, IP_LOCAL_PORT_RANGE, range), "a range");
+            net::connect(&fd, localhost(30000))?;
+            let port = must(local_addr(&fd), "getsockname").port();
+            Ok((fd, port))
+        };
+        let held: Vec<_> = (0..8).map(|_| must(connect(), "connect")).collect();
+        let ports: BTreeSet<u16> = held.iter().map(|(_, port)| *port).collect();
+        expect(ports, (LOW + 10..=LOW + 17).collect(), "the socket's range");
+        expect(code(connect()), Some(EADDRNOTAVAIL), "a connect past it");
+    });
+}
+
+/// Of 32 datagram sockets hardly any two in a row have neighbouring ports.
+fn datagrams() {
+    let sockets: Vec<_> = (0..32)
+        .map(|_| must(UdpSocket::bind(localhost(0)), "a datagram socket"))
+        .collect();
+    let port = |socket: &UdpSocket| must(socket.local_addr(), "getsockname").port();
+    let ports: Vec<u16> = sockets.iter().map(port).collect();
+    let near = ports.windows(2).filter(|two| two[0].abs_diff(two[1]) < 8);
+    let near = near.count();
+    expect(near < 8, true, &format!("{near} neighbours in {ports:?}"));
+}
+
+fn main() {
+    parities("0");
+    parities("37");
+    closed_connections();
+    other_parity();
+    own_range();
+    datagrams();
+}

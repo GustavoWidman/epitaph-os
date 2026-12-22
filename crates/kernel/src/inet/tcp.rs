@@ -37,7 +37,7 @@ use super::{
     filter::Filter,
     flow_hash, initial_sequence, now,
     pair::{self, End, Given, Pair, Wish},
-    ports::{Entry, ReuseportGroup},
+    ports::{Entry, ReuseportGroup, Taker},
     stats::Stat,
     Common, Family, Origin, Owner, Path, Queue, Seen, Sender, SEGMENT_LIMIT,
 };
@@ -809,7 +809,7 @@ impl TcpSocket {
     fn take_port(&self, state: &mut State, addr: SocketAddr) -> Result<(), Errno> {
         let tables = &self.net.inet;
         let entry = self.entry(state, addr, false, None);
-        let port = tables.tcp.bind(entry, &tables.range, None)?;
+        let port = tables.tcp.bind(entry, &tables.range, Taker::Stream)?;
         state.local = Some(SocketAddr::new(addr.ip(), port));
         state.bound = true;
         Ok(())
@@ -911,7 +911,7 @@ impl TcpSocket {
                 // Linux reports running out of ports to connect from so.
                 let port = tables
                     .tcp
-                    .bind(entry, &tables.range, Some(&shares))
+                    .bind(entry, &tables.range, Taker::Connect(&shares))
                     .map_err(|_| Errno::EADDRNOTAVAIL)?;
                 state.bound = true;
                 port
