@@ -270,10 +270,10 @@ impl Dentry {
     fn tell_directory(&self, event: WatchMask) {
         let named = {
             let link = self.link.lock();
-            let directory = link.parent.as_ref().map(|parent| parent.inode.identity());
+            let directory = link.parent.as_ref().map(|parent| &*parent.inode);
             directory
-                .filter(|&directory| inotify::near(directory))
-                .map(|directory| (directory, link.name.clone()))
+                .filter(|directory| inotify::hears(*directory, event))
+                .map(|directory| (directory.identity(), link.name.clone()))
         };
         if let Some((directory, name)) = named {
             let event = event | inotify::kind(self.file_type);

@@ -17,7 +17,7 @@ use core::{
 use abi::{Errno, WatchMask};
 use vfs::{
     inotify, Cred, Dev, DirEntry, FileSystem, FileType, Inode, Metadata, NewNode, NodeKind, Path,
-    RenameMode, Result, SetAttr,
+    RenameMode, Result, SetAttr, Tag,
 };
 
 use super::{attributes::Attributes, vfs};
@@ -274,6 +274,10 @@ struct Node {
 }
 
 impl Inode for Node {
+    fn tag(&self) -> Option<&Tag> {
+        Some(self.attributes.tag())
+    }
+
     fn metadata(&self) -> Metadata {
         let nlink = match self.forgotten.load(Ordering::Relaxed) {
             true => 0,
@@ -305,6 +309,10 @@ impl Root {
 }
 
 impl Inode for Root {
+    fn tag(&self) -> Option<&Tag> {
+        Some(self.attributes.tag())
+    }
+
     fn metadata(&self) -> Metadata {
         self.attributes
             .metadata(ROOT_INO, FileType::Directory, Dev::default())

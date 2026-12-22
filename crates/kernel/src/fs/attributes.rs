@@ -2,13 +2,16 @@
 //! makes its files itself.
 
 use abi::{Errno, Timespec};
-use vfs::{Dev, FileType, Host, Metadata, Result, SetAttr, TimeSet};
+use vfs::{Dev, FileType, Host, Metadata, Result, SetAttr, Tag, TimeSet};
 
 use super::Kernel;
 use crate::sync::IrqSpinLock;
 
 /// What `chmod`, `chown` and `utimensat` change.
-pub struct Attributes(IrqSpinLock<Changeable>);
+pub struct Attributes {
+    own: IrqSpinLock<Changeable>,
+    tag: Tag,
+}
 
 #[derive(Clone, Copy)]
 struct Changeable {
@@ -36,16 +39,24 @@ impl Changeable {
 
 impl Attributes {
     pub fn new(perm: u32, uid: u32, gid: u32) -> Attributes {
-        Attributes(IrqSpinLock::new(Changeable::new(perm, uid, gid)))
+        Attributes {
+            own: IrqSpinLock::new(Changeable::new(perm, uid, gid)),
+            tag: Tag::default(),
+        }
+    }
+
+    /// The tag of the inode that has them.
+    pub fn tag(&self) -> &Tag {
+        &self.tag
     }
 
     /// Makes them those of a new file.
     pub fn reset(&self, perm: u32, uid: u32, gid: u32) {
-        *self.0.lock() = Changeable::new(perm, uid, gid);
+        *self.own.lock() = Changeable::new(perm, uid, gid);
     }
 
     pub fn metadata(&self, ino: u64, file_type: FileType, rdev: Dev) -> Metadata {
-        let own = *self.0.lock();
+        let own = *self.own.lock();
         Metadata {
             ino,
             file_type,
@@ -68,13 +79,13 @@ impl Attributes {
     }
 
     pub fn set_perm(&self, perm: u32) {
-        self.0.lock().perm = perm;
+        self.own.lock().perm = perm;
     }
 
     /// Dates a change of the contents.
     pub fn modified(&self) {
         let now = Kernel.now();
-        let mut own = self.0.lock();
+        let mut own = self.own.lock();
         own.mtime = now;
         own.ctime = now;
     }
@@ -90,7 +101,7 @@ impl Attributes {
             Some(TimeSet::Now) => now,
             Some(TimeSet::At(time)) => time,
         };
-        let mut own = self.0.lock();
+        let mut own = self.own.lock();
         *own = Changeable {
             perm: attr.perm.unwrap_or(own.perm),
             uid: attr.uid.unwrap_or(own.uid),

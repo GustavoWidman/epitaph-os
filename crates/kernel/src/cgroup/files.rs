@@ -19,8 +19,8 @@ use cred::Cred;
 use spin::Once;
 use vfs::{
     inotify, Dev, DirEntry, FileOps, FileSystem, FileType, FsStats, Handle, Inode, Metadata,
-    NewNode, NodeKind, OpenFile, Path, PollEvents, PollHead, RenameMode, Result, SetAttr, Watcher,
-    Xattrs, PAGE_SIZE,
+    NewNode, NodeKind, OpenFile, Path, PollEvents, PollHead, RenameMode, Result, SetAttr, Tag,
+    Watcher, Xattrs, PAGE_SIZE,
 };
 
 use super::{
@@ -315,6 +315,10 @@ impl Dir {
 }
 
 impl Inode for Dir {
+    fn tag(&self) -> Option<&Tag> {
+        Some(self.attributes.tag())
+    }
+
     fn handle(&self) -> Option<Handle> {
         Some(Handle {
             kind: KERNFS,
@@ -508,6 +512,10 @@ impl Node {
 }
 
 impl Inode for Node {
+    fn tag(&self) -> Option<&Tag> {
+        Some(self.attributes.tag())
+    }
+
     fn metadata(&self) -> Metadata {
         self.attributes
             .metadata(self.ino(), FileType::Regular, Dev::default())

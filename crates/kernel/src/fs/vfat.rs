@@ -19,7 +19,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use fat::{CodePage, Entry, Error, File, Filesystem, ShortName};
 use vfs::{
     Cred, Dev, DirEntry, FileSystem, FileType, FileUsage, FsStats, Inode, Metadata, NewNode,
-    NodeKind, RenameMode, Result, SetAttr, TimeSet, Told, TrimRange, WriteAt,
+    NodeKind, RenameMode, Result, SetAttr, Tag, TimeSet, Told, TrimRange, WriteAt,
 };
 
 pub struct Options {
@@ -261,6 +261,7 @@ struct Node {
     dir: Option<u32>,
     file: Option<Arc<Mutex<File>>>,
     usage: FileUsage,
+    tag: Tag,
 }
 
 pub fn mount(
@@ -304,6 +305,7 @@ pub fn mount(
         dir: Some(root),
         file: None,
         usage: FileUsage::default(),
+        tag: Tag::default(),
     });
     Ok(Arc::new(Volume {
         root,
@@ -422,6 +424,7 @@ impl Node {
             dir: file.directory().ok(),
             file: Some(Arc::new(Mutex::new(file))),
             usage: FileUsage::default(),
+            tag: Tag::default(),
             meta: SpinLock::new(meta),
         });
         node.refresh(&node.file()?.lock());
@@ -493,6 +496,10 @@ impl Node {
 }
 
 impl Inode for Node {
+    fn tag(&self) -> Option<&Tag> {
+        Some(&self.tag)
+    }
+
     fn metadata(&self) -> Metadata {
         *self.meta.lock()
     }

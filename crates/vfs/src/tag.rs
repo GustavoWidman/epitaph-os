@@ -1,6 +1,6 @@
 //! What is kept in an inode for those who know a file by its object.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// A number that nothing else has or had, unlike an address, which goes to
 /// something new once nothing is there. It is given when somebody first asks
@@ -42,4 +42,7 @@ impl Serial {
 #[derive(Default)]
 pub struct Tag {
     pub serial: Serial,
+    /// The events that watches on the object want, for
+    /// [`inotify`](crate::inotify) alone to change.
+    pub(crate) wanted: AtomicU32,
 }
