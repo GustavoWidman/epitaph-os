@@ -70,6 +70,28 @@ impl FileOps for Control {
     }
 }
 
+/// Removes every disk that nobody has open and, if `deferred`, the others with
+/// their last close.
+pub(super) fn remove_all(deferred: bool) {
+    // Each round may free what the ones before were made of.
+    loop {
+        let slots = DISKS.lock();
+        let disks: Vec<_> = slots.values().map(|slot| slot.disk.clone()).collect();
+        drop(slots);
+        let mut removed = false;
+        for disk in disks {
+            let gone = match disk.remove(&[], false) {
+                Err(Errno::EBUSY) if deferred => disk.remove_once_closed(),
+                gone => gone,
+            };
+            removed |= gone.is_ok();
+        }
+        if !removed {
+            break;
+        }
+    }
+}
+
 /// The number of a command, which alone tells them apart: programs built for
 /// another version may have another size in the rest.
 const fn number(command: u32) -> u32 {
@@ -181,7 +203,7 @@ impl Call {
         const TARGET_MSG: u32 = number(DM_TARGET_MSG);
         const GET_TARGET_VERSION: u32 = number(DM_GET_TARGET_VERSION);
         match cmd {
-            REMOVE_ALL => self.remove_all(),
+            REMOVE_ALL => remove_all(self.has(DM_DEFERRED_REMOVE)),
             LIST_DEVICES => self.list(),
             LIST_VERSIONS => {
                 for (name, version) in TARGETS {
@@ -386,33 +408,10 @@ impl Call {
                 Ok(())
             }
             Err(Errno::EBUSY) if self.has(DM_DEFERRED_REMOVE) => {
-                disk.remove_on_close.store(true, Ordering::Release);
-                // The last user may have gone just before.
-                let _ = disk.remove(&[], true);
+                let _ = disk.remove_once_closed();
                 Ok(())
             }
             Err(err) => Err(err),
-        }
-    }
-
-    fn remove_all(&mut self) {
-        let deferred = self.has(DM_DEFERRED_REMOVE);
-        // Each round may free what the ones before were made of.
-        loop {
-            let slots = DISKS.lock();
-            let disks: Vec<_> = slots.values().map(|slot| slot.disk.clone()).collect();
-            drop(slots);
-            let mut removed = false;
-            for disk in disks {
-                match disk.remove(&[], false) {
-                    Ok(_) => removed = true,
-                    Err(_) if deferred => disk.remove_on_close.store(true, Ordering::Release),
-                    Err(_) => {}
-                }
-            }
-            if !removed {
-                break;
-            }
         }
     }
 

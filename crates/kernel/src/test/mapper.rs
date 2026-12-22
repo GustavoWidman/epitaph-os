@@ -2,7 +2,10 @@
 //! requests back and go away.
 
 use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::{
+    sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+    time::Duration,
+};
 
 use abi::Errno;
 use aes::{Engine, Run, Xts};
@@ -18,6 +21,7 @@ use crate::{
     mm::PhysAddr,
     sched,
     sync::IrqSpinLock,
+    time,
 };
 
 pub const TESTS: &[Test] = &[
@@ -37,6 +41,10 @@ pub const TESTS: &[Test] = &[
     ("circles_and_bad_tables", circles_and_bad_tables),
     ("stacks_up_to_the_most", stacks_up_to_the_most),
     ("disks_named_twice", disks_named_twice),
+    (
+        "disks_go_with_their_last_close",
+        disks_go_with_their_last_close,
+    ),
 ];
 
 const SECTOR: usize = SECTOR_SIZE as usize;
@@ -850,4 +858,40 @@ fn below_dev(below: &Below) -> Dev {
         crate::device::What::Block(block) => block.dev,
         _ => unreachable!("a disk is a block device"),
     }
+}
+
+/// A disk that is closed while all are removed goes, whichever comes first.
+/// Both wait for the lock of its opens, the removal in front, so the last
+/// close comes right after the removal found the disk open.
+fn disks_go_with_their_last_close() -> TestResult {
+    const ROUNDS: usize = 200;
+    let queue = Duration::from_micros(100);
+    for _ in 0..ROUNDS {
+        let made = Mapped::test_new(&[(0, 8, "zero", "")]);
+        let (disk, device) = made.map_err(|_| "the table was refused")?;
+        let file = block::BlockFile::open(device.clone(), false).map_err(|_| "no open")?;
+        let join = Join::new();
+        let users = device.disk.users.lock();
+        join.spawn(|| {
+            Mapped::test_remove_all();
+            Ok(())
+        })?;
+        sched::sleep(queue);
+        join.spawn(move || {
+            drop(file);
+            Ok(())
+        })?;
+        sched::sleep(queue);
+        drop(users);
+        join.wait(2)?;
+        let deadline = time::now() + Duration::from_secs(1);
+        while block::device(device.dev).is_some() {
+            if time::now() >= deadline {
+                disk.test_remove();
+                return Err("a closed disk that was to go stayed");
+            }
+            sched::yield_now();
+        }
+    }
+    Ok(())
 }
