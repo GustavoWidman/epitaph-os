@@ -106,13 +106,17 @@ pub fn read(sp: *mut u64) -> Start {
             }
         }
     });
-    let mut images = crate::mappings::Images::default();
+    let mut images = crate::mappings::Images {
+        stack: state.r[SP],
+        ..Default::default()
+    };
     let mut program_secure = 0u64;
     program.vector(|kind, value| {
         match kind {
             3 => images.headers = *value,     // AT_PHDR
             5 => images.count = *value,       // AT_PHNUM
             7 => images.interpreter = *value, // AT_BASE
+            31 => images.name = *value,       // AT_EXECFN
             AT_SECURE => program_secure |= *value,
             _ => {}
         }

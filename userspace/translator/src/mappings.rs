@@ -6,7 +6,7 @@ use crate::{
     system::{number, EXEC, PAGE, READ, WRITE},
     GUEST,
 };
-use abi::{MapFlags, Sysno};
+use abi::{MapFlags, ProtFlags, Sysno};
 use alloc::{
     collections::{BTreeMap, BTreeSet},
     vec,
@@ -24,6 +24,7 @@ const SIZE: u64 = PAGE as u64;
 const FILE: u64 = 1 << 63;
 // The bytes can change without a store through this mapping, so write
 // protection proves nothing. Units from here check their source instead.
+// The stack counts too: hardly an instruction passes without a store to it.
 const SHARED: u64 = 1 << 62;
 const PROTECTION: u64 = READ | WRITE | EXEC;
 const MASK: u64 = SIZE - 1;
@@ -58,12 +59,31 @@ fn shares(flags: u64, descriptor: u64) -> bool {
     unsafe { epitaph::call(number(Sysno::fcntl), args) }.is_ok_and(|f| f & ACCESS_MODE != 0)
 }
 
+/// How far the stack may grow. No program comes near the bound for one
+/// without a limit.
+fn stack_limit() -> u64 {
+    const RLIMIT_STACK: u64 = 3;
+    const DEFAULT: u64 = 8 << 20;
+    const BOUND: u64 = 1 << 30;
+    let mut limit = [DEFAULT; 2];
+    let args = [0, RLIMIT_STACK, 0, (&raw mut limit) as u64, 0, 0];
+    // SAFETY: the call writes two words. When it fails the default stays.
+    unsafe {
+        let _ = epitaph::call(number(Sysno::prlimit64), args);
+    }
+    limit[0].min(BOUND)
+}
+
 fn range(start: u64, len: u64) -> Range<u64> {
     page(start)..page(start.saturating_add(len).saturating_add(MASK))
 }
 
 #[derive(Default)]
 pub struct Images {
+    /// The stack pointer at the start and the name of the program, which
+    /// is the highest string on the stack.
+    pub stack: u64,
+    pub name: u64,
     pub headers: u64,
     pub count: u64,
     pub interpreter: u64,
@@ -96,11 +116,34 @@ impl Maps {
         self.boundaries.insert(r.end, end);
     }
 
-    /// Read only the load permissions. The kernel has already laid out
-    /// both files. AT_PHDR can name unmapped memory, hence the checked reads.
+    /// The stack down to where it may grow. Its file says whether it can
+    /// hold code. Later mappings in the part it does not use replace it here.
+    fn stack(&mut self, images: &Images) {
+        const PT_GNU_STACK: u32 = 0x6474_e551;
+        const PF_X: u64 = 1;
+        let headers = (0..images.count.min(65536))
+            .filter_map(|i| access::value::<[u64; 7]>(images.headers.checked_add(i * 56)?));
+        let flags = headers.map(|h| h[0]).find(|h| *h as u32 == PT_GNU_STACK);
+        let exec = if flags.is_some_and(|h| h >> 32 & PF_X != 0) {
+            EXEC
+        } else {
+            0
+        };
+        let mut end = images.name;
+        while access::value::<u8>(end).is_some_and(|byte| byte != 0) {
+            end += 1;
+        }
+        let start = images.stack.saturating_sub(stack_limit());
+        self.set(range(start, end + 1 - start), READ | WRITE | exec | SHARED);
+    }
+
+    /// Read the load permissions and those of the stack. The kernel has
+    /// already laid out both files. AT_PHDR can name unmapped memory, hence
+    /// the checked reads.
     pub fn initial(&mut self, images: Images) {
         const PT_LOAD: u32 = 1;
         const PT_PHDR: u32 = 6;
+        self.stack(&images);
         let mut image = |table: u64, count: u64, base: Option<u64>| {
             let headers = || {
                 (0..count.min(65536))
@@ -223,11 +266,24 @@ impl Maps {
         }
     }
 
-    pub fn changes(op: Sysno, args: [u64; 6]) -> [Range<u64>; 2] {
+    /// The pages of an mprotect. With PROT_GROWSDOWN it begins where the
+    /// stack does.
+    fn protected_range(&self, start: u64, len: u64, prot: u64) -> Range<u64> {
+        let r = range(start, len);
+        let down = prot & u64::from(ProtFlags::PROT_GROWSDOWN.0) != 0;
+        let first = self.boundaries.range(..=r.start).next_back();
+        match first.filter(|_| down) {
+            Some((&first, _)) => first..r.end,
+            None => r,
+        }
+    }
+
+    pub fn changes(&self, op: Sysno, args: [u64; 6]) -> [Range<u64>; 2] {
         let [a, b, c, d, e, _] = args;
         match op {
             Sysno::mmap if d & u64::from(MapFlags::MAP_FIXED.0) == 0 => [0..0, 0..0],
             Sysno::mremap if d & MREMAP_FIXED != 0 => [range(a, b), range(e, c)],
+            Sysno::mprotect | Sysno::pkey_mprotect => [self.protected_range(a, b, c), 0..0],
             _ => [range(a, b), 0..0],
         }
     }
@@ -255,7 +311,7 @@ impl Maps {
             }
             Sysno::munmap => self.set(range(a, b), 0),
             Sysno::mprotect | Sysno::pkey_mprotect => {
-                self.reprotect(range(a, b), c & PROTECTION);
+                self.reprotect(self.protected_range(a, b, c), c & PROTECTION);
             }
             Sysno::mremap => {
                 let prot = self.at(a) & !FILE;

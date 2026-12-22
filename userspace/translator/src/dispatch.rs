@@ -707,7 +707,7 @@ impl Cache {
 pub fn change(op: abi::Sysno, nr: u64, args: [u64; 6]) -> epitaph::Result<u64> {
     let mut guard = CACHE.lock();
     let cache = guard.as_mut().unwrap();
-    for r in Maps::changes(op, args) {
+    for r in cache.maps.changes(op, args) {
         if !r.is_empty() {
             cache.invalidate(r);
         }
