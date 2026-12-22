@@ -9,7 +9,12 @@
 //! Linux leaves one port out, by chance, of a range with an odd number of
 //! them. Here every port is tried.
 
-use core::ops::RangeInclusive;
+use core::{
+    ops::RangeInclusive,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use crate::Instant;
 
 /// Some ports of a range, evenly spaced, each once: from the one at index
 /// `at` on, `stride` further each time.
@@ -74,21 +79,74 @@ fn stride(count: u32, width: u32, random: u32) -> u32 {
     (1 + random % limit..=limit).find(coprime).unwrap_or(1)
 }
 
+/// In which order `connect` tries the ports of a range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Order {
+    /// Those with the parity of the lowest first.
+    Halves,
+    /// Those with the other parity first.
+    Swapped,
+    /// All in turn, for a range of the socket's own.
+    Turn,
+}
+
+/// Notes of peers to which no port of the first half was left. Until a note
+/// is old, the next connections to its peer start in the other half, as
+/// finding none in a half takes a look at each of its ports.
+#[derive(Default)]
+pub struct UsedUp([AtomicU64; Self::NOTES]);
+
+impl UsedUp {
+    const NOTES: usize = 16;
+    /// The bits of the time of a note, which counts in steps of 2^20 ns.
+    const SHIFT: u32 = 20;
+    /// How many steps a note holds, about 10 ms.
+    const STEPS: u32 = 10;
+
+    fn time(now: Instant) -> u32 {
+        (now.nanos() >> Self::SHIFT) as u32
+    }
+
+    /// The place for a peer's note, which others can have too.
+    fn place(&self, peer: u32) -> &AtomicU64 {
+        &self.0[peer as usize % Self::NOTES]
+    }
+
+    /// Notes it for the peer whose hash is `peer`.
+    pub fn note(&self, peer: u32, now: Instant) {
+        let note = u64::from(peer) << 32 | u64::from(Self::time(now));
+        self.place(peer).store(note, Ordering::Relaxed);
+    }
+
+    /// Whether the first half is used up for `peer`. The time counts only if
+    /// the note is about that peer.
+    pub fn holds(&self, peer: u32, now: impl FnOnce() -> Instant) -> bool {
+        let note = self.place(peer).load(Ordering::Relaxed);
+        note != 0
+            && (note >> 32) as u32 == peer
+            && Self::time(now()).wrapping_sub(note as u32) < Self::STEPS
+    }
+}
+
 /// The ports to connect from. `start` says where in the range to begin, and
-/// one that is 2 higher begins at the next port. The ports with the parity
-/// of the lowest come first, and in a range of the socket's `own` all of
-/// them in turn.
+/// one that is 2 higher begins at the next port of a half.
 pub fn connect(
     range: RangeInclusive<u16>,
-    own: bool,
+    order: Order,
     start: u32,
     width: u32,
     random: u32,
 ) -> impl Iterator<Item = u16> {
     let (low, count) = bounds(&range);
-    let step = if own { 1 } else { 2 };
+    let (step, first) = match order {
+        Order::Halves => (2, 0),
+        Order::Swapped => (2, 1),
+        Order::Turn => (1, 0),
+    };
     let stride = move |count| stride(count, width, random);
-    (0..step.min(count))
+    (0..step)
+        .map(move |half| half ^ first)
+        .filter(move |&skip| skip < count)
         .flat_map(move |skip| Pass::new(low + skip, count - skip, step, start / step, stride))
 }
 
@@ -149,9 +207,11 @@ mod tests {
                 for flag in [false, true] {
                     let random = u64::from(number) << 32 | u64::from(!number);
                     assert_eq!(sorted(bind(range.clone(), flag, random)), all);
+                }
+                for order in [Order::Halves, Order::Swapped, Order::Turn] {
                     for width in [0, 1, 2, 37, u32::MAX] {
-                        let ports = connect(range.clone(), flag, number, width, !number);
-                        assert_eq!(sorted(ports), all, "{range:?} {flag} {number} {width}");
+                        let ports = connect(range.clone(), order, number, width, !number);
+                        assert_eq!(sorted(ports), all, "{range:?} {order:?} {number} {width}");
                     }
                 }
             }
@@ -167,9 +227,11 @@ mod tests {
             let like_low = |port: &u16| port % 2 == low % 2;
             for number in NUMBERS {
                 for width in [0, 37] {
-                    let ports: Vec<u16> =
-                        connect(range.clone(), false, number, width, number).collect();
-                    assert!(ports[..32].iter().all(like_low));
+                    let ports = |order| -> Vec<u16> {
+                        connect(range.clone(), order, number, width, number).collect()
+                    };
+                    assert!(ports(Order::Halves)[..32].iter().all(like_low));
+                    assert!(!ports(Order::Swapped)[..32].iter().any(like_low));
                 }
                 let ports: Vec<u16> = bind(range.clone(), false, number.into()).collect();
                 assert!(!ports[..32].iter().any(like_low));
@@ -179,7 +241,7 @@ mod tests {
 
     #[test]
     fn connections_start_two_ports_further_each_time() {
-        let first = |start| connect(40000..=40063, false, start, 0, 0).next();
+        let first = |start| connect(40000..=40063, Order::Halves, start, 0, 0).next();
         assert_eq!(
             [0, 2, 4, 62, 64].map(first),
             [40000, 40002, 40004, 40062, 40000].map(Some)
@@ -189,8 +251,25 @@ mod tests {
 
     #[test]
     fn a_range_of_the_socket_is_tried_in_turn() {
-        let ports: Vec<u16> = connect(40000..=40004, true, 3, 0, 0).collect();
+        let ports: Vec<u16> = connect(40000..=40004, Order::Turn, 3, 0, 0).collect();
         assert_eq!(ports, [40003, 40004, 40000, 40001, 40002]);
+    }
+
+    #[test]
+    fn a_note_is_for_one_peer_and_a_short_time() {
+        let at = |millis: u64| move || Instant(millis * 1_000_000);
+        let used_up = UsedUp::default();
+        assert!(!used_up.holds(0, at(0)));
+        used_up.note(7, at(500)());
+        assert!(used_up.holds(7, at(500)) && used_up.holds(7, at(509)));
+        assert!(!used_up.holds(7, at(512)));
+        assert!(!used_up.holds(8, || unreachable!()));
+        used_up.note(8, at(505)());
+        assert!(used_up.holds(7, at(505)) && used_up.holds(8, at(505)));
+        // This one has the same place as 7.
+        let other = 7 + UsedUp::NOTES as u32;
+        used_up.note(other, at(505)());
+        assert!(!used_up.holds(7, at(505)) && used_up.holds(other, at(505)));
     }
 
     /// As Linux splits it: the lower half has an even number of ports.

@@ -15,9 +15,9 @@ use core::{
 };
 
 use abi::Errno;
-use net::ports::{bind, connect, datagram};
+use net::ports::{bind, connect, datagram, Order, UsedUp};
 
-use super::{flow_hash, Family};
+use super::{flow_hash, now, Family};
 use crate::sync::IrqSpinLock;
 
 const SHARDS: usize = 64;
@@ -178,6 +178,7 @@ pub struct Ports<S> {
     shards: Box<[IrqSpinLock<Vec<Entry<S>>>]>,
     /// How far the ports that connections took have come.
     hint: AtomicU32,
+    used_up: UsedUp,
 }
 
 impl<S> Default for Ports<S> {
@@ -185,6 +186,7 @@ impl<S> Default for Ports<S> {
         Ports {
             shards: (0..SHARDS).map(|_| IrqSpinLock::default()).collect(),
             hint: AtomicU32::new(0),
+            used_up: UsedUp::default(),
         }
     }
 }
@@ -232,14 +234,21 @@ impl<S> Ports<S> {
                 // and go on by a random distance past those tried.
                 let step = if own { 1 } else { 2 };
                 let local = SocketAddr::new(entry.addr, 0);
-                let start = flow_hash(local, entry.remote.unwrap_or(local), 5) as u32;
-                let start = start.wrapping_add(self.hint.fetch_add(step, Ordering::Relaxed));
-                let width = range.width();
-                let ports = connect(low..=high, own, start, width, random as u32);
+                let peer = flow_hash(local, entry.remote.unwrap_or(local), 5) as u32;
+                let start = peer.wrapping_add(self.hint.fetch_add(step, Ordering::Relaxed));
+                let order = match own {
+                    true => Order::Turn,
+                    false if self.used_up.holds(peer, now) => Order::Swapped,
+                    false => Order::Halves,
+                };
+                let ports = connect(low..=high, order, start, range.width(), random as u32);
                 self.take_first(entry, ports, |_, held| shares(held))
-                    .inspect(|&(_, tried)| {
+                    .inspect(|&(port, tried)| {
                         let further = (tried as u32).max((random >> 32) as u32 % 8);
                         self.hint.fetch_add(further * step, Ordering::Relaxed);
+                        if order == Order::Halves && (port - low) % 2 != 0 {
+                            self.used_up.note(peer, now());
+                        }
                     })
             }
             Taker::Stream => {
