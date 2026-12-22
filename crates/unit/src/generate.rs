@@ -1,6 +1,8 @@
 //! The units made from `/etc/fstab` and the kernel's console, as
 //! `systemd-fstab-generator` and `systemd-getty-generator` make them.
 
+use std::path::Path;
+
 use crate::defaults::is_network;
 use crate::name::{escape, normalize_path, Kind, Name};
 
@@ -293,6 +295,21 @@ fn unescape(field: &str) -> String {
     }
     text.push_str(rest);
     text
+}
+
+/// A login on each of the first six virtual consoles, unless there is a
+/// logind: it starts one on a console that someone switches to, and the
+/// system's own units say what runs on the first. `logind` is the file that
+/// its unit resolves to, which is `/dev/null` if it is masked.
+pub fn local_getty(logind: Option<&Path>, template: &str) -> Vec<Generated> {
+    if logind.is_some_and(|file| file != Path::new("/dev/null")) {
+        return Vec::new();
+    }
+    let link = |n| Generated::Link {
+        path: format!("getty.target.wants/getty@tty{n}.service"),
+        target: template.to_string(),
+    };
+    (1..=6).map(link).collect()
 }
 
 /// A login on each serial console the kernel writes to, by the names of

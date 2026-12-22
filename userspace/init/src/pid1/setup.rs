@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use unit::defaults::Barriers;
@@ -273,6 +273,14 @@ const JOURNAL: &[&str] = &[
     FLUSH,
 ];
 
+/// The file of a unit that the system has, which may be a mask.
+fn installed(name: &str) -> Option<PathBuf> {
+    let directories = unit::load::SEARCH_PATH.iter();
+    directories
+        .map(|directory| Path::new(directory).join(name))
+        .find(|path| path.symlink_metadata().is_ok())
+}
+
 const FLUSH: &str = "systemd-journal-flush.service";
 
 pub fn provided(writer: bool) -> &'static [&'static str] {
@@ -318,11 +326,7 @@ pub fn generate(writer: bool) -> Vec<String> {
     units.extend(generate::getty(&consoles));
     if writer {
         // Prefer the installed unit, respecting administrative masks.
-        let installed = unit::load::SEARCH_PATH
-            .iter()
-            .map(|dir| Path::new(dir).join(FLUSH))
-            .find(|path| path.symlink_metadata().is_ok());
-        let target = if let Some(path) = installed {
+        let target = if let Some(path) = installed(FLUSH) {
             path.display().to_string()
         } else {
             units.push(Generated::File {
@@ -336,13 +340,10 @@ pub fn generate(writer: bool) -> Vec<String> {
             target,
         });
     }
-    // Without logind there is no one to spawn a getty on the first switch.
     let template = "/etc/systemd/system/getty@.service";
     if Path::new("/dev/tty0").exists() && Path::new(template).exists() {
-        units.extend((1..=6).map(|n| Generated::Link {
-            path: format!("getty.target.wants/getty@tty{n}.service"),
-            target: template.to_string(),
-        }));
+        let logind = installed("systemd-logind.service").and_then(|path| path.canonicalize().ok());
+        units.extend(generate::local_getty(logind.as_deref(), template));
     }
     let write = |directory: &str, name: &str, text: &str| -> io::Result<()> {
         let path = format!("{directory}/{name}");
