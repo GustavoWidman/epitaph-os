@@ -283,9 +283,7 @@ impl Ring {
             left.is_urgent = false;
             core::mem::take(&mut left.work)
         };
-        for one in work {
-            one.work.run(work::By::Owner);
-        }
+        work::run_each(work.into_iter().map(|one| one.work), work::By::Owner);
     }
 
     /// Whether the calling thread is the one that submits.

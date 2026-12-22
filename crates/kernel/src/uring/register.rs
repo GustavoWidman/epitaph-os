@@ -26,7 +26,9 @@ use crate::{
     percpu::CpuSet,
     poll::BY_RING,
     process::{self, cred, current},
-    sched, uaccess,
+    sched,
+    syscall::between_steps,
+    uaccess,
 };
 
 /// The rings that a thread can register.
@@ -652,10 +654,16 @@ fn check_update(there: u32, offset: u32, count: u32) -> Result<()> {
 }
 
 /// Runs `step` for each number below `count`, and returns how many went well
-/// before one did not, or its error if that was the first.
+/// before one did not, or its error if that was the first. Others run in
+/// between, so the caller holds nothing.
 fn as_many(count: u32, mut step: impl FnMut(u32) -> Result<()>) -> Result {
+    const AT_ONCE: u32 = 256;
     for at in 0..count {
-        match step(at) {
+        let may_go_on = match at > 0 && at % AT_ONCE == 0 {
+            true => between_steps(),
+            false => Ok(()),
+        };
+        match may_go_on.and_then(|()| step(at)) {
             Ok(()) => {}
             Err(err) if at == 0 => return Err(err),
             Err(_) => return Ok(at.into()),
