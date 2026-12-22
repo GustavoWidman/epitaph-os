@@ -36,6 +36,7 @@ fn main() {
     machine.on(|| {
         let diag = open_of(NETLINK_SOCK_DIAG, 0);
         streams(&diag);
+        bound(&diag);
         datagrams(&diag);
         refusals(&diag);
         unix(&diag);
@@ -205,6 +206,56 @@ fn streams(diag: &OwnedFd) {
     let nobody: SocketAddr = "127.0.0.1:1".parse().unwrap();
     let none = wanted(6, EVERY, Some((nobody, client_address)), false);
     expect(refused(diag, 0, &none, &[]), -ENOENT, "no such socket");
+}
+
+/// A socket of TCP that has a port and does not listen is in the list only
+/// for who asks for the state `BOUND_INACTIVE`, and says there that it is
+/// closed.
+fn bound(diag: &OwnedFd) {
+    const BOUND_INACTIVE: u8 = 13;
+    const INFO: u16 = 2;
+    const CONGESTION: u16 = 4;
+    const SHUTDOWN: u16 = 8;
+    let any: SocketAddr = "0.0.0.0:0".parse().unwrap();
+    for v6 in [false, true] {
+        let host = if v6 { "[::]:0" } else { "127.0.0.1:0" };
+        let host: SocketAddr = host.parse().unwrap();
+        let family = if v6 { AF_INET6 } else { AF_INET };
+        let bound = must(socket(family, SOCK_STREAM), "a socket");
+        let _portless = must(socket(family, SOCK_STREAM), "one without a port");
+        must(bind(&bound, host), "bind");
+        let port = must(local_addr(&bound), "its address").port();
+        let seen = |states: u32| list(diag, &wanted(6, states, None, v6), None);
+        let mine = |found: &Found| found.inode == inode(&bound);
+        for states in [EVERY, 1 << BOUND_INACTIVE] {
+            let found = seen(states);
+            let one = found.iter().find(|found| mine(found));
+            let one = one.expect("a socket that only has a port");
+            expect(one.state, CLOSE, "its state");
+            expect((one.local, one.remote), (port, 0), "its ports");
+            expect((one.receive_queue, one.send_queue), (0, 0), "its queues");
+            expect(one.attribute(SHUTDOWN), Some(vec![0]), "both ways");
+            expect(one.attribute(INFO), None, "what TCP knows of it");
+            expect(one.attribute(CONGESTION), None, "how it paces");
+        }
+        expect(seen(1 << BOUND_INACTIVE).len(), 1, "those with only a port");
+        for states in [1 << CLOSE, 1 << LISTEN, !(1 << BOUND_INACTIVE)] {
+            assert!(!seen(states).iter().any(mine), "in states {states:#x}");
+        }
+        let ends = Some((SocketAddr::new(host.ip(), port), any));
+        let exact = wanted(6, EVERY, ends, v6);
+        expect(refused(diag, 0, &exact, &[]), -ENOENT, "by its address");
+        let table = if v6 {
+            "/proc/net/tcp6"
+        } else {
+            "/proc/net/tcp"
+        };
+        let table = must(fs::read_to_string(table), table);
+        assert!(!table.contains(&format!(":{port:04X} ")), "{table}");
+        must(listen(&bound, 1), "listen");
+        expect(seen(1 << BOUND_INACTIVE).len(), 0, "one that listens");
+        assert!(seen(1 << LISTEN).iter().any(mine), "among those that do");
+    }
 }
 
 fn datagrams(diag: &OwnedFd) {
