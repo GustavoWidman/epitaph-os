@@ -288,10 +288,17 @@ impl Pipe {
         }))
     }
 
-    /// Another end of it.
-    fn end(self: &Arc<Pipe>, access: AccessMode) -> End {
+    /// Another end of it, and how often one that it needs to meet was opened, if
+    /// none is open. Who waits at the other side may be gone as soon as the lock
+    /// is, so that nobody can tell later.
+    fn end(self: &Arc<Pipe>, access: AccessMode) -> (End, Option<u64>) {
         let mut ring = self.ring.lock();
         let alone_since = (ring.writers == 0).then_some(ring.writers_ever);
+        let unmet = match access {
+            AccessMode::Read => alone_since,
+            AccessMode::Write => (ring.readers == 0).then_some(ring.readers_ever),
+            AccessMode::ReadWrite => None,
+        };
         if access.readable() {
             ring.readers += 1;
             ring.readers_ever += 1;
@@ -303,11 +310,12 @@ impl Pipe {
         drop(ring);
         // Who waits to open the other end looks again.
         self.head.notify(FILLED | DRAINED);
-        End {
+        let end = End {
             pipe: self.clone(),
             access,
             alone_since,
-        }
+        };
+        (end, unmet)
     }
 }
 
@@ -334,8 +342,8 @@ pub fn new() -> Result<Ends, Errno> {
     let cred = process::cred();
     let pipe = Pipe::new()?;
     pipe.inode.set_owner(cred.fsuid, cred.fsgid);
-    let reader = pipe.end(AccessMode::Read);
-    let writer = pipe.end(AccessMode::Write);
+    let (reader, _) = pipe.end(AccessMode::Read);
+    let (writer, _) = pipe.end(AccessMode::Write);
     Ok((Arc::new(reader), Arc::new(writer)))
 }
 
@@ -353,7 +361,7 @@ pub fn open_fifo(fifo: &Path, flags: OpenFlags) -> Result<Arc<dyn FileOps>, Errn
     if let Some(nameless) = inode.downcast_ref::<Nameless>() {
         let ops: Arc<dyn Any + Send + Sync> = nameless.ops().clone();
         let end = ops.downcast::<End>().map_err(|_| Errno::ENXIO)?;
-        let mut reopened = end.pipe.end(access);
+        let (mut reopened, _) = end.pipe.end(access);
         reopened.alone_since = None;
         return Ok(Arc::new(reopened));
     }
@@ -374,22 +382,19 @@ pub fn open_fifo(fifo: &Path, flags: OpenFlags) -> Result<Arc<dyn FileOps>, Errn
     if access == AccessMode::Write && nonblocking && pipe.ring.lock().readers == 0 {
         return Err(Errno::ENXIO);
     }
-    let (readers, writers) = {
-        let ring = pipe.ring.lock();
-        (ring.readers_ever, ring.writers_ever)
-    };
-    let end = pipe.end(access);
-    // An end that came and went while this one waited did come.
-    let came = || {
-        let ring = pipe.ring.lock();
-        let other = match access {
-            AccessMode::Read => ring.writers > 0 || ring.writers_ever != writers,
-            AccessMode::Write => ring.readers > 0 || ring.readers_ever != readers,
-            AccessMode::ReadWrite => true,
+    let (end, unmet) = pipe.end(access);
+    #[cfg(feature = "ktest")]
+    pause::opened();
+    if let (Some(before), false) = (unmet, nonblocking) {
+        // An end that came and went while this one waited did come.
+        let came = || {
+            let ring = pipe.ring.lock();
+            let opened = match access {
+                AccessMode::Write => ring.readers_ever,
+                _ => ring.writers_ever,
+            };
+            (opened != before).then_some(())
         };
-        other.then_some(())
-    };
-    if !nonblocking {
         let waited = pipe.head.wait(FILLED | DRAINED, None, Restart::Sys, came);
         if let Err(err) = waited {
             end.close();
@@ -397,6 +402,25 @@ pub fn open_fifo(fifo: &Path, flags: OpenFlags) -> Result<Arc<dyn FileOps>, Errn
         }
     }
     Ok(Arc::new(end))
+}
+
+/// Holds an open of a FIFO that has added its end and not yet looked for the
+/// other side, for a test.
+#[cfg(feature = "ktest")]
+pub(crate) mod pause {
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::sched;
+
+    /// The address of the task to hold, or 0.
+    pub static TASK: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn opened() {
+        while TASK.load(Ordering::SeqCst) == Arc::as_ptr(&sched::current()).addr() {
+            sched::yield_now();
+        }
+    }
 }
 
 impl End {
