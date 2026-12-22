@@ -10,8 +10,24 @@ use std::{
 use cases::groups::Group;
 use cases::identity::{become_user, expect, isolated};
 use cases::ip_bpf::*;
+use cases::net::{get_opt, TcpInfo, IPPROTO_TCP, TCP_INFO};
 use cases::raw::*;
 use cases::supervise::close;
+
+/// The segments that `stream` has sent, by `tcpi_segs_out`.
+fn segments_out(stream: &TcpStream) -> u64 {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Info {
+        head: TcpInfo,
+        // `tcpi_pacing_rate` to `tcpi_bytes_received`.
+        bytes: [u64; 4],
+        segs_out: u32,
+    }
+    const _: () = assert!(std::mem::offset_of!(Info, segs_out) == 136);
+    let info: Info = get_opt(stream, IPPROTO_TCP, TCP_INFO).unwrap();
+    info.segs_out.into()
+}
 
 fn maps() {
     expect(map(ARRAY, 8, 2), Err(EINVAL), "array index size");
@@ -319,43 +335,56 @@ fn live() {
     // Only the client belongs to the child. The server's ACKs therefore
     // do not contribute to the client's egress totals.
     child.set("cgroup.procs", 0);
-    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     root.set("cgroup.procs", 0);
     let (mut server, _) = listener.accept().unwrap();
     client.set_nodelay(true).unwrap();
     server
         .set_read_timeout(Some(Duration::from_secs(4)))
         .unwrap();
-    client.write_all(b"a").unwrap();
+    (&client).write_all(b"a").unwrap();
     server.read_exact(&mut buf).unwrap();
     assert_eq!(buf, *b"a");
+    // TCP sends a refused segment again, sooner or later. It counts every
+    // segment that it hands on, and the program has to meet each of them.
+    let tally = || loop {
+        let sent = segments_out(&client);
+        let met = [counters(attempts)[0], counters(accepted)[0]];
+        if segments_out(&client) == sent {
+            break (sent, met);
+        }
+    };
     for parent_rule in [true, false] {
-        let before = counters(attempts);
-        let passed = counters(accepted);
+        let (before, [tried, passed]) = tally();
         if parent_rule {
             change(8, &top, deny, OUT, MULTI).unwrap();
         } else {
             element(3, allow[0], &[8, 127], 0, 0).unwrap();
         }
-        client.write_all(b"b").unwrap();
+        (&client).write_all(b"b").unwrap();
         assert_eq!(
             cases::net::poll_one(&server, cases::net::POLLIN, 10).unwrap(),
             0
         );
-        assert_eq!(counters(attempts)[0], before[0] + 1);
-        assert_eq!(counters(accepted)[0], passed[0] + u64::from(parent_rule));
+        let (sent, met) = tally();
+        let refused = sent - before;
+        assert!(refused >= 1, "nothing was sent");
+        let accepts = if parent_rule { refused } else { 0 };
+        assert_eq!(met, [tried + refused, passed + accepts]);
         if parent_rule {
             change(9, &top, deny, OUT, 0).unwrap();
         } else {
             element(2, allow[0], &[8, 127], 1, 0).unwrap();
         }
+        // From here on the program accepts all that it meets.
+        let (_, [met, accepts]) = tally();
+        let missed = met - accepts;
         server.read_exact(&mut buf).unwrap();
         assert_eq!(buf, *b"b");
-        assert_eq!(counters(attempts)[0], before[0] + 2);
-        assert_eq!(
-            counters(accepted)[0],
-            passed[0] + 1 + u64::from(parent_rule)
-        );
+        let (all, met) = tally();
+        assert!(all > sent, "the segment did not come again");
+        let tried = tried + (all - before);
+        assert_eq!(met, [tried, tried - missed]);
     }
     for fd in [policy, count, deny, attempts, accepted, allow[0], allow[1]] {
         close(fd);
