@@ -14,6 +14,7 @@ for arch in aarch64 x86_64; do
     "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -c files.c -o "$out/files-$arch.o"
     "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -c sandboxed.c -o "$out/sandboxed-$arch.o"
     "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -ffp-contract=off -c float.c -o "$out/float-$arch.o"
+    "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -c simd.c -o "$out/simd-$arch.o"
     rustc --edition 2021 --target "$target" --emit obj -C panic=abort -C opt-level=2 answer.rs -o "$out/rust-$arch.o"
     rustc --edition 2021 --target "$target" -C linker="$link" -C relocation-model=static -C panic=abort -C opt-level=2 std.rs -o "$out/std-$arch"
     "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -c clock.c -o "$out/clock-$arch.o"
@@ -22,7 +23,7 @@ for arch in aarch64 x86_64; do
     "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -c alias.c -o "$out/alias-$arch.o"
     "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -c stack.c -o "$out/stack-$arch.o"
     cp "$out/stack-$arch.o" "$out/trampoline-$arch.o"
-    names="c rust atomic float files sandboxed clock signals threads code alias stack trampoline library"
+    names="c rust atomic float simd files sandboxed clock signals threads code alias stack trampoline library"
     set --
     if [ "$arch" = aarch64 ]; then
         "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -march=armv8-a+lse -c atomic.c -o "$out/lse-$arch.o"
