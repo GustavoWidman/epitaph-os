@@ -278,7 +278,8 @@ A second simulator mounts each sampled disk image from scratch. It checks
 the complete directory and file contents against an in-memory model after
 reordering, dropping and tearing writes between flushes. A separate sequence
 cuts power during rename, replacement, exchange and changes of length
-across the inline boundary. Only a torn tail or missing direct write may
+across the inline boundary, and one mixes hard links, holes, attributes and
+files without a name. Only a torn tail or missing direct write may
 be discarded. The recovered prefix must pass every consistency check.
 The default run
 uses seed 7920 and 200 random operations in each of three setups. Run
@@ -286,7 +287,7 @@ uses seed 7920 and 200 random operations in each of three setups. Run
 for 40 seeds and 300 operations per setup.
 
 The damaged-volume test (`damaged_volumes`) mutates copies of clean volumes of
-five sizes (128, 320 and 2,048 single-group blocks, a two-group volume of
+five sizes (176, 320 and 2,048 single-group blocks, a two-group volume of
 262,144 + 128 blocks, and a volume with an ignored 12-block fragment) across
 empty, partly full and wrapped logs using single-bit flips, zeroed sectors,
 random sectors, swapped blocks and superblock rollbacks. It runs 10,000 cases
@@ -302,7 +303,7 @@ nix develop -c cargo test --locked -p cairn damaged_volume_sweep -- --ignored --
 Parser and checker fuzz targets live in the separate workspace
 `crates/cairn/fuzz` (excluded from the root workspace and CI) and cover
 `superblock`, `tree_node`, `log_record`, `map_index` and `cairn_check`. Because
-CAIRN003 permits a single log record up to the remainder of the 256 MiB log
+CAIRN004 permits a single log record up to the remainder of the 256 MiB log
 ring, both replay and `cairn-check` can allocate up to 256 MiB for one record
 while verifying its checksum; raise libFuzzer's `-malloc_limit_mb` and
 `-rss_limit_mb` limits (to account for those buffers alongside AddressSanitizer

@@ -43,9 +43,10 @@ A volume is one B+ tree of **items** in nodes of 16 KiB, a **log** and a map of 
 | Key | Value |
 | --- | --- |
 | object, `INODE` | kind, mode, owner, times, size, links, the generation of the last change |
-| object, `PARENT`, parent | the names under which the object is in that directory |
-| object, `NAME`, hash | entries of a directory: name, object, kind |
+| object, `PARENT`, hash | a directory that the object is in, and its name there |
+| object, `NAME`, hash | an entry of a directory: name, object, kind |
 | object, `ATTRIBUTE`, hash | an extended attribute |
+| 0, `ORPHAN`, object | an object without a name that was in use |
 | object, `INLINE` | the content of a small file, or a symlink's target |
 | object, `EXTENT`, offset | where a range of a file is, its length, its compression, its checksums, its generation |
 | object, `DIGEST`, offset | digests somebody asked for |
@@ -82,7 +83,7 @@ So a file that is overwritten at random keeps its shape, a page that changes ten
 
 Each group has a list of free extents, kept as a base and the changes since, in blocks of its own outside the tree; otherwise a change of the tree would change the list which would change the tree. Blocks that a checkpoint sets free can be used once the next superblock is on the disk.
 
-A removal needs room for new nodes. The volume keeps back what its log could need at worst, and says so in `statfs`, so that a full disk can always be emptied.
+A removal needs room for new nodes, four blocks in a row for each. So nodes start at multiples of four blocks, and the volume counts the places that are left for them. Data may use any block but not the last such places: as many as the next checkpoint could write, plus twice what one change can add. `statfs` leaves these out of what is available, so a full disk can always be emptied, however its free space is scattered. Data takes shorter runs when there is no long one, and an overwrite that finds no new blocks stays in its place.
 
 ### Sharing
 
@@ -147,7 +148,7 @@ The first three rows are averages from the [prototype](#the-prototype). A durabi
 
 ## The format
 
-This section specifies the host prototype, version `CAIRN003`. Integers are unsigned, little endian, with widths in bits. Fields are consecutive without alignment. Checksums are CRC-32C (iSCSI, reflected polynomial 0x82f63b78, initial and final XOR 0xffffffff). Block and sector numbers start at zero. A block is 4,096 bytes and a sector 512 bytes.
+This section specifies version `CAIRN004`. Integers are unsigned, little endian, with widths in bits. Fields are consecutive without alignment. Checksums are CRC-32C (iSCSI, reflected polynomial 0x82f63b78, initial and final XOR 0xffffffff). Block and sector numbers start at zero. A block is 4,096 bytes and a sector 512 bytes.
 
 ### Checkpoint
 
@@ -155,20 +156,22 @@ Blocks 0 and 1 each contain a superblock. Format writes slot 0 at generation 1 a
 
 | Byte | Width | Field |
 | ---: | ---: | --- |
-| 0 | 64 | ASCII `CAIRN003` |
+| 0 | 64 | ASCII `CAIRN004` |
 | 8 | 64 | Positive checkpoint generation |
 | 16 | 64 | Next unused object number, at least 2 |
 | 24 | 32 | First log sector relative to sector 16, below 524,288 |
 | 28 | 32 | Device length in blocks |
 | 32 | 128 | Tree pointer |
 | 48 | 64 | Free-space index link |
-| 56 | 32 | Checksum of bytes 0 through 55 |
+| 56 | 128 | UUID |
+| 72 | 512 | Label, filled up with zeros |
+| 136 | 32 | Checksum of bytes 0 through 135 |
 
 The rest of each superblock is zero. A tree pointer is a block (32), checksum (32) of the whole four-block node and generation (64), positive and at most that of its parent. A map link is a block (32) and checksum (32) of one whole block.
 
 ### Allocation
 
-Blocks 2 through 65,537 form the log. Groups start at block 65,538 and every 262,144 blocks thereafter. Ignore a final fragment of 18 blocks or fewer. The first group must hold at least 22 blocks. Blocks 0 through 17 relative to each group are reserved. Each node and data extent fits wholly within the remaining blocks of one group.
+Blocks 2 through 65,537 form the log. Groups start at block 65,538 and every 262,144 blocks thereafter. Ignore a final fragment of 18 blocks or fewer. The first group must hold at least 22 blocks. Blocks 0 through 17 relative to each group are reserved. Each node and data extent fits wholly within the remaining blocks of one group. A node starts at a multiple of four blocks from the start of its group.
 
 For group g, bitmap page p (0 through 7) occupies either relative block 2p or 2p + 1. It describes group blocks 32,768p through 32,768p + 32,767, low bit first in each byte. A bit is one exactly for a free block. Reserved and out-of-range bits are zero. The checkpoint map accounts for the checkpoint tree and its file data, before replay.
 
@@ -178,43 +181,99 @@ Number bitmap pages in group order, including all eight for a short group. Pack 
 
 A node begins with level (8, 0 for leaves through 7) and used byte count (32, including these five bytes, at most 16,384). One or more entries exactly fill the used area. The rest is zero. Keys are triples (object 64, tag 8, argument 64), strictly increasing in numeric tuple order. An internal entry is a key and tree pointer to the level below. The key is an inclusive lower bound, the next key an exclusive upper bound. The first bound equals the parent's lower bound and the last range inherits its upper bound. The root spans (0,0,0) through the end of key space. Leaf keys may start above their lower bound.
 
-A leaf entry is a key, length (32, at most 4,096) and that many value bytes. Object numbers start at 1 (the root directory) and stay below the next unused number. Kinds are directory 0, regular file 1 and symlink 2.
+A leaf entry is a key, length (32, at most 4,096) and that many value bytes. Object numbers start at 1 (the root directory) and stay below the next unused number. Kinds are directory 0, regular file 1, symlink 2, character device 3, block device 4, FIFO 5 and socket 6.
 
 | Tag | Argument | Value |
 | --- | --- | --- |
-| 1 INODE | 0 | Kind (8), byte size (64), change generation (64), executable (8, 0 or 1, only files may set it) |
-| 2 NAME | Name hash | One or more records of child object (64), kind (8), name bytes. A single zero separates records, with none at the end |
+| 1 INODE | 0 | 71 bytes, below |
+| 2 NAME | Name hash and slot | Child object (64), kind (8), name bytes |
 | 3 INLINE | 0 | Exactly the file bytes or symlink target |
 | 4 EXTENT | Logical block number in the file | First physical block (32), birth generation (64), then one checksum (32) per consecutive block, 1 through 256 checksums |
-| 5 PARENT | Parent object | Name bytes |
+| 5 PARENT | Hash of the value, and slot | Parent object (64), name bytes |
+| 6 ATTRIBUTE | Hash of the attribute's name, and slot | Length of the name (8), name bytes, value bytes |
+| 7 ORPHAN | Object | Empty. The key's object is 0 |
 
-Names contain 1 through 255 bytes, exclude slash and NUL and cannot be `.` or `..`. The hash is FNV-1a starting at 0xcbf29ce484222325, XOR each byte then multiply by 0x100000001b3 modulo 2⁶⁴. Names are unique within a directory. Link counts are implicit. The root has no incoming name or parent. Each other inode has exactly one of each, agreeing on parent, name and child, and its parent chain reaches the root. Directories have size zero and no content items. Only directories hold NAME items. Symlinks and files below 4,096 bytes have one INLINE item, even when empty. Larger files have only extents covering exactly the rounded-up size without gaps or overlaps. Unused bytes in the last block are zero and covered by its checksum. Generations cannot exceed the containing node or record generation. Only the root inode may have generation zero. An extent keeps its birth generation when sliced.
+| Byte of INODE | Width | Field |
+| ---: | ---: | --- |
+| 0 | 8 | Kind |
+| 1 | 16 | Permissions with set-user-ID, set-group-ID and sticky, at most 07777 |
+| 3 | 32 | Flags of `FS_IOC_SETFLAGS` |
+| 7 | 32 | User |
+| 11 | 32 | Group |
+| 15 | 32 | Device number as Linux encodes it, zero for all but device nodes |
+| 19 | 32 | Links |
+| 23 | 64 | Size in bytes, below 2⁶³ |
+| 31 | 64 | Change generation |
+| 39 | 64 | Access time |
+| 47 | 64 | Modification time |
+| 55 | 64 | Change time |
+| 63 | 64 | Birth time |
+
+Times are signed nanoseconds since 1970, which reach from 1677 to 2262.
+
+The hash is FNV-1a starting at 0xcbf29ce484222325, XOR each byte then multiply by 0x100000001b3 modulo 2⁶⁴. An argument made of one holds its upper 55 bits in bits 7 through 61 and a slot in bits 0 through 6. Items whose hashes agree have different slots, and an item keeps its slot while it exists, though others may go. So the argument of a NAME item is the position of the name in its directory: `readdir` can go on from one after any change to the others, and it leaves two values of a file offset free for `.` and `..`.
+
+Names contain 1 through 255 bytes, exclude slash and NUL and cannot be `.` or `..`. They are unique within a directory. Names of attributes contain 1 through 255 bytes, exclude NUL and are unique for their object. Every NAME item has a PARENT item of the child that names the same directory and name, and the other way round. A directory has one link and one name. The root has one link, no name and no PARENT item. The links of any other object are its names. An object other than the root has no names exactly if it is an orphan, and then it has an ORPHAN item. The parent chain of every named object reaches the root. Only directories hold NAME items.
+
+Symlinks and files below 4,096 bytes have one INLINE item, even when empty. Larger files have only extents, without overlaps, none of which reaches past the size rounded up to blocks. What no extent covers is a hole and reads as zeros. Unused bytes in the last block are zero and covered by its checksum. All other kinds have size zero and no content items. Generations cannot exceed the containing node or record generation. Only the root inode may have generation zero. An extent keeps its birth generation when sliced.
 
 ### Log and recovery
 
-Start at the checkpoint's log sector with predecessor checksum zero. Records wrap at the end of the ring. Read at most one ring. Each starts on a sector boundary and contains length (32, including header and final checksum), generation (64, one greater than its predecessor or the checkpoint), predecessor checksum (32), a sequence of changes and a checksum (32) over everything from length through the last change. Bytes after the checksum to the sector boundary lie outside length and checksum and carry nothing. Old generations beyond the live prefix are stale. A torn record or missing direct data ends recovery before that record. Without a separate durable tail pointer a damaged last record and an interrupted write can look identical.
+Start at the checkpoint's log sector with predecessor checksum zero. Records wrap at the end of the ring. Read at most one ring. Each starts on a sector boundary and contains length (32, including header and final checksum), generation (64, one greater than its predecessor or the checkpoint), predecessor checksum (32), a sequence of changes and a checksum (32) over everything from length through the last change. Bytes after the checksum to the sector boundary lie outside length and checksum and carry nothing. Old generations beyond the live prefix are stale. Once the log has gone round the ring, the live prefix can also end in the middle of an old record, whose bytes can look like anything. A torn record or missing direct data ends recovery before that record. Without a separate durable tail pointer a damaged last record and an interrupted write can look identical.
 
-Each change has leaf entry framing. Length 0xffffffff deletes the key and carries no bytes. Tags 1 through 5 replace or delete ordinary items. The following operations carry values and apply in sequence.
+Each change has leaf entry framing. Length 0xffffffff deletes the key and carries no bytes. Tags 1 through 7 replace or delete ordinary items. The following operations carry values and apply in sequence.
 
 | Tag | Key object, argument | Value and effect |
 | --- | --- | --- |
-| 6 NEW | File, logical block | EXTENT value for newly allocated blocks already written to the device. Verify all their checksums before accepting the record |
-| 7 FREE | 0, physical block | Block count (32). Retire the run and discard any cached pages for it |
-| 8 PAGE | File, logical block | One or more whole blocks within a single extent. Overlay them on the device bytes and replace their checksums |
-| 9 LOGGED | File, logical block | Physical block (32) and 1 through 1,048,576 data bytes. Allocate, pad with zeros to whole blocks and derive the EXTENT with the record generation and checksums |
+| 8 NEW | File, logical block | EXTENT value for newly allocated blocks already written to the device. Verify all their checksums before accepting the record |
+| 9 FREE | 0, physical block | Block count (32). Retire the run and discard any cached pages for it |
+| 10 PAGE | File, logical block | One or more whole blocks within a single extent. Overlay them on the device bytes and replace their checksums |
+| 11 LOGGED | File, logical block | Physical block (32) and 1 through 1,048,576 data bytes. Allocate, pad with zeros to whole blocks and derive the EXTENT with the record generation and checksums |
 
-NEW and LOGGED claim free blocks. FREE makes blocks reusable only after the next checkpoint. Ordinary EXTENT edits can keep slices of existing allocations. Each complete record must leave the allocations and items in agreement. INODE changes raise the next object number past the object if needed. Apply all changes in a record together. Check the final data through the overlay because a checkpoint may have written any subset of PAGE blocks in place before publishing its superblock.
+NEW and LOGGED claim free blocks. FREE makes blocks reusable only after the next checkpoint. Ordinary EXTENT edits can keep slices of existing allocations. Each complete record must leave the allocations and items in agreement. INODE changes raise the next object number past the object if needed. A record has the last version of an inode only, in the place of the first. Apply all changes in a record together. Check the final data through the overlay because a checkpoint may have written any subset of PAGE blocks in place before publishing its superblock.
+
+### Orphans
+
+An object whose last name goes while a program has it open gets an ORPHAN item with the same record, and so does a file made without a name (`O_TMPFILE`). Once nothing uses it, a record frees its blocks and items. After a crash the items say what is left to free. A mount for writing frees it, one for reading leaves the volume as it is.
+
+A file with more than 262,144 extents becomes an orphan when it is removed, even if it is not in use, and goes in several records. Shortening one by that many takes several records as well, and a crash may leave it with a size in between.
+
+## What Linux asks of a filesystem
+
+| | Cairn |
+| --- | --- |
+| Owners, permissions, times with nanoseconds, creation time, file flags | in the inode |
+| Hard links | any number, also within a directory |
+| Symbolic links | up to 4,095 bytes, as on Linux |
+| Device nodes, FIFOs, sockets | a kind each, and a device number |
+| Extended attributes, access control lists | any number, each up to 4 KiB with its name |
+| Stable positions in a directory | the key of a name |
+| Sparse files, `FALLOC_FL_PUNCH_HOLE`, `SEEK_HOLE` | what no extent covers |
+| Open files without a name | orphans |
+| `renameat2` with exchange, no replacement and whiteouts | one record each |
+| `statfs` | counters for blocks. The number of objects has no limit |
+| UUID and label | in the superblock |
+
+What is missing:
+
+- **Unwritten extents.** `fallocate` cannot promise blocks that have no data yet. The library functions that use it write zeros where a filesystem says so.
+- **Attributes above 4 KiB.** Linux allows 64 KiB. ext4 has the limit of a block for all of a file's attributes together.
+- **Disks with 4 KiB logical sectors.** The log needs sectors of 512 bytes.
+- **Growing a volume.** The superblock has the length of the device, and a mount refuses any other.
+- **A tree larger than memory.** Mounting reads all of the tree and it stays in memory.
+- **Quotas**, compression, clones and snapshots.
 
 ## Keeping it right
 
 - The `cairn` crate has no `unsafe` code, no locks and no clock, and asks for blocks through a trait, like the `ext4` crate. The prototype uses a file or a simulated disk. A kernel implementation would use the disk's page cache.
 - The simulated disk cuts power before and after every write and at each flush. At each cut it tries losing all unflushed writes, retaining all in order and two random subsets in shuffled order. A torn request can lose any combination of 512-byte sectors. Each image must mount, and every name, size and byte read back must match one complete state of an independent model from the last completed barrier through the operation in flight.
 - The [power-cut tests](testing.md#cairn) mix creates from 0 to 135 KiB, appends, unaligned overwrites both in the log and in new blocks, removals, file barriers and checkpoints. The data areas have 600 or 2,048 blocks (about 2.4 or 8 MiB). One run splits a record across the end of the ring. Another resumes writing on the recovered volume. A smaller full volume forces reuse of retired blocks. The separate 20,000-write test checks the entire durable create and append loads and catches rewrites of flushed sectors.
+- A second random load works on hard links, exchanges between names of one file, writes past the end, punched ranges, attributes and files without a name, and compares which names share an object as well.
 - The publish test moves a temporary file within a directory and into another, exchanges two names and replaces a file. Cuts during truncation cover growth, shrinkage, zero length and both directions across the inline boundary. The model compares the complete namespace and contents, including zeros in newly exposed ranges.
-- The read-only `cairn-check` library and command follow [the format](#the-format). They share the device interface with Cairn. They decode both superblocks, walk the live tree and the map index, verify checksums, bounds, generations, node levels, key order and item framing, and rebuild the allocation bitmap from all reachable nodes and extents. Each block has at most one owner. The checker matches names and kinds to inodes and parent entries, counts links, follows paths to the root and checks lengths, extent coverage and tail padding.
+- The read-only `cairn-check` library and command follow [the format](#the-format). They share the device interface with Cairn. They decode both superblocks, walk the live tree and the map index, verify checksums, bounds, generations, node levels, key order and item framing, and rebuild the allocation bitmap from all reachable nodes and extents. Each block has at most one owner. The checker matches names and kinds to inodes and parent entries, counts links, matches orphans to objects without any, follows paths to the root and checks hashes, attributes, lengths, extent bounds and tail padding.
 - The checker independently replays the log, verifies the checksum chain and direct data, checks ownership and affected files after every record and verifies file data with logged pages overlaid. It reports an interrupted tail separately from errors in the recoverable prefix. The command fails on either. The cut tests require a clean prefix even when a record is torn. They reuse verified prefixes only in the append-only simulation. Hand-built images test each class of error, with enclosing checksums recomputed to expose structural faults.
 
-- The [damaged-volume test](testing.md#cairn) damages copies of clean volumes spanning five data-area sizes (128, 320 and 2,048 single-group blocks, a two-group volume of 262,144 + 128 blocks, and a volume with an ignored 12-block trailing fragment) across empty, partly full and wrapped logs built from the store, small-file, append, database, rename, exchange, truncate and block-reuse patterns. Each case flips a single bit, zeroes 1, 2 or 8 sectors, fills 1, 2 or 8 sectors with pseudo-random bytes, swaps two blocks, or rolls one superblock slot back to an earlier recorded header. It runs 10,000 cases with a fixed seed in the host tests and asserts that neither `Volume::mount` nor `cairn-check` panics, reads outside the device, writes or flushes, or returns data that fails to match a complete model state. When a damaged volume mounts and reads back cleanly, it matches the latest barrier state unless the damage touched the active log, a direct block referenced by the active log, or the active superblock; when the damage does not touch the active superblock, the recovered state is at or after the active checkpoint. Whenever `cairn-check` reports a clean image, `Volume::mount` and full readback succeed with a valid model state.
+- The [damaged-volume test](testing.md#cairn) damages copies of clean volumes spanning five data-area sizes (176, 320 and 2,048 single-group blocks, a two-group volume of 262,144 + 128 blocks, and a volume with an ignored 12-block trailing fragment) across empty, partly full and wrapped logs built from the store, small-file, append, database, rename, exchange, truncate and block-reuse patterns. Each case flips a single bit, zeroes 1, 2 or 8 sectors, fills 1, 2 or 8 sectors with pseudo-random bytes, swaps two blocks, or rolls one superblock slot back to an earlier recorded header. It runs 10,000 cases with a fixed seed in the host tests and asserts that neither `Volume::mount` nor `cairn-check` panics, reads outside the device, writes or flushes, or returns data that fails to match a complete model state. When a damaged volume mounts and reads back cleanly, it matches the latest barrier state unless the damage touched the active log, a direct block referenced by the active log, or the active superblock; when the damage does not touch the active superblock, the recovered state is at or after the active checkpoint. Whenever `cairn-check` reports a clean image, `Volume::mount` and full readback succeed with a valid model state.
 - Five `cargo fuzz` (libFuzzer) targets in `crates/cairn/fuzz` fuzz the `cairn` superblock, tree-node (single-node and multi-node `Tree::load`), log-record (raw change framing and full replay plus readback) and map-index (1-, 2- and 65-group three-level index plus allocation check) parsers, as well as `cairn-check` on compact whole small images cross-checked against `Volume::mount`. A seed generator builds initial inputs from real test volumes, and targets cover both raw inputs and inputs with recomputed CRC-32C checksums to reach deep parser logic. Fuzz targets do not run in CI.
 
 Still not covered: `Volume::mount` does not perform full semantic namespace, extent-overlap, or bitmap-vs-tree reconciliation on mount (unlike `cairn-check`), so a crafted image with valid CRC-32C checksums and inconsistent item semantics can mount until rejected on read or by `cairn-check`; multi-group images larger than two groups in `cairn_check` fuzzing and multi-terabyte sparse devices are not fuzzed; bit-level fuzzing does not exercise subsequent read-write mutations after mounting a semantically inconsistent volume; and the prototype stores no digests.
