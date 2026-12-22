@@ -266,6 +266,7 @@ fn filesystem(
     let cred = process::cred();
     cred.require_in(&owner_of(kind, &cred), Capability::SysAdmin)?;
     match kind {
+        b"cairn" => fs::cairn::check_options(options)?,
         b"ext4" | b"vfat" => (),
         b"overlay" => return overlay(Asked::parse(options, &layer)?, &cred),
         _ => return fs::filesystem(kind, options),
@@ -292,6 +293,9 @@ fn filesystem(
     let name = String::from_utf8_lossy(source).into_owned();
     if let Some(options) = fat {
         return fs::vfat::mount(device, name, read_only, options);
+    }
+    if kind == b"cairn" {
+        return Ok(fs::cairn::mount(device, name, read_only)?);
     }
     Ok(fs::ext4::mount_with(
         device,

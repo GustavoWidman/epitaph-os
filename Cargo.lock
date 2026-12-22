@@ -1150,6 +1150,7 @@ dependencies = [
  "backtrace",
  "bpf",
  "buffer",
+ "cairn",
  "cgroup",
  "checksum",
  "clock",

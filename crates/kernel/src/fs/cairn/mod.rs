@@ -1,0 +1,966 @@
+//! Cairn on a block device: the `cairn` crate behind the VFS's inodes.
+//!
+//! The crate keeps the tree of a volume in memory and has no locks, so every
+//! change takes the volume's lock and none waits for the disk under it, but
+//! for a checkpoint. Who writes data waits before that for the disk to catch
+//! up. Reading takes the lock shared, for as long as it takes
+//! to find where the blocks are. What programs use again comes from the
+//! names, inodes and pages that are kept outside of it.
+//!
+//! A `write` copies into the file's pages, marks them dirty and sets the
+//! size and time in memory. Each page that has no blocks yet is promised
+//! one, so a write fails with `ENOSPC` at once when the volume is full.
+//! Writeback hands the dirty pages to the crate, which gives them new blocks
+//! and sends them to the disk, or keeps small writes for the log. The pages
+//! stay until the disk has the data. A read checks each page against the
+//! checksum that the volume has of it before anybody sees the page.
+//!
+//! `fsync` writes back its own file, then sends the changes of all files so
+//! far to the log under the volume's lock, and flushes the disk without it.
+//! Those who ask meanwhile wait for one flush together. The flusher thread
+//! writes every dirty file back and does the same every 5 s, and takes a
+//! checkpoint when the last is 30 s old or the volume holds much in memory.
+//!
+//! The first write or flush that the disk fails stops all writing, as only a
+//! mount can tell what the disk has. What is in memory can still be read.
+//!
+//! An object whose last name goes while it is open becomes an orphan; the
+//! flusher frees it once nothing holds it, and a mount for writing frees
+//! those that a crash left.
+//!
+//! The order of the locks: a file's `io`, a file's `writeback`,
+//! `committing`, the volume, then the spinlocks.
+
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    string::String,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
+use core::{
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    time::Duration,
+};
+
+use abi::Errno;
+use cairn::{Error, Volume};
+use vfs::{Dev, FileSystem, FsStats, Handle, Inode, PAGE_SIZE};
+
+use super::caches::{dirty_and_dirtyable, make_room};
+use crate::{
+    block::{BlockDevice, BlockFile},
+    cgroup::memory::Account,
+    log, sched,
+    sync::{Mutex, SpinLock},
+    time::{self, Instant},
+};
+
+mod disk;
+mod file;
+mod node;
+mod volume;
+
+use disk::{Disk, Writes};
+use node::Node;
+use volume::Shelf;
+
+const PAGE: u64 = PAGE_SIZE as u64;
+/// `f_type` of `statfs`, "CAIR".
+const MAGIC: i64 = 0x4341_4952;
+/// Files whose writeback is in flight at once.
+const WRITEBACK_WAVE: usize = 64;
+/// How long a change waits in memory before the flusher makes it durable, as
+/// on ext4.
+const COMMIT_INTERVAL: Duration = Duration::from_secs(5);
+/// How old a checkpoint gets while there are changes.
+const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(30);
+/// How long closing the filesystem waits for whoever holds an unlinked
+/// inode to let go of it: the kernel holds one for a moment while it writes
+/// files back or reclaims memory, a program for as long as it likes.
+const ORPHAN_WAIT: Duration = Duration::from_secs(1);
+/// Blocks that are left alone by promises to pages, for a change of names
+/// and what it adds to the tree.
+const NAME_CHANGE_BLOCKS: u64 = 64;
+/// `FILEID_INO64_GEN`: a handle of an inode number of 64 bits and its
+/// generation. Cairn gives no number twice, so the generation is zero.
+const INO64_GENERATION: i32 = 0x81;
+
+/// Every mounted volume, for `sync` and reclaim.
+static MOUNTED: SpinLock<Vec<Weak<Shared>>> = SpinLock::new(Vec::new());
+/// One mount at a time, so a device mounted twice at once is one volume.
+static MOUNTING: Mutex<()> = Mutex::new(());
+
+fn errno(err: Error) -> Errno {
+    match err {
+        Error::Io => Errno::EIO,
+        Error::Full => Errno::ENOSPC,
+        Error::Corrupt => Errno::EUCLEAN,
+        Error::Missing => Errno::ENOENT,
+        Error::Exists => Errno::EEXIST,
+        Error::Invalid => Errno::EINVAL,
+        Error::TooLarge => Errno::EFBIG,
+        Error::NotEmpty => Errno::ENOTEMPTY,
+    }
+}
+
+/// The errno a crate error becomes. One that says the disk is damaged or out
+/// of reach goes to the console too.
+fn report(err: Error) -> Errno {
+    if matches!(err, Error::Io | Error::Corrupt) {
+        log!(Error, "Epitaph cairn: {err:?}");
+    }
+    errno(err)
+}
+
+/// Nanoseconds since 1970.
+fn now() -> i64 {
+    i64::try_from(time::timestamp().as_nanos()).unwrap_or(i64::MAX)
+}
+
+struct Shared {
+    volume: Shelf,
+    writes: Arc<Writes>,
+    device: Arc<BlockDevice>,
+    uuid: [u8; 16],
+    /// Held through the last unmount, including the final checkpoint.
+    claim: Mutex<Option<BlockFile>>,
+    /// Every inode read so far, with its pages, so a second lookup hands
+    /// out the same one and a file read again comes from memory. Only
+    /// `drop_caches`, reclaim and the freeing of unlinked inodes let them
+    /// go. They hold the filesystem in turn; the last unmount empties it.
+    nodes: SpinLock<BTreeMap<u64, Arc<Node>>>,
+    /// The device name `mount` was given, for `/proc/mounts`.
+    source: String,
+    read_only: AtomicBool,
+    /// One flush or checkpoint at a time, which those who wait for it share.
+    committing: Mutex<()>,
+    /// The last generation of the volume that is on stable storage.
+    durable: AtomicU64,
+    /// When the last checkpoint was, as [`time::now`] says it.
+    saved: SpinLock<Instant>,
+    /// The files with dirty pages, writeback in flight, or times that the
+    /// volume does not have yet.
+    dirty: SpinLock<BTreeMap<u64, Arc<Node>>>,
+    /// Blocks promised to dirty pages that have none yet; they count as
+    /// used, so a write that would not find room at writeback fails at
+    /// once with `ENOSPC`.
+    promised: AtomicU64,
+    /// The orphans that something held when they lost their last name, or
+    /// that have no name yet.
+    orphans: SpinLock<BTreeSet<u64>>,
+    /// Wakes the flusher before its interval ends.
+    kick: AtomicBool,
+    /// Files the flusher writes back at once, without a commit.
+    soon: SpinLock<BTreeSet<u64>>,
+    flusher: sched::WaitQueue,
+    stop: AtomicBool,
+    /// The mounts of it in the tree.
+    mounts: AtomicUsize,
+}
+
+impl Shared {
+    fn writable(&self) -> Result<(), Errno> {
+        match self.read_only.load(Ordering::Relaxed) || self.writes.failed() {
+            true => Err(Errno::EROFS),
+            false => Ok(()),
+        }
+    }
+
+    fn kick(&self) {
+        self.kick.store(true, Ordering::Release);
+        self.flusher.wake_all();
+    }
+
+    /// Makes `change` to the volume, at the present time. The caller holds
+    /// no lock that comes after the volume's.
+    fn change<T>(
+        &self,
+        change: impl FnOnce(&mut Volume<Disk>) -> Result<T, Error>,
+    ) -> Result<T, Errno> {
+        change(&mut self.volume.write()).map_err(report)
+    }
+
+    /// Makes all changes durable that the volume has.
+    fn commit(&self) -> Result<(), Errno> {
+        self.commit_through(None)
+    }
+
+    /// Makes the changes up to the generation `wanted` durable, or all, unless
+    /// a flush that ran while this one waited has done so. Frees the orphans
+    /// nothing holds first. Takes a checkpoint in place of a record when the
+    /// last is old or the volume holds more than memory can spare.
+    fn commit_through(&self, wanted: Option<u64>) -> Result<(), Errno> {
+        let is_done = || {
+            self.read_only.load(Ordering::Relaxed)
+                || wanted.is_some_and(|wanted| wanted <= self.durable.load(Ordering::Acquire))
+        };
+        if is_done() {
+            return Ok(());
+        }
+        if self.writes.failed() {
+            return Err(Errno::EIO);
+        }
+        let _one = self.committing.lock();
+        if is_done() {
+            return Ok(());
+        }
+        self.reap();
+        let old = time::now().saturating_duration_since(*self.saved.lock()) >= CHECKPOINT_INTERVAL;
+        let generation = {
+            let mut volume = self.volume.write();
+            if !volume.is_saved() && (old || self.volume.holds_much()) {
+                volume.checkpoint().map_err(report)?;
+                self.saved_now(&volume);
+                return Ok(());
+            }
+            volume.log().map_err(report)?;
+            volume.generation()
+        };
+        if generation > self.durable.load(Ordering::Acquire) {
+            self.writes.flush()?;
+            self.durable.fetch_max(generation, Ordering::AcqRel);
+        }
+        Ok(())
+    }
+
+    /// A checkpoint made everything durable.
+    fn saved_now(&self, volume: &Volume<Disk>) {
+        self.durable
+            .fetch_max(volume.generation(), Ordering::AcqRel);
+        *self.saved.lock() = time::now();
+    }
+
+    /// Makes everything written so far durable: `sync`, `syncfs` and the
+    /// flusher.
+    fn sync(&self) -> Result<(), Errno> {
+        match self.read_only.load(Ordering::Relaxed) {
+            true => Ok(()),
+            false => self.write_back_all().and(self.commit()),
+        }
+    }
+
+    /// Writes everything out and takes a checkpoint, once nothing changes the
+    /// volume any more but a writeback or a commit on its way. Waits a while
+    /// for who keeps unlinked inodes, and leaves those for the next mount, or
+    /// with `wait_for_all` fails with `EBUSY`. A file that cannot be written
+    /// back keeps nothing else from the disk; its error comes at the end.
+    fn close(&self, wait_for_all: bool) -> Result<(), Errno> {
+        let give_up = time::now() + ORPHAN_WAIT;
+        let mut written = Ok(());
+        loop {
+            written = written.and(self.write_back_all());
+            {
+                let _one = self.committing.lock();
+                self.reap();
+                let over = time::now() >= give_up;
+                if self.orphans.lock().is_empty() || (over && !wait_for_all) {
+                    let mut volume = self.volume.write();
+                    if !volume.is_saved() {
+                        volume.checkpoint().map_err(report)?;
+                    }
+                    self.saved_now(&volume);
+                    return written;
+                }
+                if over {
+                    return Err(Errno::EBUSY);
+                }
+            }
+            sched::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Writes back every file with dirty pages or times, and waits for the
+    /// writebacks others have in flight.
+    fn write_back_all(&self) -> Result<(), Errno> {
+        let nodes: Vec<Arc<Node>> = self.dirty.lock().values().cloned().collect();
+        self.write_back_files(&nodes)
+    }
+
+    /// Has the flusher write the file `id` back now.
+    fn write_back_soon(&self, id: u64) {
+        self.soon.lock().insert(id);
+        self.flusher.wake_all();
+    }
+
+    /// Writes back `nodes`, which are in the order of their numbers.
+    ///
+    /// The files go in waves, each file's data sent before the wave waits
+    /// for any, so their writes reach the disk together. A wave holds its
+    /// files' writeback locks, taken in that order like every other holder of
+    /// more than one.
+    fn write_back_files(&self, nodes: &[Arc<Node>]) -> Result<(), Errno> {
+        let mut result = Ok(());
+        for wave in nodes.chunks(WRITEBACK_WAVE) {
+            let mut pending = Vec::with_capacity(wave.len());
+            for node in wave {
+                pending.extend(node.start_write_back());
+            }
+            for started in pending {
+                if let Err(err) = started.finish() {
+                    result = Err(err);
+                }
+            }
+            self.after_change();
+        }
+        result
+    }
+
+    /// Takes a checkpoint when the volume holds much in memory, or leaves it
+    /// to the flusher when the caller must not wait. Called with no lock
+    /// held, after a change.
+    fn after_change(&self) {
+        if !self.volume.holds_much() {
+            return;
+        }
+        if sched::may_wait() {
+            let _ = self.commit();
+        } else {
+            self.kick();
+        }
+    }
+
+    /// Holds back a writer of `node` while dirty pages pass a fifth of the
+    /// memory they could take, free memory and themselves, by having it
+    /// write its own back, and wakes the flusher past a tenth. Dirty pages
+    /// cannot be dropped for room, so memory that programs hold does not
+    /// count.
+    fn throttle(&self, node: &Node) {
+        let (dirty, dirtyable) = dirty_and_dirtyable();
+        if dirty > dirtyable / 5 && sched::may_wait() {
+            let _ = node.write_back();
+            self.after_change();
+            self.kick();
+        } else if dirty > dirtyable / 10 {
+            self.kick();
+        }
+        make_room();
+    }
+
+    /// Whether [`Shared::throttle`] would hold a writer back.
+    fn throttles(&self) -> bool {
+        let (dirty, dirtyable) = dirty_and_dirtyable();
+        dirty > dirtyable / 5
+    }
+
+    /// Promises `blocks` blocks to pages that have none yet, if the volume
+    /// has them beside its other promises and what the tree may need to
+    /// describe them. Returns whether it did.
+    fn promise(&self, volume: &Volume<Disk>, blocks: u64) -> bool {
+        if blocks == 0 {
+            return true;
+        }
+        let available = volume.usage().available as u64;
+        // Every other page of a file takes an item of its own for each.
+        let fits = |promised: u64| promised + promised / 16 + NAME_CHANGE_BLOCKS <= available;
+        self.promised
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |promised| {
+                Some(promised + blocks).filter(|&all| fits(all))
+            })
+            .is_ok()
+    }
+
+    fn take_back(&self, blocks: u64) {
+        if blocks != 0 {
+            self.promised.fetch_sub(blocks, Ordering::Relaxed);
+        }
+    }
+
+    /// Makes sure a change of names does not take the blocks that pages were
+    /// promised, or fails with `ENOSPC`. Without promises the crate says
+    /// itself what fits.
+    fn room_for_names(&self) -> Result<(), Errno> {
+        let fits = || {
+            let promised = self.promised.load(Ordering::Relaxed);
+            promised == 0 || promised + NAME_CHANGE_BLOCKS <= self.volume.available()
+        };
+        self.with_room(|| Ok(fits().then_some(())))
+    }
+
+    /// What `attempt` makes, tried again once the orphans that nothing holds
+    /// any more are gone if it says with `None` that it needs more blocks.
+    /// The caller holds none of the locks a commit takes.
+    fn with_room<T>(&self, attempt: impl Fn() -> Result<Option<T>, Errno>) -> Result<T, Errno> {
+        if let Some(done) = attempt()? {
+            return Ok(done);
+        }
+        if self.orphans.lock().is_empty() {
+            return Err(Errno::ENOSPC);
+        }
+        if !sched::may_wait() {
+            return Err(Errno::EAGAIN);
+        }
+        self.commit()?;
+        attempt()?.ok_or(Errno::ENOSPC)
+    }
+
+    /// Frees the orphans that nothing holds any more.
+    fn reap(&self) {
+        if self.orphans.lock().is_empty() {
+            return;
+        }
+        // From here on nobody reads an inode from the volume, so one that
+        // leaves the list below does not come back before it is freed.
+        let mut volume = self.volume.write();
+        let doomed: Vec<Arc<Node>> = {
+            let mut orphans = self.orphans.lock();
+            let mut nodes = self.nodes.lock();
+            let mut dirty = self.dirty.lock();
+            let doomed: Vec<u64> = orphans
+                .iter()
+                .copied()
+                .filter(|id| {
+                    nodes.get(id).is_some_and(|node| {
+                        let holders = 1 + usize::from(dirty.contains_key(id));
+                        !node.is_named() && Arc::strong_count(node) == holders
+                    })
+                })
+                .collect();
+            for id in &doomed {
+                orphans.remove(id);
+            }
+            doomed
+                .iter()
+                .filter_map(|id| {
+                    dirty.remove(id);
+                    nodes.remove(id)
+                })
+                .collect()
+        };
+        for node in doomed {
+            node.forget_dirty(0..u64::MAX);
+            if let Err(err) = volume.release(node.id) {
+                log!(
+                    Error,
+                    "Epitaph cairn: freeing inode {} failed: {err:?}",
+                    node.id
+                );
+            }
+        }
+    }
+
+    /// Whether somebody uses the inode `id`, which is about to lose its last
+    /// name. If not, its node leaves the list, so that nobody finds it any
+    /// more. The caller holds the lock of the volume to change it.
+    fn take_unused(&self, id: u64) -> (bool, Option<Arc<Node>>) {
+        let mut nodes = self.nodes.lock();
+        let in_use = nodes.get(&id).is_some_and(|node| {
+            let holders = 1 + usize::from(self.dirty.lock().contains_key(&id));
+            Arc::strong_count(node) > holders
+        });
+        (in_use, if in_use { None } else { nodes.remove(&id) })
+    }
+
+    /// The inode of `node`, which [`Shared::take_unused`] took, is gone, or
+    /// has `failed` to go and is as it was.
+    fn taken(&self, node: Option<Arc<Node>>, failed: bool) {
+        let Some(node) = node else {
+            return;
+        };
+        if failed {
+            self.nodes.lock().insert(node.id, node);
+            return;
+        }
+        let listed = self.dirty.lock().remove(&node.id);
+        node.forget_dirty(0..u64::MAX);
+        drop(listed);
+    }
+
+    /// Takes the newest copy of inode `id` into its node, if one is cached.
+    fn refresh(&self, volume: &Volume<Disk>, id: u64) {
+        let node = self.nodes.lock().get(&id).cloned();
+        if let Some(node) = node {
+            node.changed(volume, false);
+        }
+    }
+
+    /// Drops up to `want` clean pages no one holds or maps, then the names
+    /// that directories were asked for. Takes no lock it would wait for and
+    /// allocates nothing; see [`reclaim`].
+    fn reclaim(&self, want: usize) -> usize {
+        let Some(nodes) = self.nodes.try_lock() else {
+            return 0;
+        };
+        let mut dropped = 0;
+        for node in nodes.values() {
+            if dropped >= want {
+                return dropped;
+            }
+            dropped += node.reclaim(want - dropped);
+        }
+        for node in nodes.values() {
+            if dropped >= want {
+                break;
+            }
+            dropped += node.try_forget_names();
+        }
+        dropped
+    }
+
+    /// The files that may have pages charged to `account` or below it, or
+    /// all that have any.
+    fn nodes_of(&self, account: Option<&Account>) -> Vec<Arc<Node>> {
+        let nodes = self.nodes.lock();
+        let mine = nodes.values().filter(|node| node.has_pages_of(account));
+        mine.cloned().collect()
+    }
+
+    /// Forgets up to `want` inodes that nothing holds and that have no page
+    /// in memory, and returns how many. [`Node::get`] reads them again.
+    fn forget_unused(&self, want: usize) -> usize {
+        /// How many it looks at before others may have the lock.
+        const AT_ONCE: usize = 1024;
+        let mut forgotten = 0;
+        let mut next = Some(0);
+        while let Some(first) = next.filter(|_| forgotten < want) {
+            let unused: Vec<Arc<Node>> = {
+                let mut nodes = self.nodes.lock();
+                let mut seen = 0;
+                let looked_at = nodes.range(first..).take(AT_ONCE).inspect(|(id, _)| {
+                    seen += 1;
+                    next = id.checked_add(1);
+                });
+                let unused = looked_at.filter(|(_, node)| node.is_unused() && node.has_no_pages());
+                let unused: Vec<u64> = unused.map(|(&id, _)| id).collect();
+                if seen < AT_ONCE {
+                    next = None;
+                }
+                unused.iter().filter_map(|id| nodes.remove(id)).collect()
+            };
+            forgotten += unused.len();
+        }
+        forgotten
+    }
+
+    /// Stops the flusher, writes everything out and takes a checkpoint.
+    fn shut_down(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.flusher.wake_all();
+        if !self.read_only.load(Ordering::Relaxed) {
+            if let Err(err) = self.close(false) {
+                log!(
+                    Error,
+                    "Epitaph cairn: unmounting {} failed: {err:?}",
+                    self.device.name
+                );
+            }
+        }
+        self.read_only.store(true, Ordering::Relaxed);
+        // The nodes hold the filesystem; letting them go breaks the cycle.
+        let nodes = core::mem::take(&mut *self.nodes.lock());
+        let dirty = core::mem::take(&mut *self.dirty.lock());
+        for node in dirty.values() {
+            node.forget_dirty(0..u64::MAX);
+        }
+        drop((nodes, dirty));
+        // The volume went to the disk past the cache of the device.
+        self.device.cache.forget(0..u64::MAX);
+    }
+}
+
+/// Runs the flusher of `shared`: writes everything back and commits every
+/// [`COMMIT_INTERVAL`], and whenever a writer kicks it. Between commits it
+/// writes back the files [`Shared::write_back_soon`] names.
+fn flusher(shared: Arc<Shared>) {
+    let mut deadline = time::now() + COMMIT_INTERVAL;
+    loop {
+        let commit = shared
+            .flusher
+            .wait_until_deadline(Some(deadline), || {
+                if shared.kick.swap(false, Ordering::AcqRel) || shared.stop.load(Ordering::Acquire)
+                {
+                    return Some(true);
+                }
+                (!shared.soon.lock().is_empty()).then_some(false)
+            })
+            .unwrap_or(true);
+        if shared.stop.load(Ordering::Acquire) {
+            return;
+        }
+        let soon = core::mem::take(&mut *shared.soon.lock());
+        let commit = commit || time::now() >= deadline;
+        if commit {
+            deadline = time::now() + COMMIT_INTERVAL;
+        }
+        if shared.writable().is_err() {
+            continue;
+        }
+        if !commit {
+            let nodes: Vec<Arc<Node>> = {
+                let dirty = shared.dirty.lock();
+                soon.iter()
+                    .filter_map(|id| dirty.get(id).cloned())
+                    .collect()
+            };
+            // An error is the file's next `fsync`'s to tell.
+            let _ = shared.write_back_files(&nodes);
+            continue;
+        }
+        if let Err(err) = shared.sync() {
+            log!(
+                Error,
+                "Epitaph cairn: commit on {} failed: {err:?}",
+                shared.device.name
+            );
+        }
+    }
+}
+
+/// The mounted volumes.
+fn mounted() -> Vec<Arc<Shared>> {
+    MOUNTED.lock().iter().filter_map(Weak::upgrade).collect()
+}
+
+/// Drops up to about `want` clean cache pages no one maps, from every mounted
+/// volume. Never waits for a lock, so it may run where an allocation failed.
+/// Returns how many it dropped.
+pub(super) fn reclaim(want: usize) -> usize {
+    let Some(mounted) = MOUNTED.try_lock() else {
+        return 0;
+    };
+    let mut dropped = 0;
+    for shared in mounted.iter().filter_map(|shared| shared.upgrade()) {
+        if dropped >= want {
+            break;
+        }
+        dropped += shared.reclaim(want - dropped);
+    }
+    dropped
+}
+
+/// See [`super::caches::reclaim_of`].
+pub(super) fn reclaim_of(account: Option<&Account>, want: usize) -> usize {
+    let mut dropped = 0;
+    for shared in mounted() {
+        for node in shared.nodes_of(account) {
+            if dropped >= want {
+                return dropped;
+            }
+            dropped += node.reclaim_of(account, want - dropped);
+        }
+    }
+    if account.is_none() && dropped < want {
+        dropped += reclaim(want - dropped);
+    }
+    dropped
+}
+
+/// See [`super::caches::forget_unused`].
+pub(super) fn forget_unused(want: usize) -> usize {
+    let per_page = PAGE as usize / size_of::<Node>();
+    let mut forgotten = 0;
+    for shared in mounted() {
+        let left = want.saturating_mul(per_page).saturating_sub(forgotten);
+        forgotten += shared.forget_unused(left);
+    }
+    forgotten.div_ceil(per_page)
+}
+
+/// See [`super::caches::unmap_of`].
+pub(super) fn unmap_of(account: Option<&Account>, want: usize) -> usize {
+    let mut unmapped = 0;
+    for shared in mounted() {
+        for node in shared.nodes_of(account) {
+            if unmapped >= want {
+                return unmapped;
+            }
+            unmapped += node.unmap_of(account, want - unmapped);
+        }
+    }
+    unmapped
+}
+
+/// See [`super::caches::write_back_of`].
+pub(super) fn write_back_of(account: Option<&Account>) {
+    for shared in mounted() {
+        if shared.writable().is_err() {
+            continue;
+        }
+        let dirty: Vec<Arc<Node>> = {
+            let dirty = shared.dirty.lock();
+            let mine = dirty.values().filter(|node| node.has_pages_of(account));
+            mine.cloned().collect()
+        };
+        // An error is the file's next `fsync`'s to tell.
+        let _ = shared.write_back_files(&dirty);
+    }
+}
+
+/// Writes back and commits every mounted volume, as `sync` asks.
+pub(super) fn sync_all() {
+    for shared in mounted() {
+        let _ = shared.sync();
+    }
+}
+
+pub struct CairnFs {
+    shared: Arc<Shared>,
+    root: Arc<Node>,
+}
+
+/// The UUID and the label of the volume that a device seems to have, by the
+/// first `bytes` of it, the two superblocks. A cut can spoil one of them.
+pub(super) fn identify(bytes: &[u8]) -> Option<([u8; 16], &[u8])> {
+    let (blocks, _) = bytes.as_chunks::<{ cairn::BLOCK }>();
+    blocks
+        .iter()
+        .take(2)
+        .find_map(|block| cairn::identify(block))
+}
+
+/// Mounts the volume on `device`. A read-write mount needs a writable disk
+/// (`EACCES`), and frees the orphans that a crash left. A read-only mount
+/// writes nothing, as the changes that only the log has are in memory once
+/// it is read. The same device mounted again is the same filesystem.
+/// `EINVAL` for a device without a volume.
+pub fn mount(
+    device: Arc<BlockDevice>,
+    source: String,
+    read_only: bool,
+) -> Result<Arc<CairnFs>, Errno> {
+    let _one = MOUNTING.lock();
+    let existing = {
+        let mut mounted = MOUNTED.lock();
+        mounted.retain(|shared| shared.strong_count() > 0);
+        mounted.iter().filter_map(Weak::upgrade).find(|shared| {
+            Arc::ptr_eq(&shared.device, &device) && shared.mounts.load(Ordering::Relaxed) > 0
+        })
+    };
+    if let Some(shared) = existing {
+        if shared.read_only.load(Ordering::Relaxed) != read_only {
+            return Err(Errno::EBUSY);
+        }
+        let root = Node::get(&shared, cairn::ROOT).map_err(report)?;
+        shared.mounts.fetch_add(1, Ordering::Relaxed);
+        return Ok(Arc::new(CairnFs { shared, root }));
+    }
+    if !read_only && device.read_only() {
+        return Err(Errno::EACCES);
+    }
+    let claim = BlockFile::open(device, true)?;
+    let volume = open(&claim.device, read_only)?;
+    start(volume, claim, source, read_only)
+}
+
+/// Opens the volume on `device` for [`mount`]. Its own function, so that its
+/// frame does not stay on the stack under that of [`start`].
+#[inline(never)]
+fn open(device: &Arc<BlockDevice>, read_only: bool) -> Result<Volume<Disk>, Errno> {
+    let mut first = alloc::vec![0; 2 * cairn::BLOCK];
+    device.cache.read(device, 0, &mut first)?;
+    if identify(&first).is_none() {
+        log!(Error, "Epitaph cairn: {} has no volume", device.name);
+        return Err(Errno::EINVAL);
+    }
+    if device.disk.logical() as usize != cairn::SECTOR {
+        log!(
+            Error,
+            "Epitaph cairn: {} has sectors of {} bytes, and the log needs {}",
+            device.name,
+            device.disk.logical(),
+            cairn::SECTOR
+        );
+        return Err(Errno::EINVAL);
+    }
+    let mut volume = Volume::mount(Disk(Writes::new(device.clone()))).map_err(|err| {
+        log!(
+            Error,
+            "Epitaph cairn: cannot mount {}: {err:?}",
+            device.name
+        );
+        errno(err)
+    })?;
+    if !read_only {
+        volume.now = now();
+        volume.release_orphans().map_err(report)?;
+    }
+    Ok(volume)
+}
+
+/// Wraps the opened `volume` for [`mount`] and starts its flusher.
+#[inline(never)]
+fn start(
+    volume: Volume<Disk>,
+    claim: BlockFile,
+    source: String,
+    read_only: bool,
+) -> Result<Arc<CairnFs>, Errno> {
+    let shared = Arc::new(Shared {
+        writes: volume.device().0.clone(),
+        uuid: volume.uuid(),
+        durable: AtomicU64::new(volume.generation()),
+        volume: Shelf::new(volume),
+        device: claim.device.clone(),
+        claim: Mutex::new(Some(claim)),
+        nodes: SpinLock::new(BTreeMap::new()),
+        source,
+        read_only: AtomicBool::new(read_only),
+        committing: Mutex::new(()),
+        saved: SpinLock::new(time::now()),
+        dirty: SpinLock::new(BTreeMap::new()),
+        promised: AtomicU64::new(0),
+        orphans: SpinLock::new(BTreeSet::new()),
+        kick: AtomicBool::new(false),
+        soon: SpinLock::new(BTreeSet::new()),
+        flusher: sched::WaitQueue::new(),
+        stop: AtomicBool::new(false),
+        mounts: AtomicUsize::new(1),
+    });
+    let root = Node::get(&shared, cairn::ROOT).map_err(report)?;
+    let thread = shared.clone();
+    if sched::spawn("cairn-flush", move || flusher(thread)).is_err() {
+        let nodes = core::mem::take(&mut *shared.nodes.lock());
+        drop(nodes);
+        return Err(Errno::ENOMEM);
+    }
+    MOUNTED.lock().push(Arc::downgrade(&shared));
+    Ok(Arc::new(CairnFs { shared, root }))
+}
+
+/// Checks mount options. There are none.
+pub fn check_options(options: &[u8]) -> vfs::Result<()> {
+    match options.iter().all(|&byte| byte == b',') {
+        true => Ok(()),
+        false => Err(Errno::EINVAL),
+    }
+}
+
+impl FileSystem for CairnFs {
+    fn reconfigure(&self, options: &[u8], _cred: &vfs::Cred) -> vfs::Result<()> {
+        check_options(options)
+    }
+
+    fn finds_by_handle(&self, _connectable: bool) -> bool {
+        true
+    }
+
+    fn keeps_acls(&self) -> bool {
+        true
+    }
+
+    fn by_handle(&self, handle: &Handle) -> vfs::Result<Arc<dyn Inode>> {
+        let id = match (handle.kind, handle.bytes.first_chunk()) {
+            (INO64_GENERATION, Some(id)) => u64::from_ne_bytes(*id),
+            _ => return Err(Errno::ESTALE),
+        };
+        // One without a name is there for as long as somebody has it open,
+        // and then it is in the list.
+        let cached = self.shared.nodes.lock().get(&id).cloned();
+        if let Some(node) = cached {
+            return match node.is_named() || Arc::strong_count(&node) > 2 {
+                true => Ok(node),
+                false => Err(Errno::ESTALE),
+            };
+        }
+        let node = Node::get(&self.shared, id).map_err(|err| match err {
+            Error::Missing => Errno::ESTALE,
+            err => report(err),
+        })?;
+        if node.is_named() {
+            return Ok(node);
+        }
+        // A volume mounted to read keeps the orphans of a crash, which are
+        // not among those that something held. The lock is the one under
+        // which those become orphans.
+        let _volume = self.shared.volume.read();
+        if !self.shared.orphans.lock().contains(&id) {
+            self.shared.nodes.lock().remove(&id);
+        }
+        Err(Errno::ESTALE)
+    }
+
+    fn root(&self) -> Arc<dyn Inode> {
+        self.root.clone()
+    }
+
+    fn dev(&self) -> Dev {
+        self.shared.device.dev
+    }
+
+    fn name(&self) -> &'static str {
+        "cairn"
+    }
+
+    fn uuid(&self) -> Option<[u8; 16]> {
+        Some(self.shared.uuid)
+    }
+
+    fn source(&self) -> Option<String> {
+        Some(self.shared.source.clone())
+    }
+
+    fn read_only(&self) -> bool {
+        self.shared.read_only.load(Ordering::Relaxed)
+    }
+
+    fn stats(&self) -> Option<FsStats> {
+        let usage = self.shared.volume.read().usage();
+        let promised = self.shared.promised.load(Ordering::Relaxed);
+        let half = |at: usize| u64::from_le_bytes(self.shared.uuid[at..at + 8].try_into().unwrap());
+        let fsid = half(0) ^ half(8);
+        Some(FsStats {
+            magic: MAGIC,
+            block_size: PAGE,
+            blocks: usage.total as u64,
+            free_blocks: (usage.free as u64).saturating_sub(promised),
+            available_blocks: (usage.available as u64).saturating_sub(promised),
+            // The number of objects has no limit of its own.
+            files: 0,
+            free_files: 0,
+            name_max: 255,
+            fsid: [fsid as i32, (fsid >> 32) as i32],
+        })
+    }
+
+    fn drop_caches(&self) -> usize {
+        // Inodes no one else holds go with their pages; the others keep
+        // the pages someone maps, reads, or changed.
+        let (unused, used): (Vec<Arc<Node>>, Vec<Arc<Node>>) = {
+            let mut nodes = self.shared.nodes.lock();
+            let all = core::mem::take(&mut *nodes);
+            let (unused, used): (Vec<_>, Vec<_>) =
+                all.into_values().partition(|node| node.is_unused());
+            nodes.extend(used.iter().map(|node| (node.id, node.clone())));
+            (unused, used)
+        };
+        let dropped = unused.iter().map(|node| node.page_count()).sum::<usize>();
+        drop(unused);
+        dropped + used.iter().map(|node| node.drop_clean()).sum::<usize>()
+    }
+
+    fn sync(&self) -> vfs::Result<()> {
+        self.shared.sync()
+    }
+
+    fn remount(&self, read_only: bool) -> vfs::Result<()> {
+        let shared = &self.shared;
+        if read_only == shared.read_only.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if read_only {
+            shared.sync()?;
+            // No change starts from here on; those on their way are out
+            // once the filesystem is closed.
+            shared.read_only.store(true, Ordering::Relaxed);
+            return shared.close(true).inspect_err(|_| {
+                shared.read_only.store(false, Ordering::Relaxed);
+            });
+        }
+        if shared.device.read_only() || shared.writes.failed() {
+            return Err(Errno::EROFS);
+        }
+        shared.change(|volume| volume.release_orphans())?;
+        shared.read_only.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn takes_owners(&self) -> bool {
+        true
+    }
+
+    fn unmounted(&self) {
+        if self.shared.mounts.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.shared.shut_down();
+            self.shared.claim.lock().take();
+        }
+    }
+}

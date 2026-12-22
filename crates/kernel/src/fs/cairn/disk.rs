@@ -1,0 +1,259 @@
+//! The disk under a volume, as the `cairn` crate uses one.
+//!
+//! The crate says where the order of writes matters by flushes only. So a
+//! write goes to the disk from pages of its own and nobody waits for it, and
+//! a flush waits for all writes before it first. A write or flush that fails
+//! makes everything after it fail: only a fresh mount can tell what the disk
+//! has.
+
+use alloc::{sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use abi::Errno;
+use cairn::{Device, Error, SECTOR};
+use vfs::{Page, PAGE_SIZE};
+
+use crate::{
+    block::{cache, Batch, BlockDevice, Completion, Op},
+    log,
+    mm::{self, Row},
+    sync::SpinLock,
+};
+
+/// The most that goes to the disk in one batch.
+const PIECE: usize = 1 << 20;
+/// How many bytes may be on their way to the disk before a writer of data
+/// waits, which does not hold the volume.
+const UNDER_WAY: usize = 24 << 20;
+/// How many before a write waits whoever holds the volume, and with it
+/// everybody who needs the volume.
+const MOST_UNDER_WAY: usize = 32 << 20;
+
+/// A write whose pages have to stay until the disk has them.
+struct Write {
+    number: u64,
+    done: Arc<Completion>,
+    pages: Vec<Arc<Page>>,
+}
+
+/// The writes on their way to a disk.
+pub(super) struct Writes {
+    device: Arc<BlockDevice>,
+    under_way: SpinLock<Vec<Write>>,
+    /// How many there have been.
+    sent: AtomicU64,
+    failed: AtomicBool,
+}
+
+impl Writes {
+    pub(super) fn new(device: Arc<BlockDevice>) -> Arc<Writes> {
+        Arc::new(Writes {
+            device,
+            under_way: SpinLock::new(Vec::new()),
+            sent: AtomicU64::new(0),
+            failed: AtomicBool::new(false),
+        })
+    }
+
+    /// How many writes have gone out so far.
+    pub(super) fn sent(&self) -> u64 {
+        self.sent.load(Ordering::Acquire)
+    }
+
+    /// Whether a write or a flush ever failed.
+    pub(super) fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    fn fail(&self) {
+        if !self.failed.swap(true, Ordering::AcqRel) {
+            log!(
+                Error,
+                "Epitaph cairn: writing to {} failed, so nothing more is written until it is mounted anew",
+                self.device.name
+            );
+        }
+    }
+
+    fn result(&self) -> Result<(), Errno> {
+        match self.failed() {
+            true => Err(Errno::EIO),
+            false => Ok(()),
+        }
+    }
+
+    /// Waits until the disk has taken the first `sent` writes. They are
+    /// durable only after a flush.
+    pub(super) fn wait_for(&self, sent: u64) -> Result<(), Errno> {
+        let mine: Vec<Arc<Completion>> = {
+            let under_way = self.under_way.lock();
+            let mine = under_way.iter().filter(|write| write.number <= sent);
+            mine.map(|write| write.done.clone()).collect()
+        };
+        for done in mine {
+            if done.wait().is_err() {
+                self.fail();
+            }
+        }
+        self.forget_finished();
+        self.result()
+    }
+
+    /// Lets the pages go of the writes that are over.
+    fn forget_finished(&self) {
+        let finished: Vec<Write> = {
+            let mut under_way = self.under_way.lock();
+            let is_over = |write: &mut Write| write.done.is_done();
+            let finished: Vec<Write> = under_way.extract_if(.., is_over).collect();
+            // Under the lock, so that who does not find a write here knows
+            // what became of it.
+            if finished.iter().any(|write| !write.done.succeeded()) {
+                self.fail();
+            }
+            finished
+        };
+        drop(finished);
+    }
+
+    /// Makes all writes durable that went out before the call.
+    pub(super) fn flush(&self) -> Result<(), Errno> {
+        self.wait_for(self.sent())?;
+        if self.device.flush().is_err() {
+            self.fail();
+        }
+        self.result()
+    }
+
+    /// Waits for the oldest writes while many are under way. Who writes data
+    /// calls it before it takes the lock of the volume, so that nobody waits
+    /// for the disk because of that lock.
+    pub(super) fn throttle(&self) {
+        self.wait_below(UNDER_WAY);
+    }
+
+    /// Waits for the oldest writes while more than `most` bytes are under way.
+    fn wait_below(&self, most: usize) {
+        loop {
+            self.forget_finished();
+            let oldest = {
+                let under_way = self.under_way.lock();
+                let pages: usize = under_way.iter().map(|write| write.pages.len()).sum();
+                match under_way.first() {
+                    Some(first) if pages * PAGE_SIZE > most => first.done.clone(),
+                    _ => return,
+                }
+            };
+            // Whether it went well is seen above.
+            let _ = oldest.wait();
+        }
+    }
+
+    /// A page for a transfer, the one of `count` at `index`. When memory is
+    /// short, those of the writes under way serve again, and at last comes
+    /// what is kept for the kernel: a volume that cannot write is lost to its
+    /// programs.
+    fn page(&self, row: &mut Row, index: u64, count: u64) -> Result<Arc<Page>, Errno> {
+        let page = row.page(index, count).or_else(|_| {
+            // Whether they went well is seen later.
+            let _ = self.wait_for(self.sent());
+            row.page(index, count).or_else(|_| mm::kept_page())
+        })?;
+        Ok(Arc::new(page))
+    }
+
+    /// Sends `data`, of whole sectors, to the disk from `sector` on. When
+    /// memory is short, a part goes out first and gives its pages to the
+    /// next.
+    fn send(&self, sector: u64, data: &[u8]) -> Result<(), Errno> {
+        let count = data.len().div_ceil(PAGE_SIZE) as u64;
+        let mut row = Row::default();
+        let mut batch = Batch::new(&self.device);
+        let mut pages = Vec::with_capacity(count as usize);
+        for (index, bytes) in data.chunks(PAGE_SIZE).enumerate() {
+            let page = match row.page(index as u64, count) {
+                Ok(page) => Arc::new(page),
+                Err(_) => {
+                    if !pages.is_empty() {
+                        let part = core::mem::replace(&mut batch, Batch::new(&self.device));
+                        self.submit(part, core::mem::take(&mut pages));
+                    }
+                    self.page(&mut row, index as u64, count)?
+                }
+            };
+            cache::store(&page, 0, bytes);
+            let at = sector + (index * (PAGE_SIZE / SECTOR)) as u64;
+            batch.page(Op::Write, at, &page, 0, bytes.len())?;
+            pages.push(page);
+        }
+        self.submit(batch, pages);
+        Ok(())
+    }
+
+    /// Sends `batch`, which writes `pages`, to the disk.
+    fn submit(&self, batch: Batch<'_>, pages: Vec<Arc<Page>>) {
+        let mut under_way = self.under_way.lock();
+        let number = self.sent.fetch_add(1, Ordering::AcqRel) + 1;
+        under_way.push(Write {
+            number,
+            done: batch.completion(),
+            pages,
+        });
+        drop(under_way);
+        batch.submit();
+    }
+}
+
+/// The disk as the volume has it, behind the lock of the volume.
+pub(super) struct Disk(pub(super) Arc<Writes>);
+
+impl Disk {
+    fn fetch(&self, sector: u64, data: &mut [u8]) -> Result<(), Errno> {
+        // One of them may be to these sectors.
+        self.0.wait_for(self.0.sent())?;
+        let count = data.len().div_ceil(PAGE_SIZE) as u64;
+        let mut row = Row::default();
+        let mut batch = Batch::new(&self.0.device);
+        let mut pages = Vec::with_capacity(count as usize);
+        for (index, bytes) in data.chunks(PAGE_SIZE).enumerate() {
+            let page = self.0.page(&mut row, index as u64, count)?;
+            let at = sector + (index * (PAGE_SIZE / SECTOR)) as u64;
+            batch.page(Op::Read, at, &page, 0, bytes.len())?;
+            pages.push(page);
+        }
+        // The disk is done with the pages after this, whatever it says.
+        batch.submit().wait()?;
+        for (page, bytes) in pages.iter().zip(data.chunks_mut(PAGE_SIZE)) {
+            page.read(0, bytes);
+        }
+        Ok(())
+    }
+}
+
+impl Device for Disk {
+    fn blocks(&self) -> u32 {
+        u32::try_from(self.0.device.bytes() / cairn::BLOCK as u64).unwrap_or(u32::MAX)
+    }
+
+    fn read_sectors(&mut self, sector: u64, data: &mut [u8]) -> cairn::Result<()> {
+        let pieces = data.chunks_mut(PIECE).enumerate();
+        for (index, piece) in pieces {
+            let at = sector + (index * (PIECE / SECTOR)) as u64;
+            self.fetch(at, piece).map_err(|_| Error::Io)?;
+        }
+        Ok(())
+    }
+
+    fn write_sectors(&mut self, sector: u64, data: &[u8]) -> cairn::Result<()> {
+        for (index, piece) in data.chunks(PIECE).enumerate() {
+            self.0.wait_below(MOST_UNDER_WAY);
+            self.0.result().map_err(|_| Error::Io)?;
+            let at = sector + (index * (PIECE / SECTOR)) as u64;
+            self.0.send(at, piece).map_err(|_| Error::Io)?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> cairn::Result<()> {
+        self.0.flush().map_err(|_| Error::Io)
+    }
+}

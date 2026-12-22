@@ -24,6 +24,7 @@ ata = { path = "../ata" }
 backtrace.workspace = true
 bpf.workspace = true
 buffer.workspace = true
+cairn = { path = "../cairn" }
 cgroup.workspace = true
 checksum = { path = "../checksum" }
 clock.workspace = true

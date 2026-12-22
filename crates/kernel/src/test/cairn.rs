@@ -1,0 +1,653 @@
+//! Cairn mounted from a disk in memory that can lose power, fail and go
+//! bad. What the kernel wrote is read back with the crate alone.
+
+use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec, vec::Vec};
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use abi::{Errno, FallocFlags};
+use cairn::{Device, Volume, BLOCK};
+use vfs::{ahead::Nearby, FileSystem, Inode, NodeKind, RenameMode, SetAttr, WriteAt, PAGE_SIZE};
+
+use super::{
+    check,
+    storage::{new_node, pattern, ram_device_with, short_of_memory},
+    Test, TestResult,
+};
+use crate::{
+    block::{Backend, BlockDevice, Driver, Op, Request, SECTOR_SIZE},
+    fs::cairn as cairnfs,
+    mm::{contents, PhysAddr},
+    sync::IrqSpinLock,
+};
+
+pub(super) const TESTS: &[Test] = &[
+    ("read_write", read_write),
+    ("unlinked_while_open", unlinked_while_open),
+    ("synced_survives", synced_survives),
+    ("mapped_pages", mapped_pages),
+    ("holes", holes),
+    ("full", full),
+    ("failed_write", failed_write),
+    ("bad_data", bad_data),
+    ("short_of_memory", cairn_short_of_memory),
+];
+
+/// The log takes the first 256 MiB of any volume. Of the rest there is
+/// this much.
+const DATA_BLOCKS: u32 = 4096;
+const LOG_BLOCKS: u32 = 65538;
+
+type Sector = [u8; SECTOR_SIZE as usize];
+
+/// The sectors of a disk that are not zero.
+#[derive(Clone, Default)]
+struct Sectors(BTreeMap<u64, Arc<Sector>>);
+
+impl Sectors {
+    fn get(&self, sector: u64, data: &mut [u8]) {
+        for (at, piece) in (sector..).zip(data.chunks_mut(SECTOR_SIZE as usize)) {
+            match self.0.get(&at) {
+                Some(bytes) => piece.copy_from_slice(&bytes[..piece.len()]),
+                None => piece.fill(0),
+            }
+        }
+    }
+
+    fn put(&mut self, sector: u64, data: &[u8]) {
+        for (at, piece) in (sector..).zip(data.chunks(SECTOR_SIZE as usize)) {
+            self.0.insert(at, Arc::new(piece.try_into().unwrap()));
+        }
+    }
+}
+
+impl Device for Sectors {
+    fn blocks(&self) -> u32 {
+        LOG_BLOCKS + DATA_BLOCKS
+    }
+
+    fn read_sectors(&mut self, sector: u64, data: &mut [u8]) -> cairn::Result<()> {
+        self.get(sector, data);
+        Ok(())
+    }
+
+    fn write_sectors(&mut self, sector: u64, data: &[u8]) -> cairn::Result<()> {
+        self.put(sector, data);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> cairn::Result<()> {
+        Ok(())
+    }
+}
+
+/// A disk with a cache that a power cut empties.
+#[derive(Default)]
+struct Fragile {
+    /// What reads find.
+    written: IrqSpinLock<Sectors>,
+    /// What the last flush made durable.
+    durable: IrqSpinLock<Sectors>,
+    fails_writes: AtomicBool,
+}
+
+impl Driver for Fragile {
+    fn submit(&self, requests: Vec<Request>) {
+        for request in requests {
+            let fails = self.fails_writes.load(Ordering::Relaxed) && request.op != Op::Read;
+            if !fails {
+                self.serve(&request);
+            }
+            request.done.complete(!fails);
+        }
+    }
+}
+
+impl Fragile {
+    fn serve(&self, request: &Request) {
+        if request.op == Op::Flush {
+            let written = self.written.lock().clone();
+            *self.durable.lock() = written;
+            return;
+        }
+        let mut written = self.written.lock();
+        let mut at = request.sector;
+        for segment in &request.segments {
+            let memory = PhysAddr::new(segment.phys).to_virt().as_ptr::<u8>();
+            let len = segment.len as usize;
+            // SAFETY: the segment is memory the request's owner keeps for
+            // the request, and lets nobody change until it is complete.
+            unsafe {
+                match request.op {
+                    Op::Read => written.get(at, core::slice::from_raw_parts_mut(memory, len)),
+                    _ => written.put(at, core::slice::from_raw_parts(memory, len)),
+                }
+            }
+            at += u64::from(segment.len) / SECTOR_SIZE;
+        }
+    }
+}
+
+fn device_of(sectors: Sectors) -> (Arc<BlockDevice>, Arc<Fragile>) {
+    let disk = Arc::new(Fragile {
+        written: IrqSpinLock::new(sectors.clone()),
+        durable: IrqSpinLock::new(sectors),
+        ..Fragile::default()
+    });
+    let size = u64::from(LOG_BLOCKS + DATA_BLOCKS) * BLOCK as u64;
+    let (device, _) = ram_device_with(Vec::new(), size, |made| {
+        made.driver = Backend::Hardware(disk.clone());
+    });
+    (device, disk)
+}
+
+fn mount(sectors: Sectors) -> Result<(Arc<cairnfs::CairnFs>, Arc<Fragile>), &'static str> {
+    let (device, disk) = device_of(sectors);
+    let fs = cairnfs::mount(device, String::from("ram"), false)
+        .map_err(|_| "the volume did not mount")?;
+    Ok((fs, disk))
+}
+
+fn empty() -> Result<Sectors, &'static str> {
+    let volume = Volume::format(Sectors::default(), [7; 16], b"test", 1)
+        .map_err(|_| "the volume was not made")?;
+    Ok(volume.into_device())
+}
+
+/// The volume as the crate finds it in `sectors`, which stay as they are.
+fn open(sectors: Sectors) -> Result<Volume<Sectors>, &'static str> {
+    Volume::mount(sectors).map_err(|_| "the disk has no good volume")
+}
+
+/// What the file at `path` has in `volume`.
+fn contents(volume: &mut Volume<Sectors>, path: &[&[u8]]) -> Result<Vec<u8>, &'static str> {
+    let mut id = cairn::ROOT;
+    for name in path {
+        id = volume
+            .lookup(id, name)
+            .map_err(|_| "a name is missing on the disk")?;
+    }
+    let size = volume.inode(id).map_err(|_| "an inode is missing")?.size;
+    let mut data = vec![0; size];
+    let read = volume.read(id, 0, &mut data);
+    check(read == Ok(size), "a file does not read on the disk")?;
+    Ok(data)
+}
+
+fn file(dir: &Arc<dyn Inode>, name: &[u8], data: &[u8]) -> Result<Arc<dyn Inode>, &'static str> {
+    let file = dir
+        .create(name, new_node(NodeKind::Regular))
+        .map_err(|_| "creating a file failed")?;
+    file.write_at(WriteAt::Offset(0), data)
+        .map_err(|_| "writing failed")?;
+    Ok(file)
+}
+
+fn reads(file: &Arc<dyn Inode>, data: &[u8]) -> bool {
+    let mut back = vec![0; data.len() + 1];
+    file.read_at(0, &mut back) == Ok(data.len()) && back[..data.len()] == *data
+}
+
+fn resize(file: &Arc<dyn Inode>, size: u64) -> TestResult {
+    let attr = SetAttr {
+        size: Some(size),
+        ..SetAttr::default()
+    };
+    file.setattr(&attr).map_err(|_| "truncate failed")
+}
+
+/// Files written, renamed, linked, truncated and removed are on the disk as
+/// written once the volume unmounts, and pages the cache let go of read back
+/// from the disk.
+fn read_write() -> TestResult {
+    const LEN: usize = 5 * PAGE_SIZE + 300;
+    let (fs, disk) = mount(empty()?)?;
+    let root = fs.root();
+    let before = fs.stats().ok_or("no statfs counts")?;
+    let dir = root
+        .create(b"dir", new_node(NodeKind::Directory))
+        .map_err(|_| "mkdir failed")?;
+    let data = pattern(3, LEN);
+    let big = file(&dir, b"data", &data)?;
+    check(
+        root.known().is_some() && dir.known().is_some() && big.known().is_none(),
+        "only directories should take part in the table of names",
+    )?;
+    check(
+        big.metadata().blocks == 48,
+        "blocks promised to a file do not count as its own",
+    )?;
+    big.fsync(false).map_err(|_| "fsync failed")?;
+    let after = fs.stats().ok_or("no statfs counts")?;
+    check(
+        after.free_blocks + 6 <= before.free_blocks,
+        "statfs did not count the blocks the file took",
+    )?;
+    check(
+        big.metadata().blocks == 48,
+        "wrong count of a file's blocks",
+    )?;
+    dir.link(b"again", &big).map_err(|_| "link failed")?;
+    dir.rename(b"data", &root, b"moved", RenameMode::NoReplace)
+        .map_err(|_| "rename failed")?;
+    check(big.metadata().nlink == 2, "wrong count of links")?;
+    let small = file(&root, b"small", b"kept in the tree")?;
+    small
+        .write_at(WriteAt::End, &pattern(4, 2 * PAGE_SIZE))
+        .map_err(|_| "growing a small file failed")?;
+    resize(&small, 100)?;
+    let link = NodeKind::Symlink { target: b"moved" };
+    let link = root
+        .create(b"link", new_node(link))
+        .map_err(|_| "symlink failed")?;
+    check(
+        link.readlink().is_ok_and(|target| target == b"moved"),
+        "a link names something else",
+    )?;
+    big.setxattr(b"user.key", b"value", 0)
+        .map_err(|_| "setting an attribute failed")?;
+    check(
+        big.getxattr(b"user.key").is_ok_and(|v| v == b"value")
+            && big.listxattr().is_ok_and(|names| names == b"user.key\0"),
+        "an attribute did not read back",
+    )?;
+
+    let many = root
+        .create(b"many", new_node(NodeKind::Directory))
+        .map_err(|_| "mkdir failed")?;
+    for i in 0..200 {
+        file(&many, format!("name-{i}").as_bytes(), b"x")?;
+    }
+    let mut listed = 0;
+    let mut position = 0;
+    // One name a call, as with the smallest buffer.
+    loop {
+        let from = position;
+        many.readdir(position, &mut |entry| {
+            if position != from {
+                return false;
+            }
+            position = entry.next;
+            listed += 1;
+            true
+        })
+        .map_err(|_| "readdir failed")?;
+        if position == from {
+            break;
+        }
+    }
+    check(listed == 200, "a listing missed or repeated names")?;
+    check(
+        root.rmdir(b"many") == Err(Errno::ENOTEMPTY),
+        "a directory with names in it went",
+    )?;
+    for i in 0..200 {
+        many.unlink(format!("name-{i}").as_bytes())
+            .map_err(|_| "unlink failed")?;
+    }
+    root.rmdir(b"many").map_err(|_| "rmdir failed")?;
+    check(
+        many.lookup(b"name-1").err() == Some(Errno::ENOENT),
+        "a removed directory has names",
+    )?;
+    fs.sync().map_err(|_| "sync failed")?;
+
+    check(
+        crate::fs::caches::reclaim(usize::MAX) > 0,
+        "reclaim let go of no page",
+    )?;
+    check(
+        reads(&big, &data),
+        "a reclaimed page read back otherwise than written",
+    )?;
+    drop((big, small, link, many, dir, root));
+    fs.unmounted();
+    drop(fs);
+
+    let left = core::mem::take(&mut *disk.durable.lock());
+    let mut volume = open(left)?;
+    check(
+        contents(&mut volume, &[b"moved"])? == data
+            && contents(&mut volume, &[b"dir", b"again"])? == data,
+        "a file differs on the disk",
+    )?;
+    let mut small = b"kept in the tree".to_vec();
+    small.extend_from_slice(&pattern(4, 2 * PAGE_SIZE));
+    small.truncate(100);
+    check(
+        contents(&mut volume, &[b"small"])? == small,
+        "the truncated file differs on the disk",
+    )?;
+    check(
+        volume.lookup(cairn::ROOT, b"many") == Err(cairn::Error::Missing),
+        "a removed directory is still on the disk",
+    )
+}
+
+/// A file unlinked while open keeps its data until the last reference goes,
+/// and its space is free once it does.
+fn unlinked_while_open() -> TestResult {
+    let (fs, disk) = mount(empty()?)?;
+    let root = fs.root();
+    fs.sync().map_err(|_| "sync failed")?;
+    let data = pattern(9, 8 * PAGE_SIZE);
+    let doomed = file(&root, b"doomed", &data)?;
+    root.unlink(b"doomed").map_err(|_| "unlink failed")?;
+    fs.sync().map_err(|_| "sync failed")?;
+    crate::fs::caches::reclaim(usize::MAX);
+    check(reads(&doomed, &data), "an unlinked open file lost its data")?;
+    check(doomed.metadata().nlink == 0, "an unlinked file has a link")?;
+    let held = |fs: &cairnfs::CairnFs| {
+        fs.stats()
+            .map(|stats| (stats.free_blocks, stats.free_files))
+    };
+    let with = held(&fs).ok_or("no statfs counts")?;
+    let handle = doomed.handle().ok_or("a file has no handle")?;
+    check(
+        fs.by_handle(&handle).is_ok(),
+        "an unlinked open file has no handle",
+    )?;
+    drop(doomed);
+    check(
+        matches!(fs.by_handle(&handle), Err(Errno::ESTALE)),
+        "a file that nobody has any more was found",
+    )?;
+    fs.sync().map_err(|_| "sync failed")?;
+    check(
+        matches!(fs.by_handle(&handle), Err(Errno::ESTALE)),
+        "a file that is gone was found",
+    )?;
+    let without = held(&fs).ok_or("no statfs counts")?;
+    check(
+        without.0 >= with.0 + 8,
+        "the last reference went and the file's space did not come back",
+    )?;
+    drop(root);
+    fs.unmounted();
+    drop(fs);
+    let left = core::mem::take(&mut *disk.durable.lock());
+    let volume = open(left)?;
+    check(
+        volume.lookup(cairn::ROOT, b"doomed") == Err(cairn::Error::Missing),
+        "the unlinked file is on the disk",
+    )
+}
+
+/// What `fsync` returned for is there after a power cut, with the names of
+/// its directory, and so is what came before it.
+fn synced_survives() -> TestResult {
+    let (fs, disk) = mount(empty()?)?;
+    let root = fs.root();
+    let cut = || open(disk.durable.lock().clone());
+    let first = pattern(1, 3 * PAGE_SIZE + 5);
+    let one = file(&root, b"one", &first)?;
+    one.fsync(false).map_err(|_| "fsync failed")?;
+    check(
+        contents(&mut cut()?, &[b"one"])? == first,
+        "a synced file is not on the disk",
+    )?;
+
+    // A replacement: the old contents or the new, whatever the moment.
+    let second = pattern(2, 2 * PAGE_SIZE);
+    file(&root, b"new", &second)?;
+    root.rename(b"new", &root, b"one", RenameMode::Replace)
+        .map_err(|_| "rename failed")?;
+    let found = contents(&mut cut()?, &[b"one"])?;
+    check(
+        found == first || found == second,
+        "a replaced file has neither contents",
+    )?;
+    root.fsync(false)
+        .map_err(|_| "fsync of a directory failed")?;
+    check(
+        contents(&mut cut()?, &[b"one"])? == second,
+        "a synced rename is not on the disk",
+    )?;
+
+    // Overwrites and appends of one file, each synced.
+    let log = file(&root, b"log", b"")?;
+    let mut wanted = Vec::new();
+    for i in 0..40 {
+        let piece = pattern(i, 700);
+        log.write_at(WriteAt::End, &piece)
+            .map_err(|_| "an append failed")?;
+        wanted.extend_from_slice(&piece);
+        log.write_at(WriteAt::Offset(10), &[i as u8; 20])
+            .map_err(|_| "an overwrite failed")?;
+        wanted[10..30].fill(i as u8);
+        log.fsync(true).map_err(|_| "fdatasync failed")?;
+        check(
+            contents(&mut cut()?, &[b"log"])? == wanted,
+            "synced writes are not on the disk",
+        )?;
+    }
+    Ok(())
+}
+
+/// A mapping reads the pages of a file, and stores through it are written
+/// back.
+fn mapped_pages() -> TestResult {
+    let (fs, disk) = mount(empty()?)?;
+    let root = fs.root();
+    let mut data = pattern(6, 3 * PAGE_SIZE);
+    let mapped = file(&root, b"mapped", &data)?;
+    fs.sync().map_err(|_| "sync failed")?;
+    crate::fs::caches::reclaim(usize::MAX);
+    mapped
+        .load_page(1, Nearby::Unknown)
+        .map_err(|_| "a page did not load")?;
+    check(!mapped.page_writable(1), "a clean page takes stores")?;
+    mapped.map_writable().map_err(|_| "mapping failed")?;
+    mapped
+        .page_mkwrite(1)
+        .map_err(|_| "a page takes no stores")?;
+    check(mapped.page_writable(1), "a page forgot that it is written")?;
+    mapped
+        .with_page(1, false, &mut |page| {
+            if let Some(page) = page {
+                contents::fill(page, 100..106, |bytes| bytes.copy_from_slice(b"stored"));
+            }
+        })
+        .map_err(|_| "a loaded page is gone")?;
+    data[PAGE_SIZE + 100..][..6].copy_from_slice(b"stored");
+    mapped.fsync(false).map_err(|_| "fsync failed")?;
+    check(!mapped.page_writable(1), "a clean page takes stores")?;
+    mapped.unmap_writable();
+    let mut volume = open(disk.durable.lock().clone())?;
+    check(
+        contents(&mut volume, &[b"mapped"])? == data,
+        "a store through a mapping is not on the disk",
+    )
+}
+
+/// Holes read as zeros and take no space, writes fill them, and a punch
+/// makes one.
+fn holes() -> TestResult {
+    const FAR: usize = 40 * PAGE_SIZE;
+    let (fs, disk) = mount(empty()?)?;
+    let root = fs.root();
+    let sparse = file(&root, b"sparse", b"start")?;
+    let end = pattern(8, 2 * PAGE_SIZE);
+    sparse
+        .write_at(WriteAt::Offset(FAR as u64), &end)
+        .map_err(|_| "a write past the end failed")?;
+    let mut data = vec![0; FAR + end.len()];
+    data[..5].copy_from_slice(b"start");
+    data[FAR..].copy_from_slice(&end);
+    check(reads(&sparse, &data), "a hole has something in it")?;
+    fs.sync().map_err(|_| "sync failed")?;
+    check(sparse.metadata().blocks <= 24, "a hole takes space")?;
+    check(
+        sparse.next_data(PAGE_SIZE as u64) == Ok(Some(FAR as u64..data.len() as u64)),
+        "the data after the hole was not found",
+    )?;
+    let mode = FallocFlags::FALLOC_FL_PUNCH_HOLE | FallocFlags::FALLOC_FL_KEEP_SIZE;
+    sparse
+        .fallocate(mode, FAR as u64 - 10, PAGE_SIZE as u64 + 30)
+        .map_err(|_| "punching a hole failed")?;
+    data[FAR - 10..][..PAGE_SIZE + 30].fill(0);
+    check(reads(&sparse, &data), "a punched hole has something in it")?;
+    fs.sync().map_err(|_| "sync failed")?;
+    crate::fs::caches::reclaim(usize::MAX);
+    check(reads(&sparse, &data), "a punched hole came back")?;
+    resize(&sparse, FAR as u64 + 20)?;
+    resize(&sparse, data.len() as u64)?;
+    data[FAR + 20..].fill(0);
+    check(reads(&sparse, &data), "what a truncate cut came back")?;
+    fs.sync().map_err(|_| "sync failed")?;
+    let mut volume = open(disk.durable.lock().clone())?;
+    check(
+        contents(&mut volume, &[b"sparse"])? == data,
+        "a sparse file differs on the disk",
+    )
+}
+
+/// A write to a full volume says so at once, what was written before stays,
+/// and removing files makes room again.
+fn full() -> TestResult {
+    let (fs, disk) = mount(empty()?)?;
+    let root = fs.root();
+    let kept = pattern(5, 4 * PAGE_SIZE);
+    file(&root, b"kept", &kept)?;
+    let filler = file(&root, b"filler", b"")?;
+    let piece = pattern(4, 64 * PAGE_SIZE);
+    let mut written = 0;
+    let end = loop {
+        match filler.write_at(WriteAt::End, &piece) {
+            Ok((count, _)) => written += count,
+            Err(err) => break err,
+        }
+        if written > DATA_BLOCKS as usize * BLOCK {
+            return Err("a volume took more than it has room for");
+        }
+    };
+    check(end == Errno::ENOSPC, "a full volume gave another error")?;
+    check(
+        written > DATA_BLOCKS as usize * BLOCK / 2,
+        "a volume was full too early",
+    )?;
+    filler
+        .fsync(false)
+        .map_err(|_| "a promised block was not there")?;
+    // What has blocks can still be written over.
+    let new = pattern(6, kept.len());
+    let kept = root.lookup(b"kept").map_err(|_| "a file is gone")?;
+    kept.write_at(WriteAt::Offset(0), &new)
+        .map_err(|_| "a full volume takes no overwrite")?;
+    kept.fsync(false)
+        .map_err(|_| "an overwrite of a full volume was lost")?;
+    root.unlink(b"filler")
+        .map_err(|_| "a full volume lets nothing go")?;
+    drop(filler);
+    fs.sync().map_err(|_| "sync failed")?;
+    let again = file(&root, b"again", &piece)?;
+    again.fsync(false).map_err(|_| "fsync failed")?;
+    let mut volume = open(disk.durable.lock().clone())?;
+    check(
+        contents(&mut volume, &[b"kept"])? == new && contents(&mut volume, &[b"again"])? == piece,
+        "a file differs after the volume was full",
+    )
+}
+
+/// After a write that the disk refused, `fsync` fails, nothing more is
+/// written, and the disk has what was durable before.
+fn failed_write() -> TestResult {
+    let (fs, disk) = mount(empty()?)?;
+    let root = fs.root();
+    let data = pattern(1, 2 * PAGE_SIZE);
+    file(&root, b"good", &data)?
+        .fsync(false)
+        .map_err(|_| "fsync failed")?;
+    let lost = file(&root, b"lost", &data)?;
+    disk.fails_writes.store(true, Ordering::Relaxed);
+    check(
+        lost.fsync(false) == Err(Errno::EIO),
+        "a failed write was not reported",
+    )?;
+    disk.fails_writes.store(false, Ordering::Relaxed);
+    let before = disk.written.lock().0.len();
+    check(
+        lost.write_at(WriteAt::Offset(0), &data).is_err() || lost.fsync(false).is_err(),
+        "a volume with a lost write takes more",
+    )?;
+    check(
+        root.create(b"more", new_node(NodeKind::Regular)).is_err(),
+        "a volume with a lost write takes names",
+    )?;
+    check(fs.sync().is_err(), "sync hid a lost write")?;
+    check(
+        disk.written.lock().0.len() == before,
+        "something was written after a lost write",
+    )?;
+    let good = root.lookup(b"good").map_err(|_| "a file is gone")?;
+    check(reads(&good, &data), "a file no longer reads")?;
+    let mut volume = open(disk.written.lock().clone())?;
+    check(
+        contents(&mut volume, &[b"good"])? == data,
+        "a lost write damaged another file",
+    )
+}
+
+/// Data that went bad on the disk is an error, not what the file has, and
+/// the pages beside it read.
+fn bad_data() -> TestResult {
+    let (fs, disk) = mount(empty()?)?;
+    let root = fs.root();
+    // Less than this stays in the log until a checkpoint and is read from
+    // memory until then.
+    let data = pattern(2, 16 * PAGE_SIZE);
+    let hurt = file(&root, b"hurt", &data)?;
+    fs.sync().map_err(|_| "sync failed")?;
+    crate::fs::caches::reclaim(usize::MAX);
+    let page = &data[2 * PAGE_SIZE..3 * PAGE_SIZE];
+    let mut found = 0;
+    for sector in disk.written.lock().0.values_mut() {
+        if **sector == page[..SECTOR_SIZE as usize] {
+            Arc::make_mut(sector)[77] ^= 1;
+            found += 1;
+        }
+    }
+    check(found == 1, "the page is not on the disk once")?;
+    let mut back = vec![0; PAGE_SIZE];
+    for (index, wanted) in data.chunks(PAGE_SIZE).enumerate() {
+        let read = hurt.read_at((index * PAGE_SIZE) as u64, &mut back);
+        match index {
+            2 => check(read == Err(Errno::EIO), "bad data read as good")?,
+            _ => check(
+                read == Ok(PAGE_SIZE) && back == wanted,
+                "good data beside bad does not read",
+            )?,
+        }
+    }
+    // Overwriting it whole mends it.
+    hurt.write_at(WriteAt::Offset(2 * PAGE_SIZE as u64), page)
+        .map_err(|_| "a bad page takes no new contents")?;
+    fs.sync().map_err(|_| "sync failed")?;
+    check(reads(&hurt, &data), "an overwritten bad page does not read")
+}
+
+/// Files are written, synced and removed when there is no memory left for
+/// the contents of files.
+fn cairn_short_of_memory() -> TestResult {
+    let (fs, disk) = mount(empty()?)?;
+    let root = fs.root();
+    // More than goes to the volume at once then, and not a whole page at
+    // the end.
+    let data = pattern(3, 100 * PAGE_SIZE + 5);
+    let waiting = file(&root, b"waiting", &data)?;
+    file(&root, b"gone", &data)?;
+    let done = short_of_memory(|| {
+        root.unlink(b"gone")?;
+        waiting.fsync(false)?;
+        fs.sync()
+    })?;
+    done.map_err(|err| match err {
+        Errno::EIO => "a shortage of memory became an I/O error",
+        _ => "writing back failed for want of memory",
+    })?;
+    let mut volume = open(disk.durable.lock().clone())?;
+    check(
+        contents(&mut volume, &[b"waiting"])? == data
+            && volume.lookup(cairn::ROOT, b"gone") == Err(cairn::Error::Missing),
+        "the disk differs from what was synced",
+    )
+}

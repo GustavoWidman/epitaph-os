@@ -192,7 +192,7 @@ fn virtqueue_round_trip() -> TestResult {
 }
 
 /// A disk in memory, which records every request it serves.
-struct RamDisk {
+pub(super) struct RamDisk {
     bytes: IrqSpinLock<Vec<u8>>,
     served: IrqSpinLock<Vec<(Op, u64, u64, usize)>>,
 }
@@ -235,15 +235,18 @@ impl Driver for RamDisk {
 }
 
 fn ram_device(image: Vec<u8>, max_segments: usize) -> (Arc<BlockDevice>, Arc<RamDisk>) {
-    ram_device_with(image, |disk| disk.limits.max_segments = max_segments)
+    let size = image.len() as u64;
+    ram_device_with(image, size, |disk| disk.limits.max_segments = max_segments)
 }
 
-/// A device that is the whole of a disk in memory, after `change`.
-fn ram_device_with(
+/// A device of `size` bytes that is the whole of a disk in memory, after
+/// `change`.
+pub(super) fn ram_device_with(
     image: Vec<u8>,
+    size: u64,
     change: impl FnOnce(&mut Disk),
 ) -> (Arc<BlockDevice>, Arc<RamDisk>) {
-    let sectors = image.len() as u64 / SECTOR_SIZE;
+    let sectors = size / SECTOR_SIZE;
     let ram = Arc::new(RamDisk {
         bytes: IrqSpinLock::new(image),
         served: IrqSpinLock::new(Vec::new()),
@@ -305,7 +308,7 @@ fn immediate_read_error() -> TestResult {
             }
         }
     }
-    let (device, _) = ram_device_with(vec![0; PAGE_SIZE], |disk| {
+    let (device, _) = ram_device_with(vec![0; PAGE_SIZE], PAGE, |disk| {
         disk.driver = crate::block::Backend::Hardware(Arc::new(Failed));
     });
     check(
@@ -385,7 +388,7 @@ fn batch_merges() -> TestResult {
 /// request off the block is refused, and memory off the page joins no
 /// request it does not continue.
 fn batch_by_the_page() -> TestResult {
-    let (device, ram) = ram_device_with(vec![0; 64 * 1024], |disk| {
+    let (device, ram) = ram_device_with(vec![0; 64 * 1024], 64 * 1024, |disk| {
         disk.sector_size = 4096;
         disk.limits.whole_pages = true;
     });
@@ -467,7 +470,7 @@ fn pages_outlive_reads() -> TestResult {
 }
 
 /// Words of a file the tests can recognize at any offset.
-fn pattern(seed: u32, len: usize) -> Vec<u8> {
+pub(super) fn pattern(seed: u32, len: usize) -> Vec<u8> {
     (0..len)
         .map(|i| {
             (i as u32)
@@ -698,7 +701,8 @@ fn ext4_failing_disk() -> TestResult {
         fails: AtomicBool::new(false),
         failed: AtomicUsize::new(0),
     });
-    let (device, _) = ram_device_with(image, |disk| {
+    let size = image.len() as u64;
+    let (device, _) = ram_device_with(image, size, |disk| {
         disk.driver = crate::block::Backend::Hardware(driver.clone());
     });
     let fs = ext4fs::mount(device, String::from("ram"), true)
@@ -743,7 +747,9 @@ fn ext4_failing_disk() -> TestResult {
 /// A block smaller than a logical sector fails with `EINVAL`. On a disk
 /// with smaller sectors the same image takes changes only while writable.
 fn ext4_read_only() -> TestResult {
-    let (device, _) = ram_device_with(image(), |disk| disk.sector_size = 4096);
+    let bytes = image();
+    let size = bytes.len() as u64;
+    let (device, _) = ram_device_with(bytes, size, |disk| disk.sector_size = 4096);
     check(
         matches!(
             ext4fs::mount(device, String::from("ram"), false),
@@ -791,7 +797,7 @@ fn writable_image() -> Vec<u8> {
     builder.finish()
 }
 
-fn new_node(kind: vfs::NodeKind<'_>) -> vfs::NewNode<'_> {
+pub(super) fn new_node(kind: vfs::NodeKind<'_>) -> vfs::NewNode<'_> {
     vfs::NewNode {
         kind,
         perm: 0o644,

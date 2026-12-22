@@ -1,8 +1,9 @@
-//! The kernel's VFS starts on an initramfs or an ext4 disk, with devtmpfs
+//! The kernel's VFS starts on an initramfs or a disk, with devtmpfs
 //! on `/dev` and a tmpfs mounted nowhere for `memfd_create`.
 
 pub mod attributes;
 pub mod caches;
+pub mod cairn;
 pub mod devpts;
 pub(crate) mod disk;
 pub mod ext4;
@@ -346,6 +347,7 @@ pub fn check_option(kind: &[u8], text: &[u8]) -> vfs::Result<()> {
         b"debugfs" | b"configfs" | b"tracefs" | b"hugetlbfs" => {
             pseudo::check(kind, text, &process::cred())
         }
+        b"cairn" => cairn::check_options(text),
         b"ext4" => ext4::MountOptions::parse(text).map(drop),
         b"vfat" => vfat::Options::parse(text).map(drop),
         b"tmpfs" | b"devtmpfs" => Tmpfs::check_options(text, &process::cred(), &Kernel),
@@ -402,7 +404,8 @@ pub const TYPES: [&str; 13] = [
 
 /// Whether there are filesystems of the type `name`, on a disk or without.
 pub fn has_type(name: &[u8]) -> bool {
-    matches!(name, b"ext4" | b"vfat") || TYPES.iter().any(|known| known.as_bytes() == name)
+    matches!(name, b"cairn" | b"ext4" | b"vfat")
+        || TYPES.iter().any(|known| known.as_bytes() == name)
 }
 
 /// Lets go of what walks keep of the names they looked up, which holds the

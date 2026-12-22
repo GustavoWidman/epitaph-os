@@ -1,6 +1,6 @@
 # Cairn
 
-Cairn is a design for a filesystem of Epitaph's own. The [host prototype](#the-prototype) measures the tree, log and allocator. Its results support the store workload. Database write amplification depends on the logical sector size, and kernel CPU cost remains unmeasured. The kernel uses ext4.
+Cairn is a design for a filesystem of Epitaph's own. The [host prototype](#the-prototype) measures the tree, log and allocator. Its results support the store workload. Database write amplification depends on the logical sector size, and kernel CPU cost remains unmeasured. The kernel [mounts it](architecture.md#cairn) beside ext4.
 
 ## What it is for
 
@@ -279,7 +279,7 @@ There is nothing that repairs a damaged volume.
 
 ## Keeping it right
 
-- The `cairn` crate has no `unsafe` code, no locks and no clock, and asks for blocks through a trait, like the `ext4` crate. The prototype uses a file or a simulated disk. A kernel implementation would use the disk's page cache.
+- The `cairn` crate has no `unsafe` code, no locks and no clock, and asks for blocks through a trait, like the `ext4` crate. The prototype uses a file or a simulated disk. The kernel sends the requests straight to the disk, with the tree in memory and file data in the page cache of each file.
 - The simulated disk cuts power before and after every write and at each flush. At each cut it tries losing all unflushed writes, retaining all in order and two random subsets in shuffled order. A torn request can lose any combination of 512-byte sectors. Each image must mount, and every name, size and byte read back must match one complete state of an independent model from the last completed barrier through the operation in flight.
 - The [power-cut tests](testing.md#cairn) mix creates from 0 to 135 KiB, appends, unaligned overwrites both in the log and in new blocks, removals, file barriers and checkpoints. The data areas have 600 or 2,048 blocks (about 2.4 or 8 MiB). One run splits a record across the end of the ring. Another resumes writing on the recovered volume. A smaller full volume forces reuse of retired blocks. The separate 20,000-write test checks the entire durable create and append loads and catches rewrites of flushed sectors.
 - A second random load works on hard links, exchanges between names of one file, writes past the end, punched ranges, attributes and files without a name, and compares which names share an object as well.
