@@ -1788,6 +1788,14 @@ struct Writeback<'a> {
     fresh: bool,
 }
 
+/// The blocks of `runs` that read as zeros until they are marked written.
+fn unwritten(runs: &[ext4::Run]) -> Vec<Range<u64>> {
+    let unwritten = runs.iter().filter(|run| run.unwritten);
+    unwritten
+        .map(|run| run.logical..run.logical + run.len)
+        .collect()
+}
+
 impl Writeback<'_> {
     /// Waits for the data, then marks the blocks it went to written and
     /// raises the size on disk to cover it, in the running transaction.
@@ -1815,9 +1823,7 @@ impl Writeback<'_> {
         };
         let recorded = shared.change(|fs| {
             if data.is_ok() {
-                for run in self.runs.iter().filter(|run| run.unwritten) {
-                    fs.written(node.ino, run.logical, run.len, 0, None)?;
-                }
+                fs.ranges_written(node.ino, &unwritten(&self.runs), 0, None)?;
             }
             let grows = end > node.raw.lock().size;
             if grows || self.mtime.is_some() || self.fresh {
@@ -2170,8 +2176,8 @@ impl Node {
                 let landings = self.landings.lock();
                 landing.done.succeeded() && landings.iter().any(|one| Arc::ptr_eq(one, landing))
             };
-            for run in over.iter().filter(is_left).flat_map(|one| &one.runs) {
-                let raw = fs.written(self.ino, run.logical, run.len, 0, None)?;
+            for landing in over.iter().filter(is_left) {
+                let raw = fs.ranges_written(self.ino, &unwritten(&landing.runs), 0, None)?;
                 self.changed(fs, raw, true);
             }
             for landing in &over {
@@ -2256,9 +2262,7 @@ impl Node {
         time: ext4::Time,
     ) -> Result<(), Errno> {
         self.shared.change(|fs| {
-            for run in &landing.runs {
-                fs.written(self.ino, run.logical, run.len, 0, None)?;
-            }
+            fs.ranges_written(self.ino, &unwritten(&landing.runs), 0, None)?;
             let grows = end > self.raw.lock().size;
             let size = if grows { end } else { 0 };
             let raw = fs.written(self.ino, 0, 0, size, Some(time))?;
@@ -2469,12 +2473,11 @@ impl Node {
             let blocks = blocks.map_or(&unsaved.writing, |blocks| &blocks.writing);
             blocks.runs(0..self.size().div_ceil(bs)).collect()
         };
-        let mut runs = Vec::new();
+        let runs = match self.give_blocks(&ranges) {
+            Ok(runs) => runs,
+            Err(err) => return self.settle(Err(err), mtime).map(|()| None),
+        };
         for range in &ranges {
-            match self.give_blocks(range) {
-                Ok(found) => runs.extend(found),
-                Err(err) => return self.settle(Err(err), mtime).map(|()| None),
-            }
             self.forget_delayed(range.clone());
         }
         let mut result = Ok(());
@@ -2901,11 +2904,11 @@ impl Node {
         batch.submit().wait()
     }
 
-    /// Where the blocks of `range` are, its holes given new ones, which
+    /// Where the blocks of `ranges` are, their holes given new ones, which
     /// read as zeros until they are marked written.
-    fn give_blocks(&self, range: &Range<u64>) -> Result<Vec<ext4::Run>, Errno> {
+    fn give_blocks(&self, ranges: &[Range<u64>]) -> Result<Vec<ext4::Run>, Errno> {
         self.shared.change(|fs| {
-            let runs = fs.allocate_unwritten(self.ino, range.start, range.end - range.start);
+            let runs = fs.allocate_ranges(self.ino, ranges);
             // The blocks it got before it failed are the file's too.
             if let Ok(raw) = fs.unlinked_inode(self.ino) {
                 *self.raw.lock() = raw;
@@ -3078,7 +3081,7 @@ impl Node {
         // The reservation makes sure the blocks do not come out of what
         // delayed pages were promised.
         let reserved = self.delay(blocks.clone())?;
-        let runs = self.give_blocks(&blocks);
+        let runs = self.give_blocks(core::slice::from_ref(&blocks));
         self.forget_reserved(&reserved, blocks.start);
         let mut runs = runs?;
         let mut batch = Batch::new(&self.shared.device);
@@ -3821,7 +3824,7 @@ impl Inode for Node {
         let blocks = offset / bs..end / bs;
         let reserved = self.delay(blocks.clone())?;
         // No truncate frees the blocks meanwhile: it needs `io`.
-        let runs = self.give_blocks(&blocks);
+        let runs = self.give_blocks(core::slice::from_ref(&blocks));
         self.forget_reserved(&reserved, blocks.start);
         let runs = runs?;
         let mut batch = Batch::new(&self.shared.device);
