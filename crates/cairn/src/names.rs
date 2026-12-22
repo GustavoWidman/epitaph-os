@@ -527,12 +527,13 @@ impl<D: Device> Volume<D> {
     /// Whether an object has extents in more than [`at_once`](Self::at_once)
     /// leaves, so that it takes several records to free it. Needs no leaf.
     pub fn is_large(&self, id: u64) -> bool {
-        self.last_part(id).is_some()
+        self.last_part(id, 0).is_some()
     }
 
-    /// The block that the last part of a large object begins with.
-    fn last_part(&self, id: u64) -> Option<usize> {
-        let range = (Key(id, EXTENT, 0), Key(id, EXTENT, u64::MAX));
+    /// The block that the last part begins with of what an object has from
+    /// the block `keep` on, if that is more than one record can free.
+    pub(super) fn last_part(&self, id: u64, keep: usize) -> Option<usize> {
+        let range = (Key(id, EXTENT, keep as u64), Key(id, EXTENT, u64::MAX));
         let key = self.tree.last_of(range, self.at_once)?;
         Some(key.2 as usize)
     }
@@ -542,7 +543,7 @@ impl<D: Device> Volume<D> {
     /// is not large.
     pub fn need_to_shrink(&self, id: u64) -> Result<()> {
         self.inode(id)?;
-        match self.last_part(id) {
+        match self.last_part(id, 0) {
             Some(block) => self
                 .tree
                 .need(Key(id, EXTENT, block as u64), Key(id, EXTENT, u64::MAX)),
@@ -560,15 +561,14 @@ impl<D: Device> Volume<D> {
         if inode.links != 0 {
             return Err(Error::Invalid);
         }
-        let Some(block) = self.last_part(id) else {
+        let Some(block) = self.last_part(id, 0) else {
             return Ok(false);
         };
-        // A damaged volume may have extents past the end of the file, where
-        // no part makes it shorter.
+        // As for a truncation.
         if block >= inode.size.div_ceil(BLOCK) {
             return Err(Error::Corrupt);
         }
-        self.attempt(|fs| fs.resize(id, block * BLOCK))?;
+        self.attempt(|fs| fs.resize(id, block * BLOCK, None))?;
         Ok(true)
     }
 
@@ -581,33 +581,72 @@ impl<D: Device> Volume<D> {
         while self.shrink(id)? {}
         self.attempt(|fs| {
             fs.reserve(Needs::REMOVAL)?;
-            let mut changes = vec![(Key(0, ORPHAN, id), None)];
+            let mut changes = Vec::new();
             fs.delete_object(id, &mut changes)?;
             fs.record(changes)
         })
     }
 
-    /// Frees every object that lost its last name in use, which a crash
-    /// left behind. Mounting alone does not, as it changes nothing. Call it
-    /// before any other change: a crash that left the device its power can
-    /// have left the last root and records in its cache only, and what they
-    /// set free must not be written before they are durable.
+    /// Ends what a crash cut off: frees every object that lost its last name
+    /// in use, and gives each file its size that was being
+    /// [truncated](Self::truncate). Returns how many there were. Mounting
+    /// alone does not, as it changes nothing. Call it before any other
+    /// change: a crash that left the device its power can have left the last
+    /// root and records in its cache only, and what they set free must not be
+    /// written before they are durable.
     pub fn release_orphans(&mut self) -> Result<usize> {
         self.commit(|fs| fs.disk.flush())?;
-        let orphans = self.look(|fs| {
-            let orphans = Key(0, ORPHAN, 0)..Key(0, ORPHAN, u64::MAX);
-            let orphans = fs.tree.range(orphans.start, orphans.end);
-            orphans
-                .map(|item| Ok(item?.0 .2))
-                .collect::<Result<Vec<u64>>>()
-        })?;
-        for &id in &orphans {
-            self.release(id)?;
+        let orphans = self.look(Self::orphans)?;
+        for &(id, goal) in &orphans {
+            match goal {
+                Some(size) => self.end_truncation(id, size)?,
+                None => self.release(id)?,
+            }
         }
         Ok(orphans.len())
     }
 
+    /// The objects without a name, and the files that are being truncated,
+    /// each of these with the size it is to have.
+    fn orphans(&self) -> Result<Vec<(u64, Option<usize>)>> {
+        let items = self.tree.range(Key(0, ORPHAN, 0), Key(0, ORPHAN, u64::MAX));
+        items
+            .map(|item| {
+                let (key, mut value) = item?;
+                let goal = match value.is_empty() {
+                    true => None,
+                    false => Some(u64le(&mut value)?),
+                };
+                let goal = goal.map(usize::try_from).transpose();
+                Ok((key.2, goal.map_err(|_| Error::Corrupt)?))
+            })
+            .collect()
+    }
+
+    /// The files that a crash left halfway through a truncation, until
+    /// [`release_orphans`](Self::release_orphans) shortens them.
+    pub fn truncations(&self) -> Result<Vec<u64>> {
+        let orphans = self.orphans()?.into_iter();
+        Ok(orphans.filter_map(|(id, goal)| goal.map(|_| id)).collect())
+    }
+
+    fn end_truncation(&mut self, id: u64, size: usize) -> Result<()> {
+        let inode = self.look(|fs| fs.inode(id))?;
+        if inode.links == 0 || size >= inode.size {
+            return Err(Error::Corrupt);
+        }
+        // The file changed when the truncation began.
+        let now = core::mem::replace(&mut self.now, inode.mtime);
+        let truncated = self.truncate(id, size);
+        self.now = now;
+        truncated
+    }
+
     fn delete_object(&self, id: u64, changes: &mut Vec<Change>) -> Result<()> {
+        let orphan = Key(0, ORPHAN, id);
+        if self.tree.get(orphan)?.is_some() {
+            changes.push((orphan, None));
+        }
         for item in self.tree.range(Key(id, 0, 0), Key(id, u8::MAX, u64::MAX)) {
             let (key, value) = item?;
             match key.1 {
