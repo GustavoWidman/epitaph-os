@@ -4,6 +4,8 @@
 
 use core::arch::asm;
 
+use abi::aarch64::cache;
+
 /// The MMU and the caches are on.
 const SCTLR_MMU: u64 = 1 << 0 | 1 << 2 | 1 << 12;
 /// EL1 and EL0 fault on a stack pointer that is not aligned.
@@ -13,9 +15,10 @@ const SCTLR_STACK_ALIGNMENT: u64 = 1 << 3 | 1 << 4;
 /// the CPU, `TSCXT` keeps `SCXTNUM_EL0` from EL0, and `LSMAOE` and `nTLSMD`
 /// leave AArch32 as it was. `SED` is of AArch32 too, which no program uses.
 const SCTLR_ONES: u64 = 1 << 8 | 1 << 11 | 1 << 20 | 1 << 22 | 1 << 28 | 1 << 29;
-/// EL0 may use `DC ZVA`, read `CTR_EL0`, run cache maintenance, `WFE` and
-/// `WFI`.
-const SCTLR_EL0_ACCESS: u64 = 1 << 14 | 1 << 15 | 1 << 16 | 1 << 18 | 1 << 26;
+/// EL0 may use `DC ZVA`, run cache maintenance, `WFE` and `WFI`.
+const SCTLR_EL0_ACCESS: u64 = 1 << 14 | 1 << 16 | 1 << 18 | 1 << 26;
+/// EL0 may read `CTR_EL0`.
+const SCTLR_UCT: u64 = 1 << 15;
 /// `IESB` and `ITFSB`: an exception to EL1 first waits for the errors and the
 /// tag faults of what came before.
 const SCTLR_SYNC_ERRORS: u64 = 1 << 21 | 1 << 37;
@@ -68,6 +71,8 @@ struct Features {
     event_counters: bool,
     /// Counters of activity, with `AMUSERENR_EL0`.
     activity_counters: bool,
+    /// Programs may see `CTR_EL0` as it is.
+    plain_cache_type: bool,
 }
 
 impl Features {
@@ -78,11 +83,13 @@ impl Features {
             pan: field(read!("id_aa64mmfr1_el1"), MMFR1_PAN_SHIFT) != 0,
             event_counters: event_counters != 0 && event_counters != PMUVER_NOT_ARM,
             activity_counters: field(read!("id_aa64pfr0_el1"), PFR0_AMU_SHIFT) != 0,
+            plain_cache_type: cache_type() == read!("ctr_el0"),
         }
     }
 
     fn sctlr(&self) -> u64 {
         let span = if self.pan { 0 } else { SCTLR_SPAN };
+        let cache_type = if self.plain_cache_type { SCTLR_UCT } else { 0 };
         SCTLR_MMU
             | SCTLR_STACK_ALIGNMENT
             | SCTLR_ONES
@@ -90,7 +97,13 @@ impl Features {
             | SCTLR_SYNC_ERRORS
             | SCTLR_EPAN
             | span
+            | cache_type
     }
+}
+
+/// What a program finds in `CTR_EL0` on this CPU.
+pub(super) fn cache_type() -> u64 {
+    cache::for_programs(read!("ctr_el0"), read!("midr_el1"))
 }
 
 /// Runs on each CPU.
