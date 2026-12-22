@@ -525,6 +525,10 @@ pub enum Event {
         client: u64,
         id: JobId,
     },
+    /// Cancels every job there is.
+    ClearJobs {
+        client: u64,
+    },
     KillUnit {
         client: u64,
         name: Name,
@@ -1025,6 +1029,17 @@ impl<F: Files> Manager<F> {
                 } else {
                     Err(Refusal::NoSuchJob(id))
                 };
+                self.actions.push(Action::Reply { client, result });
+            }
+            Event::ClearJobs { client } => {
+                let ids: Vec<JobId> = self.jobs.keys().copied().collect();
+                for id in ids {
+                    // One that goes may take others with it.
+                    if self.jobs.contains_key(&id) {
+                        self.finish_job(id, JobResult::Canceled);
+                    }
+                }
+                let result = Ok(());
                 self.actions.push(Action::Reply { client, result });
             }
             Event::KillUnit {

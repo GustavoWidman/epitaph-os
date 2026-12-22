@@ -306,6 +306,10 @@ impl<F: Files> Manager<F> {
                 }
                 job_path(*id)
             }
+            (MANAGER, "CancelJob", [U32(id)]) => {
+                return Ok(Dispatch::Event(Event::CancelJob { client, id: *id }))
+            }
+            (MANAGER, "ClearJobs", []) => return Ok(Dispatch::Event(Event::ClearJobs { client })),
             (MANAGER, "SetEnvironment", [set]) => {
                 self.modify_environment(&[], &strings(set)?)?;
                 return Ok(answer(vec![]));

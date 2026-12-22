@@ -41,6 +41,8 @@ pub(super) fn methods(interface: &str) -> &'static [Method] {
             ("LoadUnit", &["s"], "o"),
             ("GetUnitByPID", &["u"], "o"),
             ("GetJob", &["u"], "o"),
+            ("CancelJob", &["u"], ""),
+            ("ClearJobs", &[], ""),
             ("StartTransientUnit", &["s", "s", "a(sv)", "a(sa(sv))"], "o"),
             ("SetUnitProperties", &["s", "b", "a(sv)"], ""),
             ("AbandonScope", &["s"], ""),
