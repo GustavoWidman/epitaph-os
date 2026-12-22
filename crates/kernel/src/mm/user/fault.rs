@@ -6,7 +6,7 @@ use cgroup::memory::Kind;
 
 use super::{
     layout::STACK_GUARD,
-    object::{copy_frame, is_guard, shared_ref, zero_page},
+    object::{copy_frame, is_guard, shared_ref, zero_page, zeroed_frame},
     page_flags, page_floor, AddressSpace, Backing, From, MemoryObject, Missing, Need, Protection,
     Resident, Sharing, Traits, Vma, MMAP_MIN,
 };
@@ -315,10 +315,7 @@ impl AddressSpace {
                 {
                     return Ok(Some(frame));
                 }
-                let frame = frame::alloc_zeroed_frame(Purpose::Program);
-                let frame = frame.ok_or(Fault::OutOfMemory)?;
-                memory::charge(frame, Kind::Private);
-                (frame, may_write)
+                (zeroed_frame(Kind::Private)?, may_write)
             }
             Backing::Anonymous => (shared_ref(zero_page()), false),
             Backing::Object { object, first_page } => {

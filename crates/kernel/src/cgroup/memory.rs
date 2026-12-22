@@ -42,7 +42,11 @@ use super::with_tree;
 use crate::{
     fs::caches,
     log,
-    mm::{frame, swap, user::AddressSpace, PhysAddr, PAGE_SIZE},
+    mm::{
+        frame, swap,
+        user::{AddressSpace, Fault},
+        PhysAddr, PAGE_SIZE,
+    },
     percpu,
     process::{
         self,
@@ -565,49 +569,104 @@ pub fn used(account: &Account) -> u64 {
     account.pages().saturating_sub(stocked.sum())
 }
 
-/// Counts a page fault of the calling process, and makes sure that a page it
-/// gets fits its group's limits: what is in the way goes first. Called from
-/// user mode with nothing held. `false` if the thread has something else to
-/// do first, such as to end for that limit: the fault is then left as it is.
+/// Resolves a page fault of the calling process with `resolve` and counts it.
+/// A page it gets fits its group's limits: what is in the way goes first. If
+/// nothing is left that could go, only a fault that takes no new page is
+/// resolved. Where the thread has to wait for one, or has something else to
+/// do first, such as to end for that limit, the fault is left as it is and
+/// comes again. Called from user mode with nothing held.
 #[inline]
-pub fn before_fault() -> bool {
-    with_paying(before_fault_of).unwrap_or(true)
+pub fn within_limits(resolve: impl FnOnce() -> Result<(), Fault>) -> Result<(), Fault> {
+    match with_paying(before_fault).unwrap_or(Ahead::Room) {
+        Ahead::Room => resolve(),
+        Ahead::NoRoom => without_room(resolve),
+        Ahead::Other => Ok(()),
+    }
+}
+
+/// What a thread finds before its fault.
+enum Ahead {
+    /// There is room for a page.
+    Room,
+    /// There is none, and nothing that could go.
+    NoRoom,
+    /// The thread has something else to do.
+    Other,
+}
+
+#[cold]
+fn without_room(resolve: impl FnOnce() -> Result<(), Fault>) -> Result<(), Fault> {
+    let set = |lacks| sched::with_current(|task| task.user().map(|me| me.set_lacks_room(lacks)));
+    set(true);
+    let resolved = resolve();
+    set(false);
+    match resolved {
+        // Like a machine without memory: the thread tries until something is
+        // free.
+        Err(Fault::OutOfMemory) => {
+            sched::with_current(|task| task.user().map(|me| rest(me, LATER)));
+            Ok(())
+        }
+        resolved => resolved,
+    }
+}
+
+/// Whether the calling process may have a new page: always, unless it is in
+/// [`without_room`] and nobody made some since.
+#[inline]
+pub fn may_grow() -> bool {
+    sched::with_current(|task| match task.user() {
+        Some(thread) if thread.lacks_room() => has_room(thread),
+        _ => true,
+    })
+}
+
+/// Whether a page more fits the limits of the group of `thread`, the caller.
+#[cold]
+fn has_room(thread: &Thread) -> bool {
+    match thread.process().membership().payer().charge(thread, false) {
+        Ok(Charged::Pages(number, pages)) => {
+            give_back(percpu::this().stock.put(number, pages));
+            true
+        }
+        Ok(Charged::Nobody) => true,
+        Err(_) => false,
+    }
 }
 
 #[inline(never)]
-fn before_fault_of(thread: &Thread) -> bool {
+fn before_fault(thread: &Thread) -> Ahead {
     let payer = thread.process().membership().payer();
     loop {
         let number = payer.number.load(Ordering::Relaxed);
         if number == 0 {
-            return true;
+            return Ahead::Room;
         }
         let cpu = percpu::this();
         if cpu.stock.take(number) {
             held(number).faulted(cpu.id);
             give_back(cpu.stock.put_back(number));
-            return true;
+            return Ahead::Room;
         }
         let full = match payer.charge(thread, false) {
             Ok(Charged::Pages(number, pages)) => {
                 give_back(cpu.stock.put(number, pages));
                 continue;
             }
-            Ok(Charged::Nobody) => return true,
+            Ok(Charged::Nobody) => return Ahead::Room,
             Err(full) => full,
         };
         let Some(full) = find(full) else {
             continue;
         };
-        // Nothing that could go is like a machine without memory: the
-        // thread tries until something is free.
-        let wait = match make_room(Short::Group(&full), 1, false) {
-            Room::Made => continue,
-            Room::Soon => SOON,
-            Room::Never => LATER,
-        };
-        if !rest(thread, wait) {
-            return false;
+        match make_room(Short::Group(&full), 1, false) {
+            Room::Made => {}
+            Room::Soon if rest(thread, SOON) => {}
+            Room::Soon => return Ahead::Other,
+            Room::Never => {
+                held(number).faulted(cpu.id);
+                return Ahead::NoRoom;
+            }
         }
     }
 }

@@ -93,6 +93,9 @@ impl Host for Kernel {
     }
 
     fn page(&self) -> vfs::Result<Page> {
+        if !cgroup::memory::may_grow() {
+            return Err(Errno::ENOMEM);
+        }
         cgroup::memory::patiently(Page::uninit)
     }
 
