@@ -1,7 +1,8 @@
 //! The `memory` controller: the numbers its files take, the account that
-//! pages are charged to, and the stock that a CPU charges them from.
+//! pages are charged to, and what a CPU has charged ahead of it.
 
 mod account;
+mod bytes;
 mod stock;
 #[cfg(test)]
 mod tests;
@@ -12,6 +13,7 @@ use core::fmt::Write;
 use abi::Errno;
 
 pub use self::account::{Account, Kind, SwapEvent, Tally, MOST_SWAP};
+pub use self::bytes::{Bytes, Loose};
 pub use self::stock::Stock;
 use super::Result;
 
@@ -176,7 +178,7 @@ impl Tally {
     pub fn text(&self) -> String {
         let mut text = String::new();
         let cache = self.files + self.shared;
-        let kernel = self.stacks + self.tables + self.buffers;
+        let kernel = self.stacks + self.tables + self.buffers + self.objects;
         for (name, pages) in [
             ("anon", self.private),
             ("file", cache),
@@ -190,6 +192,9 @@ impl Tally {
             ("inactive_file", self.files),
             ("active_file", 0),
             ("unevictable", 0),
+            ("slab_reclaimable", 0),
+            ("slab_unreclaimable", self.objects),
+            ("slab", self.objects),
         ] {
             let _ = writeln!(text, "{name} {}", pages * PAGE);
         }
