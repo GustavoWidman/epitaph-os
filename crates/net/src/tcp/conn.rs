@@ -4,11 +4,8 @@
 use core::{net::SocketAddr, time::Duration};
 
 use super::{
-    build,
-    paws::PeerClock,
-    recv::ReceiveQueue,
-    send::{Scoreboard, SendQueue},
-    Config, Counter, Error, Events, Info, Output, Segment, Seq, State, Timer,
+    build, flight::Flight, paws::PeerClock, recv::ReceiveQueue, send::SendQueue, Config, Counter,
+    Error, Events, Info, Output, Segment, Seq, State, Timer,
 };
 use crate::{
     bytes::{Bytes, Payload},
@@ -61,8 +58,8 @@ pub struct Connection {
     iss: Seq,
     snd_una: Seq,
     snd_nxt: Seq,
-    /// The highest sequence sent; `snd_nxt` falls below it while
-    /// retransmitting after a timeout.
+    /// The highest sequence sent; `snd_nxt` falls below it while a SYN is to
+    /// be sent again.
     snd_max: Seq,
     /// Where the data the program wrote ends.
     snd_end: Seq,
@@ -106,17 +103,19 @@ pub struct Connection {
     sack: bool,
     /// Data of the peer that came again, which the next segment tells it.
     came_again: Option<(Seq, Seq)>,
-    scoreboard: Scoreboard,
+    flight: Flight,
 
     cwnd: usize,
     ssthresh: usize,
-    /// While in fast recovery: the highest sequence sent when it began.
+    /// From a loss on, until this, the highest sequence sent then, is
+    /// acknowledged.
     recovery: Option<Seq>,
-    /// How far holes were retransmitted in this recovery.
-    rexmit_hint: Seq,
-    dupacks: u32,
-    /// After a timeout, until new data is acknowledged.
+    /// A timeout found that loss.
     loss: bool,
+    /// What is lost goes out once even if the congestion window has no room.
+    repeats_now: bool,
+    /// Without SACK, how many segments arrived past a gap.
+    dupacks: u32,
 
     srtt: Option<Duration>,
     rttvar: Duration,
@@ -227,13 +226,13 @@ impl Connection {
             ts_offset,
             sack: false,
             came_again: None,
-            scoreboard: Scoreboard::default(),
+            flight: Flight::new(iss + 1),
             cwnd: INITIAL_WINDOW * default_mss(remote),
             ssthresh: usize::MAX,
             recovery: None,
-            rexmit_hint: iss,
-            dupacks: 0,
             loss: false,
+            repeats_now: false,
+            dupacks: 0,
             srtt: None,
             rttvar: Duration::ZERO,
             rtt_sample: None,
@@ -358,8 +357,7 @@ impl Connection {
             return false;
         }
         self.mss = mss.max(1);
-        self.snd_nxt = self.snd_una;
-        self.rexmit_hint = self.snd_una;
+        self.flight.lose_all();
         self.rtt_sample = None;
         true
     }
@@ -402,9 +400,11 @@ impl Connection {
         self.send.len() + self.receive.held()
     }
 
-    /// Bytes the send queue has room for.
+    /// Bytes the send queue has room for, beside what it takes to know when
+    /// each was sent.
     pub fn send_space(&self) -> usize {
-        self.config.send_buffer.saturating_sub(self.queued())
+        let taken = self.queued() + self.flight.memory();
+        self.config.send_buffer.saturating_sub(taken)
     }
 
     /// The bytes written that the peer did not acknowledge yet.
@@ -603,6 +603,7 @@ impl Connection {
         self.keepalive_at = None;
         self.close_at = None;
         self.cork_at = None;
+        self.flight = Flight::new(self.snd_max);
         let mut events = Events::CLOSED | Events::READABLE | Events::WRITABLE;
         if error.is_some() {
             events |= Events::ERROR;
@@ -671,7 +672,7 @@ impl Connection {
         self.snd_una = self.snd_end;
         self.snd_nxt = self.snd_end;
         self.snd_max = self.snd_end;
-        self.rexmit_hint = self.snd_end;
+        self.flight.restart(self.snd_end);
         let segments = length.div_ceil(self.mss).max(1) as u32;
         self.stats.segs_out += segments;
         self.stats.data_segs_out += segments;
@@ -742,6 +743,7 @@ impl Connection {
     pub fn deadline(&self) -> Option<Instant> {
         [
             self.rto_at,
+            self.flight.look_at(),
             self.user_deadline(),
             self.ack_at,
             self.persist_at,
@@ -777,9 +779,11 @@ impl Connection {
     }
 
     /// RFC 6298 section 2.
-    fn sample_rtt(&mut self, rtt: Duration) {
+    fn sample_rtt(&mut self, now: Instant, rtt: Duration) {
         match self.srtt {
             None => {
+                // `flight` knows those of data, but not that of the handshake.
+                self.flight.took(now, rtt);
                 self.srtt = Some(rtt);
                 self.rttvar = rtt / 2;
             }
@@ -809,6 +813,9 @@ impl Connection {
             if self.state == State::Closed {
                 return events;
             }
+        }
+        if due(self.flight.look_at()) {
+            self.find_lost(now);
         }
         if due(self.persist_at) {
             self.persist_at = None;
@@ -888,21 +895,23 @@ impl Connection {
         }
         self.backoff += 1;
         if self.state.synchronized() {
-            let flight = self.snd_max.since(self.snd_una);
-            self.ssthresh = (flight / 2).max(2 * self.mss);
-            self.cwnd = self.mss;
-            self.recovery = None;
-            self.dupacks = 0;
+            self.recover();
             self.loss = true;
+            self.repeats_now = false;
+            self.cwnd = self.mss;
+            self.dupacks = 0;
+            self.flight.lose_all();
+        } else {
+            self.snd_nxt = self.snd_una;
         }
-        self.snd_nxt = self.snd_una;
         self.rtt_sample = None;
         self.stats.total_retrans += 1;
         self.rto_at = Some(now + self.rto());
         if self.snd_wnd == 0 && self.state.synchronized() {
             // Nothing else goes into a shut window, and the answer to this
             // says when it is open.
-            self.retransmit_hole(now, self.snd_una, out);
+            let size = self.segment_size();
+            self.send_again(now, self.snd_una, self.snd_max, size, out);
         }
         Events::NONE
     }
@@ -994,7 +1003,7 @@ impl Connection {
             self.retries = 0;
             if let Some((_, at)) = self.rtt_sample.take() {
                 if self.backoff == 0 {
-                    self.sample_rtt(now.since(at));
+                    self.sample_rtt(now, now.since(at));
                 }
             }
             self.backoff = 0;
@@ -1146,7 +1155,7 @@ impl Connection {
             self.retries = 0;
             if let Some((_, at)) = self.rtt_sample.take() {
                 if self.backoff == 0 {
-                    self.sample_rtt(now.since(at));
+                    self.sample_rtt(now, now.since(at));
                 }
             }
             self.backoff = 0;
@@ -1199,12 +1208,7 @@ impl Connection {
         self.stats.last_ack_received = now;
         self.unanswered_probes = 0;
         if self.sack {
-            for &(left, right) in segment.header.options.sack_blocks() {
-                let (left, right) = (Seq(left), Seq(right));
-                if self.snd_una < right && left < right && right <= self.snd_max {
-                    self.scoreboard.add(left.max(self.snd_una), right);
-                }
-            }
+            self.take_sack(now, segment);
         }
         let window = usize::from(segment.header.window) << self.snd_wscale;
         let window_changed = window != self.snd_wnd;
@@ -1212,13 +1216,13 @@ impl Connection {
         let mut events = Events::NONE;
         if ack > self.snd_una {
             events |= self.new_ack(now, ack, out);
-        } else if ack == self.snd_una
-            && segment.payload.is_empty()
-            && !segment.has(Flags::FIN)
+        } else if !self.sack
+            && ack == self.snd_una
+            && segment.is_empty()
             && !window_changed
             && self.snd_max > self.snd_una
         {
-            self.duplicate_ack(now, out);
+            self.duplicate_ack();
         }
         if takes_window {
             let opened = window > self.snd_wnd;
@@ -1232,7 +1236,35 @@ impl Connection {
                 self.persist_probes = 0;
             }
         }
+        if self.sack {
+            self.find_lost(now);
+        }
         Some(events)
+    }
+
+    /// The acknowledgment of a segment on a connection with SACK.
+    fn take_sack(&mut self, now: Instant, segment: &Segment) {
+        let ack = segment.ack();
+        let blocks = segment.header.options.sack_blocks();
+        if blocks.is_empty() {
+            return self.flight.acknowledged(now, ack, core::iter::empty());
+        }
+        let mut blocks = blocks.iter().map(|&(left, right)| (Seq(left), Seq(right)));
+        // The first may say what came twice, RFC 2883: it is acknowledged, or
+        // part of the second.
+        let mut others = blocks.clone();
+        if let Some((left, right)) = others.next() {
+            let is_part = |(from, to)| from <= left && right <= to;
+            if left < right && (left < ack || others.next().is_some_and(is_part)) {
+                blocks.next();
+                if !self.loss {
+                    self.flight.was_needless(right.since(left));
+                }
+            }
+        }
+        let (una, max) = (self.snd_una.max(ack), self.snd_max);
+        let blocks = blocks.filter(|&(left, right)| left < right && right <= max);
+        self.flight.acknowledged(now, una, blocks);
     }
 
     /// Whether `segment` says what window there is, rather than what there was
@@ -1254,48 +1286,51 @@ impl Connection {
         if self.urgent_out.is_some_and(|end| end <= ack) {
             self.urgent_out = None;
         }
-        if self.snd_nxt < ack {
-            self.snd_nxt = ack;
+        if !self.sack {
+            self.flight.acknowledged(now, ack, core::iter::empty());
         }
-        self.scoreboard.advance(ack);
         self.stats.bytes_acked += acked as u64;
         if let Some((end, at)) = self.rtt_sample {
             if ack >= end {
-                self.sample_rtt(now.since(at));
+                self.sample_rtt(now, now.since(at));
                 self.rtt_sample = None;
             }
         }
         self.retries = 0;
         self.backoff = 0;
-        self.loss = false;
-        match self.recovery {
-            Some(recover) if ack >= recover => {
-                self.recovery = None;
+        let recovers = self.recovery.is_some() && !self.loss;
+        if !recovers {
+            self.dupacks = 0;
+            // An acknowledgment of a super-segment is one of each of its
+            // segments: double every round trip, then one segment more.
+            if self.cwnd < self.ssthresh {
+                self.cwnd += acked;
+            } else {
+                self.cwnd += (self.mss * acked / self.cwnd).clamp(1, self.mss);
+            }
+            self.cwnd = self.cwnd.min(self.config.send_buffer.max(self.mss) * 2);
+        }
+        if self.recovery.is_some_and(|recover| ack >= recover) {
+            self.recovery = None;
+            self.loss = false;
+            self.repeats_now = false;
+            self.flight.recovered();
+            if recovers {
                 self.cwnd = self.ssthresh.max(self.mss);
                 self.dupacks = 0;
             }
-            Some(_) => {
-                // A partial acknowledgment, RFC 6582: the next hole is lost.
-                self.cwnd = self.cwnd.saturating_sub(acked) + self.mss;
-                self.rexmit_hint = self.rexmit_hint.max(ack);
-                self.retransmit_hole(now, ack, out);
-            }
-            None => {
-                self.dupacks = 0;
-                // An acknowledgment of a super-segment is one of each of its
-                // segments: double every round trip, then one segment more.
-                if self.cwnd < self.ssthresh {
-                    self.cwnd += acked;
-                } else {
-                    self.cwnd += (self.mss * acked / self.cwnd).clamp(1, self.mss);
-                }
-                self.cwnd = self.cwnd.min(self.config.send_buffer.max(self.mss) * 2);
-            }
+        } else if recovers && !self.sack {
+            // A partial acknowledgment, RFC 6582: what comes next is lost, and
+            // the others that it covers were those that arrived past the gap.
+            let arrived = acked.div_ceil(self.mss) as u32 - 1;
+            self.dupacks = self.dupacks.saturating_sub(arrived);
+            self.flight.lose_first(self.mss);
+            self.repeats_now = true;
         }
         self.unacked_since = (self.snd_una < self.snd_max.min(self.snd_end)).then_some(now);
         self.rto_at = (self.snd_una != self.snd_max).then(|| now + self.rto());
         let mut events = Events::NONE;
-        if data_acked > 0 {
+        if data_acked > 0 && self.send_space() > 0 {
             events |= Events::WRITABLE;
         }
         if self.fin_wanted && ack > self.snd_end {
@@ -1315,59 +1350,90 @@ impl Connection {
         events
     }
 
-    fn duplicate_ack(&mut self, now: Instant, out: &mut impl Output) {
+    /// Begins to make good a loss, unless it is one of those that were found
+    /// already.
+    fn recover(&mut self) {
+        let flight = self.snd_max.since(self.snd_una);
+        self.ssthresh = (flight / 2).max(2 * self.mss);
+        self.recovery = Some(self.snd_max);
+        self.repeats_now = true;
+    }
+
+    /// Without SACK, three acknowledgments that say nothing new mean a loss.
+    fn duplicate_ack(&mut self) {
         self.dupacks += 1;
-        if self.recovery.is_some() {
-            self.cwnd += self.mss;
-            if self.sack {
-                let from = self.rexmit_hint.max(self.snd_una);
-                self.retransmit_hole(now, from, out);
-            }
-            return;
-        }
-        let sacked_past = self.scoreboard.highest().is_some_and(|high| {
-            high.since(self.snd_una) > 3 * self.mss && self.scoreboard.bytes() >= 3 * self.mss
-        });
-        if self.dupacks >= 3 || (self.sack && sacked_past) {
-            let flight = self.snd_max.since(self.snd_una);
-            self.ssthresh = (flight / 2).max(2 * self.mss);
-            self.cwnd = self.ssthresh + 3 * self.mss;
-            self.recovery = Some(self.snd_max);
-            self.rexmit_hint = self.snd_una;
-            self.retransmit_hole(now, self.snd_una, out);
+        if self.dupacks == 3 && self.recovery.is_none() {
+            self.recover();
+            self.cwnd = self.ssthresh;
+            self.flight.lose_first(self.mss);
         }
     }
 
-    /// Retransmits the first hole at or after `from`: up to the next SACKed
-    /// range, a super-segment at most, or one segment when nothing past it
-    /// was SACKed.
-    fn retransmit_hole(&mut self, now: Instant, from: Seq, out: &mut impl Output) {
-        let size = self.segment_size();
-        let limit = self.super_segment(size);
-        let (start, end, most) = match self.scoreboard.next_hole(from) {
-            Some((start, end)) => (start, end, limit),
-            None if from == self.snd_una => (from, self.snd_max, size),
-            None => return,
-        };
-        if start >= self.snd_max {
-            return;
+    /// With SACK, looks for what must be lost by now.
+    fn find_lost(&mut self, now: Instant) {
+        let recovers = self.recovery.is_some();
+        let found = self.flight.find_lost(now, recovers, self.srtt, self.mss);
+        if found && !recovers {
+            self.recover();
+            self.cwnd = self.ssthresh;
         }
-        let fin_at = self.fin_wanted.then_some(self.snd_end);
-        let data_end = end.min(self.snd_end);
-        let length = data_end.since(start).min(most);
+    }
+
+    /// Bytes in the network, as far as the acknowledgments tell.
+    fn in_flight(&self) -> usize {
+        let arrived = self.dupacks as usize * self.mss;
+        self.flight.in_flight().saturating_sub(arrived)
+    }
+
+    /// Sends what is lost, as far as the windows allow.
+    fn send_lost(&mut self, now: Instant, out: &mut impl Output) {
+        while let Some((start, end)) = self.flight.next_lost() {
+            let size = self.segment_size();
+            let in_flight = self.in_flight();
+            let room = self.cwnd.saturating_sub(in_flight);
+            let is_full = in_flight > 0 && room < size.min(end.since(start));
+            if is_full && !self.repeats_now {
+                break;
+            }
+            self.repeats_now = false;
+            let window = (self.snd_una + self.snd_wnd).since(start);
+            let most = self.super_segment(size).min(room.max(size)).min(window);
+            if !self.send_again(now, start, end, most, out) {
+                break;
+            }
+        }
+    }
+
+    /// Sends the first `most` bytes of `start..end` again, and the FIN if that
+    /// is next. Returns whether there was something to send.
+    fn send_again(
+        &mut self,
+        now: Instant,
+        start: Seq,
+        end: Seq,
+        most: usize,
+        out: &mut impl Output,
+    ) -> bool {
+        let length = end.min(self.snd_end).since(start).min(most);
         let mut payload = self.send.payload(start.since(self.snd_una), length);
-        payload.truncate(whole_segments(payload.len(), size));
+        payload.truncate(whole_segments(payload.len(), self.segment_size()));
         let length = payload.len();
-        let fin = fin_at.is_some_and(|fin| start + length == fin && fin < end);
+        let fin = start + length == self.snd_end && self.snd_end < end;
         if length == 0 && !fin {
-            return;
+            return false;
         }
         let mut flags = Flags::ACK;
+        if length > 0 && start + length == self.snd_end {
+            flags = flags | Flags::PSH;
+        }
         if fin {
             flags = flags | Flags::FIN;
         }
         self.transmit(now, start, flags, payload, out);
-        self.rexmit_hint = start + length + usize::from(fin);
+        if start == self.snd_una {
+            self.rto_at = Some(now + self.rto());
+        }
+        true
     }
 
     /// The text of a segment and its FIN, RFC 9293 section 3.10.7.4 steps
@@ -1537,13 +1603,16 @@ impl Connection {
         }
     }
 
+    /// Whether the next segment has SACK blocks.
+    #[inline]
+    fn has_sack(&self) -> bool {
+        self.sack && (self.came_again.is_some() || self.receive.has_gap())
+    }
+
     /// What came twice, RFC 2883, and what arrived past a gap, as the next
     /// segment tells the peer.
     fn sack_blocks(&self) -> ([(Seq, Seq); tcp::MAX_SACK], usize) {
         let mut blocks = [(Seq(0), Seq(0)); tcp::MAX_SACK];
-        if !self.sack {
-            return (blocks, 0);
-        }
         let room = if self.timestamps { 3 } else { tcp::MAX_SACK };
         let twice = usize::from(self.came_again.is_some());
         blocks[0] = self.came_again.unwrap_or(blocks[0]);
@@ -1556,7 +1625,11 @@ impl Connection {
 
     /// The data of a full segment: the MSS, less the room its SACK blocks
     /// take.
+    #[inline]
     fn segment_size(&self) -> usize {
+        if !self.has_sack() {
+            return self.mss.max(1);
+        }
         let options = Options {
             sack_count: self.sack_blocks().1,
             ..Options::default()
@@ -1608,11 +1681,13 @@ impl Connection {
             if self.timestamps {
                 header.options.timestamp = Some((self.ts_value(now), self.peer_clock.recent()));
             }
-            let (blocks, count) = self.sack_blocks();
-            for (slot, (left, right)) in header.options.sack.iter_mut().zip(&blocks[..count]) {
-                *slot = (left.0, right.0);
+            if self.has_sack() {
+                let (blocks, count) = self.sack_blocks();
+                for (slot, (left, right)) in header.options.sack.iter_mut().zip(&blocks[..count]) {
+                    *slot = (left.0, right.0);
+                }
+                header.options.sack_count = count;
             }
-            header.options.sack_count = count;
         }
         if let Some(end) = self.urgent_out {
             let pointer = end.since(seq);
@@ -1640,7 +1715,7 @@ impl Connection {
             out.resent(segments);
             if syn {
                 out.count(Counter::SynRetransmit);
-            } else if self.recovery.is_some() {
+            } else if self.recovery.is_some() && !self.loss {
                 out.count(Counter::FastRetransmit);
             }
         }
@@ -1655,9 +1730,10 @@ impl Connection {
         } else if self.rtt_sample.is_none() && end > seq {
             self.rtt_sample = Some((end, now));
         }
-        if end > self.snd_max {
-            self.snd_max = end;
+        if !syn && end > seq {
+            self.flight.sent(now, seq, end, self.mss);
         }
+        self.snd_max = self.snd_max.max(end);
         if !syn {
             self.came_again = None;
         }
@@ -1718,6 +1794,9 @@ impl Connection {
             }
             _ => {}
         }
+        if self.flight.has_lost() {
+            self.send_lost(now, out);
+        }
         self.send_data(now, out, false);
         if self.ack_now {
             self.transmit(now, self.after_all(), Flags::ACK, Payload::new(), out);
@@ -1765,39 +1844,23 @@ impl Connection {
         if !can_send_data {
             return;
         }
-        loop {
-            let size = self.segment_size();
-            if self.snd_nxt < self.snd_max {
-                if let Some((_, end)) = self.scoreboard.covering(self.snd_nxt) {
-                    self.snd_nxt = end;
-                    continue;
-                }
-            }
+        while !self.flight.has_lost() {
             let fin_at = self.fin_wanted.then_some(self.snd_end);
             let fin_due = fin_at.is_some_and(|fin| self.snd_nxt <= fin);
             let unsent = self.snd_end.since(self.snd_nxt);
-            let window = self.snd_wnd.min(self.cwnd);
-            let room = (self.snd_una + window).since(self.snd_nxt);
-            let limit = self.super_segment(size);
-            let mut length = limit.min(unsent).min(room);
-            if self.snd_nxt < self.snd_max {
-                if let Some((hole_start, hole_end)) = self.scoreboard.next_hole(self.snd_nxt) {
-                    if hole_start == self.snd_nxt {
-                        length = length.min(hole_end.since(self.snd_nxt));
-                    }
-                }
+            if unsent == 0 && !fin_due {
+                break;
             }
+            let size = self.segment_size();
+            let window = (self.snd_una + self.snd_wnd).since(self.snd_nxt);
+            let room = window.min(self.cwnd.saturating_sub(self.in_flight()));
+            let limit = self.super_segment(size);
+            let length = limit.min(unsent).min(room);
             let fin = fin_due && self.snd_nxt + length == self.snd_end;
             if length == 0 && !fin {
                 break;
             }
-            if length > 0
-                && length < size
-                && !fin
-                && !force
-                && self.urgent_out.is_none()
-                && self.snd_nxt >= self.snd_max
-            {
+            if length > 0 && length < size && !fin && !force && self.urgent_out.is_none() {
                 let window_limited = length < unsent;
                 let outstanding = self.snd_max > self.snd_una;
                 if self.config.cork || self.hold {
@@ -1889,8 +1952,8 @@ impl Connection {
             snd_mss: self.mss as u32,
             rcv_mss: self.rcv_mss as u32,
             unacked: segments(self.snd_max.since(self.snd_una)),
-            sacked: segments(self.scoreboard.bytes()),
-            lost: 0,
+            sacked: segments(self.flight.sacked()),
+            lost: segments(self.flight.lost()),
             retrans: 0,
             last_data_sent_ms: since(self.stats.last_data_sent),
             last_data_recv_ms: since(self.stats.last_data_received),
@@ -2037,6 +2100,9 @@ mod tests {
         assert!(wire.is_empty());
         // As after the first segments, which are all acknowledged at once.
         rx.quick_ack(false);
+        // That took no time, which no round trip does.
+        tx.flight = Flight::new(tx.snd_una);
+        tx.srtt = None;
         (tx, rx)
     }
 
@@ -2181,6 +2247,63 @@ mod tests {
         }
     }
 
+    /// Has `rx` take `packets` and `tx` what it answers, until neither has
+    /// anything to say without a timer.
+    fn converse(tx: &mut Connection, rx: &mut Connection, now: Instant, packets: Vec<Packet>) {
+        let (mut now, mut packets) = (now, packets);
+        while !packets.is_empty() {
+            now = now + Duration::from_millis(1);
+            let mut answers = Vec::new();
+            for packet in packets.drain(..) {
+                rx.input(now, &segment(packet), &mut answers);
+            }
+            for answer in answers {
+                tx.input(now, &segment(answer), &mut packets);
+            }
+        }
+    }
+
+    #[test]
+    fn segments_that_a_repeated_one_overtakes_are_taken() {
+        let (mut tx, mut rx) = connected(Config::default());
+        let data = [42; 14_480];
+        assert_eq!(tx.write(&data, false), data.len());
+        let mut sent = Vec::new();
+        tx.output(Instant(0), &mut sent);
+        assert_eq!(sent.len(), 10);
+        // Four overtake the first four, which the sender takes for lost a
+        // millisecond later.
+        let mut late = sent.split_off(8);
+        let early = sent.split_off(4);
+        late.splice(0..0, sent);
+        let mut answers = Vec::new();
+        for packet in early {
+            rx.input(Instant(0), &segment(packet), &mut answers);
+        }
+        let later = Instant(1_000_000);
+        let mut repeated = Vec::new();
+        for answer in answers {
+            tx.input(later, &segment(answer), &mut repeated);
+        }
+        assert!(!repeated.is_empty());
+        for packet in repeated.into_iter().chain(late) {
+            rx.input(later, &segment(packet), &mut Vec::new());
+        }
+        assert_eq!(rx.readable(), data.len());
+    }
+
+    #[test]
+    fn a_loss_at_the_end_waits_for_no_timer() {
+        let (mut tx, mut rx) = connected(Config::default());
+        let data = [42; 14_480];
+        assert_eq!(tx.write(&data, false), data.len());
+        let mut sent = Vec::new();
+        tx.output(Instant(0), &mut sent);
+        let arrived = sent.drain(1..6).collect();
+        converse(&mut tx, &mut rx, Instant(0), arrived);
+        assert_eq!(rx.readable(), data.len());
+    }
+
     /// The answers of `rx` to `segments`, at `now`.
     fn answers(rx: &mut Connection, now: Instant, segments: &[Segment]) -> Vec<Segment> {
         let mut answers = Vec::new();
@@ -2191,6 +2314,22 @@ mod tests {
     }
 
     const LATER: Instant = Instant(1_000_000);
+
+    #[test]
+    fn a_handshake_tells_the_first_round_trip() {
+        let local = "192.0.2.1:1234".parse().unwrap();
+        let remote = "192.0.2.2:5678".parse().unwrap();
+        let mut wire = Vec::new();
+        let config = Config::default();
+        let mut tx = Connection::connect(config, local, remote, Seq(1), 0, Instant(0));
+        tx.output(Instant(0), &mut wire);
+        let syn = segment(wire.pop().unwrap());
+        let mut rx = Connection::accept(config, remote, local, &syn, Seq(10), 0, Instant(0));
+        rx.output(Instant(0), &mut wire);
+        tx.input(LATER, &segment(wire.pop().unwrap()), &mut wire);
+        assert_eq!(tx.srtt, Some(LATER.since(Instant(0))));
+        assert_eq!(tx.flight.min_rtt(), tx.srtt);
+    }
 
     #[test]
     fn what_comes_twice_is_told() {
@@ -2218,5 +2357,216 @@ mod tests {
         rx.output(LATER, &mut answer);
         let answer = answer.into_iter().map(segment).collect();
         assert_eq!(blocks(answer), [block(2, 3)]);
+    }
+
+    #[test]
+    fn a_repeat_that_was_not_needed_teaches_to_wait() {
+        let (mut tx, mut rx) = connected(Config::default());
+        let sent = stream(&mut tx, 5);
+        let mut repeats = Vec::new();
+        for answer in answers(&mut rx, LATER, &sent[1..]) {
+            tx.input(LATER, &answer, &mut repeats);
+        }
+        let repeats: Vec<_> = repeats.into_iter().map(segment).collect();
+        assert_eq!(repeats.len(), 1);
+        assert_eq!(repeats[0].seq(), sent[0].seq());
+        let mut wire = Vec::new();
+        for answer in answers(&mut rx, LATER, &[sent[0].clone(), repeats[0].clone()]) {
+            tx.input(LATER, &answer, &mut wire);
+        }
+        assert_eq!(tx.recovery, None);
+        // The next one that is overtaken does not go out again at once.
+        tx.cwnd = 10 * tx.mss();
+        let data = vec![42; 5 * tx.mss()];
+        tx.write(&data, false);
+        tx.output(LATER, &mut wire);
+        let sent: Vec<_> = wire.drain(..).map(segment).collect();
+        for answer in answers(&mut rx, Instant(2_000_000), &sent[1..]) {
+            tx.input(Instant(2_000_000), &answer, &mut wire);
+        }
+        assert!(wire.is_empty());
+        assert!(tx.deadline() < tx.rto_at);
+        tx.on_timer(tx.deadline().unwrap(), &mut wire);
+        assert_eq!(segment(wire.pop().unwrap()).seq(), sent[0].seq());
+    }
+
+    #[test]
+    fn a_loss_is_found_while_the_window_changes() {
+        let (mut tx, mut rx) = connected(Config::default());
+        let sent = stream(&mut tx, 5);
+        let mut wire = Vec::new();
+        for (index, mut answer) in (0..).zip(answers(&mut rx, LATER, &sent[1..])) {
+            answer.header.window += index;
+            tx.input(LATER, &answer, &mut wire);
+        }
+        assert_eq!(wire.len(), 1);
+        assert_eq!(segment(wire.pop().unwrap()).seq(), sent[0].seq());
+    }
+
+    #[test]
+    fn without_sack_every_loss_of_a_window_is_made_good() {
+        let (mut tx, mut rx) = connected(Config::default());
+        tx.sack = false;
+        rx.sack = false;
+        let length = 10 * tx.mss();
+        let mut sent = stream(&mut tx, 10);
+        let last = sent.split_off(8);
+        sent.remove(4);
+        sent.remove(0);
+        let mut wire = Vec::new();
+        for answer in answers(&mut rx, LATER, &sent) {
+            assert_eq!(answer.header.options.sack_count, 0);
+            tx.input(LATER, &answer, &mut wire);
+        }
+        assert_eq!(wire.len(), 1);
+        for answer in answers(&mut rx, LATER, &last) {
+            tx.input(LATER, &answer, &mut wire);
+        }
+        converse(&mut tx, &mut rx, LATER, wire);
+        assert_eq!(rx.readable(), length);
+        assert_eq!(tx.stats.total_retrans, 2);
+        assert_eq!((tx.recovery, tx.cwnd), (None, tx.ssthresh));
+    }
+
+    #[test]
+    fn a_timeout_sends_all_again_that_did_not_arrive() {
+        let (mut tx, mut rx) = connected(Config::default());
+        let sent = stream(&mut tx, 10);
+        let mut wire = Vec::new();
+        for answer in answers(&mut rx, LATER, &sent[3..5]) {
+            tx.input(LATER, &answer, &mut wire);
+        }
+        assert!(wire.is_empty());
+        let time = tx.rto_at.unwrap();
+        tx.on_timer(time, &mut wire);
+        assert_eq!((wire.len(), tx.cwnd), (1, tx.mss()));
+        assert_eq!(tx.info(time).ca_state, 4);
+        converse(&mut tx, &mut rx, time + Duration::from_millis(1), wire);
+        assert_eq!(rx.readable(), 10 * tx.mss());
+        assert_eq!(tx.stats.total_retrans, 1 + 8);
+        // The last acknowledgment is a delayed one.
+        let mut wire = Vec::new();
+        rx.on_timer(time + Duration::from_secs(1), &mut wire);
+        tx.input(time, &segment(wire.pop().unwrap()), &mut wire);
+        assert_eq!((tx.recovery, tx.loss), (None, false));
+    }
+
+    #[test]
+    fn room_is_announced_when_there_is_some() {
+        let config = Config {
+            send_buffer: 20_000,
+            ..Config::default()
+        };
+        let (mut tx, mut rx) = connected(config);
+        let data = vec![42; 20_000];
+        assert_eq!(tx.write(&data, false), data.len());
+        let mut sent = Vec::new();
+        tx.output(LATER, &mut sent);
+        let sent: Vec<_> = sent.into_iter().map(segment).collect();
+        assert!(sent.len() > 2 && tx.flight.memory() > 0);
+        // Data that is gone while what is left takes more than there is.
+        let answer = &answers(&mut rx, LATER, &sent[..2])[0];
+        let mut wire = Vec::new();
+        tx.config.send_buffer = tx.queued() - 2 * tx.mss();
+        assert_eq!(tx.input(LATER, answer, &mut wire), Events::NONE);
+        assert_eq!(tx.send_space(), 0);
+        let answer = &answers(&mut rx, LATER, &sent[2..4])[0];
+        assert_eq!(tx.input(LATER, answer, &mut wire), Events::WRITABLE);
+        assert!(tx.send_space() > 0);
+    }
+
+    /// `count` times the MSS that `tx` sends at the start of time, however
+    /// small its window is.
+    fn burst(tx: &mut Connection, count: usize) -> Vec<Segment> {
+        tx.cwnd = count * tx.mss();
+        let data = vec![42; count * tx.mss()];
+        assert_eq!(tx.write(&data, false), data.len());
+        let mut sent = Vec::new();
+        tx.output(Instant(0), &mut sent);
+        assert_eq!(sent.len(), count);
+        sent.into_iter().map(segment).collect()
+    }
+
+    #[test]
+    fn a_loss_goes_out_at_once_and_the_rest_as_there_is_room() {
+        let (mut tx, mut rx) = connected(Config::default());
+        let sent = burst(&mut tx, 20);
+        let mut wire = Vec::new();
+        // The first and the third are lost, and most is still on its way.
+        let mut arrived = vec![sent[1].clone()];
+        arrived.extend_from_slice(&sent[3..5]);
+        for answer in answers(&mut rx, LATER, &arrived) {
+            tx.input(LATER, &answer, &mut wire);
+        }
+        assert_eq!(tx.cwnd, 10 * tx.mss());
+        assert!(tx.in_flight() > tx.cwnd);
+        assert_eq!(wire.len(), 1);
+        assert_eq!(segment(wire.pop().unwrap()).seq(), sent[0].seq());
+        for answer in answers(&mut rx, LATER, &sent[5..13]) {
+            tx.input(LATER, &answer, &mut wire);
+        }
+        assert_eq!(segment(wire.swap_remove(0)).seq(), sent[2].seq());
+    }
+
+    #[test]
+    fn the_time_to_wait_begins_when_the_first_goes_out_again() {
+        let (mut tx, mut rx) = connected(Config::default());
+        let sent = stream(&mut tx, 5);
+        let before = tx.rto_at.unwrap();
+        let mut wire = Vec::new();
+        for answer in answers(&mut rx, LATER, &sent[1..]) {
+            tx.input(LATER, &answer, &mut wire);
+        }
+        assert_eq!(wire.len(), 1);
+        assert_eq!(tx.rto_at, Some(before + Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn nothing_goes_out_again_past_the_window() {
+        let (mut tx, mut rx) = connected(Config::default());
+        let sent = stream(&mut tx, 6);
+        let mut answers = answers(&mut rx, LATER, &sent[..5]);
+        // The peer took back most of the room that it had shown.
+        let last = answers.last_mut().unwrap();
+        last.header.window = 1;
+        tx.input(LATER, last, &mut Vec::new());
+        tx.snd_wnd = 100;
+        let mut wire = Vec::new();
+        tx.flight.lose_all();
+        tx.output(LATER, &mut wire);
+        assert_eq!(wire.len(), 1);
+        assert_eq!(segment(wire.pop().unwrap()).len(), 100);
+    }
+
+    #[test]
+    fn records_take_room_from_the_send_buffer() {
+        let (mut tx, _) = connected(Config::default());
+        stream(&mut tx, 10);
+        let records = 10 * 16;
+        let free = tx.config.send_buffer - 10 * tx.mss();
+        assert_eq!(tx.send_space(), free - records);
+    }
+
+    #[test]
+    fn without_sack_what_arrived_past_a_gap_is_counted_once() {
+        let (mut tx, mut rx) = connected(Config::default());
+        tx.sack = false;
+        rx.sack = false;
+        let sent = burst(&mut tx, 12);
+        let mut arrived = sent[1..4].to_vec();
+        arrived.extend_from_slice(&sent[5..9]);
+        let mut wire = Vec::new();
+        for answer in answers(&mut rx, LATER, &arrived) {
+            tx.input(LATER, &answer, &mut wire);
+        }
+        // The first answer says how wide the window is, so it does not count.
+        assert_eq!(tx.dupacks, 6);
+        // The first arrives. Those up to the next gap are no longer past one.
+        let repeat = segment(wire.swap_remove(0));
+        for answer in answers(&mut rx, LATER, &[repeat]) {
+            tx.input(LATER, &answer, &mut wire);
+        }
+        assert_eq!(tx.dupacks, 3);
+        assert_eq!(tx.flight.in_flight() - tx.in_flight(), 3 * tx.mss());
     }
 }

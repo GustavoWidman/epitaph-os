@@ -6,14 +6,18 @@
 //! [`Connection::on_timer`] once [`Connection::deadline`] passes, and
 //! sends the packets it hands to an [`Output`].
 //!
-//! Loss recovery is NewReno (RFC 5681, RFC 6582) with SACK (RFC 2018):
-//! three duplicate acknowledgments, or SACKed data three segments past a
-//! hole, start fast retransmit, and the scoreboard steers retransmissions
-//! to the holes. The retransmission timeout follows RFC 6298 with Linux's
-//! 200 ms floor.
+//! Congestion control is NewReno (RFC 5681). With SACK (RFC 2018), what is
+//! lost is found by when it was sent (RACK, RFC 8985), and duplicate SACKs
+//! (RFC 2883) say when that was wrong because segments overtook each other.
+//! Without it, three duplicate acknowledgments mean a loss (RFC 6582). The
+//! retransmission timeout follows RFC 6298 with Linux's 200 ms floor. There is
+//! no probe for a loss at the very end (TLP), which waits for that timeout.
 
 mod conn;
+mod flight;
 mod paws;
+mod ranges;
+mod records;
 pub mod recv;
 pub mod send;
 pub mod seq;
