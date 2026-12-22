@@ -40,6 +40,9 @@ const TCR_WIDE_TAGS: u64 = 1 << 36;
 /// `TCR_EL1.HA`: the CPU sets the access flag of an entry itself, rather
 /// than fault on an entry without it.
 const TCR_HARDWARE_ACCESS: u64 = 1 << 39;
+/// `TCR_EL1.TBI0`: an address of a program means the same whatever its top byte
+/// is, so a program may keep something there.
+const TCR_IGNORES_TOP: u64 = 1 << 37;
 /// Where a tag goes in `TTBR0_EL1` and in what a TLB instruction takes.
 const TAG_SHIFT: u64 = 48;
 
@@ -248,7 +251,7 @@ impl Paging for Aarch64 {
                 "dsb ish",
                 "isb",
                 in(reg) empty.as_u64(),
-                in(reg) read_tcr() | wide_tags | hardware_access,
+                in(reg) read_tcr() | wide_tags | hardware_access | TCR_IGNORES_TOP,
                 options(nostack, preserves_flags)
             );
         }
