@@ -79,7 +79,12 @@ pub fn execute<S: AsRef<OsStr>>(
         .collect();
     let error = sys::execve(program, arguments, &environment);
     Failure {
-        status: EXEC,
+        // The shell tells a file that is not there from one it cannot run.
+        status: if error.kind() == io::ErrorKind::NotFound {
+            127
+        } else {
+            126
+        },
         problem: format!("run {program}: {error}"),
     }
 }
@@ -215,8 +220,8 @@ fn launch(
     env: &Variables,
     tmp: &OsStr,
 ) -> Result<Exit, Failure> {
-    // A program can itself exit 203. Distinguish that from an exec error
-    // even for commands whose ordinary failures are ignored.
+    // The pipe tells a failure of the interpreter in the child from the
+    // status of a command. It closes when the program starts.
     let (reader, writer) = sys::pipe().step(EXEC, || format!("make exec pipe for {path}"))?;
     let writer = redirect::protect(writer, redirects).step(EXEC, || "move exec pipe".into())?;
     signal::defer()?;
@@ -236,9 +241,8 @@ fn launch(
             sys::exit(1);
         }
         let failure = execute(path, argv, env);
-        let _ = sys::write_all(writer.as_raw_fd(), b"!");
         let _ = writeln!(io::stderr(), "{}", failure.problem);
-        sys::exit(EXEC);
+        sys::exit(failure.status);
     }
     drop(writer);
     // Close the last private descriptor as soon as exec succeeds. The
@@ -260,6 +264,13 @@ fn launch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn statuses_of_programs_that_do_not_run() {
+        let run = |path| execute::<&str>(path, &[path], &BTreeMap::new()).status;
+        assert_eq!(run("/missing/program"), 127);
+        assert_eq!(run("/"), 126);
+    }
 
     #[test]
     fn environment_of_an_ordinary_shell() {

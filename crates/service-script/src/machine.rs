@@ -245,6 +245,10 @@ where
             }
         };
         let result = (self.launch)(mode, &command, &redirects, &mut self.env, &tmp);
+        if result.is_err() && matches!(mode, Mode::Exec | Mode::TryExec) {
+            // Bash has given up its traps when it finds that exec fails.
+            self.trap = None;
+        }
         saved
             .restore()
             .step(EXEC, || "restore descriptors".into())?;
