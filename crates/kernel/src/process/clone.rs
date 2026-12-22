@@ -401,6 +401,12 @@ pub fn clone(frame: &mut TrapFrame, mut args: CloneArgs) -> Result<Pid, Errno> {
     if matches!(process.life(), Life::Exiting(_)) || process.membership().freezing() {
         task.user().expect("a user task").notify();
     }
+    // The caller may not be in user mode again before the child is done, or its
+    // tracer lets it go on. So the child settles what it owes of memory, too, as
+    // that may do nothing but the same.
+    if thread.owes_memory() {
+        task.user().expect("a user task").owe_memory();
+    }
     sched::wake(&task);
     drop(task);
 

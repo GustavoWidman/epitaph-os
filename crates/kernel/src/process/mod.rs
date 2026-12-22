@@ -2001,8 +2001,8 @@ impl Thread {
         self.notify.swap(false, Ordering::AcqRel)
     }
 
-    /// Has the thread, which is the caller, settle with its group's limits on
-    /// memory before it is in user mode again.
+    /// Has the thread, which is the caller or one that has yet to run, settle
+    /// with its group's limits on memory before it is in user mode again.
     pub(crate) fn owe_memory(&self) {
         self.owes_memory.store(true, Ordering::Relaxed);
         self.notify();

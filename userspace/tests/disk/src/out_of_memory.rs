@@ -14,13 +14,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cases::fail;
+use cases::identity::become_user;
+use cases::raw::{call, Sys};
 use disk::written::{must, Rng};
 
 const MIB: usize = 1 << 20;
 const SIGKILL: i32 = 9;
 
 /// How a program takes memory.
-const HOGS: [&str; 3] = ["touch", "threads", "read"];
+const HOGS: [&str; 4] = ["touch", "threads", "read", "vforks"];
 /// How many threads work on files meanwhile.
 const WORKERS: usize = 2;
 /// How many files each of them must have done after a program ended.
@@ -28,6 +30,13 @@ const ROUNDS: usize = 3;
 /// How many programs that work on files, too, are to end before the one that
 /// takes memory.
 const VOLUNTEERS: usize = 3;
+/// How much a user's program leaves, which a chain of children then takes in
+/// the kernel: more than the kernel keeps for itself.
+const LEFT: usize = 12 * MIB;
+const NOBODY: u32 = 65534;
+const CLONE_VM: u64 = 0x100;
+const CLONE_VFORK: u64 = 0x4000;
+const SIGCHLD: u64 = 17;
 
 /// A field of `/proc/meminfo`, in bytes.
 fn meminfo(field: &str) -> usize {
@@ -55,6 +64,26 @@ fn take(total: usize, how: &str) {
     }
 }
 
+/// Takes most of the memory, and has a child that does nothing but the same
+/// as its parent, which waits in `vfork` for it, for as many as a user may
+/// have. The last takes what is left.
+fn take_by_vforks(total: usize) {
+    become_user(NOBODY, NOBODY, &[]);
+    let mut held = Vec::new();
+    while meminfo("MemAvailable") > LEFT {
+        held.push(black_box(vec![1u8; MIB]));
+    }
+    // Each child goes on with the stack of its parent, which never does.
+    let vfork = || call(Sys::clone, [CLONE_VM | CLONE_VFORK | SIGCHLD, 0, 0, 0, 0]);
+    loop {
+        match vfork() {
+            Ok(0) => {}
+            Ok(_) => fail("a child came to its end"),
+            Err(_) => return take(total, "touch"),
+        }
+    }
+}
+
 fn hog(how: &str) -> ! {
     let total = meminfo("MemTotal");
     match how {
@@ -63,6 +92,7 @@ fn hog(how: &str) -> ! {
                 scope.spawn(|| take(total, how));
             }
         }),
+        "vforks" => take_by_vforks(total),
         _ => take(total, how),
     }
     fail("more memory than the machine has")
