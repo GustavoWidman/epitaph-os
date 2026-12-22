@@ -4781,7 +4781,16 @@ impl Inode for Node {
                     Change::Zero => fs.zero(self.ino, offset, len, keep_size, now),
                 };
                 match raw {
-                    Ok(raw) => self.changed(fs, raw, true),
+                    Ok(raw) => {
+                        self.changed(fs, raw, true);
+                        // The holes have their blocks, those of pages that
+                        // waited for some too: nobody is to see them taken
+                        // and promised at once.
+                        self.shared.unreserve(reserved);
+                        if change != Change::Punch {
+                            self.forget_delayed(blocks.clone());
+                        }
+                    }
                     Err(err) => {
                         // Some holes may have their blocks.
                         self.shared.refresh(fs, self.ino);
@@ -4790,7 +4799,9 @@ impl Inode for Node {
                 }
                 Ok(())
             });
-            self.shared.unreserve(reserved);
+            if changed.is_err() {
+                self.shared.unreserve(reserved);
+            }
             changed?;
             self.zero_range(zeroed.start, zeroed.end)?;
             if change != Change::Fill && !full_blocks.is_empty() {
@@ -4805,10 +4816,6 @@ impl Inode for Node {
             }
             if !keep_size {
                 self.size.fetch_max(end, Ordering::AcqRel);
-            }
-            // Pages waiting for blocks in the range have them now.
-            if change != Change::Punch {
-                self.forget_delayed(blocks);
             }
         }
         self.shared.after_change();
