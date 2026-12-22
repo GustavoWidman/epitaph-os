@@ -16,7 +16,7 @@ use vfs::Dev;
 
 use crate::{
     block::BlockDevice,
-    dev,
+    dev, dmi,
     netdev::netlink::uevent,
     pci::Function,
     percpu, sched,
@@ -93,6 +93,8 @@ pub enum What {
     Node(&'static dev::Node),
     Processor(usize),
     Memory,
+    /// The machine itself, as its firmware describes it.
+    Machine,
 }
 
 /// What a device is found under besides its place: those that are reached
@@ -106,9 +108,10 @@ pub enum Subsystem {
 impl Subsystem {
     pub const BUSES: [&'static str; 7] =
         ["cpu", "node", "pci", "platform", "scsi", "usb", "virtio"];
-    pub const CLASSES: [&'static str; 12] = [
+    pub const CLASSES: [&'static str; 13] = [
         "ata_port",
         "block",
+        "dmi",
         "hwmon",
         "input",
         "mem",
@@ -160,6 +163,7 @@ impl What {
             What::Node(node) => Class(node.class),
             What::Processor(_) => Bus("cpu"),
             What::Memory => Bus("node"),
+            What::Machine => Class("dmi"),
         })
     }
 }
@@ -281,6 +285,7 @@ impl Device {
             }
             What::Virtio(id) => format!("virtio:d{id:08X}v{:08X}", crate::virtio_pci::VENDOR),
             What::Platform { modalias } => (*modalias).to_owned(),
+            What::Machine => return dmi::modalias(),
             What::Optical(_) => "scsi:t-0x05".to_owned(),
             What::ScsiUnit(_) => "scsi:t-0x00".to_owned(),
             _ => return None,
@@ -424,6 +429,9 @@ fn add_fixed() {
         add(None, format!("cpu{cpu}"), What::Processor(cpu)).bind("processor");
     }
     add(None, "node0", What::Memory);
+    if dmi::is_there() {
+        add(None, "id", What::Machine);
+    }
     let modalias = NAMES.modalias;
     let port = add(None, NAMES.port, What::Platform { modalias });
     port.bind(NAMES.driver);

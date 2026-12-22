@@ -34,6 +34,8 @@ pub enum Read<T: 'static> {
     Private(fn(&T) -> Result<String>),
     /// Bytes that are no text, and how many there are.
     Bytes(fn(&T) -> Vec<u8>, fn(&T) -> u64),
+    /// The same for root alone.
+    PrivateBytes(fn(&T) -> Vec<u8>, fn(&T) -> u64),
     /// Nothing: it only takes writes.
     Never,
 }
@@ -81,6 +83,8 @@ impl<T> File<T> {
         match (&self.read, self.write) {
             (Read::Never, _) => 0o200,
             (Read::Private(_), _) => 0o600,
+            (Read::PrivateBytes(..), None) => 0o400,
+            (Read::PrivateBytes(..), Some(_)) => 0o600,
             (_, Some(_)) => 0o644,
             (_, None) => 0o444,
         }
@@ -108,7 +112,7 @@ impl<T> Files for Table<'_, T> {
     fn list(&self, emit: &mut dyn FnMut(&str, u32, u64)) {
         for file in self.files {
             let size = match file.read {
-                Read::Bytes(_, size) => size(self.of),
+                Read::Bytes(_, size) | Read::PrivateBytes(_, size) => size(self.of),
                 _ => PAGE,
             };
             emit(file.name, file.perm(), size);
@@ -119,7 +123,7 @@ impl<T> Files for Table<'_, T> {
         Some(match self.find(name)?.read {
             Read::Fixed(text) => Ok(text.into()),
             Read::Text(read) | Read::Private(read) => read(self.of).map(String::into_bytes),
-            Read::Bytes(read, _) => Ok(read(self.of)),
+            Read::Bytes(read, _) | Read::PrivateBytes(read, _) => Ok(read(self.of)),
             Read::Never => Err(Errno::EIO),
         })
     }

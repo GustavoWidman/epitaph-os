@@ -17,7 +17,7 @@ use super::{
 };
 use crate::{
     device::{Device, Subsystem, What},
-    mm,
+    dmi, mm,
     pci::Function,
     percpu::{self, CpuSet},
     process::cred,
@@ -295,6 +295,7 @@ pub fn with_files<R>(device: &Device, then: impl FnOnce(&[&dyn Files]) -> R) -> 
             with(&of("topology", TOPOLOGY, cpu), &of("", online, &()))
         }
         What::Memory => with(&of("", MEMORY, &()), &none),
+        What::Machine => with(&dmi::Identity, &none),
         _ => with(&none, &none),
     }
 }

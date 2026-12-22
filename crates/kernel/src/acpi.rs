@@ -399,20 +399,20 @@ fn table(address: u64, signature: &'static [u8; 4]) -> Result<Bytes, AcpiError> 
 
 /// A firmware structure in the direct map, read without alignment.
 #[derive(Clone, Copy)]
-struct Bytes {
+pub(crate) struct Bytes {
     base: u64,
     len: usize,
 }
 
 impl Bytes {
-    fn at(phys: u64, len: usize) -> Self {
+    pub(crate) fn at(phys: u64, len: usize) -> Self {
         Self {
             base: PhysAddr::new(phys).to_virt().as_u64(),
             len,
         }
     }
 
-    fn slice(self, offset: usize, len: usize) -> &'static [u8] {
+    pub(crate) fn slice(self, offset: usize, len: usize) -> &'static [u8] {
         assert!(offset + len <= self.len);
         unsafe { core::slice::from_raw_parts((self.base + offset as u64) as *const u8, len) }
     }

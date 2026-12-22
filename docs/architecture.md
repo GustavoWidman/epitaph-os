@@ -1101,6 +1101,12 @@ The `dbus` crate works on bytes in memory. Its client and server take chunks of 
 
 Both architectures discover hardware through ACPI, which OVMF and AAVMF provide. The loader passes the RSDP address. The MADT lists the CPUs: enabled or online-capable local APIC and x2APIC entries on `x86_64`, GIC CPU interface entries with their MPIDR on `aarch64`. `x86_64` uses the local APIC timer, the I/O APIC, and a 16550 UART, without which it boots too. `aarch64` uses GICv3, the generic timer, and a PL011 UART. The MCFG lists the PCI ECAM windows, and on `aarch64` the MADT also names the GIC ITS that translates message-signalled interrupts, or the GICv2m frame that takes them.
 
+### What machine it is
+
+The firmware describes the machine in its SMBIOS table: the maker, the model, the serial numbers and the version of the firmware itself. The loader copies the table, `dmi` keeps the copy and the `smbios` crate reads it. `/sys/class/dmi/id` has a file for each thing the table tells, with those that tell one machine from another of its kind for root alone, and a `modalias` by which udev's hardware database knows the machine. `/sys/firmware/dmi/tables` has the entry point and the table as they are. Without a table there is neither.
+
+Programs also learn from it that they run in a virtual machine. On `aarch64` systemd has no other sign of that here, and on what it takes for real hardware it holds a power-off back until 15 seconds after the boot, so that a person can read the screen.
+
 ### Devices as programs see them
 
 `device` keeps a list of what the machine has: PCI functions, the virtio devices, SCSI hosts and NVMe controllers on them, disks and their partitions, the serial port, CPUs, the memory node, and the character devices that exist only as nodes in `/dev`. Each entry knows the one it is on, its subsystem, the driver that has it, its number and node, and where it is: `/devices/pci0000:00/0000:00:02.0/virtio1/block/vda`. Drivers add to the list as they find things at boot. Loop disks and partitions can join and leave it later, with the same events that announce the devices at boot. Network interfaces, which come and go, are not in it: an interface of a card knows the card's entry, and every other is under `/devices/virtual/net`.

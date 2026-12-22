@@ -19,6 +19,7 @@ pub mod dev;
 pub mod device;
 pub mod display;
 pub mod dma;
+pub mod dmi;
 pub mod epoll;
 pub mod eventfd;
 pub mod exception;
@@ -120,6 +121,7 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
         );
     }
     display::init(boot_info);
+    dmi::init(boot_info);
 
     let stats = mm::stats();
     kprintln!(
