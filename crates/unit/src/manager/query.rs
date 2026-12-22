@@ -2,7 +2,7 @@
 
 use dbus::Value;
 
-use super::bus::{Inputs, Property, View};
+use super::bus::{Inputs, Property, Wanted};
 use super::service::Phase;
 use super::{Active, Manager, Pid, State, UnitId};
 use crate::config::exec::Stream;
@@ -202,19 +202,13 @@ impl<F: Files> Manager<F> {
         self.loader.host().zones.local()
     }
 
-    /// The properties of `systemctl show`, in the order it prints them.
+    /// What `systemctl show` prints of a unit before the supervisor's
+    /// measurements.
     pub fn properties(&self, unit: UnitId) -> Vec<(&'static str, String)> {
-        self.show_properties(unit)
+        self.show_properties(unit, &Inputs::default(), Wanted::All)
             .iter()
             .map(|property| property.text(self.zone()))
             .collect()
-    }
-
-    pub(crate) fn show_properties(&self, unit: UnitId) -> Vec<Property> {
-        let mut all = self.unit_properties(unit, View::Show);
-        self.type_properties(unit, View::Show, &Inputs::default(), None, &mut all);
-        all.sort_unstable_by_key(|p| p.name);
-        all
     }
 }
 
@@ -228,6 +222,11 @@ impl Property {
             Value::I32(n) => n.to_string(),
             Value::U32(n) => n.to_string(),
             Value::U64(n) => match name {
+                "CPUUsageNSec" | "MemoryCurrent" | "MemoryPeak" | "TasksCurrent"
+                    if *n == INFINITY =>
+                {
+                    "[not set]".into()
+                }
                 "ManagedOOMMemoryPressureDurationUSec" if *n == INFINITY => "[not set]".into(),
                 "RestartUSec"
                 | "TimeoutStartUSec"
@@ -285,6 +284,7 @@ fn unexpected_property_shapes_still_have_text() {
     ] {
         let property = Property {
             name: "Other",
+            kind: "",
             value,
         };
         assert!(!property.text(&Zone::utc()).1.is_empty());

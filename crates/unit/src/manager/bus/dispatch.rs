@@ -13,7 +13,7 @@ use super::introspect::{
 use super::path::{self, job_path, parse_job_path, parse_unit_path, unit_path};
 use super::properties::string;
 use super::transient::strings;
-use super::{Error, Inputs, Object, Property, Settings, Transient};
+use super::{Error, Inputs, Object, Property, Settings, Transient, Wanted};
 use crate::config::JobMode;
 use crate::load::Files;
 use crate::manager::{
@@ -499,12 +499,12 @@ impl<F: Files> Manager<F> {
         caller: &Caller<'_, F>,
         args: &[Value],
     ) -> Result<Value, Failure> {
-        let key = match args {
-            [Str(_), Str(key)] => Some(key.as_str()),
-            _ => None,
+        let wanted = match args {
+            [Str(_), Str(key)] => Wanted::Named(std::slice::from_ref(key)),
+            _ => Wanted::All,
         };
         let measures = match object {
-            Object::Unit(id) if key.is_none_or(Property::measured) => {
+            Object::Unit(id) if Property::measured(wanted) => {
                 Some((caller.measure)(self.name_of(id)))
             }
             _ => None,
@@ -515,7 +515,7 @@ impl<F: Files> Manager<F> {
             stored: measures.as_ref().map(|(_, stored)| *stored),
         };
         let properties = |name: &str| {
-            self.bus_properties(object, name, &inputs, key)
+            self.bus_properties(object, name, &inputs, wanted)
                 .map_err(|error| (error, "Unknown property interface.".into()))
         };
         match args {
@@ -524,10 +524,10 @@ impl<F: Files> Manager<F> {
                 .map(string)
                 .map_err(|e| (e, "Unknown object.".into())),
             [Str(i)] => Ok(dictionary(properties(i)?)),
-            [Str(i), Str(key)] => {
+            [Str(i), Str(_)] => {
                 let p = properties(i)?
                     .into_iter()
-                    .find(|p| p.name == key)
+                    .next()
                     .ok_or_else(|| (Error::UnknownProperty, "Unknown property.".into()))?;
                 Ok(Variant(Box::new(p.value)))
             }
@@ -670,25 +670,9 @@ impl<F: Files> Manager<F> {
                 [specific(name.kind()), UNIT]
                     .into_iter()
                     .map(|interface| {
-                        // A final change can precede UnitRemoved in this
-                        // same batch, after the name left the lookup table.
-                        let all = if interface == UNIT {
-                            self.unit_properties(*id, super::View::Bus)
-                        } else {
-                            let mut all = Vec::new();
-                            self.type_properties(
-                                *id,
-                                super::View::Bus,
-                                &Inputs::default(),
-                                None,
-                                &mut all,
-                            );
-                            all
-                        };
-                        let changed = all.into_iter().filter(|p| emits_change(interface, p.name));
                         Message::signal(1, &path, PROPERTIES, "PropertiesChanged").body(vec![
                             string(interface),
-                            dictionary(changed),
+                            dictionary(self.changes(*id, interface)),
                             Array("s".into(), vec![]),
                         ])
                     })
@@ -696,29 +680,5 @@ impl<F: Files> Manager<F> {
             }
             _ => vec![],
         }
-    }
-}
-
-fn emits_change(interface: &str, name: &str) -> bool {
-    match name {
-        "ActiveState"
-        | "SubState"
-        | "LoadState"
-        | "ConditionResult"
-        | "Job"
-        | "InvocationID"
-        | "MainPID"
-        | "ControlPID"
-        | "StatusText"
-        | "Result"
-        | "NRestarts"
-        | "LastTriggerUSec"
-        | "LastTriggerUSecMonotonic"
-        | "NextElapseUSecMonotonic"
-        | "NextElapseUSecRealtime"
-        | "What"
-        | "Options" => true,
-        "Type" => interface == "org.freedesktop.systemd1.Mount",
-        _ => name.starts_with("ExecMain") || name.contains("Timestamp"),
     }
 }

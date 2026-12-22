@@ -163,7 +163,7 @@ fn signature(name: &str) -> &'static str {
         | "NConnections"
         | "NRefused"
         | "ManagedOOMMemoryPressureLimit" => "u",
-        "KillSignal" | "ExecMainCode" | "ExecMainStatus" => "i",
+        "KillSignal" | "ExecMainCode" | "ExecMainStatus" | "Priority" => "i",
         "CPUWeight"
         | "MemoryHigh"
         | "MemoryMax"
@@ -1109,6 +1109,67 @@ mod calls {
             assert!(doc.descendants().any(|node| node.has_tag_name("property")
                 && node.attribute("name") == Some(property)
                 && node.attribute("type") == Some(signature)));
+        }
+    }
+
+    #[test]
+    fn introspection_lists_what_get_all_returns() {
+        let none = "[Unit]\nDefaultDependencies=no\n";
+        let mut world = World::new(&[
+            ("a.service", &format!("{none}[Service]\nExecStart=/daemon")),
+            ("a.socket", &format!("{none}[Socket]\nListenStream=/run/a")),
+            ("a.timer", &format!("{none}[Timer]\nOnActiveSec=3s")),
+            ("a.slice", none),
+            ("srv.mount", &format!("{none}[Mount]\nWhat=/dev/vdb")),
+            ("dev-vdc.swap", &format!("{none}[Swap]\nWhat=/dev/vdc")),
+        ]);
+        let unit =
+            |name: &str| format!("/org/freedesktop/systemd1/unit/{}", bus_label_escape(name));
+        let mut paths = vec![ROOT.to_string()];
+        for name in [
+            "a.service",
+            "a.socket",
+            "a.timer",
+            "a.slice",
+            "srv.mount",
+            "dev-vdc.swap",
+        ] {
+            world.start(name);
+            paths.push(unit(name));
+        }
+        for path in &paths {
+            let call = Message::method_call(5, path, "Introspect")
+                .interface("org.freedesktop.DBus.Introspectable");
+            let reply = answer(&mut world, call);
+            let [Value::String(xml)] = reply.body.as_slice() else {
+                panic!()
+            };
+            let doc = roxmltree::Document::parse(xml).unwrap();
+            for interface in doc.descendants().filter(|n| n.has_tag_name("interface")) {
+                let described: BTreeMap<_, _> = interface
+                    .children()
+                    .filter(|node| node.has_tag_name("property"))
+                    .map(|node| {
+                        (
+                            node.attribute("name").unwrap(),
+                            node.attribute("type").unwrap(),
+                        )
+                    })
+                    .collect();
+                if described.is_empty() {
+                    continue;
+                }
+                let name = interface.attribute("name").unwrap();
+                let all = Message::method_call(6, path, "GetAll")
+                    .interface(PROPERTIES)
+                    .body(vec![string(name)]);
+                let reply = answer(&mut world, all);
+                let returned: BTreeMap<_, _> = dict(&reply.body[0])
+                    .into_keys()
+                    .map(|name| (name, signature(name)))
+                    .collect();
+                assert_eq!(described, returned, "{path} {name}");
+            }
         }
     }
 

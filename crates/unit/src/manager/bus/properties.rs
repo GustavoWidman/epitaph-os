@@ -1,5 +1,9 @@
-//! Properties of the manager and of a loaded unit. The type interface
-//! shares its cgroup properties with the other types that have a group.
+//! Properties of the manager and of a loaded unit.
+//!
+//! Each interface is a list of tables whose rows say a property's name, its
+//! type and how to read it. `Get`, `GetAll`, introspection, the change signals
+//! and `systemctl show` all go through [`Reader`], so none of them can know a
+//! property that another does not. Nothing is worked out before it is asked for.
 
 use dbus::Value::{Bool, Struct, I32, U16, U32, U64};
 use dbus::{Signature, Value};
@@ -8,10 +12,17 @@ use super::introspect::{specific, JOB, MANAGER, UNIT};
 use super::path::{job_path, unit_path};
 use super::Error;
 use crate::config::networks::BindRule;
-use crate::config::socket::Listen;
-use crate::config::{Body, Dep, Load, Unit};
+use crate::config::service::{Kill, Service, DEFAULT_TIMEOUT};
+use crate::config::socket::{Listen, Socket};
+use crate::config::{Body, Dep, Load, Mount, ScopeConfig, Swap, Unit};
 use crate::load::Files;
-use crate::manager::{Active, Clock, Entry, JobId, JobState, Manager, State, UnitId};
+use crate::manager::job::Job;
+use crate::manager::mount::MountState;
+use crate::manager::scope::ScopeState;
+use crate::manager::service::ServiceState;
+use crate::manager::socket::SocketState;
+use crate::manager::trigger::TimerState;
+use crate::manager::{Active, Clock, JobId, JobState, Manager, State, UnitId};
 use crate::name::Kind;
 use crate::systemctl::Usage;
 use crate::value::{Exit, INFINITY};
@@ -24,8 +35,8 @@ pub enum Object {
     Job(JobId),
 }
 
-/// The local tools print a subset of the bus properties and a few
-/// additional diagnostics. Both views keep the same types until printing.
+/// The local tools print the bus properties and a few additional diagnostics.
+/// Both views keep the same types until printing.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum View {
     Bus,
@@ -44,35 +55,122 @@ pub struct Inputs<'a> {
 #[derive(Debug, PartialEq)]
 pub struct Property {
     pub name: &'static str,
+    /// The type its table gives it.
+    pub(in crate::manager) kind: &'static str,
     pub value: Value,
 }
 
 impl Property {
-    /// Only these values come from the supervisor's measurement callback.
-    pub(super) fn measured(key: &str) -> bool {
-        key == Self::stored(0).name
-            || Usage::default()
-                .properties()
-                .iter()
-                .any(|(name, _)| *name == key)
+    /// Whether one of them is from the supervisor's measurement callback.
+    pub(crate) fn measured(wanted: Wanted<'_>) -> bool {
+        USAGE.iter().any(|row| wanted.names(row.name))
+            || STORED.iter().any(|row| wanted.names(row.name))
     }
 
-    pub(crate) fn stored(count: usize) -> Property {
-        property("NFileDescriptorStore", U32(count as u32))
-    }
-
-    /// Even an empty array carries its element type in the value.
+    /// The type of the value. Even an empty array carries that of its elements.
     pub fn signature(&self) -> Signature {
         Signature::of(std::slice::from_ref(&self.value)).expect("valid property type")
     }
 }
 
-fn property(name: &'static str, value: Value) -> Property {
-    Property { name, value }
+/// Which properties a caller asks for.
+#[derive(Clone, Copy)]
+pub(crate) enum Wanted<'a> {
+    All,
+    Named(&'a [String]),
+    /// Those that `PropertiesChanged` carries.
+    Changing,
+}
+
+impl Wanted<'_> {
+    pub fn names(self, name: &str) -> bool {
+        match self {
+            Wanted::Named(names) => names.iter().any(|wanted| wanted == name),
+            Wanted::All | Wanted::Changing => true,
+        }
+    }
+}
+
+/// A property that is read from an `A` and a `B`, such as a unit's settings
+/// and its state.
+struct Row<A: 'static, B: 'static = ()> {
+    name: &'static str,
+    kind: &'static str,
+    /// `PropertiesChanged` carries it.
+    changes: bool,
+    read: fn(&A, &B) -> Value,
+}
+
+type Table<A, B = ()> = &'static [Row<A, B>];
+
+const fn row<A, B>(name: &'static str, kind: &'static str, read: fn(&A, &B) -> Value) -> Row<A, B> {
+    Row {
+        name,
+        kind,
+        changes: false,
+        read,
+    }
+}
+
+/// A row for what changes while a unit runs.
+const fn live<A, B>(
+    name: &'static str,
+    kind: &'static str,
+    read: fn(&A, &B) -> Value,
+) -> Row<A, B> {
+    Row {
+        name,
+        kind,
+        changes: true,
+        read,
+    }
+}
+
+/// Collects what is wanted from the tables of an object.
+struct Reader<'a> {
+    wanted: Wanted<'a>,
+    found: Vec<Property>,
+}
+
+impl<'a> Reader<'a> {
+    fn new(wanted: Wanted<'a>) -> Self {
+        Reader {
+            wanted,
+            found: Vec::new(),
+        }
+    }
+
+    fn read<A, B>(&mut self, table: Table<A, B>, a: &A, b: &B) {
+        for row in table {
+            let wanted = match self.wanted {
+                Wanted::Changing => row.changes,
+                wanted => wanted.names(row.name),
+            };
+            if wanted {
+                let property = Property {
+                    name: row.name,
+                    kind: row.kind,
+                    value: (row.read)(a, b),
+                };
+                debug_assert_eq!(property.signature().as_str(), row.kind, "{}", row.name);
+                self.found.push(property);
+            }
+        }
+    }
 }
 
 pub(super) fn string(value: impl Into<String>) -> Value {
     Value::String(value.into())
+}
+
+/// The empty string stands for what is not set.
+fn optional(value: Option<&str>) -> Value {
+    string(value.unwrap_or_default())
+}
+
+/// The number 0 stands for no process.
+fn process(pid: Option<crate::manager::Pid>) -> Value {
+    U32(pid.unwrap_or(0) as u32)
 }
 
 fn strings(values: impl IntoIterator<Item = impl Into<String>>) -> Value {
@@ -92,6 +190,13 @@ fn bind_rules(rules: &[BindRule]) -> Value {
     Value::Array("(iiqq)".into(), rules.iter().rev().map(fields).collect())
 }
 
+fn has_cgroup(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Service | Kind::Scope | Kind::Socket | Kind::Slice | Kind::Mount | Kind::Swap
+    )
+}
+
 impl<F: Files> Manager<F> {
     /// The entries of Properties.GetAll before wrapping each value in a
     /// variant. An empty interface selects all interfaces of the object.
@@ -101,526 +206,609 @@ impl<F: Files> Manager<F> {
         interface: &str,
         inputs: &Inputs<'_>,
     ) -> Result<Vec<Property>, Error> {
-        self.bus_properties(object, interface, inputs, None)
+        self.bus_properties(object, interface, inputs, Wanted::All)
     }
 
-    /// Get can stop at the first group containing the requested property.
-    /// GetAll, introspection and the local tools need every group.
     pub(super) fn bus_properties(
         &self,
         object: Object,
         interface: &str,
         inputs: &Inputs<'_>,
-        key: Option<&str>,
+        wanted: Wanted<'_>,
     ) -> Result<Vec<Property>, Error> {
-        let unit = match object {
+        let known = |own: &[&str]| match interface.is_empty() || own.contains(&interface) {
+            true => Ok(()),
+            false => Err(Error::UnknownInterface),
+        };
+        let mut reader = Reader::new(wanted);
+        match object {
             Object::Manager => {
-                return match interface {
-                    "" | MANAGER => Ok(self.manager_properties(inputs)),
-                    _ => Err(Error::UnknownInterface),
+                known(&[MANAGER])?;
+                reader.read(Self::SUMMARY, self, &());
+                reader.read(Self::MANAGER, self, &());
+                if let Some(environment) = inputs.environment {
+                    reader.read(Self::ENVIRONMENT, self, environment);
                 }
             }
             Object::Job(id) => {
                 let job = self.jobs.get(&id).ok_or(Error::UnknownObject)?;
-                if !matches!(interface, "" | JOB) {
-                    return Err(Error::UnknownInterface);
-                }
-                let name = self.name_of(job.unit);
-                return Ok(vec![
-                    property("Id", U32(id)),
-                    property(
-                        "Unit",
-                        Value::Struct(vec![string(name.as_str()), unit_path(name)]),
-                    ),
-                    property("JobType", string(job.kind.as_str())),
-                    property("State", string(job.state.as_str())),
-                ]);
+                known(&[JOB])?;
+                reader.read(Self::JOB, self, &id);
+                reader.read(JOB_STATE, job, &());
             }
-            Object::Unit(unit) => unit,
-        };
-        let entry = self.units.get(unit).ok_or(Error::UnknownObject)?;
-        // An accepted connection's service loses its names when it ends.
-        if self.find(&entry.unit.name) != Some(unit) {
-            return Err(Error::UnknownObject);
+            Object::Unit(unit) => {
+                let entry = self.units.get(unit).ok_or(Error::UnknownObject)?;
+                // An accepted connection's service loses its names when it ends.
+                if self.find(&entry.unit.name) != Some(unit) {
+                    return Err(Error::UnknownObject);
+                }
+                let specific = specific(entry.unit.name.kind());
+                known(&[UNIT, specific])?;
+                if interface != specific {
+                    reader.read(Self::UNIT, self, &unit);
+                }
+                if interface != UNIT {
+                    self.read_specific(unit, View::Bus, &mut reader);
+                    self.read_measured(unit, inputs, &mut reader);
+                }
+            }
         }
-        let specific = specific(entry.unit.name.kind());
-        let mut all = match interface {
-            "" | UNIT => self.unit_properties(unit, View::Bus),
-            name if name == specific => Vec::new(),
-            _ => return Err(Error::UnknownInterface),
-        };
-        if interface.is_empty() || interface == specific {
-            self.type_properties(unit, View::Bus, inputs, key, &mut all);
-        }
-        Ok(all)
+        Ok(reader.found)
     }
 
-    pub(in crate::manager) fn type_properties(
+    /// What `PropertiesChanged` says of one interface of a unit. The final
+    /// change can come after the unit's name left the lookup table.
+    pub(super) fn changes(&self, unit: UnitId, interface: &str) -> Vec<Property> {
+        let mut reader = Reader::new(Wanted::Changing);
+        match interface {
+            UNIT => reader.read(Self::UNIT, self, &unit),
+            _ => self.read_specific(unit, View::Bus, &mut reader),
+        }
+        reader.found
+    }
+
+    /// Every property of a unit and what only the local tools print, by name,
+    /// and then the measurements.
+    pub(crate) fn show_properties(
         &self,
         unit: UnitId,
-        view: View,
         inputs: &Inputs<'_>,
-        key: Option<&str>,
-        all: &mut Vec<Property>,
-    ) {
+        wanted: Wanted<'_>,
+    ) -> Vec<Property> {
+        let mut reader = Reader::new(wanted);
+        reader.read(Self::UNIT, self, &unit);
+        reader.read(Self::DIAGNOSTICS, self, &unit);
+        self.read_specific(unit, View::Show, &mut reader);
+        reader.found.sort_unstable_by_key(|property| property.name);
+        self.read_measured(unit, inputs, &mut reader);
+        reader.found
+    }
+
+    /// Reads the tables of the interface that the unit's type has. It shares
+    /// those of its cgroup with the other types that have one.
+    fn read_specific(&self, unit: UnitId, view: View, reader: &mut Reader<'_>) {
         let entry = &self.units[unit];
         let kind = entry.unit.name.kind();
-        match kind {
-            Kind::Service => service(entry, view, all),
-            Kind::Scope => {
-                if let (Body::Scope(config), State::Scope(state)) = (&entry.unit.body, &entry.state)
-                {
-                    all.extend([
-                        property("Result", string(state.outcome.as_str())),
-                        property("KillMode", string(config.kill.mode.as_str())),
-                        property("KillSignal", I32(config.kill.signal)),
-                        property("SendSIGHUP", Bool(config.kill.send_sighup)),
-                        property("TimeoutStopUSec", U64(config.stop_timeout)),
-                        property("RuntimeMaxUSec", U64(config.runtime_max)),
-                    ]);
-                }
+        match (&entry.unit.body, &entry.state) {
+            (Body::Service(service), State::Service(state)) => {
+                reader.read(SERVICE, service, state);
+                reader.read(KILL, &service.kill, &());
             }
-            Kind::Socket => socket(entry, view, all),
-            Kind::Timer => timer(entry, view, self.clock, all),
-            Kind::Mount => mount(entry, all),
-            Kind::Swap => {
-                if let (Body::Swap(swap), State::Mount(state)) = (&entry.unit.body, &entry.state) {
-                    all.extend([
-                        property("What", string(&swap.what)),
-                        property(
-                            "Priority",
-                            I32(state.priority.or(swap.priority).unwrap_or(-1)),
-                        ),
-                        property("Options", string(&swap.options)),
-                        property(
-                            "TimeoutUSec",
-                            U64(swap
-                                .timeout
-                                .unwrap_or(crate::config::service::DEFAULT_TIMEOUT)),
-                        ),
-                        property("ControlPID", U32(state.control.unwrap_or(0) as u32)),
-                        property("Result", string(state.outcome.as_str())),
-                    ]);
-                }
+            (Body::Scope(scope), State::Scope(state)) => {
+                reader.read(SCOPE, scope, state);
+                reader.read(KILL, &scope.kill, &());
             }
+            (Body::Socket(socket), State::Socket(state)) => {
+                reader.read(ADDRESSES, &socket.listen, &());
+                reader.read(SOCKET, socket, state);
+            }
+            // One the manager provides has no addresses of its own, and
+            // `list-sockets` asks for them of every socket.
+            _ if kind == Kind::Socket => reader.read(ADDRESSES, &Vec::new(), &()),
+            (_, State::Timer(state)) => match view {
+                View::Bus => reader.read(TIMER, state, &()),
+                View::Show => reader.read(TIMER_SHOWN, state, &self.clock),
+            },
+            (Body::Mount(mount), State::Mount(state)) => reader.read(MOUNT, mount, state),
+            (Body::Swap(swap), State::Mount(state)) => reader.read(SWAP, swap, state),
             _ => {}
         }
-        if key.is_some_and(|key| all.iter().any(|p| p.name == key)) {
-            return;
+        if has_cgroup(kind) {
+            reader.read(CGROUP, &entry.unit, &());
         }
-        if matches!(
-            kind,
-            Kind::Service | Kind::Scope | Kind::Socket | Kind::Slice
-        ) || (matches!(kind, Kind::Mount | Kind::Swap) && view == View::Bus)
-        {
-            cgroup(&entry.unit, view, all);
-            if let (Kind::Service, Some(count)) = (kind, inputs.stored) {
-                all.push(Property::stored(count));
-            }
-            if let Some(usage) = inputs.usage {
-                all.extend(
-                    usage
-                        .properties()
-                        .into_iter()
-                        .filter_map(|(name, value)| Some(property(name, value?))),
-                );
-            }
+        if matches!(kind, Kind::Service | Kind::Scope) {
+            reader.read(OOM_POLICY, &entry.unit, &());
         }
     }
 
-    pub(crate) fn summary(&self, view: View) -> [Property; 4] {
-        // Count canonical entries without copying and sorting the unit list.
-        let loaded = |&id: &UnitId| self.find(self.name_of(id)) == Some(id);
-        let units = || self.units.iter().map(|(id, _)| id);
-        // systemctl counts loaded units. The bus counts aliases too.
-        let names = match view {
-            View::Bus => self.names.len(),
-            View::Show => units().filter(loaded).count(),
-        };
-        let failed = units()
-            .filter(|&id| self.active(id) == Active::Failed)
-            .filter(loaded)
-            .count();
-        [
-            property("SystemState", string(self.system_state())),
-            property("NFailedUnits", U32(failed as u32)),
-            property("NNames", U32(names as u32)),
-            property("NJobs", U32(self.jobs.len() as u32)),
-        ]
+    /// What the supervisor measured of a unit whose type has a cgroup.
+    fn read_measured(&self, unit: UnitId, inputs: &Inputs<'_>, reader: &mut Reader<'_>) {
+        let kind = self.name_of(unit).kind();
+        if let (Kind::Service, Some(count)) = (kind, inputs.stored) {
+            reader.read(STORED, &count, &());
+        }
+        if let (true, Some(usage)) = (has_cgroup(kind), inputs.usage) {
+            reader.read(USAGE, usage, &());
+        }
     }
 
-    fn manager_properties(&self, inputs: &Inputs<'_>) -> Vec<Property> {
-        let mut all = Vec::from(self.summary(View::Bus));
-        all.extend([
-            // The systemd interface version, independent of the kernel release.
-            property("Version", string("262")),
-            property("Architecture", string(&self.loader.host().architecture)),
-            // The manager reports its cgroup prefix without the trailing slash.
-            property("ControlGroup", string("")),
-            property("DefaultStandardOutput", string("journal")),
-            property("UserspaceTimestamp", U64(self.startup.realtime)),
-            property("UserspaceTimestampMonotonic", U64(self.startup.monotonic)),
-        ]);
-        if let Some(env) = inputs.environment {
-            all.push(property(
-                "Environment",
-                strings(
-                    self.service_environment(env)
-                        .iter()
-                        .map(|(key, value)| format!("{key}={value}")),
-                ),
-            ));
-        }
-        all
+    /// The manager's state as `systemctl show` prints it. It counts loaded
+    /// units, where the bus counts their aliases too.
+    pub(crate) fn summary(&self) -> Vec<Property> {
+        let mut reader = Reader::new(Wanted::All);
+        reader.read(Self::SUMMARY, self, &());
+        let loaded = self.canonical().count();
+        reader.read(LOADED, &loaded, &());
+        reader.found
     }
 
-    pub(in crate::manager) fn unit_properties(&self, unit: UnitId, view: View) -> Vec<Property> {
-        let entry = &self.units[unit];
-        let config = &entry.unit;
-        let names = std::iter::once(&config.name).chain(&config.aliases);
-        let job = match entry.job {
-            Some(id) => Value::Struct(vec![U32(id), job_path(id)]),
-            None => Value::Struct(vec![U32(0), Value::ObjectPath("/".into())]),
-        };
-        let invocation = match u128::from_str_radix(&entry.invocation, 16) {
-            Ok(id) if entry.invocation.len() == 32 => id.to_be_bytes().to_vec(),
-            _ => Vec::new(),
-        };
-        let load_error = match &config.load {
-            Load::Loaded => ("", String::new()),
-            Load::Bad(problem) => (Error::BadUnitSetting.name(), problem.clone()),
-            Load::NotFound => (
-                Error::NoSuchUnit.name(),
-                format!("Unit {} not found.", config.name),
-            ),
-            Load::Masked => (
-                Error::UnitMasked.name(),
-                format!("Unit {} is masked.", config.name),
-            ),
-        };
-        let mut all = vec![
-            property("Id", string(config.name.as_str())),
-            property("Names", strings(names.map(|name| name.as_str()))),
-            property("Documentation", strings(&config.documentation)),
-            property("Description", string(&config.description)),
-            property("LoadState", string(config.load.as_str())),
-            property("ActiveState", string(self.active(unit).as_str())),
-            property("SubState", string(self.sub_state(unit))),
-            property(
-                "FragmentPath",
-                string(config.source.as_deref().unwrap_or_default()),
-            ),
-            property("DropInPaths", strings(&config.drop_ins)),
-            property(
-                "CanStart",
-                Bool(!config.refuse_manual_start && config.load == Load::Loaded),
-            ),
-            property("CanStop", Bool(!config.refuse_manual_stop)),
-            property("CanReload", Bool(self.can_reload(unit))),
-            property("CanIsolate", Bool(config.allow_isolate)),
-            property("StopWhenUnneeded", Bool(config.stop_when_unneeded)),
-            property("DefaultDependencies", Bool(config.default_dependencies)),
-            property("ConditionResult", Bool(entry.conditions == Some(true))),
-            property("JobTimeoutUSec", U64(config.job_timeout)),
-            property("Job", job),
-            property("InvocationID", Value::Bytes(invocation)),
-        ];
-        if view == View::Bus {
-            all.extend([
-                property("Following", string("")),
-                property("Transient", Bool(config.transient)),
-                property("RefuseManualStart", Bool(config.refuse_manual_start)),
-                property("RefuseManualStop", Bool(config.refuse_manual_stop)),
-            ]);
-        } else {
-            let mut keys = config.not_applied();
-            keys.extend_from_slice(&entry.refused);
-            keys.sort_unstable();
-            keys.dedup();
-            all.push(property("SettingsNotApplied", strings(keys)));
-        }
-        if view == View::Bus || matches!(config.load, Load::Bad(_)) {
-            all.push(property(
-                "LoadError",
-                Value::Struct(vec![string(load_error.0), string(load_error.1)]),
-            ));
-        }
-        for dep in Dep::ALL {
-            let mut related: Vec<_> = self
-                .edges(unit, dep)
+    /// The canonical entries, without copying and sorting the unit list.
+    fn canonical(&self) -> impl Iterator<Item = UnitId> + '_ {
+        self.units
+            .iter()
+            .map(|(id, _)| id)
+            .filter(|&id| self.find(self.name_of(id)) == Some(id))
+    }
+
+    fn linked(&self, unit: UnitId, dep: Dep) -> Value {
+        let mut names: Vec<_> = self
+            .edges(unit, dep)
+            .iter()
+            .map(|&other| self.name_of(other).as_str())
+            .collect();
+        names.sort_unstable();
+        strings(names)
+    }
+
+    const SUMMARY: Table<Self> = &[
+        row("SystemState", "s", |m, _| string(m.system_state())),
+        row("NFailedUnits", "u", |m, _| {
+            let failed = |&id: &UnitId| m.active(id) == Active::Failed;
+            U32(m.canonical().filter(failed).count() as u32)
+        }),
+        row("NJobs", "u", |m, _| U32(m.jobs.len() as u32)),
+    ];
+
+    const MANAGER: Table<Self> = &[
+        row("NNames", "u", |m, _| U32(m.names.len() as u32)),
+        // The systemd interface version, independent of the kernel release.
+        row("Version", "s", |_, _| string("262")),
+        row("Architecture", "s", |m, _| {
+            string(&m.loader.host().architecture)
+        }),
+        // The manager reports its cgroup prefix without the trailing slash.
+        row("ControlGroup", "s", |_, _| string("")),
+        row("DefaultStandardOutput", "s", |_, _| string("journal")),
+        row("UserspaceTimestamp", "t", |m, _| U64(m.startup.realtime)),
+        row("UserspaceTimestampMonotonic", "t", |m, _| {
+            U64(m.startup.monotonic)
+        }),
+    ];
+
+    const ENVIRONMENT: Table<Self, Environment> = &[row("Environment", "as", |m, given| {
+        strings(
+            m.service_environment(given)
                 .iter()
-                .map(|&other| self.name_of(other).as_str())
-                .collect();
-            if view == View::Show && related.is_empty() {
-                continue;
-            }
-            related.sort_unstable();
-            all.push(property(dep.as_str(), strings(related)));
-        }
-        let times = entry.times;
-        for (wall, mono, time) in [
-            (
-                "InactiveExitTimestamp",
-                "InactiveExitTimestampMonotonic",
-                times.inactive_exit,
-            ),
-            (
-                "ActiveEnterTimestamp",
-                "ActiveEnterTimestampMonotonic",
-                times.active_enter,
-            ),
-            (
-                "ActiveExitTimestamp",
-                "ActiveExitTimestampMonotonic",
-                times.active_exit,
-            ),
-            (
-                "InactiveEnterTimestamp",
-                "InactiveEnterTimestampMonotonic",
-                times.inactive_enter,
-            ),
-        ] {
-            all.push(property(wall, U64(time.realtime)));
-            all.push(property(mono, U64(time.monotonic)));
-        }
-        all
-    }
+                .map(|(key, value)| format!("{key}={value}")),
+        )
+    })];
+
+    const JOB: Table<Self, JobId> = &[
+        row("Id", "u", |_, id| U32(*id)),
+        row("Unit", "(so)", |m, id| {
+            let name = m.name_of(m.jobs[id].unit);
+            Struct(vec![string(name.as_str()), unit_path(name)])
+        }),
+    ];
+
+    const UNIT: Table<Self, UnitId> = &[
+        row("Id", "s", |m, id| string(m.name_of(*id).as_str())),
+        row("Names", "as", |m, id| {
+            let config = m.config(*id);
+            let names = std::iter::once(&config.name).chain(&config.aliases);
+            strings(names.map(|name| name.as_str()))
+        }),
+        row("Following", "s", |_, _| string("")),
+        row("Documentation", "as", |m, id| {
+            strings(&m.config(*id).documentation)
+        }),
+        row("Description", "s", |m, id| {
+            string(&m.config(*id).description)
+        }),
+        live("LoadState", "s", |m, id| {
+            string(m.config(*id).load.as_str())
+        }),
+        live("ActiveState", "s", |m, id| string(m.active(*id).as_str())),
+        live("SubState", "s", |m, id| string(m.sub_state(*id))),
+        row("FragmentPath", "s", |m, id| {
+            optional(m.config(*id).source.as_deref())
+        }),
+        row("DropInPaths", "as", |m, id| {
+            strings(&m.config(*id).drop_ins)
+        }),
+        row("LoadError", "(ss)", |m, id| load_error(m.config(*id))),
+        row("Transient", "b", |m, id| Bool(m.config(*id).transient)),
+        row("RefuseManualStart", "b", |m, id| {
+            Bool(m.config(*id).refuse_manual_start)
+        }),
+        row("RefuseManualStop", "b", |m, id| {
+            Bool(m.config(*id).refuse_manual_stop)
+        }),
+        row("CanStart", "b", |m, id| {
+            let config = m.config(*id);
+            Bool(!config.refuse_manual_start && config.load == Load::Loaded)
+        }),
+        row("CanStop", "b", |m, id| {
+            Bool(!m.config(*id).refuse_manual_stop)
+        }),
+        row("CanReload", "b", |m, id| Bool(m.can_reload(*id))),
+        row("CanIsolate", "b", |m, id| Bool(m.config(*id).allow_isolate)),
+        row("StopWhenUnneeded", "b", |m, id| {
+            Bool(m.config(*id).stop_when_unneeded)
+        }),
+        row("DefaultDependencies", "b", |m, id| {
+            Bool(m.config(*id).default_dependencies)
+        }),
+        live("ConditionResult", "b", |m, id| {
+            Bool(m.units[*id].conditions == Some(true))
+        }),
+        row("JobTimeoutUSec", "t", |m, id| {
+            U64(m.config(*id).job_timeout)
+        }),
+        live("Job", "(uo)", |m, id| match m.units[*id].job {
+            Some(job) => Struct(vec![U32(job), job_path(job)]),
+            None => Struct(vec![U32(0), Value::ObjectPath("/".into())]),
+        }),
+        live("InvocationID", "ay", |m, id| {
+            let invocation = m.invocation(*id);
+            Value::Bytes(match u128::from_str_radix(invocation, 16) {
+                Ok(id) if invocation.len() == 32 => id.to_be_bytes().to_vec(),
+                _ => Vec::new(),
+            })
+        }),
+        row("Requires", "as", |m, id| m.linked(*id, Dep::Requires)),
+        row("Requisite", "as", |m, id| m.linked(*id, Dep::Requisite)),
+        row("Wants", "as", |m, id| m.linked(*id, Dep::Wants)),
+        row("BindsTo", "as", |m, id| m.linked(*id, Dep::BindsTo)),
+        row("PartOf", "as", |m, id| m.linked(*id, Dep::PartOf)),
+        row("Upholds", "as", |m, id| m.linked(*id, Dep::Upholds)),
+        row("Conflicts", "as", |m, id| m.linked(*id, Dep::Conflicts)),
+        row("Before", "as", |m, id| m.linked(*id, Dep::Before)),
+        row("After", "as", |m, id| m.linked(*id, Dep::After)),
+        row("OnFailure", "as", |m, id| m.linked(*id, Dep::OnFailure)),
+        row("OnSuccess", "as", |m, id| m.linked(*id, Dep::OnSuccess)),
+        row("Triggers", "as", |m, id| m.linked(*id, Dep::Triggers)),
+        row("PropagatesReloadTo", "as", |m, id| {
+            m.linked(*id, Dep::PropagatesReloadTo)
+        }),
+        row("PropagatesStopTo", "as", |m, id| {
+            m.linked(*id, Dep::PropagatesStopTo)
+        }),
+        row("JoinsNamespaceOf", "as", |m, id| {
+            m.linked(*id, Dep::JoinsNamespaceOf)
+        }),
+        row("RequiredBy", "as", |m, id| m.linked(*id, Dep::RequiredBy)),
+        row("RequisiteOf", "as", |m, id| m.linked(*id, Dep::RequisiteOf)),
+        row("WantedBy", "as", |m, id| m.linked(*id, Dep::WantedBy)),
+        row("BoundBy", "as", |m, id| m.linked(*id, Dep::BoundBy)),
+        row("ConsistsOf", "as", |m, id| m.linked(*id, Dep::ConsistsOf)),
+        row("UpheldBy", "as", |m, id| m.linked(*id, Dep::UpheldBy)),
+        row("ConflictedBy", "as", |m, id| {
+            m.linked(*id, Dep::ConflictedBy)
+        }),
+        row("OnFailureOf", "as", |m, id| m.linked(*id, Dep::OnFailureOf)),
+        row("OnSuccessOf", "as", |m, id| m.linked(*id, Dep::OnSuccessOf)),
+        row("TriggeredBy", "as", |m, id| m.linked(*id, Dep::TriggeredBy)),
+        row("ReloadPropagatedFrom", "as", |m, id| {
+            m.linked(*id, Dep::ReloadPropagatedFrom)
+        }),
+        row("StopPropagatedFrom", "as", |m, id| {
+            m.linked(*id, Dep::StopPropagatedFrom)
+        }),
+        live("InactiveExitTimestamp", "t", |m, id| {
+            U64(m.units[*id].times.inactive_exit.realtime)
+        }),
+        live("InactiveExitTimestampMonotonic", "t", |m, id| {
+            U64(m.units[*id].times.inactive_exit.monotonic)
+        }),
+        live("ActiveEnterTimestamp", "t", |m, id| {
+            U64(m.units[*id].times.active_enter.realtime)
+        }),
+        live("ActiveEnterTimestampMonotonic", "t", |m, id| {
+            U64(m.units[*id].times.active_enter.monotonic)
+        }),
+        live("ActiveExitTimestamp", "t", |m, id| {
+            U64(m.units[*id].times.active_exit.realtime)
+        }),
+        live("ActiveExitTimestampMonotonic", "t", |m, id| {
+            U64(m.units[*id].times.active_exit.monotonic)
+        }),
+        live("InactiveEnterTimestamp", "t", |m, id| {
+            U64(m.units[*id].times.inactive_enter.realtime)
+        }),
+        live("InactiveEnterTimestampMonotonic", "t", |m, id| {
+            U64(m.units[*id].times.inactive_enter.monotonic)
+        }),
+    ];
+
+    const DIAGNOSTICS: Table<Self, UnitId> = &[row("SettingsNotApplied", "as", |m, id| {
+        let entry = &m.units[*id];
+        let mut keys = entry.unit.not_applied();
+        keys.extend_from_slice(&entry.refused);
+        keys.sort_unstable();
+        keys.dedup();
+        strings(keys)
+    })];
 }
 
-fn service(entry: &Entry, view: View, all: &mut Vec<Property>) {
-    let (Body::Service(service), State::Service(state)) = (&entry.unit.body, &entry.state) else {
-        return;
+fn load_error(config: &Unit) -> Value {
+    let (error, text) = match &config.load {
+        Load::Loaded => ("", String::new()),
+        Load::Bad(problem) => (Error::BadUnitSetting.name(), problem.clone()),
+        Load::NotFound => (
+            Error::NoSuchUnit.name(),
+            format!("Unit {} not found.", config.name),
+        ),
+        Load::Masked => (
+            Error::UnitMasked.name(),
+            format!("Unit {} is masked.", config.name),
+        ),
     };
-    if view == View::Bus || service.bus_name.is_some() {
-        all.push(property(
-            "BusName",
-            string(service.bus_name.as_deref().unwrap_or_default()),
-        ));
-    }
-    // waitid's CLD_EXITED, CLD_KILLED and CLD_DUMPED.
-    let (code, status) = match state.main_exit {
+    Struct(vec![string(error), string(text)])
+}
+
+/// `waitid`'s `CLD_EXITED`, `CLD_KILLED` or `CLD_DUMPED`, and the status or the
+/// signal that goes with it.
+fn ending(exit: Option<Exit>) -> (i32, i32) {
+    match exit {
         None => (0, 0),
         Some(Exit::Status(status)) => (1, status),
         Some(Exit::Signal { signal, core }) => (if core { 3 } else { 2 }, signal),
-    };
-    all.extend([
-        property("Type", string(service.kind.as_str())),
-        property("Restart", string(service.restart.as_str())),
-        property(
-            "PIDFile",
-            string(service.pid_file.as_deref().unwrap_or_default()),
-        ),
-        property("RestartUSec", U64(service.restart_delay)),
-        property("TimeoutStartUSec", U64(service.start_timeout())),
-        property("TimeoutStopUSec", U64(service.stop_timeout)),
-        property("RuntimeMaxUSec", U64(service.runtime_max)),
-        property("WatchdogUSec", U64(service.watchdog)),
-        property("RemainAfterExit", Bool(service.remain_after_exit)),
-        property("KillMode", string(service.kill.mode.as_str())),
-        property("KillSignal", I32(service.kill.signal)),
-        property(
-            "User",
-            string(service.exec.user.as_deref().unwrap_or_default()),
-        ),
-        property(
-            "Group",
-            string(service.exec.group.as_deref().unwrap_or_default()),
-        ),
-        property(
-            "PAMName",
-            string(service.exec.pam_name.as_deref().unwrap_or_default()),
-        ),
-        property("MainPID", U32(state.main.unwrap_or(0) as u32)),
-        property("ControlPID", U32(state.control.unwrap_or(0) as u32)),
-        property(
-            "StatusText",
-            string(state.status.as_deref().unwrap_or_default()),
-        ),
-        property("Result", string(state.outcome.as_str())),
-        property("NRestarts", U32(state.restarts)),
-        property(
-            "ExecMainPID",
-            U32(state.main.or(state.last_main).unwrap_or(0) as u32),
-        ),
-        property("ExecMainStartTimestampMonotonic", U64(state.main_started)),
-        property("ExecMainExitTimestampMonotonic", U64(state.main_exited)),
-        property("ExecMainCode", I32(code)),
-        property("ExecMainStatus", I32(status)),
-    ]);
-}
-
-fn socket(entry: &Entry, view: View, all: &mut Vec<Property>) {
-    let (Body::Socket(socket), State::Socket(state)) = (&entry.unit.body, &entry.state) else {
-        // One the manager provides has no addresses of its own, and
-        // `list-sockets` asks for them of every socket.
-        if view == View::Bus {
-            all.push(property("Listen", Value::Array("(ss)".into(), Vec::new())));
-        }
-        return;
-    };
-    if view == View::Bus {
-        all.push(property("NRefused", U32(state.refused)));
-    }
-    let listen = socket.listen.iter().map(|address| {
-        let kind = match address {
-            Listen::Stream(_) => "Stream",
-            Listen::Datagram(_) => "Datagram",
-            Listen::Sequential(_) => "SequentialPacket",
-            Listen::Fifo(_) => "FIFO",
-            Listen::Special(_) => "Special",
-            Listen::Netlink { .. } => "Netlink",
-        };
-        Value::Struct(vec![string(kind), string(address.to_string())])
-    });
-    all.extend([
-        property("Listen", Value::Array("(ss)".into(), listen.collect())),
-        property("Accept", Bool(socket.accept)),
-        property("NAccepted", U32(state.accepted as u32)),
-        property("NConnections", U32(state.connections)),
-        property("Result", string(state.result())),
-    ]);
-}
-
-fn timer(entry: &Entry, view: View, clock: Clock, all: &mut Vec<Property>) {
-    let State::Timer(state) = &entry.state else {
-        return;
-    };
-    // show projects the earliest deadline on either clock onto realtime
-    // and prints the calendar base until the first elapse.
-    let (last, next) = match view {
-        View::Bus => {
-            all.push(property(
-                "LastTriggerUSecMonotonic",
-                U64(state.last_monotonic),
-            ));
-            (state.last_trigger.unwrap_or(0), state.realtime)
-        }
-        View::Show => (state.calendar_base(), state.next(clock)),
-    };
-    all.extend([
-        property("LastTriggerUSec", U64(last)),
-        property("NextElapseUSecMonotonic", U64(state.monotonic.unwrap_or(0))),
-        property("NextElapseUSecRealtime", U64(next.unwrap_or(0))),
-    ]);
-}
-
-fn mount(entry: &Entry, all: &mut Vec<Property>) {
-    let (Body::Mount(mount), State::Mount(state)) = (&entry.unit.body, &entry.state) else {
-        return;
-    };
-    all.extend([
-        property("What", string(&mount.what)),
-        property("Where", string(&mount.place)),
-        property("Type", string(&mount.kind)),
-        property("Options", string(&mount.options)),
-        property("ControlPID", U32(state.control.unwrap_or(0) as u32)),
-        property("Result", string(state.outcome.as_str())),
-    ]);
-}
-
-fn cgroup(config: &Unit, view: View, all: &mut Vec<Property>) {
-    let resources = &config.resources;
-    let delegated = resources.delegate.as_deref().unwrap_or_default();
-    let moom = &resources.managed_oom;
-    all.extend([
-        property("ControlGroup", string(config.group_path())),
-        property("CPUWeight", U64(resources.cpu_weight.unwrap_or(INFINITY))),
-        property("CPUQuotaPerSecUSec", U64(resources.cpu_quota)),
-        property("CPUQuotaPeriodUSec", U64(resources.cpu_period)),
-        property("MemoryAccounting", Bool(resources.memory_accounting)),
-        property(
-            "MemoryPressureWatch",
-            string(resources.memory_pressure.watch.as_str()),
-        ),
-        property(
-            "MemoryPressureThresholdUSec",
-            U64(resources.memory_pressure.threshold),
-        ),
-        property(
-            "CPUPressureWatch",
-            string(resources.cpu_pressure.watch.as_str()),
-        ),
-        property(
-            "CPUPressureThresholdUSec",
-            U64(resources.cpu_pressure.threshold),
-        ),
-        property(
-            "IOPressureWatch",
-            string(resources.io_pressure.watch.as_str()),
-        ),
-        property(
-            "IOPressureThresholdUSec",
-            U64(resources.io_pressure.threshold),
-        ),
-        property("MemoryHigh", U64(resources.memory_high)),
-        property("MemoryMax", U64(resources.memory_max)),
-        property("MemorySwapMax", U64(resources.memory_swap_max)),
-        property("TasksAccounting", Bool(resources.tasks_accounting)),
-        property("TasksMax", U64(resources.tasks_max.unwrap_or(INFINITY))),
-        property("SocketBindAllow", bind_rules(&resources.binds.allow)),
-        property("SocketBindDeny", bind_rules(&resources.binds.deny)),
-        property(
-            "RestrictNetworkInterfaces",
-            Struct(vec![
-                Bool(resources.interfaces.allow),
-                strings(resources.interfaces.names.iter().map(String::as_str)),
-            ]),
-        ),
-        property("DevicePolicy", string(resources.devices.policy.as_str())),
-        property("Delegate", Bool(resources.delegate.is_some())),
-        property(
-            "DelegateControllers",
-            strings(delegated.iter().map(|it| it.as_str())),
-        ),
-        property(
-            "DelegateSubgroup",
-            string(resources.subgroup.as_deref().unwrap_or_default()),
-        ),
-        property("ManagedOOMSwap", string(moom.swap.as_str())),
-        property(
-            "ManagedOOMMemoryPressure",
-            string(moom.memory_pressure.as_str()),
-        ),
-        property(
-            "ManagedOOMMemoryPressureLimit",
-            U32(moom.memory_pressure_limit),
-        ),
-        property(
-            "ManagedOOMMemoryPressureDurationUSec",
-            U64(moom.memory_pressure_duration),
-        ),
-        property("ManagedOOMPreference", string(moom.preference.as_str())),
-        property("OOMRules", strings(&moom.rules)),
-    ]);
-    if config.name.kind() != Kind::Slice {
-        all.push(property("Slice", string(config.slice().as_str())));
-    } else if view == View::Bus {
-        let parent = config.parent_slice();
-        all.push(property(
-            "Slice",
-            string(parent.as_ref().map_or("", |name| name.as_str())),
-        ));
-    }
-    if view == View::Show || matches!(config.name.kind(), Kind::Service | Kind::Scope) {
-        all.push(property(
-            "OOMPolicy",
-            string(resources.oom_policy().as_str()),
-        ));
     }
 }
 
-impl Usage {
-    /// Keep missing counters in their positions for the local tool.
-    pub(crate) fn properties(&self) -> [(&'static str, Option<Value>); 4] {
-        [
-            ("CPUUsageNSec", self.cpu.map(|cpu| cpu.saturating_mul(1000))),
-            ("MemoryCurrent", self.memory),
-            ("MemoryPeak", self.memory_peak),
-            ("TasksCurrent", self.tasks),
-        ]
-        .map(|(name, value)| (name, value.map(U64)))
-    }
-}
+const LOADED: Table<usize> = &[row("NNames", "u", |count, _| U32(*count as u32))];
+
+const JOB_STATE: Table<Job> = &[
+    row("JobType", "s", |job, _| string(job.kind.as_str())),
+    row("State", "s", |job, _| string(job.state.as_str())),
+];
+
+const SERVICE: Table<Service, ServiceState> = &[
+    row("BusName", "s", |it, _| optional(it.bus_name.as_deref())),
+    row("Type", "s", |it, _| string(it.kind.as_str())),
+    row("Restart", "s", |it, _| string(it.restart.as_str())),
+    row("PIDFile", "s", |it, _| optional(it.pid_file.as_deref())),
+    row("RestartUSec", "t", |it, _| U64(it.restart_delay)),
+    row("TimeoutStartUSec", "t", |it, _| U64(it.start_timeout())),
+    row("TimeoutStopUSec", "t", |it, _| U64(it.stop_timeout)),
+    row("RuntimeMaxUSec", "t", |it, _| U64(it.runtime_max)),
+    row("WatchdogUSec", "t", |it, _| U64(it.watchdog)),
+    row("RemainAfterExit", "b", |it, _| Bool(it.remain_after_exit)),
+    row("User", "s", |it, _| optional(it.exec.user.as_deref())),
+    row("Group", "s", |it, _| optional(it.exec.group.as_deref())),
+    row("PAMName", "s", |it, _| {
+        optional(it.exec.pam_name.as_deref())
+    }),
+    live("MainPID", "u", |_, state| process(state.main)),
+    live("ControlPID", "u", |_, state| process(state.control)),
+    live("StatusText", "s", |_, state| {
+        optional(state.status.as_deref())
+    }),
+    live("Result", "s", |_, state| string(state.outcome.as_str())),
+    live("NRestarts", "u", |_, state| U32(state.restarts)),
+    live("ExecMainPID", "u", |_, state| {
+        process(state.main.or(state.last_main))
+    }),
+    live("ExecMainStartTimestampMonotonic", "t", |_, state| {
+        U64(state.main_started)
+    }),
+    live("ExecMainExitTimestampMonotonic", "t", |_, state| {
+        U64(state.main_exited)
+    }),
+    live("ExecMainCode", "i", |_, state| {
+        I32(ending(state.main_exit).0)
+    }),
+    live("ExecMainStatus", "i", |_, state| {
+        I32(ending(state.main_exit).1)
+    }),
+];
+
+const KILL: Table<Kill> = &[
+    row("KillMode", "s", |kill, _| string(kill.mode.as_str())),
+    row("KillSignal", "i", |kill, _| I32(kill.signal)),
+    row("SendSIGHUP", "b", |kill, _| Bool(kill.send_sighup)),
+];
+
+const SCOPE: Table<ScopeConfig, ScopeState> = &[
+    live("Result", "s", |_, state| string(state.outcome.as_str())),
+    row("TimeoutStopUSec", "t", |it, _| U64(it.stop_timeout)),
+    row("RuntimeMaxUSec", "t", |it, _| U64(it.runtime_max)),
+];
+
+const ADDRESSES: Table<Vec<Listen>> = &[row("Listen", "a(ss)", |listen, _| {
+    let fields =
+        |address: &Listen| Struct(vec![string(address.kind()), string(address.to_string())]);
+    Value::Array("(ss)".into(), listen.iter().map(fields).collect())
+})];
+
+const SOCKET: Table<Socket, SocketState> = &[
+    row("Accept", "b", |it, _| Bool(it.accept)),
+    row("NAccepted", "u", |_, state| U32(state.accepted as u32)),
+    row("NConnections", "u", |_, state| U32(state.connections)),
+    row("NRefused", "u", |_, state| U32(state.refused)),
+    live("Result", "s", |_, state| string(state.result())),
+];
+
+const TIMER: Table<TimerState> = &[
+    live("LastTriggerUSec", "t", |state, _| {
+        U64(state.last_trigger.unwrap_or(0))
+    }),
+    live("LastTriggerUSecMonotonic", "t", |state, _| {
+        U64(state.last_monotonic)
+    }),
+    live("NextElapseUSecRealtime", "t", |state, _| {
+        U64(state.realtime.unwrap_or(0))
+    }),
+    live("NextElapseUSecMonotonic", "t", |state, _| {
+        U64(state.monotonic.unwrap_or(0))
+    }),
+];
+
+/// `systemctl show` projects the earliest deadline on either clock onto the
+/// wall clock and prints the calendar base until the first elapse.
+const TIMER_SHOWN: Table<TimerState, Clock> = &[
+    row(
+        "LastTriggerUSec",
+        "t",
+        |state, _| U64(state.calendar_base()),
+    ),
+    row("NextElapseUSecRealtime", "t", |state, clock| {
+        U64(state.next(*clock).unwrap_or(0))
+    }),
+    row("NextElapseUSecMonotonic", "t", |state, _| {
+        U64(state.monotonic.unwrap_or(0))
+    }),
+];
+
+const MOUNT: Table<Mount, MountState> = &[
+    live("What", "s", |it, _| string(&it.what)),
+    row("Where", "s", |it, _| string(&it.place)),
+    live("Type", "s", |it, _| string(&it.kind)),
+    live("Options", "s", |it, _| string(&it.options)),
+    live("ControlPID", "u", |_, state| process(state.control)),
+    live("Result", "s", |_, state| string(state.outcome.as_str())),
+];
+
+const SWAP: Table<Swap, MountState> = &[
+    live("What", "s", |it, _| string(&it.what)),
+    row("Priority", "i", |it, state| {
+        I32(state.priority.or(it.priority).unwrap_or(-1))
+    }),
+    live("Options", "s", |it, _| string(&it.options)),
+    row("TimeoutUSec", "t", |it, _| {
+        U64(it.timeout.unwrap_or(DEFAULT_TIMEOUT))
+    }),
+    live("ControlPID", "u", |_, state| process(state.control)),
+    live("Result", "s", |_, state| string(state.outcome.as_str())),
+];
+
+const CGROUP: Table<Unit> = &[
+    row("ControlGroup", "s", |unit, _| string(unit.group_path())),
+    row("Slice", "s", |unit, _| match unit.name.kind() {
+        Kind::Slice => optional(unit.parent_slice().as_ref().map(|name| name.as_str())),
+        _ => string(unit.slice().as_str()),
+    }),
+    row("CPUWeight", "t", |unit, _| {
+        U64(unit.resources.cpu_weight.unwrap_or(INFINITY))
+    }),
+    row("CPUQuotaPerSecUSec", "t", |unit, _| {
+        U64(unit.resources.cpu_quota)
+    }),
+    row("CPUQuotaPeriodUSec", "t", |unit, _| {
+        U64(unit.resources.cpu_period)
+    }),
+    row("MemoryAccounting", "b", |unit, _| {
+        Bool(unit.resources.memory_accounting)
+    }),
+    row("MemoryPressureWatch", "s", |unit, _| {
+        string(unit.resources.memory_pressure.watch.as_str())
+    }),
+    row("MemoryPressureThresholdUSec", "t", |unit, _| {
+        U64(unit.resources.memory_pressure.threshold)
+    }),
+    row("CPUPressureWatch", "s", |unit, _| {
+        string(unit.resources.cpu_pressure.watch.as_str())
+    }),
+    row("CPUPressureThresholdUSec", "t", |unit, _| {
+        U64(unit.resources.cpu_pressure.threshold)
+    }),
+    row("IOPressureWatch", "s", |unit, _| {
+        string(unit.resources.io_pressure.watch.as_str())
+    }),
+    row("IOPressureThresholdUSec", "t", |unit, _| {
+        U64(unit.resources.io_pressure.threshold)
+    }),
+    row("MemoryHigh", "t", |unit, _| U64(unit.resources.memory_high)),
+    row("MemoryMax", "t", |unit, _| U64(unit.resources.memory_max)),
+    row("MemorySwapMax", "t", |unit, _| {
+        U64(unit.resources.memory_swap_max)
+    }),
+    row("TasksAccounting", "b", |unit, _| {
+        Bool(unit.resources.tasks_accounting)
+    }),
+    row("TasksMax", "t", |unit, _| {
+        U64(unit.resources.tasks_max.unwrap_or(INFINITY))
+    }),
+    row("SocketBindAllow", "a(iiqq)", |unit, _| {
+        bind_rules(&unit.resources.binds.allow)
+    }),
+    row("SocketBindDeny", "a(iiqq)", |unit, _| {
+        bind_rules(&unit.resources.binds.deny)
+    }),
+    row("RestrictNetworkInterfaces", "(bas)", |unit, _| {
+        let interfaces = &unit.resources.interfaces;
+        Struct(vec![
+            Bool(interfaces.allow),
+            strings(interfaces.names.iter().map(String::as_str)),
+        ])
+    }),
+    row("DevicePolicy", "s", |unit, _| {
+        string(unit.resources.devices.policy.as_str())
+    }),
+    row("Delegate", "b", |unit, _| {
+        Bool(unit.resources.delegate.is_some())
+    }),
+    row("DelegateControllers", "as", |unit, _| {
+        let delegated = unit.resources.delegate.as_deref().unwrap_or_default();
+        strings(delegated.iter().map(|it| it.as_str()))
+    }),
+    row("DelegateSubgroup", "s", |unit, _| {
+        optional(unit.resources.subgroup.as_deref())
+    }),
+    row("ManagedOOMSwap", "s", |unit, _| {
+        string(unit.resources.managed_oom.swap.as_str())
+    }),
+    row("ManagedOOMMemoryPressure", "s", |unit, _| {
+        string(unit.resources.managed_oom.memory_pressure.as_str())
+    }),
+    row("ManagedOOMMemoryPressureLimit", "u", |unit, _| {
+        U32(unit.resources.managed_oom.memory_pressure_limit)
+    }),
+    row("ManagedOOMMemoryPressureDurationUSec", "t", |unit, _| {
+        U64(unit.resources.managed_oom.memory_pressure_duration)
+    }),
+    row("ManagedOOMPreference", "s", |unit, _| {
+        string(unit.resources.managed_oom.preference.as_str())
+    }),
+    row("OOMRules", "as", |unit, _| {
+        strings(&unit.resources.managed_oom.rules)
+    }),
+];
+
+const OOM_POLICY: Table<Unit> = &[row("OOMPolicy", "s", |unit, _| {
+    string(unit.resources.oom_policy().as_str())
+})];
+
+const STORED: Table<usize> = &[row("NFileDescriptorStore", "u", |count, _| {
+    U32(*count as u32)
+})];
+
+/// What cannot be measured has the largest number, as in systemd.
+const USAGE: Table<Usage> = &[
+    row("CPUUsageNSec", "t", |usage, _| {
+        U64(usage.cpu.map_or(INFINITY, |cpu| cpu.saturating_mul(1000)))
+    }),
+    row("MemoryCurrent", "t", |usage, _| {
+        U64(usage.memory.unwrap_or(INFINITY))
+    }),
+    row("MemoryPeak", "t", |usage, _| {
+        U64(usage.memory_peak.unwrap_or(INFINITY))
+    }),
+    row("TasksCurrent", "t", |usage, _| {
+        U64(usage.tasks.unwrap_or(INFINITY))
+    }),
+];
 
 impl JobState {
     pub(super) fn as_str(self) -> &'static str {

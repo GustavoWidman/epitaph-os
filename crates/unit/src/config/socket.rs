@@ -47,6 +47,18 @@ impl std::fmt::Display for Listen {
 }
 
 impl Listen {
+    /// The end of the setting's name, as systemd's tools print it.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Listen::Stream(_) => "Stream",
+            Listen::Datagram(_) => "Datagram",
+            Listen::Sequential(_) => "SequentialPacket",
+            Listen::Fifo(_) => "FIFO",
+            Listen::Special(_) => "Special",
+            Listen::Netlink { .. } => "Netlink",
+        }
+    }
+
     pub fn is_ip(&self) -> bool {
         matches!(
             self,
