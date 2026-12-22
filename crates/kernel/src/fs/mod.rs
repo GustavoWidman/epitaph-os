@@ -109,6 +109,11 @@ impl Host for Kernel {
     fn total_pages(&self) -> u64 {
         mm::stats().total_bytes / PAGE_SIZE as u64
     }
+
+    fn is_killed(&self) -> bool {
+        let task = crate::sched::current();
+        task.user().is_some_and(crate::process::signal::is_killed)
+    }
 }
 
 /// Returns the initial VFS and the executable from the archive, if any.
@@ -358,7 +363,13 @@ pub fn overlay(
     cred: &Arc<Cred>,
     mounts: &MountNs,
 ) -> vfs::Result<Arc<dyn FileSystem>> {
-    Ok(Overlay::new(asked, cred, mounts, &Kernel, &mut next_dev)?)
+    Ok(Overlay::new(
+        asked,
+        cred,
+        mounts,
+        Arc::new(Kernel),
+        &mut next_dev,
+    )?)
 }
 
 /// Has what a process asked of a file through a descriptor in `files` end

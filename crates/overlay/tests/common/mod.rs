@@ -29,7 +29,7 @@ pub fn asked(world: &World, options: &str) -> Result<Asked> {
 pub fn overlay(world: &World, options: &str) -> Result<Arc<Overlay>> {
     static DEVICES: AtomicU32 = AtomicU32::new(1000);
     let mut new_dev = || Dev::new(0, DEVICES.fetch_add(1, Ordering::Relaxed));
-    let host: &dyn Host = &*world.clock;
+    let host: Arc<dyn Host> = world.clock.clone();
     Overlay::new(
         asked(world, options)?,
         &world.cred,

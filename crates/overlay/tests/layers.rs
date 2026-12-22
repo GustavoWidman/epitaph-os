@@ -3,11 +3,17 @@
 
 mod common;
 
-use abi::{AtFlags, Errno, OpenFlags, AT_FDCWD};
-use common::{acl, at, getxattr, mkdirs, mount, setxattr, unmount, write_at, World};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
+
+use abi::{AtFlags, Errno, OpenFlags, Timespec, AT_FDCWD};
+use common::{acl, asked, at, getxattr, mkdirs, mount, setxattr, unmount, write_at, World};
 use common::{ACCESS_ACL, DEFAULT_ACL};
 use cred::{Cred, IdKind, UserNs};
-use vfs::{Access, Dev, FileSystem, SetAttr, WHITEOUT_DEV};
+use overlay::Overlay;
+use vfs::{Access, Dev, FileSystem, Host, MountFlags, SetAttr, WHITEOUT_DEV};
 
 const LAYERS: &str = "lowerdir=/a:/b,upperdir=/u,workdir=/w";
 const OPAQUE: &str = "trusted.overlay.opaque";
@@ -152,6 +158,51 @@ fn a_copy_has_the_holes_of_the_file() {
         (&data[..5], &data[9 << 20..][..4]),
         (&b"Start"[..], &b"end\0"[..])
     );
+}
+
+/// Whoever calls is killed once it was asked for so many times.
+struct Dying(AtomicUsize);
+
+impl Host for Dying {
+    fn now(&self) -> Timespec {
+        Timespec::default()
+    }
+
+    fn is_killed(&self) -> bool {
+        let left = |left: usize| left.checked_sub(1);
+        let (set, get) = (Ordering::Relaxed, Ordering::Relaxed);
+        self.0.try_update(set, get, left).is_err()
+    }
+}
+
+#[test]
+fn who_is_killed_copies_no_further() {
+    let world = world();
+    world.write_file("/b/f", &vec![7; 5 << 20]);
+    let mut minor = 700;
+    let mut new_dev = || {
+        minor += 1;
+        Dev::new(0, minor)
+    };
+    let host = Arc::new(Dying(AtomicUsize::new(3)));
+    let asked = asked(&world, LAYERS).unwrap();
+    let overlay = Overlay::new(
+        asked,
+        &world.cred,
+        &world.mounts,
+        host.clone(),
+        &mut new_dev,
+    );
+    let place = world.lookup("/m").unwrap();
+    let flags = MountFlags::default();
+    world.mounts.mount(&place, overlay.unwrap(), flags).unwrap();
+
+    assert_eq!(write_at(&world, "/m/f", b"new", 0), Err(Errno::EINTR));
+    assert_eq!(world.stat("/u/f").err(), Some(Errno::ENOENT));
+    assert_eq!(names(&world, "/w/work"), [""; 0]);
+    host.0.store(100, Ordering::Relaxed);
+    assert_eq!(write_at(&world, "/m/f", b"new", 0), Ok(()));
+    assert_eq!(world.read_file("/m/f").unwrap()[..4], *b"new\x07");
 }
 
 #[test]
