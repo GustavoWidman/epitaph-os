@@ -197,6 +197,13 @@ fn operation(client: u64, name: Name, member: &str, args: &[Value]) -> Result<Ev
             return Ok(Event::Clean { client, name, what });
         }
         ("ResetFailed", []) => return Ok(Event::ResetFailed(vec![name])),
+        ("Freeze" | "Thaw", []) => {
+            return Ok(Event::Freeze {
+                client,
+                name,
+                frozen: member == "Freeze",
+            })
+        }
         ("Start", _) => Request::Start,
         ("Stop", _) => Request::Stop,
         ("Restart", _) => Request::Restart,
@@ -427,7 +434,8 @@ impl<F: Files> Manager<F> {
                         // Loading it here would put the collected name back
                         // in GetUnit and ListUnits as a missing unit.
                         let known_only = match method {
-                            "KillUnit" | "ResetFailedUnit" | "UnrefUnit" => true,
+                            "KillUnit" | "ResetFailedUnit" | "UnrefUnit" | "FreezeUnit"
+                            | "ThawUnit" => true,
                             "StopUnit" => name.kind() == Kind::Scope,
                             _ => false,
                         };
@@ -515,7 +523,9 @@ impl<F: Files> Manager<F> {
             return Ok(owner);
         }
         let error = match method {
-            "GetUnit" | "ResetFailedUnit" | "KillUnit" => Error::NoSuchUnit,
+            "GetUnit" | "ResetFailedUnit" | "KillUnit" | "FreezeUnit" | "ThawUnit" => {
+                Error::NoSuchUnit
+            }
             _ => Error::InvalidArgs,
         };
         Name::parse(name).ok_or_else(|| (error, "Invalid unit name.".into()))

@@ -32,6 +32,13 @@ pub enum Refusal {
     CannotClean(Name),
     NothingToClean,
     UnitBusy,
+    CannotFreeze,
+    PendingJob,
+    Inactive,
+    StillFreezing,
+    FrozenByParent,
+    FreezeCancelled,
+    FreezeFailed(String),
 }
 
 impl Refusal {
@@ -57,7 +64,12 @@ impl Refusal {
             Self::NoSuchProcess(_) => Error::NoSuchProcess,
             Self::NotSupported | Self::CannotClean(_) => Error::NotSupported,
             Self::NothingToClean => Error::NothingToClean,
-            Self::UnitBusy => Error::UnitBusy,
+            Self::UnitBusy | Self::PendingJob | Self::StillFreezing => Error::UnitBusy,
+            Self::CannotFreeze => Error::NotSupported,
+            Self::Inactive => Error::UnitInactive,
+            Self::FrozenByParent => Error::FrozenByParent,
+            Self::FreezeCancelled => Error::FreezeCancelled,
+            Self::FreezeFailed(_) => Error::Failed,
         }
     }
 }
@@ -95,6 +107,15 @@ impl fmt::Display for Refusal {
             Self::CannotClean(name) => write!(f, "Unit '{name}' does not support cleaning."),
             Self::NothingToClean => f.write_str("No matching resources found."),
             Self::UnitBusy => f.write_str("Unit is not inactive or has pending job."),
+            Self::CannotFreeze => f.write_str("Unit does not support freeze/thaw"),
+            Self::PendingJob => f.write_str("Unit has a pending job"),
+            Self::Inactive => f.write_str("Unit is not active"),
+            Self::StillFreezing => {
+                f.write_str("Previously requested freezer operation for unit is still in progress")
+            }
+            Self::FrozenByParent => f.write_str("Unit is frozen by a parent slice"),
+            Self::FreezeCancelled => f.write_str("Freeze operation aborted"),
+            Self::FreezeFailed(problem) => write!(f, "cannot set its freezer: {problem}"),
         }
     }
 }

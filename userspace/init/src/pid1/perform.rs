@@ -123,6 +123,11 @@ impl Init {
                 conditions,
                 asserts,
             } => return Some(self.check(unit, &conditions, &asserts)),
+            Action::Freeze {
+                unit,
+                group,
+                frozen,
+            } => return self.freeze(unit, &group, frozen),
             Action::Limit(group) => {
                 if group.name.kind() == Kind::Slice || self.cgroups.contains(&group.name) {
                     if let Err(error) = self.limit(&group) {
@@ -869,6 +874,45 @@ impl Init {
             door,
             inner,
             delegated,
+        })
+    }
+
+    /// Answers once the unit's group is frozen or thawed, at once if it has
+    /// none or the kernel is done already.
+    fn freeze(&mut self, unit: UnitId, group: &Group, frozen: bool) -> Option<Event> {
+        let name = &group.name;
+        // What an earlier request waits for may never come now.
+        if let Some(token) = self.freezing.remove(name) {
+            self.sources.remove(&token);
+        }
+        // A slice may have only the directories that the units in it made.
+        let made = match frozen && name.kind() == Kind::Slice {
+            true => self.prepare_group(unit, group),
+            false => Ok(()),
+        };
+        let done = made
+            .and_then(|()| self.cgroups.freeze(name, frozen))
+            .and_then(|events| {
+                let Some(events) = events else {
+                    return Ok(true);
+                };
+                let token = self.add(Source::Freezer {
+                    unit,
+                    events,
+                    frozen,
+                })?;
+                self.freezing.insert(name.clone(), token);
+                Ok(false)
+            });
+        let result = match done {
+            Ok(false) => return None,
+            Ok(true) => Ok(()),
+            Err(error) => Err(error.to_string()),
+        };
+        Some(Event::Froze {
+            unit,
+            frozen,
+            result,
         })
     }
 

@@ -531,6 +531,8 @@ As under systemd on NixOS, a bare command name in an `ExecStart=` or other `Exec
 
 The system bus can start `systemd-machined` on demand. Its unit names `org.freedesktop.machine1` with `BusName=`, so the manager waits for that name before reporting the service active.
 
+`systemctl freeze` and `thaw` differ from systemd 262 in two ways. A unit that ends while frozen, say by `systemctl kill -s KILL`, is thawed and can start again, where systemd leaves it `frozen` and refuses both a start and a thaw. A shutdown thaws every frozen unit before it stops them, so each gets its `SIGTERM` and can save its data; systemd does not thaw them. A forced shutdown (`--force`) stops no units and thaws none.
+
 The systemd package supplies `systemd-run`. It can run a command in a service and wait for the exit status with `--wait`, pass the caller's standard streams with `--pipe` or put the caller in a new scope with `--scope`. Use `systemctl set-environment NAME=value` to set a variable for later services and `systemctl unset-environment NAME` to remove the override.
 
 ### Logins and lingering

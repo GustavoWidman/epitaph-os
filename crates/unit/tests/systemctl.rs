@@ -224,8 +224,6 @@ fn halt_poweroff_and_reboot_have_their_own_options() {
 #[test]
 fn what_this_manager_has_not_is_named() {
     for (text, what) in [
-        ("freeze a", "freeze"),
-        ("thaw a", "freeze"),
         ("bind a /x /y", "mounts into a running unit"),
         ("mount-image a /x /y", "mounts into a running unit"),
         ("log-level", "log level to read or set"),
@@ -258,6 +256,8 @@ fn what_this_manager_has_not_is_named() {
     }
     for text in [
         "clean a --what=state",
+        "freeze a",
+        "thaw a",
         "service-log-level a debug",
         "service-log-target a",
         "kill -s HUP a",
