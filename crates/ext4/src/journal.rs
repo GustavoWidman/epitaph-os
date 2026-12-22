@@ -53,7 +53,7 @@ const FLAG_LAST_TAG: u32 = 0x8;
 const CRC32C: u8 = 4;
 /// Where the superblock keeps its checksum, and how many bytes it covers.
 const SB_CHECKSUM_AT: usize = 0xFC;
-const SB_LEN: usize = 1024;
+pub(crate) const SB_LEN: usize = 1024;
 /// The bytes of a block header: magic, type, sequence.
 const HEADER: usize = 12;
 /// Where a commit block keeps its checksum and its time in seconds, and the
@@ -61,6 +61,26 @@ const HEADER: usize = 12;
 const COMMIT_CHECKSUM_AT: usize = 16;
 const COMMIT_SEC_AT: usize = 48;
 const COMMIT_LEN: usize = 64;
+
+/// The superblock of an empty journal of `blocks` blocks.
+#[cfg(feature = "craft")]
+pub(crate) fn empty(block_size: u32, blocks: u32) -> [u8; SB_LEN] {
+    let mut raw = [0; SB_LEN];
+    let words = [
+        (0x00, MAGIC),
+        (0x04, SUPERBLOCK_V2),
+        (0x0C, block_size),
+        (0x10, blocks),
+        // The first block of the log, the first sequence and one user.
+        (0x14, 1),
+        (0x18, 1),
+        (0x40, 1),
+    ];
+    for (at, word) in words {
+        put32(&mut raw, at, word);
+    }
+    raw
+}
 
 fn be32(bytes: &[u8], at: usize) -> u32 {
     u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])

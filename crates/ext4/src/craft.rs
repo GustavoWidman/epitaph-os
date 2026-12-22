@@ -4,9 +4,9 @@
 //! nodes; [`Builder::finish`] lays out the whole filesystem in memory: ext4
 //! with `metadata_csum`, `64bit`, `extents`, `flex_bg`, `sparse_super`,
 //! `dir_index`, `inline_data`, `ext_attr`, `huge_file`, `large_file`,
-//! `dir_nlink` and `extra_isize`, 256-byte inodes and no journal. Every
-//! group's bitmaps and inode table sit in group 0. The same calls always
-//! give the same bytes.
+//! `dir_nlink` and `extra_isize`, 256-byte inodes and no journal unless
+//! [`Builder::journal`] adds one. Every group's bitmaps and inode table sit
+//! in group 0. The same calls always give the same bytes.
 //!
 //! The builder panics on misuse: a duplicate or invalid name, a parent that
 //! is not a directory, contents that do not fit where they were asked to go,
@@ -27,19 +27,22 @@ use crate::inode::{
     self, BLOCK_AT, BLOCK_LEN, CHECKSUM_HI_AT, CHECKSUM_LO_AT, EXTENTS_FL, INDEX_FL, INLINE_DATA_FL,
 };
 use crate::superblock::{
-    desc_checksum, sparse_has_super, Superblock, CHECKSUM_AT, COMPAT_DIR_INDEX, DESC_CHECKSUM_AT,
-    INCOMPAT_64BIT, INCOMPAT_EXTENTS, INCOMPAT_FILETYPE, INCOMPAT_FLEX_BG, INCOMPAT_INLINE_DATA,
-    MAGIC, RO_COMPAT_HUGE_FILE, RO_COMPAT_METADATA_CSUM, RO_COMPAT_SPARSE_SUPER,
+    desc_checksum, sparse_has_super, Superblock, CHECKSUM_AT, COMPAT_DIR_INDEX, COMPAT_HAS_JOURNAL,
+    DESC_CHECKSUM_AT, INCOMPAT_64BIT, INCOMPAT_EXTENTS, INCOMPAT_FILETYPE, INCOMPAT_FLEX_BG,
+    INCOMPAT_INLINE_DATA, MAGIC, RO_COMPAT_HUGE_FILE, RO_COMPAT_METADATA_CSUM,
+    RO_COMPAT_SPARSE_SUPER,
 };
 use crate::xattr::{
     self, block_checksum, BLOCK_CHECKSUM_AT, BLOCK_HEADER_LEN, INDEX_SYSTEM, INLINE_DATA_NAME,
 };
-use crate::{FileType, Options as OpenOptions, Time};
+use crate::{journal, FileType, Options as OpenOptions, Time};
 
 /// The root directory's inode.
 pub const ROOT: u32 = inode::ROOT;
 /// `lost+found`, which every image has.
 pub const LOST_FOUND: u32 = 11;
+/// The inode of the journal, in an image that has one.
+const JOURNAL: u32 = 8;
 
 /// Features and flags only images the writer makes use; the reader needs
 /// nothing from them.
@@ -214,6 +217,24 @@ impl Builder {
         let parent = self.node(parent);
         parent.links += 1;
         ino
+    }
+
+    /// Gives the filesystem an empty journal of `blocks` blocks, of which
+    /// e2fsck wants 1024 at least.
+    pub fn journal(&mut self, blocks: u32) {
+        let block_size = self.options.block_size;
+        let mut data = vec![0; blocks as usize * block_size as usize];
+        data[..journal::SB_LEN].copy_from_slice(&journal::empty(block_size, blocks));
+        let mut node = Node::new(
+            FileType::Regular,
+            Body::File {
+                size: data.len() as u64,
+                block_map: false,
+                pieces: vec![(0, data, false)],
+            },
+        );
+        node.attrs.perm = 0o600;
+        self.nodes[JOURNAL as usize - 1] = Some(node);
     }
 
     /// A regular file with `data` in one extent.
@@ -532,7 +553,12 @@ impl Builder {
         put32(&mut b, 0x54, LOST_FOUND);
         put16(&mut b, 0x58, INODE_SIZE as u16);
         put16(&mut b, 0x5A, group);
-        put32(&mut b, 0x5C, COMPAT_EXT_ATTR | COMPAT_DIR_INDEX);
+        let mut compat = COMPAT_EXT_ATTR | COMPAT_DIR_INDEX;
+        if self.nodes[JOURNAL as usize - 1].is_some() {
+            compat |= COMPAT_HAS_JOURNAL;
+            put32(&mut b, 0xE0, JOURNAL);
+        }
+        put32(&mut b, 0x5C, compat);
         put32(
             &mut b,
             0x60,
