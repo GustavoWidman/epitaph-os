@@ -126,8 +126,9 @@ fn removing_leaves_what_other_lines_are_about() {
     let problems = apply(&root, "D /t\nx /t/x\nX /t/y\n");
     assert_eq!(problems, [""; 0]);
     assert_eq!(left(&root.join("t")), ["live", "sticky", "x", "y"]);
-    assert_eq!(left(&root.join("t/x")), ["below", "file"]);
-    assert_eq!(left(&root.join("t/y")), [""; 0]);
+    assert_eq!(left(&root.join("t/x")), ["below"]);
+    assert_eq!(left(&root.join("t/x/below")), ["file"]);
+    assert_eq!(left(&root.join("t/y")), ["file"]);
     held::remove(&root).unwrap();
 }
 

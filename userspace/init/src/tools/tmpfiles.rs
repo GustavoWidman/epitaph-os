@@ -894,8 +894,13 @@ impl<'a> Cleaner<'a> {
 impl Visitor for Cleaner<'_> {
     fn meet(&mut self, file: &Held, step: &held::Step) -> io::Result<bool> {
         let claim = self.claim(step.name).map(|item| item.kind);
-        // What another item is about is its business.
-        if step.found.dev() != self.device || claim.is_some_and(|kind| kind != Kind::ExcludeAlone) {
+        // What another item is about is its business. An X rule leaves what
+        // is in its directory to grow old, but not to be removed with a tree.
+        let is_entered = match claim {
+            None => true,
+            Some(kind) => kind == Kind::ExcludeAlone && self.before.is_some(),
+        };
+        if step.found.dev() != self.device || !is_entered {
             return Ok(false);
         }
         if step.found.is_dir() {
