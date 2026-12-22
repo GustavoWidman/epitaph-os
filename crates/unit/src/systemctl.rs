@@ -506,8 +506,8 @@ fn options(arguments: &[String]) -> Result<(Options, Vec<String>), String> {
                         Some(JobMode::parse(&mode).ok_or_else(|| format!("no job mode {mode}"))?);
                 }
                 // These ask for what is done anyway.
-                "-l" | "--full" | "--no-pager" | "--system" | "--no-ask-password" | "-r"
-                | "--recursive" | "--no-wall" | "--no-warn" | "-i" => {}
+                "-l" | "--full" | "--no-pager" | "--system" | "--no-ask-password" | "--no-wall"
+                | "--no-warn" | "-i" => {}
                 _ => return Err(format!("{UNKNOWN_OPTION} '{flag}'")),
             }
         }
