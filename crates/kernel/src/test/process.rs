@@ -280,7 +280,7 @@ impl Lone {
         let tree = tree(gone);
         let fs = Arc::new(FsContext::new(tree.root()));
         let namespaces = Namespaces::initial(tree.mounts().clone());
-        let made = orphan(&number, files, fs, namespaces, move || {
+        let made = orphan(&number, None, files, fs, namespaces, move || {
             body();
             sched::exit
         });

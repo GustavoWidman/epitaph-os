@@ -1498,7 +1498,15 @@ fn end_one(short: Short, pages: u64) -> Room {
             true => tree.ends_whole(of, group),
             false => None,
         };
-        let whole = whole.map(|whole| (whole, super::processes_within(tree, whole)));
+        let whole = whole.map(|whole| {
+            let mut processes = super::processes_within(tree, whole);
+            processes.retain(|process| may_end(process));
+            // Those that one of them is making come here only later.
+            for process in &processes {
+                process.membership().condemn(process.pid());
+            }
+            (whole, processes)
+        });
         (tree.path(group, cgroup::ROOT).unwrap_or_default(), whole)
     });
     let mm = memory_of(victim);
@@ -1529,7 +1537,7 @@ fn end_one(short: Short, pages: u64) -> Room {
         count_in(whole, Event::KillWhole);
         processes
             .iter()
-            .filter(|process| may_end(process) && !Arc::ptr_eq(process, victim))
+            .filter(|process| !Arc::ptr_eq(process, victim))
             .for_each(|process| {
                 say_killed(short, process, memory_of(process).as_deref());
                 end(process);
@@ -1565,13 +1573,24 @@ fn say_killed(short: Short, victim: &Process, mm: Option<&Mm>) {
     );
 }
 
+/// Has the group that pays for `process` run out of memory, as if it were to
+/// take more than it may ever have.
+#[cfg(feature = "ktest")]
+pub(crate) fn run_out(process: &Process) {
+    if let Some(account) = process.membership().payer().account() {
+        end_one(Short::Group(&account), account.max() + 1);
+    }
+}
+
 /// Ends `process`, and counts that for its group.
 fn end(process: &Arc<Process>) {
     count_in(process.membership().group(), Event::Kill);
     kill(process);
 }
 
+/// Ends `process` and what it is forking, which may share its memory.
 fn kill(process: &Arc<Process>) {
+    process.membership().condemn(process.pid());
     process.oom.end.chosen.store(true, Ordering::Relaxed);
     let _ = signal::send_process(process, signal::info(Signal::SIGKILL, SI_KERNEL));
 }

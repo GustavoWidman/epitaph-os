@@ -11,7 +11,7 @@ use vfs::{Caller, FdTable, FsContext};
 
 use super::{
     clone::enter_user, exit_thread, limits, pid, work, Birth, Completion, Counted, ExitStatus,
-    Group, Process, Resources, SignalHandlers, Thread, ThreadSignals, NO_ALTSTACK,
+    Group, Mm, Process, Resources, SignalHandlers, Thread, ThreadSignals, NO_ALTSTACK,
 };
 use crate::{
     arch::{CurrentArch, User},
@@ -53,7 +53,7 @@ pub fn start_init() {
         }
     }
     let namespaces = Namespaces::initial(vfs.mounts().clone());
-    match orphan(&number, files, fs_context, namespaces, move || {
+    match orphan(&number, None, files, fs_context, namespaces, move || {
         run_init(rdinit)
     }) {
         Ok((process, task)) => {
@@ -65,11 +65,13 @@ pub fn start_init() {
     }
 }
 
-/// A process of root's without a parent or an address space, that nothing
-/// finds until [`Process::publish`], and the task for its first thread,
-/// which runs `body` once it is in the process and woken.
+/// A process of root's without a parent, in the address space `mm` if it is to
+/// have one before it runs a program, that nothing finds until
+/// [`Process::publish`], and the task for its first thread, which runs `body`
+/// once it is in the process and woken.
 pub(crate) fn orphan(
     number: &pid::NewPid,
+    mm: Option<Arc<Mm>>,
     files: Arc<FdTable>,
     fs: Arc<FsContext>,
     namespaces: Arc<Namespaces>,
@@ -98,7 +100,7 @@ pub(crate) fn orphan(
         process.clone(),
         process.cred(),
         Some(Counted::thread(0)),
-        Resources::new(None, files, fs, namespaces),
+        Resources::new(mm, files, fs, namespaces),
         ThreadSignals::new(0, NO_ALTSTACK),
         CurrentArch::new_user_context(),
     );
@@ -136,7 +138,7 @@ pub(super) fn run_program(
     let started = Completion::new();
     let runs = Arc::new(AtomicBool::new(false));
     let (tell, result) = (started.clone(), runs.clone());
-    let made = orphan(&number, files, fs, namespaces, move || {
+    let made = orphan(&number, None, files, fs, namespaces, move || {
         prepare(super::current().process());
         execute(arguments, &[], move |ran| {
             result.store(ran.is_ok(), Ordering::Release);

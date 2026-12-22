@@ -24,8 +24,9 @@ pub struct Membership {
     group: AtomicU64,
     /// The threads must rest. Written under the hierarchy's lock.
     freezing: AtomicBool,
-    /// `cgroup.kill` ended the process, and ends what it is forking too.
-    /// Written under the hierarchy's lock.
+    /// The process is killed, and what it is forking is to end too. Written
+    /// before the signal is sent, and for all of a group under the hierarchy's
+    /// lock, so that none of its forks comes between.
     condemned: AtomicBool,
     /// What the pages of the process are charged to. Written as `group` is.
     payer: Payer,
@@ -61,8 +62,9 @@ impl Membership {
         self.freezing.swap(freezing, Ordering::AcqRel) != freezing
     }
 
-    /// Marks the process as one `cgroup.kill` ends; reports whether it is,
-    /// which init never is.
+    /// Marks the process as one that is killed along with what it is forking,
+    /// by `cgroup.kill` or for memory; reports whether it is, which init never
+    /// is.
     pub fn condemn(&self, pid: Pid) -> bool {
         if pid != 1 {
             self.condemned.store(true, Ordering::Release);
@@ -328,7 +330,8 @@ impl Birthplace {
     /// Makes `task` the first thread of `child` and publishes it, in the
     /// group that the calling `thread` is in by then unless the fork names
     /// one.
-    /// Reports whether `cgroup.kill` meant the child too.
+    /// Reports whether a kill of the group or of the parent meant the child
+    /// too.
     pub(crate) fn add_process(
         mut self,
         thread: &Thread,
