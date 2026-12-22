@@ -25,7 +25,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 use order::store_first;
-use translate::{tiered_unit, Arch, Exit, Features, Link, Site, State, Tier, Unit};
+use translate::{tiered_unit, Arch, Exit, Features, Incoming, Link, Site, State, Tier, Unit};
 
 // The arena begins with the gate, which stays for good.
 static START: AtomicUsize = AtomicUsize::new(0);
@@ -58,7 +58,6 @@ fn wait_output(sequence: u32) {
 static GENERATE: Lock<()> = Lock::new(());
 static EPOCH: AtomicU64 = AtomicU64::new(1);
 const BUCKETS: usize = 16384;
-const EDGES: usize = 2048;
 /// An ordered access that was at a misaligned address this often uses
 /// barriers from then on, as each time costs a signal.
 const MISALIGNED: u32 = 16;
@@ -154,7 +153,7 @@ struct Cache {
     /// The address of the way out of the gate.
     leave: usize,
     retired: VecDeque<(u64, usize)>,
-    incoming: Vec<Vec<(usize, Link)>>,
+    incoming: Incoming,
     text: BTreeMap<usize, Arc<Text>>,
     /// Faults of ordered accesses at a misaligned address, by guest PC.
     misaligned: BTreeMap<u64, u32>,
@@ -188,7 +187,7 @@ pub fn initialize(
         arena,
         leave: start + gate.leave,
         retired: VecDeque::new(),
-        incoming: alloc::vec![Vec::new(); EDGES],
+        incoming: Incoming::default(),
         text: BTreeMap::new(),
         misaligned: BTreeMap::new(),
     });
@@ -273,10 +272,8 @@ impl Cache {
             for &(pc, address) in &dead {
                 self.unlink(pc, address);
                 self.threads.clear(pc);
-                for &(from, link) in &self.incoming[slot(pc) % EDGES] {
-                    if link.target == pc {
-                        self.text[&from].patch(link, None);
-                    }
+                for (from, link) in self.incoming.to(pc) {
+                    self.text[&from].patch(link, None);
                 }
             }
             for (pc, address) in dead {
@@ -293,9 +290,7 @@ impl Cache {
                         );
                     }
                     for link in &text.unit.links {
-                        let edges = &mut self.incoming[slot(link.target) % EDGES];
-                        edges
-                            .retain(|&(source, edge)| source != from || edge.offset != link.offset);
+                        self.incoming.remove(from, *link);
                         // A suspended old caller must miss even if a successor
                         // is removed and reused in a later generation.
                         text.patch(*link, None);
@@ -390,14 +385,12 @@ impl Cache {
                     Some(text.entry()),
                 );
             }
-            for &(from, link) in &self.incoming[slot(pc) % EDGES] {
-                if link.target == pc {
-                    self.text[&from].patch(link, Some(text.entry()));
-                }
+            for (from, link) in self.incoming.to(pc) {
+                self.text[&from].patch(link, Some(text.entry()));
             }
         }
         for &link in &text.unit.links {
-            self.incoming[slot(link.target) % EDGES].push((address, link));
+            self.incoming.insert(address, link);
             if let Some(target) = self.find(link.target).filter(|t| !t.checked) {
                 text.patch(link, Some(target.entry()));
             }

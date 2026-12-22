@@ -21,7 +21,7 @@ mod simd;
 mod unit;
 mod x86;
 pub use emit::{gate, Gate};
-pub use unit::{tiered_unit, unit, Link, Tier, Unit};
+pub use unit::{tiered_unit, unit, Incoming, Link, Tier, Unit};
 
 pub use simd::fused::Fma;
 /// A faulting page reserved for synthetic x86 general protection faults.
