@@ -260,12 +260,14 @@ impl Flight {
     }
 
     /// Takes in an acknowledgment of all before `una` and of `blocks` past it,
-    /// which lie within what was sent.
+    /// which lie within what was sent. What made the peer send it left here at
+    /// `echoed` or before, if its timestamp says so.
     pub fn acknowledged(
         &mut self,
         now: Instant,
         una: Seq,
         blocks: impl Iterator<Item = (Seq, Seq)>,
+        echoed: Option<Instant>,
     ) {
         let highest = self.gaps.as_ref().and_then(|gaps| gaps.sacked.end());
         for (start, end) in blocks {
@@ -274,7 +276,8 @@ impl Flight {
             if end <= start || sacked.len() >= MAX_SACKED && !sacked.joins(start, end) {
                 continue;
             }
-            self.arrived(now, start, end, highest);
+            // The echo is not of what comes past a gap.
+            self.arrived(now, start, end, highest, None);
             let gaps = self.gaps_mut();
             gaps.sacked.add(start, end);
             gaps.lost.remove(start, end);
@@ -284,9 +287,9 @@ impl Flight {
         }
         if self.gaps.as_ref().is_none_or(|gaps| gaps.sacked.is_empty()) {
             // As most do: all of it was still on its way.
-            self.arrived_until(now, una);
+            self.arrived_until(now, una, echoed);
         } else {
-            self.arrived(now, self.una, una, highest);
+            self.arrived(now, self.una, una, highest, echoed);
             self.records.drop_until(una);
         }
         if let Some(gaps) = &mut self.gaps {
@@ -305,10 +308,10 @@ impl Flight {
 
     /// Learns from the records up to `una`, of which nothing arrived before, and
     /// forgets them.
-    fn arrived_until(&mut self, now: Instant, una: Seq) {
+    fn arrived_until(&mut self, now: Instant, una: Seq, echoed: Option<Instant>) {
         let mut start = self.una;
         while let Some(record) = self.records.get(0).filter(|_| start < una) {
-            self.arrived_part(now, record, start, record.end.min(una), None);
+            self.arrived_part(now, record, start, record.end.min(una), None, echoed);
             if record.end > una {
                 break;
             }
@@ -319,12 +322,19 @@ impl Flight {
 
     /// Learns from what of `start..end` was not known to have arrived.
     /// `highest` is the end of all that was.
-    fn arrived(&mut self, now: Instant, mut start: Seq, end: Seq, highest: Option<Seq>) {
+    fn arrived(
+        &mut self,
+        now: Instant,
+        mut start: Seq,
+        end: Seq,
+        highest: Option<Seq>,
+        echoed: Option<Instant>,
+    ) {
         while let Some((from, to)) = self.gaps().sacked.gap(start, end) {
             let mut from = from;
             let mut index = self.records.count_until(from);
             while let Some(record) = self.records.get(index).filter(|_| from < to) {
-                self.arrived_part(now, record, from, record.end.min(to), highest);
+                self.arrived_part(now, record, from, record.end.min(to), highest, echoed);
                 from = record.end;
                 index += 1;
             }
@@ -339,9 +349,15 @@ impl Flight {
         start: Seq,
         end: Seq,
         highest: Option<Seq>,
+        echoed: Option<Instant>,
     ) {
         if record.is_shared && end < record.end {
             // It went out before `at`, but nobody knows when.
+            return;
+        }
+        let is_older = |echoed: Instant| echoed.millis() < record.at.millis();
+        if record.is_repeat && echoed.is_some_and(is_older) {
+            // The first one was late, however long ago the repeat went out.
             return;
         }
         let rtt = now.since(record.at);
@@ -599,10 +615,10 @@ mod tests {
     fn what_later_segments_overtook_is_lost() {
         let mut flight = flight(10);
         // Two are few, and may have come early.
-        flight.acknowledged(at(100), seq(0), [part(4, 6)].into_iter());
+        flight.acknowledged(at(100), seq(0), [part(4, 6)].into_iter(), None);
         assert!(!find(&mut flight, 100));
         assert!(flight.look_at().is_some());
-        flight.acknowledged(at(101), seq(0), [part(4, 7)].into_iter());
+        flight.acknowledged(at(101), seq(0), [part(4, 7)].into_iter(), None);
         assert!(find(&mut flight, 101));
         assert_eq!(lost(&flight), [part(0, 4)]);
         assert_eq!(flight.in_flight(), 3 * MSS);
@@ -614,7 +630,7 @@ mod tests {
     #[test]
     fn two_segments_past_a_loss_make_it_known_a_little_later() {
         let mut flight = flight(3);
-        flight.acknowledged(at(100), seq(0), [part(1, 3)].into_iter());
+        flight.acknowledged(at(100), seq(0), [part(1, 3)].into_iter(), None);
         assert!(!find(&mut flight, 100));
         let time = flight.look_at().unwrap();
         assert!(time > at(2100) && time < at(2200), "{time:?}");
@@ -625,16 +641,16 @@ mod tests {
     #[test]
     fn a_repeat_that_is_lost_is_found_too() {
         let mut flight = flight(8);
-        flight.acknowledged(at(100), seq(0), [part(1, 4)].into_iter());
+        flight.acknowledged(at(100), seq(0), [part(1, 4)].into_iter(), None);
         assert!(find(&mut flight, 100));
         flight.sent(at(110), seq(0), seq(1), MSS);
         assert_eq!(flight.lost(), 0);
         flight.sent(at(120), seq(8), seq(9), MSS);
         // Those that were on their way before it tell nothing of it.
-        flight.acknowledged(at(130), seq(0), [part(1, 8)].into_iter());
+        flight.acknowledged(at(130), seq(0), [part(1, 8)].into_iter(), None);
         assert!(!find(&mut flight, 130));
         assert_eq!(flight.look_at(), None);
-        flight.acknowledged(at(220), seq(0), [part(1, 9)].into_iter());
+        flight.acknowledged(at(220), seq(0), [part(1, 9)].into_iter(), None);
         assert!(flight.find_lost(at(220), true, None, MSS));
         assert_eq!(lost(&flight), [part(0, 1)]);
     }
@@ -642,10 +658,10 @@ mod tests {
     #[test]
     fn the_end_is_lost_when_a_repeat_overtakes_it() {
         let mut flight = flight(8);
-        flight.acknowledged(at(100), seq(0), [part(1, 4)].into_iter());
+        flight.acknowledged(at(100), seq(0), [part(1, 4)].into_iter(), None);
         assert!(find(&mut flight, 100));
         flight.sent(at(101), seq(0), seq(1), MSS);
-        flight.acknowledged(at(201), seq(4), empty());
+        flight.acknowledged(at(201), seq(4), empty(), None);
         assert!(flight.find_lost(at(201), true, None, MSS));
         assert_eq!(lost(&flight), [part(4, 8)]);
     }
@@ -653,24 +669,42 @@ mod tests {
     #[test]
     fn a_repeat_that_arrives_too_early_was_the_first_one() {
         let mut flight = flight(8);
-        flight.acknowledged(at(100), seq(0), [part(1, 4)].into_iter());
+        flight.acknowledged(at(100), seq(0), [part(1, 4)].into_iter(), None);
         assert!(find(&mut flight, 100));
         flight.sent(at(101), seq(0), seq(1), MSS);
-        flight.acknowledged(at(102), seq(4), empty());
+        flight.acknowledged(at(102), seq(4), empty(), None);
         assert!(!flight.find_lost(at(102), true, None, MSS));
         assert_eq!(flight.lost(), 0);
     }
 
     #[test]
+    fn a_repeat_that_is_not_echoed_did_not_arrive() {
+        const MS: u64 = 1000;
+        // What is lost once an acknowledgment comes after a stall.
+        let lost_with = |echoed| {
+            let mut flight = flight(8);
+            flight.acknowledged(at(MS), seq(0), [part(1, 4)].into_iter(), None);
+            assert!(find(&mut flight, MS));
+            flight.sent(at(MS), seq(0), seq(1), MSS);
+            flight.acknowledged(at(30 * MS), seq(4), empty(), echoed);
+            flight.find_lost(at(30 * MS), true, None, MSS);
+            lost(&flight)
+        };
+        assert_eq!(lost_with(Some(at(MS - 1))), []);
+        assert_eq!(lost_with(Some(at(MS))), [part(4, 8)]);
+        assert_eq!(lost_with(None), [part(4, 8)]);
+    }
+
+    #[test]
     fn a_connection_whose_segments_overtake_each_other_waits() {
         let mut flight = flight(10);
-        flight.acknowledged(at(100), seq(0), [part(1, 3)].into_iter());
+        flight.acknowledged(at(100), seq(0), [part(1, 3)].into_iter(), None);
         assert!(!find(&mut flight, 100));
         // The first one comes after all.
-        flight.acknowledged(at(101), seq(3), empty());
+        flight.acknowledged(at(101), seq(3), empty(), None);
         assert!(flight.is_reordered);
         // Three past a gap are no proof any more.
-        flight.acknowledged(at(104), seq(3), [part(4, 9)].into_iter());
+        flight.acknowledged(at(104), seq(3), [part(4, 9)].into_iter(), None);
         assert!(!find(&mut flight, 104));
         let time = flight.look_at().unwrap();
         assert!(flight.find_lost(time, false, None, MSS));
@@ -695,7 +729,7 @@ mod tests {
         flight.sent(at(101), seq(0), seq(1), MSS);
         flight.was_needless(MSS);
         assert_eq!(window(&flight), 40);
-        flight.acknowledged(at(200), seq(8), empty());
+        flight.acknowledged(at(200), seq(8), empty(), None);
         flight.sent(at(201), seq(8), seq(9), MSS);
         flight.lose_first(MSS);
         flight.sent(at(300), seq(8), seq(9), MSS);
@@ -715,13 +749,13 @@ mod tests {
     fn a_loss_within_what_was_sent_at_once_is_found() {
         let mut flight = Flight::new(seq(0));
         flight.sent(at(0), seq(0), seq(40), MSS);
-        flight.acknowledged(at(100), seq(3), [part(4, 8)].into_iter());
+        flight.acknowledged(at(100), seq(3), [part(4, 8)].into_iter(), None);
         assert!(find(&mut flight, 100));
         assert_eq!(lost(&flight), [part(3, 4)]);
         flight.sent(at(101), seq(3), seq(4), MSS);
         assert_eq!(flight.in_flight(), 33 * MSS);
         // The rest keeps its time.
-        flight.acknowledged(at(110), seq(3), [part(10, 12)].into_iter());
+        flight.acknowledged(at(110), seq(3), [part(10, 12)].into_iter(), None);
         assert!(find(&mut flight, 110));
         assert_eq!(lost(&flight), [part(8, 10)]);
         assert!(!flight.is_reordered);
@@ -736,7 +770,7 @@ mod tests {
             }
             let before = flight.records.spare();
             assert!(before >= count - 1);
-            flight.acknowledged(at(count as u64), seq(count), empty());
+            flight.acknowledged(at(count as u64), seq(count), empty(), None);
             let after = flight.records.spare();
             assert_eq!(after, if count <= MAX_SPARE { before } else { 0 });
             assert!(count > 1 || after == 0);
@@ -766,9 +800,9 @@ mod tests {
         flight.sent(at(70), seq(0) + 10, seq(0) + 20, MSS);
         assert_eq!(flight.records.len(), 1);
         // The first write took a hundred, not thirty.
-        flight.acknowledged(at(100), seq(0) + 10, empty());
+        flight.acknowledged(at(100), seq(0) + 10, empty(), None);
         assert!(flight.min_rtt.is_none() && flight.newest.is_none());
-        flight.acknowledged(at(170), seq(0) + 20, empty());
+        flight.acknowledged(at(170), seq(0) + 20, empty(), None);
         assert_eq!(flight.min_rtt.unwrap().0.as_micros(), 100);
     }
 
@@ -777,26 +811,26 @@ mod tests {
         let count = 2048;
         let mut flight = flight(count);
         for index in (1..count).step_by(2) {
-            flight.acknowledged(at(5000), seq(0), [part(index, index + 1)].into_iter());
+            flight.acknowledged(at(5000), seq(0), [part(index, index + 1)].into_iter(), None);
         }
         assert_eq!(flight.gaps().sacked.len(), 512);
         // What makes none more still counts.
-        flight.acknowledged(at(5000), seq(0), [part(2, 3)].into_iter());
+        flight.acknowledged(at(5000), seq(0), [part(2, 3)].into_iter(), None);
         assert_eq!(flight.gaps().sacked.len(), 511);
-        flight.acknowledged(at(5000), seq(count), empty());
+        flight.acknowledged(at(5000), seq(count), empty(), None);
         assert_eq!((flight.in_flight(), flight.memory()), (0, 0));
     }
 
     #[test]
     fn a_peer_may_forget_what_it_said_it_had() {
         let mut flight = flight(4);
-        flight.acknowledged(at(100), seq(0), [part(1, 2)].into_iter());
+        flight.acknowledged(at(100), seq(0), [part(1, 2)].into_iter(), None);
         flight.lose_all();
         assert_eq!(lost(&flight), [part(0, 1), part(2, 4)]);
-        flight.acknowledged(at(101), seq(1), empty());
+        flight.acknowledged(at(101), seq(1), empty(), None);
         assert_eq!(flight.next_lost(), Some(part(2, 4)));
         let mut flight = self::flight(4);
-        flight.acknowledged(at(100), seq(0), [part(0, 2)].into_iter());
+        flight.acknowledged(at(100), seq(0), [part(0, 2)].into_iter(), None);
         flight.lose_all();
         assert_eq!(lost(&flight), [part(0, 4)]);
     }
@@ -833,7 +867,7 @@ mod tests {
                     };
                     let blocks = [block(), block()];
                     let una = una + next(length + 1).min(next(6 * MSS));
-                    flight.acknowledged(time, una, blocks.into_iter());
+                    flight.acknowledged(time, una, blocks.into_iter(), None);
                     flight.find_lost(time, next(2) == 0, None, MSS);
                 }
                 _ if next(20) == 0 => flight.lose_all(),
