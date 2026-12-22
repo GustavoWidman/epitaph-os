@@ -547,6 +547,19 @@ pub struct OpenFile {
     told: Told,
 }
 
+/// What a write as `flags` say makes durable before it returns: with
+/// `O_SYNC` the metadata too (`false`), with `O_DSYNC` the data (`true`). On a
+/// file with no direct path to its disk, `O_DIRECT` is taken as `O_DSYNC`: the
+/// data goes through the page cache, but is on the disk when the write
+/// returns.
+fn wanted_sync(flags: OpenFlags, inode: &Arc<dyn Inode>) -> Option<bool> {
+    let direct = flags.contains(OpenFlags::O_DIRECT) && inode.direct_alignment().is_none();
+    if flags.contains(OpenFlags::O_SYNC) {
+        return Some(false);
+    }
+    (flags.contains(OpenFlags::O_DSYNC) || direct).then_some(true)
+}
+
 /// Where a write with `flags` goes: to the end with `O_APPEND`, otherwise to
 /// `offset`.
 fn write_at(flags: OpenFlags, offset: u64) -> WriteAt {
@@ -1280,19 +1293,20 @@ impl OpenFile {
         path.inode().fsync_told(datasync, &self.told)
     }
 
-    /// Makes a write durable before it returns when its flags ask:
-    /// `O_SYNC` with the metadata, `O_DSYNC` the data. On a file with no
-    /// direct path to its disk, `O_DIRECT` is taken as `O_DSYNC`: the data
-    /// goes through the page cache, but is on the disk when the write
-    /// returns.
+    /// Makes a write durable before it returns when its flags ask.
     fn sync_written(&self, flags: OpenFlags, inode: &Arc<dyn Inode>) -> Result<()> {
-        let direct = flags.contains(OpenFlags::O_DIRECT) && inode.direct_alignment().is_none();
-        if flags.contains(OpenFlags::O_SYNC) {
-            inode.fsync_told(false, &self.told)
-        } else if flags.contains(OpenFlags::O_DSYNC) || direct {
-            inode.fsync_told(true, &self.told)
-        } else {
-            Ok(())
+        match wanted_sync(flags, inode) {
+            None => Ok(()),
+            Some(datasync) => inode.fsync_told(datasync, &self.told),
+        }
+    }
+
+    /// Whether a write as `flags` say waits for the disk before it returns,
+    /// even for a caller that must not wait.
+    pub fn syncs_writes(&self, flags: OpenFlags) -> bool {
+        match (&self.io, &self.path) {
+            (Io::Inode(_), Some(path)) => wanted_sync(flags, path.inode()).is_some(),
+            _ => false,
         }
     }
 

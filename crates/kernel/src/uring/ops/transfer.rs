@@ -165,6 +165,14 @@ impl Transfer {
                 Err(err) => return self.end(Err(err)),
             }
         }
+        // A worker waits for the disk, so it gets the write before any of it
+        // is made.
+        if !waits && self.is_write && file.syncs_writes(manner.flags) {
+            return match manner.nowait {
+                true => self.end(Err(Errno::EAGAIN)),
+                false => Flow::Worker(Class::Bounded),
+            };
+        }
         loop {
             let moved = match waits {
                 true => manner.run(|| self.move_some(file, manner)),
