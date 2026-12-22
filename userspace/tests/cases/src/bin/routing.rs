@@ -504,6 +504,80 @@ fn gateways() {
     }
 }
 
+/// What gateways and lists of hops IPv6 takes, and what it takes away.
+fn hops_of_ipv6() {
+    let fork = Fork::new();
+    let here = &fork.here;
+    let (left, right) = (here.index("left"), here.index("right"));
+    let oif = left.to_ne_bytes();
+    let to = "fd09::/16";
+    let add = |via: &str, more: &[(u16, &[u8])]| here.try_route(RTN_UNICAST, to, via, more);
+
+    // Every link has all link-local addresses, with a route to them or not.
+    let link_local = octets("fe80::".parse().unwrap()).1;
+    let mut body = rtmsg(AF_INET6 as u8, 64);
+    body[4..].fill(0);
+    let subnet = [(RTA_DST, &link_local[..]), (RTA_OIF, &oif)];
+    let code = here.ask(RTM_DELROUTE, 0, &body, &subnet);
+    expect(code, 0, "no route to link-local addresses");
+    expect(add("fe80::9", &[]), -EINVAL, "one of no link");
+    expect(add("fe80::9", &[(RTA_OIF, &oif)]), 0, "one of a link");
+    expect(here.forget(to), 0, "a route deleted");
+    // The machine has one of these on the other link.
+    here.address("right", "fe80::77/64");
+    expect(add("fe80::77", &[(RTA_OIF, &oif)]), 0, "one like its own");
+    expect(here.forget(to), 0, "a route deleted");
+    let other = right.to_ne_bytes();
+    let code = add("fe80::77", &[(RTA_OIF, &other)]);
+    expect(code, -EINVAL, "its own");
+
+    let without = [&8u16.to_ne_bytes()[..], &[0, 0], &oif].concat();
+    let list = [hop(right, 1, "fd02::2"), without.clone()].concat();
+    let code = add("", &[(RTA_MULTIPATH, &list)]);
+    expect(code, -EINVAL, "a hop without a gateway");
+    let code = add("fd01::2", &[(RTA_MULTIPATH, &list)]);
+    expect(code, 0, "a hop with the gateway of its route");
+    expect(here.forget(to), 0, "a route deleted");
+
+    // A list of hops deletes those, in whatever order it has them.
+    let three = [
+        hop(left, 1, "fd01::2"),
+        hop(left, 1, "fd01::3"),
+        hop(right, 1, "fd02::2"),
+    ];
+    expect(
+        add("", &[(RTA_MULTIPATH, &three.concat())]),
+        0,
+        "three hops",
+    );
+    let bytes = octets("fd09::".parse().unwrap()).1;
+    let delete = |hops: &[u8]| {
+        let mut body = rtmsg(AF_INET6 as u8, 16);
+        body[4..].fill(0);
+        let attributes = [(RTA_DST, &bytes[..]), (RTA_MULTIPATH, hops)];
+        here.ask(RTM_DELROUTE, 0, &body, &attributes)
+    };
+    let two = [three[1].clone(), three[0].clone()].concat();
+    expect(delete(&two), 0, "two hops deleted");
+    for n in 1..9 {
+        leads(here, &format!("fd09::{n}"), &[], "right");
+    }
+    let gone = [three[0].clone(), three[2].clone()].concat();
+    const ESRCH: i32 = 3;
+    // The one that is there goes, and the other fails the request.
+    expect(
+        delete(&gone),
+        -ESRCH,
+        "the last hop beside one that is gone",
+    );
+    expect(way(here, "fd09::1", &[]), Err(ENETUNREACH), "no hop");
+    expect(delete(&gone), -ESRCH, "no hops deleted");
+
+    here.set("ipv6/conf/left/disable_ipv6", 1);
+    let code = add("", &[(RTA_OIF, &oif)]);
+    expect(code, -EACCES, "an interface without IPv6");
+}
+
 /// `struct rtnexthop` with its gateway.
 fn hop(index: i32, weight: u8, via: &str) -> Vec<u8> {
     let (_, bytes) = octets(via.parse().unwrap());
@@ -1025,6 +1099,7 @@ fn main() {
     routes();
     gateways();
     hops();
+    hops_of_ipv6();
     marks();
     packet_information();
     strangers();
