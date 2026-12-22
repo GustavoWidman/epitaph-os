@@ -272,3 +272,12 @@ fn swap_is_charged_apart_from_memory_and_keeps_the_account() {
     assert_eq!(*gone.lock().unwrap(), ["low"]);
     assert_eq!((low.pages(), low.swap()), (0, 0));
 }
+
+#[test]
+fn a_line_of_accounts_goes_one_after_the_other() {
+    let mut deepest = account("top", None);
+    for _ in 0..100_000 {
+        deepest = account("below", Some(&deepest));
+    }
+    drop(deepest);
+}
