@@ -57,8 +57,13 @@ pub fn futex(address: u64, op: u32, val: u32, timeout: u64, address2: u64, val3:
             };
             work::through(|| futex::wait(address, key, val, bitset, deadline, restart))
         }
-        FUTEX_WAKE => futex::wake(key, val, MATCH_ANY),
-        FUTEX_WAKE_BITSET => futex::wake(key, val, val3),
+        FUTEX_WAKE | FUTEX_WAKE_BITSET => {
+            let bitset = match command {
+                FUTEX_WAKE => MATCH_ANY,
+                _ => val3,
+            };
+            futex::wake(key, at_least_one(val), bitset)
+        }
         FUTEX_REQUEUE | FUTEX_CMP_REQUEUE => {
             let requeue_count = timeout as u32;
             if (val as i32) < 0 || (requeue_count as i32) < 0 {
@@ -81,7 +86,8 @@ pub fn futex(address: u64, op: u32, val: u32, timeout: u64, address2: u64, val3:
     }
 }
 
-/// How many `FUTEX_WAKE_OP` wakes for `count`, which is no less than one.
+/// How many a wake for `count` wakes. Linux compares after it woke one, so no
+/// count is less than that.
 fn at_least_one(count: u32) -> u32 {
     (count as i32).max(1) as u32
 }
