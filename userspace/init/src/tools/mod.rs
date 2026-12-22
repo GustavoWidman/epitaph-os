@@ -105,6 +105,9 @@ fn end(action: EmergencyAction, no_sync: bool) -> i32 {
             EmergencyAction::HaltForce => {
                 libc::reboot(libc::RB_HALT_SYSTEM);
             }
+            EmergencyAction::KexecForce => {
+                libc::reboot(libc::LINUX_REBOOT_CMD_KEXEC);
+            }
             _ => {
                 libc::reboot(libc::RB_POWER_OFF);
             }

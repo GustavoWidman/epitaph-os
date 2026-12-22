@@ -929,7 +929,7 @@ fn systemctl_selects_the_manager_before_parsing_its_commands() {
 
 fn call(line: &str) -> Result<Call, String> {
     let arguments: Vec<String> = line.split_whitespace().map(str::to_string).collect();
-    systemctl::parse(&arguments)
+    systemctl::parse(&arguments, false)
 }
 
 /// What a query answers.
@@ -1052,6 +1052,44 @@ fn systemctl_reads_verbs_names_and_options() {
     }
     assert!(!call("status x").unwrap().changes_state());
     assert!(call("start x").unwrap().changes_state());
+}
+
+#[test]
+fn a_loaded_kernel_starts_in_place_of_a_restart() {
+    let call = |line: &str, kernel_is_loaded| {
+        let arguments: Vec<String> = line.split_whitespace().map(str::to_string).collect();
+        systemctl::parse(&arguments, kernel_is_loaded)
+    };
+    let target = |name| {
+        Ok(Call::Jobs {
+            request: Request::Start,
+            units: vec![Name::new(name)],
+            mode: JobMode::ReplaceIrreversibly,
+            wait: false,
+            quiet: false,
+        })
+    };
+    assert_eq!(call("reboot", false), target("reboot.target"));
+    assert_eq!(call("reboot", true), target("kexec.target"));
+    assert_eq!(call("kexec", true), target("kexec.target"));
+    assert_eq!(
+        call("kexec", false),
+        Err("No kexec kernel loaded.".to_string())
+    );
+    let system = |action| Ok(Call::System(action));
+    assert_eq!(
+        call("reboot -f", true),
+        system(EmergencyAction::RebootForce)
+    );
+    assert_eq!(
+        call("--force kexec", true),
+        system(EmergencyAction::KexecForce)
+    );
+    // The kernel was unloaded since, and the units have stopped.
+    assert_eq!(
+        call("--force kexec", false),
+        system(EmergencyAction::KexecForce)
+    );
 }
 
 #[test]

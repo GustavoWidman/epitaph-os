@@ -126,6 +126,10 @@ A service that needs a device node can require and order itself after the corres
 systemd.services.example.unitConfig.X-Epitaph-DefaultBarriers = "systemd";
 ```
 
+### A new kernel without the firmware
+
+While a kernel is loaded with `kexec_file_load`, `systemctl reboot` and `reboot` stop the units as always and then start that kernel instead of the firmware. `systemctl kexec` does the same and fails with `No kexec kernel loaded.` if there is none; unlike systemd's it does not look for one in the boot loader's entries. `systemctl reboot --force` always goes through the firmware. A unit's `SuccessAction=`, `FailureAction=` and similar take `kexec` and `kexec-force`, and PID 1 takes `SIGRTMIN+6` for `kexec.target`. If the kernel is gone by the time the units have stopped, the machine restarts through the firmware. [boot.md](boot.md#starting-another-kernel) says what kernels can be loaded and what happens to the machine.
+
 ### DHCP at boot
 
 dhcpcd waits before its first DHCP request and router solicitation, for a random time of up to two seconds, so that machines that start together do not all ask at once. `network-online.target` and every service behind it wait too. `nixos/network.nix` puts `nodelay` first in `networking.dhcpcd.extraConfig`, which makes dhcpcd ask at once, as systemd-networkd does. NixOS writes an `interface` block for each interface with a static IPv6 address before these lines, so on such a machine `nodelay` and `noarp` hold for the last of those interfaces only.

@@ -1944,6 +1944,7 @@ impl<F: Files> Manager<F> {
             EmergencyAction::None => return,
             EmergencyAction::Poweroff => "poweroff.target",
             EmergencyAction::Reboot => "reboot.target",
+            EmergencyAction::Kexec => "kexec.target",
             EmergencyAction::Halt => "halt.target",
             force => {
                 self.log_unit(unit, 5, format!("unit {why}, ending the system"));

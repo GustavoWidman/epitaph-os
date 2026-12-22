@@ -21,6 +21,11 @@ const LAST_WORDS: Duration = Duration::from_secs(5);
 /// What cannot be unmounted, as it is where this process or the kernel is.
 const KEPT: [&str; 5] = ["/", "/proc", "/sys", "/dev", "/run"];
 
+/// Whether the kernel has another one ready to start.
+pub fn kernel_is_loaded() -> bool {
+    fs::read_to_string("/sys/kernel/kexec_loaded").is_ok_and(|text| text.trim() == "1")
+}
+
 /// Ends every process, unmounts every filesystem and switches the machine
 /// off, or starts it again.
 pub fn end(action: EmergencyAction, log: &mut Log, manager: &Units) -> ! {
@@ -48,6 +53,9 @@ pub fn end(action: EmergencyAction, log: &mut Log, manager: &Units) -> ! {
         EmergencyAction::Reboot | EmergencyAction::RebootForce => {
             (libc::RB_AUTOBOOT, "restarting the system")
         }
+        EmergencyAction::Kexec | EmergencyAction::KexecForce => {
+            (libc::LINUX_REBOOT_CMD_KEXEC, "starting the loaded kernel")
+        }
         EmergencyAction::Halt | EmergencyAction::HaltForce => {
             (libc::RB_HALT_SYSTEM, "halting the system")
         }
@@ -58,10 +66,17 @@ pub fn end(action: EmergencyAction, log: &mut Log, manager: &Units) -> ! {
         console.finish(LAST_WORDS);
     }
     // SAFETY: no pointers. The kernel does not return from it, unless it
-    // cannot do what it is asked, when nothing is left to do but wait.
+    // cannot do what it is asked. Without a loaded kernel the machine starts
+    // again as always; then nothing is left to do but wait.
     unsafe {
         match command {
             libc::RB_AUTOBOOT => sys::restart(),
+            libc::LINUX_REBOOT_CMD_KEXEC => {
+                libc::reboot(command);
+                let problem = "no kernel to start, restarting the system";
+                log.say(manager, None, 4, problem);
+                sys::restart();
+            }
             _ => {
                 libc::reboot(command);
             }

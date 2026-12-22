@@ -608,6 +608,7 @@ impl Init {
             libc::SIGRTMIN() + 3,
             libc::SIGRTMIN() + 4,
             libc::SIGRTMIN() + 5,
+            libc::SIGRTMIN() + 6,
         ];
         self.add(Source::Signals(sys::signal_descriptor(&signals)?))?;
         self.add(Source::Complaints(complaints))?;
@@ -1259,6 +1260,9 @@ impl Init {
             signal if signal == libc::SIGRTMIN() + 4 => {
                 ("poweroff.target", JobMode::ReplaceIrreversibly)
             }
+            signal if signal == libc::SIGRTMIN() + 6 => {
+                ("kexec.target", JobMode::ReplaceIrreversibly)
+            }
             _ => ("reboot.target", JobMode::ReplaceIrreversibly),
         };
         self.start_unit(unit, mode);
@@ -1575,7 +1579,7 @@ impl Init {
             }
             return;
         }
-        let call = match systemctl::parse(arguments) {
+        let call = match systemctl::parse(arguments, shutdown::kernel_is_loaded()) {
             Ok(call) => call,
             Err(problem) => return client.answer(&Reply::refused(problem)),
         };
