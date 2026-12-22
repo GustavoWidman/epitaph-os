@@ -114,6 +114,13 @@ pub(super) fn tcp_sockets(net: &Net) -> Vec<Arc<TcpSocket>> {
     listeners.chain(net.inet.connections.all()).collect()
 }
 
+/// The sockets of `net` that have a port and neither listen nor have a
+/// connection. `/proc/net/tcp` has none of them, as on Linux.
+pub(super) fn bound_tcp_sockets(net: &Net) -> impl Iterator<Item = Arc<TcpSocket>> {
+    let sockets = net.inet.tcp.sockets().into_iter();
+    sockets.filter(|socket| socket.is_closed())
+}
+
 pub(super) fn tcp_lines(net: &Net) -> impl Iterator<Item = SocketLine> {
     let sockets = tcp_sockets(net);
     sockets.into_iter().map(|socket| socket.proc_entry())

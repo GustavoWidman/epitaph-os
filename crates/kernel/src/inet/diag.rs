@@ -7,6 +7,9 @@ use net::tcp::{Info, Timer};
 use super::{icmp::RawSocket, proc::SocketLine, Common};
 use crate::namespace::Net;
 
+/// The state of a socket without a connection.
+pub const CLOSED: u8 = 7;
+
 /// A socket as it was when it was listed.
 pub struct Shown {
     pub line: SocketLine,
@@ -26,7 +29,15 @@ pub struct Shown {
 /// The sockets of `net` that speak TCP: the listeners, then the connections.
 pub fn tcp(net: &Net) -> Vec<Shown> {
     let sockets = super::proc::tcp_sockets(net);
-    sockets.iter().map(|socket| socket.shown()).collect()
+    let shown = sockets.iter().map(|socket| socket.shown());
+    shown.filter(|shown| shown.line.state != CLOSED).collect()
+}
+
+/// Those that only have a port.
+pub fn bound_tcp(net: &Net) -> Vec<Shown> {
+    let sockets = super::proc::bound_tcp_sockets(net);
+    let shown = sockets.map(|socket| socket.shown());
+    shown.filter(|shown| shown.line.state == CLOSED).collect()
 }
 
 pub fn udp(net: &Net) -> Vec<Shown> {

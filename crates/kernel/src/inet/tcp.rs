@@ -1853,6 +1853,15 @@ impl TcpSocket {
         matches!(self.state.lock().phase, Phase::Listening(_))
     }
 
+    /// Whether it neither listens nor has a connection.
+    pub fn is_closed(&self) -> bool {
+        match &self.look().phase {
+            Phase::Idle => true,
+            Phase::Listening(_) => false,
+            Phase::Connected(connection) => connection.state() == TcpState::Closed,
+        }
+    }
+
     /// What `TCP_INFO` reports.
     pub fn info(&self) -> tcp::Info {
         let state = self.look();
@@ -2661,6 +2670,7 @@ impl TcpSocket {
         }
         Shown {
             shutdown: match line.state {
+                _ if matches!(state.phase, Phase::Idle) => 0,
                 // FIN_WAIT1 and 2, CLOSE_WAIT, and those with both ends
                 // closed.
                 4 | 5 => 2,
