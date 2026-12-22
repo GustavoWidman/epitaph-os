@@ -825,7 +825,7 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
                 TCP_SYNCNT => int(options.syn_count.into()),
                 TCP_DEFER_ACCEPT => int(options.defer_accept.into()),
                 TCP_USER_TIMEOUT => int(options.user_timeout.into()),
-                TCP_QUICKACK => int(options.quickack.into()),
+                TCP_QUICKACK => int(tcp.acks_quickly().into()),
                 TCP_MAXSEG => int(match tcp.info().snd_mss {
                     0 if options.max_segment != 0 => options.max_segment,
                     0 => 536,

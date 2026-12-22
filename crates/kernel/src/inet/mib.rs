@@ -277,6 +277,7 @@ pub fn netstat(net: &Net) -> String {
             ("TCPWinProbe", get(Stat::WindowProbe)),
             ("TCPKeepAlive", get(Stat::KeepAlive)),
             ("DelayedACKs", get(Stat::DelayedAck)),
+            ("TCPAckCompressed", get(Stat::AckCompressed)),
             ("TCPMigrateReqSuccess", get(Stat::TcpMigrateReqSuccess)),
             ("TCPMigrateReqFailure", get(Stat::TcpMigrateReqFailure)),
         ],

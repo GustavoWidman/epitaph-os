@@ -4,8 +4,8 @@
 use core::{net::SocketAddr, time::Duration};
 
 use super::{
-    build, flight::Flight, paws::PeerClock, recv::ReceiveQueue, send::SendQueue, Config, Counter,
-    Error, Events, Info, Output, Segment, Seq, State, Timer,
+    ack::Acks, build, flight::Flight, paws::PeerClock, recv::ReceiveQueue, send::SendQueue, Config,
+    Counter, Error, Events, Info, Output, Segment, Seq, State, Timer,
 };
 use crate::{
     bytes::{Bytes, Payload},
@@ -18,8 +18,6 @@ const INITIAL_RTO: Duration = Duration::from_secs(1);
 /// Linux's `TCP_RTO_MIN` and `TCP_RTO_MAX`.
 const MIN_RTO: Duration = Duration::from_millis(200);
 const MAX_RTO: Duration = Duration::from_secs(120);
-/// Linux's `TCP_DELACK_MIN`.
-const DELAYED_ACK: Duration = Duration::from_millis(40);
 /// Linux's `TCP_TIMEWAIT_LEN`.
 const TIME_WAIT: Duration = Duration::from_secs(60);
 /// How long `TCP_CORK` or `MSG_MORE` may hold a partial segment.
@@ -37,9 +35,6 @@ const ORPHAN_PROBES: u32 = 8;
 const INITIAL_WINDOW: usize = 10;
 /// The window scale offered, Linux's for its default `tcp_rmem`.
 const WINDOW_SCALE: u8 = 7;
-/// Segments acknowledged at once at the start of a connection, before
-/// delayed acknowledgments begin, as Linux's quick-ack mode does.
-const QUICK_ACKS: u32 = 16;
 /// The MSS assumed when the peer sends none, RFC 9293 and RFC 8200.
 const DEFAULT_MSS_V4: usize = 536;
 const DEFAULT_MSS_V6: usize = 1220;
@@ -191,8 +186,7 @@ pub struct Connection {
     last_heard: Instant,
 
     ack_now: bool,
-    unacked_segments: u32,
-    quick_acks: u32,
+    acks: Acks,
     /// The program closed the socket: it reads nothing more.
     orphaned: bool,
     /// The last data came through [`Connection::take_over`], from a peer that
@@ -299,8 +293,7 @@ impl Connection {
             keepalive_probes: 0,
             last_heard: now,
             ack_now: false,
-            unacked_segments: 0,
-            quick_acks: if config.quick_ack { QUICK_ACKS } else { 0 },
+            acks: Acks::new(config.quick_ack),
             orphaned: false,
             is_seen: false,
             stats: Stats {
@@ -544,12 +537,13 @@ impl Connection {
     }
 
     /// Takes up to `max` bytes, in one slice.
+    ///
+    /// [`Self::answer_read`] follows the last piece of a read.
     pub fn read(&mut self, max: usize) -> Option<Bytes> {
         let bytes = self.receive.take(max)?;
         if self.urgent_in.is_some_and(|at| at < self.read_to()) {
             self.urgent_in = None;
         }
-        self.check_window_update();
         Some(bytes)
     }
 
@@ -564,29 +558,78 @@ impl Connection {
         self.receive.peek(offset, max)
     }
 
-    /// Whether a read needs output to advertise a window update.
-    pub fn window_update_pending(&self) -> bool {
+    /// The program read, which made room. Whether that needs output: to
+    /// acknowledge more than a segment, for which [`Self::answer_data`] left
+    /// it to the read, or the end of what the peer wrote, or to tell of a
+    /// window at least twice as large. `tcp_cleanup_rbuf` of Linux.
+    pub fn answer_read(&mut self) -> bool {
+        if !self.state.synchronized() {
+            return self.ack_now;
+        }
+        let left = self.rcv_adv.since(self.rcv_nxt);
+        if self.is_seen {
+            self.rcv_adv = self.rcv_nxt + self.window_space().max(left);
+            return self.ack_now;
+        }
+        if self.acks.is_owed() {
+            let is_drained = self.receive.held() == 0;
+            self.ack_now |= self.rcv_nxt.since(self.rcv_acked) > self.rcv_mss
+                || is_drained && self.acks.follows_read();
+        }
+        if !self.ack_now && !self.fin_received && 2 * left <= self.config.receive_buffer {
+            let offer = self.offer();
+            self.ack_now = offer > 0 && offer >= 2 * left;
+        }
         self.ack_now
     }
 
-    /// Reading made room: tell the peer once the window grew enough to be
-    /// worth a segment, RFC 9293's receiver-side silly window avoidance.
-    fn check_window_update(&mut self) {
-        if !self.state.synchronized() {
+    /// Decides when the data that just came is acknowledged,
+    /// `__tcp_ack_snd_check` of Linux. More than one segment is at once if the
+    /// peer may then send as much again. If not, the program is behind, and its
+    /// next read acknowledges all that came by then.
+    fn answer_data(&mut self, now: Instant, out: &mut impl Output) {
+        let promised = self.rcv_adv.since(self.rcv_acked);
+        let has_more = self.rcv_nxt.since(self.rcv_acked) > self.rcv_mss;
+        self.ack_now |= has_more
+            && (self.receive.ready() < self.config.low_water || self.offer() >= promised)
+            || self.acks.is_quick();
+        if self.ack_now {
             return;
         }
-        let advertised = self.rcv_adv.since(self.rcv_nxt);
-        let possible = self.window_space();
-        if self.is_seen {
-            self.rcv_adv = self.rcv_nxt + possible.max(advertised);
-            return;
-        }
-        let threshold = (self.config.receive_buffer / 2)
-            .min(2 * self.rcv_mss)
-            .max(1);
-        if possible >= advertised + threshold {
+        if !self.receive.has_gap() {
+            self.ack_at = self.acks.delayed(now, self.ack_at, self.srtt);
+            self.ack_now = self.ack_at.is_none();
+        } else if !self.sack || self.came_again.is_some() || self.receive.is_scattered() {
             self.ack_now = true;
+        } else {
+            let rtt = self.srtt.unwrap_or(Duration::ZERO);
+            self.ack_now = self.acks.tells_gap(now, self.rcv_nxt, rtt);
+            if self.acks.held_back() > 1 {
+                out.count(Counter::AckCompressed);
+            }
         }
+    }
+
+    /// The window that is worth telling, `__tcp_select_window` of Linux: none
+    /// while there is little room, for which the peer would send small pieces.
+    fn offer(&mut self) -> usize {
+        let whole = self.config.receive_buffer;
+        let space = self.window_space();
+        if space < whole / 2 {
+            self.acks.calm();
+            if space < whole / 16 || space < self.rcv_mss.min(whole) {
+                return 0;
+            }
+        }
+        space
+    }
+
+    /// The peer sent what it had no need to send, and may miss an
+    /// acknowledgment.
+    fn answer_needless(&mut self) {
+        self.acks
+            .missed(self.rcv_adv.since(self.rcv_acked), self.rcv_mss);
+        self.ack_now = true;
     }
 
     /// `shutdown(SHUT_WR)`: a FIN follows the queued data.
@@ -768,13 +811,19 @@ impl Connection {
         self.stats.last_data_received = now;
     }
 
-    /// `TCP_QUICKACK`: acknowledges at once, what came before included, or
-    /// no longer.
+    /// `TCP_QUICKACK`: acknowledges at once what the program has read, or
+    /// waits for data that takes the acknowledgment along.
     pub fn quick_ack(&mut self, on: bool) {
-        self.quick_acks = u32::from(on);
-        if on && self.ack_at.is_some() {
-            self.ack_now = true;
+        self.acks.set_quick(on);
+        if on && matches!(self.state, State::Established | State::CloseWait) {
+            self.answer_read();
         }
+    }
+
+    /// What `TCP_QUICKACK` says: the ends do not take turns, so that nothing
+    /// is known to take an acknowledgment along.
+    pub fn acks_quickly(&self) -> bool {
+        !self.acks.takes_turns()
     }
 
     // Timers.
@@ -794,6 +843,7 @@ impl Connection {
             self.flight.look_at(),
             self.user_deadline(),
             self.ack_at,
+            self.acks.held_until(),
             self.persist_at,
             self.keepalive_at,
             self.close_at,
@@ -894,6 +944,10 @@ impl Connection {
         if due(self.ack_at) {
             out.count(Counter::DelayedAck);
             self.ack_at = None;
+            self.acks.waited(self.rto());
+            self.ack_now = true;
+        }
+        if due(self.acks.held_until()) {
             self.ack_now = true;
         }
         if due(self.cork_at) {
@@ -1094,8 +1148,10 @@ impl Connection {
                 self.objected_at = last;
                 return;
             }
+            self.ack_now = true;
+        } else {
+            self.answer_needless();
         }
-        self.ack_now = true;
     }
 
     /// Keeps in mind which data of `segment` was acknowledged before.
@@ -1539,7 +1595,7 @@ impl Connection {
             let skip = self.rcv_nxt.since(seq);
             if skip > payload.len() {
                 // Everything, FIN included, came before.
-                self.ack_now = true;
+                self.answer_needless();
                 return Events::NONE;
             }
             payload = payload.split_off_front(skip);
@@ -1556,7 +1612,7 @@ impl Connection {
             }
             payload.truncate(room);
             fin = false;
-            self.ack_now = true;
+            self.answer_needless();
         }
         let mut events = Events::NONE;
         if !payload.is_empty() {
@@ -1568,6 +1624,7 @@ impl Connection {
             self.is_seen = false;
             self.stats.data_segs_in += 1;
             self.stats.last_data_received = now;
+            let is_end = length < self.rcv_mss || segment.has(Flags::PSH);
             self.rcv_mss = self.rcv_mss.max(length.min(self.adv_mss));
             let in_order = seq == self.rcv_nxt;
             let had_gap = self.receive.has_gap();
@@ -1589,19 +1646,11 @@ impl Connection {
             if moved > 0 {
                 events |= Events::READABLE;
             }
-            if !in_order || had_gap || self.receive.has_gap() {
-                // Out of order, or filling a gap: acknowledge at once, RFC
-                // 5681 section 4.2.
-                self.ack_now = true;
-            } else {
-                self.unacked_segments += 1;
-                if self.quick_acks > 0 || self.unacked_segments >= 2 {
-                    self.quick_acks = self.quick_acks.saturating_sub(1);
-                    self.ack_now = true;
-                } else if self.ack_at.is_none() {
-                    self.ack_at = Some(now + DELAYED_ACK);
-                }
-            }
+            let window = (self.rcv_adv.since(self.rcv_acked), self.rcv_mss);
+            self.acks.came(now, in_order, is_end, window, self.rto());
+            // Filling a gap: acknowledge at once, RFC 5681 section 4.2.
+            self.ack_now |= had_gap && !self.receive.has_gap();
+            self.answer_data(now, out);
         }
         let fin_at = if fin {
             Some(segment.seq() + segment.payload.len())
@@ -1842,7 +1891,7 @@ impl Connection {
         if flags.has(Flags::ACK) {
             self.ack_now = false;
             self.ack_at = None;
-            self.unacked_segments = 0;
+            self.acks.sent(now, length > 0);
         }
         self.stats.segs_out += segments;
         let mut packet = build(&self.route(), &header, payload);
@@ -2049,11 +2098,7 @@ impl Connection {
             snd_wscale: self.snd_wscale,
             rcv_wscale: self.rcv_wscale,
             rto_us: self.rto().as_micros() as u32,
-            ato_us: if self.ack_at.is_some() {
-                DELAYED_ACK.as_micros() as u32
-            } else {
-                0
-            },
+            ato_us: self.acks.patience().as_micros() as u32,
             snd_mss: self.mss as u32,
             rcv_mss: self.rcv_mss as u32,
             unacked: segments(self.snd_max.since(self.snd_una)),
@@ -2234,6 +2279,8 @@ mod tests {
         for sent in stream(&mut tx, 4) {
             rx.input(Instant(0), &sent, &mut answers);
         }
+        rx.ack_now = true;
+        rx.output(Instant(0), &mut answers);
         rx.show_window();
         let early = segment(answers.pop().unwrap());
         while rx.read(usize::MAX).is_some() {}
@@ -2354,6 +2401,18 @@ mod tests {
 
     /// Has `rx` take `packets` and `tx` what it answers, until neither has
     /// anything to say without a timer.
+    /// The program of `rx` reads what there is.
+    fn read_all(rx: &mut Connection, now: Instant, answers: &mut Vec<Packet>) -> usize {
+        let mut read = 0;
+        while let Some(bytes) = rx.read(usize::MAX) {
+            read += bytes.len();
+        }
+        if read > 0 && rx.answer_read() {
+            rx.output(now, answers);
+        }
+        read
+    }
+
     fn converse(tx: &mut Connection, rx: &mut Connection, now: Instant, packets: Vec<Packet>) {
         let (mut now, mut packets) = (now, packets);
         while !packets.is_empty() {
@@ -2410,10 +2469,16 @@ mod tests {
     }
 
     /// The answers of `rx` to `segments`, at `now`.
+    /// What `rx` says to `segments`, whose program reads all that comes, and
+    /// at last to those past a gap that it held back.
     fn answers(rx: &mut Connection, now: Instant, segments: &[Segment]) -> Vec<Segment> {
         let mut answers = Vec::new();
         for segment in segments {
             rx.input(now, segment, &mut answers);
+            read_all(rx, now, &mut answers);
+        }
+        if let Some(until) = rx.acks.held_until() {
+            rx.on_timer(until.max(now), &mut answers);
         }
         answers.into_iter().map(segment).collect()
     }
@@ -2774,7 +2839,7 @@ mod tests {
         // What the last recovery sent again, and which one that is.
         let (mut again, mut last) = (Vec::new(), None);
         let (mut taken_back, mut kept) = (0, 0);
-        for tick in 1..6_000u64 {
+        for tick in 1..60_000u64 {
             let now = Instant(tick * 1_000_000);
             let arrived = acks.extract_if(.., |(due, _): &mut (u64, Segment)| *due <= tick);
             let arrived: Vec<_> = arrived.map(|(_, answer)| Some(answer)).collect();
@@ -2824,8 +2889,10 @@ mod tests {
                 *copies.entry(segment.seq().0).or_insert(0) += 1;
                 rx.input(now, &segment, &mut answers);
             }
-            while rx.read(usize::MAX).is_some() {}
-            rx.output(now, &mut answers);
+            read_all(&mut rx, now, &mut answers);
+            if rx.deadline().is_some_and(|due| due <= now) {
+                rx.on_timer(now, &mut answers);
+            }
             acks.extend(
                 answers
                     .into_iter()
@@ -2928,5 +2995,161 @@ mod tests {
         }
         assert_eq!(tx.dupacks, 3);
         assert_eq!(tx.flight.in_flight() - tx.in_flight(), 3 * tx.mss());
+    }
+
+    /// `count` full segments for `rx`, and how many of them each answer
+    /// acknowledges. The program reads nothing.
+    fn arrive(rx: &mut Connection, now: Instant, segments: &[Segment]) -> Vec<usize> {
+        let mut wire = Vec::new();
+        for segment in segments {
+            rx.input(now, segment, &mut wire);
+        }
+        let base = segments[0].seq();
+        let covered = |packet| segment(packet).ack().since(base) / rx.mss();
+        wire.into_iter().map(covered).collect()
+    }
+
+    #[test]
+    fn a_read_acknowledges_all_that_came_before_it() {
+        let (mut tx, mut rx) = connected(Config::default());
+        // The handshake told of less than half the buffer, which the first
+        // read would make up for.
+        rx.ack_now = true;
+        rx.output(LATER, &mut Vec::new());
+        let sent = burst(&mut tx, 12);
+        // Nothing waits when the second comes, so the peer may send as much
+        // again.
+        let mut wire = Vec::new();
+        rx.input(LATER, &sent[0], &mut wire);
+        assert_eq!(read_all(&mut rx, LATER, &mut wire), rx.mss());
+        assert!(wire.is_empty());
+        assert_eq!(arrive(&mut rx, LATER, &sent[1..12]), []);
+        read_all(&mut rx, LATER, &mut wire);
+        assert_eq!(wire.len(), 1);
+        let answer = segment(wire.pop().unwrap());
+        assert_eq!(answer.ack(), sent[11].seq() + rx.mss());
+        assert_eq!(rx.deadline(), None);
+    }
+
+    #[test]
+    fn a_program_that_does_not_read_owes_an_acknowledgment() {
+        let config = Config {
+            receive_buffer: 64 << 10,
+            ..Config::default()
+        };
+        let (mut tx, mut rx) = connected(config);
+        let count = (64 << 10) / rx.mss();
+        let sent = burst(&mut tx, count);
+        assert_eq!(arrive(&mut rx, LATER, &sent), []);
+        let due = rx.deadline().unwrap();
+        assert!(due.since(LATER) <= Duration::from_millis(40));
+        let mut wire = Vec::new();
+        rx.on_timer(due, &mut wire);
+        let told = segment(wire.pop().unwrap());
+        assert_eq!(told.ack(), sent[count - 1].seq() + rx.mss());
+        assert!(usize::from(told.header.window) << 7 < rx.mss());
+        // Little room is not worth telling, much is.
+        rx.read(rx.mss()).unwrap();
+        assert!(!rx.answer_read());
+        read_all(&mut rx, due, &mut wire);
+        let told = segment(wire.pop().unwrap());
+        assert_eq!(usize::from(told.header.window) << 7, 64 << 10);
+    }
+
+    #[test]
+    fn the_first_segments_and_those_after_a_pause_are_acknowledged_at_once() {
+        let (mut tx, mut rx) = connected(Config::default());
+        rx.quick_ack(true);
+        let sent = burst(&mut tx, 24);
+        let each: Vec<_> = (1..=16).collect();
+        assert_eq!(arrive(&mut rx, LATER, &sent[..20]), each);
+        let mut wire = Vec::new();
+        read_all(&mut rx, LATER, &mut wire);
+        let long = LATER + rx.rto() + Duration::from_millis(1);
+        assert_eq!(arrive(&mut rx, long, &sent[20..23]), [1, 2, 3]);
+    }
+
+    #[test]
+    fn an_answer_takes_the_acknowledgment_along() {
+        let (mut tx, mut rx) = connected(Config::default());
+        rx.quick_ack(true);
+        for turn in 0..5 {
+            let mut wire = Vec::new();
+            tx.write(b"question", false);
+            tx.output(LATER, &mut wire);
+            let mut said = Vec::new();
+            rx.input(LATER, &segment(wire.pop().unwrap()), &mut said);
+            read_all(&mut rx, LATER, &mut said);
+            // Only the first time nothing is known of the program.
+            assert_eq!(said.len(), usize::from(turn == 0));
+            rx.write(b"answer", false);
+            rx.output(LATER, &mut said);
+            assert_eq!(rx.deadline(), rx.rto_at);
+            for packet in said {
+                tx.input(LATER, &segment(packet), &mut wire);
+            }
+            read_all(&mut tx, LATER, &mut wire);
+            wire.clear();
+            tx.ack_now = true;
+            tx.output(LATER, &mut wire);
+            rx.input(LATER, &segment(wire.pop().unwrap()), &mut Vec::new());
+        }
+        assert!(!rx.acks_quickly());
+    }
+
+    #[test]
+    fn the_end_of_a_write_is_acknowledged_once_it_is_read() {
+        let (mut tx, mut rx) = connected(Config::default());
+        rx.quick_ack(true);
+        rx.acks.calm();
+        rx.acks.sent(LATER, false);
+        for data in [&[42; 9000][..], b"end"] {
+            tx.write(data, false);
+        }
+        let mut sent = Vec::new();
+        tx.cwnd = 20 * tx.mss();
+        tx.output(LATER, &mut sent);
+        let mut wire = Vec::new();
+        for packet in sent {
+            rx.input(LATER, &segment(packet), &mut wire);
+            rx.acks.calm();
+        }
+        wire.clear();
+        read_all(&mut rx, LATER, &mut wire);
+        assert_eq!(segment(wire.pop().unwrap()).ack(), rx.rcv_nxt);
+    }
+
+    #[test]
+    fn a_program_that_waits_for_more_has_it_acknowledged() {
+        let config = Config {
+            low_water: 9000,
+            ..Config::default()
+        };
+        let (mut tx, mut rx) = connected(config);
+        let sent = burst(&mut tx, 10);
+        assert_eq!(arrive(&mut rx, LATER, &sent), [2, 4, 6]);
+    }
+
+    #[test]
+    fn what_comes_past_a_gap_is_acknowledged_at_once_and_then_together() {
+        let (mut tx, mut rx) = connected(Config::default());
+        let sent = burst(&mut tx, 14);
+        rx.srtt = Some(Duration::from_millis(1));
+        let answers = arrive(&mut rx, LATER, &sent[1..12]);
+        assert_eq!(answers.len(), 3);
+        let until = LATER + Duration::from_micros(330);
+        assert_eq!(rx.deadline(), Some(until));
+        let mut wire = Vec::new();
+        rx.on_timer(until, &mut wire);
+        let told = segment(wire.pop().unwrap());
+        assert_eq!(told.ack(), sent[0].seq());
+        assert_eq!(
+            told.header.options.sack_blocks()[0],
+            (sent[1].seq().0, sent[12].seq().0)
+        );
+        // What was there already, and what fills the gap, at once.
+        assert_eq!(arrive(&mut rx, until, &sent[5..6]).len(), 1);
+        assert_eq!(arrive(&mut rx, until, &sent[..1]), [12]);
+        assert_eq!(rx.deadline(), None);
     }
 }

@@ -1054,6 +1054,7 @@ impl net::tcp::Output for From<'_, '_> {
             Counter::WindowProbe => Stat::WindowProbe,
             Counter::KeepAlive => Stat::KeepAlive,
             Counter::DelayedAck => Stat::DelayedAck,
+            Counter::AckCompressed => Stat::AckCompressed,
         };
         self.queue.net.inet.stats.count(false, stat);
     }

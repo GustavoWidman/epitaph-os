@@ -1,0 +1,228 @@
+//! When data that came is acknowledged: the state Linux keeps in `icsk_ack`,
+//! and its compressed acknowledgments.
+//!
+//! An acknowledgment waits for one that says more, or for data that takes it
+//! along. It does not where the sender needs it to open its window, at the
+//! start and after a pause, or to find what was lost.
+
+use core::time::Duration;
+
+use super::seq::Seq;
+use crate::time::Instant;
+
+/// Linux's `TCP_ATO_MIN`, also its `TCP_DELACK_MIN`, and `TCP_DELACK_MAX`.
+const LEAST: Duration = Duration::from_millis(40);
+const MOST: Duration = Duration::from_millis(200);
+/// Linux's `TCP_MAX_QUICKACKS`.
+const QUICK: usize = 16;
+/// How many acknowledgments of data past a gap go out at once, as many as let
+/// the sender repeat what is missing.
+const AT_ONCE: u32 = 3;
+/// Linux's defaults of `tcp_comp_sack_nr`, `tcp_comp_sack_delay_ns` and
+/// `tcp_comp_sack_rtt_percent`.
+const HELD_BACK: u32 = 44;
+const HOLD: Duration = Duration::from_millis(1);
+const HOLD_PERCENT: u32 = 33;
+
+pub struct Acks {
+    /// Data came since the last acknowledgment.
+    owed: bool,
+    /// How long one may wait, from the pace at which data comes. Zero before
+    /// the first.
+    patience: Duration,
+    /// When data came last.
+    came: Instant,
+    /// How many of the next go out at once.
+    quick: usize,
+    /// The two ends take turns, so that an answer takes the acknowledgment
+    /// along.
+    takes_turns: bool,
+    /// Pieces that end a write of the peer came since the last
+    /// acknowledgment: none, one, or more.
+    ends: u8,
+    /// The next byte when data past a gap came last, and how many times it did
+    /// for that one.
+    gap: (Seq, u32),
+    /// Acknowledgments of data past a gap that did not go out, and when one
+    /// for all of them does.
+    held_back: u32,
+    held_until: Option<Instant>,
+}
+
+impl Acks {
+    pub fn new(quick: bool) -> Self {
+        Self {
+            owed: false,
+            patience: Duration::ZERO,
+            came: Instant(0),
+            quick: 0,
+            takes_turns: !quick,
+            ends: 0,
+            gap: (Seq(0), 0),
+            held_back: 0,
+            held_until: None,
+        }
+    }
+
+    /// Data came: the next in order if `follows`, and maybe the end of a write.
+    /// The peer may send `window` bytes, in segments of `mss`.
+    pub fn came(
+        &mut self,
+        now: Instant,
+        follows: bool,
+        is_end: bool,
+        (window, mss): (usize, usize),
+        rto: Duration,
+    ) {
+        self.owed = true;
+        if is_end {
+            self.ends = (self.ends + 1).min(2);
+        }
+        if !follows {
+            return;
+        }
+        let pause = now.since(self.came);
+        self.came = now;
+        if self.patience.is_zero() {
+            self.patience = LEAST;
+            self.quicken(window, mss);
+        } else if pause <= LEAST / 2 {
+            self.patience = self.patience / 2 + LEAST / 2;
+        } else if pause < self.patience {
+            self.patience = (self.patience / 2 + pause).min(rto).min(MOST);
+        } else if pause > rto {
+            // The sender begins with a small window again.
+            self.quicken(window, mss);
+        }
+    }
+
+    /// Has the next acknowledgments go out at once, for half the segments that
+    /// the window has room for.
+    fn quicken(&mut self, window: usize, mss: usize) {
+        let segments = match window / (2 * mss.max(1)) {
+            0 => 2,
+            segments => segments.min(QUICK),
+        };
+        self.quick = self.quick.max(segments);
+    }
+
+    /// Something came that was there already, or that there is no room for:
+    /// the peer may miss an acknowledgment.
+    pub fn missed(&mut self, window: usize, mss: usize) {
+        self.quicken(window, mss);
+        self.takes_turns = false;
+        self.patience = LEAST;
+        self.owed = true;
+    }
+
+    /// The program is behind with reading.
+    pub fn calm(&mut self) {
+        self.quick = 0;
+    }
+
+    pub fn is_quick(&self) -> bool {
+        self.quick > 0 && !self.takes_turns
+    }
+
+    pub fn is_owed(&self) -> bool {
+        self.owed
+    }
+
+    /// Whether the read that emptied the queue acknowledges what it took, as
+    /// the peer may wait for that.
+    pub fn follows_read(&self) -> bool {
+        self.ends > 1 || self.ends == 1 && !self.takes_turns
+    }
+
+    /// `TCP_QUICKACK`.
+    pub fn set_quick(&mut self, on: bool) {
+        self.takes_turns = !on;
+        if on && self.owed {
+            self.ends = self.ends.max(1);
+        }
+    }
+
+    /// Until when the acknowledgment may wait that would go out `at` the
+    /// latest, or `None` if it is to go out now.
+    pub fn delayed(
+        &self,
+        now: Instant,
+        at: Option<Instant>,
+        srtt: Option<Duration>,
+    ) -> Option<Instant> {
+        let mut wait = self.patience;
+        if wait > LEAST {
+            wait = wait.min(srtt.map_or(MOST, |srtt| srtt.max(LEAST)));
+        }
+        let wait = wait.min(MOST);
+        match at {
+            Some(at) if at <= now + wait / 4 => None,
+            Some(at) => Some(at.min(now + wait)),
+            None => Some(now + wait),
+        }
+    }
+
+    /// Nothing took the acknowledgment along in time.
+    pub fn waited(&mut self, rto: Duration) {
+        if self.takes_turns {
+            self.takes_turns = false;
+            self.patience = LEAST;
+        } else {
+            self.patience = (self.patience * 2).min(rto).min(MOST);
+        }
+    }
+
+    /// Whether data past a gap is acknowledged at once, while `next` is
+    /// missing. Otherwise it is at [`Acks::held_until`], with what comes by
+    /// then.
+    pub fn tells_gap(&mut self, now: Instant, next: Seq, rtt: Duration) -> bool {
+        if self.held_back >= HELD_BACK {
+            return true;
+        }
+        if self.gap.0 != next {
+            self.gap = (next, 0);
+        }
+        if self.gap.1 < AT_ONCE {
+            self.gap.1 += 1;
+            return true;
+        }
+        self.held_back += 1;
+        self.held_until
+            .get_or_insert(now + (rtt * HOLD_PERCENT / 100).min(HOLD));
+        false
+    }
+
+    pub fn held_until(&self) -> Option<Instant> {
+        self.held_until
+    }
+
+    /// Those that were held back since the last one went out.
+    pub fn held_back(&self) -> u32 {
+        self.held_back
+    }
+
+    /// An acknowledgment goes out, maybe with data.
+    pub fn sent(&mut self, now: Instant, has_data: bool) {
+        if self.owed && self.quick > 0 {
+            self.quick -= 1;
+            if self.quick == 0 {
+                self.patience = LEAST;
+            }
+        }
+        self.owed = false;
+        self.ends = 0;
+        self.held_back = 0;
+        self.held_until = None;
+        if has_data && now.since(self.came) < self.patience {
+            self.takes_turns = true;
+        }
+    }
+
+    pub fn patience(&self) -> Duration {
+        self.patience.min(MOST)
+    }
+
+    pub fn takes_turns(&self) -> bool {
+        self.takes_turns
+    }
+}
