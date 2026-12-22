@@ -1,5 +1,5 @@
 //! The guest side of xtask's crash tests. On a disk without `/crash` it
-//! writes there until xtask kills the machine, one of five workloads the
+//! writes there until xtask kills the machine, one of six workloads the
 //! second argument names. `mixed` makes new files, overwrites, appends,
 //! truncates, renames and removals, some of them made durable with `fsync`
 //! of the file and its directory, or written through an `O_SYNC` or
@@ -11,6 +11,7 @@
 //! place and appends to them, through the page cache or `O_DIRECT`, with
 //! `fdatasync` after each change. `copy_up` changes files of the lower
 //! layer of overlays, each of which is copied to the upper layer first.
+//! `trim` is `mixed` while a thread discards the free blocks with `FITRIM`.
 //! After each durable change it prints
 //! `crash: synced <path> <hash> <size>` on the console, and it never
 //! touches that file again. On a disk that has `/crash`, after the crash,
@@ -53,6 +54,7 @@ const PACE: usize = 96 << 10;
 
 extern "C" {
     fn syncfs(fd: i32) -> i32;
+    fn ioctl(fd: i32, request: std::ffi::c_ulong, ...) -> i32;
 }
 
 fn console() -> File {
@@ -130,6 +132,10 @@ fn write(rng: &mut Rng, console: &mut File, workload: &str, kernel: &str) {
     match workload {
         "loop" => loop_writes(rng, console),
         "mixed" => mixed(rng, console, kernel == "linux"),
+        "trim" => {
+            thread::spawn(trim_forever);
+            mixed(rng, console, kernel == "linux");
+        }
         "journal" => journal(rng, console),
         "datasync" => datasync(rng, console),
         "copy_up" => copy_up(rng, console),
@@ -253,6 +259,18 @@ fn mixed(rng: &mut Rng, console: &mut File, linux: bool) {
                 file.data.resize(len, 0);
             }
             _ => {}
+        }
+    }
+}
+
+fn trim_forever() {
+    const FITRIM: std::ffi::c_ulong = 0xc018_5879;
+    let root = must(File::open(ROOT), "opening the root");
+    loop {
+        let mut range = [0, u64::MAX, 0];
+        // SAFETY: the request takes three words.
+        if unsafe { ioctl(root.as_raw_fd(), FITRIM, range.as_mut_ptr()) } != 0 {
+            cases::fail(format!("FITRIM: {}", std::io::Error::last_os_error()));
         }
     }
 }
