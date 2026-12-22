@@ -9,7 +9,12 @@ dir=$1
 shift
 public=cache.nixos.org-1:
 inputs=$(nix flake archive --json | jq --raw-output '.. | .path? // empty')
-built=$(if (( $# )); then nix build --no-link --print-out-paths "$@"; fi)
+# Nix evaluates on one thread, so two installables are built at once, each by a
+# process of its own. They would wait for each other to write what they evaluated
+# to a cache, which nothing reads.
+built=$(printf '%s\n' "$@" | sed '/^$/d' |
+  xargs --no-run-if-empty --max-args=1 --max-procs=2 \
+  nix build --no-eval-cache --no-link --print-out-paths)
 mapfile -t roots <<< "/tmp/shell"$'\n'"$inputs${built:+$'\n'$built}"
 # The shell itself takes no time to build, and it names derivations, whose
 # sources and compilers would come along.
