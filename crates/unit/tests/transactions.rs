@@ -1062,3 +1062,25 @@ fn canceling_a_device_job_discards_queued_path_events() {
     });
     assert_eq!(world.state("dev-late.device"), "inactive (dead)");
 }
+
+#[test]
+fn a_unit_with_two_jobs_brings_along_what_either_asks_for() {
+    let service = |unit: &str| {
+        format!("[Unit]\nDefaultDependencies=no\n{unit}\n[Service]\nExecStart=/daemon\n")
+    };
+    let mut world = World::new(&[
+        (
+            "t.target",
+            "[Unit]\nDefaultDependencies=no\nRequires=x.service\n",
+        ),
+        ("x.service", &service("PartOf=t.target")),
+        ("z.service", &service("Requires=x.service\nAfter=x.service")),
+    ]);
+    world.start("t.target");
+    world.start("z.service");
+    world.started.clear();
+    // It starts x, which it requires, and restarts it as a part of it.
+    world.request(Request::Restart, "t.target", JobMode::Replace);
+    assert_eq!(world.started, ["x.service: /daemon", "z.service: /daemon"]);
+    world.assert_idle();
+}
