@@ -9,7 +9,7 @@ use crate::config::exec::Stream;
 use crate::config::{Body, Dep};
 use crate::load::Files;
 use crate::name::Name;
-use crate::value::{format_span, Usec, INFINITY};
+use crate::value::{format_span, Exit, Usec, INFINITY};
 use crate::zone::Zone;
 
 /// One unit, in short.
@@ -235,6 +235,7 @@ impl Property {
                     let next = next.as_deref().unwrap_or("n/a");
                     Some(format!("{{ {base}={text} ; next_elapse={next} }}"))
                 }
+                (name, fields) if name.starts_with("Exec") => command(fields, zone),
                 _ => None,
             },
             _ => None,
@@ -304,6 +305,53 @@ impl Property {
         };
         (name, text)
     }
+}
+
+/// A command as `systemctl show` prints it.
+fn command(fields: &[Value], zone: &Zone) -> Option<String> {
+    let [Value::String(path), Value::Array(_, arguments), prefixes, Value::U64(started), _, Value::U64(exited), _, Value::U32(pid), Value::I32(code), Value::I32(status)] =
+        fields
+    else {
+        return None;
+    };
+    let words = |values: &[Value]| {
+        let words = values.iter().filter_map(|value| match value {
+            Value::String(word) => Some(word.as_str()),
+            _ => None,
+        });
+        words.collect::<Vec<_>>().join(" ")
+    };
+    let prefixes = match prefixes {
+        Value::Bool(ignored) => {
+            format!("ignore_errors={}", if *ignored { "yes" } else { "no" })
+        }
+        Value::Array(_, prefixes) => format!("flags={}", words(prefixes)),
+        _ => return None,
+    };
+    let at = |realtime| match timestamp(realtime, zone) {
+        none if none.is_empty() => "n/a".into(),
+        time => time,
+    };
+    let signal = |core| Exit::Signal {
+        signal: *status,
+        core,
+    };
+    let (code, status) = match code {
+        // As systemctl prints it of a command that has not ended.
+        0 => ("(null)", "0/0".into()),
+        1 => ("exited", status.to_string()),
+        code => (
+            signal(*code == 3).code(),
+            format!("{status}/{}", signal(false).status()),
+        ),
+    };
+    Some(format!(
+        "{{ path={path} ; argv[]={} ; {prefixes} ; start_time=[{}] ; stop_time=[{}] ; \
+         pid={pid} ; code={code} ; status={status} }}",
+        words(arguments),
+        at(*started),
+        at(*exited),
+    ))
 }
 
 fn timestamp(realtime: Usec, zone: &Zone) -> String {

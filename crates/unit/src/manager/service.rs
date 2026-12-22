@@ -2,8 +2,9 @@
 
 use std::rc::Rc;
 
+use super::runs::Runs;
 use super::{
-    Action, Active, JobKind, JobResult, Manager, Notification, Pid, Request, Role, Spawn,
+    Action, Active, Clock, JobKind, JobResult, Manager, Notification, Pid, Request, Role, Spawn,
     SpawnWith, State, Task, UnitId, Whom,
 };
 use crate::config::exec::Command;
@@ -90,10 +91,11 @@ pub(super) struct ServiceState {
     pub control: Option<Pid>,
     /// Commands are run one after another; this is the one that runs.
     command: usize,
+    pub runs: Runs<Phase>,
     /// How the main process ended, and when it ran.
     pub main_exit: Option<Exit>,
-    pub main_started: Usec,
-    pub main_exited: Usec,
+    pub main_started: Clock,
+    pub main_exited: Clock,
     deadline: Option<Usec>,
     /// When to look for its PID file again, and how long it was till then.
     pid_file_at: Option<Usec>,
@@ -125,6 +127,20 @@ pub(super) struct ServiceState {
 /// The most complaints about the notifications of one run. Its processes
 /// send as many as they like, and the log would keep nothing else.
 const MOST_COMPLAINTS: u8 = 10;
+
+/// The commands of a phase.
+pub(super) fn commands_of(service: &Service, phase: Phase) -> &[Command] {
+    match phase {
+        Phase::Condition => &service.condition,
+        Phase::StartPre => &service.start_pre,
+        Phase::Start => &service.start,
+        Phase::StartPost => &service.start_post,
+        Phase::Reload => &service.reload,
+        Phase::Stop => &service.stop,
+        Phase::StopPost => &service.stop_post,
+        _ => &[],
+    }
+}
 
 impl ServiceState {
     pub fn active(&self) -> Active {
@@ -558,21 +574,25 @@ impl<F: Files> Manager<F> {
     }
 
     pub(super) fn service_spawned(&mut self, unit: UnitId, role: Role, pid: Option<Pid>) {
-        let now = self.clock.monotonic;
+        let now = self.clock;
         let Some(pid) = pid else {
             let phase = self.service_state(unit).phase;
             self.spawn_failed(unit, phase);
             return;
         };
         let kind = self.service(unit).kind;
+        let known = !self.phase_commands(unit).is_empty();
         let state = self.service_state_mut(unit);
+        if known {
+            state.runs.started(state.phase, state.command, pid, now);
+        }
         match role {
             Role::Control => state.control = Some(pid),
             Role::Main => {
                 state.main = Some(pid);
                 state.main_exit = None;
                 state.main_started = now;
-                state.main_exited = 0;
+                state.main_exited = Clock::default();
             }
         }
         if role == Role::Control {
@@ -944,7 +964,9 @@ impl<F: Files> Manager<F> {
 
     pub(super) fn service_exited(&mut self, unit: UnitId, pid: Pid, exit: Exit, starved: bool) {
         let starved = starved && self.ran_out_of_memory(unit);
-        let state = self.service_state(unit);
+        let now = self.clock;
+        let state = self.service_state_mut(unit);
+        state.runs.ended(pid, exit, now);
         if state.main == Some(pid) {
             // A daemon that replaces itself names its successor there.
             if state.phase.has_main_program() && self.read_pid_file(unit) {
@@ -963,7 +985,7 @@ impl<F: Files> Manager<F> {
     }
 
     fn main_gone(&mut self, unit: UnitId, pid: Pid, exit: Exit, starved: bool) {
-        let now = self.clock.monotonic;
+        let now = self.clock;
         let state = self.service_state_mut(unit);
         state.main = None;
         state.last_main = Some(pid);
@@ -976,7 +998,7 @@ impl<F: Files> Manager<F> {
     /// how it ended. What runs on in the service may still be cleaning up
     /// after it, so its end is that of the last process.
     pub(super) fn service_vanished(&mut self, unit: UnitId, pid: Pid) {
-        let now = self.clock.monotonic;
+        let now = self.clock;
         let State::Service(state) = &mut self.units[unit].state else {
             return;
         };
@@ -1136,17 +1158,7 @@ impl<F: Files> Manager<F> {
 
     /// The commands of the phase the service is in.
     fn phase_commands(&self, unit: UnitId) -> &[Command] {
-        let service = self.service(unit);
-        match self.service_state(unit).phase {
-            Phase::Condition => &service.condition,
-            Phase::StartPre => &service.start_pre,
-            Phase::Start => &service.start,
-            Phase::StartPost => &service.start_post,
-            Phase::Reload => &service.reload,
-            Phase::Stop => &service.stop,
-            Phase::StopPost => &service.stop_post,
-            _ => &[],
-        }
+        commands_of(self.service(unit), self.service_state(unit).phase)
     }
 
     fn control_exited(&mut self, unit: UnitId, exit: Exit, starved: bool) {
@@ -1262,12 +1274,12 @@ impl<F: Files> Manager<F> {
 
     /// Makes a process that the manager did not start the main one.
     fn lead(&mut self, unit: UnitId, pid: Pid) {
-        let now = self.clock.monotonic;
+        let now = self.clock;
         let state = self.service_state_mut(unit);
         state.main = Some(pid);
         state.main_started = now;
         state.main_exit = None;
-        state.main_exited = 0;
+        state.main_exited = Clock::default();
     }
 
     /// The last process of the service's cgroup is gone.

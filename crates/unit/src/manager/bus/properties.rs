@@ -11,6 +11,7 @@ use dbus::{Signature, Value};
 use super::introspect::{specific, JOB, MANAGER, UNIT};
 use super::path::{job_path, unit_path};
 use super::Error;
+use crate::config::exec::{Command, Privileges};
 use crate::config::networks::BindRule;
 use crate::config::service::{Kill, Service, DEFAULT_TIMEOUT};
 use crate::config::socket::{Listen, Socket};
@@ -19,9 +20,10 @@ use crate::config::{Body, Dep, Load, Mount, ScopeConfig, Swap, Unit};
 use crate::load::Files;
 use crate::manager::job::Job;
 use crate::manager::mount::MountState;
+use crate::manager::runs::Run;
 use crate::manager::scope::ScopeState;
-use crate::manager::service::ServiceState;
-use crate::manager::socket::SocketState;
+use crate::manager::service::{self, ServiceState};
+use crate::manager::socket::{self, SocketState};
 use crate::manager::trigger::TimerState;
 use crate::manager::{Active, Boot, Clock, JobId, JobState, Manager, State, UnitId};
 use crate::name::Kind;
@@ -300,6 +302,7 @@ impl<F: Files> Manager<F> {
         match (&entry.unit.body, &entry.state) {
             (Body::Service(service), State::Service(state)) => {
                 reader.read(SERVICE, service, state);
+                reader.read(SERVICE_COMMANDS, service, state);
                 reader.read(KILL, &service.kill, &());
             }
             (Body::Scope(scope), State::Scope(state)) => {
@@ -309,6 +312,7 @@ impl<F: Files> Manager<F> {
             (Body::Socket(socket), State::Socket(state)) => {
                 reader.read(ADDRESSES, &socket.listen, &());
                 reader.read(SOCKET, socket, state);
+                reader.read(SOCKET_COMMANDS, socket, state);
             }
             // One the manager provides has no addresses of its own, and
             // `list-sockets` asks for them of every socket.
@@ -611,6 +615,99 @@ fn ending(exit: Option<Exit>) -> (i32, i32) {
     }
 }
 
+/// One command with its last run. Only a caller that knows of the `Ex` name
+/// hears of every prefix; the other has a boolean for `-`.
+fn command(command: &Command, run: Run, every_prefix: bool) -> Value {
+    let prefixes = match every_prefix {
+        false => Bool(command.ignore_failure),
+        true => {
+            let prefixes = [
+                (command.ignore_failure, "ignore-failure"),
+                (command.privileges == Privileges::Full, "privileged"),
+                (command.privileges == Privileges::NoUser, "no-setuid"),
+                (command.literal, "no-env-expand"),
+            ];
+            let set = prefixes.into_iter().filter(|(set, _)| *set);
+            strings(set.map(|(_, name)| name))
+        }
+    };
+    let (code, status) = ending(run.exit);
+    Struct(vec![
+        string(&command.program),
+        strings(&command.arguments),
+        prefixes,
+        U64(run.started.realtime),
+        U64(run.started.monotonic),
+        U64(run.exited.realtime),
+        U64(run.exited.monotonic),
+        U32(run.pid as u32),
+        I32(code),
+        I32(status),
+    ])
+}
+
+fn commands(all: &[Command], run: impl Fn(usize) -> Run, every_prefix: bool) -> Value {
+    let kind = match every_prefix {
+        false => &COMMANDS[1..],
+        true => &COMMANDS_EX[1..],
+    };
+    let each = all.iter().enumerate();
+    Value::Array(
+        kind.into(),
+        each.map(|(index, it)| command(it, run(index), every_prefix))
+            .collect(),
+    )
+}
+
+const COMMANDS: &str = "a(sasbttttuii)";
+const COMMANDS_EX: &str = "a(sasasttttuii)";
+
+macro_rules! service_commands {
+    ($($name:literal => $phase:ident,)*) => {
+        &[$(
+            row($name, COMMANDS, |it, state| {
+                let phase = service::Phase::$phase;
+                let of = service::commands_of(it, phase);
+                commands(of, |index| state.runs.of(phase, index), false)
+            }),
+            row(concat!($name, "Ex"), COMMANDS_EX, |it, state| {
+                let phase = service::Phase::$phase;
+                let of = service::commands_of(it, phase);
+                commands(of, |index| state.runs.of(phase, index), true)
+            }),
+        )*]
+    };
+}
+
+const SERVICE_COMMANDS: Table<Service, ServiceState> = service_commands! {
+    "ExecCondition" => Condition,
+    "ExecStartPre" => StartPre,
+    "ExecStart" => Start,
+    "ExecStartPost" => StartPost,
+    "ExecReload" => Reload,
+    "ExecStop" => Stop,
+    "ExecStopPost" => StopPost,
+};
+
+macro_rules! socket_commands {
+    ($($name:literal => $phase:ident,)*) => {
+        &[$(
+            row($name, COMMANDS, |it, state| {
+                let phase = socket::Phase::$phase;
+                let of = socket::commands_of(it, phase);
+                commands(of, |index| state.runs.of(phase, index), false)
+            }),
+        )*]
+    };
+}
+
+const SOCKET_COMMANDS: Table<Socket, SocketState> = socket_commands! {
+    "ExecStartPre" => StartPre,
+    "ExecStartPost" => StartPost,
+    "ExecStopPre" => StopPre,
+    "ExecStopPost" => StopPost,
+};
+
 /// The rows of moments, each in the time since the epoch and since the kernel
 /// started, as systemd has them.
 macro_rules! moments {
@@ -708,11 +805,17 @@ const SERVICE: Table<Service, ServiceState> = &[
     live("ExecMainPID", "u", |_, state| {
         process(state.main.or(state.last_main))
     }),
+    live("ExecMainStartTimestamp", "t", |_, state| {
+        U64(state.main_started.realtime)
+    }),
     live("ExecMainStartTimestampMonotonic", "t", |_, state| {
-        U64(state.main_started)
+        U64(state.main_started.monotonic)
+    }),
+    live("ExecMainExitTimestamp", "t", |_, state| {
+        U64(state.main_exited.realtime)
     }),
     live("ExecMainExitTimestampMonotonic", "t", |_, state| {
-        U64(state.main_exited)
+        U64(state.main_exited.monotonic)
     }),
     live("ExecMainCode", "i", |_, state| {
         I32(ending(state.main_exit).0)
