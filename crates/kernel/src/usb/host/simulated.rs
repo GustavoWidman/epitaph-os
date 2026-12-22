@@ -25,6 +25,7 @@ pub(crate) const TESTS: &[Test] = &[
     ("silent_device", silent_device),
     ("stop_before_start", stop_before_start),
     ("stuck_disk", stuck_disk),
+    ("unready_slot", unready_slot),
 ];
 
 const OPERATIONAL: usize = 0x40;
@@ -102,6 +103,8 @@ struct Slot {
 #[derive(Default)]
 struct Drive {
     units: u8,
+    /// The one that becomes ready for ever.
+    unready: Option<u8>,
     /// Whether it leaves reads without an answer.
     is_stuck: bool,
     reads: usize,
@@ -116,11 +119,13 @@ impl Drive {
         const INQUIRY: u8 = 0x12;
         const READ_CAPACITY: u8 = 0x25;
         const READ: u8 = 0x28;
+        const BECOMING_READY: [u8; 3] = [2, 4, 1];
         const NO_SUCH_COMMAND: [u8; 3] = [5, 0x20, 0];
         let size = u32::from_le_bytes(wrapper[8..12].try_into().unwrap()) as usize;
         let mut data = vec![0; size];
         let mut error = None;
         match wrapper[15] {
+            TEST_UNIT_READY if self.unready == Some(wrapper[13]) => error = Some(BECOMING_READY),
             TEST_UNIT_READY => {}
             REQUEST_SENSE => {
                 let [key, code, qualifier] = self.sense;
@@ -610,7 +615,11 @@ impl Machine {
             })
             .map_err(|_| "no thread for the controller")?;
         }
-        let running = Host::run(function, registers, SECOND)?;
+        let limits = Limits {
+            command: SECOND,
+            ready: SECOND,
+        };
+        let running = Host::run(function, registers, limits)?;
         host.call_once(|| running.clone());
         let on = device::add(None, "simulated-xhci", What::Platform { modalias: "" });
         Ok(Self {
@@ -757,6 +766,25 @@ fn stuck_disk() -> TestResult {
     check(machine.serve(is_read), "nobody looks for partitions")?;
     machine.report(1, &[0, 0, 4, 0, 0, 0, 0, 0]);
     check(machine.serve(Machine::is_heard(1)), "a report that stays")
+}
+
+/// A slot of a card reader that becomes ready for ever does not hide the
+/// card in the next one.
+fn unready_slot() -> TestResult {
+    let reader = Gadget::storage(Drive {
+        units: 2,
+        unready: Some(0),
+        ..Drive::default()
+    });
+    let mut machine = Machine::start([Some(reader), None]).map_err(reason)?;
+    let on = machine.bus.on.path.clone();
+    let has_disk = |_: &Controller| {
+        device::all()
+            .iter()
+            .any(|entry| entry.path.starts_with(&on) && matches!(entry.what, What::Block(_)))
+    };
+    let found = (0..5).any(|_| machine.serve(has_disk));
+    check(found, "the card in the second slot is missing")
 }
 
 fn reason(error: Error) -> &'static str {
