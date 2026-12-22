@@ -523,33 +523,41 @@ impl<F: Files> Manager<F> {
             return;
         }
         self.finish_job_alone(id, result);
-        if result != JobResult::Done {
-            let (deps, kinds): (&[Dep], &[JobKind]) = match kind {
-                JobKind::Start | JobKind::VerifyActive => (
-                    &[Dep::RequiredBy, Dep::RequisiteOf, Dep::BoundBy],
-                    &[JobKind::Start, JobKind::VerifyActive],
-                ),
-                JobKind::Stop => (
-                    &[Dep::ConflictedBy],
-                    &[JobKind::Start, JobKind::VerifyActive],
-                ),
-                _ => (&[], &[]),
-            };
-            for other in self.related(unit, deps) {
-                let dependent = self.units[other]
-                    .job
-                    .filter(|job| kinds.contains(&self.jobs[job].kind));
-                if let Some(dependent) = dependent {
-                    let name = self.name(unit);
-                    self.log_unit(other, 3, format!("not started: {name} did not start"));
-                    self.finish_job(dependent, JobResult::Dependency);
+        if result == JobResult::Done {
+            // Its condition may not have held, or it ran and is over. That is
+            // no failure, but `Requisite=` asks for a unit that is up.
+            let was_to_be_up = matches!(kind, JobKind::Start | JobKind::Reload);
+            if was_to_be_up && !self.active(unit).is_up() {
+                self.fail_starts(unit, &[Dep::RequisiteOf]);
+            }
+        } else {
+            match kind {
+                JobKind::Start | JobKind::VerifyActive => {
+                    self.fail_starts(unit, &[Dep::RequiredBy, Dep::RequisiteOf, Dep::BoundBy]);
                 }
+                JobKind::Stop => self.fail_starts(unit, &[Dep::ConflictedBy]),
+                _ => {}
             }
             if matches!(result, JobResult::Dependency | JobResult::Timeout)
                 && kind == JobKind::Start
                 && self.active(unit).is_down()
             {
                 self.start_related(unit, Dep::OnFailure);
+            }
+        }
+    }
+
+    /// Ends the starts of the units that `deps` relate to `unit`.
+    fn fail_starts(&mut self, unit: UnitId, deps: &[Dep]) {
+        for other in self.related(unit, deps) {
+            let starts = |job: &JobId| {
+                let kind = self.jobs[job].kind;
+                matches!(kind, JobKind::Start | JobKind::VerifyActive)
+            };
+            if let Some(job) = self.units[other].job.filter(starts) {
+                let name = self.name(unit);
+                self.log_unit(other, 3, format!("not started: {name} did not start"));
+                self.finish_job(job, JobResult::Dependency);
             }
         }
     }

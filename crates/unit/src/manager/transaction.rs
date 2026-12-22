@@ -248,10 +248,7 @@ impl<F: Files> Manager<F> {
         if matches!(kind, JobKind::Start | JobKind::Restart) {
             for other in self.related(unit, &[Dep::Requires, Dep::BindsTo]) {
                 let pulled = self.pull(plan, other, JobKind::Start, link(true, false), false);
-                if let Err(problem) = pulled {
-                    plan.drop_job(job);
-                    return Err(problem);
-                }
+                pulled.inspect_err(|_| plan.drop_job(job))?;
             }
             for other in self.related(unit, &[Dep::Wants, Dep::Upholds]) {
                 if let Err(problem) =
@@ -265,10 +262,13 @@ impl<F: Files> Manager<F> {
                 }
             }
             for other in self.related(unit, &[Dep::Requisite]) {
-                self.pull(plan, other, JobKind::VerifyActive, link(true, false), false)?;
+                let verify = JobKind::VerifyActive;
+                let pulled = self.pull(plan, other, verify, link(true, false), false);
+                pulled.inspect_err(|_| plan.drop_job(job))?;
             }
             for other in self.related(unit, &[Dep::Conflicts]) {
-                self.pull(plan, other, JobKind::Stop, link(true, true), false)?;
+                let pulled = self.pull(plan, other, JobKind::Stop, link(true, true), false);
+                pulled.inspect_err(|_| plan.drop_job(job))?;
             }
             for other in self.related(unit, &[Dep::ConflictedBy]) {
                 self.pull(plan, other, JobKind::Stop, link(false, false), false)?;
