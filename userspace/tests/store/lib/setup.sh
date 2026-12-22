@@ -27,7 +27,7 @@ experimental-features = nix-command
 CONF
     nix-store --load-db < /nix/registration
     for command in bash ls unshare bwrap runc crun ip iperf3 wireguard-go wg nft iptables ipset conntrack \
-        setfacl lsusb udevadm evtest loadkeys liburing-tests nix; do
+        setfacl lsusb udevadm evtest loadkeys liburing-tests fusermount3 bindfs sshfs ssh nix; do
         ln -s $(package $command) /nix/var/nix/gcroots/$command
     done
 fi

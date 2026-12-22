@@ -101,6 +101,7 @@
           p.iperf3 p.wireguard-go p.wireguard-tools
           p.nftables p.iptables p.ipset p.conntrack-tools p.acl
           p.usbutils p.systemd p.evtest p.kbd
+          p.fuse3 p.bindfs p.sshfs-fuse p.openssh
         ]);
         # What the apps image's disk holds, likewise.
         appPrograms = storePaths (p: with p; [
@@ -110,12 +111,14 @@
           coreutils
           e2fsprogs
           fio
+          fuse-overlayfs
           git
           jdk25_headless
           nodejs
           parted
           podman
           postgresql
+          python3Packages.pytest
           qemu-utils
           runc
           shadow
@@ -197,6 +200,10 @@
             nixpkgs.legacyPackages.${system}.hello.drvPath;
         # liburing's tests, which the store and apps images' disks also hold.
         liburingTests = target: import ./userspace/tests/liburing {
+          host = pkgs;
+          target = nixpkgs.legacyPackages.${target};
+        };
+        libfuseTests = target: import ./userspace/tests/libfuse {
           host = pkgs;
           target = nixpkgs.legacyPackages.${target};
         };
@@ -310,6 +317,8 @@
           '';
           ltp-tests-x86_64 = ltpTests "x86_64-linux";
           ltp-tests-aarch64 = ltpTests "aarch64-linux";
+          libfuse-tests-x86_64 = libfuseTests "x86_64-linux";
+          libfuse-tests-aarch64 = libfuseTests "aarch64-linux";
           liburing-tests-x86_64 = liburingTests "x86_64-linux";
           liburing-tests-aarch64 = liburingTests "aarch64-linux";
           rust-vendored = import ./toolchain/vendored.nix {
