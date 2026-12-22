@@ -1,6 +1,6 @@
 //! What decides which thread a CPU runs, without a kernel: the policies of
-//! threads and who may set them, the queue of real-time tasks, and the
-//! priorities of I/O.
+//! threads and who may set them, the queue of real-time tasks, the
+//! priorities of I/O, and when idle CPUs leave those of the host to others.
 
 #![no_std]
 
@@ -10,11 +10,13 @@ pub mod ioprio;
 mod load;
 mod policy;
 mod realtime;
+mod spell;
 
 pub use self::{
     load::Loads,
     policy::{may_set_nice, Policy, Rank, Request, Rights, Scheduling},
     realtime::{Queue, Relief, RELIEF},
+    spell::Spell,
 };
 
 pub type Result<T> = core::result::Result<T, abi::Errno>;
