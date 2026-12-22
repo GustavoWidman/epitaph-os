@@ -317,6 +317,22 @@ fn limits_on_the_shape_stop_new_groups() {
 }
 
 #[test]
+fn a_line_of_groups_ends_at_the_deepest_level() {
+    let mut tree = tree();
+    let mut line = vec![ROOT];
+    for _ in 0..MAX_LEVELS {
+        line.push(make(&mut tree, line[line.len() - 1], "d"));
+    }
+    let deepest = line[line.len() - 1];
+    assert_eq!(tree.create(deepest, b"d", |id| id), Err(Errno::EAGAIN));
+    // Whatever the groups above say.
+    write(&mut tree, line[1], File::MaxDepth, "2000").unwrap();
+    assert_eq!(tree.create(deepest, b"d", |id| id), Err(Errno::EAGAIN));
+    // There is still room beside it.
+    make(&mut tree, line[line.len() - 2], "e");
+}
+
+#[test]
 fn a_removed_group_stays_while_something_is_counted_in_it() {
     let mut tree = tree();
     let a = make(&mut tree, ROOT, "a");
@@ -350,7 +366,7 @@ fn a_removed_group_stays_while_something_is_counted_in_it() {
 
 #[test]
 fn a_line_of_groups_is_forgotten_with_the_last() {
-    const DEPTH: u32 = 3000;
+    const DEPTH: u32 = MAX_LEVELS as u32;
     let mut tree = tree();
     let mut line = vec![ROOT];
     for _ in 0..DEPTH {
