@@ -20,6 +20,11 @@ fn encode_time(time: Time) -> (u32, u32) {
     (low as u32, (time.nsec << 2) | epoch)
 }
 
+/// The last second of a time with two epoch bits, in the year 2446.
+const LAST_SECOND: i64 = 0x3_7FFF_FFFF;
+/// Where the extra words of the times that programs set end.
+const TIMES_EXTRA_END: usize = 0x90;
+
 /// `i_block` of a file with an empty extent tree.
 pub(crate) fn empty_extent_root() -> [u8; BLOCK_LEN] {
     let mut block = [0u8; BLOCK_LEN];
@@ -29,6 +34,24 @@ pub(crate) fn empty_extent_root() -> [u8; BLOCK_LEN] {
 }
 
 impl<S: BlockSource> Filesystem<S> {
+    /// The time nearest to `time` that an inode here can hold. Those of 128
+    /// bytes have whole seconds up to 2038. As on Linux, the first and the last
+    /// second of the range have no nanoseconds either.
+    pub(crate) fn storable(&self, time: Time) -> Time {
+        let is_large = self.sb.inode_size as usize >= TIMES_EXTRA_END;
+        let first = i64::from(i32::MIN);
+        let last = match is_large {
+            true => LAST_SECOND,
+            false => i64::from(i32::MAX),
+        };
+        let sec = time.sec.clamp(first, last);
+        let is_exact = is_large && sec != first && sec != last;
+        Time {
+            sec,
+            nsec: if is_exact { time.nsec } else { 0 },
+        }
+    }
+
     /// The block holding inode `ino` and its byte offset there.
     pub(crate) fn inode_location(&self, ino: u32) -> Result<(u64, usize), Error> {
         let sb = &self.sb;

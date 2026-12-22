@@ -578,7 +578,8 @@ impl<S: BlockSource> Filesystem<S> {
         Ok(inode)
     }
 
-    /// Changes `ino`'s permissions, owner or times, and sets its `ctime`.
+    /// Changes `ino`'s permissions, owner or times, and sets its `ctime`. A
+    /// time that inodes cannot hold becomes the nearest that they can.
     pub fn set_attr(&mut self, ino: u32, attr: Attr, now: Time) -> Result<Inode, Error> {
         self.state()?;
         self.stamp(now)?;
@@ -593,10 +594,10 @@ impl<S: BlockSource> Filesystem<S> {
             inode.gid = gid;
         }
         if let Some(atime) = attr.atime {
-            inode.atime = atime;
+            inode.atime = self.storable(atime);
         }
         if let Some(mtime) = attr.mtime {
-            inode.mtime = mtime;
+            inode.mtime = self.storable(mtime);
         }
         inode.ctime = now;
         self.write_inode(&inode)?;
