@@ -22,7 +22,7 @@ pub(crate) struct Script {
 
 pub(crate) enum Step {
     Expect {
-        regex: Regex,
+        pattern: Pattern,
         timeout: Duration,
         line: usize,
     },
@@ -35,6 +35,34 @@ pub(crate) enum Step {
         timeout: Duration,
         line: usize,
     },
+}
+
+/// What an `expect` waits for.
+pub(crate) struct Pattern {
+    regex: Regex,
+    /// Whether it ends with the end of a line. The regex takes the end of what
+    /// has come so far for one, which may be in the middle of a line.
+    ends_line: bool,
+}
+
+impl Pattern {
+    fn parse(text: &str) -> Result<Self, regex::Error> {
+        // A prompt ends with a space, and no newline follows it.
+        let ends_line = text.ends_with('$') && !text.ends_with(" $") && !text.ends_with("\\$");
+        let regex = Regex::new(&format!("(?m){text}"))?;
+        Ok(Self { regex, ends_line })
+    }
+
+    /// Where the first match in the output `text` ends.
+    pub(crate) fn find_end(&self, text: &str) -> Option<usize> {
+        let end = self.regex.find(text)?.end();
+        (!self.ends_line || end < text.len()).then_some(end)
+    }
+
+    /// As the script has it.
+    pub(crate) fn as_str(&self) -> &str {
+        self.regex.as_str().trim_start_matches("(?m)")
+    }
 }
 
 impl Script {
@@ -84,7 +112,7 @@ pub(crate) fn parse(stem: &str, text: &str) -> Result<Script, String> {
                 timeout = Duration::from_secs_f64(seconds);
             }
             "expect" => steps.push(Step::Expect {
-                regex: Regex::new(&format!("(?m){argument}"))
+                pattern: Pattern::parse(argument)
                     .map_err(|err| error(format!("bad regex: {err}")))?,
                 timeout,
                 line: number,
@@ -164,12 +192,28 @@ mod tests {
         assert!(matches!(&script.steps[1], Step::Send(bytes) if bytes == b"echo $((6*7))\n"));
         assert!(matches!(&script.steps[2], Step::Send(bytes) if bytes == b"\x03\\"));
         match &script.steps[3] {
-            Step::Expect { regex, timeout, .. } => {
-                assert!(regex.is_match("$ echo\n42\n/ # "));
+            Step::Expect {
+                pattern, timeout, ..
+            } => {
+                assert_eq!(pattern.find_end("$ echo\n42\n/ # "), Some(9));
                 assert_eq!(*timeout, Duration::from_secs(2));
             }
             _ => panic!("expected an expect step"),
         }
+    }
+
+    #[test]
+    fn a_line_ends_with_its_newline_and_a_prompt_with_the_output() {
+        let end = |pattern: &str, text: &str| Pattern::parse(pattern).unwrap().find_end(text);
+        // The echo of `echo ready; sleep 9`, as far as it has come.
+        assert_eq!(end("ready$", "# echo ready"), None);
+        assert_eq!(end("ready$", "# echo ready; sleep 9\nready"), None);
+        assert_eq!(end("ready$", "# echo ready; sleep 9\nready\n"), Some(27));
+        assert_eq!(end("^2\\d?$", "2"), None);
+        assert_eq!(end("^2\\d?$", "29\n"), Some(2));
+        assert_eq!(end("# $", "ready\n/ # "), Some(10));
+        assert_eq!(end("costs 5\\$", "costs 5$"), Some(8));
+        assert_eq!(end("ready", "# echo ready"), Some(12));
     }
 
     #[test]
