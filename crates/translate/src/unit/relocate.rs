@@ -170,6 +170,7 @@ impl Unit {
     pub fn discard_inputs(&mut self) {
         self.sources = alloc::vec::Vec::new();
         self.fixups = alloc::vec::Vec::new();
+        self.exits = alloc::vec::Vec::new();
     }
 }
 
@@ -179,6 +180,61 @@ mod tests {
     use super::Fixup;
     use crate::{tiered_unit, Arch::*, Features, FlagSource, Link, Site, Tier, Unit};
     use alloc::{format, string::String, vec, vec::Vec};
+
+    /// With the way in and out of the gate in its place, a unit for one is
+    /// the unit that has its own.
+    #[test]
+    fn gated_unit_matches_one_with_its_own_way_in() {
+        let x86 = [0x48u8, 0x8b, 0x07, 0x48, 0x85, 0xc0, 0x75, 0x10, 0x0f, 0x05];
+        let arm = [0xf9400020u32, 0xb4000080, 0xd4000001].map(u32::to_le_bytes);
+        for (guest, host) in [(X86, Arm), (Arm, X86), (X86, X86), (Arm, Arm)] {
+            let bytes = if guest == X86 {
+                &x86[..]
+            } else {
+                arm.as_flattened()
+            };
+            for tier in [Tier::Cold, Tier::Hot(&|_| 1), Tier::Eager] {
+                let make = |gated| {
+                    let features = Features {
+                        gated,
+                        relocatable: true,
+                        ..Default::default()
+                    };
+                    let mut unit = tiered_unit(guest, host, features, 0, 0, tier, |pc| {
+                        bytes.get(pc as usize..).filter(|bytes| !bytes.is_empty())
+                    })
+                    .unwrap();
+                    // The address of a counter is not a part of the shape.
+                    for &(at, kind) in &unit.fixups {
+                        if matches!(kind, Fixup::Counter) {
+                            super::patch(&mut unit.text.code[at..], host, 0).unwrap();
+                        }
+                    }
+                    unit
+                };
+                let own = make(false);
+                let mut unit = make(true);
+                let gate = crate::gate(guest, host, Features::default());
+                // Where one's own way in ends, the gate jumps to the unit.
+                let way = gate.code.len() - if host == Arm { 8 } else { 6 };
+                assert_eq!(gate.code[..way], own.text.code[..way]);
+                assert!(own.exits.is_empty() && !unit.exits.is_empty());
+                assert!(unit.entry < 4);
+                if host == Arm {
+                    for &offset in &unit.exits {
+                        let jump = Link { offset, target: 0 };
+                        let field = jump.field(host, own.entry + offset, Some(gate.leave));
+                        unit.text.code[offset..offset + 4].copy_from_slice(&field.unwrap());
+                    }
+                    assert_eq!(unit.text.code, own.text.code[own.entry..]);
+                } else {
+                    // Padding before a link depends on where the unit begins.
+                    let jump = |&at: &usize| unit.text.code[at..at + 5] == [0xe9, 0, 0, 0, 0];
+                    assert!(unit.exits.iter().all(jump));
+                }
+            }
+        }
+    }
 
     #[test]
     fn saved_graph_matches_fresh_text_and_recovery() {
@@ -341,6 +397,9 @@ mod tests {
                 }
                 if restored.entry != fresh.entry {
                     why.push("entry");
+                }
+                if restored.exits != fresh.exits {
+                    why.push("exits");
                 }
                 if restored.alignment != fresh.alignment {
                     why.push("alignment");

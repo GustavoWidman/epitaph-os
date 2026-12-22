@@ -27,6 +27,7 @@ use core::{
 use order::store_first;
 use translate::{tiered_unit, Arch, Exit, Features, Link, State, Tier, Unit};
 
+// The arena begins with the gate, which stays for good.
 static START: AtomicUsize = AtomicUsize::new(0);
 static CACHE: Lock<Option<Cache>> = Lock::new(None);
 
@@ -147,6 +148,8 @@ struct Cache {
     maps: Maps,
     images: Option<Images>,
     arena: Arena,
+    /// The address of the way out of the gate.
+    leave: usize,
     retired: VecDeque<(u64, usize)>,
     incoming: Vec<Vec<(usize, Link)>>,
     text: BTreeMap<usize, Arc<Text>>,
@@ -163,6 +166,12 @@ pub fn initialize(
     let archive = directory.and_then(|path| crate::archive::Archive::load(&path, features));
     features.relocatable = archive.is_some();
     let start = system::map(CAPACITY, READ | WRITE | EXEC).unwrap();
+    let mut arena = Arena::new(start);
+    let gate = translate::gate(GUEST, HOST, features);
+    assert_eq!(arena.allocate(gate.code.len()), Some(start));
+    // SAFETY: the arena reserved the span, and nothing runs there yet.
+    unsafe { ptr::copy_nonoverlapping(gate.code.as_ptr(), start as *mut u8, gate.code.len()) }
+    publish(start, gate.code.len());
     START.store(start, Ordering::Release);
     *CACHE.lock() = Some(Cache {
         threads: crate::thread::Pool::new(first),
@@ -171,7 +180,8 @@ pub fn initialize(
         archive,
         maps: Maps::default(),
         images: Some(images),
-        arena: Arena::new(start),
+        arena,
+        leave: start + gate.leave,
         retired: VecDeque::new(),
         incoming: alloc::vec![Vec::new(); EDGES],
         text: BTreeMap::new(),
@@ -315,6 +325,17 @@ impl Cache {
             }
             return None;
         };
+        for &at in &unit.exits {
+            let from = address + at;
+            // A jump inside the arena reaches all of it.
+            let exit = Link {
+                offset: at,
+                target: 0,
+            };
+            let field = exit.field(HOST, from, Some(self.leave)).unwrap();
+            let at = at + usize::from(HOST == Arch::X86);
+            unit.text.code[at..at + field.len()].copy_from_slice(&field);
+        }
         // SAFETY: the arena reserved a disjoint span. No lookup can name
         // it until both the copy and instruction maintenance have finished.
         unsafe { core::ptr::copy_nonoverlapping(unit.text.code.as_ptr(), address as *mut u8, len) }
@@ -516,7 +537,7 @@ impl Active<'_> {
                         return None;
                     }
                     // No table entry, so that the next one compares too.
-                    return text.current().then_some(text.address);
+                    return text.current().then_some(text.entry());
                 }
                 let slot = &table[(pc as usize >> 2) % SLOTS];
                 slot[0].store(pc, Ordering::Relaxed);
@@ -527,7 +548,7 @@ impl Active<'_> {
                     slot[1].store(0, Ordering::Release);
                     return None;
                 }
-                return Some(text.address);
+                return Some(text.entry());
             }
             node = text.next.load(Ordering::Acquire);
         }
@@ -537,15 +558,16 @@ impl Active<'_> {
 
 pub fn execute(state: &mut State, table: &Table, epoch: &AtomicU64) -> Result<Exit, i32> {
     let active = Active(epoch);
-    let Some(address) = active.lookup(state.pc, table) else {
+    let Some(target) = active.lookup(state.pc, table) else {
         drop(active);
         compile(state.pc)?;
         return Ok(Exit::Indirect);
     };
+    state.target = target as u64;
     // SAFETY: only host code produced by the emitter is installed. It
     // obeys the C ABI and the table and state outlive the execution.
     let run: extern "C" fn(*mut State, *const [u64; 2]) -> usize =
-        unsafe { core::mem::transmute(address) };
+        unsafe { core::mem::transmute(START.load(Ordering::Relaxed)) };
     // SAFETY: complete instruction synchronization on this CPU too.
     // An old prefetched jump must not survive a dispatcher round trip.
     #[cfg(target_arch = "aarch64")]

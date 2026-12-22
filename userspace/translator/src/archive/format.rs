@@ -3,7 +3,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use translate::{Arch, Features, Unit};
 
-const FORMAT: u32 = 4;
+const FORMAT: u32 = 5;
 pub const MAX_OBSERVATIONS: usize = 256;
 
 pub const AT_UID: u64 = 11;

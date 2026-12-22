@@ -61,6 +61,9 @@ pub struct Unit {
     pub entry: usize,
     /// Direct edges that leave the unit.
     pub links: Vec<Link>,
+    /// Offsets of the jumps to the way out of the [gate](crate::Gate), in a
+    /// unit made for one.
+    pub exits: Vec<usize>,
     /// Ordered Arm access offsets and replacement branches. The target
     /// performs the same transfer with ordinary alignment and barriers.
     pub alignment: Vec<(usize, [u8; 4])>,

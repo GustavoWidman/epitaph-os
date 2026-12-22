@@ -91,7 +91,14 @@ trait Machine {
     fn compare_fast(&mut self, _: crate::simd::Comparison) -> Option<usize> {
         None
     }
-    fn enter(&mut self);
+    /// Returns the offset of the way out.
+    fn enter(&mut self) -> usize;
+    /// What follows enters the unit whose address the state holds.
+    fn enter_target(&mut self);
+    /// The unit goes without a way in and out of its own.
+    fn share_gate(&mut self);
+    /// The jumps to the way out of the gate.
+    fn exits(&mut self) -> Vec<usize>;
     fn link(&mut self) -> usize;
     fn countdown(&mut self, address: u64, pc: u64);
     fn vector_run(
@@ -420,6 +427,35 @@ pub(super) fn unit(
     }
 }
 
+/// The way from the C ABI into generated code and back. It saves the host's
+/// registers and loads the guest's, which takes more code than most units
+/// do, and is the same for every unit of a guest.
+#[derive(Debug)]
+pub struct Gate {
+    /// Machine code with the signature `extern "C" fn(*mut State, *const Table)`,
+    /// which goes on at the unit in [`State::target`](crate::State).
+    pub code: Vec<u8>,
+    /// Offset of the way out, where units with an exit token jump to.
+    pub leave: usize,
+}
+
+/// Makes the gate for units with [`Features::gated`].
+pub fn gate(guest: Arch, host: Arch, features: Features) -> Gate {
+    fn make(mut m: impl Machine) -> Gate {
+        let leave = m.enter();
+        m.enter_target();
+        Gate {
+            code: core::mem::take(m.code()),
+            leave,
+        }
+    }
+    let sse = guest == Arch::X86;
+    match host {
+        Arch::Arm => make(arm::Arm::new(sse, features.flagm).with_sse(sse)),
+        Arch::X86 => make(x86::X86::new(&[]).with_sse(sse)),
+    }
+}
+
 fn graph<M: Machine>(
     mut m: M,
     features: Features,
@@ -431,7 +467,11 @@ fn graph<M: Machine>(
 ) -> Unit {
     let mut sites = Vec::new();
     m.relocations().base = features.relocatable.then_some(base);
-    m.enter();
+    if features.gated {
+        m.share_gate();
+    } else {
+        m.enter();
+    }
     // A cold entry has a dedicated fallthrough jump. Promotion may
     // redirect it while a different CPU is executing the countdown.
     let entry = if let Some(counter) = &remaining {
@@ -660,6 +700,7 @@ fn graph<M: Machine>(
         },
         entry,
         links,
+        exits: m.exits(),
         stops,
     }
 }
