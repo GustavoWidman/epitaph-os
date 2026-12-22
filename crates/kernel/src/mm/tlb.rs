@@ -519,7 +519,7 @@ fn shoot(scope: Scope, pages: Pages, action: Action) {
     for cpu in percpu::CpuSet(targets).iter().filter_map(percpu::get) {
         cpu.tlb.slots[me].store(pointer, Ordering::Relaxed);
         cpu.tlb.pending.fetch_or(1 << me, Ordering::Release);
-        smp::kick(cpu);
+        smp::kick_now(cpu);
     }
     while request.remaining.load(Ordering::Acquire) != 0 {
         poll();

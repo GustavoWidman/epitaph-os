@@ -59,7 +59,7 @@ pub(crate) fn stop_others() {
     let others = percpu::CpuSet(percpu::online().0 & !(1 << me));
     let count = others.0.count_ones() as usize;
     for cpu in others.iter().filter_map(percpu::get) {
-        smp::kick(cpu);
+        smp::kick_now(cpu);
     }
     let deadline = time::runs().then(|| time::now() + PATIENCE);
     while STOPPED.load(Ordering::Acquire) < count

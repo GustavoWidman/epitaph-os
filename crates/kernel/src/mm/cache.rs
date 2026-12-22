@@ -176,7 +176,7 @@ pub fn drain_all() {
     let others = || percpu::all().filter(|cpu| cpu.id != me);
     for cpu in others() {
         cpu.caches.drain.store(true, Ordering::Release);
-        smp::kick(cpu);
+        smp::kick_now(cpu);
     }
     drain();
     for cpu in others() {

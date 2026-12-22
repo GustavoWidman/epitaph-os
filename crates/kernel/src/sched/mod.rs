@@ -404,7 +404,10 @@ pub fn interrupt(task: &Arc<Task>) {
 
 /// Does what [`wake`] says; reports whether the task was blocked.
 fn rouse(task: &Arc<Task>) -> bool {
-    let roused = rouse_locked(task);
+    let roused = {
+        let _kicks = smp::hold_kicks();
+        rouse_locked(task)
+    };
     pressure::tell();
     roused
 }
@@ -737,6 +740,7 @@ pub fn rearm_timers() {
 /// running elsewhere moves at its next switch, which its CPU is told to
 /// make soon; a queued one may be stolen by a CPU it was not allowed on.
 pub fn set_affinity(task: &Task, cpus: CpuSet) {
+    let _kicks = smp::hold_kicks();
     // Who wakes the task sees `cpus` or is done, with the task in a queue.
     let _waking = task.wake_lock.lock();
     task.store_affinity(cpus);
@@ -969,6 +973,7 @@ fn finish_switch() {
         }
     }
     if let Some(task) = leaving {
+        let _kicks = smp::hold_kicks();
         let _waking = task.wake_lock.lock();
         let home = task.cpu();
         let target = percpu::get(choose_cpu(&task, home)).expect("chose a CPU that is not up");
