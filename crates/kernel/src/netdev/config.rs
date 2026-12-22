@@ -170,10 +170,11 @@ impl Link {
     pub fn new(interface: Arc<Interface>, mtu: usize) -> Link {
         Link {
             secret: None,
-            flags: if matches!(interface.what(), What::Dummy) {
-                flags::NOARP
-            } else {
-                0
+            flags: match interface.what() {
+                _ if interface.kind == Kind::Loopback => 0,
+                What::Dummy => flags::NOARP,
+                What::Tunnel(_) if interface.kind == Kind::Bare => 0,
+                _ => flags::MULTICAST,
             },
             interface,
             mtu,
@@ -224,14 +225,20 @@ impl Link {
         self.flags & flags::UP != 0
     }
 
+    /// Whether this machine is one of the routers on the link. A link that
+    /// has no multicast has no group of them.
+    pub fn is_among_routers(&self) -> bool {
+        self.conf6.get(V6::Forwarding) != 0 && self.flags & flags::MULTICAST != 0
+    }
+
     /// Every flag, as `SIOCGIFFLAGS` reports them.
     pub fn all_flags(&self) -> u32 {
         let kind = match self.interface.kind {
             Kind::Loopback => flags::LOOPBACK,
-            Kind::Ethernet => flags::BROADCAST | flags::MULTICAST,
+            Kind::Ethernet => flags::BROADCAST,
             Kind::Bare => match self.interface.what() {
                 What::Tunnel(tunnel) => tunnel.flags(),
-                _ => flags::POINTOPOINT | flags::NOARP | flags::MULTICAST,
+                _ => flags::POINTOPOINT | flags::NOARP,
             },
         };
         let running = if self.is_up() && self.interface.carrier() {

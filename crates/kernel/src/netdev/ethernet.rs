@@ -715,9 +715,8 @@ fn proxied(config: &config::Config, link: &Link, target: Ipv6Addr) -> bool {
 /// all nodes, all routers when it is one, or the solicited-node group of an
 /// address it has or answers for.
 pub fn joined(config: &config::Config, index: u32, addr: Ipv6Addr) -> bool {
-    let forwards = |link: &Link| link.conf6.get(V6::Forwarding) != 0;
     addr == ndp::ALL_NODES
-        || addr == ndp::ALL_ROUTERS && config.link(index).is_some_and(forwards)
+        || addr == ndp::ALL_ROUTERS && config.link(index).is_some_and(Link::is_among_routers)
         || config.link(index).is_some_and(|link| {
             config
                 .addresses_of(index)
