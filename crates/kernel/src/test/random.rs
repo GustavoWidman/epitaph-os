@@ -55,7 +55,7 @@ fn published_vectors() -> TestResult {
             "the blocks of a ChaCha20 pass disagree",
         )?;
     }
-    let mut hash = Blake2s::new();
+    let mut hash: Blake2s = Blake2s::new();
     hash.update(b"abc");
     let abc = [0x50, 0x8c, 0x5e, 0x8c, 0x32, 0x7c, 0x14, 0xe2];
     check(hash.finish()[..8] == abc, "BLAKE2s is wrong")

@@ -21,37 +21,44 @@ fn abc() {
     );
 }
 
-/// The self-test of appendix E: hashes of every length, keyed and not,
-/// hashed together. Those with other lengths of output than 32 bytes are
-/// left out, so the sum is of the rest, from Python's `hashlib`.
-#[test]
-fn every_length() {
-    let sequence = |len: usize, seed: u32| -> Vec<u8> {
-        let mut a = 0xdead_4bad_u32.wrapping_mul(seed);
-        let mut b = 1_u32;
-        let next = |_| {
-            let t = a.wrapping_add(b);
-            a = b;
-            b = t;
-            (t >> 24) as u8
-        };
-        (0..len).map(next).collect()
+fn sequence(len: usize, seed: u32) -> Vec<u8> {
+    let mut a = 0xdead_4bad_u32.wrapping_mul(seed);
+    let mut b = 1_u32;
+    let next = |_| {
+        let t = a.wrapping_add(b);
+        a = b;
+        b = t;
+        (t >> 24) as u8
     };
-    let key: [u8; 32] = sequence(32, 32).try_into().unwrap();
-    let mut all = Blake2s::new();
+    (0..len).map(next).collect()
+}
+
+/// Hashes inputs of several lengths to `N` bytes, with a key of as many and
+/// without, and hashes the results into `all`.
+fn of_length<const N: usize>(all: &mut Blake2s) {
     for len in [0, 3, 64, 65, 255, 1024] {
         let input = sequence(len, len as u32);
-        all.update(&hash(&input));
-        let mut keyed = Blake2s::keyed(&key);
-        keyed.update(&input);
-        all.update(&keyed.finish());
+        for mut hash in [Blake2s::<N>::new(), Blake2s::keyed(&sequence(N, N as u32))] {
+            hash.update(&input);
+            all.update(&hash.finish());
+        }
     }
+}
+
+/// The self-test of appendix E.
+#[test]
+fn every_length() {
+    let mut all = Blake2s::new();
+    of_length::<16>(&mut all);
+    of_length::<20>(&mut all);
+    of_length::<28>(&mut all);
+    of_length::<32>(&mut all);
     assert_eq!(all.finish(), EVERY_LENGTH);
 }
 
 const EVERY_LENGTH: [u8; 32] = [
-    0xca, 0xf4, 0xe0, 0xcc, 0x21, 0x11, 0x75, 0x5c, 0x0b, 0x96, 0x72, 0x54, 0x1e, 0xb9, 0x47, 0x40,
-    0x6e, 0xa1, 0x71, 0xd4, 0xb6, 0x2c, 0xb3, 0x63, 0xcf, 0x80, 0xab, 0x56, 0x02, 0x14, 0xd8, 0x04,
+    0x6a, 0x41, 0x1f, 0x08, 0xce, 0x25, 0xad, 0xcd, 0xfb, 0x02, 0xab, 0xa6, 0x41, 0x45, 0x1c, 0xec,
+    0x53, 0xc5, 0x98, 0xb2, 0x4f, 0x4f, 0xc7, 0x87, 0xfb, 0xdc, 0x88, 0x79, 0x7f, 0x4c, 0x1d, 0xfe,
 ];
 
 /// Input cut anywhere hashes to the same.
