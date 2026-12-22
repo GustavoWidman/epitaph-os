@@ -70,7 +70,7 @@ impl System {
 const ROOM: u64 = 128 * MIB;
 
 /// What a NixOS system expects of a disk that its activation does not make.
-const DIRECTORIES: [(&str, u32); 15] = [
+pub(crate) const DIRECTORIES: [(&str, u32); 15] = [
     ("dev", 0o755),
     ("etc", 0o755),
     ("nix", 0o755),
@@ -287,4 +287,20 @@ fn build_disk(
     };
     let size = Size::of(&tree, room, disk_size)?;
     write_disk(image, &tree, &size).map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    /// Against a simulated systemd-boot.
+    #[test]
+    fn boot_entries_of_an_installed_machine() {
+        let root = crate::utils::workspace_root();
+        let status = std::process::Command::new("python3")
+            .current_dir(root.join("tests/nixos"))
+            .env("PYTHONPATH", root.join("nixos/installed"))
+            .args(["-B", "-m", "unittest", "test_entries"])
+            .status()
+            .expect("python3 is in the dev shell");
+        assert!(status.success());
+    }
 }
