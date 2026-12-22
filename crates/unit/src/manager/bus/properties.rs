@@ -1,12 +1,13 @@
 //! Properties of the manager and of a loaded unit. The type interface
 //! shares its cgroup properties with the other types that have a group.
 
-use dbus::Value::{Bool, I32, U32, U64};
+use dbus::Value::{Bool, Struct, I32, U16, U32, U64};
 use dbus::{Signature, Value};
 
 use super::introspect::{specific, JOB, MANAGER, UNIT};
 use super::path::{job_path, unit_path};
 use super::Error;
+use crate::config::networks::BindRule;
 use crate::config::socket::Listen;
 use crate::config::{Body, Dep, Load, Unit};
 use crate::load::Files;
@@ -76,6 +77,19 @@ pub(super) fn string(value: impl Into<String>) -> Value {
 
 fn strings(values: impl IntoIterator<Item = impl Into<String>>) -> Value {
     Value::Array("s".into(), values.into_iter().map(string).collect())
+}
+
+/// The last one set comes first, as in systemd.
+fn bind_rules(rules: &[BindRule]) -> Value {
+    let fields = |rule: &BindRule| {
+        Struct(vec![
+            I32(rule.family),
+            I32(rule.protocol),
+            U16(rule.ports),
+            U16(rule.first),
+        ])
+    };
+    Value::Array("(iiqq)".into(), rules.iter().rev().map(fields).collect())
 }
 
 impl<F: Files> Manager<F> {
@@ -535,6 +549,15 @@ fn cgroup(config: &Unit, view: View, all: &mut Vec<Property>) {
         property("MemoryMax", U64(resources.memory_max)),
         property("TasksAccounting", Bool(resources.tasks_accounting)),
         property("TasksMax", U64(resources.tasks_max.unwrap_or(INFINITY))),
+        property("SocketBindAllow", bind_rules(&resources.binds.allow)),
+        property("SocketBindDeny", bind_rules(&resources.binds.deny)),
+        property(
+            "RestrictNetworkInterfaces",
+            Struct(vec![
+                Bool(resources.interfaces.allow),
+                strings(resources.interfaces.names.iter().map(String::as_str)),
+            ]),
+        ),
         property("DevicePolicy", string(resources.devices.policy.as_str())),
         property("Delegate", Bool(resources.delegate.is_some())),
         property(

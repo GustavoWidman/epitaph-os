@@ -10,16 +10,16 @@ mod sandbox;
 mod unit;
 
 use process::process_setting;
-use resources::{format_device_allow, prefixes, resource, update_device_allow, update_prefixes};
+use resources::{format_device_allow, resource, update_device_allow, Lists};
 use std::collections::HashSet;
 
 use dbus::Value;
-use dbus::Value::{Array, Bool, Bytes, String as Str, Struct, Variant, I32, U32, U64};
+use dbus::Value::{Array, Bool, Bytes, String as Str, Struct, Variant, I32, U16, U32, U64};
 
 use super::dispatch::{invalid, Failure};
 use super::{Caller, Error, ProcessId};
 use crate::config::resources::{
-    valid_oom_rule, Controller, DeviceAccess, DeviceRule, DeviceTarget, PressureWatch, Resources,
+    valid_oom_rule, Controller, DeviceAccess, DeviceRule, DeviceTarget, PressureWatch,
 };
 use crate::config::{own_section, Source, Unit};
 use crate::load::{Files, PERSISTENT_CONTROL, RUNTIME_CONTROL, TRANSIENT};
@@ -204,8 +204,8 @@ impl Transient {
         let mut exec_reset = HashSet::new();
         let mut context = exec::Context::default();
         let mut credential_slots: [Vec<usize>; 2] = Default::default();
-        let mut ip = Default::default();
-        let mut ip_slots = std::collections::BTreeMap::new();
+        let mut lists = Lists::default();
+        let mut list_slots = std::collections::BTreeMap::new();
         let mut devices = Vec::new();
         let mut device_slot: Option<usize> = None;
         let mut lines: Vec<(&'static str, Option<String>)> = Vec::new();
@@ -261,9 +261,9 @@ impl Transient {
                     lines.push((private, Some(line)));
                     continue;
                 }
-                "IPAddressAllow" | "IPAddressDeny" if cgroup => {
-                    update_prefixes(key, value, &mut ip)?;
-                    ip_slots.insert(key, lines.len());
+                _ if cgroup && Lists::has(key) => {
+                    lists.update(key, value)?;
+                    list_slots.insert(key, lines.len());
                     lines.push((private, None));
                     continue;
                 }
@@ -309,8 +309,8 @@ impl Transient {
                 lines.push((private, Some(line)));
             }
         }
-        for (key, slot) in ip_slots {
-            lines[slot].1 = Some(prefixes(key, &ip));
+        for (key, slot) in list_slots {
+            lines[slot].1 = Some(lists.text(key));
         }
         if let Some(slot) = device_slot {
             lines[slot].1 = Some(format_device_allow(&devices)?);
@@ -382,13 +382,13 @@ impl Settings {
         let mut files: Vec<Source> = Vec::new();
         let mut devices = unit.resources.devices.allow.clone();
         let mut device_changed = false;
-        let mut ip = unit.resources.ip.clone();
-        let mut ip_changed = std::collections::BTreeSet::new();
+        let mut lists = Lists::of(&unit.resources);
+        let mut lists_changed = std::collections::BTreeSet::new();
         for item in properties {
             let (key, value) = property(item)?;
-            if matches!(key, "IPAddressAllow" | "IPAddressDeny") {
-                update_prefixes(key, value, &mut ip)?;
-                ip_changed.insert(key);
+            if Lists::has(key) {
+                lists.update(key, value)?;
+                lists_changed.insert(key);
                 continue;
             }
             if key == "DeviceAllow" {
@@ -411,8 +411,8 @@ impl Settings {
                 files.push(Source { path, text });
             }
         }
-        for key in ip_changed {
-            let line = prefixes(key, &ip);
+        for key in lists_changed {
+            let line = lists.text(key);
             files.push(Source {
                 path: format!("{dir}/{name}.d/50-{key}.conf"),
                 text: format!("{DROP_IN}[{section}]\n{line}\n"),

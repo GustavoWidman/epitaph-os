@@ -600,6 +600,50 @@ fn resource_properties() {
             &format!("{key}=\n{key}=10.0.0.0/8"),
         );
     }
+    let ports = |protocol, count, first| {
+        let fields = vec![I32(2), I32(protocol), U16(count), U16(first)];
+        records("(iiqq)", fields)
+    };
+    for key in ["SocketBindAllow", "SocketBindDeny"] {
+        let expected = format!("{key}=\n{key}=ipv4:tcp:80-81");
+        check("test.slice", key, ports(6, 2, 80), &expected);
+    }
+    let interfaces = |allow, names: &[&str]| Struct(vec![Bool(allow), strings(names)]);
+    let key = "RestrictNetworkInterfaces";
+    for (allow, mark) in [(true, ""), (false, "~")] {
+        let expected = format!("{key}=\n{key}={mark}eth0 lo");
+        check(
+            "test.slice",
+            key,
+            interfaces(allow, &["lo", "eth0"]),
+            &expected,
+        );
+    }
+    let mut world = worker();
+    world.start("worker.service");
+    let props = settings(vec![
+        ("SocketBindAllow", ports(17, 0, 0)),
+        (key, interfaces(true, &["a", "b"])),
+        (key, interfaces(false, &["b"])),
+        ("SocketBindAllow", ports(0, 1, 5)),
+    ]);
+    let call = vec![string("worker.service"), Bool(true), props];
+    let reply = answer(&mut world, manager("SetUnitProperties", call));
+    assert_eq!(reply.header.kind, Kind::MethodReturn);
+    for (key, lines) in [
+        (
+            "SocketBindAllow",
+            "SocketBindAllow=ipv4:udp:any\nSocketBindAllow=ipv4:5",
+        ),
+        (key, "RestrictNetworkInterfaces=a"),
+    ] {
+        let path = format!("/run/systemd/system.control/worker.service.d/50-{key}.conf");
+        let text = world.tree.read(&path).unwrap();
+        assert!(
+            text.ends_with(&format!("[Service]\n{key}=\n{lines}\n")),
+            "{text}"
+        );
+    }
     let mut world = worker();
     world.start("worker.service");
     let v6 = records("(iayu)", vec![I32(10), Bytes(vec![0; 16]), U32(0)]);
@@ -681,6 +725,16 @@ fn invalid_values_are_atomic() {
             "test.slice",
             "IPAddressAllow",
             records("(iayu)", vec![I32(2), Bytes(vec![0; 4]), U32(33)]),
+        ),
+        (
+            "test.slice",
+            "SocketBindDeny",
+            records("(iiqq)", vec![I32(1), I32(0), U16(0), U16(0)]),
+        ),
+        (
+            "test.slice",
+            "SocketBindDeny",
+            records("(iiqq)", vec![I32(0), I32(0), U16(1), U16(0)]),
         ),
         ("test.slice", "TasksMaxScale", U32(0)),
         (
