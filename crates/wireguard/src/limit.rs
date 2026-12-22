@@ -2,7 +2,7 @@
 //! source that proved its address may still have.
 
 use alloc::collections::BTreeMap;
-use core::{net::IpAddr, time::Duration};
+use core::{net::IpAddr, ops::Bound, time::Duration};
 
 use net::Instant;
 
@@ -41,6 +41,11 @@ const MOST: Duration = Duration::from_millis(250);
 const FORGET: Duration = Duration::from_secs(1);
 /// How many sources are known at a time.
 const SOURCES: usize = 1 << 16;
+/// How many of them are looked at for each message, to forget some.
+const LOOKS: usize = 8;
+
+/// An address of IPv4 or a network of IPv6.
+type Source = (bool, u64);
 
 struct Saved {
     time: Duration,
@@ -51,21 +56,22 @@ struct Saved {
 /// which is what a customer gets.
 #[derive(Default)]
 pub struct Limiter {
-    sources: BTreeMap<(bool, u64), Saved>,
-    swept: Instant,
+    sources: BTreeMap<Source, Saved>,
+    /// The last one that was looked at.
+    looked: Option<Source>,
 }
 
 impl Limiter {
     pub const fn new() -> Limiter {
         Limiter {
             sources: BTreeMap::new(),
-            swept: Instant(0),
+            looked: None,
         }
     }
 
     /// Whether `source` may have one more.
     pub fn allow(&mut self, source: IpAddr, now: Instant) -> bool {
-        self.sweep(now);
+        self.sweep(now, LOOKS);
         let source = match source {
             IpAddr::V4(address) => (false, u64::from(address.to_bits())),
             IpAddr::V6(address) => (true, (address.to_bits() >> 64) as u64),
@@ -86,11 +92,19 @@ impl Limiter {
         left.is_some()
     }
 
-    /// Forgets, once in a while, who sent nothing for some time.
-    pub fn sweep(&mut self, now: Instant) {
-        if !self.sources.is_empty() && self.swept + FORGET <= now {
-            self.sources.retain(|_, saved| now < saved.at + FORGET);
-            self.swept = now;
+    /// Looks at `count` sources, going round from where the last call ended,
+    /// and forgets those who sent nothing for some time.
+    pub fn sweep(&mut self, now: Instant, count: usize) {
+        for _ in 0..count {
+            let from = self.looked.map_or(Bound::Unbounded, Bound::Excluded);
+            let next = self.sources.range((from, Bound::Unbounded)).next();
+            let next = next.map(|(source, saved)| (*source, saved.at + FORGET <= now));
+            self.looked = next.map(|(source, _)| source);
+            match next {
+                Some((source, true)) => drop(self.sources.remove(&source)),
+                None if self.sources.is_empty() => return,
+                _ => {}
+            }
         }
     }
 
@@ -157,8 +171,13 @@ mod tests {
         assert!(!limiter.allow(address(SOURCES), at(1500)));
         assert!(limiter.allow(address(0), at(1500)));
         assert!(limiter.allow(address(SOURCES), at(2500)));
+        // Each message has it forget only a few.
+        assert!(limiter.len() >= SOURCES - LOOKS);
+        limiter.sweep(at(2500), SOURCES + 1);
         assert_eq!(limiter.len(), 1);
-        limiter.sweep(at(3500));
+        limiter.sweep(at(3499), SOURCES);
+        assert_eq!(limiter.len(), 1);
+        limiter.sweep(at(3500), 2);
         assert!(limiter.is_empty());
     }
 }
