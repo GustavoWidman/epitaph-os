@@ -564,11 +564,13 @@ pub fn set_place(task: &Arc<Task>, place: Option<Place>) {
 }
 
 /// Keeps the current task from going on while a group it is in has no time
-/// left here, as [`super::stop_if_starved`] says.
+/// left here, as [`super::stop_if_starved`] says. A real-time task goes on, and
+/// so does one that becomes one meanwhile.
 #[cold]
 pub(super) fn stop_while_starved(is_over: impl Fn() -> bool) {
     let task = current();
     let ends = || is_over() || task.user().is_some_and(signal::ends);
+    let goes_on = || ends() || task.rank().is_realtime();
     loop {
         let cpu = percpu::this().id;
         let starved = task.in_place(|place| {
@@ -588,9 +590,9 @@ pub(super) fn stop_while_starved(is_over: impl Fn() -> bool) {
         task.stalls.hold(true);
         group
             .stopped
-            .wait_until(|| (ends() || released()).then_some(()));
+            .wait_until(|| (goes_on() || released()).then_some(()));
         task.stalls.hold(false);
-        if ends() {
+        if goes_on() {
             return;
         }
     }

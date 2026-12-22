@@ -11,7 +11,7 @@ use alloc::sync::Arc;
 use core::{
     cell::Cell,
     ptr,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{fence, AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -19,7 +19,7 @@ use ::sched::{Policy, Queue, Rank, Relief, Scheduling};
 use abi::Errno;
 
 use super::{
-    choose_cpu, enqueue, group::Starving, let_go, pressure, schedule, with_current, CpuSched,
+    choose_cpu, enqueue, group::Starving, let_go, pressure, schedule, wake, with_current, CpuSched,
     State, Task, SHORT_SLICE, SLICE,
 };
 use crate::{
@@ -322,6 +322,24 @@ pub(super) fn end_turn() {
 
 /// Changes how `task` is scheduled to what `change` makes of it.
 pub fn set_scheduling(
+    task: &Arc<Task>,
+    change: impl FnOnce(Scheduling) -> Result<Scheduling, Errno>,
+) -> Result<(), Errno> {
+    reclass(task, change)?;
+    lift_limits(task);
+    Ok(())
+}
+
+/// Wakes `task` if it waits for its group to get time and is real-time, which
+/// groups do not limit. One that is about to wait sees that it is.
+fn lift_limits(task: &Arc<Task>) {
+    fence(Ordering::SeqCst);
+    if task.rank().is_realtime() && task.stalls.is_held() {
+        wake(task);
+    }
+}
+
+fn reclass(
     task: &Arc<Task>,
     change: impl FnOnce(Scheduling) -> Result<Scheduling, Errno>,
 ) -> Result<(), Errno> {
