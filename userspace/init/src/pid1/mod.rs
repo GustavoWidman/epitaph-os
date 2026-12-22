@@ -1328,7 +1328,10 @@ impl Init {
             let text = String::from_utf8_lossy(&buffer[..message.length]).into_owned();
             if let Some((unit, problem)) = text.split_once('\n') {
                 let unit = Name::parse(unit);
-                self.say(unit.as_ref(), 3, format!("cannot {problem}"));
+                match (child::without(problem), &unit) {
+                    (Some((kind, error)), Some(unit)) => self.without(unit, kind, &error),
+                    _ => self.say(unit.as_ref(), 3, format!("cannot {problem}")),
+                }
             }
         }
     }

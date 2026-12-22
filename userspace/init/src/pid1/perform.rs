@@ -4,7 +4,9 @@ use std::rc::Rc;
 
 use unit::config::exec::Exec;
 use unit::config::resources::DevicePolicy;
+use unit::config::sandbox::Namespace;
 use unit::config::socket::Socket;
+use unit::config::Body;
 
 use super::privileges::Identity;
 use super::shared::Shared;
@@ -879,12 +881,28 @@ impl Init {
         self.limit(group)
     }
 
-    /// The kernel does not do what `settings` of the unit ask for.
-    fn refused(&mut self, name: &Name, settings: Vec<&'static str>, error: &io::Error) {
+    /// A process of the unit has no namespace of `kind`, for which `error` is
+    /// the reason.
+    pub(super) fn without(&mut self, name: &Name, kind: Namespace, error: &io::Error) {
+        let Some(id) = self.manager.find(name) else {
+            return;
+        };
+        let settings = match &self.manager.config(id).body {
+            Body::Service(service) => kind.settings(&service.exec.sandbox),
+            Body::Socket(socket) => kind.settings(&socket.exec.sandbox),
+            _ => Vec::new(),
+        };
+        self.refused(name, settings, error);
+    }
+
+    /// The kernel does not do what `settings` of the unit ask for. Each is
+    /// said once for a start of the unit, whose processes all go without it.
+    fn refused(&mut self, name: &Name, mut settings: Vec<&'static str>, error: &io::Error) {
         if let Some(id) = self.manager.find(name) {
-            for setting in &settings {
-                self.manager.refused(id, setting);
-            }
+            settings.retain(|setting| self.manager.refused(id, setting));
+        }
+        if settings.is_empty() {
+            return;
         }
         let settings = settings.join(", ");
         let text = format!("settings not applied: {settings} ({error})");

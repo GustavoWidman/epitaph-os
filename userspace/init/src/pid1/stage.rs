@@ -59,13 +59,14 @@ fn make_node(path: &str, mode: u32, device: u64) -> io::Result<()> {
 
 /// Puts this process into a mount namespace of its own with what `plan` says
 /// in it. Where there are no namespaces to be had a plan that only takes
-/// things away is not carried out.
-pub fn enter(plan: &mut Plan) -> io::Result<()> {
+/// things away is not carried out, and `without` is told why.
+pub fn enter(plan: &mut Plan, without: impl FnOnce(&io::Error)) -> io::Result<()> {
     if let Err(error) = ns::unshare(libc::CLONE_NEWNS) {
-        return match ns::is_unavailable(&error) && !plan.required {
-            true => Ok(()),
-            false => Err(named("a mount namespace", error)),
-        };
+        if ns::is_unavailable(&error) && !plan.required {
+            without(&error);
+            return Ok(());
+        }
+        return Err(named("a mount namespace", error));
     }
     // SAFETY: no pointers. The modes below are exact.
     let umask = unsafe { libc::umask(0) };

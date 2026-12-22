@@ -5,8 +5,8 @@ mod common;
 use common::Tree;
 use unit::config::exec::{DirectoryKind, Exec, Scheduling, ALL_CAPABILITIES};
 use unit::config::sandbox::{
-    PrivateTmp, PrivateUsers, Propagation, ProtectControlGroups, ProtectHome, ProtectHostname,
-    ProtectSystem,
+    Namespace, PrivateTmp, PrivateUsers, Propagation, ProtectControlGroups, ProtectHome,
+    ProtectHostname, ProtectSystem,
 };
 use unit::config::{Body, Dep, Load, Unit};
 use unit::defaults::Barriers;
@@ -616,4 +616,44 @@ fn mount_plan_round_trips_through_binary_encoding() {
     let encoded = plan.encode();
     assert_eq!(Plan::decode(&encoded), Some(plan));
     assert_eq!(Plan::decode(&encoded[..encoded.len() - 1]), None);
+}
+
+#[test]
+fn each_setting_that_needs_a_namespace_is_named_without_one() {
+    let without = |kind: Namespace, settings: &str| kind.settings(&exec(settings).sandbox);
+    for kind in [Namespace::Mount, Namespace::Uts, Namespace::Cgroup] {
+        assert_eq!(Namespace::parse(kind.as_str()), Some(kind));
+        assert!(without(kind, "PrivateNetwork=yes\nRestrictRealtime=yes").is_empty());
+    }
+    for setting in [
+        "BindLogSockets=yes",
+        "BindPaths=/srv",
+        "BindReadOnlyPaths=/srv",
+        "ExecPaths=/srv",
+        "InaccessiblePaths=/srv",
+        "MountFlags=slave",
+        "NoExecPaths=/srv",
+        "PrivateDevices=yes",
+        "PrivateMounts=yes",
+        "PrivateTmp=yes",
+        "ProcSubset=pid",
+        "ProtectControlGroups=yes",
+        "ProtectHome=yes",
+        "ProtectKernelLogs=yes",
+        "ProtectKernelModules=yes",
+        "ProtectKernelTunables=yes",
+        "ProtectProc=invisible",
+        "ProtectSystem=yes",
+        "ReadOnlyPaths=/srv",
+    ] {
+        let (name, _) = setting.split_once('=').unwrap();
+        assert_eq!(without(Namespace::Mount, setting), [name]);
+        // The process runs all the same.
+        assert!(!plan(setting).required, "{setting}");
+    }
+    let both = "ProtectHostname=yes\nProtectControlGroups=strict";
+    assert_eq!(without(Namespace::Uts, both), ["ProtectHostname"]);
+    assert_eq!(without(Namespace::Cgroup, both), ["ProtectControlGroups"]);
+    let plain = "ProtectControlGroups=yes";
+    assert!(without(Namespace::Cgroup, plain).is_empty());
 }

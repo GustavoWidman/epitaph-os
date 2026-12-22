@@ -693,6 +693,76 @@ impl Sandbox {
     }
 }
 
+/// A kind of namespace that a process may run without, where the kernel has
+/// none or does not let the manager make one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Namespace {
+    Mount,
+    Uts,
+    Cgroup,
+}
+
+impl Namespace {
+    const ALL: [Namespace; 3] = [Namespace::Mount, Namespace::Uts, Namespace::Cgroup];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Namespace::Mount => "mount",
+            Namespace::Uts => "uts",
+            Namespace::Cgroup => "cgroup",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Namespace> {
+        Self::ALL.into_iter().find(|kind| kind.as_str() == name)
+    }
+
+    /// The settings in `sandbox` that need such a namespace for what they do,
+    /// or for a part of it.
+    pub fn settings(self, sandbox: &Sandbox) -> Vec<&'static str> {
+        let binds = |read_only| sandbox.binds.iter().any(|bind| bind.read_only == read_only);
+        let rows: &[(&'static str, bool)] = match self {
+            Namespace::Cgroup => &[(
+                "ProtectControlGroups",
+                sandbox.protect_control_groups.needs_namespace(),
+            )],
+            Namespace::Uts => &[(
+                "ProtectHostname",
+                sandbox.protect_hostname != ProtectHostname::No,
+            )],
+            Namespace::Mount => &[
+                ("BindLogSockets", sandbox.binds_log_sockets()),
+                ("BindPaths", binds(false)),
+                ("BindReadOnlyPaths", binds(true)),
+                ("ExecPaths", !sandbox.exec.is_empty()),
+                ("InaccessiblePaths", !sandbox.inaccessible.is_empty()),
+                (
+                    "MountFlags",
+                    !matches!(sandbox.propagation, None | Some(Propagation::Shared)),
+                ),
+                ("NoExecPaths", !sandbox.no_exec.is_empty()),
+                ("PrivateDevices", sandbox.private_devices),
+                ("PrivateMounts", sandbox.private_mounts == Some(true)),
+                ("PrivateTmp", sandbox.private_tmp != PrivateTmp::No),
+                ("ProcSubset", sandbox.only_processes),
+                (
+                    "ProtectControlGroups",
+                    sandbox.protect_control_groups != ProtectControlGroups::No,
+                ),
+                ("ProtectHome", sandbox.protect_home != ProtectHome::No),
+                ("ProtectKernelLogs", sandbox.protect_kernel_logs),
+                ("ProtectKernelModules", sandbox.protect_kernel_modules),
+                ("ProtectKernelTunables", sandbox.protect_kernel_tunables),
+                ("ProtectProc", sandbox.protect_proc != ProtectProc::Default),
+                ("ProtectSystem", sandbox.protect_system != ProtectSystem::No),
+                ("ReadOnlyPaths", !sandbox.read_only.is_empty()),
+            ],
+        };
+        let asked = rows.iter().filter(|(_, asks)| *asks);
+        asked.map(|(name, _)| *name).collect()
+    }
+}
+
 impl Exec {
     /// Applies what the sandboxing settings imply for each other and for the
     /// capabilities. `default_dependencies` says whether the unit waits for
