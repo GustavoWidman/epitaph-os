@@ -7,9 +7,8 @@ use core::{
 };
 
 use epitaph_boot::{
-    memory_type_is_ram, memory_type_is_usable, EfiMemoryDescriptor, RAM_END,
-    UEFI_MEMORY_TYPE_BOOT_SERVICES_CODE, UEFI_MEMORY_TYPE_LOADER_CODE,
-    UEFI_MEMORY_TYPE_RUNTIME_SERVICES_CODE,
+    memory_type_is_ram, EfiMemoryDescriptor, RAM_END, UEFI_MEMORY_TYPE_BOOT_SERVICES_CODE,
+    UEFI_MEMORY_TYPE_LOADER_CODE,
 };
 use ram::Runs;
 
@@ -292,13 +291,11 @@ pub(super) fn init(
         return Err(InitError::BadBootInfo);
     }
     let array_pages = (frame_count * size_of::<PageInfo>()).div_ceil(PAGE_SIZE);
-    let usable = memory_map.filter(|descriptor| memory_type_is_usable(descriptor.memory_type));
+    let usable = memory_map.filter(EfiMemoryDescriptor::is_usable);
     for descriptor in usable.clone() {
         if matches!(
             descriptor.memory_type,
-            UEFI_MEMORY_TYPE_LOADER_CODE
-                | UEFI_MEMORY_TYPE_BOOT_SERVICES_CODE
-                | UEFI_MEMORY_TYPE_RUNTIME_SERVICES_CODE
+            UEFI_MEMORY_TYPE_LOADER_CODE | UEFI_MEMORY_TYPE_BOOT_SERVICES_CODE
         ) {
             clear_firmware_code(&descriptor);
         }
