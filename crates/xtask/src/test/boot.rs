@@ -65,6 +65,10 @@ const FATAL: &[(Kernel, &str)] = &[
 /// boot tests.
 const LINUX_LOST_TIMER: &str = "Possible timer handling issue on cpu=";
 
+/// Has the first CPU find an uncorrected error at the address 0x1234000, in
+/// bank 2.
+const MACHINE_CHECK: &str = r#"{"execute":"human-monitor-command","arguments":{"command-line":"mce 0 2 0xbe00000000000005 5 0x1234000 0x8c"}}"#;
+
 pub(crate) struct Report {
     pub(crate) results: Vec<Raw>,
     /// The end of the log, when the boot failed.
@@ -670,8 +674,12 @@ impl Session {
                         fatal = Some((why, now));
                     }
                 }
-                if line.trim() == "nmi-test" {
-                    let send = r#"{"execute":"inject-nmi"}"#;
+                let inject = match line.trim() {
+                    "mce-test" => Some(MACHINE_CHECK),
+                    "nmi-test" => Some(r#"{"execute":"inject-nmi"}"#),
+                    _ => None,
+                };
+                if let Some(send) = inject {
                     if let Err(why) = self.monitor.connect().and_then(|mut qmp| qmp.run(send)) {
                         fatal = Some((why, now));
                     }

@@ -26,6 +26,7 @@ static EARLY_GDT: [u64; 3] = [0, KERNEL_CODE, KERNEL_DATA];
 pub(super) const DOUBLE_FAULT_IST: u8 = 1;
 pub(super) const NMI_IST: u8 = 2;
 pub(super) const DEBUG_IST: u8 = 3;
+pub(super) const MACHINE_CHECK_IST: u8 = 4;
 const IST_STACK_PAGES: usize = 4;
 const TSS_WORDS: usize = 26;
 
@@ -36,7 +37,7 @@ pub struct CpuLocal {
     /// The 104-byte 64-bit TSS as 32-bit words; its 64-bit fields sit at
     /// 4-byte alignment.
     tss: UnsafeCell<[u32; TSS_WORDS]>,
-    ist_stacks: [KernelStack; 3],
+    ist_stacks: [KernelStack; 4],
 }
 
 // SAFETY: only the owning CPU writes the tables, with interrupts masked.
@@ -45,7 +46,7 @@ unsafe impl Sync for CpuLocal {}
 impl CpuLocal {
     pub(super) fn new() -> Self {
         let stack = || KernelStack::new(IST_STACK_PAGES).expect("no memory for an IST stack");
-        let ist_stacks = [stack(), stack(), stack()];
+        let ist_stacks = [stack(), stack(), stack(), stack()];
         let local = Self {
             gdt: UnsafeCell::new([
                 0,

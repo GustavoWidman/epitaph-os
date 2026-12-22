@@ -21,9 +21,9 @@ const CR0: u64 = 1 << 0 | 1 << 1 | 1 << 4 | 1 << 5 | 1 << 16 | CR0_AM | 1 << 31;
 const CR0_AM: u64 = 1 << 18;
 
 const CR4_PAE: u64 = 1 << 5;
-/// Machine checks are exceptions. It stays as it was: some hypervisors refuse a
-/// guest that clears it.
-const CR4_MCE: u64 = 1 << 6;
+/// Machine checks are exceptions, which `machine_check` turns on. Until then it
+/// stays as it was: some hypervisors refuse a guest that clears it.
+pub(super) const CR4_MCE: u64 = 1 << 6;
 /// Global translations.
 pub(super) const CR4_PGE: u64 = 1 << 7;
 /// SSE instructions, and the exceptions of theirs.

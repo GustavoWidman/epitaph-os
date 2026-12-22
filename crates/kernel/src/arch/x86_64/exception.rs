@@ -32,6 +32,7 @@ const GENERAL_PROTECTION_VECTOR: u8 = 13;
 const PAGE_FAULT_VECTOR: u8 = 14;
 const X87_FLOATING_POINT_VECTOR: u8 = 16;
 const ALIGNMENT_CHECK_VECTOR: u8 = 17;
+const MACHINE_CHECK_VECTOR: u8 = 18;
 const SIMD_FLOATING_POINT_VECTOR: u8 = 19;
 const FIRST_IRQ_VECTOR: u8 = 32;
 const TRAP_STUB_SIZE: usize = 16;
@@ -61,7 +62,8 @@ impl fmt::Display for X86ExceptionMetadata {
 
 unsafe extern "C" {
     fn x86_64_nmi_entry();
-    fn exception_stub_double_fault();
+    fn x86_64_machine_check_entry();
+    fn x86_64_double_fault_entry();
     fn x86_64_trap_stubs();
     fn x86_64_debug_entry();
     #[cfg(feature = "ktest")]
@@ -106,10 +108,11 @@ impl contract::Exceptions for Exceptions {
                 attributes,
             );
         }
-        let own_stack: [(u8, unsafe extern "C" fn()); 3] = [
+        let own_stack: [(u8, unsafe extern "C" fn()); 4] = [
             (DEBUG_VECTOR, x86_64_debug_entry),
             (NMI_VECTOR, x86_64_nmi_entry),
-            (DOUBLE_FAULT_VECTOR, exception_stub_double_fault),
+            (MACHINE_CHECK_VECTOR, x86_64_machine_check_entry),
+            (DOUBLE_FAULT_VECTOR, x86_64_double_fault_entry),
         ];
         for (vector, stub) in own_stack {
             idt[usize::from(vector)] = IdtEntry::new(
@@ -138,13 +141,14 @@ pub(super) fn load() {
     idt::load(unsafe { &*IDT.0.get() });
 }
 
-/// Moves double faults, NMIs and debug exceptions onto their own stacks, once this CPU's
-/// TSS is loaded.
+/// Moves double faults, NMIs, debug exceptions and machine checks onto their
+/// own stacks, once this CPU's TSS is loaded.
 pub(super) fn use_interrupt_stacks() {
     let idt = unsafe { &mut *IDT.0.get() };
     idt[usize::from(DOUBLE_FAULT_VECTOR)].set_ist(gdt::DOUBLE_FAULT_IST);
     idt[usize::from(NMI_VECTOR)].set_ist(gdt::NMI_IST);
     idt[usize::from(DEBUG_VECTOR)].set_ist(gdt::DEBUG_IST);
+    idt[usize::from(MACHINE_CHECK_VECTOR)].set_ist(gdt::MACHINE_CHECK_IST);
 }
 
 #[cfg(feature = "ktest")]
@@ -152,7 +156,7 @@ pub(crate) fn run_probe_loop() -> ! {
     unsafe { gdbstub_exception_test_loop() }
 }
 
-/// Every vector but NMI and double fault: interrupts, and exceptions from
+/// Every vector without a stack of its own, and debug exceptions: interrupts, and exceptions from
 /// user space or the kernel.
 #[unsafe(no_mangle)]
 extern "C" fn x86_64_trap(frame: &mut TrapFrame) {

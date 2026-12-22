@@ -17,6 +17,7 @@ mod gdt;
 pub(crate) mod i8042;
 mod idt;
 mod kvm;
+mod machine_check;
 mod nmi;
 mod paging;
 mod platform;
