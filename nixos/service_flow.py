@@ -324,7 +324,8 @@ class Flow(Tests):
 
         # A nested loop already analysed on the dry run needs only its
         # emitting pass. Cache names, never the values from that pass.
-        identity = id(cmd)
+        # The names depend on the functions that the loop calls.
+        identity = id(cmd), *((key, id(body)) for key, body in self.functions.items())
         if identity not in self.loop_writes:
             names = set()
             traps = len(self.traps)
