@@ -54,7 +54,9 @@ fn main() {
     set("accept_ra_mtu", 0);
     set("use_tempaddr", 2);
     set("max_addresses", 1);
-    eventually("link-local", || ipv6_addresses(&host, "lan").len() == 1);
+    eventually("link-local", || {
+        ipv6_ready(&host, "lan", 1) && ipv6_ready(&router, "wan", 1)
+    });
     advertise(61, 1400);
     eventually("RA", || get("hop_limit") == "61");
     assert_eq!(get("mtu"), "1420");
@@ -62,7 +64,7 @@ fn main() {
     set("accept_ra_mtu", 1);
     set("max_addresses", 0);
     advertise(62, 1400);
-    eventually("SLAAC", || ipv6_addresses(&host, "lan").len() == 3);
+    eventually("SLAAC", || ipv6_ready(&host, "lan", 3));
     advertise(63, 1400);
     eventually("updated hop limit", || get("hop_limit") == "63");
     assert_eq!(get("mtu"), "1400");
@@ -71,6 +73,7 @@ fn main() {
     assert!(addrs.iter().any(|a| a.1 & 0x100 != 0));
     let temporary = addrs.iter().find(|a| a.1 & 1 != 0).unwrap().0;
     router.address("wan", "2001:db8::42/64");
+    eventually("the router's address", || ipv6_ready(&router, "wan", 2));
     let server = router.on(|| UdpSocket::bind("[2001:db8::42]:0").unwrap());
     server
         .set_read_timeout(Some(Duration::from_secs(2)))

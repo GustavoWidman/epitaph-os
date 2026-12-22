@@ -37,17 +37,22 @@ fn main() {
     let addr = add(1, 0);
     assert_eq!(flags(addr), 0xc0);
     eventually("DAD completion", || flags(addr) == 0x80);
+    // What listeners hear of an address, up to the end of its probes. Linux
+    // changes the flags of the address before it tells them.
     let events = |addr: Ipv6Addr| {
         let mut events = vec![];
-        while let Ok(msg) = hear(&listener, MSG_DONTWAIT) {
-            for entry in parse(&msg.data) {
-                if entry.kind == RTM_NEWADDR
-                    && entry.attr(8, IFA_ADDRESS) == Some(addr.octets().to_vec())
-                {
-                    events.push(entry.body[2]);
+        eventually("news of an address", || {
+            while let Ok(msg) = hear(&listener, MSG_DONTWAIT) {
+                for entry in parse(&msg.data) {
+                    if entry.kind == RTM_NEWADDR
+                        && entry.attr(8, IFA_ADDRESS) == Some(addr.octets().to_vec())
+                    {
+                        events.push(entry.body[2]);
+                    }
                 }
             }
-        }
+            events.last().is_some_and(|flags| flags & 0x40 == 0)
+        });
         events
     };
     assert_eq!(events(addr), [0xc0, 0x80]);

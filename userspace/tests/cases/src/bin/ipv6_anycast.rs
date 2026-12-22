@@ -61,6 +61,8 @@ fn main() {
     peer.address("host", "fd01::9/64");
     router.address("lan", "fd01::1/64");
     router.address("lan", "fd02::1/127");
+    // Linux joins twice for an address that it finishes after this setting.
+    eventually("addresses", || ipv6_ready(&router, "lan", 3));
     assert!(memberships(&router, 0));
     router.set("ipv6/conf/lan/forwarding", 1);
     eventually("anycast routes", || memberships(&router, 1));
