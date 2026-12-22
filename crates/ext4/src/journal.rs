@@ -56,6 +56,11 @@ const SB_CHECKSUM_AT: usize = 0xFC;
 const SB_LEN: usize = 1024;
 /// The bytes of a block header: magic, type, sequence.
 const HEADER: usize = 12;
+/// Where a commit block keeps its checksum and its time in seconds, and the
+/// bytes that hold anything; zeros follow.
+const COMMIT_CHECKSUM_AT: usize = 16;
+const COMMIT_SEC_AT: usize = 48;
+const COMMIT_LEN: usize = 64;
 
 fn be32(bytes: &[u8], at: usize) -> u32 {
     u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
@@ -207,6 +212,22 @@ impl Journal {
         crc == be32(block, at)
     }
 
+    /// Whether commit block `block` has the right checksum. As in jbd2, one
+    /// of which only the start reached the disk does: the rest is zeros.
+    fn commit_ok(&self, block: &[u8]) -> bool {
+        if !self.csum_v2v3() {
+            return true;
+        }
+        let mut copy = block.to_vec();
+        put32(&mut copy, COMMIT_CHECKSUM_AT, 0);
+        let expected = be32(block, COMMIT_CHECKSUM_AT);
+        let is_right = |copy: &[u8]| crc32c(self.csum_seed, copy) == expected;
+        is_right(&copy) || {
+            copy[COMMIT_LEN..].fill(0);
+            is_right(&copy)
+        }
+    }
+
     fn set_tail(&self, block: &mut [u8]) {
         if self.csum_v2v3() {
             let at = block.len() - 4;
@@ -249,6 +270,38 @@ struct Copy {
 struct Found {
     sequence: u32,
     copies: Vec<Copy>,
+}
+
+/// Why a log cannot be replayed.
+enum Refusal {
+    /// This log block of a committed transaction has a wrong checksum.
+    Damaged(u32),
+    Failed(Error),
+}
+
+impl From<Error> for Refusal {
+    fn from(err: Error) -> Self {
+        Self::Failed(err)
+    }
+}
+
+impl Refusal {
+    fn error(self) -> Error {
+        match self {
+            Self::Damaged(_) => Error::Checksum("journal block"),
+            Self::Failed(err) => err,
+        }
+    }
+}
+
+/// What a replay writes.
+struct Replay {
+    /// How many transactions the log holds.
+    transactions: usize,
+    /// The sequence after the last of them.
+    next: u32,
+    /// The contents of each block they changed and did not revoke.
+    blocks: BTreeMap<u64, Vec<u8>>,
 }
 
 impl<S: BlockSource> Filesystem<S> {
@@ -349,7 +402,15 @@ impl<S: BlockSource> Filesystem<S> {
     /// Walks the log from its start and returns the transactions that
     /// committed, in order, and the revoke records: each revoked block with
     /// the latest sequence that revoked it.
-    fn scan(&self, journal: &Journal) -> Result<(Vec<Found>, BTreeMap<u64, u32>), Error> {
+    ///
+    /// A power cut leaves a transaction without a commit block, and the
+    /// log ends before it whatever else is wrong with it. A block with a
+    /// wrong checksum in one that has a commit block is damage, unless the
+    /// commit is older than the one before it: then the blocks are left
+    /// from an earlier use of the log, and it ends there too. So does a log
+    /// with asynchronous commits at a wrong commit block, as those may
+    /// reach the disk before what they commit. jbd2 decides the same.
+    fn scan(&self, journal: &Journal) -> Result<(Vec<Found>, BTreeMap<u64, u32>), Refusal> {
         let mut found = Vec::new();
         let mut revoked: BTreeMap<u64, u32> = BTreeMap::new();
         if journal.start == 0 {
@@ -363,6 +424,9 @@ impl<S: BlockSource> Filesystem<S> {
             copies: Vec::new(),
         };
         let mut current_revokes: Vec<u64> = Vec::new();
+        // The first block of the current transaction with a wrong checksum.
+        let mut damaged = None;
+        let mut last_time = 0;
         // A log has at most `capacity` blocks; a longer walk is a loop.
         let mut budget = journal.capacity() as u64 + 1;
         loop {
@@ -377,7 +441,7 @@ impl<S: BlockSource> Filesystem<S> {
             match be32(&raw, 4) {
                 DESCRIPTOR => {
                     if !journal.tail_ok(&raw) {
-                        break;
+                        damaged = damaged.or(Some(block));
                     }
                     let tag_bytes = journal.tag_bytes();
                     let v3 = journal.incompat & INCOMPAT_CSUM_V3 != 0;
@@ -424,13 +488,17 @@ impl<S: BlockSource> Filesystem<S> {
                     continue;
                 }
                 COMMIT => {
-                    if journal.csum_v2v3() {
-                        let mut copy = raw.clone();
-                        put32(&mut copy, 16, 0);
-                        if crc32c(journal.csum_seed, &copy) != be32(&raw, 16) {
+                    let time = (be32(&raw, COMMIT_SEC_AT) as u64) << 32
+                        | be32(&raw, COMMIT_SEC_AT + 4) as u64;
+                    let commit_ok = journal.commit_ok(&raw);
+                    if damaged.is_some() || !commit_ok {
+                        let is_async = journal.incompat & INCOMPAT_ASYNC_COMMIT != 0;
+                        if time < last_time || damaged.is_none() && is_async {
                             break;
                         }
+                        return Err(Refusal::Damaged(damaged.unwrap_or(block)));
                     }
+                    last_time = time;
                     for target in current_revokes.drain(..) {
                         let entry = revoked.entry(target).or_insert(sequence);
                         if sequence.wrapping_sub(*entry) as i32 > 0 {
@@ -448,12 +516,14 @@ impl<S: BlockSource> Filesystem<S> {
                 }
                 REVOKE => {
                     if !journal.tail_ok(&raw) {
-                        break;
+                        damaged = damaged.or(Some(block));
+                        block = journal.next(block);
+                        continue;
                     }
                     let used = be32(&raw, 12) as usize;
                     let width = if journal.is_64bit() { 8 } else { 4 };
-                    if used < 16 || used > bs - journal.tail_bytes() {
-                        break;
+                    if used > bs - journal.tail_bytes() {
+                        return Err(Error::Corrupt("journal revoke block").into());
                     }
                     let mut at = 16;
                     while at + width <= used {
@@ -472,15 +542,12 @@ impl<S: BlockSource> Filesystem<S> {
         }
         Ok((found, revoked))
     }
-}
 
-impl<S: BlockDevice> Filesystem<S> {
-    /// Replays the committed transactions of `journal` to their places,
-    /// skipping revoked copies and copies whose checksum is wrong, flushes,
-    /// and marks the log empty. Returns the number of transactions replayed.
-    pub(crate) fn replay(&self, journal: &mut Journal) -> Result<usize, Error> {
+    /// Reads what the committed transactions of `journal` write to their
+    /// places, without the revoked copies.
+    fn read_log(&self, journal: &Journal) -> Result<Replay, Refusal> {
         let (found, revoked) = self.scan(journal)?;
-        let mut writes: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+        let mut blocks: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
         for transaction in &found {
             for copy in &transaction.copies {
                 if let Some(&revoked_in) = revoked.get(&copy.target) {
@@ -488,26 +555,62 @@ impl<S: BlockDevice> Filesystem<S> {
                         continue;
                     }
                 }
-                if copy.target >= self.sb.blocks_count {
-                    continue;
-                }
                 let mut bytes = self.journal_block(journal, copy.log_block)?;
                 if let Some((expected, full)) = copy.checksum {
                     let seq = transaction.sequence.to_be_bytes();
                     let crc = crc32c(crc32c(journal.csum_seed, &seq), &bytes);
                     let crc = if full { crc } else { crc & 0xFFFF };
                     if crc != expected {
-                        continue;
+                        return Err(Refusal::Damaged(copy.log_block));
                     }
+                }
+                if copy.target >= self.sb.blocks_count {
+                    continue;
                 }
                 if copy.escaped {
                     put32(&mut bytes, 0, MAGIC);
                 }
-                writes.insert(copy.target, bytes);
+                blocks.insert(copy.target, bytes);
             }
         }
+        Ok(Replay {
+            transactions: found.len(),
+            next: found
+                .last()
+                .map_or(journal.sequence, |last| last.sequence.wrapping_add(1)),
+            blocks,
+        })
+    }
+
+    /// The block of the journal whose wrong checksum has
+    /// [`Filesystem::mount`] fail with `Checksum`, if that is why, counted
+    /// from the start of the journal.
+    pub fn damaged_journal_block(&self) -> Result<Option<u32>, Error> {
+        let Some(journal) = self.open_journal()? else {
+            return Ok(None);
+        };
+        match self.read_log(&journal) {
+            Err(Refusal::Damaged(block)) => Ok(Some(block)),
+            Err(Refusal::Failed(err)) => Err(err),
+            Ok(_) => Ok(None),
+        }
+    }
+}
+
+impl<S: BlockDevice> Filesystem<S> {
+    /// Replays the committed transactions of `journal` to their places,
+    /// skipping revoked copies, flushes, and marks the log empty. Returns
+    /// the number of transactions replayed. Every checksum is verified
+    /// before the first write: a damaged log fails with `Checksum`, and it
+    /// and the filesystem stay as they are for e2fsck.
+    pub(crate) fn replay(&self, journal: &mut Journal) -> Result<usize, Error> {
+        let Replay {
+            transactions,
+            next,
+            blocks,
+        } = self.read_log(journal).map_err(Refusal::error)?;
         let bs = self.sb.block_size as u64;
-        let list: Vec<(u64, &[u8])> = writes
+        let list: Vec<(u64, &[u8])> = blocks
             .iter()
             .map(|(&block, bytes)| (block * bs, &bytes[..]))
             .collect();
@@ -515,12 +618,9 @@ impl<S: BlockDevice> Filesystem<S> {
             self.source.write(&list)?;
         }
         self.source.flush()?;
-        let next = found
-            .last()
-            .map_or(journal.sequence, |last| last.sequence.wrapping_add(1));
         journal.sequence = next;
         self.write_journal_superblock(journal, 0)?;
-        Ok(found.len())
+        Ok(transactions)
     }
 
     /// Writes the journal superblock with log start `start` and the next
