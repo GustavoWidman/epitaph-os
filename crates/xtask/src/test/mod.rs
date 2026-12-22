@@ -10,6 +10,7 @@ mod catalog;
 mod crash;
 mod expect;
 mod hang;
+mod host_console;
 mod installed;
 mod journal;
 mod net;

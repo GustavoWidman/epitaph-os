@@ -20,7 +20,9 @@ use super::boot::{Report, Session};
 use super::catalog::{Boot, Kernel};
 use super::crash::{tail, Console};
 use super::report::Raw;
-use crate::commands::{drive_args, prepare_firmware_vars, qemu_command, scaled, Drive, RNG_ARGS};
+use crate::commands::{
+    drive_args, prepare_firmware_vars, qemu_command, scaled, Drive, HEADLESS, RNG_ARGS,
+};
 use crate::disk;
 use crate::installed::disk_path;
 use crate::net::{free_port, Card};
@@ -350,7 +352,7 @@ fn until_reset(
         ..Card::default()
     };
     command.args(card.args()).args(RNG_ARGS);
-    let mut session = Session::launch(command, Kernel::Epitaph)?;
+    let mut session = Session::launch(command, Kernel::Epitaph, &HEADLESS)?;
     let probe = Probe::start(port);
     let mut console = Console::default();
     let start = Instant::now();

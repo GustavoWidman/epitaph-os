@@ -106,6 +106,22 @@ fn interactive_args(log: &Path) -> Result<Vec<String>, String> {
 /// that exits instead of rebooting.
 pub(crate) const HEADLESS: [&str; 5] = ["-display", "none", "-serial", "stdio", "-no-reboot"];
 
+/// The same with a virtio console in place of the serial port, as some
+/// hypervisors have it.
+pub(crate) const HOST_CONSOLE: [&str; 11] = [
+    "-display",
+    "none",
+    "-serial",
+    "none",
+    "-device",
+    "virtio-serial-pci",
+    "-chardev",
+    "stdio,id=host",
+    "-device",
+    "virtconsole,chardev=host",
+    "-no-reboot",
+];
+
 /// What gives a machine a screen that the firmware sets up. The board of
 /// x86_64 has one of its own.
 pub(super) fn screen_args(target: Target) -> &'static [&'static str] {

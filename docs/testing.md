@@ -1088,6 +1088,10 @@ A kernel with the `ktest` feature fails on purpose at the stage of the boot that
 nix develop -c cargo xtask bench user::console_bench
 ```
 
+### The host's console
+
+`disk::host_console` has a virtio console whose other end is a socket of xtask. The test says on the serial port what the host is to do. The host pastes 64 KiB before anybody reads, sends back as much in pieces, goes away while the guest writes on, and comes back. The bytes must be the same in both directions, and a thread that polls must not wake up for a host that is gone. `console::host_console` boots Epitaph with `console=hvc0` and no serial port, and types into the shell there.
+
 ### A console test
 
 A console script is `tests/console/<name>.expect` and reports `console::<name>`. It types into the serial console and waits for output:
