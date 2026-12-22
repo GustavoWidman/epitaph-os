@@ -365,6 +365,67 @@ impl Scope {
     }
 }
 
+/// What the command line of `systemd-tmpfiles` asks for.
+#[derive(Debug, Default)]
+pub struct Request {
+    pub create: bool,
+    pub clean: bool,
+    pub remove: bool,
+    /// Forgive what the kernel does not let it do.
+    pub graceful: bool,
+    pub user: bool,
+    /// Print the configuration and do nothing.
+    pub cat_config: bool,
+    pub help: bool,
+    pub version: bool,
+    pub scope: Scope,
+    pub files: Vec<String>,
+}
+
+/// Reads the arguments of `systemd-tmpfiles`, without its own name.
+pub fn request(arguments: &[String]) -> Result<Request, String> {
+    let mut request = Request::default();
+    let mut rest = arguments.iter();
+    while let Some(argument) = rest.next() {
+        let (option, value) = match argument.split_once('=') {
+            Some((option, value)) if option.starts_with("--") => (option, Some(value)),
+            _ => (argument.as_str(), None),
+        };
+        match (option, value) {
+            ("--prefix" | "--exclude-prefix", value) => {
+                let path = value
+                    .map(str::to_string)
+                    .or_else(|| rest.next().cloned())
+                    .ok_or_else(|| format!("{option} needs a value"))?;
+                match option {
+                    "--prefix" => request.scope.prefixes.push(path),
+                    _ => request.scope.excluded.push(path),
+                }
+            }
+            ("--create", None) => request.create = true,
+            ("--clean", None) => request.clean = true,
+            ("--remove", None) => request.remove = true,
+            ("--user", None) => request.user = true,
+            ("--boot", None) => request.scope.boot = true,
+            ("--graceful", None) => request.graceful = true,
+            ("--cat-config", None) => request.cat_config = true,
+            ("-h" | "--help", None) => request.help = true,
+            ("--version", None) => request.version = true,
+            ("--no-pager", None) => {}
+            ("--", None) => request.files.extend(rest.by_ref().cloned()),
+            _ if argument.starts_with('-') => {
+                return Err(format!("unrecognized option '{argument}'"));
+            }
+            _ => request.files.push(argument.clone()),
+        }
+    }
+    let acts = request.create || request.clean || request.remove;
+    match acts || request.cat_config || request.help || request.version {
+        true => Ok(request),
+        false => Err("give one of --create, --clean and --remove".to_string()),
+    }
+}
+
 /// Whether a path matches a pattern of as many components, none of whose
 /// wildcards stands for a `/` or for a leading dot.
 pub fn path_matches(glob: &str, path: &str) -> bool {
