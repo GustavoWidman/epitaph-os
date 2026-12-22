@@ -9,7 +9,7 @@ use core::{
 
 use abi::Errno;
 use swap::{Header, Slots, AREAS as MOST_AREAS, PAGE as HEADER_BYTES};
-use vfs::{FileType, Path, Running};
+use vfs::{FileType, Path, Swapping};
 
 use super::{frame_of, uncache, Gone, CACHED, IO, SLOT_BYTES, TABLE};
 use crate::{
@@ -47,8 +47,8 @@ pub struct Area {
 enum Hold {
     /// No filesystem mounts the device, and no other area has it.
     Device { _claim: Claim },
-    /// Nobody writes to the file.
-    File { _running: Running },
+    /// Nobody writes to the file or takes its blocks or its name away.
+    File { _file: Swapping },
 }
 
 /// The claim of an area on its device, which also refuses writes through
@@ -190,15 +190,18 @@ pub fn swapon(path: Path, flags: u32) -> Result<(), Errno> {
             )
         }
         FileType::Regular => {
-            let running = path.run()?;
-            let file = path.inode();
-            if file.read_at(0, &mut first)? < first.len() {
-                return Err(Errno::EINVAL);
-            }
-            let header = Header::parse(&first, meta.size / PAGE_SIZE as u64, true)?;
-            let (device, runs) = fs::ext4::swap_runs(&**file, u64::from(header.pages))?;
+            let file = path.swap()?;
+            let mut header = None;
+            let (device, runs) =
+                fs::ext4::start_swap(&**path.inode(), &mut first, |first, size| {
+                    let found = Header::parse(first, size / PAGE_SIZE as u64, true)?;
+                    let pages = u64::from(found.pages);
+                    header = Some(found);
+                    Ok(pages)
+                })?;
             check(&device)?;
-            (device, runs, Hold::File { _running: running }, header, true)
+            let header = header.expect("it gave the pages");
+            (device, runs, Hold::File { _file: file }, header, true)
         }
         FileType::Directory => return Err(Errno::EISDIR),
         _ => return Err(Errno::EINVAL),

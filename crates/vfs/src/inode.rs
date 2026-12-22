@@ -4,7 +4,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
 use core::ops::Range;
-use core::sync::atomic::{AtomicI32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use abi::{FallocFlags, OpenFlags, Seals, Timespec};
 use spin::Mutex;
@@ -329,6 +329,8 @@ pub enum Arrival {
 pub struct FileUsage {
     /// Positive for writers, negative for running programs.
     write_count: AtomicI32,
+    /// Whether it is a swap file, whose blocks only swap writes.
+    swap: AtomicBool,
     opens: Mutex<Opens>,
 }
 
@@ -523,6 +525,25 @@ impl FileUsage {
 
     pub(crate) fn close(&self, write: bool) {
         self.opens.lock().uncount(1, usize::from(write), &[]);
+    }
+
+    /// Makes the file a swap file, until its [`Swapping`](crate::Swapping) is
+    /// dropped. The filesystem does so while nobody changes the file.
+    pub fn start_swap(&self) {
+        self.swap.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn stop_swap(&self) {
+        self.swap.store(false, Ordering::Release);
+    }
+
+    /// `ETXTBSY` for a swap file. A change to a file's data asks once it
+    /// holds off the others.
+    pub fn check_swap(&self) -> Result<()> {
+        match self.swap.load(Ordering::Acquire) {
+            true => Err(Errno::ETXTBSY),
+            false => Ok(()),
+        }
     }
 
     /// `ETXTBSY` while the file runs.

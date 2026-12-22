@@ -95,7 +95,7 @@ mod fiemap;
 mod freeze;
 mod shift;
 mod trim;
-pub use fiemap::{fiemap, swap_runs};
+pub use fiemap::{fiemap, start_swap};
 
 const PAGE: u64 = PAGE_SIZE as u64;
 /// Files whose writeback is in flight at once.
@@ -3513,6 +3513,7 @@ impl Node {
         }
         self.shared.throttle(self, len.div_ceil(PAGE_SIZE));
         let _io = self.changing()?;
+        self.usage.check_swap()?;
         let offset = match at {
             WriteAt::Offset(offset) => offset,
             WriteAt::End => self.size(),
@@ -3621,6 +3622,7 @@ impl Node {
         let mut bounce = Bounce::new(len)?;
         fill(bounce.bytes_mut())?;
         let _io = self.steady()?;
+        self.usage.check_swap()?;
         let raw = self.raw();
         let replaces = !raw.is_inline() && end <= raw.size.min(self.size());
         let pages = offset / PAGE..end.div_ceil(PAGE);
@@ -4024,6 +4026,9 @@ impl Inode for Node {
         if let Some(size) = attr.size {
             self.data()?;
             let _io = self.alone();
+            if size <= self.size() {
+                self.usage.check_swap()?;
+            }
             let had_contents = self.size() > 0;
             self.truncate(size, now)?;
             if size == 0 && had_contents {
@@ -4219,6 +4224,7 @@ impl Inode for Node {
             return Err(Errno::EAGAIN);
         }
         let io = self.io.write();
+        self.usage.check_swap()?;
         let offset = match at {
             WriteAt::Offset(offset) => offset,
             WriteAt::End => self.size(),
@@ -4403,6 +4409,7 @@ impl Inode for Node {
         self.changeable()?;
         self.shared.throttle(self, 1);
         let _io = self.io.write();
+        self.usage.check_swap()?;
         if index >= self.file_pages() {
             return Err(Errno::ENXIO);
         }
@@ -4447,6 +4454,7 @@ impl Inode for Node {
         let now = now();
         {
             let _io = self.alone();
+            self.usage.check_swap()?;
             self.uninline()?;
             let old_size = self.size();
             let bs = self.shared.block_size;
