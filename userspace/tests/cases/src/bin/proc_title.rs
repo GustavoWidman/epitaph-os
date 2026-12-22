@@ -2,10 +2,11 @@
 //! environment behind them, shows all of it in `/proc/self/cmdline`.
 
 use std::fs::{self, File};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 
 use cases::identity::{expect, must};
-use cases::memory::{Region, MAP_PRIVATE, PAGE};
+use cases::memory::{file, Region, MAP_FIXED, MAP_PRIVATE, PAGE, PROT_READ};
 use cases::raw::{call, Sys};
 
 const PR_SET_MM: u64 = 35;
@@ -34,6 +35,17 @@ fn write(region: &Region, text: &[u8]) {
     let memory = unsafe { std::slice::from_raw_parts_mut(region.at, 2 * PAGE) };
     memory.fill(0);
     memory[START..][..text.len()].copy_from_slice(text);
+}
+
+/// Maps a file of letters over a page of `region`.
+fn cover(region: &Region, page: usize) {
+    let letters = file(1);
+    must(letters.write_all_at(&[b'f'; PAGE], 0), "letters");
+    let at = region.page(page) as u64;
+    let (protection, flags) = (PROT_READ as u64, (MAP_PRIVATE | MAP_FIXED) as u64);
+    let fd = letters.as_raw_fd() as u64;
+    let mapped = call(Sys::mmap, [at, PAGE as u64, protection, flags, fd]);
+    must(mapped, "mmap");
 }
 
 fn expect_cmdline(wanted: &[u8], what: &str) {
@@ -102,4 +114,12 @@ fn main() {
     set(ENV_START, start + args);
     region.unmap(1..3);
     expect_cmdline(&long[..PAGE - START], "a title up to memory that is gone");
+
+    // Nobody who lists the processes has to wait for a page of a file.
+    cover(&region, 1);
+    expect_cmdline(&long[..PAGE - START], "a title up to a file");
+    cover(&region, 0);
+    expect_cmdline(b"", "arguments in a file");
+    let environ = must(fs::read("/proc/self/environ"), "environ");
+    expect(environ.len(), 0, "an environment in a file");
 }
