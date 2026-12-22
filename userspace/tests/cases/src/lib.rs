@@ -23,6 +23,7 @@ pub mod kernel_log;
 pub mod landlock;
 pub mod memory;
 pub mod mount_fds;
+pub mod name_storm;
 pub mod namespaces;
 pub mod netlink;
 pub mod networks;
