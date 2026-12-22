@@ -68,11 +68,15 @@ fn parent(path: &Path) -> io::Result<&Path> {
 }
 
 // Only replace our own temporary name. A pre-existing sibling, including
-// a symlink, is never opened for writing or removed to make room.
-fn replace(path: &Path, create: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
+// a symlink, is never opened for writing or removed to make room. It may be
+// from an interrupted boot, where this process had the same number.
+fn replace(path: &Path, create: impl Fn(&Path) -> io::Result<()>) -> io::Result<()> {
     let dir = parent(path)?;
     fs::create_dir_all(dir)?;
-    let temp = dir.join(format!(".hm-{}", std::process::id()));
+    let mut temp = dir.join(format!(".hm-{}", std::process::id()));
+    while temp.symlink_metadata().is_ok() {
+        temp.as_mut_os_string().push("x");
+    }
     create(&temp)?;
     let result = fs::rename(&temp, path);
     if result.is_err() {
@@ -247,7 +251,7 @@ impl Cache {
             }
             replace(&target, |tmp| {
                 let mut file = File::create_new(tmp)?;
-                io::copy(&mut File::open(source)?, &mut file)?;
+                io::copy(&mut File::open(&source)?, &mut file)?;
                 Ok(())
             })?;
             refresh = true;
@@ -540,6 +544,26 @@ mod tests {
         plan.after_boot.clear();
         assert!(!plan.apply()?.needed(&plan));
         fs::remove_dir_all(home)
+    }
+
+    #[test]
+    fn leftovers_at_the_temporary_name() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!("home-left-{}", std::process::id()));
+        let temporary = root.join(format!(".hm-{}", std::process::id()));
+        for kind in ["file", "link", "directory"] {
+            fs::create_dir(&root)?;
+            match kind {
+                "file" => fs::write(&temporary, "mine")?,
+                "link" => symlink("elsewhere", &temporary)?,
+                _ => fs::create_dir(&temporary)?,
+            }
+            link(&root.join("new"), Path::new("source"))?;
+            assert!(points(&root.join("new"), Path::new("source")), "{kind}");
+            assert!(temporary.symlink_metadata().is_ok(), "{kind}");
+            assert_eq!(fs::read_dir(&root)?.count(), 2, "{kind}");
+            fs::remove_dir_all(&root)?;
+        }
+        Ok(())
     }
 
     #[test]

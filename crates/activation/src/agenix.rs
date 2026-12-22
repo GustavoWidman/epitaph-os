@@ -7,7 +7,7 @@ mod create;
 pub mod decrypt;
 
 use crate::identity::{Id, Lookup};
-use crate::{remove, replace, Mount};
+use crate::{clear, remove, replace, Mount};
 use serde::Deserialize;
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions, Permissions};
@@ -338,7 +338,7 @@ impl Agenix {
             let file = &secret.file;
             return Err(io::Error::other(format!("{file} does not exist")));
         }
-        remove(&temporary)?;
+        clear(&temporary)?;
         Ok(Place {
             secret,
             target,
@@ -601,6 +601,11 @@ chmod u+w "$out" && cat "$1" > "$out"
         }))
         .unwrap();
         fs::write(file("linked"), "third").unwrap();
+        // Neither directory is in the way of a temporary file.
+        for directory in ["var/lib/copied.tmp", "run/.epitaph-activation.tmp"] {
+            fs::create_dir_all(root.join(directory)).unwrap();
+            fs::write(root.join(directory).join("local"), "mine").unwrap();
+        }
         let install = || {
             let mut problems = Vec::new();
             let mut mounted = None;
@@ -632,6 +637,8 @@ chmod u+w "$out" && cat "$1" > "$out"
             (read("var/lib/copied"), mode("var/lib/copied")),
             ("second".into(), 0o440)
         );
+        assert_eq!(read("var/lib/copied.tmp.old/local"), "mine");
+        assert_eq!(read("run/.epitaph-activation.tmp.old/local"), "mine");
         assert_eq!(link("etc/linked"), Path::new("/run/agenix/linked"));
         assert_eq!(read("run/agenix.d/1/linked"), "third");
         // Like agenix, a failed secret leaves only a dangling link.
