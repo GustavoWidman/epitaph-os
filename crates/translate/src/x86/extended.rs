@@ -129,6 +129,11 @@ impl Reader<'_> {
         let bits = self.bits();
         match op {
             0xa2 => self.cpuid(),
+            0x00 => self.descriptor()?,
+            0x01 => self.descriptor_table()?,
+            // CLTS, SYSRET, INVD, WBINVD, WRMSR, RDMSR, RDPMC and SYSEXIT.
+            0x06..=0x09 | 0x30 | 0x32 | 0x33 | 0x35 => self.protection_fault(0),
+            0x20..=0x23 => self.control_register(op)?,
             0x31 => b.exit.set(Some(Exit::Counter(None))), // RDTSC
             0x60..=0x6b
             | 0x6e

@@ -14,6 +14,7 @@ mod repeat;
 mod sha;
 mod sse4;
 mod ssse3;
+mod system;
 mod vector;
 mod x87;
 pub(crate) use x87::Inline;
@@ -430,6 +431,16 @@ impl Reader<'_> {
                 self.put(Register(r), width, Reg(RAX));
             }
             0xcc => b.exit.set(Some(Exit::Breakpoint)),
+            0xcd => {
+                let vector = self.byte()?;
+                self.interrupt(vector)
+            }
+            // INS and OUTS, IN and OUT, HLT, CLI and STI.
+            0x6c..=0x6f | 0xec..=0xef | 0xf4 | 0xfa | 0xfb => self.protection_fault(0),
+            0xe4..=0xe7 => {
+                self.byte()?;
+                self.protection_fault(0)
+            }
             0x9b => {} // FWAIT, exceptions are masked.
             0x9c if !self.word => self.push(self.packed_flags()),
             0x9d => {

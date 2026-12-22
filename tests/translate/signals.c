@@ -52,7 +52,8 @@ static void receive(int sig, void *info, void *uc) {
         return;
     }
     if (protection) {
-        if (sig != SEGV || ((int *)info)[2] != 128 || ((word *)info)[2] || number != 13) _exit(30);
+        if (sig != SEGV || ((int *)info)[2] != 128 || ((word *)info)[2] || number != 13 ||
+            error != (protection == 1 ? 0 : (word)protection)) _exit(30);
         _exit(0);
     }
     // REP MOVSB must resume with precisely the bytes before the
@@ -111,6 +112,21 @@ int main(int argc, char **argv) {
         __asm__ volatile("idivq %%rcx" : "+a"(low), "+d"(high) : "c"(divisor) : "memory","cc");
         if (divides!=(int)n+1 || low!=(1UL<<63) || high!=~0UL) return 38;
         if (number || error) return 39;
+    }
+    // Instructions for the kernel. HLT is how musl ends a program.
+    for (int op = 0; op < 5; op++) {
+        child = fork();
+        if (child == 0) {
+            protection = 1;
+            if (op == 0) __asm__ volatile("hlt");
+            if (op == 1) __asm__ volatile("cli");
+            if (op == 2) __asm__ volatile("inb $0x80, %%al" ::: "eax");
+            if (op == 3) __asm__ volatile("mov %%cr0, %%rax" ::: "rax");
+            protection = 0x21 * 8 + 2;
+            if (op == 4) __asm__ volatile("int $0x21");
+            _exit(31);
+        }
+        if (child < 0 || waitpid(child,&status,0) != child || status) return 50+op;
     }
     for (int present = 0; present < 2; present++) {
         void (*target)(void) = (void (*)(void))(present ? (word)from : 4096);
