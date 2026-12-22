@@ -292,6 +292,9 @@ impl Node {
                 buffer.truncate((size.min(run.end * PAGE) - run.start * PAGE) as usize);
                 self.shared.writes.throttle();
                 let mut volume = self.shared.volume.write_anyway();
+                if self.is_gone() {
+                    return Ok(());
+                }
                 // Whoever sets another time holds the volume too.
                 let mtime = *self.mtime.lock();
                 let before = self.shared.writes.sent();
@@ -310,6 +313,9 @@ impl Node {
             }
         }
         let mut volume = self.shared.volume.write_anyway();
+        if self.is_gone() {
+            return Ok(());
+        }
         let old = volume.inode(self.id).map_err(report)?;
         let mtime = *self.mtime.lock();
         let is_other = old.size as u64 != size;
@@ -332,6 +338,15 @@ impl Node {
             *left = None;
         }
         Ok(())
+    }
+
+    /// Whether the inode went with its last name after a writeback took the
+    /// file from the list. Such a file has nothing left to write. The caller
+    /// holds the volume to change it.
+    fn is_gone(&self) -> bool {
+        let nodes = self.shared.nodes.lock();
+        let listed = nodes.get(&self.id);
+        !listed.is_some_and(|node| core::ptr::eq(&**node, self))
     }
 
     /// Makes a `change` to the content that the volume has of the file.
