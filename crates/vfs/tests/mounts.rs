@@ -444,3 +444,24 @@ fn a_mount_on_a_directory_that_moved_out_leads_nowhere_either() {
     assert_eq!(world.stat("..").err(), Some(Errno::ENOENT));
     assert_eq!(world.vfs.parent_of(&place).err(), Some(Errno::ENOENT));
 }
+
+#[test]
+fn a_mount_that_moves_keeps_its_place_in_the_list() {
+    let world = World::new();
+    world.mkdir("/place").unwrap();
+    for (minor, dir) in [(2, "/older"), (3, "/newer")] {
+        world.mkdir(dir).unwrap();
+        let (at, fs) = (world.lookup(dir).unwrap(), world.tmpfs(minor));
+        world.mounts.mount(&at, fs, MountFlags::default()).unwrap();
+    }
+    let ids = || {
+        let mut ids = Vec::new();
+        world.mounts.visit_roots(|at| ids.push(at.mount_id()));
+        ids
+    };
+    let (older, place) = (world.lookup("/older"), world.lookup("/place"));
+    let (older, before) = (older.unwrap(), ids());
+    assert!(before.is_sorted());
+    world.mounts.move_mount(&older, &place.unwrap()).unwrap();
+    assert_eq!(ids(), before);
+}
