@@ -968,6 +968,8 @@ The `ktest::usb` tests run the xHCI driver on a controller and devices that a th
 
 A kernel with the `ktest` feature fails on purpose at the stage of the boot that `fail_at=` on its command line names, `platform`. `console::fail_early` has it do so before the clock runs and waits for the reset. With `hang_at=devices` it hangs before it reads the PCI table, and `console::hang_early` waits for the deadline of a boot on trial to end that. With `hang_at=locks` every CPU waits with its interrupts masked for a lock that is never free, for `console::hang_masked`.
 
+`cargo test -p unit watchdog` checks when PID 1 renews the watchdog, and `ktest::trial` when a deadline is over, on clocks of its own. `console::watchdog` writes to the kernel's file. `console::watchdog_hang` freezes the control group of PID 1, and `console::watchdog_end` does so after the units have stopped. Both wait for the reset. `console::watchdog_trial` checks that PID 1 leaves the CPU alone during a trial and starts the watchdog once the boot is confirmed. `cargo test -p unit turns` checks how long PID 1 waits for its next deadline.
+
 `user::console_bench` prints how long a `write` of 64 bytes and of 4 KiB to `/dev/console` takes, how long until `tcdrain` returns after 256 KiB, and how late a real-time thread on any CPU wakes with and without that output, which is about how long the kernel keeps interrupts or the CPU from it. It runs only when a filter names it:
 
 ```sh

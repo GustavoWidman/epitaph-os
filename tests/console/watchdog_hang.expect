@@ -1,0 +1,13 @@
+# PID 1 renews the watchdog for as long as it runs. Once it hangs, the machine
+# resets.
+boot default
+kernel epitaph
+options epitaph.watchdog=5
+expect # $
+send sleep 8; cat /proc/sys/kernel/epitaph_watchdog; cd /sys/fs/cgroup; mkdir stuck; echo 1 > stuck/cgroup.procs
+expect ^[45]$
+timeout 45
+send echo 1 > stuck/cgroup.freeze; echo frozen
+expect ^frozen$
+expect Epitaph resets, as PID 1 no longer says that it runs$
+reset

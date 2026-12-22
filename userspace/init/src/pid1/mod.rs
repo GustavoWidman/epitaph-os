@@ -60,7 +60,9 @@ use unit::name::{Kind, Name};
 use unit::quota::{Limits, Quota};
 use unit::specifier::Host;
 use unit::systemctl::{self, Call, Reply, Usage};
+use unit::turns::Turns;
 use unit::value::{format_size, format_span, Exit, Usec, MSEC, SEC, SIGKILL};
+use unit::watchdog::Watchdog;
 use unit::words::Environment;
 
 use self::cgroups::Cgroups;
@@ -207,6 +209,8 @@ struct Init {
     first_boot: bool,
     command_line: String,
     trial_check: Option<TrialCheck>,
+    watchdog: Option<Watchdog>,
+    turns: Turns,
     epoll: Epoll,
     sources: HashMap<u64, Source>,
     last_token: u64,
@@ -279,10 +283,21 @@ pub fn run() -> ! {
     loop {
         init.turn();
         if let Some(action) = init.end {
+            // Neither a disk nor a filesystem that no longer answers may keep
+            // the machine from its end.
+            if let Some(watchdog) = &init.watchdog {
+                let _ = set_watchdog(watchdog.end());
+            }
             init.drain_writer();
             shutdown::end(action, &mut init.log, &init.manager);
         }
     }
+}
+
+/// Has the kernel reset the machine in `seconds`, unless it hears of this
+/// again before.
+fn set_watchdog(seconds: u32) -> io::Result<()> {
+    fs::write("/proc/sys/kernel/epitaph_watchdog", seconds.to_string())
 }
 
 impl Init {
@@ -366,6 +381,8 @@ impl Init {
                     next: 0,
                     grace: u64::from((seconds / 3).clamp(1, 90)),
                 }),
+            watchdog: Watchdog::new(&command_line),
+            turns: Turns::default(),
             command_line,
             epoll: Epoll::new()?,
             sources: HashMap::new(),
@@ -653,14 +670,37 @@ impl Init {
         };
     }
 
+    /// Tells the kernel that this loop still turns. A boot on trial has a
+    /// deadline already.
+    fn renew_watchdog(&mut self) {
+        if self.trial_check.is_some() {
+            return;
+        }
+        let now = sys::clock().monotonic;
+        let Some(seconds) = self.watchdog.as_mut().and_then(|w| w.renew(now)) else {
+            return;
+        };
+        if let Err(error) = set_watchdog(seconds) {
+            self.say(None, 4, format!("the kernel takes no watchdog: {error}"));
+            self.watchdog = None;
+        }
+    }
+
     /// Waits for something to happen and deals with it.
     fn turn(&mut self) {
         self.check_trial();
+        self.renew_watchdog();
         let due = self.manager.deadline();
+        // It rests until the end of a trial, as `renew_watchdog` does.
+        let watchdog = self
+            .watchdog
+            .as_ref()
+            .filter(|_| self.trial_check.is_none());
         let deadline = due
             .into_iter()
             .chain(self.bus.deadline())
             .chain(self.trial_check.map(|check| check.next))
+            .chain(watchdog.map(Watchdog::next))
             .chain(self.resting.iter().map(|(_, until)| *until))
             .chain(
                 self.log
@@ -670,15 +710,15 @@ impl Init {
             )
             .min();
         let idle = self.events.is_empty() && !self.log.pending() && !self.unreaped;
-        let timeout = match (idle, deadline) {
-            (false, _) => 0,
-            (true, None) => -1,
-            (true, Some(at)) => {
-                let left = at.saturating_sub(sys::clock().monotonic);
-                i32::try_from(left.div_ceil(1000)).unwrap_or(i32::MAX)
-            }
+        let timeout = match self.turns.wait(deadline, sys::clock().monotonic) {
+            _ if !idle => 0,
+            None => -1,
+            Some(left) => i32::try_from(left.div_ceil(1000)).unwrap_or(i32::MAX),
         };
         let mut ready = self.epoll.wait(timeout);
+        if !idle || !ready.is_empty() {
+            self.turns.heard();
+        }
         // A native packet may still have records after its fd goes quiet.
         let native = self.log.native_token;
         if self.log.pending() && !ready.iter().any(|&(token, _)| token == native) {

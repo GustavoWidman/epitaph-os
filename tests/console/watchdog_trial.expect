@@ -1,0 +1,12 @@
+# During a trial PID 1 has the watchdog wait, and uses next to no CPU time. The
+# watchdog is on as soon as the boot is confirmed.
+boot default
+kernel epitaph
+options epitaph.trial=600 epitaph.watchdog=300
+expect # $
+send t=/proc/sys/kernel/epitaph_trial; w=/proc/sys/kernel/epitaph_watchdog; ticks() { set -- $(cat /proc/1/stat); echo $((${14} + ${15})); }
+send cat $w; a=$(ticks); sleep 5; b=$(ticks); echo used $((b - a)); [ $((b - a)) -lt 25 ] && echo idle
+expect ^0$
+expect ^idle$
+send echo 0 > $t; sleep 2; cat $w
+expect ^(29\d|300)$
