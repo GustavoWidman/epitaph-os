@@ -6,8 +6,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use cred::{Capability, Cred};
 use spin::Mutex;
 use vfs::{
-    Access, Acls, Dev, Errno, FileSystem, FsStats, Host, Inode, Metadata, NewNode, NodeKind, Path,
-    Result, SleepyMutex,
+    Access, Acls, Dev, Errno, FileSystem, FsStats, Host, Inode, Metadata, MountNs, NewNode,
+    NodeKind, Path, Result, SleepyMutex,
 };
 
 use crate::{
@@ -26,7 +26,7 @@ pub const NAME: &str = "overlay";
 const MAGIC: i64 = 0x794c_7630;
 
 /// How many overlays may be on top of each other.
-const MAX_DEPTH: u32 = 2;
+pub const MAX_DEPTH: u32 = 2;
 
 /// The kind of handle whose inode number has 32 bits, `FILEID_INO32_GEN`.
 const SMALL_NUMBERS: i32 = 1;
@@ -83,11 +83,12 @@ pub struct Overlay {
 }
 
 impl Overlay {
-    /// The overlay that `asked` asks for, for `cred` to mount. Devices that
-    /// stand for filesystems come from `new_dev`.
+    /// The overlay that `asked` asks for, for `cred` to mount in `mounts`.
+    /// Devices that stand for filesystems come from `new_dev`.
     pub fn new(
         mut asked: Asked,
         cred: &Arc<Cred>,
+        mounts: &MountNs,
         host: &dyn Host,
         new_dev: &mut dyn FnMut() -> Dev,
     ) -> Result<Arc<Overlay>> {
@@ -100,6 +101,7 @@ impl Overlay {
         let mut sources = alloc::vec![Source::default()];
         sources[0].dev = new_dev();
         let mounter = Mounter::new(cred);
+        let apart = |path: &Path| mounts.layer(path, cred);
         let trusted = cred.capable(Capability::SysAdmin);
         let prefix = match config.userxattr {
             true => Prefix::User,
@@ -113,7 +115,7 @@ impl Overlay {
         let mut owner = (0, 0);
         if let Some(asked_upper) = &asked.upper {
             let asked_work = asked.work.as_ref().ok_or(Errno::EINVAL)?;
-            let layer = layer_of(&asked_upper.path, 0, 0);
+            let layer = layer_of(apart(&asked_upper.path)?, 0, 0);
             sources[0].of(&asked_upper.path, &config);
             claims.claim(&Real::root(&layer), config.index)?;
             let base = work_base(&layer, &asked_upper.path, &asked_work.path)?;
@@ -159,9 +161,9 @@ impl Overlay {
                     &mut config,
                     new_dev,
                 );
-                tops.push(Real::root(&layer_of(&lower.path, at + 1, fs)));
+                tops.push(Real::root(&layer_of(apart(&lower.path)?, at + 1, fs)));
             } else {
-                data.push(layer_of(&lower.path, at + 1, sources.len()));
+                data.push(layer_of(apart(&lower.path)?, at + 1, sources.len()));
             }
             if upper.is_some() && handles.is_none() {
                 config.index = false;
@@ -327,9 +329,9 @@ impl Source {
     }
 }
 
-fn layer_of(path: &Path, at: usize, fs: usize) -> Arc<Layer> {
+fn layer_of(root: Path, at: usize, fs: usize) -> Arc<Layer> {
     Arc::new(Layer {
-        root: path.apart(),
+        root,
         at,
         fs,
         marked: AtomicBool::new(false),

@@ -30,7 +30,13 @@ pub fn overlay(world: &World, options: &str) -> Result<Arc<Overlay>> {
     static DEVICES: AtomicU32 = AtomicU32::new(1000);
     let mut new_dev = || Dev::new(0, DEVICES.fetch_add(1, Ordering::Relaxed));
     let host: &dyn Host = &*world.clock;
-    Overlay::new(asked(world, options)?, &world.cred, host, &mut new_dev)
+    Overlay::new(
+        asked(world, options)?,
+        &world.cred,
+        &world.mounts,
+        host,
+        &mut new_dev,
+    )
 }
 
 /// Mounts an overlay with `options` at `at`.

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use abi::OpenFlags;
 use common::{at, mkdirs, mount, overlay, setxattr, survey, unmount, write_at, World};
-use cred::IdKind;
+use cred::{IdKind, NsKind};
 use vfs::{Cred, Errno, FileSystem};
 
 const LAYERS: &str = "lowerdir=/l,upperdir=/u,workdir=/w,userxattr";
@@ -178,4 +178,31 @@ fn a_mounter_with_the_rights_changes_what_the_caller_may() {
         mount(world, "/m", LAYERS).unwrap();
         assert_eq!(world.read_file("/m/sub/moved").unwrap(), b"lower");
     });
+}
+
+/// A mount that came from a more privileged namespace keeps what it covers
+/// from those of a lesser one, in a layer too.
+#[test]
+fn no_layer_shows_what_a_mount_covers_for_good() {
+    let mut world = World::new();
+    mkdirs(&world, &["/hidden", "/open", "/e", "/u", "/w"]);
+    world.write_file("/hidden/text", b"text");
+    let place = world.lookup("/hidden").unwrap();
+    let cover = world.tmpfs(9);
+    let flags = vfs::MountFlags::default();
+    world.mounts.mount(&place, cover, flags).unwrap();
+    let owner = Cred::root().enter_new_user_ns(100).unwrap().user_ns;
+    let counted = owner.count(NsKind::Mount, 0).unwrap();
+    world.mounts = world.mounts.copy(owner, 2, counted, &world.fs);
+    for options in [
+        "lowerdir=/:/e",
+        "lowerdir=/e:/",
+        "lowerdir=/open:/e::/",
+        "lowerdir=/open,upperdir=/,workdir=/w",
+    ] {
+        let refused = overlay(&world, options);
+        assert_eq!(refused.err(), Some(Errno::EINVAL), "{options}");
+    }
+    overlay(&world, "lowerdir=/open:/e").unwrap();
+    overlay(&world, "lowerdir=/hidden:/e").unwrap();
 }

@@ -267,7 +267,7 @@ fn filesystem(
     cred.require_in(&owner_of(kind, &cred), Capability::SysAdmin)?;
     match kind {
         b"ext4" | b"vfat" => (),
-        b"overlay" => return fs::overlay(Asked::parse(options, &layer)?, &cred),
+        b"overlay" => return overlay(Asked::parse(options, &layer)?, &cred),
         _ => return fs::filesystem(kind, options),
     }
     let fat = (kind == b"vfat")
@@ -299,6 +299,11 @@ fn filesystem(
         read_only,
         ext4.unwrap_or_default(),
     )?)
+}
+
+fn overlay(asked: Asked, cred: &Arc<Cred>) -> Result<Arc<dyn FileSystem>> {
+    let mounts = current().thread().namespaces().mounts.clone();
+    fs::overlay(asked, cred, &mounts)
 }
 
 /// The file a layer of an overlay is named by.
@@ -692,7 +697,7 @@ impl Setup {
         let made = if kind == b"overlay" {
             let cred = process::cred();
             cred.require_here(Capability::SysAdmin)?;
-            fs::overlay(core::mem::take(&mut taken.overlay), &cred)?
+            overlay(core::mem::take(&mut taken.overlay), &cred)?
         } else {
             filesystem(
                 &kind,

@@ -48,5 +48,5 @@ mod rights;
 mod search;
 mod shared;
 
-pub use mount::{Overlay, NAME};
+pub use mount::{Overlay, MAX_DEPTH, NAME};
 pub use shared::forget_names;

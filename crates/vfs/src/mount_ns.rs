@@ -456,6 +456,36 @@ impl MountNs {
         Ok(copy)
     }
 
+    /// What `from` shows in a mount that is in no tree, as
+    /// [`Path::apart`] makes it, for a filesystem of files of others that
+    /// `cred` mounts. `EINVAL` for a mount that is unbindable, that is not in
+    /// the namespace, or that has one on it which must go on covering what it
+    /// covers. The mount may be the first of a tree that only a descriptor
+    /// holds, for who has `CAP_SYS_ADMIN` over that.
+    pub fn layer(&self, from: &Path, cred: &Cred) -> Result<Path> {
+        let _tree = tree();
+        let mount = &from.mount;
+        if propagation::is_unbindable(mount) {
+            return Err(Errno::EINVAL);
+        }
+        if !mount.is_in(self) {
+            let ns = mount.ns().filter(|ns| ns.anonymous);
+            let ns = ns.ok_or(Errno::EINVAL)?;
+            let keeps_us = |it: &Arc<Mount>| {
+                let pinned = it.root.inode().pins_mounts();
+                pinned.is_some_and(|serial| serial <= self.serial)
+            };
+            if mount.mountpoint().is_some() || mount.tree().iter().any(keeps_us) {
+                return Err(Errno::EINVAL);
+            }
+            cred.require_in(&ns.owner, Capability::SysAdmin)?;
+        }
+        if has_locked_under(from) {
+            return Err(Errno::EINVAL);
+        }
+        Ok(from.apart())
+    }
+
     /// `MS_MOVE`: attaches the mount whose root is `from` at `to` instead,
     /// on top of whatever is mounted there. Fails with `EINVAL` if `from`
     /// is not the root of a mount, or is the root of the tree, or must stay

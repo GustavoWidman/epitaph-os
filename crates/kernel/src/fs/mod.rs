@@ -24,7 +24,7 @@ use overlay::{options::Asked, Overlay};
 use spin::Once;
 use vfs::{
     tmpfs::Tmpfs, unpack_initramfs, Acls, Caller, Cred, Dev, FdTable, FileSystem, FsContext, Host,
-    Inode, MountFlags, NewNode, NodeKind, Page, Path, Vfs,
+    Inode, MountFlags, MountNs, NewNode, NodeKind, Page, Path, Vfs,
 };
 
 use crate::{
@@ -351,9 +351,14 @@ pub fn check_option(kind: &[u8], text: &[u8]) -> vfs::Result<()> {
     }
 }
 
-/// A new overlay for `mount`, with the layers and options of `asked`.
-pub fn overlay(asked: Asked, cred: &Arc<Cred>) -> vfs::Result<Arc<dyn FileSystem>> {
-    Ok(Overlay::new(asked, cred, &Kernel, &mut next_dev)?)
+/// A new overlay to mount in `mounts`, with the layers and options of
+/// `asked`.
+pub fn overlay(
+    asked: Asked,
+    cred: &Arc<Cred>,
+    mounts: &MountNs,
+) -> vfs::Result<Arc<dyn FileSystem>> {
+    Ok(Overlay::new(asked, cred, mounts, &Kernel, &mut next_dev)?)
 }
 
 /// Has what a process asked of a file through a descriptor in `files` end

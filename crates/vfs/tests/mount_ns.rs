@@ -384,6 +384,44 @@ fn a_bind_does_not_leave_out_a_mount_that_must_stay() {
 }
 
 #[test]
+fn a_layer_shows_nothing_that_its_place_does_not() {
+    let world = world();
+    let first = Seat::first(&world);
+    first.mount("/a", 2).unwrap();
+    first.mount("/a/sub", 3).unwrap();
+    let lesser = first.unshare(lesser());
+    let layer = |seat: &Seat, path: &Path| {
+        let layer = seat.mounts.layer(path, &world.cred)?;
+        Ok(layer.statx(0).stx_dev_minor)
+    };
+    // The mount on `/a/sub` covers what it is on for good.
+    for path in ["/", "/a"] {
+        let place = lesser.at(path);
+        assert_eq!(layer(&lesser, &place), Err(Errno::EINVAL), "{path}");
+    }
+    assert_eq!(layer(&lesser, &lesser.at("/a/b")), Ok(2));
+    assert_eq!(layer(&lesser, &lesser.at("/a/sub")), Ok(3));
+    assert_eq!(layer(&first, &first.at("/a")), Ok(2));
+
+    // It has to be a mount that the process has.
+    assert_eq!(layer(&lesser, &first.at("/a/b")), Err(Errno::EINVAL));
+    first.set("/a/sub", Propagation::Unbindable);
+    assert_eq!(layer(&first, &first.at("/a/sub")), Err(Errno::EINVAL));
+
+    // Of a tree that a descriptor holds only the first one is.
+    first.set("/a/sub", Propagation::Private);
+    let (root, tree) = first.mounts.copy_apart(&first.at("/a"), true).unwrap();
+    assert_eq!(layer(&first, &root), Ok(2));
+    let roots = tree.mount_roots();
+    assert_eq!(layer(&first, &roots[1]), Err(Errno::EINVAL));
+    let user = user(5);
+    let refused = first.mounts.layer(&root, &user);
+    assert_eq!(refused.err(), Some(Errno::EPERM));
+    drop(tree);
+    assert_eq!(layer(&first, &root), Err(Errno::EINVAL));
+}
+
+#[test]
 fn what_is_covered_stays_so_out_of_the_tree() {
     let world = world();
     let first = Seat::first(&world);
