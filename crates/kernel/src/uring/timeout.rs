@@ -231,8 +231,8 @@ impl Removal {
                 request.resume(body);
                 return Err(Errno::EINVAL);
             }
-            // How it ends stays as it was.
-            let kept = timeout.when.flags & !(IORING_TIMEOUT_ABS | CLOCKS);
+            // How it ends and the clock it goes by stay as they were.
+            let kept = timeout.when.flags & !IORING_TIMEOUT_ABS;
             timeout.when = When {
                 time: when.time,
                 flags: kept | when.flags,

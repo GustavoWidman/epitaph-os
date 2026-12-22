@@ -6,7 +6,7 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::fd::FromRawFd;
 use std::os::unix::net::UnixDatagram;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cases::identity::{expect, must};
 use cases::raw::{call, Sys, EINVAL, ENOENT};
@@ -428,6 +428,37 @@ fn removed_timeouts() {
     expect(ring.run(remove.op_flags(1 << 9)), -EINVAL, "its flags");
 }
 
+/// A timeout that gets another time goes by the clock it had.
+fn updated_clocks() {
+    let ring = &Ring::new(8);
+    let from_now = |more: Duration| {
+        let now = must(SystemTime::now().duration_since(UNIX_EPOCH), "the time");
+        Time::of(now + more)
+    };
+    let late = from_now(Duration::from_secs(100));
+    let (reader, _writer) = pipe();
+    let mut buf = [0; 8];
+    let read = Sqe::new(Op::READ, 1).on(&reader).into(&mut buf);
+    let limit = Sqe::new(Op::LINK_TIMEOUT, 2).at(late.address(), 1);
+    let limit = limit.op_flags(ABS | REALTIME);
+    let cases = [
+        (vec![timeout(2, &late, 0, ABS | REALTIME)], UPDATE),
+        (vec![read.with(LINK), limit], LINK_UPDATE | UPDATE),
+    ];
+    for (sqes, update) in cases {
+        ring.start(&sqes);
+        let soon = from_now(Duration::from_millis(50));
+        let start = Instant::now();
+        let change = Sqe::new(Op::TIMEOUT_REMOVE, 9).at(2, 0);
+        let change = change.off(soon.address()).op_flags(update | ABS);
+        expect(ring.run(change), 0, "another time on the wall clock");
+        let ends = ring.collect(sqes.len());
+        since(start, 0, "a timeout on the wall clock");
+        let of_timeout = ends.iter().find(|end| end.user_data == 2);
+        expect(of_timeout.map(|end| end.res), Some(-ETIME), "it ran out");
+    }
+}
+
 fn linked_timeouts() {
     let ring = &Ring::new(64);
     let (reader, mut writer) = pipe();
@@ -537,6 +568,7 @@ fn main() {
     deferred_timeouts();
     multishot_timeouts();
     removed_timeouts();
+    updated_clocks();
     linked_timeouts();
     timeouts_in_chains();
     counted();
