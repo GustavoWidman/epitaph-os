@@ -800,7 +800,7 @@ impl Inode for Node {
         if !sched::may_wait() && self.shared.throttles() {
             return Err(Errno::EAGAIN);
         }
-        self.shared.throttle(self);
+        self.shared.throttle(self, len.div_ceil(PAGE_SIZE));
         let _io = self.changing()?;
         self.write_pages(at, len, fill)
     }
@@ -949,7 +949,7 @@ impl Inode for Node {
 
     fn page_mkwrite(&self, index: u64) -> vfs::Result<()> {
         self.changeable()?;
-        self.shared.throttle(self);
+        self.shared.throttle(self, 1);
         self.dirty_mapped(index)
     }
 

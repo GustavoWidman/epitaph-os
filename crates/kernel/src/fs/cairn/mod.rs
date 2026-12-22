@@ -46,9 +46,12 @@ use abi::Errno;
 use cairn::{Error, Volume};
 use vfs::{Dev, FileSystem, FsStats, Handle, Inode, PAGE_SIZE};
 
-use super::caches::{dirty_and_dirtyable, make_room};
+use super::{
+    caches::{dirty_and_dirtyable, make_room},
+    clock::{Clock, InMemory},
+};
 use crate::{
-    block::{BlockDevice, BlockFile},
+    block::{pages::Pages, BlockDevice, BlockFile},
     cgroup::memory::Account,
     log, sched,
     sync::{Mutex, SpinLock},
@@ -129,6 +132,7 @@ struct Shared {
     /// `drop_caches`, reclaim and the freeing of unlinked inodes let them
     /// go. They hold the filesystem in turn; the last unmount empties it.
     nodes: SpinLock<BTreeMap<u64, Arc<Node>>>,
+    clock: Clock,
     /// The device name `mount` was given, for `/proc/mounts`.
     source: String,
     read_only: AtomicBool,
@@ -324,7 +328,7 @@ impl Shared {
     /// write its own back, and wakes the flusher past a tenth. Dirty pages
     /// cannot be dropped for room, so memory that programs hold does not
     /// count.
-    fn throttle(&self, node: &Node) {
+    fn throttle(&self, node: &Node, pages: usize) {
         let (dirty, dirtyable) = dirty_and_dirtyable();
         if dirty > dirtyable / 5 && sched::may_wait() {
             let _ = node.write_back();
@@ -333,7 +337,7 @@ impl Shared {
         } else if dirty > dirtyable / 10 {
             self.kick();
         }
-        make_room();
+        make_room(pages);
     }
 
     /// Whether [`Shared::throttle`] would hold a writer back.
@@ -610,6 +614,34 @@ fn mounted() -> Vec<Arc<Shared>> {
     MOUNTED.lock().iter().filter_map(Weak::upgrade).collect()
 }
 
+impl InMemory for Node {
+    fn pages(&self) -> &Pages {
+        &self.pages
+    }
+
+    fn may_be_unsaved(&self, index: u64) -> bool {
+        let unsaved = self.unsaved.try_lock();
+        unsaved.is_none_or(|unsaved| unsaved.contains(index))
+    }
+}
+
+/// Drops up to `want` clean pages that no one maps and that were not used
+/// since the last sweep, for as long as `visits` are left. Never waits for a
+/// lock and allocates nothing.
+pub(super) fn sweep(want: usize, visits: &mut usize) -> usize {
+    let Some(mounted) = MOUNTED.try_lock() else {
+        return 0;
+    };
+    let mut dropped = 0;
+    for shared in mounted.iter().filter_map(Weak::upgrade) {
+        if dropped >= want || *visits == 0 {
+            break;
+        }
+        dropped += shared.clock.sweep(&shared.nodes, want - dropped, visits);
+    }
+    dropped
+}
+
 /// Drops up to about `want` clean cache pages no one maps, from every mounted
 /// volume. Never waits for a lock, so it may run where an allocation failed.
 /// Returns how many it dropped.
@@ -792,6 +824,7 @@ fn start(
         device: claim.device.clone(),
         claim: Mutex::new(Some(claim)),
         nodes: SpinLock::new(BTreeMap::new()),
+        clock: Clock::new(),
         source,
         read_only: AtomicBool::new(read_only),
         committing: Mutex::new(()),
