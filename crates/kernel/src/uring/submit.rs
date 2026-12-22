@@ -674,6 +674,7 @@ impl Ring {
             stage: Stage::First,
             is_prompt,
             is_echo: false,
+            is_orphan: false,
             has_posted: Cell::new(false),
         };
         let flow = acting_as(cred.as_ref(), || sched::attempt(|| action.run(&context)));

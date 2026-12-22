@@ -117,6 +117,8 @@ pub(super) struct Context<'a> {
     pub is_prompt: bool,
     /// What it waited for came of a ring, so that it should not go on.
     pub is_echo: bool,
+    /// Its thread is gone.
+    pub is_orphan: bool,
     /// Whether it posted results that nobody heard of.
     pub has_posted: Cell<bool>,
 }

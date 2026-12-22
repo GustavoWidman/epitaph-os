@@ -173,7 +173,8 @@ impl Timeout {
             None | Some(1) => Flow::Done(outcome),
             Some(left) => {
                 *left = left.saturating_sub(1);
-                if !context.post_more(outcome.res, 0) {
+                // Without its thread it says so once, and that it is over.
+                if context.is_orphan || !context.post_more(outcome.res, 0) {
                     return Flow::Done(outcome);
                 }
                 // From when it was due, so that it does not fall behind.
