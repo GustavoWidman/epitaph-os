@@ -1,7 +1,7 @@
 //! Network interfaces: `lo`, an `eth` interface for each network card,
 //! pairs of `veth` ones, and those made of others or of nothing: `bridge`,
-//! `vlan`, `macvlan` and `dummy`, tunnels to other machines, and the TUN and
-//! TAP devices of programs.
+//! `vlan`, `macvlan` and `dummy`, tunnels to other machines, the TUN and TAP
+//! devices of programs, and the encrypted tunnels of [`wireguard`].
 //!
 //! A [`Port`] holds what never changes about a link, its kind and device,
 //! and what the packet path counts on it, one set of counters per CPU. An
@@ -49,6 +49,7 @@ mod tunnel_ioctl;
 pub mod veth;
 pub mod virtio_net;
 pub mod vlan;
+pub mod wireguard;
 
 use alloc::{
     boxed::Box,
@@ -369,6 +370,7 @@ pub enum What<'a> {
     Macvlan(&'a macvlan::Macvlan),
     Tun(&'a tun::Tun),
     Tunnel(&'a tunnel::Tunnel),
+    Wireguard(&'a wireguard::Wireguard),
 }
 
 impl What<'_> {
@@ -383,6 +385,7 @@ impl What<'_> {
             What::Macvlan(_) => "macvlan",
             What::Tun(_) => "tun",
             What::Tunnel(tunnel) => tunnel.flavor.name(),
+            What::Wireguard(_) => "wireguard",
         })
     }
 }
@@ -454,6 +457,9 @@ pub struct Port {
     above: Published<Above>,
     topped: AtomicBool,
     counters: Box<[Counters]>,
+    /// The device counts its packets itself, as others go over its wire than
+    /// those that the interface sends and receives.
+    counts_itself: bool,
     /// Router solicitations sent since the interface came up, and whether
     /// a router has answered.
     solicitations: AtomicU32,
@@ -508,6 +514,7 @@ impl Interface {
         let kind = match self.what() {
             What::Bridge(_) => "DEVTYPE=bridge\n",
             What::Vlan(_) => "DEVTYPE=vlan\n",
+            What::Wireguard(_) => "DEVTYPE=wireguard\n",
             _ => "",
         };
         let (name, index) = (&self.name, self.index);
@@ -524,6 +531,8 @@ impl Port {
     }
 
     fn new(kind: Kind, max_mtu: usize, device: Option<Arc<dyn Device>>) -> Port {
+        let what = device.as_ref().map(|device| device.what());
+        let counts_itself = matches!(what, Some(What::Wireguard(_)));
         Port {
             traffic: qdisc::Traffic::default(),
             kind,
@@ -536,6 +545,7 @@ impl Port {
             above: Published::new(),
             topped: AtomicBool::new(false),
             counters: (0..MAX_CPUS).map(|_| Counters::default()).collect(),
+            counts_itself,
             solicitations: AtomicU32::new(0),
             advertised: AtomicBool::new(false),
             chosen_mac: AtomicBool::new(false),
@@ -702,6 +712,15 @@ impl Port {
         match self.kind {
             Kind::Bare => frame.packet.len(),
             _ => frame.len(),
+        }
+    }
+
+    /// Counts a frame that the interface sent or received, unless its device
+    /// does.
+    #[inline]
+    fn count_frame(&self, count: Count) {
+        if !self.counts_itself {
+            self.count(count);
         }
     }
 

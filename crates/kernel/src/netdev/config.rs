@@ -48,6 +48,7 @@ use net::{
 use super::{
     flags,
     tunnel::{Flavor, Tunnel},
+    wireguard::{self, Wireguard},
     Interface, Kind, Name, Port, What, LOOPBACK,
 };
 use crate::{
@@ -174,6 +175,7 @@ impl Link {
                 _ if interface.kind == Kind::Loopback => 0,
                 What::Dummy => flags::NOARP,
                 What::Tunnel(_) if interface.kind == Kind::Bare => 0,
+                What::Wireguard(_) => 0,
                 _ => flags::MULTICAST,
             },
             interface,
@@ -258,7 +260,7 @@ impl Link {
         match self.interface.what() {
             _ if self.interface.kind == Kind::Loopback => UNKNOWN,
             _ if !self.is_up() || !self.interface.carrier() => DOWN,
-            What::Dummy | What::Tun(_) | What::Tunnel(_) => UNKNOWN,
+            What::Dummy | What::Tun(_) | What::Tunnel(_) | What::Wireguard(_) => UNKNOWN,
             _ => UP,
         }
     }
@@ -910,6 +912,8 @@ pub struct Draft {
     /// when a route ends.
     dirty: bool,
     effects: Vec<Effect>,
+    /// The WireGuard interfaces that come up or go down.
+    tunnels: Vec<(Arc<Interface>, bool)>,
 }
 
 impl Draft {
@@ -1274,7 +1278,8 @@ impl Draft {
 
     /// Sets the flags an administrator sets on link `index`; bringing it
     /// up or down adds or flushes its routes. A VLAN comes up on an interface
-    /// that is up, unless it is not bound to that: `ENETDOWN`.
+    /// that is up, unless it is not bound to that: `ENETDOWN`. A WireGuard
+    /// interface comes up if its sockets open.
     pub fn set_flags(&mut self, index: u32, wanted: u32) -> Result<(), Errno> {
         let link = self.link_mut(index)?;
         let before = link.flags;
@@ -1305,6 +1310,12 @@ impl Draft {
         }
         let up = after & flags::UP != 0;
         if (before & flags::UP != 0) != up {
+            if matches!(link.interface.what(), What::Wireguard(_)) {
+                if up {
+                    self.prepare_tunnel(index)?;
+                }
+                self.tunnels.push((link.interface.clone(), up));
+            }
             match up {
                 true => self.bring_up(&link),
                 false => self.bring_down(&link),
@@ -1314,6 +1325,35 @@ impl Draft {
         } else if up && after & !before & flags::NOARP != 0 {
             self.skip_dad(index);
         }
+        Ok(())
+    }
+
+    /// Opens and closes the sockets of the WireGuard interfaces that come up
+    /// and go down. This is the last that can fail of a change, and leaves
+    /// them as they were if it does.
+    fn turn_tunnels(&self) -> Result<(), Errno> {
+        let turning = |wanted| {
+            let tunnels = self.tunnels.iter().filter(move |(_, up)| *up == wanted);
+            tunnels.filter_map(|(interface, _)| wireguard::of(&interface.port))
+        };
+        for (at, tunnel) in turning(true).enumerate() {
+            if let Err(error) = tunnel.come_up() {
+                turning(true).take(at).for_each(Wireguard::go_down);
+                return Err(error);
+            }
+        }
+        turning(false).for_each(Wireguard::go_down);
+        Ok(())
+    }
+
+    /// Settings of a WireGuard interface that comes up. It has no address of
+    /// its own making, and nobody is told of a shorter way: that one would not
+    /// be sealed.
+    fn prepare_tunnel(&mut self, index: u32) -> Result<(), Errno> {
+        for whose in [Whose::Interface(index), Whose::All] {
+            self.configure_v4(whose, V4::SendRedirects, 0)?;
+        }
+        self.link_mut(index)?.conf6.set(V6::AddrGenMode, 1);
         Ok(())
     }
 
@@ -2541,7 +2581,10 @@ impl Net {
         let mut result = Err(Errno::ENODEV.into());
         let mut edit = |draft: &mut Draft| {
             if let Some(edit) = edit.take() {
-                result = edit(draft);
+                result = edit(draft).and_then(|made| {
+                    draft.turn_tunnels()?;
+                    Ok(made)
+                });
             }
             result.is_ok()
         };
@@ -2586,6 +2629,7 @@ impl Net {
                 steps: LinkedList::new(),
                 dirty: false,
                 effects: Vec::new(),
+                tunnels: Vec::new(),
             };
             if !edit(&mut draft) || draft.steps.is_empty() && !draft.dirty {
                 return Vec::new();

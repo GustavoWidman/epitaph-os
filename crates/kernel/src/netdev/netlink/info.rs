@@ -32,7 +32,7 @@ use crate::{
         tunnel::Flavor,
         veth,
         vlan::{self, Vlan},
-        Interface, Kind, Port, What, ETHERNET_MTU,
+        wireguard, Interface, Kind, Port, What, ETHERNET_MTU,
     },
     process::cred,
 };
@@ -147,6 +147,11 @@ pub(super) fn create(
                 macvlan::port(&below, wants),
                 wanted(body, attributes, usual)?,
             )
+        }
+        // Its sockets stay in `net`, wherever the link goes.
+        b"wireguard" => {
+            let usual = usual(b"wireguard%d", Mac::ZERO, wireguard::MTU);
+            (wireguard::port(net), wanted(body, attributes, usual)?)
         }
         b"tun" => {
             let why = "tun/tap creation via rtnetlink is not supported.";

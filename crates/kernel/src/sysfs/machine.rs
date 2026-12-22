@@ -158,6 +158,7 @@ const BUILTINS: &[&str] = &[
     "virtio_pci",
     "virtio_pci_modern_dev",
     "virtio_scsi",
+    "wireguard",
     "x_tables",
     "xhci_hcd",
     "xhci_pci",
