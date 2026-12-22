@@ -13,11 +13,9 @@ const MISSING: &[&str] = &[
     "cmeq", "cmgt", "cmle", "cmlt", "cmtst", "fabd", "facge", "facgt", "fcvt", "fcvtas", "fcvtau",
     "fcvtl", "fcvtms", "fcvtmu", "fcvtn", "fcvtns", "fcvtnu", "fcvtps", "fcvtpu", "fcvtxn",
     "fmaxnmp", "fmaxnmv", "fmaxp", "fmaxv", "fminnmp", "fminnmv", "fminp", "fminv", "fmulx",
-    "frecpe", "frecps", "frecpx", "frsqrte", "frsqrts", "pmul", "pmull", "rbit", "scvtf", "sli",
-    "sqabs", "sqdmlal", "sqdmlsl", "sqdmulh", "sqdmull", "sqneg", "sqrdmulh", "sqrshl", "sqrshrn",
-    "sqrshrun", "sqshl", "sqshlu", "sqshrn", "sqshrun", "sri", "srshl", "srshr", "srsra", "sshl",
-    "suqadd", "ucvtf", "uqrshl", "uqrshrn", "uqshl", "uqshrn", "urecpe", "urshl", "urshr",
-    "ursqrte", "ursra", "ushl", "usqadd",
+    "frecpe", "frecps", "frecpx", "frsqrte", "frsqrts", "pmul", "pmull", "rbit", "scvtf", "sqabs",
+    "sqdmlal", "sqdmlsl", "sqdmulh", "sqdmull", "sqneg", "sqrdmulh", "suqadd", "ucvtf", "urecpe",
+    "ursqrte", "usqadd",
 ];
 
 #[test]
