@@ -1,13 +1,13 @@
-//! What the filesystems on disks keep in memory, all of them together: the
-//! pages of files that the disk does not have yet, and what can go when
-//! memory runs low.
+//! What filesystems keep in memory of what a disk or a server has, all of
+//! them together: the pages of files that it does not have yet, and what can
+//! go when memory runs low.
 
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use vfs::PAGE_SIZE;
 
-use super::{cairn, clock::Clocked, ext4, vfat};
+use super::{cairn, clock::Clocked, ext4, fuse, vfat};
 use crate::{
     cgroup::memory::{Account, Choice},
     mm, time,
@@ -15,25 +15,26 @@ use crate::{
 
 const PAGE: u64 = PAGE_SIZE as u64;
 
-/// File pages changed since the disk had them, across every mount.
+/// File pages changed since the disk had them, across every mount of a disk.
 pub(super) static DIRTY: AtomicUsize = AtomicUsize::new(0);
 pub(super) static WRITING: AtomicUsize = AtomicUsize::new(0);
 
 /// Pages taken off the dirty list until the writeback settles.
 pub fn writeback_pages() -> usize {
-    WRITING.load(Ordering::Relaxed)
+    WRITING.load(Ordering::Relaxed) + fuse::writeback_pages()
 }
 
-/// How many pages of files changed since the disk had them.
+/// How many pages of files changed since the disk or the server had them.
 pub fn dirty_pages() -> usize {
-    DIRTY.load(Ordering::Relaxed)
+    DIRTY.load(Ordering::Relaxed) + fuse::dirty_pages()
 }
 
-/// The dirty pages of every file, and how many there could be: those and
-/// free memory.
+/// The dirty pages of every file on a disk, and how many there could be:
+/// those and free memory. Those of servers are left out, as who writes to a
+/// disk must not wait for a server.
 pub(super) fn dirty_and_dirtyable() -> (usize, usize) {
     let free = (mm::stats().free_bytes / PAGE) as usize;
-    let dirty = dirty_pages();
+    let dirty = DIRTY.load(Ordering::Relaxed);
     (dirty, free + dirty)
 }
 
@@ -54,11 +55,9 @@ pub(super) fn make_room(pages: usize) {
 /// wants, from where that one ended, and returns how many it dropped.
 fn sweep(choice: &Choice, want: usize) -> usize {
     let mut visits = want.saturating_mul(VISITS);
-    let dropped = ext4::sweep(choice, want, &mut visits);
-    match want - dropped.min(want) {
-        0 => dropped,
-        left => dropped + cairn::sweep(choice, left, &mut visits),
-    }
+    let mut dropped = ext4::sweep(choice, want, &mut visits);
+    dropped += cairn::sweep(choice, want.saturating_sub(dropped), &mut visits);
+    dropped + fuse::sweep(choice, want.saturating_sub(dropped), &mut visits)
 }
 
 /// Drops up to about `want` pages for a machine short of memory of what
@@ -112,7 +111,9 @@ const VISITS: usize = 16;
 
 /// Every mounted filesystem with a clock for the pages that programs map.
 fn clocked() -> impl Iterator<Item = Arc<dyn Clocked>> {
-    ext4::clocked().chain(cairn::clocked())
+    ext4::clocked()
+        .chain(cairn::clocked())
+        .chain(fuse::clocked())
 }
 
 /// Drops up to about `want` clean file pages of `choice` that programs map and
@@ -172,8 +173,11 @@ pub fn reclaim(want: usize) -> usize {
     loop {
         let dropped = in_turn(
             want,
-            |want| ext4::reclaim(&choice, want),
-            |want| cairn::reclaim(&choice, want),
+            [
+                &|want| ext4::reclaim(&choice, want),
+                &|want| cairn::reclaim(&choice, want),
+                &|want| fuse::reclaim(&choice, want),
+            ],
         );
         if dropped > 0 || !choice.deepen() {
             return dropped;
@@ -186,8 +190,11 @@ pub fn reclaim(want: usize) -> usize {
 pub fn reclaim_of(choice: &Choice, want: usize) -> usize {
     in_turn(
         want,
-        |want| ext4::reclaim_of(choice, want),
-        |want| cairn::reclaim_of(choice, want),
+        [
+            &|want| ext4::reclaim_of(choice, want),
+            &|want| cairn::reclaim_of(choice, want),
+            &|want| fuse::reclaim_of(choice, want),
+        ],
     )
 }
 
@@ -201,7 +208,7 @@ pub fn reclaimable_pages() -> usize {
 /// what the filesystems know of their disks, and returns how many pages that
 /// may free.
 pub fn forget_unused(want: usize) -> usize {
-    in_turn(want, ext4::forget_unused, cairn::forget_unused)
+    in_turn(want, [&ext4::forget_unused, &cairn::forget_unused])
 }
 
 /// Unmaps up to about `want` clean file pages of `choice` from every address
@@ -209,28 +216,35 @@ pub fn forget_unused(want: usize) -> usize {
 pub fn unmap_of(choice: &Choice, want: usize) -> usize {
     in_turn(
         want,
-        |want| ext4::unmap_of(choice, want),
-        |want| cairn::unmap_of(choice, want),
+        [
+            &|want| ext4::unmap_of(choice, want),
+            &|want| cairn::unmap_of(choice, want),
+            &|want| fuse::unmap_of(choice, want),
+        ],
     )
 }
 
-fn in_turn(want: usize, first: impl Fn(usize) -> usize, second: impl Fn(usize) -> usize) -> usize {
-    let done = first(want);
-    match want.saturating_sub(done) {
-        0 => done,
-        left => done + second(left),
-    }
+/// Has one after the other do its part until about `want` is done.
+fn in_turn<const N: usize>(want: usize, all: [&dyn Fn(usize) -> usize; N]) -> usize {
+    all.iter()
+        .fold(0, |done, part| match want.saturating_sub(done) {
+            0 => done,
+            left => done + part(left),
+        })
 }
 
 /// Writes every file back that has pages charged to `account` or below it, or
-/// any.
+/// any. Waits for disks, but for no server.
 pub fn write_back_of(account: Option<&Account>) {
     ext4::write_back_of(account);
     cairn::write_back_of(account);
+    fuse::write_back_of(account);
 }
 
-/// Writes back and commits every mounted filesystem, as `sync` asks.
+/// Writes back and commits every mounted filesystem, as `sync` asks. Servers
+/// get what changed without a wait for any of them.
 pub fn sync_all() {
+    fuse::write_back();
     ext4::sync_all();
     cairn::sync_all();
     vfat::sync_all();

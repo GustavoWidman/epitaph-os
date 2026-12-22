@@ -137,7 +137,7 @@ impl Device {
         let body_len = len.checked_sub(OutHeader::SIZE).ok_or(Errno::EINVAL)?;
         let header = gathered(OutHeader::SIZE, gather)?;
         let header = OutHeader::read(&header).ok_or(Errno::EINVAL)?;
-        if header.unique == 0 {
+        if header.is_notification() {
             return Err(Errno::EINVAL);
         }
         match connection.change(|queue| queue.answer(*device, &header, len))? {
@@ -202,7 +202,15 @@ fn hand_over_request(
     call: &Call,
     sink: Sink<'_>,
 ) -> Result<usize> {
-    let handed = hand_over(&[header, &call.request.args, &call.body], sink);
+    let start = hand_over(&[header, &call.request.args], sink);
+    let handed = start.and_then(|mut len| {
+        let mut part = |part: &[u8]| {
+            len += hand_over(&[part], sink)?;
+            Ok(())
+        };
+        call.body.each(&mut part)?;
+        Ok(len)
+    });
     let Link {
         connection, device, ..
     } = link;

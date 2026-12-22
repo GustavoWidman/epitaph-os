@@ -46,7 +46,7 @@ use cgroup::{
 
 use super::with_tree;
 use crate::{
-    fs::caches,
+    fs::{caches, fuse},
     irq, log,
     mm::{
         self, frame, swap,
@@ -1026,6 +1026,7 @@ fn has_room(thread: &Thread) -> bool {
 #[inline(never)]
 fn before_fault(thread: &Thread) -> Ahead {
     let payer = thread.process().membership().payer();
+    let mut servers = None;
     loop {
         let number = payer.number.load(Ordering::Relaxed);
         if number == 0 {
@@ -1048,7 +1049,7 @@ fn before_fault(thread: &Thread) -> Ahead {
         let Some(full) = find(full) else {
             continue;
         };
-        match make_room(Short::Group(&full), 1, false) {
+        match make_room(Short::Group(&full), 1, false, &mut servers) {
             Room::Made => {}
             Room::Soon if rest(thread, SOON) => {}
             Room::Soon => return Ahead::Other,
@@ -1293,6 +1294,7 @@ pub(crate) fn turn_is_awaited() -> bool {
 fn relieve(thread: &Thread, short: Short, holds: Holds) -> Result<(), Errno> {
     let takes_turns = holds == Holds::Nothing && matches!(short, Short::Machine);
     let mut turn = None;
+    let mut servers = None;
     while short.excess(0) > 0 {
         if signal::ends(thread) {
             return Err(Errno::EINTR);
@@ -1301,7 +1303,7 @@ fn relieve(thread: &Thread, short: Short, holds: Holds) -> Result<(), Errno> {
             turn = sched::memory_stall(|| Turn::wait(thread));
             continue;
         }
-        match make_room(short, 0, false) {
+        match make_room(short, 0, false, &mut servers) {
             Room::Made => {}
             Room::Never => return Err(Errno::ENOMEM),
             Room::Soon if rest(thread, SOON) => {}
@@ -1329,7 +1331,7 @@ pub fn settle_later() -> bool {
             .chain(groups.map(Short::Group))
             .find(|short| short.excess(0) > 0);
         if let Some(full) = full {
-            make_room(full, 0, true);
+            make_room(full, 0, true, &mut None);
         }
         full.is_none() || !signal::is_ending(thread.process())
     })
@@ -1366,7 +1368,7 @@ fn settle_in_time(thread: &Thread) -> Result<(), Errno> {
             if time::now() >= until {
                 return Err(Errno::ENOMEM);
             }
-            match make_room(short, 0, true) {
+            match make_room(short, 0, true, &mut None) {
                 Room::Made => {}
                 Room::Never => return Err(Errno::ENOMEM),
                 Room::Soon => {
@@ -1377,6 +1379,16 @@ fn settle_in_time(thread: &Thread) -> Result<(), Errno> {
         }
         Ok(())
     })
+}
+
+/// How many pages the calling process may use, by the least limit of its group
+/// and those above it. `None` without a limit.
+pub fn least_limit() -> Option<u64> {
+    let limit = with_paying(|thread| {
+        let account = thread.process().membership().payer().account()?;
+        account.upward().map(|above| above.max()).min()
+    });
+    limit.flatten().filter(|&limit| limit != u64::MAX)
 }
 
 /// `ENOMEM` if the calling process may not use more memory, because its
@@ -1467,13 +1479,32 @@ enum Room {
 
 /// Makes room for `pages` more in `short`, which has too little memory:
 /// takes back what it has cached, or else ends a process. `busy` says that
-/// the caller may hold something that others wait for. The caller is
+/// the caller may hold something that others wait for, and `servers` is what
+/// [`may_come_back`] keeps for it from one call to the next. The caller is
 /// stalled on memory meanwhile.
-fn make_room(short: Short, pages: u64, busy: bool) -> Room {
-    sched::memory_stall(|| room_for(short, pages, busy))
+fn make_room(short: Short, pages: u64, busy: bool, servers: &mut Option<Instant>) -> Room {
+    sched::memory_stall(|| room_for(short, pages, busy, servers))
 }
 
-fn room_for(short: Short, pages: u64, busy: bool) -> Room {
+/// Whether memory of `short` may come free because a server takes pages of
+/// files. A server may be slow for good, so that counts only up to `until`,
+/// which the first look sets: each page that a server takes would begin a new
+/// [`NEED`]. For who would end a process next, and holds nothing.
+fn may_come_back(short: Short, until: &mut Option<Instant>) -> bool {
+    /// How long a group waits. Linux waits as long for what is being written.
+    const WITHIN: Duration = Duration::from_millis(100);
+    if !fuse::is_writing_of(short.account()) {
+        return false;
+    }
+    let (is_over, longest) = match short {
+        Short::Machine => (NEED.go_on(short.files()).1, Need::LONGEST),
+        Short::Group(_) => (false, WITHIN),
+    };
+    let now = time::now();
+    !is_over && now < *until.get_or_insert(now + longest)
+}
+
+fn room_for(short: Short, pages: u64, busy: bool, servers: &mut Option<Instant>) -> Room {
     let areas = swap::opened();
     short.empty_stocks();
     if short.excess(pages) == 0 {
@@ -1490,6 +1521,9 @@ fn room_for(short: Short, pages: u64, busy: bool) -> Room {
     choice.tell();
     if let Some(room) = room {
         return room;
+    }
+    if !busy && may_come_back(short, servers) {
+        return Room::Soon;
     }
     static ENDING: Mutex<()> = Mutex::new(());
     let _ending = ENDING.lock();
@@ -1620,7 +1654,8 @@ fn swap_first(short: Short) -> bool {
 }
 
 /// A time in which the machine is short of memory and has nothing left to
-/// give but pages of files that programs used a moment ago.
+/// give but pages of files that programs used a moment ago, or that a server
+/// is about to have.
 ///
 /// It keeps a part of those, as Linux's MGLRU does with `min_ttl_ms`, and ends
 /// a process if that leaves too little: the programs would only read them

@@ -6,11 +6,14 @@
 //! trusted, and nothing waits for it that cannot be killed.
 
 mod connection;
+mod data;
 mod device;
 mod names;
 mod node;
 mod open;
+mod read;
 mod worker;
+mod write;
 
 use alloc::{
     collections::BTreeMap,
@@ -21,30 +24,41 @@ use core::{
     iter,
     ops::Bound,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    time::Duration,
 };
 
 use ::fuse::{
     answer::{self, Attributes, Entry},
     options::Options,
-    proto::ROOT,
+    proto::{Opcode, ROOT},
     request::Request,
     MAGIC,
 };
 use abi::Errno;
-use buffer::Bytes;
 use cred::Cred;
-use vfs::{Dev, FileSystem, FsStats, InNameOf, Inode, NameLock, PollEvents, PAGE_SIZE};
+use vfs::{
+    Dev, FileSystem, FsStats, InNameOf, Inode, NameLock, PollEvents, WriteErrors, PAGE_SIZE,
+};
 
-pub use self::device::{Device, DEV};
 use self::{
-    connection::{Connection, Rules},
+    connection::{Body, Connection, Rules},
     device::Link,
     node::Node,
 };
+pub use self::{
+    data::{
+        dirty_pages, is_writing_of, reclaim, reclaim_of, sweep, unmap_of, write_back_of,
+        writeback_pages,
+    },
+    device::{Device, DEV},
+};
+use super::clock::Clocked;
 use crate::{
     block::{BlockDevice, BlockFile},
-    process,
+    process::{self, signal},
+    sched,
     sync::{Mutex, SpinLock},
+    time,
 };
 
 type Result<T> = core::result::Result<T, Errno>;
@@ -223,10 +237,20 @@ fn each_connection(mut visit: impl FnMut(&Arc<Connection>)) {
     connections(0).for_each(|(_, connection)| visit(&connection));
 }
 
+/// What the connections have for the clock of mapped pages.
+pub(super) fn clocked() -> impl Iterator<Item = Arc<dyn Clocked>> {
+    connections(0).map(|(_, connection)| connection as Arc<dyn Clocked>)
+}
+
 /// Lets go of every name that the kernel remembers of servers' files, and so
 /// of the files that nobody uses. Allocates nothing.
 pub fn forget_names() {
     each_connection(|connection| connection.forget_names());
+}
+
+/// Starts to write back what changed in every file. Waits for no server.
+pub fn write_back() {
+    each_connection(|connection| connection.write_back());
 }
 
 impl Shared {
@@ -238,12 +262,22 @@ impl Shared {
     /// The last mount is gone.
     fn shut_down(&self) {
         let connection = &self.connection;
+        // A process can be killed if that takes too long, and others that wait
+        // for a thread of the kernel cannot help it.
+        if let Some(thread) = sched::current().user() {
+            // What is not written yet is lost with the connection, so memory
+            // that the thread owes is no reason to stop.
+            while connection.sync() == Err(Errno::ENOMEM) {
+                let soon = time::now() + Duration::from_millis(10);
+                sched::sleep_until_woken(Some(soon), || signal::gives_up(thread));
+            }
+        }
         if self.is_block && connection.session_now().is_some() {
             // The server of a disk leaves it clean before the disk is free
             // for others.
             let then = |connection: &Arc<Connection>, _| connection.abort(false);
             let last = alloc::boxed::Box::new(then);
-            let sent = connection.send(Request::destroy(), Bytes::default(), false, Some(last));
+            let sent = connection.send(Request::destroy(), Body::default(), false, Some(last));
             if sent.is_ok() {
                 let _ = connection.wait_for_end();
             }
@@ -341,6 +375,21 @@ impl FileSystem for FuseFs {
             name_max: u64::from(stats.namelen),
             fsid: [0; 2],
         }))
+    }
+
+    fn sync(&self) -> Result<()> {
+        let connection = &self.shared.connection;
+        connection.sync()?;
+        // Only the server of a disk is told, as on Linux: any other could hold
+        // up who syncs for good.
+        if !self.shared.is_block || connection.lacks(Opcode::Syncfs) {
+            return Ok(());
+        }
+        connection.ask(Request::syncfs()).map(drop)
+    }
+
+    fn lost(&self) -> Option<&WriteErrors> {
+        Some(&self.shared.connection.lost)
     }
 
     /// The server hears whose request it is.
