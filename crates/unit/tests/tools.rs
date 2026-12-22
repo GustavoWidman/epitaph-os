@@ -2042,3 +2042,19 @@ fn utc_is_how_times_are_printed_and_not_how_they_are_given() {
         .print_on(&style, &entry, &identity(), 9, &mut out);
     assert_eq!(out, "Dec 15 04:55:28 box prog[42]: hello\n");
 }
+
+#[test]
+fn precise_outputs_have_the_microseconds() {
+    let mut entry = entry("web.service", 6, "hello");
+    entry.clock.realtime += 1234;
+    for (output, time) in [
+        ("short-precise", "Dec 15 04:55:28.001234"),
+        ("short-iso-precise", "2026-12-15T04:55:28.001234+00:00"),
+        ("short-unix", "1797310528.001234"),
+    ] {
+        let mut out = String::new();
+        let output = Output::parse(output).expect(output);
+        output.print(&entry, &identity(), 9, false, &mut out);
+        assert_eq!(out, format!("{time} box prog[42]: hello\n"));
+    }
+}

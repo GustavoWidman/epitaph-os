@@ -733,7 +733,10 @@ pub enum Output {
     #[default]
     Short,
     ShortFull,
+    ShortPrecise,
+    ShortUnix,
     ShortIso,
+    ShortIsoPrecise,
     ShortMonotonic,
     Cat,
     Json,
@@ -744,7 +747,10 @@ impl Output {
         Some(match text {
             "short" => Output::Short,
             "short-full" => Output::ShortFull,
+            "short-precise" => Output::ShortPrecise,
+            "short-unix" => Output::ShortUnix,
             "short-iso" => Output::ShortIso,
+            "short-iso-precise" => Output::ShortIsoPrecise,
             "short-monotonic" => Output::ShortMonotonic,
             "cat" => Output::Cat,
             "json" => Output::Json,
@@ -786,7 +792,7 @@ impl Output {
                 return;
             }
             Output::Json => return json(entry, identity, number, style.all, out),
-            Output::Short => {
+            Output::Short | Output::ShortPrecise => {
                 let at = local.reading((realtime / SEC) as i64);
                 let month = MONTHS[at.month as usize - 1];
                 let _ = write!(
@@ -794,6 +800,9 @@ impl Output {
                     "{month} {:02} {:02}:{:02}:{:02}",
                     at.day, at.hour, at.minute, at.second
                 );
+                if self == Output::ShortPrecise {
+                    let _ = write!(out, ".{:06}", realtime % SEC);
+                }
             }
             Output::ShortFull => {
                 let instant = (realtime / SEC) as i64;
@@ -813,7 +822,10 @@ impl Output {
                     local.at(instant).name
                 );
             }
-            Output::ShortIso => {
+            Output::ShortUnix => {
+                let _ = write!(out, "{}.{:06}", realtime / SEC, realtime % SEC);
+            }
+            Output::ShortIso | Output::ShortIsoPrecise => {
                 let instant = (realtime / SEC) as i64;
                 let at = local.reading(instant);
                 let offset = local.at(instant).offset;
@@ -821,16 +833,13 @@ impl Output {
                 let ahead = offset.unsigned_abs() / 60;
                 let _ = write!(
                     out,
-                    "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{sign}{:02}:{:02}",
-                    at.year,
-                    at.month,
-                    at.day,
-                    at.hour,
-                    at.minute,
-                    at.second,
-                    ahead / 60,
-                    ahead % 60
+                    "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+                    at.year, at.month, at.day, at.hour, at.minute, at.second,
                 );
+                if self == Output::ShortIsoPrecise {
+                    let _ = write!(out, ".{:06}", realtime % SEC);
+                }
+                let _ = write!(out, "{sign}{:02}:{:02}", ahead / 60, ahead % 60);
             }
             Output::ShortMonotonic => {
                 let monotonic = entry.clock.monotonic;
