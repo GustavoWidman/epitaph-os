@@ -546,12 +546,54 @@ impl Completion {
     }
 }
 
-/// The part of a page or a direct I/O buffer named by a segment.
-/// Segments can merge while the pages stay separate.
-struct Piece {
-    page: Option<Arc<Page>>,
-    start: usize,
-    len: usize,
+/// The memory of one segment for a disk that copies. Segments can merge
+/// while the pages stay separate.
+enum Piece {
+    /// A part of a page.
+    Page {
+        page: Arc<Page>,
+        start: usize,
+        len: usize,
+    },
+    /// A part of the direct I/O buffer that the batch was submitted with.
+    Buffer { start: usize, len: usize },
+    /// Memory that only its address is known of.
+    Raw(Segment),
+}
+
+impl Piece {
+    fn len(&self) -> usize {
+        match self {
+            Piece::Page { len, .. } | Piece::Buffer { len, .. } => *len,
+            Piece::Raw(segment) => segment.len as usize,
+        }
+    }
+}
+
+impl Segment {
+    /// Where the kernel finds the memory.
+    fn memory(&self) -> *mut u8 {
+        crate::mm::PhysAddr::new(self.phys).to_virt().as_ptr()
+    }
+
+    /// Copies `data` to the memory from its byte `at` on, for a request that
+    /// has yet to complete.
+    fn put(&self, at: usize, data: &[u8]) {
+        assert!(at <= self.len as usize && data.len() <= self.len as usize - at);
+        // SAFETY: the range is in the segment, whose memory is the disk's to
+        // write from when a read is submitted until it completes.
+        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), self.memory().add(at), data.len()) }
+    }
+
+    /// Copies from the memory, as [`Segment::put`] copies to it.
+    fn take(&self, at: usize, data: &mut [u8]) {
+        assert!(at <= self.len as usize && data.len() <= self.len as usize - at);
+        // SAFETY: as in `put`. A program may store to a page that is written
+        // out, and either the old or the new bytes go to the disk then.
+        unsafe {
+            core::ptr::copy_nonoverlapping(self.memory().add(at), data.as_mut_ptr(), data.len());
+        }
+    }
 }
 
 /// Requests gathered for one block device before they go to its driver.
@@ -603,43 +645,49 @@ impl<'a> Batch<'a> {
             len: len as u32,
         };
         self.push(op, sector, len as u64 / SECTOR_SIZE, Some(segment))?;
-        if self.device.disk.loop_device().is_some() {
-            self.pieces.push(Piece {
-                page: Some(page.clone()),
-                start,
-                len,
-            });
-        }
+        self.copied(|| Piece::Page {
+            page: page.clone(),
+            start,
+            len,
+        });
         Ok(())
     }
 
     /// Adds the part of a direct I/O buffer beginning at `pos`.
     fn buffer(&mut self, op: Op, sector: u64, segment: Segment, pos: usize) -> Result<(), Errno> {
-        match op {
-            Op::Read => self.read(sector, segment)?,
-            Op::Write => self.write(sector, segment)?,
-            _ => return Err(Errno::EINVAL),
-        }
+        let sectors = u64::from(segment.len) / SECTOR_SIZE;
+        self.push(op, sector, sectors, Some(segment))?;
+        self.copied(|| Piece::Buffer {
+            start: pos,
+            len: segment.len as usize,
+        });
+        Ok(())
+    }
+
+    /// Keeps the memory of the last segment for a disk that cannot do DMA.
+    fn copied(&mut self, piece: impl FnOnce() -> Piece) {
         if self.device.disk.loop_device().is_some() {
-            self.pieces.push(Piece {
-                page: None,
-                start: pos,
-                len: segment.len as usize,
-            });
+            self.pieces.push(piece());
         }
+    }
+
+    /// Adds a read or a write of `segment`, whose memory the caller keeps
+    /// until the batch is done.
+    fn raw(&mut self, op: Op, sector: u64, segment: Segment) -> Result<(), Errno> {
+        let sectors = u64::from(segment.len) / SECTOR_SIZE;
+        self.push(op, sector, sectors, Some(segment))?;
+        self.copied(|| Piece::Raw(segment));
         Ok(())
     }
 
     /// Adds a read of `segment` into memory from `sector` of the device.
     pub fn read(&mut self, sector: u64, segment: Segment) -> Result<(), Errno> {
-        let sectors = u64::from(segment.len) / SECTOR_SIZE;
-        self.push(Op::Read, sector, sectors, Some(segment))
+        self.raw(Op::Read, sector, segment)
     }
 
     /// Adds a write of `segment` to `sector` of the device.
     pub fn write(&mut self, sector: u64, segment: Segment) -> Result<(), Errno> {
-        let sectors = u64::from(segment.len) / SECTOR_SIZE;
-        self.push(Op::Write, sector, sectors, Some(segment))
+        self.raw(Op::Write, sector, segment)
     }
 
     /// Adds a request, merged into the last one when it continues it on the
