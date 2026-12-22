@@ -320,6 +320,9 @@ impl Socket {
         if self.listen.is_empty() {
             return Some("no Listen setting".to_string());
         }
+        if self.max_connections == 0 {
+            return Some("MaxConnections= allows none".to_string());
+        }
         if self.accept && self.defer != Defer::No {
             return Some("Accept=yes with DeferTrigger=".to_string());
         }
