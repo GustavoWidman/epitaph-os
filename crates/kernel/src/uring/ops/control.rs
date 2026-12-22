@@ -9,8 +9,7 @@ use abi::{uring::*, Errno};
 use super::{plain, Action, Context, Flow, How, Operation, Outcome};
 use crate::{
     epoll::Epoll,
-    process::current,
-    syscall::event,
+    syscall::{event, fs::opened},
     uring::{completion::Completion, resources::Place, Result, Ring, RingFile},
 };
 
@@ -141,10 +140,9 @@ pub(super) fn read(ring: &Arc<Ring>, op: Op, sqe: &Sqe) -> Result<Action> {
             let control = event::read_control(ring.abi, len, addr)?;
             let mut control = Some(control);
             plain(How::Here, move |_| {
-                let files = current().thread().files();
-                let me = files.get(fd)?;
+                let me = opened(fd)?;
+                let file = opened(off as i32)?;
                 let epoll = me.ops_as::<Epoll>().ok_or(Errno::EINVAL)?;
-                let file = files.get(off as i32)?;
                 let control = control.take().ok_or(Errno::EINVAL)?;
                 epoll.control(&me, off as i32, &file, control)?;
                 Ok(0)

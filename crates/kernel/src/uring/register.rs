@@ -27,7 +27,7 @@ use crate::{
     poll::BY_RING,
     process::{self, cred, current},
     sched,
-    syscall::between_steps,
+    syscall::{between_steps, fs::opened},
     uaccess,
 };
 
@@ -320,7 +320,7 @@ impl Ring {
                 -1 if tag != 0 => return Err(Errno::EINVAL),
                 -1 => None,
                 fd => {
-                    let file = process::file(fd)?;
+                    let file = opened(fd)?;
                     Some(self.registered(file, tag)?)
                 }
             })
@@ -387,7 +387,7 @@ impl Ring {
             let node = match fd {
                 -1 => None,
                 fd => {
-                    let file = process::file(fd)?;
+                    let file = opened(fd)?;
                     Some(self.registered(file, tag)?)
                 }
             };
@@ -419,7 +419,7 @@ impl Ring {
         as_many(count, |at| {
             let address = data.wrapping_add(u64::from(at) * 4);
             let fd: i32 = uaccess::read(address)?;
-            let file = process::file(fd)?;
+            let file = opened(fd)?;
             let node = self.registered(file, 0)?;
             let slot = self.files.lock().add(&node)?;
             uaccess::write(address, &slot).inspect_err(|_| {
