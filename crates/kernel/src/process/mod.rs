@@ -732,6 +732,14 @@ impl Process {
         PROCESSES.lock().insert(self.pid, Arc::downgrade(self));
     }
 
+    /// [`Process::publish`] for one that `maker` made, which
+    /// [`signal::Making`] keeps signals for up to here.
+    fn publish_made_by(self: &Arc<Self>, maker: &Thread) {
+        let mut processes = PROCESSES.lock();
+        processes.insert(self.pid, Arc::downgrade(self));
+        maker.process().pending.lock().published(maker.tid());
+    }
+
     pub fn pid(&self) -> Pid {
         self.pid
     }

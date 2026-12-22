@@ -165,6 +165,19 @@ pub struct Pending {
     closed: bool,
     /// What they say, but for one that is past the limit of its receiver.
     queue: VecDeque<Queued>,
+    /// The threads of the receiver that are making another process.
+    makers: Vec<Maker>,
+}
+
+/// A thread that is making a process, which a signal to all of a group cannot
+/// find yet.
+struct Maker {
+    tid: Pid,
+    /// The signals that came for the processes of the group, or for every
+    /// process, since the thread began.
+    relayed: u64,
+    /// The new process is in the table, and gets the next ones itself.
+    published: bool,
 }
 
 struct Queued {
@@ -227,7 +240,30 @@ impl Pending {
             return Ok(Fate::Ignored);
         }
         self.add(Queued::new(message, receiver))?;
+        self.relay(&message);
         Ok(Fate::Queued)
+    }
+
+    /// Keeps a signal to several processes for those that threads of this one
+    /// are making.
+    fn relay(&mut self, message: &Message) {
+        let signal = bit(message.signal());
+        let undone = match signal {
+            _ if !message.wide => return,
+            _ if signal & STOP_SIGNALS != 0 => bit(Signal::SIGCONT),
+            _ if signal == bit(Signal::SIGCONT) => STOP_SIGNALS,
+            _ => 0,
+        };
+        for maker in self.makers.iter_mut().filter(|maker| !maker.published) {
+            maker.relayed = maker.relayed & !undone | signal;
+        }
+    }
+
+    /// The process that thread `tid` makes is in the table from here on.
+    pub(super) fn published(&mut self, tid: Pid) {
+        if let Some(maker) = self.makers.iter_mut().find(|maker| maker.tid == tid) {
+            maker.published = true;
+        }
     }
 
     /// Adds a signal; a standard one already pending absorbs it. That of a
@@ -310,6 +346,69 @@ impl Pending {
     }
 }
 
+/// The calling thread makes a process. A signal to all processes of its group
+/// comes to the thread before it begins, or to the new process as well.
+///
+/// Whoever sends one goes over the table of processes under its lock, and the
+/// new process enters the table under the same lock. So it is there for a
+/// sender that comes after, and one that came before has left the signal with
+/// this process, along with its own.
+pub(super) struct Making<'a> {
+    thread: &'a Thread,
+}
+
+impl Making<'_> {
+    /// Begins, unless the thread has a signal to take first. The call starts
+    /// again after that.
+    pub fn begin(thread: &Thread) -> Result<Making<'_>, Errno> {
+        {
+            let mut pending = thread.process().pending.lock();
+            (pending.makers.try_reserve(1)).map_err(|_| Errno::ENOMEM)?;
+            pending.makers.push(Maker {
+                tid: thread.tid(),
+                relayed: 0,
+                published: false,
+            });
+        }
+        let making = Making { thread };
+        match has_arrived() {
+            true => Err(interrupted(Restart::Always)),
+            false => Ok(making),
+        }
+    }
+
+    /// Sends the signals that came meanwhile to `process`, which is made. As
+    /// on Linux, they do not say who sent them.
+    pub fn finish(self, process: &Arc<Process>) {
+        let mut left = self.end();
+        while left != 0 {
+            let signal = Signal(left.trailing_zeros() + 1);
+            left &= left - 1;
+            // Whoever sent one that cannot be blocked could reach the
+            // process, be it the first of its namespace or not.
+            let code = match UNBLOCKABLE & bit(signal) {
+                0 => SI_USER,
+                _ => SI_KERNEL,
+            };
+            let _ = send_process(process, info(signal, code));
+        }
+    }
+
+    /// Nothing is kept for the thread any more. Returns what was.
+    fn end(&self) -> u64 {
+        let makers = &mut self.thread.process().pending.lock().makers;
+        let ours = |maker: &Maker| maker.tid == self.thread.tid();
+        let place = makers.iter().position(ours);
+        place.map_or(0, |place| makers.swap_remove(place).relayed)
+    }
+}
+
+impl Drop for Making<'_> {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
 fn signal_of(info: &Siginfo) -> Signal {
     Signal(info.si_signo as u32)
 }
@@ -369,6 +468,8 @@ pub struct Message {
     claimed: bool,
     /// Which one it is of the timer that sent it.
     shot: Option<Shot>,
+    /// It goes to a process as one of several.
+    wide: bool,
 }
 
 impl From<Siginfo> for Message {
@@ -377,6 +478,7 @@ impl From<Siginfo> for Message {
             info,
             claimed: false,
             shot: None,
+            wide: false,
         }
     }
 }
@@ -394,7 +496,13 @@ impl Message {
             info,
             claimed: true,
             shot: None,
+            wide: false,
         }
+    }
+
+    /// The signal for one of several processes.
+    fn to_several(self) -> Message {
+        Message { wide: true, ..self }
     }
 
     fn signal(&self) -> Signal {
@@ -532,6 +640,7 @@ pub fn send_thread(task: &Arc<Task>, message: impl Into<Message>) -> Result<(), 
 /// there until its parent reaps it, and takes a signal without effect.
 pub fn send_group(pgid: Pid, message: Option<Message>, check: bool) -> Result<(), Errno> {
     let signal = message.map_or(Signal(0), |message| message.signal());
+    let message = message.map(Message::to_several);
     let (mut found, mut sent, mut result) = (false, false, Ok(()));
     super::for_each(|process| {
         if process.group().pgid != pgid {
@@ -559,6 +668,7 @@ pub fn send_group(pgid: Pid, message: Option<Message>, check: bool) -> Result<()
 pub fn send_all(message: Option<Message>) -> Result<(), Errno> {
     let current = current();
     let caller = current.process();
+    let message = message.map(Message::to_several);
     let mut others = false;
     super::for_each(|process| {
         if process.identity().shown(caller.pid_ns()) > pids::REAPER && process.pid() != caller.pid()
@@ -665,11 +775,13 @@ fn generate(
     let traced = {
         let mut state = process.state.lock();
         if matches!(state.life, Life::Exiting(_) | Life::Zombie(_)) {
-            if let (Signal::SIGKILL, Some(dump)) = (signal, &mut state.dump) {
-                dump.kill();
-                drop(state);
+            let dump = state.dump.as_mut().filter(|_| signal == Signal::SIGKILL);
+            let cut_short = dump.map(|dump| dump.kill()).is_some();
+            drop(state);
+            if cut_short {
                 wake_all(process);
             }
+            process.pending.lock().relay(&message);
             return Ok(Fate::Ignored);
         }
         if signal == Signal::SIGKILL {
@@ -680,6 +792,7 @@ fn generate(
             drop(state);
             process.resumed.wake_all();
             wake_all(process);
+            process.pending.lock().relay(&message);
             return Ok(Fate::Ignored);
         }
         if signal == Signal::SIGCONT {
