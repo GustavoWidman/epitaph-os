@@ -85,6 +85,8 @@ pub enum Stat {
     /// Handshakes a listener with a full queue did not take.
     ListenOverflows,
     ListenDrops,
+    /// Those it reset instead.
+    EmbryonicResets,
     RequestQueueFull,
     Timeout,
     SynRetransmit,

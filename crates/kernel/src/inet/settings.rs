@@ -30,6 +30,9 @@ pub struct Settings {
     pub hash_policy6: AtomicI32,
     /// `ip_default_ttl`.
     pub ttl: AtomicI32,
+    /// `tcp_abort_on_overflow`: not 0 to reset a connection that finds the
+    /// accept queue full, instead of having it try again.
+    pub tcp_abort_on_overflow: AtomicI32,
     /// `tcp_migrate_req`: 1 to migrate queued and half-open connections of a
     /// closed or shut down `SO_REUSEPORT` listener to another in its group.
     pub tcp_migrate_req: AtomicI32,
@@ -55,6 +58,7 @@ impl Default for Settings {
             hash_policy: AtomicI32::new(0),
             hash_policy6: AtomicI32::new(0),
             ttl: AtomicI32::new(super::DEFAULT_TTL.into()),
+            tcp_abort_on_overflow: AtomicI32::new(0),
             tcp_migrate_req: AtomicI32::new(0),
             ping_groups: AtomicU64::new(1),
         }

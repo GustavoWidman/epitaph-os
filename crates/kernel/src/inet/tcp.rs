@@ -226,6 +226,8 @@ impl Options {
 // also after `close()` dropped the listener.
 /// The listener takes connections.
 const LISTENING: u8 = 0;
+/// The listener has as many connections for `accept` as it may.
+const FULL: u8 = 3;
 /// The listener stopped, and its connections end with it.
 const STOPPED_NO_MIGRATE: u8 = 1;
 /// The listener stopped, and its connections go to another of its group.
@@ -237,9 +239,50 @@ struct Listen {
     queue: VecDeque<Arc<TcpSocket>>,
     /// Connections still in their handshake.
     half_open: usize,
-    /// Transitions from [`LISTENING`] when the listener closes or shuts down.
+    /// [`LISTENING`] or [`FULL`] until the listener closes or shuts down.
     gate: Arc<AtomicU8>,
 }
+
+impl Listen {
+    fn new(backlog: usize) -> Listen {
+        Listen {
+            backlog,
+            queue: VecDeque::new(),
+            half_open: 0,
+            gate: Arc::new(AtomicU8::new(LISTENING)),
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.queue.len() > self.backlog
+    }
+
+    /// Lets the connections in their handshake know whether there is room.
+    fn tell(&self) {
+        let status = if self.is_full() { FULL } else { LISTENING };
+        self.gate.store(status, Ordering::Release);
+    }
+
+    fn limit(&mut self, backlog: usize) {
+        self.backlog = backlog;
+        self.tell();
+    }
+
+    fn push(&mut self, child: Arc<TcpSocket>) {
+        self.queue.push_back(child);
+        self.tell();
+    }
+
+    fn pop(&mut self) -> Option<Arc<TcpSocket>> {
+        let child = self.queue.pop_front();
+        self.tell();
+        child
+    }
+}
+
+/// How often a deferred connection finds the accept queue full before it ends:
+/// as often as a SYN-ACK is sent again.
+const MAX_DEFERRALS: u8 = 5;
 
 /// The listener of a connection not yet in an accept queue.
 struct Parent {
@@ -247,6 +290,16 @@ struct Parent {
     gate: Arc<AtomicU8>,
     /// The listener's `SO_REUSEPORT` group, if any.
     group: Option<ReuseportGroup>,
+}
+
+impl Parent {
+    fn status(&self) -> u8 {
+        self.gate.load(Ordering::Acquire)
+    }
+
+    fn listens(&self) -> bool {
+        matches!(self.status(), LISTENING | FULL)
+    }
 }
 
 /// Discards packets when dropping a half-open connection silently.
@@ -288,6 +341,8 @@ struct State {
     timer: Option<TimerKey>,
     /// A passive open waiting for its first data before it goes to accept.
     defer_until: Option<net::Instant>,
+    /// How often it waited long enough and found the accept queue full.
+    deferrals: u8,
     /// The open file owns the notice and its choice of signal recipient.
     notice: Weak<Notice>,
     /// The listener of a connection not accepted yet.
@@ -346,7 +401,35 @@ impl State {
     /// know them.
     fn tell_pair(&self) {
         if let Some(pair) = &self.pair {
-            pair.changed(self.room(), self.filter.is_set());
+            pair.changed(self.room(), self.wants_segments());
+        }
+    }
+
+    /// Whether the other end of a pair may not give its bytes directly. In the
+    /// handshake it may not, as a full accept queue can still refuse them.
+    fn wants_segments(&self) -> bool {
+        let is_open = matches!(&self.phase, Phase::Connected(connection)
+            if connection.state() != TcpState::SynReceived);
+        self.filter.is_set() || !is_open
+    }
+
+    /// Whether the connection would go to an accept queue that is full.
+    fn is_refused(&self) -> bool {
+        self.parent
+            .as_ref()
+            .is_some_and(|parent| parent.status() == FULL)
+    }
+
+    /// Whether `segment` makes the connection one for `accept`.
+    fn is_opened_by(&self, segment: &Segment) -> bool {
+        match (&self.phase, self.defer_until) {
+            (Phase::Connected(_), Some(until)) => {
+                let flags = segment.header.flags;
+                let is_handshake = flags.has(Flags::SYN) || flags.has(Flags::RST);
+                !is_handshake && (!segment.is_empty() || now() >= until)
+            }
+            (Phase::Connected(connection), None) => connection.is_opened_by(segment),
+            _ => false,
         }
     }
 
@@ -509,6 +592,7 @@ impl TcpSocket {
                 no_space: false,
                 timer: None,
                 defer_until: None,
+                deferrals: 0,
                 notice: Weak::new(),
                 parent: None,
                 released: false,
@@ -555,7 +639,7 @@ impl TcpSocket {
             group: &state.group,
             head: &self.head,
             room: state.room(),
-            wants_segments: state.filter.is_set(),
+            wants_segments: state.wants_segments(),
         }
     }
 
@@ -692,7 +776,7 @@ impl TcpSocket {
         let mut state = self.state.lock();
         match &mut state.phase {
             Phase::Listening(listen) => {
-                listen.backlog = backlog;
+                listen.limit(backlog);
                 return Ok(());
             }
             Phase::Connected(_) => return Err(Errno::EINVAL),
@@ -709,12 +793,7 @@ impl TcpSocket {
             entry.listening = true;
             entry.reuseport = reuseport;
         })?;
-        state.phase = Phase::Listening(Listen {
-            backlog,
-            queue: VecDeque::new(),
-            half_open: 0,
-            gate: Arc::new(AtomicU8::new(LISTENING)),
-        });
+        state.phase = Phase::Listening(Listen::new(backlog));
         Ok(())
     }
 
@@ -868,7 +947,7 @@ impl TcpSocket {
             let Phase::Listening(listen) = &mut state.phase else {
                 return Some(Err(Errno::EINVAL));
             };
-            listen.queue.pop_front().map(Ok)
+            listen.pop().map(Ok)
         };
         let child = match take() {
             Some(result) => result?,
@@ -1821,6 +1900,9 @@ impl TcpSocket {
             if state.local_path.is_some() && state.pair.is_none() {
                 self.join(state);
             }
+            if state.parent.is_some() {
+                state.tell_pair();
+            }
             if state.parent.is_some()
                 && state.options.defer_accept != 0
                 && !events.has(Events::READABLE)
@@ -1894,14 +1976,14 @@ impl TcpSocket {
         }
         if let Some(parent) = after.to_parent {
             let mut child = Some(self.this());
-            if parent.gate.load(Ordering::Acquire) == LISTENING {
+            if parent.listens() {
                 if let Some(listener) = parent.listener.upgrade() {
                     child = listener.enqueue(&parent.gate, child.unwrap());
                 }
             }
             if let Some(child) = child {
                 let mut migrated = false;
-                if parent.gate.load(Ordering::Acquire) == STOPPED_MIGRATE {
+                if parent.status() == STOPPED_MIGRATE {
                     let target = parent
                         .group
                         .filter(|_| self.net.inet.settings.migrate_req())
@@ -1988,7 +2070,7 @@ impl TcpSocket {
             match &mut state.phase {
                 Phase::Listening(listen) if Arc::ptr_eq(&listen.gate, gate) => {
                     listen.half_open = listen.half_open.saturating_sub(1);
-                    listen.queue.push_back(child.clone());
+                    listen.push(child.clone());
                     true
                 }
                 _ => false,
@@ -2011,13 +2093,13 @@ impl TcpSocket {
             let mut state = self.state.lock();
             match &mut state.phase {
                 Phase::Listening(listen) => {
-                    if check_backlog && listen.queue.len() > listen.backlog {
+                    if check_backlog && listen.is_full() {
                         let stats = &self.net.inet.stats;
                         stats.count(false, Stat::ListenOverflows);
                         stats.count(false, Stat::ListenDrops);
                         false
                     } else {
-                        listen.queue.push_back(child);
+                        listen.push(child);
                         true
                     }
                 }
@@ -2047,10 +2129,10 @@ impl TcpSocket {
             let Some(parent) = &state.parent else {
                 return true;
             };
-            let status = parent.gate.load(Ordering::Acquire);
-            if status == LISTENING {
+            if parent.listens() {
                 return true;
             }
+            let status = parent.status();
             if status != STOPPED_MIGRATE || !self.net.inet.settings.migrate_req() {
                 if status == STOPPED_MIGRATE && parent.group.is_some() {
                     self.net.inet.stats.count(false, Stat::TcpMigrateReqFailure);
@@ -2203,12 +2285,59 @@ impl TcpSocket {
                 let data = keep.saturating_sub(segment.header.header_len);
                 segment.payload.truncate(data);
             }
-            let events = connection.input(now(), segment, &mut out.from(sender));
-            self.arm(&mut state);
-            self.after(&mut state, events)
+            if state.is_refused() && state.is_opened_by(segment) {
+                // What is dropped comes again, with the data that it had.
+                self.refuse(&mut state, out)
+            } else {
+                let Phase::Connected(connection) = &mut state.phase else {
+                    return false;
+                };
+                let events = connection.input(now(), segment, &mut out.from(sender));
+                self.arm(&mut state);
+                self.after(&mut state, events)
+            }
         };
         self.finish(after);
         true
+    }
+
+    /// Does not hand the connection to a listener with a full accept queue:
+    /// it stays as it is, or is reset if `tcp_abort_on_overflow` says so.
+    fn refuse(&self, state: &mut State, out: &mut Queue) -> After {
+        let inet = &self.net.inet;
+        inet.stats.count(false, Stat::ListenOverflows);
+        inet.stats.count(false, Stat::ListenDrops);
+        if inet.settings.tcp_abort_on_overflow.load(Ordering::Relaxed) == 0 {
+            return After::default();
+        }
+        inet.stats.count(false, Stat::EmbryonicResets);
+        let sender = state.sender();
+        self.end(state, &mut out.from(sender))
+    }
+
+    /// Ends a connection that no program has had, and tells `out`.
+    fn end(&self, state: &mut State, out: &mut impl tcp::Output) -> After {
+        let events = match &mut state.phase {
+            Phase::Connected(connection) => connection.abort(out),
+            _ => Events::NONE,
+        };
+        self.after(state, events | Events::CLOSED)
+    }
+
+    /// The connection waited for data as long as it had to, and the accept
+    /// queue is full: waits on, twice as long each time, until it gives up.
+    fn defer_again(&self, state: &mut State, out: &mut Queue) -> After {
+        let after = self.refuse(state, out);
+        if state.parent.is_none() {
+            return after;
+        }
+        if state.deferrals == MAX_DEFERRALS {
+            return self.end(state, &mut DropOutput);
+        }
+        state.defer_until = Some(now() + Duration::from_secs(1 << state.deferrals));
+        state.deferrals += 1;
+        self.arm(state);
+        after
     }
 
     /// A SYN for this listener: a new connection, unless the queues are
@@ -2232,7 +2361,7 @@ impl TcpSocket {
             let Phase::Listening(listen) = &mut state.phase else {
                 return;
             };
-            if listen.queue.len() > listen.backlog || listen.half_open >= MAX_HALF_OPEN {
+            if listen.is_full() || listen.half_open >= MAX_HALF_OPEN {
                 let stats = &self.net.inet.stats;
                 if listen.half_open >= MAX_HALF_OPEN {
                     stats.count(false, Stat::RequestQueueFull);
@@ -2541,7 +2670,7 @@ impl Expiry for TcpSocket {
             let mut state = self.look();
             let stopped = |state: &State| {
                 let parent = state.parent.as_ref();
-                parent.is_some_and(|parent| parent.gate.load(Ordering::Acquire) != LISTENING)
+                parent.is_some_and(|parent| !parent.listens())
             };
             if stopped(&state) {
                 drop(state);
@@ -2558,9 +2687,14 @@ impl Expiry for TcpSocket {
                 return;
             };
             let events = connection.on_timer(now(), &mut out.from(sender));
-            let after = self.after(&mut state, events);
-            self.arm(&mut state);
-            after
+            let waited = state.defer_until.is_some_and(|until| now() >= until);
+            if waited && state.is_refused() && !events.has(Events::CLOSED) {
+                self.defer_again(&mut state, &mut out)
+            } else {
+                let after = self.after(&mut state, events);
+                self.arm(&mut state);
+                after
+            }
         };
         out.flush();
         self.finish(after);
