@@ -144,6 +144,10 @@ impl Inode for Node {
         }
     }
 
+    fn will_name(&self, name: &[u8]) {
+        self.say(format!("name {}", String::from_utf8_lossy(name)));
+    }
+
     fn create_open(&self, _: &[u8], made: NewNode<'_>, _: OpenFlags) -> Result<Created> {
         self.say(format!("create {:o}", made.perm));
         let inode = node(&self.log, FileType::Regular, None);
@@ -376,6 +380,31 @@ fn the_end_is_asked_for_and_other_places_are_not() {
     assert_eq!(file.seek(5, Whence::Set), Ok(5));
     assert_eq!(file.path().unwrap().metadata().size, 0);
     assert_eq!(file.seek(0, Whence::End), Ok(100));
+}
+
+/// What is remembered of a name does not do for a call that fails if it is
+/// there, or that puts another file in its place.
+#[test]
+fn who_makes_a_name_says_so_first() {
+    let (world, log) = world();
+    let named = |log: &Log| -> Vec<String> {
+        let all = said(log).into_iter();
+        all.filter(|what| what.starts_with("name")).collect()
+    };
+    let taken = Err(Errno::EEXIST);
+    assert_eq!(world.mkdir("/far/file"), taken);
+    assert_eq!(world.symlink("to", "/far/file"), taken);
+    assert_eq!(world.link("/far/file", "/far/file"), taken);
+    let exclusive = RDWR | CREAT | OpenFlags::O_EXCL;
+    assert_eq!(
+        world.open("/far/file", exclusive, 0o600),
+        Err(Errno::EEXIST)
+    );
+    assert_eq!(named(&log), ["name file"; 4]);
+    world.rename("/far/file", "/far/other", 0).unwrap_err();
+    assert_eq!(named(&log), ["name other"]);
+    world.open("/far/file", RDWR | CREAT, 0o600).unwrap();
+    assert_eq!(named(&log), Vec::<String>::new());
 }
 
 #[test]
