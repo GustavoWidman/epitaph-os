@@ -7,8 +7,13 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-/// The failed writes of one file. The low bit says whether anyone was told
-/// of the last, the others count: failures nobody was told of are one.
+use abi::Errno;
+
+use crate::Result;
+
+/// The failed writes of one file. The low bits are the error of the last, the
+/// one above says whether anyone was told of it, and the others count:
+/// failures nobody was told of are one.
 #[derive(Default)]
 pub struct WriteErrors(AtomicU32);
 
@@ -17,15 +22,20 @@ pub struct WriteErrors(AtomicU32);
 #[derive(Default)]
 pub struct Told(AtomicU32);
 
-const TOLD: u32 = 1;
+const ERROR: u32 = TOLD - 1;
+const TOLD: u32 = 1 << 12;
+const ONE: u32 = TOLD << 1;
 
 impl WriteErrors {
-    /// Data of the file was lost.
-    pub fn record(&self) {
-        let next = |last: u32| match last {
-            0 => Some(2),
-            last if last & TOLD != 0 => Some(last.wrapping_add(1).max(2)),
-            _ => None,
+    /// Data of the file was lost, for the reason `err`.
+    pub fn record(&self, err: Errno) {
+        let next = |last: u32| {
+            let count = last & !(ERROR | TOLD);
+            let count = match last & TOLD {
+                0 => count,
+                _ => count.wrapping_add(ONE),
+            };
+            Some(count | err as u32)
         };
         let _ = self.0.try_update(Ordering::AcqRel, Ordering::Acquire, next);
     }
@@ -39,13 +49,14 @@ impl WriteErrors {
         }))
     }
 
-    /// Whether data was lost that `told` has not heard of. Now it has.
-    pub fn tell(&self, told: &Told) -> bool {
+    /// The error of data that was lost and that `told` has not heard of. Now
+    /// it has.
+    pub fn tell(&self, told: &Told) -> Result<()> {
         loop {
             let heard = told.0.load(Ordering::Acquire);
             let last = self.0.load(Ordering::Acquire);
             if last == 0 || last == heard {
-                return false;
+                return Ok(());
             }
             let seen = last | TOLD;
             // Another failure may be there by now, which stays untold.
@@ -53,13 +64,13 @@ impl WriteErrors {
                 .0
                 .compare_exchange(last, seen, Ordering::AcqRel, Ordering::Acquire);
             if heard == seen {
-                return false;
+                return Ok(());
             }
             let swapped = told
                 .0
                 .compare_exchange(heard, seen, Ordering::AcqRel, Ordering::Acquire);
             if swapped.is_ok() {
-                return true;
+                return Err(Errno::from_raw((last & ERROR) as u16).unwrap_or(Errno::EIO));
             }
         }
     }

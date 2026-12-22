@@ -1474,10 +1474,7 @@ impl OpenFile {
         let filesystem = path.filesystem();
         let synced = filesystem.sync();
         let lost = filesystem.lost();
-        match lost.is_some_and(|lost| lost.tell(&self.filesystem_told)) {
-            true => synced.and(Err(Errno::EIO)),
-            false => synced,
-        }
+        synced.and(lost.map_or(Ok(()), |lost| lost.tell(&self.filesystem_told)))
     }
 
     /// Makes a write durable before it returns when its flags ask.
