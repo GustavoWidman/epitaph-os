@@ -50,6 +50,7 @@ pub(super) const TESTS: &[Test] = &[
     ("reads_beside_a_checkpoint", reads_beside_a_checkpoint),
     ("leaves_beside_others", leaves_beside_others),
     ("leaves_that_go", leaves_that_go),
+    ("changes_beside_a_checkpoint", changes_beside_a_checkpoint),
     ("failed_write", failed_write),
     ("lost_growth", lost_growth),
     ("refused_cuts", refused_cuts),
@@ -1357,6 +1358,77 @@ fn leaves_that_go() -> TestResult {
         check(data == [byte; SIZE], "a file differs after a power cut")?;
     }
     Ok(())
+}
+
+/// Changes that make a volume need a checkpoint do not wait for it: while the
+/// disk takes no data for its place, more of them come.
+fn changes_beside_a_checkpoint() -> TestResult {
+    const PAGES: usize = 1536;
+    // The log would be full before that.
+    const MOST_CHANGES: u32 = 40_000;
+    let value = |count: u32| pattern(count, 3000);
+    let (fs, disk) = mount(empty()?)?;
+    let root = fs.root();
+    let mut data = vec![0x3e; PAGES * PAGE_SIZE];
+    let db = file(&root, b"db", &data)?;
+    fs.sync().map_err(|_| "sync failed")?;
+    for index in (0..PAGES).step_by(2) {
+        let at = index * PAGE_SIZE;
+        let page = pattern(index as u32, PAGE_SIZE);
+        db.write_at(WriteAt::Offset(at as u64), &page)
+            .map_err(|_| "a page was not written")?;
+        data[at..at + PAGE_SIZE].copy_from_slice(&page);
+    }
+    fs.sync().map_err(|_| "sync of the overwrites failed")?;
+
+    disk.holds_writes.store(true, Ordering::Relaxed);
+    let last = Arc::new(AtomicUsize::new(0));
+    let join = Join::new();
+    let (theirs, count, file) = (disk.clone(), last.clone(), db.clone());
+    join.spawn(move || {
+        let set = |count| {
+            file.setxattr(b"user.count", &value(count), 0)
+                .map_err(|_| "an attribute was not set")
+        };
+        let mut changes = 0;
+        while theirs.held.lock().is_empty() && changes < MOST_CHANGES {
+            changes += 1;
+            set(changes)?;
+            // As a program does when it returns from a call.
+            sched::yield_now();
+        }
+        for _ in 0..100 {
+            changes += 1;
+            set(changes)?;
+        }
+        count.store(changes as usize, Ordering::Release);
+        Ok(())
+    })?;
+    let is_sending = waits_for(|| !disk.held.lock().is_empty());
+    let is_over = waits_for(|| last.load(Ordering::Acquire) != 0);
+    let is_held = !disk.held.lock().is_empty();
+    disk.holds_writes.store(false, Ordering::Relaxed);
+    let is_saved = waits_for(|| {
+        disk.release();
+        last.load(Ordering::Acquire) != 0 && fs.sync().is_ok()
+    });
+    join.wait(1)?;
+    check(is_sending && is_held, "no write of a checkpoint waited")?;
+    check(is_over, "a change waited for a checkpoint")?;
+    check(is_saved, "sync failed after the checkpoint")?;
+    let mut volume = open(disk.durable.lock().clone())?;
+    check(
+        contents(&mut volume, &[b"db"])? == data,
+        "a file differs after a checkpoint in parts",
+    )?;
+    let id = db.metadata().ino;
+    let last = last.load(Ordering::Acquire) as u32;
+    check(
+        volume
+            .look(|volume| Ok(volume.attribute(id, b"user.count")? == value(last)))
+            .is_ok_and(|is_last| is_last),
+        "the last change is not there",
+    )
 }
 
 /// Files with less than a block go into the tree, where the last of them
