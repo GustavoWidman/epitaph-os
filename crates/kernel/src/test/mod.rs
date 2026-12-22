@@ -19,7 +19,7 @@ pub(crate) mod net;
 mod process;
 mod random;
 mod root;
-mod sched;
+pub(crate) mod sched;
 mod smp;
 mod storage;
 mod text;

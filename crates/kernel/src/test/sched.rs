@@ -7,6 +7,7 @@ use core::{
 
 use ::sched::{Policy, Scheduling};
 use cgroup::cpu::{Limit, Settings};
+use spin::Once;
 
 use super::{check, Test, TestResult};
 use crate::{
@@ -19,7 +20,7 @@ use crate::{
         Group, Place, Sample, Split, Task, WaitQueue,
     },
     sync::IrqSpinLock,
-    time,
+    time::{self, Instant},
 };
 
 const PING_PONG_ROUNDS: u64 = 1000;
@@ -61,10 +62,14 @@ impl Join {
         let join = self.clone();
         sched::spawn_on("ktest", cpus, move || {
             let result = body();
-            join.results.lock().push(result);
-            join.finished.wake_all();
+            join.end(result);
         })
         .map_err(|_| "cannot spawn a thread")
+    }
+
+    fn end(&self, result: TestResult) {
+        self.results.lock().push(result);
+        self.finished.wake_all();
     }
 
     pub(super) fn wait(&self, threads: usize) -> TestResult {
@@ -72,6 +77,63 @@ impl Join {
             let results = self.results.lock();
             (results.len() == threads).then(|| results.iter().copied().collect::<TestResult>())
         })
+    }
+}
+
+/// How long a thread that always has work may keep its CPU from another:
+/// many slices, as the machine of the test may stand still for a while.
+const HOGGED: Duration = Duration::from_secs(1);
+
+/// Work without an end for a thread of the kernel, until another thread of
+/// the same CPU ran.
+pub(crate) struct Hog {
+    join: Arc<Join>,
+    end: Once<Instant>,
+    ran: Arc<AtomicBool>,
+}
+
+impl Hog {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            join: Join::new(),
+            end: Once::new(),
+            ran: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    /// Does one piece of the work and says whether there is more. The
+    /// calling thread stays on its CPU from the first piece to the last.
+    pub(crate) fn work(&self) -> bool {
+        let end = *self.end.call_once(|| self.start());
+        let ran = self.ran.load(Ordering::Acquire);
+        if !ran && time::now() < end {
+            return true;
+        }
+        sched::set_affinity(&sched::current(), CpuSet::ALL);
+        let result = check(ran, "a thread that always has work kept its CPU");
+        self.join.end(result);
+        false
+    }
+
+    /// Queues the other thread behind the caller, and returns when it must
+    /// have run.
+    fn start(&self) -> Instant {
+        let here = CpuSet(1 << percpu::this().id);
+        sched::set_affinity(&sched::current(), here);
+        let ran = self.ran.clone();
+        let other = self.join.spawn_on(here, move || {
+            ran.store(true, Ordering::Release);
+            Ok(())
+        });
+        if let Err(why) = other {
+            self.join.end(Err(why));
+        }
+        time::now() + HOGGED
+    }
+
+    /// Waits for the end of the work and of the other thread.
+    pub(crate) fn wait(&self) -> TestResult {
+        self.join.wait(2)
     }
 }
 

@@ -27,6 +27,7 @@ pub(crate) const TESTS: &[Test] = &[
     ("dropped_report", dropped_report),
     ("stuck_disk", stuck_disk),
     ("unready_slot", unready_slot),
+    ("busy_stream", super::super::stream::busy),
 ];
 
 const OPERATIONAL: usize = 0x40;

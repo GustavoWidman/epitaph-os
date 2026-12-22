@@ -185,3 +185,20 @@ impl<T> Drop for Stream<'_, T> {
         }
     }
 }
+
+/// The owner of a stream that has an answer ready at every look lets the
+/// other threads of its CPU run.
+#[cfg(feature = "ktest")]
+pub(super) fn busy() -> crate::test::TestResult {
+    let hog = crate::test::sched::Hog::new();
+    let owner = hog.clone();
+    let answers = move || {
+        let signal = Signal::new();
+        while owner.work() {
+            signal.notify();
+            signal.wait(None);
+        }
+    };
+    sched::spawn("busy-stream", answers).map_err(|_| "cannot spawn a thread")?;
+    hog.wait()
+}
