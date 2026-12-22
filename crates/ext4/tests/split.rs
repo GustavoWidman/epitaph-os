@@ -166,3 +166,33 @@ fn a_directory_filled_to_its_limit_keeps_every_name() {
     assert_found(&rig, dir);
     rig.finish();
 }
+
+/// Without checksums a leaf that lost all its names looks like an index
+/// block, but the index says which it is.
+#[test]
+fn emptied_leaves_take_names_again() {
+    let old = "none,has_journal,ext_attr,dir_index,filetype,extent,sparse_super";
+    let new = format!("none,{}", rw::EXT4);
+    for (features, block_size) in [(old, "1024"), (old, "4096"), (&new, "1024"), (&new, "4096")] {
+        let args = ["-b", block_size, "-N", "4000", "-O", features];
+        let mut rig = Rig::mount(rw::mkfs(32 * MIB, &args));
+        let dir = rig.create(ROOT, b"dir", NodeKind::Directory).unwrap();
+        for _ in 0..2 {
+            let names: Vec<_> = (0..1000).map(|i| format!("name-{i:0>40}")).collect();
+            for name in &names {
+                rig.create(dir, name.as_bytes(), NodeKind::Fifo).unwrap();
+                rig.maybe_commit();
+            }
+            assert_found(&rig, dir);
+            let inode = rig.fs.inode(dir).unwrap();
+            assert_eq!(rig.fs.lookup(&inode, b"absent"), Ok(None));
+            for name in &names {
+                rig.unlink(dir, name.as_bytes()).unwrap();
+                assert_eq!(rig.fs.lookup(&inode, name.as_bytes()), Ok(None));
+                rig.maybe_commit();
+            }
+        }
+        rig.check_live();
+        rig.finish();
+    }
+}

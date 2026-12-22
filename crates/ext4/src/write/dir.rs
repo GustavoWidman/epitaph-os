@@ -140,9 +140,7 @@ impl<S: BlockSource> Filesystem<S> {
         let mut space = None;
         {
             let block = self.read_block(physical)?;
-            if self.is_index_block(dir, logical, &block) {
-                return Err(Error::Corrupt("htree leaf"));
-            }
+            self.check_leaf(dir, logical, &block)?;
             let region = self.leaf_entries(dir, &block)?;
             walk(region, self.sb.inodes_count, |at, entry| {
                 let used = if entry.ino == 0 {
