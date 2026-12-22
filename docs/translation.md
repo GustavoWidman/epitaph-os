@@ -76,6 +76,10 @@ The reverse backend can fuse a comparison with its immediate branch
 consumer. Other Arm flag values live in State.
 
 An x86 guest sees x86-64-v2, AES, PCLMULQDQ, MOVBE and SHA in CPUID.
+Its segment registers take the selectors of Linux's own descriptors and
+the null selector. Any other raises #GP, as do the instructions that only
+a kernel may run. Far jumps, calls and returns, IRET and loads of far
+pointers are not there and raise SIGILL.
 The runtime chooses optional host instructions separately. In particular
 Arm SHA-256 operates on four rounds while the guest consumes two.
 The emitter extracts the intermediate words and reuses the final pair

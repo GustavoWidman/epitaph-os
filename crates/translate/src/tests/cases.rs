@@ -648,6 +648,220 @@ fn x86_instructions_for_the_kernel_raise_a_protection_fault() {
 }
 
 #[test]
+fn x86_pushes_and_leaves_move_the_operand_size() {
+    let mut cpu = Cpu::new();
+    cpu.slots[0] = 0x1122_3344_5566_7788;
+    cpu.slots[3] = 128;
+    cpu.memory[128..136].copy_from_slice(&0xa1a2_a3a4_a5a6_a7a8u64.to_le_bytes());
+    for (bytes, size, value) in [
+        (&[0x66, 0x50][..], 2, 0x7788u64),                     // PUSH AX
+        (&[0x66, 0x54], 2, 64),                                // PUSH SP
+        (&[0x66, 0x68, 0x34, 0x12], 2, 0x1234),                // PUSH 0x1234
+        (&[0x66, 0x6a, 0xff], 2, 0xffff),                      // PUSH -1
+        (&[0x66, 0xff, 0x33], 2, 0xa7a8),                      // PUSH WORD [RBX]
+        (&[0x66, 0x9c], 2, 0x202),                             // PUSHFW
+        (&[0x66, 0x48, 0x50], 8, 0x1122_3344_5566_7788),       // PUSH RAX
+        (&[0x66, 0x48, 0x68, 1, 0, 0, 0x80], 8, !0x7fff_fffe), // PUSH imm32
+        (&[0x66, 0x48, 0xff, 0x33], 8, 0xa1a2_a3a4_a5a6_a7a8), // PUSH QWORD [RBX]
+    ] {
+        cpu.slots[4] = 64;
+        cpu.memory[48..64].fill(0xee);
+        cpu.run(X86, bytes).unwrap();
+        assert_eq!(cpu.slots[4], 64 - size, "{bytes:02x?}");
+        let at = 64 - size as usize;
+        assert_eq!(cpu.memory[at..64], value.to_le_bytes()[..size as usize]);
+        assert_eq!(cpu.memory[at - 1], 0xee);
+    }
+    cpu.slots[5] = 128;
+    cpu.run(X86, &[0x66, 0xc9]).unwrap(); // LEAVEW
+    assert_eq!((cpu.slots[4], cpu.slots[5]), (130, 0xa7a8));
+    cpu.slots[5] = 128;
+    cpu.run(X86, &[0x66, 0x48, 0xc9]).unwrap(); // LEAVE
+    assert_eq!((cpu.slots[4], cpu.slots[5]), (136, 0xa1a2_a3a4_a5a6_a7a8));
+    // Data prefixes on RET do not change what it takes from the stack.
+    cpu.memory[64..72].copy_from_slice(&0x1234_5678_9abcu64.to_le_bytes());
+    cpu.slots[4] = 64;
+    assert_eq!(cpu.run(X86, &[0x66, 0xc3]).unwrap(), Exit::Return);
+    assert_eq!(
+        (cpu.slots[4], cpu.slots[PC as usize]),
+        (72, 0x1234_5678_9abc)
+    );
+}
+
+#[test]
+fn x86_table_lookup_replaces_the_low_byte() {
+    let mut cpu = Cpu::new();
+    cpu.slots[0] = 0xffff_ffff_ffff_ff80;
+    cpu.slots[3] = 16;
+    cpu.memory[144] = 0x5a;
+    cpu.run(X86, &[0xd7]).unwrap();
+    assert_eq!(cpu.slots[0], 0xffff_ffff_ffff_ff5a);
+    // The address wraps at 32 bits.
+    cpu.slots[0] = 0x90;
+    cpu.slots[3] = 0xffff_fff0;
+    cpu.memory[128] = 7;
+    cpu.run(X86, &[0x67, 0xd7]).unwrap();
+    assert_eq!(cpu.slots[0], 7);
+}
+
+#[test]
+fn x86_segment_registers_take_the_selectors_of_linux() {
+    let mut cpu = Cpu::new();
+    cpu.slots[crate::X86_EXTRA_FLAGS as usize] = crate::X86_AC_ID;
+    cpu.slots[TLS as usize] = 0x1000;
+    cpu.slots[crate::X86_GS as usize] = 0x2000;
+    let read = |cpu: &mut Cpu, register: u8| {
+        cpu.slots[0] = u64::MAX;
+        cpu.run(X86, &[0x8c, 0xc0 | register << 3]).unwrap();
+        cpu.slots[0]
+    };
+    let selectors = |cpu: &mut Cpu| [0, 1, 2, 3, 4, 5].map(|r| read(cpu, r));
+    assert_eq!(selectors(&mut cpu), [0, 0x33, 0x2b, 0, 0, 0]);
+    // The null selector clears the base, as on Intel's CPUs.
+    for (register, value) in [(0, 0x2b), (3, 0x23), (4, 0), (5, 0x2b), (2, 0x2b)] {
+        cpu.slots[0] = 0xabcd_0000 | value;
+        cpu.run(X86, &[0x8e, 0xc0 | register << 3]).unwrap();
+    }
+    assert_eq!(selectors(&mut cpu), [0x2b, 0x33, 0x2b, 0x23, 0, 0x2b]);
+    assert_eq!(cpu.slots[TLS as usize], 0);
+    assert_eq!(cpu.slots[crate::X86_GS as usize], 0);
+    for (register, value) in [
+        (3, 0x10),
+        (0, 0x1b),
+        (4, 0x43),
+        (5, 0x2f),
+        (2, 0),
+        (2, 0x33),
+    ] {
+        cpu.slots[0] = value;
+        let before = cpu.clone();
+        assert_eq!(cpu.run(X86, &[0x8e, 0xc0 | register << 3]), Err(0));
+        assert_eq!(cpu, before);
+    }
+    for bytes in [[0x8e, 0xc8], [0x8e, 0xf0], [0x8c, 0xf8]] {
+        assert!(decode(X86, 0, &bytes).is_err());
+    }
+    // A store has two bytes, and the size of a register is the operand's.
+    cpu.slots[3] = 32;
+    cpu.memory[32..40].fill(0xff);
+    cpu.run(X86, &[0x48, 0x8c, 0x0b]).unwrap(); // MOV [RBX],CS
+    assert_eq!(cpu.memory[32..36], [0x33, 0, 0xff, 0xff]);
+    cpu.slots[0] = u64::MAX;
+    cpu.run(X86, &[0x66, 0x8c, 0xc8]).unwrap(); // MOV AX,CS
+    assert_eq!(cpu.slots[0], 0xffff_ffff_ffff_0033);
+    // PUSH GS; POP FS and the same in 16 bits.
+    for (push, pop, size) in [
+        (&[0x0f, 0xa8][..], &[0x0f, 0xa1][..], 8),
+        (&[0x66, 0x0f, 0xa8], &[0x66, 0x0f, 0xa1], 2),
+    ] {
+        cpu.slots[4] = 64;
+        cpu.slots[0] = 0;
+        cpu.run(X86, &[0x8e, 0xe0]).unwrap();
+        cpu.run(X86, push).unwrap();
+        assert_eq!(cpu.slots[4], 64 - size);
+        assert_eq!(cpu.memory[64 - size as usize..][..2], [0x2b, 0]);
+        cpu.run(X86, pop).unwrap();
+        assert_eq!((cpu.slots[4], read(&mut cpu, 4)), (64, 0x2b));
+    }
+    // POPF leaves the selectors, and PUSHF does not show them.
+    cpu.run(X86, &[0x9c]).unwrap();
+    assert_eq!(cpu.memory[56..64], (0x202 | crate::X86_AC_ID).to_le_bytes());
+    cpu.memory[56..64].fill(0);
+    cpu.run(X86, &[0x9d]).unwrap();
+    assert_eq!(read(&mut cpu, 0), 0x2b);
+    assert_eq!(cpu.slots[crate::X86_EXTRA_FLAGS as usize] as u32, 0);
+}
+
+#[test]
+fn x86_selector_queries_know_the_descriptors_of_programs() {
+    let mut cpu = Cpu::new();
+    for (selector, rights, readable, writable) in [
+        (0x2b, Some(0x00c0_f300), 1, 1),
+        (0x28, Some(0x00c0_f300), 1, 1),
+        (0x33, Some(0x00a0_fb00), 1, 0),
+        (0x23, Some(0x00c0_fb00), 1, 0),
+        (0x10, None, 0, 0), // the kernel's
+        (0x2f, None, 0, 0), // of the local table
+        (0, None, 0, 0),
+    ] {
+        const OLD: u64 = 0x5555_5555_5555_5555;
+        cpu.slots[1] = 0xffff_0000 | selector;
+        for (op, value) in [(2, rights), (3, rights.map(|_| 0xffff_ffff))] {
+            cpu.slots[0] = OLD;
+            cpu.run(X86, &[0x0f, op, 0xc1]).unwrap();
+            assert_eq!(cpu.slots[0], value.unwrap_or(OLD), "{selector:x}");
+            assert_eq!(cpu.slots[Z as usize], u64::from(value.is_some()));
+            cpu.slots[0] = OLD;
+            cpu.run(X86, &[0x66, 0x0f, op, 0xc1]).unwrap();
+            let low = value.map_or(0x5555, |v| v & 0xffff);
+            assert_eq!(cpu.slots[0], OLD & !0xffff | low);
+        }
+        cpu.run(X86, &[0x0f, 0x00, 0xe1]).unwrap(); // VERR CX
+        assert_eq!(cpu.slots[Z as usize], readable, "{selector:x}");
+        cpu.run(X86, &[0x0f, 0x00, 0xe9]).unwrap(); // VERW CX
+        assert_eq!(cpu.slots[Z as usize], writable, "{selector:x}");
+    }
+}
+
+#[test]
+fn x86_x87_aliases_match_their_first_encoding() {
+    let exit = |bytes: [u8; 2]| decode(X86, 0, &bytes).unwrap().1;
+    for r in 0..8 {
+        for (alias, first) in [
+            ([0xdc, 0xd0 | r], [0xd8, 0xd0 | r]), // FCOM
+            ([0xdc, 0xd8 | r], [0xd8, 0xd8 | r]), // FCOMP
+            ([0xde, 0xd0 | r], [0xd8, 0xd8 | r]),
+            ([0xdd, 0xc8 | r], [0xd9, 0xc8 | r]), // FXCH
+            ([0xdf, 0xc8 | r], [0xd9, 0xc8 | r]),
+            ([0xd9, 0xd8 | r], [0xdd, 0xd8 | r]), // FSTP
+            ([0xdf, 0xd0 | r], [0xdd, 0xd8 | r]),
+            ([0xdf, 0xd8 | r], [0xdd, 0xd8 | r]),
+        ] {
+            assert_eq!(exit(alias), exit(first), "{alias:02x?}");
+        }
+        // FFREEP is FFREE and a pop.
+        let mut state = State::default();
+        let mut other = State::default();
+        let run = |state: &mut State, bytes| match exit(bytes) {
+            Exit::X87(op) => op.complete(state),
+            _ => unreachable!(),
+        };
+        for state in [&mut state, &mut other] {
+            for constant in 0..4 {
+                run(state, [0xd9, 0xe8 | constant]);
+            }
+        }
+        run(&mut state, [0xdf, 0xc0 | r]);
+        run(&mut other, [0xdd, 0xc0 | r]);
+        run(&mut other, [0xd9, 0xf7]); // FINCSTP
+        run(&mut other, [0xdd, 0xc7]); // The top is ST(7) by then.
+        assert_eq!(state.x87, other.x87, "{r}");
+    }
+    for bytes in [[0xdb, 0xe0], [0xdb, 0xe1], [0xdb, 0xe4]] {
+        let (instructions, exit) = decode(X86, 0, &[bytes[0], bytes[1], 0xcc]).unwrap();
+        assert_eq!((instructions.len(), exit), (2, Exit::Breakpoint));
+    }
+}
+
+#[test]
+fn x86_hints_take_every_operand() {
+    for op in [0x0d, 0x18, 0x1f] {
+        for operand in 0..=255u8 {
+            let mut code = vec![0x0f, op, operand];
+            let sib = operand < 0xc0 && operand & 7 == 4;
+            code.extend(sib.then_some(0x24));
+            code.resize(code.len() + if operand >> 6 == 1 { 1 } else { 0 }, 0);
+            let wide = operand >> 6 == 2 || operand & 0xc7 == 5;
+            code.resize(code.len() + if wide { 4 } else { 0 }, 0);
+            code.push(0xcc);
+            let (instructions, exit) = decode(X86, 0, &code).unwrap();
+            assert_eq!((instructions.len(), exit), (2, Exit::Breakpoint));
+            assert!(instructions[0].writes.is_empty());
+        }
+    }
+}
+
+#[test]
 fn x86_pop_flags_preserves_the_user_mode_interrupt_flag() {
     let mut cpu = Cpu::new();
     cpu.slots[4] = 32;

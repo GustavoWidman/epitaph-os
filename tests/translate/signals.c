@@ -84,6 +84,40 @@ static void receive(int sig, void *info, void *uc) {
     ++count;
 }
 
+#ifdef __x86_64__
+// Forms that few programs hold: 16-bit pushes, segment registers, XLATB,
+// FFREEP and the hints that a CPU takes without a bit in CPUID.
+static int rare(void) {
+    word a, b, c;
+    // Pushes must not reach the red zone.
+    __asm__ volatile("sub $256, %%rsp; mov %%rsp, %1; mov $0x1234, %%eax; push %%ax; pushw $0x5678; "
+                     "mov (%%rsp), %k0; sub %%rsp, %1; add $260, %%rsp"
+                     : "=&r"(a), "=&r"(b) :: "rax", "memory", "cc");
+    if ((a & 0xffffffff) != 0x12345678 || b != 4) return 1;
+    static unsigned char table[256];
+    table[0x81] = 0x42;
+    a = 0xff81;
+    __asm__ volatile("xlatb" : "+a"(a) : "b"(table) : "memory");
+    if (a != 0xff42) return 2;
+    __asm__ volatile("mov %%cs, %k0; mov %%ss, %k1; mov %%ds, %k2" : "=r"(a), "=r"(b), "=r"(c));
+    if (a != 0x33 || b != 0x2b) return 3;
+    __asm__ volatile("mov %k1, %%ds; mov %%ds, %k0; mov %k2, %%ds"
+                     : "=&r"(a) : "r"(0x2b), "r"(c));
+    if (a != 0x2b) return 4;
+    __asm__ volatile("lar %k2, %k0; setz %b1" : "=&r"(a), "=&q"(b) : "r"(0x33) : "cc");
+    if ((a & 0xf0ff00) != 0xa0fb00 || (b & 255) != 1) return 5;
+    __asm__ volatile("verw %w1; setz %b0" : "=q"(a) : "r"(0x33) : "cc");
+    __asm__ volatile("verr %w1; setz %b0" : "=q"(b) : "r"(0x33) : "cc");
+    if ((a & 255) || (b & 255) != 1) return 6;
+    unsigned short status;
+    __asm__ volatile("fninit; fld1; fldz; .byte 0xdf,0xc0; fnstsw %0; fstp %%st(0)"
+                     : "=a"(status) :: "st");
+    if ((status >> 11 & 7) != 7) return 7;
+    __asm__ volatile(".byte 0x0f,0x0d,0x08; .byte 0x0f,0x1f,0xc8; .byte 0x0f,0x18,0xc0" :: "a"(0UL));
+    return 0;
+}
+#endif
+
 int main(int argc, char **argv) {
     (void)argv;
     (void)argc;
@@ -106,6 +140,8 @@ int main(int argc, char **argv) {
     if (child < 0 || waitpid(child,&status,0) != child || (status & 127) != SEGV) return 27;
 #ifdef __x86_64__
     if (sigaction(FPE, &action, 0)) return 37;
+    int form = rare();
+    if (form) return 60 + form;
     for (word n=0; n<2; n++) {
         word divisor=n ? ~0UL : 0;
         word low=1UL<<63, high=~0UL;

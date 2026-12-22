@@ -49,7 +49,7 @@ impl Reader<'_> {
                 self.put(rm, 64, self.physical(r & 7));
                 self.finish_mmx(r & 7, None);
             }
-            0xc3 if self.bits() != 16 => self.put(rm, self.bits(), Reg(r)),
+            0xc3 if !self.word => self.put(rm, self.bits(), Reg(r)),
             _ => return None,
         }
         Some(())

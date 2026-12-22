@@ -44,7 +44,7 @@ pub(super) fn push(s: &mut State, d: &Delivery) -> Option<()> {
         m.r13, m.r14, m.r15,
     ] = s.r[..16].try_into().ok()?;
     m.rip = s.pc;
-    m.eflags = 0x202 | s.r[translate::X86_EXTRA_FLAGS as usize];
+    m.eflags = 0x202 | s.r[translate::X86_EXTRA_FLAGS as usize] & translate::X86_AC_ID;
     for (value, bit) in s.flags.into_iter().zip(FLAGS) {
         m.eflags |= value << bit;
     }
@@ -103,7 +103,9 @@ pub(super) fn pop(s: &mut State) -> Option<()> {
         m.r13, m.r14, m.r15,
     ]);
     s.pc = m.rip;
-    s.r[translate::X86_EXTRA_FLAGS as usize] = m.eflags & translate::X86_AC_ID;
+    // The rest of the slot holds the selectors, which no frame has.
+    let extra = &mut s.r[translate::X86_EXTRA_FLAGS as usize];
+    *extra = *extra & !translate::X86_AC_ID | m.eflags & translate::X86_AC_ID;
     s.flags = FLAGS.map(|bit| (m.eflags >> bit) & 1);
     translation::restore(u.uc_sigmask, &u.uc_stack, m.rsp).ok()
 }

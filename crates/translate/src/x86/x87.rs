@@ -80,6 +80,7 @@ enum Action {
     Initialize,
     Examine,
     Free(u8),
+    FreePop(u8),
     Rotate(bool),
     Constant(u8),
     Extract,
@@ -261,6 +262,10 @@ impl X87 {
                 w.put_u8(2);
                 w.put_u8(i);
             }
+            Action::FreePop(i) => {
+                w.put_u8(27);
+                w.put_u8(i);
+            }
             Action::Rotate(inc) => {
                 w.put_u8(3);
                 w.put_bool(inc);
@@ -401,6 +406,7 @@ impl X87 {
             0 => Action::Initialize,
             1 => Action::Examine,
             2 => Action::Free(get_slot(r)?),
+            27 => Action::FreePop(get_slot(r)?),
             3 => Action::Rotate(r.get_bool()?),
             4 => {
                 let i = r.get_u8()?;
@@ -520,6 +526,10 @@ impl X87 {
                 f.load_environment(operand);
             }
             Action::Free(index) => f.empty |= 1 << index,
+            Action::FreePop(index) => {
+                f.empty |= 1 << index;
+                f.pop();
+            }
             Action::Rotate(increment) => {
                 let delta = if increment { 1 } else { 7 };
                 f.values.rotate_left(delta);
@@ -737,8 +747,11 @@ impl Reader<'_> {
                 },
                 (0xdb, 4, 3) => Initialize,
                 (0xdb, 4, 2) => Clear,
+                // FNENI, FNDISI and FNSETPM do nothing since the 80387.
+                (0xdb, 4, 0 | 1 | 4) => return Some(()),
                 (0xd9, 0, _) => Load(src),
-                (0xd9, 1, _) => Exchange(r),
+                // The columns DC, DD, DE and DF repeat a few instructions.
+                (0xd9 | 0xdd | 0xdf, 1, _) => Exchange(r),
                 (0xd9, 2, 0) => return Some(()), // FNOP
                 (0xd9, 4, 0 | 1) => Sign(r == 1),
                 (0xd9, 4, 4) => Compare {
@@ -753,6 +766,7 @@ impl Reader<'_> {
                 (0xd9, 6, 6 | 7) => Rotate(r == 7),
                 (0xd9, 7, 5) => Scale,
                 (0xdd, 0, _) => Free(r),
+                (0xdf, 0, _) => FreePop(r),
                 (0xd9, 5, 0) => Load(One),
                 (0xd9, 5, 6) => Load(Zero),
                 (0xd9, 6, 5) => Remainder(true),
@@ -763,7 +777,8 @@ impl Reader<'_> {
                     self.put(Operand::Register(0), 16, b.alu(Shr, Reg(CONTROL), Imm(16)));
                     return Some(());
                 }
-                (0xdd, 2 | 3, _) => SaveRegister(r, group == 3),
+                (0xdd, 2, _) => SaveRegister(r, false),
+                (0xd9 | 0xdd, 3, _) | (0xdf, 2 | 3, _) => SaveRegister(r, true),
                 (0xdd, 4 | 5, _) => Compare {
                     src,
                     quiet: true,
@@ -782,10 +797,10 @@ impl Reader<'_> {
                     pop: 2,
                     flags: false,
                 },
-                (0xd8, 2 | 3, _) => Compare {
+                (0xd8 | 0xdc, 2 | 3, _) | (0xde, 2, _) => Compare {
                     src,
                     quiet: false,
-                    pop: group & 1,
+                    pop: u8::from(group == 3 || op == 0xde),
                     flags: false,
                 },
                 (0xd8, _, _) => arithmetic(group, src, 0, false, false)?,
