@@ -13,7 +13,9 @@ use crate::ahead::Nearby;
 use crate::inotify::Identity;
 use crate::names::Known;
 use crate::tag::Tag;
-use crate::{Access, Acl, AclKind, Acls, Cred, Errno, FileOps, Page, Path, Result, Told, Watcher};
+use crate::{
+    Access, Acl, AclKind, Acls, Cred, Errno, FileOps, MountNs, Page, Path, Result, Told, Watcher,
+};
 
 pub const S_ISUID: u32 = 0o4000;
 pub const S_ISGID: u32 = 0o2000;
@@ -710,9 +712,8 @@ pub trait Inode: Any + Send + Sync {
     }
 
     /// For a file that stands for a mount namespace, so that a mount of it
-    /// keeps that one and the mounts in it: the namespace's
-    /// [`serial`](crate::MountNs::serial).
-    fn pins_mounts(&self) -> Option<u64> {
+    /// keeps that one and the mounts in it: the namespace.
+    fn pins_mounts(&self) -> Option<&Arc<MountNs>> {
         None
     }
 
