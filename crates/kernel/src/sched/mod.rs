@@ -422,6 +422,21 @@ pub fn before_user_mode() {
     reschedule_if_needed();
 }
 
+/// Does what a thread of the kernel is there for: waits for a piece of work
+/// with `next` and does it with `work`, until `next` has no more to come.
+/// Under load a piece is there at every look, for which nothing sleeps. So
+/// others get the CPU here once the time slice is over, and a piece should
+/// be short next to one.
+pub fn serve<T>(mut next: impl FnMut() -> Option<T>, mut work: impl FnMut(T)) {
+    loop {
+        reschedule_if_needed();
+        let Some(piece) = next() else {
+            return;
+        };
+        work(piece);
+    }
+}
+
 /// Makes a blocked task runnable. A task that is not blocked is left
 /// alone, so a wakeup can arrive after the task stopped waiting; every
 /// waiter re-checks what it waits for.

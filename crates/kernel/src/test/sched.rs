@@ -155,7 +155,18 @@ pub(super) const TESTS: &[Test] = &[
     ("io_waits_count", io_waits_count),
     ("disk_wait_time", disk_wait_time),
     ("interrupt_time", interrupt_time),
+    ("endless_work", endless_work),
 ];
+
+/// A thread that serves lets the others of its CPU run while its work never
+/// ends.
+fn endless_work() -> TestResult {
+    let hog = Hog::new();
+    let owner = hog.clone();
+    let serve = move || sched::serve(|| owner.work().then_some(()), |()| {});
+    sched::spawn("endless-work", serve).map_err(|_| "cannot spawn a thread")?;
+    hog.wait()
+}
 
 /// User and system time share what a task ran as its ticks do, add up to it,
 /// and never go back.
