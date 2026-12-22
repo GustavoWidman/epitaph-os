@@ -33,6 +33,7 @@ pub(super) const TESTS: &[Test] = &[
     ("read_write", read_write),
     ("unlinked_while_open", unlinked_while_open),
     ("gone_beside_a_writeback", gone_beside_a_writeback),
+    ("synced_beside_removals", synced_beside_removals),
     ("synced_survives", synced_survives),
     ("found_in_the_log", found_in_the_log),
     ("mapped_pages", mapped_pages),
@@ -520,6 +521,42 @@ fn gone_beside_a_writeback() -> TestResult {
     }
     // A few nodes more or less, but not the blocks of ten files.
     check(least + 40 > before, "files that are gone keep their blocks")
+}
+
+/// A `sync` finds nothing wrong with a file that goes while it is on its way
+/// to write it, by an unlink or by a rename over it.
+fn synced_beside_removals() -> TestResult {
+    let (fs, _disk) = mount(empty()?)?;
+    let is_over = Arc::new(AtomicBool::new(false));
+    let join = Join::new();
+    let (other, over) = (fs.clone(), is_over.clone());
+    join.spawn(move || {
+        let mut result = Ok(());
+        while !over.load(Ordering::Acquire) {
+            result = result.and(other.sync());
+        }
+        result.map_err(|_| "a sync beside removals failed")
+    })?;
+    let root = fs.root();
+    let removed = (|| {
+        for round in 0..4000 {
+            drop(file(&root, b"gone", b"data")?);
+            if round % 2 == 0 {
+                root.unlink(b"gone").map_err(|_| "unlink failed")?;
+                continue;
+            }
+            drop(file(&root, b"new", b"data")?);
+            root.rename(b"new", &root, b"gone", RenameMode::Replace)
+                .map_err(|_| "a rename failed")?;
+            root.unlink(b"gone").map_err(|_| "unlink failed")?;
+        }
+        Ok(())
+    })();
+    is_over.store(true, Ordering::Release);
+    join.wait(1)?;
+    removed?;
+    fs.remount(true)
+        .map_err(|_| "the volume did not become read-only")
 }
 
 /// What `fsync` returned for is there after a power cut, with the names of
