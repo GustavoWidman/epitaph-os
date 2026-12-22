@@ -106,6 +106,9 @@ struct Table {
     timers: BTreeMap<i32, Arc<PosixTimer>>,
 }
 
+/// When a signal that found no memory is sent again.
+const RETRY: Duration = Duration::from_millis(10);
+
 pub struct PosixTimer {
     id: i32,
     owner: Weak<Process>,
@@ -126,8 +129,9 @@ struct State {
     armed: Armed,
     /// Which signal is under way.
     shot: Option<Shot>,
-    /// The signal was ignored when it was sent, and waits until it is not.
-    ignored: bool,
+    /// The signal is to be sent again: it was ignored, and waits until it is
+    /// not, or there was no memory for it, and `armed` says when.
+    unsent: bool,
     deleted: bool,
 }
 
@@ -236,7 +240,7 @@ impl PosixTimer {
     /// caller has the process [forget](Self::forget).
     fn stop(self: &Arc<Self>, state: &mut State) -> Option<Shot> {
         self.disarm(state);
-        state.ignored = false;
+        state.unsent = false;
         state.shot.take()
     }
 
@@ -247,7 +251,7 @@ impl PosixTimer {
     }
 
     /// The timer runs out, if it is still due at `due`: sends its signal.
-    pub(super) fn run_out(&self, due: u64) {
+    pub(super) fn run_out(self: &Arc<Self>, due: u64) {
         let shot = {
             let mut state = self.state.lock();
             if state.timer.due() != Some(due) {
@@ -264,18 +268,18 @@ impl PosixTimer {
 
     /// Sends the signal `shot`, and again for as long as it is ignored when it
     /// is sent and no longer is once the timer stands still.
-    fn send(&self, shot: Shot) {
+    fn send(self: &Arc<Self>, shot: Shot) {
         let mut next = Some(shot);
         while let Some(shot) = next {
             next = match self.send_once(shot) {
-                true => self.unignored(),
+                true => self.unsent(),
                 false => None,
             };
         }
     }
 
     /// Reports whether the signal was ignored and has got a handler since.
-    fn send_once(&self, shot: Shot) -> bool {
+    fn send_once(self: &Arc<Self>, shot: Shot) -> bool {
         let (Some(owner), Some(signal)) = (self.owner.upgrade(), self.notify.signal) else {
             return false;
         };
@@ -298,26 +302,36 @@ impl PosixTimer {
                 signal::forget_shot(&owner, shot);
                 return false;
             }
-            if fate == Fate::Queued {
+            if fate == Ok(Fate::Queued) {
                 return false;
             }
             state.shot = None;
-            state.ignored = fate == Fate::Ignored && state.timer.repeats();
+            state.unsent = match fate {
+                Ok(Fate::Ignored) => state.timer.repeats(),
+                Ok(_) => false,
+                // The timer still stands where it ran out, so the periods
+                // until then count as overruns.
+                Err(_) => {
+                    let again = alarms::arm(time::now() + RETRY, self.clone());
+                    state.armed = Armed::Time(again);
+                    true
+                }
+            };
         }
-        fate == Fate::Ignored && !signal::ignores(&owner, signal)
+        fate == Ok(Fate::Ignored) && !signal::ignores(&owner, signal)
     }
 
-    /// The signal is no longer ignored: sends the one that was.
-    fn resume(&self) {
-        if let Some(shot) = self.unignored() {
+    /// Sends the signal that was ignored or found no memory, if one did.
+    fn resume(self: &Arc<Self>) {
+        if let Some(shot) = self.unsent() {
             self.send(shot);
         }
     }
 
-    /// The signal to send in place of the one that was ignored, if one was.
-    fn unignored(&self) -> Option<Shot> {
+    /// The signal to send in place of one that did not arrive.
+    fn unsent(&self) -> Option<Shot> {
         let mut state = self.state.lock();
-        core::mem::take(&mut state.ignored).then(|| {
+        core::mem::take(&mut state.unsent).then(|| {
             let shot = next_shot();
             state.shot = Some(shot);
             shot
@@ -352,7 +366,7 @@ impl PosixTimer {
         let mut state = self.state.lock();
         if state.shot == Some(shot) {
             state.shot = None;
-            state.ignored = state.timer.repeats();
+            state.unsent = state.timer.repeats();
         }
     }
 
@@ -385,8 +399,9 @@ impl Expiry for PosixTimer {
                 _ => return,
             }
         };
-        if let Some(due) = due {
-            self.run_out(due);
+        match due {
+            Some(due) => self.run_out(due),
+            None => self.resume(),
         }
     }
 }
@@ -395,7 +410,8 @@ impl wall::Watcher for PosixTimer {
     fn clock_set(self: Arc<Self>) {
         let mut state = self.state.lock();
         let walled = matches!(state.base, Clock::Realtime | Clock::Atomic);
-        if let (true, Armed::Time(_)) = (walled, &state.armed) {
+        let runs = state.timer.due().is_some();
+        if let (true, true, Armed::Time(_)) = (walled, runs, &state.armed) {
             self.disarm(&mut state);
             self.arm(&mut state);
         }
@@ -429,7 +445,7 @@ impl Process {
             base: clock.clone(),
             armed: Armed::No,
             shot: None,
-            ignored: false,
+            unsent: false,
             deleted: false,
         };
         let timer = PosixTimer {
