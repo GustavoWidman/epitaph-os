@@ -6,7 +6,10 @@ use core::fmt::Write;
 
 use abi::{Errno, Pod, ProcmapQuery};
 
-use super::pid::{caller_root, path_name};
+use super::{
+    pid::{caller_root, path_name},
+    text::{Lines, LINE},
+};
 use crate::{
     mm::{
         user::{AddressSpace, Backing, Protection, Resident, Sharing, Traits, Usage, Vma, VmaName},
@@ -155,13 +158,15 @@ pub(super) fn query(mm: &Mm, arg: u64) -> vfs::Result<u64> {
 }
 
 /// The line that `maps` and `smaps` have for a mapping.
-fn line(vma: &Vma, root: &vfs::Path) -> String {
+fn line(vma: &Vma, root: &vfs::Path) -> Lines {
     let flag = |right: Protection, letter: char| match vma.protection.contains(right) {
         true => letter,
         false => '-',
     };
     let (offset, dev, ino, name) = describe(vma, root);
-    let mut line = format!(
+    let mut line = Lines::default();
+    let _ = write!(
+        line,
         "{:08x}-{:08x} {}{}{}{} {offset:08x} {:02x}:{:02x} {ino}",
         vma.start.as_u64(),
         vma.end.as_u64(),
@@ -177,9 +182,9 @@ fn line(vma: &Vma, root: &vfs::Path) -> String {
     );
     if !name.is_empty() {
         let _ = write!(line, "{:1$}", "", 73usize.saturating_sub(line.len()));
-        line.push_str(&String::from_utf8_lossy(&name));
+        line.push_name(&name, LINE);
     }
-    line.push('\n');
+    line.push("\n");
     line
 }
 
@@ -187,7 +192,7 @@ fn line(vma: &Vma, root: &vfs::Path) -> String {
 /// first mapping that ends after `at`, and where that one ends. The files go
 /// on from there, so what changes while they are read shows or not, as it
 /// comes.
-pub(super) fn piece(mm: &Mm, at: u64, detailed: bool, root: &vfs::Path) -> Option<(String, u64)> {
+pub(super) fn piece(mm: &Mm, at: u64, detailed: bool, root: &vfs::Path) -> Option<(Vec<u8>, u64)> {
     mm.with(|space| {
         let vma = space.mapping_from(VirtAddr::new(at))?;
         // A translator is no part of its program.
@@ -198,12 +203,12 @@ pub(super) fn piece(mm: &Mm, at: u64, detailed: bool, root: &vfs::Path) -> Optio
         if detailed {
             write_details(&mut out, space, vma);
         }
-        Some((out, vma.end.as_u64()))
+        Some((out.into_bytes(), vma.end.as_u64()))
     })
 }
 
 /// What `smaps` says about a mapping after its line.
-fn write_details(out: &mut String, space: &AddressSpace, vma: &Vma) {
+fn write_details(out: &mut Lines, space: &AddressSpace, vma: &Vma) {
     let page = PAGE_SIZE / 1024;
     let _ = write!(
         out,
@@ -238,7 +243,7 @@ pub(super) fn smaps_rollup(mm: &Mm) -> String {
     out
 }
 
-fn write_usage(out: &mut String, usage: &Usage, whole: bool) {
+fn write_usage(out: &mut impl Write, usage: &Usage, whole: bool) {
     let resident = usage.resident();
     let mut field = |name: &str, kib: u64| {
         let _ = writeln!(out, "{name:<15} {kib:8} kB");

@@ -15,6 +15,7 @@ mod next_id;
 mod pid;
 mod recent;
 mod system;
+mod text;
 mod thread;
 mod view;
 mod watch;
