@@ -22,6 +22,7 @@ use core::{
     time::Duration,
 };
 use host::{Host, Ring, Transfer};
+use order::store_first;
 use topology::{Bus, Location};
 use transfer::{Peripheral, Pipe, Report};
 
@@ -110,7 +111,8 @@ fn enumerate(controllers: Vec<(Arc<Device>, Function)>) {
     // has been stable for the power-good interval.
     delay(100);
     loop {
-        WORK.store(false, Ordering::Release);
+        // Whoever changes something after the looks below sets it again.
+        store_first(&WORK, false);
         let mut deadline = time::Instant::NEVER;
         buses.retain_mut(|bus| {
             if bus.host.dead() {
