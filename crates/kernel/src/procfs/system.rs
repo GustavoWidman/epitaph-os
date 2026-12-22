@@ -11,7 +11,7 @@ use core::{
 
 use ::cgroup::memory::Kind;
 use abi::Timespec;
-use cred::{Capability, NsKind, OVERFLOW_ID};
+use cred::{Capability, NsKind, UserNs, OVERFLOW_ID};
 use filter::conntrack::settings::Setting;
 use vfs::inotify::LIMITS;
 
@@ -133,46 +133,59 @@ static SYS_USER: Table = Table {
     ],
 };
 
-type NetFile = (&'static str, fn(&Net) -> String);
+type NetFile = (&'static str, NetText);
+
+/// What a file of `/proc/<pid>/net` says.
+#[derive(Clone, Copy)]
+pub(super) enum NetText {
+    Plain(fn(&Net) -> String),
+    /// With the users that things belong to, as a user namespace names them:
+    /// that of who opened the file.
+    Named(fn(&Net, &UserNs) -> String),
+}
 
 /// The files of `/proc/<pid>/net`.
-pub(super) static NET: [NetFile; 33] = [
-    ("anycast6", netdev::proc::anycast6),
-    ("arp", netdev::proc::arp),
-    ("dev", netdev::proc::dev),
-    ("dev_mcast", netdev::proc::dev_mcast),
-    ("fib_trie", netdev::proc::fib_trie),
-    ("fib_triestat", netdev::proc::fib_triestat),
-    ("icmp", inet::proc::icmp4),
-    ("icmp6", inet::proc::icmp6),
-    ("if_inet6", netdev::proc::if_inet6),
-    ("igmp", netdev::proc::igmp),
-    ("igmp6", netdev::proc::igmp6),
-    ("ipv6_route", netdev::proc::ipv6_route),
-    ("mcfilter", netdev::proc::mcfilter),
-    ("mcfilter6", netdev::proc::mcfilter6),
-    ("netlink", netdev::netlink::proc),
-    ("netstat", inet::mib::netstat),
-    ("nf_conntrack", netfilter::proc_connections),
-    ("packet", netdev::packet::proc),
-    ("psched", |_| {
-        String::from("000003e8 00000040 000f4240 3b9aca00\n")
-    }),
-    ("raw", inet::proc::raw4),
-    ("raw6", inet::proc::raw6),
-    ("route", netdev::proc::route),
-    ("rt_cache", netdev::proc::rt_cache),
-    ("snmp", inet::mib::snmp),
-    ("snmp6", inet::mib::snmp6),
-    ("softnet_stat", netdev::proc::softnet),
-    ("sockstat", inet::mib::sockstat),
-    ("sockstat6", inet::mib::sockstat6),
-    ("tcp", inet::proc::tcp4),
-    ("tcp6", inet::proc::tcp6),
-    ("udp", inet::proc::udp4),
-    ("udp6", inet::proc::udp6),
-    ("unix", unix::proc_unix),
-];
+pub(super) static NET: [NetFile; 33] = {
+    use NetText::{Named, Plain};
+    [
+        ("anycast6", Plain(netdev::proc::anycast6)),
+        ("arp", Plain(netdev::proc::arp)),
+        ("dev", Plain(netdev::proc::dev)),
+        ("dev_mcast", Plain(netdev::proc::dev_mcast)),
+        ("fib_trie", Plain(netdev::proc::fib_trie)),
+        ("fib_triestat", Plain(netdev::proc::fib_triestat)),
+        ("icmp", Named(inet::proc::icmp4)),
+        ("icmp6", Named(inet::proc::icmp6)),
+        ("if_inet6", Plain(netdev::proc::if_inet6)),
+        ("igmp", Plain(netdev::proc::igmp)),
+        ("igmp6", Plain(netdev::proc::igmp6)),
+        ("ipv6_route", Plain(netdev::proc::ipv6_route)),
+        ("mcfilter", Plain(netdev::proc::mcfilter)),
+        ("mcfilter6", Plain(netdev::proc::mcfilter6)),
+        ("netlink", Plain(netdev::netlink::proc)),
+        ("netstat", Plain(inet::mib::netstat)),
+        ("nf_conntrack", Plain(netfilter::proc_connections)),
+        ("packet", Named(netdev::packet::proc)),
+        (
+            "psched",
+            Plain(|_| String::from("000003e8 00000040 000f4240 3b9aca00\n")),
+        ),
+        ("raw", Named(inet::proc::raw4)),
+        ("raw6", Named(inet::proc::raw6)),
+        ("route", Plain(netdev::proc::route)),
+        ("rt_cache", Plain(netdev::proc::rt_cache)),
+        ("snmp", Plain(inet::mib::snmp)),
+        ("snmp6", Plain(inet::mib::snmp6)),
+        ("softnet_stat", Plain(netdev::proc::softnet)),
+        ("sockstat", Plain(inet::mib::sockstat)),
+        ("sockstat6", Plain(inet::mib::sockstat6)),
+        ("tcp", Named(inet::proc::tcp4)),
+        ("tcp6", Named(inet::proc::tcp6)),
+        ("udp", Named(inet::proc::udp4)),
+        ("udp6", Named(inet::proc::udp6)),
+        ("unix", Plain(unix::proc_unix)),
+    ]
+};
 
 /// The entry of a number that connection tracking goes by.
 macro_rules! connection_number {

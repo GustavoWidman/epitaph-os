@@ -8,6 +8,7 @@ use core::{
 };
 
 use abi::Errno;
+use cred::UserNs;
 
 use super::{icmp::RawSocket, tcp::TcpSocket};
 use crate::{namespace::Net, process};
@@ -48,8 +49,7 @@ fn address(out: &mut String, address: SocketAddr, v6: bool) {
     let _ = write!(out, ":{:04X}", address.port());
 }
 
-fn table(lines: impl Iterator<Item = SocketLine>, v6: bool, udp: bool) -> String {
-    let names = process::user_ns();
+fn table(lines: impl Iterator<Item = SocketLine>, names: &UserNs, v6: bool, udp: bool) -> String {
     let mut out = String::new();
     let header = if v6 {
         "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode"
@@ -113,23 +113,23 @@ fn udp_lines(net: &Net) -> impl Iterator<Item = SocketLine> {
 }
 
 /// `/proc/net/tcp`.
-pub fn tcp4(net: &Net) -> String {
-    table(tcp_lines(net), false, false)
+pub fn tcp4(net: &Net, names: &UserNs) -> String {
+    table(tcp_lines(net), names, false, false)
 }
 
 /// `/proc/net/tcp6`.
-pub fn tcp6(net: &Net) -> String {
-    table(tcp_lines(net), true, false)
+pub fn tcp6(net: &Net, names: &UserNs) -> String {
+    table(tcp_lines(net), names, true, false)
 }
 
 /// `/proc/net/udp`.
-pub fn udp4(net: &Net) -> String {
-    table(udp_lines(net), false, true)
+pub fn udp4(net: &Net, names: &UserNs) -> String {
+    table(udp_lines(net), names, false, true)
 }
 
 /// `/proc/net/udp6`.
-pub fn udp6(net: &Net) -> String {
-    table(udp_lines(net), true, true)
+pub fn udp6(net: &Net, names: &UserNs) -> String {
+    table(udp_lines(net), names, true, true)
 }
 
 fn raw_lines(net: &Net, ping: bool) -> impl Iterator<Item = SocketLine> {
@@ -140,23 +140,23 @@ fn raw_lines(net: &Net, ping: bool) -> impl Iterator<Item = SocketLine> {
 }
 
 /// `/proc/net/raw`
-pub fn raw4(net: &Net) -> String {
-    table(raw_lines(net, false), false, true)
+pub fn raw4(net: &Net, names: &UserNs) -> String {
+    table(raw_lines(net, false), names, false, true)
 }
 
 /// `/proc/net/raw6`
-pub fn raw6(net: &Net) -> String {
-    table(raw_lines(net, false), true, true)
+pub fn raw6(net: &Net, names: &UserNs) -> String {
+    table(raw_lines(net, false), names, true, true)
 }
 
 /// `/proc/net/icmp`: the ping sockets.
-pub fn icmp4(net: &Net) -> String {
-    table(raw_lines(net, true), false, true)
+pub fn icmp4(net: &Net, names: &UserNs) -> String {
+    table(raw_lines(net, true), names, false, true)
 }
 
 /// `/proc/net/icmp6`
-pub fn icmp6(net: &Net) -> String {
-    table(raw_lines(net, true), true, true)
+pub fn icmp6(net: &Net, names: &UserNs) -> String {
+    table(raw_lines(net, true), names, true, true)
 }
 
 /// `/proc/sys/net/ipv4/ip_local_port_range`.
