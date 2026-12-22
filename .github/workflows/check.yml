@@ -35,6 +35,10 @@ jobs:
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    env:
+      # Nix takes 3 GB for the largest of the NixOS systems. Told so from the
+      # start, it collects no garbage on the way there.
+      GC_INITIAL_HEAP_SIZE: 4G
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
@@ -85,6 +89,8 @@ jobs:
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    env:
+      GC_INITIAL_HEAP_SIZE: 4G
     strategy:
       fail-fast: false
       matrix:
