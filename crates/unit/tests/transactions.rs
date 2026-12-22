@@ -634,6 +634,55 @@ fn reloading_the_files_keeps_what_runs() {
 }
 
 #[test]
+fn a_unit_whose_files_are_gone_is_listed_only_while_it_counts() {
+    let mut world = World::new(&[
+        (
+            "a.service",
+            &service("Wants=missing.service\nAfter=later.service", "/daemon a"),
+        ),
+        ("stopped.service", &service("", "/daemon s")),
+        ("failed.service", &service("", "/daemon f")),
+        ("running.service", &service("", "/daemon r")),
+    ]);
+    for unit in ["a.service", "stopped.service", "failed.service"] {
+        world.start(unit);
+    }
+    world.start("running.service");
+    world.stop("stopped.service");
+    world.exit("failed.service", Exit::Status(1));
+    let listed = |world: &World| -> Vec<String> {
+        let names = world.manager.list().into_iter().map(|unit| unit.name);
+        names
+            .map(|name| name.to_string())
+            .filter(|name| name.ends_with(".service"))
+            .collect()
+    };
+    for unit in ["stopped", "failed", "running"] {
+        world
+            .tree
+            .remove(&format!("/etc/systemd/system/{unit}.service"));
+    }
+    world.event(Event::DaemonReload);
+    // A unit something depends on is listed without files.
+    assert_eq!(
+        listed(&world),
+        [
+            "a.service",
+            "failed.service",
+            "later.service",
+            "missing.service",
+            "running.service"
+        ]
+    );
+    world.event(Event::ResetFailed(Vec::new()));
+    world.stop("running.service");
+    assert_eq!(
+        listed(&world),
+        ["a.service", "later.service", "missing.service"]
+    );
+}
+
+#[test]
 fn files_that_appear_count_for_units_that_are_new() {
     let mut world = World::new(&[("a.service", &service("", "/daemon 1"))]);
     world.start("a.service");
