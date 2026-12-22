@@ -180,6 +180,20 @@ fn erasing_a_tab_moves_back_to_where_the_tab_started() {
 }
 
 #[test]
+fn an_editing_key_tells_how_long_the_line_was() {
+    let mut tty = Tty::new();
+    type_keys(&mut tty, b"one two");
+    let edited = |tty: &mut Tty, key| tty.receive(key).edited;
+    assert_eq!(edited(&mut tty, b'!'), 0);
+    assert_eq!(edited(&mut tty, CTRL_R), 8);
+    assert_eq!(edited(&mut tty, DEL), 8);
+    assert_eq!(edited(&mut tty, CTRL_W), 7);
+    assert_eq!(edited(&mut tty, CTRL_U), 4);
+    assert_eq!(edited(&mut tty, CTRL_U), 0);
+    assert_eq!(edited(&mut tty, CTRL_R), 0);
+}
+
+#[test]
 fn ctrl_r_reprints_the_line() {
     let mut tty = Tty::new();
     type_keys(&mut tty, &[b'a', b'b', CTRL_R]);
