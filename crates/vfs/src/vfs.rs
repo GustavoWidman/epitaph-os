@@ -695,7 +695,7 @@ impl Vfs {
         let dentry = {
             let _changing = dir.start_change()?;
             // Nobody moves the file before it has its dentry.
-            let _entries = dir.dentry.keep_entries();
+            let _entries = dir.dentry.keep_entries()?;
             let inode = dir.inode().create(name, node)?;
             dir.dentry.instantiate(name, inode)
         };
@@ -899,7 +899,7 @@ impl Vfs {
             return Err(Errno::EBUSY);
         }
         {
-            let _moving = parent.dir.dentry.move_entries();
+            let _moving = parent.dir.dentry.move_entries()?;
             let _leaving = parent.dir.dentry.leaving(&child.dentry);
             if remove_dir {
                 parent.dir.inode().rmdir(&name)?;
@@ -1088,8 +1088,9 @@ impl Vfs {
         let exchanged = target.as_ref().filter(|_| mode == RenameMode::Exchange);
         let replaced = target.as_ref().filter(|_| mode != RenameMode::Exchange);
         {
-            let _moving = old.dir.dentry.move_entries();
-            let _there = moves_dir_across.then(|| new.dir.dentry.move_entries());
+            let _moving = old.dir.dentry.move_entries()?;
+            let there = moves_dir_across.then(|| new.dir.dentry.move_entries());
+            let _there = there.transpose()?;
             let _leaving = replaced.and_then(|replaced| new.dir.dentry.leaving(&replaced.dentry));
             let (from, to) = (old.dir.inode(), new.dir.inode());
             from.rename(old_name, to, new_name, mode)?;
