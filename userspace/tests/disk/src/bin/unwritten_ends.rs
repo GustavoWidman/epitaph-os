@@ -1,6 +1,7 @@
 //! A write that makes a file longer and whose end a punched hole or a direct
 //! write takes over before it reached the disk: the file keeps its new length,
-//! over another mount too.
+//! over another mount too, and blocks can be taken out of it and put in up to
+//! that.
 
 use std::fs::{self, File};
 use std::os::fd::AsRawFd;
@@ -17,7 +18,9 @@ const ROOT: &str = "/unwritten-ends";
 const PAGE: usize = 4096;
 const KEEP_SIZE: u64 = 1;
 const PUNCH_HOLE: u64 = 2;
+const COLLAPSE_RANGE: u64 = 8;
 const ZERO_RANGE: u64 = 0x10;
+const INSERT_RANGE: u64 = 0x20;
 
 fn run(tool: &str, args: &[&str]) {
     let status = Command::new(format!("/nix/profile/disk/{tool}"))
@@ -63,15 +66,31 @@ fn main() {
             ("punched", PUNCH_HOLE | KEEP_SIZE),
             ("zeroed", ZERO_RANGE | KEEP_SIZE),
         ] {
-            let path = format!("{ROOT}/{what}");
-            let file = must(File::create_new(&path), "create");
-            must(file.write_all_at(&[1; PAGE], 0), "write");
-            must(file.sync_all(), "fsync");
-            must(file.write_all_at(&[2; 100], 9 * PAGE as u64 - 100), "write");
-            let args = [file.as_raw_fd() as u64, hole, 8 * PAGE as u64, PAGE as u64];
-            let made = call(Sys::fallocate, args);
-            expect(made, Ok(0), &format!("blocks of {block}, {path}"));
-            files.push((path, 9 * PAGE));
+            for (then, mode) in [("", 0), ("-cut", COLLAPSE_RANGE), ("-put", INSERT_RANGE)] {
+                let path = format!("{ROOT}/{what}{then}");
+                let file = must(File::create_new(&path), "create");
+                must(file.write_all_at(&[1; PAGE], 0), "write");
+                must(file.sync_all(), "fsync");
+                must(file.write_all_at(&[2; 100], 9 * PAGE as u64 - 100), "write");
+                let allocate = |mode: u64, at: usize, len: usize| {
+                    let args = [file.as_raw_fd() as u64, mode, at as u64, len as u64];
+                    expect(
+                        call(Sys::fallocate, args),
+                        Ok(0),
+                        &format!("blocks of {block}, {path}, mode {mode:#x}"),
+                    );
+                };
+                allocate(hole, 8 * PAGE, PAGE);
+                let len = match mode {
+                    COLLAPSE_RANGE => 8 * PAGE,
+                    INSERT_RANGE => 10 * PAGE,
+                    _ => 9 * PAGE,
+                };
+                if mode != 0 {
+                    allocate(mode, 6 * PAGE, PAGE);
+                }
+                files.push((path, len));
+            }
         }
         files.push((overwritten(), 9 * PAGE));
         run("umount", &[ROOT]);

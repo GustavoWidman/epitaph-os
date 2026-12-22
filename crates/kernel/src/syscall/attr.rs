@@ -380,7 +380,9 @@ pub(crate) fn allocate(file: &OpenFile, mode: u32, offset: i64, len: i64) -> Res
     {
         return Err(Errno::EPERM);
     }
-    if !mode.contains(FallocFlags::FALLOC_FL_KEEP_SIZE) {
+    let shifts = mode
+        .intersects(FallocFlags::FALLOC_FL_COLLAPSE_RANGE | FallocFlags::FALLOC_FL_INSERT_RANGE);
+    if !shifts && !mode.contains(FallocFlags::FALLOC_FL_KEEP_SIZE) {
         check_new_size(location, offset.saturating_add(len) as u64)?;
     }
     super::rw::writing(file, || {

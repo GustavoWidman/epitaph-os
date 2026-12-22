@@ -92,6 +92,7 @@ use super::{
 };
 
 mod fiemap;
+mod shift;
 mod trim;
 pub use fiemap::{fiemap, swap_runs};
 
@@ -2707,7 +2708,7 @@ impl Node {
 
     /// Raises the size on the disk to the one programs see, where writeback
     /// has not: a change is about to drop the data at the end that would
-    /// have.
+    /// have, or needs the end itself.
     fn record_size(&self, fs: &mut Filesystem<Source>) -> Result<(), Error> {
         let size = self.size();
         if size > self.raw.lock().size {
@@ -4087,6 +4088,12 @@ impl Inode for Node {
             .ok_or(Errno::EFBIG)?;
         if len == 0 {
             return Err(Errno::EINVAL);
+        }
+        if mode == FallocFlags::FALLOC_FL_COLLAPSE_RANGE
+            || mode == FallocFlags::FALLOC_FL_INSERT_RANGE
+        {
+            let insert = mode == FallocFlags::FALLOC_FL_INSERT_RANGE;
+            return self.shift(insert, offset, len);
         }
         let keep_size = mode.contains(FallocFlags::FALLOC_FL_KEEP_SIZE);
         let now = now();

@@ -498,6 +498,35 @@ impl Rig {
         Ok(())
     }
 
+    /// Takes `len` bytes at `offset` out of file `ino`.
+    pub fn collapse(&mut self, ino: u32, offset: u64, len: u64) -> Result<(), Error> {
+        let now = self.now();
+        let inode = self.fs.collapse(ino, offset, len, now)?;
+        self.shifted(&inode, |content| {
+            content.drain(offset as usize..(offset + len) as usize);
+        });
+        Ok(())
+    }
+
+    /// Puts a hole of `len` bytes at `offset` of file `ino`.
+    pub fn insert_range(&mut self, ino: u32, offset: u64, len: u64) -> Result<(), Error> {
+        let now = self.now();
+        let inode = self.fs.insert_range(ino, offset, len, now)?;
+        self.shifted(&inode, |content| {
+            let at = offset as usize;
+            content.splice(at..at, std::iter::repeat_n(0, len as usize));
+        });
+        Ok(())
+    }
+
+    fn shifted(&mut self, inode: &Inode, change: impl FnOnce(&mut Vec<u8>)) {
+        let Some(Node::File(content)) = self.model.nodes.get_mut(&inode.ino) else {
+            panic!("{} is no file of the model", inode.ino);
+        };
+        change(content);
+        assert_eq!(inode.size, content.len() as u64);
+    }
+
     pub fn unlink(&mut self, dir: u32, name: &[u8]) -> Result<(), Error> {
         let now = self.now();
         let inode = self.fs.unlink(dir, name, now)?;

@@ -133,7 +133,8 @@ impl Inode {
         self.flags & INLINE_DATA_FL != 0
     }
 
-    pub(crate) fn has_extents(&self) -> bool {
+    /// Extents map the data, not the direct and indirect blocks of ext3.
+    pub fn has_extents(&self) -> bool {
         self.flags & EXTENTS_FL != 0
     }
 

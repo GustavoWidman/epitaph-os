@@ -554,10 +554,23 @@ impl<S: BlockSource> Filesystem<S> {
         start: u64,
         end: u64,
     ) -> Result<(), Error> {
+        self.cut_extents(inode, start, end, false)
+    }
+
+    /// [`Filesystem::remove_extents`] that also moves what follows `end`
+    /// back to `start` if it is to `close` the gap.
+    pub(crate) fn cut_extents(
+        &mut self,
+        inode: &mut Inode,
+        start: u64,
+        end: u64,
+        close: bool,
+    ) -> Result<(), Error> {
         let (extents, nodes) = self.load_extents(inode)?;
         // A block map may have indirect blocks that map nothing.
         let bare = extents.is_empty() && !nodes.is_empty();
-        if !bare && !extents.iter().any(|e| e.logical < end && e.end() > start) {
+        let changes = |e: &Extent| e.end() > start && (close || e.logical < end);
+        if !bare && !extents.iter().any(changes) {
             return Ok(());
         }
         let mut kept = Vec::with_capacity(extents.len() + 1);
@@ -585,6 +598,12 @@ impl<S: BlockSource> Filesystem<S> {
                 });
             }
         }
+        if close {
+            for e in kept.iter_mut().filter(|e| e.logical >= end) {
+                e.logical -= end - start;
+            }
+            coalesce(&mut kept);
+        }
         for &(physical, len) in &freed {
             self.ready_to_free(physical, len)?;
         }
@@ -606,6 +625,39 @@ impl<S: BlockSource> Filesystem<S> {
             inode.blocks = inode.blocks.saturating_sub(len * spb);
         }
         Ok(())
+    }
+
+    /// Moves what `inode` maps from logical block `at` on up by `len`
+    /// blocks, which leaves a hole. Changes nothing when it fails.
+    pub(crate) fn insert_hole(
+        &mut self,
+        inode: &mut Inode,
+        at: u64,
+        len: u64,
+    ) -> Result<(), Error> {
+        let (extents, nodes) = self.load_extents(inode)?;
+        let Some(last) = extents.last().filter(|last| last.end() > at) else {
+            return Ok(());
+        };
+        if last.end() + len > LOGICAL_LIMIT {
+            return Err(Error::Invalid);
+        }
+        let mut moved = Vec::with_capacity(extents.len() + 1);
+        for e in extents {
+            let before = at.saturating_sub(e.logical).min(e.len);
+            if before > 0 {
+                moved.push(Extent { len: before, ..e });
+            }
+            if before < e.len {
+                moved.push(Extent {
+                    logical: e.logical + before + len,
+                    len: e.len - before,
+                    physical: e.physical + before,
+                    unwritten: e.unwritten,
+                });
+            }
+        }
+        self.store_extents(inode, &moved, nodes)
     }
 
     /// Marks the logical blocks `ranges` of `inode`, which are in order and
