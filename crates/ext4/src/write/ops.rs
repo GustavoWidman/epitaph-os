@@ -643,7 +643,7 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// Whether `inode` maps data blocks: not a fast symlink, a device or
     /// inline data.
-    fn has_data_blocks(&self, inode: &Inode) -> bool {
+    pub(crate) fn has_data_blocks(&self, inode: &Inode) -> bool {
         matches!(
             inode.file_type(),
             FileType::Regular | FileType::Directory | FileType::Symlink
