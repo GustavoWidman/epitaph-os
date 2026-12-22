@@ -407,6 +407,10 @@ fn control(files: &FdTable, personality: Personality, fd: i32, cmd: u32, arg: u6
             files.set_cloexec(fd, arg & u64::from(FcntlCmd::FD_CLOEXEC.0) != 0)?;
             Ok(0)
         }
+        FcntlCmd::F_DUPFD_QUERY => {
+            let file = files.get(fd)?;
+            Ok(u64::from(Arc::ptr_eq(&file, &files.get(arg as i32)?)))
+        }
         FcntlCmd::F_CREATED_QUERY => Ok(u64::from(files.get(fd)?.created())),
         FcntlCmd::F_GETFL => Ok(locks::leases::flags(&*files.get(fd)?)
             .encode(personality)
