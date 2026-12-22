@@ -74,7 +74,6 @@ pub struct Connection {
     snd_wnd: usize,
     max_snd_wnd: usize,
     snd_wl1: Seq,
-    snd_wl2: Seq,
     snd_wscale: u8,
     send: SendQueue,
     /// The program shut down writing: a FIN follows the data.
@@ -203,7 +202,6 @@ impl Connection {
             snd_wnd: 0,
             max_snd_wnd: 0,
             snd_wl1: Seq(0),
-            snd_wl2: iss,
             snd_wscale: 0,
             send: SendQueue::default(),
             fin_wanted: false,
@@ -666,7 +664,6 @@ impl Connection {
         self.snd_una = self.snd_end;
         self.snd_nxt = self.snd_end;
         self.snd_max = self.snd_end;
-        self.snd_wl2 = self.snd_end;
         self.rexmit_hint = self.snd_end;
         let segments = length.div_ceil(self.mss).max(1) as u32;
         self.stats.segs_out += segments;
@@ -985,7 +982,6 @@ impl Connection {
             self.snd_wnd = usize::from(segment.header.window);
             self.max_snd_wnd = self.snd_wnd;
             self.snd_wl1 = segment.seq();
-            self.snd_wl2 = ack;
             self.rto_at = None;
             self.retries = 0;
             if let Some((_, at)) = self.rtt_sample.take() {
@@ -1115,7 +1111,6 @@ impl Connection {
             self.snd_una = self.iss + 1;
             self.snd_nxt = self.snd_nxt.max(self.snd_una);
             self.snd_wl1 = segment.seq();
-            self.snd_wl2 = ack;
             self.snd_wnd = usize::from(segment.header.window) << self.snd_wscale;
             self.max_snd_wnd = self.snd_wnd;
             self.rearm_keepalive(now);
@@ -1171,6 +1166,7 @@ impl Connection {
         }
         let window = usize::from(segment.header.window) << self.snd_wscale;
         let window_changed = window != self.snd_wnd;
+        let takes_window = self.takes_window(segment, window);
         let mut events = Events::NONE;
         if ack > self.snd_una {
             events |= self.new_ack(now, ack, out);
@@ -1182,13 +1178,11 @@ impl Connection {
         {
             self.duplicate_ack(now, out);
         }
-        let seq = segment.seq();
-        if self.snd_wl1 < seq || (self.snd_wl1 == seq && self.snd_wl2 <= ack) {
+        if takes_window {
             let opened = window > self.snd_wnd;
             self.snd_wnd = window;
             self.max_snd_wnd = self.max_snd_wnd.max(window);
-            self.snd_wl1 = seq;
-            self.snd_wl2 = ack;
+            self.snd_wl1 = segment.seq();
             if window > 0 && opened {
                 if self.persist_at.take().is_some() {
                     self.unacked_since = None;
@@ -1197,6 +1191,17 @@ impl Connection {
             }
         }
         Some(events)
+    }
+
+    /// Whether `segment` says what window there is, rather than what there was
+    /// before one that overtook it. Of two that say the same but for that, the
+    /// wider window is the later one, as on Linux.
+    fn takes_window(&self, segment: &Segment, window: usize) -> bool {
+        let (seq, ack) = (segment.seq(), segment.ack());
+        ack > self.snd_una
+            || ack == self.snd_una
+                && (seq > self.snd_wl1
+                    || seq == self.snd_wl1 && (window > self.snd_wnd || window == 0))
     }
 
     fn new_ack(&mut self, now: Instant, ack: Seq, out: &mut impl Output) -> Events {
@@ -1891,7 +1896,7 @@ fn default_mss(remote: SocketAddr) -> usize {
 mod tests {
     use super::*;
     use crate::Packet;
-    use alloc::vec::Vec;
+    use alloc::{vec, vec::Vec};
 
     fn segment(packet: Packet) -> Segment {
         Segment::parse(&ip::parse(packet).unwrap()).unwrap()
@@ -1955,5 +1960,62 @@ mod tests {
                 assert_eq!(resent.len(), sent[i + 1].len());
             }
         }
+    }
+
+    /// Two ends that are connected at the start of time.
+    fn connected(config: Config) -> (Connection, Connection) {
+        let local = "192.0.2.1:1234".parse().unwrap();
+        let remote = "192.0.2.2:5678".parse().unwrap();
+        let now = Instant(0);
+        let mut wire = Vec::new();
+        let mut tx = Connection::connect(config, local, remote, Seq(1), 0, now);
+        tx.output(now, &mut wire);
+        let syn = segment(wire.pop().unwrap());
+        let mut rx = Connection::accept(config, remote, local, &syn, Seq(10), 0, now);
+        rx.output(now, &mut wire);
+        tx.input(now, &segment(wire.pop().unwrap()), &mut wire);
+        rx.input(now, &segment(wire.pop().unwrap()), &mut wire);
+        assert!(wire.is_empty());
+        // As after the first segments, which are all acknowledged at once.
+        rx.quick_ack(false);
+        (tx, rx)
+    }
+
+    /// The segments of `count` times the MSS that `tx` sends at the start of
+    /// time.
+    fn stream(tx: &mut Connection, count: usize) -> Vec<Segment> {
+        assert!(count <= INITIAL_WINDOW);
+        let data = vec![42; count * tx.mss()];
+        assert_eq!(tx.write(&data, false), data.len());
+        let mut sent = Vec::new();
+        tx.output(Instant(0), &mut sent);
+        assert_eq!(sent.len(), count);
+        sent.into_iter().map(segment).collect()
+    }
+
+    #[test]
+    fn a_late_acknowledgment_does_not_narrow_the_window() {
+        let (mut tx, mut rx) = connected(Config::default());
+        let mut answers = Vec::new();
+        for sent in stream(&mut tx, 4) {
+            rx.input(Instant(0), &sent, &mut answers);
+        }
+        rx.show_window();
+        let early = segment(answers.pop().unwrap());
+        while rx.read(usize::MAX).is_some() {}
+        rx.ack_now = true;
+        rx.output(Instant(0), &mut answers);
+        let late = segment(answers.pop().unwrap());
+        assert_eq!(early.ack(), late.ack());
+        assert!(early.header.window < late.header.window);
+        tx.input(Instant(0), &late, &mut Vec::new());
+        let window = tx.snd_wnd;
+        tx.input(Instant(0), &early, &mut Vec::new());
+        assert_eq!(tx.snd_wnd, window);
+        // One that shuts it counts, as nothing else would say so.
+        let mut shut = early;
+        shut.header.window = 0;
+        tx.input(Instant(0), &shut, &mut Vec::new());
+        assert_eq!(tx.snd_wnd, 0);
     }
 }
