@@ -17,7 +17,7 @@ use super::{
 use crate::{
     cgroup,
     fs::nameless,
-    mm::{VirtAddr, PAGE_SIZE},
+    mm::{user::Vma, VirtAddr, PAGE_SIZE},
     namespace::{self, Clock, Namespace, NetNs, PidNs, TimeNs},
     process::{self, capable, current, events_of, trace::access, Events, Mm, Pid, Process, Thread},
     sched::Task,
@@ -749,11 +749,16 @@ fn title(mm: &Mm, place: Range<u64>) -> Vec<u8> {
     text
 }
 
-/// Copies the memory at `start` to `buf`, up to the first page that is gone,
-/// and returns how much that is. Pages in swap or of files come in.
+/// Copies the memory at `start` to `buf`, up to the first page that is gone
+/// or of a file, and returns how much that is. Whoever lists the processes
+/// must not wait for a page that another program's file may never give.
 fn copy(mm: &Mm, start: u64, buf: &mut [u8]) -> usize {
     mm.by_page(start, buf.len(), |space, at, part| {
-        space.copy_from_user(VirtAddr::new(at), &mut buf[part])
+        let at = VirtAddr::new(at);
+        if !space.vma_at(at).is_some_and(Vma::is_anonymous) {
+            return Err(Errno::EFAULT);
+        }
+        space.copy_from_user(at, &mut buf[part])
     })
 }
 
