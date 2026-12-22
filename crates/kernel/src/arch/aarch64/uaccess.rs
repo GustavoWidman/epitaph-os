@@ -110,6 +110,23 @@ unsafe extern "C" {
     fn aarch64_user_copy_to_bytes(dst: *mut u8, src: *const u8, len: usize) -> Copied;
 }
 
+/// `address`, which is below `USER_END`, without the bit that would make it one
+/// of the kernel's where the CPU only guesses that it is below. The compiler
+/// must not know what comes out.
+#[inline(always)]
+pub fn limited(address: u64) -> u64 {
+    let mut limited = address;
+    // SAFETY: this only changes a register.
+    unsafe {
+        core::arch::asm!(
+            "bic {0}, {0}, #(1 << 55)",
+            inout(reg) limited,
+            options(pure, nomem, nostack, preserves_flags),
+        );
+    }
+    limited
+}
+
 /// Copies `len` bytes from user memory at `src` to `dst`, 32 at a time.
 ///
 /// # Safety

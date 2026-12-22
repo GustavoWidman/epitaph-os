@@ -65,8 +65,11 @@ x86_64_trap_stubs:
 x86_64_trap_common:
     sub rsp, 8
     test byte ptr [rsp + FRAME_CS - FRAME_GPRS], 3
-    jz x86_64_trap_save
+    jz x86_64_trap_fence
     swapgs
+// The CPU may guess wrong about the jump and use the GS base of the program.
+x86_64_trap_fence:
+    lfence
 x86_64_trap_save:
     push_gprs
     mov qword ptr [rsp + FRAME_GPRS], -1
@@ -104,6 +107,7 @@ x86_64_debug_entry:
 // One from user space goes on from the task's stack, like any other trap.
 3:
     swapgs
+    lfence
     push rax
     push rbx
     mov rax, rsp

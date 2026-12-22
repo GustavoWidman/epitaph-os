@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use super::{check, Test, TestResult};
 use crate::{
     mm::user::{self, Access, AddressSpace, Backing, Placement, Protection, Sharing, VmaName},
-    mm::{VirtAddr, PAGE_SIZE},
+    mm::{VirtAddr, PAGE_SIZE, USER_END},
     uaccess,
 };
 
@@ -20,7 +20,30 @@ pub(super) const TESTS: &[Test] = &[
     ("no_access", no_access),
     ("copy_on_write", copy_on_write),
     ("forks_during_copy", forks_during_copy),
+    ("limited", limited),
 ];
+
+/// What bounds the address of a copy where the CPU runs ahead of the check
+/// leaves those of programs as they are, and none of the kernel's.
+fn limited() -> TestResult {
+    #[cfg(target_arch = "aarch64")]
+    use crate::arch::aarch64::uaccess::limited;
+    #[cfg(target_arch = "x86_64")]
+    use crate::arch::x86_64::uaccess::limited;
+
+    for address in [0, 1, PAGE, USER_END - 1, USER_END] {
+        check(limited(address) == address, "a user address changed")?;
+    }
+    let of_kernel = TESTS.as_ptr() as u64;
+    for address in [of_kernel, u64::MAX] {
+        // Bit 55 chooses the half on both, whatever the CPU ignores above it.
+        check(
+            limited(address) & 1 << 55 == 0,
+            "an address of the kernel stayed one",
+        )?;
+    }
+    Ok(())
+}
 
 /// Runs `test` with `space` loaded on this CPU.
 fn loaded(
