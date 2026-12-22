@@ -35,6 +35,60 @@ const UNITS: [(&[&str], Usec); 9] = [
     (&["years", "year", "y"], 31_557_600 * SEC),
 ];
 
+/// More CPUs than a set of them can name.
+const CPUS: u32 = 8192;
+
+/// CPUs or memory nodes, in order: numbers and ranges such as `0-3`, with
+/// commas or blanks between them.
+pub fn cpus(text: &str) -> Result<Vec<u32>, String> {
+    let mut cpus = Vec::new();
+    let words = text.split(|c: char| c == ',' || c.is_whitespace());
+    for word in words.filter(|word| !word.is_empty()) {
+        let (low, high) = word.split_once('-').unwrap_or((word, word));
+        let cpu = |text: &str| text.parse().ok().filter(|cpu: &u32| *cpu < CPUS);
+        match (cpu(low), cpu(high)) {
+            (Some(low), Some(high)) if low <= high => cpus.extend(low..=high),
+            _ => return Err(format!("not a range of CPUs: {word}")),
+        }
+    }
+    cpus.sort_unstable();
+    cpus.dedup();
+    Ok(cpus)
+}
+
+/// The numbers of the bits in `mask`, which is how the bus has a set of CPUs.
+pub fn cpus_in(mask: &[u8]) -> impl Iterator<Item = u32> + '_ {
+    let bits = (0..mask.len() * 8).filter(|bit| mask[bit / 8] & (1 << (bit % 8)) != 0);
+    bits.map(|bit| bit as u32)
+}
+
+/// The mask with a bit for each of `cpus`, which are in order, in the whole
+/// words that systemd sends.
+pub fn mask_of(cpus: &[u32]) -> Vec<u8> {
+    let mut mask = vec![0; cpus.last().map_or(0, |last| *last as usize / 64 * 8 + 8)];
+    for cpu in cpus {
+        mask[*cpu as usize / 8] |= 1 << (cpu % 8);
+    }
+    mask
+}
+
+/// `cpus`, which are in order, as [`cpus`](self::cpus) reads them.
+pub fn cpu_ranges(cpus: impl Iterator<Item = u32>) -> String {
+    let mut cpus = cpus.peekable();
+    let mut ranges = Vec::new();
+    while let Some(first) = cpus.next() {
+        let mut last = first;
+        while cpus.next_if_eq(&(last + 1)).is_some() {
+            last += 1;
+        }
+        ranges.push(match first == last {
+            true => first.to_string(),
+            false => format!("{first}-{last}"),
+        });
+    }
+    ranges.join(" ")
+}
+
 /// A time span such as `5min 20s`, `1.5h`, `infinity` or a bare number of
 /// seconds.
 pub fn span(text: &str) -> Option<Usec> {

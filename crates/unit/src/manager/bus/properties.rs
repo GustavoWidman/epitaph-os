@@ -35,7 +35,7 @@ use crate::manager::{
 use crate::name::Kind;
 use crate::specifier::Host;
 use crate::systemctl::Usage;
-use crate::value::{Exit, ExitSet, INFINITY, SEC};
+use crate::value::{mask_of, Exit, ExitSet, INFINITY, SEC};
 use crate::watchdog::{self, Ping};
 use crate::words::Environment;
 
@@ -171,6 +171,11 @@ impl<'a> Reader<'a> {
 
 pub(super) fn string(value: impl Into<String>) -> Value {
     Value::String(value.into())
+}
+
+/// A set of CPUs or memory nodes, which are in order.
+fn cpus(cpus: &[u32]) -> Value {
+    Value::Bytes(mask_of(cpus))
 }
 
 /// The empty string stands for what is not set.
@@ -1149,6 +1154,16 @@ const CGROUP: Table<Unit> = &[
     row("CPUQuotaPeriodUSec", "t", |unit, _| {
         U64(unit.resources.cpu_period)
     }),
+    row("AllowedCPUs", "ay", |unit, _| cpus(&unit.resources.cpus)),
+    row("StartupAllowedCPUs", "ay", |unit, _| {
+        cpus(&unit.resources.startup.cpus)
+    }),
+    row("AllowedMemoryNodes", "ay", |unit, _| {
+        cpus(&unit.resources.nodes)
+    }),
+    row("StartupAllowedMemoryNodes", "ay", |unit, _| {
+        cpus(&unit.resources.startup.nodes)
+    }),
     row("MemoryAccounting", "b", |unit, _| {
         Bool(unit.resources.memory_accounting)
     }),
@@ -1257,6 +1272,8 @@ const USAGE: Table<Usage> = &[
     row("CPUUsageNSec", "t", |usage, _| {
         U64(usage.cpu.map_or(INFINITY, |cpu| cpu.saturating_mul(1000)))
     }),
+    row("EffectiveCPUs", "ay", |usage, _| cpus(&usage.cpus)),
+    row("EffectiveMemoryNodes", "ay", |usage, _| cpus(&usage.nodes)),
     row("MemoryCurrent", "t", |usage, _| {
         U64(usage.memory.unwrap_or(INFINITY))
     }),

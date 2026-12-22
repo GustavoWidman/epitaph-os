@@ -205,6 +205,9 @@ impl Options {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Usage {
     pub cpu: Option<Usec>,
+    /// The CPUs and the memory nodes it has, in order, if the kernel says.
+    pub cpus: Vec<u32>,
+    pub nodes: Vec<u32>,
     pub memory: Option<u64>,
     pub memory_peak: Option<u64>,
     pub tasks: Option<u64>,
