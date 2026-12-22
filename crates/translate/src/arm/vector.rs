@@ -29,7 +29,10 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
     // instructions, which share fields with it, set only bit 28.
     let advanced = !i.bit(28) || i.bit(30);
     if ((w >> 24 == 0x1e || w & 0xffa0fc00 == 0x7ea0d400) && scalar_math(b, i, dst, x, y, bits))
-        || advanced && (super::saturating::narrowing(b, i, dst, x).is_some())
+        || advanced
+            && (super::saturating::narrowing(b, i, dst, x).is_some()
+                || super::halving::decode(b, i, dst, x, y).is_some()
+                || super::long::decode(b, i, dst, x, y).is_some())
         || super::lanes::integer(b, i, dst, x, y).is_some()
         || super::lanes::floating(b, i, dst, x, y).is_some()
     {
