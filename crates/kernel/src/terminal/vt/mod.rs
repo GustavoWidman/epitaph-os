@@ -199,6 +199,8 @@ fn draw(mut display: Display) {
     let mut renderer = Renderer::new(face.font(), display.format);
     let mut frame = screen::Terminal::new(1, 1, 0);
     loop {
+        // Without a picture to draw, only the wait for more sleeps.
+        sched::reschedule_if_needed();
         WORK.wait_until(|| DIRTY.swap(false, Ordering::AcqRel).then_some(()));
         let Ok(terminal) = get(0) else { continue };
         if let Some(cursor) = &mut cursor {
