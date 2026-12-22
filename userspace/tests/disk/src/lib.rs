@@ -21,6 +21,23 @@ fn splitmix64(seed: u64) -> u64 {
     z ^ (z >> 31)
 }
 
+/// The device and the filesystem type of the root, from `/proc/mounts`.
+pub fn root() -> (String, String) {
+    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+    let root = mounts.lines().find_map(|line| {
+        let mut fields = line.split(' ');
+        let (device, at, fstype) = (fields.next()?, fields.next()?, fields.next()?);
+        (at == "/").then(|| (device.to_string(), fstype.to_string()))
+    });
+    root.unwrap_or_else(|| cases::fail("/proc/mounts names no device for /"))
+}
+
+/// Whether the root is a Cairn volume, which cannot allocate blocks before
+/// they are written and has no limit of inodes.
+pub fn is_on_cairn() -> bool {
+    root().1 == "cairn"
+}
+
 /// The 64-bit FNV-1a hash of `data`, which xtask computes the same way to
 /// check what the tests wrote.
 pub fn fnv64(data: &[u8]) -> u64 {

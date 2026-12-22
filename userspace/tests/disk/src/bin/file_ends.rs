@@ -11,6 +11,7 @@ use std::thread;
 use cases::fail;
 use cases::identity::{expect, must};
 use cases::raw::{call, Sys};
+use disk::is_on_cairn;
 
 const PAGE: usize = 4096;
 const KEEP_SIZE: u64 = 1;
@@ -32,6 +33,7 @@ fn past_the_end() {
     for len in [100, PAGE, PAGE + 100, 3 * PAGE + 1] {
         for (mode, start) in [PUNCH_HOLE | KEEP_SIZE, ZERO_RANGE | KEEP_SIZE, ZERO_RANGE]
             .into_iter()
+            .filter(|mode| mode & PUNCH_HOLE != 0 || !is_on_cairn())
             .flat_map(|mode| [(mode, 0), (mode, 50)])
         {
             let what = format!("{len} bytes, mode {mode:#x} from {start}");

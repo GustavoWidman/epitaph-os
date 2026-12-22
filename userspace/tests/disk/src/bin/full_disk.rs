@@ -12,7 +12,10 @@ use std::os::unix::io::AsRawFd;
 
 use cases::fail;
 use cases::raw::{call, Sys};
-use disk::written::{finish, must, write_new, Model, Rng};
+use disk::{
+    is_on_cairn,
+    written::{finish, must, write_new, Model, Rng},
+};
 use std::os::unix::fs::FileExt;
 
 const ROOT: &str = "/written/full";
@@ -54,6 +57,15 @@ fn free_bytes() -> u64 {
     stats.f_bfree * stats.f_bsize as u64
 }
 
+/// Writes `len` bytes, for a filesystem that allocates only what is written.
+fn fill(mut file: &File, len: u64, rng: &mut Rng) {
+    let chunk = rng.bytes(1 << 20);
+    for _ in 0..len / chunk.len() as u64 {
+        must(file.write_all(&chunk), "filling the disk");
+    }
+    must(file.sync_all(), "fsync of the filler");
+}
+
 fn main() {
     let mut rng = Rng(0x6675_6c6c);
     let mut model = Model::new();
@@ -63,8 +75,11 @@ fn main() {
     // SAFETY: a plain call.
     unsafe { sync() };
     let len = free_bytes().saturating_sub(ROOM);
+    let allocates = !is_on_cairn();
+    if !allocates {
+        fill(&file, len, &mut rng);
     // SAFETY: a plain call on an open descriptor.
-    if unsafe { fallocate(file.as_raw_fd(), 0, 0, len as i64) } != 0 {
+    } else if unsafe { fallocate(file.as_raw_fd(), 0, 0, len as i64) } != 0 {
         fail(format!(
             "fallocate of {len} bytes failed: {}",
             io::Error::last_os_error()
@@ -89,7 +104,9 @@ fn main() {
     let reserved = format!("{ROOT}/reserved");
     let space = must(File::create(&reserved), "create for preallocation");
     let fd = space.as_raw_fd() as u64;
-    cases::identity::must(call(Sys::fallocate, [fd, 0, 512, 65536]), "preallocate");
+    if allocates {
+        cases::identity::must(call(Sys::fallocate, [fd, 0, 512, 65536]), "preallocate");
+    }
     let path = format!("{ROOT}/too-big");
     let mut file = must(File::create(&path), "creating");
     let chunk = rng.bytes(1 << 20);
@@ -105,13 +122,15 @@ fn main() {
         fail(format!("a write past the disk's room failed with {err}"));
     }
     must(file.sync_all(), "fsync of what fitted");
-    must(
-        space.write_all_at(&[1; 65536], 512),
-        "write reserved blocks on a full disk",
-    );
-    cases::identity::must(call(Sys::fallocate, [fd, 3, 512, 32768]), "punch a hole");
-    must(space.write_all_at(&[2; 10], 69632), "write after punch");
-    must(space.sync_all(), "sync after punch");
+    if allocates {
+        must(
+            space.write_all_at(&[1; 65536], 512),
+            "write reserved blocks on a full disk",
+        );
+        cases::identity::must(call(Sys::fallocate, [fd, 3, 512, 32768]), "punch a hole");
+        must(space.write_all_at(&[2; 10], 69632), "write after punch");
+        must(space.sync_all(), "sync after punch");
+    }
     drop(space);
     must(fs::remove_file(&reserved), "remove preallocation");
     drop(file);
