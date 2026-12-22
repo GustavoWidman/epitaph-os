@@ -739,24 +739,25 @@ pub fn wait_for_some() -> bool {
 }
 
 /// Waits a little for the machine to have memory again, in a thread that may
-/// hold something that a process needs to end: not for longer than `left`,
-/// which it takes the wait from. `false` if that is over.
-pub fn wait_a_little(left: &mut Duration) -> bool {
-    *left = left.saturating_sub(SOON);
-    !left.is_zero() && sched::with_current(|task| task.user().is_some_and(|me| rest(me, SOON)))
+/// hold something that a process needs to end: not past `until`, which the
+/// first wait sets to [`PATIENCE`] from then. `false` if that is over.
+pub fn wait_a_little(until: &mut Option<Instant>) -> bool {
+    let now = time::now();
+    now < *until.get_or_insert(now + PATIENCE)
+        && sched::with_current(|task| task.user().is_some_and(|me| rest(me, SOON)))
 }
 
 /// How long such a thread goes on waiting.
-pub const PATIENCE: Duration = Duration::from_secs(1);
+const PATIENCE: Duration = Duration::from_secs(1);
 
 /// What `get` returns once there is the memory it takes, or `ENOMEM` if that
 /// takes too long or the calling process is to end instead. For a thread that
 /// may hold something that a process needs to end.
 pub fn patiently<T>(mut get: impl FnMut() -> Result<T, Errno>) -> Result<T, Errno> {
-    let mut left = PATIENCE;
+    let mut until = None;
     loop {
         match get() {
-            Err(Errno::ENOMEM) if settle_later() && wait_a_little(&mut left) => {}
+            Err(Errno::ENOMEM) if settle_later() && wait_a_little(&mut until) => {}
             got => return got,
         }
     }
