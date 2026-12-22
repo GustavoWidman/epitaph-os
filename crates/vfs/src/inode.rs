@@ -12,6 +12,7 @@ use spin::Mutex;
 use crate::ahead::Nearby;
 use crate::inotify::Identity;
 use crate::names::Known;
+use crate::tag::Tag;
 use crate::{Access, Acl, AclKind, Acls, Cred, Errno, FileOps, Page, Path, Result, Told, Watcher};
 
 pub const S_ISUID: u32 = 0o4000;
@@ -632,6 +633,12 @@ pub trait Inode: Any + Send + Sync {
     /// mode and access list is told there. Nothing else decides who may
     /// search it but [`Inode::lends`], which may be asked once for all.
     fn known(&self) -> Option<&Known> {
+        None
+    }
+
+    /// What is kept with the object, which every one with pages to map has.
+    /// `None` in a filesystem that makes an inode anew at each lookup.
+    fn tag(&self) -> Option<&Tag> {
         None
     }
 

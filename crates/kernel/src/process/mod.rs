@@ -52,7 +52,7 @@ use core::{
 use ::cred::{Cred, UserNs};
 use abi::{KernelSigaction, Personality, Pod, Rlimit, SigaltStack, Signal};
 use spin::Once;
-use vfs::{FdTable, FsContext, OpenFile, PollEvents, PollHead, Watcher};
+use vfs::{FdTable, FsContext, OpenFile, PollEvents, PollHead, Serial, Watcher};
 
 use self::alarm::Alarm;
 pub use self::clone::{clone, forks, CloneArgs};
@@ -1068,6 +1068,8 @@ impl PollHead for Process {
 /// that share it (`CLONE_VM`) share the `Arc`.
 pub struct Mm {
     root: Arc<Root>,
+    /// A number that no other address space has or had.
+    serial: Serial,
     /// The address space, and what the faults of each CPU that shared it
     /// brought and took, which [`Mm::alone`] counts in it.
     space: SplitLock<AddressSpace, Faulted>,
@@ -1086,6 +1088,7 @@ impl Mm {
     pub fn new(space: AddressSpace) -> Arc<Mm> {
         let mm = Arc::new(Mm {
             root: space.root().clone(),
+            serial: Serial::given(),
             space: SplitLock::new(space),
             has_grown: AtomicBool::new(false),
             threads: AtomicU32::new(0),
@@ -1104,6 +1107,10 @@ impl Mm {
         let barriers = self.barriers.load(Ordering::Relaxed);
         child.barriers.store(barriers, Ordering::Relaxed);
         Ok(child)
+    }
+
+    pub fn serial(&self) -> u64 {
+        self.serial.get()
     }
 
     pub fn barriers(&self) -> &AtomicU32 {
@@ -1337,12 +1344,18 @@ impl Mm {
 /// takes a truncated file's pages out of every address space. So whoever
 /// waited for the process, or needs the memory that its end was to free,
 /// finds it free.
-struct ThreadMm(Arc<Mm>);
+struct ThreadMm {
+    mm: Arc<Mm>,
+    /// Its number, kept here because every futex call needs that and nothing
+    /// else of it.
+    serial: u64,
+}
 
 impl ThreadMm {
     fn new(mm: Arc<Mm>) -> ThreadMm {
         mm.threads.fetch_add(1, Ordering::Relaxed);
-        ThreadMm(mm)
+        let serial = mm.serial();
+        ThreadMm { mm, serial }
     }
 }
 
@@ -1350,13 +1363,13 @@ impl core::ops::Deref for ThreadMm {
     type Target = Arc<Mm>;
 
     fn deref(&self) -> &Arc<Mm> {
-        &self.0
+        &self.mm
     }
 }
 
 impl Drop for ThreadMm {
     fn drop(&mut self) {
-        if self.threads.fetch_sub(1, Ordering::AcqRel) == 1 {
+        if self.mm.threads.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.with_turns(AddressSpace::clear);
         }
     }
@@ -2023,6 +2036,12 @@ pub fn with_fs<R>(f: impl FnOnce(&FsContext) -> R) -> R {
 #[inline]
 pub fn with_mm<R>(f: impl FnOnce(&Arc<Mm>) -> R) -> R {
     with_resources(|own| f(own.mm.as_ref().expect("thread has exited")))
+}
+
+/// The number of the calling thread's address space.
+#[inline]
+pub fn mm_serial() -> u64 {
+    with_resources(|own| own.mm.as_ref().expect("thread has exited").serial)
 }
 
 /// `SS_DISABLE`: no alternate signal stack.

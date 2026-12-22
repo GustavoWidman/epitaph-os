@@ -17,8 +17,9 @@ use cred::FILE_CAPS_XATTR;
 use vfs::{
     ahead::{Faults, Marks, Nearby, Reads},
     flags, Acl, AclKind, Acls, Arrival, Cached, Dev, DirEntry, DirectIo, FileType, FileUsage,
-    Handle, Inode, Known, Metadata, NewNode, NodeKind, Page, PageSet, RenameMode, SetAttr, TimeSet,
-    Told, Watcher, WriteAt, WriteErrors, PAGE_SIZE, S_ISGID, S_ISUID, XATTR_CREATE, XATTR_REPLACE,
+    Handle, Inode, Known, Metadata, NewNode, NodeKind, Page, PageSet, RenameMode, SetAttr, Tag,
+    TimeSet, Told, Watcher, WriteAt, WriteErrors, PAGE_SIZE, S_ISGID, S_ISUID, XATTR_CREATE,
+    XATTR_REPLACE,
 };
 
 use super::{disk::Disk, errno, file::Unsaved, now, report, Shared, INO64_GENERATION, PAGE};
@@ -90,6 +91,7 @@ pub(super) struct Node {
     /// `None` for a name it does not have.
     names: SpinLock<Names>,
     known: Known,
+    tag: Tag,
     /// Serializes the changes to the file's data and size.
     pub(super) io: RwLock<()>,
     /// Shared mappings that may store to the file.
@@ -211,6 +213,7 @@ impl Node {
             runs: AtomicBool::new(false),
             names: SpinLock::new(BTreeMap::new()),
             known: Known::default(),
+            tag: Tag::default(),
             io: RwLock::new(()),
             writable_maps: AtomicUsize::new(0),
             emptied: AtomicBool::new(false),
@@ -573,6 +576,10 @@ impl DirectIo for DirectRead {
 impl Inode for Node {
     fn usage(&self) -> Option<&FileUsage> {
         Some(&self.usage)
+    }
+
+    fn tag(&self) -> Option<&Tag> {
+        Some(&self.tag)
     }
 
     fn known(&self) -> Option<&Known> {

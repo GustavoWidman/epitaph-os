@@ -3,9 +3,13 @@
 //!
 //! A word is known by a key. A private futex, or any word in a private
 //! mapping, is the pair of its address space and its address; a word in a
-//! shared mapping is its physical address, or its place in the file for one
-//! on a disk, so every process that maps the page meets on it. Waiters sit in buckets by the hash of their key, each
-//! under its own lock, so that futexes on different words do not contend.
+//! shared mapping is the pair of the object that is mapped and the place
+//! there, so every process that maps it meets on it. Address spaces and
+//! objects go by numbers that are never given again: a waiter keeps neither
+//! of them alive, and may stay in its queue when the word is long gone.
+//!
+//! Waiters sit in buckets by the hash of their key, each under its own lock,
+//! so that futexes on different words do not contend.
 //! Lock order: a bucket, then the bucket with the higher index (only
 //! `requeue` holds two), then what `sched::wake` takes.
 
@@ -18,6 +22,7 @@ use vfs::{Line, PollEvents, Watcher};
 use crate::{
     mm::VirtAddr,
     process::{
+        self,
         signal::{self, Restart},
         Mm,
     },
@@ -32,22 +37,20 @@ pub const MATCH_ANY: u32 = u32::MAX;
 
 const BUCKETS: usize = 256;
 
-/// What a waiter sleeps on. Shared memory never goes to swap, so the frame
-/// of a shared word stays the same while it is mapped. A page of a file on a
-/// disk may go and come back in another frame, and private memory may go to
-/// swap: they are named by where they are in the file, and by where they are
-/// mapped.
+/// What a waiter sleeps on. The page of the word may go to the disk and come
+/// back in another frame, or go away and be made anew, which changes neither
+/// kind of key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
     Private {
-        mm: usize,
+        mm: u64,
         address: u64,
     },
     /// What [`AddressSpace::shared_place`] says.
     ///
     /// [`AddressSpace::shared_place`]: crate::mm::user::AddressSpace::shared_place
     Shared {
-        object: usize,
+        object: u64,
         place: u64,
     },
 }
@@ -55,8 +58,8 @@ pub enum Key {
 impl Key {
     fn bucket(self) -> usize {
         let (a, b) = match self {
-            Key::Private { mm, address } => (mm as u64, address),
-            Key::Shared { object, place } => (object as u64, place),
+            Key::Private { mm, address } => (mm, address),
+            Key::Shared { object, place } => (object, place),
         };
         let mixed = (a.rotate_left(29) ^ b).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         (mixed >> 56) as usize % BUCKETS
@@ -108,24 +111,32 @@ struct Waiter {
 static WAITERS: [IrqSpinLock<Line<Waiter>>; BUCKETS] =
     [const { IrqSpinLock::new(Line::new()) }; BUCKETS];
 
-/// The key of the word at `address` in `mm`. `private` is the
+/// The key of the word at `address` for the calling thread. `private` is the
 /// `FUTEX_PRIVATE_FLAG`: the caller promises only its own address space
 /// uses the word.
-pub fn key(mm: &Arc<Mm>, address: u64, private: bool) -> Result<Key, Errno> {
+pub fn key(address: u64, private: bool) -> Result<Key, Errno> {
     if !address.is_multiple_of(4) {
         return Err(Errno::EINVAL);
     }
-    let private_key = Key::Private {
-        mm: Arc::as_ptr(mm) as usize,
-        address,
-    };
-    if private {
-        return Ok(private_key);
+    match private {
+        true => Ok(Key::Private {
+            mm: process::mm_serial(),
+            address,
+        }),
+        false => process::with_mm(|mm| key_in(mm, address)),
     }
-    match mm.with_faults(|space| space.shared_place(VirtAddr::new(address)))? {
-        Some((object, place)) => Ok(Key::Shared { object, place }),
-        None => Ok(private_key),
-    }
+}
+
+/// The key of the word at `address`, a multiple of 4, in `mm`.
+fn key_in(mm: &Mm, address: u64) -> Result<Key, Errno> {
+    let place = mm.with_faults(|space| space.shared_place(VirtAddr::new(address)))?;
+    Ok(match place {
+        Some((object, place)) => Key::Shared { object, place },
+        None => Key::Private {
+            mm: mm.serial(),
+            address,
+        },
+    })
 }
 
 /// Reads the word under a bucket lock, which a page that is not in memory
@@ -392,7 +403,10 @@ pub fn requeue(
 /// Wakes `count` waiters on the word at `address`, for a thread's
 /// `clear_child_tid` at its exit.
 pub fn wake_address(mm: &Arc<Mm>, address: u64, count: u32) {
-    if let Ok(key) = key(mm, address, false) {
+    if !address.is_multiple_of(4) {
+        return;
+    }
+    if let Ok(key) = key_in(mm, address) {
         let _ = wake(key, count, MATCH_ANY);
     }
 }

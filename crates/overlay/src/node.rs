@@ -13,7 +13,7 @@ use spin::{Mutex, RwLock};
 use vfs::{
     ahead::Nearby, Access, Acl, AclKind, Arrival, Cached, Change, Dev, DirEntry, DirectIo, Errno,
     FileType, FileUsage, Inode, Known, Metadata, NewNode, Page, RenameMode, Result, SetAttr,
-    SleepyMutex, Told, Watcher, WriteAt, S_ISGID,
+    SleepyMutex, Tag, Told, Watcher, WriteAt, S_ISGID,
 };
 
 use crate::{
@@ -170,6 +170,7 @@ pub struct Node {
     place: Mutex<Option<Place>>,
     names: Mutex<Names>,
     known: Known,
+    tag: Tag,
     pub listing: Mutex<Option<Arc<Listing>>>,
     usage: FileUsage,
 }
@@ -191,6 +192,7 @@ impl Node {
             place: Mutex::new(None),
             names: Mutex::new(Names::default()),
             known: Known::default(),
+            tag: Tag::default(),
             listing: Mutex::new(None),
             usage,
         })
@@ -500,6 +502,10 @@ impl Place {
 }
 
 impl Inode for Node {
+    fn tag(&self) -> Option<&Tag> {
+        Some(&self.tag)
+    }
+
     fn known(&self) -> Option<&Known> {
         (self.file_type == FileType::Directory).then_some(&self.known)
     }

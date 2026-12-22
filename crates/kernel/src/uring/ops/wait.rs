@@ -153,7 +153,7 @@ impl Word {
     }
 
     fn key(&self) -> Result<futex::Key> {
-        futex::key(&current().thread().mm(), self.address, self.is_private)
+        futex::key(self.address, self.is_private)
     }
 }
 

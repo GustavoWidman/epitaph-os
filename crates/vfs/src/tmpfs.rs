@@ -34,7 +34,8 @@ use crate::flags::{STATX_ATTR_FLAGS, STATX_BTIME};
 use crate::{
     xattr, Acl, AclKind, Acls, Dev, DirEntry, Errno, FileSystem, FileType, FileUsage, FsStats,
     Handle, Host, Inode, Known, Metadata, NewNode, NodeKind, Page, RenameMode, Result, SetAttr,
-    SleepyMutex, TimeSet, WriteAt, Xattrs, NAME_MAX, PAGE_SIZE, S_ISGID, S_ISUID, WHITEOUT_DEV,
+    SleepyMutex, Tag, TimeSet, WriteAt, Xattrs, NAME_MAX, PAGE_SIZE, S_ISGID, S_ISUID,
+    WHITEOUT_DEV,
 };
 
 mod options;
@@ -420,6 +421,7 @@ struct Node {
     /// Whether it is in [`Shared::handed_out`].
     handed_out: AtomicBool,
     known: Known,
+    tag: Tag,
 }
 
 struct State {
@@ -632,6 +634,7 @@ impl Node {
             usage: FileUsage::default(),
             handed_out: AtomicBool::new(false),
             known: Known::default(),
+            tag: Tag::default(),
         }))
     }
 
@@ -875,6 +878,10 @@ impl Inode for Node {
 
     fn usage(&self) -> Option<&FileUsage> {
         Some(&self.usage)
+    }
+
+    fn tag(&self) -> Option<&Tag> {
+        Some(&self.tag)
     }
 
     fn known(&self) -> Option<&Known> {
