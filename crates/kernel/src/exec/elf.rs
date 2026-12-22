@@ -246,6 +246,7 @@ fn load_segment(
             protection = protection.union(right);
         }
     }
+    let runs = ph.flags & PF_X != 0;
     let mut map = |from: u64, to: u64, backing: Backing, name: VmaName| {
         space
             .map(
@@ -275,7 +276,7 @@ fn load_segment(
             }
             if ph.memsz > ph.filesz && file_bytes_end < file_pages_end {
                 let zeros = vec![0u8; (file_pages_end - file_bytes_end) as usize];
-                space.write_ignoring_protection(VirtAddr::new(file_bytes_end), &zeros)?;
+                space.write_ignoring_protection(VirtAddr::new(file_bytes_end), &zeros, runs)?;
             }
         }
         _ => {
@@ -287,7 +288,7 @@ fn load_segment(
             while offset < file_end {
                 let chunk = &mut buffer[..(file_end - offset).min(PAGE) as usize];
                 read_exact(file, offset, chunk)?;
-                space.write_ignoring_protection(VirtAddr::new(at), chunk)?;
+                space.write_ignoring_protection(VirtAddr::new(at), chunk, runs)?;
                 offset += chunk.len() as u64;
                 at += chunk.len() as u64;
             }
