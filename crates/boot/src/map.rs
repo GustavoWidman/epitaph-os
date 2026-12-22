@@ -58,26 +58,13 @@ impl Layout {
         memory_map: impl Iterator<Item = EfiMemoryDescriptor> + Clone,
     ) -> Result<Self, Error> {
         let memory_map = in_reach(memory_map);
-        let frames = Runs::of(
-            memory_map
-                .clone()
-                .filter(|range| memory_type_is_ram(range.memory_type))
-                .map(|range| pages(&range)),
-        );
+        let frames = frames(memory_map.clone());
         if frames.frames() == 0 {
             return Err(Error::NoRam);
         }
-        let wanted = (frames.frames() * FRAME_NOTE_SIZE).div_ceil(PAGE_SIZE as usize);
-
-        let usable = memory_map
-            .filter(EfiMemoryDescriptor::is_usable)
-            .map(|range| pages(&range));
-        let notes = usable
-            .clone()
-            .find(|range| range.len() >= wanted)
-            .map(|range| range.start..range.start + wanted)
+        let mut usable = usable(memory_map);
+        let notes = first_long_enough(usable.clone(), &frames, FRAME_NOTE_SIZE)
             .ok_or(Error::NoRoomForNotes)?;
-        let mut usable = usable;
         let low = usable.find_map(|range| {
             // The page at address 0 is no use to code that tells it from none.
             let range = range.start.max(1)..range.end.min(LOW_END);
@@ -92,6 +79,40 @@ impl Layout {
         });
         Ok(Self { frames, notes, low })
     }
+}
+
+/// Where a kernel that has `note_size` bytes to note on a frame puts its
+/// notes, by page number, if there is a place for them.
+pub fn place_for_notes(
+    memory_map: impl Iterator<Item = EfiMemoryDescriptor> + Clone,
+    note_size: usize,
+) -> Option<Range<usize>> {
+    let memory_map = in_reach(memory_map);
+    let frames = frames(memory_map.clone());
+    first_long_enough(usable(memory_map), &frames, note_size)
+}
+
+fn first_long_enough(
+    mut usable: impl Iterator<Item = Range<usize>>,
+    frames: &Runs,
+    note_size: usize,
+) -> Option<Range<usize>> {
+    let wanted = (frames.frames() * note_size).div_ceil(PAGE_SIZE as usize);
+    let range = usable.find(|range| range.len() >= wanted)?;
+    Some(range.start..range.start + wanted)
+}
+
+fn frames(memory_map: impl Iterator<Item = EfiMemoryDescriptor> + Clone) -> Runs {
+    let ram = memory_map.filter(|range| memory_type_is_ram(range.memory_type));
+    Runs::of(ram.map(|range| pages(&range)))
+}
+
+fn usable(
+    memory_map: impl Iterator<Item = EfiMemoryDescriptor> + Clone,
+) -> impl Iterator<Item = Range<usize>> + Clone {
+    memory_map
+        .filter(EfiMemoryDescriptor::is_usable)
+        .map(|range| pages(&range))
 }
 
 /// The ranges of `memory_map` as far as they lie below [`RAM_END`].

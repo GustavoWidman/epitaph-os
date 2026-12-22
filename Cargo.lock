@@ -1231,6 +1231,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kexec"
+version = "0.0.0"
+dependencies = [
+ "epitaph-boot",
+]
+
+[[package]]
 name = "keymap"
 version = "0.0.0"
 
