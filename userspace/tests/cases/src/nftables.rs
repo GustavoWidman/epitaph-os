@@ -40,8 +40,8 @@ pub const DROP: i32 = 0;
 pub const ACCEPT: i32 = 1;
 pub const JUMP: i32 = -3;
 
-/// The one table of every batch here.
-const TABLE: &[u8] = b"tests\0";
+/// The table of a batch that names no other.
+const TABLE: &str = "tests";
 
 fn text(name: &str) -> Vec<u8> {
     [name.as_bytes(), b"\0"].concat()
@@ -58,6 +58,7 @@ pub struct Batch {
     messages: Vec<Request>,
     generation: Option<u32>,
     family: u8,
+    table: Vec<u8>,
 }
 
 impl Default for Batch {
@@ -72,13 +73,21 @@ impl Batch {
             messages: Vec::new(),
             generation: None,
             family: INET,
+            table: text(TABLE),
         }
     }
 
     /// Changes to the table of that name in another family.
     pub fn of_family(family: u8) -> Batch {
+        Batch::named(family, TABLE)
+    }
+
+    /// Changes to the table `name` of a family, which some extensions of
+    /// iptables ask for.
+    pub fn named(family: u8, name: &str) -> Batch {
         Batch {
             family,
+            table: text(name),
             ..Batch::new()
         }
     }
@@ -102,26 +111,30 @@ impl Batch {
     }
 
     pub fn table(self) -> Batch {
-        self.message(NEW_TABLE, NLM_F_CREATE, &[(1, TABLE)])
+        let name = self.table.clone();
+        self.message(NEW_TABLE, NLM_F_CREATE, &[(1, &name)])
     }
 
     /// Takes the table away, which must be there.
     pub fn forget(self) -> Batch {
-        self.message(DEL_TABLE, 0, &[(1, TABLE)])
+        let name = self.table.clone();
+        self.message(DEL_TABLE, 0, &[(1, &name)])
     }
 
     /// A chain that others jump to.
     pub fn chain(self, name: &str) -> Batch {
-        let attributes = [(1, TABLE), (3, &text(name)[..])];
+        let table = self.table.clone();
+        let attributes = [(1, &table[..]), (3, &text(name)[..])];
         self.message(NEW_CHAIN, NLM_F_CREATE, &attributes)
     }
 
     /// A chain of packets in a hook: its type, hook and priority, and what
     /// becomes of those no rule decides about.
     pub fn base(self, name: &str, (kind, hook, priority): (&str, u32, i32), policy: i32) -> Batch {
+        let table = self.table.clone();
         let hook = nest(&[(1, &hook.to_be_bytes()), (2, &priority.to_be_bytes())]);
         let attributes = [
-            (1, TABLE),
+            (1, &table[..]),
             (3, &text(name)[..]),
             (4, &hook),
             (5, &policy.to_be_bytes()),
@@ -137,20 +150,23 @@ impl Batch {
             .flatten()
             .map(|one| (1, &one[..]))
             .collect();
-        let attributes = [(1, TABLE), (2, &text(chain)[..]), (4, &nest(&list))];
+        let table = self.table.clone();
+        let attributes = [(1, &table[..]), (2, &text(chain)[..]), (4, &nest(&list))];
         self.message(NEW_RULE, NLM_F_CREATE | NLM_F_APPEND, &attributes)
     }
 
     /// Takes the rules of `chain` away.
     pub fn flush(self, chain: &str) -> Batch {
-        self.message(DEL_RULE, 0, &[(1, TABLE), (2, &text(chain))])
+        let table = self.table.clone();
+        self.message(DEL_RULE, 0, &[(1, &table), (2, &text(chain))])
     }
 
     /// A counter that rules name.
     pub fn counter(self, name: &str) -> Batch {
+        let table = self.table.clone();
         let zero = nest(&[(1, &[0; 8]), (2, &[0; 8])]);
         let attributes = [
-            (1, TABLE),
+            (1, &table[..]),
             (2, &text(name)[..]),
             (3, &1u32.to_be_bytes()),
             (4, &zero),
@@ -240,7 +256,16 @@ pub fn packets(machine: &Machine, name: &str) -> u64 {
 
 /// The same for the table of another family.
 pub fn packets_of_family(family: u8, machine: &Machine, name: &str) -> u64 {
-    let attributes = [(1, TABLE), (2, &text(name)[..]), (3, &1u32.to_be_bytes())];
+    packets_in((family, TABLE), machine, name)
+}
+
+/// The same for the table of that name of a family.
+pub fn packets_in((family, table): (u8, &str), machine: &Machine, name: &str) -> u64 {
+    let attributes = [
+        (1, &text(table)[..]),
+        (2, &text(name)),
+        (3, &1u32.to_be_bytes()),
+    ];
     let answer = get(machine, family, GET_OBJECT, &attributes);
     // The data is laid out as the attributes of a message without a body.
     let data = Message {
@@ -337,6 +362,18 @@ pub fn to_port(to: u8, port: u16) -> Vec<Vec<u8>> {
 pub fn in_state(states: u32) -> Vec<Vec<u8>> {
     let load = expression("ct", &[(1, &REGISTER), (2, &be(0))]);
     [vec![load], any_of(&states.to_ne_bytes())].concat()
+}
+
+/// Goes on for packets that came by the interface which a route back to their
+/// source leads out of.
+pub fn comes_back() -> Vec<Vec<u8>> {
+    const OIF: u32 = 1;
+    const OF_SOURCE_BY_IIF: u32 = 1 | 8;
+    let load = [(1, &REGISTER), (2, &be(OIF)), (3, &be(OF_SOURCE_BY_IIF))];
+    let load = load.map(|(kind, value)| (kind, &value[..]));
+    let zero = nest(&[(1, &[0; 4])]);
+    let some = expression("cmp", &[(1, &REGISTER), (2, &be(1)), (3, &zero)]);
+    vec![expression("fib", &load), some]
 }
 
 /// Leaves `length` bytes of the transport header in the register.

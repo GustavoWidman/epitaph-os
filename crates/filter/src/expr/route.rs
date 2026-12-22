@@ -1,7 +1,9 @@
 //! What the routes and the sockets of the machine say of a packet.
 
+use core::net::IpAddr;
+
 use abi::Errno;
-use net::netlink::AttributeWriter;
+use net::{netlink::AttributeWriter, wire::protocol};
 
 use super::{Build, Expression, Place};
 use crate::{
@@ -155,61 +157,138 @@ impl Fib {
         let Some(iif) = context.iif else {
             return 0;
         };
-        const LOOPBACK: u16 = 772;
-        if iif.kind() == LOOPBACK {
+        let asks = asks_everybody(context)
+            && (context.is_v4() || context.datagram.protocol == protocol::ICMPV6);
+        if iif.kind() == LOOPBACK || asks {
             return iif.index();
         }
-        let (src, dst) = (context.datagram.src, context.datagram.dst);
-        // Somebody without an address yet asks everybody.
-        let everybody = match dst {
-            core::net::IpAddr::V4(v4) => v4.is_broadcast(),
-            core::net::IpAddr::V6(_) => false,
-        };
-        if src.is_unspecified() && (everybody || dst.is_multicast()) {
-            return iif.index();
-        }
-        if let core::net::IpAddr::V6(v6) = src {
-            if dst.is_multicast() && v6.is_unicast_link_local() {
-                return iif.index();
-            }
-        }
-        let (to, from) = match self.has(Self::OF_DST) {
-            true => (dst, src),
-            false => (src, dst),
-        };
-        let from = (!from.is_multicast() && !everybody).then_some(from);
-        let query = Query {
-            src: from,
-            dst: to,
+        let of_dst = self.has(Self::OF_DST);
+        let mut query = Query {
             mark: match self.has(Self::WITH_MARK) {
                 true => context.meta.mark,
                 false => 0,
             },
-            tos: context.datagram.tos,
-            oif: match self.has(Self::BY_IIF) {
-                true => iif.index(),
-                false => 0,
-            },
-            iif: 0,
+            ..between(context, of_dst)
         };
-        match context.host.route(&query) {
-            Some(route) if route.kind == 1 => route.oif,
-            _ => 0,
+        // The way back of a packet that is forwarded begins where it leaves.
+        if context.hook == Hook::Forward && !of_dst && self.has(Self::BY_IIF) {
+            query.iif = context.oif.map_or(0, |device| device.index());
+        }
+        let found = context.host.lookup(&query, iif.index());
+        let found = found.filter(|found| match found.kind {
+            LOCAL => false,
+            ANYCAST => context.is_v4(),
+            _ => true,
+        });
+        match found {
+            Some(found) if self.has(Self::BY_IIF) && !found.passes => 0,
+            Some(_) if self.has(Self::BY_IIF) => iif.index(),
+            Some(found) => found.oif,
+            None => 0,
         }
     }
 }
 
-/// Whether the packet came by the interface that the route back to its
-/// source leads out of, or by any at all when `loose`.
-pub fn comes_back(context: &Context, with_mark: bool, loose: bool) -> bool {
-    let fib = Fib {
-        reg: Reg::parse(1).ok().flatten().expect("a register"),
-        result: Fib::OIF,
-        flags: Fib::OF_SRC
-            | if with_mark { Fib::WITH_MARK } else { 0 }
-            | if loose { 0 } else { Fib::BY_IIF },
+/// `ARPHRD_LOOPBACK`
+const LOOPBACK: u16 = 772;
+/// `RTN_*`
+const UNICAST: u8 = 1;
+const LOCAL: u8 = 2;
+const ANYCAST: u8 = 4;
+
+/// Whether somebody without an address yet asks everybody on its link.
+fn asks_everybody(context: &Context) -> bool {
+    match (context.datagram.src, context.datagram.dst) {
+        (IpAddr::V4(src), IpAddr::V4(dst)) => {
+            src.octets()[0] == 0 && (dst.is_broadcast() || dst.octets()[..3] == [224, 0, 0])
+        }
+        (IpAddr::V6(src), IpAddr::V6(dst)) => {
+            const OF_LINK: u16 = 2;
+            let segments = dst.segments();
+            let is_group = dst.is_multicast() && segments[0] & 0xf == OF_LINK;
+            src.is_unspecified() && (dst.is_unicast_link_local() || is_group)
+        }
+        _ => false,
+    }
+}
+
+/// The question for the route from one end of the packet to the other. It
+/// names no interface, as any route out of that would then do in place of the
+/// one packets take. Only addresses of one link are nothing without it.
+fn between(context: &Context, to_dst: bool) -> Query {
+    let (src, dst) = (context.datagram.src, context.datagram.dst);
+    let (from, to) = match to_dst {
+        true => (src, dst),
+        false => (dst, src),
     };
-    fib.device(context) != 0
+    let is_host = match from {
+        IpAddr::V4(from) => !from.is_multicast() && !from.is_broadcast() && from.octets()[0] != 0,
+        IpAddr::V6(from) => !from.is_multicast() && !from.is_unspecified(),
+    };
+    let of_link = match to {
+        IpAddr::V4(_) => false,
+        IpAddr::V6(to) => to.is_unicast_link_local(),
+    };
+    Query {
+        src: is_host.then_some(from),
+        dst: to,
+        mark: 0,
+        tos: context.datagram.tos,
+        oif: match context.iif {
+            Some(iif) if of_link => iif.index(),
+            _ => 0,
+        },
+        iif: 0,
+    }
+}
+
+/// What `rpfilter` asks besides whether the route back to the source leads
+/// out of the interface that the packet came by.
+pub struct Back {
+    /// Any interface will do.
+    pub loose: bool,
+    pub with_mark: bool,
+    /// The source may be this machine.
+    pub accept_local: bool,
+}
+
+impl Back {
+    pub fn holds(&self, context: &Context) -> bool {
+        let Some(iif) = context.iif else {
+            return false;
+        };
+        let v6 = context.is_v6();
+        let nobody = match v6 {
+            true => context.datagram.src.is_unspecified(),
+            false => asks_everybody(context),
+        };
+        if iif.kind() == LOOPBACK || nobody {
+            return true;
+        }
+        let query = Query {
+            mark: if self.with_mark { context.meta.mark } else { 0 },
+            ..between(context, false)
+        };
+        let Some(found) = context.host.lookup(&query, iif.index()) else {
+            return false;
+        };
+        match found.kind {
+            UNICAST => {}
+            LOCAL if v6 => return self.accept_local,
+            LOCAL if self.accept_local => {}
+            _ => return false,
+        }
+        // Of the routes to one prefix of IPv6, a worse one will do as well.
+        let is_beside = || {
+            let through = Query {
+                oif: iif.index(),
+                ..query
+            };
+            let other = context.host.lookup(&through, iif.index());
+            other.is_some_and(|other| other.passes && other.length == found.length)
+        };
+        self.loose || found.passes || v6 && is_beside()
+    }
 }
 
 impl Expression for Fib {
