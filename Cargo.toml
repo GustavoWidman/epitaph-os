@@ -54,6 +54,7 @@ members = [
   "crates/vfs",
   "crates/virtio",
   "crates/xtask",
+  "userspace/cairn",
   "userspace/epitaph",
   "userspace/journal",
 ]
