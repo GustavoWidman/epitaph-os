@@ -127,8 +127,10 @@ and restores the caller's environment. The IR also applies FPCR to
 integer implementations of conversions, comparisons, rounding and NaN
 selection. Input flushing records IDC. A flushed output under Arm FZ
 raises UFC without the inexact flag that accompanies an x86 FTZ result.
-On x86, SSE handles common packed arithmetic and permutations. The
-ordinary lane operations handle exceptional values and missing features.
+On x86, SSE handles common packed arithmetic and permutations, among
+them the absolute differences, halving and saturating additions,
+saturating narrows and widening products of media codecs. The ordinary
+lane operations handle exceptional values and missing features.
 Arm detects tininess before rounding. When a product, quotient or
 narrowing conversion rounds to the smallest normal magnitude, a second
 SSE operation toward zero distinguishes an exact tiny result from a
