@@ -490,6 +490,27 @@ impl Node {
         matches!(self, Node::File(File::NetSetting { .. } | File::Conf(..)))
     }
 
+    /// Whether it is a setting of the host's, which is all that takes writes
+    /// in a table but the profiler's file next to the processes.
+    fn is_setting(self) -> bool {
+        match self {
+            Node::File(File::System { write, ino, .. }) => {
+                write.is_some() && ino >> 8 != system::ROOT.id
+            }
+            Node::File(File::Private { .. } | File::Command { .. } | File::Name { .. }) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether only who may set it gets to read it.
+    fn is_secret(self) -> bool {
+        match self {
+            Node::File(File::Private { .. }) => true,
+            Node::File(File::Conf(conf::Family::V6, _, at)) => at == net::conf::V6::ALL.len(),
+            _ => false,
+        }
+    }
+
     /// The text of a file, with processes as `view` numbers them.
     fn text(self, view: &PidNs, opener: &Opener) -> Result<Vec<u8>> {
         match self {
@@ -537,10 +558,7 @@ impl Inode for ProcInode {
             Node::File(File::Pid(_, file)) => (pid::permissions(file), 1),
             Node::File(File::NextId { whose, .. }) => (whose.permissions(), 1),
             Node::File(File::Pressure { .. }) => (0o666, 1),
-            Node::File(File::Conf(conf::Family::V6, _, at)) if at == net::conf::V6::ALL.len() => {
-                (0o600, 1)
-            }
-            Node::File(File::Private { .. }) => (0o600, 1),
+            Node::File(_) if node.is_secret() => (0o600, 1),
             Node::File(File::Own { .. }) => (0o400, 1),
             Node::File(File::Trigger { .. }) => (0o200, 1),
             _ if node.writable() => (0o644, 1),
@@ -600,9 +618,7 @@ impl Inode for ProcInode {
             }
             Node::File(File::NextId { whose, .. }) => whose.may_set(),
             Node::File(File::Limit { .. }) => process::cred().capable_here(Capability::SysResource),
-            Node::File(File::NetSetting { .. } | File::Conf(..)) => {
-                Net::current().allows(Capability::NetAdmin)
-            }
+            Node::File(File::NetSetting { .. } | File::Conf(..)) => administers(&Net::current()),
             _ => false,
         }
     }
@@ -959,6 +975,29 @@ impl Opener {
     }
 }
 
+impl Opened {
+    /// Whether the caller may set what the file holds, if it is a setting:
+    /// whoever got a descriptor of one has to be allowed to change it too.
+    /// `EPERM` if not.
+    fn check_setter(&self) -> Result<()> {
+        let is_allowed = match self.inode.node {
+            Node::File(File::NetSetting { .. } | File::Conf(..)) => administers(self.opener.net()?),
+            Node::File(File::Limit { .. }) => {
+                process::cred().capable_in(&self.opener.cred.user_ns, Capability::SysResource)
+            }
+            node if node.is_setting() => !self.inode.withholds(Access::WRITE),
+            _ => true,
+        };
+        is_allowed.then_some(()).ok_or(Errno::EPERM)
+    }
+}
+
+/// Whether the caller may change the settings of `net`, as the host's root
+/// may those of every network, whatever capabilities it has left.
+fn administers(net: &Net) -> bool {
+    net.allows(Capability::NetAdmin) || process::cred().euid == 0
+}
+
 impl FileOps for Opened {
     fn read(&self, _file: &OpenFile, buf: &mut [u8]) -> Result<usize> {
         self.read_at(0, buf)
@@ -990,6 +1029,9 @@ impl FileOps for Opened {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        if self.inode.node.is_secret() {
+            self.check_setter()?;
+        }
         if let Node::File(File::Pid(pid, pid::File::Cmdline)) = self.inode.live()? {
             return Ok(pid::read_arguments(pid, offset, buf));
         }
@@ -1001,22 +1043,13 @@ impl FileOps for Opened {
     }
 
     fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize> {
+        self.check_setter()?;
         match self.inode.live()? {
             Node::File(File::System {
                 write: Some(write), ..
             })
-            | Node::File(File::Trigger { write, .. }) => write(buf)?,
-            Node::File(File::Private { write, .. }) => {
-                if self.inode.withholds(Access::WRITE) {
-                    return Err(Errno::EPERM);
-                }
-                write(buf)?;
-            }
+            | Node::File(File::Private { write, .. } | File::Trigger { write, .. }) => write(buf)?,
             Node::File(File::Command { which, .. }) => {
-                // Linux checks the writer too, even if root opened the file.
-                if self.inode.withholds(Access::WRITE) {
-                    return Err(Errno::EPERM);
-                }
                 which.write(offset, buf);
                 self.text.invalidate();
             }

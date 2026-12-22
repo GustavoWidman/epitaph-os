@@ -1,13 +1,16 @@
 //! The files of `/proc` that take writes, and that no others can be made.
 
 use std::fmt::Display;
-use std::fs;
-use std::io::{ErrorKind, Write};
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::MetadataExt;
 
 use cases::fail;
-use cases::identity::expect;
-use cases::raw::{at, call, text, Sys, CWD, EACCES, EINVAL, EPERM};
+use cases::identity::{
+    all_caps, become_user, become_user_with, cap, capset, expect, isolated, CAP_NET_ADMIN,
+    CAP_SYS_RESOURCE,
+};
+use cases::raw::{at, call, text, Sys, CWD, EACCES, EINVAL, EIO, EPERM};
 
 const PR_SET_DUMPABLE: u64 = 4;
 const W_OK: u64 = 2;
@@ -22,8 +25,8 @@ fn poweroff_cmd() {
     assert_eq!(before, b"/sbin/poweroff\n");
     assert_eq!(must(fs::metadata(path), path).mode() & 0o7777, 0o644);
     let mut file = must(fs::File::create(path), path);
-    cases::identity::isolated(|| {
-        cases::identity::become_user(1000, 1000, &[]);
+    isolated(|| {
+        become_user(1000, 1000, &[]);
         assert_eq!(must(fs::read(path), path), before);
         assert_eq!(
             fs::write(path, "other").unwrap_err().raw_os_error(),
@@ -49,8 +52,92 @@ fn poweroff_cmd() {
     must(fs::write(path, before), path);
 }
 
+/// Who gets a descriptor of a setting from root cannot change what root
+/// may: each write asks again who calls.
+fn handed_over() {
+    const OF_ROOT: [&str; 4] = [
+        "vm/max_map_count",
+        "kernel/sysrq",
+        "kernel/panic",
+        "kernel/hostname",
+    ];
+    const OF_NETWORK: [&str; 2] = [
+        "net/ipv4/ip_default_ttl",
+        "net/ipv4/conf/default/accept_redirects",
+    ];
+    // Being root does not do for these.
+    const FORWARDING: [&str; 2] = ["net/ipv4/ip_forward", "net/ipv4/conf/default/forwarding"];
+    const LIMIT: &str = "user/max_user_namespaces";
+    const SECRET: &str = "/proc/sys/net/ipv6/conf/default/stable_secret";
+
+    let opened = |name: &'static str| {
+        let path = format!("/proc/sys/{name}");
+        let value = must(fs::read(&path), &path);
+        let file = must(File::options().write(true).open(&path), &path);
+        (name, value, file)
+    };
+    let of_root = OF_ROOT.map(opened);
+    let of_network = OF_NETWORK.map(opened);
+    let forwarding = FORWARDING.map(opened);
+    let limit = [opened(LIMIT)];
+    let secret = must(File::open(SECRET), SECRET);
+
+    let write_back = |settings: &[(&str, Vec<u8>, File)], want: Result<(), i32>, who: &str| {
+        for (name, value, file) in settings {
+            let mut file: &File = file;
+            let done = file.write_all(value);
+            let done = done.map_err(|err| err.raw_os_error().unwrap_or(0));
+            expect(done, want, &format!("{who} writes {name}"));
+        }
+    };
+    let reads = |want: Option<i32>, who: &str| {
+        let mut file = &secret;
+        let error = file.read(&mut [0; 64]).err();
+        let error = error.and_then(|err| err.raw_os_error());
+        expect(error, want, &format!("{who} reads {SECRET}"));
+    };
+    let refused = Err(EPERM);
+    isolated(|| {
+        become_user(1000, 1000, &[]);
+        let who = "a user";
+        write_back(&of_root, refused, who);
+        write_back(&of_network, refused, who);
+        write_back(&forwarding, refused, who);
+        write_back(&limit, refused, who);
+        reads(Some(EPERM), who);
+    });
+    isolated(|| {
+        become_user_with(1000, 1000, &[], cap(CAP_NET_ADMIN));
+        let who = "who administers the network";
+        write_back(&of_root, refused, who);
+        write_back(&of_network, Ok(()), who);
+        write_back(&forwarding, Ok(()), who);
+        write_back(&limit, refused, who);
+        // It has no secret to show.
+        reads(Some(EIO), who);
+    });
+    isolated(|| {
+        become_user_with(1000, 1000, &[], cap(CAP_SYS_RESOURCE));
+        let who = "who sets limits";
+        write_back(&of_root, refused, who);
+        write_back(&of_network, refused, who);
+        write_back(&forwarding, refused, who);
+        write_back(&limit, Ok(()), who);
+    });
+    isolated(|| {
+        must(capset(0, all_caps(), 0), "capset");
+        let who = "root without capabilities";
+        write_back(&of_root, Ok(()), who);
+        write_back(&of_network, Ok(()), who);
+        write_back(&forwarding, refused, who);
+        write_back(&limit, refused, who);
+        reads(Some(EIO), who);
+    });
+}
+
 fn main() {
     poweroff_cmd();
+    handed_over();
     let made = fs::write("/proc/sys/vm/nothing", "1").map_err(|err| err.kind());
     expect(made, Err(ErrorKind::NotFound), "a new file in /proc");
     let count = "/proc/sys/vm/max_map_count";
@@ -121,8 +208,8 @@ fn main() {
     let wrong = fs::write(adjust, "1001").map_err(|err| err.raw_os_error());
     expect(wrong, Err(Some(EINVAL)), "a score out of range");
     // Without privileges a process may only go up from what it was given.
-    cases::identity::isolated(|| {
-        cases::identity::become_user(1000, 1000, &[]);
+    isolated(|| {
+        become_user(1000, 1000, &[]);
         must(call(Sys::prctl, [PR_SET_DUMPABLE, 1]), "prctl");
         must(fs::write(adjust, "200"), "a higher score");
         must(fs::write(adjust, "-500"), "the score it was given");
