@@ -133,7 +133,7 @@ fn shared() -> io::Result<()> {
 }
 
 /// Several turns of records in a single datagram. The final message is
-/// binary, and a packet with an incomplete field must leave no trace.
+/// binary. Of a packet with an incomplete field the fields before it count.
 fn journal() -> io::Result<()> {
     let socket = UnixDatagram::unbound()?;
     socket.connect("/run/systemd/journal/socket")?;

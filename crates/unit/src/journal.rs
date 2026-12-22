@@ -938,8 +938,9 @@ fn without_date(bytes: &[u8]) -> &[u8] {
     }
 }
 
-/// Reads one native record and leaves the following records for later.
-/// A broken length or terminator makes the rest of the packet unusable.
+/// Reads one native record and leaves the following records for later. A
+/// field with a broken length or without its end is where the record ends.
+/// Nothing can be read from there on.
 pub fn native(mut rest: &[u8]) -> Option<(Record<'_>, &[u8])> {
     let mut native = Vec::new();
     let mut count = 0;
@@ -947,11 +948,9 @@ pub fn native(mut rest: &[u8]) -> Option<(Record<'_>, &[u8])> {
         priority: 6,
         ..Default::default()
     };
-    while !rest.is_empty() {
-        let end = rest.iter().position(|byte| *byte == b'\n')?;
-        let line = &rest[..end];
-        rest = &rest[end + 1..];
+    while let Some((line, after)) = split_line(rest) {
         if line.is_empty() {
+            rest = after;
             if !native.is_empty() {
                 break;
             }
@@ -962,16 +961,10 @@ pub fn native(mut rest: &[u8]) -> Option<(Record<'_>, &[u8])> {
         if count > 1024 {
             return None;
         }
-        let (key, value) = match line.iter().position(|byte| *byte == b'=') {
-            Some(at) => (&line[..at], &line[at + 1..]),
-            None => {
-                let (length, after) = rest.split_first_chunk::<8>()?;
-                let length = usize::try_from(u64::from_le_bytes(*length)).ok()?;
-                let (value, after) = after.split_at_checked(length)?;
-                rest = after.strip_prefix(b"\n")?;
-                (line, value)
-            }
+        let Some((key, value, after)) = native_field(line, after) else {
+            break;
         };
+        rest = after;
         if !(1..=64).contains(&key.len())
             || !key[0].is_ascii_uppercase()
             || !key
@@ -1006,6 +999,23 @@ pub fn native(mut rest: &[u8]) -> Option<(Record<'_>, &[u8])> {
         },
         rest,
     ))
+}
+
+fn split_line(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let end = bytes.iter().position(|byte| *byte == b'\n')?;
+    Some((&bytes[..end], &bytes[end + 1..]))
+}
+
+/// The name and the value of a field that begins with `line`, and what
+/// follows it: `NAME=value`, or a name, a length and as many bytes.
+fn native_field<'a>(line: &'a [u8], rest: &'a [u8]) -> Option<(&'a [u8], &'a [u8], &'a [u8])> {
+    if let Some(at) = line.iter().position(|byte| *byte == b'=') {
+        return Some((&line[..at], &line[at + 1..], rest));
+    }
+    let (length, rest) = rest.split_first_chunk::<8>()?;
+    let length = usize::try_from(u64::from_le_bytes(*length)).ok()?;
+    let (value, rest) = rest.split_at_checked(length)?;
+    Some((line, value, rest.strip_prefix(b"\n")?))
 }
 
 /// The lines of a byte stream such as a service's output.

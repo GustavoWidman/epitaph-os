@@ -511,6 +511,19 @@ fn native_framing_keeps_binary_values_and_separates_entries() {
     ] {
         assert!(native(broken).is_none());
     }
+    // What came before the broken field is a record.
+    for broken in [
+        b"PRIORITY=3".as_slice(),
+        b"A\nabc",
+        b"A\n\xff\xff\xff\xff\xff\xff\xff\xffx\n",
+        b"A\n\x01\0\0\0\0\0\0\0x!",
+    ] {
+        let data = [b"MESSAGE=hi\n", broken].concat();
+        let (record, rest) = native(&data).unwrap();
+        assert_eq!(record.entry.message, b"hi");
+        assert_eq!(rest, broken);
+        assert!(native(rest).is_none());
+    }
     assert!(native(&b"A=x\n".repeat(1024)).is_some());
     assert!(native(&b"A=x\n".repeat(1025)).is_none());
     let mut data = b"MESSAGE=".to_vec();
