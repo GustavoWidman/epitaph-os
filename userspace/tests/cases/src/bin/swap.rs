@@ -2724,16 +2724,24 @@ fn timings(disk: &str) {
         Ok(()),
     );
     fill(&region, 0..pages, 92);
+    // Pages that were used since the kernel last looked stay the first time it
+    // comes by, and it may have enough before it does so again. So one child
+    // after the other presses until most are out.
     let pressed = |region: &Region| {
-        in_child("pressing", || {
-            let other = private(pages_of(memory()));
-            fill(&other, 0..other.pages, 0);
-            0
-        });
-        let out = count_swapped(region, 0..region.pages);
-        if out * 2 < region.pages {
-            fail(format!("only {out} of {} pages went to swap", region.pages));
+        const PRESSES: usize = 3;
+        let mut out = 0;
+        for _ in 0..PRESSES {
+            in_child("pressing", || {
+                let other = private(pages_of(memory()));
+                fill(&other, 0..other.pages, 0);
+                0
+            });
+            out = count_swapped(region, 0..region.pages);
+            if out * 2 >= region.pages {
+                return;
+            }
         }
+        fail(format!("only {out} of {} pages went to swap", region.pages));
     };
 
     // Faults at random pages, each of which reads its page alone.
