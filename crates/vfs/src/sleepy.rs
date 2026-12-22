@@ -89,6 +89,12 @@ impl<T: ?Sized> SleepyMutex<T> {
         Ok(SleepyGuard { lock: self })
     }
 
+    /// The lock, if it is free.
+    #[inline]
+    pub fn try_lock(&self) -> Option<SleepyGuard<'_, T>> {
+        self.take().then(|| SleepyGuard { lock: self })
+    }
+
     #[inline]
     fn take(&self) -> bool {
         self.state

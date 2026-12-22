@@ -453,6 +453,25 @@ impl<'a> Walk<'a> {
         }
     }
 
+    /// What entry `name` of `dir` is, or was a moment ago, for who readies it
+    /// before the turn to change it: waits for nobody who changes `dir`.
+    pub(crate) fn glance(&self, dir: &Path, name: &[u8]) -> Result<Path> {
+        if !dir.is_dir() {
+            return Err(Errno::ENOTDIR);
+        }
+        self.search(dir)?;
+        let at_once = || dir.dentry.lookup_at_once(name)?.ok_or(Errno::EAGAIN);
+        let dentry = match names::lookup(&dir.dentry, name, at_once) {
+            Err(Errno::EAGAIN) => dir.dentry.glance(name)?,
+            found => found?,
+        };
+        let child = cover(Path {
+            mount: dir.mount.clone(),
+            dentry,
+        });
+        self.cross(dir, child)
+    }
+
     fn up(&self, from: &Path) -> Result<Path> {
         if self.rules & RESOLVE_BENEATH != 0 && from.same(self.root()) {
             return Err(Errno::EXDEV);

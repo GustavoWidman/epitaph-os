@@ -10,6 +10,7 @@ use cred::{Capability, Cred, UserNs};
 use landlock::Fs;
 
 use crate::confine::{making, removing, Move};
+use crate::directories::{in_turn, Held, Wait};
 use crate::file::{AccessMode, DeviceUse, OpenFile, SpecialFiles};
 use crate::inode::same_inode;
 use crate::inotify;
@@ -19,8 +20,8 @@ use crate::path::Path;
 use crate::walk::{Last, Parent, Role, Start, Walk};
 use crate::{
     shared_dirs, Access, AclKind, Acls, Change, Dev, Errno, FdTable, FileSystem, FileType,
-    FsContext, Handle, Inode, Metadata, NameLock, NewNode, NodeKind, RenameMode, Result,
-    SleepyGuard, PATH_MAX, S_ISGID, WHITEOUT_DEV,
+    FsContext, Handle, Inode, Metadata, NewNode, NodeKind, RenameMode, Result, PATH_MAX, S_ISGID,
+    WHITEOUT_DEV,
 };
 
 pub const RENAME_NOREPLACE: u32 = 1;
@@ -690,19 +691,17 @@ impl Vfs {
             }
             _ => {}
         }
-        takes_names(dir)?;
         let node = new_node(caller, dir, kind, perm)?;
-        let dentry = {
-            let _changing = dir.start_change()?;
-            // Nobody moves the file before it has its dentry.
-            let _entries = dir.dentry.keep_entries()?;
-            let inode = dir.inode().create(name, node)?;
-            dir.dentry.instantiate(name, inode)
-        };
         let is_dir = match kind {
             NodeKind::Directory => WatchMask::IN_ISDIR,
             _ => WatchMask::empty(),
         };
+        let _changing = dir.start_change()?;
+        // Nobody moves the file before it has its dentry.
+        let _entries = dir.dentry.keep_entries()?;
+        takes_names(dir)?;
+        let inode = dir.inode().create(name, node)?;
+        let dentry = dir.dentry.instantiate(name, inode);
         inotify::entry(&**dir.inode(), WatchMask::IN_CREATE | is_dir, name);
         Ok(Path {
             mount: dir.mount.clone(),
@@ -834,7 +833,7 @@ impl Vfs {
         {
             old.inode().ready_change(Change::Names)?;
         }
-        let _names = names_of(&dir)?;
+        let _held = Held::of_paths(&dir, &dir, false)?;
         // A link to a directory is none, and the root of a mount is one.
         if let Some(dentry) = old.dentry.parent() {
             let from = Path {
@@ -881,43 +880,50 @@ impl Vfs {
         }
         let walk = self.walk(caller);
         let changing = parent.dir.start_change()?;
-        let names = names_of(&parent.dir)?;
-        let child = walk.step(&parent.dir, &name)?;
-        let is_dir = child.is_dir();
-        let wrong_type = match (remove_dir, is_dir) {
-            (true, false) => Some(Errno::ENOTDIR),
-            (false, true) => Some(Errno::EISDIR),
-            (false, false) if parent.trailing_slash => return Err(Errno::ENOTDIR),
-            _ => None,
-        };
-        parent.dir.confine(caller.cred, removing(remove_dir))?;
-        self.may_delete(caller.cred, &parent.dir, &child)?;
-        if let Some(err) = wrong_type {
-            return Err(err);
-        }
-        if !Arc::ptr_eq(&child.mount, &parent.dir.mount) || self.is_mountpoint(&child) {
-            return Err(Errno::EBUSY);
-        }
-        {
-            let _moving = parent.dir.dentry.move_entries()?;
-            let _leaving = parent.dir.dentry.leaving(&child.dentry);
-            if remove_dir {
-                parent.dir.inode().rmdir(&name)?;
-            } else {
-                parent.dir.inode().unlink(&name)?;
-                inotify::inode(&**child.inode(), WatchMask::IN_ATTRIB);
+        let covered = in_turn(Wait::Killable, |in_order| {
+            let held = Held::of_paths(&parent.dir, &parent.dir, in_order)?;
+            let child = walk.step(&parent.dir, &name)?;
+            let is_dir = child.is_dir();
+            let wrong_type = match (remove_dir, is_dir) {
+                (true, false) => Some(Errno::ENOTDIR),
+                (false, true) => Some(Errno::EISDIR),
+                (false, false) if parent.trailing_slash => return Err(Errno::ENOTDIR.into()),
+                _ => None,
+            };
+            parent.dir.confine(caller.cred, removing(remove_dir))?;
+            self.may_delete(caller.cred, &parent.dir, &child)?;
+            if let Some(err) = wrong_type {
+                return Err(err.into());
             }
-            parent.dir.dentry.detach(&child.dentry);
-        }
-        let covered = child.dentry.may_be_mountpoint().then(|| child.clone());
-        let event = WatchMask::IN_DELETE | inotify::kind(child.file_type());
-        // The watches on a file nobody has open end before the directory's
-        // hear that its name is gone.
-        drop(child);
-        inotify::entry(&**parent.dir.inode(), event, &name);
+            if !Arc::ptr_eq(&child.mount, &parent.dir.mount) || self.is_mountpoint(&child) {
+                return Err(Errno::EBUSY.into());
+            }
+            {
+                let gone = child.inode();
+                let _closed = match remove_dir {
+                    true => held.close(gone, Errno::ENOTEMPTY)?,
+                    false => None,
+                };
+                let _moving = parent.dir.dentry.move_entries();
+                let _leaving = parent.dir.dentry.leaving(&child.dentry);
+                if remove_dir {
+                    parent.dir.inode().rmdir(&name)?;
+                } else {
+                    parent.dir.inode().unlink(&name)?;
+                    inotify::inode(&**gone, WatchMask::IN_ATTRIB);
+                }
+                parent.dir.dentry.detach(&child.dentry);
+            }
+            let covered = child.dentry.may_be_mountpoint().then(|| child.clone());
+            let event = WatchMask::IN_DELETE | inotify::kind(child.file_type());
+            // The watches on a file nobody has open end before the
+            // directory's hear that its name is gone.
+            drop(child);
+            inotify::entry(&**parent.dir.inode(), event, &name);
+            Ok(covered)
+        })?;
         // The last mount of another filesystem may take long to go, and a
         // freeze of this one does not wait for it.
-        drop(names);
         drop(changing);
         if let Some(covered) = covered {
             self.mounts.unmount_from(&covered);
@@ -992,8 +998,8 @@ impl Vfs {
         let changing = old.dir.start_change()?;
         // What fails here fails again below, in the order errors have.
         let ready = |from: &Parent, name, to: &Parent, new_name| {
-            let moved = walk.step(&from.dir, name)?;
-            let there = walk.step(&to.dir, new_name);
+            let moved = walk.glance(&from.dir, name)?;
+            let there = walk.glance(&to.dir, new_name);
             if there.is_ok_and(|there| stays(&moved, &there, mode)) {
                 return Ok(());
             }
@@ -1004,135 +1010,131 @@ impl Vfs {
         if mode == RenameMode::Exchange {
             let _ = ready(&new, new_name, &old, old_name);
         }
-        let names = names_of(&old.dir)?;
-        let source = walk.step(&old.dir, old_name)?;
-        let target = match walk.step(&new.dir, new_name) {
-            Ok(target) => Some(target),
-            Err(Errno::ENOENT) => None,
-            Err(err) => return Err(err),
-        };
-        match (&target, mode) {
-            (Some(_), mode) if mode.spares_target() => return Err(Errno::EEXIST),
-            (None, RenameMode::Exchange) => return Err(Errno::ENOENT),
-            _ => {}
-        }
-        let source_dir = source.is_dir();
-        let target_dir = target.as_ref().is_some_and(Path::is_dir);
-        let wants_dir = |trailing_slash: bool, is_dir: bool| !trailing_slash || is_dir;
-        if !wants_dir(old.trailing_slash, source_dir)
-            || mode == RenameMode::Exchange && !wants_dir(new.trailing_slash, target_dir)
-            || mode != RenameMode::Exchange && new.trailing_slash && !source_dir
-        {
-            return Err(Errno::ENOTDIR);
-        }
-        // Moving a directory under itself would cut it loose from the tree.
-        if source_dir && new.dir.dentry.is_within(&source.dentry) {
-            return Err(Errno::EINVAL);
-        }
-        if let Some(target) = &target {
-            if old.dir.dentry.is_within(&target.dentry) {
-                return Err(if mode == RenameMode::Exchange {
-                    Errno::EINVAL
-                } else {
-                    Errno::ENOTEMPTY
-                });
+        let replaced = in_turn(Wait::Killable, |in_order| {
+            let held = Held::of_paths(&old.dir, &new.dir, in_order)?;
+            let source = walk.step(&old.dir, old_name)?;
+            let target = match walk.step(&new.dir, new_name) {
+                Ok(target) => Some(target),
+                Err(Errno::ENOENT) => None,
+                Err(err) => return Err(err.into()),
+            };
+            match (&target, mode) {
+                (Some(_), mode) if mode.spares_target() => return Err(Errno::EEXIST.into()),
+                (None, RenameMode::Exchange) => return Err(Errno::ENOENT.into()),
+                _ => {}
             }
-        }
-        Move {
-            file: &source,
-            from: &old.dir,
-            to: &new.dir,
-            replaced: target.as_ref(),
-            rename: Some(mode),
-        }
-        .check(caller.cred)?;
-        if let Some(target) = &target {
-            if same_inode(target.inode(), source.inode()) {
-                return Ok(());
+            let source_dir = source.is_dir();
+            let target_dir = target.as_ref().is_some_and(Path::is_dir);
+            let wants_dir = |trailing_slash: bool, is_dir: bool| !trailing_slash || is_dir;
+            if !wants_dir(old.trailing_slash, source_dir)
+                || mode == RenameMode::Exchange && !wants_dir(new.trailing_slash, target_dir)
+                || mode != RenameMode::Exchange && new.trailing_slash && !source_dir
+            {
+                return Err(Errno::ENOTDIR.into());
             }
-        }
-        self.may_delete(caller.cred, &old.dir, &source)?;
-        match &target {
-            Some(target) => {
-                self.may_delete(caller.cred, &new.dir, target)?;
-                if mode != RenameMode::Exchange && source_dir != target_dir {
-                    return Err(if source_dir {
-                        Errno::ENOTDIR
-                    } else {
-                        Errno::EISDIR
+            // Moving a directory under itself would cut it loose from the tree.
+            if source_dir && new.dir.dentry.is_within(&source.dentry) {
+                return Err(Errno::EINVAL.into());
+            }
+            if let Some(target) = &target {
+                if old.dir.dentry.is_within(&target.dentry) {
+                    return Err(match mode {
+                        RenameMode::Exchange => Errno::EINVAL.into(),
+                        _ => Errno::ENOTEMPTY.into(),
                     });
                 }
             }
-            None => {
-                may_create(caller.cred, &new.dir)?;
-                takes_names(&new.dir)?;
+            Move {
+                file: &source,
+                from: &old.dir,
+                to: &new.dir,
+                replaced: target.as_ref(),
+                rename: Some(mode),
             }
-        }
-        let moves_dir_across = !Arc::ptr_eq(&old.dir.dentry, &new.dir.dentry);
-        if moves_dir_across {
-            // A moved directory's `..` entry changes.
-            if source_dir {
-                source.access(caller.cred, Access::WRITE)?;
-            }
-            if let Some(target) = target.as_ref().filter(|_| mode == RenameMode::Exchange) {
-                if target_dir {
-                    target.access(caller.cred, Access::WRITE)?;
+            .check(caller.cred)?;
+            if let Some(target) = &target {
+                if same_inode(target.inode(), source.inode()) {
+                    return Ok(None);
                 }
             }
-        }
-        let busy =
-            |path: &Path| !Arc::ptr_eq(&path.mount, &old.dir.mount) || self.is_mountpoint(path);
-        if busy(&source) || target.as_ref().is_some_and(busy) {
-            return Err(Errno::EBUSY);
-        }
-        let exchanged = target.as_ref().filter(|_| mode == RenameMode::Exchange);
-        let replaced = target.as_ref().filter(|_| mode != RenameMode::Exchange);
-        {
-            let _moving = old.dir.dentry.move_entries()?;
-            let there = moves_dir_across.then(|| new.dir.dentry.move_entries());
-            let _there = there.transpose()?;
-            let _leaving = replaced.and_then(|replaced| new.dir.dentry.leaving(&replaced.dentry));
-            let (from, to) = (old.dir.inode(), new.dir.inode());
-            from.rename(old_name, to, new_name, mode)?;
-            if let Some(replaced) = replaced {
-                new.dir.dentry.detach(&replaced.dentry);
-            }
-            let (here, there) = (&old.dir.dentry, &new.dir.dentry);
-            let adopt = || {
-                there.adopt(&source.dentry, new_name);
-                if let Some(exchanged) = exchanged {
-                    here.adopt(&exchanged.dentry, old_name);
+            self.may_delete(caller.cred, &old.dir, &source)?;
+            match &target {
+                Some(target) => {
+                    self.may_delete(caller.cred, &new.dir, target)?;
+                    if mode != RenameMode::Exchange && source_dir != target_dir {
+                        return Err(match source_dir {
+                            true => Errno::ENOTDIR.into(),
+                            false => Errno::EISDIR.into(),
+                        });
+                    }
                 }
-            };
-            let fs = &old.dir.mount.fs;
-            let comes_back = exchanged.is_some() && target_dir;
-            match (source_dir, comes_back) {
-                _ if !moves_dir_across => adopt(),
-                (true, true) => fs.move_directories(&[[here, there], [there, here]], adopt),
-                (true, false) => fs.move_directories(&[[here, there]], adopt),
-                (false, true) => fs.move_directories(&[[there, here]], adopt),
-                (false, false) => adopt(),
+                None => {
+                    may_create(caller.cred, &new.dir)?;
+                    takes_names(&new.dir)?;
+                }
             }
-        }
-        let (from, to) = ((&old.dir, &old_name[..]), (&new.dir, &new_name[..]));
-        tell_move(&source, from, to, replaced);
-        if let Some(exchanged) = exchanged {
-            tell_move(exchanged, to, from, None);
-        }
+            let moves_dir_across = !Arc::ptr_eq(&old.dir.dentry, &new.dir.dentry);
+            if moves_dir_across {
+                // A moved directory's `..` entry changes.
+                if source_dir {
+                    source.access(caller.cred, Access::WRITE)?;
+                }
+                if let Some(target) = target.as_ref().filter(|_| mode == RenameMode::Exchange) {
+                    if target_dir {
+                        target.access(caller.cred, Access::WRITE)?;
+                    }
+                }
+            }
+            let busy =
+                |path: &Path| !Arc::ptr_eq(&path.mount, &old.dir.mount) || self.is_mountpoint(path);
+            if busy(&source) || target.as_ref().is_some_and(busy) {
+                return Err(Errno::EBUSY.into());
+            }
+            let exchanged = target.as_ref().filter(|_| mode == RenameMode::Exchange);
+            let replaced = target.as_ref().filter(|_| mode != RenameMode::Exchange);
+            {
+                let there = target.as_ref().map(Path::inode);
+                let _closed = held.close_moved(source.inode(), there, mode, moves_dir_across)?;
+                let _moving = old.dir.dentry.move_entries();
+                let _there = moves_dir_across.then(|| new.dir.dentry.move_entries());
+                let _leaving =
+                    replaced.and_then(|replaced| new.dir.dentry.leaving(&replaced.dentry));
+                let (from, to) = (old.dir.inode(), new.dir.inode());
+                from.rename(old_name, to, new_name, mode)?;
+                if let Some(replaced) = replaced {
+                    new.dir.dentry.detach(&replaced.dentry);
+                }
+                let (here, there) = (&old.dir.dentry, &new.dir.dentry);
+                let adopt = || {
+                    there.adopt(&source.dentry, new_name);
+                    if let Some(exchanged) = exchanged {
+                        here.adopt(&exchanged.dentry, old_name);
+                    }
+                };
+                let fs = &old.dir.mount.fs;
+                let comes_back = exchanged.is_some() && target_dir;
+                match (source_dir, comes_back) {
+                    _ if !moves_dir_across => adopt(),
+                    (true, true) => fs.move_directories(&[[here, there], [there, here]], adopt),
+                    (true, false) => fs.move_directories(&[[here, there]], adopt),
+                    (false, true) => fs.move_directories(&[[there, here]], adopt),
+                    (false, false) => adopt(),
+                }
+            }
+            let (from, to) = ((&old.dir, &old_name[..]), (&new.dir, &new_name[..]));
+            tell_move(&source, from, to, replaced);
+            if let Some(exchanged) = exchanged {
+                tell_move(exchanged, to, from, None);
+            }
+            Ok(replaced.cloned())
+        })?;
         // As in `unlinkat`.
-        drop(names);
         drop(changing);
         if let Some(replaced) = replaced {
-            self.mounts.unmount_from(replaced);
+            self.mounts.unmount_from(&replaced);
         }
         Ok(())
     }
-}
-
-/// Holds the names of the filesystem that `dir` is in, if they can change.
-/// Taken after [`Path::start_change`], which may wait for long.
-fn names_of(dir: &Path) -> Result<Option<SleepyGuard<'_, ()>>> {
-    dir.mount.fs.name_lock().map(NameLock::hold).transpose()
 }
 
 /// The description `file` that `caller` opened by a name.
