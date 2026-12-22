@@ -13,7 +13,7 @@ const MAX_DEPTH: u16 = 5;
 /// length.
 pub(crate) const INIT_MAX_LEN: u32 = 32768;
 /// Logical blocks are 32-bit.
-const LOGICAL_LIMIT: u64 = 1 << 32;
+pub(crate) const LOGICAL_LIMIT: u64 = 1 << 32;
 /// `i_block` words of a block map: twelve direct blocks, then the single,
 /// double and triple indirect ones.
 const DIRECT_BLOCKS: usize = 12;

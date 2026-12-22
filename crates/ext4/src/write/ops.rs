@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 
 use super::extent::Extent;
 use super::{Attr, NewNode, NodeKind, Orphans, Rename, Run, XattrSet};
+use crate::data::LOGICAL_LIMIT;
 use crate::inode::{
     inherited_flags, Inode, BLOCK_LEN, CHANGEABLE_FLAGS, EXTENTS_FL, INLINE_DATA_FL,
 };
@@ -17,8 +18,6 @@ use crate::{le32, set32, BlockDevice, BlockSource, Error, FileType, Filesystem, 
 /// 1 past it.
 const LINK_MAX: u16 = 65_000;
 const RO_COMPAT_DIR_NLINK: u32 = 0x20;
-/// Logical blocks are 32-bit.
-const LOGICAL_LIMIT: u64 = 1 << 32;
 
 impl<S: BlockSource> Filesystem<S> {
     /// An inode to change: in use, links or not.
