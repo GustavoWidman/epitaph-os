@@ -4,11 +4,11 @@
 
 use std::env;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::slice;
 
 use crate::platform::Target;
-use crate::utils::{path_as_str, run_command, workspace_root};
+use crate::utils::{path_as_str, run_command, run_for_output, workspace_root};
 
 #[derive(Clone)]
 pub(crate) struct Store {
@@ -83,21 +83,14 @@ pub(crate) fn fetch_packages(target: Target, packages: &[String]) -> Result<Stor
         .map(String::as_str)
         .chain(BASE_PACKAGES)
         .map(|name| format!("nixpkgs#legacyPackages.{}-linux.{name}", target.as_str()));
-    let output = Command::new("nix")
-        .args(["build", "--max-jobs", "0", "--no-link", "--print-out-paths"])
-        .args(["--inputs-from", path_as_str(&root)?])
-        .args(installables)
-        .stderr(Stdio::inherit())
-        .output()
-        .map_err(|err| format!("failed to start nix build: {err}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "nix could not fetch {}: {}",
-            packages.join(", "),
-            output.status
-        ));
-    }
-    let programs: Vec<PathBuf> = String::from_utf8_lossy(&output.stdout)
+    let output = run_for_output(
+        Command::new("nix")
+            .args(["build", "--max-jobs", "0", "--no-link", "--print-out-paths"])
+            .args(["--inputs-from", path_as_str(&root)?])
+            .args(installables),
+        &format!("fetch {}", packages.join(", ")),
+    )?;
+    let programs: Vec<PathBuf> = String::from_utf8_lossy(&output)
         .lines()
         .map(PathBuf::from)
         .collect();
@@ -179,23 +172,43 @@ pub(crate) fn build(name: &str) -> Result<PathBuf, String> {
     build_with(&[&format!(".#{name}")])
 }
 
-pub(crate) fn build_with(args: &[&str]) -> Result<PathBuf, String> {
-    let output = Command::new("nix")
-        .current_dir(workspace_root())
-        .args(["build", "--no-link", "--print-out-paths", "--builders", ""])
-        .args(args)
-        .stderr(Stdio::inherit())
-        .output()
-        .map_err(|err| format!("failed to start nix build: {err}"))?;
-    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if !output.status.success() || path.is_empty() {
+/// The store paths of the flake's packages `names`, in that order. Nix reads
+/// its package set once for all of them.
+pub(crate) fn build_all(names: &[String]) -> Result<Vec<PathBuf>, String> {
+    let names: Vec<String> = names.iter().map(|name| format!(".#{name}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let paths = built_paths(&names)?;
+    if paths.len() != names.len() {
         return Err(format!(
-            "nix build {} failed: {}",
-            args.join(" "),
-            output.status
+            "nix built {} paths for {}",
+            paths.len(),
+            names.join(" ")
         ));
     }
-    Ok(PathBuf::from(path))
+    Ok(paths)
+}
+
+pub(crate) fn build_with(args: &[&str]) -> Result<PathBuf, String> {
+    match built_paths(args)?.as_slice() {
+        [path] => Ok(path.clone()),
+        paths => Err(format!(
+            "nix build {} made {} paths",
+            args.join(" "),
+            paths.len()
+        )),
+    }
+}
+
+fn built_paths(args: &[&str]) -> Result<Vec<PathBuf>, String> {
+    let output = run_for_output(
+        Command::new("nix")
+            .current_dir(workspace_root())
+            .args(["build", "--no-link", "--print-out-paths", "--builders", ""])
+            .args(args),
+        &format!("nix build {}", args.join(" ")),
+    )?;
+    let output = String::from_utf8_lossy(&output);
+    Ok(output.lines().map(PathBuf::from).collect())
 }
 
 /// What the local store's database knows of `paths`, as `nix-store

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::{env, fs};
 
-use crate::commands::{package, Flavor};
+use crate::commands::{package, Flavor, Part};
 use crate::disk::{add_esp, write_disk, write_file, Size, MIB};
 use crate::image::systemd_boot_path;
 use crate::initramfs::build_disk_initramfs;
@@ -15,7 +15,7 @@ use crate::nix_store::{self, closure, registration};
 use crate::nixos::{DIRECTORIES, PROGRAMS};
 use crate::platform::Target;
 use crate::tree::{add_store_path, Node, Tree};
-use crate::utils::{build_dir, path_as_str, required_env, workspace_root};
+use crate::utils::{build_dir, path_as_str, required_env, side_by_side, workspace_root};
 
 /// What it writes: profiles, journals and Nix's database.
 const ROOM: u64 = 512 * MIB;
@@ -48,7 +48,10 @@ pub(crate) fn build(target: Target, flavor: Flavor) -> Result<(), String> {
     let programs = dir.join("epitaph");
     match env::var_os("EPITAPH_PACKAGE") {
         Some(given) => copy(Path::new(&given), &programs)?,
-        None => package(target, &[], flavor, &programs)?,
+        None => side_by_side(vec![
+            Box::new(|| package(target, &[Part::Kernel, Part::Loader], flavor, &programs)),
+            Box::new(|| package(target, &[Part::Init], flavor, &programs)),
+        ])?,
     }
     let mut modules = linux_modules::disk(target);
     modules.push("efivarfs");

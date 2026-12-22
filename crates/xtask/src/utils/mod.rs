@@ -6,7 +6,7 @@ mod path;
 mod sparse;
 
 pub(crate) use self::cli::Cli;
-pub(crate) use self::command::{run_command, run_pair};
+pub(crate) use self::command::{run_command, run_for_output, side_by_side, Lane};
 pub(crate) use self::env::required_env;
 pub(crate) use self::fs::make_writable;
 pub(crate) use self::path::{build_dir, image_path_as_str, path_as_str, workspace_root};

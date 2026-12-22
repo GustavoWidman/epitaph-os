@@ -1,39 +1,128 @@
 //! External commands and their diagnostics.
 
-use std::io::{self, Write};
-use std::process::{Command, ExitStatus};
-use std::sync::mpsc;
+use std::cell::RefCell;
+use std::env;
+use std::io::{self, IsTerminal, Write};
+use std::panic::resume_unwind;
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 
-/// Runs a command with the terminal's input and output.
-pub(crate) fn run_command(command: &mut Command, action: &str) -> Result<(), String> {
-    check(command.status(), action)
+use jobserver::Client;
+
+/// One of the things that [`side_by_side`] does.
+pub(crate) type Lane<'a> = Box<dyn FnOnce() -> Result<(), String> + Send + 'a>;
+
+thread_local! {
+    /// Set in the thread of a lane: whether a command failed in any of those
+    /// that run beside it.
+    static FAILED: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
 }
 
-/// Runs two independent commands at once, in the terminal's process group so
-/// that `^C` ends both. Prints what each says when it is over, and returns
-/// the first failure.
-pub(crate) fn run_pair(commands: [(&mut Command, &str); 2]) -> Result<(), String> {
-    thread::scope(|scope| {
-        let (tx, rx) = mpsc::channel();
-        for (command, action) in commands {
-            let tx = tx.clone();
-            scope.spawn(move || {
-                let _ = tx.send((action, command.output()));
-            });
+/// Runs a command with the terminal's input and output, or in a lane as
+/// [`side_by_side`] has it.
+pub(crate) fn run_command(command: &mut Command, action: &str) -> Result<(), String> {
+    match FAILED.with_borrow(Clone::clone) {
+        Some(failed) => run_in_lane(command, action, &failed, false).map(drop),
+        None => check(command.status(), action),
+    }
+}
+
+/// Runs a command like [`run_command`], and returns what it prints to its
+/// standard output.
+pub(crate) fn run_for_output(command: &mut Command, action: &str) -> Result<Vec<u8>, String> {
+    if let Some(failed) = FAILED.with_borrow(Clone::clone) {
+        return run_in_lane(command, action, &failed, true);
+    }
+    let output = command.stderr(Stdio::inherit()).output();
+    let output = output.map_err(|err| format!("failed to start {action}: {err}"))?;
+    check(Ok(output.status), action)?;
+    Ok(output.stdout)
+}
+
+/// Runs `lanes` at once, in the terminal's process group so that `^C` ends
+/// all their commands. What a command prints comes in one piece when it is
+/// over, below its name. A failure ends its own lane alone, so that the others
+/// can show theirs. After it only failures are printed, which makes them the
+/// last to be read. Returns all of them.
+///
+/// The cargos of all lanes together run as many compilers as one would.
+pub(crate) fn side_by_side(lanes: Vec<Lane>) -> Result<(), String> {
+    let failed = FAILED.with_borrow(Clone::clone).unwrap_or_default();
+    let failures: Vec<String> = thread::scope(|scope| {
+        let lanes: Vec<_> = lanes
+            .into_iter()
+            .map(|lane| {
+                let failed = failed.clone();
+                scope.spawn(move || {
+                    FAILED.set(Some(failed));
+                    lane()
+                })
+            })
+            .collect();
+        lanes
+            .into_iter()
+            .filter_map(|lane| match lane.join() {
+                Ok(result) => result.err(),
+                Err(panic) => resume_unwind(panic),
+            })
+            .collect()
+    });
+    match failures.is_empty() {
+        true => Ok(()),
+        false => Err(failures.join("; ")),
+    }
+}
+
+/// Returns the standard output, which `kept` leaves for the caller to show.
+fn run_in_lane(
+    command: &mut Command,
+    action: &str,
+    failed: &AtomicBool,
+    kept: bool,
+) -> Result<Vec<u8>, String> {
+    eprintln!("started: {action}");
+    if let Some(compilers) = compilers() {
+        compilers.configure(command);
+    }
+    if io::stderr().is_terminal() {
+        command.env("CARGO_TERM_COLOR", "always");
+    }
+    let output = command
+        .output()
+        .map_err(|err| format!("failed to start {action}: {err}"))?;
+    let result = check(Ok(output.status), action);
+    let mut terminal = io::stderr().lock();
+    let title = match result {
+        Ok(()) => format!("done: {action}"),
+        Err(_) => format!("FAILED: {action}"),
+    };
+    eprintln!("{title}");
+    if result.is_err() {
+        failed.store(true, Ordering::Relaxed);
+    }
+    if result.is_err() || !failed.load(Ordering::Relaxed) {
+        if !kept {
+            let _ = terminal.write_all(&output.stdout);
         }
-        drop(tx);
-        let mut result = Ok(());
-        for (action, output) in rx {
-            let status = output.map(|output| {
-                let _ = io::stdout().write_all(&output.stdout);
-                let _ = io::stderr().write_all(&output.stderr);
-                output.status
-            });
-            result = result.and(check(status, action));
-        }
-        result
-    })
+        let _ = terminal.write_all(&output.stderr);
+    }
+    result.map(|()| output.stdout)
+}
+
+/// What the cargos of all lanes take leave from to run one more compiler
+/// each. Every cargo runs one without asking.
+fn compilers() -> Option<&'static Client> {
+    static COMPILERS: OnceLock<Option<Client>> = OnceLock::new();
+    let start = || {
+        let asked = env::var("CARGO_BUILD_JOBS")
+            .ok()
+            .and_then(|n| n.parse().ok());
+        let jobs = asked.or_else(|| thread::available_parallelism().ok().map(usize::from));
+        Client::new(jobs.unwrap_or(1).saturating_sub(1)).ok()
+    };
+    COMPILERS.get_or_init(start).as_ref()
 }
 
 fn check(status: io::Result<ExitStatus>, action: &str) -> Result<(), String> {
@@ -42,5 +131,53 @@ fn check(status: io::Result<ExitStatus>, action: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("{action} failed with {status}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Barrier;
+
+    use super::*;
+
+    fn shell(script: &str) -> Command {
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    #[test]
+    fn lanes_run_at_once_and_a_failure_ends_its_own_alone() {
+        let together = Barrier::new(2);
+        let failure = side_by_side(vec![
+            Box::new(|| {
+                together.wait();
+                run_command(&mut shell("exit 3"), "the first")?;
+                unreachable!("the lane goes on after its failure")
+            }),
+            Box::new(|| {
+                together.wait();
+                run_command(&mut shell("sleep 0.2"), "the second")?;
+                side_by_side(vec![Box::new(|| {
+                    run_command(&mut shell("exit 4"), "the third")
+                })])
+            }),
+        ])
+        .unwrap_err();
+        assert!(failure.starts_with("the first failed with"), "{failure}");
+        assert!(failure.contains("; the third failed with"), "{failure}");
+    }
+
+    #[test]
+    fn a_command_returns_its_output_in_a_lane_and_out_of_one() {
+        let read = || run_for_output(&mut shell("echo text"), "echo").unwrap();
+        assert_eq!(read(), b"text\n");
+        let mut output = Vec::new();
+        side_by_side(vec![Box::new(|| {
+            output = read();
+            Ok(())
+        })])
+        .unwrap();
+        assert_eq!(output, b"text\n");
     }
 }
