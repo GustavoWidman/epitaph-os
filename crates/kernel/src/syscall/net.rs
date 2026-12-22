@@ -812,8 +812,8 @@ fn unix_option(socket: &Socket, level: u32, name: u32, room: OptionRoom) -> Resu
         SocketOption::SO_DOMAIN => int(AF_UNIX as usize),
         SocketOption::SO_PROTOCOL => int(0),
         SocketOption::SO_ERROR => int(socket.take_error().map_or(0, |err| err as usize)),
-        SocketOption::SO_SNDBUF => int(settings.send_buffer),
-        SocketOption::SO_RCVBUF => int(settings.receive_buffer),
+        SocketOption::SO_SNDBUF => int(settings.send_buffer as usize),
+        SocketOption::SO_RCVBUF => int(settings.receive_buffer as usize),
         SocketOption::SO_PASSCRED => int(settings.passes.cred.into()),
         SocketOption::SO_PASSPIDFD => int(settings.passes.pidfd.into()),
         SocketOption::SO_PASSRIGHTS => int(settings.passes.rights.into()),
@@ -869,12 +869,12 @@ fn set_unix_option(socket: &Socket, level: u32, name: u32, value: u64, length: u
         option @ (SocketOption::SO_SNDBUF | SocketOption::SO_SNDBUFFORCE) => {
             let force = option == SocketOption::SO_SNDBUFFORCE;
             let size = inet::buffer_size(int()?, force, &SEND_BUFFER);
-            socket.set(|settings| settings.send_buffer = size);
+            socket.set(|settings| settings.send_buffer = size as u32);
         }
         option @ (SocketOption::SO_RCVBUF | SocketOption::SO_RCVBUFFORCE) => {
             let force = option == SocketOption::SO_RCVBUFFORCE;
             let size = inet::buffer_size(int()?, force, &RECEIVE_BUFFER);
-            socket.set(|settings| settings.receive_buffer = size);
+            socket.set(|settings| settings.receive_buffer = size as u32);
         }
         SocketOption::SO_INQ => {
             if length != 4 {

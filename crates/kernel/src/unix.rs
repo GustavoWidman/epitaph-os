@@ -43,6 +43,7 @@ use vfs::{FileOps, OpenFile, OwnedInode, Path, PollEvents, PollHead};
 
 use crate::{
     fs::nameless::socket_inode,
+    mm::shared_size,
     namespace::{Net, NetNs},
     netdev::{
         ioctl,
@@ -63,7 +64,7 @@ use crate::{
 };
 
 /// Linux's default `SO_SNDBUF` and `SO_RCVBUF`.
-pub const DEFAULT_BUFFER: usize = 212_992;
+pub const DEFAULT_BUFFER: u32 = 212_992;
 /// What a message costs in a queue besides its bytes.
 const MESSAGE_OVERHEAD: usize = 256;
 
@@ -375,8 +376,8 @@ impl Default for Passes {
 /// What `setsockopt` sets.
 #[derive(Clone, Copy)]
 pub struct Settings {
-    pub send_buffer: usize,
-    pub receive_buffer: usize,
+    pub send_buffer: u32,
+    pub receive_buffer: u32,
     pub passes: Passes,
     pub kept: Kept,
     pub stamps: Stamps,
@@ -644,6 +645,8 @@ pub struct Socket {
     head: Arc<Head>,
     inode: OwnedInode,
 }
+
+const _: () = assert!(shared_size::<Socket>() <= 448);
 
 /// What a sender attaches to its bytes.
 #[derive(Default)]
@@ -1233,7 +1236,7 @@ impl Socket {
         if data.is_empty() {
             return Ok(0);
         }
-        let limit = settings.send_buffer;
+        let limit = settings.send_buffer as usize;
         let patience = Patience::new(nonblocking, settings.send_timeout);
         let length = data.len();
         let mut sent = 0;
@@ -1309,7 +1312,7 @@ impl Socket {
             };
             (target, state.settings, state.address.clone())
         };
-        let limit = settings.send_buffer;
+        let limit = settings.send_buffer as usize;
         let length = data.len();
         if length > limit.saturating_sub(32) {
             return Err(Errno::EMSGSIZE);
@@ -1648,7 +1651,7 @@ impl Socket {
         if !state.queue.is_empty() {
             events = events | READABLE;
         }
-        let limit = state.settings.send_buffer;
+        let limit = state.settings.send_buffer as usize;
         drop(state);
         let writable = peer.is_none_or(|peer| {
             let mut peer = peer.state.lock();
@@ -1871,8 +1874,8 @@ impl Socket {
                 shutdown: u8::from(state.read_shut) | u8::from(state.write_shut) << 1,
                 memory: [
                     state.queued,
-                    state.settings.receive_buffer,
-                    state.settings.send_buffer,
+                    state.settings.receive_buffer as usize,
+                    state.settings.send_buffer as usize,
                 ],
             }
         };
