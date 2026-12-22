@@ -318,6 +318,21 @@ impl<F: Files> Manager<F> {
         }
     }
 
+    /// Has a timer or path that waits do so for what its changed files say.
+    pub(super) fn wait_anew(&mut self, unit: UnitId) {
+        match &mut self.units[unit].state {
+            State::Timer(state) if state.up && !state.running && !state.waiting_for_stamp => {
+                self.set_timer(unit);
+            }
+            State::Path(state) if state.up => {
+                state.pending = false;
+                let paths = self.path(unit).watches.clone();
+                self.actions.push(Action::WatchPaths { unit, paths });
+            }
+            _ => {}
+        }
+    }
+
     /// Works out when the timer is due next.
     fn set_timer(&mut self, unit: UnitId) {
         let timer = self.timer(unit);
