@@ -57,6 +57,9 @@ const ECHO: Duration = Duration::from_secs(2);
 enum End {
     /// In a shutdown, after the step of this name.
     Shutdown(&'static str),
+    /// In a shutdown, after the step of this name. The kernel of the step
+    /// before it started this one's without a reset.
+    Jump(&'static str),
     /// In a crash, after the step of this name.
     Crash(&'static str),
     /// In a hang after the step of this name, of what the second names, which
@@ -134,7 +137,8 @@ impl Life {
                 End::Crash("second"),
                 End::Shutdown("crashed"),
                 End::Shutdown("deaf"),
-                End::Shutdown("unheard"),
+                // The kernel of `unheard` starts that of `jumped`.
+                End::Jump("jumped"),
                 End::Shutdown(MENU),
                 End::Shutdown("written"),
             ],
@@ -218,6 +222,7 @@ fn boots(boot: &Boot, life: Life, work_dir: &Path, output: &mut String) -> Resul
         let start = Instant::now();
         let name = match end {
             End::Shutdown(name)
+            | End::Jump(name)
             | End::Crash(name)
             | End::Hang(name, _)
             | End::Failure(name, ..) => name,
@@ -232,7 +237,7 @@ fn boots(boot: &Boot, life: Life, work_dir: &Path, output: &mut String) -> Resul
         let (console, answers) = (ran.console, ran.answers);
         let took = start.elapsed();
         let passed = match end {
-            End::Shutdown(_) | End::Crash(_) => console.has(&done),
+            End::Shutdown(_) | End::Jump(_) | End::Crash(_) => console.has(&done),
             End::Hang(..) => {
                 console.has(&done)
                     && console.has("Epitaph resets, as PID 1 no longer says that it runs")
@@ -296,12 +301,18 @@ fn boots(boot: &Boot, life: Life, work_dir: &Path, output: &mut String) -> Resul
                 }
             }
             let silence = answers.silence.unwrap_or_default();
-            if silence > scaled(SILENCE) {
+            // A start without the firmware takes no longer than one with it.
+            let limit = if matches!(end, End::Jump(_)) {
+                NIXOS
+            } else {
+                SILENCE
+            };
+            if silence > scaled(limit) {
                 return Err(format!("{name}: sshd was silent for {silence:.1?}"));
             }
         }
         match end {
-            End::Shutdown(_) => disk::fsck(&image),
+            End::Shutdown(_) | End::Jump(_) => disk::fsck(&image),
             End::Crash(_) | End::Hang(..) | End::Failure(..) => {
                 disk::recover_copy(&image, work_dir)
             }

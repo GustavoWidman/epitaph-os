@@ -377,6 +377,36 @@ case $step in
         test "$(cat /var/lib/epitaph/crashes)" = 2
         journalctl --no-pager -b -1 -u epitaph-watch -o cat | tee /tmp/watch
         grep -q '^this restarts the machine' /tmp/watch
+        # Without the firmware, `systemctl kexec` starts what the firmware
+        # would start by itself.
+        to one boot
+        test "$(cat /sys/kernel/kexec_loaded)" = 0
+        chosen=$(cat /var/lib/epitaph/chosen)
+        ls "$entries/${chosen%.conf}+1"*.conf > $test/armed
+        cat $test/armed
+        # If the service manager refuses, no kernel stays for a restart. The
+        # directory comes before /etc, where NixOS has the target.
+        mkdir -p /run/systemd/system.control
+        ln -s /dev/null /run/systemd/system.control/kexec.target
+        systemctl daemon-reload
+        if systemctl kexec; then
+            exit 1
+        fi
+        test "$(cat /sys/kernel/kexec_loaded)" = 0
+        rm /run/systemd/system.control/kexec.target
+        systemctl daemon-reload
+        next jumped
+        systemctl --no-block kexec
+        exit 0
+        ;;
+    jumped)
+        started epitaph one
+        confirmed
+        grep -qw epitaph.kexec /proc/cmdline
+        # systemd-boot took no try, so the name of the entry is the same.
+        chosen=$(cat /var/lib/epitaph/chosen)
+        ls "$entries/${chosen%.conf}"*.conf | cmp - $test/armed
+        to two switch
         # The host picks the newest NixOS from the menu of the next boot.
         sed -i 's/^timeout .*/timeout menu-force/' /boot/loader/loader.conf
         grep -q '^timeout menu-force' /boot/loader/loader.conf
