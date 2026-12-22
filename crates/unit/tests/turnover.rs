@@ -6,7 +6,9 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use common::world::World;
+use unit::config::exec::LogRate;
 use unit::config::JobMode;
+use unit::journal::{Entry, Journal, Origin};
 use unit::manager::{Action, Device, Event, Request};
 use unit::name::Name;
 use unit::value::{Exit, SEC};
@@ -237,6 +239,39 @@ fn accepted_connections_leave_nothing_behind() {
     assert_eq!(units_after, units);
     let grown = held_after - held;
     assert!(grown < 64 << 10, "{grown} bytes more for 10000 connections");
+}
+
+/// Units that ended may have had log rates of their own.
+#[test]
+fn log_rates_go_with_their_units() {
+    let mut journal = Journal::new(1 << 10);
+    let mut log = |units: std::ops::Range<u64>| {
+        for number in units {
+            let name = format!("run-{number}.service");
+            let rate = LogRate {
+                interval: SEC,
+                burst: 5,
+            };
+            journal.set_rate(&name, rate);
+            let mut entry = Entry {
+                unit: Some(name.as_str().into()),
+                origin: Origin::Unknown,
+                ..Entry::default()
+            };
+            // Hundreds within the interval, then none for a while.
+            entry.clock.monotonic = (number / 700) * 10 * SEC + number;
+            entry.clock.realtime = 1_800_000_000 * SEC;
+            // Not every unit has something to say.
+            if number % 3 > 0 {
+                journal.submit(entry.into(), |_, _| {});
+            }
+            journal.stopped(&name);
+        }
+        HELD.get()
+    };
+    let held = log(0..3000);
+    let grown = log(3000..30_000) - held;
+    assert!(grown < 256 << 10, "{grown} bytes more for 27000 units");
 }
 
 #[test]
