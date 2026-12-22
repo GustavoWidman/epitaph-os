@@ -5,13 +5,8 @@ use core::fmt::Write;
 
 use vfs::{MountFlags, MountNs, Path};
 
+use super::text::{Lines, FIELD, SOURCE};
 use crate::{cgroup, namespace::CgroupNs, process::current};
-
-/// What is escaped in the path of a mount, as it ends a field or a line or
-/// begins an escape.
-const PATH: &str = " \t\n\\";
-/// What is escaped in what is mounted, where Linux does it to `#` too.
-const SOURCE: &str = " \t\n\\#";
 
 /// How often the mounts the caller sees changed.
 pub(super) fn changes() -> u64 {
@@ -19,63 +14,78 @@ pub(super) fn changes() -> u64 {
 }
 
 /// `/proc/<pid>/mounts`, as seen from `root`.
-pub(super) fn table(mounts: &MountNs, root: &Path) -> String {
-    let mut out = String::new();
+pub(super) fn table(mounts: &MountNs, root: &Path) -> Vec<u8> {
+    let mut out = Lines::default();
     seen_from(mounts, root, |mount, at| {
-        let mode = if mount.read_only() { "ro" } else { "rw" };
+        out.push_name(&mount.filesystem_source(), SOURCE);
+        out.push(" ");
+        out.push_name(at, FIELD);
         let _ = writeln!(
             out,
-            "{} {} {} {mode}{}{} 0 0",
-            escape(&mount.filesystem_source(), SOURCE),
-            escape(at, PATH),
+            " {} {}{}{} 0 0",
             mount.filesystem_name(),
+            mode(mount.read_only()),
             held(mount),
             mount.filesystem().options()
         );
     });
-    out
+    out.into_bytes()
 }
 
 /// `/proc/<pid>/mountstats`, as seen from `root`.
-pub(super) fn stats(mounts: &MountNs, root: &Path) -> String {
-    let mut out = String::new();
+pub(super) fn stats(mounts: &MountNs, root: &Path) -> Vec<u8> {
+    let mut out = Lines::default();
     seen_from(mounts, root, |mount, at| {
-        let _ = writeln!(
-            out,
-            "device {} mounted on {} with fstype {}",
-            escape(&mount.filesystem_source(), SOURCE),
-            escape(at, PATH),
-            mount.filesystem_name(),
-        );
+        out.push("device ");
+        out.push_name(&mount.filesystem_source(), SOURCE);
+        out.push(" mounted on ");
+        out.push_name(at, FIELD);
+        let _ = writeln!(out, " with fstype {}", mount.filesystem_name());
     });
-    out
+    out.into_bytes()
 }
 
 /// `/proc/<pid>/mountinfo`, as seen from `root`.
-pub(super) fn info(mounts: &MountNs, root: &Path) -> String {
-    let mode = |read_only| if read_only { "ro" } else { "rw" };
-    let mut out = String::new();
+pub(super) fn info(mounts: &MountNs, root: &Path) -> Vec<u8> {
+    let mut out = Lines::default();
     seen_from(mounts, root, |mount, at| {
         let dev = mount.filesystem().dev();
-        let _ = writeln!(
+        let _ = write!(
             out,
-            "{} {} {}:{} {} {} {}{}{} - {} {} {}{}",
+            "{} {} {}:{} ",
             mount.mount_id(),
             mount.parent_mount_id(),
             dev.major,
             dev.minor,
-            escape(&shown_part(mount), PATH),
-            escape(at, PATH),
+        );
+        out.push_name(&shown_part(mount), FIELD);
+        out.push(" ");
+        out.push_name(at, FIELD);
+        let _ = write!(
+            out,
+            " {}{}{} - {} ",
             mode(mount.mount_flags().contains(MountFlags::RDONLY)),
             held(mount),
             shared(mount, root),
             mount.filesystem_name(),
-            escape(&mount.filesystem_source(), SOURCE),
+        );
+        out.push_name(&mount.filesystem_source(), SOURCE);
+        let _ = writeln!(
+            out,
+            " {}{}",
             mode(mount.filesystem_read_only()),
             mount.filesystem().options()
         );
     });
-    out
+    out.into_bytes()
+}
+
+fn mode(read_only: bool) -> &'static str {
+    if read_only {
+        "ro"
+    } else {
+        "rw"
+    }
 }
 
 /// The root of every mount with the name it has from `root`. One outside
@@ -131,25 +141,6 @@ fn shared(mount: &Path, root: &Path) -> String {
     }
     if groups.unbindable {
         out.push_str(" unbindable");
-    }
-    out
-}
-
-/// A name with the characters of `special` as octal escapes.
-fn escape(name: &[u8], special: &str) -> String {
-    let mut out = String::new();
-    for chunk in name.utf8_chunks() {
-        for char in chunk.valid().chars() {
-            match special.contains(char) {
-                true => {
-                    let _ = write!(out, "\\{:03o}", u32::from(char));
-                }
-                false => out.push(char),
-            }
-        }
-        if !chunk.invalid().is_empty() {
-            out.push(char::REPLACEMENT_CHARACTER);
-        }
     }
     out
 }

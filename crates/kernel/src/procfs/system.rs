@@ -16,7 +16,12 @@ use cred::{Capability, NsKind, UserNs, OVERFLOW_ID};
 use filter::conntrack::settings::Setting;
 use vfs::inotify::LIMITS;
 
-use super::{conf, cpuinfo, next_id::NextId, Entry, Table};
+use super::{
+    conf, cpuinfo,
+    next_id::NextId,
+    text::{Lines, FIELD},
+    Entry, Table,
+};
 #[cfg(feature = "profile")]
 use crate::profile;
 use crate::{
@@ -81,7 +86,7 @@ pub(super) static ROOT: Table = Table {
         ("schedstat", Entry::File(schedstat)),
         ("softirqs", Entry::File(crate::irq::count::softirqs)),
         ("stat", Entry::File(stat)),
-        ("swaps", Entry::File(swaps)),
+        ("swaps", Entry::Names(swaps)),
         ("sys", Entry::Dir(&SYS)),
         ("sysrq-trigger", Entry::Trigger(sysrq::trigger)),
         ("sysvipc", Entry::Dir(&SYSVIPC)),
@@ -1032,24 +1037,18 @@ pub(super) fn is_swaps(ino: u64) -> bool {
 }
 
 /// `/proc/swaps`: each swap area, with its size and use in KiB.
-fn swaps() -> String {
+fn swaps() -> Vec<u8> {
     let root = super::pid::caller_root();
-    let mut out = String::from("Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n");
+    let mut out = Lines::default();
+    out.push("Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n");
     mm::swap::for_each_area_in_place(|area| {
-        let mut name = Vec::new();
-        for &byte in &super::pid::path_name(&area.path, &root) {
-            match byte {
-                b' ' | b'\t' | b'\n' | b'\\' => {
-                    name.extend_from_slice(format!("\\{byte:03o}").as_bytes());
-                }
-                byte => name.push(byte),
-            }
-        }
         let (size, used) = area.size();
         let (size, used) = (size * 4, used * 4);
         let pad = |kib: u64| if kib < 10_000_000 { "\t" } else { "" };
         let kind = if area.is_file { "file\t" } else { "partition" };
-        out.push_str(&String::from_utf8_lossy(&name));
+        let start = out.len();
+        out.push_name(&super::pid::path_name(&area.path, &root), FIELD);
+        let named = out.len() - start;
         let _ = writeln!(
             out,
             "{:>width$}{kind}\t{size}\t{}{used}\t{}{}",
@@ -1057,10 +1056,10 @@ fn swaps() -> String {
             pad(size),
             pad(used),
             area.priority,
-            width = 40usize.saturating_sub(name.len()).max(1),
+            width = 40usize.saturating_sub(named).max(1),
         );
     });
-    out
+    out.into_bytes()
 }
 
 /// Nobody counts what all programs together asked for, which the third way

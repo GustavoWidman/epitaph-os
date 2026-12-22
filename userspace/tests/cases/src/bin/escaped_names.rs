@@ -27,10 +27,8 @@ fn main() {
         must(fs::create_dir_all(HERE), HERE);
         must(mount("tmpfs", HERE, "tmpfs", 0), "a place for the test");
         for name in names() {
+            mounts(&name);
             maps(&name);
-            if str::from_utf8(&name).is_ok() {
-                mounts(&name);
-            }
         }
     });
 }

@@ -10,11 +10,12 @@
 //! that name the page and a seed, and every byte of it is checked when it
 //! comes back.
 
-use std::ffi::c_int;
+use std::ffi::{c_int, CString, OsStr};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -1601,6 +1602,26 @@ fn short(disk: &str) {
     check("the holder", sys::exit_code(sys::wait(holder)), Some(0));
 }
 
+/// The table keeps an area on one line in one field, whatever its name.
+fn named() {
+    let name = OsStr::from_bytes(b"/swap \t\n\\#\xff");
+    let shown = b"\n/swap\\040\\011\\012\\134#\xff ";
+    let must = |result: std::io::Result<()>, what| {
+        result.unwrap_or_else(|err| fail(format!("{what}: {err}")));
+    };
+    mkswap(SWAP_FILE, pages_in(SWAP_FILE), &[]);
+    must(fs::rename(SWAP_FILE, name), "renaming an area's file");
+    let path = CString::new(name.as_bytes()).expect("no NUL inside");
+    let on = call(Sys::swapon, [at(&path), 0]);
+    let table = fs::read("/proc/swaps").unwrap_or_default();
+    let off = call(Sys::swapoff, [at(&path)]);
+    must(fs::rename(name, SWAP_FILE), "renaming it back");
+    check("swapon and swapoff by that name", (on, off), (Ok(0), Ok(0)));
+    if !table.windows(shown.len()).any(|part| part == shown) {
+        fail(format!("/proc/swaps shows it as {}", table.escape_ascii()));
+    }
+}
+
 /// Two areas: the one of higher priority takes pages first, an ext4 file
 /// can be one, and the bad pages a header lists stay unused. A disk without
 /// a header, or one already on, is no new area.
@@ -1702,6 +1723,7 @@ fn priority(disk: &str) {
         Some(71),
         "pages of a file's area after swapoff",
     );
+    named();
     fs::write(SWAP_FILE, b"a file again")
         .unwrap_or_else(|err| fail(format!("writing {SWAP_FILE} after swapoff: {err}")));
     fs::remove_file(SWAP_FILE).unwrap_or_else(|err| fail(format!("removing {SWAP_FILE}: {err}")));
