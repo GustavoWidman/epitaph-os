@@ -1444,8 +1444,15 @@ impl<F: Files> Manager<F> {
                     self.service_state_mut(unit).deadline = deadline;
                 }
                 // A reload of its own accord.
-                Phase::Running if !message.ready => {
-                    self.set_phase(unit, Phase::ReloadNotify, timeout);
+                Phase::Running => {
+                    if !message.ready {
+                        self.set_phase(unit, Phase::ReloadNotify, timeout);
+                    }
+                    for other in self.related(unit, &[Dep::PropagatesReloadTo]) {
+                        if self.active(other).is_up() {
+                            self.enqueue(other, Request::Reload, JobMode::Fail);
+                        }
+                    }
                 }
                 _ => {}
             }
