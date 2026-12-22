@@ -22,7 +22,6 @@ use abi::{loop_device::*, Errno, OpenFlags, Pod};
 use alloc::{
     collections::BTreeMap,
     format,
-    string::String,
     sync::{Arc, Weak},
     vec::Vec,
 };
@@ -380,7 +379,7 @@ impl Loop {
     }
 
     /// Follows renames and reports an unlinked backing file as deleted.
-    pub fn backing_name(&self) -> Result<String> {
+    pub fn backing_name(&self) -> Result<Vec<u8>> {
         let backing = self.snapshot()?;
         let path = backing.file.path().ok_or(Errno::ENXIO)?;
         let root = process::with_fs(|fs| fs.root());
@@ -389,7 +388,7 @@ impl Loop {
             name.extend_from_slice(b" (deleted)");
         }
         name.push(b'\n');
-        Ok(String::from_utf8_lossy(&name).into_owned())
+        Ok(name)
     }
 
     fn entry(&self) -> Result<Arc<Device>> {

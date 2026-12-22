@@ -727,7 +727,7 @@ fn image() -> Vec<u8> {
 
 fn mount(image: Vec<u8>) -> Result<Arc<ext4fs::Ext4Fs>, Errno> {
     let (device, _) = ram_device(image, 128);
-    ext4fs::mount(device, String::from("ram"), true)
+    ext4fs::mount(device, b"ram".to_vec(), true)
 }
 
 /// Every name of an htree directory with an index level finds its own
@@ -898,7 +898,7 @@ fn ext4_failing_disk() -> TestResult {
         disk.driver = crate::block::Backend::Hardware(driver.clone());
         driver.ram.limits.call_once(|| disk.limits);
     });
-    let fs = ext4fs::mount(device, String::from("ram"), true)
+    let fs = ext4fs::mount(device, b"ram".to_vec(), true)
         .map_err(|_| "the crafted image did not mount")?;
     let file = fs.root().lookup(b"sparse").map_err(|_| "no sparse file")?;
     driver.fails.store(true, Ordering::Relaxed);
@@ -945,7 +945,7 @@ fn ext4_read_only() -> TestResult {
     let (device, _) = ram_device_with(bytes, size, |disk| disk.sector_size = 4096);
     check(
         matches!(
-            ext4fs::mount(device, String::from("ram"), false),
+            ext4fs::mount(device, b"ram".to_vec(), false),
             Err(Errno::EINVAL)
         ),
         "a mount of 1 KiB blocks on 4 KiB sectors was taken",
@@ -1033,7 +1033,7 @@ fn direct_in_single_frames() -> TestResult {
     )?;
 
     let (device, _) = ram_device(writable_image(), 128);
-    let fs = ext4fs::mount(device, String::from("ram"), false)
+    let fs = ext4fs::mount(device, b"ram".to_vec(), false)
         .map_err(|_| "the image did not mount read-write")?;
     let file = fs
         .root()
@@ -1065,7 +1065,7 @@ fn direct_in_single_frames() -> TestResult {
 fn ext4_read_write() -> TestResult {
     const LEN: usize = 5 * PAGE_SIZE + 300;
     let (device, ram) = ram_device(writable_image(), 128);
-    let fs = ext4fs::mount(device, String::from("ram"), false)
+    let fs = ext4fs::mount(device, b"ram".to_vec(), false)
         .map_err(|_| "the image did not mount read-write")?;
     let root = fs.root();
     let before = fs.stats().ok_or("no statfs counts")?;
@@ -1242,7 +1242,7 @@ fn ext4_commit_under_way() -> TestResult {
     let (device, _) = ram_device_with(Vec::new(), size, |disk| {
         disk.driver = crate::block::Backend::Hardware(driver.clone());
     });
-    let fs = ext4fs::mount(device, String::from("ram"), false)
+    let fs = ext4fs::mount(device, b"ram".to_vec(), false)
         .map_err(|_| "the image did not mount read-write")?;
 
     driver.slow.store(true, Ordering::Release);
@@ -1383,7 +1383,7 @@ fn ext4_sync_beside_commits() -> TestResult {
     let (device, _) = ram_device_with(Vec::new(), size, |disk| {
         disk.driver = crate::block::Backend::Hardware(driver.clone());
     });
-    let fs = ext4fs::mount(device, String::from("ram"), false)
+    let fs = ext4fs::mount(device, b"ram".to_vec(), false)
         .map_err(|_| "the image did not mount read-write")?;
     let root = fs.root();
     let create = |name: &[u8]| {
@@ -1457,7 +1457,7 @@ fn ext4_sync_beside_commits() -> TestResult {
 /// goes, and its inode and blocks are free once it does.
 fn ext4_unlinked_while_open() -> TestResult {
     let (device, _) = ram_device(writable_image(), 128);
-    let fs = ext4fs::mount(device, String::from("ram"), false)
+    let fs = ext4fs::mount(device, b"ram".to_vec(), false)
         .map_err(|_| "the image did not mount read-write")?;
     let root = fs.root();
     fs.sync().map_err(|_| "sync failed")?;
@@ -1577,7 +1577,7 @@ fn ext4_room_beside_others() -> TestResult {
 
     for tries in [1, usize::MAX] {
         let (device, _) = ram_device(writable_image(), 128);
-        let fs = ext4fs::mount(device, String::from("ram"), false)
+        let fs = ext4fs::mount(device, b"ram".to_vec(), false)
             .map_err(|_| "the image did not mount read-write")?;
         let root = fs.root();
         fs.sync().map_err(|_| "sync failed")?;
@@ -1629,7 +1629,7 @@ fn ext4_inode_beside_others() -> TestResult {
         ..Options::default()
     });
     let (device, _) = ram_device(image.finish(), 128);
-    let fs = ext4fs::mount(device, String::from("ram"), false)
+    let fs = ext4fs::mount(device, b"ram".to_vec(), false)
         .map_err(|_| "the image did not mount read-write")?;
     let root = fs.root();
     let create = |name: &[u8]| {
@@ -1678,7 +1678,7 @@ fn ext4_inode_beside_others() -> TestResult {
 /// one.
 fn ext4_too_large_for_a_commit() -> TestResult {
     let (device, _) = ram_device(writable_image(), 128);
-    let fs = ext4fs::mount(device, String::from("ram"), false)
+    let fs = ext4fs::mount(device, b"ram".to_vec(), false)
         .map_err(|_| "the image did not mount read-write")?;
     let root = fs.root();
     fs.sync().map_err(|_| "sync failed")?;
@@ -1878,7 +1878,7 @@ fn reads_beside_writes() -> TestResult {
 /// is no memory left for the contents of files.
 fn ext4_short_of_memory() -> TestResult {
     let (device, ram) = ram_device(writable_image(), 128);
-    let fs = ext4fs::mount(device.clone(), String::from("ram"), false)
+    let fs = ext4fs::mount(device.clone(), b"ram".to_vec(), false)
         .map_err(|_| "the image did not mount read-write")?;
     let root = fs.root();
     fs.sync().map_err(|_| "sync failed")?;
@@ -1928,7 +1928,7 @@ fn loop_short_of_memory() -> TestResult {
     const PAGES: usize = 24;
     const LEN: usize = PAGES * PAGE_SIZE;
     let (device, ram) = ram_device(writable_image(), 128);
-    let fs = ext4fs::mount(device, String::from("ram"), false)
+    let fs = ext4fs::mount(device, b"ram".to_vec(), false)
         .map_err(|_| "the image did not mount read-write")?;
     let file = fs
         .root()
@@ -2040,7 +2040,7 @@ fn ext4_corrupt_metadata() -> TestResult {
     for at in (1024..2048).step_by(61) {
         image[at] ^= 0x5a;
         let (device, ram) = ram_device(image, 128);
-        if let Ok(fs) = ext4fs::mount(device, String::from("ram"), true) {
+        if let Ok(fs) = ext4fs::mount(device, b"ram".to_vec(), true) {
             let _ = fs.root().lookup(b"many");
         }
         image = core::mem::take(&mut *ram.bytes.lock());

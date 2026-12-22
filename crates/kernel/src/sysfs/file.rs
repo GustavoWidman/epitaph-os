@@ -69,6 +69,14 @@ impl<T> File<T> {
         }
     }
 
+    pub const fn name(name: &'static str, read: fn(&T) -> Result<Vec<u8>>) -> File<T> {
+        File {
+            name,
+            read: Read::Name(read),
+            write: None,
+        }
+    }
+
     pub const fn setting(
         name: &'static str,
         read: fn(&T) -> Result<String>,

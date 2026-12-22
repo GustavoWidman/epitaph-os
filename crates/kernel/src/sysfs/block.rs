@@ -15,7 +15,7 @@ use crate::{
 };
 
 const LOOP: &[File<crate::block::loop_device::Loop>] = &[
-    File::text("backing_file", |driver| driver.backing_name()),
+    File::name("backing_file", |driver| driver.backing_name()),
     File::text("offset", |driver| line(driver.info()?.lo_offset)),
     File::text("sizelimit", |driver| line(driver.info()?.lo_sizelimit)),
     File::text("autoclear", |driver| {

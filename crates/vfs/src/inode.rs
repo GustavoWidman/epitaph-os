@@ -1277,7 +1277,7 @@ pub trait FileSystem: Send + Sync {
 
     /// The source `/proc/mounts` shows if who mounted it gave none, such as
     /// the device it is on; `None` shows the type name.
-    fn source(&self) -> Option<String> {
+    fn source(&self) -> Option<Vec<u8>> {
         None
     }
 

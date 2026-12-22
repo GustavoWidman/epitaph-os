@@ -1,7 +1,7 @@
 //! Mounting: `mount`, `umount2`, `pivot_root`, and the calls that work on
 //! descriptors of mounts.
 
-use alloc::{string::String, sync::Arc, vec::Vec};
+use alloc::{sync::Arc, vec::Vec};
 
 use abi::{AtFlags, Errno, OpenFlags, AT_FDCWD};
 use cred::{Capability, Cred, NsCount, NsKind, UserNs};
@@ -290,7 +290,7 @@ fn filesystem(
     };
     fs::vfs().permit_device(&meta, access)?;
     let device = crate::block::device(meta.rdev).ok_or(Errno::ENXIO)?;
-    let name = String::from_utf8_lossy(source).into_owned();
+    let name = source.to_vec();
     if let Some(options) = fat {
         return fs::vfat::mount(device, name, read_only, options);
     }

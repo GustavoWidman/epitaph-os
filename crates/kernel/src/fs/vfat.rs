@@ -12,7 +12,6 @@ use crate::{
 use abi::{Errno, FallocFlags, Timespec};
 use alloc::{
     collections::BTreeMap,
-    string::String,
     sync::{Arc, Weak},
     vec::Vec,
 };
@@ -253,7 +252,7 @@ impl Shared {
 struct Volume {
     root: Arc<Node>,
     name_lock: NameLock,
-    source: String,
+    source: Vec<u8>,
     device: Arc<BlockDevice>,
     mounts: Mounts<Volume>,
     /// Held while `sync` has the volume, which leaves one alone that is shut
@@ -283,7 +282,7 @@ struct Node {
 /// that, which it waits for.
 pub fn mount(
     device: Arc<BlockDevice>,
-    source: String,
+    source: Vec<u8>,
     ro: bool,
     options: Options,
 ) -> Result<Arc<dyn FileSystem>> {
@@ -391,7 +390,7 @@ impl FileSystem for Mounted {
     fn name(&self) -> &'static str {
         "vfat"
     }
-    fn source(&self) -> Option<String> {
+    fn source(&self) -> Option<Vec<u8>> {
         Some(self.source.clone())
     }
     fn read_only(&self) -> bool {

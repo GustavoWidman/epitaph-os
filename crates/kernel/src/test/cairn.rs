@@ -1,7 +1,7 @@
 //! Cairn mounted from a disk in memory that can lose power, fail and go
 //! bad. What the kernel wrote is read back with the crate alone.
 
-use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec, vec::Vec};
+use alloc::{collections::BTreeMap, format, sync::Arc, vec, vec::Vec};
 use core::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::Duration,
@@ -276,8 +276,8 @@ fn device_of(sectors: Sectors, discards: bool) -> (Arc<BlockDevice>, Arc<Fragile
 
 fn mount(sectors: Sectors) -> Result<(Arc<cairnfs::CairnFs>, Arc<Fragile>), &'static str> {
     let (device, disk) = device_of(sectors, true);
-    let fs = cairnfs::mount(device, String::from("ram"), false)
-        .map_err(|_| "the volume did not mount")?;
+    let fs =
+        cairnfs::mount(device, b"ram".to_vec(), false).map_err(|_| "the volume did not mount")?;
     Ok((fs, disk))
 }
 
@@ -712,7 +712,7 @@ fn ends_a_truncation() -> TestResult {
     volume.fsync(id).map_err(|_| "fsync failed")?;
 
     let (device, _disk) = device_of(volume.into_device(), true);
-    let fs = cairnfs::mount(device, String::from("ram"), true)
+    let fs = cairnfs::mount(device, b"ram".to_vec(), true)
         .map_err(|_| "the volume did not mount for reading")?;
     let root = fs.root();
     let file = root.lookup(b"cut").map_err(|_| "a name is missing")?;
@@ -845,7 +845,7 @@ fn found_in_the_log() -> TestResult {
 
     let (device, disk) = device_of(written, true);
     *disk.durable.lock() = durable;
-    let fs = cairnfs::mount(device, String::from("ram"), false)
+    let fs = cairnfs::mount(device, b"ram".to_vec(), false)
         .map_err(|_| "the volume did not mount after a crash")?;
     let new = fs
         .root()
@@ -1096,8 +1096,8 @@ fn trims() -> TestResult {
     )?;
 
     let (device, _) = device_of(empty()?, false);
-    let fs = cairnfs::mount(device, String::from("ram"), false)
-        .map_err(|_| "the volume did not mount")?;
+    let fs =
+        cairnfs::mount(device, b"ram".to_vec(), false).map_err(|_| "the volume did not mount")?;
     check(
         fs.may_trim() == Err(Errno::EOPNOTSUPP),
         "a trim began on a disk without discards",
@@ -1776,7 +1776,7 @@ fn waits_for(is_so: impl Fn() -> bool) -> bool {
 fn mounted_during_an_unmount() -> TestResult {
     let (device, disk) = device_of(empty()?, true);
     let mount = |device| {
-        cairnfs::mount(device, String::from("ram"), false).map_err(|_| "the volume did not mount")
+        cairnfs::mount(device, b"ram".to_vec(), false).map_err(|_| "the volume did not mount")
     };
     let old = mount(device.clone())?;
     let data = pattern(3, 3 * PAGE_SIZE);
@@ -1938,7 +1938,7 @@ fn bad_superblock() -> TestResult {
     for slot in 0..2 {
         let (device, disk) = device_of(sectors, true);
         *disk.unreadable.lock() = Some(slot * BLOCK as u64 / SECTOR_SIZE);
-        let fs = cairnfs::mount(device, String::from("ram"), false)
+        let fs = cairnfs::mount(device, b"ram".to_vec(), false)
             .map_err(|_| "a bad superblock kept the volume from mounting")?;
         let kept = fs.root().lookup(b"kept").map_err(|_| "a name is missing")?;
         check(reads(&kept, &data), "a file differs")?;
