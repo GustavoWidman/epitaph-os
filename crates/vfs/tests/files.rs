@@ -615,6 +615,85 @@ fn files_without_a_path_stat_as_their_inode() {
     assert_eq!((statx.stx_dev_major, statx.stx_dev_minor), (0, 14));
 }
 
+/// A file that keeps the last bytes written to it, and copies what it moves if
+/// it says so.
+struct Echo {
+    copies: bool,
+    kept: std::sync::Mutex<Vec<u8>>,
+}
+
+impl vfs::FileOps for Echo {
+    fn copies(&self) -> bool {
+        self.copies
+    }
+    fn read(&self, _: &vfs::OpenFile, buf: &mut [u8]) -> vfs::Result<usize> {
+        let kept = self.kept.lock().unwrap();
+        let len = kept.len().min(buf.len());
+        buf[..len].copy_from_slice(&kept[..len]);
+        Ok(len)
+    }
+    fn write(&self, _: &vfs::OpenFile, buf: &[u8]) -> vfs::Result<usize> {
+        *self.kept.lock().unwrap() = buf.to_vec();
+        Ok(buf.len())
+    }
+    fn poll(&self, _: &vfs::OpenFile) -> vfs::PollEvents {
+        vfs::PollEvents::OUT
+    }
+}
+
+#[test]
+fn a_file_that_copies_gets_few_bytes_at_once() {
+    let open = |copies, flags| {
+        let echo = Echo {
+            copies,
+            kept: Default::default(),
+        };
+        vfs::OpenFile::anonymous(Arc::new(echo), flags).unwrap()
+    };
+    let file = open(true, RDWR);
+    let bytes: Vec<u8> = (0..100).collect();
+    for len in 0..bytes.len() {
+        let write = |readable: usize| {
+            file.write_from(file.flags(), len, &mut |done, dst: &mut [u8]| {
+                assert_eq!((done, dst.len()), (0, len));
+                let len = len.min(readable);
+                dst[..len].copy_from_slice(&bytes[..len]);
+                Ok(len)
+            })
+        };
+        // More than a few go in a buffer that the caller makes.
+        if len > 64 {
+            assert!(write(len).is_none());
+            file.write(&bytes[..len]).unwrap();
+        } else {
+            assert_eq!(write(len), Some(Ok(len)));
+        }
+        let mut got = Vec::new();
+        let read = file.read_to(100, &mut |piece| {
+            got.extend_from_slice(piece);
+            Ok(piece.len())
+        });
+        assert_eq!((read, &got[..]), (Ok(len), &bytes[..len]));
+        let few = file.read_to(3, &mut |piece| {
+            assert_eq!(piece, &bytes[..len.min(3)]);
+            Ok(piece.len())
+        });
+        assert_eq!(few, Ok(len.min(3)));
+        if (1..=64).contains(&len) {
+            assert_eq!(write(len - 1), Some(Err(Errno::EFAULT)));
+            let kept = file.read_to(100, &mut |piece| Ok(piece.len()));
+            assert_eq!(kept, Ok(len), "a write that failed left something");
+        }
+    }
+
+    let fill = &mut |_: usize, dst: &mut [u8]| Ok(dst.len());
+    let keeps = open(false, RDWR);
+    assert!(keeps.write_from(RDWR, 1, fill).is_none());
+    let read_only = open(true, abi::OpenFlags::O_RDONLY);
+    let refused = read_only.write_from(read_only.flags(), 1, fill);
+    assert_eq!(refused, Some(Err(Errno::EBADF)));
+}
+
 #[test]
 fn an_unnamed_file_takes_seals_and_keeps_them() {
     use abi::Seals;
