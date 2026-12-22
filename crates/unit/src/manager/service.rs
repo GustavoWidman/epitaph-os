@@ -514,13 +514,42 @@ impl<F: Files> Manager<F> {
         self.run_service(unit, Role::Control, command);
     }
 
+    /// What a unit that `OnFailure=` or `OnSuccess=` names is told of the
+    /// service that names it. Where two units name it, there is no telling
+    /// which of them it runs for, and it is told of neither.
+    fn monitored(&self, unit: UnitId) -> Vec<(String, String)> {
+        let sources = self.related(unit, &[Dep::OnFailureOf, Dep::OnSuccessOf]);
+        let &[source] = sources.as_slice() else {
+            return Vec::new();
+        };
+        let State::Service(state) = &self.units[source].state else {
+            return Vec::new();
+        };
+        let mut environment = Vec::new();
+        let mut set = |name: &str, value: String| environment.push((name.to_string(), value));
+        set("MONITOR_SERVICE_RESULT", state.outcome.as_str().to_string());
+        if let Some(exit) = state.main_exit {
+            set("MONITOR_EXIT_CODE", exit.code().to_string());
+            set("MONITOR_EXIT_STATUS", exit.status());
+        }
+        let invocation = self.invocation(source);
+        if !invocation.is_empty() {
+            set("MONITOR_INVOCATION_ID", invocation.to_string());
+        }
+        set("MONITOR_UNIT", self.name_of(source).to_string());
+        environment
+    }
+
     fn run_service(&mut self, unit: UnitId, role: Role, command: Command) {
         let service = self.service(unit);
         let exec = Rc::new(service.exec.clone());
         let report_exec = role == Role::Main && service.kind == Type::Exec;
         let notify = service.notify_access() != NotifyAccess::None;
+        let mut environment = match self.service_state(unit).phase {
+            Phase::StartPre | Phase::Start => self.monitored(unit),
+            _ => Vec::new(),
+        };
         let state = self.service_state(unit);
-        let mut environment = Vec::new();
         let mut set = |name: &str, value: String| environment.push((name.to_string(), value));
         if let Some(pid) = state.main {
             set("MAINPID", pid.to_string());
