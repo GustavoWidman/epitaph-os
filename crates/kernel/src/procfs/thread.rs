@@ -244,11 +244,12 @@ impl FileOps for PageMap {
     }
 }
 
-/// What a copy of `copied` bytes of a buffer of `len` says. It fails only
-/// when it got nowhere.
-fn reached(copied: usize, len: usize) -> Result<usize> {
+/// What a copy of `copied` bytes of a buffer of `len` from or to `mm` says.
+/// It fails only when it got nowhere in memory that a thread still runs in.
+/// Once the last thread has left, its mappings go before the memory itself.
+fn reached(mm: &Mm, copied: usize, len: usize) -> Result<usize> {
     match copied {
-        0 if len != 0 => Err(Errno::EIO),
+        0 if len != 0 && mm.has_threads() => Err(Errno::EIO),
         copied => Ok(copied),
     }
 }
@@ -274,7 +275,7 @@ impl FileOps for Memory {
         match self.mm.upgrade() {
             Some(mm) => {
                 let read = memory::peek(&mm, offset, buf, self.is_protected(&mm));
-                reached(read, buf.len())
+                reached(&mm, read, buf.len())
             }
             None => Ok(0),
         }
@@ -284,7 +285,7 @@ impl FileOps for Memory {
         match self.mm.upgrade() {
             Some(mm) => {
                 let written = memory::poke(&mm, offset, buf, self.is_protected(&mm));
-                reached(written, buf.len())
+                reached(&mm, written, buf.len())
             }
             None => Ok(0),
         }
