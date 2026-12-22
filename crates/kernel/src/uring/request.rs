@@ -27,7 +27,7 @@ use super::{
     ops::{Action, Context, Flow, Outcome, Stage},
     resources::FileRef,
     submit::Entry,
-    Result, Ring, Room,
+    Nature, Result, Ring, Room,
 };
 use crate::{
     poll::BY_RING,
@@ -333,10 +333,14 @@ impl Request {
     /// Leaves the request, which the caller has, for its thread.
     fn leave(self: Arc<Self>) {
         let linked = IOSQE_IO_LINK | IOSQE_IO_HARDLINK | IOSQE_CQE_SKIP_SUCCESS;
-        let is_plain = self.waits_for(Waits::Disk) && self.flags & linked == 0;
+        let is_transfer = self.waits_for(Waits::Disk);
+        let nature = Nature {
+            is_plain: is_transfer && self.flags & linked == 0,
+            is_transfer,
+            file: self.file,
+        };
         let (ring, owner) = (self.ring.clone(), self.owner.clone());
-        let file = self.file;
-        ring.leave(&owner, self, is_plain, file);
+        ring.leave(&owner, self, nature);
     }
 
     /// Makes the request, or first waits for what `flow` says, until it is

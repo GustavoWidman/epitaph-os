@@ -5,6 +5,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
+use std::time::{Duration, Instant};
 
 use cases::identity::{expect, must};
 use cases::raw::{call, Sys, EAGAIN, EINVAL};
@@ -26,6 +27,7 @@ const O_DSYNC: i32 = 0o10000;
 const O_SYNC: i32 = 0o4010000;
 /// `IORING_FSYNC_DATASYNC`
 const DATASYNC: u32 = 1;
+const SIGKILL: i32 = 9;
 const WRITTEN: &str = "/written-uring";
 
 /// The offset of read `at`, all over the random file.
@@ -314,6 +316,50 @@ fn ends() {
     }
 }
 
+/// Nor can a thread stay for good that ends, or is killed, with transfers
+/// whose results it never asked a ring for that keeps them until it does.
+fn ends_unasked() {
+    let file = random(O_DIRECT);
+    let bufs = blocks();
+    let vectors: Vec<Vector> = bufs.iter().map(|buf| Vector::of(buf)).collect();
+    let flags = setup::SINGLE_ISSUER | setup::DEFER_TASKRUN;
+    for (is_killed, waits) in [(false, 0), (false, 50), (true, 0), (true, 50)] {
+        let child = sys::spawn(|| {
+            let ring = Ring::with(DEPTH as u32, flags);
+            leave_reads(&ring, &file, &vectors);
+            // After a while the disk is done with all of them.
+            std::thread::sleep(Duration::from_millis(waits));
+            if is_killed {
+                // SAFETY: a plain call, which does not return.
+                unsafe { sys::kill(sys::getpid(), SIGKILL) };
+            }
+            std::mem::forget(ring);
+            0
+        });
+        let status = ends_soon(child);
+        let ended = (sys::exit_code(status), sys::term_signal(status));
+        let want = match is_killed {
+            true => (None, Some(SIGKILL)),
+            false => (Some(0), None),
+        };
+        expect(ended, want, "the end of a child with reads under way");
+    }
+}
+
+/// The wait status of `child`, which has to end within a few seconds.
+fn ends_soon(child: sys::Pid) -> i32 {
+    let until = Instant::now() + Duration::from_secs(10);
+    let mut status = 0;
+    while Instant::now() < until {
+        // SAFETY: `status` is a valid out pointer.
+        if unsafe { sys::waitpid(child, &mut status, sys::WNOHANG) } == child {
+            return status;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    cases::fail("a child with reads under way does not end")
+}
+
 fn main() {
     reads();
     misses();
@@ -323,4 +369,5 @@ fn main() {
     hasty_writes();
     synced();
     ends();
+    ends_unasked();
 }

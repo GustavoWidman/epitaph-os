@@ -1,7 +1,7 @@
 //! `io_uring_setup`, and the mapping of what it made.
 
 use alloc::{
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     sync::{Arc, Weak},
 };
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -122,11 +122,7 @@ impl Ring {
             unfinished: AtomicU32::new(0),
             drain: IrqSpinLock::new(Default::default()),
             is_draining: AtomicBool::new(false),
-            left: IrqSpinLock::new(Left {
-                work: VecDeque::new(),
-                is_urgent: false,
-                is_closed: false,
-            }),
+            left: IrqSpinLock::new(Left::default()),
             files: IrqSpinLock::new(Table::new()),
             buffers: IrqSpinLock::new(Table::new()),
             groups: IrqSpinLock::new(BTreeMap::new()),
