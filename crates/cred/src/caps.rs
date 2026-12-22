@@ -188,7 +188,7 @@ const FLAG_EFFECTIVE: u32 = 1;
 
 impl FileCaps {
     /// Reads a `struct vfs_cap_data` of any revision. `None` for a malformed
-    /// one, which grants nothing.
+    /// one.
     pub fn parse(data: &[u8]) -> Option<FileCaps> {
         let word = |index: usize| {
             let bytes = data.get(index * 4..index * 4 + 4)?;
@@ -216,6 +216,18 @@ impl FileCaps {
             effective: magic & FLAG_EFFECTIVE != 0,
             root: if words == 6 { word(5)? } else { 0 },
         })
+    }
+
+    /// What the attribute `data` of a program that is to run grants. One
+    /// that nobody could have set is `EINVAL`, or `ERANGE` where it is longer
+    /// than any: the program was to have some privilege, and must not run
+    /// as if it had none.
+    pub fn of_program(data: &[u8]) -> crate::Result<FileCaps> {
+        const LONGEST: usize = 24;
+        if data.len() > LONGEST {
+            return Err(abi::Errno::ERANGE);
+        }
+        FileCaps::parse(data).ok_or(abi::Errno::EINVAL)
     }
 
     /// Whether the capabilities hold for members of `ns`: their root is

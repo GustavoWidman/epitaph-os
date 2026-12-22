@@ -356,9 +356,18 @@ fn file_capability_attributes() {
         words(&[0x0200_0000, 1 << 13, 0, 0]),
         words(&[0x0400_0000, 1 << 13, 0, 0, 0]),
         words(&[0x0200_0000, 1 << 13, 0, 0, 0, 0]),
+        words(&[0x0300_0000, 1 << 13, 0, 0, 0, 0, 0]),
         vec![1, 2],
         vec![],
     ] {
         assert_eq!(FileCaps::parse(&bad), None, "{bad:?}");
+        let error = match bad.len() {
+            ..=24 => Errno::EINVAL,
+            _ => Errno::ERANGE,
+        };
+        assert_eq!(FileCaps::of_program(&bad), Err(error), "{bad:?}");
+    }
+    for good in [&v1, &v2, &v3, &other_root] {
+        assert_eq!(FileCaps::of_program(good).ok(), FileCaps::parse(good));
     }
 }
