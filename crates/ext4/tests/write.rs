@@ -929,7 +929,7 @@ fn scattered_ranges_go_in_one_pass() {
         // Something in the middle is there already.
         rig.fs.allocate_unwritten(ino, 1000, 50).unwrap();
         let runs = match name {
-            b"together" => rig.fs.allocate_ranges(ino, &ranges).unwrap(),
+            b"together" => rig.fs.allocate_ranges(ino, &ranges, 0).unwrap(),
             _ => {
                 let one = |range: &std::ops::Range<u64>| {
                     let count = range.end - range.start;

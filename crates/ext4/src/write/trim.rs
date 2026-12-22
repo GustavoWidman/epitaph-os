@@ -212,6 +212,7 @@ impl<S: BlockSource> Filesystem<S> {
             return Err(Error::Invalid);
         }
         state.in_flight = None;
+        state.longest.forget(trim.group);
         trimming.pass(&trim, written.is_ok());
         let whole = trim.ends && trim.next <= trimming.end;
         if let (true, Some(began)) = (whole, trimming.began) {

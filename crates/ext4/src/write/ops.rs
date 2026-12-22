@@ -9,6 +9,7 @@ use core::slice;
 
 use super::dir::Place;
 use super::extent::Extent;
+use super::search::Request;
 use super::{Attr, Named, NewNode, NodeKind, Orphans, Rename, Renamed, Run, XattrSet};
 use crate::data::LOGICAL_LIMIT;
 use crate::inode::{
@@ -757,21 +758,34 @@ impl<S: BlockSource> Filesystem<S> {
         count: u64,
     ) -> Result<Vec<Run>, Error> {
         let end = first.checked_add(count).ok_or(Error::FileTooBig)?;
-        self.allocate_ranges(ino, slice::from_ref(&(first..end)))
+        self.allocate_ranges(ino, slice::from_ref(&(first..end)), 0)
     }
 
     /// [`Filesystem::allocate_unwritten`] for all of `ranges`, logical
-    /// blocks in order and apart, in one pass over the file's extents.
-    pub fn allocate_ranges(&mut self, ino: u32, ranges: &[Range<u64>]) -> Result<Vec<Run>, Error> {
+    /// blocks in order and apart, in one pass over the file's extents. The
+    /// caller will ask for the `ahead` blocks behind the last range next:
+    /// the search looks for a run with room for them too, and leaves them
+    /// free.
+    pub fn allocate_ranges(
+        &mut self,
+        ino: u32,
+        ranges: &[Range<u64>],
+        ahead: u64,
+    ) -> Result<Vec<Run>, Error> {
         let mut inode = self.writable_file(ino)?;
-        self.map_holes(&mut inode, ranges)
+        self.map_holes(&mut inode, ranges, ahead)
     }
 
     /// [`Filesystem::map_ranges`] and the inode it changed, written even
     /// when it failed partway: the tree on disk holds what it mapped.
-    fn map_holes(&mut self, inode: &mut Inode, ranges: &[Range<u64>]) -> Result<Vec<Run>, Error> {
+    fn map_holes(
+        &mut self,
+        inode: &mut Inode,
+        ranges: &[Range<u64>],
+        ahead: u64,
+    ) -> Result<Vec<Run>, Error> {
         let before = (inode.blocks, inode.block);
-        let mapped = self.map_ranges(inode, ranges);
+        let mapped = self.map_ranges(inode, ranges, ahead);
         // The count alone may stay: one that joins two extents can free a
         // block of the tree.
         if (inode.blocks, inode.block) != before {
@@ -836,15 +850,22 @@ impl<S: BlockSource> Filesystem<S> {
     /// Where the logical blocks `ranges` of `inode` live, the holes among
     /// them given new, unwritten blocks. The caller writes `inode`, whose
     /// tree and block count agree whether it failed or not.
-    fn map_ranges(&mut self, inode: &mut Inode, ranges: &[Range<u64>]) -> Result<Vec<Run>, Error> {
+    fn map_ranges(
+        &mut self,
+        inode: &mut Inode,
+        ranges: &[Range<u64>],
+        ahead: u64,
+    ) -> Result<Vec<Run>, Error> {
         if ranges.iter().any(|range| range.end > LOGICAL_LIMIT) {
             return Err(Error::FileTooBig);
         }
         let (extents, _) = self.load_extents(inode)?;
         let mut runs = Vec::new();
         let mut new = Vec::new();
-        let found = ranges.iter().try_for_each(|range| {
-            self.find_blocks(inode.ino, &extents, range, &mut runs, &mut new)
+        let last = ranges.len().saturating_sub(1);
+        let found = ranges.iter().enumerate().try_for_each(|(at, range)| {
+            let ahead = if at == last { ahead } else { 0 };
+            self.find_blocks(inode.ino, &extents, range, ahead, &mut runs, &mut new)
         });
         // The blocks found before there were no more are the file's too.
         if let Err(err) = self.insert_extents(inode, &new) {
@@ -857,11 +878,13 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// Adds to `runs` where the logical blocks `range` of file `ino` live,
     /// which has `extents`, and to `new` the blocks allocated for its holes.
+    /// The `ahead` blocks behind `range` come next.
     fn find_blocks(
         &mut self,
         ino: u32,
         extents: &[Extent],
         range: &Range<u64>,
+        ahead: u64,
         runs: &mut Vec<Run>,
         new: &mut Vec<Extent>,
     ) -> Result<(), Error> {
@@ -887,13 +910,21 @@ impl<S: BlockSource> Filesystem<S> {
                 .into_iter()
                 .chain(new.last())
                 .max_by_key(|e| e.logical);
+            let mut joins = before.is_some_and(|e| e.end() == block);
             let mut goal = before
                 .map_or(self.inode_goal(ino), |e| {
                     e.physical + e.len + (block - e.end())
                 })
                 .min(self.sb.blocks_count - 1);
+            let next_end = range.end.saturating_add(ahead);
+            let ahead = next.map_or(next_end, |e| e.logical.min(next_end)) - hole_end;
             while block < hole_end {
-                let (physical, len) = self.alloc_blocks(goal, hole_end - block)?;
+                let (physical, len) = self.alloc_run(Request {
+                    goal,
+                    joins,
+                    want: hole_end - block,
+                    ahead,
+                })?;
                 new.push(Extent {
                     logical: block,
                     len,
@@ -909,6 +940,7 @@ impl<S: BlockSource> Filesystem<S> {
                 });
                 block += len;
                 goal = physical + len;
+                joins = true;
             }
         }
         Ok(())
@@ -929,7 +961,7 @@ impl<S: BlockSource> Filesystem<S> {
         let (mut inode, blocks) = self.load_to_fill(ino, offset, len, now)?;
         let (extents, _) = self.load_extents(&inode)?;
         self.has_room(&extents, &blocks)?;
-        self.map_holes(&mut inode, slice::from_ref(&blocks))?;
+        self.map_holes(&mut inode, slice::from_ref(&blocks), 0)?;
         if !keep_size {
             inode.size = inode.size.max(offset + len);
         }
@@ -958,7 +990,7 @@ impl<S: BlockSource> Filesystem<S> {
         let bs = u64::from(self.sb.block_size);
         let whole = offset.div_ceil(bs)..(offset + len) / bs;
         let mut new = Vec::new();
-        let found = self.find_blocks(ino, &extents, &blocks, &mut Vec::new(), &mut new);
+        let found = self.find_blocks(ino, &extents, &blocks, 0, &mut Vec::new(), &mut new);
         let zeroed =
             found.and_then(|()| self.zero_extents(&mut inode, (extents, nodes), whole, &new));
         if let Err(err) = zeroed {

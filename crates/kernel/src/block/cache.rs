@@ -79,6 +79,11 @@ impl Cache {
         }
     }
 
+    /// Whether the page at `index` is in memory.
+    pub fn has(&self, index: u64) -> bool {
+        matches!(self.shard(index).get(index), Lookup::Ready(_))
+    }
+
     /// Starts reading the page at `index`, unless another reader did
     /// first, and the missing ones after it up to `end`. Returns what its
     /// slot holds then.

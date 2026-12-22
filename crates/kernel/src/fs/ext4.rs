@@ -182,6 +182,10 @@ impl BlockSource for Source {
             .map_err(source_error)?;
         Ok(Bytes { page, start, len })
     }
+
+    fn is_at_hand(&self, offset: u64) -> bool {
+        self.device.cache.has(offset / PAGE)
+    }
 }
 
 impl ext4::BlockDevice for Source {
@@ -3481,7 +3485,7 @@ impl Node {
     /// none any more.
     fn give_blocks(&self, ranges: &[Range<u64>]) -> Result<Vec<ext4::Run>, Errno> {
         self.shared.change(|fs| {
-            let runs = fs.allocate_ranges(self.ino, ranges);
+            let runs = fs.allocate_ranges(self.ino, ranges, 0);
             // The blocks it got before it failed are the file's too.
             if let Ok(raw) = fs.unlinked_inode(self.ino) {
                 *self.raw.lock() = raw;

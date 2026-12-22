@@ -34,7 +34,7 @@ fn each_byte(range: Range<usize>, mut f: impl FnMut(usize, u8)) {
     }
 }
 
-fn set_bits(bitmap: &mut [u8], range: Range<usize>, value: bool) {
+pub(super) fn set_bits(bitmap: &mut [u8], range: Range<usize>, value: bool) {
     each_byte(range, |byte, mask| match value {
         true => bitmap[byte] |= mask,
         false => bitmap[byte] &= !mask,
@@ -90,6 +90,14 @@ impl Runs {
         self.runs.range(block..).next().map(|(&start, _)| start)
     }
 
+    /// The parts of the runs that lie in `blocks`.
+    pub(super) fn within(&self, blocks: Range<u64>) -> impl Iterator<Item = Range<u64>> + '_ {
+        let before = self.runs.range(..blocks.start).next_back();
+        let runs = before.into_iter().chain(self.runs.range(blocks.clone()));
+        runs.map(move |(&start, &len)| start.max(blocks.start)..blocks.end.min(start + len))
+            .filter(|run| !run.is_empty())
+    }
+
     pub(crate) fn iter(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         self.runs.iter().map(|(&start, &len)| (start, len))
     }
@@ -106,7 +114,7 @@ impl<S: BlockSource> Filesystem<S> {
         core::mem::replace(&mut state.allocations_left, after).is_some()
     }
 
-    fn may_allocate(&mut self) -> Result<(), Error> {
+    pub(super) fn may_allocate(&mut self) -> Result<(), Error> {
         let left = &mut self.state()?.allocations_left;
         match left.take() {
             Some(0) => return Err(Error::NoSpace),
@@ -119,7 +127,7 @@ impl<S: BlockSource> Filesystem<S> {
 
 #[cfg(not(feature = "craft"))]
 impl<S: BlockSource> Filesystem<S> {
-    fn may_allocate(&mut self) -> Result<(), Error> {
+    pub(super) fn may_allocate(&mut self) -> Result<(), Error> {
         Ok(())
     }
 }
@@ -253,7 +261,7 @@ impl<S: BlockSource> Filesystem<S> {
     /// as Linux builds it: the group's own superblock backup and descriptor
     /// table, its bitmaps and inode table where they lie inside it, and the
     /// padding past its last block.
-    fn initial_block_bitmap(&self, group: u32, g: &Group) -> Vec<u8> {
+    pub(super) fn initial_block_bitmap(&self, group: u32, g: &Group) -> Vec<u8> {
         let mut bitmap = alloc::vec![0u8; self.sb.block_size as usize];
         for index in 0..self.base_metadata(group) as usize {
             set_bit(&mut bitmap, index, true);
@@ -276,7 +284,7 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// Group `group`'s descriptor with its block bitmap initialized in the
     /// transaction if it was not.
-    fn ready_block_bitmap(&mut self, group: u32) -> Result<Group, Error> {
+    pub(super) fn ready_block_bitmap(&mut self, group: u32) -> Result<Group, Error> {
         let mut g = self.group(group)?;
         if g.flags & BG_BLOCK_UNINIT != 0 {
             let bitmap = self.initial_block_bitmap(group, &g);
@@ -311,7 +319,7 @@ impl<S: BlockSource> Filesystem<S> {
     /// The runs of free blocks that nobody may take yet: those freed by the
     /// running transaction, and by the one being committed or held by a
     /// trim, if one is out.
-    fn uncommitted_frees(&self) -> impl Iterator<Item = &Runs> {
+    pub(super) fn uncommitted_frees(&self) -> impl Iterator<Item = &Runs> {
         let state = self.state.as_ref();
         let running = state.map(|state| &state.freed);
         let in_flight = state.and_then(|state| state.held_in_flight());
@@ -410,18 +418,29 @@ impl<S: BlockSource> Filesystem<S> {
         let Some((start, len)) = found else {
             return Ok(None);
         };
-        let mut g = g;
+        self.take_blocks(group, g, start, len).map(Some)
+    }
+
+    /// Takes the free blocks `start..start + len` of group `group`, whose
+    /// descriptor is `g` and whose block bitmap is initialized.
+    pub(super) fn take_blocks(
+        &mut self,
+        group: u32,
+        mut g: Group,
+        start: u64,
+        len: u64,
+    ) -> Result<(u64, u64), Error> {
         g.free_blocks = g
             .free_blocks
             .checked_sub(len as u32)
             .ok_or(Error::Corrupt("group free block count"))?;
         self.ready_group(group, &g)?;
+        let from = (start - self.group_first_block(group)) as usize;
         let bitmap = self.block_mut(g.block_bitmap)?;
-        let from = (start - first) as usize;
         set_bits(bitmap, from..from + len as usize, true);
         self.put_group(group, &g)?;
         self.free_blocks -= len;
-        Ok(Some((start, len)))
+        Ok((start, len))
     }
 
     /// Has the calls from here on fail with `NoSpace` rather than leave
@@ -430,17 +449,31 @@ impl<S: BlockSource> Filesystem<S> {
         self.kept_blocks = blocks;
     }
 
+    /// The free blocks that a call may take.
+    pub(super) fn spare_blocks(&self) -> u64 {
+        self.free_blocks.saturating_sub(self.kept_blocks)
+    }
+
+    /// `goal`, or the closest block that the filesystem has.
+    pub(super) fn clamp_goal(&self, goal: u64) -> u64 {
+        goal.clamp(self.sb.first_data_block as u64, self.sb.blocks_count - 1)
+    }
+
     /// Allocates a run of up to `want` blocks, at least one: the first
     /// free one at or after `goal` in its group, else the first free one of
     /// the next groups with any. `NoSpace` when there is none.
     pub(crate) fn alloc_blocks(&mut self, goal: u64, want: u64) -> Result<(u64, u64), Error> {
         self.may_allocate()?;
-        let spare = self.free_blocks.saturating_sub(self.kept_blocks);
+        self.first_run(goal, want)
+    }
+
+    pub(super) fn first_run(&mut self, goal: u64, want: u64) -> Result<(u64, u64), Error> {
+        let spare = self.spare_blocks();
         if spare == 0 {
             return Err(Error::NoSpace);
         }
         let want = want.clamp(1, spare);
-        let goal = goal.clamp(self.sb.first_data_block as u64, self.sb.blocks_count - 1);
+        let goal = self.clamp_goal(goal);
         let goal_group = self.group_of(goal);
         let groups = self.sb.groups;
         let offset = (goal - self.group_first_block(goal_group)) as u32;
