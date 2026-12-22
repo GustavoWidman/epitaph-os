@@ -55,6 +55,7 @@ use self::{attr::XattrTarget, remote::Direction};
 
 use crate::{
     arch::{TrapFrame, UserFrame},
+    cgroup::memory,
     exec::HOST_PERSONALITY,
     log,
     process::{
@@ -66,6 +67,20 @@ use crate::{
 };
 
 pub(crate) type Result<T = u64> = core::result::Result<T, Errno>;
+
+/// Between two steps of a call that goes over more than a few pages, with
+/// nothing held: settles what the thread owes of memory and gives the CPU to
+/// others once its turn is over, as nothing else takes it from a thread in the
+/// kernel. `EINTR` for a thread that is on its way out, and `ENOMEM` as
+/// [`memory::settle`].
+pub(crate) fn between_steps() -> Result<()> {
+    memory::settle()?;
+    crate::sched::reschedule_if_needed();
+    match crate::process::signal::is_killed(current().thread()) {
+        true => Err(Errno::EINTR),
+        false => Ok(()),
+    }
+}
 
 /// The longest string `execve` takes, `MAX_ARG_STRLEN`.
 const ARG_MAX: usize = 32 * 4096;

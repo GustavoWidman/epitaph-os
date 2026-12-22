@@ -9,10 +9,10 @@ use abi::{rw::*, Errno, Iovec, OpenFlags};
 use buffer::Buffer;
 use vfs::{FileType, OpenFile};
 
-use super::Result;
+use super::{between_steps, Result};
 use crate::{
     cgroup::memory,
-    process::{self, current, file, signal},
+    process::{self, file},
     sched, uaccess,
 };
 
@@ -138,7 +138,7 @@ fn read_to(
 /// Whether a long read or write is to end early: the caller is to end, or may
 /// not have the memory to go on.
 fn interrupted() -> bool {
-    memory::settle().is_err() || signal::is_ending(current().thread().process())
+    between_steps().is_err()
 }
 
 /// `EINVAL` for a user buffer `O_DIRECT` cannot take: one not aligned as

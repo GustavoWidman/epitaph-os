@@ -7,14 +7,13 @@ use abi::{Errno, Madvise};
 use cred::Capability;
 use vfs::Access as FileAccess;
 
-use super::Result;
+use super::{between_steps, Result};
 use crate::{
-    cgroup::memory,
     mm::{
         user::{Access, AddressSpace, Advice, Backing, Fault, MemoryObject, Sharing, Traits, Vma},
         VirtAddr, PAGE_SIZE, USER_END,
     },
-    process::{self, capable, cred, current, may_lock_more, signal, with_mm, Mm, RLIMIT_MEMLOCK},
+    process::{self, capable, cred, current, may_lock_more, with_mm, Mm, RLIMIT_MEMLOCK},
     uaccess,
 };
 
@@ -170,10 +169,7 @@ fn guard(mm: &Mm, range: Range<u64>) -> Result<()> {
     let mut at = range.start;
     let mut hole = false;
     while at < range.end {
-        memory::settle()?;
-        if signal::is_ending(current().thread().process()) {
-            return Err(Errno::EINTR);
-        }
+        between_steps()?;
         at = mm.with(|space| {
             let vma = space.mapping_from(VirtAddr::new(at));
             let vma = vma.ok_or(Errno::ENOMEM)?;
@@ -204,7 +200,7 @@ fn populate(
 ) -> Result<core::result::Result<(), Fault>> {
     let mut at = range.start;
     while at < range.end {
-        memory::settle()?;
+        between_steps()?;
         let end = range.end.min(at + STEP);
         let result = mm.with_faults(|space| {
             while at < end {
@@ -367,6 +363,7 @@ pub fn mincore(address: u64, len: u64, vector: u64) -> Result {
     let mut pages = Vec::new();
     let mut at = address;
     while at < end {
+        between_steps()?;
         let part = at..end.min(at + LOOK * PAGE);
         pages.clear();
         mm.with(|space| {

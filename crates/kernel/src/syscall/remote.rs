@@ -5,7 +5,7 @@ use alloc::{sync::Arc, vec, vec::Vec};
 use abi::{Errno, Iovec};
 use cred::Capability;
 
-use super::{advice, pidfd, rw::iovecs, Result};
+use super::{advice, between_steps, pidfd, rw::iovecs, Result};
 use crate::{
     mm::{VirtAddr, PAGE_SIZE},
     process::{self, current, trace::access, Mm, Pid, Process},
@@ -69,6 +69,12 @@ pub fn process_vm(
     let mut buf = vec![0u8; CHUNK];
     let mut done = 0;
     while let (Some((here, room)), Some((there, rest))) = (local.next(), remote.next()) {
+        if let Err(err) = between_steps() {
+            match done {
+                0 => return Err(err),
+                _ => break,
+            }
+        }
         let len = CHUNK.min(room.min(rest) as usize);
         let part = &mut buf[..len];
         let copied = match direction {

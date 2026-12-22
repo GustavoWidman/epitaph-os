@@ -13,11 +13,11 @@ use abi::{Errno, OpenFlags};
 use vfs::{FileType, OpenFile, Whence};
 
 use super::{
+    between_steps,
     rw::{iovecs, to_vectors, total, write_room, writing, Cursor, MAX_COUNT},
     Result,
 };
 use crate::{
-    cgroup::memory,
     pipe::{self, Claim},
     process::file,
     uaccess,
@@ -124,7 +124,7 @@ fn copy(input: &mut End, output: &mut End, len: usize, nonblocking: bool) -> Res
         match step {
             Ok((read, written)) => {
                 done += written;
-                if read == 0 || written < read || memory::settle().is_err() {
+                if read == 0 || written < read || between_steps().is_err() {
                     break;
                 }
             }
@@ -176,7 +176,7 @@ fn copy_from_file(
         match step {
             Ok((want, taken)) => {
                 done += taken;
-                if taken < want || memory::settle().is_err() {
+                if taken < want || between_steps().is_err() {
                     break;
                 }
             }
@@ -389,7 +389,12 @@ pub fn vmsplice(fd: i32, iov: u64, count: u64, flags: u32) -> Result {
     while done < len {
         match step(len - done, nonblocking || done > 0) {
             Ok(0) => break,
-            Ok(moved) => done += moved,
+            Ok(moved) => {
+                done += moved;
+                if between_steps().is_err() {
+                    break;
+                }
+            }
             Err(err) if done == 0 => return Err(err),
             Err(_) => break,
         }

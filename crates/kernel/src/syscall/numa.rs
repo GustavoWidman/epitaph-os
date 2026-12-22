@@ -5,7 +5,7 @@ use core::sync::atomic::Ordering;
 
 use abi::Errno;
 
-use super::{process::process_or_self, Result};
+use super::{between_steps, process::process_or_self, Result};
 use crate::{
     mm::{VirtAddr, PAGE_SIZE},
     process::{current, trace::access, Pid},
@@ -165,6 +165,9 @@ pub fn migrate_pages(pid: Pid, bits: u64, from: u64, to: u64) -> Result {
     Ok(0)
 }
 
+/// How many pages `move_pages` looks at in one step.
+const LOOK: u64 = 256;
+
 /// `move_pages`: says where each page is, whether or not it is to move.
 pub fn move_pages(pid: Pid, count: u64, pages: u64, nodes: u64, status: u64, flags: u32) -> Result {
     if flags & !(MPOL_MF_FLAGS & !1) != 0 {
@@ -179,6 +182,9 @@ pub fn move_pages(pid: Pid, count: u64, pages: u64, nodes: u64, status: u64, fla
         process.memory().ok_or(Errno::EINVAL)
     })?;
     for at in 0..count {
+        if at % LOOK == 0 {
+            between_steps()?;
+        }
         let address: u64 = uaccess::read(pages + at * 8)?;
         if nodes != 0 && uaccess::read::<i32>(nodes + at * 4)? != 0 {
             return Err(Errno::ENODEV);
