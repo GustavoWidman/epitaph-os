@@ -35,6 +35,7 @@ pub(super) const TESTS: &[Test] = &[
     ("shared_counts_go_with_mm", shared_counts_go_with_mm),
     ("walk_keeps_no_space_alive", walk_keeps_no_space_alive),
     ("namespaces_go_unlocked", namespaces_go_unlocked),
+    ("directories_go_unlocked", directories_go_unlocked),
 ];
 
 /// Ids start over past the highest and skip every one still in use, given
@@ -315,4 +316,18 @@ fn namespaces_go_unlocked() -> TestResult {
         thread.set_places(thread.fs(), namespaces);
     };
     places_go_unlocked(change, |process| drop(process.net()))
+}
+
+/// The directories of a thread that `pivot_root` looks at go without the
+/// lock of the process table.
+fn directories_go_unlocked() -> TestResult {
+    let change = |gone: &Arc<Gone>| {
+        let task = current();
+        let thread = task.thread();
+        let fs = Arc::new(FsContext::new(tree(gone).root()));
+        thread.set_places(fs, thread.namespaces());
+    };
+    places_go_unlocked(change, |_| {
+        process::for_each_fs(|_| (0..100).for_each(|_| spin_loop()));
+    })
 }
