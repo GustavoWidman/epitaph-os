@@ -5,7 +5,7 @@ use crate::{
     simd::{Float, Sse},
 };
 
-fn get(b: &Builder, r: u8, lane: u8, width: u8) -> Value {
+pub(super) fn get(b: &Builder, r: u8, lane: u8, width: u8) -> Value {
     let bit = lane * width;
     b.low(
         b.alu(Shr, Reg(r + bit / 64), Imm(u64::from(bit % 64))),
@@ -13,7 +13,7 @@ fn get(b: &Builder, r: u8, lane: u8, width: u8) -> Value {
     )
 }
 
-fn write(b: &Builder, dst: u8, width: u8, count: u8, mut f: impl FnMut(u8) -> Value) {
+pub(super) fn write(b: &Builder, dst: u8, width: u8, count: u8, mut f: impl FnMut(u8) -> Value) {
     let mut words = [Imm(0); 2];
     for lane in 0..count {
         let bit = lane * width;
@@ -28,7 +28,7 @@ fn write(b: &Builder, dst: u8, width: u8, count: u8, mut f: impl FnMut(u8) -> Va
     b.write(dst + 1, words[1]);
 }
 
-fn count(i: &Word, width: u8) -> Option<u8> {
+pub(super) fn count(i: &Word, width: u8) -> Option<u8> {
     match (i.bit(28), i.bit(30), width) {
         (true, true, _) => Some(1),
         (false, true, _) => Some(128 / width),
@@ -75,25 +75,12 @@ pub(super) fn integer(b: &Builder, i: &Word, dst: u8, x: u8, y: u8) -> Option<()
                 b.select(overflow, limit, sum)
             });
         }
-        w if w & 0xaf3ffc00 == 0x0e214800 && width < 64 => {
-            // SQXTN2 leaves the low half untouched.
-            let mut packed = Imm(0);
-            for k in 0..if i.bit(28) { 1 } else { 64 / width } {
-                let a = b.signed(get(b, x, k, width * 2), width * 2);
-                let overflow = b.invert(b.alu(Eq, a, b.signed(a, width)));
-                let limit = b.alu(Add, Imm(mask(sign)), b.bit(a, 63));
-                b.raise(b.alu(Shl, overflow, Imm(27)));
-                let v = b.low(b.select(overflow, limit, a), width);
-                packed = b.alu(Or, packed, b.alu(Shl, v, Imm(u64::from(k * width))));
-            }
-            narrow(b, i, dst, packed);
-        }
         _ => return None,
     }
     Some(())
 }
 
-fn narrow(b: &Builder, i: &Word, dst: u8, v: Value) {
+pub(super) fn narrow(b: &Builder, i: &Word, dst: u8, v: Value) {
     if i.bit(30) && !i.bit(28) {
         b.write(dst + 1, v);
     } else {

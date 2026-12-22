@@ -6,6 +6,7 @@ mod floating;
 mod integer;
 mod lanes;
 mod memory;
+mod saturating;
 mod vector;
 use elements::structures;
 use integer::{add_sub, bitfield, extend, logical, shifted};
