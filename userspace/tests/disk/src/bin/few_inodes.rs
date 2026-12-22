@@ -1,5 +1,6 @@
 //! Files made and removed one after the other, many more than the filesystem
-//! has inodes: each gives its inode back once nothing uses it. Once files take
+//! has inodes: each gives its inode back once nothing uses it, without a flush
+//! of the disk if nothing did when it was removed. Once files take
 //! every inode, one more fails without a flush of the disk.
 
 use std::fs::{self, File};
@@ -77,33 +78,40 @@ fn main() {
     run("mount", &["-t", "ext4", "-o", "loop", IMAGE, ROOT]);
     let (one, other) = (format!("{ROOT}/one"), format!("{ROOT}/other"));
     let mut wrong = Vec::new();
-    let mut check = |what: &str, round: &dyn Fn() -> std::io::Result<()>| {
+    let disk = device::of(ROOT);
+    let mut check = |what: &str, at_once: bool, round: &dyn Fn() -> std::io::Result<()>| {
+        let before = device::counters(disk).flushes;
         for i in 0..FILES {
             if let Err(err) = round() {
                 wrong.push(format!("{what} {i}: {err}"));
                 break;
             }
         }
+        let flushes = device::counters(disk).flushes - before;
+        println!("{what}: {flushes} flushes");
+        if at_once && flushes > FLUSHES {
+            wrong.push(format!("{what}: {flushes} flushes"));
+        }
         let _ = fs::remove_file(&one);
         let _ = fs::remove_file(&other);
         // What waits for a commit does not count for the next kind.
         must(must(File::open(ROOT), "open").sync_all(), "fsync");
     };
-    check("unlinked file", &|| {
+    check("unlinked file", true, &|| {
         File::create_new(&one)?;
         fs::remove_file(&one)
     });
-    check("file closed after its unlink", &|| {
+    check("file closed after its unlink", false, &|| {
         let open = File::create_new(&one)?;
         fs::remove_file(&one)?;
         drop(open);
         Ok(())
     });
-    check("removed directory", &|| {
+    check("removed directory", true, &|| {
         fs::create_dir(&one)?;
         fs::remove_dir(&one)
     });
-    check("replaced file", &|| {
+    check("replaced file", true, &|| {
         File::create_new(&one)?;
         fs::rename(&one, &other)
     });

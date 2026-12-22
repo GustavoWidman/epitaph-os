@@ -57,7 +57,9 @@ use alloc::{
 };
 use core::{
     ops::{Deref, Range, RangeBounds},
-    sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering},
+    sync::atomic::{
+        fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+    },
     time::Duration,
 };
 
@@ -112,6 +114,10 @@ const ORPHAN_WAIT: Duration = Duration::from_secs(1);
 /// for the access control lists it gets from the directory, and the
 /// directory's as it grows or turns into an indexed one.
 const NAME_CHANGE_BLOCKS: u64 = 9;
+/// The size of the largest file that the call that removes it frees. A larger
+/// one waits for the commit, so that others do not wait for the filesystem
+/// meanwhile.
+const SMALL_FILE: u64 = 4 << 20;
 /// How many commits a change that finds no room waits for, as on Linux. The
 /// blocks that one gives back may be gone again before the change gets to
 /// them, while others free as many for the next.
@@ -1098,19 +1104,19 @@ impl Shared {
     }
 
     /// The inode `ino` lost its last link: frees it at once if nothing
-    /// holds it, else puts it on the orphan list for the flusher to free
-    /// once nothing does.
+    /// holds it, it is small and the transaction has room, else puts it on
+    /// the orphan list for the next commit to free once nothing holds it.
     fn unlinked(&self, fs: &mut Filesystem<Source>, ino: u32) -> Result<(), Errno> {
-        let (in_use, unused) = {
+        let is_full = fs.pending_blocks() > fs.transaction_limit();
+        let (waits, unused) = {
             let mut nodes = self.nodes.lock();
-            let in_use = nodes
-                .get(&ino)
-                .is_some_and(|node| is_held(node, &self.dirty.lock()));
+            let waits = nodes.get(&ino).is_some_and(|node| {
+                is_full || !node.is_small() || is_held(node, &self.dirty.lock())
+            });
             // Under the same lock, so that nobody finds it any more.
-            (in_use, if in_use { None } else { nodes.remove(&ino) })
+            (waits, if waits { None } else { nodes.remove(&ino) })
         };
-        if in_use {
-            // The next commit frees it if nothing holds it by then.
+        if waits {
             fs.orphan(ino).map_err(report)?;
             self.orphans.lock().insert(ino);
             return Ok(());
@@ -1230,16 +1236,23 @@ fn spare_blocks(stats: &ext4::Stats) -> u64 {
 }
 
 /// Whether anything but the filesystem's own lists, `dirty` and those of its
-/// nodes, and waves that are through with it holds `node`. The nodes are
-/// locked.
+/// nodes, waves that are through with it and callers that remove its name
+/// holds `node`. The nodes are locked.
 fn is_held(node: &Arc<Node>, dirty: &BTreeMap<u32, Arc<Node>>) -> bool {
     node.waves.are_writing() || is_open(node, dirty)
 }
 
 /// [`is_held`], of holders other than waves.
 fn is_open(node: &Arc<Node>, dirty: &BTreeMap<u32, Arc<Node>>) -> bool {
+    let holders = Arc::strong_count(node);
+    // A caller that is through with a removal takes itself out of `leaving`
+    // before it drops its reference. Counted the other way round, one that
+    // does both in between would hide somebody else's.
+    fence(Ordering::Acquire);
+    let leaving = node.leaving.load(Ordering::Relaxed);
+    let waves = node.waves.holding.load(Ordering::Relaxed);
     let listed = usize::from(dirty.contains_key(&node.ino));
-    Arc::strong_count(node) > 1 + listed + node.waves.holding.load(Ordering::Relaxed)
+    holders > 1 + listed + waves + leaving
 }
 
 /// Whether `node` has no name and nothing but waves holds it. The nodes are
@@ -2327,6 +2340,8 @@ struct Node {
     /// writeback is writing.
     writeback: Mutex<()>,
     waves: Waves,
+    /// See [`Inode::leaving`].
+    leaving: AtomicUsize,
     /// The transaction that last changed the inode, and the last that
     /// changed what reading its data needs (size and blocks), so `fsync`
     /// and `fdatasync` commit only when the file needs it.
@@ -2406,6 +2421,11 @@ impl InMemory for Node {
 }
 
 impl Node {
+    /// Whether the file has few blocks, on the disk and in memory.
+    fn is_small(&self) -> bool {
+        self.raw.lock().blocks <= SMALL_FILE / 512 && self.size() <= SMALL_FILE
+    }
+
     /// Inode `ino`, the one already in use if there is one.
     fn get(shared: &Arc<Shared>, ino: u32) -> Result<Arc<Node>, Error> {
         if let Some(node) = shared.nodes.lock().get(&ino) {
@@ -2444,6 +2464,7 @@ impl Node {
             delayed: SpinLock::new(PageSet::new()),
             writeback: Mutex::new(()),
             waves: Waves::default(),
+            leaving: AtomicUsize::new(0),
             changed: AtomicU64::new(sequence),
             data_changed: AtomicU64::new(sequence),
             usage: FileUsage::default(),
@@ -3933,6 +3954,10 @@ impl Inode for Node {
 
     fn usage(&self) -> Option<&FileUsage> {
         Some(&self.usage)
+    }
+
+    fn leaving(&self) -> Option<&AtomicUsize> {
+        Some(&self.leaving)
     }
 
     fn tag(&self) -> Option<&Tag> {

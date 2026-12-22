@@ -75,6 +75,28 @@ impl Drop for Moving<'_> {
     }
 }
 
+/// A dentry whose entry is being removed. It gets back to its place if it is
+/// not.
+pub(crate) struct Leaving<'a> {
+    directory: &'a Dentry,
+    child: &'a Arc<Dentry>,
+    counted: Option<&'a AtomicUsize>,
+}
+
+impl Drop for Leaving<'_> {
+    fn drop(&mut self) {
+        if let Some(count) = self.counted {
+            count.fetch_sub(1, Ordering::AcqRel);
+        }
+        if !self.child.is_unlinked() {
+            self.directory
+                .children
+                .lock()
+                .insert(self.child.name(), Arc::downgrade(self.child));
+        }
+    }
+}
+
 struct Link {
     name: Vec<u8>,
     /// `None` only for the root dentry of a filesystem.
@@ -286,9 +308,34 @@ impl Dentry {
         inotify::inode(&*self.inode, event | inotify::kind(self.file_type));
     }
 
+    /// Takes `child` out of where walks find it, while its entry is being
+    /// removed. If only the caller has it then, it tells the inode of its
+    /// reference, for as long as the result is there. `None` if the inode
+    /// does not ask.
+    pub(crate) fn leaving<'a>(&'a self, child: &'a Arc<Dentry>) -> Option<Leaving<'a>> {
+        let count = child.inode.leaving()?;
+        names::forget(child);
+        self.disown(child);
+        // Nobody finds it any more, so nobody else gets to have it.
+        let is_alone = Arc::strong_count(child) == 1 && Arc::weak_count(child) == 0;
+        if is_alone {
+            count.fetch_add(1, Ordering::AcqRel);
+        }
+        Some(Leaving {
+            directory: self,
+            child,
+            counted: is_alone.then_some(count),
+        })
+    }
+
     /// Marks `child` as no longer in the tree after its entry was removed.
     pub(crate) fn detach(&self, child: &Arc<Dentry>) {
         child.unlinked.store(true, Ordering::Relaxed);
+        self.disown(child);
+    }
+
+    /// Forgets that `child` is the dentry of its name.
+    fn disown(&self, child: &Arc<Dentry>) {
         let name = child.name();
         let mut children = self.children.lock();
         if children
