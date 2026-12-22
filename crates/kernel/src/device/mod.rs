@@ -6,13 +6,7 @@
 
 mod probe;
 
-use alloc::{
-    borrow::ToOwned,
-    format,
-    string::{String, ToString},
-    sync::Arc,
-    vec::Vec,
-};
+use alloc::{borrow::ToOwned, format, string::String, sync::Arc, vec::Vec};
 use core::{fmt::Write, time::Duration};
 
 use ::uevent::{Action, Event};
@@ -393,9 +387,16 @@ pub fn add(on: Option<&Arc<Device>>, name: impl Into<String>, what: What) -> Arc
 /// Withdraws a device and sends its last event with the same path and
 /// numbers as its first one.
 pub fn remove(device: &Arc<Device>) {
+    // Nobody can do anything about an event that is too long.
+    let _ = remove_with(device, &[]);
+}
+
+/// [`remove`] with the keys `first` before the device's own in the event.
+/// Reports whether it was sent.
+pub fn remove_with(device: &Arc<Device>, first: &[String]) -> Result<(), Errno> {
     DEVICES.lock().retain(|entry| !Arc::ptr_eq(entry, device));
     crate::fs::remove_char(device);
-    device.tell(Action::Remove);
+    device.announce(Action::Remove, first)
 }
 
 /// Every device, each after the one it is on.
@@ -428,8 +429,6 @@ fn add_fixed() {
     crate::terminal::vt::start();
     for node in &dev::NODES {
         let on = (node.dev == SERIAL).then_some(&port);
-        let name = node.name.rsplit(|&byte| byte == b'/').next();
-        let name = String::from_utf8_lossy(name.unwrap_or(node.name));
-        add(on, name.to_string(), What::Node(node));
+        add(on, node.device(), What::Node(node));
     }
 }

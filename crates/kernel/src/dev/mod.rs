@@ -28,6 +28,18 @@ pub struct Node {
     pub class: &'static str,
 }
 
+impl Node {
+    /// What `/sys` and `/proc/misc` call its device: the last part of its
+    /// name, but for the control device of the device mapper.
+    pub(crate) fn device(&self) -> &'static str {
+        if self.dev == crate::block::mapper::CONTROL {
+            return "device-mapper";
+        }
+        let name = self.name.rsplit(|&byte| byte == b'/').next();
+        core::str::from_utf8(name.unwrap_or(self.name)).unwrap_or_default()
+    }
+}
+
 pub(crate) const USB_MAJOR: u32 = 189;
 const INPUT_MAJOR: u32 = 13;
 
@@ -45,10 +57,16 @@ pub fn is_zero(file: &Path) -> bool {
     file.file_type() == FileType::CharDevice && file.metadata().rdev == ZERO
 }
 
-pub static NODES: [Node; 12] = [
+pub static NODES: [Node; 13] = [
     Node {
         name: b"loop-control",
         dev: crate::block::loop_device::CONTROL,
+        perm: 0o600,
+        class: "misc",
+    },
+    Node {
+        name: b"mapper/control",
+        dev: crate::block::mapper::CONTROL,
         perm: 0o600,
         class: "misc",
     },
@@ -163,6 +181,7 @@ impl SpecialFiles for Devices {
     ) -> vfs::Result<Arc<dyn FileOps>> {
         Ok(match rdev {
             crate::block::loop_device::CONTROL => Arc::new(crate::block::loop_device::Control),
+            crate::block::mapper::CONTROL => Arc::new(crate::block::mapper::Control),
             NULL => Arc::new(mem::Null),
             ZERO | FULL => Arc::new(mem::Zero { full: rdev == FULL }),
             RANDOM | URANDOM => Arc::new(random::Random {

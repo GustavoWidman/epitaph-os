@@ -45,6 +45,7 @@ gpt = { path = "../gpt" }
 net = { path = "../net" }
 intel-net = { path = "../intel-net" }
 queue = { path = "../queue" }
+mapper = { path = "../mapper" }
 nvme = { path = "../nvme" }
 pids = { path = "../pids" }
 ptrace.workspace = true

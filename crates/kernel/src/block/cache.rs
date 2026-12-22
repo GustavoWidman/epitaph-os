@@ -204,7 +204,7 @@ impl Cache {
         device: &BlockDevice,
         writes: &[(u64, &[u8])],
     ) -> Result<(), Errno> {
-        if device.disk.features.fua {
+        if device.disk.features().fua {
             return self.write_batches(|| Batch::new(device).write_through(), device, writes);
         }
         self.write_many(device, writes)?;
@@ -308,7 +308,7 @@ impl Cache {
 }
 
 /// Copies data into a range of a cache page.
-pub(super) fn store(page: &Page, within: usize, data: &[u8]) {
+pub(crate) fn store(page: &Page, within: usize, data: &[u8]) {
     assert!(within <= PAGE_SIZE && data.len() <= PAGE_SIZE - within);
     // SAFETY: the range lies inside the page. Readers of a cached
     // page see the old bytes or the new; the filesystem keeps its

@@ -21,21 +21,25 @@ use alloc::{
     format,
     string::String,
     sync::{Arc, Weak},
+    vec::Vec,
 };
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::{
+    ptr,
+    sync::atomic::{AtomicBool, Ordering},
+};
 use cred::Capability;
 use spin::Once;
 use uevent::Action;
 use vfs::{Dev, FileOps, FileType, Inode, OpenFile, PollEvents, Result, Told, PAGE_SIZE};
 
 use super::{
-    file::Users, Backend, BlockDevice, BlockFile, Disk, Features, Limits, Media, MAX_LOGICAL_BLOCK,
-    SECTOR_SIZE,
+    file::Users, stack, Backend, BlockDevice, BlockFile, Disk, Features, Limits, Media,
+    MAX_LOGICAL_BLOCK, SECTOR_SIZE,
 };
 use crate::{
     device::{Device, What},
     process,
-    sync::Mutex,
+    sync::{IrqSpinLock, Mutex},
     uaccess,
 };
 
@@ -53,8 +57,9 @@ const FLAGS: u32 = LO_FLAGS_READ_ONLY | LO_FLAGS_AUTOCLEAR | LO_FLAGS_PARTSCAN |
 
 /// Only the control device takes the table lock.
 static DISKS: Mutex<BTreeMap<u32, Arc<Device>>> = Mutex::new(BTreeMap::new());
-/// Two concurrent changes must not both find the other's chain acyclic.
-static ATTACH: Mutex<()> = Mutex::new(());
+/// Two concurrent changes must not both find the other's chain acyclic. A
+/// table of the device mapper is such a change too.
+pub(super) static ATTACH: Mutex<()> = Mutex::new(());
 
 /// The character device that allocates and removes disks.
 pub struct Control;
@@ -65,6 +70,9 @@ pub struct Loop {
     pub(super) media: Media,
     entry: Once<Weak<Device>>,
     state: Mutex<Option<Binding>>,
+    /// [`Backing::below`] of the binding, `None` without one. Whoever looks at
+    /// all disks takes it without waiting for the requests of this one.
+    below: IrqSpinLock<Option<Vec<Arc<BlockDevice>>>>,
     /// The sole opener cleared the binding and has yet to close it.
     pub(super) rundown: AtomicBool,
 }
@@ -105,6 +113,7 @@ fn add(disks: &mut BTreeMap<u32, Arc<Device>>, number: u32) -> Result<u64> {
     let driver = Arc::new(Loop {
         media: Media::empty(),
         state: Mutex::new(None),
+        below: IrqSpinLock::new(None),
         entry: Once::new(),
         rundown: AtomicBool::new(false),
     });
@@ -217,15 +226,17 @@ impl Backing {
             FileType::BlockDevice => block.as_ref().map(|block| block.device.clone()),
             _ => return Err(Errno::EINVAL),
         };
-        let mut next = below.clone();
-        while let Some(device) = next {
-            if Arc::ptr_eq(disk, &device.disk) {
-                return Err(Errno::EBADF);
-            }
-            let Some(driver) = device.disk.loop_device() else {
-                break;
-            };
-            next = driver.snapshot().map_err(|_| Errno::EINVAL)?.below.clone();
+        if let Some(below) = &below {
+            let looked = below
+                .disk
+                .visit(&mut |found| match Arc::ptr_eq(disk, found) {
+                    true => Err(Errno::EBADF),
+                    false => Ok(()),
+                });
+            looked.map_err(|err| match err {
+                Errno::EBADF => err,
+                _ => Errno::EINVAL,
+            })?;
         }
         let inode = file.holder().ok_or(Errno::EINVAL)?;
         Ok(Self {
@@ -262,7 +273,7 @@ impl Backing {
     fn discard_granularity(&self) -> u32 {
         if let Some(block) = &self.block {
             let disk = &block.device.disk;
-            return match disk.features.write_zeroes {
+            return match disk.features().write_zeroes {
                 true => disk.discard_granularity(),
                 false => 0,
             };
@@ -350,6 +361,11 @@ impl Loop {
             .ok_or(Errno::ENXIO)
     }
 
+    /// The device that the file is or is on, if it is on one.
+    pub(super) fn below(&self) -> Result<Vec<Arc<BlockDevice>>> {
+        self.below.lock().clone().ok_or(Errno::ENXIO)
+    }
+
     /// Whether the disk has a backing file and a loop directory in sysfs.
     pub fn bound(&self) -> bool {
         self.state.lock().is_some()
@@ -399,6 +415,8 @@ impl Loop {
         }
         let binding = state.take()?;
         binding.queue.stop();
+        let below = self.below.lock().take();
+        drop(below);
         self.media.replace(0, SECTOR_SIZE as u32, false);
         self.media.discard_granularity.store(0, Ordering::Release);
         if let Ok(entry) = self.entry() {
@@ -419,6 +437,8 @@ impl Loop {
             return Err(Errno::EBUSY);
         }
         let mut backing = Backing::new(source.clone(), config.info, disk)?;
+        let below: Vec<_> = backing.below.iter().cloned().collect();
+        stack::check(ptr::from_ref(self).addr(), &below)?;
         let info = &mut backing.info;
         if info.lo_flags & !FLAGS != 0 {
             return Err(Errno::EINVAL);
@@ -447,6 +467,7 @@ impl Loop {
             backing: Arc::new(backing),
             queue,
         });
+        *self.below.lock() = Some(below);
         drop(state);
         self.changed(&users, flags & LO_FLAGS_PARTSCAN != 0);
         Ok(())
@@ -496,6 +517,8 @@ impl Loop {
             return Err(Errno::EINVAL);
         }
         let mut new = Backing::new(source, old.info, disk)?;
+        let below: Vec<_> = new.below.iter().cloned().collect();
+        stack::check(ptr::from_ref(self).addr(), &below)?;
         if new.sectors() != old.sectors() {
             return Err(Errno::EINVAL);
         }
@@ -508,6 +531,7 @@ impl Loop {
         let binding = state.as_mut().ok_or(Errno::ENXIO)?;
         binding.queue.drain();
         binding.backing = Arc::new(new);
+        let below = self.below.lock().replace(below);
         open.device.cache.invalidate();
         self.media.sequence.store(
             super::SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1,
@@ -517,7 +541,7 @@ impl Loop {
         self.changed(&users, old.info.lo_flags & LO_FLAGS_PARTSCAN != 0);
         drop(users);
         drop(_attach);
-        drop(old);
+        drop((old, below));
         Ok(())
     }
 

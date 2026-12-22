@@ -125,14 +125,16 @@ impl Ticket {
         &stats.pending[usize::from(self.op != Op::Read)]
     }
 
-    pub(super) fn submit(&mut self, sectors: u64) {
+    /// Starts the clock. A request that `counts` is one of the machine's, and
+    /// not of a disk above.
+    pub(super) fn submit(&mut self, sectors: u64, counts: bool) {
         self.start = time::now().as_nanos();
         self.sectors = sectors;
         match self.op {
-            Op::Read => {
+            Op::Read if counts => {
                 READ.fetch_add(sectors, Relaxed);
             }
-            Op::Write => {
+            Op::Write if counts => {
                 WRITTEN.fetch_add(sectors, Relaxed);
             }
             _ => {}

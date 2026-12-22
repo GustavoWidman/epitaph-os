@@ -18,9 +18,11 @@ pub use buffer::{Bounce, Submitted};
 pub mod cache;
 mod file;
 pub mod loop_device;
+pub mod mapper;
 pub mod nvme;
 pub mod pages;
 mod partition;
+pub(crate) mod stack;
 mod stats;
 pub use stats::{paging, IoStats};
 pub mod virtio_blk;
@@ -179,21 +181,27 @@ pub enum Kind {
     },
 }
 
-/// Hardware takes physical addresses. A file needs the pages themselves.
+/// What serves the requests of a disk.
 pub enum Backend {
+    /// Hardware takes physical addresses.
     Hardware(Arc<dyn Driver>),
+    /// A file needs the memory itself.
     File(Arc<loop_device::Loop>),
+    /// Other disks, by a table.
+    Mapped(Arc<mapper::Mapped>),
 }
 
 /// Geometry of a disk whose medium can change while a node is open.
 pub struct Media {
     sectors: AtomicU64,
     block: AtomicU32,
+    /// The physical block, if it is larger.
+    physical: AtomicU32,
     read_only: AtomicBool,
     sequence: AtomicU64,
     /// Pages prefetched on a cache miss.
     ahead: AtomicU64,
-    /// The smallest range a file under the disk gives back, 0 if none.
+    /// The smallest range that what is under the disk gives back, 0 if none.
     discard_granularity: AtomicU32,
 }
 
@@ -202,6 +210,7 @@ impl Media {
         Self {
             sectors: AtomicU64::new(0),
             block: AtomicU32::new(SECTOR_SIZE as u32),
+            physical: AtomicU32::new(0),
             read_only: AtomicBool::new(false),
             sequence: AtomicU64::new(0),
             ahead: AtomicU64::new(cache::READAHEAD),
@@ -230,15 +239,60 @@ impl Disk {
     /// The file driver of a virtual disk.
     pub fn loop_device(&self) -> Option<&Arc<loop_device::Loop>> {
         match &self.driver {
-            Backend::Hardware(_) => None,
             Backend::File(driver) => Some(driver),
+            _ => None,
         }
+    }
+
+    /// The table of a disk that is made of others.
+    pub fn mapped(&self) -> Option<&Arc<mapper::Mapped>> {
+        match &self.driver {
+            Backend::Mapped(driver) => Some(driver),
+            _ => None,
+        }
+    }
+
+    /// What it can do, which for a disk made of others is what they can.
+    pub fn features(&self) -> Features {
+        self.mapped()
+            .map_or(self.features, |driver| driver.features())
+    }
+
+    /// The devices whose sectors its own are, for a disk made of others or
+    /// of a file. `ENXIO` for a loop disk without one.
+    fn below(&self) -> Result<Vec<Arc<BlockDevice>>, Errno> {
+        match &self.driver {
+            Backend::Hardware(_) => Ok(Vec::new()),
+            Backend::File(driver) => driver.below(),
+            Backend::Mapped(driver) => Ok(driver.below()),
+        }
+    }
+
+    /// Calls `look` with the disk, with each that it is made of and with all
+    /// that those are made of, once each, until it fails.
+    pub fn visit(
+        self: &Arc<Self>,
+        look: &mut dyn FnMut(&Arc<Disk>) -> Result<(), Errno>,
+    ) -> Result<(), Errno> {
+        let mut found = alloc::vec![self.clone()];
+        let mut next = 0;
+        while let Some(disk) = found.get(next).cloned() {
+            next += 1;
+            look(&disk)?;
+            for lower in disk.below()? {
+                if !found.iter().any(|disk| Arc::ptr_eq(disk, &lower.disk)) {
+                    found.push(lower.disk.clone());
+                }
+            }
+        }
+        Ok(())
     }
 
     fn media(&self) -> Option<&Media> {
         match &self.driver {
             Backend::Hardware(driver) => driver.media(),
             Backend::File(driver) => Some(&driver.media),
+            Backend::Mapped(driver) => Some(driver.media()),
         }
     }
 
@@ -255,15 +309,18 @@ impl Disk {
     /// The physical block in bytes, equal to the logical one on a file.
     pub fn physical(&self) -> u32 {
         self.media().map_or(self.physical_sector_size, |m| {
-            m.block.load(Ordering::Acquire)
+            let block = m.block.load(Ordering::Acquire);
+            block.max(m.physical.load(Ordering::Acquire))
         })
     }
 
     /// The smallest range the disk can discard, in bytes, 0 for a disk that
-    /// discards nothing. A file's disk has what is under it now.
+    /// discards nothing. A disk made of others or of a file has what is under
+    /// it now.
     pub fn discard_granularity(&self) -> u32 {
         match &self.driver {
             Backend::File(driver) => driver.media.discard_granularity.load(Ordering::Acquire),
+            Backend::Mapped(driver) => driver.media().discard_granularity.load(Ordering::Acquire),
             Backend::Hardware(_) if self.features.discard => self.limits.discard_granularity,
             Backend::Hardware(_) => 0,
         }
@@ -303,6 +360,7 @@ pub struct Disk {
     pub sector_size: u32,
     /// The smallest unit it writes without reading first, in bytes.
     pub physical_sector_size: u32,
+    /// What the driver found. [`Disk::features`] is what holds now.
     pub features: Features,
     pub limits: Limits,
     pub driver: Backend,
@@ -379,15 +437,16 @@ impl BlockDevice {
     }
 
     pub fn read_only(&self) -> bool {
-        self.disk.media().map_or(self.disk.features.read_only, |m| {
-            m.read_only.load(Ordering::Acquire)
-        })
+        match self.disk.media() {
+            Some(media) => media.read_only.load(Ordering::Acquire),
+            None => self.disk.features.read_only,
+        }
     }
 
     /// Writes completed writes out to stable storage, when the disk has a
     /// cache that needs it.
     pub fn flush(&self) -> Result<(), Errno> {
-        if !self.disk.features.flush {
+        if !self.disk.features().flush {
             return Ok(());
         }
         let mut batch = Batch::new(self);
@@ -402,7 +461,7 @@ impl BlockDevice {
     pub fn erase(&self, op: Op, runs: impl IntoIterator<Item = (u64, u64)>) -> Result<(), Errno> {
         let most = match op {
             Op::Discard => self.disk.limits.max_discard_sectors,
-            Op::WriteZeroes if !self.disk.features.write_zeroes => {
+            Op::WriteZeroes if !self.disk.features().write_zeroes => {
                 return runs
                     .into_iter()
                     .try_for_each(|(sector, sectors)| self.write_zeros(sector, sectors))
@@ -413,27 +472,35 @@ impl BlockDevice {
         // The drivers count in 32 bits; a whole number of logical blocks.
         let block_sectors = u64::from(self.disk.logical()) / SECTOR_SIZE;
         let most = most.min(1 << 31) / block_sectors * block_sectors;
+        let most = most.max(block_sectors);
+        let mut batch = Batch::new(self);
+        for (sector, sectors) in runs {
+            let mut at = sector;
+            let end = sector.checked_add(sectors).ok_or(Errno::EINVAL)?;
+            while at < end {
+                let len = self.erased_at_once(op, at, end, most);
+                batch.push(op, at, len, None)?;
+                at += len;
+            }
+        }
+        batch.submit().wait()
+    }
+
+    /// How many of the sectors from `at` to `end` the next request of `op`
+    /// erases, at most `most`.
+    fn erased_at_once(&self, op: Op, at: u64, end: u64, most: u64) -> u64 {
         // A disk ignores the part of a discard that does not cover one of
         // its units whole, so requests meet where units do.
         let unit = match op {
             Op::Discard => u64::from(self.disk.discard_granularity()) / SECTOR_SIZE,
             _ => 1,
         };
-        let mut batch = Batch::new(self);
-        for (sector, sectors) in runs {
-            let mut at = sector;
-            let end = sector.checked_add(sectors).ok_or(Errno::EINVAL)?;
-            while at < end {
-                let mut len = (end - at).min(most.max(block_sectors));
-                let past = (self.start + at + len) % unit.max(1);
-                if at + len < end && past < len {
-                    len -= past;
-                }
-                batch.push(op, at, len, None)?;
-                at += len;
-            }
+        let len = (end - at).min(most);
+        let past = (self.start + at + len) % unit.max(1);
+        match at + len < end && past < len {
+            true => len - past,
+            false => len,
         }
-        batch.submit().wait()
     }
 
     /// Writes zeros over `sectors` sectors from `sector`, from one page
@@ -522,6 +589,32 @@ impl Completion {
         true
     }
 
+    /// Does `work` with whether every request went well once all finished:
+    /// at once, or else where the last one completes, which may be an
+    /// interrupt handler.
+    fn then(self: Arc<Self>, work: impl FnOnce(bool) + Send + 'static) {
+        type Work = alloc::boxed::Box<dyn FnOnce(bool) + Send>;
+        struct Then {
+            done: Arc<Completion>,
+            work: IrqSpinLock<Option<Work>>,
+        }
+        impl Watcher for Then {
+            fn wake(self: Arc<Self>, _: PollEvents) {
+                let work = self.work.lock().take();
+                if let Some(work) = work {
+                    work(self.done.succeeded());
+                }
+            }
+        }
+        let then = Arc::new(Then {
+            done: self.clone(),
+            work: IrqSpinLock::new(Some(alloc::boxed::Box::new(work))),
+        });
+        if !self.watch(then.clone()) {
+            then.wake(PollEvents::default());
+        }
+    }
+
     /// Waits until a finished completion holds no watcher any more.
     pub fn settle(&self) {
         drop(self.watchers.lock());
@@ -576,6 +669,12 @@ impl Segment {
         crate::mm::PhysAddr::new(self.phys).to_virt().as_ptr()
     }
 
+    /// Zeroes the memory, for a read that has yet to complete.
+    fn zero(&self) {
+        // SAFETY: as in `put`.
+        unsafe { core::ptr::write_bytes(self.memory(), 0, self.len as usize) }
+    }
+
     /// Copies `data` to the memory from its byte `at` on, for a request that
     /// has yet to complete.
     fn put(&self, at: usize, data: &[u8]) {
@@ -608,6 +707,9 @@ pub struct Batch<'a> {
     pieces: Vec<Piece>,
     done: Arc<Completion>,
     fua: bool,
+    /// Whether the requests carry out those of a disk above, which already
+    /// count for the machine and for the task.
+    below: bool,
     submitted: bool,
 }
 
@@ -619,8 +721,17 @@ impl<'a> Batch<'a> {
             pieces: Vec::new(),
             done: Completion::new(),
             fua: false,
+            below: false,
             submitted: false,
         }
+    }
+
+    /// A batch that carries out requests of a disk that `device` is a part
+    /// of.
+    fn below(device: &'a BlockDevice) -> Batch<'a> {
+        let mut batch = Batch::new(device);
+        batch.below = true;
+        batch
     }
 
     /// Has every write added from here on reach stable storage before it
@@ -706,9 +817,9 @@ impl<'a> Batch<'a> {
         let allowed = match op {
             Op::Read => true,
             Op::Write => !read_only,
-            Op::Flush => disk.features.flush,
+            Op::Flush => disk.features().flush,
             Op::Discard => disk.discards() && !read_only,
-            Op::WriteZeroes => disk.features.write_zeroes && !read_only,
+            Op::WriteZeroes => disk.features().write_zeroes && !read_only,
         };
         if !allowed {
             return Err(if read_only {
@@ -765,7 +876,7 @@ impl<'a> Batch<'a> {
             assert!(core::ptr::eq(batch.device, device));
             assert_eq!(batch.requests.len(), 1);
             let mut request = batch.requests.pop().unwrap();
-            request.done.submit(request.sectors);
+            request.done.submit(request.sectors, true);
             requests.push(request);
             results.push(batch.submit());
         }
@@ -786,13 +897,13 @@ impl<'a> Batch<'a> {
 
     /// Hands every request to the driver and returns the completion that
     /// signals when all are done. An empty batch is done at once.
-    pub fn submit(self) -> Arc<Completion> {
+    pub fn submit(mut self) -> Arc<Completion> {
         self.send(None)
     }
 
     /// Sends a direct transfer and retains its buffer until the disk has
     /// returned every byte. Hardware only needs its bus addresses.
-    pub fn submit_buffer(self, buffer: Bounce) -> (Arc<Completion>, Submitted) {
+    pub fn submit_buffer(mut self, buffer: Bounce) -> (Arc<Completion>, Submitted) {
         if self.device.disk.loop_device().is_some() {
             let shared = Arc::new(Mutex::new(buffer));
             (self.send(Some(shared.clone())), Submitted::Shared(shared))
@@ -801,16 +912,16 @@ impl<'a> Batch<'a> {
         }
     }
 
-    fn send(mut self, buffer: Option<Arc<Mutex<Bounce>>>) -> Arc<Completion> {
+    fn send(&mut self, buffer: Option<Arc<Mutex<Bounce>>>) -> Arc<Completion> {
         let mut requests = core::mem::take(&mut self.requests);
         let mut read = 0;
         for request in &mut requests {
             if request.op == Op::Read {
                 read += request.sectors;
             }
-            request.done.submit(request.sectors);
+            request.done.submit(request.sectors, !self.below);
         }
-        if read != 0 {
+        if read != 0 && !self.below {
             crate::process::count_disk_read(read * SECTOR_SIZE);
         }
         if !requests.is_empty() {
@@ -819,6 +930,7 @@ impl<'a> Batch<'a> {
                 Backend::File(driver) => {
                     driver.submit(requests, core::mem::take(&mut self.pieces), buffer)
                 }
+                Backend::Mapped(driver) => driver.submit(requests),
             }
         }
         self.submitted = true;
@@ -969,11 +1081,11 @@ pub fn add_disk(on: &Arc<Device>, kind: Kind, mut disk: Disk) {
         disk.name,
         disk.sectors,
         disk.sector_size,
-        disk.features.read_only,
-        disk.features.flush,
-        disk.features.fua,
-        disk.features.discard,
-        disk.features.write_zeroes,
+        disk.features().read_only,
+        disk.features().flush,
+        disk.features().fua,
+        disk.features().discard,
+        disk.features().write_zeroes,
     );
     let partitions = if kind == Kind::Optical {
         Vec::new()
@@ -986,7 +1098,7 @@ pub fn add_disk(on: &Arc<Device>, kind: Kind, mut disk: Disk) {
     }
 }
 
-fn whole_disk(disk: Disk, dev: Dev) -> Arc<BlockDevice> {
+pub(crate) fn whole_disk(disk: Disk, dev: Dev) -> Arc<BlockDevice> {
     let disk = Arc::new(disk);
     Arc::new(BlockDevice {
         disk: disk.clone(),
@@ -1003,7 +1115,7 @@ fn whole_disk(disk: Disk, dev: Dev) -> Arc<BlockDevice> {
 }
 
 /// Publishes the node before announcing it, so udev can open it at once.
-fn publish(on: Option<&Arc<Device>>, block: Arc<BlockDevice>) -> Arc<Device> {
+pub(crate) fn publish(on: Option<&Arc<Device>>, block: Arc<BlockDevice>) -> Arc<Device> {
     DEVICES.lock().insert(
         block.dev,
         Published {
@@ -1056,7 +1168,14 @@ pub(crate) fn remove_disk(disk: &Arc<Disk>) {
 }
 
 /// The caller holds the disk's opens while replacing its partitions.
-fn withdraw(entry: &Arc<Device>) {
+pub(crate) fn withdraw(entry: &Arc<Device>) {
+    // Nobody can do anything about an event that is too long.
+    let _ = withdraw_with(entry, &[]);
+}
+
+/// [`withdraw`] with the keys `first` before the device's own in the last
+/// event. Reports whether it was sent.
+fn withdraw_with(entry: &Arc<Device>, first: &[String]) -> Result<(), Errno> {
     if let What::Block(block) = &entry.what {
         block.removed.store(true, Ordering::Release);
         let removed = DEVICES.lock().remove(&block.dev);
@@ -1064,8 +1183,8 @@ fn withdraw(entry: &Arc<Device>) {
             old.links.remove(block);
         }
         crate::fs::remove_block(block);
-        device::remove(entry);
     }
+    device::remove_with(entry, first)
 }
 
 /// Empties the disks' own caches and shuts their hardware down, before the
@@ -1073,7 +1192,9 @@ fn withdraw(entry: &Arc<Device>) {
 /// is lost, as on Linux.
 pub fn shut_down(how: Shutdown) {
     let mut disks = devices();
-    disks.retain(|device| device.is_whole());
+    // A disk made of others has no cache of its own, and one that is
+    // suspended would never answer.
+    disks.retain(|device| device.is_whole() && device.disk.mapped().is_none());
     for disk in &disks {
         if let Err(err) = disk.flush() {
             log!(
