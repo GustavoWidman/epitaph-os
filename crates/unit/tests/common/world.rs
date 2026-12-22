@@ -477,6 +477,7 @@ impl World {
         for process in self.processes.iter_mut().filter(|it| it.unit == unit) {
             let meant = match whom {
                 Whom::Process(pid) => process.pid == *pid,
+                Whom::These(pids) => pids.contains(&process.pid),
                 Whom::All => true,
                 Whom::Others(but) => !but.contains(&process.pid),
             };

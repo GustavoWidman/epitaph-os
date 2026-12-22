@@ -171,6 +171,7 @@ pub struct Spawn {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Whom {
     Process(Pid),
+    These(Vec<Pid>),
     /// Every process of the unit.
     All,
     /// Every process of the unit but these.

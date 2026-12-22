@@ -802,7 +802,8 @@ impl<F: Files> Manager<F> {
             KillMode::Mixed if hard => Some(Whom::All),
             // The last processes are the unit's leftovers, which only the
             // final kill of `mixed` is for.
-            KillMode::Mixed | KillMode::Process => known.first().copied().map(Whom::Process),
+            KillMode::Mixed | KillMode::Process if known.is_empty() => None,
+            KillMode::Mixed | KillMode::Process => Some(Whom::These(known)),
         };
         match whom {
             Some(whom) => {

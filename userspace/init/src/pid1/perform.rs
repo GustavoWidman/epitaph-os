@@ -357,6 +357,9 @@ impl Init {
             Whom::Process(pid) => signals.iter().fold(false, |any, signal| {
                 any | self.kill(unit, *pid, *signal).is_ok()
             }),
+            Whom::These(pids) => pids.iter().fold(false, |any, pid| {
+                any | self.signal(unit, name, &Whom::Process(*pid), signals)
+            }),
             Whom::All | Whom::Others(_) => {
                 let spared: &[Pid] = match whom {
                     Whom::Others(spared) => spared,
@@ -391,6 +394,7 @@ impl Init {
             {
                 match whom {
                     Whom::Process(wanted) => pid == wanted,
+                    Whom::These(wanted) => wanted.contains(pid),
                     Whom::Others(spared) => !spared.contains(pid),
                     Whom::All => true,
                 }
