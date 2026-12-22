@@ -772,11 +772,11 @@ fn switch(yields: bool) {
             }
             sched.requeue(prev.clone());
         } else {
-            sched.leave(&prev, now);
+            sched.leave(&prev).tell(&mut sched, now);
             sched.leaving = Some(prev.clone());
         }
     } else if !prev_idle {
-        sched.leave(&prev, now);
+        sched.leave(&prev).tell(&mut sched, now);
         prev.busy.store(false, Ordering::Relaxed);
     }
     let next = match sched.realtime.is_empty() {
@@ -959,8 +959,11 @@ fn steal(cpu: &PerCpu) -> Option<Arc<Task>> {
         let fits = |task: &Task| task.affinity().contains(cpu.id);
         if let Some(task) = sched.queue.steal(fits) {
             pressure::dequeued(other.id, &task, time::now());
+            let starving = sched.give_back(&task);
             task.set_cpu(cpu.id);
             sched.show(other);
+            drop(sched);
+            starving.tell_here();
             return Some(task);
         }
     }
@@ -993,17 +996,21 @@ fn balance(cpu: &PerCpu) {
         let Some(other) = percpu::get(busiest).filter(|_| loads[busiest] > own) else {
             return;
         };
-        let taken = {
+        let (taken, starving) = {
             let mut sched = other.sched.lock();
             let room = load(other, &sched).saturating_sub(own);
             let fits = |task: &Task| task.affinity().contains(cpu.id);
             let taken = sched.queue.take_lighter(room, fits);
             sched.show(other);
-            taken.inspect(|task| {
+            let starving = taken.as_ref().map(|task| {
                 pressure::dequeued(other.id, task, time::now());
+                let starving = sched.give_back(task);
                 task.set_cpu(cpu.id);
-            })
+                starving
+            });
+            (taken, starving.unwrap_or_default())
         };
+        starving.tell_here();
         if let Some(task) = taken {
             let mut sched = cpu.sched.lock();
             pressure::queued(cpu.id, &task, time::now());

@@ -12,7 +12,7 @@
 //! until the pool has some again. What it ran in the kernel beyond that is
 //! taken off the next slice.
 
-use alloc::{boxed::Box, sync::Arc};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     ptr,
     sync::atomic::{AtomicBool, AtomicI64, Ordering},
@@ -188,6 +188,13 @@ impl Group {
         self.refill().is_ok()
     }
 
+    /// Whether `cpu` has more time for the group than it keeps when none of
+    /// the tasks is there.
+    #[cfg(feature = "ktest")]
+    pub fn has_spare_time(&self, cpu: usize) -> bool {
+        self.parts[cpu].left.load(Ordering::Relaxed) > KEEP
+    }
+
     /// What the tasks of the group and those below it weigh that have
     /// something to run, and the busy ones of them.
     #[cfg(feature = "ktest")]
@@ -332,6 +339,27 @@ fn weighed(place: Option<&Place>) -> Option<&Arc<Group>> {
     place?.weighed.as_ref()
 }
 
+/// Groups that got time back which another CPU waits for.
+#[derive(Default)]
+#[must_use]
+pub(super) struct Starving(Vec<Arc<Group>>);
+
+impl Starving {
+    /// Has the calling CPU, whose scheduler `sched` is, see to them at once.
+    pub(super) fn tell(self, sched: &mut CpuSched, now: Instant) {
+        for group in self.0 {
+            sched.add_timer(now, group);
+        }
+    }
+
+    /// [`Starving::tell`] for a caller that has no scheduler's lock.
+    pub(super) fn tell_here(self) {
+        if !self.0.is_empty() {
+            self.tell(&mut percpu::this().sched.lock(), time::now());
+        }
+    }
+}
+
 impl CpuSched {
     /// Queues `task`, which comes to this CPU to run.
     pub(super) fn add(&mut self, task: Arc<Task>) {
@@ -398,19 +426,30 @@ impl CpuSched {
 
     /// `task`, which this CPU ran, has nothing to run any more, or not
     /// here.
-    pub(super) fn leave(&mut self, task: &Task, now: Instant) {
+    pub(super) fn leave(&mut self, task: &Task) -> Starving {
         if task.rank().is_realtime() {
-            return self.leave_realtime();
+            self.leave_realtime();
+            return Starving::default();
+        }
+        task.in_place(|place| self.queue.leave(weighed(place), task));
+        self.give_back(task)
+    }
+
+    /// The groups of `task`, which this CPU has nothing to do with any more,
+    /// get the time back that they have here if it was the last of theirs.
+    pub(super) fn give_back(&self, task: &Task) -> Starving {
+        if task.rank().is_realtime() {
+            return Starving::default();
         }
         task.in_place(|place| {
-            let group = weighed(place);
-            self.queue.leave(group, task);
-            for group in group.into_iter().flat_map(Group::limits) {
-                if self.queue.count(group) == 0 && group.give_back(self.id) {
-                    self.add_timer(now, group.clone());
-                }
-            }
-        });
+            let limits = weighed(place).into_iter().flat_map(Group::limits);
+            let left = limits.filter(|group| self.queue.count(group) == 0);
+            Starving(
+                left.filter(|group| group.give_back(self.id))
+                    .cloned()
+                    .collect(),
+            )
+        })
     }
 
     /// Counts the `spent` nanoseconds of `task` for its groups.
@@ -488,11 +527,13 @@ pub fn set_place(task: &Arc<Task>, place: Option<Place>) {
         let now = time::now();
         let runs = ptr::eq(cpu.current.load(Ordering::Relaxed), Arc::as_ptr(task));
         let mut queued = None;
+        let mut starving = Starving::default();
         if runs {
             sched.charge(task, now);
-            sched.leave(task, now);
+            starving = sched.leave(task);
         } else if task.state() == State::Runnable {
             queued = sched.remove(task);
+            starving = sched.give_back(task);
         }
         pressure::moved(cpu.id, task, now, || task.change_place(place));
         if runs {
@@ -502,6 +543,8 @@ pub fn set_place(task: &Arc<Task>, place: Option<Place>) {
         } else if let Some(task) = queued {
             sched.add(task);
         }
+        drop(sched);
+        starving.tell_here();
         return;
     }
 }

@@ -83,6 +83,8 @@ pub(super) const TESTS: &[Test] = &[
     ("cpu_time_split", cpu_time_split),
     ("moves_between_groups", moves_between_groups),
     ("lifted_quota", lifted_quota),
+    ("quota_of_a_moved_task", quota_of_a_moved_task),
+    ("quota_of_a_stolen_task", quota_of_a_stolen_task),
     ("many_timers", many_timers),
     ("pressure_states", pressure_states),
     ("pressure_idle_wakes", pressure_idle_wakes),
@@ -152,6 +154,82 @@ fn lifted_quota() -> TestResult {
     group.configure(settings(Some(1000)));
     group.configure(settings(None));
     check(group.has_time_here(), "a lifted quota still stops tasks")
+}
+
+/// Runs `test` on a CPU, which it gets the number of, where a task waits that
+/// is alone in a limited group. The group has time there. The task may run on
+/// any CPU if it `may_go`.
+fn with_task_that_waits(
+    may_go: bool,
+    test: impl FnOnce(usize, &Arc<Group>, &Arc<Task>) -> TestResult,
+) -> TestResult {
+    let group = Group::new(u64::MAX - 3, None);
+    let limit = Limit {
+        quota: Some(1_000_000),
+        period: 1_000_000,
+    };
+    let shares = Settings::DEFAULT.shares;
+    group.configure(Settings { shares, limit });
+    let here = percpu::this().id;
+    sched::set_affinity(&sched::current(), CpuSet(1 << here));
+    let over = Arc::new(AtomicBool::new(false));
+    let join = Join::new();
+    let task = {
+        let (group, over) = (group.clone(), over.clone());
+        join.spawn_on(CpuSet(1 << here), move || {
+            while !over.load(Ordering::Acquire) {
+                group.has_time_here();
+                sched::yield_now();
+            }
+            Ok(())
+        })?
+    };
+    let place = Place {
+        group: group.clone(),
+        weighed: Some(group.clone()),
+    };
+    sched::set_place(&task, Some(place));
+    let start = time::now();
+    while !group.has_spare_time(here) && time::now() < start + SLEEP_LIMIT {
+        sched::yield_now();
+    }
+    let result = check(group.has_spare_time(here), "the group got no time").and_then(|()| {
+        if may_go {
+            sched::set_affinity(&task, CpuSet::ALL);
+        }
+        test(here, &group, &task)
+    });
+    sched::set_affinity(&sched::current(), CpuSet::ALL);
+    sched::set_place(&task, None);
+    over.store(true, Ordering::Release);
+    join.wait(1)?;
+    group.retire();
+    result
+}
+
+/// The time that a group has on a CPU goes back when the last of its tasks
+/// that waits there comes to be in another group.
+fn quota_of_a_moved_task() -> TestResult {
+    with_task_that_waits(false, |here, group, task| {
+        sched::set_place(task, None);
+        check(!group.has_spare_time(here), "the group kept its time")
+    })
+}
+
+/// It goes back as well when another CPU takes that task.
+fn quota_of_a_stolen_task() -> TestResult {
+    if percpu::online().iter().count() == 1 {
+        return Ok(());
+    }
+    with_task_that_waits(true, |here, group, task| {
+        // This one goes on, so that the other has nowhere to run here.
+        let start = time::now();
+        while task.cpu() == here && time::now() < start + SLEEP_LIMIT {
+            core::hint::spin_loop();
+        }
+        check(task.cpu() != here, "no CPU took the task")?;
+        check(!group.has_spare_time(here), "the group kept its time")
+    })
 }
 
 /// Threads that run, wait and sleep while others move them between groups
