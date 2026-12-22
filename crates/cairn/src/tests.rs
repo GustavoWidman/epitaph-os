@@ -514,6 +514,31 @@ fn replay_repairs_an_interrupted_in_place_write() -> Result<()> {
     Ok(())
 }
 
+/// A volume takes a checkpoint by itself when the log has as much as it may,
+/// and tells how far it is from that.
+#[test]
+fn a_long_log_ends_in_a_checkpoint() -> Result<()> {
+    let mut fs = format_disk(Disk::default())?;
+    let id = fs.file(ROOT, b"db", &[1; 512 * BLOCK])?;
+    fs.checkpoint()?;
+    assert_eq!(fs.logged(), 0);
+    let mut most = 0;
+    for i in 0.. {
+        fs.write(id, i * 2 % 512 * BLOCK, &[i as u8; BLOCK])?;
+        if i % 7 == 0 {
+            fs.log()?;
+        }
+        if fs.unsent() == 0 {
+            break;
+        }
+        assert!(fs.logged() > most && fs.logged() < MOST_LOGGED);
+        most = fs.logged();
+    }
+    assert!(MOST_LOGGED - most < 2 * BLOCK, "{most}");
+    assert_eq!(fs.logged(), 0);
+    Ok(())
+}
+
 /// Overwrites go to their blocks while others use the volume, and a
 /// checkpoint finds nothing left of them to write.
 #[test]
