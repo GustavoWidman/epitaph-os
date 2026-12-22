@@ -15,7 +15,10 @@ use super::{
     tlb::{Batch, Scope},
     VirtAddr, PAGE_SIZE,
 };
-use crate::sync::IrqSpinLock;
+use crate::{
+    cgroup::memory::{Charge, Kind},
+    sync::IrqSpinLock,
+};
 
 /// The size of every task's kernel stack, in pages: 20 KiB. The deepest that
 /// the tests bring one is 15 KiB, where `io_uring` starts requests on ext4;
@@ -35,13 +38,15 @@ static CACHE: IrqSpinLock<Vec<VirtAddr>> = IrqSpinLock::new(Vec::new());
 pub struct KernelStack {
     bottom: VirtAddr,
     pages: usize,
+    /// A stack in the cache is nobody's.
+    _charge: Charge,
 }
 
 impl KernelStack {
     pub fn new(pages: usize, purpose: Purpose) -> Result<Self, MapError> {
         if pages == TASK_STACK_PAGES {
             if let Some(bottom) = CACHE.lock().pop() {
-                return Ok(Self { bottom, pages });
+                return Ok(Self::at(bottom, pages));
             }
         }
         // `reserve_kernel_pages` leaves the guard above; the first reserved
@@ -63,7 +68,15 @@ impl KernelStack {
                 return Err(err);
             }
         }
-        Ok(Self { bottom, pages })
+        Ok(Self::at(bottom, pages))
+    }
+
+    fn at(bottom: VirtAddr, pages: usize) -> Self {
+        Self {
+            bottom,
+            pages,
+            _charge: Charge::new(Kind::Stack, pages),
+        }
     }
 
     /// The address just past the highest byte; the first push lands below.
