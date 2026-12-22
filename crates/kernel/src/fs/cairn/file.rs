@@ -291,7 +291,7 @@ impl Node {
                 }
                 buffer.truncate((size.min(run.end * PAGE) - run.start * PAGE) as usize);
                 self.shared.writes.throttle();
-                let mut volume = self.shared.volume.write();
+                let mut volume = self.shared.volume.write_anyway();
                 // Whoever sets another time holds the volume too.
                 let mtime = *self.mtime.lock();
                 let before = self.shared.writes.sent();
@@ -309,7 +309,7 @@ impl Node {
                 }
             }
         }
-        let mut volume = self.shared.volume.write();
+        let mut volume = self.shared.volume.write_anyway();
         let old = volume.inode(self.id).map_err(report)?;
         let mtime = *self.mtime.lock();
         let is_other = old.size as u64 != size;
@@ -813,7 +813,7 @@ impl Node {
             true => self.page_of(size, end)?,
             false => None,
         };
-        let mut volume = self.shared.volume.write();
+        let mut volume = self.shared.to_change()?;
         let now = volume.now;
         // The pages stay as they are if the volume cannot do it.
         self.change_data(&mut volume, |volume| {
@@ -860,7 +860,7 @@ impl Node {
             (self.page_of(head.0, head.1)?, head),
             (self.page_of(tail.0, tail.1)?, tail),
         ];
-        let mut volume = self.shared.volume.write();
+        let mut volume = self.shared.to_change()?;
         // The pages stay as they are if the volume cannot do it.
         self.change_data(&mut volume, |volume| {
             volume.punch(self.id, offset as usize, (end - offset) as usize)

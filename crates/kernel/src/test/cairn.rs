@@ -45,6 +45,7 @@ pub(super) const TESTS: &[Test] = &[
     ("lost_growth", lost_growth),
     ("refused_cuts", refused_cuts),
     ("mounted_during_an_unmount", mounted_during_an_unmount),
+    ("changed_after_a_remount", changed_after_a_remount),
     ("bad_data", bad_data),
     ("short_of_memory", cairn_short_of_memory),
 ];
@@ -120,6 +121,8 @@ struct Fragile {
     /// Whether writes to blocks of files and nodes wait there as well, which
     /// reads find already.
     holds_writes: AtomicBool,
+    /// Whether reads wait there too, with what they found.
+    holds_reads: AtomicBool,
     held: IrqSpinLock<Vec<Request>>,
     /// Whether anything was written to what a discard under way has.
     clashed: AtomicBool,
@@ -155,6 +158,7 @@ impl Driver for Fragile {
                     self.holds_writes.load(Ordering::Relaxed)
                         && request.sector >= u64::from(LOG_BLOCKS) * BLOCK as u64 / SECTOR_SIZE
                 }
+                Op::Read => self.holds_reads.load(Ordering::Relaxed),
                 _ => false,
             };
             if is_held {
@@ -170,7 +174,7 @@ impl Driver for Fragile {
 }
 
 impl Fragile {
-    /// Ends the discards and writes that wait.
+    /// Ends the requests that wait.
     fn release(&self) {
         let held = core::mem::take(&mut *self.held.lock());
         for request in held {
@@ -1116,6 +1120,47 @@ fn mounted_during_an_unmount() -> TestResult {
     check(
         contents(&mut volume, &[b"new"])? == data,
         "a file is gone that was written after the mount",
+    )
+}
+
+/// A change on its way while the volume becomes read-only fails if it comes
+/// after the last checkpoint, which would not have it.
+fn changed_after_a_remount() -> TestResult {
+    let (fs, disk) = mount(empty()?)?;
+    let data = pattern(4, 16 * PAGE_SIZE);
+    let cut = file(&fs.root(), b"cut", &data)?;
+    fs.sync().map_err(|_| "sync failed")?;
+    crate::fs::caches::reclaim(usize::MAX);
+    // To cut a page the file reads it, and does not have the volume then.
+    disk.holds_reads.store(true, Ordering::Relaxed);
+    let join = Join::new();
+    let result = Arc::new(IrqSpinLock::new(None));
+    let made = result.clone();
+    join.spawn(move || {
+        let attr = SetAttr {
+            size: Some(PAGE_SIZE as u64 + 100),
+            ..SetAttr::default()
+        };
+        *made.lock() = Some(cut.setattr(&attr));
+        Ok(())
+    })?;
+    let is_waiting = waits_for(|| !disk.held.lock().is_empty());
+    disk.holds_reads.store(false, Ordering::Relaxed);
+    let turned = fs.remount(true);
+    let came_early = result.lock().is_some();
+    disk.release();
+    join.wait(1)?;
+    check(is_waiting && !came_early, "the truncation did not wait")?;
+    check(turned.is_ok(), "the volume did not become read-only")?;
+    check(
+        *result.lock() == Some(Err(Errno::EROFS)),
+        "a file was cut after the volume became read-only",
+    )?;
+    fs.unmounted();
+    let mut volume = open(disk.durable.lock().clone())?;
+    check(
+        contents(&mut volume, &[b"cut"])? == data,
+        "a file differs on the disk",
     )
 }
 

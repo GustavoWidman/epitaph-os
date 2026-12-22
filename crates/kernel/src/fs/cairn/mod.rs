@@ -67,7 +67,7 @@ mod volume;
 
 use disk::{Disk, Writes};
 use node::Node;
-use volume::Shelf;
+use volume::{Shelf, Writer};
 
 const PAGE: u64 = PAGE_SIZE as u64;
 /// `f_type` of `statfs`, "CAIR".
@@ -180,13 +180,19 @@ impl Shared {
         self.flusher.wake_all();
     }
 
-    /// Makes `change` to the volume, at the present time. The caller holds
-    /// no lock that comes after the volume's.
-    fn change<T>(
-        &self,
-        change: impl FnOnce(&mut Volume<Disk>) -> Result<T, Error>,
-    ) -> Result<T, Errno> {
-        change(&mut self.volume.write()).map_err(report)
+    /// The volume for a change, at the present time: `EROFS` if it takes
+    /// none. Every change of names, attributes and sizes goes through here,
+    /// as only a look under the lock is worth something. Who makes the volume
+    /// read-only says so first and takes the last checkpoint under the lock
+    /// then, so a change is in that checkpoint or fails here.
+    ///
+    /// The data that a write leaves in the page cache does not come here. The
+    /// file is open for writing then, and with one of these no filesystem
+    /// becomes read-only.
+    fn to_change(&self) -> Result<Writer<'_>, Errno> {
+        let volume = self.volume.write_anyway();
+        self.writable()?;
+        Ok(volume)
     }
 
     /// Makes all changes durable that the volume has.
@@ -216,7 +222,7 @@ impl Shared {
         self.reap();
         let old = time::now().saturating_duration_since(*self.saved.lock()) >= CHECKPOINT_INTERVAL;
         let generation = {
-            let mut volume = self.volume.write();
+            let mut volume = self.volume.write_anyway();
             if !volume.is_saved() && (old || self.volume.holds_much()) {
                 volume.checkpoint().map_err(report)?;
                 self.saved_now(&volume);
@@ -262,8 +268,9 @@ impl Shared {
                 let _one = self.committing.lock();
                 self.reap();
                 let over = time::now() >= give_up;
+                // One who changes the volume still may leave an orphan.
+                let mut volume = self.volume.write_anyway();
                 if self.orphans.lock().is_empty() || (over && !wait_for_all) {
-                    let mut volume = self.volume.write();
                     if !volume.is_saved() {
                         volume.checkpoint().map_err(report)?;
                     }
@@ -400,7 +407,7 @@ impl Shared {
             Ok(done) => return Ok(done),
             Err(more) => more,
         };
-        let mut volume = self.volume.write();
+        let mut volume = self.to_change()?;
         let all = volume.promised.and(more);
         if !volume.make_room(all).map_err(report)? {
             return Err(Errno::ENOSPC);
@@ -416,7 +423,7 @@ impl Shared {
         }
         // From here on nobody reads an inode from the volume, so one that
         // leaves the list below does not come back before it is freed.
-        let mut volume = self.volume.write();
+        let mut volume = self.volume.write_anyway();
         let doomed: Vec<Arc<Node>> = {
             let mut orphans = self.orphans.lock();
             let mut nodes = self.nodes.lock();
@@ -1068,7 +1075,8 @@ impl FileSystem for CairnFs {
         if shared.device.read_only() || shared.writes.failed() {
             return Err(Errno::EROFS);
         }
-        shared.change(|volume| volume.release_orphans())?;
+        let orphans = shared.volume.write_anyway().release_orphans();
+        orphans.map_err(report)?;
         shared.read_only.store(false, Ordering::Relaxed);
         Ok(())
     }
