@@ -3,12 +3,11 @@ use core::sync::atomic::Ordering;
 
 use abi::{AuxType, Errno};
 
-use super::{check, Test, TestResult};
+use super::{check, memory::Memory, Test, TestResult};
 use crate::{
     exec::{self, Credentials, ExecArgs, ExecFile, Image, Loaded, Script, HOST_PERSONALITY},
     initrd,
     mm::{
-        self,
         code::seen,
         user::{
             self,
@@ -36,15 +35,12 @@ pub(super) const TESTS: &[Test] = &[
 
 fn returns_memory() -> TestResult {
     let busybox = find_busybox()?;
-    let baseline = mm::settled_stats().free_bytes;
+    let before = Memory::now();
     static_busybox(busybox)?;
     pie_with_interpreter(busybox)?;
     script()?;
     foreign_machine(busybox)?;
-    check(
-        mm::settled_stats().free_bytes == baseline,
-        "free memory did not return to its starting value",
-    )
+    before.is_back()
 }
 
 /// The CPUs are told of code that `exec` copies into a page after the copy,

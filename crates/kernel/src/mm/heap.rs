@@ -15,6 +15,8 @@
 //! allocated until they drop theirs.
 
 use alloc::vec::Vec;
+#[cfg(feature = "ktest")]
+use core::sync::atomic::{AtomicI64, Ordering};
 use core::{
     alloc::{GlobalAlloc, Layout},
     ptr::{self, null_mut},
@@ -262,12 +264,38 @@ impl Heap {
             }
             let order = info.order();
             info.set_note(0);
-            tally::add(Use::Slabs, -(1 << order));
+            count_slab(class, -(1 << order));
             frame::free_frames(PhysAddr::from_pfn(slab), order);
         } else if next.is_null() {
             cache.push(slab);
         }
     }
+}
+
+/// How many pages the slabs of each class have, for tests to say whose memory
+/// is missing.
+#[cfg(feature = "ktest")]
+static PAGES: [AtomicI64; SIZE_CLASSES.len()] = [const { AtomicI64::new(0) }; SIZE_CLASSES.len()];
+
+/// The size of the objects of each class and the pages of its slabs.
+#[cfg(feature = "ktest")]
+pub(crate) type Slabs = [(usize, u64); SIZE_CLASSES.len()];
+
+#[cfg(feature = "ktest")]
+pub(crate) fn slabs() -> Slabs {
+    core::array::from_fn(|class| {
+        let pages = PAGES[class].load(Ordering::Relaxed);
+        (SIZE_CLASSES[class], u64::try_from(pages).unwrap_or(0))
+    })
+}
+
+/// Counts `pages` more of slabs of `class`, fewer if negative.
+fn count_slab(class: usize, pages: i64) {
+    tally::add(Use::Slabs, pages);
+    #[cfg(feature = "ktest")]
+    PAGES[class].fetch_add(pages, Ordering::Relaxed);
+    #[cfg(not(feature = "ktest"))]
+    let _ = class;
 }
 
 /// A slab of free objects, linked in order of their addresses. When there is
@@ -294,7 +322,7 @@ fn new_slab(class: usize) -> Option<usize> {
         next = object;
     }
     frame::page_info(slab).set_slab(0, 0);
-    tally::add(Use::Slabs, 1 << order);
+    count_slab(class, 1 << order);
     Some(slab.pfn())
 }
 
