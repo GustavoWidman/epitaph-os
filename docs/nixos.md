@@ -104,7 +104,7 @@ At boot and on `daemon-reload` the manager reads the swap entries in `/etc/fstab
 
 ### File system checks
 
-A file system in `/etc/fstab` with a pass number above 0, as NixOS writes unless `noCheck` is set, is checked before it is mounted, the ESP too. As with systemd's generator, its mount unit requires `systemd-fsck@.service` for the device and starts after it. Entries for the root, network and read-only file systems, bind mounts and image files get no check, nor do types without a `fsck.<type>` in the `PATH` of `ManagerEnvironment=`. A check that leaves errors fails its unit and the mount. See `systemctl status 'systemd-fsck@*'` for the results.
+A file system in `/etc/fstab` with a pass number above 0, as NixOS writes unless `noCheck` is set, is checked before it is mounted, the ESP too. As with systemd's generator, its mount unit requires `systemd-fsck@.service` for the device and starts after it. `x-systemd.device-timeout=` bounds the wait for its device, 90 seconds without it, and `x-systemd.mount-timeout=` the mount itself. Entries for the root, network and read-only file systems, bind mounts and image files get no check, nor do types without a `fsck.<type>` in the `PATH` of `ManagerEnvironment=`. A check that leaves errors fails its unit and the mount. See `systemctl status 'systemd-fsck@*'` for the results.
 
 ### Default boot ordering
 
@@ -538,3 +538,5 @@ Set `users.users.alice.linger = true;` to start Alice's manager at boot and keep
 ## What does not work
 
 The only generators are those for `/etc/fstab` and gettys.
+
+There are no `.automount` units. An entry of `/etc/fstab` with `x-systemd.automount` is mounted at boot instead, also with `noauto`. It counts as `nofail`, so the boot goes on when its device or server is not there, and nothing mounts it later. The journal names each such entry. Mounting at the first use needs autofs in the kernel: a trap on the directory that holds up the first lookup, a pipe that tells PID 1 of it and an `ioctl` that lets the program go on once the mount is there or has failed. `x-systemd.idle-timeout=` has no effect.

@@ -14,7 +14,7 @@ use unit::defaults::Barriers;
 use unit::generate::{self, Generated};
 use unit::load::{Files, Loader, SEARCH_PATH};
 use unit::name::Name;
-use unit::value::{MINUTE, SEC};
+use unit::value::{INFINITY, MINUTE, SEC};
 
 const SYSTEM: &str = "/etc/systemd/system";
 
@@ -725,6 +725,68 @@ fn fstab_becomes_mounts() {
     assert_eq!(unit.load, Load::Loaded);
     assert!(unit.notices.is_empty(), "{:?}", unit.notices);
     assert!(matches!(&unit.body, Body::Mount(mount) if mount.place == "/srv/my files"));
+}
+
+#[test]
+fn fstab_sets_the_timeouts_of_a_mount() {
+    let text = "/dev/vdb1 /data ext4 x-systemd.device-timeout=5s,x-systemd.mount-timeout=2min\n\
+                tmpfs /memory tmpfs x-systemd.device-timeout=5s,x-systemd.mount-timeout=infinity\n\
+                /dev/vdb2 /plain ext4 defaults\n";
+    let (generated, problems) = generate::fstab(text, &|_| false);
+    assert!(problems.is_empty(), "{problems:?}");
+    let tree = Tree::default();
+    for it in &generated {
+        if let Generated::File { path, text } = it {
+            tree.file(&format!("/run/systemd/generator/{path}"), text);
+        }
+    }
+    assert_eq!(tree.load("dev-vdb1.device").job_timeout, 5 * SEC);
+    assert_eq!(tree.load("dev-vdb2.device").job_timeout, 90 * SEC);
+    assert_eq!(
+        generated
+            .iter()
+            .filter(|it| matches!(it, Generated::File { path, .. } if path.contains("device")))
+            .count(),
+        1
+    );
+    let timeout = |name: &str| match tree.load(name).body {
+        Body::Mount(mount) => mount.timeout,
+        _ => panic!("{name} is no mount"),
+    };
+    assert_eq!(timeout("data.mount"), Some(120 * SEC));
+    assert_eq!(timeout("memory.mount"), Some(INFINITY));
+    assert_eq!(timeout("plain.mount"), None);
+}
+
+#[test]
+fn an_automount_of_fstab_is_a_mount_that_may_fail() {
+    let text = "/dev/vdb1 /backup ext4 noauto,x-systemd.automount\n\
+                host:/x /net nfs x-systemd.automount,x-systemd.idle-timeout=60\n\
+                /dev/vdb2 /old ext4 comment=systemd.automount,nofail\n";
+    let (generated, problems) = generate::fstab(text, &|_| false);
+    assert_eq!(
+        problems,
+        ["/backup", "/net", "/old"]
+            .map(|path| format!("{path} is mounted at boot if it can be: there are no automounts"))
+    );
+    let mut links = Vec::new();
+    for it in &generated {
+        match it {
+            Generated::Link { path, .. } => links.push(path.as_str()),
+            Generated::File { path, text } => {
+                assert!(text.contains("Options=nofail\n"), "{path}: {text}");
+                assert!(!text.contains("Before="), "{path}: {text}");
+            }
+        }
+    }
+    assert_eq!(
+        links,
+        [
+            "local-fs.target.wants/backup.mount",
+            "remote-fs.target.wants/net.mount",
+            "local-fs.target.wants/old.mount"
+        ]
+    );
 }
 
 #[test]
