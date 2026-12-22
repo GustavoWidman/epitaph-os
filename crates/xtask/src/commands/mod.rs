@@ -1,5 +1,6 @@
 pub(crate) mod build;
 mod flash;
+mod host;
 pub(crate) mod image;
 mod lint;
 mod package;
@@ -9,6 +10,7 @@ use crate::platform::Target;
 
 pub(crate) use self::build::Flavor;
 pub(crate) use self::flash::flash;
+pub(crate) use self::host::host;
 pub(crate) use self::image::image;
 pub(crate) use self::lint::lint;
 pub(crate) use self::package::{package, Part};

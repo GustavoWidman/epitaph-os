@@ -53,6 +53,7 @@ impl Cli {
             CommandLine::Test(options) => test::run(options),
             CommandLine::Bench(options) => test::bench(options),
             CommandLine::Lint => commands::lint(),
+            CommandLine::Host => commands::host(),
             CommandLine::GenAbi => gen_abi::gen_abi(),
         }
     }
@@ -89,6 +90,8 @@ enum CommandLine {
     Bench(test::BenchOptions),
     #[command(about = "Check the format and the lints of every crate, workflow and script")]
     Lint,
+    #[command(about = "Run every test that runs on the host, as CI does")]
+    Host,
     #[command(
         name = "gen-abi",
         about = "Generate the abi crate tables from the Linux headers"
