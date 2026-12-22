@@ -7,7 +7,7 @@ use std::os::unix::net::UnixStream;
 use std::process::Command;
 use std::time::Duration;
 
-const SOCKET: &str = "/run/systemd/io.systemd.ManagedOOM";
+pub const SOCKET: &str = "/run/systemd/io.systemd.ManagedOOM";
 
 fn connect() -> io::Result<UnixStream> {
     let stream = UnixStream::connect(SOCKET)?;
