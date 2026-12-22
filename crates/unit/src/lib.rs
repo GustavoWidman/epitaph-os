@@ -18,6 +18,7 @@ pub mod json;
 pub mod load;
 pub mod manager;
 pub mod mount;
+pub mod mount_table;
 pub mod mounts;
 pub mod name;
 pub mod networks;

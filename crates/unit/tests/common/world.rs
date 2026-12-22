@@ -7,9 +7,10 @@ use unit::config::resources::Resources;
 use unit::config::JobMode;
 use unit::journal::{Entry, Journal};
 use unit::manager::{
-    Action, Active, Clock, Event, JobId, JobResult, Manager, Mounted, Notification, Pid, Request,
-    Role, Spawn, Task, UnitId, Whom,
+    Action, Active, Clock, Event, JobId, JobResult, Manager, Notification, Pid, Request, Role,
+    Spawn, Task, UnitId, Whom,
 };
+use unit::mount_table::Table;
 use unit::name::Name;
 use unit::value::{Exit, Usec, SEC, SIGHUP, SIGKILL, SIGTERM};
 
@@ -57,6 +58,8 @@ pub struct World {
     pub pid_files: BTreeMap<String, Pid>,
     pub bus_names: BTreeMap<UnitId, String>,
     pub mounts: Vec<String>,
+    /// The kernel's table of them as the manager last heard of it.
+    table: Table,
     pub listening: Vec<String>,
     pub watched: Vec<String>,
     pub peer: unit::manager::Peer,
@@ -118,6 +121,7 @@ impl World {
             pid_files: BTreeMap::new(),
             bus_names: BTreeMap::new(),
             mounts: Vec::new(),
+            table: Table::default(),
             listening: Vec::new(),
             watched: Vec::new(),
             peer: unit::manager::Peer::User(0),
@@ -186,6 +190,7 @@ impl World {
             | Action::UnitRemoved(_)
             | Action::UnitChanged(_)
             | Action::Reloading(_) => {}
+            Action::ReadMounts => return Some(Event::Mounts(self.table.whole())),
             Action::ManagedOomUpdate(unit) => {
                 if let Some(frame) = self.manager.managed_oom_update_message(unit) {
                     self.managed_oom_updates.push(frame);
@@ -728,13 +733,14 @@ impl World {
 
     pub fn set_mounts(&mut self, places: &[&str]) {
         self.mounts = places.iter().map(ToString::to_string).collect();
-        let mounts = self.mounts.iter().map(|place| Mounted {
-            place: place.clone(),
-            what: "none".to_string(),
-            kind: "tmpfs".to_string(),
-            options: "rw".to_string(),
-        });
-        self.event(Event::Mounts(mounts.collect()));
+        let read = |text: &mut Vec<u8>| {
+            for place in places {
+                text.extend(format!("1 0 0:1 / {place} rw - tmpfs none rw\n").as_bytes());
+            }
+            Ok(())
+        };
+        let changes = self.table.update(read).unwrap();
+        self.event(Event::Mounts(changes));
         self.settle();
     }
 

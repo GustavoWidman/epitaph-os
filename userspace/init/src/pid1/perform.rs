@@ -41,6 +41,7 @@ impl Init {
                 self.broadcast(&action, None)
             }
             Action::ManagedOomUpdate(unit) => self.notify_managed_oom(unit),
+            Action::ReadMounts => self.events.push_back(Event::Mounts(self.mounts.whole())),
             Action::WriteUnit(file) => {
                 if let Err(error) = unit_files::write(&file) {
                     self.say(None, 3, format!("cannot write {}: {error}", file.path));

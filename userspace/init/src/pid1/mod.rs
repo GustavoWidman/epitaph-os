@@ -53,9 +53,9 @@ use unit::journalctl::Reading;
 use unit::load::snapshot::Snapshot;
 use unit::load::{Loader, SEARCH_PATH};
 use unit::manager::{
-    Action, Event, Group, Manager, Mounted, Notification, Pid, Request, Spawn, Store, Task, UnitId,
-    Whom,
+    Action, Event, Group, Manager, Notification, Pid, Request, Spawn, Store, Task, UnitId, Whom,
 };
+use unit::mount_table;
 use unit::name::{Kind, Name};
 use unit::quota::{Limits, Quota};
 use unit::specifier::Host;
@@ -70,7 +70,7 @@ use self::checks::{unmet, Checks};
 use self::client::{Client, State};
 use self::leftovers::Owner;
 use self::log::{Endpoints, Log, Stream};
-use self::paths::{unescape, Paths};
+use self::paths::Paths;
 use self::processes::{command_line, program};
 use self::programs::Programs;
 use self::setup::Disk;
@@ -203,6 +203,7 @@ struct Init {
     homes: ::activation::home::Results,
     sysctl: Option<::activation::sysctl::Sysctl>,
     devices: udev::Database,
+    mounts: mount_table::Table,
     manager: Units,
     warned_settings: bool,
     host: Host,
@@ -371,6 +372,7 @@ impl Init {
             homes,
             sysctl,
             devices: udev::Database::default(),
+            mounts: mount_table::Table::default(),
             manager: Manager::new(loader, sys::clock(), seed),
             warned_settings: false,
             log,
@@ -499,7 +501,7 @@ impl Init {
         if let Err(error) = sys::raise_file_limit() {
             init.say(None, 4, format!("cannot have more descriptors: {error}"));
         }
-        init.events.push_back(Event::Mounts(mounts()));
+        init.read_mounts();
         init.events.push_back(init.devices.snapshot(None));
         init.read_swaps();
         init.events.push_back(Event::Request {
@@ -1079,7 +1081,7 @@ impl Init {
                     self.events.push_back(Event::ClockSet);
                 }
             }
-            Source::Mounts(_) => self.events.push_back(Event::Mounts(mounts())),
+            Source::Mounts(_) => self.read_mounts(),
             Source::Swaps(_) => self.read_swaps(),
         }
         if keep {
@@ -1087,6 +1089,13 @@ impl Init {
                 self.last_heard = token;
             }
             self.sources.insert(token, source);
+        }
+    }
+
+    fn read_mounts(&mut self) {
+        let read = |text: &mut Vec<u8>| File::open("/proc/self/mountinfo")?.read_to_end(text);
+        if let Ok(changes) = self.mounts.update(read) {
+            self.events.push_back(Event::Mounts(changes));
         }
     }
 
@@ -1657,28 +1666,10 @@ fn swaps() -> io::Result<Vec<(String, i32)>> {
         .skip(1)
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
-            Some((unescape(fields.next()?), fields.nth(3)?.parse().ok()?))
+            Some((
+                mount_table::unescape(fields.next()?),
+                fields.nth(3)?.parse().ok()?,
+            ))
         })
         .collect())
-}
-
-/// The kernel's table of mounts.
-fn mounts() -> Vec<Mounted> {
-    let table = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-    table
-        .lines()
-        .filter_map(|line| {
-            // `id parent major:minor root place options tags... - type source
-            // options`
-            let (mount, filesystem) = line.split_once(" - ")?;
-            let mut mount = mount.split(' ').skip(4);
-            let mut filesystem = filesystem.split(' ');
-            Some(Mounted {
-                place: unescape(mount.next()?),
-                options: mount.next()?.to_string(),
-                kind: filesystem.next()?.to_string(),
-                what: unescape(filesystem.next()?),
-            })
-        })
-        .collect()
 }

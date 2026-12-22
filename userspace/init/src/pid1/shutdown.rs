@@ -5,10 +5,10 @@ use std::fs;
 use std::time::{Duration, Instant};
 
 use unit::config::EmergencyAction;
+use unit::mount_table;
 use unit::value::{SIGKILL, SIGTERM};
 
 use super::log::Log;
-use super::paths::unescape;
 use super::Units;
 use crate::sys;
 
@@ -90,7 +90,7 @@ fn unmount_all(log: &mut Log, manager: &Units) {
             let Some(place) = fields.nth(1) else {
                 continue;
             };
-            let place = unescape(place);
+            let place = mount_table::unescape(place);
             // A busy bind may be all we see of the disk under an overlay.
             // Omit MS_BIND so the filesystem itself closes its journal.
             if !device.starts_with("0:") {
@@ -125,7 +125,7 @@ fn unmount_all(log: &mut Log, manager: &Units) {
                 .is_some_and(|options| options.starts_with("rw"))
             {
                 if let Some(error) = failed.remove(device) {
-                    let place = unescape(place);
+                    let place = mount_table::unescape(place);
                     log.say(
                         manager,
                         None,

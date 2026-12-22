@@ -1,15 +1,16 @@
 //! Mounts and swap areas share a control process, a timeout and a table
 //! maintained by the kernel that also records changes made by others.
 
-use std::collections::BTreeSet;
+use std::collections::{hash_map::Entry, BTreeSet};
 use std::rc::Rc;
 
 use super::service::Outcome;
-use super::{Active, JobResult, Manager, Mounted, Pid, Role, SpawnWith, State, Task, UnitId, Whom};
+use super::{Active, JobResult, Manager, Pid, Role, SpawnWith, State, Task, UnitId, Whom};
 use crate::config::exec::Exec;
 use crate::config::service::DEFAULT_TIMEOUT;
 use crate::config::{Body, Load, Unit};
 use crate::load::Files;
+use crate::mount_table::{Changes, Mounted};
 use crate::name::{Kind, Name};
 use crate::value::{Exit, Usec, INFINITY, SIGKILL};
 
@@ -217,6 +218,10 @@ impl<F: Files> Manager<F> {
             Phase::Unmounting if good => state.present = false,
             _ => {}
         }
+        // It may have changed again before the next look at the table, which
+        // then shows no difference.
+        self.unsure_mounts.push(unit);
+        let state = self.mount_state(unit);
         // Somebody else may have unmounted it first.
         let gone = state.phase == Phase::Unmounting && !state.present;
         if !good && !gone && state.phase != Phase::Killing {
@@ -286,40 +291,72 @@ impl<F: Files> Manager<F> {
         }
     }
 
-    /// Takes over the kernel's table: units for the mounts there are, and
-    /// the state of those that went.
-    pub(super) fn mounts_changed(&mut self, mounts: &[Mounted]) {
-        let mut present = BTreeSet::new();
-        for mounted in mounts {
+    /// Takes over what changed in the kernel's table: units for the mounts
+    /// that came, and the state of those that came or went. Several mounts at
+    /// one place are one unit, which is made for the first and there until
+    /// the last goes. Their order in the table means nothing to it.
+    pub(super) fn mounts_changed(&mut self, changes: Changes) {
+        let mut changed: BTreeSet<UnitId> = self.unsure_mounts.drain(..).collect();
+        if changes.whole {
+            self.mounts.clear();
+            changed.extend(self.units.ids());
+        }
+        for mounted in &changes.came {
             let Some(name) = Name::from_path(&mounted.place, Kind::Mount) else {
                 continue;
             };
-            let unit = self.unit(&name);
-            let entry = &mut self.units[unit];
-            if entry.unit.load == Load::NotFound {
-                // Mounted by somebody else, or before the manager ran.
-                entry.unit = Unit::empty(name);
-                if let Body::Mount(mount) = &mut entry.unit.body {
-                    mount.what = mounted.what.clone();
-                    mount.kind = mounted.kind.clone();
-                    mount.options = mounted.options.clone();
-                }
-                // The mounts below every unit's files stay to the end.
-                let stays = ["/", "/nix", "/usr", "/proc", "/sys", "/dev", "/run"]
-                    .iter()
-                    .any(|base| {
-                        mounted.place == *base
-                            || *base != "/" && mounted.place.starts_with(&format!("{base}/"))
-                    });
-                entry.unit.default_dependencies = !stays;
-                entry.unit.ignore_on_isolate = true;
-                entry.unit.add_defaults(self.barriers, &|_| false);
-                self.unit_changed(unit);
-                self.link_existing(unit);
-            }
-            present.insert(unit);
+            changed.insert(self.mount_found(&name, mounted));
+            *self.mounts.entry(name).or_default() += 1;
         }
-        self.update_table(Kind::Mount, &present);
+        for place in &changes.gone {
+            let Some(name) = Name::from_path(place, Kind::Mount) else {
+                continue;
+            };
+            changed.extend(self.find(&name));
+            if let Entry::Occupied(mut lines) = self.mounts.entry(name) {
+                *lines.get_mut() -= 1;
+                if *lines.get() == 0 {
+                    lines.remove();
+                }
+            }
+        }
+        for unit in changed {
+            let is_mount = |entry: &super::Entry| entry.unit.name.kind() == Kind::Mount;
+            if self.units.get(unit).is_some_and(is_mount) {
+                let mut names = self.units[unit].names.iter();
+                let here = names.any(|name| self.mounts.contains_key(name));
+                self.table_says(unit, here);
+            }
+        }
+    }
+
+    /// The unit of a mount in the table.
+    fn mount_found(&mut self, name: &Name, mounted: &Mounted) -> UnitId {
+        let unit = self.unit(name);
+        let entry = &mut self.units[unit];
+        if entry.unit.load != Load::NotFound {
+            return unit;
+        }
+        // Mounted by somebody else, or before the manager ran.
+        entry.unit = Unit::empty(name.clone());
+        if let Body::Mount(mount) = &mut entry.unit.body {
+            mount.what = mounted.what.clone();
+            mount.kind = mounted.kind.clone();
+            mount.options = mounted.options.clone();
+        }
+        // The mounts below every unit's files stay to the end.
+        let stays = ["/", "/nix", "/usr", "/proc", "/sys", "/dev", "/run"]
+            .iter()
+            .any(|base| {
+                mounted.place == *base
+                    || *base != "/" && mounted.place.starts_with(&format!("{base}/"))
+            });
+        entry.unit.default_dependencies = !stays;
+        entry.unit.ignore_on_isolate = true;
+        entry.unit.add_defaults(self.barriers, &|_| false);
+        self.unit_changed(unit);
+        self.link_existing(unit);
+        unit
     }
 
     pub(super) fn swaps_changed(&mut self, swaps: Vec<(String, i32)>) {
@@ -353,35 +390,34 @@ impl<F: Files> Manager<F> {
             self.mount_state(unit).priority = Some(priority);
             present.insert(unit);
         }
-        self.update_table(Kind::Swap, &present);
+        for unit in self.units.ids() {
+            if self.units[unit].unit.name.kind() == Kind::Swap {
+                self.table_says(unit, present.contains(&unit));
+            }
+        }
     }
 
-    fn update_table(&mut self, kind: Kind, present: &BTreeSet<UnitId>) {
-        for unit in self.units.ids() {
-            let entry = &mut self.units[unit];
-            let State::Mount(state) = &mut entry.state else {
-                continue;
-            };
-            if entry.unit.name.kind() != kind {
-                continue;
+    /// The kernel's table was looked at, and has the mount or swap area if it
+    /// is `here`.
+    fn table_says(&mut self, unit: UnitId, here: bool) {
+        let State::Mount(state) = &mut self.units[unit].state else {
+            return;
+        };
+        state.present = here;
+        if !here {
+            state.priority = None;
+        }
+        match state.phase {
+            Phase::Dead | Phase::Failed if here => {
+                state.outcome = Outcome::Success;
+                self.set_mount_phase(unit, Phase::Mounted);
             }
-            let here = present.contains(&unit);
-            state.present = here;
-            if !here {
-                state.priority = None;
+            Phase::Mounted if !here => {
+                // An earlier try to unmount it does not matter now.
+                state.outcome = Outcome::Success;
+                self.set_mount_phase(unit, Phase::Dead);
             }
-            match state.phase {
-                Phase::Dead | Phase::Failed if here => {
-                    state.outcome = Outcome::Success;
-                    self.set_mount_phase(unit, Phase::Mounted);
-                }
-                Phase::Mounted if !here => {
-                    // An earlier try to unmount it does not matter now.
-                    state.outcome = Outcome::Success;
-                    self.set_mount_phase(unit, Phase::Dead);
-                }
-                _ => {}
-            }
+            _ => {}
         }
     }
 }
