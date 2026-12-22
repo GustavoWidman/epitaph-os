@@ -83,6 +83,11 @@ pub trait FileOps: Send + Sync + Any {
         false
     }
 
+    /// Whether `lseek` moves the position of a file with a size.
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
     /// `lseek` on a file without a size, which a stream refuses.
     fn seek(&self, _offset: i64, _whence: Whence) -> Result<u64> {
         Err(Errno::ESPIPE)
@@ -1470,6 +1475,7 @@ impl OpenFile {
     pub fn seek(&self, offset: i64, whence: Whence) -> Result<u64> {
         let size = match &self.io {
             Io::Path { .. } => return Err(Errno::EBADF),
+            Io::Ops(_, ops) if !ops.is_seekable() => return Err(Errno::ESPIPE),
             Io::Ops(_, ops) if ops.seeks_addresses() => return self.seek_address(offset, whence),
             Io::Ops(_, ops) => match ops.size() {
                 Some(size) => size as i64,

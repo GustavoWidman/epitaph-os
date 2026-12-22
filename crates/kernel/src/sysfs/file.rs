@@ -82,9 +82,8 @@ impl<T> File<T> {
     fn perm(&self) -> u32 {
         match (&self.read, self.write) {
             (Read::Never, _) => 0o200,
-            (Read::Private(_), _) => 0o600,
-            (Read::PrivateBytes(..), None) => 0o400,
-            (Read::PrivateBytes(..), Some(_)) => 0o600,
+            (Read::Private(_) | Read::PrivateBytes(..), Some(_)) => 0o600,
+            (Read::Private(_) | Read::PrivateBytes(..), None) => 0o400,
             (_, Some(_)) => 0o644,
             (_, None) => 0o444,
         }
