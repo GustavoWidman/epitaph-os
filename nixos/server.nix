@@ -174,19 +174,7 @@
     enable = true;
     disableUpstreamLogging = true;
   };
-  virtualisation.podman = {
-    enable = true;
-    # NixOS puts the configured systemd on Podman's PATH for systemd-run.
-    # Both managers use the same systemd-run. Keep its original store path
-    # so the binary cache has the wrapped Podman even with Epitaph as PID 1.
-    package = pkgs.podman // {
-      override = args: pkgs.podman.override (args // {
-        extraPackages = map
-          (pkg: if pkg == config.systemd.package then pkgs.systemd else pkg)
-          args.extraPackages;
-      });
-    };
-  };
+  virtualisation.podman.enable = true;
   virtualisation.docker.enable = true;
   # A user who runs containers has a range of ids for those inside.
   users.users.visitor.autoSubUidGidRange = true;
