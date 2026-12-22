@@ -24,6 +24,7 @@ use crate::{
         Batch, BlockDevice, BlockFile, Disk, Driver, Features, Limits, Op, Request, Segment,
         SECTOR_SIZE,
     },
+    cgroup::memory,
     dma::Shared,
     fs::ext4 as ext4fs,
     mm::{self, frame, PhysAddr},
@@ -52,6 +53,7 @@ pub(super) const TESTS: &[Test] = &[
     ("ext4_read_write", ext4_read_write),
     ("ext4_unlinked_while_open", ext4_unlinked_while_open),
     ("ext4_short_of_memory", ext4_short_of_memory),
+    ("kernel_waits_for_memory", kernel_waits_for_memory),
     ("ext4_corrupt_metadata", ext4_corrupt_metadata),
 ];
 
@@ -1245,6 +1247,24 @@ fn ext4_short_of_memory() -> TestResult {
     check(
         root.lookup(b"many").is_err(),
         "a removed directory is there",
+    )
+}
+
+/// A thread of the kernel, such as this one, does not fail when it finds no
+/// memory at first.
+fn kernel_waits_for_memory() -> TestResult {
+    let mut tries = 0;
+    let got = memory::patiently(|| {
+        tries += 1;
+        if tries < 4 {
+            Err(Errno::ENOMEM)
+        } else {
+            Ok(tries)
+        }
+    });
+    check(
+        got == Ok(4),
+        "a thread of the kernel did not wait for memory",
     )
 }
 
