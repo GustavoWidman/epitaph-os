@@ -121,6 +121,37 @@ pub struct Function {
 }
 
 impl Function {
+    /// A function that a test plays, with `config` for its configuration
+    /// space. It can raise one interrupt.
+    #[cfg(feature = "ktest")]
+    pub fn simulated(config: &'static crate::dma::Shared) -> Function {
+        const MSI: u8 = 0x40;
+        config.store(STATUS.into(), STATUS_CAPABILITIES);
+        config.store(CAPABILITIES.into(), MSI);
+        config.store(MSI.into(), CAP_MSI);
+        config.store(usize::from(MSI) + 2, MSI_64_BIT);
+        config.store(COMMAND.into(), COMMAND_MEMORY | COMMAND_BUS_MASTER);
+        Function {
+            address: Address {
+                segment: 0,
+                bus: 0,
+                device: 31,
+                function: 7,
+            },
+            vendor: VENDOR_NONE,
+            device: 0,
+            bridge: None,
+            regions: [Region::default(); BARS],
+            config: PhysAddr::new(config.address(0)).to_virt().as_u64() as usize,
+        }
+    }
+
+    /// Whether the device may reach memory.
+    #[cfg(feature = "ktest")]
+    pub fn is_bus_master(&self) -> bool {
+        self.read16(COMMAND) & COMMAND_BUS_MASTER != 0
+    }
+
     /// The ID the function's DMA and MSI writes carry: bus, device and
     /// function.
     pub fn requester_id(&self) -> u32 {

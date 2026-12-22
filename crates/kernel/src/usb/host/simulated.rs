@@ -1,0 +1,522 @@
+//! An xHCI controller and its devices played by a thread, for tests of what
+//! no emulated machine does. Its registers and its configuration space are
+//! plain memory that the thread looks at over and over. It serves the rings
+//! without waiting for a doorbell.
+use super::{
+    super::{topology::Bus, tree},
+    *,
+};
+use crate::{
+    dma, sched,
+    test::{check, Test, TestResult},
+};
+use ::usb::{
+    descriptor::kind,
+    endpoint, port, request, speed,
+    xhci::{EP0, LENGTH_MASK},
+    Setup,
+};
+use alloc::{collections::VecDeque, vec};
+
+pub(crate) const TESTS: &[Test] = &[("keyboard", keyboard)];
+
+const OPERATIONAL: usize = 0x40;
+const PROTOCOL: usize = 0x600;
+const DOORBELLS: usize = 0x800;
+const RUNTIME: usize = 0x1000;
+const WINDOW: usize = 0x2000;
+const SLOTS: usize = 8;
+const PORTS: usize = 2;
+const PORT_CHANGES: u32 = 0xfe_0000;
+const CONNECT_CHANGE: u32 = 1 << 17;
+/// The bytes of a context, as the controller has short ones.
+const CONTEXT: u64 = 32;
+
+const RUNNING: u32 = 1;
+const HALTED_ENDPOINT: u32 = 2;
+const STOPPED: u32 = 3;
+
+/// Where the controller reads next in a ring that a driver fills.
+#[derive(Clone, Copy)]
+struct Reader {
+    at: u64,
+    cycle: bool,
+}
+impl Reader {
+    fn new(dequeue: u64) -> Self {
+        Self {
+            at: dequeue & !15,
+            cycle: dequeue & 1 != 0,
+        }
+    }
+    /// The next TRB and its address, past any link.
+    fn next(&mut self) -> Option<(u64, Trb)> {
+        loop {
+            let at = self.at;
+            let control = dma::device_load::<u32>(at + 12);
+            if control & 1 != u32::from(self.cycle) {
+                return None;
+            }
+            let trb = Trb {
+                pointer: dma::device_load(at),
+                status: dma::device_load(at + 8),
+                control,
+            };
+            if trb.kind() == trb::LINK {
+                self.at = trb.pointer;
+                self.cycle ^= control & 2 != 0;
+                continue;
+            }
+            self.at += 16;
+            return Some((at, trb));
+        }
+    }
+}
+
+struct Endpoint {
+    ring: Reader,
+    /// Its context, which the driver reads.
+    context: u64,
+}
+impl Endpoint {
+    fn state(&self) -> u32 {
+        dma::device_load::<u32>(self.context) & 7
+    }
+    fn set_state(&self, state: u32) {
+        dma::device_store(self.context, state);
+    }
+}
+
+/// A slot's port and its endpoints by context index.
+struct Slot {
+    port: usize,
+    endpoints: [Option<Endpoint>; xhci::CONTEXTS],
+}
+
+/// A device with one configuration.
+#[derive(Default)]
+struct Gadget {
+    device: Vec<u8>,
+    configuration: Vec<u8>,
+    /// The description of its HID reports.
+    format: Vec<u8>,
+    /// What its interrupt endpoint has to say.
+    reports: VecDeque<Vec<u8>>,
+}
+impl Gadget {
+    /// A HID device of the class `[subclass, protocol]` at high speed.
+    fn hid(boot: [u8; 2], format: &[u8]) -> Self {
+        let device = vec![
+            18,
+            kind::DEVICE,
+            0,
+            2,
+            0,
+            0,
+            0,
+            64,
+            0x34,
+            0x12,
+            0x78,
+            0x56,
+            0,
+            1,
+            0,
+            0,
+            0,
+            1,
+        ];
+        let mut configuration = vec![9, kind::CONFIGURATION, 34, 0, 1, 1, 0, 0x80, 50];
+        configuration.extend([9, kind::INTERFACE, 0, 0, 1, 3, boot[0], boot[1], 0]);
+        configuration.extend([9, kind::HID, 0x11, 1, 0, 1, kind::REPORT]);
+        configuration.extend((format.len() as u16).to_le_bytes());
+        configuration.extend([7, kind::ENDPOINT, endpoint::IN | 1, 3, 8, 0, 4]);
+        Self {
+            device,
+            configuration,
+            format: format.to_vec(),
+            ..Self::default()
+        }
+    }
+    /// The answer to a control transfer, or a stall.
+    fn control(&mut self, setup: Setup) -> Option<Vec<u8>> {
+        let [direction, request, _, number, ..] = setup.0;
+        if direction & request::IN == 0 {
+            return Some(Vec::new());
+        }
+        if request != request::GET_DESCRIPTOR {
+            return None;
+        }
+        let bytes = match number {
+            kind::DEVICE => &self.device,
+            kind::CONFIGURATION => &self.configuration,
+            kind::REPORT => &self.format,
+            _ => return None,
+        };
+        Some(bytes[..bytes.len().min(setup.length())].to_vec())
+    }
+}
+
+struct Controller {
+    registers: Registers,
+    function: Function,
+    commands: Option<Reader>,
+    /// How many events it has sent.
+    events: usize,
+    interrupt: bool,
+    slots: [Option<Slot>; SLOTS + 1],
+    /// What each port's register said when the driver last wrote to it.
+    ports: [u32; PORTS],
+    gadgets: [Option<Gadget>; PORTS],
+}
+impl Controller {
+    fn op(&self) -> Registers {
+        self.registers
+            .window(OPERATIONAL, PROTOCOL - OPERATIONAL)
+            .unwrap()
+    }
+    fn plug(&mut self, port: usize, gadget: Gadget) {
+        self.gadgets[port] = Some(gadget);
+        self.ports[port] = port::CONNECTED | CONNECT_CHANGE | 1 << 9 | u32::from(speed::HIGH) << 10;
+        self.op()
+            .write(PORTSC + PORT_STRIDE * port, self.ports[port]);
+    }
+
+    /// Sees to everything that waits for the controller.
+    fn step(&mut self) {
+        let op = self.op();
+        let command = op.read::<u32>(USBCMD);
+        if command & RUN == 0 {
+            if command & RESET != 0 {
+                op.write(USBCMD, 0u32);
+            }
+            op.write(USBSTS, HALTED);
+            return;
+        }
+        if op.read::<u32>(USBSTS) & HALTED != 0 {
+            op.write(USBSTS, 0u32);
+        }
+        if !self.function.is_bus_master() {
+            return;
+        }
+        for port in 0..PORTS {
+            self.serve_port(&op, port);
+        }
+        self.serve_commands(&op);
+        for slot in 1..=SLOTS {
+            for dci in EP0..xhci::CONTEXTS as u8 {
+                self.serve_endpoint(slot, dci);
+            }
+        }
+    }
+
+    fn serve_port(&mut self, op: &Registers, number: usize) {
+        let at = PORTSC + PORT_STRIDE * number;
+        let written = op.read::<u32>(at);
+        let status = &mut self.ports[number];
+        if written == *status {
+            return;
+        }
+        *status &= !(written & PORT_CHANGES);
+        if written & port::RESETTING != 0 && *status & port::CONNECTED != 0 {
+            *status = *status & !PORT_CHANGES | port::ENABLED;
+        }
+        op.write(at, *status);
+    }
+
+    fn serve_commands(&mut self, op: &Registers) {
+        let mut ring = self
+            .commands
+            .unwrap_or_else(|| Reader::new(op.read::<u32>(CRCR).into()));
+        if self.commands.is_none() {
+            ring.at |= u64::from(op.read::<u32>(CRCR + 4)) << 32;
+        }
+        while let Some((at, trb)) = ring.next() {
+            let (code, slot) = self.command(op, trb);
+            self.event(Trb::new(
+                trb::COMMAND_COMPLETION,
+                at,
+                u32::from(code) << 24,
+                (slot as u32) << 24,
+            ));
+        }
+        self.commands = Some(ring);
+    }
+
+    fn command(&mut self, op: &Registers, trb: Trb) -> (u8, usize) {
+        const NO_SLOTS: u8 = 9;
+        let contexts = |slot: usize| {
+            let array =
+                u64::from(op.read::<u32>(DCBAAP + 4)) << 32 | u64::from(op.read::<u32>(DCBAAP));
+            dma::device_load::<u64>(array + slot as u64 * 8)
+        };
+        let number = usize::from(trb.slot());
+        match trb.kind() {
+            trb::ENABLE_SLOT => {
+                return match (1..=SLOTS).find(|&slot| self.slots[slot].is_none()) {
+                    Some(free) => {
+                        self.slots[free] = Some(Slot {
+                            port: 0,
+                            endpoints: [const { None }; xhci::CONTEXTS],
+                        });
+                        (completion::SUCCESS, free)
+                    }
+                    None => (NO_SLOTS, 0),
+                };
+            }
+            trb::DISABLE_SLOT => self.slots[number] = None,
+            trb::ADDRESS_DEVICE | trb::CONFIGURE_ENDPOINT => {
+                let input = |index: u64, word: u64| {
+                    dma::device_load::<u32>(trb.pointer + index * CONTEXT + word * 4)
+                };
+                let output = contexts(number);
+                let Some(slot) = &mut self.slots[number] else {
+                    return (completion::CONTEXT_STATE_ERROR, number);
+                };
+                slot.port = (input(1, 1) >> 16 & 255) as usize - 1;
+                let added = input(0, 1);
+                for dci in (EP0..32).filter(|dci| added & 1 << dci != 0) {
+                    let index = u64::from(dci) + 1;
+                    let dequeue = u64::from(input(index, 3)) << 32 | u64::from(input(index, 2));
+                    let endpoint = Endpoint {
+                        ring: Reader::new(dequeue),
+                        context: output + u64::from(dci) * CONTEXT,
+                    };
+                    endpoint.set_state(RUNNING);
+                    slot.endpoints[usize::from(dci)] = Some(endpoint);
+                }
+            }
+            trb::STOP_ENDPOINT | trb::RESET_ENDPOINT | trb::SET_DEQUEUE => {
+                let dci = usize::from(trb.endpoint());
+                let slot = self.slots[number].as_mut();
+                let Some(endpoint) = slot.and_then(|slot| slot.endpoints[dci].as_mut()) else {
+                    return (completion::CONTEXT_STATE_ERROR, number);
+                };
+                let needed = match trb.kind() {
+                    trb::STOP_ENDPOINT => RUNNING,
+                    trb::RESET_ENDPOINT => HALTED_ENDPOINT,
+                    _ => STOPPED,
+                };
+                if endpoint.state() != needed {
+                    return (completion::CONTEXT_STATE_ERROR, number);
+                }
+                endpoint.set_state(STOPPED);
+                if trb.kind() == trb::SET_DEQUEUE {
+                    endpoint.ring = Reader::new(trb.pointer);
+                }
+            }
+            _ => {}
+        }
+        (completion::SUCCESS, number)
+    }
+
+    fn serve_endpoint(&mut self, number: usize, dci: u8) {
+        loop {
+            let Some(slot) = &mut self.slots[number] else {
+                return;
+            };
+            let Some(endpoint) = &mut slot.endpoints[usize::from(dci)] else {
+                return;
+            };
+            let Some(gadget) = &mut self.gadgets[slot.port] else {
+                return;
+            };
+            let mut ring = endpoint.ring;
+            let Some((mut at, mut trb)) = ring
+                .next()
+                .filter(|_| matches!(endpoint.state(), RUNNING | STOPPED))
+            else {
+                return;
+            };
+            endpoint.set_state(RUNNING);
+            let code = if dci == EP0 {
+                let setup = Setup(trb.pointer.to_le_bytes());
+                let answer = gadget.control(setup);
+                (at, trb) = ring.next().unwrap();
+                if let Some(bytes) = answer {
+                    if trb.kind() == trb::DATA {
+                        // What the host sends is of no interest here.
+                        write(trb.pointer, &bytes);
+                        (at, trb) = ring.next().unwrap();
+                    }
+                    completion::SUCCESS
+                } else {
+                    completion::STALL
+                }
+            } else {
+                let Some(report) = gadget.reports.pop_front() else {
+                    return;
+                };
+                write(trb.pointer, &report);
+                trb.status -= report.len() as u32;
+                match trb.status & LENGTH_MASK {
+                    0 => completion::SUCCESS,
+                    _ => completion::SHORT_PACKET,
+                }
+            };
+            if code == completion::STALL {
+                endpoint.set_state(HALTED_ENDPOINT);
+            }
+            endpoint.ring = ring;
+            self.event(Trb::new(
+                trb::TRANSFER_EVENT,
+                at,
+                u32::from(code) << 24 | trb.status & LENGTH_MASK,
+                (number as u32) << 24 | u32::from(dci) << 16,
+            ));
+        }
+    }
+
+    fn event(&mut self, trb: Trb) {
+        let table = self.registers.window(RUNTIME + INTERRUPTER, 32).unwrap();
+        let table =
+            u64::from(table.read::<u32>(ERSTBA + 4)) << 32 | u64::from(table.read::<u32>(ERSTBA));
+        let at = dma::device_load::<u64>(table) + (self.events % ENTRIES) as u64 * 16;
+        let cycle = u32::from((self.events / ENTRIES).is_multiple_of(2));
+        dma::device_store(at, trb.pointer);
+        dma::device_store(at + 8, trb.status);
+        dma::device_store(at + 12, trb.control | cycle);
+        self.events += 1;
+        self.interrupt = true;
+    }
+}
+
+fn write(at: u64, bytes: &[u8]) {
+    for (at, &byte) in (at..).zip(bytes) {
+        dma::device_store(at, byte);
+    }
+}
+
+/// A controller that runs, and the bus that a driver makes of it.
+struct Machine {
+    controller: Arc<Mutex<Controller>>,
+    bus: Bus,
+    is_over: Arc<AtomicBool>,
+}
+impl Machine {
+    fn start(gadgets: [Option<Gadget>; PORTS]) -> Result<Self> {
+        let page = |len| Shared::new(len).map(|memory| &*Box::leak(Box::new(memory)));
+        let registers = Registers::simulated(page(WINDOW)?);
+        for (at, value) in [
+            (CAPLENGTH, OPERATIONAL as u32),
+            (HCSPARAMS1, (PORTS as u32) << 24 | SLOTS as u32),
+            (HCCPARAMS1, (PROTOCOL as u32 / 4) << 16 | AC64),
+            (DBOFF, DOORBELLS as u32),
+            (RTSOFF, RUNTIME as u32),
+            (OPERATIONAL + PAGESIZE, PAGE_4K),
+            (PROTOCOL, 2 << 24 | 2),
+            (PROTOCOL + 4, u32::from_le_bytes(*b"USB ")),
+            (PROTOCOL + 8, (PORTS as u32) << 8 | 1),
+        ] {
+            registers.write(at, value);
+        }
+        let function = Function::simulated(page(4096)?);
+        let mut controller = Controller {
+            registers: registers.clone(),
+            function: function.clone(),
+            commands: None,
+            events: 0,
+            interrupt: false,
+            slots: [const { None }; SLOTS + 1],
+            ports: [0; PORTS],
+            gadgets: [const { None }; PORTS],
+        };
+        for (port, gadget) in gadgets.into_iter().enumerate() {
+            if let Some(gadget) = gadget {
+                controller.plug(port, gadget);
+            }
+        }
+        let controller = Arc::new(Mutex::new(controller));
+        let is_over = Arc::new(AtomicBool::new(false));
+        let host = Arc::new(spin::Once::<Arc<Host>>::new());
+        {
+            let (controller, is_over, host) = (controller.clone(), is_over.clone(), host.clone());
+            sched::spawn("simulated-xhci", move || {
+                while !is_over.load(Ordering::Acquire) {
+                    let interrupt = {
+                        let mut controller = controller.lock();
+                        controller.step();
+                        core::mem::take(&mut controller.interrupt)
+                    };
+                    if let Some(host) = host.get().filter(|_| interrupt) {
+                        host.interrupt();
+                    }
+                    sched::sleep(Duration::from_micros(100));
+                }
+            })
+            .map_err(|_| "no thread for the controller")?;
+        }
+        let running = Host::run(function, registers)?;
+        host.call_once(|| running.clone());
+        let on = device::add(None, "simulated-xhci", What::Platform { modalias: "" });
+        Ok(Self {
+            controller,
+            bus: Bus {
+                roots: tree::roots(&running, &on),
+                host: running,
+                on,
+                devices: Vec::new(),
+                failed: Vec::new(),
+                started: true,
+            },
+            is_over,
+        })
+    }
+
+    /// Serves the bus until `done` holds.
+    fn serve(&mut self, done: impl Fn(&Controller) -> bool) -> bool {
+        poll(SECOND, || {
+            self.bus.service();
+            done(&self.controller.lock())
+        })
+    }
+    fn report(&self, port: usize, bytes: &[u8]) {
+        let mut controller = self.controller.lock();
+        let gadget = controller.gadgets[port].as_mut().unwrap();
+        gadget.reports.push_back(bytes.to_vec());
+    }
+    /// Whether the reports of the device at `port` went to the driver.
+    fn is_heard(port: usize) -> impl Fn(&Controller) -> bool {
+        move |controller| {
+            let gadget = controller.gadgets[port].as_ref();
+            gadget.is_some_and(|gadget| gadget.reports.is_empty())
+        }
+    }
+}
+impl Drop for Machine {
+    fn drop(&mut self) {
+        while let Some(device) = self.bus.devices.pop() {
+            Bus::remove(device);
+        }
+        for root in &self.bus.roots {
+            root.remove();
+        }
+        device::remove(&self.bus.on);
+        // The thread writes to the driver's memory until it ends.
+        self.is_over.store(true, Ordering::Release);
+        poll(SECOND, || Arc::strong_count(&self.is_over) == 1);
+        self.bus.host.stop();
+    }
+}
+
+/// Each report of a keyboard reaches the driver, which then waits for the
+/// next one.
+fn keyboard() -> TestResult {
+    let gadget = Gadget::hid([1, 1], &[]);
+    let mut machine = Machine::start([Some(gadget), None]).map_err(reason)?;
+    machine.serve(|_| true);
+    check(machine.bus.devices.len() == 1, "no device")?;
+    check(machine.bus.devices[0].hid.len() == 1, "no keyboard")?;
+    for key in [4, 0, 5, 0] {
+        machine.report(0, &[0, 0, key, 0, 0, 0, 0, 0]);
+        check(machine.serve(Machine::is_heard(0)), "a report that stays")?;
+    }
+    Ok(())
+}
+
+fn reason(error: Error) -> &'static str {
+    match error {
+        Error::Invalid(reason) => reason,
+        _ => "the simulated controller does not start",
+    }
+}

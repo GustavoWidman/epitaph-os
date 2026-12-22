@@ -21,6 +21,8 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
+#[cfg(feature = "ktest")]
+pub(crate) use host::simulated::TESTS;
 use host::{Host, Ring, Transfer};
 use topology::{Bus, Location};
 use transfer::{Peripheral, Pipe, Report};

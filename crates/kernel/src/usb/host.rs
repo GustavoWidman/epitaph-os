@@ -67,6 +67,9 @@ mod register {
     pub const EVENT_HANDLER_BUSY: u64 = 8;
 }
 use register::*;
+#[cfg(feature = "ktest")]
+pub(super) mod simulated;
+
 const SECOND: Duration = Duration::from_secs(1);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
 /// Some controllers load their firmware in a reset.
@@ -218,6 +221,10 @@ impl Host {
         function.enable();
         take_ports(&function);
         let regs = function.registers(0, 0, function.regions[0].len as usize)?;
+        Self::run(function, regs)
+    }
+
+    fn run(function: Function, regs: Registers) -> Result<Arc<Self>> {
         if regs.len() < 32 || function.vectors() == 0 {
             return Err(Error::Invalid("missing xHCI registers or vector"));
         }
