@@ -5,7 +5,10 @@ use crate::{decode_for, emit, ir, Arch, Block, Exit, Features, Illegal, Instruct
 use alloc::{boxed::Box, vec, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 
+mod incoming;
 mod relocate;
+
+pub use incoming::Incoming;
 
 pub(crate) const THRESHOLD: u64 = 32;
 
