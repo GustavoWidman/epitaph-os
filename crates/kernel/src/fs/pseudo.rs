@@ -12,6 +12,7 @@ use vfs::{
 };
 
 use super::{attributes::Attributes, next_dev, Kernel};
+use crate::lkdtm;
 
 #[derive(Default)]
 struct Options {
@@ -108,7 +109,10 @@ pub fn mount(kind: &[u8], text: &[u8], cred: &Cred) -> Result<Arc<dyn FileSystem
             dev: next_dev(),
             name,
             magic,
-            root: Arc::new(Root(Attributes::new(perm, 0, 0))),
+            root: Arc::new(Root {
+                own: Attributes::new(perm, 0, 0),
+                debugs: name == "debugfs",
+            }),
         })
     });
     if options.root.changes_rights() {
@@ -117,31 +121,43 @@ pub fn mount(kind: &[u8], text: &[u8], cred: &Cred) -> Result<Arc<dyn FileSystem
     Ok(fs.clone())
 }
 
-struct Root(Attributes);
+struct Root {
+    own: Attributes,
+    /// It is that of debugfs.
+    debugs: bool,
+}
 
 impl Inode for Root {
     fn metadata(&self) -> Metadata {
-        self.0.metadata(1, FileType::Directory, Dev::new(0, 0))
+        self.own.metadata(1, FileType::Directory, Dev::new(0, 0))
     }
 
     fn setattr(&self, attr: &SetAttr) -> Result<()> {
-        self.0.set(attr)
+        self.own.set(attr)
     }
 
-    fn lookup(&self, _name: &[u8]) -> Result<Arc<dyn Inode>> {
-        // The other two directories have it as well, which hurts nobody.
-        #[cfg(all(feature = "kcov", target_arch = "x86_64"))]
-        if _name == crate::kcov::NAME {
-            return Ok(Arc::new(crate::kcov::Node::new()));
+    fn lookup(&self, name: &[u8]) -> Result<Arc<dyn Inode>> {
+        match name {
+            lkdtm::NAME if self.debugs => Ok(Arc::new(lkdtm::Directory::new())),
+            #[cfg(all(feature = "kcov", target_arch = "x86_64"))]
+            crate::kcov::NAME if self.debugs => Ok(Arc::new(crate::kcov::Node::new())),
+            _ => Err(Errno::ENOENT),
         }
-        Err(Errno::ENOENT)
     }
 
     fn create(&self, _: &[u8], _: NewNode<'_>) -> Result<Arc<dyn Inode>> {
         Err(Errno::EPERM)
     }
 
-    fn readdir(&self, _: u64, _: &mut dyn FnMut(DirEntry<'_>) -> bool) -> Result<()> {
+    fn readdir(&self, pos: u64, emit: &mut dyn FnMut(DirEntry<'_>) -> bool) -> Result<()> {
+        if self.debugs && pos == 0 {
+            emit(DirEntry {
+                ino: lkdtm::INO,
+                file_type: FileType::Directory,
+                name: lkdtm::NAME,
+                next: 1,
+            });
+        }
         Ok(())
     }
 }
