@@ -14,7 +14,7 @@ use spin::Mutex;
 use crate::dentry::Dentry;
 use crate::hold::Hold;
 use crate::mount::Mount;
-use crate::Path;
+use crate::{Errno, Path, Result};
 
 /// How a mount takes part, as `MS_SHARED` and the others set it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -350,6 +350,27 @@ pub(crate) fn copy_tree(
         }
     }
     copies
+}
+
+/// `EPERM` if a copy of the part of `mount` under `root` that skips the
+/// unbindable mounts would show what one of them covers and must go on
+/// covering.
+pub(crate) fn may_skip_unbindable(mount: &Arc<Mount>, root: &Arc<Dentry>) -> Result<()> {
+    let mut left = alloc::vec![mount.clone()];
+    while let Some(of) = left.pop() {
+        for child in of.children() {
+            let at = child.mountpoint().expect("a child has a place");
+            if Arc::ptr_eq(&of, mount) && !at.dentry.is_within(root) {
+                continue;
+            }
+            match is_unbindable(&child) {
+                true if child.is_locked() => return Err(Errno::EPERM),
+                true => {}
+                false => left.push(child),
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The mounts that go with `doomed`, the tree an unmount takes away: what
