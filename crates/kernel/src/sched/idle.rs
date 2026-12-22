@@ -14,6 +14,7 @@ use core::{
 use super::{on_kick, policy, pressure, schedule, steal, IDLE};
 use crate::{
     arch::{Arch, Cpu, CurrentArch},
+    mm::tlb,
     percpu::{self, PerCpu},
     time,
 };
@@ -138,6 +139,9 @@ pub fn idle() -> ! {
         if find_work(cpu) {
             schedule();
         } else {
+            // Only now, as a short wait for work is no reason to load a root
+            // twice. An interrupt that came since is taken by the halt.
+            tlb::rest();
             cpu.idle.halt();
         }
     }
