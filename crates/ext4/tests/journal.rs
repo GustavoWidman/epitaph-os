@@ -2,6 +2,7 @@
 //! writer (debugfs) puts in the log, replayed here and compared with
 //! e2fsck's replay, and logs damaged on purpose.
 
+mod common;
 mod rw;
 
 use std::cell::RefCell;
@@ -111,25 +112,149 @@ fn replays_a_log_on_a_64bit_filesystem_without_csum() {
     check_crafted(&crafted(image, ""));
 }
 
-#[test]
-fn a_damaged_transaction_ends_the_replay() {
+/// The blocks of the log that [`crafted`] writes, by place in the journal.
+/// The second transaction only revokes.
+const FIRST_COPY: usize = 2;
+const REVOKE: usize = 5;
+const SECOND_COMMIT: usize = 6;
+const LAST_DESCRIPTOR: usize = 10;
+const LAST_COPY: usize = 11;
+const LAST_COMMIT: usize = 12;
+/// Where a commit block keeps its time.
+const COMMIT_SEC: usize = 48;
+
+/// A checksummed log of [`crafted`] and the image offsets of its blocks.
+fn checksummed() -> (Vec<u8>, Vec<usize>) {
     let logged = crafted(ext4_image(16 * MIB, &[]), "-c");
-    let log = rw::journal_blocks(&logged);
-    // Log block 1 is the first descriptor; damage the copy it tags, so
-    // the checksum of the tag fails, and with it the first transaction.
-    let mut damaged = logged.clone();
-    let copy = log[2] as usize * BS;
-    damaged[copy + 100] ^= 0xFF;
-    let here = replay_here(&damaged);
-    let there = e2fsck_replay(&damaged);
+    let log: Vec<usize> = rw::journal_blocks(&logged)
+        .into_iter()
+        .map(|block| block as usize * BS)
+        .collect();
+    let kind = |at: usize| common::le32(&logged, log[at] + 4).swap_bytes();
+    let kinds = [1, REVOKE, SECOND_COMMIT, LAST_DESCRIPTOR, LAST_COMMIT].map(kind);
+    assert_eq!(kinds, [1, 5, 2, 1, 2], "another log than expected");
+    (logged, log)
+}
+
+/// `image` does not mount for the damage in block `block` of the journal,
+/// and stays as it is.
+#[track_caller]
+fn assert_refused(image: Vec<u8>, block: usize) {
+    let dev = Mem::new(image.clone());
+    let mounted = Filesystem::mount(dev.clone(), rw::at(1_800_000_000)).map(drop);
+    assert_eq!(mounted, Err(Error::Checksum("journal block")));
+    assert!(dev.bytes() == image, "the mount changed the image");
+    let fs = Filesystem::open(dev, Options { read_only: true }).unwrap();
+    assert_eq!(fs.damaged_journal_block(), Ok(Some(block as u32)));
+}
+
+/// `image` mounts, with the blocks that e2fsck replays from its log. They
+/// are those of the transactions but the last if `without_last`.
+#[track_caller]
+fn assert_replayed(image: &[u8], without_last: bool) {
+    let here = replay_here(image);
+    let there = e2fsck_replay(image);
     assert_clean(&here);
     for &n in &TARGETS {
-        assert_eq!(
-            block(&here, n),
-            block(&there, n),
-            "block {n} differs from e2fsck's replay"
-        );
+        assert!(block(&here, n) == block(&there, n), "block {n} differs");
     }
+    assert_eq!(block(&here, TARGETS[0]), &pattern(1, BS)[..]);
+    let last = match without_last {
+        true => block(image, TARGETS[3]).to_vec(),
+        false => pattern(3, BS),
+    };
+    assert_eq!(block(&here, TARGETS[3]), &last[..]);
+}
+
+#[test]
+fn a_damaged_copy_of_a_committed_transaction_fails_the_mount() {
+    let (logged, log) = checksummed();
+    for copy in [FIRST_COPY, LAST_COPY] {
+        let mut damaged = logged.clone();
+        damaged[log[copy] + 100] ^= 0xFF;
+        assert_refused(damaged, copy);
+    }
+}
+
+/// A copy that a later transaction revokes is not written, so it does not
+/// matter.
+#[test]
+fn a_damaged_copy_that_is_revoked_is_skipped() {
+    let (mut logged, log) = checksummed();
+    logged[log[FIRST_COPY + 1] + 100] ^= 0xFF;
+    assert_replayed(&logged, false);
+}
+
+#[test]
+fn a_damaged_descriptor_or_revoke_block_fails_the_mount() {
+    let (logged, log) = checksummed();
+    for block in [REVOKE, LAST_DESCRIPTOR] {
+        let mut damaged = logged.clone();
+        damaged[log[block] + 3000] ^= 0xFF;
+        assert_refused(damaged, block);
+    }
+}
+
+/// What a power cut leaves: the last commit block is not there, and the
+/// blocks before it are, or are torn.
+#[test]
+fn a_transaction_without_a_commit_block_ends_the_log() {
+    let (mut logged, log) = checksummed();
+    logged[log[LAST_COMMIT]..][..BS].fill(0);
+    assert_replayed(&logged, true);
+    for block in [LAST_COPY, LAST_DESCRIPTOR] {
+        let mut torn = logged.clone();
+        torn[log[block] + 2048..][..2048].fill(0xEE);
+        assert_replayed(&torn, true);
+    }
+
+    // The same with a revoke block.
+    let (mut torn, log) = checksummed();
+    torn[log[REVOKE] + 2048..][..2048].fill(0xEE);
+    torn[log[SECOND_COMMIT]..][..BS].fill(0);
+    let here = replay_here(&torn);
+    let there = e2fsck_replay(&torn);
+    for &n in &TARGETS {
+        assert!(block(&here, n) == block(&there, n), "block {n} differs");
+    }
+    assert_eq!(block(&here, TARGETS[1]), &pattern(1, 2 * BS)[BS..]);
+}
+
+/// A wrong checksum in a transaction older than the one before it is left
+/// from an earlier use of the log.
+#[test]
+fn a_stale_transaction_ends_the_log() {
+    let (mut logged, log) = checksummed();
+    logged[log[LAST_COMMIT] + COMMIT_SEC..][..8].fill(0);
+    assert_replayed(&logged, true);
+    logged[log[LAST_DESCRIPTOR] + 3000] ^= 0xFF;
+    assert_replayed(&logged, true);
+}
+
+#[test]
+fn a_damaged_commit_block_fails_the_mount() {
+    let (mut logged, log) = checksummed();
+    logged[log[LAST_COMMIT] + COMMIT_SEC + 11] ^= 0xFF;
+    assert_refused(logged.clone(), LAST_COMMIT);
+
+    // One that may be on the disk before what it commits says nothing.
+    let sb = log[0];
+    logged[sb + 0x2B] |= 4;
+    logged[sb + 0xFC..][..4].fill(0);
+    let sum = common::crc32c(!0, &logged[sb..sb + 1024]);
+    logged[sb + 0xFC..][..4].copy_from_slice(&sum.to_be_bytes());
+    assert_replayed(&logged, true);
+}
+
+/// Only the first sector of the commit block reached the disk, which holds
+/// all of it. Linux takes such a block; e2fsck 1.47.4 does not.
+#[test]
+fn a_commit_block_with_its_end_missing_counts() {
+    let (mut logged, log) = checksummed();
+    logged[log[LAST_COMMIT] + 512..][..BS - 512].fill(0xEE);
+    let here = replay_here(&logged);
+    assert_clean(&here);
+    assert_eq!(block(&here, TARGETS[3]), &pattern(3, BS)[..]);
 }
 
 #[test]
