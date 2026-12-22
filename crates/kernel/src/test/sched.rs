@@ -383,14 +383,19 @@ fn sleep() -> TestResult {
 /// be done.
 fn late_look() -> TestResult {
     let limit = Duration::from_millis(2);
-    let mut is_done = false;
-    let is_seen = device::poll(limit, || {
-        let was_done = is_done;
+    let start = time::now();
+    let mut last = start;
+    // The host may stop the CPU for longer than the limit before the first
+    // look, which is the last one then.
+    device::poll(limit, || {
+        last = time::now();
         sched::sleep(2 * limit);
-        is_done = true;
-        was_done
+        false
     });
-    check(is_seen, "no look after the limit")
+    check(
+        last.saturating_duration_since(start) > limit,
+        "no look after the limit",
+    )
 }
 
 fn yield_order() -> TestResult {
