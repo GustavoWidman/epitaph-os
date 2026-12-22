@@ -489,8 +489,11 @@ impl Whence {
 }
 
 enum Io {
-    /// `O_PATH`: the description only names a location.
-    Path,
+    /// `O_PATH`: the description only names a location, and may keep what
+    /// that is in.
+    Path {
+        _with: Option<Arc<dyn Any + Send + Sync>>,
+    },
     /// Data and directory entries come from the inode of the path.
     Inode(AccessMode),
     Ops(AccessMode, Arc<dyn FileOps>),
@@ -499,7 +502,7 @@ enum Io {
 impl Io {
     fn access(&self) -> Option<AccessMode> {
         match *self {
-            Io::Path => None,
+            Io::Path { .. } => None,
             Io::Inode(access) | Io::Ops(access, _) => Some(access),
         }
     }
@@ -651,7 +654,7 @@ impl OpenFile {
     }
 
     pub(crate) fn open_path(path: Path, flags: OpenFlags) -> OpenFile {
-        OpenFile::new(Some(path), Io::Path, flags)
+        OpenFile::new(Some(path), Io::Path { _with: None }, flags)
     }
 
     pub(crate) fn open_inode(path: Path, access: AccessMode, flags: OpenFlags) -> Result<OpenFile> {
@@ -702,9 +705,8 @@ impl OpenFile {
     /// A description of `path` that only names it, and that keeps `with`
     /// for as long as it is there.
     pub fn naming(path: Path, with: Arc<dyn Any + Send + Sync>) -> Arc<OpenFile> {
-        let file = OpenFile::open_path(path, OpenFlags::O_PATH);
-        *file.attachment.lock() = Some(with);
-        Arc::new(file)
+        let io = Io::Path { _with: Some(with) };
+        Arc::new(OpenFile::new(Some(path), io, OpenFlags::O_PATH))
     }
 
     /// A description with no name, such as either end of a `pipe`.
@@ -916,7 +918,7 @@ impl OpenFile {
     }
 
     pub fn is_path_only(&self) -> bool {
-        matches!(self.io, Io::Path)
+        matches!(self.io, Io::Path { .. })
     }
 
     /// The `F_GETFL` flags: the access mode and the status flags.
@@ -1031,7 +1033,7 @@ impl OpenFile {
 
     pub fn read(&self, buf: &mut [u8]) -> Result<usize> {
         match &self.io {
-            Io::Path => Err(Errno::EBADF),
+            Io::Path { .. } => Err(Errno::EBADF),
             Io::Inode(access) | Io::Ops(access, _) if !access.readable() => Err(Errno::EBADF),
             // The offset is held across the read, so that no two reads that
             // share a description get the same bytes.
@@ -1110,7 +1112,7 @@ impl OpenFile {
     /// Whether the file is read and written at offsets, not as a stream.
     pub fn has_offsets(&self) -> bool {
         match &self.io {
-            Io::Path => false,
+            Io::Path { .. } => false,
             Io::Inode(_) => true,
             Io::Ops(_, ops) => ops.size().is_some(),
         }
@@ -1160,7 +1162,7 @@ impl OpenFile {
     /// `RWF_NOWAIT` does.
     pub fn may_not_wait(&self) -> bool {
         match &self.io {
-            Io::Path => false,
+            Io::Path { .. } => false,
             Io::Inode(_) => true,
             Io::Ops(_, ops) => ops.poll_head().is_some() || ops.is_endless(),
         }
@@ -1170,7 +1172,7 @@ impl OpenFile {
     /// waits for somebody to write more.
     pub fn reads_whole(&self) -> bool {
         match &self.io {
-            Io::Path => false,
+            Io::Path { .. } => false,
             Io::Inode(_) => true,
             Io::Ops(_, ops) => ops.size().is_some() || ops.is_endless(),
         }
@@ -1184,7 +1186,7 @@ impl OpenFile {
     /// description's own: whether it appends, and how durable it is.
     pub fn write_as(&self, flags: OpenFlags, buf: &[u8]) -> Result<usize> {
         match &self.io {
-            Io::Path => Err(Errno::EBADF),
+            Io::Path { .. } => Err(Errno::EBADF),
             Io::Inode(access) | Io::Ops(access, _) if !access.writable() => Err(Errno::EBADF),
             Io::Inode(_) => {
                 let inode = self.data_inode()?;
@@ -1393,7 +1395,7 @@ impl OpenFile {
 
     fn positional(&self, offset: i64, allowed: fn(AccessMode) -> bool) -> Result<&Arc<dyn Inode>> {
         match &self.io {
-            Io::Path => Err(Errno::EBADF),
+            Io::Path { .. } => Err(Errno::EBADF),
             Io::Inode(access) | Io::Ops(access, _) if !allowed(*access) => Err(Errno::EBADF),
             Io::Ops(..) => Err(Errno::ESPIPE),
             Io::Inode(_) if offset < 0 => Err(Errno::EINVAL),
@@ -1432,7 +1434,7 @@ impl OpenFile {
     /// `lseek`. Directories accept the offsets `getdents64` reported.
     pub fn seek(&self, offset: i64, whence: Whence) -> Result<u64> {
         let size = match &self.io {
-            Io::Path => return Err(Errno::EBADF),
+            Io::Path { .. } => return Err(Errno::EBADF),
             Io::Ops(_, ops) if ops.seeks_addresses() => return self.seek_address(offset, whence),
             Io::Ops(_, ops) => match ops.size() {
                 Some(size) => size as i64,
@@ -1481,7 +1483,7 @@ impl OpenFile {
     /// `getdents64`: fills `buf` with `linux_dirent64` records, `.` and `..`
     /// first, and returns the bytes written, 0 at the end.
     pub fn getdents64(&self, buf: &mut [u8]) -> Result<usize> {
-        if let Io::Path = self.io {
+        if let Io::Path { .. } = self.io {
             return Err(Errno::EBADF);
         }
         let path = self.path.as_ref().ok_or(Errno::ENOTDIR)?;
@@ -1535,7 +1537,7 @@ impl OpenFile {
     /// `ftruncate`: only for a regular file open for writing.
     pub fn truncate(&self, size: i64) -> Result<()> {
         match &self.io {
-            Io::Path => Err(Errno::EBADF),
+            Io::Path { .. } => Err(Errno::EBADF),
             Io::Ops(_, ops) if !ops.allows_truncate() => Err(Errno::EINVAL),
             Io::Inode(access) | Io::Ops(access, _) if access.writable() => {
                 let path = self.path.as_ref().ok_or(Errno::EBADF)?;
@@ -1553,7 +1555,7 @@ impl OpenFile {
 
     pub fn ioctl(&self, cmd: u32, arg: u64) -> Result<u64> {
         match &self.io {
-            Io::Path => Err(Errno::EBADF),
+            Io::Path { .. } => Err(Errno::EBADF),
             Io::Inode(_) => Err(Errno::ENOTTY),
             Io::Ops(_, ops) => ops.ioctl(self, cmd, arg),
         }
@@ -1561,7 +1563,7 @@ impl OpenFile {
 
     pub fn poll(&self) -> PollEvents {
         match &self.io {
-            Io::Path => PollEvents::NVAL,
+            Io::Path { .. } => PollEvents::NVAL,
             Io::Inode(_) => {
                 PollEvents::IN | PollEvents::OUT | PollEvents::RDNORM | PollEvents::WRNORM
             }
