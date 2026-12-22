@@ -2,7 +2,7 @@
 
 use unit::config::EmergencyAction;
 use unit::manager::Request;
-use unit::systemctl::{self, lacks, now, reloads, Call};
+use unit::systemctl::{self, compat, lacks, now, reloads, Call, Compat};
 
 fn words(line: &str) -> Vec<String> {
     line.split_whitespace().map(str::to_string).collect()
@@ -170,4 +170,53 @@ fn the_units_of_containers_are_listed_by_systemds_client() {
     for line in ["-r list-units", "list-units --recursive", "-ar"] {
         assert!(lacks(&words(line)), "{line}");
     }
+}
+
+#[test]
+fn halt_poweroff_and_reboot_have_their_own_options() {
+    let read = |line: &str| {
+        let mut words = words(line);
+        let name = words.remove(0);
+        compat(&name, &words)
+    };
+    let asked = |verb| Compat {
+        verb,
+        ..Compat::default()
+    };
+    assert_eq!(read("reboot"), Ok(asked("reboot")));
+    assert_eq!(read("halt -p"), Ok(asked("poweroff")));
+    assert_eq!(read("halt --reboot"), Ok(asked("reboot")));
+    // As the reboot it is: `-p` is only what `halt` is turned into.
+    assert_eq!(read("reboot -p"), Ok(asked("reboot")));
+    assert_eq!(read("poweroff --no-wall -d -i -h"), Ok(asked("poweroff")));
+    // One `-f` already goes without the manager, and `-n` without a sync.
+    assert_eq!(
+        read("reboot -fn"),
+        Ok(Compat {
+            force: true,
+            no_sync: true,
+            ..asked("reboot")
+        })
+    );
+    assert_eq!(
+        read("poweroff --wtmp-only"),
+        Ok(Compat {
+            wtmp_only: true,
+            ..asked("poweroff")
+        })
+    );
+    assert_eq!(
+        read("reboot now"),
+        Ok(Compat {
+            parameter: Some("now".to_string()),
+            ..asked("reboot")
+        })
+    );
+    for line in ["reboot now please", "poweroff now", "halt 0"] {
+        assert_eq!(read(line), Err("Too many arguments.".to_string()), "{line}");
+    }
+    assert_eq!(
+        read("reboot -z"),
+        Err("unrecognized option '-z'".to_string())
+    );
 }

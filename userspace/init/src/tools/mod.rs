@@ -16,7 +16,7 @@ pub type Tool = fn(&str, &[String]) -> i32;
 pub fn find(name: &str) -> Option<Tool> {
     Some(match name {
         "systemctl" | "journalctl" => ask,
-        "poweroff" | "reboot" | "halt" => systemctl,
+        "poweroff" | "reboot" | "halt" => power,
         "systemd-notify" => notify::run,
         "systemd-tmpfiles" => tmpfiles::run,
         _ => return None,
@@ -70,7 +70,7 @@ fn ask(name: &str, arguments: &[String]) -> i32 {
     }
     if name == "systemctl" {
         if let Some(action) = unit::systemctl::immediate(arguments) {
-            return end(action);
+            return end(action, false);
         }
         if let Some(status) = systemd(arguments) {
             return status;
@@ -82,25 +82,30 @@ fn ask(name: &str, arguments: &[String]) -> i32 {
     send(name, &request)
 }
 
-/// Ends the system at once: what is in memory is written out, and nothing is
-/// stopped or unmounted.
-fn end(action: EmergencyAction) -> i32 {
+/// Ends the system at once: what is in memory is written out, unless that is
+/// not to be, and nothing is stopped or unmounted.
+fn end(action: EmergencyAction, no_sync: bool) -> i32 {
     if sys::ids().0 != 0 {
         eprintln!("systemctl: Need to be root.");
         return 1;
     }
-    let command = match action {
-        EmergencyAction::RebootForce => libc::RB_AUTOBOOT,
-        EmergencyAction::HaltForce => libc::RB_HALT_SYSTEM,
-        _ => libc::RB_POWER_OFF,
-    };
-    // SAFETY: neither call takes pointers. The kernel does not return from
-    // the last one unless it cannot do what it is asked.
+    // SAFETY: neither call takes pointers. The kernel does not return from a
+    // shutdown unless it cannot do what it is asked.
     unsafe {
-        libc::sync();
+        if !no_sync {
+            libc::sync();
+        }
         // Ctrl-Alt-Del is the kernel's once the manager may not hear of it.
         libc::reboot(libc::RB_ENABLE_CAD);
-        libc::reboot(command);
+        match action {
+            EmergencyAction::RebootForce => sys::restart(),
+            EmergencyAction::HaltForce => {
+                libc::reboot(libc::RB_HALT_SYSTEM);
+            }
+            _ => {
+                libc::reboot(libc::RB_POWER_OFF);
+            }
+        }
     }
     let problem = std::io::Error::last_os_error();
     eprintln!("systemctl: cannot end the system: {problem}");
@@ -167,10 +172,46 @@ fn systemd(arguments: &[String]) -> Option<i32> {
     Some(job.map_or(0, ask))
 }
 
-/// `poweroff` is `systemctl poweroff`.
-fn systemctl(name: &str, arguments: &[String]) -> i32 {
-    let arguments: Vec<String> = std::iter::once(name.to_string())
-        .chain(arguments.iter().cloned())
-        .collect();
-    ask("systemctl", &arguments)
+/// `poweroff` is `systemctl poweroff`, with options of its own.
+fn power(name: &str, arguments: &[String]) -> i32 {
+    if arguments.iter().any(|argument| argument == "--help") {
+        return ask("systemctl", &["--help".into()]);
+    }
+    let asked = match unit::systemctl::compat(name, arguments) {
+        Ok(asked) => asked,
+        Err(problem) => {
+            eprintln!("{name}: {problem}");
+            return 1;
+        }
+    };
+    if asked.wtmp_only {
+        return 0;
+    }
+    if asked.verb == "reboot" {
+        leave_parameter(name, asked.parameter.as_deref());
+    }
+    if asked.force {
+        let action = match asked.verb {
+            "halt" => EmergencyAction::HaltForce,
+            "poweroff" => EmergencyAction::PoweroffForce,
+            _ => EmergencyAction::RebootForce,
+        };
+        return end(action, asked.no_sync);
+    }
+    ask("systemctl", &[asked.verb.to_string()])
+}
+
+/// Leaves the word for the kernel, or takes away what an earlier `reboot` that
+/// came to nothing left.
+fn leave_parameter(name: &str, parameter: Option<&str>) {
+    let done = match parameter {
+        Some(parameter) => std::fs::write(sys::REBOOT_PARAMETER, format!("{parameter}\n")),
+        None => match std::fs::remove_file(sys::REBOOT_PARAMETER) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            done => done,
+        },
+    };
+    if let (Err(error), Some(_)) = (done, parameter) {
+        eprintln!("{name}: cannot leave the reboot argument: {error}");
+    }
 }
