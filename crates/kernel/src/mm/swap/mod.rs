@@ -444,9 +444,6 @@ pub fn read(entry: Entry) -> Result<(), Fault> {
     let Some(area) = area(entry.area()) else {
         return Ok(());
     };
-    if !memory::may_grow() {
-        return Err(Fault::OutOfMemory);
-    }
     let first = loop {
         match frame::alloc_frame(Purpose::Program) {
             Some(frame) => break frame,

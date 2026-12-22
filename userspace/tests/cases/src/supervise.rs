@@ -92,6 +92,14 @@ pub fn pidfd_open(pid: sys::Pid, flags: u64) -> Result<i32, i32> {
     call(Sys::pidfd_open, [pid as u64, flags]).map(|fd| fd as i32)
 }
 
+/// Whether `child`, which nobody waited for, still runs.
+pub fn alive(child: sys::Pid) -> bool {
+    let fd = must(pidfd_open(child, 0), "pidfd_open");
+    let ended = poll(fd, POLLIN, Duration::ZERO) != 0;
+    close(fd);
+    !ended
+}
+
 /// Sends `signal` through a pidfd, as `kill` would.
 pub fn pidfd_kill(pidfd: i32, signal: c_int) -> Result<u64, i32> {
     call(Sys::pidfd_send_signal, [pidfd as u64, signal as u64, 0, 0])

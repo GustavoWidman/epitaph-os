@@ -22,13 +22,14 @@ use std::time::{Duration, Instant};
 
 use cases::bench::report;
 use cases::corefile::{self, CoreFile};
-use cases::groups::{spawn_in, Group};
+use cases::groups::{self, spawn_in, Group};
 use cases::kernel_log::KernelLog;
 use cases::memory::{
-    self, check, fault, Region, MAP_ANONYMOUS, MAP_PRIVATE, PAGE, PROT_READ, PROT_RW, SIGBUS,
+    self, check, fault, Region, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, PAGE, PROT_READ, PROT_RW,
+    SIGBUS,
 };
 use cases::raw::{at, call, text, Sys};
-use cases::supervise::{close, end_with_parent, shared, until, PATIENCE};
+use cases::supervise::{alive, close, end_with_parent, shared, until, PATIENCE};
 use cases::turns::is_epitaph;
 use cases::{cpu, fail, sys};
 
@@ -39,6 +40,8 @@ const MADV_DONTFORK: c_int = 10;
 const MADV_DONTDUMP: c_int = 16;
 const MADV_COLD: c_int = 20;
 const MADV_PAGEOUT: c_int = 21;
+/// For `posix_fadvise`: that its pages in memory may go.
+const DONTNEED: u64 = 4;
 const MAP_DROPPABLE: c_int = 0x08;
 const MAP_FIXED: c_int = 0x10;
 const MREMAP_MAYMOVE: u64 = 1;
@@ -126,6 +129,7 @@ fn run(case: &str, disk: &str, seed: u64, steps: Option<usize>) {
         "small" => small(disk),
         "reach" => reach(disk),
         "limited" => limited(disk),
+        "full" => full(disk),
         "on_loop" => on_loop(disk),
         "failing" => failing(disk),
         "claim" => claim(disk),
@@ -2636,6 +2640,101 @@ fn limited(disk: &str) {
         ));
     }
     drop((stuck, needy));
+    area.off();
+}
+
+/// A process whose group has both its memory and its swap in use, with nobody
+/// left to end, needs its pages back from swap or from a file. It gets no
+/// signal and goes on once there is room.
+///
+/// The pages have to be out of memory by then, or the faults take no more of
+/// it. Linux keeps a page that it wrote to swap until it looks for some to
+/// free, and does not look at private memory in a group that has all its swap.
+/// So the group may have more swap until the pages are gone.
+///
+/// A CPU of Linux has up to 64 pages that count as the group's already and go
+/// to a fault past the limit, also ones that it took back after the limit was
+/// set. So some of the pages may come there, but not all.
+fn full(disk: &str) {
+    const FILE: &str = "/swap-full";
+    const PAGES: usize = 2 * MIB / PAGE;
+    let area = Area::on(disk, 0);
+    fs::write(FILE, vec![1; PAGES * PAGE]).unwrap_or_else(|err| fail(format!("{FILE}: {err}")));
+    let file = File::open(FILE).unwrap_or_else(|err| fail(format!("{FILE}: {err}")));
+    let _ = file.sync_all();
+    for of_file in [false, true] {
+        let whose = if of_file { "a file" } else { "swap" };
+        let group = Group::new("full", "+memory");
+        group.set("memory.max", 16 * MIB);
+        group.set("memory.swap.max", 4 * MIB);
+        let [step, got] = shared::<2>();
+        let child = spawn_in(&group, || {
+            end_with_parent();
+            groups::adjust(-1000);
+            let rest = groups::memfd();
+            let mapped = Region::map(PAGES, PROT_READ, MAP_SHARED, file.as_raw_fd());
+            let mapped = mapped.unwrap_or_else(|errno| fail(format!("mmap failed with {errno}")));
+            let region = private(PAGES);
+            fill(&region, 0..PAGES, 99);
+            let _ = region.advise(0..PAGES, MADV_PAGEOUT);
+            let in_memory = |region: &Region| {
+                let resident = region.resident();
+                let resident =
+                    resident.unwrap_or_else(|errno| fail(format!("mincore failed with {errno}")));
+                resident.contains(&true)
+            };
+            until("the pages of swap and of the file out of memory", || {
+                let _ = call(Sys::fadvise64, [file.as_raw_fd() as u64, 0, 0, DONTNEED]);
+                let _ = group.write("memory.reclaim", MIB);
+                let entries = pagemap(&region, 0..PAGES);
+                entries.iter().all(|entry| entry & SWAPPED != 0)
+                    && !in_memory(&region)
+                    && !in_memory(&mapped)
+            });
+            group.set("memory.swap.max", 0);
+            let filled = groups::fill(&rest, 32 * MIB as u64);
+            let error = filled.err().and_then(|err| err.raw_os_error());
+            check("a group that is full", error, Some(ENOMEM));
+            step.store(1, Ordering::SeqCst);
+            until("a lower limit", || step.load(Ordering::SeqCst) == 2);
+            for page in 0..PAGES {
+                match of_file {
+                    true => check("a page of the file", mapped.get(page), 1),
+                    false => expect(&region, page..page + 1, Some(99), "a page from swap"),
+                }
+                got.store(page as u64 + 1, Ordering::SeqCst);
+            }
+            step.store(3, Ordering::SeqCst);
+            0
+        });
+        until("a full group", || {
+            step.load(Ordering::SeqCst) != 0 || !alive(child)
+        });
+        group.set("memory.max", 8 * MIB);
+        step.store(2, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(200));
+        if !alive(child) {
+            let status = sys::wait(child);
+            fail(format!(
+                "a process that needed pages of {whose} ended with {status:#x}"
+            ));
+        }
+        check(
+            &format!("the pages of {whose} past the limit"),
+            step.load(Ordering::SeqCst),
+            2,
+        );
+        if is_epitaph() {
+            check("pages past the limit", got.load(Ordering::SeqCst), 0);
+        }
+        group.set("memory.max", 64 * MIB);
+        check(
+            &format!("a process with room for the pages of {whose}"),
+            sys::exit_code(sys::wait(child)),
+            Some(0),
+        );
+    }
+    let _ = fs::remove_file(FILE);
     area.off();
 }
 

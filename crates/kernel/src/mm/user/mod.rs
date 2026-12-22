@@ -44,7 +44,7 @@ use super::{
     tlb::{self, Batch, Root, Scope},
     PhysAddr, VirtAddr, PAGE_SIZE, USER_END,
 };
-use crate::sched;
+use crate::{cgroup::memory, sched};
 
 /// The lowest address a mapping may take, Linux's default `mmap_min_addr`.
 pub const MMAP_MIN: u64 = 0x1_0000;
@@ -149,6 +149,10 @@ impl Missing {
     /// Reads the page in, or readies it for stores, sleeping if it must.
     /// Never called under a lock.
     pub fn resolve(&self) -> Result<(), Fault> {
+        let brings_pages = matches!(self.need, Need::Read(_) | Need::Next(_));
+        if brings_pages && !memory::may_grow() {
+            return Err(Fault::OutOfMemory);
+        }
         let (object, index) = match &self.from {
             From::Object(object, index) => (object, *index),
             // Without a record of which pages were in use when they went,

@@ -148,7 +148,7 @@ impl Region {
     /// Which pages `mincore` finds in memory.
     pub fn resident(&self) -> Result<Vec<bool>, i32> {
         // Not on the heap, which could grow into a hole of the region.
-        let mut vector = [0u8; 64];
+        let mut vector = [0u8; 512];
         let vector = &mut vector[..self.pages];
         // SAFETY: the vector has a byte for each page.
         done(unsafe { mincore(self.at.cast(), self.pages * PAGE, vector.as_mut_ptr()) })?;
