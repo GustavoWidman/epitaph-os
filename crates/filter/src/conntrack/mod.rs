@@ -13,6 +13,7 @@ use core::{
 };
 
 use net::{
+    ip::Datagram,
     wire::{icmp, ipv4, ipv6, protocol, tcp::Header},
     Instant,
 };
@@ -542,6 +543,17 @@ impl Space {
             reply,
             template: None,
         })
+    }
+
+    /// Whether rules gave a packet that left the addresses or ports it has.
+    pub fn hides(&self, datagram: &Datagram, now: Instant) -> bool {
+        let upper = datagram.upper_front();
+        let tuple = Tuple::read(datagram.src, datagram.dst, datagram.protocol, upper);
+        let answered = tuple.and_then(|tuple| {
+            let (conn, reply) = self.find(&tuple.invert()?, Zone::default(), now)?;
+            Some(conn.tuple(!reply) != &tuple)
+        });
+        answered.unwrap_or(false)
     }
 
     /// Puts the connection of a packet in the table, once the packet is past

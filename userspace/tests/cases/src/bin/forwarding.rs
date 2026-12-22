@@ -2,7 +2,8 @@
 //! is told to, and tells a sender why a packet goes no further: its time is
 //! up, it is too big, nothing leads there, another router is nearer. It sends
 //! no more such errors than its limits allow, checks where packets come from,
-//! and passes the super-segments of TCP on to a link that takes smaller ones.
+//! also those to a group, lets a sender hear of a host that is not there when
+//! it sends by the router's address, and passes the super-segments of TCP on to a link that takes smaller ones.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -14,6 +15,7 @@ use cases::net::{
     get_int, set_int, socket_of, AF_INET, AF_INET6, IPPROTO_IP, IPPROTO_IPV6, IP_TTL, SOCK_RAW,
 };
 use cases::networks::*;
+use cases::nftables::{masquerade, out_by, Batch, ACCEPT, POSTROUTING};
 
 const IPPROTO_ICMP: i32 = 1;
 const IPPROTO_ICMPV6: i32 = 58;
@@ -312,9 +314,33 @@ fn nobody() {
         send(&datagrams(&net.client, client, 0), nobody, 10);
         (heard, nobody, error(kind, code, 0, router))
     });
+    let hidden = hidden();
     for (heard, nobody, want) in asked {
         expect(hear(&heard, nobody), Some(want), "a host that is not there");
     }
+    let (_net, heard) = hidden;
+    let want = Some(error(3, 1, 0, "10.2.0.1"));
+    expect(
+        hear(&heard, "10.2.0.99"),
+        want,
+        "one asked by a hidden sender",
+    );
+}
+
+/// A client that the router gives its own address asks for a host that is not
+/// there.
+fn hidden() -> (Network, UdpSocket) {
+    let net = Network::new().forwarding().talkative();
+    Batch::new()
+        .table()
+        .base("after", ("nat", POSTROUTING, 100), ACCEPT)
+        .rule("after", &[out_by("far"), masquerade()])
+        .load(&net.router);
+    let heard = listener(&net.client, false);
+    let long = Some(Duration::from_secs(6));
+    must(heard.set_read_timeout(long), "a timeout");
+    send(&datagrams(&net.client, "10.1.0.2", 0), "10.2.0.99", 10);
+    (net, heard)
 }
 
 /// What is too big for the next link is cut, or its sender is told.
