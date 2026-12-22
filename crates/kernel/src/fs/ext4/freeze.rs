@@ -13,7 +13,7 @@ use super::{report, Node, Shared};
 use crate::{
     percpu::{self, MAX_CPUS},
     sched::{self, WaitQueue},
-    sync::{Mutex, MutexGuard, SpinLock},
+    sync::{Mutex, MutexGuard},
 };
 
 /// Whether a filesystem takes changes, and who makes one.
@@ -29,9 +29,6 @@ pub(super) struct Freezing {
     thawed: WaitQueue,
     /// Everything is on the disk, which gets no writes.
     frozen: AtomicBool,
-    /// The filesystem itself, from the last unmount until the next mount if
-    /// it was frozen meanwhile.
-    kept: SpinLock<Option<Arc<Shared>>>,
 }
 
 /// Where changes are counted and held off.
@@ -113,7 +110,6 @@ impl Freezing {
             inner: Gate::new(),
             thawed: WaitQueue::new(),
             frozen: AtomicBool::new(false),
-            kept: SpinLock::new(None),
         }
     }
 
@@ -224,21 +220,5 @@ impl Shared {
         }
         self.freezing.end();
         Ok(())
-    }
-
-    /// Keeps a frozen filesystem past its last unmount, for whoever mounts
-    /// the device again to thaw. Returns whether it is one.
-    pub(super) fn outlives_mounts(self: &Arc<Self>) -> bool {
-        let frozen = self.freezing.is_frozen();
-        if frozen {
-            *self.freezing.kept.lock() = Some(self.clone());
-        }
-        frozen
-    }
-
-    /// The filesystem is mounted again.
-    pub(super) fn is_mounted_again(&self) {
-        let kept = self.freezing.kept.lock().take();
-        drop(kept);
     }
 }
