@@ -26,8 +26,7 @@ pub fn kcmp(first: Pid, second: Pid, kind: u32, fd1: u64, fd2: u64) -> Result {
     let tasks = [find_thread(None, first)?.1, find_thread(None, second)?.1];
     for task in &tasks {
         let thread = task.user().ok_or(Errno::ESRCH)?;
-        let allowed = thread.process().check_inspect();
-        allowed.map_err(|_| Errno::EPERM)?;
+        thread.process().check_named()?;
     }
     let identity = |index: usize, fd: u64| -> Result<usize> {
         let thread = tasks[index].user().ok_or(Errno::ESRCH)?;

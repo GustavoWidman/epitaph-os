@@ -421,4 +421,15 @@ impl Process {
             Err(Errno::EACCES)
         }
     }
+
+    /// [`Process::check_inspect`] for a call that names the process, which
+    /// goes by the caller's real ids as `ptrace` does. `EPERM` if it may not.
+    pub fn check_named(&self) -> Result<(), Errno> {
+        let is_own = current().process().pid() == self.pid();
+        let allowed = || cred().may_trace(&self.cred(), self.guard().as_ref());
+        match is_own || allowed() {
+            true => Ok(()),
+            false => Err(Errno::EPERM),
+        }
+    }
 }

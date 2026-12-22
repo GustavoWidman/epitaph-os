@@ -97,9 +97,7 @@ pub fn setns(fd: i32, kinds: u64) -> Result {
         }
         let target = pidfd.target();
         let process = target.process()?;
-        if process.check_inspect().is_err() {
-            return Err(Errno::EPERM);
-        }
+        process.check_named()?;
         let task = target.task().ok_or(Errno::ESRCH)?;
         let thread = task.user().ok_or(Errno::ESRCH)?;
         let namespaces = thread.live_namespaces().ok_or(Errno::ESRCH)?;
