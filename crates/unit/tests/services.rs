@@ -1062,3 +1062,22 @@ fn a_watchdog_does_not_put_off_the_end_of_a_service() {
         assert_eq!(world.state("a.service"), state, "{message}");
     }
 }
+
+#[test]
+fn a_reload_or_try_restart_leaves_a_unit_that_is_down() {
+    for (settings, reloads) in [
+        ("ExecStart=/daemon", false),
+        ("ExecStart=/daemon\nExecReload=/true", true),
+    ] {
+        let mut world = started(settings);
+        let before = world.main_pid("a.service");
+        world.request(Request::ReloadOrTryRestart, "a.service", JobMode::Replace);
+        assert_eq!(world.state("a.service"), "active (running)");
+        assert_eq!(world.main_pid("a.service") == before, reloads);
+        world.stop("a.service");
+        world.request(Request::ReloadOrTryRestart, "a.service", JobMode::Replace);
+        assert_eq!(world.last_result(), Some(JobResult::Done));
+        assert_eq!(world.state("a.service"), "inactive (dead)");
+        world.assert_idle();
+    }
+}

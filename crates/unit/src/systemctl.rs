@@ -201,6 +201,9 @@ pub fn parse(arguments: &[String]) -> Result<Call, String> {
         "reload" => jobs(Request::Reload, names()?, JobMode::Replace),
         "try-restart" | "condrestart" => jobs(Request::TryRestart, names()?, JobMode::Replace),
         "reload-or-restart" => jobs(Request::ReloadOrRestart, names()?, JobMode::Replace),
+        "try-reload-or-restart" | "reload-or-try-restart" | "force-reload" | "condreload" => {
+            jobs(Request::ReloadOrTryRestart, names()?, JobMode::Replace)
+        }
         "isolate" => jobs(Request::Start, names()?, JobMode::Isolate),
         "default" => target("default.target", JobMode::Isolate),
         "rescue" => target("rescue.target", JobMode::Isolate),

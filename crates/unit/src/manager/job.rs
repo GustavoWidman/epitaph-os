@@ -79,6 +79,8 @@ pub enum Request {
     TryRestart,
     /// Reloads a unit that can and restarts one that cannot.
     ReloadOrRestart,
+    /// Reloads or restarts a unit that is up, and leaves one that is down.
+    ReloadOrTryRestart,
 }
 
 /// How a job ended.
@@ -218,7 +220,9 @@ impl<F: Files> Manager<F> {
         // Reload-or-restart on a reloadable unit never stops it. Only
         // the start half of reload-or-start needs manual start permission.
         let manual = match (request, kind) {
-            (Request::ReloadOrRestart, JobKind::Reload) => Request::Reload,
+            (Request::ReloadOrRestart | Request::ReloadOrTryRestart, JobKind::Reload) => {
+                Request::Reload
+            }
             (Request::ReloadOrRestart, JobKind::Start) => Request::Start,
             _ => request,
         };
@@ -250,11 +254,19 @@ impl<F: Files> Manager<F> {
         let config = &self.units[unit].unit;
         let starts = matches!(
             request,
-            Request::Start | Request::Restart | Request::TryRestart | Request::ReloadOrRestart
+            Request::Start
+                | Request::Restart
+                | Request::TryRestart
+                | Request::ReloadOrRestart
+                | Request::ReloadOrTryRestart
         );
         let stops = matches!(
             request,
-            Request::Stop | Request::Restart | Request::TryRestart | Request::ReloadOrRestart
+            Request::Stop
+                | Request::Restart
+                | Request::TryRestart
+                | Request::ReloadOrRestart
+                | Request::ReloadOrTryRestart
         );
         if starts && config.refuse_manual_start || stops && config.refuse_manual_stop {
             return Err(Refusal::OnlyByDependency);
@@ -278,7 +290,9 @@ impl<F: Files> Manager<F> {
             Request::Restart => JobKind::Restart,
             Request::Reload => JobKind::Reload,
             Request::VerifyActive => JobKind::VerifyActive,
-            Request::TryRestart if active.is_down() || active == Active::Deactivating => {
+            Request::TryRestart | Request::ReloadOrTryRestart
+                if active.is_down() || active == Active::Deactivating =>
+            {
                 JobKind::Nothing
             }
             Request::TryRestart => JobKind::Restart,
@@ -289,7 +303,8 @@ impl<F: Files> Manager<F> {
                     JobKind::Start
                 }
             }
-            Request::ReloadOrRestart => JobKind::Restart,
+            Request::ReloadOrTryRestart if self.can_reload(unit) => JobKind::Reload,
+            Request::ReloadOrRestart | Request::ReloadOrTryRestart => JobKind::Restart,
         }
     }
 

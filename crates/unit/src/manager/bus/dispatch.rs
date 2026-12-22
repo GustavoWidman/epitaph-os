@@ -184,6 +184,7 @@ fn operation(client: u64, name: Name, member: &str, args: &[Value]) -> Result<Ev
         ("Reload", _) => Request::Reload,
         ("TryRestart", _) => Request::TryRestart,
         ("ReloadOrRestart", _) => Request::ReloadOrRestart,
+        ("ReloadOrTryRestart", _) => Request::ReloadOrTryRestart,
         _ => return Err(unknown()),
     };
     let [Str(mode)] = args else {
