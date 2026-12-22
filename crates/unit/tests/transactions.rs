@@ -1101,3 +1101,22 @@ fn requisite_holds_for_a_unit_that_another_one_wants() {
         world.assert_idle();
     }
 }
+
+#[test]
+fn restarting_a_unit_does_not_bring_back_what_is_being_stopped() {
+    let mut world = World::new(&[
+        ("a.service", DAEMON),
+        (
+            "b.service",
+            &service("Requires=a.service\nAfter=a.service", "/stubborn"),
+        ),
+    ]);
+    world.start("b.service");
+    world.stop("b.service");
+    assert_eq!(world.state("b.service"), "deactivating (stop-sigterm)");
+    world.request(Request::Restart, "a.service", JobMode::Replace);
+    world.pass(100.0);
+    assert_eq!(world.state("a.service"), "active (running)");
+    assert_eq!(world.state("b.service"), "failed (failed)");
+    world.assert_idle();
+}
