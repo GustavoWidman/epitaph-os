@@ -715,6 +715,16 @@ impl Filter {
 
 pub use crate::pattern::matches;
 
+/// What the options of `journalctl` change in how an entry is printed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Style {
+    /// The clocks wall times are on.
+    pub local: Rc<Zone>,
+    /// Fields of JSON however long they are.
+    pub all: bool,
+    pub no_hostname: bool,
+}
+
 /// How to print entries: the `-o` of `journalctl`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Output {
@@ -749,19 +759,23 @@ impl Output {
         all: bool,
         out: &mut String,
     ) {
-        self.print_on(&Zone::utc(), entry, identity, number, all, out);
+        let style = Style {
+            all,
+            ..Style::default()
+        };
+        self.print_on(&style, entry, identity, number, out);
     }
 
-    /// [`Output::print`] with wall times on the clocks of `local`.
+    /// [`Output::print`] as `style` has it.
     pub fn print_on(
         self,
-        local: &Zone,
+        style: &Style,
         entry: &Entry,
         identity: &Identity,
         number: u64,
-        all: bool,
         out: &mut String,
     ) {
+        let local = &style.local;
         let realtime = entry.clock.realtime;
         match self {
             Output::Cat => {
@@ -769,7 +783,7 @@ impl Output {
                 out.push('\n');
                 return;
             }
-            Output::Json => return json(entry, identity, number, all, out),
+            Output::Json => return json(entry, identity, number, style.all, out),
             Output::Short => {
                 let at = local.reading((realtime / SEC) as i64);
                 let month = MONTHS[at.month as usize - 1];
@@ -821,13 +835,11 @@ impl Output {
                 let _ = write!(out, "[{:5}.{:06}]", monotonic / SEC, monotonic % SEC);
             }
         }
-        let hostname = &identity.hostname;
         let start = out.len();
-        let _ = write!(
-            out,
-            " {hostname} {}",
-            entry.identifier.as_deref().unwrap_or("unknown")
-        );
+        if !style.no_hostname {
+            let _ = write!(out, " {}", identity.hostname);
+        }
+        let _ = write!(out, " {}", entry.identifier.as_deref().unwrap_or("unknown"));
         if let Some(pid) = entry.origin.sender().map(|s| s.pid).or(entry.syslog_pid) {
             let _ = write!(out, "[{pid}]");
         }

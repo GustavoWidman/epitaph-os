@@ -10,7 +10,7 @@ use dbus::Value;
 use crate::bus::{Inputs, Property, Wanted};
 use crate::config::resources::Resources;
 use crate::config::{EmergencyAction, JobMode, Load};
-use crate::journal::{matches, Filter, Identity, Journal, Output};
+use crate::journal::{matches, Filter, Identity, Journal, Output, Style};
 use crate::load::Files;
 use crate::manager::{Active, JobResult, Manager, Pid, Request, UnitId};
 use crate::name::{Kind, Name};
@@ -1122,12 +1122,15 @@ impl Query {
             return;
         };
         let lines = self.options.lines.unwrap_or(10);
-        let local = manager.clocks();
+        let style = Style {
+            local: manager.clocks(),
+            ..Style::default()
+        };
         let mut log = String::new();
         for number in journal.tail(&filter, lines)..journal.range().end {
             let entry = journal.get(number).filter(|entry| filter.admits(entry));
             if let Some(entry) = entry {
-                Output::Short.print_on(&local, entry, system.identity(), number, false, &mut log);
+                Output::Short.print_on(&style, entry, system.identity(), number, &mut log);
             }
         }
         if !log.is_empty() {
