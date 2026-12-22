@@ -1065,6 +1065,17 @@ pub(crate) struct Variant {
 }
 
 impl Boot<'_> {
+    /// How long it may take on a host of its own, which tells the long boots
+    /// from the short ones.
+    pub(super) fn time_limit(&self) -> Duration {
+        match self.kind {
+            BootKind::Image(image) => image.boot_timeout(),
+            BootKind::Exception(_) | BootKind::Crash(_) | BootKind::Installed(_) => {
+                Image::Default.boot_timeout()
+            }
+        }
+    }
+
     /// Derive hardware after filtering, including on a second boot.
     pub(super) fn console(&self) -> Console {
         let mut console = Console::default();

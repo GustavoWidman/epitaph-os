@@ -23,6 +23,7 @@ mod touched;
 mod usb;
 mod vt;
 
+use std::cmp::Reverse;
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -397,7 +398,10 @@ impl Runner<'_> {
     /// each of them found. `suffix` sets their logs apart from those of
     /// another run of the same boots.
     fn run(&self, boots: &[Boot], suffix: &str) -> Vec<Vec<Entry>> {
-        let queue = Mutex::new(boots.iter().enumerate().collect::<VecDeque<_>>());
+        let mut queue: Vec<(usize, &Boot)> = boots.iter().enumerate().collect();
+        // One that takes long and starts last would run on alone at the end.
+        queue.sort_by_key(|(_, boot)| Reverse(boot.time_limit()));
+        let queue = Mutex::new(VecDeque::from(queue));
         let (tx, rx) = mpsc::channel();
         let mut found: Vec<Vec<Entry>> = boots.iter().map(|_| Vec::new()).collect();
         thread::scope(|scope| {
