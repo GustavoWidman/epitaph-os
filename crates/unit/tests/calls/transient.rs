@@ -518,7 +518,8 @@ fn socket_properties() {
     );
     switches(
         name,
-        "Accept Writable KeepAlive NoDelay FreeBind PassCredentials ReusePort RemoveOnStop",
+        "Accept Writable KeepAlive NoDelay FreeBind PassCredentials PassPacketInfo ReusePort \
+         RemoveOnStop",
     );
     durations(name, "Timeout DeferTriggerMax");
     for (kind, s) in [

@@ -19,7 +19,7 @@ pub(super) fn setting(
         | (
             Kind::Socket,
             "Accept" | "Writable" | "KeepAlive" | "NoDelay" | "FreeBind" | "PassCredentials"
-            | "ReusePort" | "RemoveOnStop" | "FlushPending",
+            | "PassPacketInfo" | "ReusePort" | "RemoveOnStop" | "FlushPending",
         ) => format!("{key}={}", yes_no(value)?),
         (Kind::Path | Kind::Socket | Kind::Mount, "DirectoryMode")
         | (Kind::Socket, "SocketMode") => mode(key, value)?,
