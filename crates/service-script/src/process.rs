@@ -2,7 +2,6 @@
 use super::machine::status;
 use super::{interrupted, signal, sys, Failure, Step as _, EXEC};
 use std::fs;
-use std::io::{self, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use unit::value::Exit;
 
@@ -46,8 +45,8 @@ impl Substitution {
 fn finish(result: Result<i32, Failure>) -> ! {
     match result {
         Ok(code) => sys::exit(code),
-        Err(error) => {
-            let _ = writeln!(io::stderr(), "{}", error.problem);
+        Err(mut error) => {
+            error.report();
             sys::exit(error.status)
         }
     }

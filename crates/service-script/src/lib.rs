@@ -48,6 +48,17 @@ pub struct Failure {
     pub problem: String,
 }
 
+impl Failure {
+    /// Tell what went wrong on the standard error of this moment. Later
+    /// calls have nothing left to tell.
+    fn report(&mut self) {
+        let problem = std::mem::take(&mut self.problem);
+        if !problem.is_empty() {
+            let _ = writeln!(io::stderr(), "{problem}");
+        }
+    }
+}
+
 /// Adds what was being done and the status to an error.
 trait Step<T> {
     fn step(self, status: i32, doing: impl FnOnce() -> String) -> Result<T, Failure>;

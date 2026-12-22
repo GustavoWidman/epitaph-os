@@ -101,7 +101,9 @@ pub fn run() -> ! {
     match service_script::run_named(&program, std::env::vars_os(), &wrapper) {
         Ok(status) => sys::exit(status),
         Err(failure) => {
-            eprintln!("{wrapper}: {}", failure.problem);
+            if !failure.problem.is_empty() {
+                eprintln!("{wrapper}: {}", failure.problem);
+            }
             sys::exit(failure.status);
         }
     }
