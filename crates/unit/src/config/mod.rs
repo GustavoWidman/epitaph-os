@@ -932,7 +932,7 @@ impl Unit {
         if let Some(exec) = exec {
             exec.settle_streams();
             exec.settle_scheduling();
-            exec.settle_sandbox(self.default_dependencies, var_mounted);
+            exec.settle_sandbox(&self.name, self.default_dependencies, var_mounted);
             if exec.sandbox.private_devices && self.resources.devices.policy == DevicePolicy::Auto {
                 self.resources.devices.policy = DevicePolicy::Closed;
             }
