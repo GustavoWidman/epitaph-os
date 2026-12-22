@@ -13,7 +13,7 @@ use crate::utils::{path_as_str, required_env};
 /// The ciphers that the device mapper encrypts disks with, which load before
 /// it: `encrypted_keys`, which `dm_crypt` needs, loads only once there is
 /// `cbc(aes)`.
-pub(crate) const fn ciphers(target: Target) -> &'static [&'static str] {
+const fn ciphers(target: Target) -> &'static [&'static str] {
     match target {
         Target::X86_64 => &["aes", "cbc", "xts", "aesni_intel"],
         Target::Aarch64 => &["aes", "cbc", "xts", "aes_ce_blk"],
@@ -26,7 +26,7 @@ pub(crate) const fn ciphers(target: Target) -> &'static [&'static str] {
 /// boots the same initramfs, the virtio network driver and the packet sockets
 /// DHCP uses; and for the store boot the interfaces and overlays of containers
 /// and tunnels, and what lists sockets.
-pub(crate) const DISK: [&str; 42] = [
+const DISK: [&str; 42] = [
     "dm_mod",
     "dm_crypt",
     "dm_zero",
@@ -91,7 +91,7 @@ pub(crate) const FILTER: [&str; 16] = [
     "nft_socket",
 ];
 /// What the disk boots load on top for the matches and targets of iptables.
-pub(crate) const XTABLES: [&str; 69] = [
+const XTABLES: [&str; 69] = [
     "arpt_mangle",
     "ebt_802_3",
     "ebt_among",
@@ -193,6 +193,11 @@ pub(crate) const USER: [&str; 26] = [
     "netlink_diag",
     "af_packet_diag",
 ];
+
+/// All that a boot from a disk loads, in an order that works.
+pub(crate) fn disk(target: Target) -> Vec<&'static str> {
+    [ciphers(target), &DISK, &FILTER, &XTABLES].concat()
+}
 
 /// Fetches the modules of the Linux kernel of `target` and returns those
 /// that load `wanted`, decompressed, as `(file name, contents)`, named so
